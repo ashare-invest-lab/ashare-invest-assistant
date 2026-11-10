@@ -357,6 +357,11 @@
       "note": "T-R49 H-01 v2 frozen (T-A112); historical identity"
     },
     {
+      "path": "docs/strategies/cards/history/st_pullback_ma.v2.md",
+      "scope_role": "enumerated_identity_source",
+      "note": "T-R57 S-01 v2 frozen (byte-identical to v2, sha256 3ba41d92); historical identity"
+    },
+    {
       "path": "docs/strategies/cards/history/st_pullback_ma.v1.md",
       "scope_role": "enumerated_identity_source",
       "note": "T-R55 S-01 v1 frozen (055105a content, imported by T-B100); historical identity"
@@ -636,6 +641,41 @@
       "release_condition": "结论自带合法且该版本支持的horizon；否则架构师明确唯一周期/选择语义并遵从不可变版本规则"
     },
     {
+      "record_id": "st_pullback_ma@2:historical_frozen",
+      "path": "docs/strategies/cards/history/st_pullback_ma.v2.md",
+      "key": "st_pullback_ma",
+      "version_no": 2,
+      "document_version": "v2",
+      "scope": "historical_frozen",
+      "horizons": [
+        "short"
+      ],
+      "horizon": "short",
+      "classification": "explicit_single",
+      "runtime_lifecycle": null,
+      "runtime_status_evidence": "未读取数据库；正式卡/规则规格不等于published/observing，未晋级",
+      "rc5_consume": "frozen_snapshot_not_default_template",
+      "evidence": [
+        {
+          "path": "docs/strategies/cards/history/st_pullback_ma.v2.md",
+          "line": 29,
+          "quote": "version_no: 2"
+        },
+        {
+          "path": "docs/strategies/cards/history/st_pullback_ma.v2.md",
+          "line": 32,
+          "quote": "horizons: [short]"
+        },
+        {
+          "path": "docs/strategies/cards/st_pullback_ma.md",
+          "line": 2,
+          "quote": "v2 原文冻结在 `cards/history/st_pullback_ma.v2.md`"
+        }
+      ],
+      "gap_reason": null,
+      "release_condition": null
+    },
+    {
       "record_id": "st_pullback_ma@1:historical_frozen",
       "path": "docs/strategies/cards/history/st_pullback_ma.v1.md",
       "key": "st_pullback_ma",
@@ -663,7 +703,7 @@
         },
         {
           "path": "docs/strategies/cards/st_pullback_ma.md",
-          "line": 2,
+          "line": 3,
           "quote": "v1 原文冻结在 `cards/history/st_pullback_ma.v1.md`"
         }
       ],
@@ -927,11 +967,11 @@
       "release_condition": "MVP后另派解除不可导入及G1–G7/版本审批；本轮不解除"
     },
     {
-      "record_id": "st_pullback_ma@2:current_formal_L1_with_L2_spec",
+      "record_id": "st_pullback_ma@3:current_formal_L1_with_L2_spec",
       "path": "docs/strategies/cards/st_pullback_ma.md",
       "key": "st_pullback_ma",
-      "version_no": 2,
-      "document_version": "v2",
+      "version_no": 3,
+      "document_version": "v3",
       "scope": "current_formal_L1_with_L2_spec",
       "horizons": [
         "short"
@@ -944,17 +984,17 @@
       "evidence": [
         {
           "path": "docs/strategies/cards/st_pullback_ma.md",
-          "line": 3,
+          "line": 4,
           "quote": "> 正式卡"
         },
         {
           "path": "docs/strategies/cards/st_pullback_ma.md",
-          "line": 29,
-          "quote": "version_no: 2"
+          "line": 57,
+          "quote": "version_no: 3"
         },
         {
           "path": "docs/strategies/cards/st_pullback_ma.md",
-          "line": 32,
+          "line": 60,
           "quote": "horizons: [short]"
         }
       ],
@@ -2134,10 +2174,10 @@
     }
   ],
   "stats": {
-    "identity_records": 45,
-    "source_identity_files": 23,
+    "identity_records": 46,
+    "source_identity_files": 24,
     "scope_counts": {
-      "historical_frozen": 4,
+      "historical_frozen": 5,
       "current_formal_L1_with_L2_spec": 3,
       "research_blocked_not_importable": 15,
       "catalog_research_not_formal_card": 23
@@ -2145,7 +2185,7 @@
     "explicit_single_distribution": {
       "swing": 11,
       "long": 8,
-      "short": 10,
+      "short": 11,
       "intraday_t": 7
     },
     "multi_records": 9,
@@ -2207,5 +2247,9 @@
   "t_r55_refresh": {
     "ruling": "编排者 T-R55 裁定：S-01 升 v2，库内 v1 审核（055105a）作废，重新导入并重跑 G1–G6",
     "change": "S-01 v2：cards/st_pullback_ma.md version_no 1→2；v1（055105a 内容）冻结为 cards/history/st_pullback_ma.v1.md（新增历史身份）；身份 44→45、源文件 22→23、historical_frozen 3→4、explicit_single short 9→10；multi 不变"
+  },
+  "t_r57_refresh": {
+    "ruling": "编排者转述用户本人 2026-11-10 20:20（北京）决定 S18 不接受：S-01 升 v3，E1 恢复截面分位、X4 写入正式规则",
+    "change": "S-01 v3：cards/st_pullback_ma.md version_no 2→3；v2 冻结为 cards/history/st_pullback_ma.v2.md（逐字节相同，新增历史身份）；身份 45→46、源文件 23→24、historical_frozen 4→5、explicit_single short 10→11；multi 不变"
   }
 }

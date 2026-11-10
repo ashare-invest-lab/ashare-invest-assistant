@@ -1,10 +1,14 @@
-"""T-R43：S-01（st_pullback_ma v1）夹具确定性复算（研究侧参考求值器，非业务代码）。
+"""T-R43：S-01（st_pullback_ma，T-R57 起按 v3）夹具确定性复算（研究侧参考求值器，非业务代码）。
 
 读取 cards/st_pullback_ma.md 的 strategy-spec（参数默认值、规则 expr）与 validation.fixtures，
 **按夹具 series/features/holding/ctx/plan 实际求值**每条规则，复算 state/action/rule_ids_passed/
 reason_codes，并与卡上 expect 逐项比对。用于 G7 核对表 S7（C1/C2 正例 S01-FX9/FX10）。
 
 - 规则 expr 文本须与本求值器实现的文本逐字一致（卡上 expr 被改动 → 失败 expr_mismatch:<id>）。
+- T-R57（v3）：E1 改为截面分位 rank_pct(pct_change(f.close_qfq, 20)) >= p.rs_pct，按卡正文「E1 截面分位规格」
+  用夹具 cross_section.pool_pct_change_20（其他池内证券的 20 日涨幅）加本证券自身，升序、并列平均秩、/N 复算；
+  本证券 20 日涨幅为 null 或缺 cross_section → E1 null。新增 X4：f.close_qfq < plan.stop_loss_qfq（持有中，缺 plan 键 → null）。
+  样本数下限 N_min 待裁定，本求值器不设下限（卡缺口 E1-c）。
 - 求值语义只取卡面：pct_change(x,n)=x[-1]/x[-1-n]-1；ma(x,n)=末 n 根均值；窗口不足 → null；
   未持有时 X1–X3 不进入结论（X2/X3 缺 plan/ctx → null）；优先级见卡:13。
 - 不读库、不调麦蕊、不 import 业务代码；夹具数值均【虚构】。参考层复算 ≠ T-B71 执行器实跑。
@@ -24,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 CARD = HERE.parent / "cards" / "st_pullback_ma.md"
 
 EXPR = {
-    "E1": "pct_change(f.close_qfq, 20) >= p.rs_min",
+    "E1": "rank_pct(pct_change(f.close_qfq, 20)) >= p.rs_pct",
     "E2": "ma(f.close_qfq, 5) > ma(f.close_qfq, 10) and ma(f.close_qfq, 10) > ma(f.close_qfq, 20)",
     "E3": "f.low_qfq <= ma(f.close_qfq, 10) * (1 + p.touch_pct) and f.close_qfq >= ma(f.close_qfq, 10)",
     "E4": "f.amount < ma(f.amount, 5) * p.shrink_ratio",
@@ -37,6 +41,7 @@ EXPR = {
     "X1": "f.close_qfq < ma(f.close_qfq, 10) for p.exit_confirm_days days",
     "X2": "f.close_qfq <= plan.entry_price_qfq * (1 - p.hard_stop_pct)",
     "X3": "ctx.holding_days >= p.time_stop and ctx.max_r_reached < 1",
+    "X4": "f.close_qfq < plan.stop_loss_qfq",
 }
 WARMUP = 25  # 卡:18「warmup 25 根有效日 K」
 
@@ -78,6 +83,16 @@ def cmp(a, b, op):
     return {"<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
 
 
+def rank_pct(own, peers):
+    """卡正文 E1 规格：池 = 本证券 + 非 null 的其他池内证券；升序；并列平均秩；/N。"""
+    if own is None or peers is None:
+        return None
+    pool = [x for x in peers if x is not None] + [own]
+    below = sum(1 for x in pool if x < own)
+    ties = sum(1 for x in pool if x == own)
+    return (below + (ties + 1) / 2) / len(pool)
+
+
 def evaluate(fx: dict, p: dict) -> dict:
     s, f = fx["series"], fx["features"]
     c, lo, am = s["f.close_qfq"], s["f.low_qfq"], s["f.amount"]
@@ -85,7 +100,8 @@ def evaluate(fx: dict, p: dict) -> dict:
     ctx, plan = fx.get("ctx") or {}, fx.get("plan") or {}
     m5, m10, m20 = ma(c, 5), ma(c, 10), ma(c, 20)
     r = {}
-    r["E1"] = cmp(pct(c, 20), p["rs_min"], ">=")
+    peers = (fx.get("cross_section") or {}).get("pool_pct_change_20")
+    r["E1"] = cmp(rank_pct(pct(c, 20), peers), p["rs_pct"], ">=")
     r["E2"] = AND(cmp(m5, m10, ">"), cmp(m10, m20, ">"))
     r["E3"] = AND(cmp(lo[-1], None if m10 is None else m10 * (1 + p["touch_pct"]), "<="), cmp(c[-1], m10, ">="))
     a5 = ma(am, 5)
@@ -104,10 +120,12 @@ def evaluate(fx: dict, p: dict) -> dict:
     r["X2"] = None if ep is None else c[-1] <= ep * (1 - p["hard_stop_pct"])
     hd, mr = ctx.get("ctx.holding_days"), ctx.get("ctx.max_r_reached")
     r["X3"] = None if hd is None or mr is None else (hd >= p["time_stop"] and mr < 1)
+    sl = plan.get("plan.stop_loss_qfq")
+    r["X4"] = None if sl is None else c[-1] < sl
     passed = [rid for rid in r if r[rid] is True]
     codes: list[str] = []
     if held:
-        state = "exit_signal" if any(r[x] for x in ("X1", "X2", "X3")) else "hold_ok"
+        state = "exit_signal" if any(r[x] for x in ("X1", "X2", "X3", "X4")) else "hold_ok"
         action = "sell" if state == "exit_signal" else "hold"
         if action == "sell":
             if f.get("f.is_suspended"):
@@ -185,6 +203,12 @@ MUTATIONS = {
     "fx5_drop_reason": (_set("S01-FX5", ("expect", "reason_codes"), []), "S01-FX5:reason_codes"),
     "fx2_unfictitious": (_set("S01-FX2", ("desc",), "入场"), "fictitious:S01-FX2"),
     "c1_expr": ("pct_change(f.close_qfq, 1) < -0.05", "expr_mismatch:C1"),
+    # T-R57（v3）：E1 截面分位与 X4
+    "fx11_peers_lower": (_set("S01-FX11", ("cross_section", "pool_pct_change_20"), [-0.1, -0.05, 0.0, 0.02, 0.05, 0.08, 0.1, 0.12, 0.2]), "S01-FX11:"),
+    "fx1_peers_higher": (_set("S01-FX1", ("cross_section", "pool_pct_change_20"), [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3]), "S01-FX1:"),
+    "fx1_no_cross_section": (_set("S01-FX1", ("cross_section",), {}), "S01-FX1:state"),
+    "fx12_stop_below_close": (_set("S01-FX12", ("plan", "plan.stop_loss_qfq"), 12.8), "S01-FX12:"),
+
 }
 
 
