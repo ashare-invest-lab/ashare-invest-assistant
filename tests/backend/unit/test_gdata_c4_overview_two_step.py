@@ -1,13 +1,21 @@
 """Offline daily-bar fallback queries over fictional rows."""
 
 import datetime as dt
+from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from app.aggregates.market_overview import _daily_rows
+from app.db.tables.market import daily_bars
 from sqlalchemy import Connection, Select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateIndex
 
 DAY = dt.date(2026, 11, 13)
 LATEST_FINAL = dt.date(2026, 11, 11)
@@ -116,3 +124,29 @@ def test_fallback_without_any_row_stops_after_one_probe() -> None:
     conn.execute.return_value.all.return_value = []
     assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == []
     conn.execute.assert_called_once()
+
+
+def test_overview_index_migration_matches_metadata(repo_root: Path) -> None:
+    config = Config()
+    config.set_main_option("script_location", str(repo_root / "src/backend/migrations"))
+    revision = ScriptDirectory.from_config(config).get_revision("0042")
+    assert revision is not None
+
+    output = StringIO()
+    context = MigrationContext.configure(
+        dialect_name="postgresql", opts={"as_sql": True, "output_buffer": output}
+    )
+    with Operations.context(context):
+        revision.module.upgrade()
+        revision.module.downgrade()
+
+    index_name = "ix_daily_bars_overview_final"
+    index = next(index for index in daily_bars.indexes if index.name == index_name)
+    metadata_ddl = str(CreateIndex(index).compile(dialect=postgresql.dialect()))
+    assert metadata_ddl == (
+        f"CREATE INDEX {index_name} ON market.daily_bars USING btree "
+        "(source_licence_id, source, adj_type, trade_date DESC, fetched_at DESC, code) "
+        "WHERE is_suspended IS false AND close IS NOT NULL AND pre_close IS NOT NULL"
+    )
+    expected = f"{metadata_ddl}; DROP INDEX market.{index_name};"
+    assert output.getvalue().split() == expected.split()

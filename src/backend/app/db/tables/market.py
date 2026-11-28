@@ -385,6 +385,17 @@ daily_bars = Table(
     schema=MARKET,
     comment="hypertable（trade_date，chunk 1 年）",
 )
+Index(
+    "ix_daily_bars_overview_final",
+    daily_bars.c.source_licence_id,
+    daily_bars.c.source,
+    daily_bars.c.adj_type,
+    daily_bars.c.trade_date.desc(),
+    daily_bars.c.fetched_at.desc(),
+    daily_bars.c.code,
+    postgresql_using="btree",
+    postgresql_where=text("is_suspended IS false AND close IS NOT NULL AND pre_close IS NOT NULL"),
+)
 
 # 契约 §3.3、§3.4 的字段与主键为约定（未验证）；两张表均不建 hypertable。
 ex_rights_events = Table(
