@@ -1,7 +1,7 @@
 """T-B246 offline acceptance cases for the review-page backend.
 
-依 #438@0ee067b4 §7.8.1 / RV-06，trade_ids 冻结版本保存时点
-（calculation_as_of）尚未作废的本人成交 ID。
+依 #438@0ee067b4 §7.8.1 / RV-06 和 G-FIX-1128b2，trade_ids 冻结版本保存时点
+（calculation_as_of）可见且尚未作废的本人成交 ID。
 """
 
 from __future__ import annotations
@@ -16,11 +16,13 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
+from app.api.v1.reviews import ReviewCreate
 from app.config_files import RiskControlsConfig
 from app.feedback.plans import Facts, Plan, Trade
 from app.reviews import service
 from app.risk import rc1
 from app.risk.evaluation import Inputs, assessed
+from app.schemas.enums import EpistemicType
 from app.signals.models import Stops
 from app.suggestions.risk import RiskContext
 from app.tracking.engine import BEIJING, close_at, due_date, evaluate
@@ -258,6 +260,106 @@ def test_rv06_trade_link_validation_uses_void_cutoff(
     column = "app.trades.voided_at"
     assert f"AND ({column} IS NULL OR {column} > :voided_at_1)" in str(compiled)
     assert compiled.params["voided_at_1"] == expected_cutoff
+
+
+@pytest.mark.parametrize(
+    ("epistemic_type", "reason"),
+    [
+        (EpistemicType.EXECUTION, "not_yet_available"),
+        (EpistemicType.HYPOTHESIS, "not_execution"),
+    ],
+)
+def test_rv06_trade_link_validation_excludes_invisible_trades(
+    epistemic_type: EpistemicType, reason: str
+) -> None:
+    visible = _trade(14, None)
+    invisible = _trade(15, None)
+    invisible.created_at = AT + dt.timedelta(seconds=1)
+    invisible.epistemic_type = epistemic_type
+    conn = Mock()
+    conn.execute.return_value.all.return_value = [visible, invisible]
+    excluded: list[dict[str, str]] = []
+
+    assert service._validate_links(
+        conn,
+        OWNER,
+        plan_id=None,
+        security_code=CODE,
+        plan_version_ids=[],
+        trade_ids=[invisible.id, visible.id, invisible.id],
+        calculation_as_of=AT,
+        excluded_trades=excluded,
+    ) == (CODE, None)
+    assert excluded == [{"trade_id": str(invisible.id), "reason": reason}]
+
+
+def test_rv06_create_freezes_visible_trade_ids_and_exclusion_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "_now", lambda: AT)
+    first, late, unproven, last = (_trade(number, None) for number in range(16, 20))
+    late.created_at = AT + dt.timedelta(seconds=1)
+    unproven.import_batch_id = uuid.UUID(int=20)
+    batch = SimpleNamespace(
+        id=unproven.import_batch_id,
+        user_id=OWNER,
+        account_id=ACCOUNT,
+        committed_at=None,
+    )
+    body = ReviewCreate(
+        security_code=CODE,
+        period_start=dt.date(2026, 1, 1),
+        period_end=AT.date(),
+        trade_ids=[last.id, unproven.id, late.id, unproven.id, first.id],
+    )
+    trades = Mock()
+    trades.all.return_value = [first, late, unproven, last]
+    batches = Mock()
+    batches.all.return_value = [batch]
+    result = Mock()
+    result.first.return_value = None
+    result.one.return_value = SimpleNamespace(id=uuid.UUID(int=21))
+
+    def execute(statement: object) -> Mock:
+        text = str(statement)
+        if "app.trades" in text:
+            return trades
+        if "app.import_batches" in text:
+            return batches
+        return result
+
+    conn = Mock()
+    conn.execute.side_effect = execute
+    service.create(conn, OWNER, body)
+
+    inserts = {
+        statement.table.name: statement.compile().params
+        for (statement,), _ in conn.execute.call_args_list
+        if statement.is_insert
+    }
+    version = inserts["review_versions"]
+    snapshot = inserts["data_snapshots"]["items"]
+    expected = [
+        {"trade_id": str(row.id), "reason": "not_yet_available"}
+        for row in (unproven, late)
+    ]
+    assert version["trade_ids"] == [last.id, first.id]
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(last.id), str(first.id)]
+    assert snapshot["excluded_trade_ids"] == expected
+    assert any(
+        gap["key"] == "trades.import_commit_unproven" for gap in snapshot["gaps"]
+    )
+
+    late.created_at = AT
+    batch.committed_at = AT
+    conn.reset_mock()
+    result.first.return_value = SimpleNamespace(items=snapshot)
+    replayed = service.version_body(
+        conn, OWNER, SimpleNamespace(**version, created_at=AT)
+    )
+    assert replayed["trade_ids"] == [str(last.id), str(first.id)]
+    assert replayed["excluded_trade_ids"] == expected
+    assert conn.execute.call_count == 1
 
 
 def test_rv06_void_cutoff_and_fee_snapshot_are_frozen() -> None:
