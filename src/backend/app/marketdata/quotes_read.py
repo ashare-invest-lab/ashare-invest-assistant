@@ -202,8 +202,7 @@ def read_quotes(
             data_status=DataStatus.UNAVAILABLE,
             gaps=[Gap(key="quotes", reason=reason, message=message)],
         )
-        if realtime_row is not None:
-            assert settings is not None  # Only an explicitly enabled read yields snapshots.
+        if realtime_row is not None and settings is not None:
             item.price = (
                 None
                 if realtime_row.price is None
