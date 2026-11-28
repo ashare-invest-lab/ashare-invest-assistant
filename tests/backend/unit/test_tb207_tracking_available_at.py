@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
-from app.tracking.engine import evaluate
+from app.tracking.engine import due_date, evaluate
 from selfchecks.test_p2n03_tracking import sample
 
 
@@ -20,18 +22,23 @@ def test_tracking_missing_factor_available_at_is_unavailable(
 
     result = evaluate(**args)
 
-    gap_keys = {item.key for item in result.gaps}
-    assert "factor_available_at_missing" in gap_keys
-    assert not any(item.key.startswith("tracking:factor:") for item in result.evidence)
+    assert result.state == "unavailable"
+    assert result.entry_price is None
+    assert result.exit_price is None
+    assert sum(item.key == "factor_available_at_missing" for item in result.gaps) == 1
+    assert not any(item.key.startswith("factor:") for item in result.evidence)
 
 
 def test_tracking_missing_factor_available_at_does_not_hide_normal_factor() -> None:
     args = sample()
-    args["factors"].append({"date": "2031-01-03", "value": "2", "available_at": ""})
+    args["period"] = 5
+    due = due_date(args["created"], args["period"], args["calendar"])
+    args["factors"].append({"date": due.isoformat(), "value": "2", "available_at": ""})
 
     result = evaluate(**args)
 
-    gap_keys = {item.key for item in result.gaps}
-    assert "factor_available_at_missing" in gap_keys
-    assert sum(item.key == "factor:0" for item in result.evidence) == 1
-    assert not any(item.key == "factor:1" for item in result.evidence)
+    assert result.state == "complete"
+    assert result.entry_price == Decimal("100")
+    assert result.exit_price == Decimal("105")
+    assert sum(item.key == "factor_available_at_missing" for item in result.gaps) == 1
+    assert [item.key for item in result.evidence if item.key.startswith("factor:")] == ["factor:0"]
