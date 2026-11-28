@@ -1,6 +1,6 @@
 """T-B246 offline acceptance cases for the review-page backend.
 
-依 #438@f7d2a950 §7.8.1 / RV-06，trade_ids 冻结版本保存时点
+依 #438@0ee067b4 §7.8.1 / RV-06，trade_ids 冻结版本保存时点
 （calculation_as_of）尚未作废的本人成交 ID。
 """
 
