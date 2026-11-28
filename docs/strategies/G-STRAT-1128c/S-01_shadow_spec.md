@@ -1,29 +1,29 @@
 # S-01 v4 候选信号影子运行口径稿
 
-`lifecycle: draft` · G7 ☐ · 以 `st_pullback_ma` v4 为对照。下文的 R 供值是待裁定的确定性方案。G-STRAT-1128b 的 11 个虚构例覆盖了 v4 的 13 条规则；快照供值、撮合、G6 同版本运行和 G7 批准仍待验。见 `docs/strategies/cards/st_pullback_ma.md:2`、`docs/strategies/G-STRAT-1128b/README.md:19–26`、`docs/strategies/G-STRAT-1128b/README.md:151–153`。
+`lifecycle: draft` · G7 ☐ · 以 `st_pullback_ma` v4 为对照。R 锚点、计日和开盘执行规则已定稿，依据编排者裁定 G-STRAT-ARB-1128 的①–④项。G-STRAT-1128b 的 11 个虚构例覆盖了 v4 的 13 条规则；快照供值、撮合、G6 同版本运行和 G7 批准仍待验。见 `docs/strategies/cards/st_pullback_ma.md:2`、`docs/strategies/G-STRAT-1128b/README.md:19–26`、`docs/strategies/G-STRAT-1128b/README.md:151–153`。
 
 ## 1. 1R 与逐日账本
 
-设 `t` 为候选信号交易日，`e = next_open_session(t)` 为唯一的入场尝试日，`D` 为求值交易日。所有时点按北京时间。只在 `e` 开盘有当时可见的同证券成交或可复算的模拟开盘成交证据时建账，`E` 取实际可成交的不复权开盘每股价格。模拟账本须记录价格证据、可见时刻、成交数量及适用限制；日 K 的 `open` 可用于盘后核对报价，单凭该值不足以证明开盘可成交。费用另记；R 是价格尺度上的风险金额，单位为元/股。依据 `docs/strategies/cards/st_pullback_ma.md:20–23`、`docs/strategies/cards/st_pullback_ma.md:31`、`src/backend/app/tracking/engine.py:154–157`、`src/backend/app/tracking/engine.py:207–235`。
+设 `t` 为候选信号交易日，`e = next_open_session(t)` 为唯一的入场尝试日，`D` 为求值交易日。所有时点按北京时间。只在 `e` 开盘有当时可见的同证券成交或可复算的模拟开盘成交证据时建账，`E` 固定为入场日实际成交或有证据的模拟成交的不复权开盘每股价格。模拟账本须记录价格证据、可见时刻、成交数量及适用限制；日 K 的 `open` 可用于盘后核对报价，单凭该值不足以证明开盘可成交。费用另记；R 是价格尺度上的风险金额，单位为元/股。依据 `docs/strategies/cards/st_pullback_ma.md:20–23`、`docs/strategies/cards/st_pullback_ma.md:31`、`src/backend/app/tracking/engine.py:154–157`、`src/backend/app/tracking/engine.py:207–235`。
 
-| 步骤 | 草案定义 |
+| 步骤 | 定稿口径 |
 | --- | --- |
-| 冻结初始风险 | 以入场日为 QFQ 锚。入场日归一后的入场价为 `E × A(e)/A(e) = E`。冻结对应计划和版本的 `p.hard_stop_pct`，按 v4 X2 的比例价取 `S0 = E × (1 − p.hard_stop_pct)`。`R = E − S0`。初始风险账本采用未截断的规则阈值；交易日涨跌限价约束实际执行价。见待裁定 C3。 |
+| 冻结初始风险 | 以入场日为 QFQ 锚。入场日归一后的入场价为 `E × A(e)/A(e) = E`。冻结对应计划和版本的 `p.hard_stop_pct`，按 v4 X2 的比例价取 `S0 = E × (1 − p.hard_stop_pct)`。`R = E − S0`。R 分母按未截断的比例止损价计算；执行限价另算。截断适用范围未验证，见 C3。 |
 | 逐日收盘 | `A(d)` 为累计因子。冻结开仓时可证的正有限 `A(e)` 及其版本；每日用当次截止时点已生效且可见、与冻结锚同一尺度的因子取 `C_e(D) = close_raw(D) × A(D)/A(e)`。原价、因子和版本均留证，跨除权以此保持价格可比。复杂权息、锚点修订冲突或缺版本时记缺口。 |
-| 更新最大 R | 已成交时初始化 `M_before = 0`，开盘时 X3 尚无盘后供值。从入场日收盘开始，逐个有效日 K 计算 `m(D) = (C_e(D) − E)/R`，`M(D) = max(M_prev, m(D))`，`ctx.max_r_reached = M(D)`。使用 Decimal 或等价精确计算，比较 `<1` 前不按分或展示精度取整，恰好 1R 即已达到。每个日结仅使用该日盘后截止前可见的数据和此前冻结状态，按计划、交易日、快照版本去重。 |
-| 持有计日 | `ctx.holding_days = count(open_sessions where e < session ≤ D)`。入场日为 0；其后的市场交易日含个股停牌日，休市日不计。须有完整日历。平仓后冻结该笔账本，后续新入场单独起算。见待裁定 C2。 |
+| 更新最大 R | 已成交时初始化 `M_before = 0`，开盘时 X3 尚无盘后供值。自入场日定稿收盘起，逐个有效日 K 计算 `m(D) = (C_e(D) − E)/R`，`M(D) = max(M_prev, m(D))`，`ctx.max_r_reached = M(D)`。使用 Decimal 或等价精确计算，比较 `<1` 前不按分或展示精度取整，恰好 1R 即已达到。每个日结仅使用该日盘后截止前可见的数据和此前冻结状态，按计划、交易日、快照版本去重。 |
+| 持有计日 | `ctx.holding_days = count(open_sessions where e < session ≤ D)`。入场日为 0；其后的市场交易日含个股停牌日，休市日不计。须有完整日历。成交日定稿收盘可更新 R。平仓后冻结该笔账本，后续新入场单独起算。首日计日口径未验证，见 C2。 |
 | 喂给规则 | X3 用上述无量纲 M 和交易日计数；X1、X2 继续使用 v4 的 `qfq@as_of` 日线，X2 入场价为 `E × A(e)/A(D)`，同一因子版本下与当日收盘比较。R 账本的入场日锚仅用于 X3；由正公共因子换锚时，同尺度分子与分母同比例变换。 |
 
-收盘校验同时要求 `trade_date = D`、`fetched_at ≥ D 15:00` 和 `fetched_at ≤ as_of`。自有日快照再要求该行达到 `FINAL_AFTER = 17:10`，当前 `ANALYZE_AS_OF = 17:30`。复核旧日时沿用该日冻结的截止点，晚到或修订数据单列缺口及修订证据，旧候选信号保留原轨迹。现行时点复权和收盘路径的依据见 `src/backend/app/marketdata/quotes_read.py:37–64`、`src/backend/app/marketdata/daily_snapshot.py:23–25`、`src/backend/app/marketdata/daily_snapshot.py:139–156`、`src/backend/app/features/pipeline.py:152–179`、`src/backend/app/tracking/engine.py:300–323`。最后一处是跟踪指标的收盘路径先例，S-01 的 R 规则仍待裁定。
+收盘校验同时要求 `trade_date = D`、`fetched_at ≥ D 15:00` 和 `fetched_at ≤ as_of`。自有日快照再要求该行达到 `FINAL_AFTER = 17:10`，当前 `ANALYZE_AS_OF = 17:30`。复核旧日时沿用该日冻结的截止点，晚到或修订数据单列缺口及修订证据，旧候选信号保留原轨迹。现行时点复权和收盘路径的依据见 `src/backend/app/marketdata/quotes_read.py:37–64`、`src/backend/app/marketdata/daily_snapshot.py:23–25`、`src/backend/app/marketdata/daily_snapshot.py:139–156`、`src/backend/app/features/pipeline.py:152–179`、`src/backend/app/tracking/engine.py:300–323`。最后一处是跟踪指标的收盘路径先例。S-01 的 R 累计采用定稿收盘，收盘与最高价两种口径的对照未验证。
 
 | 边界 | 预期行为 |
 | --- | --- |
-| 入场停牌、封涨停或其他开盘不可成交 | 记录已证阻断和未成交；缺开盘可成交证据记未验证。两种情况均无持仓、E、S0 或 R，X2/X3 对该未成交计划不适用。草案按 v4 一交易日有效期结束该次尝试。 |
-| 持有期确认为停牌 | 该日无有效 K，M 保持上次可信值，持有计日按上述口径继续。缺当日收盘时，X1/X2 不新增当日确认；保留已触发的退出候选信号。X3 可使用完整账本中沿用的 M；交易层记 `SUSPENDED`。 |
+| 入场停牌、封涨停或其他开盘不可成交 | 记录已证阻断和未成交；缺开盘可成交证据记未验证。两种情况均无持仓、E、S0 或 R，X2/X3 对该未成交计划不适用。t+1 开盘仅一次入场机会，失败后结束该次尝试，不自动顺延；新候选独立计算。 |
+| 持有期确认为停牌 | 停牌开市日计入持有及固定 N 日观察日数，不增加有效 K，M 沿用此前可信最大值。固定观察端点无有效价格时记缺口，日期不移动。缺当日收盘时，X1/X2 不新增当日确认；已触发状态优先于缺口导致的未知。停牌日按旧 M 新触发 X3 未验证；交易层记 `SUSPENDED`。 |
 | 持有期有交易但收盘、身份或因子证据缺失 | 当日 R 路径记缺口，输出 `ctx.max_r_reached = null`。同一持有段后续最大值在路径仍不完整时保持未知，保存已见的最大值仅供诊断。有效日缺失与已证停牌分别记录；已有候选信号及可独立完成的退出规则继续留证。 |
 | 除权 | 使用当天可见、已生效且同尺度的因子；待生效或未来发布的因子不参与。入场日除权时按当日原价成交，只有锚点证据完整才计算 R。复权价格变动不用于直接推断现金、送转股数或费用。 |
 | 止损价 ≥ 入场价、R ≤ 0 或输入无效 | 初始止损和入场价应为正有限数，且 `S0 < E`；R 须正且有限。违反任一条件，保留成交事实并记缺口，X3 的 R 输入为 `null`，禁止除法、取绝对值或用 0 代值。X1/X2 按其各自可用的输入求值。 |
-| 退出遇一字跌停、停牌或 T+1 | 采用方向性限制及开盘可卖证据，分别记录 `LIMIT_LOCKED`、`SUSPENDED`、`T1_NOT_SELLABLE`。退出候选信号和成交状态分别留证；未成交仍为持有，M 按可见数据更新。已触发后的重试、失效与复查顺序见 C4。 |
+| 退出遇一字跌停、停牌或 T+1 | 采用方向性限制及开盘可卖证据，分别记录 `LIMIT_LOCKED`、`SUSPENDED`、`T1_NOT_SELLABLE`。退出候选信号和成交状态分别留证；未成交仍为持有，M 按可见数据更新。已触发的退出逐日留证，到下一可成交开盘按实际成交价执行。T+1 仅约束卖出执行，固定观察终点不移动。开盘成交证据、撮合细则及 v4 退出重试接线未验证，见 C4。 |
 
 ### 与 v4 及 1128b 对照
 
@@ -32,7 +32,7 @@
 | 入场 | t+1 09:30，模拟用开盘价。 `docs/strategies/cards/st_pullback_ma.md:20`、`docs/strategies/cards/st_pullback_ma.md:165` | 夹具供求值器，未验证撮合、成交。 `docs/strategies/G-STRAT-1128b/README.md:26` | 开盘可成交证据成为建账前提，列 C4。 |
 | QFQ 锚 | 规则价格与入场价统一 `qfq@as_of`。 `docs/strategies/cards/st_pullback_ma.md:21`、`docs/strategies/cards/st_pullback_ma.md:158` | 要求核对同一 T 锚和入场原价。 `docs/strategies/G-STRAT-1128b/README.md:151` | 规则同 T 锚，R 账本以入场日为锚。边界和因子修订列 C1。 |
 | 初始止损 | X2 和 `stops.stop_loss` 是比例价，正文另有有效限价内截断；历史 X4 结构止损待实现后升版。 `docs/strategies/cards/st_pullback_ma.md:9`、`docs/strategies/cards/st_pullback_ma.md:23`、`docs/strategies/cards/st_pullback_ma.md:110`、`docs/strategies/cards/st_pullback_ma.md:157–163` | FX7 和 S01-DOWN 验 X2 与成交方向阻断，无初始 S0 供值验证。 `docs/strategies/G-STRAT-1128b/golden.yaml:8–21`、`docs/strategies/cards/st_pullback_ma.md:307–333` | 选 v4 比例价作为初始 S0，限价处理列 C3，X4 另排期。 |
-| X3 与持有 | 满 `time_stop` 且 `max_r_reached < 1`；FX8 写定 `5`、`0.5`。 `docs/strategies/cards/st_pullback_ma.md:160–163`、`docs/strategies/cards/st_pullback_ma.md:334–360` | FX8 复算过规则；轨迹、计日和 1R 供值待证。 `docs/strategies/G-STRAT-1128b/README.md:23–26`、`docs/strategies/G-STRAT-1128b/README.md:89`、`docs/strategies/G-STRAT-1128b/README.md:151` | 以收盘最大有利幅度和入场日 0 计数供值，列 C1、C2。历史草稿明确待裁定。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94` |
+| X3 与持有 | 满 `time_stop` 且 `max_r_reached < 1`；FX8 写定 `5`、`0.5`。 `docs/strategies/cards/st_pullback_ma.md:160–163`、`docs/strategies/cards/st_pullback_ma.md:334–360` | FX8 复算过规则；轨迹、计日和 1R 供值待证。 `docs/strategies/G-STRAT-1128b/README.md:23–26`、`docs/strategies/G-STRAT-1128b/README.md:89`、`docs/strategies/G-STRAT-1128b/README.md:151` | 按定稿收盘累计最大有利幅度，入场日计 0，见 C1、C2。历史草稿的首日 0/1 口径未验证。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94` |
 | 缺数与交易限制 | 停牌剔除有效 K，预热 25 根；FX7 的持有日为 3、可卖为 0，覆盖执行阻断。 `docs/strategies/cards/st_pullback_ma.md:22–23`、`docs/strategies/cards/st_pullback_ma.md:323–333` | FX3 只有 10 根，只证窗口缺数；一字跌停例沿用 FX7。 `docs/strategies/G-STRAT-1128b/README.md:23–26`、`docs/strategies/G-STRAT-1128b/golden.yaml:6–21` | 入口补验预热、停牌与真缺数、入场日可卖量和连续封板；FX7 的给定字段仅作为聚合测试。 |
 
 ## 2. G6／G7 检查清单
@@ -40,7 +40,7 @@
 | 待核对 | 输入与通过条件 | 应留证据及责任 |
 | --- | --- | --- |
 | [ ] G6-01/02 规则夹具 | 锁定 v4、内容摘要、默认参数、规则与注册键版本。至少 6 个虚构例，覆盖满足、不满足、缺数、维度分歧、涨跌停或停牌、卖出时可卖量为 0；逐例对 `state/action/rule_ids_passed/reason_codes`，全部一致，任何失败记 `fail`。 | 后端只读 worker 输出同版本逐例 diff 和覆盖矩阵。1128b 的 11 例可作输入证据，维度分歧须按 G6 类别逐例映射，明确归类的同版本报告仓内未找到。 `docs/strategies/card_promotion_gates.md:143–146`、`docs/plan.md:582`、`src/backend/app/strategy/cards/fixtures.py:191–229` |
-| [ ] G6-03/05 历史体检 | 最近 120 个交易日，固定 short，按当日时点冻结个人池成员快照（本人持仓 ∪ 有效自选 ∪ 当时已出建议的证券），按证券×交易日去重。复放用原成员快照，缺快照记缺口。剔除北交所等不适用板块、ST、退市整理、已证停牌及上市不足 `min_list_days`（v4 默认 60 个交易日）的股票日，资格未知单列。`N` 为已确认合格的股票日，缺定稿 K、预热或因子仍计入 `N`；输入齐备计入 `E`，其中命中计入 `H`。报告覆盖率 `E/N`、触发率 `H/E`，零分母回 `null` 与原因，样本量偏小时按 C5 标 `small_sample`。触发率为 0 或 >30%、或覆盖不足 120 日记警告。 | 后端输出窗口、逐日成员、分母、去重、来源和时点账本。真实 120 日 v4 账本及同版本运行结论未验证。池口径依据用户 2026-11-21 定向「不跑全市场」与编排者裁定 G-STRAT-ARB-1128 的⑤项核对，见 C5。 `docs/strategies/card_promotion_gates.md:147–149`、`docs/strategies/card_promotion_gates.md:252–256`、`docs/strategies/cards/st_pullback_ma.md:97–109`、`docs/strategies/cards/st_pullback_ma.md:131` |
+| [ ] G6-03/05 历史体检 | 最近 120 个交易日，固定 short，按当日时点冻结沪深 A 股历史池，按证券×交易日去重。复放用原成员快照，缺快照记缺口。剔除北交所等不适用板块、ST、退市整理、已证停牌及上市不足 `min_list_days`（v4 默认 60 个交易日）的股票日，资格未知单列。`N` 为已确认合格的股票日，缺定稿 K、预热或因子仍计入 `N`；输入齐备计入 `E`，其中命中计入 `H`。报告覆盖率 `E/N`、触发率 `H/E`，零分母回 `null` 与原因。触发率为 0 或 >30%、或历史覆盖不足 120 日记警告。 | 后端输出窗口、逐日成员、分母、去重、来源和时点账本。真实 v4 池、覆盖、配额及同版本运行结论未验证。依据编排者裁定 G-STRAT-ARB-1128 的⑤项，见 C5。 `docs/strategies/card_promotion_gates.md:147–149`、`docs/strategies/card_promotion_gates.md:252–256`、`docs/strategies/cards/st_pullback_ma.md:97–109`、`docs/strategies/cards/st_pullback_ma.md:131` |
 | [ ] G6-04 重复度 | 同窗口、同池、同周期、同方向的非空可比命中集合，Jaccard 为交集数/并集数，最大值 >0.9 告警。历史不足返回 `null/no_history`；历史够但无可比集合返回 `null/no_comparable_set`。 | 后端留可比版本、集合口径、样本数、最大值或原因码。当前 v4 可比账本仓内未找到。 `docs/strategies/card_promotion_gates.md:148`、`docs/strategies/card_promotion_gates.md:254`、`src/backend/app/strategy/g6.py:33–46` |
 | [ ] G6-06 配额 | 冻结特征到端点映射、池规模、刷新频率、缓存去重和同窗口可用预算；可核实增量须在 `per_minute_budget` 余量内。待实现特征使增量未知时填 `quota_delta_per_min = null` 并告警。 | 后端及数据负责人提供预算输入、计算和余量证据。v4 适用预算快照及超额时当前实现的处理证据仓内未找到。空请求列表的源码结果为 0，实际供值配额仍待核。 `docs/strategies/card_promotion_gates.md:150`、`docs/strategies/card_promotion_gates.md:256`、`src/backend/app/strategy/g6.py:13–19` |
 | [ ] G6 汇总 | 后端自动、只读、限时执行，夹具失败为 `fail`；夹具通过且有前述告警为 `warn`；夹具与历史、重复度、配额均有完整可核证据且无告警才为 `pass`。 | 附当前版本和内容摘要绑定的 G6 报告及所有原因。源码有空历史默认、可注入历史报告和警告汇总；S-01 v4 在目标运行环境的挂接和报告待核。 `docs/plan.md:582`、`src/backend/app/strategy/g6.py:49–79`、`src/backend/app/strategy/g6_history.py:34–40`、`src/backend/app/strategy/g6_history.py:437–466`、`src/backend/app/strategy/promotions.py:259–293` |
@@ -63,7 +63,7 @@
 | `factors[].date/value/available_at`、源版本 | 日期、正有限 Decimal 无量纲、带时区时间、版本标识。累计 `A(d)` 供同尺度复权和 R。 | 权息生效与来源可见均通过才供值；`prepare` 消费显式因子；`market.ex_rights_events` 表结构有事件和登记时刻，QFQ 序列产出与 PIT 覆盖仓内未找到。 `src/backend/app/features/pipeline.py:125–168`、`src/backend/app/db/tables/market.py:389–405` | 相关价格及价位为 `null`，保留缺口；无证时禁止因子默认 1。 | 数据侧清单未覆盖累计复权因子、生效日、可见时刻及来源版本链。 |
 | `f.close_qfq`、`f.low_qfq` | Decimal/序列，元/股，规则用 `qfq@as_of`。前者供 E1/E2/E3/C1/I1/X1/X2，后者供 E3。 | 当日终态及因子到齐后，`market.daily_bars` → 日快照 → `prepare`。 `src/backend/app/features/pipeline.py:168–218`、`docs/strategies/cards/st_pullback_ma.md:132–161` | 预热少于 25 根有效日 K 记不足；受影响的窗口保留 `null`。停牌日跳过，未证缺 K 留空。 | D2「日线 11-14 至 11-27」待补，只覆盖原始日线依赖。数据侧清单未覆盖前复权收盘、最低价、因子接线及有效 K 预热。 |
 | `f.amount` | Decimal/序列，元，不复权。E4、F1、C2 用含当日的有效 K 均值，按 v4 表达式。 | 日线定稿后，`prepare` 从原日线 amount 取值。 `src/backend/app/features/pipeline.py:219–231`、`docs/strategies/cards/st_pullback_ma.md:141–152` | 缺额量时相关规则未知；缺数不可充 0。 | D2「日线 11-14 至 11-27」待补，涉及日线原始成交额；数据侧清单未覆盖 `f.amount` 的单位核对、有效 K 窗口及影子派生供值。 |
-| `f.list_days` | int，交易日；由上市日期、交易日历算上市年龄，供 F2/资格。 | T 日 18:00 主数据批次定稿后供值，取该批实际定稿与其余必需输入实际可见时点的较晚者，另冻影子批次及 `as_of`。17:30 自有日快照不得作为 F2 的同批来源。通用 `scalars` 可接日期、可见时点和单位；专用产出及晚批接线未验证，见 C6。 `docs/strategies/cards/st_pullback_ma.md:81`、`docs/strategies/feature_spec.md:1046`、`src/backend/app/db/tables/market.py:66`、`src/backend/app/features/pipeline.py:232–243` | 上市日、日历覆盖或 T 日主数据定稿可见证据缺失时为 `null`，F2 记未知及 `insufficient_data`。 | D4「证券主数据和指数名单」过期、来源待定；D3「交易日历」仅有 2026 年，待确认写入并补历史。两项覆盖上游数据；数据侧清单未覆盖上市年龄派生及 18:00 定稿晚批供值。 |
+| `f.list_days` | int，交易日；由上市日期、交易日历算截至 T 日的上市交易日数，供 F2/资格。 | F2 只取 T 日 18:00 主数据批次定稿后的供值，取该批实际定稿与其余必需输入实际可见时点的较晚者，另冻影子晚批及 `as_of`。17:30 批出不了终值则 `F2=null`，不回退旧值、不推断。通用 `scalars` 可接日期、可见时点和单位；专用产出及晚批接线未验证，见 C6。 `docs/strategies/cards/st_pullback_ma.md:81`、`docs/strategies/feature_spec.md:1046`、`src/backend/app/db/tables/market.py:66`、`src/backend/app/features/pipeline.py:232–243` | 上市日、日历覆盖或 T 日主数据定稿可见证据缺失时为 `null`，F2 记未知及 `insufficient_data`。 | D4「证券主数据和指数名单」过期、来源待定；D3「交易日历」仅有 2026 年，待确认写入并补历史。两项覆盖上游数据；数据侧清单未覆盖上市年龄派生及 18:00 定稿晚批供值。 |
 | `f.market_regime_idx` | 枚举 `uptrend/range/downtrend`；沪深300原始指数点位按 F50 计算 MA20/60、两日防抖，供 V1。 | 当日指数日线入库后；跟踪读器可读指数原价日线，S-01 的 F50 产出接线仓内未找到，可接 `scalars`。 `docs/strategies/feature_spec.md:330–336`、`src/backend/app/tracking/service.py:57–97`、`src/backend/app/features/pipeline.py:232–243` | 缺当日指数或不足窗口为 `null`；V1 未知时可保留技术候选信号，买入标 `KEY_DATA_MISSING`。 `src/backend/app/strategy/cards/fixtures.py:84–95`、`src/backend/app/strategy/cards/fixtures.py:165–166` | D4「证券主数据和指数名单」指数 0 行、来源待定；C10「主数据过期、指数『未找到』」已确认缺指数名单写入链，待定来源与接入方式。两项涉及指数名单；数据侧清单未覆盖沪深 300 定稿日线、F50 的 MA20/60 和两日防抖供值。 |
 | `f.limit_up_price`、`f.limit_down_price` | Decimal，原价元/股；按板块、当日制度、风险状态和有效参考价派生。另需能区分已证无涨跌幅与数据未知。 | 开盘前按当日有效段；现有日快照有盘后 `pre_close`，特征装配仓内未找到；`scalars` 可接。 `docs/strategies/feature_spec.md:1069–1070`、`config/market_rules.yaml:4–16`、`src/backend/app/marketdata/daily_snapshot.py:139–156` | 已证无涨跌幅时为 `null` 且有例外证据；未知时标缺口、暂停受影响方向的成交确认。 | 数据侧清单未覆盖当日涨跌限价派生、无涨跌幅例外及开盘前参考价的证据。 |
 | `f.limit_locked_up`、`f.limit_locked_down` | bool；同价 OHLC 等于对应原价限价且股量 >0，分买卖方向。 | 指标以当日终态为准；盘中临时状态须有独立证据；实时采集状态置空，通用 `scalars` 可接已验证派生。 `docs/strategies/feature_spec.md:1073–1074`、`src/backend/app/marketdata/realtime_collect.py:154–170`、`src/backend/app/features/pipeline.py:232–243` | 依赖未知则 `null`，保留候选信号且未确认成交；真一字按方向记 `LIMIT_LOCKED`。 | D1「实时快照」相关表 0 行，待部署、准入与开市采集，仅涉及盘中原始输入。数据侧清单未覆盖盘中方向状态及定稿一字板的派生和证明。 |
@@ -92,7 +92,7 @@
 | S-02 X1b 成交与顺延 | 收盘触发后最早下一交易日开盘卖出；停牌、连续封跌停或无可卖量逐日留阻断，到首个开盘可成交且有可卖量时按执行日开盘价；期间价回升不撤销该结构退出。终点仍不可卖记未完成退出。 `docs/strategies/T-R71/S-02_st_oversold_rebound.md:100` |
 | S-01 X1、X2 回归 | X1 验有效 K 连续窗口与等号，X2 恰等比例止损价时命中；跨除权两价同锚。沿用 FX7 与 S01-DOWN，分别见 T+1 和一字跌停阻断。另以独立开盘证据验证未成交。 `docs/strategies/cards/st_pullback_ma.md:155–159`、`docs/strategies/cards/st_pullback_ma.md:307–333`、`docs/strategies/G-STRAT-1128b/golden.yaml:8–21` |
 | S-01 X3 供值 | 先复跑给定 5 日、0.5R 的 FX8，再从虚构开盘成交、止损及逐日收盘独立生成上下文。覆盖入场日收盘、满 5 交易日时略低于 1R、恰好 1R、曾达 1R 后回落、盘中高点但收盘未达、停牌与缺 K、涨停未成交、除权、止损等于或高于入场价。单独检查 X3 真/假/未知，避免 FX8 的 X1 替代 X3 验证。 `docs/strategies/cards/st_pullback_ma.md:160–161`、`docs/strategies/cards/st_pullback_ma.md:334–360` |
-| 快照端到端 | 同一冻结输入重复运行结果一致；盘中所得同日日行在 15:00 以后仍不能作为收盘，17:10 前记录不能进入自有日快照的终态序列，17:30 后才见的数据不回填该批结论；F2 仅用 T 日 18:00 主数据定稿后的独立晚批，并检查其他必需输入晚于主数据定稿时继续等待、缺定稿证据时为 `null`、复放沿用原批次；覆盖外部归属、旧修订、预热 24/25 根有效 K，以及缺字段和真 0。 `src/backend/app/marketdata/quotes_read.py:37–64`、`src/backend/app/marketdata/daily_snapshot.py:23–25`、`src/backend/app/marketdata/daily_snapshot.py:309–335`、`docs/strategies/cards/st_pullback_ma.md:22` |
+| 快照端到端 | 同一冻结输入重复运行结果一致；盘中所得同日日行在 15:00 以后仍不能作为收盘，17:10 前记录不能进入自有日快照的终态序列，17:30 后才见的数据不回填该批结论；F2 仅用 T 日 18:00 主数据定稿后的独立晚批，并检查其他必需输入晚于主数据定稿时继续等待、17:30 批出不了终值或晚批缺定稿证据时 `F2=null`（不回退旧值、不推断）、复放沿用原批次；覆盖外部归属、旧修订、预热 24/25 根有效 K，以及缺字段和真 0。 `src/backend/app/marketdata/quotes_read.py:37–64`、`src/backend/app/marketdata/daily_snapshot.py:23–25`、`src/backend/app/marketdata/daily_snapshot.py:309–335`、`docs/strategies/cards/st_pullback_ma.md:22` |
 
 ## 5. 参数及口径出处
 
@@ -131,21 +131,21 @@
 | S-02 X1b 冻结窗口及执行 | 候选信号日及前 4 根共 5 根；退出最早次日开盘 | 仓内定义 · `docs/strategies/T-R71/S-02_st_oversold_rebound.md:96–100` |
 | 交易制度与成本配置 | 板块/风险状态限价、例外日、整手及 T+1；费率和冲击档沿有效段 | 仓内定义 · `config/market_rules.yaml:4–60`、`docs/strategies/cards/st_pullback_ma.md:25–41`；个别数值的实际适用性和费用校准按卡面证据边界 |
 | 共用资格 | G-01 上市满 30 交易日、低价 <2 元阻断；长停牌 ≥5 交易日的复牌首日入场预热 | 仓内定义 · `docs/strategies/system_components_T-R15.md:13–18`、`docs/strategies/_template.md:125–131`；F2 另用卡内 60 日 |
-| R 轨迹与锚点 | 入场日 QFQ、只用收盘、最大值从 0 起；修订不改旧账 | 未验证 · 本稿裁定建议；历史稿明列待裁定。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94`、`docs/strategies/G-STRAT-1128b/README.md:151` |
-| 持有首日、停牌与退出重试 | 首日 0、停牌计市场交易日；退出重试策略待定 | 未验证 · 本稿计日建议；历史稿明列待裁定。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94–96` |
-| 初始 S0 限价边界 | 用未截断比例价冻结 R，以限价约束执行价 | 未验证 · X2 公式与限价截断正文需裁定适用对象。 `docs/strategies/cards/st_pullback_ma.md:23`、`docs/strategies/cards/st_pullback_ma.md:110`、`docs/strategies/cards/st_pullback_ma.md:157–163` |
+| R 轨迹与锚点 | 入场日 QFQ、只用收盘、最大值从 0 起；修订不改旧账 | 未验证 · 口径已裁定，收盘与最高价两种口径的对照未验证。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94`、`docs/strategies/G-STRAT-1128b/README.md:151` |
+| 持有首日、停牌与退出重试 | 首日 0、停牌计开市日；退出逐日留证，到下一可成交开盘按实际成交价执行 | 未验证 · 口径已裁定，首日口径、停牌日按旧 R 新触发 X3 和退出重试接线未验证。 `docs/strategies/T-R71/S-01_st_pullback_ma.md:94–96` |
+| 初始 S0 限价边界 | 用未截断比例价冻结 R，以限价约束执行价 | 未验证 · R 分母已裁定，截断适用范围未验证。 `docs/strategies/cards/st_pullback_ma.md:23`、`docs/strategies/cards/st_pullback_ma.md:110`、`docs/strategies/cards/st_pullback_ma.md:157–163` |
 | 开盘可成交证据及模拟执行价格细则 | 采用可复算成交证据；具体粒度、滑点与多笔归并待定 | 未验证 · 开盘价有仓内依据，撮合证据仓内未找到。 `docs/strategies/cards/st_pullback_ma.md:20`、`docs/strategies/G-STRAT-1128b/README.md:26` |
 
-## 待裁定项
+## 裁定状态
 
-- **C1** R 用收盘还是盘中高点，是否接受入场日固定 QFQ 锚、日结逐日冻结及修订冲突处理；v4 与 1128b 现有规则仍按各求值日锚。
-- **C2** 持有首日计 0 或 1、停牌是否计入交易日时间止损、停牌日是否允许按旧 M 新触发 X3。
-- **C3** 冻结 R 的比例止损是否受当日有效限价截断，核对 X2 比较价、计划止损与实际执行价；结构止损未来升版另定。
-- **C4** t+1 开盘成交证明与价格粒度，未成交有效期是否允许例外，以及 S-01 退出遇停牌、T+1 或跌停后的重试、失效、复查顺序。
-## ⑤–⑥ 裁定状态
+依据编排者裁定 G-STRAT-ARB-1128 的①–⑥项。
 
-- **C5（已裁定）** G6 使用个人池（持仓 + 自选 + 已出建议），逐日冻结本人在当时可见的成员，按证券×交易日去重，分母与命中集合按 §2。每项统计随报分母 `n`，覆盖率取 `N`，触发率取 `E`；样本量偏小按 `small_sample` 处理。现行 `g6_history._stat` 在 `n < 30` 标 `small_sample: true`，`n < 5` 不展示数值。S-01 目标运行的接线及该阈值在个人池的统计有效性未验证。研究性收益指标另走验证。依据用户 2026-11-21 定向「不跑全市场」、编排者裁定 G-STRAT-ARB-1128 的⑤项核对、`src/backend/app/strategy/g6_history.py` 的 `_stat` 与 `_section`。
-- **C6（F2 已裁定）** F2 取 T 日 18:00 主数据批次定稿后的供值，主数据实际定稿和其他必需输入实际可见取较晚者，另冻晚批。17:30 自有日快照不得作为 F2 的同批来源，晚批结果不得回填 17:30 批次。主数据定稿可见证据不足时 F2 为 `null`；T 日新风险状态从次交易日生效。实际定稿可见时刻、晚批调度及供值接线未验证。依据编排者裁定 G-STRAT-ARB-1128 的⑥项及 `docs/strategies/cards/st_pullback_ma.md:81`。
+- **C1（已裁定）** 以入场日实际成交或有证据的模拟成交的开盘原价 E 为固定锚，自入场日用定稿收盘累计最大有利幅度，日结逐日冻结，修订保留原轨迹。v4 与 1128b 现有规则仍按各求值日锚。收盘与最高价两种口径的对照未验证。
+- **C2（已裁定）** 入场成交日计第 0 日，此后依交易所开市日计 1、2……，成交日定稿收盘可更新 R。停牌照计持有及固定 N 日观察日数，沿用此前可信最大 R，不增加有效 K；端点无有效价记缺口，日期不移动，已触发状态优先于未知。首日计日口径及停牌日按旧 R 新触发 X3 未验证。
+- **C3（已裁定）** 冻结比例初始止损 `S0 = E × (1 − p.hard_stop_pct)`、`1R = E − S0`，R 分母不截断，执行限价另算。截断适用范围未验证；结构止损未来升版另定。
+- **C4（已裁定）** 入场只在 t+1 开盘尝试一次，失败不建账、不自动顺延；新候选独立计算。已触发的退出遇阻逐日留证，到下一可成交开盘按实际成交价执行。开盘成交证据、撮合细则及 v4 退出重试接线未验证。
+- **C5（已裁定）** G6 全 A 历史体检按 §2 的逐日冻结沪深 A 股历史池验收。个人池（本人持仓、有效自选和当时已出建议的证券）仅用于影子运行诊断，按日冻结、按证券×交易日去重。非全A，不据此宣称 G6 全A体检通过。诊断报告随报分母 `n`，覆盖率取 `N`，触发率取 `E`；现行 `g6_history._stat` 在 `n < 30` 标 `small_sample: true`，`n < 5` 不展示数值。S-01 接线及该阈值在个人池的统计有效性未验证。研究性收益指标另走验证。
+- **C6（F2 已裁定）** F2 只取 T 日 18:00 主数据批次定稿后的供值，主数据实际定稿和其他必需输入实际可见取较晚者，另冻晚批。17:30 批出不了终值则 `F2=null`，不回退旧值、不推断，晚批结果不得回填 17:30 批次。晚批缺定稿可见证据时也为 `null`。T 日新风险状态从次交易日生效。实际定稿可见时刻、晚批调度、供值接线及与卡文的一致性未验证。卡面时点见 `docs/strategies/cards/st_pullback_ma.md:81`。
 - **C6（审核文案待裁定）** 审核页禁用词及定稿文案覆盖以哪份同版本检查清单为准。
 
 ## 需后端／数据确认项
