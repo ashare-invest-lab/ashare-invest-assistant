@@ -21,6 +21,7 @@ from app.schemas.enums import DataStatus, GapReason, MarketSession
 OWNER = uuid.UUID(int=167)
 CODE, SECOND, UNKNOWN = "999991.SH", "999992.SH", "999993.SH"
 NOW = dt.datetime(2026, 11, 15, 9, tzinfo=dt.UTC)
+CLOSE_AT = dt.datetime(2026, 11, 13, 7, tzinfo=dt.UTC)
 FETCHED_AT = dt.datetime(2026, 11, 13, 9, 5, tzinfo=dt.UTC)
 CLOCK = models.MarketClock(trade_date=NOW.date(), session=MarketSession.NON_TRADING_DAY)
 
@@ -103,9 +104,9 @@ def test_watchlist_reads_one_batch_and_preserves_stale_close(
     assert row.in_watchlist
     assert row.quote is not None
     assert row.quote.price == "7.8750"
-    assert row.quote.t == dt.datetime(2026, 11, 13, 7, tzinfo=dt.UTC)
+    assert row.quote.t == CLOSE_AT
     assert row.data_status is DataStatus.STALE
-    assert row.data_as_of == FETCHED_AT
+    assert row.data_as_of == row.quote.t
     payload = row.model_dump(mode="json")
     assert payload["quote"]["amount"] is None
     if pre_close is None:
@@ -240,7 +241,7 @@ def suggestion_row(data_as_of: str | None) -> SimpleNamespace:
 
 @pytest.mark.parametrize(
     "suggestion_as_of",
-    ["2026-11-12T07:00:00Z", "2026-11-13T17:00:00+09:00"],
+    ["2026-11-12T07:00:00Z", "2026-11-13T15:30:00+09:00"],
 )
 def test_review_terminal_row_as_of_keeps_older_suggestion(
     world: World, monkeypatch: pytest.MonkeyPatch, suggestion_as_of: str
@@ -255,7 +256,9 @@ def test_review_terminal_row_as_of_keeps_older_suggestion(
     assert row.suggestion is not None
     assert row.suggestion.created_at == NOW
     assert row.suggestion.top_score == 70
-    assert row.data_as_of == dt.datetime.fromisoformat(suggestion_as_of)
+    suggestion_time = dt.datetime.fromisoformat(suggestion_as_of)
+    assert suggestion_time < CLOSE_AT
+    assert row.data_as_of == suggestion_time
 
 
 def test_review_terminal_row_as_of_keeps_older_quote(
@@ -271,13 +274,13 @@ def test_review_terminal_row_as_of_keeps_older_quote(
 
     assert row.quote is not None
     assert row.suggestion is not None
-    assert row.data_as_of == FETCHED_AT
+    assert row.data_as_of == row.quote.t == CLOSE_AT
 
 
 @pytest.mark.parametrize(
     ("has_quote", "suggestion_as_of", "expected"),
     [
-        (True, None, FETCHED_AT),
+        (True, None, CLOSE_AT),
         (False, "2026-11-12T07:00:00Z", dt.datetime(2026, 11, 12, 7, tzinfo=dt.UTC)),
         (False, None, None),
     ],

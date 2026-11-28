@@ -99,7 +99,7 @@ def test_quote_close_freshness(
     assert item.data_status == status
     assert item.volume == "12300"
     assert item.amount == "101475.00"
-    assert item.data_as_of == dt.datetime.fromisoformat(fetched).isoformat()
+    assert item.data_as_of == item.t == "2026-11-13T15:00:00+08:00"
 
 
 def test_quote_query_selects_raw_volume_and_amount() -> None:
