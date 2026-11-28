@@ -22,7 +22,10 @@ from app.strategy.cards.dsl import Interpreter, parse
 
 S01_IDS = "E1 E2 E3 E4 F1 F2 V1 C1 C2 I1 X1 X2 X3".split()
 S02_IDS = "E1 E2 E3 F1 V1 C1 I1 X1 X1b X2 X3 X4".split()
-MUTATIONS = ("s01-rule", "s01-age", "s02-rsi", "s02-stop")
+MUTATIONS = (
+    "s01-rule", "s01-age", "s02-rsi", "s02-stop",
+    "s01-expr-e1", "s02-expr-e2", "s02-expr-x4",
+)
 
 
 def equal(actual, expected, where):
@@ -35,14 +38,19 @@ def block(text, name):
     return yaml.safe_load(body)
 
 
-def pullback(pack):
+def pullback(pack, tamper=None):
     text = (STRATEGIES / "cards/st_pullback_ma.md").read_text(encoding="utf-8")
+    if tamper == "s01-expr-e1":
+        text = text.replace('>= p.rs_min"', '>= p.rs_min - 0.001"')
     card, spec, validation = (block(text, k) for k in ("strategy-card", "strategy-spec", "validation"))
     for document in (card, spec):
         equal((document["key"], document["version_no"]), ("st_pullback_ma", 4), "S-01 identity")
     equal(pack["version"], spec["version_no"], "S-01 version")
     equal({k: row["default"] for k, row in spec["params_schema"].items()}, pack["defaults"], "S-01 defaults")
     equal([r["id"] for r in spec["rules"]], S01_IDS, "S-01 rules")
+    for rule in spec["rules"]:
+        key = rule["id"]
+        equal(rule.get("expr"), pack["expressions"][key], f"S-01 strategy-spec {key} expression drift")
     cases = validation["fixtures"]
     equal([c["id"] for c in cases], [f"S01-FX{i}" for i in range(1, 11)], "S-01 fixtures")
     for case in cases:
@@ -57,7 +65,7 @@ def pullback(pack):
     return card, spec, cases
 
 
-def rebound(pack, keys):
+def rebound(pack, keys, tamper=None):
     name = "S-02_st_oversold_rebound.md"
     draft = (STRATEGIES / "T-R71" / name).read_text(encoding="utf-8")
     design = (STRATEGIES / "T-R16" / name).read_text(encoding="utf-8")
@@ -69,15 +77,24 @@ def rebound(pack, keys):
         for key, value in re.findall(r"^\| (\w+) \| (?:float|int) \| ([\d.]+) \|", draft, re.M)
     }
     equal({k: row["default"] for k, row in params.items()}, pack["defaults"], "S-02 defaults")
-    rows = re.findall(r"^\| ([A-Z]\d+b?) \| ([a-z]+)[^|]* \| `([^`]+)` \|", design, re.M)
-    equal([row[0] for row in rows], S02_IDS, "S-02 cited design rules")
+    design_section = re.search(r"^## 7 规则[^\n]*\n(.*?)(?=^## |\Z)", design, re.M | re.S)
+    if design_section is None:
+        raise ValueError("S-02 T-R16 §7 missing rules: " + ", ".join(S02_IDS))
+    design_rules = design_section[1]
+    if tamper == "s02-expr-e2":
+        design_rules = design_rules.replace("<= -p.drop_5d`", "<= -p.drop_5d + 0.001`")
+    elif tamper == "s02-expr-x4":
+        design_rules = design_rules.replace(">= p.max_hold`", ">= p.max_hold - 1`")
+    rows = re.findall(r"^\| ([A-Z]\d+b?) \| ([a-z]+)[^|]* \| `([^`]+)` \|", design_rules, re.M)
+    equal([row[0] for row in rows], S02_IDS, "S-02 T-R16 §7 rule IDs")
     rules = []
     for key, role, expr in rows:
+        equal(expr, pack["expressions"][key], f"S-02 T-R16 §7 {key} expression drift")
         if key == "X1b":
             try:
                 parse(expr, keys, set(params), role, "daily_close")
             except ValueError as exc:
-                equal((expr, str(exc)), ("f.close_qfq < plan.stop_loss_qfq", "dsl_unknown_symbol"), key)
+                equal(str(exc), "dsl_unknown_symbol", "S-02 X1b")
                 continue
             raise ValueError("X1b is now parseable: revisit the frozen structural-stop cases")
         rules.append({
@@ -150,18 +167,23 @@ def check_outcomes(groups, keys):
 
 
 def main():
+    golden_path = HERE / "golden.yaml"
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--fixture", type=Path, default=HERE / "golden.yaml")
+    cli.add_argument("--fixture", type=Path, default=golden_path)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--engine-python", help="本机已有后端依赖的 Python，补验状态及执行边界")
     mode.add_argument("--outcomes", action="store_true", help="在当前解释器内强制核对完整求值器输出")
     cli.add_argument("--tamper", choices=MUTATIONS, help="篡改内存中的单项，预期 exit 1")
     args = cli.parse_args()
     pack = yaml.safe_load(args.fixture.read_text(encoding="utf-8"))
+    if args.fixture != golden_path:
+        frozen = yaml.safe_load(golden_path.read_text(encoding="utf-8"))
+        for card in ("s01", "s02"):
+            pack[card]["expressions"] = frozen[card]["expressions"]
     registry = (STRATEGIES / "feature_spec.md").read_text(encoding="utf-8")
     keys = set(re.findall(r"^  - \{feature_key: (f\.\w+),", registry, re.M))
-    one = pullback(pack["s01"])
-    two = rebound(pack["s02"], keys)
+    one = pullback(pack["s01"], args.tamper)
+    two = rebound(pack["s02"], keys, args.tamper)
     if args.tamper == "s01-rule":
         one[2][0]["expect"]["rule_ids_passed"].remove("E3")
     elif args.tamper == "s01-age":

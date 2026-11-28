@@ -3,6 +3,21 @@ s01:
   version: 4
   defaults: {rs_min: 0.15, touch_pct: 0.01, shrink_ratio: 0.7, exit_confirm_days: 2,
              hard_stop_pct: 0.08, time_stop: 5, min_amount: 50000000.0, min_list_days: 60, slippage_bp: 10.0}
+  # 正式卡 v4 的 strategy-spec，按规则 ID 冻结 DSL 文本。
+  expressions:
+    E1: "pct_change(f.close_qfq, 20) >= p.rs_min"
+    E2: "ma(f.close_qfq, 5) > ma(f.close_qfq, 10) and ma(f.close_qfq, 10) > ma(f.close_qfq, 20)"
+    E3: "f.low_qfq <= ma(f.close_qfq, 10) * (1 + p.touch_pct) and f.close_qfq >= ma(f.close_qfq, 10)"
+    E4: "f.amount < ma(f.amount, 5) * p.shrink_ratio"
+    F1: "ma(f.amount, 20) >= p.min_amount"
+    F2: "f.list_days >= p.min_list_days"
+    V1: "f.market_regime_idx == 'downtrend'"
+    C1: "pct_change(f.close_qfq, 1) < -0.05"
+    C2: "f.amount > ma(f.amount, 20) * 1.5"
+    I1: "ma(f.close_qfq, 5) < ma(f.close_qfq, 10)"
+    X1: "f.close_qfq < ma(f.close_qfq, 10) for p.exit_confirm_days days"
+    X2: "f.close_qfq <= plan.entry_price_qfq * (1 - p.hard_stop_pct)"
+    X3: "ctx.holding_days >= p.time_stop and ctx.max_r_reached < 1"
   # 卡内 S01-FX1 至 FX10 全部复用。FX3 只有十根有效 K。
   unknowns: {S01-FX3: [E1, F1, C2]}
   extra:
@@ -23,8 +38,22 @@ s02:
   draft: T-R71
   defaults: {rsi_os: 30.0, drop_5d: 0.08, stop_pct: 0.03, tp_pct: 0.06, rsi_exit: 55.0,
              max_hold: 5, min_amount: 50000000.0, min_list_days: 60, slippage_bp: 10.0}
-  # §7 无正式版本号。锁定当前规则段，变动后须重新核对其引用的 v1 表达式。
+  # 锁定无正式版本号的 T-R71 §7 草稿规则段。
   rules_sha256: 4e1bac247e96cb50ce02fbc55292e21e1d467954cbbc2f84551085ae76c2ff08
+  # T-R71 §7 引用的 T-R16 §7，按规则 ID 冻结 DSL 文本。
+  expressions:
+    E1: "f.rsi14 < p.rsi_os within 3 days"
+    E2: "pct_change(f.close_qfq, 5) <= -p.drop_5d"
+    E3: "f.close_qfq > ref(f.high_qfq, 1)"
+    F1: "f.amount_20d_avg >= p.min_amount and f.list_days >= p.min_list_days"
+    V1: "f.market_regime == 'downtrend'"
+    C1: "f.close_qfq < ref(f.close_qfq, 1) and f.amount > f.amount_20d_avg * 1.5"
+    I1: "f.close_qfq < ref(lowest(f.low_qfq, 5), 1)"
+    X1: "f.close_qfq <= plan.entry_price_qfq * (1 - p.stop_pct)"
+    X1b: "f.close_qfq < plan.stop_loss_qfq"
+    X2: "f.close_qfq >= plan.entry_price_qfq * (1 + p.tp_pct)"
+    X3: "f.rsi14 > p.rsi_exit and f.close_qfq < ref(f.close_qfq, 1)"
+    X4: "ctx.holding_days >= p.max_hold"
   inputs:
     features: {f.list_days: 60, f.amount_20d_avg: 50000000, f.market_regime: range, f.is_suspended: false,
                f.limit_locked_up: false, f.limit_locked_down: false, f.limit_up_price: 99, f.limit_down_price: 81}
