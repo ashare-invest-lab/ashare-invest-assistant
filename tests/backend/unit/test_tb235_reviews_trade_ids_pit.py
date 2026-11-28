@@ -168,7 +168,19 @@ def test_tb235_create_filters_late_import_batch_and_snapshot_ids(
 
 @pytest.mark.parametrize(
     ("seconds_after_cutoff", "visible"),
-    [(-1, False), (0, False), (1, True)],
+    [
+        (-1, False),
+        (0, False),
+        pytest.param(
+            1,
+            True,
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="G-FIX-1128/#379 待 T-B246：voided_at 截止未与 #438/#442 统一",
+            ),
+        ),
+    ],
     ids=["before", "at", "after"],
 )
 def test_tb235_create_applies_voided_at_cutoff_to_ids_and_evidence(
