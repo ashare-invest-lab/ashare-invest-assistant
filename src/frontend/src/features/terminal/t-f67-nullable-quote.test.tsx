@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import type { TerminalRow } from '../../api/types';
 import { WatchTable } from './WatchTable';
@@ -38,9 +38,11 @@ describe('T-F67 TerminalQuote nullable fields', () => {
     );
 
     const table = await screen.findByTestId('watch-table');
-    expect(table.querySelector('.ag-row [col-id="price"]')).toHaveTextContent('10.24');
-    expect(table.querySelector('.ag-row [col-id="chg"]')).toHaveTextContent('—');
-    expect(table.querySelector('.ag-row [col-id="amount"]')).toHaveTextContent('—');
-    expect(within(table).getAllByText('—').length).toBeGreaterThanOrEqual(2);
+    await waitFor(() => {
+      expect(table.querySelector('.ag-row [col-id="price"]')).toHaveTextContent('10.24');
+      expect(table.querySelector('.ag-row [col-id="chg"]')).toHaveTextContent('—');
+      expect(table.querySelector('.ag-row [col-id="amount"]')).toHaveTextContent('—');
+      expect(within(table).getAllByText('—').length).toBeGreaterThanOrEqual(2);
+    });
   });
 });
