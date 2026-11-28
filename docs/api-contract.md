@@ -21,6 +21,7 @@
 - T-A231（2026-11-21，不升版本）：补充 `/securities/{code}` 首导未完成错误口径与 `/quotes` 闭市日收盘回落 freshness 口径。
 - T-A215（2026-11-21）：§7.5 将 `/restrictions` 的目标可见性、`until`、响应投影、删除重查与 PIT 口径定稿，幂等沿用 §1.3，不新增错误码或公共枚举。
 - T-A215 第2轮（2026-11-21）：统一 §7.5 与 T-A209 的 PIT 口径；明确已删除限制重复 DELETE 的 `200`、原 `removed_at` 与无事件幂等语义；补充按 `target_type` 的删除重查关联、行锁、保留与释放规则；主线尚未实现 restrictions 路由的现状改为未验证。
+- T-A241（2026-11-22，不升版本）：收口 RV-03 复盘与模拟跟踪边界、RV-04 RC6 启用时保留三个未接通 gap，已触发为 `triggered`、无触发且有缺口为 `unknown`，RV-05 区分 T+1 卖出执行下界、N 日收盘观察端点与 RC1 触发时点、RV-06 `voided_at` 截止与费用快照要求；不新增枚举、原因码或错误码。RV-03/04/05/06 以本条为准，重叠条款交叉引用 PR #419（T-A238）。
 - T-A238（2026-11-22）：补齐 RT-03/RT-04、MK-01/MK-03/MK-04、RS-02/RS-03/RS-04、RV-03/RV-04/RV-06 的时点、来源、冷却、风控与复盘口径，并为每个受影响入口列验收。RS-02 新增公共原因码 `SAME_TEMPLATE_COOLDOWN`（公共枚举变更），以专用码表达同模板冷却窗口。RT-04 仅引用 PR #405 的待合入语义。以上为契约要求，逐入口实现和测试仍按验收清单核实，未宣称主线已实现。
 
 ### v0.2.10（2026-11-19，A2b：明确停牌的 K 线缺口与日报说明）
@@ -1242,7 +1243,7 @@ evidence: Evidence[]
 | `ReviewDetail.evidence` | `Evidence[]`，证据 ID 只在本详情内解析；无证据为 `[]` |
 | `ReviewVersion.id` | `string(uuid)`，必填 |
 | `ReviewVersion.version_no` | `int`，≥1，无单位；同一复盘从 1 连续递增 |
-| `ReviewVersion.plan_version_ids`, `trade_ids` | `string(uuid)[]`，必填；分别为本人计划版本和未作废本人成交，空集为 `[]` |
+| `ReviewVersion.plan_version_ids`, `trade_ids` | `string(uuid)[]`，必填；分别为本人计划版本，以及版本保存时点（`calculation_as_of`）尚未作废的本人成交 ID 快照；之后作废不改写已冻结版本的 `trade_ids`，GET 旧版本仍按快照显示这些引用，空集为 `[]` |
 | `ReviewVersion.snapshot_id` | `string(uuid) \| null`；新版本应有不可变快照，历史缺快照时保留 `null` |
 | `ReviewVersion.lessons` | `string \| null`，用户笔记，无单位 |
 | `ReviewVersion.tags` | `string[]`，用户标签，无单位；无标签为 `[]` |
@@ -1277,7 +1278,7 @@ evidence: Evidence[]
 
 **口径状态：未定稿。** 四项结果指标的详细定义待「实际成交复盘口径卡」批准并入库后另行修订本节；[T-R103 卡](./strategies/T-R103/review_tracking_metrics.md)（lifecycle: draft，且以模拟跟踪为主）只作参考，不是本节依据。定稿前后端对四项指标一律返回 `value=null`、`n=0`（口径未定稿不计任何样本，不按候选口径预计数），`small_sample=true`（按 n<30 规则），并在对应的 `ReviewSummary.gaps`、`ReviewDetail.gaps` 或 `ReviewVersion.gaps` 中记 `outcome_metrics.<指标名>`/`no_source`；以下为定稿后必须遵守的约束。`holding_return` 使用同一复权口径的入场与退出端点，`benchmark_return` 使用同一时点和窗口的基准端点，`excess_return = holding_return - benchmark_return`，`max_drawdown` 按窗口内逐日路径峰值计算，不对各笔回撤简单平均。费用、现金流、分红、未平仓或行业基准任一输入不可追溯时，保留可计算字段，其余 `value=null` 并记录缺口，不用模拟跟踪结果替代实际成交。
 
-`calculation_as_of`：`string(datetime)`，服务端内部字段，取版本保存时的服务器时刻，冻结在该版本 `data_snapshots.items.calculation_as_of`，对外不返回。成交的 `available_at = max(traded_at, trades.created_at, import_batches.committed_at)`，后者仅当 `trades.import_batch_id` 非空时参与。`traded_at` 为 null 时按该成交 `trade_date` 北京时间 15:00 取值参与比较（同 `src/backend/app/feedback/plans.py:execution`），执行时点同此回退。导入批次不属本人/本账户、不存在或 `committed_at` 为空时，该成交不可见，并在对应对象平铺 `gaps` 记 `{key:"trades.import_commit_unproven", reason:"no_source"}`；口径与 `src/backend/app/feedback/plan_source.py` 中计划成交投影（`max(created_at, committed_at)`，未证提交即跳过）一致。已作废（`voided_at` 非空）或非 execution 成交不纳入，沿用现文。每个指标只纳入 `available_at <= calculation_as_of` 且已到达窗口端点的数据，`as_of` 截断后不因当前时钟已收盘而放行旧盘中或未来修订数据。`n` 只计入有效、已结束且必需端点齐全的观测；`n<5` 时 `value=null`，`5≤n<30` 时保留十进制值并 `small_sample=true`，`n≥30` 时 `small_sample=false`。未知、缺失和不可成交不转成 0，不伪造样本数。版本快照冻结当时的计划、成交、证据和指标，后续数据只能生成新版本。对外只给 `data_as_of`。`Stat` 沿用 §5 共享结构，**不带 `gaps`**；指标缺口一律写入 `ReviewSummary.gaps`、`ReviewDetail.gaps` 或 `ReviewVersion.gaps`，`key` 写 `outcome_metrics.<指标名>`，`reason` 只用 §3 `gap_reason`（T-R109 裁定）。
+`calculation_as_of`：`string(datetime)`，服务端内部字段，取版本保存时的服务器时刻，冻结在该版本 `data_snapshots.items.calculation_as_of`，对外不返回。成交的 `available_at = max(traded_at, trades.created_at, import_batches.committed_at)`，后者仅当 `trades.import_batch_id` 非空时参与。`traded_at` 为 null 时按该成交 `trade_date` 北京时间 15:00 取值参与比较（同 `src/backend/app/feedback/plans.py:execution`），执行时点同此回退。导入批次不属本人/本账户、不存在或 `committed_at` 为空时，该成交不可见，并在对应对象平铺 `gaps` 记 `{key:"trades.import_commit_unproven", reason:"no_source"}`；口径与 `src/backend/app/feedback/plan_source.py` 中计划成交投影（`max(created_at, committed_at)`，未证提交即跳过）一致。保存时已作废（`voided_at <= calculation_as_of`）或非 execution 成交不纳入。每个指标只纳入 `available_at <= calculation_as_of` 且已到达窗口端点的数据，`as_of` 截断后不因当前时钟已收盘而放行旧盘中或未来修订数据。`n` 只计入有效、已结束且必需端点齐全的观测；`n<5` 时 `value=null`，`5≤n<30` 时保留十进制值并 `small_sample=true`，`n≥30` 时 `small_sample=false`。未知、缺失和不可成交不转成 0，不伪造样本数。版本快照冻结当时的计划、成交、证据和指标，后续数据只能生成新版本。对外只给 `data_as_of`。`Stat` 沿用 §5 共享结构，**不带 `gaps`**；指标缺口一律写入 `ReviewSummary.gaps`、`ReviewDetail.gaps` 或 `ReviewVersion.gaps`，`key` 写 `outcome_metrics.<指标名>`，`reason` 只用 §3 `gap_reason`（T-R109 裁定）。
 
 错误码只复用 §4 既有表：参数或关联不一致为 `400 VALIDATION_ERROR`，不存在或非本人资源为 `404 NOT_FOUND`，未开放方法为 `405 METHOD_NOT_ALLOWED`，幂等键冲突为 `409 IDEMPOTENCY_CONFLICT`，乐观并发冲突为 `409 VERSION_CONFLICT`。本节不新增错误码。
 
@@ -1290,22 +1291,29 @@ evidence: Evidence[]
 ③ `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions[/{n}]`：只读冻结快照，平铺三字段存在且与快照一致，不按当前时钟重算可见性。
 ④ 手工录入成交（`import_batch_id` 为空）：`available_at=max(traded_at, created_at)`，行为不变。
 
-**RV-03 复盘与模拟跟踪边界**：`ReviewOutcomeMetrics` 只代表本人实际成交，四项指标在口径定稿前固定为 `value=null`、`n=0`、`small_sample=true` 并带既有 `outcome_metrics.<指标>/no_source`。`TrackingResult` 只代表模拟跟踪，界面必须标注“模拟，不代表实际收益”。两者不得互填。复盘/跟踪聚合的 `profit_loss_ratio` 按 §7.11.3 T-A27② 取 `return_pct` 毛收益，净费用口径不在本契约中。
+**RV-03 边界**：`ReviewOutcomeMetrics`（`holding_return`、`benchmark_return`、`excess_return`、`max_drawdown`）只代表本人实际成交。定稿前四项固定为 `value=null`、`n=0`、`small_sample=true`，并带 `outcome_metrics.<指标名>/no_source`。`TrackingResult` 只代表模拟跟踪，界面标注“模拟，不代表实际收益”。两者数据集与状态机独立，不得互填，`TrackingResult` 的样本数不得计入 `n`。
+
+模拟跟踪聚合的 `profit_loss_ratio` 见 §7.11.3 T-A27②，使用毛 `return_pct`。
 
 RV-03 验收（按入口）：
 
-- `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions[/{n}]`：断言实际成交指标只读冻结复盘快照，定稿前为 null+gap，不读取模拟结果。
-- `GET /suggestions/{id}/tracking`：断言结果只投影 `TrackingResult`，显示模拟免责，`profit_loss_ratio` 只聚合毛 `return_pct`。
+- `GET /reviews`：对每条 `ReviewSummary` 只验顶层 `data_status` 与 `gaps`，定稿前核对四项指标各自的 `outcome_metrics.<指标名>/no_source`。
+- `GET /reviews/{id}` 的 `current_version` 与 `GET /reviews/{id}/versions[/{n}]` 的版本对象：核对冻结快照中的四项 `outcome_metrics`，定稿前每项均为 `value=null`、`n=0`、`small_sample=true`，对应 gap 见对象的平铺 `gaps`，不读取模拟结果。
+- `GET /suggestions/{id}/tracking`：`results[]` 只投影 `TrackingResult` 并展示模拟免责。
 - `tracking.engine/service`：断言模拟与实际成交使用独立输入、样本数不互填，缺证据不转零。
-- 复盘前端：断言实际指标和模拟跟踪分开呈现，并保留 null、gap 与“模拟，不代表实际收益”文案。
+- 复盘前端：实际成交与模拟跟踪分开呈现。
 
-**RV-06 复盘时点与费用快照**：本条精化 §7.8.4 原有作废判定。版本持久化时冻结 `calculation_as_of`，只纳入 `available_at <= calculation_as_of` 且在该时点尚未作废的 execution 成交，即 `voided_at` 为空或晚于截止时刻。截至时点已作废的成交排除。费用、费率快照字段及其形状【未验证】必须随版本证据保存，缺证据时相应指标为 `null` 并记既有 `no_source`，不得从模拟跟踪反推实际费用或收益。
+**RV-06 作废与费用快照**：版本保存时只纳入 `available_at <= calculation_as_of` 且在该时点尚未作废的 execution 成交，即 `voided_at` 为 null 或 `voided_at > calculation_as_of`；`voided_at <= calculation_as_of` 的成交排除。已冻结的旧版本不因之后的作废而改变，作废后的再计算只能写新版本。费用、费率快照（`fee_total`、`net_amount` 及适用费率）必须随版本证据保存；其持久化字段与形状【未验证，需后端】。缺证据时依赖费用的指标为 null 并记既有 `no_source`，不得从模拟跟踪或当前费率反推实际费用。
+
+本条明确上文的作废判定以 `calculation_as_of` 为截止。版本 `trade_ids` 冻结保存时可见且尚未作废的关联 execution 成交 ID，事后作废时旧版本仍按原快照显示。
 
 RV-06 验收（按入口）：
 
-- `POST /reviews`、`POST /reviews/{id}/versions`：断言保存时冻结 `calculation_as_of`，按 `available_at` 和 `voided_at` 截止关系筛选成交，旧版本不可变。
-- `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions[/{n}]`：断言四个复盘读取入口只投影冻结快照，费用/费率缺证为 null+`no_source`，不因当前时钟重算。
-- `reviews.service`、`feedback.plan_source`：断言导入批次 `committed_at` 继续参与 `available_at`，作废时点和费用证据可追溯，模拟结果不作为回退来源。
+- `POST /reviews`、`POST /reviews/{id}/versions`：核对截止时点前后作废成交的纳入规则，且旧版本不变。
+- 成交在版本保存后作废：`GET /reviews/{id}/versions/{n}`（及对应旧版本详情）的 `trade_ids` 仍包含该成交 ID，页面/投影按快照显示该引用；新版本按 `voided_at <= calculation_as_of` 排除该成交。
+- 缺费用/费率快照时，依赖费用的指标为 `null` 并记既有 `no_source`。
+- `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions`、`GET /reviews/{id}/versions/{n}`：只读冻结快照。
+- `reviews.service` 与 `feedback.plan_source`：可见性与作废判定一致。导入批次 `committed_at` 参与 `available_at`，作废时点与费用证据可追溯。
 
 ### 7.9 管理端（🛡；非管理员（含未登录）访问任何 `/admin/*` 一律返回 404，不暴露其存在，见 §1.3）
 | 方法 | 路径 | 说明 |
@@ -1431,13 +1439,13 @@ RV-06 验收（按入口）：
 - 当前评价不能回写历史建议；建议仍读取生成时的风控标记与 gap。实际风控事件由业务作业幂等写入，复用 §7.5 的 RiskEvent，不增加第二套事件状态机。
 - **T-A33（R4）**：`RiskEvaluation` 的 `DataStatusBlock.data_as_of` 取参与判定各输入时点中**最早**的非空值，全空为 null（同 T-A29 日报口径，不取最新、不取 evaluated_at）。
 
-**RV-04 RC6 未接通检查**：`feedback.plans._assess` 产出的三个稳定 gap key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`【未验证】。对应 `RiskEvaluation.controls[RC6].state` 固定为 `unknown`，不得写成 `ok` 或 `disabled`，也不得进入候选可执行结论或被投影为已通过原因。原因投影沿用既有原因状态和错误码，不新增 HTTP 错误码。
+**RV-04 RC6 未接通检查**：`feedback.plans._assess` 对不在 `SUPPORTED={"opposite_side","qty_over_plan"}` 的检查产出 gap key 前缀 `plan_check_not_connected:`。当前稳定的三个 key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`（见 `src/backend/app/feedback/plans.py` 的 `_assess`）。RC6 启用时，只要有已知触发（selected flag），`RiskEvaluation.controls[RC6].state` 就为 `triggered`，并保留触发 flag 与所有已有 gap，包括这三项未接通检查的 gap。无已知触发且检查仍有缺口时，状态为 `unknown`。这两种情形均不得写成 `ok` 或 `disabled`。状态优先级见 `src/backend/app/risk/evaluation.py`，主线自检 `src/backend/selfchecks/test_p2n08_plans.py::test_existing_evaluation_adapter_bindings_disabled_and_partial_not_ok` 断言 `triggered` 与三个 gap 共存。只复用既有 gap_reason（如 `no_source`）与错误码，不新增枚举或 HTTP 错误码。
 
 RV-04 验收（按入口）：
 
-- `RiskEvaluation.controls[RC6]`：断言三个 gap key 稳定、状态为 `unknown`，不生成通过 flag。
-- 候选原因投影、`GET /candidate-signals`、`GET /non-executable-reasons`：断言 RC6 未接检查保留 gap，不能把 unknown 转为可执行或 `ok`。
-- `POST /non-executable-reasons/{id}/release`：断言沿既有 `machine_checkable` 规则处理，不新增错误码或手动解除路径。
+- `GET /risk-controls/evaluation`：启用 RC6 并包含上述三个未接通检查时，无触发则断言 `unknown` 与三个 gap key；另有触发则断言 `triggered`、对应 flag 与同样的三个 gap key。
+- 候选原因投影、`GET /candidate-signals`、`GET /non-executable-reasons`：核对两种情形均保留对应 gap。`unknown` 不得投影为可执行或已通过；`triggered` 时仍按既有触发规则阻断候选并保留触发原因。
+- `POST /non-executable-reasons/{id}/release`：沿既有 `machine_checkable` 规则处理。
 
 **RS-03 止损后冷静期（T-A26 RC1 事件链）**：仅当 `cooling_off_after_stop.enabled=true` 时，`risk.rc1` 产生的止损事件才由 `risk.events/worker` 创建限制。`days=3` 按交易日计算，原因码为 `COOLING_OFF`。限制原因携带来源 `risk_event_id` 与到期交易日 15:00（北京时间）的 `release_condition`【未验证】。自动到期解除，不改变候选动作。开关关闭时只保留 RC1 事件，不创建限制、不阻断候选。默认 `enabled=false`、`days=3` 沿 `config/risk_controls.yaml`。
 
@@ -1479,7 +1487,15 @@ RS-04 验收（按入口）：
 
 `TrackingResult`：`{strategy_version_id: uuid, instance_id: uuid|null, action: action, horizon_days: 1|5|20, state: "pending"|"complete"|"untradable"|"excluded"|"unavailable", entry_at: datetime|null, entry_price: string(decimal)|null, exit_at: datetime|null, exit_price: string(decimal)|null, benchmark_code: string, benchmark_entry_price: string(decimal)|null, benchmark_exit_price: string(decimal)|null, return_pct: string(decimal)|null, benchmark_return_pct: string(decimal)|null, excess_pct: string(decimal)|null, max_drawdown_pct: string(decimal)|null, max_runup_pct: string(decimal)|null, direction_correct: boolean|null, invalidation_triggered_at: datetime|null, exclusion_reason: string|null, price_basis: "qfq", cost_applied: boolean, evidence: Evidence[], evidence_ids: string[], gaps}`。
 
-RV-03 在本节的边界：`TrackingResult` 与 `ReviewOutcomeMetrics` 使用不同数据集和状态机。`profit_loss_ratio` 只按 T-A27② 的毛 `return_pct` 聚合，页面沿 §7.8.4 标示模拟结果，逐入口验收见该节。
+**RV-05 时点边界**：T+1 可卖日下界只约束真实或模拟卖出执行时点与持仓 `sellable_qty`，不得用于信号触发、观察起点、命中判定或 RC1 事件时点。按 `docs/plan.md` §2.8 与 `src/backend/app/tracking/engine.py`，`TrackingResult.exit_at` 是建议生成后第 N 个交易日收盘的观察端点，不受可卖日约束。盘后生成的买入建议在下一交易日开盘模拟买入，T+1 区间收益观察至买入当日收盘，早于按买入日起算的可卖日。RC1 触发沿 §7.11.2 T-A26 第 2 点（不复权、盘中新鲜最新价、收盘后当日 low/high 补判、同日两者都满足按止损、事件时点为价格时间戳或当日 15:00 北京时间），买入当日的触发不得因 T+1 延后或漏记。独立 `sellable_at` 字段主线未有，本契约不新增字段，标“需后端，未验证”。
+
+RV-05 验收（按入口）：
+
+- `risk.rc1`：核对买入当日盘中或收盘补判的触发事件时点。
+- tracking engine：断言观察端点 `exit_at` 仍为建议生成后第 N 个交易日收盘，盘后买入建议的 T+1 观察止于模拟买入当日收盘，并保留 `t1.*` 证据与 gap。
+- 真实或模拟卖出执行：断言执行时点不早于按买入日起算的可卖日。
+
+本节遵守 §7.8.4「RV-03 边界」；`TrackingResult` 只用于模拟跟踪并保留“模拟，不代表实际收益”免责。模拟跟踪聚合的 `profit_loss_ratio` 沿 T-A27② 取毛 `return_pct`，`cost_applied=false` 时不得称净收益。净费用口径（佣金、印花税、过户费）不在本契约，仍为研究候选口径，以 PR #408 `docs/strategies/T-R116/review-metrics.md` 为准且标未验证。
 
 - 每策略版本/建议/跟踪期唯一；停牌、一字板、forced_hold、wait 的排除与方向定义按 plan §2.8，不把 sell/reduce 的标的区间收益强行取反；缺基准只把相关结果置 null + gap。pending 表示尚未到期；unavailable 表示到期但缺计算所需数据；untradable/excluded 必有 exclusion_reason，不进入有效样本 n。价格依据列入本条 result 的 evidence，evidence_ids 必须能解析；可成交性使用不复权实际价格，收益及 entry/exit_price 使用同一 as-of 的 qfq 序列，原价与复权价分开留证。分钟线若无可核实的复权衔接依据，该项 unavailable + gap，不混用 raw/qfq 或生成时参考价与模拟入场价。
 - `results` 是**单条观测**，其十进制结果是 §5.1“统计收益使用 Stat”的明确草案例外，不是胜率/业绩聚合；界面必须写“模拟，不代表实际收益”。旧 t1/t5/t20 保留 Stat 约束，不能把 n 虚增到 5 来显示单样本；新前端读 results。策略聚合继续只用 Stat，n<5 为 null、n<30 标 small_sample。
