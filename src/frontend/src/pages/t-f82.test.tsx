@@ -97,14 +97,66 @@ describe('T-F82 stream consumption', () => {
     expect(isQuoteStale('2026-11-02T10:30:00+08:00', { now: '2026-11-02T10:31:00+08:00', session: 'morning' })).toBe(true);
     expect(isQuoteStale('2026-11-02T11:29:00+08:00', { now: '2026-11-02T12:30:00+08:00', session: 'lunch_break' })).toBe(true);
     expect(isQuoteStale('2026-11-02T15:00:00+08:00', { now: '2026-11-02T15:00:20+08:00', session: 'closed' })).toBe(false);
-    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:20:00+08:00', session: 'call_auction', tradeDate: '2026-11-02' })).toBe(false);
-    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-11-02' })).toBe(false);
+    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:20:00+08:00', session: 'call_auction', tradeDate: '2026-10-30' })).toBe(false);
+    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-10-30' })).toBe(false);
     expect(isQuoteStale('2026-09-30T14:59:29+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
     expect(isQuoteStale('2026-09-30T14:59:30+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(false);
     expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(false);
     expect(isQuoteStale('2026-09-30T00:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
+    expect(isQuoteStale('2026-09-28T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
     expect(isQuoteStale('2026-11-02T09:00:00+08:00', { now: '2026-11-02T09:31:00+08:00', session: 'pre_open', tradeDate: '2026-11-02' })).toBe(true);
     expect(isQuoteStale('2026-11-02T09:15:00+08:00', { now: '2026-11-02T09:46:00+08:00', session: 'call_auction', tradeDate: '2026-11-02' })).toBe(true);
+  });
+
+  it.each([
+    ['pre_open', '2026-10-08T09:00:00+08:00'],
+    ['call_auction', '2026-10-08T09:20:00+08:00'],
+  ] as const)('%s 跨假期按快照交易日比较，缺少上一开市日时按 now 计龄', (session, now) => {
+    const priorDay = { now, session, tradeDate: '2026-09-30' };
+    expect(isQuoteStale('2026-09-28T15:00:00+08:00', priorDay)).toBe(true);
+    expect(isQuoteStale('2026-09-30T00:00:00+08:00', priorDay)).toBe(true);
+    expect(isQuoteStale('2026-09-30T15:00:00+08:00', priorDay)).toBe(false);
+
+    const currentDay = { now, session, tradeDate: '2026-10-08' };
+    expect(isQuoteStale('2026-09-28T15:00:00+08:00', currentDay)).toBe(true);
+    expect(isQuoteStale('2026-09-30T15:00:00+08:00', currentDay)).toBe(true);
+    expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now, session })).toBe(true);
+  });
+
+  it('盘前快照的无效日期不得被归一化成收盘参考日', () => {
+    expect(isQuoteStale('2026-03-02T15:00:00+08:00', {
+      now: '2026-03-03T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-02-30',
+    })).toBe(true);
+  });
+
+  it.each([
+    { tradeDate: '2026-10-08', time: '2026-09-25T15:00:00+08:00', status: 'stale' },
+    { tradeDate: '2026-09-30', time: '2026-09-25T15:00:00+08:00', status: 'stale' },
+    { tradeDate: '2026-09-30', time: '2026-09-30T15:00:00+08:00', status: 'fresh' },
+  ] as const)('盘前 SSE 快照交易日 $tradeDate，行情 $time 更新为 $status', ({ tradeDate, time, status }) => {
+    const qc = new QueryClient();
+    const row = TERMINAL_ROWS.find((item) => item.quote)!;
+    const serverTime = '2026-10-08T09:00:00+08:00';
+    const before = { ...row, quote: null, data_status: 'fresh' as const };
+    const snapshot = {
+      account_id: null, server_time: serverTime, trade_date: tradeDate, session: 'pre_open',
+      account: null, rows: [before], truncated: false, unread_notifications: 0,
+    } satisfies TerminalResponse;
+    qc.setQueryData<TerminalResponse>(['terminal', 'all'], snapshot);
+    qc.setQueryData<TodayResponse>(['today'], {
+      server_time: serverTime, trade_date: tradeDate, session: snapshot.session,
+      focus: { items: [before], more: false },
+    } as unknown as TodayResponse);
+    qc.setQueryData<QuoteItem>(['quotes', row.security_code], { ...STALE_QUOTE_EXAMPLE.item, t: null, data_status: 'fresh' });
+
+    const event = quoteEvent(row.security_code);
+    event.data.items[0].t = time;
+    event.data.data_as_of = time;
+    applyStreamEvent(qc, event);
+
+    expect(qc.getQueryData<TerminalResponse>(['terminal', 'all'])!.rows[0]).toMatchObject({ data_status: status, quote: { t: time } });
+    expect(qc.getQueryData<TodayResponse>(['today'])!.focus.items[0]).toMatchObject({ data_status: status, quote: { t: time } });
+    expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: status, t: time });
   });
 
   it('/quotes 条件读取返回 304，复用 ETag', async () => {

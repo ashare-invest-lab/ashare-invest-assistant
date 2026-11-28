@@ -8,6 +8,7 @@ export interface QuoteFreshnessOptions {
   /** 以服务端快照时点或测试时点作为观察时刻，避免用客户端收到帧的时间前视。 */
   now?: Date | string;
   session?: string;
+  /** 服务端快照的 trade_date，与 now 来自同一快照。 */
   tradeDate?: string;
   staleThresholdS?: number;
 }
@@ -21,29 +22,26 @@ function localParts(now: Date): { date: string; minutes: number } {
 }
 
 function isDateString(value: string | undefined): value is string {
-  return value !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(value);
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 
 function atClose(day: string | undefined): number | null {
   if (!isDateString(day)) return null;
   const parsed = Date.parse(`${day}T15:00:00+08:00`);
-  return Number.isFinite(parsed) ? parsed : null;
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === day ? parsed : null;
 }
 
-function referenceTime(now: Date, session?: string, tradeDate?: string, quoteAt?: number): number | null {
+function referenceTime(now: Date, session?: string, tradeDate?: string): number | null {
   const local = localParts(now);
-  const quoteDay = quoteAt === undefined ? undefined : localParts(new Date(quoteAt)).date;
   const day = isDateString(tradeDate) ? tradeDate : local.date;
   const minutes = local.minutes;
   if (session === 'lunch_break' || (!session && minutes >= 11 * 60 + 30 && minutes < 13 * 60)) return Date.parse(`${day}T11:30:00+08:00`);
   if (session === 'closed' || (!session && minutes >= 15 * 60)) return Date.parse(`${day}T15:00:00+08:00`);
-  if (session === 'call_auction' || session === 'pre_open' || session === 'non_trading_day' || (!session && minutes < 9 * 60 + 30)) {
-    // 非交易日的 trade_date 是后端给出的最近开市日，直接作为收盘参考。
-    if (session === 'non_trading_day') return atClose(isDateString(tradeDate) ? tradeDate : undefined);
-    // 交易日盘前只接受行情项已给出的日期作为上一开市日，不在前端推算日历。
-    if (isDateString(tradeDate) && quoteDay !== undefined && quoteDay < tradeDate) return atClose(quoteDay);
-    // 缺少上一开市日时由调用方按 now 计龄，保持保守口径。
-    return null;
+  // 非交易日的 trade_date 是后端给出的最近开市日，直接作为收盘参考。
+  if (session === 'non_trading_day') return atClose(tradeDate);
+  if (session === 'call_auction' || session === 'pre_open' || (!session && minutes < 9 * 60 + 30)) {
+    // 盘前仅在快照明确给出早于观察日的交易日时使用其收盘时点。
+    return day < local.date ? atClose(day) : null;
   }
   return now.getTime();
 }
@@ -55,7 +53,7 @@ export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): b
   if (!Number.isFinite(quoteAt)) return false;
   const now = options.now === undefined ? new Date() : new Date(options.now);
   if (!Number.isFinite(now.getTime())) return false;
-  const reference = referenceTime(now, options.session, options.tradeDate, quoteAt) ?? now.getTime();
+  const reference = referenceTime(now, options.session, options.tradeDate) ?? now.getTime();
   const threshold = options.staleThresholdS ?? QUOTE_STALE_THRESHOLD_S;
   return Number.isFinite(reference) && reference - quoteAt > Math.max(0, threshold) * 1000;
 }
