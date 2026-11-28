@@ -22,7 +22,7 @@
 - T-A215（2026-11-21）：§7.5 将 `/restrictions` 的目标可见性、`until`、响应投影、删除重查与 PIT 口径定稿，幂等沿用 §1.3，不新增错误码或公共枚举。
 - T-A215 第2轮（2026-11-21）：统一 §7.5 与 T-A209 的 PIT 口径；明确已删除限制重复 DELETE 的 `200`、原 `removed_at` 与无事件幂等语义；补充按 `target_type` 的删除重查关联、行锁、保留与释放规则；主线尚未实现 restrictions 路由的现状改为未验证。
 - T-A238（2026-11-22）：补齐 RT-03/RT-04、MK-01/MK-03/MK-04、RS-02/RS-03/RS-04、RV-03/RV-04/RV-06 的时点、来源、冷却、风控与复盘口径，并为每个受影响入口列验收。RS-02 新增公共原因码 `SAME_TEMPLATE_COOLDOWN`（公共枚举变更），以专用码表达同模板冷却窗口。RT-04 仅引用 PR #405 的待合入语义。以上为契约要求，逐入口实现和测试仍按验收清单核实，未宣称主线已实现。
-- T-A245/G-DOC-1128c（2026-11-28）：为 `/terminal`、`/today` 增加生效行情阈值，明确账户与顶层状态上卷及日盈亏口径。§7.2 列出两聚合、SSE、`/quotes`、`/portfolio` 和复盘/评估入口的逐项验收，并补记 #442 的成交可见性规则。
+- T-A245/G-DOC-1128c（2026-11-28）：为 `/terminal`、`/today` 增加生效行情阈值，明确账户与顶层状态上卷及日盈亏口径。§7.2 列出两聚合、SSE、`/quotes`、`/portfolio` 和复盘/评估入口的逐项验收，并补记 #442 的成交可见性规则。第2次修订（#510 退回 B1）：复盘不可见成交剔除移到 §7.8.4，补 pnl_day 公式与 `excluded_trade_ids`。
 
 ### v0.2.10（2026-11-19，A2b：明确停牌的 K 线缺口与日报说明）
 
@@ -941,27 +941,42 @@ RS-02 受影响入口与验收（按入口）：
 2. `/terminal`、`/today` 不再用 `503` 表示“未接线”：没有记录就是空集合；有建议、草案、原因、风控事件、提醒、计划时按本节既有定义聚合；非空对账按 §5.3 T-A16 计数。保留的 503 只有上一条的 `CALENDAR_NOT_COVERED`。
 3. `reconciliation.diff_count`、`important_count` 与 §5.3 同一口径。
 
-#### 受影响入口与逐项验收（L-042/043）
+#### 聚合状态受影响入口与逐项验收（G-DOC-1128c，L-042/043）
 
 **C5 上卷规则**（`/terminal`、`/today` 共用聚合逻辑，沿用 v0.2.9 #31/R6 与 U3）
 
 1. **账户块**按选中账户全量持仓计算，`scope` 只筛展示行。有可计算账户时，估算行、实质账户缺口或应算 `pnl_day` 缺当日价、上日基准或必要资金流，均判 `partial`。输入齐全则按时效判 `stale` 或 `fresh`。应有账户但整块无可用输入时判 `unavailable`。账户缺口按原因去重并汇入顶层 `gaps`。确无账户、资产为零使仓位比例不适用、仅缺行业暴露，均不单独降级。
 2. **顶层**先按可转债 U3 与 T-A193 的「无合格行情」例外判 `partial`。其余根据账户块和实际返回行按顺序判定。应有输入全不可用为 `unavailable`，仍有可用输入但有必需缺口（含应算而缺的 `pnl_day`、估算行或非行业缺口）为 `partial`，完整但有过期输入为 `stale`，完整及时或业务上确为空列表为 `fresh`。未启用的可选市场指标可留说明性缺口，不单独降级。两入口均不得固定返回 `partial`。
-3. **日盈亏**在当日价、上日基准及必要资金流齐备且可计算时返回可证实的 `pnl_day`，零盈亏保留十进制字符串零。缺输入时返回 `null` 并披露 `account.pnl_day` 缺口，基准补齐且其余输入齐备后移除该缺口。
+3. **日盈亏**按下文「pnl_day 公式」计算。缺输入时返回 `null` 并记 `account.pnl_day` 缺口，输入补齐后移除该缺口。
+
+**pnl_day 公式（G-DATA-C 待裁④）**
+
+- **定义**。`pnl_day = total_assets_now − total_assets_base − net_external_cash_flow`，账户级，单位元，返回两位小数字符串（同 §7.2 `/portfolio` 金额口径）。公式在现有契约、plan 和代码中均无现成表述，由本条首次定义【未验证，须后端夹具证实】（输入依据为 §5.4「缺上日估值/当日资金流等计算基准」和 §7.11.1「缺上一交易日持仓快照或任一持仓缺昨收时为 null」）。
+- **`total_assets_now`** 与 `/portfolio.total_assets` 同口径，为现金 + Σ 持仓市值。任一持仓无当日价、只能按成本估算时，`pnl_day` 为 `null`（§7.2 `/portfolio`、C5）。
+- **`total_assets_base`** 的基准日为 `trade_date` 的严格上一交易日（`market.trading_calendar`，日历口径见 `portfolio.latest_close_at`、严格前一交易日见 `portfolio.previous_open_day`）。基准值为基准日末现金 + Σ(基准日末持仓数量 × 基准日不复权收盘)。取本人账户基准日（北京日期）有效 `broker_position_snapshots` 中 `version_no` 最大的一版，以 `cash_balance` 和该快照持仓明细的 `quantity` 为准（`importing.pipeline.live_snapshots`、`portfolio._account`）。收盘只取 `market.daily_bars` 中 `adj_type=none` 的该基准日终值（取数沿用 `portfolio.latest_daily_close`，日期严格早于 `trade_date` 且限定基准日，此变体为新函数，后端待实现）。`fetched_at` 须达到该行交易日北京时间 15:00 且不晚于查询时点，既有日快照仍遵守 `FINAL_AFTER` 17:10（`marketdata.quotes_read._daily_closes`、威胁模型）。无快照、快照缺现金、任一持仓缺数量或缺基准日收盘时，`pnl_day` **整体为 `null`** 并记 `account.pnl_day`（§7.11.1「任一持仓缺昨收」）。现有 `domain.portfolio.replay` 重放持仓，是否有可同时还原基准日末现金与持仓的台账回放函数【未验证】，本轮不启用回放。
+- **盘中成交**已反映在 `total_assets_now` 的现金和持仓中，基准只含基准日末状态。买卖本身不单独加减；卖出价与现价或昨收的差，以及已扣入现金的当日手续费、印花税，均计入账户盈亏。现金与持仓必须取同一最新成交时点，现金缺失时为 `null`（来源 `importing.pipeline.last_cash_balance`、`holdings`，时点一致性待后端夹具验证）。
+- **`net_external_cash_flow`** 为本人选中账户当日（`occurred_on = trade_date`）`account_events` 中 `kind=transfer_in` 的 `amount` 之和减 `kind=transfer_out` 的 `amount` 之和（本条首次定义【未验证】；`kind` 取值见 plan §3.3 `account_events`）。`dividend`、`interest`、`fee`、`ipo_allot`、`other` 计入账户损益，不扣除。当日有 `bonus_share` 或 `rights` 时，持仓数量与不复权昨收不可比，返回 `null` 并记 `account.pnl_day`。银证转账真实流水映射「待范本，问题 19」【未验证】（plan §3.5A-1 业务映射）；未录入的转账会计入盈亏，`IMPORT_CASH_CHAIN_BREAK` 仅提示（plan §3.5A-1，已知局限）。除权除息日因不复权昨收可能偏差【已知局限，未验证】。
+- **返回口径**。零盈亏返回 `"0.00"`。非交易日取最近交易日为 `trade_date`，并计算该日相对其上一交易日的盈亏（`aggregates.calendar`、本条公式）。`scope` 只筛展示行，账户级结果一致（C5）。
 
 **逐入口验收**
 
 1. **`GET /terminal`（后端待实现、未验证）**。覆盖 `scope=all`、`watchlist`、`holdings` 和 `account_id`。
    - 断言响应顶层 `stale_threshold_s` 为必填非 `null` 的整数秒（≥1），等于 settings 生效值，配置为 `null` 时等于 `2 × quote_interval_s`。
    - 用虚构夹具分别断言账户、返回行、顶层状态和顶层 `gaps`。数据齐全为 `fresh`，仅过期为 `stale`，缺上日基准为 `partial` 且有 `account.pnl_day` 缺口，仅缺行业不降级，可转债无行情按 U3 为 `partial`，证书不可用时汇入 `data_licence_unavailable`，确无账户且业务上无行时顶层为 `fresh`、`account=null`、`rows=[]`。应有输入全不可用且无例外时为 `unavailable`。
-   - 断言 `watchlist` 视图中账户仍按选中账户的全量持仓计算，`pnl_day` 可算即算，零盈亏保留字符串零，输入补齐后移除缺口。
+   - 断言 `watchlist` 视图中账户仍按选中账户的全量持仓计算，输入补齐后移除 `account.pnl_day` 缺口。逐项跑下列 `pnl_day` 共用夹具（后端待实现、未验证）。
 2. **`GET /today`（后端待实现、未验证）**。同样断言顶层 `stale_threshold_s` 等于 settings 生效值（配置为 `null` 时等于 `2 × quote_interval_s`），并断言同一聚合逻辑按账户块与实际返回的 `focus.items[]` 上卷顶层状态。
+   - 逐项跑下列 `pnl_day` 共用夹具（后端待实现、未验证），与 `GET /terminal` 分别断言。
 3. **SSE `heartbeat` / `quote`（后端待实现、未验证）**。断言 `heartbeat` 载荷仍为 `{at}`，`quote` 载荷仍符合 §8 的既有结构，两者均无 `stale_threshold_s`。
 4. **`GET /quotes`（后端待实现、未验证）**。断言响应中不出现 `stale_threshold_s`。
 5. **`GET /portfolio`（后端待实现、未验证）**。按 #31/R6 断言取价顺序仍为合格日线收盘价、持仓快照参考价、成本估算，并回归既有状态降级顺序。
-6. **复盘/评估入口（后端待实现、未验证）**。对 `POST /reviews`、`POST /reviews/{id}/versions`、`GET /reviews*` 及评估类接口，逐入口断言不可见 `trade_id` 被剔除、按原因记诊断且不报错。
+6. 复盘/评估口径不在本节维护，见 §7.8.4「不可见成交剔除与 `excluded_trade_ids`」。
 
-**G-DOC-1128d（后端 #442，适用于 §7.8 复盘与评估）**。复盘/评估中不可见 `trade_id`（`available_at>calculation_as_of` 或非 `execution`）剔除并按原因记诊断，不报错。
+**`pnl_day` 共用验收夹具（后端待实现、未验证，均为虚构）**。按上文公式，默认基准日末现金 1000 元、持仓 100 股、收盘 10 元，基准总资产 2000 元。各例独立。
+
+- 仅价格变动，当日价 11 元 → `"100.00"`。盘中以 10 元买 40 股，现金 600 元，当日价 11 元 → `"140.00"`。盘中以 12 元卖 40 股，含手续费和印花税共 6 元，现金 1474 元，当日价 11 元 → `"134.00"`。
+- 当日价 11 元，分别记录 `transfer_in` 200 元（现金 1200 元）、`transfer_out` 200 元（现金 800 元）→ 均为 `"100.00"`，转账不计入盈亏。
+- 无基准日快照 → `null` + `account.pnl_day` 缺口。两只持仓中一只缺基准日收盘 → 整体 `null`，即使更早有收盘价。基准快照缺现金 → `null`。当日有 `bonus_share` → `null` + `account.pnl_day` 缺口。
+- 现金、持仓和价格均不变 → `"0.00"`。周六查询，若周五和周四均开市、周四为基准、周五价 11 元 → `trade_date` 为周五且 `pnl_day="100.00"`。
 
 ### 7.3 自选、行情与证券
 | 方法 | 路径 | 说明 |
@@ -1302,6 +1317,20 @@ evidence: Evidence[]
 `calculation_as_of`：`string(datetime)`，服务端内部字段，取版本保存时的服务器时刻，冻结在该版本 `data_snapshots.items.calculation_as_of`，对外不返回。成交的 `available_at = max(traded_at, trades.created_at, import_batches.committed_at)`，后者仅当 `trades.import_batch_id` 非空时参与。`traded_at` 为 null 时按该成交 `trade_date` 北京时间 15:00 取值参与比较（同 `src/backend/app/feedback/plans.py:execution`），执行时点同此回退。导入批次不属本人/本账户、不存在或 `committed_at` 为空时，该成交不可见，并在对应对象平铺 `gaps` 记 `{key:"trades.import_commit_unproven", reason:"no_source"}`；口径与 `src/backend/app/feedback/plan_source.py` 中计划成交投影（`max(created_at, committed_at)`，未证提交即跳过）一致。已作废（`voided_at` 非空）或非 execution 成交不纳入，沿用现文。每个指标只纳入 `available_at <= calculation_as_of` 且已到达窗口端点的数据，`as_of` 截断后不因当前时钟已收盘而放行旧盘中或未来修订数据。`n` 只计入有效、已结束且必需端点齐全的观测；`n<5` 时 `value=null`，`5≤n<30` 时保留十进制值并 `small_sample=true`，`n≥30` 时 `small_sample=false`。未知、缺失和不可成交不转成 0，不伪造样本数。版本快照冻结当时的计划、成交、证据和指标，后续数据只能生成新版本。对外只给 `data_as_of`。`Stat` 沿用 §5 共享结构，**不带 `gaps`**；指标缺口一律写入 `ReviewSummary.gaps`、`ReviewDetail.gaps` 或 `ReviewVersion.gaps`，`key` 写 `outcome_metrics.<指标名>`，`reason` 只用 §3 `gap_reason`（T-R109 裁定）。
 
 错误码只复用 §4 既有表：参数或关联不一致为 `400 VALIDATION_ERROR`，不存在或非本人资源为 `404 NOT_FOUND`，未开放方法为 `405 METHOD_NOT_ALLOWED`，幂等键冲突为 `409 IDEMPOTENCY_CONFLICT`，乐观并发冲突为 `409 VERSION_CONFLICT`。本节不新增错误码。
+
+**不可见成交剔除与 `excluded_trade_ids`（G-DOC-1128d，对应后端 #442）**
+
+- **时机**。只在版本**保存/计算**（`POST /reviews`、`POST /reviews/{id}/versions`，即 `reviews.service` 绑定 `trade_ids` 时）按冻结的 `calculation_as_of` 筛选。先按原规则校验归属、证券和计划一致性，再剔除不可见成交，剔除本身不报错。四个复盘 GET 只投影冻结快照，不按当前时钟重算可见性。
+- **不可见原因**。① 非 `execution`（`not_execution`，优先）；② `available_at > calculation_as_of` 或导入批次提交未证实、`available_at` 无法确定（`not_yet_available`）；③ `voided_at` 非空且 `voided_at <= calculation_as_of`（`voided_by_cutoff`）。`voided_at` 为空或晚于截止时仍通过作废判定（同 RV-06）。每个剔除 ID 只记一个原因，按序号取优先项。#442 是否以同形诊断记录 ③【未验证，后端待对齐】。
+- **公开字段**。`ReviewVersion.excluded_trade_ids: string(uuid)[]` 必填，与 `trade_ids` 同级，保持输入顺序、去重，与 `trade_ids` 互不相交，无剔除时为 `[]`。字段冻结于版本快照。`GET /reviews/{id}` 的 `current_version` 与 `GET /reviews/{id}/versions[/{n}]` 同形返回，`ReviewSummary` 无此字段。
+- **内部原因**。版本快照保存 `items.excluded_trades = [{trade_id, reason}]`，与 `calculation_as_of` 一样仅内部可见。`excluded_trade_ids` 为其中 `trade_id` 的顺序列。公开契约沿用既有枚举和错误码。#442 的 `be/T-B246` 本地分支将对象清单命名为 `items.excluded_trade_ids`，须按此对齐【后端待实现】。
+
+**不可见成交逐项验收（后端待实现、未验证，均为虚构夹具）**
+
+1. `POST /reviews`。非 `execution`、晚到、保存时已作废各一例，另含可见成交。断言 `trade_ids` 只含可见 ID，`excluded_trade_ids` 按输入顺序去重列出剔除 ID，原因写入内部快照且按优先级取一项，剔除不报错；全可见时 `excluded_trade_ids=[]`。
+2. `POST /reviews/{id}/versions`。同第 1 项，且旧版本 `trade_ids`、`excluded_trade_ids` 保持原样。
+3. `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions[/{n}]`。只验冻结值，覆盖保存后才作废及保存后补齐或晚到。断言旧版本两个字段保持原样，不按读取时点重算，且 `ReviewSummary` 无 `excluded_trade_ids`。
+4. `tracking.engine`、`risk.rc1`。断言各自按 RV-05 时点规则计算，不消费 `excluded_trade_ids`。是否另有按 `trade_ids` 计算的评估入口【未验证】。
 
 ##### 受影响入口与逐项验收（L-042/043）
 
