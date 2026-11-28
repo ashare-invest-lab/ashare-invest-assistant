@@ -1,16 +1,10 @@
-"""T-T110 /reviews V1--V4 的离线契约测试。
-
-测试只使用虚构用户、证券和 UUID。T-B201 尚未提供路由时，各用例在公开 HTTP
-请求确认端点未接线后以严格动态 xfail 标记，路由落地后会直接执行契约断言。
-"""
+"""T-T110 /reviews V1--V4 离线契约测试，仅使用虚构用户、证券和 UUID。"""
 
 from __future__ import annotations
 
 import datetime as dt
-import importlib
 import socket
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +12,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.sql import operators
+from sqlalchemy.sql.elements import Null
 
 pytestmark = pytest.mark.unit
 
@@ -79,10 +74,6 @@ class SyntheticResult:
     def all(self) -> list[SyntheticRow]:
         return list(self.rows)
 
-    @property
-    def rowcount(self) -> int:
-        return len(self.rows)
-
     def first(self) -> SyntheticRow | None:
         return self.rows[0] if self.rows else None
 
@@ -90,32 +81,14 @@ class SyntheticResult:
         assert len(self.rows) == 1
         return self.rows[0]
 
-    def scalar_one_or_none(self) -> Any:
-        row = self.first()
-        return None if row is None else getattr(row, "value", getattr(row, "id", row))
-
-    def scalar_one(self) -> Any:
-        value = self.scalar_one_or_none()
-        assert value is not None
-        return value
-
     def scalar(self) -> Any:
         row = self.first()
         return None if row is None else getattr(row, "value", getattr(row, "name", row))
 
-    def scalars(self) -> "SyntheticResult":
-        return self
-
-    def mappings(self) -> "SyntheticResult":
-        return self
-
-    def __iter__(self):
-        return iter(self.rows)
-
 
 @dataclass
 class SyntheticDB:
-    """内存假 Engine/Connection，记录 SQLAlchemy 语句但不连接任何服务。"""
+    """内存假 Engine/Connection，仅提供合成行。"""
 
     reviews: list[SyntheticRow] = field(default_factory=list)
     versions: list[SyntheticRow] = field(default_factory=list)
@@ -125,8 +98,6 @@ class SyntheticDB:
     trades: list[SyntheticRow] = field(default_factory=list)
     import_batches: list[SyntheticRow] = field(default_factory=list)
     securities: list[SyntheticRow] = field(default_factory=list)
-    statements: list[Any] = field(default_factory=list)
-    inserted: list[Any] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.reviews:
@@ -150,10 +121,20 @@ class SyntheticDB:
             self.snapshots.append(
                 SyntheticRow(
                     id=uuid.UUID("88888888-8888-4888-8888-888888888888"),
+                    user_id=OWNER,
                     items={
                         "data_status": "unavailable",
                         "data_as_of": None,
                         "calculation_as_of": "2026-01-03T12:00:00+00:00",
+                        "outcome_metrics": {
+                            name: {
+                                "value": None,
+                                "n": 0,
+                                "window": "2026-01-01/2026-01-02",
+                                "small_sample": True,
+                            }
+                            for name in OUTCOME_METRIC_NAMES
+                        },
                         "gaps": [
                             {
                                 "key": f"outcome_metrics.{key}",
@@ -196,9 +177,11 @@ class SyntheticDB:
                     user_id=OWNER,
                     account_id=OWN_ACCOUNT,
                     security_code=SYNTHETIC_CODE,
+                    plan_version_id=VERSION_ID,
                     side="buy",
                     quantity="1",
                     price="1",
+                    net_amount="-1",
                     source="import",
                     epistemic_type="execution",
                     trade_date=dt.date(2026, 1, 2),
@@ -228,23 +211,6 @@ class SyntheticDB:
                 "execution": [],
                 "market": [],
             },
-            "outcome_metrics": {
-                key: {
-                    "value": None,
-                    "n": 0,
-                    "window": "2026-01-01/2026-01-02",
-                    "small_sample": True,
-                }
-                for key in OUTCOME_METRIC_NAMES
-            },
-            "gaps": [
-                {
-                    "key": f"outcome_metrics.{key}",
-                    "reason": "no_source",
-                    "message": "指标缺少可追溯来源",
-                }
-                for key in OUTCOME_METRIC_NAMES
-            ],
             "created_at": dt.datetime(2026, 1, 3, tzinfo=dt.UTC),
         }
         values.update(updates)
@@ -264,17 +230,10 @@ class SyntheticConnection:
     def __exit__(self, *args: object) -> None:
         return None
 
-    def begin(self) -> Any:
-        return nullcontext(self)
-
-    def commit(self) -> None:
-        return None
-
-    def rollback(self) -> None:
-        return None
-
     @staticmethod
     def _value(value: Any) -> Any:
+        if isinstance(value, Null):
+            return None
         return getattr(value, "value", value)
 
     @classmethod
@@ -390,9 +349,7 @@ class SyntheticConnection:
         return SyntheticResult([])
 
     def execute(self, statement: Any, *args: Any, **kwargs: Any) -> SyntheticResult:
-        self.db.statements.append(statement)
         if getattr(statement, "is_insert", False):
-            self.db.inserted.append(statement)
             return self._insert(statement)
         if getattr(statement, "is_update", False):
             return self._update(statement)
@@ -418,35 +375,11 @@ class SyntheticEngine:
 @dataclass
 class World:
     client: TestClient
-    routes: Any
     db: SyntheticDB
-
-    def require(self, method: str, path: str) -> None:
-        concrete = path.replace("{review_id}", str(REVIEW_ID)).replace(
-            "{identifier}", str(REVIEW_ID)
-        ).replace("{version_no}", "1")
-        response = self.client.request(method.upper(), f"/api/v1{concrete}", json={})
-        if self.routes is None and response.status_code in {404, 405}:
-            pytest.xfail(
-                f"T-B201 未实现（#349@daefbbe7 §7.8.1–§7.8.4）："
-                f"{method} {path} 在官方 /api/v1 入口未接线（HTTP {response.status_code}）"
-            )
-        if self.routes is None:
-            assert response.status_code != 404, response.text
-
-
-def _load_routes() -> Any:
-    try:
-        return importlib.import_module("app.api.v1.reviews")
-    except ModuleNotFoundError as exc:
-        if exc.name == "app.api.v1.reviews":
-            return None
-        raise
 
 
 @pytest.fixture
-def world(monkeypatch: pytest.MonkeyPatch) -> World:
-    routes = _load_routes()
+def world() -> World:
     from app.auth import deps
     from app.config import Settings, get_settings
     from app.main import create_app
@@ -483,7 +416,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     app.dependency_overrides[deps.get_redis] = lambda: redis
     app.dependency_overrides[get_settings] = lambda: settings
     with TestClient(app) as client:
-        yield World(client=client, routes=routes, db=db)
+        yield World(client=client, db=db)
     app.dependency_overrides.clear()
 
 
@@ -497,13 +430,14 @@ def assert_error(response: Any, status: int, code: str) -> dict[str, Any]:
     return error
 
 
-def assert_stat(value: Any) -> None:
-    assert isinstance(value, dict)
-    assert set(value) == {"value", "n", "window", "small_sample"}
-    assert value["value"] is None or isinstance(value["value"], str)
-    assert isinstance(value["n"], int) and value["n"] >= 0
-    assert isinstance(value["window"], str)
-    assert isinstance(value["small_sample"], bool)
+def assert_empty_stat(metric: Any) -> None:
+    # docs/api-contract.md §7.8.1、§7.8.4；app/reviews/service.py 的 version_body 读冻结窗口。
+    assert isinstance(metric, dict)
+    assert set(metric) == {"value", "n", "window", "small_sample"}
+    assert metric["value"] is None
+    assert type(metric["n"]) is int and metric["n"] == 0
+    assert metric["window"] == "2026-01-01/2026-01-02"
+    assert metric["small_sample"] is True
 
 
 def assert_no_calculation_as_of(value: Any) -> None:
@@ -555,24 +489,10 @@ def valid_review(**overrides: Any) -> dict[str, Any]:
 
 
 def valid_version(**overrides: Any) -> dict[str, Any]:
-    body = {
-        "plan_id": str(OWN_PLAN),
-        "security_code": SYNTHETIC_CODE,
-        "period_start": "2026-01-01",
-        "period_end": "2026-01-02",
-        "plan_version_ids": [str(VERSION_ID)],
-        "trade_ids": [],
-        "lessons": "合成经验",
-        "tags": ["synthetic"],
-        "judgement": [{"condition_text": "条件", "fulfilled": True, "note": None}],
-        "base_version_no": 1,
-    }
-    body.update(overrides)
-    return body
+    return {**valid_review(), "base_version_no": 1, **overrides}
 
 
 def test_v1_list_owned_rows_and_datastatusblock(world: World) -> None:
-    world.require("GET", "/reviews")
     world.db.reviews.append(
         SyntheticRow(
             id=OTHER,
@@ -610,7 +530,6 @@ def test_v1_list_owned_rows_and_datastatusblock(world: World) -> None:
 
 
 def test_v1_empty_list_and_stable_cursor_boundary(world: World) -> None:
-    world.require("GET", "/reviews")
     world.db.reviews.clear()
     empty = world.client.get("/api/v1/reviews?limit=2")
     assert empty.status_code == 200
@@ -627,7 +546,6 @@ def test_v1_empty_list_and_stable_cursor_boundary(world: World) -> None:
 
 
 def test_v1_invalid_cursor_is_400_invalid_cursor(world: World) -> None:
-    world.require("GET", "/reviews")
     assert_error(
         world.client.get("/api/v1/reviews?cursor=not-a-valid-cursor"),
         400,
@@ -636,7 +554,6 @@ def test_v1_invalid_cursor_is_400_invalid_cursor(world: World) -> None:
 
 
 def test_v1_detail_has_current_version_timeline_and_parseable_empty_stats(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     response = world.client.get(f"/api/v1/reviews/{REVIEW_ID}")
     assert response.status_code == 200
     payload = response.json()
@@ -652,16 +569,11 @@ def test_v1_detail_has_current_version_timeline_and_parseable_empty_stats(world:
     assert_metric_gaps(payload["gaps"], reason="no_source")
     assert_metric_gaps(payload["current_version"]["gaps"], reason="no_source")
     for key in OUTCOME_METRIC_NAMES:
-        metric = payload["current_version"]["outcome_metrics"][key]
-        assert_stat(metric)
-        assert metric["value"] is None
-        assert metric["n"] == 0
-        assert metric["small_sample"] is True
+        assert_empty_stat(payload["current_version"]["outcome_metrics"][key])
     assert_no_calculation_as_of(payload)
 
 
 def test_v1_missing_current_version_is_nullable_and_consistent(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     historical_id = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
     world.db.reviews.append(
         SyntheticRow(
@@ -686,7 +598,6 @@ def test_v1_missing_current_version_is_nullable_and_consistent(world: World) -> 
 
 
 def test_v1_unknown_or_other_owner_is_404_without_leak(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     for review_id in (uuid.UUID("99999999-9999-4999-8999-999999999999"), OTHER):
         error = assert_error(world.client.get(f"/api/v1/reviews/{review_id}"), 404, "NOT_FOUND")
         assert str(OTHER_PLAN) not in str(error)
@@ -694,7 +605,6 @@ def test_v1_unknown_or_other_owner_is_404_without_leak(world: World) -> None:
 
 
 def test_v2_create_201_keeps_computed_facts_server_owned(world: World) -> None:
-    world.require("POST", "/reviews")
     response = world.client.post("/api/v1/reviews", json=valid_review())
     assert response.status_code == 201
     payload = response.json()
@@ -714,7 +624,6 @@ def test_v2_create_201_keeps_computed_facts_server_owned(world: World) -> None:
     ],
 )
 def test_v2_create_plan_only_or_security_only_boundary(world: World, body: dict[str, Any]) -> None:
-    world.require("POST", "/reviews")
     response = world.client.post("/api/v1/reviews", json=body)
     assert response.status_code == 201
 
@@ -731,14 +640,10 @@ def test_v2_create_plan_only_or_security_only_boundary(world: World, body: dict[
 def test_v2_create_rejects_missing_scope_bad_dates_and_foreign_links(
     world: World, body: dict[str, Any]
 ) -> None:
-    world.require("POST", "/reviews")
     assert_error(world.client.post("/api/v1/reviews", json=body), 400, "VALIDATION_ERROR")
 
 
 def test_v2_version_save_freezes_old_content(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}/versions/{version_no}")
-    world.require("GET", "/reviews/{review_id}/versions")
-    world.require("POST", "/reviews/{review_id}/versions")
     listed = world.client.get(f"/api/v1/reviews/{REVIEW_ID}/versions")
     assert listed.status_code == 200
     listed_payload = listed.json()
@@ -764,7 +669,6 @@ def test_v2_version_save_freezes_old_content(world: World) -> None:
 
 
 def test_v2_version_base_conflict_has_current_version_no(world: World) -> None:
-    world.require("POST", "/reviews/{review_id}/versions")
     error = assert_error(
         world.client.post(
             f"/api/v1/reviews/{REVIEW_ID}/versions",
@@ -778,13 +682,11 @@ def test_v2_version_base_conflict_has_current_version_no(world: World) -> None:
 
 @pytest.mark.parametrize("method", ["patch", "delete"])
 def test_v2_old_version_mutations_are_405(world: World, method: str) -> None:
-    world.require(method.upper(), "/reviews/{review_id}/versions/{version_no}")
     response = getattr(world.client, method)(f"/api/v1/reviews/{REVIEW_ID}/versions/1")
     assert_error(response, 405, "METHOD_NOT_ALLOWED")
 
 
 def test_v3_timeline_and_judgement_preserve_three_part_attribution(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     payload = world.client.get(f"/api/v1/reviews/{REVIEW_ID}").json()
     assert any(
         any(part in str(item.get("kind", "")).lower() for part in ("plan", "trade"))
@@ -798,14 +700,12 @@ def test_v3_timeline_and_judgement_preserve_three_part_attribution(world: World)
 
 
 def test_v3_missing_evidence_stays_unknown_or_empty(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     attribution = world.client.get(f"/api/v1/reviews/{REVIEW_ID}").json()["current_version"]["attribution"]
     for key in ("execution", "market"):
         assert all(not item.get("evidence_ids") for item in attribution[key])
 
 
 def test_v3_foreign_trade_same_security_cannot_enter_review(world: World) -> None:
-    world.require("POST", "/reviews")
     response = world.client.post(
         "/api/v1/reviews",
         json=valid_review(trade_ids=[str(OTHER_TRADE)], security_code=SYNTHETIC_CODE),
@@ -815,22 +715,17 @@ def test_v3_foreign_trade_same_security_cannot_enter_review(world: World) -> Non
 
 
 def test_v4_outcome_metrics_are_stat_objects(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     payload = world.client.get(f"/api/v1/reviews/{REVIEW_ID}").json()
     metrics = payload["current_version"]["outcome_metrics"]
     assert set(metrics) == set(OUTCOME_METRIC_NAMES)
     assert_metric_gaps(payload["gaps"], reason="no_source")
     assert_metric_gaps(payload["current_version"]["gaps"], reason="no_source")
-    for name, metric in metrics.items():
-        assert_stat(metric)
-        assert metric["value"] is None
-        assert metric["n"] == 0
-        assert metric["small_sample"] is True
+    for metric in metrics.values():
+        assert_empty_stat(metric)
     assert_no_calculation_as_of(payload)
 
 
 def test_v4_metrics_are_null_with_top_level_no_source_gaps(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     payload = world.client.get(f"/api/v1/reviews/{REVIEW_ID}").json()
     metrics = payload["current_version"]["outcome_metrics"]
     assert_metric_gaps(payload["gaps"], reason="no_source")
@@ -843,7 +738,6 @@ def test_v4_metrics_are_null_with_top_level_no_source_gaps(world: World) -> None
 
 
 def test_v4_future_period_has_no_terminal_value(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
     world.db.reviews[0].period_end = dt.date.today() + dt.timedelta(days=30)
     payload = world.client.get(f"/api/v1/reviews/{REVIEW_ID}").json()
     metrics = payload["current_version"]["outcome_metrics"]
@@ -863,29 +757,31 @@ def test_v4_future_period_has_no_terminal_value(world: World) -> None:
     assert_no_calculation_as_of(payload)
 
 
-def _trade_resource_ids(payload: dict[str, Any]) -> set[str]:
-    assert "timeline" in payload
+@pytest.mark.parametrize("cutoff, visible", [("06:59", False), ("07:00", True), ("07:01", True)])
+def test_v4_null_traded_at_beijing_1500_cutoff(
+    world: World, monkeypatch: pytest.MonkeyPatch, cutoff: str, visible: bool
+) -> None:
+    from app.reviews import service
+
+    # docs/api-contract.md §7.8.4；app/reviews/service.py 的 _visible_trade_rows 含截止点，
+    # _timeline_data 只读冻结证据。
+    # 北京 15:00 对应 07:00 UTC，夹具的 created_at 和 committed_at 均早于此时。
+    as_of = dt.datetime.fromisoformat(f"2026-01-02T{cutoff}:00+00:00")
+    monkeypatch.setattr(service, "_now", lambda: as_of)
+    trade_id = str(NULL_TRADED_AT_TRADE)
+    created = world.client.post("/api/v1/reviews", json=valid_review(trade_ids=[trade_id]))
+    assert created.status_code == 201, created.json()
+    detail = world.client.get(f"/api/v1/reviews/{created.json()['id']}")
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["current_version"]["trade_ids"] == [trade_id]
     assert isinstance(payload["timeline"], list)
-    return {
-        item["resource_id"]
-        for item in payload["timeline"]
-        if item["kind"] == "trade"
+    trade_event = {
+        "kind": "trade",
+        "resource_id": trade_id,
+        "at": "2026-01-02T15:00:00+08:00",
+        "version_no": None,
+        "evidence_ids": [f"trade:{trade_id}"],
     }
-
-
-def test_v4_null_traded_at_uses_beijing_1500_when_snapshot_is_after(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
-    # 2026-01-02 北京 15:00 是 07:00 UTC，成交的 created/committed 均更早。
-    world.db.snapshots[0].items["calculation_as_of"] = "2026-01-02T07:01:00+00:00"
-    response = world.client.get(f"/api/v1/reviews/{REVIEW_ID}")
-    assert response.status_code == 200
-    assert str(NULL_TRADED_AT_TRADE) in _trade_resource_ids(response.json())
-
-
-def test_v4_null_traded_at_is_excluded_before_beijing_1500(world: World) -> None:
-    world.require("GET", "/reviews/{review_id}")
-    # 同一成交的回退执行时点尚未到达北京 15:00。
-    world.db.snapshots[0].items["calculation_as_of"] = "2026-01-02T06:59:00+00:00"
-    response = world.client.get(f"/api/v1/reviews/{REVIEW_ID}")
-    assert response.status_code == 200
-    assert str(NULL_TRADED_AT_TRADE) not in _trade_resource_ids(response.json())
+    expected = [trade_event] if visible else []
+    assert [item for item in payload["timeline"] if item["kind"] == "trade"] == expected
