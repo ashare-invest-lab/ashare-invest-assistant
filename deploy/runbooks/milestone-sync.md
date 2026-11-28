@@ -2,7 +2,9 @@
 
 **本脚本默认真跑：会建容器、执行 `uv sync`，不是 dry-run。**
 
-本单只提供预案和隔离演练，不在用户电脑执行同步，不连接用户电脑，不调用麦蕊。当前核对的引用是工作树中的 Git 对象，旧环境为 `2dbfdee`（迁移头 0036），主线为 `origin/main=02ed75c9`（迁移头 0041）。
+本单只提供预案和隔离演练，不在用户电脑执行同步，不连接用户电脑，不调用麦蕊。当前核对的引用是工作树中的 Git 对象，旧环境为 `2dbfdee`（迁移头 0036），目标为核验时的 `origin/main=be77d6ac`（迁移头 0041）。
+
+执行前用 `git rev-parse origin/main` 核对目标提交，并检查该提交的 `src/backend/migrations/versions/` 确认迁移头。若主线提交或迁移头已变化，先停止并更新本手册，再执行。
 
 ## 1. 迁移清单
 
@@ -66,15 +68,15 @@ git diff 2dbfdee origin/main -- deploy/compose/
 1. 进入 `main-live` 工作树，先核对当前维护窗口。`/workspace/team/runtime` 取自 `restart-guard.sh` 默认值，`stack-busy-*.txt` 的文件名约定未验证。检查 `/workspace/team/runtime/stack-busy-*.txt`、`/workspace/team/runtime/mairui-backfill.lock` 以及 `/run/aia/state/halt/`。任一 busy 或 backfill 锁存在就停止。HALT 目录和其中的文件只读检查，不移动、不删除、不解除。
 2. 写入维护标记并保留内容，例如 `/workspace/team/runtime/stack-busy-T-O131.txt`。记录操作者、开始时间、目标提交和预计结束时间。
 3. 记录旧状态。至少保存 `git -C main-live rev-parse HEAD`、postgres 容器的镜像名和 digest、`SELECT version_num FROM public.alembic_version` 的结果。不要把口令写入记录。
-4. 用仓库现有备份脚本执行逻辑备份。先取得 postgres 容器标识，再按脚本实际参数运行，示例为：
+4. 在源库暂停业务写入期间执行逻辑备份，并记录源库 `app.accounts`、`app.holdings`、`app.trades` 各表的 `COUNT(*)`。先取得 postgres 容器标识，再按备份脚本实际参数运行，示例为：
    ```bash
    PG_CONTAINER="$(deploy/scripts/compose.sh ps -q postgres)"
    deploy/scripts/db-backup.sh --db aia --out-dir /srv/aia-backups \
      --container "$PG_CONTAINER" --protect
    ```
    `/srv/aia-backups` 是示例路径，实际备份目录未验证。`db-backup.sh` 生成 `pg_dump -Fc`、同名 meta 文件并校验 TimescaleDB 版本。不要加 `--rotate`，不要删除旧备份。
-5. 升级前校验备份可恢复，通过后才执行升级。先用 `pg_restore --list` 校验 dump，再恢复到本步骤创建的临时库，核对 0036 和虚构数据夹具后删除临时库。校验失败立即停止，不得执行升级。
-6. 在 `main-live` 工作树中执行 `git checkout --detach 02ed75c9`，或 checkout 已核验的等价目标提交。禁止执行 worktree prune。记录 checkout 后的提交。
+5. 升级前校验备份可恢复，通过后才执行升级。先用 `pg_restore --list` 校验 dump，再恢复到本步骤创建的临时库。核对 `alembic_version=0036`，并逐表确认 `app.accounts`、`app.holdings`、`app.trades` 的行数与上一步记录的源库行数一致。校验通过后删除临时库，失败立即停止升级。
+6. 在 `main-live` 工作树中执行 `git checkout --detach be77d6ac`。禁止执行 worktree prune。记录 checkout 后的提交。
 7. 按现有 `deploy/scripts/up.sh` 和 `deploy/scripts/compose.sh` 的方式重建。默认开发模式只用于回放验收，示例为：
    ```bash
    AIA_PROFILE=dev deploy/scripts/up.sh --build
@@ -132,16 +134,18 @@ deploy/scripts/db-restore.sh /srv/aia-backups/aia-<UTC时间>.dump \
 
 由运维在 box 隔离环境运行 `deploy/scripts/milestone-sync-drill.sh` 后填写。脚本默认 `--from 2dbfdee --to origin/main`，日志写入 `${DRILL_OUT:-/workspace/team/runtime/T-O131}/drill-<时间>.log`。
 
+下表是迁移头为 0039 时的历史隔离演练记录。虚构夹具由演练脚本创建，仅在演练隔离库中校验。
+
 | 项目 | 耗时（秒） | 结果 | 备注 |
 | --- | ---: | --- | --- |
 | from 代码 upgrade head | 3 | 通过 | 空库+虚构数据 |
 | 虚构数据写入与保留 | 0 | 通过 | 空库+虚构数据 |
 | pg_dump -Fc | 0 | 通过 | 空库+虚构数据 |
-| 备份可恢复性校验 | 0 | 通过 | `pg_restore --list`、临时库恢复后核对 0036 与虚构数据 |
+| 备份可恢复性校验 | 0 | 通过 | `pg_restore --list`、演练隔离库恢复后核对 `alembic_version=0036` 和虚构夹具 |
 | to 代码 upgrade head | 2 | 通过 | 空库+虚构数据 |
 | 回滚 A：downgrade/upgrade | 1 | 通过 | 空库+虚构数据 |
 | 回滚 B：新库 pg_restore | 2 | 通过 | 空库+虚构数据 |
 
-2026-11-21 21:07 MST（box）：from=2dbfdee(0036) → to=origin/main ee76304b(0039)，全程约 12 秒（含容器启动），日志 `runtime/T-O131/drill-20261122T040717Z.log`。耗时基于空库+少量虚构数据，用户真实库（含 hypertable 数据）的 0039 回填与锁等待耗时未验证。
+2026-11-21 21:07 MST（box 历史演练）：从 `2dbfdee`（0036）升级到当时的主线（0039），全程约 12 秒（含容器启动），日志 `runtime/T-O131/drill-20261122T040717Z.log`。耗时基于空库+少量虚构数据，用户真实库（含 hypertable 数据）的 0039 回填与锁等待耗时未验证。
 
 该演练针对旧目标 0039，对 0041 目标的演练未执行，未验证。

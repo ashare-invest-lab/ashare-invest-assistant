@@ -261,14 +261,14 @@ copy_dump_to_container() {
 }
 
 restore_dump_to_db() {
-  local target_db="$1" restore_rc=0 unexpected
+  local target_db="$1" restore_rc=0 errors unexpected
   db_psql -d "$target_db" -c 'SELECT timescaledb_pre_restore()' || return 1
   docker exec -e PGPASSWORD="$db_password" "$container" \
     pg_restore -U "$db_user" -d "$target_db" -j 1 --no-password "$dump_in" \
     2>"$restore_err" || restore_rc=$?
-  unexpected="$(grep -E 'error:' "$restore_err" \
-    | grep -vE 'extension "timescaledb" already exists|COMMENT ON EXTENSION' || true)"
-  if [[ -n "$unexpected" || ("$restore_rc" -ne 0 && ! -s "$restore_err") ]]; then
+  errors="$(grep -F 'error:' "$restore_err" || true)"
+  unexpected="$(grep -vE 'extension "timescaledb" already exists|COMMENT ON EXTENSION' <<< "$errors" || true)"
+  if [[ -n "$unexpected" || ("$restore_rc" -ne 0 && -z "$errors") ]]; then
     cat "$restore_err" >&2
     printf 'pg_restore 失败，rc=%s\n' "$restore_rc" >&2
     return 1
