@@ -1,6 +1,5 @@
 """T-T99b：隔离 PG、合成行情与固定北京时间；rc1.load 不访问外网。"""
 
-# ruff: noqa: S101
 from __future__ import annotations
 
 import datetime as dt
@@ -11,13 +10,18 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import Connection, create_engine, insert, text
-from sqlalchemy.engine import make_url
-
 from app.config import Settings, load_yaml_dir
-from app.db.tables.market import daily_bars, realtime_quotes, trading_calendar
+from app.db.tables.market import (
+    daily_bars,
+    quotes_snapshot,
+    realtime_quotes,
+    trading_calendar,
+)
 from app.risk import rc1
 from app.risk.rc1 import SH, load
+from sqlalchemy import Connection, create_engine, insert, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import make_url
 
 STDLIB_DATETIME = dt.datetime
 DAY = dt.date(2030, 6, 11)
@@ -28,6 +32,7 @@ OWNER = uuid.UUID(int=99)
 PRICE = Decimal("10.25")
 QUOTE_AT = AT - dt.timedelta(seconds=10)
 FETCHED_AT = AT - dt.timedelta(seconds=5)
+LICENCE = uuid.UUID("00000000-0000-0000-0000-000000000099")
 
 
 @pytest.fixture
@@ -57,15 +62,23 @@ def rc1_conn(pg_url: str) -> Iterator[Connection]:
             transaction = conn.begin()
             try:
                 conn.execute(text("CREATE SCHEMA IF NOT EXISTS market"))
-                for table in (trading_calendar, realtime_quotes, daily_bars):
+                for table in (trading_calendar, realtime_quotes, quotes_snapshot, daily_bars):
                     table.create(conn, checkfirst=True)
-                conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
                 conn.execute(
-                    insert(realtime_quotes).values(
+                    pg_insert(trading_calendar)
+                    .values(date=DAY, is_open=True)
+                    .on_conflict_do_update(
+                        index_elements=[trading_calendar.c.date],
+                        set_={"is_open": True},
+                    )
+                )
+                conn.execute(
+                    insert(quotes_snapshot).values(
                         code=CODE,
                         ts=QUOTE_AT,
                         price=PRICE,
-                        source="ssjy_more",
+                        source="mairui",
+                        source_licence_id=LICENCE,
                         fetched_at=FETCHED_AT,
                     )
                 )
@@ -74,10 +87,10 @@ def rc1_conn(pg_url: str) -> Iterator[Connection]:
                         code=CODE,
                         trade_date=DAY,
                         adj_type="none",
-                        open=Decimal("10"),
-                        low=Decimal("9"),
-                        high=Decimal("12"),
-                        close=Decimal("11"),
+                        open=Decimal(10),
+                        low=Decimal(9),
+                        high=Decimal(12),
+                        close=Decimal(11),
                         fetched_at=CLOSING,
                     )
                 )
@@ -88,12 +101,18 @@ def rc1_conn(pg_url: str) -> Iterator[Connection]:
         engine.dispose()
 
 
-def test_intraday_uses_fixed_at_quote(settings: Settings, rc1_conn: Connection) -> None:
+def test_intraday_uses_fixed_at_quote(
+    settings: Settings, rc1_conn: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.marketdata.daily_snapshot.active_licence_id",
+        lambda conn, owner, at: LICENCE,
+    )
     facts = load(
         rc1_conn, OWNER, None, CODE, settings, at=AT, stops_at=AT, position_known=False
     )
     assert facts.mode == "intraday"
-    assert facts.endpoint == "market.realtime_quotes:raw"
+    assert facts.endpoint == "market.quotes_snapshot:raw"
     assert facts.last == PRICE
     assert facts.observed_at == QUOTE_AT
     assert facts.fetched_at == FETCHED_AT
@@ -109,8 +128,8 @@ def test_close_uses_fixed_at_daily_bar(
     )
     assert facts.mode == "close"
     assert facts.endpoint == "market.daily_bars:adj_type=none"
-    assert facts.low == Decimal("9")
-    assert facts.high == Decimal("12")
+    assert facts.low == Decimal(9)
+    assert facts.high == Decimal(12)
     assert facts.observed_at == CLOSING
     assert facts.fetched_at == CLOSING
     assert facts.last is None
@@ -137,16 +156,56 @@ def rc1_without_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_fixed_at_is_independent_of_wall_clock(
-    settings: Settings, rc1_conn: Connection, rc1_without_wall_clock: None
+    settings: Settings,
+    rc1_conn: Connection,
+    rc1_without_wall_clock: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "app.marketdata.daily_snapshot.active_licence_id",
+        lambda conn, owner, at: LICENCE,
+    )
     facts = load(
         rc1_conn, OWNER, None, CODE, settings, at=AT, stops_at=AT, position_known=False
     )
     assert facts.mode == "intraday"
-    assert facts.endpoint == "market.realtime_quotes:raw"
+    assert facts.endpoint == "market.quotes_snapshot:raw"
     assert facts.last == PRICE
     assert facts.observed_at == QUOTE_AT
     assert facts.fetched_at == FETCHED_AT
+
+
+def test_intraday_ignores_legacy_and_foreign_quotes(
+    settings: Settings, rc1_conn: Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "app.marketdata.daily_snapshot.active_licence_id",
+        lambda conn, owner, at: LICENCE,
+    )
+    rc1_conn.execute(
+        insert(realtime_quotes).values(
+            code=CODE,
+            ts=AT - dt.timedelta(seconds=2),
+            price=Decimal(99),
+            source="ssjy_more",
+            fetched_at=AT,
+        )
+    )
+    rc1_conn.execute(
+        insert(quotes_snapshot).values(
+            code=CODE,
+            ts=AT - dt.timedelta(seconds=1),
+            price=Decimal(88),
+            source="mairui",
+            source_licence_id=uuid.UUID("00000000-0000-0000-0000-000000000098"),
+            fetched_at=AT,
+        )
+    )
+    facts = load(
+        rc1_conn, OWNER, None, CODE, settings, at=AT, stops_at=AT, position_known=False
+    )
+    assert facts.last == PRICE
+    assert facts.observed_at == QUOTE_AT
 
 
 def test_fixed_at_patch_is_independent_of_stdlib_datetime(

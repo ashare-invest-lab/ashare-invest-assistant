@@ -16,7 +16,7 @@ from app.db.tables.market import (
     quotes_snapshot,
     realtime_quotes,
 )
-from sqlalchemy import CheckConstraint, Table
+from sqlalchemy import CheckConstraint, Table, UniqueConstraint
 
 ROOT = Path(__file__).resolve().parents[3]
 MIGRATIONS = ROOT / "src/backend/migrations/versions"
@@ -54,12 +54,10 @@ def deny_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _unique_objects(table: Table) -> list[Any]:
-    objects: list[Any] = [table.primary_key, *table.constraints, *table.indexes]
     return [
-        obj
-        for obj in objects
-        if getattr(obj, "columns", None) is not None
-        and (getattr(obj, "primary_key", False) or getattr(obj, "unique", False))
+        table.primary_key,
+        *(constraint for constraint in table.constraints if isinstance(constraint, UniqueConstraint)),
+        *(index for index in table.indexes if index.unique),
     ]
 
 
@@ -115,7 +113,6 @@ def _has_unpredicated_code_ts(table: Table) -> bool:
     return any(_is_unpredicated_code_ts(obj) for obj in _unique_objects(table))
 
 
-
 def _source_check(table: Table) -> CheckConstraint | None:
     expected = f"ck_{table.name}_source"
     named = [
@@ -139,77 +136,6 @@ def _primary_key_shape(table: Table) -> tuple[str, ...]:
     return _columns(table.primary_key)
 
 
-def i2_schema_ready(table: Table) -> bool:
-    """按 I2 §1.1、§2.1、§2.2 逐表检查目标 schema。"""
-    required = {"code", "ts", "source", "source_licence_id", "row_id", "revision", "content_fingerprint"}
-    if table.name in MINUTE_TABLES:
-        required.add("is_final")
-    if not required <= set(table.c.keys()):
-        return False
-    if (
-        not table.c.source.nullable
-        or not table.c.source_licence_id.nullable
-        or not table.c.content_fingerprint.nullable
-    ):
-        return False
-    if table.name in MINUTE_TABLES and not table.c.is_final.nullable:
-        return False
-
-    expected_primary_key = ("ts", "row_id") if table.name in HYPERTABLES else ("row_id",)
-    if _primary_key_shape(table) != expected_primary_key or _has_unpredicated_code_ts(table):
-        return False
-
-    licence_key = ("code", "ts", "source", "source_licence_id", "revision")
-    offline_key = ("code", "ts", "source", "revision")
-    legacy_key = ("code", "ts")
-    fingerprint_key = ("code", "ts", "source", "source_licence_id", "content_fingerprint")
-    if _find_unique(table, licence_key, ("source_licence_id is not null",), LICENSED_SOURCES) is None:
-        return False
-    if _find_unique(
-        table,
-        offline_key,
-        ("source_licence_id is null",),
-        OFFLINE_SOURCES,
-    ) is None:
-        return False
-    if _find_unique(
-        table,
-        legacy_key,
-        ("source is null", "source_licence_id is null"),
-    ) is None:
-        return False
-    if _find_unique(
-        table,
-        fingerprint_key,
-        ("source_licence_id is not null",),
-        LICENSED_SOURCES,
-    ) is None:
-        return False
-    if _find_unique(
-        table,
-        fingerprint_key,
-        ("source_licence_id is null",),
-        OFFLINE_SOURCES,
-    ) is None:
-        return False
-    return _check_source_in_values(table) == EXPECTED_SOURCE_CHECKS[table.name]
-
-
-READY = {table.name: i2_schema_ready(table) for table in TABLES}
-
-
-def _schema_param(table: Table) -> Any:
-    return pytest.param(
-        table,
-        id=table.name,
-        marks=pytest.mark.xfail(
-            not READY[table.name],
-            reason=f"{table.name} 尚未实现 T-B196 I2 归属键 schema",
-            strict=True,
-        ),
-    )
-
-
 def _licence_nullable(table: Table) -> bool:
     column = table.c.get("source_licence_id")
     return column is not None and column.nullable is True
@@ -227,18 +153,6 @@ def i2_migration_found() -> Path | None:
 
 
 I2_MIGRATION = i2_migration_found()
-
-
-def _migration_schema_param(table: Table) -> Any:
-    return pytest.param(
-        table,
-        id=table.name,
-        marks=pytest.mark.xfail(
-            not READY[table.name] or I2_MIGRATION is None,
-            reason=f"{table.name} 尚未具备 I2 schema 或 T-B196 sentinel 迁移",
-            strict=True,
-        ),
-    )
 
 
 def _revision_values(source: str) -> list[str]:
@@ -271,7 +185,7 @@ def test_migration_directory_and_revisions_are_readable() -> None:
     assert len(revisions) == len(set(revisions)), "迁移 revision 必须全局唯一"
 
 
-@pytest.mark.parametrize("table", [_schema_param(table) for table in TABLES])
+@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
 def test_two_licences_same_minute_have_distinct_unique_keys(table: Table) -> None:
     licence_key = ("code", "ts", "source", "source_licence_id", "revision")
     index = _find_unique(table, licence_key, ("source_licence_id is not null",), LICENSED_SOURCES)
@@ -293,7 +207,7 @@ def test_two_licences_same_minute_have_distinct_unique_keys(table: Table) -> Non
     assert first_row["source_licence_id"] != first_row["source"]
 
 
-@pytest.mark.parametrize("table", [_schema_param(table) for table in TABLES])
+@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
 def test_legacy_and_tdx_local_use_separate_partial_keys(table: Table) -> None:
     assert _licence_nullable(table)
     legacy = _find_unique(
@@ -314,16 +228,16 @@ def test_legacy_and_tdx_local_use_separate_partial_keys(table: Table) -> None:
     assert "source_licence_id" not in _columns(offline)
 
 
-@pytest.mark.parametrize("table", [_schema_param(table) for table in TABLES])
+@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
 def test_i2_primary_key_shape_and_no_unpredicated_code_ts(table: Table) -> None:
     expected = ("ts", "row_id") if table.name in HYPERTABLES else ("row_id",)
     assert _primary_key_shape(table) == expected
     assert not _has_unpredicated_code_ts(table)
 
 
-@pytest.mark.parametrize("table", [_schema_param(table) for table in TABLES])
+@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
 def test_i2_content_fingerprint_partial_keys(table: Table) -> None:
-    assert table.c.content_fingerprint is not None
+    assert table.c.content_fingerprint.nullable is True
     fingerprint_key = ("code", "ts", "source", "source_licence_id", "content_fingerprint")
     licence_fingerprint = _find_unique(
         table,
@@ -343,7 +257,7 @@ def test_i2_content_fingerprint_partial_keys(table: Table) -> None:
     assert "content_fingerprint" in _columns(offline_fingerprint)
 
 
-@pytest.mark.parametrize("table", [_migration_schema_param(table) for table in TABLES])
+@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
 def test_legacy_rows_are_not_backfilled_with_licence(table: Table) -> None:
     assert I2_MIGRATION is not None
     assert _licence_nullable(table)
@@ -357,11 +271,6 @@ def test_legacy_rows_are_not_backfilled_with_licence(table: Table) -> None:
     assert "null" in source.lower() or "nullable=true" in source.lower()
 
 
-@pytest.mark.xfail(
-    I2_MIGRATION is None,
-    reason="T-B196 未实现：尚无带 T-B196-I2-ISOLATION sentinel 的迁移，无法验证回滚保护",
-    strict=True,
-)
 def test_i2_downgrade_refuses_new_ownership_rows() -> None:
     assert I2_MIGRATION is not None
     tree = ast.parse(I2_MIGRATION.read_text(encoding="utf-8"))
@@ -443,13 +352,9 @@ def test_nullable_market_values_do_not_default_to_zero() -> None:
             assert not ZERO_DEFAULT.search(_server_default_text(column))
 
 
-def test_0034_nullable_licence_does_not_close_i2() -> None:
+def test_i2_minute_finality_remains_nullable_for_legacy_rows() -> None:
     for table in (minute_bars, minute5_bars):
-        assert _licence_nullable(table)
-    # 无谓词 (code, ts) 一旦仍在，不得把 0034 的可空证书列判成 I2 已关闭。
-    for table in TABLES:
-        if _has_unpredicated_code_ts(table):
-            assert not i2_schema_ready(table)
+        assert table.c.is_final.nullable is True
 
 
 def test_existing_source_checks_keep_i2_allowed_values() -> None:
@@ -461,12 +366,6 @@ def test_existing_source_checks_keep_i2_allowed_values() -> None:
         assert _check_source_in_values(table) == EXPECTED_SOURCE_CHECKS[table.name]
 
 
-@pytest.mark.xfail(
-    "source" not in quotes_snapshot.c
-    or _check_source_in_values(quotes_snapshot) != LICENSED_SOURCES,
-    reason="quotes_snapshot 尚未增加 I2 source 列与 ck_quotes_snapshot_source",
-    strict=True,
-)
 def test_quotes_snapshot_source_check_allows_mairui() -> None:
     assert quotes_snapshot.c.source.nullable is True
     constraint = _source_check(quotes_snapshot)
