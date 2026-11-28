@@ -45,7 +45,7 @@
 | [ ] G6-06 配额 | 冻结特征到端点映射、池规模、刷新频率、缓存去重和同窗口可用预算；可核实增量须在 `per_minute_budget` 余量内。待实现特征使增量未知时填 `quota_delta_per_min = null` 并告警。 | 后端及数据负责人提供预算输入、计算和余量证据。v4 适用预算快照及超额时当前实现的处理证据仓内未找到。空请求列表的源码结果为 0，实际供值配额仍待核。 `docs/strategies/card_promotion_gates.md:150`、`docs/strategies/card_promotion_gates.md:256`、`src/backend/app/strategy/g6.py:13–19` |
 | [ ] G6 汇总 | 后端自动、只读、限时执行，夹具失败为 `fail`；夹具通过且有前述告警为 `warn`；夹具与历史、重复度、配额均有完整可核证据且无告警才为 `pass`。 | 附当前版本和内容摘要绑定的 G6 报告及所有原因。源码有空历史默认、可注入历史报告和警告汇总；S-01 v4 在目标运行环境的挂接和报告待核。 `docs/plan.md:582`、`src/backend/app/strategy/g6.py:49–79`、`src/backend/app/strategy/g6_history.py:34–40`、`src/backend/app/strategy/g6_history.py:437–466`、`src/backend/app/strategy/promotions.py:259–293` |
 | [ ] G7-01/02 人审和批准 | 研究员提交 v4 原文与规则逐条对照、所有缺口及非过期 G1–G6；架构师复核，报告齐全、无 fail、每个 warn 写入 `ack_warn_gates`、缺证据为 0 后进入人工决策。**本单 G7 须用户本人批准**，通过可信管理员会话确认 v4。仓内 T-A109 另有授权代批程序，历史批准及历史授权记录仅作流程背景。 | 留版本、内容摘要、报告、复核、批准身份和时点、警告确认与决定审计。当前 v4 的有效批准及同版本所需证据仓内未找到。 `docs/strategies/card_promotion_gates.md:153–157`、`docs/reviews/T-A109-g7-delegation.md:11–29`、`src/backend/app/api/v1/promotions.py:181–211`、`src/backend/app/strategy/reviews.py:288–313` |
-| [ ] G7-03 文案与结果 | 合规文案通过禁用词校验，同屏有反证、失效和固定风险声明，使用「候选信号」。完整 G1–G7 后只可进入 `simulating`。 | 用户人工审核并留页面核对稿及校验结果。文档清单及后端 lint 所列词项有差异，正式审核覆盖见 C6。当前为 `draft`，G7 ☐。 `docs/strategies/card_promotion_gates.md:158–167`、`src/backend/app/strategy/reviews.py:316–326` |
+| [ ] G7-03 文案与结果 | 合规文案通过禁用词校验，同屏有反证、失效和固定风险声明，使用「候选信号」。完整 G1–G7 后只可进入 `simulating`。 | 用户人工审核并留页面核对稿及校验结果。文档清单及后端 lint 所列词项有差异，审核文案见 C6（已裁定）。当前为 `draft`，G7 ☐。 `docs/strategies/card_promotion_gates.md:158–167`、`src/backend/app/strategy/reviews.py:316–326` |
 
 ## 3. 候选信号快照供值
 
@@ -146,7 +146,7 @@
 - **C4（已裁定）** 入场只在 t+1 开盘尝试一次，失败不建账、不自动顺延；新候选独立计算。已触发的退出遇阻逐日留证，到下一可成交开盘按实际成交价执行。开盘成交证据、撮合细则及 v4 退出重试接线未验证。
 - **C5（已裁定）** G6 全 A 历史体检按 §2 的逐日冻结沪深 A 股历史池验收。个人池（本人持仓、有效自选和当时已出建议的证券）仅用于影子运行诊断，按日冻结、按证券×交易日去重。非全A，不据此宣称 G6 全A体检通过。诊断报告随报分母 `n`，覆盖率取 `N`，触发率取 `E`；现行 `g6_history._stat` 在 `n < 30` 标 `small_sample: true`，`n < 5` 不展示数值。S-01 接线及该阈值在个人池的统计有效性未验证。研究性收益指标另走验证。
 - **C6（F2 已裁定）** F2 只取 T 日 18:00 主数据批次定稿后的供值，主数据实际定稿和其他必需输入实际可见取较晚者，另冻晚批。17:30 批出不了终值则 `F2=null`，不回退旧值、不推断，晚批结果不得回填 17:30 批次。晚批缺定稿可见证据时也为 `null`。T 日新风险状态从次交易日生效。实际定稿可见时刻、晚批调度、供值接线及与卡文的一致性未验证。卡面时点见 `docs/strategies/cards/st_pullback_ma.md:81`。
-- **C6（审核文案待裁定）** 审核页禁用词及定稿文案覆盖以哪份同版本检查清单为准。
+- **C6（审核文案已裁定）** 审核页文案写「F2 取 18:00 晚批定稿值，17:30 批缺证为 null，未验证」；依据编排者裁定 G-STRAT-ARB-1128。
 
 ## 需后端／数据确认项
 
