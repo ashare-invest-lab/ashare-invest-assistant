@@ -2,7 +2,7 @@
 
 - lifecycle: draft
 - G7: ☐
-- 本文追踪 PR #383（`origin/docs/T-R112` 本地提交 `2553f54e71a0`）中 `docs/strategies/T-R112/params.md` 的「判断类参数（逐条联网核验）」一节，只处理结论为“未验证”或“机制有据，数值未验证”的 27 行。市场概览 `breadth` 与 #383 同源，本文按主线 `1bbb5bf4` 校正该行的空态口径。
+- 本文追踪 PR #383（`origin/docs/T-R112` 本地提交 `77d7151f`）中 `docs/strategies/T-R112/params.md` 的「判断类参数（逐条联网核验）」一节，只处理结论为“未验证”或“机制有据，数值未验证”的 27 行。市场概览 `breadth` 与 #383 同源，本文按主线 `1bbb5bf4` 校正该行的空态口径。
 - URL 状态码沿用此前访问记录。北交所同一 URL 在 T-R112 中以 `curl -sS -L` 直接访问（未显式指定浏览器 UA）返回 403，在 T-R114 中使用 `Mozilla/5.0` UA 并以同一 UA 先建立会话后返回 200。SSRN 返回 403，不作为数值证据。
 - 宽度阈值、窗口和 regime 参数仍是待验证的仓内候选。市场概览尚未应用这些候选，`regime` 和 `regime_position_range` 仍为 `null`，见 `test_tt113_market_overview.py::test_market_overview_regime_remains_gated` 的断言。
 
