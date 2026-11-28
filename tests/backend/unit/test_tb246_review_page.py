@@ -1,7 +1,7 @@
 """T-B246 offline acceptance cases for the review-page backend.
 
-§7.8.1 trade_ids 定义将随 #438 新头修订（与 RV-06 旧版本冻结对齐）。
-本文件不编造 POST/revise 的 trade_ids 纳入规则，相关实现等新契约头。
+依 #438@f7d2a950 §7.8.1 / RV-06，trade_ids 冻结版本保存时点
+（calculation_as_of）尚未作废的本人成交 ID。
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
+import pytest
 import yaml
 from app.config_files import RiskControlsConfig
 from app.feedback.plans import Facts
@@ -206,6 +208,43 @@ def _trade(number: int, voided_at: dt.datetime | None) -> SimpleNamespace:
     )
 
 
+@pytest.mark.parametrize(
+    ("cutoff_kwargs", "expected_cutoff"),
+    [
+        pytest.param(
+            {"calculation_as_of": dt.datetime(2026, 1, 4)},
+            dt.datetime(2026, 1, 4, tzinfo=dt.UTC),
+            id="explicit-cutoff",
+        ),
+        pytest.param({}, AT, id="default-now"),
+    ],
+)
+def test_rv06_trade_link_validation_uses_void_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+    cutoff_kwargs: dict[str, dt.datetime],
+    expected_cutoff: dt.datetime,
+) -> None:
+    monkeypatch.setattr(service, "_now", lambda: AT)
+    trade = _trade(11, None)
+    conn = Mock()
+    conn.execute.return_value.all.return_value = [trade]
+
+    assert service._validate_links(
+        conn,
+        OWNER,
+        plan_id=None,
+        security_code=CODE,
+        plan_version_ids=[],
+        trade_ids=[trade.id],
+        **cutoff_kwargs,
+    ) == (CODE, None)
+
+    compiled = conn.execute.call_args.args[0].compile()
+    column = "app.trades.voided_at"
+    assert f"AND ({column} IS NULL OR {column} > :voided_at_1)" in str(compiled)
+    assert compiled.params["voided_at_1"] == expected_cutoff
+
+
 def test_rv06_void_cutoff_and_fee_snapshot_are_frozen() -> None:
     cutoff = dt.datetime(2026, 1, 4, tzinfo=dt.UTC)
     before = _trade(10, dt.datetime(2026, 1, 3, tzinfo=dt.UTC))
@@ -219,6 +258,7 @@ def test_rv06_void_cutoff_and_fee_snapshot_are_frozen() -> None:
     assert evidence["fee_snapshot"]["fee_total"] == "1.50"
     assert evidence["fee_snapshot"]["net_amount"] == "-101.50"
     assert evidence["fee_snapshot"]["label"] == "未验证"
+    assert "applicable_rate" not in evidence["fee_snapshot"]
 
     class Connection:
         def execute(self, statement: object) -> Any:
@@ -247,6 +287,7 @@ def test_rv06_void_cutoff_and_fee_snapshot_are_frozen() -> None:
     )
     assert snapshot["fee_snapshots"][0]["trade_id"] == str(after.id)
     assert snapshot["fee_snapshots"][0]["fee_total"] == "1.50"
+    assert "applicable_rate" not in snapshot["fee_snapshots"][0]
 
 
 def test_rv05_rc1_event_is_independent_of_t1_exit() -> None:
@@ -317,3 +358,15 @@ def test_rv06_missing_fee_evidence_nulls_fee_metrics() -> None:
         gap.get("reason") == "no_source" and "holding_return" in str(gap.get("key"))
         for gap in snapshot.get("gaps", [])
     )
+
+
+def test_rv06_partial_fee_snapshot_has_no_total() -> None:
+    row = _trade(13, None)
+    row.other_fee = None
+
+    snapshot = service._fee_snapshot(row)
+
+    assert snapshot["commission"] == "1.00"
+    assert snapshot["other_fee"] is None
+    assert snapshot["fee_total"] is None
+    assert snapshot["fee_evidence_available"] is False

@@ -73,6 +73,7 @@ def _validate_links(
     security_code: str | None,
     plan_version_ids: Sequence[uuid.UUID],
     trade_ids: Sequence[uuid.UUID],
+    calculation_as_of: dt.datetime | None = None,
 ) -> tuple[str | None, Row[Any] | None]:
     plan = None
     code = _code(security_code)
@@ -99,10 +100,15 @@ def _validate_links(
         # source is deliberately not filtered here. The table's source enum has
         # only real-import values. Simulated rows are excluded in the metric
         # projection, where their epistemic type is visible.
-        # trade_ids 绑定是否包含「当前已作废、但截止时点仍可见」的成交：等 #438 新头
-        # 对 §7.8.1 trade_ids 定义的修订（与 RV-06 旧版本冻结对齐）。此处暂不加
-        # voided_at.is_(None)，也不另编造纳入规则。
-        rows = conn.execute(select(trades.c.id, trades.c.security_code, trades.c.plan_version_id).where(trades.c.id.in_(trade_ids), trades.c.user_id == owner)).all()
+        # 作废截止时点与 RV-06 的成交可见性判定一致。
+        cutoff = _as_datetime(calculation_as_of if calculation_as_of is not None else _now())
+        rows = conn.execute(
+            select(trades.c.id, trades.c.security_code, trades.c.plan_version_id).where(
+                trades.c.id.in_(trade_ids),
+                trades.c.user_id == owner,
+                trades.c.voided_at.is_(None) | (trades.c.voided_at > cutoff),
+            )
+        ).all()
         if len(rows) != len(set(trade_ids)):
             raise _bad("trade_ids", "not_owned")
         if code is not None and any(r.security_code != code for r in rows):
@@ -490,14 +496,15 @@ def _fee_snapshot(row: Any) -> dict[str, Any]:
     fields = ("commission", "stamp_tax", "transfer_fee", "other_fee")
     fields_present = all(hasattr(row, field) for field in fields)
     values = {field: _decimal(getattr(row, field, None)) for field in fields}
-    complete = all(value is not None for value in values.values())
+    fees = [value for value in values.values() if value is not None]
+    complete = len(fees) == len(fields)
     return {
         **{field: (str(value) if value is not None else None) for field, value in values.items()},
-        "fee_total": str(sum(values.values(), Decimal(0))) if complete else None,
+        "fee_total": str(sum(fees, Decimal(0))) if complete else None,
         "net_amount": (
             str(net_amount) if (net_amount := _decimal(getattr(row, "net_amount", None))) is not None else None
         ),
-        "applicable_rate": None,
+        # 成交表无费率来源列，费用快照形状仍为【未验证】。
         "label": "未验证",
         "fee_evidence_available": fields_present and complete,
         "fee_fields_present": fields_present,
@@ -733,9 +740,11 @@ def _new_version(
     lessons: str | None,
     tags: list[str],
     judgement: list[dict[str, Any]],
+    calculation_as_of: dt.datetime | None = None,
 ) -> Row[Any]:
     snapshot_id, version_id = uuid.uuid4(), uuid.uuid4()
-    calculation_as_of = _now()
+    if calculation_as_of is None:
+        calculation_as_of = _now()
     items = _snapshot_items(start, end, lessons, tags, judgement, bool(trade_ids), conn=conn, owner=owner, trade_ids=trade_ids, plan_version_ids=plan_version_ids, calculation_as_of=calculation_as_of)
     raw = json.dumps(items, sort_keys=True, default=str, ensure_ascii=False).encode()
     conn.execute(insert(data_snapshots).values(id=snapshot_id, user_id=owner, purpose="review", items=items, hash=hashlib.sha256(raw).hexdigest()))
@@ -746,10 +755,11 @@ def _new_version(
 def create(conn: Connection, owner: uuid.UUID, body: Any) -> uuid.UUID:
     if body.period_end < body.period_start:
         raise _bad("period_end", "before_period_start")
-    code, _ = _validate_links(conn, owner, plan_id=body.plan_id, security_code=body.security_code, plan_version_ids=body.plan_version_ids, trade_ids=body.trade_ids)
+    calculation_as_of = _now()
+    code, _ = _validate_links(conn, owner, plan_id=body.plan_id, security_code=body.security_code, plan_version_ids=body.plan_version_ids, trade_ids=body.trade_ids, calculation_as_of=calculation_as_of)
     review_id = uuid.uuid4()
     conn.execute(insert(reviews).values(id=review_id, user_id=owner, plan_id=body.plan_id, security_code=code, period_start=body.period_start, period_end=body.period_end))
-    version = _new_version(conn, owner, review_id, 1, start=body.period_start, end=body.period_end, plan_version_ids=list(body.plan_version_ids), trade_ids=list(body.trade_ids), lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement])
+    version = _new_version(conn, owner, review_id, 1, start=body.period_start, end=body.period_end, plan_version_ids=list(body.plan_version_ids), trade_ids=list(body.trade_ids), lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement], calculation_as_of=calculation_as_of)
     conn.execute(update(reviews).where(reviews.c.id == review_id).values(current_version_id=version.id))
     return review_id
 
@@ -768,8 +778,9 @@ def revise(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, body: Any)
     if end < start:
         raise _bad("period_end", "before_period_start")
     ids, tids = list(body.plan_version_ids), list(body.trade_ids)
-    code, _ = _validate_links(conn, owner, plan_id=plan_id, security_code=code, plan_version_ids=ids, trade_ids=tids)
-    _new_version(conn, owner, identifier, current.version_no + 1, start=start, end=end, plan_version_ids=ids, trade_ids=tids, lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement])
+    calculation_as_of = _now()
+    code, _ = _validate_links(conn, owner, plan_id=plan_id, security_code=code, plan_version_ids=ids, trade_ids=tids, calculation_as_of=calculation_as_of)
+    _new_version(conn, owner, identifier, current.version_no + 1, start=start, end=end, plan_version_ids=ids, trade_ids=tids, lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement], calculation_as_of=calculation_as_of)
     # The parent row points only to the new immutable version. Existing versions
     # and their snapshots are never updated.
     newest = conn.execute(select(review_versions).where(review_versions.c.review_id == identifier).order_by(review_versions.c.version_no.desc())).first()
