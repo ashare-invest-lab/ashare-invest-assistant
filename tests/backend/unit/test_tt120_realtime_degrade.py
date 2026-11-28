@@ -19,6 +19,7 @@ from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.config import Settings
 from app.main import create_app
+from app.marketdata import quotes_read
 
 CODE = "999991.SH"
 OWNER = uuid.UUID(int=1201)
@@ -130,11 +131,6 @@ def _settings_with_realtime_source(settings: Settings) -> Settings:
         object.__setattr__(copied, "realtime_quotes_source", "mairui")
         return copied
 
-def _reset_ingest_runtime_state(module: Any) -> None:
-    for name in ("_last_realtime_quotes_tick", "_realtime_breaker_until"):
-        if hasattr(module, name):
-            setattr(module, name, None)
-
 def _snapshot(ts: dt.datetime, price: str = "8.1250") -> FixtureRow:
     amount = Decimal("73")
     volume = Decimal("9")
@@ -147,31 +143,17 @@ def _snapshot(ts: dt.datetime, price: str = "8.1250") -> FixtureRow:
         fetched_at=ts, source="mairui", source_licence_id=LICENCE, revision=1,
     )
 
-def _strict_xfail(request: pytest.FixtureRequest, reason: str) -> None:
-    request.applymarker(pytest.mark.xfail(strict=True, reason=reason))
-    pytest.xfail(reason)
-
-
-def _realtime_snapshot_read_entry() -> Any | None:
-    try:
-        import app.marketdata.quotes_read as quotes_read
-    except ImportError:
-        return None
-    entry = getattr(quotes_read, "_realtime_latest", None)
-    return entry if callable(entry) else None
-
-
-def _breaker_runtime(
+def _mark_pending(
     request: pytest.FixtureRequest,
-) -> tuple[Any, Any, type[BaseException], Any]:
-    try:
-        import app.workers.ingest as ingest
-        from app.workers.ingest import tick_realtime_quotes
-        import app.marketdata.realtime_collect as realtime_collect
-        from app.marketdata.realtime_collect import RealtimeCollectionStoppedError
-    except ImportError:
-        _strict_xfail(request, "待 T-B224/#391：breaker_cooldown_s 运行时未接线")
-    return tick_realtime_quotes, realtime_collect, RealtimeCollectionStoppedError, ingest
+    reason: str,
+    *,
+    raises: type[Exception] = AssertionError,
+) -> None:
+    request.node.add_marker(pytest.mark.xfail(strict=True, raises=raises, reason=reason))
+
+
+def _realtime_snapshot_reader_available() -> bool:
+    return callable(getattr(quotes_read, "_realtime_latest", None))
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -282,16 +264,14 @@ def test_session_freshness_uses_beijing_calendar_and_30s_threshold(
         world.state.snapshots = [_snapshot(dt.datetime(2041, 5, 6, 3, 29, 55, tzinfo=UTC))]
     result = item(world)
     if local_time.hour == 8:
-        if result.get("price") is None:
-            _strict_xfail(request, "待 T-B223/#390：盘前上一开市日收盘读链未接线")
         assert result["price"] == "7.8750"
         assert result["t"] == "2041-05-05T15:00:00+08:00"
         assert result["data_as_of"] == "2041-05-05T15:10:00+08:00"
-        if result["data_status"] != "fresh":
-            _strict_xfail(request, "待 T-B223/#390：盘前上一开市日收盘 fresh 判定未接线")
-    elif _realtime_snapshot_read_entry() is None:
-        _strict_xfail(request, "待 T-B213b/#377：午休实时快照读链未接线")
+        if not callable(getattr(quotes_read, "_reference_time", None)) and result["data_status"] == "stale":
+            _mark_pending(request, "T-T120 待 T-B223/#390：盘前上一开市日收盘 fresh 判定未接线")
     else:
+        if not _realtime_snapshot_reader_available() and result["price"] is None:
+            _mark_pending(request, "T-T120 待 T-B213b/#377：午休实时快照读链未接线")
         assert result["price"] == "8.1250"
         assert result["t"] == "2041-05-06T11:29:55+08:00"
         assert result["data_as_of"] == "2041-05-06T11:29:55+08:00"
@@ -321,8 +301,8 @@ def test_realtime_snapshot_precedes_daily_fallback(
     world.state.bars = [daily_bar(trade_date=previous, fetched_at=dt.datetime(2041, 5, 5, 7, 10, tzinfo=UTC))]
     world.state.snapshots = [_snapshot(dt.datetime(2041, 5, 6, 5, 59, 40, tzinfo=UTC))]
     result = item(world)
-    if result.get("price") in (None, "7.8750"):
-        _strict_xfail(request, "待 T-B213b/#377：实时快照读链未接线，仍回落日线价")
+    if not _realtime_snapshot_reader_available() and result["price"] in (None, "7.8750"):
+        _mark_pending(request, "T-T120 待 T-B213b/#377：实时快照读链未接线，仍回落日线价")
     assert result["price"] == "8.1250"
     assert result["t"] == "2041-05-06T13:59:40+08:00"
     assert result["data_as_of"] == "2041-05-06T13:59:40+08:00"
@@ -337,104 +317,114 @@ def test_realtime_snapshot_age_uses_default_30_second_threshold(
     Clock.current = now
     world.state.snapshots = [_snapshot(now - dt.timedelta(seconds=age_s))]
     result = item(world)
-    if result.get("price") in (None, "7.8750"):
-        _strict_xfail(request, "待 T-B213b/#377：实时快照 freshness 读链未接线")
+    if not _realtime_snapshot_reader_available() and result["price"] is None:
+        _mark_pending(request, "T-T120 待 T-B213b/#377：实时快照 freshness 读链未接线")
     assert result["price"] == "8.1250"
     expected_stamp = (now - dt.timedelta(seconds=age_s)).astimezone(BJ).isoformat()
     assert result["t"] == expected_stamp
     assert result["data_as_of"] == expected_stamp
     assert result["data_status"] == expected
 
+@pytest.fixture
+def realtime_settings() -> Settings:
+    return _settings_with_realtime_source(
+        Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
+    )
+
+
+def _realtime_tick_counts(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    error: Exception | None,
+    *instants: float,
+) -> tuple[int, ...]:
+    from app.marketdata import realtime_collect
+    from app.workers import ingest
+
+    calls = 0
+
+    def fake_task(_settings: Settings, **_kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if error is not None:
+            raise error
+
+    counts = []
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest, "_last_realtime_quotes_tick", None)
+        if hasattr(ingest, "_realtime_breaker_until"):
+            patch.setattr(ingest, "_realtime_breaker_until", None)
+        patch.setattr(realtime_collect, "realtime_quotes_task", fake_task)
+        patch.setattr(socket.socket, "connect", lambda *_a, **_k: pytest.fail("禁网"))
+        patch.setattr(socket, "getaddrinfo", lambda *_a, **_k: pytest.fail("禁网"))
+        for instant in instants:
+            ingest.tick_realtime_quotes(settings, now_monotonic=instant)
+            counts.append(calls)
+    return tuple(counts)
+
+
+def _assert_breaker_cooldown(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    default_settings: Settings,
+    settings: Settings,
+    status: int,
+    before_expiry: float,
+    expiry: float,
+) -> None:
+    from app.marketdata.realtime_collect import RealtimeCollectionStoppedError
+
+    try:
+        error = RealtimeCollectionStoppedError(f"realtime_http_{status}", status=status)
+    except TypeError:
+        _mark_pending(request, "T-T120 待 T-B224/#391：采集异常尚不支持 status=", raises=TypeError)
+        raise
+
+    # 用默认档在正常采集间隔探测接线，边界与自定义档仍由各用例断言。
+    # 任一 HTTP 状态能触发冷却，就执行两种状态的契约断言。
+    interval = default_settings.business.realtime.intervals.quote_interval_s
+    assert _realtime_tick_counts(monkeypatch, default_settings, None, 0.0, interval) == (1, 2)
+    probe_counts = []
+    for code in (429, 503):
+        probe_error = RealtimeCollectionStoppedError(f"realtime_http_{code}", status=code)
+        probe_counts.append(_realtime_tick_counts(
+            monkeypatch, default_settings, probe_error, 0.0, interval
+        ))
+    counts = _realtime_tick_counts(monkeypatch, settings, error, 0.0, before_expiry, expiry)
+    if probe_counts == [(1, 2), (1, 2)] and counts == (1, 2, 2):
+        _mark_pending(request, "T-T120 待 T-B224/#391：调度对 429/503 仍按普通间隔采集")
+    assert counts == (1, 1, 2)  # 首次采集、冷却内不采集、到期立即恢复
+
+
 @pytest.mark.parametrize("status", [429, 503])
 def test_upstream_rate_or_server_error_opens_runtime_breaker(
-    status: int, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    realtime_settings: Settings,
 ) -> None:
-    tick_realtime_quotes, realtime_collect, stopped_error, ingest = _breaker_runtime(request)
+    _assert_breaker_cooldown(request, monkeypatch, realtime_settings, realtime_settings, status, 299.0, 300.0)
 
-    calls: list[float] = []
-
-    def fake_task(
-        settings: Settings,
-        *,
-        now: Any = None,
-        owner: Any = None,
-        transport: Any = None,
-        secret_loader: Any = None,
-    ) -> None:
-        calls.append(1.0)
-        raise stopped_error("upstream", status=status)
-
-    settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
-    settings = _settings_with_realtime_source(settings)
-    _reset_ingest_runtime_state(ingest)
-    monkeypatch.setattr(realtime_collect, "realtime_quotes_task", fake_task)
-    tick_realtime_quotes(settings, now_monotonic=0.0)
-    assert len(calls) == 1
-    tick_realtime_quotes(settings, now_monotonic=299.0)
-    assert len(calls) == 1
-    tick_realtime_quotes(settings, now_monotonic=300.0)
-    assert len(calls) == 2
 
 def test_breaker_cooldown_can_be_changed_to_ten_seconds(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    realtime_settings: Settings,
 ) -> None:
-    tick_realtime_quotes, realtime_collect, stopped_error, ingest = _breaker_runtime(request)
-    calls: list[float] = []
-
-    def fake_task(
-        settings: Settings,
-        *,
-        now: Any = None,
-        owner: Any = None,
-        transport: Any = None,
-        secret_loader: Any = None,
-    ) -> None:
-        calls.append(1.0)
-        raise stopped_error("upstream", status=429)
-
-    settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
-    settings = settings.with_business_overrides({
+    settings = realtime_settings.with_business_overrides({
         "realtime": {"adaptive": {"breaker_cooldown_s": 10}, "intervals": {"quote_interval_s": 5}}
     })
-    settings = _settings_with_realtime_source(settings)
-    _reset_ingest_runtime_state(ingest)
-    monkeypatch.setattr(realtime_collect, "realtime_quotes_task", fake_task)
-    tick_realtime_quotes(settings, now_monotonic=0.0)
-    assert len(calls) == 1
-    tick_realtime_quotes(settings, now_monotonic=9.9)
-    assert len(calls) == 1
-    tick_realtime_quotes(settings, now_monotonic=10.0)
-    assert len(calls) == 2
+    _assert_breaker_cooldown(request, monkeypatch, realtime_settings, settings, 429, 9.9, 10.0)
+
 
 def test_upstream_timeout_cooling_behavior_is_unverified(
-    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    realtime_settings: Settings,
 ) -> None:
-    tick_realtime_quotes, realtime_collect, _stopped_error, ingest = _breaker_runtime(request)
-    calls: list[float] = []
-
-    def fake_task(
-        settings: Settings,
-        *,
-        now: Any = None,
-        owner: Any = None,
-        transport: Any = None,
-        secret_loader: Any = None,
-    ) -> None:
-        calls.append(1.0)
-        raise TimeoutError("synthetic timeout")
-
-    settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
-    settings = _settings_with_realtime_source(settings)
-    _reset_ingest_runtime_state(ingest)
-    monkeypatch.setattr(realtime_collect, "realtime_quotes_task", fake_task)
-    for now in (0.0, 20.0):
-        try:
-            tick_realtime_quotes(settings, now_monotonic=now)
-        except (TimeoutError, socket.timeout):
-            pass
-    if len(calls) >= 2:
-        _strict_xfail(
-            request,
-            "待 T-A230/#未裁定：未验证：契约/配置未说明超时是否熔断",
-        )
-    assert len(calls) == 1
+    counts = _realtime_tick_counts(
+        monkeypatch, realtime_settings, TimeoutError("synthetic timeout"), 0.0, 20.0
+    )
+    if counts == (1, 2):
+        _mark_pending(request, "T-T120/T-A230：未验证，契约未规定超时是否熔断")
+    assert counts == (1, 1)
