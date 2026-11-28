@@ -1133,6 +1133,11 @@
       "path": "docs/strategies/cards/history/st_pullback_ma.v3.md",
       "scope_role": "enumerated_identity_source",
       "note": "T-R108：st_pullback_ma v3 升版前原文冻结；历史身份，不晋级"
+    },
+    {
+      "path": "docs/strategies/G-STRAT-1128-shadow.md",
+      "scope_role": "feature_calendar_compliance_rule_reference_or_tool_not_strategy_identity",
+      "note": "G-STRAT-1128 日线候选信号盘点与影子运行方案；候选信号研究支持文档，非策略身份"
     }
   ],
   "records": [
