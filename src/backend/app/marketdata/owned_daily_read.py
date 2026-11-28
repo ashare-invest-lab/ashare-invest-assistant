@@ -29,7 +29,7 @@ def _expected_day(conn: Connection, now: dt.datetime) -> dt.date | None:
     if today is None:
         return None
     cutoff = local.date()
-    if today and local.time() < dt.time(17):
+    if today and local.time() < FINAL_AFTER:
         cutoff -= dt.timedelta(days=1)
     return conn.execute(
         select(trading_calendar.c.date)
