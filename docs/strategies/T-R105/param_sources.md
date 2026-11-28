@@ -2,13 +2,16 @@
 
 ## 处理方案
 
-本轮依据 T-R104c 的 E1–E9，只登记总表中 9 条“取值有文献”或“取值有公开研究材料／学位论文／指数编制方案”的参数。现行正式卡的机器块身份与正文哈希按同一 `key + version_no` 不可变，给卡增加正文注释也会形成同版本内容冲突。因此本轮不改以下三张卡，不自行升版：
-
-- `docs/strategies/cards/st_pullback_ma.md`
-- `docs/strategies/cards/hold_risk_monitor.md`
-- `docs/strategies/T-R16/S-01_st_pullback_ma.md`
+本轮依据 T-R104c 的 E1–E9，只登记总表中 9 条“取值有文献”或“取值有公开研究材料／学位论文／指数编制方案”的参数。现行正式卡的机器块身份与正文哈希按同一 `key + version_no` 不可变，给卡增加正文注释也会形成同版本内容冲突。本汇总仍不改卡、不自行升版。正式卡已由 #355 升至 S-01 v4 / H-01 v5，九条阈值未变。
 
 本文件承载对应参数说明与完整出处，保留现值、规则正文、参数值、生命周期和 G7。G7 保持 ☐。每条均明确 A 股有效性未验证（待复测）。
+
+## #355（T-R108）升版后复核
+
+- S-01 正式卡 `docs/strategies/cards/st_pullback_ma.md` 现为 `version_no=4`（#355 由 v3 升 v4）。机器块中的 `hard_stop_pct=0.08`、`time_stop=5` 与原汇总一致。
+- H-01 正式卡 `docs/strategies/cards/hold_risk_monitor.md` 现为 `version_no=5`（#355 由 v4 升 v5）。机器块中的 `cost_atr_k=2.0`、`ma_long=60`、`single_cap=0.20`、`sector_cap=0.40` 与原汇总一致。
+- T-R16 草稿三条仍指向 `docs/strategies/T-R16/S-01_st_pullback_ma.md`（#355 未改草稿），`rs_pct=0.8`、`hard_stop_pct=0.08`、`time_stop=5` 与原汇总一致。
+- #355 在正式卡机器块补充的 `min_list_days` 默认值为 S-01 60 个交易日、H-01 250 个交易日。该字段非本汇总九条、本轮不扩范围。
 
 ## S-01 短线·强势股回踩
 
