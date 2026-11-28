@@ -81,6 +81,7 @@ tests:
   - {"file": "tests/backend/unit/b05_routes/test_s2_owned_daily_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "psycopg.connect", "PGHOST", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_ci_template_worker_wait.py", "group": "parallel", "keywords": ["fake PG metadata", "monkeypatch connects/docker/socket", "tmp_path", "virtual clock"], "unverified": false}
+  - {"file": "tests/backend/unit/test_cli_rt_sse_cfg.py", "group": "parallel", "keywords": ["fake Redis", "fake transport", "synthetic clock", "no real network"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_consumer_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "tmp_path", "Redis fake"], "unverified": false}
