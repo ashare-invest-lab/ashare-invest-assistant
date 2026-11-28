@@ -14,6 +14,24 @@ from app.schemas.enums import DataStatus, SecurityType
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
 CODE = "990000.SH"
+NOW = dt.datetime(2030, 6, 11, 2, 1, tzinfo=dt.UTC)
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+
+
+@pytest.fixture
+def fixed_quote_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(
+        quotes_read,
+        "dt",
+        SimpleNamespace(
+            datetime=Clock, date=dt.date, time=dt.time, timedelta=dt.timedelta, UTC=dt.UTC
+        ),
+    )
 
 
 class _IdentityConnection:
@@ -25,12 +43,12 @@ class _IdentityConnection:
         )
 
 
-def _snapshot(*, fetched_at: dt.datetime) -> SimpleNamespace:
+def _snapshot(*, ts: dt.datetime, fetched_at: dt.datetime) -> SimpleNamespace:
     return SimpleNamespace(
         code=CODE,
         batch_id=uuid.UUID("cccccccc-cccc-cccc-cccc-ccccccccccc1"),
         revision=0,
-        ts=fetched_at - dt.timedelta(seconds=1),
+        ts=ts,
         fetched_at=fetched_at,
         price=Decimal("12.34"),
         pct_change=Decimal("1.25"),
@@ -58,13 +76,16 @@ def _patch_owner_licence(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.usefixtures("fixed_quote_clock")
 def test_fresh_realtime_snapshot_is_preferred(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = dt.datetime.now(dt.UTC)
+    snapshot = _snapshot(
+        ts=NOW - dt.timedelta(seconds=2), fetched_at=NOW - dt.timedelta(seconds=1)
+    )
     _patch_owner_licence(monkeypatch)
     monkeypatch.setattr(
         quotes_read,
         "_realtime_snapshots",
-        lambda *_args: {CODE: _snapshot(fetched_at=now - dt.timedelta(seconds=1))},
+        lambda *_args: {CODE: snapshot},
     )
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {CODE: _daily()})
     monkeypatch.setattr(quotes_read, "_fresh_close_day", lambda *_args: None)
@@ -73,16 +94,27 @@ def test_fresh_realtime_snapshot_is_preferred(monkeypatch: pytest.MonkeyPatch) -
 
     assert result.items[0].price == "12.34"
     assert result.items[0].data_status == DataStatus.FRESH
-    assert result.items[0].data_as_of is not None
+    # T-A232 §2.3: both fields carry the market timestamp.
+    expected_time = snapshot.ts.astimezone(BEIJING).isoformat()
+    assert result.items[0].t == expected_time
+    assert result.items[0].data_as_of == expected_time
 
 
-def test_stale_realtime_snapshot_is_returned_as_stale(monkeypatch: pytest.MonkeyPatch) -> None:
-    now = dt.datetime.now(dt.UTC)
+@pytest.mark.usefixtures("fixed_quote_clock")
+@pytest.mark.parametrize("fetch_age_s", [89, 1], ids=["old_fetch", "recent_fetch"])
+def test_stale_realtime_snapshot_is_returned_as_stale(
+    monkeypatch: pytest.MonkeyPatch, fetch_age_s: int
+) -> None:
+    # T-A232 §1.1: freshness follows t even when this tick was just fetched.
+    snapshot = _snapshot(
+        ts=NOW - dt.timedelta(seconds=90),
+        fetched_at=NOW - dt.timedelta(seconds=fetch_age_s),
+    )
     _patch_owner_licence(monkeypatch)
     monkeypatch.setattr(
         quotes_read,
         "_realtime_snapshots",
-        lambda *_args: {CODE: _snapshot(fetched_at=now - dt.timedelta(seconds=90))},
+        lambda *_args: {CODE: snapshot},
     )
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {})
 

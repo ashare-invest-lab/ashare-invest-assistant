@@ -27,6 +27,7 @@ from tests.backend.unit.test_quotes_empty_s3 import Result, bar, world as base_w
 OWNER = uuid.UUID(int=711)
 LICENCE = uuid.UUID(int=713)
 OTHER_LICENCE = uuid.UUID(int=714)
+BATCH_ID = uuid.UUID(int=715)
 CODE = "990114.SH"
 SECOND_CODE = "990115.SZ"
 NOW = dt.datetime(2041, 5, 6, 16, 5, tzinfo=dt.UTC)
@@ -53,6 +54,7 @@ def snapshot(**overrides: Any) -> SimpleNamespace:
         query_as_of=NOW,
         source="mairui",
         source_licence_id=LICENCE,
+        batch_id=BATCH_ID,
         price=PRICE,
         pct_change=Decimal("1.20"),
         volume=Decimal("1000"),
