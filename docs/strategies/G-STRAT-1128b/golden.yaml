@@ -1,0 +1,95 @@
+label: 【虚构】候选信号规则层输入；所有状态、价格、账本及派生量均为合成夹具
+s01:
+  version: 4
+  defaults: {rs_min: 0.15, touch_pct: 0.01, shrink_ratio: 0.7, exit_confirm_days: 2,
+             hard_stop_pct: 0.08, time_stop: 5, min_amount: 50000000.0, min_list_days: 60, slippage_bp: 10.0}
+  # 卡内 S01-FX1 至 FX10 全部复用。FX3 只有十根有效 K。
+  unknowns: {S01-FX3: [E1, F1, C2]}
+  extra:
+    id: S01-DOWN
+    desc: 【虚构】持有中出现退出候选信号，可卖量充足，一字跌停阻卖
+    base: S01-FX7
+    # FX7 前收 11.65，10% 跌停价按分取整为 10.49。
+    last: {f.close_qfq: 10.49, f.low_qfq: 10.49}
+    features: {f.limit_locked_down: true, f.limit_down_price: 10.49}
+    holding: {qty: 2000, sellable: 2000}
+    expect:
+      state: exit_signal
+      action: sell
+      rule_ids_passed: [F1, F2, C1, I1, X1, X2]
+      reason_codes: [LIMIT_LOCKED]
+      reason_details: {LIMIT_LOCKED: {direction: sell}}
+s02:
+  draft: T-R71
+  defaults: {rsi_os: 30.0, drop_5d: 0.08, stop_pct: 0.03, tp_pct: 0.06, rsi_exit: 55.0,
+             max_hold: 5, min_amount: 50000000.0, min_list_days: 60, slippage_bp: 10.0}
+  # §7 无正式版本号。锁定当前规则段，变动后须重新核对其引用的 v1 表达式。
+  rules_sha256: 4e1bac247e96cb50ce02fbc55292e21e1d467954cbbc2f84551085ae76c2ff08
+  inputs:
+    features: {f.list_days: 60, f.amount_20d_avg: 50000000, f.market_regime: range, f.is_suspended: false,
+               f.limit_locked_up: false, f.limit_locked_down: false, f.limit_up_price: 99, f.limit_down_price: 81}
+    series:
+      f.close_qfq: [102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
+                    102, 102, 102, 102, 102, 102, 102, 102, 102, 100, 98, 95, 92, 90, 92]
+      f.high_qfq: [103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103,
+                   103, 103, 103, 103, 103, 103, 103, 103, 103, 101, 99, 96, 93, 91, 93]
+      f.low_qfq: [101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101,
+                  101, 101, 101, 101, 101, 101, 101, 101, 101, 99, 97, 94, 91, 89, 90]
+      # 已给定的窗口特征直接喂给 DSL；此处只测引用偏移与阈值。
+      f.rsi14: [29, 30, 31]
+      f.amount: [50000000]
+  cases:
+    - id: S02-ENTRY
+      desc: 【虚构】T−2 超卖，累计恰跌 8%，均额及上市年龄恰达下限
+      expect: {state: entry_ok, action: buy, rule_ids_passed: [E1, E2, E3, F1], reason_codes: []}
+    - id: S02-EQUAL
+      desc: 【虚构】RSI 最低恰为 30，收盘恰等于前高，上市不足 60 日
+      series: {f.rsi14: [30, 30, 31]}
+      last: {f.close_qfq: 91}
+      features: {f.list_days: 59}
+      expect: {state: not_triggered, action: wait, rule_ids_passed: [E2], reason_codes: []}
+    - id: S02-MISSING
+      desc: 【虚构】历史 RSI 缺失，仅当日标量可见；均额缺失
+      series: {f.rsi14: null}
+      features: {f.rsi14: 31, f.amount_20d_avg: null}
+      unknowns: [E1, F1]
+      expect: {state: insufficient_data, action: wait, rule_ids_passed: [E2, E3], reason_codes: []}
+    - id: S02-VETO
+      desc: 【虚构】技术条件满足，F25 下行否决
+      features: {f.market_regime: downtrend}
+      expect: {state: vetoed, action: wait, rule_ids_passed: [E1, E2, E3, F1, V1], reason_codes: []}
+    - id: S02-ENV-GAP
+      desc: 【虚构】F25 缺失时，求值器保留技术结果并给出买入阻断原因
+      features: {f.market_regime: null}
+      unknowns: [V1]
+      expect: {state: entry_ok, action: buy, rule_ids_passed: [E1, E2, E3, F1], reason_codes: [KEY_DATA_MISSING]}
+    - id: S02-SUSPENDED
+      desc: 【虚构】沿用有效 K 窗口，停牌阻买
+      features: {f.is_suspended: true}
+      expect: {state: entry_ok, action: buy, rule_ids_passed: [E1, E2, E3, F1], reason_codes: [SUSPENDED], reason_details: {SUSPENDED: {direction: buy}}}
+    - id: S02-UP
+      desc: 【虚构】一字涨停状态阻买
+      # 前收 83.64，10% 涨停价为 92.00；T−5 收盘仍为 100。
+      series:
+        f.close_qfq: [102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102,
+                      102, 102, 102, 102, 102, 102, 102, 102, 102, 100, 98, 95, 92, 83.64, 92]
+        f.high_qfq: [103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103, 103,
+                     103, 103, 103, 103, 103, 103, 103, 103, 103, 101, 99, 96, 93, 85, 92]
+        f.low_qfq: [101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101, 101,
+                    101, 101, 101, 101, 101, 101, 101, 101, 101, 99, 97, 94, 91, 83, 92]
+      features: {f.limit_locked_up: true, f.limit_up_price: 92, f.limit_down_price: 75.28}
+      expect: {state: entry_ok, action: buy, rule_ids_passed: [E1, E2, E3, F1], reason_codes: [LIMIT_LOCKED], reason_details: {LIMIT_LOCKED: {direction: buy}}}
+    - id: S02-DOWN
+      desc: 【虚构】放量续跌且跌破前五根低点，退出候选信号遇一字跌停
+      last: {f.close_qfq: 81, f.high_qfq: 81, f.low_qfq: 81, f.amount: 80000000, f.rsi14: 56}
+      features: {f.limit_locked_down: true}
+      holding: {qty: 100, sellable: 100}
+      plan: {plan.entry_price_qfq: 90}
+      ctx: {ctx.holding_days: 5}
+      expect: {state: exit_signal, action: sell, rule_ids_passed: [E1, E2, F1, C1, I1, X1, X3, X4], reason_codes: [LIMIT_LOCKED], reason_details: {LIMIT_LOCKED: {direction: sell}}}
+    - id: S02-TP
+      desc: 【虚构】达到比例止盈且无可卖份额
+      holding: {qty: 100, sellable: 0}
+      plan: {plan.entry_price_qfq: 86}
+      ctx: {ctx.holding_days: 0}
+      expect: {state: exit_signal, action: sell, rule_ids_passed: [E1, E2, E3, F1, X2], reason_codes: [T1_NOT_SELLABLE]}

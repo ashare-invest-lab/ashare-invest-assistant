@@ -1138,6 +1138,21 @@
       "path": "docs/strategies/G-STRAT-1128-shadow.md",
       "scope_role": "feature_calendar_compliance_rule_reference_or_tool_not_strategy_identity",
       "note": "G-STRAT-1128 日线候选信号盘点与影子运行方案；候选信号研究支持文档，非策略身份"
+    },
+    {
+      "path": "docs/strategies/G-STRAT-1128b/README.md",
+      "scope_role": "feature_calendar_compliance_rule_reference_or_tool_not_strategy_identity",
+      "note": "G-STRAT-1128b：两卡候选信号排序、参数出处分级与逐键证据缺口"
+    },
+    {
+      "path": "docs/strategies/G-STRAT-1128b/golden.yaml",
+      "scope_role": "synthetic_golden_or_helper_not_strategy",
+      "note": "G-STRAT-1128b：【虚构】同版本候选信号夹具及规则期望"
+    },
+    {
+      "path": "docs/strategies/G-STRAT-1128b/check_G-STRAT-1128b.py",
+      "scope_role": "synthetic_golden_or_helper_not_strategy",
+      "note": "G-STRAT-1128b：离线调用业务 DSL 与求值器，逐规则核对及篡改负例"
     }
   ],
   "records": [
