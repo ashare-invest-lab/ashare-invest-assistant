@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import socket
 import uuid
 from contextlib import contextmanager
@@ -14,21 +13,10 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.sql.dml import Insert, Update
 
+from app.api.v1 import restrictions
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams
 from app.schemas.enums import RestrictionKind
-
-_RESTRICTIONS_MODULE = "app.api.v1.restrictions"
-if importlib.util.find_spec(_RESTRICTIONS_MODULE) is not None:
-    from app.api.v1 import restrictions
-else:
-    restrictions = None  # type: ignore[assignment]
-
-
-def _require_restrictions() -> None:
-    if restrictions is None:
-        pytest.xfail("app.api.v1.restrictions endpoint is absent on this tree")
-
 
 USER = uuid.UUID("00000000-0000-4000-8000-000000000001")
 OTHER = uuid.UUID("00000000-0000-4000-8000-000000000002")
@@ -232,7 +220,6 @@ class RestrictionEngine:
 
 
 def test_owner_can_create_each_target_and_list_is_private(monkeypatch: pytest.MonkeyPatch) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     created: list[Any] = []
     for kind_target in ("security", "strategy", "instance"):
@@ -260,7 +247,6 @@ def test_owner_can_create_each_target_and_list_is_private(monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize("target_type", ["security", "strategy", "instance"])
 def test_unknown_and_foreign_targets_are_indistinguishable_404(target_type: str) -> None:
-    _require_restrictions()
     cases = (
         (target_id(target_type), target_type != "security"),
         ("SYN999.SH" if target_type == "security" else str(uuid.uuid4()), False),
@@ -302,7 +288,6 @@ def test_unknown_and_foreign_targets_are_indistinguishable_404(target_type: str)
 def test_cooling_off_until_validation_and_future_creation(
     monkeypatch: pytest.MonkeyPatch, until: dt.datetime | None, issue: str | None
 ) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     request = body(kind=RestrictionKind.COOLING_OFF, until=until)
     if until is not None and until.tzinfo is None:
@@ -329,7 +314,6 @@ def test_cooling_off_until_validation_and_future_creation(
 
 
 def test_invalid_kind_and_target_type_are_validation_errors() -> None:
-    _require_restrictions()
     for field, value in (("kind", "invented"), ("target_type", "portfolio")):
         payload = {
             "kind": "blocklist",
@@ -345,7 +329,6 @@ def test_invalid_kind_and_target_type_are_validation_errors() -> None:
 def test_idempotency_is_per_user_and_does_not_insert_twice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     request = body()
     redis = Redis()
@@ -371,7 +354,6 @@ def test_idempotency_is_per_user_and_does_not_insert_twice(
 def test_blocklist_and_mute_null_or_expired_until_keep_status_visible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     active = row(kind="blocklist", until=None)
     active_mute = row(kind="mute", until=None)
@@ -397,23 +379,26 @@ def test_blocklist_and_mute_null_or_expired_until_keep_status_visible(
 def test_blocklist_and_mute_past_until_create_projects_expired(
     monkeypatch: pytest.MonkeyPatch, kind: RestrictionKind
 ) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     connection = RestrictionConnection()
+    engine = RestrictionEngine(connection)
+    until = NOW - dt.timedelta(minutes=1)
     result = restrictions.create_restriction(
-        body(kind=kind, until=NOW - dt.timedelta(minutes=1)),
-        auth(),
-        RestrictionEngine(connection),
-        None,
+        body(kind=kind, until=until), auth(), engine, None
     )
-    assert result.until == NOW - dt.timedelta(minutes=1)
+    # docs/api-contract.md §7.5：POST 接受过去的 until，GET 保留过期记录。
+    # src/backend/app/api/v1/restrictions.py 的两入口均经 _project_row / _status。
+    assert result.until == until
     assert result.status == "expired"
+    listed = restrictions.list_restrictions(auth(), engine, Settings(), PageParams(50, None))
+    assert [(item["id"], item["kind"], item["status"]) for item in listed.items] == [
+        (result.id, kind.value, "expired")
+    ]
 
 
 def test_delete_repeat_uses_original_removed_at_and_no_recheck_on_repeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_restrictions()
     monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     item = row()
     foreign = row(owner=OTHER, identifier=uuid.UUID("00000000-0000-4000-8000-000000000777"))
