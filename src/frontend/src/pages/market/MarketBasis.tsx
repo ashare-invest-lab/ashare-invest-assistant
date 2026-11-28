@@ -25,7 +25,7 @@ export function MarketBasis({ m }: { m: MarketOverview }) {
     <section className="panel side-panel" data-testid="market-basis" aria-label="市场 basis">
       <b>basis</b> {partial ? <Tag color="gold">部分批</Tag> : null} {old ? <Tag>旧批</Tag> : null}
       {!b ? <>
-        <div className="muted small">basis：缺证</div>
+        <div className="muted small">basis：—（缺证）</div>
         <div className="gap-note small" role="note" data-testid="market-basis-gap">无市场快照证据</div>
       </> : <>
         <BasisTrace basis={b} testId="market-basis-trace" />

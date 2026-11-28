@@ -6,7 +6,7 @@ import type { Bar, MarketBasis, MarketOverview } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { routes } from '../../app/routes';
-import { MARKET_OVERVIEW } from '../../mocks/marketFixtures';
+import { MARKET_OVERVIEW, MARKET_OVERVIEW_NO_CERTIFICATE, MARKET_OVERVIEW_REGIME_GATED, sectorFlows } from '../../mocks/marketFixtures';
 import { server } from '../../mocks/server';
 import { preloadRoutes } from '../../test/preloadRoutes';
 
@@ -38,8 +38,8 @@ const cases: [string, MarketCaseBody, string, boolean, boolean, boolean][] = [
   ['旧且部分', { ...base, data_status: 'partial', basis: { ...basis, observed_date: '2026-10-30', missing: 2, observed: 8 } }, 'missing：2', true, true, false],
   ['真实零', { ...base, breadth: { up: 0, down: 0, flat: 0, limit_up: 0, limit_down: 0, up_ratio: null, down_ratio: null, flat_ratio: null }, basis: { ...basis, eligible: 0, observed: 0, trading: 0, suspended: 0 } }, '覆盖率：缺证', false, false, false],
   ['未知资格池', { ...base, basis: { ...basis, eligible: null, observed: null, trading: null, suspended: null, missing: null } }, 'eligible：缺证', false, false, false],
-  ['旧响应缺失 basis', withoutBasis(base), 'basis：缺证', false, false, true],
-  ['无市场快照', { ...base, basis: null, breadth: null, turnover_total: null, data_status: 'unavailable', data_as_of: null, gaps: [{ key: 'market.breadth', reason: 'no_source', message: '合成：无市场批次' }] }, 'basis：缺证', false, false, true],
+  ['旧响应缺失 basis', withoutBasis(base), 'basis：—（缺证）', false, false, true],
+  ['无市场快照', { ...base, basis: null, breadth: null, turnover_total: null, data_status: 'unavailable', data_as_of: null, gaps: [{ key: 'market.breadth', reason: 'no_source', message: '合成：无市场批次' }] }, 'basis：—（缺证）', false, false, true],
 ];
 
 describe.each(paths)('%s 共用市场展示', (path) => {
@@ -54,7 +54,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     if (responseBasis) expect(panel).toHaveTextContent('scope：沪深股票口径');
     if (missingBasis) {
       expect(panel).toHaveTextContent('无市场快照证据');
-      expect(panel).toHaveTextContent('basis：缺证');
+      expect(panel).toHaveTextContent('basis：—（缺证）');
     }
     expect(!!within(panel).queryByText('部分批')).toBe(partial);
     expect(!!within(panel).queryByText('旧批')).toBe(old);
@@ -62,6 +62,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     if (body.gaps.length) expect(screen.getByTestId('market-gap-note')).toHaveTextContent(body.gaps[0].message);
     const breadth = screen.getByTestId('breadth-panel');
     if (!body.breadth) expect(breadth).toHaveTextContent('涨跌家数暂不可用');
+    if (body.turnover_total === null) expect(breadth).toHaveTextContent('两市成交额（元）—');
     if (responseBasis?.eligible === 0) {
       expect(breadth.querySelector('.breadth-bar')).toBeNull();
       expect(breadth).toHaveTextContent('上涨占比—');
@@ -83,9 +84,18 @@ describe.each(paths)('%s 共用市场展示', (path) => {
   });
 
   it('板块资金展示来源 provider、endpoint、fetched_at，来源缺失显示缺证', async () => {
+    server.use(http.get('/api/v1/market/sector-flows', () => HttpResponse.json({
+      ...sectorFlows('industry', 1),
+      sources: [
+        { provider: 'mairui', endpoint: '/fixture/sector-flows', fetched_at: '2026-10-30T18:00:00+08:00' },
+        { provider: null, endpoint: null, fetched_at: null },
+      ],
+    })));
     mount(path, base);
     expect(await screen.findByTestId('sector-sources')).toHaveTextContent('麦蕊');
+    expect(screen.getByTestId('sector-sources')).toHaveTextContent('endpoint /fixture/sector-flows');
     expect(screen.getByTestId('sector-sources')).toHaveTextContent('fetched_at 2026-10-30 18:00');
+    expect(screen.getByTestId('sector-sources')).toHaveTextContent('缺证 · endpoint 缺证 · fetched_at 缺证');
 
     cleanup();
     server.use(http.get('/api/v1/market/sector-flows', () => HttpResponse.json({
@@ -136,6 +146,52 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     const panel = await screen.findByTestId('breadth-panel');
     expect(panel).toHaveTextContent('上涨占比—');
     expect(panel.querySelector('.breadth-bar')).toBeNull();
+  });
+
+  it('宽度缺失时仍展示有证据的两市成交额', async () => {
+    mount(path, { ...base, breadth: null, turnover_total: '4200' });
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent('两市成交额（元）4200');
+    expect(panel).toHaveTextContent('上涨占比—');
+    expect(panel.querySelector('.breadth-bar')).toBeNull();
+  });
+
+  it('缺证指标保持空态，不以零值或仓位区间补结论', async () => {
+    const { container } = mount(path, MARKET_OVERVIEW_NO_CERTIFICATE);
+    const index = await screen.findByRole('listitem');
+    expect(index).toHaveTextContent('—');
+    expect(index).toHaveTextContent(/成交额（元）\s*—/);
+
+    const breadth = screen.getByTestId('breadth-panel');
+    expect(breadth).toHaveTextContent('涨跌家数暂不可用');
+    expect(breadth).toHaveTextContent(/上涨\s*—/);
+    expect(breadth).toHaveTextContent(/平盘\s*—/);
+    expect(breadth).toHaveTextContent(/下跌\s*—/);
+    expect(breadth).toHaveTextContent(/涨停—/);
+    expect(breadth).toHaveTextContent(/跌停—/);
+    expect(breadth).toHaveTextContent(/两市成交额（元）—/);
+    expect(breadth).toHaveTextContent(/上涨占比—/);
+
+    const regime = screen.getByTestId('regime-panel');
+    expect(regime).toHaveTextContent(/市场状态\s*—/);
+    expect(regime).toHaveTextContent('参考仓位区间暂不可用');
+    expect(regime).not.toHaveTextContent(/参考仓位区间\s*0/);
+
+    const gap = screen.getByTestId('market-gap-note');
+    expect(gap).toHaveTextContent('无本人行情来源（虚构夹具）');
+    expect(gap).toHaveTextContent('无本人成交额来源（虚构夹具）');
+    expect(gap).toHaveTextContent('未生成市场环境结论（虚构夹具）');
+    expect(container.innerHTML).not.toMatch(/NaN|Infinity|undefined/);
+  });
+
+  it('未批准 regime 保持 null 与 market.regime/no_source 缺口', async () => {
+    mount(path, MARKET_OVERVIEW_REGIME_GATED);
+    const regime = await screen.findByTestId('regime-panel');
+    expect(regime).toHaveTextContent(/市场状态\s*—/);
+    expect(regime).toHaveTextContent('参考仓位区间暂不可用');
+    const gap = screen.getByTestId('market-gap-note');
+    expect(gap).toHaveTextContent('F25/G-02 参数未批准，未生成市场环境结论（虚构夹具）');
+    expect(gap.querySelector('[data-reason="no_source"]')).not.toBeNull();
   });
 
   it('稀疏 1m 原样传图，不插值或补零', async () => {
