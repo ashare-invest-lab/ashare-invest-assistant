@@ -149,8 +149,16 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const float = profile.float_shares ? Number(profile.float_shares) : null;
   // v0.2.8：ETF 涨跌额按 3 位
   const pd = profile.type === 'etf' ? 3 : 2;
-  // 与现有收盘价标签使用相同的 stale + 有价/时点判断；两项都缺失时提示回退。
-  const turnoverHint = displayQuote?.data_status === 'stale' && displayQuote.price != null && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
+  const quoteTimestamp = displayQuote?.t ?? '';
+  const quoteTime = fmtTime(quoteTimestamp);
+  const quoteAt = Date.parse(quoteTimestamp);
+  const collectedAt = Date.parse(displayQuote?.data_as_of ?? '');
+  // /quotes 日线回退的 t 为北京时间 15:00，data_as_of 为采集时点。Date.parse 会截去亚毫秒精度。
+  const closeFallback = displayQuote?.data_status === 'stale' && displayQuote.price != null
+    && quoteAt === Date.parse(`${quoteTime.slice(0, 10)}T15:00:00+08:00`)
+    && !/\.\d*[1-9]/.test(quoteTimestamp)
+    && quoteAt <= collectedAt && collectedAt <= quote.dataUpdatedAt;
+  const turnoverHint = closeFallback && displayQuote.volume == null && displayQuote.amount == null
     ? '收盘价回退，无成交量/额' : '暂无数据';
   const stats: [string, React.ReactNode, string?][] = [
     ['今开', tb ? <span className={pctClass(preClose ? Number(tb.open) - Number(preClose) : 0)}>{fmtPrice(tb.open, profile.type)}</span> : '—'],
@@ -180,11 +188,11 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
       {quote.isPending ? <span className="muted">行情加载中…</span> : q ? (
         <div className="sh-quote">
           <span className={`q-price mono ${pctClass(displayQuote?.change_pct)}`}>{fmtPrice(displayQuote?.price, profile.type)}</span>
-          {q.data_status === 'stale' && q.t ? <Tag data-testid="quote-stale-tag">{QUOTE_CLOSE_PRICE}·{fmtTime(q.t).slice(5, 10)}</Tag> : null}
+          {closeFallback ? <Tag data-testid="quote-stale-tag">{QUOTE_CLOSE_PRICE}·{quoteTime.slice(5, 10)}</Tag> : null}
           <span className={`mono ${pctClass(displayQuote?.change_pct)}`}>
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
-          {q.data_status !== 'stale' && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
+          {!closeFallback && quoteTime ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{quoteTime}</span></Tooltip> : null}
           <DataStatusTag status={q.data_status} asOf={q.data_as_of} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}

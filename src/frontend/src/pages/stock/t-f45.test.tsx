@@ -130,12 +130,32 @@ it('test_ta173_quotes_stale_keeps_price_change_and_close_date', async () => {
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
 
-it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00', '2026-10-29T23:30:00Z'])(
+it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00', '2026-10-30T16:30:00.000000+09:30'])(
   '收盘标签按北京时间取日期，独立于进程 TZ：%s', async (t) => {
     renderQuote({ t });
     expect(await screen.findByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
   },
 );
+
+it.each([
+  ['早盘快照（morning）', '2026-11-02T10:31:00+08:00', '2026-11-02T10:00:00+08:00', '2026-11-02 10:00'],
+  ['收盘后仍是旧盘中价', '2026-11-02T17:30:00+08:00', '2026-11-02T10:00:00+08:00', '2026-11-02 10:00'],
+  ['换算后为北京时间 07:30', '2026-11-02T10:31:00+08:00', '2026-10-29T23:30:00Z', '2026-10-30 07:30'],
+  ['晚于 15:00 整点', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:01+08:00', '2026-11-02 15:00:01'],
+  ['晚于 15:00 整点一微秒', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00.000001+08:00', '2026-11-02 15:00'],
+  ['快照时尚未到达的收盘时点', '2026-11-02T10:31:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00'],
+  ['采集早于收盘', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00', '2026-11-02T14:59:59+08:00'],
+])('过期行情保留原时点且无收盘标签：%s', async (_scenario, snapshotAt, t, displayedTime, collectedAt = t) => {
+  // /quotes 没有 session 或 server_time，固定收到快照的时间，按接口提供 stale 状态。
+  vi.setSystemTime(new Date(snapshotAt));
+  renderQuote({ t, data_as_of: collectedAt, data_status: 'stale' });
+  const head = await screen.findByTestId('stock-head');
+  expect(await within(head).findByText('已过期', { exact: true })).toBeInTheDocument();
+  const quote = head.querySelector<HTMLElement>('.sh-quote')!;
+  expect(within(quote).getByText(displayedTime, { exact: true })).toBeVisible();
+  expect(quote).not.toHaveTextContent('收盘价');
+  expect(head).not.toHaveTextContent('收盘价回退，无成交量/额');
+});
 
 it.each([
   { data_status: 'unavailable', price: null, change_pct: null, t: null, data_as_of: null },
