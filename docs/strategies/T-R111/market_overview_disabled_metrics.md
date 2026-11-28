@@ -3,7 +3,8 @@
 - `lifecycle: draft`
 - `G7: ☐`
 - 角色：策略研究员。本卡只整理可审计的候选信号口径，不构成荐股、交易指令或生产开启授权。
-- 范围：T-A219 中 `market.overview.limit_counts.enabled`、`market.overview.coverage_threshold.enabled`、F25/G-02 `regime`。本卡不改任何默认值。
+- 本卡评估涨跌停统计（本文 §3，T-A219 §5.2 的 `market.overview.limit_counts.enabled`）、数据覆盖率（本文 §4，T-A219 §3.1 的 `market.overview.coverage_threshold.enabled`）和 F25/G-02 大盘环境（本文 §5，T-A219 §7）。
+- T-A219 §7.1 MK-04 的三项门控分别为 `market.regime`（本文 §5）、`market.breadth.limit_counts`（本文 §3）和 `market.turnover_total`（T-A219 §5.3，本卡范围之外）。本文 §4 的覆盖率阈值单列于 T-A219 §3.1。
 - #359（T-A219）已于 2026-11-22 合入 `main`，合入前的分支头为 `3c209228`。`/market/overview` 字段形状与可空性见 `docs/api-contract.md`，其中 `breadth`、`regime`、`regime_position_range` 可为空。本卡的开启评估和研究建议仍属候选口径。
 
 ## 1. 统一时点、来源和禁止前视
@@ -12,15 +13,15 @@
 
 盘中模式只能使用同一知识截止、同一来源批次的 `quotes_snapshot`，并且字段来源和本人证书归属已经可解释。收盘模式使用合格的 `daily_bars`。缺字段不是零值，缺行不是停牌，不能跨日拼接，也不能用当前时钟替代 `query_as_of`。
 
-以下来源状态均按本轮命令 `curl -sS -L -o /dev/null -w '%{http_code}'` 记录。200 表示本轮可取得页面或文件，403、000 等状态不作为已验证规则证据。
+以下来源状态沿用此前 `curl -sS -L -o /dev/null -w '%{http_code}'` 的记录。200 表示 HTTP 探测返回成功状态，规则核验以各条证据为准。403、000 等状态不作为已验证规则证据。
 
 ## 2. 公开出处登记
 
-| 编号 | 外部公开来源与用途 | 本轮状态 |
+| 编号 | 外部公开来源与用途 | 既有状态 |
 |---|---|---:|
 | R1 | [上海证券交易所交易规则（2026 年修订）](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)，上证发〔2026〕41号，发布日期 2026-04-24，网页通知一至二及附件1入口；主板风险警示、科创板 20%、无涨跌幅日的附件条款页码未验证 | 200，部分锚点已验证 |
 | R2 | [深圳证券交易所交易规则（2026 年修订）](https://docs.static.szse.cn/www/lawrules/rule/trade/current/W020260424690713155663.pdf)，深证上〔2026〕551号，发布日期 2026-04-24，PDF 第 13–14 页第 3.3.13–3.3.19 条，主板、创业板比例、无涨跌幅日、公式与取整 | 200，锚点已验证 |
-| R3 | [深交所风险警示板交易事项指南（2026 年修订）](https://www.szse.cn/lawrules/service/member/t20260630_621404.html)，2026-07-06 起主板风险警示制度调整的生效说明；页面超时，版本和条款锚点未验证 | 200，锚点未验证 |
+| R3 | [深交所风险警示板交易事项指南（2026 年修订）](https://www.szse.cn/lawrules/service/member/t20260630_621404.html)，2026-07-06 起主板风险警示制度调整的生效说明。HTTP 200 和页面超时分别首次记入 `6f6377ea` 和 `75210dc2`（作者日期均为 2026-11-21），实际探测日期【未验证】 | 既有 HTTP 200 记录及页面超时记录，版本和条款锚点未验证 |
 | R4 | [北交所交易规则发布页](https://www.bse.cn/jygl_list/200028217.html) | 403，未验证 |
 | R5 | [北交所投教问答 PDF](https://www.bse.cn/uploads/6/file/public/202509/20250916143055_4sxt0kkec4.pdf)，文件发布日期 2025-09-16，30%和上市首日、退市整理期首日无涨跌幅说明；扫描 PDF 页码和条款锚点未验证 | 200，扫描 PDF，锚点未验证 |
 | R6 | [上交所市场数据文件交换接口规格说明书](https://www.sse.com.cn/services/tradingtech/development/c/10822594/files/2096257019bf484f9b9935fa73f94721.pdf)，3.540 版，2026-06；第 3.11 节及 PDF 第 99–100 页的 `csiYYYYMMDD`/`mktdte` 文件与行情字段 | 200，锚点已验证 |
@@ -67,7 +68,7 @@ limit_down = count_i(close_i = limit_down_price_i)
 |---|---|---|
 | 普通沪深主板限制比例 | 按 T 日规则版本读取，不能用统一 ±10% 猜测 | R1、R2，200 |
 | 主板风险警示历史段 | 2026-07-05 及以前的历史段为 5% | R11、R12，200，历史规则 |
-| 主板风险警示现行段 | 2026-07-06 起按新规则版本读取。R1 的上交所修订说明将主板风险警示由 5% 调整为 10%，R3 说明深交所调整自该日施行。该日期后不得继续硬编码 5% | R1、R3，200 |
+| 主板风险警示现行段 | 2026-07-06 起按新规则版本读取。R1 的上交所修订说明将主板风险警示由 5% 调整为 10%，R3 说明深交所调整自该日施行。该日期后不得继续硬编码 5% | R1（200）、R3（探测记录与未验证项见 §2） |
 | 创业板 | 有价格涨跌幅限制日取 20% | R2，200 |
 | 科创板 | 有价格涨跌幅限制日取 20% | R1，200 |
 | 北交所 | 单列时取 30%，默认排除，不混入沪深分母 | R5、R13、R16、R17，200；R4 为 403，正式规则条款完整性未验证 |
@@ -83,32 +84,35 @@ limit_down = count_i(close_i = limit_down_price_i)
 
 ### 4.1 口径和公式
 
-对同一 T、同一来源批次定义资格池 `Q_T`。`Q_T` 只包含沪深股票，且证券代码、交易所、证券类型、T 日上市状态均能在 `query_as_of` 时点按 PIT 证明。ETF、基金、指数、债券和北交所默认排除。本文集合字段沿用 `docs/contracts/T-A209-market-wiring.md:123-124` 与 `docs/api-contract.md` 的 `MarketBasis` 早期口径：`observed` 是有可解释观察的成员，`trading` 是确认有成交的成员，`suspended` 是确认停牌的成员，`missing=eligible−observed`。资格池细节、覆盖率阈值和启用开关的研究评估仍属候选口径。T-A219 已合入主线，本文 `observed_T` 定义与契约 §3.1A 的「有行即 observed」仍不一致，待策略研究员收口。
+对同一 T、同一来源批次定义资格池 `Q_T`。`Q_T` 只包含沪深股票，且证券代码、交易所、证券类型、T 日上市状态均能在 `query_as_of` 时点按 PIT 证明。ETF、基金、指数、债券和北交所默认排除。本文概览 `MarketBasis` 计数与宽度分母已按 T-A219 §3.1A 收口。资格池细节、覆盖率阈值和启用开关的研究评估仍属候选口径。
 
-字段和时点先冻结。每个证券都读取 `security_code`、`exchange`、`security_type`、`listing_status_T`、`suspended_flag_T`、`trade_date`、`close`、`pre_close`、`volume`、来源批次、`fetched_at` 和 `available_from`。主数据字段须满足 `available_from <= query_as_of`。行情行须满足 `trade_date=T`、行情逻辑时点为北京时间 15:00、`fetched_at <= query_as_of`、来源批次可解释并满足日线 `FINAL_AFTER=17:10`。任何字段都不得读取 T+1 或之后的值，不能用当前时钟替代 `query_as_of`。
+先确定证券身份、T 日上市状态、所选批次和 PIT 时点，再读取行级 `is_suspended`、`volume` 和比较字段 `pct_change` 或 `close/pre_close`。主数据字段须满足 `available_from <= query_as_of`。行情行须属于 `trade_date=T`，按 §1 和 T-A219 §4 选批并满足 `fetched_at <= query_as_of`。收盘行仍须满足北京时间 15:00 的行情逻辑时点及日线 `FINAL_AFTER=17:10`。任何字段都不得读取 T+1 或之后的值，不能用当前时钟替代 `query_as_of`。
 
-集合定义按优先级确定，因此天然两两不交。
+- `eligible_T = Q_T`，`basis.eligible` 为该资格池的成员数。
+- `observed_T` 为 `Q_T` 中在所选来源批次有 PIT 可见 T 日行的成员，包含停牌、零量和缺比较字段的行。盘中 `batch_id=NULL` 的行不计入。
+- `suspended_T` 为 `observed_T` 中规范化 `is_suspended=true` 的成员。`trading_T` 为 `observed_T` 中确认非停牌（`is_suspended=false`）且 `volume>0` 的成员，沿用契约 `trading` 口径。零量非停牌行计入 `observed_T`，排除在 `trading_T` 外。
+- `other_observed_T` 为同批有行且既未计入 `trading_T` 也未计入 `suspended_T` 的成员，例如非停牌但零量或缺量、停牌状态未知的有行成员。
+- `missing_T = eligible_T − observed_T`，只含在所选批次无合格可见 T 日行的成员，例如缺行或仅有来源批次不可解释的行。零量、状态未知或缺比较字段本身不造成缺行。
+- 宽度分母 `N_T` 只计 `trading_T` 中有完整有效 `pct_change` 或 `close/pre_close` 的成员。缺比较字段的行仍计入 `observed_T`。符合正量和非停牌条件时仍计入 `trading_T`，从 `N_T` 和平盘计数中排除，并记 `market.breadth/no_source`。
 
-- `suspended_T` 包含 `Q_T` 中由同一可解释来源批次确认停牌的证券，即规范化 `is_suspended=true`，或有同批可解释的停牌证据。该分类优先于成交量判断。已确认停牌的成员即使 `volume=0` 或价格字段缺失，也归入 `suspended_T`，因为停牌证据本身是可解释观察。
-- `trading_T` 包含 `Q_T` 中确认非停牌（`is_suspended=false`）、来源批次和行情行均可见、`trade_date=T`、`close` 与 `pre_close` 完整且为有效数值、`volume>0` 的证券。
-- `observed_T = trading_T ∪ suspended_T`。停牌属于可解释观察，计入 `basis.observed`。零量且未确认停牌的证券归入 `missing_T`，不进入 `observed_T`。`volume` 缺失或价格缺失时不能进入 `trading_T`，在没有确认停牌时归入 `missing_T`；若同时有确认停牌证据，则按停牌优先级归入 `suspended_T`。来源批次不可解释时不能形成可解释观察，归入 `missing_T`。
-- `missing_T` 定义为 `eligible_T − observed_T`，包括没有可见 T 日行情行、未确认停牌而 `volume=0`、未确认停牌而 `volume` 缺失、`close` 或 `pre_close` 缺失或无效、来源批次不可解释，以及停牌标记为 `NULL` 且没有同批可解释停牌证据的证券。停牌标记为 `NULL` 但有同批可解释停牌证据时，归入 `suspended_T`，不得猜作交易。
-- `eligible_T` 是 `Q_T` 的证券数。`trading_T`、`suspended_T` 与 `missing_T` 两两不交，且覆盖全部 `eligible_T`。
+三个有行子集两两不交。计数满足 `|observed_T| = |trading_T| + |suspended_T| + |other_observed_T|`、`|eligible_T| = |observed_T| + |missing_T|` 及 `N_T ≤ |trading_T| ≤ |observed_T| − |suspended_T|`。
 
-闭合关系如下。`observed_T = trading_T ∪ suspended_T`，`missing_T = eligible_T − observed_T`，`eligible_T = trading_T ∪ suspended_T ∪ missing_T`。计数形式为 `|observed_T| = |trading_T| + |suspended_T|`，`|eligible_T| = |trading_T| + |suspended_T| + |missing_T|`，并且 `|eligible_T| = |observed_T| + |missing_T|`。本文覆盖率为 `coverage_T = |observed_T| / |eligible_T|`（`eligible_T>0`），零分母时为 `null`。如需单独观察确认成交比例，只能命名为候选 `trading_coverage_T = |trading_T| / |eligible_T|`，不得把它与覆盖率混用。例：若 `|trading_T|=80`、`|suspended_T|=10`、`|missing_T|=10`，则 `|eligible_T|=100`、`|observed_T|=90`、`coverage_T=0.90`，候选 `trading_coverage_T=0.80`。若 `Q_T` 的 PIT 资格成员本身无法确认，候选 `eligible_T` 与覆盖率均为 `null`，不能用样本数、指数成分数、持仓数或成交额反推。
+覆盖率为 `coverage_T = |observed_T| / |eligible_T|`，候选成交覆盖率为 `trading_coverage_T = |trading_T| / |eligible_T|`。资格池或所需批次事实缺失时，五项 basis 计数及两种覆盖率均为 `null`。证实资格池为零时，两种覆盖率也为 `null`。不能用样本数、指数成分数、持仓数或成交额反推资格池。
 
-说明：T-A219 已合入主线，契约冻结口径为「有行即 observed，含停牌、零量和缺比较字段行」；本文 `observed_T = trading_T ∪ suspended_T` 与其不一致，待策略研究员收口。本轮不改此定义。
+虚构算例中，100 个合资格成员有 80 个成交成员（其中 5 个缺比较字段）、10 个停牌成员、5 个零量非停牌成员和 5 个无可见行成员。因此 `|observed_T|=95`、`|missing_T|=5`、`N_T=75`、`coverage_T=0.95`、`trading_coverage_T=0.80`。
+
+当前主线 `src/backend/app/aggregates/market_overview.py` 的 `_overview` 在判定正量前已累加 `trading`，实现是否符合冻结口径另行验收。
 
 ### 4.2 阈值和出处
 
 | 参数或门槛 | 当前口径 | 出处与状态 |
 |---|---|---|
-| 分母 | T 日沪深合资格股票数 `eligible_T` | 资格池、排除条件和分母是**仓内定义**；R6、R7（200）仅证明行情字段接口 |
-| 分子 | `observed_T=trading_T ∪ suspended_T`，即同批次、PIT 可见且有可解释成交或停牌观察的成员 | 本文沿用 T-A209 的早期口径，现行契约映射见已合入主线的 T-A219 §3.1A。R6、R7（200）不证明供应商覆盖 |
-| 比例 | 本文口径为 `observed_T / eligible_T`，Decimal，范围 `[0,1]` | 资格池、阈值和启用条件仍是本卡研究候选。T-A219 已合入主线，无交易所统一覆盖率标准，**未验证** |
-| 成交覆盖率（另列） | 候选 `trading_coverage_T = trading_T / eligible_T`，不得替代覆盖率 | 本卡研究候选，用于只看确认成交成员的附加观察。T-A219 已合入主线 |
+| 分母 | `basis.eligible`，即 T 日沪深资格池 `Q_T` 的成员数 | 资格池、排除条件和分母是**仓内定义**；R6、R7（200）仅证明行情字段接口 |
+| 分子 | `basis.observed`，即 `Q_T` 中在所选批次有 PIT 可见 T 日行的成员数，含停牌、零量和缺比较字段行 | T-A219 §3.1A。R6、R7（200）不证明供应商覆盖 |
+| 比例 | `coverage_T = basis.observed / basis.eligible`，Decimal，范围 `[0,1]` | 资格池、阈值和启用条件仍是本卡研究候选。T-A219 已合入主线，无交易所统一覆盖率标准，**未验证** |
+| 成交覆盖率（另列） | 候选 `trading_coverage_T = basis.trading / basis.eligible`，不得替代覆盖率 | 本卡研究候选，分子按 T-A219 §3.1A 为所选批次的非停牌正量成员数 |
 | 放行阈值 | 没有外部公开数值；任何候选数值均标**待回测**，本轮不设默认放行值 | 未找到交易所、证监会或指数公司统一门槛，**未验证** |
-| 零分母 | `eligible_T=0` 时返回 `null`，是否附 `no_source` 仍属本卡候选 gap；不返回 0 | T-A219 已合入主线，字段形状与可空性见 `docs/api-contract.md` |
+| 零分母 | `basis.eligible=0` 时两种覆盖率均为 `null`，是否附 `no_source` 仍属本卡候选 gap | T-A219 已合入主线，字段形状与可空性见 `docs/api-contract.md` |
 
 P1 的文献宽度分母是研究定义，不能替代本卡资格池。R6、R7 的公开字段也不能证明某一供应商达到 90%、95% 或 100% 覆盖。
 
@@ -130,6 +134,8 @@ width_ma_T = mean(width[T-19:T])
 ```
 
 候选分类器为：`uptrend` 当 `index_close_T > ma_short_T > ma_long_T` 且 `width_ma_T > 0.50`，`downtrend` 当 `index_close_T < ma_short_T < ma_long_T` 且 `width_ma_T < 0.40`，其余候选为 `range`。防抖候选为连续 2 个交易日满足条件。公式、状态名、窗口和阈值均是**仓内候选定义**，不是交易所或指数公司标准。
+
+与 `docs/strategies/feature_spec.md` 的 F24/F25 和 `docs/strategies/catalog.md` 的 G-02 示例对照，本卡沿用 F24 的沪深有效样本范围，将宽度由上涨家数占比改为净上涨家数占比，`N_T` 按 §4.1 计。本卡沿用 F25 的窗口、阈值数值和 2 日防抖作为待回测候选，指数条件增加收盘价与 MA20 的顺序要求。宽度公式变化后，阈值含义须重新验证。指数有效值下限的 45 根候选沿用 F25，替代 `docs/strategies/system_components_T-R15.md` 的 G-02 原 60 根有效日 K 下限。MA60 的 60 个交易日窗口及宽度至少 15 个有效值的候选继续沿用。
 
 F25 输入字段为 `market.feature_bars_daily.values` 的候选特征、000300.SH 正式收盘和宽度窗口。只有 `computed_at <= query_as_of`、`trade_date<=T`、`feature_catalog.status='verified_live'` 且规则版本完整的特征才可读。盘中不得临时推导 regime，不得沿用前一日，不得在缺证时返回 `range`。
 
@@ -161,11 +167,11 @@ F25 输入字段为 `market.feature_bars_daily.values` 的候选特征、000300.
 | 约束 | T 日处理 | 外部出处与状态 |
 |---|---|---|
 | 沪深主板风险警示历史 5% | 2026-07-05 及以前按 5%历史段；只在 T 日生效段匹配时使用 | R11、R12，200，历史规则/问答 |
-| 沪深主板风险警示新段 | 2026-07-06 起按新规则版本读取。上交所由 5% 调整为 10%，深交所指南自该日施行调整。不能把历史 5%延续到新段 | R1、R3，200 |
+| 沪深主板风险警示新段 | 2026-07-06 起按新规则版本读取。上交所由 5% 调整为 10%，深交所指南自该日施行调整。不能把历史 5%延续到新段 | R1（200）、R3（探测记录与未验证项见 §2） |
 | 创业板 | 有限制日取 20%；无涨跌幅限制日取 `null` | R2，200 |
 | 科创板 | 有限制日取 20%；无涨跌幅限制日取 `null` | R1，200 |
 | 北交所 | 30%只用于独立 BJ 口径；当前默认排除，不进入沪深宽度分母、涨跌停统计或成交额 | R5、R13、R16、R17，200；R4 403，正式条款未完整核验 |
-| 新股上市首日 | 无涨跌幅限制时限制价为 `null`，不计涨停/跌停、触板或一字板。宽度仅在有有效 `pre_close`、成交量和比较字段时进入 | R1、R2 200；北交所 R5、R13 200但 R13 为征求意见稿 |
+| 新股上市首日 | 无涨跌幅限制时限制价为 `null`，不计涨停/跌停、触板或一字板。宽度按 §4.1 仅计同批非停牌正量且有完整有效 `pct_change` 或 `close/pre_close` 的合资格成员 | R1、R2 200；北交所 R5、R13 200但 R13 为征求意见稿 |
 | 其他无涨跌幅日 | 逐证券按 T 日规则标记，限制价为 `null`，不计涨跌停统计。不能用前一交易日比例补齐 | R1、R2 200；北交所正式条款完整性未验证 |
 | 退市整理期首日 | 按交易所规则视为无涨跌幅日，后续日按生效段取值；状态不明时排除并留缺口 | 沪深 R1、R2 200；北交所 R5、R13 200，正式稿条款未完整核验 |
 | 停牌、零量 | 不进入有效涨跌停计数和宽度分母；缺行保留为缺口，不能补成平盘 | R6、R7 200 仅证明字段，排除规则为**仓内定义** |
