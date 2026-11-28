@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import importlib.util
 import socket
 import uuid
 from contextlib import contextmanager
@@ -15,14 +14,13 @@ import pytest
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.dml import Insert, Update
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter, BooleanClauseList, Grouping, Null
+from sqlalchemy.sql.selectable import Select
 
+from app.api.v1 import restrictions
+from app.db.tables.signals import candidate_signals
+from app.db.tables.strategy import risk_control_settings
+from app.db.tables.users import user_profiles
 from app.signals import service
-
-_RESTRICTIONS_MODULE = "app.api.v1.restrictions"
-if importlib.util.find_spec(_RESTRICTIONS_MODULE) is not None:
-    from app.api.v1 import restrictions
-else:
-    restrictions = None  # type: ignore[assignment]
 
 USER = uuid.UUID("00000000-0000-4000-8000-000000000001")
 OTHER = uuid.UUID("00000000-0000-4000-8000-000000000002")
@@ -38,11 +36,6 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket, "socket", fail_socket)
     monkeypatch.setattr(socket, "create_connection", fail_socket)
-
-
-def _require_restrictions() -> None:
-    if restrictions is None:
-        pytest.xfail("app.api.v1.restrictions 模块缺失")
 
 
 def auth(user_id: uuid.UUID = USER) -> SimpleNamespace:
@@ -326,7 +319,6 @@ class RecheckConnection:
 def test_recheck_keeps_reason_until_last_same_target_restriction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _require_restrictions()
     clock = iter((NOW, NOW + dt.timedelta(hours=1)))
     monkeypatch.setattr(restrictions, "_now", lambda: next(clock))
     first = row(
@@ -463,6 +455,35 @@ class CandidateConnection:
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
         if isinstance(statement, SnapshotQuery):
             return Result([self.snapshot])
+        if isinstance(statement, Select):
+            tables = statement.get_final_froms()
+            whereclause = statement.whereclause
+            if tables == [risk_control_settings]:
+                # effective_config falls back to file defaults with no stored overrides.
+                assert whereclause is not None
+                assert _has_comparison(whereclause, "scope", operators.eq, "system")
+                assert _has_comparison(whereclause, "user_id", operators.is_, None)
+                assert _has_comparison(whereclause, "scope", operators.eq, "user")
+                assert _has_comparison(whereclause, "user_id", operators.eq, USER)
+                return Result()
+            if tables == [user_profiles]:
+                assert whereclause is not None
+                assert _has_comparison(whereclause, "user_id", operators.eq, USER)
+                return Result()
+            if tables == [candidate_signals] and statement.selected_columns.keys() == ["created_at"]:
+                # This fixture has no same-template predecessor at the candidate's as-of time.
+                assert whereclause is not None
+                assert _has_comparison(whereclause, "user_id", operators.eq, USER)
+                assert _has_comparison(
+                    whereclause, "security_code", operators.eq, self.content.security_code
+                )
+                assert _has_comparison(
+                    whereclause, "strategy_version_id", operators.eq, self.strategy_version_id
+                )
+                assert _has_comparison(
+                    whereclause, "created_at", operators.le, self.content.created_at
+                )
+                return Result()
         text = str(statement)
         if isinstance(statement, Insert):
             params = statement.compile().params
@@ -521,12 +542,12 @@ class CandidateConnection:
             assert _has_comparison(whereclause, "removed_at", operators.gt, self.content.created_at)
             assert _has_comparison(whereclause, "target_type", operators.eq, "security")
             assert _has_comparison(whereclause, "target_id", operators.eq, self.content.security_code)
+            # write_candidate applies the until boundary after this SELECT.
             return Result(
                 [
                     item
                     for item in self.restriction_rows
                     if _restriction_matches(whereclause, item)
-                    and (item.until is None or self.content.created_at < item.until)
                 ]
             )
         if "candidate_signals" in text:
@@ -638,7 +659,6 @@ class CandidateConnection:
     ],
 )
 def test_write_candidate_restriction_point_in_time(label: str, restriction: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    _require_restrictions()
     content = CandidateContent()
     facts = SimpleNamespace(model_dump=lambda mode="python": {})
     instance = SimpleNamespace(
@@ -690,9 +710,7 @@ def test_write_candidate_restriction_point_in_time(label: str, restriction: Any,
         facts=facts,
         market_rules=SimpleNamespace(segment_for=lambda _day: SimpleNamespace()),
     )
-    expected_blocked = label in {"active", "until"}
-    assert (result["diagnostic"] == "blocked") is expected_blocked
-    if expected_blocked:
-        assert connection.inserted_states == ["blocked"]
-    else:
-        assert result["diagnostic"] == "open"
+    expected_state = "blocked" if label in {"active", "until"} else "open"
+    assert result["diagnostic"] == expected_state
+    assert connection.inserted_states == [expected_state]
+    assert result["id"] == str(connection.inserted_signal_id)
