@@ -11,7 +11,8 @@
 - S-01 正式卡 `docs/strategies/cards/st_pullback_ma.md` 现为 `version_no=4`（#355 由 v3 升 v4）。机器块中的 `hard_stop_pct=0.08`、`time_stop=5` 与原汇总一致。
 - H-01 正式卡 `docs/strategies/cards/hold_risk_monitor.md` 现为 `version_no=5`（#355 由 v4 升 v5）。机器块中的 `cost_atr_k=2.0`、`ma_long=60`、`single_cap=0.20`、`sector_cap=0.40` 与原汇总一致。
 - T-R16 草稿三条仍指向 `docs/strategies/T-R16/S-01_st_pullback_ma.md`（#355 未改草稿），`rs_pct=0.8`、`hard_stop_pct=0.08`、`time_stop=5` 与原汇总一致。
-- #355 在正式卡机器块补充的 `min_list_days` 默认值为 S-01 60 个交易日、H-01 250 个交易日。该字段非本汇总九条、本轮不扩范围。
+- S-01 的 `params_schema.min_list_days` 在 [v3 历史卡](../cards/history/st_pullback_ma.v3.md) 中已默认 60 个交易日。#355 主要在 [v4 正式卡](../cards/st_pullback_ma.md) 的 `strategy-spec` 顶层补了可直接读取的 `min_list_days: 60`，供 G6 读取上市年龄资格。
+- [H-01 v5 正式卡](../cards/hold_risk_monitor.md) 的 `min_list_days: 250` 以交易日计，只用于 G6 历史样本资格筛选。未满 250 个交易日的持仓照常接受实时风险体检。
 
 ## S-01 短线·强势股回踩
 
@@ -23,7 +24,7 @@
 
 ### T-R16 草稿的 `hard_stop_pct=0.08`
 
-- **出处 E3**：Jia-Hao Syu、Yi-Ren Yeh、Mu-En Wu、Jan-Ming Ho，《Self-Management Portfolio System with Adaptive Association Mining: A Practical Application on Taiwan Stock Market》，公开 PDF，<https://mdpi-res.com/d_attachment/healthcare/healthcare-09-01093/article_deploy/healthcare-09-01093-v2.pdf>，第 3.2 节。
+- **出处 E3**：Jia-Hao Syu、Yi-Ren Yeh、Mu-En Wu、Jan-Ming Ho，《Self-Management Portfolio System with Adaptive Association Mining: A Practical Application on Taiwan Stock Market》，Mathematics 9(10), 1093，§3.2.2 式 (2) 后的 TSL 集合。<https://www.mdpi.com/2227-7390/9/10/1093>
 - **原文取值**：止损候选集合含 `−3%`、`−5%`、`−8%`、`−10%`，其中包含 8% 止损。
 - **差异与状态**：原文为台湾市场止损候选集合，不限定本卡收盘触发和 T+1 执行；现值 `0.08` 保留，口径差异待定。有文献采用，A 股有效性未验证（待复测）。
 
@@ -31,11 +32,11 @@
 
 - **出处 E4**：Zhixi Li、Vincent Tam，《A Machine Learning View on Momentum and Reversal Trading》，公开 PDF，<https://mdpi-res.com/d_attachment/algorithms/algorithms-11-00170/article_deploy/algorithms-11-00170-v2.pdf>，第 2.1 节。
 - **原文取值**：持有期网格含 `5`、`10`、`15`、`20` 个交易日，采用过 5 日持有期。
-- **差异与状态**：原文是持有期参数，不含本卡“满 5 日且未达 1R”的组合条件；现值 `5` 保留，组合口径差异待定。有文献采用，A 股有效性未验证（待复测）。
+- **差异与状态**：草稿按“持有满 5 日且未达 1R”触发时间止损。5 日持有期取值有文献，组合规则与 A 股有效性未验证（待复测）。
 
 ### 现行正式卡的 `hard_stop_pct=0.08`
 
-- **出处 E3**：Jia-Hao Syu、Yi-Ren Yeh、Mu-En Wu、Jan-Ming Ho，《Self-Management Portfolio System with Adaptive Association Mining: A Practical Application on Taiwan Stock Market》，公开 PDF，<https://mdpi-res.com/d_attachment/healthcare/healthcare-09-01093/article_deploy/healthcare-09-01093-v2.pdf>，第 3.2 节。
+- **出处 E3**：Jia-Hao Syu、Yi-Ren Yeh、Mu-En Wu、Jan-Ming Ho，《Self-Management Portfolio System with Adaptive Association Mining: A Practical Application on Taiwan Stock Market》，Mathematics 9(10), 1093，§3.2.2 式 (2) 后的 TSL 集合。<https://www.mdpi.com/2227-7390/9/10/1093>
 - **原文取值**：止损候选集合含 `−3%`、`−5%`、`−8%`、`−10%`，其中包含 8% 止损。
 - **差异与状态**：原文为台湾市场止损候选集合，本卡采用收盘止损与 T+1 执行；现值 `0.08` 保留，口径差异待定。有文献采用，A 股有效性未验证（待复测）。
 
@@ -43,7 +44,7 @@
 
 - **出处 E4**：Zhixi Li、Vincent Tam，《A Machine Learning View on Momentum and Reversal Trading》，公开 PDF，<https://mdpi-res.com/d_attachment/algorithms/algorithms-11-00170/article_deploy/algorithms-11-00170-v2.pdf>，第 2.1 节。
 - **原文取值**：持有期网格含 `5`、`10`、`15`、`20` 个交易日，采用过 5 日持有期。
-- **差异与状态**：原文不含本卡“未达 1R”的组合条件；现值 `5` 保留，组合口径差异待定。有文献采用，A 股有效性未验证（待复测）。
+- **差异与状态**：正式卡按“持有满 5 日且未达 1R”触发时间止损。5 日持有期取值有文献，组合规则与 A 股有效性未验证（待复测）。
 
 ## H-01 持仓风险体检
 
