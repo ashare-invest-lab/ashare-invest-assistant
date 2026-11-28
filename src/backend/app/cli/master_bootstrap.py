@@ -9,6 +9,9 @@
 
 以 worker 同一数据库角色运行（``DATABASE_URL``）；原始快照写 ``MASTER_SNAPSHOT_PATH``。
 输出只有来源、状态、行数与 sha256 前缀。
+
+``--from-dir PATH``（G-DATA-C10）：不联网，改读 ``PATH/<source>/`` 下人工下载的公开名单文件
+（见 :mod:`app.master.offline`），校验与合并规则不变。
 """
 
 from __future__ import annotations
@@ -17,12 +20,14 @@ import argparse
 import datetime as dt
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from sqlalchemy import Connection
 
 from app.config import Settings, get_settings
 from app.db.engine import engine_for
 from app.master import sync
+from app.master.offline import dir_fetcher
 from app.master.sources import DAILY_SOURCES, Fetcher, http_fetcher
 
 BOOTSTRAP_SOURCES: tuple[str, ...] = (*DAILY_SOURCES, "bse_code_map")
@@ -68,12 +73,23 @@ def main(argv: list[str] | None = None, *, fetcher: Fetcher | None = None) -> in
         action="store_true",
         help="explicitly rebuild public search terms after merging sources",
     )
+    ap.add_argument(
+        "--from-dir",
+        type=Path,
+        default=None,
+        help="离线导入：读 DIR/<source>/ 下的公开名单文件，不联网",
+    )
     args = ap.parse_args(argv)
     sources = [s for s in args.sources.split(",") if s]
     unknown = [s for s in sources if s not in BOOTSTRAP_SOURCES]
     if unknown:
         print(f"未知来源：{','.join(unknown)}", file=sys.stderr)
         return 2
+    if fetcher is None and args.from_dir is not None:
+        if not args.from_dir.is_dir():
+            print("--from-dir 不是目录", file=sys.stderr)
+            return 2
+        fetcher = dir_fetcher(args.from_dir)
     settings = get_settings()
     if settings.database_url is None:
         print("DATABASE_URL 未设置", file=sys.stderr)
