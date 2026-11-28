@@ -4,7 +4,7 @@ import type {
   ReleaseKind, RiskControl, RiskLevel, Severity, SuggestionOrigin, SuggestionStatus, RuleRole, StrategyEvalState, MarketSession, SignalKind,
   DataProvider, ExecutabilityStatus, ConsensusStatus, ReconciliationStatus, NotificationTargetType, PlanDraftStatus,
   SecurityType, Board, ListingStatus, SecurityRiskFlag, SecurityMatchKind, ReportPeriod, AnnouncementCategory, IndustryTaxonomy, InstanceOrigin,
-  AlertStatus, AlertOrigin, PlanConditionKind, DataGapScope,
+  AlertStatus, AlertOrigin, PlanConditionKind, DataGapScope, RestrictionKind, RestrictionTargetType,
 } from '../api/enums';
 
 /** 动作：短标签（徽标用）与完整措辞（plan §2.5.0 措辞约定：规则信号 + 候选） */
@@ -73,7 +73,7 @@ export const REASON_CODE: Record<ReasonCode, string> = {
   INSUFFICIENT_CASH: '可用资金不足', T1_NOT_SELLABLE: 'T+1 不可卖', NO_POSITION: '无持仓', POSITION_CAP_REACHED: '单只仓位已达上限',
   STRATEGY_BUDGET_EXHAUSTED: '策略预算用尽', SECTOR_EXPOSURE_EXCEEDED: '行业暴露超限', REGIME_MISMATCH: '大盘环境或总仓位约束',
   SAME_DIRECTION_PLAN_EXISTS: '已有同向计划', CONFLICTS_CONFIRMED_PLAN: '与已确认计划相反', BLOCKLISTED: '在禁投名单',
-  COOLING_OFF: '冷静期', LOSS_STREAK_PAUSE: '连亏暂停', STRATEGY_CONFLICT: '策略方向冲突', USER_MUTED: '已屏蔽',
+  COOLING_OFF: '冷静期', SAME_TEMPLATE_COOLDOWN: '同模板同证券冷却', LOSS_STREAK_PAUSE: '连亏暂停', STRATEGY_CONFLICT: '策略方向冲突', USER_MUTED: '已屏蔽',
 };
 export const CHECK_ON: Record<CheckOn, string> = {
   tick: '盘中每轮', daily_close: '每日收盘', schedule: '到点', holding_change: '持仓变化', cash_update: '资金更新',
@@ -87,7 +87,7 @@ export const EPISTEMIC: Record<EpistemicType, { text: string; color: string }> =
   hypothesis: { text: '假设', color: 'purple' }, execution: { text: '执行', color: 'blue' },
 };
 export const GAP_REASON: Record<GapReason, string> = {
-  no_source: '无数据源', not_yet_published: '尚未发布', upstream_error: '上游错误', quota_deferred: '配额顺延', user_input_missing: '待用户录入', data_licence_unavailable: '你的数据证书不可用', not_applicable: '不适用',
+  no_source: '无数据源', not_yet_published: '尚未发布', upstream_error: '上游错误', quota_deferred: '配额顺延', user_input_missing: '待用户录入', data_licence_unavailable: '你的数据证书不可用', not_applicable: '不适用', suspended: '停牌',
 };
 export const ORIGIN: Record<SuggestionOrigin, string> = {
   daily_batch: '盘后批处理', intraday_event: '盘中事件', manual_refresh: '手动刷新',
@@ -103,6 +103,15 @@ export const NOTIFY_KIND: Record<NotificationKind, string> = {
   system: '系统', reason_released: '原因已解除', plan_draft_ready: '计划草案待确认', plan_triggered: '计划条件已满足', strategy_health: '策略健康度', data_licence: '数据证书',
 };
 export const SEVERITY: Record<Severity, string> = { info: 'blue', attention: 'orange', important: 'red' };
+export const SEVERITY_TEXT: Record<Severity, string> = { important: '重要', attention: '关注', info: '提示' };
+/** 只查三档自有键，契约外严重度使用中性标签。 */
+export function severityTag(severity: string): { color: string | undefined; text: string } {
+  if (Object.hasOwn(SEVERITY, severity) && Object.hasOwn(SEVERITY_TEXT, severity)) {
+    const key = severity as Severity;
+    return { color: SEVERITY[key], text: SEVERITY_TEXT[key] };
+  }
+  return { color: undefined, text: '未知' };
+}
 export const RULE_ROLE: Record<RuleRole, string> = {
   entry: '入场', hold: '持有', weakening: '转弱', exit: '离场', filter: '过滤', veto: '否决', counter: '反证', invalidation: '失效',
 };
@@ -169,6 +178,15 @@ export const ALERT_STATUS: Record<AlertStatus, string> = { new: '未读', read: 
 export const ALERT_ORIGIN: Record<AlertOrigin, string> = { plan_condition: '计划条件', holding_event: '持仓事件', user_custom: '自定义提醒' };
 export const PLAN_CONDITION_KIND: Record<PlanConditionKind, string> = { trigger: '计划条件', invalidation: '失效条件' };
 export const DATA_GAP_SCOPE: Record<DataGapScope, string> = { user: '本人', account: '账户', security: '证券', market: '市场' };
+export const RESTRICTION_KIND: Record<RestrictionKind, string> = {
+  blocklist: '禁投', cooling_off: '冷静期', mute: '屏蔽',
+};
+export const RESTRICTION_TARGET_TYPE: Record<RestrictionTargetType, string> = {
+  security: '证券', strategy: '策略', instance: '策略实例',
+};
+export const RESTRICTION_STATUS: Record<'active' | 'expired' | 'removed', { text: string; color: string }> = {
+  active: { text: '生效中', color: 'orange' }, expired: { text: '已过期', color: 'default' }, removed: { text: '已删除', color: 'default' },
+};
 /**
  * factor_category 键名【待 T003 补测】：已知的示例键给中文名，未知键原样显示
  */
@@ -176,4 +194,3 @@ export const FACTOR_CATEGORY_LABEL: Record<string, string> = {
   valuation: '估值', quality: '质量', growth: '成长', momentum: '动量', volatility: '波动', liquidity: '流动性',
 };
 export const factorCategoryLabel = (k: string) => FACTOR_CATEGORY_LABEL[k] ?? k;
-export const SEVERITY_TEXT: Record<Severity, string> = { important: '重要', attention: '关注', info: '提示' };

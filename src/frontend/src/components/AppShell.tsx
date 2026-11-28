@@ -1,8 +1,9 @@
 import { Alert, Badge, Button, Dropdown, List, Popover, Tag } from 'antd';
 import { BellOutlined, DownOutlined } from '@ant-design/icons';
+import { Suspense } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { useMe, useMarkNotificationRead, useNotifications, useUnreadCount } from '../api/queries';
-import { NOTIFY_KIND, SEVERITY } from '../i18n/labels';
+import { NOTIFY_KIND, severityTag } from '../i18n/labels';
 import { IS_MOCK } from '../lib/env';
 import { CONTRACT_VERSION } from '../api/enums';
 import { fmtTime } from '../lib/format';
@@ -12,6 +13,7 @@ import { SecuritySearch } from './SecuritySearch';
 import { navMoreFor, NAV_MAIN } from '../app/nav';
 import { useApiErrorRedirect } from '../app/useApiErrorRedirect';
 import { useLogout } from '../api/accountQueries';
+import { Loading } from './common';
 import { LicenceBanner } from './LicenceBanner';
 import { StreamProvider } from '../app/StreamProvider';
 import { notificationRoute } from '../lib/notificationTarget';
@@ -37,7 +39,7 @@ function NotificationPanel({ onNavigate }: { onNavigate: (route: string) => void
           >
             <div style={{ width: '100%' }}>
               <div className="notif-head">
-                <Tag color={SEVERITY[n.severity]}>{NOTIFY_KIND[n.kind]}</Tag>
+                <Tag color={severityTag(n.severity).color}>{Object.hasOwn(NOTIFY_KIND, n.kind) ? NOTIFY_KIND[n.kind] : '未知'}</Tag>
                 <span className="muted mono">{fmtTime(n.created_at).slice(5)}</span>
               </div>
               <div className="notif-title">{n.title}</div>
@@ -126,7 +128,9 @@ function Shell() {
           />
         ) : null}
         <main className="content">
-          <Outlet />
+          <Suspense fallback={<Loading />}>
+            <Outlet />
+          </Suspense>
         </main>
         <RiskDisclosure />
         {IS_MOCK ? <div className="watermark" aria-hidden>示例数据</div> : null}

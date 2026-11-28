@@ -12,6 +12,7 @@ from sqlalchemy import Connection, func, select
 
 from app.aggregates import models as m
 from app.aggregates import products, t_view
+from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, previous_open_day
 from app.common.errors import AppError, ErrorCode
@@ -59,19 +60,29 @@ def gap(key: str, message: str, reason: GapReason = GapReason.NO_SOURCE) -> m.Ga
     return m.Gap(key=key, reason=reason, message=message)
 
 
-def market(clock: m.MarketClock) -> m.MarketOverview:
-    return m.MarketOverview(
-        trade_date=clock.trade_date,
-        session=clock.session,
-        indices=[],
-        breadth=None,
-        regime=None,
-        regime_position_range=None,
-        turnover_total=None,
-        data_status=DataStatus.UNAVAILABLE,
-        data_as_of=None,
-        gaps=[gap("market", "行情聚合尚未接线；没有伪造指数、宽度或市场环境。")],
-    )
+def market(
+    conn: Connection | m.MarketClock,
+    user_id: uuid.UUID | None = None,
+    clock: m.MarketClock | None = None,
+    query_as_of: dt.datetime | None = None,
+    stale_threshold_s: int = 30,
+) -> m.MarketOverview | MarketOverview:
+    if isinstance(conn, m.MarketClock):
+        return m.MarketOverview(
+            trade_date=conn.trade_date,
+            session=conn.session,
+            indices=[],
+            breadth=None,
+            regime=None,
+            regime_position_range=None,
+            turnover_total=None,
+            data_status=DataStatus.UNAVAILABLE,
+            data_as_of=None,
+            gaps=[gap("market", "行情聚合尚未接线；没有伪造指数、宽度或市场环境。")],
+        )
+    if user_id is None or clock is None or query_as_of is None:
+        raise TypeError("market requires conn, user_id, clock and query_as_of")
+    return build_market_overview(conn, user_id, clock, query_as_of, stale_threshold_s)
 
 
 def terminal(
@@ -286,17 +297,22 @@ def terminal(
         .where(notifications.c.user_id == user_id, notifications.c.read_at.is_(None))
     ).scalar_one()
     focused_rows, focus_more = products.focus_rows(result_rows)
+    returned_rows = focused_rows[:50] if _focus_only else result_rows[:300]
     value = m.Terminal(
         server_time=now,
         trade_date=clock.trade_date,
         session=clock.session,
         account_id=account_id,
         account=account_out,
-        rows=focused_rows[:50] if _focus_only else result_rows[:300],
+        rows=returned_rows,
         truncated=len(result_rows) > 300,
         unread_notifications=int(unread),
         data_status=DataStatus.PARTIAL,
-        data_as_of=None,
+        data_as_of=min(
+            (row.data_as_of for row in returned_rows if row.data_as_of is not None),
+            key=lambda at: at.astimezone(dt.UTC),
+            default=None,
+        ),
         gaps=gaps,
     )
     value._focus_more = focus_more
@@ -369,7 +385,9 @@ def today(
                 now=now,
                 trading_day=clock.session is not MarketSession.NON_TRADING_DAY
                 and clock.trade_date == now.astimezone(t_view.BEIJING).date(),
-                # M3 盘中采集未接线，没有排程信息，按 §3.7⑥ 没数据即 unavailable。
+                # 未接调度事实源（T-B185 裁定②）：仓库里没有分时拉取排程（任务注册和 ingest
+                # 入口都没有），无法得出真值，先保留 False，按 §3.7⑥ 没数据即 unavailable。
+                # 事实源随 T-A209 M0（真实盘中采集器）立项后再接。
                 scheduled=False,
                 interval_s=interval_s,
                 thresholds=t_view.THRESHOLDS,
@@ -414,11 +432,15 @@ def today(
         daily_report=m.Report(date=clock.trade_date, status=status),
         reconciliation=reconciliation,
         unread_notifications=base.unread_notifications,
-        alerts=empty,
+        alerts=actual["alerts"],
         plan_triggers=empty,
         data_gaps=m.GapBlock(items=action_gaps, more=False),
         evidence=actual["evidence"],
         data_status=DataStatus.PARTIAL,
-        data_as_of=None,
+        data_as_of=min(
+            (row.data_as_of for row in focus[:50] if row.data_as_of is not None),
+            key=lambda at: at.astimezone(dt.UTC),
+            default=None,
+        ),
         gaps=base.gaps,
     )
