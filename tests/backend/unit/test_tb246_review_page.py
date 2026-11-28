@@ -17,7 +17,7 @@ from unittest.mock import Mock
 import pytest
 import yaml
 from app.config_files import RiskControlsConfig
-from app.feedback.plans import Facts
+from app.feedback.plans import Facts, Plan, Trade
 from app.reviews import service
 from app.risk import rc1
 from app.risk.evaluation import Inputs, assessed
@@ -38,8 +38,7 @@ def risk_config() -> RiskControlsConfig:
     )
 
 
-def test_rv04_rc6_disconnected_checks_are_unknown_and_keep_all_gaps() -> None:
-    facts = Facts(OWNER, ACCOUNT, CODE, (), (), AT, True)
+def _rc6_control(facts: Facts, config: RiskControlsConfig) -> dict[str, Any]:
     source = Inputs(
         ACCOUNT,
         RiskContext(
@@ -60,14 +59,19 @@ def test_rv04_rc6_disconnected_checks_are_unknown_and_keep_all_gaps() -> None:
         rc6=facts,
     )
     _, controls = assessed(
-        risk_config(),
+        config,
         source,
         action="hold",
         horizon="short",
         stops=Stops(stop_loss=None, take_profit=None, time_stop_days=None),
         at=AT,
     )
-    rc6_control = next(item for item in controls if item["control"] == "plan_violation")
+    return next(item for item in controls if item["control"] == "plan_violation")
+
+
+def test_rv04_rc6_disconnected_checks_are_unknown_and_keep_all_gaps() -> None:
+    facts = Facts(OWNER, ACCOUNT, CODE, (), (), AT, True)
+    rc6_control = _rc6_control(facts, risk_config())
     assert rc6_control["state"] == "unknown"
     assert {item["key"] for item in rc6_control["gaps"]} >= {
         "plan_check_not_connected:held_after_invalidation",
@@ -78,37 +82,48 @@ def test_rv04_rc6_disconnected_checks_are_unknown_and_keep_all_gaps() -> None:
 
 def test_rv04_unknown_rc6_is_not_projected_as_passed_or_ok() -> None:
     facts = Facts(OWNER, ACCOUNT, CODE, (), (), AT, True)
-    _, controls = assessed(
-        risk_config(),
-        Inputs(
-            ACCOUNT,
-            RiskContext(
-                observations={},
-                regime=None,
-                t_leg=None,
-                sector_memberships=None,
-                trade_action=None,
-                plan_action=None,
-                invalidated=None,
-                plan_stop_loss=None,
-            ),
-            None,
-            False,
-            [],
-            owner_id=OWNER,
-            security_code=CODE,
-            rc6=facts,
-        ),
-        action="hold",
-        horizon="short",
-        stops=Stops(stop_loss=None, take_profit=None, time_stop_days=None),
-        at=AT,
-    )
-    rc6_control = next(item for item in controls if item["control"] == "plan_violation")
+    rc6_control = _rc6_control(facts, risk_config())
     assert rc6_control["state"] == "unknown"
     assert rc6_control["state"] not in {"ok", "disabled"}
     # Candidate/reason projection must not treat this unknown control as passed.
     assert rc6_control["enabled"] is True
+
+
+@pytest.fixture
+def over_plan_facts() -> Facts:
+    start = AT.replace(hour=9)
+    executed = AT.replace(hour=10)
+    plan = Plan(
+        "synthetic-plan", OWNER, ACCOUNT, CODE, "buy", Decimal(100), start, None, start
+    )
+    trade = Trade(
+        "synthetic-trade", OWNER, ACCOUNT, CODE, "buy", Decimal(200), executed, executed
+    )
+    return Facts(OWNER, ACCOUNT, CODE, (plan,), (trade,), AT, True)
+
+
+def test_rv04_rc6_flag_with_disconnected_checks_is_triggered(
+    over_plan_facts: Facts,
+) -> None:
+    control = _rc6_control(over_plan_facts, risk_config())
+    assert control["enabled"] is True
+    assert control["flags"]
+    assert {gap["key"] for gap in control["gaps"]} == {
+        "plan_check_not_connected:held_after_invalidation",
+        "plan_check_not_connected:buy_without_stop",
+        "plan_check_not_connected:buy_during_wait",
+    }
+    assert control["state"] == "triggered"
+
+
+def test_rv04_disabled_rc6_has_no_gaps(over_plan_facts: Facts) -> None:
+    config = risk_config()
+    disabled = config.rc6_plan_violation.model_copy(update={"enabled": False})
+    control = _rc6_control(
+        over_plan_facts, config.model_copy(update={"rc6_plan_violation": disabled})
+    )
+    assert control["state"] == "disabled"
+    assert control["gaps"] == []
 
 
 def test_rv05_rc1_event_uses_observed_intraday_and_close_times() -> None:
