@@ -8,7 +8,7 @@ import { resetReviews, reviewHandlers } from './reviewHandlers';
  */
 import { http, HttpResponse, delay, matchRequestUrl } from 'msw';
 import { resetIngestAlertsMock } from './ingestAlerts';
-import type { TerminalScope, TodayResponse } from '../api/types';
+import type { DataStatusBlock, TerminalRow, TerminalScope, TodayResponse } from '../api/types';
 import type { SectorKind } from '../api/marketTypes';
 import { accountHandlers } from './accountHandlers';
 import { openQuoteMissingFor, quarantinedCodes, reconHandlers } from './reconMock';
@@ -124,8 +124,23 @@ function oldCodeToNew(): Record<string, string> {
   return oldCodeMap;
 }
 
+/** §7.3 T-A169：顶层时点只取实际返回行中最早的非空瞬时值。 */
+function aggregationStatus(rows: TerminalRow[]): DataStatusBlock {
+  let dataAsOf: DataStatusBlock['data_as_of'] = null;
+  for (const { data_as_of } of rows) {
+    if (data_as_of !== null && (dataAsOf === null || Date.parse(data_as_of) < Date.parse(dataAsOf))) {
+      dataAsOf = data_as_of;
+    }
+  }
+  return {
+    data_status: 'partial',
+    data_as_of: dataAsOf,
+    gaps: [{ key: 'aggregation', reason: 'no_source', message: '行情与部分事件来源尚未接线（示例）' }],
+  };
+}
+
 /** v0.2.3 #12：/today 首页聚合 mock（契约 §7.3；每个列表 ≤ 50，more 表示是否截断） */
-function todayBody(): TodayResponse {
+function todayBody(): TodayResponse & DataStatusBlock {
   const more = <T,>(items: T[]) => ({ items: items.slice(0, 50), more: items.length > 50 });
   const report = DAILY_REPORTS[0];
   const samples = todaySamples();
@@ -136,11 +151,12 @@ function todayBody(): TodayResponse {
   const triggers = todayPlanTriggers();
   // 只带被引用到的 evidence（契约：alerts、plan_triggers 的 evidence_ids 都能在 evidence[] 找到）
   const used = new Set([...alerts, ...triggers].flatMap((x) => x.evidence_ids));
+  // T-F36/T-F36b：持仓行一律带 t_view，非持仓行为 null（契约 intraday-bars.md §3.7 ①）
+  const focus = more(TERMINAL_ROWS.filter((r) => r.focus).map((r, i) => ({ ...r, t_view: todayTView(r, i) })));
   return {
     account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning',
     market: { basis: TERMINAL_ACCOUNT.basis ?? null, regime: TERMINAL_ACCOUNT.regime, regime_position_range: TERMINAL_ACCOUNT.regime_position_range, data_status: 'fresh' },
-    // T-F36/T-F36b：持仓行一律带 t_view，非持仓行为 null（契约 intraday-bars.md §3.7 ①）
-    focus: more(TERMINAL_ROWS.filter((r) => r.focus).map((r, i) => ({ ...r, t_view: todayTView(r, i) }))),
+    focus,
     // T-F18：取自计划草案 mock 的当前状态（待确认 + 条件已变）
     pending_plan_drafts: more(draftsNow().filter((d) => d.status === 'pending' || d.status === 'stale').map((d) => ({
       id: d.id, security_code: d.security_code, name: d.name, action: d.action, valid_until: d.valid_until, status: d.status,
@@ -161,7 +177,7 @@ function todayBody(): TodayResponse {
     plan_triggers: more(triggers),
     data_gaps: { items: todayDataGaps(licOut).slice(0, 50), more: false },
     evidence: TODAY_EVIDENCE.filter((e) => used.has(e.id)),
-    data_status: 'partial', data_as_of: NOW, gaps: [{ key: 'aggregation', reason: 'no_source', message: '行情与部分事件来源尚未接线（示例）' }],
+    ...aggregationStatus(focus.items),
   };
 }
 
@@ -182,12 +198,13 @@ const routeHandlers = [
     await lag();
     const scope = (new URL(request.url).searchParams.get('scope') ?? 'all') as TerminalScope;
     if (!['all', 'watchlist', 'holdings'].includes(scope)) return validation('scope', 'scope 取值为 all|watchlist|holdings');
-    const rows = TERMINAL_ROWS.filter((r) => (scope === 'all' ? true : scope === 'holdings' ? r.holding !== null : r.in_watchlist));
+    const scopedRows = TERMINAL_ROWS.filter((r) => (scope === 'all' ? true : scope === 'holdings' ? r.holding !== null : r.in_watchlist));
+    const rows = scopedRows.slice(0, 300);
     // v0.2.3 #16：trade_date 由服务端给出；弱 ETag，If-None-Match 未变时 304
     return jsonWithEtag(request, {
-      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows: rows.slice(0, 300), truncated: rows.length > 300,
+      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows, truncated: scopedRows.length > 300,
       unread_notifications: notifications().filter((n) => n.read_at === null).length,
-      data_status: 'partial', data_as_of: NOW, gaps: [{ key: 'aggregation', reason: 'no_source', message: '行情与部分事件来源尚未接线（示例）' }],
+      ...aggregationStatus(rows),
     });
   }),
   http.get(`${API}/today`, async ({ request }) => {
