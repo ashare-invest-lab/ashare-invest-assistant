@@ -89,6 +89,7 @@ export function TodayPage() {
   if (!q.data) return <div className="page-scroll"><ErrorBox error={q.error ?? new Error('加载失败')} /></div>;
   const t = q.data;
   const range = t.market.regime_position_range;
+  const marketStatus = t.market.data_status ?? t.data_status;
   const rec = Object.hasOwn(RECONCILIATION, t.reconciliation.status) ? RECONCILIATION[t.reconciliation.status] : { text: '未知状态', color: undefined };
   const dr = t.daily_report;
   // T-F34 全局状态（契约 §2.1）：先看不依赖日报的 S1–S5；日报 ready 时由日报 gaps 判 S6–S8/S9；日报未取回前不判定
@@ -111,9 +112,14 @@ export function TodayPage() {
         <span className="small" data-testid="today-regime">
           大盘环境：{t.market.regime && Object.hasOwn(REGIME, t.market.regime) ? REGIME[t.market.regime] : '未知'}
           {range ? <span className="muted">（参考仓位区间 {fmtNum(range.min_pct, 0)}–{fmtNum(range.max_pct, 0)}%，模板参数，不是指令）</span> : null}
+          {marketStatus ? <> <DataStatusTag status={marketStatus} /></> : null}
         </span>
-        <DataStatusTag status={t.data_status ?? t.market.data_status} asOf={t.data_as_of} gaps={t.gaps} />
-        <span className="muted small">更新于 {fmtTime(t.server_time)}</span>
+        {t.data_status ? (
+          <span className="small" data-testid="today-data-status">
+            聚合状态：<DataStatusTag status={t.data_status} asOf={t.data_as_of} gaps={t.gaps} showMissingAsOf />
+          </span>
+        ) : null}
+        <span className="muted small">服务器时间 {fmtTime(t.server_time)}</span>
         <Link to="/notifications" className="small" data-testid="today-unread">未读通知 <span className="num">{t.unread_notifications}</span></Link>
       </div>
       {t.data_status ? <div><GapNote status={t.data_status} gaps={t.gaps ?? []} asOf={t.data_as_of} testId="today-gap-note" /></div> : null}

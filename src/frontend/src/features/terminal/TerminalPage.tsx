@@ -76,7 +76,7 @@ export function TerminalPage() {
         </Tooltip>
         <Button size="small" icon={<ReloadOutlined />} onClick={resetLayout} data-testid="reset-layout">恢复默认布局</Button>
       </div>
-      {terminal.data?.data_status ? <DataStatusTag status={terminal.data.data_status} asOf={terminal.data.data_as_of} gaps={terminal.data.gaps} /> : null}
+      {terminal.data?.data_status ? <DataStatusTag status={terminal.data.data_status} asOf={terminal.data.data_as_of} gaps={terminal.data.gaps} showMissingAsOf /> : null}
       {terminal.data?.data_status ? <GapNote status={terminal.data.data_status} gaps={terminal.data.gaps ?? []} asOf={terminal.data.data_as_of} testId="terminal-gap-note" /> : null}
       {terminal.isError ? <ErrorBox error={terminal.error} /> : null}
       <div className="term-body">

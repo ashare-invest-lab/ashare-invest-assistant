@@ -53,6 +53,13 @@ describe('T-F51 交易终端', () => {
     expect(screen.getByText(`候选信号卡 · ${rows[1].name}`)).toBeInTheDocument();
   });
 
+  it('聚合数据时点为 null 时，状态徽标显示缺证', async () => {
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, data_as_of: null })));
+    renderTerminal();
+    const badge = await screen.findByRole('button', { name: /部分缺失.*数据时点：缺证/ });
+    expect(within(badge).getByText('数据时点：缺证')).toBeVisible();
+  });
+
   it('双击证券行打开对应的候选信号详情', async () => {
     const user = userEvent.setup();
     const router = renderTerminal();

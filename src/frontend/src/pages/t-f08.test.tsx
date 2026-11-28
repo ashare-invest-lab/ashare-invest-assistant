@@ -365,6 +365,31 @@ describe('T-F08 今日关注', () => {
     await renderTestRoute('/today');
     expect(await screen.findByTestId('today-market-basis')).toHaveTextContent('缺证');
     expect(screen.getByTestId('today-gap-note')).toHaveTextContent('市场批次来源缺失');
+    expect(within(screen.getByTestId('today-data-status')).getByText('数据时点：缺证')).toBeVisible();
+    expect(screen.getByText('服务器时间 2026-11-02 15:20')).toBeVisible();
+  });
+
+  it('市场不可用、聚合部分缺失时，各自显示对应的状态', async () => {
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL,
+      market: { regime: null, regime_position_range: null, data_status: 'unavailable' },
+      data_status: 'partial',
+    } satisfies TodayResponse)));
+    await renderTestRoute('/today');
+    expect(within(await screen.findByTestId('today-regime')).getByText('不可用')).toBeVisible();
+    const aggregate = screen.getByTestId('today-data-status');
+    expect(aggregate).toHaveTextContent('聚合状态：');
+    expect(within(aggregate).getByText('部分缺失')).toBeVisible();
+  });
+
+  it('市场状态缺失时回退到聚合状态', async () => {
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL,
+      market: { regime: null, regime_position_range: null },
+      data_status: 'partial',
+    })));
+    await renderTestRoute('/today');
+    expect(within(await screen.findByTestId('today-regime')).getByText('部分缺失')).toBeVisible();
   });
 
   it('完整示例：more=true 给出列表页入口；账户级风险无证券链接；日报 ready、未导入对账', async () => {
@@ -384,6 +409,8 @@ describe('T-F08 今日关注', () => {
     expect(screen.queryByTestId('today-data-gaps-more')).toBeNull();
     expect(within(screen.getByTestId('today-data-gaps')).getByText('数据完整')).toBeInTheDocument();
     expect(screen.getByTestId('today-session')).toHaveTextContent('已收盘');
+    expect(within(screen.getByTestId('today-regime')).getByText('最新')).toBeVisible();
+    expect(screen.queryByTestId('today-data-status')).not.toBeInTheDocument();
     const drafts = screen.getByTestId('today-drafts');
     expect(drafts).toHaveTextContent('条件已变');
     expect(drafts).toHaveTextContent('有效至 2026-11-03 15:00');

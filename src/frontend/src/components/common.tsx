@@ -54,13 +54,14 @@ function dataStatusLines(asOf?: string | null, gaps?: Gap[]): string[] {
  */
 const NOT_APPLICABLE_TAG = { text: '不适用', color: 'var(--text-3, #8c8c8c)' };
 
-export function DataStatusTag({ status, asOf, gaps }: { status: DataStatus; asOf?: string | null; gaps?: Gap[] }) {
+export function DataStatusTag({ status, asOf, gaps, showMissingAsOf }: { status: DataStatus; asOf?: string | null; gaps?: Gap[]; showMissingAsOf?: boolean }) {
   const d = isNotApplicable(gaps) ? NOT_APPLICABLE_TAG : ownValue(DATA_STATUS, status, UNKNOWN_ENUM);
   const lines = dataStatusLines(asOf, gaps);
   const body = (
     <>
       <span className="dot" style={{ background: d.color }} />
       {d.text}
+      {showMissingAsOf && asOf === null ? <> <span className="muted">数据时点：缺证</span></> : null}
     </>
   );
   if (!lines.length) return <span className="ds-tag" style={{ color: d.color }}>{body}</span>;
