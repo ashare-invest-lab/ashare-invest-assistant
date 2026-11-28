@@ -1,4 +1,4 @@
-"""Read owner-visible daily closes until a realtime quote reader is available."""
+"""Read owner-visible realtime quotes with a daily-close fallback."""
 
 from __future__ import annotations
 
@@ -9,7 +9,9 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Row, select
 
+from app.aggregates.market_overview import _change_pct_text
 from app.common.errors import AppError, ErrorCode
+from app.config import Settings
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
@@ -130,7 +132,35 @@ def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
     ).scalar_one_or_none()
 
 
-def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> QuotesResponse:
+def _realtime_enabled(settings: Settings) -> bool:
+    return settings.realtime_quotes_source == "mairui" or (
+        settings.realtime_quotes_source == "fake" and settings.app_env == "test"
+    )
+
+
+def _realtime_reference(
+    conn: Connection, now: dt.datetime, settings: Settings,
+) -> dt.datetime:
+    """Use the morning close for the lunch break of an open trading day."""
+    local = now.astimezone(BEIJING)
+    segment = settings.business.market_rules.segment_for(local.date())
+    if segment is not None:
+        morning_end = segment.sessions.morning[1]
+        afternoon_start = segment.sessions.afternoon[0]
+        if morning_end <= local.time() < afternoon_start:
+            calendar = trading_calendar.c
+            is_open = conn.execute(
+                select(calendar.is_open).where(calendar.date == local.date())
+            ).scalar_one_or_none()
+            if is_open is True:
+                return dt.datetime.combine(local.date(), morning_end, BEIJING)
+    return now
+
+
+def read_quotes(
+    conn: Connection, owner: uuid.UUID, codes: tuple[str, ...],
+    settings: Settings | None = None,
+) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
     from app.marketdata.daily_snapshot import active_licence_id
 
@@ -144,15 +174,28 @@ def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> Q
         raise AppError(ErrorCode.NOT_FOUND)
     now = dt.datetime.now(dt.UTC)
     licence = active_licence_id(conn, owner, now)
-    realtime = _realtime_snapshots(conn, codes, licence, now) if licence is not None else {}
+    realtime = (
+        _realtime_snapshots(conn, codes, licence, now)
+        if licence is not None and settings is not None and _realtime_enabled(settings)
+        else {}
+    )
     closes = _daily_closes(conn, codes, licence, now) if licence is not None else {}
     fresh_day = _fresh_close_day(conn, now) if closes else None
+    reference = (
+        _realtime_reference(conn, now, settings)
+        if realtime and settings is not None
+        else now
+    )
     reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
     message = "本人行情缓存尚无可用读取源" if licence is not None else "本人数据证书不可用"
     items: list[QuoteItem] = []
     for code in codes:
         realtime_row = realtime.get(code)
         row = closes.get(code)
+        if realtime_row is not None and row is not None:
+            daily_ts = dt.datetime.combine(row.trade_date, dt.time(15), BEIJING)
+            if realtime_row.ts <= daily_ts:
+                realtime_row = None
         item = QuoteItem(
             security_code=code,
             name=identities[code].name,
@@ -160,6 +203,7 @@ def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> Q
             gaps=[Gap(key="quotes", reason=reason, message=message)],
         )
         if realtime_row is not None:
+            assert settings is not None  # Only an explicitly enabled read yields snapshots.
             item.price = (
                 None
                 if realtime_row.price is None
@@ -168,18 +212,15 @@ def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> Q
                     ".3f" if identities[code].type == SecurityType.ETF else "f",
                 )
             )
-            item.change_pct = (
-                None
-                if realtime_row.pct_change is None
-                else format(realtime_row.pct_change, "f")
-            )
+            item.change_pct = _change_pct_text(realtime_row.pct_change)
             item.t = realtime_row.ts.astimezone(BEIJING).isoformat()
-            item.data_as_of = realtime_row.fetched_at.astimezone(BEIJING).isoformat()
+            item.data_as_of = item.t
             item.volume = None if realtime_row.volume is None else format(realtime_row.volume, "f")
             item.amount = None if realtime_row.amount is None else format(realtime_row.amount, "f")
-            age = (now - realtime_row.fetched_at).total_seconds()
+            age = (reference - realtime_row.ts).total_seconds()
+            threshold = settings.business.realtime.intervals.effective_stale_threshold_s
             item.data_status = (
-                DataStatus.FRESH if age <= 30 else DataStatus.STALE
+                DataStatus.FRESH if 0 <= age <= threshold else DataStatus.STALE
             )
             item.gaps = []
         elif row is not None:

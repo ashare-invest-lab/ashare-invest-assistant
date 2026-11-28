@@ -11,6 +11,8 @@ import pytest
 from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
 
+from tests.backend.unit.test_tb213b_realtime_read import settings_for_test
+
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
 CODE = "990000.SH"
@@ -90,7 +92,7 @@ def test_fresh_realtime_snapshot_is_preferred(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {CODE: _daily()})
     monkeypatch.setattr(quotes_read, "_fresh_close_day", lambda *_args: None)
 
-    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,))
+    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,), settings_for_test())
 
     assert result.items[0].price == "12.34"
     assert result.items[0].data_status == DataStatus.FRESH
@@ -118,7 +120,7 @@ def test_stale_realtime_snapshot_is_returned_as_stale(
     )
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {})
 
-    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,))
+    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,), settings_for_test())
 
     assert result.items[0].price == "12.34"
     assert result.items[0].data_status == DataStatus.STALE
