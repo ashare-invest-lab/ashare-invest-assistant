@@ -1291,14 +1291,14 @@ evidence: Evidence[]
 ③ `GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions[/{n}]`：只读冻结快照，平铺三字段存在且与快照一致，不按当前时钟重算可见性。
 ④ 手工录入成交（`import_batch_id` 为空）：`available_at=max(traded_at, created_at)`，行为不变。
 
-**RV-03 边界**：`ReviewOutcomeMetrics`（`holding_return`、`benchmark_return`、`excess_return`、`max_drawdown`）只代表本人实际成交。定稿前四项固定为 `value=null`、`n=0`、`small_sample=true`，并带 `outcome_metrics.<指标名>/no_source`。`TrackingResult` 只代表模拟跟踪，界面标注“模拟，不代表实际收益”。两者数据集与状态机独立，不得互填，`TrackingResult` 的样本数不得计入 `n`。
+**RV-03 边界**：`ReviewOutcomeMetrics`（`holding_return`、`benchmark_return`、`excess_return`、`max_drawdown`）只代表本人实际成交。定稿前四项固定为 `value=null`、`n=0`、`small_sample=true`，对应的 `outcome_metrics.<指标名>/no_source` 在版本对象的 `gaps` 中验收。`TrackingResult` 只代表模拟跟踪，界面标注“模拟，不代表实际收益”。两者数据集与状态机独立，不得互填，`TrackingResult` 的样本数不得计入 `n`。
 
 模拟跟踪聚合的 `profit_loss_ratio` 见 §7.11.3 T-A27②，使用毛 `return_pct`。
 
 RV-03 验收（按入口）：
 
-- `GET /reviews`：对每条 `ReviewSummary` 只验顶层 `data_status` 与 `gaps`，定稿前核对四项指标各自的 `outcome_metrics.<指标名>/no_source`。
-- `GET /reviews/{id}` 的 `current_version` 与 `GET /reviews/{id}/versions[/{n}]` 的版本对象：核对冻结快照中的四项 `outcome_metrics`，定稿前每项均为 `value=null`、`n=0`、`small_sample=true`，对应 gap 见对象的平铺 `gaps`，不读取模拟结果。
+- `GET /reviews`：对每条 `ReviewSummary` 只验顶层 `data_status` 与 `gaps`。有当前版本时以该版本的平铺字段为准。历史缺版本时为 `data_status=unavailable`、`data_as_of=null`，`gaps` 只验一条汇总缺口 `{key:"outcome_metrics", reason:"no_source"}`，不要求四项分指标 gap。
+- `GET /reviews/{id}` 的 `current_version` 与 `GET /reviews/{id}/versions[/{n}]` 的版本对象：按冻结快照核对四项 `outcome_metrics`。定稿前每项均为 `value=null`、`n=0`、`small_sample=true`，仅在这些版本对象的平铺 `gaps` 中验收各项 `outcome_metrics.<指标名>/no_source`，不读取模拟结果。
 - `GET /suggestions/{id}/tracking`：`results[]` 只投影 `TrackingResult` 并展示模拟免责。
 - `tracking.engine/service`：断言模拟与实际成交使用独立输入、样本数不互填，缺证据不转零。
 - 复盘前端：实际成交与模拟跟踪分开呈现。
@@ -1439,12 +1439,12 @@ RV-06 验收（按入口）：
 - 当前评价不能回写历史建议；建议仍读取生成时的风控标记与 gap。实际风控事件由业务作业幂等写入，复用 §7.5 的 RiskEvent，不增加第二套事件状态机。
 - **T-A33（R4）**：`RiskEvaluation` 的 `DataStatusBlock.data_as_of` 取参与判定各输入时点中**最早**的非空值，全空为 null（同 T-A29 日报口径，不取最新、不取 evaluated_at）。
 
-**RV-04 RC6 未接通检查**：`feedback.plans._assess` 对不在 `SUPPORTED={"opposite_side","qty_over_plan"}` 的检查产出 gap key 前缀 `plan_check_not_connected:`。当前稳定的三个 key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`（见 `src/backend/app/feedback/plans.py` 的 `_assess`）。RC6 启用时，只要有已知触发（selected flag），`RiskEvaluation.controls[RC6].state` 就为 `triggered`，并保留触发 flag 与所有已有 gap，包括这三项未接通检查的 gap。无已知触发且检查仍有缺口时，状态为 `unknown`。这两种情形均不得写成 `ok` 或 `disabled`。状态优先级见 `src/backend/app/risk/evaluation.py`，主线自检 `src/backend/selfchecks/test_p2n08_plans.py::test_existing_evaluation_adapter_bindings_disabled_and_partial_not_ok` 断言 `triggered` 与三个 gap 共存。只复用既有 gap_reason（如 `no_source`）与错误码，不新增枚举或 HTTP 错误码。
+**RV-04 RC6 未接通检查**：`feedback.plans._assess` 对不在 `SUPPORTED={"opposite_side","qty_over_plan"}` 的检查产出 gap key 前缀 `plan_check_not_connected:`。当前稳定的三个 key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`（见 `src/backend/app/feedback/plans.py` 的 `_assess`）。RC6 启用时，已知触发优先于缺口，`RiskEvaluation.controls[RC6].state` 为 `triggered`，保留触发 flag 与所有已有 gap，包括上述三项。无已知触发且有缺口时为 `unknown`。两种情形均不得写成 `ok` 或 `disabled`。RC6 触发仅产生提示性 `WARNING`，`gated_actions=[]`，不阻断候选、不改变候选动作（见 `plans.py` 的 `_assess`）。状态优先级见 `src/backend/app/risk/evaluation.py`，主线自检 `src/backend/selfchecks/test_p2n08_plans.py::test_existing_evaluation_adapter_bindings_disabled_and_partial_not_ok` 断言 `triggered` 与三个 gap 共存且 `gated_actions=[]`。只复用既有 gap_reason（如 `no_source`）与错误码，不新增枚举或 HTTP 错误码。
 
 RV-04 验收（按入口）：
 
 - `GET /risk-controls/evaluation`：启用 RC6 并包含上述三个未接通检查时，无触发则断言 `unknown` 与三个 gap key；另有触发则断言 `triggered`、对应 flag 与同样的三个 gap key。
-- 候选原因投影、`GET /candidate-signals`、`GET /non-executable-reasons`：核对两种情形均保留对应 gap。`unknown` 不得投影为可执行或已通过；`triggered` 时仍按既有触发规则阻断候选并保留触发原因。
+- 候选原因投影、`GET /candidate-signals`、`GET /non-executable-reasons`：两种情形均核对保留三个 gap，`triggered` 时另核对保留触发 flag。`unknown` 不得投影为可执行或已通过。
 - `POST /non-executable-reasons/{id}/release`：沿既有 `machine_checkable` 规则处理。
 
 **RS-03 止损后冷静期（T-A26 RC1 事件链）**：仅当 `cooling_off_after_stop.enabled=true` 时，`risk.rc1` 产生的止损事件才由 `risk.events/worker` 创建限制。`days=3` 按交易日计算，原因码为 `COOLING_OFF`。限制原因携带来源 `risk_event_id` 与到期交易日 15:00（北京时间）的 `release_condition`【未验证】。自动到期解除，不改变候选动作。开关关闭时只保留 RC1 事件，不创建限制、不阻断候选。默认 `enabled=false`、`days=3` 沿 `config/risk_controls.yaml`。
@@ -1461,7 +1461,7 @@ RS-04 验收（按入口）：
 
 - `GET/PUT /risk-controls`：断言 RC5、RC6 的 enabled 与 RC5 `pause_on_trigger` 保持 true，阈值不被客户端默认覆盖。
 - `RiskEvaluation`：断言 RC5/RC6 未接通时为 `unknown`+gap，不冒充 `disabled`，现值开启仍参与评估。
-- 候选门控：断言 RC5/RC6 触发按现值生成已有原因和门控，参数错误只走 `RISK_CONTROL_INVALID_PARAMS`。
+- 候选门控：RC5 触发按现值生成已有原因与门控（含 `pause_on_trigger=true` 的暂停）；RC6 触发只断言保留触发 flag 与 `WARNING`，`gated_actions=[]`，不阻断候选（见 RV-04）；参数错误只走 `RISK_CONTROL_INVALID_PARAMS`。
 
 **T-A52 裁定（status: 生效（T-A69，隔离 PG 复验 T-O54 与 tb95 22/22 T-T36b 通过后）；「清除覆盖」接口，v0.2.9 内；docs/reviews/T-A52-risk-control-reset-ruling.md）**：
 
