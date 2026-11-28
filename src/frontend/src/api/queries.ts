@@ -1,10 +1,11 @@
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
-import { apiGet, apiPost } from './client';
+import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
 import type {
   BarsResponse, CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
-  SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalScope, TodayResponse, UnreadCount,
+  SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
 } from './types';
 import type { BarAdjust, BarFreq } from './enums';
 
@@ -40,11 +41,45 @@ export const ME_POLL_MS = 60_000;
 export const useMe = () =>
   useQuery({ queryKey: qk.me, queryFn: ({ signal }) => apiGet<Me>('/me', undefined, signal), refetchInterval: ME_POLL_MS });
 
+async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
+  client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
+) {
+  let revalidated = false;
+  const snapshot = await request<T>('GET', path, {
+    params, signal,
+    onResponse: (response) => {
+      if (response.status !== 304) return;
+      revalidated = true;
+      advanceQuoteObservation(client, response.headers.get('Date'));
+    },
+  });
+  const current = revalidated ? client.getQueryData<T>(key) : undefined;
+  const previous = current && current.account_id === snapshot.account_id && current.trade_date === snapshot.trade_date ? current : undefined;
+  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot) };
+}
+
+function mergeQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
+  rows: T[], previous: T[] | undefined, freshness: QuoteFreshnessOptions,
+): T[] {
+  const byCode = new Map(previous?.map((row) => [row.security_code, row.quote]));
+  return rows.map((row) => {
+    const cachedQuote = byCode.get(row.security_code);
+    const cachedAt = quoteTime(cachedQuote?.t);
+    // 304 复用 HTTP 快照及其服务端状态，仅以较新的缓存行情覆盖同一证券的报价。
+    const next = cachedQuote && cachedAt !== null && cachedAt > (quoteTime(row.quote?.t) ?? -Infinity) ? { ...row, quote: cachedQuote } : row;
+    return withQuoteFreshness(next, next.quote?.t, freshness);
+  });
+}
+
 export const useTerminal = (scope: TerminalScope) => {
+  const client = useQueryClient();
   const polling = useStreamPolling();
   return useQuery({
     queryKey: qk.terminal(scope),
-    queryFn: ({ signal }) => apiGet<TerminalResponse>('/terminal', { scope }, signal),
+    queryFn: async ({ queryKey, signal }) => {
+      const { snapshot, previous, freshness } = await readQuoteSnapshot<TerminalResponse>(client, queryKey, '/terminal', { scope }, signal);
+      return { ...snapshot, rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness) };
+    },
     placeholderData: keepPreviousData,
     // 契约 §8：SSE 连上时由 quote / suggestion 等事件更新；断线（或未启用）时退回 ≥ 15 秒带 If-None-Match 轮询（T-F14）
     refetchInterval: polling ? 15_000 : false,
@@ -56,10 +91,15 @@ export const todayPollMs = (session: TodayResponse['session'] | undefined) => (s
 
 /** T-F08：首页聚合 GET /today（契约 §7.3，弱 ETag；SSE 未接入前按 §8 带 If-None-Match 轮询） */
 export const useToday = () => {
+  const client = useQueryClient();
   const polling = useStreamPolling();
   return useQuery({
     queryKey: qk.today,
-    queryFn: ({ signal }) => apiGet<TodayResponse>('/today', undefined, signal),
+    queryFn: async ({ queryKey, signal }) => {
+      const { snapshot, previous, freshness } = await readQuoteSnapshot<TodayResponse>(client, queryKey, '/today', undefined, signal);
+      const items = mergeQuoteRows(snapshot.focus.items, previous?.focus.items, freshness);
+      return { ...snapshot, focus: { ...snapshot.focus, items } };
+    },
     placeholderData: keepPreviousData,
     // T-F14：SSE 连上时不轮询（事件触发失效重拉），断线时按 §8 退回轮询
     refetchInterval: (query) => (!polling ? false : todayPollMs(query.state.data?.session)),

@@ -6,7 +6,7 @@ import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalSc
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
-import { fmtAmount, fmtNum, fmtPrice, pctClass, signed } from '../../lib/format';
+import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
 import { isQuoteStale, quoteCloseTagText } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
@@ -66,20 +66,15 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
         const freshness = { now: serverTime, session, tradeDate };
-        const displayStatus = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : r.data_status;
-        const closeTag = quoteCloseTagText(displayStatus, q.t, freshness);
-        if (q.price === null || q.price === undefined || q.price === '') {
-          return (
-            <>
-              <span className="muted">—</span>
-              {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
-            </>
-          );
-        }
+        const aged = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness);
+        const closeTag = quoteCloseTagText(r.data_status, q.t, freshness);
+        const quoteTime = !closeTag && q.t && (aged || r.data_status === 'stale') ? fmtTime(q.t) : null;
+        const hasPrice = q.price !== null && q.price !== undefined && q.price !== '';
         return (
           <>
-            <span className={pctClass(q.change_pct)}>{fmtPrice(q.price, securityTypeOf(r))}</span>
+            <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
             {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
+            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
           </>
         );
       },

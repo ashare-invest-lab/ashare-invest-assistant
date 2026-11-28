@@ -8,11 +8,10 @@ import { isNotificationInput, latestNotifications, projectNotification, notifica
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { DataStatus } from '../api/enums';
-import type { Notification, Paged, QuoteItem, TerminalResponse, TodayResponse } from '../api/types';
+import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { isQuoteStale } from '../lib/quoteDisplay';
+import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
 
@@ -42,23 +41,14 @@ const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
-type QuotePatch = Partial<{ name: string; price: string; change_pct: string; amount: string; t: string }>;
+type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
 function quotePatch(value: unknown): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
-  const patch: Partial<{ name: string; price: string; change_pct: string; amount: string; t: string }> = {};
-  for (const key of ['name', 'price', 'change_pct', 'amount', 't'] as const) {
-    if (!own(value, key) || typeof value[key] !== 'string') return null;
-    patch[key] = value[key] as string;
-  }
-  return { code: value.security_code, patch };
-}
-
-function quoteTime(t: string | null | undefined): number | null {
-  if (!t) return null;
-  const parsed = Date.parse(t);
-  return Number.isFinite(parsed) ? parsed : null;
+  if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
+  const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
+  return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
@@ -70,23 +60,69 @@ function isAtLeastAsNew(incoming: string | undefined, current: string | null | u
   return typeof incoming === 'string' && incoming >= current;
 }
 
-function freshnessOf(snapshot: Pick<TerminalResponse, 'server_time' | 'session' | 'trade_date'> | Pick<TodayResponse, 'server_time' | 'session' | 'trade_date'>) {
-  return { now: snapshot.server_time, session: snapshot.session, tradeDate: snapshot.trade_date };
+function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
+  rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>,
+): T[] {
+  let changed = false;
+  const nextRows = rows.map((row) => {
+    const patch = patches?.get(row.security_code);
+    if (patches && (!patch || !isAtLeastAsNew(patch.t, row.quote?.t))) return row;
+    let next = row;
+    if (patch) {
+      const { price, change_pct, amount, t } = patch;
+      const quote = row.quote;
+      if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount) {
+        next = { ...row, quote: { ...quote, price, change_pct, amount, t } };
+      }
+    }
+    if (freshness.now !== undefined) next = withQuoteFreshness(next, next.quote?.t, freshness);
+    changed ||= next !== row;
+    return next;
+  });
+  return changed ? nextRows : rows;
 }
 
-function staleStatus(status: DataStatus, t: string, snapshot: Pick<TerminalResponse, 'server_time' | 'session' | 'trade_date'> | Pick<TodayResponse, 'server_time' | 'session' | 'trade_date'>): DataStatus {
-  if (typeof snapshot.server_time !== 'string') return status;
-  return status === 'fresh' && isQuoteStale(t, freshnessOf(snapshot)) ? 'stale' : status;
+function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>) {
+  qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
+    if (!old) return undefined;
+    const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches);
+    return rows === old.rows ? undefined : { ...old, rows };
+  });
+  qc.setQueryData<TodayResponse>(['today'], (old) => {
+    if (!old) return undefined;
+    const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches);
+    return items === old.focus.items ? undefined : { ...old, focus: { ...old.focus, items } };
+  });
 }
 
-function firstTerminalSnapshot(qc: QueryClient): TerminalResponse | undefined {
-  return qc.getQueriesData<TerminalResponse>({ queryKey: ['terminal'] }).map(([, data]) => data).find((data): data is TerminalResponse => !!data && typeof data.server_time === 'string');
+function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayResponse | undefined {
+  let latest: TerminalResponse | TodayResponse | undefined;
+  let latestAt = -Infinity;
+  const snapshots = qc.getQueriesData<TerminalResponse | TodayResponse>({ predicate: ({ queryKey }) => AGGREGATES.some(([key]) => key === queryKey[0]) });
+  for (const [, snapshot] of snapshots) {
+    const at = quoteTime(snapshot?.server_time);
+    if (at !== null && at > latestAt) {
+      latest = snapshot;
+      latestAt = at;
+    }
+  }
+  return latest;
 }
 
 export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
   switch (e.type) {
-    case 'heartbeat':
+    case 'heartbeat': {
+      const heartbeat = e.data as unknown;
+      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !advanceQuoteObservation(qc, heartbeat.at)) return;
+      updateAggregateQuotes(qc);
+      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
+      qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
+        if (!old) return undefined;
+        const next = withQuoteFreshness(old, old.t, freshness);
+        return next === old ? undefined : next;
+      });
       return;
+    }
     case 'quote': {
       const d = e.data as unknown;
       if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || typeof d.data_as_of !== 'string') return;
@@ -96,52 +132,14 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         const previous = byCode.get(update.code);
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
-      qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
-        if (!old) return old;
-        let changed = false;
-        const rows = old.rows.map((r) => {
-          const patch = byCode.get(r.security_code);
-          if (!patch) return r;
-          if (!isAtLeastAsNew(patch.t, r.quote?.t)) return r;
-          const terminalPatch = { price: patch.price!, change_pct: patch.change_pct!, amount: patch.amount!, t: patch.t! };
-          const next = r.quote ? { ...r.quote, ...terminalPatch } : {
-            price: terminalPatch.price, change_pct: terminalPatch.change_pct, amount: terminalPatch.amount, t: terminalPatch.t,
-          };
-          const nextStatus = staleStatus(r.data_status, terminalPatch.t, old);
-          if (r.quote && Object.entries(terminalPatch).every(([key, value]) => r.quote?.[key as keyof typeof r.quote] === value) && nextStatus === r.data_status) return r;
-          changed = true;
-          return { ...r, quote: next, data_status: nextStatus };
-        });
-        return changed ? { ...old, rows } : old;
-      });
-      qc.setQueryData<TodayResponse>(['today'], (old) => {
-        if (!old) return old;
-        let changed = false;
-        const items = old.focus.items.map((r) => {
-          const patch = byCode.get(r.security_code);
-          if (!patch || !isAtLeastAsNew(patch.t, r.quote?.t)) return r;
-          const nextQuote = r.quote ? { ...r.quote, price: patch.price!, change_pct: patch.change_pct!, amount: patch.amount!, t: patch.t! } : {
-            price: patch.price!, change_pct: patch.change_pct!, amount: patch.amount!, t: patch.t!,
-          };
-          const nextStatus = staleStatus(r.data_status, patch.t!, old);
-          if (r.quote && Object.entries(nextQuote).every(([key, value]) => r.quote?.[key as keyof typeof r.quote] === value) && nextStatus === r.data_status) return r;
-          changed = true;
-          return { ...r, quote: nextQuote, data_status: nextStatus };
-        });
-        return changed ? { ...old, focus: { ...old.focus, items } } : old;
-      });
+      updateAggregateQuotes(qc, byCode);
+      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
-          if (!old) return old;
-          if (!isAtLeastAsNew(patch.t, old.t)) return old;
-          const next = { ...old, ...patch };
-          next.data_as_of = d.data_as_of as string;
-          const snapshot = firstTerminalSnapshot(qc);
-          if (snapshot) next.data_status = staleStatus(next.data_status, patch.t!, snapshot);
-          else if (next.data_status === 'fresh' && isQuoteStale(patch.t!)) next.data_status = 'stale';
-          return next;
+          if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
+          return withQuoteFreshness({ ...old, ...patch, data_as_of: d.data_as_of as string }, patch.t, freshness);
         });
       }
       return;
@@ -234,7 +232,9 @@ export const STREAM_EVENT_DEDUP_LIMIT = 1024;
 export function createStreamConsumer(qc: QueryClient, onReset?: (reset: StreamEventMap['reset']) => void) {
   const seen = new Set<string>();
   return (message: SseMessage) => {
-    const e = parseStreamMessage(message); if (!e || e.type === 'heartbeat') return;
+    const e = parseStreamMessage(message); if (!e) return;
+    // 无 id 的 heartbeat 会继承上一业务帧的 id，须在业务事件去重之前处理。
+    if (e.type === 'heartbeat') { applyStreamEvent(qc, e); return; }
     if (e.type === 'reset') { seen.clear(); onReset?.(e.data as StreamEventMap['reset']); return; }
     if (e.id && seen.has(e.id)) return;
     if (e.id) { seen.add(e.id); if (seen.size > STREAM_EVENT_DEDUP_LIMIT) { const first = seen.values().next().value; if (first) seen.delete(first); } }

@@ -1,11 +1,13 @@
+import type { QueryClient } from '@tanstack/react-query';
+import type { DataStatus } from '../api/enums';
 import { QUOTE_CLOSE_PRICE } from '../i18n/labels';
 import { fmtTime } from './format';
 
-const CLOSE_TAG_STATUS = Object.freeze({ stale: true });
+// T-A232 生效阈值待接入（未验证）：当前行情 API 未返回配置值，暂沿用 30 秒。
 export const QUOTE_STALE_THRESHOLD_S = 30;
 
 export interface QuoteFreshnessOptions {
-  /** 以服务端快照时点或测试时点作为观察时刻，避免用客户端收到帧的时间前视。 */
+  /** 聚合行情用服务端时钟计龄，测试可传固定观察时点。 */
   now?: Date | string;
   session?: string;
   /** 服务端快照的 trade_date，与 now 来自同一快照。 */
@@ -13,10 +15,39 @@ export interface QuoteFreshnessOptions {
   staleThresholdS?: number;
 }
 
+type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string };
+const quoteObservations = new WeakMap<QueryClient, number>();
+const shanghaiClock = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+export function quoteTime(value: unknown): number | null {
+  const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function advanceQuoteObservation(client: QueryClient, at: unknown): boolean {
+  const observed = quoteTime(at);
+  if (observed === null || observed <= (quoteObservations.get(client) ?? -Infinity)) return false;
+  quoteObservations.set(client, observed);
+  return true;
+}
+
+export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnapshot): QuoteFreshnessOptions {
+  const observedAt = quoteObservations.get(client);
+  const observed = observedAt === undefined ? undefined : new Date(observedAt);
+  if (!snapshot) return { now: observed };
+  const { server_time: now, session, trade_date: tradeDate } = snapshot;
+  const snapshotAt = quoteTime(now);
+  // 观察时钟可以推进同一北京时间日期内的时段。跨日的交易日历仍取聚合快照。
+  if (observed && snapshotAt !== null && observed.getTime() > snapshotAt && localParts(observed).date === localParts(new Date(snapshotAt)).date) {
+    return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate };
+  }
+  return { now, session, tradeDate };
+}
+
 function localParts(now: Date): { date: string; minutes: number } {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).formatToParts(now);
+  const parts = shanghaiClock.formatToParts(now);
   const value = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
   return { date: `${value('year')}-${value('month')}-${value('day')}`, minutes: Number(value('hour')) * 60 + Number(value('minute')) };
 }
@@ -48,9 +79,8 @@ function referenceTime(now: Date, session?: string, tradeDate?: string): number 
 
 /** 按 #387 时段表和实时 stale_threshold_s 判断单项行情是否过期。 */
 export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): boolean {
-  if (typeof t !== 'string' || t === '') return false;
-  const quoteAt = Date.parse(t);
-  if (!Number.isFinite(quoteAt)) return false;
+  const quoteAt = quoteTime(t);
+  if (quoteAt === null) return false;
   const now = options.now === undefined ? new Date() : new Date(options.now);
   if (!Number.isFinite(now.getTime())) return false;
   const reference = referenceTime(now, options.session, options.tradeDate) ?? now.getTime();
@@ -58,14 +88,27 @@ export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): b
   return Number.isFinite(reference) && reference - quoteAt > Math.max(0, threshold) * 1000;
 }
 
-/** 收盘回退只由白名单状态和非空行情时点决定。 */
+/** 缓存内记录前端计龄产生的过期标记，服务端状态和缺口随原对象保留。 */
+export function withQuoteFreshness<T extends { data_status: DataStatus; quoteStaleByAge?: true }>(
+  item: T, t: unknown, freshness: QuoteFreshnessOptions,
+): T {
+  const status = item.data_status === 'stale' && item.quoteStaleByAge ? 'fresh' : item.data_status;
+  const staleByAge = status === 'fresh' && isQuoteStale(t, freshness);
+  const data_status = staleByAge ? 'stale' : status;
+  if (data_status === item.data_status && staleByAge === (item.quoteStaleByAge === true)) return item;
+  const updated = { ...item, data_status };
+  if (staleByAge) updated.quoteStaleByAge = true;
+  else delete updated.quoteStaleByAge;
+  return updated;
+}
+
+/** 只有已过期且行情时点为北京时间 15:00 的行可显示收盘回落标签。 */
 export function quoteCloseTagText(dataStatus: unknown, t: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
-  const stale = typeof dataStatus === 'string' && Object.hasOwn(CLOSE_TAG_STATUS, dataStatus) && dataStatus === 'stale';
-  const dynamicStale = !stale && freshness.now !== undefined && isQuoteStale(t, freshness);
-  if (!stale && !dynamicStale) return null;
-  if (typeof t !== 'string' || t === '') return null;
+  if (dataStatus !== 'stale' && !(dataStatus === 'fresh' && freshness.now !== undefined && isQuoteStale(t, freshness))) return null;
+  if (typeof t !== 'string') return null;
+  const quoteAt = quoteTime(t);
+  if (quoteAt === null) return null;
+  if (freshness.now !== undefined && quoteAt > new Date(freshness.now).getTime()) return null;
   const formatted = fmtTime(t);
-  if (dynamicStale && !formatted.slice(11, 16).startsWith('15:00')) return null;
-  const date = formatted.slice(5, 10);
-  return /^\d{2}-\d{2}$/.test(date) ? `${QUOTE_CLOSE_PRICE}·${date}` : null;
+  return quoteAt === atClose(formatted.slice(0, 10)) ? `${QUOTE_CLOSE_PRICE}·${formatted.slice(5, 10)}` : null;
 }

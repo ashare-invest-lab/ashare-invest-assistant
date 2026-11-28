@@ -46,7 +46,8 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const pre = minute.data?.pre_close ?? null;
   const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined };
   const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
-  const closeTag = q ? quoteCloseTagText(displayStatus, q.t, freshness) : null;
+  const closeTag = q ? quoteCloseTagText(row.data_status, q.t, freshness) : null;
+  const quoteTime = !closeTag && q?.t ? fmtTime(q.t) : null;
   const hasPrice = q?.price !== null && q?.price !== undefined && q?.price !== '';
   return (
     <>
@@ -62,7 +63,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
               {hasPrice && pre ? `${signed(Number(q.price) - Number(pre))} ` : ''}{q.change_pct != null ? `(${signed(q.change_pct)}%)` : '—'}
             </span>
             <span className="muted small mono">成交额 {fmtAmount(q.amount)}</span>
-            {!closeTag && q.t ? <span className="muted small mono">{fmtTime(q.t).slice(11)}</span> : null}
+            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
           </>
         ) : <span className="muted">无实时行情</span>}
         <DataStatusTag status={displayStatus} asOf={row.data_as_of} gaps={minute.data?.gaps} />
