@@ -4,7 +4,7 @@
 - `G7: ☐`
 - 角色：策略研究员。本卡只整理可审计的候选信号口径，不构成荐股、交易指令或生产开启授权。
 - 范围：T-A219 中 `market.overview.limit_counts.enabled`、`market.overview.coverage_threshold.enabled`、F25/G-02 `regime`。本卡不改任何默认值。
-- 凡涉及 T-A219、T-R102 或 #359 的开关、gap、计数和集合映射，均为**候选口径（#359 未合入）**。现行主线只核对 `docs/api-contract.md:933` 的 `/market/overview` 字段形状与可空性，其中 `breadth`、`regime`、`regime_position_range` 可为空；该行没有批准候选开关或 gap 规则。
+- #359（T-A219）已于 2026-11-22 合入 `main`，合入前的分支头为 `3c209228`。`/market/overview` 字段形状与可空性见 `docs/api-contract.md`，其中 `breadth`、`regime`、`regime_position_range` 可为空。本卡的开启评估和研究建议仍属候选口径。
 
 ## 1. 统一时点、来源和禁止前视
 
@@ -71,19 +71,19 @@ limit_down = count_i(close_i = limit_down_price_i)
 | 创业板 | 有价格涨跌幅限制日取 20% | R2，200 |
 | 科创板 | 有价格涨跌幅限制日取 20% | R1，200 |
 | 北交所 | 单列时取 30%，默认排除，不混入沪深分母 | R5、R13、R16、R17，200；R4 为 403，正式规则条款完整性未验证 |
-| 开启门槛 | **候选口径（T-A219/T-R102，#359 未合入）**。来源封板字段，或规则版本、逐证券状态、最小价位单位和同批行情均可追溯；任一缺失时候选输出 `enabled=false`、字段 `null`、`no_source` | 外部规则见 R1–R7；现行主线字段形状与可空性见 `docs/api-contract.md:933` |
+| 开启门槛 | 来源封板字段，或规则版本、逐证券状态、最小价位单位和同批行情均可追溯；任一缺失时候选输出 `enabled=false`、字段 `null`、`no_source` | 门控见已合入主线的 T-A219。外部规则见 R1–R7，字段形状与可空性见 `docs/api-contract.md` |
 
 交易所没有公开统一的“涨停家数达到多少才算市场信号”阈值。任何数量阈值或情绪分级均为**未验证、待回测**，本卡不设默认数值。
 
 ### 3.3 建议
 
-**建议保持关闭，不建议开启。** 可评估开启的前置条件是：取得 T 日逐证券规则版本和生效段，能审计 ST/板块/新股状态、最小价位单位、无涨跌幅日和同批行情，完成来源覆盖与单位复核，并在不含未来数据的回测中预注册计数阈值。`limit_up/limit_down=null` 与 `no_source` gap 属于 **T-A219/T-R102 候选口径（#359 未合入）**。现行主线只在 `docs/api-contract.md:933` 规定 `/market/overview` 的字段形状和可空性。
+**建议保持关闭，不建议开启。** 可评估开启的前置条件是：取得 T 日逐证券规则版本和生效段，能审计 ST/板块/新股状态、最小价位单位、无涨跌幅日和同批行情，完成来源覆盖与单位复核，并在不含未来数据的回测中预注册计数阈值。缺证时的 `limit_up/limit_down=null` 与 `no_source` gap 见已合入主线的 T-A219。`/market/overview` 的字段形状和可空性见 `docs/api-contract.md`。
 
 ## 4. 指标二：数据覆盖率
 
 ### 4.1 口径和公式
 
-对同一 T、同一来源批次定义资格池 `Q_T`。`Q_T` 只包含沪深股票，且证券代码、交易所、证券类型、T 日上市状态均能在 `query_as_of` 时点按 PIT 证明。ETF、基金、指数、债券和北交所默认排除。集合字段的现行主线语义来自 `docs/contracts/T-A209-market-wiring.md:123-124` 与 `docs/api-contract.md:639` 的 `MarketBasis`：`observed` 是有可解释观察的成员，`trading` 是确认有成交的成员，`suspended` 是确认停牌的成员，`missing=eligible−observed`。资格池细节、覆盖率阈值和启用开关仍是 **T-A219/T-R102 候选口径（#359 未合入）**，不能写成主线已实现。
+对同一 T、同一来源批次定义资格池 `Q_T`。`Q_T` 只包含沪深股票，且证券代码、交易所、证券类型、T 日上市状态均能在 `query_as_of` 时点按 PIT 证明。ETF、基金、指数、债券和北交所默认排除。本文集合字段沿用 `docs/contracts/T-A209-market-wiring.md:123-124` 与 `docs/api-contract.md` 的 `MarketBasis` 早期口径：`observed` 是有可解释观察的成员，`trading` 是确认有成交的成员，`suspended` 是确认停牌的成员，`missing=eligible−observed`。资格池细节、覆盖率阈值和启用开关的研究评估仍属候选口径。T-A219 已合入主线，本文 `observed_T` 定义与契约 §3.1A 的「有行即 observed」仍不一致，待策略研究员收口。
 
 字段和时点先冻结。每个证券都读取 `security_code`、`exchange`、`security_type`、`listing_status_T`、`suspended_flag_T`、`trade_date`、`close`、`pre_close`、`volume`、来源批次、`fetched_at` 和 `available_from`。主数据字段须满足 `available_from <= query_as_of`。行情行须满足 `trade_date=T`、行情逻辑时点为北京时间 15:00、`fetched_at <= query_as_of`、来源批次可解释并满足日线 `FINAL_AFTER=17:10`。任何字段都不得读取 T+1 或之后的值，不能用当前时钟替代 `query_as_of`。
 
@@ -95,24 +95,26 @@ limit_down = count_i(close_i = limit_down_price_i)
 - `missing_T` 定义为 `eligible_T − observed_T`，包括没有可见 T 日行情行、未确认停牌而 `volume=0`、未确认停牌而 `volume` 缺失、`close` 或 `pre_close` 缺失或无效、来源批次不可解释，以及停牌标记为 `NULL` 且没有同批可解释停牌证据的证券。停牌标记为 `NULL` 但有同批可解释停牌证据时，归入 `suspended_T`，不得猜作交易。
 - `eligible_T` 是 `Q_T` 的证券数。`trading_T`、`suspended_T` 与 `missing_T` 两两不交，且覆盖全部 `eligible_T`。
 
-闭合关系如下。`observed_T = trading_T ∪ suspended_T`，`missing_T = eligible_T − observed_T`，`eligible_T = trading_T ∪ suspended_T ∪ missing_T`。计数形式为 `|observed_T| = |trading_T| + |suspended_T|`，`|eligible_T| = |trading_T| + |suspended_T| + |missing_T|`，并且 `|eligible_T| = |observed_T| + |missing_T|`。覆盖率与主线 basis 同口径，为 `coverage_T = |observed_T| / |eligible_T|`（`eligible_T>0`），零分母时为 `null`。如需单独观察确认成交比例，只能命名为候选 `trading_coverage_T = |trading_T| / |eligible_T|`，不得把它与覆盖率混用。例：若 `|trading_T|=80`、`|suspended_T|=10`、`|missing_T|=10`，则 `|eligible_T|=100`、`|observed_T|=90`、`coverage_T=0.90`，候选 `trading_coverage_T=0.80`。若 `Q_T` 的 PIT 资格成员本身无法确认，候选 `eligible_T` 与覆盖率均为 `null`，不能用样本数、指数成分数、持仓数或成交额反推。
+闭合关系如下。`observed_T = trading_T ∪ suspended_T`，`missing_T = eligible_T − observed_T`，`eligible_T = trading_T ∪ suspended_T ∪ missing_T`。计数形式为 `|observed_T| = |trading_T| + |suspended_T|`，`|eligible_T| = |trading_T| + |suspended_T| + |missing_T|`，并且 `|eligible_T| = |observed_T| + |missing_T|`。本文覆盖率为 `coverage_T = |observed_T| / |eligible_T|`（`eligible_T>0`），零分母时为 `null`。如需单独观察确认成交比例，只能命名为候选 `trading_coverage_T = |trading_T| / |eligible_T|`，不得把它与覆盖率混用。例：若 `|trading_T|=80`、`|suspended_T|=10`、`|missing_T|=10`，则 `|eligible_T|=100`、`|observed_T|=90`、`coverage_T=0.90`，候选 `trading_coverage_T=0.80`。若 `Q_T` 的 PIT 资格成员本身无法确认，候选 `eligible_T` 与覆盖率均为 `null`，不能用样本数、指数成分数、持仓数或成交额反推。
+
+说明：T-A219 已合入主线，契约冻结口径为「有行即 observed，含停牌、零量和缺比较字段行」；本文 `observed_T = trading_T ∪ suspended_T` 与其不一致，待策略研究员收口。本轮不改此定义。
 
 ### 4.2 阈值和出处
 
 | 参数或门槛 | 当前口径 | 出处与状态 |
 |---|---|---|
 | 分母 | T 日沪深合资格股票数 `eligible_T` | 资格池、排除条件和分母是**仓内定义**；R6、R7（200）仅证明行情字段接口 |
-| 分子 | `observed_T=trading_T ∪ suspended_T`，即同批次、PIT 可见且有可解释成交或停牌观察的成员 | `observed`、`trading`、`suspended` 和 `missing=eligible−observed` 的现行主线语义见 `docs/contracts/T-A209-market-wiring.md:123-124`、`docs/api-contract.md:639`；R6、R7（200）不证明供应商覆盖 |
-| 比例 | 主线同口径为 `observed_T / eligible_T`，Decimal，范围 `[0,1]` | 资格池、阈值和启用条件仍是**候选口径（T-A219/T-R102，#359 未合入）**；无交易所统一覆盖率标准，**未验证** |
-| 成交覆盖率（另列） | 候选 `trading_coverage_T = trading_T / eligible_T`，不得替代覆盖率 | **候选口径（T-A219/T-R102，#359 未合入）**，用于只看确认成交成员的附加观察 |
+| 分子 | `observed_T=trading_T ∪ suspended_T`，即同批次、PIT 可见且有可解释成交或停牌观察的成员 | 本文沿用 T-A209 的早期口径，现行契约映射见已合入主线的 T-A219 §3.1A。R6、R7（200）不证明供应商覆盖 |
+| 比例 | 本文口径为 `observed_T / eligible_T`，Decimal，范围 `[0,1]` | 资格池、阈值和启用条件仍是本卡研究候选。T-A219 已合入主线，无交易所统一覆盖率标准，**未验证** |
+| 成交覆盖率（另列） | 候选 `trading_coverage_T = trading_T / eligible_T`，不得替代覆盖率 | 本卡研究候选，用于只看确认成交成员的附加观察。T-A219 已合入主线 |
 | 放行阈值 | 没有外部公开数值；任何候选数值均标**待回测**，本轮不设默认放行值 | 未找到交易所、证监会或指数公司统一门槛，**未验证** |
-| 零分母 | **候选口径（T-A219/T-R102，#359 未合入）**。`eligible_T=0` 时返回 `null`，是否附 `no_source` 仍属候选 gap；不返回 0 | 现行主线只规定字段形状与可空性，见 `docs/api-contract.md:933` |
+| 零分母 | `eligible_T=0` 时返回 `null`，是否附 `no_source` 仍属本卡候选 gap；不返回 0 | T-A219 已合入主线，字段形状与可空性见 `docs/api-contract.md` |
 
 P1 的文献宽度分母是研究定义，不能替代本卡资格池。R6、R7 的公开字段也不能证明某一供应商达到 90%、95% 或 100% 覆盖。
 
 ### 4.3 建议
 
-**建议保持关闭，不建议开启。** 可评估开启的前置条件是：有 T 日 PIT 证券主数据、上市状态历史、停牌和零量事实，能证明同一批次的来源完成事实，并在回测中比较不同覆盖率候选阈值的缺失偏差和稳定性。`market.overview.coverage_threshold.enabled=false` 及缺失时的 `null`/`no_source` 是 **T-A219/T-R102 候选口径（#359 未合入）**，不能写成当前主线契约。现行主线只在 `docs/api-contract.md:933` 规定 `/market/overview` 的字段形状和可空性，不得用任意百分比放行或把部分样本外推成全市场。
+**建议保持关闭，不建议开启。** 可评估开启的前置条件是：有 T 日 PIT 证券主数据、上市状态历史、停牌和零量事实，能证明同一批次的来源完成事实，并在回测中比较不同覆盖率候选阈值的缺失偏差和稳定性。已合入主线的 T-A219 规定 `market.overview.coverage_threshold.enabled=false`。缺失时的 `null`/`no_source` 仍是本卡候选输出。`/market/overview` 的字段形状和可空性见 `docs/api-contract.md`，不得用任意百分比放行或把部分样本外推成全市场。
 
 ## 5. 指标三：大盘环境（regime）
 
@@ -152,7 +154,7 @@ F25 输入字段为 `market.feature_bars_daily.values` 的候选特征、000300.
 
 ### 5.3 建议
 
-**建议保持关闭，不建议开启。** 可评估开启的前置条件是：冻结版本化公式和参数，取得可审计的 000300.SH 正式收盘及宽度完整窗口，逐项通过 PIT 检查，并用 A 股历史样本做样本外复测、交易成本和结构变化敏感性分析。`regime=null`、`regime_position_range=null` 与 `no_source` gap 的组合属于 **T-A219/T-R102 候选口径（#359 未合入）**。现行主线仅在 `docs/api-contract.md:933` 规定这两个字段的形状和可空性，不能据此生成仓位区间或交易动作。
+**建议保持关闭，不建议开启。** 可评估开启的前置条件是：冻结版本化公式和参数，取得可审计的 000300.SH 正式收盘及宽度完整窗口，逐项通过 PIT 检查，并用 A 股历史样本做样本外复测、交易成本和结构变化敏感性分析。关闭时的 `regime=null`、`regime_position_range=null` 与 `no_source` gap 见已合入主线的 T-A219。这两个字段的形状和可空性见 `docs/api-contract.md`，不能据此生成仓位区间或交易动作。
 
 ## 6. A 股约束逐条对照
 
@@ -173,4 +175,4 @@ F25 输入字段为 `market.feature_bars_daily.values` 的候选特征、000300.
 
 三项均保持默认关闭。涨跌停统计有交易所规则出处，但来源字段、逐证券规则映射和批次覆盖尚未形成可审计闭环。覆盖率只有仓内分母和公式，未找到外部统一门槛。regime 有指数身份和文献采用出处，窗口、阈值、参考区间及 A 股有效性仍未验证。
 
-后续只能以“候选信号”方式复测。任何开启前都必须补齐版本化规则、PIT 可见时点、来源覆盖、A 股样本外回测和缺失偏差审计。未满足条件时输出 `null` 与 `no_source` 的组合属于 **T-A219/T-R102 候选口径（#359 未合入）**，不以默认值、前一日值或当前时间收盘状态替代缺证。
+后续只能以“候选信号”方式复测。任何开启前都必须补齐版本化规则、PIT 可见时点、来源覆盖、A 股样本外回测和缺失偏差审计。未满足条件时，本卡沿用已合入主线的 T-A219 中 `null` 与 `no_source` 的缺证处理，不以默认值、前一日值或当前时间收盘状态替代缺证。
