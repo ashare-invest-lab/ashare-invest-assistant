@@ -38,6 +38,7 @@ from app.ingest.runtime import get_ingest_core
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal, classify
 from app.marketdata.daily_snapshot import active_licence_id
+from app.marketdata.realtime_publish import publish_committed_batch
 
 log = logging.getLogger("app.marketdata.realtime_collect")
 
@@ -466,8 +467,15 @@ def collect_realtime_quotes(
         )
     if stop.is_file() or halt.is_file():
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
+    batch_id = uuid.uuid4()
     with engine.begin() as write_conn:
-        return _write_rows(write_conn, fetched_rows, uuid.uuid4())
+        written = _write_rows(write_conn, fetched_rows, batch_id)
+    if written and hook is None:
+        # The injected upstream is an offline test seam. Never stream its data.
+        publish_committed_batch(
+            engine, settings, owner=owner, batch_id=batch_id, codes=tuple(codes), clock=read_clock,
+        )
+    return written
 
 
 def realtime_quotes_task(
