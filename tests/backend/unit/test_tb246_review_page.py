@@ -278,7 +278,7 @@ def test_rv06_trade_link_validation_excludes_invisible_trades(
     invisible.epistemic_type = epistemic_type
     conn = Mock()
     conn.execute.return_value.all.return_value = [visible, invisible]
-    excluded: list[dict[str, str]] = []
+    excluded: list[str] = []
 
     assert service._validate_links(
         conn,
@@ -290,7 +290,7 @@ def test_rv06_trade_link_validation_excludes_invisible_trades(
         calculation_as_of=AT,
         excluded_trades=excluded,
     ) == (CODE, None)
-    assert excluded == [{"trade_id": str(invisible.id), "reason": reason}]
+    assert excluded == [str(invisible.id)]
 
 
 def test_rv06_create_freezes_visible_trade_ids_and_exclusion_diagnostics(
@@ -339,10 +339,7 @@ def test_rv06_create_freezes_visible_trade_ids_and_exclusion_diagnostics(
     }
     version = inserts["review_versions"]
     snapshot = inserts["data_snapshots"]["items"]
-    expected = [
-        {"trade_id": str(row.id), "reason": "not_yet_available"}
-        for row in (unproven, late)
-    ]
+    expected = [str(row.id) for row in (unproven, late)]
     assert version["trade_ids"] == [last.id, first.id]
     assert snapshot["outcome_snapshot"]["trade_ids"] == [str(last.id), str(first.id)]
     assert snapshot["excluded_trade_ids"] == expected
