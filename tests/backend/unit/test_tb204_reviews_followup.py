@@ -1034,10 +1034,11 @@ def test_g_status_for_treats_frozen_values_as_missing_before_projection() -> Non
 
 
 def test_g_status_for_keeps_non_metric_reason_when_metric_reason_is_rewritten() -> None:
+    # docs/api-contract.md §7.8.4: an unproven import is a separate no_source gap.
     non_metric_gap = {
         "key": "trades.import_commit_unproven",
-        "reason": "not_yet_published",
-        "message": "导入提交尚未证明",
+        "reason": "no_source",
+        "message": "导入批次提交时点不可证实",
     }
     status = service._status_for(
         {
@@ -1052,7 +1053,7 @@ def test_g_status_for_keeps_non_metric_reason_when_metric_reason_is_rewritten() 
         (gap["key"], gap["reason"])
         for gap in status["gaps"]
         if gap["key"].startswith("outcome_metrics.")
-    } >= {
+    } == {
         ("outcome_metrics.holding_return", "no_source"),
         ("outcome_metrics.benchmark_return", "no_source"),
         ("outcome_metrics.excess_return", "no_source"),

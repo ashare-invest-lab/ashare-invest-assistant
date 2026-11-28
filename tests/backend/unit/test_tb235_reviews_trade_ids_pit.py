@@ -39,7 +39,7 @@ def _trade(identifier: int, batch_id: uuid.UUID) -> SimpleNamespace:
     )
 
 
-def _batch(identifier: uuid.UUID, committed_at: dt.datetime) -> SimpleNamespace:
+def _batch(identifier: uuid.UUID, committed_at: dt.datetime | None) -> SimpleNamespace:
     return SimpleNamespace(
         id=identifier,
         user_id=OWNER,
@@ -132,27 +132,71 @@ def _body(trade_ids: list[uuid.UUID]) -> ReviewCreate:
 def test_tb235_create_filters_late_import_batch_and_snapshot_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    early_batch_id = uuid.UUID(int=700)
+    cutoff_batch_id = uuid.UUID(int=700)
     late_batch_id = uuid.UUID(int=701)
-    early = _trade(702, early_batch_id)
+    unproven_batch_id = uuid.UUID(int=704)
+    at_cutoff = _trade(702, cutoff_batch_id)
     late = _trade(703, late_batch_id)
+    unproven = _trade(705, unproven_batch_id)
     conn = ReviewConnection(
-        [early, late],
+        [at_cutoff, late, unproven],
         [
-            _batch(early_batch_id, dt.datetime(2026, 1, 9, 8, tzinfo=dt.UTC)),
+            _batch(cutoff_batch_id, CREATED_AT),
             _batch(late_batch_id, dt.datetime(2026, 1, 11, 8, tzinfo=dt.UTC)),
+            _batch(unproven_batch_id, None),
         ],
     )
 
     monkeypatch.setattr(
         service, "_validate_links", lambda *_args, **_kwargs: (CODE, None)
     )
-    review_id = service.create(conn, OWNER, _body([early.id, late.id]))
+    review_id = service.create(conn, OWNER, _body([at_cutoff.id, late.id, unproven.id]))
 
+    # docs/api-contract.md §7.8.4 includes equality and records an unproven batch.
     assert review_id is not None
-    assert conn.version_trade_ids == [[early.id]]
-    assert conn.snapshot_items[0]["outcome_snapshot"]["trade_ids"] == [str(early.id)]
-    assert conn.snapshot_items[0]["calculation_as_of"] == CREATED_AT.isoformat()
+    assert conn.version_trade_ids == [[at_cutoff.id]]
+    snapshot = conn.snapshot_items[0]
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(at_cutoff.id)]
+    assert snapshot["calculation_as_of"] == CREATED_AT.isoformat()
+    assert [item["id"] for item in snapshot["evidence"]] == [f"trade:{at_cutoff.id}"]
+    assert [
+        (gap["key"], gap["reason"])
+        for gap in snapshot["gaps"]
+        if gap["key"].startswith("trades.")
+    ] == [("trades.import_commit_unproven", "no_source")]
+
+
+@pytest.mark.parametrize(
+    ("seconds_after_cutoff", "visible"),
+    [(-1, False), (0, False), (1, True)],
+    ids=["before", "at", "after"],
+)
+def test_tb235_create_applies_voided_at_cutoff_to_ids_and_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+    seconds_after_cutoff: int,
+    visible: bool,
+) -> None:
+    # docs/api-contract.md §7.8.4 RV-06 applies the cutoff to available and voided times.
+    batch_id = uuid.UUID(int=706)
+    row = _trade(707, batch_id)
+    row.voided_at = CREATED_AT + dt.timedelta(seconds=seconds_after_cutoff)
+    conn = ReviewConnection([row], [_batch(batch_id, CREATED_AT)])
+    monkeypatch.setattr(
+        service, "_validate_links", lambda *_args, **_kwargs: (CODE, None)
+    )
+
+    service.create(conn, OWNER, _body([row.id]))
+
+    snapshot = conn.snapshot_items[0]
+    assert (
+        conn.version_trade_ids,
+        snapshot["outcome_snapshot"]["trade_ids"],
+        [item["id"] for item in snapshot["evidence"]],
+    ) == (
+        [[row.id] if visible else []],
+        [str(row.id)] if visible else [],
+        [f"trade:{row.id}"] if visible else [],
+    )
 
 
 def test_tb235_revise_filters_new_version_and_keeps_old_version(
@@ -169,9 +213,6 @@ def test_tb235_revise_filters_new_version_and_keeps_old_version(
             _batch(late_batch_id, dt.datetime(2026, 1, 11, 8, tzinfo=dt.UTC)),
         ],
     )
-    old_trade_ids = [early.id, late.id]
-    conn.current.trade_ids = old_trade_ids
-
     monkeypatch.setattr(
         service,
         "_owned",
@@ -193,5 +234,6 @@ def test_tb235_revise_filters_new_version_and_keeps_old_version(
 
     service.revise(conn, OWNER, uuid.UUID(int=501), body)
 
-    assert conn.current.trade_ids == old_trade_ids
+    assert conn.current.trade_ids == [early.id, late.id]
     assert conn.version_trade_ids == [[early.id]]
+    assert conn.snapshot_items[0]["outcome_snapshot"]["trade_ids"] == [str(early.id)]
