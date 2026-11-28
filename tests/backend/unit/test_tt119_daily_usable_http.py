@@ -210,6 +210,9 @@ class Connection:
                 return Result(one_value=(dt.date(2020, 1, 1), dt.date(2030, 12, 31)))
             if "is_open" in rendered and "SELECT market.trading_calendar.is_open" in rendered:
                 return Result([SimpleNamespace(is_open=True)])
+            # reviews.metrics.period_pending_state selects both endpoint columns.
+            if set(statement.selected_columns.keys()) == {"date", "is_open"}:
+                return Result([SimpleNamespace(date=params["date_1"], is_open=True)])
             return Result([SimpleNamespace(date=dt.date(2041, 5, 6))])
         if "app.watchlist_items" in rendered:
             return Result(list(self.state.watchlist))
@@ -597,20 +600,43 @@ def test_tt119_reviews_create_http_matrix_cell(world: Any) -> None:
         headers={"X-CSRF-Token": "owner-csrf"},
     )
     assert response.status_code == 201, response.text
-def test_tt119_reviews_available_at_pit_pending_mainline(world: Any) -> None:
-    _require_review_route(world, "POST", "/reviews")
-    created_at = NOW
-    visible_batch_id = uuid.UUID("00000000-0000-4000-8000-000000000121")
+
+def test_tt119_reviews_available_at_pit_pending_mainline(
+    world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.reviews import service
+
+    monkeypatch.setattr(service, "_now", lambda: NOW)
+    visible_batch_id = uuid.UUID("00000000-0000-4000-8000-000000000123")
     late_batch_id = uuid.UUID("00000000-0000-4000-8000-000000000122")
     visible_trade_id = uuid.UUID("00000000-0000-4000-8000-000000000131")
     late_trade_id = uuid.UUID("00000000-0000-4000-8000-000000000132")
+    visible_commit = NOW - dt.timedelta(minutes=1)
+    late_commit = NOW + dt.timedelta(minutes=1)
     world.state.import_batches = [
-        Row(id=visible_batch_id, user_id=OWNER, account_id=ACCOUNT, committed_at=created_at - dt.timedelta(minutes=1)),
-        Row(id=late_batch_id, user_id=OWNER, account_id=ACCOUNT, committed_at=created_at + dt.timedelta(minutes=1)),
+        Row(id=visible_batch_id, user_id=OWNER, account_id=ACCOUNT, committed_at=visible_commit),
+        Row(id=late_batch_id, user_id=OWNER, account_id=ACCOUNT, committed_at=late_commit),
     ]
+    # Both trades already executed and exist at save time. Only their batch
+    # commitments differ relative to calculation_as_of (§7.8.4).
     world.state.trades = [
-        Row(id=visible_trade_id, user_id=OWNER, account_id=ACCOUNT, security_code=CODE, import_batch_id=visible_batch_id, created_at=created_at - dt.timedelta(minutes=1)),
-        Row(id=late_trade_id, user_id=OWNER, account_id=ACCOUNT, security_code=CODE, import_batch_id=late_batch_id, created_at=created_at + dt.timedelta(minutes=1)),
+        Row(
+            id=trade_id,
+            user_id=OWNER,
+            account_id=ACCOUNT,
+            security_code=CODE,
+            import_batch_id=batch_id,
+            trade_date=dt.date(2041, 5, 5),
+            traded_at=dt.datetime(2041, 5, 5, 6, tzinfo=dt.UTC),
+            created_at=NOW - dt.timedelta(minutes=2),
+            voided_at=None,
+            epistemic_type="execution",
+            source="import",
+            side="buy",
+            quantity=Decimal("10"),
+            net_amount=Decimal("100"),
+        )
+        for trade_id, batch_id in ((visible_trade_id, visible_batch_id), (late_trade_id, late_batch_id))
     ]
     world.login()
     payload = _review_create_payload()
@@ -626,38 +652,28 @@ def test_tt119_reviews_available_at_pit_pending_mainline(world: Any) -> None:
     assert body["security_code"] == payload["security_code"]
     assert body["period_start"] == payload["period_start"]
     assert body["period_end"] == payload["period_end"]
-    assert "evidence" in body and body["evidence"] is not None
     uuid.UUID(str(review_id))
-    trade_rows = world.state.trades
-    batch_rows = world.state.import_batches
+    assert dt.datetime.fromisoformat(body["created_at"]) == NOW
+
+    monkeypatch.setattr(service, "_now", lambda: late_commit + dt.timedelta(minutes=1))
     detail = world.client.get(f"/api/v1/reviews/{review_id}")
     assert detail.status_code == 200, detail.text
-    detail_body = detail.json()
-    assert "evidence" in detail_body and detail_body["evidence"] is not None
-    saved_at_value = body.get("created_at")
-    if saved_at_value is None:
-        version_body = body.get("version")
-        saved_at_value = version_body.get("created_at") if isinstance(version_body, dict) else None
-    assert saved_at_value is not None
-    saved_at = saved_at_value if isinstance(saved_at_value, dt.datetime) else dt.datetime.fromisoformat(str(saved_at_value).replace("Z", "+00:00"))
-    late_batches = {
-        row.id
-        for row in batch_rows
-        if row.committed_at is not None
-        and (row.committed_at if isinstance(row.committed_at, dt.datetime) else dt.datetime.fromisoformat(str(row.committed_at).replace("Z", "+00:00")))
-        > saved_at
-    }
-    assert late_batches
-    late_trade_ids = {row.id for row in trade_rows if row.import_batch_id in late_batches}
-    assert late_trade_ids
-    version = detail_body["current_version"] if "current_version" in detail_body else None
-    assert isinstance(version, dict) and "trade_ids" in version
-    visible_trade_ids = {str(row.id) for row in trade_rows if row.import_batch_id not in late_batches}
-    visible_ids = {str(value) for value in version["trade_ids"]}
-    assert visible_trade_ids <= visible_ids
-    assert not {str(value) for value in late_trade_ids} & visible_ids
-    assert str(late_trade_id) not in str(body["evidence"])
-    assert str(late_trade_id) not in str(detail_body["evidence"])
+
+    # docs/api-contract.md §7.8.1 defines trade_ids as linked trades.
+    # §7.8.4 (L-042/043) applies the frozen cutoff to evidence and observations.
+    for review in (body, detail.json()):
+        version = review["current_version"]
+        assert version["version_no"] == 1
+        assert sorted(version["trade_ids"]) == sorted(payload["trade_ids"])
+        assert review["evidence"] == version["evidence"]
+        trade_evidence = [item for item in review["evidence"] if item["key"] == "trade"]
+        assert [item["value"] for item in trade_evidence] == [str(visible_trade_id)]
+        assert dt.datetime.fromisoformat(trade_evidence[0]["data_as_of"]) == visible_commit
+        assert str(late_trade_id) not in str(review["evidence"])
+        trade_events = [item for item in review["timeline"] if item["kind"] == "trade"]
+        assert [item["resource_id"] for item in trade_events] == [str(visible_trade_id)]
+        assert trade_events[0]["evidence_ids"] == [trade_evidence[0]["id"]]
+
 
 def test_tt119_reviews_other_user_isolation_pending_route(world: Any) -> None:
     _require_review_route(world, "GET", "/reviews/00000000-0000-4000-8000-000000000999")
