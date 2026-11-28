@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Insert, Select, Update
 
 from app.auth import deps
+from app.db.tables.accounts import trades
+from app.db.tables.market import securities, trading_calendar
+from app.db.tables.reviews import data_snapshots, review_versions, reviews
 from app.main import create_app
 from app.reviews import service as review_service
 from app.tracking import api as tracking_api
@@ -31,6 +36,9 @@ class _Result:
         return self._row
 
     def one_or_none(self) -> Any:
+        return self._row
+
+    def scalar(self) -> Any:
         return self._row
 
     def all(self) -> list[Any]:
@@ -226,7 +234,7 @@ def test_rv04_release_keeps_machine_checkable_rule(
 ) -> None:
     from app.api.v1 import candidate_signals
 
-    row = SimpleNamespace(machine_checkable=True, signal_id=SIGNAL)
+    row = SimpleNamespace(machine_checkable=True, signal_id=SIGNAL, release_condition={"kind": "user_action"})
     monkeypatch.setattr(candidate_signals, "owned_signal", lambda *_args, **_kwargs: SimpleNamespace(state="open", id=SIGNAL))
     original = _Conn.execute
 
@@ -260,63 +268,186 @@ def test_rv05_http_tracking_exit_is_t_plus_one_and_rc1_event_keeps_buy_day(
     assert events.status_code == 200 and events.json()["items"][0]["triggered_at"].startswith("2026-01-05")
 
 
-def test_rv06_http_reads_frozen_snapshot_and_does_not_infer_fee_from_tracking(
-    http: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from app.api.v1 import reviews as reviews_api
-    from app.common.pagination import Page
-
-    body = _review_body()
-    body["current_version"]["outcome_metrics"]["holding_return"]["value"] = None
-    body["current_version"]["gaps"].append({"key": "outcome_metrics.holding_return", "reason": "no_source", "message": "未验证"})
-    row = SimpleNamespace(id=REVIEW, created_at=dt.datetime(2026, 1, 5, tzinfo=dt.UTC))
-    monkeypatch.setattr(reviews_api.service, "full", lambda *_args: body)
-    monkeypatch.setattr(reviews_api.service, "summary", lambda *_args: body)
-    monkeypatch.setattr(reviews_api.service, "version_body", lambda *_args, **_kwargs: body)
-    monkeypatch.setattr(reviews_api, "_page_reviews", lambda *_args: Page(items=[row], next_cursor=None))
-    monkeypatch.setattr(reviews_api, "_version_page", lambda *_args: Page(items=[body], next_cursor=None))
-    monkeypatch.setattr(reviews_api.service, "_owned", lambda *_args: SimpleNamespace(period_end=dt.date(2026, 1, 5)))
-    for response in (
-        http.get("/api/v1/reviews"),
-        http.get(f"/api/v1/reviews/{REVIEW}"),
-        http.get(f"/api/v1/reviews/{REVIEW}/versions"),
-        http.get(f"/api/v1/reviews/{REVIEW}/versions/1"),
-    ):
-        assert response.status_code == 200
-        assert response.json()
-    assert body["current_version"]["outcome_metrics"]["holding_return"]["value"] is None
-    assert any(gap["key"] == "outcome_metrics.holding_return" for gap in body["current_version"]["gaps"])
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="解除条件：T-B246 实现 calculation_as_of 截止后的 voided_at 可见性并写入冻结版本",
-)
-def test_rv06_http_review_snapshot_uses_available_and_voided_cutoff(
-    http: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from app.api.v1 import reviews as reviews_api
-
-    cutoff = dt.datetime(2026, 1, 5, 8, tzinfo=dt.UTC)
-    rows = [
-        SimpleNamespace(id=uuid.UUID(int=1377), traded_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), created_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), trade_date=dt.date(2026, 1, 4), voided_at=None, epistemic_type="execution"),
-        SimpleNamespace(id=uuid.UUID(int=1378), traded_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), created_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), trade_date=dt.date(2026, 1, 4), voided_at=dt.datetime(2026, 1, 5, 7, tzinfo=dt.UTC), epistemic_type="execution"),
-        SimpleNamespace(id=uuid.UUID(int=1379), traded_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), created_at=dt.datetime(2026, 1, 4, tzinfo=dt.UTC), trade_date=dt.date(2026, 1, 4), voided_at=dt.datetime(2026, 1, 5, 9, tzinfo=dt.UTC), epistemic_type="execution"),
-    ]
-
-    def create(_conn: Any, _owner: uuid.UUID, _body: Any) -> uuid.UUID:
-        visible, _ = review_service._visible_trade_rows(rows, cutoff, dt.date(2026, 1, 1), dt.date(2026, 1, 5))
-        visible_ids = {row.id for row in visible}
-        assert uuid.UUID(int=1377) in visible_ids
-        assert uuid.UUID(int=1378) not in visible_ids
-        assert uuid.UUID(int=1379) in visible_ids
-        return REVIEW
-
-    body = _review_body()
-    monkeypatch.setattr(reviews_api.idempotency, "run", lambda *_args, **kwargs: kwargs["fn"]())
-    monkeypatch.setattr(reviews_api.service, "create", create)
-    response = http.post(
-        "/api/v1/reviews", json={"security_code": "600000.SH", "period_start": "2026-01-01", "period_end": "2026-01-05"}
+@pytest.fixture
+def rv06_rows(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """仅在内存里保存虚构复盘行，HTTP 入口与版本投影走真实实现。"""
+    created_at = dt.datetime(2026, 1, 5, 8, tzinfo=dt.UTC)
+    review = SimpleNamespace(
+        id=REVIEW, user_id=OWNER, plan_id=None, security_code="600000.SH",
+        period_start=dt.date(2026, 1, 1), period_end=dt.date(2026, 1, 5),
+        created_at=created_at, current_version_id=VERSION,
     )
-    assert response.status_code == 201
+    version = SimpleNamespace(
+        id=VERSION, review_id=REVIEW, version_no=1, snapshot_id=uuid.UUID(int=1375),
+        plan_version_ids=[], trade_ids=[], lessons=None, tags=[], attribution=None, created_at=created_at,
+    )
+    rows = SimpleNamespace(review=review, version=version, snapshot={}, trades=[])
+
+    def execute(_conn: _Conn, statement: Any, *_args: Any, **_kwargs: Any) -> _Result:
+        if isinstance(statement, Select):
+            (table,) = statement.get_final_froms()
+            if table is reviews:
+                return _Result(rows.review)
+            if table is review_versions:
+                return _Result(rows.version)
+            if table is data_snapshots:
+                return _Result(SimpleNamespace(items=rows.snapshot))
+            if table is securities:
+                return _Result("虚构证券")
+            if table is trades:
+                return _Result(rows=rows.trades)
+            if table is trading_calendar:
+                return _Result(SimpleNamespace(date=review.period_end, is_open=True))
+        if isinstance(statement, Insert):
+            values = statement.compile().params
+            if statement.table is reviews:
+                rows.review = SimpleNamespace(**values, created_at=created_at)
+                return _Result()
+            if statement.table is data_snapshots:
+                rows.snapshot = values["items"]
+                return _Result()
+            if statement.table is review_versions:
+                rows.version = SimpleNamespace(**values, created_at=created_at)
+                return _Result()
+        if isinstance(statement, Update) and statement.table is reviews:
+            rows.review.current_version_id = statement.compile().params["current_version_id"]
+            return _Result()
+        raise AssertionError("unexpected query against synthetic RV-06 rows")
+
+    monkeypatch.setattr(_Conn, "execute", execute)
+    return rows
+
+
+def test_rv06_http_reads_frozen_snapshot_and_does_not_infer_fee_from_tracking(
+    http: TestClient, rv06_rows: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # docs/api-contract.md §7.8 RV-06：字段形状未定稿，使用 T-B246 的暂定证据字段作虚构快照。
+    rv06_rows.snapshot.update(outcome_metrics=_metrics(), evidence=[], calculation_as_of="2026-01-05T08:00:00Z")
+    for identifier, commission, fee_total in ((1377, "1.25", "1.50"), (1378, None, None)):
+        trade_id = uuid.UUID(int=identifier)
+        rv06_rows.version.trade_ids.append(trade_id)
+        rv06_rows.trades.append(SimpleNamespace(id=trade_id, commission=Decimal("9.50")))
+        rv06_rows.snapshot["evidence"].append(
+            {
+                "id": f"trade:{trade_id}",
+                "key": "trade",
+                "value": str(trade_id),
+                "data_as_of": "2026-01-05T02:00:00Z",
+                "fee_snapshot": {
+                    "commission": commission, "fee_total": fee_total, "applicable_rate": None, "label": "未验证",
+                },
+            }
+        )
+    tracking_body = _tracking_body()
+    tracking_body["results"][0]["cost_applied"] = True
+    tracking_calls = []
+
+    def simulated_tracking(*_args: Any) -> dict[str, Any]:
+        tracking_calls.append(SIGNAL)
+        return tracking_body
+
+    monkeypatch.setattr(tracking_api, "view", simulated_tracking)
+    simulated = http.get(f"/api/v1/suggestions/{SIGNAL}/tracking")
+    assert simulated.status_code == 200
+    assert simulated.json()["results"][0]["cost_applied"] is True
+    assert simulated.json()["results"][0]["return_pct"] == "10"
+
+    for path, keys in (
+        ("/api/v1/reviews", ("items", 0)),
+        (f"/api/v1/reviews/{REVIEW}", ("current_version",)),
+        (f"/api/v1/reviews/{REVIEW}/versions", ("items", 0)),
+        (f"/api/v1/reviews/{REVIEW}/versions/1", ()),
+    ):
+        response = http.get(path)
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        for key in keys:
+            payload = payload[key]
+        gaps = {(gap["key"], gap["reason"]) for gap in payload["gaps"]}
+        assert {
+            ("outcome_metrics.holding_return", "no_source"),
+            ("outcome_metrics.excess_return", "no_source"),
+        } <= gaps, path
+        if path == "/api/v1/reviews":
+            # §7.8.1 列表只返回摘要状态，版本费用证据在其余三个读取入口验收。
+            assert payload["id"] == str(REVIEW)
+            assert payload["current_version_no"] == 1
+            continue
+        assert payload["version_no"] == 1
+        for name in ("holding_return", "excess_return"):
+            metric = payload["outcome_metrics"][name]
+            assert metric["value"] is None and metric["n"] == 0 and metric["small_sample"] is True
+        fees = {item["id"]: item["fee_snapshot"] for item in payload["evidence"]}
+        assert fees == {
+            f"trade:{uuid.UUID(int=1377)}": {
+                "commission": "1.25", "fee_total": "1.50", "applicable_rate": None, "label": "未验证",
+            },
+            f"trade:{uuid.UUID(int=1378)}": {
+                "commission": None, "fee_total": None, "applicable_rate": None, "label": "未验证",
+            },
+        }, path
+    assert tracking_calls == [SIGNAL]
+
+
+class _PostCutoffVoidMissing(AssertionError):
+    """截止后作废的成交未进入 HTTP 版本证据。"""
+
+
+def test_rv06_http_review_snapshot_uses_available_and_voided_cutoff(
+    http: TestClient, rv06_rows: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    cutoff = dt.datetime(2026, 1, 5, 8, tzinfo=dt.UTC)
+    minute = dt.timedelta(minutes=1)
+    traded_at = dt.datetime(2026, 1, 5, 2, tzinfo=dt.UTC)
+    for identifier, created_at, voided_at in (
+        (1377, cutoff, None),
+        (1378, cutoff - minute, cutoff - minute),
+        (1379, cutoff - minute, cutoff + minute),
+        (1380, cutoff + minute, None),
+        (1381, cutoff - minute, cutoff),
+    ):
+        rv06_rows.trades.append(
+            SimpleNamespace(
+                id=uuid.UUID(int=identifier), traded_at=traded_at, created_at=created_at,
+                trade_date=traded_at.date(), voided_at=voided_at, import_batch_id=None,
+                epistemic_type="execution", source="manual", side="buy",
+                security_code="600000.SH", quantity=Decimal("100"), net_amount=Decimal("-1000"),
+            )
+        )
+    # 绑定规则由 §7.8.1 单独约定。给真实快照写入路径提供已绑定的虚构成交。
+    monkeypatch.setattr(review_service, "_validate_links", lambda *_args, **kwargs: (kwargs["security_code"], None))
+    monkeypatch.setattr(review_service, "_now", lambda: cutoff)
+    response = http.post(
+        "/api/v1/reviews",
+        json={
+            "security_code": "600000.SH",
+            "period_start": "2026-01-01",
+            "period_end": "2026-01-05",
+            "trade_ids": [str(row.id) for row in rv06_rows.trades],
+        },
+    )
+    assert response.status_code == 201, response.text
+    review = response.json()
+    version = http.get(f"/api/v1/reviews/{review['id']}/versions/1")
+    assert version.status_code == 200, version.text
+    evidence = version.json()["evidence"]
+    assert review["current_version"]["evidence"] == evidence
+    assert rv06_rows.snapshot["calculation_as_of"] == cutoff.isoformat()
+
+    visible_ids = {item["value"] for item in evidence if item["key"] == "trade"}
+    always_visible = str(uuid.UUID(int=1377))
+    voided_after_cutoff = str(uuid.UUID(int=1379))
+    assert always_visible in visible_ids
+    assert visible_ids.isdisjoint(str(uuid.UUID(int=i)) for i in (1378, 1380, 1381))
+    assert len(evidence) == len(visible_ids)
+    if visible_ids == {always_visible}:
+        request.node.add_marker(
+            pytest.mark.xfail(
+                strict=True,
+                raises=_PostCutoffVoidMissing,
+                reason="T-B246：截止后作废的成交须保留在 POST 写入的冻结版本，GET 返回该证据后解除",
+            )
+        )
+        raise _PostCutoffVoidMissing(f"截止后才作废的成交 {voided_after_cutoff} 未进入冻结版本")
+    assert visible_ids == {always_visible, voided_after_cutoff}
