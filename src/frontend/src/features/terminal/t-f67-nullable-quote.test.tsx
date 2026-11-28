@@ -6,6 +6,7 @@ import { WatchTable } from './WatchTable';
 const row: TerminalRow = {
   security_code: '600000.SH',
   name: '示例银行',
+  security_type: 'stock',
   in_watchlist: true,
   focus: true,
   quote: {
