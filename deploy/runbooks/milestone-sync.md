@@ -2,7 +2,7 @@
 
 **本脚本默认真跑：会建容器、执行 `uv sync`，不是 dry-run。**
 
-本单只提供预案和隔离演练，不在用户电脑执行同步，不连接用户电脑，不调用麦蕊。当前核对的引用是工作树中的 Git 对象，旧环境为 `2dbfdee`（迁移头 0036），主线为 `origin/main=ee76304b`（迁移头 0039）。
+本单只提供预案和隔离演练，不在用户电脑执行同步，不连接用户电脑，不调用麦蕊。当前核对的引用是工作树中的 Git 对象，旧环境为 `2dbfdee`（迁移头 0036），主线为 `origin/main=02ed75c9`（迁移头 0041）。
 
 ## 1. 迁移清单
 
@@ -12,7 +12,7 @@
 git log --format=%h 2dbfdee..origin/main -- src/backend/migrations/versions/
 ```
 
-该命令得到 `9585dd62`、`ce6d4b6a`、`61f03829`、`47959ceb`、`7d8e18a5`、`fc07f108`、`a0517ffe`。其中 0037、0038、0039 的最终文件和链路由下表按文件内 `revision`、`down_revision` 核对，0036 是旧环境已有头。
+该命令得到 `ddf79c54`、`77a84e3b`、`9585dd62`、`ce6d4b6a`、`61f03829`、`47959ceb`、`7d8e18a5`、`fc07f108`、`a0517ffe`。0037–0041 的最终文件和链路由下表按文件内 `revision`、`down_revision` 核对，0036 是旧环境已有头。
 
 | 迁移文件 | revision / down_revision | 作用 | downgrade | TimescaleDB / 大表锁 |
 | --- | --- | --- | --- | --- |
@@ -20,6 +20,8 @@ git log --format=%h 2dbfdee..origin/main -- src/backend/migrations/versions/
 | `0037_tb172b1_horizon_input_evidence.py` | 0037 / 0036 | 建 `app.horizon_input_versions`，加入版本、可见时间、依赖数组、哈希校验、索引及不可变触发器。 | 有。先对表取 `ACCESS EXCLUSIVE` 锁，非空即拒绝。 | 不涉及 TimescaleDB。明确有表级排他锁，耗时未验证。 |
 | `0038_tb172b1b_horizon_completion_evidence.py` | 0038 / 0037 | 建 `app.horizon_completion_evidence`，加入完成证据、版本外键、哈希约束、验证触发器和不可变触发器。 | 有。先对表取 `ACCESS EXCLUSIVE` 锁，非空即拒绝。 | 不涉及 TimescaleDB。明确有表级排他锁，耗时未验证。 |
 | `0039_intraday_ownership_i2.py` | 0039 / 0038 | 为 `quotes_snapshot`、`realtime_quotes`、`minute_bars`、`minute5_bars` 增加来源归属、行 UUID、revision、指纹和分钟终态字段，回填行身份并重建主键、检查约束和唯一索引。 | 有。压缩 chunk 存在或出现新归属数据、非零 revision、分钟终态时拒绝降级。 | 涉及 TimescaleDB 检查和三个 hypertable，修改主键、列和索引会产生锁，具体锁等待未验证。 |
+| `0040_tb210_market_overview.py` | 0040 / 0039 | 为 `market.quotes_snapshot` 增加六个可空列 `volume`、`amount`、`is_suspended`、`limit_up`、`limit_down`、`batch_id`。 | 有。任一行的任一新增列非空即拒绝，否则逆序删除这六列。 | 不涉及 TimescaleDB。增删列的锁等待及降级前计数耗时未验证。 |
+| `0041_tb244_same_template_cooldown.py` | 0041 / 0040 | 重建 `app.non_executable_reasons.code` 和 `app.strategy_instances.pause_reason_code` 的 CHECK 约束，允许 `SAME_TEMPLATE_COOLDOWN`。 | 有。任一列存在该原因码即拒绝，否则恢复两列的旧 CHECK 约束。 | 不涉及 TimescaleDB。重建约束的锁等待与耗时未验证。 |
 
 0039 的升级前会检查压缩 chunk，但不会替运维解压，也不会改变压缩或保留策略。CI migrations job 只执行 Alembic 的 up/down/up，不先执行 `deploy/scripts/db-apply-timescale.sh`。
 
@@ -31,29 +33,31 @@ git log --format=%h 2dbfdee..origin/main -- src/backend/migrations/versions/
 git diff 2dbfdee origin/main -- deploy/compose/
 ```
 
-差异只新增 `intraday-health` 服务。它使用固定 digest 的 `redis:7.4.12-alpine3.21`，加入 `monitor` profile，默认不启动，依赖 Redis 健康状态，使用只读根文件系统和 `/tmp` tmpfs。新增一个只读 bind mount `deploy/scripts/intraday-health.sh`，没有新增命名卷，也没有删除或重命名现有卷。新增环境变量见下一节。
+差异只新增 `intraday-health` 服务。它使用固定 digest 的 `redis:7.4.12-alpine3.21`，加入 `monitor` profile，默认不启动，依赖 Redis 健康状态，使用只读根文件系统和 `/tmp` tmpfs。新增两个只读 bind mount，分别挂载 `deploy/scripts/intraday-health.sh` 和 `config/realtime.yaml`，没有新增命名卷，也没有删除或重命名现有卷。新增环境变量见下一节。
 
 ## 3. 环境变量
 
-对比 `deploy/env/.env.example` 与 `deploy/compose/docker-compose.yml`、`docker-compose.dev.yml` 的 `${VAR:-默认}` 后，主线新增且示例文件没有的变量如下。
+对比主线 `deploy/env/.env.example` 与 `deploy/compose/docker-compose.yml`、`docker-compose.dev.yml` 的 `${VAR:-默认}` 后，下表列出示例中未列出的相关变量。前两项在旧环境已有，其余为主线新增的盘中健康检查变量。
 
 | 变量 | Compose 默认值 | 用途 |
 | --- | --- | --- |
 | `AIA_FRONTEND_IMAGE` | `aia-frontend:local` | nginx 前端镜像。 |
 | `MASTER_SNAPSHOT_PATH` | `/var/lib/aia-dev/master` | worker 主数据快照目录。 |
 | `INTRADAY_ENABLED` | `false` | 盘中健康检查开关，默认关闭。 |
-| `INTRADAY_HEARTBEAT_KEY` | `${INGEST_HEARTBEAT_KEY:-ingest:heartbeat}` | Redis 心跳键，未覆盖时使用嵌套默认值。 |
+| `INTRADAY_HEARTBEAT_KEY` | `${INGEST_HEARTBEAT_KEY:-ingest:heartbeat}` | Redis 心跳键，未覆盖时取 `INGEST_HEARTBEAT_KEY`，后者也未设置时取 `ingest:heartbeat`。 |
 | `INTRADAY_QUEUE_KEY` | 空值 | 盘中队列键，默认不启用。 |
+| `INTRADAY_QUOTES_TS_KEY` | 空值 | 用于读取行情时间戳的 Redis 键。 |
+| `INTRADAY_TRADING_DAY_KEY` | 空值 | 用于读取交易日标记的 Redis 键，空值沿用周一至周五口径。 |
+| `REALTIME_QUOTES_SOURCE` | `off` | 实时行情来源开关。 |
 | `INTRADAY_STALE_AFTER_S` | `120` | 心跳过期秒数。 |
 | `INTRADAY_QUEUE_ZERO_ALERT_S` | `900` | 队列无进展告警秒数。 |
+| `INTRADAY_QUOTES_FUTURE_TOLERANCE_S` | `5` | 允许行情时间戳超前检查时点的秒数，默认值未验证。 |
 | `INTRADAY_HEALTH_LOG` | `/tmp/intraday-health.log` | 检查日志路径。 |
 | `INTRADAY_HEALTH_STATE` | `/tmp/intraday-health.state` | 检查状态路径。 |
 
 会触发真实外部调用的开关必须保持安全默认值。现有 Compose 默认 `MAIRUI_MODE=replay`，开发叠加层也强制 replay。后端 `DAILY_BARS_SOURCE` 默认 `off`，本次重建前应显式核对为 `off`。`INTRADAY_ENABLED` 保持 `false`。SMTP 主机、用户、口令和发件人默认空值。若发现 `MAIRUI_MODE=live`、`DAILY_BARS_SOURCE=mairui` 或盘中开关被打开，停止本次同步并由用户本人另行批准。
 
-### 待合入
-
-`REALTIME_QUOTES_SOURCE` 默认 `off` 由 PR #378/#389 引入，当前 `origin/main=ee76304b` 尚未包含。不得在本次同步中把它写成已实现或已验收，也不得凭此开关放行实时外呼。
+主线已包含 `REALTIME_QUOTES_SOURCE`，默认 `off`。本次同步保持 `off`。启用实时外呼须另行审批，真实调用麦蕊须由用户本人批准。
 
 ## 4. 执行步骤
 
@@ -70,20 +74,20 @@ git diff 2dbfdee origin/main -- deploy/compose/
    ```
    `/srv/aia-backups` 是示例路径，实际备份目录未验证。`db-backup.sh` 生成 `pg_dump -Fc`、同名 meta 文件并校验 TimescaleDB 版本。不要加 `--rotate`，不要删除旧备份。
 5. 升级前校验备份可恢复，通过后才执行升级。先用 `pg_restore --list` 校验 dump，再恢复到本步骤创建的临时库，核对 0036 和虚构数据夹具后删除临时库。校验失败立即停止，不得执行升级。
-6. 在 `main-live` 工作树中执行 `git checkout --detach ee76304b`，或 checkout 已核验的等价目标提交。禁止执行 worktree prune。记录 checkout 后的提交。
+6. 在 `main-live` 工作树中执行 `git checkout --detach 02ed75c9`，或 checkout 已核验的等价目标提交。禁止执行 worktree prune。记录 checkout 后的提交。
 7. 按现有 `deploy/scripts/up.sh` 和 `deploy/scripts/compose.sh` 的方式重建。默认开发模式只用于回放验收，示例为：
    ```bash
    AIA_PROFILE=dev deploy/scripts/up.sh --build
    ```
    该流程按依赖顺序启动 postgres/redis，运行 migrate 服务的 `alembic upgrade head`，再运行 `timescale-apply` 和常驻服务。不要执行 `docker compose down -v`，不要改卷名，不要改 HALT。
-8. 完成下一节验收。确认数据库为 0039、ingest 为 replay，四项冒烟和两个健康端点均达到预期。任一项失败都保留日志和旧备份，停止后续操作。
+8. 完成冒烟清单中的验收。确认数据库为 0041、ingest 为 replay，四项冒烟和两个健康端点均达到预期。任一项失败都保留日志和旧备份，停止后续操作。
 9. 全部验收通过后，确认无并发任务，再删除本次写入的 `stack-busy-T-O131.txt`。只删除本脚本或本步骤创建的标记。
 
 ## 5. 回滚
 
 ### A：代码回滚并降级
 
-仅当演练已证明每个待降级迁移可用、业务表没有触发非空保护、且 0039 没有新归属数据时选择。先停写并记录原因。**必须在仍是目标提交（含 0037–0039 迁移文件）的代码上先降级**，旧提交 `2dbfdee` 不认识 0037–0039，不能用它降级：
+仅当演练已证明 0037–0041 均可降级且所有降级保护均未触发时选择。先停写并记录原因。确认 0037、0038 的证据表为空，0039 未触发上表所列的压缩 chunk、归属数据、revision 或分钟终态保护，0040 的六个新增列在所有行中均为 NULL，0041 的两处原因码列均无 `SAME_TEMPLATE_COOLDOWN`。**必须在仍是目标提交（含 0037–0041 迁移文件）的代码上先降级**，旧提交 `2dbfdee` 不认识 0037–0041，不能用它降级：
 
 ```bash
 deploy/scripts/compose.sh run --rm migrate alembic downgrade 0036
@@ -95,7 +99,7 @@ deploy/scripts/compose.sh run --rm migrate alembic downgrade 0036
 
 ### B：备份恢复
 
-库内有 0037/0038/0039 数据、0039 降级保护触发、升级中断或无法证明代码回滚安全时选择 B。使用已生成的 dump 和同版本 TimescaleDB 容器，按脚本实际参数恢复到新库名：
+0037–0041 中任一迁移的降级保护触发、升级中断或无法证明代码回滚安全时选择 B。使用已生成的 dump 和同版本 TimescaleDB 容器，按脚本实际参数恢复到新库名：
 
 ```bash
 deploy/scripts/db-restore.sh /srv/aia-backups/aia-<UTC时间>.dump \
@@ -119,8 +123,9 @@ deploy/scripts/db-restore.sh /srv/aia-backups/aia-<UTC时间>.dump \
 
 - `GET /healthz` 返回 nginx 自答健康结果。
 - `GET /api/v1/health/live` 返回后端存活结果。
-- 数据库 `SELECT version_num FROM public.alembic_version` 等于 `0039`。
+- 数据库 `SELECT version_num FROM public.alembic_version` 等于 `0041`。
 - ingest 环境中的 `MAIRUI_MODE=replay`，并核对 `DAILY_BARS_SOURCE=off`、`INTRADAY_ENABLED=false`。
+- 同步配置中的 `REALTIME_QUOTES_SOURCE=off`。
 - 不因当前时间已收盘而把旧盘中行当收盘价。日快照继续遵守已有 `FINAL_AFTER=17:10` 门槛，迁移验收不替代数据口径验收。
 
 ## 7. 演练记录
@@ -138,3 +143,5 @@ deploy/scripts/db-restore.sh /srv/aia-backups/aia-<UTC时间>.dump \
 | 回滚 B：新库 pg_restore | 2 | 通过 | 空库+虚构数据 |
 
 2026-11-21 21:07 MST（box）：from=2dbfdee(0036) → to=origin/main ee76304b(0039)，全程约 12 秒（含容器启动），日志 `runtime/T-O131/drill-20261122T040717Z.log`。耗时基于空库+少量虚构数据，用户真实库（含 hypertable 数据）的 0039 回填与锁等待耗时未验证。
+
+该演练针对旧目标 0039，对 0041 目标的演练未执行，未验证。
