@@ -1,13 +1,15 @@
 """T-B246 offline acceptance cases for the review-page backend.
 
-依 #438@0ee067b4 §7.8.1 / RV-06 和 G-FIX-1128b2，trade_ids 冻结版本保存时点
-（calculation_as_of）可见且尚未作废的本人成交 ID。
+依 #438@c528af6c / #510，RV-04 已知触发优先于缺口，RC6 仅提示且保留缺口。
+RV-06 按版本保存时点（calculation_as_of）冻结成交可见性，§7.8.4 约定公开剔除 ID
+与内部剔除原因。
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import uuid
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +18,10 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-from app.api.v1.reviews import ReviewCreate
+from app.api.v1 import reviews as api
+from app.api.v1.reviews import ReviewCreate, ReviewVersionCreate
+from app.common.errors import AppError, ErrorCode
+from app.common.pagination import PageParams
 from app.config_files import RiskControlsConfig
 from app.feedback.plans import Facts, Plan, Trade
 from app.reviews import service
@@ -40,7 +45,9 @@ def risk_config() -> RiskControlsConfig:
     )
 
 
-def _rc6_control(facts: Facts, config: RiskControlsConfig) -> dict[str, Any]:
+def _rc6_control(
+    facts: Facts, config: RiskControlsConfig, *, source_gaps: tuple[str, ...] = ()
+) -> dict[str, Any]:
     source = Inputs(
         ACCOUNT,
         RiskContext(
@@ -59,6 +66,7 @@ def _rc6_control(facts: Facts, config: RiskControlsConfig) -> dict[str, Any]:
         owner_id=OWNER,
         security_code=CODE,
         rc6=facts,
+        rc6_source_gaps=source_gaps,
     )
     _, controls = assessed(
         config,
@@ -107,15 +115,23 @@ def over_plan_facts() -> Facts:
 def test_rv04_rc6_flag_with_disconnected_checks_is_triggered(
     over_plan_facts: Facts,
 ) -> None:
-    control = _rc6_control(over_plan_facts, risk_config())
+    control = _rc6_control(
+        over_plan_facts,
+        risk_config(),
+        source_gaps=("plan_history_coverage_unproven",),
+    )
     assert control["enabled"] is True
     assert control["flags"]
     assert {gap["key"] for gap in control["gaps"]} == {
         "plan_check_not_connected:held_after_invalidation",
         "plan_check_not_connected:buy_without_stop",
         "plan_check_not_connected:buy_during_wait",
+        "plan_history_coverage_unproven",
     }
     assert control["state"] == "triggered"
+    assert [(flag["level"], flag["gated_actions"]) for flag in control["flags"]] == [
+        ("warning", []),
+    ]
 
 
 def test_rv04_disabled_rc6_has_no_gaps(over_plan_facts: Facts) -> None:
@@ -263,22 +279,23 @@ def test_rv06_trade_link_validation_uses_void_cutoff(
 
 
 @pytest.mark.parametrize(
-    ("epistemic_type", "reason"),
+    ("epistemic_type", "available_at", "reason"),
     [
-        (EpistemicType.EXECUTION, "not_yet_available"),
-        (EpistemicType.HYPOTHESIS, "not_execution"),
+        (EpistemicType.EXECUTION, AT + dt.timedelta(seconds=1), "not_yet_available"),
+        (EpistemicType.HYPOTHESIS, AT + dt.timedelta(seconds=1), "not_execution"),
+        (EpistemicType.EXECUTION, AT, "voided_by_cutoff"),
     ],
 )
 def test_rv06_trade_link_validation_excludes_invisible_trades(
-    epistemic_type: EpistemicType, reason: str
+    epistemic_type: EpistemicType, available_at: dt.datetime, reason: str
 ) -> None:
-    visible = _trade(14, None)
-    invisible = _trade(15, None)
-    invisible.created_at = AT + dt.timedelta(seconds=1)
+    visible = _trade(14, AT + dt.timedelta(seconds=1))
+    invisible = _trade(15, AT)
+    invisible.created_at = available_at
     invisible.epistemic_type = epistemic_type
     conn = Mock()
     conn.execute.return_value.all.return_value = [visible, invisible]
-    excluded: list[str] = []
+    excluded: list[service._ExcludedTrade] = []
 
     assert service._validate_links(
         conn,
@@ -290,16 +307,58 @@ def test_rv06_trade_link_validation_excludes_invisible_trades(
         calculation_as_of=AT,
         excluded_trades=excluded,
     ) == (CODE, None)
-    assert excluded == [str(invisible.id)]
+    assert excluded == [{"trade_id": str(invisible.id), "reason": reason}]
 
 
-def test_rv06_create_freezes_visible_trade_ids_and_exclusion_diagnostics(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "issue", ["not_owned", "inconsistent_with_security", "inconsistent_with_plan"]
+)
+def test_rv06_invisible_trade_must_pass_link_validation(issue: str) -> None:
+    invisible = _trade(15, AT)
+    plan_version = SimpleNamespace(id=uuid.UUID(int=22), security_code=CODE)
+    invisible.plan_version_id = plan_version.id
+    if issue == "inconsistent_with_security":
+        invisible.security_code = "000001.SZ"
+    if issue == "inconsistent_with_plan":
+        invisible.plan_version_id = None
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(all=lambda: [plan_version]),
+        Mock(all=lambda: [] if issue == "not_owned" else [invisible]),
+    ]
+    excluded: list[service._ExcludedTrade] = []
+
+    with pytest.raises(AppError) as error:
+        service._validate_links(
+            conn,
+            OWNER,
+            plan_id=None,
+            security_code=CODE,
+            plan_version_ids=[plan_version.id],
+            trade_ids=[invisible.id],
+            calculation_as_of=AT,
+            excluded_trades=excluded,
+        )
+    assert error.value.code == ErrorCode.VALIDATION_ERROR
+    assert error.value.details == {"fields": [{"field": "trade_ids", "issue": issue}]}
+    assert excluded == []
+
+
+@pytest.mark.parametrize(
+    "void_after_save", [False, True], ids=["all-visible", "new-void"]
+)
+def test_rv06_save_freezes_visible_trade_ids_and_exclusion_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, void_after_save: bool
 ) -> None:
-    monkeypatch.setattr(service, "_now", lambda: AT)
-    first, late, unproven, last = (_trade(number, None) for number in range(16, 20))
+    now = AT
+    monkeypatch.setattr(service, "_now", lambda: now)
+    first, late, unproven, last, simulated = (
+        _trade(number, None) for number in range(16, 21)
+    )
+    voided = _trade(21, AT)
+    simulated.epistemic_type = EpistemicType.HYPOTHESIS
     late.created_at = AT + dt.timedelta(seconds=1)
-    unproven.import_batch_id = uuid.UUID(int=20)
+    unproven.import_batch_id = uuid.UUID(int=22)
     batch = SimpleNamespace(
         id=unproven.import_batch_id,
         user_id=OWNER,
@@ -310,53 +369,135 @@ def test_rv06_create_freezes_visible_trade_ids_and_exclusion_diagnostics(
         security_code=CODE,
         period_start=dt.date(2026, 1, 1),
         period_end=AT.date(),
-        trade_ids=[last.id, unproven.id, late.id, unproven.id, first.id],
+        trade_ids=[
+            last.id,
+            unproven.id,
+            voided.id,
+            late.id,
+            unproven.id,
+            simulated.id,
+            first.id,
+        ],
     )
-    trades = Mock()
-    trades.all.return_value = [first, late, unproven, last]
-    batches = Mock()
-    batches.all.return_value = [batch]
-    result = Mock()
-    result.first.return_value = None
-    result.one.return_value = SimpleNamespace(id=uuid.UUID(int=21))
-
-    def execute(statement: object) -> Mock:
-        text = str(statement)
-        if "app.trades" in text:
-            return trades
-        if "app.import_batches" in text:
-            return batches
-        return result
-
-    conn = Mock()
-    conn.execute.side_effect = execute
-    service.create(conn, OWNER, body)
-
-    inserts = {
-        statement.table.name: statement.compile().params
-        for (statement,), _ in conn.execute.call_args_list
-        if statement.is_insert
+    # 只在内存中保存虚构夹具，并让 SQL 作废谓词实际影响查询结果。
+    saved: dict[str, list[SimpleNamespace]] = {
+        "reviews": [],
+        "review_versions": [],
+        "data_snapshots": [],
+        "trades": [first, late, unproven, last, simulated, voided],
+        "import_batches": [batch],
+        "trading_calendar": [],
+        "daily_bars": [],
+        "securities": [],
     }
-    version = inserts["review_versions"]
-    snapshot = inserts["data_snapshots"]["items"]
-    expected = [str(row.id) for row in (unproven, late)]
-    assert version["trade_ids"] == [last.id, first.id]
+
+    def execute(statement: Any) -> Mock:
+        params = statement.compile().params
+        if statement.is_insert:
+            saved[statement.table.name].append(
+                SimpleNamespace(**params, created_at=now)
+            )
+            return Mock()
+        if statement.is_update:
+            assert statement.table.name == "reviews"
+            review = saved["reviews"][0]
+            assert review.id == params.pop("id_1")
+            vars(review).update(params)
+            return Mock()
+        table = statement.get_final_froms()[0].name
+        rows = saved[table]
+        if table == "review_versions":
+            rows = [
+                row
+                for row in reversed(rows)
+                if row.version_no == params.get("version_no_1", row.version_no)
+            ]
+        if "id_1" in params:
+            ids = params["id_1"]
+            if not isinstance(ids, list):
+                ids = [ids]
+            rows = [row for row in rows if row.id in ids]
+        if (cutoff := params.get("voided_at_1")) is not None:
+            rows = [
+                row for row in rows if row.voided_at is None or row.voided_at > cutoff
+            ]
+        first_row = rows[0] if rows else None
+        return Mock(
+            all=lambda: rows,
+            first=lambda: first_row,
+            one=lambda: rows[0],
+            scalar=lambda: None,
+        )
+
+    conn = Mock(execute=Mock(side_effect=execute))
+    review_id = service.create(conn, OWNER, body)
+    version = saved["review_versions"][0]
+    snapshot = saved["data_snapshots"][0].items
+    expected = [
+        {"trade_id": str(unproven.id), "reason": "not_yet_available"},
+        {"trade_id": str(voided.id), "reason": "voided_by_cutoff"},
+        {"trade_id": str(late.id), "reason": "not_yet_available"},
+        {"trade_id": str(simulated.id), "reason": "not_execution"},
+    ]
+    assert version.trade_ids == [last.id, first.id]
     assert snapshot["outcome_snapshot"]["trade_ids"] == [str(last.id), str(first.id)]
-    assert snapshot["excluded_trade_ids"] == expected
+    assert snapshot["excluded_trades"] == expected
+    assert "excluded_trade_ids" not in snapshot
     assert any(
         gap["key"] == "trades.import_commit_unproven" for gap in snapshot["gaps"]
     )
 
-    late.created_at = AT
-    batch.committed_at = AT
-    conn.reset_mock()
-    result.first.return_value = SimpleNamespace(items=snapshot)
-    replayed = service.version_body(
-        conn, OWNER, SimpleNamespace(**version, created_at=AT)
+    now = AT + dt.timedelta(days=1)
+    batch.committed_at = now
+    first.voided_at = now if void_after_save else None
+    revision = ReviewVersionCreate(
+        security_code=CODE,
+        period_start=body.period_start,
+        period_end=body.period_end,
+        trade_ids=[late.id, first.id, unproven.id],
+        base_version_no=1,
     )
+    assert service.revise(conn, OWNER, review_id, revision) == review_id
+    revised_exclusions = (
+        [{"trade_id": str(first.id), "reason": "voided_by_cutoff"}]
+        if void_after_save
+        else []
+    )
+    assert saved["data_snapshots"][1].items["excluded_trades"] == revised_exclusions
+
+    read_clock = Mock(side_effect=AssertionError("读取版本时不能重算可见性"))
+    monkeypatch.setattr(service, "_now", read_clock)
+    conn.reset_mock()
+    replayed = service.version_body(conn, OWNER, version)
     assert replayed["trade_ids"] == [str(last.id), str(first.id)]
-    assert replayed["excluded_trade_ids"] == expected
+    assert replayed["excluded_trade_ids"] == [item["trade_id"] for item in expected]
+    assert "excluded_trades" not in replayed
     assert conn.execute.call_count == 1
+
+    auth = SimpleNamespace(user_id=OWNER)
+    engine = SimpleNamespace(connect=lambda: nullcontext(conn))
+    paging = PageParams(limit=10, cursor=None)
+    config = Mock()
+    detail = api.detail(review_id, auth, engine)
+    history = api.versions(review_id, auth, engine, config, paging)["items"]
+    assert len(history) == 2
+    assert detail["current_version"] == history[0]
+    assert history[0]["trade_ids"] == [
+        str(trade_id)
+        for trade_id in revision.trade_ids
+        if not (void_after_save and trade_id == first.id)
+    ]
+    assert history[0]["excluded_trade_ids"] == [
+        item["trade_id"] for item in revised_exclusions
+    ]
+    assert "excluded_trades" not in history[0]
+    assert history[1] == api.version_detail(review_id, 1, auth, engine) == replayed
+    summaries = api.listing(auth, engine, config, paging)["items"]
+    assert len(summaries) == 1
+    assert summaries[0]["current_version_no"] == 2
+    assert "excluded_trade_ids" not in summaries[0]
+    assert "excluded_trades" not in summaries[0]
+    read_clock.assert_not_called()
 
 
 def test_rv06_void_cutoff_and_fee_snapshot_are_frozen() -> None:

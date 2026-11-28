@@ -10,7 +10,7 @@ import json
 import uuid
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, TypedDict
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Row, insert, select, update
@@ -32,6 +32,12 @@ from app.reviews.metrics import (
 )
 
 OUTCOME_METRICS_ENABLED = False  # #349 §7.8.4 口径定稿前关闭
+
+
+class _ExcludedTrade(TypedDict):
+    trade_id: str
+    reason: str
+
 
 # fmt: off
 
@@ -74,7 +80,7 @@ def _validate_links(
     plan_version_ids: Sequence[uuid.UUID],
     trade_ids: Sequence[uuid.UUID],
     calculation_as_of: dt.datetime | None = None,
-    excluded_trades: list[str] | None = None,
+    excluded_trades: list[_ExcludedTrade] | None = None,
 ) -> tuple[str | None, Row[Any] | None]:
     plan = None
     code = _code(security_code)
@@ -98,21 +104,22 @@ def _validate_links(
         if code is None:
             code = str(rows[0].security_code)
     if trade_ids:
-        # source is deliberately not filtered here. The table's source enum has
-        # only real-import values. Simulated rows are excluded in the metric
-        # projection, where their epistemic type is visible.
-        # 作废截止时点与 RV-06 的成交可见性判定一致。
         cutoff = calculation_as_of if calculation_as_of is not None else _now()
         if cutoff.tzinfo is None:
             cutoff = cutoff.replace(tzinfo=dt.UTC)
-        statement = select(trades.c.id, trades.c.security_code, trades.c.plan_version_id) if excluded_trades is None else select(trades)
-        rows = conn.execute(
-            statement.where(
-                trades.c.id.in_(trade_ids),
-                trades.c.user_id == owner,
-                trades.c.voided_at.is_(None) | (trades.c.voided_at > cutoff),
-            )
-        ).all()
+        # source is deliberately not filtered here. The table's source enum has
+        # only real-import values. Simulated rows are excluded in the metric
+        # projection, where their epistemic type is visible.
+        statement = (
+            select(trades.c.id, trades.c.security_code, trades.c.plan_version_id)
+            if excluded_trades is None
+            else select(trades)
+        ).where(trades.c.id.in_(trade_ids), trades.c.user_id == owner)
+        if excluded_trades is None:
+            # 未传收集器的旧校验仍按截止时点过滤已作废成交。
+            # 保存路径会传入收集器：不过滤，校验过后再记 voided_by_cutoff。
+            statement = statement.where(trades.c.voided_at.is_(None) | (trades.c.voided_at > cutoff))
+        rows = conn.execute(statement).all()
         if len(rows) != len(set(trade_ids)):
             raise _bad("trade_ids", "not_owned")
         if code is not None and any(r.security_code != code for r in rows):
@@ -126,18 +133,22 @@ def _validate_links(
         if code is None:
             code = str(rows[0].security_code)
         if excluded_trades is not None:
-            # 一致性校验通过后再剔除不可见成交（G-FIX-1128b2）：not_execution 优先；
-            # 导入批次未证实时 available_at 为空，归 not_yet_available。
             committed_at, _ = _batch_commitments(conn, owner, rows)
             by_id = {row.id: row for row in rows}
             for trade_id in dict.fromkeys(trade_ids):
                 row = by_id[trade_id]
                 if row.epistemic_type != "execution":
-                    excluded_trades.append(str(trade_id))
-                    continue
-                available_at = _available_at(row, committed_at=committed_at.get(trade_id))
-                if available_at is None or available_at > cutoff:
-                    excluded_trades.append(str(trade_id))
+                    reason = "not_execution"
+                else:
+                    available_at = _available_at(row, committed_at=committed_at.get(trade_id))
+                    voided_at = _as_datetime(row.voided_at)
+                    if available_at is None or available_at > cutoff:
+                        reason = "not_yet_available"
+                    elif voided_at is not None and voided_at <= cutoff:
+                        reason = "voided_by_cutoff"
+                    else:
+                        continue
+                excluded_trades.append({"trade_id": str(trade_id), "reason": reason})
     return code, plan
 
 
@@ -666,12 +677,18 @@ def _snapshot_items(
     trade_ids: Sequence[uuid.UUID] = (),
     plan_version_ids: Sequence[uuid.UUID] = (),
     calculation_as_of: dt.datetime | None = None,
-    excluded_trade_ids: Sequence[str] = (),
+    excluded_trades: Sequence[_ExcludedTrade] = (),
 ) -> dict[str, Any]:
     calculation_as_of = calculation_as_of or _now()
     if conn is not None and owner is not None:
         metrics, evidence, data_as_of, metric_reasons = _compute_outcome_metrics(
-            conn, owner, start, end, trade_ids, calculation_as_of, excluded_trade_ids=excluded_trade_ids
+            conn,
+            owner,
+            start,
+            end,
+            trade_ids,
+            calculation_as_of,
+            excluded_trade_ids=[item["trade_id"] for item in excluded_trades],
         )
         fee_snapshots = [
             {"trade_id": item["value"], **item["fee_snapshot"]}
@@ -741,8 +758,7 @@ def _snapshot_items(
         # Fee/rate snapshot shape is 未验证 and remains inside the existing
         # immutable JSON snapshot until the response contract is finalized.
         "fee_snapshots": fee_snapshots,
-        # 诊断字段 excluded_trade_ids 形状定为 list[str]（编排者 2026-11-28）；其余契约由架构师在 #510 补
-        "excluded_trade_ids": list(excluded_trade_ids),
+        "excluded_trades": list(excluded_trades),
         "plan": plan_snapshot,
         "outcome": outcome_snapshot,
         "calculation_as_of": calculation_as_of.isoformat(),
@@ -766,12 +782,27 @@ def _new_version(
     tags: list[str],
     judgement: list[dict[str, Any]],
     calculation_as_of: dt.datetime | None = None,
-    excluded_trade_ids: Sequence[str] = (),
+    excluded_trades: Sequence[_ExcludedTrade] = (),
 ) -> Row[Any]:
     snapshot_id, version_id = uuid.uuid4(), uuid.uuid4()
     if calculation_as_of is None:
         calculation_as_of = _now()
-    items = _snapshot_items(start, end, lessons, tags, judgement, bool(trade_ids), conn=conn, owner=owner, trade_ids=trade_ids, plan_version_ids=plan_version_ids, calculation_as_of=calculation_as_of, excluded_trade_ids=excluded_trade_ids)
+    excluded_ids = {item["trade_id"] for item in excluded_trades}
+    trade_ids = [trade_id for trade_id in trade_ids if str(trade_id) not in excluded_ids]
+    items = _snapshot_items(
+        start,
+        end,
+        lessons,
+        tags,
+        judgement,
+        bool(trade_ids),
+        conn=conn,
+        owner=owner,
+        trade_ids=trade_ids,
+        plan_version_ids=plan_version_ids,
+        calculation_as_of=calculation_as_of,
+        excluded_trades=excluded_trades,
+    )
     raw = json.dumps(items, sort_keys=True, default=str, ensure_ascii=False).encode()
     conn.execute(insert(data_snapshots).values(id=snapshot_id, user_id=owner, purpose="review", items=items, hash=hashlib.sha256(raw).hexdigest()))
     conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
@@ -782,13 +813,34 @@ def create(conn: Connection, owner: uuid.UUID, body: Any) -> uuid.UUID:
     if body.period_end < body.period_start:
         raise _bad("period_end", "before_period_start")
     calculation_as_of = _now()
-    excluded_trades: list[str] = []
-    code, _ = _validate_links(conn, owner, plan_id=body.plan_id, security_code=body.security_code, plan_version_ids=body.plan_version_ids, trade_ids=body.trade_ids, calculation_as_of=calculation_as_of, excluded_trades=excluded_trades)
-    excluded_ids = set(excluded_trades)
-    trade_ids = [trade_id for trade_id in body.trade_ids if str(trade_id) not in excluded_ids]
+    excluded_trades: list[_ExcludedTrade] = []
+    code, _ = _validate_links(
+        conn,
+        owner,
+        plan_id=body.plan_id,
+        security_code=body.security_code,
+        plan_version_ids=body.plan_version_ids,
+        trade_ids=body.trade_ids,
+        calculation_as_of=calculation_as_of,
+        excluded_trades=excluded_trades,
+    )
     review_id = uuid.uuid4()
     conn.execute(insert(reviews).values(id=review_id, user_id=owner, plan_id=body.plan_id, security_code=code, period_start=body.period_start, period_end=body.period_end))
-    version = _new_version(conn, owner, review_id, 1, start=body.period_start, end=body.period_end, plan_version_ids=list(body.plan_version_ids), trade_ids=trade_ids, lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement], calculation_as_of=calculation_as_of, excluded_trade_ids=excluded_trades)
+    version = _new_version(
+        conn,
+        owner,
+        review_id,
+        1,
+        start=body.period_start,
+        end=body.period_end,
+        plan_version_ids=list(body.plan_version_ids),
+        trade_ids=list(body.trade_ids),
+        lessons=body.lessons,
+        tags=list(body.tags),
+        judgement=[j.model_dump(mode="json") for j in body.judgement],
+        calculation_as_of=calculation_as_of,
+        excluded_trades=excluded_trades,
+    )
     conn.execute(update(reviews).where(reviews.c.id == review_id).values(current_version_id=version.id))
     return review_id
 
@@ -808,10 +860,32 @@ def revise(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, body: Any)
         raise _bad("period_end", "before_period_start")
     ids, tids = list(body.plan_version_ids), list(body.trade_ids)
     calculation_as_of = _now()
-    excluded_trades: list[str] = []
-    code, _ = _validate_links(conn, owner, plan_id=plan_id, security_code=code, plan_version_ids=ids, trade_ids=tids, calculation_as_of=calculation_as_of, excluded_trades=excluded_trades)
-    excluded_ids = set(excluded_trades)
-    _new_version(conn, owner, identifier, current.version_no + 1, start=start, end=end, plan_version_ids=ids, trade_ids=[trade_id for trade_id in tids if str(trade_id) not in excluded_ids], lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement], calculation_as_of=calculation_as_of, excluded_trade_ids=excluded_trades)
+    excluded_trades: list[_ExcludedTrade] = []
+    code, _ = _validate_links(
+        conn,
+        owner,
+        plan_id=plan_id,
+        security_code=code,
+        plan_version_ids=ids,
+        trade_ids=tids,
+        calculation_as_of=calculation_as_of,
+        excluded_trades=excluded_trades,
+    )
+    _new_version(
+        conn,
+        owner,
+        identifier,
+        current.version_no + 1,
+        start=start,
+        end=end,
+        plan_version_ids=ids,
+        trade_ids=tids,
+        lessons=body.lessons,
+        tags=list(body.tags),
+        judgement=[j.model_dump(mode="json") for j in body.judgement],
+        calculation_as_of=calculation_as_of,
+        excluded_trades=excluded_trades,
+    )
     # The parent row points only to the new immutable version. Existing versions
     # and their snapshots are never updated.
     newest = conn.execute(select(review_versions).where(review_versions.c.review_id == identifier).order_by(review_versions.c.version_no.desc())).first()
@@ -877,6 +951,7 @@ def version_body(conn: Connection, owner: uuid.UUID, row: Row[Any], *, period_en
         "version_no": row.version_no,
         "plan_version_ids": [str(x) for x in row.plan_version_ids or []],
         "trade_ids": [str(x) for x in row.trade_ids or []],
+        "excluded_trade_ids": [item["trade_id"] for item in snap.get("excluded_trades", [])],
         "snapshot_id": str(row.snapshot_id) if row.snapshot_id else None,
         "lessons": row.lessons,
         "tags": list(row.tags or []),
@@ -885,7 +960,6 @@ def version_body(conn: Connection, owner: uuid.UUID, row: Row[Any], *, period_en
         "evidence": list(snap.get("evidence", [])),
         # Fee/rate snapshot shape is 未验证; GET only echoes the frozen snapshot.
         "fee_snapshots": list(snap.get("fee_snapshots", [])),
-        "excluded_trade_ids": list(snap.get("excluded_trade_ids", [])),
         "created_at": _bj_iso(row.created_at),
         "data_status": status.get("data_status", "unavailable"),
         "data_as_of": status.get("data_as_of"),
