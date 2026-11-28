@@ -27,6 +27,10 @@ def test_tracking_missing_factor_available_at_is_unavailable(
     assert result.exit_price is None
     assert sum(item.key == "factor_available_at_missing" for item in result.gaps) == 1
     assert not any(item.key.startswith("factor:") for item in result.evidence)
+    assert result.return_pct is None
+    assert result.excess_pct is None
+    assert result.max_drawdown_pct is None
+    assert result.max_runup_pct is None
 
 
 def test_tracking_missing_factor_available_at_does_not_hide_normal_factor() -> None:
