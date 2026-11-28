@@ -249,6 +249,10 @@ def _latest_intraday(
     return selected
 
 
+#: 回退路径最多向前探几个交易日找终值（超出视为无数据，交给上层降级）
+_LATEST_DAY_PROBES = 10
+
+
 def _daily_rows(
     conn: Connection,
     codes: tuple[str, ...],
@@ -261,10 +265,8 @@ def _daily_rows(
     if not codes:
         return []
     b = daily_bars.c
-    day_filter = b.trade_date == day if exact_day else b.trade_date < day
     clauses = [
         b.code.in_(codes),
-        day_filter,
         b.adj_type == "none",
         b.source == "mairui",
         b.source_licence_id == licence,
@@ -273,10 +275,48 @@ def _daily_rows(
         b.pre_close.is_not(None),
         b.fetched_at <= as_of,
     ]
-    if exact_day:
-        clauses.append(b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING))
+    if not exact_day:
+        # 第一步：按日倒序逐日探最近一个"终值"交易日（真库每轮 LIMIT 1、走索引，通常一轮命中）；
+        # 同日最晚抓取不满 17:10 门槛即当日无终值，游标前移。应用层复核门槛，兼容一次返回多行。
+        cursor, latest = day, None
+        for _ in range(_LATEST_DAY_PROBES):
+            probe = list(
+                conn.execute(
+                    select(b.trade_date, b.fetched_at)
+                    .where(*clauses, b.trade_date < cursor)
+                    .order_by(b.trade_date.desc(), b.fetched_at.desc())
+                    .limit(1)
+                ).all()
+            )
+            if not probe:
+                break
+            latest = max(
+                (
+                    trade_day
+                    for row in probe
+                    if isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
+                    and isinstance(fetched := _row_value(row, "fetched_at"), dt.datetime)
+                    and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
+                ),
+                default=None,
+            )
+            if latest is not None:
+                break
+            last = _row_value(probe[0], "trade_date")
+            if not isinstance(last, dt.date):
+                break
+            cursor = last
+        if latest is None:
+            return []
+        day = latest
     rows = conn.execute(
-        select(*b).where(*clauses).order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())
+        select(*b)
+        .where(
+            *clauses,
+            b.trade_date == day,
+            b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
+        )
+        .order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())
     ).all()
     rows = [
         row
@@ -291,15 +331,6 @@ def _daily_rows(
             and isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
             and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
         ]
-        latest_trade_date = max(
-            (
-                trade_day
-                for row in rows
-                if isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
-            ),
-            default=None,
-        )
-        rows = [row for row in rows if _row_value(row, "trade_date") == latest_trade_date]
     chosen: dict[str, object] = {}
     for row in rows:
         chosen.setdefault(str(_row_value(row, "code")), row)
