@@ -1,14 +1,23 @@
-"""T-T106 I2 隔离契约的离线元数据与迁移源码检查。"""
+"""T-T106 I2 隔离契约的离线元数据检查与 PostgreSQL 迁移测试。"""
 
 from __future__ import annotations
 
 import ast
+import os
 import re
+import secrets
 import socket
-from collections.abc import Iterable
+import subprocess
+import sys
+from collections.abc import Iterable, Iterator
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
 
+import psycopg
 import pytest
 from app.db.tables.market import (
     minute5_bars,
@@ -16,10 +25,14 @@ from app.db.tables.market import (
     quotes_snapshot,
     realtime_quotes,
 )
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 from sqlalchemy import CheckConstraint, Table, UniqueConstraint
 
 ROOT = Path(__file__).resolve().parents[3]
-MIGRATIONS = ROOT / "src/backend/migrations/versions"
+BACKEND = ROOT / "src/backend"
+MIGRATIONS = BACKEND / "migrations/versions"
 TABLES = (quotes_snapshot, realtime_quotes, minute_bars, minute5_bars)
 HYPERTABLES = {realtime_quotes.name, minute_bars.name, minute5_bars.name}
 MINUTE_TABLES = {minute_bars.name, minute5_bars.name}
@@ -38,7 +51,6 @@ EXPECTED_SOURCE_CHECKS = {
     "minute_bars": {"pro_latest", "pro_history", "mairui", "tdx_local"},
     "minute5_bars": {"pro_latest", "pro_history", "mairui", "tdx_local"},
 }
-I2_SENTINEL = "T-B196-I2-ISOLATION"
 ZERO_DEFAULT = re.compile(r"(?:^|[^0-9.])0(?:\.0+)?(?:$|[^0-9.])")
 
 
@@ -139,20 +151,6 @@ def _primary_key_shape(table: Table) -> tuple[str, ...]:
 def _licence_nullable(table: Table) -> bool:
     column = table.c.get("source_licence_id")
     return column is not None and column.nullable is True
-
-
-def _migration_is_i2(path: Path) -> bool:
-    return I2_SENTINEL in path.read_text(encoding="utf-8")
-
-
-def i2_migration_found() -> Path | None:
-    matches = [path for path in sorted(MIGRATIONS.glob("*.py")) if _migration_is_i2(path)]
-    if len(matches) > 1:
-        raise AssertionError(f"I2 sentinel appears in multiple migrations: {matches}")
-    return matches[0] if matches else None
-
-
-I2_MIGRATION = i2_migration_found()
 
 
 def _revision_values(source: str) -> list[str]:
@@ -257,77 +255,242 @@ def test_i2_content_fingerprint_partial_keys(table: Table) -> None:
     assert "content_fingerprint" in _columns(offline_fingerprint)
 
 
-@pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
-def test_legacy_rows_are_not_backfilled_with_licence(table: Table) -> None:
-    assert I2_MIGRATION is not None
-    assert _licence_nullable(table)
-    source = I2_MIGRATION.read_text(encoding="utf-8")
-    assert not re.search(
-        r"(?:source_licence_id|source)\b.{0,120}[0-9a-f]{8}-[0-9a-f-]{27,}|"
-        r"[0-9a-f]{8}-[0-9a-f-]{27,}.{0,120}(?:source_licence_id|source)\b",
-        source,
-        re.IGNORECASE | re.DOTALL,
+@pytest.fixture
+def migdb() -> Iterator[str]:
+    """为每个运行时用例在隔离 PG 上创建独立库，仅写入虚构夹具。"""
+    preset = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not preset:
+        pytest.fail("运行 I2 迁移测试必须设置 AIA_TEST_DATABASE_URL")
+    base = urlsplit(preset)
+    base = base._replace(scheme=base.scheme.split("+", 1)[0])
+    name = "tt106_i2_" + secrets.token_hex(8)
+    database = sql.Identifier(name)
+    with psycopg.connect(base.geturl(), autocommit=True, connect_timeout=5) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
+        try:
+            url = base._replace(path=f"/{name}").geturl()
+            with psycopg.connect(url, connect_timeout=5) as conn:
+                assert conn.execute("SELECT current_database()").fetchone() == (name,)
+            yield url
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(database))
+
+
+def _alembic(db_url: str, command: str, revision: str, *, refusal: str | None = None) -> None:
+    env = {
+        name: os.environ[name]
+        for name in os.environ
+        if name not in {"APP_MASTER_KEY", "MAIRUI_LICENCE", "AIA_TEST_DATABASE_URL"}
+    }
+    env.update(
+        DATABASE_URL=db_url, APP_ENV="test", PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8"
     )
-    assert "null" in source.lower() or "nullable=true" in source.lower()
-
-
-def test_i2_downgrade_refuses_new_ownership_rows() -> None:
-    assert I2_MIGRATION is not None
-    tree = ast.parse(I2_MIGRATION.read_text(encoding="utf-8"))
-    downgrade = next(
-        node
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "downgrade"
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", command, revision],
+        cwd=BACKEND,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        timeout=300,
+        check=False,
     )
-    function_source = ast.unparse(downgrade).lower()
-    assert all(table.name in function_source for table in TABLES)
-    assert "revision" in function_source
-    assert "is_final" in function_source
-    query_terms = ("select", "exists", "count")
-    refusal_words = ("refus", "reject", "拒绝", "丢", "data loss")
-    guard_pattern = re.compile(
-        r"(?:revision\s*(?:>|>=|<>|is\s+not)|is_final\s+(?:is\s+not|is\s+distinct)|"
-        r"is_final\s*[=<>])"
+    output = result.stdout.replace(db_url, "<测试库地址>")
+    if refusal is None:
+        assert result.returncode == 0, output
+    else:
+        assert result.returncode != 0, f"预期 Alembic 拒绝降级：{refusal}"
+        assert refusal in output, output
+
+
+def _insert_market_row(conn: psycopg.Connection, table: str, **values: Any) -> None:
+    conn.execute(
+        sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
+            sql.Identifier("market", table),
+            sql.SQL(", ").join(map(sql.Identifier, values)),
+            sql.SQL(", ").join(sql.Placeholder() for _ in values),
+        ),
+        tuple(values.values()),
     )
 
-    def is_conditional_refusal(node: ast.If) -> bool:
-        source = ast.unparse(node).lower()
-        if not any(term in source for term in query_terms) or not guard_pattern.search(source):
-            return False
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Raise) or not isinstance(child.exc, ast.Call):
-                continue
-            if not isinstance(child.exc.func, ast.Name) or child.exc.func.id not in {"RuntimeError", "ValueError"}:
-                continue
-            if any(word in ast.unparse(child).lower() for word in refusal_words):
-                return True
-        return False
 
-    def is_refusal_raise(node: ast.AST) -> bool:
-        if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
-            return False
-        if not isinstance(node.exc.func, ast.Name) or node.exc.func.id not in {"RuntimeError", "ValueError"}:
-            return False
-        return any(word in ast.unparse(node).lower() for word in refusal_words)
+def _seed_legacy_rows(conn: psycopg.Connection, table: str) -> None:
+    sources = {
+        "quotes_snapshot": (None, None, None),
+        "realtime_quotes": (None, "ssjy_more", "ssjy_all"),
+        "minute_bars": (None, "pro_latest", "pro_history"),
+        "minute5_bars": (None, "pro_history", "tdx_local"),
+    }
+    for index, source in enumerate(sources[table]):
+        ts = datetime(2026, 11, 2, 1, 35 + 5 * index, tzinfo=UTC)
+        price = Decimal("12.3456") + index
+        row: dict[str, Any] = {
+            "code": f"SYN00{index}.SH",
+            "ts": ts,
+            "fetched_at": ts + timedelta(seconds=10),
+        }
+        if table == "quotes_snapshot":
+            row.update(price=price, pct_change=None, payload=Jsonb({"synthetic": index}))
+        else:
+            row.update(
+                source=source,
+                open=price,
+                high=price + 1,
+                low=price - 1,
+                volume=101 + index,
+                amount=price * 101,
+            )
+            if table in MINUTE_TABLES:
+                row.update(close=price)
+            else:
+                row.update(price=price, pre_close=price - 1, pct_change=Decimal("1.25"))
+        _insert_market_row(conn, table, **row)
 
-    parents: dict[ast.AST, ast.AST] = {}
-    for parent in ast.walk(downgrade):
-        parents.update({child: parent for child in ast.iter_child_nodes(parent)})
 
-    def is_under_if(node: ast.AST) -> bool:
-        parent = parents.get(node)
-        while parent is not None:
-            if isinstance(parent, ast.If):
-                return True
-            parent = parents.get(parent)
-        return False
+def _market_state(conn: psycopg.Connection, table: str) -> tuple[tuple[str, ...], list[dict[str, Any]]]:
+    with conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            sql.SQL("SELECT * FROM {} ORDER BY code, ts").format(sql.Identifier("market", table))
+        )
+        assert cursor.description is not None
+        return tuple(column.name for column in cursor.description), cursor.fetchall()
 
-    assert not any(is_refusal_raise(node) and not is_under_if(node) for node in ast.walk(downgrade)), (
-        "downgrade 的拒绝必须位于数据检查条件内"
+
+def _assert_revision(conn: psycopg.Connection, revision: str) -> None:
+    assert conn.execute("SELECT version_num FROM public.alembic_version").fetchall() == [(revision,)]
+
+
+class TestI2Migration:
+    pytestmark = pytest.mark.integration
+
+    @pytest.fixture(autouse=True)
+    def deny_network(self) -> None:
+        """仅本类覆盖离线 fixture，以连接隔离 PostgreSQL。"""
+
+    @pytest.mark.parametrize("table", TABLES, ids=lambda table: table.name)
+    def test_legacy_rows_are_not_backfilled_with_licence(self, migdb: str, table: Table) -> None:
+        _alembic(migdb, "upgrade", "0038")
+        with psycopg.connect(migdb, autocommit=True) as conn:
+            _assert_revision(conn, "0038")
+            # 新建库没有压缩策略，旧行只进入未压缩的 chunk。
+            _seed_legacy_rows(conn, table.name)
+            old_columns, before = _market_state(conn, table.name)
+            if table.name in MINUTE_TABLES:
+                assert "source_licence_id" in old_columns
+            else:
+                assert "source_licence_id" not in old_columns
+            assert len(before) == 3
+
+            _alembic(migdb, "upgrade", "0039")
+            _assert_revision(conn, "0039")
+            columns, after = _market_state(conn, table.name)
+            assert "source_licence_id" in columns
+            nonnull_licences = sql.SQL(
+                "SELECT count(*) FROM {} WHERE source_licence_id IS NOT NULL"
+            ).format(sql.Identifier("market", table.name))
+            assert conn.execute(nonnull_licences).fetchone() == (0,)
+            assert len(after) == len(before)
+            row_ids = {row["row_id"] for row in after}
+            assert None not in row_ids
+            assert len(row_ids) == len(before)
+            assert all(row["revision"] == 0 for row in after)
+            assert [{column: row[column] for column in old_columns} for row in after] == before
+            assert all(row["content_fingerprint"] is None for row in after)
+            if table.name in MINUTE_TABLES:
+                assert all(row["is_final"] is None for row in after)
+            if table.name == "quotes_snapshot":
+                assert all(row["source"] is None for row in after)
+
+    @pytest.mark.parametrize(
+        ("table", "guard"),
+        [
+            pytest.param(table.name, guard, id=f"{table.name}-{guard}")
+            for table in TABLES
+            for guard in ("licence", "revision")
+        ]
+        + [
+            pytest.param("quotes_snapshot", "mairui", id="quotes_snapshot-mairui"),
+            pytest.param("minute_bars", "is_final", id="minute_bars-is_final"),
+            pytest.param("minute5_bars", "is_final", id="minute5_bars-is_final"),
+        ],
     )
-    assert any(is_conditional_refusal(node) for node in ast.walk(downgrade) if isinstance(node, ast.If)), (
-        "downgrade 必须按四表检查 revision>0 或新的 is_final 后条件性拒绝降级"
-    )
+    def test_i2_downgrade_refuses_new_ownership_rows(self, migdb: str, table: str, guard: str) -> None:
+        _alembic(migdb, "upgrade", "0039")
+        with psycopg.connect(migdb, autocommit=True) as conn:
+            _assert_revision(conn, "0039")
+            row: dict[str, Any] = {
+                "code": "SYN099.SH",
+                "ts": datetime(2026, 11, 2, 1, 35, tzinfo=UTC),
+                "source": None,
+                "source_licence_id": None,
+                "revision": 0,
+            }
+            if table in MINUTE_TABLES:
+                row["is_final"] = None
+            if guard == "licence":
+                row["source_licence_id"] = uuid4()
+                if table in MINUTE_TABLES:
+                    row["source"] = "mairui"
+                # 快照和实时表用 NULL source，使该行只命中证书检查。
+            elif guard == "revision":
+                row["revision"] = 1
+            elif guard == "is_final":
+                row["is_final"] = False
+            else:
+                row["source"] = "mairui"
+
+            if guard == "mairui":
+                # 模拟待验证约束下遗留的快照，仅命中 source 条件，独立于证书条件。
+                constraint = "ck_quotes_snapshot_source_licence_relation"
+                with conn.transaction():
+                    definition = conn.execute(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conrelid = 'market.quotes_snapshot'::regclass AND conname = %s",
+                        (constraint,),
+                    ).fetchone()
+                    assert definition is not None
+                    conn.execute(
+                        sql.SQL("ALTER TABLE market.quotes_snapshot DROP CONSTRAINT {}")
+                        .format(sql.Identifier(constraint))
+                    )
+                    _insert_market_row(conn, table, **row)
+                    conn.execute(
+                        sql.SQL("ALTER TABLE market.quotes_snapshot ADD CONSTRAINT {} {} NOT VALID")
+                        .format(sql.Identifier(constraint), sql.SQL(definition[0]))
+                    )
+            else:
+                _insert_market_row(conn, table, **row)
+            before = {item.name: _market_state(conn, item.name) for item in TABLES}
+            assert len(before[table][1]) == 1
+
+            _alembic(
+                migdb, "downgrade", "0038",
+                refusal=(
+                    f"RuntimeError: refusing downgrade 0039: {table} "
+                    "has new ownership rows; data loss avoided"
+                ),
+            )
+            _assert_revision(conn, "0039")
+            assert {item.name: _market_state(conn, item.name) for item in TABLES} == before
+
+    def test_i2_downgrade_preserves_legacy_rows(self, migdb: str) -> None:
+        _alembic(migdb, "upgrade", "0038")
+        with psycopg.connect(migdb, autocommit=True) as conn:
+            _assert_revision(conn, "0038")
+            for table in TABLES:
+                _seed_legacy_rows(conn, table.name)
+            before = {table.name: _market_state(conn, table.name) for table in TABLES}
+
+            _alembic(migdb, "upgrade", "0039")
+            _assert_revision(conn, "0039")
+            for table in TABLES:
+                _, rows = _market_state(conn, table.name)
+                assert len(rows) == 3
+                assert all(row["source_licence_id"] is None and row["revision"] == 0 for row in rows)
+
+            _alembic(migdb, "downgrade", "0038")
+            _assert_revision(conn, "0038")
+            assert {table.name: _market_state(conn, table.name) for table in TABLES} == before
 
 
 def _server_default_text(column: Any) -> str:
