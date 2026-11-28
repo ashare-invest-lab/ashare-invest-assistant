@@ -350,6 +350,8 @@ def _evaluate(
     ):
         result.state = "complete"
         result.direction_correct = direction(action, result.excess_pct, period)
+    if result.state == "unavailable" and "factor_available_at_missing" in missing:
+        result.benchmark_return_pct = None
     for field in (
         "return_pct",
         "benchmark_return_pct",
