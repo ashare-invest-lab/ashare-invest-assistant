@@ -249,10 +249,6 @@ def _latest_intraday(
     return selected
 
 
-#: 回退路径最多向前探几个交易日找终值（超出视为无数据，交给上层降级）
-_LATEST_DAY_PROBES = 10
-
-
 def _daily_rows(
     conn: Connection,
     codes: tuple[str, ...],
@@ -276,10 +272,10 @@ def _daily_rows(
         b.fetched_at <= as_of,
     ]
     if not exact_day:
-        # 第一步：按日倒序逐日探最近一个"终值"交易日（真库每轮 LIMIT 1、走索引，通常一轮命中）；
-        # 同日最晚抓取不满 17:10 门槛即当日无终值，游标前移。应用层复核门槛，兼容一次返回多行。
+        # 按日倒序探测。当天最晚的可见抓取早于 17:10 时，继续探更早的日期。
+        # 游标必须严格前移，避免返回范围外记录的连接令循环停在原地。
         cursor, latest = day, None
-        for _ in range(_LATEST_DAY_PROBES):
+        while True:
             probe = list(
                 conn.execute(
                     select(b.trade_date, b.fetched_at)
@@ -290,20 +286,22 @@ def _daily_rows(
             )
             if not probe:
                 break
+            last = _row_value(probe[0], "trade_date")
+            if not isinstance(last, dt.date) or last >= cursor:
+                break
             latest = max(
                 (
                     trade_day
                     for row in probe
                     if isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
-                    and isinstance(fetched := _row_value(row, "fetched_at"), dt.datetime)
+                    and trade_day < cursor
+                    and (fetched := _aware(_row_value(row, "fetched_at"))) is not None
+                    and fetched <= as_of
                     and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
                 ),
                 default=None,
             )
             if latest is not None:
-                break
-            last = _row_value(probe[0], "trade_date")
-            if not isinstance(last, dt.date):
                 break
             cursor = last
         if latest is None:
@@ -328,8 +326,8 @@ def _daily_rows(
             row
             for row in rows
             if (fetched := _aware(_row_value(row, "fetched_at"))) is not None
-            and isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
-            and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
+            and _row_value(row, "trade_date") == day
+            and fetched >= dt.datetime.combine(day, FINAL_AFTER, BEIJING)
         ]
     chosen: dict[str, object] = {}
     for row in rows:

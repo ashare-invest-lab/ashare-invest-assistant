@@ -1,13 +1,16 @@
 """Offline daily-bar fallback queries over fictional rows."""
 
+# ruff: noqa: S101
 import datetime as dt
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
-from app.aggregates.market_overview import _daily_rows
+import pytest
 from sqlalchemy import Connection, Select
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql.base import PGDialect
+
+from app.aggregates.market_overview import _daily_rows
 
 DAY = dt.date(2026, 11, 13)
 LATEST_FINAL = dt.date(2026, 11, 11)
@@ -16,10 +19,9 @@ CODES = ("TEST-A", "TEST-B", "TEST-C")
 LICENCE_ID = UUID(int=4)
 
 
-def pg_sql(statement: Select) -> str:
-    compiled = statement.compile(
-        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-    )
+def pg_sql(statement: Select[tuple[object, ...]]) -> str:
+    dialect = PGDialect()  # type: ignore[no-untyped-call]
+    compiled = statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
     return " ".join(str(compiled).replace("market.daily_bars.", "").split())
 
 
@@ -74,14 +76,37 @@ def test_fallback_skips_day_whose_latest_fetch_is_before_final_cutoff() -> None:
     assert f"trade_date = '{LATEST_FINAL}'" in sqls[2]
 
 
-def test_fallback_gives_up_after_probe_budget() -> None:
+def test_fallback_reaches_final_day_after_twelve_nonfinal_days() -> None:
     conn = Mock(spec=Connection)
-    days = [DAY - dt.timedelta(days=i) for i in range(1, 30)]
+    days = [DAY - dt.timedelta(days=i) for i in range(1, 13)]
+    final_day = days[-1] - dt.timedelta(days=1)
+    fetched = dt.datetime.combine(final_day, dt.time(9, 10), dt.UTC)
+    bar = SimpleNamespace(
+        _mapping={"code": CODES[0], "trade_date": final_day, "fetched_at": fetched}
+    )
     conn.execute.side_effect = [
-        probe(d, dt.datetime.combine(d, dt.time(1), dt.UTC)) for d in days
+        *(probe(d, dt.datetime.combine(d, dt.time(9, 9), dt.UTC)) for d in days),
+        probe(final_day, fetched),
+        Mock(all=Mock(return_value=[bar])),
+    ]
+    assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == [bar]
+    sqls = [pg_sql(call.args[0]) for call in conn.execute.call_args_list]
+    assert len(sqls) == 13 + 1
+    for sql, cursor in zip(sqls[:-1], [DAY, *days], strict=True):
+        assert f"trade_date < '{cursor}'" in sql
+    assert f"trade_date = '{final_day}'" in sqls[-1]
+
+
+@pytest.mark.parametrize("days_ahead", [0, 1], ids=["same-day", "future-day"])
+def test_fallback_stops_when_a_probe_does_not_move_cursor(days_ahead: int) -> None:
+    conn = Mock(spec=Connection)
+    stalled_day = DAY - dt.timedelta(days=1)
+    conn.execute.side_effect = [
+        probe(stalled_day, dt.datetime.combine(stalled_day, dt.time(9), dt.UTC)),
+        probe(stalled_day + dt.timedelta(days=days_ahead), AS_OF),
     ]
     assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == []
-    assert conn.execute.call_count == 10
+    assert conn.execute.call_count == 2
 
 
 def test_fallback_filters_invisible_rows_before_deduplication() -> None:
@@ -96,6 +121,7 @@ def test_fallback_filters_invisible_rows_before_deduplication() -> None:
     rows = [
         bar("TEST-A", AS_OF + dt.timedelta(seconds=1)),
         newest,
+        bar("TEST-A", AS_OF),
         bar("TEST-A", cutoff),
         at_cutoff,
         bar("TEST-C", cutoff - dt.timedelta(seconds=1)),
@@ -105,10 +131,9 @@ def test_fallback_filters_invisible_rows_before_deduplication() -> None:
         probe(LATEST_FINAL, FINAL_FETCH),
         Mock(all=Mock(return_value=rows)),
     ]
-    assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == [
-        newest,
-        at_cutoff,
-    ]
+    chosen = _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False)
+    assert chosen == [newest, at_cutoff]
+    assert chosen[0] is newest
 
 
 def test_fallback_without_any_row_stops_after_one_probe() -> None:
