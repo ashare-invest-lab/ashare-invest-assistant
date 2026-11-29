@@ -104,9 +104,11 @@ export function findingTone(f: { code: string; severity: ImportSeverity; needs_a
 }
 
 /** 预览行着色：错误 > 未处理的需处理警告 > 跳过 > 仅提示 */
-export function rowTone(row: { status: string; findings: { code: string; severity: ImportSeverity; needs_action: boolean; resolution?: unknown }[] }): ImportTone | null {
+export function rowTone(row: { status: string; kind?: string; findings: { code: string; severity: ImportSeverity; needs_action: boolean; resolution?: unknown }[] }): ImportTone | null {
   if (row.status === 'error') return 'error';
-  const tones = row.findings.map(findingTone);
+  const tones = row.findings.map((f) => (
+    row.kind === 'cash_movement' && f.code === 'IMPORT_DUPLICATE_IN_DB' && f.severity === 'warning' ? 'info' : findingTone(f)
+  ));
   if (tones.includes('error')) return 'error';
   if (tones.includes('action')) return 'action';
   if (row.status === 'skipped' || tones.includes('skip')) return 'skip';
@@ -120,6 +122,15 @@ export const IMPORT_422_TEXT: Record<string, string> = {
   IMPORT_ROW_ERRORS: '还有错误行。可以改为“只写入有效行”，错误行会被跳过并列入问题清单。',
   IMPORT_WARNINGS_UNACKNOWLEDGED: '有需处理的警告尚未逐项处理。请逐项选择处理方式，或勾选“对未处理的警告接受默认处理”。',
   IMPORT_NOTHING_TO_COMMIT: '没有可写入的行（全部为重复、跳过或错误）。',
+};
+
+/** §7.2 资金流水使用同一批提示码，写入规则与 §4.1 的成交提示不同。 */
+export const CASH_IMPORT_TEXT = {
+  IMPORT_DUPLICATE_IN_DB: '跨批重复，确认时写入本批副本',
+  IMPORT_NO_DATA_ROWS: '只有表头，没有数据行。声明覆盖区间后可确认写入 0 条。',
+  IMPORT_ROW_ERRORS: '还有错误行。请核对覆盖区间；区间内有应写入但未写入的银证流水时，只写入有效行也会被拒绝。若只确认其余有效行，请先调整覆盖区间并重新解析。',
+  IMPORT_WARNINGS_UNACKNOWLEDGED: '请查看警告并勾选接受默认处理，再确认写入。',
+  IMPORT_NOTHING_TO_COMMIT: '没有可写入的有效行。请核对文件内容及覆盖区间。',
 };
 
 /** 提示的中文正文：优先服务端 message，缺省时用契约模板 + params 渲染 */

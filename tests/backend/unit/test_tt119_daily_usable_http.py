@@ -137,6 +137,7 @@ class State:
     data_snapshots: list[Any] = field(default_factory=list)
     trades: list[Any] = field(default_factory=list)
     import_batches: list[Any] = field(default_factory=list)
+    calendar_end: dt.date = dt.date(2030, 12, 31)
 
 
 class Engine:
@@ -192,7 +193,7 @@ class Connection:
             return Result(rows)
         if "market.trading_calendar" in rendered:
             if "min(" in rendered and "max(" in rendered:
-                return Result(one_value=(dt.date(2020, 1, 1), dt.date(2030, 12, 31)))
+                return Result(one_value=(dt.date(2020, 1, 1), self.state.calendar_end))
             if "is_open" in rendered and "SELECT market.trading_calendar.is_open" in rendered:
                 return Result([SimpleNamespace(is_open=True)])
             # reviews.metrics.period_pending_state selects both endpoint columns.
@@ -411,7 +412,17 @@ def test_tt119_realtime_quotes_unusable_certificate_cannot_borrow_other_user(wor
 def test_tt119_http_requires_session(world: Any, path: str) -> None:
     _json_error(world.client.get(path), 401, "AUTH_REQUIRED")
 
-def test_tt119_market_overview_empty_shape(world: Any) -> None:
+def test_tt119_market_overview_empty_shape(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.v1 import aggregates
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+    # 北京 16:05 尚未到日快照门槛，空证券列表会走 _latest_intraday。
+    monkeypatch.setattr(aggregates, "dt", SimpleNamespace(datetime=Clock, UTC=dt.UTC))
+    world.state.calendar_end = NOW.date()
     world.state.securities.clear()
     world.login()
     response = world.client.get("/api/v1/market/overview")
