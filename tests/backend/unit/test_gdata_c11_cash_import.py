@@ -335,6 +335,44 @@ def test_unwritable_row_blocks_coverage(case, line):
     assert coverage_intervals(conn, UUID(account)) == []
 
 
+def reordered_cash_file(parser: str, *cells: str) -> bytes:
+    records = [[COLUMNS[0], COLUMNS[3], *COLUMNS[1:3]], cells]
+    if parser == CASH_CSV:
+        return "\n".join(",".join(row) for row in records).encode("utf-8-sig")
+    return fixed_width(records)
+
+
+@pytest.mark.parametrize("parser", [CASH_CSV, CASH_TDX])
+@pytest.mark.parametrize("date", ["20260302", "20260304"], ids=["inside", "outside"])
+def test_reordered_header_short_row_blocks_coverage(case, parser, date):
+    call, _, account, conn = case
+    raw = reordered_cash_file(parser, date, "银证转入", "7")
+    path = batch(call, account, raw=raw, **bounds(2, 2))
+    assert call("GET", path)["parser_id"] == parser
+    for mode in ("valid_rows_only", "all"):
+        err = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode=mode)
+        assert err["error_rows"] == [2]
+        (finding,) = err["findings"]
+        assert (finding["row_no"], finding["code"]) == (2, "IMPORT_ROW_COLUMN_MISMATCH")
+        assert "outside_coverage" not in finding["params"]
+        assert call("GET", path)["status"] == "previewed"
+        assert conn.execute(moves_for(account)).all() == []
+        assert not is_covered(conn, UUID(account), day(2))
+
+
+@pytest.mark.parametrize("parser", [CASH_CSV, CASH_TDX])
+def test_reordered_header_complete_row_imports(case, parser):
+    call, _, account, conn = case
+    raw = reordered_cash_file(parser, "20260302", "09:31:00", "银证转入", "7")
+    path = batch(call, account, raw=raw, **bounds(2, 2))
+    assert call("GET", path)["parser_id"] == parser
+    assert confirm(call, path)["written"]["cash_movements"] == 1
+    move = conn.execute(moves_for(account)).one()
+    assert (move.kind, move.amount) == ("deposit", 7)
+    assert move.occurred_at.astimezone(BEIJING).time() == dt.time(9, 31)
+    assert is_covered(conn, UUID(account), day(2))
+
+
 def test_tdx_total_with_mapped_business_blocks_coverage(case):
     call, _, account, conn = case
     raw = fixed_width(

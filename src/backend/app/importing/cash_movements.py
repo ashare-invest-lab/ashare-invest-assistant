@@ -75,7 +75,8 @@ def preview_cash(
     names = _cells(text, pid, [])
     columns = [n for n in names if n in known]
     common = {"parser_id": pid, "parser_version": spec.version, "columns": columns}
-    missing = [c.name for c in spec.columns if c.required and c.name not in names]
+    required = [c.name for c in spec.columns if c.required]
+    missing = [n for n in required if n not in names]
     if missing:
         return preview._failed(
             kind,
@@ -83,6 +84,8 @@ def preview_cash(
             [preview._mk(ctx, "IMPORT_REQUIRED_COLUMN_MISSING", columns="、".join(missing))],
             **common,
         )
+    last_required = max(i for i, name in enumerate(names) if name in required)
+    short_rows_ambiguous = any(name not in required for name in names[:last_required])
     body = [
         ln
         for ln in lines[header + 1 :]
@@ -116,7 +119,11 @@ def preview_cash(
             )
         else:
             cells = _cells(ln.text, pid, starts)
-            if not cells or len(cells) > len(names):
+            if (
+                not cells
+                or len(cells) > len(names)
+                or (short_rows_ambiguous and len(cells) < len(names))
+            ):
                 r.findings.append(preview._mk(ctx, "IMPORT_ROW_COLUMN_MISMATCH", row_no=r.row_no))
             else:
                 values = {
