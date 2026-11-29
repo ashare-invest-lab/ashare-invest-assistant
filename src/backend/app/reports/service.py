@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import Connection, func, insert, or_, select, text, update
 
+from app.aggregates.market_overview import _change_pct_text
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account, _ledger_as_of
 from app.common.errors import AppError, ErrorCode
@@ -55,6 +56,59 @@ def latest(conn: Connection, user_id: uuid.UUID, date: dt.date) -> Any:  # noqa:
 
 def _gap(key: str, message: str) -> dict[str, str]:
     return {"key": key, "reason": "no_source", "message": message}
+
+
+def _fill_close(
+    conn: Connection,
+    user_id: uuid.UUID,
+    date: dt.date,
+    now: dt.datetime,
+    stocks: list[dict[str, Any]],
+) -> list[dt.datetime]:
+    # daily_snapshot imports covered from this module.
+    from app.marketdata.daily_snapshot import BEIJING, FINAL_AFTER, active_licence_id
+
+    if not stocks:
+        return []
+    licence_id = active_licence_id(conn, user_id, now)
+    if licence_id is None:
+        return []
+
+    codes = sorted({stock["security_code"] for stock in stocks})
+    bar_columns = daily_bars.c
+    rows = conn.execute(
+        select(bar_columns.code, bar_columns.close, bar_columns.pre_close)
+        .where(
+            bar_columns.code.in_(codes),
+            bar_columns.adj_type == "none",
+            bar_columns.trade_date == date,
+            bar_columns.source == "mairui",
+            bar_columns.source_licence_id == licence_id,
+            bar_columns.fetched_at <= now,
+            bar_columns.fetched_at >= dt.datetime.combine(date, FINAL_AFTER, BEIJING),
+            bar_columns.is_suspended.is_(False),
+            bar_columns.close > 0,
+        )
+        .order_by(bar_columns.fetched_at.asc())
+    )
+    # Rows arrive oldest first, so a later fetch replaces any duplicate code.
+    bars = {row.code: row for row in rows}
+    for stock in stocks:
+        bar = bars.get(stock["security_code"])
+        if bar is None:
+            continue
+        close: Decimal = bar.close
+        pre_close: Decimal | None = bar.pre_close
+        stock["close"] = format(close, "f")
+        stock["change_pct"] = (
+            _change_pct_text((close - pre_close) / pre_close * 100)
+            if pre_close is not None and pre_close > 0
+            else None
+        )
+    # Like account valuation, attribute these prices to the trading day's
+    # Beijing close and include that timestamp only once it is visible.
+    close_at = dt.datetime.combine(date, dt.time(15), BEIJING)
+    return [close_at] if bars and close_at <= now else []
 
 
 def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime) -> uuid.UUID:
@@ -356,6 +410,11 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             ).scalar_one()
         ),
     }
+    if not apply_comparison(conn, user_id, date, stocks):
+        gaps.append(
+            _gap("stocks.change_from_previous", "最近开市日没有完成版日报，不推断全部为新增。")
+        )
+    used_times.extend(_fill_close(conn, user_id, date, now, stocks))
     body: dict[str, Any] = {
         "date": str(date),
         "generated_at": now.isoformat(),
@@ -375,10 +434,6 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         "data_as_of": min(used_times) if used_times else None,
         "gaps": gaps,
     }
-    if not apply_comparison(conn, user_id, date, stocks):
-        gaps.append(
-            _gap("stocks.change_from_previous", "最近开市日没有完成版日报，不推断全部为新增。")
-        )
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
         "analysis": own_analysis,

@@ -78,7 +78,9 @@ export interface BrokerAccount {
 }
 export interface BrokerAccountCreate { alias: string; broker_name: string }
 
-export type ImportKind = 'trades' | 'positions';
+export type ImportKind = 'trades' | 'positions' | 'cash_movements';
+export interface ImportCoverage { from: DateStr; to: DateStr; source: 'declared' | 'inferred' }
+export interface ImportCoverageOptions { coverage_from: DateStr | null; coverage_to: DateStr | null }
 
 export interface ImportFindingResolution { choice: string; reason: string | null; by: Uuid; at: DateTime }
 /** §5.1 ImportFinding */
@@ -120,6 +122,7 @@ export interface ImportBatchSummary {
   created_at: DateTime;
   committed_at: DateTime | null;
   reverted_at: DateTime | null;
+  coverage?: ImportCoverage | null;
 }
 /** GET /imports/{batch_id} */
 export interface ImportBatch {
@@ -141,6 +144,7 @@ export interface ImportBatch {
   created_at: DateTime;
   committed_at: DateTime | null;
   reverted_at: DateTime | null;
+  coverage?: ImportCoverage | null;
 }
 export interface ImportRowNormalized {
   trade_date: DateStr;
@@ -164,16 +168,27 @@ export interface ImportRow {
   raw_masked: string;
   normalized: ImportRowNormalized | null;
 }
-export interface ImportOptions {
+export type ImportPreviewRow = ImportRow | (Omit<ImportRow, 'kind' | 'normalized'> & {
+  kind: 'cash_movement';
+  normalized: {
+    occurred_on: DateStr;
+    occurred_time: string | null;
+    kind: 'deposit' | 'withdraw';
+    amount: Decimal;
+    balance_after: Decimal | null;
+    biz_type_raw: string;
+  } | null;
+});
+export interface ImportOptions extends Partial<ImportCoverageOptions> {
   encoding_override: string | null;
   parser_id: string | null;
   mapping: Record<string, string> | null;
-  snapshot_as_of: DateTime | null;
+  snapshot_as_of?: DateTime | null;
 }
-export interface ImportConfirmRequest { mode: 'all' | 'valid_rows_only'; acknowledge_warnings: boolean }
+export interface ImportConfirmRequest { mode: 'all' | 'valid_rows_only'; acknowledge_warnings: boolean; acknowledge_coverage?: true }
 export interface ImportConfirmResponse {
   status: 'committed';
-  written: { trades: number; events: number; snapshot_positions: number };
+  written: { trades: number; events: number; snapshot_positions: number; cash_movements: number };
   reconciliation: { status: ReconciliationStatus; diff_count: number } | null;
 }
 export interface ResolveFindingRequest { choice: string; reason: string | null }

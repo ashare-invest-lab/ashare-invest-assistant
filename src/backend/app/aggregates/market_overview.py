@@ -8,7 +8,8 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, DateTime, func, select
+from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
 from app.db.tables.market import (
@@ -261,10 +262,8 @@ def _daily_rows(
     if not codes:
         return []
     b = daily_bars.c
-    day_filter = b.trade_date == day if exact_day else b.trade_date < day
     clauses = [
         b.code.in_(codes),
-        day_filter,
         b.adj_type == "none",
         b.source == "mairui",
         b.source_licence_id == licence,
@@ -274,10 +273,19 @@ def _daily_rows(
         b.fetched_at <= as_of,
     ]
     if exact_day:
-        clauses.append(b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING))
-    rows = conn.execute(
-        select(*b).where(*clauses).order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())
-    ).all()
+        statement = select(*b).where(
+            *clauses,
+            b.trade_date == day,
+            b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
+        )
+    else:
+        final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
+        final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
+        is_final = b.fetched_at >= final_at
+        # 在同一条语句的快照内选日并取数。max 只返回一个日期或 NULL。
+        latest_day = select(func.max(b.trade_date)).where(*clauses, b.trade_date < day, is_final)
+        statement = select(*b).where(*clauses, is_final, b.trade_date.in_(latest_day))
+    rows = conn.execute(statement.order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())).all()
     rows = [
         row
         for row in rows

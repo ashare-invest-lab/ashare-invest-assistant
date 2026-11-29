@@ -2,14 +2,16 @@ import { Tag } from 'antd';
 import type { MarketBasis as MarketBasisValue, MarketOverview } from '../../api/types';
 import { ownValue } from '../../lib/enumValue';
 
+const value = (item: string | number | null) => item ?? '缺证';
+const modeLabel = (mode: MarketBasisValue['mode']) => mode === null
+  ? '缺证' : ownValue({ intraday: 'intraday', close: 'close' }, mode, '未知');
+
 /** 只展示后端给出的市场批次证据。没有批次时明确显示缺证，不从客户端时间推断。 */
 export function BasisTrace({ basis, testId = 'basis-trace' }: { basis?: MarketBasisValue | null; testId?: string }) {
   if (!basis) return <div className="muted small" data-testid={testId}>市场批次：缺证</div>;
-  const value = (item: string | number | null) => item ?? '缺证';
-  const mode = basis.mode === null ? '缺证' : ownValue({ intraday: 'intraday', close: 'close' }, basis.mode, '未知');
   return (
     <div className="muted small" data-testid={testId}>
-      市场批次：snapshot_id：{value(basis.snapshot_id)} · observed_date：{value(basis.observed_date)} · mode：{mode} · scope：{value(basis.scope)} · source：{value(basis.source)} · eligible：{value(basis.eligible)} · observed：{value(basis.observed)} · trading：{value(basis.trading)} · suspended：{value(basis.suspended)} · missing：{value(basis.missing)}
+      市场批次：snapshot_id：{value(basis.snapshot_id)} · observed_date：{value(basis.observed_date)} · mode：{modeLabel(basis.mode)} · scope：{value(basis.scope)} · source：{value(basis.source)} · eligible：{value(basis.eligible)} · observed：{value(basis.observed)} · trading：{value(basis.trading)} · suspended：{value(basis.suspended)} · missing：{value(basis.missing)}
     </div>
   );
 }
@@ -20,17 +22,19 @@ export function MarketBasis({ m }: { m: MarketOverview }) {
   const old = m.data_status === 'stale' || !!(b?.observed_date && b.observed_date < m.trade_date);
   const partial = m.data_status === 'partial' || (b?.missing ?? 0) > 0;
   const coverage = b && b.eligible !== null && b.eligible > 0 && b.observed !== null
-    ? `${((b.observed / b.eligible) * 100).toFixed(1)}%` : '—';
+    ? `${((b.observed / b.eligible) * 100).toFixed(1)}%` : '缺证';
   return (
-    <section className="panel side-panel" data-testid="market-basis" aria-label="市场 basis">
-      <b>basis</b> {partial ? <Tag color="gold">部分批</Tag> : null} {old ? <Tag>旧批</Tag> : null}
-      {!b ? <>
-        <div className="muted small">basis：—（缺证）</div>
+    <section className="panel side-panel" data-testid="market-basis" aria-label="市场快照依据">
+      <b>市场快照依据{b ? null : '：缺证'}</b> {partial ? <Tag color="gold">部分批</Tag> : null} {old ? <Tag>旧批</Tag> : null}
+      {!b ? (
         <div className="gap-note small" role="note" data-testid="market-basis-gap">无市场快照证据</div>
-      </> : <>
-        <BasisTrace basis={b} testId="market-basis-trace" />
-        <div>覆盖率：{coverage === '—' ? '缺证' : coverage}</div>
-      </>}
+      ) : (
+        <div data-testid="market-basis-trace">
+          <div>快照编号：{value(b.snapshot_id)} · 观察日期：{value(b.observed_date)}</div>
+          <div className="muted">模式：{modeLabel(b.mode)} · 统计口径：{value(b.scope)} · 来源：{value(b.source)}</div>
+          <div>资格池家数：{value(b.eligible)} · 已观察家数：{value(b.observed)} · 成交家数：{value(b.trading)} · 停牌家数：{value(b.suspended)} · 缺失家数：{value(b.missing)} · 覆盖率：{coverage}</div>
+        </div>
+      )}
     </section>
   );
 }

@@ -425,7 +425,7 @@ def test_coverage_workflow_condition_mutation_fails():
         _assert_coverage_event_routing(mutant)
 
 
-def test_backend_runs_in_parallel_then_freezes_base_before_ratchet():
+def test_coverage_workflow_orders_freeze_ratchet_and_readiness():
     import yaml
 
     path = Path(__file__).resolve().parents[3] / ".github/workflows/ci.yml"
@@ -434,13 +434,13 @@ def test_backend_runs_in_parallel_then_freezes_base_before_ratchet():
     backend = jobs["backend"]
     lint = jobs["backend-lint"]
     shard = jobs["backend-shard"]
-    # Both still run in parallel after classification, including on merge_group.
-    assert ready["needs"] == lint["needs"] == shard["needs"] == "changes"
-    assert ready["if"] == lint["if"] == shard["if"] == (
+    assert ready["needs"] == ["changes", "backend"]
+    assert lint["needs"] == shard["needs"] == "changes"
+    assert lint["if"] == shard["if"] == (
         "${{ github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true' }}"
     )
     assert backend["needs"] == ["changes", "backend-lint", "backend-shard"]
-    assert backend["if"] == (
+    assert ready["if"] == backend["if"] == (
         "${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') }}"
     )
     assert backend["timeout-minutes"] == 40
