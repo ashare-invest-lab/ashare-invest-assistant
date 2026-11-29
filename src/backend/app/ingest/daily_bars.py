@@ -133,7 +133,8 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
             if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
                 raise ValueError
             if (
-                open_ is not None and high is not None and low is not None and close is not None
+                not suspended
+                and open_ is not None and high is not None and low is not None and close is not None
                 and not low <= min(open_, close) <= max(open_, close) <= high
             ):
                 raise ValueError

@@ -15,7 +15,7 @@ from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_lists, egress, runtime, verify_licence
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
-from app.marketdata.daily_bars import BarGap
+from app.marketdata.daily_bars import BarGap, UpsertStats
 from app.marketdata.daily_bars_outbox import enqueue
 from app.workers import ingest as worker
 from app.workers import jobs
@@ -34,6 +34,7 @@ from tests.backend.unit.test_daily_bars_time_gate_c2 import Redis, at
 DATE = DAY.isoformat()
 RANGE = ["--start", DATE, "--end", DATE]
 ROW = {"t": DATE, "o": "3", "h": "5", "l": "2", "c": "4", "pc": "3", "v": "1.23", "a": 500, "sf": 0}
+UNORDERED_OHLC = [(3, 5, 2, 8), (5, 3, 3, 3), (3, 2, 5, 3), (8, 5, 2, 3)]
 
 
 @pytest.fixture
@@ -310,7 +311,7 @@ def test_partial_suspension_preserves_supplied_fields():
 
 
 @pytest.mark.parametrize(("field", "bad"), [
-    ("o", 0), ("h", "Infinity"), ("l", -1), ("c", 8), ("pc", "NaN"),
+    ("o", 0), ("h", "Infinity"), ("l", -1), ("pc", "NaN"),
     ("v", "0.001"), ("v", -1), ("a", -1), ("a", True),
 ])
 def test_suspension_rejects_invalid_source_value(field, bad):
@@ -318,6 +319,24 @@ def test_suspension_rejects_invalid_source_value(field, bad):
     row[field] = bad
     with pytest.raises(bars.DailyHaltError, match="daily_bars_payload_invalid"):
         bars.parse_history("600000.SH", DAY, DAY + dt.timedelta(days=1), [ROW, row])
+
+
+@pytest.mark.parametrize("o,h,l,c", UNORDERED_OHLC)
+def test_suspension_preserves_unordered_ohlc(o, h, l, c):
+    row = dict(ROW, sf=1, o=o, h=h, l=l, c=c)
+    result = bars.parse_history("600000.SH", DAY, DAY, [row])
+    (bar,) = result.bars
+    assert bar.is_suspended is True and bar.volume == 123 and not result.gaps
+    values = (bar.open, bar.high, bar.low, bar.close, bar.pre_close, bar.amount)
+    for value, raw in zip(values, (o, h, l, c, row["pc"], row["a"]), strict=True):
+        assert value.compare_total(Decimal(raw)) == 0
+
+
+@pytest.mark.parametrize("o,h,l,c", UNORDERED_OHLC)
+def test_trading_row_rejects_unordered_ohlc(o, h, l, c):
+    row = dict(ROW, sf=0, o=o, h=h, l=l, c=c)
+    with pytest.raises(bars.DailyHaltError, match="^daily_bars_payload_invalid$"):
+        bars.parse_history("600000.SH", DAY, DAY, [row])
 
 
 @pytest.mark.parametrize(
@@ -358,6 +377,30 @@ def test_fetch_unknown_sf_records_missing(source, monkeypatch):
     stats = record.call_args.kwargs["stats"]
     assert written == 0 and stats["missing"] == 1
     assert stats["issues"] == [f"daily_bars_missing:{code}"] and "history_evidence" not in stats
+
+
+def test_fetch_continues_after_unordered_suspension(source, monkeypatch):
+    send, _, args = source
+    codes = ["600991.SH", "600992.SH"]
+    rows = [dict(ROW, code=codes[0], sf=1, c=8), dict(ROW, code=codes[1])]
+    get = Mock(side_effect=[egress.EgressResult(200, [row], Signal.OK, []) for row in rows])
+    monkeypatch.setattr(egress, "mairui_get", get)
+    monkeypatch.setattr(bars, "covered", lambda *_: True)
+    monkeypatch.setattr(bars, "daily_universe", lambda *_: codes)
+    upsert = Mock(return_value=UpsertStats(inserted=2, unchanged=0, conflicts=0, issues=()))
+    monkeypatch.setattr(bars, "upsert_daily_bars", upsert)
+    record = Mock()
+    written = bars.fetch_mairui_daily_bars(
+        Mock(), trade_date=DAY, user_id=GRANT.user_id, transport=send, grant_reader=lambda: GRANT,
+        clock=args["clock"], stop_path=args["stop"], halt_path=args["halt"], run_recorder=record,
+    )
+    assert written == 2 and record.call_args.kwargs["status"] == "ok" and not args["halt"].exists()
+    assert [call.kwargs["path"] for call in get.call_args_list] == [bars.history_path(c) for c in codes]
+    upsert.assert_called_once()
+    assert upsert.call_args.args[1].bars == (
+        bars.DailyBar(codes[0], DAY, "none", 3, 5, 2, 8, 3, 123, 500, True),
+        bars.DailyBar(codes[1], DAY, "none", 3, 5, 2, 4, 3, 123, 500, False),
+    )
 
 
 def enqueue_filtered(state, codes):
