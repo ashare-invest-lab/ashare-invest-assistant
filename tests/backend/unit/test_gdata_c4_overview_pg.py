@@ -4,8 +4,7 @@
 import datetime as dt
 import os
 from argparse import Namespace
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import cast
@@ -17,13 +16,14 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
-from sqlalchemy import Connection, create_engine, event, insert, text
+from sqlalchemy import Connection, Engine, create_engine, event, insert, text
 from sqlalchemy.engine import ExecutionContext, Row, RowMapping, make_url
 
 from app.aggregates.market_overview import _daily_rows
 from app.db.tables.market import daily_bars
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+NOV_10 = dt.date(2026, 11, 10)
 NOV_11 = dt.date(2026, 11, 11)
 NOV_12 = dt.date(2026, 11, 12)
 DAY = dt.date(2026, 11, 13)
@@ -33,7 +33,7 @@ CODE_A, CODE_B, CODE_C = "TEST-A", "TEST-B", "TEST-C"
 
 
 @pytest.fixture
-def pg() -> Iterator[Connection]:
+def pg_engine() -> Iterator[Engine]:
     preset = os.environ.get("AIA_TEST_DATABASE_URL")
     if not preset:
         pytest.skip("AIA_TEST_DATABASE_URL 未设置")
@@ -65,11 +65,16 @@ def pg() -> Iterator[Connection]:
                 str(Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"),
             )
             command.upgrade(config, "head")
-            with engine.begin() as conn:
-                yield conn
+            yield engine
         finally:
             engine.dispose()
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def pg(pg_engine: Engine) -> Iterator[Connection]:
+    with pg_engine.begin() as conn:
+        yield conn
 
 
 def at(day: dt.date, hour: int = 17, minute: int = 11, second: int = 0) -> dt.datetime:
@@ -121,32 +126,13 @@ def code_dates(rows: list[RowMapping]) -> list[tuple[object, object]]:
     return [(row["code"], row["trade_date"]) for row in rows]
 
 
-@dataclass
-class DailyQuery:
-    statement: str
-    params: Mapping[str, object]
-    rowcount: int = -1
+def is_daily_select(statement: str) -> bool:
+    return statement.startswith("SELECT") and "FROM market.daily_bars" in statement
 
 
 @pytest.fixture
-def queries(pg: Connection) -> Iterator[list[DailyQuery]]:
-    observed: list[DailyQuery] = []
-
-    def before(
-        conn: Connection,
-        cursor: psycopg.Cursor[object],
-        statement: str,
-        parameters: object,
-        context: ExecutionContext,
-        executemany: bool,
-    ) -> None:
-        if statement.startswith("SELECT") and "FROM market.daily_bars" in statement:
-            observed.append(
-                DailyQuery(
-                    " ".join(statement.replace("market.daily_bars.", "").split()),
-                    cast(Mapping[str, object], parameters),
-                )
-            )
+def query_rowcounts(pg: Connection) -> Iterator[list[int]]:
+    observed: list[int] = []
 
     def after(
         conn: Connection,
@@ -156,15 +142,13 @@ def queries(pg: Connection) -> Iterator[list[DailyQuery]]:
         context: ExecutionContext,
         executemany: bool,
     ) -> None:
-        if statement.startswith("SELECT") and "FROM market.daily_bars" in statement:
-            observed[-1].rowcount = cursor.rowcount
+        if is_daily_select(statement):
+            observed.append(cursor.rowcount)
 
-    event.listen(pg, "before_cursor_execute", before)
     event.listen(pg, "after_cursor_execute", after)
     try:
         yield observed
     finally:
-        event.remove(pg, "before_cursor_execute", before)
         event.remove(pg, "after_cursor_execute", after)
 
 
@@ -211,20 +195,20 @@ def test_fallback_includes_171000_and_excludes_170959_beijing(pg: Connection) ->
 
 
 def test_fallback_does_not_fetch_earlier_bars_for_other_pool_members(
-    pg: Connection, queries: list[DailyQuery]
+    pg: Connection, query_rowcounts: list[int]
 ) -> None:
     seed(pg, CODE_A, NOV_12)
     seed(pg, CODE_B, NOV_11)
 
     assert code_dates(read(pg)) == [(CODE_A, NOV_12)]
-    assert queries[-1].rowcount == 1
+    assert query_rowcounts == [1]
 
 
-def test_empty_pool_does_not_query_daily_bars(pg: Connection, queries: list[DailyQuery]) -> None:
+def test_empty_pool_does_not_query_daily_bars(pg: Connection, query_rowcounts: list[int]) -> None:
     seed(pg, CODE_A, NOV_12)
 
     assert read(pg, ()) == []
-    assert queries == []
+    assert query_rowcounts == []
 
 
 def test_fallback_returns_empty_when_no_bars_are_final(pg: Connection) -> None:
@@ -276,8 +260,21 @@ def test_exact_day_requires_equality_final_cutoff_and_visibility(pg: Connection)
     assert rows[0]["fetched_at"] == as_of
 
 
-def test_fallback_uses_one_limit_one_probe_and_one_bounded_day_query(
-    pg: Connection, queries: list[DailyQuery]
+def test_fallback_reaches_final_day_after_twelve_nonfinal_days(
+    pg: Connection, query_rowcounts: list[int]
+) -> None:
+    for days_back in range(1, 13):
+        trade_day = DAY - dt.timedelta(days=days_back)
+        seed(pg, CODE_A, trade_day, at(trade_day, 17, 9))
+    final_day = DAY - dt.timedelta(days=13)
+    seed(pg, CODE_A, final_day)
+
+    assert code_dates(read(pg)) == [(CODE_A, final_day)]
+    assert query_rowcounts == [1]
+
+
+def test_fallback_uses_one_query_returning_only_selected_pool_day(
+    pg: Connection, query_rowcounts: list[int]
 ) -> None:
     seed(pg, CODE_A, NOV_12)
     seed(pg, CODE_B, NOV_12)
@@ -286,13 +283,41 @@ def test_fallback_uses_one_limit_one_probe_and_one_bounded_day_query(
         seed(pg, CODE_A, NOV_12 - dt.timedelta(days=days_back))
 
     assert code_dates(read(pg)) == [(CODE_A, NOV_12), (CODE_B, NOV_12)]
-    assert len(queries) == 2
-    probe, fetch = queries
-    assert "trade_date < %(trade_date_1)s" in probe.statement
-    assert probe.params["trade_date_1"] == DAY
-    assert "LIMIT %(param_1)s" in probe.statement
-    assert probe.params["param_1"] == probe.rowcount == 1
-    assert "trade_date = %(trade_date_1)s" in fetch.statement
-    assert fetch.params["trade_date_1"] == NOV_12
-    assert "trade_date <" not in fetch.statement
-    assert fetch.rowcount == 2  # Exactly the two same-day rows inside the pool.
+    assert query_rowcounts == [2]
+
+
+def test_fallback_uses_one_snapshot_when_final_bars_commit_during_read(pg_engine: Engine) -> None:
+    with pg_engine.begin() as writer:
+        seed(writer, CODE_A, NOV_12, at(NOV_12, 17, 9))
+        seed(writer, CODE_A, NOV_10)
+
+    selects = 0
+
+    def commit_final_bars(
+        conn: Connection,
+        cursor: psycopg.Cursor[object],
+        statement: str,
+        parameters: object,
+        context: ExecutionContext,
+        executemany: bool,
+    ) -> None:
+        nonlocal selects
+        if is_daily_select(statement):
+            selects += 1
+            if selects == 1:
+                with pg_engine.begin() as writer:
+                    seed(writer, CODE_B, NOV_12)
+                    seed(writer, CODE_A, NOV_11)
+
+    with pg_engine.connect() as reader:
+        assert reader.get_isolation_level() == "READ COMMITTED"
+        event.listen(reader, "after_cursor_execute", commit_final_bars)
+        try:
+            rows = read(reader, as_of=AS_OF)
+        finally:
+            event.remove(reader, "after_cursor_execute", commit_final_bars)
+
+        assert code_dates(rows) == [(CODE_A, NOV_10)]
+        assert selects == 1
+        # At the same as_of, the next statement sees the new committed snapshot in full.
+        assert code_dates(read(reader, as_of=AS_OF)) == [(CODE_B, NOV_12)]

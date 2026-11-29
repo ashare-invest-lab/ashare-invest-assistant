@@ -1,4 +1,4 @@
-"""Offline daily-bar fallback queries over fictional rows."""
+"""Offline checks for the daily-bar fallback statement over fictional rows."""
 
 # ruff: noqa: S101
 import datetime as dt
@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
-import pytest
 from sqlalchemy import Connection, Select
 from sqlalchemy.dialects.postgresql.base import PGDialect
 
@@ -25,118 +24,83 @@ def pg_sql(statement: Select[tuple[object, ...]]) -> str:
     return " ".join(str(compiled).replace("market.daily_bars.", "").split())
 
 
-def probe(day: dt.date, fetched: dt.datetime) -> Mock:
-    row = SimpleNamespace(_mapping={"trade_date": day, "fetched_at": fetched})
-    return Mock(all=Mock(return_value=[row]))
+def bar(code: str, trade_day: dt.date, fetched: dt.datetime) -> SimpleNamespace:
+    return SimpleNamespace(_mapping={"code": code, "trade_date": trade_day, "fetched_at": fetched})
 
 
-FINAL_FETCH = dt.datetime(2026, 11, 11, 9, 10, tzinfo=dt.UTC)  # 11-11 17:10 北京
-
-
-def test_fallback_probes_latest_final_day_then_reads_only_that_day() -> None:
+def test_fallback_selects_and_reads_latest_final_day_in_one_statement() -> None:
     conn = Mock(spec=Connection)
-    conn.execute.side_effect = [
-        probe(LATEST_FINAL, FINAL_FETCH),
-        Mock(all=Mock(return_value=[])),
-    ]
+    conn.execute.return_value.all.return_value = []
     _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False)
-    probe_sql, rows_sql = (pg_sql(call.args[0]) for call in conn.execute.call_args_list)
+    conn.execute.assert_called_once()
 
-    assert probe_sql.startswith("SELECT trade_date, fetched_at FROM")
-    assert f"trade_date < '{DAY}'" in probe_sql
-    assert probe_sql.endswith("ORDER BY trade_date DESC, fetched_at DESC LIMIT 1")
-    for sql in (probe_sql, rows_sql):
-        assert "code IN ('TEST-A', 'TEST-B', 'TEST-C')" in sql
-        assert "adj_type = 'none'" in sql
-        assert "source = 'mairui'" in sql
-        assert f"source_licence_id = '{LICENCE_ID}'" in sql
-        assert "is_suspended IS false" in sql
-        assert "close IS NOT NULL" in sql.split(" AND ")
-        assert "pre_close IS NOT NULL" in sql.split(" AND ")
-        assert f"fetched_at <= '{AS_OF}'" in sql
-    assert f"trade_date = '{LATEST_FINAL}'" in rows_sql
-    assert "trade_date <" not in rows_sql
-    assert f"fetched_at >= '{LATEST_FINAL} 17:10:00+08:00'" in rows_sql
-    assert rows_sql.endswith("ORDER BY code, trade_date DESC, fetched_at DESC")
+    sql = pg_sql(conn.execute.call_args.args[0])
+    body, ordering = sql.rsplit(" ORDER BY ", 1)
+    assert "trade_date IN (SELECT max(trade_date)" in body
+    outer, subquery = body.split("trade_date IN (", 1)
+    assert outer.startswith("SELECT code, trade_date, ")
+    assert subquery.startswith("SELECT max(trade_date)")
+    assert f"trade_date < '{DAY}'" in subquery
+    assert "trade_date <" not in outer
+    assert ordering == "code, trade_date DESC, fetched_at DESC"
 
-
-def test_fallback_skips_day_whose_latest_fetch_is_before_final_cutoff() -> None:
-    # 11-12 最晚一次抓取只到 17:09 北京：当日无终值，游标前移到 11-12 再探
-    nov12 = dt.date(2026, 11, 12)
-    conn = Mock(spec=Connection)
-    conn.execute.side_effect = [
-        probe(nov12, dt.datetime(2026, 11, 12, 9, 9, tzinfo=dt.UTC)),
-        probe(LATEST_FINAL, FINAL_FETCH),
-        Mock(all=Mock(return_value=[])),
-    ]
-    _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False)
-    sqls = [pg_sql(call.args[0]) for call in conn.execute.call_args_list]
-    assert f"trade_date < '{DAY}'" in sqls[0]
-    assert f"trade_date < '{nov12}'" in sqls[1]
-    assert f"trade_date = '{LATEST_FINAL}'" in sqls[2]
-
-
-def test_fallback_reaches_final_day_after_twelve_nonfinal_days() -> None:
-    conn = Mock(spec=Connection)
-    days = [DAY - dt.timedelta(days=i) for i in range(1, 13)]
-    final_day = days[-1] - dt.timedelta(days=1)
-    fetched = dt.datetime.combine(final_day, dt.time(9, 10), dt.UTC)
-    bar = SimpleNamespace(
-        _mapping={"code": CODES[0], "trade_date": final_day, "fetched_at": fetched}
-    )
-    conn.execute.side_effect = [
-        *(probe(d, dt.datetime.combine(d, dt.time(9, 9), dt.UTC)) for d in days),
-        probe(final_day, fetched),
-        Mock(all=Mock(return_value=[bar])),
-    ]
-    assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == [bar]
-    sqls = [pg_sql(call.args[0]) for call in conn.execute.call_args_list]
-    assert len(sqls) == 13 + 1
-    for sql, cursor in zip(sqls[:-1], [DAY, *days], strict=True):
-        assert f"trade_date < '{cursor}'" in sql
-    assert f"trade_date = '{final_day}'" in sqls[-1]
-
-
-@pytest.mark.parametrize("days_ahead", [0, 1], ids=["same-day", "future-day"])
-def test_fallback_stops_when_a_probe_does_not_move_cursor(days_ahead: int) -> None:
-    conn = Mock(spec=Connection)
-    stalled_day = DAY - dt.timedelta(days=1)
-    conn.execute.side_effect = [
-        probe(stalled_day, dt.datetime.combine(stalled_day, dt.time(9), dt.UTC)),
-        probe(stalled_day + dt.timedelta(days=days_ahead), AS_OF),
-    ]
-    assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == []
-    assert conn.execute.call_count == 2
+    for query in (outer, subquery):
+        assert "FROM market.daily_bars WHERE" in query
+        assert "code IN ('TEST-A', 'TEST-B', 'TEST-C')" in query
+        assert "adj_type = 'none'" in query
+        assert "source = 'mairui'" in query
+        assert f"source_licence_id = '{LICENCE_ID}'" in query
+        assert "is_suspended IS false" in query
+        assert "close IS NOT NULL" in query.split(" AND ")
+        assert "pre_close IS NOT NULL" in query.split(" AND ")
+        assert f"fetched_at <= '{AS_OF}'" in query
+        assert (
+            "fetched_at >= timezone('Asia/Shanghai', "
+            "CAST(trade_date AS TIMESTAMP WITHOUT TIME ZONE) + make_interval(secs=>61800.0))"
+        ) in query
 
 
 def test_fallback_filters_invisible_rows_before_deduplication() -> None:
-    def bar(code: str, fetched: dt.datetime) -> SimpleNamespace:
-        return SimpleNamespace(
-            _mapping={"code": code, "trade_date": LATEST_FINAL, "fetched_at": fetched}
-        )
-
-    cutoff = dt.datetime(2026, 11, 11, 9, 10, tzinfo=dt.UTC)
-    newest = bar("TEST-A", AS_OF)
-    at_cutoff = bar("TEST-B", cutoff)
-    rows = [
-        bar("TEST-A", AS_OF + dt.timedelta(seconds=1)),
-        newest,
-        bar("TEST-A", AS_OF),
-        bar("TEST-A", cutoff),
-        at_cutoff,
-        bar("TEST-C", cutoff - dt.timedelta(seconds=1)),
-    ]
+    cutoff = dt.datetime.combine(LATEST_FINAL, dt.time(9, 10), dt.UTC)
+    newest = bar("TEST-A", LATEST_FINAL, AS_OF)
+    at_cutoff = bar("TEST-B", LATEST_FINAL, cutoff)
     conn = Mock(spec=Connection)
-    conn.execute.side_effect = [
-        probe(LATEST_FINAL, FINAL_FETCH),
-        Mock(all=Mock(return_value=rows)),
+    conn.execute.return_value.all.return_value = [
+        bar("TEST-A", LATEST_FINAL, AS_OF + dt.timedelta(seconds=1)),
+        newest,
+        bar("TEST-A", LATEST_FINAL, AS_OF),
+        bar("TEST-A", LATEST_FINAL, cutoff),
+        at_cutoff,
+        bar("TEST-C", LATEST_FINAL, cutoff - dt.timedelta(seconds=1)),
     ]
+
     chosen = _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False)
+
     assert chosen == [newest, at_cutoff]
     assert chosen[0] is newest
 
 
-def test_fallback_without_any_row_stops_after_one_probe() -> None:
+def test_fallback_filters_to_latest_final_day_when_connection_returns_whole_table() -> None:
+    earlier = LATEST_FINAL - dt.timedelta(days=1)
+    later = LATEST_FINAL + dt.timedelta(days=1)
+    newest = bar("TEST-B", LATEST_FINAL, dt.datetime.combine(LATEST_FINAL, dt.time(9, 10), dt.UTC))
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = [
+        bar("TEST-A", later, dt.datetime.combine(later, dt.time(9, 9), dt.UTC)),
+        bar("TEST-A", earlier, dt.datetime.combine(earlier, dt.time(9, 10), dt.UTC)),
+        newest,
+    ]
+
+    assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == [newest]
+
+
+def test_empty_pool_does_not_execute() -> None:
+    conn = Mock(spec=Connection)
+    assert _daily_rows(conn, (), LICENCE_ID, DAY, AS_OF, exact_day=False) == []
+    conn.execute.assert_not_called()
+
+
+def test_fallback_without_any_row_returns_empty() -> None:
     conn = Mock(spec=Connection)
     conn.execute.return_value.all.return_value = []
     assert _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False) == []

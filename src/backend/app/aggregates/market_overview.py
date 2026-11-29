@@ -8,7 +8,8 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, DateTime, func, select
+from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
 from app.db.tables.market import (
@@ -271,51 +272,20 @@ def _daily_rows(
         b.pre_close.is_not(None),
         b.fetched_at <= as_of,
     ]
-    if not exact_day:
-        # 按日倒序探测。当天最晚的可见抓取早于 17:10 时，继续探更早的日期。
-        # 游标必须严格前移，避免返回范围外记录的连接令循环停在原地。
-        cursor, latest = day, None
-        while True:
-            probe = list(
-                conn.execute(
-                    select(b.trade_date, b.fetched_at)
-                    .where(*clauses, b.trade_date < cursor)
-                    .order_by(b.trade_date.desc(), b.fetched_at.desc())
-                    .limit(1)
-                ).all()
-            )
-            if not probe:
-                break
-            last = _row_value(probe[0], "trade_date")
-            if not isinstance(last, dt.date) or last >= cursor:
-                break
-            latest = max(
-                (
-                    trade_day
-                    for row in probe
-                    if isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
-                    and trade_day < cursor
-                    and (fetched := _aware(_row_value(row, "fetched_at"))) is not None
-                    and fetched <= as_of
-                    and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
-                ),
-                default=None,
-            )
-            if latest is not None:
-                break
-            cursor = last
-        if latest is None:
-            return []
-        day = latest
-    rows = conn.execute(
-        select(*b)
-        .where(
+    if exact_day:
+        statement = select(*b).where(
             *clauses,
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
-        .order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())
-    ).all()
+    else:
+        final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
+        final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
+        is_final = b.fetched_at >= final_at
+        # 在同一条语句的快照内选日并取数。max 只返回一个日期或 NULL。
+        latest_day = select(func.max(b.trade_date)).where(*clauses, b.trade_date < day, is_final)
+        statement = select(*b).where(*clauses, is_final, b.trade_date.in_(latest_day))
+    rows = conn.execute(statement.order_by(b.code, b.trade_date.desc(), b.fetched_at.desc())).all()
     rows = [
         row
         for row in rows
@@ -326,9 +296,18 @@ def _daily_rows(
             row
             for row in rows
             if (fetched := _aware(_row_value(row, "fetched_at"))) is not None
-            and _row_value(row, "trade_date") == day
-            and fetched >= dt.datetime.combine(day, FINAL_AFTER, BEIJING)
+            and isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
+            and fetched >= dt.datetime.combine(trade_day, FINAL_AFTER, BEIJING)
         ]
+        latest_trade_date = max(
+            (
+                trade_day
+                for row in rows
+                if isinstance(trade_day := _row_value(row, "trade_date"), dt.date)
+            ),
+            default=None,
+        )
+        rows = [row for row in rows if _row_value(row, "trade_date") == latest_trade_date]
     chosen: dict[str, object] = {}
     for row in rows:
         chosen.setdefault(str(_row_value(row, "code")), row)
