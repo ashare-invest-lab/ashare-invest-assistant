@@ -94,7 +94,12 @@ export const PARSERS: { id: string; text: string }[] = [
   { id: 'tdx_cash_movements_v1', text: '通达信资金流水（tdx_cash_movements_v1）' },
   { id: 'cash_movements_csv_v1', text: '标准资金流水 CSV（cash_movements_csv_v1）' },
 ];
-export const ENCODINGS = ['GB18030', 'GBK', 'UTF-8', 'UTF-8-SIG', 'UTF-16'];
+export const ENCODINGS = [
+  { value: 'gb18030', label: 'GB18030' },
+  { value: 'gbk', label: 'GBK' },
+  { value: 'utf-8', label: 'UTF-8' },
+  { value: 'utf-8-sig', label: 'UTF-8-SIG' },
+] as const;
 
 /**
  * 对账差异：数值是事实；“可能原因”是假设（固定文案），“建议操作”只是数据整理动作（plan 3.5A）。

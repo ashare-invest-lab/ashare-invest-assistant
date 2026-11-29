@@ -269,6 +269,35 @@ function showBatch(batch: ImportBatch) {
   return mount(batch.batch_id);
 }
 
+describe('三类导入共用的编码选项（虚构夹具）', () => {
+  it.each([
+    ['cash_movements', 'cash_movements_csv_v1', 'GBK', 'gbk'],
+    ['positions', 'tdx_positions_v1', 'GB18030', 'gb18030'],
+    ['trades', 'tdx_trades_v1', 'UTF-8', 'utf-8'],
+    ['trades', 'tdx_trades_v1', 'UTF-8-SIG', 'utf-8-sig'],
+    ['cash_movements', 'cash_movements_csv_v1', null, null],
+  ] as const)('%s 选用 %s 解析器时，编码 %s 提交为 %s', async (kind, parser_id, label, encoding_override) => {
+    const b = cashBatch({
+      kind, parser_id, status: 'failed', coverage: kind === 'cash_movements' ? range : null,
+      encoding_override: label ? null : 'UTF-16',
+    });
+    const options: unknown[] = [];
+    server.use(http.put(`${BATCH}/options`, async ({ request }) => {
+      options.push(await request.json());
+      b.status = 'parsing';
+      return HttpResponse.json({ status: 'parsing' }, { status: 202 });
+    }));
+    showBatch(b);
+    fireEvent.mouseDown(await screen.findByRole('combobox', { name: '编码' }));
+    await screen.findByRole('listbox');
+    expect(screen.queryByText('UTF-16', { selector: '.ant-select-item-option-content' })).not.toBeInTheDocument();
+    if (label) fireEvent.click(screen.getByText(label, { selector: '.ant-select-item-option-content' }));
+    fireEvent.click(screen.getByTestId('reparse'));
+    await waitFor(() => expect(screen.getByTestId('batch-status')).toHaveTextContent('解析中'));
+    expect(options).toEqual([expect.objectContaining({ encoding_override, parser_id })]);
+  });
+});
+
 describe('资金流水逐入口验收（虚构夹具）', () => {
   beforeEach(async () => {
     // 与 fetch 的 FormData 实现配套，避免 jsdom File 无法序列化 multipart。
@@ -401,6 +430,70 @@ describe('资金流水逐入口验收（虚构夹具）', () => {
     })));
     expect(calls[1].key).toBe(calls[0].key);
     expect(screen.queryByText(/查看对账|对账结果/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['inferred', '2026-03-06'],
+    ['inferred', to],
+    ['declared', '2026-03-06'],
+  ] as const)('重解析时停用 %s 预览的确认，至 %s 的新推断区间须重新勾选', async (source, nextTo) => {
+    const b = cashBatch({ coverage: { ...range, source } });
+    let releaseOptions: () => void = () => {};
+    let releasePreview: () => void = () => {};
+    const optionsReply = new Promise<void>((resolve) => { releaseOptions = resolve; });
+    const previewReply = new Promise<void>((resolve) => { releasePreview = resolve; });
+    let reparsing = false;
+    const calls = trackConfirm(() => {
+      b.status = 'committed';
+      return confirmSuccess(1);
+    });
+    showBatch(b);
+    server.use(
+      http.put(`${BATCH}/options`, async () => {
+        b.coverage = { from, to: nextTo, source: 'inferred' };
+        reparsing = true;
+        await optionsReply;
+        return HttpResponse.json({ status: 'parsing' }, { status: 202 });
+      }),
+      http.get(BATCH, async () => {
+        if (reparsing) await previewReply;
+        return HttpResponse.json(b);
+      }),
+    );
+
+    try {
+      const confirm = await screen.findByTestId('confirm-import');
+      if (source === 'inferred') fireEvent.click(screen.getByTestId('ack-coverage'));
+      expect(confirm).toBeEnabled();
+      fireEvent.click(screen.getByText('调整编码 / 解析器 / 覆盖区间后重新解析'));
+      fireEvent.click(screen.getByTestId('reparse'));
+      await waitFor(() => {
+        expect(reparsing).toBe(true);
+        expect(confirm).toBeDisabled();
+      });
+      expect(screen.getByTestId('batch-status')).toHaveTextContent('待确认');
+      expect(within(screen.getByTestId('cash-batch-details')).getByText(to)).toBeInTheDocument();
+      if (source === 'inferred') expect(screen.getByTestId('ack-coverage')).toBeDisabled();
+      fireEvent.click(confirm);
+
+      releaseOptions();
+      await waitFor(() => expect(screen.getByTestId('batch-status')).toHaveTextContent('解析中'));
+      expect(screen.queryByTestId('confirm-import')).not.toBeInTheDocument();
+
+      releasePreview();
+      const box = await screen.findByRole('checkbox', { name: `确认推断覆盖区间（${from} 至 ${nextTo}）` });
+      const newConfirm = screen.getByTestId('confirm-import');
+      expect(box).not.toBeChecked();
+      expect(newConfirm).toBeDisabled();
+      expect(calls).toHaveLength(0);
+      fireEvent.click(box);
+      fireEvent.click(newConfirm);
+      expect(await screen.findByTestId('import-done')).toHaveTextContent('写入资金流水 1 条');
+      expect(calls.map(({ body }) => body)).toEqual([{ mode: 'all', acknowledge_warnings: false, acknowledge_coverage: true }]);
+    } finally {
+      releaseOptions();
+      releasePreview();
+    }
   });
 
   it('声明覆盖的仅表头批次提示警告，接受后成功写入零条', async () => {

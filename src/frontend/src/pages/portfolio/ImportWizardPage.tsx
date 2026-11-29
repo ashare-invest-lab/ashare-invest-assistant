@@ -214,10 +214,11 @@ function BatchView({ id }: { id: string }) {
   );
 }
 
-function DetectPanel({ b }: { b: ImportBatch }) {
-  const opts = useImportOptions();
+function DetectPanel({ b, opts }: { b: ImportBatch; opts: ReturnType<typeof useImportOptions> }) {
   const [form] = Form.useForm<CoverageForm>();
-  const [encoding, setEncoding] = useState<string | null>(b.encoding_override);
+  const [encoding, setEncoding] = useState<(typeof ENCODINGS)[number]['value'] | null>(
+    () => ENCODINGS.find(({ value }) => value === b.encoding_override?.toLowerCase())?.value ?? null,
+  );
   const [parser, setParser] = useState<string | null>(b.parser_id);
   const [mapping, setMapping] = useState<Record<string, string>>(b.mapping ?? {});
   const [asOf, setAsOf] = useState<string | null>(b.snapshot_as_of);
@@ -254,7 +255,8 @@ function DetectPanel({ b }: { b: ImportBatch }) {
               initialValues={declared ? { coverage_from: dayjs(declared.from), coverage_to: dayjs(declared.to) } : undefined}>
               <Space wrap style={{ marginBottom: 8 }}>
                 <span>编码</span>
-                <Select allowClear placeholder="自动识别" value={encoding ?? undefined} onChange={(v) => setEncoding(v ?? null)} style={{ width: 140 }} options={ENCODINGS.map((e) => ({ value: e, label: e }))} />
+                <Select aria-label="编码" allowClear placeholder="自动识别" value={encoding ?? undefined}
+                  onChange={(v) => setEncoding(v ?? null)} style={{ width: 140 }} options={[...ENCODINGS]} />
                 <span>解析器</span>
                 <Select allowClear placeholder="自动识别" value={parser ?? undefined} onChange={(v) => setParser(v ?? null)} style={{ width: 300 }} options={parsersFor(b.kind).map((p) => ({ value: p.id, label: p.text }))} data-testid="parser-select" />
                 {b.kind === 'positions' ? (
@@ -302,6 +304,7 @@ function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Impo
   const [filter, setFilter] = useState<RowFilter>({});
   const rows = useImportRows(b.batch_id, withRows, filter);
   const allRows = useImportRows(b.batch_id, withRows, {});
+  const opts = useImportOptions();
   const resolve = useResolveFinding();
   const discard = useDiscardImport();
   const navigate = useNavigate();
@@ -317,7 +320,7 @@ function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Impo
   return (
     <>
       <KindMismatch b={b} />
-      <DetectPanel key={`${b.parser_id}-${b.encoding_override}-${JSON.stringify(b.mapping)}-${coverageKey}`} b={b} />
+      <DetectPanel key={`${b.parser_id}-${b.encoding_override}-${JSON.stringify(b.mapping)}-${coverageKey}`} b={b} opts={opts} />
       {b.file_findings.length ? (
         <section className="imp-section" data-testid="file-findings">
           <h3>文件级提示（{b.file_findings.length}）</h3>
@@ -368,7 +371,7 @@ function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Impo
             </section>
           ) : null}
 
-          <ConfirmPanel key={coverageKey} b={b} onCommitted={onCommitted} />
+          <ConfirmPanel key={coverageKey} b={b} reparsePending={opts.isPending} reparseSubmittedAt={opts.submittedAt} onCommitted={onCommitted} />
         </>
       ) : (
         <>
@@ -437,13 +440,17 @@ export function RowsTable({ rows, loading, cash = false }: { rows: ImportPreview
   );
 }
 
-function ConfirmPanel({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: ImportConfirmResponse) => void }) {
+function ConfirmPanel({ b, reparsePending, reparseSubmittedAt, onCommitted }: {
+  b: ImportBatch; reparsePending: boolean; reparseSubmittedAt: number; onCommitted: (r: ImportConfirmResponse) => void;
+}) {
   const confirm = useConfirmImport();
   const cash = b.kind === 'cash_movements';
   const inferred = cash && b.coverage?.source === 'inferred' ? b.coverage : null;
   const [mode, setMode] = useState<'all' | 'valid_rows_only'>(b.stats.error ? 'valid_rows_only' : 'all');
   const [ack, setAck] = useState(false);
-  const [ackCoverage, setAckCoverage] = useState(false);
+  // 即使重解析后的区间相同，也必须重新勾选。
+  const [acknowledgedReparse, setAcknowledgedReparse] = useState<number | null>(null);
+  const ackCoverage = acknowledgedReparse === reparseSubmittedAt;
   // 同一次确认（同一请求体）的重试复用同一个 Idempotency-Key；改动请求体后换新 key
   const [key, setKey] = useState(newIdempotencyKey);
   const change = (fn: () => void) => { fn(); setKey(newIdempotencyKey()); confirm.reset(); };
@@ -474,12 +481,13 @@ function ConfirmPanel({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Imp
           {cash ? '已查看警告，接受默认处理' : `对未逐项处理的警告，接受默认处理（${b.stats.needs_action_open} 项）`}
         </Checkbox>
         {inferred ? (
-          <Checkbox id="acknowledge_coverage" checked={ackCoverage} disabled={confirm.isPending} onChange={(ev) => change(() => setAckCoverage(ev.target.checked))}
+          <Checkbox id="acknowledge_coverage" checked={ackCoverage} disabled={confirm.isPending || reparsePending}
+            onChange={(ev) => change(() => setAcknowledgedReparse(ev.target.checked ? reparseSubmittedAt : null))}
             aria-invalid={fields.has('acknowledge_coverage') || undefined} data-testid="ack-coverage">
             确认推断覆盖区间（{inferred.from} 至 {inferred.to}）
           </Checkbox>
         ) : null}
-        <Button type="primary" loading={confirm.isPending} disabled={!!inferred && !ackCoverage} data-testid="confirm-import"
+        <Button type="primary" loading={confirm.isPending} disabled={reparsePending || (!!inferred && !ackCoverage)} data-testid="confirm-import"
           onClick={() => confirm.mutate({
             id: b.batch_id, key,
             body: { mode, acknowledge_warnings: ack, ...(inferred && ackCoverage ? { acknowledge_coverage: true } : {}) },
