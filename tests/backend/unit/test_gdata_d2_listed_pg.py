@@ -22,6 +22,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
+from app.ingest import daily_bars_schedule as scheduling
 from app.marketdata import daily_bars as market
 from app.marketdata import daily_bars_outbox as intents
 from app.workers import jobs
@@ -29,6 +30,7 @@ from sqlalchemy import insert, text
 
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, NOW, OWNER, facts, world  # noqa: F401
 from tests.backend.unit.test_daily_bars_time_gate_c2 import Redis, at
+from tests.backend.unit.test_gdata_d2_listed import worker_delivery  # noqa: F401
 
 UNIVERSE = "listed_sh_sz"
 OPTION = ["--universe", "listed-sh-sz"]
@@ -273,3 +275,53 @@ def test_expired_listed_chain_restarts_next_beijing_day_at_sequence_zero(
     assert tick(listed, next_day) == 1 and listed.calls == CODES[:6]
     assert tick(listed, next_day) == 1 and listed.calls == CODES
     assert tick(listed, next_day) == 0 and facts(listed)[2] == len(CODES)
+
+
+@pytest.fixture
+def listed_delivery(listed, worker_delivery, monkeypatch):
+    state = worker_delivery
+    state.args["user_id"] = str(OWNER)
+    monkeypatch.setattr(jobs, "_engine", lambda _: listed.engine)
+    monkeypatch.setattr(intents, "utcnow", lambda: state.now)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: listed.grant)
+    return state
+
+
+def test_same_day_listed_delivery_enqueues_dated_key(listed, listed_delivery):
+    state = listed_delivery
+    scheduling.delay(state.client, state.args, at(17, 45))
+    assert state.now == at(17, 46)
+    assert jobs.beat_slots(state.settings, client=state.client) == [jobs.DAILY_BARS_FETCH]
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+    items, runs, count = facts(listed)
+    assert len(items) == len(runs) == 1 and count == 0 and listed.calls == []
+    assert items[0].batch_seq == 0
+    assert items[0].idempotency_key.endswith(f":universe={UNIVERSE}:d={DAY:%Y%m%d}")
+
+
+def test_cross_day_listed_delivery_does_not_create_a_new_intent(listed, listed_delivery):
+    state = listed_delivery
+    assert enqueue_listed(listed, now=at(16, 59)) == 1
+    consumer.wake_delayed(
+        listed.engine, state.client, clock=lambda: at(17, 15),
+        stop=listed.root / "STOP", halt=listed.root / "HALTED",
+    )
+    (raw,) = state.client.delayed
+    assert json.loads(raw)["enqueued_at"] == int(at(17, 45).timestamp())
+    before = facts(listed)
+    state.now = at(0, 30) + dt.timedelta(days=1)
+    assert jobs.beat_slots(state.settings, client=state.client) == [jobs.DAILY_BARS_FETCH]
+    result = jobs.worker_tick(state.settings, client=state.client)
+    assert facts(listed) == before
+    assert result == [(jobs.DAILY_BARS_FETCH, "expired")]
+    assert not state.client.delayed and not state.client.queued
+
+    # A new explicit submission has a fresh queue timestamp and can create the next key.
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+    items, runs, count = facts(listed)
+    assert len(items) == len(runs) == 2 and count == 0 and listed.calls == []
+    assert {item.batch_seq for item in items} == {0}
+    assert {item.idempotency_key.rsplit(":", 1)[-1] for item in items} == {
+        f"d={DAY:%Y%m%d}", f"d={state.now:%Y%m%d}",
+    }

@@ -45,6 +45,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
@@ -61,6 +62,7 @@ from app.config import Settings
 from app.db.engine import engine_for
 from app.feedback.worker import TASK as RC5_EXPIRY
 from app.feedback.worker import task as rc5_expiry_task
+from app.ingest.daily_bars_plan import BEIJING
 from app.intraday.engine import TASK as INTRADAY_UPDATED
 from app.intraday.engine import task as intraday_updated_task
 from app.marketdata.daily_bars import DAILY_BARS_FETCH, daily_bars_fetch_task
@@ -601,6 +603,16 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 log.warning("worker 丢弃无法解析的任务")
                 done.append(("", "bad_payload"))
                 continue
+            if task == DAILY_BARS_FETCH and args.get("universe") is not None:
+                enqueued_at = body.get("enqueued_at")
+                enqueued_day = None
+                if type(enqueued_at) is int:
+                    with contextlib.suppress(OverflowError, OSError, ValueError):
+                        enqueued_day = dt.datetime.fromtimestamp(enqueued_at, BEIJING).date()
+                if enqueued_day != dt.datetime.now(dt.UTC).astimezone(BEIJING).date():
+                    log.warning("worker 丢弃过期的日 K 任务")
+                    done.append((task, "expired"))
+                    continue
             fn = TASKS.get(task)
             if fn is None:
                 log.warning("worker 丢弃未知任务 %s", task[:64])
