@@ -5,16 +5,39 @@ import datetime as dt
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import cast
+from uuid import UUID
 
 import pytest
 from sqlalchemy import Connection
 
-from app.aggregates.market_limits import _limit_prices, close_limit_counts
+from app.aggregates import market_limits, market_overview
+from app.aggregates.market_limits import _limit_prices
 from app.aggregates.market_overview import _limit_counts
+from app.marketdata import daily_snapshot
 
 DAY = dt.date(2026, 7, 3)
 AS_OF = dt.datetime(2026, 7, 3, 10, tzinfo=dt.UTC)
 CODE = "TEST-A.SH"
+LICENCE = UUID(int=1)
+STOCK = {"board": "main", "exchange": "SH", "list_date": dt.date(2020, 1, 1)}
+BAR = {
+    "is_suspended": False,
+    "volume": Decimal(100),
+    "pre_close": Decimal(10),
+    "close": Decimal(11),
+}
+
+
+def counts(conn: object, stocks: dict[str, object]) -> tuple[int | None, int | None]:
+    return _limit_counts(
+        [],
+        True,
+        conn=cast(Connection, conn),
+        stocks=stocks,
+        observed_day=DAY,
+        licence=LICENCE,
+        as_of=AS_OF,
+    )
 
 
 @pytest.mark.parametrize(
@@ -30,7 +53,10 @@ CODE = "TEST-A.SH"
     ids=["10pct", "20pct", "half-up", "one-tick", "floor", "old-main-st"],
 )
 def test_limit_prices(previous: str, pct: str, up: str, down: str) -> None:
-    assert _limit_prices(Decimal(previous), Decimal(pct)) == (Decimal(up), Decimal(down))
+    assert _limit_prices(Decimal(previous), Decimal(pct)) == (
+        Decimal(up),
+        Decimal(down),
+    )
 
 
 class NoQueries:
@@ -39,84 +65,61 @@ class NoQueries:
 
 
 @pytest.mark.parametrize(
-    ("bar_overrides", "stock_overrides"),
+    ("code", "overrides"),
     [
-        ({"is_suspended": None}, {}),
-        ({"volume": None}, {}),
-        ({"volume": 0}, {}),
-        ({"is_suspended": True}, {}),
-        ({"code": "TEST-MISSING.SH"}, {}),
-        ({"code": "TEST-A.BJ"}, {}),
-        ({}, {"exchange": "BJ"}),
-        ({}, {"board": None}),
-        ({}, {"board": "bse"}),
-        ({}, {"list_date": None}),
-        ({}, {"list_date": DAY + dt.timedelta(days=1)}),
-        ({"pre_close": Decimal("0")}, {}),
-        ({"pre_close": "10"}, {}),
-        ({"close": "11"}, {}),
-        ({"close": Decimal("11.001")}, {}),
-    ],
-    ids=[
-        "no-suspension",
-        "no-volume",
-        "only-zero-volume",
-        "only-suspended",
-        "no-security",
-        "bj-code",
-        "bj-exchange",
-        "no-board",
-        "bse",
-        "no-list-date",
-        "future-list-date",
-        "zero-previous",
-        "nondecimal-previous",
-        "nondecimal-close",
-        "off-tick-close",
+        pytest.param(CODE, None, id="empty-pool"),
+        pytest.param("TEST-A.BJ", {}, id="bj-code"),
+        pytest.param(CODE, {"exchange": "BJ"}, id="bj-exchange"),
+        pytest.param(CODE, {"board": None}, id="no-board"),
+        pytest.param(CODE, {"board": "bse"}, id="bse"),
+        pytest.param(CODE, {"list_date": None}, id="no-list-date"),
+        pytest.param(CODE, {"list_date": DAY.replace(day=4)}, id="future-list-date"),
+        pytest.param(CODE, {"risk_flag": "delisting"}, id="delisting"),
     ],
 )
-def test_preflight_returns_none_before_querying(
-    bar_overrides: dict[str, object], stock_overrides: dict[str, object]
+def test_pool_preflight_returns_none_before_querying(
+    code: str, overrides: dict[str, object] | None
 ) -> None:
-    bar = {
-        "code": CODE,
-        "trade_date": DAY,
-        "is_suspended": False,
-        "volume": Decimal(100),
-        "pre_close": Decimal(10),
-        "close": Decimal(11),
-    }
-    stock = {"board": "main", "exchange": "SH", "list_date": dt.date(2020, 1, 1), "risk_flag": None}
-    # 同一个 BJ 代码即使配了沪深板块，也必须闭门。
-    row = SimpleNamespace(_mapping=bar | bar_overrides)
-    stocks = {CODE: SimpleNamespace(_mapping=stock | stock_overrides)}
-    stocks["TEST-A.BJ"] = stocks[CODE]
-    assert (
-        close_limit_counts(cast(Connection, NoQueries()), rows=[row], stocks=stocks, as_of=AS_OF)
-        is None
-    )
+    pool = {} if overrides is None else {code: SimpleNamespace(_mapping=STOCK | overrides)}
+    assert counts(NoQueries(), pool) == (None, None)
 
 
-def test_mixed_trade_dates_fail_preflight_even_with_suspended_row() -> None:
-    bar = {
-        "code": CODE,
-        "trade_date": DAY,
-        "is_suspended": False,
-        "volume": Decimal(100),
-        "pre_close": Decimal(10),
-        "close": Decimal(11),
-    }
-    rows = [
-        SimpleNamespace(_mapping=bar),
-        SimpleNamespace(
-            _mapping=bar | {"trade_date": DAY - dt.timedelta(days=1), "is_suspended": True}
-        ),
-    ]
-    stocks = {CODE: SimpleNamespace(_mapping={"board": "main", "list_date": dt.date(2020, 1, 1)})}
-    assert (
-        close_limit_counts(cast(Connection, NoQueries()), rows=rows, stocks=stocks, as_of=AS_OF)
-        is None
-    )
+class BarsOnly:
+    def __init__(self, overrides: dict[str, object] | None) -> None:
+        self.rows = (
+            [] if overrides is None else [SimpleNamespace(code=CODE, _mapping=BAR | overrides)]
+        )
+        self.queried = False
+
+    def execute(self, statement: object) -> list[SimpleNamespace]:
+        assert not self.queried
+        assert "FROM market.daily_bars" in str(statement)
+        self.queried = True
+        return self.rows
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param(None, id="no-row"),
+        pytest.param({"is_suspended": None}, id="no-suspension"),
+        pytest.param({"volume": None, "is_suspended": True}, id="no-volume"),
+        pytest.param({"volume": Decimal("NaN")}, id="nan-volume"),
+        pytest.param({"volume": -1}, id="negative-volume"),
+        pytest.param({"pre_close": Decimal(0)}, id="zero-previous"),
+        pytest.param({"pre_close": "10"}, id="nondecimal-previous"),
+        pytest.param({"close": "11"}, id="nondecimal-close"),
+        pytest.param({"close": Decimal("11.001")}, id="off-tick-close"),
+    ],
+)
+def test_bar_preflight_returns_none_before_pit_queries(overrides: dict[str, object] | None) -> None:
+    conn = BarsOnly(overrides)
+    assert counts(conn, {CODE: SimpleNamespace(_mapping=STOCK)}) == (None, None)
+    assert conn.queried
+
+
+def test_final_after_matches_overview_and_daily_snapshot() -> None:
+    assert market_limits.FINAL_AFTER == market_overview.FINAL_AFTER == daily_snapshot.FINAL_AFTER
 
 
 def test_limit_counts_default_close_and_intraday_source_flags() -> None:

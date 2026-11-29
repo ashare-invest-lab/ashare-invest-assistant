@@ -7,31 +7,33 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import cast
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 from sqlalchemy import Connection, select
 
 from app.config_files import MarketRuleSegment
-from app.db.tables.market import security_risk_flag_history, trading_calendar
+from app.db.tables.market import daily_bars, security_risk_flag_history, trading_calendar
 from app.db.tables.strategy import market_rule_versions
 from app.schemas.enums import Board, SecurityRiskFlag
 
 TICK = Decimal("0.01")
 IPO_LOOKBACK = dt.timedelta(days=45)
+BEIJING = ZoneInfo("Asia/Shanghai")
+FINAL_AFTER = dt.time(17, 10)
 
 
 @dataclass(frozen=True)
-class _Bar:
+class _Stock:
     code: str
     board: Board
     list_date: dt.date
     risk_flag: object
-    close: Decimal
-    pre_close: Decimal
 
 
 def _mapping(row: object) -> Mapping[str, object]:
@@ -45,44 +47,88 @@ def _limit_prices(pre_close: Decimal, pct: Decimal) -> tuple[Decimal, Decimal]:
     return max(up, pre_close + TICK), max(TICK, min(down, pre_close - TICK))
 
 
-def _countable_bars(
-    rows: list[object], stocks: Mapping[str, object], day: dt.date
-) -> list[_Bar] | None:
-    bars = []
-    for row in rows:
-        bar = _mapping(row)
-        if bar.get("trade_date") != day:
-            return None
-        suspended, volume = bar.get("is_suspended"), bar.get("volume")
-        if not isinstance(suspended, bool) or not isinstance(volume, (Decimal, int)):
-            return None
-        if not Decimal(volume).is_finite() or volume < 0:
-            return None
-        if suspended or volume == 0:
-            continue
-        code = bar.get("code")
-        if not isinstance(code, str) or code.endswith(".BJ") or code not in stocks:
-            return None
-        stock = _mapping(stocks[code])
+def _pool_stocks(stocks: Mapping[str, object], day: dt.date) -> list[_Stock] | None:
+    pool = []
+    for code, row in stocks.items():
+        stock = _mapping(row)
         board, list_date = stock.get("board"), stock.get("list_date")
-        if board not in (Board.MAIN, Board.CHINEXT, Board.STAR) or stock.get("exchange") == "BJ":
+        risk_flag = stock.get("risk_flag")
+        if (
+            code.endswith(".BJ")
+            or stock.get("exchange") not in ("SH", "SZ")
+            or board not in (Board.MAIN, Board.CHINEXT, Board.STAR)
+            or risk_flag == SecurityRiskFlag.DELISTING
+        ):
             return None
         if not isinstance(list_date, dt.date) or list_date > day:
             return None
+        pool.append(_Stock(code, Board(cast(str, board)), list_date, risk_flag))
+    return pool
+
+
+def _visible_bars(
+    conn: Connection,
+    codes: Mapping[str, object],
+    day: dt.date,
+    licence: uuid.UUID,
+    as_of: dt.datetime,
+) -> dict[str, Mapping[str, object]]:
+    b = daily_bars.c
+    rows = conn.execute(
+        select(b.code, b.is_suspended, b.volume, b.close, b.pre_close)
+        .where(
+            b.code.in_(list(codes)),
+            b.trade_date == day,
+            b.adj_type == "none",
+            b.source == "mairui",
+            b.source_licence_id == licence,
+            b.fetched_at <= as_of,
+            b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
+        )
+        .order_by(b.code, b.fetched_at.desc())
+    )
+    chosen: dict[str, Mapping[str, object]] = {}
+    for row in rows:
+        chosen.setdefault(row.code, _mapping(row))
+    return chosen
+
+
+def _trading_prices(
+    pool: list[_Stock], bars: Mapping[str, Mapping[str, object]], day: dt.date
+) -> dict[str, tuple[Decimal, Decimal] | None] | None:
+    prices: dict[str, tuple[Decimal, Decimal] | None] = {}
+    for stock in pool:
+        bar = bars.get(stock.code)
+        if bar is None:
+            return None
+        suspended, volume = bar.get("is_suspended"), bar.get("volume")
+        if (
+            not isinstance(suspended, bool)
+            or not isinstance(volume, (Decimal, int))
+            or isinstance(volume, bool)
+            or not Decimal(volume).is_finite()
+            or volume < 0
+        ):
+            return None
+        if suspended or volume == 0:
+            continue
         close, pre_close = bar.get("close"), bar.get("pre_close")
         if (
             not isinstance(close, Decimal)
             or not close.is_finite()
+            or close <= 0
             or close % TICK != 0
             or not isinstance(pre_close, Decimal)
             or not pre_close.is_finite()
             or pre_close <= 0
         ):
-            return None
-        bars.append(
-            _Bar(code, Board(cast(str, board)), list_date, stock.get("risk_flag"), close, pre_close)
-        )
-    return bars
+            if day - stock.list_date >= IPO_LOOKBACK:
+                return None
+            # 近 45 日内上市的股票须先查开市日，才能判定是否需要比较价。
+            prices[stock.code] = None
+        else:
+            prices[stock.code] = (close, pre_close)
+    return prices
 
 
 def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketRuleSegment | None:
@@ -101,8 +147,8 @@ def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketR
         return None
 
 
-def _main_board_st(conn: Connection, bars: list[_Bar], day: dt.date) -> set[str] | None:
-    main = {bar.code: bar.risk_flag for bar in bars if bar.board == Board.MAIN}
+def _main_board_st(conn: Connection, pool: list[_Stock], day: dt.date) -> set[str] | None:
+    main = {stock.code: stock.risk_flag for stock in pool if stock.board == Board.MAIN}
     if not main:
         return set()
     history = security_risk_flag_history.c
@@ -130,8 +176,8 @@ def _main_board_st(conn: Connection, bars: list[_Bar], day: dt.date) -> set[str]
     return st
 
 
-def _ipo_open_days(conn: Connection, bars: list[_Bar], day: dt.date) -> dict[dt.date, int] | None:
-    first = min((bar.list_date for bar in bars if day - bar.list_date < IPO_LOOKBACK), default=None)
+def _ipo_open_days(conn: Connection, pool: list[_Stock], day: dt.date) -> dict[dt.date, int] | None:
+    first = min((s.list_date for s in pool if day - s.list_date < IPO_LOOKBACK), default=None)
     if first is None:
         return {}
     calendar = trading_calendar.c
@@ -153,26 +199,27 @@ def _ipo_open_days(conn: Connection, bars: list[_Bar], day: dt.date) -> dict[dt.
 def close_limit_counts(
     conn: Connection,
     *,
-    rows: list[object],
     stocks: Mapping[str, object],
+    observed_day: dt.date,
+    licence: uuid.UUID,
     as_of: dt.datetime,
 ) -> tuple[int, int] | None:
-    """Return close limit counts when every countable bar has sufficient evidence."""
-    day = _mapping(rows[0]).get("trade_date") if rows else None
-    if not isinstance(day, dt.date):
+    """Return close limit counts only with evidence for the entire observed-day pool."""
+    day = observed_day
+    pool = _pool_stocks(stocks, day)
+    if not pool:
         return None
-    bars = _countable_bars(rows, stocks, day)
-    if not bars:
+    bars = _visible_bars(conn, stocks, day, licence, as_of)
+    prices = _trading_prices(pool, bars, day)
+    if prices is None:
         return None
     segment = _rule_segment(conn, day, as_of)
     if segment is None:
         return None
-    st = _main_board_st(conn, bars, day)
+    st = _main_board_st(conn, pool, day)
     if st is None:
         return None
-    if any(bar.board != Board.MAIN and bar.risk_flag == SecurityRiskFlag.DELISTING for bar in bars):
-        return None
-    open_days = _ipo_open_days(conn, bars, day)
+    open_days = _ipo_open_days(conn, pool, day)
     if open_days is None:
         return None
 
@@ -180,12 +227,16 @@ def close_limit_counts(
     limits = {Board.MAIN: pct.main_board, Board.CHINEXT: pct.chinext, Board.STAR: pct.star}
     ipo_days = segment.no_limit.registered_ipo_first_days
     up = down = 0
-    for bar in bars:
-        if bar.list_date in open_days and open_days[bar.list_date] <= ipo_days:
+    for stock in pool:
+        if stock.code not in prices or open_days.get(stock.list_date, ipo_days + 1) <= ipo_days:
             continue
+        price_pair = prices[stock.code]
+        if price_pair is None:
+            return None
+        close, pre_close = price_pair
         upper, lower = _limit_prices(
-            bar.pre_close, pct.main_board_st if bar.code in st else limits[bar.board]
+            pre_close, pct.main_board_st if stock.code in st else limits[stock.board]
         )
-        up += int(bar.close >= upper)
-        down += int(bar.close <= lower)
+        up += int(close >= upper)
+        down += int(close <= lower)
     return up, down

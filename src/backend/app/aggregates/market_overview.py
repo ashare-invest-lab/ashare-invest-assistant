@@ -354,11 +354,21 @@ def _limit_counts(
     conn: Connection | None = None,
     stocks: Mapping[str, object] | None = None,
     as_of: dt.datetime | None = None,
+    observed_day: dt.date | None = None,
+    licence: uuid.UUID | None = None,
 ) -> tuple[int | None, int | None]:
     if close_mode:
-        if conn is None or stocks is None or as_of is None:
+        if (
+            conn is None
+            or stocks is None
+            or as_of is None
+            or observed_day is None
+            or licence is None
+        ):
             return None, None
-        counts = close_limit_counts(conn, rows=rows, stocks=stocks, as_of=as_of)
+        counts = close_limit_counts(
+            conn, stocks=stocks, observed_day=observed_day, licence=licence, as_of=as_of
+        )
         return counts if counts is not None else (None, None)
     up = down = 0
     usable = 0
@@ -526,12 +536,23 @@ def _overview(
         else:
             turnover += amount
     denominator = up + down + flat
+    observed_day = _observed_date(rows, close_mode) if close_mode else None
+    close_stocks = None
+    if observed_day is not None:
+        day_stocks = stocks if observed_day == clock.trade_date else _stock_rows(conn, observed_day)
+        close_stocks = {
+            str(_row_value(row, "code")): row
+            for row in day_stocks
+            if _row_value(row, "exchange") in ("SH", "SZ")
+        }
     limit_up, limit_down = _limit_counts(
         [by_code[code] for code in sorted(observed)],
         close_mode,
         conn=conn,
-        stocks={str(_row_value(row, "code")): row for row in stocks} if close_mode else None,
+        stocks=close_stocks,
         as_of=query_as_of,
+        observed_day=observed_day,
+        licence=licence,
     )
     breadth = (
         Breadth(
