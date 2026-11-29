@@ -18,6 +18,7 @@ def test_explicit_mainline_snapshot_matches_migration_graph():
     manifest = json.loads(Path(__file__).with_name('tt21_mainline.json').read_text())
     assert manifest['baseline'] == '18e27b3aadc3bd3fb21e829f1a97c25498cbf0d2'
     assert manifest['main_migration_baseline'] == '465e02046fa8d971897603742497444f884e89a2'
+    assert expected_main_head(BACKEND) == manifest['expected_head']
     config = Config()
     config.set_main_option('script_location', str(BACKEND / 'migrations'))
     script = ScriptDirectory.from_config(config)
