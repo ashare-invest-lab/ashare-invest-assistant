@@ -8,6 +8,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Final, Protocol
@@ -21,7 +22,12 @@ from app.api.v1.portfolio import _account
 from app.bj_offline_volume import _BJ, _QUALIFIED_RE, _bj_write_unconfirmed, qualified_code
 from app.common.errors import AppError
 from app.config import Settings
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import (
+    daily_bars,
+    securities,
+    security_listing_status_history,
+    trading_calendar,
+)
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -30,6 +36,7 @@ from app.reports.service import covered
 from app.schemas.enums import GapReason
 
 DAILY_BARS_FETCH: str = "daily_bars_fetch"
+DELIVERY_DAY: ContextVar[dt.date | None] = ContextVar("daily_bars_delivery_day", default=None)
 UPSERT_BATCH_ROWS: Final[int] = 1000
 UPSERT_PARAMS_PER_ROW: Final[int] = 14
 if UPSERT_BATCH_ROWS * UPSERT_PARAMS_PER_ROW > 65535:
@@ -44,6 +51,10 @@ _ALLOWED_SOURCES = frozenset({"fake", "mairui"})
 TDX_LOCAL_SOURCE: Final[str] = "tdx_local"
 ReconcileSink = Callable[[dict[str, object]], None]
 _reconcile_logger = logging.getLogger("app.marketdata.daily_bars.reconcile")
+
+
+class DeliveryExpiredError(Exception):
+    """The worker delivery expired before it could enqueue an intent."""
 
 
 def _log_reconcile(record: dict[str, object]) -> None:
@@ -577,6 +588,34 @@ def daily_universe(
     return sorted(listed)
 
 
+def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
+    """Match the market overview's as-of listing rules for SH/SZ stocks."""
+    s = securities.c
+    h = security_listing_status_history.c
+    return list(
+        conn.scalars(
+            select(s.code)
+            .select_from(
+                securities.outerjoin(
+                    security_listing_status_history,
+                    (h.code == s.code)
+                    & (h.valid_from <= trade_date)
+                    & (h.valid_until.is_(None) | (h.valid_until > trade_date)),
+                )
+            )
+            .where(
+                s.type == "stock",
+                s.exchange.in_(("SH", "SZ")),
+                s.list_date.is_(None) | (s.list_date <= trade_date),
+                s.delist_date.is_(None) | (s.delist_date > trade_date),
+                func.coalesce(h.listing_status, s.listing_status) == "listed",
+            )
+            .distinct()
+            .order_by(s.code)
+        )
+    )
+
+
 def _approved_owners(conn: Connection) -> list[uuid.UUID]:
     return list(
         conn.execute(select(users.c.id).where(users.c.status == "approved").order_by(users.c.id))
@@ -823,37 +862,54 @@ def daily_bars_fetch_task(
     batch_kind: str = "daily",
     batch_seq: int = 0,
     codes: list[str] | None = None,
+    universe: str | None = None,
 ) -> int:
+    from app.ingest.daily_bars import validate_backfill_universe
+    from app.marketdata import daily_bars_outbox
     from app.workers.jobs import _engine
 
+    validate_backfill_universe(universe, batch_kind, codes)
     day, uid = _validate_task_args(trade_date, user_id, window_trading_days)
     if batch_kind == "backfill" and window_trading_days is None:
         raise ValueError("window_trading_days is required for backfill")
+    stamp = None
+    if universe is not None:
+        from app.ingest.daily_bars_plan import BEIJING
+
+        stamp = daily_bars_outbox.utcnow()
+        expected = DELIVERY_DAY.get()
+        if expected is not None and stamp.astimezone(BEIJING).date() != expected:
+            raise DeliveryExpiredError
     engine = _engine(settings)
     try:
         with engine.begin() as conn:
-            if settings.daily_bars_source == "off":
-                stats = _empty_stats(uid, window_trading_days, issues=["daily_bars_source_off"])
-                _record_run(conn, day, uid, window_trading_days, status="skipped", stats=stats)
-                return 0
             if settings.daily_bars_source == "mairui":
-                from app.marketdata.daily_bars_outbox import enqueue
+                from functools import partial
 
-                enqueue(
+                enqueue = daily_bars_outbox.enqueue
+                enqueue_intent = enqueue if stamp is None else partial(enqueue, now=stamp)
+                enqueue_intent(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
-                    batch_kind=batch_kind, batch_seq=batch_seq, codes=codes,
+                    batch_kind=batch_kind, batch_seq=batch_seq, codes=codes, universe=universe,
                 )
                 # The worker schedules only; inserted bars remain zero until ingest consumes.
                 return 0
-            return fetch_and_record(
-                conn,
-                FakeDailyBarsSource(),
-                trade_date=day,
-                user_id=uid,
-                window_trading_days=window_trading_days,
-            )
+            with daily_bars_outbox._guard_delivery_writes(conn, universe):
+                if settings.daily_bars_source == "off":
+                    stats = _empty_stats(uid, window_trading_days, issues=["daily_bars_source_off"])
+                    _record_run(conn, day, uid, window_trading_days, status="skipped", stats=stats)
+                    return 0
+                return fetch_and_record(
+                    conn,
+                    FakeDailyBarsSource(),
+                    trade_date=day,
+                    user_id=uid,
+                    window_trading_days=window_trading_days,
+                )
+    except DeliveryExpiredError:
+        raise
     except Exception as exc:
-        with engine.begin() as conn:
+        with engine.begin() as conn, daily_bars_outbox._guard_delivery_writes(conn, universe):
             _record_run(
                 conn,
                 day,

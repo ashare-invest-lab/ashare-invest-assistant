@@ -42,6 +42,7 @@ from app.marketdata.daily_bars import (
     _empty_stats,
     _record_run,
     daily_universe,
+    listed_sh_sz_codes,
     upsert_daily_bars,
 )
 from app.marketdata.daily_snapshot import FINAL_AFTER
@@ -93,6 +94,31 @@ def history_path(code: str) -> str:
         except CodeReject:
             pass
     raise DailyHaltError("daily_bars_code_invalid")
+
+
+def listed_sh_sz_history_codes(conn: Connection, trade_date: dt.date) -> list[str]:
+    """Filter bad master codes before any request can turn them into a HALT."""
+    codes = []
+    for code in listed_sh_sz_codes(conn, trade_date):
+        try:
+            history_path(code)
+        except DailyHaltError:
+            continue
+        codes.append(code)
+    return codes
+
+
+def validate_backfill_universe(
+    universe: str | None, batch_kind: str, codes: Sequence[str] | None
+) -> None:
+    if universe is None:
+        return
+    if universe != "listed_sh_sz":
+        raise ValueError("invalid daily-bar universe")
+    if batch_kind != "backfill":
+        raise ValueError("universe requires batch_kind=backfill")
+    if codes is not None:
+        raise ValueError("universe and codes are mutually exclusive")
 
 
 def history_query(start: dt.date, end: dt.date) -> str:
@@ -364,8 +390,10 @@ def fetch_mairui_daily_bars(
     code_ready: Callable[[str], bool] | None = None,
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
+    universe: str | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
+    validate_backfill_universe(universe, batch_kind, codes_filter)
     send = transport if transport is not None else _transport_disabled
     stop = stop_path if stop_path is not None else LISTS_STOP
     halt = halt_path if halt_path is not None else HALT
@@ -461,10 +489,13 @@ def fetch_mairui_daily_bars(
         )
         return 0
 
-    codes = daily_universe(conn, user_id, trade_date)
-    if codes_filter is not None:
-        selected = set(codes_filter)
-        codes = [code for code in codes if code in selected]
+    if universe == "listed_sh_sz":
+        codes = listed_sh_sz_history_codes(conn, trade_date)
+    else:
+        codes = daily_universe(conn, user_id, trade_date)
+        if codes_filter is not None:
+            selected = set(codes_filter)
+            codes = [code for code in codes if code in selected]
     if not codes:
         record_run(
             conn,

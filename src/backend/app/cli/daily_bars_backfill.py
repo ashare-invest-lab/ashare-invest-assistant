@@ -17,10 +17,12 @@ from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import trading_calendar
 from app.db.tables.users import users
+from app.ingest.daily_bars import listed_sh_sz_history_codes
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, backfill_start_blocked
 from app.marketdata.daily_bars import (
     DAILY_BARS_FETCH,
     UPSERT_BATCH_ROWS,
+    _approved_owners,
     backfill_window_days,
     daily_universe,
 )
@@ -85,6 +87,11 @@ def main(
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--codes")
+    parser.add_argument(
+        "--universe",
+        choices=["listed-sh-sz"],
+        help="range backfill for SH/SZ listed stocks, once per approved owner with a valid grant",
+    )
     parser.add_argument("--trade-date", dest="trade_date", default=None)
     parser.add_argument(
         "--apply",
@@ -93,6 +100,14 @@ def main(
     )
     args = parser.parse_args(argv)
     ranged = args.start is not None or args.end is not None
+    universe = "listed_sh_sz" if args.universe == "listed-sh-sz" else None
+    if universe is not None:
+        if args.codes is not None:
+            print("refused: --universe cannot combine with --codes")
+            return 1
+        if not (args.start and args.end) or args.years is not None or args.trade_date is not None:
+            print("refused: --universe requires --start/--end without --years/--trade-date")
+            return 1
     if ranged and (args.years is not None or args.trade_date is not None):
         print("refused: --start/--end cannot combine with --years/--trade-date")
         return 1
@@ -185,14 +200,23 @@ def main(
         if window is None:
             print("calendar_not_covered")
             return 1
-        count = _universe_size(conn, day, codes)
+        if universe is not None:
+            listed_counts = [len(listed_sh_sz_history_codes(conn, date)) for date in days]
+            count = listed_counts[-1]
+            estimated_calls = sum(listed_counts)
+            approved_owners = len(_approved_owners(conn))
+        else:
+            count = _universe_size(conn, day, codes)
+            estimated_calls = count * len(days) if ranged else count
 
     if ranged:
         print(f"start={start}")
         print(f"end={end}")
         print(f"open_days={len(days)}")
         print(f"securities={count}")
-        print(f"estimated_calls={count * len(days)}")
+        print(f"estimated_calls={estimated_calls}")
+        if universe is not None:
+            print(f"approved_owners={approved_owners}")
     else:
         days = [day]
         rows = count * window
@@ -217,6 +241,8 @@ def main(
             }
             if codes is not None:
                 payload["codes"] = codes
+            if universe is not None:
+                payload["universe"] = universe
             jobs_mod._push(client, DAILY_BARS_FETCH, payload)
     finally:
         if redis_client is None:

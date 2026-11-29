@@ -829,7 +829,7 @@ def test_fetch_and_record_fetched_at_injection(b_db: SimpleNamespace) -> None:
         assert after == before
     params = list(inspect.signature(m.daily_bars_fetch_task).parameters)
     assert params == [
-        "settings", "trade_date", "user_id", "window_trading_days", "batch_kind", "batch_seq", "codes",
+        "settings", "trade_date", "user_id", "window_trading_days", "batch_kind", "batch_seq", "codes", "universe",
     ]
 
 
