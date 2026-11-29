@@ -11,7 +11,7 @@ import { usePortfolio } from '../../api/queries';
 import type { PortfolioPosition } from '../../api/types';
 import { DataStatusTag, ErrorBox, Loading } from '../../components/common';
 import { CursorPager } from '../../components/CursorPager';
-import { DILUTED_COST_NOTE, IMPORT_STATUS, RECON_KIND, RECON_STATUS, TRADE_SIDE, voidReasonText } from '../../i18n/importLabels';
+import { DILUTED_COST_NOTE, IMPORT_KIND, IMPORT_STATUS, RECON_KIND, RECON_STATUS, TRADE_SIDE, voidReasonText } from '../../i18n/importLabels';
 import { fmtAmount, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { applyFieldErrors } from '../../lib/formErrors';
 import { TERM } from '../../i18n/statementTerms';
@@ -68,7 +68,7 @@ export function PortfolioPage() {
             />
           ) : null}
           <Button onClick={() => setCreating(true)}>新建账户</Button>
-          <Button type="primary" disabled={!accountId} onClick={() => navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId ?? '')}`)} data-testid="go-import">导入交割单 / 持仓</Button>
+          <Button type="primary" disabled={!accountId} onClick={() => navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId ?? '')}`)} data-testid="go-import">导入</Button>
         </Space>
       </div>
       {unknownAsked ? (
@@ -76,7 +76,7 @@ export function PortfolioPage() {
           title={list.length ? '链接中的账户不存在或不属于你，已切换到第一个账户。' : '链接中的账户不存在或不属于你。'} />
       ) : null}
       {!list.length ? (
-        <Empty description="还没有券商账户。先新建一个账户，再导入通达信交割单或持仓快照。" />
+        <Empty description="还没有券商账户。先新建一个账户，再导入文件。" />
       ) : (
         <Tabs
           activeKey={tab}
@@ -365,7 +365,7 @@ function ImportsTab({ accountId }: { accountId: string }) {
         locale={{ emptyText: '暂无导入记录' }}
         columns={[
           { title: '上传时间', dataIndex: 'created_at', render: (v: string) => <span className="mono">{fmtTime(v)}</span> },
-          { title: '类型', dataIndex: 'kind', render: (k: ImportBatchSummary['kind']) => (k === 'trades' ? '交割单 / 成交' : k === 'positions' ? '持仓快照' : '未知') },
+          { title: '类型', dataIndex: 'kind', render: (k: ImportBatchSummary['kind']) => ownValue(IMPORT_KIND, k) ?? '未知' },
           { title: '状态', dataIndex: 'status', render: (s: ImportBatchSummary['status']) => <EnumTag value={ownValue(IMPORT_STATUS, s)} /> },
           {
             title: '行数（正常 / 警告 / 错误 / 跳过）', key: 'stats',
@@ -378,7 +378,7 @@ function ImportsTab({ accountId }: { accountId: string }) {
               <Space size={4}>
                 <Button size="small" type="link" onClick={() => navigate(`/portfolio/import/${b.batch_id}`)}>{b.status === 'previewed' || b.status === 'failed' ? '继续处理' : '查看'}</Button>
                 {b.status === 'committed' ? (
-                  <Popconfirm title="撤销这批导入？" description="该批写入的成交记录会标记为作废（不物理删除），持仓与对账随之重算。" okText="撤销" okButtonProps={{ danger: true }} onConfirm={() => revert.mutate(b.batch_id)}>
+                  <Popconfirm title="撤销这批导入？" description={b.kind === 'cash_movements' ? '将撤销本批资金流水与覆盖区间。' : '该批写入的成交记录会标记为作废（不物理删除），持仓与对账随之重算。'} okText="撤销" okButtonProps={{ danger: true }} onConfirm={() => revert.mutate(b.batch_id)}>
                     <Button size="small" danger type="link" data-testid={`revert-${b.batch_id}`}>撤销</Button>
                   </Popconfirm>
                 ) : null}
@@ -429,7 +429,8 @@ function ReconTab({ accountId, onGo }: { accountId: string; onGo: (tab: TabKey) 
               render: (_v, x) => {
                 const k = ownValue(RECON_KIND, x.kind);
                 if (!k) return <span className="muted">未知</span>;
-                return <Button size="small" type="link" onClick={() => (k.actionTo === 'import' ? navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId ?? '')}`) : onGo('trades'))}>{k.action}</Button>;
+                const kind = x.kind === 'cash_gap' ? '&kind=cash_movements' : x.kind === 'cash_chain_break' ? '&kind=trades' : '&kind=positions';
+                return <Button size="small" type="link" onClick={() => (k.actionTo === 'import' ? navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId ?? '')}${kind}`) : onGo('trades'))}>{k.action}</Button>;
               },
             },
           ]}

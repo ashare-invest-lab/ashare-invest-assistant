@@ -116,9 +116,13 @@ def seed(conn: Connection, *, kind: str = "daily_bar", scope: str = "synthetic")
 def test_completion_single_head_empty_upgrade_guarded_downgrade(world: SimpleNamespace) -> None:
     from app.db.tables.horizon import horizon_completion_evidence as table
 
-    assert ScriptDirectory.from_config(world.config).get_heads() == ["0041"]
+    script = ScriptDirectory.from_config(world.config)
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert any(revision.revision == "0041" for revision in script.walk_revisions())
+    head = heads[0]
     with world.engine.connect() as conn:
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0041"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == head
         assert conn.scalar(select(func.count()).select_from(table)) == 0
     command.downgrade(world.config, "0037")
     with world.engine.connect() as conn:
@@ -140,7 +144,7 @@ def test_completion_single_head_empty_upgrade_guarded_downgrade(world: SimpleNam
         command.downgrade(world.config, "0037")
     with world.engine.connect() as conn:
         assert conn.scalar(select(table.c.id)) == row["id"]
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0041"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == head
 
 
 def test_completion_append_only_and_privacy_delete(role_conn: Connection) -> None:

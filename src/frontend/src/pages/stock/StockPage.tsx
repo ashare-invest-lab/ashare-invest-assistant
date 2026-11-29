@@ -11,8 +11,9 @@ import type { Bar, BarsResponse, QuoteItem } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, KeyTip, Loading } from '../../components/common';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { CAP_KIND_TEXT, HORIZON_DATA_MISSING, capExplanation, horizonDataMissing, noSuitableForLackOfData } from '../../i18n/horizonCaps';
-import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, QUOTE_CLOSE_PRICE, SECURITY_RISK_FLAG, SECURITY_RISK_FLAG_TIP, SECURITY_TYPE } from '../../i18n/labels';
+import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, SECURITY_RISK_FLAG, SECURITY_RISK_FLAG_TIP, SECURITY_TYPE } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
+import { quoteCloseTagText } from '../../lib/quoteDisplay';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { PriceChartPanel } from './PriceChartPanel';
 import { AnnouncementsTab, FactorsTab, FinancialsTab, FundFlowTab } from './StockTabs';
@@ -142,6 +143,7 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const licenceUnavailable = q?.data_status === 'unavailable'
     && (q.gaps ?? []).some((gap) => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable');
   const displayQuote = licenceUnavailable ? null : q;
+  const closeTag = quoteCloseTagText(displayQuote?.data_status, displayQuote?.t);
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
   // v0.2.7：停牌不是上市状态，用 suspended 表示
   const suspended = profile.suspended === true;
@@ -149,16 +151,10 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const float = profile.float_shares ? Number(profile.float_shares) : null;
   // v0.2.8：ETF 涨跌额按 3 位
   const pd = profile.type === 'etf' ? 3 : 2;
-  const quoteTimestamp = displayQuote?.t ?? '';
-  const quoteTime = fmtTime(quoteTimestamp);
-  const quoteAt = Date.parse(quoteTimestamp);
-  const collectedAt = Date.parse(displayQuote?.data_as_of ?? '');
-  // /quotes 日线回退的 t 为北京时间 15:00，data_as_of 为采集时点。Date.parse 会截去亚毫秒精度。
-  const closeFallback = displayQuote?.data_status === 'stale' && displayQuote.price != null
-    && quoteAt === Date.parse(`${quoteTime.slice(0, 10)}T15:00:00+08:00`)
-    && !/\.\d*[1-9]/.test(quoteTimestamp)
-    && quoteAt <= collectedAt && collectedAt <= quote.dataUpdatedAt;
-  const turnoverHint = closeFallback && displayQuote.volume == null && displayQuote.amount == null
+  // 沿用服务端过期行情的量额说明。前端计龄过期时，仅有收盘标签才提示收盘回退。
+  const staleByAge = displayQuote && 'quoteStaleByAge' in displayQuote && displayQuote.quoteStaleByAge === true;
+  const turnoverHint = displayQuote?.data_status === 'stale' && (!staleByAge || closeTag !== null)
+    && displayQuote.price != null && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
     ? '收盘价回退，无成交量/额' : '暂无数据';
   const stats: [string, React.ReactNode, string?][] = [
     ['今开', tb ? <span className={pctClass(preClose ? Number(tb.open) - Number(preClose) : 0)}>{fmtPrice(tb.open, profile.type)}</span> : '—'],
@@ -188,11 +184,11 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
       {quote.isPending ? <span className="muted">行情加载中…</span> : q ? (
         <div className="sh-quote">
           <span className={`q-price mono ${pctClass(displayQuote?.change_pct)}`}>{fmtPrice(displayQuote?.price, profile.type)}</span>
-          {closeFallback ? <Tag data-testid="quote-stale-tag">{QUOTE_CLOSE_PRICE}·{quoteTime.slice(5, 10)}</Tag> : null}
+          {closeTag ? <Tag data-testid="quote-stale-tag">{closeTag}</Tag> : null}
           <span className={`mono ${pctClass(displayQuote?.change_pct)}`}>
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
-          {!closeFallback && quoteTime ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{quoteTime}</span></Tooltip> : null}
+          {!closeTag && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
           <DataStatusTag status={q.data_status} asOf={q.data_as_of} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}

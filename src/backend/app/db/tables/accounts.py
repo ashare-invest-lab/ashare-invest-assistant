@@ -81,6 +81,9 @@ cash_movements = Table(
     money("amount", nullable=False),
     ts("occurred_at", nullable=False),
     txt("note"),
+    uuid_col("import_batch_id", fk="app.import_batches.id"),
+    txt("dedup_key"),
+    UniqueConstraint("account_id", "import_batch_id", "dedup_key"),
     one_of("kind", ["deposit", "withdraw", "dividend", "fee", "adjust"]),
     schema=APP,
 )
@@ -105,11 +108,15 @@ import_batches = Table(
     ts("reverted_at"),
     # 0014（T-B46，契约 §7.2 GET /imports/{id}）
     txt("kind", nullable=False, server_default=text("'trades'")),
+    day("coverage_from"),
+    day("coverage_to"),
+    txt("coverage_source"),
     num("encoding_confidence"),
     num("format_score"),
     text_array("detected_columns"),
     one_of("status", ImportStatus),
-    one_of("kind", ["trades", "positions"]),
+    one_of("kind", ["trades", "positions", "cash_movements"]),
+    one_of("coverage_source", ["declared", "inferred"]),
     schema=APP,
 )
 
@@ -225,7 +232,7 @@ import_rows = Table(
     uuid_col("committed_trade_id", fk="app.trades.id"),
     uuid_col("committed_event_id", fk="app.account_events.id"),
     # 0014：snapshot_position = 持仓快照文件的明细行
-    one_of("kind", ["trade", "event", "ignored", "snapshot_position"]),
+    one_of("kind", ["trade", "event", "ignored", "snapshot_position", "cash_movement"]),
     one_of("status", ImportRowStatus),
     one_of("dedup_status", DedupStatus),
     schema=APP,

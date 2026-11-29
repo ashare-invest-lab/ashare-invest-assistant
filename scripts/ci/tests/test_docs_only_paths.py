@@ -135,7 +135,7 @@ def test_required_check_routing_and_audited_empty_jobs():
             assert "needs" not in jobs[key] and "if" not in jobs[key]
         else:
             assert jobs[key + "-docs"]["name"] == name
-            if key == "backend":
+            if key in {"backend", "coverage-base"}:
                 assert jobs[key]["needs"][0] == jobs[key + "-docs"]["needs"] == "changes"
             else:
                 assert jobs[key]["needs"] == jobs[key + "-docs"]["needs"] == "changes"

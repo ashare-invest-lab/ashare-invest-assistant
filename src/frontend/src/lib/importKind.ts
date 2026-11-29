@@ -1,8 +1,12 @@
 import type { ImportBatch, ImportKind } from '../api/accountTypes';
 import { PARSERS } from '../i18n/importLabels';
 
-/** T-F20（T-B66）：解析器 id 前缀 tdx_{kind}（后端 options 以此判 kind_mismatch） */
-export const parserKind = (id: string): ImportKind | null => (id.startsWith('tdx_trades') ? 'trades' : id.startsWith('tdx_positions') ? 'positions' : null);
+export function parserKind(id: string): ImportKind | null {
+  if (id === 'tdx_cash_movements_v1' || id === 'cash_movements_csv_v1') return 'cash_movements';
+  if (id.startsWith('tdx_trades') || id === 'fmt_a_trades_v1') return 'trades';
+  if (id.startsWith('tdx_positions') || id === 'fmt_a_positions_v1') return 'positions';
+  return null;
+}
 export const parsersFor = (kind: ImportKind) => PARSERS.filter((p) => parserKind(p.id) === kind);
 /**
  * IMPORT_UNRECOGNIZED_FORMAT 的候选解析器（后端 preview.py：params.candidate_ids 数组；契约模板 params.candidates 为“、”拼接文本）。

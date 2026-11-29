@@ -9,7 +9,7 @@ import { fmtTime } from '../../lib/format';
 /** 底部面板：盘中规则事件（/signals，不含动作建议）、通知、日报 */
 export function BottomPanel({ selected, onSelect }: { selected: string | null; onSelect: (code: string) => void }) {
   const navigate = useNavigate();
-  const signals = useSignals();
+  const signals = useSignals(selected);
   const notes = useNotifications();
   const reports = useDailyReports();
   const mark = useMarkNotificationRead();
