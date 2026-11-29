@@ -6,16 +6,22 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy.engine import make_url
 
 from . import conftest as milestone
 from . import tt21_plugin as original
-from .tt21_head import expected_main_head
 
 
 def test_current_head_alias_preserves_real_fixture_object_and_lifecycle():
     assert milestone.integration is milestone.tt21_integration is original.tt21_integration
-    assert expected_main_head(Path(original.tb70.__file__).resolve().parents[1]) == '0041'
+    backend = Path(original.tb70.__file__).resolve().parents[1]
+    config = Config()
+    config.set_main_option('script_location', str(backend / 'migrations'))
+    script = ScriptDirectory.from_config(config)
+    assert len(script.get_heads()) == 1
+    assert any(revision.revision == '0041' for revision in script.walk_revisions())
 
 
 @pytest.mark.parametrize('version', ['0020', '0030', '0039'])

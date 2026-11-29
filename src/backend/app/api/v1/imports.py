@@ -49,7 +49,7 @@ from app.config import Settings
 from app.db.tables.accounts import import_batches, import_files, import_rows
 from app.importing import findings as fnd
 from app.importing import pipeline, storage
-from app.importing.parsers import resolve_parser_id
+from app.importing.parsers import PARSERS, resolve_parser_id
 from app.importing.resolutions import validate_resolution
 from app.schemas.enums import (
     DedupStatus,
@@ -70,7 +70,7 @@ WRITES_PER_HOUR: Final = 120
 MAPPING_MAX: Final = 64
 CACHE_CONTROL: Final = "private, no-cache"
 JSON_UTF8: Final = "application/json; charset=utf-8"
-ImportKind = Literal["trades", "positions"]
+ImportKind = Literal["trades", "positions", "cash_movements"]
 
 
 # ---------------------------------------------------------------------------
@@ -123,6 +123,12 @@ class UploadOut(BaseModel):
     file_findings: list[ImportFinding]
 
 
+class Coverage(BaseModel):
+    from_: dt.date = Field(alias="from")
+    to: dt.date
+    source: Literal["declared", "inferred"]
+
+
 class ImportBatchSummary(BaseModel):
     batch_id: uuid.UUID
     account_id: uuid.UUID
@@ -133,6 +139,7 @@ class ImportBatchSummary(BaseModel):
     created_at: dt.datetime
     committed_at: dt.datetime | None
     reverted_at: dt.datetime | None
+    coverage: Coverage | None
 
 
 class ImportBatchDetail(ImportBatchSummary):
@@ -169,7 +176,14 @@ _Mapping = Annotated[
 #: 契约 §7.5 / #27 ⑤（T-B46 裁定、R11 #10）：内联取值，不进 §3；``utf8``/``gb2312``/``cp936`` 等别名
 #: 不再接受；``fmt_a_*`` 是解析器旧名别名。
 EncodingOverride = Literal["utf-8", "utf-8-sig", "gbk", "gb18030"]
-ParserIdIn = Literal["tdx_trades_v1", "tdx_positions_v1", "fmt_a_trades_v1", "fmt_a_positions_v1"]
+ParserIdIn = Literal[
+    "tdx_trades_v1",
+    "tdx_positions_v1",
+    "fmt_a_trades_v1",
+    "fmt_a_positions_v1",
+    "tdx_cash_movements_v1",
+    "cash_movements_csv_v1",
+]
 
 
 class OptionsIn(_Body):
@@ -177,6 +191,8 @@ class OptionsIn(_Body):
     parser_id: ParserIdIn | None = None
     mapping: _Mapping | None = None
     snapshot_as_of: dt.datetime | None = None
+    coverage_from: dt.date | None = None
+    coverage_to: dt.date | None = None
 
 
 class StatusOut(BaseModel):
@@ -192,12 +208,14 @@ class ResolveIn(_Body):
 class ConfirmIn(_Body):
     mode: Literal["all", "valid_rows_only"]
     acknowledge_warnings: bool
+    acknowledge_coverage: bool = False
 
 
 class Written(BaseModel):
     trades: int
     events: int
     snapshot_positions: int
+    cash_movements: int = 0
 
 
 class ReconSummary(BaseModel):
@@ -238,6 +256,11 @@ def summary_out(b: Row[Any]) -> dict[str, Any]:
         "created_at": _ts(b.created_at),
         "committed_at": _ts(b.committed_at),
         "reverted_at": _ts(b.reverted_at),
+        "coverage": (
+            {"from": b.coverage_from, "to": b.coverage_to, "source": b.coverage_source}
+            if b.kind == "cash_movements" and b.coverage_source is not None
+            else None
+        ),
     }
 
 
@@ -385,8 +408,11 @@ async def upload(
     account_id: Annotated[uuid.UUID, Form()],
     kind: Annotated[ImportKind, Form()],
     snapshot_as_of: Annotated[dt.datetime | None, Form()] = None,
+    coverage_from: Annotated[dt.date | None, Form()] = None,
+    coverage_to: Annotated[dt.date | None, Form()] = None,
 ) -> dict[str, Any]:
     _limit(rds, auth, "imports:upload", UPLOADS_PER_HOUR)
+    coverage = _coverage_values(kind, coverage_from, coverage_to)
     cfg = settings.business.imports
     data = await file.read(cfg.max_file_bytes + 1)
     size = len(data) if len(data) <= cfg.max_file_bytes else (file.size or len(data))
@@ -432,6 +458,7 @@ async def upload(
                     account_id=account_id,
                     status="uploaded",
                     kind=kind,
+                    **coverage,
                     snapshot_as_of=snapshot_as_of,
                     file_findings=file_findings,
                     summary={"stats": _EMPTY_STATS, "parser_pinned": False},
@@ -519,7 +546,7 @@ def get_import(
 ) -> Response:
     with engine.connect() as conn:
         b = _owned_batch(conn, auth, batch_id)
-    content = ImportBatchDetail.model_validate(detail_out(b)).model_dump(mode="json")
+    content = ImportBatchDetail.model_validate(detail_out(b)).model_dump(mode="json", by_alias=True)
     return etag_response(content, if_none_match)
 
 
@@ -583,6 +610,21 @@ def _field_error(field: str, issue: str) -> AppError:
     )
 
 
+def _coverage_values(
+    kind: str,
+    start: dt.date | None,
+    end: dt.date | None,
+) -> dict[str, dt.date | str | None]:
+    if kind != "cash_movements" and (start is not None or end is not None):
+        raise _field_error("coverage_from" if start is not None else "coverage_to", "kind_mismatch")
+    if (start is None) != (end is None):
+        raise _field_error("coverage_from" if start is None else "coverage_to", "required")
+    if start is not None and end is not None and start > end:
+        raise _field_error("coverage_to", "before_coverage_from")
+    source = "declared" if start else None
+    return {"coverage_from": start, "coverage_to": end, "coverage_source": source}
+
+
 @router.put("/imports/{batch_id}/options", status_code=202, response_model=StatusOut)
 def set_options(
     batch_id: uuid.UUID,
@@ -607,9 +649,19 @@ def set_options(
         b = _owned_batch(conn, auth, batch_id, lock=True)
         if b.status not in ("previewed", "failed"):
             raise AppError(ErrorCode.INVALID_STATE_TRANSITION)
-        if pid is not None and not pid.startswith(f"tdx_{b.kind}"):
+        if pid is not None and PARSERS[pid].kind != b.kind:
             raise _field_error("parser_id", "kind_mismatch")
-        summary = dict(b.summary or {}) | {"parser_pinned": pid is not None}
+        coverage_fields = body.model_fields_set & {"coverage_from", "coverage_to"}
+        coverage = {}
+        if coverage_fields:
+            if b.kind != "cash_movements":
+                raise _field_error(min(coverage_fields), "kind_mismatch")
+            if len(coverage_fields) == 1 and not (body.coverage_from or body.coverage_to):
+                raise _field_error(min(coverage_fields), "required")
+            coverage = _coverage_values(b.kind, body.coverage_from, body.coverage_to)
+        summary = dict(b.summary or {})
+        if b.kind != "cash_movements" or "parser_id" in body.model_fields_set:
+            summary["parser_pinned"] = pid is not None
         conn.execute(
             update(import_batches)
             .where(import_batches.c.id == batch_id)
@@ -620,6 +672,7 @@ def set_options(
                 mapping=body.mapping,
                 snapshot_as_of=body.snapshot_as_of,
                 summary=summary,
+                **coverage,
             )
         )
         _audit(conn, request, settings, auth, "import.options_changed", batch_id, {})
@@ -666,6 +719,8 @@ def resolve_finding(
         if hit is None:
             raise AppError(ErrorCode.NOT_FOUND)
         row, f = hit
+        if b.kind == "cash_movements" and f["code"].startswith("IMPORT_DUPLICATE_IN_"):
+            raise _field_error("choice", "not_resolvable")
         note = validate_resolution(f["code"], body.choice, body.reason)
         res = {
             "choice": body.choice,
@@ -743,6 +798,10 @@ def confirm_import(
     rds: RedisDep,
     idempotency_key: idempotency.KeyHeader = None,
 ) -> object:
+    if "acknowledge_coverage" in body.model_fields_set:
+        with engine.connect() as conn:
+            if _owned_batch(conn, auth, batch_id).kind != "cash_movements":
+                raise _field_error("acknowledge_coverage", "unknown field")
     _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
 
     def _do() -> tuple[int, Any]:
@@ -754,6 +813,7 @@ def confirm_import(
                 b,
                 mode=body.mode,
                 acknowledge_warnings=body.acknowledge_warnings,
+                acknowledge_coverage=body.acknowledge_coverage,
             )
             _audit(
                 conn,
@@ -772,7 +832,7 @@ def confirm_import(
         user_id=auth.user_id,
         scope=f"imports:confirm:{batch_id}",
         key=idempotency_key,
-        payload=body.model_dump(mode="json"),
+        payload=body.model_dump(mode="json", exclude_defaults=True),
         fn=_do,
     )
     response.status_code = status
