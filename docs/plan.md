@@ -1687,11 +1687,13 @@ market.* (hypertable 标 *) : securities, trading_calendar, daily_bars*, minute_
 |---|---|
 | `accounts` | id, user_id, name, broker_label(自由文本，不存券商账号), base_currency('CNY'), created_at, archived_at |
 | `opening_positions` | id, account_id, security_code, quantity, cost_price, as_of_date, epistemic_type='fact', source_kind='user_input' |
-| `cash_movements` | id, account_id, kind(deposit/withdraw/dividend/fee/adjust), amount, occurred_at, note |
+| `cash_movements` | id, account_id, kind(deposit/withdraw/dividend/fee/adjust), amount, occurred_at, note, import_batch_id, dedup_key；`UNIQUE(account_id, import_batch_id, dedup_key)` |
 | `trades` | id, account_id, user_id, security_code, side(buy/sell), quantity, price, amount(成交金额), commission, stamp_tax, transfer_fee, other_fee, net_amount(发生金额), traded_at, trade_date, broker_trade_no(成交编号, 可空, 不透明字符串), order_no(委托编号, 可空), declare_no(申报序号, 可空), cash_balance_after(剩余金额, 可空), shareholder_code_hmac, shareholder_code_masked, plan_version_id(nullable), source(manual/import/csv_template), import_batch_id, import_row_no, dedup_key(unique per account), voided_at, void_reason, replaces_trade_id, created_at — `epistemic_type` 恒为 `execution`（手动与导入均是实际成交事实，来源不同由 `source` 区分） |
 | `account_events` | id, account_id, kind(dividend/bonus_share/rights/transfer_in/transfer_out/ipo_allot/fee/interest/other), security_code, quantity, amount, occurred_on, import_batch_id, dedup_key — 交割单中非买卖的流水（分红、送转、新股中签、银证转账等），用于持仓与现金重建 |
 | `holdings` | **由成交重建的派生表**（非用户直接编辑）：account_id, security_code, quantity, avg_cost(移动加权), realized_pnl, last_trade_at, rebuilt_at, rebuild_batch_id；每次导入确认/手动增删/作废后对受影响账户全量重放 `opening_positions + trades + account_events` 重建 |
-| `import_batches` / `import_files` / `import_rows` | 见 3.5 节 |
+| `import_batches` | 见 3.5 节，新增 kind(trades/positions/cash_movements)、coverage_from、coverage_to、coverage_source（见 3.5B） |
+| `import_files` | 见 3.5 节 |
+| `import_rows` | 见 3.5 节，kind 增加 `cash_movement`（见 3.5B） |
 | `broker_position_snapshots` | id, account_id, import_batch_id, as_of, currency, cash_balance, cash_available, cash_withdrawable, market_value_ref, total_assets_ref, pnl_ref, version_no, created_at — 券商口径快照，`epistemic_type=fact`，只追加 |
 | `broker_position_snapshot_items` | id, snapshot_id, security_code, quantity, sellable_quantity, broker_cost_price, last_price_ref, market_value_ref, unrealized_pnl_ref, unrealized_pnl_pct_ref, shareholder_code_hmac, shareholder_code_masked |
 | `reconciliation_runs` / `reconciliation_items` | run: id, account_id, snapshot_id, trigger, status(ok/has_diffs), created_at；item: id, run_id, kind(quantity_mismatch/missing_in_broker/missing_in_ours/cost_differs/cash_gap/cash_chain_break), security_code, ours(jsonb), broker(jsonb), diff, possible_causes(text[], hypothesis), suggested_actions(text[]), resolution(jsonb: {action, reason, by, at}) |
@@ -2179,6 +2181,10 @@ class BrokerStatementParser(Protocol):
 - **规则**：`row_no` 为文件物理行号（从 1 起）；`file_findings` 与每行 `codes` 按**集合完全相等**比较（多报、少报都失败）；`rows` 只列有提示或被跳过的行，没列出的数据行必须是 `ok`；`normalized` 只做抽样字段断言，值一律为字符串；`confirm.result` 取 `committed` 或错误码（如 `IMPORT_NOTHING_TO_COMMIT`）。
 - **CI 一致性检查**（T-O02a）：① `meta.json.files` 中每个 `.txt` 在 `expected.json.files` 中都有条目，反之亦然；② `expected.json` 中出现的每个 `IMPORT_*` 码都在契约 §4.1 表中；③ 契约表中每个码至少被一个夹具或生成器用例覆盖（标"生成器"的由 `tests/` 中的参数化用例覆盖，不要求有文件）。
 - `expected.json` 不包含原始行，也不需要豁免；它照常接受密钥与敏感信息扫描（7.4A）。
+
+### 3.5B 资金流水导入
+
+**后端待实现、未验证。** 通达信版西部证券的成交、持仓样本无资金流水，持仓只有时点余额，本功能不从这些导出解析。由用户单独导出「资金流水」或「银证转账查询」（菜单名与实际格式【未验证】），或提供契约标准 CSV。必需列为发生日期（`YYYYMMDD` 或 `YYYY-MM-DD`）、业务名称、发生金额，可选列为发生时间、资金余额、流水号、币种。上传时可声明北京时间自然日区间 `coverage_from`、`coverage_to`（含端点），未声明时从文件日期范围推断并在确认时明确接受。无银证流水时可用仅表头的文件加声明区间，确认后该区间生效且写入 0 条。证券转托管由交割单 `account_events.kind=transfer_in/transfer_out` 承载，不作现金。入口、去重及覆盖口径见 `api-contract.md` §7.2 资金流水导入。
 
 ### 3.6 账号与管理员审核
 
