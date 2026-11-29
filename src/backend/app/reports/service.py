@@ -65,6 +65,7 @@ def _fill_close(
     now: dt.datetime,
     stocks: list[dict[str, Any]],
 ) -> list[dt.datetime]:
+    # daily_snapshot imports covered from this module.
     from app.marketdata.daily_snapshot import BEIJING, FINAL_AFTER, active_licence_id
 
     if not stocks:
@@ -85,8 +86,8 @@ def _fill_close(
             bar_columns.source_licence_id == licence_id,
             bar_columns.fetched_at <= now,
             bar_columns.fetched_at >= dt.datetime.combine(date, FINAL_AFTER, BEIJING),
-            bar_columns.is_suspended.is_not(True),
-            bar_columns.close.is_not(None),
+            bar_columns.is_suspended.is_(False),
+            bar_columns.close > 0,
         )
         .order_by(bar_columns.fetched_at.asc())
     )
@@ -104,7 +105,10 @@ def _fill_close(
             if pre_close is not None and pre_close > 0
             else None
         )
-    return [dt.datetime.combine(date, dt.time(15), BEIJING)] if bars else []
+    # Like account valuation, attribute these prices to the trading day's
+    # Beijing close and include that timestamp only once it is visible.
+    close_at = dt.datetime.combine(date, dt.time(15), BEIJING)
+    return [close_at] if bars and close_at <= now else []
 
 
 def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime) -> uuid.UUID:
