@@ -149,27 +149,27 @@ def test_batch_budget_rejects_unlimited_and_out_of_bounds(
     value: Any, batch_kind: str, expected: str
 ) -> None:
     assert hasattr(ingest, "daily_bars_batch_budget"), "C2 batch budget missing"
-    assert ingest.DAILY_BARS_BATCH_LIMIT == ingest.DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
+    assert ingest.DAILY_BARS_BATCH_LIMIT == 500
+    assert ingest.DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
     assert ingest.daily_bars_batch_budget(value, batch_kind).kind == expected
 
 
-def test_worker_default_zero_never_reads_receipt_or_egress(
+def test_worker_open_budget_without_receipt_never_enqueues_or_egresses(
     world: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.workers import jobs
 
+    module = install_table(world)
     monkeypatch.setattr(jobs, "_engine", lambda settings: world.engine)
-    monkeypatch.setattr(
-        ingest,
-        "read_daily_bars_grant",
-        lambda *a, **k: pytest.fail("unset must not read receipt"),
-    )
+    monkeypatch.setattr(ingest, "read_daily_bars_grant", lambda *a, **k: None)
     settings = Settings.model_construct(daily_bars_source="mairui")
     assert daily_bars_fetch_task(settings, DAY.isoformat(), str(OWNER)) == 0
     with world.engine.connect() as conn:
         run = conn.execute(select(pipeline_runs)).one()
         assert run.status == "skipped"
-        assert run.stats["issues"] == ["daily_bars_http_budget_unset"]
+        assert run.stats["issues"] == ["data_licence_unavailable"]
+        assert conn.scalar(select(func.count()).select_from(module.outbox)) == 0
+    assert world.counters == {"mairui_get": 0, "credential": 0, "socket": 0}
 
 
 @pytest.mark.parametrize(
@@ -286,6 +286,7 @@ def test_window_does_not_select_backfill_budget(
     world: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     module = install_table(world)
+    monkeypatch.setattr(ingest, "DAILY_BARS_BATCH_LIMIT", 0)
     monkeypatch.setattr(ingest, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 2000)
     with world.engine.begin() as conn:
         module.enqueue(

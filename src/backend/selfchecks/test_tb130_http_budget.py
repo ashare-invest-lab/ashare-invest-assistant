@@ -4,7 +4,7 @@
 契约只读参照 ``git show 7234aa7:docs/contracts/daily-bars-source.md`` §8.1 / §8.5。
 隔离 PG：仅在 o61-pg 127.0.0.1:55461 自建临时库，用后删除。
 不连接、不删除 o53/o55/o57/o60、tt51_tpl、o61_tmp_0030。
-本单不切换哨兵、不提供切换入口、不加 U3、不读证书、不真调麦蕊。
+单 D 同步 §9.3 开放值；测试使用虚构回执和打桩 transport。
 """
 
 from __future__ import annotations
@@ -394,9 +394,9 @@ def test_daily_http_limit_unchanged() -> None:
 
     assert DAILY_HTTP_LIMIT == 1
     assert live_budget_issue() == "daily_http_budget_unresolved"
-    assert DAILY_BARS_BATCH_LIMIT == 0
+    assert DAILY_BARS_BATCH_LIMIT == 500
     assert type(DAILY_BARS_BATCH_LIMIT) is int
-    assert DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
+    assert DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
     assert type(DAILY_BARS_BACKFILL_BATCH_LIMIT) is int
 
 
@@ -431,22 +431,28 @@ def test_no_switch_entry_and_not_settings() -> None:
     fields = getattr(SettingsType, "model_fields", {})
     assert "daily_bars_http_limit" not in fields
     assert "daily_bars_http_unlimited" not in fields
-    assert ibars.DAILY_BARS_BATCH_LIMIT == ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
+    assert "daily_bars_batch_limit" not in fields
+    assert "daily_bars_backfill_batch_limit" not in fields
+    assert ibars.DAILY_BARS_BATCH_LIMIT == 500
+    assert ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
     assert not hasattr(ibars, "DAILY_BARS_HTTP_UNLIMITED")
     src = Path(inspect.getsourcefile(ibars) or "")
     text = src.read_text(encoding="utf-8")
-    assert "DAILY_BARS_BATCH_LIMIT" in text
-    # 生产源码不得把限额写成正整数或哨兵；切换属于开放单 D。
+    expected = {"DAILY_BARS_BATCH_LIMIT": 500, "DAILY_BARS_BACKFILL_BATCH_LIMIT": 2000}
     tree = ast.parse(text)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if "DAILY_BARS_BATCH_LIMIT" in names:
-                assert isinstance(node.value, ast.Constant) and node.value.value == 0
+    assignments = {
+        node.target.id: node.value
+        for node in tree.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    for name, limit in expected.items():
+        value = assignments[name]
+        assert isinstance(value, ast.Constant) and value.value == limit
     cli = Path(__file__).resolve().parents[1] / "app/cli/daily_bars_backfill.py"
     cli_text = cli.read_text(encoding="utf-8")
     assert "HTTP_UNLIMITED" not in cli_text
     assert "DAILY_BARS_BATCH_LIMIT" not in cli_text
+    assert "DAILY_BARS_BACKFILL_BATCH_LIMIT" not in cli_text
 
 
 def test_marketdata_daily_bars_no_top_level_egress() -> None:
@@ -492,13 +498,11 @@ def test_dead_try_removed_from_build_owned_snapshot() -> None:
 def test_limit_not_widened_by_env_or_receipt(
     world: Any, db: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, no_egress: Any
 ) -> None:
-    from app.ingest.daily_bars import DAILY_BARS_BATCH_LIMIT, fetch_mairui_daily_bars
+    from app.ingest import daily_bars as ibars
 
     monkeypatch.setenv("DAILY_BARS_BATCH_LIMIT", "9999")
-    receipt = tmp_path / "mairui-daily-bars.json"
-    receipt.write_text(json.dumps({"limit": 9999, "kind": "mairui_daily_bars"}), encoding="utf-8")
     calls: list[Any] = []
-    written = fetch_mairui_daily_bars(
+    written = ibars.fetch_mairui_daily_bars(
         db,
         trade_date=DAY,
         user_id=OWNER,
@@ -508,11 +512,11 @@ def test_limit_not_widened_by_env_or_receipt(
         grant_reader=lambda: {"limit": 9999},
         clock=lambda: dt.datetime(2026, 11, 10, 17, 20, tzinfo=BEIJING),
     )
-    assert DAILY_BARS_BATCH_LIMIT == 0
+    assert ibars.DAILY_BARS_BATCH_LIMIT == 500
     assert os.environ["DAILY_BARS_BATCH_LIMIT"] == "9999"
     assert written == 0
     assert calls == []
-    assert "daily_bars_http_budget_unset" in _issues(db)
+    assert "data_licence_unavailable" in _issues(db)
     assert _bar_count(db) == 0
     assert no_egress["mairui_get"] == 0
 
@@ -524,9 +528,9 @@ def test_mairui_requires_receipt_and_budget(
 
     calls: list[Any] = []
     written = _run(db, transport=_ok_transport(calls), tmp_path=tmp_path, grant=None)
-    # 默认限额 0：即使缺回执，也记 unset，零写入。
+    # 限额已开放，缺回执仍拦截 transport 和写入。
     assert written == 0 and calls == []
-    assert "daily_bars_http_budget_unset" in _issues(db)
+    assert "data_licence_unavailable" in _issues(db)
     assert _bar_count(db) == 0
 
     monkeypatch.setattr(ibars, "DAILY_BARS_BATCH_LIMIT", 5)
