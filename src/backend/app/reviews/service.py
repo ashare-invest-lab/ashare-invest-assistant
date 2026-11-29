@@ -604,7 +604,8 @@ def _snapshot_items(
         metrics, trade_evidence, data_as_of = empty_metrics(start, end), [], None
         reason = "no_source" if has_trades else "user_input_missing"
         metric_reasons = {name: [reason] for name in METRIC_NAMES}
-    evidence = _plan_evidence(conn, owner, plan_version_ids) + trade_evidence
+    plan_evidence = _plan_evidence(conn, owner, plan_version_ids)
+    evidence = plan_evidence + trade_evidence
     block = status_block(
         has_observation=bool(evidence) and OUTCOME_METRICS_ENABLED,
         reason="no_source" if has_trades else "user_input_missing",
