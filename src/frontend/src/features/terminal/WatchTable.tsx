@@ -2,7 +2,7 @@ import { labelOf, tagOf } from '../../lib/explanations';
 import { useMemo } from 'react';
 import { Segmented, Tooltip } from 'antd';
 import { StarFilled } from '@ant-design/icons';
-import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalScope } from '../../api/types';
+import { securityTypeOf, type TerminalResponse, type TerminalRow, type TerminalScope } from '../../api/types';
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
@@ -15,21 +15,42 @@ const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '自选', value: 'watchlist' },
 ];
 
-export function AccountStrip({ account }: { account: TerminalAccount | null | undefined }) {
-  if (!account) return <div className="acct-strip muted small">未选择账户</div>;
-  const r = account.regime_position_range;
+function watchRowStatus(row: TerminalRow, serverTime?: string, session?: string, tradeDate?: string) {
+  return row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(row.quote?.t, { now: serverTime, session, tradeDate })
+    ? 'stale' : row.data_status;
+}
+
+export function AccountStrip({ terminal }: { terminal?: TerminalResponse }) {
+  const account = terminal?.account;
+  const r = account?.regime_position_range;
+  const counts = { fresh: 0, stale: 0, unavailable: 0 };
+  if (terminal) {
+    for (const row of terminal.rows) {
+      const status = watchRowStatus(row, terminal.server_time, terminal.session, terminal.trade_date);
+      if (status === 'fresh' || status === 'stale' || status === 'unavailable') counts[status] += 1;
+    }
+  }
   return (
-    <div className="acct-strip" data-testid="account-strip">
-      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b></div>
-      <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b></div>
-      <div><label>总仓位</label><b className="mono">{account.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(account.position_pct, 1)}%`}</b></div>
-      <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day, 0)}</b></div>
-      <div>
-        <label>大盘环境</label>
-        <b>{account.regime ? (labelOf(REGIME, account.regime) ?? '未知') : '—'}</b>
-        {r ? <span className="muted small"> 参考区间 {fmtNum(r.min_pct, 0)}–{fmtNum(r.max_pct, 0)}%</span> : null}
-      </div>
-      <div><label>数据</label><DataStatusTag status={account.data_status} /></div>
+    <div className="acct-strip" style={{ flexDirection: 'column', gap: 6 }} data-testid="account-strip">
+      {terminal ? (
+        <div className="small" data-testid="watch-status-summary">
+          当前列表行情状态 · 最新 {counts.fresh} · 已过期 {counts.stale} · 不可用 {counts.unavailable}
+        </div>
+      ) : null}
+      {account ? (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 14px' }}>
+          <div><label>账户数据状态</label><DataStatusTag status={account.data_status} /></div>
+          <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day, 0)}</b></div>
+          <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b></div>
+          <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b></div>
+          <div><label>总仓位</label><b className="mono">{account.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(account.position_pct, 1)}%`}</b></div>
+          <div>
+            <label>大盘环境</label>
+            <b>{account.regime ? (labelOf(REGIME, account.regime) ?? '未知') : '—'}</b>
+            {r ? <span className="muted small"> 参考区间 {fmtNum(r.min_pct, 0)}–{fmtNum(r.max_pct, 0)}%</span> : null}
+          </div>
+        </div>
+      ) : <span className="muted small">未选择账户</span>}
     </div>
   );
 }
@@ -122,7 +143,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'risk', header: '风控', width: 50, sortable: false,
       render: (r) => (r.max_risk_level ? <span style={{ color: tagOf(RISK_LEVEL, r.max_risk_level).color === 'red' ? '#ff7b72' : tagOf(RISK_LEVEL, r.max_risk_level).color === 'orange' ? '#f0b429' : labelOf(RISK_LEVEL, r.max_risk_level) ? '#58a6ff' : '#7d8794' }}>{tagOf(RISK_LEVEL, r.max_risk_level).text}</span> : <span className="muted">—</span>),
     },
-    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate }) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
+    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={watchRowStatus(r, serverTime, session, tradeDate)} asOf={r.data_as_of} /> },
   ], [serverTime, session, tradeDate]);
 
   return (

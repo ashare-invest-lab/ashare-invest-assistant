@@ -117,7 +117,18 @@ export function RestrictionsPage() {
       ) : null}
       <Table<Restriction>
         rowKey="id" size="small" loading={list.isPending} dataSource={list.items} pagination={false}
-        locale={{ emptyText: '暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。' }} data-testid="restrictions-table"
+        title={() => (
+          <Space wrap>
+            <span className="panel-title">限制列表</span>
+            {list.isSuccess || list.items.length > 0 ? (
+              <strong data-testid="restriction-list-count">
+                {filter.kind || filter.target_type ? '当前筛选 · ' : ''}{list.hasNextPage ? '已加载' : '共'} {list.items.length} 项
+              </strong>
+            ) : null}
+          </Space>
+        )}
+        locale={{ emptyText: list.isSuccess ? <strong style={{ color: 'var(--text)' }}>暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。</strong> : null }}
+        data-testid="restrictions-table"
         columns={[
           { title: '类型', key: 'kind', render: (_: unknown, row) => <Tag>{labelOf(RESTRICTION_KIND, row.kind) ?? '未知'}</Tag> },
           { title: '目标', key: 'target', render: (_: unknown, row) => <>{row.name ? <>{row.name} <span className="mono muted">{row.target_id}</span></> : <span className="mono">{row.target_id}</span>}</> },

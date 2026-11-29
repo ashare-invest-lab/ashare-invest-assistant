@@ -17,8 +17,8 @@ const restriction: Restriction = {
   until: null, reason: '示例原因', status: 'active', created_at: '2026-11-21T09:00:00+08:00', removed_at: null,
 };
 
-function renderPage() {
-  render(<AppProviders client={makeQueryClient(true)}><MemoryRouter><RestrictionsPage /></MemoryRouter></AppProviders>);
+function renderPage(path = '/restrictions') {
+  render(<AppProviders client={makeQueryClient(true)}><MemoryRouter initialEntries={[path]}><RestrictionsPage /></MemoryRouter></AppProviders>);
 }
 
 function todayBody(released: TodayResponse['released_reasons']['items']): TodayResponse {
@@ -43,6 +43,8 @@ describe('T-F70 /restrictions R6', () => {
     server.use(http.get(`${API}/restrictions`, () => HttpResponse.json(errorBody('INTERNAL_ERROR', '列表失败'), { status: 500 })));
     renderPage();
     expect((await screen.findByRole('alert')).getAttribute('data-code')).toBe('INTERNAL_ERROR');
+    expect(screen.queryByTestId('restriction-list-count')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。')).not.toBeInTheDocument();
 
     cleanup();
     server.resetHandlers();
@@ -66,8 +68,41 @@ describe('T-F70 /restrictions R6', () => {
   it('空列表是成功空态，可带空 gaps', async () => {
     server.use(http.get(`${API}/restrictions`, () => HttpResponse.json({ items: [], next_cursor: null, gaps: [] })));
     renderPage();
+    expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 0 项$/);
     expect(await screen.findByText('暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。')).toBeInTheDocument();
     expect(screen.queryByTestId('restriction-list-gaps')).not.toBeInTheDocument();
+  });
+
+  it('未加载完成时不显示项数，成功后按已加载的列表行计数', async () => {
+    let finishLoading = () => {};
+    const pending = new Promise<void>((resolve) => { finishLoading = resolve; });
+    const items: Restriction[] = ['fixture-restriction-a', 'fixture-restriction-b'].map((id) => ({
+      ...restriction, id, target_id: id, name: null,
+    }));
+    server.use(http.get(`${API}/restrictions`, async () => {
+      await pending;
+      return HttpResponse.json({ items, next_cursor: null, gaps: [] });
+    }));
+    renderPage();
+    expect(screen.queryByTestId('restriction-list-count')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。')).not.toBeInTheDocument();
+    finishLoading();
+    expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 2 项$/);
+    for (const item of items) {
+      expect(within(screen.getByTestId('restrictions-table')).getByText(item.target_id)).toBeInTheDocument();
+    }
+  });
+
+  it('筛选后无匹配时标明零项的范围', async () => {
+    const unfiltered = { ...restriction, target_id: 'fixture-restriction-unfiltered', name: null };
+    server.use(http.get(`${API}/restrictions`, ({ request }) => {
+      const targetType = new URL(request.url).searchParams.get('target_type');
+      return HttpResponse.json({ items: targetType === 'strategy' ? [] : [unfiltered], next_cursor: null, gaps: [] });
+    }));
+    renderPage('/restrictions?target_type=strategy');
+    expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^当前筛选 · 共 0 项$/);
+    expect(screen.getByText('暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。')).toBeInTheDocument();
+    expect(screen.queryByText(unfiltered.target_id)).not.toBeInTheDocument();
   });
 
   it('整页重挂载会再次请求列表并展示最新载荷', async () => {

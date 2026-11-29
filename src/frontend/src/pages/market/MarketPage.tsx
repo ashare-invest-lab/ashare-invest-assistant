@@ -70,6 +70,9 @@ export function MarketPage() {
 
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
+  const basis = m.basis;
+  const coverage = basis?.eligible != null && basis.eligible > 0 && basis.observed != null
+    ? `${((basis.observed / basis.eligible) * 100).toFixed(1)}%` : '—';
   const hasRatios = b?.up_ratio !== null && b?.up_ratio !== undefined
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
@@ -79,6 +82,10 @@ function BreadthPanel({ m }: { m: MarketOverview }) {
       <div className="panel-head"><span className="panel-title">涨跌分布</span></div>
       {!b ? <div className="muted small hz-empty">涨跌家数暂不可用</div> : null}
       <div className="breadth">
+        <div style={{ display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '2px 12px', marginBottom: 4 }}>
+          <span>上涨占比<b className="mono" style={{ marginLeft: 4 }}>{b?.up_ratio === null || b?.up_ratio === undefined ? '—' : `${fmtNum(Number(b.up_ratio) * 100, 1)}%`}</b></span>
+          {basis ? <span className="muted small" data-testid="breadth-coverage">已观察 / 资格池：{countText(basis.observed)} / {countText(basis.eligible)} · 覆盖率：{coverage}</span> : null}
+        </div>
         {b && hasRatios ? <div className="breadth-bar" aria-label={`上涨 ${countText(b.up)} 家，平盘 ${countText(b.flat)} 家，下跌 ${countText(b.down)} 家`}>
           <span className="seg up-bg" style={{ width: `${Number(b.up_ratio) * 100}%` }} />
           <span className="seg flat-bg" style={{ width: `${Number(b.flat_ratio) * 100}%` }} />
@@ -93,7 +100,6 @@ function BreadthPanel({ m }: { m: MarketOverview }) {
           <div><label>涨停</label><b className="mono up">{countText(b?.limit_up)}</b></div>
           <div><label>跌停</label><b className="mono down">{countText(b?.limit_down)}</b></div>
           <div><label>两市成交额</label><b className="mono">{fmtAmount(m.turnover_total)}</b></div>
-          <div><label>上涨占比</label><b className="mono">{b?.up_ratio === null || b?.up_ratio === undefined ? '—' : `${fmtNum(Number(b.up_ratio) * 100, 1)}%`}</b></div>
         </div>
       </div>
     </section>

@@ -101,7 +101,7 @@ export function TerminalPage() {
             >
               <Panel id="left" panelRef={leftRef} minSize="22" collapsible collapsedSize="0">
                 <section className="panel left">
-                  <AccountStrip account={terminal.data?.account} />
+                  <AccountStrip terminal={terminal.data} />
                   <WatchTable
                     rows={rows}
                     loading={terminal.isLoading}
