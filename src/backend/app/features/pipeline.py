@@ -158,7 +158,7 @@ def prepare(
 
     def factor(date: str) -> Decimal | None:
         prior = [row for row in known_factors if row["date"] <= date]
-        if not prior:
+        if not prior or prior[-1]["value"] is None:
             return None
         value = Decimal(str(prior[-1]["value"]))
         if not value.is_finite() or value <= 0:
