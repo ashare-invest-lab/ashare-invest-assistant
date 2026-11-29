@@ -23,7 +23,8 @@ LICENCE = UUID(int=222)
 
 def payload() -> dict[str, Any]:
     return {"transform_version": "v1", "algo_audit": {"synthetic": True},
-            "coverage_start": FIRST, "coverage_end": END, "trade_dates": [PRIOR, FIRST, SECOND],
+            "coverage_start": FIRST, "coverage_end": END,
+            "trade_dates": [PRIOR, FIRST, SECOND, END],
             "issues": [], "integrity_audit": {"synthetic": True}, "persisted_receipt": "fixture",
             "snapshot_sha256": SHA, "factors": [{"date": FIRST, "value": "1.0000"},
                                                {"date": SECOND, "value": "0.9500"}]}

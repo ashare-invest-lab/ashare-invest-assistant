@@ -3,7 +3,7 @@
 
 import socket
 from collections.abc import Iterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import UUID, uuid4
@@ -53,14 +53,16 @@ def dependency(db: Connection, kind: str = "ex_rights", *, sha: str = SHA, day: 
                body: af.Payload | None = None, **changes: Any) -> UUID:  # noqa: ANN401
     event = kind == "ex_rights"
     day = day or (D2 if event else D1)
+    seen = EARLY if event else datetime.combine(day, NOW.timetz())
     raw = ({"snapshot_sha256": sha, "ex_date": str(day), "cash_per_share": "1", "rights_price": "0",
             "bonus_ratio": "0", "rights_ratio": "0"} if event else
-           {"adj_type": "none", "trade_date": str(day), "close": "10", "pre_close": "500"})
+           {"adj_type": "none", "trade_date": str(day), "open": "9", "high": "11",
+            "low": "8", "close": "10", "pre_close": "500"})
     values = {**IDENTITY, "licence_id": None if event else LICENCE,
               "scope": "public" if event else "per_licence", "kind": kind,
               "source": "tdx_gbbq" if event else "mairui", "data_date": day,
               "source_key": sha if event else "none", "transform_version": "identity",
-              "source_version": "synthetic", "available_at": EARLY, "first_seen_at": EARLY,
+              "source_version": "synthetic", "available_at": seen, "first_seen_at": seen,
               "payload": {**(raw if body is None else body), "persisted_receipt": "fictional"},
               "dependency_ids": [], "computed_at": None, "supersedes_id": None, **changes}
     return db.scalar(insert(table).values(**values, version_hash=af.horizon_hash_v1(values),
@@ -106,9 +108,9 @@ def test_register_and_revision_visibility(conn: Connection, deps: list[UUID],
                        payload=payload() | {"factors": [{"date": FIRST, "value": "2"}]})
     assert read(conn) == bundle
     later = read(conn, as_of=NOW+MICRO)
-    assert later.factors == [{"date": FIRST, "value": "2", "available_at": NOW+MICRO,
-                              "version_id": revised}]
-    assert later.gaps == [f"{af.MISSING}:{SECOND}"]
+    assert later.factors == [{"date": day, "value": "2", "available_at": NOW+MICRO,
+                              "version_id": revised} for day in (FIRST, SECOND)]
+    assert later.gaps == []
     assert conn.execute(select(table).where(table.c.id == original)).one() == row
     with pytest.raises(DBAPIError, match="immutable"), conn.begin_nested():
         conn.execute(update(table).where(table.c.id == original).values(payload={}))
@@ -219,6 +221,9 @@ def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
         "issue": {"issues": [f"{af.MISSING}:{SECOND}"]}, "undated": {"issues": [af.MISSING]},
         "missing_day": {"factors": payload()["factors"][:1]},
     }.get(variant, {})
+    bars = window_bars(conn)
+    if variant == "missing_day":
+        deps = [*deps, dependency(conn, day=D2), bars[D1]]
     if variant != "no_version":
         vid = register(conn, deps, payload=p)
     if variant in ("mixed", "conflict"):
@@ -243,8 +248,8 @@ def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
         assert prices["series"]["f.close_qfq"] == [None]
         assert f"{af.MISSING}:{FIRST}" in prices["gaps"]
     assert result["ok"] == (variant == "valid")
-    gaps = {"valid": [], "issue": [SECOND, END], "undated": [FIRST, SECOND, END],
-            "end": [END], "missing_day": [SECOND]}
+    gaps = {"valid": [], "issue": [FIRST, SECOND, END], "undated": [FIRST, SECOND, END],
+            "end": [FIRST, SECOND, END], "missing_day": [FIRST, SECOND, END]}
     assert result["gaps"] == [f"{af.MISSING}:{day}" for day in gaps.get(variant, [FIRST])]
 
 
@@ -372,3 +377,204 @@ def test_sparse_cannot_carry_ineffective_observation(conn: Connection) -> None:
     register(conn, deps, payload=payload() | {"factors": payload()["factors"][:1]})
     # Only the 03-02 observation exists, before the 03-09 event that this version depends on.
     assert read(conn, dates=[T]).gaps == [f"{af.MISSING}:{END}"]
+
+
+def window_bars(conn: Connection, *, omit: date | None = None) -> dict[date, UUID]:
+    return {d: dependency(conn, "daily_bar", day=d) for d in (D1, D2, T) if d != omit}
+
+
+def test_late_frozen_version_and_historical_anchor(conn: Connection, deps: list[UUID],
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    persisted = NOW.replace(day=15)
+    launch = NOW.replace(day=20)
+    next_day = T + timedelta(days=1)
+    p = payload()
+    p["coverage_end"] = str(next_day)
+    p["trade_dates"].append(str(next_day))
+    p["factors"].append({"date": str(next_day), "value": "0.50"})
+    monkeypatch.setattr(af, "_persisted_at", lambda _: persisted)
+    old = register(conn, deps, payload=p)
+    window_bars(conn)
+    qualified = gate(conn, as_of=launch)
+    monkeypatch.setattr(af, "_persisted_at", lambda _: persisted + MICRO)
+    register(conn, deps, supersedes_id=old, payload=p | {"factors": []})
+    dates = [D1, T, next_day]
+    frozen = read(conn, as_of=launch, version_id=old, anchor=T, dates=dates)
+    assert [(f["date"], f["value"], f["version_id"]) for f in frozen.factors] == [
+        (FIRST, "1.0000", old), (END, "0.9500", old)]
+    assert qualified["ok"]
+    assert qualified["recomputed"]
+    assert qualified["version_ids"] == [old]
+    assert frozen.gaps == [f"{af.MISSING}:{next_day}"]
+    historical = NOW.replace(hour=9, minute=30)
+    for overrides in ({}, {"version_id": old}):
+        assert read(conn, dates=[T], as_of=historical, **overrides).gaps == [f"{af.MISSING}:{END}"]
+    for overrides in ({"code": "other"}, {"user_id": UUID(int=333)}, {"licence_id": None},
+                      {"snapshot_sha256": "b"*64}, {"version_id": deps[0]}):
+        args = {"version_id": old, "as_of": launch, "dates": [T]} | overrides
+        assert read(conn, **args).gaps == [f"{af.MISSING}:{END}"]
+
+    instrument = {"adjust": "none", "currency": "CNY", "price_unit": "CNY/share",
+                  "amount_unit": "CNY", "volume_unit": "share", "bars": [
+                      dict.fromkeys(("open", "high", "low", "close"), "10") | {
+                          "trade_date": day, "first_seen_at": day + "T16:00:00+08:00",
+                          "is_final": True}
+                      for day in (FIRST, END)]}
+    sessions = [FIRST, END, str(launch.date())]
+    anchored = prepare(instrument, sessions, as_of=launch, anchor=T,
+                       factors=af.to_prepare_factors(frozen), registry={})
+    assert anchored["visible_dates"] == [FIRST, END]
+    for field in ("open", "high", "low", "close"):
+        assert anchored["series"][f"f.{field}_qfq"] == [Decimal(10) / Decimal(".95"), 10]
+    unanchored = read(conn, as_of=launch, version_id=old, dates=dates)
+    shifted = prepare(instrument, sessions, as_of=launch,
+                      factors=af.to_prepare_factors(unanchored), registry={})
+    assert shifted["visible_dates"] == sessions
+    assert shifted["series"]["f.close_qfq"][0] == 20
+
+
+@pytest.mark.parametrize("unreflected", [False, True])
+def test_sparse_calendar_event_interval(conn: Connection, unreflected: bool) -> None:
+    bars = window_bars(conn)
+    ids = [dependency(conn, day=D2), bars[D1]]
+    if unreflected:
+        ids.append(dependency(conn, day=T))
+    vid = register(conn, ids)
+    bundle = read(conn, dates=[T])
+    result = gate(conn)
+    if unreflected:
+        assert bundle.gaps == [f"{af.MISSING}:{END}"]
+        assert not result["ok"]
+        assert f"{af.MISSING}:{END}" in result["gaps"]
+    else:
+        assert bundle.factors == [{"date": END, "value": "0.9500",
+                                   "version_id": vid, "available_at": NOW}]
+        assert result["ok"]
+        assert result["gaps"] == []
+
+
+@pytest.mark.parametrize("late", ["event", "reference"])
+def test_dependency_historical_cutoff(conn: Connection, late: str) -> None:
+    cutoff = NOW.replace(hour=9, minute=30)
+    at = cutoff + MICRO
+    event = dependency(conn, day=T, available_at=at if late == "event" else cutoff)
+    ref = dependency(conn, "daily_bar", day=D2, available_at=at if late == "reference" else cutoff)
+    dependency(conn, "daily_bar", day=T)
+    p = payload()
+    p["factors"].append({"date": END, "value": "0.90"})
+    register(conn, [event, ref], payload=p)
+    def check(**kwargs: Any) -> af.GateResult:  # noqa: ANN401
+        return gate(conn, window_first_day=T, as_of=NOW + timedelta(days=1), **kwargs)
+    assert check()["gaps"] == [f"{af.MISSING}:{END}"]
+    assert not check()["ok"]
+    assert check(eval_cutoff=lambda _: at)["ok"]
+
+
+def full_observations() -> af.Payload:
+    p = payload()
+    p["factors"].append({"date": END, "value": "0.9500"})
+    return p
+
+
+@pytest.mark.parametrize("bad", ["missing", "close", "receipt", "late", "wrong_code", "qfq",
+                                 "other_owner", "fake", "wrong_source", "invalid_price"])
+def test_gate_needs_preparable_bar(conn: Connection, deps: list[UUID], bad: str) -> None:
+    window_bars(conn, omit=D2)
+    p = dict.fromkeys(("open", "high", "low", "close"), "10") | {
+        "adj_type": "none", "trade_date": SECOND, "persisted_receipt": "fictional"}
+    overrides = {"receipt": {"payload": p | {"persisted_receipt": None}},
+                 "close": {"payload": p | {"close": None}},
+                 "qfq": {"payload": p | {"adj_type": "qfq"}},
+                 "invalid_price": {"payload": p | {"low": "unknown"}},
+                 "wrong_code": {"code": "other"}, "other_owner": {"user_id": UUID(int=333)},
+                 "fake": {"scope": "synthetic", "source": "fake", "licence_id": None},
+                 "wrong_source": {"source": "tdx_gbbq"}, "late": {"available_at": NOW}}
+    if bad != "missing":
+        dependency(conn, "daily_bar", day=D2, **overrides[bad])
+    register(conn, deps, payload=full_observations())
+    result = gate(conn)
+    assert not result["ok"]
+    assert result["gaps"] == [f"{af.MISSING}:{SECOND}"]
+
+
+def test_register_calendar_omits_reference(conn: Connection, deps: list[UUID]) -> None:
+    omitted = D1 + timedelta(days=1)
+    with pytest.raises(ValueError, match="trade_dates_incomplete"):
+        register(conn, [*deps, dependency(conn, "daily_bar", day=omitted)])
+
+
+def test_gate_calendar_omits_visible_bar(conn: Connection, deps: list[UUID]) -> None:
+    omitted = D1 + timedelta(days=1)
+    window_bars(conn)
+    dependency(conn, "daily_bar", day=omitted)
+    register(conn, deps, payload=full_observations())
+    assert gate(conn)["gaps"] == [f"{af.MISSING}:{omitted}"]
+
+
+@pytest.mark.parametrize(("suffix", "gap"), [("", FIRST), (":" + SECOND, SECOND)])
+def test_gate_calendar_issue(conn: Connection, deps: list[UUID], suffix: str, gap: str) -> None:
+    window_bars(conn)
+    issues = ["trade_dates_incomplete" + suffix]
+    register(conn, deps, payload=full_observations() | {"issues": issues})
+    result = gate(conn)
+    assert not result["ok"]
+    assert result["gaps"] == [f"{af.MISSING}:{gap}"]
+
+
+def test_pit_gap_is_local_to_decision_day(conn: Connection) -> None:
+    bars = window_bars(conn)
+    event = dependency(conn, day=D2, available_at=NOW)
+    register(conn, [event, bars[D1]])
+    result = gate(conn)
+    assert not result["ok"]
+    assert result["gaps"] == [f"{af.MISSING}:{SECOND}"]
+
+
+@pytest.mark.parametrize("field", ["open", "high", "low", "close"])
+def test_gate_checks_each_prepared_price(conn: Connection, deps: list[UUID],
+                                         monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    window_bars(conn)
+    register(conn, deps)
+    launch = NOW + timedelta(days=1)
+
+    def prepare_missing_price(instrument: af.Payload, sessions: list[str],
+                              **kwargs: Any) -> af.Payload:  # noqa: ANN401
+        assert kwargs["as_of"] == launch
+        assert kwargs["anchor"] == T
+        frame = prepare(instrument, sessions, **kwargs)
+        prices = frame["series"][f"f.{field}_qfq"]
+        assert all(v is not None for v in prices)
+        prices[sessions.index(SECOND)] = None
+        return frame
+
+    monkeypatch.setattr(af, "prepare", prepare_missing_price)
+    assert gate(conn, as_of=launch)["gaps"] == [f"{af.MISSING}:{SECOND}"]
+
+
+def test_future_event_does_not_block_an_effective_sparse_observation(
+    conn: Connection, deps: list[UUID], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second event will only affect the next session. The first is already reflected.
+    next_day = T + timedelta(days=1)
+    launch = NOW + timedelta(days=2)
+    monkeypatch.setattr(af, "_persisted_at", lambda _: launch)
+    register(conn, [*deps, dependency(conn, day=next_day)])
+    result = read(conn, as_of=launch, dates=[T])
+    assert result.gaps == []
+    assert result.factors[0]["value"] == "0.9500"
+
+
+def test_frozen_id_does_not_make_future_only_evidence_effective(conn: Connection) -> None:
+    vid = register(conn, [dependency(conn, day=D2), dependency(conn, "daily_bar", day=D1)])
+    for selection in ({}, {"version_id": vid}):
+        bundle = read(conn, dates=[D1], anchor=D1, **selection)
+        assert bundle.gaps == [f"{af.MISSING}:{FIRST}"]
+
+
+def test_window_can_start_on_a_non_session(conn: Connection, deps: list[UUID]) -> None:
+    first = D2 - timedelta(days=1)
+    window_bars(conn)
+    old = register(conn, deps)
+    assert gate(conn, window_first_day=first)["ok"]
+    register(conn, deps, supersedes_id=old, payload=payload() | {"coverage_start": SECOND})
+    assert gate(conn, window_first_day=first)["gaps"] == [f"{af.MISSING}:{first}"]

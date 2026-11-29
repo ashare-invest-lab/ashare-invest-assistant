@@ -4,10 +4,10 @@ import hashlib
 import json
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta, timezone
-from decimal import Decimal
+from datetime import UTC, date, datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from operator import itemgetter
 from typing import Any, TypedDict, cast
 from uuid import UUID, uuid4
@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.horizon import horizon_input_versions as versions
+from app.features.pipeline import prepare
 from app.ingest.gbbq import AdjustmentEvent, compute_adjust_factors
 
 c = versions.c
@@ -123,6 +124,13 @@ def _scope(licence_id: UUID | None) -> ColumnElement[bool]:
     return or_(shared, (c.scope == "per_licence") & (c.licence_id == licence_id))
 
 
+def _legal_source(row: RowMapping) -> bool:
+    legal = {"daily_bar": ("fake", "mairui"), "ex_rights": ("fake", "tdx_gbbq")}
+    return (row.source in legal.get(row.kind, ())
+            and (row.source == "fake") == (row.scope == "synthetic")
+            and (row.source != "mairui" or row.scope == "per_licence"))
+
+
 def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_id: UUID | None,
                   code: str) -> list[RowMapping]:
     _require(isinstance(ids, Sequence) and all(isinstance(i, UUID) for i in ids),
@@ -135,11 +143,8 @@ def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_
     _require(rows and len(rows) == len(ids), "invalid_dependencies")
     synthetic = {r.scope == "synthetic" or r.source == "fake" for r in rows}
     _require(len(synthetic) == 1, "mixed_synthetic_dependency")
-    legal = {"daily_bar": ("fake", "mairui"), "ex_rights": ("fake", "tdx_gbbq")}
     for r in rows:
-        _require(r.source in legal.get(r.kind, ()) and (
-            (r.source == "fake") == (r.scope == "synthetic")
-            and (r.source != "mairui" or r.scope == "per_licence")), "dependency_source")
+        _require(_legal_source(r), "dependency_source")
         _require(isinstance(r.payload, dict) and r.payload.get("code", code) == code,
                  "dependency_code")
         _require(r.available_at is not None, "dependency_visibility_unknown")
@@ -165,18 +170,33 @@ def _raw_closes(rows: Sequence[RowMapping]) -> dict[date, Decimal | None]:
     return closes
 
 
-def _check_materials(rows: Sequence[RowMapping], payload: Payload) -> date:
+def _require_complete_calendar(days: Sequence[date], bar_dates: Iterable[date]) -> None:
+    if days:
+        _require({d for d in bar_dates if days[0] <= d <= days[-1]} <= set(days),
+                 "trade_dates_incomplete")
+
+
+def _check_materials(rows: Sequence[RowMapping], payload: Payload) -> dict[date, datetime]:
+    """First instant at which each event and its own preceding close are both visible."""
     _require(_snapshot(rows) == payload["snapshot_sha256"], "snapshot_sha256")
-    events = [_day(r.payload.get("ex_date")) for r in rows if r.kind == "ex_rights"]
     closes = _raw_closes(rows)
     _require(closes, "reference_bar_required")
-    days = payload["trade_dates"]
-    for event in events:
+    days = [_day(d) for d in payload["trade_dates"]]
+    _require_complete_calendar(days, closes)
+    bar_times = {r.data_date: r.available_at for r in rows if r.kind == "daily_bar"}
+    event_times: dict[date, datetime] = {}
+    for r in rows:
+        if r.kind != "ex_rights":
+            continue
+        event = _day(r.payload.get("ex_date"))
+        index = bisect_left(days, event)
+        prior = days[index - 1] if index else None
+        price = closes.get(prior) if prior is not None else None
         if payload["factors"] and event.isoformat() <= payload["factors"][-1]["date"]:
-            index = bisect_left(days, event.isoformat())
-            price = closes.get(_day(days[index - 1])) if index else None
             _require(price is not None and price > 0, "reference_bar_required")
-    return max(events)
+        visible = max(r.available_at, bar_times.get(prior, r.available_at))
+        event_times[event] = max(visible, event_times.get(event, visible))
+    return event_times
 
 
 def _persisted_at(conn: Connection) -> datetime:
@@ -218,7 +238,7 @@ def _store(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str, 
     computed_at = _persisted_at(conn)
     today = computed_at.astimezone(BEIJING).date()
     _require(max(payload["trade_dates"], default="") <= today.isoformat(), "future_trade_date")
-    _require(_check_materials(rows, payload) <= today, "event_not_effective")
+    _require(max(_check_materials(rows, payload)) <= today, "event_not_effective")
     latest = max(r.available_at for r in rows)
     if produced:
         _require(latest <= computed_at, "dependency_not_visible")
@@ -288,8 +308,7 @@ def produce_adjust_factors(conn: Connection, *, user_id: UUID, licence_id: UUID 
         else:
             _require(r.kind == "daily_bar", "dependency_kind")
     raw = _raw_closes(rows)
-    _require({d for d in raw if trade_dates[0] <= d <= trade_dates[-1]} <= set(trade_dates),
-             "trade_dates_incomplete")
+    _require_complete_calendar(trade_dates, raw)
     closes = {d: v for d, v in raw.items() if v is not None}
     result = compute_adjust_factors(code=code, trade_dates=trade_dates, raw_closes=closes,
                                     events=events, snapshot_sha256=sha)
@@ -343,15 +362,19 @@ def _heads(conn: Connection, *criteria: ColumnElement[bool], **logical: object) 
 
 
 def _visible(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str,
-             as_of: datetime) -> list[RowMapping]:
-    return _heads(conn, _scope(licence_id), c.available_at <= _aware(as_of), user_id=user_id,
-                  kind="adjust_factor", source="derived", code=code)
+             as_of: datetime, version_id: UUID | None = None) -> list[RowMapping]:
+    criteria = (_scope(licence_id), c.available_at <= _aware(as_of))
+    logical = {"user_id": user_id, "kind": "adjust_factor", "source": "derived", "code": code}
+    if version_id is None:
+        return _heads(conn, *criteria, **logical)
+    stmt = select(versions).filter_by(**logical).where(*criteria, c.id == version_id)
+    return list(conn.execute(stmt).mappings())
 
 
-def _effective_from(conn: Connection, row: RowMapping) -> date | None:
+def _event_visibility(conn: Connection, row: RowMapping) -> dict[date, datetime] | None:
     try:
         validate_payload(row.payload, row.transform_version)
-        _require(row.branches == 1, "version_conflict")
+        _require(row.get("branches", 1) == 1, "version_conflict")
         deps = _dependencies(conn, row.dependency_ids, row.user_id, row.licence_id, row.code)
         _require(_dependency_scope(deps) == row.scope and all(r.available_at <= row.available_at
                  for r in deps), "invalid_dependencies")
@@ -360,10 +383,10 @@ def _effective_from(conn: Connection, row: RowMapping) -> date | None:
         return None
 
 
-def _issue_dates(payload: Payload) -> set[str]:
+def _issue_dates(payload: Payload, prefix: str = MISSING) -> set[str]:
     days = set()
     for issue in payload["issues"]:
-        if issue.startswith(MISSING):
+        if issue.startswith(prefix):
             try:
                 days.add(str(_day(issue.rpartition(":")[2])))
             except ValueError:
@@ -380,41 +403,62 @@ def _overlaps(row: RowMapping, start: str, end: str) -> bool:
 
 def read_adjustment_factors(conn: Connection, *, user_id: UUID, licence_id: UUID | None, code: str,
                             dates: Sequence[date], as_of: datetime, snapshot_sha256: str,
+                            version_id: UUID | None = None, anchor: date | None = None,
                             ) -> FactorBundle:
-    heads = _visible(conn, user_id, licence_id, code, as_of)
-    return _read(conn, heads, dates, as_of, snapshot_sha256)
+    heads = _visible(conn, user_id, licence_id, code, as_of, version_id)
+    return _read(conn, heads, dates, as_of, snapshot_sha256, anchor=anchor)
+
+
+def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
+                     cutoff: datetime | None) -> Factor | None:
+    d = day.isoformat()
+    observations = row.payload["factors"]
+    index = bisect_right(observations, d, key=itemgetter("date"))
+    if not index:
+        return None
+    prior = observations[index - 1]
+    observed = _day(prior["date"])
+    if any(observed < event <= day for event in events):
+        return None
+    if cutoff is not None and any(event <= day and at > cutoff for event, at in events.items()):
+        return None
+    return {"date": d, "value": prior["value"], "available_at": row.available_at,
+            "version_id": row.id}
 
 
 def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_of: datetime,
-          snapshot_sha256: str) -> FactorBundle:
+          snapshot_sha256: str, *, anchor: date | None,
+          cutoffs: dict[date, datetime] | None = None) -> FactorBundle:
     factors: list[Factor] = []
     gaps = []
     used: dict[UUID, RowMapping] = {}
-    cutoff = as_of.astimezone(BEIJING).date()
+    run_day = as_of.astimezone(BEIJING).date()
+    last_day = min(anchor, run_day) if anchor is not None else run_day
     requested = sorted(set(dates))
     heads = [r for r in heads if requested and isinstance(r.payload, dict)
              and r.payload.get("snapshot_sha256") == snapshot_sha256
              and _overlaps(r, requested[0].isoformat(), requested[-1].isoformat())]
     evidence = {
-        r.id: (start, set(r.payload["trade_dates"]), min(_issue_dates(r.payload), default=None))
-        for r in heads if (start := _effective_from(conn, r)) is not None
+        r.id: (events, min(_issue_dates(r.payload), default=None))
+        for r in heads if (events := _event_visibility(conn, r)) is not None
     }
     for day in requested:
         d = day.isoformat()
         candidates = [r for r in heads if _overlaps(r, d, d)]
-        if len(candidates) == 1 and candidates[0].id in evidence:
+        if len(candidates) == 1 and candidates[0].id in evidence and day <= last_day:
             r = candidates[0]
-            start, claimed, stop = evidence[r.id]
-            if start <= day <= cutoff:
+            events, stop = evidence[r.id]
+            # An explicit historical anchor covers earlier sessions. A later event cannot
+            # invalidate an observation already supported by effective evidence at the anchor.
+            evaluation_day = last_day if anchor is not None else day
+            if min(events) <= evaluation_day:
                 used[r.id] = r
-                observations = r.payload["factors"]
-                i = bisect_right(observations, d, key=itemgetter("date"))
-                prior = observations[i - 1] if i else None
-                if (prior and start.isoformat() <= prior["date"] and (stop is None or d < stop)
-                        and (prior["date"] == d or d not in claimed)):
-                    factors.append({"date": d, "value": prior["value"],
-                                    "available_at": r.available_at, "version_id": r.id})
-                    continue
+                cutoff = cutoffs[day] if cutoffs is not None else None
+                if stop is None or d < stop:
+                    factor = _observed_factor(r, day, events, cutoff)
+                    if factor is not None:
+                        factors.append(factor)
+                        continue
         gaps.append(f"{MISSING}:{d}")
     coverage = {
         "coverage_start": min((r.payload["coverage_start"] for r in used.values()), default=None),
@@ -437,9 +481,85 @@ def to_prepare_factors(bundle: FactorBundle) -> list[Payload]:
     return sorted(rows, key=lambda r: r["date"])
 
 
+PRICE_FIELDS = ("open", "high", "low", "close")
+
+
+def _decision_cutoff(day: date) -> datetime:
+    return datetime.combine(day, time(17, 30), BEIJING)
+
+
+def _window_bars(conn: Connection, row: RowMapping, licence_id: UUID | None, first: date,
+                 end: date, as_of: datetime) -> dict[date, list[RowMapping]]:
+    rows = conn.execute(select(versions).where(
+        c.user_id == row.user_id, _scope(licence_id), c.code == row.code, c.kind == "daily_bar",
+        c.scope != "synthetic", c.data_date.between(first, end), c.available_at <= as_of,
+    )).mappings()
+    bars: dict[date, list[RowMapping]] = {}
+    for bar in rows:
+        if (_legal_source(bar) and isinstance(bar.payload, dict)
+                and bar.payload.get("adj_type") == "none"
+                and bar.payload.get("code", row.code) == row.code
+                and bar.payload.get("trade_date") == bar.data_date.isoformat()):
+            bars.setdefault(bar.data_date, []).append(bar)
+    return bars
+
+
+def _prepare_bar(rows: Sequence[RowMapping], cutoff: datetime) -> Payload | None:
+    visible = [r for r in rows if r.available_at <= cutoff]
+    revised = {(r.source_key, r.supersedes_id) for r in visible}
+    heads = [r for r in visible if (r.source_key, r.id) not in revised]
+    if len(heads) != 1:
+        return None
+    row = heads[0]
+    bar: Payload = {"trade_date": row.payload["trade_date"]}
+    for key in (*PRICE_FIELDS, "amount"):
+        value = row.payload.get(key)
+        try:
+            bar[key] = value if value is not None and Decimal(str(value)).is_finite() else None
+        except InvalidOperation:
+            bar[key] = None
+    # prepare expects complete numeric OHLC on every supplied bar. Omission yields four nulls.
+    if any(bar[key] is None for key in PRICE_FIELDS):
+        return None
+    # 完成证明未接，未验证。此处只按版本持久化回执与非空可见时刻取 is_final。
+    return bar | {"first_seen_at": row.first_seen_at.isoformat(),
+                  "available_at": row.available_at.isoformat(),
+                  "is_final": bool(row.payload.get("persisted_receipt"))}
+
+
+def _window_gaps(conn: Connection, row: RowMapping, licence_id: UUID | None, first: date,
+                 end: date, as_of: datetime, sha: str,
+                 cutoff: Callable[[date], datetime]) -> set[str]:
+    validate_payload(row.payload, row.transform_version)
+    bars = _window_bars(conn, row, licence_id, first, end, as_of)
+    declared = {_day(d) for d in row.payload["trade_dates"]}
+    days = sorted({end, *(d for d in declared if first <= d <= end), *bars})
+    cutoffs = {d: _aware(cutoff(d)) for d in days}
+    # row is the immutable version selected at launch, shared by every session and the anchor.
+    bundle = _read(conn, [row], days, as_of, sha, anchor=end, cutoffs=cutoffs)
+    missing = {g.removeprefix(MISSING + ":") for g in bundle.gaps}
+    if row.payload["coverage_start"] > first.isoformat():
+        missing.add(first.isoformat())
+    issues = _issue_dates(row.payload) | _issue_dates(row.payload, "trade_dates_incomplete")
+    missing.update(d or first.isoformat() for d in issues)
+    missing.update(d.isoformat() for d in bars.keys() - declared)
+    sessions = [d.isoformat() for d in days]
+    raw = [bar for d in days if (bar := _prepare_bar(bars.get(d, []), cutoffs[d])) is not None]
+    instrument = {"adjust": "none", "currency": "CNY", "price_unit": "CNY/share",
+                  "amount_unit": "CNY", "volume_unit": "share", "bars": raw}
+    series = prepare(instrument, sessions, as_of=as_of, anchor=end,
+                     factors=to_prepare_factors(bundle), registry={})["series"]
+    for i, day in enumerate(sessions):
+        if any(series[f"f.{key}_qfq"][i] is None for key in PRICE_FIELDS):
+            missing.add(day)
+    return missing
+
+
 def formal_rerun_gate(conn: Connection, *, user_id: UUID, licence_id: UUID | None,
                       codes: Sequence[str], window_first_day: date, T: date, as_of: datetime,  # noqa: N803
-                      snapshot_sha256: str) -> dict[str, GateResult]:
+                      snapshot_sha256: str, eval_cutoff: Callable[[date], datetime] | None = None,
+                      ) -> dict[str, GateResult]:
+    cutoff = eval_cutoff or _decision_cutoff
     run_day = _aware(as_of).astimezone(BEIJING).date()
     result: dict[str, GateResult] = {}
     first, end = window_first_day.isoformat(), T.isoformat()
@@ -452,15 +572,11 @@ def formal_rerun_gate(conn: Connection, *, user_id: UUID, licence_id: UUID | Non
             missing.add(first)
         else:
             try:
-                validate_payload(row.payload, row.transform_version)
-                days = row.payload["trade_dates"]
-                required = {first, end, *(d for d in days if first <= d <= end)}
-                bundle = _read(conn, window, [_day(d) for d in required], as_of, snapshot_sha256)
-                missing.update(g.removeprefix(MISSING + ":") for g in bundle.gaps)
-                missing.update(d or first for d in _issue_dates(row.payload))
+                missing = _window_gaps(conn, row, licence_id, window_first_day, T, as_of,
+                                       snapshot_sha256, cutoff)
             except ValueError:
                 missing.add(first)
-        recomputed = bool(row and row.available_at.astimezone(BEIJING).date() > window_first_day)
+        recomputed = bool(row and row.available_at > _aware(cutoff(window_first_day)))
         result[code] = {
             "ok": not missing, "gaps": [f"{MISSING}:{d}" for d in sorted(missing)],
             "recomputed": recomputed,
