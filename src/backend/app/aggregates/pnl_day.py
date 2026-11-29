@@ -265,7 +265,7 @@ def rollup_status(
         return DataStatus.PARTIAL
     statuses = [*rows, account] if account is not None else rows
     if not statuses:
-        return DataStatus.PARTIAL
+        return DataStatus.FRESH
     if all(status is DataStatus.UNAVAILABLE for status in statuses):
         return DataStatus.UNAVAILABLE
     if (

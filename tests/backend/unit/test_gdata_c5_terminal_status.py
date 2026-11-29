@@ -317,7 +317,7 @@ def test_empty_inputs_and_zero_assets(world: World) -> None:
     assert unavailable.account.data_status is unavailable.data_status is DataStatus.UNAVAILABLE
     no_account = world.terminal(account_id=None)
     assert (no_account.account, no_account.rows, no_account.gaps) == (None, [], [])
-    assert no_account.data_status is DataStatus.PARTIAL
+    assert no_account.data_status is DataStatus.FRESH
     world.acc.cash = Decimal(0)
     world.quantities.clear()
     world.snapshot.cash_balance = Decimal(0)
@@ -329,7 +329,7 @@ def test_empty_inputs_and_zero_assets(world: World) -> None:
 @pytest.mark.parametrize(
     ("account", "rows", "gap_key", "expected"),
     [
-        (None, [], None, DataStatus.PARTIAL),
+        (None, [], None, DataStatus.FRESH),
         (None, [DataStatus.UNAVAILABLE], None, DataStatus.PARTIAL),
         (DataStatus.UNAVAILABLE, [], "cash", DataStatus.UNAVAILABLE),
         (DataStatus.UNAVAILABLE, [DataStatus.FRESH], None, DataStatus.PARTIAL),
