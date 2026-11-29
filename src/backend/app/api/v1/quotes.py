@@ -36,5 +36,5 @@ def quotes(
 ) -> Response:
     codes = parse_codes(request)
     with engine.connect() as conn:
-        content = read_quotes(conn, auth.user_id, codes, settings)
+        content = read_quotes(conn, auth.user_id, codes, settings=settings)
     return etag_response(content.model_dump(mode="json"), if_none_match)

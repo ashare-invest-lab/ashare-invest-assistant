@@ -158,8 +158,12 @@ def _realtime_reference(
 
 
 def read_quotes(
-    conn: Connection, owner: uuid.UUID, codes: tuple[str, ...],
+    conn: Connection,
+    owner: uuid.UUID,
+    codes: tuple[str, ...],
     settings: Settings | None = None,
+    *,
+    stale_threshold_s: int | None = None,
 ) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
     from app.marketdata.daily_snapshot import active_licence_id
@@ -217,7 +221,11 @@ def read_quotes(
             item.volume = None if realtime_row.volume is None else format(realtime_row.volume, "f")
             item.amount = None if realtime_row.amount is None else format(realtime_row.amount, "f")
             age = (reference - realtime_row.ts).total_seconds()
-            threshold = settings.business.realtime.intervals.effective_stale_threshold_s
+            threshold = (
+                settings.business.realtime.intervals.effective_stale_threshold_s
+                if stale_threshold_s is None
+                else stale_threshold_s
+            )
             item.data_status = (
                 DataStatus.FRESH if 0 <= age <= threshold else DataStatus.STALE
             )
