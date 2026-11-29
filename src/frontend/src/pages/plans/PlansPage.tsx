@@ -12,6 +12,7 @@ import { PlanFormFields, PlanWriteError } from '../../features/plans/PlanForm';
 import { applyPlanErrors, toBody, type PlanFormValues } from '../../features/plans/planFormModel';
 import { ACTION_SHORT } from '../../i18n/labels';
 import { PLAN_ORIGIN, PLAN_STATUS } from '../../i18n/planAlertLabels';
+import { IS_MOCK } from '../../lib/env';
 import { fmtTime } from '../../lib/format';
 
 const ORIGINS = ENUMS.plan_origin as readonly PlanOrigin[];
@@ -87,7 +88,7 @@ export function PlansPage() {
         ]}
       />
       <CursorPager query={list} loaded={rows.length} testId="plans-pager" />
-      <div className="muted small">时间均为北京时间。示例数据。</div>
+      <div className="muted small">时间均为北京时间。{IS_MOCK ? '示例数据。' : null}</div>
       <CardDisclaimer />
       {creating ? <CreatePlanModal onClose={() => setCreating(false)} /> : null}
     </div>
