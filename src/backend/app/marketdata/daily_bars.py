@@ -8,6 +8,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Final, Protocol
@@ -35,6 +36,7 @@ from app.reports.service import covered
 from app.schemas.enums import GapReason
 
 DAILY_BARS_FETCH: str = "daily_bars_fetch"
+DELIVERY_DAY: ContextVar[dt.date | None] = ContextVar("daily_bars_delivery_day", default=None)
 UPSERT_BATCH_ROWS: Final[int] = 1000
 UPSERT_PARAMS_PER_ROW: Final[int] = 14
 if UPSERT_BATCH_ROWS * UPSERT_PARAMS_PER_ROW > 65535:
@@ -49,6 +51,10 @@ _ALLOWED_SOURCES = frozenset({"fake", "mairui"})
 TDX_LOCAL_SOURCE: Final[str] = "tdx_local"
 ReconcileSink = Callable[[dict[str, object]], None]
 _reconcile_logger = logging.getLogger("app.marketdata.daily_bars.reconcile")
+
+
+class DeliveryExpiredError(Exception):
+    """The worker delivery expired before it could enqueue an intent."""
 
 
 def _log_reconcile(record: dict[str, object]) -> None:
@@ -865,6 +871,15 @@ def daily_bars_fetch_task(
     day, uid = _validate_task_args(trade_date, user_id, window_trading_days)
     if batch_kind == "backfill" and window_trading_days is None:
         raise ValueError("window_trading_days is required for backfill")
+    stamp = None
+    if universe is not None:
+        from app.ingest.daily_bars_plan import BEIJING
+        from app.marketdata import daily_bars_outbox
+
+        stamp = daily_bars_outbox.utcnow()
+        expected = DELIVERY_DAY.get()
+        if expected is not None and stamp.astimezone(BEIJING).date() != expected:
+            raise DeliveryExpiredError
     engine = _engine(settings)
     try:
         with engine.begin() as conn:
@@ -873,9 +888,12 @@ def daily_bars_fetch_task(
                 _record_run(conn, day, uid, window_trading_days, status="skipped", stats=stats)
                 return 0
             if settings.daily_bars_source == "mairui":
+                from functools import partial
+
                 from app.marketdata.daily_bars_outbox import enqueue
 
-                enqueue(
+                enqueue_intent = enqueue if stamp is None else partial(enqueue, now=stamp)
+                enqueue_intent(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
                     batch_kind=batch_kind, batch_seq=batch_seq, codes=codes, universe=universe,
                 )

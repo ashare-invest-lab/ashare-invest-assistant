@@ -587,6 +587,8 @@ def beat_slots(
 
 def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[tuple[str, str]]:
     """执行队列里的任务，返回 ``[(任务名, ok / failed / unknown / bad_payload)]``。"""
+    from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
+
     r = client or _redis(settings)
     done: list[tuple[str, str]] = []
     try:
@@ -603,9 +605,9 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 log.warning("worker 丢弃无法解析的任务")
                 done.append(("", "bad_payload"))
                 continue
+            enqueued_day = None
             if task == DAILY_BARS_FETCH and args.get("universe") is not None:
                 enqueued_at = body.get("enqueued_at")
-                enqueued_day = None
                 if type(enqueued_at) is int:
                     with contextlib.suppress(OverflowError, OSError, ValueError):
                         enqueued_day = dt.datetime.fromtimestamp(enqueued_at, BEIJING).date()
@@ -625,7 +627,14 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 done.append((task, "locked"))
                 continue
             try:
-                n = fn(settings, **args)
+                delivery_token = (
+                    DELIVERY_DAY.set(enqueued_day) if enqueued_day is not None else None
+                )
+                try:
+                    n = fn(settings, **args)
+                finally:
+                    if delivery_token is not None:
+                        DELIVERY_DAY.reset(delivery_token)
                 if task == DAILY_BARS_FETCH:
                     from app.ingest.daily_bars_schedule import delay, delayed_until
 
@@ -639,6 +648,10 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                         delay(r, args, until)
                         done.append((task, "delayed"))
                         continue
+            except DeliveryExpiredError:
+                log.warning("worker 丢弃过期的日 K 任务")
+                done.append((task, "expired"))
+                continue
             except Exception as exc:  # noqa: BLE001  只记类型，不输出连接串或参数
                 log.warning("worker 任务 %s 失败：%s", task, type(exc).__name__)
                 done.append((task, "failed"))

@@ -325,3 +325,91 @@ def test_cross_day_listed_delivery_does_not_create_a_new_intent(listed, listed_d
     assert {item.idempotency_key.rsplit(":", 1)[-1] for item in items} == {
         f"d={DAY:%Y%m%d}", f"d={state.now:%Y%m%d}",
     }
+
+
+@pytest.fixture
+def worker_wall_clock(listed_delivery, monkeypatch):
+    state = listed_delivery
+
+    def set_clock(*instants):
+        readings = iter(instants)
+
+        def now():
+            state.now = next(readings, state.now)
+            return state.now
+
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz):
+                return now().astimezone(tz)
+
+        monkeypatch.setattr(jobs, "dt", SimpleNamespace(UTC=dt.UTC, datetime=Clock))
+        monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now().timestamp()))
+        monkeypatch.setattr(intents, "utcnow", now)
+
+    return set_clock
+
+
+def test_listed_expires_at_midnight_between_guard_and_enqueue(
+    listed, listed_delivery, worker_wall_clock, monkeypatch,
+):
+    state = listed_delivery
+    last_second = at(23, 59, 59)
+    midnight = last_second + dt.timedelta(seconds=1)
+    worker_wall_clock(last_second, last_second, midnight)
+    enqueue = Mock(wraps=intents.enqueue)
+    fetch = Mock(wraps=fetcher.fetch_mairui_daily_bars)
+    after_failure = Mock(wraps=jobs._after_failure)
+    delayed_until = Mock(wraps=scheduling.delayed_until)
+    monkeypatch.setattr(intents, "enqueue", enqueue)
+    monkeypatch.setattr(fetcher, "fetch_mairui_daily_bars", fetch)
+    monkeypatch.setattr(jobs, "_after_failure", after_failure)
+    monkeypatch.setattr(scheduling, "delayed_until", delayed_until)
+
+    before = facts(listed)
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "expired")]
+    assert state.now == midnight and market.DELIVERY_DAY.get() is None
+    assert not state.client.queued and not state.client.delayed and not state.client.locks
+    enqueue.assert_not_called()
+    after_failure.assert_not_called()
+    delayed_until.assert_not_called()
+    assert tick(listed, midnight) == 0
+    assert facts(listed) == before == ([], [], 0)
+    fetch.assert_not_called()
+    assert listed.calls == []
+
+
+@pytest.mark.parametrize("later_read_crosses", [False, True], ids=["same-day", "cross-after-check"])
+def test_listed_key_uses_the_checked_enqueue_time(
+    listed, listed_delivery, worker_wall_clock, later_read_crosses,
+):
+    state = listed_delivery
+    last_second = at(23, 59, 59)
+    later = last_second + dt.timedelta(seconds=int(later_read_crosses))
+    worker_wall_clock(last_second, last_second, last_second, later)
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+    assert state.now == later and market.DELIVERY_DAY.get() is None
+    items, runs, count = facts(listed)
+    assert len(items) == len(runs) == 1 and count == 0 and listed.calls == []
+    assert items[0].batch_seq == 0 and items[0].created_at == last_second
+    assert items[0].idempotency_key.endswith(f":universe={UNIVERSE}:d={DAY:%Y%m%d}")
+
+
+def test_routine_delivery_across_midnight_keeps_undated_key(
+    listed, listed_delivery, worker_wall_clock, monkeypatch,
+):
+    state = listed_delivery
+    worker_wall_clock(at(23, 59, 59), at(0) + dt.timedelta(days=1))
+    enqueue = Mock(wraps=intents.enqueue)
+    monkeypatch.setattr(intents, "enqueue", enqueue)
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, {"trade_date": str(DAY), "user_id": str(OWNER)})
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+    assert market.DELIVERY_DAY.get() is None
+    enqueue.assert_called_once()
+    assert "now" not in enqueue.call_args.kwargs
+    items, runs, count = facts(listed)
+    assert len(items) == len(runs) == 1 and count == 0 and listed.calls == []
+    assert items[0].created_at == at(0) + dt.timedelta(days=1)
+    assert items[0].idempotency_key == f"{OWNER}:{DAY}:None:daily:0"

@@ -187,3 +187,23 @@ def test_listed_payload_requires_an_integer_enqueue_timestamp(worker_delivery, f
     assert result == [(jobs.DAILY_BARS_FETCH, "expired")]
     state.client.set.assert_not_called()
     assert not state.client.delayed and not state.client.queued
+
+
+@pytest.mark.parametrize(("universe", "status"), [
+    (UNIVERSE, "ok"), (UNIVERSE, "failed"), (None, "ok"),
+], ids=["listed-ok", "listed-failed", "routine"])
+def test_worker_delivery_day_lives_only_during_listed_task(worker_delivery, fetch_stub, universe, status):
+    state = worker_delivery
+    observed = []
+
+    def run(*args, **kwargs):
+        observed.append(market.DELIVERY_DAY.get())
+        if status == "failed":
+            raise RuntimeError("fictional failure")
+        return 0
+
+    fetch_stub.side_effect = run
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, {**state.args, "universe": universe})
+    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, status)]
+    assert observed == [DAY if universe is not None else None]
+    assert market.DELIVERY_DAY.get() is None and not state.client.locks
