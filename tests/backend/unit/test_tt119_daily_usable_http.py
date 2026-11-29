@@ -436,13 +436,14 @@ def test_tt119_sector_flows_empty_and_owner_scoped(world: Any) -> None:
     assert response.status_code == 200
     assert response.json()["gaps"][0]["reason"] == "data_licence_unavailable"
 
-def test_tt119_terminal_empty_rows_keep_unavailable_shape(world: Any) -> None:
+def test_tt119_terminal_without_account_or_rows_is_fresh(world: Any) -> None:
     world.login()
     response = world.client.get("/api/v1/terminal")
     assert response.status_code == 200
     body = response.json()
+    assert body["data_status"] == "fresh"
+    assert body["account"] is None
     assert body["rows"] == []
-    assert body["data_status"] == "partial"
     assert "data_as_of" in body and "gaps" in body
 
 def test_tt119_terminal_certificate_isolation_keeps_foreign_quote_out(world: Any) -> None:
