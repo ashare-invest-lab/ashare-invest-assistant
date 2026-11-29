@@ -687,6 +687,13 @@ def test_stream_observes_cached_quote_event_with_market_timestamp(
             world.client.app.dependency_overrides[deps.get_engine](),
             redis,
             SimpleNamespace(get=lambda sid: Session("synthetic", str(OWNER), "synthetic", NOW.isoformat())),
+            settings=SimpleNamespace(
+                business=SimpleNamespace(
+                    realtime=SimpleNamespace(
+                        notify=SimpleNamespace(sse_heartbeat_s=15, sse_replay_window_s=600)
+                    )
+                )
+            ),
             last_event_id="41",
         )
         chunks: list[str] = []
