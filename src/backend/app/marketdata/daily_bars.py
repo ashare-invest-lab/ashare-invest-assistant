@@ -822,6 +822,7 @@ def daily_bars_fetch_task(
     window_trading_days: int | None = None,
     batch_kind: str = "daily",
     batch_seq: int = 0,
+    codes: list[str] | None = None,
 ) -> int:
     from app.workers.jobs import _engine
 
@@ -840,7 +841,7 @@ def daily_bars_fetch_task(
 
                 enqueue(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
-                    batch_kind=batch_kind, batch_seq=batch_seq,
+                    batch_kind=batch_kind, batch_seq=batch_seq, codes=codes,
                 )
                 # The worker schedules only; inserted bars remain zero until ingest consumes.
                 return 0
