@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TypeGuard
 
 from sqlalchemy import Connection, insert, select, text
@@ -57,6 +58,7 @@ def enqueue(
     batch_seq: int = 0,
     grant_reader: GrantReader | None = None,
     now: dt.datetime | None = None,
+    codes: Sequence[str] | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
@@ -69,6 +71,17 @@ def enqueue(
         raise ValueError("window_trading_days must be positive")
     if type(batch_seq) is not int or batch_seq < 0:
         raise ValueError("batch_seq must be nonnegative")
+    suffix = ""
+    if codes is not None:
+        if (
+            not isinstance(codes, Sequence)
+            or isinstance(codes, str)
+            or not codes
+            or any(not isinstance(c, str) or not c for c in codes)
+        ):
+            raise ValueError("codes must contain nonempty strings")
+        codes = sorted(set(codes))
+        suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
     stamp = now if now is not None else utcnow()
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
@@ -102,13 +115,16 @@ def enqueue(
                 stats=_empty_stats(owner, window_trading_days, issues=["data_licence_unavailable"]),
             )
             continue
-        key = f"{owner}:{trade_date}:{window_trading_days}:{batch_kind}:{batch_seq}"
+        key = f"{owner}:{trade_date}:{window_trading_days}:{batch_kind}:{batch_seq}{suffix}"
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('daily_bars_outbox'), hashtext(:key))"),
             {"key": key},
         )
         if conn.execute(select(outbox.c.id).where(outbox.c.idempotency_key == key)).first():
             continue
+        stats = _empty_stats(owner, window_trading_days)
+        if codes is not None:
+            stats["codes_filter"] = codes
         run_id = conn.execute(
             insert(pipeline_runs)
             .values(
@@ -118,7 +134,7 @@ def enqueue(
                 status="running",
                 started_at=stamp,
                 finished_at=None,
-                stats=_empty_stats(owner, window_trading_days),
+                stats=stats,
             )
             .returning(pipeline_runs.c.id)
         ).scalar_one()

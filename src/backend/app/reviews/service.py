@@ -681,7 +681,7 @@ def _snapshot_items(
 ) -> dict[str, Any]:
     calculation_as_of = calculation_as_of or _now()
     if conn is not None and owner is not None:
-        metrics, evidence, data_as_of, metric_reasons = _compute_outcome_metrics(
+        metrics, trade_evidence, data_as_of, metric_reasons = _compute_outcome_metrics(
             conn,
             owner,
             start,
@@ -692,16 +692,16 @@ def _snapshot_items(
         )
         fee_snapshots = [
             {"trade_id": item["value"], **item["fee_snapshot"]}
-            for item in evidence
+            for item in trade_evidence
             if item.get("key") == "trade" and item.get("fee_snapshot") is not None
         ]
     else:
-        metrics, evidence, data_as_of = empty_metrics(start, end), [], None
+        metrics, trade_evidence, data_as_of = empty_metrics(start, end), [], None
         fee_snapshots = []
         reason = "no_source" if has_trades else "user_input_missing"
         metric_reasons = {name: [reason] for name in METRIC_NAMES}
     plan_evidence = _plan_evidence(conn, owner, plan_version_ids)
-    evidence = plan_evidence + evidence
+    evidence = plan_evidence + trade_evidence
     block = status_block(
         has_observation=bool(evidence) and OUTCOME_METRICS_ENABLED,
         reason="no_source" if has_trades else "user_input_missing",
@@ -732,7 +732,11 @@ def _snapshot_items(
         "lessons": lessons,
         "tags": tags,
     }
-    outcome_snapshot = {"trade_ids": [str(identifier) for identifier in trade_ids], "metrics": metrics, "evidence": evidence}
+    outcome_snapshot = {
+        "trade_ids": [str(identifier) for identifier in trade_ids],
+        "metrics": metrics,
+        "evidence": evidence,
+    }
     return {
         "period_start": start.isoformat(),
         "period_end": end.isoformat(),
@@ -762,9 +766,9 @@ def _snapshot_items(
         "plan": plan_snapshot,
         "outcome": outcome_snapshot,
         "calculation_as_of": calculation_as_of.isoformat(),
+        **block,
         "data_as_of": data_as_of.isoformat() if data_as_of else None,
         "evidence": evidence,
-        **block,
     }
 
 
@@ -787,8 +791,6 @@ def _new_version(
     snapshot_id, version_id = uuid.uuid4(), uuid.uuid4()
     if calculation_as_of is None:
         calculation_as_of = _now()
-    excluded_ids = {item["trade_id"] for item in excluded_trades}
-    trade_ids = [trade_id for trade_id in trade_ids if str(trade_id) not in excluded_ids]
     items = _snapshot_items(
         start,
         end,

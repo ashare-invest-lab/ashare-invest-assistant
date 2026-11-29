@@ -93,6 +93,8 @@ class PreviewOptions:
     parser_id: str | None = None
     mapping: dict[str, str] | None = None
     snapshot_as_of: dt.datetime | None = None
+    coverage_from: dt.date | None = None
+    coverage_to: dt.date | None = None
 
 
 @dataclass(slots=True)
@@ -153,6 +155,9 @@ class Preview:
     rows: list[RowResult]
     snapshot: dict[str, Any] | None = None
     snapshot_as_of: dt.datetime | None = None
+    coverage_from: dt.date | None = None
+    coverage_to: dt.date | None = None
+    coverage_source: str | None = None
 
     @property
     def stats(self) -> dict[str, int]:
@@ -291,6 +296,10 @@ def preview_bytes(data: bytes, kind: str, options: PreviewOptions, ctx: PreviewC
     decoded = decode(data, override=options.encoding_override)
     if decoded.encoding is None:
         return _failed(kind, decoded, [_mk(ctx, "IMPORT_ENCODING_UNDETECTED")])
+    if kind == "cash_movements":
+        from app.importing.cash_movements import preview_cash
+
+        return preview_cash(decoded, options, ctx)
     lines = decoded.lines
     spec = _choose_parser(kind, options)
     header = find_header(spec, lines, options.mapping)
@@ -477,7 +486,9 @@ _TRADE_NUMERIC_OPTIONAL: Final = (
     "transfer_fee",
     "other_fee",
 )
-_FIELD_LABEL: Final = {c.field: c.name for spec in PARSERS.values() for c in spec.columns}
+_FIELD_LABEL: Final = {
+    c.field: c.name for pid in DEFAULT_FOR_KIND.values() for c in PARSERS[pid].columns
+}
 
 
 def _empty_field_finding(ctx: PreviewContext, row_no: int, f: str) -> dict[str, Any]:
@@ -955,6 +966,8 @@ def written_by_default(r: RowResult) -> bool:
         return False
     if r.kind == "snapshot_position":
         return True
+    if r.kind == "cash_movement":
+        return r.status in {"ok", "warning"} and r.dedup_status in {"new", "duplicate_in_db"}
     if r.dedup_status in {"duplicate_in_db", "duplicate_in_file"}:
         return (
             _choice(

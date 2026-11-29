@@ -98,6 +98,12 @@ describe('运行时着色与文案', () => {
     expect(rowTone({ status: 'ok', findings: [] })).toBeNull();
   });
 
+  it('跨批重复的资金流水行保留警告着色，成交重复仍按跳过着色', () => {
+    const findings = [w('IMPORT_DUPLICATE_IN_DB')];
+    expect(rowTone({ kind: 'cash_movement', status: 'warning', findings })).toBe('info');
+    expect(rowTone({ kind: 'trade', status: 'warning', findings })).toBe('skip');
+  });
+
   it('未知码兜底：按级别着色、标题含原码', () => {
     const s = importCodeSpec('IMPORT_FUTURE_X', 'error');
     expect(s.tone).toBe('error');

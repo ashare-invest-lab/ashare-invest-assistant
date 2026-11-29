@@ -439,8 +439,8 @@ def test_rv06_save_freezes_visible_trade_ids_and_exclusion_diagnostics(
         {"trade_id": str(late.id), "reason": "not_yet_available"},
         {"trade_id": str(simulated.id), "reason": "not_execution"},
     ]
-    assert version.trade_ids == [last.id, first.id]
-    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(last.id), str(first.id)]
+    assert version.trade_ids == body.trade_ids
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(trade_id) for trade_id in body.trade_ids]
     assert snapshot["excluded_trades"] == expected
     assert "excluded_trade_ids" not in snapshot
     assert any(
@@ -469,7 +469,7 @@ def test_rv06_save_freezes_visible_trade_ids_and_exclusion_diagnostics(
     monkeypatch.setattr(service, "_now", read_clock)
     conn.reset_mock()
     replayed = service.version_body(conn, OWNER, version)
-    assert replayed["trade_ids"] == [str(last.id), str(first.id)]
+    assert replayed["trade_ids"] == [str(trade_id) for trade_id in body.trade_ids]
     assert replayed["excluded_trade_ids"] == [item["trade_id"] for item in expected]
     assert "excluded_trades" not in replayed
     assert conn.execute.call_count == 1
@@ -482,11 +482,7 @@ def test_rv06_save_freezes_visible_trade_ids_and_exclusion_diagnostics(
     history = api.versions(review_id, auth, engine, config, paging)["items"]
     assert len(history) == 2
     assert detail["current_version"] == history[0]
-    assert history[0]["trade_ids"] == [
-        str(trade_id)
-        for trade_id in revision.trade_ids
-        if not (void_after_save and trade_id == first.id)
-    ]
+    assert history[0]["trade_ids"] == [str(trade_id) for trade_id in revision.trade_ids]
     assert history[0]["excluded_trade_ids"] == [
         item["trade_id"] for item in revised_exclusions
     ]
