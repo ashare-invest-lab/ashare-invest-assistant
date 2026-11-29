@@ -95,8 +95,18 @@ UNKNOWN_RESTORE_ERROR = 'pg_restore: error: relation "synthetic_table" does not 
                 "FAKE_RESTORE_RC": "1",
                 "FAKE_RESTORE_STDERR": f"{KNOWN_EXTENSION_ERROR}\n{KNOWN_COMMENT_ERROR}",
             },
-            None,
+            "backup_verify",
             id="nonzero-known-errors",
+        ),
+        pytest.param(
+            {"FAKE_RESTORE_RC": "137"},
+            "backup_verify",
+            id="killed-empty-stderr",
+        ),
+        pytest.param(
+            {"FAKE_RESTORE_RC": "137", "FAKE_RESTORE_STDERR": KNOWN_EXTENSION_ERROR},
+            "backup_verify",
+            id="killed-known-error",
         ),
         pytest.param(
             {
@@ -110,6 +120,11 @@ UNKNOWN_RESTORE_ERROR = 'pg_restore: error: relation "synthetic_table" does not 
             {"FAKE_RESTORE_STDERR": UNKNOWN_RESTORE_ERROR},
             "backup_verify",
             id="zero-unknown-error",
+        ),
+        pytest.param(
+            {"FAKE_RESTORE_STDERR": f"{KNOWN_EXTENSION_ERROR}\n{KNOWN_COMMENT_ERROR}"},
+            None,
+            id="zero-known-errors",
         ),
     ],
 )
@@ -206,6 +221,13 @@ exit 0
             assert summary[failed_step]["result"] == "failed"
             assert summary["to_upgrade"]["result"] == "not_run"
             assert len(upgrades) == 1
+            if "FAKE_RESTORE_RC" in fake_env or "FAKE_RESTORE_STDERR" in fake_env:
+                restore_rc = env["FAKE_RESTORE_RC"]
+                restore_stderr = env["FAKE_RESTORE_STDERR"]
+                assert f"pg_restore 失败，rc={restore_rc}\n" in result.stdout
+                if restore_stderr:
+                    assert restore_stderr in result.stdout
+                assert not any("timescaledb_post_restore()" in line for line in calls)
             return
 
         assert summary["backup_verify"]["result"] == "ok"

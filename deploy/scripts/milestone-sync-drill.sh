@@ -262,18 +262,19 @@ copy_dump_to_container() {
 
 restore_dump_to_db() {
   local target_db="$1" restore_rc=0 errors unexpected
+  # 调用方先创建 TimescaleDB 供 pre_restore 使用。PG16 的普通 dump 使用
+  # CREATE EXTENSION IF NOT EXISTS，若扩展或注释仍导致非零退出，演练立即失败。
   db_psql -d "$target_db" -c 'SELECT timescaledb_pre_restore()' || return 1
   docker exec -e PGPASSWORD="$db_password" "$container" \
     pg_restore -U "$db_user" -d "$target_db" -j 1 --no-password "$dump_in" \
     2>"$restore_err" || restore_rc=$?
   errors="$(grep -F 'error:' "$restore_err" || true)"
   unexpected="$(grep -vE 'extension "timescaledb" already exists|COMMENT ON EXTENSION' <<< "$errors" || true)"
-  if [[ -n "$unexpected" || ("$restore_rc" -ne 0 && -z "$errors") ]]; then
+  if [[ "$restore_rc" -ne 0 || -n "$unexpected" ]]; then
     cat "$restore_err" >&2
     printf 'pg_restore 失败，rc=%s\n' "$restore_rc" >&2
     return 1
   fi
-  [[ "$restore_rc" -eq 0 ]] || echo 'pg_restore 仅报告预创建 TimescaleDB 扩展的已知告警。'
   db_psql -d "$target_db" -c 'SELECT timescaledb_post_restore()' || return 1
   db_psql -d "$target_db" -q -c 'ANALYZE' || return 1
 }
