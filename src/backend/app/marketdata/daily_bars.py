@@ -21,7 +21,12 @@ from app.api.v1.portfolio import _account
 from app.bj_offline_volume import _BJ, _QUALIFIED_RE, _bj_write_unconfirmed, qualified_code
 from app.common.errors import AppError
 from app.config import Settings
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import (
+    daily_bars,
+    securities,
+    security_listing_status_history,
+    trading_calendar,
+)
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -577,6 +582,34 @@ def daily_universe(
     return sorted(listed)
 
 
+def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
+    """Match the market overview's as-of listing rules for SH/SZ stocks."""
+    s = securities.c
+    h = security_listing_status_history.c
+    return list(
+        conn.scalars(
+            select(s.code)
+            .select_from(
+                securities.outerjoin(
+                    security_listing_status_history,
+                    (h.code == s.code)
+                    & (h.valid_from <= trade_date)
+                    & (h.valid_until.is_(None) | (h.valid_until > trade_date)),
+                )
+            )
+            .where(
+                s.type == "stock",
+                s.exchange.in_(("SH", "SZ")),
+                s.list_date.is_(None) | (s.list_date <= trade_date),
+                s.delist_date.is_(None) | (s.delist_date > trade_date),
+                func.coalesce(h.listing_status, s.listing_status) == "listed",
+            )
+            .distinct()
+            .order_by(s.code)
+        )
+    )
+
+
 def _approved_owners(conn: Connection) -> list[uuid.UUID]:
     return list(
         conn.execute(select(users.c.id).where(users.c.status == "approved").order_by(users.c.id))
@@ -823,9 +856,12 @@ def daily_bars_fetch_task(
     batch_kind: str = "daily",
     batch_seq: int = 0,
     codes: list[str] | None = None,
+    universe: str | None = None,
 ) -> int:
+    from app.ingest.daily_bars import validate_backfill_universe
     from app.workers.jobs import _engine
 
+    validate_backfill_universe(universe, batch_kind, codes)
     day, uid = _validate_task_args(trade_date, user_id, window_trading_days)
     if batch_kind == "backfill" and window_trading_days is None:
         raise ValueError("window_trading_days is required for backfill")
@@ -841,7 +877,7 @@ def daily_bars_fetch_task(
 
                 enqueue(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
-                    batch_kind=batch_kind, batch_seq=batch_seq, codes=codes,
+                    batch_kind=batch_kind, batch_seq=batch_seq, codes=codes, universe=universe,
                 )
                 # The worker schedules only; inserted bars remain zero until ingest consumes.
                 return 0

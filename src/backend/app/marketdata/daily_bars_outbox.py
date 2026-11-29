@@ -13,6 +13,7 @@ from sqlalchemy import Connection, insert, select, text
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as ingest
+from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars import _approved_owners, _empty_stats, _record_run
 
 GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
@@ -59,12 +60,14 @@ def enqueue(
     grant_reader: GrantReader | None = None,
     now: dt.datetime | None = None,
     codes: Sequence[str] | None = None,
+    universe: str | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    ingest.validate_backfill_universe(universe, batch_kind, codes)
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0
     ):
@@ -85,6 +88,8 @@ def enqueue(
     stamp = now if now is not None else utcnow()
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
+    if universe is not None:
+        suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if batch_budget(batch_kind).kind == "unset":
         _record_run(
             conn,
@@ -125,6 +130,8 @@ def enqueue(
         stats = _empty_stats(owner, window_trading_days)
         if codes is not None:
             stats["codes_filter"] = codes
+        if universe is not None:
+            stats["universe"] = universe
         run_id = conn.execute(
             insert(pipeline_runs)
             .values(
