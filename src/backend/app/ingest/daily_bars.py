@@ -120,11 +120,16 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
                 identity = str(row.get(key, "")).upper().replace(" ", "")
                 if identity and identity not in (code, code[:6], code.replace(".", "")):
                     raise ValueError
-            sf = row.get("sf")
-            if not isinstance(sf, (int, str)) or sf not in (0, 1, "0", "1"):
+            sf: object = row.get("sf")
+            if not (
+                (type(sf) is int and sf in (0, 1))
+                or (isinstance(sf, str) and sf in ("0", "1"))
+                or (isinstance(sf, float) and sf in (0, 1))
+                or (isinstance(sf, Decimal) and sf.is_finite() and sf in (0, 1))
+            ):
                 gaps.append(BarGap(code, day, "no_source", "daily_bars_sf_unknown"))
                 continue
-            suspended = _is_suspended(sf)
+            suspended = _is_suspended(int(sf))
             open_, high, low, close, pc, lots, amount = (
                 None if (suspended or k == "pc") and row.get(k) in (None, "")
                 else _decimal(row.get(k), k)
