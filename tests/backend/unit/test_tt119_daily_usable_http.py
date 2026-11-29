@@ -13,10 +13,12 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql.elements import BinaryExpression, BindParameter
 
 from app.auth import deps
 from app.auth.sessions import CSRF_COOKIE, SESSION_COOKIE, Session
 from app.config import Settings
+from app.db.tables.market import daily_bars
 from app.main import create_app
 
 OWNER = uuid.UUID("00000000-0000-4000-8000-000000000101")
@@ -39,12 +41,13 @@ def _security(code: str = CODE, *, name: str | None = None) -> Row:
 def _bar(
     *,
     source_licence_id: uuid.UUID = LICENCE,
+    trade_date: dt.date = dt.date(2041, 5, 5),
     fetched_at: dt.datetime = dt.datetime(2041, 5, 5, 9, 5, tzinfo=dt.UTC),
     close: Decimal = Decimal("7.8750"),
 ) -> Row:
     return Row(
         code=CODE,
-        trade_date=dt.date(2041, 5, 5),
+        trade_date=trade_date,
         fetched_at=fetched_at,
         source="mairui",
         adj_type="none",
@@ -136,33 +139,6 @@ class State:
     import_batches: list[Any] = field(default_factory=list)
 
 
-_ACTIVE_REQUEST: pytest.FixtureRequest | None = None
-
-
-@pytest.fixture(autouse=True)
-def _record_xfail_request(request: pytest.FixtureRequest):
-    global _ACTIVE_REQUEST
-    previous = _ACTIVE_REQUEST
-    _ACTIVE_REQUEST = request
-    try:
-        yield
-    finally:
-        _ACTIVE_REQUEST = previous
-
-
-def _strict_xfail(reason: str) -> None:
-    if not any(
-        character == "#"
-        and index + 1 < len(reason)
-        and reason[index + 1].isdigit()
-        for index, character in enumerate(reason)
-    ):
-        pytest.fail(f"strict xfail reason lacks responsible issue number: {reason}")
-    if _ACTIVE_REQUEST is None:
-        pytest.fail("strict xfail request is unavailable")
-    _ACTIVE_REQUEST.node.add_marker(pytest.mark.xfail(strict=True, reason=reason))
-    pytest.xfail(reason)
-
 class Engine:
     def __init__(self, state: State) -> None:
         self.state = state
@@ -196,13 +172,22 @@ class Connection:
                 return Result([SimpleNamespace(id=LICENCE)])
             return Result([])
         if "market.daily_bars" in rendered:
-            cutoff = params.get("fetched_at_1")
+            # The other fetched_at comparison uses the row's trading date.
+            # Evaluate the query-time comparison with its actual SQL operator.
+            (cutoff,) = (
+                clause
+                for clause in statement.whereclause.clauses
+                if isinstance(clause, BinaryExpression)
+                and clause.left.compare(daily_bars.c.fetched_at)
+                and isinstance(clause.right, BindParameter)
+                and isinstance(clause.right.value, dt.datetime)
+            )
             source_licence = params.get("source_licence_id_1")
             rows = [
                 row
                 for row in self.state.bars
                 if (source_licence is None or row.source_licence_id == source_licence)
-                and (cutoff is None or row.fetched_at <= cutoff)
+                and cutoff.operator(row.fetched_at, cutoff.right.value)
             ]
             return Result(rows)
         if "market.trading_calendar" in rendered:
@@ -390,10 +375,21 @@ def test_tt119_realtime_quotes_stale_cache_is_stale(world: Any, monkeypatch: pyt
     assert item["price"] == "7.8750"
 
 def test_tt119_realtime_quotes_future_fetched_at_is_not_visible(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    world.state.bars = [_bar(fetched_at=NOW + dt.timedelta(minutes=1))]
+    # docs/contracts/T-A232-quote-semantics.md §2.1, §2.3.
+    world.state.bars = [
+        _bar(trade_date=NOW.date(), fetched_at=NOW + dt.timedelta(minutes=1), close=Decimal("7.9500"))
+    ]
     _freeze_quotes_clock(monkeypatch)
     world.login()
     _assert_quote_unavailable(world.client.get("/api/v1/quotes", params={"codes": CODE}), reason="no_source")
+
+    world.state.bars.append(_bar(fetched_at=NOW - dt.timedelta(minutes=1)))
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+    assert response.status_code == 200, response.text
+    (item,) = response.json()["items"]
+    assert item["security_code"] == CODE
+    assert item["data_status"] == "stale"
+    assert item["price"] == "7.8750"
 
 def test_tt119_realtime_quotes_unusable_certificate_cannot_borrow_other_user(world: Any) -> None:
     world.state.licence_owner = False
@@ -404,16 +400,15 @@ def test_tt119_realtime_quotes_unusable_certificate_cannot_borrow_other_user(wor
     assert "9876.54" not in response.text
 
 @pytest.mark.parametrize(
-    ("path", "reason"),
+    "path",
     [
-        ("/api/v1/quotes?codes=999991.SH", "待 #385：本栈未注册 quotes 路由"),
-        ("/api/v1/market/overview", "待 #371：本栈未注册 market/overview 路由"),
-        ("/api/v1/terminal", "待 #385：本栈未注册 terminal 路由"),
-        ("/api/v1/restrictions", "待 #337/#348：本栈未注册 restrictions 路由"),
+        f"/api/v1/quotes?codes={CODE}",
+        "/api/v1/market/overview",
+        "/api/v1/terminal",
+        "/api/v1/restrictions",
     ],
 )
-def test_tt119_http_requires_session(world: Any, path: str, reason: str) -> None:
-    _require_http_route(world, "GET", path.split("?", 1)[0], reason)
+def test_tt119_http_requires_session(world: Any, path: str) -> None:
     _json_error(world.client.get(path), 401, "AUTH_REQUIRED")
 
 def test_tt119_market_overview_empty_shape(world: Any) -> None:
@@ -465,7 +460,6 @@ def test_tt119_terminal_certificate_isolation_keeps_foreign_quote_out(world: Any
     assert "9876.54" not in response.text
 
 def test_tt119_restrictions_empty_list_shape(world: Any) -> None:
-    _require_restriction_route(world)
     world.login()
     response = world.client.get("/api/v1/restrictions")
     assert response.status_code == 200
@@ -473,7 +467,6 @@ def test_tt119_restrictions_empty_list_shape(world: Any) -> None:
     assert response.json()["next_cursor"] is None
 
 def test_tt119_restrictions_create_returns_201_and_json_paths(world: Any) -> None:
-    _require_restriction_route(world)
     world.login()
     payload = {
         "kind": "blocklist",
@@ -501,7 +494,6 @@ def test_tt119_restrictions_create_returns_201_and_json_paths(world: Any) -> Non
     dt.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
 
 def test_tt119_restrictions_missing_resource_is_404(world: Any) -> None:
-    _require_restriction_route(world)
     world.login()
     response = world.client.delete(
         f"/api/v1/restrictions/{uuid.UUID(int=999)}",
@@ -510,7 +502,6 @@ def test_tt119_restrictions_missing_resource_is_404(world: Any) -> None:
     _json_error(response, 404, "NOT_FOUND")
 
 def test_tt119_restrictions_other_user_resource_is_404(world: Any) -> None:
-    _require_restriction_route(world)
     world.state.restrictions.append(_restriction(identifier=998, until=None, target_id=CODE, user_id=OTHER))
     world.login()
     response = world.client.delete(
@@ -520,7 +511,6 @@ def test_tt119_restrictions_other_user_resource_is_404(world: Any) -> None:
     _json_error(response, 404, "NOT_FOUND")
 
 def test_tt119_restrictions_idempotency_conflict_is_409(world: Any) -> None:
-    _require_restriction_route(world)
     world.login()
     payload = {"kind": "blocklist", "target_type": "security", "target_id": CODE, "until": None, "reason": "synthetic"}
     headers = {"X-CSRF-Token": "owner-csrf", "Idempotency-Key": "matrix-key"}
@@ -528,12 +518,15 @@ def test_tt119_restrictions_idempotency_conflict_is_409(world: Any) -> None:
     conflict = dict(payload, reason="different synthetic reason")
     _json_error(world.client.post("/api/v1/restrictions", json=conflict, headers=headers), 409, "IDEMPOTENCY_CONFLICT")
 
-def test_tt119_restrictions_until_pit_pending_mainline(world: Any) -> None:
-    _require_restriction_route(world)
+def test_tt119_restrictions_until_pit_pending_mainline(world: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.v1 import restrictions
+
+    # docs/api-contract.md §7.5 treats the until boundary as expired.
+    monkeypatch.setattr(restrictions, "_now", lambda: NOW)
     world.state.restrictions.extend(
         [
-            _restriction(identifier=0x121, until=dt.datetime(2020, 1, 2, tzinfo=dt.UTC), target_id=CODE),
-            _restriction(identifier=0x122, until=dt.datetime(2041, 6, 1, tzinfo=dt.UTC), target_id=OTHER_CODE),
+            _restriction(identifier=0x121, until=NOW, target_id=CODE),
+            _restriction(identifier=0x122, until=NOW + dt.timedelta(minutes=1), target_id=OTHER_CODE),
         ]
     )
     world.login()
@@ -544,34 +537,8 @@ def test_tt119_restrictions_until_pit_pending_mainline(world: Any) -> None:
     assert CODE in by_target and OTHER_CODE in by_target
     expired = by_target[CODE]
     active = by_target[OTHER_CODE]
-    if "status" not in expired or "status" not in active:
-        _strict_xfail("待 #348：restrictions until 的时点区间语义尚未在主线接线")
     assert expired["status"] == "expired"
     assert active["status"] == "active"
-
-def _require_http_route(world: Any, method: str, path: str, reason: str) -> None:
-    target = path if path.startswith("/api/") else "/api/v1" + path
-    response = world.client.request(method, target)
-    missing = world.client.request(method, "/api/v1/__tt119_missing_route__")
-    def _error(res: Any) -> dict[str, Any] | None:
-        try:
-            body = res.json()
-        except ValueError:
-            return None
-        error = body.get("error") if isinstance(body, dict) else None
-        return error if isinstance(error, dict) else None
-    err, missed = _error(response), _error(missing)
-    unregistered = response.status_code == 404 and (
-        err is None or (missing.status_code == 404 and missed is not None and err.get("code") == missed.get("code") and err.get("message") == missed.get("message"))
-    )
-    if unregistered:
-        _strict_xfail(reason)
-
-def _require_review_route(world: Any, method: str, path: str) -> None:
-    _require_http_route(world, method, path, "复盘待 #379/#356（#349 契约）：主线尚未注册 reviews 路由")
-
-def _require_restriction_route(world: Any) -> None:
-    _require_http_route(world, "GET", "/api/v1/restrictions", "待 #337/#348：本栈未注册 restrictions 路由")
 
 def _review_create_payload() -> dict[str, Any]:
     return {
@@ -586,13 +553,11 @@ def _review_create_payload() -> dict[str, Any]:
         "lessons": None,
     }
 def test_tt119_reviews_empty_http_matrix_cell(world: Any) -> None:
-    _require_review_route(world, "GET", "/reviews")
     world.login()
     response = world.client.get("/api/v1/reviews")
     assert response.status_code == 200
     assert "items" in response.json()
 def test_tt119_reviews_create_http_matrix_cell(world: Any) -> None:
-    _require_review_route(world, "POST", "/reviews")
     world.login()
     response = world.client.post(
         "/api/v1/reviews",
@@ -676,12 +641,25 @@ def test_tt119_reviews_available_at_pit_pending_mainline(
 
 
 def test_tt119_reviews_other_user_isolation_pending_route(world: Any) -> None:
-    _require_review_route(world, "GET", "/reviews/00000000-0000-4000-8000-000000000999")
+    # docs/api-contract.md §7.8.2 requires owner-only review details.
+    world.login()
+    created = world.client.post(
+        "/api/v1/reviews",
+        json=_review_create_payload(),
+        headers={"X-CSRF-Token": "owner-csrf"},
+    )
+    assert created.status_code == 201, created.text
+    review_id = created.json()["id"]
+    path = f"/api/v1/reviews/{review_id}"
+    detail = world.client.get(path)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["id"] == review_id
+
     world.login("other")
-    _json_error(world.client.get("/api/v1/reviews/00000000-0000-4000-8000-000000000999"), 404, "NOT_FOUND")
+    _json_error(world.client.get(path), 404, "NOT_FOUND")
 
 def test_tt119_reviews_versions_http_matrix_cell(world: Any) -> None:
-    _require_review_route(world, "GET", "/reviews/00000000-0000-4000-8000-000000000999/versions")
+    path = "/api/v1/reviews/00000000-0000-4000-8000-000000000999/versions"
+    _json_error(world.client.get(path), 401, "AUTH_REQUIRED")
     world.login()
-    response = world.client.get("/api/v1/reviews/00000000-0000-4000-8000-000000000999/versions")
-    _json_error(response, 404, "NOT_FOUND")
+    _json_error(world.client.get(path), 404, "NOT_FOUND")
