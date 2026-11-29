@@ -179,6 +179,64 @@ def derive(conn, user, at):
     return got.values[name], got.sources.get(name)
 
 
+@pytest.fixture
+def current_sql_null(authdb, session):
+    owner = session()
+    aid = account(owner)
+    with authdb.engine.begin() as conn:
+        conn.execute(
+            insert(holdings).values(account_id=aid, security_code=CODE, quantity=37, rebuilt_at=None)
+        )
+    return owner
+
+
+def visible_zero(conn, aid, as_of):
+    conn.execute(
+        insert(holdings).values(
+            account_id=aid,
+            security_code=CODE,
+            quantity=0,
+            rebuilt_at=as_of - dt.timedelta(seconds=1),
+        )
+    )
+
+
+def test_horizon_current_sql_null_with_visible_zero(authdb, current_sql_null):
+    owner = current_sql_null
+    aid = account(owner)
+    as_of = dt.datetime.now(dt.UTC)
+    feature = "user.has_position"
+    with authdb.engine.begin() as conn:
+        visible_zero(conn, aid, as_of)
+        got = inputs.collect(
+            conn,
+            owner.user.id,
+            CODE,
+            [feature],
+            as_of=as_of,
+            evidence_provider=EmptyEvidenceProvider(),
+        )
+    assert got.values[feature] is None
+    assert got.sources == {}
+
+
+@pytest.mark.parametrize("with_zero", [False, True], ids=["sole", "with_visible_zero"])
+def test_rc2_current_sql_null(authdb, current_sql_null, make_settings, with_zero):
+    owner = current_sql_null
+    aid = account(owner) if with_zero else None
+    as_of = dt.datetime.now(dt.UTC)
+    settings = make_settings()
+    assert settings.business.risk_controls.rc2_position_cap.enabled is True
+    audit = content._Ev(as_of)
+    with authdb.engine.begin() as conn:
+        if aid is not None:
+            visible_zero(conn, aid, as_of)
+        fit = content._fit(conn, settings, owner.user.id, CODE, audit, as_of=as_of)
+    assert fit["holdings_available"] is True
+    assert fit["warnings"] == []
+    assert all(item["key"] != "user.position_qty" for item in audit.items)
+
+
 def test_retirement_and_revival_through_all_entries(case, make_settings):
     engine, owner, aid, other, other_id = case
     trade(other, other_id, "buy", 50, 17)
