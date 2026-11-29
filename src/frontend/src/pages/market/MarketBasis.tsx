@@ -10,15 +10,14 @@ export function MarketBasis({ m }: { m: MarketOverview }) {
   const coverage = b && b.eligible !== null && b.eligible > 0 && b.observed !== null
     ? `${((b.observed / b.eligible) * 100).toFixed(1)}%` : '—';
   return (
-    <section className="panel side-panel" data-testid="market-basis" aria-label="市场 basis">
-      <b>basis</b> {partial ? <Tag color="gold">部分批</Tag> : null} {old ? <Tag>旧批</Tag> : null}
-      {!b ? <>
-        <div className="muted small">basis：—</div>
+    <section className="panel side-panel" data-testid="market-basis" aria-label="市场快照依据">
+      <b>市场快照依据{b ? null : '：—'}</b> {partial ? <Tag color="gold">部分批</Tag> : null} {old ? <Tag>旧批</Tag> : null}
+      {!b ? (
         <div className="gap-note small" role="note" data-testid="market-basis-gap">无市场快照证据</div>
-      </> : <>
-        <div>snapshot_id：{b.snapshot_id ?? '—'} · observed_date：{b.observed_date ?? '—'}</div>
-        <div className="muted">mode：{b.mode === null ? '—' : ownValue({ intraday: 'intraday', close: 'close' }, b.mode, '未知')} · scope：{b.scope} · source：{b.source ?? '—'}</div>
-        <div>eligible：{b.eligible ?? '—'} · observed：{b.observed ?? '—'} · trading：{b.trading ?? '—'} · suspended：{b.suspended ?? '—'} · missing：{b.missing ?? '—'} · 覆盖率：{coverage}</div>
+      ) : <>
+        <div>快照编号：{b.snapshot_id ?? '—'} · 观察日期：{b.observed_date ?? '—'}</div>
+        <div className="muted">模式：{b.mode === null ? '—' : ownValue({ intraday: 'intraday', close: 'close' }, b.mode, '未知')} · 统计口径：{b.scope} · 来源：{b.source ?? '—'}</div>
+        <div>资格池家数：{b.eligible ?? '—'} · 已观察家数：{b.observed ?? '—'} · 成交家数：{b.trading ?? '—'} · 停牌家数：{b.suspended ?? '—'} · 缺失家数：{b.missing ?? '—'} · 覆盖率：{coverage}</div>
       </>}
     </section>
   );

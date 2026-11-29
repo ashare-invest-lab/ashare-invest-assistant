@@ -8,7 +8,7 @@ import { resetReviews, reviewHandlers } from './reviewHandlers';
  */
 import { http, HttpResponse, delay, matchRequestUrl } from 'msw';
 import { resetIngestAlertsMock } from './ingestAlerts';
-import type { TerminalScope, TodayResponse } from '../api/types';
+import type { DataStatusBlock, Gap, TerminalScope, TodayResponse } from '../api/types';
 import type { SectorKind } from '../api/marketTypes';
 import { accountHandlers } from './accountHandlers';
 import { openQuoteMissingFor, quarantinedCodes, reconHandlers } from './reconMock';
@@ -26,7 +26,6 @@ import { currentUser, resetSession } from './session';
 import { licenceState } from './licenceStore';
 import { LICENCE_UNAVAILABLE } from '../i18n/licenceLabels';
 import type { DataStatus } from '../api/enums';
-import type { Gap } from '../api/types';
 import {
   ACCOUNT_ID, CONFIRMED_DAILY_SUSPENSION, DAILY_REPORTS, HORIZON_ASSESSMENTS, noviceAssessment, DAILY_REPORT_LIST, HEALTH_READY, NOW, PORTFOLIO, QUOTES,
   SIGNAL_EVENTS, TERMINAL_ACCOUNT, TERMINAL_ROWS, TRADE_DATE, dailyBars, intradayBars, SECURITY_CODES,
@@ -125,22 +124,32 @@ function oldCodeToNew(): Record<string, string> {
 }
 
 /** v0.2.3 #12：/today 首页聚合 mock（契约 §7.3；每个列表 ≤ 50，more 表示是否截断） */
-function todayBody(): TodayResponse {
+function todayBody(): TodayResponse & DataStatusBlock & { stale_threshold_s: number } {
   const more = <T,>(items: T[]) => ({ items: items.slice(0, 50), more: items.length > 50 });
   const report = DAILY_REPORTS[0];
   const samples = todaySamples();
   const events = riskEvents().filter((e) => e.status === 'active');
   const u = currentUser();
   const licOut = !!u && (licenceOut() || licenceState(u.id) === 'not_set');
+  // T-F36/T-F36b：持仓行一律带 t_view，非持仓行为 null（契约 intraday-bars.md §3.7 ①）
+  const focus = more(TERMINAL_ROWS.filter((r) => r.focus).map((r, i) => ({ ...r, t_view: todayTView(r, i) })));
+  const dataGaps = todayDataGaps(licOut).slice(0, 50);
+  const gaps = dataGaps.map(({ key, reason, message }) => ({ key, reason, message }));
+  const dataTimes = focus.items.flatMap(({ data_as_of }) => data_as_of === null ? [] : [data_as_of]);
+  const statuses = [TERMINAL_ACCOUNT, ...focus.items].map(({ data_status }) => data_status);
+  const hasMissingData = gaps.length > 0 || statuses.includes('partial') || statuses.includes('unavailable');
   const alerts = todayAlerts();
   const triggers = todayPlanTriggers();
   // 只带被引用到的 evidence（契约：alerts、plan_triggers 的 evidence_ids 都能在 evidence[] 找到）
   const used = new Set([...alerts, ...triggers].flatMap((x) => x.evidence_ids));
   return {
     account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning',
+    data_as_of: dataTimes.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null,
+    data_status: hasMissingData ? 'partial' : statuses.includes('stale') ? 'stale' : 'fresh',
+    gaps,
+    stale_threshold_s: 2 * 15, // config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
     market: { regime: TERMINAL_ACCOUNT.regime, regime_position_range: TERMINAL_ACCOUNT.regime_position_range, data_status: 'fresh' },
-    // T-F36/T-F36b：持仓行一律带 t_view，非持仓行为 null（契约 intraday-bars.md §3.7 ①）
-    focus: more(TERMINAL_ROWS.filter((r) => r.focus).map((r, i) => ({ ...r, t_view: todayTView(r, i) }))),
+    focus,
     // T-F18：取自计划草案 mock 的当前状态（待确认 + 条件已变）
     pending_plan_drafts: more(draftsNow().filter((d) => d.status === 'pending' || d.status === 'stale').map((d) => ({
       id: d.id, security_code: d.security_code, name: d.name, action: d.action, valid_until: d.valid_until, status: d.status,
@@ -159,7 +168,7 @@ function todayBody(): TodayResponse {
     unread_notifications: notifications().filter((n) => n.read_at === null).length,
     alerts: more(alerts),
     plan_triggers: more(triggers),
-    data_gaps: { items: todayDataGaps(licOut).slice(0, 50), more: false },
+    data_gaps: { items: dataGaps, more: false },
     evidence: TODAY_EVIDENCE.filter((e) => used.has(e.id)),
   };
 }
