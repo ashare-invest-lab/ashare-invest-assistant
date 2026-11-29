@@ -40,11 +40,12 @@ def rule_segments(repo_root: Path) -> dict[dt.date, dict[str, object]]:
 
 
 def seed_rule(
-    pg: Connection, day: dt.date, rules: dict[str, object], created_at: dt.datetime
+    pg: Connection, day: dt.date, rules: dict[str, object], created_at: dt.datetime,
+    *, source_note: str | None = "虚构规则快照夹具",
 ) -> None:
     pg.execute(
         insert(market_rule_versions).values(
-            effective_from=day, created_at=created_at, rules=rules, source_note="虚构规则快照夹具"
+            effective_from=day, created_at=created_at, rules=rules, source_note=source_note
         )
     )
 
@@ -62,44 +63,32 @@ def seed_stock(
     board: str | None = "main",
     list_date: dt.date | None = OLD_LIST_DATE,
     risk_flag: str | None = None,
+    listed_from: dt.date | None = None,
 ) -> None:
     pg.execute(
         insert(market.securities).values(
-            code=code,
-            name=code,
-            type="stock",
-            exchange=code.rsplit(".", 1)[1],
-            listing_status="listed",
-            list_date=list_date,
-            board=board,
-            risk_flag=risk_flag,
+            code=code, name=code, type="stock", exchange=code.rsplit(".", 1)[1],
+            listing_status="listed", list_date=list_date, board=board, risk_flag=risk_flag,
+        )
+    )
+    pg.execute(
+        insert(market.security_listing_status_history).values(
+            code=code, listing_status="listed", reason="exchange_list",
+            valid_from=listed_from or list_date or OLD_LIST_DATE,
         )
     )
 
 
 def seed_bar(
-    pg: Connection,
-    code: str,
-    day: dt.date,
-    close: str | None = "11",
-    *,
-    volume: int | None = 100,
-    suspended: bool = False,
-    pre_close: int | None = 10,
+    pg: Connection, code: str, day: dt.date, close: str | None = "11", *,
+    volume: int | None = 100, suspended: bool = False, pre_close: int | None = 10,
     fetched_at: dt.datetime | None = None,
 ) -> None:
     # 直接 INSERT 只用于隔离临时 PostgreSQL 库中的虚构日线夹具。
     pg.execute(
         insert(market.daily_bars).values(
-            code=code,
-            trade_date=day,
-            close=close,
-            pre_close=pre_close,
-            volume=volume,
-            amount=1000,
-            is_suspended=suspended,
-            source="mairui",
-            source_licence_id=LICENCE,
+            code=code, trade_date=day, close=close, pre_close=pre_close, volume=volume,
+            amount=1000, is_suspended=suspended, source="mairui", source_licence_id=LICENCE,
             fetched_at=fetched_at or at(day),
         )
     )
@@ -108,30 +97,33 @@ def seed_bar(
 def seed_risk(
     pg: Connection, code: str, flag: str | None, start: dt.date, end: dt.date | None = None
 ) -> None:
-    pg.execute(
-        insert(market.security_risk_flag_history).values(
-            code=code, risk_flag=flag, valid_from=start, valid_until=end
-        )
-    )
+    values = {"code": code, "risk_flag": flag, "valid_from": start, "valid_until": end}
+    pg.execute(insert(market.security_risk_flag_history).values(**values))
 
 
 def counts(
     pg: Connection, day: dt.date, *, as_of: dt.datetime | None = None
 ) -> tuple[int | None, int | None]:
-    stocks = {
-        stock._mapping["code"]: stock
-        for stock in market_overview._stock_rows(pg, day)
-        if stock._mapping["exchange"] in ("SH", "SZ")
-    }
+    # 与生产 close 池同一函数组池。
+    stocks = market_overview._close_stock_rows(pg, day)
     return market_overview._limit_counts(
-        [],
-        True,
-        conn=pg,
-        stocks=stocks,
-        as_of=as_of or at(day),
-        observed_day=day,
-        licence=LICENCE,
+        [], True, conn=pg, stocks=stocks, as_of=as_of or at(day), observed_day=day, licence=LICENCE
     )
+
+
+@pytest.fixture
+def overview_licence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_args: LICENCE)
+
+
+def assert_overview_limits(
+    overview: market_overview.MarketOverview, expected: tuple[int | None, int | None]
+) -> None:
+    breadth = overview.breadth
+    assert breadth is not None
+    assert (breadth.limit_up, breadth.limit_down) == expected
+    reasons = [gap.reason for gap in overview.gaps if gap.key == "market.breadth.limit_counts"]
+    assert reasons == ([GapReason.NO_SOURCE] if expected == (None, None) else [])
 
 
 @pytest.mark.usefixtures("versions")
@@ -214,13 +206,10 @@ def test_pool_requires_every_observed_day_bar(pg: Connection, case: str) -> None
     assert counts(pg, OLD_DAY) == ((1, 1) if case == "final-boundary" else (None, None))
 
 
-@pytest.mark.usefixtures("versions")
+@pytest.mark.usefixtures("versions", "overview_licence")
 @pytest.mark.parametrize("complete", [True, False], ids=["complete-pool", "missing-bar"])
-def test_overview_close_without_observed_stocks(
-    pg: Connection, monkeypatch: pytest.MonkeyPatch, complete: bool
-) -> None:
+def test_overview_close_without_observed_stocks(pg: Connection, complete: bool) -> None:
     assert counts(pg, OLD_DAY) == (None, None)
-    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_args: LICENCE)
     code = "TEST-INDEX.SH"
     pg.execute(insert(market.securities).values(code=code, name=code, type="index", exchange="SH"))
     seed_bar(pg, code, OLD_DAY)
@@ -270,23 +259,30 @@ def test_rules_missing_or_invalid(
     assert counts(pg, OLD_DAY) == (None, None)
 
 
+@pytest.mark.usefixtures("overview_licence")
+@pytest.mark.parametrize(
+    ("source_note", "expected"),
+    [(None, (None, None)), ("", (None, None)), (" \t\n", (None, None)), ("虚构规则快照夹具", (1, 0))],
+)
+def test_rule_source_note(
+    pg: Connection, rule_segments: dict[dt.date, dict[str, object]],
+    source_note: str | None, expected: tuple[int | None, int | None],
+) -> None:
+    seed_rule(pg, OLD_RULE, rule_segments[OLD_RULE], at(OLD_RULE), source_note=source_note)
+    seed_stock(pg, CODE_A)
+    seed_bar(pg, CODE_A, OLD_DAY)
+    clock = MarketClock(trade_date=OLD_DAY, session=MarketSession.CLOSED)
+    overview = market_overview.build_market_overview(pg, UUID(int=2), clock, at(OLD_DAY))
+    assert_overview_limits(overview, expected)
+    assert counts(pg, OLD_DAY) == expected
+
+
 @pytest.mark.usefixtures("versions")
 @pytest.mark.parametrize(
     "case",
-    [
-        "no-board",
-        "bse",
-        "no-list-date",
-        "st-gap",
-        "suspended-st-gap",
-        "st-no-history",
-        "delisting",
-        "chinext-delisting",
-        "calendar-gap",
-        "closed-observation",
-        "off-tick-close",
-        "no-volume",
-    ],
+    ["no-board", "bse", "no-list-date", "st-gap", "suspended-st-gap", "st-no-history"]
+    + ["delisting", "chinext-delisting", "calendar-gap", "closed-observation"]
+    + ["off-tick-close", "no-volume"],
 )
 def test_one_incomplete_bar_closes_the_entire_metric(pg: Connection, case: str) -> None:
     seed_stock(pg, CODE_A)
@@ -307,30 +303,22 @@ def test_one_incomplete_bar_closes_the_entire_metric(pg: Connection, case: str) 
         seed_risk(pg, CODE_B, "st", OLD_RULE, OLD_DAY)
     elif case == "delisting":
         seed_risk(pg, CODE_B, "delisting", OLD_DAY)
-    seed_bar(
-        pg,
-        CODE_B,
-        OLD_DAY,
-        "11.005" if case == "off-tick-close" else "11",
-        volume=None if case == "no-volume" else 100,
-        suspended=case == "suspended-st-gap",
-    )
+    close = "11.005" if case == "off-tick-close" else "11"
+    volume = None if case == "no-volume" else 100
+    seed_bar(pg, CODE_B, OLD_DAY, close, volume=volume, suspended=case == "suspended-st-gap")
     assert counts(pg, OLD_DAY) == (None, None)
 
 
+@pytest.mark.usefixtures("overview_licence")
 @pytest.mark.parametrize("visible", [True, False], ids=["evidence", "missing-evidence"])
 def test_overview_fallback_reports_previous_close_counts_or_gap(
-    pg: Connection,
-    rule_segments: dict[dt.date, dict[str, object]],
-    monkeypatch: pytest.MonkeyPatch,
-    visible: bool,
+    pg: Connection, rule_segments: dict[dt.date, dict[str, object]], visible: bool
 ) -> None:
-    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_args: LICENCE)
     query_as_of = at(NEW_DAY, 10)
     seed_rule(pg, OLD_RULE, rule_segments[OLD_RULE], query_as_of if visible else at(NEW_DAY, 11))
     seed_rule(pg, NEW_DAY, rule_segments[NEW_DAY], at(OLD_RULE))
     seed_stock(pg, CODE_A, risk_flag="st")
-    seed_stock(pg, CODE_B, list_date=NEW_DAY)
+    seed_stock(pg, CODE_B, list_date=NEW_DAY, listed_from=NEW_DAY)
     seed_risk(pg, CODE_A, "st", OLD_RULE)
     seed_bar(pg, CODE_A, OLD_DAY, "10.50")
     clock = MarketClock(trade_date=NEW_DAY, session=MarketSession.MORNING)
@@ -339,19 +327,12 @@ def test_overview_fallback_reports_previous_close_counts_or_gap(
 
     assert overview.basis is not None
     assert (overview.basis.observed_date, overview.basis.mode) == (OLD_DAY, "close")
-    assert overview.breadth is not None
-    expected = (1, 0) if visible else (None, None)
-    assert (overview.breadth.limit_up, overview.breadth.limit_down) == expected
-    reasons = [gap.reason for gap in overview.gaps if gap.key == "market.breadth.limit_counts"]
-    assert reasons == ([] if visible else [GapReason.NO_SOURCE])
+    assert_overview_limits(overview, (1, 0) if visible else (None, None))
 
 
-@pytest.mark.usefixtures("versions")
+@pytest.mark.usefixtures("versions", "overview_licence")
 @pytest.mark.parametrize("complete", [True, False], ids=["complete-pool", "missing-bar"])
-def test_overview_exact_close_keeps_observed_breadth(
-    pg: Connection, monkeypatch: pytest.MonkeyPatch, complete: bool
-) -> None:
-    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_args: LICENCE)
+def test_overview_exact_close_keeps_observed_breadth(pg: Connection, complete: bool) -> None:
     for code in (CODE_A, CODE_B):
         seed_stock(pg, code)
     seed_bar(pg, CODE_A, OLD_DAY)
@@ -365,7 +346,31 @@ def test_overview_exact_close_keeps_observed_breadth(
     assert overview.breadth is not None
     breadth = overview.breadth
     assert (breadth.up, breadth.down, breadth.flat) == (1, int(complete), 0)
-    expected = (1, 1) if complete else (None, None)
-    assert (breadth.limit_up, breadth.limit_down) == expected
-    reasons = [gap.reason for gap in overview.gaps if gap.key == "market.breadth.limit_counts"]
-    assert reasons == ([] if complete else [GapReason.NO_SOURCE])
+    assert_overview_limits(overview, (1, 1) if complete else (None, None))
+
+
+@pytest.mark.usefixtures("versions", "overview_licence")
+@pytest.mark.parametrize("previous_close", [False, True], ids=["exact-close", "previous-close"])
+@pytest.mark.parametrize("case", ["mixed", "excluded-missing-bar", "empty-pool"])
+def test_overview_close_requires_listing_history(
+    pg: Connection, previous_close: bool, case: str
+) -> None:
+    seed_stock(pg, "TEST-UNCOVERED.SZ", listed_from=NEW_DAY)
+    if case != "excluded-missing-bar":
+        seed_bar(pg, "TEST-UNCOVERED.SZ", OLD_DAY, "9")
+    if case != "empty-pool":
+        seed_stock(pg, CODE_A)
+        seed_bar(pg, CODE_A, OLD_DAY)
+
+    day, session, hour = (NEW_DAY, MarketSession.MORNING, 10)
+    if not previous_close:
+        day, session, hour = OLD_DAY, MarketSession.CLOSED, 18
+    clock = MarketClock(trade_date=day, session=session)
+    overview = market_overview.build_market_overview(pg, UUID(int=2), clock, at(day, hour))
+    assert overview.basis is not None
+    assert (overview.basis.observed_date, overview.basis.mode) == (OLD_DAY, "close")
+    breadth = overview.breadth
+    assert breadth is not None
+    # 涨跌家数仍走 _stock_rows 回落（未改），故可含历史不覆盖的当前 listed。
+    assert (breadth.up, breadth.down) == (case != "empty-pool", case != "excluded-missing-bar")
+    assert_overview_limits(overview, (None, None) if case == "empty-pool" else (1, 0))

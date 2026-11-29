@@ -203,6 +203,27 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
     ]
 
 
+def _close_stock_rows(conn: Connection, day: dt.date) -> dict[str, object]:
+    # close 池只认覆盖观察日的上市历史，不回落主表当前 listing_status。
+    h, s = security_listing_status_history.c, securities.c
+    history = conn.execute(
+        select(h.code).where(
+            h.listing_status == "listed",
+            h.valid_from <= day,
+            h.valid_until.is_(None) | (h.valid_until > day),
+        )
+    ).all()
+    codes = [str(_row_value(row, "code")) for row in history]
+    if not codes:
+        return {}
+    rows = conn.execute(
+        select(s.code, s.exchange, s.board, s.list_date, s.risk_flag).where(
+            s.code.in_(codes), s.type == "stock", s.exchange.in_(("SH", "SZ"))
+        )
+    ).all()
+    return {str(_row_value(row, "code")): row for row in rows}
+
+
 def _latest_intraday(
     conn: Connection,
     codes: tuple[str, ...],
@@ -537,14 +558,7 @@ def _overview(
             turnover += amount
     denominator = up + down + flat
     observed_day = _observed_date(rows, close_mode) if close_mode else None
-    close_stocks = None
-    if observed_day is not None:
-        day_stocks = stocks if observed_day == clock.trade_date else _stock_rows(conn, observed_day)
-        close_stocks = {
-            str(_row_value(row, "code")): row
-            for row in day_stocks
-            if _row_value(row, "exchange") in ("SH", "SZ")
-        }
+    close_stocks = _close_stock_rows(conn, observed_day) if observed_day is not None else None
     limit_up, limit_down = _limit_counts(
         [by_code[code] for code in sorted(observed)],
         close_mode,

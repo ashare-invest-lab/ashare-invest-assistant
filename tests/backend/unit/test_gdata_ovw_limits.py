@@ -20,22 +20,13 @@ AS_OF = dt.datetime(2026, 7, 3, 10, tzinfo=dt.UTC)
 CODE = "TEST-A.SH"
 LICENCE = UUID(int=1)
 STOCK = {"board": "main", "exchange": "SH", "list_date": dt.date(2020, 1, 1)}
-BAR = {
-    "is_suspended": False,
-    "volume": Decimal(100),
-    "pre_close": Decimal(10),
-    "close": Decimal(11),
-}
+BAR = {"is_suspended": False, "volume": Decimal(100)}
+BAR |= {"pre_close": Decimal(10), "close": Decimal(11)}
 
 
 def counts(conn: object, stocks: dict[str, object]) -> tuple[int | None, int | None]:
     return _limit_counts(
-        [],
-        True,
-        conn=cast(Connection, conn),
-        stocks=stocks,
-        observed_day=DAY,
-        licence=LICENCE,
+        [], True, conn=cast(Connection, conn), stocks=stocks, observed_day=DAY, licence=LICENCE,
         as_of=AS_OF,
     )
 
@@ -53,10 +44,7 @@ def counts(conn: object, stocks: dict[str, object]) -> tuple[int | None, int | N
     ids=["10pct", "20pct", "half-up", "one-tick", "floor", "old-main-st"],
 )
 def test_limit_prices(previous: str, pct: str, up: str, down: str) -> None:
-    assert _limit_prices(Decimal(previous), Decimal(pct)) == (
-        Decimal(up),
-        Decimal(down),
-    )
+    assert _limit_prices(Decimal(previous), Decimal(pct)) == (Decimal(up), Decimal(down))
 
 
 class NoQueries:
@@ -86,9 +74,8 @@ def test_pool_preflight_returns_none_before_querying(
 
 class BarsOnly:
     def __init__(self, overrides: dict[str, object] | None) -> None:
-        self.rows = (
-            [] if overrides is None else [SimpleNamespace(code=CODE, _mapping=BAR | overrides)]
-        )
+        rows = [] if overrides is None else [SimpleNamespace(code=CODE, _mapping=BAR | overrides)]
+        self.rows = rows
         self.queried = False
 
     def execute(self, statement: object) -> list[SimpleNamespace]:
@@ -123,15 +110,8 @@ def test_final_after_matches_overview_and_daily_snapshot() -> None:
 
 
 def test_limit_counts_default_close_and_intraday_source_flags() -> None:
-    quote = {
-        "price": "10",
-        "pct_change": "0",
-        "amount": "1000",
-        "volume": 100,
-        "is_suspended": False,
-        "limit_up": True,
-        "limit_down": False,
-    }
+    quote = {"price": "10", "pct_change": "0", "amount": "1000", "volume": 100}
+    quote |= {"is_suspended": False, "limit_up": True, "limit_down": False}
     rows: list[object] = [SimpleNamespace(_mapping=quote)]
     assert _limit_counts(rows, close_mode=True) == (None, None)
     assert _limit_counts([], close_mode=False) == (None, None)

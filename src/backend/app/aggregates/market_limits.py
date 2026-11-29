@@ -133,16 +133,16 @@ def _trading_prices(
 
 def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketRuleSegment | None:
     versions = market_rule_versions.c
-    rules = conn.execute(
-        select(versions.rules)
+    version = conn.execute(
+        select(versions.rules, versions.source_note)
         .where(versions.effective_from <= day, versions.created_at <= as_of)
         .order_by(versions.effective_from.desc())
         .limit(1)
-    ).scalar_one_or_none()
-    if rules is None:
+    ).one_or_none()
+    if version is None or not (version.source_note or "").strip():
         return None
     try:
-        return MarketRuleSegment.model_validate(rules)
+        return MarketRuleSegment.model_validate(version.rules)
     except ValidationError:
         return None
 
