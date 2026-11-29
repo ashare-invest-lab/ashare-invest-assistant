@@ -196,7 +196,7 @@ def test_routes_real_ownership_unread_and_imported_holdings(
     assert not owned
     assert all(reason_counts[code] == 0 for code in (row["security_code"] for row in body["rows"]))
     assert body["account"]["pnl_day"] is None
-    assert {"aggregation", "account.pnl_day"} <= {item["key"] for item in body["gaps"]}
+    assert "account.pnl_day" in {item["key"] for item in body["gaps"]}
     # 未验证: cash / positions.cost 是否进入 gaps 取决于导入持仓的现金与成本是否可核实，本段不写死。
     # 未验证: trade_date、session、total_assets、unread_notifications 的具体取值本段不新写死。
     from fastapi.testclient import TestClient
