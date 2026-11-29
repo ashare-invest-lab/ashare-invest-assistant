@@ -135,18 +135,21 @@ describe('T-F82 stream consumption', () => {
   });
 
   it.each([
-    ['closed', '2026-11-01'],
-    ['non_trading_day', '2026-10-30'],
-  ] as const)('周日快照 %s 跨北京日后按周一心跳计龄，较新行情恢复', (session, tradeDate) => {
+    { snapshotDate: '2026-10-31', session: 'closed', tradeDate: '2026-10-30' },
+    { snapshotDate: '2026-10-31', session: 'non_trading_day', tradeDate: '2026-10-30' },
+    { snapshotDate: '2026-11-01', session: 'closed', tradeDate: '2026-11-01' },
+    { snapshotDate: '2026-11-01', session: 'non_trading_day', tradeDate: '2026-10-30' },
+  ] as const)('闭市快照 $snapshotDate（$session）跨日按周末或周一时段计龄', ({ snapshotDate, session, tradeDate }) => {
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
-    const before = { ...row, quote: null, data_status: 'fresh' as const };
-    const clock = { server_time: '2026-11-01T18:00:00+08:00', trade_date: tradeDate, session };
+    const close = snapshotDate === '2026-10-31' ? '2026-10-30T15:00:00+08:00' : null;
+    const before = { ...row, quote: close ? { ...row.quote!, t: close } : null, data_status: 'fresh' as const };
+    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session };
     const terminalKey = qk.terminal('all');
     const quoteKey = mk.quote(row.security_code);
     qc.setQueryData(terminalKey, { ...clock, rows: [before] });
     qc.setQueryData(qk.today, { ...clock, focus: { items: [before] } });
-    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t: null, data_status: 'fresh' });
+    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t: close, data_status: 'fresh' });
 
     const heartbeat = (at: string) => applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at } });
     const sendQuote = (t: string) => {
@@ -160,7 +163,14 @@ describe('T-F82 stream consumption', () => {
       expect(qc.getQueryData<QuoteItem>(quoteKey)).toMatchObject({ t, data_status });
     };
 
-    heartbeat('2026-11-01T18:00:30+08:00');
+    heartbeat(`${snapshotDate}T18:00:30+08:00`);
+    if (close) {
+      expectQuote(close, 'fresh');
+      for (const time of ['00:00:05', '12:00:00', '18:00:00']) {
+        heartbeat(`2026-11-01T${time}+08:00`);
+        expectQuote(close, 'fresh');
+      }
+    }
     heartbeat('2026-11-02T10:31:00+08:00');
     sendQuote('2026-11-02T10:30:10+08:00');
     expectQuote('2026-11-02T10:30:10+08:00', 'stale');

@@ -40,8 +40,15 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
   const { server_time: now, session, trade_date: tradeDate } = snapshot;
   const snapshotAt = quoteTime(now);
   if (observed && snapshotAt !== null && observed.getTime() > snapshotAt) {
-    // 跨北京日后，由新观察时点推算时段，旧快照的 session 和 trade_date 随日期失效。
-    if (localParts(observed).date !== localParts(new Date(snapshotAt)).date) return { now: observed };
+    const observedDate = localParts(observed).date;
+    if (observedDate !== localParts(new Date(snapshotAt)).date) {
+      // 周末延续闭市快照的收盘基准，其他跨日按新观察时点推算时段。
+      const weekday = new Date(`${observedDate}T00:00:00Z`).getUTCDay();
+      if ((weekday === 0 || weekday === 6) && (session === 'closed' || session === 'non_trading_day')) {
+        return { now: observed, session, tradeDate };
+      }
+      return { now: observed };
+    }
     return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate };
   }
   return { now, session, tradeDate };
