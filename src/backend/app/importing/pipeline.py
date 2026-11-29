@@ -58,7 +58,7 @@ from app.domain import portfolio as pf
 from app.domain.trades import batch_revert_void_reason
 from app.importing import findings as fnd
 from app.importing import storage
-from app.importing.cash_movements import revert_cash, write_cash
+from app.importing.cash_movements import write_cash
 from app.importing.masking import holder_hmac
 from app.importing.preview import (
     Preview,
@@ -267,35 +267,23 @@ def load_context(
                 "batch_id": str(hit.id),
                 "imported_at": hit.created_at.astimezone(BEIJING).isoformat(timespec="seconds"),
             }
-    if batch.kind == "cash_movements":
-        return PreviewContext(
-            account_id=str(account_id),
-            today=dt.datetime.now(BEIJING).date(),
-            uploaded_at=batch.created_at,
-            holder_hmac=lambda code: holder_hmac(settings, code),
-            existing_keys={
-                k: str(b) if b is not None else None
-                for k, b in conn.execute(
-                    select(cash_movements.c.dedup_key, cash_movements.c.import_batch_id).where(
-                        cash_movements.c.account_id == account_id,
-                        cash_movements.c.dedup_key.is_not(None),
-                    )
-                )
-            },
-            duplicate_file=dup,
-            resolutions=resolutions,
-            max_rows=settings.business.imports.max_rows_per_file,
-        )
-    days, rng = _calendar(conn)
-    existing: dict[str, str | None] = {
-        k: (None if b is None else str(b))
-        for k, b in conn.execute(
-            select(trades.c.dedup_key, trades.c.import_batch_id).where(
-                _live_trades(account_id), trades.c.dedup_key.is_not(None)
-            )
-        ).all()
-    }
-    manual: dict[str, str] = {}
+    ctx = PreviewContext(
+        account_id=str(account_id),
+        today=dt.datetime.now(BEIJING).date(),
+        uploaded_at=batch.created_at,
+        holder_hmac=lambda code: holder_hmac(settings, code),
+        duplicate_file=dup,
+        resolutions=resolutions,
+        max_rows=settings.business.imports.max_rows_per_file,
+    )
+    cash = batch.kind == "cash_movements"
+    cols = cash_movements.c if cash else trades.c
+    live = cols.account_id == account_id if cash else _live_trades(account_id)
+    keys = select(cols.dedup_key, cols.import_batch_id).where(live, cols.dedup_key.is_not(None))
+    ctx.existing_keys = {k: None if b is None else str(b) for k, b in conn.execute(keys)}
+    if cash:
+        return ctx
+    ctx.trading_days, ctx.calendar_range = _calendar(conn)
     for t in conn.execute(
         select(
             trades.c.id,
@@ -309,35 +297,21 @@ def load_context(
         fp = weak_fingerprint(
             str(account_id), t.trade_date, bare_code(t.security_code), t.side, t.quantity, t.price
         )
-        manual.setdefault(fp, str(t.id))
-    ledger = [
+        ctx.manual_fingerprints.setdefault(fp, str(t.id))
+    ctx.ledger = [
         (e.day, "" if e.time == "~" else e.time, bare_code(e.code), e.qty)
         for e in ledger_entries(conn, account_id)
         if e.qty != 0
     ]
-    snap_days = {
+    ctx.existing_snapshot_dates = {
         _bj_day(s.as_of)
         for s in conn.execute(live_snapshots(account_id)).all()
         if s.as_of is not None
     }
-    return PreviewContext(
-        account_id=str(account_id),
-        today=dt.datetime.now(BEIJING).date(),
-        uploaded_at=batch.created_at,
-        holder_hmac=lambda code: holder_hmac(settings, code),
-        securities=load_securities(conn),
-        trading_days=days,
-        calendar_range=rng,
-        market_rules=settings.business.market_rules,
-        existing_keys=existing,
-        manual_fingerprints=manual,
-        ledger=ledger,
-        registered_holders=_registered_holders(conn, account_id),
-        duplicate_file=dup,
-        existing_snapshot_dates=snap_days,
-        resolutions=resolutions,
-        max_rows=settings.business.imports.max_rows_per_file,
-    )
+    ctx.securities = load_securities(conn)
+    ctx.market_rules = settings.business.market_rules
+    ctx.registered_holders = _registered_holders(conn, account_id)
+    return ctx
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +618,14 @@ def confirm(
     errors = [rr for _, rr in rows if rr.has_error]
     if mode != "all":
         errors = [
-            rr for rr in errors if cash and any(f["params"].get("cash_kind") for f in rr.findings)
+            rr
+            for rr in errors
+            if cash
+            and any(
+                f["params"].get("outside_coverage") is not True
+                for f in rr.findings
+                if fnd.is_error(f)
+            )
         ]
     if errors:
         details: dict[str, Any] = {"error_rows": [rr.row_no for rr in errors[:500]]}
@@ -1010,23 +991,25 @@ def revert(conn: Connection, batch: Row[Any]) -> None:
     if batch.status != "committed":
         raise AppError(ErrorCode.INVALID_STATE_TRANSITION)
     now = dt.datetime.now(dt.UTC)
-    if batch.kind == "cash_movements":
-        revert_cash(conn, batch, now)
-        return
-    conn.execute(
-        update(trades)
-        .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))
-        .values(voided_at=now, void_reason=batch_revert_void_reason(batch.id))
-    )
-    conn.execute(
-        update(import_rows)
-        .where(import_rows.c.batch_id == batch.id)
-        .values(committed_event_id=None)
-    )
-    conn.execute(delete(account_events).where(account_events.c.import_batch_id == batch.id))
+    cash = batch.kind == "cash_movements"
+    if cash:
+        conn.execute(delete(cash_movements).where(cash_movements.c.import_batch_id == batch.id))
+    else:
+        conn.execute(
+            update(trades)
+            .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))
+            .values(voided_at=now, void_reason=batch_revert_void_reason(batch.id))
+        )
+        conn.execute(
+            update(import_rows)
+            .where(import_rows.c.batch_id == batch.id)
+            .values(committed_event_id=None)
+        )
+        conn.execute(delete(account_events).where(account_events.c.import_batch_id == batch.id))
     conn.execute(
         update(import_batches)
         .where(import_batches.c.id == batch.id)
         .values(status="reverted", reverted_at=now)
     )
-    rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
+    if not cash:
+        rebuild_holdings(conn, batch.account_id, batch_id=batch.id)

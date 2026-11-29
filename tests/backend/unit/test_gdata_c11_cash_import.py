@@ -195,23 +195,31 @@ def test_overlap_revert_and_account_isolation(case):
     assert conn.execute(moves_for(b)).one().dedup_key == key
 
 
-def test_partial_confirm_requires_complete_coverage(case):
+@pytest.mark.parametrize(
+    ("amount_and_tail", "code"),
+    [
+        pytest.param(b"bad,,,,CNY", "IMPORT_INVALID_NUMBER", id="amount"),
+        pytest.param(b'"100,,,,CNY', "IMPORT_ROW_COLUMN_MISMATCH", id="csv"),
+        pytest.param(b"\xff,,,,CNY", "IMPORT_ROW_DECODE_ERROR", id="decode"),
+    ],
+)
+def test_partial_confirm_requires_complete_coverage(case, amount_and_tail, code):
     call, _, a, conn = case
-    rows = [
-        "20260302,银行转证券,100,,,,CNY",
-        "20260303,银行转证券,bad,,,,CNY",
-        "20260304,证券转银行,100,,,,CNY",
-    ]
-    path = batch(call, a, rows, **bounds(2, 4))
+    header = ",".join(COLUMNS)
+    prefix = f"{header}\n20260302,银行转证券,100,,,,CNY\n20260303,银行转证券,"
+    raw = prefix.encode("utf-8-sig") + amount_and_tail + "\n20260304,证券转银行,100,,,,CNY".encode()
+    path = batch(call, a, raw=raw, **bounds(2, 4))
     for mode in ("all", "valid_rows_only"):
         err = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode=mode)
         assert err["error_rows"] == [3]
         (finding,) = err["findings"]
-        assert (finding["row_no"], finding["code"]) == (3, "IMPORT_INVALID_NUMBER")
+        assert (finding["row_no"], finding["code"]) == (3, code)
         detail = call("GET", path)
         assert (detail["status"], detail["coverage"]) == ("previewed", coverage(2, 4))
         assert coverage_intervals(conn, UUID(a)) == []
         assert conn.execute(moves_for(a)).all() == []
+    if code != "IMPORT_INVALID_NUMBER":
+        return
     call("PUT", path + "/options", 202, json=bounds(2, 2))
     preview = call("GET", path + "/rows")["items"]
     assert [r["findings"][0]["code"] for r in preview[1:]] == ["IMPORT_INVALID_DATE"] * 2
@@ -242,8 +250,9 @@ def test_coverage_endpoints(case):
     for given, missing in [("coverage_from", "coverage_to"), ("coverage_to", "coverage_from")]:
         single = {given: str(day(2))}
         field_error(upload(call, account, status=400, **single), missing)
-        for body in (single, single | {missing: None}, {given: None}):
+        for body in (single, single | {missing: None}):
             field_error(call("PUT", options, 400, json=body), missing)
+        field_error(call("PUT", options, 400, json={given: None}), given)
     field_error(upload(call, account, status=400, **bounds(3, 2)), "coverage_to")
     field_error(call("PUT", options, 400, json=bounds(3, 2)), "coverage_to")
     field_error(upload(call, account, kind="trades", status=400, **bounds(2, 3)), "coverage_from")
@@ -261,12 +270,13 @@ def test_row_checks_options_and_future(case):
         ("20260332,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
         ("20260304,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
         ("20260302,银证转入", "error", "IMPORT_ROW_COLUMN_MISMATCH"),
+        ("20260304,银证转入", "error", "IMPORT_ROW_COLUMN_MISMATCH"),
     ]
     path = batch(call, account, [DEPOSIT, *(row for row, _, _ in cases)], **bounds(1, 3))
     rows = call("GET", path + "/rows")["items"][1:]
     assert [(r["status"], r["findings"][0]["code"]) for r in rows] == [case[1:] for case in cases]
     errors = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode="valid_rows_only")
-    assert errors["error_rows"] == [5, 6, 7, 9]
+    assert errors["error_rows"] == [5, 6, 7, 9, 10]
     trades = batch(call, account, kind="trades")
     assert call("GET", trades)["coverage"] is None
     for target, parser in [(trades, CASH_CSV), (path, "tdx_trades_v1")]:

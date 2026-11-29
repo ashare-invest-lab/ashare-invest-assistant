@@ -621,11 +621,8 @@ def _coverage_values(
         raise _field_error("coverage_from" if start is None else "coverage_to", "required")
     if start is not None and end is not None and start > end:
         raise _field_error("coverage_to", "before_coverage_from")
-    return {
-        "coverage_from": start,
-        "coverage_to": end,
-        "coverage_source": "declared" if start else None,
-    }
+    source = "declared" if start else None
+    return {"coverage_from": start, "coverage_to": end, "coverage_source": source}
 
 
 @router.put("/imports/{batch_id}/options", status_code=202, response_model=StatusOut)
@@ -659,9 +656,8 @@ def set_options(
         if coverage_fields:
             if b.kind != "cash_movements":
                 raise _field_error(min(coverage_fields), "kind_mismatch")
-            missing = {"coverage_from", "coverage_to"} - coverage_fields
-            if missing:
-                raise _field_error(missing.pop(), "required")
+            if len(coverage_fields) == 1 and not (body.coverage_from or body.coverage_to):
+                raise _field_error(min(coverage_fields), "required")
             coverage = _coverage_values(b.kind, body.coverage_from, body.coverage_to)
         summary = dict(b.summary or {})
         if b.kind != "cash_movements" or "parser_id" in body.model_fields_set:

@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Row, delete, select, update
+from sqlalchemy import Connection, Row, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.tables.accounts import cash_movements, import_batches
@@ -117,12 +117,14 @@ def preview_cash(
         rows.append(r)
     if source is None and days:
         start, end, source = min(days), max(days), "inferred"
+    status = "previewed"
     if end is not None and end > ctx.today:
+        status = "failed"
         findings.append(
             preview._mk(ctx, "IMPORT_FUTURE_DATE", field="coverage_to", value=end.isoformat())
         )
     return preview.Preview(
-        "failed" if end is not None and end > ctx.today else "previewed",
+        status,
         kind,
         pid,
         spec.version,
@@ -157,8 +159,6 @@ def _normalize(
     kind = BIZ.get(biz)
 
     def add(code: str, **params: Any) -> None:  # noqa: ANN401
-        if kind and cny and not outside:
-            params["cash_kind"] = kind
         r.findings.append(preview._mk(ctx, code, row_no=r.row_no, **params))
 
     if mismatch:
@@ -168,6 +168,7 @@ def _normalize(
             "IMPORT_INVALID_DATE",
             field="occurred_on",
             value=day.isoformat() if day else "（已隐藏）",
+            outside_coverage=outside,
         )
     elif not cny:
         add("IMPORT_UNSUPPORTED_CURRENCY", currency="非人民币")
@@ -258,15 +259,6 @@ def write_cash(conn: Connection, batch: Row[Any], r: preview.RowResult) -> int:
         index_elements=["account_id", "import_batch_id", "dedup_key"]
     )
     return int(conn.scalar(stmt.returning(cash_movements.c.id)) is not None)
-
-
-def revert_cash(conn: Connection, batch: Row[Any], now: dt.datetime) -> None:
-    conn.execute(delete(cash_movements).where(cash_movements.c.import_batch_id == batch.id))
-    conn.execute(
-        update(import_batches)
-        .where(import_batches.c.id == batch.id)
-        .values(status="reverted", reverted_at=now)
-    )
 
 
 def coverage_intervals(conn: Connection, account_id: UUID) -> list[tuple[dt.date, dt.date]]:
