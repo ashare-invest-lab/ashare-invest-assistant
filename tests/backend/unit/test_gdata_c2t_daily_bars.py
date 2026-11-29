@@ -303,7 +303,7 @@ def test_parse_suspension_and_duplicate():
 
 
 def test_partial_suspension_preserves_supplied_fields():
-    row = {"t": DATE, "sf": True, "o": "", "c": None, "h": "5", "v": "1.23"}
+    row = {"t": DATE, "sf": 1, "o": "", "c": None, "h": "5", "v": "1.23"}
     (bar,) = bars.parse_history("600000.SH", DAY, DAY, [row]).bars
     assert bar == bars.DailyBar(
         "600000.SH", DAY, "none", None, 5, None, None, None, 123, None, True
@@ -340,8 +340,26 @@ def test_trading_row_rejects_unordered_ohlc(o, h, l, c):
 
 
 @pytest.mark.parametrize(
-    "flag", [{}, {"sf": "x"}, {"sf": 2}, {"sf": None}, {"sf": ""}, {"sf": "true"},
-             {"sf": 0.0}, {"sf": Decimal("1.0")}],
+    ("sf", "suspended"),
+    [
+        (0, False), (1, True), ("0", False), ("1", True),
+        (0.0, False), (1.0, True), (Decimal("0.0"), False), (Decimal("1.0"), True),
+    ],
+)
+def test_recognized_sf_produces_bar(sf, suspended):
+    result = bars.parse_history("600000.SH", DAY, DAY, [dict(ROW, sf=sf)])
+    (bar,) = result.bars
+    assert bar.is_suspended is suspended and not result.gaps
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        {}, {"sf": "x"}, {"sf": 2}, {"sf": None}, {"sf": ""}, {"sf": "true"},
+        {"sf": True}, {"sf": False}, {"sf": "0.0"}, {"sf": "1.0"}, {"sf": 0.5},
+        {"sf": float("nan")}, {"sf": float("inf")}, {"sf": float("-inf")},
+        {"sf": Decimal("NaN")}, {"sf": Decimal("sNaN")}, {"sf": Decimal("Infinity")},
+    ],
 )
 def test_unknown_sf_is_gap(flag):
     code = "600000.SH"
