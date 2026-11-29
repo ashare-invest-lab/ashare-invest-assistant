@@ -930,6 +930,8 @@ RS-02 受影响入口与验收（按入口）：
 
 **后端待实现、未验证。** 通达信版西部证券现有成交、持仓样本无银证转账或资金变动行，持仓只有时点余额，本导入使用单独导出的文件。
 
+页面接入与逐入口验收见 [G-DOC-C11UI 资金流水导入页面契约](contracts/cash-movements-ui.md)。
+
 - **解析器和列。** `tdx_cash_movements_v1` 用于通达信版西部证券资金流水或银证转账导出（格式、菜单名和实际编码【未验证】），`cash_movements_csv_v1` 为本节定义的标准 CSV（首行列名）。必需列为发生日期（`YYYYMMDD` 或 `YYYY-MM-DD`）、业务名称、发生金额，可选列为发生时间、资金余额、流水号、币种。编码沿用既有 GB18030/UTF-8-sig 识别。缺必需列报 `IMPORT_REQUIRED_COLUMN_MISSING`，仅支持人民币，其他币种行忽略并报 `IMPORT_UNSUPPORTED_CURRENCY`，无效金额或日期分别报 `IMPORT_INVALID_NUMBER` 或 `IMPORT_INVALID_DATE`。
 - **业务映射。** 「银行转证券」「银证转入」→ `deposit`，「证券转银行」「银证转出」→ `withdraw`。以上映射全部【未验证】，实际写法待用户导出核对，未见写法不猜。其余业务名称（红利、利息、费用、转托管等）标 `skipped`，报 `IMPORT_UNKNOWN_BIZ_TYPE`，不写 `cash_movements`（本导入不写 `dividend`、`fee`、`adjust`）。带证券代码或数量的「转托管转入/转出」属证券转托管，由交割单的 `account_events.kind=transfer_in/transfer_out` 承载，本导入跳过且不计现金。金额取绝对值，方向仅由业务名称决定。资金余额仅供展示，不参与现金流计算或反推流水。
 - **覆盖声明。** 覆盖区间只由 `POST /imports` 或 `PUT /imports/{id}/options` 的 `coverage_from`、`coverage_to` 声明或推断，确认不自动收缩或改写。两端均为北京时间自然日，含端点。同为合法日期且 `from ≤ to` 时为 `coverage_source="declared"`，允许同日；同为 `null` 时取文件内最早和最晚发生日期，`coverage_source="inferred"`；既无数据行又无声明区间时，确认返回 `422 IMPORT_NOTHING_TO_COMMIT`。只传一端或清空已有区间的一端（一个 `null`、一个有值）返回 `400 VALIDATION_ERROR`，不推断另一端。只给 from 时 `field: "coverage_to"`；只给 to 时 `field: "coverage_from"`；清空一端时 `field` 指向清空端。`from > to` 仍返回 `400 VALIDATION_ERROR`。声明区间外的行标 `error` 并报 `IMPORT_INVALID_DATE`，区间终点晚于北京时间导入当天报 `IMPORT_FUTURE_DATE`。列表与详情返回 `coverage: {from, to, source}`，其他 kind 为 `null`。
