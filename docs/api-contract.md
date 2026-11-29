@@ -22,7 +22,7 @@
 - T-A215（2026-11-21）：§7.5 将 `/restrictions` 的目标可见性、`until`、响应投影、删除重查与 PIT 口径定稿，幂等沿用 §1.3，不新增错误码或公共枚举。
 - T-A215 第2轮（2026-11-21）：统一 §7.5 与 T-A209 的 PIT 口径；明确已删除限制重复 DELETE 的 `200`、原 `removed_at` 与无事件幂等语义；补充按 `target_type` 的删除重查关联、行锁、保留与释放规则；主线尚未实现 restrictions 路由的现状改为未验证。
 - T-A238（2026-11-22）：补齐 RT-03/RT-04、MK-01/MK-03/MK-04、RS-02/RS-03/RS-04、RV-03/RV-04/RV-06 的时点、来源、冷却、风控与复盘口径，并为每个受影响入口列验收。RS-02 新增公共原因码 `SAME_TEMPLATE_COOLDOWN`（公共枚举变更），以专用码表达同模板冷却窗口。RT-04 仅引用 PR #405 的待合入语义。以上为契约要求，逐入口实现和测试仍按验收清单核实，未宣称主线已实现。
-- T-A245/G-DOC-1128c（2026-11-28）：为 `/terminal`、`/today` 增加生效行情阈值，明确账户与顶层状态上卷及日盈亏口径。§7.2 列出两聚合、SSE、`/quotes`、`/portfolio` 和复盘/评估入口的逐项验收，并补记 #442 的成交可见性规则。第2次修订（#510 退回 B1）：复盘不可见成交剔除移到 §7.8.4，补 pnl_day 公式与 `excluded_trade_ids`。第3次修订：本公式基准收盘与当日价时点以 15:00 / 北京日期为准，不设额外时点门槛；补当日价判定与有出处的缺口 reason。第3次修订补：净转入拆出现金与证券转托管分项，不以 transfer_in/out 的 amount 当银证现金流。
+- T-A245/G-DOC-1128c（2026-11-28）：为 `/terminal`、`/today` 增加生效行情阈值，明确账户与顶层状态上卷及日盈亏口径。§7.2 列出两聚合、SSE、`/quotes`、`/portfolio` 和复盘/评估入口的逐项验收，并补记 #442 的成交可见性规则。第2次修订（#510 退回 B1）：复盘不可见成交剔除移到 §7.8.4，补 pnl_day 公式与 `excluded_trade_ids`。第3次修订：本公式基准收盘与当日价时点以 15:00 / 北京日期为准，不设额外时点门槛；补当日价判定与有出处的缺口 reason。第3次修订补：净转入拆出现金与证券转托管分项，不以 transfer_in/out 的 amount 当银证现金流。第4次修订：cash_flow 取 cash_movements 当日 deposit−withdraw；无覆盖则 null（user_input_missing），有覆盖无流水记 0。
 
 ### v0.2.10（2026-11-19，A2b：明确停牌的 K 线缺口与日报说明）
 
@@ -958,9 +958,9 @@ RS-02 受影响入口与验收（按入口）：
   `account.pnl_day` 缺口的 `reason` 仅规定以下情形。证书不可用导致无法取当日价或基准日收盘，填 `data_licence_unavailable`（§1.1、T-A193、T-A173）。未录入基准日快照或现金，填 `user_input_missing`（§7.3 `/today` 的 `data_gaps`「未录入现金、未导入交割单」）。证书可用但缺当日价或基准日收盘，沿用 L-046 当前的 `no_source`（§1.1，目标 `not_yet_published` 未落地）。
 - **盘中成交**已反映在 `total_assets_now` 的现金和持仓中，基准只含基准日末状态。买卖本身不单独加减；卖出价与现价或昨收的差，以及已扣入现金的当日手续费、印花税，均计入账户盈亏。现金与持仓必须取同一最新成交时点，现金缺失时为 `null`（来源 `importing.pipeline.last_cash_balance`、`holdings`，时点一致性待后端夹具验证）。
 - **`net_external_flow`** 为本人选中账户当日的净转入【未验证】。`dividend`、`interest`、`fee`、`ipo_allot`、`other` 仍计入账户损益，不纳入净转入。当日有 `bonus_share` 或 `rights` 时，持仓数量与不复权昨收不可比，`pnl_day` 整体为 `null` 并记 `account.pnl_day`。除权除息日因不复权昨收可能偏差【已知局限，未验证】。
-  - **`security_transfer_value`**【未验证】。当日（`occurred_on = trade_date`）`account_events` 中带 `security_code` 且 `quantity` 非空的 `transfer_in`、`transfer_out` 分别视为证券转托管转入、转出。忽略 `amount`，即使为 0。主线 `importing.preview.EVENT_WORDS` 将转托管转入、转出分别映射到这两个 kind，`domain.portfolio.QTY_IN_EVENTS`、`QTY_OUT_EVENTS` 据此增减股数。逐笔以数量 × 该证券按 `total_assets_base` 同一口径取得的基准日不复权收盘计价并求和，转入为正、转出为负。沿用上文本人证书隔离，要求 `fetched_at` ≥ 该行交易日北京时间 15:00 且 ≤ 查询时点。缺数量或缺合格基准收盘时，`pnl_day` 整体为 `null` 并记 `account.pnl_day`。缺收盘沿用 `no_source`，证书不可用导致无法取收盘时用 `data_licence_unavailable`。
-  - **`cash_flow`** 不取 `transfer_in`、`transfer_out` 的 `amount`。plan §3.3 将银证转账列为 `account_events` 的业务示例，具体识别与符号映射待范本（plan §3.5A-1、问题 19）【未验证】。`cash_movements` 表已有 `deposit`、`withdraw`，导入未接线，本轮不启用。日后可核实的银证流水并入本分项。未录入的银证转账仍可能计入盈亏，`IMPORT_CASH_CHAIN_BREAK` 仅提示（plan §3.5A-1，已知局限）。
-  - 已知发生资金流或转托管但缺可核实输入时，`pnl_day` 整体为 `null` 并记 `account.pnl_day`。
+  - **`security_transfer_value`**【未验证】。当日（`occurred_on = trade_date`）`account_events` 中带 `security_code` 且 `quantity` 非空的 `transfer_in`、`transfer_out` 分别视为证券转托管转入、转出。忽略 `amount`，即使为 0。主线 `importing.preview.EVENT_WORDS` 将转托管转入、转出分别映射到这两个 kind，`domain.portfolio.QTY_IN_EVENTS`、`QTY_OUT_EVENTS` 据此增减股数。逐笔以数量 × 该证券按 `total_assets_base` 同一口径取得的基准日不复权收盘计价并求和，转入为正、转出为负。沿用上文本人证书隔离，要求 `fetched_at` ≥ 该行交易日北京时间 15:00 且 ≤ 查询时点。缺数量或缺合格基准收盘时，`pnl_day` 整体为 `null` 并记 `account.pnl_day`。缺收盘沿用 `no_source`，证书不可用导致无法取收盘时用 `data_licence_unavailable`。计价所用数量取绝对值且正负只由 `kind` 决定（转入为正、转出为负），当日转托管记录缺 `security_code` 或数量时则将 `pnl_day` 整体置为 `null`，并记 `account.pnl_day` 的 `reason=user_input_missing`（§C5r）。
+  - **`cash_flow`** 含银证现金，取本人选中账户的 `cash_movements`（plan §3.3 / §C5r，字段为 `account_id`、`kind`、`amount`、`occurred_at`、`note`）。仅取 `occurred_at` 的北京日期等于 `trade_date` 且 `kind` 为 `deposit` 或 `withdraw` 的记录，`cash_flow = Σ deposit.amount − Σ withdraw.amount`。`dividend`、`fee`、`adjust` 不纳入本分项，也不取 `account_events.transfer_in/out` 的 `amount`。
+  - **当日现金流水覆盖**指该账户该日的银证分项已有可核实的取数范围，允许空集。有覆盖且当日无 `deposit` 或 `withdraw` 行时，`cash_flow=0`。未录入或来源不可核实时视为无覆盖，`pnl_day` 整体为 `null`，`account.pnl_day` 的 `reason=user_input_missing`（沿用「未录入现金」，与 §C5r 一致）。当日无行本身不能判定为无覆盖。当前 `cash_movements` 无单独覆盖列，后端须区分已覆盖的空集与未覆盖，覆盖标记的内部落库方式由后端实现，不新增对外 API 字段。
 - **返回口径**。零盈亏返回 `"0.00"`。非交易日取最近交易日为 `trade_date`，并计算该日相对其上一交易日的盈亏（`aggregates.calendar`、本条公式）。`scope` 只筛展示行，账户级结果一致（C5）。
 
 **逐入口验收**
@@ -976,13 +976,15 @@ RS-02 受影响入口与验收（按入口）：
 5. **`GET /portfolio`（后端待实现、未验证）**。按 #31/R6 断言取价顺序仍为合格日线收盘价、持仓快照参考价、成本估算，并回归既有状态降级顺序。
 6. 复盘/评估口径不在本节维护，见 §7.8.4「不可见成交剔除与 `excluded_trade_ids`」。
 
-**`pnl_day` 共用验收夹具（后端待实现、未验证，均为虚构）**。`GET /terminal`、`GET /today` 分别断言。默认基准日末现金 1000 元、持仓 100 股、收盘 10 元，基准总资产 2000 元。各例独立，缺口断言均针对顶层 `gaps` 中的 `account.pnl_day`。
+**`pnl_day` 共用验收夹具（后端待实现、未验证，均为虚构）**。`GET /terminal`、`GET /today` 分别断言。默认基准日末现金 1000 元、持仓 100 股、收盘 10 元，基准总资产 2000 元。各例独立，缺口断言均针对顶层 `gaps` 中的 `account.pnl_day`。现金流水默认有覆盖且当日无 `deposit` 或 `withdraw` 行。
 
 - 基准收盘 `fetched_at` 恰为基准日 `15:00:00 +08:00`，查询时可见且其余输入齐 → 可算，无额外时点门槛。仅有 `14:59:59 +08:00` 的基准日行，或唯一基准日收盘行的 `fetched_at` 晚于查询时点 → `null`，缺口为 `no_source`。
 - 当日价缺失，仅有价格时点北京日期早于 `trade_date` 的昨收 → `null`，缺口为 `no_source`，账户 `partial`，两入口只读缓存、不入队。已有当日价、其余输入齐全，且价格按 `stale_threshold_s` 或等价时效判定已过期 → `pnl_day` 可算，账户 `stale`。
-- 仅价格变动，价格 11 元且时点北京日期等于 `trade_date`（分别覆盖新鲜实时价和当日收盘），其余输入齐 → `"100.00"`。盘中以 10 元买 40 股，现金 600 元，当日价 11 元 → `"140.00"`。盘中以 12 元卖 40 股，含手续费和印花税共 6 元，现金 1474 元，当日价 11 元 → `"134.00"`。
+- 有覆盖且当日无 `deposit` 或 `withdraw` 行，仅价格变动，底仓同默认，价格 11 元且时点北京日期等于 `trade_date`（分别覆盖新鲜实时价和当日收盘），其余输入齐 → `cash_flow=0`，`pnl_day="100.00"`。盘中以 10 元买 40 股，现金 600 元，当日价 11 元 → `"140.00"`。盘中以 12 元卖 40 股，含手续费和印花税共 6 元，现金 1474 元，当日价 11 元 → `"134.00"`。
 - 当日价 11 元、现金仍为 1000 元。`amount=0` 的 `transfer_in` 转入 40 股，现持 140 股 → `security_transfer_value = 40 × 10 = 400`，`pnl_day="140.00"`。`amount=0` 的 `transfer_out` 转出 40 股，现持 60 股 → `security_transfer_value = −400`，`pnl_day="60.00"`。
-- 转托管转入或转出时，证书可用但该证券缺基准日收盘（仅有 `fetched_at` 早于该日北京时间 15:00 的行，或无该日行）→ 整体 `null`，缺口为 `no_source`。已知发生银证转账但缺可核实流水 → 整体 `null` 并记 `account.pnl_day`。
+- 转托管转入或转出时，证书可用但该证券缺基准日收盘（仅有 `fetched_at` 早于该日北京时间 15:00 的行，或无该日行）→ 整体 `null`，缺口为 `no_source`。
+- 无当日现金流水覆盖，即使其余价格及基准齐全 → `pnl_day=null`，缺口为 `user_input_missing`。
+- 有当日现金流水覆盖，底仓同默认、当日价 11 元。分别取当日 `deposit` 200 元（现金 1200 元）或 `withdraw` 200 元（现金 800 元），两例均为 `pnl_day="100.00"`。
 - 证书不可用导致无法取当日价或基准日收盘 → `null`，缺口为 `data_licence_unavailable`。缺基准日快照或现金 → `null`，缺口为 `user_input_missing`。两只持仓中一只缺基准日收盘，即使更早有收盘价 → 整体 `null`，缺口为 `no_source`。当日有 `bonus_share` → `null` + `account.pnl_day` 缺口。
 - 现金、持仓和价格均不变 → `"0.00"`。周六查询，若周五和周四均开市、周四为基准、周五价 11 元 → `trade_date` 为周五且 `pnl_day="100.00"`。
 
