@@ -19,6 +19,7 @@ import { renderAt } from '../../test/renderAt';
 vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div data-testid="kline" /> }));
 vi.mock('../../components/charts/IntradayChart', () => ({ IntradayChart: () => <div data-testid="intraday" /> }));
 vi.mock('../../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div data-testid="fund-flow-chart" /> }));
+vi.mock('../../lib/env', () => ({ IS_MOCK: false }));
 
 beforeAll(() => preloadRoutes(routes), 60_000);
 beforeEach(() => mockLoginAs('demo_user'));
@@ -34,6 +35,7 @@ describe('① /plans 空态', () => {
     expect(await screen.findByTestId('plans-page')).toBeInTheDocument();
     expect(await screen.findByText('没有符合条件的计划')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('plans-page')).not.toHaveTextContent('示例数据');
   });
 
   it('骨架：筛选条件仍在（全部状态开关 / 状态 / 来源 / 代码 / 新建按钮）', async () => {

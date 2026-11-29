@@ -10,9 +10,16 @@ import { errorBody } from '../../mocks/handlerUtils';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
 import { todayAlerts } from '../../mocks/todayFixtures';
+import { AlertDetailPage } from './AlertDetailPage';
 import { AlertsPage } from './AlertsPage';
 
-beforeEach(() => mockLoginAs('demo_user'));
+const { env } = vi.hoisted(() => ({ env: { IS_MOCK: false } }));
+vi.mock('../../lib/env', () => ({ get IS_MOCK() { return env.IS_MOCK; } }));
+
+beforeEach(() => {
+  env.IS_MOCK = false;
+  mockLoginAs('demo_user');
+});
 
 function renderAlerts(search = '') {
   const router = createMemoryRouter([
@@ -34,6 +41,7 @@ describe('T-F51 提醒中心筛选与列表状态', () => {
     const router = renderAlerts();
     const dismissed = `alert-link-${uid(7105)}`;
     await screen.findByTestId(`alert-link-${uid(7199)}`);
+    expect(screen.getByTestId('alerts-page')).not.toHaveTextContent('示例数据');
     expect(screen.queryByTestId(dismissed)).not.toBeInTheDocument();
     await user.click(screen.getByRole('checkbox', { name: '全部状态' }));
     expect(await screen.findByTestId(dismissed)).toBeInTheDocument();
@@ -118,5 +126,27 @@ describe('T-F51 提醒中心筛选与列表状态', () => {
     fireEvent.click(screen.getByRole('link', { name: '账户数据待核对' }));
     expect(await screen.findByRole('heading', { name: '提醒详情' })).toBeInTheDocument();
     expect(router.state.location.pathname).toBe(`/alerts/${account.id}`);
+  });
+});
+
+describe('提醒详情的示例数据标记', () => {
+  async function renderDetail() {
+    const router = createMemoryRouter([
+      { path: '/alerts/:id', element: <AlertDetailPage /> },
+    ], { initialEntries: [`/alerts/${uid(7199)}`] });
+    render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={router} /></AppProviders>);
+    await screen.findByTestId('alert-evidence');
+    return screen.getByTestId('alert-detail');
+  }
+
+  it('非 mock 模式隐藏示例标记并保留处理状态说明', async () => {
+    const detail = await renderDetail();
+    expect(detail).not.toHaveTextContent('示例数据');
+    expect(detail).toHaveTextContent('标为“已处理”只记录你的处理状态，不会下单或修改计划。');
+  });
+
+  it('mock 模式显示与列表页一致的示例标记', async () => {
+    env.IS_MOCK = true;
+    expect(await renderDetail()).toHaveTextContent('示例数据。');
   });
 });

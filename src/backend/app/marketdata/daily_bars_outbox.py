@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TypeGuard
 
-from sqlalchemy import Connection, insert, select, text
+from sqlalchemy import Connection, Insert, event, insert, select, text
+from sqlalchemy.engine import ExecutionContext
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as ingest
+from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars import _approved_owners, _empty_stats, _record_run
 
 GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
@@ -19,6 +23,37 @@ GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
 
 def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
+
+
+@contextmanager
+def _guard_delivery_writes(conn: Connection, universe: str | None) -> Iterator[None]:
+    from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
+
+    expected = DELIVERY_DAY.get() if universe is not None else None
+    if expected is None:
+        yield
+        return
+
+    def check_delivery_day(
+        _conn: Connection, _cursor: object, _sql: str, _parameters: object,
+        context: ExecutionContext, _executemany: bool,
+    ) -> None:
+        if not context.isinsert or context.compiled is None:
+            return
+        stmt = context.compiled.statement
+        if (
+            isinstance(stmt, Insert)
+            and stmt.table in (pipeline_runs, outbox)
+            and utcnow().astimezone(BEIJING).date() != expected
+        ):
+            raise DeliveryExpiredError
+
+    # Both enqueue and _record_run use Core INSERTs on this connection.
+    event.listen(conn, "before_cursor_execute", check_delivery_day)
+    try:
+        yield
+    finally:
+        event.remove(conn, "before_cursor_execute", check_delivery_day)
 
 
 def batch_budget(batch_kind: str) -> ingest.DailyBarsBudget:
@@ -57,21 +92,60 @@ def enqueue(
     batch_seq: int = 0,
     grant_reader: GrantReader | None = None,
     now: dt.datetime | None = None,
+    codes: Sequence[str] | None = None,
+    universe: str | None = None,
+) -> int:
+    with _guard_delivery_writes(conn, universe):
+        return _enqueue(
+            conn, trade_date=trade_date, user_id=user_id,
+            window_trading_days=window_trading_days, batch_kind=batch_kind,
+            batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
+            universe=universe,
+        )
+
+
+def _enqueue(
+    conn: Connection,
+    *,
+    trade_date: dt.date,
+    user_id: uuid.UUID | None = None,
+    window_trading_days: int | None = None,
+    batch_kind: str = "daily",
+    batch_seq: int = 0,
+    grant_reader: GrantReader | None = None,
+    now: dt.datetime | None = None,
+    codes: Sequence[str] | None = None,
+    universe: str | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    ingest.validate_backfill_universe(universe, batch_kind, codes)
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0
     ):
         raise ValueError("window_trading_days must be positive")
     if type(batch_seq) is not int or batch_seq < 0:
         raise ValueError("batch_seq must be nonnegative")
+    suffix = ""
+    if codes is not None:
+        if (
+            not isinstance(codes, Sequence)
+            or isinstance(codes, str)
+            or not codes
+            or any(not isinstance(c, str) or not c for c in codes)
+        ):
+            raise ValueError("codes must contain nonempty strings")
+        codes = sorted(set(codes))
+        suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
     stamp = now if now is not None else utcnow()
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
+
+    if universe is not None:
+        suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if batch_budget(batch_kind).kind == "unset":
         _record_run(
             conn,
@@ -102,13 +176,18 @@ def enqueue(
                 stats=_empty_stats(owner, window_trading_days, issues=["data_licence_unavailable"]),
             )
             continue
-        key = f"{owner}:{trade_date}:{window_trading_days}:{batch_kind}:{batch_seq}"
+        key = f"{owner}:{trade_date}:{window_trading_days}:{batch_kind}:{batch_seq}{suffix}"
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('daily_bars_outbox'), hashtext(:key))"),
             {"key": key},
         )
         if conn.execute(select(outbox.c.id).where(outbox.c.idempotency_key == key)).first():
             continue
+        stats = _empty_stats(owner, window_trading_days)
+        if codes is not None:
+            stats["codes_filter"] = codes
+        if universe is not None:
+            stats["universe"] = universe
         run_id = conn.execute(
             insert(pipeline_runs)
             .values(
@@ -118,7 +197,7 @@ def enqueue(
                 status="running",
                 started_at=stamp,
                 finished_at=None,
-                stats=_empty_stats(owner, window_trading_days),
+                stats=stats,
             )
             .returning(pipeline_runs.c.id)
         ).scalar_one()

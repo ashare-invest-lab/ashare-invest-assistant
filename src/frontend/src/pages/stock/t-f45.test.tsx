@@ -5,6 +5,7 @@ import type { QuoteItem } from '../../api/types';
 import { mk } from '../../api/marketQueries';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
+import { applyStreamEvent } from '../../app/streamEvents';
 import { STALE_QUOTE_EXAMPLE } from '../../mocks/fixtures';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
@@ -130,12 +131,37 @@ it('test_ta173_quotes_stale_keeps_price_change_and_close_date', async () => {
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
 
-it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00', '2026-10-29T23:30:00Z'])(
+it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00'])(
   '收盘标签按北京时间取日期，独立于进程 TZ：%s', async (t) => {
     renderQuote({ t });
     expect(await screen.findByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
   },
 );
+
+it('服务端过期行情的北京时间 07:30 保留行情时点，无收盘标签', async () => {
+  renderQuote({ t: '2026-10-29T23:30:00Z' });
+  const head = await screen.findByTestId('stock-head');
+  expect(await within(head).findByText('2026-10-30 07:30')).toBeInTheDocument();
+  expect(within(head).getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'stale');
+  expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
+});
+
+it('心跳使 useQuote 盘中行情过期后保留过期标记和原时点，无收盘标签', async () => {
+  const client = makeQueryClient(true);
+  const key = mk.quote(STALE_QUOTE_EXAMPLE.item.security_code);
+  const t = '2026-11-02T10:30:10+08:00';
+  renderQuote({ data_status: 'fresh', t, data_as_of: '2026-11-02T10:30:11+08:00' }, client);
+  const head = await screen.findByTestId('stock-head');
+  expect(await within(head).findByText('2026-11-02 10:30:10')).toBeInTheDocument();
+  expect(client.getQueryData(key)).toMatchObject({ t, data_status: 'fresh' });
+
+  act(() => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at: '2026-11-02T10:31:00+08:00' } }));
+  expect(client.getQueryData(key)).toMatchObject({ t, data_status: 'stale', quoteStaleByAge: true });
+  expect(await within(head).findByTestId('quote-gap-note')).toHaveTextContent('数据已过期');
+  expect(within(head).getByTestId('data-status-tag')).toHaveTextContent(/^已过期$/);
+  expect(within(head).getByText('2026-11-02 10:30:10')).toBeInTheDocument();
+  expect(head).not.toHaveTextContent('收盘价');
+});
 
 it.each([
   { data_status: 'unavailable', price: null, change_pct: null, t: null, data_as_of: null },
