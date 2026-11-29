@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
 import { useTerminal } from '../../api/queries';
+import { rk } from '../../api/restrictionQueries';
 import type { Restriction, TodayResponse } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
@@ -71,6 +72,81 @@ describe('T-F70 /restrictions R6', () => {
     expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 0 项$/);
     expect(await screen.findByText('暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。')).toBeInTheDocument();
     expect(screen.queryByTestId('restriction-list-gaps')).not.toBeInTheDocument();
+  });
+
+  it.each([200, 500])('确认空列表后新增成功，重查返回 %i 前隐藏项数和确认空态', async (status) => {
+    const created: Restriction = { ...restriction, target_id: 'fixture-restriction-target', name: null };
+    const emptyText = '暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。';
+    let submitted = false;
+    let refetchStarted = false;
+    let finishRefetch = () => {};
+    const pending = new Promise<void>((resolve) => { finishRefetch = resolve; });
+    server.use(
+      http.post(`${API}/restrictions`, () => {
+        submitted = true;
+        return HttpResponse.json({ ...created, gaps: [] }, { status: 201 });
+      }),
+      http.get(`${API}/restrictions`, async () => {
+        if (!submitted) return HttpResponse.json({ items: [], next_cursor: null });
+        refetchStarted = true;
+        await pending;
+        return status === 200
+          ? HttpResponse.json({ items: [created], next_cursor: null })
+          : HttpResponse.json(errorBody('INTERNAL_ERROR', '列表重查失败'), { status });
+      }),
+    );
+    renderPage();
+    expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 0 项$/);
+    expect(screen.getByText(emptyText)).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    const targetInput = screen.getByLabelText('目标 ID');
+    await user.type(targetInput, created.target_id);
+    try {
+      await user.click(screen.getByTestId('restriction-create'));
+      await waitFor(() => expect(refetchStarted).toBe(true));
+      await waitFor(() => expect(targetInput).toHaveValue(''));
+      expect(screen.queryByTestId('restriction-list-count')).not.toBeInTheDocument();
+      expect(screen.queryByText(emptyText)).not.toBeInTheDocument();
+    } finally {
+      finishRefetch();
+    }
+
+    if (status === 200) {
+      expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 1 项$/);
+      expect(within(screen.getByTestId('restrictions-table')).getByText(created.target_id)).toBeInTheDocument();
+    } else {
+      expect(await screen.findByRole('alert')).toHaveAttribute('data-code', 'INTERNAL_ERROR');
+      expect(screen.queryByTestId('restriction-list-count')).not.toBeInTheDocument();
+    }
+    expect(screen.queryByText(emptyText)).not.toBeInTheDocument();
+  });
+
+  it('后台重查期间保留已加载的限制项和项数', async () => {
+    const item: Restriction = { ...restriction, target_id: 'fixture-restriction-existing', name: null };
+    const page = { items: [item], next_cursor: null };
+    server.use(http.get(`${API}/restrictions`, () => HttpResponse.json(page)));
+    const client = makeQueryClient(true);
+    render(<AppProviders client={client}><MemoryRouter><RestrictionsPage /></MemoryRouter></AppProviders>);
+    expect(await screen.findByTestId('restriction-list-count')).toHaveTextContent(/^共 1 项$/);
+
+    let refetchStarted = false;
+    let finishRefetch = () => {};
+    const pending = new Promise<void>((resolve) => { finishRefetch = resolve; });
+    server.use(http.get(`${API}/restrictions`, async () => {
+      refetchStarted = true;
+      await pending;
+      return HttpResponse.json(page);
+    }));
+    const refetch = client.invalidateQueries({ queryKey: rk.all });
+    try {
+      await waitFor(() => expect(refetchStarted).toBe(true));
+      expect(screen.getByTestId('restriction-list-count')).toHaveTextContent(/^共 1 项$/);
+      expect(within(screen.getByTestId('restrictions-table')).getByText(item.target_id)).toBeInTheDocument();
+    } finally {
+      finishRefetch();
+      await refetch;
+    }
   });
 
   it('未加载完成时不显示项数，成功后按已加载的列表行计数', async () => {
