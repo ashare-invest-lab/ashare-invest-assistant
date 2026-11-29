@@ -102,6 +102,7 @@ tests:
   - {"file": "tests/backend/unit/test_expected_json.py", "group": "parallel", "keywords": ["read-only synthetic fixtures/expected JSON"], "unverified": false}
   - {"file": "tests/backend/unit/test_fixtures_fmt_a.py", "group": "parallel", "keywords": ["subprocess generate --check read-only", "generate --out tmp_path"], "unverified": false}
   - {"file": "tests/backend/unit/test_g7_board_in_universe_prod_t_t66.py", "group": "serial_pg", "keywords": ["o61_engine", "PGHOST", "create_engine real PG", "template database"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gdata_c11_cash_import.py", "group": "serial_pg", "keywords": ["authdb temporary PG", "app_client with local Redis"], "unverified": false}
   - {"file": "tests/backend/unit/test_g7_h12_s12_s20_exec_t_t63.py", "group": "parallel", "keywords": ["pure strategy calculations", "mock engine", "read-only cards"], "unverified": false}
   - {"file": "tests/backend/unit/test_h18_null_propagation_h01_t_t48.py", "group": "parallel", "keywords": ["pure DSL evaluation", "read-only card/config", "monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_horizon_cases.py", "group": "parallel", "keywords": ["read-only YAML cases", "local rule evaluation"], "unverified": false}
