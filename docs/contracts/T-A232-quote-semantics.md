@@ -15,6 +15,7 @@ RT-04：见 PR #405 docs/contracts/T-A233-*（合入后生效）。
 - `marketdata.quotes_read._reference_time` 统一计算北京时间交易时段和查询时点。15:00 只确定市场收盘时点，`marketdata.quotes_read._daily_closes` 仍须等到 17:10 终值门槛并满足 `fetched_at <= query_as_of` 才能作为正式收盘输入。盘中行不会因当前时钟已过 15:00 而升级为收盘行。
 - `stale_threshold_s` 的唯一配置来源是 `config/realtime.yaml`，沿用 §7.9 的 `plan 0A.7` 初值 30 秒【未验证】。它只决定行情按 `t` 的 freshness，不得缩短 SSE 断线后的降级轮询间隔。§7.3、§8 的轮询下限保持每次至少 15 秒并带 `If-None-Match`，与 T-A232 同一版本口径覆盖 `/terminal`、`/today` 的聚合读链。
 - 四个读发布入口共同捕获 `query_as_of`，并按 `t`、`fetched_at` 的可见性做 PIT 过滤。`GET /quotes` 调 `_reference_time`/`_daily_closes`，`GET /terminal` 和 `GET /market/overview` 复用同一时段与 17:10 收口，`GET /stream` 的 `quote` 帧复用项级 `t` 和 `data_as_of`。午休、闭市、15:00、17:10、未来 `fetched_at` 均不得前视。
+- 实时快照合查（`quotes_read._realtime_snapshots`，多证券一次读取）每代码取最新行：同一 `(code, ts)` 先取最高 `revision`，再按 `(ts, revision, fetched_at)` 降序取一整行，价量时点同行，不按整次请求只选一个批次；后到的旧 `ts` 不覆盖新 `ts`，不以 `fetched_at` 优先。PIT 双截止（`ts`/`fetched_at`）及未来 `fetched_at` 不可见维持既有。出处：`reports/G-FIX-1128d-后端.md` §r2。
 
 RT-03 验收（按入口）：
 
