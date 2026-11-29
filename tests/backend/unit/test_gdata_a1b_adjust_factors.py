@@ -1,6 +1,7 @@
 # ruff: noqa: S101 -- test assertions
 """Offline G-DATA-A1b vectors and synthetic adjustment evidence."""
 
+import inspect
 import json
 from datetime import UTC, date, datetime
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from app.db.tables.horizon import horizon_input_versions
 from app.features.horizon_adjust_factors import horizon_hash_v1, register_version, validate_payload
 
+PRIOR = "2026-02-27"  # Reference close before the covered window.
 FIRST, SECOND, END = "2026-03-02", "2026-03-09", "2026-03-10"
 SHA = "a" * 64
 NOW = datetime(2026, 3, 10, 8, tzinfo=UTC)
@@ -21,7 +23,7 @@ LICENCE = UUID(int=222)
 
 def payload() -> dict[str, Any]:
     return {"transform_version": "v1", "algo_audit": {"synthetic": True},
-            "coverage_start": FIRST, "coverage_end": END, "trade_dates": [FIRST, SECOND],
+            "coverage_start": FIRST, "coverage_end": END, "trade_dates": [PRIOR, FIRST, SECOND],
             "issues": [], "integrity_audit": {"synthetic": True}, "persisted_receipt": "fixture",
             "snapshot_sha256": SHA, "factors": [{"date": FIRST, "value": "1.0000"},
                                                {"date": SECOND, "value": "0.9500"}]}
@@ -68,7 +70,8 @@ def test_version_hash_covers_each_field(key: str) -> None:
 def test_missing_payload_key(key: str) -> None:
     p = payload()
     del p[key]
-    args = {k: v for k, v in VERSION.items() if k not in {"scope", "available_at", "first_seen_at"}}
+    generated = {"scope", "available_at", "first_seen_at", "computed_at"}
+    args = {k: v for k, v in VERSION.items() if k not in generated}
     error = "invalid_date" if key.startswith("coverage_") else key
     db = Mock()
     with pytest.raises(ValueError, match=error):
@@ -114,3 +117,10 @@ def test_schema_and_http_contract() -> None:
     assert all("adjust" not in value.lower() for value in codes)
     assert all(s not in json.dumps(api).lower()
                for s in ("adjust_factor", "snapshot_sha256", "horizon_input_versions"))
+
+
+def test_persistence_clock_is_internal() -> None:
+    from app.features.horizon_adjust_factors import produce_adjust_factors
+
+    for entry in (register_version, produce_adjust_factors):
+        assert "computed_at" not in inspect.signature(entry).parameters
