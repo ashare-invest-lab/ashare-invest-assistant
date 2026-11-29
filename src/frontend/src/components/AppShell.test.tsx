@@ -11,7 +11,7 @@ import { TestRouterProvider } from '../test/TestRouterProvider';
 import { AppShell } from './AppShell';
 
 const API = '/api/v1';
-const paths = ['/terminal', '/today', '/market', '/notifications', '/settings/profile', '/settings/data-licence', '/admin/users'];
+const paths = ['/terminal', '/today', '/market', '/portfolio/import', '/notifications', '/settings/profile', '/settings/data-licence', '/admin/users'];
 const originalViewport = {
   innerWidth: Object.getOwnPropertyDescriptor(window, 'innerWidth')!,
   innerHeight: Object.getOwnPropertyDescriptor(window, 'innerHeight')!,
@@ -53,6 +53,15 @@ describe('应用外壳', () => {
     fireEvent.mouseEnter(screen.getByText('更多 ▾'));
     fireEvent.click(await screen.findByRole('menuitem', { name: '市场概览' }));
     expect(await screen.findByRole('heading', { name: '/market' })).toBeInTheDocument();
+  });
+
+  it('更多菜单以「导入」打开共用导入页', async () => {
+    renderAt();
+    fireEvent.mouseEnter(screen.getByText('更多 ▾'));
+    const entry = await screen.findByRole('menuitem', { name: '导入' });
+    expect(screen.queryByRole('menuitem', { name: '交割单导入' })).not.toBeInTheDocument();
+    fireEvent.click(entry);
+    expect(await screen.findByRole('heading', { name: '/portfolio/import' })).toBeInTheDocument();
   });
 
   it.each([

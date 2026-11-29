@@ -20,7 +20,7 @@ export const NAV_MORE = [
   { path: '/alerts', label: '提醒中心' },
   { path: '/reviews', label: '复盘' },
   { path: '/notifications', label: '通知中心' },
-  { path: '/portfolio/import', label: '交割单导入' },
+  { path: '/portfolio/import', label: '导入' },
   { path: '/settings/profile', label: '投资画像' },
   { path: '/settings/data-licence', label: '数据证书' },
 ];

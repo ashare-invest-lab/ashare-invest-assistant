@@ -2,9 +2,17 @@
  * 导入 / 对账 / 账号相关的中文文案与着色。导入提示码本身的文案见 api/importCodes.ts。
  */
 import type { AccountStatus, DedupStatus, ImportRowStatus, ImportStatus, ReconciliationItemKind, ReconciliationStatus, TradeSide } from '../api/enums';
+import type { ImportKind } from '../api/accountTypes';
 import { TERM } from './statementTerms';
 
 type L = { text: string; color: string };
+
+export const IMPORT_KIND: Record<ImportKind, string> = {
+  trades: '交割单 / 成交',
+  positions: '持仓快照',
+  cash_movements: '资金流水',
+};
+export const CASH_MOVEMENT_KIND = { deposit: '银证转入', withdraw: '银证转出' };
 
 export const IMPORT_STATUS: Record<ImportStatus, L> = {
   uploaded: { text: '已上传', color: 'default' },
@@ -29,6 +37,11 @@ export const DEDUP_STATUS: Record<DedupStatus, L> = {
   duplicate_in_db: { text: '库内已有', color: 'default' },
   duplicate_in_file: { text: '文件内重复', color: 'default' },
   possible_duplicate_of_manual: { text: '疑似手动录入重复', color: 'orange' },
+};
+export const CASH_DEDUP_STATUS: typeof DEDUP_STATUS = {
+  ...DEDUP_STATUS,
+  new: { text: '新行', color: 'green' },
+  duplicate_in_db: { text: '跨批重复', color: 'gold' },
 };
 
 export const ACCOUNT_STATUS: Record<AccountStatus, L> = {
@@ -78,8 +91,15 @@ export const IMPORT_FIELDS: Record<string, string> = {
 export const PARSERS: { id: string; text: string }[] = [
   { id: 'tdx_trades_v1', text: '通达信交割单 / 成交明细（tdx_trades_v1）' },
   { id: 'tdx_positions_v1', text: '通达信持仓快照（tdx_positions_v1）' },
+  { id: 'tdx_cash_movements_v1', text: '通达信资金流水（tdx_cash_movements_v1）' },
+  { id: 'cash_movements_csv_v1', text: '标准资金流水 CSV（cash_movements_csv_v1）' },
 ];
-export const ENCODINGS = ['GB18030', 'GBK', 'UTF-8', 'UTF-8-SIG', 'UTF-16'];
+export const ENCODINGS = [
+  { value: 'gb18030', label: 'GB18030' },
+  { value: 'gbk', label: 'GBK' },
+  { value: 'utf-8', label: 'UTF-8' },
+  { value: 'utf-8-sig', label: 'UTF-8-SIG' },
+] as const;
 
 /**
  * 对账差异：数值是事实；“可能原因”是假设（固定文案），“建议操作”只是数据整理动作（plan 3.5A）。
