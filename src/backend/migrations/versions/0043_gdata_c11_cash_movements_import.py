@@ -31,10 +31,12 @@ def upgrade() -> None:
     )
     op.add_column(CASH, sa.Column("import_batch_id", sa.Uuid(), fk), schema=S)
     op.add_column(CASH, sa.Column("dedup_key", sa.Text()), schema=S)
-    unique = op.f("uq_cash_movements_account_id_dedup_key")
-    op.create_unique_constraint(unique, CASH, ["account_id", "dedup_key"], schema=S)
-    op.add_column(BATCHES, sa.Column("coverage_from", sa.Date()), schema=S)
-    op.add_column(BATCHES, sa.Column("coverage_to", sa.Date()), schema=S)
+    unique = op.f("uq_cash_movements_account_id_import_batch_id_dedup_key")
+    op.create_unique_constraint(
+        unique, CASH, ["account_id", "import_batch_id", "dedup_key"], schema=S
+    )
+    for name in ("coverage_from", "coverage_to"):
+        op.add_column(BATCHES, sa.Column(name, sa.Date()), schema=S)
     op.add_column(BATCHES, sa.Column("coverage_source", sa.Text()), schema=S)
     op.create_check_constraint(
         op.f("ck_import_batches_coverage_source"),

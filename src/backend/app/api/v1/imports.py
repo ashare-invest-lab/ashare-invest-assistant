@@ -618,7 +618,6 @@ def _coverage_values(
     if kind != "cash_movements" and (start is not None or end is not None):
         raise _field_error("coverage_from" if start is not None else "coverage_to", "kind_mismatch")
     if (start is None) != (end is None):
-        # 待定（#516 退回 B3，等架构师新口径）：现拒绝单端覆盖，未固化为验收
         raise _field_error("coverage_from" if start is None else "coverage_to", "required")
     if start is not None and end is not None and start > end:
         raise _field_error("coverage_to", "before_coverage_from")
@@ -660,7 +659,6 @@ def set_options(
         if coverage_fields:
             if b.kind != "cash_movements":
                 raise _field_error(min(coverage_fields), "kind_mismatch")
-            # 待定（#516 退回 B3，等架构师新口径）：现要求两端同传、同填或同清空，未固化为验收
             missing = {"coverage_from", "coverage_to"} - coverage_fields
             if missing:
                 raise _field_error(missing.pop(), "required")
@@ -725,6 +723,8 @@ def resolve_finding(
         if hit is None:
             raise AppError(ErrorCode.NOT_FOUND)
         row, f = hit
+        if b.kind == "cash_movements" and f["code"].startswith("IMPORT_DUPLICATE_IN_"):
+            raise _field_error("choice", "not_resolvable")
         note = validate_resolution(f["code"], body.choice, body.reason)
         res = {
             "choice": body.choice,

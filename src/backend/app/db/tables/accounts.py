@@ -83,7 +83,7 @@ cash_movements = Table(
     txt("note"),
     uuid_col("import_batch_id", fk="app.import_batches.id"),
     txt("dedup_key"),
-    UniqueConstraint("account_id", "dedup_key"),
+    UniqueConstraint("account_id", "import_batch_id", "dedup_key"),
     one_of("kind", ["deposit", "withdraw", "dividend", "fee", "adjust"]),
     schema=APP,
 )

@@ -631,7 +631,8 @@ def confirm(
     """在调用方事务内提交批次；``batch`` 须已 ``FOR UPDATE`` 锁定。"""
     check_confirmable(batch)
     file_findings = list(batch.file_findings or [])
-    declared_cash = batch.kind == "cash_movements" and batch.coverage_source == "declared"
+    cash = batch.kind == "cash_movements"
+    declared_cash = cash and batch.coverage_source == "declared"
     rows = [
         (r.id, row_result(r))
         for r in conn.execute(
@@ -640,9 +641,16 @@ def confirm(
             .order_by(import_rows.c.row_no)
         )
     ]
-    error_rows = [rr.row_no for _, rr in rows if rr.has_error]
-    if mode == "all" and error_rows:
-        raise AppError(ErrorCode.IMPORT_ROW_ERRORS, details={"error_rows": error_rows[:500]})
+    errors = [rr for _, rr in rows if rr.has_error]
+    if mode != "all":
+        errors = [
+            rr for rr in errors if cash and any(f["params"].get("cash_kind") for f in rr.findings)
+        ]
+    if errors:
+        details: dict[str, Any] = {"error_rows": [rr.row_no for rr in errors[:500]]}
+        if cash:
+            details["findings"] = [f for rr in errors[:500] for f in rr.findings]
+        raise AppError(ErrorCode.IMPORT_ROW_ERRORS, details=details)
     selected = [(rid, rr) for rid, rr in rows if written_by_default(rr)]
     # 需要确认的提示：文件级 + 将写入行上的 warning；已逐条处理（resolve）的不再计
     pending = [f for f in file_findings if f["severity"] == "warning" and not f.get("resolution")]
@@ -669,8 +677,7 @@ def confirm(
                 written["trades"] += _commit_trade(conn, batch, rid, rr, now)
             elif rr.kind == "event":
                 written["events"] += _commit_event(conn, batch, rid, rr)
-    elif batch.kind == "cash_movements":
-        # 待定（#516 退回 B1，等架构师新口径）：现 valid_rows_only 后整段覆盖仍生效，未固化为验收
+    elif cash:
         written["cash_movements"] = sum(write_cash(conn, batch, rr) for _, rr in selected)
         if not written["cash_movements"] and not declared_cash:
             raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)

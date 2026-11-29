@@ -966,6 +966,8 @@ def written_by_default(r: RowResult) -> bool:
         return False
     if r.kind == "snapshot_position":
         return True
+    if r.kind == "cash_movement":
+        return r.status in {"ok", "warning"} and r.dedup_status in {"new", "duplicate_in_db"}
     if r.dedup_status in {"duplicate_in_db", "duplicate_in_file"}:
         return (
             _choice(
@@ -976,8 +978,6 @@ def written_by_default(r: RowResult) -> bool:
             )
             == "force_import"
         )
-    if r.kind == "cash_movement":
-        return r.dedup_status == "new"
     if (
         r.dedup_status == "possible_duplicate_of_manual"
         and _choice(r, "IMPORT_POSSIBLE_DUPLICATE_OF_MANUAL") != "keep_import_void_manual"

@@ -99,36 +99,30 @@ def preview_cash(
     for ln in body:
         r = preview.RowResult(ln.row_no, "cash_movement")
         if ln.text is None:
-            r.findings = [
+            r.findings.append(
                 preview._mk(
                     ctx, "IMPORT_ROW_DECODE_ERROR", row_no=r.row_no, encoding=decoded.encoding
                 )
-            ]
+            )
         else:
             cells = _cells(ln.text, pid, starts)
-            if len(cells) != len(names):
-                r.findings = [preview._mk(ctx, "IMPORT_ROW_COLUMN_MISMATCH", row_no=r.row_no)]
-            else:
-                values = {
-                    known[n].field: v for n, v in zip(names, cells, strict=True) if n in known
-                }
-                day = _normalize(r, values, ctx, start, end)
-                if day is not None:
-                    days.append(day)
-                if r.normalized is not None:
-                    _dedup(r, r.normalized, ctx, values.get("serial_no"), occurrences, seen)
-        if r.status != "skipped":
+            values = {known[n].field: v for n, v in zip(names, cells, strict=False) if n in known}
+            day = _normalize(r, values, ctx, start, end, mismatch=len(cells) != len(names))
+            if day is not None:
+                days.append(day)
+            if r.normalized is not None:
+                _dedup(r, r.normalized, ctx, values.get("serial_no"), occurrences, seen)
+        if r.status == "ok":
             r.status = preview._row_status(r)
         rows.append(r)
     if source is None and days:
         start, end, source = min(days), max(days), "inferred"
-    future = end is not None and end > ctx.today
-    if end is not None and future:
+    if end is not None and end > ctx.today:
         findings.append(
             preview._mk(ctx, "IMPORT_FUTURE_DATE", field="coverage_to", value=end.isoformat())
         )
     return preview.Preview(
-        "failed" if future else "previewed",
+        "failed" if end is not None and end > ctx.today else "previewed",
         kind,
         pid,
         spec.version,
@@ -150,24 +144,35 @@ def _normalize(
     ctx: preview.PreviewContext,
     start: dt.date | None,
     end: dt.date | None,
+    *,
+    mismatch: bool,
 ) -> dt.date | None:
-    def add(code: str, **params: Any) -> None:  # noqa: ANN401
-        r.findings.append(preview._mk(ctx, code, row_no=r.row_no, **params))
-
-    raw = to_halfwidth(v["occurred_on"])
+    raw = to_halfwidth(v.get("occurred_on", ""))
     day = preview._parse_date(
         raw[:4] + raw[5:7] + raw[8:] if len(raw) == 10 and raw[4] == raw[7] == "-" else raw
     )
-    if day is None or (start is not None and end is not None and not start <= day <= end):
+    outside = day is not None and start is not None and end is not None and not start <= day <= end
+    cny = v.get("currency", "CNY") in {"人民币", "CNY"}
+    biz = v.get("biz_type_raw", "")
+    kind = BIZ.get(biz)
+
+    def add(code: str, **params: Any) -> None:  # noqa: ANN401
+        if kind and cny and not outside:
+            params["cash_kind"] = kind
+        r.findings.append(preview._mk(ctx, code, row_no=r.row_no, **params))
+
+    if mismatch:
+        add("IMPORT_ROW_COLUMN_MISMATCH")
+    elif day is None or outside:
         add(
             "IMPORT_INVALID_DATE",
             field="occurred_on",
             value=day.isoformat() if day else "（已隐藏）",
         )
-    elif "currency" in v and v["currency"] not in {"人民币", "CNY"}:
+    elif not cny:
         add("IMPORT_UNSUPPORTED_CURRENCY", currency="非人民币")
         r.status = "skipped"
-    elif v["biz_type_raw"] not in BIZ:
+    elif kind is None:
         add("IMPORT_UNKNOWN_BIZ_TYPE", biz="未识别")
     else:
         amount = preview._num(v["amount"])
@@ -177,12 +182,11 @@ def _normalize(
         elif not valid_time:
             add("IMPORT_INVALID_TIME", field="occurred_time", value="（已隐藏）")
         else:
-            biz = v["biz_type_raw"]
             balance = preview._num(v.get("balance_after", ""))
             r.normalized = {
                 "occurred_on": day.isoformat(),
                 "occurred_time": time.isoformat() if time else None,
-                "kind": BIZ[biz],
+                "kind": kind,
                 "amount": _decimal_text(amount.copy_abs()),
                 "balance_after": None if balance is None else _decimal_text(balance),
                 "biz_type_raw": biz,
@@ -223,44 +227,40 @@ def _dedup(
         occurrences[base] += 1
         key = f"{base}#{occurrences[base]}"
     r.dedup_key = key
-    if key in seen:
+    first = seen.setdefault(key, r.row_no)
+    if first != r.row_no:
         r.dedup_status = "duplicate_in_file"
-        r.findings = [
-            preview._mk(ctx, "IMPORT_DUPLICATE_IN_FILE", row_no=r.row_no, other_row_no=seen[key])
-        ]
+        finding = preview._mk(ctx, "IMPORT_DUPLICATE_IN_FILE", row_no=r.row_no, other_row_no=first)
     elif key in ctx.existing_keys:
         r.dedup_status = "duplicate_in_db"
-        r.findings = [
-            preview._mk(
-                ctx, "IMPORT_DUPLICATE_IN_DB", row_no=r.row_no, batch_id=ctx.existing_keys[key]
-            )
-        ]
+        r.status = "warning"
+        finding = preview._mk(
+            ctx, "IMPORT_DUPLICATE_IN_DB", row_no=r.row_no, batch_id=ctx.existing_keys[key]
+        )
     else:
         r.dedup_status = "new"
-    seen.setdefault(key, r.row_no)
+        return
+    finding.update(resolution_choices=[], default_resolution=None, resolution=None)
+    r.findings.append(finding)
 
 
 def write_cash(conn: Connection, batch: Row[Any], r: preview.RowResult) -> int:
     n = r.normalized or {}
-    key = r.dedup_key if r.dedup_status == "new" else f"{r.dedup_key}#force:{batch.id}:{r.row_no}"
-    stmt = (
-        insert(cash_movements)
-        .values(
-            account_id=batch.account_id,
-            import_batch_id=batch.id,
-            dedup_key=key,
-            kind=n["kind"],
-            amount=Decimal(n["amount"]),
-            occurred_at=_occurred_at(n),
-        )
-        .on_conflict_do_nothing(index_elements=["account_id", "dedup_key"])
-        .returning(cash_movements.c.id)
+    stmt = insert(cash_movements).values(
+        account_id=batch.account_id,
+        import_batch_id=batch.id,
+        dedup_key=r.dedup_key,
+        kind=n["kind"],
+        amount=Decimal(n["amount"]),
+        occurred_at=_occurred_at(n),
     )
-    return int(conn.execute(stmt).scalar() is not None)
+    stmt = stmt.on_conflict_do_nothing(
+        index_elements=["account_id", "import_batch_id", "dedup_key"]
+    )
+    return int(conn.scalar(stmt.returning(cash_movements.c.id)) is not None)
 
 
 def revert_cash(conn: Connection, batch: Row[Any], now: dt.datetime) -> None:
-    # 待定（#516 退回 B2，等架构师新口径）：现删本批流水，跳过重复行的后批仍保留覆盖，未固化为验收
     conn.execute(delete(cash_movements).where(cash_movements.c.import_batch_id == batch.id))
     conn.execute(
         update(import_batches)

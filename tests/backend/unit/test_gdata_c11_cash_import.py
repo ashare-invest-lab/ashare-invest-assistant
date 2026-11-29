@@ -6,8 +6,10 @@ from uuid import UUID
 
 import pytest
 from sqlalchemy import select, update
-from tests.backend.api_app import conftest as api_fixtures
-from tests.backend.api_app import test_auth_t_b03 as auth_fixtures
+from tests.backend.api_app.conftest import backend, clean_env, make_settings  # noqa: F401
+from tests.backend.api_app.test_auth_t_b03 import app_client, mkuser, sql  # noqa: F401
+from tests.backend.api_app.test_auth_t_b03 import authdb as authdb
+from tests.backend.api_app.test_auth_t_b03 import session as session
 
 from app.db.tables.accounts import cash_movements, import_rows
 from app.importing.cash_movements import coverage_intervals, is_covered, window_covered
@@ -15,27 +17,14 @@ from app.importing.parsers import CASH_CSV, CASH_TDX, PARSERS
 from app.importing.preview import BEIJING
 from app.importing.text import display_width
 
-backend, clean_env, make_settings = (
-    api_fixtures.backend,
-    api_fixtures.clean_env,
-    api_fixtures.make_settings,
-)
-app_client, authdb, mkuser, session, sql = (
-    auth_fixtures.app_client,
-    auth_fixtures.authdb,
-    auth_fixtures.mkuser,
-    auth_fixtures.session,
-    auth_fixtures.sql,
-)
-
 pytestmark = pytest.mark.integration
 COLUMNS = [c.name for c in PARSERS[CASH_CSV].columns]
-DEPOSIT = "2024-04-02,银行转证券,-13.25,09:31:00,45,fiction-a,人民币"
-WITHDRAW = "20240403,证券转银行,7,,38,,人民币"
+DEPOSIT = "2026-03-02,银行转证券,-13.25,09:31:00,45,fiction-a,人民币"
+WITHDRAW = "20260303,证券转银行,7,,38,,人民币"
 
 
 def day(n):
-    return dt.date(2024, 4, n)
+    return dt.date(2026, 3, n)
 
 
 def bounds(start, end):
@@ -53,7 +42,7 @@ def field_error(response, field):
 
 
 @pytest.fixture
-def case(session, tmp_path):
+def case(session, tmp_path, authdb):
     s = session(import_storage_path=tmp_path)
     s.client.headers["X-CSRF-Token"] = s.csrf
 
@@ -65,44 +54,44 @@ def case(session, tmp_path):
     def account():
         return call("POST", "/accounts", 201, json={"alias": "虚构", "broker_name": "合成"})["id"]
 
-    return call, account, account()
+    with authdb.engine.connect() as conn:
+        yield call, account, account(), conn
 
 
 def upload(call, account, rows=(), *, raw=None, kind="cash_movements", status=201, **form):
     if raw is None:
         raw = "\n".join([",".join(COLUMNS), *rows]).encode("utf-8-sig")
-    return call(
-        "POST",
-        "/imports",
-        status,
-        data={"account_id": account, "kind": kind, **form},
-        files={"file": ("synthetic.txt", raw, "text/plain")},
-    )
+    data = {"account_id": account, "kind": kind, **form}
+    files = {"file": ("synthetic.txt", raw, "text/plain")}
+    return call("POST", "/imports", status, data=data, files=files)
 
 
 def confirm(call, path, status=200, **fields):
     body = {"mode": "all", "acknowledge_warnings": True} | fields
-    return call(
-        "POST",
-        path + "/confirm",
-        status,
-        json=body,
-        headers={"Idempotency-Key": path.rsplit("/", 1)[1]},
-    )
+    headers = {"Idempotency-Key": path.rsplit("/", 1)[1]}
+    return call("POST", path + "/confirm", status, json=body, headers=headers)
+
+
+def confirm_error(call, path, code, **fields):
+    err = confirm(call, path, 422, **fields)["error"]
+    assert err["code"] == code
+    return err.get("details")
 
 
 def batch(call, account, rows=(), **fields):
     return "/imports/" + upload(call, account, rows, **fields)["batch_id"]
 
 
+def moves_for(account):
+    return select(cash_movements).filter_by(account_id=UUID(account))
+
+
 @pytest.mark.parametrize("parser", [CASH_CSV, CASH_TDX])
-def test_cash_import(case, authdb, parser):
-    call, _, account = case
+def test_cash_import(case, parser):
+    call, _, account, conn = case
     fake_account = "FICTION-ACCOUNT"
-    records = [
-        [*COLUMNS, "\u8d44\u91d1\u8d26\u53f7"],
-        *([*r.split(","), fake_account] for r in (DEPOSIT, WITHDRAW, WITHDRAW)),
-    ]
+    records = [[*COLUMNS, "\u8d44\u91d1\u8d26\u53f7"]]
+    records.extend([*r.split(","), fake_account] for r in (DEPOSIT, WITHDRAW, WITHDRAW, DEPOSIT))
     if parser == CASH_CSV:
         raw = "\n".join(",".join(row) for row in records).encode("utf-8-sig")
     else:
@@ -112,11 +101,8 @@ def test_cash_import(case, authdb, parser):
         ).encode("gb18030")
     path = batch(call, account, raw=raw, **bounds(1, 3))
     detail = call("GET", path)
-    assert (detail["status"], detail["parser_id"], detail["coverage"]) == (
-        "previewed",
-        parser,
-        coverage(1, 3),
-    )
+    assert detail["coverage"] == coverage(1, 3)
+    assert (detail["status"], detail["parser_id"]) == ("previewed", parser)
     assert detail["detected_encoding"] == ("gb18030" if parser == CASH_TDX else "utf-8-sig")
     listed = call("GET", "/imports", params={"account_id": account})["items"]
     assert listed[0]["coverage"] == detail["coverage"]
@@ -124,6 +110,7 @@ def test_cash_import(case, authdb, parser):
     assert fake_account not in str(rows)
     assert "fiction-a" not in str(rows)
     assert rows[0]["kind"] == "cash_movement"
+    assert (rows[-1]["status"], rows[-1]["dedup_status"]) == ("skipped", "duplicate_in_file")
     assert rows[0]["normalized"] == {
         "occurred_on": str(day(2)),
         "occurred_time": "09:31:00",
@@ -134,139 +121,152 @@ def test_cash_import(case, authdb, parser):
     }
     result = confirm(call, path)
     assert result == confirm(call, path)
-    assert result["written"] == dict.fromkeys(("trades", "events", "snapshot_positions"), 0) | {
-        "cash_movements": 3
-    }
+    empty = dict.fromkeys(("trades", "events", "snapshot_positions"), 0)
+    assert result["written"] == empty | {"cash_movements": 3}
     assert result["reconciliation"] is None
-    with authdb.engine.connect() as conn:
-        moves = conn.execute(
-            select(cash_movements)
-            .filter_by(account_id=UUID(account))
-            .order_by(cash_movements.c.occurred_at)
-        )
-        assert [
-            (r.kind, r.amount, r.occurred_at.astimezone(BEIJING).strftime("%H:%M")) for r in moves
-        ] == [
-            ("deposit", 13.25, "09:31"),
-            ("withdraw", 7, "00:00"),
-            ("withdraw", 7, "00:00"),
-        ]
-        assert coverage_intervals(conn, UUID(account)) == [(day(1), day(3))]
+    moves = conn.execute(moves_for(account).order_by(cash_movements.c.occurred_at))
+    actual = [
+        (r.kind, r.amount, r.occurred_at.astimezone(BEIJING).strftime("%H:%M")) for r in moves
+    ]
+    withdraw = ("withdraw", 7, "00:00")
+    assert actual == [("deposit", 13.25, "09:31"), withdraw, withdraw]
+    assert coverage_intervals(conn, UUID(account)) == [(day(1), day(3))]
 
 
-def test_inferred_and_empty(case, authdb):
-    call, _, account = case
+def test_inferred_and_empty(case):
+    call, _, account, conn = case
     path = batch(call, account, [DEPOSIT], coverage_from="", coverage_to="")
     assert call("GET", path)["coverage"] == coverage(2, 2, "inferred")
     field_error(confirm(call, path, 400, acknowledge_warnings=False), "acknowledge_coverage")
     assert confirm(call, path, acknowledge_coverage=True)["written"]["cash_movements"] == 1
     path = batch(call, account, **bounds(3, 4))
-    assert (
-        confirm(call, path, 422, acknowledge_warnings=False)["error"]["code"]
-        == "IMPORT_WARNINGS_UNACKNOWLEDGED"
-    )
+    confirm_error(call, path, "IMPORT_WARNINGS_UNACKNOWLEDGED", acknowledge_warnings=False)
     assert confirm(call, path)["written"]["cash_movements"] == 0
-    with authdb.engine.connect() as conn:
-        assert is_covered(conn, UUID(account), day(4))
+    assert is_covered(conn, UUID(account), day(4))
     path = batch(call, account)
     assert call("GET", path)["coverage"] is None
-    assert confirm(call, path, 422)["error"]["code"] == "IMPORT_NOTHING_TO_COMMIT"
+    confirm_error(call, path, "IMPORT_NOTHING_TO_COMMIT")
 
 
-def test_overlap_revert_and_account_isolation(case, authdb):
-    call, new_account, a = case
-    b = new_account()
-    a_id, b_id = UUID(a), UUID(b)
-    first = batch(call, a, [DEPOSIT], **bounds(1, 3))
-    confirm(call, first)
-    assert upload(call, a, [DEPOSIT])["file_findings"][0]["code"] == "IMPORT_DUPLICATE_FILE"
-    retained = batch(call, a, [WITHDRAW], **bounds(2, 4))
-    confirm(call, retained)
-    duplicate = batch(call, a, [DEPOSIT, WITHDRAW], **bounds(2, 3))
-    rows = call("GET", duplicate + "/rows")["items"]
-    assert [r["dedup_status"] for r in rows] == ["duplicate_in_db"] * 2
-    call("POST", duplicate + "/discard")
-    with authdb.engine.connect() as conn:
-        assert coverage_intervals(conn, a_id) == [(day(1), day(4))]
-        assert coverage_intervals(conn, b_id) == []
-        assert len(conn.execute(select(cash_movements.c.id).filter_by(account_id=a_id)).all()) == 2
-    foreign = batch(call, b, [DEPOSIT], **bounds(1, 3))
-    # 在隔离库制造两个账户物理键相同的情形，单靠账户参与哈希不能让本断言通过。
-    with authdb.engine.begin() as conn:
-        key = conn.scalar(
-            select(import_rows.c.dedup_key).filter_by(batch_id=UUID(foreign.split("/")[-1]))
-        )
-        conn.execute(
-            update(cash_movements)
-            .filter_by(import_batch_id=UUID(first.split("/")[-1]))
-            .values(dedup_key=key)
-        )
+def test_overlap_revert_and_account_isolation(case):
+    call, new_account, a, conn = case
+    b, aid = new_account(), UUID(a)
+    deposit = "2026-03-03,银行转证券,200,,,fiction-b,人民币"
+    first = batch(call, a, [deposit], **bounds(2, 6))
+    assert confirm(call, first)["written"]["cash_movements"] == 1
+    retained = batch(call, a, [deposit], **bounds(3, 6))
+    row = call("GET", retained + "/rows")["items"][0]
+    assert (row["status"], row["dedup_status"]) == ("warning", "duplicate_in_db")
+    assert row["findings"][0]["code"] == "IMPORT_DUPLICATE_IN_DB"
+    assert row["findings"][0]["resolution_choices"] == []
+    assert call("GET", retained)["file_findings"][0]["code"] == "IMPORT_DUPLICATE_FILE"
+    warnings_code = "IMPORT_WARNINGS_UNACKNOWLEDGED"
+    warning = confirm_error(call, retained, warnings_code, acknowledge_warnings=False)
+    assert "IMPORT_DUPLICATE_IN_DB" in warning["codes"]
+    assert confirm(call, retained, mode="valid_rows_only")["written"]["cash_movements"] == 1
+    copies = conn.execute(moves_for(a)).all()
+    assert len(copies) == 2
+    assert copies[0].dedup_key == copies[1].dedup_key
+    assert {r.amount for r in copies} == {200}
+    assert coverage_intervals(conn, aid) == [(day(2), day(6))]
+    assert window_covered(conn, aid, day(2), day(6))
+    assert coverage_intervals(conn, UUID(b)) == []
+    assert call("POST", first + "/revert")["status"] == "reverted"
+    copy = conn.execute(moves_for(a)).one()
+    assert str(copy.import_batch_id) == retained.split("/")[-1]
+    assert copy.dedup_key == copies[0].dedup_key
+    assert coverage_intervals(conn, aid) == [(day(3), day(6))]
+    assert window_covered(conn, aid, day(3), day(6))
+    assert not window_covered(conn, aid, day(2), day(6))
+    foreign = batch(call, b, [deposit], **bounds(3, 6))
+    # 隔离库中制造不同账户的物理同键，验证查询本身按账户隔离。
+    foreign_id = UUID(foreign.rsplit("/", 1)[1])
+    key = conn.scalar(select(import_rows.c.dedup_key).filter_by(batch_id=foreign_id))
+    conn.execute(update(cash_movements).where(cash_movements.c.id == copy.id).values(dedup_key=key))
+    conn.commit()
     call("PUT", foreign + "/options", 202, json={})
     assert call("GET", foreign + "/rows")["items"][0]["dedup_status"] == "new"
     confirm(call, foreign)
-    assert call("POST", first + "/revert")["status"] == "reverted"
-    with authdb.engine.connect() as conn:
-        assert coverage_intervals(conn, a_id) == [(day(2), day(4))]
-        assert coverage_intervals(conn, b_id) == [(day(1), day(3))]
-        assert conn.execute(
-            select(cash_movements.c.kind).where(cash_movements.c.account_id == a_id)
-        ).scalars().all() == ["withdraw"]
-
-    replay = batch(call, b, [DEPOSIT], **bounds(1, 3))
-    finding = call("GET", replay + "/rows")["items"][0]["findings"][0]
-    resolve = f"{replay}/findings/{finding['id']}/resolve"
-    body = {"choice": "force_import"}
-    call("POST", resolve, 400, json=body)
-    call("POST", resolve, json=body | {"reason": "虚构重复流水"})
-    assert confirm(call, replay)["written"]["cash_movements"] == 1
+    assert call("POST", retained + "/revert")["status"] == "reverted"
+    assert coverage_intervals(conn, aid) == []
+    assert not window_covered(conn, aid, day(3), day(6))
+    assert conn.execute(moves_for(a)).all() == []
+    assert coverage_intervals(conn, UUID(b)) == [(day(3), day(6))]
+    assert conn.execute(moves_for(b)).one().dedup_key == key
 
 
-def test_coverage_union_and_discard(case, authdb):
-    call, _, account = case
+def test_partial_confirm_requires_complete_coverage(case):
+    call, _, a, conn = case
+    rows = [
+        "20260302,银行转证券,100,,,,CNY",
+        "20260303,银行转证券,bad,,,,CNY",
+        "20260304,证券转银行,100,,,,CNY",
+    ]
+    path = batch(call, a, rows, **bounds(2, 4))
+    for mode in ("all", "valid_rows_only"):
+        err = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode=mode)
+        assert err["error_rows"] == [3]
+        (finding,) = err["findings"]
+        assert (finding["row_no"], finding["code"]) == (3, "IMPORT_INVALID_NUMBER")
+        detail = call("GET", path)
+        assert (detail["status"], detail["coverage"]) == ("previewed", coverage(2, 4))
+        assert coverage_intervals(conn, UUID(a)) == []
+        assert conn.execute(moves_for(a)).all() == []
+    call("PUT", path + "/options", 202, json=bounds(2, 2))
+    preview = call("GET", path + "/rows")["items"]
+    assert [r["findings"][0]["code"] for r in preview[1:]] == ["IMPORT_INVALID_DATE"] * 2
+    assert confirm_error(call, path, "IMPORT_ROW_ERRORS")["error_rows"] == [3, 4]
+    assert confirm(call, path, mode="valid_rows_only")["written"]["cash_movements"] == 1
+    assert coverage_intervals(conn, UUID(a)) == [(day(2), day(2))]
+    assert not window_covered(conn, UUID(a), day(2), day(4))
+    assert conn.execute(moves_for(a)).one().amount == 100
+
+
+def test_coverage_union_and_discard(case):
+    call, _, account, conn = case
     aid = UUID(account)
     for start, end in [(1, 3), (4, 6), (5, 6), (8, 9)]:
         confirm(call, batch(call, account, **bounds(start, end)))
     call("POST", batch(call, account, **bounds(7, 7)) + "/discard")
-    with authdb.engine.connect() as conn:
-        assert coverage_intervals(conn, aid) == [(day(1), day(6)), (day(8), day(9))]
-        assert window_covered(conn, aid, day(2), day(6))
-        assert not is_covered(conn, aid, day(7))
-        assert not window_covered(conn, aid, day(6), day(8))
+    assert coverage_intervals(conn, aid) == [(day(1), day(6)), (day(8), day(9))]
+    assert window_covered(conn, aid, day(2), day(6))
+    assert not is_covered(conn, aid, day(7))
+    assert not window_covered(conn, aid, day(6), day(8))
 
 
-@pytest.mark.parametrize(
-    ("kind", "form", "field"),
-    [
-        ("cash_movements", bounds(3, 2), "coverage_to"),
-        ("trades", bounds(1, 2), "coverage_from"),
-    ],
-)
-def test_upload_validation(case, kind, form, field):
-    call, _, account = case
-    field_error(upload(call, account, kind=kind, status=400, **form), field)
+def test_coverage_endpoints(case):
+    call, _, account, _ = case
+    path = batch(call, account, [DEPOSIT, WITHDRAW], **bounds(2, 2))
+    options = path + "/options"
+    assert call("GET", path)["coverage"] == coverage(2, 2)
+    for given, missing in [("coverage_from", "coverage_to"), ("coverage_to", "coverage_from")]:
+        single = {given: str(day(2))}
+        field_error(upload(call, account, status=400, **single), missing)
+        for body in (single, single | {missing: None}, {given: None}):
+            field_error(call("PUT", options, 400, json=body), missing)
+    field_error(upload(call, account, status=400, **bounds(3, 2)), "coverage_to")
+    field_error(call("PUT", options, 400, json=bounds(3, 2)), "coverage_to")
+    field_error(upload(call, account, kind="trades", status=400, **bounds(2, 3)), "coverage_from")
+    call("PUT", options, 202, json=dict.fromkeys(bounds(2, 3)))
+    assert call("GET", path)["coverage"] == coverage(2, 3, "inferred")
 
 
 def test_row_checks_options_and_future(case):
-    call, _, account = case
-    raw_rows = [
-        DEPOSIT,
-        WITHDRAW.replace("证券转银行", "利息"),
-        WITHDRAW.replace("人民币", "美元"),
-        DEPOSIT.replace("-13.25", "0"),
-        DEPOSIT.replace("-13.25", "bad"),
-        DEPOSIT.replace("2024-04-02", "2024-04-31"),
-        DEPOSIT.replace("2024-04-02", "2024-04-04"),
+    call, _, account, _ = case
+    cases = [
+        ("20260303,利息,7,,,,CNY", "skipped", "IMPORT_UNKNOWN_BIZ_TYPE"),
+        ("20260303,银证转出,7,,,,USD", "skipped", "IMPORT_UNSUPPORTED_CURRENCY"),
+        ("20260302,银证转入,0,,,,CNY", "error", "IMPORT_INVALID_NUMBER"),
+        ("20260302,银证转入,bad,,,,CNY", "error", "IMPORT_INVALID_NUMBER"),
+        ("20260332,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
+        ("20260304,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
+        ("20260302,银证转入", "error", "IMPORT_ROW_COLUMN_MISMATCH"),
     ]
-    path = batch(call, account, raw_rows, **bounds(1, 3))
-    rows = call("GET", path + "/rows")["items"]
-    assert [(r["status"], r["findings"][0]["code"]) for r in rows[1:]] == [
-        ("skipped", "IMPORT_UNKNOWN_BIZ_TYPE"),
-        ("skipped", "IMPORT_UNSUPPORTED_CURRENCY"),
-        ("error", "IMPORT_INVALID_NUMBER"),
-        ("error", "IMPORT_INVALID_NUMBER"),
-        ("error", "IMPORT_INVALID_DATE"),
-        ("error", "IMPORT_INVALID_DATE"),
-    ]
+    path = batch(call, account, [DEPOSIT, *(row for row, _, _ in cases)], **bounds(1, 3))
+    rows = call("GET", path + "/rows")["items"][1:]
+    assert [(r["status"], r["findings"][0]["code"]) for r in rows] == [case[1:] for case in cases]
+    errors = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode="valid_rows_only")
+    assert errors["error_rows"] == [5, 6, 7, 9]
     trades = batch(call, account, kind="trades")
     assert call("GET", trades)["coverage"] is None
     for target, parser in [(trades, CASH_CSV), (path, "tdx_trades_v1")]:
@@ -278,12 +278,9 @@ def test_row_checks_options_and_future(case):
     assert call("GET", path)["coverage"] == coverage(4, 5)
     assert call("GET", path + "/rows")["items"][0]["status"] == "error"
     call("PUT", path + "/options", 202, json=bounds(1, 3) | {"coverage_to": "9999-12-31"})
-    assert (
-        confirm(call, path, 422)["error"]["details"]["findings"][0]["code"] == "IMPORT_FUTURE_DATE"
-    )
+    errors = confirm_error(call, path, "IMPORT_FILE_ERRORS")
+    assert errors["findings"][0]["code"] == "IMPORT_FUTURE_DATE"
     missing = batch(call, account, raw=",".join(COLUMNS[:2]).encode("utf-8-sig"))
     assert call("GET", missing)["status"] == "failed"
-    assert (
-        confirm(call, missing, 422)["error"]["details"]["findings"][0]["code"]
-        == "IMPORT_REQUIRED_COLUMN_MISSING"
-    )
+    errors = confirm_error(call, missing, "IMPORT_FILE_ERRORS")
+    assert errors["findings"][0]["code"] == "IMPORT_REQUIRED_COLUMN_MISSING"
