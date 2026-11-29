@@ -195,6 +195,7 @@ def process(
                 return "delayed"
             conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
         attempted = False
+        codes_filter = run["stats"].get("codes_filter")
         resume_pending = False
         window_deferred = False
         unready: set[str] = set()
@@ -263,7 +264,7 @@ def process(
             if stop.exists() or halt.exists():
                 raise UpstreamHaltError()
             try:
-                status, bar = transport(code, start, end)
+                status, bar = bound_send(code, start, end)
             except (DailyHaltError, EgressDenied):
                 raise UpstreamHaltError() from None
             if limited(status, bar) or (
@@ -283,6 +284,8 @@ def process(
             error: str | None = None,
         ) -> None:
             nonlocal resume_pending
+            if codes_filter is not None:
+                stats["codes_filter"] = codes_filter
             issues = stats.get("issues")
             if isinstance(issues, (list, tuple)) and "daily_bars_upstream_halted" in issues:
                 raise UpstreamHaltError()
@@ -330,6 +333,13 @@ def process(
         try:
             if stop.exists() or halt.exists():
                 raise UpstreamHaltError()
+            bind = getattr(transport, "bind", None)
+            bound_send: fetcher.Transport = transport
+            if callable(bind):
+                bound_send = bind(
+                    engine=engine, lease=lease, licence_id=item["source_licence_id"],
+                    user_id=item["user_id"], clock=clock, stop=stop, halt=halt,
+                )
             with engine.begin() as conn:
                 daily_bars_seam(
                     fetcher.fetch_mairui_daily_bars,
@@ -339,6 +349,7 @@ def process(
                     window_trading_days=item["window_trading_days"],
                     batch_kind=item["batch_kind"],
                     sender=send,
+                    codes_filter=codes_filter,
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -437,7 +448,8 @@ def _resume(
                 return False
             item = (
                 conn.execute(
-                    select(outbox)
+                    select(outbox, pipeline_runs.c.stats)
+                    .join(pipeline_runs, pipeline_runs.c.id == outbox.c.pipeline_run_id)
                     .where(
                         outbox.c.kind == fetcher.KIND,
                         outbox.c.status == "done",
@@ -445,7 +457,7 @@ def _resume(
                     )
                     .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                     .limit(1)
-                    .with_for_update()
+                    .with_for_update(of=outbox)
                 )
                 .mappings()
                 .first()
@@ -487,6 +499,7 @@ def _resume(
                 batch_seq=item["batch_seq"] + 1,
                 grant_reader=lambda _: grant,
                 now=now,
+                codes=item["stats"].get("codes_filter"),
             )
             conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(error_code=None))
             return True
@@ -510,7 +523,9 @@ def wake_delayed(
             return
         items = (
             conn.execute(
-                select(outbox).where(
+                select(outbox, pipeline_runs.c.stats).join(
+                    pipeline_runs, pipeline_runs.c.id == outbox.c.pipeline_run_id
+                ).where(
                     outbox.c.kind == fetcher.KIND,
                     (outbox.c.status == "pending")
                     | ((outbox.c.status == "done") & (outbox.c.error_code == RESUME_PENDING)),
@@ -539,6 +554,8 @@ def wake_delayed(
                             "window_trading_days": item["window_trading_days"],
                             "batch_kind": item["batch_kind"],
                             "batch_seq": item["batch_seq"],
+                            **({"codes": item["stats"]["codes_filter"]}
+                               if "codes_filter" in item["stats"] else {}),
                         },
                         until,
                     )

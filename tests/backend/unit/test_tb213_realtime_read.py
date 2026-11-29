@@ -10,12 +10,14 @@ from types import SimpleNamespace
 import pytest
 from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
+from sqlalchemy import Select
 
 from tests.backend.unit.test_tb213b_realtime_read import settings_for_test
 
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
 CODE = "990000.SH"
+CODE_B = "990001.SH"
 NOW = dt.datetime(2030, 6, 11, 2, 1, tzinfo=dt.UTC)
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 
@@ -37,16 +39,28 @@ def fixed_quote_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _IdentityConnection:
-    def execute(self, _statement: object) -> SimpleNamespace:
-        return SimpleNamespace(
-            all=lambda: [
-                SimpleNamespace(code=CODE, name="Synthetic 990000", type=SecurityType.STOCK)
+    def __init__(self, *snapshots: SimpleNamespace) -> None:
+        self.snapshots = snapshots
+
+    def execute(self, statement: Select) -> SimpleNamespace:
+        (table,) = statement.get_final_froms()
+        codes = statement.compile().params["code_1"]
+        if table is quotes_read.securities:
+            rows = [
+                SimpleNamespace(code=c, name=f"Synthetic {c}", type=SecurityType.STOCK)
+                for c in codes
             ]
-        )
+        elif table is quotes_read.quotes_snapshot:
+            # Return future rows too, so the reader must enforce its Python cutoff.
+            rows = [row for row in self.snapshots if row.code in codes]
+        else:
+            assert table is quotes_read.daily_bars
+            rows = []
+        return SimpleNamespace(all=lambda: rows)
 
 
-def _snapshot(*, ts: dt.datetime, fetched_at: dt.datetime) -> SimpleNamespace:
-    return SimpleNamespace(
+def _snapshot(*, ts: dt.datetime, fetched_at: dt.datetime, **overrides: object) -> SimpleNamespace:
+    row = SimpleNamespace(
         code=CODE,
         batch_id=uuid.UUID("cccccccc-cccc-cccc-cccc-ccccccccccc1"),
         revision=0,
@@ -57,6 +71,8 @@ def _snapshot(*, ts: dt.datetime, fetched_at: dt.datetime) -> SimpleNamespace:
         volume=Decimal(100),
         amount=Decimal(1234),
     )
+    vars(row).update(overrides)
+    return row
 
 
 def _daily() -> SimpleNamespace:
@@ -139,3 +155,84 @@ def test_missing_realtime_snapshot_falls_back_to_daily_close(
     assert result.items[0].price == "11.00"
     assert result.items[0].data_status == DataStatus.FRESH
     assert result.items[0].volume == "80"
+
+
+@pytest.mark.usefixtures("fixed_quote_clock")
+@pytest.mark.parametrize("codes", [(CODE,), (CODE, CODE_B)], ids=["single", "combined"])
+def test_realtime_keeps_visible_snapshot_per_code(
+    monkeypatch: pytest.MonkeyPatch, codes: tuple[str, ...]
+) -> None:
+    _patch_owner_licence(monkeypatch)
+    a = _snapshot(ts=NOW - dt.timedelta(seconds=6), fetched_at=NOW - dt.timedelta(seconds=3))
+    b = _snapshot(
+        code=CODE_B,
+        batch_id=uuid.UUID(int=2),
+        ts=NOW - dt.timedelta(seconds=1),
+        fetched_at=NOW,
+        price=Decimal("23.45"),
+    )
+    result = quotes_read.read_quotes(
+        _IdentityConnection(a, b), OWNER, codes, settings=settings_for_test()
+    )
+
+    assert [item.security_code for item in result.items] == list(codes)
+    expected = {CODE: a, CODE_B: b}
+    for item in result.items:
+        row = expected[item.security_code]
+        assert item.price == str(row.price)
+        assert item.data_status == DataStatus.FRESH
+        assert item.t == item.data_as_of == row.ts.astimezone(BEIJING).isoformat()
+
+
+@pytest.mark.usefixtures("fixed_quote_clock")
+def test_late_arriving_older_tick_does_not_replace_newer_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_owner_licence(monkeypatch)
+    newer = _snapshot(ts=NOW - dt.timedelta(seconds=1), fetched_at=NOW - dt.timedelta(seconds=3))
+    older = _snapshot(ts=NOW - dt.timedelta(seconds=5), fetched_at=NOW, price=Decimal("11.00"))
+
+    (item,) = quotes_read.read_quotes(
+        _IdentityConnection(newer, older), OWNER, (CODE,), settings=settings_for_test()
+    ).items
+
+    assert item.price == str(newer.price)
+    assert item.t == item.data_as_of == newer.ts.astimezone(BEIJING).isoformat()
+
+
+def test_realtime_uses_one_complete_visible_revision() -> None:
+    ts = NOW - dt.timedelta(seconds=4)
+    winner = _snapshot(
+        ts=ts,
+        fetched_at=NOW - dt.timedelta(seconds=1),
+        revision=2,
+        price=Decimal("14.00"),
+        pct_change=Decimal("-0.50"),
+        amount=None,
+        volume=Decimal(280),
+    )
+    lower_revision = _snapshot(ts=ts, fetched_at=NOW, revision=1)
+    older_tick = _snapshot(
+        ts=ts - dt.timedelta(seconds=1), fetched_at=winner.fetched_at, revision=3
+    )
+    older_fetch = _snapshot(
+        ts=ts - dt.timedelta(seconds=2), fetched_at=ts + dt.timedelta(seconds=1)
+    )
+    conn = _IdentityConnection(older_fetch, winner, lower_revision, older_tick)
+
+    assert quotes_read._realtime_snapshots(conn, (CODE,), LICENCE, NOW)[CODE] is winner
+
+
+@pytest.mark.usefixtures("fixed_quote_clock")
+def test_future_fetch_is_hidden_only_for_its_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_owner_licence(monkeypatch)
+    a = _snapshot(ts=NOW, fetched_at=NOW + dt.timedelta(seconds=1))
+    b = _snapshot(code=CODE_B, ts=NOW, fetched_at=NOW)
+    hidden, visible = quotes_read.read_quotes(
+        _IdentityConnection(a, b), OWNER, (CODE, CODE_B), settings=settings_for_test()
+    ).items
+
+    assert hidden.data_status == DataStatus.UNAVAILABLE
+    assert hidden.price is None
+    assert visible.data_status == DataStatus.FRESH
+    assert visible.price == str(b.price)

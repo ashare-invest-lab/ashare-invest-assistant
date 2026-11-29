@@ -999,8 +999,14 @@ def test_task_user_scope_union_and_single(temp_db: SimpleNamespace) -> None:
     assert codes == {CODE_C, CODE_E}
 
 
-def test_mairui_before_c_is_inert(temp_db: SimpleNamespace, no_egress: None) -> None:
+def test_mairui_before_c_is_inert(
+    temp_db: SimpleNamespace, no_egress: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """§7 ① :207。"""
+    from app.ingest import daily_bars as ingest
+    from app.marketdata.daily_bars_outbox import batch_budget
+
+    monkeypatch.setattr(ingest, "read_daily_bars_grant", lambda **_: None)
     settings = _settings(app_env="test", daily_bars_source="mairui", database_url=temp_db.url)
     fn = _task_from_jobs()
     result = fn(settings, trade_date=OPEN_10.isoformat())
@@ -1008,7 +1014,9 @@ def test_mairui_before_c_is_inert(temp_db: SimpleNamespace, no_egress: None) -> 
     assert _daily_bar_count(temp_db.engine) == 0
     run = _latest_run(temp_db.engine)
     assert run.status == "skipped"
-    assert "daily_bars_http_budget_unset" in ((run.stats or {}).get("issues") or [])
+    assert (run.stats or {}).get("issues") == ["data_licence_unavailable"]
+    assert batch_budget("daily").cap == 500
+    assert batch_budget("backfill").cap == 2000
 
 
 def test_task_without_database_url_raises_no_write() -> None:
