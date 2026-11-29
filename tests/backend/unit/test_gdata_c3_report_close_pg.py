@@ -49,16 +49,26 @@ def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
         pytest.skip("AIA_TEST_DATABASE_URL 未设置")
     url = make_url(configured_url)
     # GitHub Actions supplies its own loopback PostgreSQL service on 5432.
-    ports = {55432, 5432} if os.environ.get("GITHUB_ACTIONS") == "true" else {55432}
-    if (url.host, url.username) != ("127.0.0.1", "aia") or url.port not in ports or url.query:
+    endpoint = (url.port, url.database)
+    ci_service = os.environ.get("GITHUB_ACTIONS") == "true" and endpoint == (5432, "o67_aia_test")
+    if (
+        (url.host, url.username) != ("127.0.0.1", "aia")
+        or url.query
+        or (url.port != 55432 and not ci_service)
+    ):
         pytest.fail("G-DATA-C3 requires the isolated loopback PostgreSQL test service")
 
     name = "gdata_c3_" + uuid.uuid4().hex
     database = sql.Identifier(name)
     admin_url = url.set(drivername="postgresql")
-    with psycopg.connect(admin_url.render_as_string(hide_password=False), autocommit=True) as admin:
+    test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
+        {"hostaddr": "127.0.0.1"}
+    )
+    with psycopg.connect(
+        admin_url.render_as_string(hide_password=False), hostaddr="127.0.0.1", autocommit=True
+    ) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
-        engine = create_engine(url.set(drivername="postgresql+psycopg", database=name))
+        engine = create_engine(test_url)
         try:
             config = Config()
             config.set_main_option(
