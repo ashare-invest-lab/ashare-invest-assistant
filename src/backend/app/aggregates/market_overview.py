@@ -12,6 +12,7 @@ from sqlalchemy import Connection, DateTime, func, select
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
+from app.aggregates.market_limits import close_limit_counts
 from app.db.tables.market import (
     daily_bars,
     quotes_snapshot,
@@ -173,6 +174,8 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
             s.listing_status,
             s.list_date,
             s.delist_date,
+            s.board,
+            s.risk_flag,
         )
         .where(
             s.type == "stock",
@@ -344,9 +347,19 @@ def _row_metrics(
     return price, change, amount, suspended if isinstance(suspended, bool) else None, volume
 
 
-def _limit_counts(rows: list[object], close_mode: bool) -> tuple[int | None, int | None]:
+def _limit_counts(
+    rows: list[object],
+    close_mode: bool,
+    *,
+    conn: Connection | None = None,
+    stocks: Mapping[str, object] | None = None,
+    as_of: dt.datetime | None = None,
+) -> tuple[int | None, int | None]:
     if close_mode:
-        return None, None
+        if conn is None or stocks is None or as_of is None:
+            return None, None
+        counts = close_limit_counts(conn, rows=rows, stocks=stocks, as_of=as_of)
+        return counts if counts is not None else (None, None)
     up = down = 0
     usable = 0
     for row in rows:
@@ -513,7 +526,13 @@ def _overview(
         else:
             turnover += amount
     denominator = up + down + flat
-    limit_up, limit_down = _limit_counts([by_code[code] for code in sorted(observed)], close_mode)
+    limit_up, limit_down = _limit_counts(
+        [by_code[code] for code in sorted(observed)],
+        close_mode,
+        conn=conn,
+        stocks={str(_row_value(row, "code")): row for row in stocks} if close_mode else None,
+        as_of=query_as_of,
+    )
     breadth = (
         Breadth(
             up=up if denominator else None,
