@@ -22,6 +22,7 @@ from app.api.v1 import router
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.common.errors import install_exception_handlers
+from app.db.tables.market import quotes_snapshot
 
 OWNER, OTHER = uuid.UUID(int=711), uuid.UUID(int=712)
 CODE, ETF = "999991.SH", "999992.SH"
@@ -103,6 +104,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
                     if code in requested
                 ]
             )
+        if statement.get_final_froms() == [quotes_snapshot]:
+            # Empty realtime cache for the daily fallback path in quotes_read.read_quotes.
+            return Result([])
         if "market.daily_bars" in rendered:
             assert params["source_1"] == "mairui"
             assert params["adj_type_1"] == "none"
@@ -249,7 +253,8 @@ def test_registered_quotes_has_explicit_empty_fields_and_no_made_up_time(
         )
         assert item["data_status"] == "unavailable"
         assert item["gaps"][0]["reason"] == "no_source"
-    assert len(world.state.reads) == 3
+    assert len(world.state.reads) == 4
+    assert sum("market.quotes_snapshot" in sql for sql in world.state.reads) == 1
 
 
 def test_owner_query_cannot_borrow_another_users_active_licence(world: Any) -> None:
@@ -262,7 +267,11 @@ def test_owner_query_cannot_borrow_another_users_active_licence(world: Any) -> N
         response.json()["items"][0]["gaps"][0]["reason"] == "data_licence_unavailable"
     )
     assert len(world.state.reads) == 2
-    assert all("daily_bars" not in sql for sql in world.state.reads)
+    assert all(
+        table not in sql
+        for table in ("market.daily_bars", "market.quotes_snapshot")
+        for sql in world.state.reads
+    )
 
 
 @pytest.mark.parametrize(
@@ -391,7 +400,7 @@ def test_only_latest_eligible_bound_mairui_bar_is_used(world: Any) -> None:
     assert item["t"] == "2041-05-05T15:00:00+08:00"
     assert sum("market.daily_bars" in sql for sql in world.state.reads) == 1
     assert sum("market.trading_calendar" in sql for sql in world.state.reads) == 1
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
 
 
 @pytest.mark.parametrize(
@@ -426,7 +435,7 @@ def test_incomplete_latest_bar_falls_back_or_reports_no_source(world: Any, inval
         item[key] is None
         for key in ("price", "change_pct", "volume", "amount", "t", "data_as_of")
     )
-    assert len(world.state.reads) == 3
+    assert len(world.state.reads) == 4
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 
@@ -437,7 +446,11 @@ def test_no_active_licence_skips_even_existing_daily_bars(world: Any) -> None:
     assert item["data_status"] == "unavailable" and item["price"] is None
     assert item["gaps"][0]["reason"] == "data_licence_unavailable"
     assert len(world.state.reads) == 2
-    assert all("daily_bars" not in sql for sql in world.state.reads)
+    assert all(
+        table not in sql
+        for table in ("market.daily_bars", "market.quotes_snapshot")
+        for sql in world.state.reads
+    )
 
 
 @pytest.mark.parametrize("with_etf_bar", [False, True])
@@ -459,7 +472,8 @@ def test_mixed_codes_keep_deduplicated_request_order_with_one_daily_select(
     assert items[1]["price"] == "7.8750"
     assert sum("market.daily_bars" in sql for sql in world.state.reads) == 1
     assert sum("market.trading_calendar" in sql for sql in world.state.reads) == 1
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
+    assert sum("market.quotes_snapshot" in sql for sql in world.state.reads) == 1
 
 
 @pytest.mark.parametrize(
@@ -500,7 +514,7 @@ def test_intraday_complete_bar_falls_back_to_closed_day(
     assert item["gaps"][0]["reason"] == "no_source"
     assert item["price"] is None and item["t"] is None
     assert all(item[key] is None for key in ("change_pct", "volume", "amount", "data_as_of"))
-    assert len(world.state.reads) == 3
+    assert len(world.state.reads) == 4
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 
@@ -533,7 +547,7 @@ def test_intraday_fetch_is_not_a_close_even_after_beijing_1500(
     assert item["gaps"][0]["reason"] == "no_source"
     assert all(item[key] is None for key in ("price", "t", "data_as_of"))
     assert all(item[key] is None for key in ("change_pct", "volume", "amount"))
-    assert len(world.state.reads) == 3
+    assert len(world.state.reads) == 4
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 
