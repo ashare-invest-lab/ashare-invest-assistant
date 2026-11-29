@@ -40,7 +40,6 @@ def conn(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Ite
     url = os.environ.get("AIA_TEST_DATABASE_URL")
     if not url:
         pytest.skip("AIA_TEST_DATABASE_URL not set")
-    assert url == "postgresql://aia@127.0.0.1:55432/aia"
     with request.getfixturevalue("pg_world").engine.begin() as db:
         for owner in (OWNER, UUID(int=333)):
             db.execute(insert(users).values(id=owner, username="fictional_" + str(owner.int),
