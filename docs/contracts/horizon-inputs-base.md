@@ -190,7 +190,7 @@ C2 的新 items 包须含 schema_version、as_of、T、d（可空）、来源/�
 | 原表主键 | `code`、`trade_date`、`adj_type` | 三个 string，必填非空；trade_date 为 date 字符串 | `src/backend/app/db/tables/market.py:daily_bars.code`；`src/backend/app/db/tables/market.py:daily_bars.trade_date`；`src/backend/app/db/tables/market.py:daily_bars.adj_type`；`src/backend/app/db/tables/market.py:daily_bars/PrimaryKeyConstraint` |
 | 原表来源/证书旁证 | `source`、`source_licence_id` | string / UUID string 或 null；两项原列均可空 | `src/backend/app/db/tables/market.py:daily_bars.source`；`src/backend/app/db/tables/market.py:daily_bars.source_licence_id` |
 | 原表抓取旁证 | `fetched_at` | payload 为带时区时间字符串或 null（沿 §3.1）；原列非空 | `src/backend/app/db/tables/market.py:daily_bars.fetched_at` 调用 `_now`，由该函数设置 `nullable=False, default_now=True` |
-| 原表材料摘要 | `hash` | string，必填非空；覆盖字段集合未验证，算法/覆盖范围/序列化/验收由 T-B179 承接（tasks/T-B179.md） | 仅借名：`src/backend/app/db/tables/reviews.py:data_snapshots.items`；`src/backend/app/db/tables/reviews.py:data_snapshots.hash`；两列不能证明原材料 hash 规范 |
+| 原表材料摘要 | `hash` | string，必填非空；覆盖字段集合未验证，算法/覆盖范围/序列化/验收由 T-B179 承接（tasks/T-B179.md）。参考价的材料来源与版本绑定见 §3.5。 | 仅借名：`src/backend/app/db/tables/reviews.py:data_snapshots.items`；`src/backend/app/db/tables/reviews.py:data_snapshots.hash`；两列不能证明原材料 hash 规范 |
 | 持久化回执 | `persisted_receipt` | string，已可引用版本必填非空 | `app.features.horizon_sources:SourceVersion.persisted_receipt`（A0 草案，未验证）；`app.features.horizon_sources:permitted/persisted_receipt`（A0 草案，未验证） |
 
 这里区分原列形状与证据包约定：§3.1 的 payload.fetched_at 未知仍可 null，不改变 `market.daily_bars.fetched_at` 的 NOT NULL；原列默认 now() 不证明历史首次可见，不改库。`daily_bar.hash` 的覆盖字段集合无法从上述容器列及当前日线实现确认，延期由 T-B179 承接（tasks/T-B179.md），不能以任意非空字符串宣称材料校验完成。本次仅在仓库外提供 `/workspace/team/reports/T-A202-T-B179-draft.md` 供编排者建单，正式 tasks 文件尚未建立，承接及实现验收仍未完成；该缺口不由下文的 version_hash/proof_hash 规则代替。
@@ -281,6 +281,23 @@ C2 的新 items 包须含 schema_version、as_of、T、d（可空）、来源/�
 - horizon-hash-v1 校验上述固定向量、键顺序稳定、同一瞬时不同时区输入同摘要、无时区时间拒绝及 §3.1/§3.2 任一受覆盖成分变化会改变摘要；完整 version_hash/proof_hash 登记包向量由 b2a 实施补齐，未验证。
 - 原材料 hash 的字段清单、序列化与固定向量及逐字段变更/缺失/摘要不符拒绝验收由 T-B179 承接（tasks/T-B179.md）；正式建单和实现完成前仍标未验证，不以本节序列化示例冒充材料 hash 验收。
 - 不新增 kind/source CHECK；覆盖 vendor_factor 拒绝登记、b2a/b2b 职责边界，真实同源完成声明仍标未验证。
+
+### 3.5 参考价材料摘要与权威原价版本（G-DOC-refpx-材料）
+
+1. **共同材料摘要。** 将权威原价版本冻结的原价材料按 T-B179 规则计算摘要，存入该 `kind=daily_bar` 版本的 `payload.hash`。整包 `version_hash`、§3.1 的 `source_version`、`proof_hash`、`ex_rights` 的 `payload.snapshot_sha256` 和 `data_snapshots.hash` 均不得充当共同材料摘要，horizon-hash-v1 也不能代替本条核对。`market.daily_bars` 无摘要列及 `payload` 列，本单不新增列、不改 `upsert_daily_bars`。事后补入与原表材料无关或无法按同一规则从冻结材料重算的摘要，不能通过真实事件核对。
+2. **规范化规则。** 字段集合仍未验证。覆盖及排除字段、序列化、算法、64 位小写 hex 格式、固定向量，以及缺键、格式非法或重算不符即拒绝，均由 T-B179 定稿并实现验收。T-B179 落地前，缺 `payload.hash`、格式非法或无法按该规则从该版本的冻结材料重算对上，一律视为对不上。禁止以任意非空字符串或「整包 `version_hash` 加收盘价相等」替代材料摘要核对。
+3. **权威原价版本。** 事件前一交易日的参考价以 `app.horizon_input_versions` 中已登记的那条 `kind=daily_bar` 依赖为准。该行须同时满足 `payload.adj_type="none"` 且 `source_key="none"`、`payload.trade_date=data_date=事件前一交易日`、`available_at` 非空。来源限 `mairui`（scope `per_licence`）或合成 `fake`（scope `synthetic`），`tdx_local` 不得作为参考依赖。登记时，`payload` 中冻结的原价材料必须抄自当时绑定的 `market.daily_bars` 行（同一 `code`、`trade_date`、`adj_type=none`），且 `payload.hash` 必须等于按 T-B179 对该行冻结材料重算的摘要。原表主键行可被对账替换，替换不影响已登记版本。主线生产登记路径未找到，接线状态未验证。接线须遵守本条，禁止先登记缺摘要的正式参考版本再补。
+4. **事件与参考依赖绑定。** 沿 `_check_materials` 的 `bisect_left` 口径，对每个事件从因子 `payload.trade_dates` 中选严格早于 `ex_date` 的最后一个日期。`dependency_ids` 必须有且仅有一条 `kind=daily_bar` 且 `data_date` 等于该日的依赖，沿 `_raw_closes` 拒绝同日重复。该依赖的 `id` 即权威原价版本 ID。参考收盘沿 `_raw_closes` 取该行 `payload.close`，A1b 的 `compute_adjust_factors` 数值口径不变。事件与参考价同时可见的时刻沿 `_check_materials` 取两行 `available_at` 的最大值，仍须满足 §6 的历史时点核验。正式预跑脚本与正式取证必须按绑定 ID 读取版本并按 T-B179 重算核对其 `payload.hash`。找不到依赖、缺摘要或核对失败均挡住窗口。
+
+**主线现状。** `app.features.horizon_adjust_factors._raw_closes` 检查 `adj_type`、`close` 键、日期一致性和同日唯一性，`_legal_source` 检查来源与 scope。`register_version` 和 `produce_adjust_factors` 尚未校验参考行材料摘要。隔离 PG 测试 `tests/backend/unit/test_gdata_a1b_adjust_factors_pg.py` 的虚构 `dependency(..., kind="daily_bar")` 无 `payload.hash`，现可供因子登记及产出。后端补写后，相关夹具须带符合规则的虚构摘要，或明确仅用于负例或不受正式核对约束的合成路径。无摘要的夹具不能作为材料已核对的证据。
+
+**受影响入口与验收（L-042/043，后端与脚本待实现，未验证）。**
+
+- `kind=daily_bar` 参考版本登记须核对当时对应原表行的冻结材料，缺摘要、格式非法或重算不符即拒绝。验收须覆盖合法登记及对账替换后旧版本仍可按原材料重算。
+- `register_version` / `produce_adjust_factors` 须在正式因子登记／产出时拒绝参考依赖缺摘要、格式非法或重算不符。验收使用虚构夹具，合法摘要下因子数值沿用 A1b 口径。
+- 正式预跑脚本须在契约与后端补写落地后才接取证路径。验收须覆盖按绑定 ID 核对成功，以及缺依赖、缺摘要、格式非法或重算不符时挡住窗口。保留现有拦截，整包摘要和收盘价即使都相符也不能放行材料核对失败的窗口。
+
+REST 不升版，§7.1 四项操作口径照旧。合成离线演练不得标为「正式」。
 
 ## 4. A0 协议与 A1b 提供者（内部接口草案）
 
