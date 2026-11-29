@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, and_, exists, func, select
+from sqlalchemy import Connection, and_, case, exists, func, select
 from sqlalchemy.orm import aliased
 
 from app.auth.service import bj, latest_profile
@@ -124,11 +124,27 @@ def collect(
     n_trades, last_trade = conn.execute(
         select(func.count(), func.max(trades.c.created_at)).where(live)
     ).one()
+    visible_holding = holdings.c.retired_at.is_(None) & (holdings.c.rebuilt_at <= as_of)
+    visible_position = visible_holding & (holdings.c.quantity > 0)
+    missing_version = (
+        (holdings.c.retired_at > as_of)
+        | (holdings.c.rebuilt_at > as_of)
+        | holdings.c.rebuilt_at.is_(None)
+    )
+    # A visible positive proves existence even with missing versions in other accounts.
+    evidence_at = func.coalesce(
+        func.max(holdings.c.rebuilt_at).filter(visible_position),
+        case(
+            (
+                func.count().filter(missing_version) == 0,
+                func.max(holdings.c.rebuilt_at).filter(visible_holding),
+            )
+        ),
+    )
     rebuilt_at, position_count = conn.execute(
-        select(func.max(holdings.c.rebuilt_at), func.count().filter(holdings.c.quantity > 0)).where(
+        select(evidence_at, func.count().filter(visible_position)).where(
             holdings.c.account_id.in_(acc_ids),
             holdings.c.security_code == code,
-            holdings.c.retired_at.is_(None),
         )
     ).one()
     if "user.has_position" in vals and rebuilt_at is not None and rebuilt_at <= as_of:

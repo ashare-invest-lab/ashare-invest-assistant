@@ -242,6 +242,8 @@ def _fit(
                 holdings.c.security_code == code,
                 holdings.c.retired_at.is_(None),
                 holdings.c.quantity > 0,
+                holdings.c.rebuilt_at.is_not(None),
+                holdings.c.rebuilt_at <= as_of,
             )
         ).one()
         if qty:
