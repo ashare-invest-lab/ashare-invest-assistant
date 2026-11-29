@@ -7,7 +7,7 @@ import { noteServerDate } from '../lib/serverClock';
 import { useCursorPages } from '../lib/cursorPaging';
 import type {
   AdminUser, AdminUserPatch, BrokerAccount, BrokerAccountCreate, ImportBatch, ImportBatchSummary, ImportConfirmRequest, ImportConfirmResponse,
-  ImportFinding, ImportKind, ImportOptions, ImportRow, ImportUploadResponse, LoginRequest, LoginResponse, Profile, ProfileInput, Reconciliation,
+  ImportCoverageOptions, ImportFinding, ImportOptions, ImportPreviewRow, ImportUploadResponse, LoginRequest, LoginResponse, Profile, ProfileInput, Reconciliation,
   RegisterRequest, RegisterResponse, ResolveFindingRequest, Trade, TradeCreate,
 } from './accountTypes';
 import type { AccountStatus } from './enums';
@@ -103,8 +103,8 @@ export function usePatchAdminUser() {
 }
 
 // ---------------- §7.2 账户、成交 ----------------
-export const useAccounts = () =>
-  useQuery({ queryKey: ak.accounts, queryFn: ({ signal }) => apiGet<Paged<BrokerAccount>>('/accounts', { limit: 50 }, signal) });
+export const useAccounts = (enabled = true) =>
+  useQuery({ queryKey: ak.accounts, queryFn: ({ signal }) => apiGet<Paged<BrokerAccount>>('/accounts', { limit: 50 }, signal), enabled });
 export function useCreateAccount() {
   const qc = useQueryClient();
   return useMutation({ mutationFn: (b: BrokerAccountCreate) => apiPost<BrokerAccount>('/accounts', b), onSuccess: () => qc.invalidateQueries({ queryKey: ak.accounts }) });
@@ -156,14 +156,23 @@ export const useImports = (accountId: string | undefined) =>
     idOf: importBatchId,
   });
 
+type UploadImportRequest = { file: File; account_id: string } & (
+  | { kind: 'trades' }
+  | { kind: 'positions'; snapshot_as_of: string | null }
+  | ({ kind: 'cash_movements' } & ImportCoverageOptions)
+);
 export const useUploadImport = () =>
   useMutation({
-    mutationFn: (v: { file: File; account_id: string; kind: ImportKind; snapshot_as_of: string | null }) => {
+    mutationFn: (v: UploadImportRequest) => {
       const f = new FormData();
       f.append('file', v.file);
       f.append('account_id', v.account_id);
       f.append('kind', v.kind);
-      if (v.snapshot_as_of) f.append('snapshot_as_of', v.snapshot_as_of);
+      if (v.kind === 'positions' && v.snapshot_as_of) f.append('snapshot_as_of', v.snapshot_as_of);
+      if (v.kind === 'cash_movements' && v.coverage_from && v.coverage_to) {
+        f.append('coverage_from', v.coverage_from);
+        f.append('coverage_to', v.coverage_to);
+      }
       return apiUpload<ImportUploadResponse>('/imports', f);
     },
   });
@@ -184,9 +193,9 @@ export interface RowFilter { status?: string; code?: string; dedup_status?: stri
  * 前端对这两种状态不再请求逐行预览，计数一律取批次头 stats。只有 previewed 才有可看的预览行。
  */
 export const rowsAvailable = (status: ImportBatch['status']) => status === 'previewed';
-const importRowId = (row: ImportRow) => String(row.row_no);
+const importRowId = (row: ImportPreviewRow) => String(row.row_no);
 export const useImportRows = (id: string | null, enabled: boolean, f: RowFilter) =>
-  useCursorPages<ImportRow>({
+  useCursorPages<ImportPreviewRow>({
     queryKey: ak.rows(id ?? '', JSON.stringify(f)),
     path: `/imports/${encodeURIComponent(id ?? '')}/rows`,
     params: { ...f },
@@ -206,7 +215,22 @@ function useBatchMutation<V, R>(fn: (id: string, v: V) => Promise<R>) {
   });
 }
 const p = (id: string, rest = '') => `/imports/${encodeURIComponent(id)}${rest}`;
-export const useImportOptions = () => useBatchMutation((id, v: ImportOptions) => apiPut<{ status: 'parsing' }>(p(id, '/options'), v));
+export function useImportOptions() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, v }: { id: string; v: ImportOptions }) => apiPut<{ status: 'parsing' }>(p(id, '/options'), v),
+    onSuccess: ({ status }, { id }) => {
+      qc.setQueryData<ImportBatch>(ak.batch(id), (old) => old ? { ...old, status } : old);
+      const rows = { queryKey: [...ak.batch(id), 'rows'] };
+      void qc.cancelQueries(rows);
+      qc.removeQueries(rows);
+    },
+    onSettled: (_r, _e, { id }) => {
+      void qc.invalidateQueries({ queryKey: ak.batch(id), exact: true });
+      void qc.invalidateQueries({ queryKey: ['imports'] });
+    },
+  });
+}
 export const useResolveFinding = () =>
   useBatchMutation((id, v: ResolveFindingRequest & { finding_id: string }) =>
     apiPost<ImportFinding>(p(id, `/findings/${encodeURIComponent(v.finding_id)}/resolve`), { choice: v.choice, reason: v.reason }));
@@ -215,8 +239,11 @@ export function useConfirmImport() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ id, body, key }: { id: string; body: ImportConfirmRequest; key: string }) => apiPost<ImportConfirmResponse>(p(id, '/confirm'), body, { idempotencyKey: key }),
+    onSuccess: ({ status }, { id }) => {
+      if (status === 'committed') qc.setQueryData<ImportBatch>(ak.batch(id), (old) => old ? { ...old, status } : old);
+    },
     onSettled: (_r, _e, { id }) => {
-      void qc.invalidateQueries({ queryKey: ['import', id] });
+      void qc.invalidateQueries({ queryKey: ak.batch(id), exact: true });
       void qc.invalidateQueries({ queryKey: ['imports'] });
       void qc.invalidateQueries({ queryKey: ['trades'] });
       void qc.invalidateQueries({ queryKey: ['reconciliation'] });

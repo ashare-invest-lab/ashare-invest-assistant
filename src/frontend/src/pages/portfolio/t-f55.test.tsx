@@ -1,16 +1,19 @@
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
-import type { ImportRow } from '../../api/accountTypes';
+import type { ImportBatch, ImportPreviewRow, ImportRow } from '../../api/accountTypes';
 import { errorBody } from '../../mocks/handlerUtils';
-import { uid } from '../../mocks/fixtures';
+import { ACCOUNT_ID, uid } from '../../mocks/fixtures';
 import { server } from '../../mocks/server';
-import { computeStats, finding, state } from '../../mocks/session';
+import { computeStats, emptyStats, finding, publicBatch, SECOND_ACCOUNT_ID, state } from '../../mocks/session';
 import { ImportWizardPage } from './ImportWizardPage';
 
 const ROWS = '/api/v1/imports/:id/rows';
+const BATCH = '/api/v1/imports/:id';
+const IMPORTS = '/api/v1/imports';
 
 function seed(count = 201) {
   const batch = state.batches[0];
@@ -25,13 +28,14 @@ function seed(count = 201) {
   return batch;
 }
 
-function mount(batchId: string) {
+function mount(batchId: string, search?: string) {
   // 直接挂载现有页面，避免其他页面与懒加载初始化影响定向测试。
   const client = makeQueryClient(true);
   const router = createMemoryRouter([
+    { path: '/portfolio/import', element: <ImportWizardPage /> },
     { path: '/portfolio/import/:batchId', element: <ImportWizardPage /> },
     { path: '/portfolio', element: <div>导入记录</div> },
-  ], { initialEntries: [`/portfolio/import/${batchId}`] });
+  ], { initialEntries: [search === undefined ? `/portfolio/import/${batchId}` : `/portfolio/import${search}`] });
   render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
   return router;
 }
@@ -200,5 +204,297 @@ describe('T-F55 导入预览服务端分页', () => {
     expect(readRows).not.toHaveBeenCalled();
     expect(screen.queryByTestId('rows-table')).not.toBeInTheDocument();
     expect(screen.queryByTestId('import-rows-pager')).not.toBeInTheDocument();
+  });
+});
+
+const from = '2026-03-02';
+const to = '2026-03-04';
+const batchId = uid(525);
+const range = { from, to, source: 'declared' } as const;
+const csv = '发生日期,业务名称,发生金额\n2026-03-02,银行转证券,100.00\n';
+
+function cashBatch(overrides: Partial<ImportBatch> = {}): ImportBatch {
+  return {
+    ...publicBatch(seed(0)), batch_id: batchId, account_id: SECOND_ACCOUNT_ID, kind: 'cash_movements',
+    parser_id: 'cash_movements_csv_v1', coverage: range, detected_columns: [], mapping: null, ...overrides,
+  };
+}
+
+function trackUpload(reply: () => Response) {
+  const uploads: FormData[] = [];
+  server.use(http.post(IMPORTS, async ({ request }) => {
+    uploads.push(await request.formData());
+    return reply();
+  }));
+  return uploads;
+}
+
+const uploaded = () => HttpResponse.json({ batch_id: batchId, status: 'uploaded', file_findings: [] }, { status: 201 });
+
+async function selectFile() {
+  const dragger = screen.getByText('把 .txt / .csv 文件拖到这里，或点击选择');
+  fireEvent.drop(dragger, { dataTransfer: { files: [new File([csv], '虚构导入.csv', { type: 'text/csv' })], types: ['Files'] } });
+  await waitFor(() => expect(screen.getByTestId('upload-submit')).toBeEnabled());
+}
+
+function enterDate(input: HTMLElement, value: string) {
+  fireEvent.focus(input);
+  fireEvent.change(input, { target: { value } });
+  fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
+  fireEvent.keyUp(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
+}
+
+function confirmSuccess(count: number) {
+  return HttpResponse.json({
+    status: 'committed',
+    written: { trades: 0, events: 0, snapshot_positions: 0, cash_movements: count },
+    reconciliation: null,
+  });
+}
+
+function trackConfirm(reply: (attempt: number) => Response) {
+  const calls: { body: unknown; key: string | null }[] = [];
+  server.use(http.post(`${BATCH}/confirm`, async ({ request }) => {
+    calls.push({ body: await request.json(), key: request.headers.get('Idempotency-Key') });
+    return reply(calls.length);
+  }));
+  return calls;
+}
+
+function showBatch(batch: ImportBatch) {
+  server.use(
+    http.get(BATCH, () => HttpResponse.json(batch)),
+    http.get(ROWS, () => HttpResponse.json({ items: [], next_cursor: null })),
+  );
+  return mount(batch.batch_id);
+}
+
+describe('资金流水逐入口验收（虚构夹具）', () => {
+  beforeEach(async () => {
+    // 与 fetch 的 FormData 实现配套，避免 jsdom File 无法序列化 multipart。
+    const nodeForm = await new Response('a=1', { headers: { 'content-type': 'application/x-www-form-urlencoded' } }).formData();
+    vi.stubGlobal('FormData', nodeForm.constructor);
+    vi.stubGlobal('File', NodeFile);
+    vi.stubGlobal('Blob', NodeBlob);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('选择资金流水并上传成对覆盖，轮询后展示账户、区间、明细、分页和提示处理', async () => {
+    const duplicate = finding('IMPORT_DUPLICATE_IN_DB', { row_no: 2, params: { batch_id: uid(524) } });
+    duplicate.resolution_choices = [];
+    const action = finding('IMPORT_ENCODING_LOW_CONFIDENCE', { params: { encoding: 'utf-8', confidence: 0.6 } });
+    const batch = cashBatch({ file_findings: [action], stats: { ...emptyStats(), rows: 2, warning: 1, ok: 1, duplicate_in_db: 1 } });
+    const first: ImportPreviewRow = {
+      row_no: 2, kind: 'cash_movement', status: 'warning', dedup_status: 'duplicate_in_db', findings: [duplicate],
+      raw_masked: '仅掩码字段',
+      normalized: { occurred_on: from, occurred_time: '09:05:00', kind: 'deposit', amount: '12345678901234.1234', balance_after: '12345678901240.5678', biz_type_raw: '银行转证券' },
+    };
+    const second: ImportPreviewRow = {
+      ...first, row_no: 3, status: 'ok', dedup_status: 'new', findings: [],
+      raw_masked: '第二页掩码字段',
+      normalized: { occurred_on: to, occurred_time: null, kind: 'withdraw', amount: '0.10', balance_after: null, biz_type_raw: '证券转银行' },
+    };
+    const polls: number[] = [];
+    const cursors: (string | null)[] = [];
+    const resolutions: unknown[] = [];
+    const uploads = trackUpload(uploaded);
+    server.use(
+      http.get(BATCH, () => {
+        polls.push(performance.now());
+        const status = polls.length === 1 ? 'uploaded' : polls.length === 2 ? 'parsing' : 'previewed';
+        return HttpResponse.json({ ...batch, status });
+      }),
+      http.get(ROWS, ({ request }) => {
+        const cursor = new URL(request.url).searchParams.get('cursor');
+        cursors.push(cursor);
+        const row = cursor ? second : first;
+        return HttpResponse.json({ items: [{ ...row, raw: '不应展示的虚构字段' }], next_cursor: cursor ? null : 'cash+/=2' });
+      }),
+      http.post(`${BATCH}/findings/:findingId/resolve`, async ({ request, params }) => {
+        resolutions.push([params.findingId, await request.json()]);
+        return HttpResponse.json(action);
+      }),
+    );
+    const router = mount(batchId, `?account_id=${SECOND_ACCOUNT_ID}`);
+    const kind = await screen.findByRole('radio', { name: '资金流水' });
+    expect(kind).not.toBeChecked();
+    fireEvent.click(kind);
+    const start = await screen.findByLabelText('覆盖起始日');
+    expect(screen.queryByText(/持仓快照时间/)).not.toBeInTheDocument();
+    await selectFile();
+    enterDate(start, from);
+    fireEvent.click(screen.getByTestId('upload-submit'));
+    expect(await screen.findByText('请同时填写覆盖起始日和结束日')).toBeInTheDocument();
+    expect(uploads).toHaveLength(0);
+    enterDate(screen.getByLabelText('覆盖结束日'), to);
+    fireEvent.click(screen.getByTestId('upload-submit'));
+    expect(await screen.findByRole('heading', { name: '资金流水' })).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe(`/portfolio/import/${batchId}`);
+    expect(Object.fromEntries(uploads[0].entries())).toEqual({
+      file: expect.objectContaining({ name: '虚构导入.csv', size: new TextEncoder().encode(csv).byteLength }),
+      account_id: SECOND_ACCOUNT_ID, kind: 'cash_movements', coverage_from: from, coverage_to: to,
+    });
+    const details = screen.getByTestId('cash-batch-details');
+    for (const t of ['备用账户（示例）', from, to, '声明']) expect(within(details).getByText(t)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId('batch-status')).toHaveTextContent('解析中'), { timeout: 2000 });
+    expect(cursors).toEqual([]);
+    const more = await screen.findByTestId('import-rows-pager-more', {}, { timeout: 2500 });
+    expect(polls[1] - polls[0]).toBeGreaterThanOrEqual(1000);
+    expect(polls[2] - polls[1]).toBeGreaterThanOrEqual(1000);
+    expect(screen.getByTestId('import-stats')).toHaveTextContent('跨批重复 1');
+    const table = screen.getByTestId('rows-table');
+    for (const t of [from, '09:05:00', '银证转入', '银行转证券', '12345678901234.1234', '12345678901240.5678', '仅掩码字段', '跨批重复，确认时写入本批副本']) {
+      expect(within(table).getByText(t)).toBeInTheDocument();
+    }
+    expect(table).not.toHaveTextContent('不应展示的虚构字段');
+    expect(within(table).queryByText(/账号/)).not.toBeInTheDocument();
+    fireEvent.click(more);
+    const secondRow = await within(table).findByRole('row', { name: /银证转出/ });
+    expect(within(secondRow).getAllByText('—')).toHaveLength(2);
+    expect(secondRow).toHaveTextContent('0.10');
+    expect(cursors).toEqual([null, 'cash+/=2']);
+    const item = within(screen.getByTestId('file-findings')).getByTestId(`finding-${action.id}`);
+    fireEvent.click(within(item).getByTestId(`resolve-${action.id}`));
+    await waitFor(() => expect(resolutions).toEqual([[action.id, { choice: action.default_resolution, reason: null }]]));
+  }, 8000);
+
+  it.each([
+    ['cash_movements', '资金流水', null],
+    ['trades', '交割单 / 成交明细', null],
+    ['positions', '持仓快照', '2026-03-02 09:00'],
+  ] as const)('预选 %s 可上传，只有持仓携带快照时间', async (kind, label, snapshot) => {
+    const uploads = trackUpload(uploaded);
+    server.use(http.get(BATCH, () => HttpResponse.json(cashBatch({ kind, coverage: null, status: 'failed' }))));
+    mount(batchId, `?kind=${kind}`);
+    expect(await screen.findByRole('radio', { name: label })).toBeChecked();
+    if (snapshot) enterDate(await screen.findByLabelText(/持仓快照时间/), snapshot);
+    await selectFile();
+    fireEvent.click(screen.getByTestId('upload-submit'));
+    await screen.findByTestId('import-batch');
+    expect(Object.fromEntries(uploads[0])).toEqual({
+      file: expect.objectContaining({ name: '虚构导入.csv' }), account_id: ACCOUNT_ID, kind,
+      ...(snapshot ? { snapshot_as_of: '2026-03-02T09:00:00+08:00' } : {}),
+    });
+  });
+
+  it('推断覆盖需单独确认，原请求重试复用幂等键，提交后展示资金流水计数', async () => {
+    const b = cashBatch({ coverage: { ...range, source: 'inferred' } });
+    const calls = trackConfirm((attempt) => {
+      if (attempt === 1) return HttpResponse.json(errorBody('HTTP_ERROR', '虚构暂时错误'), { status: 503 });
+      b.status = 'committed';
+      return confirmSuccess(2);
+    });
+    showBatch(b);
+    const box = await screen.findByRole('checkbox', { name: /确认推断覆盖区间.*2026-03-02.*2026-03-04/ });
+    expect(within(screen.getByTestId('cash-batch-details')).getByText('推断')).toBeInTheDocument();
+    const confirm = screen.getByTestId('confirm-import');
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(calls).toEqual([]);
+    fireEvent.click(box);
+    fireEvent.click(confirm);
+    expect(await within(screen.getByTestId('confirm-panel')).findByRole('alert')).toHaveTextContent('写入失败');
+    fireEvent.click(confirm);
+    expect(await screen.findByTestId('import-done')).toHaveTextContent('写入资金流水 2 条');
+    expect(calls).toEqual(Array.from({ length: 2 }, () => ({
+      body: { mode: 'all', acknowledge_warnings: false, acknowledge_coverage: true }, key: expect.any(String),
+    })));
+    expect(calls[1].key).toBe(calls[0].key);
+    expect(screen.queryByText(/查看对账|对账结果/)).not.toBeInTheDocument();
+  });
+
+  it('声明覆盖的仅表头批次提示警告，接受后成功写入零条', async () => {
+    const b = cashBatch({ file_findings: [finding('IMPORT_NO_DATA_ROWS')] });
+    const calls = trackConfirm((attempt) => {
+      if (attempt === 1) return HttpResponse.json(errorBody('IMPORT_WARNINGS_UNACKNOWLEDGED', '请核对警告', { codes: ['IMPORT_NO_DATA_ROWS'] }), { status: 422 });
+      b.status = 'committed';
+      return confirmSuccess(0);
+    });
+    showBatch(b);
+    expect(await screen.findByText(/只有表头，没有数据行/)).toBeInTheDocument();
+    expect(screen.queryByTestId('ack-coverage')).not.toBeInTheDocument();
+    const confirm = screen.getByTestId('confirm-import');
+    fireEvent.click(confirm);
+    expect(within(await screen.findByTestId('confirm-error')).getByRole('link', { name: '接受默认处理' })).toHaveAttribute('href', '#acknowledge_warnings');
+    expect(screen.getByTestId('ack-warnings')).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.click(screen.getByTestId('ack-warnings'));
+    fireEvent.click(confirm);
+    expect(await screen.findByTestId('import-done')).toHaveTextContent('写入资金流水 0 条');
+    expect(calls.map(({ body }) => body)).toEqual([false, true].map((acknowledge_warnings) => ({ mode: 'all', acknowledge_warnings })));
+    expect(calls[1].key).not.toBe(calls[0].key);
+    expect(screen.queryByText(/查看对账|对账结果/)).not.toBeInTheDocument();
+  });
+
+  it('上传 422 显示文件级 findings 并停留上传页', async () => {
+    const f = finding('IMPORT_EMPTY_FILE');
+    trackUpload(() => HttpResponse.json(errorBody('IMPORT_FILE_ERRORS', '上传被拒绝', { findings: [f] }), { status: 422 }));
+    const router = mount(batchId, '?kind=cash_movements');
+    await screen.findByRole('radio', { name: '资金流水' });
+    await selectFile();
+    fireEvent.click(screen.getByTestId('upload-submit'));
+    expect(within(await screen.findByTestId('upload-file-errors')).getByTestId(`finding-${f.id}`)).toHaveTextContent('空文件');
+    expect(router.state.location.pathname).toBe('/portfolio/import');
+    expect(screen.getByTestId('import-upload')).toBeInTheDocument();
+  });
+
+  it('解析 failed 显示文件提示和批次计数，不拉行，可调整解析器和成对覆盖', async () => {
+    const f = finding('IMPORT_REQUIRED_COLUMN_MISSING', { params: { columns: '发生金额' } });
+    const mapping = { 示例列: 'amount' };
+    const batch = cashBatch({ status: 'failed', file_findings: [f], stats: { ...emptyStats(), rows: 3, error: 2 }, detected_columns: Object.keys(mapping), mapping });
+    const readRows = vi.fn();
+    const options: unknown[] = [];
+    server.use(
+      http.get(BATCH, () => HttpResponse.json(batch)),
+      http.get(ROWS, () => { readRows(); return HttpResponse.json({ items: [], next_cursor: null }); }),
+      http.put(`${BATCH}/options`, async ({ request }) => {
+        options.push(await request.json());
+        return HttpResponse.json({ status: 'parsing' }, { status: 202 });
+      }),
+    );
+    mount(batchId);
+    expect(await screen.findByTestId('batch-status')).toHaveTextContent('解析失败');
+    expect(screen.getByTestId('file-findings')).toHaveTextContent('发生金额');
+    expect(screen.getByTestId('import-stats')).toHaveTextContent('错误 2');
+    expect(screen.getByTestId('import-stats')).toHaveTextContent('共 3 行');
+    expect(screen.queryByTestId('rows-table')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('confirm-panel')).not.toBeInTheDocument();
+    expect(readRows).not.toHaveBeenCalled();
+    const form = screen.getByTestId('options-form');
+    fireEvent.mouseDown(within(screen.getByTestId('parser-select')).getByRole('combobox'));
+    const menu = await screen.findByRole('listbox');
+    expect(within(menu).getAllByRole('option').map((o) => o.textContent)).toEqual(['tdx_cash_movements_v1', 'cash_movements_csv_v1']);
+    fireEvent.click(screen.getByText('通达信资金流水（tdx_cash_movements_v1）'));
+    expect(within(form).getByText('amount')).toBeInTheDocument();
+    enterDate(within(form).getByLabelText('覆盖结束日'), from);
+    fireEvent.click(within(form).getByTestId('reparse'));
+    await waitFor(() => expect(options).toEqual([{
+      encoding_override: null, parser_id: 'tdx_cash_movements_v1', mapping,
+      coverage_from: from, coverage_to: from,
+    }]));
+    expect(readRows).not.toHaveBeenCalled();
+  });
+
+  it('确认拒绝定位覆盖字段和问题行，部分确认留在预览并提示核对覆盖区间', async () => {
+    const b = cashBatch({ stats: { ...emptyStats(), rows: 3, error: 1 } });
+    const bad = finding('IMPORT_INVALID_NUMBER', { row_no: 3, field: 'amount', params: { field: 'amount', value: '虚构无效金额' } });
+    const calls = trackConfirm((attempt) => attempt === 1
+      ? HttpResponse.json(errorBody('VALIDATION_ERROR', '覆盖结束日无效', { fields: [{ field: 'coverage_to', issue: 'invalid' }] }), { status: 400 })
+      : HttpResponse.json(errorBody('IMPORT_ROW_ERRORS', '覆盖区间内仍有错误行', { error_rows: [3], findings: [bad] }), { status: 422 }));
+    const router = showBatch(b);
+    const confirm = await screen.findByTestId('confirm-import');
+    expect(screen.getByRole('radio', { name: '只写入有效行' })).toBeChecked();
+    fireEvent.click(confirm);
+    const error = await screen.findByTestId('confirm-error');
+    const link = within(error).getByRole('link', { name: '覆盖结束日' });
+    expect(link).toHaveAttribute('href', '#coverage_to');
+    expect(document.getElementById('coverage_to')).toHaveTextContent(to);
+    fireEvent.click(confirm);
+    expect(await within(error).findByText('第 3 行')).toBeInTheDocument();
+    expect(error).toHaveTextContent('虚构无效金额');
+    expect(error).toHaveTextContent('请核对覆盖区间');
+    expect(error).toHaveTextContent('只写入有效行也会被拒绝');
+    expect(calls.map(({ body }) => body)).toEqual(Array.from({ length: 2 }, () => ({ mode: 'valid_rows_only', acknowledge_warnings: false })));
+    expect(router.state.location.pathname).toBe(`/portfolio/import/${batchId}`);
+    expect(screen.getByTestId('batch-status')).toHaveTextContent('待确认');
   });
 });
