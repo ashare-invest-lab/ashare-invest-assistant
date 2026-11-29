@@ -84,6 +84,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_consumer_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "tmp_path", "Redis fake"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "PGHOST", "real PG", "worker _engines singleton"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_http_budget_t_t73.py", "group": "serial_pg", "keywords": ["temp_db->_open_temp_db", "PGHOST", "real PG", "tmp_path", "monkeypatch.setenv"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_late_history_c2.py", "group": "serial_pg", "keywords": ["late->history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
@@ -191,6 +192,7 @@ tests:
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "CREATE DATABASE per test", "alembic upgrade"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1b_completion_evidence_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata and purge wiring", "no IO"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1b_completion_evidence_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "CREATE DATABASE per test", "synthetic evidence"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tt110_reviews_v1_v4.py", "group": "parallel", "keywords": ["in-memory fake Engine/Connection", "network denied", "synthetic UUID/security code", "no PG/Redis/docker/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt119_daily_usable_http.py", "group": "parallel", "keywords": ["虚构夹具", "禁网", "create_app", "四功能 HTTP 矩阵"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt112_restrictions_r1_r6.py", "group": "parallel", "keywords": ["synthetic fixtures", "fake connection", "no network", "no PG/Redis/market-data calls"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt111_a216_market_caliber.py", "group": "parallel", "keywords": ["synthetic fixtures", "no network", "no PG/Redis/market-data calls"], "unverified": false}
