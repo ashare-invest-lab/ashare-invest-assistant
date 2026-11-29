@@ -55,7 +55,13 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     return state
 
 
-def fetch(world: Any, kind: str = "daily", window: int | None = None) -> int:
+def fetch(
+    world: Any,
+    kind: str = "daily",
+    window: int | None = None,
+    *,
+    grant_reader: ingest.GrantReader | None = None,
+) -> int:
     return ingest.fetch_mairui_daily_bars(
         object(),
         trade_date=DAY,
@@ -63,7 +69,7 @@ def fetch(world: Any, kind: str = "daily", window: int | None = None) -> int:
         batch_kind=kind,
         window_trading_days=window,
         transport=world.transport,
-        grant_reader=world.grant,
+        grant_reader=world.grant if grant_reader is None else grant_reader,
         clock=lambda: NOW,
         stop_path=world.root / "STOP",
         halt_path=world.root / "HALTED",
@@ -73,15 +79,18 @@ def fetch(world: Any, kind: str = "daily", window: int | None = None) -> int:
 def test_c2_removes_unlimited_and_keeps_both_effective_defaults_closed(
     world: Any,
 ) -> None:
+    """Both open limits still require a grant before any transport call."""
     assert not hasattr(ingest, "DAILY_BARS_HTTP_UNLIMITED")
     assert not hasattr(ingest, "DAILY_BARS_HTTP_LIMIT")
-    assert ingest.DAILY_BARS_BATCH_LIMIT == ingest.DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
-    assert fetch(world) == 0
-    assert fetch(world, "backfill") == 0
+    assert ingest.DAILY_BARS_BATCH_LIMIT == 500
+    assert ingest.DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
+    assert fetch(world, grant_reader=lambda: None) == 0
+    assert fetch(world, "backfill", grant_reader=lambda: None) == 0
     assert world.grants == world.calls == []
-    assert all(
-        "daily_bars_http_budget_unset" in run["stats"]["issues"] for run in world.runs
-    )
+    assert len(world.runs) == 2
+    for run in world.runs:
+        assert run["status"] == "skipped"
+        assert "data_licence_unavailable" in run["stats"]["issues"]
 
 
 @pytest.mark.parametrize(

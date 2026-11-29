@@ -13,26 +13,32 @@ import inspect
 import operator
 import socket
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy import DateTime
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import (
-    BooleanClauseList,
+    BinaryExpression,
     BindParameter,
+    BooleanClauseList,
+    Cast,
     False_,
     Grouping,
     Null,
     True_,
     UnaryExpression,
 )
+from sqlalchemy.sql.functions import Function
+from sqlalchemy.sql.selectable import ScalarSelect, Select
 
 from app.aggregates import models as aggregate_models
 from app.api.v1 import aggregates as routes
@@ -150,7 +156,12 @@ def _record(table: object, values: Mapping[str, object]) -> dict[tuple[tuple[obj
     }
 
 
-def _expression_value(expression: object, values: Mapping[tuple[tuple[object, object], str], object]) -> object:
+FixtureValues = Mapping[tuple[tuple[object, object], str], object]
+
+
+def _expression_value(
+    expression: object, values: FixtureValues, source_rows: Sequence[FixtureValues] | None = None
+) -> object:
     if isinstance(expression, Null):
         return None
     if isinstance(expression, True_):
@@ -160,9 +171,58 @@ def _expression_value(expression: object, values: Mapping[tuple[tuple[object, ob
     if isinstance(expression, BindParameter):
         return expression.value
     if isinstance(expression, Grouping):
-        return _expression_value(expression.element, values)
-    if isinstance(expression, UnaryExpression):
-        return _expression_value(expression.element, values)
+        return _expression_value(expression.element, values, source_rows)
+    if isinstance(expression, Cast) and isinstance(expression.type, DateTime) and not expression.type.timezone:
+        day = _expression_value(expression.clause, values)
+        if day is None:
+            return None
+        if type(day) is dt.date:
+            return dt.datetime.combine(day, dt.time.min)
+    if isinstance(expression, BinaryExpression) and expression.operator is operators.add:
+        timestamp = _expression_value(expression.left, values)
+        offset = _expression_value(expression.right, values)
+        if timestamp is None or offset is None:
+            return None
+        if isinstance(timestamp, dt.datetime) and isinstance(offset, dt.timedelta):
+            return timestamp + offset
+    if isinstance(expression, Function) and expression.name == "timezone" and not expression.packagenames:
+        zone_expr, timestamp_expr = expression.clauses
+        zone = _expression_value(zone_expr, values)
+        timestamp = _expression_value(timestamp_expr, values)
+        if zone == "Asia/Shanghai":
+            if timestamp is None:
+                return None
+            if isinstance(timestamp, dt.datetime) and timestamp.tzinfo is None:
+                return timestamp.replace(tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
+    if isinstance(expression, ScalarSelect):
+        statement = expression.element
+        selected = list(statement.selected_columns)
+        if (
+            source_rows is not None
+            and (_table_key(daily_bars), "trade_date") in values
+            and isinstance(statement, Select)
+            and len(selected) == 1
+            and isinstance(aggregate := selected[0], Function)
+            and aggregate.name == "max"
+            and not aggregate.packagenames
+            and len(aggregate.clauses) == 1
+            and next(iter(aggregate.clauses)) is daily_bars.c.trade_date
+            and statement.get_final_froms() == [daily_bars]
+            and not statement._group_by_clauses
+            and not statement._having_criteria
+            and statement._limit_clause is None
+            and statement._offset_clause is None
+            and statement._fetch_clause is None
+        ):
+            return max(
+                (
+                    day
+                    for row in source_rows
+                    if all(_matches(clause, row) for clause in statement._where_criteria)
+                    and (day := _expression_value(daily_bars.c.trade_date, row)) is not None
+                ),
+                default=None,
+            )
     table = getattr(expression, "table", None)
     name = getattr(expression, "name", None)
     if table is not None and name is not None:
@@ -173,21 +233,28 @@ def _expression_value(expression: object, values: Mapping[tuple[tuple[object, ob
     raise AssertionError(f"unsupported fixture SQL value: {expression!r}")
 
 
-def _matches(expression: object, values: Mapping[tuple[tuple[object, object], str], object]) -> bool:
+def _matches(
+    expression: object, values: FixtureValues, source_rows: Sequence[FixtureValues] | None = None
+) -> bool:
     if isinstance(expression, BooleanClauseList):
-        parts = [_matches(part, values) for part in expression.clauses]
+        parts = [_matches(part, values, source_rows) for part in expression.clauses]
         if expression.operator is operators.and_:
             return all(parts)
         if expression.operator is operators.or_:
             return any(parts)
         raise AssertionError(f"unsupported fixture boolean operator: {expression.operator!r}")
-    if isinstance(expression, UnaryExpression):
-        if expression.operator is operators.inv:
-            return not _matches(expression.element, values)
-        return bool(_expression_value(expression, values))
-    left = _expression_value(expression.left, values)
-    right = _expression_value(expression.right, values)
+    if isinstance(expression, UnaryExpression) and expression.operator is operators.inv:
+        return not _matches(expression.element, values, source_rows)
+    if not isinstance(expression, BinaryExpression):
+        raise AssertionError(f"unsupported fixture SQL predicate: {expression!r}")
+    left = _expression_value(expression.left, values, source_rows)
+    right = _expression_value(expression.right, values, source_rows)
     operation = expression.operator
+    if isinstance(expression.right, ScalarSelect):
+        if operation is operators.in_op:
+            # max() returns a single NULL when there are no matching dates.
+            return right is not None and left == right
+        raise AssertionError(f"unsupported fixture subquery operator: {operation!r}")
     if operation in {operator.eq, operators.eq}:
         return left == right
     if operation in {operator.ne, operators.ne}:
@@ -372,10 +439,11 @@ class FixtureConnection:
     def execute(self, statement: Any) -> FixtureResult:
         if not hasattr(statement, "selected_columns") or not hasattr(statement, "_where_criteria"):
             raise AssertionError(f"fixture only executes SQLAlchemy SELECT statements: {statement!r}")
+        source_rows = self._candidates(statement)
         candidates = [
             values
-            for values in self._candidates(statement)
-            if all(_matches(clause, values) for clause in statement._where_criteria)
+            for values in source_rows
+            if all(_matches(clause, values, source_rows) for clause in statement._where_criteria)
         ]
         for ordering in reversed(list(statement._order_by_clauses)):
             descending = isinstance(ordering, UnaryExpression) and ordering.modifier is operators.desc_op

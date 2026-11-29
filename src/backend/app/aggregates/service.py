@@ -11,10 +11,10 @@ from typing import Literal
 from sqlalchemy import Connection, func, select
 
 from app.aggregates import models as m
-from app.aggregates import products, t_view
+from app.aggregates import pnl_day, products, t_view
 from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
-from app.api.v1.portfolio import _account, previous_open_day
+from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import (
     accounts,
@@ -24,6 +24,7 @@ from app.db.tables.market import securities
 from app.db.tables.notify import notifications
 from app.db.tables.realtime import daily_reports, user_realtime_prefs
 from app.db.tables.research import watchlist_items
+from app.domain.portfolio import instrument_kind
 from app.importing.pipeline import live_snapshots
 from app.schemas.enums import (
     DataGapScope,
@@ -98,10 +99,7 @@ def terminal(
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
     from app.marketdata.quotes_read import read_quotes
 
-    gaps = [
-        gap("aggregation", "行情与部分事件来源尚未接线，已存在的本人建议按实际产物聚合。"),
-        gap("account.pnl_day", "缺少上日基准，日盈亏不可计算。"),
-    ]
+    gaps: dict[str, m.Gap] = {}
     watched = conn.execute(
         select(watchlist_items)
         .where(watchlist_items.c.user_id == user_id, watchlist_items.c.removed_at.is_(None))
@@ -131,12 +129,13 @@ def terminal(
         if scope == "holdings"
         else list(positions) + watch_codes
     )
+    requested = codes | positions.keys()
     master = (
         {
             row.code: row
-            for row in conn.execute(select(securities).where(securities.c.code.in_(codes)))
+            for row in conn.execute(select(securities).where(securities.c.code.in_(requested)))
         }
-        if codes
+        if requested
         else {}
     )
     quotes = (
@@ -157,22 +156,59 @@ def terminal(
         None,
     )
     if licence_gap is not None:
-        gaps.append(gap(licence_gap.key, licence_gap.message, licence_gap.reason))
-    values = {
-        code: position.qty
-        * (
-            position.price
-            if position.price is not None and code in master
-            else position.cost_total / position.qty
+        gaps[licence_gap.key] = gap(licence_gap.key, licence_gap.message, licence_gap.reason)
+    account_gaps: list[dict[str, str]] | None = getattr(account, "gaps", None)
+    for detail in account_gaps or ():
+        key = detail["key"]
+        gaps.setdefault(key, gap(key, detail["message"], GapReason(detail["reason"])))
+    row_quotes = {
+        code: m.TerminalQuote(
+            price=item.price,
+            change_pct=item.change_pct,
+            amount=item.amount,
+            t=dt.datetime.fromisoformat(item.t),
         )
-        for code, position in positions.items()
+        for code, item in quotes.items()
+        if code in master and item.price is not None and item.t is not None
     }
+    priced: set[str] = set()
+    valuations: dict[str, tuple[Decimal, dt.datetime | None]] = {}
+    for code, held in positions.items():
+        current_quote = row_quotes.get(code)
+        at: dt.datetime | None
+        if current_quote is not None:
+            price, at = Decimal(current_quote.price), current_quote.t
+        elif code in master and held.price is not None:
+            price, at = held.price, held.price_at
+        else:
+            price, at = None, None
+        if not held.cost_known:
+            gaps.setdefault(
+                "positions.cost",
+                gap(
+                    "positions.cost", "部分持仓缺少成本，按 0 输出。", GapReason.USER_INPUT_MISSING
+                ),
+            )
+        if price is None:
+            kind = instrument_kind(code, master[code].type if code in master else None)
+            if kind == "convertible_bond":
+                key, message = "positions.convertible_bond", "可转债无行情，仓位按成本估算。"
+            elif code not in master:
+                key, message = "positions.unknown_security", "持仓不在证券主数据中，按成本估算。"
+            else:
+                key, message = "positions.price", "部分持仓无合格行情或快照参考价，仓位按成本估算。"
+            gaps.setdefault(key, gap(key, message))
+            valuations[code] = held.cost_total, None
+        else:
+            priced.add(code)
+            valuations[code] = held.qty * price, at
     cash_known = account is not None and account.cash is not None
     cash = account.cash if account and account.cash is not None else Decimal(0)
-    total = sum(values.values(), Decimal(0)) + cash
-    if not cash_known:
-        gaps.append(
-            gap("cash", "未录入可核实的现金余额，仓位比例不可计算。", GapReason.USER_INPUT_MISSING)
+    market_value = sum((value for value, _ in valuations.values()), Decimal(0))
+    total = market_value + cash
+    if account is not None and not cash_known:
+        gaps["cash"] = gap(
+            "cash", "未录入可核实的现金余额，仓位比例不可计算。", GapReason.USER_INPUT_MISSING
         )
     current = products.owned_suggestions(conn, user_id, account_id, now)
     reason_counts = Counter(
@@ -185,16 +221,7 @@ def terminal(
         position = positions.get(code)
         info = master.get(code)
         item = quotes.get(code)
-        quote = (
-            m.TerminalQuote(
-                price=item.price,
-                change_pct=item.change_pct,
-                amount=item.amount,
-                t=dt.datetime.fromisoformat(item.t),
-            )
-            if item is not None and item.price is not None and item.t is not None
-            else None
-        )
+        quote = row_quotes.get(code)
         suggestion = (
             m.SuggestionSummary.model_validate_json(products.encoded(summary(current[code])))
             if code in current
@@ -209,32 +236,24 @@ def terminal(
                 data_times.append(dt.datetime.fromisoformat(suggestion_as_of))
         holding = None
         if position is not None:
-            if not position.cost_known:
-                gaps.append(
-                    gap(
-                        "positions.cost",
-                        "持仓成本缺失，成本按0输出但不可视为真实成本。",
-                        GapReason.USER_INPUT_MISSING,
-                    )
-                )
             cost = position.cost_total / position.qty
-            known = info is not None and position.price is not None and position.cost_known
+            holding_value = valuations[code][0]
             pnl = (
-                position.qty * (position.price - cost)
-                if known and position.price is not None
+                holding_value - position.cost_total
+                if code in priced and position.cost_known
                 else None
             )
             holding = m.TerminalHolding(
                 qty=str(position.qty),
                 sellable_qty=str(position.sellable),
                 cost_price=str(cost),
-                weight_pct=str(values[code] / total * 100) if total > 0 else "0",
+                weight_pct=str(holding_value / total * 100) if total > 0 else "0",
                 pnl=str(pnl) if pnl is not None else None,
                 pnl_pct=str(pnl / position.cost_total * 100)
                 if pnl is not None and position.cost_total > 0
                 else None,
                 security_type=SecurityType(info.type) if info else None,
-                estimated=not known,
+                estimated=code not in priced,
             )
         result_rows.append(
             m.TerminalRow(
@@ -257,7 +276,9 @@ def terminal(
                 )
                 if code in current
                 else None,
-                data_status=item.data_status if item is not None else DataStatus.UNAVAILABLE,
+                data_status=item.data_status
+                if item is not None and quote is not None
+                else DataStatus.UNAVAILABLE,
                 data_as_of=min(data_times, key=lambda at: at.astimezone(dt.UTC), default=None),
             )
         )
@@ -272,7 +293,32 @@ def terminal(
         )
     )
     account_out = None
-    if account_id is not None:
+    if account_id is not None and account is not None:
+        day_gap: m.Gap | None
+        if account_gaps is None:
+            # Account readers without gap facts cannot prove the P&L inputs (e.g. test doubles).
+            day_pnl = None
+            day_gap = gap("account.pnl_day", "缺少账户输入的核验信息，日盈亏不可计算。")
+        else:
+            day_pnl, day_gap = pnl_day.account_pnl_day(
+                conn,
+                user_id,
+                account_id,
+                clock.trade_date,
+                now,
+                account.cash,
+                list(valuations.values()),
+                previous_open_day,
+            )
+        if day_gap is not None:
+            gaps.setdefault(day_gap.key, day_gap)
+        status = pnl_day.account_status(bool(positions), cash_known, gaps.values())
+        if status is DataStatus.FRESH and valuations:
+            oldest = min((at for _, at in valuations.values() if at is not None), default=None)
+            status = pnl_day.account_status(
+                bool(positions), cash_known, gaps.values(), oldest, latest_close_at(conn, now)
+            )
+        rounded_pnl = day_pnl.quantize(Decimal("0.01")) if day_pnl is not None else None
         snap = conn.execute(
             live_snapshots(account_id)
             .order_by(broker_position_snapshots.c.version_no.desc())
@@ -283,13 +329,13 @@ def terminal(
             account_id=account_id,
             total_assets=str(total),
             cash_available=str(available),
-            position_pct=str(sum(values.values(), Decimal(0)) / total * 100)
-            if cash_known and total > 0
+            position_pct=str(market_value / total * 100) if cash_known and total > 0 else None,
+            pnl_day=format(abs(rounded_pnl) if rounded_pnl == 0 else rounded_pnl, "f")
+            if rounded_pnl is not None
             else None,
-            pnl_day=None,
             regime=None,
             regime_position_range=None,
-            data_status=DataStatus.PARTIAL,
+            data_status=status,
         )
     unread = conn.execute(
         select(func.count())
@@ -307,13 +353,17 @@ def terminal(
         rows=returned_rows,
         truncated=len(result_rows) > 300,
         unread_notifications=int(unread),
-        data_status=DataStatus.PARTIAL,
+        data_status=pnl_day.rollup_status(
+            account_out.data_status if account_out else None,
+            [row.data_status for row in returned_rows],
+            gaps.values(),
+        ),
         data_as_of=min(
             (row.data_as_of for row in returned_rows if row.data_as_of is not None),
             key=lambda at: at.astimezone(dt.UTC),
             default=None,
         ),
-        gaps=gaps,
+        gaps=list(gaps.values()),
     )
     value._focus_more = focus_more
     return value
@@ -436,7 +486,11 @@ def today(
         plan_triggers=empty,
         data_gaps=m.GapBlock(items=action_gaps, more=False),
         evidence=actual["evidence"],
-        data_status=DataStatus.PARTIAL,
+        data_status=pnl_day.rollup_status(
+            base.account.data_status if base.account else None,
+            [row.data_status for row in focus[:50]],
+            base.gaps,
+        ),
         data_as_of=min(
             (row.data_as_of for row in focus[:50] if row.data_as_of is not None),
             key=lambda at: at.astimezone(dt.UTC),

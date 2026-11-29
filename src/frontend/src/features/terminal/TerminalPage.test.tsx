@@ -81,13 +81,37 @@ describe('T-F51 交易终端', () => {
     await waitFor(() => expect(screen.getByTestId('quote-head')).toHaveTextContent(rows[1].security_code));
   });
 
+  it('底部规则事件按当前证券请求，切换证券后显示对应事件', async () => {
+    const requested: (string | null)[] = [];
+    server.use(http.get('/api/v1/signals', ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      if (params.get('limit') !== '50') return HttpResponse.json({ items: [], next_cursor: null });
+      const code = params.get('security_code');
+      requested.push(code);
+      const row = rows.find((r) => r.security_code === code);
+      if (!row) return HttpResponse.json(errorBody('VALIDATION_ERROR', '缺少有效证券代码'), { status: 400 });
+      const event = { ...SIGNAL_EVENTS[0], security_code: row.security_code, name: row.name, message: `测试规则事件 ${code}` };
+      return HttpResponse.json({ items: [event], next_cursor: null });
+    }));
+    renderTerminal();
+    const panel = within(screen.getByTestId('bottom-panel'));
+    const first = `测试规则事件 ${rows[0].security_code}`;
+    expect(await panel.findByText(first)).toBeInTheDocument();
+    fireEvent.click(within(screen.getByTestId('watch-table')).getByText(rows[1].name, { exact: false }));
+    expect(await panel.findByText(`测试规则事件 ${rows[1].security_code}`)).toBeInTheDocument();
+    expect(panel.queryByText(first)).not.toBeInTheDocument();
+    expect(requested).toEqual(rows.map((r) => r.security_code));
+  });
+
   it('空列表提示选择证券，账户为空时显示未选择账户', async () => {
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [], account: null })));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     renderTerminal();
     await screen.findByText(/服务器时间 2026-11-02 10:31/);
     expect(await screen.findByText('请选择左侧的一只证券')).toBeInTheDocument();
     expect(screen.getByText('未选择账户')).toBeInTheDocument();
     expect(screen.queryByTestId('quote-head')).not.toBeInTheDocument();
+    expect(fetchSpy).not.toHaveBeenCalledWith(expect.stringMatching(/\/api\/v1\/signals(?:\?|$)/), expect.anything());
   });
 
   it('终端请求失败给出错误提示并保留工具栏', async () => {

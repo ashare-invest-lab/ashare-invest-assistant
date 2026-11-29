@@ -78,7 +78,10 @@ it('MSW冻结集合有空/单/多实例，一事件仍一行；列表与图形�
   for (const e of response.items) { expect(Array.isArray(e.instance_ids)).toBe(true); expect(e.instance_ids.length).toBeLessThanOrEqual(20); if (e.instance_id) expect(e.instance_ids).toContain(e.instance_id); }
   expect(response.items.some((e) => e.instance_ids.length === 0)).toBe(true); expect(response.items.some((e) => e.instance_ids.length === 1)).toBe(true);
   const multi = response.items.find((e) => e.instance_ids.length === 3)!; expect(multi.instance_ids[0]).toBe(multi.instance_id); expect(multi.message).toContain('示例数据');
-  const select = vi.fn(); render(<AppProviders client={makeQueryClient(true)}><MemoryRouter><BottomPanel selected="600000.SH" onSelect={select} /><ChartPanel row={TERMINAL_ROWS.find((r) => r.security_code === '600000.SH')!} suggestion={suggestionOf('600000.SH')!} tradeDate={TRADE_DATE} /></MemoryRouter></AppProviders>);
+  const selectedCode = '600000.SH';
+  const selectedEvents = response.items.filter((event) => event.security_code === selectedCode);
+  const select = vi.fn(); render(<AppProviders client={makeQueryClient(true)}><MemoryRouter><BottomPanel selected={selectedCode} onSelect={select} /><ChartPanel row={TERMINAL_ROWS.find((r) => r.security_code === selectedCode)!} suggestion={suggestionOf(selectedCode)!} tradeDate={TRADE_DATE} /></MemoryRouter></AppProviders>);
   expect(await screen.findByTestId(`signal-instances-${multi.signal_event_id}`)).toHaveTextContent('另 2 个实例'); await waitFor(() => expect(screen.getByTestId('event-markers')).toHaveTextContent('另 2 个实例'));
-  expect(screen.getByTestId('bottom-panel').querySelectorAll('.event-row')).toHaveLength(response.items.length); fireEvent.click(screen.getByTestId(`signal-instances-${multi.signal_event_id}`)); expect(select).toHaveBeenCalledWith(multi.security_code);
+  expect(screen.getByTestId('bottom-panel').querySelectorAll('.event-row')).toHaveLength(selectedEvents.length);
+  fireEvent.click(screen.getByTestId(`signal-instances-${multi.signal_event_id}`)); expect(select).toHaveBeenCalledWith(multi.security_code);
 });

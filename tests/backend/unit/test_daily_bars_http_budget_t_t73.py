@@ -13,12 +13,10 @@ socket connect（只放 AF_UNIX/回环）+ egress.mairui_get 计数桩。
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import datetime as dt
 import importlib
 import importlib.util
-import inspect
 import json
 import os
 import time
@@ -270,7 +268,7 @@ def _assert_fetch_not_retried() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1) 双批常量默认0，旧unlimited已移除且没有开启入口
+# 1) 双批限额已开放，旧 unlimited 和配置开关仍不可用
 # ---------------------------------------------------------------------------
 
 
@@ -296,37 +294,29 @@ def test_http_budget_resolution_table() -> None:
 
 
 def test_no_switch_entry_and_not_settings() -> None:
-    """§8.1 :425–:428、:434–:439：旧哨兵已移除，两类批次默认0且无开启入口。
-
-    限额不进 Settings、生产赋值仍为 0、CLI 无开关；打开任一生效常量属于开放单D。
-    """
+    """单 D 开放日常和回填限额，旧哨兵不可用，Settings 和 CLI 无开关。"""
     from app.config import Settings as SettingsType
 
-    ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT", "daily_bars_batch_budget")
+    ibars = _require_ingest(
+        "DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT", "daily_bars_batch_budget", "DailyBarsBudget"
+    )
     assert not hasattr(ibars, "DAILY_BARS_HTTP_UNLIMITED")
-    assert ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
     assert ibars.daily_bars_batch_budget("unlimited").kind == "unset"
-    assert ibars.DAILY_BARS_BATCH_LIMIT == 0
+    assert ibars.DAILY_BARS_BATCH_LIMIT == 500
     assert type(ibars.DAILY_BARS_BATCH_LIMIT) is int
-    assert ibars.daily_bars_batch_budget(ibars.DAILY_BARS_BATCH_LIMIT).kind == "unset"
+    assert ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
+    assert type(ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT) is int
+    assert ibars.daily_bars_batch_budget(ibars.DAILY_BARS_BATCH_LIMIT) == ibars.DailyBarsBudget(
+        kind="capped", cap=500
+    )
+    assert ibars.daily_bars_batch_budget(
+        ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT, "backfill"
+    ) == ibars.DailyBarsBudget(kind="capped", cap=2000)
     fields = getattr(SettingsType, "model_fields", {})
     assert "daily_bars_http_limit" not in fields
     assert "daily_bars_http_unlimited" not in fields
-    src = Path(inspect.getsourcefile(ibars) or "")
-    assert src.is_file(), "缺实现：无法定位 ingest/daily_bars.py"
-    tree = ast.parse(src.read_text(encoding="utf-8"))
-    found = False
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            if node.target.id in {"DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT"}:
-                found = True
-                assert isinstance(node.value, ast.Constant) and node.value.value == 0
-        if isinstance(node, ast.Assign):
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-            if {"DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT"} & set(names):
-                found = True
-                assert isinstance(node.value, ast.Constant) and node.value.value == 0
-    assert found
+    assert "daily_bars_batch_limit" not in fields
+    assert "daily_bars_backfill_batch_limit" not in fields
     cli = ROOT / "src/backend/app/cli/daily_bars_backfill.py"
     cli_text = cli.read_text(encoding="utf-8")
     assert "HTTP_UNLIMITED" not in cli_text
@@ -334,28 +324,28 @@ def test_no_switch_entry_and_not_settings() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 2) LIMIT 默认 0 时不出网
+# 2) 限额已开放，回执缺失或无效时仍零请求
 # ---------------------------------------------------------------------------
 
 
-def test_limit_default_zero_no_network(temp_db: SimpleNamespace, tmp_path: Path) -> None:
-    """§8.1 :428、:430：默认限额 0 为 unset；假 transport 0 次，不写库，记 budget_unset。"""
+def test_open_budget_without_receipt_no_network(temp_db: SimpleNamespace, tmp_path: Path) -> None:
+    """日常限额已开放，缺回执时假 transport 仍为 0 次，不写库。"""
     ibars = _require_ingest("fetch_mairui_daily_bars", "DAILY_BARS_BATCH_LIMIT")
-    assert ibars.DAILY_BARS_BATCH_LIMIT == 0
+    assert ibars.DAILY_BARS_BATCH_LIMIT == 500
     with temp_db.engine.begin() as conn:
         _seed_c_owner(conn)
         calls: list[tuple[str, dt.date, dt.date]] = []
-        written = _fetch(conn, transport=_ok_transport(calls), tmp_path=tmp_path)
-        assert written == 0
+        written = _fetch(conn, transport=_ok_transport(calls), tmp_path=tmp_path, grant=None)
         assert calls == []
-        assert "daily_bars_http_budget_unset" in _issues(conn)
+        assert written == 0
+        assert "data_licence_unavailable" in _issues(conn)
         assert _bar_count(conn) == 0
 
 
 def test_limit_not_widened_by_env_or_receipt(
     temp_db: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§8.1 :434、:447：限额常量为 0 时，环境变量或回执里的 limit 都不能放宽，transport 0 次。"""
+    """环境变量或回执里的 limit 均不能放宽日常限额，非法回执触发零次 transport。"""
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "fetch_mairui_daily_bars")
     monkeypatch.setenv("DAILY_BARS_BATCH_LIMIT", "9999")
     receipt = tmp_path / "mairui-daily-bars.json"
@@ -373,25 +363,25 @@ def test_limit_not_widened_by_env_or_receipt(
             grant_reader=lambda: {"limit": 9999},
             clock=_clock,
         )
-        assert ibars.DAILY_BARS_BATCH_LIMIT == 0
+        assert ibars.DAILY_BARS_BATCH_LIMIT == 500
         assert os.environ["DAILY_BARS_BATCH_LIMIT"] == "9999"
         assert written == 0
         assert calls == []
-        assert "daily_bars_http_budget_unset" in _issues(conn)
+        assert "data_licence_unavailable" in _issues(conn)
         assert _bar_count(conn) == 0
 
 
 def test_mairui_requires_receipt_and_budget(
     temp_db: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§8.1 :435–:439、:448：默认 0 即使缺回执也只记 unset；monkeypatch测试cap=5后缺回执记 licence unavailable，仍 0 次。"""
+    """默认限额和测试限额 5 下，缺回执时均记 data_licence_unavailable，且零请求。"""
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT", "fetch_mairui_daily_bars")
     with temp_db.engine.begin() as conn:
         _seed_c_owner(conn)
         calls: list[tuple[str, dt.date, dt.date]] = []
         written = _fetch(conn, transport=_ok_transport(calls), tmp_path=tmp_path, grant=None)
         assert written == 0 and calls == []
-        assert "daily_bars_http_budget_unset" in _issues(conn)
+        assert "data_licence_unavailable" in _issues(conn)
         assert _bar_count(conn) == 0
 
         monkeypatch.setattr(ibars, "DAILY_BARS_BATCH_LIMIT", 5)
@@ -532,9 +522,9 @@ def test_daily_http_limit_unchanged() -> None:
     assert daily.request(None, object(), CLOCK) is None  # type: ignore[arg-type]
     assert daily.publish_pending(None, None) == 0  # type: ignore[arg-type]
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT")
-    assert ibars.DAILY_BARS_BATCH_LIMIT == 0
+    assert ibars.DAILY_BARS_BATCH_LIMIT == 500
     assert not hasattr(ibars, "DAILY_BARS_HTTP_UNLIMITED")
-    assert ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 0
+    assert ibars.DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
 
 
 def test_budget_cap_reached_defers_rest(
