@@ -865,6 +865,7 @@ def daily_bars_fetch_task(
     universe: str | None = None,
 ) -> int:
     from app.ingest.daily_bars import validate_backfill_universe
+    from app.marketdata import daily_bars_outbox
     from app.workers.jobs import _engine
 
     validate_backfill_universe(universe, batch_kind, codes)
@@ -874,7 +875,6 @@ def daily_bars_fetch_task(
     stamp = None
     if universe is not None:
         from app.ingest.daily_bars_plan import BEIJING
-        from app.marketdata import daily_bars_outbox
 
         stamp = daily_bars_outbox.utcnow()
         expected = DELIVERY_DAY.get()
@@ -883,15 +883,10 @@ def daily_bars_fetch_task(
     engine = _engine(settings)
     try:
         with engine.begin() as conn:
-            if settings.daily_bars_source == "off":
-                stats = _empty_stats(uid, window_trading_days, issues=["daily_bars_source_off"])
-                _record_run(conn, day, uid, window_trading_days, status="skipped", stats=stats)
-                return 0
             if settings.daily_bars_source == "mairui":
                 from functools import partial
 
-                from app.marketdata.daily_bars_outbox import enqueue
-
+                enqueue = daily_bars_outbox.enqueue
                 enqueue_intent = enqueue if stamp is None else partial(enqueue, now=stamp)
                 enqueue_intent(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
@@ -899,17 +894,22 @@ def daily_bars_fetch_task(
                 )
                 # The worker schedules only; inserted bars remain zero until ingest consumes.
                 return 0
-            return fetch_and_record(
-                conn,
-                FakeDailyBarsSource(),
-                trade_date=day,
-                user_id=uid,
-                window_trading_days=window_trading_days,
-            )
+            with daily_bars_outbox._guard_delivery_writes(conn, universe):
+                if settings.daily_bars_source == "off":
+                    stats = _empty_stats(uid, window_trading_days, issues=["daily_bars_source_off"])
+                    _record_run(conn, day, uid, window_trading_days, status="skipped", stats=stats)
+                    return 0
+                return fetch_and_record(
+                    conn,
+                    FakeDailyBarsSource(),
+                    trade_date=day,
+                    user_id=uid,
+                    window_trading_days=window_trading_days,
+                )
     except DeliveryExpiredError:
         raise
     except Exception as exc:
-        with engine.begin() as conn:
+        with engine.begin() as conn, daily_bars_outbox._guard_delivery_writes(conn, universe):
             _record_run(
                 conn,
                 day,

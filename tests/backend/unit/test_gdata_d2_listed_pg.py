@@ -279,7 +279,7 @@ def test_expired_listed_chain_restarts_next_beijing_day_at_sequence_zero(
 
 
 @pytest.fixture
-def listed_delivery(listed, worker_delivery, monkeypatch):
+def listed_delivery(listed, worker_delivery, monkeypatch):  # noqa: F811
     worker_delivery.args["user_id"] = str(OWNER)
     monkeypatch.setattr(jobs, "_engine", lambda _: listed.engine)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: listed.grant)
@@ -333,8 +333,60 @@ def worker_wall_clock(listed_delivery):
     return set_clock
 
 
+@pytest.mark.parametrize("path", [
+    "outbox", "missing-grant", "running", "budget-unset", "no-owner", "source-off", "failed",
+])
+def test_listed_expires_when_sql_send_crosses_midnight(
+    listed, listed_delivery, monkeypatch, path,
+):
+    state = listed_delivery
+    last_second = at(23, 59, 59)
+    midnight = last_second + dt.timedelta(seconds=1)
+    state.now = last_second
+    target = "daily_bars_outbox" if path == "outbox" else "pipeline_runs"
+    if path == "missing-grant":
+        monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: None)
+    elif path == "budget-unset":
+        monkeypatch.setattr(intents, "batch_budget", lambda _: SimpleNamespace(kind="unset"))
+    elif path == "no-owner":
+        del state.args["user_id"]
+        monkeypatch.setattr(intents, "_approved_owners", lambda _: [])
+    elif path == "source-off":
+        state.settings.daily_bars_source = "off"
+    elif path == "failed":
+        monkeypatch.setattr(fetcher, "read_daily_bars_grant", Mock(side_effect=RuntimeError))
+    fetch = Mock(side_effect=AssertionError("worker must not fetch"))
+    monkeypatch.setattr(fetcher, "fetch_mairui_daily_bars", fetch)
+    attempted = []
+    sent = []
+
+    @event.listens_for(listed.engine, "before_execute")
+    def cross_midnight(conn, statement, *_):
+        if isinstance(statement, Insert):
+            attempted.append((statement.table.name, state.now))
+            if statement.table.name == target and state.now == last_second:
+                state.now = midnight
+
+    @event.listens_for(listed.engine, "after_cursor_execute")
+    def record_send(conn, cursor, statement, parameters, context, executemany):
+        if context.isinsert:
+            sent.append(context.compiled.statement.table.name)
+
+    jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
+    result = jobs.worker_tick(state.settings, client=state.client)
+    earlier_writes = ["pipeline_runs"] if path == "outbox" else []
+    assert result == [(jobs.DAILY_BARS_FETCH, "expired")]
+    assert attempted == [(table, last_second) for table in [*earlier_writes, target]]
+    assert state.now == midnight
+    assert sent == earlier_writes
+    assert facts(listed) == ([], [], 0)
+    assert not state.client.queued and not state.client.delayed and not state.client.locks
+    fetch.assert_not_called()
+    assert listed.calls == []
+
+
 @pytest.mark.parametrize(("same_day_reads", "writes"), [
-    (2, []), (3, []), (4, ["pipeline_runs"]), (5, ["pipeline_runs", "daily_bars_outbox"]), (6, None),
+    (2, []), (3, []), (4, ["pipeline_runs"]), (5, ["pipeline_runs", "daily_bars_outbox"]), (5, None),
 ], ids=["task-first-read", "cross-after-check", "between-inserts", "second-owner", "same-day"])
 def test_listed_key_uses_the_checked_enqueue_time(
     listed, listed_delivery, worker_wall_clock, monkeypatch, same_day_reads, writes,
@@ -344,7 +396,7 @@ def test_listed_key_uses_the_checked_enqueue_time(
     midnight = last_second + dt.timedelta(seconds=1)
     # Push, guard, task, then the write checks all share this clock.
     worker_wall_clock(*([last_second] * same_day_reads), midnight)
-    if same_day_reads == 5:
+    if same_day_reads == 5 and writes is not None:
         del state.args["user_id"]
         monkeypatch.setattr(fetcher, "read_daily_bars_grant",
                             lambda *, user_id, **_: replace(listed.grant, user_id=user_id))
@@ -354,23 +406,31 @@ def test_listed_key_uses_the_checked_enqueue_time(
         monkeypatch.setattr(module, name, Mock(wraps=getattr(module, name)))
 
     inserts = []
+    commits = []
 
-    @event.listens_for(listed.engine, "before_execute")
-    def record_insert(conn, statement, *_):
-        if isinstance(statement, Insert):
-            inserts.append(statement.table.name)
+    @event.listens_for(listed.engine, "after_cursor_execute")
+    def record_insert(conn, cursor, statement, parameters, context, executemany):
+        if context.isinsert:
+            inserts.append((context.compiled.statement.table.name, state.now))
+
+    @event.listens_for(listed.engine, "commit")
+    def record_commit(conn):
+        commits.append(state.now)
 
     before = facts(listed)
     jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
     result = jobs.worker_tick(state.settings, client=state.client)
     assert market.DELIVERY_DAY.get() is None
     if writes is None:
-        assert result == [(jobs.DAILY_BARS_FETCH, "ok")] and state.now == last_second
+        assert inserts == [("pipeline_runs", last_second), ("daily_bars_outbox", last_second)]
+        assert commits == [last_second]
+        assert result == [(jobs.DAILY_BARS_FETCH, "ok")] and state.now == midnight
+        scheduling.delayed_until.assert_called_once()
+        assert scheduling.delayed_until.call_args.args[1] == midnight
         items, runs, count = facts(listed)
         assert len(items) == len(runs) == 1 and count == 0
         assert items[0].batch_seq == 0 and items[0].created_at == last_second
         assert items[0].idempotency_key.endswith(f":universe={UNIVERSE}:d={DAY:%Y%m%d}")
-        state.now = midnight
         assert jobs.worker_tick(state.settings, client=state.client) == []
         assert facts(listed) == (items, runs, count)
     else:
@@ -380,7 +440,7 @@ def test_listed_key_uses_the_checked_enqueue_time(
         scheduling.delayed_until.assert_not_called()
         assert tick(listed, midnight) == 0
         assert facts(listed) == before == ([], [], 0)
-        assert inserts == writes
+        assert inserts == [(table, last_second) for table in writes]
     jobs._after_failure.assert_not_called()
     scheduling.delay.assert_not_called()
     fetcher.fetch_mairui_daily_bars.assert_not_called()
