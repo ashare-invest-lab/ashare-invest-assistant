@@ -565,13 +565,13 @@ def _overview(
             limit_up=limit_up,
             limit_down=limit_down,
         )
-        if observed
+        if observed or (limit_up is not None and limit_down is not None)
         else None
     )
     if limit_up is None or limit_down is None:
         gaps.append(_gap("market.breadth.limit_counts", "涨跌停来源字段和规则版本未验证。"))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
-    if breadth is None and not any(gap.key == "market.breadth" for gap in gaps):
+    if not observed and not any(gap.key == "market.breadth" for gap in gaps):
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
     if not turnover_complete:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))

@@ -134,6 +134,7 @@ def test_limit_counts_default_close_and_intraday_source_flags() -> None:
     }
     rows: list[object] = [SimpleNamespace(_mapping=quote)]
     assert _limit_counts(rows, close_mode=True) == (None, None)
+    assert _limit_counts([], close_mode=False) == (None, None)
     assert _limit_counts(rows, close_mode=False) == (1, 0)
     rows.append(SimpleNamespace(_mapping=quote | {"limit_down": None}))
     assert _limit_counts(rows, close_mode=False) == (None, None)

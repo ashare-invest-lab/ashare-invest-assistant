@@ -2,31 +2,22 @@
 
 # ruff: noqa: S101
 import datetime as dt
-from collections.abc import Iterator
 from pathlib import Path
 from uuid import UUID
 
 import pytest
 import yaml
-from sqlalchemy import Connection, Engine, insert
+from sqlalchemy import Connection, insert
+from tests.backend.unit.test_gdata_c4_overview_pg import pg as pg
+from tests.backend.unit.test_gdata_c4_overview_pg import pg_engine as pg_engine
 
-from app.aggregates.market_overview import (
-    BEIJING,
-    _limit_counts,
-    _stock_rows,
-    build_market_overview,
-)
+from app.aggregates import market_overview
 from app.aggregates.models import MarketClock
-from app.db.tables.market import (
-    daily_bars,
-    securities,
-    security_risk_flag_history,
-    trading_calendar,
-)
+from app.db.tables import market
+from app.db.tables.market import trading_calendar
 from app.db.tables.strategy import market_rule_versions
 from app.marketdata import daily_snapshot
 from app.schemas.enums import GapReason, MarketSession
-from tests.backend.unit.test_gdata_c4_overview_pg import pg_engine as pg_engine
 
 OLD_RULE = dt.date(2023, 8, 28)
 OLD_DAY = dt.date(2026, 7, 3)
@@ -37,13 +28,7 @@ CODE_A, CODE_B = "TEST-A.SH", "TEST-B.SH"
 
 
 def at(day: dt.date, hour: int = 18) -> dt.datetime:
-    return dt.datetime.combine(day, dt.time(hour), BEIJING)
-
-
-@pytest.fixture
-def pg(pg_engine: Engine) -> Iterator[Connection]:
-    with pg_engine.begin() as conn:
-        yield conn
+    return dt.datetime.combine(day, dt.time(hour), market_overview.BEIJING)
 
 
 @pytest.fixture(scope="module")
@@ -79,7 +64,7 @@ def seed_stock(
     risk_flag: str | None = None,
 ) -> None:
     pg.execute(
-        insert(securities).values(
+        insert(market.securities).values(
             code=code,
             name=code,
             type="stock",
@@ -105,7 +90,7 @@ def seed_bar(
 ) -> None:
     # 直接 INSERT 只用于隔离临时 PostgreSQL 库中的虚构日线夹具。
     pg.execute(
-        insert(daily_bars).values(
+        insert(market.daily_bars).values(
             code=code,
             trade_date=day,
             close=close,
@@ -124,11 +109,8 @@ def seed_risk(
     pg: Connection, code: str, flag: str | None, start: dt.date, end: dt.date | None = None
 ) -> None:
     pg.execute(
-        insert(security_risk_flag_history).values(
-            code=code,
-            risk_flag=flag,
-            valid_from=start,
-            valid_until=end,
+        insert(market.security_risk_flag_history).values(
+            code=code, risk_flag=flag, valid_from=start, valid_until=end
         )
     )
 
@@ -138,10 +120,10 @@ def counts(
 ) -> tuple[int | None, int | None]:
     stocks = {
         stock._mapping["code"]: stock
-        for stock in _stock_rows(pg, day)
+        for stock in market_overview._stock_rows(pg, day)
         if stock._mapping["exchange"] in ("SH", "SZ")
     }
-    return _limit_counts(
+    return market_overview._limit_counts(
         [],
         True,
         conn=pg,
@@ -227,21 +209,48 @@ def test_pool_requires_every_observed_day_bar(pg: Connection, case: str) -> None
     if case != "missing":
         time = {"nonfinal": dt.time(17, 9, 59), "future": dt.time(18, 1)}.get(case, dt.time(17, 10))
         day = OLD_DAY - dt.timedelta(days=1) if case == "other-day" else OLD_DAY
-        seed_bar(pg, CODE_B, day, "9", fetched_at=dt.datetime.combine(OLD_DAY, time, BEIJING))
+        fetched_at = dt.datetime.combine(OLD_DAY, time, market_overview.BEIJING)
+        seed_bar(pg, CODE_B, day, "9", fetched_at=fetched_at)
     assert counts(pg, OLD_DAY) == ((1, 1) if case == "final-boundary" else (None, None))
 
 
 @pytest.mark.usefixtures("versions")
-def test_empty_pool_and_complete_pool_with_every_stock_excluded(pg: Connection) -> None:
+@pytest.mark.parametrize("complete", [True, False], ids=["complete-pool", "missing-bar"])
+def test_overview_close_without_observed_stocks(
+    pg: Connection, monkeypatch: pytest.MonkeyPatch, complete: bool
+) -> None:
     assert counts(pg, OLD_DAY) == (None, None)
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_args: LICENCE)
+    code = "TEST-INDEX.SH"
+    pg.execute(insert(market.securities).values(code=code, name=code, type="index", exchange="SH"))
+    seed_bar(pg, code, OLD_DAY)
     seed_stock(pg, CODE_A)
     seed_stock(pg, CODE_B)
     seed_stock(pg, "TEST-IPO.SH", list_date=OLD_DAY)
     pg.execute(insert(trading_calendar).values(date=OLD_DAY, is_open=True))
     seed_bar(pg, CODE_A, OLD_DAY, None, pre_close=None, suspended=True)
-    seed_bar(pg, CODE_B, OLD_DAY, None, pre_close=None, volume=0)
+    if complete:
+        seed_bar(pg, CODE_B, OLD_DAY, None, pre_close=None, volume=0)
     seed_bar(pg, "TEST-IPO.SH", OLD_DAY, None, pre_close=None)
-    assert counts(pg, OLD_DAY) == (0, 0)
+    assert counts(pg, OLD_DAY) == ((0, 0) if complete else (None, None))
+    clock = MarketClock(trade_date=OLD_DAY, session=MarketSession.CLOSED)
+    overview = market_overview.build_market_overview(pg, UUID(int=2), clock, at(OLD_DAY))
+
+    basis = overview.basis
+    assert basis is not None
+    assert (basis.observed_date, basis.mode, basis.observed) == (OLD_DAY, "close", 0)
+    assert overview.indices[0].price is not None
+    keys = {gap.key for gap in overview.gaps}
+    assert "market.breadth" in keys
+    assert ("market.breadth.limit_counts" in keys) == (not complete)
+    breadth = overview.breadth
+    if complete:
+        assert breadth is not None
+        assert (breadth.limit_up, breadth.limit_down) == (0, 0)
+        assert (breadth.up, breadth.down, breadth.flat) == (None, None, None)
+        assert (breadth.up_ratio, breadth.down_ratio, breadth.flat_ratio) == (None, None, None)
+    else:
+        assert breadth is None
 
 
 @pytest.mark.parametrize(
@@ -326,7 +335,7 @@ def test_overview_fallback_reports_previous_close_counts_or_gap(
     seed_bar(pg, CODE_A, OLD_DAY, "10.50")
     clock = MarketClock(trade_date=NEW_DAY, session=MarketSession.MORNING)
 
-    overview = build_market_overview(pg, UUID(int=2), clock, query_as_of)
+    overview = market_overview.build_market_overview(pg, UUID(int=2), clock, query_as_of)
 
     assert overview.basis is not None
     assert (overview.basis.observed_date, overview.basis.mode) == (OLD_DAY, "close")
@@ -349,7 +358,7 @@ def test_overview_exact_close_keeps_observed_breadth(
     if complete:
         seed_bar(pg, CODE_B, OLD_DAY, "9")
     clock = MarketClock(trade_date=OLD_DAY, session=MarketSession.CLOSED)
-    overview = build_market_overview(pg, UUID(int=2), clock, at(OLD_DAY))
+    overview = market_overview.build_market_overview(pg, UUID(int=2), clock, at(OLD_DAY))
 
     assert overview.basis is not None
     assert (overview.basis.observed_date, overview.basis.mode) == (OLD_DAY, "close")
