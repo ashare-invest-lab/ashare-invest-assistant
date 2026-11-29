@@ -12,7 +12,7 @@ from typing import NamedTuple
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from psycopg.errors import UndefinedTable
+from psycopg.errors import UndefinedColumn, UndefinedTable
 from sqlalchemy import Connection, Select, Table
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.sql.selectable import Join
@@ -27,6 +27,7 @@ USER, ACCOUNT, LICENCE, SNAPSHOT = (uuid.UUID(int=n) for n in range(1, 5))
 HELD, WATCHED, BOND, UNKNOWN = "990001.SH", "990002.SH", "113999.SH", "990003.SH"
 TRADE_DAY = dt.date(2026, 11, 27)
 BASE_DAY = TRADE_DAY - dt.timedelta(days=1)
+FRIDAY, SATURDAY, SUNDAY, MONDAY = (TRADE_DAY - dt.timedelta(days=n) for n in (7, 6, 5, 4))
 PRICE_AT = dt.datetime(2026, 11, 26, 17, tzinfo=dt.UTC)  # 北京周五凌晨
 NOW = dt.datetime(2026, 11, 28, 8, tzinfo=dt.UTC)
 CLOCK = m.MarketClock(trade_date=TRADE_DAY, session=MarketSession.NON_TRADING_DAY)
@@ -52,9 +53,8 @@ class World:
     def __init__(self) -> None:
         self.conn = MagicMock(spec=Connection)
         self.conn.execute.side_effect = self.execute
-        shares, cash = Decimal(100), Decimal(1000)
-        holding = _Pos(qty=shares, cost_total=cash, sellable=shares, price_at=PRICE_AT)
-        holding.price = Decimal(8)
+        qty, cash = Decimal(100), Decimal(1000)
+        holding = _Pos(qty=qty, cost_total=cash, sellable=qty, price_at=PRICE_AT, price=Decimal(8))
         self.acc = _Acc(cash=cash, positions={HELD: holding})
         self.master = {HELD, WATCHED}
         self.watched = [WATCHED]
@@ -69,15 +69,13 @@ class World:
             )
             for code in self.master
         }
-        self.snapshot: SimpleNamespace | None = SimpleNamespace(
-            id=SNAPSHOT, cash_balance=cash, cash_available=None
-        )
-        self.quantities: list[tuple[str, Decimal | None]] = [(HELD, shares)]
+        self.snapshot = SimpleNamespace(id=SNAPSHOT, cash_balance=cash, cash_available=None)
+        self.quantities: list[tuple[str, Decimal | None]] = [(HELD, qty)]
         self.closes = [(HELD, Decimal(10))]
         self.events: list[Event] = []
-        self.cash_rows: list[tuple[str, Decimal]] = []
-        self.cash_covered: bool | None = True
-        self.cash_table_missing = False
+        self.cash_rows: list[tuple[dt.date, str, Decimal]] | None = []
+        self.coverage: list[tuple[dt.date, dt.date]] = [(FRIDAY, TRADE_DAY)]
+        self.coverage_table_missing: type[UndefinedColumn | UndefinedTable] | None = None
         self.selects: dict[str, list[Select[tuple[object, ...]]]] = {}
         self.previous = Mock(return_value=BASE_DAY)
         self.latest_close = Mock(return_value=PRICE_AT)
@@ -117,13 +115,17 @@ class World:
                 tuple(getattr(event, key) for key in columns) for event in self.events
             ]
         elif table == "app.cash_movements":
-            if self.cash_table_missing:
+            if self.cash_rows is None:
                 raise ProgrammingError(str(statement), params, UndefinedTable())
-            result.all.return_value = [row for row in self.cash_rows if row[0] in params["kind_1"]]
+            result.all.return_value = [
+                (kind, amount)
+                for day, kind, amount in self.cash_rows
+                if params["param_1"] < day <= params["param_2"] and kind in params["kind_1"]
+            ]
         elif table == "app.import_batches":
-            if self.cash_covered is None:
-                raise ProgrammingError(str(statement), params, UndefinedTable())
-            result.first.return_value = (SNAPSHOT,) if self.cash_covered else None
+            if self.coverage_table_missing:
+                raise ProgrammingError(str(statement), params, self.coverage_table_missing())
+            result.all.return_value = self.coverage
         elif table == "app.notifications":
             result.scalar_one.return_value = 0
         elif table == "app.daily_reports":
@@ -173,27 +175,15 @@ def test_contract_pnl_day(
     world.acc.cash = Decimal(cash)
     world.acc.positions[HELD].qty = Decimal(qty)
     world.quotes[HELD].price = price
-    if kind == "deposit" or kind == "withdraw":
-        world.cash_rows = [(kind, Decimal(200)), ("dividend", Decimal(999))]
+    if kind in ("deposit", "withdraw"):
+        world.cash_rows = [(TRADE_DAY, kind, Decimal(-200)), (TRADE_DAY, "dividend", Decimal(999))]
     elif kind is not None:
         world.events = [Event(kind, HELD, Decimal(40), Decimal(0))]
     result = world.terminal()
     assert result.trade_date == TRADE_DAY != NOW.date()
-    assert result.account is not None
-    assert result.account.pnl_day == expected
+    assert (result.account.pnl_day if result.account else None) == expected
     assert result.account.data_status is result.data_status is DataStatus.FRESH
     assert not result.gaps
-
-
-@pytest.mark.parametrize("covered", [True, False, None], ids=["batch", "no_batch", "no_table"])
-def test_cash_journal_covered(world: World, covered: bool | None) -> None:
-    world.cash_covered = covered
-    assert pnl_day.cash_journal_covered(world.conn, ACCOUNT, TRADE_DAY) is bool(covered)
-    sql = world.sql("app.import_batches")
-    assert f"account_id = '{ACCOUNT.hex}'" in sql
-    assert "status = 'committed'" in sql
-    assert "reverted_at IS NULL" in sql
-    assert "kind = 'cash_movements'" in sql
 
 
 def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -> None:
@@ -205,17 +195,13 @@ def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -
     world.previous.assert_called_once_with(world.conn, TRADE_DAY)
     world.licence.assert_called_once_with(world.conn, USER, NOW)
     world.closes.append((HELD, Decimal(10)))
-    full = world.terminal("all")
-    watched = world.terminal("watchlist")
-    holdings = world.terminal("holdings")
+    full, watched, holdings = map(world.terminal, ("all", "watchlist", "holdings"))
     assert full.account == watched.account == holdings.account
-    assert full.account is not None
     assert (full.account.pnl_day, full.account.total_assets) == ("100.00", "2100")
     assert watched.gaps == full.gaps == []
     assert [row.security_code for row in watched.rows] == [WATCHED]
     assert [row.security_code for row in holdings.rows] == [HELD]
-    assert holdings.rows[0].holding is not None
-    assert holdings.rows[0].holding.pnl == "100"
+    assert [row.holding.pnl for row in holdings.rows if row.holding] == ["100"]
 
 
 @pytest.mark.parametrize("missing", [0, 1, 2])
@@ -263,8 +249,8 @@ def test_missing_input_short_circuits(
         "transfer_code": (world, "events", [Event("transfer_in", quantity=Decimal(1))]),
         "bonus_share": (world, "events", [Event("bonus_share")]),
         "rights": (world, "events", [Event("rights")]),
-        "cash_uncovered": (world, "cash_covered", False),
-        "cash_table": (world, "cash_table_missing", True),
+        "cash_uncovered": (world, "coverage", []),
+        "cash_table": (world, "cash_rows", None),
     }
     if missing in updates:
         setattr(*updates[missing])
@@ -282,7 +268,7 @@ def test_missing_input_short_circuits(
     assert result.account is not None
     assert (result.account.pnl_day, result.account.data_status) == (None, DataStatus.PARTIAL)
     assert [item.reason for item in result.gaps if item.key == "account.pnl_day"] == [reason]
-    if world.cash_table_missing:
+    if world.cash_rows is None:
         assert world.conn.begin_nested.return_value.__exit__.call_args.args[0] is ProgrammingError
     assert world.previous.call_count == int(queries >= 1)
     assert world.licence.call_count == int(queries >= 2)
@@ -295,8 +281,7 @@ def test_account_staleness_uses_snapshot_price_when_quote_missing_time(world: Wo
     world.acc.positions[HELD].price = Decimal(11)
     world.latest_close.return_value = PRICE_AT + dt.timedelta(hours=14)
     result = world.terminal("watchlist")
-    assert result.account is not None
-    assert result.account.pnl_day == "100.00"
+    assert (result.account.pnl_day if result.account else None) == "100.00"
     assert result.account.data_status is result.data_status is DataStatus.STALE
 
 
@@ -343,7 +328,6 @@ def test_empty_inputs_and_zero_assets(world: World) -> None:
     assert no_account.data_status is DataStatus.FRESH
     world.acc.cash = Decimal(0)
     world.quantities.clear()
-    assert world.snapshot is not None
     world.snapshot.cash_balance = Decimal(0)
     zero = world.terminal()
     assert zero.account is not None
@@ -385,14 +369,8 @@ def test_today_rolls_up_focus_and_product_gaps(
     monkeypatch.setattr(service, "read_reconciliation", Mock(return_value=recon))
     monkeypatch.setattr(t_view, "today_trades", Mock(return_value={}))
     monkeypatch.setattr(t_view, "snapshot_basis", Mock(return_value=None))
-    block_names = [
-        "pending_plan_drafts",
-        "released_reasons",
-        "risk_flags",
-        "invalidations_today",
-        "alerts",
-    ]
-    blocks = {**dict.fromkeys(block_names, empty), "gaps": block_gaps, "evidence": []}
+    names = ["pending_plan_drafts", "released_reasons", "risk_flags", "invalidations_today"]
+    blocks = dict.fromkeys(names, empty) | {"alerts": empty, "gaps": block_gaps, "evidence": []}
     monkeypatch.setattr(products, "blocks", Mock(return_value=blocks))
     assert world.terminal().data_status is DataStatus.STALE
     fresh = service.today(world.conn, USER, ACCOUNT, CLOCK, NOW, interval_s=60)
@@ -431,54 +409,60 @@ def test_base_total_queries_owner_visible_close(world: World, has_close: bool) -
 
 
 @pytest.mark.parametrize(
-    ("with_events", "covered", "licence_id", "expected"),
+    ("with_events", "licence_id", "coverage", "expected"),
     [
-        (True, True, LICENCE, 150),
-        (True, False, LICENCE, 300),
-        (False, True, LICENCE, 0),
-        (False, True, None, 0),
-        (False, False, LICENCE, GapReason.USER_INPUT_MISSING),
-        (True, True, None, GapReason.DATA_LICENCE_UNAVAILABLE),
+        (True, LICENCE, None, 150),
+        (False, LICENCE, None, 0),
+        (False, None, None, 0),
+        (True, None, None, GapReason.DATA_LICENCE_UNAVAILABLE),
+        (True, LICENCE, [], GapReason.USER_INPUT_MISSING),
+        (False, LICENCE, [(SATURDAY, SATURDAY), (MONDAY, MONDAY)], GapReason.USER_INPUT_MISSING),
+        (False, LICENCE, [(SATURDAY, SUNDAY)], GapReason.USER_INPUT_MISSING),
+        (False, LICENCE, UndefinedTable, GapReason.USER_INPUT_MISSING),
+        (False, LICENCE, UndefinedColumn, GapReason.USER_INPUT_MISSING),
+        pytest.param(False, LICENCE, [(SUNDAY, MONDAY), (SATURDAY, SUNDAY)], 200, id="weekend"),
     ],
 )
 def test_read_net_flow_is_account_and_trade_day_scoped(
     world: World,
     with_events: bool,
-    covered: bool,
     licence_id: uuid.UUID | None,
+    coverage: list[tuple[dt.date, dt.date]] | type[UndefinedTable | UndefinedColumn] | None,
     expected: int | GapReason,
 ) -> None:
-    world.cash_covered = covered
+    if isinstance(coverage, list):
+        world.coverage = coverage
+        amount = Decimal(200)
+        world.cash_rows = [(SATURDAY, "deposit", -amount), (FRIDAY, "withdraw", amount)]
+    else:
+        world.coverage_table_missing = coverage
     if with_events:
+        internal = ("dividend", "interest", "fee", "ipo_allot", "other")
         world.events = [
             Event("transfer_in", HELD, Decimal(20), Decimal(9999)),
             Event("transfer_out", HELD, Decimal(-5), Decimal(0)),
+            *(Event(kind, amount=Decimal(777)) for kind in internal),
         ]
-        world.events.extend(
-            Event(kind, amount=Decimal(777))
-            for kind in ("dividend", "interest", "fee", "ipo_allot", "other")
-        )
-        if not covered:
-            world.cash_rows = [("deposit", Decimal(-200)), ("withdraw", Decimal(-50))]
     gaps: list[m.Gap] = []
-    flow = pnl_day.read_net_flow(
-        world.conn, ACCOUNT, TRADE_DAY, BASE_DAY, licence_id, NOW, gaps=gaps
-    )
-    assert (flow, [(gap.key, gap.reason) for gap in gaps]) == (
-        (None, [("account.pnl_day", expected)])
-        if isinstance(expected, GapReason)
-        else (expected, [])
-    )
-    event_sql = world.sql("app.account_events")
-    assert f"account_id = '{ACCOUNT.hex}' AND occurred_on = '{TRADE_DAY}'" in event_sql
-    if expected == 300:
-        sql = world.sql("app.cash_movements")
-        assert f"account_id = '{ACCOUNT.hex}'" in sql
-        assert f"timezone('Asia/Shanghai', occurred_at) AS DATE) = '{TRADE_DAY}'" in sql
-        assert "kind IN ('deposit', 'withdraw')" in sql
+    flow = pnl_day.read_net_flow(world.conn, ACCOUNT, MONDAY, FRIDAY, licence_id, NOW, gaps=gaps)
+    if isinstance(expected, GapReason):
+        assert (flow, "app.cash_movements" in world.selects) == (None, False)
+        assert [(gap.key, gap.reason) for gap in gaps] == [("account.pnl_day", expected)]
+    else:
+        assert (flow, gaps) == (expected, [])
+    events = world.sql("app.account_events")
+    assert f"account_id = '{ACCOUNT.hex}' AND occurred_on = '{MONDAY}'" in events
+    if expected == 200:
+        batches, cash = world.sql("app.import_batches"), world.sql("app.cash_movements")
+        assert all(f"account_id = '{ACCOUNT.hex}'" in sql for sql in (batches, cash))
+        assert f"coverage_from <= '{MONDAY}' AND coverage_to > '{FRIDAY}'" in batches
+        assert "status = 'committed' AND reverted_at IS NULL AND kind = 'cash_movements'" in batches
+        local = "CAST(timezone('Asia/Shanghai', occurred_at) AS DATE)"
+        assert f"{local} > '{FRIDAY}' AND {local} <= '{MONDAY}'" in cash
+        assert "kind IN ('deposit', 'withdraw')" in cash
     if not with_events or licence_id is None:
         assert "market.daily_bars" not in world.selects
     else:
-        assert pnl_day.read_base_total(world.conn, ACCOUNT, BASE_DAY, LICENCE, NOW) == Decimal(2000)
+        pnl_day.read_base_total(world.conn, ACCOUNT, FRIDAY, LICENCE, NOW)
         flow_close, base_close = (query.compile() for query in world.selects["market.daily_bars"])
         assert (str(flow_close), flow_close.params) == (str(base_close), base_close.params)

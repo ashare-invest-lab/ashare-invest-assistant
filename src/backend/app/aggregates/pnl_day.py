@@ -8,8 +8,8 @@ from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from psycopg.errors import UndefinedTable
-from sqlalchemy import Connection, Date, cast, func, select
+from psycopg.errors import UndefinedColumn, UndefinedTable
+from sqlalchemy import Connection, Date, cast, column, func, select
 from sqlalchemy.exc import ProgrammingError
 
 from app.aggregates.models import Gap
@@ -109,26 +109,39 @@ def read_base_total(
     return cash + sum((qty * Decimal(closes[code]) for code, qty in holdings), ZERO)
 
 
-def _read_optional_table[T](conn: Connection, read: Callable[[], T]) -> T | None:
+def _read_optional_table[T](
+    conn: Connection, read: Callable[[], T], states: tuple[str, ...] = ("42P01",)
+) -> T | None:
     try:
         with conn.begin_nested():
             return read()
-    except (ProgrammingError, UndefinedTable) as exc:
+    except (ProgrammingError, UndefinedTable, UndefinedColumn) as exc:
         error = exc.orig if isinstance(exc, ProgrammingError) else exc
-        if "42P01" not in (getattr(error, "sqlstate", None), getattr(error, "pgcode", None)):
+        if (getattr(error, "sqlstate", None) or getattr(error, "pgcode", None)) not in states:
             raise
         return None
 
 
-def cash_journal_covered(conn: Connection, account_id: uuid.UUID, trade_date: dt.date) -> bool:
+def cash_journal_covered(
+    conn: Connection, account_id: uuid.UUID, base_day: dt.date, trade_date: dt.date
+) -> bool:
     b = import_batches.c
-    query = select(b.id).where(
+    start, end = column("coverage_from", Date), column("coverage_to", Date)
+    query = select(start, end).where(
         b.account_id == account_id,
         b.status == "committed",
         b.reverted_at.is_(None),
         b.kind == "cash_movements",
+        start <= trade_date,
+        end > base_day,
     )
-    return _read_optional_table(conn, lambda: conn.execute(query.limit(1)).first()) is not None
+    rows = _read_optional_table(conn, lambda: conn.execute(query).all(), ("42P01", "42703")) or ()
+    covered_through = base_day
+    for first, last in sorted((lo, hi) for lo, hi in rows if lo is not None and hi is not None):
+        if (first - covered_through).days > 1:
+            break
+        covered_through = max(covered_through, last)
+    return covered_through >= trade_date
 
 
 def read_net_flow(
@@ -173,16 +186,19 @@ def read_net_flow(
             (quantity * Decimal(closes[code]) for code, quantity in transfers), ZERO
         )
 
+    if not cash_journal_covered(conn, account_id, base_day, trade_date):
+        return _missing(gaps, _gap("缺少窗口内完整银证流水覆盖。", GapReason.USER_INPUT_MISSING))
     c = cash_movements.c
     local_day = cast(func.timezone("Asia/Shanghai", c.occurred_at), Date)
     query = select(c.kind, c.amount).where(
-        c.account_id == account_id, local_day == trade_date, c.kind.in_(("deposit", "withdraw"))
+        c.account_id == account_id,
+        local_day > base_day,
+        local_day <= trade_date,
+        c.kind.in_(("deposit", "withdraw")),
     )
     movements = _read_optional_table(conn, lambda: conn.execute(query).all())
     if movements is None:
         return _missing(gaps, _gap("银证流水表不可用。"))
-    if not movements and not cash_journal_covered(conn, account_id, trade_date):
-        return _missing(gaps, _gap("缺少当日银证流水覆盖。", GapReason.USER_INPUT_MISSING))
     return transfer_value + sum(
         (abs(amount) * (1 if kind == "deposit" else -1) for kind, amount in movements), ZERO
     )
