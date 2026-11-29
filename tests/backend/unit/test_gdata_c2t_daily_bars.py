@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -14,6 +15,7 @@ from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_lists, egress, runtime, verify_licence
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
+from app.marketdata.daily_bars import BarGap
 from app.marketdata.daily_bars_outbox import enqueue
 from app.workers import ingest as worker
 from app.workers import jobs
@@ -162,7 +164,8 @@ def source(tmp_path):
 
 def test_source_route_and_units(source, monkeypatch):
     send, loader, args = source
-    get = Mock(return_value=egress.EgressResult(200, [ROW], Signal.OK, []))
+    row = dict(ROW, o=Decimal("3.10"), v=Decimal("1.23"))
+    get = Mock(return_value=egress.EgressResult(200, [row], Signal.OK, []))
     monkeypatch.setattr(egress, "mairui_get", get)
     assert send("999991.BJ", DAY, DAY) == (200, None)
     with pytest.raises(bars.DailyHaltError, match="daily_bars_code_invalid"):
@@ -178,9 +181,73 @@ def test_source_route_and_units(source, monkeypatch):
         path="/hsstock/history/600000.SH/d/n/",
         secret=loader.return_value,
         query="?st=20261112&et=20261112",
+        decimal=True,
     )
     (bar,) = result.bars
-    assert status == 200 and bar == bars.DailyBar("600000.SH", DAY, "none", 3, 5, 2, 4, 3, 123, 500, False)
+    assert status == 200 and bar == bars.DailyBar(
+        "600000.SH", DAY, "none", Decimal("3.10"), 5, 2, 4, 3, 123, 500, False
+    )
+
+
+@pytest.fixture
+def http_response(monkeypatch):
+    response = Mock(status=200)
+    connection = Mock()
+    connection.getresponse.return_value = response
+    addresses = [(egress.socket.AF_INET, egress.socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+    monkeypatch.setattr(egress.socket, "getaddrinfo", Mock(return_value=addresses))
+    monkeypatch.setattr(egress.socket, "socket", Mock())
+    monkeypatch.setattr(egress.ssl, "create_default_context", Mock())
+    monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=connection))
+    monkeypatch.setattr(egress.ng, "register_resolved_ip", Mock())
+    return response
+
+
+def test_http_numeric_history(http_response):
+    http_response.read.return_value = (
+        b'[{"t":"20261112","o":3.10,"h":3.50,"l":3.00,"c":3.40,'
+        b'"pc":3.05,"v":1.23,"a":500.50,"sf":0}]'
+    )
+    args = (bars.history_path("600000.SH"), "", bars.history_query(DAY, DAY))
+    status, body = egress._https_get(*args, decimal=True)
+    (bar,) = bars.parse_history("600000.SH", DAY, DAY, body).bars
+    assert status == 200 and bar.volume == Decimal("123") and bar.is_suspended is False
+    values = (bar.open, bar.high, bar.low, bar.close, bar.pre_close, bar.amount)
+    expected = ("3.10", "3.50", "3.00", "3.40", "3.05", "500.50")
+    for value, raw in zip(values, expected, strict=True):
+        assert value.compare_total(Decimal(raw)) == 0
+    _, legacy = egress._https_get(*args, decimal=False)
+    with pytest.raises(bars.DailyHaltError, match="daily_bars_payload_invalid"):
+        bars.parse_history("600000.SH", DAY, DAY, legacy)
+
+
+def test_http_decimal_error_body_uses_legacy_types(http_response):
+    http_response.read.return_value = b'{"code":103.0}'
+    status, body = egress._https_get("/", "", decimal=True)
+    assert type(body["code"]) is float and daily_lists.limited(status, body)
+
+
+@pytest.mark.parametrize("query", ["", "?st=20261112"])
+@pytest.mark.parametrize("decimal", [False, True])
+def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
+    _, _, args = source
+    core = Mock()
+    core.next_call.side_effect = lambda _: SimpleNamespace(
+        licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1]
+    )
+    monkeypatch.setattr(egress, "_lease_is_valid", lambda *_: True)
+    monkeypatch.setattr(egress, "_admit", lambda **_: (None, None, None))
+    transport = Mock(return_value=(200, []))
+    egress.mairui_get(
+        **args, core=core, priority=Priority.P1, path="/", secret="", transport=transport,
+        query=query, decimal=decimal,
+    )
+    if decimal:
+        transport.assert_called_once_with("/", "", query, decimal=True)
+    elif query:
+        transport.assert_called_once_with("/", "", query)
+    else:
+        transport.assert_called_once_with("/", "")
 
 
 @pytest.mark.parametrize(
@@ -226,13 +293,71 @@ def test_parse_rejects_entire_batch(bad):
 
 
 def test_parse_suspension_and_duplicate():
-    row = {"t": DATE, "sf": "1"}
-    (bar,) = bars.parse_history("600000.SH", DAY, DAY, [{"t": "20261111"}, row]).bars
-    assert bar == bars.DailyBar(
-        "600000.SH", DAY, "none", None, None, None, None, None, None, None, True
-    )
+    row = dict(ROW, o="3", h="3", l="3", c="3", v=0, a=0, sf="1")
+    result = bars.parse_history("600000.SH", DAY, DAY, [{"t": "20261111"}, row])
+    assert result.bars == (bars.DailyBar("600000.SH", DAY, "none", 3, 3, 3, 3, 3, 0, 0, True),)
+    assert result.bars[0].is_suspended is True and not result.gaps
     with pytest.raises(bars.DailyHaltError, match="daily_bars_payload_invalid"):
         bars.parse_history("600000.SH", DAY, DAY, [ROW, row])
+
+
+def test_partial_suspension_preserves_supplied_fields():
+    row = {"t": DATE, "sf": True, "o": "", "c": None, "h": "5", "v": "1.23"}
+    (bar,) = bars.parse_history("600000.SH", DAY, DAY, [row]).bars
+    assert bar == bars.DailyBar(
+        "600000.SH", DAY, "none", None, 5, None, None, None, 123, None, True
+    )
+
+
+@pytest.mark.parametrize(("field", "bad"), [
+    ("o", 0), ("h", "Infinity"), ("l", -1), ("c", 8), ("pc", "NaN"),
+    ("v", "0.001"), ("v", -1), ("a", -1), ("a", True),
+])
+def test_suspension_rejects_invalid_source_value(field, bad):
+    row = dict(ROW, t="20261113", sf=1)
+    row[field] = bad
+    with pytest.raises(bars.DailyHaltError, match="daily_bars_payload_invalid"):
+        bars.parse_history("600000.SH", DAY, DAY + dt.timedelta(days=1), [ROW, row])
+
+
+@pytest.mark.parametrize(
+    "flag", [{}, {"sf": "x"}, {"sf": 2}, {"sf": None}, {"sf": ""}, {"sf": "true"},
+             {"sf": 0.0}, {"sf": Decimal("1.0")}],
+)
+def test_unknown_sf_is_gap(flag):
+    code = "600000.SH"
+    unknown = {k: v for k, v in ROW.items() if k != "sf"} | flag
+    gap = BarGap(code, DAY, "no_source", "daily_bars_sf_unknown")
+    result = bars.parse_history(code, DAY, DAY, [unknown])
+    assert result.bars == () and result.gaps == (gap,)
+    next_day = DAY + dt.timedelta(days=1)
+    mixed = bars.parse_history(code, DAY, next_day, [unknown, dict(ROW, t=next_day.isoformat())])
+    (bar,) = mixed.bars
+    assert bar.trade_date == next_day and bar.is_suspended is False and mixed.gaps == (gap,)
+    with pytest.raises(bars.DailyHaltError, match="daily_bars_payload_invalid"):
+        bars.parse_history(code, DAY, DAY, [unknown, ROW])
+
+
+def test_fetch_unknown_sf_records_missing(source, monkeypatch):
+    send, _, args = source
+    code = "600000.SH"
+    row = {k: v for k, v in ROW.items() if k != "sf"}
+    get = Mock(return_value=egress.EgressResult(200, [row], Signal.OK, []))
+    monkeypatch.setattr(egress, "mairui_get", get)
+    monkeypatch.setattr(bars, "covered", lambda *_: True)
+    monkeypatch.setattr(bars, "daily_universe", lambda *_: [code])
+    record = Mock()
+    upsert = Mock(side_effect=AssertionError("unknown sf reached the writer"))
+    monkeypatch.setattr(bars, "upsert_daily_bars", upsert)
+    written = bars.fetch_mairui_daily_bars(
+        Mock(), trade_date=DAY, user_id=GRANT.user_id, transport=send, grant_reader=lambda: GRANT,
+        clock=args["clock"], stop_path=args["stop"], halt_path=args["halt"], run_recorder=record,
+        window_trading_days=1,
+    )
+    upsert.assert_not_called()
+    stats = record.call_args.kwargs["stats"]
+    assert written == 0 and stats["missing"] == 1
+    assert stats["issues"] == [f"daily_bars_missing:{code}"] and "history_evidence" not in stats
 
 
 def enqueue_filtered(state, codes):

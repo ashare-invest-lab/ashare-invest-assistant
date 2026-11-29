@@ -225,8 +225,12 @@ def single_egress(engine: Engine) -> Iterator[EgressLease | None]:
             lock.commit()
 
 
-def _https_get(path: str, secret: str, query: str = "") -> tuple[int, object]:
+def _https_get(
+    path: str, secret: str, query: str = "", decimal: bool = False
+) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
+    from decimal import Decimal
+
     from app.ingest.daily_lists import DailyHaltError
 
     tls: ssl.SSLSocket | None = None
@@ -259,7 +263,9 @@ def _https_get(path: str, secret: str, query: str = "") -> tuple[int, object]:
         if len(payload) > 16 * 1024 * 1024:
             raise DailyHaltError("response_too_large")
         try:
-            body = json.loads(payload)
+            body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
+            if decimal and isinstance(body, dict):
+                body = json.loads(payload)
         except (ValueError, UnicodeError):
             body = "103:" if re.search(rb"(?<!\d)(103|429)(?!\d)", payload) else None
         return response.status, body
@@ -482,6 +488,7 @@ def mairui_get(
     transport: Callable[..., tuple[int, object]] = _https_get,
     verify: bool = False,
     query: str = "",
+    decimal: bool = False,
 ) -> EgressResult:
     """Admit via IngestCore then call ``transport``. Order is fixed (contract §7.11.5).
 
@@ -537,7 +544,12 @@ def mairui_get(
         with ng.egress_window(
             lease, lambda: _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S)
         ):
-            status_code, body = transport(path, secret, query) if query else transport(path, secret)
+            if decimal:
+                status_code, body = transport(path, secret, query, decimal=True)
+            elif query:
+                status_code, body = transport(path, secret, query)
+            else:
+                status_code, body = transport(path, secret)
     except ng.EgressBlocked:
         _settle_failed_call(core, dispatched, clock, verify=verify)
         raise DailyHaltError("transport_or_response_failed_no_retry") from None

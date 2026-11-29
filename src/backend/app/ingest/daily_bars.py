@@ -35,6 +35,7 @@ from app.ingest.egress import HALT_LIMIT, EgressDenied
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
+    BarGap,
     DailyBar,
     DailyBarsResult,
     HistoryConfirmation,
@@ -102,7 +103,9 @@ def history_query(start: dt.date, end: dt.date) -> str:
 def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
-    bars: dict[dt.date, DailyBar] = {}
+    seen: set[dt.date] = set()
+    bars: list[DailyBar] = []
+    gaps: list[BarGap] = []
     try:
         for row in body:
             if not isinstance(row, dict):
@@ -110,39 +113,46 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
             day = _trade_date(row.get("t"))
             if not start <= day <= end:
                 continue
-            if day in bars:
+            if day in seen:
                 raise ValueError
+            seen.add(day)
             for key in ("code", "dm", "symbol", "secu_code", "security"):
                 identity = str(row.get(key, "")).upper().replace(" ", "")
                 if identity and identity not in (code, code[:6], code.replace(".", "")):
                     raise ValueError
-            if _is_suspended(row.get("sf")):
-                bars[day] = DailyBar(
-                    code, day, "none", None, None, None, None, None, None, None, True
-                )
+            sf = row.get("sf")
+            if not isinstance(sf, (int, str)) or sf not in (0, 1, "0", "1"):
+                gaps.append(BarGap(code, day, "no_source", "daily_bars_sf_unknown"))
                 continue
-            open_, high, low, close, lots, amount = (
-                _decimal(row.get(k), k) for k in ("o", "h", "l", "c", "v", "a")
+            suspended = _is_suspended(sf)
+            open_, high, low, close, pc, lots, amount = (
+                None if (suspended or k == "pc") and row.get(k) in (None, "")
+                else _decimal(row.get(k), k)
+                for k in ("o", "h", "l", "c", "pc", "v", "a")
             )
-            pc = None if row.get("pc") in (None, "") else _decimal(row["pc"], "pc")
-            sign, digits, exponent = lots.as_tuple()
-            if not isinstance(exponent, int):
+            if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
                 raise ValueError
-            shares = Decimal((sign, digits, exponent + 2))
             if (
-                shares != shares.to_integral_value()
-                or shares < 0
-                or amount < 0
-                or not 0 < low <= min(open_, close) <= max(open_, close) <= high
-                or (pc is not None and pc <= 0)
+                open_ is not None and high is not None and low is not None and close is not None
+                and not low <= min(open_, close) <= max(open_, close) <= high
             ):
                 raise ValueError
-            bars[day] = DailyBar(
-                code, day, "none", open_, high, low, close, pc, shares, amount, False
+            if amount is not None and amount < 0:
+                raise ValueError
+            shares = None
+            if lots is not None:
+                sign, digits, exponent = lots.as_tuple()
+                if not isinstance(exponent, int):
+                    raise ValueError
+                shares = Decimal((sign, digits, exponent + 2))
+                if shares < 0 or shares != shares.to_integral_value():
+                    raise ValueError
+            bars.append(
+                DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
             )
     except (ValueError, ArithmeticError):
         raise DailyHaltError("daily_bars_payload_invalid") from None
-    return DailyBarsResult(bars=tuple(bars.values()))
+    return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
 
 
 class MairuiDailyBarsSource:
@@ -187,6 +197,7 @@ class MairuiDailyBarsSource:
                     stop=stop,
                     halt=halt,
                     query=history_query(start, end),
+                    decimal=True,
                 )
             finally:
                 secret = ""
