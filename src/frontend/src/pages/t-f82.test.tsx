@@ -134,6 +134,47 @@ describe('T-F82 stream consumption', () => {
     expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_as_of).toBe('2026-11-02T10:31:25+08:00');
   });
 
+  it.each([
+    ['closed', '2026-11-01'],
+    ['non_trading_day', '2026-10-30'],
+  ] as const)('周日快照 %s 跨北京日后按周一心跳计龄，较新行情恢复', (session, tradeDate) => {
+    const qc = new QueryClient();
+    const row = TERMINAL_ROWS.find((item) => item.quote)!;
+    const before = { ...row, quote: null, data_status: 'fresh' as const };
+    const clock = { server_time: '2026-11-01T18:00:00+08:00', trade_date: tradeDate, session };
+    const terminalKey = qk.terminal('all');
+    const quoteKey = mk.quote(row.security_code);
+    qc.setQueryData(terminalKey, { ...clock, rows: [before] });
+    qc.setQueryData(qk.today, { ...clock, focus: { items: [before] } });
+    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t: null, data_status: 'fresh' });
+
+    const heartbeat = (at: string) => applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at } });
+    const sendQuote = (t: string) => {
+      const event = quoteEvent(row.security_code);
+      event.data.items[0].t = event.data.data_as_of = t;
+      applyStreamEvent(qc, event);
+    };
+    const expectQuote = (t: string, data_status: QuoteItem['data_status']) => {
+      expect(qc.getQueryData<TerminalResponse>(terminalKey)!.rows[0]).toMatchObject({ quote: { t }, data_status });
+      expect(qc.getQueryData<TodayResponse>(qk.today)!.focus.items[0]).toMatchObject({ quote: { t }, data_status });
+      expect(qc.getQueryData<QuoteItem>(quoteKey)).toMatchObject({ t, data_status });
+    };
+
+    heartbeat('2026-11-01T18:00:30+08:00');
+    heartbeat('2026-11-02T10:31:00+08:00');
+    sendQuote('2026-11-02T10:30:10+08:00');
+    expectQuote('2026-11-02T10:30:10+08:00', 'stale');
+    sendQuote('2026-11-02T10:30:55+08:00');
+    expectQuote('2026-11-02T10:30:55+08:00', 'fresh');
+
+    heartbeat('2026-11-02T12:00:00+08:00');
+    expectQuote('2026-11-02T10:30:55+08:00', 'stale');
+    sendQuote('2026-11-02T11:29:50+08:00');
+    expectQuote('2026-11-02T11:29:50+08:00', 'fresh');
+    expect(qc.getQueryData(terminalKey)).toMatchObject(clock);
+    expect(qc.getQueryData(qk.today)).toMatchObject(clock);
+  });
+
   it('/today 条件补读收到 304 时保留按 t 更新的 SSE 行情', async () => {
     const fixture = await (await fetch('/api/v1/today')).json() as TodayResponse;
     const row = fixture.focus.items.find((item) => item.quote)!;
@@ -376,7 +417,7 @@ describe('T-F82 行情展示口径', () => {
     expect(head).not.toHaveTextContent('basis');
   });
 
-  it('stale 且有 t 时显示收盘价标签', async () => {
+  it('stale 且 t 为北京时间 15:00 时显示收盘价标签', async () => {
     renderStockQuote(quoteWithExtraFields({ data_status: 'stale', t: '2026-10-30T15:00:00+08:00', data_as_of: '2026-11-02T08:20:00+08:00' }));
     expect(await screen.findByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
   });

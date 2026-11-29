@@ -39,8 +39,9 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
   if (!snapshot) return { now: observed };
   const { server_time: now, session, trade_date: tradeDate } = snapshot;
   const snapshotAt = quoteTime(now);
-  // 观察时钟可以推进同一北京时间日期内的时段。跨日的交易日历仍取聚合快照。
-  if (observed && snapshotAt !== null && observed.getTime() > snapshotAt && localParts(observed).date === localParts(new Date(snapshotAt)).date) {
+  if (observed && snapshotAt !== null && observed.getTime() > snapshotAt) {
+    // 跨北京日后，由新观察时点推算时段，旧快照的 session 和 trade_date 随日期失效。
+    if (localParts(observed).date !== localParts(new Date(snapshotAt)).date) return { now: observed };
     return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate };
   }
   return { now, session, tradeDate };
