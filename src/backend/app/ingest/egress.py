@@ -225,7 +225,7 @@ def single_egress(engine: Engine) -> Iterator[EgressLease | None]:
             lock.commit()
 
 
-def _https_get(path: str, secret: str) -> tuple[int, object]:
+def _https_get(path: str, secret: str, query: str = "") -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from app.ingest.daily_lists import DailyHaltError
 
@@ -251,7 +251,7 @@ def _https_get(path: str, secret: str) -> tuple[int, object]:
         tls = ctx.wrap_socket(raw, server_hostname=HOST)
         conn = http.client.HTTPSConnection(HOST, timeout=20)
         conn.sock = tls
-        conn.request("GET", path + quote(secret, safe=""))
+        conn.request("GET", path + quote(secret, safe="") + query)
         response = conn.getresponse()
         if response.status in (103, 429):
             return response.status, None
@@ -479,8 +479,9 @@ def mairui_get(
     clock: Callable[[], dt.datetime],
     stop: Path,
     halt: Path,
-    transport: Callable[[str, str], tuple[int, object]] = _https_get,
+    transport: Callable[..., tuple[int, object]] = _https_get,
     verify: bool = False,
+    query: str = "",
 ) -> EgressResult:
     """Admit via IngestCore then call ``transport``. Order is fixed (contract §7.11.5).
 
@@ -536,7 +537,7 @@ def mairui_get(
         with ng.egress_window(
             lease, lambda: _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S)
         ):
-            status_code, body = transport(path, secret)
+            status_code, body = transport(path, secret, query) if query else transport(path, secret)
     except ng.EgressBlocked:
         _settle_failed_call(core, dispatched, clock, verify=verify)
         raise DailyHaltError("transport_or_response_failed_no_retry") from None

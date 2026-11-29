@@ -346,10 +346,11 @@ def test_heartbeat_hooks_only_matching_source_with_zero_default_io(monkeypatch, 
     monkeypatch.setattr(verify_licence, "tick", lambda *a, **k: events.append("verify"))
     actual_tick = module.tick
 
-    def observed_tick(arg):
+    def observed_tick(arg, **kwargs):
+        assert isinstance(kwargs["transport"], fetcher.MairuiDailyBarsSource)
         assert arg is engine
         events.append("bars")
-        return actual_tick(arg)
+        return actual_tick(arg, **kwargs)
 
     monkeypatch.setattr(module, "tick", observed_tick)
     settings = SimpleNamespace(

@@ -4,8 +4,7 @@
 不进Settings、不读环境或回执放宽预算；移除旧unlimited路径。
 打开任一生效常量仍属单D，须用户本人批准，本模块不提供切换入口。
 
-本模块不读证书、不调用 ``mairui_get``；出网只通过调用方注入的 transport。
-未注入时 fail-closed，不打开套接字。k 未测得前，单日按每标的一段计计划调用。
+麦蕊出网只经 egress.mairui_get。k 未测得前，单日按每标的一段计计划调用。
 """
 
 from __future__ import annotations
@@ -14,21 +13,27 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import stat
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
+from app.bj_offline_volume import CodeReject, _decimal, _is_suspended, _trade_date, market_of
 from app.common.errors import AppError
+from app.ingest import daily_lists, egress, runtime
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, window_days
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, limited
 from app.ingest.egress import HALT_LIMIT, EgressDenied
+from app.ingest.state import Priority
+from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
     DailyBar,
     DailyBarsResult,
@@ -79,10 +84,121 @@ class DailyBarsBudget:
     cap: int | None = None
 
 
+def history_path(code: str) -> str:
+    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code):
+        try:
+            if market_of(code[:6]) == code[-2:]:
+                return f"/hsstock/history/{code}/d/n/"
+        except CodeReject:
+            pass
+    raise DailyHaltError("daily_bars_code_invalid")
+
+
+def history_query(start: dt.date, end: dt.date) -> str:
+    """两端均发；上游单日 st=et 的行为未验证。"""
+    return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
+
+
+def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
+    if not isinstance(body, list):
+        raise DailyHaltError("daily_bars_payload_invalid")
+    bars: dict[dt.date, DailyBar] = {}
+    try:
+        for row in body:
+            if not isinstance(row, dict):
+                raise ValueError
+            day = _trade_date(row.get("t"))
+            if not start <= day <= end:
+                continue
+            if day in bars:
+                raise ValueError
+            for key in ("code", "dm", "symbol", "secu_code", "security"):
+                identity = str(row.get(key, "")).upper().replace(" ", "")
+                if identity and identity not in (code, code[:6], code.replace(".", "")):
+                    raise ValueError
+            if _is_suspended(row.get("sf")):
+                bars[day] = DailyBar(
+                    code, day, "none", None, None, None, None, None, None, None, True
+                )
+                continue
+            open_, high, low, close, lots, amount = (
+                _decimal(row.get(k), k) for k in ("o", "h", "l", "c", "v", "a")
+            )
+            pc = None if row.get("pc") in (None, "") else _decimal(row["pc"], "pc")
+            sign, digits, exponent = lots.as_tuple()
+            if not isinstance(exponent, int):
+                raise ValueError
+            shares = Decimal((sign, digits, exponent + 2))
+            if (
+                shares != shares.to_integral_value()
+                or shares < 0
+                or amount < 0
+                or not 0 < low <= min(open_, close) <= max(open_, close) <= high
+                or (pc is not None and pc <= 0)
+            ):
+                raise ValueError
+            bars[day] = DailyBar(
+                code, day, "none", open_, high, low, close, pc, shares, amount, False
+            )
+    except (ValueError, ArithmeticError):
+        raise DailyHaltError("daily_bars_payload_invalid") from None
+    return DailyBarsResult(bars=tuple(bars.values()))
+
+
 class MairuiDailyBarsSource:
-    """仅 ingest 进程可调用的麦蕊日 K 源。出网必须走注入的 transport。"""
+    """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
     name = "mairui"
+
+    def __init__(self, *, secret_loader: Callable[[Engine, uuid.UUID], str] | None = None) -> None:
+        self._secret_loader = secret_loader
+
+    def __call__(self, code: str, start: dt.date, end: dt.date) -> tuple[int, None]:
+        raise DailyHaltError("daily_bars_transport_unbound")
+
+    def bind(
+        self,
+        *,
+        engine: Engine,
+        lease: egress.EgressLease,
+        licence_id: uuid.UUID,
+        user_id: uuid.UUID,
+        clock: Clock,
+        stop: Path,
+        halt: Path,
+    ) -> Transport:
+        def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
+            if code.endswith(".BJ"):
+                return 200, None
+            path = history_path(code)
+            loader = self._secret_loader or daily_lists.credential
+            secret = loader(engine, licence_id)
+            try:
+                result = egress.mairui_get(
+                    lease=lease,
+                    core=runtime.get_ingest_core(),
+                    engine=engine,
+                    licence_id=licence_id,
+                    user_id=user_id,
+                    path=path,
+                    secret=secret,
+                    priority=Priority.P1,
+                    clock=clock,
+                    stop=stop,
+                    halt=halt,
+                    query=history_query(start, end),
+                )
+            finally:
+                secret = ""
+            if (
+                result.status != 200
+                or result.signal != Signal.OK
+                or not isinstance(result.body, list)
+            ):
+                raise DailyHaltError("daily_bars_upstream_failed_no_retry")
+            return 200, parse_history(code, start, end, result.body)
+
+        return send
 
 
 def daily_bars_batch_budget(value: object, batch_kind: str = "daily") -> DailyBarsBudget:
@@ -230,6 +346,7 @@ def fetch_mairui_daily_bars(
     run_recorder: Callable[..., None] | None = None,
     code_ready: Callable[[str], bool] | None = None,
     page_days: int | None = None,
+    codes_filter: Sequence[str] | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     send = transport if transport is not None else _transport_disabled
@@ -328,6 +445,9 @@ def fetch_mairui_daily_bars(
         return 0
 
     codes = daily_universe(conn, user_id, trade_date)
+    if codes_filter is not None:
+        selected = set(codes_filter)
+        codes = [code for code in codes if code in selected]
     if not codes:
         record_run(
             conn,
