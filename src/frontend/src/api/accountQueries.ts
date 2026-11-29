@@ -177,9 +177,10 @@ export const useUploadImport = () =>
     },
   });
 
+type CachedImportBatch = ImportBatch & { verifyingOptions?: true };
 /** 批次详情：uploaded/parsing 时每秒轮询，终态停止 */
 export const useImportBatch = (id: string | null) =>
-  useQuery({
+  useQuery<CachedImportBatch>({
     queryKey: ak.batch(id ?? ''),
     queryFn: ({ signal }) => apiGet<ImportBatch>(`/imports/${encodeURIComponent(id!)}`, undefined, signal),
     enabled: !!id,
@@ -227,8 +228,9 @@ export function useImportOptions(id: string) {
     onSettled: async (response) => {
       // PUT 结束后丢弃旧请求，避免复用提交前开始的 GET。
       await qc.cancelQueries({ queryKey: batchKey, exact: true });
+      // 取消或替换 GET 时保留待核实标记，成功写入的 GET 响应会替换它。
+      qc.setQueryData<CachedImportBatch>(batchKey, (old) => old && { ...old, status: response?.status ?? old.status, verifyingOptions: true });
       if (response) {
-        qc.setQueryData<ImportBatch>(batchKey, (old) => old ? { ...old, status: response.status } : old);
         const rows = { queryKey: [...batchKey, 'rows'] };
         void qc.cancelQueries(rows);
         qc.removeQueries(rows);

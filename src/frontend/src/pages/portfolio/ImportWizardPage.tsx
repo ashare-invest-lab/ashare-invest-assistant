@@ -208,7 +208,7 @@ function BatchView({ id }: { id: string }) {
         />
       ) : null}
       {step === 1 ? <Loading text="正在解析文件…" /> : null}
-      {b.status === 'previewed' || b.status === 'failed' ? <PreviewStep b={b} onCommitted={setResult} /> : null}
+      {b.status === 'previewed' || b.status === 'failed' ? <PreviewStep b={b} verifyingOptions={!!b.verifyingOptions} onCommitted={setResult} /> : null}
       {b.status === 'committed' || b.status === 'reverted' || b.status === 'discarded' ? <DoneStep b={b} result={result} /> : null}
     </div>
   );
@@ -295,7 +295,7 @@ function DetectPanel({ b, opts }: { b: ImportBatch; opts: ReturnType<typeof useI
   );
 }
 
-function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: ImportConfirmResponse) => void }) {
+function PreviewStep({ b, verifyingOptions, onCommitted }: { b: ImportBatch; verifyingOptions: boolean; onCommitted: (r: ImportConfirmResponse) => void }) {
   const previewed = b.status === 'previewed';
   const cash = b.kind === 'cash_movements';
   const dedup = cash ? CASH_DEDUP_STATUS : DEDUP_STATUS;
@@ -372,7 +372,7 @@ function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Impo
             </section>
           ) : null}
 
-          <ConfirmPanel key={coverageKey} b={b} reparsePending={opts.isPending} reparseSubmittedAt={opts.submittedAt} onCommitted={onCommitted} />
+          <ConfirmPanel key={coverageKey} b={b} reparsePending={opts.isPending || verifyingOptions} reparseSubmittedAt={opts.submittedAt} onCommitted={onCommitted} />
         </>
       ) : (
         <>

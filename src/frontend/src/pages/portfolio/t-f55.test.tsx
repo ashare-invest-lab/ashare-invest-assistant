@@ -269,8 +269,8 @@ function showBatch(batch: ImportBatch) {
   return mount(batch.batch_id);
 }
 
-function reparseWithDelayedBatchRead(reply: Response) {
-  const b = cashBatch({ coverage: { ...range, source: 'inferred' } });
+function reparseWithDelayedBatchRead(reply: Response, fileFindings: ImportBatch['file_findings'] = []) {
+  const b = cashBatch({ coverage: { ...range, source: 'inferred' }, file_findings: fileFindings });
   let putReceived = false;
   let releaseRead: (batch: ImportBatch | null) => void = () => {};
   const refreshedBatch = new Promise<ImportBatch | null>((resolve) => { releaseRead = resolve; });
@@ -578,6 +578,38 @@ describe('资金流水逐入口验收（虚构夹具）', () => {
       fireEvent.click(confirm);
       expect(await screen.findByTestId('import-done')).toHaveTextContent('写入资金流水 1 条');
       expect(calls.map(({ body }) => body)).toEqual([{ mode: 'all', acknowledge_warnings: false, acknowledge_coverage: true }]);
+    } finally {
+      releaseRead(b);
+    }
+  });
+
+  it('两次提示处理替换核实 GET，最后一次成功返回前不能重勾旧区间', async () => {
+    const findings = ['IMPORT_ENCODING_LOW_CONFIDENCE', 'IMPORT_FORMAT_LOW_CONFIDENCE'].map((code) => finding(code));
+    const { b, readAfterPut, releaseRead } = reparseWithDelayedBatchRead(HttpResponse.error(), findings);
+    const calls = trackConfirm(() => confirmSuccess(1));
+    server.use(http.post(`${BATCH}/findings/:findingId/resolve`, ({ params }) => HttpResponse.json(findings.find((f) => f.id === params.findingId))));
+    try {
+      await reparseAfterAcknowledgingCoverage();
+      await waitFor(() => expect(readAfterPut).toHaveBeenCalledTimes(1));
+      for (const [index, f] of findings.entries()) {
+        fireEvent.click(screen.getByTestId(`resolve-${f.id}`));
+        await waitFor(() => expect(readAfterPut).toHaveBeenCalledTimes(index + 2));
+      }
+      await screen.findByText(/重新解析失败/);
+      const box = screen.getByRole('checkbox', { name: `确认推断覆盖区间（${from} 至 ${to}）` });
+      const confirm = screen.getByTestId('confirm-import');
+      fireEvent.click(box);
+      fireEvent.click(confirm);
+      expect(box).toBeDisabled();
+      expect(box).not.toBeChecked();
+      expect(confirm).toBeDisabled();
+
+      releaseRead(b);
+      await waitFor(() => expect(box).toBeEnabled());
+      expect(confirm).toBeDisabled();
+      fireEvent.click(box);
+      expect(confirm).toBeEnabled();
+      expect(calls).toEqual([]);
     } finally {
       releaseRead(b);
     }
