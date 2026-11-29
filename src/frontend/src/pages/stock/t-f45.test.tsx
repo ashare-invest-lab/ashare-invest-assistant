@@ -168,19 +168,27 @@ it.each([
   ['收盘后仍是旧盘中价', '2026-11-02T17:30:00+08:00', '2026-11-02T10:00:00+08:00', '2026-11-02 10:00'],
   ['换算后为北京时间 07:30', '2026-11-02T10:31:00+08:00', '2026-10-29T23:30:00Z', '2026-10-30 07:30'],
   ['晚于 15:00 整点', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:01+08:00', '2026-11-02 15:00:01'],
-  ['晚于 15:00 整点一微秒', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00.000001+08:00', '2026-11-02 15:00'],
-  ['快照时尚未到达的收盘时点', '2026-11-02T10:31:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00'],
-  ['采集早于收盘', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00', '2026-11-02T14:59:59+08:00'],
-])('过期行情保留原时点且无收盘标签：%s', async (_scenario, snapshotAt, t, displayedTime, collectedAt = t) => {
+  ['晚于 15:00 整点一微秒', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00.000001+08:00', null],
+  ['快照时尚未到达的收盘时点', '2026-11-02T10:31:00+08:00', '2026-11-02T15:00:00+08:00', null],
+  ['采集早于收盘', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', null, '2026-11-02T14:59:59+08:00'],
+])('服务端过期行情的原时点、收盘标签和量额提示：%s', async (_scenario, snapshotAt, t, displayedTime, collectedAt = t) => {
   // /quotes 没有 session 或 server_time，固定收到快照的时间，按接口提供 stale 状态。
   vi.setSystemTime(new Date(snapshotAt));
   renderQuote({ t, data_as_of: collectedAt, data_status: 'stale' });
   const head = await screen.findByTestId('stock-head');
   expect(await within(head).findByText('已过期', { exact: true })).toBeInTheDocument();
   const quote = head.querySelector<HTMLElement>('.sh-quote')!;
-  expect(within(quote).getByText(displayedTime, { exact: true })).toBeVisible();
-  expect(quote).not.toHaveTextContent('收盘价');
-  expect(head).not.toHaveTextContent('收盘价回退，无成交量/额');
+  if (displayedTime === null) {
+    expect(within(quote).getByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·11-02$/);
+    expect(quote.querySelector('.muted.small.mono')).not.toBeInTheDocument();
+  } else {
+    expect(within(quote).getByText(displayedTime, { exact: true })).toBeVisible();
+    expect(quote).not.toHaveTextContent('收盘价');
+  }
+  for (const label of ['成交量', '成交额']) {
+    const stat = within(head).getByText(label, { selector: 'label' }).parentElement!;
+    expect(within(stat).getByRole('button')).toHaveAccessibleDescription('收盘价回退，无成交量/额');
+  }
 });
 
 it.each([
