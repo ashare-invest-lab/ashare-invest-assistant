@@ -108,8 +108,13 @@ export const useSecuritySignals = (code: string | undefined, tradeDate: string |
   });
 };
 
-export const useSignals = () =>
-  useQuery({ queryKey: qk.signals, queryFn: ({ signal }) => apiGet<Paged<SignalEvent>>('/signals', { limit: 50 }, signal), refetchInterval: 15_000 });
+export const useSignals = (code: string | null) =>
+  useQuery({
+    queryKey: [...qk.signals, code],
+    queryFn: ({ signal }) => apiGet<Paged<SignalEvent>>('/signals', { security_code: code, limit: 50 }, signal),
+    enabled: !!code,
+    refetchInterval: 15_000,
+  });
 
 export const useNotifications = () =>
   useQuery({ queryKey: qk.notifications, queryFn: ({ signal }) => apiGet<Paged<Notification>>('/notifications', { limit: 50 }, signal) });
