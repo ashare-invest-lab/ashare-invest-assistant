@@ -13,6 +13,7 @@ from app.aggregates.market_overview import _change_pct_text
 from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.ingest.mode import verification_is_offline
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
@@ -133,7 +134,7 @@ def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
 
 
 def _realtime_enabled(settings: Settings) -> bool:
-    return settings.realtime_quotes_source == "mairui" or (
+    return (settings.realtime_quotes_source == "mairui" and not verification_is_offline()) or (
         settings.realtime_quotes_source == "fake" and settings.app_env == "test"
     )
 

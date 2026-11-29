@@ -1,4 +1,4 @@
-"""Run both aggregate HTTP routes against synthetic quote rows, without network I/O."""
+"""Run quote and aggregate HTTP routes against synthetic rows, without network I/O."""
 
 # ruff: noqa: S101
 from __future__ import annotations
@@ -20,7 +20,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Connection, Select
 
 from app.aggregates import models, service
-from app.api.v1 import aggregates
+from app.api.v1 import aggregates, quotes
 from app.auth import deps
 from app.config import BusinessConfig, Settings, load_yaml_dir
 from app.marketdata import daily_snapshot, quotes_read
@@ -106,6 +106,7 @@ def world(
     monkeypatch.setattr(aggregates, "market_clock", Mock(return_value=clock))
     app = FastAPI()
     app.include_router(aggregates.router, prefix="/api/v1")
+    app.include_router(quotes.router, prefix="/api/v1")
     app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=USER)
     engine = SimpleNamespace(connect=lambda: nullcontext(conn))
     app.dependency_overrides[deps.get_engine] = lambda: engine
@@ -125,8 +126,10 @@ def world(
         denied.assert_not_called()
 
 
-def get(world: SimpleNamespace, endpoint: str) -> dict[str, Any]:
-    response = world.client.get(f"/api/v1/{endpoint}")
+def get(
+    world: SimpleNamespace, endpoint: str, *, params: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    response = world.client.get(f"/api/v1/{endpoint}", params=params)
     assert response.status_code == 200
     return response.json()
 
@@ -168,6 +171,40 @@ def test_off_routes_match_omitted_settings_without_reading_snapshots(
     assert rows[WITHOUT_CLOSE].data_status == "unavailable"
     assert rows[WITHOUT_CLOSE].quote is None
     assert not {"market.quotes_snapshot", "market.realtime_quotes"}.intersection(world.reads)
+
+
+def test_mairui_replay_routes_match_off_without_reading_snapshots(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    for endpoint in ("quotes", "terminal", "today"):
+        params = {"codes": ",".join(CODES)} if endpoint == "quotes" else None
+        world.source = "mairui"
+        world.reads.clear()
+        actual = get(world, endpoint, params=params)
+
+        assert world.reads.count("market.quotes_snapshot") == 0
+        assert world.reads.count("market.daily_bars") == 1
+        world.source = "off"
+        assert actual == get(world, endpoint, params=params)
+
+
+def test_online_mairui_routes_still_read_snapshots(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world.source = "mairui"
+    monkeypatch.setattr(quotes_read, "verification_is_offline", lambda: False)
+
+    items = get(world, "quotes", params={"codes": ",".join(CODES)})["items"]
+    terminal = get(world, "terminal")["rows"]
+    today = get(world, "today")["focus"]["items"]
+
+    expected = {WITH_CLOSE: "11.25", WITHOUT_CLOSE: "12.50"}
+    assert {item["security_code"]: item["price"] for item in items} == expected
+    for rows in (terminal, today):
+        assert {row["security_code"]: row["quote"]["price"] for row in rows} == expected
+    assert all(row["data_status"] == "fresh" for row in [*items, *terminal, *today])
+    assert world.reads.count("market.quotes_snapshot") == 3
 
 
 @pytest.mark.parametrize("source", ["fake", "off"])

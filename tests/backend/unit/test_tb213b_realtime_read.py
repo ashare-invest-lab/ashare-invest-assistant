@@ -181,14 +181,17 @@ def test_unusable_licence_never_returns_realtime_or_daily_rows(
     daily.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["omitted", "off", "fake_outside_test"])
+@pytest.mark.parametrize("mode", ["omitted", "off", "fake_outside_test", "mairui_replay"])
 def test_realtime_off_keeps_daily_read_and_skips_snapshot_query(
     monkeypatch: pytest.MonkeyPatch, mode: str,
 ) -> None:
+    if mode == "mairui_replay":
+        monkeypatch.setenv("MAIRUI_MODE", "replay")
     options = {
         "omitted": None,
         "off": settings_for_test("off"),
         "fake_outside_test": settings_for_test(app_env="local"),
+        "mairui_replay": settings_for_test("mairui"),
     }
     item, realtime, daily = _read(
         monkeypatch, [_realtime(NOW), _daily()], settings=options[mode],
@@ -213,6 +216,7 @@ def test_quote_route_uses_explicit_test_settings_for_snapshot_read(world: Simple
 def test_null_realtime_fields_are_preserved_and_no_basis_field_is_invented(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(quotes_read, "verification_is_offline", lambda: False)
     item, _, _ = _read(
         monkeypatch, [
             _realtime(NOW, price=None, pct_change=None, volume=None, amount=None),
