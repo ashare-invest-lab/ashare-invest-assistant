@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy import Connection, Select
 from sqlalchemy.dialects.postgresql.base import PGDialect
 
-from app.aggregates.market_overview import _daily_rows
+from app.aggregates.market_overview import _daily_rows, _latest_intraday
 
 DAY = dt.date(2026, 11, 13)
 LATEST_FINAL = dt.date(2026, 11, 11)
@@ -97,6 +97,12 @@ def test_fallback_filters_to_latest_final_day_when_connection_returns_whole_tabl
 def test_empty_pool_does_not_execute() -> None:
     conn = Mock(spec=Connection)
     assert _daily_rows(conn, (), LICENCE_ID, DAY, AS_OF, exact_day=False) == []
+    conn.execute.assert_not_called()
+
+
+def test_empty_pool_does_not_execute_latest_intraday() -> None:
+    conn = Mock(spec=Connection)
+    assert _latest_intraday(conn, (), LICENCE_ID, DAY, AS_OF) == []
     conn.execute.assert_not_called()
 
 
