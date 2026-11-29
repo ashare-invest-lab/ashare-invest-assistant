@@ -315,23 +315,24 @@ A0 假提供者验证算法，A1b 必须另测真实适配器读取隔离合成�
 - **P3 时点**。登记行 `available_at`、`computed_at` 必填非空；沿 §3.1，`available_at=max(必要依赖可见时刻, computed_at)`。任一必要依赖可见时刻未知则整体未知，拒绝登记为可用。不得由 `ex_date` 或 `fetched_at` 推导可见时刻；晚到修订以 `supersedes_id` 关联并追加新版本，旧版本不改。
 - **P4 读取**。`read_adjustment_factors` 沿 §4 只从 `app.horizon_input_versions` 取数，返回的 `factors` 各带 `date,value,available_at,version_id`，同一返回包使用同一 `snapshot_sha256`。只取 `date≤T` 且 `available_at≤as_of` 的合格版本，同时遵守 §2 A1-3 的事件可见与生效条件及 §4 的本人／证书范围。无合格版本返回空 `factors` 与 `adjust_factor_missing:<date>` 缺口；缺因子不补 1，不用旧观测掩盖未知事件。外呼次数为零。
 - **P5 重跑闸门**。废止「版本 `available_at` 的北京日期必须 ≤ 窗口首日」这一正式资格条件。回补或正式重跑可使用窗口首日后登记的 `adjust_factor` 版本，须在本轮启动时可引用（`available_at≤运行启动时刻`）。正式运行须冻结启动时刻与所用版本 ID，在运行记录标注「事后重算」，记录实际 `computed_at`、`available_at`、依赖与 `snapshot_sha256`。本条不新增表或列，不强制新增键。无出处或本条新定的命名与字段须标「未验证」，包括运行记录或 payload 的新增键名。
-  - 逐证券核对 `coverage_start≤窗口首日`、`coverage_end≥T`、`issues` 无阻断项。以冻结版本复用 P4 读取及 `prepare` 路径，窗口内每个实际交易日和锚 T 均须可解析，因子均须解析到同一 `snapshot_sha256`。锚日或窗内交易日四价缺证时不得放行。受影响的价格与价位为 null，沿用 `adjust_factor_missing:<date>` 与既有缺口，运行不得标作「正式」。不得补 1 或使用未登记的临时因子，不新增错误码。
-  - 沿 §3.3，禁止生成早于实际持久化的 `available_at` 或 `first_seen_at`，不得事后倒填。payload 中的事件与参考价须按各历史求值截止做 PIT，均须可见且已生效。凡主张「当时可得」的信号或成交，所用派生版本自身亦须满足 `available_at≤该决策截止`。晚产版本仅可用于标明时点的事后重算，不得充当历史决策当时可见的证据。
+  - 仅标注「事后重算」的路径按 P5 调用 P4 读取及 `prepare`。以冻结启动时刻核验派生版本的 `available_at≤启动时刻`，按固定 `version_id` 读取并消费该版本，两处均不得再以各历史 `as_of` 过滤该版本的可见性。调用时须显式保留窗口约定的历史锚 T，两处仍按 `date≤T` 过滤，不得把启动时刻作为 `as_of` 传入而以其北京日期推导 T。
+  - 各历史求值截止在本条仅用于事件与参考价的 PIT 核验（在对应截止下均须可见且已生效），以及常规 P4 或「当时可得」路径的历史 `as_of`。凡主张信号或成交「当时可得」，派生版本自身仍须 `available_at≤该决策截止`。晚产版本仅可用于标明时点的事后重算。沿 §3.3，禁止生成早于实际持久化的 `available_at` 或 `first_seen_at`，不得事后倒填。
+  - 逐证券核对 `coverage_start≤窗口首日`、`coverage_end≥T`、`issues` 无阻断项。窗口内每个实际交易日和锚 T 均须经上述读取及 `prepare` 路径解析到同一 `snapshot_sha256`。按 §2 A1-3 可取不晚于目标日的最近有效累计因子，声明覆盖至 T 不能代替实际可解析性，也不得以旧观测掩盖未知事件。锚 T 不可解析或锚日／窗内实际交易日四价缺证时拒绝正式资格，受影响四价与价位为 null，沿用 `adjust_factor_missing:<date>` 与既有缺口。不得补 1 或使用未登记的临时因子，不新增错误码。
 
 **受影响入口与逐入口验收（L-042/043）**
 
 共用虚构夹具（隔离测试库）：证券代码 `600000`，窗口 `2026-03-02` 至 `2026-03-10`（T），因子 `[{"date":"2026-03-02","value":"1.0000"},{"date":"2026-03-09","value":"0.9500"}]`，快照哈希 `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`，另一快照哈希 `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`。
 
-逐入口覆盖合法基线及以下变体：缺少 `snapshot_sha256` 或格式并非 64 位小写 hex，`value` 为 0、负数或非十进制字符串，`available_at` 为 null 或晚于 `as_of`，依赖可见时刻未知，`source` 并非 `derived` 或 kind 不匹配，空 `factors`，混用两个快照，跨 user/licence。消费链须拒绝无效或越权输入，空序列不得当作 1。另以 `coverage_end<T` 验证闸门输出，以迁移图断言本节无新增表或列。
+逐入口覆盖合法基线及以下变体：缺少 `snapshot_sha256` 或格式并非 64 位小写 hex，`value` 为 0、负数或非十进制字符串，`available_at` 为 null 或在常规 P4 下晚于 `as_of`，依赖可见时刻未知，`source` 并非 `derived` 或 kind 不匹配，空 `factors`，混用两个快照，跨 user/licence。消费链须拒绝无效或越权输入，空序列不得当作 1。另以 `coverage_end<T` 验证闸门输出，以迁移图断言本节无新增表或列。
 
-P5 正例沿用同一夹具的因子值与快照哈希，补齐窗内实际交易日及 T 的可解析观测（T 沿用 `0.9500`），模拟具备正式资格的来源。保留仅有上述两条因子且读 T 得 null 的变体。正例只断言闸门的正式资格，夹具运行结果不得标作「正式」。
+P5 正例仅用上述两条因子，覆盖证据完整且无未知事件，读 T 应沿用 `0.9500`。设历史求值截止早于版本 `available_at`，版本在启动前可引用，启动时刻的北京日期晚于 T。P5 负例保留相同因子及 `coverage_end≥T` 声明，但在 03-09 之后至 T 存在未知权息事件，按 §2 A1-3 不得沿用 `0.9500`，锚 T 不可解析。正例只断言闸门的正式资格，夹具运行结果不得标作「正式」。
 
 | 入口 | 验收（后端待实现、未验证，虚构夹具） |
 | --- | --- |
-| `register_version`（A1b-1，`kind=adjust_factor`） | 合法版本通过；逐个删除必填键均拒绝；拒绝哈希缺失、格式错误或与 ex_rights 不符、非法值或日期顺序、时间缺失或依赖未知、kind/source 不匹配、混快照及越权依赖；空数组可登记为无因子；合法晚到版本按 P3 追加，在早于其 `available_at` 的 `as_of` 不可引用。登记不得倒填 `available_at` 或 `first_seen_at`。 |
-| `read_adjustment_factors`（A1b-3） | 合法版本返回 P4 四项，`available_at=as_of` 可见；失配、不可见、未知、越权、混快照与空序列均无可用因子并保留缺口；晚到修订不改变原截止读取，外呼零次。窗内实际交易日和锚 T 的因子解析结论须与闸门一致。 |
-| `features.pipeline.prepare` 消费 | 合法同快照序列按 §2 A1-3 消费；上游拒绝变体或返回空序列时受影响值为 null 并保留缺口；不补 1，不回退至掩盖未知事件的旧观测。窗内实际交易日和锚 T 的四价缺证须使闸门拒绝正式。 |
-| 正式重跑闸门（P5） | 窗口首日后、启动前登记，冻结启动时刻与版本 ID，留存 P5 运行记录并标注「事后重算」，覆盖完整且经同一读取及 `prepare` 路径可解析窗内实际交易日与 T，允许正式资格。倒填 `available_at` 或 `first_seen_at`、`available_at` 晚于启动、混快照、阻断 `issues`、合成演练、事件或参考价在历史求值截止不可见或未生效，以及其他无效输入均拒绝正式。覆盖不足或任一实际交易日／锚 T 不可解析（含仅 `coverage_end≥T` 但因子未覆盖、读 T 得 null），拒绝正式，受影响价格与价位为 null，保留 `adjust_factor_missing:<date>` 缺口。版本 `available_at` 晚于决策截止时仅可作标明时点的事后重算，不得作「当时可得」证据。迁移图断言无新增表或列。 |
+| `register_version`（A1b-1，`kind=adjust_factor`） | 合法版本通过；逐个删除必填键均拒绝；拒绝哈希缺失、格式错误或与 ex_rights 不符、非法值或日期顺序、时间缺失或依赖未知、kind/source 不匹配、混快照及越权依赖；空数组可登记为无因子；晚产正例按 P3 追加，保留实际时刻，启动前可引用，常规 P4 在原历史截止不可引用。登记不得倒填 `available_at` 或 `first_seen_at`。 |
+| `read_adjustment_factors`（A1b-3） | 合法版本返回 P4 四项，常规 P4 下 `available_at=as_of` 可见，晚到修订不改变原截止读取。事后重算正例按冻结 `version_id` 返回因子且限 `date≤2026-03-10`，读 T 得 `0.9500`。事件或参考价在历史截止后才可见或生效，即使启动时已可见且生效，仍须拒绝该依赖。未知事件负例读 T 为缺口 `adjust_factor_missing:2026-03-10`。窗内实际交易日和锚 T 的因子解析结论须与闸门一致。失配、不可见、未知、越权、混快照与空序列均无可用因子并保留缺口，外呼零次。 |
+| `features.pipeline.prepare` 消费 | 事后重算正例按 §2 A1-3 消费同一冻结快照，锚仍为 `2026-03-10`，以 `0.9500` 为锚因子计算四价。未知事件负例的锚因子不可解析，受影响四价与价位为 null，保留 `adjust_factor_missing:2026-03-10`。上游拒绝或返回空序列时受影响值为 null 并保留缺口；不补 1，不用旧观测掩盖未知事件。 |
+| 正式重跑闸门（P5） | 晚产正例通过事后重算资格检查，全窗同一快照，锚 T 不漂移，留存 P5 运行记录；同一版本不得作「当时可得」证据。倒填 `available_at` 或 `first_seen_at`、`available_at` 晚于启动、混快照、阻断 `issues`、合成演练标正式、事件或参考价在历史求值截止后才可见或生效，以及其他无效输入均拒绝正式。覆盖不足或任一实际交易日／锚 T 不可解析（含上述未知事件负例）均拒绝正式，受影响四价与价位为 null，保留 `adjust_factor_missing:<date>` 缺口。迁移图断言无新增表或列。 |
 | 对外 HTTP（无变化） | `/today`、`/terminal`、`/portfolio` 与 horizon 相关 API 的合法请求沿用既有响应契约，适用的上游拒绝变体沿用既有缺口表达；断言端点、字段、错误码、枚举均无新增。 |
 
 ## 7. 待裁口径与正式裁定（G-DOC-1129b / G-DOC-1129c）
