@@ -1,14 +1,20 @@
 """T-B235 PIT filtering tests with synthetic rows and a fake connection."""
 
+# ruff: noqa: S101
+
 from __future__ import annotations
 
 import datetime as dt
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 import pytest
+from pydantic import ValidationError
+from sqlalchemy import Connection
+from sqlalchemy.sql import ClauseElement
 
 from app.api.v1.reviews import ReviewCreate, ReviewVersionCreate
 from app.reviews import service
@@ -19,7 +25,7 @@ CODE = "600000.SH"
 CREATED_AT = dt.datetime(2026, 1, 10, 8, tzinfo=dt.UTC)
 
 
-def _trade(identifier: int, batch_id: uuid.UUID) -> SimpleNamespace:
+def _trade(identifier: int, batch_id: uuid.UUID | None) -> SimpleNamespace:
     traded_at = dt.datetime(2026, 1, 2, 8, tzinfo=dt.UTC)
     return SimpleNamespace(
         id=uuid.UUID(int=identifier),
@@ -49,9 +55,12 @@ def _batch(identifier: uuid.UUID, committed_at: dt.datetime | None) -> SimpleNam
 
 
 class ReviewConnection:
-    def __init__(self, rows: list[Any], batches: list[Any]) -> None:
+    def __init__(
+        self, rows: list[Any], batches: list[Any], *, created_at: dt.datetime = CREATED_AT
+    ) -> None:
         self.rows = rows
         self.batches = batches
+        self.created_at = created_at
         self.versions: list[Any] = []
         self.version_trade_ids: list[list[uuid.UUID]] = []
         self.snapshot_items: list[dict[str, Any]] = []
@@ -68,7 +77,7 @@ class ReviewConnection:
             created_at=CREATED_AT,
         )
 
-    def execute(self, statement: Any) -> SimpleNamespace:
+    def execute(self, statement: ClauseElement) -> SimpleNamespace:
         text = str(statement)
         upper = text.upper()
         if "APP.TRADES" in upper:
@@ -109,7 +118,7 @@ class ReviewConnection:
                 all=lambda: self.versions or [self.current],
             )
         if "SELECT" in upper and "REVIEWS.CREATED_AT" in upper:
-            return SimpleNamespace(first=lambda: SimpleNamespace(created_at=CREATED_AT))
+            return SimpleNamespace(first=lambda: SimpleNamespace(created_at=self.created_at))
         return SimpleNamespace(
             first=lambda: None,
             one=lambda: self.current,
@@ -147,10 +156,11 @@ def test_tb235_create_filters_late_import_batch_and_snapshot_ids(
         ],
     )
 
-    monkeypatch.setattr(
-        service, "_validate_links", lambda *_args, **_kwargs: (CODE, None)
+    monkeypatch.setattr(service, "_validate_links", lambda *_args, **_kwargs: (CODE, None))
+    monkeypatch.setattr(service, "_now", lambda: CREATED_AT)
+    review_id = service.create(
+        cast(Connection, conn), OWNER, _body([at_cutoff.id, late.id, unproven.id])
     )
-    review_id = service.create(conn, OWNER, _body([at_cutoff.id, late.id, unproven.id]))
 
     # docs/api-contract.md §7.8.4 includes equality and records an unproven batch.
     assert review_id is not None
@@ -160,9 +170,7 @@ def test_tb235_create_filters_late_import_batch_and_snapshot_ids(
     assert snapshot["calculation_as_of"] == CREATED_AT.isoformat()
     assert [item["id"] for item in snapshot["evidence"]] == [f"trade:{at_cutoff.id}"]
     assert [
-        (gap["key"], gap["reason"])
-        for gap in snapshot["gaps"]
-        if gap["key"].startswith("trades.")
+        (gap["key"], gap["reason"]) for gap in snapshot["gaps"] if gap["key"].startswith("trades.")
     ] == [("trades.import_commit_unproven", "no_source")]
 
 
@@ -193,11 +201,10 @@ def test_tb235_create_applies_voided_at_cutoff_to_ids_and_evidence(
     row = _trade(707, batch_id)
     row.voided_at = CREATED_AT + dt.timedelta(seconds=seconds_after_cutoff)
     conn = ReviewConnection([row], [_batch(batch_id, CREATED_AT)])
-    monkeypatch.setattr(
-        service, "_validate_links", lambda *_args, **_kwargs: (CODE, None)
-    )
+    monkeypatch.setattr(service, "_validate_links", lambda *_args, **_kwargs: (CODE, None))
+    monkeypatch.setattr(service, "_now", lambda: CREATED_AT)
 
-    service.create(conn, OWNER, _body([row.id]))
+    service.create(cast(Connection, conn), OWNER, _body([row.id]))
 
     snapshot = conn.snapshot_items[0]
     assert (
@@ -208,6 +215,39 @@ def test_tb235_create_applies_voided_at_cutoff_to_ids_and_evidence(
         [[row.id] if visible else []],
         [str(row.id)] if visible else [],
         [f"trade:{row.id}"] if visible else [],
+    )
+
+
+def test_tb235_create_uses_server_time_at_version_save(monkeypatch: pytest.MonkeyPatch) -> None:
+    close = dt.datetime(2026, 1, 5, 15, tzinfo=ZoneInfo("Asia/Shanghai"))
+    transaction_started = close - dt.timedelta(seconds=1)
+    version_saved = close + dt.timedelta(seconds=1)
+    client_cutoff = close - dt.timedelta(hours=1)
+    row = _trade(708, None)
+    row.created_at = close - dt.timedelta(minutes=1)
+    row.traded_at = None
+    row.trade_date = close.date()
+    row.source = "manual"
+    conn = ReviewConnection([row], [], created_at=transaction_started)
+    monkeypatch.setattr(service, "_now", lambda: version_saved)
+    body = _body([row.id])
+
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        ReviewCreate.model_validate(
+            {**body.model_dump(), "calculation_as_of": client_cutoff.isoformat()}
+        )
+    service.create(cast(Connection, conn), OWNER, body)
+
+    # §7.8.4 uses Beijing 15:00 for this trade's missing traded_at.
+    assert conn.version_trade_ids == [[row.id]]
+    snapshot = conn.snapshot_items[0]
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(row.id)]
+    assert [item["id"] for item in snapshot["evidence"]] == [f"trade:{row.id}"]
+    assert dt.datetime.fromisoformat(snapshot["evidence"][0]["data_as_of"]) == close
+    assert snapshot["calculation_as_of"] == version_saved.isoformat()
+    assert snapshot["calculation_as_of"] not in (
+        transaction_started.isoformat(),
+        client_cutoff.isoformat(),
     )
 
 
@@ -230,9 +270,7 @@ def test_tb235_revise_filters_new_version_and_keeps_old_version(
         "_owned",
         lambda *_args, **_kwargs: SimpleNamespace(current_version_id=conn.current.id),
     )
-    monkeypatch.setattr(
-        service, "_validate_links", lambda *_args, **_kwargs: (CODE, None)
-    )
+    monkeypatch.setattr(service, "_validate_links", lambda *_args, **_kwargs: (CODE, None))
     monkeypatch.setattr(service, "_now", lambda: CREATED_AT)
     body = ReviewVersionCreate.model_validate(
         {
@@ -244,7 +282,7 @@ def test_tb235_revise_filters_new_version_and_keeps_old_version(
         }
     )
 
-    service.revise(conn, OWNER, uuid.UUID(int=501), body)
+    service.revise(cast(Connection, conn), OWNER, uuid.UUID(int=501), body)
 
     assert conn.current.trade_ids == [early.id, late.id]
     assert conn.version_trade_ids == [[early.id]]

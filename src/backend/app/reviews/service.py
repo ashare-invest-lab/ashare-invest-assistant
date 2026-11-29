@@ -744,9 +744,7 @@ def create(conn: Connection, owner: uuid.UUID, body: Any) -> uuid.UUID:
     code, _ = _validate_links(conn, owner, plan_id=body.plan_id, security_code=body.security_code, plan_version_ids=body.plan_version_ids, trade_ids=body.trade_ids)
     review_id = uuid.uuid4()
     conn.execute(insert(reviews).values(id=review_id, user_id=owner, plan_id=body.plan_id, security_code=code, period_start=body.period_start, period_end=body.period_end))
-    created_row = conn.execute(select(reviews.c.created_at).where(reviews.c.id == review_id)).first()
-    calculation_as_of = _as_datetime(getattr(created_row, "created_at", None)) or _now()
-    version = _new_version(conn, owner, review_id, 1, start=body.period_start, end=body.period_end, plan_version_ids=list(body.plan_version_ids), trade_ids=list(body.trade_ids), lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement], calculation_as_of=calculation_as_of)
+    version = _new_version(conn, owner, review_id, 1, start=body.period_start, end=body.period_end, plan_version_ids=list(body.plan_version_ids), trade_ids=list(body.trade_ids), lessons=body.lessons, tags=list(body.tags), judgement=[j.model_dump(mode="json") for j in body.judgement])
     conn.execute(update(reviews).where(reviews.c.id == review_id).values(current_version_id=version.id))
     return review_id
 
