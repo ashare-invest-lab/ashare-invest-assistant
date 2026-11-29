@@ -729,7 +729,6 @@ def test_v4_future_period_has_no_terminal_value(world: World) -> None:
 
 
 CutoffReview = tuple[bool, dict[str, Any], dict[str, Any], dict[str, Any]]
-_cutoff_fields_xfail = pytest.mark.xfail(strict=True, raises=AssertionError, reason="G-REVIEW-1128f/#351 待后端：reviews/service.py _snapshot_items trade_ids/data_as_of（api-contract §7.8.1/§7.8.4）")
 
 
 @pytest.fixture(params=[("06:59", False), ("07:00", True), ("07:01", True)], ids=["14:59", "15:00", "15:01"])
@@ -782,15 +781,15 @@ def test_v4_null_traded_at_beijing_1500_cutoff(cutoff_review: CutoffReview) -> N
 
 
 @pytest.mark.parametrize("cutoff_review", [
-    pytest.param(("06:59", False), id="14:59", marks=_cutoff_fields_xfail),
-    pytest.param(("07:00", True), id="15:00", marks=_cutoff_fields_xfail),
-    pytest.param(("07:01", True), id="15:01", marks=_cutoff_fields_xfail),
+    pytest.param(("06:59", False), id="14:59"),
+    pytest.param(("07:00", True), id="15:00"),
+    pytest.param(("07:01", True), id="15:01"),
 ], indirect=True)
 def test_v4_cutoff_trade_ids_and_data_as_of_follow_frozen_visibility(cutoff_review: CutoffReview) -> None:
     visible, created, payload, frozen = cutoff_review
     version = payload["current_version"]
     expected_as_of = dt.datetime(2026, 1, 2, 7, tzinfo=dt.UTC) if visible else None
-    expected_ids = [str(NULL_TRADED_AT_TRADE)] if visible else []
+    expected_ids = [str(NULL_TRADED_AT_TRADE)]
     for projection in (frozen, created, created["current_version"], payload, version):
         stamp = projection["data_as_of"]
         assert (dt.datetime.fromisoformat(stamp) if stamp is not None else None) == expected_as_of
