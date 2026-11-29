@@ -64,6 +64,9 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
             ]
         elif table == "app.user_realtime_prefs":
             result.scalar_one_or_none.return_value = None
+        elif table == "market.quotes_snapshot":
+            assert statement.compile().params["source_licence_id_1"] == uuid.UUID(int=168)
+            result.all.return_value = []
         elif table == "market.securities":
             requested = statement.compile().params["code_1"]
             rows = [

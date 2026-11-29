@@ -130,7 +130,13 @@ def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
     ).scalar_one_or_none()
 
 
-def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> QuotesResponse:
+def read_quotes(
+    conn: Connection,
+    owner: uuid.UUID,
+    codes: tuple[str, ...],
+    *,
+    stale_threshold_s: int = 30,  # config/realtime.yaml default: 2 × 15 seconds.
+) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
     from app.marketdata.daily_snapshot import active_licence_id
 
@@ -174,13 +180,11 @@ def read_quotes(conn: Connection, owner: uuid.UUID, codes: tuple[str, ...]) -> Q
                 else format(realtime_row.pct_change, "f")
             )
             item.t = realtime_row.ts.astimezone(BEIJING).isoformat()
-            item.data_as_of = realtime_row.fetched_at.astimezone(BEIJING).isoformat()
+            item.data_as_of = item.t
             item.volume = None if realtime_row.volume is None else format(realtime_row.volume, "f")
             item.amount = None if realtime_row.amount is None else format(realtime_row.amount, "f")
-            age = (now - realtime_row.fetched_at).total_seconds()
-            item.data_status = (
-                DataStatus.FRESH if age <= 30 else DataStatus.STALE
-            )
+            age = (now - realtime_row.ts).total_seconds()
+            item.data_status = DataStatus.FRESH if age <= stale_threshold_s else DataStatus.STALE
             item.gaps = []
         elif row is not None:
             item.price = format(
