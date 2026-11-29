@@ -7,7 +7,7 @@ import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { quoteCloseTagText } from '../../lib/quoteDisplay';
+import { isQuoteStale, quoteCloseTagText } from '../../lib/quoteDisplay';
 import { BasisTrace } from '../../pages/market/MarketBasis';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
@@ -38,7 +38,7 @@ export function AccountStrip({ account }: { account: TerminalAccount | null | un
 /** 行 id 用稳定引用（批量事务按 id 对齐） */
 const rowIdOf = (r: TerminalRow) => r.security_code;
 
-export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen }: {
+export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate }: {
   rows: TerminalRow[];
   loading: boolean;
   scope: TerminalScope;
@@ -46,6 +46,9 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
   selected: string | null;
   onSelect: (r: TerminalRow) => void;
   onOpen: (r: TerminalRow) => void;
+  serverTime?: string;
+  session?: string;
+  tradeDate?: string;
 }) {
   const columns = useMemo<DataColumn<TerminalRow>[]>(() => [
     {
@@ -63,19 +66,16 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
-        const closeTag = quoteCloseTagText(r.data_status, q.t);
-        if (q.price === null || q.price === undefined || q.price === '') {
-          return (
-            <>
-              <span className="muted">—</span>
-              {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
-            </>
-          );
-        }
+        const freshness = { now: serverTime, session, tradeDate };
+        const aged = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness);
+        const closeTag = quoteCloseTagText(r.data_status, q.t, freshness);
+        const quoteTime = !closeTag && q.t && (aged || r.data_status === 'stale') ? fmtTime(q.t) : null;
+        const hasPrice = q.price !== null && q.price !== undefined && q.price !== '';
         return (
           <>
-            <span className={pctClass(q.change_pct)}>{fmtPrice(q.price, securityTypeOf(r))}</span>
+            <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
             {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
+            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
           </>
         );
       },
@@ -125,17 +125,20 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
     },
     { key: 'ds', header: '数据', width: 118, sortable: false, render: (r) => (
       <span>
-        <DataStatusTag status={r.data_status} asOf={r.data_as_of} />
+        <DataStatusTag
+          status={r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate }) ? 'stale' : r.data_status}
+          asOf={r.data_as_of}
+        />
         <span className="muted small">行情时点：{r.quote?.t ? fmtTime(r.quote.t) : '缺证'}</span>
       </span>
     ) },
-  ], []);
+  ], [serverTime, session, tradeDate]);
 
   return (
     <>
       <div className="panel-head">
         <span className="panel-title">自选 / 持仓</span>
-        <Segmented size="small" options={SCOPES} value={scope} onChange={(v) => onScope(v as TerminalScope)} />
+        <Segmented size="small" options={SCOPES} value={scope} onChange={(v: string | number) => onScope(v as TerminalScope)} />
         <span className="muted small" style={{ marginLeft: 'auto' }}>{rows.length} 只</span>
       </div>
       <DataGrid<TerminalRow>
@@ -148,7 +151,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         selectedId={selected}
         onRowClick={onSelect}
         onRowDoubleClick={onOpen}
-        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' ? 'row-stale' : undefined)}
+        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate })) ? 'row-stale' : undefined)}
         emptyText="暂无自选或持仓"
       />
       <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 灰显行 = 数据已过期/不可用</div>

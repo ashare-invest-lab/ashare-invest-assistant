@@ -196,6 +196,7 @@ def process(
             conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
         attempted = False
         codes_filter = run["stats"].get("codes_filter")
+        universe = run["stats"].get("universe")
         resume_pending = False
         window_deferred = False
         unready: set[str] = set()
@@ -286,6 +287,8 @@ def process(
             nonlocal resume_pending
             if codes_filter is not None:
                 stats["codes_filter"] = codes_filter
+            if universe is not None:
+                stats["universe"] = universe
             issues = stats.get("issues")
             if isinstance(issues, (list, tuple)) and "daily_bars_upstream_halted" in issues:
                 raise UpstreamHaltError()
@@ -350,6 +353,7 @@ def process(
                     batch_kind=item["batch_kind"],
                     sender=send,
                     codes_filter=codes_filter,
+                    universe=universe,
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -500,6 +504,7 @@ def _resume(
                 grant_reader=lambda _: grant,
                 now=now,
                 codes=item["stats"].get("codes_filter"),
+                universe=item["stats"].get("universe"),
             )
             conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(error_code=None))
             return True
@@ -556,6 +561,8 @@ def wake_delayed(
                             "batch_seq": item["batch_seq"],
                             **({"codes": item["stats"]["codes_filter"]}
                                if "codes_filter" in item["stats"] else {}),
+                            **({"universe": item["stats"]["universe"]}
+                               if "universe" in item["stats"] else {}),
                         },
                         until,
                     )
