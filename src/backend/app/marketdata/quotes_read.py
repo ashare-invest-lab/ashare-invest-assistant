@@ -81,7 +81,7 @@ def _realtime_snapshots(
         )
         .order_by(c.code, c.fetched_at.desc(), c.ts.desc(), c.revision.desc())
     ).all()
-    batches: dict[object, list[Row[*tuple[Any, ...]]]] = {}
+    revisions: dict[tuple[str, dt.datetime], Row[*tuple[Any, ...]]] = {}
     for row in rows:
         timestamp = row.ts
         fetched_at = row.fetched_at
@@ -95,19 +95,19 @@ def _realtime_snapshots(
             or fetched_at > now
         ):
             continue
-        batches.setdefault(row.batch_id, []).append(row)
-    visible: list[tuple[dt.datetime, dt.datetime, list[Row[*tuple[Any, ...]]]]] = []
-    for batch_rows in batches.values():
-        fetched_values = [row.fetched_at for row in batch_rows]
-        timestamp_values = [row.ts for row in batch_rows]
-        visible.append((max(fetched_values), max(timestamp_values), batch_rows))
-    if not visible:
-        return {}
-    selected = max(visible, key=lambda item: (item[0], item[1]))[2]
+        key = (row.code, timestamp)
+        prior = revisions.get(key)
+        if prior is None or row.revision > prior.revision:
+            revisions[key] = row
+
     result: dict[str, Row[*tuple[Any, ...]]] = {}
-    for row in selected:
+    for row in revisions.values():
         previous = result.get(row.code)
-        if previous is None or row.revision > previous.revision:
+        if previous is None or (row.fetched_at, row.ts, row.revision) > (
+            previous.fetched_at,
+            previous.ts,
+            previous.revision,
+        ):
             result[row.code] = row
     return result
 

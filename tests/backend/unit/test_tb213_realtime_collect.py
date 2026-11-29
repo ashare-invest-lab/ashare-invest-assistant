@@ -780,7 +780,7 @@ def test_stop_gate_persists_halt_before_core_or_credential(
     secret_loader.assert_not_called()
 
 
-def test_write_rows_mirrors_owner_snapshot_to_realtime_table(
+def test_write_rows_writes_only_owner_snapshot_table(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     row = {
@@ -797,24 +797,20 @@ def test_write_rows_mirrors_owner_snapshot_to_realtime_table(
     }
     conn = Mock()
     monkeypatch.setattr(realtime_collect, "_lock_revision_keys", Mock())
-    conn.execute.side_effect = [
-        SimpleNamespace(mappings=list),
-        SimpleNamespace(rowcount=1),
-        SimpleNamespace(rowcount=1),
-    ]
+    conn.execute.return_value.mappings.return_value = []
+    conn.execute.return_value.rowcount = 1
 
     assert realtime_collect._write_rows(conn, [row], uuid.uuid4()) == 1
     statements = [call.args[0] for call in conn.execute.call_args_list]
     rendered = [str(statement) for statement in statements]
-    assert any("quotes_snapshot" in statement for statement in rendered)
-    assert any("realtime_quotes" in statement for statement in rendered)
-    realtime_statement = next(
-        statement for statement in statements if "realtime_quotes" in str(statement)
-    )
-    values = realtime_statement._multi_values[0][0]
+    assert all("realtime_quotes" not in statement for statement in rendered)
+    assert all("market.quotes_snapshot" in statement for statement in rendered)
+    assert conn.execute.call_count == 2
+    assert statements[1].is_insert
+    values = statements[1]._multi_values[0][0]
     assert values["code"] == "990000.SH"
-    assert values["source"] == "ssjy_more"
-    assert values["source_licence_id"] is None
+    assert values["source"] == "mairui"
+    assert values["source_licence_id"] == LICENCE
 
 
 def test_replay_mode_with_injected_transport_runs_collection_seam(

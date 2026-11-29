@@ -27,7 +27,7 @@ from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account
 from app.common.errors import AppError
 from app.config import Settings
-from app.db.tables.market import quotes_snapshot, realtime_quotes, securities
+from app.db.tables.market import quotes_snapshot, securities
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.daily_lists import HALT as DAILY_HALT
@@ -44,7 +44,6 @@ log = logging.getLogger("app.marketdata.realtime_collect")
 # 麦蕊既有 egress halt 路径；不为实时任务另造 halt 文件。
 HALT = DAILY_HALT
 SOURCE = "mairui"
-REALTIME_TABLE_SOURCE = "ssjy_more"
 # Endpoint documented in docs/plan.md §2.1 and §0A.6.
 PATH = "/hsrl/ssjy_more?stock_codes="
 # docs/plan.md §0A.6 / §2.1: the multi-stock endpoint accepts at most 20 codes.
@@ -214,16 +213,6 @@ def _fingerprint(row: Mapping[str, object]) -> str:
     ).hexdigest()
 
 
-def _realtime_fingerprint(row: Mapping[str, object]) -> str:
-    content = {
-        key: row.get(key)
-        for key in ("price", "open", "high", "low", "pre_close", "volume", "amount", "pct_change")
-    }
-    return hashlib.sha256(
-        json.dumps(content, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-    ).hexdigest()
-
-
 def _persist_halt(halt: Path, reason: str) -> None:
     try:
         halt.parent.mkdir(parents=True, exist_ok=True)
@@ -311,36 +300,7 @@ def _write_rows(conn: Connection, rows: Sequence[dict[str, object]], batch_id: u
         & quotes_snapshot.c.source.in_([SOURCE]),
     )
     result = conn.execute(stmt)
-    _write_realtime_rows(conn, values)
     return max(int(result.rowcount or 0), 0)
-
-
-def _write_realtime_rows(conn: Connection, rows: Sequence[Mapping[str, object]]) -> None:
-    """Mirror the replayed quote into the legacy realtime table boundary.
-
-    ``realtime_quotes`` only accepts its historical ``ssjy_more`` source label and
-    cannot carry owner licence data.  ``quotes_snapshot`` remains the owner-scoped
-    source of truth, while this insert preserves the existing realtime table feed.
-    """
-    if not rows:
-        return
-    values = [
-        {
-            "code": row["code"],
-            "ts": row["ts"],
-            "price": row.get("price"),
-            "pct_change": row.get("pct_change"),
-            "volume": row.get("volume"),
-            "amount": row.get("amount"),
-            "source": REALTIME_TABLE_SOURCE,
-            "source_licence_id": None,
-            "revision": row["revision"],
-            "content_fingerprint": _realtime_fingerprint(row),
-            "fetched_at": row.get("fetched_at", row["ts"]),
-        }
-        for row in rows
-    ]
-    conn.execute(pg_insert(realtime_quotes).values(values).on_conflict_do_nothing())
 
 
 def _owned_codes(conn: Connection, owner: uuid.UUID, trade_date: dt.date) -> list[str]:
