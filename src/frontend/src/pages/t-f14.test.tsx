@@ -25,6 +25,7 @@ beforeAll(() => preloadRoutes(routes), 30_000);
 
 vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div data-testid="kline" /> }));
 vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div data-testid="intraday" /> }));
+vi.mock('../lib/env', () => ({ IS_MOCK: false }));
 
 const API = '/api/v1';
 const getJson = async <T,>(path: string) => (await (await apiFetch(`${API}${path}`)).json()) as T;
@@ -281,6 +282,10 @@ describe('SSE /stream 客户端（§8）', () => {
     const qc = makeQueryClient(true);
     renderAt('/notifications', qc);
     await waitFor(() => expect(screen.getByTestId('stream-status').getAttribute('data-state')).toBe('open'));
+    expect(screen.getByTestId('stream-status')).toHaveTextContent('实时推送已连接');
+    const page = screen.getByTestId('notifications-page');
+    expect(page).not.toHaveTextContent('仅在示例模式启用');
+    expect(page).not.toHaveTextContent('示例数据');
     await waitFor(() => expect(unreadOf()).toBe(fixtureUnread));
     const obs = qc.getQueryCache().find({ queryKey: ['notifications', 'unread-count'] })!.observers[0];
     expect(obs.options.refetchInterval).toBe(false);

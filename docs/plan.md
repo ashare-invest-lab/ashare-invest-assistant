@@ -1687,7 +1687,7 @@ market.* (hypertable 标 *) : securities, trading_calendar, daily_bars*, minute_
 |---|---|
 | `accounts` | id, user_id, name, broker_label(自由文本，不存券商账号), base_currency('CNY'), created_at, archived_at |
 | `opening_positions` | id, account_id, security_code, quantity, cost_price, as_of_date, epistemic_type='fact', source_kind='user_input' |
-| `cash_movements` | id, account_id, kind(deposit/withdraw/dividend/fee/adjust), amount, occurred_at, note, import_batch_id, dedup_key；`UNIQUE(account_id, dedup_key)` |
+| `cash_movements` | id, account_id, kind(deposit/withdraw/dividend/fee/adjust), amount, occurred_at, note, import_batch_id, dedup_key；`UNIQUE(account_id, import_batch_id, dedup_key)` |
 | `trades` | id, account_id, user_id, security_code, side(buy/sell), quantity, price, amount(成交金额), commission, stamp_tax, transfer_fee, other_fee, net_amount(发生金额), traded_at, trade_date, broker_trade_no(成交编号, 可空, 不透明字符串), order_no(委托编号, 可空), declare_no(申报序号, 可空), cash_balance_after(剩余金额, 可空), shareholder_code_hmac, shareholder_code_masked, plan_version_id(nullable), source(manual/import/csv_template), import_batch_id, import_row_no, dedup_key(unique per account), voided_at, void_reason, replaces_trade_id, created_at — `epistemic_type` 恒为 `execution`（手动与导入均是实际成交事实，来源不同由 `source` 区分） |
 | `account_events` | id, account_id, kind(dividend/bonus_share/rights/transfer_in/transfer_out/ipo_allot/fee/interest/other), security_code, quantity, amount, occurred_on, import_batch_id, dedup_key — 交割单中非买卖的流水（分红、送转、新股中签、银证转账等），用于持仓与现金重建 |
 | `holdings` | **由成交重建的派生表**（非用户直接编辑）：account_id, security_code, quantity, avg_cost(移动加权), realized_pnl, last_trade_at, rebuilt_at, rebuild_batch_id；每次导入确认/手动增删/作废后对受影响账户全量重放 `opening_positions + trades + account_events` 重建 |

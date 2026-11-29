@@ -172,7 +172,7 @@ export function NotificationsPage() {
       <div className="muted small" style={{ marginBottom: 8 }}>
         候选信号变化、失效条件、计划条件、日报与系统消息都汇总在这里；点击通知跳到对应页面并标为已读。通知内容只是规则信号的提示，不替你做决定。
       </div>
-      <Alert type="info" style={{ marginBottom: 8 }} title={IS_MOCK ? '示例数据 · 提醒流仅为MSW模拟，非真实通知' : '提醒流尚未真实联调，SSE仅在示例模式启用'} description="T-A31/T-A32：按version防重、reset全量补读；3秒起退避、45秒无字节断开、稳定60秒归零、连续3次建流失败转15秒轮询。本轮不提供外部渠道。" />
+      {IS_MOCK ? <Alert type="info" style={{ marginBottom: 8 }} title="示例数据 · 提醒流由 MSW 模拟" /> : null}
       <NotificationRecovery />
       <Tabs
         activeKey={tab}

@@ -12,6 +12,8 @@ import { mockLoginAs } from '../../mocks/session';
 import { todayAlerts } from '../../mocks/todayFixtures';
 import { AlertsPage } from './AlertsPage';
 
+vi.mock('../../lib/env', () => ({ IS_MOCK: false }));
+
 beforeEach(() => mockLoginAs('demo_user'));
 
 function renderAlerts(search = '') {
@@ -34,6 +36,7 @@ describe('T-F51 提醒中心筛选与列表状态', () => {
     const router = renderAlerts();
     const dismissed = `alert-link-${uid(7105)}`;
     await screen.findByTestId(`alert-link-${uid(7199)}`);
+    expect(screen.getByTestId('alerts-page')).not.toHaveTextContent('示例数据');
     expect(screen.queryByTestId(dismissed)).not.toBeInTheDocument();
     await user.click(screen.getByRole('checkbox', { name: '全部状态' }));
     expect(await screen.findByTestId(dismissed)).toBeInTheDocument();

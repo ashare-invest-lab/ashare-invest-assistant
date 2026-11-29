@@ -7,6 +7,7 @@ import { CursorPager } from '../../components/CursorPager';
 import { ErrorBox } from '../../components/common';
 import { ALERT_ORIGIN, ALERT_STATUS, severityTag, SEVERITY_TEXT } from '../../i18n/labels';
 import { ALERT_STATUS_COLOR } from '../../i18n/planAlertLabels';
+import { IS_MOCK } from '../../lib/env';
 import { fmtTime } from '../../lib/format';
 
 const ORIGINS = ENUMS.alert_origin as readonly AlertOrigin[];
@@ -79,7 +80,7 @@ export function AlertsPage() {
         ]}
       />
       <CursorPager query={list} loaded={rows.length} testId="alerts-pager" />
-      <div className="muted small">时间均为北京时间。示例数据。</div>
+      <div className="muted small">时间均为北京时间。{IS_MOCK ? '示例数据。' : null}</div>
     </div>
   );
 }
