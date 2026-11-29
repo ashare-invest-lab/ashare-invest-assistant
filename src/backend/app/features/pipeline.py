@@ -128,6 +128,7 @@ def prepare(
     *,
     as_of: dt.datetime,
     factors: list[dict[str, Any]],
+    anchor: dt.date | None = None,
     scalars: list[dict[str, Any]] | None = None,
     registry: dict[str, dict[str, Any]],
     lots: list[dict[str, Any]] | None = None,
@@ -148,7 +149,7 @@ def prepare(
         instrument.get("volume_unit"),
     ) != ("none", "CNY", "CNY/share", "CNY", "share"):
         raise ValueError("unit_or_adjust_mismatch")
-    day = as_of.astimezone(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    day = (anchor or as_of.astimezone(dt.timezone(dt.timedelta(hours=8))).date()).isoformat()
     known_factors = [
         row
         for row in factors
@@ -158,7 +159,7 @@ def prepare(
 
     def factor(date: str) -> Decimal | None:
         prior = [row for row in known_factors if row["date"] <= date]
-        if not prior:
+        if not prior or prior[-1]["value"] is None:
             return None
         value = Decimal(str(prior[-1]["value"]))
         if not value.is_finite() or value <= 0:
