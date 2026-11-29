@@ -410,14 +410,16 @@ def read_adjustment_factors(conn: Connection, *, user_id: UUID, licence_id: UUID
 
 
 def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
-                     cutoff: datetime | None) -> Factor | None:
+                     gap_dates: set[str], cutoff: datetime | None) -> Factor | None:
     d = day.isoformat()
     observations = row.payload["factors"]
     index = bisect_right(observations, d, key=itemgetter("date"))
-    if not index:
+    if not index or "" in gap_dates:
         return None
     prior = observations[index - 1]
     observed = _day(prior["date"])
+    if any(prior["date"] < gap <= d for gap in gap_dates):
+        return None
     if any(observed < event <= day for event in events):
         return None
     if cutoff is not None and any(event <= day and at > cutoff for event, at in events.items()):
@@ -439,7 +441,7 @@ def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_o
              and r.payload.get("snapshot_sha256") == snapshot_sha256
              and _overlaps(r, requested[0].isoformat(), requested[-1].isoformat())]
     evidence = {
-        r.id: (events, min(_issue_dates(r.payload), default=None))
+        r.id: (events, _issue_dates(r.payload))
         for r in heads if (events := _event_visibility(conn, r)) is not None
     }
     for day in requested:
@@ -447,18 +449,17 @@ def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_o
         candidates = [r for r in heads if _overlaps(r, d, d)]
         if len(candidates) == 1 and candidates[0].id in evidence and day <= last_day:
             r = candidates[0]
-            events, stop = evidence[r.id]
+            events, gap_dates = evidence[r.id]
             # An explicit historical anchor covers earlier sessions. A later event cannot
             # invalidate an observation already supported by effective evidence at the anchor.
             evaluation_day = last_day if anchor is not None else day
             if min(events) <= evaluation_day:
                 used[r.id] = r
                 cutoff = cutoffs[day] if cutoffs is not None else None
-                if stop is None or d < stop:
-                    factor = _observed_factor(r, day, events, cutoff)
-                    if factor is not None:
-                        factors.append(factor)
-                        continue
+                factor = _observed_factor(r, day, events, gap_dates, cutoff)
+                if factor is not None:
+                    factors.append(factor)
+                    continue
         gaps.append(f"{MISSING}:{d}")
     coverage = {
         "coverage_start": min((r.payload["coverage_start"] for r in used.values()), default=None),
@@ -538,10 +539,11 @@ def _window_gaps(conn: Connection, row: RowMapping, licence_id: UUID | None, fir
     # row is the immutable version selected at launch, shared by every session and the anchor.
     bundle = _read(conn, [row], days, as_of, sha, anchor=end, cutoffs=cutoffs)
     missing = {g.removeprefix(MISSING + ":") for g in bundle.gaps}
-    if row.payload["coverage_start"] > first.isoformat():
-        missing.add(first.isoformat())
-    issues = _issue_dates(row.payload) | _issue_dates(row.payload, "trade_dates_incomplete")
-    missing.update(d or first.isoformat() for d in issues)
+    first_day = first.isoformat()
+    if row.payload["coverage_start"] > first_day:
+        missing.add(first_day)
+    missing.update(d or first_day for d in _issue_dates(row.payload) if not d or d >= first_day)
+    missing.update(d or first_day for d in _issue_dates(row.payload, "trade_dates_incomplete"))
     missing.update(d.isoformat() for d in bars.keys() - declared)
     sessions = [d.isoformat() for d in days]
     raw = [bar for d in days if (bar := _prepare_bar(bars.get(d, []), cutoffs[d])) is not None]

@@ -218,7 +218,8 @@ def test_synthetic(conn: Connection, deps: list[UUID]) -> None:
 def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
     p = payload() | {
         "end": {"coverage_end": SECOND}, "start": {"coverage_start": SECOND},
-        "issue": {"issues": [f"{af.MISSING}:{SECOND}"]}, "undated": {"issues": [af.MISSING]},
+        "issue": {"issues": [f"{af.MISSING}:{SECOND}"], "factors": payload()["factors"][:1]},
+        "undated": {"issues": [af.MISSING]},
         "missing_day": {"factors": payload()["factors"][:1]},
     }.get(variant, {})
     bars = window_bars(conn)
@@ -381,6 +382,26 @@ def test_sparse_cannot_carry_ineffective_observation(conn: Connection) -> None:
 
 def window_bars(conn: Connection, *, omit: date | None = None) -> dict[date, UUID]:
     return {d: dependency(conn, "daily_bar", day=d) for d in (D1, D2, T) if d != omit}
+
+
+@pytest.mark.parametrize("gap", ["2026-03-03", SECOND])
+def test_read_from_observation_on_or_after_gap(conn: Connection, gap: str) -> None:
+    ids = [dependency(conn, day=D2), dependency(conn, "daily_bar", day=D1)]
+    vid = register(conn, ids, payload=payload() | {"issues": [f"{af.MISSING}:{gap}"]})
+    bundle = read(conn, dates=[D2, T], anchor=T)
+    assert bundle.factors == [{"date": d, "value": "0.9500", "version_id": vid,
+                               "available_at": NOW} for d in (SECOND, END)]
+    assert bundle.gaps == []
+
+
+@pytest.mark.parametrize("first", [D1, date(2026, 3, 3), D2])
+def test_gate_dated_gap_relative_to_window(conn: Connection, first: date) -> None:
+    bars = window_bars(conn)
+    issue = f"{af.MISSING}:2026-03-03"
+    register(conn, [dependency(conn, day=D2), bars[D1]], payload=payload() | {"issues": [issue]})
+    result = gate(conn, window_first_day=first)
+    assert result["ok"] == (first == D2)
+    assert result["gaps"] == ([] if first == D2 else [issue])
 
 
 def test_late_frozen_version_and_historical_anchor(conn: Connection, deps: list[UUID],
