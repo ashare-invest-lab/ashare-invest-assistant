@@ -214,6 +214,7 @@ def create(
             .where(
                 securities.c.type.in_(["stock", "cdr"]),
                 holdings.c.account_id == account_id,
+                holdings.c.retired_at.is_(None),
                 holdings.c.quantity > 0,
             )
         )

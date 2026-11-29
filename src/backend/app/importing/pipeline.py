@@ -41,6 +41,7 @@ from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
@@ -685,6 +686,8 @@ def confirm(
     if not selected and not declared_cash:
         raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
 
+    if not cash:
+        lock_holdings_account(conn, batch.account_id)
     now = dt.datetime.now(dt.UTC)
     written = {"trades": 0, "events": 0, "snapshot_positions": 0, "cash_movements": 0}
     reconciliation: dict[str, Any] | None = None
@@ -891,12 +894,21 @@ def _commit_snapshot(
 # ---------------------------------------------------------------------------
 
 
+def lock_holdings_account(conn: Connection, account_id: uuid.UUID) -> None:
+    """在修改账本前加事务级账户行锁，允许外键的 KEY SHARE 锁。"""
+    conn.execute(
+        select(accounts.c.id).where(accounts.c.id == account_id).with_for_update(key_share=True)
+    ).scalar_one()
+
+
 def rebuild_holdings(
     conn: Connection, account_id: uuid.UUID, *, batch_id: uuid.UUID | None = None
 ) -> dict[str, pf.Lot]:
+    lock_holdings_account(conn, account_id)
     lots = pf.replay(ledger_entries(conn, account_id))
-    conn.execute(delete(holdings).where(holdings.c.account_id == account_id))
     now = dt.datetime.now(dt.UTC)
+    retained = {code: lot for code, lot in sorted(lots.items()) if lot.qty > 0 or lot.realized != 0}
+    metadata = {"rebuilt_at": now, "rebuild_batch_id": batch_id}
     payload = [
         {
             "account_id": account_id,
@@ -905,14 +917,27 @@ def rebuild_holdings(
             "avg_cost": None if lot.avg_cost is None else lot.avg_cost.quantize(Decimal("1e-8")),
             "realized_pnl": pf.q2(lot.realized),
             "last_trade_at": lot.last_at,
-            "rebuilt_at": now,
-            "rebuild_batch_id": batch_id,
+            "retired_at": None,
+            **metadata,
         }
-        for code, lot in sorted(lots.items())
-        if lot.qty > 0 or lot.realized != 0
+        for code, lot in retained.items()
     ]
+    retire = update(holdings).where(holdings.c.account_id == account_id)
     if payload:
-        conn.execute(insert(holdings), payload)
+        stmt = pg_insert(holdings)
+        conn.execute(
+            stmt.on_conflict_do_update(
+                index_elements=[holdings.c.account_id, holdings.c.security_code],
+                set_={
+                    key: stmt.excluded[key]
+                    for key in payload[0]
+                    if key not in ("account_id", "security_code")
+                },
+            ),
+            payload,
+        )
+        retire = retire.where(holdings.c.security_code.not_in(retained))
+    conn.execute(retire.values(retired_at=func.coalesce(holdings.c.retired_at, now), **metadata))
     return lots
 
 
@@ -1026,10 +1051,11 @@ def revert(conn: Connection, batch: Row[Any]) -> None:
     快照随批次状态失效（只追加表）。"""
     if batch.status != "committed":
         raise AppError(ErrorCode.INVALID_STATE_TRANSITION)
-    now = dt.datetime.now(dt.UTC)
     if batch.kind == "cash_movements":
-        revert_cash(conn, batch, now)
+        revert_cash(conn, batch, dt.datetime.now(dt.UTC))
         return
+    lock_holdings_account(conn, batch.account_id)
+    now = dt.datetime.now(dt.UTC)
     conn.execute(
         update(trades)
         .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))

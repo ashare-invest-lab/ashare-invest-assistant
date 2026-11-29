@@ -38,6 +38,7 @@ tests:
   - {"file": "tests/backend/api_app/test_delete_user_data_cli_t_t24.py", "group": "serial_pg", "keywords": ["roles/cli->_t23.authdb->pg_url", "psycopg.connect", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_errors_and_validation.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "fake routes"], "unverified": false}
   - {"file": "tests/backend/api_app/test_health.py", "group": "serial_pg", "keywords": ["psycopg AsyncConnection actual negative probe on closed port", "Redis actual negative probe", "other cases monkeypatch"], "unverified": false}
+  - {"file": "tests/backend/api_app/test_holdings_retire.py", "group": "serial_pg", "keywords": ["authdb->pg_url", "redis_url", "synthetic holdings and ledger", "threads"], "unverified": false}
   - {"file": "tests/backend/api_app/test_horizon_t_b30a_acceptance.py", "group": "serial_pg", "keywords": ["hz->_t25d.session/sql->authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_http_diagnostics.py", "group": "parallel", "keywords": ["fake HTTP responses", "monkeypatch", "subprocess child under tmp_path"], "unverified": false}
   - {"file": "tests/backend/api_app/test_integration_t_t25c.py", "group": "serial_pg", "keywords": ["_t24.roles/cli/session->authdb->pg_url", "redis_url", "docker"], "unverified": false}

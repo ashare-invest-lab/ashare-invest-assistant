@@ -265,7 +265,11 @@ def _account(conn: Connection, account_id: uuid.UUID, today: dt.date) -> _Acc:
             ).all()
         }
         for h in conn.execute(
-            select(holdings).where(holdings.c.account_id == account_id, holdings.c.quantity > 0)
+            select(holdings).where(
+                holdings.c.account_id == account_id,
+                holdings.c.retired_at.is_(None),
+                holdings.c.quantity > 0,
+            )
         ).all():
             qty = Decimal(h.quantity)
             p = _Pos(qty=qty)

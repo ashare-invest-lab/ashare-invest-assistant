@@ -161,6 +161,8 @@ def attach_system(
         select(holdings.c.quantity).where(
             holdings.c.account_id == account_id,
             holdings.c.security_code == security_code,
+            holdings.c.retired_at.is_(None),
+            holdings.c.quantity > 0,
         )
     ).scalar_one_or_none()
     security_type = conn.execute(
@@ -169,7 +171,7 @@ def attach_system(
         )
     ).scalar_one_or_none()
     ensure_strategy_eligible(security_code, security_type)
-    if quantity is None or quantity <= 0:
+    if quantity is None:
         raise AppError(ErrorCode.INSTANCE_SCOPE_INVALID)
     version = conn.execute(select(versions).where(versions.c.id == version_id)).first()
     if version is None:

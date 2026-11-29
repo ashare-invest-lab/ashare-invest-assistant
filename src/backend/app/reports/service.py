@@ -245,7 +245,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"
                 ),
                 "cash": format(cash.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"),
-                "position_pct": str(value / total * 100) if total != 0 else None,
+                "position_pct": format(value / total * 100, "f") if total != 0 else None,
                 "pnl_day": None,
                 "position_vs_regime": None,
             }
