@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from collections import Counter
 from decimal import Decimal
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from sqlalchemy import Connection, func, select
 
@@ -35,6 +35,9 @@ from app.schemas.enums import (
     SecurityType,
 )
 from app.suggestions.service import summary, view
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 
 def unavailable(issue: str) -> AppError:
@@ -94,6 +97,7 @@ def terminal(
     now: dt.datetime,
     scope: str,
     *,
+    settings: Settings | None = None,
     _focus_only: bool = False,
 ) -> m.Terminal:
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
@@ -141,7 +145,7 @@ def terminal(
     quotes = (
         {
             item.security_code: item
-            for item in read_quotes(conn, user_id, tuple(sorted(master))).items
+            for item in read_quotes(conn, user_id, tuple(sorted(master)), settings=settings).items
         }
         if master
         else {}
@@ -377,8 +381,11 @@ def today(
     now: dt.datetime,
     *,
     interval_s: int,
+    settings: Settings | None = None,
 ) -> m.Today:
-    base = terminal(conn, user_id, account_id, clock, now, "all", _focus_only=True)
+    base = terminal(
+        conn, user_id, account_id, clock, now, "all", settings=settings, _focus_only=True
+    )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
         products.encoded(

@@ -101,7 +101,7 @@ def test_watchlist_reads_one_batch_and_preserves_stale_close(
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND), settings=None)
     row = next(row for row in terminal.rows if row.security_code == CODE)
     assert row.in_watchlist
     assert row.quote is not None
@@ -126,7 +126,7 @@ def test_unknown_security_is_excluded_from_quote_batch(world: World) -> None:
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND), settings=None)
     row = next(row for row in terminal.rows if row.security_code == UNKNOWN)
     assert row.quote is None
     assert row.name == UNKNOWN
@@ -192,7 +192,7 @@ def test_review_terminal_propagates_licence_gap(
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND), settings=None)
     licence.assert_called_once()
     assert licence.call_args.args[:2] == (world.conn, OWNER)
     closes.assert_not_called()

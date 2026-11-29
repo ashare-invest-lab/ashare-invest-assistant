@@ -101,7 +101,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         return result
 
     def read_quotes(
-        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...]
+        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, settings: object = None,
     ) -> Any:
         assert connection is conn and owner == OWNER
         return quotes_read.QuotesResponse(

@@ -82,7 +82,9 @@ class World:
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
 
-    def read_quotes(self, _conn: Connection, _user: uuid.UUID, codes: list[str]) -> QuotesResponse:
+    def read_quotes(
+        self, _conn: Connection, _user: uuid.UUID, codes: list[str], *, settings: object = None,
+    ) -> QuotesResponse:
         return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
