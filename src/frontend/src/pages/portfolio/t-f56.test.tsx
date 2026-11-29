@@ -34,6 +34,34 @@ function batchRow(batchId: string) {
 }
 
 describe('T-F56 导入历史分页', () => {
+  it('已知三种类型分别命名，资金流水失败仍命名，未知类型保留状态与计数', async () => {
+    const batches = seedBatches(5);
+    const entries = [
+      { kind: 'trades', status: 'committed', label: '交割单 / 成交', statusLabel: '已写入' },
+      { kind: 'positions', status: 'committed', label: '持仓快照', statusLabel: '已写入' },
+      { kind: 'cash_movements', status: 'committed', label: '资金流水', statusLabel: '已写入' },
+      { kind: 'cash_movements', status: 'failed', label: '资金流水', statusLabel: '解析失败' },
+      { kind: 'constructor', status: 'failed', label: '未知', statusLabel: '解析失败' },
+    ];
+    server.use(http.get('/api/v1/imports', ({ request }) => {
+      expect(new URL(request.url).searchParams.get('account_id')).toBe(ACCOUNT_ID);
+      return HttpResponse.json({
+        items: entries.map(({ kind, status }, i) => ({
+          ...batches[i], kind, status, stats: { ...batches[i].stats, rows: 7 + i, ok: 6 + i, warning: 0, error: 1, skipped: 0 },
+        })),
+        next_cursor: null,
+      });
+    }));
+    renderHistory();
+    await screen.findByTestId('imports-pager-end');
+    entries.forEach(({ label, statusLabel }, i) => {
+      const row = within(batchRow(batches[i].batch_id) as HTMLElement);
+      expect(row.getByRole('cell', { name: label })).toBeInTheDocument();
+      expect(row.getByText(statusLabel)).toBeInTheDocument();
+      expect(row.getByText(`${7 + i}（${6 + i} / 0 / 1 / 0）`)).toBeInTheDocument();
+    });
+  });
+
   it.each(['not_a_status', '__proto__', 'constructor', 'toString'].flatMap((status) =>
     [false, true].map((nextPage) => ({ status, nextPage })),
   ))('异常状态 $status（后续页：$nextPage）显示中性的「未知」，保留列表且无空白标签', async ({ status, nextPage }) => {

@@ -14,10 +14,12 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 import redis
+from sqlalchemy import Select
 from starlette.requests import Request
 
 from app.aggregates import reconciliation
 from app.api.v1 import health, meta, securities
+from app.db.tables.market import quotes_snapshot
 from app.db.tables.realtime import daily_reports
 from app.licences import ingest_status
 from app.marketdata import bars_read, daily_snapshot, owned_daily_read, quotes_read
@@ -77,7 +79,14 @@ def test_quote_close_freshness(
     calendar.scalar_one_or_none.return_value = is_open
     latest = MagicMock()
     latest.scalar_one_or_none.return_value = expected_day
-    conn.execute.side_effect = [MagicMock(all=Mock(return_value=[identity])), calendar, latest]
+    results = iter([MagicMock(all=Mock(return_value=[identity])), calendar, latest])
+
+    def execute(statement: Select[tuple[object, ...]]) -> MagicMock:
+        if statement.get_final_froms() == [quotes_snapshot]:
+            return MagicMock(all=Mock(return_value=[]))
+        return next(results)
+
+    conn.execute.side_effect = execute
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=OWNER))
     monkeypatch.setattr(
         quotes_read,

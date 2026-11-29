@@ -75,12 +75,12 @@ jobs:
           fi
           printf 'docs_only=%s\n' "$docs_only" >> "$GITHUB_OUTPUT"
 
-  # Wait only for an already-running exact-main push, in parallel with backend.
+  # Check readiness after backend finishes to avoid tying up a runner polling for main (G-OPS-1128).
   # Retain this required readiness check; never run another measurement.
   # PR and merge_group both require their exact main base, without fallback.
   coverage-base:
-    needs: changes
-    if: ${{ github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true' }}
+    needs: [changes, backend]
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.docs_only != 'true') }}
     name: trusted main coverage readiness
     runs-on: ubuntu-24.04
     timeout-minutes: 35

@@ -43,6 +43,7 @@ from app.db.tables.accounts import (
     account_events,
     broker_position_snapshot_items,
     broker_position_snapshots,
+    cash_movements,
     holdings,
     import_batches,
     import_files,
@@ -57,6 +58,7 @@ from app.domain import portfolio as pf
 from app.domain.trades import batch_revert_void_reason
 from app.importing import findings as fnd
 from app.importing import storage
+from app.importing.cash_movements import revert_cash, write_cash
 from app.importing.masking import holder_hmac
 from app.importing.preview import (
     Preview,
@@ -236,6 +238,30 @@ def live_snapshots(account_id: uuid.UUID) -> Select[Any]:
     )
 
 
+def _duplicate_file(conn: Connection, batch: Row[Any], sha256: str | None) -> dict[str, Any] | None:
+    dup: dict[str, Any] | None = None
+    if sha256 is not None:
+        hit = conn.execute(
+            select(import_batches.c.id, import_batches.c.created_at)
+            .join(import_files, import_files.c.batch_id == import_batches.c.id)
+            .where(
+                import_batches.c.account_id == batch.account_id,
+                import_batches.c.id != batch.id,
+                import_batches.c.status.in_(LIVE_BATCH_STATES),
+                import_files.c.sha256 == sha256,
+                import_batches.c.created_at <= batch.created_at,
+            )
+            .order_by(import_batches.c.created_at.desc())
+            .limit(1)
+        ).first()
+        if hit is not None:
+            dup = {
+                "batch_id": str(hit.id),
+                "imported_at": hit.created_at.astimezone(BEIJING).isoformat(timespec="seconds"),
+            }
+    return dup
+
+
 def load_context(
     conn: Connection,
     settings: Settings,
@@ -245,6 +271,25 @@ def load_context(
     resolutions: dict[str, dict[str, Any]],
 ) -> PreviewContext:
     account_id = batch.account_id
+    if batch.kind == "cash_movements":
+        return PreviewContext(
+            account_id=str(account_id),
+            today=dt.datetime.now(BEIJING).date(),
+            uploaded_at=batch.created_at,
+            holder_hmac=lambda code: holder_hmac(settings, code),
+            existing_keys={
+                k: str(b) if b is not None else None
+                for k, b in conn.execute(
+                    select(cash_movements.c.dedup_key, cash_movements.c.import_batch_id).where(
+                        cash_movements.c.account_id == account_id,
+                        cash_movements.c.dedup_key.is_not(None),
+                    )
+                )
+            },
+            duplicate_file=_duplicate_file(conn, batch, sha256),
+            resolutions=resolutions,
+            max_rows=settings.business.imports.max_rows_per_file,
+        )
     days, rng = _calendar(conn)
     existing: dict[str, str | None] = {
         k: (None if b is None else str(b))
@@ -274,26 +319,7 @@ def load_context(
         for e in ledger_entries(conn, account_id)
         if e.qty != 0
     ]
-    dup: dict[str, Any] | None = None
-    if sha256 is not None:
-        hit = conn.execute(
-            select(import_batches.c.id, import_batches.c.created_at)
-            .join(import_files, import_files.c.batch_id == import_batches.c.id)
-            .where(
-                import_batches.c.account_id == account_id,
-                import_batches.c.id != batch.id,
-                import_batches.c.status.in_(LIVE_BATCH_STATES),
-                import_files.c.sha256 == sha256,
-                import_batches.c.created_at <= batch.created_at,
-            )
-            .order_by(import_batches.c.created_at.desc())
-            .limit(1)
-        ).first()
-        if hit is not None:
-            dup = {
-                "batch_id": str(hit.id),
-                "imported_at": hit.created_at.astimezone(BEIJING).isoformat(timespec="seconds"),
-            }
+    dup = _duplicate_file(conn, batch, sha256)
     snap_days = {
         _bj_day(s.as_of)
         for s in conn.execute(live_snapshots(account_id)).all()
@@ -461,6 +487,8 @@ def _run_parse(engine: Engine, settings: Settings, batch_id: uuid.UUID) -> None:
             parser_id=batch.parser_id if (batch.summary or {}).get("parser_pinned") else None,
             mapping=batch.mapping,
             snapshot_as_of=batch.snapshot_as_of,
+            coverage_from=batch.coverage_from if batch.coverage_source == "declared" else None,
+            coverage_to=batch.coverage_to if batch.coverage_source == "declared" else None,
         )
         pv = preview_bytes(data, batch.kind, options, ctx)
         del data
@@ -511,6 +539,13 @@ def _store_preview(
             else pv.snapshot_as_of.isoformat(),
         }
     )
+    coverage = {}
+    if batch.kind == "cash_movements" and batch.coverage_source != "declared":
+        coverage = {
+            "coverage_from": pv.coverage_from,
+            "coverage_to": pv.coverage_to,
+            "coverage_source": pv.coverage_source,
+        }
     conn.execute(
         update(import_batches)
         .where(import_batches.c.id == batch.id)
@@ -528,6 +563,7 @@ def _store_preview(
             detected_columns=pv.detected_columns,
             file_findings=pv.file_findings,
             summary=summary,
+            **coverage,
         )
     )
 
@@ -582,6 +618,7 @@ def confirm(
     *,
     mode: str,
     acknowledge_warnings: bool,
+    acknowledge_coverage: bool = False,
 ) -> dict[str, Any]:
     """在调用方事务内提交批次；``batch`` 须已 ``FOR UPDATE`` 锁定。"""
     if batch.status == "failed":
@@ -595,6 +632,13 @@ def confirm(
     blocking = [f for f in file_findings if fnd.is_error(f) and not f.get("resolution")]
     if blocking:
         raise AppError(ErrorCode.IMPORT_FILE_ERRORS, details={"findings": blocking})
+    cash = batch.kind == "cash_movements"
+    if cash and batch.coverage_source == "inferred" and not acknowledge_coverage:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            details={"fields": [{"field": "acknowledge_coverage", "issue": "required"}]},
+        )
+    declared_cash = cash and batch.coverage_source == "declared"
     rows = [
         (r.id, row_result(r))
         for r in conn.execute(
@@ -603,6 +647,24 @@ def confirm(
             .order_by(import_rows.c.row_no)
         )
     ]
+    if cash:
+        errors = [
+            rr
+            for _, rr in rows
+            if any(
+                fnd.is_error(f)
+                and (mode == "all" or f["params"].get("outside_coverage") is not True)
+                for f in rr.findings
+            )
+        ]
+        if errors:
+            raise AppError(
+                ErrorCode.IMPORT_ROW_ERRORS,
+                details={
+                    "error_rows": [rr.row_no for rr in errors[:500]],
+                    "findings": [f for rr in errors[:500] for f in rr.findings],
+                },
+            )
     error_rows = [rr.row_no for _, rr in rows if rr.has_error]
     if mode == "all" and error_rows:
         raise AppError(ErrorCode.IMPORT_ROW_ERRORS, details={"error_rows": error_rows[:500]})
@@ -620,11 +682,11 @@ def confirm(
             ErrorCode.IMPORT_WARNINGS_UNACKNOWLEDGED,
             details={"codes": sorted({f["code"] for f in pending}), "count": len(pending)},
         )
-    if not selected:
+    if not selected and not declared_cash:
         raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
 
     now = dt.datetime.now(dt.UTC)
-    written = {"trades": 0, "events": 0, "snapshot_positions": 0}
+    written = {"trades": 0, "events": 0, "snapshot_positions": 0, "cash_movements": 0}
     reconciliation: dict[str, Any] | None = None
     if batch.kind == "trades":
         for rid, rr in selected:
@@ -632,6 +694,10 @@ def confirm(
                 written["trades"] += _commit_trade(conn, batch, rid, rr, now)
             elif rr.kind == "event":
                 written["events"] += _commit_event(conn, batch, rid, rr)
+    elif cash:
+        written["cash_movements"] = write_cash(conn, batch, [rr for _, rr in selected])
+        if not written["cash_movements"] and not declared_cash:
+            raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
     else:
         snap_id = _commit_snapshot(conn, batch, selected)
         written["snapshot_positions"] = len(selected)
@@ -961,6 +1027,9 @@ def revert(conn: Connection, batch: Row[Any]) -> None:
     if batch.status != "committed":
         raise AppError(ErrorCode.INVALID_STATE_TRANSITION)
     now = dt.datetime.now(dt.UTC)
+    if batch.kind == "cash_movements":
+        revert_cash(conn, batch, now)
+        return
     conn.execute(
         update(trades)
         .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))

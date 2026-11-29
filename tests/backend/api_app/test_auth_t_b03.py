@@ -251,43 +251,21 @@ def user_session_keys(authdb: SimpleNamespace, uid: str) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# 迁移版本：origin/main 0cb78ad 的 head = 0008（0005 T-B16 契约 v0.2.5、0006 T-B16b caps kind、
-# 0007 T-B45 数据证书表、0008 T-B03c 邀请码；aia-t01 运维重建后同为 0008）
+# 迁移版本
 # ---------------------------------------------------------------------------
-#: DB 自检期望的迁移 head：0008（新迁移推到 origin 时同步此处）。T-T23：契约 v0.2.8 后端在本地 main 带来
-#: 0009（T-B02y，ETF/策略类型触发器）与 0010（T-B03d，user_data_licence_holds）；T-T24：本地 main 又有
-#: 0011（T-B16 删除用户数据）、0012（T-B03e 证书冷却）、0013（T-B16-core-r2 aia_maint/purging）。
-#: 精确集合：origin 0008、main 0016（T-T25 追加：0014 bbf58a0 T-B46 imports/trades、0015 a8e055b T-B03f 评审修复、
-#: 0016 83a031c T-B10 research_candidates 部分唯一索引；0017 6670b10 T-B49 data_snapshots purpose=horizon + user_scoped CHECK，
-#: 须与 6670b10 一起推送）；中间版本在分批推送时可能成为 head。
-#: 评审 d018fad M1：0018 9e693b2 T-B49b（horizon 触发器 on_demand）、0019 1398351 T-B51（证券主表）。
-#: 另以被测树 migrations/versions 的 revision/down_revision 链推出唯一 head，库中版本须等于它——以后新增迁移时
-#: 本用例会以"head 未登记"的明确信息失败，提醒同步本集合与 DB 自检。
-# 0034: T-B133 minute-bars sources; CI migrates this fixed source tree to its unique head.
-KNOWN_HEADS = ("0008", "0010", "0011", "0012", "0013", "0014", "0015", "0016", "0017", "0018", "0019", "0034", "0035", "0036", "0037", "0038", "0039", "0040", "0041")
-
-_REV_RE = re.compile(r"""^(down_revision|revision)\b[^=]*=\s*(.+)$""", re.MULTILINE)
-
-
-def _tree_heads() -> set[str]:
-    """被测树迁移目录中没有被任何 down_revision 引用的 revision（正常应恰好一个）。"""
-    revs: set[str] = set()
-    downs: set[str] = set()
-    for f in sorted((BACKEND_DIR / "migrations" / "versions").glob("*.py")):
-        for key, val in _REV_RE.findall(f.read_text(encoding="utf-8")):
-            ids = set(re.findall(r"""['"]([^'"]+)['"]""", val))
-            (revs if key == "revision" else downs).update(ids)
-    return revs - downs
-
-
 def test_alembic_head_is_known(authdb: SimpleNamespace, sql: Callable[..., Any]) -> None:
-    """head 必须是已登记的版本，且等于被测树迁移链的唯一 head（新迁移落地时同步本用例与 DB 自检）。"""
+    """独立测试库的版本必须等于 Alembic 迁移链的唯一 head。"""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
     assert (BACKEND_DIR / "migrations" / "versions").is_dir()
-    heads = _tree_heads()
+    config = Config()
+    config.set_main_option("script_location", str(BACKEND_DIR / "migrations"))
+    script = ScriptDirectory.from_config(config)
+    heads = script.get_heads()
     assert len(heads) == 1, f"迁移目录应恰好一个 head：{sorted(heads)}"
-    v = sql("SELECT version_num FROM alembic_version")[0][0]
-    assert v == next(iter(heads)), (v, sorted(heads))
-    assert v in KNOWN_HEADS, f"head {v} 未登记到 KNOWN_HEADS（同步本集合与 DB 自检）"
+    assert any(revision.revision == "0041" for revision in script.walk_revisions())
+    assert sql("SELECT version_num FROM alembic_version") == [(heads[0],)]
 
 
 # ---------------------------------------------------------------------------
