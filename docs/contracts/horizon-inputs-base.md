@@ -221,6 +221,8 @@ C2 的新 items 包须含 schema_version、as_of、T、d（可空）、来源/�
 | 覆盖范围 | `coverage_start`、`coverage_end` | date 字符串，建议必填非空 | `src/backend/app/reference_files.py:CalendarReference.coverage_start`；`src/backend/app/reference_files.py:CalendarReference.coverage_end` |
 | 覆盖日期与缺口 | `trade_dates`、`issues` | date 字符串数组 / string 数组；建议键必需、数组非 null、允许 [] | `src/backend/app/ingest/gbbq.py:compute_adjust_factors/trade_dates`；`src/backend/app/ingest/gbbq.py:AdjustFactorsResult.issues` |
 | 完整性证据 | `integrity_audit` | 非空 JSON 对象，必填；内部结构未验证 | 架构师裁定（未验证，无实现出处） |
+| 累计因子序列 | `factors` | 必填 JSON 数组，元素为 `{date, value}`，date 为日期字符串，value 为正十进制字符串；按 date 升序且不重复；允许 []，表示无因子，不得解释为 1 | G-DOC-1129b 补，架构师命名，未验证；值类型沿 §2 A1-3 与 §3.1 |
+| 权息快照哈希 | `snapshot_sha256` | 必填非空，64 位小写 hex 字符串；一次计算只用一个快照，其哈希须与依赖的 ex_rights 版本 payload 中的 `snapshot_sha256` 一致 | G-DOC-1129b 补，架构师命名，未验证；类型沿本节 ex_rights 表，单快照沿 §2 A1-3 |
 
 **feature（payload）**
 
@@ -301,3 +303,44 @@ A0 假提供者验证算法，A1b 必须另测真实适配器读取隔离合成�
 边界测试必须覆盖 09:15/09:30/11:30/13:00/14:57/15:00/17:10/17:30、午休、周末、日历缺日、停牌保留日历、晚到证明以及无已证日；17:30 前后的值不能仅靠 fetched_at 改变完成状态。
 未解决的数据/验证条件：真实定稿声明映射、历史首次可见证据、PN-03 真因子与日历覆盖、#205 合入、A188 暂缓的 Q01–Q06/Q08–Q10 真实口径；均未验证，不阻止协议和缺口路径离线实现，也不得以合成 PASS 宣称已解除。
 本次仅文档验收：文件范围、行数、六项裁定/测试名/引用结构及本地迁移图；未运行上述业务测试、接口、数据库或迁移，不宣称生产接线完成。
+
+## 6. 正式重跑前置条件（G-DOC-1129b）
+
+§2 六项裁定属 A0/A1，§7 六项待裁口径属 S-01。编排者所称 `cd9ef34e` 是 #507（S-01 影子口径稿）头，本文件在 main 的最近提交为 `835ed5ad`（T-A202）且无冻结标记，本节不据该稿头改 `docs/strategies/`。
+
+**正式重跑**指产出要留作 G6 历史体检、S-01 影子账本、QFQ-1 `plan.stop_loss_qfq` 等可引用证据的运行。用合成夹具的离线演练不受本节约束，结果不得标作「正式」。定义未验证（架构师本条建议）。
+
+- **P1 存放**。A1b 产出的权息累计因子只落在 `app.horizon_input_versions`，`kind=adjust_factor`、`source=derived`；沿 §3.1，`derived` 取值为本契约约定（未验证），来源由 `dependency_ids` 指向 ex_rights 与参考价版本，scope 随依赖为 public 或 per_licence。不另建表或列，不用 `market.factor_values`、`feature_bars_daily`、文件、环境变量或内存缓存充当因子来源。
+- **P2 payload**。`factors` 与 `snapshot_sha256` 按 §3.4 的 G-DOC-1129b 补充行存入 payload。既有 `transform_version`、`algo_audit`、`coverage_start`、`coverage_end`、`trade_dates`、`issues`、`integrity_audit` 均必填，任一必需键缺失即拒绝登记。
+- **P3 时点**。登记行 `available_at`、`computed_at` 必填非空；沿 §3.1，`available_at=max(必要依赖可见时刻, computed_at)`。任一必要依赖可见时刻未知则整体未知，拒绝登记为可用。不得由 `ex_date` 或 `fetched_at` 推导可见时刻；晚到修订以 `supersedes_id` 关联并追加新版本，旧版本不改。
+- **P4 读取**。`read_adjustment_factors` 沿 §4 只从 `app.horizon_input_versions` 取数，返回的 `factors` 各带 `date,value,available_at,version_id`，同一返回包使用同一 `snapshot_sha256`。只取 `date≤T` 且 `available_at≤as_of` 的合格版本，同时遵守 §2 A1-3 的事件可见与生效条件及 §4 的本人／证书范围。无合格版本返回空 `factors` 与 `adjust_factor_missing:<date>` 缺口；缺因子不补 1，不用旧观测掩盖未知事件。外呼次数为零。
+- **P5 重跑闸门**。正式重跑开始前逐证券核对窗口首日之前（含首日）已有合格 `adjust_factor` 版本，`coverage_start≤窗口首日`、`coverage_end≥T`，`issues` 无阻断项，窗口内因子均解析到同一 `snapshot_sha256`。任一条件不满足，该证券受影响的价格与价位均为 null，保留缺口且本次运行不得标作「正式」。不得以默认 1 或未登记的临时因子继续；闸门拒绝沿用 `adjust_factor_missing:<date>` 与既有缺口表达，不新增错误码。
+
+**受影响入口与逐入口验收（L-042/043）**
+
+共用虚构夹具（隔离测试库）：证券代码 `600000`，窗口 `2026-03-02` 至 `2026-03-10`（T），因子 `[{"date":"2026-03-02","value":"1.0000"},{"date":"2026-03-09","value":"0.9500"}]`，快照哈希 `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`，另一快照哈希 `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`。
+
+逐入口覆盖合法基线及以下变体：缺少 `snapshot_sha256` 或格式并非 64 位小写 hex，`value` 为 0、负数或非十进制字符串，`available_at` 为 null 或晚于 `as_of`，依赖可见时刻未知，`source` 并非 `derived` 或 kind 不匹配，空 `factors`，混用两个快照，跨 user/licence。消费链须拒绝无效或越权输入，空序列不得当作 1。另以 `coverage_end<T` 验证闸门输出，以迁移图断言本节无新增表或列。
+
+| 入口 | 验收（后端待实现、未验证，虚构夹具） |
+| --- | --- |
+| `register_version`（A1b-1，`kind=adjust_factor`） | 合法版本通过；逐个删除必填键均拒绝；拒绝哈希缺失、格式错误或与 ex_rights 不符、非法值或日期顺序、时间缺失或依赖未知、kind/source 不匹配、混快照及越权依赖；空数组可登记为无因子；合法晚到版本按 P3 追加，在早于其 `available_at` 的 `as_of` 不可引用。 |
+| `read_adjustment_factors`（A1b-3） | 合法版本返回 P4 四项，`available_at=as_of` 可见；失配、不可见、未知、越权、混快照与空序列均无可用因子并保留缺口；晚到修订不改变原截止读取，外呼零次。 |
+| `features.pipeline.prepare` 消费 | 合法同快照序列按 §2 A1-3 消费；上游拒绝变体或返回空序列时受影响值为 null 并保留缺口；不补 1，不回退至掩盖未知事件的旧观测。 |
+| 正式重跑闸门（P5） | 合法且覆盖完整通过；逐一破坏 P5 条件或供给上述无效输入均拒绝正式标记；`coverage_end<T` 时受影响价格与价位为 null，保留缺口，标记非正式；迁移图断言无新增表或列。 |
+| 对外 HTTP（无变化） | `/today`、`/terminal`、`/portfolio` 与 horizon 相关 API 的合法请求沿用既有响应契约，适用的上游拒绝变体沿用既有缺口表达；断言端点、字段、错误码、枚举均无新增。 |
+
+## 7. 待裁口径排期（G-DOC-1129b）
+
+六项＝S-01 影子口径稿 C1–C6（#507，`reports/G-STRAT-ARB-1128.md` 六项裁定；与 §2 六项裁定无关）。目标日期为架构师建议，未经编排者确认。
+
+| 项 | 内容 | 建议裁定或待谁给依据 | 状态 | 目标日期 |
+| --- | --- | --- | --- | --- |
+| C1 | R 锚点 | 建议以入场日实际成交（或有证据的模拟入场）开盘原价 E 为固定锚，S0=E×(1−hard_stop_pct)，1R=E−S0，最大有利幅度自入场日起用定稿收盘累计，R 分母不截断，执行限价另算；沿编排者 ARB① 定稿。待策略研究员给出「收盘 vs 盘中最高价」与「截断适用范围」的出处，T-R71 §9 仍标待裁定。 | 排期，未验证 | 2026-12-01 |
+| C2 | 持有首日计 0/1 与停牌 | 建议入场日计第 0 日，之后开市日依次计 1、2…；停牌日计入持有与观察日数、不增有效 K，R 沿用此前可信最大值；停牌日按旧 R 新触发 X3 未验证。沿编排者 ARB②③ 定稿，待策略研究员给出 T-R71 §9 首日 0/1 的出处。 | 排期，未验证 | 2026-12-01 |
+| C3 | 冻结 R 是否受当日限价截断 | 建议冻结 R 用未截断比例价，限价只约束执行价，沿 C1／ARB①。待策略研究员与架构师核对 `st_pullback_ma` 卡 X2 正文及计划止损／实际执行价的比较价；结构止损未来升版另定。 | 排期，未验证 | 2026-12-02 |
+| C4 | 开盘成交证明与退出重试 | 建议入场不自动顺延，t+1 开盘一次机会，失败不建账；退出逐日留证，到下一可成交开盘按实际价执行，沿 ARB④。待后端／数据给出开盘可成交证据与撮合粒度（G-DATA 对接），以及 S-01 退出遇停牌／T+1／跌停的重试接线。 | 排期，未验证 | 2026-12-03 |
+| C5 | G6 统计池 | G6 统计池与验收口径为个人池（本人持仓 ∪ 有效自选 ∪ 当时已出建议），逐日冻结，按证券×交易日去重，缺快照记缺口；范围非全 A，不得据此宣称 G6 全 A 体检通过。出处为编排者 ARB⑤ 裁定（r3/r4 复核已确认 #507 落稿）及 S-01 口径稿 §2 G6-03/05 与 C5。 | 已裁；真实 v4 池、覆盖与配额未验证，另待后端／数据 | 随 G6 实跑单 |
+| C6 | F2 18:00 供值与审核文案 | F2 只取 T 日 18:00 主数据定稿后的独立晚批，17:30 批当时无终值则该批 F2 保持 null、禁止回填，晚批缺证亦 null，早批缺值不得取消或清空晚批。审核文案「F2 取 18:00 晚批定稿值，17:30 批缺证为 null，禁止回填，晚批缺证亦 null，未验证」。出处为 v4 卡 data_needs（f.list_days「T 日 18:00 主数据后」）、编排者 ARB⑥ 裁定及 S-01 口径稿 §3/§4/C6。 | 已裁；晚批接线与审核页禁用词清单覆盖仍未验证 | 随 F2 接线单 |
+
+本节六项中当场裁定 2 项（C5、C6），排期 4 项（C1–C4），未验证子项均已标出。
