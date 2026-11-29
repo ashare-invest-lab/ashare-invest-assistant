@@ -180,6 +180,20 @@ def test_realtime_keeps_visible_snapshot_per_code(
         assert item.t == item.data_as_of == row.ts.astimezone(BEIJING).isoformat()
 
 
+@pytest.mark.usefixtures("fixed_quote_clock")
+def test_late_arriving_older_tick_does_not_replace_newer_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_owner_licence(monkeypatch)
+    newer = _snapshot(ts=NOW - dt.timedelta(seconds=1), fetched_at=NOW - dt.timedelta(seconds=3))
+    older = _snapshot(ts=NOW - dt.timedelta(seconds=5), fetched_at=NOW, price=Decimal("11.00"))
+
+    (item,) = quotes_read.read_quotes(_IdentityConnection(newer, older), OWNER, (CODE,)).items
+
+    assert item.price == str(newer.price)
+    assert item.t == item.data_as_of == newer.ts.astimezone(BEIJING).isoformat()
+
+
 def test_realtime_uses_one_complete_visible_revision() -> None:
     ts = NOW - dt.timedelta(seconds=4)
     winner = _snapshot(
@@ -196,7 +210,7 @@ def test_realtime_uses_one_complete_visible_revision() -> None:
         ts=ts - dt.timedelta(seconds=1), fetched_at=winner.fetched_at, revision=3
     )
     older_fetch = _snapshot(
-        ts=ts + dt.timedelta(seconds=1), fetched_at=ts + dt.timedelta(seconds=1)
+        ts=ts - dt.timedelta(seconds=2), fetched_at=ts + dt.timedelta(seconds=1)
     )
     conn = _IdentityConnection(older_fetch, winner, lower_revision, older_tick)
 

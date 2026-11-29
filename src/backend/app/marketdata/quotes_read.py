@@ -79,7 +79,7 @@ def _realtime_snapshots(
             c.ts <= now,
             c.fetched_at <= now,
         )
-        .order_by(c.code, c.fetched_at.desc(), c.ts.desc(), c.revision.desc())
+        .order_by(c.code, c.ts.desc(), c.revision.desc(), c.fetched_at.desc())
     ).all()
     revisions: dict[tuple[str, dt.datetime], Row[*tuple[Any, ...]]] = {}
     for row in rows:
@@ -103,10 +103,10 @@ def _realtime_snapshots(
     result: dict[str, Row[*tuple[Any, ...]]] = {}
     for row in revisions.values():
         previous = result.get(row.code)
-        if previous is None or (row.fetched_at, row.ts, row.revision) > (
-            previous.fetched_at,
+        if previous is None or (row.ts, row.revision, row.fetched_at) > (
             previous.ts,
             previous.revision,
+            previous.fetched_at,
         ):
             result[row.code] = row
     return result
