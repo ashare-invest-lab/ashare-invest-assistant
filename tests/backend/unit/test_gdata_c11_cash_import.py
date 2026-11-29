@@ -11,7 +11,7 @@ from tests.backend.api_app.test_auth_t_b03 import app_client, mkuser, sql  # noq
 from tests.backend.api_app.test_auth_t_b03 import authdb as authdb
 from tests.backend.api_app.test_auth_t_b03 import session as session
 
-from app.db.tables.accounts import cash_movements, import_rows
+from app.db.tables.accounts import account_events, cash_movements, holdings, import_rows, trades
 from app.importing.cash_movements import coverage_intervals, is_covered, window_covered
 from app.importing.parsers import CASH_CSV, CASH_TDX, PARSERS
 from app.importing.preview import BEIJING
@@ -86,6 +86,12 @@ def moves_for(account):
     return select(cash_movements).filter_by(account_id=UUID(account))
 
 
+def fixed_width(records, encoding="utf-8-sig"):
+    return "\n".join(
+        "".join(v + " " * (20 - display_width(v)) for v in row) for row in records
+    ).encode(encoding)
+
+
 @pytest.mark.parametrize("parser", [CASH_CSV, CASH_TDX])
 def test_cash_import(case, parser):
     call, _, account, conn = case
@@ -96,9 +102,7 @@ def test_cash_import(case, parser):
         raw = "\n".join(",".join(row) for row in records).encode("utf-8-sig")
     else:
         records[1][-1] += "\U00020000"  # 触发现有解码器的 GB18030 分支
-        raw = "\n".join(
-            "".join(v + " " * (20 - display_width(v)) for v in row) for row in records
-        ).encode("gb18030")
+        raw = fixed_width(records, "gb18030")
     path = batch(call, account, raw=raw, **bounds(1, 3))
     detail = call("GET", path)
     assert detail["coverage"] == coverage(1, 3)
@@ -270,18 +274,19 @@ def test_row_checks_options_and_future(case):
         ("20260332,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
         ("20260304,银证转入,7,,,,CNY", "error", "IMPORT_INVALID_DATE"),
         ("20260302,银证转入", "error", "IMPORT_ROW_COLUMN_MISMATCH"),
-        ("20260304,银证转入", "error", "IMPORT_ROW_COLUMN_MISMATCH"),
+        ("20260304,银证转入", "error", "IMPORT_INVALID_DATE"),
     ]
     path = batch(call, account, [DEPOSIT, *(row for row, _, _ in cases)], **bounds(1, 3))
     rows = call("GET", path + "/rows")["items"][1:]
     assert [(r["status"], r["findings"][0]["code"]) for r in rows] == [case[1:] for case in cases]
     errors = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode="valid_rows_only")
-    assert errors["error_rows"] == [5, 6, 7, 9, 10]
-    trades = batch(call, account, kind="trades")
-    assert call("GET", trades)["coverage"] is None
-    for target, parser in [(trades, CASH_CSV), (path, "tdx_trades_v1")]:
+    assert rows[-1]["findings"][0]["params"]["outside_coverage"] is True
+    assert errors["error_rows"] == [5, 6, 7, 9]
+    trade_batch = batch(call, account, kind="trades")
+    assert call("GET", trade_batch)["coverage"] is None
+    for target, parser in [(trade_batch, CASH_CSV), (path, "tdx_trades_v1")]:
         field_error(call("PUT", target + "/options", 400, json={"parser_id": parser}), "parser_id")
-    field_error(call("PUT", trades + "/options", 400, json=bounds(4, 5)), "coverage_from")
+    field_error(call("PUT", trade_batch + "/options", 400, json=bounds(4, 5)), "coverage_from")
     call("PUT", path + "/options", 202, json={"parser_id": CASH_TDX, **bounds(4, 5)})
     assert call("GET", path)["status"] == "failed"
     call("PUT", path + "/options", 202, json={"parser_id": CASH_CSV})
@@ -294,3 +299,111 @@ def test_row_checks_options_and_future(case):
     assert call("GET", missing)["status"] == "failed"
     errors = confirm_error(call, missing, "IMPORT_FILE_ERRORS")
     assert errors["findings"][0]["code"] == "IMPORT_REQUIRED_COLUMN_MISSING"
+
+
+@pytest.mark.parametrize("parser", [CASH_CSV, CASH_TDX])
+def test_short_rows_keep_identifiable_fields(case, parser):
+    call, _, account, conn = case
+    records = [COLUMNS, ["20260302", "银行转证券", "100"], ["20260303", "利息"], ["20260304"]]
+    raw = (
+        "\n".join(",".join(row) for row in records).encode("utf-8-sig")
+        if parser == CASH_CSV
+        else fixed_width(records)
+    )
+    path = batch(call, account, raw=raw, **bounds(2, 3))
+    valid, skipped, outside = call("GET", path + "/rows")["items"]
+    assert valid["status"] == "ok"
+    assert (skipped["status"], skipped["findings"][0]["code"]) == (
+        "skipped",
+        "IMPORT_UNKNOWN_BIZ_TYPE",
+    )
+    assert outside["findings"][0]["params"]["outside_coverage"] is True
+    assert confirm_error(call, path, "IMPORT_ROW_ERRORS")["error_rows"] == [4]
+    assert confirm(call, path, mode="valid_rows_only")["written"]["cash_movements"] == 1
+    assert conn.execute(moves_for(account)).one().amount == 100
+
+
+@pytest.mark.parametrize("line", ["20260302,银行转证券", "20260302", DEPOSIT + ",extra"])
+def test_unwritable_row_blocks_coverage(case, line):
+    call, _, account, conn = case
+    path = batch(call, account, [line], **bounds(2, 2))
+    for mode in ("valid_rows_only", "all"):
+        err = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode=mode)
+        assert err["error_rows"] == [2]
+        assert err["findings"][0]["code"] == "IMPORT_ROW_COLUMN_MISMATCH"
+        assert "outside_coverage" not in err["findings"][0]["params"]
+    assert coverage_intervals(conn, UUID(account)) == []
+
+
+def test_tdx_total_with_mapped_business_blocks_coverage(case):
+    call, _, account, conn = case
+    raw = fixed_width(
+        [["备注", *COLUMNS[:3]], ["合计", "20260302", "银证转入", "bad"], ["合计", "0"]]
+    )
+    path = batch(call, account, raw=raw, **bounds(2, 2))
+    err = confirm_error(call, path, "IMPORT_ROW_ERRORS", mode="valid_rows_only")
+    assert err["error_rows"] == [2]
+    assert err["findings"][0]["code"] == "IMPORT_INVALID_NUMBER"
+    assert call("GET", path)["status"] == "previewed"
+    assert coverage_intervals(conn, UUID(account)) == []
+    assert conn.execute(moves_for(account)).all() == []
+
+
+def test_duplicate_keeps_original_amount_and_time(case):
+    call, _, account, conn = case
+    first = batch(call, account, [DEPOSIT.replace("-13.25", "100")], **bounds(1, 2))
+    confirm(call, first)
+    second = batch(call, account, [DEPOSIT.replace("-13.25,09:31", "120,11:30")], **bounds(2, 3))
+    row = call("GET", second + "/rows")["items"][0]
+    assert (row["status"], row["findings"][0]["code"]) == ("warning", "IMPORT_DUPLICATE_IN_DB")
+    assert confirm(call, second)["written"]["cash_movements"] == 1
+    copies = conn.execute(moves_for(account)).all()
+    assert len(copies) == 2
+    assert len({r.dedup_key for r in copies}) == 1
+    assert {r.amount for r in copies} == {100}
+    assert {r.occurred_at.astimezone(BEIJING).time() for r in copies} == {dt.time(9, 31)}
+    call("POST", first + "/revert")
+    retained = conn.execute(moves_for(account)).one()
+    assert retained.amount == 100
+    assert retained.import_batch_id == UUID(second.rsplit("/", 1)[1])
+    assert coverage_intervals(conn, UUID(account)) == [(day(2), day(3))]
+
+
+def test_trade_confirm_and_revert(case):
+    call, _, account, conn = case
+    header = [col.name for col in PARSERS["tdx_trades_v1"].columns if col.required]
+    raw = fixed_width(
+        [
+            header,
+            ["20260302", "600123", "买入", "100", "10", "1000"],
+            ["20260303", "600123", "转托管转入", "50", "0", "0"],
+        ]
+    )
+    path = batch(call, account, kind="trades", raw=raw)
+    for field in ("acknowledge_coverage", "unexpected"):
+        response = confirm(call, path, 400, **{field: True})
+        field_error(response, field)
+        assert response["error"]["details"]["fields"][0]["issue"] == "unknown field"
+    result = confirm(call, path)["written"]
+    assert (result["trades"], result["events"]) == (1, 1)
+    # 同幂等键已有成功响应时，显式 false 也必须经过字段校验。
+    field_error(confirm(call, path, 400, acknowledge_coverage=False), "acknowledge_coverage")
+    bid = UUID(path.rsplit("/", 1)[1])
+    trade = select(trades.c.voided_at, trades.c.void_reason).filter_by(import_batch_id=bid)
+    event = select(account_events.c.id).filter_by(import_batch_id=bid)
+    position = select(holdings.c.quantity).filter_by(account_id=UUID(account))
+    assert conn.execute(trade).one().voided_at is None
+    assert conn.execute(event).one()
+    assert conn.execute(position).scalar_one() == 150
+    assert call("POST", path + "/revert")["status"] == "reverted"
+    voided = conn.execute(trade).one()
+    assert voided.voided_at is not None
+    assert voided.void_reason == f"batch_reverted:{bid}"
+    assert conn.execute(event).first() is None
+    assert conn.execute(position).first() is None
+
+
+def test_positions_reject_coverage_acknowledgement(case):
+    call, _, account, _ = case
+    path = batch(call, account, kind="positions")
+    field_error(confirm(call, path, 400, acknowledge_coverage=False), "acknowledge_coverage")

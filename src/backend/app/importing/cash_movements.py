@@ -9,10 +9,11 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Row, select
+from sqlalchemy import Connection, Row, delete, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import RowMapping
 
-from app.db.tables.accounts import cash_movements, import_batches
+from app.db.tables.accounts import accounts, cash_movements, import_batches
 from app.importing import preview
 from app.importing.decoding import Decoded
 from app.importing.parsers import CASH_CSV, CASH_TDX, PARSERS
@@ -34,10 +35,19 @@ def _cells(text: str, parser_id: str, starts: list[int]) -> list[str]:
         except csv.Error:
             return []
     tokens = tokenize(text)
-    if starts and len(tokens) < len(starts) and all(t.col in starts for t in tokens):
+    if tokens and starts and len(tokens) < len(starts) and all(t.col in starts for t in tokens):
         values = {t.col: t.text for t in tokens}
-        return [values.get(col, "") for col in starts]
+        return [values.get(col, "") for col in starts if col <= tokens[-1].col]
     return [t.text for t in tokens]
+
+
+def _cash_total_line(text: str) -> bool:
+    tokens = tokenize(text)
+    return (
+        is_total_line(tokens)
+        and tokens[0].text.rstrip(":：") in {"合计", "本页合计", "总合计"}
+        and not any(t.text in BIZ for t in tokens)
+    )
 
 
 def preview_cash(
@@ -79,7 +89,7 @@ def preview_cash(
         if ln.text is None
         or (
             not is_blank_or_separator(ln.text)
-            and (pid == CASH_CSV or not is_total_line(tokenize(ln.text)))
+            and (pid == CASH_CSV or not _cash_total_line(ln.text))
         )
     ]
     if len(body) > ctx.max_rows:
@@ -106,12 +116,17 @@ def preview_cash(
             )
         else:
             cells = _cells(ln.text, pid, starts)
-            values = {known[n].field: v for n, v in zip(names, cells, strict=False) if n in known}
-            day = _normalize(r, values, ctx, start, end, mismatch=len(cells) != len(names))
-            if day is not None:
-                days.append(day)
-            if r.normalized is not None:
-                _dedup(r, r.normalized, ctx, values.get("serial_no"), occurrences, seen)
+            if not cells or len(cells) > len(names):
+                r.findings.append(preview._mk(ctx, "IMPORT_ROW_COLUMN_MISMATCH", row_no=r.row_no))
+            else:
+                values = {
+                    known[n].field: v for n, v in zip(names, cells, strict=False) if n in known
+                }
+                day = _normalize(r, values, ctx, start, end)
+                if day is not None:
+                    days.append(day)
+                if r.normalized is not None:
+                    _dedup(r, r.normalized, ctx, values.get("serial_no"), occurrences, seen)
         if r.status == "ok":
             r.status = preview._row_status(r)
         rows.append(r)
@@ -146,14 +161,11 @@ def _normalize(
     ctx: preview.PreviewContext,
     start: dt.date | None,
     end: dt.date | None,
-    *,
-    mismatch: bool,
 ) -> dt.date | None:
     raw = to_halfwidth(v.get("occurred_on", ""))
     day = preview._parse_date(
         raw[:4] + raw[5:7] + raw[8:] if len(raw) == 10 and raw[4] == raw[7] == "-" else raw
     )
-    outside = day is not None and start is not None and end is not None and not start <= day <= end
     cny = v.get("currency", "CNY") in {"人民币", "CNY"}
     biz = v.get("biz_type_raw", "")
     kind = BIZ.get(biz)
@@ -161,20 +173,19 @@ def _normalize(
     def add(code: str, **params: Any) -> None:  # noqa: ANN401
         r.findings.append(preview._mk(ctx, code, row_no=r.row_no, **params))
 
-    if mismatch:
-        add("IMPORT_ROW_COLUMN_MISMATCH")
-    elif day is None or outside:
+    if day is not None and start is not None and end is not None and not start <= day <= end:
         add(
-            "IMPORT_INVALID_DATE",
-            field="occurred_on",
-            value=day.isoformat() if day else "（已隐藏）",
-            outside_coverage=outside,
+            "IMPORT_INVALID_DATE", field="occurred_on", value=day.isoformat(), outside_coverage=True
         )
+    elif not biz or (kind is not None and "amount" not in v):
+        add("IMPORT_ROW_COLUMN_MISMATCH")
+    elif kind is None:
+        add("IMPORT_UNKNOWN_BIZ_TYPE", biz="未识别")
+    elif day is None:
+        add("IMPORT_INVALID_DATE", field="occurred_on", value="（已隐藏）")
     elif not cny:
         add("IMPORT_UNSUPPORTED_CURRENCY", currency="非人民币")
         r.status = "skipped"
-    elif kind is None:
-        add("IMPORT_UNKNOWN_BIZ_TYPE", biz="未识别")
     else:
         amount = preview._num(v["amount"])
         valid_time, time = preview._parse_time(v.get("occurred_time", ""))
@@ -245,20 +256,47 @@ def _dedup(
     r.findings.append(finding)
 
 
-def write_cash(conn: Connection, batch: Row[Any], r: preview.RowResult) -> int:
-    n = r.normalized or {}
-    stmt = insert(cash_movements).values(
-        account_id=batch.account_id,
-        import_batch_id=batch.id,
-        dedup_key=r.dedup_key,
-        kind=n["kind"],
-        amount=Decimal(n["amount"]),
-        occurred_at=_occurred_at(n),
-    )
-    stmt = stmt.on_conflict_do_nothing(
+def write_cash(conn: Connection, batch: Row[Any], rows: list[preview.RowResult]) -> int:
+    if not rows:
+        return 0
+    # 同账户的确认串行；预览后才提交的同键流水也能读到原值。
+    conn.execute(select(accounts.c.id).where(accounts.c.id == batch.account_id).with_for_update())
+    c = cash_movements.c
+    originals: dict[str | None, RowMapping] = {}
+    for row in conn.execute(
+        select(c.dedup_key, c.kind, c.amount, c.occurred_at)
+        .join(import_batches, import_batches.c.id == c.import_batch_id)
+        .where(c.account_id == batch.account_id, c.dedup_key.in_([r.dedup_key for r in rows]))
+        .order_by(import_batches.c.created_at, import_batches.c.id)
+    ).mappings():
+        originals.setdefault(row["dedup_key"], row)
+    values = []
+    for r in rows:
+        n = r.normalized or {}
+        original = originals.get(r.dedup_key)
+        values.append(
+            {
+                "account_id": batch.account_id,
+                "import_batch_id": batch.id,
+                "dedup_key": r.dedup_key,
+                "kind": original["kind"] if original is not None else n["kind"],
+                "amount": original["amount"] if original is not None else Decimal(n["amount"]),
+                "occurred_at": original["occurred_at"] if original is not None else _occurred_at(n),
+            }
+        )
+    stmt = insert(cash_movements).on_conflict_do_nothing(
         index_elements=["account_id", "import_batch_id", "dedup_key"]
     )
-    return int(conn.scalar(stmt.returning(cash_movements.c.id)) is not None)
+    return len(conn.execute(stmt.returning(c.id), values).all())
+
+
+def revert_cash(conn: Connection, batch: Row[Any], now: dt.datetime) -> None:
+    conn.execute(delete(cash_movements).where(cash_movements.c.import_batch_id == batch.id))
+    conn.execute(
+        update(import_batches)
+        .where(import_batches.c.id == batch.id)
+        .values(status="reverted", reverted_at=now)
+    )
 
 
 def coverage_intervals(conn: Connection, account_id: UUID) -> list[tuple[dt.date, dt.date]]:

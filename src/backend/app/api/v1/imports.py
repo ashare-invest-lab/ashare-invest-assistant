@@ -798,24 +798,22 @@ def confirm_import(
     rds: RedisDep,
     idempotency_key: idempotency.KeyHeader = None,
 ) -> object:
+    if "acknowledge_coverage" in body.model_fields_set:
+        with engine.connect() as conn:
+            if _owned_batch(conn, auth, batch_id).kind != "cash_movements":
+                raise _field_error("acknowledge_coverage", "unknown field")
     _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
 
     def _do() -> tuple[int, Any]:
         with engine.begin() as conn:
             b = _owned_batch(conn, auth, batch_id, lock=True)
-            if (
-                b.kind == "cash_movements"
-                and b.coverage_source == "inferred"
-                and not body.acknowledge_coverage
-            ):
-                pipeline.check_confirmable(b)
-                raise _field_error("acknowledge_coverage", "required")
             out = pipeline.confirm(
                 conn,
                 settings,
                 b,
                 mode=body.mode,
                 acknowledge_warnings=body.acknowledge_warnings,
+                acknowledge_coverage=body.acknowledge_coverage,
             )
             _audit(
                 conn,

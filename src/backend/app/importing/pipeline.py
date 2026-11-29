@@ -58,7 +58,7 @@ from app.domain import portfolio as pf
 from app.domain.trades import batch_revert_void_reason
 from app.importing import findings as fnd
 from app.importing import storage
-from app.importing.cash_movements import write_cash
+from app.importing.cash_movements import revert_cash, write_cash
 from app.importing.masking import holder_hmac
 from app.importing.preview import (
     Preview,
@@ -238,22 +238,14 @@ def live_snapshots(account_id: uuid.UUID) -> Select[Any]:
     )
 
 
-def load_context(
-    conn: Connection,
-    settings: Settings,
-    batch: Row[Any],
-    *,
-    sha256: str | None,
-    resolutions: dict[str, dict[str, Any]],
-) -> PreviewContext:
-    account_id = batch.account_id
+def _duplicate_file(conn: Connection, batch: Row[Any], sha256: str | None) -> dict[str, Any] | None:
     dup: dict[str, Any] | None = None
     if sha256 is not None:
         hit = conn.execute(
             select(import_batches.c.id, import_batches.c.created_at)
             .join(import_files, import_files.c.batch_id == import_batches.c.id)
             .where(
-                import_batches.c.account_id == account_id,
+                import_batches.c.account_id == batch.account_id,
                 import_batches.c.id != batch.id,
                 import_batches.c.status.in_(LIVE_BATCH_STATES),
                 import_files.c.sha256 == sha256,
@@ -267,23 +259,47 @@ def load_context(
                 "batch_id": str(hit.id),
                 "imported_at": hit.created_at.astimezone(BEIJING).isoformat(timespec="seconds"),
             }
-    ctx = PreviewContext(
-        account_id=str(account_id),
-        today=dt.datetime.now(BEIJING).date(),
-        uploaded_at=batch.created_at,
-        holder_hmac=lambda code: holder_hmac(settings, code),
-        duplicate_file=dup,
-        resolutions=resolutions,
-        max_rows=settings.business.imports.max_rows_per_file,
-    )
-    cash = batch.kind == "cash_movements"
-    cols = cash_movements.c if cash else trades.c
-    live = cols.account_id == account_id if cash else _live_trades(account_id)
-    keys = select(cols.dedup_key, cols.import_batch_id).where(live, cols.dedup_key.is_not(None))
-    ctx.existing_keys = {k: None if b is None else str(b) for k, b in conn.execute(keys)}
-    if cash:
-        return ctx
-    ctx.trading_days, ctx.calendar_range = _calendar(conn)
+    return dup
+
+
+def load_context(
+    conn: Connection,
+    settings: Settings,
+    batch: Row[Any],
+    *,
+    sha256: str | None,
+    resolutions: dict[str, dict[str, Any]],
+) -> PreviewContext:
+    account_id = batch.account_id
+    if batch.kind == "cash_movements":
+        return PreviewContext(
+            account_id=str(account_id),
+            today=dt.datetime.now(BEIJING).date(),
+            uploaded_at=batch.created_at,
+            holder_hmac=lambda code: holder_hmac(settings, code),
+            existing_keys={
+                k: str(b) if b is not None else None
+                for k, b in conn.execute(
+                    select(cash_movements.c.dedup_key, cash_movements.c.import_batch_id).where(
+                        cash_movements.c.account_id == account_id,
+                        cash_movements.c.dedup_key.is_not(None),
+                    )
+                )
+            },
+            duplicate_file=_duplicate_file(conn, batch, sha256),
+            resolutions=resolutions,
+            max_rows=settings.business.imports.max_rows_per_file,
+        )
+    days, rng = _calendar(conn)
+    existing: dict[str, str | None] = {
+        k: (None if b is None else str(b))
+        for k, b in conn.execute(
+            select(trades.c.dedup_key, trades.c.import_batch_id).where(
+                _live_trades(account_id), trades.c.dedup_key.is_not(None)
+            )
+        ).all()
+    }
+    manual: dict[str, str] = {}
     for t in conn.execute(
         select(
             trades.c.id,
@@ -297,21 +313,36 @@ def load_context(
         fp = weak_fingerprint(
             str(account_id), t.trade_date, bare_code(t.security_code), t.side, t.quantity, t.price
         )
-        ctx.manual_fingerprints.setdefault(fp, str(t.id))
-    ctx.ledger = [
+        manual.setdefault(fp, str(t.id))
+    ledger = [
         (e.day, "" if e.time == "~" else e.time, bare_code(e.code), e.qty)
         for e in ledger_entries(conn, account_id)
         if e.qty != 0
     ]
-    ctx.existing_snapshot_dates = {
+    dup = _duplicate_file(conn, batch, sha256)
+    snap_days = {
         _bj_day(s.as_of)
         for s in conn.execute(live_snapshots(account_id)).all()
         if s.as_of is not None
     }
-    ctx.securities = load_securities(conn)
-    ctx.market_rules = settings.business.market_rules
-    ctx.registered_holders = _registered_holders(conn, account_id)
-    return ctx
+    return PreviewContext(
+        account_id=str(account_id),
+        today=dt.datetime.now(BEIJING).date(),
+        uploaded_at=batch.created_at,
+        holder_hmac=lambda code: holder_hmac(settings, code),
+        securities=load_securities(conn),
+        trading_days=days,
+        calendar_range=rng,
+        market_rules=settings.business.market_rules,
+        existing_keys=existing,
+        manual_fingerprints=manual,
+        ledger=ledger,
+        registered_holders=_registered_holders(conn, account_id),
+        duplicate_file=dup,
+        existing_snapshot_dates=snap_days,
+        resolutions=resolutions,
+        max_rows=settings.business.imports.max_rows_per_file,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +611,16 @@ def _choice(findings: list[dict[str, Any]], code: str) -> str | None:
     return None
 
 
-def check_confirmable(batch: Row[Any]) -> None:
+def confirm(
+    conn: Connection,
+    settings: Settings,
+    batch: Row[Any],
+    *,
+    mode: str,
+    acknowledge_warnings: bool,
+    acknowledge_coverage: bool = False,
+) -> dict[str, Any]:
+    """在调用方事务内提交批次；``batch`` 须已 ``FOR UPDATE`` 锁定。"""
     if batch.status == "failed":
         raise AppError(
             ErrorCode.IMPORT_FILE_ERRORS,
@@ -592,20 +632,12 @@ def check_confirmable(batch: Row[Any]) -> None:
     blocking = [f for f in file_findings if fnd.is_error(f) and not f.get("resolution")]
     if blocking:
         raise AppError(ErrorCode.IMPORT_FILE_ERRORS, details={"findings": blocking})
-
-
-def confirm(
-    conn: Connection,
-    settings: Settings,
-    batch: Row[Any],
-    *,
-    mode: str,
-    acknowledge_warnings: bool,
-) -> dict[str, Any]:
-    """在调用方事务内提交批次；``batch`` 须已 ``FOR UPDATE`` 锁定。"""
-    check_confirmable(batch)
-    file_findings = list(batch.file_findings or [])
     cash = batch.kind == "cash_movements"
+    if cash and batch.coverage_source == "inferred" and not acknowledge_coverage:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            details={"fields": [{"field": "acknowledge_coverage", "issue": "required"}]},
+        )
     declared_cash = cash and batch.coverage_source == "declared"
     rows = [
         (r.id, row_result(r))
@@ -615,23 +647,27 @@ def confirm(
             .order_by(import_rows.c.row_no)
         )
     ]
-    errors = [rr for _, rr in rows if rr.has_error]
-    if mode != "all":
+    if cash:
         errors = [
             rr
-            for rr in errors
-            if cash
-            and any(
-                f["params"].get("outside_coverage") is not True
+            for _, rr in rows
+            if any(
+                fnd.is_error(f)
+                and (mode == "all" or f["params"].get("outside_coverage") is not True)
                 for f in rr.findings
-                if fnd.is_error(f)
             )
         ]
-    if errors:
-        details: dict[str, Any] = {"error_rows": [rr.row_no for rr in errors[:500]]}
-        if cash:
-            details["findings"] = [f for rr in errors[:500] for f in rr.findings]
-        raise AppError(ErrorCode.IMPORT_ROW_ERRORS, details=details)
+        if errors:
+            raise AppError(
+                ErrorCode.IMPORT_ROW_ERRORS,
+                details={
+                    "error_rows": [rr.row_no for rr in errors[:500]],
+                    "findings": [f for rr in errors[:500] for f in rr.findings],
+                },
+            )
+    error_rows = [rr.row_no for _, rr in rows if rr.has_error]
+    if mode == "all" and error_rows:
+        raise AppError(ErrorCode.IMPORT_ROW_ERRORS, details={"error_rows": error_rows[:500]})
     selected = [(rid, rr) for rid, rr in rows if written_by_default(rr)]
     # 需要确认的提示：文件级 + 将写入行上的 warning；已逐条处理（resolve）的不再计
     pending = [f for f in file_findings if f["severity"] == "warning" and not f.get("resolution")]
@@ -659,7 +695,7 @@ def confirm(
             elif rr.kind == "event":
                 written["events"] += _commit_event(conn, batch, rid, rr)
     elif cash:
-        written["cash_movements"] = sum(write_cash(conn, batch, rr) for _, rr in selected)
+        written["cash_movements"] = write_cash(conn, batch, [rr for _, rr in selected])
         if not written["cash_movements"] and not declared_cash:
             raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
     else:
@@ -991,25 +1027,23 @@ def revert(conn: Connection, batch: Row[Any]) -> None:
     if batch.status != "committed":
         raise AppError(ErrorCode.INVALID_STATE_TRANSITION)
     now = dt.datetime.now(dt.UTC)
-    cash = batch.kind == "cash_movements"
-    if cash:
-        conn.execute(delete(cash_movements).where(cash_movements.c.import_batch_id == batch.id))
-    else:
-        conn.execute(
-            update(trades)
-            .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))
-            .values(voided_at=now, void_reason=batch_revert_void_reason(batch.id))
-        )
-        conn.execute(
-            update(import_rows)
-            .where(import_rows.c.batch_id == batch.id)
-            .values(committed_event_id=None)
-        )
-        conn.execute(delete(account_events).where(account_events.c.import_batch_id == batch.id))
+    if batch.kind == "cash_movements":
+        revert_cash(conn, batch, now)
+        return
+    conn.execute(
+        update(trades)
+        .where(trades.c.import_batch_id == batch.id, trades.c.voided_at.is_(None))
+        .values(voided_at=now, void_reason=batch_revert_void_reason(batch.id))
+    )
+    conn.execute(
+        update(import_rows)
+        .where(import_rows.c.batch_id == batch.id)
+        .values(committed_event_id=None)
+    )
+    conn.execute(delete(account_events).where(account_events.c.import_batch_id == batch.id))
     conn.execute(
         update(import_batches)
         .where(import_batches.c.id == batch.id)
         .values(status="reverted", reverted_at=now)
     )
-    if not cash:
-        rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
+    rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
