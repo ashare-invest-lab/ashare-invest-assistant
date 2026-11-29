@@ -304,7 +304,7 @@ A0 假提供者验证算法，A1b 必须另测真实适配器读取隔离合成�
 未解决的数据/验证条件：真实定稿声明映射、历史首次可见证据、PN-03 真因子与日历覆盖、#205 合入、A188 暂缓的 Q01–Q06/Q08–Q10 真实口径；均未验证，不阻止协议和缺口路径离线实现，也不得以合成 PASS 宣称已解除。
 本次仅文档验收：文件范围、行数、六项裁定/测试名/引用结构及本地迁移图；未运行上述业务测试、接口、数据库或迁移，不宣称生产接线完成。
 
-## 6. 正式重跑前置条件（G-DOC-1129b）
+## 6. 正式重跑前置条件（G-DOC-1129b / G-DOC-1129d）
 
 §2 六项裁定属 A0/A1，§7 六项待裁口径属 S-01。编排者所称 `cd9ef34e` 是 #507（S-01 影子口径稿）头，本文件在 main 的最近提交为 `835ed5ad`（T-A202）且无冻结标记，本节不据该稿头改 `docs/strategies/`。
 
@@ -314,7 +314,9 @@ A0 假提供者验证算法，A1b 必须另测真实适配器读取隔离合成�
 - **P2 payload**。`factors` 与 `snapshot_sha256` 按 §3.4 的 G-DOC-1129b 补充行存入 payload。既有 `transform_version`、`algo_audit`、`coverage_start`、`coverage_end`、`trade_dates`、`issues`、`integrity_audit` 均必填，任一必需键缺失即拒绝登记。
 - **P3 时点**。登记行 `available_at`、`computed_at` 必填非空；沿 §3.1，`available_at=max(必要依赖可见时刻, computed_at)`。任一必要依赖可见时刻未知则整体未知，拒绝登记为可用。不得由 `ex_date` 或 `fetched_at` 推导可见时刻；晚到修订以 `supersedes_id` 关联并追加新版本，旧版本不改。
 - **P4 读取**。`read_adjustment_factors` 沿 §4 只从 `app.horizon_input_versions` 取数，返回的 `factors` 各带 `date,value,available_at,version_id`，同一返回包使用同一 `snapshot_sha256`。只取 `date≤T` 且 `available_at≤as_of` 的合格版本，同时遵守 §2 A1-3 的事件可见与生效条件及 §4 的本人／证书范围。无合格版本返回空 `factors` 与 `adjust_factor_missing:<date>` 缺口；缺因子不补 1，不用旧观测掩盖未知事件。外呼次数为零。
-- **P5 重跑闸门**。正式重跑开始前逐证券核对窗口首日之前（含首日）已有合格 `adjust_factor` 版本，`coverage_start≤窗口首日`、`coverage_end≥T`，`issues` 无阻断项，窗口内因子均解析到同一 `snapshot_sha256`。任一条件不满足，该证券受影响的价格与价位均为 null，保留缺口且本次运行不得标作「正式」。不得以默认 1 或未登记的临时因子继续；闸门拒绝沿用 `adjust_factor_missing:<date>` 与既有缺口表达，不新增错误码。
+- **P5 重跑闸门**。废止「版本 `available_at` 的北京日期必须 ≤ 窗口首日」这一正式资格条件。回补或正式重跑可使用窗口首日后登记的 `adjust_factor` 版本，须在本轮启动时可引用（`available_at≤运行启动时刻`）。正式运行须冻结启动时刻与所用版本 ID，在运行记录标注「事后重算」，记录实际 `computed_at`、`available_at`、依赖与 `snapshot_sha256`。本条不新增表或列，不强制新增键。无出处或本条新定的命名与字段须标「未验证」，包括运行记录或 payload 的新增键名。
+  - 逐证券核对 `coverage_start≤窗口首日`、`coverage_end≥T`、`issues` 无阻断项。以冻结版本复用 P4 读取及 `prepare` 路径，窗口内每个实际交易日和锚 T 均须可解析，因子均须解析到同一 `snapshot_sha256`。锚日或窗内交易日四价缺证时不得放行。受影响的价格与价位为 null，沿用 `adjust_factor_missing:<date>` 与既有缺口，运行不得标作「正式」。不得补 1 或使用未登记的临时因子，不新增错误码。
+  - 沿 §3.3，禁止生成早于实际持久化的 `available_at` 或 `first_seen_at`，不得事后倒填。payload 中的事件与参考价须按各历史求值截止做 PIT，均须可见且已生效。凡主张「当时可得」的信号或成交，所用派生版本自身亦须满足 `available_at≤该决策截止`。晚产版本仅可用于标明时点的事后重算，不得充当历史决策当时可见的证据。
 
 **受影响入口与逐入口验收（L-042/043）**
 
@@ -322,12 +324,14 @@ A0 假提供者验证算法，A1b 必须另测真实适配器读取隔离合成�
 
 逐入口覆盖合法基线及以下变体：缺少 `snapshot_sha256` 或格式并非 64 位小写 hex，`value` 为 0、负数或非十进制字符串，`available_at` 为 null 或晚于 `as_of`，依赖可见时刻未知，`source` 并非 `derived` 或 kind 不匹配，空 `factors`，混用两个快照，跨 user/licence。消费链须拒绝无效或越权输入，空序列不得当作 1。另以 `coverage_end<T` 验证闸门输出，以迁移图断言本节无新增表或列。
 
+P5 正例沿用同一夹具的因子值与快照哈希，补齐窗内实际交易日及 T 的可解析观测（T 沿用 `0.9500`），模拟具备正式资格的来源。保留仅有上述两条因子且读 T 得 null 的变体。正例只断言闸门的正式资格，夹具运行结果不得标作「正式」。
+
 | 入口 | 验收（后端待实现、未验证，虚构夹具） |
 | --- | --- |
-| `register_version`（A1b-1，`kind=adjust_factor`） | 合法版本通过；逐个删除必填键均拒绝；拒绝哈希缺失、格式错误或与 ex_rights 不符、非法值或日期顺序、时间缺失或依赖未知、kind/source 不匹配、混快照及越权依赖；空数组可登记为无因子；合法晚到版本按 P3 追加，在早于其 `available_at` 的 `as_of` 不可引用。 |
-| `read_adjustment_factors`（A1b-3） | 合法版本返回 P4 四项，`available_at=as_of` 可见；失配、不可见、未知、越权、混快照与空序列均无可用因子并保留缺口；晚到修订不改变原截止读取，外呼零次。 |
-| `features.pipeline.prepare` 消费 | 合法同快照序列按 §2 A1-3 消费；上游拒绝变体或返回空序列时受影响值为 null 并保留缺口；不补 1，不回退至掩盖未知事件的旧观测。 |
-| 正式重跑闸门（P5） | 合法且覆盖完整通过；逐一破坏 P5 条件或供给上述无效输入均拒绝正式标记；`coverage_end<T` 时受影响价格与价位为 null，保留缺口，标记非正式；迁移图断言无新增表或列。 |
+| `register_version`（A1b-1，`kind=adjust_factor`） | 合法版本通过；逐个删除必填键均拒绝；拒绝哈希缺失、格式错误或与 ex_rights 不符、非法值或日期顺序、时间缺失或依赖未知、kind/source 不匹配、混快照及越权依赖；空数组可登记为无因子；合法晚到版本按 P3 追加，在早于其 `available_at` 的 `as_of` 不可引用。登记不得倒填 `available_at` 或 `first_seen_at`。 |
+| `read_adjustment_factors`（A1b-3） | 合法版本返回 P4 四项，`available_at=as_of` 可见；失配、不可见、未知、越权、混快照与空序列均无可用因子并保留缺口；晚到修订不改变原截止读取，外呼零次。窗内实际交易日和锚 T 的因子解析结论须与闸门一致。 |
+| `features.pipeline.prepare` 消费 | 合法同快照序列按 §2 A1-3 消费；上游拒绝变体或返回空序列时受影响值为 null 并保留缺口；不补 1，不回退至掩盖未知事件的旧观测。窗内实际交易日和锚 T 的四价缺证须使闸门拒绝正式。 |
+| 正式重跑闸门（P5） | 窗口首日后、启动前登记，冻结启动时刻与版本 ID，留存 P5 运行记录并标注「事后重算」，覆盖完整且经同一读取及 `prepare` 路径可解析窗内实际交易日与 T，允许正式资格。倒填 `available_at` 或 `first_seen_at`、`available_at` 晚于启动、混快照、阻断 `issues`、合成演练、事件或参考价在历史求值截止不可见或未生效，以及其他无效输入均拒绝正式。覆盖不足或任一实际交易日／锚 T 不可解析（含仅 `coverage_end≥T` 但因子未覆盖、读 T 得 null），拒绝正式，受影响价格与价位为 null，保留 `adjust_factor_missing:<date>` 缺口。版本 `available_at` 晚于决策截止时仅可作标明时点的事后重算，不得作「当时可得」证据。迁移图断言无新增表或列。 |
 | 对外 HTTP（无变化） | `/today`、`/terminal`、`/portfolio` 与 horizon 相关 API 的合法请求沿用既有响应契约，适用的上游拒绝变体沿用既有缺口表达；断言端点、字段、错误码、枚举均无新增。 |
 
 ## 7. 待裁口径与正式裁定（G-DOC-1129b / G-DOC-1129c）
