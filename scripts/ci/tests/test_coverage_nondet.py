@@ -48,7 +48,10 @@ def coverage(session, *, lost_line=False, name=CALENDAR):
 def case(tmp_path):
     policy = json.loads(ratchet.NONDET_PATH.read_text(encoding="utf-8"))
     # Tests retain a fixed validity window independent of when this suite is run.
-    policy["files"][0]["review_by"] = "2099-12-15"
+    policy["files"] = [
+        {**entry, "review_by": "2099-12-15"}
+        for entry in policy["files"] if entry["path"] == CALENDAR
+    ]
     whitelist = write_json(tmp_path / "nondet.json", policy)
     before = write_json(tmp_path / "before.json", coverage([79, 80, 85]))
     current = write_json(tmp_path / "current.json", coverage([78]))
@@ -65,12 +68,20 @@ def case(tmp_path):
 
 def test_reviewed_repository_whitelist_has_exact_anchors_and_deadline():
     entries = ratchet.load_nondet_lines(ratchet.NONDET_PATH, today=date(2026, 11, 15))
-    assert len(entries) == 1
+    assert len(entries) == 2
     entry = entries[0]
     assert entry["path"] == CALENDAR and entry["lines"] == LINES
     assert entry["review_by"] == "2026-12-15" and entry["reason"]
     source = (REPO / CALENDAR).read_text(encoding="utf-8").splitlines()
     assert entry["anchors"] == {str(line): source[line - 1].strip() for line in LINES}
+
+    candidates = "src/backend/app/api/v1/candidates.py"
+    candidate_lines = [512, 514, 515, 524, 525]
+    entry = entries[1]
+    assert entry["path"] == candidates and entry["lines"] == candidate_lines
+    assert entry["review_by"] == "2026-12-15" and entry["reason"]
+    source = (REPO / candidates).read_text(encoding="utf-8").splitlines()
+    assert entry["anchors"] == {str(line): source[line - 1].strip() for line in candidate_lines}
 
 
 def test_preopen_vs_open_fails_raw_but_passes_with_exact_exclusions(case):
