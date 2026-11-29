@@ -37,13 +37,15 @@ vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div
 
 beforeEach(() => mockLoginAs('demo_user'));
 
-function renderWatch(rows: TerminalRow[]) {
-  render(<WatchTable rows={rows} loading={false} scope="all" onScope={() => undefined} selected={null} onSelect={() => undefined} onOpen={() => undefined} />);
+type QuoteClockProps = { serverTime?: string; session?: string; tradeDate?: string };
+
+function renderWatch(rows: TerminalRow[], clock?: QuoteClockProps) {
+  render(<WatchTable rows={rows} loading={false} scope="all" onScope={() => undefined} selected={null} onSelect={() => undefined} onOpen={() => undefined} {...clock} />);
   return screen.getByTestId('watch-table');
 }
 
-function renderChart(row: TerminalRow) {
-  render(<AppProviders client={makeQueryClient(true)}><ChartPanel row={row} suggestion={undefined} tradeDate="2026-11-02" /></AppProviders>);
+function renderChart(row: TerminalRow, clock?: QuoteClockProps) {
+  render(<AppProviders client={makeQueryClient(true)}><ChartPanel row={row} suggestion={undefined} tradeDate="2026-11-02" {...clock} /></AppProviders>);
   return screen.getByTestId('quote-head');
 }
 
@@ -68,6 +70,26 @@ describe('T-F80 终端行情显示', () => {
     expect(quoteCloseTagText('stale', '2026-10-30T15:00:00+08:00')).toBe('收盘价·10-30');
     for (const t of ['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00']) {
       expect(quoteCloseTagText('stale', t)).toBe('收盘价·10-30');
+    }
+  });
+
+  it('只有精确的 15:00 且在观察时点已可见才显示收盘标签', () => {
+    for (const t of ['2026-11-02T14:59:59+08:00', '2026-11-02T15:00:00.001+08:00', '2026-11-02T07:00:01Z']) {
+      expect(quoteCloseTagText('stale', t)).toBeNull();
+    }
+    const close = '2026-11-02T15:00:00+08:00';
+    expect(quoteCloseTagText('stale', close, { now: '2026-11-02T14:59:59+08:00' })).toBeNull();
+    expect(quoteCloseTagText('stale', close, { now: close })).toBe('收盘价·11-02');
+  });
+
+  it.each(['fresh', 'stale'] as const)('盘中旧价（行状态 %s）在自选表和图表保留过期标记及行情时点', (data_status) => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row = { ...fixture, data_status, quote: { ...fixture.quote!, t: '2026-11-02T10:00:00+08:00' } };
+    const clock = { serverTime: '2026-11-02T10:31:00+08:00', tradeDate: '2026-11-02', session: 'morning' };
+    for (const component of [renderWatch([row], clock), renderChart(row, clock)]) {
+      expect(within(component).getByText('已过期')).toBeInTheDocument();
+      expect(within(component).getByText('10:00')).toHaveAttribute('title', '2026-11-02 10:00');
+      expect(component).not.toHaveTextContent('收盘价');
     }
   });
 
