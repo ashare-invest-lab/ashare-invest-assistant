@@ -343,6 +343,11 @@
       "scope_role": "teaching_example_not_formal_card"
     },
     {
+      "path": "docs/strategies/backtest_gate.md",
+      "scope_role": "feature_calendar_compliance_rule_reference_or_tool_not_strategy_identity",
+      "note": "T-A213 回测门槛方案稿，启用仍待用户拍板，不是策略身份"
+    },
+    {
       "path": "docs/strategies/calendar/build_trading_calendar_2026.py",
       "scope_role": "feature_calendar_compliance_rule_reference_or_tool_not_strategy_identity"
     },
@@ -1133,6 +1138,11 @@
       "path": "docs/strategies/cards/history/st_pullback_ma.v3.md",
       "scope_role": "enumerated_identity_source",
       "note": "T-R108：st_pullback_ma v3 升版前原文冻结；历史身份，不晋级"
+    },
+    {
+      "path": "docs/strategies/T-R105/param_sources.md",
+      "scope_role": "research_support_not_strategy",
+      "note": "T-R105：S-01/H-01 参数出处汇总；非策略身份"
     }
   ],
   "records": [
@@ -3180,5 +3190,16 @@
     "basis": "T-R108：按 PR #335 G6 上市年龄资格读取要求补卡面字段",
     "change": "H-01 v4、W-01 v3、S-01 v3 原文分别冻结为 history v4/v3/v3；当前卡升版为 H-01 v5、W-01 v4、S-01 v4；新增 min_list_days 交易日字段与公开出处登记，lifecycle 仍为 draft，G7 保持 ☐",
     "source_boundary": "出处仅证明交易所或指数机构采用过相应上市年龄筛选；A股策略有效性未验证（待复测）"
+  },
+  "t_r105_refresh": {
+    "basis": "T-R105 用户任务：登记 S-01/H-01 九条参数出处汇总；不新增策略身份、不改运行态",
+    "previous_scope_files": 243,
+    "scope_files": 244,
+    "added_paths": [
+      "docs/strategies/T-R105/param_sources.md"
+    ],
+    "identity_records_unchanged": true,
+    "runtime_changed": false,
+    "change": "scope 243→244；登记 1 个研究支持文档，身份记录51、来源身份文件29、records/stats不变"
   }
 }
