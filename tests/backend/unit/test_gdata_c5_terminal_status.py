@@ -21,14 +21,19 @@ from app.aggregates import models as m
 from app.aggregates import pnl_day, products, service, t_view
 from app.api.v1.portfolio import _Acc, _Pos
 from app.marketdata import daily_snapshot, quotes_read
+from app.marketdata.quotes_read import QuoteItem, QuotesResponse
 from app.schemas.enums import DataStatus, GapReason, MarketSession
 
+type MissingSchema = type[UndefinedColumn | UndefinedTable]
+type Coverage = list[tuple[dt.date | None, dt.date | None]]
+
+MISSING_INPUT, NO_SOURCE = GapReason.USER_INPUT_MISSING, GapReason.NO_SOURCE
 USER, ACCOUNT, LICENCE, SNAPSHOT = (uuid.UUID(int=n) for n in range(1, 5))
 HELD, WATCHED, BOND, UNKNOWN = "990001.SH", "990002.SH", "113999.SH", "990003.SH"
-TRADE_DAY = dt.date(2026, 11, 27)
-BASE_DAY = TRADE_DAY - dt.timedelta(days=1)
-FRIDAY, SATURDAY, SUNDAY, MONDAY = (TRADE_DAY - dt.timedelta(days=n) for n in (7, 6, 5, 4))
-PRICE_AT = dt.datetime(2026, 11, 26, 17, tzinfo=dt.UTC)  # 北京周五凌晨
+TRADE_DAY = dt.date(2026, 11, 23)
+BASE_DAY, SATURDAY, SUNDAY = (TRADE_DAY - dt.timedelta(days=n) for n in (3, 2, 1))
+AFTER_DAY = TRADE_DAY + dt.timedelta(days=1)
+PRICE_AT = dt.datetime(2026, 11, 22, 17, tzinfo=dt.UTC)  # 北京周一凌晨
 NOW = dt.datetime(2026, 11, 28, 8, tzinfo=dt.UTC)
 CLOCK = m.MarketClock(trade_date=TRADE_DAY, session=MarketSession.NON_TRADING_DAY)
 
@@ -47,6 +52,7 @@ class Event(NamedTuple):
     security_code: str | None = None
     quantity: Decimal | None = None
     amount: Decimal | None = None
+    occurred_on: dt.date = TRADE_DAY
 
 
 class World:
@@ -56,35 +62,28 @@ class World:
         qty, cash = Decimal(100), Decimal(1000)
         holding = _Pos(qty=qty, cost_total=cash, sellable=qty, price_at=PRICE_AT, price=Decimal(8))
         self.acc = _Acc(cash=cash, positions={HELD: holding})
-        self.master = {HELD, WATCHED}
         self.watched = [WATCHED]
         self.quotes = {
-            code: quotes_read.QuoteItem(
-                security_code=code,
-                name="虚构证券",
-                price="11",
-                t=PRICE_AT.isoformat(),
-                data_status=DataStatus.FRESH,
-                gaps=[],
+            code: QuoteItem(
+                security_code=code, name="虚构证券", data_status=DataStatus.FRESH, gaps=[]
             )
-            for code in self.master
+            for code in (HELD, WATCHED)
         }
+        for quote in self.quotes.values():
+            quote.price, quote.t = "11", PRICE_AT.isoformat()
         self.snapshot = SimpleNamespace(id=SNAPSHOT, cash_balance=cash, cash_available=None)
         self.quantities: list[tuple[str, Decimal | None]] = [(HELD, qty)]
-        self.closes = [(HELD, Decimal(10))]
+        self.closes = {BASE_DAY: [(HELD, Decimal(10))], TRADE_DAY: [(HELD, Decimal(11))]}
         self.events: list[Event] = []
-        self.cash_rows: list[tuple[dt.date, str, Decimal]] | None = []
-        self.coverage: list[tuple[dt.date, dt.date]] = [(FRIDAY, TRADE_DAY)]
-        self.coverage_table_missing: type[UndefinedColumn | UndefinedTable] | None = None
+        self.cash_rows: list[tuple[dt.date, str, Decimal, str | None]] | MissingSchema = []
+        self.coverage: Coverage | MissingSchema = [(BASE_DAY, TRADE_DAY)]
         self.selects: dict[str, list[Select[tuple[object, ...]]]] = {}
         self.previous = Mock(return_value=BASE_DAY)
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
-        self.quotes_read = Mock(
-            side_effect=lambda conn, user, codes: quotes_read.QuotesResponse(
-                items=[self.quotes[code] for code in codes if code in self.quotes]
-            )
-        )
+
+    def read_quotes(self, _conn: Connection, _user: uuid.UUID, codes: list[str]) -> QuotesResponse:
+        return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
         source = statement.get_final_froms()[0]
@@ -99,32 +98,38 @@ class World:
         elif table == "app.user_realtime_prefs":
             result.scalar_one_or_none.return_value = self.watched[:1]
         elif table == "market.securities":
-            codes = (code for code in params.get("code_1", self.master) if code in self.master)
+            codes = params.get("code_1", (HELD, WATCHED))
             result.__iter__.return_value = [
-                SimpleNamespace(code=c, type="stock", name="虚构证券") for c in codes
+                SimpleNamespace(code=c, type="stock", name="虚构证券")
+                for c in codes
+                if c in (HELD, WATCHED)
             ]
         elif table == "app.broker_position_snapshots":
             result.first.return_value = self.snapshot
         elif table == "app.broker_position_snapshot_items":
             result.__iter__.return_value = self.quantities
         elif table == "market.daily_bars":
-            result.all.return_value = [row for row in self.closes if row[0] in params["code_1"]]
+            closes = self.closes.get(params["trade_date_1"], [])
+            result.all.return_value = [row for row in closes if row[0] in params["code_1"]]
         elif table == "app.account_events":
-            columns = statement.selected_columns.keys()
+            first, last = params["occurred_on_1"], params.get("occurred_on_2")
             result.all.return_value = [
-                tuple(getattr(event, key) for key in columns) for event in self.events
+                event[:3]
+                for event in self.events
+                if (first < event.occurred_on <= last if last else event.occurred_on == first)
             ]
         elif table == "app.cash_movements":
-            if self.cash_rows is None:
-                raise ProgrammingError(str(statement), params, UndefinedTable())
+            if isinstance(self.cash_rows, type):
+                raise ProgrammingError(str(statement), params, self.cash_rows())
+            allowed = params.get("kind_2", params["kind_1"])
             result.all.return_value = [
-                (kind, amount)
-                for day, kind, amount in self.cash_rows
-                if params["param_1"] < day <= params["param_2"] and kind in params["kind_1"]
+                (kind, amount, key)
+                for day, kind, amount, key in self.cash_rows
+                if params["param_1"] < day <= params["param_2"] and kind in allowed
             ]
         elif table == "app.import_batches":
-            if self.coverage_table_missing:
-                raise ProgrammingError(str(statement), params, self.coverage_table_missing())
+            if isinstance(self.coverage, type):
+                raise ProgrammingError(str(statement), params, self.coverage())
             result.all.return_value = self.coverage
         elif table == "app.notifications":
             result.scalar_one.return_value = 0
@@ -137,15 +142,16 @@ class World:
     def terminal(self, scope: str = "all", account_id: uuid.UUID | None = ACCOUNT) -> m.Terminal:
         return service.terminal(self.conn, USER, account_id, CLOCK, NOW, scope)
 
-    def sql(self, table: str) -> str:
+    def sql(self, table: str, *, qualified: bool = False) -> str:
         (query,) = self.selects[table]
-        return str(query.compile(compile_kwargs={"literal_binds": True})).replace(f"{table}.", "")
+        sql = str(query.compile(compile_kwargs={"literal_binds": True}))
+        return sql if qualified else sql.replace(f"{table}.", "")
 
 
 @pytest.fixture
 def world(monkeypatch: pytest.MonkeyPatch) -> World:
     state = World()
-    monkeypatch.setattr(quotes_read, "read_quotes", state.quotes_read)
+    monkeypatch.setattr(quotes_read, "read_quotes", state.read_quotes)
     monkeypatch.setattr(service, "_account", Mock(return_value=state.acc))
     monkeypatch.setattr(service, "previous_open_day", state.previous)
     monkeypatch.setattr(service, "latest_close_at", state.latest_close)
@@ -156,45 +162,49 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
 
 
 @pytest.mark.parametrize(
-    ("cash", "qty", "price", "kind", "expected"),
+    ("cash", "qty", "price", "kind", "day", "expected"),
     [
-        (1000, 100, "11", None, "100.00"),
-        (1200, 100, "11", "deposit", "100.00"),
-        (800, 100, "11", "withdraw", "100.00"),
-        (600, 140, "11", None, "140.00"),
-        (1474, 60, "11", None, "134.00"),
-        (1000, 100, "10", None, "0.00"),
-        (1000, 100, "9.99999", None, "0.00"),
-        (1000, 140, "11", "transfer_in", "140.00"),
-        (1000, 60, "11", "transfer_out", "60.00"),
+        (1000, 100, "11", None, TRADE_DAY, "100.00"),
+        (1200, 100, "11", "deposit", SATURDAY, "100.00"),
+        (800, 100, "11", "withdraw", TRADE_DAY, "100.00"),
+        (600, 140, "11", None, TRADE_DAY, "140.00"),
+        (1474, 60, "11", None, TRADE_DAY, "134.00"),
+        (1000, 100, "10", None, TRADE_DAY, "0.00"),
+        (1000, 100, "9.99999", None, TRADE_DAY, "0.00"),
+        (1000, 140, "11", "transfer_in", SUNDAY, "140.00"),
+        (1000, 100, "11", "transfer_in", BASE_DAY, "100.00"),
+        (1000, 100, "11", "transfer_in", AFTER_DAY, "100.00"),
+        (1000, 60, "11", "transfer_out", TRADE_DAY, "60.00"),
     ],
 )
 def test_contract_pnl_day(
-    world: World, cash: int, qty: int, price: str, kind: str | None, expected: str
+    world: World, cash: int, qty: int, price: str, kind: str | None, day: dt.date, expected: str
 ) -> None:
     world.acc.cash = Decimal(cash)
     world.acc.positions[HELD].qty = Decimal(qty)
     world.quotes[HELD].price = price
     if kind in ("deposit", "withdraw"):
-        world.cash_rows = [(TRADE_DAY, kind, Decimal(-200)), (TRADE_DAY, "dividend", Decimal(999))]
+        world.cash_rows = [(day, kind, Decimal(-200), None), (day, "dividend", Decimal(999), None)]
     elif kind is not None:
-        world.events = [Event(kind, HELD, Decimal(40), Decimal(0))]
+        world.events = [Event(kind, HELD, Decimal(40), Decimal(0), day)]
     result = world.terminal()
     assert result.trade_date == TRADE_DAY != NOW.date()
     assert (result.account.pnl_day if result.account else None) == expected
     assert result.account.data_status is result.data_status is DataStatus.FRESH
     assert not result.gaps
+    if kind == "transfer_in" and day == SUNDAY:
+        base_close, transfer_close = world.selects["market.daily_bars"]
+        assert transfer_close.compare(base_close)
 
 
 def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -> None:
-    world.closes.clear()
+    base_closes = world.closes.pop(BASE_DAY)
     missing = world.terminal("watchlist")
-    assert missing.account is not None
     assert missing.account.data_status is missing.data_status is DataStatus.PARTIAL
     assert [item.key for item in missing.gaps] == ["account.pnl_day"]
     world.previous.assert_called_once_with(world.conn, TRADE_DAY)
     world.licence.assert_called_once_with(world.conn, USER, NOW)
-    world.closes.append((HELD, Decimal(10)))
+    world.closes[BASE_DAY] = base_closes
     full, watched, holdings = map(world.terminal, ("all", "watchlist", "holdings"))
     assert full.account == watched.account == holdings.account
     assert (full.account.pnl_day, full.account.total_assets) == ("100.00", "2100")
@@ -207,68 +217,56 @@ def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -
 @pytest.mark.parametrize("missing", [0, 1, 2])
 def test_missing_formula_term_is_not_zero(missing: int) -> None:
     terms: list[Decimal | None] = [Decimal(2000), Decimal(2000), Decimal(0)]
-    assert pnl_day.compute_pnl_day(*terms) == 0
     terms[missing] = None
     assert pnl_day.compute_pnl_day(*terms) is None
 
 
 @pytest.mark.parametrize(
-    ("missing", "reason", "queries"),
+    ("field", "value", "reason", "queries"),
     [
-        ("cash", GapReason.USER_INPUT_MISSING, 0),
-        ("estimated", GapReason.NO_SOURCE, 0),
-        ("old_price", GapReason.NO_SOURCE, 0),
-        ("undated_price", GapReason.NO_SOURCE, 0),
-        ("calendar", GapReason.NO_SOURCE, 1),
-        ("licence", GapReason.DATA_LICENCE_UNAVAILABLE, 2),
-        ("snapshot", GapReason.USER_INPUT_MISSING, 3),
-        ("base_cash", GapReason.USER_INPUT_MISSING, 3),
-        ("quantity", GapReason.USER_INPUT_MISSING, 3),
-        ("one_close", GapReason.NO_SOURCE, 3),
-        ("transfer_quantity", GapReason.USER_INPUT_MISSING, 4),
-        ("transfer_code", GapReason.USER_INPUT_MISSING, 4),
-        ("transfer_close", GapReason.NO_SOURCE, 4),
-        ("bonus_share", GapReason.NO_SOURCE, 4),
-        ("rights", GapReason.NO_SOURCE, 4),
-        ("cash_uncovered", GapReason.USER_INPUT_MISSING, 4),
-        ("cash_table", GapReason.NO_SOURCE, 4),
+        ("acc.cash", None, MISSING_INPUT, 0),
+        ("estimated", None, NO_SOURCE, 0),
+        ("old_price", (PRICE_AT - dt.timedelta(days=1)).isoformat(), NO_SOURCE, 0),
+        ("undated_price", None, NO_SOURCE, 0),
+        ("previous.return_value", None, NO_SOURCE, 1),
+        ("licence.return_value", None, GapReason.DATA_LICENCE_UNAVAILABLE, 2),
+        ("snapshot", None, MISSING_INPUT, 3),
+        ("snapshot.cash_balance", None, MISSING_INPUT, 3),
+        ("quantity", None, MISSING_INPUT, 3),
+        ("quantity", Decimal(1), NO_SOURCE, 3),
+        ("events", [Event("transfer_out", HELD)], MISSING_INPUT, 4),
+        ("events", [Event("transfer_in", quantity=Decimal(1))], MISSING_INPUT, 4),
+        ("transfer_close", None, NO_SOURCE, 4),
+        ("events", [Event("bonus_share", occurred_on=SUNDAY)], NO_SOURCE, 4),
+        ("events", [Event("rights", occurred_on=SUNDAY)], NO_SOURCE, 4),
+        ("coverage", [], MISSING_INPUT, 4),
+        ("cash_rows", UndefinedTable, NO_SOURCE, 4),
+        ("cash_rows", UndefinedColumn, NO_SOURCE, 4),
     ],
 )
 def test_missing_input_short_circuits(
-    world: World, missing: str, reason: GapReason, queries: int
+    world: World, field: str, value: object, reason: GapReason, queries: int
 ) -> None:
     position, current_quote = world.acc.positions[HELD], world.quotes[HELD]
-    updates = {
-        "cash": (world.acc, "cash", None),
-        "old_price": (current_quote, "t", (PRICE_AT - dt.timedelta(days=1)).isoformat()),
-        "calendar": (world.previous, "return_value", None),
-        "licence": (world.licence, "return_value", None),
-        "snapshot": (world, "snapshot", None),
-        "base_cash": (world.snapshot, "cash_balance", None),
-        "transfer_quantity": (world, "events", [Event("transfer_out", HELD)]),
-        "transfer_code": (world, "events", [Event("transfer_in", quantity=Decimal(1))]),
-        "bonus_share": (world, "events", [Event("bonus_share")]),
-        "rights": (world, "events", [Event("rights")]),
-        "cash_uncovered": (world, "coverage", []),
-        "cash_table": (world, "cash_rows", None),
-    }
-    if missing in updates:
-        setattr(*updates[missing])
-    elif missing == "estimated":
+    if field == "estimated":
         del world.quotes[HELD]
         position.price = None
-    elif missing == "undated_price":
+    elif field == "undated_price":
         current_quote.t = position.price_at = None
-    elif missing in {"quantity", "one_close"}:
-        world.quantities.append((WATCHED, None if missing == "quantity" else Decimal(1)))
-    elif missing == "transfer_close":
+    elif field == "old_price":
+        current_quote.t = value
+    elif field == "quantity":
+        world.quantities.append((WATCHED, value))
+    elif field == "transfer_close":
         world.events = [Event("transfer_in", WATCHED, Decimal(1), Decimal(0))]
         world.acc.positions[WATCHED] = _Pos(qty=Decimal(1), cost_total=Decimal(10))
+    else:
+        target, _, attr = field.rpartition(".")
+        setattr(getattr(world, target) if target else world, attr, value)
     result = world.terminal()
-    assert result.account is not None
     assert (result.account.pnl_day, result.account.data_status) == (None, DataStatus.PARTIAL)
     assert [item.reason for item in result.gaps if item.key == "account.pnl_day"] == [reason]
-    if world.cash_rows is None:
+    if isinstance(world.cash_rows, type):
         assert world.conn.begin_nested.return_value.__exit__.call_args.args[0] is ProgrammingError
     assert world.previous.call_count == int(queries >= 1)
     assert world.licence.call_count == int(queries >= 2)
@@ -287,12 +285,9 @@ def test_account_staleness_uses_snapshot_price_when_quote_missing_time(world: Wo
 
 def test_account_gaps_include_hidden_estimates_and_dedupe(world: World) -> None:
     world.acc.gaps = [
-        {"key": key, "reason": "user_input_missing", "message": message}
-        for key, message in (
-            ("positions.snapshot", "快照太旧"),
-            ("positions.sellable_qty", "可卖数量未知"),
-            ("positions.sellable_qty", "可卖数量使用估算"),
-        )
+        {"key": "positions.snapshot", "reason": MISSING_INPUT, "message": "快照太旧"},
+        {"key": "positions.sellable_qty", "reason": MISSING_INPUT, "message": "可卖数量未知"},
+        {"key": "positions.sellable_qty", "reason": MISSING_INPUT, "message": "可卖数量使用估算"},
     ]
     world.acc.positions[HELD].cost_known = False
     world.acc.positions[BOND] = _Pos(qty=Decimal(1), cost_known=False, price=Decimal(99))
@@ -300,20 +295,18 @@ def test_account_gaps_include_hidden_estimates_and_dedupe(world: World) -> None:
     world.quotes.pop(WATCHED)
     world.acc.positions[WATCHED] = _Pos(qty=Decimal(1), cost_total=Decimal(10))
     result = world.terminal()
-    assert result.account is not None
     assert result.account.data_status is result.data_status is DataStatus.PARTIAL
     estimated = {row.security_code for row in result.rows if row.holding and row.holding.estimated}
     assert estimated == {BOND, UNKNOWN, WATCHED}
-    expected_keys = {
-        "positions.snapshot",
-        "positions.sellable_qty",
-        "positions.convertible_bond",
-        "positions.unknown_security",
-        "positions.price",
-        "positions.cost",
+    assert sorted(item.key for item in result.gaps) == [
         "account.pnl_day",
-    }
-    assert sorted(item.key for item in result.gaps) == sorted(expected_keys)
+        "positions.convertible_bond",
+        "positions.cost",
+        "positions.price",
+        "positions.sellable_qty",
+        "positions.snapshot",
+        "positions.unknown_security",
+    ]
 
 
 def test_empty_inputs_and_zero_assets(world: World) -> None:
@@ -321,7 +314,6 @@ def test_empty_inputs_and_zero_assets(world: World) -> None:
     world.watched.clear()
     world.acc.cash = None
     unavailable = world.terminal()
-    assert unavailable.account is not None
     assert unavailable.account.data_status is unavailable.data_status is DataStatus.UNAVAILABLE
     no_account = world.terminal(account_id=None)
     assert (no_account.account, no_account.rows, no_account.gaps) == (None, [], [])
@@ -330,7 +322,6 @@ def test_empty_inputs_and_zero_assets(world: World) -> None:
     world.quantities.clear()
     world.snapshot.cash_balance = Decimal(0)
     zero = world.terminal()
-    assert zero.account is not None
     assert (zero.account.position_pct, zero.account.pnl_day) == (None, "0.00")
     assert zero.account.data_status is zero.data_status is DataStatus.FRESH
 
@@ -356,9 +347,7 @@ def test_rollup(
         assert pnl_day.account_status(True, True, gaps) is DataStatus.FRESH
 
 
-def test_today_rolls_up_focus_and_product_gaps(
-    world: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     world.acc.positions.clear()
     world.quantities.clear()
     world.watched.append(HELD)
@@ -382,12 +371,12 @@ def test_today_rolls_up_focus_and_product_gaps(
     assert [item.key for item in partial.gaps] == ["alerts"]
 
 
-@pytest.mark.parametrize("has_close", [True, False])
-def test_base_total_queries_owner_visible_close(world: World, has_close: bool) -> None:
+@pytest.mark.parametrize("close", [Decimal(10), None])
+def test_base_total_queries_owner_visible_close(world: World, close: Decimal | None) -> None:
     world.quantities.append((WATCHED, Decimal(0)))
-    world.closes = world.closes if has_close else []
+    world.closes[BASE_DAY] = [] if close is None else [(HELD, close)]
     result = pnl_day.read_base_total(world.conn, ACCOUNT, BASE_DAY, LICENCE, NOW)
-    assert result == (Decimal(2000) if has_close else None)
+    assert result == (Decimal(2000) if close else None)
     snapshot = world.sql("app.broker_position_snapshots")
     assert f"account_id = '{ACCOUNT.hex}' AND app.import_batches.status = 'committed'" in snapshot
     snapshot_day = "CAST(timezone('Asia/Shanghai', coalesce(as_of, created_at)) AS DATE)"
@@ -409,33 +398,37 @@ def test_base_total_queries_owner_visible_close(world: World, has_close: bool) -
 
 
 @pytest.mark.parametrize(
-    ("with_events", "licence_id", "coverage", "expected"),
+    ("with_events", "licence_id", "coverage", "keys", "expected"),
     [
-        (True, LICENCE, None, 150),
-        (False, LICENCE, None, 0),
-        (False, None, None, 0),
-        (True, None, None, GapReason.DATA_LICENCE_UNAVAILABLE),
-        (True, LICENCE, [], GapReason.USER_INPUT_MISSING),
-        (False, LICENCE, [(SATURDAY, SATURDAY), (MONDAY, MONDAY)], GapReason.USER_INPUT_MISSING),
-        (False, LICENCE, [(SATURDAY, SUNDAY)], GapReason.USER_INPUT_MISSING),
-        (False, LICENCE, UndefinedTable, GapReason.USER_INPUT_MISSING),
-        (False, LICENCE, UndefinedColumn, GapReason.USER_INPUT_MISSING),
-        pytest.param(False, LICENCE, [(SUNDAY, MONDAY), (SATURDAY, SUNDAY)], 200, id="weekend"),
+        (True, LICENCE, None, (), 150),
+        (False, LICENCE, None, (), 0),
+        (False, None, None, (), 0),
+        (True, None, None, (), GapReason.DATA_LICENCE_UNAVAILABLE),
+        (True, LICENCE, [], (), MISSING_INPUT),
+        (False, LICENCE, [(SATURDAY, SATURDAY), (TRADE_DAY, TRADE_DAY)], (), MISSING_INPUT),
+        (False, LICENCE, [(SATURDAY, SUNDAY)], (), MISSING_INPUT),
+        (False, LICENCE, [(None, TRADE_DAY)], (), MISSING_INPUT),
+        (False, LICENCE, [(SATURDAY, None)], (), MISSING_INPUT),
+        (False, LICENCE, UndefinedTable, (), MISSING_INPUT),
+        (False, LICENCE, UndefinedColumn, (), MISSING_INPUT),
+        (False, LICENCE, [(SUNDAY, TRADE_DAY), (SATURDAY, SUNDAY)], ("a",), 200),
+        (False, LICENCE, [(BASE_DAY, SUNDAY), (SATURDAY, TRADE_DAY)], ("a", "a"), 200),
+        (False, LICENCE, [(SATURDAY, TRADE_DAY)], ("a",), 200),  # 首批回滚后仍保留后批副本
+        (False, LICENCE, None, ("a", "b"), 400),
+        (False, LICENCE, None, (None, None), 400),
     ],
 )
-def test_read_net_flow_is_account_and_trade_day_scoped(
+def test_read_net_flow_is_account_and_window_scoped(
     world: World,
     with_events: bool,
     licence_id: uuid.UUID | None,
-    coverage: list[tuple[dt.date, dt.date]] | type[UndefinedTable | UndefinedColumn] | None,
+    coverage: Coverage | MissingSchema | None,
+    keys: tuple[str | None, ...],
     expected: int | GapReason,
 ) -> None:
-    if isinstance(coverage, list):
-        world.coverage = coverage
-        amount = Decimal(200)
-        world.cash_rows = [(SATURDAY, "deposit", -amount), (FRIDAY, "withdraw", amount)]
-    else:
-        world.coverage_table_missing = coverage
+    world.coverage = world.coverage if coverage is None else coverage
+    world.cash_rows = [(SATURDAY, "deposit", Decimal(-200), key) for key in keys]
+    world.cash_rows.append((BASE_DAY, "withdraw", Decimal(200), "base"))
     if with_events:
         internal = ("dividend", "interest", "fee", "ipo_allot", "other")
         world.events = [
@@ -444,25 +437,32 @@ def test_read_net_flow_is_account_and_trade_day_scoped(
             *(Event(kind, amount=Decimal(777)) for kind in internal),
         ]
     gaps: list[m.Gap] = []
-    flow = pnl_day.read_net_flow(world.conn, ACCOUNT, MONDAY, FRIDAY, licence_id, NOW, gaps=gaps)
+    flow = pnl_day.read_net_flow(
+        world.conn, ACCOUNT, TRADE_DAY, BASE_DAY, licence_id, NOW, gaps=gaps
+    )
     if isinstance(expected, GapReason):
         assert (flow, "app.cash_movements" in world.selects) == (None, False)
         assert [(gap.key, gap.reason) for gap in gaps] == [("account.pnl_day", expected)]
     else:
         assert (flow, gaps) == (expected, [])
-    events = world.sql("app.account_events")
-    assert f"account_id = '{ACCOUNT.hex}' AND occurred_on = '{MONDAY}'" in events
-    if expected == 200:
-        batches, cash = world.sql("app.import_batches"), world.sql("app.cash_movements")
-        assert all(f"account_id = '{ACCOUNT.hex}'" in sql for sql in (batches, cash))
-        assert f"coverage_from <= '{MONDAY}' AND coverage_to > '{FRIDAY}'" in batches
+    event_window = f"occurred_on > '{BASE_DAY}' AND occurred_on <= '{TRADE_DAY}'"
+    assert f"account_id = '{ACCOUNT.hex}' AND {event_window}" in world.sql("app.account_events")
+    assert ("market.daily_bars" in world.selects) == (with_events and licence_id is not None)
+    if keys:
+        batches = world.sql("app.import_batches")
+        assert f"account_id = '{ACCOUNT.hex}'" in batches
+        assert f"coverage_from <= '{TRADE_DAY}' AND coverage_to > '{BASE_DAY}'" in batches
         assert "status = 'committed' AND reverted_at IS NULL AND kind = 'cash_movements'" in batches
-        local = "CAST(timezone('Asia/Shanghai', occurred_at) AS DATE)"
-        assert f"{local} > '{FRIDAY}' AND {local} <= '{MONDAY}'" in cash
-        assert "kind IN ('deposit', 'withdraw')" in cash
-    if not with_events or licence_id is None:
-        assert "market.daily_bars" not in world.selects
-    else:
-        pnl_day.read_base_total(world.conn, ACCOUNT, FRIDAY, LICENCE, NOW)
-        flow_close, base_close = (query.compile() for query in world.selects["market.daily_bars"])
-        assert (str(flow_close), flow_close.params) == (str(base_close), base_close.params)
+        cash = world.sql("app.cash_movements", qualified=True)
+        c, b = "app.cash_movements", "app.import_batches"
+        join, _, where = cash.partition("\nWHERE ")
+        assert f"SELECT {c}.kind, {c}.amount, {c}.dedup_key" in join
+        assert (
+            f"JOIN {b} ON {b}.id = {c}.import_batch_id AND {b}.account_id = '{ACCOUNT.hex}'" in join
+        )
+        assert f"{b}.status = 'committed' AND {b}.reverted_at IS NULL" in join
+        assert f"AND {b}.kind = 'cash_movements'" in join
+        local = f"CAST(timezone('Asia/Shanghai', {c}.occurred_at) AS DATE)"
+        assert f"{c}.account_id = '{ACCOUNT.hex}'" in where
+        assert f"{local} > '{BASE_DAY}' AND {local} <= '{TRADE_DAY}'" in where
+        assert f"{c}.kind IN ('deposit', 'withdraw')" in where

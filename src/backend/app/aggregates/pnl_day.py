@@ -9,8 +9,9 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from psycopg.errors import UndefinedColumn, UndefinedTable
-from sqlalchemy import Connection, Date, cast, column, func, select
+from sqlalchemy import Connection, Date, and_, cast, column, func, literal_column, select
 from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.aggregates.models import Gap
 from app.db.tables.accounts import (
@@ -50,21 +51,18 @@ def _read_base_closes(
     conn: Connection, codes: set[str], base_day: dt.date, licence_id: uuid.UUID, now: dt.datetime
 ) -> dict[str, Decimal]:
     v = daily_bars.c
-    return dict(
-        conn.execute(
-            select(v.code, v.close).where(
-                v.code.in_(sorted(codes)),
-                v.trade_date == base_day,
-                v.adj_type == "none",
-                v.source == "mairui",
-                v.source_licence_id == licence_id,
-                v.is_suspended.is_(False),
-                *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
-                v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
-                v.fetched_at <= now,
-            )
-        ).all()
+    query = select(v.code, v.close).where(
+        v.code.in_(sorted(codes)),
+        v.trade_date == base_day,
+        v.adj_type == "none",
+        v.source == "mairui",
+        v.source_licence_id == licence_id,
+        v.is_suspended.is_(False),
+        *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
+        v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
+        v.fetched_at <= now,
     )
+    return dict(conn.execute(query).all())
 
 
 def read_base_total(
@@ -91,10 +89,9 @@ def read_base_total(
         return _missing(gaps, _gap(message, GapReason.USER_INPUT_MISSING))
 
     i = broker_position_snapshot_items.c
+    query = select(i.security_code, i.quantity).where(i.snapshot_id == snap.id)
     holdings = []
-    for code, quantity in conn.execute(
-        select(i.security_code, i.quantity).where(i.snapshot_id == snap.id)
-    ):
+    for code, quantity in conn.execute(query):
         if quantity is None:
             return _missing(gaps, _gap("基准快照缺少持仓数量。", GapReason.USER_INPUT_MISSING))
         if quantity > 0:
@@ -110,7 +107,7 @@ def read_base_total(
 
 
 def _read_optional_table[T](
-    conn: Connection, read: Callable[[], T], states: tuple[str, ...] = ("42P01",)
+    conn: Connection, read: Callable[[], T], states: tuple[str, ...]
 ) -> T | None:
     try:
         with conn.begin_nested():
@@ -122,18 +119,18 @@ def _read_optional_table[T](
         return None
 
 
+def _active_cash_batch() -> ColumnElement[bool]:
+    b = import_batches.c
+    return and_(b.status == "committed", b.reverted_at.is_(None), b.kind == "cash_movements")
+
+
 def cash_journal_covered(
     conn: Connection, account_id: uuid.UUID, base_day: dt.date, trade_date: dt.date
 ) -> bool:
-    b = import_batches.c
     start, end = column("coverage_from", Date), column("coverage_to", Date)
+    account = import_batches.c.account_id == account_id
     query = select(start, end).where(
-        b.account_id == account_id,
-        b.status == "committed",
-        b.reverted_at.is_(None),
-        b.kind == "cash_movements",
-        start <= trade_date,
-        end > base_day,
+        account, _active_cash_batch(), start <= trade_date, end > base_day
     )
     rows = _read_optional_table(conn, lambda: conn.execute(query).all(), ("42P01", "42703")) or ()
     covered_through = base_day
@@ -155,20 +152,19 @@ def read_net_flow(
     gaps: list[Gap] | None = None,
 ) -> Decimal | None:
     e = account_events.c
-    events = conn.execute(
-        select(e.kind, e.security_code, e.quantity).where(
-            e.account_id == account_id, e.occurred_on == trade_date
-        )
-    ).all()
+    event_query = select(e.kind, e.security_code, e.quantity).where(
+        e.account_id == account_id, e.occurred_on > base_day, e.occurred_on <= trade_date
+    )
+    events = conn.execute(event_query).all()
     if any(kind in {"bonus_share", "rights"} for kind, *_ in events):
-        return _missing(gaps, _gap("当日有送股或配股，持仓数量与昨收口径不可比。"))
+        return _missing(gaps, _gap("窗口内有送股或配股，持仓数量与昨收口径不可比。"))
     transfers: list[tuple[str, Decimal]] = []
     for kind, code, quantity in events:
         if kind not in {"transfer_in", "transfer_out"}:
             continue
         if not code or quantity is None:
             return _missing(
-                gaps, _gap("当日转托管缺少证券代码或数量。", GapReason.USER_INPUT_MISSING)
+                gaps, _gap("窗口内转托管缺少证券代码或数量。", GapReason.USER_INPUT_MISSING)
             )
         magnitude = abs(Decimal(quantity))
         transfers.append((code, magnitude if kind == "transfer_in" else -magnitude))
@@ -182,26 +178,30 @@ def read_net_flow(
         closes = _read_base_closes(conn, {code for code, _ in transfers}, base_day, licence_id, now)
         if any(code not in closes for code, _ in transfers):
             return _missing(gaps, _gap("部分转托管证券缺少上一交易日的合格收盘价。"))
-        transfer_value = sum(
-            (quantity * Decimal(closes[code]) for code, quantity in transfers), ZERO
-        )
+        transfer_value = sum((qty * Decimal(closes[code]) for code, qty in transfers), ZERO)
 
     if not cash_journal_covered(conn, account_id, base_day, trade_date):
         return _missing(gaps, _gap("缺少窗口内完整银证流水覆盖。", GapReason.USER_INPUT_MISSING))
-    c = cash_movements.c
+    c, b = cash_movements.c, import_batches.c
+    batch_id: ColumnElement[uuid.UUID] = literal_column("app.cash_movements.import_batch_id")
+    dedup_key: ColumnElement[str | None] = literal_column("app.cash_movements.dedup_key")
+    batch_join = and_(b.id == batch_id, b.account_id == account_id, _active_cash_batch())
+    query = select(c.kind, c.amount, dedup_key).join(import_batches, batch_join)
     local_day = cast(func.timezone("Asia/Shanghai", c.occurred_at), Date)
-    query = select(c.kind, c.amount).where(
-        c.account_id == account_id,
-        local_day > base_day,
-        local_day <= trade_date,
-        c.kind.in_(("deposit", "withdraw")),
-    )
-    movements = _read_optional_table(conn, lambda: conn.execute(query).all())
+    query = query.where(c.account_id == account_id, local_day > base_day, local_day <= trade_date)
+    query = query.where(c.kind.in_(("deposit", "withdraw")))
+    movements = _read_optional_table(conn, lambda: conn.execute(query).all(), ("42P01", "42703"))
     if movements is None:
         return _missing(gaps, _gap("银证流水表不可用。"))
-    return transfer_value + sum(
-        (abs(amount) * (1 if kind == "deposit" else -1) for kind, amount in movements), ZERO
-    )
+    seen: set[str] = set()
+    cash_flow = ZERO
+    for kind, amount, key in movements:
+        if key in seen:
+            continue
+        if key is not None:
+            seen.add(key)
+        cash_flow += abs(amount) if kind == "deposit" else -abs(amount)
+    return transfer_value + cash_flow
 
 
 def account_pnl_day(
@@ -237,7 +237,7 @@ def account_pnl_day(
         return None, gaps[0] if gaps else _gap("缺少上一交易日资产基准。")
     net_flow = read_net_flow(conn, account_id, trade_date, base_day, licence, now, gaps=gaps)
     if net_flow is None:
-        return None, gaps[0] if gaps else _gap("缺少当日资金流。")
+        return None, gaps[0] if gaps else _gap("缺少窗口内资金流。")
     now_total = cash + sum((value for value, _ in positions), ZERO)
     return compute_pnl_day(now_total, base_total, net_flow), None
 
