@@ -171,9 +171,9 @@ describe('T-F81 复盘指标口径', () => {
       http.get(`${API}/reviews/review-f81-zero/versions`, () => HttpResponse.json({ items: [version], next_cursor: null })),
     );
     renderAt('/reviews/review-f81-zero');
-    expect(await screen.findByTestId('metric-holding_return')).toHaveTextContent('0');
+    expect(await screen.findByTestId('metric-holding_return')).toHaveTextContent(/^0$/);
     expect(screen.getByTestId('metric-holding_return')).not.toHaveTextContent('—');
-    expect(screen.getByTestId('metric-benchmark_return')).toHaveTextContent('—');
+    expect(screen.getByTestId('metric-benchmark_return')).toHaveTextContent(/^—$/);
     expect(screen.getByTestId('metric-benchmark_return')).not.toHaveTextContent('0');
   });
 
