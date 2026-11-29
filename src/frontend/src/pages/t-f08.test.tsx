@@ -296,7 +296,7 @@ describe('T-F08 今日关注', () => {
     expect(screen.queryByTestId('placeholder')).toBeNull();
     expect(screen.getByTestId('today-session')).toHaveTextContent('上午连续竞价');
     expect(screen.getByTestId('today-regime')).toHaveTextContent('不是指令');
-    expect(screen.getByTestId('today-gap-note')).toHaveTextContent('行情与部分事件来源尚未接线');
+    expect(screen.getByTestId('today-gap-note')).toHaveTextContent('近 5 个交易日没有导入交割单，持仓与现金可能不是最新（示例）');
     expect(screen.getByTestId('today-market-basis')).toHaveTextContent('市场批次');
     expect(within(page).getByTestId('card-disclaimer')).toHaveTextContent(DISCLAIMER_TEXT);
     // 重点关注：行数与接口一致，证券链接到个股页
