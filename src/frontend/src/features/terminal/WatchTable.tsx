@@ -62,6 +62,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
     },
     {
       key: 'price', header: '现价', width: 118, numeric: true, value: (r) => (r.quote?.price != null && r.quote.price !== '' ? Number(r.quote.price) : null),
+      refreshOnRowUpdate: true,
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
