@@ -42,10 +42,12 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
   if (observed && snapshotAt !== null && observed.getTime() > snapshotAt) {
     const observedDate = localParts(observed).date;
     if (observedDate !== localParts(new Date(snapshotAt)).date) {
-      // 周末延续闭市快照的收盘基准，其他跨日按新观察时点推算时段。
-      const weekday = new Date(`${observedDate}T00:00:00Z`).getUTCDay();
+      // 用 UTC 日期运算回推北京观察日所在周末的周五。
+      const calendarDay = new Date(`${observedDate}T00:00:00Z`);
+      const weekday = calendarDay.getUTCDay();
       if ((weekday === 0 || weekday === 6) && (session === 'closed' || session === 'non_trading_day')) {
-        return { now: observed, session, tradeDate };
+        calendarDay.setUTCDate(calendarDay.getUTCDate() - (weekday === 6 ? 1 : 2));
+        if (tradeDate === calendarDay.toISOString().slice(0, 10)) return { now: observed, session, tradeDate };
       }
       return { now: observed };
     }

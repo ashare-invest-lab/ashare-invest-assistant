@@ -185,6 +185,46 @@ describe('T-F82 stream consumption', () => {
     expect(qc.getQueryData(qk.today)).toMatchObject(clock);
   });
 
+  it.each([
+    {
+      name: '周四收盘在周五过期后，周末心跳仍标 stale',
+      snapshotDate: '2026-10-29', tradeDate: '2026-10-29', session: 'closed',
+      observations: [
+        ['2026-10-30T10:31:00+08:00', 'stale'],
+        ['2026-10-31T00:00:05+08:00', 'stale'],
+        ['2026-11-01T00:00:05+08:00', 'stale'],
+      ],
+    },
+    {
+      name: '周六非交易日快照的周五收盘到下周六标 stale',
+      snapshotDate: '2026-10-31', tradeDate: '2026-10-30', session: 'non_trading_day',
+      observations: [['2026-11-07T00:00:05+08:00', 'stale']],
+    },
+    {
+      name: '跨年周六的心跳保留前一天周五收盘为 fresh',
+      snapshotDate: '2021-12-31', tradeDate: '2021-12-31', session: 'closed',
+      observations: [['2022-01-01T00:00:05+08:00', 'fresh']],
+    },
+  ] as const)('$name', ({ snapshotDate, tradeDate, session, observations }) => {
+    const qc = new QueryClient();
+    const row = TERMINAL_ROWS.find((item) => item.quote)!;
+    const t = `${tradeDate}T15:00:00+08:00`;
+    const before = { ...row, quote: { ...row.quote!, t }, data_status: 'fresh' as const };
+    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session };
+    const terminalKey = qk.terminal('all');
+    const quoteKey = mk.quote(row.security_code);
+    qc.setQueryData(terminalKey, { ...clock, rows: [before] });
+    qc.setQueryData(qk.today, { ...clock, focus: { items: [before] } });
+    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t, data_status: 'fresh' });
+
+    for (const [at, data_status] of [[`${snapshotDate}T18:00:30+08:00`, 'fresh'], ...observations] as const) {
+      applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at } });
+      expect(qc.getQueryData<TerminalResponse>(terminalKey)!.rows[0]).toMatchObject({ quote: { t }, data_status });
+      expect(qc.getQueryData<TodayResponse>(qk.today)!.focus.items[0]).toMatchObject({ quote: { t }, data_status });
+      expect(qc.getQueryData<QuoteItem>(quoteKey)).toMatchObject({ t, data_status });
+    }
+  });
+
   it('/today 条件补读收到 304 时保留按 t 更新的 SSE 行情', async () => {
     const fixture = await (await fetch('/api/v1/today')).json() as TodayResponse;
     const row = fixture.focus.items.find((item) => item.quote)!;
