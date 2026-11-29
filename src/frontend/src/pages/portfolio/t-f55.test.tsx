@@ -269,6 +269,35 @@ function showBatch(batch: ImportBatch) {
   return mount(batch.batch_id);
 }
 
+function reparseWithDelayedBatchRead(reply: Response) {
+  const b = cashBatch({ coverage: { ...range, source: 'inferred' } });
+  let putReceived = false;
+  let releaseRead: (batch: ImportBatch | null) => void = () => {};
+  const refreshedBatch = new Promise<ImportBatch | null>((resolve) => { releaseRead = resolve; });
+  const readAfterPut = vi.fn();
+  const router = showBatch(b);
+  server.use(
+    http.put(`${BATCH}/options`, () => {
+      putReceived = true;
+      return reply;
+    }),
+    http.get(BATCH, async () => {
+      if (!putReceived) return HttpResponse.json(b);
+      readAfterPut();
+      const refreshed = await refreshedBatch;
+      return refreshed ? HttpResponse.json(refreshed) : HttpResponse.error();
+    }),
+  );
+  return { b, readAfterPut, releaseRead, router };
+}
+
+async function reparseAfterAcknowledgingCoverage() {
+  fireEvent.click(await screen.findByTestId('ack-coverage'));
+  expect(screen.getByTestId('confirm-import')).toBeEnabled();
+  fireEvent.click(screen.getByText('调整编码 / 解析器 / 覆盖区间后重新解析'));
+  fireEvent.click(screen.getByTestId('reparse'));
+}
+
 describe('三类导入共用的编码选项（虚构夹具）', () => {
   it.each([
     ['cash_movements', 'cash_movements_csv_v1', 'GBK', 'gbk'],
@@ -493,6 +522,90 @@ describe('资金流水逐入口验收（虚构夹具）', () => {
     } finally {
       releaseOptions();
       releasePreview();
+    }
+  });
+
+  it('PUT 结果不明且批次 GET 未回或失败时，禁止重新勾选和确认', async () => {
+    const calls = trackConfirm(() => confirmSuccess(1));
+    const { b, readAfterPut, releaseRead, router } = reparseWithDelayedBatchRead(HttpResponse.error());
+    try {
+      await reparseAfterAcknowledgingCoverage();
+      await waitFor(() => expect(readAfterPut).toHaveBeenCalled());
+      expect(screen.getByTestId('batch-status')).toHaveTextContent('待确认');
+      const box = screen.getByTestId('ack-coverage');
+      const confirm = screen.getByTestId('confirm-import');
+      expect(box).toBeDisabled();
+      expect(confirm).toBeDisabled();
+      fireEvent.click(box);
+      fireEvent.click(confirm);
+
+      await act(async () => { await router.navigate('/portfolio'); });
+      await act(async () => { await router.navigate(`/portfolio/import/${batchId}`); });
+      expect(screen.getByTestId('ack-coverage')).toBeDisabled();
+      expect(screen.getByTestId('confirm-import')).toBeDisabled();
+      releaseRead(null);
+      await screen.findByText('加载失败：网络连接失败，请检查网络或稍后重试');
+      expect(screen.queryByTestId('confirm-panel')).not.toBeInTheDocument();
+      expect(calls).toEqual([]);
+    } finally {
+      releaseRead(b);
+    }
+  });
+
+  it.each([
+    ['结果不明', () => HttpResponse.error()],
+    ['明确 4xx', () => HttpResponse.json(errorBody('VALIDATION_ERROR', '虚构解析选项无效'), { status: 422 })],
+  ] as const)('PUT %s 后 GET 核实仍是旧预览，可重勾并确认原区间', async (_outcome, reply) => {
+    const { b, readAfterPut, releaseRead } = reparseWithDelayedBatchRead(reply());
+    const calls = trackConfirm(() => {
+      b.status = 'committed';
+      return confirmSuccess(1);
+    });
+    try {
+      await reparseAfterAcknowledgingCoverage();
+      await waitFor(() => expect(readAfterPut).toHaveBeenCalled());
+      expect(screen.getByTestId('ack-coverage')).toBeDisabled();
+      releaseRead(b);
+
+      const box = screen.getByRole('checkbox', { name: `确认推断覆盖区间（${from} 至 ${to}）` });
+      await waitFor(() => expect(box).toBeEnabled());
+      expect(box).not.toBeChecked();
+      const confirm = screen.getByTestId('confirm-import');
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      expect(calls).toEqual([]);
+      fireEvent.click(box);
+      fireEvent.click(confirm);
+      expect(await screen.findByTestId('import-done')).toHaveTextContent('写入资金流水 1 条');
+      expect(calls.map(({ body }) => body)).toEqual([{ mode: 'all', acknowledge_warnings: false, acknowledge_coverage: true }]);
+    } finally {
+      releaseRead(b);
+    }
+  });
+
+  it('PUT 结果不明后 GET 返回新预览，旧区间勾选不能用于确认', async () => {
+    const calls = trackConfirm(() => confirmSuccess(1));
+    const { b, readAfterPut, releaseRead } = reparseWithDelayedBatchRead(HttpResponse.error());
+    const newTo = '2026-03-06';
+    try {
+      await reparseAfterAcknowledgingCoverage();
+      await waitFor(() => expect(readAfterPut).toHaveBeenCalled());
+      const oldBox = screen.getByRole('checkbox', { name: `确认推断覆盖区间（${from} 至 ${to}）` });
+      fireEvent.click(oldBox);
+      fireEvent.click(screen.getByTestId('confirm-import'));
+      releaseRead({ ...b, coverage: { from, to: newTo, source: 'inferred' } });
+
+      const newBox = await screen.findByRole('checkbox', { name: `确认推断覆盖区间（${from} 至 ${newTo}）` });
+      expect(within(screen.getByTestId('cash-batch-details')).getByText(newTo)).toBeInTheDocument();
+      expect(oldBox).not.toBeInTheDocument();
+      await waitFor(() => expect(newBox).toBeEnabled());
+      expect(newBox).not.toBeChecked();
+      const confirm = screen.getByTestId('confirm-import');
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      expect(calls).toEqual([]);
+    } finally {
+      releaseRead(b);
     }
   });
 

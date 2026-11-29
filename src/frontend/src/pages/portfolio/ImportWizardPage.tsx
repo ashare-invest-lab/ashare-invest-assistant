@@ -227,15 +227,16 @@ function DetectPanel({ b, opts }: { b: ImportBatch; opts: ReturnType<typeof useI
   const conf = b.encoding_confidence;
   const fieldOptions = [{ value: '', label: '（忽略此列）' }, ...Object.entries(IMPORT_FIELDS).map(([v, l]) => ({ value: v, label: `${l}（${v}）` }))];
   const reparse = (values: CoverageForm) => {
+    if (opts.isPending) return;
     const dates = coverageDates(values);
     const coverageChanged = cash && (dates.coverage_from !== (declared?.from ?? null) || dates.coverage_to !== (declared?.to ?? null));
-    opts.mutate({ id: b.batch_id, v: {
+    opts.mutate({
       encoding_override: encoding,
       parser_id: parser,
       mapping: cash ? b.mapping : Object.fromEntries(Object.entries(mapping).filter(([, v]) => v)),
       ...(b.kind === 'positions' ? { snapshot_as_of: asOf } : {}),
       ...(coverageChanged ? dates : {}),
-    } }, { onError: (e) => applyFieldErrors(form, e, COVERAGE_FIELDS) });
+    }, { onError: (e) => applyFieldErrors(form, e, COVERAGE_FIELDS) });
   };
   return (
     <div data-testid="detect-panel">
@@ -304,7 +305,7 @@ function PreviewStep({ b, onCommitted }: { b: ImportBatch; onCommitted: (r: Impo
   const [filter, setFilter] = useState<RowFilter>({});
   const rows = useImportRows(b.batch_id, withRows, filter);
   const allRows = useImportRows(b.batch_id, withRows, {});
-  const opts = useImportOptions();
+  const opts = useImportOptions(b.batch_id);
   const resolve = useResolveFinding();
   const discard = useDiscardImport();
   const navigate = useNavigate();

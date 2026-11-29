@@ -1,7 +1,7 @@
 /**
  * T-F02 / T-F02a / T-F04 的查询与变更（TanStack Query）。路径与请求体对齐契约 v0.2.5 §7.1 / §7.2 / §7.9。
  */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, apiGet, clearEtagCache, apiPatch, apiPost, apiPut, apiUpload, buildUrl, fetchUrl, request, setCsrfToken } from './client';
 import { noteServerDate } from '../lib/serverClock';
 import { useCursorPages } from '../lib/cursorPaging';
@@ -215,21 +215,30 @@ function useBatchMutation<V, R>(fn: (id: string, v: V) => Promise<R>) {
   });
 }
 const p = (id: string, rest = '') => `/imports/${encodeURIComponent(id)}${rest}`;
-export function useImportOptions() {
+export function useImportOptions(id: string) {
   const qc = useQueryClient();
-  return useMutation({
-    mutationFn: ({ id, v }: { id: string; v: ImportOptions }) => apiPut<{ status: 'parsing' }>(p(id, '/options'), v),
-    onSuccess: ({ status }, { id }) => {
-      qc.setQueryData<ImportBatch>(ak.batch(id), (old) => old ? { ...old, status } : old);
-      const rows = { queryKey: [...ak.batch(id), 'rows'] };
-      void qc.cancelQueries(rows);
-      qc.removeQueries(rows);
-    },
-    onSettled: (_r, _e, { id }) => {
-      void qc.invalidateQueries({ queryKey: ak.batch(id), exact: true });
+  const batchKey = ak.batch(id);
+  const mutationKey = [...batchKey, 'options'];
+  // 返回同一批次时仍需等待已有的选项提交和核实请求。
+  const updating = useIsMutating({ mutationKey, exact: true }) > 0;
+  const mutation = useMutation({
+    mutationKey,
+    mutationFn: (v: ImportOptions) => apiPut<{ status: 'parsing' }>(p(id, '/options'), v),
+    onSettled: async (response) => {
+      // PUT 结束后丢弃旧请求，避免复用提交前开始的 GET。
+      await qc.cancelQueries({ queryKey: batchKey, exact: true });
+      if (response) {
+        qc.setQueryData<ImportBatch>(batchKey, (old) => old ? { ...old, status: response.status } : old);
+        const rows = { queryKey: [...batchKey, 'rows'] };
+        void qc.cancelQueries(rows);
+        qc.removeQueries(rows);
+      }
       void qc.invalidateQueries({ queryKey: ['imports'] });
+      // 等待结果写入页面使用的缓存。失败走批次页原有错误态；离开页面时仍完成这次核实。
+      await qc.prefetchQuery({ queryKey: batchKey, queryFn: () => apiGet<ImportBatch>(p(id)), staleTime: 0 });
     },
   });
+  return { ...mutation, isPending: mutation.isPending || updating };
 }
 export const useResolveFinding = () =>
   useBatchMutation((id, v: ResolveFindingRequest & { finding_id: string }) =>
