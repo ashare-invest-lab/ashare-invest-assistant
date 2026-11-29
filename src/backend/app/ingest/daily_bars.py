@@ -46,9 +46,9 @@ from app.marketdata.daily_bars import (
 from app.marketdata.daily_snapshot import FINAL_AFTER
 from app.reports.service import covered
 
-# C2 effective batch gates; opening either remains a separately authorized D change.
-DAILY_BARS_BATCH_LIMIT: int = 0
-DAILY_BARS_BACKFILL_BATCH_LIMIT: int = 0
+# 契约 §9.3 开放值，依据 TEAM-RULES 11-29 08:05 北京 单D 代批。
+DAILY_BARS_BATCH_LIMIT: int = 500
+DAILY_BARS_BACKFILL_BATCH_LIMIT: int = 2000
 DAILY_BARS_BATCH_CEILING = 2000
 DAILY_BARS_DAILY_BATCH_CEILING = 500
 AUTHORIZATION = Path("/run/aia/receipts/mairui-daily-bars.json")
