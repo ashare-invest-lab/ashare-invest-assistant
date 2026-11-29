@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
+from contextvars import ContextVar
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -26,7 +27,7 @@ from app.ingest import daily_bars_schedule as scheduling
 from app.marketdata import daily_bars as market
 from app.marketdata import daily_bars_outbox as intents
 from app.workers import jobs
-from sqlalchemy import insert, text
+from sqlalchemy import Insert, event, insert, text
 
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, NOW, OWNER, facts, world  # noqa: F401
 from tests.backend.unit.test_daily_bars_time_gate_c2 import Redis, at
@@ -279,12 +280,10 @@ def test_expired_listed_chain_restarts_next_beijing_day_at_sequence_zero(
 
 @pytest.fixture
 def listed_delivery(listed, worker_delivery, monkeypatch):
-    state = worker_delivery
-    state.args["user_id"] = str(OWNER)
+    worker_delivery.args["user_id"] = str(OWNER)
     monkeypatch.setattr(jobs, "_engine", lambda _: listed.engine)
-    monkeypatch.setattr(intents, "utcnow", lambda: state.now)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: listed.grant)
-    return state
+    return worker_delivery
 
 
 def test_same_day_listed_delivery_enqueues_dated_key(listed, listed_delivery):
@@ -328,85 +327,78 @@ def test_cross_day_listed_delivery_does_not_create_a_new_intent(listed, listed_d
 
 
 @pytest.fixture
-def worker_wall_clock(listed_delivery, monkeypatch):
-    state = listed_delivery
-
+def worker_wall_clock(listed_delivery):
     def set_clock(*instants):
-        readings = iter(instants)
-
-        def now():
-            state.now = next(readings, state.now)
-            return state.now
-
-        class Clock(dt.datetime):
-            @classmethod
-            def now(cls, tz):
-                return now().astimezone(tz)
-
-        monkeypatch.setattr(jobs, "dt", SimpleNamespace(UTC=dt.UTC, datetime=Clock))
-        monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now().timestamp()))
-        monkeypatch.setattr(intents, "utcnow", now)
-
+        listed_delivery.readings = iter(instants)
     return set_clock
 
 
-def test_listed_expires_at_midnight_between_guard_and_enqueue(
-    listed, listed_delivery, worker_wall_clock, monkeypatch,
+@pytest.mark.parametrize(("same_day_reads", "writes"), [
+    (2, []), (3, []), (4, ["pipeline_runs"]), (5, ["pipeline_runs", "daily_bars_outbox"]), (6, None),
+], ids=["task-first-read", "cross-after-check", "between-inserts", "second-owner", "same-day"])
+def test_listed_key_uses_the_checked_enqueue_time(
+    listed, listed_delivery, worker_wall_clock, monkeypatch, same_day_reads, writes,
 ):
     state = listed_delivery
     last_second = at(23, 59, 59)
     midnight = last_second + dt.timedelta(seconds=1)
-    worker_wall_clock(last_second, last_second, midnight)
-    enqueue = Mock(wraps=intents.enqueue)
-    fetch = Mock(wraps=fetcher.fetch_mairui_daily_bars)
-    after_failure = Mock(wraps=jobs._after_failure)
-    delayed_until = Mock(wraps=scheduling.delayed_until)
-    monkeypatch.setattr(intents, "enqueue", enqueue)
-    monkeypatch.setattr(fetcher, "fetch_mairui_daily_bars", fetch)
-    monkeypatch.setattr(jobs, "_after_failure", after_failure)
-    monkeypatch.setattr(scheduling, "delayed_until", delayed_until)
+    # Push, guard, task, then the write checks all share this clock.
+    worker_wall_clock(*([last_second] * same_day_reads), midnight)
+    if same_day_reads == 5:
+        del state.args["user_id"]
+        monkeypatch.setattr(fetcher, "read_daily_bars_grant",
+                            lambda *, user_id, **_: replace(listed.grant, user_id=user_id))
+    for module, name in ((intents, "enqueue"), (fetcher, "fetch_mairui_daily_bars"),
+                         (jobs, "_after_failure"), (scheduling, "delay"),
+                         (scheduling, "delayed_until")):
+        monkeypatch.setattr(module, name, Mock(wraps=getattr(module, name)))
+
+    inserts = []
+
+    @event.listens_for(listed.engine, "before_execute")
+    def record_insert(conn, statement, *_):
+        if isinstance(statement, Insert):
+            inserts.append(statement.table.name)
 
     before = facts(listed)
     jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
-    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "expired")]
-    assert state.now == midnight and market.DELIVERY_DAY.get() is None
-    assert not state.client.queued and not state.client.delayed and not state.client.locks
-    enqueue.assert_not_called()
-    after_failure.assert_not_called()
-    delayed_until.assert_not_called()
-    assert tick(listed, midnight) == 0
-    assert facts(listed) == before == ([], [], 0)
-    fetch.assert_not_called()
+    result = jobs.worker_tick(state.settings, client=state.client)
+    assert market.DELIVERY_DAY.get() is None
+    if writes is None:
+        assert result == [(jobs.DAILY_BARS_FETCH, "ok")] and state.now == last_second
+        items, runs, count = facts(listed)
+        assert len(items) == len(runs) == 1 and count == 0
+        assert items[0].batch_seq == 0 and items[0].created_at == last_second
+        assert items[0].idempotency_key.endswith(f":universe={UNIVERSE}:d={DAY:%Y%m%d}")
+        state.now = midnight
+        assert jobs.worker_tick(state.settings, client=state.client) == []
+        assert facts(listed) == (items, runs, count)
+    else:
+        assert result == [(jobs.DAILY_BARS_FETCH, "expired")] and state.now == midnight
+        assert not state.client.queued and not state.client.delayed and not state.client.locks
+        assert intents.enqueue.call_count == int(same_day_reads >= 3)
+        scheduling.delayed_until.assert_not_called()
+        assert tick(listed, midnight) == 0
+        assert facts(listed) == before == ([], [], 0)
+        assert inserts == writes
+    jobs._after_failure.assert_not_called()
+    scheduling.delay.assert_not_called()
+    fetcher.fetch_mairui_daily_bars.assert_not_called()
     assert listed.calls == []
 
 
-@pytest.mark.parametrize("later_read_crosses", [False, True], ids=["same-day", "cross-after-check"])
-def test_listed_key_uses_the_checked_enqueue_time(
-    listed, listed_delivery, worker_wall_clock, later_read_crosses,
-):
-    state = listed_delivery
-    last_second = at(23, 59, 59)
-    later = last_second + dt.timedelta(seconds=int(later_read_crosses))
-    worker_wall_clock(last_second, last_second, last_second, later)
-    jobs._push(state.client, jobs.DAILY_BARS_FETCH, state.args)
-    assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
-    assert state.now == later and market.DELIVERY_DAY.get() is None
-    items, runs, count = facts(listed)
-    assert len(items) == len(runs) == 1 and count == 0 and listed.calls == []
-    assert items[0].batch_seq == 0 and items[0].created_at == last_second
-    assert items[0].idempotency_key.endswith(f":universe={UNIVERSE}:d={DAY:%Y%m%d}")
-
-
+@pytest.mark.parametrize("delivery_day", [None, DAY])
 def test_routine_delivery_across_midnight_keeps_undated_key(
-    listed, listed_delivery, worker_wall_clock, monkeypatch,
+    listed, listed_delivery, worker_wall_clock, monkeypatch, delivery_day,
 ):
     state = listed_delivery
+    monkeypatch.setattr(market, "DELIVERY_DAY", ContextVar("test_delivery_day", default=delivery_day))
     worker_wall_clock(at(23, 59, 59), at(0) + dt.timedelta(days=1))
     enqueue = Mock(wraps=intents.enqueue)
     monkeypatch.setattr(intents, "enqueue", enqueue)
     jobs._push(state.client, jobs.DAILY_BARS_FETCH, {"trade_date": str(DAY), "user_id": str(OWNER)})
     assert jobs.worker_tick(state.settings, client=state.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
-    assert market.DELIVERY_DAY.get() is None
+    assert market.DELIVERY_DAY.get() is delivery_day
     enqueue.assert_called_once()
     assert "now" not in enqueue.call_args.kwargs
     items, runs, count = facts(listed)

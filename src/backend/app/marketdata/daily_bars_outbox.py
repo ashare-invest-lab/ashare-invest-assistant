@@ -88,9 +88,18 @@ def enqueue(
     stamp = now if now is not None else utcnow()
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
+
+    def check_delivery_day() -> None:
+        from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
+
+        expected = DELIVERY_DAY.get() if universe is not None else None
+        if expected is not None and utcnow().astimezone(BEIJING).date() != expected:
+            raise DeliveryExpiredError
+
     if universe is not None:
         suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if batch_budget(batch_kind).kind == "unset":
+        check_delivery_day()
         _record_run(
             conn,
             trade_date,
@@ -111,6 +120,7 @@ def enqueue(
             else ingest.read_daily_bars_grant(now=stamp, user_id=owner)
         )
         if not valid_grant(grant, owner, stamp):
+            check_delivery_day()
             _record_run(
                 conn,
                 trade_date,
@@ -132,6 +142,7 @@ def enqueue(
             stats["codes_filter"] = codes
         if universe is not None:
             stats["universe"] = universe
+        check_delivery_day()
         run_id = conn.execute(
             insert(pipeline_runs)
             .values(
@@ -145,6 +156,7 @@ def enqueue(
             )
             .returning(pipeline_runs.c.id)
         ).scalar_one()
+        check_delivery_day()
         conn.execute(
             insert(outbox).values(
                 pipeline_run_id=run_id,
@@ -164,6 +176,7 @@ def enqueue(
         )
         count += 1
     if not owners:
+        check_delivery_day()
         _record_run(
             conn,
             trade_date,

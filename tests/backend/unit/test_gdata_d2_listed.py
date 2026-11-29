@@ -83,17 +83,22 @@ def worker_delivery(monkeypatch):
         client=WorkerRedis(),
         settings=SimpleNamespace(daily_bars_source="mairui"),
         now=at(17, 46),
+        readings=iter(()),
         args={"trade_date": DAY.isoformat(), "window_trading_days": 1,
               "batch_kind": "backfill", "universe": UNIVERSE},
     )
+    def now():
+        delivery.now = next(delivery.readings, delivery.now)
+        return delivery.now
 
     class Clock(dt.datetime):
         @classmethod
         def now(cls, tz):
-            return delivery.now.astimezone(tz)
+            return now().astimezone(tz)
 
     monkeypatch.setattr(jobs, "dt", SimpleNamespace(UTC=dt.UTC, datetime=Clock))
-    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: delivery.now.timestamp()))
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: now().timestamp()))
+    monkeypatch.setattr(intents, "utcnow", now)
     monkeypatch.setattr(jobs, "slot_jobs", lambda *_: [])
     return delivery
 

@@ -906,6 +906,8 @@ def daily_bars_fetch_task(
                 user_id=uid,
                 window_trading_days=window_trading_days,
             )
+    except DeliveryExpiredError:
+        raise
     except Exception as exc:
         with engine.begin() as conn:
             _record_run(
