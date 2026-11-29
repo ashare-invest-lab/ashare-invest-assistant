@@ -213,12 +213,13 @@ def test_synthetic(conn: Connection, deps: list[UUID]) -> None:
         register(conn, [event, deps[1]])
 
 
-@pytest.mark.parametrize("variant", ["valid", "end", "start", "issue", "undated", "mixed",
-                                     "conflict", "late", "no_version", "missing_day"])
+@pytest.mark.parametrize("variant", ["valid", "end", "start", "issue", "issue_after", "undated",
+                                     "mixed", "conflict", "late", "no_version", "missing_day"])
 def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
     p = payload() | {
         "end": {"coverage_end": SECOND}, "start": {"coverage_start": SECOND},
-        "issue": {"issues": [f"{af.MISSING}:{SECOND}"], "factors": payload()["factors"][:1]},
+        "issue": {"issues": [f"{af.MISSING}:{SECOND}"]},
+        "issue_after": {"issues": [f"{af.MISSING}:{SECOND}"], "factors": payload()["factors"][:1]},
         "undated": {"issues": [af.MISSING]},
         "missing_day": {"factors": payload()["factors"][:1]},
     }.get(variant, {})
@@ -239,9 +240,9 @@ def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
         assert_prices(read(conn, dates=[D1, D2, T]), Decimal(10)/Decimal(".95"))
         assert result == {"ok": True, "recomputed": True, "version_ids": [vid], "computed_at": NOW,
                               "available_at": NOW, "gaps": []}
-    if variant in ("issue", "undated"):
+    if variant in ("issue", "issue_after", "undated"):
         bundle = read(conn, dates=[D1, D2, T])
-        blocked = [SECOND, END] if variant == "issue" else [FIRST, SECOND, END]
+        blocked = [FIRST, SECOND, END] if variant == "undated" else [SECOND, END]
         assert bundle.gaps == [f"{af.MISSING}:{day}" for day in blocked]
         assert_prices(bundle, None)
     if variant == "end":
@@ -250,7 +251,8 @@ def test_formal_gate(conn: Connection, deps: list[UUID], variant: str) -> None:
         assert f"{af.MISSING}:{FIRST}" in prices["gaps"]
     assert result["ok"] == (variant == "valid")
     gaps = {"valid": [], "issue": [FIRST, SECOND, END], "undated": [FIRST, SECOND, END],
-            "end": [FIRST, SECOND, END], "missing_day": [FIRST, SECOND, END]}
+            "issue_after": [FIRST, SECOND, END], "end": [FIRST, SECOND, END],
+            "missing_day": [FIRST, SECOND, END]}
     assert result["gaps"] == [f"{af.MISSING}:{day}" for day in gaps.get(variant, [FIRST])]
 
 
@@ -384,24 +386,38 @@ def window_bars(conn: Connection, *, omit: date | None = None) -> dict[date, UUI
     return {d: dependency(conn, "daily_bar", day=d) for d in (D1, D2, T) if d != omit}
 
 
-@pytest.mark.parametrize("gap", ["2026-03-03", SECOND])
-def test_read_from_observation_on_or_after_gap(conn: Connection, gap: str) -> None:
+@pytest.mark.parametrize(("gap", "has_earlier"), [
+    ("2026-03-03", True), (SECOND, True), (SECOND, False),
+])
+def test_read_from_observation_on_or_after_gap(conn: Connection, gap: str,
+                                              has_earlier: bool) -> None:
     ids = [dependency(conn, day=D2), dependency(conn, "daily_bar", day=D1)]
-    vid = register(conn, ids, payload=payload() | {"issues": [f"{af.MISSING}:{gap}"]})
+    p = payload() | {"issues": [f"{af.MISSING}:{gap}"]}
+    if not has_earlier:
+        p["factors"] = p["factors"][1:]
+    vid = register(conn, ids, payload=p)
     bundle = read(conn, dates=[D2, T], anchor=T)
+    if gap == SECOND:
+        assert bundle.factors == []
+        assert bundle.gaps == [f"{af.MISSING}:{d}" for d in (SECOND, END)]
+        return
     assert bundle.factors == [{"date": d, "value": "0.9500", "version_id": vid,
                                "available_at": NOW} for d in (SECOND, END)]
     assert bundle.gaps == []
 
 
-@pytest.mark.parametrize("first", [D1, date(2026, 3, 3), D2])
-def test_gate_dated_gap_relative_to_window(conn: Connection, first: date) -> None:
+@pytest.mark.parametrize(("first", "gap", "blocked"), [
+    (D1, "2026-03-03", ["2026-03-03"]), (date(2026, 3, 3), "2026-03-03", ["2026-03-03"]),
+    (D2, "2026-03-03", []), (T, "2026-03-03", []), (T, SECOND, [END]),
+])
+def test_gate_dated_gap_relative_to_window(conn: Connection, first: date, gap: str,
+                                          blocked: list[str]) -> None:
     bars = window_bars(conn)
-    issue = f"{af.MISSING}:2026-03-03"
+    issue = f"{af.MISSING}:{gap}"
     register(conn, [dependency(conn, day=D2), bars[D1]], payload=payload() | {"issues": [issue]})
     result = gate(conn, window_first_day=first)
-    assert result["ok"] == (first == D2)
-    assert result["gaps"] == ([] if first == D2 else [issue])
+    assert result["ok"] == (not blocked)
+    assert result["gaps"] == [f"{af.MISSING}:{d}" for d in blocked]
 
 
 def test_late_frozen_version_and_historical_anchor(conn: Connection, deps: list[UUID],

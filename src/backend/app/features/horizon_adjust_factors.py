@@ -414,6 +414,8 @@ def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
     d = day.isoformat()
     observations = row.payload["factors"]
     index = bisect_right(observations, d, key=itemgetter("date"))
+    while index and observations[index - 1]["date"] in gap_dates:
+        index -= 1
     if not index or "" in gap_dates:
         return None
     prior = observations[index - 1]
