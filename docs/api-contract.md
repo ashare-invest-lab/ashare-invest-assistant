@@ -22,6 +22,7 @@
 - T-A219 补充 `GET /market/overview` 的字段来源、沪深京资格池、PIT 与盘中/收盘切换、宽度比例、成交额、错误空态和虚构夹具；F25/G-02 未批准参数继续 `enabled=false`，不升版本、不新增枚举或错误码。详细实现契约见 [`docs/contracts/T-A219-market-overview.md`](contracts/T-A219-market-overview.md)。
 - T-A230（2026-11-21，不升版本）：实时类工程参数逐条登记见 [`docs/contracts/T-A230-realtime-params.md`](contracts/T-A230-realtime-params.md)。
 - T-A231（2026-11-21，不升版本）：补充 `/securities/{code}` 首导未完成错误口径与 `/quotes` 闭市日收盘回落 freshness 口径。
+- T-A239（2026-11-23，不升版本）：在主线已合入的 RS-02（PR #429）基础上，补充同模板冷却在交易日 15:00 前、15:00 起及非交易日的起算规则。
 - T-A215（2026-11-21）：§7.5 将 `/restrictions` 的目标可见性、`until`、响应投影、删除重查与 PIT 口径定稿，幂等沿用 §1.3，不新增错误码或公共枚举。
 - T-A215 第2轮（2026-11-21）：统一 §7.5 与 T-A209 的 PIT 口径；明确已删除限制重复 DELETE 的 `200`、原 `removed_at` 与无事件幂等语义；补充按 `target_type` 的删除重查关联、行锁、保留与释放规则；主线尚未实现 restrictions 路由的现状改为未验证。
 - T-A233（2026-11-21，不升版本）：登记实时行情 `realtime_quotes_source=fake` 只限 test、只开读路径、不采集，`quotes_snapshot.source` 固定 `mairui`。当前主线 `GET /quotes` 仍走日线缓存，`fake` 实时读路径待接入。
@@ -855,7 +856,7 @@
 | `STRATEGY_CONFLICT` | user_action / expr | user_action, tick | 是（`evidence` 中写明对方候选信号的 id，v0.2.9；#30 写明：每个对方信号一条 `Evidence`，`key="signal.conflict_signal_id"`（保留键，不进 feature_catalog）、`value` 为对方信号的 uuid、`unit=null`、`provider="system"`、`endpoint=null`、`epistemic_type="fact"`，`data_as_of`、`fetched_at` 为检测时刻；不另设字段） |
 | `USER_MUTED` | user_action / time | user_action, schedule | 是（通过 `/restrictions`；`machine_checkable=true`，对其调用 `/release` → `409 REASON_NOT_MANUALLY_RELEASABLE`，v0.2.9） |
 
-**RS-02 同模板冷却（新增 `SAME_TEMPLATE_COOLDOWN`）**：候选写入场景使用专用码 `SAME_TEMPLATE_COOLDOWN` 表示“同用户、同证券、同策略版本（模板）已有前序候选”，不使用 `COOLING_OFF`。前序候选的 `content.created_at` 必须在候选写入时点已可见，窗口为 `[previous.content.created_at, expiry_at)`，`expiry_at` 为该时点起算第 `config/risk_controls.yaml` `executability.same_template_cooldown_days` 个交易日的 15:00（北京时间），现值为 3。此口径出处为 `docs/plan.md` 第 9 节问题 30，已核实原文“同模板同证券冷却 3 个交易日”。交易日历缺失时不判定，写入 `gaps` 的 `no_source`，不得用自然日补齐。命中时写入 `NonExecutableReason`，其 `release_condition={kind:"time", at:expiry_at, event:null, action:null, check_on:["schedule"], human_text:"同模板同证券冷却至到期交易日15:00（北京时间）", machine_checkable:true}`。该原因自动解除，手动调用 release 返回 `409 REASON_NOT_MANUALLY_RELEASABLE`。计划场景仍沿用本表中 `SAME_DIRECTION_PLAN_EXISTS` 的 `plan_change` 检查时机。
+**RS-02 同模板冷却（新增 `SAME_TEMPLATE_COOLDOWN`）**：候选写入场景使用专用码 `SAME_TEMPLATE_COOLDOWN` 表示“同用户、同证券、同策略版本（模板）已有前序候选”，不使用 `COOLING_OFF`。前序候选的 `content.created_at` 必须在候选写入时点已可见，窗口为 `[previous.content.created_at, expiry_at)`，`expiry_at` 为该时点起算第 `config/risk_controls.yaml` `executability.same_template_cooldown_days` 个交易日的 15:00（北京时间），现值为 3。按前序候选的 `created_at`（北京时间）确定起算日。若在交易日 15:00 前写入（含盘前 09:30 前、盘中和午休），当天计为第 1 个交易日。若在交易日 15:00 整点及之后写入（盘后），或在非交易日写入，则下一开市日计为第 1 个交易日。例如，2026-11-02 16:00 写入，11-03、11-04、11-05 分别为第 1、2、3 个交易日，`expiry_at` 为 2026-11-05 15:00。此口径出处为 `docs/plan.md` 第 9 节问题 30，已核实原文“同模板同证券冷却 3 个交易日”。交易日历缺失时不判定，写入 `gaps` 的 `no_source`，不得用自然日补齐。命中时写入 `NonExecutableReason`，其 `release_condition={kind:"time", at:expiry_at, event:null, action:null, check_on:["schedule"], human_text:"同模板同证券冷却至到期交易日15:00（北京时间）", machine_checkable:true}`。该原因自动解除，手动调用 release 返回 `409 REASON_NOT_MANUALLY_RELEASABLE`。计划场景仍沿用本表中 `SAME_DIRECTION_PLAN_EXISTS` 的 `plan_change` 检查时机。
 
 RS-02 受影响入口与验收（按入口）：
 
