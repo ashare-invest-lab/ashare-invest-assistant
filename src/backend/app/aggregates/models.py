@@ -233,6 +233,7 @@ class Account(Model):
 
 class Terminal(DataBlock):
     _focus_more: bool = PrivateAttr(default=False)
+    stale_threshold_s: int = Field(ge=1)
     account_id: uuid.UUID | None
     server_time: dt.datetime
     trade_date: dt.date
@@ -362,6 +363,7 @@ class GapBlock(Model):
 
 
 class Today(DataBlock):
+    stale_threshold_s: int = Field(ge=1)
     account_id: uuid.UUID | None
     server_time: dt.datetime
     trade_date: dt.date

@@ -93,6 +93,7 @@ def terminal(
     now: dt.datetime,
     scope: str,
     *,
+    stale_threshold_s: int = 1,
     _focus_only: bool = False,
 ) -> m.Terminal:
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
@@ -308,6 +309,7 @@ def terminal(
         truncated=len(result_rows) > 300,
         unread_notifications=int(unread),
         data_status=DataStatus.PARTIAL,
+        stale_threshold_s=stale_threshold_s,
         data_as_of=min(
             (row.data_as_of for row in returned_rows if row.data_as_of is not None),
             key=lambda at: at.astimezone(dt.UTC),
@@ -327,8 +329,18 @@ def today(
     now: dt.datetime,
     *,
     interval_s: int,
+    stale_threshold_s: int = 1,
 ) -> m.Today:
-    base = terminal(conn, user_id, account_id, clock, now, "all", _focus_only=True)
+    base = terminal(
+        conn,
+        user_id,
+        account_id,
+        clock,
+        now,
+        "all",
+        stale_threshold_s=stale_threshold_s,
+        _focus_only=True,
+    )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
         products.encoded(
@@ -437,6 +449,7 @@ def today(
         data_gaps=m.GapBlock(items=action_gaps, more=False),
         evidence=actual["evidence"],
         data_status=DataStatus.PARTIAL,
+        stale_threshold_s=base.stale_threshold_s,
         data_as_of=min(
             (row.data_as_of for row in focus[:50] if row.data_as_of is not None),
             key=lambda at: at.astimezone(dt.UTC),
