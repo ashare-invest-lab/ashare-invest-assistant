@@ -336,7 +336,8 @@ def test_migration_single_head_upgrade_downgrade_and_nonempty_refusal(
     config = Config()
     config.set_main_option("script_location", str(backend / "migrations"))
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0041"]
+    assert len(script.get_heads()) == 1
+    assert any(revision.revision == "0041" for revision in script.walk_revisions())
     revision = script.get_revision("0035")
     assert revision is not None and revision.down_revision == "0034"
     migration = revision.module

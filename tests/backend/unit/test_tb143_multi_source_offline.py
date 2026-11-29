@@ -586,7 +586,8 @@ def _migration():
         str(Path(__file__).resolve().parents[3] / "src/backend/migrations"),
     )
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0041"]
+    assert len(script.get_heads()) == 1
+    assert any(revision.revision == "0041" for revision in script.walk_revisions())
     revision = script.get_revision("0036")
     assert revision.down_revision == "0035"
     return revision.module

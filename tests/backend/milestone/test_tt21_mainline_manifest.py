@@ -6,6 +6,8 @@ import shutil
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from .tt21_head import expected_main_head
 
@@ -18,7 +20,21 @@ def test_explicit_mainline_snapshot_has_reviewed_0041_head():
     assert manifest['main_migration_baseline'] == '465e02046fa8d971897603742497444f884e89a2'
     assert manifest['expected_head'] == '0041'
     assert len(manifest['migrations']) == 40
-    assert expected_main_head(BACKEND) == '0041'
+
+    config = Config()
+    config.set_main_option('script_location', str(BACKEND / 'migrations'))
+    script = ScriptDirectory.from_config(config)
+    assert len(script.get_heads()) == 1
+    assert script.get_bases() == ['0001']
+    chain = list(script.walk_revisions())
+    revisions = [revision.revision for revision in chain]
+    assert '0020' in revisions
+    assert manifest['expected_head'] in revisions
+    assert [revision.down_revision for revision in chain] == [*revisions[1:], None]
+    reviewed_chain = chain[revisions.index(manifest['expected_head']):]
+    assert {Path(revision.path).name for revision in reviewed_chain} == {
+        row['migration_file'] for row in manifest['migrations']
+    }
 
 
 @pytest.mark.parametrize('mutation', ['change', 'add', 'remove'])
