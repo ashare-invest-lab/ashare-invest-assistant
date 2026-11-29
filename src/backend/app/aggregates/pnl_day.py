@@ -42,6 +42,27 @@ def _missing(gaps: list[Gap] | None, detail: Gap) -> Decimal | None:
     return None
 
 
+def _read_base_closes(
+    conn: Connection, codes: set[str], base_day: dt.date, licence_id: uuid.UUID, now: dt.datetime
+) -> dict[str, Decimal]:
+    v = daily_bars.c
+    return dict(
+        conn.execute(
+            select(v.code, v.close).where(
+                v.code.in_(sorted(codes)),
+                v.trade_date == base_day,
+                v.adj_type == "none",
+                v.source == "mairui",
+                v.source_licence_id == licence_id,
+                v.is_suspended.is_(False),
+                *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
+                v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
+                v.fetched_at <= now,
+            )
+        ).all()
+    )
+
+
 def read_base_total(
     conn: Connection,
     account_id: uuid.UUID,
@@ -78,44 +99,50 @@ def read_base_total(
     if not holdings:
         return cash
 
-    v = daily_bars.c
-    closes = dict(
-        conn.execute(
-            select(v.code, v.close).where(
-                v.code.in_(sorted({code for code, _ in holdings})),
-                v.trade_date == base_day,
-                v.adj_type == "none",
-                v.source == "mairui",
-                v.source_licence_id == licence_id,
-                v.is_suspended.is_(False),
-                *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
-                v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
-                v.fetched_at <= now,
-            )
-        ).all()
-    )
+    closes = _read_base_closes(conn, {code for code, _ in holdings}, base_day, licence_id, now)
     if any(code not in closes for code, _ in holdings):
         return _missing(gaps, _gap("部分持仓缺少上一交易日的合格收盘价。"))
     return cash + sum((qty * Decimal(closes[code]) for code, qty in holdings), ZERO)
 
 
 def read_net_flow(
-    conn: Connection, account_id: uuid.UUID, trade_date: dt.date, *, gaps: list[Gap] | None = None
+    conn: Connection,
+    account_id: uuid.UUID,
+    trade_date: dt.date,
+    base_day: dt.date,
+    licence_id: uuid.UUID | None,
+    now: dt.datetime,
+    *,
+    gaps: list[Gap] | None = None,
 ) -> Decimal | None:
     e = account_events.c
     events = conn.execute(
-        select(e.kind, e.amount).where(e.account_id == account_id, e.occurred_on == trade_date)
+        select(e.kind, e.security_code, e.quantity).where(
+            e.account_id == account_id, e.occurred_on == trade_date
+        )
     ).all()
-    if any(kind in {"bonus_share", "rights"} for kind, _ in events):
+    if any(kind in {"bonus_share", "rights"} for kind, *_ in events):
         return _missing(gaps, _gap("当日有送股或配股，持仓数量与昨收口径不可比。"))
-    net = ZERO
-    for kind, amount in events:
-        if kind in {"transfer_in", "transfer_out"}:
-            if amount is None:
-                return _missing(gaps, _gap("当日转账缺少金额。", GapReason.USER_INPUT_MISSING))
-            magnitude = abs(Decimal(amount))
-            net += magnitude if kind == "transfer_in" else -magnitude
-    return net
+    transfers: list[tuple[str, Decimal]] = []
+    for kind, code, quantity in events:
+        if kind not in {"transfer_in", "transfer_out"}:
+            continue
+        if not code or quantity is None:
+            return _missing(
+                gaps, _gap("当日转托管缺少证券代码或数量。", GapReason.USER_INPUT_MISSING)
+            )
+        magnitude = abs(Decimal(quantity))
+        transfers.append((code, magnitude if kind == "transfer_in" else -magnitude))
+    if not transfers:
+        return ZERO
+    if licence_id is None:
+        return _missing(
+            gaps, _gap("本人数据证书不可用，无法对转托管计价。", GapReason.DATA_LICENCE_UNAVAILABLE)
+        )
+    closes = _read_base_closes(conn, {code for code, _ in transfers}, base_day, licence_id, now)
+    if any(code not in closes for code, _ in transfers):
+        return _missing(gaps, _gap("部分转托管证券缺少上一交易日的合格收盘价。"))
+    return sum((quantity * Decimal(closes[code]) for code, quantity in transfers), ZERO)
 
 
 def account_pnl_day(
@@ -142,12 +169,14 @@ def account_pnl_day(
         return None, _gap("交易日历缺少严格上一交易日。")
     licence = active_licence_id(conn, user_id, now)
     if licence is None:
-        return None, _gap("本人数据证书不可用，无法读取上一交易日收盘价。")
+        return None, _gap(
+            "本人数据证书不可用，无法读取上一交易日收盘价。", GapReason.DATA_LICENCE_UNAVAILABLE
+        )
     gaps: list[Gap] = []
     base_total = read_base_total(conn, account_id, base_day, licence, now, gaps=gaps)
     if base_total is None:
         return None, gaps[0] if gaps else _gap("缺少上一交易日资产基准。")
-    net_flow = read_net_flow(conn, account_id, trade_date, gaps=gaps)
+    net_flow = read_net_flow(conn, account_id, trade_date, base_day, licence, now, gaps=gaps)
     if net_flow is None:
         return None, gaps[0] if gaps else _gap("缺少当日资金流。")
     now_total = cash + sum((value for value, _ in positions), ZERO)

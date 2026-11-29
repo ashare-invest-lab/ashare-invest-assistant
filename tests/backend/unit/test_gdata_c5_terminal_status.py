@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import MagicMock, Mock
 
 import pytest
@@ -36,6 +37,14 @@ def deny_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket.socket, "connect", denied)
     monkeypatch.setattr(socket.socket, "connect_ex", denied)
     monkeypatch.setattr(socket, "create_connection", denied)
+    monkeypatch.setattr(socket, "getaddrinfo", denied)
+
+
+class Event(NamedTuple):
+    kind: str
+    security_code: str | None = None
+    quantity: Decimal | None = None
+    amount: Decimal | None = None
 
 
 @dataclass
@@ -54,7 +63,7 @@ class World:
         default_factory=lambda: [(HELD, Decimal(100))]
     )
     closes: list[tuple[str, Decimal]] = field(default_factory=lambda: [(HELD, Decimal(10))])
-    events: list[tuple[str, Decimal | None]] = field(default_factory=list)
+    events: list[Event] = field(default_factory=list)
     selects: dict[str, list[Select[tuple[object, ...]]]] = field(default_factory=dict)
     previous: Mock = field(default_factory=lambda: Mock(return_value=BASE_DAY))
     latest_close: Mock = field(default_factory=lambda: Mock(return_value=PRICE_AT))
@@ -87,9 +96,12 @@ class World:
         elif table == "app.broker_position_snapshot_items":
             result.__iter__.return_value = self.quantities
         elif table == "market.daily_bars":
-            result.all.return_value = self.closes
+            result.all.return_value = [row for row in self.closes if row[0] in params["code_1"]]
         elif table == "app.account_events":
-            result.all.return_value = self.events
+            columns = statement.selected_columns.keys()
+            result.all.return_value = [
+                tuple(getattr(event, key) for key in columns) for event in self.events
+            ]
         elif table == "app.notifications":
             result.scalar_one.return_value = 0
         elif table == "app.daily_reports":
@@ -148,8 +160,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
         (1474, 60, "11", [], "134.00"),
         (1000, 100, "10", [], "0.00"),
         (1000, 100, "9.99999", [], "0.00"),
-        (1200, 100, "11", [("transfer_in", Decimal(200))], "100.00"),
-        (800, 100, "11", [("transfer_out", Decimal(200))], "100.00"),
+        *[
+            (1000, 140, "11", [Event("transfer_in", HELD, Decimal(40), amount)], "140.00")
+            for amount in (Decimal(0), None, Decimal(9999))
+        ],
+        (1000, 60, "11", [Event("transfer_out", HELD, Decimal(40), Decimal(0))], "60.00"),
     ],
 )
 def test_contract_pnl_day(
@@ -157,7 +172,7 @@ def test_contract_pnl_day(
     cash: int,
     qty: int,
     price: str,
-    events: list[tuple[str, Decimal | None]],
+    events: list[Event],
     expected: str,
 ) -> None:
     world.acc.cash = Decimal(cash)
@@ -214,12 +229,14 @@ def test_missing_formula_term_is_not_zero(missing: int) -> None:
         ("old_price", GapReason.NO_SOURCE, (0, 0, 0, 0)),
         ("undated_price", GapReason.NO_SOURCE, (0, 0, 0, 0)),
         ("calendar", GapReason.NO_SOURCE, (1, 0, 0, 0)),
-        ("licence", GapReason.NO_SOURCE, (1, 1, 0, 0)),
+        ("licence", GapReason.DATA_LICENCE_UNAVAILABLE, (1, 1, 0, 0)),
         ("snapshot", GapReason.USER_INPUT_MISSING, (1, 1, 1, 0)),
         ("base_cash", GapReason.USER_INPUT_MISSING, (1, 1, 1, 0)),
         ("quantity", GapReason.USER_INPUT_MISSING, (1, 1, 1, 0)),
         ("one_close", GapReason.NO_SOURCE, (1, 1, 1, 0)),
-        ("amount", GapReason.USER_INPUT_MISSING, (1, 1, 1, 1)),
+        ("transfer_quantity", GapReason.USER_INPUT_MISSING, (1, 1, 1, 1)),
+        ("transfer_code", GapReason.USER_INPUT_MISSING, (1, 1, 1, 1)),
+        ("transfer_close", GapReason.NO_SOURCE, (1, 1, 1, 1)),
         ("bonus_share", GapReason.NO_SOURCE, (1, 1, 1, 1)),
         ("rights", GapReason.NO_SOURCE, (1, 1, 1, 1)),
     ],
@@ -250,8 +267,15 @@ def test_missing_input_short_circuits(
         world.quantities.append((WATCHED, None))
     elif missing == "one_close":
         world.quantities.append((WATCHED, Decimal(1)))
+    elif missing == "transfer_quantity":
+        world.events = [Event("transfer_out", HELD, amount=Decimal(100))]
+    elif missing == "transfer_code":
+        world.events = [Event("transfer_in", quantity=Decimal(1), amount=Decimal(100))]
+    elif missing == "transfer_close":
+        world.events = [Event("transfer_in", WATCHED, Decimal(1), Decimal(0))]
+        world.acc.positions[WATCHED] = _Pos(qty=Decimal(1), cost_total=Decimal(10))
     else:
-        world.events = [("transfer_out" if missing == "amount" else missing, None)]
+        world.events = [Event(missing)]
     result = world.terminal()
     assert result.account is not None
     assert result.account.pnl_day is None
@@ -454,17 +478,43 @@ def test_read_base_total_queries_only_owner_visible_base_close(
     }
 
 
-@pytest.mark.parametrize("with_events", [True, False])
-def test_read_net_flow_is_account_and_trade_day_scoped(world: World, with_events: bool) -> None:
+@pytest.mark.parametrize(
+    ("with_events", "licence_id", "expected"),
+    [
+        (True, LICENCE, Decimal(150)),
+        (False, LICENCE, Decimal(0)),
+        (False, None, Decimal(0)),
+        (True, None, None),
+    ],
+)
+def test_read_net_flow_is_account_and_trade_day_scoped(
+    world: World, with_events: bool, licence_id: uuid.UUID | None, expected: Decimal | None
+) -> None:
     if with_events:
-        world.events = [("transfer_in", Decimal(200)), ("transfer_out", Decimal(-50))]
+        world.events = [
+            Event("transfer_in", HELD, Decimal(20), Decimal(0)),
+            Event("transfer_out", HELD, Decimal(-5), Decimal(0)),
+        ]
         world.events.extend(
-            (kind, None) for kind in ("dividend", "interest", "fee", "ipo_allot", "other")
+            Event(kind, amount=Decimal(777))
+            for kind in ("dividend", "interest", "fee", "ipo_allot", "other")
         )
-    assert pnl_day.read_net_flow(world.conn, ACCOUNT, TRADE_DAY) == Decimal(
-        150 if with_events else 0
+    gaps: list[m.Gap] = []
+    assert (
+        pnl_day.read_net_flow(world.conn, ACCOUNT, TRADE_DAY, BASE_DAY, licence_id, NOW, gaps=gaps)
+        == expected
     )
     (statement,) = world.selects["app.account_events"]
     assert "account_events.account_id =" in str(statement)
     assert "account_events.occurred_on =" in str(statement)
     assert statement.compile().params == {"account_id_1": ACCOUNT, "occurred_on_1": TRADE_DAY}
+    assert [(gap.key, gap.reason) for gap in gaps] == (
+        [("account.pnl_day", GapReason.DATA_LICENCE_UNAVAILABLE)] if expected is None else []
+    )
+    if not with_events or licence_id is None:
+        assert "market.daily_bars" not in world.selects
+    else:
+        assert pnl_day.read_base_total(world.conn, ACCOUNT, BASE_DAY, LICENCE, NOW) == Decimal(2000)
+        flow_close, base_close = (query.compile() for query in world.selects["market.daily_bars"])
+        assert str(flow_close) == str(base_close)
+        assert flow_close.params == base_close.params
