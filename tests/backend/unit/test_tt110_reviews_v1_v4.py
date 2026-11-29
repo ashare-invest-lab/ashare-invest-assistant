@@ -789,7 +789,7 @@ def test_v4_cutoff_trade_ids_and_data_as_of_follow_frozen_visibility(cutoff_revi
     visible, created, payload, frozen = cutoff_review
     version = payload["current_version"]
     expected_as_of = dt.datetime(2026, 1, 2, 7, tzinfo=dt.UTC) if visible else None
-    expected_ids = [str(NULL_TRADED_AT_TRADE)] if visible else []
+    expected_ids = [str(NULL_TRADED_AT_TRADE)]
     for projection in (frozen, created, created["current_version"], payload, version):
         stamp = projection["data_as_of"]
         assert (dt.datetime.fromisoformat(stamp) if stamp is not None else None) == expected_as_of

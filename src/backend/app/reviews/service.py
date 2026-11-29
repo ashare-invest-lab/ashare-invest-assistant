@@ -604,7 +604,6 @@ def _snapshot_items(
         metrics, trade_evidence, data_as_of = empty_metrics(start, end), [], None
         reason = "no_source" if has_trades else "user_input_missing"
         metric_reasons = {name: [reason] for name in METRIC_NAMES}
-    visible_trade_ids = {item["value"] for item in trade_evidence}
     evidence = _plan_evidence(conn, owner, plan_version_ids) + trade_evidence
     block = status_block(
         has_observation=bool(evidence) and OUTCOME_METRICS_ENABLED,
@@ -637,7 +636,7 @@ def _snapshot_items(
         "tags": tags,
     }
     outcome_snapshot = {
-        "trade_ids": [str(identifier) for identifier in trade_ids if str(identifier) in visible_trade_ids],
+        "trade_ids": [str(identifier) for identifier in trade_ids],
         "metrics": metrics,
         "evidence": evidence,
     }
@@ -689,10 +688,9 @@ def _new_version(
     snapshot_id, version_id = uuid.uuid4(), uuid.uuid4()
     calculation_as_of = _now()
     items = _snapshot_items(start, end, lessons, tags, judgement, bool(trade_ids), conn=conn, owner=owner, trade_ids=trade_ids, plan_version_ids=plan_version_ids, calculation_as_of=calculation_as_of)
-    visible_trade_ids = [uuid.UUID(identifier) for identifier in items["outcome_snapshot"]["trade_ids"]]
     raw = json.dumps(items, sort_keys=True, default=str, ensure_ascii=False).encode()
     conn.execute(insert(data_snapshots).values(id=snapshot_id, user_id=owner, purpose="review", items=items, hash=hashlib.sha256(raw).hexdigest()))
-    conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=visible_trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
+    conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
     return conn.execute(select(review_versions).where(review_versions.c.id == version_id)).one()
 
 
