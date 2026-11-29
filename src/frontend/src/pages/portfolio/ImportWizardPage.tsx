@@ -192,7 +192,7 @@ function BatchView({ id }: { id: string }) {
       <div className="page-head">
         <Space><h2 className="page-title">{ownValue(BATCH_TITLE, b.kind, '导入')}</h2><EnumTag map={IMPORT_STATUS} value={b.status} data-testid="batch-status" /></Space>
         <Space>
-          <span className="muted">上传于 <span className="mono">{fmtTime(b.created_at)}</span></span>
+          <span className="muted">{ownValue(KIND_TEXT, b.kind, '未知')} · 上传于 <span className="mono">{fmtTime(b.created_at)}</span></span>
           <Link to={`/portfolio?account_id=${b.account_id}&tab=imports`}>返回导入记录</Link>
         </Space>
       </div>
