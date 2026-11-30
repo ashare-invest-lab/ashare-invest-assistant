@@ -1,4 +1,4 @@
-"""Plan the single-day recovery from each approved owner's current routine scope."""
+"""Plan the single-day recovery for the approved owner with the original routine intent."""
 
 from __future__ import annotations
 
@@ -81,6 +81,9 @@ def main(
                 print("refused: STOP_or_halt_present")
                 return 1
         scopes = recovery.targets(conn, day, stamp)
+        if len(scopes) != 1:
+            print("refused: original_owner_not_unique")
+            return 1
         universe = {code for target in scopes.values() for code in target["codes"]}
         v = daily_bars.c
         bars = select(daily_bars).where(

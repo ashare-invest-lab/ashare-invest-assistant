@@ -14,8 +14,10 @@ from sqlalchemy import Connection, Row, func, or_, select
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users
+from app.ingest.daily_bars import KIND
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING
-from app.marketdata.daily_bars import _approved_owners, daily_universe
+from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_snapshot import active_licence_id
 
 DAY = dt.date(2026, 11, 30)
@@ -31,8 +33,13 @@ class OwnerTarget(TypedDict):
 
 
 def targets(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, OwnerTarget]:
+    originals = select(outbox.c.user_id).join(pipeline_runs).join_from(outbox, users).where(
+        outbox.c.kind == KIND, outbox.c.trade_date == day, outbox.c.batch_kind == "daily",
+        outbox.c.window_trading_days.is_(None), users.c.status == "approved",
+        *(~pipeline_runs.c.stats.has_key(key) for key in ("recovery", "codes_filter", "universe")),
+    ).distinct()
     result: dict[str, OwnerTarget] = {}
-    for owner in _approved_owners(conn):
+    for owner in conn.scalars(originals):
         licence = active_licence_id(conn, owner, now)
         result[str(owner)] = {
             "codes": daily_universe(conn, owner, day),
@@ -80,7 +87,7 @@ def scope_matches(
     current = targets(conn, day, now)
     target = current.get(str(owner))
     return bool(
-        target
+        len(current) == 1 and target
         and target["licence_id"]
         and str(licence) == target["licence_id"]
         and set(codes) <= set(target["codes"])
