@@ -1,6 +1,6 @@
 # 接手从这里开始
 
-本次更新 2026-12-01（北京）。基线为 `origin/main` 的 `b556e62c900903db8dcee5b3c8dc99d21e814a1a`（#546 合并）。下文时刻均为北京时间。
+本次更新 2026-12-01（北京）。基线为 `origin/main` 的 `b556e62c900903db8dcee5b3c8dc99d21e814a1a`（#546 合并）。时刻默认按北京时间，策略报告的取证日期沿用原报告时区。
 
 ## 项目目标与用户路径
 
@@ -37,7 +37,24 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 ## 已交付与欠缺
 
-主线已挂载身份、导入、持仓、自选、行情、日报、候选、建议、计划和复盘接口，前端有对应研究页面。#546 合入日线分闩与按未发凭据续补 listed 历史缺口的实现。11-30 本人例行仍缺数，恢复口径与当前页面数据均待核。[页面路由](../../src/frontend/src/app/routes.tsx) · [API 路由汇总](../../src/backend/app/api/v1/__init__.py) · [自动回填实现核对版](../contracts/daily-bars-auto-backfill.md)
+按操作顺序查表。已合入能力固定在 `b556e62c`，本机结果取自表中所列只读记录。
+
+| 用户路径 | 已合入能力（仓库出处） | 本机实测结果 | 阻碍 | 证据 | 责任席 |
+| --- | --- | --- | --- | --- | --- |
+| 导入与持仓 | 上传后先预览，再确认导入并查询持仓。[导入接口](../../src/backend/app/api/v1/imports.py) · [持仓接口](../../src/backend/app/api/v1/portfolio.py) | 只读核过持仓与有效自选的去重范围。导入预览、确认及持仓页待核。 | 缺同一批次从预览到持仓结果的核验记录。 | `confirm_import`、`get_portfolio`；PW-D1-546-ACCEPT-RO.baseline.md「口径出处」 | 后端、测试 |
+| 终端与自选 | 在交易终端按范围查看行情，维护本人自选。[页面路由](../../src/frontend/src/app/routes.tsx) · [自选接口](../../src/backend/app/api/v1/watchlist.py) | 终端转到登录，今日关注未显示行情行。 | 缺登录后报价时点和自选变更结果。 | PW-D1-546-ACCEPT-RO.baseline.md、PW-D1-546-ACCEPT-RO.quote-time.md | 前端、只读验收席 |
+| 日报与候选 | 按日查看报告，查询候选及其版本。[日报接口](../../src/backend/app/api/v1/daily_reports.py) · [候选接口](../../src/backend/app/api/v1/candidates.py) | 11-30 的 17:30 日报为 `partial`；候选页待核。 | 原例行范围 5 只均缺当日日线，缺候选页面与依据的对照。 | G-OPS-D1-1715-ro.md、PW-D1-546-ACCEPT-RO.baseline.md | 后端、前端、测试 |
+| 策略验证与复跑 | 策略库展示卡片版本，可离线校验卡面和虚构用例。[策略卡接口](../../src/backend/app/api/v1/strategy_cards.py) · [导入器](../../src/backend/app/cli/cards_import.py) | 11-29 快照有草稿、无实例，策略运行记录为 0。 | 前复权日线、权息、因子与基准日线缺数据，部分卡未过导入校验。 | G-STRAT-LIB-ver.md、G-STRAT-23-cards.md、G-STRAT-D1-gate-plan.md | 策略研究员、后端 |
+| 计划与复盘 | 本人可查看、确认计划草案，创建复盘并查看修订版本。[计划草案](../../src/backend/app/plans/drafts.py) · [复盘接口](../../src/backend/app/api/v1/reviews.py) | 本机计划确认和复盘版本回读均待核。 | 缺同一计划从确认到复盘回读的证据。 | `confirm`、`create`、`versions`；[页面路由](../../src/frontend/src/app/routes.tsx) | 前端、后端、测试 |
+
+### 策略池四项计数
+
+| 口径 | 数量 | 版本 | 取证日期 | 出处 |
+| --- | ---: | --- | --- | --- |
+| 目录规划数 | 23 项 | 目录 v0.3.8，含系统组件 | 2026-11-29 MST | G-STRAT-LIB-ver.md；[首批候选策略目录 §2「总表」](../strategies/catalog.md) |
+| 离线单卡导入校验通过数 | 7 / 23 张 | 研究分支 r2b，复核后固定为 `c72932ca` | 2026-11-29 MST | G-STRAT-23-cards.md「G-STRAT-23-cards-r2b」。逐张共过 60 个虚构用例，整批校验失败。 |
+| 本机策略库草稿数 | 3 张 | 库迁移 `0043`，H-01 v2、S-01 v1、W-01 v2；报告对照代码 `af053c0a` | 2026-11-29 05:25 MST | G-STRAT-LIB-ver.md「本机策略库状态与目录接入核对」 |
+| 实际可排正式复跑数 | 0 / 23 张 | 研究分支 `c72932ca`，按卡片输入与本机数据覆盖判断 | 2026-11-29 MST，11-30 MST 复核 | G-STRAT-extern-pool.md「复跑清单」、G-STRAT-D1-gate-plan.md「现有 23 张卡盘点」 |
 
 ## 状态三栏与本机 8080 现场
 
@@ -53,9 +70,10 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 | 卡点 | 已有只读证据与验收所缺 |
 | --- | --- |
-| 11-30 本人例行已过期 | 运维实读报告「未打通、未补的事实」记载，原单 `daily / seq 0` 于 12-01 00:27:34 结束，状态 `failed`，原因 `daily_bars_batch_expired`，`attempted_at` 为空。此前滞留原因待核。11-30 日线 **0 行**，全表最大交易日 **2026-11-27**。 |
-| 缺多少、页面显示哪天 | 按原例行用户与目标日取 `daily_universe`（合格持仓与有效自选的去重并集），同范围核应覆盖、实有代码及差额，另报总行数与收盘价非空行数。区分缺值与真实零值，复核来源、证书和可见时点。分母、最终缺数、8080 概览报价日与更新时间待核。 |
-| listed 停闩 | 运维同步与只读验收记录（G-OPS-D1-sync-546、PW-D1-546-ACCEPT-RO）记载，文件仍记 `limit_103_or_429`，backfill 有 13 条 done、1 条 halted、9 条 pending。旧标签不足以判定原 HTTP 状态或未发段。 |
+| 11-30 本人例行 | 17:15 在 `f6523197` 已入队。旧日线全局闸挡住例行，当时日线 HALT 文件和库中 halted 记录均在，原单保持 pending。#546 同步后，原单于 12-01 00:27:34 以 `failed / daily_bars_batch_expired` 结束，`attempted_at` 为空，未记尝试。见 G-OPS-D1-1715-ro.md、G-OPS-D1-doc-evidence.md、PW-D1-546-ACCEPT-RO.lead.md。 |
+| 11-30 原范围与恢复 | 按实读时的持仓与自选重算 `daily_universe`，与已建例行意图的去重范围一致（目标日账户状态未单独归档），**应有 5 只、有效 0 只、缺 5 只**。当日全表 0 行，收盘价非空 0 行，全表最大交易日 11-27。架构师已交恢复口径，仅限原日、原例行范围，保留过期原单与冻结日报。后端另建恢复入口在办，现场未执行。见 PW-D1-546-ACCEPT-RO.baseline.md、G-ARCH-D1-1130-rec.md、G-BE-D1-1130-recover/last.md。 |
+| 网页实际报价时点 | 本次补核未取得。交易终端和今日关注均未显示行情行，现有会话未登录。报价时点须从行情行核实；页头交易日仅说明页面所属日期。见 PW-D1-546-ACCEPT-RO.quote-time.md。 |
+| 11-18 listed 历史缺口 | 旧批仍 halted，缺 `plan` 等未发凭据，`_unattempted` 无法确定可补页。非例行日线 HALT 留有 `limit_103_or_429`，具体响应未验证。回填批为 13 条 done、1 条 halted、9 条 pending。库存缺行不能证明未发。见 PW-D1-546-ACCEPT-RO.result.md、PW-D1-546-ACCEPT-RO.lead.md。 |
 | 实时行情 | 北京 **12-01 09:30** 起自然复验。在同一窗口核自然请求结果、实时快照与日线的行情时间、页面可见报价日期。盘前 `pre_open` 跳过，开盘 404 是否消除待核。 |
 
 ## HALT、例行与 listed 分闩
@@ -70,13 +88,10 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 - 公开仓库只用虚构夹具。密钥、证书、账号、真实交易、持仓、交割单、股东代码和私有样本留在受控侧。禁止删卷、删账号。[威胁模型](../threat-model.md)
 
-仓库 runbook 与契约规定，用户机维护窗口、解除 HALT、生产启用或真实外呼麦蕊、主库切换或重命名均须用户本人批准。
-仓库出处：[milestone-sync.md §3「环境变量」、§4「执行步骤」、§5「回滚」](../../deploy/runbooks/milestone-sync.md)、[ingest-halt.md「解除停机标志」](../../deploy/runbooks/ingest-halt.md)、[C2-successors.md「DB halted 人工恢复」「live adapter」](../contracts/C2-successors.md)、[daily-bars-source.md §9.4「运维」](../contracts/daily-bars-source.md)。
+真调麦蕊、生产部署须人类本人批准。真调申请须列对象范围、预计请求数、最大请求数、限额和停止条件。生产写操作、清 HALT、修改或重放历史任务、删除用户数据、启用真实策略等高影响动作，未获人类具体授权时，先报总管理员汇总，由其向人类确认。恢复出网、对外发送和回填 `--apply` 仍受既有红线约束。依据为 TEAM-RULES.md「t251u」第 4 条。**本文档的审查不授权任何现场动作。**
 
-团队规则规定，真调麦蕊、部署国内服务器可由编排者审后代批。删除用户数据、花钱、以用户名义对外发送须用户本人批准。
-其他成员或总管理员的转述不构成批准。出处为用户 2026-11-20 在编排者聊天的授权及 TEAM-RULES（团队规则，未入仓库）。
-
-两处口径并存，待编排者裁定是否修订 runbook。本轮 t228u 未授权清 HALT、listed apply、CLI `--apply`、改原单或点策略。保留过期原单和冻结日报。恢复出网须另核授权。
+T-A109 的代批仅限 H-01、S-01 两张卡的 G7 审批。
+#546 同步单仅准 api 卡住时重启一次、ingest 加载新代码时重启一次。见 G-OPS-D1-doc-evidence.md「同步与回退责任」和 [T-A109「用户本人决定」](../reviews/T-A109-g7-delegation.md)。
 
 - t1110u 仅授权通达信 A 股追加导入，不覆盖旧行。所有日线写入均须经 `upsert_daily_bars` 并过门闩，BJ 默认拦截。审查规则仍标 #182「契约待合入」，整库收口与 BJ 放行待核。[日线来源契约 §10](../contracts/daily-bars-source.md) · [审查规则](../../AGENTS.md)
 
@@ -84,19 +99,22 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 | 负责人 | 需补的裁定或证据 |
 | --- | --- |
-| 架构师、后端日线负责人 | 先定 11-30 原范围的最小恢复口径，核过期前滞留原因、22:45 截止冲突与旧批未发凭据。架构师核 #182 历史标签，后端逐入口核写入门闩。 |
-| 测试负责人 | 用隔离库、虚构夹具和假传输核已发不重放、并发幂等、缺值与零值，留用例执行结果。 |
-| 运维、只读验收席、前端负责人 | 运维核运行物与脏文件，只读席补同口径覆盖聚合，前端核 8080 页面版本、报价日期和登录后路径。 |
+| 后端日线负责人、测试负责人 | 11-30 恢复口径已交，后端另建限原日、原例行范围的新意图入口，仍在隔离验证。测试核幂等、过期原单与冻结日报保留。G-TEST-D1-1130-rec.md 的 `test_zero_target_rows_leave_full_shortfall_and_snapshot_not_ready` 仅为隔离证据。本机恢复待验。 |
+| 后端日线负责人、架构师 | 11-18 listed 旧批缺未发凭据。后端核计划与预留、结算记录，架构师复核可证明的未发段。缺凭据时保持停闩。 |
+| 总管理员、架构师、后端 | 裁定 [#546 实现说明](../contracts/daily-bars-auto-backfill.md#旧契约与当前实现差异) 所列四项差异。架构师另核 #182 历史标签，后端逐入口核写入门闩。 |
+| 运维、前端、只读验收席 | 运维核运行树脏文件影响；前端与只读席核登录后行情行所示报价时点，留同窗证据。 |
 | 开盘观察席 | 自 12-01 09:30 起留自然请求、行情表与页面日期的同窗只读证据。 |
 | 策略研究员、后端、架构师、用户本人 | 按[借鉴来源](#借鉴来源)表中分工逐项核实。 |
 
 ## 阅读顺序
 
+先查本页[已交付与欠缺](#已交付与欠缺)和[当前卡点与验收依据](#当前卡点与验收依据)，再读 [#546 实现说明](../contracts/daily-bars-auto-backfill.md)。下列旧索引、授权记录和进度草案按各自日期回查。
+
 1. [交接手册](README.md)、[历史进度草案](progress-board.md)、[角色与权限](roles-rules.md)。
-2. [团队额度](team/token-rules.md)、[既有授权范围](team/rules/standing-auth-2026-11-08.md)、[预算](team/rules/budget-2026-11-07.md)、[整理与复核](team/rules/deepseek-offload.md)、[任务衔接](team/rules/no-idle-2026-11-08.md)。
+2. [团队额度](team/token-rules.md)、[11-08 历史授权范围](team/rules/standing-auth-2026-11-08.md)、[预算](team/rules/budget-2026-11-07.md)、[整理与复核](team/rules/deepseek-offload.md)、[任务衔接](team/rules/no-idle-2026-11-08.md)。
 3. [本机操作](local-operations.md)、[私有前置清单](private-prerequisites.md)、[新账号建队](NEW-ACCOUNT-SETUP.md)、[团队资料](team/README.md)与[角色设定](team/bots/bot-profiles.md)。
 4. [数据验证交接](data-validation-handoff.md)、[验证索引](data-validation/README.md)、[历史台账摘要](data-validation/t-b86-ledger-summary.json)。
-5. [G7 代批裁定](../reviews/T-A109-g7-delegation.md)、[H-01 v3 裁定](../reviews/T-A112-h01-v3-rulings.md)、[异源复核记录](../reviews/cross-review-R1-R19.md)。
+5. [H-01、S-01 的历史 G7 裁定](../reviews/T-A109-g7-delegation.md)、[H-01 v3 裁定](../reviews/T-A112-h01-v3-rulings.md)、[异源复核记录](../reviews/cross-review-R1-R19.md)。
 6. [Windows 本地运行](../runbook/windows-local.md)、[收口部署手册](../../deploy/runbooks/wrapup-deploy.md)、[启栈脚本](../../deploy/scripts/wrapup/start-stack.sh)、[主数据](../../deploy/runbooks/master-data.md)、[停闩](../../deploy/runbooks/ingest-halt.md)、[网络](../../deploy/runbooks/networks.md)、[数据库](../../deploy/runbooks/database.md)、[收口预演](../../deploy/runbooks/closeout.md)。
 7. [策略目录](../strategies/catalog.md)、[晋级门槛](../strategies/card_promotion_gates.md)、[G7 历史核对](../strategies/T-R41/g7_review_H-01_S-01.md)、[G1–G6 历史抄录](../strategies/T-R54/g1_g6_transcript_H-01_S-01.md)。
 8. [总体方案](../plan.md) §0A、§2.1、§2.5 与 §7，[接口契约](../api-contract.md) §1、§6–7，以及[阶段切片](../plan-phase2-next.md)。

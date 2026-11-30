@@ -1,5 +1,3 @@
-新账号建队先看 [NEW-ACCOUNT-SETUP.md](NEW-ACCOUNT-SETUP.md)
-
 # 脱敏收尾交接手册（草案）
 
 > T-A46 收口：2026-11-08 MST。当时已合并/推送并部署基线为 7e167f7（历史，T-O35），迁移 head=0027；该次仅补文档与脱敏归档，未执行推送、部署或测试。
@@ -7,12 +5,11 @@
 > 当前基线为 `origin/main=b556e62c`（#546 合并）。主线、本机部署和用户路径的只读证据见 [当前交接入口](START-HERE.md)。
 
 ## 阅读顺序
-先读 [START-HERE.md](START-HERE.md)（必读导航、用户本人决定项与当前卡点）。
-1. [进度、看板与阻塞](progress-board.md)：先判断哪些只是本地实现，哪些仍待复审。
-2. [角色、目录与团队规则](roles-rules.md)：明确接班权限与审批边界。
-3. [本地部署与检查](local-operations.md)：默认隔离回放，先核验版本与迁移门槛。
-4. [另行补齐的私有前置](private-prerequisites.md)：仅名称/用途，不含任何值或样本。
-5. [数据验证交接（G2 剩余键、T-B86/T-B59）](data-validation-handoff.md)：新团队续做 F21/F23/F14/F15 与实测批次的步骤（T-A110）。G7 代批与晋级只引用 T-A109，见该文第 5 节（随 T-A109 合入）。
+先读 [五条用户路径及策略池计数](START-HERE.md#已交付与欠缺)，再按 [当前卡点与验收依据](START-HERE.md#当前卡点与验收依据) 区分 11-30 例行恢复、网页报价时点和 11-18 listed 未发凭据。
+
+1. 查 [#546 实现与旧契约差异](../contracts/daily-bars-auto-backfill.md#旧契约与当前实现差异)和[当前授权边界](START-HERE.md#密钥私有样本与用户红线)。
+2. 回查[历史进度草案](progress-board.md)、[建队说明](NEW-ACCOUNT-SETUP.md)和[历史分工](roles-rules.md)。
+3. 查[本地部署与检查](local-operations.md)、[私有前置清单](private-prerequisites.md)和[T-A110 数据验证交接](data-validation-handoff.md)。历史任务的权限仅限各自事项。
 
 ## 权威依据与冲突处理
 - 产品架构：[plan](../plan.md)；接口：[api-contract](../api-contract.md)；当前最小切片：[plan-phase2-next](../plan-phase2-next.md)。明确的新裁定优先于旧描述；后续正式修订仍须核对。
@@ -28,11 +25,11 @@
 | 最终合并/推送基线 | 【历史·T-O35/T-A46】7e167f748cb6214432561a4e57f6da34488fc0fa（7e167f7）；当时 origin/main 与用户电脑一致，迁移 head=0027。【历史·第 9 批】`3ede1c2c0fbc46da0aca159b337037fd7e32f5e5`。当前 `origin/main=b556e62c`，见 [START-HERE](START-HERE.md) |
 | 已知测试冻结/结果 | T-A41（8fdfb11）：05j解释相关55通过；T-A42（3fcb354）：7节点因PG不可用未跑；T-A43（ef090fa）：后端抽测2通过、ACL393项仅state.id差异，现按新裁定解除；T-O33报告原7节点通过 |
 | 运维评审分支/提交 | review/T-O33-candidate：afccd5e；运维修复5a26d17，通过；条件候选不冒充最终合并 |
-| 用户审批 | 交接当时（T-A46）记「G7待用户本人测试后审批」。T-A109（2026-11-10）已修订代批条款，见 plan 2.5.13 与 docs/reviews/T-A109-g7-delegation.md；推送/本机部署授权边界见roles-rules及team/rules/standing-auth-2026-11-08.md，不自动扩展真实麦蕊/其他外部操作或未覆盖卡片的 G7 |
+| 当时的用户审批 | T-A109 记录 H-01、S-01 两张卡的 G7 个案。当前高影响动作按 [t251u 授权边界](START-HERE.md#密钥私有样本与用户红线) 办理。 |
 | 推送结果 | 【历史·T-O35】当时确认 origin/main=7e167f7，用户电脑同一基线；T-A46 文档当时未 push。其后多批已推，当前见文首 |
 | 部署方法 | 见local-operations：fetch+ff-only→备份→新库恢复校验→closeout deploy；绝不 down -v。T-O35已部署到0027；带数据降级/再升维护窗口复验仍不能据此认定完成 |
 | 私密交付渠道 | 密钥与私有样本不入库，由用户本人另行提供 |
-| 下一负责人 | 用户的另一个Grok账户团队；先处理测试隔离设施及下列未完项，不自动启用真实调用；G7 仅可按 T-A109 在授权范围内代批 |
+| 当时的接班分工 | T-A46 交接包括测试隔离设施及当时未完项。本轮责任席见[待核点名表](START-HERE.md#待核点名表)。 |
 
 接班第一步：核对上述版本和实际工作树，不自动重启暂停队列，不把未提交修改算作交付，不默认有任何账号或凭据访问权。
 
@@ -41,4 +38,4 @@ DeepSeek：未用，原因 本任务明确禁止使用，且涉及权限与交�
 ## 团队文本与待办
 - [脱敏团队资料](team/README.md)：tasks/reports/rules与board、token-rules、vision；不包含私密目录、二进制证据或报告子目录。历史记录不视为新派单。
 - [Bot 职责设定原文](team/bots/bot-profiles.md)：各角色 Bot 的名称、职责、权限边界与协作方式，新团队可直接复用。
-- [最新待办](progress-board.md)：T-T22隔离设施、P2N-08剩余、P2N-09、H-01、多周期/前端SSE及交易时段提醒端到端验证。
+- [历史待办](progress-board.md)留存 T-T22、P2N-08 等当期记录。当前事项见[待核点名表](START-HERE.md#待核点名表)。
