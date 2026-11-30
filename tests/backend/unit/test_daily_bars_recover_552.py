@@ -79,13 +79,17 @@ def _enqueue(world: SimpleNamespace, stamp: dt.datetime, day: dt.date = DAY,
                        grant_reader=lambda _: owner_grant)
 
 
-def _process(world, item_id, reply=lambda code: (200, _bar(code)), *, day=DAY):
+def _transport(world, reply, day):
     def send(code: str, first: dt.date, last: dt.date) -> tuple[int, object]:
         assert first == last == day
         assert code in (*CODES, EXCLUDED)
         world.calls.append(code)
         return reply(code)
-    return consumer.process(world.engine, item_id, transport=send,
+    return send
+
+
+def _process(world, item_id, reply=lambda code: (200, _bar(code)), *, day=DAY):
+    return consumer.process(world.engine, item_id, transport=_transport(world, reply, day),
                             continue_batches=True, **world.gates)
 
 
@@ -124,6 +128,24 @@ def _item(world: SimpleNamespace, item_id: uuid.UUID) -> RowMapping:
     query = consumer.ITEMS.add_columns(consumer.pipeline_runs.c.status.label("run_status"))
     with world.engine.connect() as conn:
         return conn.execute(query.where(consumer.outbox.c.id == item_id)).mappings().one()
+
+
+def _charges(saved):
+    stats = saved["stats"]
+    return stats.get("reserved", 0), stats.get("settled", 0)
+
+
+def _assert_recovery_requires_apply(saved):
+    assert saved["status"] == saved["run_status"] == "failed"
+    assert saved["finished_at"] and saved["attempted_at"] is None
+    reasons = [saved["error_code"] or "", *saved["stats"].get("issues", [])]
+    assert any(
+        reason == consumer.RECOVERY_STOPPED
+        or reason.endswith(("_apply_required", "_requires_apply", "_reapply_required",
+                            "_requires_reapply", "_approval_required"))
+        for reason in reasons
+    ), reasons
+
 
 def _submit(
     world: SimpleNamespace, capsys: pytest.CaptureFixture[str], cap: int | None = None,
@@ -358,10 +380,15 @@ def test_protection_window(
     assert (saved["status"], saved["finished_at"]) in {("pending", None), ("delayed", None)}
 
 
-@pytest.mark.parametrize("limited", [False, True], ids=["cap", "429"])
-def test_consumer_shares_remaining_cap(recovery, capsys, limited):
+@pytest.mark.parametrize("scenario", ["cap", "429", "legacy-no-approved-at"])
+def test_consumer_shares_remaining_cap(recovery, capsys, scenario):
+    limited = scenario != "cap"
     other = _other_owner(recovery, CODES[1:] if limited else CODES)
     first, approved = _submit(recovery, capsys, cap=5)
+    late_message = None
+
+    def other_batches():
+        return [item for item in _batches(recovery) if item.user_id == other.user_id]
 
     def queue_other():
         # Each approval has exactly one eligible original. Both charges share a ledger.
@@ -369,25 +396,55 @@ def test_consumer_shares_remaining_cap(recovery, capsys, limited):
             conn.execute(update(users).where(users.c.id == first.user_id).values(status="rejected"))
         assert _enqueue(recovery, CREATED, grant=other) == 1
         assert _run(recovery, *_approve(recovery, capsys, cap=5)) == 0
-        (message,) = recovery.queue.messages
-        args = json.loads(message)["args"]
+        (raw,) = recovery.queue.messages
+        recovery.queue.messages.clear()
+        message = json.loads(raw)
+        args = message["args"]
         assert args["user_id"] == str(other.user_id)
         assert args["recovery"] == json.loads(approved)["args"]["recovery"] == rules.TAG
-        recovery.queue.messages.append(message)
+        assert set(rules.APPROVAL_FIELDS) <= args.keys()
+        if scenario == "legacy-no-approved-at":
+            del message["approved_at"]
+            return json.dumps(message)
+        recovery.queue.messages.extend([raw, raw])
         _dispatch(recovery)
         assert len(_batches(recovery)) == 2
-        return next(item for item in _batches(recovery) if item.user_id == other.user_id)
+        return None
 
     def first_reply(code):
+        nonlocal late_message
         if code == (A if limited else C):
-            # The second owner is queued while the first still holds the lease.
-            second = queue_other()
+            # B gets its approval before A's 429. Only the legacy delivery arrives later.
+            late_message = queue_other()
             if not limited:
+                (second,) = other_batches()
                 assert _process(recovery, second.id) == "busy"
         return (429 if limited else 200), None
 
     outcome = _process(recovery, first.id, first_reply)
-    second = next(item for item in _batches(recovery) if item.user_id == other.user_id)
+    assert outcome == "failed"
+    if late_message is not None:
+        assert recovery.calls == [A] and other_batches() == []
+        assert _item(recovery, first.id)["stats"]["recovery_tag_stopped"] is True
+        recovery.now += dt.timedelta(seconds=61)
+        seen = set()
+        for _ in range(3):
+            _wake(recovery)
+            jobs.beat_slots(recovery.settings, recovery.queue, recovery.now)
+            recovery.queue.messages.append(late_message)
+            jobs.worker_tick(recovery.settings, recovery.queue)
+            for item in other_batches():
+                seen.add(item.id)
+                _process(recovery, item.id)
+        (second,) = other_batches()
+        saved = _item(recovery, second.id)
+        calls = recovery.calls[1:]
+        assert (len(calls), _charges(saved)) == (0, (0, 0)), f"second owner sent {calls}"
+        assert seen == {second.id}
+        _assert_recovery_requires_apply(saved)
+        return
+
+    (second,) = other_batches()
     if limited:
         assert recovery.calls == [A]
         _process(recovery, second.id)
@@ -395,8 +452,10 @@ def test_consumer_shares_remaining_cap(recovery, capsys, limited):
         recovery.now += dt.timedelta(seconds=61)
         _process(recovery, second.id)
         assert (immediate, recovery.calls[1 + len(immediate):]) == ([], [])
+        saved = _item(recovery, second.id)
+        assert _charges(saved) == (0, 0) and saved["error_code"] == consumer.RECOVERY_STOPPED
+        _assert_recovery_requires_apply(saved)
         return
-    assert outcome == "failed"
     first_stats = _item(recovery, first.id)["stats"]
     assert (recovery.calls, first_stats["reserved"], first_stats["settled"]) == (list(CODES), 3, 3)
     assert consumer.RECOVERY_STOPPED in first_stats["issues"]
@@ -406,6 +465,61 @@ def test_consumer_shares_remaining_cap(recovery, capsys, limited):
     assert recovery.calls == [*CODES, A, B]
     assert saved["stats"]["reserved"] == saved["stats"]["settled"] == 2
     assert saved["error_code"] == rules.CAP_EXCEEDED
+
+
+def test_routine_accepts_legacy_message(recovery):
+    world = recovery
+    world.now = CREATED
+    world.queue.messages.append(json.dumps({
+        "task": market.DAILY_BARS_FETCH, "enqueued_at": int(CREATED.timestamp()),
+        "args": {"trade_date": str(DAY), "user_id": str(world.grant.user_id), "batch_seq": 1},
+    }))
+    assert jobs.worker_tick(world.settings, world.queue) == [(market.DAILY_BARS_FETCH, "ok")]
+    (item,) = [row for row in c2.facts(world)[0] if row.batch_seq == 1]
+    assert _process(world, item.id) == "done"
+    assert (world.calls, _charges(_item(world, item.id))) == (list(CODES), (3, 3))
+
+
+@pytest.mark.parametrize("recovering", [True, False],
+                         ids=["legacy-egress-retry-at", "routine-egress-retry-at"])
+def test_legacy_egress_retry_at(recovery, capsys, recovering):
+    world = recovery
+    if recovering:
+        item_id = _submit(world, capsys)[0].id
+        # Clear the expired routine from the head of tick's pending queue.
+        assert _process(world, world.original) == "failed"
+    else:
+        world.now, item_id = CREATED, world.original
+    until = world.now + dt.timedelta(seconds=60)
+    item = _item(world, item_id)
+    # Model the old pre-send denial in disposable PG. Keep the approval timestamp
+    # on recovery so the retry gate is tested independently of the timestamp gate.
+    run = consumer.pipeline_runs
+    plan = [[code, str(DAY), str(DAY)] for code in CODES]
+    with world.engine.begin() as conn:
+        conn.execute(update(run).where(run.c.id == item["pipeline_run_id"]).values(
+            stats=run.c.stats.concat({"plan": plan, "reserved": 0, "settled": 0,
+                                      "retry_at": until.isoformat(),
+                                      "issues": ["daily_bars_quota_deferred"] * len(plan)}),
+        ))
+    assert (item["status"], item["attempted_at"], world.calls) == ("pending", None, [])
+    _wake(world)
+    world.now = until + dt.timedelta(seconds=1)
+    transport = _transport(world, lambda code: (200, _bar(code)), DAY)
+    for _ in range(3):
+        _wake(world)
+        jobs.beat_slots(world.settings, world.queue, world.now)
+        jobs.worker_tick(world.settings, world.queue)
+        consumer.tick(world.engine, transport=transport, **world.gates)
+        _process(world, item_id)
+
+    saved = _item(world, item_id)
+    expected = (0, (0, 0)) if recovering else (3, (3, 3))
+    assert (len(world.calls), _charges(saved)) == expected, f"sent {world.calls}"
+    if recovering:
+        _assert_recovery_requires_apply(saved)
+    else:
+        assert saved["status"] == "done" and world.calls == list(CODES)
 
 
 @pytest.mark.parametrize("mode", ["routine-429", "routine-egress", "recovery-egress"])
