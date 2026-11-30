@@ -240,6 +240,9 @@ def process(
         issue = None
         position: dict[tuple[str, ...], int] = {}
         current_page: tuple[str, ...] | None = None
+        codes_filter = audit.get("codes_filter")
+        universe = audit.get("universe")
+        manual_history = universe is None and item["window_trading_days"] not in (None, 1)
 
         def save_plan(plan: list[list[str]]) -> list[list[str]]:
             with engine.connect() as conn:
@@ -249,6 +252,12 @@ def process(
                     outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
                     pipeline_runs.c.stats["universe"].astext.is_not_distinct_from(universe),
                 )).mappings().all()
+                if manual_history:
+                    # A new explicit window can repair a hole in a completed run.
+                    history = [
+                        row for row in history
+                        if row["status"] != "done" or row["stats"].get("issues")
+                    ]
                 plan = _unattempted(history, plan)
             audit.update(plan=plan, reserved=0, settled=0)
             position.update((tuple(page), idx + 1) for idx, page in enumerate(plan))
@@ -256,10 +265,7 @@ def process(
                 conn.execute(run_update.values(stats=audit))
             return plan
 
-        codes_filter = item["stats"].get("codes_filter")
-        universe = item["stats"].get("universe")
-        resume_pending = False
-        window_deferred = False
+        resume_pending = window_deferred = finalizing = False
         unready: set[str] = set()
 
         def code_ready(conn: Connection, code: str) -> bool:
@@ -287,8 +293,11 @@ def process(
                         delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
-                if (current["status"] != "running" or bool(current["attempted_at"]) != attempted
-                        or not _authorized(conn, current, grant, now)):
+                if current["status"] != "running" or bool(current["attempted_at"]) != attempted:
+                    raise UpstreamHaltError("data_licence_unavailable")
+                if not _authorized(conn, current, grant, now):
+                    if manual_history:
+                        raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
                 if not mark:
                     return
@@ -305,8 +314,9 @@ def process(
                 )
             attempted = True
             with engine.connect() as conn:
-                if _halted(conn, is_routine, item_id) or not egress._lease_is_valid(
-                        lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S):
+                if _halted(conn, is_routine, item_id) or not egress.lease_is_valid(
+                    lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
+                ):
                     raise UpstreamHaltError()
             if stop.exists() or halt.exists():
                 raise UpstreamHaltError()
@@ -348,7 +358,7 @@ def process(
             stats: dict[str, object],
             error: str | None = None,
         ) -> None:
-            nonlocal resume_pending, outcome, issue
+            nonlocal resume_pending, outcome, issue, finalizing
             stats = {**audit, **stats}
             issues = cast(Sequence[str], stats.get("issues", []))
             response = cast(Mapping[str, object] | None, stats.get("response"))
@@ -384,6 +394,7 @@ def process(
                 item["trade_date"], item["user_id"], item["window_trading_days"]
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
+            finalizing = True
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
@@ -480,12 +491,14 @@ def process(
         except Exception as exc:  # noqa: BLE001 - fixed audit token, never upstream exception text
             if isinstance(exc, OSError) and not attempted:
                 return "busy"
+            hard_stop = finalizing or not manual_history or stop.exists() or halt.exists()
             with engine.begin() as conn:
-                fetcher.persist_halt(halt)
+                if hard_stop:
+                    fetcher.persist_halt(halt)
                 _finish_with_issue(
-                    conn, item, "daily_bars_collection_failed_no_retry", clock(), halted=True
+                    conn, item, "daily_bars_collection_failed_no_retry", clock(), halted=hard_stop,
                 )
-            return "halted"
+            return "halted" if hard_stop else "failed"
 
 
 def _resume_stopped(conn: Connection, item: RowMapping, stop: Path, halt: Path) -> bool:

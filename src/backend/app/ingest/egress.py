@@ -35,6 +35,7 @@ from app.db.tables.licences import data_licence_events, user_data_licence_status
 from app.ingest import ip_limit as ipl
 from app.ingest import netguard as ng
 from app.ingest.core import Call, IngestCore
+from app.ingest.daily_lists import DailyHaltError, response_signal
 from app.ingest.mode import VERIFY_OFFLINE_REASON, verification_is_offline
 from app.ingest.scheduler import Dispatch
 from app.ingest.state import Priority, Transition
@@ -158,6 +159,11 @@ def _bind_lease_auth() -> tuple[
 _issue_lease, _lease_is_valid, _release_lease = _bind_lease_auth()
 
 
+def lease_is_valid(lease: EgressLease | None, deadline: float) -> bool:
+    """Check that the current thread still holds the issued egress lease."""
+    return _lease_is_valid(lease, deadline)
+
+
 def _conn_holds_single_egress(conn: object, deadline: float | None = None) -> bool:
     """Session still holds ``ingest:single-egress`` (T-A91 M-a / T-A92 M-1).
 
@@ -237,8 +243,6 @@ def _https_get(
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
-
-    from app.ingest.daily_lists import DailyHaltError, response_signal
 
     sending = False
     tls: ssl.SSLSocket | None = None
@@ -512,7 +516,7 @@ def mairui_get(
     preflight: Callable[[], None] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement."""
-    from app.ingest.daily_lists import DailyHaltError, response_signal
+    earliest = time.monotonic() + 2
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
@@ -528,25 +532,20 @@ def mairui_get(
     check_gates()
     if preflight:
         preflight()
-    # Fresh leases lack prior send time. Wait a full exclusive interval. Throughput uncalibrated.
-    earliest = time.monotonic() + 2
-    while (remaining := earliest - time.monotonic()) > 0:
-        time.sleep(remaining)
-    check_gates()
     assert core is not None  # noqa: S101 - check_gates rejects a missing core.
-    if preflight:
-        preflight()
-    now = clock()
-    deadline = time.monotonic() + ADMIT_BUDGET_S
-    _tier, _status, _expires = _admit(
+    _admit(
         core=core,
         engine=engine,
         licence_id=licence_id,
         user_id=user_id,
-        now=now,
-        deadline=deadline,
+        now=clock(),
+        deadline=time.monotonic() + ADMIT_BUDGET_S,
         verify=verify,
     )
+    now = clock()
+    check_gates()
+    if preflight:
+        preflight()
     mem_status = core.state(licence_id).status
     if mem_status in _STRICT_STATUSES:
         raise EgressDenied("licence_unavailable")
@@ -580,12 +579,12 @@ def mairui_get(
         core.scheduler.drop_licence(licence_id)
         raise EgressDenied("halt_present")
 
-    def final_check() -> None:
+    def final_check(*, at_wire: bool = True) -> None:
         try:
             check_gates()
             if verify and verification_is_offline():
                 raise EgressDenied(VERIFY_OFFLINE_REASON)
-            if before_send is not None:
+            if at_wire and before_send is not None:
                 before_send()
         except Exception as exc:
             raise _BeforeRequestError from exc
@@ -594,7 +593,11 @@ def mairui_get(
         with ng.egress_window(
             lease, lambda: _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S)
         ):
+            # Admission and dispatch count toward the exclusive send interval.
+            while (remaining := earliest - time.monotonic()) > 0:
+                time.sleep(remaining)
             if transport is _https_get:
+                final_check(at_wire=False)
                 status_code, body = transport(
                     path, secret, query, decimal=decimal, at_wire=final_check
                 )
@@ -645,7 +648,7 @@ def mairui_get(
             core.complete(dispatched, Signal.INVALID, clock())
             raise EgressDenied("core_denied") from None
 
-    if signal == Signal.UNKNOWN_RESPONSE or (not verify and signal == Signal.INVALID):
+    if signal == Signal.UNKNOWN_RESPONSE:
         _write_halt(halt, HALT_HARD)
     if verify and signal != Signal.IP_LIMITED:
         core.scheduler.release(licence_id)

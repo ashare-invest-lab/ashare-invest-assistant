@@ -14,6 +14,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Final
 from urllib.parse import quote
@@ -361,6 +362,17 @@ def realtime_quotes_seam[T](
 ) -> T:
     if sender is None:
         return operation(*args, **options)
+    if (before_send := options.get("before_send")) is not None:
+        params = signature(operation).parameters
+        if not any(
+            p.kind == Parameter.VAR_KEYWORD
+            or (p.name == "before_send"
+                and p.kind in {Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD})
+            for p in params.values()
+        ):
+            assert callable(before_send)  # noqa: S101 - supplied by collection.
+            before_send()
+            del options["before_send"]
     return operation(*args, transport=sender, **options)
 
 
@@ -422,7 +434,8 @@ def _fetch_with_egress(
                 clock=lambda: _now(None),
                 stop=stop,
                 halt=halt,
-                sender=sender, before_send=before_send,
+                sender=sender,
+                **({"before_send": before_send} if before_send is not None else {}),
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None

@@ -73,46 +73,6 @@ def limited(status: int, body: object) -> bool:
     return False
 
 
-def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
-    """Classify bounded upstream evidence without retaining the response text."""
-    fields = body if isinstance(body, dict) else {}
-    message = fields.get("error", fields.get("message", fields.get("msg", body)))
-    message = message.strip().lower() if isinstance(message, str) else ""
-    value = str(fields.get("error_code", fields.get("code", "")))
-    match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
-                     r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
-    code = value if value in {"101", "102", "103"} else match[1] if match else None
-    if status == 102 or code == "102":
-        return Signal.INVALID, code
-    if status == 101 or code == "101":
-        return Signal.QUOTA, code
-    if status in (103, 429) or code == "103":
-        return Signal.IP_LIMITED, code
-    if status == 503:
-        message = re.sub(r"^503[：:\s]+", "", message)
-        if message.startswith(("redis history miss", "数据缺失", "数据不存在")):
-            return Signal.DATA_MISSING, code
-        compact = "".join(message.split())
-        if re.fullmatch(
-            r"(?:请求过于频繁|请求频率超限|请求频率过高|访问过于频繁|toomanyrequests|ratelimitexceeded|"
-            r"requeststoofrequent|(?:已?触发)?(?:单ip多线程|同一ip多线程|多ip限额)"
-            r"(?:请求|访问)?(?:限制)?(?:已触发|超限|被限流)?)"
-            r"(?:[，,。:：;；]?(?:请)?(?:稍后(?:再试|重试)|降低请求频率))?[。.!！]?", compact
-        ):
-            return Signal.RATE_LIMITED, code
-        if re.search(r"(?:未|没有|并非)(?:触发|超限|限流|超过)", compact) and re.search(
-                r"ip多线程|ip限额|频率|频繁", compact):
-            return Signal.UNKNOWN_RESPONSE, code
-    if limited(status, body):
-        return Signal.SUSPECTED_LIMIT, code
-    if status == 503:
-        return Signal.UNKNOWN_RESPONSE, code
-    if status == 0:
-        return Signal.NETWORK, code
-    # Business codes above require a structured field or an anchored error message.
-    return classify(status, {"error": ""} if "error" in fields else None), code
-
-
 def credential(engine: Engine, lid: uuid.UUID) -> str:
     with engine.connect() as conn:
         row = conn.execute(
@@ -278,17 +238,6 @@ def process(
             identity = temporary(temp, secret)
             all_rows: list[dict[str, Any]] = []
             summaries = []
-            def check_grant() -> None:
-                current_grant = read_grant()
-                now = clock()
-                with engine.connect() as conn:
-                    if (
-                        current_grant != grant
-                        or now >= b.deadline_at
-                        or not eligible(conn, grant, now)
-                    ):
-                        raise DailyHaltError("authorization_expired_or_licence_paused")
-
             for index, dataset in enumerate(LISTS):
                 if index:
                     pause(60)  # At most one request/minute, even override=1.
@@ -322,7 +271,6 @@ def process(
                 # HTTP only via egress; must not hold an open transaction here.
                 try:
                     # T-A88 B-2: default transport lives only inside egress.mairui_get;
-                    # Selfchecks may inject a fake upstream, never a private transport import.
                     get_kwargs: dict[str, object] = {
                         "lease": lease,
                         "core": get_ingest_core(),
@@ -332,7 +280,7 @@ def process(
                         "path": PATHS[dataset],
                         "secret": secret,
                         "priority": Priority.P1,
-                        "before_send": check_grant,
+                        "before_send": lambda: _check_grant(engine, grant, b.deadline_at, clock),
                         "clock": clock,
                         "stop": stop,
                         "halt": halt,
@@ -391,6 +339,55 @@ def process(
             secret = None
             if identity is not None:
                 remove_owned(temp, identity)
+
+
+def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
+    """Classify bounded upstream evidence without retaining the response text."""
+    fields = body if isinstance(body, dict) else {}
+    message = fields.get("error", fields.get("message", fields.get("msg", body)))
+    message = message.strip().lower() if isinstance(message, str) else ""
+    value = str(fields.get("error_code", fields.get("code", "")))
+    match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
+                     r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
+    code = value if value in {"101", "102", "103"} else match[1] if match else None
+    if status == 102 or code == "102":
+        return Signal.INVALID, code
+    if status == 101 or code == "101":
+        return Signal.QUOTA, code
+    if status in (103, 429) or code == "103":
+        return Signal.IP_LIMITED, code
+    if status == 503:
+        message = re.sub(r"^503[：:\s]+", "", message)
+        if message.startswith(("redis history miss", "数据缺失", "数据不存在")):
+            return Signal.DATA_MISSING, code
+        compact = "".join(message.split())
+        if re.fullmatch(
+            r"(?:请求过于频繁|请求频率超限|请求频率过高|访问过于频繁|toomanyrequests|ratelimitexceeded|"
+            r"requeststoofrequent|(?:已?触发)?(?:单ip多线程|同一ip多线程|多ip限额)"
+            r"(?:请求|访问)?(?:限制)?(?:已触发|超限|被限流)?)"
+            r"(?:[，,。:：;；]?(?:请)?(?:稍后(?:再试|重试)|降低请求频率))?[。.!！]?", compact
+        ):
+            return Signal.RATE_LIMITED, code
+        if re.search(r"(?:未|没有|并非)(?:触发|超限|限流|超过)", compact) and re.search(
+                r"ip多线程|ip限额|频率|频繁", compact):
+            return Signal.UNKNOWN_RESPONSE, code
+    if limited(status, body):
+        return Signal.SUSPECTED_LIMIT, code
+    if status == 503:
+        return Signal.UNKNOWN_RESPONSE, code
+    if status == 0:
+        return Signal.NETWORK, code
+    # Business codes above require a structured field or an anchored error message.
+    return classify(status, {"error": ""} if "error" in fields else None), code
+
+
+def _check_grant(
+    engine: Engine, grant: Grant, deadline: dt.datetime, clock: Callable[[], dt.datetime]
+) -> None:
+    current, now = read_grant(), clock()
+    with engine.connect() as conn:
+        if current != grant or now >= deadline or not eligible(conn, grant, now):
+            raise DailyHaltError("authorization_expired_or_licence_paused")
 
 
 def tick(

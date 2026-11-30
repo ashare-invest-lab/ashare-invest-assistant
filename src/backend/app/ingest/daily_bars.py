@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict, cast
 
 from sqlalchemy.engine import Connection, Engine
 
@@ -203,6 +203,11 @@ class ResponseStopError(DailyHaltError):
                                Signal.CLIENT_ERROR, Signal.SERVER_ERROR}
 
 
+class _SendChecks(TypedDict, total=False):
+    preflight: Callable[[], None]
+    before_send: Callable[[], None]
+
+
 class MairuiDailyBarsSource:
     """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
@@ -248,8 +253,11 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    preflight=preflight,
-                    before_send=before_send or None,
+                    **cast(_SendChecks, {
+                        key: check for key, check in
+                        (("preflight", preflight), ("before_send", before_send))
+                        if check is not None
+                    }),
                 )
             finally:
                 secret = ""
