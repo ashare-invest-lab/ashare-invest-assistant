@@ -15,7 +15,7 @@ from app.config import Settings
 from app.db.engine import engine_for
 from app.db.tables.market import daily_bars, trading_calendar
 from app.ingest import daily_bars as ingest
-from app.ingest import daily_lists
+from app.ingest import daily_bars_consumer, daily_lists
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DAILY_BARS_RECOVER
@@ -81,7 +81,11 @@ def main(
             if window:
                 print(f"refused: {window}")
                 return 1
-            if daily_lists.STOP.exists() or ingest.HALT.exists() or ingest.ROUTINE_HALT.exists():
+            if (
+                daily_lists.STOP.exists() or ingest.HALT.exists() or ingest.ROUTINE_HALT.exists()
+                or daily_bars_consumer._halted(conn, True, uncertain_blocks=False)
+                or daily_bars_consumer._halted(conn, False, uncertain_blocks=False)
+            ):
                 print("refused: STOP_or_halt_present")
                 return 1
         scopes = recovery.targets(conn, day, stamp)
@@ -184,11 +188,10 @@ def main(
     try:
         jobs._push(client, DAILY_BARS_RECOVER, {
             "trade_date": day.isoformat(), "user_id": owner_id, "codes": requested,
-            "recovery": f"{recovery.TAG}:{uuid.uuid4().hex}",
-            "approved_scope": scope_sha256, "frozen_targets": scopes,
+            "recovery": recovery.TAG, "approved_scope": scope_sha256, "frozen_targets": scopes,
             "max_calls": args.max_calls,
             "approved_on": stamp.astimezone(BEIJING).date().isoformat(),
-        })
+        }, approved_at=stamp)
     finally:
         if redis_client is None:
             client.close()

@@ -540,8 +540,13 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
     return out
 
 
-def _push(r: redis.Redis, task: str, args: dict[str, Any] | None = None, attempt: int = 1) -> None:
+def _push(
+    r: redis.Redis, task: str, args: dict[str, Any] | None = None, attempt: int = 1,
+    *, approved_at: dt.datetime | None = None,
+) -> None:
     body: dict[str, Any] = {"task": task, "enqueued_at": int(time.time())}
+    if approved_at is not None:
+        body["approved_at"] = approved_at.isoformat()
     if args:
         body["args"] = args
     if attempt > 1:
@@ -594,6 +599,7 @@ def beat_slots(
 def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[tuple[str, str]]:
     """执行队列里的任务，返回 ``[(任务名, ok / failed / unknown / bad_payload)]``。"""
     from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
+    from app.marketdata.daily_bars_outbox import RECOVERY_APPROVED_AT
 
     r = client or _redis(settings)
     done: list[tuple[str, str]] = []
@@ -607,7 +613,13 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 task = str(body["task"])
                 args = dict(body.get("args") or {})
                 attempt = int(body.get("attempt", 1))
-            except (ValueError, KeyError, TypeError, AttributeError):
+                approved_at = None
+                if task == DAILY_BARS_RECOVER and "approved_at" in body:
+                    approved_at = dt.datetime.fromisoformat(body["approved_at"])
+                    if approved_at.tzinfo is None:
+                        raise ValueError("recovery approval timestamp requires a timezone")
+                    approved_at = approved_at.astimezone(dt.UTC)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
                 log.warning("worker 丢弃无法解析的任务")
                 done.append(("", "bad_payload"))
                 continue
@@ -636,11 +648,14 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 delivery_token = (
                     DELIVERY_DAY.set(enqueued_day) if enqueued_day is not None else None
                 )
+                approval_token = RECOVERY_APPROVED_AT.set(approved_at) if approved_at else None
                 try:
                     n = fn(settings, **args)
                 finally:
                     if delivery_token is not None:
                         DELIVERY_DAY.reset(delivery_token)
+                    if approval_token is not None:
+                        RECOVERY_APPROVED_AT.reset(approval_token)
                 if task == DAILY_BARS_FETCH:
                     from app.ingest.daily_bars_schedule import delay, delayed_until
 

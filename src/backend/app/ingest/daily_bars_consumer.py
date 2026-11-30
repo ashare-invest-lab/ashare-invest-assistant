@@ -61,7 +61,10 @@ def halt_file(listed: Path, is_routine: bool) -> Path:
     return listed.with_name(fetcher.ROUTINE_HALT.name) if is_routine else listed
 
 
-UNCERTAIN = outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
+UNCERTAIN = (
+    outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
+    & ((outbox.c.status == "running") | outbox.c.error_code.is_distinct_from(RECOVERY_WINDOW_HELD))
+)
 HALT_CLEARED = "daily_bars_halt_cleared"
 HALTED = (outbox.c.status == "halted") | (
     (outbox.c.status == "failed") & outbox.c.error_code.is_distinct_from(HALT_CLEARED)
@@ -145,11 +148,15 @@ def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = No
     )
 
 
-def _recovery_tag_stopped(conn: Connection, tag: object) -> bool:
+def _recovery_tag_stopped(
+    conn: Connection, tag: object, created_at: dt.datetime, run_id: uuid.UUID,
+) -> bool:
     if not isinstance(tag, str):
         return False
     stats = pipeline_runs.c.stats
     stopped = select(pipeline_runs.c.id).where(
+        pipeline_runs.c.id != run_id,
+        pipeline_runs.c.finished_at >= created_at,
         stats["recovery"]["tag"].astext == tag,
         stats.contains({"recovery_tag_stopped": True})
         | stats.contains({"recovery_hard_halt": True})
@@ -168,7 +175,7 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
         stats["unfillable_this_batch"] = unfillable
     issues = [*stats.get("issues", []), issue]
     recovery_failed = now is not None and _recovery_attempted(stats, item["attempted_at"])
-    if "recovery" in stats and (halted or issue == RECOVERY_STOPPED):
+    if "recovery" in stats and halted:
         stats["recovery_tag_stopped"] = True
         stats.pop("retry_at", None)
     if recovery_failed:
@@ -227,8 +234,12 @@ def process(
             approval = item["stats"].get("recovery")
             if "recovery" in item["stats"] and not isinstance(approval, dict):
                 return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
-            if (approval is not None and item["attempted_at"] is None
-                    and _recovery_tag_stopped(conn, approval.get("tag"))):
+            held = _held_recovery_plan(item)
+            if approval is not None and (item["attempted_at"] is None or held is not None) and (
+                _recovery_tag_stopped(
+                    conn, approval.get("tag"), item["created_at"], item["pipeline_run_id"]
+                )
+            ):
                 return _finish_with_issue(conn, item, RECOVERY_STOPPED, now)
             codes_filter = item["stats"].get("codes_filter")
             routine_stop = halt_file(halt, True) if approval is not None else None
@@ -245,15 +256,16 @@ def process(
             if skip_blocked and (stop.exists() or halt.exists()):
                 return "blocked"
             if _intent_halted(
-                conn, item, is_routine, uncertain_blocks=item["attempted_at"] is None
+                conn, item, is_routine,
+                uncertain_blocks=item["attempted_at"] is None or held is not None,
             ):
                 return "blocked" if skip_blocked else "halted"
-            if item["attempted_at"] is not None:
+            if item["attempted_at"] is not None and held is None:
                 fetcher.persist_halt(halt)
                 return _finish_with_issue(
                     conn, item, "daily_bars_uncertain_attempt_no_retry", now, halted=True
                 )
-            if _recovery_attempted(item["stats"]):
+            if held is None and _recovery_attempted(item["stats"]):
                 return _finish_with_issue(conn, item, item["error_code"] or RECOVERY_STOPPED, now)
             if stop.exists() or halt.exists():
                 fetcher.persist_halt(halt)
@@ -287,8 +299,9 @@ def process(
                 _finish_with_issue(conn, item, str(exc), clock())
                 return "failed"
             conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
-        attempted = False
-        last_reserved_position = 0
+        attempted = held is not None
+        prior_plan, charged = held if held is not None else ([], 0)
+        last_reserved_position = charged
         audit = dict(item["stats"])
         unfillable: dict[str, int] = {}
         if approval is not None:
@@ -330,8 +343,9 @@ def process(
                             if row["status"] != "done" or row["stats"].get("issues")
                         ]
                     plan = _unattempted(history, plan)
-            audit.update(plan=plan, reserved=0, settled=0)
-            position.update((tuple(page), idx + 1) for idx, page in enumerate(plan))
+            # Keep the charged prefix in the ledger while giving the fetcher only the tail.
+            audit.update(plan=[*prior_plan[:charged], *plan], reserved=charged, settled=charged)
+            position.update((tuple(page), idx) for idx, page in enumerate(plan, charged + 1))
             with engine.begin() as conn:
                 conn.execute(run_update.values(stats=audit))
             return plan
@@ -366,7 +380,9 @@ def process(
         def check_recovery_send(
             conn: Connection, current: IntentRow, grant: object, now: dt.datetime, additional: int
         ) -> None:
-            if _recovery_tag_stopped(conn, approval.get("tag")):
+            if _recovery_tag_stopped(
+                conn, approval["tag"], item["created_at"], item["pipeline_run_id"]
+            ):
                 raise DailyBarsPlanError(RECOVERY_STOPPED)
             if routine_stop is not None and routine_stop.exists():
                 raise DailyBarsPlanError("daily_bars_upstream_halted")
@@ -375,7 +391,7 @@ def process(
             assert current_page is not None  # noqa: S101 - send sets the active page.
             if code_ready(conn, current_page[0]):
                 raise fetcher.PageAlreadyReadyError
-            if not recovery.cap_available(conn, recovery.TAG, approval.get("max_calls"),
+            if not recovery.cap_available(conn, approval["tag"], approval.get("max_calls"),
                                           additional=additional):
                 raise DailyBarsPlanError(recovery.CAP_EXCEEDED)
 
@@ -504,6 +520,7 @@ def process(
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 if approval is not None:
+                    audit["recovery_tag_stopped"] = True
                     raise DailyBarsPlanError(RECOVERY_STOPPED) from None
                 with engine.connect() as conn:
                     pause = exc.until or _pause(conn, item, clock())
@@ -534,9 +551,9 @@ def process(
                 if response:
                     audit["response"] = response
                 raise UpstreamHaltError(error or "daily_bars_upstream_halted")
-            if "recovery" in audit and attempted and history_window_deferred:
-                # Close the intent while the run records only the progress already made.
-                outcome, status = "done", "partial"
+            if (approval is not None and attempted and history_window_deferred
+                    and response is None and _settled_plan(stats) is not None):
+                outcome = "pending"
                 issue = error = RECOVERY_WINDOW_HELD
                 stats["issues"] = [i for i in issues if i != "daily_bars_quota_deferred"] + [issue]
                 stats.pop("retry_at", None)
@@ -545,7 +562,7 @@ def process(
                 or (attempted and status in {"partial", "failed"})
                 or ("daily_bars_quota_deferred" in issues and not window_deferred)
             ):
-                if response is not None or error == RECOVERY_STOPPED:
+                if response is not None:
                     stats["recovery_tag_stopped"] = True
                 outcome = status = "failed"
                 issue = error = error or RECOVERY_STOPPED
@@ -578,6 +595,17 @@ def process(
                 raise UpstreamHaltError("data_licence_unavailable")
             elif window_deferred and not attempted:
                 outcome = "pending"
+            if held is not None:
+                prior = item["stats"]
+                for key in ("inserted", "unchanged", "conflicts", "missing"):
+                    stats[key] = prior.get(key, 0) + cast(int, stats[key])
+                stats["codes"] = max(prior.get("codes", 0), stats["codes"])
+                stats["issues"] = [
+                    *(i for i in prior.get("issues", []) if i != RECOVERY_WINDOW_HELD),
+                    *cast(Sequence[str], stats["issues"]),
+                ]
+                if status in {"ok", "skipped"}:
+                    status = "partial" if stats["issues"] else "ok"
             if (day, owner, window) != (
                 item["trade_date"], item["user_id"], item["window_trading_days"]
             ):
@@ -634,7 +662,8 @@ def process(
                     window_trading_days=item["window_trading_days"],
                     batch_kind=item["batch_kind"],
                     sender=send,
-                    remaining=audit.get("remaining"), save_plan=save_plan,
+                    remaining=prior_plan[charged:] if held is not None else audit.get("remaining"),
+                    save_plan=save_plan,
                     codes_filter=codes_filter,
                     universe=universe,
                     grant_reader=lambda: read(item["user_id"]),
@@ -722,13 +751,17 @@ def _resume(
         if lease is None:
             return False
         with engine.begin() as conn:
-            candidates = conn.execute(ITEMS.where(outbox.c.kind == fetcher.KIND,
+            candidates = conn.execute(ITEMS.add_columns(
+                pipeline_runs.c.finished_at.label("run_finished_at")
+            ).where(outbox.c.kind == fetcher.KIND,
                 outbox.c.status.in_(["done", "failed"]), outbox.c.error_code == RESUME_PENDING)
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
                 if "recovery" in item["stats"]:
-                    _finish_with_issue(conn, item, RECOVERY_STOPPED, clock())
+                    _finish_with_issue(
+                        conn, item, RECOVERY_STOPPED, item["run_finished_at"] or clock()
+                    )
                     continue
                 is_routine = routine(conn, item)
                 if not _halted(conn, is_routine):
@@ -826,13 +859,17 @@ def wake_delayed(
                 conn, now, item["batch_kind"], item["window_trading_days"]))), default=None)
             if until is not None and until < _cutoff(item):
                 recovery_args = {}
+                approved_at = None
                 if "recovery" in item["stats"]:
                     saved = item["stats"]["recovery"]
                     if (not isinstance(saved, dict) or not saved.get("tag")
-                            or _recovery_tag_stopped(conn, saved["tag"])):
+                            or _recovery_tag_stopped(
+                                conn, saved["tag"], item["created_at"], item["pipeline_run_id"]
+                            )):
                         continue
                     recovery_args = {k: saved[k] for k in recovery.APPROVAL_FIELDS if k in saved}
                     recovery_args["recovery"] = saved["tag"]
+                    approved_at = saved.get("approved_at")
                 # Redis is only a wakeup; either side of ZADD may fail without losing DB work.
                 with suppress(redis.RedisError):
                     delay(
@@ -850,6 +887,7 @@ def wake_delayed(
                                if "universe" in item["stats"] else {}),
                         },
                         until,
+                        approved_at=approved_at,
                     )
 
 
@@ -876,6 +914,13 @@ def _settled_plan(stats: Mapping[str, object]) -> tuple[list[list[str]], int] | 
     if (_page_list(plan) and type(reserved) is int and 0 < reserved <= len(plan)
             and type(settled) is int and settled == reserved):
         return plan, reserved
+    return None
+
+
+def _held_recovery_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
+    if (item["status"] == "pending" and item["error_code"] == RECOVERY_WINDOW_HELD
+            and item["attempted_at"] is not None and "recovery" in item["stats"]):
+        return _settled_plan(item["stats"])
     return None
 
 
@@ -1047,15 +1092,16 @@ def tick(
                 continue
             scope = routine(conn, item)
             unsent = item["attempted_at"] is None
+            held = _held_recovery_plan(item)
             if "recovery" in item["stats"] and halt_file(halt, True).exists():
                 continue
             if halt_file(halt, scope).exists() or _intent_halted(
-                conn, item, scope, uncertain_blocks=unsent
+                conn, item, scope, uncertain_blocks=unsent or held is not None
             ):
                 continue
             if stop.exists():
                 return 0
-            if not unsent or _recovery_attempted(item["stats"]):
+            if held is None and (not unsent or _recovery_attempted(item["stats"])):
                 break
             now = fetcher._stamp(clock)
             paused = _pause(conn, item, now)

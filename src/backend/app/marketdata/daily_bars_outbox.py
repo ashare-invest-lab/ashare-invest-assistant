@@ -7,6 +7,7 @@ import hashlib
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TypeGuard
 
 from sqlalchemy import Connection, Insert, event, insert, select, text, update
@@ -19,6 +20,9 @@ from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars import _approved_owners, _empty_stats, _record_run
 
 GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
+RECOVERY_APPROVED_AT: ContextVar[dt.datetime | None] = ContextVar(
+    "RECOVERY_APPROVED_AT", default=None,
+)
 
 
 def utcnow() -> dt.datetime:
@@ -151,6 +155,15 @@ def _enqueue(
         raise ValueError("window_trading_days must be positive")
     if type(batch_seq) is not int or batch_seq < 0:
         raise ValueError("batch_seq must be nonnegative")
+    stamp = now if now is not None else utcnow()
+    if stamp.tzinfo is None:
+        raise ValueError("now must include timezone")
+    approved_at = RECOVERY_APPROVED_AT.get() if recovery is not None else None
+    if approved_at is not None and (
+        approved_at > stamp
+        or approved_at.astimezone(BEIJING).date() != stamp.astimezone(BEIJING).date()
+    ):
+        return 0
     suffix = ""
     if codes is not None:
         if (
@@ -164,9 +177,9 @@ def _enqueue(
         suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
         if recovery is not None:
             suffix = f":recover={recovery}"
-    stamp = now if now is not None else utcnow()
-    if stamp.tzinfo is None:
-        raise ValueError("now must include timezone")
+            if approved_at is not None:
+                # Queue redelivery and scheduled wakes keep the original approval identity.
+                suffix += f":approved={approved_at.isoformat()}"
 
     if universe is not None:
         suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
@@ -227,9 +240,12 @@ def _enqueue(
             continue
         stats = _empty_stats(owner, window_trading_days)
         if recovery is not None:
-            stats["recovery"] = {
+            recovery_stats = {
                 **(approval or {}), "tag": recovery, "requested_at": stamp.isoformat(),
             }
+            if approved_at is not None:
+                recovery_stats["approved_at"] = approved_at.isoformat()
+            stats["recovery"] = recovery_stats
         if remaining is not None:
             stats["remaining"] = list(remaining)
         if codes is not None:
@@ -263,7 +279,7 @@ def _enqueue(
                 receipt_id=grant.receipt_id,
                 receipt_digest=grant.digest,
                 status="pending",
-                created_at=stamp,
+                created_at=approved_at or stamp,
             )
         )
         count += 1
