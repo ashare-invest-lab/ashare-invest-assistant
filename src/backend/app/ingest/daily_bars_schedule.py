@@ -40,4 +40,8 @@ def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None
         **args,
     }
     body = {"task": "daily_bars_fetch", "args": args, "enqueued_at": int(until.timestamp())}
+    if "recovery" in args:
+        body.update(task="daily_bars_recover", args={
+            key: args[key] for key in ("trade_date", "user_id", "codes", "recovery")
+        })
     client.zadd("jobs:delayed", {json.dumps(body, sort_keys=True): until.timestamp()})

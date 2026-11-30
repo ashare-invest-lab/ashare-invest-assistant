@@ -14,7 +14,7 @@ from app.db.engine import engine_for
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as bars
-from app.ingest.daily_bars_consumer import ITEMS, halt_file, routine
+from app.ingest.daily_bars_consumer import HALTED, ITEMS, halt_file, routine
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_lists import STOP
 from app.ingest.egress import single_egress
@@ -62,7 +62,7 @@ def main(
         ):
             return 0
         rows = conn.execute(
-            ITEMS.where(outbox.c.kind == bars.KIND, outbox.c.status == "halted")
+            ITEMS.where(outbox.c.kind == bars.KIND, HALTED)
             .order_by(outbox.c.id)
             .with_for_update(of=outbox)
         ).mappings()
@@ -90,7 +90,7 @@ def main(
                 return 6
             changed = conn.scalars(
                 update(outbox)
-                .where(outbox.c.id.in_(ids), outbox.c.status == "halted")
+                .where(outbox.c.id.in_(ids), outbox.c.pipeline_run_id == pipeline_runs.c.id, HALTED)
                 .returning(outbox.c.id)
                 .values(status="failed", error_code="daily_bars_halt_cleared")
             )

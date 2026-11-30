@@ -45,6 +45,7 @@ GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
+RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 
 
 class UpstreamHaltError(RuntimeError):
@@ -74,13 +75,17 @@ def halt_file(listed: Path, is_routine: bool) -> Path:
 
 
 UNCERTAIN = outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
+# A hard-stopped recovery fails its batch while retaining the separately clearable DB gate.
+HALTED = (outbox.c.status == "halted") | (
+    (outbox.c.status == "failed") & (outbox.c.error_code != "daily_bars_halt_cleared")
+    & pipeline_runs.c.stats.contains({"recovery_hard_halt": True})
+)
 
 
 def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None,
             *, uncertain_blocks: bool = True) -> bool:
-    blocked_status = outbox.c.status == "halted"
     blocked = ITEMS.where(outbox.c.kind == fetcher.KIND,
-                          blocked_status | UNCERTAIN if uncertain_blocks else blocked_status)
+                          HALTED | UNCERTAIN if uncertain_blocks else HALTED)
     if current:
         blocked = blocked.where(outbox.c.id != current)
     return any(routine(conn, row) == is_routine for row in conn.execute(blocked).mappings())
@@ -139,21 +144,35 @@ def _authorized(conn: Connection, item: IntentRow, grant: object, now: dt.dateti
     )
 
 
+def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = None) -> bool:
+    return "recovery" in stats and bool(
+        at or stats.get("reserved") or stats.get("response") or stats.get("prior_stops")
+    )
+
+
 def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
-                       now: dt.datetime | None = None, *, halted: bool = False) -> None:
+                       now: dt.datetime | None = None, *, halted: bool = False) -> str:
     run = pipeline_runs.c.id == item["pipeline_run_id"]
     stats = conn.scalar(select(pipeline_runs.c.stats).where(run))
     assert stats is not None  # noqa: S101 - item references its run.
     issues = [*stats.get("issues", []), issue]
+    recovery_failed = now is not None and _recovery_attempted(stats, item["attempted_at"])
+    if recovery_failed:
+        stats.pop("retry_at", None)
+        if issue != RECOVERY_STOPPED:
+            issues.append(RECOVERY_STOPPED)
+        if halted:
+            stats["recovery_hard_halt"] = True
     run_values: dict[str, object] = {"stats": {**stats, "issues": issues}}
     item_values: dict[str, object] = {"error_code": issue}
     if now is not None:
         run_values.update(status="failed", error=issue, finished_at=now)
         item_values.update(status="failed", finished_at=now)
-    if halted:
+    if halted and not recovery_failed:
         item_values["status"] = "halted"
     conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(**item_values))
     conn.execute(update(pipeline_runs).where(run).values(**run_values))
+    return str(item_values.get("status", item["status"]))
 
 
 def process(
@@ -197,10 +216,11 @@ def process(
                 return "blocked" if skip_blocked else "halted"
             if item["attempted_at"] is not None:
                 fetcher.persist_halt(halt)
-                _finish_with_issue(
+                return _finish_with_issue(
                     conn, item, "daily_bars_uncertain_attempt_no_retry", now, halted=True
                 )
-                return "halted"
+            if _recovery_attempted(item["stats"]):
+                return _finish_with_issue(conn, item, item["error_code"] or RECOVERY_STOPPED, now)
             if stop.exists() or halt.exists():
                 fetcher.persist_halt(halt)
                 _finish_with_issue(conn, item, "daily_bars_upstream_halted", now, halted=True)
@@ -366,7 +386,15 @@ def process(
                 if response:
                     audit["response"] = response
                 raise UpstreamHaltError(error or "daily_bars_upstream_halted")
-            if response:
+            if "recovery" in audit and (
+                response is not None or (attempted and status in {"partial", "failed"})
+                or ("daily_bars_quota_deferred" in issues and not window_deferred)
+            ):
+                outcome = status = "failed"
+                issue = error = error or RECOVERY_STOPPED
+                stats["issues"] = [*issues, RECOVERY_STOPPED]
+                stats.pop("retry_at", None)
+            elif response:
                 recognized = dt.datetime.fromisoformat(cast(str, response["recognized_at"]))
                 retry = recognized + dt.timedelta(seconds=60)
                 if response["classification"] == "quota":
@@ -399,7 +427,7 @@ def process(
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
             if (
-                (continue_batches or window_deferred)
+                "recovery" not in audit and (continue_batches or window_deferred)
                 and isinstance(issues, (list, tuple))
                 and "daily_bars_quota_deferred" in issues
             ):
@@ -472,18 +500,20 @@ def process(
             # Even a failed fsync must leave the independently committed DB stop.
             persisted = fetcher.persist_halt(halt)
             with engine.begin() as conn:
+                recovery_response = "recovery" in audit and "response" in audit
+                if recovery_response and not persisted:
+                    audit.setdefault("issues", []).append("daily_bars_halt_persist_failed")
                 if "response" in audit:
                     conn.execute(run_update.values(stats=audit))
-                _finish_with_issue(
+                return _finish_with_issue(
                     conn,
                     item,
                     (str(exc) or "daily_bars_upstream_halted")
-                    if persisted
+                    if persisted or recovery_response
                     else "daily_bars_halt_persist_failed",
                     clock(),
                     halted=True,
                 )
-            return "halted"
         except DailyBarsPlanError as exc:
             with engine.begin() as conn:
                 _finish_with_issue(conn, item, str(exc), clock())
@@ -495,10 +525,9 @@ def process(
             with engine.begin() as conn:
                 if hard_stop:
                     fetcher.persist_halt(halt)
-                _finish_with_issue(
+                return _finish_with_issue(
                     conn, item, "daily_bars_collection_failed_no_retry", clock(), halted=hard_stop,
                 )
-            return "halted" if hard_stop else "failed"
 
 
 def _resume_stopped(conn: Connection, item: RowMapping, stop: Path, halt: Path) -> bool:
@@ -536,6 +565,9 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
+                if "recovery" in item["stats"]:
+                    _finish_with_issue(conn, item, RECOVERY_STOPPED, clock())
+                    continue
                 is_routine = routine(conn, item)
                 if not _halted(conn, is_routine):
                     scoped = halt_file(halt, is_routine)
@@ -643,6 +675,8 @@ def wake_delayed(
                             "batch_seq": item["batch_seq"],
                             **({"codes": item["stats"]["codes_filter"]}
                                if "codes_filter" in item["stats"] else {}),
+                            **({"recovery": item["stats"]["recovery"]["tag"]}
+                               if "recovery" in item["stats"] else {}),
                             **({"universe": item["stats"]["universe"]}
                                if "universe" in item["stats"] else {}),
                         },
@@ -848,7 +882,7 @@ def tick(
                 continue
             if stop.exists():
                 return 0
-            if not unsent:
+            if not unsent or _recovery_attempted(item["stats"]):
                 break
             now = fetcher._stamp(clock)
             paused = _pause(conn, item, now)
