@@ -13,6 +13,8 @@ from enum import StrEnum
 
 
 class Signal(StrEnum):
+    SUSPECTED_LIMIT = "suspected_limit"
+    UNKNOWN_RESPONSE = "unknown_response"
     OK = "ok"
     INVALID = "invalid"  # 102 证书无效
     QUOTA = "quota"  # 101 当日额度用完

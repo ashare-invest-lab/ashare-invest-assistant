@@ -194,7 +194,7 @@ def test_crash_after_persisted_attempt_is_not_replayed_on_next_tick(world):
         process(world, bid, crash)
     items, runs, count = facts(world)
     assert items[0].attempted_at and items[0].status == "running" and count == 0
-    assert process(world, bid) == "failed"
+    assert process(world, bid) == "halted"
     items, runs, count = facts(world)
     assert items[0].error_code == "daily_bars_uncertain_attempt_no_retry"
     assert runs[0].status == "failed" and len(runs) == 1 and world.calls == ["uncertain"]
@@ -219,7 +219,7 @@ def test_business_failure_rolls_back_bars_and_finishes_same_run_separately(world
             raise RuntimeError("synthetic body must not enter audit error")
         return world.transport(*args)
 
-    assert process(world, queue(world), fail) == "failed"
+    assert process(world, queue(world), fail) == "halted"
     items, runs, count = facts(world)
     assert count == 0 and len(runs) == 1 and runs[0].status == "failed"
     assert items[0].error_code == "daily_bars_collection_failed_no_retry"
@@ -230,21 +230,23 @@ def test_business_failure_rolls_back_bars_and_finishes_same_run_separately(world
 def test_each_send_rechecks_stop_and_rate_limit_halts_without_continuation(world, signal):
     def send(*args):
         if isinstance(signal, str):
-            (world.root / signal).write_text("synthetic stop", encoding="utf-8")
+            (world.root / ("mairui-daily-bars-routine.HALTED" if signal == "HALTED" else signal)).write_text("synthetic stop", encoding="utf-8")
             return world.transport(*args)
         world.calls.append("limited")
         return signal, None
 
-    assert process(world, queue(world), send) == "halted"
+    expected = "halted" if isinstance(signal, str) else "failed"
+    assert process(world, queue(world), send) == expected
     assert len(world.calls) == 1
     items, runs, count = facts(world)
-    assert items[0].status == "halted" and runs[0].status == "failed" and count == 0
+    assert items[0].status == expected and runs[0].status == "failed" and count == 0
+    assert (world.root / "mairui-daily-bars-routine.HALTED").exists() == isinstance(signal, str)
 
 
 def test_halt_file_failure_remains_durable_across_the_next_consumer(world, monkeypatch):
     monkeypatch.setattr(fetcher, "persist_halt", lambda *_: False)
-    assert process(world, queue(world), lambda *_: (429, None)) == "halted"
-    assert not (world.root / "HALTED").exists()
+    assert process(world, queue(world), lambda *_: (503, None)) == "halted"
+    assert not (world.root / "mairui-daily-bars-routine.HALTED").exists()
     bid = queue(world, seq=1)
     assert process(world, bid) == "halted" and world.calls == []
     items, _, _ = facts(world)
@@ -266,7 +268,7 @@ def test_revalidate_exact_receipt_and_current_owner_status_before_attempt(world,
             conn.execute(insert(holds).values(user_id=OWNER))
     else:
         world.grant = replace(GRANT, **changes[bad])
-    assert process(world, bid) == "failed" and world.calls == []
+    assert process(world, bid) == "halted" and world.calls == []
     assert facts(world)[0][0].attempted_at is None
 
 
@@ -277,7 +279,7 @@ def test_pause_between_sends_blocks_second_attempt(world):
             conn.execute(insert(holds).values(user_id=OWNER))
         return result
 
-    assert process(world, queue(world), send) == "failed"
+    assert process(world, queue(world), send) == "halted"
     assert len(world.calls) == 1
 
 

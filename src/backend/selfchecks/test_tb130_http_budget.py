@@ -1,8 +1,8 @@
-# ruff: noqa: S101, ANN401, S603, S607, S106, PT018
+# ruff: noqa: S101, ANN401, S106, PT018
 """T-B130续C2：按Chief批准迁移至§9.3双批预算，旧场景保持。
 
 契约只读参照 ``git show 7234aa7:docs/contracts/daily-bars-source.md`` §8.1 / §8.5。
-隔离 PG：仅在 o61-pg 127.0.0.1:55461 自建临时库，用后删除。
+隔离 PG：仅在指定的 CI 实例 127.0.0.1:55432 自建临时库，用后删除。
 不连接、不删除 o53/o55/o57/o60、tt51_tpl、o61_tmp_0030。
 单 D 同步 §9.3 开放值；测试使用虚构回执和打桩 transport。
 """
@@ -17,7 +17,6 @@ import json
 import os
 import re
 import socket
-import subprocess
 import uuid
 from argparse import Namespace
 from collections.abc import Callable, Iterator
@@ -32,7 +31,7 @@ from alembic.config import Config
 from psycopg import sql
 from pydantic import SecretStr
 from sqlalchemy import create_engine, func, insert, select
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import URL, make_url
 
 from app.config import Settings
 from app.db.migration_check import BACKEND
@@ -48,12 +47,8 @@ from app.db.tables.users import users
 from app.marketdata.daily_bars import DailyBar
 from app.master.daily_delivery import DAILY_HTTP_LIMIT, live_budget_issue
 
-ISOLATED_PG_HOST = "127.0.0.1"
-PORT = 55461
-USER = "postgres"
 FORBIDDEN_DBS = frozenset({"tt51_tpl", "o61_tmp_0030"})
 _SAFE_TMP = re.compile(r"^o61_tmp_b130_[a-z0-9]+$")
-_O61 = "o61-pg"
 
 CODES = (
     "600000.SH",
@@ -68,51 +63,22 @@ AT = dt.datetime(2026, 11, 10, 15, 0, tzinfo=BEIJING)
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 
 
-def _require_o61() -> None:
-    proc = subprocess.run(
-        ["docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.fail("无法查询 docker 以核验 55461 归属")
-    hits: list[str] = []
-    for line in proc.stdout.splitlines():
-        cid, _, name = line.partition(" ")
-        inspect_p = subprocess.run(
-            ["docker", "inspect", cid], text=True, capture_output=True, check=False
-        )
-        if inspect_p.returncode != 0 or not inspect_p.stdout.strip():
-            continue
-        info = json.loads(inspect_p.stdout)[0]
-        mode = (info.get("HostConfig") or {}).get("NetworkMode")
-        cmd = " ".join(str(x) for x in (info.get("Config") or {}).get("Cmd") or [])
-        if mode == "host" and f"port={PORT}" in cmd:
-            hits.append(name.lstrip("/"))
-    if hits != [_O61]:
-        pytest.fail(f"拒绝建库：{ISOLATED_PG_HOST}:{PORT} 归属 {hits or '未知'}，须为 {_O61}")
+def _ci_url() -> URL:
+    dsn = os.environ.get("AIA_TEST_DATABASE_URL")
+    if dsn != "postgresql://aia:ci-only@127.0.0.1:55432/aia":
+        pytest.fail("需要指定的隔离 PG")
+    return make_url(dsn)
 
 
 def _admin() -> Any:
-    return psycopg.connect(
-        host=ISOLATED_PG_HOST, port=PORT, user=USER, dbname="postgres", autocommit=True
-    )
+    return psycopg.connect(_ci_url().render_as_string(hide_password=False), autocommit=True)
 
 
 def _url(dbname: str) -> URL:
-    return URL.create(
-        "postgresql+psycopg",
-        username=USER,
-        password=None,
-        host=ISOLATED_PG_HOST,
-        port=PORT,
-        database=dbname,
-    )
+    return _ci_url().set(drivername="postgresql+psycopg", database=dbname)
 
 
 def _create_temp_db() -> str:
-    _require_o61()
     name = "o61_tmp_b130_" + uuid.uuid4().hex[:10]
     assert _SAFE_TMP.fullmatch(name)
     assert name not in FORBIDDEN_DBS
@@ -594,26 +560,11 @@ def test_batch_budget_still_halts_on_stop_103_429(
             clock=lambda: dt.datetime(2026, 11, 10, 17, 20, tzinfo=BEIJING),
         )
         assert len(calls) == 2, status
-        assert halt_path.is_file(), status
+        assert not halt_path.exists(), status
         issues = _issues(db)
-        assert "daily_bars_upstream_halted" in issues
-        # 第 2 次失败，剩余 4 只（含失败那只）记 halted；已成功 1 行。
-        assert issues.count("daily_bars_upstream_halted") == 4
-        assert written == 1
-        # 下一次 tick：HALT 仍在，0 次，不重试。
-        calls2: list[Any] = []
-        again = ibars.fetch_mairui_daily_bars(
-            db,
-            trade_date=DAY,
-            user_id=OWNER,
-            transport=_ok_transport(calls2),
-            stop_path=stop_path,
-            halt_path=halt_path,
-            grant_reader=_synthetic_grant,
-            clock=lambda: dt.datetime(2026, 11, 10, 17, 20, tzinfo=BEIJING),
-        )
-        assert calls2 == [] and again == 0
-        assert "daily_bars_upstream_halted" in _issues(db)
+        assert issues == (["daily_bars_ip_limited"] if status == 103 else
+                          ["daily_bars_ip_limited", "daily_bars_existing_key"])
+        assert written == int(status == 103)  # The second round encounters the same existing key.
 
     calls_stop: list[Any] = []
     written_stop = _run(db, transport=_ok_transport(calls_stop), tmp_path=tmp_path, stop=True)

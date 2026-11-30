@@ -27,6 +27,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
 from app.db.tables.vendor import master_vendor_batches as batches
 from app.db.tables.vendor import master_vendor_list_rows as rows
+from app.ingest.upstream import Signal, classify
 from app.ingest.vault import LicenceVault, SealedLicence
 from app.master.daily_delivery import (
     APPLY,
@@ -70,6 +71,40 @@ def limited(status: int, body: object) -> bool:
     if isinstance(body, str):
         return bool(re.search(r"(?<!\d)(103|429)(?!\d)", body))
     return False
+
+
+def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
+    """Classify bounded upstream evidence without retaining the response text."""
+    fields = body if isinstance(body, dict) else {}
+    message = fields.get("error", fields.get("message", fields.get("msg", body)))
+    message = message.strip().lower() if isinstance(message, str) else ""
+    value = str(fields.get("error_code", fields.get("code", "")))
+    match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
+                     r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
+    code = value if value in {"101", "102", "103"} else match[1] if match else None
+    if status == 102 or code == "102":
+        return Signal.INVALID, code
+    if status == 101 or code == "101":
+        return Signal.QUOTA, code
+    if status in (103, 429) or code == "103":
+        return Signal.IP_LIMITED, code
+    if status == 503:
+        message = re.sub(r"^503[：:\s]+", "", message)
+        if message.startswith(("redis history miss", "数据缺失", "数据不存在")):
+            return Signal.DATA_MISSING, code
+        compact = "".join(message.split())
+        if compact.startswith(("请求过于频繁", "请求频率超限", "请求频率过高", "访问过于频繁",
+                               "单ip多线程", "同一ip多线程", "多ip限额", "toomanyrequests",
+                               "ratelimitexceeded", "requeststoofrequent")):
+            return Signal.RATE_LIMITED, code
+    if limited(status, body):
+        return Signal.SUSPECTED_LIMIT, code
+    if status == 503:
+        return Signal.UNKNOWN_RESPONSE, code
+    if status == 0:
+        return Signal.NETWORK, code
+    # Business codes above require a structured field or an anchored error message.
+    return classify(status, {"error": ""} if "error" in fields else None), code
 
 
 def credential(engine: Engine, lid: uuid.UUID) -> str:
@@ -184,7 +219,6 @@ def process(
     from app.ingest.egress import EgressDenied, mairui_get, single_egress
     from app.ingest.runtime import get_ingest_core
     from app.ingest.state import Priority
-    from app.ingest.upstream import Signal
 
     # Session lock spans reservation commits and every HTTP request. No retry.
     with single_egress(engine) as lease:
@@ -238,6 +272,17 @@ def process(
             identity = temporary(temp, secret)
             all_rows: list[dict[str, Any]] = []
             summaries = []
+            def check_grant() -> None:
+                current_grant = read_grant()
+                now = clock()
+                with engine.connect() as conn:
+                    if (
+                        current_grant != grant
+                        or now >= b.deadline_at
+                        or not eligible(conn, grant, now)
+                    ):
+                        raise DailyHaltError("authorization_expired_or_licence_paused")
+
             for index, dataset in enumerate(LISTS):
                 if index:
                     pause(60)  # At most one request/minute, even override=1.
@@ -281,6 +326,7 @@ def process(
                         "path": PATHS[dataset],
                         "secret": secret,
                         "priority": Priority.P1,
+                        "before_send": check_grant,
                         "clock": clock,
                         "stop": stop,
                         "halt": halt,
@@ -291,25 +337,14 @@ def process(
                 except EgressDenied as denied:
                     raise DailyHaltError(denied.code) from None
                 status, body = result.status, result.body
-                if result.signal == Signal.IP_LIMITED or limited(status, body):
+                if result.signal != Signal.OK:
                     with engine.begin() as conn:
-                        parent = conn.execute(
-                            select(master_runs)
-                            .where(master_runs.c.id == parent_id)
-                            .with_for_update()
-                        ).one()
-                        conn.execute(
-                            update(master_runs)
-                            .where(master_runs.c.id == parent_id)
-                            .values(
-                                stats={
-                                    **parent.stats,
-                                    "upstream_halted": True,
-                                    "halt_reason": "limit_103_or_429",
-                                }
-                            )
-                        )
-                    raise DailyHaltError("limit_103_or_429")
+                        parent = conn.execute(select(master_runs).where(
+                            master_runs.c.id == parent_id).with_for_update()).one()
+                        conn.execute(update(master_runs).where(master_runs.c.id == parent_id)
+                                     .values(stats={**parent.stats, "http_status": status,
+                                                    "stop_reason": result.signal.value}))
+                    raise DailyHaltError(result.signal.value)
                 if status != 200 or isinstance(body, dict):
                     raise DailyHaltError("upstream_failed_no_retry")
                 encoded = json.dumps(body, ensure_ascii=False)

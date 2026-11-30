@@ -8,6 +8,7 @@ from collections.abc import Callable
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
+from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
@@ -20,6 +21,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
+    "daily-bars-halt-clear": daily_bars_halt_clear_main,
     "cards-import": cards_import_main,
     "daily-bars-import-tdx": tdx_daily_main,
     "intraday-bars-import-tdx": tdx_intraday_main,

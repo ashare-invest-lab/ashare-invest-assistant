@@ -145,6 +145,9 @@ def test_only_complete_successful_code_plan_can_create_evidence(late, mode):
     assert tick(late) == 1
     items, runs, _ = facts(late)
     assert len(items) == len(runs) == 1 and not runs[0].stats.get("history_evidence")
+    if mode == "failed_page":
+        assert items[0].status == "halted" and len(late.calls) == 1
+        return
     assert "daily_bars_resume_stalled" in runs[0].stats["issues"]
 
 
@@ -220,7 +223,9 @@ def test_halted_partial_code_has_no_durable_evidence(late, signal):
     queue(late, window=5)
     assert tick(late) == 1
     items, runs, count = facts(late)
-    assert count == 0 and items[0].status == "halted" and not runs[0].stats.get("history_evidence")
+    assert items[0].status == ("halted" if isinstance(signal, str) else "failed")
+    assert not runs[0].stats.get("history_evidence")
+    assert (late.root / "HALTED").exists() == isinstance(signal, str)
     assert tick(late) == 0
 
 
@@ -238,7 +243,7 @@ def test_evidence_and_bars_rollback_together_on_terminal_update_failure(late, mo
     finally:
         event.remove(late.engine, "before_cursor_execute", fail)
     items, runs, count = facts(late)
-    assert items[0].status == "failed" and count == 0
+    assert items[0].status == "halted" and count == 0
     assert not runs[0].stats.get("history_evidence") and ready(late) is False
 
 

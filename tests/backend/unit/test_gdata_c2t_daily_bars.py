@@ -268,7 +268,10 @@ def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
 def test_source_never_retries(source, monkeypatch, status, body, signal):
     get = Mock(return_value=egress.EgressResult(status, body, signal, []))
     monkeypatch.setattr(egress, "mairui_get", get)
-    with pytest.raises(bars.DailyHaltError, match="daily_bars_upstream_failed_no_retry"):
+    expected = daily_lists.response_signal(status, body)[0]
+    if expected == Signal.OK:
+        expected = signal if signal != Signal.OK else Signal.UNKNOWN_RESPONSE
+    with pytest.raises(bars.ResponseStopError, match=f"daily_bars_{expected.value}"):
         source[0]("600000.SH", DAY, DAY)
     get.assert_called_once()
 

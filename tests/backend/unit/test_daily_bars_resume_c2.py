@@ -80,8 +80,8 @@ def test_partial_progress_can_continue_until_later_batch_stalls(batch):
     assert tick(batch) == 1 and tick(batch) == 1
     items, runs, count = runs_by_id(batch)
     assert len(items) == len(runs) == 2 and count == 1
-    assert "daily_bars_resume_stalled" in runs[items[1].pipeline_run_id].stats["issues"]
-    assert batch.calls == CODES[:3] + CODES[1:4]
+    assert runs[items[1].pipeline_run_id].stats["missing"] == 2
+    assert batch.calls == CODES
     assert tick(batch) == 0
 
 
@@ -92,7 +92,7 @@ def test_halt_never_creates_continuation(batch, signal):
     def send(code, start, end):
         if len(batch.calls) == 1:
             if isinstance(signal, str):
-                (batch.root / signal).touch()
+                (batch.root / ("mairui-daily-bars-routine.HALTED" if signal == "HALTED" else signal)).touch()
             else:
                 batch.calls.append(code)
                 return signal, None
@@ -102,7 +102,15 @@ def test_halt_never_creates_continuation(batch, signal):
     queue(batch)
     assert tick(batch) == 1
     items, runs, count = facts(batch)
-    assert len(items) == len(runs) == 1 and items[0].status == "halted" and count == 0
+    assert len(items) == len(runs) == 1
+    if isinstance(signal, int):
+        assert items[0].status == "failed" and count == 1
+        assert tick(batch, clock=lambda: NOW + dt.timedelta(seconds=59)) == 0
+        assert not (batch.root / "mairui-daily-bars-routine.HALTED").exists()
+        assert tick(batch, clock=lambda: NOW + dt.timedelta(seconds=60)) == 1
+        assert batch.calls == CODES and facts(batch)[0][1].batch_seq == 1
+        return
+    assert items[0].status == "halted" and count == 0
     assert tick(batch) == 0 and len(batch.calls) == 2
 
 
@@ -347,14 +355,19 @@ def test_expiry_never_bypasses_original_run_owner_identity_guard(batch):
 
 def test_do_nothing_on_future_rows_is_not_new_readiness_progress(batch):
     from app.db.tables.market import daily_bars
-    from sqlalchemy import update
-    first = queue(batch)
-    assert process(batch, first) == "done" and facts(batch)[2] == 3
+    from app.marketdata.daily_bars import DailyBarsResult, upsert_daily_bars
+    # Synthetic future rows in this isolated DB predate the intent. No matching HTTP attempts.
+    future = NOW + dt.timedelta(days=1)
     with batch.engine.begin() as conn:
-        conn.execute(update(daily_bars).values(fetched_at=NOW + dt.timedelta(days=1)))
-    queue(batch, seq=1)
+        upsert_daily_bars(conn, DailyBarsResult(bars=tuple(
+            batch.transport(code, DAY, DAY)[1] for code in CODES[:3])),
+            source="mairui", licence_id=batch.grant.licence_id, fetched_at=future)
+    batch.calls.clear()
+    queue(batch)
     assert tick(batch) == 1
     items, runs, count = runs_by_id(batch)
-    assert len(items) == len(runs) == 2 and count == 3
-    assert "daily_bars_resume_stalled" in runs[items[1].pipeline_run_id].stats["issues"]
-    assert batch.calls == CODES[:3] * 2 and tick(batch) == 0
+    assert len(items) == len(runs) == 1 and count == 3
+    assert "daily_bars_resume_stalled" in runs[items[0].pipeline_run_id].stats["issues"]
+    assert batch.calls == CODES[:3] and tick(batch) == 0
+    with batch.engine.connect() as conn:
+        assert set(conn.scalars(select(daily_bars.c.fetched_at))) == {future}
