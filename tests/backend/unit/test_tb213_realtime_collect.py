@@ -5,16 +5,28 @@ from __future__ import annotations
 import datetime as dt
 import http.client
 import json
+import os
 import socket
 import ssl
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
-from app.ingest import egress, netguard
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, delete, insert
+from sqlalchemy.engine import make_url
+
+from app.config import load_yaml_dir
+from app.config_files import IngestLicences
+from app.db.tables.licences import user_data_licences
+from app.db.tables.users import users
+from app.ingest.core import IngestCore
+from app.ingest.runtime import get_ingest_core, set_ingest_core
 from app.marketdata import realtime_collect
 from app.workers import jobs
 
@@ -624,27 +636,63 @@ def test_each_batch_refreshes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def live_collection(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, list[str]]:
+def live_collection(
+    monkeypatch: pytest.MonkeyPatch, repo_root: Path
+) -> Iterator[tuple[Engine, list[str]]]:
+    pg_url = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not pg_url:
+        pytest.skip("live collection requires AIA_TEST_DATABASE_URL for isolated PostgreSQL")
+
+    cfg = IngestLicences.model_validate(load_yaml_dir(repo_root / "config")["ingest"]["licences"])
+    alembic = Config(str(repo_root / "src" / "backend" / "alembic.ini"))
+    alembic.cmd_opts = SimpleNamespace(x=[f"url={pg_url}"])
+    command.upgrade(alembic, "head")
+
     codes = [f"990{i:03d}.SH" for i in range(21)]
-    engine = Mock()
-    engine.begin.return_value = _Context(engine.connection)
     clock = SimpleNamespace(trade_date=NOW.date(), session=SimpleNamespace(value="morning"))
-    core = Mock()
-    core.next_call.side_effect = lambda _now: SimpleNamespace(
-        licence_id=LICENCE, item=core.submit.call_args.args[-1]
-    )
-    core.complete.return_value = []
     monkeypatch.setattr(realtime_collect, "verification_is_offline", lambda: False)
     monkeypatch.setattr(realtime_collect, "_open_clock", lambda *_args: clock)
     monkeypatch.setattr(realtime_collect, "active_licence_id", lambda *_args: LICENCE)
     monkeypatch.setattr(realtime_collect, "_owned_codes", lambda *_args: codes)
-    monkeypatch.setattr(realtime_collect, "get_ingest_core", lambda: core)
-    monkeypatch.setattr(realtime_collect, "single_egress", lambda _engine: _Context(object()))
     monkeypatch.setattr(realtime_collect, "_write_rows", lambda _conn, rows, _batch: len(rows))
-    monkeypatch.setattr(egress, "_lease_is_valid", lambda *_args: True)
-    monkeypatch.setattr(egress, "_admit", lambda **_kwargs: (None, None, None))
-    monkeypatch.setattr(netguard, "egress_window", lambda *_args: _Context(None))
-    return engine, codes
+
+    previous_core = get_ingest_core()
+    engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
+    try:
+        # Seed only the synthetic identity and licence in the isolated test database.
+        with engine.begin() as conn:
+            conn.execute(delete(user_data_licences).where(user_data_licences.c.id == LICENCE))
+            conn.execute(delete(users).where(users.c.id == OWNER))
+            conn.execute(
+                insert(users).values(
+                    id=OWNER,
+                    username="tb213_synthetic_user",
+                    password_hash="synthetic-password-hash",
+                    role="user",
+                    status="approved",
+                )
+            )
+            conn.execute(
+                insert(user_data_licences).values(
+                    id=LICENCE,
+                    user_id=OWNER,
+                    status="active",
+                    ciphertext=b"\x00",
+                    licence_hmac=uuid.uuid4().bytes,
+                    seal_key_version=1,
+                    tier="annual",
+                )
+            )
+        try:
+            set_ingest_core(IngestCore(cfg=cfg, engine=engine))
+            yield engine, codes
+        finally:
+            set_ingest_core(previous_core)
+            with engine.begin() as conn:
+                conn.execute(delete(user_data_licences).where(user_data_licences.c.id == LICENCE))
+                conn.execute(delete(users).where(users.c.id == OWNER))
+    finally:
+        engine.dispose()
 
 
 def _quote_batch(codes: list[str]) -> list[dict[str, str]]:
@@ -652,7 +700,7 @@ def _quote_batch(codes: list[str]) -> list[dict[str, str]]:
 
 
 def test_live_get_target_separates_credential_and_batch_query(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, live_collection: tuple[Mock, list[str]]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, live_collection: tuple[Engine, list[str]]
 ) -> None:
     engine, codes = live_collection
     batches = [codes[:20], codes[20:]]
@@ -668,16 +716,17 @@ def test_live_get_target_separates_credential_and_batch_query(
     monkeypatch.setattr(socket, "socket", Mock())
     monkeypatch.setattr(ssl, "create_default_context", Mock())
     monkeypatch.setattr(http.client, "HTTPSConnection", Mock(return_value=client))
-    result = realtime_collect.collect_realtime_quotes(
-        engine.connection,
-        Mock(realtime_quotes_source="mairui"),
-        owner=OWNER,
-        now=NOW,
-        secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
-        engine=engine,
-        stop=tmp_path / "STOP",
-        halt=tmp_path / "HALT",
-    )
+    with engine.connect() as conn:
+        result = realtime_collect.collect_realtime_quotes(
+            conn,
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=tmp_path / "HALT",
+        )
 
     assert result == len(codes)
     assert client.request.call_count == 2
@@ -695,7 +744,7 @@ def test_live_get_target_separates_credential_and_batch_query(
 def test_live_two_argument_transport_receives_synthetic_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    live_collection: tuple[Mock, list[str]],
+    live_collection: tuple[Engine, list[str]],
     mock_transport: bool,
 ) -> None:
     engine, codes = live_collection
@@ -708,17 +757,18 @@ def test_live_two_argument_transport_receives_synthetic_path(
         stock_codes = parse_qs(urlsplit(path).query)["stock_codes"][0]
         return 200, _quote_batch(stock_codes.split(","))
 
-    result = realtime_collect.collect_realtime_quotes(
-        engine.connection,
-        Mock(realtime_quotes_source="mairui"),
-        owner=OWNER,
-        now=NOW,
-        transport=Mock(side_effect=send) if mock_transport else send,
-        secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
-        engine=engine,
-        stop=tmp_path / "STOP",
-        halt=tmp_path / "HALT",
-    )
+    with engine.connect() as conn:
+        result = realtime_collect.collect_realtime_quotes(
+            conn,
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            transport=Mock(side_effect=send) if mock_transport else send,
+            secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=tmp_path / "HALT",
+        )
 
     assert result == len(codes)
     assert calls == [
