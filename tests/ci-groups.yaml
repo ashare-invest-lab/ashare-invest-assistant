@@ -226,3 +226,5 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c3_report_close_pg.py", "group": "serial_pg", "keywords": ["loopback test PostgreSQL", "CREATE DATABASE per case", "synthetic daily bars"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_routine_1130_rec.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_halt.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "isolated HALT"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_recover_552.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_recover_552_wake.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
