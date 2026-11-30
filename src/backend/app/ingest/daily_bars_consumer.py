@@ -1,4 +1,4 @@
-"""DB-owned daily-bar consumer. No Redis dependency or default live transport.
+"""DB-owned daily-bar consumer with no default live transport.
 
 Windows use real open days and an explicitly verified page size. The tick
 coordinates durable quota continuation; process remains a single-batch primitive.
@@ -7,6 +7,7 @@ coordinates durable quota continuation; process remains a single-batch primitive
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -42,11 +43,13 @@ from app.marketdata import daily_bars_outbox as intents
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
 from app.master.vendor import licence_available
+from app.notify.transport import publish
 
 GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
+log = logging.getLogger(__name__)
 
 
 class UpstreamHaltError(RuntimeError):
@@ -798,10 +801,40 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
     return count
 
 
+def _publish_routine_close(
+    engine: Engine, client: redis.Redis, item: RowMapping, now: dt.datetime
+) -> None:
+    with engine.connect() as conn:
+        run = conn.execute(
+            select(pipeline_runs.c.status, pipeline_runs.c.stats["inserted"].as_integer())
+            .where(pipeline_runs.c.id == item["pipeline_run_id"])
+        ).one()
+    status, inserted = run
+    if status not in {"ok", "partial"} or not inserted:
+        return
+    close_at = dt.datetime.combine(item["trade_date"], dt.time(15), BEIJING)
+    try:
+        publish(
+            client,
+            item["user_id"],
+            "data_status",
+            {
+                "dataset": "daily_bars",
+                "data_status": "fresh" if status == "ok" else "partial",
+                "data_as_of": close_at.isoformat(),
+            },
+            now,
+            f"daily-close:{item['id']}",
+        )
+    except redis.RedisError as exc:
+        log.warning("daily_bars_close_publish_failed: %s", type(exc).__name__)
+
+
 def tick(
     engine: Engine,
     *,
     redis_client: redis.Redis | None = None,
+    sse_client: redis.Redis | None = None,
     transport: fetcher.Transport | None = None,
     grant_reader: GrantReader | None = None,
     clock: fetcher.Clock = lambda: dt.datetime.now(dt.UTC),
@@ -857,6 +890,9 @@ def tick(
         skip_blocked=True,
     )
     if result == "done":
+        # The consumer has committed the bars and released the egress lock.
+        if scope and sse_client is not None:
+            _publish_routine_close(engine, sse_client, item, clock())
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):
             _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import psycopg
 import pytest
+from redis import ConnectionError as RedisConnectionError
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.market import daily_bars, trading_calendar
@@ -350,6 +351,7 @@ def test_heartbeat_hooks_only_matching_source_with_zero_default_io(monkeypatch, 
 
     def observed_tick(arg, **kwargs):
         assert isinstance(kwargs["transport"], fetcher.MairuiDailyBarsSource)
+        assert kwargs["sse_client"] is client
         assert arg is engine
         events.append("bars")
         return actual_tick(arg, **kwargs)
@@ -386,3 +388,51 @@ def test_tick_consumes_durable_pending_without_a_redis_delivery(world):
         == 1
     )
     assert process(world, bid) == "noop" and world.calls == CODES
+
+
+@pytest.mark.parametrize("case", ["new", "unchanged", "backfill", "upstream_failure", "redis_failure"])
+def test_tick_notifies_owner_only_after_a_routine_close_is_committed(world, monkeypatch, caplog, case):
+    module = implementation()
+    client = object()
+    published = []
+    if case == "unchanged":
+        assert process(world, queue(world)) == "done"
+    bid = queue(
+        world,
+        seq=int(case == "unchanged"),
+        window=1 if case == "backfill" else None,
+        kind="backfill" if case == "backfill" else "daily",
+    )
+
+    def publish(target, owner, kind, data, at, token):
+        assert target is client
+        items, runs, count = facts(world)
+        assert count == len(CODES) and items[-1].status == "done" and runs[-1].status == "ok"
+        published.append((owner, kind, data, at, token))
+        if case == "redis_failure":
+            raise RedisConnectionError()
+
+    monkeypatch.setattr(module, "publish", publish)
+    options = {
+        "sse_client": client,
+        "transport": (lambda *args: (503, None)) if case == "upstream_failure" else world.transport,
+        "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW,
+        "stop": world.root / "STOP",
+        "halt": world.root / "HALTED",
+    }
+    assert module.tick(world.engine, **options) == 1
+    assert module.tick(world.engine, **options) == 0
+    if case in {"new", "redis_failure"}:
+        assert published == [(
+            OWNER,
+            "data_status",
+            {"dataset": "daily_bars", "data_status": "fresh", "data_as_of": f"{DAY}T15:00:00+08:00"},
+            NOW,
+            f"daily-close:{bid}",
+        )]
+        assert facts(world)[0][0].status == "done"
+    else:
+        assert published == []
+    if case == "redis_failure":
+        assert "daily_bars_close_publish_failed: ConnectionError" in caplog.text
