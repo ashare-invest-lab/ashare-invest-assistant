@@ -21,7 +21,7 @@ describe('quoteCloseTag', () => {
     expect(quoteCloseTag('stale', close, close, { now: 'abc' })).toBeNull();
   });
 
-  it('状态不是 stale、行情时点无效或是盘中行情时不显示收盘标签', () => {
+  it('fresh 行未过期、行情时点无效或是盘中行情时不显示收盘标签', () => {
     expect(quoteCloseTag('fresh', close, close, { now: '2026-11-02T15:01:00+08:00' })).toBeNull();
     expect(quoteCloseTag('stale', 'abc', close, { now: close })).toBeNull();
     expect(quoteCloseTag('stale', beforeClose, close, { now: close })).toBeNull();
@@ -29,11 +29,32 @@ describe('quoteCloseTag', () => {
 
   it('行情时点、数据时间和观察时点同为收盘时点时显示标签', () => {
     expect(quoteCloseTag('stale', close, close, { now: close })).toBe('收盘价·11-02');
+    expect(quoteCloseTag('stale', '2026-11-02T15:00+08:00', '2026-11-02T07:00Z', { now: close })).toBe('收盘价·11-02');
   });
 
-  it('仅含日期的 data_as_of 沿用 quoteTime 的解析结果', () => {
+  it('服务端时钟判为过期的 fresh 行在收盘行情已可见时显示标签', () => {
+    vi.setSystemTime(new Date(beforeClose));
+    const freshness = { now: '2026-11-03T15:01:00+08:00', session: 'closed', tradeDate: '2026-11-03' };
+    expect(quoteCloseTag('fresh', close, beforeClose, freshness)).toBeNull();
+    expect(quoteCloseTag('fresh', close, close, freshness)).toBe('收盘价·11-02');
+  });
+
+  it('仅含日期的 t 或 data_as_of 不显示收盘标签', () => {
     const freshness = { now: '2026-11-03T12:00:00+08:00' };
-    expect(quoteCloseTag('stale', close, '2026-11-03', freshness)).toBe('收盘价·11-02');
+    expect(quoteCloseTag('stale', '2026-11-02', close, freshness)).toBeNull();
     expect(quoteCloseTag('stale', close, '2026-11-02', freshness)).toBeNull();
+    expect(quoteCloseTag('stale', close, '2026-11-03', freshness)).toBeNull();
+  });
+
+  it.each([
+    { field: 't', t: '2026-11-31T07:00:00Z', dataAsOf: '2026-12-01T07:00:00Z' },
+    { field: 'data_as_of', t: '2026-12-01T07:00:00Z', dataAsOf: '2026-11-31T07:00:00Z' },
+  ])('$field 为不存在的 2026-11-31 时不显示收盘标签', ({ t, dataAsOf }) => {
+    expect(quoteCloseTag('stale', t, dataAsOf, { now: '2026-12-01T15:01:00+08:00' })).toBeNull();
+  });
+
+  it('data_as_of 缺少时区偏移时不显示收盘标签', () => {
+    const freshness = { now: '2026-11-04T15:00:00+08:00' };
+    expect(quoteCloseTag('stale', close, '2026-11-03T12:00:00', freshness)).toBeNull();
   });
 });
