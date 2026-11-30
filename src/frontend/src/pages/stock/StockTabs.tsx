@@ -86,8 +86,29 @@ export function FinancialsTab({ code }: { code: string }) {
 }
 
 // ---------------- 资金流 ---------------- // 契约 v0.2.7 §5.1 FundFlowDay（分档可为 null；is_final=false 为盘中未定稿）
-const sum = (xs: FundFlowDay[]) => xs.reduce((a, x) => a + (x.main_net === null ? 0 : Number(x.main_net)), 0);
-const amtCell = (v: string | null) => <span className={`mono ${pctClass(v)}`}>{v === null ? '—' : (Number(v) > 0 ? '+' : '') + fmtAmount(v)}</span>;
+const amtCell = (v: string | number | null) => <span className={`mono ${pctClass(v)}`}>{v === null ? '—' : (Number(v) > 0 ? '+' : '') + fmtAmount(v)}</span>;
+
+function FundFlowSummary({ code, days, label, items }: {
+  code: string; days: number; label: string; items: FundFlowDay[];
+}) {
+  // 停牌等日期可以不出行。60 日返回不足时，短窗的起点不能按返回行数倒推。
+  const needsShortWindow = days < 60 && items.length > 0 && items.length < 60;
+  const query = useFundFlows(code, days, needsShortWindow);
+  const rows = needsShortWindow ? query.data?.items : items.slice(-days);
+  if (!rows) return <div><label>{label}</label><span>{query.isError ? '读取失败' : '加载中…'}</span></div>;
+
+  const values = rows.map(row => row.main_net).filter(value => value !== null);
+  const total = values.length ? values.reduce((sum, value) => sum + Number(value), 0) : null;
+  return (
+    <div>
+      <label>{label}</label>
+      <b>{amtCell(total)}</b>
+      {values.length > 0 && values.length < days && (
+        <div className="muted small">部分合计（{values.length}/{days} 天）</div>
+      )}
+    </div>
+  );
+}
 
 export function FundFlowTab({ code }: { code: string }) {
   const q = useFundFlows(code, 60);
@@ -117,15 +138,9 @@ export function FundFlowTab({ code }: { code: string }) {
       {/* v0.2.8：ETF 等没有资金流时显示“不适用”，不画 0 值统计与空图 */}
       {isNotApplicable(d.gaps) && d.items.length === 0 ? <div className="loading-box" data-testid="flow-empty">{NOT_APPLICABLE_TEXT}</div> : (<>
       <div className="flow-stats">
-        {[['近 5 日主力净流入', 5], ['近 20 日', 20], ['近 60 日', 60]].map(([label, n]) => {
-          const v = sum(d.items.slice(-Number(n)));
-          return (
-            <div key={label}>
-              <label>{label}</label>
-              <b className={`mono ${pctClass(v)}`}>{(v > 0 ? '+' : '') + fmtAmount(v)}</b>
-            </div>
-          );
-        })}
+        <FundFlowSummary code={code} days={5} label="近 5 日主力净流入" items={d.items} />
+        <FundFlowSummary code={code} days={20} label="近 20 日" items={d.items} />
+        <FundFlowSummary code={code} days={60} label="近 60 日" items={d.items} />
       </div>
       <div className="flow-grid">
         <div className="chart-wrap" style={{ height: 260 }}>
