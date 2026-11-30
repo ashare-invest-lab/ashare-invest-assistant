@@ -27,6 +27,7 @@ from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest.daily_bars_plan import BEIJING
+from app.ingest.daily_bars_routine import ITEMS
 from app.marketdata import daily_bars as market
 from app.marketdata import daily_bars_recovery as rules
 from app.marketdata.daily_bars_outbox import enqueue
@@ -363,7 +364,7 @@ def test_original_identity_matches_routine_definition(
                 else {"idempotency_key": "fictional-nonroutine"}
             )
             conn.execute(update(outbox).values(**changes))
-        (intent,) = conn.execute(consumer.ITEMS).mappings()
+        (intent,) = conn.execute(ITEMS).mappings()
         is_routine = consumer.routine(conn, intent)
         assert is_routine is expected_routine
         original = is_routine and "recovery" not in intent["stats"]
