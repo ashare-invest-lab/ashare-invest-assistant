@@ -93,10 +93,16 @@ def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
         if message.startswith(("redis history miss", "数据缺失", "数据不存在")):
             return Signal.DATA_MISSING, code
         compact = "".join(message.split())
-        if compact.startswith(("请求过于频繁", "请求频率超限", "请求频率过高", "访问过于频繁",
-                               "单ip多线程", "同一ip多线程", "多ip限额", "toomanyrequests",
-                               "ratelimitexceeded", "requeststoofrequent")):
+        if re.fullmatch(
+            r"(?:请求过于频繁|请求频率超限|请求频率过高|访问过于频繁|toomanyrequests|ratelimitexceeded|"
+            r"requeststoofrequent|(?:已?触发)?(?:单ip多线程|同一ip多线程|多ip限额)"
+            r"(?:请求|访问)?(?:限制)?(?:已触发|超限|被限流)?)"
+            r"(?:[，,。:：;；]?(?:请)?(?:稍后(?:再试|重试)|降低请求频率))?[。.!！]?", compact
+        ):
             return Signal.RATE_LIMITED, code
+        if re.search(r"(?:未|没有|并非)(?:触发|超限|限流|超过)", compact) and re.search(
+                r"ip多线程|ip限额|频率|频繁", compact):
+            return Signal.UNKNOWN_RESPONSE, code
     if limited(status, body):
         return Signal.SUSPECTED_LIMIT, code
     if status == 503:

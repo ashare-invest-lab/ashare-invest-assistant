@@ -22,7 +22,7 @@ from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
-from app.ingest import daily_bars_plan, ip_limit, runtime
+from app.ingest import daily_bars_plan, egress, ip_limit, runtime
 from app.ingest.daily_bars_plan import (
     BEIJING,
     DailyBarsPlanError,
@@ -41,6 +41,7 @@ from app.master.vendor import licence_available
 
 GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 RESUME_PENDING = "daily_bars_resume_pending"
+RESUME_STALLED = "daily_bars_resume_stalled"
 
 
 class UpstreamHaltError(RuntimeError):
@@ -72,8 +73,11 @@ def halt_file(listed: Path, is_routine: bool) -> Path:
 UNCERTAIN = outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
 
 
-def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None) -> bool:
-    blocked = ITEMS.where(outbox.c.kind == fetcher.KIND, (outbox.c.status == "halted") | UNCERTAIN)
+def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None,
+            *, uncertain_blocks: bool = True) -> bool:
+    blocked_status = outbox.c.status == "halted"
+    blocked = ITEMS.where(outbox.c.kind == fetcher.KIND,
+                          blocked_status | UNCERTAIN if uncertain_blocks else blocked_status)
     if current:
         blocked = blocked.where(outbox.c.id != current)
     return any(routine(conn, row) == is_routine for row in conn.execute(blocked).mappings())
@@ -283,13 +287,14 @@ def process(
 
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, window_deferred
+            cutoff = _cutoff(item)
             with engine.begin() as conn:
                 current = conn.execute(select(outbox).where(outbox.c.id == item_id)
                                        .with_for_update()).mappings().one()
                 grant = read(item["user_id"])
                 now = fetcher._stamp(clock)
                 if (now.astimezone(BEIJING).date() != item["created_at"].astimezone(BEIJING).date()
-                        or (not attempted and now >= _cutoff(item))):
+                        or now >= cutoff):
                     raise DailyBarsPlanError("daily_bars_batch_expired")
                 if stop.exists() or halt.exists() or _halted(conn, is_routine, item_id):
                     raise UpstreamHaltError()
@@ -314,6 +319,13 @@ def process(
                     run_update.values(stats=pipeline_runs.c.stats.concat({"reserved": cursor}))
                 )
             attempted = True
+            with engine.connect() as conn:
+                if _halted(conn, is_routine, item_id) or not egress._lease_is_valid(lease):
+                    raise UpstreamHaltError()
+            if stop.exists() or halt.exists():
+                raise UpstreamHaltError()
+            if fetcher._stamp(clock) >= cutoff:
+                raise DailyBarsPlanError("daily_bars_batch_expired")
 
         def send(
             code: str, start: dt.date, end: dt.date
@@ -406,7 +418,7 @@ def process(
                     for code in unready
                 )
                 if not resume_pending:
-                    stats = {**stats, "issues": [*issues, "daily_bars_resume_stalled"]}
+                    stats = {**stats, "issues": [*issues, RESUME_STALLED]}
                     conn.execute(
                         update(pipeline_runs)
                         .where(pipeline_runs.c.id == item["pipeline_run_id"])
@@ -699,11 +711,9 @@ def _unattempted(history: Sequence[RowMapping], candidates: list[list[str]]) -> 
 def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                         clock: fetcher.Clock, stop: Path, halt: Path) -> int:
     now = fetcher._stamp(clock).astimezone(BEIJING)
-    if (
-        not dt.time(19) <= now.time() < daily_bars_plan.BACKFILL_LATEST_START
-        or stop.exists()
-        or halt.exists()
-    ):
+    if stop.exists() or halt.exists():
+        return 0
+    if not dt.time(19) <= now.time() < daily_bars_plan.BACKFILL_LATEST_START:
         return 0
     count = 0
     with single_egress(engine) as lease, engine.begin() as conn:
@@ -722,43 +732,36 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
             if not history:
                 continue
             row = history[0]
+            stats = row["stats"]
+            original = stats["plan"] if stats.get("plan") is not None else stats.get("remaining")
+            stalled = row["status"] == "done" and (
+                row["error_code"] == RESUME_STALLED or RESUME_STALLED in stats.get("issues", [])
+            )
             if (
-                row["created_at"].astimezone(BEIJING).date() >= now.date()
+                not original or row["created_at"].astimezone(BEIJING).date() >= now.date()
                 or any(
                     r["status"] in {"pending", "running", "halted"}
                     or r["error_code"] == RESUME_PENDING
                     for r in history
                 )
-                or row["error_code"]
-                not in {
-                    "daily_bars_batch_expired",
-                    "daily_bars_halt_cleared",
-                    "daily_bars_data_missing",
-                    "daily_bars_quota",
-                }
+                or (not stalled and row["error_code"] not in {
+                    "daily_bars_batch_expired", "daily_bars_halt_cleared",
+                    "daily_bars_data_missing", "daily_bars_quota",
+                })
                 or not conn.scalar(
                     select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
                 )
             ):
                 continue
-            grant = (
-                grant_reader(owner)
-                if grant_reader
-                else fetcher.read_daily_bars_grant(now=now, user_id=owner)
-            )
+            grant = grant_reader(owner) if grant_reader else fetcher.read_daily_bars_grant(
+                now=now, user_id=owner)
             if not valid_grant(grant, owner, now):
                 continue
             current = {**row, "source_licence_id": grant.licence_id, "receipt_id": grant.receipt_id,
                        "receipt_digest": grant.digest}
             if _pause(conn, current, now) or not _authorized(conn, current, grant, now):
                 continue
-            codes = fetcher.listed_sh_sz_history_codes(conn, day)
-            eligible = set(codes)
-            original = row["stats"].get("plan", row["stats"].get("remaining"))
-            if original is None:
-                if row["attempted_at"] is not None:
-                    continue
-                original = [[code, day.isoformat(), day.isoformat()] for code in codes]
+            eligible = set(fetcher.listed_sh_sz_history_codes(conn, day))
             remaining = [
                 page
                 for page in _unattempted(history, original)
@@ -808,50 +811,32 @@ def tick(
         return 0
     if redis_client is not None:
         wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
-    item_id = None
     with engine.connect() as conn:
-        items = (
-            conn.execute(
-                ITEMS
-                .where(
-                    outbox.c.kind == fetcher.KIND,
-                    outbox.c.status.in_(["pending", "running"]),
-                )
-                .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
-            )
-            .mappings()
-            .all()
-        )
-        for item in items:
+        pending = ITEMS.where(
+            outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
+        ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
+        for item in conn.execute(pending).mappings():
             if batch_budget(item["batch_kind"]).kind == "unset":
                 continue
-            if item["attempted_at"] is not None:
-                item_id = item["id"]
-                break
             scope = routine(conn, item)
-            if _halted(conn, scope):
+            unsent = item["attempted_at"] is None
+            if halt_file(halt, scope).exists() or _halted(conn, scope, uncertain_blocks=unsent):
                 continue
-            stamp = fetcher._stamp(clock)
-            paused = _pause(conn, item, stamp)
-            until = None
-            if max(stamp, paused or stamp) < _cutoff(item):
-                until = paused or delayed_until(
-                    conn, stamp, item["batch_kind"], item["window_trading_days"]
-                )
-            scoped = halt_file(halt, scope)
-            if until and not (stop.exists() or scoped.exists()):
-                continue
-            if not scoped.exists():
-                item_id = item["id"]
+            if not unsent or stop.exists():
                 break
-            if item_id is None:
-                item_id = item["id"]
-    if item_id is None:
-        return 0
+            now = fetcher._stamp(clock)
+            paused = _pause(conn, item, now)
+            if max(now, paused or now) < _cutoff(item) and (
+                paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
+            ):
+                continue
+            break
+        else:
+            return 0
     result = daily_bars_seam(
         process,
         engine,
-        item_id,
+        item["id"],
         sender=transport,
         grant_reader=grant_reader,
         clock=clock,

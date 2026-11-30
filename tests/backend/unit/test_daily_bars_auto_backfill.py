@@ -25,6 +25,13 @@ from tests.backend.unit.test_daily_bars_consumer_c2 import (
 )
 
 
+def dispatch_core():
+    core = Mock()
+    core.next_call.side_effect = lambda _: SimpleNamespace(
+        licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1])
+    return core
+
+
 def paced_batch(url, root, origin, paths, cross_gate=False):
     engine = create_engine(url)
     elapsed, starts = [origin], []
@@ -32,9 +39,7 @@ def paced_batch(url, root, origin, paths, cross_gate=False):
         elapsed[0] += seconds
         if cross_gate:
             (root / "STOP").touch()
-    core = Mock()
-    core.next_call.side_effect = lambda _: SimpleNamespace(
-        licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1])
+    core = dispatch_core()
     with pytest.MonkeyPatch.context() as patch, egress.single_egress(engine) as lease:
         patch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=sleep))
         patch.setattr(egress, "_admit", lambda **_: (None, None, None))
@@ -65,10 +70,14 @@ def test_adapter_min_interval_2s(world):
     (200, {"error": "row 429 missing"}, "suspected_limit", None),
     (503, {"error": "请求过于频繁"}, "rate_limited", None),
     (503, "redis history miss", "data_missing", None), (503, None, "unknown_response", None),
-    (500, None, "server_error", None), (101, None, "quota", None), (102, None, "invalid", None),
+    (503, "单IP多线程限制未触发", "unknown_response", None),
+    (503, "并未触发单IP多线程（429）", "unknown_response", None),
+    (503, "单IP多线程限制已触发，请稍后再试", "rate_limited", None),
+    (502, "Bad Gateway", "server_error", None), (500, None, "server_error", None),
+    (101, None, "quota", None), (102, None, "invalid", None),
 ])
 def test_response_stops_once_and_preserves_evidence(world, status, body, category, code):
-    hard = category in {"unknown_response", "invalid"}
+    hard = category in {"unknown_response", "invalid", "server_error"}
     result = process(world, queue(world), lambda *a: (world.calls.append(a) or status, body))
     assert result == ("halted" if hard else "failed")
     (item,), (run,), count = facts(world)
@@ -77,27 +86,36 @@ def test_response_stops_once_and_preserves_evidence(world, status, body, categor
                                          classification=category, recognized_at=NOW.isoformat())
     assert run.stats["reserved"] == 1 and run.stats["plan"][1][0] == CODES[1]
     assert (world.root / "mairui-daily-bars-routine.HALTED").exists() == hard
+    if hard:
+        assert item.error_code != consumer.RESUME_PENDING and "retry_at" not in run.stats
 
 
-def test_routine_passes_listed_double_gate(world, monkeypatch):
+@pytest.mark.parametrize(("file_gate", "db_gate", "attempt"), [
+    (True, True, None), (True, False, None), (True, False, NOW), (False, True, NOW)])
+def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gate, attempt):
     prior = DAY - dt.timedelta(days=1)
     with world.engine.begin() as conn:
         conn.execute(insert(trading_calendar).values(date=prior, is_open=True))
-        enqueue(conn, trade_date=prior, user_id=GRANT.user_id, batch_kind="backfill",
-                universe="listed_sh_sz", window_trading_days=1, now=NOW,
-                grant_reader=lambda _: GRANT)
-        conn.execute(update(outbox).values(status="halted", attempted_at=NOW))
-        enqueue(conn, trade_date=prior, user_id=GRANT.user_id, batch_kind="backfill", batch_seq=1,
-                universe="listed_sh_sz", window_trading_days=1, now=NOW, grant_reader=lambda _: GRANT)
+        def listed(seq):
+            enqueue(conn, trade_date=prior, user_id=GRANT.user_id, batch_kind="backfill", batch_seq=seq,
+                    universe="listed_sh_sz", window_trading_days=1, now=NOW, grant_reader=lambda _: GRANT)
+        if db_gate:
+            listed(0)
+            conn.execute(update(outbox).values(status="halted", attempted_at=NOW))
+        listed(1)
+        conn.execute(update(outbox).where(outbox.c.batch_seq == 1).values(attempted_at=attempt))
     halt = world.root / "HALTED"
-    halt.touch()
+    if file_gate:
+        halt.touch()
     monkeypatch.setattr(bars, "listed_sh_sz_history_codes", lambda *_: pytest.fail("listed sent"))
     routine_id = queue(world, seq=2)
     args = dict(transport=world.transport, clock=lambda: NOW, grant_reader=lambda _: GRANT,
                 stop=world.root / "STOP", halt=halt)
     assert consumer.tick(world.engine, **args) == 1 and world.calls == CODES
     assert process(world, routine_id) == "noop"
-    assert (facts(world)[0][1].status, facts(world)[0][1].attempted_at) == ("pending", None)
+    assert consumer.tick(world.engine, **args) == 0
+    pending = next(i for i in facts(world)[0] if i.batch_seq == 1)
+    assert (pending.status, pending.attempted_at) == ("pending", attempt)
     (world.root / "mairui-daily-bars-routine.HALTED").touch()
     assert process(world, queue(world, seq=3)) == "halted" and world.calls == CODES
 
@@ -171,15 +189,16 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
         assert stats["universe"] == "listed_sh_sz" and new.created_at == tomorrow
 
 
-@pytest.mark.parametrize("stop_signal", [101, 429])
+@pytest.mark.parametrize("stop_signal", [101, 429, 200, "legacy_stalled", None])
 def test_next_open_day_concurrent_ticks_skip_sent_and_ready(world, monkeypatch, stop_signal):
     day = DAY
     now = dt.datetime.combine(day, dt.time(22, 44), BEIJING)
     next_day = now + dt.timedelta(days=1)
     grant = replace(GRANT, end=next_day + dt.timedelta(days=2))
+    stalled = stop_signal in (200, "legacy_stalled")
     codes = [*CODES, "999993.SH"]
     monkeypatch.setattr(bars, "listed_sh_sz_history_codes", lambda *_: codes)
-    monkeypatch.setattr(bars, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 2000)
+    monkeypatch.setattr(bars, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 1 if stalled else 2000)
     # Seed one visible row through the public writer using the synthetic routine fixture.
     monkeypatch.setattr(bars, "daily_universe", lambda *_: codes[-1:])
     assert process(world, queue(world), world.transport) == "done"
@@ -190,31 +209,48 @@ def test_next_open_day_concurrent_ticks_skip_sent_and_ready(world, monkeypatch, 
                 universe="listed_sh_sz", window_trading_days=1, now=now, grant_reader=lambda _: grant)
     def first_send(code, *_):
         world.calls.append(code)
-        return stop_signal, None
+        return 200 if stalled else stop_signal, None
     args = dict(grant_reader=lambda _: grant, stop=world.root / "STOP", halt=world.root / "HALTED")
     def tick(stamp, sender=world.transport):
         return consumer.tick(world.engine, clock=lambda: stamp, transport=sender, **args)
-    assert tick(now, first_send) == 1 and world.calls == codes[:1]
-    failed = next(i for i in facts(world)[0] if i.batch_kind == "backfill")
-    assert failed.error_code == "daily_bars_batch_expired" and failed.attempted_at == now
+    first_tick = now if stop_signal is not None else now + dt.timedelta(minutes=1)
+    assert tick(first_tick, first_send) == 1
+    assert world.calls == (codes[:1] if stop_signal is not None else [])
+    prior = next(i for i in facts(world)[0] if i.batch_kind == "backfill")
+    assert prior.attempted_at == (now if stop_signal is not None else None)
+    if stalled:
+        assert prior.status == "done" and "daily_bars_resume_stalled" in facts(world)[1][-1].stats["issues"]
+    else:
+        assert prior.error_code == "daily_bars_batch_expired"
     assert tick(now + dt.timedelta(seconds=60)) == 0
     assert tick(next_day.replace(hour=19, minute=0)) == 0
     with world.engine.begin() as conn:
         conn.execute(update(trading_calendar).where(trading_calendar.c.date == next_day.date())
                      .values(is_open=True))
+        if stop_signal == "legacy_stalled":  # Synthetic legacy run without segment evidence.
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == prior.pipeline_run_id)
+                         .values(stats=pipeline_runs.c.stats.op("-")("plan")))
     assert tick(next_day.replace(hour=17, minute=15)) == 0
+    if stop_signal in (None, "legacy_stalled"):
+        assert tick(next_day) == 0 and len(facts(world)[0]) == 2
+        return
     with ThreadPoolExecutor(2) as pool:
         assert sum(pool.map(tick, [next_day.replace(hour=19, minute=0)] * 2)) == 1
     assert world.calls == codes[:2]
     items, _, count = facts(world)
-    assert count == 2 and len(items) == 3 and failed in items
+    assert count == 2 and len(items) == 3 and prior in items
 
 
 @pytest.mark.parametrize(("kind", "minute", "hour"), [("backfill", 44, 22), ("daily", 59, 23)])
-def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, hour):
+@pytest.mark.parametrize("boundary", ["pacing", "adapter_commit", "direct_commit"])
+def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, hour, boundary):
     stamp = dt.datetime.combine(DAY, dt.time(hour, minute, 59), BEIJING)
     elapsed = [0]
     def clock():
+        if boundary != "pacing":
+            with world.engine.connect() as conn:
+                committed = conn.scalar(select(outbox.c.attempted_at).where(outbox.c.id == item))
+            return stamp + dt.timedelta(seconds=int(committed is not None))
         return stamp + dt.timedelta(seconds=elapsed[0])
     def sleep(seconds):
         elapsed[0] += seconds
@@ -223,15 +259,19 @@ def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, ho
     monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=sleep))
     from functools import partial
     from app.ingest import runtime
-    monkeypatch.setattr(runtime, "get_ingest_core", lambda: Mock())
+    monkeypatch.setattr(runtime, "get_ingest_core", dispatch_core)
+    monkeypatch.setattr(egress, "_admit", lambda **_: (None, None, None))
     monkeypatch.setattr(egress, "mairui_get", partial(mairui_get, transport=lambda *_a, **_kw:
                                                      pytest.fail("cutoff crossed before HTTP")))
     monkeypatch.setattr(bars, "history_path", lambda _: "/history/")
     source = bars.MairuiDailyBarsSource(secret_loader=lambda *_: "")
-    assert consumer.process(world.engine, item, transport=source, grant_reader=lambda _: grant,
+    sender = world.transport if boundary == "direct_commit" else source
+    assert consumer.process(world.engine, item, transport=sender, grant_reader=lambda _: grant,
                             clock=clock, stop=world.root/"STOP", halt=world.root/"HALT") == "failed"
     (row,), _, _ = facts(world)
-    assert row.error_code == "daily_bars_batch_expired" and row.attempted_at is None and elapsed == [2]
+    assert row.error_code == "daily_bars_batch_expired" and not world.calls
+    assert row.attempted_at == (None if boundary == "pacing" else stamp)
+    assert elapsed == ([0] if boundary == "direct_commit" else [2])
 
 
 def test_presend_network_pause_keeps_original_unattempted_intent(world, monkeypatch):

@@ -223,6 +223,8 @@ def test_halted_partial_code_has_no_durable_evidence(late, signal):
     queue(late, window=5)
     assert tick(late) == 1
     items, runs, count = facts(late)
+    if isinstance(signal, str):
+        assert count == 0
     assert items[0].status == ("halted" if isinstance(signal, str) else "failed")
     assert not runs[0].stats.get("history_evidence")
     assert (late.root / "HALTED").exists() == isinstance(signal, str)

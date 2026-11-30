@@ -200,7 +200,7 @@ class ResponseStopError(DailyHaltError):
     @property
     def hard(self) -> bool:
         return self.signal in {Signal.UNKNOWN_RESPONSE, Signal.INVALID, Signal.NOT_ENTITLED,
-                               Signal.CLIENT_ERROR}
+                               Signal.CLIENT_ERROR, Signal.SERVER_ERROR}
 
 
 class MairuiDailyBarsSource:
