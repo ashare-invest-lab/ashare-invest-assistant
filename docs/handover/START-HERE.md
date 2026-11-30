@@ -1,6 +1,6 @@
 # 接手从这里开始
 
-本次更新 2026-12-01（北京）。基线为 `origin/main` 的 `b556e62c900903db8dcee5b3c8dc99d21e814a1a`（#546 合并）。时刻默认按北京时间，策略报告的取证日期沿用原报告时区。
+本次更新 2026-12-01（北京）。取证版为 `b556e62c900903db8dcee5b3c8dc99d21e814a1a`（#546 合并）；main 现已到 `c886aa31`（#549），本文事实按取证版记录，不代表当前主线。时刻默认按北京时间，策略报告的取证日期沿用原报告时区。
 
 ## 项目目标与用户路径
 
@@ -37,7 +37,7 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 ## 已交付与欠缺
 
-按操作顺序查表。已合入能力固定在 `b556e62c`，本机结果取自表中所列只读记录。
+按操作顺序查表。已合入能力按取证版 `b556e62c` 记录（main 现已到 `c886aa31`），本机结果取自表中所列只读记录。
 
 | 用户路径 | 已合入能力（仓库出处） | 本机实测结果 | 阻碍 | 证据 | 责任席 |
 | --- | --- | --- | --- | --- | --- |
@@ -60,9 +60,9 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 出处：运维本机实读报告 G-OPS-D1-doc-evidence（团队库，北京 2026-12-01，未入仓库）「A 已合入、B 已部署到本机、C 用户路径已验」「版本与运行对应」。00:24:27 开始同步，00:28:28 至 00:29:37 只读核验。
 
-| A 已合入（仓库） | B 已部署到本机（main-live） | C 用户路径已验（8080 只读结果） |
+| A 已合入（取证版 b556e62c；main 现已到 c886aa31） | B 已部署到本机（main-live） | C 用户路径已验（8080 只读结果） |
 | --- | --- | --- |
-| `b556e62c` 合并 #546。 | main-live 分离检出（detached）`b556e62c`。api、ingest 各重启一次，沿用原容器和镜像。收尾 8/8 healthy，`/`、`/api/v1/health/live`、`/api/v1/health/ready` 均返回 200。 | 匿名访问「今日关注」「市场概览」只得 SPA 外壳，对应数据接口均返回 `401 AUTH_REQUIRED`。本轮未登录，8080 实际报价时点未取得，**用户路径待核**。 |
+| 取证版 `b556e62c` 合并 #546。 | main-live 分离检出（detached）`b556e62c`。api、ingest 各重启一次，沿用原容器和镜像。收尾 8/8 healthy，`/`、`/api/v1/health/live`、`/api/v1/health/ready` 均返回 200。 | 匿名访问「今日关注」「市场概览」只得 SPA 外壳，对应数据接口均返回 `401 AUTH_REQUIRED`。本轮未登录，8080 实际报价时点未取得，**用户路径待核**。 |
 | 日线消费器 `daily_bars_consumer.py`、实时采集器 `realtime_collect.py` 的 SHA-256 前 8 位分别为 `1314121a`、`14d04ecd`。 | 消费器在仓库、运行树和 ingest 容器三处一致。实时采集器在仓库与运行树一致。 | 盘前只观察到实时采集跳过，开盘行情待核。 |
 | **现场脏文件单列**：`src/backend/app/workers/ingest.py` 仓库原版 SHA-256 前 8 位为 `fa31b745`。 | 运行树仅此文件有修改，SHA-256 前 8 位为 `79a587fc`。 | 该差异对用户可见行情的影响待核。 |
 
@@ -71,7 +71,7 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 | 卡点 | 已有只读证据与验收所缺 |
 | --- | --- |
 | 11-30 本人例行 | 17:15 在 `f6523197` 已入队。旧日线全局闸挡住例行，当时日线 HALT 文件和库中 halted 记录均在，原单保持 pending。#546 同步后，原单于 12-01 00:27:34 以 `failed / daily_bars_batch_expired` 结束，`attempted_at` 为空，未记尝试。见 G-OPS-D1-1715-ro.md、G-OPS-D1-doc-evidence.md、PW-D1-546-ACCEPT-RO.lead.md。 |
-| 11-30 原范围与恢复 | 按实读时的持仓与自选重算 `daily_universe`，与已建例行意图的去重范围一致（目标日账户状态未单独归档），**应有 5 只、有效 0 只、缺 5 只**。当日全表 0 行，收盘价非空 0 行，全表最大交易日 11-27。架构师已交恢复口径，仅限原日、原例行范围，保留过期原单与冻结日报。后端另建恢复入口在办，现场未执行。见 PW-D1-546-ACCEPT-RO.baseline.md、G-ARCH-D1-1130-rec.md、G-BE-D1-1130-recover/last.md。 |
+| 11-30 原范围与恢复 | 按实读时的持仓与自选重算 `daily_universe`，与已建例行意图的去重范围一致（目标日账户状态未单独归档），**应有 5 只、有效 0 只、缺 5 只**（原日目标集是否等于事后重算集：未验证）。当日全表 0 行，收盘价非空 0 行，全表最大交易日 11-27。架构师已交恢复口径，仅限原日、原例行范围，保留过期原单与冻结日报。后端另建恢复入口在办，现场未执行。见 PW-D1-546-ACCEPT-RO.baseline.md、G-ARCH-D1-1130-rec.md、G-BE-D1-1130-recover/last.md。 |
 | 网页实际报价时点 | 本次补核未取得。交易终端和今日关注均未显示行情行，现有会话未登录。报价时点须从行情行核实；页头交易日仅说明页面所属日期。见 PW-D1-546-ACCEPT-RO.quote-time.md。 |
 | 11-18 listed 历史缺口 | 旧批仍 halted，缺 `plan` 等未发凭据，`_unattempted` 无法确定可补页。非例行日线 HALT 留有 `limit_103_or_429`，具体响应未验证。回填批为 13 条 done、1 条 halted、9 条 pending。库存缺行不能证明未发。见 PW-D1-546-ACCEPT-RO.result.md、PW-D1-546-ACCEPT-RO.lead.md。 |
 | 实时行情 | 北京 **12-01 09:30** 起自然复验。在同一窗口核自然请求结果、实时快照与日线的行情时间、页面可见报价日期。盘前 `pre_open` 跳过，开盘 404 是否消除待核。 |
@@ -82,7 +82,7 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 
 ## 仓库与 mergeq 纪律
 
-改动走隔离分支和 PR。mergeq 按当前提交核目标 main、草稿状态、冲突、批准和检查，绑定该提交合并，换提交须重核。单 PR 净增上限 800 行，只有附生成脚本且有重生成检查的合成 golden JSON 可豁免。禁止强推 main。[审查规则](../../AGENTS.md) · [合并队列脚本](../../deploy/mergeq/mergeq.sh)
+改动走隔离分支和 PR。mergeq 按当前提交核目标 main、草稿状态、冲突、批准和检查，绑定该提交合并，换提交须重核。单 PR 净增上限 800 行，只有附生成脚本且有重生成检查的合成 golden JSON 可豁免。所有分支禁止强推，从 main 同步用普通 merge。[审查规则](../../AGENTS.md) · [合并队列脚本](../../deploy/mergeq/mergeq.sh)
 
 ## 密钥、私有样本与用户红线
 
