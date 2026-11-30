@@ -32,6 +32,8 @@ from app.ingest.daily_bars_plan import (
     segments,
     window_days,
 )
+from app.ingest.daily_bars_routine import ITEMS as ITEMS
+from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import daily_bars_seam
@@ -49,24 +51,6 @@ RESUME_STALLED = "daily_bars_resume_stalled"
 
 class UpstreamHaltError(RuntimeError):
     """Persist STOP independently from the rolled-back bars transaction."""
-
-
-ITEMS = select(outbox, pipeline_runs.c.stats, pipeline_runs.c.kind.label("run_kind"),
-               pipeline_runs.c.step, pipeline_runs.c.run_date).join(pipeline_runs)
-
-
-def routine(conn: Connection, item: RowMapping) -> bool:
-    day = item["trade_date"]
-    stats = item["stats"]
-    return bool(
-        item["batch_kind"] == "daily"
-        and item["window_trading_days"] is None
-        and not stats.get("universe")
-        and "codes_filter" not in stats
-        and item["created_at"].astimezone(BEIJING).date() == day
-        and item["idempotency_key"] == f"{item['user_id']}:{day}:None:daily:{item['batch_seq']}"
-        and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
-    )
 
 
 def halt_file(listed: Path, is_routine: bool) -> Path:

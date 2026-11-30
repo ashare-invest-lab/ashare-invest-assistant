@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from sqlalchemy import JSON, Connection, Date, Row, func, or_, select
+from sqlalchemy import Connection, Row, select
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
@@ -17,6 +17,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest.daily_bars import KIND
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING
+from app.ingest.daily_bars_routine import ITEMS, routine
 from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_snapshot import active_licence_id
 
@@ -31,31 +32,17 @@ class OwnerTarget(TypedDict):
 
 def targets(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, OwnerTarget]:
     """Freeze the current universe and licence of the sole approved original owner."""
-    stats = pipeline_runs.c.stats
-    universe = stats["universe"]
-    originals = (
-        select(outbox.c.user_id)
-        .join(pipeline_runs)
-        .join_from(outbox, users)
-        .join_from(outbox, trading_calendar, trading_calendar.c.date == outbox.c.trade_date)
-        .where(
-            outbox.c.kind == KIND,
-            outbox.c.trade_date == day,
-            outbox.c.batch_kind == "daily",
-            outbox.c.window_trading_days.is_(None),
-            func.timezone(BEIJING.key, outbox.c.created_at).cast(Date) == day,
-            outbox.c.idempotency_key
-            == func.concat(outbox.c.user_id, f":{day}:None:daily:", outbox.c.batch_seq),
-            or_(universe.is_(None), universe.in_([JSON.NULL, [], {}, "", False, 0])),
-            ~stats.has_key("codes_filter"),
-            ~stats.has_key("recovery"),
-            trading_calendar.c.is_open.is_(True),
-            users.c.status == "approved",
-        )
-        .distinct()
+    candidates = ITEMS.where(outbox.c.kind == KIND, outbox.c.trade_date == day)
+    original_ids = {
+        row["user_id"]
+        for row in conn.execute(candidates).mappings()
+        if routine(conn, row) and "recovery" not in row["stats"]
+    }
+    owners = conn.scalars(
+        select(users.c.id)
+        .where(users.c.id.in_(original_ids), users.c.status == "approved")
         .limit(2)
-    )
-    owners = conn.scalars(originals).all()
+    ).all()
     if len(owners) != 1:
         return {}
 
