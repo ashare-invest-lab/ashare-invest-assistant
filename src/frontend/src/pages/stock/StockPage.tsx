@@ -13,7 +13,7 @@ import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { CAP_KIND_TEXT, HORIZON_DATA_MISSING, capExplanation, horizonDataMissing, noSuitableForLackOfData } from '../../i18n/horizonCaps';
 import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, SECURITY_RISK_FLAG, SECURITY_RISK_FLAG_TIP, SECURITY_TYPE } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { quoteCloseTagText } from '../../lib/quoteDisplay';
+import { quoteCloseTagText, quoteTime } from '../../lib/quoteDisplay';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { PriceChartPanel } from './PriceChartPanel';
 import { AnnouncementsTab, FactorsTab, FinancialsTab, FundFlowTab } from './StockTabs';
@@ -143,7 +143,11 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const licenceUnavailable = q?.data_status === 'unavailable'
     && (q.gaps ?? []).some((gap) => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable');
   const displayQuote = licenceUnavailable ? null : q;
-  const closeTag = quoteCloseTagText(displayQuote?.data_status, displayQuote?.t);
+  const quoteAt = quoteTime(displayQuote?.t);
+  const collectedAt = quoteTime(displayQuote?.data_as_of);
+  const closeTag = displayQuote?.data_status === 'stale'
+    && quoteAt !== null && collectedAt !== null && collectedAt >= quoteAt
+    ? quoteCloseTagText(displayQuote.data_status, displayQuote.t, { now: new Date() }) : null;
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
   // v0.2.7：停牌不是上市状态，用 suspended 表示
   const suspended = profile.suspended === true;
