@@ -93,6 +93,22 @@ describe('T-F80 终端行情显示', () => {
     }
   });
 
+  it.each([
+    { reason: '行级数据时间早于行情', dataAsOf: '2026-11-02T14:59:59+08:00', now: '2026-11-02T15:01:00+08:00' },
+    { reason: '无服务端时钟且行情晚于当前时间', dataAsOf: '2026-11-02T15:00:00+08:00', now: '2026-11-02T14:59:59+08:00' },
+  ])('$reason 时自选表和图表均保留原行情时点', ({ dataAsOf, now }) => {
+    vi.setSystemTime(new Date(now));
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row: TerminalRow = {
+      ...fixture, data_status: 'stale', data_as_of: dataAsOf,
+      quote: { ...fixture.quote!, t: '2026-11-02T15:00:00+08:00' },
+    };
+    for (const component of [renderWatch([row]), renderChart(row)]) {
+      expect(component).not.toHaveTextContent('收盘价');
+      expect(within(component).getByText('15:00')).toHaveAttribute('title', '2026-11-02 15:00');
+    }
+  });
+
   it('默认终端夹具保留 688001 收盘回退数值，标签与数据时间分别取 t 和 data_as_of', async () => {
     const stale = TERMINAL_ROWS.find((row) => row.security_code === '688001.SH')!;
     expect(stale.quote).toMatchObject({ price: '86.90', change_pct: '-1.81', amount: null, t: '2026-10-30T15:00:00+08:00' });

@@ -122,3 +122,13 @@ export function quoteCloseTagText(dataStatus: unknown, t: unknown, freshness: Qu
   const formatted = fmtTime(t);
   return quoteAt === atClose(formatted.slice(0, 10)) ? `${QUOTE_CLOSE_PRICE}·${formatted.slice(5, 10)}` : null;
 }
+
+export function quoteCloseTag(dataStatus: unknown, t: unknown, dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
+  if (dataStatus !== 'stale') return null;
+  const quoteAt = quoteTime(t);
+  const collectedAt = quoteTime(dataAsOf);
+  if (quoteAt === null || collectedAt === null || collectedAt < quoteAt) return null;
+  const now = freshness.now === undefined ? new Date() : new Date(freshness.now);
+  if (!Number.isFinite(now.getTime())) return null;
+  return quoteCloseTagText(dataStatus, t, { ...freshness, now });
+}
