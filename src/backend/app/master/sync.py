@@ -34,6 +34,7 @@ from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Table, and_, func, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config_files import SecuritiesMaster
 from app.db.tables.market import (
@@ -45,6 +46,7 @@ from app.db.tables.market import (
     security_name_history,
     security_risk_flag_history,
 )
+from app.master.offline import OFFLINE_URL_PREFIX, parse_offline_list, verified_offline_parts
 from app.master.sources import (
     DAILY_SOURCES,
     SOURCES,
@@ -167,12 +169,17 @@ class Snap:
     row_count: int | None = None
     is_new: bool = False  # 本次内容（sha）此前没有成功快照
     fetched_at: dt.datetime | None = None
+    unverified_codes: tuple[str, ...] = ()
 
 
 def _prev_ok_count(conn: Connection, source: str, exclude_id: int | None) -> int | None:
     q = (
         select(master_snapshots.c.row_count)
-        .where(master_snapshots.c.source == source, master_snapshots.c.parse_status == "ok")
+        .where(
+            master_snapshots.c.source == source,
+            master_snapshots.c.parse_status == "ok",
+            ~master_snapshots.c.url.startswith(OFFLINE_URL_PREFIX),
+        )
         .order_by(master_snapshots.c.fetched_at.desc(), master_snapshots.c.id.desc())
         .limit(1)
     )
@@ -191,10 +198,13 @@ def take_snapshot(
     now: dt.datetime,
     raw_root: Path | None,
     check_drop: bool,
+    offline: bool = False,
 ) -> Snap:
     src = SOURCES[f.source]
     if f.parts is None:
         return Snap(f.source, "fetch_failed", reason=f.error)
+    if offline and not verified_offline_parts(f.source, f.parts):
+        return Snap(f.source, "fetch_failed", reason="offline_source_not_verified")
     raw = pack_parts(f.parts)
     sha = hashlib.sha256(raw).hexdigest()
     existing = conn.execute(
@@ -203,13 +213,21 @@ def take_snapshot(
         )
     ).first()
     rows: Sequence[Row] = ()
+    unverified: tuple[str, ...] = ()
     reason: str | None
     try:
-        rows = src.parse(f.parts)
+        rows = parse_offline_list(f.source, f.parts) if offline else src.parse(f.parts)
     except ParseError:
         reason = "parse_error"
     else:
-        prev = _prev_ok_count(conn, f.source, existing.id if existing else None)
+        if offline:
+            rows, unverified = _verified_offline_rows(rows, src.exchange)
+        check_drop = check_drop and not offline
+        prev = (
+            _prev_ok_count(conn, f.source, existing.id if existing else None)
+            if check_drop
+            else None
+        )
         reason = validate(rows, cfg, prev_ok_count=prev, check_drop=check_drop)
     status = "ok" if reason is None else "rejected"
     count = len(rows) if reason != "parse_error" else None
@@ -220,6 +238,7 @@ def take_snapshot(
         "parse_status": status,
         "reject_reason": reason,
     }
+    url = f.parts[0].url if offline and f.parts else src.url
     if existing is not None:
         snap_id = int(existing.id)
         conn.execute(
@@ -231,14 +250,14 @@ def take_snapshot(
         snap_id = int(
             conn.execute(
                 insert(master_snapshots)
-                .values(source=f.source, url=src.url, sha256=sha, raw_path=raw_path, **values)
+                .values(source=f.source, url=url, sha256=sha, raw_path=raw_path, **values)
                 .returning(master_snapshots.c.id)
             ).scalar_one()
         )
         is_new = True
-    log.info("master 快照 url=%s rows=%s sha256=%s", src.url, count, sha)
+    log.info("master 快照 url=%s rows=%s sha256=%s", url, count, sha)
     if status != "ok":
-        log.warning("master 快照拒收 url=%s rows=%s sha256=%s", src.url, count, sha)
+        log.warning("master 快照拒收 url=%s rows=%s sha256=%s", url, count, sha)
     return Snap(
         f.source,
         status,
@@ -249,6 +268,7 @@ def take_snapshot(
         count,
         is_new and status == "ok",
         now,
+        unverified,
     )
 
 
@@ -325,6 +345,12 @@ class Stats:
         return d
 
 
+@dataclass(slots=True)
+class OfflineConflicts:
+    unverified_codes: set[str] = field(default_factory=set)
+    key_conflicts: set[str] = field(default_factory=set)
+
+
 #: 前缀校验（T007 §3.2：只告警，不覆盖交易所给的板块）
 _PREFIX_BOARD: Final[dict[str, dict[str, tuple[str, ...]]]] = {
     "SH": {"main": ("60",), "star": ("688", "689")},
@@ -338,10 +364,33 @@ def _prefix_ok(r: ListRow) -> bool:
     return prefixes is None or r.code.startswith(prefixes)
 
 
+def _verified_offline_rows(rows: Sequence[Row], exchange: str) -> tuple[list[Row], tuple[str, ...]]:
+    accepted: list[Row] = []
+    unverified: set[str] = set()
+    for r in rows:
+        if not isinstance(r, ListRow):
+            continue
+        if r.mismatched_suffix is not None:
+            unverified.add(r.mismatched_suffix)
+            continue
+        prefixes = _PREFIX_BOARD[exchange]
+        allowed = prefixes.get(r.board or "") or tuple(
+            prefix for group in prefixes.values() for prefix in group
+        )
+        if r.code and (
+            r.exchange != exchange or not r.code.isascii() or not r.code.startswith(allowed)
+        ):
+            unverified.add(sec_code(r.code, exchange))
+            continue
+        accepted.append(r)
+    return accepted, tuple(sorted(unverified))
+
+
 def _ok_trade_dates_since(conn: Connection, source: str, since: dt.date | None) -> set[dt.date]:
     q = text(
         "SELECT DISTINCT (stats->>'trade_date')::date AS d FROM market.master_runs "
         "WHERE stats->'sources'->:src->>'status' = 'ok' "
+        "AND stats->>'offline' IS DISTINCT FROM 'true' "
         "AND (CAST(:since AS date) IS NULL OR (stats->>'trade_date')::date > :since)"
     )
     return {r.d for r in conn.execute(q, {"src": source, "since": since})}
@@ -354,6 +403,7 @@ def merge_lists(
     *,
     trade_date: dt.date,
     stats: Stats,
+    offline_conflicts: OfflineConflicts | None = None,
 ) -> None:
     lists = {s.source: s for s in snaps.values() if SOURCES[s.source].kind == "list"}
     delists = {
@@ -377,42 +427,61 @@ def merge_lists(
         if s.status != "ok":
             continue
         ex = SOURCES[s.source].exchange
-        current = {
-            sec_code(r.code, ex): r
-            for r in reversed([r for r in s.rows if isinstance(r, ListRow)])
-            if r.code and r.name
-        }
+        current: dict[str, ListRow] = {}
+        for r in reversed(s.rows):
+            if not isinstance(r, ListRow) or not r.code or not r.name:
+                continue
+            code = sec_code(r.code, ex)
+            if offline_conflicts is not None and code in current and current[code] != r:
+                offline_conflicts.key_conflicts.add(code)
+            current[code] = r
         delisted_codes = (
             {sec_code(r.code, ex) for r in delists[ex].rows if isinstance(r, DelistRow)}
             if ex in delists
             else set()
         )
-        existing = {
-            r.code: r
-            for r in conn.execute(
-                select(
-                    securities.c.code,
-                    securities.c.type,
-                    securities.c.exchange,
-                    securities.c.name,
-                    securities.c.listing_status,
-                    securities.c.risk_flag,
-                    securities.c.last_seen_on,
-                    securities.c.list_date,
-                    securities.c.field_sources,
-                ).where(securities.c.code.in_(list(current)) | (securities.c.exchange == ex))
+        matching = securities.c.code.in_(list(current))
+        existing_query = select(
+            securities.c.code,
+            securities.c.type,
+            securities.c.exchange,
+            securities.c.name,
+            securities.c.listing_status,
+            securities.c.risk_flag,
+            securities.c.last_seen_on,
+            securities.c.list_date,
+            securities.c.field_sources,
+        )
+        if offline_conflicts is None:
+            existing_query = existing_query.where(matching | (securities.c.exchange == ex))
+        else:
+            existing_query = (
+                existing_query.where(matching).order_by(securities.c.code).with_for_update()
             )
-        }
+        existing = {r.code: r for r in conn.execute(existing_query)}
         for code, r in sorted(current.items()):
             if r.code in dup:
                 continue
             old = existing.get(code)
             if old is not None and old.exchange != ex:
                 stats.exchange_conflicts.append(code)
+                if offline_conflicts is not None:
+                    offline_conflicts.unverified_codes.add(code)
                 continue
+            if offline_conflicts is not None:
+                if old is not None and old.type != r.type:
+                    offline_conflicts.key_conflicts.add(code)
+                if code in offline_conflicts.key_conflicts:
+                    continue
             if not _prefix_ok(r):
                 stats.prefix_mismatch.append(code)
             status = listing_status_for(r.name)
+            if (
+                offline_conflicts is not None
+                and old is not None
+                and old.listing_status in {"missing_from_list", "delisted"}
+            ):
+                status = old.listing_status
             flag = risk_flag(r.name)
             vals: dict[str, Any] = {
                 "type": r.type,
@@ -424,11 +493,11 @@ def merge_lists(
                 "name_norm": norm_name(r.name),
                 "master_source": "exchange",
                 "master_as_of": s.fetched_at,
-                "last_seen_on": trade_date,
-                "missing_since": None,
-                "delist_date": None,
                 "updated_at": func.now(),
             }
+            # 保留已有证券的在线缺席窗口和终止上市记录。
+            if offline_conflicts is None or old is None:
+                vals.update(last_seen_on=trade_date, missing_since=None, delist_date=None)
             if r.list_date is not None:
                 vals["list_date"] = r.list_date
                 vals["list_date_basis"] = (
@@ -439,7 +508,18 @@ def merge_lists(
                     "list_date": "exchange",
                 }
             if old is None:
-                conn.execute(insert(securities).values(code=code, **vals))
+                if offline_conflicts is None:
+                    conn.execute(insert(securities).values(code=code, **vals))
+                else:
+                    inserted = conn.execute(
+                        pg_insert(securities)
+                        .values(code=code, **vals)
+                        .on_conflict_do_nothing(index_elements=[securities.c.code])
+                        .returning(securities.c.code)
+                    ).scalar_one_or_none()
+                    if inserted is None:
+                        offline_conflicts.key_conflicts.add(code)
+                        continue
                 stats.added += 1
             else:
                 conn.execute(update(securities).where(securities.c.code == code).values(**vals))
@@ -481,6 +561,9 @@ def merge_lists(
                 {"reason": "exchange_list", **sid},
             )
 
+        # 离线文件的全量性未经确认，不作缺席判定。
+        if offline_conflicts is not None:
+            continue
         # 从当前名单消失、又不在终止上市名单
         n_needed = cfg.missing_after_snapshots
         for code, old in sorted(existing.items()):
@@ -745,6 +828,7 @@ def sources_to_retry(conn: Connection, trade_date: dt.date) -> list[str]:
                 "SELECT DISTINCT kv.key AS src FROM market.master_runs mr, "
                 "jsonb_each(mr.stats->'sources') kv "
                 "WHERE mr.stats->>'trade_date' = :d AND kv.value->>'status' = 'ok'"
+                " AND mr.stats->>'offline' IS DISTINCT FROM 'true'"
             ),
             {"d": trade_date.isoformat()},
         )
@@ -764,6 +848,7 @@ def apply_run(
     force_rebuild: bool = False,
     rebuild_search_terms: bool = False,
     initials_max_variants: int = 16,
+    offline: bool = False,
 ) -> RunResult:
     """写一次 ``master_runs`` 并合并；不 commit。``bootstrap`` 不查行数下降。"""
     now = now or dt.datetime.now(dt.UTC)
@@ -781,11 +866,19 @@ def apply_run(
             now=now,
             raw_root=raw_root,
             check_drop=trigger != "bootstrap",
+            offline=offline,
         )
         for f in fetched
     }
     stats = Stats()
-    merge_lists(conn, snaps, cfg, trade_date=trade_date, stats=stats)
+    offline_conflicts = (
+        OfflineConflicts({code for snap in snaps.values() for code in snap.unverified_codes})
+        if offline
+        else None
+    )
+    merge_lists(
+        conn, snaps, cfg, trade_date=trade_date, stats=stats, offline_conflicts=offline_conflicts
+    )
     merge_delists(conn, snaps, trade_date=trade_date, stats=stats)
     rn = snaps.get("szse_rename")
     if rn is not None and rn.status == "ok" and (rn.is_new or force_rebuild):
@@ -799,7 +892,7 @@ def apply_run(
     if not snaps:
         status = "ok"
     term_stats = None
-    if rebuild_search_terms:
+    if rebuild_search_terms and (not offline or oks):
         from app.master.terms import rebuild
 
         term_stats = rebuild(conn, maximum=initials_max_variants)
@@ -817,6 +910,10 @@ def apply_run(
         "rejected": sorted(s.source for s in snaps.values() if s.status == "rejected"),
         **stats.as_dict(),
     }
+    if offline_conflicts is not None:
+        st["offline"] = True
+        st["unverified_codes"] = sorted(offline_conflicts.unverified_codes)
+        st["key_conflicts"] = sorted(offline_conflicts.key_conflicts)
     if term_stats is not None:
         st["search_terms"] = term_stats
     conn.execute(

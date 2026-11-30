@@ -50,6 +50,7 @@ class ListRow:
     exchange: Exchange
     board: str | None
     type: str  # stock / cdr
+    mismatched_suffix: str | None = None  # 原始代码的未验证市场后缀，供离线拒收单行
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +119,7 @@ def unpack_parts(raw: bytes) -> list[Part]:
 # ---------------------------------------------------------------------------
 
 _CODE = re.compile(r"^\d{6}$")
+_SUFFIXED_CODE = re.compile(r"[0-9]{6}\.([A-Z]{1,8})", re.ASCII)
 _WS = re.compile(r"\s+")
 
 
@@ -136,6 +138,12 @@ def norm_name(name: str) -> str:
 def clean_code(raw: object) -> str:
     s = "" if raw is None else str(raw).strip()
     return s if _CODE.match(s) else ""
+
+
+def _mismatched_suffix(raw: object, exchange: Exchange) -> str | None:
+    code = str(raw).strip().upper()
+    match = _SUFFIXED_CODE.fullmatch(code)
+    return code if match is not None and match[1] != exchange else None
 
 
 def parse_date(raw: object) -> dt.date | None:
@@ -199,17 +207,23 @@ def _sse_result(body: bytes) -> list[dict[str, Any]]:
 SSE_CDR_PREFIX: Final = "689"
 
 
-def parse_sse_list(parts: Sequence[Part]) -> list[ListRow]:
+def parse_sse_list(parts: Sequence[Part], *, offline: bool = False) -> list[ListRow]:
     out: list[ListRow] = []
     for part in parts:
         for r in _sse_result(part.body):
             board = SSE_BOARDS.get(str(r.get("STOCK_TYPE", "")).strip())
             if board is None:
                 continue  # B 股等
-            code = clean_code(r.get("A_STOCK_CODE")) or clean_code(r.get("COMPANY_CODE"))
+            raw_code, fallback = r.get("A_STOCK_CODE"), r.get("COMPANY_CODE")
+            code = clean_code(raw_code)
+            mismatch = _mismatched_suffix(raw_code, "SH")
+            if not code and mismatch is None:
+                mismatch = _mismatched_suffix(fallback, "SH")
+            code = code or clean_code(fallback)
             name = clean_name(r.get("SEC_NAME_CN")) or clean_name(r.get("COMPANY_ABBR"))
             typ = "cdr" if board == "star" and code.startswith(SSE_CDR_PREFIX) else "stock"
-            out.append(ListRow(code, name, parse_date(r.get("LIST_DATE")), "SH", board, typ))
+            ld = None if offline and mismatch else parse_date(r.get("LIST_DATE"))
+            out.append(ListRow(code, name, ld, "SH", board, typ, mismatch))
     return out
 
 
@@ -267,7 +281,7 @@ def _cell(row: list[str], header: dict[str, int], key: str) -> str:
     return row[i] if i is not None and i < len(row) else ""
 
 
-def parse_szse_list(parts: Sequence[Part]) -> list[ListRow]:
+def parse_szse_list(parts: Sequence[Part], *, offline: bool = False) -> list[ListRow]:
     out: list[ListRow] = []
     for part in parts:
         is_cdr = "TABKEY=tab3" in part.url
@@ -292,14 +306,17 @@ def parse_szse_list(parts: Sequence[Part]) -> list[ListRow]:
             if not code_raw:
                 continue  # 只发 B 股的公司
             board = SZSE_BOARDS.get(clean_name(_cell(r, header, "板块")))
+            mismatch = _mismatched_suffix(code_raw, "SZ")
+            ld = None if offline and mismatch else parse_date(_cell(r, header, "A股上市日期"))
             out.append(
                 ListRow(
                     clean_code(code_raw),
                     clean_name(_cell(r, header, "A股简称")),
-                    parse_date(_cell(r, header, "A股上市日期")),
+                    ld,
                     "SZ",
                     board,
                     "stock",
+                    mismatch,
                 )
             )
     return out
