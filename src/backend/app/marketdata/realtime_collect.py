@@ -363,6 +363,17 @@ def realtime_quotes_seam[T](
     return operation(*args, transport=sender, **options)
 
 
+def _transport_with_query(upstream: Transport) -> Callable[..., tuple[int, object]]:
+    # Injected realtime transports take two arguments and return decoded bodies.
+    def send(
+        path: str, secret: str, query: str = "", decimal: bool = False
+    ) -> tuple[int, object]:
+        del decimal
+        return upstream(path.removesuffix("/") + query if query else path, secret)
+
+    return send
+
+
 def _fetch_with_egress(
     engine: Engine,
     settings: Settings,
@@ -382,10 +393,11 @@ def _fetch_with_egress(
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
     if halt.is_file():
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
-    if upstream is not None and verification_is_offline():
+    sender = _transport_with_query(upstream) if upstream is not None else None
+    if sender is not None and verification_is_offline():
         # Replay transport is an explicit offline seam. It never loads a
         # credential or enters the live egress path.
-        return upstream(path.removesuffix("/") + query if query else path, "")
+        return sender(path, "", query)
     core = get_ingest_core()
     if core is None:
         raise RealtimeCollectionStoppedError("ingest_core_unavailable")
@@ -408,7 +420,7 @@ def _fetch_with_egress(
                 clock=lambda: _now(None),
                 stop=stop,
                 halt=halt,
-                sender=upstream,
+                sender=sender,
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
