@@ -58,6 +58,7 @@ HALT = Path("/run/aia/state/halt/mairui-daily-bars.HALTED")
 ROUTINE_HALT = HALT.with_name("mairui-daily-bars-routine.HALTED")
 # 日 K 回执与日 K outbox 共用。
 KIND = "mairui_daily_bars"
+RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -616,6 +617,7 @@ def fetch_mairui_daily_bars(
             except DailyBarsPlanError as exc:
                 if str(exc) in {
                     "daily_bars_recovery_scope_changed", "daily_bars_recovery_cap_exceeded",
+                    RECOVERY_STOPPED,
                 }:
                     approval_issue = str(exc)
                     break

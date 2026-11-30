@@ -184,7 +184,8 @@ def main(
     try:
         jobs._push(client, DAILY_BARS_RECOVER, {
             "trade_date": day.isoformat(), "user_id": owner_id, "codes": requested,
-            "recovery": recovery.TAG, "approved_scope": scope_sha256, "frozen_targets": scopes,
+            "recovery": f"{recovery.TAG}:{uuid.uuid4().hex}",
+            "approved_scope": scope_sha256, "frozen_targets": scopes,
             "max_calls": args.max_calls,
             "approved_on": stamp.astimezone(BEIJING).date().isoformat(),
         })

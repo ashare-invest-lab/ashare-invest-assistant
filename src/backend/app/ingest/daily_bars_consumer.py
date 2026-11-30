@@ -25,6 +25,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
+from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_plan import (
     BEIJING,
     DailyBarsPlanError,
@@ -49,7 +50,6 @@ GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
-RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 RECOVERY_WINDOW_HELD = "daily_bars_recovery_window_held"
 
 
@@ -137,6 +137,19 @@ def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = No
     )
 
 
+def _recovery_tag_stopped(conn: Connection, tag: object) -> bool:
+    if not isinstance(tag, str):
+        return False
+    stats = pipeline_runs.c.stats
+    stopped = select(pipeline_runs.c.id).where(
+        stats["recovery"]["tag"].astext == tag,
+        stats.contains({"recovery_tag_stopped": True})
+        | stats.contains({"recovery_hard_halt": True})
+        | stats["response"].astext.is_not(None),
+    )
+    return bool(conn.scalar(select(stopped.exists())))
+
+
 def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
                        now: dt.datetime | None = None, *, halted: bool = False,
                        unfillable: dict[str, int] | None = None) -> str:
@@ -147,6 +160,9 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
         stats["unfillable_this_batch"] = unfillable
     issues = [*stats.get("issues", []), issue]
     recovery_failed = now is not None and _recovery_attempted(stats, item["attempted_at"])
+    if "recovery" in stats and (halted or issue == RECOVERY_STOPPED):
+        stats["recovery_tag_stopped"] = True
+        stats.pop("retry_at", None)
     if recovery_failed:
         stats.pop("retry_at", None)
         if issue != RECOVERY_STOPPED:
@@ -203,6 +219,9 @@ def process(
             approval = item["stats"].get("recovery")
             if "recovery" in item["stats"] and not isinstance(approval, dict):
                 return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
+            if (approval is not None and item["attempted_at"] is None
+                    and _recovery_tag_stopped(conn, approval.get("tag"))):
+                return _finish_with_issue(conn, item, RECOVERY_STOPPED, now)
             codes_filter = item["stats"].get("codes_filter")
             routine_stop = halt_file(halt, True) if approval is not None else None
 
@@ -337,6 +356,8 @@ def process(
         def check_recovery_send(
             conn: Connection, current: IntentRow, grant: object, now: dt.datetime, additional: int
         ) -> None:
+            if _recovery_tag_stopped(conn, approval.get("tag")):
+                raise DailyBarsPlanError(RECOVERY_STOPPED)
             if routine_stop is not None and routine_stop.exists():
                 raise DailyBarsPlanError("daily_bars_upstream_halted")
             if not scope_valid(conn, now) or not _authorized(conn, current, grant, now):
@@ -344,7 +365,7 @@ def process(
             assert current_page is not None  # noqa: S101 - send sets the active page.
             if code_ready(conn, current_page[0]):
                 raise fetcher.PageAlreadyReadyError
-            if not recovery.cap_available(conn, approval["tag"], approval.get("max_calls"),
+            if not recovery.cap_available(conn, recovery.TAG, approval.get("max_calls"),
                                           additional=additional):
                 raise DailyBarsPlanError(recovery.CAP_EXCEEDED)
 
@@ -454,6 +475,8 @@ def process(
                 # Preserve the uncertain charge without installing a durable HALT.
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
+                if approval is not None:
+                    raise DailyBarsPlanError(RECOVERY_STOPPED) from None
                 with engine.connect() as conn:
                     pause = exc.until or _pause(conn, item, clock())
                     if pause:
@@ -490,12 +513,16 @@ def process(
                 stats["issues"] = [i for i in issues if i != "daily_bars_quota_deferred"] + [issue]
                 stats.pop("retry_at", None)
             elif "recovery" in audit and (
-                response is not None or (attempted and status in {"partial", "failed"})
+                response is not None or error == RECOVERY_STOPPED
+                or (attempted and status in {"partial", "failed"})
                 or ("daily_bars_quota_deferred" in issues and not window_deferred)
             ):
+                if response is not None or error == RECOVERY_STOPPED:
+                    stats["recovery_tag_stopped"] = True
                 outcome = status = "failed"
                 issue = error = error or RECOVERY_STOPPED
-                stats["issues"] = [*issues, RECOVERY_STOPPED]
+                if RECOVERY_STOPPED not in issues:
+                    stats["issues"] = [*issues, RECOVERY_STOPPED]
                 stats.pop("retry_at", None)
             elif response:
                 recognized = dt.datetime.fromisoformat(cast(str, response["recognized_at"]))
@@ -772,7 +799,8 @@ def wake_delayed(
                 recovery_args = {}
                 if "recovery" in item["stats"]:
                     saved = item["stats"]["recovery"]
-                    if not isinstance(saved, dict) or not saved.get("tag"):
+                    if (not isinstance(saved, dict) or not saved.get("tag")
+                            or _recovery_tag_stopped(conn, saved["tag"])):
                         continue
                     recovery_args = {k: saved[k] for k in recovery.APPROVAL_FIELDS if k in saved}
                     recovery_args["recovery"] = saved["tag"]
