@@ -17,6 +17,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest.daily_bars import KIND
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING
+from app.ingest.daily_bars_routine import ITEMS, routine
 from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_snapshot import active_licence_id
 
@@ -38,19 +39,29 @@ class OwnerTarget(TypedDict):
 
 
 def targets(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, OwnerTarget]:
-    originals = select(outbox.c.user_id).join(pipeline_runs).join_from(outbox, users).where(
-        outbox.c.kind == KIND, outbox.c.trade_date == day, outbox.c.batch_kind == "daily",
-        outbox.c.window_trading_days.is_(None), users.c.status == "approved",
-        *(~pipeline_runs.c.stats.has_key(key) for key in ("recovery", "codes_filter", "universe")),
-    ).distinct()
-    result: dict[str, OwnerTarget] = {}
-    for owner in conn.scalars(originals):
-        licence = active_licence_id(conn, owner, now)
-        result[str(owner)] = {
+    """Freeze the current universe and licence of the sole approved original owner."""
+    candidates = ITEMS.where(outbox.c.kind == KIND, outbox.c.trade_date == day)
+    original_ids = {
+        row["user_id"]
+        for row in conn.execute(candidates).mappings()
+        if routine(conn, row) and "recovery" not in row["stats"]
+    }
+    owners = conn.scalars(
+        select(users.c.id)
+        .where(users.c.id.in_(original_ids), users.c.status == "approved")
+        .limit(2)
+    ).all()
+    if len(owners) != 1:
+        return {}
+
+    owner = owners[0]
+    licence = active_licence_id(conn, owner, now)
+    return {
+        str(owner): {
             "codes": daily_universe(conn, owner, day),
             "licence_id": str(licence) if licence is not None else None,
         }
-    return result
+    }
 
 
 def digest(day: dt.date, tag: str, frozen: Mapping[str, OwnerTarget]) -> str:
@@ -205,6 +216,8 @@ def _verified_suspension(
     owner: uuid.UUID,
     now: dt.datetime,
 ) -> bool:
+    if row.volume not in (None, 0):  # Positive volume contradicts a suspension.
+        return False
     v = daily_bars.c
     prior = (
         select(v.code)

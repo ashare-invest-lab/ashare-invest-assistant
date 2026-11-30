@@ -139,6 +139,11 @@ def _enqueue(
         or not codes or universe is not None or window_trading_days != 1
     ):
         raise ValueError("recovery requires a tag, backfill, explicit codes and a one-day window")
+    if approval is not None:
+        from app.marketdata.daily_bars_recovery import APPROVAL_FIELDS
+
+        if recovery is None or approval.keys() - set(APPROVAL_FIELDS):
+            raise ValueError("invalid recovery approval fields")
     ingest.validate_backfill_universe(universe, batch_kind, codes)
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0

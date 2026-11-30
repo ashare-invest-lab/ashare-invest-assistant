@@ -32,9 +32,11 @@ from app.ingest.daily_bars_plan import (
     segments,
     window_days,
 )
+from app.ingest.daily_bars_routine import ITEMS as ITEMS
+from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
-from app.ingest.daily_lists import DailyHaltError, daily_bars_seam
+from app.ingest.daily_lists import daily_bars_seam
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
 from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
@@ -55,33 +57,14 @@ class UpstreamHaltError(RuntimeError):
     """Persist STOP independently from the rolled-back bars transaction."""
 
 
-ITEMS = select(outbox, pipeline_runs.c.stats, pipeline_runs.c.kind.label("run_kind"),
-               pipeline_runs.c.step, pipeline_runs.c.run_date).join(pipeline_runs)
-
-
-def routine(conn: Connection, item: RowMapping) -> bool:
-    day = item["trade_date"]
-    stats = item["stats"]
-    return bool(
-        "recovery" not in stats
-        and item["batch_kind"] == "daily"
-        and item["window_trading_days"] is None
-        and not stats.get("universe")
-        and "codes_filter" not in stats
-        and item["created_at"].astimezone(BEIJING).date() == day
-        and item["idempotency_key"] == f"{item['user_id']}:{day}:None:daily:{item['batch_seq']}"
-        and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
-    )
-
-
 def halt_file(listed: Path, is_routine: bool) -> Path:
     return listed.with_name(fetcher.ROUTINE_HALT.name) if is_routine else listed
 
 
 UNCERTAIN = outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
-# A hard-stopped recovery fails its batch while retaining the separately clearable DB gate.
+HALT_CLEARED = "daily_bars_halt_cleared"
 HALTED = (outbox.c.status == "halted") | (
-    (outbox.c.status == "failed") & (outbox.c.error_code != "daily_bars_halt_cleared")
+    (outbox.c.status == "failed") & outbox.c.error_code.is_distinct_from(HALT_CLEARED)
     & pipeline_runs.c.stats.contains({"recovery_hard_halt": True})
 )
 
@@ -249,15 +232,15 @@ def process(
                 return "halted"
             paused = _pause(conn, item, now)
             if max(now, paused or now) >= _cutoff(item):
-                _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
-                return "failed"
+                return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
             if paused:
                 return "delayed"
             if batch_budget(item["batch_kind"]).kind == "unset":
                 return "disabled"
             if item["window_trading_days"] not in (None, 1) and page_days is None:
-                _finish_with_issue(conn, item, "daily_bars_history_page_size_unverified", clock())
-                return "failed"
+                return _finish_with_issue(
+                    conn, item, "daily_bars_history_page_size_unverified", clock()
+                )
             if delayed_until(conn, clock(), item["batch_kind"], item["window_trading_days"]):
                 return "delayed"
             if approval is not None and not scope_valid(conn, now):
@@ -465,14 +448,10 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
-            except (DailyHaltError, ConnectionError, TimeoutError) as exc:
-                if approval is None or (
-                    isinstance(exc, DailyHaltError) and not isinstance(exc, WireNetworkError)
-                    and str(exc) != "uncertain_network_result"
-                ):
+            except (WireNetworkError, ConnectionError, TimeoutError):
+                if approval is None:
                     raise
-                # Delivery is uncertain. Keep the charge and stop this recovery without
-                # manufacturing a persistent hard gate for a shared NETWORK settlement.
+                # Preserve the uncertain charge without installing a durable HALT.
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 with engine.connect() as conn:
@@ -643,8 +622,7 @@ def process(
                 )
         except DailyBarsPlanError as exc:
             with engine.begin() as conn:
-                _finish_with_issue(conn, item, str(exc), clock(), unfillable=unfillable)
-            return "failed"
+                return _finish_with_issue(conn, item, str(exc), clock(), unfillable=unfillable)
         except Exception as exc:  # noqa: BLE001 - fixed audit token, never upstream exception text
             if isinstance(exc, OSError) and not attempted:
                 return "busy"
@@ -892,7 +870,7 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                     for r in history
                 )
                 or (not stalled and row["error_code"] not in {
-                    "daily_bars_batch_expired", "daily_bars_halt_cleared",
+                    "daily_bars_batch_expired", HALT_CLEARED,
                     "daily_bars_data_missing", "daily_bars_quota",
                 })
                 or not conn.scalar(

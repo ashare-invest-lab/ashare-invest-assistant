@@ -5,7 +5,7 @@
 import { http, HttpResponse } from 'msw';
 import type {
   AdminUserPatch, BrokerAccountCreate, ImportConfirmRequest, ImportOptions, LoginRequest, ProfileInput, RegisterRequest,
-  ImportBatchSummary, ResolveFindingRequest, Trade, TradeCreate,
+  ImportBatchSummary, ResolveFindingRequest, SnapshotPositionRow, Trade, TradeCreate,
 } from '../api/accountTypes';
 import { ADMIN_REASON_MAX, type AdminDataLicence, type AdminIngestStatus, type IngestLicenceStatus } from '../api/adminTypes';
 import type { DataLicenceStatus } from '../api/licenceTypes';
@@ -514,6 +514,18 @@ export const accountHandlers = [
     // #35：discarded / failed → 200、items: []、next_cursor: null（不新增 410）
     if (b.status === 'discarded' || b.status === 'failed') return json({ items: [], next_cursor: null });
     const items = b.rows_data.filter((r) => (!st || r.status === st) && (!code || r.findings.some((f) => f.code === code)) && (!dd || r.dedup_status === dd));
+    if (b.kind === 'positions') {
+      // 持仓示例的 price 存的是成本价，文件未提供现价和市值。
+      const positions = items.map(({ normalized, ...row }): SnapshotPositionRow => ({
+        ...row, kind: 'snapshot_position',
+        normalized: normalized && {
+          security_code: normalized.security_code, name: normalized.name, qty: normalized.qty,
+          sellable_qty: normalized.qty, cost_price: normalized.price, last_price: null,
+          market_value: null, pnl: null, pnl_pct: null,
+        },
+      }));
+      return json(page(positions, url));
+    }
     return json(page(items, url));
   }),
   http.put(`${API}/imports/:id/options`, async ({ params, request }) => {
