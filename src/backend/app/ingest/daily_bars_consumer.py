@@ -78,6 +78,14 @@ def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None
     return any(routine(conn, row) == is_routine for row in conn.execute(blocked).mappings())
 
 
+def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
+                   current: uuid.UUID | None = None, *, uncertain_blocks: bool = True) -> bool:
+    return _halted(conn, is_routine, current, uncertain_blocks=uncertain_blocks) or (
+        "recovery" in item["stats"]
+        and _halted(conn, not is_routine, current, uncertain_blocks=False)
+    )
+
+
 def _cutoff(item: RowMapping) -> dt.datetime:
     day = item["created_at"].astimezone(BEIJING).date()
     if item["batch_kind"] == "backfill":
@@ -217,7 +225,9 @@ def process(
                 return "blocked"
             if skip_blocked and (stop.exists() or halt.exists()):
                 return "blocked"
-            if _halted(conn, is_routine, uncertain_blocks=item["attempted_at"] is None):
+            if _intent_halted(
+                conn, item, is_routine, uncertain_blocks=item["attempted_at"] is None
+            ):
                 return "blocked" if skip_blocked else "halted"
             if item["attempted_at"] is not None:
                 fetcher.persist_halt(halt)
@@ -354,6 +364,26 @@ def process(
                 window_deferred = history_window_deferred = True
                 raise HistoryWindowDeferredError()
 
+        def release_unsent_reservation(conn: Connection) -> None:
+            nonlocal attempted
+            # Only the active page was stopped before HTTP. Keep prior charges and their marker.
+            audit["reserved"] -= 1
+            attempted = bool(audit["reserved"])
+            if not attempted:
+                conn.execute(update(outbox).where(outbox.c.id == item_id).values(attempted_at=None))
+            conn.execute(run_update.values(stats=audit))
+            conn.commit()
+
+        def check_db_halt(conn: Connection, *, reserved: bool = False) -> None:
+            if not _intent_halted(conn, item, is_routine, item_id):
+                return
+            if approval is not None:
+                if reserved:
+                    release_unsent_reservation(conn)
+                # The existing DB latch already blocks this recovery, without a new file latch.
+                raise DailyBarsPlanError("daily_bars_upstream_halted")
+            raise UpstreamHaltError()
+
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
             cutoff = _cutoff(item)
@@ -365,8 +395,9 @@ def process(
                 if (now.astimezone(BEIJING).date() != item["created_at"].astimezone(BEIJING).date()
                         or now >= cutoff):
                     raise DailyBarsPlanError("daily_bars_batch_expired")
-                if stop.exists() or halt.exists() or _halted(conn, is_routine, item_id):
+                if stop.exists() or halt.exists():
                     raise UpstreamHaltError()
+                check_db_halt(conn)
                 if approval is not None:
                     check_recovery_send(conn, current, grant, now, additional=1)
                 if _pause(conn, item, now):
@@ -411,29 +442,26 @@ def process(
                         )
                     except fetcher.PageAlreadyReadyError:
                         # No HTTP started. Remove only this page from the charged prefix.
-                        audit["reserved"] -= 1
-                        del audit["plan"][audit["reserved"]]
-                        attempted = bool(audit["reserved"])
-                        if not attempted:
-                            conn.execute(update(outbox).where(outbox.c.id == item_id)
-                                         .values(attempted_at=None))
-                        conn.execute(run_update.values(stats=audit))
-                        conn.commit()
+                        del audit["plan"][audit["reserved"] - 1]
+                        release_unsent_reservation(conn)
                         raise
-                if _halted(conn, is_routine, item_id) or not egress.lease_is_valid(
+                check_db_halt(conn, reserved=True)
+                if not egress.lease_is_valid(
                     lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
                 ):
                     raise UpstreamHaltError()
+                if (stop.exists() or halt.exists()
+                        or (routine_stop is not None and routine_stop.exists())):
+                    raise UpstreamHaltError()
+                now = fetcher._stamp(clock)
+                if now >= cutoff:
+                    raise DailyBarsPlanError("daily_bars_batch_expired")
                 if approval is not None:
-                    now = fetcher._stamp(clock)
-                    if now >= cutoff:
-                        raise DailyBarsPlanError("daily_bars_batch_expired")
-                    check_history_window(conn, now)
-            if (stop.exists() or halt.exists()
-                    or (routine_stop is not None and routine_stop.exists())):
-                raise UpstreamHaltError()
-            if fetcher._stamp(clock) >= cutoff:
-                raise DailyBarsPlanError("daily_bars_batch_expired")
+                    try:
+                        check_history_window(conn, now)
+                    except HistoryWindowDeferredError:
+                        release_unsent_reservation(conn)
+                        raise
 
         def send(
             code: str, start: dt.date, end: dt.date
@@ -549,8 +577,9 @@ def process(
 
         try:
             with engine.connect() as gate:
-                if stop.exists() or halt.exists() or _halted(gate, is_routine):
+                if stop.exists() or halt.exists():
                     raise UpstreamHaltError()
+                check_db_halt(gate)
             adapter = isinstance(transport, fetcher.MairuiDailyBarsSource)
             bind = getattr(transport, "bind", None)
             bound_send: fetcher.Transport = transport
@@ -758,7 +787,7 @@ def wake_delayed(
         )
         for item in items:
             scope = routine(conn, item)
-            if halt_file(halt, scope).exists() or _halted(conn, scope):
+            if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
                 continue
             now = fetcher._stamp(clock)
             if (
@@ -992,7 +1021,9 @@ def tick(
             unsent = item["attempted_at"] is None
             if "recovery" in item["stats"] and halt_file(halt, True).exists():
                 continue
-            if halt_file(halt, scope).exists() or _halted(conn, scope, uncertain_blocks=unsent):
+            if halt_file(halt, scope).exists() or _intent_halted(
+                conn, item, scope, uncertain_blocks=unsent
+            ):
                 continue
             if stop.exists():
                 return 0
