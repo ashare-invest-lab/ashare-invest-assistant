@@ -7,6 +7,7 @@ coordinates durable quota continuation; process remains a single-batch primitive
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -856,6 +857,24 @@ def tick(
         continue_batches=True,
         skip_blocked=True,
     )
+    if scope and result == "failed":
+        # A batch can expire at the next send, after the tick first saw it as unsent.
+        with engine.connect() as conn:
+            missed_day = conn.scalar(
+                select(outbox.c.trade_date).where(
+                    outbox.c.id == item["id"],
+                    outbox.c.status == "failed",
+                    outbox.c.error_code == "daily_bars_batch_expired",
+                    outbox.c.attempted_at.is_(None),
+                )
+            )
+        if missed_day is not None:
+            logging.getLogger(__name__).warning(
+                "daily_bars_routine_missed trade_date=%s outbox_id=%s "
+                "reason=daily_bars_batch_expired",
+                missed_day,
+                item["id"],
+            )
     if result == "done":
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):
