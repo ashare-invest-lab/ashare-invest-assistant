@@ -89,6 +89,12 @@ def main(
         existing = {row.code: row for row in conn.execute(bars)}
         counts = dict.fromkeys(STATUSES, 0)
         unions: dict[str, set[str]] = {status: set() for status in STATUSES}
+        unfillable_reasons = {
+            "suspension_unverified": "suspension_row_exists_unverified",
+            "business_row_unreadable": "business_row_unreadable",
+            "licence_unavailable": "licence_unavailable",
+        }
+        unfillable = dict.fromkeys(unfillable_reasons.values(), 0)
         missing: dict[str, list[str]] = {}
         for owner, target in scopes.items():
             requested = []
@@ -100,6 +106,8 @@ def main(
                 unions[status].add(code)
                 if status == "missing":
                     requested.append(code)
+                elif code in existing and status in unfillable_reasons:
+                    unfillable[unfillable_reasons[status]] += 1
             missing[owner] = requested
 
     scope_sha256 = recovery.digest(day, recovery.TAG, scopes)
@@ -137,6 +145,10 @@ def main(
     print(f"terminal_gap_union={len(gap_codes)}")
     for reason in gap_statuses[:-1]:
         print(f"{reason}={counts[reason]}")
+    print(f"unfillable_this_batch={sum(unfillable.values())}")
+    print("unfillable_this_batch_reasons=" + ",".join(
+        f"{reason}:{count}" for reason, count in unfillable.items() if count
+    ))
     if not total and gap:
         print(f"remaining_gap={gap}")
         reasons = {s: counts[s] for s in gap_statuses[:-1]}

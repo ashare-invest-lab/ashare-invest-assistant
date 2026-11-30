@@ -48,6 +48,7 @@ IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
+RECOVERY_WINDOW_HELD = "daily_bars_recovery_window_held"
 
 
 class UpstreamHaltError(RuntimeError):
@@ -318,6 +319,7 @@ def process(
             return plan
 
         resume_pending = window_deferred = finalizing = False
+        history_window_deferred = False
         unready: set[str] = set()
 
         def code_ready(conn: Connection, code: str) -> bool:
@@ -352,6 +354,12 @@ def process(
                                           additional=additional):
                 raise DailyBarsPlanError(recovery.CAP_EXCEEDED)
 
+        def check_history_window(conn: Connection, now: dt.datetime) -> None:
+            nonlocal window_deferred, history_window_deferred
+            if delayed_until(conn, now, item["batch_kind"], item["window_trading_days"]):
+                window_deferred = history_window_deferred = True
+                raise HistoryWindowDeferredError()
+
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
             cutoff = _cutoff(item)
@@ -367,10 +375,10 @@ def process(
                     raise UpstreamHaltError()
                 if approval is not None:
                     check_recovery_send(conn, current, grant, now, additional=1)
-                if (_pause(conn, item, now) or
-                        delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])):
+                if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
+                check_history_window(conn, now)
                 if current["status"] != "running" or bool(current["attempted_at"]) != attempted:
                     raise UpstreamHaltError("data_licence_unavailable")
                 if approval is None and not _authorized(conn, current, grant, now):
@@ -408,6 +416,11 @@ def process(
                     lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
                 ):
                     raise UpstreamHaltError()
+                if approval is not None:
+                    now = fetcher._stamp(clock)
+                    if now >= cutoff:
+                        raise DailyBarsPlanError("daily_bars_batch_expired")
+                    check_history_window(conn, now)
             if (stop.exists() or halt.exists()
                     or (routine_stop is not None and routine_stop.exists())):
                 raise UpstreamHaltError()
@@ -466,7 +479,13 @@ def process(
                 if response:
                     audit["response"] = response
                 raise UpstreamHaltError(error or "daily_bars_upstream_halted")
-            if "recovery" in audit and (
+            if "recovery" in audit and attempted and history_window_deferred:
+                # Close the intent while the run records only the progress already made.
+                outcome, status = "done", "partial"
+                issue = error = RECOVERY_WINDOW_HELD
+                stats["issues"] = [i for i in issues if i != "daily_bars_quota_deferred"] + [issue]
+                stats.pop("retry_at", None)
+            elif "recovery" in audit and (
                 response is not None or (attempted and status in {"partial", "failed"})
                 or ("daily_bars_quota_deferred" in issues and not window_deferred)
             ):
