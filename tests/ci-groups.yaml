@@ -91,6 +91,8 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "PGHOST", "real PG", "worker _engines singleton"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_http_budget_t_t73.py", "group": "serial_pg", "keywords": ["temp_db->_open_temp_db", "PGHOST", "real PG", "tmp_path", "monkeypatch.setenv"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_late_history_c2.py", "group": "serial_pg", "keywords": ["late->history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_listed_expired_tail.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_listed_expired_tail_twoday.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_outbox_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_plan_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_resume_c2.py", "group": "serial_pg", "keywords": ["batch/history->consumer.world->pg_url", "docker", "tmp_path"], "unverified": false}
