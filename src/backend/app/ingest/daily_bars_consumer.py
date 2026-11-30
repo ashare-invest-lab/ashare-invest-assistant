@@ -804,15 +804,30 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
 def _publish_routine_close(
     engine: Engine, client: redis.Redis, item: RowMapping, now: dt.datetime
 ) -> None:
-    with engine.connect() as conn:
-        run = conn.execute(
-            select(pipeline_runs.c.status, pipeline_runs.c.stats["inserted"].as_integer())
-            .where(pipeline_runs.c.id == item["pipeline_run_id"])
-        ).one()
-    status, inserted = run
-    if status not in {"ok", "partial"} or not inserted:
+    stats = pipeline_runs.c.stats
+    try:
+        with engine.connect() as conn:
+            status, inserted, fetched_at, approval = conn.execute(
+                select(
+                    pipeline_runs.c.status,
+                    stats["inserted"].as_integer(),
+                    stats["fetched_at"].astext.cast(DateTime(timezone=True)),
+                    stats["recovery"].astext,
+                ).where(pipeline_runs.c.id == item["pipeline_run_id"])
+            ).one()
+    except Exception as exc:  # noqa: BLE001 - the post-commit read is best-effort.
+        log.warning("daily_bars_close_read_failed: %s", type(exc).__name__)
         return
-    close_at = dt.datetime.combine(item["trade_date"], dt.time(15), BEIJING)
+    if (
+        status not in {"ok", "partial"}
+        or not inserted
+        or fetched_at is None
+        or approval is not None
+    ):
+        return
+    received = fetched_at.astimezone(BEIJING)
+    if received.date() != item["trade_date"] or received.time() <= dt.time(15):
+        return
     try:
         publish(
             client,
@@ -821,7 +836,7 @@ def _publish_routine_close(
             {
                 "dataset": "daily_bars",
                 "data_status": "fresh" if status == "ok" else "partial",
-                "data_as_of": close_at.isoformat(),
+                "data_as_of": received.isoformat(),
             },
             now,
             f"daily-close:{item['id']}",

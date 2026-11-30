@@ -24,8 +24,9 @@ from app.ingest.egress import single_egress
 from app.marketdata.daily_bars import DailyBar
 from app.marketdata.daily_bars_outbox import enqueue
 from psycopg import sql
-from sqlalchemy import create_engine, func, insert, select, text, update
+from sqlalchemy import create_engine, event, func, insert, select, text, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 DAY = dt.date(2026, 11, 12)
 NOW = dt.datetime(2026, 11, 12, 10, tzinfo=dt.UTC)
@@ -427,7 +428,7 @@ def test_tick_notifies_owner_only_after_a_routine_close_is_committed(world, monk
         assert published == [(
             OWNER,
             "data_status",
-            {"dataset": "daily_bars", "data_status": "fresh", "data_as_of": f"{DAY}T15:00:00+08:00"},
+            {"dataset": "daily_bars", "data_status": "fresh", "data_as_of": f"{DAY}T18:00:00+08:00"},
             NOW,
             f"daily-close:{bid}",
         )]
@@ -436,3 +437,109 @@ def test_tick_notifies_owner_only_after_a_routine_close_is_committed(world, monk
         assert published == []
     if case == "redis_failure":
         assert "daily_bars_close_publish_failed: ConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("utc_hour", "eligible"), [(6, False), (7, False), (9, True)],
+    ids=["fetched_14_beijing", "fetched_15_boundary", "fetched_after_close"],
+)
+def test_routine_sse_uses_same_batch_fetched_at(world, monkeypatch, utc_hour, eligible):
+    module = implementation()
+    received = NOW.replace(hour=utc_hour)
+    if eligible:
+        received = received.replace(minute=25, second=7)
+    clock = received
+    grant = replace(GRANT, start=received - dt.timedelta(minutes=1))
+    with world.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, grant_reader=lambda _: grant, now=received
+        ) == 1
+
+    @event.listens_for(world.engine, "before_cursor_execute")
+    def finish_after_reception(conn, cursor, statement, parameters, context, executemany):
+        nonlocal clock
+        if context.isinsert and "INSERT INTO market.daily_bars" in statement:
+            clock = NOW
+
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
+    assert module.tick(
+        world.engine,
+        sse_client=object(),
+        transport=world.transport,
+        grant_reader=lambda _: grant,
+        clock=lambda: clock,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == 1
+    items, runs, count = facts(world)
+    with world.engine.connect() as conn:
+        assert set(conn.scalars(select(daily_bars.c.fetched_at))) == {received}
+    assert items[0].status == "done" and runs[0].finished_at == NOW and count == len(CODES)
+    if eligible:
+        beijing = dt.timezone(dt.timedelta(hours=8))
+        assert published == [{
+            "dataset": "daily_bars", "data_status": "fresh",
+            "data_as_of": received.astimezone(beijing).isoformat(),
+        }]
+    else:
+        assert published == []
+
+
+def test_routine_sse_read_failure_does_not_fail_tick_or_change_commit(world, monkeypatch, caplog):
+    module = implementation()
+    queue(world)
+    attempted = []
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
+
+    @event.listens_for(world.engine, "before_cursor_execute")
+    def fail_notification_read(conn, cursor, statement, parameters, context, executemany):
+        if (
+            statement.startswith("SELECT")
+            and "app.pipeline_runs.stats" in statement
+            and isinstance(parameters, dict)
+            and "inserted" in parameters.values()
+        ):
+            attempted.append(True)
+            raise OperationalError("fixture notification read", None, RuntimeError("synthetic"))
+
+    assert module.tick(
+        world.engine,
+        sse_client=object(),
+        transport=world.transport,
+        grant_reader=lambda _: GRANT,
+        clock=lambda: NOW,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == 1
+    items, runs, count = facts(world)
+    assert attempted == [True] and not published
+    assert "daily_bars_close_read_failed: OperationalError" in caplog.text
+    assert items[0].status == "done" and runs[0].status == "ok" and count == len(CODES)
+
+
+@pytest.mark.parametrize("approval", [None, {}, {"approved_scope": "synthetic"}])
+def test_routine_sse_checks_committed_recovery_approval_even_if_classified_as_routine(
+    world, monkeypatch, approval,
+):
+    module = implementation()
+    bid = queue(world)
+    assert process(world, bid) == "done"
+    with world.engine.begin() as conn:
+        item = module.ITEMS.where(outbox.c.id == bid)
+        run_id = conn.execute(item).mappings().one()["pipeline_run_id"]
+        fetched_at = conn.scalar(select(func.max(daily_bars.c.fetched_at)))
+        assert fetched_at is not None
+        # A committed synthetic success with a routine-shaped intent isolates the notification veto.
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
+            stats=pipeline_runs.c.stats.concat(
+                {"recovery": approval, "fetched_at": fetched_at.isoformat()}
+            ),
+        ))
+        committed = conn.execute(item).mappings().one()
+        assert module.routine(conn, committed)
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
+    module._publish_routine_close(world.engine, object(), committed, NOW)
+    assert len(published) == int(approval is None)

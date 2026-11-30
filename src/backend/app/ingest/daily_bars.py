@@ -747,6 +747,8 @@ def fetch_mairui_daily_bars(
         missing=missing,
         issues=issues,
     )
+    if written and last_received is not None:
+        stats["fetched_at"] = fetched_at.isoformat()
     if response_stop:
         assert last_received is not None  # noqa: S101 - recorded with response_stop.
         stats["response"] = {**response_stop.evidence, "recognized_at": last_received.isoformat()}
