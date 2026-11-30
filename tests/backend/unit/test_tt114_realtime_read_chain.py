@@ -19,6 +19,7 @@ from sqlalchemy.dialects import postgresql
 from app.auth import deps
 from app.auth.sessions import Session
 from app.api.v1 import notifications
+from app.marketdata import quotes_read
 from app.risk import rc1
 
 from tests.backend.unit.test_quotes_empty_s3 import Result, bar, world as base_world
@@ -66,8 +67,10 @@ def snapshot(**overrides: Any) -> SimpleNamespace:
 
 
 @pytest.fixture
-def world(base_world: Any) -> Any:  # noqa: F811
+def world(base_world: Any, monkeypatch: pytest.MonkeyPatch) -> Any:  # noqa: F811
     """Reuse the existing ASGI/auth harness while allowing fictional T-T114 codes."""
+    # These cases model online quote reads over a synthetic cache.
+    monkeypatch.setattr(quotes_read, "verification_is_offline", lambda: False)
     state = base_world.state
     state.now = NOW
     state.latest_close_date = dt.date(2041, 5, 6)

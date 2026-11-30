@@ -12,6 +12,8 @@ from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
 from sqlalchemy import Select
 
+from tests.backend.unit.test_tb213b_realtime_read import settings_for_test
+
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
 CODE = "990000.SH"
@@ -106,7 +108,7 @@ def test_fresh_realtime_snapshot_is_preferred(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {CODE: _daily()})
     monkeypatch.setattr(quotes_read, "_fresh_close_day", lambda *_args: None)
 
-    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,))
+    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,), settings_for_test())
 
     assert result.items[0].price == "12.34"
     assert result.items[0].data_status == DataStatus.FRESH
@@ -134,7 +136,7 @@ def test_stale_realtime_snapshot_is_returned_as_stale(
     )
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {})
 
-    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,))
+    result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,), settings_for_test())
 
     assert result.items[0].price == "12.34"
     assert result.items[0].data_status == DataStatus.STALE
@@ -169,7 +171,9 @@ def test_realtime_keeps_visible_snapshot_per_code(
         fetched_at=NOW,
         price=Decimal("23.45"),
     )
-    result = quotes_read.read_quotes(_IdentityConnection(a, b), OWNER, codes)
+    result = quotes_read.read_quotes(
+        _IdentityConnection(a, b), OWNER, codes, settings=settings_for_test()
+    )
 
     assert [item.security_code for item in result.items] == list(codes)
     expected = {CODE: a, CODE_B: b}
@@ -188,7 +192,9 @@ def test_late_arriving_older_tick_does_not_replace_newer_tick(
     newer = _snapshot(ts=NOW - dt.timedelta(seconds=1), fetched_at=NOW - dt.timedelta(seconds=3))
     older = _snapshot(ts=NOW - dt.timedelta(seconds=5), fetched_at=NOW, price=Decimal("11.00"))
 
-    (item,) = quotes_read.read_quotes(_IdentityConnection(newer, older), OWNER, (CODE,)).items
+    (item,) = quotes_read.read_quotes(
+        _IdentityConnection(newer, older), OWNER, (CODE,), settings=settings_for_test()
+    ).items
 
     assert item.price == str(newer.price)
     assert item.t == item.data_as_of == newer.ts.astimezone(BEIJING).isoformat()
@@ -223,7 +229,7 @@ def test_future_fetch_is_hidden_only_for_its_code(monkeypatch: pytest.MonkeyPatc
     a = _snapshot(ts=NOW, fetched_at=NOW + dt.timedelta(seconds=1))
     b = _snapshot(code=CODE_B, ts=NOW, fetched_at=NOW)
     hidden, visible = quotes_read.read_quotes(
-        _IdentityConnection(a, b), OWNER, (CODE, CODE_B)
+        _IdentityConnection(a, b), OWNER, (CODE, CODE_B), settings=settings_for_test()
     ).items
 
     assert hidden.data_status == DataStatus.UNAVAILABLE
