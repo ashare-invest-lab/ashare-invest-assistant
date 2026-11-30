@@ -163,7 +163,9 @@ def _seed(
         "intraday",
         "future-to-query",
         "unverified-suspension",
+        "unverified-zero-volume-suspension",
         "verified-suspension",
+        "contradictory-suspension",
         "wrong-source",
         "wrong-licence",
         "incomplete-ohlc",
@@ -177,10 +179,11 @@ def test_dry_run_counts_closes_and_suspension(
     zero = replace(_bar(B), close=ZERO, volume=ZERO)
     suspended = market.DailyBar(A, DAY, "none", None, None, None, None, None, None, None, True)
     verified = evidence == "verified-suspension"
-    if verified:
+    contradictory = evidence == "contradictory-suspension"
+    if verified or contradictory:
         _seed(plan, _bar(A, DAY - dt.timedelta(days=3)))
         (item,) = c2.facts(plan)[0]
-        bars = {A: suspended, B: zero}
+        bars = {A: replace(_bar(A), is_suspended=True) if contradictory else suspended, B: zero}
         assert (
             consumer.process(
                 plan.engine,
@@ -201,6 +204,7 @@ def test_dry_run_counts_closes_and_suspension(
         }.get(evidence, CREATED)
         bar = {
             "unverified-suspension": suspended,
+            "unverified-zero-volume-suspension": replace(suspended, volume=ZERO),
             "incomplete-ohlc": replace(_bar(A), high=None),
         }.get(evidence, _bar(A))
         _seed(
@@ -212,20 +216,22 @@ def test_dry_run_counts_closes_and_suspension(
         )
         _seed(plan, zero)
     _, fields = _run(plan, capsys)
-    reasons = {
+    statuses = {
         "verified-suspension": "suspended_verified",
         "unverified-suspension": "suspension_unverified",
+        "unverified-zero-volume-suspension": "suspension_unverified",
+        "contradictory-suspension": "suspension_unverified",
     }
-    reason = reasons.get(evidence, "business_row_unreadable")
+    status = statuses.get(evidence, "business_row_unreadable")
     assert fields["target"] == fields["target_union"] == "3"
     assert fields["terminal_readable"] == fields["terminal_readable_union"] == "1"
     assert fields["requested_calls"] == fields["estimated_calls"] == "1"
+    assert fields["terminal_gap"] == fields["terminal_gap_union"] == ("1" if verified else "2")
     assert fields["suspended_verified"] == ("1" if verified else "0")
     assert fields["expected_close"] == fields["expected_close_union"] == ("2" if verified else "3")
-    assert fields["terminal_gap"] == fields["terminal_gap_union"] == ("1" if verified else "2")
-    assert fields[f"{reason}_owner_sum"] == fields[f"{reason}_union"] == "1"
+    assert fields[f"{status}_owner_sum"] == fields[f"{status}_union"] == "1"
     assert fields["missing_owner_sum"] == fields["missing_union"] == "1"
-    if evidence == "unverified-suspension":
+    if status == "suspension_unverified":
         assert fields["unfillable_this_batch"] == "1"
         assert fields["unfillable_this_batch_reasons"] == "suspension_row_exists_unverified:1"
     owner, licence = plan.grant.user_id, plan.grant.licence_id
@@ -236,7 +242,7 @@ def test_dry_run_counts_closes_and_suspension(
                 daily_bars.c.trade_date == DAY,
             )
         ).one()
-        assert rules.bar_status(conn, row, owner, str(licence), DAY, SCAN) == reason
+        assert rules.bar_status(conn, row, owner, str(licence), DAY, SCAN) == status
         visible = _daily_closes(conn, (A, B, C), licence, SCAN)
     assert {code for code, close in visible.items() if close.trade_date == DAY} == {B}
 
