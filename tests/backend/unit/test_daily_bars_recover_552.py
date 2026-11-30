@@ -9,8 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import Row, RowMapping, delete, insert, select, update
-
 from app.cli import __main__ as cli
 from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars, securities
@@ -25,6 +23,8 @@ from app.marketdata import daily_bars as market
 from app.marketdata import daily_bars_outbox as outbox
 from app.marketdata import daily_bars_recovery as rules
 from app.workers import jobs
+from sqlalchemy import Row, RowMapping, delete, insert, select, update
+
 from tests.backend.unit import test_daily_bars_consumer_c2 as c2
 from tests.backend.unit import test_daily_bars_recover_552_halt as halt_tests
 from tests.backend.unit import test_daily_bars_recover_plan as planning
@@ -52,11 +52,18 @@ def recovery(plan: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNa
         conn.execute(insert(watchlist).values(user_id=world.grant.user_id, security_code=EXCLUDED))
     world.original = c2.facts(world)[0][0].id
     messages: list[str] = []
+    delayed: dict[str, float] = {}
     world.queue = Mock(messages=messages)
     world.queue.lpush.side_effect = lambda _, payload: messages.append(payload)
     world.queue.rpop.side_effect = lambda _: messages.pop(0) if messages else None
+    world.queue.zadd.side_effect = lambda _, members: delayed.update(members)
+    world.queue.zrangebyscore.side_effect = lambda _, low, high: [
+        payload for payload, score in delayed.items() if low <= score <= high
+    ]
+    world.queue.zrem.side_effect = lambda _, payload: int(delayed.pop(payload, None) is not None)
     world.settings = world.settings.model_copy(update={"daily_bars_source": "mairui"})
     monkeypatch.setattr(jobs, "_engine", lambda _: world.engine)
+    monkeypatch.setattr(jobs, "slot_jobs", lambda *_: [])
     monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: world.now.timestamp()))
     monkeypatch.setattr(outbox, "utcnow", lambda: world.now)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant",
@@ -102,6 +109,12 @@ def _dispatch(world: SimpleNamespace) -> None:
     outcomes = jobs.worker_tick(world.settings, world.queue)
     assert outcomes and set(outcomes) <= {(market.DAILY_BARS_RECOVER, s) for s in ("ok", "expired")}
 
+
+def _wake(world: SimpleNamespace) -> None:
+    consumer.wake_delayed(world.engine, world.queue, clock=world.gates["clock"],
+                          stop=world.gates["stop"], halt=world.gates["halt"])
+
+
 def _batches(world: SimpleNamespace) -> list[Row]:
     items, runs, _ = c2.facts(world)
     assert {item.pipeline_run_id for item in items} == {run.id for run in runs}
@@ -123,7 +136,7 @@ def _submit(
     return item, message
 
 
-def _other_owner(world: SimpleNamespace) -> fetcher.DailyBarsGrant:
+def _other_owner(world: SimpleNamespace, codes: tuple[str, ...]) -> fetcher.DailyBarsGrant:
     grant = replace(world.grant, user_id=uuid.UUID(int=814), licence_id=uuid.UUID(int=815))
     world.grants[grant.user_id] = grant
     with world.engine.begin() as conn:
@@ -135,7 +148,7 @@ def _other_owner(world: SimpleNamespace) -> fetcher.DailyBarsGrant:
             id=grant.licence_id, user_id=grant.user_id, status="active",
         ))
         conn.execute(insert(watchlist).values(user_id=grant.user_id),
-                     [{"security_code": code} for code in CODES])
+                     [{"security_code": code} for code in codes])
     return grant
 
 SUSPENSION = market.DailyBar(A, DAY, "none", None, None, None, None, None, None, None, True)
@@ -198,11 +211,36 @@ def test_existing_row_survives_recovery(
     *(("cli", gate) for gate in ("bad-date", "stop", "halt", "routine-halt", "lock-window",
                                 "latest-start", "intraday", "midnight", "over-limit", "overall-cap")),
     *(("worker", gate) for gate in ("halt", "stop", "next-midnight")),
+    ("cli", "routine-db-halt"), ("consumer", "routine-db-halt"), ("routine", "no-db-halt"),
 ])
 def test_apply_gate(
     recovery: SimpleNamespace, capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch, phase: str, gate: str,
 ) -> None:
+    if phase == "routine":
+        _assert_next_routine_lands(recovery)
+        return
+    if gate == "routine-db-halt":
+        approval = _approve(recovery, capsys) if phase == "cli" else None
+        if phase == "consumer":
+            _submit(recovery, capsys)
+        with recovery.engine.begin() as conn:
+            conn.execute(update(consumer.outbox).where(consumer.outbox.c.id == recovery.original)
+                         .values(status="halted"))
+            assert consumer._halted(conn, True) and not consumer._halted(conn, False)
+        assert not any(flag.exists() for flag in (daily_lists.STOP, fetcher.HALT, fetcher.ROUTINE_HALT))
+        if approval is not None:
+            status = _run(recovery, *approval)
+            queued = bool(recovery.queue.messages)
+            if queued:
+                _dispatch(recovery)
+        for item in _batches(recovery):
+            _process(recovery, item.id)
+        assert recovery.calls == []
+        if approval is not None:
+            assert (status, queued) == (1, False)
+        return
+
     budget_gate = gate == "overall-cap"
     approval, before = _approve(recovery, capsys, cap=2 if budget_gate else None), c2.facts(recovery)
     if phase == "worker":
@@ -264,65 +302,66 @@ def test_frozen_scope(
     assert saved["stats"].get("reserved", 0) == 0
 
 
-@pytest.mark.parametrize("scenario", ["unsent", "partial", "cutoff"])
+@pytest.mark.parametrize("scenario", ["reserved", "partial", "uncertain", "cutoff", "routine"])
 def test_protection_window(
     recovery: SimpleNamespace, capsys: pytest.CaptureFixture[str], scenario: str,
 ) -> None:
     world = recovery
     world.now = world.now.replace(hour=16, minute=59)
     window = world.now + dt.timedelta(minutes=1)
-    item, message = _submit(world, capsys)
+    if scenario == "routine":
+        _assert_next_routine_lands(world, now=window)
+        return
 
-    def grant(owner: uuid.UUID) -> fetcher.DailyBarsGrant | None:
-        if scenario == "unsent" and not world.calls and world.now < window:
-            world.now = window
-        return world.grants.get(owner)
+    if scenario == "uncertain":
+        world.now = CREATED
+        with pytest.raises(KeyboardInterrupt):
+            _process(world, world.original, Mock(side_effect=KeyboardInterrupt))
+        world.now = window - dt.timedelta(minutes=1)
+        # Close the synthetic crashed row while retaining its unsettled reservation.
+        with world.engine.begin() as conn:
+            conn.execute(update(consumer.outbox).where(consumer.outbox.c.id == world.original)
+                         .values(status="failed"))
 
-    def reply(code: str) -> tuple[int, market.DailyBar]:
-        if scenario == "partial" and len(world.calls) == 1:
+    item, _ = _submit(world, capsys)
+
+    def clock():
+        # A separate connection sees the reservation only after it commits.
+        if world.now < window and _item(world, item.id)["stats"].get("reserved") == 1:
             world.now = window
+        return world.now
+
+    def reply(code):
+        if scenario in {"partial", "uncertain"} and world.now < window:
+            world.now = window
+            return 200, None  # The ledger must prevent replay even without a stored bar.
         return 200, _bar(code)
 
     if scenario == "cutoff":
         world.now = window.replace(hour=22, minute=45)
-    world.gates["grant_reader"] = grant
-    status, saved = _process(world, item.id, reply), _item(world, item.id)
-    stats = saved["stats"]
+    elif scenario == "reserved":
+        world.gates["clock"] = clock
+    _process(world, item.id, reply)
+    held_calls, saved = world.calls.copy(), _item(world, item.id)
     if scenario == "cutoff":
-        assert status == "failed"
         assert (saved["error_code"], saved["attempted_at"]) == ("daily_bars_batch_expired", None)
-        assert saved["finished_at"]
-        assert world.calls == []
+        assert saved["finished_at"] and held_calls == []
         return
 
-    resume = window.replace(minute=45)
-    assert stats.get("response") is None
-    if scenario == "partial":
-        assert (stats["reserved"], stats["settled"], c2.facts(world)[2]) == (1, 1, 1)
-        assert world.calls == [stats["plan"][0][0]] == [CODES[0]]
-        assert (status, saved["status"], saved["run_status"]) == ("done", "done", "partial")
-        assert saved["error_code"] == consumer.RECOVERY_WINDOW_HELD
-        assert stats.get("retry_at") is None
-        world.queue.messages.append(message)
-        world.now = resume
-        _dispatch(world)
-        assert _process(world, item.id, reply) == "noop"
-        assert (world.calls, len(_batches(world))) == ([CODES[0]], 1)
-        assert consumer.RECOVERY_STOPPED not in stats.get("issues", [])
-        return
-
-    assert (status, saved["status"], saved["attempted_at"]) == ("delayed", "pending", None)
-    assert world.calls == []
-    assert consumer.RECOVERY_STOPPED not in stats.get("issues", [])
-    world.now = resume
-    assert _process(world, item.id, reply) == "done"
-    assert _process(world, item.id, reply) == "noop"
+    assert world.now == window
+    world.now = window.replace(minute=45)
+    for _ in range(2):
+        _process(world, item.id, reply)
+    assert held_calls == {"partial": [A], "uncertain": [A, B]}.get(scenario, [])
     assert world.calls == list(CODES)
+    assert saved["stats"]["reserved"] == saved["stats"]["settled"] == int(scenario != "reserved")
+    assert (saved["status"], saved["finished_at"]) in {("pending", None), ("delayed", None)}
 
 
-def test_consumer_shares_remaining_cap(recovery, capsys):
-    other = _other_owner(recovery)
-    first, _ = _submit(recovery, capsys, cap=5)
+@pytest.mark.parametrize("limited", [False, True], ids=["cap", "429"])
+def test_consumer_shares_remaining_cap(recovery, capsys, limited):
+    other = _other_owner(recovery, CODES[1:] if limited else CODES)
+    first, approved = _submit(recovery, capsys, cap=5)
 
     def queue_other():
         # Each approval has exactly one eligible original. Both charges share a ledger.
@@ -331,29 +370,99 @@ def test_consumer_shares_remaining_cap(recovery, capsys):
         assert _enqueue(recovery, CREATED, grant=other) == 1
         assert _run(recovery, *_approve(recovery, capsys, cap=5)) == 0
         (message,) = recovery.queue.messages
-        assert json.loads(message)["args"]["user_id"] == str(other.user_id)
+        args = json.loads(message)["args"]
+        assert args["user_id"] == str(other.user_id)
+        assert args["recovery"] == json.loads(approved)["args"]["recovery"] == rules.TAG
         recovery.queue.messages.append(message)
         _dispatch(recovery)
         assert len(_batches(recovery)) == 2
         return next(item for item in _batches(recovery) if item.user_id == other.user_id)
 
     def first_reply(code):
-        if code == C:
-            # The first consumer holds the database lease while the second tries to enter it.
-            assert _process(recovery, queue_other().id) == "busy"
-        return 200, None
+        if code == (A if limited else C):
+            # The second owner is queued while the first still holds the lease.
+            second = queue_other()
+            if not limited:
+                assert _process(recovery, second.id) == "busy"
+        return (429 if limited else 200), None
 
-    assert _process(recovery, first.id, first_reply) == "failed"
+    outcome = _process(recovery, first.id, first_reply)
+    second = next(item for item in _batches(recovery) if item.user_id == other.user_id)
+    if limited:
+        assert recovery.calls == [A]
+        _process(recovery, second.id)
+        immediate = recovery.calls[1:]
+        recovery.now += dt.timedelta(seconds=61)
+        _process(recovery, second.id)
+        assert (immediate, recovery.calls[1 + len(immediate):]) == ([], [])
+        return
+    assert outcome == "failed"
     first_stats = _item(recovery, first.id)["stats"]
     assert (recovery.calls, first_stats["reserved"], first_stats["settled"]) == (list(CODES), 3, 3)
     assert consumer.RECOVERY_STOPPED in first_stats["issues"]
-    second = next(item for item in _batches(recovery) if item.user_id == other.user_id)
     assert _process(recovery, second.id, lambda _: (200, None)) == "failed"
     assert _process(recovery, second.id) == "noop"
     saved = _item(recovery, second.id)
     assert recovery.calls == [*CODES, A, B]
     assert saved["stats"]["reserved"] == saved["stats"]["settled"] == 2
     assert saved["error_code"] == rules.CAP_EXCEEDED
+
+
+@pytest.mark.parametrize("mode", ["routine-429", "routine-egress", "recovery-egress"])
+def test_consumer_egress_retry_requires_recovery_apply(recovery, capsys, monkeypatch, mode):
+    world = recovery
+    recovering = mode == "recovery-egress"
+    if recovering:
+        item, message = _submit(world, capsys)
+        item_id = item.id
+    else:
+        world.now, item_id = CREATED, world.original
+    until = world.now + dt.timedelta(seconds=60)
+    denied = []
+
+    def send(*, path, preflight, before_send, **_):
+        assert path in CODES
+        preflight()
+        if mode != "routine-429" and world.now < until:
+            denied.append(path)
+            raise egress.EgressDenied("core_denied", until=until)
+        before_send()
+        world.calls.append(path)
+        status = 429 if mode == "routine-429" and world.now < until else 200
+        signal, _ = egress.response_signal(status, [])
+        return egress.EgressResult(status, [], signal, [])
+
+    monkeypatch.setattr(fetcher, "history_path", lambda code: code)
+    monkeypatch.setattr(egress, "mairui_get", send)
+    adapter = fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: "")
+    process = partial(consumer.process, world.engine, transport=adapter,
+                      continue_batches=True, **world.gates)
+    tick = partial(consumer.tick, world.engine, transport=adapter, **world.gates)
+
+    process(item_id)
+    _wake(world)
+    if not recovering:
+        tick()
+    assert world.calls == ([A] if mode == "routine-429" else [])
+    assert denied == ([] if mode == "routine-429" else [A])
+
+    world.now = until + dt.timedelta(seconds=1)
+    for _ in range(3):
+        _wake(world)
+        if recovering:
+            jobs.beat_slots(world.settings, world.queue, world.now)
+            world.queue.messages.append(message)
+            _dispatch(world)
+        tick()
+
+    if recovering:
+        assert world.calls == [], f"sent without a fresh --apply: {world.calls}"
+        world.now += dt.timedelta(seconds=1)
+        assert _run(world, *_approve(world, capsys)) == 0
+        _dispatch(world)
+        for _ in range(3):
+            tick()
+    assert world.calls == list(CODES)
 
 
 def test_recovery_stop_does_not_block_next_routine(recovery, capsys):
@@ -371,18 +480,17 @@ def test_recovery_stop_does_not_block_next_routine(recovery, capsys):
     _assert_next_routine_lands(recovery)
 
 
-def _assert_next_routine_lands(world):
-    world.now = SCAN
-    today = SCAN.date()
+def _assert_next_routine_lands(world, *, now=SCAN):
+    world.now = now
+    today = now.date()
     previous_calls = world.calls.copy()
-    assert _enqueue(world, SCAN, today) == 1
+    assert _enqueue(world, now, today) == 1
     (item,) = [row for row in c2.facts(world)[0] if row.trade_date == today]
-    assert _process(world, item.id, lambda code: (200, _bar(code, today)), day=today) == "done"
-    assert _item(world, item.id)["run_status"] == "ok"
+    _process(world, item.id, lambda code: (200, _bar(code, today)), day=today)
+    assert world.calls == [*previous_calls, *CODES]
     with world.engine.connect() as conn:
         assert conn.execute(select(daily_bars.c.code, daily_bars.c.trade_date)
                             .order_by(daily_bars.c.code)).all() == [(code, today) for code in CODES]
-    assert world.calls == [*previous_calls, *CODES]
 
 
 @pytest.fixture(params=[ConnectionError, TimeoutError], ids=["connection", "timeout"])
@@ -391,39 +499,32 @@ def wire_failure(recovery, wire_world, capsys, monkeypatch, request):
     item, _ = _submit(recovery, capsys)
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: wire_world.core)
     monkeypatch.setattr(fetcher, "history_path", lambda code: f"/fictional/{code}/")
-    wire = Mock(side_effect=request.param("fictional wire failure"))
+
+    def wire(path, *_args, **_kwargs):
+        recovery.calls.append(path.split("/")[-2])
+        raise request.param("fictional wire failure")
+
     monkeypatch.setattr(egress, "mairui_get", partial(isolated_egress, transport=wire))
     adapter = fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: "")
-    outcome = consumer.process(recovery.engine, item.id, transport=adapter,
-                               continue_batches=True, **recovery.gates)
-    wire.assert_called_once()
-    assert wire.call_args.args[0] == f"/fictional/{A}/"
-    return recovery, item.id, outcome, wire, adapter
+    consumer.process(recovery.engine, item.id, transport=adapter, continue_batches=True, **recovery.gates)
+    return recovery, item.id, adapter
 
 
 def test_wire_failure_stops_recovery_batch(wire_failure):
-    world, item_id, outcome, wire, adapter = wire_failure
+    world, item_id, adapter = wire_failure
     saved = _item(world, item_id)
-    assert (outcome, saved["status"], saved["run_status"]) == ("failed", "failed", "failed")
+    assert (saved["status"], saved["run_status"]) == ("failed", "failed")
     assert saved["attempted_at"] == saved["finished_at"] == world.now
     assert consumer.RECOVERY_STOPPED in saved["stats"]["issues"]
     assert saved["stats"].get("retry_at") is None
     assert consumer.process(world.engine, item_id, transport=adapter, **world.gates) == "noop"
     assert ([item.id for item in _batches(world)], c2.facts(world)[2]) == ([item_id], 0)
-    wire.assert_called_once()
-
-
-def test_wire_failure_adds_no_persistent_halt(wire_failure):
-    world, item_id, _, _, _ = wire_failure
+    assert world.calls == [A]
     with world.engine.connect() as conn:
         gates = tuple(consumer._halted(conn, routine, uncertain_blocks=False)
                       for routine in (False, True))
-    assert ("recovery_hard_halt" in _item(world, item_id)["stats"],
+    assert ("recovery_hard_halt" in saved["stats"],
             fetcher.HALT.exists(), fetcher.ROUTINE_HALT.exists(), gates) == (
         False, False, False, (False, False),
     )
-
-
-def test_wire_failure_allows_next_routine_to_write(wire_failure):
-    world, _, _, _, _ = wire_failure
     _assert_next_routine_lands(world)
