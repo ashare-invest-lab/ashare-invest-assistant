@@ -65,7 +65,12 @@ from app.feedback.worker import task as rc5_expiry_task
 from app.ingest.daily_bars_plan import BEIJING
 from app.intraday.engine import TASK as INTRADAY_UPDATED
 from app.intraday.engine import task as intraday_updated_task
-from app.marketdata.daily_bars import DAILY_BARS_FETCH, daily_bars_fetch_task
+from app.marketdata.daily_bars import (
+    DAILY_BARS_FETCH,
+    DAILY_BARS_RECOVER,
+    daily_bars_fetch_task,
+    daily_bars_recover_task,
+)
 from app.master.mairui_snapshot import TASK as MAIRUI_SNAPSHOT
 from app.plans.worker import TASK as PLAN_CONDITIONS
 from app.plans.worker import task as plan_conditions_task
@@ -413,6 +418,7 @@ TASKS: Final[dict[str, Task]] = {
     RECONCILE_VENDOR_APPLY: reconcile_vendor_apply_task,
     VENDOR_SWEEP: vendor_sweep_task,
     DAILY_BARS_FETCH: daily_bars_fetch_task,
+    DAILY_BARS_RECOVER: daily_bars_recover_task,
 }
 #: 失败重试（10 分钟后，共 3 次）且执行时持锁的任务 → 重试用尽时的处理
 RETRY_TASKS: Final[dict[str, Callable[[Settings, dict[str, Any], BaseException], None]]] = {

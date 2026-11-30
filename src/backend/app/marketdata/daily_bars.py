@@ -36,6 +36,7 @@ from app.reports.service import covered
 from app.schemas.enums import GapReason
 
 DAILY_BARS_FETCH: str = "daily_bars_fetch"
+DAILY_BARS_RECOVER: str = "daily_bars_recover"
 DELIVERY_DAY: ContextVar[dt.date | None] = ContextVar("daily_bars_delivery_day", default=None)
 UPSERT_BATCH_ROWS: Final[int] = 1000
 UPSERT_PARAMS_PER_ROW: Final[int] = 14
@@ -852,6 +853,32 @@ def _validate_task_args(
     ):
         raise ValueError("window_trading_days must be a positive integer")
     return day, uid
+
+
+def daily_bars_recover_task(
+    settings: Settings, trade_date: str, user_id: str, codes: list[str], recovery: str
+) -> int:
+    from app.marketdata import daily_bars_outbox
+    from app.workers.jobs import _engine
+
+    day, uid = _validate_task_args(trade_date, user_id, 1)
+    if uid is None:
+        raise ValueError("user_id is required for recovery")
+    if settings.daily_bars_source != "mairui":
+        raise ValueError("recovery requires the mairui outbox")
+    if (
+        not isinstance(codes, list) or not codes
+        or any(not isinstance(code, str) or not code for code in codes)
+    ):
+        raise ValueError("codes must be a nonempty list of nonempty strings")
+    if not isinstance(recovery, str) or not recovery:
+        raise ValueError("recovery tag is required")
+    with _engine(settings).begin() as conn:
+        daily_bars_outbox.enqueue(
+            conn, trade_date=day, user_id=uid, window_trading_days=1,
+            batch_kind="backfill", codes=codes, recovery=recovery,
+        )
+    return 0
 
 
 def daily_bars_fetch_task(

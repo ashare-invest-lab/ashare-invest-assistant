@@ -100,6 +100,7 @@ def enqueue(
     codes: Sequence[str] | None = None,
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
+    recovery: str | None = None,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
@@ -107,6 +108,7 @@ def enqueue(
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
+            recovery=recovery,
         )
 
 
@@ -123,12 +125,18 @@ def _enqueue(
     codes: Sequence[str] | None = None,
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
+    recovery: str | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if recovery is not None and (
+        not isinstance(recovery, str) or not recovery or batch_kind != "backfill"
+        or not codes or universe is not None or window_trading_days != 1
+    ):
+        raise ValueError("recovery requires a tag, backfill, explicit codes and a one-day window")
     ingest.validate_backfill_universe(universe, batch_kind, codes)
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0
@@ -147,6 +155,8 @@ def _enqueue(
             raise ValueError("codes must contain nonempty strings")
         codes = sorted(set(codes))
         suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
+        if recovery is not None:
+            suffix = f":recover={recovery}"
     stamp = now if now is not None else utcnow()
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
@@ -209,6 +219,8 @@ def _enqueue(
                 )
             continue
         stats = _empty_stats(owner, window_trading_days)
+        if recovery is not None:
+            stats["recovery"] = {"tag": recovery, "requested_at": stamp.isoformat()}
         if remaining is not None:
             stats["remaining"] = list(remaining)
         if codes is not None:
