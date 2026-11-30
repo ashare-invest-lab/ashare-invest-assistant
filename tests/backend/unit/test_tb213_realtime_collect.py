@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from app.marketdata import realtime_collect
@@ -599,7 +600,7 @@ def test_each_batch_refreshes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def fetch(*_args: object, **kwargs: object) -> tuple[int, object]:
         seen.append(kwargs["now"])  # type: ignore[arg-type]
-        codes = str(kwargs["path"]).split("=")[-1].split(",")
+        codes = str(kwargs["query"]).split("=")[-1].split(",")
         return 200, [{"code": code, "dm": code.split(".", 1)[0], "ts": NOW} for code in codes]
 
     monkeypatch.setattr(realtime_collect, "_fetch_with_egress", fetch)
@@ -615,6 +616,52 @@ def test_each_batch_refreshes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         == 1
     )
     assert seen == stamps[1:]
+
+
+def test_live_get_target_separates_credential_and_batch_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    codes = [f"990{i:03d}.SH" for i in range(21)]
+    conn = Mock()
+    engine = Mock()
+    engine.begin.return_value = _Context(conn)
+    clock = SimpleNamespace(trade_date=NOW.date(), session=SimpleNamespace(value="morning"))
+    monkeypatch.setattr(realtime_collect, "_open_clock", lambda *_args: clock)
+    monkeypatch.setattr(realtime_collect, "active_licence_id", lambda *_args: LICENCE)
+    monkeypatch.setattr(realtime_collect, "_owned_codes", lambda *_args: codes)
+    monkeypatch.setattr(realtime_collect, "get_ingest_core", lambda: object())
+    monkeypatch.setattr(realtime_collect, "single_egress", lambda _engine: _Context(object()))
+    monkeypatch.setattr(realtime_collect, "_write_rows", lambda _conn, rows, _batch: len(rows))
+
+    targets: list[str] = []
+
+    def fake_get(*, path: str, secret: str, query: str, **_options: object) -> SimpleNamespace:
+        assert path == "/hsrl/ssjy_more/"
+        target = path + quote(secret, safe="") + query
+        targets.append(target)
+        parsed_query = parse_qs(urlsplit(target).query, strict_parsing=True)
+        assert list(parsed_query) == ["stock_codes"]
+        (stock_codes,) = parsed_query["stock_codes"]
+        rows = [{"dm": code.split(".", 1)[0], "ts": NOW} for code in stock_codes.split(",")]
+        return SimpleNamespace(status=200, body=rows)
+
+    monkeypatch.setattr(realtime_collect, "mairui_get", fake_get)
+    result = realtime_collect.collect_realtime_quotes(
+        conn,
+        Mock(realtime_quotes_source="mairui"),
+        owner=OWNER,
+        now=NOW,
+        secret_loader=Mock(return_value="synthetic-licence/v1"),
+        engine=engine,
+        stop=tmp_path / "STOP",
+        halt=tmp_path / "HALT",
+    )
+
+    assert result == len(codes)
+    assert targets == [
+        "/hsrl/ssjy_more/synthetic-licence%2Fv1?stock_codes=" + ",".join(codes[:20]),
+        "/hsrl/ssjy_more/synthetic-licence%2Fv1?stock_codes=" + codes[20],
+    ]
 
 
 def test_closed_session_stops_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -744,6 +791,49 @@ def test_http_fetch_runs_before_write_transaction(monkeypatch: pytest.MonkeyPatc
     assert fake_engine.begin_calls == 1
 
 
+def test_http_404_stops_round_without_write_retry_or_halt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    codes = [f"990{i:03d}.SH" for i in range(41)]
+    engine = Mock()
+    halt = tmp_path / "HALT"
+    clock = SimpleNamespace(trade_date=NOW.date(), session=SimpleNamespace(value="morning"))
+    monkeypatch.setattr(realtime_collect, "_open_clock", lambda *_args: clock)
+    monkeypatch.setattr(realtime_collect, "active_licence_id", lambda *_args: LICENCE)
+    monkeypatch.setattr(realtime_collect, "_owned_codes", lambda *_args: codes)
+    monkeypatch.setattr(realtime_collect, "get_ingest_core", lambda: object())
+    monkeypatch.setattr(realtime_collect, "single_egress", lambda _engine: _Context(object()))
+    first_batch = [{"dm": code.split(".", 1)[0], "ts": NOW} for code in codes[:20]]
+    client = Mock(
+        side_effect=[
+            SimpleNamespace(status=200, body=first_batch),
+            SimpleNamespace(status=404, body=None),
+        ]
+    )
+    write = Mock()
+    monkeypatch.setattr(realtime_collect, "mairui_get", client)
+    monkeypatch.setattr(realtime_collect, "_write_rows", write)
+
+    with pytest.raises(
+        realtime_collect.RealtimeCollectionStoppedError, match=r"^realtime_http_404$"
+    ):
+        realtime_collect.collect_realtime_quotes(
+            Mock(),
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            secret_loader=Mock(return_value="synthetic-licence"),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=halt,
+        )
+
+    assert client.call_count == 2
+    write.assert_not_called()
+    engine.begin.assert_not_called()
+    assert not halt.exists()
+
+
 @pytest.mark.parametrize("status", [101, 103, 429, 503])
 def test_fatal_http_status_persists_halt(tmp_path: Path, status: int) -> None:
     halt = tmp_path / "HALT"
@@ -839,8 +929,10 @@ def test_replay_transport_runs_collection_without_socket_or_credential(
     writes: list[list[dict[str, object]]] = []
     calls: list[tuple[str, str]] = []
     secret_loader = Mock(side_effect=AssertionError("replay must not load credentials"))
+    core = Mock(side_effect=AssertionError("replay must not enter live egress"))
     monkeypatch.setenv("MAIRUI_MODE", "replay")
     monkeypatch.setattr(realtime_collect, "verification_is_offline", lambda: True)
+    monkeypatch.setattr(realtime_collect, "get_ingest_core", core)
     monkeypatch.setattr(
         realtime_collect,
         "_open_clock",
@@ -878,3 +970,4 @@ def test_replay_transport_runs_collection_without_socket_or_credential(
     assert len(writes) == 1
     assert writes[0][0]["code"] == "990000.SH"
     secret_loader.assert_not_called()
+    core.assert_not_called()

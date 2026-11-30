@@ -45,7 +45,7 @@ log = logging.getLogger("app.marketdata.realtime_collect")
 HALT = DAILY_HALT
 SOURCE = "mairui"
 # Endpoint documented in docs/plan.md §2.1 and §0A.6.
-PATH = "/hsrl/ssjy_more?stock_codes="
+PATH = "/hsrl/ssjy_more/"
 # docs/plan.md §0A.6 / §2.1: the multi-stock endpoint accepts at most 20 codes.
 MAX_CODES_PER_REQUEST = 20
 OPEN_SESSIONS = frozenset({"morning", "afternoon"})
@@ -375,6 +375,7 @@ def _fetch_with_egress(
     secret_loader: SecretLoader,
     stop: Path,
     halt: Path,
+    query: str = "",
 ) -> tuple[int, object]:
     if stop.is_file():
         _persist_halt(halt, "STOP")
@@ -384,7 +385,7 @@ def _fetch_with_egress(
     if upstream is not None and verification_is_offline():
         # Replay transport is an explicit offline seam. It never loads a
         # credential or enters the live egress path.
-        return upstream(path, "")
+        return upstream(path.removesuffix("/") + query if query else path, "")
     core = get_ingest_core()
     if core is None:
         raise RealtimeCollectionStoppedError("ingest_core_unavailable")
@@ -401,6 +402,7 @@ def _fetch_with_egress(
                 licence_id=licence_id,
                 user_id=owner,
                 path=path,
+                query=query,
                 secret=secret,
                 priority=Priority.P0,
                 clock=lambda: _now(None),
@@ -463,14 +465,15 @@ def collect_realtime_quotes(
         request_licence = active_licence_id(conn, owner, request_stamp)
         if request_licence is None:
             raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
-        path = PATH + quote(",".join(group), safe=",")
+        query = "?stock_codes=" + quote(",".join(group), safe=",")
         status, body = _fetch_with_egress(
             engine,
             settings,
             owner=owner,
             licence_id=request_licence,
             now=request_stamp,
-            path=path,
+            path=PATH,
+            query=query,
             upstream=hook,
             secret_loader=secret_loader,
             stop=stop,
