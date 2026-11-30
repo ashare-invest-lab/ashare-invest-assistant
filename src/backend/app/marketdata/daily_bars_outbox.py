@@ -29,6 +29,16 @@ def utcnow() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+def parse_recovery_approved_at(value: object) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = dt.datetime.fromisoformat(value)
+        return stamp.astimezone(dt.UTC) if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 @contextmanager
 def _guard_delivery_writes(conn: Connection, universe: str | None) -> Iterator[None]:
     from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError

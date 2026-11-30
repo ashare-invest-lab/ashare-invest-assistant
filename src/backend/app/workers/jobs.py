@@ -597,9 +597,9 @@ def beat_slots(
 
 
 def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[tuple[str, str]]:
-    """执行队列里的任务，返回 ``[(任务名, ok / failed / unknown / bad_payload)]``。"""
+    """执行队列里的任务，返回任务名和执行或跳过状态。"""
     from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
-    from app.marketdata.daily_bars_outbox import RECOVERY_APPROVED_AT
+    from app.marketdata.daily_bars_outbox import RECOVERY_APPROVED_AT, parse_recovery_approved_at
 
     r = client or _redis(settings)
     done: list[tuple[str, str]] = []
@@ -611,14 +611,15 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             try:
                 body = json.loads(raw)  # type: ignore[arg-type]
                 task = str(body["task"])
+                approved_at = None
+                if task == DAILY_BARS_RECOVER:
+                    approved_at = parse_recovery_approved_at(body.get("approved_at"))
+                    if approved_at is None:
+                        log.warning("legacy recovery without approved_at, needs fresh --apply")
+                        done.append((task, "blocked"))
+                        continue
                 args = dict(body.get("args") or {})
                 attempt = int(body.get("attempt", 1))
-                approved_at = None
-                if task == DAILY_BARS_RECOVER and "approved_at" in body:
-                    approved_at = dt.datetime.fromisoformat(body["approved_at"])
-                    if approved_at.tzinfo is None:
-                        raise ValueError("recovery approval timestamp requires a timezone")
-                    approved_at = approved_at.astimezone(dt.UTC)
             except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
                 log.warning("worker 丢弃无法解析的任务")
                 done.append(("", "bad_payload"))
