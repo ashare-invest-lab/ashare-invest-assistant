@@ -14,6 +14,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Final
 from urllib.parse import quote
@@ -31,12 +32,12 @@ from app.db.tables.market import quotes_snapshot, securities
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.daily_lists import HALT as DAILY_HALT
-from app.ingest.daily_lists import STOP, credential, limited
+from app.ingest.daily_lists import STOP, credential, response_signal
 from app.ingest.egress import EgressDenied, mairui_get, single_egress
 from app.ingest.mode import verification_is_offline
 from app.ingest.runtime import get_ingest_core
 from app.ingest.state import Priority
-from app.ingest.upstream import Signal, classify
+from app.ingest.upstream import Signal
 from app.marketdata.daily_snapshot import active_licence_id
 
 log = logging.getLogger("app.marketdata.realtime_collect")
@@ -177,13 +178,14 @@ def _normalise_rows(
 def _validate_response(
     status: int, body: object, *, halt: Path | None = None
 ) -> list[Mapping[str, object]]:
-    if status in (101, 103, 429, 503) or status != 200:
-        if status in (101, 103, 429, 503) and halt is not None:
-            _persist_halt(halt, f"realtime_http_{status}")
+    signal, _ = response_signal(status, body)
+    if signal in {Signal.UNKNOWN_RESPONSE, Signal.INVALID} and halt is not None:
+        _persist_halt(halt, signal.value)
+    if status != 200:
         if status in (103, 429):
             log.error("实时行情上游触发限流，停止本轮")
         raise RealtimeCollectionStoppedError(f"realtime_http_{status}")
-    if limited(status, body) or classify(status, body) is not Signal.OK:
+    if signal != Signal.OK:
         raise RealtimeCollectionStoppedError("realtime_upstream_error")
     return _response_rows(body)
 
@@ -360,6 +362,17 @@ def realtime_quotes_seam[T](
 ) -> T:
     if sender is None:
         return operation(*args, **options)
+    if (before_send := options.get("before_send")) is not None:
+        params = signature(operation).parameters
+        if not any(
+            p.kind == Parameter.VAR_KEYWORD
+            or (p.name == "before_send"
+                and p.kind in {Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD})
+            for p in params.values()
+        ):
+            assert callable(before_send)  # noqa: S101 - supplied by collection.
+            before_send()
+            del options["before_send"]
     return operation(*args, transport=sender, **options)
 
 
@@ -387,6 +400,7 @@ def _fetch_with_egress(
     stop: Path,
     halt: Path,
     query: str = "",
+    before_send: Callable[[], None] | None = None,
 ) -> tuple[int, object]:
     if stop.is_file():
         _persist_halt(halt, "STOP")
@@ -421,6 +435,7 @@ def _fetch_with_egress(
                 stop=stop,
                 halt=halt,
                 sender=sender,
+                **({"before_send": before_send} if before_send is not None else {}),
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
@@ -478,12 +493,20 @@ def collect_realtime_quotes(
         if request_licence is None:
             raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
         query = "?stock_codes=" + quote(",".join(group), safe=",")
+        def check_session(licence: uuid.UUID = request_licence) -> None:
+            stamp = _now(read_clock())
+            current = _open_clock(conn, settings, stamp)
+            if current is None or current.session.value not in OPEN_SESSIONS:
+                raise RealtimeCollectionStoppedError("realtime_session_closed")
+            if active_licence_id(conn, owner, stamp) != licence:
+                raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
+
         status, body = _fetch_with_egress(
             engine,
             settings,
             owner=owner,
             licence_id=request_licence,
-            now=request_stamp,
+            now=request_stamp, before_send=check_session,
             path=PATH,
             query=query,
             upstream=hook,

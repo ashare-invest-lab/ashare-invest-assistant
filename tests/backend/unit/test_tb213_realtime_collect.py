@@ -949,11 +949,11 @@ def test_http_404_stops_round_without_write_retry_or_halt(
 
 
 @pytest.mark.parametrize("status", [101, 103, 429, 503])
-def test_fatal_http_status_persists_halt(tmp_path: Path, status: int) -> None:
+def test_only_unknown_503_persists_halt(tmp_path: Path, status: int) -> None:
     halt = tmp_path / "HALT"
     with pytest.raises(realtime_collect.RealtimeCollectionStoppedError):
         realtime_collect._validate_response(status, [], halt=halt)
-    assert halt.is_file()
+    assert halt.is_file() == (status == 503)
 
 
 def test_stop_gate_persists_halt_before_core_or_credential(

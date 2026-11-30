@@ -397,10 +397,10 @@ def test_mairui_requires_receipt_and_budget(
 # ---------------------------------------------------------------------------
 
 
-def test_batch_budget_halts_on_103(
+def test_batch_budget_stops_round_on_103(
     temp_db: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§8.1 :420、:446；§3 :85：假 transport 第 2 次返回 103，恰 2 次、写 HALT，剩余 4 只记 halted，已成功 1 行；再 tick 0 次。不进 RETRY_TASKS。"""
+    """§8.1 :420、:446；§3 :85：假 transport 第 2 次返回 103，恰 2 次、停当轮，已成功 1 行。不进 RETRY_TASKS。"""
     _assert_fetch_not_retried()
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT", "fetch_mairui_daily_bars")
     monkeypatch.setattr(ibars, "DAILY_BARS_BATCH_LIMIT", 5)
@@ -420,31 +420,18 @@ def test_batch_budget_halts_on_103(
             clock=_clock,
         )
         assert len(calls) == 2
-        assert halt_path.is_file()
+        assert not halt_path.exists()
         issues = _issues(conn)
-        assert issues.count("daily_bars_upstream_halted") == 4
+        assert issues == ["daily_bars_ip_limited"]
         assert written == 1
         assert _bar_count(conn) == 1
-        calls2: list[tuple[str, dt.date, dt.date]] = []
-        again = ibars.fetch_mairui_daily_bars(
-            conn,
-            trade_date=OPEN_10,
-            user_id=OWNER,
-            transport=_ok_transport(calls2),
-            stop_path=stop_path,
-            halt_path=halt_path,
-            grant_reader=_valid_grant,
-            clock=_clock,
-        )
-        assert calls2 == [] and again == 0
-        assert "daily_bars_upstream_halted" in _issues(conn)
     _assert_fetch_not_retried()
 
 
-def test_batch_budget_halts_on_429(
+def test_batch_budget_stops_round_on_429(
     temp_db: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """§8.1 :420、:446；§3 :85：假 transport 第 2 次返回 429，恰 2 次、写 HALT，剩余 4 只记 halted，已成功 1 行；再 tick 0 次。不进 RETRY_TASKS。"""
+    """§8.1 :420、:446；§3 :85：假 transport 第 2 次返回 429，恰 2 次、停当轮，已成功 1 行。不进 RETRY_TASKS。"""
     _assert_fetch_not_retried()
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT", "fetch_mairui_daily_bars")
     monkeypatch.setattr(ibars, "DAILY_BARS_BATCH_LIMIT", 5)
@@ -464,24 +451,11 @@ def test_batch_budget_halts_on_429(
             clock=_clock,
         )
         assert len(calls) == 2
-        assert halt_path.is_file()
+        assert not halt_path.exists()
         issues = _issues(conn)
-        assert issues.count("daily_bars_upstream_halted") == 4
+        assert issues == ["daily_bars_ip_limited"]
         assert written == 1
         assert _bar_count(conn) == 1
-        calls2: list[tuple[str, dt.date, dt.date]] = []
-        again = ibars.fetch_mairui_daily_bars(
-            conn,
-            trade_date=OPEN_10,
-            user_id=OWNER,
-            transport=_ok_transport(calls2),
-            stop_path=stop_path,
-            halt_path=halt_path,
-            grant_reader=_valid_grant,
-            clock=_clock,
-        )
-        assert calls2 == [] and again == 0
-        assert "daily_bars_upstream_halted" in _issues(conn)
     _assert_fetch_not_retried()
 
 

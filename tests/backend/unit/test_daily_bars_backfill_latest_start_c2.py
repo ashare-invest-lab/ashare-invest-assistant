@@ -242,12 +242,12 @@ def test_running_backfill_finishes_across_guard_without_continuation(
     queue(late, kind="backfill")
     assert tick(late) == 1
     items, runs, count = facts(late)
-    assert len(late.calls) == count == 2
+    assert len(late.calls) == count == 1
     assert len(items) == len(runs) == 1
-    assert items[0].status == "done"
+    assert items[0].status == "failed"
     assert items[0].error_code == "daily_bars_batch_expired"
     assert tick(late) == 0
-    assert len(late.calls) == 2
+    assert len(late.calls) == 1
 
 
 

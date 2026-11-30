@@ -361,13 +361,14 @@ class IngestCore:
             )
         return st._move(DataLicenceStatus.IP_LIMITED, "ip_limited", until=until)
 
-    def complete(self, d: Dispatch[Call], signal: Signal, now: dt.datetime) -> list[Transition]:
+    def complete(self, d: Dispatch[Call], signal: Signal, now: dt.datetime,
+                 *, upstream_code: str = "103") -> list[Transition]:
         self.scheduler.release(d.licence_id)
         lic = self.licences.get(d.licence_id)
         if lic is None:
             return []
         if signal == Signal.IP_LIMITED:
-            return self.apply_ip_limited(d.licence_id, now)
+            return self.apply_ip_limited(d.licence_id, now, upstream_code=upstream_code)
         return lic.state.on_result(signal, now, verify=d.item.verify)
 
     def allows(

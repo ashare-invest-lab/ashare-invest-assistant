@@ -205,10 +205,10 @@ def test_network_failure_keeps_status(world: SimpleNamespace) -> None:
 @pytest.mark.parametrize(
     ("status", "body", "reason", "halts"),
     [
-        (429, "103:同一证书60秒内IP超限", "103", True),
-        (429, "too many", "429", True),
-        (200, {"error": "103 IP 超限"}, "103", True),
-        (503, "请求过于频繁", "503", True),
+        (429, "103:同一证书60秒内IP超限", "103", False),
+        (429, "too many", "429", False),
+        (200, {"error": "103 IP 超限"}, "103", False),
+        (503, "请求过于频繁", "503", False),
     ],
 )
 @pytest.mark.parametrize("start", [PENDING, ACTIVE])
@@ -225,11 +225,8 @@ def test_limit_codes_no_retry_no_activate(
     row = _row(world)
     assert row.status == start and row.last_error_code == reason
     assert world.halt.exists() is halts
-    assert _events(world) == []
-    if halts:  # HALT 之后再来一条验证：零调用
-        result2 = _run(world)
-        assert (result2.reason, result2.calls) == ("STOP", 0)
-        assert world.calls == ["/tcalendar/list/2026/"]
+    events = _events(world)
+    assert [event.event for event in events] == (["ip_limited"] if reason in {"103", "429"} else [])
 
 
 @pytest.mark.parametrize("flag", ["stop", "halt"])

@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict, cast
 
 from sqlalchemy.engine import Connection, Engine
 
@@ -30,8 +30,8 @@ from app.ingest import daily_lists, egress, runtime
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, window_days
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
-from app.ingest.daily_lists import DailyHaltError, limited
-from app.ingest.egress import HALT_LIMIT, EgressDenied
+from app.ingest.daily_lists import DailyHaltError, response_signal
+from app.ingest.egress import HALT_HARD, EgressDenied
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
@@ -55,11 +55,12 @@ DAILY_BARS_BATCH_CEILING = 2000
 DAILY_BARS_DAILY_BATCH_CEILING = 500
 AUTHORIZATION = Path("/run/aia/receipts/mairui-daily-bars.json")
 HALT = Path("/run/aia/state/halt/mairui-daily-bars.HALTED")
+ROUTINE_HALT = HALT.with_name("mairui-daily-bars-routine.HALTED")
 # 日 K 回执与日 K outbox 共用。
 KIND = "mairui_daily_bars"
 
 
-def persist_halt(halt: Path, payload: bytes = HALT_LIMIT) -> bool:
+def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
     """O_EXCL 0600 fsync. FileExistsError counts as success. Returns False on I/O error."""
     try:
         fd = os.open(halt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -187,6 +188,26 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
     return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
 
 
+class ResponseStopError(DailyHaltError):
+    """Sanitized HTTP and business evidence, shared by the adapter and offline seam."""
+
+    def __init__(self, status: int, signal: Signal, code: str | None) -> None:
+        self.signal = signal
+        self.evidence = {"http_status": status or None, "business_code": code,
+                         "classification": signal.value}
+        super().__init__(f"daily_bars_{signal.value}")
+
+    @property
+    def hard(self) -> bool:
+        return self.signal in {Signal.UNKNOWN_RESPONSE, Signal.INVALID, Signal.NOT_ENTITLED,
+                               Signal.CLIENT_ERROR, Signal.SERVER_ERROR}
+
+
+class _SendChecks(TypedDict, total=False):
+    preflight: Callable[[], None]
+    before_send: Callable[[], None]
+
+
 class MairuiDailyBarsSource:
     """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
@@ -208,6 +229,8 @@ class MairuiDailyBarsSource:
         clock: Clock,
         stop: Path,
         halt: Path,
+        before_send: Callable[[], None] | None = None,
+        preflight: Callable[[], None] | None = None,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
@@ -230,15 +253,20 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
+                    **cast(_SendChecks, {
+                        key: check for key, check in
+                        (("preflight", preflight), ("before_send", before_send))
+                        if check is not None
+                    }),
                 )
             finally:
                 secret = ""
-            if (
-                result.status != 200
-                or result.signal != Signal.OK
-                or not isinstance(result.body, list)
-            ):
-                raise DailyHaltError("daily_bars_upstream_failed_no_retry")
+            signal, code_value = response_signal(result.status, result.body)
+            if signal == Signal.OK:
+                signal = result.signal
+            if signal != Signal.OK or result.status != 200 or not isinstance(result.body, list):
+                raise ResponseStopError(result.status, signal if signal != Signal.OK
+                                        else Signal.UNKNOWN_RESPONSE, code_value)
             return 200, parse_history(code, start, end, result.body)
 
         return send
@@ -391,6 +419,8 @@ def fetch_mairui_daily_bars(
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
+    remaining: Sequence[list[str]] | None = None,
+    save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(universe, batch_kind, codes_filter)
@@ -496,22 +526,39 @@ def fetch_mairui_daily_bars(
         if codes_filter is not None:
             selected = set(codes_filter)
             codes = [code for code in codes if code in selected]
-    if not codes:
+    if (halt_path is None and batch_kind == "daily" and window_trading_days is None
+            and universe is None and codes_filter is None
+            and trade_date == _stamp(now).astimezone(BEIJING).date()):
+        halt = ROUTINE_HALT
+    allowed = None if remaining is None else set(map(tuple, remaining))
+    page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
+    if allowed and any((a, b) not in page_keys for _, a, b in allowed):
+        raise DailyBarsPlanError("daily_bars_page_plan_changed")
+    ready = {code for code in codes if code_ready and code_ready(code)}
+    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
+            for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
+    saved = save_plan(plan) if save_plan else plan
+    planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
+    for code, first_day, last_day in saved:
+        planned.setdefault(code, []).append((dt.date.fromisoformat(first_day),
+                                             dt.date.fromisoformat(last_day)))
+    if not planned:
+        issues: list[str] = ["daily_bars_unverified_attempt"] if plan else []
         record_run(
             conn,
             trade_date,
             user_id,
             window_trading_days,
-            status="ok",
-            stats=_empty_stats(user_id, window_trading_days, codes=0),
+            status="partial" if issues else "ok",
+            stats=_empty_stats(user_id, window_trading_days, codes=len(ready), issues=issues),
         )
         return 0
+    codes = list(planned)
 
-    issues: list[str] = []
+    issues = []
     bars: list[DailyBar] = []
     last_received: dt.datetime | None = None
     calls = 0
-    already_ready = 0
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
 
@@ -528,25 +575,41 @@ def fetch_mairui_daily_bars(
         return 0
 
     cap = budget.cap or 0
-    batch_halted = False
+    batch_halted = expired = False
+    response_stop = None
     window_deferred = False
     for index, code in enumerate(codes):
-        if code_ready is not None and code_ready(code):
-            already_ready += 1
-            continue
-        if cap - calls < len(pages):
+        if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
         code_missing = 0
         code_start = len(bars)
         first: dt.date | None = None
-        consistent = all_pages_ok = True
-        for start, end in pages:
+        consistent = all_pages_ok = len(planned[code]) == len(pages)
+        for start, end in planned[code]:
             if halt.exists() or stop.exists():
                 batch_halted = True
                 break
             try:
                 http_status, payload = send(code, start, end)
+                signal, business_code = response_signal(http_status, payload)
+                if signal != Signal.OK:
+                    raise ResponseStopError(http_status, signal, business_code)
+            except ResponseStopError as exc:
+                response_stop = exc
+                batch_halted = exc.hard
+                last_received = _stamp(now)
+                if exc.signal == Signal.IP_LIMITED:
+                    del bars[code_start:]
+                    history_evidence.pop(code, None)
+                if exc.signal == Signal.DATA_MISSING:
+                    code_missing += sum(start <= day <= end for day in days)
+                break
+            except DailyBarsPlanError as exc:
+                if str(exc) != "daily_bars_batch_expired":
+                    raise
+                expired = True
+                break
             except HistoryWindowDeferredError:
                 window_deferred = True
                 break
@@ -555,9 +618,7 @@ def fetch_mairui_daily_bars(
                 break
             last_received = _stamp(now)
             calls += 1
-            if limited(http_status, payload) or (
-                isinstance(payload, DailyBarsResult) and payload.halted is not None
-            ):
+            if isinstance(payload, DailyBarsResult) and payload.halted is not None:
                 batch_halted = True
                 break
             received = (
@@ -618,6 +679,8 @@ def fetch_mairui_daily_bars(
             and final_rows
             and consistent
             and all_pages_ok
+            and not expired
+            and not response_stop
             and not batch_halted
             and not window_deferred
             and seen == {day for day in days if day >= first}
@@ -638,8 +701,14 @@ def fetch_mairui_daily_bars(
         if window_deferred:
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
+        if expired:
+            issues.append("daily_bars_batch_expired")
+            break
+        if response_stop and not batch_halted:
+            issues.append(str(response_stop))
+            break
         if batch_halted:
-            persist_halt(halt, HALT_LIMIT)
+            persist_halt(halt, HALT_HARD)
             issues.extend(["daily_bars_upstream_halted"] * (len(codes) - index))
             break
 
@@ -653,7 +722,9 @@ def fetch_mairui_daily_bars(
             licence_id=grant.licence_id,
             fetched_at=fetched_at,
         )
-        written = upsert.inserted + upsert.unchanged
+        written = upsert.inserted
+        if upsert.unchanged:
+            issues.append("daily_bars_existing_key")
         issues.extend(upsert.issues)
         if upsert.blocked_bj_unconfirmed:
             history_evidence = {
@@ -664,16 +735,22 @@ def fetch_mairui_daily_bars(
     run_status = (
         "partial"
         if issues
-        else ("ok" if last_received is not None or bars or already_ready else "skipped")
+        else ("ok" if last_received is not None or bars or ready else "skipped")
     )
     stats = _empty_stats(
         user_id,
         window_trading_days,
-        codes=len(codes),
+        codes=len(codes) + len(ready),
         inserted=written,
+        unchanged=upsert.unchanged if bars else 0,
+        conflicts=upsert.conflicts if bars else 0,
         missing=missing,
         issues=issues,
     )
+    if response_stop:
+        assert last_received is not None  # noqa: S101 - recorded with response_stop.
+        stats["response"] = {**response_stop.evidence, "recognized_at": last_received.isoformat()}
+        run_status = "failed"
     if history_evidence and not batch_halted:
         stats["history_evidence"] = history_evidence
     record_run(
@@ -681,7 +758,12 @@ def fetch_mairui_daily_bars(
         trade_date,
         user_id,
         window_trading_days,
-        status=run_status,
+        status="failed" if expired else run_status,
+        error="daily_bars_batch_expired"
+        if expired
+        else str(response_stop)
+        if response_stop
+        else None,
         stats=stats,
     )
     return written

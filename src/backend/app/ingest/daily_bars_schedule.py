@@ -23,8 +23,10 @@ def delayed_until(
     if batch_kind != "backfill" and window is None:
         return None
     local = now.astimezone(BEIJING)
-    if dt.time(17) <= local.time() < dt.time(17, 45) and covered(conn, local.date()):
-        return dt.datetime.combine(local.date(), dt.time(17, 45), BEIJING)
+    for start, end in ((dt.time(9, 30), dt.time(11, 30)), (dt.time(13), dt.time(14, 57)),
+                       (dt.time(17), dt.time(17, 45))):
+        if start <= local.time() < end and covered(conn, local.date()):
+            return dt.datetime.combine(local.date(), end, BEIJING)
     return None
 
 

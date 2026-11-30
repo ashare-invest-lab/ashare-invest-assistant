@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TypeGuard
 
-from sqlalchemy import Connection, Insert, event, insert, select, text
+from sqlalchemy import Connection, Insert, event, insert, select, text, update
 from sqlalchemy.engine import ExecutionContext
 
 from app.db.tables.daily_bars import outbox
@@ -82,6 +82,11 @@ def valid_grant(
     )
 
 
+def lock_listed(conn: Connection, owner: uuid.UUID, day: dt.date, window: int | None) -> None:
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:chain, 0))"),
+                 {"chain": f"{owner}:{day}:{window}:backfill:listed_sh_sz"})
+
+
 def enqueue(
     conn: Connection,
     *,
@@ -94,13 +99,14 @@ def enqueue(
     now: dt.datetime | None = None,
     codes: Sequence[str] | None = None,
     universe: str | None = None,
+    remaining: Sequence[list[str]] | None = None,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
             conn, trade_date=trade_date, user_id=user_id,
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
-            universe=universe,
+            universe=universe, remaining=remaining,
         )
 
 
@@ -116,6 +122,7 @@ def _enqueue(
     now: dt.datetime | None = None,
     codes: Sequence[str] | None = None,
     universe: str | None = None,
+    remaining: Sequence[list[str]] | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
@@ -176,14 +183,34 @@ def _enqueue(
                 stats=_empty_stats(owner, window_trading_days, issues=["data_licence_unavailable"]),
             )
             continue
+        if universe:
+            lock_listed(conn, owner, trade_date, window_trading_days)
         key = f"{owner}:{trade_date}:{window_trading_days}:{batch_kind}:{batch_seq}{suffix}"
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('daily_bars_outbox'), hashtext(:key))"),
             {"key": key},
         )
-        if conn.execute(select(outbox.c.id).where(outbox.c.idempotency_key == key)).first():
+        existing = conn.execute(
+            select(outbox).where(outbox.c.idempotency_key == key).with_for_update()
+        ).first()
+        if existing:
+            if (
+                remaining is not None
+                and existing.status == "pending"
+                and existing.attempted_at is None
+            ):
+                run = pipeline_runs.c.id == existing.pipeline_run_id
+                stats = conn.scalar(select(pipeline_runs.c.stats).where(run))
+                assert stats is not None  # noqa: S101 - existing outbox item references its run.
+                allowed = set(map(tuple, stats.get("remaining", remaining)))
+                narrowed = [page for page in remaining if tuple(page) in allowed]
+                conn.execute(
+                    update(pipeline_runs).where(run).values(stats={**stats, "remaining": narrowed})
+                )
             continue
         stats = _empty_stats(owner, window_trading_days)
+        if remaining is not None:
+            stats["remaining"] = list(remaining)
         if codes is not None:
             stats["codes_filter"] = codes
         if universe is not None:
