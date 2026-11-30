@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router';
@@ -27,6 +27,25 @@ describe('T-F68 限制管理页', () => {
     expect(await screen.findByText('屏蔽')).toBeInTheDocument();
     expect(await screen.findByText('已过期')).toBeInTheDocument();
     expect(await screen.findByText('示例银行')).toBeInTheDocument();
+  });
+
+  it('目标名称缺失或为空时，目标单元格显示名称缺证和原始 ID', async () => {
+    const base = {
+      kind: 'blocklist', target_type: 'security', until: null, reason: null,
+      created_at: '2026-11-20T12:00:00+08:00', status: 'active', removed_at: null,
+    } satisfies Omit<Restriction, 'id' | 'target_id' | 'name'>;
+    const items = [
+      { ...base, id: 'restriction-example-null', target_id: '600000.SH', name: null },
+      { ...base, id: 'restriction-example-empty', target_id: '600001.SH', name: '' },
+      { ...base, id: 'restriction-example-missing', target_id: '600002.SH' },
+    ];
+    server.use(http.get(`${API}/restrictions`, () => HttpResponse.json({ items, next_cursor: null, gaps: [] })));
+    renderPage();
+    for (const { target_id } of items) {
+      const cell = await screen.findByRole('cell', { name: `名称：缺证 ${target_id}` });
+      expect(within(cell).getByText('名称：缺证', { exact: true })).toBeVisible();
+      expect(within(cell).getByText(target_id, { exact: true })).toBeVisible();
+    }
   });
 
   it('空列表显示明确空态，且可以按类型筛选并写入 URL', async () => {
