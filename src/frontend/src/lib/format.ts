@@ -8,8 +8,10 @@ import { ownValue } from './enumValue';
  * 崩成 ErrorBoundary（市场页实测），这属于白屏级缺陷，不能等类型可空化才修。
  * 调用方仍应自行决定 null 时显示什么文案（本函数只保证不崩）。
  */
-export const fmtTime = (t: string | null | undefined) => {
+export const fmtTime = (t: unknown) => {
   if (t === null || t === undefined || t === '') return '';
+  // 后端误传数字等非字符串时不抛错（G-FE-DST-FMTTIME）。
+  if (typeof t !== 'string') return '—';
   if (t.endsWith('+08:00') || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(t)) {
     return t.replace('T', ' ').replace(/\+08:00$/, '').replace(/(:\d{2})\.\d+$/, '$1').replace(/:00$/, '');
   }
