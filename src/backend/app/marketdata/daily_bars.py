@@ -883,8 +883,8 @@ def daily_bars_recover_task(
     if not isinstance(recovery, str) or not recovery:
         raise ValueError("recovery tag is required")
     if (
-        day != rules.DAY or recovery != rules.TAG or not isinstance(frozen_targets, dict)
-        or approved_scope != rules.digest(day, recovery, frozen_targets)
+        day != rules.DAY or not rules.valid_tag(recovery) or not isinstance(frozen_targets, dict)
+        or approved_scope != rules.digest(day, rules.TAG, frozen_targets)
         or type(max_calls) is not int or not 0 < len(set(codes)) <= max_calls
     ):
         return 0

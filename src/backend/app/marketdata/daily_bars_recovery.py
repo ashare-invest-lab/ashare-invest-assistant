@@ -71,6 +71,15 @@ def digest(day: dt.date, tag: str, frozen: Mapping[str, OwnerTarget]) -> str:
     ).hexdigest()
 
 
+def valid_tag(tag: object) -> bool:
+    if not isinstance(tag, str):
+        return False
+    campaign, _, approval = tag.partition(":")
+    return tag == TAG or (
+        campaign == TAG and len(approval) == 32 and all(c in "0123456789abcdef" for c in approval)
+    )
+
+
 def window_issue(conn: Connection, day: dt.date, now: dt.datetime) -> str | None:
     bj = now.astimezone(BEIJING)
     if bj.time() >= BACKFILL_LATEST_START:
@@ -98,7 +107,7 @@ def scope_matches(
     approval: Mapping[str, Any],
     licence: uuid.UUID,
 ) -> bool:
-    if day != DAY or approval.get("tag") != TAG:
+    if day != DAY or not valid_tag(approval.get("tag")):
         return False
     current = targets(conn, day, now)
     target = current.get(str(owner))
@@ -192,10 +201,11 @@ def cap_available(conn: Connection, tag: str, cap: object, *, additional: int) -
         return False
     used = 0
     stats = pipeline_runs.c.stats
+    approval_tag = stats["recovery"]["tag"].astext
     for attempted, reserved, settled in conn.execute(
         select(outbox.c.attempted_at, stats["reserved"], stats["settled"])
         .join_from(outbox, pipeline_runs)
-        .where(stats["recovery"]["tag"].astext == tag)
+        .where(or_(approval_tag == tag, approval_tag.startswith(f"{tag}:", autoescape=True)))
     ):
         if reserved is None and attempted is None:
             reserved = 0
