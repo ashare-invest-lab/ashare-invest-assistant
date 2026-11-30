@@ -754,6 +754,26 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                     history = proven_history
                 if not original:
                     continue
+            else:
+                filtered_history: list[RowMapping] = []
+                older_unsent: set[tuple[str, ...]] = set()
+                # Walk oldest first so only earlier settled plans can explain an expired tail.
+                for prior in reversed(history[1:]):
+                    prior_stats = prior["stats"]
+                    proof = _settled_plan(prior_stats)
+                    if proof is not None:
+                        plan, reserved = proof
+                        older_unsent.update(map(tuple, plan[reserved:]))
+                    else:
+                        tail = prior_stats.get("remaining")
+                        if (prior["attempted_at"] is None
+                                and prior["error_code"] == "daily_bars_batch_expired"
+                                and "plan" not in prior_stats
+                                and _page_list(tail) and tail
+                                and older_unsent.issuperset(map(tuple, tail))):
+                            continue
+                    filtered_history.append(prior)
+                history = [row, *reversed(filtered_history)]
             grant = grant_reader(owner) if grant_reader else fetcher.read_daily_bars_grant(
                 now=now, user_id=owner)
             if not valid_grant(grant, owner, now):
