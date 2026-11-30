@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import cast
+from typing import TypeGuard, cast
 
 import redis
 from sqlalchemy import Connection, DateTime, Engine, func, select, update
@@ -660,16 +660,29 @@ def _listed_history(conn: Connection, owner: uuid.UUID, day: dt.date) -> Sequenc
     ).order_by(outbox.c.created_at.desc(), outbox.c.batch_seq.desc())).mappings().all()
 
 
+def _page_list(value: object) -> TypeGuard[list[list[str]]]:
+    return isinstance(value, list) and all(
+        isinstance(page, list) and len(page) == 3 and all(isinstance(v, str) for v in page)
+        for page in value
+    )
+
+
+def _settled_plan(stats: Mapping[str, object]) -> tuple[list[list[str]], int] | None:
+    plan, reserved = stats.get("plan"), stats.get("reserved")
+    settled = stats.get("settled")
+    if (_page_list(plan) and type(reserved) is int and 0 < reserved <= len(plan)
+            and type(settled) is int and settled == reserved):
+        return plan, reserved
+    return None
+
+
 def _unattempted(history: Sequence[RowMapping], candidates: list[list[str]]) -> list[list[str]]:
     sent: set[tuple[str, ...]] = set()
     for row in history:
-        stats = row["stats"]
-        plan, reserved = stats.get("plan"), stats.get("reserved")
-        if not (isinstance(plan, list) and type(reserved) is int and 0 < reserved <= len(plan)
-                and all(isinstance(p, list) and len(p) == 3 and all(isinstance(v, str) for v in p)
-                        for p in plan)
-                and type(stats.get("settled")) is int and stats["settled"] == reserved):
+        proof = _settled_plan(row["stats"])
+        if proof is None:
             return []
+        plan, reserved = proof
         sent.update(map(tuple, plan[:reserved]))
     return [page for page in candidates if tuple(page) not in sent]
 
@@ -704,7 +717,7 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                 row["error_code"] == RESUME_STALLED or RESUME_STALLED in stats.get("issues", [])
             )
             if (
-                not original or row["created_at"].astimezone(BEIJING).date() >= now.date()
+                row["created_at"].astimezone(BEIJING).date() >= now.date()
                 or any(
                     r["status"] in {"pending", "running", "halted"}
                     or r["error_code"] == RESUME_PENDING
@@ -719,6 +732,28 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                 )
             ):
                 continue
+            if not original:
+                tail = stats.get("remaining")
+                if ("plan" in stats or row["attempted_at"] is not None
+                        or row["error_code"] != "daily_bars_batch_expired"
+                        or not _page_list(tail) or not tail):
+                    continue
+                proven_history: list[RowMapping] = []
+                unsent: set[tuple[str, ...]] = set()
+                for prior in history[1:]:
+                    proof = _settled_plan(prior["stats"])
+                    if proof is None:
+                        if prior["attempted_at"] is not None:
+                            break
+                        continue
+                    plan, reserved = proof
+                    proven_history.append(prior)
+                    unsent.update(map(tuple, plan[reserved:]))
+                else:
+                    original = [page for page in tail if tuple(page) in unsent]
+                    history = proven_history
+                if not original:
+                    continue
             grant = grant_reader(owner) if grant_reader else fetcher.read_daily_bars_grant(
                 now=now, user_id=owner)
             if not valid_grant(grant, owner, now):
