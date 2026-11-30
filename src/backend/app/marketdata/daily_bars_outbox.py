@@ -221,6 +221,8 @@ def _enqueue(
                 )
             continue
         stats = _empty_stats(owner, window_trading_days)
+        if approval is not None:
+            stats["approval"] = approval
         if recovery is not None:
             stats["recovery"] = {
                 **(approval or {}), "tag": recovery, "requested_at": stamp.isoformat(),

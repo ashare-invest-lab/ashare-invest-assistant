@@ -807,12 +807,13 @@ def _publish_routine_close(
     stats = pipeline_runs.c.stats
     try:
         with engine.connect() as conn:
-            status, inserted, fetched_at, approval = conn.execute(
+            status, inserted, fetched_at, recovery, approval = conn.execute(
                 select(
                     pipeline_runs.c.status,
                     stats["inserted"].as_integer(),
                     stats["fetched_at"].astext.cast(DateTime(timezone=True)),
                     stats["recovery"].astext,
+                    stats["approval"].astext,
                 ).where(pipeline_runs.c.id == item["pipeline_run_id"])
             ).one()
     except Exception as exc:  # noqa: BLE001 - the post-commit read is best-effort.
@@ -822,6 +823,7 @@ def _publish_routine_close(
         status not in {"ok", "partial"}
         or not inserted
         or fetched_at is None
+        or recovery is not None
         or approval is not None
     ):
         return

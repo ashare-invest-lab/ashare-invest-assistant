@@ -543,3 +543,47 @@ def test_routine_sse_checks_committed_recovery_approval_even_if_classified_as_ro
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
     module._publish_routine_close(world.engine, object(), committed, NOW)
     assert len(published) == int(approval is None)
+
+
+@pytest.mark.parametrize("case", ["approval_only", "tagged_recovery", "routine"])
+def test_routine_sse_uses_approval_from_real_enqueue(world, monkeypatch, case):
+    module = implementation()
+    approval = {"approved_scope": "synthetic", "max_calls": 5}
+    options = {
+        "trade_date": DAY, "user_id": OWNER, "grant_reader": lambda _: GRANT, "now": NOW,
+    }
+    if case != "routine":
+        options["approval"] = approval
+    if case == "tagged_recovery":
+        options.update(
+            batch_kind="backfill", window_trading_days=1, codes=CODES, recovery="synthetic-recovery",
+        )
+    with world.engine.begin() as conn:
+        assert enqueue(conn, **options) == 1
+        assert enqueue(conn, **options) == 0
+
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
+    assert module.tick(
+        world.engine,
+        sse_client=object(),
+        transport=world.transport,
+        grant_reader=lambda _: GRANT,
+        clock=lambda: NOW,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == 1
+    items, runs, count = facts(world)
+    assert len(items) == len(runs) == 1
+    assert items[0].status == "done" and count == len(CODES)
+    assert len(published) == int(case == "routine")
+    if case == "approval_only":
+        assert runs[0].stats["approval"] == approval
+        assert "recovery" not in runs[0].stats
+    elif case == "tagged_recovery":
+        assert runs[0].stats["recovery"] == {
+            **approval, "tag": "synthetic-recovery", "requested_at": NOW.isoformat(),
+        }
+    else:
+        assert published[0]["data_status"] == "fresh"
+        assert "approval" not in runs[0].stats
