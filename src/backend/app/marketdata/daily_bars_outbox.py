@@ -101,6 +101,7 @@ def enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     recovery: str | None = None,
+    approval: dict[str, object] | None = None,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
@@ -108,7 +109,7 @@ def enqueue(
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
-            recovery=recovery,
+            recovery=recovery, approval=approval,
         )
 
 
@@ -126,6 +127,7 @@ def _enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     recovery: str | None = None,
+    approval: dict[str, object] | None = None,
 ) -> int:
     """Commit intent and its running pipeline row together; DB is the durable queue.
 
@@ -220,7 +222,9 @@ def _enqueue(
             continue
         stats = _empty_stats(owner, window_trading_days)
         if recovery is not None:
-            stats["recovery"] = {"tag": recovery, "requested_at": stamp.isoformat()}
+            stats["recovery"] = {
+                **(approval or {}), "tag": recovery, "requested_at": stamp.isoformat(),
+            }
         if remaining is not None:
             stats["remaining"] = list(remaining)
         if codes is not None:

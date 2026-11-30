@@ -41,7 +41,8 @@ def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None
     }
     body = {"task": "daily_bars_fetch", "args": args, "enqueued_at": int(until.timestamp())}
     if "recovery" in args:
-        body.update(task="daily_bars_recover", args={
-            key: args[key] for key in ("trade_date", "user_id", "codes", "recovery")
-        })
+        from app.marketdata.daily_bars_recovery import APPROVAL_FIELDS
+
+        fields = ("trade_date", "user_id", "codes", "recovery", *APPROVAL_FIELDS)
+        body.update(task="daily_bars_recover", args={k: args[k] for k in fields if k in args})
     client.zadd("jobs:delayed", {json.dumps(body, sort_keys=True): until.timestamp()})

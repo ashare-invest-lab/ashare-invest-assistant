@@ -20,7 +20,7 @@ from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
-from app.db.tables.market import trading_calendar
+from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
@@ -34,9 +34,11 @@ from app.ingest.daily_bars_plan import (
 )
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
-from app.ingest.daily_lists import daily_bars_seam
-from app.ingest.egress import EgressDenied, single_egress
+from app.ingest.daily_lists import DailyHaltError, daily_bars_seam
+from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
+from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
+from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
 from app.master.vendor import licence_available
@@ -60,7 +62,8 @@ def routine(conn: Connection, item: RowMapping) -> bool:
     day = item["trade_date"]
     stats = item["stats"]
     return bool(
-        item["batch_kind"] == "daily"
+        "recovery" not in stats
+        and item["batch_kind"] == "daily"
         and item["window_trading_days"] is None
         and not stats.get("universe")
         and "codes_filter" not in stats
@@ -210,6 +213,21 @@ def process(
             is_routine = routine(conn, item)
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
+            approval = item["stats"].get("recovery")
+            if "recovery" in item["stats"] and not isinstance(approval, dict):
+                return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
+            codes_filter = item["stats"].get("codes_filter")
+            routine_stop = halt_file(halt, True) if approval is not None else None
+
+            def scope_valid(conn: Connection, now: dt.datetime) -> bool:
+                return (isinstance(approval, dict) and isinstance(codes_filter, list)
+                        and recovery.scope_matches(
+                            conn, item["trade_date"], item["user_id"], codes_filter,
+                            now, approval, item["source_licence_id"],
+                        ))
+
+            if routine_stop is not None and routine_stop.exists():
+                return "blocked"
             if skip_blocked and (stop.exists() or halt.exists()):
                 return "blocked"
             if _halted(conn, is_routine, uncertain_blocks=item["attempted_at"] is None):
@@ -238,7 +256,11 @@ def process(
                 return "failed"
             if delayed_until(conn, clock(), item["batch_kind"], item["window_trading_days"]):
                 return "delayed"
+            if approval is not None and not scope_valid(conn, now):
+                return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
             if not _authorized(conn, item, read(item["user_id"]), clock()):
+                if approval is not None:
+                    return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, clock())
                 fetcher.persist_halt(halt)
                 _finish_with_issue(conn, item, "data_licence_unavailable", clock(), halted=True)
                 return "halted"
@@ -250,6 +272,7 @@ def process(
                 return "failed"
             conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
         attempted = False
+        last_reserved_position = 0
         audit = dict(item["stats"])
         if previous := audit.pop("response", None):
             audit.setdefault("prior_stops", []).append(
@@ -260,25 +283,34 @@ def process(
         issue = None
         position: dict[tuple[str, ...], int] = {}
         current_page: tuple[str, ...] | None = None
-        codes_filter = audit.get("codes_filter")
         universe = audit.get("universe")
         manual_history = universe is None and item["window_trading_days"] not in (None, 1)
 
         def save_plan(plan: list[list[str]]) -> list[list[str]]:
             with engine.connect() as conn:
-                history = conn.execute(ITEMS.where(
-                    outbox.c.user_id == item["user_id"], outbox.c.trade_date == item["trade_date"],
-                    outbox.c.batch_kind == item["batch_kind"], outbox.c.attempted_at.is_not(None),
-                    outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
-                    pipeline_runs.c.stats["universe"].astext.is_not_distinct_from(universe),
-                )).mappings().all()
-                if manual_history:
-                    # A new explicit window can repair a hole in a completed run.
-                    history = [
-                        row for row in history
-                        if row["status"] != "done" or row["stats"].get("issues")
-                    ]
-                plan = _unattempted(history, plan)
+                if approval is not None:
+                    if not scope_valid(conn, clock()):
+                        raise DailyBarsPlanError(recovery.SCOPE_CHANGED)
+                    excluded = recovery.prior_attempts(conn, item["user_id"], item["trade_date"])
+                    if excluded is None:
+                        raise DailyBarsPlanError("daily_bars_unverified_attempt")
+                    plan = [p for p in plan if p[0] not in excluded]
+                else:
+                    history = conn.execute(ITEMS.where(
+                        outbox.c.user_id == item["user_id"],
+                        outbox.c.trade_date == item["trade_date"],
+                        outbox.c.batch_kind == item["batch_kind"],
+                        outbox.c.attempted_at.is_not(None),
+                        outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
+                        pipeline_runs.c.stats["universe"].astext.is_not_distinct_from(universe),
+                    )).mappings().all()
+                    if manual_history:
+                        # A new explicit window can repair a hole in a completed run.
+                        history = [
+                            row for row in history
+                            if row["status"] != "done" or row["stats"].get("issues")
+                        ]
+                    plan = _unattempted(history, plan)
             audit.update(plan=plan, reserved=0, settled=0)
             position.update((tuple(page), idx + 1) for idx, page in enumerate(plan))
             with engine.begin() as conn:
@@ -289,6 +321,16 @@ def process(
         unready: set[str] = set()
 
         def code_ready(conn: Connection, code: str) -> bool:
+            if approval is not None:
+                row = conn.execute(select(daily_bars).where(
+                    daily_bars.c.trade_date == item["trade_date"], daily_bars.c.adj_type == "none",
+                    daily_bars.c.code == code,
+                )).first()
+                status = recovery.bar_status(
+                    conn, row, item["user_id"], str(item["source_licence_id"]),
+                    item["trade_date"], clock(),
+                )
+                return status in {"readable", "suspended_verified"}
             ready = ready_for_window(
                 conn, code, item["source_licence_id"], days, now=clock(), user_id=item["user_id"]
             )
@@ -296,8 +338,22 @@ def process(
                 unready.add(code)
             return ready
 
+        def check_recovery_send(
+            conn: Connection, current: IntentRow, grant: object, now: dt.datetime, additional: int
+        ) -> None:
+            if routine_stop is not None and routine_stop.exists():
+                raise DailyBarsPlanError("daily_bars_upstream_halted")
+            if not scope_valid(conn, now) or not _authorized(conn, current, grant, now):
+                raise DailyBarsPlanError(recovery.SCOPE_CHANGED)
+            assert current_page is not None  # noqa: S101 - send sets the active page.
+            if code_ready(conn, current_page[0]):
+                raise fetcher.PageAlreadyReadyError
+            if not recovery.cap_available(conn, approval["tag"], approval.get("max_calls"),
+                                          additional=additional):
+                raise DailyBarsPlanError(recovery.CAP_EXCEEDED)
+
         def reserve(*, mark: bool = True) -> None:
-            nonlocal attempted, window_deferred
+            nonlocal attempted, last_reserved_position, window_deferred
             cutoff = _cutoff(item)
             with engine.begin() as conn:
                 current = conn.execute(select(outbox).where(outbox.c.id == item_id)
@@ -309,36 +365,51 @@ def process(
                     raise DailyBarsPlanError("daily_bars_batch_expired")
                 if stop.exists() or halt.exists() or _halted(conn, is_routine, item_id):
                     raise UpstreamHaltError()
+                if approval is not None:
+                    check_recovery_send(conn, current, grant, now, additional=1)
                 if (_pause(conn, item, now) or
                         delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
                 if current["status"] != "running" or bool(current["attempted_at"]) != attempted:
                     raise UpstreamHaltError("data_licence_unavailable")
-                if not _authorized(conn, current, grant, now):
+                if approval is None and not _authorized(conn, current, grant, now):
                     if manual_history:
                         raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
                 if not mark:
                     return
                 cursor = position[cast(tuple[str, ...], current_page)]
-                if cursor <= audit["reserved"]:
+                if cursor <= last_reserved_position:
                     raise UpstreamHaltError("daily_bars_duplicate_reservation")
                 if not attempted:
                     conn.execute(
                         update(outbox).where(outbox.c.id == item_id).values(attempted_at=now)
                     )
+                progress = {}
+                original_position = cursor
+                if approval is not None:
+                    # Keep the charged plan prefix contiguous when skipped pages had no reservation.
+                    skipped = cursor - last_reserved_position - 1
+                    charged = audit["reserved"]
+                    if skipped:
+                        del audit["plan"][charged:charged + skipped]
+                        progress["plan"] = audit["plan"]
+                    cursor = charged + 1
+                last_reserved_position = original_position
                 audit["reserved"] = cursor
-                conn.execute(
-                    run_update.values(stats=pipeline_runs.c.stats.concat({"reserved": cursor}))
-                )
+                progress["reserved"] = cursor
+                conn.execute(run_update.values(stats=pipeline_runs.c.stats.concat(progress)))
             attempted = True
             with engine.connect() as conn:
+                if approval is not None:
+                    check_recovery_send(conn, item, read(item["user_id"]), clock(), additional=0)
                 if _halted(conn, is_routine, item_id) or not egress.lease_is_valid(
                     lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
                 ):
                     raise UpstreamHaltError()
-            if stop.exists() or halt.exists():
+            if (stop.exists() or halt.exists()
+                    or (routine_stop is not None and routine_stop.exists())):
                 raise UpstreamHaltError()
             if fetcher._stamp(clock) >= cutoff:
                 raise DailyBarsPlanError("daily_bars_batch_expired")
@@ -356,6 +427,15 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
+            except (DailyHaltError, ConnectionError, TimeoutError) as exc:
+                if approval is None or (
+                    isinstance(exc, DailyHaltError) and not isinstance(exc, WireNetworkError)
+                    and str(exc) != "uncertain_network_result"
+                ):
+                    raise
+                # Delivery is uncertain. Keep the charge and stop this recovery without
+                # manufacturing a persistent hard gate for a shared NETWORK settlement.
+                raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 with engine.connect() as conn:
                     pause = exc.until or _pause(conn, item, clock())
@@ -364,7 +444,7 @@ def process(
                         window_deferred = True
                         raise HistoryWindowDeferredError() from None
                 raise UpstreamHaltError(exc.code) from None
-            if result[0] and audit["reserved"] == position[current_page]:
+            if result[0] and last_reserved_position == position[current_page]:
                 audit["settled"] += 1
             return result
 
@@ -415,6 +495,8 @@ def process(
             elif status == "failed":
                 raise DailyBarsPlanError(error or "daily_bars_plan_invalid")
             elif "data_licence_unavailable" in issues:
+                if approval is not None:
+                    raise DailyBarsPlanError(recovery.SCOPE_CHANGED)
                 raise UpstreamHaltError("data_licence_unavailable")
             elif window_deferred and not attempted:
                 outcome = "pending"
@@ -663,6 +745,13 @@ def wake_delayed(
             until = max(filter(None, (_pause(conn, item, now), delayed_until(
                 conn, now, item["batch_kind"], item["window_trading_days"]))), default=None)
             if until is not None and until < _cutoff(item):
+                recovery_args = {}
+                if "recovery" in item["stats"]:
+                    saved = item["stats"]["recovery"]
+                    if not isinstance(saved, dict) or not saved.get("tag"):
+                        continue
+                    recovery_args = {k: saved[k] for k in recovery.APPROVAL_FIELDS if k in saved}
+                    recovery_args["recovery"] = saved["tag"]
                 # Redis is only a wakeup; either side of ZADD may fail without losing DB work.
                 with suppress(redis.RedisError):
                     delay(
@@ -675,8 +764,7 @@ def wake_delayed(
                             "batch_seq": item["batch_seq"],
                             **({"codes": item["stats"]["codes_filter"]}
                                if "codes_filter" in item["stats"] else {}),
-                            **({"recovery": item["stats"]["recovery"]["tag"]}
-                               if "recovery" in item["stats"] else {}),
+                            **recovery_args,
                             **({"universe": item["stats"]["universe"]}
                                if "universe" in item["stats"] else {}),
                         },
@@ -878,6 +966,8 @@ def tick(
                 continue
             scope = routine(conn, item)
             unsent = item["attempted_at"] is None
+            if "recovery" in item["stats"] and halt_file(halt, True).exists():
+                continue
             if halt_file(halt, scope).exists() or _halted(conn, scope, uncertain_blocks=unsent):
                 continue
             if stop.exists():

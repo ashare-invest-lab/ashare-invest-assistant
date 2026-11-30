@@ -233,6 +233,10 @@ def single_egress(engine: Engine) -> Iterator[EgressLease | None]:
             lock.commit()
 
 
+class WireNetworkError(DailyHaltError):
+    """Transport failed with unknown delivery after admission to the shared exit."""
+
+
 class _BeforeRequestError(Exception):
     """Carry a pre-send gate refusal across the sanitizing transport boundary."""
 
@@ -295,7 +299,9 @@ def _https_get(
     except OSError:
         if not sending:
             return 0, None
-        raise DailyHaltError("uncertain_network_result") from None
+        raise WireNetworkError("uncertain_network_result") from None
+    except http.client.HTTPException:
+        raise WireNetworkError("transport_or_response_failed_no_retry") from None
     except Exception:  # noqa: BLE001 - sanitize; never chain upstream/credential detail
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
     finally:
@@ -620,6 +626,8 @@ def mairui_get(
         _settle_failed_call(core, dispatched, clock, verify=verify)
         if isinstance(exc, DailyHaltError):
             raise
+        if isinstance(exc, (OSError, http.client.HTTPException)):
+            raise WireNetworkError("transport_or_response_failed_no_retry") from None
         if isinstance(exc, Exception):
             raise DailyHaltError("transport_or_response_failed_no_retry") from None
         raise
