@@ -85,7 +85,7 @@ def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
                    current: uuid.UUID | None = None, *, uncertain_blocks: bool = True) -> bool:
     return _halted(conn, is_routine, current, uncertain_blocks=uncertain_blocks) or (
         "recovery" in item["stats"]
-        and _halted(conn, not is_routine, current, uncertain_blocks=False)
+        and _halted(conn, not is_routine, current, uncertain_blocks=not is_routine)
     )
 
 
@@ -101,9 +101,9 @@ def _pause(conn: Connection, item: IntentRow, now: dt.datetime) -> dt.datetime |
         licences.c.id == item["source_licence_id"], licences.c.user_id == item["user_id"],
         licences.c.status.in_(["active", "ip_limited", "quota_exceeded"])))
     saved = pipeline_runs.c.stats
-    # An unsent legacy recovery retry must not delay other intents for this licence.
+    # Recovery retries must not delay other intents for this licence.
     retry = case((
-        saved["recovery"].is_(None) | outbox.c.attempted_at.is_not(None),
+        saved["recovery"].is_(None),
         saved["retry_at"].astext.cast(DateTime(timezone=True)),
     ))
     prior = conn.scalar(select(func.max(retry)).select_from(outbox.join(pipeline_runs)).where(
