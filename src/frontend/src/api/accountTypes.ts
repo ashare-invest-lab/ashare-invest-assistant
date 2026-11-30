@@ -168,7 +168,15 @@ export interface ImportRow {
   raw_masked: string;
   normalized: ImportRowNormalized | null;
 }
-export type ImportPreviewRow = ImportRow | (Omit<ImportRow, 'kind' | 'normalized'> & {
+export type SnapshotPositionRow = Omit<ImportRow, 'kind' | 'normalized'> & {
+  kind: 'snapshot_position';
+  normalized: {
+    security_code: string; name: string | null; qty: Decimal; sellable_qty: Decimal | null;
+    cost_price: Decimal | null; last_price: Decimal | null; market_value: Decimal | null;
+    pnl: Decimal | null; pnl_pct: Decimal | null;
+  } | null;
+};
+export type ImportPreviewRow = ImportRow | SnapshotPositionRow | (Omit<ImportRow, 'kind' | 'normalized'> & {
   kind: 'cash_movement';
   normalized: {
     occurred_on: DateStr;

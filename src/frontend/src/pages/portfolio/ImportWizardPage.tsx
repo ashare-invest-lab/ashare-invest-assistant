@@ -10,7 +10,7 @@ import {
   downloadErrorsCsv, rowsAvailable, useAccounts, useConfirmImport, useDiscardImport, useImportBatch, useImportOptions, useImportRows, useResolveFinding, useRevertImport,
   useUploadImport, type RowFilter,
 } from '../../api/accountQueries';
-import type { ImportBatch, ImportConfirmResponse, ImportCoverageOptions, ImportFinding, ImportKind, ImportPreviewRow } from '../../api/accountTypes';
+import type { ImportBatch, ImportConfirmResponse, ImportCoverageOptions, ImportFinding, ImportKind, ImportPreviewRow, ImportRow } from '../../api/accountTypes';
 import { ApiError, newIdempotencyKey } from '../../api/client';
 import { ENUMS } from '../../api/enums';
 import { CASH_IMPORT_TEXT, IMPORT_422_TEXT, IMPORT_CODES, IMPORT_CODE_MAP, IMPORT_TONE, rowTone } from '../../api/importCodes';
@@ -214,6 +214,13 @@ function BatchView({ id }: { id: string }) {
   );
 }
 
+function batchSnapshotTime(b: ImportBatch) {
+  const assumed = b.file_findings.find(f => f.code === 'IMPORT_SNAPSHOT_AS_OF_ASSUMED');
+  if (!assumed) return b.snapshot_as_of ? fmtTime(b.snapshot_as_of) : '未填';
+  const time = b.snapshot_as_of ?? assumed.params.as_of;
+  return typeof time === 'string' && time ? `${fmtTime(time)}（推定）` : '推定（时点未提供）';
+}
+
 function DetectPanel({ b, opts }: { b: ImportBatch; opts: ReturnType<typeof useImportOptions> }) {
   const [form] = Form.useForm<CoverageForm>();
   const [encoding, setEncoding] = useState<(typeof ENCODINGS)[number]['value'] | null>(
@@ -245,7 +252,7 @@ function DetectPanel({ b, opts }: { b: ImportBatch; opts: ReturnType<typeof useI
           { label: '解析器', children: <span className="mono">{b.parser_id ? `${b.parser_id} ${b.parser_version ?? ''}` : '未识别'}</span> },
           { label: '编码', children: <span className="mono">{b.encoding_override ? `${b.encoding_override}（手选）` : (b.detected_encoding ?? '未识别')}{conf != null && !b.encoding_override ? `，置信度 ${conf.toFixed(2)}` : ''}</span> },
           { label: '格式匹配度', children: <span className="mono">{b.format_score != null ? b.format_score.toFixed(2) : '—'}</span> },
-          ...(!cash ? [{ label: '快照时间', children: <span className="mono">{b.kind === 'positions' ? (b.snapshot_as_of ? fmtTime(b.snapshot_as_of) : '未填') : '—'}</span> }] : []),
+          ...(!cash ? [{ label: '快照时间', children: <span className="mono">{b.kind === 'positions' ? batchSnapshotTime(b) : '—'}</span> }] : []),
         ]}
       />
       <Collapse size="small" style={{ marginTop: 8 }} defaultActiveKey={b.status === 'failed' ? ['opt'] : []}
@@ -354,7 +361,7 @@ function PreviewStep({ b, verifyingOptions, onCommitted }: { b: ImportBatch; ver
                 optionFilterProp="label" options={IMPORT_CODES.filter((c) => c.scope === 'row' || (cash && c.scope === 'field')).map((c) => ({ value: c.code, label: `${cash && c.code === 'IMPORT_DUPLICATE_IN_DB' ? '跨批重复' : c.title} ${c.code}` }))} />
             </Space>
             {rows.isError && !rows.isFetchNextPageError ? <ErrorBox error={rows.error} /> : null}
-            <RowsTable rows={rows.items} loading={rows.isPending} cash={cash} />
+            <RowsTable rows={rows.items} loading={rows.isPending} kind={b.kind} />
             <CursorPager query={rows} loaded={rows.items.length} testId="import-rows-pager" unit="行" />
           </section>
 
@@ -398,26 +405,41 @@ function PreviewStep({ b, verifyingOptions, onCommitted }: { b: ImportBatch; ver
   );
 }
 
+const isTradeRow = (r: ImportPreviewRow): r is ImportRow => r.kind !== 'cash_movement' && r.kind !== 'snapshot_position';
+const securityColumn: TableColumnsType<ImportPreviewRow>[number] = {
+  title: '证券', key: 's', width: 160,
+  render: (_v, r) => r.kind !== 'cash_movement' && r.normalized
+    ? <span><span className="mono">{r.normalized.security_code}</span> {r.normalized.name}</span> : '—',
+};
 const tradeColumns: TableColumnsType<ImportPreviewRow> = [
-  { title: '日期', key: 'd', width: 150, render: (_v, r) => <span className="mono">{r.kind !== 'cash_movement' && r.normalized ? `${r.normalized.trade_date} ${r.normalized.trade_time ?? ''}` : '—'}</span> },
-  { title: '证券', key: 's', width: 160, render: (_v, r) => r.kind !== 'cash_movement' && r.normalized ? <span><span className="mono">{r.normalized.security_code}</span> {r.normalized.name}</span> : '—' },
-  { title: '业务', key: 'b', width: 110, render: (_v, r) => r.kind !== 'cash_movement' && r.normalized ? (r.normalized.side ? <EnumTag map={TRADE_SIDE} value={r.normalized.side} /> : r.normalized.biz_type_raw) : '—' },
-  { title: '数量', key: 'q', width: 80, align: 'right', render: (_v, r) => <span className="mono">{r.kind !== 'cash_movement' && r.normalized ? fmtNum(r.normalized.qty, 0) : '—'}</span> },
-  { title: '价格', key: 'p', width: 80, align: 'right', render: (_v, r) => <span className="mono">{r.kind !== 'cash_movement' && r.normalized ? fmtNum(r.normalized.price, 3) : '—'}</span> },
-  { title: '金额', key: 'a', width: 110, align: 'right', render: (_v, r) => <span className="mono">{r.normalized ? fmtAmount(r.normalized.amount) : '—'}</span> },
+  { title: '日期', key: 'd', width: 150, render: (_v, r) => <span className="mono">{isTradeRow(r) && r.normalized ? `${r.normalized.trade_date} ${r.normalized.trade_time ?? ''}` : '—'}</span> },
+  securityColumn,
+  { title: '业务', key: 'b', width: 110, render: (_v, r) => isTradeRow(r) && r.normalized ? (r.normalized.side ? <EnumTag map={TRADE_SIDE} value={r.normalized.side} /> : r.normalized.biz_type_raw) : '—' },
+  { title: '数量', key: 'q', width: 80, align: 'right', render: (_v, r) => <span className="mono">{isTradeRow(r) && r.normalized ? fmtNum(r.normalized.qty, 0) : '—'}</span> },
+  { title: '价格', key: 'p', width: 80, align: 'right', render: (_v, r) => <span className="mono">{isTradeRow(r) && r.normalized ? fmtNum(r.normalized.price, 3) : '—'}</span> },
+  { title: '金额', key: 'a', width: 110, align: 'right', render: (_v, r) => <span className="mono">{isTradeRow(r) && r.normalized ? fmtAmount(r.normalized.amount) : '—'}</span> },
 ];
 
-const cashValue = (v: string | null) => <span className="mono">{v || '—'}</span>;
+const previewValue = (v: string | null) => <span className="mono">{v || '—'}</span>;
 const cashColumns: TableColumnsType<ImportPreviewRow> = [
-  { title: '发生日期', dataIndex: ['normalized', 'occurred_on'], width: 120, render: cashValue },
-  { title: '发生时间', dataIndex: ['normalized', 'occurred_time'], width: 110, render: cashValue },
+  { title: '发生日期', dataIndex: ['normalized', 'occurred_on'], width: 120, render: previewValue },
+  { title: '发生时间', dataIndex: ['normalized', 'occurred_time'], width: 110, render: previewValue },
   { title: '方向', dataIndex: ['normalized', 'kind'], width: 100, render: (v: string | null) => v ? ownValue(CASH_MOVEMENT_KIND, v, '未知') : '—' },
-  { title: '金额', dataIndex: ['normalized', 'amount'], width: 130, align: 'right', render: cashValue },
-  { title: '资金余额', dataIndex: ['normalized', 'balance_after'], width: 130, align: 'right', render: cashValue },
-  { title: '业务名称', dataIndex: ['normalized', 'biz_type_raw'], width: 130, render: cashValue },
+  { title: '金额', dataIndex: ['normalized', 'amount'], width: 130, align: 'right', render: previewValue },
+  { title: '资金余额', dataIndex: ['normalized', 'balance_after'], width: 130, align: 'right', render: previewValue },
+  { title: '业务名称', dataIndex: ['normalized', 'biz_type_raw'], width: 130, render: previewValue },
 ];
 
-export function RowsTable({ rows, loading, cash = false }: { rows: ImportPreviewRow[]; loading?: boolean; cash?: boolean }) {
+const positionColumns: TableColumnsType<ImportPreviewRow> = [
+  securityColumn,
+  { title: '持仓数量', dataIndex: ['normalized', 'qty'], width: 100, align: 'right', render: previewValue },
+  { title: '成本价', dataIndex: ['normalized', 'cost_price'], width: 100, align: 'right', render: previewValue },
+  { title: '现价', dataIndex: ['normalized', 'last_price'], width: 100, align: 'right', render: previewValue },
+  { title: '市值', dataIndex: ['normalized', 'market_value'], width: 130, align: 'right', render: previewValue },
+];
+
+export function RowsTable({ rows, loading, kind = 'trades' }: { rows: ImportPreviewRow[]; loading?: boolean; kind?: ImportKind }) {
+  const cash = kind === 'cash_movements';
   return (
     <Table<ImportPreviewRow>
       size="small" rowKey="row_no" loading={loading} dataSource={rows} pagination={{ pageSize: 50, hideOnSinglePage: true }}
@@ -429,7 +451,7 @@ export function RowsTable({ rows, loading, cash = false }: { rows: ImportPreview
         { title: '行', dataIndex: 'row_no', width: 56, render: (v: number) => <span className="mono">{v}</span> },
         { title: '状态', dataIndex: 'status', width: 70, render: (v: ImportPreviewRow['status']) => <EnumTag map={IMPORT_ROW_STATUS} value={v} /> },
         { title: '去重', dataIndex: 'dedup_status', width: 130, render: (v: ImportPreviewRow['dedup_status']) => (v ? <EnumTag map={cash ? CASH_DEDUP_STATUS : DEDUP_STATUS} value={v} /> : <span className="muted">—</span>) },
-        ...(cash ? cashColumns : tradeColumns),
+        ...(cash ? cashColumns : kind === 'positions' ? positionColumns : tradeColumns),
         { title: '提示', key: 'f', render: (_v, r) => <Space size={2} wrap>{r.findings.map((f) => (
           cash && f.code === 'IMPORT_DUPLICATE_IN_DB'
             ? <Tag key={f.id} color="gold" data-code={f.code}>{CASH_IMPORT_TEXT.IMPORT_DUPLICATE_IN_DB}</Tag>
