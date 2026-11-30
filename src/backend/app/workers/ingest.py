@@ -181,9 +181,10 @@ def write_heartbeat(settings: Settings) -> None:
     try:
         client.set(settings.ingest_heartbeat_key, heartbeat_payload(), ex=hb.ttl_s)
         from app.db.engine import engine_for
+        from app.ingest.daily_bars import MairuiDailyBarsSource
         from app.ingest.daily_bars_consumer import tick as tick_bars
         from app.ingest.daily_bars_consumer import wake_delayed
-        from app.ingest.daily_lists import tick
+        from app.ingest.daily_lists import daily_bars_seam, tick
         from app.ingest.runtime import get_ingest_core, tick_ingest_core
 
         # No live I/O is possible without the operator receipt; absent receipt
@@ -212,7 +213,7 @@ def write_heartbeat(settings: Settings) -> None:
                 except Exception:  # noqa: BLE001 - keep heartbeat running
                     logging.warning("verify_licence tick failed")
                 if getattr(settings, "daily_bars_source", "off") == "mairui":
-                    tick_bars(shared_engine)
+                    daily_bars_seam(tick_bars, shared_engine, sender=MairuiDailyBarsSource())
                     wake_delayed(shared_engine, client)
                 tick_realtime_quotes(settings, engine=shared_engine)
             elif settings.database_url is not None:
@@ -224,7 +225,7 @@ def write_heartbeat(settings: Settings) -> None:
                     except Exception:  # noqa: BLE001 - keep heartbeat running
                         logging.warning("verify_licence tick failed")
                     if getattr(settings, "daily_bars_source", "off") == "mairui":
-                        tick_bars(engine)
+                        daily_bars_seam(tick_bars, engine, sender=MairuiDailyBarsSource())
                         wake_delayed(engine, client)
                     tick_realtime_quotes(settings, engine=engine)
                 finally:

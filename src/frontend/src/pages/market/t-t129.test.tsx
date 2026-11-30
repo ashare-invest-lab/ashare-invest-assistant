@@ -74,11 +74,11 @@ test('T-T129 market page keeps null indicators and basis empty state explicit', 
     data_as_of: null,
     gaps: [{ key: 'market.breadth', reason: 'no_source', message: '虚构市场来源缺失' }],
   });
-  await screen.findByTestId('market-basis');
+  const basis = await screen.findByTestId('market-basis');
   const page = screen.getByTestId('market-page');
   expect(page).toHaveTextContent('数据不可用（无数据时点）');
-  expect(screen.getByTestId('market-basis')).toHaveTextContent('basis：—');
-  expect(screen.getByTestId('market-basis')).toHaveTextContent('无市场快照证据');
+  expect(basis).toHaveTextContent(/^市场快照依据：—\s*无市场快照证据$/);
+  expect(screen.getByTestId('market-basis-gap')).toBeVisible();
   expect(screen.getByTestId('breadth-panel')).toHaveTextContent('涨跌家数暂不可用');
   expect(screen.getByTestId('market-gap-note')).toHaveTextContent('虚构市场来源缺失');
   expect(page.innerHTML).not.toMatch(/NaN|Infinity|undefined/);

@@ -7,6 +7,7 @@ import { ALERT_NEXT } from '../../api/planAlertTypes';
 import { ErrorBox, Loading } from '../../components/common';
 import { ALERT_ORIGIN, ALERT_STATUS, severityTag } from '../../i18n/labels';
 import { ALERT_ACTION_TEXT, ALERT_STATUS_COLOR } from '../../i18n/planAlertLabels';
+import { IS_MOCK } from '../../lib/env';
 import { fmtTime } from '../../lib/format';
 
 /**
@@ -73,7 +74,7 @@ export function AlertDetailPage() {
           <div key={e.id} className="small">{e.key}：{String(e.value)}{e.unit ? ` ${e.unit}` : ''} · {e.provider} · 截至 {fmtTime(e.data_as_of ?? e.fetched_at)}</div>
         ))}
       </section>
-      <div className="muted small" style={{ marginTop: 8 }}>示例数据。标为“已处理”只记录你的处理状态，不会下单或修改计划。</div>
+      <div className="muted small" style={{ marginTop: 8 }}>{IS_MOCK ? '示例数据。' : null}标为“已处理”只记录你的处理状态，不会下单或修改计划。</div>
     </div>
   );
 }

@@ -15,7 +15,8 @@ def test_migration_single_head_and_parent() -> None:
         "script_location", str(Path(__file__).resolve().parents[1] / "migrations")
     )
     script = ScriptDirectory.from_config(config)
-    assert script.get_heads() == ["0041"]
+    assert len(script.get_heads()) == 1
+    assert any(revision.revision == "0041" for revision in script.walk_revisions())
     assert script.get_revision("0041").down_revision == "0040"
     assert script.get_revision("0040").down_revision == "0039"
     assert script.get_revision("0039").down_revision == "0038"

@@ -23,6 +23,25 @@
       },
       "reason": "API 调用依赖 datetime.now 的会话分支，盘前、盘中、午休、收盘互斥。",
       "review_by": "2026-12-15"
+    },
+    {
+      "path": "src/backend/app/api/v1/candidates.py",
+      "lines": [
+        512,
+        514,
+        515,
+        524,
+        525
+      ],
+      "anchors": {
+        "512": "if \"uq_research_candidates_user_security_open\" not in str(exc.orig):",
+        "514": "with engine.connect() as conn:",
+        "515": "code2 = (",
+        "524": "existing = _open_existing(conn, auth.user_id, str(code2)) if code2 else None",
+        "525": "raise _duplicate(existing) from None"
+      },
+      "reason": "test_a11_04_concurrent_posts_only_one_201 只在发请求前同步，查重与插入的交错决定 409 来自预查还是 PostgreSQL 部分唯一索引冲突，造成异常处理语句覆盖波动。run 46232088201 执行了这五行，run 46230033835 与 46234745696 均未执行。",
+      "review_by": "2026-12-15"
     }
   ]
 }

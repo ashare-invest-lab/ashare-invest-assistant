@@ -77,7 +77,7 @@ it('MSW→真实SSE消费→React显示合并次数/更新时间/原始refs；�
   fireEvent.click(screen.getByTestId(`nc-read-${n.id}`)); await waitFor(() => expect(badge()).toBe(baseline));
   act(() => { pushStreamEvent('notification', exampleNotificationVersion(3)); });
   await waitFor(() => expect(screen.getByTestId(`nc-merged-${n.id}`)).toHaveTextContent('合并 3 次变化')); await waitFor(() => expect(badge()).toBe(baseline + 1));
-  expect(screen.getByText(/示例数据 · 提醒流仅为MSW/)).toBeInTheDocument();
+  expect(screen.getByText(/示例数据 · 提醒流由 MSW 模拟/)).toBeInTheDocument();
 });
 it('首次无ID也补读；超过600秒续传窗后带旧ID重连，仍由本人列表补齐离线通知', async () => {
   let unreadReads = 0;
