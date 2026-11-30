@@ -1,16 +1,28 @@
-# ashare-invest-assistant
+# A 股个人投资研究与决策助手
 
-A 股个人投资研究与决策助手。架构方案见 [`docs/plan.md`](docs/plan.md)，REST 契约见 [`docs/api-contract.md`](docs/api-contract.md)。
+从本人持仓和自选出发，盘中看行情，盘后读日报、候选和建议的依据与风险，由本人确认计划并复盘。计划确认不会向券商下单。接手项目先读[当前交接入口](docs/handover/START-HERE.md)，其中列有主线版本、本机 8080 实读结果及仍缺的验收证据。
 
-## 本地一键启动（Phase 0 骨架）
+## 页面与接口入口
+
+本地服务使用回环地址。登录已审核账号后，可按以下顺序使用。
+
+| 用途 | 本机页面 |
+| --- | --- |
+| 准备本人数据 | [导入持仓并预览](http://127.0.0.1:8080/portfolio/import) · [数据证书设置](http://127.0.0.1:8080/settings/data-licence) |
+| 看盘与核对报价日期 | [今日关注](http://127.0.0.1:8080/today) · [交易终端](http://127.0.0.1:8080/terminal) · [市场概览](http://127.0.0.1:8080/market/overview) |
+| 查依据、形成计划 | [日报](http://127.0.0.1:8080/daily-reports) · [候选](http://127.0.0.1:8080/candidates) · [建议](http://127.0.0.1:8080/suggestions) · [计划草案](http://127.0.0.1:8080/plan-drafts) · [复盘](http://127.0.0.1:8080/reviews) |
+
+API 前缀为 `/api/v1`。行情读取见 `GET /api/v1/quotes`，服务状态见[存活检查](http://127.0.0.1:8080/api/v1/health/live)与[就绪检查](http://127.0.0.1:8080/api/v1/health/ready)。[REST 契约](docs/api-contract.md) · [API 路由汇总](src/backend/app/api/v1/__init__.py) · [总体方案](docs/plan.md)
+
+## 本地启动
+
+需要 Docker Engine 与 Compose v2。Windows 请在 WSL 终端进入仓库根目录。默认开发配置使用麦蕊回放模式。[Windows 本地运行手册](docs/runbook/windows-local.md)
 
 ```bash
-deploy/scripts/up.sh          # 首次会从 deploy/env/.env.example 生成 deploy/env/.env
-deploy/scripts/compose.sh ps  # 查看状态
-deploy/scripts/down.sh -v     # 停止并删除数据卷
+deploy/scripts/up.sh
+deploy/scripts/compose.sh ps
 ```
 
-- 需要 Docker Engine + compose v2 插件。非 systemd 主机上 `up.sh` 会调用 `deploy/scripts/start-dockerd.sh` 拉起 dockerd。
-- 本地默认叠加 `deploy/compose/docker-compose.dev.yml`：**麦蕊回放模式**（`MAIRUI_MODE=replay`，不调用麦蕊）。部署配置不再有全站麦蕊证书变量；`ingest` 发现 `MAIRUI_LICENCE` 非空会拒绝启动。证书由每位用户在“设置 → 数据证书”中录入，加密后入库（plan §2.1B，契约 v0.2.6）。
-- 证书封装密钥以 docker secret 交付（私钥只挂 `ingest`，公钥挂 `api` 和 `ingest`），存放在仓库外的 `AIA_SECRETS_DIR`，见 `deploy/runbooks/data-licence-seal-keys.md`；任何 `.env`、证书、私钥、真实交割单都不入库（见 `.gitignore`）。
-- 业务服务目前是占位健康检查入口，业务代码由后续任务（T-B01 起）实现。
+日常停机使用 `deploy/scripts/compose.sh stop`。**`deploy/scripts/down.sh -v` 会删除数据卷，禁止用于日常停机。**
+
+每位用户在「设置 → 数据证书」中录入本人证书，加密入库。封装密钥在仓库外管理，以 Docker secret 挂载，私钥仅供 ingest 使用。环境文件、证书、密钥、真实交割单及私有样本均不得入库。[证书封装密钥运维](deploy/runbooks/data-licence-seal-keys.md)
