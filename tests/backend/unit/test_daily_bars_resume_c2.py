@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 from app.db.tables.daily_bars import outbox
 from app.ingest import daily_bars as fetcher
+from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import select
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, NOW, facts, implementation, process, queue, world  # noqa: F401
 from tests.backend.unit.test_daily_bars_window_consumer_c2 import history  # noqa: F401
@@ -53,6 +54,40 @@ def test_batch_cap_defers_rest_and_continues(batch, kind):
     assert runs[items[1].pipeline_run_id].status == "ok"
     assert all(item.status == "done" for item in items)
     assert process(batch, items[0].id) == "noop" and batch.calls == CODES
+
+
+@pytest.mark.parametrize("approved", [True, False], ids=["approved", "routine"])
+def test_routine_close_preserves_approval_across_continuations(batch, monkeypatch, approved):
+    module = implementation()
+    approval = {"approved_scope": "synthetic", "limits": {"targets": [1, 2]}} if approved else None
+    with batch.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=batch.grant.user_id, now=NOW,
+            grant_reader=lambda _: batch.grant, approval=approval,
+        ) == 1
+
+    def send(code, start, end):
+        if code in (CODES[1], CODES[3]):
+            batch.calls.append(code)
+            return 429, None
+        return batch.transport(code, start, end)
+
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
+    for seconds in (0, 60, 120):
+        now = NOW + dt.timedelta(seconds=seconds)
+        assert module.tick(
+            batch.engine, sse_client=object(), transport=send,
+            grant_reader=lambda _: batch.grant, clock=lambda now=now: now,
+            stop=batch.root / "STOP", halt=batch.root / "HALTED",
+        ) == 1
+
+    items, runs, count = runs_by_id(batch)
+    assert batch.calls == CODES and count == 3
+    assert [item.batch_seq for item in items] == [0, 1, 2]
+    assert [item.status for item in items] == ["failed", "failed", "done"]
+    assert [event[3]["data_status"] for event in published] == ([] if approved else ["fresh"])
+    assert [runs[item.pipeline_run_id].stats.get("approval") for item in items] == [approval] * 3
 
 
 def test_resume_stalled_no_infinite_loop(batch):

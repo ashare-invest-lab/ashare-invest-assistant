@@ -574,6 +574,7 @@ def _resume(
                 now=now,
                 codes=item["stats"].get("codes_filter"),
                 universe=item["stats"].get("universe"),
+                approval=item["stats"].get("approval"),
             )
             conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(
                 error_code=item["stats"].get("response", {}).get("classification")))
