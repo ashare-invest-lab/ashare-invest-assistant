@@ -43,7 +43,7 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 | --- | --- | --- | --- | --- | --- |
 | 导入与持仓 | 上传后先预览，再确认导入并查询持仓。[导入接口](../../src/backend/app/api/v1/imports.py) · [持仓接口](../../src/backend/app/api/v1/portfolio.py) | 只读核过持仓与有效自选的去重范围。导入预览、确认及持仓页待核。 | 缺同一批次从预览到持仓结果的核验记录。 | `confirm_import`、`get_portfolio`；PW-D1-546-ACCEPT-RO.baseline.md「口径出处」 | 后端、测试 |
 | 终端与自选 | 在交易终端按范围查看行情，维护本人自选。[页面路由](../../src/frontend/src/app/routes.tsx) · [自选接口](../../src/backend/app/api/v1/watchlist.py) | 终端转到登录，今日关注未显示行情行。 | 缺登录后报价时点和自选变更结果。 | PW-D1-546-ACCEPT-RO.baseline.md、PW-D1-546-ACCEPT-RO.quote-time.md | 前端、只读验收席 |
-| 日报与候选 | 按日查看报告，查询候选及其版本。[日报接口](../../src/backend/app/api/v1/daily_reports.py) · [候选接口](../../src/backend/app/api/v1/candidates.py) | 11-30 的 17:30 日报为 `partial`；候选页待核。 | 原例行范围 5 只均缺当日日线，缺候选页面与依据的对照。 | G-OPS-D1-1715-ro.md、PW-D1-546-ACCEPT-RO.baseline.md | 后端、前端、测试 |
+| 日报与候选 | 按日查看报告，查询候选及其版本。[日报接口](../../src/backend/app/api/v1/daily_reports.py) · [候选接口](../../src/backend/app/api/v1/candidates.py) | 11-30 的 17:30 日报为 `partial`；候选页待核。 | 11-30 的原例行意图能定位 1 位用户；事后重算 5 只，当日收盘 0 只；原日逐只名单没有同时点证据，缺候选页面与依据的对照。 | G-OPS-D1-1715-ro.md、PW-D1-546-ACCEPT-RO.baseline.md | 后端、前端、测试 |
 | 策略验证与复跑 | 策略库展示卡片版本，可离线校验卡面和虚构用例。[策略卡接口](../../src/backend/app/api/v1/strategy_cards.py) · [导入器](../../src/backend/app/cli/cards_import.py) | 11-29 快照有草稿、无实例，策略运行记录为 0。 | 前复权日线、权息、因子与基准日线缺数据，部分卡未过导入校验。 | G-STRAT-LIB-ver.md、G-STRAT-23-cards.md、G-STRAT-D1-gate-plan.md | 策略研究员、后端 |
 | 计划与复盘 | 本人可查看、确认计划草案，创建复盘并查看修订版本。[计划草案](../../src/backend/app/plans/drafts.py) · [复盘接口](../../src/backend/app/api/v1/reviews.py) | 本机计划确认和复盘版本回读均待核。 | 缺同一计划从确认到复盘回读的证据。 | `confirm`、`create`、`versions`；[页面路由](../../src/frontend/src/app/routes.tsx) | 前端、后端、测试 |
 
@@ -71,7 +71,7 @@ T002 §1 调研九项：TSP、KHunter、a-share-quant-selector、OSkhQuant、Qua
 | 卡点 | 已有只读证据与验收所缺 |
 | --- | --- |
 | 11-30 本人例行 | 17:15 在 `f6523197` 已入队。旧日线全局闸挡住例行，当时日线 HALT 文件和库中 halted 记录均在，原单保持 pending。#546 同步后，原单于 12-01 00:27:34 以 `failed / daily_bars_batch_expired` 结束，`attempted_at` 为空，未记尝试。见 G-OPS-D1-1715-ro.md、G-OPS-D1-doc-evidence.md、PW-D1-546-ACCEPT-RO.lead.md。 |
-| 11-30 原范围与恢复 | 按实读时的持仓与自选重算 `daily_universe`，与已建例行意图的去重范围一致（目标日账户状态未单独归档），**应有 5 只、有效 0 只、缺 5 只**（原日目标集是否等于事后重算集：未验证）。当日全表 0 行，收盘价非空 0 行，全表最大交易日 11-27。架构师已交恢复口径，仅限原日、原例行范围，保留过期原单与冻结日报。后端另建恢复入口在办，现场未执行。见 PW-D1-546-ACCEPT-RO.baseline.md、G-ARCH-D1-1130-rec.md、G-BE-D1-1130-recover/last.md。 |
+| 11-30 原范围与恢复 | 11-30 的原例行意图能定位 1 位用户；事后重算 5 只，当日收盘 0 只；原日逐只名单没有同时点证据（按实读时的持仓与自选重算 `daily_universe`；目标日账户状态未单独归档）。当日全表 0 行，收盘价非空 0 行，全表最大交易日 11-27。架构师已交恢复口径，仅限原日、有原例行意图的用户，保留过期原单与冻结日报。后端另建恢复入口在办，现场未执行。见 PW-D1-546-ACCEPT-RO.baseline.md、G-ARCH-D1-1130-rec.md、G-BE-D1-1130-recover/last.md。 |
 | 网页实际报价时点 | 本次补核未取得。交易终端和今日关注均未显示行情行，现有会话未登录。报价时点须从行情行核实；页头交易日仅说明页面所属日期。见 PW-D1-546-ACCEPT-RO.quote-time.md。 |
 | 11-18 listed 历史缺口 | 旧批仍 halted，缺 `plan` 等未发凭据，`_unattempted` 无法确定可补页。非例行日线 HALT 留有 `limit_103_or_429`，具体响应未验证。回填批为 13 条 done、1 条 halted、9 条 pending。库存缺行不能证明未发。见 PW-D1-546-ACCEPT-RO.result.md、PW-D1-546-ACCEPT-RO.lead.md。 |
 | 实时行情 | 北京 **12-01 09:30** 起自然复验。在同一窗口核自然请求结果、实时快照与日线的行情时间、页面可见报价日期。盘前 `pre_open` 跳过，开盘 404 是否消除待核。 |
