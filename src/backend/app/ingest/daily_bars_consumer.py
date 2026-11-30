@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 import redis
-from sqlalchemy import Connection, DateTime, Engine, func, select, update
+from sqlalchemy import Connection, DateTime, Engine, case, func, select, update
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
@@ -100,7 +100,12 @@ def _pause(conn: Connection, item: IntentRow, now: dt.datetime) -> dt.datetime |
     paused = conn.scalar(select(licences.c.paused_until).where(
         licences.c.id == item["source_licence_id"], licences.c.user_id == item["user_id"],
         licences.c.status.in_(["active", "ip_limited", "quota_exceeded"])))
-    retry = pipeline_runs.c.stats["retry_at"].astext.cast(DateTime(timezone=True))
+    saved = pipeline_runs.c.stats
+    # An unsent legacy recovery retry must not delay other intents for this licence.
+    retry = case((
+        saved["recovery"].is_(None) | outbox.c.attempted_at.is_not(None),
+        saved["retry_at"].astext.cast(DateTime(timezone=True)),
+    ))
     prior = conn.scalar(select(func.max(retry)).select_from(outbox.join(pipeline_runs)).where(
         outbox.c.source_licence_id == item["source_licence_id"], retry > now))
     stats = cast(Mapping[str, object], item["stats"])
@@ -145,6 +150,20 @@ def _authorized(conn: Connection, item: IntentRow, grant: object, now: dt.dateti
 def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = None) -> bool:
     return "recovery" in stats and bool(
         at or stats.get("reserved") or stats.get("response") or stats.get("prior_stops")
+    )
+
+
+def _needs_recovery_reapproval(item: RowMapping) -> bool:
+    stats = item["stats"]
+    if "recovery" not in stats:
+        return False
+    approval = stats["recovery"]
+    if not isinstance(approval, dict):
+        return True
+    # New intents use approval time as created_at and never retry an unsent recovery.
+    approved_at = intents.parse_recovery_approved_at(approval.get("approved_at"))
+    return approved_at != item["created_at"] or (
+        item["status"] == "pending" and item["attempted_at"] is None and "retry_at" in stats
     )
 
 
@@ -224,6 +243,8 @@ def process(
                 return "missing"
             if item["status"] not in {"pending", "running"}:
                 return "noop"
+            if _needs_recovery_reapproval(item):
+                return "blocked"
             if (item["run_kind"], item["step"], item["run_date"], item["stats"].get("user_id")) != (
                 "daily_batch", "daily_bars.fetch", item["trade_date"], str(item["user_id"]),
             ):
@@ -232,8 +253,6 @@ def process(
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
             approval = item["stats"].get("recovery")
-            if "recovery" in item["stats"] and not isinstance(approval, dict):
-                return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
             held = _held_recovery_plan(item)
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
                 _recovery_tag_stopped(
@@ -758,6 +777,8 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
+                if _needs_recovery_reapproval(item):
+                    continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(
                         conn, item, RECOVERY_STOPPED, item["run_finished_at"] or clock()
@@ -846,6 +867,8 @@ def wake_delayed(
             .all()
         )
         for item in items:
+            if _needs_recovery_reapproval(item):
+                continue
             scope = routine(conn, item)
             if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
                 continue
@@ -1088,7 +1111,7 @@ def tick(
             outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
         ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
         for item in conn.execute(pending).mappings():
-            if batch_budget(item["batch_kind"]).kind == "unset":
+            if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
                 continue
             scope = routine(conn, item)
             unsent = item["attempted_at"] is None

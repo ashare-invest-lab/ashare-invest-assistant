@@ -870,6 +870,8 @@ def daily_bars_recover_task(
     from app.marketdata import daily_bars_recovery as rules
     from app.workers.jobs import _engine
 
+    if daily_bars_outbox.RECOVERY_APPROVED_AT.get() is None:
+        return 0
     day, uid = _validate_task_args(trade_date, user_id, 1)
     if uid is None:
         raise ValueError("user_id is required for recovery")
