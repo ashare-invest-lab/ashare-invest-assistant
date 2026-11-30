@@ -96,6 +96,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_outbox_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_plan_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_plan.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "read-only plan", "fake egress"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_recover_primitives.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "approval ledger"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_resume_c2.py", "group": "serial_pg", "keywords": ["batch/history->consumer.world->pg_url", "docker", "tmp_path"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_source_impl_a_t_t70.py", "group": "serial_pg", "keywords": ["temp_db->_open_temp_db", "PGHOST", "create_engine real PG", "template database"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_source_impl_a_t_t72.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "real PG", "worker _engines singleton"], "unverified": false}
