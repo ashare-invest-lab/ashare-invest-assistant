@@ -20,6 +20,14 @@ from app.ingest.daily_lists import STOP
 from app.ingest.egress import single_egress
 
 STEP = "daily_bars.halt_clear"
+HALT_CLEARED = "daily_bars_halt_cleared"
+
+# Legacy halted rows and failed rows whose own run recorded a durable hard stop.
+_HARD_HALT = (outbox.c.status == "halted") | (
+    (outbox.c.status == "failed")
+    & (outbox.c.error_code != HALT_CLEARED)
+    & pipeline_runs.c.stats.contains({"recovery_hard_halt": True})
+)
 
 
 def main(
@@ -62,7 +70,7 @@ def main(
         ):
             return 0
         rows = conn.execute(
-            ITEMS.where(outbox.c.kind == bars.KIND, outbox.c.status == "halted")
+            ITEMS.where(outbox.c.kind == bars.KIND, _HARD_HALT)
             .order_by(outbox.c.id)
             .with_for_update(of=outbox)
         ).mappings()
@@ -90,9 +98,10 @@ def main(
                 return 6
             changed = conn.scalars(
                 update(outbox)
-                .where(outbox.c.id.in_(ids), outbox.c.status == "halted")
+                .where(outbox.c.id.in_(ids), outbox.c.pipeline_run_id == pipeline_runs.c.id,
+                       _HARD_HALT)
                 .returning(outbox.c.id)
-                .values(status="failed", error_code="daily_bars_halt_cleared")
+                .values(status="failed", error_code=HALT_CLEARED)
             )
             if set(changed) != ids:
                 conn.rollback()
