@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Row, select
 
+from app.aggregates.market_overview import _change_pct_text
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
@@ -191,9 +192,10 @@ def read_quotes(
                 row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
             )
             if row.pre_close is not None and row.pre_close > 0:
-                item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
+                change_pct = (row.close - row.pre_close) / row.pre_close * 100
+                item.change_pct = _change_pct_text(change_pct)
             item.t = dt.datetime.combine(row.trade_date, dt.time(15), BEIJING).isoformat()
-            item.data_as_of = row.fetched_at.astimezone(BEIJING).isoformat()
+            item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
             item.amount = None if row.amount is None else format(row.amount, "f")
             # Cross-day backfills do not prove a close fetched on its own session.
