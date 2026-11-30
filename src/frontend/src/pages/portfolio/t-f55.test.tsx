@@ -40,6 +40,66 @@ function mount(batchId: string, search?: string) {
   return router;
 }
 
+describe('按批次类型展示预览明细', () => {
+  it.each([false, true])('持仓快照的数量、价格、市值和批次时点（推定=%s）', async (assumed) => {
+    const b = seed(3);
+    const stamp = '2026-03-02T15:04:00+08:00';
+    const position = {
+      security_code: '600000.SH', name: '虚构标的', qty: '200', sellable_qty: '100',
+      cost_price: '11.2500', last_price: '12.5000', market_value: '2500.00', pnl: null, pnl_pct: null,
+    };
+    const values = [
+      position,
+      { ...position, qty: '0', cost_price: '0.0000', last_price: '0.0000', market_value: '0.00' },
+      { ...position, cost_price: null, last_price: null, market_value: null },
+    ];
+    server.use(
+      http.get(BATCH, () => HttpResponse.json({
+        ...publicBatch(b), kind: 'positions', snapshot_as_of: assumed ? null : stamp,
+        file_findings: assumed ? [finding('IMPORT_SNAPSHOT_AS_OF_ASSUMED', { params: { as_of: stamp } })] : [],
+      })),
+      http.get(ROWS, () => HttpResponse.json({
+        items: values.map((normalized, i) => ({ ...b.rows_data[i], kind: 'snapshot_position', normalized })),
+        next_cursor: null,
+      })),
+    );
+    mount(b.batch_id);
+    const table = within(await screen.findByTestId('rows-table'));
+    const labels = ['持仓数量', '成本价', '现价', '市值'];
+    const headers = table.getAllByRole('columnheader').map(cell => cell.textContent);
+    const cols = labels.map(label => headers.indexOf(label));
+    expect(headers).toEqual(expect.arrayContaining(labels));
+    expect(headers).not.toContain('日期');
+    const rows = await table.findAllByRole('row', { name: /虚构标的/ });
+    const displayed = rows.map(row => cols.map(i => within(row).getAllByRole('cell')[i].textContent));
+    expect(displayed).toEqual([
+      ['200', '11.2500', '12.5000', '2500.00'],
+      ['0', '0.0000', '0.0000', '0.00'],
+      ['200', '—', '—', '—'],
+    ]);
+    const batchTime = within(screen.getByTestId('detect-panel'));
+    expect(batchTime.getByText(assumed ? '2026-03-02 15:04（推定）' : '2026-03-02 15:04')).toBeVisible();
+  });
+
+  it('交割单保留成交列及对应数值', async () => {
+    const b = seed(1);
+    const normalized = {
+      ...b.rows_data[0].normalized!, trade_date: '2026-03-02', trade_time: '10:05:00',
+      qty: '300', price: '12.345', amount: '3703.50',
+    };
+    server.use(http.get(ROWS, () => HttpResponse.json({
+      items: [{ ...b.rows_data[0], kind: 'trade', normalized }], next_cursor: null,
+    })));
+    mount(b.batch_id);
+    const table = within(await screen.findByTestId('rows-table'));
+    expect(await table.findByText('2026-03-02 10:05:00')).toBeVisible();
+    for (const label of ['业务', '数量', '价格', '金额']) expect(table.getByRole('columnheader', { name: label })).toBeVisible();
+    expect(table.getByText('12.345')).toBeVisible();
+    expect(table.getByText('300')).toBeVisible();
+    expect(table.getByText('3704')).toBeVisible();
+  });
+});
+
 describe('T-F55 导入预览服务端分页', () => {
   it.each([
     ['not_a_status', 'not_a_dedup', 'not_a_side'],

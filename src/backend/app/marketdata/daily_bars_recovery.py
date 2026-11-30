@@ -216,6 +216,8 @@ def _verified_suspension(
     owner: uuid.UUID,
     now: dt.datetime,
 ) -> bool:
+    if row.volume not in (None, 0):  # Positive volume contradicts a suspension.
+        return False
     v = daily_bars.c
     prior = (
         select(v.code)

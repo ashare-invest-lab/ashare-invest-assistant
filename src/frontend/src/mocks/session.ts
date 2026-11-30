@@ -281,14 +281,14 @@ export function applyParse(b: MockBatch) {
     b.encoding_confidence = 0.99;
     b.format_score = 0.97;
     const assumed = !b.snapshot_as_of;
-    if (assumed) b.snapshot_as_of = '2026-10-31T15:00:00+08:00';
+    const asOf = b.snapshot_as_of ?? '2026-10-31T15:00:00+08:00';
     b.file_findings = [
       ...keep,
-      ...(assumed ? [finding('IMPORT_SNAPSHOT_AS_OF_ASSUMED', { params: { as_of: '2026-10-31 15:00' } })] : []),
+      ...(assumed ? [finding('IMPORT_SNAPSHOT_AS_OF_ASSUMED', { params: { as_of: asOf } })] : []),
       finding('IMPORT_SNAPSHOT_TOTALS_MISMATCH'),
       finding('IMPORT_UNSUPPORTED_CURRENCY', { params: { currency: '美元' } }),
     ];
-    b.rows_data = positionRows(b.snapshot_as_of!);
+    b.rows_data = positionRows(asOf);
     return;
   }
   b.parser_id = 'tdx_trades_v1';
