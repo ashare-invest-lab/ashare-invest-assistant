@@ -12,8 +12,16 @@ describe('api client', () => {
 
   it('GET /terminal 返回契约结构（MSW 示例数据）', async () => {
     const t = await apiGet<TerminalResponse>('/terminal', { scope: 'all' });
-    expect(Object.keys(t).sort()).toEqual(['account', 'account_id', 'rows', 'server_time', 'session', 'trade_date', 'truncated', 'unread_notifications']);
+    expect(Object.keys(t).sort()).toEqual([
+      'account', 'account_id', 'data_as_of', 'data_status', 'gaps', 'rows', 'server_time', 'session', 'trade_date', 'truncated', 'unread_notifications',
+    ]);
     expect(t.rows.length).toBeGreaterThan(0);
+    expect(t.data_status).toBe('partial');
+    expect(t.data_as_of).toBe('2026-10-30T15:00:00+08:00');
+    expect(t.gaps).toStrictEqual([{ key: 'aggregation', reason: 'no_source', message: '行情与部分事件来源尚未接线（示例）' }]);
+
+    const holdings = await apiGet<TerminalResponse>('/terminal', { scope: 'holdings' });
+    expect(holdings.data_as_of).toBe('2026-11-02T10:31:00+08:00');
   });
 
   it('scope 非法 → 400 VALIDATION_ERROR 信封解析为 ApiError', async () => {

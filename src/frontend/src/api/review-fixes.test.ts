@@ -151,13 +151,20 @@ describe('契约 v0.2.3 同步', () => {
   };
 
   it('#12 /today mock 顶层字段与契约 §7.3 一致；列表 ≤ 50 且带 more', async () => {
-    const t = await apiGet<TodayResponse>('/today');
+    const t = await apiGet<TodayResponse & { stale_threshold_s: number }>('/today');
     // v0.2.7：§7.3 `/today` 补充新增 4 个顶层字段（写在补充小节的 text 块里，不在端点行的花括号内）
     const supplement = CONTRACT.slice(CONTRACT.indexOf('#### `/today` 补充'));
     const added = ['alerts', 'plan_triggers', 'data_gaps', 'evidence'];
     for (const k of added) expect(supplement).toMatch(new RegExp(`^${k}: `, 'm'));
     // #213 合入后可删除 account_id 兼容补键；Set 保证合入前后均无重复。
     expect(Object.keys(t).sort()).toEqual([...new Set([...endpointKeys('/today'), ...added, 'account_id'])].sort());
+    expect(t.data_status).toBe('partial');
+    const focusTimes = t.focus.items.map((row) => row.data_as_of).filter((time) => time !== null);
+    expect(focusTimes.length).toBeGreaterThan(0);
+    expect(t.data_as_of).toBe(focusTimes.sort((a, b) => Date.parse(a) - Date.parse(b))[0]);
+    expect(t.gaps).toHaveLength(3);
+    expect(t.gaps).toStrictEqual(t.data_gaps.items.map(({ key, reason, message }) => ({ key, reason, message })));
+    expect(t.stale_threshold_s).toBe(30);
     for (const k of ['focus', 'pending_plan_drafts', 'released_reasons', 'risk_flags', 'invalidations_today'] as const) {
       expect(t[k].items.length).toBeLessThanOrEqual(50);
       expect(typeof t[k].more).toBe('boolean');

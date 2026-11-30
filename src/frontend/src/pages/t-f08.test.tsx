@@ -121,7 +121,7 @@ describe('T-F08 今日关注', () => {
     }
     expect(Object.keys(t.daily_report).sort()).toEqual(['date', 'status']);
     expect(Object.keys(t.reconciliation).sort()).toEqual(['as_of', 'diff_count', 'important_count', 'status']);
-    expect(Object.keys(t.market).sort()).toEqual(['data_status', 'regime', 'regime_position_range']);
+    expect(Object.keys(t.market).sort()).toEqual(['basis', 'data_status', 'regime', 'regime_position_range']);
   });
 
   it.skipIf(!HAS_DOCS)('v0.2.7：四个新增顶层字段都出现；TodayAlert / TodayPlanTrigger / TodayDataGap 字段与契约原文一致', async () => {
@@ -296,6 +296,8 @@ describe('T-F08 今日关注', () => {
     expect(screen.queryByTestId('placeholder')).toBeNull();
     expect(screen.getByTestId('today-session')).toHaveTextContent('上午连续竞价');
     expect(screen.getByTestId('today-regime')).toHaveTextContent('不是指令');
+    expect(screen.getByTestId('today-gap-note')).toHaveTextContent('近 5 个交易日没有导入交割单，持仓与现金可能不是最新（示例）');
+    expect(screen.getByTestId('today-market-basis')).toHaveTextContent('市场批次');
     expect(within(page).getByTestId('card-disclaimer')).toHaveTextContent(DISCLAIMER_TEXT);
     // 重点关注：行数与接口一致，证券链接到个股页
     const focus = screen.getByTestId('today-focus');
@@ -353,6 +355,43 @@ describe('T-F08 今日关注', () => {
     expect(screen.getByTestId('today-unread')).toHaveAttribute('href', '/notifications');
   });
 
+  it('市场批次和顶层时点缺失时显示缺证与缺口，不补零', async () => {
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL,
+      market: { ...FULL.market, basis: null },
+      data_status: 'unavailable', data_as_of: null,
+      gaps: [{ key: 'market', reason: 'no_source', message: '市场批次来源缺失（虚构夹具）' }],
+    } satisfies TodayResponse)));
+    await renderTestRoute('/today');
+    expect(await screen.findByTestId('today-market-basis')).toHaveTextContent('缺证');
+    expect(screen.getByTestId('today-gap-note')).toHaveTextContent('市场批次来源缺失');
+    expect(within(screen.getByTestId('today-data-status')).getByText('数据时点：缺证')).toBeVisible();
+    expect(screen.getByText('服务器时间 2026-11-02 15:20')).toBeVisible();
+  });
+
+  it('市场不可用、聚合部分缺失时，各自显示对应的状态', async () => {
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL,
+      market: { regime: null, regime_position_range: null, data_status: 'unavailable' },
+      data_status: 'partial',
+    } satisfies TodayResponse)));
+    await renderTestRoute('/today');
+    expect(within(await screen.findByTestId('today-regime')).getByText('不可用')).toBeVisible();
+    const aggregate = screen.getByTestId('today-data-status');
+    expect(aggregate).toHaveTextContent('聚合状态：');
+    expect(within(aggregate).getByText('部分缺失')).toBeVisible();
+  });
+
+  it('市场状态缺失时回退到聚合状态', async () => {
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL,
+      market: { regime: null, regime_position_range: null },
+      data_status: 'partial',
+    })));
+    await renderTestRoute('/today');
+    expect(within(await screen.findByTestId('today-regime')).getByText('部分缺失')).toBeVisible();
+  });
+
   it('完整示例：more=true 给出列表页入口；账户级风险无证券链接；日报 ready、未导入对账', async () => {
     server.use(http.get('/api/v1/today', () => HttpResponse.json(FULL)));
     await renderTestRoute('/today');
@@ -370,6 +409,8 @@ describe('T-F08 今日关注', () => {
     expect(screen.queryByTestId('today-data-gaps-more')).toBeNull();
     expect(within(screen.getByTestId('today-data-gaps')).getByText('数据完整')).toBeInTheDocument();
     expect(screen.getByTestId('today-session')).toHaveTextContent('已收盘');
+    expect(within(screen.getByTestId('today-regime')).getByText('最新')).toBeVisible();
+    expect(screen.queryByTestId('today-data-status')).not.toBeInTheDocument();
     const drafts = screen.getByTestId('today-drafts');
     expect(drafts).toHaveTextContent('条件已变');
     expect(drafts).toHaveTextContent('有效至 2026-11-03 15:00');

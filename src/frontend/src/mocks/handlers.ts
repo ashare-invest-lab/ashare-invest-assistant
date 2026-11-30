@@ -8,7 +8,7 @@ import { resetReviews, reviewHandlers } from './reviewHandlers';
  */
 import { http, HttpResponse, delay, matchRequestUrl } from 'msw';
 import { resetIngestAlertsMock } from './ingestAlerts';
-import type { DataStatusBlock, Gap, TerminalScope, TodayResponse } from '../api/types';
+import type { DataStatusBlock, Gap, TerminalRow, TerminalScope, TodayResponse } from '../api/types';
 import type { SectorKind } from '../api/marketTypes';
 import { accountHandlers } from './accountHandlers';
 import { openQuoteMissingFor, quarantinedCodes, reconHandlers } from './reconMock';
@@ -123,6 +123,21 @@ function oldCodeToNew(): Record<string, string> {
   return oldCodeMap;
 }
 
+/** §7.3 T-A169：顶层时点只取实际返回行中最早的非空瞬时值。 */
+function aggregationStatus(rows: TerminalRow[]): DataStatusBlock {
+  let dataAsOf: DataStatusBlock['data_as_of'] = null;
+  for (const { data_as_of } of rows) {
+    if (data_as_of !== null && (dataAsOf === null || Date.parse(data_as_of) < Date.parse(dataAsOf))) {
+      dataAsOf = data_as_of;
+    }
+  }
+  return {
+    data_status: 'partial',
+    data_as_of: dataAsOf,
+    gaps: [{ key: 'aggregation', reason: 'no_source', message: '行情与部分事件来源尚未接线（示例）' }],
+  };
+}
+
 /** v0.2.3 #12：/today 首页聚合 mock（契约 §7.3；每个列表 ≤ 50，more 表示是否截断） */
 function todayBody(): TodayResponse & DataStatusBlock & { stale_threshold_s: number } {
   const more = <T,>(items: T[]) => ({ items: items.slice(0, 50), more: items.length > 50 });
@@ -148,7 +163,7 @@ function todayBody(): TodayResponse & DataStatusBlock & { stale_threshold_s: num
     data_status: hasMissingData ? 'partial' : statuses.includes('stale') ? 'stale' : 'fresh',
     gaps,
     stale_threshold_s: 2 * 15, // config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
-    market: { regime: TERMINAL_ACCOUNT.regime, regime_position_range: TERMINAL_ACCOUNT.regime_position_range, data_status: 'fresh' },
+    market: { basis: TERMINAL_ACCOUNT.basis ?? null, regime: TERMINAL_ACCOUNT.regime, regime_position_range: TERMINAL_ACCOUNT.regime_position_range, data_status: 'fresh' },
     focus,
     // T-F18：取自计划草案 mock 的当前状态（待确认 + 条件已变）
     pending_plan_drafts: more(draftsNow().filter((d) => d.status === 'pending' || d.status === 'stale').map((d) => ({
@@ -190,11 +205,13 @@ const routeHandlers = [
     await lag();
     const scope = (new URL(request.url).searchParams.get('scope') ?? 'all') as TerminalScope;
     if (!['all', 'watchlist', 'holdings'].includes(scope)) return validation('scope', 'scope 取值为 all|watchlist|holdings');
-    const rows = TERMINAL_ROWS.filter((r) => (scope === 'all' ? true : scope === 'holdings' ? r.holding !== null : r.in_watchlist));
+    const scopedRows = TERMINAL_ROWS.filter((r) => (scope === 'all' ? true : scope === 'holdings' ? r.holding !== null : r.in_watchlist));
+    const rows = scopedRows.slice(0, 300);
     // v0.2.3 #16：trade_date 由服务端给出；弱 ETag，If-None-Match 未变时 304
     return jsonWithEtag(request, {
-      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows: rows.slice(0, 300), truncated: rows.length > 300,
+      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows, truncated: scopedRows.length > 300,
       unread_notifications: notifications().filter((n) => n.read_at === null).length,
+      ...aggregationStatus(rows),
     });
   }),
   http.get(`${API}/today`, async ({ request }) => {
