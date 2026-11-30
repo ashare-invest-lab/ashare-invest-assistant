@@ -122,3 +122,28 @@ export function quoteCloseTagText(dataStatus: unknown, t: unknown, freshness: Qu
   const formatted = fmtTime(t);
   return quoteAt === atClose(formatted.slice(0, 10)) ? `${QUOTE_CLOSE_PRICE}·${formatted.slice(5, 10)}` : null;
 }
+
+function parseCloseTime(value: unknown): number | null {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (!match) return null;
+
+  const [, dateAndMinute, second = '00'] = match;
+  // 暂用 UTC 回写原始年月日时分秒，以识别 Date.parse 自动进位的无效字段。
+  const wallTime = `${dateAndMinute}:${second}`;
+  const wallAt = quoteTime(`${wallTime}Z`);
+  if (wallAt === null || new Date(wallAt).toISOString().slice(0, 19) !== wallTime) return null;
+  return quoteTime(value);
+}
+
+export function quoteCloseTag(dataStatus: unknown, t: unknown, dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
+  const observedAt = freshness.now;
+  if (dataStatus !== 'stale' && !(dataStatus === 'fresh' && observedAt !== undefined)) return null;
+  const quoteAt = parseCloseTime(t);
+  const collectedAt = parseCloseTime(dataAsOf);
+  if (quoteAt === null || collectedAt === null || collectedAt < quoteAt) return null;
+  if (observedAt !== undefined && typeof observedAt !== 'string' && !(observedAt instanceof Date)) return null;
+  const now = observedAt === undefined ? new Date() : new Date(observedAt);
+  if (!Number.isFinite(now.getTime())) return null;
+  return quoteCloseTagText(dataStatus, t, { ...freshness, now });
+}
