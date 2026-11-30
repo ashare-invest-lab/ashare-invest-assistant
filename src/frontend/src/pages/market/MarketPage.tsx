@@ -12,15 +12,14 @@ import { fmtAmount, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
 import { MarketBasis } from './MarketBasis';
 
-const isIndexGap = ({ key }: Gap) => key.includes('market.indices');
+const isIndexGap = ({ key }: Gap) => key === 'market.indices' || key.startsWith('market.indices.');
 
 function fullMarketBreadth({ basis, breadth, gaps }: MarketOverview) {
   const { eligible, observed } = basis ?? {};
   if (typeof eligible === 'number' && typeof observed === 'number' && observed !== eligible) return null;
 
   // 涨跌停有独立的来源和规则版本，单独缺失时仍可展示涨跌家数。
-  const hasGap = gaps.some((gap) => isIndexGap(gap)
-    || (gap.key.includes('market.breadth') && !gap.key.includes('market.breadth.limit_counts')));
+  const hasGap = gaps.some(({ key }) => key === 'market.breadth');
   return hasGap ? null : breadth;
 }
 

@@ -141,8 +141,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
   it.each([
     ['仅批次覆盖不足', { ...sparseOverview, gaps: [] }],
     ['仅有宽度缺口', { ...base, gaps: [sparseOverview.gaps[0]] }],
-    ['仅有指数缺口', { ...base, gaps: [sparseOverview.gaps[1]] }],
-    ['仅有单项指数缺口', { ...base, gaps: [{ ...sparseOverview.gaps[1], key: `market.indices.${chartIndex.security_code}` }] }],
+    ['宽度和涨跌停缺口并存', { ...base, gaps: [sparseOverview.gaps[0], MARKET_OVERVIEW.gaps[0]] }],
   ] satisfies [string, MarketOverview][])('%s 时隐藏全市场涨跌分布', async (_name, body) => {
     mount(path, body);
     const panel = await screen.findByTestId('breadth-panel');
@@ -152,12 +151,20 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel.querySelector('.breadth-bar')).toBeNull();
   });
 
-  it('partial 且覆盖完整、仅有其他缺口时保留涨跌分布', async () => {
-    mount(path, { ...base, data_status: 'partial', gaps: MARKET_OVERVIEW.gaps });
+  it.each([
+    ['仅有指数缺口', [sparseOverview.gaps[1]], false],
+    ['仅有单项指数缺口', [{ ...sparseOverview.gaps[1], key: `market.indices.${chartIndex.security_code}` }], false],
+    ['仅有涨跌停缺口', [MARKET_OVERVIEW.gaps[0]], true],
+    ['还有其他缺口', MARKET_OVERVIEW.gaps, true],
+  ] satisfies [string, MarketOverview['gaps'], boolean][])('覆盖完整且%s时保留涨跌分布', async (_name, gaps, showIndexStrip) => {
+    mount(path, { ...base, data_status: 'partial', gaps });
     const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).not.toHaveTextContent('涨跌家数暂不可用');
     expect(panel).toHaveTextContent(/上涨\s*2.*平盘\s*0.*下跌\s*1/);
     expect(panel).toHaveTextContent('上涨占比66.7%');
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
+    expect(!!screen.queryByRole('list', { name: '主要指数' })).toBe(showIndexStrip);
+    expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
   });
 
   it('上涨占比直接采用后端比例，不按计数自算', async () => {
