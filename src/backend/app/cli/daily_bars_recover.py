@@ -92,11 +92,7 @@ def main(
         existing = {row.code: row for row in conn.execute(bars)}
         counts = dict.fromkeys(STATUSES, 0)
         unions: dict[str, set[str]] = {status: set() for status in STATUSES}
-        unfillable_reasons = {
-            "suspension_unverified": "suspension_row_exists_unverified",
-            "business_row_unreadable": "business_row_unreadable",
-            "licence_unavailable": "licence_unavailable",
-        }
+        unfillable_reasons = recovery.UNFILLABLE_REASONS
         unfillable = dict.fromkeys(unfillable_reasons.values(), 0)
         missing: dict[str, list[str]] = {}
         for owner, target in scopes.items():

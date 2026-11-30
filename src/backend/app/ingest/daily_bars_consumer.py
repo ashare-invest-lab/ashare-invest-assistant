@@ -155,10 +155,13 @@ def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = No
 
 
 def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
-                       now: dt.datetime | None = None, *, halted: bool = False) -> str:
+                       now: dt.datetime | None = None, *, halted: bool = False,
+                       unfillable: dict[str, int] | None = None) -> str:
     run = pipeline_runs.c.id == item["pipeline_run_id"]
     stats = conn.scalar(select(pipeline_runs.c.stats).where(run))
     assert stats is not None  # noqa: S101 - item references its run.
+    if unfillable:
+        stats["unfillable_this_batch"] = unfillable
     issues = [*stats.get("issues", []), issue]
     recovery_failed = now is not None and _recovery_attempted(stats, item["attempted_at"])
     if recovery_failed:
@@ -275,6 +278,9 @@ def process(
         attempted = False
         last_reserved_position = 0
         audit = dict(item["stats"])
+        unfillable: dict[str, int] = {}
+        if approval is not None:
+            audit.pop("unfillable_this_batch", None)
         if previous := audit.pop("response", None):
             audit.setdefault("prior_stops", []).append(
                 {**previous, "retry_at": audit.pop("retry_at", None)}
@@ -328,11 +334,16 @@ def process(
                     daily_bars.c.trade_date == item["trade_date"], daily_bars.c.adj_type == "none",
                     daily_bars.c.code == code,
                 )).first()
+                if row is None:
+                    return False
                 status = recovery.bar_status(
                     conn, row, item["user_id"], str(item["source_licence_id"]),
                     item["trade_date"], clock(),
                 )
-                return status in {"readable", "suspended_verified"}
+                if reason := recovery.UNFILLABLE_REASONS.get(status):
+                    unfillable[reason] = unfillable.get(reason, 0) + 1
+                    audit["unfillable_this_batch"] = unfillable
+                return True
             ready = ready_for_window(
                 conn, code, item["source_licence_id"], days, now=clock(), user_id=item["user_id"]
             )
@@ -411,7 +422,21 @@ def process(
             attempted = True
             with engine.connect() as conn:
                 if approval is not None:
-                    check_recovery_send(conn, item, read(item["user_id"]), clock(), additional=0)
+                    try:
+                        check_recovery_send(
+                            conn, item, read(item["user_id"]), clock(), additional=0
+                        )
+                    except fetcher.PageAlreadyReadyError:
+                        # No HTTP started. Remove only this page from the charged prefix.
+                        audit["reserved"] -= 1
+                        del audit["plan"][audit["reserved"]]
+                        attempted = bool(audit["reserved"])
+                        if not attempted:
+                            conn.execute(update(outbox).where(outbox.c.id == item_id)
+                                         .values(attempted_at=None))
+                        conn.execute(run_update.values(stats=audit))
+                        conn.commit()
+                        raise
                 if _halted(conn, is_routine, item_id) or not egress.lease_is_valid(
                     lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
                 ):
@@ -614,10 +639,11 @@ def process(
                     else "daily_bars_halt_persist_failed",
                     clock(),
                     halted=True,
+                    unfillable=unfillable,
                 )
         except DailyBarsPlanError as exc:
             with engine.begin() as conn:
-                _finish_with_issue(conn, item, str(exc), clock())
+                _finish_with_issue(conn, item, str(exc), clock(), unfillable=unfillable)
             return "failed"
         except Exception as exc:  # noqa: BLE001 - fixed audit token, never upstream exception text
             if isinstance(exc, OSError) and not attempted:
@@ -628,6 +654,7 @@ def process(
                     fetcher.persist_halt(halt)
                 return _finish_with_issue(
                     conn, item, "daily_bars_collection_failed_no_retry", clock(), halted=hard_stop,
+                    unfillable=unfillable,
                 )
 
 
