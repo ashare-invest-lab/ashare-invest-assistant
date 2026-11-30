@@ -245,11 +245,16 @@ def _patch_replay(
         halt: Path,
         transport: object = replay_transport,
         verify: bool = False,
+        query: str = "",
     ) -> EgressResult:
         del lease, core, engine, licence_id, user_id, priority, clock, stop, halt, verify
         audit["mairui_get"].append(path)
-        runner = transport if callable(transport) else replay_transport
-        status, response = runner(str(path), str(secret))
+        if callable(transport) and transport is not replay_transport:
+            args = (path, secret, query) if query else (path, secret)
+            status, response = transport(*args)
+        else:
+            target = path.removesuffix("/") + query if query else path
+            status, response = replay_transport(target, secret)
         return EgressResult(status=status, body=response, signal=Signal.OK, transitions=[])
 
     egress = importlib.import_module("app.ingest.egress")
@@ -353,6 +358,7 @@ def test_worker_mairui_client_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
         halt: Path,
         transport: object = None,
         verify: bool = False,
+        query: str = "",
     ) -> None:
         calls.append(
             (
@@ -369,6 +375,7 @@ def test_worker_mairui_client_is_rejected(monkeypatch: pytest.MonkeyPatch) -> No
                 halt,
                 transport,
                 verify,
+                query,
             )
         )
         raise AssertionError("worker 不得调用 mairui_get")

@@ -3,19 +3,37 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
+import json
+import os
 import socket
+import ssl
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Engine, create_engine, delete, insert
+from sqlalchemy.engine import make_url
+
+from app.config import load_yaml_dir
+from app.config_files import IngestLicences
+from app.db.tables.licences import user_data_licences
+from app.db.tables.users import users
+from app.ingest.core import IngestCore
+from app.ingest.runtime import get_ingest_core, set_ingest_core
 from app.marketdata import realtime_collect
 from app.workers import jobs
 
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
 NOW = dt.datetime(2030, 6, 11, 2, 0, tzinfo=dt.UTC)
+SYNTHETIC_PLACEHOLDER = "synthetic-placeholder/v1"
 
 
 @pytest.fixture(autouse=True)
@@ -599,7 +617,7 @@ def test_each_batch_refreshes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def fetch(*_args: object, **kwargs: object) -> tuple[int, object]:
         seen.append(kwargs["now"])  # type: ignore[arg-type]
-        codes = str(kwargs["path"]).split("=")[-1].split(",")
+        codes = str(kwargs["query"]).split("=")[-1].split(",")
         return 200, [{"code": code, "dm": code.split(".", 1)[0], "ts": NOW} for code in codes]
 
     monkeypatch.setattr(realtime_collect, "_fetch_with_egress", fetch)
@@ -615,6 +633,149 @@ def test_each_batch_refreshes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         == 1
     )
     assert seen == stamps[1:]
+
+
+@pytest.fixture
+def live_collection(
+    monkeypatch: pytest.MonkeyPatch, repo_root: Path
+) -> Iterator[tuple[Engine, list[str]]]:
+    pg_url = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not pg_url:
+        pytest.skip("live collection requires AIA_TEST_DATABASE_URL for isolated PostgreSQL")
+
+    cfg = IngestLicences.model_validate(load_yaml_dir(repo_root / "config")["ingest"]["licences"])
+    alembic = Config(str(repo_root / "src" / "backend" / "alembic.ini"))
+    alembic.cmd_opts = SimpleNamespace(x=[f"url={pg_url}"])
+    command.upgrade(alembic, "head")
+
+    codes = [f"990{i:03d}.SH" for i in range(21)]
+    clock = SimpleNamespace(trade_date=NOW.date(), session=SimpleNamespace(value="morning"))
+    monkeypatch.setattr(realtime_collect, "verification_is_offline", lambda: False)
+    monkeypatch.setattr(realtime_collect, "_open_clock", lambda *_args: clock)
+    monkeypatch.setattr(realtime_collect, "active_licence_id", lambda *_args: LICENCE)
+    monkeypatch.setattr(realtime_collect, "_owned_codes", lambda *_args: codes)
+    monkeypatch.setattr(realtime_collect, "_write_rows", lambda _conn, rows, _batch: len(rows))
+
+    previous_core = get_ingest_core()
+    engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
+    try:
+        # Seed only the synthetic identity and licence in the isolated test database.
+        with engine.begin() as conn:
+            conn.execute(delete(user_data_licences).where(user_data_licences.c.id == LICENCE))
+            conn.execute(delete(users).where(users.c.id == OWNER))
+            conn.execute(
+                insert(users).values(
+                    id=OWNER,
+                    username="tb213_synthetic_user",
+                    password_hash="synthetic-password-hash",
+                    role="user",
+                    status="approved",
+                )
+            )
+            conn.execute(
+                insert(user_data_licences).values(
+                    id=LICENCE,
+                    user_id=OWNER,
+                    status="active",
+                    ciphertext=b"\x00",
+                    licence_hmac=uuid.uuid4().bytes,
+                    seal_key_version=1,
+                    tier="annual",
+                )
+            )
+        try:
+            set_ingest_core(IngestCore(cfg=cfg, engine=engine))
+            yield engine, codes
+        finally:
+            set_ingest_core(previous_core)
+            with engine.begin() as conn:
+                conn.execute(delete(user_data_licences).where(user_data_licences.c.id == LICENCE))
+                conn.execute(delete(users).where(users.c.id == OWNER))
+    finally:
+        engine.dispose()
+
+
+def _quote_batch(codes: list[str]) -> list[dict[str, str]]:
+    return [{"dm": code.split(".", 1)[0], "ts": NOW.isoformat()} for code in codes]
+
+
+def test_live_get_target_separates_credential_and_batch_query(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, live_collection: tuple[Engine, list[str]]
+) -> None:
+    engine, codes = live_collection
+    batches = [codes[:20], codes[20:]]
+    responses = []
+    for batch in batches:
+        response = Mock(status=200)
+        response.read.return_value = json.dumps(_quote_batch(batch)).encode()
+        responses.append(response)
+    client = Mock()
+    client.getresponse.side_effect = responses
+    addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+    monkeypatch.setattr(socket, "getaddrinfo", Mock(return_value=addresses))
+    monkeypatch.setattr(socket, "socket", Mock())
+    monkeypatch.setattr(ssl, "create_default_context", Mock())
+    monkeypatch.setattr(http.client, "HTTPSConnection", Mock(return_value=client))
+    with engine.connect() as conn:
+        result = realtime_collect.collect_realtime_quotes(
+            conn,
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=tmp_path / "HALT",
+        )
+
+    assert result == len(codes)
+    assert client.request.call_count == 2
+    credential_path = "/hsrl/ssjy_more/" + quote(SYNTHETIC_PLACEHOLDER, safe="")
+    for request, batch in zip(client.request.call_args_list, batches, strict=True):
+        method, target = request.args
+        stock_codes = ",".join(batch)
+        assert method == "GET"
+        assert target == credential_path + "?stock_codes=" + stock_codes
+        query = parse_qs(urlsplit(target).query, strict_parsing=True)
+        assert query == {"stock_codes": [stock_codes]}
+
+
+@pytest.mark.parametrize("mock_transport", [False, True])
+def test_live_two_argument_transport_receives_synthetic_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    live_collection: tuple[Engine, list[str]],
+    mock_transport: bool,
+) -> None:
+    engine, codes = live_collection
+    calls: list[tuple[str, str]] = []
+    resolve = Mock(side_effect=AssertionError("injected transport must skip DNS"))
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+    def send(path: str, credential: str) -> tuple[int, object]:
+        calls.append((path, credential))
+        stock_codes = parse_qs(urlsplit(path).query)["stock_codes"][0]
+        return 200, _quote_batch(stock_codes.split(","))
+
+    with engine.connect() as conn:
+        result = realtime_collect.collect_realtime_quotes(
+            conn,
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            transport=Mock(side_effect=send) if mock_transport else send,
+            secret_loader=Mock(return_value=SYNTHETIC_PLACEHOLDER),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=tmp_path / "HALT",
+        )
+
+    assert result == len(codes)
+    assert calls == [
+        ("/hsrl/ssjy_more?stock_codes=" + ",".join(codes[:20]), SYNTHETIC_PLACEHOLDER),
+        ("/hsrl/ssjy_more?stock_codes=" + codes[20], SYNTHETIC_PLACEHOLDER),
+    ]
+    resolve.assert_not_called()
 
 
 def test_closed_session_stops_before_transport(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -744,6 +905,49 @@ def test_http_fetch_runs_before_write_transaction(monkeypatch: pytest.MonkeyPatc
     assert fake_engine.begin_calls == 1
 
 
+def test_http_404_stops_round_without_write_retry_or_halt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    codes = [f"990{i:03d}.SH" for i in range(41)]
+    engine = Mock()
+    halt = tmp_path / "HALT"
+    clock = SimpleNamespace(trade_date=NOW.date(), session=SimpleNamespace(value="morning"))
+    monkeypatch.setattr(realtime_collect, "_open_clock", lambda *_args: clock)
+    monkeypatch.setattr(realtime_collect, "active_licence_id", lambda *_args: LICENCE)
+    monkeypatch.setattr(realtime_collect, "_owned_codes", lambda *_args: codes)
+    monkeypatch.setattr(realtime_collect, "get_ingest_core", lambda: object())
+    monkeypatch.setattr(realtime_collect, "single_egress", lambda _engine: _Context(object()))
+    first_batch = [{"dm": code.split(".", 1)[0], "ts": NOW} for code in codes[:20]]
+    client = Mock(
+        side_effect=[
+            SimpleNamespace(status=200, body=first_batch),
+            SimpleNamespace(status=404, body=None),
+        ]
+    )
+    write = Mock()
+    monkeypatch.setattr(realtime_collect, "mairui_get", client)
+    monkeypatch.setattr(realtime_collect, "_write_rows", write)
+
+    with pytest.raises(
+        realtime_collect.RealtimeCollectionStoppedError, match=r"^realtime_http_404$"
+    ):
+        realtime_collect.collect_realtime_quotes(
+            Mock(),
+            Mock(realtime_quotes_source="mairui"),
+            owner=OWNER,
+            now=NOW,
+            secret_loader=Mock(return_value="synthetic-licence"),
+            engine=engine,
+            stop=tmp_path / "STOP",
+            halt=halt,
+        )
+
+    assert client.call_count == 2
+    write.assert_not_called()
+    engine.begin.assert_not_called()
+    assert not halt.exists()
+
+
 @pytest.mark.parametrize("status", [101, 103, 429, 503])
 def test_fatal_http_status_persists_halt(tmp_path: Path, status: int) -> None:
     halt = tmp_path / "HALT"
@@ -839,8 +1043,10 @@ def test_replay_transport_runs_collection_without_socket_or_credential(
     writes: list[list[dict[str, object]]] = []
     calls: list[tuple[str, str]] = []
     secret_loader = Mock(side_effect=AssertionError("replay must not load credentials"))
+    core = Mock(side_effect=AssertionError("replay must not enter live egress"))
     monkeypatch.setenv("MAIRUI_MODE", "replay")
     monkeypatch.setattr(realtime_collect, "verification_is_offline", lambda: True)
+    monkeypatch.setattr(realtime_collect, "get_ingest_core", core)
     monkeypatch.setattr(
         realtime_collect,
         "_open_clock",
@@ -878,3 +1084,4 @@ def test_replay_transport_runs_collection_without_socket_or_credential(
     assert len(writes) == 1
     assert writes[0][0]["code"] == "990000.SH"
     secret_loader.assert_not_called()
+    core.assert_not_called()
