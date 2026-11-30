@@ -1,4 +1,4 @@
-"""Read the frozen scope and close evidence for the one-day recovery plan."""
+"""Approval and evidence for the one-day, owner-scoped recovery."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from sqlalchemy import Connection, Row, select
+from sqlalchemy import Connection, Row, func, or_, select
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
@@ -23,6 +23,14 @@ from app.marketdata.daily_snapshot import active_licence_id
 
 DAY = dt.date(2026, 11, 30)
 TAG = "d1-1130"
+APPROVAL_FIELDS = ("approved_scope", "frozen_targets", "approved_on", "max_calls")
+SCOPE_CHANGED = "daily_bars_recovery_scope_changed"
+CAP_EXCEEDED = "daily_bars_recovery_cap_exceeded"
+UNFILLABLE_REASONS = {
+    "suspension_unverified": "suspension_row_exists_unverified",
+    "business_row_unreadable": "business_row_unreadable",
+    "licence_unavailable": "licence_unavailable",
+}
 
 
 class OwnerTarget(TypedDict):
@@ -79,6 +87,127 @@ def window_issue(conn: Connection, day: dt.date, now: dt.datetime) -> str | None
     if opened and dt.time(17) <= bj.time() < dt.time(17, 45):
         return "open-day 17:00-17:45 Beijing lock window"
     return None
+
+
+def scope_matches(
+    conn: Connection,
+    day: dt.date,
+    owner: uuid.UUID,
+    codes: list[str],
+    now: dt.datetime,
+    approval: Mapping[str, Any],
+    licence: uuid.UUID,
+) -> bool:
+    if day != DAY or approval.get("tag") != TAG:
+        return False
+    current = targets(conn, day, now)
+    target = current.get(str(owner))
+    return bool(
+        len(current) == 1 and target
+        and target["licence_id"]
+        and str(licence) == target["licence_id"]
+        and set(codes) <= set(target["codes"])
+        and approval.get("approved_on") == now.astimezone(BEIJING).date().isoformat()
+        and current == approval.get("frozen_targets")
+        and digest(day, TAG, current) == approval.get("approved_scope")
+    )
+
+
+def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date) -> set[str] | None:
+    """Return non-replayable codes. A lost page ledger leaves no provable tail."""
+    stats = pipeline_runs.c.stats
+    later_sessions = (
+        select(func.count())
+        .select_from(trading_calendar)
+        .where(
+            trading_calendar.c.is_open.is_(True),
+            trading_calendar.c.date > day,
+            trading_calendar.c.date <= outbox.c.trade_date,
+        )
+        .correlate(outbox)
+        .scalar_subquery()
+    )
+    rows = conn.execute(
+        select(
+            outbox.c.trade_date,
+            outbox.c.window_trading_days,
+            outbox.c.attempted_at,
+            stats["plan"],
+            stats["reserved"],
+            stats["settled"],
+        )
+        .join_from(outbox, pipeline_runs)
+        .where(
+            outbox.c.user_id == owner,
+            or_(
+                outbox.c.trade_date == day,
+                (outbox.c.trade_date > day)
+                & (outbox.c.window_trading_days > 1)
+                & (outbox.c.window_trading_days > later_sessions),
+            ),
+            or_(
+                outbox.c.attempted_at.is_not(None),
+                stats["reserved"].astext.is_not(None),
+                stats["settled"].astext.is_not(None),
+            ),
+        )
+    )
+    excluded: set[str] = set()
+    for end_day, window, attempted, plan, reserved, settled in rows:
+        if not (attempted or reserved or settled):
+            continue
+        if (
+            not isinstance(plan, list)
+            or type(reserved) is not int
+            or not 0 < reserved <= len(plan)
+            or (settled is not None and (type(settled) is not int or not 0 <= settled <= reserved))
+        ):
+            return None
+        for page in plan[:reserved]:
+            if (
+                not isinstance(page, list)
+                or len(page) != 3
+                or not all(isinstance(v, str) and v for v in page)
+            ):
+                return None
+            code, start, end = page
+            try:
+                first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+            except ValueError:
+                return None
+            if (
+                first > last
+                or last > end_day
+                or (window in (None, 1) and (first, last) != (end_day, end_day))
+            ):
+                return None
+            if first <= day <= last:
+                excluded.add(code)
+    return excluded
+
+
+def cap_available(conn: Connection, tag: str, cap: object, *, additional: int) -> bool:
+    """Caller holds the shared single-egress lease across count and reservation."""
+    if type(cap) is not int or cap < 1:
+        return False
+    used = 0
+    stats = pipeline_runs.c.stats
+    for attempted, reserved, settled in conn.execute(
+        select(outbox.c.attempted_at, stats["reserved"], stats["settled"])
+        .join_from(outbox, pipeline_runs)
+        .where(stats["recovery"]["tag"].astext == tag)
+    ):
+        if reserved is None and attempted is None:
+            reserved = 0
+        if (
+            type(reserved) is not int
+            or reserved < 0
+            or (attempted and not reserved)
+            or (settled is not None and (type(settled) is not int or not 0 <= settled <= reserved))
+        ):
+            return False  # Unknown legacy charge cannot prove remaining budget.
+        used += reserved
+    return used + additional <= cap
 
 
 def _verified_suspension(
