@@ -201,6 +201,7 @@ def _enqueue(
             ):
                 run = pipeline_runs.c.id == existing.pipeline_run_id
                 stats = conn.scalar(select(pipeline_runs.c.stats).where(run))
+                assert stats is not None  # noqa: S101 - existing outbox item references its run.
                 allowed = set(map(tuple, stats.get("remaining", remaining)))
                 narrowed = [page for page in remaining if tuple(page) in allowed]
                 conn.execute(

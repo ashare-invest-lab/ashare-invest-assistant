@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 from urllib.parse import quote
 
 from sqlalchemy import Engine, func, insert, select, text, update
@@ -527,12 +528,12 @@ def mairui_get(
     check_gates()
     if preflight:
         preflight()
-    # A fresh lease (including after restart) cannot know the previous send time.
-    # Wait a full interval under exclusion, even after slow calls. Throughput uncalibrated.
+    # Fresh leases lack prior send time. Wait a full exclusive interval. Throughput uncalibrated.
     earliest = time.monotonic() + 2
     while (remaining := earliest - time.monotonic()) > 0:
         time.sleep(remaining)
     check_gates()
+    assert core is not None  # noqa: S101 - check_gates rejects a missing core.
     if preflight:
         preflight()
     now = clock()
@@ -607,7 +608,7 @@ def mairui_get(
                     status_code, body = transport(path, secret)
     except _BeforeRequestError as exc:
         core.scheduler.release(licence_id)
-        raise exc.__cause__ from None
+        raise cast(BaseException, exc.__cause__) from None
     except ng.EgressBlocked:
         _settle_failed_call(core, dispatched, clock, verify=verify)
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
@@ -648,7 +649,7 @@ def mairui_get(
         _write_halt(halt, HALT_HARD)
     if verify and signal != Signal.IP_LIMITED:
         core.scheduler.release(licence_id)
-        transitions = []
+        transitions: list[Transition] = []
     else:
         transitions = core.complete(dispatched, signal, recognized,
                           upstream_code=business_code or str(status_code))

@@ -91,7 +91,7 @@ def test_response_stops_once_and_preserves_evidence(world, status, body, categor
 
 
 @pytest.mark.parametrize(("file_gate", "db_gate", "attempt"), [
-    (True, True, None), (True, False, None), (True, False, NOW), (False, True, NOW)])
+    (True, True, None), (True, False, None), (True, False, NOW), (False, True, NOW), (False, True, None)])
 def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gate, attempt):
     prior = DAY - dt.timedelta(days=1)
     with world.engine.begin() as conn:
@@ -105,12 +105,18 @@ def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gat
         listed(1)
         conn.execute(update(outbox).where(outbox.c.batch_seq == 1).values(attempted_at=attempt))
     halt = world.root / "HALTED"
+    stop = world.root / "STOP"
+    args = dict(transport=world.transport, clock=lambda: NOW, grant_reader=lambda _: GRANT,
+                stop=stop, halt=halt)
+    stop.touch()
+    before = facts(world)
+    assert consumer.tick(world.engine, **args) == 0
+    assert facts(world) == before and not world.calls and not halt.exists()
+    stop.unlink()
     if file_gate:
         halt.touch()
     monkeypatch.setattr(bars, "listed_sh_sz_history_codes", lambda *_: pytest.fail("listed sent"))
     routine_id = queue(world, seq=2)
-    args = dict(transport=world.transport, clock=lambda: NOW, grant_reader=lambda _: GRANT,
-                stop=world.root / "STOP", halt=halt)
     assert consumer.tick(world.engine, **args) == 1 and world.calls == CODES
     assert process(world, routine_id) == "noop"
     assert consumer.tick(world.engine, **args) == 0
@@ -120,8 +126,12 @@ def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gat
     assert process(world, queue(world, seq=3)) == "halted" and world.calls == CODES
 
 
-@pytest.mark.parametrize("with_proof", [False, True])
-def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkeypatch, with_proof):
+@pytest.mark.parametrize(("field", "proof", "with_proof"), [
+    (None, {}, False), ("remaining", {}, False), ("plan", {}, False),
+    ("plan", {"reserved": 0, "settled": 0}, False), ("plan", {"reserved": 3, "settled": 3}, False),
+    ("plan", {"reserved": 1}, False), ("plan", {"reserved": 1, "settled": 0}, False),
+    ("plan", {"reserved": 1, "settled": True}, False), ("plan", {"reserved": 1, "settled": 1}, True)])
+def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkeypatch, field, proof, with_proof):
     day = dt.date(2026, 11, 18)
     created = dt.datetime.combine(day, dt.time(19), BEIJING)
     tomorrow = created + dt.timedelta(days=1)
@@ -130,13 +140,15 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     with world.engine.begin() as conn:
         conn.execute(insert(trading_calendar), [{"date": d, "is_open": True} for d in
                                                 (day, tomorrow.date())])
-        enqueue(conn, user_id=grant.user_id, trade_date=day, batch_kind="backfill", universe="listed_sh_sz",
-                window_trading_days=1, now=created, grant_reader=lambda _: grant)
+        intent = dict(user_id=grant.user_id, trade_date=day, batch_kind="backfill", universe="listed_sh_sz",
+                      window_trading_days=1, now=created, grant_reader=lambda _: grant)
+        enqueue(conn, **intent)
         conn.execute(update(outbox).values(status="halted", attempted_at=created, finished_at=created))
-        if with_proof:
-            plan = [[c, str(day), str(day)] for c in CODES]
-            conn.execute(update(pipeline_runs).values(stats=pipeline_runs.c.stats.concat(
-                {"plan": plan, "reserved": 1})))
+        plan = [[c, str(day), str(day)] for c in CODES]
+        evidence = dict(proof)
+        if field:
+            evidence[field] = plan[:1] if field == "remaining" else plan
+        conn.execute(update(pipeline_runs).values(stats=pipeline_runs.c.stats.concat(evidence)))
     old = facts(world)[0][0]
     monkeypatch.setattr(bars, "listed_sh_sz_history_codes", lambda *_: CODES)
     args = dict(stop=stop, halt=halt, grant_reader=lambda _: grant)
@@ -146,6 +158,8 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     def cli(*argv):
         return clear(list(argv), engine=world.engine, stop=stop, halt=halt)
     ids = ("--approval", "test-card", "--id", str(old.id))
+    before = facts(world)
+    assert cli("--apply", "--id", str(old.id)) == 4 and facts(world) == before
     assert cli() == 4 and cli(*ids) == 0 and facts(world)[0][0] == old
     stop.touch()
     assert cli(*ids, "--apply") == 2
@@ -174,12 +188,19 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
         assert audit == {"approval_id": "test-card", "ids": [str(old.id)], "scope": "listed",
                          "halt_reasons": {str(old.id): old.error_code}}
     assert cli("--approval", "unused-card") == 5
+    if field == "remaining":  # A newer verified plan cannot repair an older ambiguous subset.
+        with world.engine.begin() as conn:
+            enqueue(conn, **intent, batch_seq=1)
+            run_id = conn.scalar(update(outbox).where(outbox.c.batch_seq == 1).returning(outbox.c.pipeline_run_id)
+                                 .values(status="failed", error_code="daily_bars_batch_expired", attempted_at=created))
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
+                stats=pipeline_runs.c.stats.concat({"plan": plan, "reserved": 1, "settled": 1})))
     for h, m in [(17, 15), (18, 59), (22, 45), (0, 0)]:
         assert scan(tomorrow.replace(hour=h, minute=m)) == 0
     with ThreadPoolExecutor(2) as pool:
         assert sum(pool.map(scan, (tomorrow, tomorrow))) == int(with_proof)
     items, runs, _ = facts(world)
-    assert len(items) == 1 + int(with_proof)
+    assert len(items) == 1 + int(field == "remaining") + int(with_proof)
     if with_proof:
         new = next(i for i in items if i.id != old.id)
         assert (new.status, new.batch_seq, new.batch_kind, new.window_trading_days,
@@ -189,10 +210,13 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
         assert stats["universe"] == "listed_sh_sz" and new.created_at == tomorrow
 
 
-@pytest.mark.parametrize("stop_signal", [101, 429, 200, "legacy_stalled", None])
+@pytest.mark.parametrize("stop_signal", [101, 429, 200, "legacy_stalled", None, "frequency", "suspected"])
 def test_next_open_day_concurrent_ticks_skip_sent_and_ready(world, monkeypatch, stop_signal):
     day = DAY
     now = dt.datetime.combine(day, dt.time(22, 44), BEIJING)
+    short = {"frequency": (503, "请求过于频繁"), "suspected": (200, {"msg": "第103条"})}
+    if stop_signal in short:
+        now = now.replace(hour=20)
     next_day = now + dt.timedelta(days=1)
     grant = replace(GRANT, end=next_day + dt.timedelta(days=2))
     stalled = stop_signal in (200, "legacy_stalled")
@@ -209,15 +233,24 @@ def test_next_open_day_concurrent_ticks_skip_sent_and_ready(world, monkeypatch, 
                 universe="listed_sh_sz", window_trading_days=1, now=now, grant_reader=lambda _: grant)
     def first_send(code, *_):
         world.calls.append(code)
-        return 200 if stalled else stop_signal, None
+        return short.get(stop_signal, (200 if stalled else stop_signal, None))
     args = dict(grant_reader=lambda _: grant, stop=world.root / "STOP", halt=world.root / "HALTED")
     def tick(stamp, sender=world.transport):
-        return consumer.tick(world.engine, clock=lambda: stamp, transport=sender, **args)
+        def clock():
+            return recognized if sender is first_send and world.calls else stamp
+        return consumer.tick(world.engine, clock=clock, transport=sender, **args)
+    recognized = now + dt.timedelta(seconds=5) if stop_signal in short else now
     first_tick = now if stop_signal is not None else now + dt.timedelta(minutes=1)
     assert tick(first_tick, first_send) == 1
     assert world.calls == (codes[:1] if stop_signal is not None else [])
     prior = next(i for i in facts(world)[0] if i.batch_kind == "backfill")
     assert prior.attempted_at == (now if stop_signal is not None else None)
+    if stop_signal in short:
+        assert prior.status == "failed"
+        assert tick(recognized + dt.timedelta(seconds=1)) == tick(recognized + dt.timedelta(seconds=59)) == 0
+        assert len(facts(world)[0]) == 2 and world.calls == codes[:1]
+        assert tick(recognized + dt.timedelta(seconds=60)) == 1 and world.calls == codes[:2]
+        return
     if stalled:
         assert prior.status == "done" and "daily_bars_resume_stalled" in facts(world)[1][-1].stats["issues"]
     else:

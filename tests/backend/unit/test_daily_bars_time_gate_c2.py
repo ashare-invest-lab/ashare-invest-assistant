@@ -268,11 +268,12 @@ def test_expired_batch_during_window_is_failed_without_new_delay(gated):
     assert gated.calls == [] and gated.redis.delayed == {}
 
 
-def test_first_batch_stop_in_window_is_persisted_instead_of_delayed(gated):
+def test_first_batch_stop_in_window_leaves_intent_unclaimed(gated):
     queue(gated, window=5)
     (gated.root / "STOP").touch()
-    assert tick(gated) == 1
-    assert facts(gated)[0][0].status == "halted" and gated.calls == []
+    assert tick(gated) == 0
+    item = facts(gated)[0][0]
+    assert item.status == "pending" and item.attempted_at is None and gated.calls == []
     assert gated.redis.delayed == {}
 
 

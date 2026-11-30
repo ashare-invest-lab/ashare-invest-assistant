@@ -248,8 +248,8 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **({"preflight": preflight} if preflight else {}),
-                    **({"before_send": before_send} if before_send else {}),
+                    preflight=preflight,
+                    before_send=before_send or None,
                 )
             finally:
                 secret = ""
@@ -530,12 +530,12 @@ def fetch_mairui_daily_bars(
     plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
-    planned = {}
+    planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
     for code, first_day, last_day in saved:
         planned.setdefault(code, []).append((dt.date.fromisoformat(first_day),
                                              dt.date.fromisoformat(last_day)))
     if not planned:
-        issues = ["daily_bars_unverified_attempt"] if plan else []
+        issues: list[str] = ["daily_bars_unverified_attempt"] if plan else []
         record_run(
             conn,
             trade_date,
@@ -547,7 +547,7 @@ def fetch_mairui_daily_bars(
         return 0
     codes = list(planned)
 
-    issues: list[str] = []
+    issues = []
     bars: list[DailyBar] = []
     last_received: dt.datetime | None = None
     calls = 0
@@ -591,6 +591,9 @@ def fetch_mairui_daily_bars(
                 response_stop = exc
                 batch_halted = exc.hard
                 last_received = _stamp(now)
+                if exc.signal == Signal.IP_LIMITED:
+                    del bars[code_start:]
+                    history_evidence.pop(code, None)
                 if exc.signal == Signal.DATA_MISSING:
                     code_missing += sum(start <= day <= end for day in days)
                 break
@@ -737,6 +740,7 @@ def fetch_mairui_daily_bars(
         issues=issues,
     )
     if response_stop:
+        assert last_received is not None  # noqa: S101 - recorded with response_stop.
         stats["response"] = {**response_stop.evidence, "recognized_at": last_received.isoformat()}
         run_status = "failed"
     if history_evidence and not batch_halted:

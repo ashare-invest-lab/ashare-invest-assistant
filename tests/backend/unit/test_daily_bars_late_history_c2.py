@@ -208,6 +208,8 @@ def test_confirmation_never_replaces_actual_final_owned_tail_rows(late, change):
 
 @pytest.mark.parametrize("signal", ["STOP", "HALTED", 103, 429])
 def test_halted_partial_code_has_no_durable_evidence(late, signal):
+    late.first = late.days[1]  # The first page must actually contain a row to discard.
+    late.confirmation = confirmation(late, first=late.first)
     original = late.transport
 
     def send(*args):
@@ -223,8 +225,7 @@ def test_halted_partial_code_has_no_durable_evidence(late, signal):
     queue(late, window=5)
     assert tick(late) == 1
     items, runs, count = facts(late)
-    if isinstance(signal, str):
-        assert count == 0
+    assert count == 0
     assert items[0].status == ("halted" if isinstance(signal, str) else "failed")
     assert not runs[0].stats.get("history_evidence")
     assert (late.root / "HALTED").exists() == isinstance(signal, str)
