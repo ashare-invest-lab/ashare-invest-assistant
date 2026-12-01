@@ -8,6 +8,7 @@
  *
  * 标记来源：src/mocks/session.ts 中带“（示例）”的示例账号文字（显示名、申请说明、驳回理由等，运行时解析，夹具改了这里自动跟上），
  * 以及示例邀请码、MSW 运行时与 Service Worker 文件名。（T-F05：示例题库随风险测评一起删除，标记来源改为 session.ts）
+ * 另有分钟线 mock 夹具特征串（脚本内字面量，不从业务模块解析）：999993.SH、999994.SH、setMin1Scenario、2041-05-07、虚构股票甲、虚构股票乙、mockMin1Bars、Min1Scenario。
  * 另外检查业务代码块（非 vendor-*）不超过 500 kB。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -25,7 +26,17 @@ if (!existsSync(dir)) {
 
 const session = readFileSync(join(root, 'src/mocks/session.ts'), 'utf8');
 const texts = [...new Set([...session.matchAll(/'([^'\n]{4,}（示例）)'/g)].map((m) => m[1]))];
-const markers = [...new Set([...texts, 'DEMO-INVITE-OK', 'mockServiceWorker', 'virtual:msw', 'setupWorker'])];
+const min1FixtureMarkers = [
+  '999993.SH',
+  '999994.SH',
+  'setMin1Scenario',
+  '2041-05-07',
+  '虚构股票甲',
+  '虚构股票乙',
+  'mockMin1Bars',
+  'Min1Scenario',
+];
+const markers = [...new Set([...texts, 'DEMO-INVITE-OK', 'mockServiceWorker', 'virtual:msw', 'setupWorker', ...min1FixtureMarkers])];
 if (texts.length < 5) {
   console.error('check-dist: 没能从 src/mocks/session.ts 解析出示例账号标记，脚本需要更新');
   process.exit(2);
@@ -65,7 +76,7 @@ if (expectPresent) {
 let failed = false;
 if (hits.size) {
   failed = true;
-  console.error(`check-dist: 生产包中发现示例 / MSW 内容（${hits.size} 项）：`);
+  console.error(`check-dist: 生产包中发现示例 / MSW / 分钟线夹具标记（${hits.size} 项）：`);
   for (const [m, f] of hits) console.error(`  ${m}  ←  ${f}`);
 }
 if (big.length) {
