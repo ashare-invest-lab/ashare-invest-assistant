@@ -909,12 +909,19 @@ def test_fallback_text_redacts_sensitive_aliases(
     world.write.assert_not_called()
 
 
-def test_fallback_text_preserves_nonsensitive_text(world: World, https_reply: Mock) -> None:
-    payload = b"service unavailable, retry later"
-    https_reply.getresponse.return_value.read.return_value = payload
+@pytest.mark.parametrize("payload", [
+    pytest.param("service unavailable, retry later", id="plain-english"),
+    pytest.param("行情同步完成，等待下次更新", id="plain-chinese"),
+    pytest.param(r"C:\data\a=b.txt", id="windows-path"),
+    pytest.param("key=not_a_secret", id="ordinary-assignment"),
+])
+def test_fallback_text_preserves_nonsensitive_text(
+    world: World, https_reply: Mock, payload: str,
+) -> None:
+    https_reply.getresponse.return_value.read.return_value = payload.encode()
 
     assert world.cli("--apply") == 1
-    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == payload.decode()
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == payload
     https_reply.request.assert_called_once()
     world.assert_no_halts()
     world.write.assert_not_called()
