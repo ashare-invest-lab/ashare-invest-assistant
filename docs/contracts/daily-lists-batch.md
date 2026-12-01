@@ -1,7 +1,7 @@
 # 麦蕊每日名单批次契约（§ADMIN-t777③，架构师 2026-12-01）
 
 - 状态：契约定稿，待后端实现（G-DATA-AUTO-GAPFILL 节点 N10）。本文只定规则，不改代码。
-- 依据：总管理员裁定 §ADMIN-t777③（tasks/G-DATA-AUTO-GAPFILL.md，2026-12-01 19:36 北京）。
+- 依据：总管理员裁定 §ADMIN-t777③（tasks/G-DATA-AUTO-GAPFILL.md，2026-12-01 19:36 北京）；实际只允许 1–2 次 HTTP 时不拉任何来源（0 次 HTTP），保留旧版（编排者 2026-12-01 19:44 北京，tasks/G-DATA-AUTO-GAPFILL.md「19:44 编排者裁定」）。
 - 取代：`docs/plan.md` T-A22 裁定与 `docs/contracts/daily-bars-source.md` 里「`daily_delivery.DAILY_HTTP_LIMIT=1`、`live_budget_issue()` 原样保留」的说法，仅限名单这一项（见 §6）。日线链路与本文无关，也不借用本文的额度。
 - 引用写法：一律写「文件:函数」或「测试文件:测试名」，不写行号。参数没有出处的标「未验证」。
 
@@ -22,8 +22,8 @@
 3. **每次都计入共享证书的实际额度。** 三次请求都走共享出口 `app/ingest/egress.py:single_egress` → `app/ingest/egress.py:mairui_get`，从同一张证书的令牌桶扣额（`app/ingest/core.py:IngestCore.next_call`）；不得另设旁路或私有额度。响应分类与处置按 §ADMIN-t692（103/429/频率型 503 共享定时暂停，403 只限该接口，102 停用证书，101 按现有额度规则，普通 5xx/超时走共享熔断，不写例行永久 HALT）；对齐依赖 #590（G-DATA-1201-SE1）。
 4. **实际限制更低时以更低为准。** 开批前先算本批可发次数 `cap = min(3, 证书档位允许, 上游当日允许, 剩余余额)`。任一项未知时按「已有、可证且生效的保守配置」取值，未知权益单列（§ADMIN-t777①）。
    - `cap ≥ 3`：按顺序发，每个来源 1 次。
-   - `cap < 3`：本日拿不到完整批次。默认不发（0 次），批次记 `daily_list_budget_below_complete` 和 cap 值，保留上次的完整版本。「cap 为 1 或 2 时是否仍拉部分来源」**未裁定**；部分来源也不能用来更新名单（规则 5），所以默认不拉，以免白白耗额。
-   - 不再用硬编码 `DAILY_HTTP_LIMIT=1` 永久拦截；它改为上述 cap 计算的一个输入（见 §4 第 1 项）。
+   - `cap < 3`：本日拿不到完整批次。默认不发（0 次），批次记 `daily_list_budget_below_complete` 和 cap 值，保留上次的完整版本。已裁定：实际只允许 1–2 次 HTTP 时不拉任何来源（0 次 HTTP），保留旧版；依据编排者 2026-12-01 19:44 北京裁定（tasks/G-DATA-AUTO-GAPFILL.md「19:44 编排者裁定」）。
+   - `DAILY_HTTP_LIMIT` 及 `live_budget_issue` 的名单链路调整由名单模块实现（N10），不属本文档 PR #603 要改的代码；实现要求见 §4 第 1 项。
 5. **三份没齐就保留上次的完整版本。** 判齐：三份都返回成功且是合法列表（沿用 `app/master/daily_delivery.py:apply_batch` 的 `daily_dataset_incomplete` 判定，以及 `app/master/mairui_snapshot.py:apply_delivery` 的取数时点、三份标识和拒收阈值校验）。不齐时：
    - 不更新 `market.securities` 的 `listing_status` / `risk_flag`，不开新历史区间，**不写 `delisted`，不写 `missing_from_list`，不做任何批量退市**（现状已如此，由 `selfchecks/test_tb85b_mairui_snapshot.py:test_missing_membership_does_not_delist_and_delisted_never_revived` 锁住，保持不变）。
    - 批次与父运行记录写明：本交易日、缺了哪些来源（`missing_sources`，取 `LISTS` 中未成功的项）、所沿用的完整版本的交易日。
@@ -52,7 +52,7 @@
 
 | # | 入口 | 改什么 | 验收用例（新增或修改） |
 | --- | --- | --- | --- |
-| 1 | `app/master/daily_delivery.py:DAILY_HTTP_LIMIT` / `live_budget_issue` | 从「3 > 1 永久拦截」改为按 cap 判断；cap < 3 时返回 `daily_list_budget_below_complete` | 改 `selfchecks/test_tb90_http_budget.py:test_dispatch_one_is_not_http_one`、`selfchecks/test_tb130_http_budget.py:test_daily_http_limit_unchanged`、`tests/backend/unit/test_daily_bars_http_budget_t_t73.py:test_daily_http_limit_unchanged` 中对 `DAILY_HTTP_LIMIT=1` 的断言；新增：cap=3 放行，cap=1、cap=2 → 0 次 HTTP、记原因与 cap |
+| 1 | N10 名单模块实现：`app/master/daily_delivery.py:DAILY_HTTP_LIMIT` / `live_budget_issue`（不属本文档 PR #603 的代码修改） | 从「3 > 1 永久拦截」改为按 cap 判断；cap < 3 时返回 `daily_list_budget_below_complete` | N10 改 `selfchecks/test_tb90_http_budget.py:test_dispatch_one_is_not_http_one`、`selfchecks/test_tb130_http_budget.py:test_daily_http_limit_unchanged`、`tests/backend/unit/test_daily_bars_http_budget_t_t73.py:test_daily_http_limit_unchanged` 中对 `DAILY_HTTP_LIMIT=1` 的断言；新增：cap=3 放行，cap=1、cap=2 → 0 次 HTTP、记原因与 cap |
 | 2 | `app/master/daily_delivery.py:request` | 不变（每日一批、复用 batch_id） | 新增：两个独立进程同时在 18:00 后调用 → 只有一个批次、一个 master_run |
 | 3 | `app/master/daily_delivery.py:publish_pending` | 拦截条件随第 1 项改 | 重投同一批次不产生新 HTTP |
 | 4 | `app/ingest/daily_lists.py:tick` / `process` | 每来源 ≤1 次；发前记 attempted；cap 内顺序发 | 新增：三份都成功 → 恰 3 次；第 2 份返回 103 → 共 2 次、第 3 份不发、批次 failed；重启后已尝试来源不重发（总 HTTP 仍 ≤3）；同日第二次触发 → 0 次。沿用 `selfchecks/test_tb90_daily_pipeline.py:test_failures_keep_old_history_and_never_repeat_uncertain_calls` |
@@ -69,4 +69,4 @@
 ## 6. 对旧文的修订
 
 - `docs/plan.md` T-A22 裁定：加注「每日名单批次与 HTTP 上限见本文」。
-- `docs/contracts/daily-bars-source.md`：其中「`DAILY_HTTP_LIMIT=1` 与 `live_budget_issue()` 原样保留」的说法只对日线各单成立；名单链路改按本文执行。各 `test_daily_http_limit_unchanged` 里对 `DAILY_HTTP_LIMIT` 的期望，在 N10 实现的同一提交里按本文 §4 第 1 项更新，对日线常量的其余断言不动。
+- `docs/contracts/daily-bars-source.md`：其中「`DAILY_HTTP_LIMIT=1` 与 `live_budget_issue()` 原样保留」的说法只对日线各单成立；名单链路改按本文执行。各 `test_daily_http_limit_unchanged` 里对 `DAILY_HTTP_LIMIT` 的期望，在 N10 名单模块实现的同一提交里按本文 §4 第 1 项更新，对日线常量的其余断言不动；此实现不属本文档 PR #603 的代码修改。
