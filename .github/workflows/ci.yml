@@ -703,6 +703,16 @@ jobs:
           load: true
           tags: aia-frontend:ci
           provenance: false
+      # G-OPS-CHECKDIST-CI：取镜像里实际要发布的 dist，用 check-dist.mjs 查示例/MSW/分钟线夹具标记，命中即失败。
+      # 只用 node 内置模块，不重新构建、不装依赖，不新增 job。
+      - name: check:dist（镜像内生产包）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid=$(docker create aia-frontend:ci)
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          docker cp "$cid":/usr/share/nginx/html "$RUNNER_TEMP/frontend-dist"
+          node src/frontend/scripts/check-dist.mjs "$RUNNER_TEMP/frontend-dist"
       - name: SPA / 深链 / 静态资源 / /api 未登录
         shell: bash
         run: AIA_FRONTEND_IMAGE=aia-frontend:ci bash scripts/ci/frontend_gateway_smoke.sh image
