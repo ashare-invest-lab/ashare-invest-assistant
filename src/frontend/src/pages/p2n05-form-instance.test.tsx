@@ -15,6 +15,7 @@ import type { ChartMarker } from '../components/charts/chartBase';
 import type { PlanConditionType } from '../api/enums';
 import type { Paged, SignalEvent } from '../api/types';
 import { apiGet } from '../api/client';
+import { setMin1Scenario } from '../api/min1Bars';
 import { SIGNAL_EVENTS, TERMINAL_ROWS, TRADE_DATE, suggestionOf, uid } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { preloadRoutes } from '../test/preloadRoutes';
@@ -22,7 +23,11 @@ import { preloadRoutes } from '../test/preloadRoutes';
 vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
 vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: ({ markers }: { markers?: ChartMarker[] }) => <div data-testid="event-markers">{markers?.map((m) => m.label).join(' | ')}</div> }));
 beforeAll(() => preloadRoutes(routes), 30_000);
-afterEach(() => vi.restoreAllMocks());
+beforeEach(() => setMin1Scenario('E9'));
+afterEach(() => {
+  setMin1Scenario();
+  vi.restoreAllMocks();
+});
 const now = Date.parse('2026-11-08T16:01:00Z'); // 北京时间次日00:01。
 it.each(['0', '-0.0000', '+0.00'])('pct=%s在前端提示方向不明', (value) => {
   expect(planConditionValueIssue('pct_change', value, now)).toContain('pct = 0 方向不明，不可写入');
