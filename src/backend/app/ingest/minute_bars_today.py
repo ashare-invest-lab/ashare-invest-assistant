@@ -9,6 +9,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
@@ -22,6 +23,7 @@ from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_lists import DailyHaltError
+from app.ingest.minute_bars_audit import MinuteRequest, minute_request
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.master import daily_delivery, vendor
@@ -228,14 +230,24 @@ def backfill_today(
     body: object = None,
     live: TodayEgress | None = None,
     max_calls: int = MINUTE_BARS_TODAY_BATCH_LIMIT,
+    audit: MinuteRequest | None = None,
 ) -> TodayResult:
     if dry_run:
         return parse_today(code, day, [] if body is None else body)
+    with nullcontext(audit) if audit is not None else minute_request(code) as request:
+        return _backfill_live(code, day, live=live, max_calls=max_calls, audit=request)
+
+
+def _backfill_live(
+    code: str, day: dt.date, *, live: TodayEgress | None, max_calls: int, audit: MinuteRequest
+) -> TodayResult:
     if type(max_calls) is not int or max_calls not in LIVE_CALL_BUDGETS:
         raise DailyHaltError("minute-bars today requires an explicit max_calls of 1–5")
     path = today_path(code)
     if live is None or not isinstance(live.licence_id, uuid.UUID):
         raise DailyHaltError("minute-bars today requires controlled egress and a source licence ID")
+    if live.lease.nonce:
+        audit.fields["lease_ref"] = hashlib.sha256(live.lease.nonce.encode()).hexdigest()[:24]
     if live.core is None:
         raise egress.EgressDenied("core_unavailable")
     clock = live.clock
@@ -260,6 +272,7 @@ def backfill_today(
         secret = daily_lists.credential(live.engine, live.licence_id)
     except Exception:  # noqa: BLE001 — never expose vault or DB diagnostics with credential data
         raise DailyHaltError("minute-bars today credential unavailable") from None
+    audit.save("egress_entered", delivery="unconfirmed")
     try:
         # This single-symbol entry has exactly one send site and no retry.
         response = egress.mairui_get(
@@ -277,7 +290,9 @@ def backfill_today(
             decimal=True,
             preflight=check_egress,
             before_send=check_egress,
+            on_raw_response=lambda status, raw: audit.retain(status, raw, secret),
         )
+        audit.received(response)
     finally:
         secret = ""
     if response.signal is not Signal.OK:
@@ -286,8 +301,11 @@ def backfill_today(
         raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
     fetched_at = clock()
     parsed = parse_today(code, day, response.body)
+    audit.fields.update(accepted=len(parsed.bars), rejected=parsed.rejected)
     if not parsed.bars:
+        audit.save("completed")
         return parsed
+    audit.save("database_write_pending", written=None)
     try:
         with live.engine.begin() as conn:
             written = _write_bars(
@@ -299,4 +317,5 @@ def backfill_today(
         raise DailyHaltError(
             f"minute-bars today write failed: received={received} reason={reason}"
         ) from None
+    audit.save("completed", written=written)
     return replace(parsed, written=written)

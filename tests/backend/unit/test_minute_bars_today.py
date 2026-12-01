@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import inspect
+import json
 import os
 import socket
+import stat
 import uuid
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
@@ -22,7 +25,7 @@ from sqlalchemy import Engine
 
 from app.cli import minute_bars_backfill as cli
 from app.cli.__main__ import main as cli_main
-from app.ingest import daily_bars, daily_lists, egress
+from app.ingest import daily_bars, daily_lists, egress, minute_bars_audit
 from app.ingest import minute_bars_today as today
 from app.ingest.scheduler import Dispatch
 from app.ingest.upstream import Signal
@@ -44,6 +47,7 @@ ROW = {
 
 def block_live_io(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     denied = Mock(side_effect=AssertionError("unexpected socket, egress or credential access"))
+    monkeypatch.setenv("AIA_MINUTE_AUDIT_DIR", str(tmp_path / "audit"))
     monkeypatch.setattr(socket, "create_connection", denied)
     monkeypatch.setattr(socket, "getaddrinfo", denied)
     monkeypatch.setattr(socket.socket, "connect", denied)
@@ -97,7 +101,7 @@ def fake_cli_egress(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> FakeEgre
     core.next_call.side_effect = dispatch
     core_factory = Mock(return_value=core)
     monkeypatch.setattr(cli, "IngestCore", core_factory)
-    lease = egress.EgressLease(held=False)
+    lease = egress.EgressLease(held=False, nonce="fictional-audit-lease")
     lease_factory = Mock(return_value=nullcontext(lease))
     monkeypatch.setattr(egress, "single_egress", lease_factory)
     monkeypatch.setattr(egress, "_lease_is_valid", lambda candidate, deadline: candidate is lease)
@@ -108,7 +112,14 @@ def fake_cli_egress(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> FakeEgre
     credential = Mock(return_value="")
     monkeypatch.setattr(daily_lists, "credential", credential)
     transport = Mock(return_value=(200, [ROW]))
-    get = Mock(wraps=partial(_MAIRUI_GET, transport=transport))
+
+    def synthetic_transport(*args, on_raw_response=None, **kwargs):
+        status, body = transport(*args, **kwargs)
+        if on_raw_response is not None:
+            on_raw_response(status, json.dumps(body).encode())
+        return status, body
+
+    get = Mock(wraps=partial(_MAIRUI_GET, transport=synthetic_transport))
     monkeypatch.setattr(egress, "mairui_get", get)
     clock = Mock(return_value=NOW)
     monkeypatch.setattr(cli, "_utc_now", clock)
@@ -285,7 +296,14 @@ def test_listed_daily_bar_halts_allow_minute_egress(
     halted = Mock(side_effect=lambda conn, is_routine: listed_db_halted and not is_routine)
     monkeypatch.setattr(today.daily_bars_consumer, "_halted", halted)
     monkeypatch.setattr(daily_lists, "credential", Mock(return_value=""))
-    get = Mock(return_value=egress.EgressResult(200, [], Signal.OK, []))
+
+    def empty_response(**kwargs):
+        capture = kwargs["on_raw_response"]
+        assert capture is not None
+        capture(200, b"[]")
+        return egress.EgressResult(200, [], Signal.OK, [])
+
+    get = Mock(side_effect=empty_response)
     monkeypatch.setattr(egress, "mairui_get", get)
 
     result = today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
@@ -395,7 +413,7 @@ def test_routine_halt_file_stat_failure_refuses_before_egress(
 
 
 def test_stop_appearing_during_admission_prevents_send(
-    live_cli: FakeEgress, engine: MagicMock, capsys: pytest.CaptureFixture[str],
+    live_cli: FakeEgress, engine: MagicMock, capsys: pytest.CaptureFixture[str], tmp_path: Path,
 ) -> None:
     live_cli.admit.side_effect = lambda **_: daily_lists.STOP.touch()
     _refused(capsys, "halt_present")
@@ -403,6 +421,9 @@ def test_stop_appearing_during_admission_prevents_send(
     live_cli.transport.assert_not_called()
     engine.begin.assert_not_called()
     assert daily_lists.STOP.exists()
+    record, = (tmp_path / "audit").glob("*.json")
+    receipt = json.loads(record.read_bytes())
+    assert receipt["delivery"] == "not_sent" and receipt["refusal"] == "halt_present"
 
 
 @pytest.mark.parametrize("stage", ["admission", "dispatch"])
@@ -529,3 +550,217 @@ def test_licence_selection_refuses(
     live_cli.credential.assert_not_called()
     live_cli.get.assert_not_called()
     engine.begin.assert_not_called()
+
+
+@pytest.fixture
+def peer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, live_cli: FakeEgress, engine: MagicMock,
+) -> SimpleNamespace:
+    root = tmp_path / "audit"
+    secret = uuid.uuid4().hex
+    live_cli.credential.return_value = secret
+    get = Mock(wraps=_MAIRUI_GET)
+    monkeypatch.setattr(egress, "mairui_get", get)
+    local_socket = SimpleNamespace(
+        getaddrinfo=lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 1))],
+        AF_INET=socket.AF_INET, SOCK_STREAM=socket.SOCK_STREAM, socket=Mock(),
+    )
+    monkeypatch.setattr(egress, "socket", local_socket)
+    monkeypatch.setattr(egress.ssl, "create_default_context", Mock())
+    client = Mock()
+    monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=client))
+    reply = client.getresponse.return_value
+    reply.status = 200
+    raw = b" [\n  " + json.dumps(ROW).encode() + b", {}\n]  "
+    reply.read.return_value = raw
+    return SimpleNamespace(root=root, raw=raw, wire=client.request, reply=reply, get=get,
+                           engine=engine, secret=secret, client=client, fake=live_cli)
+
+
+def test_interruption_keeps_original_response(peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(today, "parse_today", Mock(side_effect=SystemExit(91)))
+    with pytest.raises(SystemExit) as interrupted:
+        cli_main([*COMMAND, *APPLY])
+    assert interrupted.value.code == 91
+    assert peer.wire.call_count == peer.get.call_count == 1
+    assert [p.read_bytes() for p in peer.root.glob("*.body")] == [peer.raw]
+    assert audit_record(peer)["outcome"] == "response_retained"
+
+
+def audit_record(peer: SimpleNamespace) -> dict[str, object]:
+    record, = peer.root.glob("*.json")
+    text = record.read_text()
+    assert CODE.split(".")[0] not in text and peer.secret not in text
+    assert stat.S_IMODE(record.stat().st_mode) == 0o600
+    return json.loads(text)
+
+
+def test_audit_committed_counts_and_exact_payload(
+    peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(today, "_write_bars", Mock(return_value=1))
+    assert cli_main([*COMMAND, *APPLY]) == 0
+    assert peer.wire.call_count == peer.get.call_count == 1
+    record = audit_record(peer)
+    body = peer.root / record["body_file"]
+    assert body.read_bytes() == peer.raw
+    assert body.stem == record["request_id"] and CODE.split(".")[0] not in body.name
+    assert record["body_sha256"] == hashlib.sha256(peer.raw).hexdigest()
+    assert stat.S_IMODE(peer.root.stat().st_mode) == 0o700
+    assert stat.S_IMODE(body.stat().st_mode) == 0o600
+    assert record["outcome"] == "completed" and record["exception"] is None
+    assert record["delivery"] == "response_received"
+    assert record["http_status"] == 200 and record["signal"] == Signal.OK.value
+    assert record["business_code"] is None
+    assert [record[k] for k in ("source_rows", "accepted", "rejected", "written")] == [2, 1, 1, 1]
+    assert record["lease_ref"] == hashlib.sha256(b"fictional-audit-lease").hexdigest()[:24]
+    assert len(record["subject_ref"]) == 24
+    assert dt.datetime.fromisoformat(record["started_at"]) <= dt.datetime.fromisoformat(record["updated_at"])
+
+
+@pytest.mark.parametrize(("status", "raw", "signal", "business", "halted"), [
+    (503, b"unrecognized synthetic text", Signal.UNKNOWN_RESPONSE, None, True),
+    (200, b' { "code" : 103 } ', Signal.IP_LIMITED, "103", False),
+    (404, b"", Signal.CLIENT_ERROR, None, False),
+])
+def test_audit_upstream_errors_preserve_raw_and_settlement(
+    peer: SimpleNamespace, status: int, raw: bytes, signal: Signal, business: str | None,
+    halted: bool,
+) -> None:
+    peer.reply.status = status
+    peer.reply.read.return_value = raw
+    with pytest.raises(SystemExit) as error:
+        cli_main([*COMMAND, *APPLY])
+    assert error.value.code == 2 and peer.wire.call_count == peer.get.call_count == 1
+    record = audit_record(peer)
+    assert (peer.root / record["body_file"]).read_bytes() == raw
+    assert (record["http_status"], record["signal"], record["business_code"]) == (status, signal.value, business)
+    assert (record["outcome"], record["written"], record["exception"]) == ("failed", 0, "DailyHaltError")
+    assert daily_lists.HALT.exists() is halted
+    peer.fake.core.return_value.complete.assert_called_once()
+
+
+def test_audit_pre_send_refusal(peer: SimpleNamespace) -> None:
+    daily_lists.STOP.touch()
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == 0
+    record = audit_record(peer)
+    assert record["exception"] == "EgressDenied" and record["refusal"] == "halt_present"
+    assert record["delivery"] == "not_sent"
+    assert record["written"] == 0 and record["http_status"] is None and record["body_file"] is None
+    assert not list(peer.root.glob("*.body"))
+
+
+def test_audit_dry_run_creates_nothing(peer: SimpleNamespace) -> None:
+    assert cli_main(COMMAND) == 0
+    assert peer.wire.call_count == peer.get.call_count == 0
+    assert not peer.root.exists()
+
+
+@pytest.mark.parametrize("escape", [False, True])
+def test_audit_rejects_credential_echo(peer: SimpleNamespace, escape: bool) -> None:
+    echoed = (rf"\u{ord(peer.secret[0]):04x}" + peer.secret[1:]) if escape else peer.secret
+    peer.reply.read.return_value = ('{ "note": "' + echoed + '" }').encode()
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == 1
+    record = audit_record(peer)
+    assert record["outcome"] == "credential_echo_rejected" and record["written"] == 0
+    assert record["http_status"] == 200 and record["body_file"] is None
+    assert not list(peer.root.glob("*.body"))
+    peer.fake.core.return_value.complete.assert_called_once()
+
+
+def test_audit_uncertain_transport(peer: SimpleNamespace) -> None:
+    peer.client.getresponse.side_effect = OSError("fictional connection loss")
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == 1
+    record = audit_record(peer)
+    assert record["exception"] == "WireNetworkError" and record["failed_at_stage"] == "egress_entered"
+    assert record["delivery"] == "unconfirmed"
+    assert record["http_status"] is None and record["body_file"] is None
+
+
+@pytest.mark.parametrize("stage", ["before", "body", "record_after_wire"])
+def test_audit_storage_failure_never_resends(
+    peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    original = minute_bars_audit._persist
+
+    def fail(path, payload, **kwargs):
+        if (stage == "before" or stage == "body" and path.suffix == ".body" or
+                stage == "record_after_wire" and path.suffix == ".json" and peer.wire.called):
+            raise OSError("fictional full disk")
+        original(path, payload, **kwargs)
+
+    monkeypatch.setattr(minute_bars_audit, "_persist", fail)
+    parse = Mock(side_effect=AssertionError("must stop before parsing"))
+    monkeypatch.setattr(today, "parse_today", parse)
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == int(stage != "before")
+    parse.assert_not_called()
+    if stage == "body":
+        record = audit_record(peer)
+        assert record["http_status"] == 200 and record["written"] == 0 and record["body_file"] is None
+    if stage == "record_after_wire":
+        assert audit_record(peer)["outcome"] == "egress_entered"
+        assert [p.read_bytes() for p in peer.root.glob("*.body")] == [peer.raw]
+
+
+def test_audit_entity_survives_interruption_at_transport_decode(
+    peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(egress, "json", SimpleNamespace(loads=Mock(side_effect=SystemExit(93))))
+    with pytest.raises(SystemExit) as interrupted:
+        cli_main([*COMMAND, *APPLY])
+    assert interrupted.value.code == 93
+    assert peer.wire.call_count == peer.get.call_count == 1
+    record = audit_record(peer)
+    assert record["outcome"] == "response_retained" and record["http_status"] == 200
+    assert (peer.root / record["body_file"]).read_bytes() == peer.raw
+
+
+def test_audit_final_record_failure_keeps_write_outcome_uncertain(
+    peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write = Mock(return_value=1)
+    monkeypatch.setattr(today, "_write_bars", write)
+    persist = minute_bars_audit._persist
+
+    def fail_after_write(path, payload, **kwargs):
+        if write.called:
+            raise OSError("fictional record failure")
+        persist(path, payload, **kwargs)
+
+    monkeypatch.setattr(minute_bars_audit, "_persist", fail_after_write)
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == write.call_count == 1
+    record = audit_record(peer)
+    assert record["outcome"] == "database_write_pending" and record["written"] is None
+    assert (peer.root / record["body_file"]).read_bytes() == peer.raw
+
+
+def test_audit_subject_identifier_is_private_and_stable(peer: SimpleNamespace) -> None:
+    daily_lists.STOP.touch()
+    other = f"{int(CODE[:6]) - 1:06}.SH"
+    for code in (CODE, CODE, other):
+        with pytest.raises(SystemExit):
+            cli_main([COMMAND[0], "--code", code, "--date", DAY.isoformat(), *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == 0
+    refs = [json.loads(p.read_bytes())["subject_ref"] for p in peer.root.glob("*.json")]
+    assert len(refs) == 3 and len(set(refs)) == 2
+    key = peer.root / ".subject-key"
+    assert key.stat().st_size == 32 and stat.S_IMODE(key.stat().st_mode) == 0o600
+
+
+def test_audit_refuses_shared_directory_before_send(peer: SimpleNamespace) -> None:
+    peer.root.mkdir()
+    peer.root.chmod(0o755)
+    with pytest.raises(SystemExit):
+        cli_main([*COMMAND, *APPLY])
+    assert peer.wire.call_count == peer.get.call_count == 0
+    assert not list(peer.root.iterdir())
