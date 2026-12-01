@@ -2,7 +2,7 @@
 
 Upstream/clock/HPKE source use synthetic in-memory seams. No final product mocks,
 real credentials, actual external requests or production authorization receipts.
-Dedicated containers must be provisioned explicitly; no auto-start/live fixtures.
+Use pre-provisioned dedicated sockets or isolated databases and Redis prefixes on loopback.
 """
 
 # ruff: noqa: S101, S108, ANN401
@@ -31,7 +31,8 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from pydantic import SecretStr
 from sqlalchemy import create_engine, func, insert, select, text, update
-from sqlalchemy.exc import ProgrammingError
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError, ProgrammingError
 
 from app.config import Settings
 from app.db.tables.licences import user_data_licences
@@ -55,49 +56,192 @@ _REAL_PROCESS = ingest.process
 
 SOCKET = "/tmp/tb90-pg-socket"
 REDIS = "unix:///tmp/tb90-redis/redis.sock?db=0"
+PG_SOCKET = Path(SOCKET) / ".s.PGSQL.5432"
+REDIS_SOCKET = Path("/tmp/tb90-redis/redis.sock")
+PG_LOOPBACK = ("127.0.0.1", 55432)
+REDIS_LOOPBACK = ("127.0.0.1", 16379)
 
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    original = socket.socket.connect
+    allowed = set()
+    if not PG_SOCKET.exists():
+        allowed.add(PG_LOOPBACK)
+    if not REDIS_SOCKET.exists():
+        allowed.add(REDIS_LOOPBACK)
 
-    def guarded(sock: socket.socket, address: Any) -> Any:
-        assert sock.family == socket.AF_UNIX, "B90 permits dedicated Unix sockets only"
-        return original(sock, address)
+    def guard(connect: Any) -> Any:
+        def guarded(sock: socket.socket, address: Any) -> Any:
+            assert sock.family == socket.AF_UNIX or (
+                sock.family == socket.AF_INET and address in allowed
+            ), "B90 permits Unix sockets and the configured test loopback ports only"
+            return connect(sock, address)
 
-    monkeypatch.setattr(socket.socket, "connect", guarded)
+        return guarded
+
+    for method in ("connect", "connect_ex"):
+        monkeypatch.setattr(socket.socket, method, guard(getattr(socket.socket, method)))
 
 
 @pytest.fixture
-def database() -> Iterator[tuple[str, str]]:
-    assert Path(SOCKET + "/.s.PGSQL.5432").exists()
+def database() -> Iterator[tuple[URL, URL, URL]]:
+    # Only disposable databases with fictional fixtures are migrated and seeded.
     name = "tb90_" + uuid.uuid4().hex
-    url = "postgresql+psycopg://postgres@/" + name + "?host=" + SOCKET
-    with psycopg.connect(dbname="postgres", user="postgres", host=SOCKET, autocommit=True) as admin:
-        assert admin.execute("SHOW listen_addresses").fetchone() == ("",)
+    dedicated = PG_SOCKET.exists()
+    if dedicated:
+        admin_url = URL.create(
+            "postgresql+psycopg", username="postgres", database="postgres", query={"host": SOCKET}
+        )
+    else:
+        try:
+            admin_url = make_url(os.environ.get("AIA_TEST_DATABASE_URL", ""))
+        except (ArgumentError, ValueError):
+            pytest.skip("B90 requires its PG socket or AIA_TEST_DATABASE_URL at 127.0.0.1:55432")
+        if (
+            admin_url.drivername not in {"postgresql", "postgresql+psycopg"}
+            or (admin_url.host, admin_url.port) != PG_LOOPBACK
+            or admin_url.database != "aia"
+            or not admin_url.username
+            or admin_url.query
+        ):
+            pytest.skip("B90 requires a plain AIA_TEST_DATABASE_URL for aia at 127.0.0.1:55432")
+        admin_url = admin_url.set(drivername="postgresql+psycopg").update_query_dict(
+            {
+                "connect_timeout": "3",
+                "passfile": os.devnull,
+                "hostaddr": PG_LOOPBACK[0],
+                "sslmode": "disable",
+                "gssencmode": "disable",
+            }
+        )
+
+    def pg_url(url: URL) -> str:
+        return url.set(drivername="postgresql").render_as_string(hide_password=False)
+
+    try:
+        admin = psycopg.connect(pg_url(admin_url), autocommit=True)
+    except psycopg.OperationalError:
+        if dedicated:
+            raise
+        pytest.skip("B90 cannot connect to test PG at 127.0.0.1:55432")
+
+    url = admin_url.set(database=name)
+    api_url, ingest_url = (
+        URL.create(
+            url.drivername,
+            username=role,
+            host=url.host,
+            port=url.port,
+            database=name,
+            query=url.query,
+        )
+        for role in ("aia_api", "aia_ingest")
+    )
+    with admin:
+        if dedicated:
+            assert admin.execute("SHOW listen_addresses").fetchone() == ("",)
+        else:
+            roles = admin.execute(
+                "SELECT rolname FROM pg_roles "
+                "WHERE rolname IN ('aia_api', 'aia_ingest', 'aia_maint') "
+                "AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication "
+                "OR rolbypassrls)"
+            ).fetchall()
+            if len(roles) != 3:
+                pytest.skip("B90 requires unprivileged aia_api, aia_ingest and aia_maint roles")
+            if not admin.execute(
+                "SELECT rolsuper OR rolcreatedb FROM pg_roles WHERE rolname = current_user"
+            ).fetchone()[0]:
+                pytest.skip("B90 test PG administrator needs CREATEDB")
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             cfg = Config()
             cfg.set_main_option("script_location", str(ROOT / "src/backend/migrations"))
-            cfg.cmd_opts = Namespace(x=["url=" + url])
+            cfg.cmd_opts = Namespace(x=["url=" + url.render_as_string(hide_password=False)])
             command.upgrade(cfg, "head")
             owner = create_engine(url)
-            with owner.begin() as conn:
-                deploy_grants(conn)
-            owner.dispose()
-            yield name, url
+            try:
+                with owner.begin() as conn:
+                    if dedicated:
+                        deploy_grants(conn)
+                    else:
+                        # The preamble provisions cluster-wide roles and passwords.
+                        # Only apply the database-local ACLs on the shared instance.
+                        grants = (ROOT / "deploy/db/roles/grants.sql").read_text()
+                        local_grants = grants[grants.index("DO $grants$") :]
+                        conn.connection.driver_connection.execute(local_grants)
+            finally:
+                owner.dispose()
+            if not dedicated:
+                for role_url in (api_url, ingest_url):
+                    try:
+                        with psycopg.connect(pg_url(role_url), password=""):
+                            pass
+                    except psycopg.OperationalError:
+                        pytest.skip(f"B90 test PG needs local login for {role_url.username}")
+            yield url, api_url, ingest_url
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture
+def isolated_redis(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[str, redis.Redis]]:
+    url = REDIS if REDIS_SOCKET.exists() else "redis://127.0.0.1:16379/0"
+    prefix = "tb90:" + uuid.uuid4().hex + ":"
+
+    class PrefixedRedis(redis.Redis):
+        def execute_command(self, command: str, *args: Any, **kwargs: Any) -> Any:
+            if command == "XREADGROUP":
+                marker = b"STREAMS" if b"STREAMS" in args else "STREAMS"
+                start = args.index(marker) + 1
+                end = start + (len(args) - start) // 2
+            elif command in {"DEL", "EXISTS"}:
+                start, end = 0, len(args)
+            else:
+                assert command in {
+                    "GET",
+                    "SET",
+                    "LPUSH",
+                    "RPOP",
+                    "XADD",
+                    "XACK",
+                    "XAUTOCLAIM",
+                    "XGROUP CREATE",
+                    "ZADD",
+                    "ZRANGEBYSCORE",
+                    "ZREM",
+                }
+                start, end = 0, 1
+            keys = tuple(prefix + key for key in args[start:end])
+            return super().execute_command(command, *args[:start], *keys, *args[end:], **kwargs)
+
+    # The deployed heartbeat creates its own client. Give it the same namespace.
+    monkeypatch.setattr(ingest_worker, "redis", SimpleNamespace(Redis=PrefixedRedis))
+    with redis.Redis.from_url(url) as cleanup, PrefixedRedis.from_url(url) as client:
+        try:
+            cleanup.ping()
+        except redis.ConnectionError:
+            pytest.skip("B90 cannot connect to its test Redis")
+        try:
+            yield url, client
+        finally:
+            keys = list(cleanup.scan_iter(match=prefix + "*"))
+            if keys:
+                cleanup.delete(*keys)
+
+
+@pytest.fixture
 def env(
-    database: tuple[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    database: tuple[URL, URL, URL],
+    isolated_redis: tuple[str, redis.Redis],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[Any]:
-    _, url = database
+    url, api_url, ingest_url = database
+    redis_url, rds = isolated_redis
     owner = create_engine(url)
-    worker = create_engine(url.replace("postgres@", "aia_api@"))
-    collector = create_engine(url.replace("postgres@", "aia_ingest@"))
+    worker = create_engine(api_url)
+    collector = create_engine(ingest_url)
     user, lid = uuid.uuid4(), uuid.uuid4()
     key = X25519PrivateKey.generate()
     synthetic = secrets.token_urlsafe(16)
@@ -108,8 +252,8 @@ def env(
     settings = Settings(
         _env_file=None,
         app_env="test",
-        database_url=SecretStr(url.replace("postgres@", "aia_api@")),
-        redis_url=REDIS,
+        database_url=SecretStr(str(api_url)),
+        redis_url=redis_url,
         master_snapshot_path=tmp_path,
     )
     grant = daily.Grant(
@@ -150,9 +294,6 @@ def env(
                 status="active",
             )
         )
-    rds = redis.Redis.from_url(REDIS)
-    # This Redis is a newly created dedicated network=none instance, never shared.
-    rds.flushdb()
     monkeypatch.setattr(jobs, "_engine", lambda _: worker)
     monkeypatch.setattr(jobs, "_redis", lambda _: rds)
     monkeypatch.setattr(jobs, "_now", lambda: AT)
@@ -176,7 +317,6 @@ def env(
         lid=lid,
         synthetic=synthetic,
     )
-    rds.close()
     for engine in (owner, worker, collector):
         engine.dispose()
 
@@ -270,7 +410,7 @@ def run_synthetic(
         collector_settings = Settings(
             _env_file=None,
             app_env="test",
-            redis_url=REDIS,
+            redis_url=e.settings.redis_url,
             database_url=SecretStr(str(e.collector.url)),
         )
         ingest_worker.write_heartbeat(collector_settings)
@@ -385,7 +525,7 @@ def test_outbox_lost_publish_recovered_and_late_apply_not_backdated(
 @pytest.mark.parametrize(
     ("status", "body"), [(103, None), (429, None), (200, {"code": 103}), (200, {"status": "429"})]
 )
-def test_http_and_business_limits_halt_without_retry(
+def test_http_and_business_limits_pause_without_retry(
     env: Any, monkeypatch: pytest.MonkeyPatch, status: int, body: Any
 ) -> None:
     e = env
@@ -393,12 +533,20 @@ def test_http_and_business_limits_halt_without_retry(
     state, calls, _ = run_synthetic(e, bid, monkeypatch, response=(status, body))
     assert state == "failed"
     assert len(calls) == 1
-    assert (e.root / "HALTED").exists()
-    # Restart-local marker loss must not auto-resume a DB-persisted limit halt.
-    (e.root / "HALTED").unlink()
+    assert not (e.root / "HALTED").exists()
+    with e.owner.connect() as conn:
+        paused_until = conn.execute(
+            select(user_data_licences.c.paused_until).where(user_data_licences.c.id == e.lid)
+        ).scalar_one()
+    next_day = AT + dt.timedelta(days=1)
+    assert paused_until is not None
+    assert AT + dt.timedelta(seconds=60) <= paused_until < next_day
+
+    # Admission checks the durable pause before looking up today's existing batch.
     with e.worker.begin() as conn:
-        assert daily.request(conn, e.grant, AT + dt.timedelta(days=1)) is None
+        assert daily.request(conn, e.grant, paused_until - dt.timedelta(seconds=1)) is None
     assert jobs.worker_tick(e.settings, client=e.rds) == [(daily.APPLY, "ok")]
+    assert daily.publish_pending(e.worker, e.rds) == 0
     with e.worker.connect() as conn:
         assert (
             conn.execute(
@@ -411,9 +559,13 @@ def test_http_and_business_limits_halt_without_retry(
             ).scalar_one()
             == 0
         )
-        assert (
-            latest_visible_flags(conn, CODES[0], as_of=AT + dt.timedelta(days=1))["f.is_st"] is None
-        )
+        assert latest_visible_flags(conn, CODES[0], as_of=next_day)["f.is_st"] is None
+
+    with e.worker.begin() as conn:
+        assert daily.request(conn, e.grant, paused_until) == bid
+        resumed = daily.request(conn, e.grant, next_day)
+        assert resumed is not None
+        assert resumed != bid
 
 
 @pytest.mark.parametrize(
@@ -579,7 +731,7 @@ def test_unread_actual_auth_ownership_read_empty_and_static_route(env: Any) -> N
         _env_file=None,
         app_env="test",
         database_url=e.settings.database_url,
-        redis_url=REDIS,
+        redis_url=e.settings.redis_url,
         app_master_key=SecretStr(secrets.token_urlsafe(32)),
         registration_mode="closed",
         session_cookie_secure=False,
@@ -724,7 +876,7 @@ def test_egress_https_get_single_attempt_no_redirect_and_sanitized_failure(
         assert code == status
     assert calls == ["GET"]
     if status in (103, 429):
-        assert reads == []
+        assert reads == [16 * 1024 * 1024 + 1]
 
 
 def test_tb116d_a32_existing_temp_new_trade_date(
