@@ -46,9 +46,10 @@ _attempted = False
 _SENSITIVE_FIELD = re.compile(
     r"authorization|secret|licen[cs]e|(?:api|access)[_-]?key|token", re.IGNORECASE
 )
-_SENSITIVE_TEXT = re.compile(
-    r"\b(?:authorization|secret|licen[cs]e[ _-]?id)\s*[:=]", re.IGNORECASE
+_TEXT_MEMBER = re.compile(
+    r"""(?<![\w-])([\w-]++(?:[ \t]+id\b)?)(?:\\?["'])?\s*[:=]""", re.IGNORECASE
 )
+_QUOTED_TEXT = re.compile(r'("(?:[^"\\]++|\\.)*+")(?:\s*([:=]))?')
 
 
 class Se1RefusedError(Exception):
@@ -101,9 +102,31 @@ def _reserve(ledger: Path, receipt_marker: Path) -> None:
         _attempted = True
 
 
+def _sensitive_text(body: str, redaction: re.Pattern[str]) -> bool:
+    # Undecodable UTF-16/32 payloads contain NULs when received as fallback UTF-8 text.
+    if "\x00" in body or any(_SENSITIVE_FIELD.search(m[1]) for m in _TEXT_MEMBER.finditer(body)):
+        return True
+    for match in _QUOTED_TEXT.finditer(body):
+        token, separator = match.groups()
+        if "\\" in token:
+            try:
+                token = json.loads(token)
+            except ValueError:
+                if separator:
+                    return True
+                continue
+            if redaction.search(token):
+                return True
+        if separator and _SENSITIVE_FIELD.search(token):
+            return True
+    return False
+
+
 def _receipt_scalar(body: object, redaction: re.Pattern[str]) -> str:
     if isinstance(body, str):
-        value = "[REDACTED]" if _SENSITIVE_TEXT.search(body) else redaction.sub("[REDACTED]", body)
+        if _sensitive_text(body, redaction):
+            return '"[REDACTED]"'
+        value = redaction.sub("[REDACTED]", body)
         return json.dumps(value)
     if isinstance(body, Decimal) and body.is_finite():
         return '"[REDACTED]"' if redaction.search(str(body)) else str(body)
