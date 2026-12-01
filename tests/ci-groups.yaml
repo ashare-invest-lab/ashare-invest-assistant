@@ -90,6 +90,7 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_auto_backfill.py", "group": "serial_pg", "keywords": ["world->pg_url", "fake transport and clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_first_batch_cap.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fictional watchlist and counted transport"], "unverified": false}
+  - {"file": "tests/backend/unit/test_index_bars.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "index day-bar PIT", "fictional codes"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_halt_clear_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "halt_clear", "isolated one-shot PG", "禁止容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed.py", "group": "parallel", "keywords": ["argument validation", "Mock Connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed_pg.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake transport", "Redis fake"], "unverified": false}

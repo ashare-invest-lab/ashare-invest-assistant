@@ -34,6 +34,8 @@ from sqlalchemy import Engine, create_engine, event, insert, select, text
 from sqlalchemy.engine import Connection, make_url
 from sqlalchemy.exc import ArgumentError, DBAPIError
 
+from tests.backend.milestone.tt21_head import expected_main_head
+
 ROOT = Path(__file__).resolve().parents[3]
 SIGNATURE = "ops.daily_bars_halt_clear(text,uuid,integer)"
 UNFREEZE_SIGNATURE = "ops.daily_bars_halt_clear_unfreeze(text,uuid)"
@@ -939,7 +941,7 @@ def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
 ) -> None:
     db = roundtrip_db.engine
     with db.begin() as conn:
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0046"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == expected_main_head(ROOT / "src/backend")
         owner = _seed_user(conn)
         target = _seed_intent(conn, owner, 0, status="halted")
         frozen = _seed_intent(conn, owner, 1)
@@ -982,7 +984,7 @@ def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
     roundtrip_db.apply_grants()
     roundtrip_db.migrate("head")
     with db.begin() as conn:
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0046"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == expected_main_head(ROOT / "src/backend")
         assert retained(conn) == before
         for table, rows in zip((AUDIT, FREEZE, RELATCH_AUDIT), before, strict=True):
             _assert_append_only(conn, table, rows[0].id)

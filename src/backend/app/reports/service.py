@@ -20,6 +20,14 @@ from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_r
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
+from app.marketdata.index_bars import (
+    BEIJING,
+    FEATURE,
+    MIN_WARMUP,
+    IndexRegime,
+    final_at,
+    read_regime,
+)
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import DailyReport
 from app.schemas.enums import GapReason
@@ -111,6 +119,56 @@ def _fill_close(
     return [close_at] if bars and close_at <= now else []
 
 
+def _market_index(
+    index: IndexRegime, day: dt.date,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    gaps = [_gap("market.regime", "F25 需 G-02 批准和全市场宽度。")]
+    market: dict[str, Any] = {
+        "regime": None,
+        "regime_position_range": None,
+        "breadth": None,
+        "summary": [],
+        "data_status": "unavailable",
+        "data_as_of": None,
+        "gaps": gaps,
+    }
+    if index.value is None or index.available_at is None:
+        messages = {
+            "index_not_final_at_cutoff": "截至此时指数日线未到盘后可见时点。",
+            "index_licence_unavailable": "缺少可用的本人指数数据许可。",
+            "missing_current_index_bar": "当日缺少截止时点可见的沪深300收盘线。",
+            "index_warmup_insufficient": (
+                f"沪深300预热不足（有效 {index.sessions} 根，最低 {MIN_WARMUP} 根）。"
+            ),
+        }
+        reason = index.reason or "missing_current_index_bar"
+        gaps.append(_gap("market.index_regime", messages[reason]))
+        return market, None
+    at = index.available_at.isoformat()
+    evidence = {
+        "id": "market:index:" + str(index.input_hash),
+        "key": FEATURE,
+        "value": index.value,
+        "unit": "enum",
+        "provider": "system",
+        "endpoint": "/hsindex/history/{code}/d/",
+        "data_as_of": final_at(day).isoformat(),
+        "fetched_at": at,
+        "epistemic_type": "estimate",
+    }
+    label = {"uptrend": "上行", "range": "盘整", "downtrend": "下行"}[index.value]
+    market.update(
+        data_status="partial",
+        data_as_of=at,
+        summary=[{
+            "text": "沪深300指数状态（F50）：" + label,
+            "expr": None,
+            "evidence_ids": [evidence["id"]],
+        }],
+    )
+    return market, evidence
+
+
 def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime) -> uuid.UUID:
     # Same owner lock as candidates/suggestions: no torn report vs concurrent archive.
     conn.execute(
@@ -150,7 +208,14 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         row.code: row
         for row in conn.execute(select(securities).where(securities.c.code.in_(codes)))
     }
-    gaps = [_gap("market", "市场环境、宽度与现金估值基准尚未接线，不作默认推断。")]
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    index = read_regime(
+        conn, active_licence_id(conn, user_id, now), date,
+        min(now, dt.datetime.combine(date, dt.time.max, BEIJING)),
+    )
+    market, index_evidence = _market_index(index, date)
+    gaps = [_gap("market", "市场栏缺口见指数状态和 F25 证据。")]
     # Both shared and per-user runs record their results under stats.users.
     owner_result = pipeline_runs.c.stats["users"][str(user_id)]
     own_analysis = conn.execute(
@@ -174,6 +239,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         )
     report_account = None
     used_times: list[dt.datetime] = []
+    if index_evidence is not None and index.available_at is not None:
+        used_times.append(index.available_at)
     if account and (positions or account.cash is not None):
         # Same daily-close > broker-reference > cost valuation as /portfolio,
         # bounded by the immutable report's actual knowledge time.
@@ -313,6 +380,9 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         for e in (row.evidence or [])
     ]
 
+    if index_evidence is not None:
+        report_evidence.append(index_evidence)
+
     def text_items(row: Any, key: str, limit: int | None = None) -> list[dict[str, Any]]:  # noqa: ANN401
         found: dict[str, dict[str, Any]] = {}
         for strategy in (row.strategies or []) if row else []:
@@ -339,7 +409,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         from app.reports.dimensions import build_with_suspension
 
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
-            conn, user_id, identifier, code, date, now
+            conn, user_id, identifier, code, date, now, index_regime=index
         )
         if suspended:
             gaps.append(
@@ -419,7 +489,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         "date": str(date),
         "generated_at": now.isoformat(),
         "account_id": str(identifier) if identifier else None,
-        "market": {"regime": None, "regime_position_range": None, "breadth": None, "summary": []},
+        "market": market,
         "account": report_account,
         "reconciliation": reconciliation,
         "stocks": stocks,
