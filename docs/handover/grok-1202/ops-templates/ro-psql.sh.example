@@ -1,0 +1,11 @@
+#!/bin/bash
+# 只读 psql 包装（安全模板）。复制为本机私有文件后再用；不要把真实容器名、口令写进仓库。
+# 用法：ro-psql.sh.example -f 01-running-batches.sql
+#       ro-psql.sh.example -v tag=FM1126-B1 -f 02-tag-aggregate.sql
+#       ro-psql.sh.example -v day=2026-11-26 -f 03-coverage-day.sql
+# 只读保证：会话级 default_transaction_read_only=on；SQL 中也只有 select。
+set -euo pipefail
+PG_CONTAINER="${PG_CONTAINER:?请设置本机 postgres 容器名}"
+export TZ=Asia/Shanghai
+docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on' "$PG_CONTAINER" \
+  sh -c 'psql -X -At -v ON_ERROR_STOP=1 -F "|" -U "$POSTGRES_USER" -d "$POSTGRES_DB" "$@"' sh "$@"
