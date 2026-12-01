@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import sleep
 from uuid import UUID
 
 from sqlalchemy import Text, cast, func, insert, select, update
@@ -36,6 +37,9 @@ from app.marketdata.daily_bars import DailyBar, upsert_mairui_hfq_bar
 
 HFQ = "/hsstock/history/{code}/d/b/"
 JNFH = "/hscp/jnfh/{code}/"
+_UNSENT_DEFERRALS = frozenset({
+    "higher_priority_pending", "shared_pause", "shared_rate_limited", "shared_limiter_unavailable",
+})
 
 
 def history_pages(
@@ -101,11 +105,9 @@ class AdjustedHistorySource:
     clock: Callable[[], datetime]
     stop: Path = STOP
     halt: Path = HALT
+    wait: Callable[[float], None] = sleep
 
-    def _fetch(self, endpoint: str, code: str, query: str) -> tuple[object, UUID, datetime]:
-        if not SH_SZ_CODE.fullmatch(code):
-            raise ValueError("expected a qualified SH/SZ code")
-        path = endpoint.format(code=code if endpoint == HFQ else code[:6])
+    def _request(self, path: str, query: str) -> tuple[egress.EgressResult, datetime, str]:
         with egress.single_egress(self.engine) as lease:
             secret = self.credential()
             if not secret:
@@ -134,6 +136,22 @@ class AdjustedHistorySource:
             body = _json(captured[-1] if captured else result.body)
             if _sensitive_echo(body, secret) != body:
                 raise DailyHaltError("credential_echo_rejected")
+        return result, seen, body
+
+    def _fetch(self, endpoint: str, code: str, query: str) -> tuple[object, UUID, datetime]:
+        if not SH_SZ_CODE.fullmatch(code):
+            raise ValueError("expected a qualified SH/SZ code")
+        path = endpoint.format(code=code if endpoint == HFQ else code[:6])
+        while True:
+            try:
+                result, seen, body = self._request(path, query)
+                break
+            except egress.EgressDenied as exc:
+                if exc.code not in _UNSENT_DEFERRALS:
+                    raise
+                # The lease has been released. Some operator/limiter gates provide no deadline.
+                delay = (exc.until - self.clock()).total_seconds() if exc.until else 60.0
+                self.wait(delay if delay > 0 else 1.0)
         with self.engine.begin() as conn:
             receipt = conn.execute(
                 insert(raw_payloads)

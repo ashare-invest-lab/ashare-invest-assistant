@@ -1,16 +1,19 @@
 """Synthetic M2/M7 evidence through the shared egress and an isolated PostgreSQL."""
 
-from datetime import UTC, date, datetime
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
-from sqlalchemy import CheckConstraint, insert, select
+from sqlalchemy import CheckConstraint, func, insert, select
 
-from tests.backend.unit.test_minute_bars_today import block_live_io, fake_cli_egress
+from tests.backend.unit.test_minute_bars_today import LICENCE, USER, block_live_io, fake_cli_egress
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
+from app.db.tables.licences import mairui_egress_limits
 from app.db.tables.market import (
     adj_factor_versions,
     daily_bars,
@@ -18,11 +21,12 @@ from app.db.tables.market import (
     raw_payloads,
     trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
+from app.ingest import egress
 from app.ingest.adjusted_history import AdjustedHistorySource, history_pages
 from app.marketdata.adjusted_history import compare_event, qfq_close
 
 CODE = "999991.SH"
-LICENCE = UUID(int=1)
 D12, D15, D16 = (date(2026, 6, n) for n in (12, 15, 16))
 
 
@@ -32,7 +36,7 @@ def isolated_transport(monkeypatch, tmp_path):
 
 
 def at(day, hour=9):
-    return datetime(2026, 6, day, hour, tzinfo=UTC)
+    return datetime(2026, 6, day, hour, 45, tzinfo=UTC)
 
 
 def bar(day, price):
@@ -55,12 +59,13 @@ def setup_source(engine, monkeypatch, tmp_path):
     source = AdjustedHistorySource(
         engine,
         fake.core.return_value,
-        UUID(int=2),
+        USER,
         LICENCE,
         lambda: "fictional-material",
         clock,
         tmp_path / "STOP",
         tmp_path / "HALT",
+        wait=Mock(side_effect=AssertionError("unexpected deferral")),
     )
     return source, fake.transport, clock
 
@@ -223,6 +228,81 @@ def test_history_page_bounds_and_stop(isolated_pg, monkeypatch, tmp_path):
     wire.assert_not_called()
 
 
+def test_window_defers_unsent_page_until_close_slot_ends(isolated_pg, monkeypatch, tmp_path):
+    # Keep the real PG lease, market window and charged-at-wire counters for this page.
+    real_egress = {k: getattr(egress, k) for k in ("single_egress", "_lease_is_valid", "time")}
+    real_pacing = {k: getattr(egress.pacing, k) for k in ("pause", "reserve", "mark_wire", "settle")}
+    source, wire, clock = setup_source(isolated_pg, monkeypatch, tmp_path)
+    for k, fn in real_egress.items():
+        monkeypatch.setattr(egress, k, fn)
+    for k, fn in real_pacing.items():
+        monkeypatch.setattr(egress.pacing, k, fn)
+    seed(isolated_pg)
+    until = at(12)
+    clock.return_value = until - timedelta(minutes=45)  # Beijing 17:00 on an open day
+    wire.return_value = (200, [bar(D12, 12)])
+
+    def advance(seconds):
+        assert seconds == 45 * 60
+        wire.assert_not_called()
+        source.core.complete.assert_not_called()
+        assert not source.halt.exists()
+        with isolated_pg.begin() as conn:
+            lock = func.pg_try_advisory_xact_lock(func.hashtext("ingest:single-egress"))
+            assert conn.scalar(select(lock))
+            for table in (mairui_egress_limits, ingest_request_log, raw_payloads, adj_factor_versions):
+                assert conn.scalar(select(func.count()).select_from(table)) == 0
+        clock.return_value += timedelta(seconds=seconds)
+
+    wait = Mock(side_effect=advance)
+    assert replace(source, wait=wait).hfq(CODE, (D12,)).covered == 1
+    wait.assert_called_once_with(2700)
+    wire.assert_called_once()
+    assert clock() == until
+    assert wire.call_args.args[2] == "?st=20260612&et=20260612"
+    with isolated_pg.connect() as conn:
+        rows = conn.execute(select(mairui_egress_limits.c.scope, mairui_egress_limits.c.http_attempts))
+        assert {row.scope: row.http_attempts for row in rows} == {
+            "provider": 1, "history": 1, f"licence:{LICENCE}": 1,
+        }
+        assert conn.scalar(select(func.count()).select_from(raw_payloads)) == 1
+    assert not source.halt.exists()
+
+
+@pytest.mark.parametrize(
+    ("reason", "seconds"),
+    [("shared_pause", 17), ("shared_rate_limited", 3), ("shared_limiter_unavailable", None)],
+)
+def test_dividend_page_retries_unsent_shared_denials(
+    isolated_pg, monkeypatch, tmp_path, reason, seconds,
+):
+    source, wire, clock = setup_source(isolated_pg, monkeypatch, tmp_path)
+    wire.return_value = (200, [])
+    now = clock()
+    until = now + timedelta(seconds=seconds) if seconds is not None else None
+    real_get = egress.mairui_get
+    calls = 0
+
+    def get(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise egress.EgressDenied(reason, until=until)
+        return real_get(**kwargs)
+
+    def advance(delay):
+        wire.assert_not_called()
+        assert not source.halt.exists()
+        clock.return_value += timedelta(seconds=delay)
+
+    monkeypatch.setattr(egress, "mairui_get", get)
+    wait = Mock(side_effect=advance)
+    assert replace(source, wait=wait).dividends(CODE).received == 0
+    wait.assert_called_once_with(seconds if seconds is not None else 60)
+    wire.assert_called_once()
+    assert calls == 2
+
+
 def test_full_then_rolling_weekly_receipt(isolated_pg, monkeypatch, tmp_path):
     source, wire, clock = setup_source(isolated_pg, monkeypatch, tmp_path)
     seed(isolated_pg)
@@ -245,15 +325,15 @@ def test_full_then_rolling_weekly_receipt(isolated_pg, monkeypatch, tmp_path):
 
 
 def test_no_cross_licence_or_invalid_body(isolated_pg, monkeypatch, tmp_path):
-    from dataclasses import replace
-
     from app.ingest.daily_lists import DailyHaltError
 
     source, wire, clock = setup_source(isolated_pg, monkeypatch, tmp_path)
     seed(isolated_pg)
     clock.return_value = at(15)
     wire.return_value = (200, [bar(D15, 12)])
-    other = replace(source, licence_id=UUID(int=3))
+    second = UUID(int=3)
+    source.core.licences[second] = SimpleNamespace(bucket=SimpleNamespace(per_minute=60))
+    other = replace(source, licence_id=second)
     assert other.hfq(CODE, (D15,)).missing == (D15,)
     with isolated_pg.connect() as conn:
         assert qfq_close(conn, CODE, LICENCE, D15, D15, at(15)) is None
