@@ -13,7 +13,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine, insert, select, text
+from sqlalchemy import Connection, Engine, create_engine, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
@@ -423,25 +423,63 @@ def test_report_pnl_day_keeps_algorithm_gap_without_previous_close(pnl_world: Co
     ]
 
 
-@pytest.mark.parametrize("fetched_at", [at(17, 10), at(14, 59), None])
+def test_report_valuations_use_previous_final_bar_when_today_is_intraday(
+    pnl_world: Connection,
+) -> None:
+    # Only synthetic bars in the isolated test database.
+    pnl_world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+        .values(fetched_at=at(14, 30))
+    )
+    pnl_world.execute(
+        insert(daily_bars).values(
+            code=CODES[0],
+            trade_date=DAY - dt.timedelta(days=1),
+            close=10,
+            source=None,
+            fetched_at=at(17, 10) - dt.timedelta(days=1),
+        )
+    )
+
+    body = report_body(pnl_world)
+    assert body["account"]["total_assets"] == "2060.00"
+    assert body["account"]["pnl_day"] is None
+
+
+def test_report_valuations_exclude_final_tdx_bar(pnl_world: Connection) -> None:
+    # Only synthetic bars and broker positions in the isolated test database.
+    pnl_world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+        .values(source="tdx_local", source_licence_id=None)
+    )
+    pnl_world.execute(
+        update(broker_position_snapshot_items)
+        .where(broker_position_snapshot_items.c.security_code == CODES[0])
+        .values(broker_cost_price=None)
+    )
+
+    body = report_body(pnl_world)
+    assert body["account"] is None
+    assert [gap["key"] for gap in body["gaps"] if gap["key"].startswith("account")] == ["account"]
+
+
+@pytest.mark.parametrize("bar_state", ["final", "suspended", "missing"])
 def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
-    monkeypatch: pytest.MonkeyPatch, fetched_at: dt.datetime | None
+    monkeypatch: pytest.MonkeyPatch, bar_state: str
 ) -> None:
     conn = MagicMock()
     code = CODES[0]
     bar = (
         SimpleNamespace(
             trade_date=DAY,
-            open=10,
-            high=11,
-            low=10,
             close=11,
             source="mairui",
             source_licence_id=LICENCE,
-            is_suspended=False,
-            fetched_at=fetched_at,
+            is_suspended=bar_state == "suspended",
         )
-        if fetched_at is not None
+        if bar_state != "missing"
         else None
     )
     conn.execute.return_value.__iter__.return_value = [SimpleNamespace(code=code, name="虚构证券")]
@@ -486,7 +524,7 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
         if (statement := call.args[0]).is_insert and statement.table is daily_reports
     )
     day_gaps = [gap["message"] for gap in body["gaps"] if gap["key"] == "account.pnl_day"]
-    if fetched_at == at(17, 10):
+    if bar_state == "final":
         assert body["account"]["pnl_day"] == "0.00"
         assert day_gaps == []
         calculate.assert_called_once_with(

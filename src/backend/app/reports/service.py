@@ -20,7 +20,7 @@ from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_r
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
-from app.marketdata.daily_finality import final_daily_bar_clause, is_final_daily_bar
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import DailyReport
 from app.schemas.enums import GapReason
@@ -247,6 +247,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                         daily_bars.c.adj_type == "none",
                         daily_bars.c.trade_date <= date,
                         daily_bars.c.fetched_at <= now,
+                        final_daily_bar_clause(daily_bars.c.trade_date, daily_bars.c.fetched_at),
+                        daily_bars.c.source.is_distinct_from(TDX_LOCAL_SOURCE),
                         daily_bars.c.close > 0,
                     )
                     .order_by(daily_bars.c.trade_date.desc())
@@ -266,15 +268,9 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 is_final_close = (
                     bar.trade_date == date
                     and bar.is_suspended is False
-                    and is_final_daily_bar(date, bar.fetched_at)
-                    and (
-                        bar.source == TDX_LOCAL_SOURCE
-                        or (
-                            bar.source == "mairui"
-                            and licence_id is not None
-                            and bar.source_licence_id == licence_id
-                        )
-                    )
+                    and bar.source == "mairui"
+                    and licence_id is not None
+                    and bar.source_licence_id == licence_id
                 )
             else:
                 price, price_at = position.price, position.price_at
@@ -331,19 +327,32 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 account_times.append(ledger_at)
             report_account["data_as_of"] = min(account_times).isoformat() if account_times else None
             used_times.extend(account_times)
-        if len(pnl_positions) != len(positions):
-            gaps.append(_gap("account.pnl_day", "部分持仓缺少当日收盘价，日盈亏不计算。"))
-        elif report_account is not None:
-            day_pnl, day_gap = pnl_day.account_pnl_day(
-                conn, user_id, identifier, date, now, account.cash, pnl_positions, previous_open_day
-            )
-            if day_pnl is not None:
-                rounded = day_pnl.quantize(Decimal("0.01"))
-                report_account["pnl_day"] = format(abs(rounded) if rounded == 0 else rounded, "f")
-            if day_gap is not None:
-                gaps.append(
-                    {"key": day_gap.key, "reason": day_gap.reason.value, "message": day_gap.message}
+            if len(pnl_positions) != len(positions):
+                gaps.append(_gap("account.pnl_day", "部分持仓缺少当日收盘价，日盈亏不计算。"))
+            else:
+                day_pnl, day_gap = pnl_day.account_pnl_day(
+                    conn,
+                    user_id,
+                    identifier,
+                    date,
+                    now,
+                    account.cash,
+                    pnl_positions,
+                    previous_open_day,
                 )
+                if day_pnl is not None:
+                    rounded = day_pnl.quantize(Decimal("0.01"))
+                    report_account["pnl_day"] = format(
+                        abs(rounded) if rounded == 0 else rounded, "f"
+                    )
+                if day_gap is not None:
+                    gaps.append(
+                        {
+                            "key": day_gap.key,
+                            "reason": day_gap.reason.value,
+                            "message": day_gap.message,
+                        }
+                    )
     if report_account is None:
         gaps.append(_gap("account", "无账户/持仓现金数据，或估值整体不可计算。"))
     from app.aggregates.reconciliation import read as read_reconciliation
