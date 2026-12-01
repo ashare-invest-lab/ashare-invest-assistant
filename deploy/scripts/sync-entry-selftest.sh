@@ -103,8 +103,8 @@ rc=$(seq_s2 s2-reject SYNC_APPROVED="api ingest" SYNC_PLAN="api worker beat inge
 check "序列·拒绝 rc" 9 "$rc"; check "序列·拒绝 docker 调用总数（零启动零重启）" 0 "$(grep -c . "$SEQ/s2-reject.txt")"
 rc=$(seq_s2 s2-ok SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")
 check "序列·合规 rc" 0 "$rc"
-check "序列·合规 动作序列" "tag restart:api inspect:api exec:psql restart:ingest inspect:ingest" \
-  "$(awk '{a=$2} a=="restart"{a=a":"$5} a=="inspect"{a=a":"$NF} a=="exec"{a="exec:psql"} {print a}' "$SEQ/s2-ok.txt" | sed 's/aia-local-//;s/-1$//' | tr '\n' ' ' | sed 's/ $//')"
+check "序列·合规 动作序列（含目标容器）" "tag restart:api inspect:api exec:postgres:psql restart:ingest inspect:ingest" \
+  "$(awk '{a=$2} a=="restart"{a=a":"$5} a=="inspect"{a=a":"$NF} a=="exec"{c=""; for(i=3;i<=NF;i++) if($i ~ /^aia-local-.*-1$/){c=$i; break}; a="exec:"c; if($0 ~ /psql/) a=a":psql"} {print a}' "$SEQ/s2-ok.txt" | sed 's/aia-local-//g;s/-1:/:/;s/-1$//' | tr '\n' ' ' | sed 's/ $//')"
 rc=$(seq_s2 s2-q7b1 FAKE_Q7="0|1" SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")
 check "序列·Q7 B≥1 rc" 7 "$rc"; check "序列·Q7 B≥1 时 restart ingest 次数" 0 "$(grep -c 'restart .*ingest' "$SEQ/s2-q7b1.txt")"
 rc=$(seq_s2 s2-q7rd FAKE_Q7_RC=1 SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")

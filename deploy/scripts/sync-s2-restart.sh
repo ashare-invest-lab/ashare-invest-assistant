@@ -54,8 +54,7 @@ step() {  # sg_restart_plan 的执行器：ingest 紧前 Q7 复查；B≥1 或�
   if [ "$s" = ingest ]; then
     qf=$(mktemp) || { q7_block=1; return 1; }
     ${S2_Q7:-q7_psql} > "$qf"; rc=$?
-    q=
-    if [ "$(wc -c < "$qf")" -le 64 ] 2>/dev/null; then IFS= read -r q < "$qf" || [ -n "$q" ] || q=; fi
+    q=; IFS= read -r q < "$qf" || [ -n "$q" ] || q=   # 只读首行；整份字节再由下面 cmp 逐字比对（不经管道/外部计数）
     # 原始字节必须恰为「A|0」或「A|0\n」：NUL、多行、尾部空行、其它字符都不放行
     if [ $rc = 0 ] && [[ $q =~ ^[0-9]+\|0$ ]] && { cmp -s "$qf" <(printf '%s\n' "$q") || cmp -s "$qf" <(printf '%s' "$q"); }; then ok7=1; else ok7=0; fi
     rm -f "$qf"
