@@ -166,6 +166,20 @@ def facts(world):
         )
 
 
+@pytest.fixture
+def close_sse_client():
+    claimed = set()
+
+    def set_if_absent(key, _value, *, nx, ex):
+        assert nx and ex > 0
+        if key in claimed:
+            return None
+        claimed.add(key)
+        return True
+
+    return SimpleNamespace(set=set_if_absent)
+
+
 def test_consumer_finishes_original_run_and_redelivery_never_sends(world):
     bid = queue(world)
     assert process(world, bid) == "done"
@@ -392,9 +406,11 @@ def test_tick_consumes_durable_pending_without_a_redis_delivery(world):
 
 
 @pytest.mark.parametrize("case", ["new", "unchanged", "backfill", "upstream_failure", "redis_failure"])
-def test_tick_notifies_owner_only_after_a_routine_close_is_committed(world, monkeypatch, caplog, case):
+def test_tick_notifies_owner_only_after_a_routine_close_is_committed(
+    world, monkeypatch, caplog, case, close_sse_client,
+):
     module = implementation()
-    client = object()
+    client = close_sse_client
     published = []
     if case == "unchanged":
         assert process(world, queue(world)) == "done"
@@ -443,7 +459,9 @@ def test_tick_notifies_owner_only_after_a_routine_close_is_committed(world, monk
     ("utc_hour", "eligible"), [(6, False), (7, False), (9, True)],
     ids=["fetched_14_beijing", "fetched_15_boundary", "fetched_after_close"],
 )
-def test_routine_sse_uses_same_batch_fetched_at(world, monkeypatch, utc_hour, eligible):
+def test_routine_sse_uses_same_batch_fetched_at(
+    world, monkeypatch, utc_hour, eligible, close_sse_client,
+):
     module = implementation()
     received = NOW.replace(hour=utc_hour)
     if eligible:
@@ -465,7 +483,7 @@ def test_routine_sse_uses_same_batch_fetched_at(world, monkeypatch, utc_hour, el
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
     assert module.tick(
         world.engine,
-        sse_client=object(),
+        sse_client=close_sse_client,
         transport=world.transport,
         grant_reader=lambda _: grant,
         clock=lambda: clock,
@@ -522,7 +540,7 @@ def test_routine_sse_read_failure_does_not_fail_tick_or_change_commit(world, mon
 @pytest.mark.parametrize("approval", [None, {}, {"approved_scope": "synthetic"}])
 @pytest.mark.parametrize("field", ["recovery", "approval"])
 def test_routine_sse_checks_committed_approval_even_if_classified_as_routine(
-    world, monkeypatch, approval, field,
+    world, monkeypatch, approval, field, close_sse_client,
 ):
     module = implementation()
     bid = queue(world)
@@ -542,12 +560,12 @@ def test_routine_sse_checks_committed_approval_even_if_classified_as_routine(
         assert module.routine(conn, committed)
     published = []
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
-    module._publish_routine_close(world.engine, object(), committed, NOW)
+    module._publish_routine_close(world.engine, close_sse_client, committed, NOW)
     assert len(published) == int(approval is None)
 
 
 @pytest.mark.parametrize("approval_only", [True, False], ids=["approval-only", "routine"])
-def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only):
+def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only, close_sse_client):
     module = implementation()
     options = {
         "trade_date": DAY, "user_id": OWNER, "grant_reader": lambda _: GRANT, "now": NOW,
@@ -564,7 +582,7 @@ def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only)
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
     assert module.tick(
         world.engine,
-        sse_client=object(),
+        sse_client=close_sse_client,
         transport=world.transport,
         grant_reader=lambda _: GRANT,
         clock=lambda: NOW,
@@ -581,3 +599,58 @@ def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only)
     assert items[0].status == "done" and count == len(CODES)
     assert [event["data_status"] for event in published] == ["fresh"]
     assert "approval" not in runs[0].stats
+
+
+@pytest.mark.parametrize(
+    ("next_kind", "next_window", "expected"),
+    [("daily", None, "partial"), ("daily", 1, "fresh"), ("backfill", 1, "fresh")],
+    ids=["routine-pending", "explicit-window", "backfill"],
+)
+def test_routine_close_considers_only_pending_routine_batches(
+    world, monkeypatch, close_sse_client, next_kind, next_window, expected,
+):
+    module = implementation()
+    first = queue(world)
+    queue(world, seq=1, kind=next_kind, window=next_window)
+    published = []
+    monkeypatch.setattr(
+        module, "publish", lambda *args: published.append((args[3]["data_status"], args[5])),
+    )
+
+    assert module.tick(
+        world.engine, sse_client=close_sse_client, transport=world.transport,
+        grant_reader=lambda _: GRANT, clock=lambda: NOW,
+        stop=world.root / "STOP", halt=world.root / "HALTED",
+    ) == 1
+
+    items, runs, count = facts(world)
+    assert [item.status for item in items] == ["done", "pending"]
+    assert next(run.status for run in runs if run.id == items[0].pipeline_run_id) == "ok"
+    assert count == len(CODES)
+    assert published == [(expected, f"daily-close:{first}")]
+
+
+def test_another_successful_batch_does_not_publish_a_second_daily_fresh(
+    world, monkeypatch, close_sse_client,
+):
+    module = implementation()
+    published = []
+    monkeypatch.setattr(
+        module, "publish", lambda *args: published.append((args[3]["data_status"], args[5])),
+    )
+    options = {
+        "sse_client": close_sse_client, "transport": world.transport, "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW, "stop": world.root / "STOP", "halt": world.root / "HALTED",
+    }
+    first = queue(world)
+    assert module.tick(world.engine, **options) == 1
+    extended = [*CODES, "999993.SH"]
+    monkeypatch.setattr(fetcher, "daily_universe", lambda *_: extended)
+    queue(world, seq=1)
+    assert module.tick(world.engine, **options) == 1
+
+    items, runs, count = facts(world)
+    assert [item.status for item in items] == ["done", "done"]
+    assert all(run.status == "ok" and run.stats["inserted"] > 0 for run in runs)
+    assert world.calls == extended and count == len(extended)
+    assert published == [("fresh", f"daily-close:{first}")]

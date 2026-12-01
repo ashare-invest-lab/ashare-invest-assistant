@@ -11,6 +11,7 @@ from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import select
 from tests.backend.unit import test_daily_bars_recover_552 as recovery_cases
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, NOW, facts, implementation, process, queue, world  # noqa: F401
+from tests.backend.unit.test_daily_bars_consumer_c2 import close_sse_client  # noqa: F401
 from tests.backend.unit.test_daily_bars_recover_552 import c2_world, plan, recovery  # noqa: F401
 from tests.backend.unit.test_daily_bars_window_consumer_c2 import history  # noqa: F401
 
@@ -59,7 +60,9 @@ def test_batch_cap_defers_rest_and_continues(batch, kind):
 
 
 @pytest.mark.parametrize("approval_only", [True, False], ids=["approval-only", "routine"])
-def test_routine_close_uses_only_enqueued_continuations(batch, monkeypatch, approval_only):
+def test_routine_close_uses_only_enqueued_continuations(
+    batch, monkeypatch, approval_only, close_sse_client,
+):
     module = implementation()
     if approval_only:
         with batch.engine.begin() as conn:
@@ -83,7 +86,7 @@ def test_routine_close_uses_only_enqueued_continuations(batch, monkeypatch, appr
     for seconds in ((0,) if approval_only else (0, 60, 120)):
         now = NOW + dt.timedelta(seconds=seconds)
         assert module.tick(
-            batch.engine, sse_client=object(), transport=send,
+            batch.engine, sse_client=close_sse_client, transport=send,
             grant_reader=lambda _: batch.grant, clock=lambda now=now: now,
             stop=batch.root / "STOP", halt=batch.root / "HALTED",
         ) == int(not approval_only)
@@ -97,8 +100,43 @@ def test_routine_close_uses_only_enqueued_continuations(batch, monkeypatch, appr
     assert batch.calls == CODES and count == 3
     assert [item.batch_seq for item in items] == [0, 1, 2]
     assert [item.status for item in items] == ["failed", "failed", "done"]
-    assert [event[3]["data_status"] for event in published] == ["fresh"]
+    assert [runs[item.pipeline_run_id].status for item in items] == ["failed", "failed", "ok"]
+    assert [event[3]["data_status"] for event in published] == ["partial"]
     assert all("approval" not in runs[item.pipeline_run_id].stats for item in items)
+
+
+@pytest.mark.parametrize("trim_tail", [False, True], ids=["complete", "unread-tail"])
+def test_routine_quota_continuations_require_the_entire_tail(
+    batch, monkeypatch, close_sse_client, trim_tail,
+):
+    module = implementation()
+    codes = [*CODES, "999995.SH"] if trim_tail else CODES
+    monkeypatch.setattr(fetcher, "daily_universe", lambda *_: codes)
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BATCH_LIMIT", 2)
+    published = []
+    monkeypatch.setattr(
+        module, "publish", lambda *args: published.append((args[3]["data_status"], args[5])),
+    )
+    queue(batch)
+    for step in range(3):
+        if trim_tail and step == 2:
+            monkeypatch.setattr(fetcher, "daily_universe", lambda *_: codes[:-1])
+        assert module.tick(
+            batch.engine, sse_client=close_sse_client, transport=batch.transport,
+            grant_reader=lambda _: batch.grant, clock=lambda: NOW,
+            stop=batch.root / "STOP", halt=batch.root / "HALTED",
+        ) == 1
+
+    items, runs, count = runs_by_id(batch)
+    assert batch.calls == CODES and count == len(CODES)
+    assert [item.batch_seq for item in items] == [0, 1, 2]
+    assert [item.status for item in items] == ["done", "done", "done"]
+    assert [runs[item.pipeline_run_id].status for item in items] == ["partial", "partial", "ok"]
+    final_status = "partial" if trim_tail else "fresh"
+    assert published == [
+        (status, f"daily-close:{item.id}")
+        for status, item in zip(("partial", "partial", final_status), items, strict=True)
+    ]
 
 
 def test_approved_recovery_writes_without_routine_event(recovery, capsys, monkeypatch):
