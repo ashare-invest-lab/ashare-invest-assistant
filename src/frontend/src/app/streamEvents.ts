@@ -11,7 +11,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
 
@@ -109,13 +109,21 @@ function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayRespo
   return latest;
 }
 
+function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | undefined {
+  // G-REVIEW-573 裁定 1：无有效聚合阈值时以 /quotes 服务端 data_status 为准。
+  const snapshot = latestAggregateSnapshot(qc);
+  if (!snapshot || !isValidStaleThreshold(snapshot.stale_threshold_s)) return undefined;
+  return quoteFreshnessAt(qc, snapshot);
+}
+
 export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
       if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
-      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
+      const freshness = individualQuoteFreshness(qc);
+      if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
         if (!old) return undefined;
         const next = withQuoteFreshness(old, old.t, freshness);
@@ -133,13 +141,14 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
       updateAggregateQuotes(qc, byCode);
-      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
+      const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          return withQuoteFreshness({ ...old, ...patch, data_as_of: d.data_as_of as string }, patch.t, freshness);
+          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
       return;

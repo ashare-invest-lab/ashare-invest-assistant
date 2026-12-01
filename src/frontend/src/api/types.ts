@@ -497,6 +497,8 @@ export interface TerminalResponse {
   /** v0.2.3：行情所属交易日（非交易日为最近一个交易日） */
   trade_date: DateStr;
   session: MarketSession;
+  /** 契约必填 int（≥1）。可选或 null 仅兼容旧后端，缺失或 null 按 stale。 */
+  stale_threshold_s?: number | null;
   account: TerminalAccount | null;
   rows: TerminalRow[];
   truncated: boolean;
@@ -609,6 +611,8 @@ export interface TodayResponse {
   server_time: DateTime;
   trade_date: DateStr;
   session: MarketSession;
+  /** 契约必填 int（≥1）。可选或 null 仅兼容旧后端，缺失或 null 按 stale。 */
+  stale_threshold_s?: number | null;
   market: { regime: MarketRegime | null; regime_position_range: RegimePositionRange | null; data_status: DataStatus };
   focus: MoreList<TodayFocusRow>;
   pending_plan_drafts: MoreList<{ id: Uuid; security_code: string; name: string; action: Action; valid_until: DateTime | null; status: PlanDraftStatus }>;

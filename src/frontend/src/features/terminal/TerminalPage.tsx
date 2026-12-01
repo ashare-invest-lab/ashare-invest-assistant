@@ -113,13 +113,21 @@ export function TerminalPage() {
                     serverTime={terminal.data?.server_time}
                     session={terminal.data?.session}
                     tradeDate={terminal.data?.trade_date}
+                    staleThresholdS={terminal.data?.stale_threshold_s}
                   />
                 </section>
               </Panel>
               <Separator className="rz-sep h" data-testid="sep-left" />
               <Panel id="center" minSize="26">
                 <section className="panel center center-body">
-                  <ChartPanel row={current} suggestion={sug.data} tradeDate={terminal.data?.trade_date ?? null} serverTime={terminal.data?.server_time} session={terminal.data?.session} />
+                  <ChartPanel
+                    row={current}
+                    suggestion={sug.data}
+                    tradeDate={terminal.data?.trade_date ?? null}
+                    serverTime={terminal.data?.server_time}
+                    session={terminal.data?.session}
+                    staleThresholdS={terminal.data?.stale_threshold_s}
+                  />
                 </section>
               </Panel>
               <Separator className="rz-sep h" data-testid="sep-right" />

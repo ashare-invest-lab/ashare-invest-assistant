@@ -17,7 +17,14 @@ import { bjToChartTime, fmtAmount, fmtPrice, fmtTime, pctClass, signed } from '.
 import { dayMinutes } from '../../lib/market';
 import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
-export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session }: { row: TerminalRow | undefined; suggestion: Suggestion | undefined; tradeDate?: string | null; serverTime?: string; session?: string }) {
+export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session, staleThresholdS }: {
+  row: TerminalRow | undefined;
+  suggestion: Suggestion | undefined;
+  tradeDate?: string | null;
+  serverTime?: string;
+  session?: string;
+  staleThresholdS?: number | null;
+}) {
   const code = row?.security_code;
   // T-F21：日 K 按窗口加载（先 120 根，向左拖到边缘再按 before 取更早一页）
   const daily = useBarsWindow(code, 'd', 120);
@@ -44,7 +51,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   if (!row) return <div className="loading-box">请选择左侧的一只证券</div>;
   const q = row.quote;
   const pre = minute.data?.pre_close ?? null;
-  const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined };
+  const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined, staleThresholdS };
   const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
   const closeTag = q ? quoteCloseTag(row.data_status, q.t, row.data_as_of, freshness) : null;
   const quoteTime = !closeTag && q?.t ? fmtTime(q.t) : null;
