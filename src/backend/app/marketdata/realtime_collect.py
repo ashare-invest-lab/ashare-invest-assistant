@@ -125,38 +125,87 @@ def _quote_timestamp(value: object) -> dt.datetime:
     return stamp.astimezone(dt.UTC)
 
 
+def _parse_response_code(value: object) -> tuple[str, str | None] | None:
+    if not isinstance(value, str):
+        return None
+    code = value.strip()
+    if re.fullmatch(r"\d{6}", code):
+        return code, None
+    if suffix := re.fullmatch(r"(\d{6})\.(?ai:(SH|SZ|BJ))", code):
+        return suffix[1], suffix[2].upper()
+    if prefix := re.fullmatch(r"(?ai:(SH|SZ|BJ))(\d{6})", code):
+        return prefix[2], prefix[1].upper()
+    return None
+
+
+def _match_response_code(
+    parsed: tuple[str, str | None] | None, requested_by_digits: Mapping[str, list[str]]
+) -> str | None:
+    if parsed is None:
+        return None
+    digits, exchange = parsed
+    candidates = requested_by_digits.get(digits, [])
+    if exchange is not None:
+        candidates = [code for code in candidates if code.partition(".")[2] == exchange]
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _normalise_rows(
     requested: Sequence[str], rows: Iterable[Mapping[str, object]], fetched_at: dt.datetime
 ) -> list[dict[str, object]]:
-    expected = set(requested)
-    raw_codes: dict[str, list[str]] = {}
+    requested_by_digits: dict[str, list[str]] = {}
     for code in requested:
-        raw_codes.setdefault(code.split(".", 1)[0], []).append(code)
-    found: set[str] = set()
-    output: list[dict[str, object]] = []
+        requested_by_digits.setdefault(code.split(".", 1)[0], []).append(code)
+    reasons = {"dm_missing": 0, "dm_format": 0, "unmatched": 0, "duplicate": 0, "coverage": 0}
+    forms = {"form_digits": 0, "form_suffix": 0, "form_prefix": 0, "form_other": 0}
+    matched: dict[str, Mapping[str, object]] = {}
     for row in rows:
-        # 既有测试入口使用规范 code，ssjy_more 的响应使用六位无后缀 dm。
-        code_value = _mapped_value(row, "code")
         dm_value = row.get("dm")
-        if dm_value is None:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        if not isinstance(dm_value, str) or not re.fullmatch(r"\d{6}", dm_value):
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        dm_candidates = raw_codes.get(dm_value, [])
-        if len(dm_candidates) != 1:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        dm_code = dm_candidates[0]
-        if code_value is not None and code_value != dm_code:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        code_value = dm_code
-        if not isinstance(code_value, str) or code_value not in expected or code_value in found:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        found.add(code_value)
+        parsed_dm = _parse_response_code(dm_value)
+        if parsed_dm is None:
+            reasons["dm_missing" if dm_value is None else "dm_format"] += 1
+            forms["form_other"] += 1
+            continue
+        if parsed_dm[1] is None:
+            forms["form_digits"] += 1
+        elif "." in str(dm_value):
+            forms["form_suffix"] += 1
+        else:
+            forms["form_prefix"] += 1
+
+        dm_code = _match_response_code(parsed_dm, requested_by_digits)
+        code_value = _mapped_value(row, "code")
+        if dm_code is None or (
+            code_value is not None
+            and _match_response_code(_parse_response_code(code_value), requested_by_digits)
+            != dm_code
+        ):
+            reasons["unmatched"] += 1
+            continue
+        if dm_code in matched:
+            reasons["duplicate"] += 1
+            continue
+        matched[dm_code] = row
+
+    reasons["coverage"] = len(set(requested) - matched.keys())
+    if any(reasons.values()):
+        log.warning(
+            "实时行情代码校验失败 requested=%d rows=%d matched=%d %s",
+            len(requested),
+            sum(forms.values()),
+            len(matched),
+            " ".join(f"{key}={count}" for key, count in {**reasons, **forms}.items()),
+        )
+        raise RealtimeCollectionStoppedError("realtime_code_invalid")
+
+    # 整批代码通过后再处理时间戳和行情字段。
+    output: list[dict[str, object]] = []
+    for code, row in matched.items():
         payload = dict(row)
         quote_ts = _quote_timestamp(_mapped_value(row, "ts"))
         output.append(
             {
-                "code": code_value,
+                "code": code,
                 "ts": quote_ts,
                 "price": _mapped_value(row, "price"),
                 "pct_change": _mapped_value(row, "pct_change"),
@@ -170,8 +219,6 @@ def _normalise_rows(
                 "limit_down": None,
             }
         )
-    if found != expected:
-        raise RealtimeCollectionStoppedError("realtime_code_invalid")
     return output
 
 
