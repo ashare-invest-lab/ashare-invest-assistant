@@ -397,9 +397,7 @@ def today(
     )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
-        products.encoded(
-            {k: recon[k] for k in ["status", "as_of", "diff_count", "important_count"]}
-        )
+        products.encoded({key: value for key, value in recon.items() if key != "items"})
     )
     current = products.owned_suggestions(conn, user_id, account_id, now)
     reason_rows = products.reasons(conn, user_id, account_id, now)

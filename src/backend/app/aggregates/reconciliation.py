@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections import Counter
 from typing import Any
 
 from sqlalchemy import Connection, select
@@ -34,6 +35,7 @@ def read(conn: Connection, account_id: uuid.UUID | None, at: dt.datetime) -> dic
             "as_of": None,
             "diff_count": 0,
             "important_count": 0,
+            "diff_types": [],
             "items": [],
         }
     rows = conn.execute(
@@ -56,10 +58,15 @@ def read(conn: Connection, account_id: uuid.UUID | None, at: dt.datetime) -> dic
         for r in rows
         if r.resolution is None
     ]
+    counts = Counter(item["kind"] for item in items)
     return {
         "status": run.status,
         "as_of": run.created_at,
         "items": items,
         "diff_count": len(items),
         "important_count": sum(i["important"] for i in items),
+        "diff_types": [
+            {"kind": kind, "count": count, "important": kind in IMPORTANT}
+            for kind, count in sorted(counts.items())
+        ],
     }

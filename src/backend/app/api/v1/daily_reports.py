@@ -13,7 +13,7 @@ from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams, build_page, decode_cursor, page_params
 from app.db.tables.realtime import daily_reports
-from app.reports.models import DailyReport
+from app.reports.models import DailyReport, Reconciliation
 
 router = APIRouter(tags=["daily-reports"])
 
@@ -25,7 +25,7 @@ def listing(
     settings: SettingsDep,
     page: Annotated[PageParams, Depends(page_params)],
 ) -> dict[str, Any]:
-    from app.reports.service import COMPLETE
+    from app.reports.service import COMPLETE, canonical
 
     ranked = (
         select(
@@ -64,6 +64,9 @@ def listing(
                 "generated_at": row.generated_at,
                 "regime": row.body["market"]["regime"],
                 "reconciliation_status": row.body["reconciliation"]["status"],
+                "reconciliation": Reconciliation.model_validate_json(
+                    canonical(row.body["reconciliation"])
+                ).model_dump(mode="json"),
                 "stock_count": sum(
                     s.get("change_from_previous") != "removed" for s in row.body["stocks"]
                 ),

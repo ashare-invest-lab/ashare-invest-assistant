@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field, JsonValue, model_validator
 
-from app.aggregates.models import MarketBasis
+from app.aggregates.models import MarketBasis, ReconciliationDiffType
 from app.schemas.enums import (
     DataStatus,
     Dimension,
@@ -81,6 +81,7 @@ class Reconciliation(Model):
     as_of: dt.datetime | None
     diff_count: int = Field(ge=0)
     important_count: int = Field(ge=0)
+    diff_types: list[ReconciliationDiffType] = Field(default_factory=list)
 
 
 class FeatureRef(Model):

@@ -150,7 +150,11 @@ def test_daily_reports_accepts_valid_signed_date_cursor(backend, client, setup, 
     row = SimpleNamespace(
         trade_date=older,
         generated_at=generated_at,
-        body={"market": {"regime": None}, "reconciliation": {"status": "not_imported"}, "stocks": []},
+        body={
+            "market": {"regime": None},
+            "reconciliation": {"status": "not_imported", "as_of": None, "diff_count": 0, "important_count": 0},
+            "stocks": [],
+        },
     )
     execute = Mock(return_value=SimpleNamespace(all=lambda: [row]))
     connect = Mock(return_value=nullcontext(SimpleNamespace(execute=execute)))

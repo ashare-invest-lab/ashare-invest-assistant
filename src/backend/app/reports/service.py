@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import Connection, func, insert, or_, select, text, update
 
 from app.aggregates.market_overview import _change_pct_text
+from app.aggregates.reconciliation import read as read_reconciliation
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account, _ledger_as_of
 from app.common.errors import AppError, ErrorCode
@@ -21,7 +22,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.reports.comparison import apply as apply_comparison
-from app.reports.models import DailyReport
+from app.reports.models import DailyReport, Reconciliation
 from app.schemas.enums import GapReason
 from app.suggestions.service import summary
 
@@ -262,10 +263,26 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             gaps.append(_gap("account.pnl_day", "缺上日持仓/前收净值；日盈亏保持null。"))
     if report_account is None:
         gaps.append(_gap("account", "无账户/持仓现金数据，或估值整体不可计算。"))
-    from app.aggregates.reconciliation import read as read_reconciliation
-
-    recon = read_reconciliation(conn, identifier, now)
-    reconciliation = {k: recon[k] for k in ["status", "as_of", "diff_count", "important_count"]}
+    first_complete = conn.execute(
+        select(daily_reports.c.body["reconciliation"])
+        .where(
+            daily_reports.c.user_id == user_id,
+            daily_reports.c.trade_date == date,
+            daily_reports.c.status.in_(COMPLETE),
+        )
+        .order_by(daily_reports.c.revision.asc())
+        .limit(1)
+    ).first()
+    if first_complete is None:
+        recon = read_reconciliation(conn, identifier, now)
+        recon_summary = {
+            k: recon[k] for k in ["status", "as_of", "diff_count", "important_count", "diff_types"]
+        }
+        reconciliation = Reconciliation.model_validate_json(canonical(recon_summary)).model_dump(
+            mode="json"
+        )
+    else:
+        reconciliation = first_complete[0]
     rows = (
         conn.execute(
             select(suggestions)
@@ -453,6 +470,9 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
     if previous and (previous.summary or {}).get("input_hash") == digest:
         return uuid.UUID(str(previous.id))
     body = DailyReport.model_validate_json(canonical(body)).model_dump(mode="json")
+    if first_complete is not None:
+        # Preserve the archived JSON, including missing legacy fields and timestamp formatting.
+        body["reconciliation"] = reconciliation
     revision = (
         int(
             conn.execute(

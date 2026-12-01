@@ -108,5 +108,7 @@ def reconciliation(
         identifier = service.select_account(conn, auth.user_id, account_id)
         result = read(conn, identifier, dt.datetime.now(dt.UTC))
     return models.ReconciliationResult.model_validate_json(
-        json.dumps({key: result[key] for key in ["status", "as_of", "items"]}, default=str)
+        json.dumps(
+            {key: result[key] for key in ["status", "as_of", "items", "diff_types"]}, default=str
+        )
     )

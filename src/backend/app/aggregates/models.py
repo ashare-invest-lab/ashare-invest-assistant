@@ -322,11 +322,18 @@ class Focus(Model):
     more: bool
 
 
+class ReconciliationDiffType(Model):
+    kind: e.ReconciliationItemKind = Field(strict=False)
+    count: int = Field(gt=0)
+    important: bool
+
+
 class Reconciliation(Model):
     status: ReconciliationStatus
     as_of: dt.datetime | None
     diff_count: int = Field(ge=0)
     important_count: int = Field(ge=0)
+    diff_types: list[ReconciliationDiffType] = Field(default_factory=list)
 
 
 class Report(Model):
@@ -409,3 +416,4 @@ class ReconciliationResult(Model):
     status: ReconciliationStatus
     as_of: dt.datetime | None
     items: list[ReconciliationItem]
+    diff_types: list[ReconciliationDiffType] = Field(default_factory=list)
