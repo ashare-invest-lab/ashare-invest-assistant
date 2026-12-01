@@ -184,21 +184,46 @@ while true; do
   skipped=""
   for n in $pri $(echo "$open" | grep -vxF -f <(echo "${pri:-__none__}")); do
     hb "检查 PR #$n" "main=${main:0:7}"
-    j=$(run_timed "检查 PR #$n" gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isDraft,comments,statusCheckRollup,files,mergeable)
+    view_stage="检查 PR #$n"
+    view_args=(gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isDraft,comments,statusCheckRollup,files,mergeable)
+    j=$(run_timed "$view_stage" "${view_args[@]}")
     rc=$?
     if is_timeout_rc "$rc"; then
       round_abort=1
       round_abort_kind="GH-TIMEOUT"
-      round_abort_stage="检查 PR #$n"
+      round_abort_stage="$view_stage"
       break
     fi
     if [ "$rc" -ne 0 ]; then
       round_abort=1
       round_abort_kind="GH-FAIL"
-      round_abort_stage="检查 PR #$n"
+      round_abort_stage="$view_stage"
       break
     fi
     if [ "$fixonly" = 1 ] && ! { echo "$j" | jq -r .headRefName | grep -qi 'main-fix' || grep -qx "$n" "$MF" 2>/dev/null; }; then continue; fi
+    if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then
+      sleep "${MQ_UNKNOWN_RETRY_SLEEP:-5}"
+      view_stage="重查 PR #$n"
+      j=$(run_timed "$view_stage" "${view_args[@]}")
+      rc=$?
+      if is_timeout_rc "$rc"; then
+        round_abort=1
+        round_abort_kind="GH-TIMEOUT"
+        round_abort_stage="$view_stage"
+        break
+      fi
+      if [ "$rc" -ne 0 ]; then
+        round_abort=1
+        round_abort_kind="GH-FAIL"
+        round_abort_stage="$view_stage"
+        break
+      fi
+      if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then
+        printf '%s #%s 跳过：mergeable=UNKNOWN\n' "$(date '+%F %T')" "$n" >>"$L"
+        skipped="$skipped #$n"
+        continue
+      fi
+    fi
     ok=$(echo "$j" | jq -r '
       (.baseRefName=="main") and (.isDraft|not) and (.mergeable!="CONFLICTING") and
       ((.statusCheckRollup|length)>0) and
