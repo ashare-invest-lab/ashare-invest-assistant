@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
 from app.db.tables.market import minute_bars
-from app.ingest import daily_bars_consumer, daily_lists, egress
+from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_lists import DailyHaltError
@@ -239,15 +239,22 @@ def backfill_today(
     if live.core is None:
         raise egress.EgressDenied("core_unavailable")
     clock = live.clock
+    stop, halt = daily_lists.STOP, daily_lists.HALT
 
     def check_egress() -> None:
+        for gate in (stop, halt, daily_bars.ROUTINE_HALT):
+            try:
+                gate.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # A failed read cannot establish that the gate is absent.
+                pass
+            raise egress.EgressDenied("halt_present")
         _check_db_egress(live, clock())
         check_today_date(day, clock())
 
     check_today_date(day, clock())
-    stop, halt = daily_lists.STOP, daily_lists.HALT
-    if stop.exists() or halt.exists():
-        raise egress.EgressDenied("halt_present")
     check_egress()
     try:
         secret = daily_lists.credential(live.engine, live.licence_id)

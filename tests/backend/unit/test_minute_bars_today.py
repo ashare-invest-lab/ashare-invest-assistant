@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import datetime as dt
 import inspect
+import os
 import socket
 import uuid
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -51,6 +52,8 @@ def block_live_io(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(daily_lists, "credential", denied)
     monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.setattr(daily_bars, "HALT", tmp_path / daily_bars.HALT.name)
+    monkeypatch.setattr(daily_bars, "ROUTINE_HALT", tmp_path / daily_bars.ROUTINE_HALT.name)
     monkeypatch.setattr(cli, "engine_for", denied)
     monkeypatch.setattr(cli, "Settings", denied)
     monkeypatch.delenv("DATABASE_URL", raising=False)
@@ -272,15 +275,14 @@ def test_routine_daily_bar_db_halt_refuses_before_egress(
     egress.mairui_get.assert_not_called()
 
 
-def test_listed_daily_bar_latch_and_file_allow_minute_egress(
-    monkeypatch: pytest.MonkeyPatch, engine: MagicMock, tmp_path: Path,
+@pytest.mark.parametrize("listed_db_halted", [False, True], ids=["file_only", "file_and_db"])
+def test_listed_daily_bar_halts_allow_minute_egress(
+    monkeypatch: pytest.MonkeyPatch, engine: MagicMock, listed_db_halted: bool,
 ) -> None:
-    # t659：listed 库闩与 listed 文件仍在时，分钟门放行；不写 outbox。
-    listed = tmp_path / "mairui-daily-bars.HALTED"
+    listed = daily_bars.HALT
     listed.write_text("limit_103_or_429")
-    monkeypatch.setattr(daily_bars, "HALT", listed)
     monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
-    halted = Mock(side_effect=lambda conn, is_routine: not is_routine)
+    halted = Mock(side_effect=lambda conn, is_routine: listed_db_halted and not is_routine)
     monkeypatch.setattr(today.daily_bars_consumer, "_halted", halted)
     monkeypatch.setattr(daily_lists, "credential", Mock(return_value=""))
     get = Mock(return_value=egress.EgressResult(200, [], Signal.OK, []))
@@ -348,6 +350,50 @@ def test_existing_stop_files_refuse_before_egress(
     assert path.exists()
 
 
+def test_routine_halt_file_blocks_minute_egress(
+    monkeypatch: pytest.MonkeyPatch, engine: MagicMock,
+) -> None:
+    # r3 红例：仅 ROUTINE_HALT 文件、无 routine 库闩时，分钟不得出网。
+    daily_bars.ROUTINE_HALT.write_text("limit_103_or_429")
+    monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
+    monkeypatch.setattr(
+        today.daily_bars_consumer, "_halted", lambda conn, is_routine: False,
+    )
+    monkeypatch.setattr(daily_lists, "credential", Mock(return_value=""))
+    get = Mock(return_value=egress.EgressResult(200, [], Signal.OK, []))
+    monkeypatch.setattr(egress, "mairui_get", get)
+    with suppress(egress.EgressDenied):
+        today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+    assert get.call_count == 0
+
+
+def test_existing_routine_halt_file_refuses_before_egress(
+    live_cli: FakeEgress, capsys: pytest.CaptureFixture[str],
+) -> None:
+    daily_bars.ROUTINE_HALT.touch()
+    _refused(capsys, "halt_present")
+    live_cli.credential.assert_not_called()
+    live_cli.get.assert_not_called()
+    live_cli.transport.assert_not_called()
+
+
+def test_routine_halt_file_stat_failure_refuses_before_egress(
+    monkeypatch: pytest.MonkeyPatch, live_cli: FakeEgress, capsys: pytest.CaptureFixture[str],
+) -> None:
+    original_stat = Path.stat
+
+    def stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if path == daily_bars.ROUTINE_HALT:
+            raise PermissionError("fictional stat failure")
+        return original_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    _refused(capsys, "halt_present")
+    live_cli.credential.assert_not_called()
+    live_cli.get.assert_not_called()
+    live_cli.transport.assert_not_called()
+
+
 def test_stop_appearing_during_admission_prevents_send(
     live_cli: FakeEgress, engine: MagicMock, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -360,18 +406,23 @@ def test_stop_appearing_during_admission_prevents_send(
 
 
 @pytest.mark.parametrize("stage", ["admission", "dispatch"])
-def test_db_halt_appearing_after_initial_check_prevents_send(
+@pytest.mark.parametrize("gate", ["master_db", "routine_file"])
+def test_halt_appearing_after_initial_check_prevents_send(
     live_cli: FakeEgress, engine: MagicMock, capsys: pytest.CaptureFixture[str], stage: str,
+    gate: str,
 ) -> None:
     conn = engine.connect.return_value.__enter__.return_value
+    core = live_cli.core.return_value
 
     def halt_upstream() -> None:
-        conn.execute.return_value.first.return_value = SimpleNamespace(id=1)
+        if gate == "routine_file":
+            daily_bars.ROUTINE_HALT.touch()
+        else:
+            conn.execute.return_value.first.return_value = SimpleNamespace(id=1)
 
     if stage == "admission":
         live_cli.admit.side_effect = lambda **_: halt_upstream()
     else:
-        core = live_cli.core.return_value
         dispatch = core.next_call.side_effect
 
         def dispatch_after_halt(now: dt.datetime) -> Dispatch[egress.Call]:
@@ -382,6 +433,10 @@ def test_db_halt_appearing_after_initial_check_prevents_send(
 
     _refused(capsys, "halt_present")
     live_cli.get.assert_called_once()
+    if stage == "admission":
+        core.submit.assert_not_called()
+    else:
+        core.next_call.assert_called_once()
     live_cli.transport.assert_not_called()
     engine.begin.assert_not_called()
 
