@@ -81,8 +81,8 @@
   - 新增独立常量 `DAILY_BARS_HTTP_LIMIT`，默认值 0，以 0 作为默认关闭的保险（Q1 裁定后的取值空间与判定见 §8.1，默认值仍为 0）。超出时记 `daily_bars_http_budget_unset` 或 `daily_bars_quota_deferred`，不发请求。改数值必须有用户原话加评审提交，不能通过回执、环境变量或客户端参数放宽。
   - `ingest.yaml` 的 budget/shares/licences 现值不动，日 K 归 other 份额、p1_daily 优先级，并发为 1。
 - 停止规则：
-  - 只经 `ingest/egress.mairui_get` 出网，它会先检查 STOP/HALT，再按 `ingest/daily_lists.limited` 和 `ingest/upstream.classify` 判 103/429，并 `_write_halt`。
-  - 遇到 STOP、HALT、103、429，或 `DailyHaltError`/`EgressDenied`，**整批立即停**，不重试，剩余标的记 `daily_bars_upstream_halted`。
+  - 只经 `ingest/egress.mairui_get` 出网，它会先检查 STOP/HALT，再按 `ingest/daily_lists.limited` 和 `ingest/upstream.classify` 判 103/429；103/429 走 `paused_until` 定时暂停，不写 HALT。
+  - 遇到 STOP、HALT，或 `DailyHaltError`/`EgressDenied`，**整批立即停**，不重试，剩余标的记 `daily_bars_upstream_halted`。103/429 也使本批立即停、不重试，剩余标的记同一缺口；egress 将同一许可 `paused_until` 至少延后 60 秒，不写 HALT（仅暂停写库失败时例外）。
   - HALT 不由代码清除。
 
 ## 4. 离线假源与真实开关
@@ -169,7 +169,7 @@
   - `test_mairui_off_opens_no_socket`：Given `daily_bars_source` 为 off 或 fake / When 跑 ingest tick 加 daily_bars_fetch / Then 不建 outbox、不读证书，transport 调用 0 次，没有任何连到麦蕊主机的连接。
   - `test_mairui_requires_receipt_and_budget`：Given 选了 mairui，但分别缺回执、或 `DAILY_BARS_HTTP_LIMIT=0` / When fetch / Then transport 0 次，分别记 `data_licence_unavailable` 类缺口或 `daily_bars_http_budget_unset`，零写入。
   - `test_budget_cap_reached_defers_rest`：Given 假设上限为 2（只在测试里 monkeypatch）、范围 5 只 / When fetch / Then transport 恰好 2 次，其余 3 只记 `daily_bars_quota_deferred`，不在当日重试。
-  - `test_stop_103_429_halts_whole_batch_records_gap`：Given 假 transport 第 2 次返回 103（另两组分别是 429，以及运行前已有 STOP 文件）/ When fetch / Then 103/429 组 transport 只调用 2 次，STOP 组 0 次；写入 HALT（沿用 `_write_halt`），剩余标的记 `daily_bars_upstream_halted`，不重试，下一次 tick 在 HALT 存在时 0 次。
+  - `test_stop_103_429_halts_whole_batch_records_gap`：Given 假 transport 第 2 次返回 103（另两组分别是 429，以及运行前已有 STOP 文件）/ When fetch / Then 103/429 组 transport 只调用 2 次并写 `paused_until`（至少 +60 秒）、不写 HALT；STOP 组 0 次；剩余标的记 `daily_bars_upstream_halted`，不重试；暂停期内下一次 tick 0 次。
   - `test_daily_http_limit_unchanged`：Given 导入模块 / Then `daily_delivery.DAILY_HTTP_LIMIT` 为 1，`live_budget_issue()` 结果不变，`DAILY_BARS_HTTP_LIMIT` 为 0；test_tb90_* 和 test_tb116b 的现有断言原样通过。
   - `test_mairui_rerun_idempotent_no_extra_calls`：Given 当日已成功取过 / When 再跑一次 / Then transport 0 次（已就绪的标的跳过），daily_bars 不变。
 
@@ -418,7 +418,7 @@
 总原则（不因本节放宽）：
 
 - 默认仍不出网。`daily_bars_source` 默认 off；没有运维安装的只读回执就不建 outbox、不开 socket。
-- 遇 STOP、HALT、103、429，或 `DailyHaltError`/`EgressDenied`，仍整批立即停、不重试、剩余标的记 `daily_bars_upstream_halted`；HALT 不由代码清除（§3 原文不变）。
+- 遇 STOP、HALT，或 `DailyHaltError`/`EgressDenied`，仍整批立即停、不重试、剩余标的记 `daily_bars_upstream_halted`；103/429 也立即停、不重试并记同一缺口，定时延长 `paused_until` 至少 60 秒、不写 HALT（暂停写库失败时例外）。HALT 不由代码清除。
 - 契约落地并经用户确认的实现合入之前，生产不自动调麦蕊。**真实首次调用仍须用户本人批准**；代理或其他角色转述的「用户同意」不算批准。
 
 ### 8.1 Q1：不设每日上限
@@ -465,7 +465,7 @@
   - `test_daily_http_limit_unchanged`（改）：Given 导入模块 / Then `DAILY_HTTP_LIMIT` 为 1，`live_budget_issue()` 不变，`DAILY_BARS_HTTP_LIMIT` 为 0，`DAILY_BARS_HTTP_UNLIMITED` 存在且值为 unlimited。开放单合入时，在同一提交里把本例对 `DAILY_BARS_HTTP_LIMIT` 的期望改为哨兵，其余断言不动。
   - `test_http_budget_resolution_table`（新，不连库）：Given 0、哨兵、3、-1、True、None、字符串 0、2.0 / When `daily_bars_http_budget` / Then 依次为 unset、unlimited、capped(3)，其余全部 unset。
   - `test_unlimited_no_cap_calls_equal_planned`（新）：Given monkeypatch 为哨兵、回执与源齐备、假 transport、5 个标的、单日 / When fetch / Then transport 恰 5 次，无 `daily_bars_quota_deferred`，写 5 行。
-  - `test_unlimited_still_halts_on_stop_103_429`（新）：Given 哨兵；假 transport 第 2 次返回 103（另两组为 429、运行前已有 STOP）/ Then 103/429 组恰 2 次、STOP 组 0 次，写 HALT，剩余记 `daily_bars_upstream_halted`，不重试；下一次 tick 在 HALT 存在时 0 次。
+  - `test_unlimited_still_halts_on_stop_103_429`（新）：Given 哨兵；假 transport 第 2 次返回 103（另两组为 429、运行前已有 STOP）/ Then 103/429 组恰 2 次、写 `paused_until`（至少 +60 秒）、不写 HALT；STOP 组 0 次；剩余记 `daily_bars_upstream_halted`，不重试；暂停期内下一次 tick 0 次。
   - `test_limit_not_widened_by_env_or_receipt`（新）：Given 限额常量为 0，同时设置名为 DAILY_BARS_HTTP_LIMIT 的环境变量为大数、回执 JSON 里多放一个 limit 字段 / Then 仍 transport 0 次，记 `daily_bars_http_budget_unset`。
   - `test_mairui_requires_receipt_and_budget`（不变）。
 
@@ -656,9 +656,9 @@ G/W/T（单 A2，后端）：
   - 串行、单连接：日常批、补历史批、回填批共用同一把锁（`LOCKED_TASKS` 里的 daily_bars_fetch 锁），同一时刻只有一个批在出网；`ingest.yaml` 并发仍为 1。
   - 计数单位是 transport 调用次数，不是标的数。回填标的的计划次数为 ceil(W/k)（§8.3）；只有剩余额度不少于该标的的计划次数时才开始它，否则它和其后的标的都顺延，避免半个标的。
   - 结构上界保留：一批的调用次数不超过 min(计划次数, 上限)。
-  - 遇 STOP、HALT、103、429、503：整批立即停，不重试，写 HALT，剩余标的记 `daily_bars_upstream_halted`；**不续接**，HALT 由运维人工清除后才恢复（§8.1 规则不变）。
+  - 已有 STOP/HALT：整批立即停、不重试、不续接，剩余标的记 `daily_bars_upstream_halted`；HALT 由运维人工清除后才恢复（§8.1 规则不变）。HALT 的人工恢复入口见 `C2-successors.md` (b)。
+  - 103、429、503：整批立即停、不重试、不续接，剩余标的记 `daily_bars_upstream_halted`；egress 将 `paused_until` 至少延后 60 秒，不写 HALT（仅暂停写库失败时例外）。此后由运维人工停。
     - 503 一并即停。这条对回填批和 live adapter 全部生效，依据是用户卡片 t1088s3682「遇 STOP/103/429/503 即停」（T-A150 已裁定 11-14 编排者）。
-    - HALT 的人工恢复入口见 `C2-successors.md` (b)。
   - 批次当日有效（T-A150 已裁定 11-14 编排者）：
     - 一批及其续接，只在创建当日（北京时间）内有效。
     - 跨北京零点后，待续批记 `daily_bars_batch_expired` 并结束，不自动次日续跑。
@@ -683,7 +683,7 @@ G/W/T（单 C2，后端）：
 - `test_batch_cap_defers_rest_and_continues`（取代 `test_budget_cap_reached_defers_rest`）：Given monkeypatch 日常上限为 3，5 个标的 / When 第一批 / Then transport 3 次，2 条 `daily_bars_quota_deferred`，队列有续接批；续接批 transport 2 次，前 3 个不再请求，合计写 5 行。
 - `test_resume_skips_ready_codes_idempotent`（新）：Given 5 个标的里 3 个当日已有完成版行 / When 一批 / Then transport 恰 2 次。
 - `test_resume_stalled_no_infinite_loop`（新）：Given 假 transport 始终返回空数据 / Then 不续接，记 `daily_bars_resume_stalled`。
-- `test_batch_halts_on_stop_halt_103_429_no_continue`（取代 `test_unlimited_still_halts_on_stop_103_429` 与 T-T73 的三条 `test_unlimited_halts_on_*`）：Given 上限 monkeypatch 为 5，四组分别为运行前有 STOP、有 HALT、第 2 次 103、第 2 次 429 / Then STOP 与 HALT 组 0 次，103、429 组恰 2 次，剩余记 `daily_bars_upstream_halted`，不续接、不重试。
+- `test_batch_halts_on_stop_halt_103_429_no_continue`（取代 `test_unlimited_still_halts_on_stop_103_429` 与 T-T73 的三条 `test_unlimited_halts_on_*`）：Given 上限 monkeypatch 为 5，四组分别为运行前有 STOP、有 HALT、第 2 次 103、第 2 次 429 / Then STOP 与 HALT 组 0 次，103、429 组恰 2 次并写 `paused_until`（至少 +60 秒）、不写 HALT，剩余记 `daily_bars_upstream_halted`，不续接、不重试。
 - `test_backfill_whole_code_or_defer`（新）：Given 上限 monkeypatch 为 3，每标的计划 2 次 / Then 第一批只做 1 个标的（2 次），第 2 个顺延。
 - `test_backfill_batch_stops_at_1700_resumes_1745`（新）：Given 开市日 16:59:58 开始的回填批，假时钟每次调用推进 1 秒 / Then 到 17:00 停，剩余顺延，续接批在 `jobs:delayed`，放出时刻 17:45。
 - `test_limit_not_widened_by_env_or_receipt`（改）：断言对象换成两个上限常量，其余不动。

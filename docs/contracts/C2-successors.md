@@ -95,14 +95,14 @@
   - 前置：(b) 已合入（含 K1）；§9.3「批次当日有效」和命令行回填守卫已实现（K2）；T-B141 已完成 licence_id 核实（K3）。K1–K3 的去向均已裁定 11-14 编排者。
 - **输入和输出**：
   - 签名沿用 `Transport`：(code, start, end) → (status, DailyBar | DailyBarsResult | None)；
-  - 只经 `ingest/egress.mairui_get` 出网（单出口、STOP/HALT 前置、`limited`、`classify`、`_write_halt`），每个计划段只发一次；
+  - 只经 `ingest/egress.mairui_get` 出网（单出口、STOP/HALT 前置、`limited`、`classify`；`_write_halt` 用于 UNKNOWN_RESPONSE 或暂停写库失败，不是 103/429 的常规路径），每个计划段只发一次；
   - 使用 `process` 已持有的 `single_egress` 租约，不另抢租约，不另开 HTTP 出口，不跟随重定向；
   - 证书只在全部门控通过后、在 ingest 进程内经 `daily_lists.credential` 解封；证书和完整请求地址都不进 Redis、日志或异常文本；
   - `adj_type` 固定为 none；
   - `history_confirmation` 默认 None。只有响应里有明确字段证明「没有更早历史」时，才设 `no_earlier`；该字段「未验证」，未验证前一律 None。
 - **接线**：`write_heartbeat` 调 `tick_bars` 时传入 transport 和 page_days。两者都只由单 D 的那次提交打开，默认仍为 None，也就是现在的 0 出网状态。
 - **停止**：
-  - 遇 STOP、HALT、103、429，立即整批停，不重试，不续接；
+  - 遇 STOP、HALT、103、429，立即整批停，不重试，不续接；103/429 为定时暂停、不写 HALT，此后由运维人工停。
   - 503 同样即停，依据用户卡片 t1088s3682（已裁定 11-14 编排者，已写回 §9.3）；
   - 网络异常按 `transport_or_response_failed_no_retry` 处理，不重试。
 - **节流**：两次请求至少间隔 2 秒，依据用户卡片 t1080s3653 和 t1088s3682；单连接，`ingest.yaml` 并发为 1。
