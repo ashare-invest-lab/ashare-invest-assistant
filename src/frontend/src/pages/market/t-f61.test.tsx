@@ -189,12 +189,12 @@ describe.each(paths)('%s 共用市场展示', (path) => {
         data_status: freq === '1m' ? 'unavailable' : 'fresh', data_as_of: freq === '1m' ? null : '2026-10-30T15:00:00+08:00', gaps: freq === '1m' ? [{ key: 'bars', reason: 'no_source', message: '合成：缺少 1m' }] : [] });
     }));
     mount(path, { ...base, indices: MARKET_OVERVIEW.indices.slice(0, 1) });
-    expect(await screen.findByTestId('minute-bars')).toHaveTextContent('无分时数据');
+    expect(await screen.findByTestId('minute-bars')).toHaveTextContent('未采集');
     expect(requested).toEqual(['1m']);
     await userEvent.click(screen.getByText('日K'));
     expect(await screen.findByTestId('daily-bars')).toHaveTextContent(JSON.stringify([daily]));
     await userEvent.click(screen.getByText('分时'));
-    await waitFor(() => expect(screen.getByTestId('minute-bars')).toHaveTextContent('无分时数据'));
+    await waitFor(() => expect(screen.getByTestId('minute-bars')).toHaveTextContent('未采集'));
     expect(screen.queryByTestId('daily-bars')).toBeNull();
     expect(screen.getByTestId('chart-gap-note')).toHaveTextContent('合成：缺少 1m');
     expect(requested).toEqual(['1m', 'd']);

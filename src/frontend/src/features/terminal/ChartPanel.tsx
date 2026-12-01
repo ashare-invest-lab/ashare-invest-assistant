@@ -11,6 +11,8 @@ import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import { IntradayChart } from '../../components/charts/IntradayChart';
+import { IntradayChartCaption } from '../../components/charts/IntradayChartCaption';
+import { min1EmptyText } from '../../components/charts/min1EmptyText';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
@@ -36,9 +38,11 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
     [cs.data],
   );
   // v0.2.3 #16：交易日取 /terminal.trade_date，不再从行情时间截取
-  const tradeDate = serverTradeDate ?? minute.data?.items[0]?.t.slice(0, 10) ?? null;
+  const minuteTradeDate = minute.data?.items[0]?.t.slice(0, 10);
+  const tradeDate = serverTradeDate ?? minuteTradeDate ?? null;
   const events = useSecuritySignals(code, tradeDate);
-  const minutes = useMemo(() => (tradeDate ? dayMinutes(tradeDate) : []), [tradeDate]);
+  const chartTradeDate = minuteTradeDate ?? tradeDate;
+  const minutes = useMemo(() => (chartTradeDate ? dayMinutes(chartTradeDate) : []), [chartTradeDate]);
   const intradayMarkers = useMemo<ChartMarker[]>(
     () =>
       (events.data?.items ?? [])
@@ -89,8 +93,11 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
         ) : <div className="chart-empty">{daily.isError ? '日 K 加载失败' : '加载中…'}</div>}
       </div>
       <div className="chart-title">分时（不复权 · 黄线 = 均价 · 点线 = 昨收）<span className="muted small">　● = 盘中规则事件</span></div>
+      {minute.data ? <IntradayChartCaption bars={minute.data.items} securityType={securityTypeOf(row)} /> : null}
       <div className="chart-wrap intraday">
-        {minute.data ? <IntradayChart bars={minute.data.items} preClose={minute.data.pre_close} allMinutes={minutes} markers={intradayMarkers} /> : <div className="chart-empty">{minute.isError ? '分时加载失败' : '加载中…'}</div>}
+        {minute.data ? (
+          <IntradayChart bars={minute.data.items} preClose={minute.data.pre_close} allMinutes={minutes} markers={intradayMarkers} empty={min1EmptyText(minute.data.gaps[0])} />
+        ) : <div className="chart-empty">{minute.isError ? '分时加载失败' : '加载中…'}</div>}
       </div>
       <div style={{ height: 6, flex: 'none' }} />
     </>

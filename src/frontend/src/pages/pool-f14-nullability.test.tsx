@@ -199,7 +199,7 @@ describe('③ 两处 slice 崩溃回归（真实组件路径，全部显式合�
     fireEvent.click(within(await screen.findByTestId('price-chart')).getByText('分时'));
     // ① minute 响应被消费并走过 PriceChartPanel.tradeDate（null 时点不取交易日）
     const empty = await screen.findByTestId('chart-empty', {}, { timeout: 15_000 });
-    expect(empty.textContent).toMatch(/无分时数据/);
+    expect(empty.textContent).toMatch(/未采集/);
     // ② quote 已被 StockHeader 消费：头部显示该 quote 价格；否则 StockPage.intradayPreClose 会因 !q 提前 return，旧 slice 行根本走不到
     const head = await screen.findByTestId('stock-head', {}, { timeout: 15_000 });
     await waitFor(() => expect(head.textContent).toContain('10.24'), { timeout: 12_000 });
