@@ -743,7 +743,7 @@ def test_tb116d_a32_existing_temp_new_trade_date(
     temp.write_text("stale-again")
     temp.chmod(0o600)
     at2 = AT + dt.timedelta(days=1)
-    e.grant = replace(e.grant, daily_quota=daily.DailyQuota(DAY + dt.timedelta(days=1), 3, 3, "synthetic-n0"))
+    e.grant = replace(e.grant, daily_quota=daily.DailyQuota(at2.date(), 3, 3, "synthetic-n0"))
     monkeypatch.setattr(daily, "read_grant", lambda: e.grant)
     monkeypatch.setattr(ingest, "read_grant", lambda: e.grant)
     with e.worker.begin() as conn:
