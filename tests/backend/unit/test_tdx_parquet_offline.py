@@ -280,3 +280,47 @@ def test_repeated_apply_is_byte_deterministic_and_sources_stay_local(
     assert pq.read_schema(tmp_path / "first" / first.catalog[0].rel_path).metadata == {
         b"source": b"tdx_local"
     }
+
+
+def test_rerun_same_input_skips_identical_parquet_and_catalog(tmp_path: Path) -> None:
+    root = make_root(tmp_path)
+    write_lc(root, "sh", SYMBOL, record())
+    first = run(root, tmp_path)
+    parquet = tmp_path / "output" / first.catalog[0].rel_path
+    catalog = tmp_path / "output.csv"
+    before = (parquet.read_bytes(), catalog.read_bytes())
+    mtimes = (parquet.stat().st_mtime_ns, catalog.stat().st_mtime_ns)
+
+    second = run(root, tmp_path)
+
+    assert second.status == "ok"
+    assert second.counts["conflict"] == 0
+    assert second.counts["files_unchanged"] == 1
+    assert second.counts["catalog_unchanged"] == 1
+    assert second.counts["files_written"] == 0
+    assert (parquet.read_bytes(), catalog.read_bytes()) == before
+    assert (parquet.stat().st_mtime_ns, catalog.stat().st_mtime_ns) == mtimes
+
+
+def test_changed_source_reports_conflict_and_preserves_delivered_files(
+    tmp_path: Path,
+) -> None:
+    root = make_root(tmp_path)
+    source = root / "sh" / "minline" / f"sh{SYMBOL}.lc1"
+    write_lc(root, "sh", SYMBOL, record())
+    first = run(root, tmp_path)
+    parquet = tmp_path / "output" / first.catalog[0].rel_path
+    catalog = tmp_path / "output.csv"
+    before = (parquet.read_bytes(), catalog.read_bytes())
+
+    source.write_bytes(record() + record(minute=572))
+    second = run(root, tmp_path)
+
+    assert second.status == "partial"
+    assert second.counts["conflict"] == 2
+    assert second.counts["conflict:parquet"] == 1
+    assert second.counts["conflict:catalog"] == 1
+    assert second.counts["files_written"] == 0
+    assert second.catalog == []
+    assert (parquet.read_bytes(), catalog.read_bytes()) == before
+    assert pq.read_table(parquet).num_rows == 1

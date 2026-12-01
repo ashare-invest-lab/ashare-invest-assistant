@@ -20,7 +20,14 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
 from app.ingest.minute_catalog import PREFIXES, validate_rel_path
-from app.ingest.tdx_local import TdxBar, TdxRefused, kind_dirs, parse_lc_bytes, unit_suspect
+from app.ingest.tdx_local import (
+    TdxBar,
+    TdxRefused,
+    file_sha256,
+    kind_dirs,
+    parse_lc_bytes,
+    unit_suspect,
+)
 
 SOURCE = "tdx_local"
 GENERATOR = "app.cli.tdx_parquet:v1"
@@ -53,6 +60,10 @@ SCHEMA = pa.schema(
     metadata={"source": SOURCE},
 )
 _NAME = re.compile(r"^(sh|sz)([0-9]{6})\.lc1$", re.IGNORECASE)
+
+
+class OutputConflictError(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -115,7 +126,11 @@ def _catalog_csv(rows: Sequence[CatalogRow]) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
-def _atomic_write(path: Path, content: bytes) -> None:
+def _atomic_write(path: Path, content: bytes) -> bool:
+    if path.exists():
+        if file_sha256(path) == hashlib.sha256(content).hexdigest():
+            return False
+        raise OutputConflictError
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".part")
     created = False
@@ -127,6 +142,7 @@ def _atomic_write(path: Path, content: bytes) -> None:
     finally:
         if created:
             temporary.unlink(missing_ok=True)
+    return True
 
 
 def _outside_root(root: Path, *paths: Path) -> None:
@@ -195,16 +211,34 @@ def convert(
                 generator=GENERATOR,
                 registered_at=registered,
             )
-            rows.append(row)
             counts["files_planned"] += 1
             counts["rows_planned"] += row.row_count
             if apply:
-                _atomic_write(out / rel_path, content)
-    status = "partial" if any(key.startswith("file_rejected:") for key in counts) else "ok"
+                try:
+                    written = _atomic_write(out / rel_path, content)
+                except OutputConflictError:
+                    counts["conflict"] += 1
+                    counts["conflict:parquet"] += 1
+                    continue
+                if written:
+                    counts["files_written"] += 1
+                    counts["rows_written"] += row.row_count
+                else:
+                    counts["files_unchanged"] += 1
+            rows.append(row)
     if apply:
-        _atomic_write(catalog, _catalog_csv(rows))
-        counts["files_written"] = counts["files_planned"]
-        counts["rows_written"] = counts["rows_planned"]
+        try:
+            catalog_written = _atomic_write(catalog, _catalog_csv(rows))
+        except OutputConflictError:
+            counts["conflict"] += 1
+            counts["conflict:catalog"] += 1
+        else:
+            counts["catalog_written" if catalog_written else "catalog_unchanged"] += 1
+    status = (
+        "partial"
+        if any(key.startswith("file_rejected:") for key in counts) or counts["conflict"]
+        else "ok"
+    )
     return ConvertReport("apply" if apply else "dry-run", status, counts, rows)
 
 
