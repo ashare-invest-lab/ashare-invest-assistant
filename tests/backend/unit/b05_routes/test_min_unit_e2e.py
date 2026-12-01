@@ -27,7 +27,7 @@ from app.schemas.enums import SecurityType
 from selfchecks.test_b04_bars import MemorySessions
 from selfchecks.test_s2_owned_daily_bars import DAY, LID, NOW, OWNER, world
 
-CODE = "999991.SZ"
+CODE = "999991.SH"
 PREVIOUS = DAY - dt.timedelta(days=1)
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 AT_0931 = dt.datetime.combine(DAY, dt.time(9, 31), BEIJING)
