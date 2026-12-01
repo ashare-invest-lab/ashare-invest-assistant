@@ -32,7 +32,7 @@ from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F4
 
 DAY = dt.date(2026, 11, 16)
 NOW = dt.datetime(2026, 12, 1, 19, 5, tzinfo=BEIJING)
-CODES = [f"{number}.SH" for number in range(999991, 999999)]
+CODES = ["999991.SH", "999992.SH", "999993.SH", "999994.SH", "999995.SH"]
 OWNER, LICENCE, RID = (uuid.UUID(int=i) for i in (8001, 8002, 8003))
 
 
@@ -385,63 +385,66 @@ def test_pause_between_admission_and_wire_leaves_no_charge(world, monkeypatch):
 
 def test_five_existing_nonfinal_cells_are_never_queued(world):
     w = world
-    day = dt.date(2026, 11, 13)
+    early_days = [dt.date(2026, 11, number) for number in range(9, 14)]
+    early = [(OWNER, day, code) for day, code in zip(early_days, CODES, strict=True)]
+    missing, final = CODES[:2]
+    bar = insert(daily_bars).values(
+        adj_type="none",
+        source="mairui",
+        source_licence_id=LICENCE,
+        is_suspended=False,
+        open=8,
+        high=8,
+        low=8,
+        close=8,
+        pre_close=8,
+        volume=0,
+        amount=0,
+    )
+    early_rows = [
+        (code, day, dt.datetime.combine(day, dt.time(15, 6), BEIJING)) for _, day, code in early
+    ]
     with w.engine.begin() as conn:
+        # The base calendar already contains the last of the five early days.
         conn.execute(
-            insert(daily_bars).values(
-                trade_date=day,
-                adj_type="none",
-                source="mairui",
-                source_licence_id=LICENCE,
-                fetched_at=dt.datetime.combine(day, dt.time(15, 6), BEIJING),
-                is_suspended=False,
-                open=8,
-                high=8,
-                low=8,
-                close=8,
-                pre_close=8,
-                volume=0,
-                amount=0,
-            ),
-            [{"code": code} for code in CODES[:5]],
+            insert(trading_calendar), [{"date": day, "is_open": True} for day in early_days[:-1]]
         )
-    w.observations = [(OWNER, day, code) for code in CODES[:7]]
-    w.states = {obs: ("undetermined", "daily_row_unreadable") for obs in w.observations[:5]}
-    # The threshold itself is final; an old N1 aggregate could also mislabel it missing.
-    with w.engine.begin() as conn:
         conn.execute(
-            insert(daily_bars).values(
-                trade_date=day,
-                adj_type="none",
-                source="mairui",
-                source_licence_id=LICENCE,
-                fetched_at=dt.datetime.combine(day, dt.time(17, 10), BEIJING),
-                is_suspended=False,
-                open=8,
-                high=8,
-                low=8,
-                close=8,
-                pre_close=8,
-                volume=0,
-                amount=0,
-                code=CODES[6],
-            )
+            bar,
+            [
+                {"code": code, "trade_date": day, "fetched_at": stamp}
+                for code, day, stamp in early_rows
+            ],
         )
+    w.observations = [*early, (OWNER, DAY, missing), (OWNER, DAY, final)]
+    w.states = {obs: ("undetermined", "daily_row_unreadable") for obs in early}
     w.booked.clear()
     result = scan_result(w)
-    assert (result.early_not_final, result.enqueued) == (5, 1)
-    assert polling(w) == 1
-    assert counts(w) == [1, 7] and [path for path, _ in w.calls] == [fetcher.history_path(CODES[5])]
-    assert scan_result(w).early_not_final == 5 and polling(w) == 0
-    with w.engine.connect() as conn:
-        assert (
-            conn.scalar(
-                select(func.count())
-                .select_from(daily_bars)
-                .where(daily_bars.c.fetched_at == dt.datetime.combine(day, dt.time(15, 6), BEIJING))
+    assert (result.early_not_final, result.enqueued) == (5, 2)
+    assert counts(w) == [2, 5] and w.calls == []
+
+    # Another writer fills one queued cell exactly at finality, before dispatch.
+    with w.engine.begin() as conn:
+        conn.execute(
+            bar.values(
+                code=final,
+                trade_date=DAY,
+                fetched_at=dt.datetime.combine(DAY, dt.time(17, 10), BEIJING),
             )
-            == 5
         )
+    assert polling(w) == 1 and polling(w) == 1
+    assert counts(w) == [2, 7]
+    assert [path for path, _ in w.calls] == [fetcher.history_path(missing)]
+    again = scan_result(w)
+    assert (again.early_not_final, again.enqueued, polling(w)) == (5, 0, 0)
+    with w.engine.connect() as conn:
+        assert set(conn.scalars(select(outbox.c.trade_date))) == {DAY}
+        preserved = conn.execute(
+            select(daily_bars.c.code, daily_bars.c.trade_date, daily_bars.c.fetched_at).where(
+                daily_bars.c.trade_date.in_(early_days)
+            )
+        ).all()
+        assert set(preserved) == set(early_rows)
 
 
 def test_original_reservation_before_outbox_and_changed_licence(world):
