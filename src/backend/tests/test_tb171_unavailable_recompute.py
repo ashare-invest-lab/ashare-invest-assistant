@@ -27,6 +27,7 @@ from app.db.tables.realtime import suggestion_threads, suggestion_tracking, sugg
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.db.tables.users import users
+from app.marketdata.daily_finality import final_at
 from app.tracking import service
 from app.tracking.api import strategy_tracking_view
 from app.tracking.engine import BEIJING, close_at
@@ -427,7 +428,7 @@ def test_tb171_mixed_terminal_results_and_history_hash_preserved(
 ) -> None:
     if terminal == "untradable":
         case["args"]["facts"][case["due"].isoformat()]["limit_locked_up"] = True
-    at = close_at(case["due"]) + dt.timedelta(minutes=1)
+    at = final_at(case["due"])
     observe(case, at, missing_sell_fact=True)
     bar(case, case["due"], at)
     row, first = run(case, at)
@@ -503,7 +504,7 @@ def test_tb171_current_only_stats_refresh_after_retry(case: Any) -> None:
             Response(),
         )["by_horizon"][0]
 
-    at = close_at(case["due"]) + dt.timedelta(minutes=1)
+    at = final_at(case["due"])
     observe(case, at, missing_sell_fact=True)
     bar(case, case["due"], at)
     run(case, at)
@@ -528,7 +529,7 @@ def test_tb171_current_only_stats_refresh_after_retry(case: Any) -> None:
 
 
 def test_tb171_complete_with_missing_benchmark_stays_frozen(case: Any) -> None:
-    at = close_at(case["due"])
+    at = final_at(case["due"])
     bar(case, case["due"], at)
     row, first = run(case, at)
     assert row.status == "done"

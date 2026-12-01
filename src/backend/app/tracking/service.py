@@ -21,6 +21,7 @@ from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.db.tables.realtime import suggestion_tracking, suggestions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategy_instances
+from app.marketdata.daily_finality import is_final_daily_bar
 from app.schemas.enums import DataProvider, EpistemicType
 from app.signals.models import Evidence, Gap
 from app.tracking.engine import BEIJING, close_at, due_date, evaluate, gap, rounded
@@ -75,15 +76,18 @@ def instrument(conn: Connection, code: str, end: dt.date, cutoff: dt.datetime) -
         ):
             continue
         # A close must actually be closed; fetched_at is retained, not rewritten.
-        if close_at(row.trade_date) > cutoff:
+        if close_at(row._mapping["trade_date"]) > cutoff:
             continue
+        amount = row._mapping["amount"]
         bars.append(
             {
-                "trade_date": row.trade_date.isoformat(),
+                "trade_date": row._mapping["trade_date"].isoformat(),
                 **{key: str(row._mapping[key]) for key in ["open", "high", "low", "close"]},
-                "amount": str(row.amount) if row.amount is not None else None,
-                "first_seen_at": row.fetched_at.isoformat(),
-                "is_final": True,
+                "amount": str(amount) if amount is not None else None,
+                "first_seen_at": row._mapping["fetched_at"].isoformat(),
+                "is_final": is_final_daily_bar(
+                    row._mapping["trade_date"], row._mapping["fetched_at"]
+                ),
             }
         )
     return {
