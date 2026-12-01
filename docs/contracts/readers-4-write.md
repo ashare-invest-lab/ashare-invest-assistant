@@ -160,7 +160,7 @@ HTTP 和快照共用基于 `Connection` 的只读批量查询。每次用认证�
 各通道本次许可、实际额度和排程频率 **未验证（U2）**。运维先核本人授权的端点、档位和计费权重，读取共享余额与例行／实时预留，再按最小必要窗口估请求数和成本。批准后的预算取授权上限、端点限制、证书余量及共享剩余额度中的最严者，逐次扣额，小批串行，让路例行和实时。额度未知或拟超支时不发。名单批次额度仅属名单，T003 档位记载只作核对依据。见 `docs/contracts/daily-lists-batch.md:5`、`docs/contracts/daily-lists-batch.md:20`、`src/backend/app/ingest/core.py:268`、`docs/mairui-fit-matrix.md:72`；见 daily-report-inputs.md §E③、U02，#617 分支（`docs/contracts/daily-report-inputs.md:214`、`docs/contracts/daily-report-inputs.md:223`、`docs/contracts/daily-report-inputs.md:234`）。
 
 - **共享暂停（t692／#590）**。103／HTTP 429 或频率型 503 当批即停，记未发送余项及暂停原因，通过共享链路持久化暂停，其他使用同一许可的采集遵守该暂停。本方案的例行采集不因这些响应写永久 HALT。403 仅限该接口，102 停用证书，101 按额度规则，普通 5xx／超时走共享熔断；暂停无法持久化时拒绝续采。依据 `docs/contracts/daily-lists-batch.md:22`。主线已见响应分类与持久化实现，不能据此认定新任务已经接入。见 `src/backend/app/ingest/upstream.py:35`、`src/backend/app/ingest/upstream.py:81`、`src/backend/app/ingest/egress.py:535`、`src/backend/app/ingest/egress.py:737`。
-- **日线 HALT 边界**。`mairui-daily-bars.HALTED` 是日线路径默认标志，例行日线有自己的标志；共享 `mairui_get` 检查调用方传入的 STOP/HALT，日线契约另规定其批次停机及人工恢复。名单契约明确与日线链路分开。架构师 G-ARCH-1130-HALT-SCOPE 已裁定：`mairui-daily-bars.HALTED` 与 `mairui-daily-bars-routine.HALTED` 是**日线数据域**闩，按例行／非例行域生效，不按端点或账本名区分；`mairui-daily.HALTED` 与 `probes/results/STOP` 是共享出口闩，`mairui_get` 只看调用方传入的 stop/halt 路径（`src/backend/app/ingest/daily_lists.py:45`、`src/backend/app/ingest/daily_lists.py:46`、`src/backend/app/ingest/daily_bars.py:57`、`src/backend/app/ingest/daily_bars.py:58`、`src/backend/app/ingest/egress.py:595`）。据此建议：四表与板块新链必须传入共享 STOP 与共享 HALT 并遵守共享暂停；是否另设本数据域闩、日线域闩是否也拦新链，待 D3 裁定（U3）。裁定前禁止以换入口绕过既有停机，上线前用假传输确认范围，禁止自动清除任何 HALT。见 `src/backend/app/ingest/daily_bars.py:57`、`src/backend/app/ingest/daily_bars.py:434`、`src/backend/app/ingest/daily_bars.py:534`、`src/backend/app/ingest/egress.py:595`、`docs/contracts/daily-bars-source.md:656`、`docs/contracts/daily-lists-batch.md:5`、`docs/contracts/C2-successors.md:53`。
+- **日线 HALT 边界**。`mairui-daily-bars.HALTED` 是日线路径默认标志，例行日线有自己的标志；共享 `mairui_get` 检查调用方传入的 STOP/HALT，日线契约另规定其批次停机及人工恢复。名单契约明确与日线链路分开。架构师 G-ARCH-1130-HALT-SCOPE 已裁定：`mairui-daily-bars.HALTED` 与 `mairui-daily-bars-routine.HALTED` 是**日线数据域**闩，按例行／非例行域生效，不按端点或账本名区分；`mairui-daily.HALTED` 与 `probes/results/STOP` 是共享出口闩，`mairui_get` 只看调用方传入的 stop/halt 路径（`src/backend/app/ingest/daily_lists.py:45`、`src/backend/app/ingest/daily_lists.py:46`、`src/backend/app/ingest/daily_bars.py:57`、`src/backend/app/ingest/daily_bars.py:58`、`src/backend/app/ingest/egress.py:595`）。D3（已裁，编排者 12-01 22:32）：每条新数据链（四表、板块）各设自己的域闩，同时遵守共享 STOP（`probes/results/STOP`）、共享 `mairui-daily.HALTED` 与共享暂停（#590）；不得以换入口、换账本名或换数据集名绕过任何既有停机；清除任何闩仍须人类本人确认。上线前用假传输确认范围，禁止自动清除任何 HALT。见 `src/backend/app/ingest/daily_bars.py:57`、`src/backend/app/ingest/daily_bars.py:434`、`src/backend/app/ingest/daily_bars.py:534`、`src/backend/app/ingest/egress.py:595`、`docs/contracts/daily-bars-source.md:656`、`docs/contracts/daily-lists-batch.md:5`、`docs/contracts/C2-successors.md:53`。
 
 ### 2.2 逐表来源和预算口径
 
@@ -349,7 +349,7 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 
 - **许可归属**：每行带 `source text NOT NULL`、`source_licence_id uuid NOT NULL`（FK `app.user_data_licences.id`）。读方每次按认证用户和请求时刻解析当前 active 证书，只读 `source='mairui' AND source_licence_id = <当前 active 证书>` 的行；旧证书行、他人行、无归属旧表（`market.fund_flows` 等）一律不读，结果按 `data_licence_unavailable` / `no_source` 返回。口径同 `src/backend/app/marketdata/owned_daily_read.py:42`。证书 UUID 不出响应。
 - **单位**：金额一律**元**（CNY，不用万元），数量一律**股**（不用手），比例为百分数。源单位未核实的字段标「未验证」，此时规范化列留 `NULL`、原值只留审计凭据；核实后在入库时**只换算一次**（`Decimal`），读方不再换算。
-- **可见时点 `available_at`**（财务、因子沿用列名 `available_from`，语义相同）：取 `max(源发布时刻（有源且可证时）, fetched_at, 表的业务门槛)`。没有可证的源发布时刻就取 `fetched_at`；**不得**用交易日、报告期或公告日（日期）当作可见时点；任何情况下不早于 `fetched_at`。
+- **可见时点 `available_at`**（财务、因子沿用列名 `available_from`，语义相同）：取 `max(源发布时刻（有源且可证时）, fetched_at, 表的业务门槛)`。可见时点公式（已裁，编排者 12-01 22:32）；源发布时刻缺失或不可证时取 `max(fetched_at, 表的业务门槛)`，并在回执中标「未验证」；**不得**用交易日、报告期或公告日（日期）当作可见时点；任何情况下不早于 `fetched_at`。
 - **修订**：一律追加版本行（`revision` 递增，`payload_hash` 区分内容），不覆盖、不删除旧版。
 - **PIT 选版**：对每个业务键，读方取 `available_at <= 截止时点` 的最新版本（按 `available_at DESC, revision DESC`）。HTTP 截止＝请求时刻（财务 `as_of` 再收窄）；日报截止＝快照截止 T。补采行只进 `fetched_at` 之后的快照。
 - **空值**：缺行、缺分量、单位未证 → `null`，不当 0。
@@ -368,17 +368,18 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 - 有效 K：窗口内有成交的开市日。有效 K **< 15 → `null`**；任一有成交日缺资金流行或缺任一所需分量 → 整体 **`null`**（不当 0）。见 `docs/strategies/feature_spec.md:291`–`docs/strategies/feature_spec.md:296`。
 - 每个参与日须为定稿版且 `available_at <= 截止`；单位与盘后定稿时刻核实前（#617 §5.4 Q-S6），F21 保持硬缺口。完整公式与验收以 daily-report-inputs.md §2.1（#617 分支）为准。
 
-## 5. 待裁定
+## 5. 裁定项（D1、D3、D8 已裁，编排者 12-01 22:32；其余待裁）
 
 | 编号 | 问题 | 建议 |
 | --- | --- | --- |
-| D1 | 新表命名、与 #617 §E③ 旧表名和快照存证的关系 | 采用本方案独立版本表，由架构师同步 #617 的实现落点；日报仍只消费本人冻结快照，保留来源版本与回执指针。 |
+| D1 | 新表命名、与 #617 §E③ 旧表名和快照存证的关系 | **已裁（已裁，编排者 12-01 22:32）**：以 #622 新表名（`market.*_versions`）为准；#617 §E③ 的旧表名由架构师另在 #617 修订，实施时不做映射。日报仍只消费本人冻结快照，保留来源版本与回执指针。 |
 | D2 | 可见时点凭证及授权撤销竞态 | 后端选择可核的提交／发布凭证，测试迟提交、并发重跑、撤销与队列重放。缺证版本不可读。保留合格旧回执用于重放。 |
-| D3 | 新链与日线域 HALT 的关系 | 建议：新链一律传共享 STOP／`mairui-daily.HALTED` 并遵守共享暂停；日线域闩不拦非日线数据集，但每个新数据集各设本域文件闩，且禁止以换入口、换账本名或换数据集名绕过日线域既有停机。开启排程前用假传输锁定矩阵。 |
+| D3 | 新链与日线域 HALT 的关系 | **已裁（已裁，编排者 12-01 22:32）**：每条新数据链各设自己的域闩，同时遵守共享 STOP 和共享暂停（#590），不得换名绕过；清任何闩仍须人类确认。开启排程前用假传输锁定矩阵。 |
 | D4 | 首轮授权、调用上界及回执留存 | 由运维按 §2.1 提逐端点加权预算、范围、刷新及私人证据留存方案，用户批准真实调用后才执行。 |
 | D5 | 资金流定稿与财务重述判据 | 资金流要求逐日定稿证据和可复核单位，财务要求有披露、身份及重述链。业务或元数据冲突时保留缺口交源核验。 |
 | D6 | 因子集、公告身份与 F23 正式发布 | 因子合法集、分类与单位由研究和架构登记；公告分页时点与日期投影由后端裁定，F23 按 #617 原节独立验收。 |
 | D7 | 行业/概念身份、历史与指数源 | 策略研究和运维先核分类树、板块代码与授权指数身份。F27 沿用中证全指，缺源保留空值；板块资金接口仅按已证分类出值。 |
+| D8 | 可见时点公式 | **已裁（已裁，编排者 12-01 22:32）**：`available_at = max(源发布时刻, fetched_at, 表业务门槛)`；源发布时刻缺失时取另两项较大值并标「未验证」（§4.4、§2.4 ③）。 |
 
 ## 6. 未验证清单
 
@@ -386,7 +387,7 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 | --- | --- |
 | U1 | 四表测试库零行报告未在本轮复测；各目标环境的旧行、依赖与容量及新表迁移锁影响，正式写入、正常页面及生产验收均 **未验证**。 |
 | U2 | 本次本人端点许可、调用批准、档位、共享剩余额度、端点权重、请求上限、排程和恢复频率 **未验证**。见 daily-report-inputs.md U02，#617 分支（`docs/contracts/daily-report-inputs.md:234`）。 |
-| U3 | 新任务与 `mairui-daily-bars.HALTED` 的文件级作用域交集、任务接入共享暂停后的跨进程表现 **未验证**。 |
+| U3 | 闩作用域已由 D3 裁定；各新链接入共享 STOP／共享暂停后的跨进程表现 **未验证**，上线前用假传输确认。 |
 | U4 | 资金流生产字段映射、原始金额单位、分档阈值、占比分母、历史深度、实际更新与定稿时刻、逐日定稿及更正凭据 **未验证**。见 daily-report-inputs.md U06，#617 分支（`docs/contracts/daily-report-inputs.md:238`）。 |
 | U5 | 财务报告及股本实际覆盖、刷新、披露首见、发行人／股份类别映射、历史重述和可比链、币种单位及完整字段映射（含经营现金流累计口径） **未验证**。见 daily-report-inputs.md U12，#617 分支（`docs/contracts/daily-report-inputs.md:244`）。 |
 | U6 | 供应商真实因子集、分类、单位／排名、刷新、历史深度和历史 PIT 以及版本修订令牌 **未验证**。 |
