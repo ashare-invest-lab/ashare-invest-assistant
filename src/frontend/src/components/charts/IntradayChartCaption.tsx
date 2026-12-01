@@ -1,3 +1,4 @@
+import type { VolumeUnit } from '../../api/barsRequest';
 import type { Bar } from '../../api/types';
 import { fmtClock, fmtPrice } from '../../lib/format';
 
@@ -6,10 +7,10 @@ type CaptionBar = Pick<Bar, 't' | 'close'> & {
   amount: Bar['amount'] | null;
 };
 
-export function IntradayChartCaption({ bars, securityType, volumeUnit = '股' }: {
+export function IntradayChartCaption({ bars, securityType, volumeUnit = '单位待核' }: {
   bars: readonly CaptionBar[];
   securityType?: string | null;
-  volumeUnit?: '股';
+  volumeUnit?: VolumeUnit;
 }) {
   // 契约的 t 统一带 +08:00，可直接按字符串取最新 bar。
   const last = bars.reduce<CaptionBar | undefined>((latest, bar) => !latest || bar.t >= latest.t ? bar : latest, undefined);

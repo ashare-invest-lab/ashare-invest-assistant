@@ -106,7 +106,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
         ) : null}
         {asOf ? <span className="muted small mono" data-testid="min1-as-of" title={`${asOf.title}（北京时间）`}>　{asOf.text}</span> : null}
       </div>
-      {minuteBars ? <IntradayChartCaption bars={minuteBars.items} securityType={securityTypeOf(row)} /> : null}
+      {minuteBars ? <IntradayChartCaption bars={minuteBars.items} securityType={securityTypeOf(row)} volumeUnit={minuteBars.volumeUnit} /> : null}
       {minuteBars && minuteBars.gaps.length > 0 ? (
         <div className="chart-title">
           <GapNote status={minuteBars.data_status} gaps={minuteBars.gaps} asOf={minuteBars.data_as_of} testId="chart-gap-note" />

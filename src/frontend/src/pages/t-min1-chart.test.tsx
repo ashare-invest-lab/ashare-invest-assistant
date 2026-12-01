@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import { QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
-import { qk } from '../api/queries';
+import { USE_MIN1_API } from '../api/min1Bars';
 import type { Bar, BarsResponse, TerminalRow } from '../api/types';
 import { makeQueryClient } from '../app/queryClient';
 import { ChartPanel } from '../features/terminal/ChartPanel';
@@ -11,6 +11,11 @@ import { dayMinutes } from '../lib/market';
 import { server } from '../mocks/server';
 import { PriceChartPanel } from './stock/PriceChartPanel';
 
+const source = vi.hoisted(() => ({ useApi: true }));
+vi.mock('../api/min1Bars', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../api/min1Bars')>();
+  return { ...original, get USE_MIN1_API() { return source.useApi; } };
+});
 vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
 vi.mock('../components/charts/IntradayChart', () => ({
   IntradayChart: ({ bars, allMinutes, empty }: { bars: Bar[]; allMinutes: string[]; empty: ReactNode }) =>
@@ -21,6 +26,8 @@ vi.mock('../components/charts/IntradayChart', () => ({
 
 const code = '999993.SH';
 const tradeDate = '2042-03-18';
+const shareHeaders = { 'X-Volume-Unit': 'share' };
+const terminalMinuteKey = (date = '') => ['terminal-min1-bars', code, USE_MIN1_API, date];
 const latest: Bar = {
   t: `${tradeDate}T09:34:00+08:00`, open: '12.4', high: '12.6', low: '12.4', close: '12.5',
   pre_close: null, volume: '12345', amount: '154312.5', avg_price: null, is_final: false,
@@ -72,7 +79,7 @@ it('分时标题按 t 取交易日、末价和北京时间，量额原值带单�
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [latest, earlier], data_status: 'partial', data_as_of: latest.t,
     gaps: [{ key: `bars.${code}.1m`, reason: 'no_source', message: '缺 2 分钟' }],
-  }));
+  }, { headers: shareHeaders }));
   openMinute();
   expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
   expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.50$/);
@@ -96,21 +103,38 @@ it('分时响应带 X-Volume-Unit: share 时只显示股', async () => {
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
 });
 
-it('终端分时未知单位回退为股，304 读取当次单位头并复用量额', async () => {
-  const key = qk.bars(code, '1m', 'none');
-  const etag = 'W/"test-minute-bars"';
+it('个股分时响应头单位未知时显示单位待核', async () => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
-  }, { headers: { ETag: etag, 'X-Volume-Unit': 'unknown' } }));
+  }, { headers: { 'X-Volume-Unit': 'unknown' } }));
+  openMinute();
+  expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-volume').parentElement).toHaveTextContent('成交量 12345 单位待核');
+});
+
+it.each([
+  { scenario: '无头', unitHeader: null },
+  { scenario: '空头', unitHeader: '' },
+  { scenario: 'unknown', unitHeader: 'unknown' },
+])('终端分时 $scenario 显示单位待核，304 读取当次单位头并复用量额', async ({ unitHeader }) => {
+  const key = terminalMinuteKey();
+  const etag = 'W/"test-minute-bars"';
+  const headers = new Headers({ ETag: etag });
+  if (unitHeader !== null) headers.set('X-Volume-Unit', unitHeader);
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+  }, { headers }));
   const { client } = renderPanel(<ChartPanel row={row} suggestion={undefined} />);
-  expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
-  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: undefined });
+  expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
+  expect(screen.getByTestId('intraday-last-volume').parentElement).toHaveTextContent('成交量 12345 单位待核');
+  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '单位待核' });
 
   serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': 'ShArE' } }));
   await act(() => client.invalidateQueries({ queryKey: key }));
 
   expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '股', items: [latest] });
-  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  await waitFor(() => expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/));
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
   expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^154312\.5$/);
 });
@@ -128,6 +152,28 @@ it('终端末根量额为 null 时显示破折号，单位保留，按 bar 日�
   const amount = screen.getByTestId('intraday-last-amount');
   expect(amount).toHaveTextContent(/^—$/);
   expect(amount.parentElement).toHaveTextContent('成交额 — 元');
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
+});
+
+it('分时空白量额显示破折号，真实零量额显示 0', async () => {
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [{ ...latest, volume: '  ', amount: '' }],
+    data_status: 'fresh', data_as_of: latest.t,
+  }));
+  const first = renderPanel(<PriceChartPanel code={code} />);
+  fireEvent.click(within(screen.getByTestId('price-chart')).getByText('分时'));
+  expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^—$/);
+  expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^—$/);
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
+  first.unmount();
+
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [{ ...latest, volume: '0', amount: '0' }],
+    data_status: 'fresh', data_as_of: latest.t,
+  }, { headers: { 'X-Volume-Unit': '  ShArE  ' } }));
+  openMinute();
+  expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^0$/);
+  expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^0$/);
   expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
 });
 
@@ -152,7 +198,7 @@ it.each([
 it('终端 1m 空态显示 E5 未采集', async () => {
   serveMinute(() => emptyMinute('no_source', '暂无可见行'));
   renderPanel(<ChartPanel row={row} suggestion={undefined} />);
-  expect(await screen.findByTestId('chart-empty')).toHaveTextContent(/^未采集$/);
+  expect(within(await screen.findByTestId('min1-empty')).getByText('未采集', { exact: true })).toBeVisible();
   expect(screen.queryByTestId('intraday-last-close')).not.toBeInTheDocument();
 });
 
@@ -190,29 +236,29 @@ it('终端 ChartPanel 分时 HTTP 404 只显示加载失败', async () => {
   serveMinute(notFoundMinute);
   const { client } = renderPanel(<ChartPanel row={row} suggestion={undefined} />);
   expect(await screen.findByTestId('min1-error')).toHaveTextContent(/^分时加载失败$/);
-  const query = client.getQueryState(qk.bars(code, '1m', 'none'));
+  const query = client.getQueryState(terminalMinuteKey());
   expect(query?.error).toMatchObject({ status: 404, code: 'NOT_FOUND' });
   expect(query?.data).toBeUndefined();
   expectNoMinuteChart();
-  expect(screen.queryByTestId('chart-empty')).not.toBeInTheDocument();
+  expect(screen.queryByTestId('min1-empty')).not.toBeInTheDocument();
   expect(screen.queryByTestId('chart-gap-note')).not.toBeInTheDocument();
   expect(screen.queryByText(/未采集|无授权|未开盘|停牌/)).not.toBeInTheDocument();
 });
 
 it('终端 ChartPanel 分时重新请求 HTTP 404 时隐藏已缓存的图', async () => {
-  serveMinute(() => HttpResponse.json(closedMinute(code, '12.50')));
+  serveMinute(() => HttpResponse.json(closedMinute(code, '12.50'), { headers: shareHeaders }));
   const { client } = renderPanel(<ChartPanel row={row} suggestion={undefined} {...closed} />);
   expect(await screen.findByTestId('intraday')).toBeInTheDocument();
 
   serveMinute(notFoundMinute);
-  await act(() => client.invalidateQueries({ queryKey: qk.bars(code, '1m', 'none') }));
+  await act(() => client.invalidateQueries({ queryKey: terminalMinuteKey(tradeDate) }));
 
   expect(await screen.findByTestId('min1-error')).toHaveTextContent(/^分时加载失败$/);
   expectNoMinuteChart();
 });
 
 it('终端正常收盘显示交易日、末价、北京时间与量单位', async () => {
-  serveMinute(() => HttpResponse.json(closedMinute(code, '12.50')));
+  serveMinute(() => HttpResponse.json(closedMinute(code, '12.50'), { headers: shareHeaders }));
   renderPanel(<ChartPanel row={row} suggestion={undefined} {...closed} />);
   expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
   expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.50$/);
@@ -220,10 +266,10 @@ it('终端正常收盘显示交易日、末价、北京时间与量单位', asyn
   expect(time).toHaveTextContent(/^15:00$/);
   expect(time).toHaveAttribute('title', `${tradeDate} 15:00`);
   expect(time.parentElement).toHaveTextContent('北京时间 15:00');
-  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent('股');
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
   expect(screen.getByTestId('intraday')).toBeInTheDocument();
   expect(screen.queryByTestId('min1-status')).not.toBeInTheDocument();
-  expect(screen.queryByTestId('chart-empty')).not.toBeInTheDocument();
+  expect(screen.queryByTestId('min1-empty')).not.toBeInTheDocument();
   expect(screen.queryByText(/停牌|未开盘/)).not.toBeInTheDocument();
 });
 
@@ -232,7 +278,9 @@ it('终端切换五只证券时显示同一交易日、各自末价与量单位'
     ['999981.SH', '11.51'], ['999982.SH', '12.52'], ['999983.SH', '13.53'],
     ['999984.SH', '14.54'], ['999985.SH', '15.55'],
   ]);
-  serveMinute((securityCode) => HttpResponse.json(closedMinute(securityCode, prices.get(securityCode)!)), [...prices.keys()]);
+  serveMinute((securityCode) => HttpResponse.json(
+    closedMinute(securityCode, prices.get(securityCode)!), { headers: shareHeaders },
+  ), [...prices.keys()]);
   const { rerender } = renderPanel(<ChartPanel row={undefined} suggestion={undefined} {...closed} />);
 
   for (const [securityCode, price] of prices) {
@@ -240,7 +288,7 @@ it('终端切换五只证券时显示同一交易日、各自末价与量单位'
     expect(screen.queryByTestId('intraday-last-close')).not.toBeInTheDocument();
     expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
     expect(screen.getByTestId('intraday-last-close').textContent).toBe(price);
-    expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent('股');
+    expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
   }
 });
 
@@ -250,7 +298,7 @@ it('终端真停牌显示停牌和 suspended 证据', async () => {
     ...response, freq: '1m', gaps: [{ key: `bars.${code}.1m.${tradeDate}`, reason: 'suspended', message }],
   }));
   renderPanel(<ChartPanel row={row} suggestion={undefined} {...closed} />);
-  expect(await screen.findByTestId('chart-empty')).toHaveTextContent(/^停牌$/);
+  expect(within(await screen.findByTestId('min1-empty')).getByText('停牌', { exact: true })).toBeVisible();
   expect(screen.getByTestId('min1-status')).toHaveTextContent('不可用');
   expect(screen.getByTestId('chart-gap-note')).toBeVisible();
   expect(screen.getByTestId('chart-gap-note')).toHaveTextContent(message);
@@ -261,7 +309,7 @@ it('终端无源显示未采集和 no_source 证据', async () => {
   const message = '行情读取源尚未接入';
   serveMinute(() => emptyMinute('no_source', message));
   renderPanel(<ChartPanel row={row} suggestion={undefined} {...closed} />);
-  expect(await screen.findByTestId('chart-empty')).toHaveTextContent(/^未采集$/);
+  expect(within(await screen.findByTestId('min1-empty')).getByText('未采集', { exact: true })).toBeVisible();
   expect(screen.getByTestId('chart-gap-note')).toBeVisible();
   expect(screen.getByTestId('chart-gap-note')).toHaveTextContent(message);
   expect(screen.queryByText(/停牌|未开盘/)).not.toBeInTheDocument();
@@ -273,7 +321,7 @@ it('终端盘中 E7 分时已过期时保留交易日、末价与量单位', asy
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', pre_close: '12.10', data_status: 'stale', data_as_of: latest.t,
     items: dayMinutes(tradeDate).slice(0, 4).map((t) => t === latest.t ? latest : { ...earlier, t }),
-  }));
+  }, { headers: shareHeaders }));
   const freshRow: TerminalRow = {
     ...row, data_status: 'fresh', data_as_of: serverTime,
     quote: { price: '12.63', change_pct: null, amount: null, t: serverTime },
@@ -283,7 +331,7 @@ it('终端盘中 E7 分时已过期时保留交易日、末价与量单位', asy
   expect(screen.getByTestId('quote-head')).toHaveTextContent('最新');
   expect(screen.getByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
   expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.50$/);
-  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent('股');
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
   expect(screen.getByTestId('intraday')).toBeInTheDocument();
   expect(screen.queryByText(/停牌|未开盘/)).not.toBeInTheDocument();
 });
@@ -292,7 +340,7 @@ it('终端分时 E6 显示部分缺失和缺口说明', async () => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', pre_close: '12.10', items: [earlier, latest], data_status: 'partial', data_as_of: latest.t,
     gaps: [{ key: `bars.${code}.1m.${tradeDate}T09:32/09:33`, reason: 'no_source', message: '缺 2 分钟' }],
-  }));
+  }, { headers: shareHeaders }));
   renderPanel(<ChartPanel row={row} suggestion={undefined} tradeDate={tradeDate} serverTime={`${tradeDate}T09:35:00+08:00`} session="morning" />);
   expect(await screen.findByTestId('min1-status')).toHaveTextContent('部分缺失');
   expect(screen.getByTestId('chart-gap-note')).toHaveTextContent('缺 2 分钟');
