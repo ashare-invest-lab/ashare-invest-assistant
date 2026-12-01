@@ -36,6 +36,7 @@ from app.marketdata import daily_bars as market
 from app.marketdata.daily_bars_outbox import enqueue
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP, cap_available
 from sqlalchemy import delete, insert, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from tests.backend.unit.test_daily_bars_consumer_c2 import GRANT
 from tests.backend.unit.test_daily_bars_consumer_c2 import world as c2_world  # noqa: F401
@@ -412,7 +413,7 @@ def test_write_gate_rechecked_after_response_keeps_the_page_partial(bj_world, mo
     assert runs[0][1]["blocked"] == 1 and runs[0][1]["raw_payload_id"]
 
 
-def test_bj_counts_in_shared_history_bucket_and_yields_to_realtime(bj_world):
+def test_bj_counts_in_shared_history_bucket_and_yields_to_realtime(bj_world, monkeypatch):
     world = bj_world
     world.clock = dt.datetime.combine(D4, dt.time(6, 58), dt.UTC)
     normal = _reply(world, FIRST, D1, D2, D1, D2)
@@ -421,8 +422,14 @@ def test_bj_counts_in_shared_history_bucket_and_yields_to_realtime(bj_world):
     world.responses[realtime] = (200, [])
 
     rc, report = world.run(FIRST)
-    assert rc == 1 and report["stop_reason"] == "higher_priority_pending"
-    assert report["reserved"] == "0" and world.calls == [] and _facts(world) == ([], [])
+    assert rc == 0 and report["deferred_reason"] == "higher_priority_pending"
+    assert dt.datetime.fromisoformat(report["retry_at"]) == dt.datetime.combine(
+        D4, dt.time(7), dt.UTC,
+    )
+    assert report["stop_reason"] == "" and report["reserved"] == "0"
+    assert world.calls == [] and _facts(world) == ([], [])
+    with world.engine.connect() as conn:
+        assert conn.execute(select(mairui_egress_limits.c.scope)).all() == []
 
     with egress.single_egress(world.engine) as lease:
         assert lease is not None
@@ -435,6 +442,18 @@ def test_bj_counts_in_shared_history_bucket_and_yields_to_realtime(bj_world):
         )
     assert reply.status == 200 and world.calls == [realtime]
     world.clock = NOW
+
+    def store_unavailable(*_args):
+        raise SQLAlchemyError("synthetic ledger error")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(egress_limiter, "mark_wire", store_unavailable)
+        rc, report = world.run(FIRST)
+    assert rc == 0 and report["deferred_reason"] == "shared_limiter_unavailable"
+    assert report["stop_reason"] == "" and report["reserved"] == "0"
+    assert world.calls == [realtime] and _facts(world) == ([], [])
+    assert not any(path.exists() for path in (world.stops.shared, world.stops.listed))
+
     rc, report = world.run(FIRST)
     assert rc == 0 and report["reserved"] == report["settled"] == "2"
     assert world.calls == [realtime, normal, adjusted]
@@ -457,7 +476,9 @@ def test_same_day_pending_routine_takes_priority(bj_world):
             grant_reader=lambda _: world.grant,
         ) == 1
     rc, report = world.run()
-    assert rc == 1 and report["stop_reason"] == "routine_pending"
+    assert rc == 0 and report["deferred_reason"] == "higher_priority_pending"
+    assert report["stop_reason"] == ""
+    assert dt.datetime.fromisoformat(report["retry_at"]) == NOW + dt.timedelta(seconds=1)
     assert report["reserved"] == "0" and world.calls == [] and _facts(world) == ([], [])
 
 

@@ -44,6 +44,9 @@ from app.workers import ingest as ingest_worker
 from app.workers import jobs
 
 FINAL_CUTOFF = dt.time(17, 45)
+_DEFERRED = frozenset({
+    "higher_priority_pending", "shared_pause", "shared_rate_limited", "shared_limiter_unavailable",
+})
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,8 @@ class Totals:
     blocked: int = 0
     missing: int = 0
     stop_reason: str = ""
+    deferred_reason: str = ""
+    retry_at: dt.datetime | None = None
 
 
 def _grant(conn: Connection, now: dt.datetime) -> daily_bars.DailyBarsGrant | None:
@@ -171,14 +176,16 @@ class _Collector:
             current = daily_bars.read_daily_bars_grant(now=now, user_id=grant.user_id)
             if not _authorized(conn, scope, current, now):
                 raise BjRefusedError("data_licence_unavailable")
-            if delayed_until(conn, now, "backfill", len(page.days)):
-                raise BjRefusedError("history_window_deferred")
+            if until := delayed_until(conn, now, "backfill", len(page.days)):
+                raise egress.EgressDenied("higher_priority_pending", until=until)
             pending = ITEMS.where(
                 outbox.c.kind == daily_bars.KIND, outbox.c.trade_date == local.date(),
                 outbox.c.batch_kind == "daily", outbox.c.status.in_(("pending", "running")),
             )
             if any(routine(conn, row) for row in conn.execute(pending).mappings()):
-                raise BjRefusedError("routine_pending")
+                raise egress.EgressDenied(
+                    "higher_priority_pending", until=now + dt.timedelta(seconds=1),
+                )
         self.stops.check()
         if not daily_bar_write_allowed(page.code):
             raise BjRefusedError("bj_write_gate_closed")
@@ -277,7 +284,18 @@ class _Collector:
                     stats["raw_payload_id"] = str(raw_id)
                 return self.store(page, run_id, stats, result, received_at, totals)
 
-        except (BjRefusedError, egress.EgressDenied, daily_lists.DailyHaltError) as exc:
+        except egress.EgressDenied as exc:
+            if exc.code in _DEFERRED:
+                if run_id is not None:
+                    # Only discard the provisional row from this confirmed unsent call.
+                    with self.engine.begin() as conn:
+                        bj.release_unsent(conn, run_id)
+                    totals.reserved -= 1
+                totals.deferred_reason = exc.code
+                totals.retry_at = exc.until
+                return True
+            reason = exc.code
+        except (BjRefusedError, daily_lists.DailyHaltError) as exc:
             reason = str(exc)
         except Exception:  # noqa: BLE001 - never output database or vendor input
             reason = "daily_bars_bj_failed_no_retry"
@@ -431,7 +449,7 @@ def main(
                 continue
             if collector.collect(page, totals):
                 suppressed = segment
-            if totals.stop_reason:
+            if totals.stop_reason or totals.deferred_reason:
                 break
     except BjRefusedError as exc:
         totals.stop_reason = str(exc)
@@ -440,4 +458,8 @@ def main(
 
     for key in ("reserved", "settled", "inserted", "blocked", "missing", "stop_reason"):
         print(f"{key}={getattr(totals, key)}")
+    if totals.deferred_reason:
+        print(f"deferred_reason={totals.deferred_reason}")
+        if totals.retry_at is not None:
+            print(f"retry_at={totals.retry_at.isoformat()}")
     return int(bool(totals.stop_reason))

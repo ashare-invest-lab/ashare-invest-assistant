@@ -8,7 +8,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import Connection, case, func, insert, select, update
+from sqlalchemy import Connection, case, delete, func, insert, select, update
 
 from app.db.tables.market import (
     daily_bars,
@@ -211,6 +211,17 @@ def reserve(
         ).returning(pipeline_runs.c.id)
     ).scalar_one()
     return run_id, stats
+
+
+def release_unsent(conn: Connection, run_id: uuid.UUID) -> None:
+    """Release the caller's provisional run only after a definitive pre-wire refusal."""
+    removed = conn.execute(delete(pipeline_runs).where(
+        pipeline_runs.c.id == run_id,
+        pipeline_runs.c.step == BJ_HISTORY_STEP,
+        pipeline_runs.c.status == "running",
+    )).rowcount
+    if removed != 1:
+        raise BjRefusedError("bj_unsent_reservation_not_released")
 
 
 def finish(
