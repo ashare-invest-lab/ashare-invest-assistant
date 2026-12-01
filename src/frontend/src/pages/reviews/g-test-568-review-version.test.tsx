@@ -233,4 +233,56 @@ describe('G-TEST-568 复盘修订新版本行为验收', () => {
     ]));
     expect(await within(screen.getByTestId('review-notes')).findByText('第 4 版笔记')).toBeVisible();
   });
+
+  it('r3/B1：双方都改同一字段时，改底保留草稿并显示对方原文', async () => {
+    const user = userEvent.setup();
+    const latest = version(3, '对方改过的最新版笔记', v1.tags);
+    const lessons = '我的冲突笔记';
+    const submissions: ReviewVersionCreate[] = [];
+    let current = reviewBody();
+    server.use(
+      http.get(`${API}/reviews/${REVIEW_ID}`, () => HttpResponse.json(current)),
+      http.get(`${API}/reviews/${REVIEW_ID}/versions`, () => HttpResponse.json({
+        items: current.current_version_no === 1 ? [v1] : [v1, latest],
+        next_cursor: null,
+      })),
+      http.post(`${API}/reviews/${REVIEW_ID}/versions`, async ({ request }) => {
+        const body = await request.json() as ReviewVersionCreate;
+        submissions.push(body);
+        if (submissions.length === 1) {
+          current = reviewBody(latest);
+          return HttpResponse.json({
+            error: { code: 'VERSION_CONFLICT', message: '版本号已变化', details: { current_version_no: 3 }, request_id: 'g568-r3-both-changed' },
+          }, { status: 409 });
+        }
+        current = reviewBody(version(4, body.lessons ?? '', body.tags));
+        return HttpResponse.json(current);
+      }),
+    );
+
+    renderAt(`/reviews/${REVIEW_ID}`);
+    const draft = await openDraft(user);
+    await user.clear(draft.lessons);
+    await user.type(draft.lessons, lessons);
+    await user.click(screen.getByRole('button', { name: '提交新版本' }));
+
+    const conflict = await screen.findByTestId('review-version-conflict-latest');
+    expect(conflict).toHaveTextContent('第 3 版笔记：对方改过的最新版笔记（你和第 3 版都改了，改底后保留你的草稿）');
+    expect(screen.getByLabelText('复盘笔记')).toHaveValue(lessons);
+    expect(screen.getByLabelText('标签')).toHaveValue('起始标签, 保留标签');
+
+    await user.click(await screen.findByRole('button', { name: '改以第 3 版为底' }));
+    expect(screen.getByText('将以当前第 3 版为底修订')).toBeVisible();
+    expect(screen.getByLabelText('复盘笔记')).toHaveValue(lessons);
+    expect(screen.getByTestId('review-version-rebase-note')).toHaveTextContent(
+      '笔记：你和第 3 版都改了，已保留你的草稿；第 3 版的笔记是「对方改过的最新版笔记」，提交将覆盖它，请核对。',
+    );
+
+    await user.click(screen.getByRole('button', { name: '提交新版本' }));
+    await waitFor(() => expect(submissions).toEqual([
+      expect.objectContaining({ base_version_no: 1, lessons, tags: v1.tags }),
+      expect.objectContaining({ base_version_no: 3, lessons, tags: v1.tags }),
+    ]));
+  });
+
 });
