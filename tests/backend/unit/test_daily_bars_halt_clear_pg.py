@@ -939,8 +939,8 @@ def test_cli_relatch_requires_one_id_and_reason_and_is_exclusive(tmp_path: Path)
 def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
     roundtrip_db: HaltClearDB,
 ) -> None:
-    head = expected_main_head(ROOT / "src/backend")
     db = roundtrip_db.engine
+    head = expected_main_head(ROOT / "src/backend")
     with db.begin() as conn:
         assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == head
         owner = _seed_user(conn)

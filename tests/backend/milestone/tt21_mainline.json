@@ -174,8 +174,12 @@
       "sha256_checksum": "b6cf6d04c63ab32892370e364c5203d40ee798e8b213f5476b08cf37edf152fb"
     },
     {
+      "migration_file": "0049_mairui_egress_limits.py",
+      "sha256_checksum": "3d769eb4d3bf976a22d4907ad99cec06ad55e8ee9187b10d4572d5c45ae18b3f"
+    },
+    {
       "migration_file": "0051_adj_factors.py",
-      "sha256_checksum": "093b13d90311696ec5c5cd37c27f47e9076a9f7b6cfc5f13103e744f333e2c57"
+      "sha256_checksum": "acbc5199c78eb4f5edaba8e88014055c0fe20b785807da601529b574c50d7f30"
     }
   ]
 }

@@ -29,6 +29,13 @@ from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
 from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
+from app.ingest.daily_bars_gapfill import (
+    DailyGap,
+    GapfillInputs,
+    booked_today,
+    budget,
+    enqueue_gaps,
+)
 from app.ingest.daily_bars_plan import (
     BEIJING,
     DailyBarsPlanError,
@@ -42,6 +49,7 @@ from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, de
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import daily_bars_seam
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
+from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
@@ -95,7 +103,7 @@ def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None
 def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
                    current: uuid.UUID | None = None, *, uncertain_blocks: bool = True) -> bool:
     return _halted(conn, is_routine, current, uncertain_blocks=uncertain_blocks) or (
-        "recovery" in item["stats"]
+        ("recovery" in item["stats"] or item["stats"].get("auto_gapfill") is True)
         and _halted(conn, not is_routine, current, uncertain_blocks=not is_routine)
     )
 
@@ -275,6 +283,7 @@ def process(
     page_days: int | None = None,
     continue_batches: bool = False,
     skip_blocked: bool = False,
+    gapfill: GapfillInputs | None = None,
 ) -> str:
     """Reserve before HTTP, never replay an uncertain batch, update its original run."""
     if transport is None:
@@ -300,6 +309,10 @@ def process(
             is_routine = routine(conn, item)
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
+            auto = item["stats"].get("auto_gapfill") is True
+            if auto and (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                         or gapfill.held(halt, now)):
+                return "blocked"
             approval = item["stats"].get("recovery")
             call_cap: CallCap | None = item["stats"].get("call_cap")
             held = _held_recovery_plan(item)
@@ -311,6 +324,18 @@ def process(
                 return _finish_with_issue(conn, item, RECOVERY_STOPPED, now)
             codes_filter = item["stats"].get("codes_filter")
             routine_stop = halt_file(halt, True) if approval is not None else None
+            auto_cell = None
+            still_missing = True
+            if auto and item["attempted_at"] is None and now >= _cutoff(item):
+                return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
+            if auto and gapfill is not None and item["attempted_at"] is None:
+                auto_cell = DailyGap.from_intent(item)
+                if auto_cell is None:
+                    return "blocked"
+                needed = gapfill.needed(conn, auto_cell, item_id, now)
+                if needed is None:
+                    return "blocked"
+                still_missing = needed
 
             def scope_valid(conn: Connection, now: dt.datetime) -> bool:
                 return (isinstance(approval, dict) and isinstance(codes_filter, list)
@@ -355,6 +380,8 @@ def process(
             if approval is not None and not scope_valid(conn, now):
                 return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
             if not _authorized(conn, item, read(item["user_id"]), clock()):
+                if auto:
+                    return _finish_with_issue(conn, item, "data_licence_unavailable", clock())
                 if approval is not None:
                     return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, clock())
                 fetcher.persist_halt(halt)
@@ -423,6 +450,10 @@ def process(
         unready: set[str] = set()
 
         def code_ready(conn: Connection, code: str) -> bool:
+            if auto_cell is not None and gapfill is not None and (
+                not still_missing or gapfill.outstanding(conn, auto_cell, item_id) is False
+            ):
+                return True
             if approval is not None:
                 row = conn.execute(select(daily_bars).where(
                     daily_bars.c.trade_date == item["trade_date"], daily_bars.c.adj_type == "none",
@@ -482,9 +513,9 @@ def process(
         def check_db_halt(conn: Connection, *, reserved: bool = False) -> None:
             if not _intent_halted(conn, item, is_routine, item_id):
                 return
+            if reserved and (auto or approval is not None):
+                release_unsent_reservation(conn)
             if approval is not None:
-                if reserved:
-                    release_unsent_reservation(conn)
                 # The existing DB latch already blocks this recovery, without a new file latch.
                 raise DailyBarsPlanError("daily_bars_upstream_halted")
             raise UpstreamHaltError()
@@ -505,6 +536,15 @@ def process(
                 check_db_halt(conn)
                 if approval is not None:
                     check_recovery_send(conn, current, grant, now, additional=1)
+                if auto_cell is not None and gapfill is not None:
+                    needed = gapfill.needed(conn, auto_cell, item_id, now)
+                    if (needed is None or gapfill.held(halt, now)
+                            or booked_today(conn, auto_cell, now) > (
+                                budget(conn, auto_cell, gapfill, now) or 0)):
+                        window_deferred = True
+                        raise HistoryWindowDeferredError()
+                    if not needed:
+                        raise fetcher.PageAlreadyReadyError
                 if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
@@ -512,7 +552,7 @@ def process(
                 if current["status"] != "running" or bool(current["attempted_at"]) != attempted:
                     raise UpstreamHaltError("data_licence_unavailable")
                 if approval is None and not _authorized(conn, current, grant, now):
-                    if manual_history:
+                    if manual_history or auto:
                         raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
                 if call_cap is not None and not _call_cap_available(conn, call_cap):
@@ -552,6 +592,10 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
+                if auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock)):
+                    release_unsent_reservation(conn)
+                    window_deferred = True
+                    raise HistoryWindowDeferredError()
                 try:
                     check_db_halt(conn, reserved=True)
                     if not egress.lease_is_valid(
@@ -579,7 +623,7 @@ def process(
         def send(
             code: str, start: dt.date, end: dt.date
         ) -> tuple[int, DailyBar | DailyBarsResult | None]:
-            nonlocal current_page, window_deferred
+            nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
             if not adapter:
                 reserve()
@@ -595,6 +639,13 @@ def process(
                 # Preserve the uncertain charge without installing a durable HALT.
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
+                if exc.code in {
+                    "higher_priority_pending", "shared_rate_limited", "shared_pause",
+                    "shared_limiter_unavailable",
+                }:
+                    # This unsent page must not pause the licence or higher-priority work.
+                    window_deferred = history_window_deferred = True
+                    raise HistoryWindowDeferredError() from None
                 if approval is not None:
                     audit["recovery_tag_stopped"] = True
                     raise DailyBarsPlanError(RECOVERY_STOPPED) from None
@@ -705,7 +756,7 @@ def process(
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if not cap_finished and "recovery" not in audit and quota_resume:
+            if not auto and not cap_finished and "recovery" not in audit and quota_resume:
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -735,7 +786,10 @@ def process(
                     stop=stop,
                     halt=halt,
                     **(
-                        {"before_send": reserve, "preflight": lambda: reserve(mark=False)}
+                        {
+                            "before_send": reserve, "preflight": lambda: reserve(mark=False),
+                            "priority": Priority.P1 if is_routine else Priority.P2,
+                        }
                         if adapter
                         else {}
                     ),
@@ -769,7 +823,7 @@ def process(
                         status=outcome,
                         finished_at=None if outcome == "pending" else clock(),
                         error_code=RESUME_PENDING
-                        if resume_pending and outcome != "pending"
+                        if not auto and resume_pending and outcome != "pending"
                         else issue,
                     )
                 )
@@ -946,6 +1000,9 @@ def wake_delayed(
         )
         for item in items:
             if _needs_recovery_reapproval(item):
+                continue
+            # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
+            if item["stats"].get("auto_gapfill"):
                 continue
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
@@ -1320,6 +1377,7 @@ def tick(
     stop: Path = LISTS_STOP,
     halt: Path = fetcher.HALT,
     page_days: int | None = None,
+    gapfill: GapfillInputs | None = None,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
@@ -1327,6 +1385,12 @@ def tick(
     try:
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
         _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
+        if gapfill is not None:
+            summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
+                                   stop=stop, halt=halt)
+            if summary.enqueued or summary.early_not_final or summary.quota_unknown:
+                log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d",
+                         summary.enqueued, summary.early_not_final, summary.quota_unknown)
     except OSError:
         return 0
     if redis_client is not None:
@@ -1338,6 +1402,17 @@ def tick(
         for item in conn.execute(pending).mappings():
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
                 continue
+            if item["stats"].get("auto_gapfill"):
+                stamp = fetcher._stamp(clock)
+                if (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                        or gapfill.held(halt, stamp)):
+                    continue
+                if item["attempted_at"] is None and stamp < _cutoff(item):
+                    cell = DailyGap.from_intent(item)
+                    if (cell is None or booked_today(conn, cell, stamp) > (
+                            budget(conn, cell, gapfill, stamp) or 0)
+                            or gapfill.needed(conn, cell, item["id"], stamp) is None):
+                        continue
             scope = routine(conn, item)
             unsent = item["attempted_at"] is None
             held = _held_recovery_plan(item)
@@ -1372,6 +1447,7 @@ def tick(
         page_days=page_days,
         continue_batches=True,
         skip_blocked=True,
+        **({"gapfill": gapfill} if gapfill is not None else {}),
     )
     if scope and result == "failed":
         # A batch can expire at the next send, after the tick first saw it as unsent.
