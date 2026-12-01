@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
 import type { RestrictionCreate } from '../../api/restrictionQueries';
+import type { Restriction } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { errorBody } from '../../mocks/handlerUtils';
@@ -12,7 +13,16 @@ import { RestrictionsPage } from './RestrictionsPage';
 const API = '/api/v1';
 const security = { security_code: '999993.SH', name: '虚构证券甲' };
 const strategy = { id: '00000000-0000-4000-8000-000000000811', name: '虚构策略甲', key: 'fictional-strategy-a' };
-const instance = { id: '00000000-0000-4000-8000-000000000821', name: null, strategy_name: '虚构实例甲' };
+const instance = {
+  id: '00000000-0000-4000-8000-000000000821', strategy_name: '虚构策略甲', name: '虚构证券乙', security_code: '999994.SH',
+};
+const instanceWithoutName = {
+  id: '00000000-0000-4000-8000-000000000822', strategy_name: '虚构策略乙', name: null, security_code: '999995.SH',
+};
+const instanceWithoutSecurity = {
+  id: '00000000-0000-4000-8000-000000000823', strategy_name: '虚构策略丙', name: null, security_code: null,
+};
+const instances = [instance, instanceWithoutName, instanceWithoutSecurity];
 
 function renderPage() {
   return render(<AppProviders client={makeQueryClient(true)}><MemoryRouter><RestrictionsPage /></MemoryRouter></AppProviders>);
@@ -45,8 +55,9 @@ describe('按名称选择限制目标', () => {
 
   beforeEach(() => {
     posts = [];
+    const restrictions: Restriction[] = [];
     server.use(
-      http.get(`${API}/restrictions`, () => HttpResponse.json({ items: [], next_cursor: null, gaps: [] })),
+      http.get(`${API}/restrictions`, () => HttpResponse.json({ items: restrictions, next_cursor: null, gaps: [] })),
       http.get(`${API}/securities/search`, ({ request }) => {
         const q = new URL(request.url).searchParams.get('q');
         return securityResults(q === security.name || q === security.security_code ? [security] : []);
@@ -56,16 +67,21 @@ describe('按名称选择限制目标', () => {
         next_cursor: null,
       })),
       http.get(`${API}/strategy-instances`, () => HttpResponse.json({
-        items: [instance, { ...instance, id: '00000000-0000-4000-8000-000000000822', name: '虚构实例乙' }],
+        items: instances,
         next_cursor: null,
       })),
       http.post(`${API}/restrictions`, async ({ request }) => {
         const body = await request.json() as RestrictionCreate;
         posts.push(body);
-        return HttpResponse.json({
-          ...body, id: '00000000-0000-4000-8000-000000000831', name: null,
-          created_at: '2026-11-21T09:00:00+08:00', removed_at: null, status: 'active', gaps: [],
-        }, { status: 201 });
+        const name = body.target_type === 'instance'
+          ? instances.find(({ id }) => id === body.target_id)?.strategy_name ?? null
+          : null;
+        const restriction: Restriction = {
+          ...body, id: '00000000-0000-4000-8000-000000000831', name,
+          created_at: '2026-11-21T09:00:00+08:00', removed_at: null, status: 'active',
+        };
+        restrictions.push(restriction);
+        return HttpResponse.json({ ...restriction, gaps: [] }, { status: 201 });
       }),
     );
   });
@@ -95,15 +111,24 @@ describe('按名称选择限制目标', () => {
     await waitFor(() => expect(posts).toEqual([expect.objectContaining({ target_type: 'strategy', target_id: strategy.id })]));
   });
 
-  it('按实例显示名筛选并提交实例 UUID，缺名时可用策略名', async () => {
+  it('实例以策略名为主标签，按策略名筛选并提交 UUID，新增后列表同名', async () => {
     const user = userEvent.setup();
     renderPage();
     await chooseSelect('目标类型', '策略实例');
-    const option = await findTarget(user, '实例甲', `${instance.strategy_name} · ${instance.id}`);
-    expect(screen.queryByText(/虚构实例乙/)).not.toBeInTheDocument();
+    await user.click(targetInput());
+    const optionContent = '.ant-select-item-option-content';
+    expect(targetInput()).toHaveAttribute('aria-expanded', 'true');
+    expect(await screen.findByText(`${instance.strategy_name} · ${instance.name}`, { selector: optionContent })).toBeInTheDocument();
+    expect(screen.getByText(`${instanceWithoutName.strategy_name} · ${instanceWithoutName.security_code}`, { selector: optionContent })).toBeInTheDocument();
+    expect(screen.getByText(instanceWithoutSecurity.strategy_name, { selector: optionContent })).toBeInTheDocument();
+
+    await user.type(targetInput(), '策略甲', { skipClick: true });
+    const option = await screen.findByText(`${instance.strategy_name} · ${instance.name}`, { selector: optionContent });
+    expect(screen.queryByText(/虚构策略乙/, { selector: optionContent })).not.toBeInTheDocument();
     await user.click(option);
     await user.click(createButton());
     await waitFor(() => expect(posts).toEqual([expect.objectContaining({ target_type: 'instance', target_id: instance.id })]));
+    expect(await screen.findByRole('cell', { name: `${instance.strategy_name} ${instance.id}` })).toBeVisible();
   });
 
   it('切换目标类型清空证券选择和旧搜索词，重新选择后提交策略 UUID', async () => {

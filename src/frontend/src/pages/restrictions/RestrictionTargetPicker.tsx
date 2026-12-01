@@ -88,9 +88,13 @@ function StrategyTargetPicker(props: SelectionProps) {
 
 function InstanceTargetPicker(props: SelectionProps) {
   const query = useStrategyInstances();
-  const options = query.isError ? [] : (query.data?.items ?? []).map((instance) => {
-    const name = instance.name ?? instance.strategy_name;
-    return { value: instance.id, name, label: `${name} · ${instance.id}` };
+  const options = query.isError ? [] : (query.data?.items ?? []).map(({ id, strategy_name, name, security_code }) => {
+    const securityLabel = name || security_code;
+    return {
+      value: id,
+      name: strategy_name,
+      label: securityLabel ? `${strategy_name} · ${securityLabel}` : strategy_name,
+    };
   });
   return <TargetSelect {...props} options={options} placeholder="搜索策略实例名称" emptyText="无匹配策略实例"
     loading={query.isLoading} error={query.isError ? errorText(query.error) : undefined} />;
