@@ -625,6 +625,7 @@ def process(
         ) -> tuple[int, DailyBar | DailyBarsResult | None]:
             nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
+            previous_position = last_reserved_position
             if not adapter:
                 reserve()
             try:
@@ -643,7 +644,10 @@ def process(
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
                 }:
-                    # This unsent page must not pause the licence or higher-priority work.
+                    # A final shared gate can refuse after before_send booked this auto page.
+                    if auto and last_reserved_position > previous_position:
+                        with engine.connect() as conn:
+                            release_unsent_reservation(conn)
                     window_deferred = history_window_deferred = True
                     raise HistoryWindowDeferredError() from None
                 if approval is not None:
