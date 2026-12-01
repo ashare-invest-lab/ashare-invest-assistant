@@ -121,6 +121,17 @@ describe('F1 可切换分时 mock', () => {
     expect(within(chart).getByText('时间轴 240 根')).toBeVisible();
     expect(onBars).not.toHaveBeenCalled();
   });
+
+  it('默认未切换时按终端交易日生成可画分时，不把其他证券打成空态', async () => {
+    const bars = await readMin1Bars('999995.SH', undefined, false, '2026-11-02');
+    expect(bars.data_status).toBe('fresh');
+    expect(bars.items[0].t).toBe('2026-11-02T09:31:00+08:00');
+    expect(bars.items.at(-1)?.t).toBe('2026-11-02T10:31:00+08:00');
+
+    renderChart('999995.SH', '2026-11-02');
+    const chart = await screen.findByTestId('intraday');
+    expect(chart).toHaveAttribute('data-first-minute', '2026-11-02T09:31:00+08:00');
+  });
 });
 
 it('F4 顶层昨收为空时原样传给图表，涨跌幅显示占位', async () => {

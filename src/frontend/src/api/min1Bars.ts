@@ -113,9 +113,11 @@ export function setMin1Scenario(scenario?: Min1Scenario) {
   mockScenario = scenario;
 }
 
-function mockMin1Bars(code: string): BarsResponse {
-  const name = mockNames.get(code) ?? '';
-  const scenario = name ? mockScenario ?? (code === '999993.SH' ? 'E9' : 'E6') : 'E6';
+function mockMin1Bars(code: string, tradeDate?: string): BarsResponse {
+  // 未切换 scenario 时：999994 走空态 E6；其余（含既有演示代码）按终端交易日生成可画的 E9，避免现有分时标记用例被空态打掉。
+  const scenario = mockScenario ?? (code === '999994.SH' ? 'E6' : 'E9');
+  const date = mockScenario || code === '999993.SH' || code === '999994.SH' ? mockDate : (tradeDate ?? mockDate);
+  const name = mockNames.get(code) ?? (code ? '虚构证券' : '');
   const key = `bars.${code}.1m`;
   const empty: BarsResponse = {
     security_code: code, name, freq: params.freq, adjust: params.adjust,
@@ -126,12 +128,12 @@ function mockMin1Bars(code: string): BarsResponse {
     case 'E1': return { ...empty, gaps: [{ key, reason: 'data_licence_unavailable', message: '无有效行情授权' }] };
     case 'E2': return { ...empty, gaps: [{ key, reason: 'no_source', message: '非交易日，无分钟线' }] };
     case 'E3': return { ...empty, gaps: [{ key, reason: 'not_yet_published', message: '今日尚未开盘' }] };
-    case 'E4': return { ...empty, gaps: [{ key: `${key}.${mockDate}`, reason: 'suspended', message: '当日停牌' }] };
+    case 'E4': return { ...empty, gaps: [{ key: `${key}.${date}`, reason: 'suspended', message: '当日停牌' }] };
     case 'E6': return { ...empty, gaps: [{ key, reason: 'no_source', message: '分钟线尚未采集' }] };
   }
 
   const partial = scenario === 'E7';
-  const clocks = dayMinutes(mockDate).slice(0, 61); // 09:31 至 10:31
+  const clocks = dayMinutes(date).slice(0, 61); // 09:31 至 10:31
   let totalVolume = 0;
   let totalAmount = 0;
   const items: Bar[] = [];
@@ -165,15 +167,15 @@ function mockMin1Bars(code: string): BarsResponse {
     data_status: partial ? 'partial' : scenario === 'E9' ? 'fresh' : 'stale',
     data_as_of: items.at(-1)?.t ?? null,
     gaps: partial ? [
-      { key: `${key}.${mockDate}T09:41/09:45`, reason: 'no_source', message: '缺 5 分钟' },
+      { key: `${key}.${date}T09:41/09:45`, reason: 'no_source', message: '缺 5 分钟' },
       { key: `${key}.pre_close`, reason: 'no_source', message: '上一交易日收盘价不可用' },
     ] : [],
   };
 }
 
-export async function readMin1Bars(code: string, signal?: AbortSignal, useApi = USE_MIN1_API): Promise<BarsResponse> {
+export async function readMin1Bars(code: string, signal?: AbortSignal, useApi = USE_MIN1_API, tradeDate?: string): Promise<BarsResponse> {
   const payload = useApi
     ? await apiGet<unknown>(`/securities/${encodeURIComponent(code)}/bars`, params, signal)
-    : mockMin1Bars(code);
+    : mockMin1Bars(code, tradeDate);
   return adaptMin1Bars(payload);
 }

@@ -39,7 +39,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const code = row?.security_code;
   // T-F21：日 K 按窗口加载（先 120 根，向左拖到边缘再按 before 取更早一页）
   const daily = useBarsWindow(code, 'd', 120);
-  const minute = useTerminalMin1Bars(code, session);
+  const minute = useTerminalMin1Bars(code, session, serverTradeDate);
   const minuteBars = minute.data;
   const cs = useCandidateSignals(code);
 

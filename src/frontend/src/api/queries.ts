@@ -117,9 +117,9 @@ export const useBars = (code: string | undefined, freq: BarFreq) => {
   });
 };
 
-export const useTerminalMin1Bars = (code: string | undefined, session?: string) => useQuery({
-  queryKey: ['terminal-min1-bars', code ?? '', USE_MIN1_API],
-  queryFn: ({ signal }) => readMin1Bars(code!, signal, USE_MIN1_API),
+export const useTerminalMin1Bars = (code: string | undefined, session?: string, tradeDate?: string | null) => useQuery({
+  queryKey: ['terminal-min1-bars', code ?? '', USE_MIN1_API, tradeDate ?? ''],
+  queryFn: ({ signal }) => readMin1Bars(code!, signal, USE_MIN1_API, tradeDate ?? undefined),
   enabled: !!code,
   refetchInterval: min1PollInterval(session, USE_MIN1_API),
 });
