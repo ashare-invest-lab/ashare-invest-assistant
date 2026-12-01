@@ -3,7 +3,7 @@ import { useStreamPolling } from '../app/streamContext';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
-import { MIN1_POLL_MS, readMin1Bars, USE_MIN1_API } from './min1Bars';
+import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
 import type {
   BarsResponse, CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
   SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
@@ -117,11 +117,11 @@ export const useBars = (code: string | undefined, freq: BarFreq) => {
   });
 };
 
-export const useTerminalMin1Bars = (code: string | undefined) => useQuery({
+export const useTerminalMin1Bars = (code: string | undefined, session?: string) => useQuery({
   queryKey: ['terminal-min1-bars', code ?? '', USE_MIN1_API],
   queryFn: ({ signal }) => readMin1Bars(code!, signal, USE_MIN1_API),
   enabled: !!code,
-  refetchInterval: USE_MIN1_API ? MIN1_POLL_MS : false,
+  refetchInterval: min1PollInterval(session, USE_MIN1_API),
 });
 
 export const useSuggestion = (id: string | undefined) =>

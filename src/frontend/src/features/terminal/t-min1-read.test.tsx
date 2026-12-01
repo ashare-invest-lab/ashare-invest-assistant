@@ -2,9 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
-import { readMin1Bars, USE_MIN1_API } from '../../api/min1Bars';
-import type { BarsResponse, TerminalRow } from '../../api/types';
-import { bjToChartTime, fmtTime } from '../../lib/format';
+import { ENUMS } from '../../api/enums';
+import { min1PollInterval, readMin1Bars, setMin1Scenario, USE_MIN1_API, type Min1Scenario } from '../../api/min1Bars';
+import type { BarsResponse, Gap, TerminalRow } from '../../api/types';
+import { fmtClock, fmtTime } from '../../lib/format';
 import { minuteEnds } from '../../lib/market';
 import { server } from '../../mocks/server';
 import { ChartPanel } from './ChartPanel';
@@ -25,30 +26,29 @@ vi.mock('../../components/charts/IntradayChart', () => ({
   IntradayChart: ({ bars, preClose, allMinutes }: {
     bars: BarsResponse['items']; preClose: string | null; allMinutes: string[];
   }) => (
-    <div data-testid="intraday">
+    <div data-testid="intraday" data-pre-close={JSON.stringify(preClose)} data-first-minute={allMinutes[0]}>
       {bars.map((bar) => <time key={bar.t}>{fmtTime(bar.t)}</time>)}
-      <span>昨收 {preClose}</span>
       <span>时间轴 {allMinutes.length} 根</span>
     </div>
   ),
 }));
 
 const code = '999993.SH';
-const emptyCode = '999994.SH';
-const date = '2026-12-01';
+const date = '2041-05-07';
 const barsPath = '/api/v1/securities/:code/bars';
 
-function renderChart(securityCode = code) {
+function renderChart(securityCode = code, tradeDate = date, session = 'morning') {
   const row: TerminalRow = {
-    security_code: securityCode, name: securityCode === code ? '虚构股票甲' : '虚构股票乙',
-    security_type: 'stock', in_watchlist: true, focus: false, quote: null, holding: null, suggestion: null,
-    active_reason_count: 0, max_risk_level: null, data_status: 'unavailable', data_as_of: null,
+    security_code: securityCode, name: '虚构股票', security_type: 'stock',
+    in_watchlist: true, focus: false, holding: null, suggestion: null, active_reason_count: 0, max_risk_level: null,
+    data_status: 'fresh', data_as_of: `${date}T10:31:00+08:00`,
+    quote: { price: '10.04', change_pct: '1.41', amount: '1500', t: `${date}T10:31:00+08:00` },
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
       <MemoryRouter>
-        <ChartPanel row={row} suggestion={undefined} tradeDate={date} />
+        <ChartPanel row={row} suggestion={undefined} tradeDate={tradeDate} session={session} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -62,37 +62,117 @@ function expectOnlyState(state: 'loading' | 'error' | 'empty') {
   expect(screen.queryByTestId('intraday')).not.toBeInTheDocument();
 }
 
-afterEach(() => { source.useApi = undefined; });
-
-it('默认从本地虚构样本读取连续竞价分钟并传给分时图', async () => {
-  const onBars = vi.fn(() => new HttpResponse(null, { status: 500 }));
-  server.use(http.get(barsPath, onBars));
-
-  expect(USE_MIN1_API).toBe(false);
-  const bars = await readMin1Bars(code);
-  expect(bars).toMatchObject({ security_code: code, name: '虚构股票甲', freq: '1m', adjust: 'none', adjust_as_of: null });
-  expect(bars.items).toHaveLength(3);
-  for (const bar of bars.items) {
-    expect(bar.t).toMatch(/^2026-12-01T\d{2}:\d{2}:00\+08:00$/);
-    expect(minuteEnds()).toContain(bar.t.slice(11, 16));
-  }
-  expect(bars.items.map(({ is_final }) => is_final)).toEqual([true, true, false]);
-  expect(bars.items[2].avg_price).toBe('11.333');
-
-  renderChart();
-  const chart = await screen.findByTestId('intraday');
-  expect(within(chart).getByText('2026-12-01 09:31')).toBeVisible();
-  expect(within(chart).getByText('昨收 9.90')).toBeVisible();
-  expect(within(chart).getByText('时间轴 240 根')).toBeVisible();
-  expect(onBars).not.toHaveBeenCalled();
+afterEach(() => {
+  source.useApi = undefined;
+  setMin1Scenario();
 });
 
-it('成功返回空数组时展示缺口原因与消息', async () => {
-  renderChart(emptyCode);
-  const empty = await screen.findByTestId('min1-empty');
-  expect(empty).toHaveTextContent('暂无分时数据');
-  expect(empty).toHaveTextContent('尚未发布（虚构分时数据尚未发布）');
+describe('F1 可切换分时 mock', () => {
+  it('同一读取入口可切换 E1–E9 并返回契约状态和缺口', async () => {
+    const key = `bars.${code}.1m`;
+    const scenarios: { scenario: Min1Scenario; count: number; status: BarsResponse['data_status']; gap?: Partial<Gap> }[] = [
+      { scenario: 'E1', count: 0, status: 'unavailable', gap: { key, reason: 'data_licence_unavailable' } },
+      { scenario: 'E2', count: 0, status: 'unavailable', gap: { key, reason: 'no_source', message: '非交易日，无分钟线' } },
+      { scenario: 'E3', count: 0, status: 'unavailable', gap: { key, reason: 'not_yet_published', message: '今日尚未开盘' } },
+      { scenario: 'E4', count: 0, status: 'unavailable', gap: { key: `${key}.${date}`, reason: 'suspended' } },
+      { scenario: 'E5', count: 61, status: 'stale' },
+      { scenario: 'E6', count: 0, status: 'unavailable', gap: { key, reason: 'no_source', message: '分钟线尚未采集' } },
+      { scenario: 'E7', count: 56, status: 'partial', gap: { key: `${key}.${date}T09:41/09:45`, reason: 'no_source', message: '缺 5 分钟' } },
+      { scenario: 'E8', count: 61, status: 'stale' },
+      { scenario: 'E9', count: 61, status: 'fresh' },
+    ];
+    for (const { scenario, count, status, gap } of scenarios) {
+      setMin1Scenario(scenario);
+      const result = await readMin1Bars(code);
+      expect(result.items, scenario).toHaveLength(count);
+      expect(result.data_status, scenario).toBe(status);
+      expect(result.data_as_of, scenario).toBe(count > 0 ? `${date}T10:31:00+08:00` : null);
+      if (gap) expect(result.gaps[0], scenario).toMatchObject(gap);
+      else expect(result.gaps, scenario).toEqual([]);
+      if (scenario === 'E5') {
+        expect(result.items[1].avg_price).not.toBeNull();
+        expect(result.items[2].volume).toBeNull();
+        expect(result.items.slice(2).every(({ avg_price }) => avg_price === null)).toBe(true);
+      }
+      if (scenario === 'E7') {
+        expect(result.pre_close).toBeNull();
+        expect(result.gaps[1]).toMatchObject({ key: `${key}.pre_close`, reason: 'no_source' });
+        expect(result.items.map(({ t }) => t.slice(11, 16))).toEqual(minuteEnds().slice(0, 61).filter((_, i) => i < 10 || i > 14));
+        expect(result.items.slice(0, 10).every(({ avg_price }) => avg_price !== null)).toBe(true);
+        expect(result.items.slice(10).every(({ avg_price }) => avg_price === null)).toBe(true);
+      }
+      if (scenario === 'E9') {
+        expect(result.items.slice(0, -1).every(({ is_final }) => is_final)).toBe(true);
+        expect(result.items.at(-1)?.is_final).toBe(false);
+        expect(result.items[2].avg_price).toBe('10.013');
+      }
+    }
+  });
+
+  it('默认本地读取不发 bars 请求，盘前按响应交易日绘图', async () => {
+    const onBars = vi.fn(() => new HttpResponse(null, { status: 500 }));
+    server.use(http.get(barsPath, onBars));
+    expect(USE_MIN1_API).toBe(false);
+
+    renderChart(code, '2041-05-08', 'pre_open');
+    const chart = await screen.findByTestId('intraday');
+    expect(chart).toHaveAttribute('data-first-minute', `${date}T09:31:00+08:00`);
+    expect(within(chart).getByText(`${date} 09:31`)).toBeVisible();
+    expect(within(chart).getByText('时间轴 240 根')).toBeVisible();
+    expect(onBars).not.toHaveBeenCalled();
+  });
+});
+
+it('F4 顶层昨收为空时原样传给图表，涨跌幅显示占位', async () => {
+  setMin1Scenario('E7');
+  renderChart();
+  const chart = await screen.findByTestId('intraday');
+  expect(chart).toHaveAttribute('data-pre-close', 'null');
+  const head = within(screen.getByTestId('quote-head'));
+  expect(head.getByText('—')).toBeVisible();
+  expect(head.queryByText(/1\.41%/)).not.toBeInTheDocument();
+});
+
+const emptyScenarios: [Min1Scenario, string][] = [
+  ['E1', '无授权'], ['E2', '非交易日'], ['E3', '未开盘'], ['E4', '停牌'], ['E6', '未采集'],
+];
+it.each(emptyScenarios)('F6 %s 空响应显示%s且不画图', async (scenario, text) => {
+  setMin1Scenario(scenario);
+  renderChart('999994.SH');
+  expect(within(await screen.findByTestId('min1-empty')).getByText(text, { exact: true })).toBeVisible();
   expectOnlyState('empty');
+});
+
+it('F6 显式采集失败的空响应显示采集异常', async () => {
+  setMin1Scenario('E6');
+  const empty = await readMin1Bars(code);
+  source.useApi = true;
+  server.use(http.get(barsPath, () => HttpResponse.json({
+    ...empty, gaps: [{ key: `bars.${code}.1m`, reason: 'upstream_error', message: '虚构采集记录：本次运行失败' }],
+  })));
+  renderChart();
+  expect(within(await screen.findByTestId('min1-empty')).getByText('采集异常', { exact: true })).toBeVisible();
+  expectOnlyState('empty');
+});
+
+it.each([
+  { scenario: 'E7', status: 'partial', label: '部分缺失' },
+  { scenario: 'E8', status: 'stale', label: '已过期' },
+] as const)('F7 $scenario 显示 $status 角标和北京时间', async ({ scenario, status, label }) => {
+  setMin1Scenario(scenario);
+  renderChart();
+  const tag = await screen.findByTestId('min1-status');
+  expect(tag).toBeVisible();
+  expect(tag).toHaveAttribute('data-status', status);
+  expect(tag).toHaveTextContent(label);
+  expect(screen.getByTestId('min1-as-of')).toHaveTextContent(/^10:31$/);
+});
+
+it.each(ENUMS.market_session)('F8 %s 仅 HTTP 模式的指定盘中时段轮询', (session) => {
+  const active = ['morning', 'afternoon', 'closing_auction'];
+  expect(min1PollInterval(session, true)).toBe(active.includes(session) ? 60_000 : false);
+  expect(min1PollInterval(session, false)).toBe(false);
+  expect(min1PollInterval(undefined, true)).toBe(false);
 });
 
 it('真实接口路径在响应前显示加载，收到 HTTP 503 后显示失败', async () => {
@@ -115,32 +195,35 @@ it('真实接口路径在响应前显示加载，收到 HTTP 503 后显示失败
   expectOnlyState('error');
 });
 
-it.each(['2026-12-01T10:31:00+08:00', '2026-12-01T02:31:00Z'])(
-  '真实接口使用 1m 查询参数并以北京时间显示 %s',
+it.each([`${date}T10:31:00+08:00`, `${date}T02:31:00Z`])(
+  'F7 真实接口用 1m 参数读取，%s 显示为北京 10:31',
   async (timestamp) => {
     const sample = await readMin1Bars(code);
     const urls: URL[] = [];
     server.use(http.get(barsPath, ({ request }) => {
       urls.push(new URL(request.url));
-      return HttpResponse.json({
-        ...sample, data_as_of: timestamp, items: [{ ...sample.items[0], t: timestamp, avg_price: null }],
-      });
+      const first = { ...sample.items[0], volume: null, pre_close: '9.90', avg_price: null };
+      const second = { ...sample.items.at(-1), t: timestamp, amount: null, avg_price: null };
+      return HttpResponse.json({ ...sample, data_as_of: timestamp, items: [second, first] });
     }));
 
     const result = await readMin1Bars(code, undefined, true);
     expect(urls).toHaveLength(1);
     expect(urls[0].pathname).toBe(`/api/v1/securities/${code}/bars`);
     expect(Object.fromEntries(urls[0].searchParams)).toEqual({ freq: '1m', adjust: 'none', limit: '240' });
-    expect(result.items[0]).toMatchObject({ t: '2026-12-01T10:31:00+08:00', avg_price: null, volume: '100', amount: '1000' });
-    expect(bjToChartTime(result.items[0].t)).toBe(Date.parse('2026-12-01T10:31:00Z') / 1000);
-    expect(fmtTime(result.items[0].t)).toBe('2026-12-01 10:31');
-    expect(fmtTime(result.data_as_of)).toBe('2026-12-01 10:31');
+    expect(result.items).toMatchObject([
+      { t: `${date}T09:31:00+08:00`, pre_close: null, volume: null, avg_price: null },
+      { t: `${date}T10:31:00+08:00`, pre_close: null, amount: null, avg_price: null, is_final: false },
+    ]);
+    expect(result.data_as_of).toBe(result.items[1].t);
+    expect(fmtClock(timestamp).text).toBe('10:31');
+    expect(fmtClock(result.data_as_of).text).toBe('10:31');
   },
 );
 
 it.each([
-  ['close', ''], ['volume', 100], ['t', '2026-12-01T10:31:00'],
-  ['t', '2026-12-01T24:00:00+08:00'], ['is_final', undefined],
+  ['close', ''], ['volume', 100], ['t', `${date}T10:31:00`], ['t', `${date}T10:31:01+08:00`],
+  ['t', `${date}T24:00:00+08:00`], ['is_final', undefined],
 ])('真实接口的 %s 无效时拒绝响应', async (field, value) => {
   const sample = await readMin1Bars(code);
   server.use(http.get(barsPath, () => HttpResponse.json({
