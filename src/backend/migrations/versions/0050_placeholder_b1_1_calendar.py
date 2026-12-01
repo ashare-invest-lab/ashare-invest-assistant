@@ -1,9 +1,8 @@
 """I-B1-1 placeholder: extend trading_calendar with Mairui provenance columns.
 
-Revision/file name are PLACEHOLDERS.  The formal number and parent are assigned by
-the lead before push; do not treat this as the final migration graph position.
-
-Down revision is 0046 (current main head at the ticket baseline e36bf7b5).
+Working number assigned by the lead at 12:42 MST: revision 0050, down_revision 0046
+(0047 = #630, 0048 = #539, 0049 = shared limiter).  The lead re-checks the parent
+and number at merge time after an ordinary main merge; no rebase.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "placeholder_b1_1_calendar"
+revision = "0050"
 down_revision = "0046"
 branch_labels = None
 depends_on = None
