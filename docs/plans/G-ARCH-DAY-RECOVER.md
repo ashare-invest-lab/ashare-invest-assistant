@@ -61,9 +61,9 @@
 | 3. 人工批准与通用执行 | 后端、测试、运维。`app/cli/daily_bars_recover.py`、`app/marketdata/daily_bars{,_recovery,_outbox}.py`、`app/ingest/daily_bars_{consumer,schedule}.py`、`app/workers/jobs.py`；如批准记录需新表，加迁移和对应清理规则；更新 `test_daily_bars_recover_552*.py`、`deploy/runbooks/ingest-halt.md` | 约 600–790 行，超估即拆批准记录与执行。用假时钟、假许可、假 Redis、假 transport 测同批准并发、跨日、双闩、103/429/503、网络、`EgressDenied`、窗口内外、遗留行、逐页扣额、BJ 和唯一写入口。回退前冻结新入口并隔离相应队列、延迟消息和 outbox，包含 `RESUME_PENDING`，在隔离环境验证旧 worker 发送 0 次。 |
 | 4. 对账引用与展示 | 后端、测试、运维。拟加 `app/marketdata/daily_bars_close_recon.py`，接入 `app/workers/jobs.py`、`app/licences/ingest_status.py` 和专项测试。前端席复用管理看板 `AdminIngestPage.tsx` 的 `alerts[]`，有展示缺口再单拆 | 约 200–350 行。测首检／复检去重、漏建和已建未采、同用户同日、15:00 整点差异、缺口收敛，以及恢复入队、行情写入、HTTP、HALT 变化全为零。停用对账即可独立回退，人工预演入口可继续使用。 |
 
-## E. 待决事项（需编排者／总管理员定）
+## E. 裁定（编排者 2026-12-01 08:29）
 
-1. 本次批准记录的载体：新表（加迁移）还是复用既有审批渠道；决定 PR 3 规模与是否再拆。
-2. 收盘有效口径：`bar_status`/`_daily_closes` 接受 `fetched_at ≥ 15:00`，CLOSE-RECON 草稿用严格 `> 15:00`、#557 发布也是严格；建议统一为严格，需裁定。
-3. 漏建取证名义时点 `D 17:15` 为方案约定，未验证。
-4. 证据不全时是否允许批准「部分范围」。
+1. **批准记录载体**：优先复用 #552 已有的批准载体（`APPROVAL_FIELDS` 与消息信封 `approved_at`）；仅当装不下必要字段（批准人、批准 ID、稳定 `approved_at`、`approved_on`、目标日、用户、许可、范围摘要、调用上限）时才新建表，新表及迁移单独成 PR（插在 §D 的 PR 2 与 PR 3 之间）。
+2. **收盘有效口径**：本方案所有新代码一律用严格 `fetched_at > 15:00`。主线 `bar_status` 与 `_daily_closes` 本单不动；预演把 15:00 整点的行列为「口径差异」单独展示。统一主线口径另起小单。
+3. **漏建取证名义时点**：`D 17:15` 标「约定，未验证」；测试用合成交易日核对该时点前后账户、持仓、自选变化落入「待核」。
+4. **部分范围**：默认不允许，证据不全即挡 apply。批准人看过差异后可单独批准可证子集（独立批准 ID、独立摘要，报告保留未核范围）；此例外**待总管理员确认**，确认前 PR 3 只实现默认拒绝。
