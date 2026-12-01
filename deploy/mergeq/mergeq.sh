@@ -205,22 +205,31 @@ while true; do
     fi
     if [ "$fixonly" = 1 ] && ! { echo "$j" | jq -r .headRefName | grep -qi 'main-fix' || grep -qx "$n" "$MF" 2>/dev/null; }; then continue; fi
     if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then
-      sleep "${MQ_UNKNOWN_RETRY_SLEEP:-5}"
-      view_stage="重查 PR #$n"
-      j=$(run_timed "$view_stage" "${view_args[@]}")
-      rc=$?
-      if is_timeout_rc "$rc"; then
-        round_abort=1
-        round_abort_kind="GH-TIMEOUT"
-        round_abort_stage="$view_stage"
-        break
-      fi
-      if [ "$rc" -ne 0 ]; then
-        round_abort=1
-        round_abort_kind="GH-FAIL"
-        round_abort_stage="$view_stage"
-        break
-      fi
+      unknown_retry_max="${MQ_UNKNOWN_RETRY_MAX:-3}"
+      unknown_retry_count=0
+      while [ "$unknown_retry_count" -lt "$unknown_retry_max" ] && jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; do
+        unknown_retry_count=$((unknown_retry_count + 1))
+        sleep "${MQ_UNKNOWN_RETRY_SLEEP:-20}"
+        view_stage="重查 PR #$n（第${unknown_retry_count}次）"
+        j=$(run_timed "$view_stage" "${view_args[@]}")
+        rc=$?
+        if is_timeout_rc "$rc"; then
+          round_abort=1
+          round_abort_kind="GH-TIMEOUT"
+          round_abort_stage="$view_stage"
+          break
+        fi
+        if [ "$rc" -ne 0 ]; then
+          round_abort=1
+          round_abort_kind="GH-FAIL"
+          round_abort_stage="$view_stage"
+          break
+        fi
+      done
+      if [ "$round_abort" = 1 ]; then break; fi
+      still_unknown=""
+      if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then still_unknown="，仍 UNKNOWN"; fi
+      printf '%s #%s mergeable UNKNOWN 重查 %s 次%s\n' "$(date '+%F %T')" "$n" "$unknown_retry_count" "$still_unknown" >>"$L"
     fi
     ok=$(echo "$j" | jq -r '
       def ci_green:
