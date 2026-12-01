@@ -58,7 +58,7 @@ def _daily_closes(
             v.trade_date <= latest_close_date,
             # Compare instants: a later day's intraday backfill is still eligible.
             v.fetched_at
-            >= (v.trade_date + dt.time(15)).self_group().op("AT TIME ZONE")("Asia/Shanghai"),
+            >= (v.trade_date + FINAL_AFTER).self_group().op("AT TIME ZONE")("Asia/Shanghai"),
             v.fetched_at <= now,
         )
         .order_by(v.code, v.trade_date.desc())
