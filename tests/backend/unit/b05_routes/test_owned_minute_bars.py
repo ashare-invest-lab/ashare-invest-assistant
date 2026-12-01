@@ -109,6 +109,52 @@ def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
         assert "x-volume-unit" not in daily.headers
 
 
+@pytest.mark.parametrize("source_volume", ["10", "1000"], ids=["lots", "shares"])
+def test_minute_volume_and_average_use_confirmed_share_factor(world, source_volume):
+    put(world, row(
+        at(9, 31), high=Decimal("12"), low=Decimal("12"), close=Decimal("12"),
+        volume=Decimal(source_volume), amount=Decimal("12000"),
+    ))
+
+    item, = read(world)["items"]
+    assert (item["volume"], item["avg_price"]) == ("1000.0000", "12.0000")
+
+
+def test_minute_unit_pending_retains_amount_and_survives_gap_truncation(world):
+    prior_close(world)
+    put(world, *(row(
+        at(9, 31) + dt.timedelta(minutes=2 * i),
+        high=Decimal("12"), low=Decimal("12"), close=Decimal("12"),
+        volume=Decimal("10"), amount=Decimal("4440"),
+    ) for i in range(22)))
+
+    content = read(world)
+    assert len(content["items"]) == 22
+    assert all(
+        (item["volume"], item["avg_price"], item["amount"]) == (None, None, "4440.0000")
+        for item in content["items"]
+    )
+    key = f"bars.{CODE}.1m.{DAY}.unit"
+    assert content["gaps"][0] == {"key": key, "reason": "no_source", "message": "单位待核"}
+    assert sum(gap["key"] == key for gap in content["gaps"]) == 1
+    assert len(content["gaps"]) == 20
+    assert content["gaps"][-1]["key"].endswith(".overflow")
+
+
+def test_minute_share_factor_is_resolved_separately_for_each_day(world):
+    first, second = at(9, 31, PREVIOUS), at(9, 31)
+    put(world, *(row(
+        stamp, high=Decimal("12"), low=Decimal("12"), close=Decimal("12"),
+        volume=Decimal(volume), amount=Decimal("12000"),
+    ) for stamp, volume in ((first, "10"), (second, "1000"))))
+
+    content = read(world, f"&from={PREVIOUS}&to={DAY}")
+    assert [(item["t"], item["volume"], item["avg_price"]) for item in content["items"]] == [
+        (first.isoformat(), "1000.0000", "12.0000"),
+        (second.isoformat(), "1000.0000", "12.0000"),
+    ]
+
+
 def test_owner_visibility_revision_grid_and_null_measures(world, monkeypatch, caplog):
     stamp = at(9, 31)
     monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 33))
