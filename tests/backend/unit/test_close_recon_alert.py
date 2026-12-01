@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
+import smtplib
+import socket
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import psycopg
 import pytest
 from app.auth.service import BEIJING
@@ -21,13 +26,15 @@ from app.db.tables.market import (
 )
 from app.db.tables.realtime import pipeline_runs
 from app.licences import ingest_status
+from app.marketdata import close_recon
 from app.marketdata.close_recon_alert import close_recon_alerts
 from psycopg import sql
-from sqlalchemy import Connection, Engine, create_engine, func, insert, select, text
+from sqlalchemy import Connection, Engine, create_engine, insert, select, text
 from sqlalchemy.engine import make_url
 
 DAY = dt.date(2026, 11, 12)
 CODES = tuple(f"600{i:03}.SH" for i in range(1, 13))
+SYNTHETIC_CODES = ("999991.SH", "999992.SH", "999993.SH", "999994.SH")
 STEP = "daily_bars.close_recon"
 
 
@@ -85,6 +92,7 @@ def record(
     suspended: tuple[str, ...] = (),
     bj_gate: tuple[str, ...] = (),
     unavailable: str | None = None,
+    started_at: dt.datetime | None = None,
 ) -> None:
     instant = clock(slot, day)
     present = (
@@ -95,7 +103,7 @@ def record(
             kind="daily_batch",
             step=STEP,
             run_date=day,
-            started_at=instant,
+            started_at=started_at or instant,
             finished_at=instant,
             status="skipped" if unavailable else "partial" if missing else "ok",
             error=unavailable,
@@ -213,6 +221,18 @@ def test_latest_day_within_beijing_lookback(conn: Connection) -> None:
     assert close_recon_alerts(conn, clock("02:00")) == []
 
 
+def test_alert_ignores_runs_finished_after_query_time(conn: Connection) -> None:
+    record(conn, missing=SYNTHETIC_CODES[:2])
+    record(
+        conn, "19:00", first_missing=SYNTHETIC_CODES[:2], started_at=clock("18:59:58")
+    )
+
+    assert message(conn, "18:59:59") == f"{DAY} 17:40 收盘对账（1 人）：缺 2"
+    assert (
+        message(conn, "19:00") == f"{DAY} 19:00 收盘复检（1 人）：已补齐（17:40 缺 2）"
+    )
+
+
 def test_aggregate_counts_by_user_without_listing_codes(conn: Connection) -> None:
     record(conn, owner=1, expected=12, missing=CODES[5:])
     record(conn, owner=2, expected=8, missing=CODES[:7])
@@ -247,32 +267,27 @@ def test_unknown_calendar_is_reported_without_missed_slot(conn: Connection) -> N
 
 def test_alert_is_read_only(conn: Connection) -> None:
     record(conn, missing=CODES[:1])
-    # 只给隔离库写入一条虚构行情，作为行数检查的夹具。
+    # 只给隔离库写入一条虚构行情，作为逐行比较的夹具。
     conn.execute(
         insert(daily_bars).values(code=CODES[1], trade_date=DAY, source="fake")
     )
-    runs = select(func.count()).select_from(pipeline_runs)
-    bars = select(func.count()).select_from(daily_bars)
-    before = (conn.scalar(runs), conn.scalar(bars))
-    assert before == (1, 1)
+    conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+    queries = [
+        select(table).order_by(*table.primary_key.columns)
+        for table in (pipeline_runs, daily_bars, trading_calendar)
+    ]
+    before = [conn.execute(query).all() for query in queries]
     assert message(conn, "17:44") == f"{DAY} 17:40 收盘对账（1 人）：缺 1"
-    assert (conn.scalar(runs), conn.scalar(bars)) == before
+    assert message(conn, "19:05") == f"{DAY} 19:00 收盘复检漏检：后台未按时运行"
+    assert [conn.execute(query).all() for query in queries] == before
 
 
-def test_ingest_status_orders_close_recon_before_master_warning(
+@pytest.fixture
+def alerts_at(
     conn: Connection, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    record(conn, missing=CODES[:2])
-    conn.execute(
-        insert(security_reconciliation_diffs).values(
-            kind="vendor_unknown",
-            source="cninfo",
-            security_code=CODES[2],
-            first_seen_on=DAY,
-            last_seen_on=DAY,
-        )
-    )
-    monkeypatch.setattr(ingest_status, "now_utc", lambda: clock("17:44"))
+) -> Callable[[str], list[dict[str, str]]]:
+    now = Mock()
+    monkeypatch.setattr(ingest_status, "now_utc", now)
     monkeypatch.setattr(
         ingest_status.service, "ingest_licences", Mock(return_value=([], False))
     )
@@ -295,10 +310,151 @@ def test_ingest_status_orders_close_recon_before_master_warning(
         business=SimpleNamespace(securities=SimpleNamespace(master=master)),
     )
 
-    alerts = ingest_status.build(conn, rds, settings)["alerts"]
+    def read(time: str) -> list[dict[str, str]]:
+        now.return_value = clock(time)
+        return ingest_status.build(conn, rds, settings)["alerts"]
+
+    return read
+
+
+def test_ingest_status_orders_close_recon_before_master_warning(
+    conn: Connection, alerts_at: Callable[[str], list[dict[str, str]]]
+) -> None:
+    record(conn, missing=CODES[:2])
+    conn.execute(
+        insert(security_reconciliation_diffs).values(
+            kind="vendor_unknown",
+            source="cninfo",
+            security_code=CODES[2],
+            first_seen_on=DAY,
+            last_seen_on=DAY,
+        )
+    )
+
+    alerts = alerts_at("17:44")
     assert [alert["key"] for alert in alerts] == [STEP, "master.vendor_unknown"]
     assert alerts[0] == {
         "level": "warning",
         "key": STEP,
         "message": f"{DAY} 17:40 收盘对账（1 人）：缺 2",
     }
+
+
+@pytest.mark.parametrize(
+    ("slot", "gaps", "excluded", "expected"),
+    [
+        ("17:40", (2, 2), (), "17:40 收盘对账（2 人）：缺 4"),
+        ("19:00", (0, 0), (), "19:00 收盘复检（2 人）：已补齐（17:40 缺 4）"),
+        ("19:00", (1, 2), (), "19:00 收盘复检（2 人）：仍缺 3；17:40 缺 4，已补齐 1"),
+        (
+            "17:40",
+            (0, 0),
+            SYNTHETIC_CODES[3:],
+            "17:40 收盘对账（2 人）：无缺口，单列 1 项",
+        ),
+    ],
+    ids=["first-gap", "filled", "still-missing", "exclusions-only"],
+)
+def test_ingest_close_recon_message_counts_only(
+    conn: Connection,
+    alerts_at: Callable[[str], list[dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    slot: str,
+    gaps: tuple[int, int],
+    excluded: tuple[str, ...],
+    expected: str,
+) -> None:
+    licences = []
+    forbidden = list(SYNTHETIC_CODES)
+    for i, gap_count in enumerate(gaps):
+        owner = uuid.uuid4()
+        user_id, username = str(owner), f"synthetic_recon_user_{i}"
+        licences.append(
+            {
+                "user_id": user_id,
+                "username": username,
+                "status": "active",
+                "queue_depth": {},
+                "per_minute_limit": 1,
+            }
+        )
+        forbidden.extend((username, user_id, user_id[:8]))
+        codes = SYNTHETIC_CODES[i : i + 2]
+        if slot == "19:00":
+            record(conn, owner=owner.int, missing=codes)
+        record(
+            conn,
+            slot,
+            owner=owner.int,
+            missing=codes[:gap_count],
+            first_missing=codes if slot == "19:00" else None,
+            suspended=excluded if i == 0 else (),
+        )
+    monkeypatch.setattr(
+        ingest_status.service, "ingest_licences", Mock(return_value=(licences, False))
+    )
+
+    (alert,) = [alert for alert in alerts_at(slot) if alert["key"] == STEP]
+    assert alert["level"] == "warning"
+    assert alert["message"] == f"{DAY} {expected}"
+    for value in forbidden:
+        assert value.casefold() not in alert["message"].casefold()
+
+
+@pytest.mark.parametrize("slot", ["17:40", "19:00"])
+def test_close_recon_alert_one_per_key_on_replayed_rows(
+    conn: Connection, alerts_at: Callable[[str], list[dict[str, str]]], slot: str
+) -> None:
+    for owner in (1, 2, 1):
+        record(conn, slot, owner=owner, missing=SYNTHETIC_CODES[:1])
+
+    (alert,) = [alert for alert in alerts_at(slot) if alert["key"] == STEP]
+    assert alert["level"] == "warning"
+
+
+def test_close_recon_gap_handoff_to_on_call(
+    conn: Connection,
+    alerts_at: Callable[[str], list[dict[str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner = uuid.uuid4()
+    conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+    monkeypatch.setattr(close_recon, "_approved_owners", Mock(return_value=[owner]))
+    monkeypatch.setattr(
+        close_recon, "daily_universe", Mock(return_value=list(SYNTHETIC_CODES[:2]))
+    )
+    monkeypatch.setattr(
+        close_recon, "active_licence_id", Mock(return_value=uuid.uuid4())
+    )
+    # 复用用例的隔离事务，让后台写入对看板可见，结束时统一回滚。
+    connect = Mock(side_effect=lambda: nullcontext(conn))
+    engine = SimpleNamespace(connect=connect, begin=connect)
+    blocked = Mock(side_effect=AssertionError("对账发起了外部发送"))
+    for target, method in (
+        (httpx.Client, "send"),
+        (httpx.AsyncClient, "send"),
+        (smtplib.SMTP, "sendmail"),
+        (smtplib.SMTP, "send"),
+        (socket, "create_connection"),
+        (socket.socket, "send"),
+        (socket.socket, "sendall"),
+        (socket.socket, "sendto"),
+    ):
+        monkeypatch.setattr(target, method, blocked)
+
+    with caplog.at_level(logging.WARNING, logger=close_recon.__name__):
+        assert close_recon.run_close_recon(engine, DAY, "17:40", clock("17:40")) == 1
+    (warning,) = caplog.records
+    assert (warning.name, warning.levelno) == (close_recon.__name__, logging.WARNING)
+    assert {f"trade_date={DAY}", "slot=17:40", "missing=2"} <= set(
+        warning.getMessage().split()
+    )
+    assert [alert for alert in alerts_at("17:45") if alert["key"] == STEP] == [
+        {
+            "level": "warning",
+            "key": STEP,
+            "message": f"{DAY} 17:40 收盘对账（1 人）：缺 2",
+        }
+    ]
+    blocked.assert_not_called()
