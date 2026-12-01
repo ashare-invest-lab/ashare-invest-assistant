@@ -899,3 +899,32 @@ raw_payloads = Table(
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
 )
 Index("ix_raw_payloads_endpoint_params", raw_payloads.c.endpoint, raw_payloads.c.params_hash)
+
+security_status_daily = Table(
+    "security_status_daily",
+    metadata,
+    txt("code", nullable=False),
+    day("trade_date", nullable=False),
+    day("list_date", comment="M5 vendor observation for reconciliation only"),
+    integer("suspend_days"),
+    num("limit_up"),
+    num("limit_down"),
+    num("float_shares"),
+    num("total_shares"),
+    txt("source", nullable=False),
+    ts("first_seen_at", nullable=False),
+    uuid_col("raw_payload_id"),
+    PrimaryKeyConstraint("code", "trade_date"),
+    ForeignKeyConstraint(["code"], ["market.securities.code"]),
+    ForeignKeyConstraint(
+        ["raw_payload_id"], ["market.raw_payloads.id"], ondelete="SET NULL",
+    ),
+    one_of("source", ("mairui", "mairui_stopprice")),
+    CheckConstraint(
+        "source <> 'mairui_stopprice' OR (list_date IS NULL AND suspend_days IS NULL "
+        "AND float_shares IS NULL AND total_shares IS NULL)",
+        name="history_limits_only",
+    ),
+    schema=MARKET,
+    comment="M5 observed current status and M6 historical executable limits",
+)
