@@ -85,6 +85,13 @@ def draft_assert_terminal_readable_counts_present(
     """
     for code in CODES:
         assert code in closes, f"{code} 应按终端可读口径计为有"
+        row = closes[code]
+        trade_date = row["trade_date"] if isinstance(row, dict) else getattr(row, "trade_date", None)
+        fetched_at = row["fetched_at"] if isinstance(row, dict) else getattr(row, "fetched_at", None)
+        assert trade_date == TRADE_DATE, f"{code} 必须是当日行，不能用更早收盘冒充「有」"
+        assert fetched_at is not None and fetched_at < SNAPSHOT_AT, (
+            f"{code} 取数时间须早于快照 02:10 MST"
+        )
 
 
 def draft_assert_auto_gapfill_does_not_enqueue(
