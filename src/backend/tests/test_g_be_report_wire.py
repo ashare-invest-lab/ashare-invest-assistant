@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
+import re
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
@@ -13,7 +15,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine, insert, select, text, update
+from sqlalchemy import Connection, Engine, create_engine, event, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
@@ -55,20 +57,26 @@ def at(hour: int, minute: int) -> dt.datetime:
 
 @pytest.fixture(scope="module")
 def database() -> Iterator[Engine]:
+    yield from _create_database()
+
+
+def _create_database() -> Iterator[Engine]:
     preset = os.environ.get("AIA_TEST_DATABASE_URL")
     if not preset:
-        pytest.skip("AIA_TEST_DATABASE_URL is required")
-    base = make_url(preset).set(drivername="postgresql+psycopg")
-    admin = create_engine(base, isolation_level="AUTOCOMMIT", connect_args={"connect_timeout": 3})
-    name = "g_be_report_wire_" + uuid.uuid4().hex
+        pytest.fail("AIA_TEST_DATABASE_URL is required", pytrace=False)
+    # A query-string dbname would override the isolated database in psycopg.
+    base = make_url(preset).set(drivername="postgresql+psycopg").difference_update_query(["dbname"])
+    if not base.database:
+        pytest.fail("AIA_TEST_DATABASE_URL must specify a database name", pytrace=False)
+    suffix = f"_rw_{uuid.uuid4().hex[:8]}"
+    prefix = re.sub(r"[^a-zA-Z0-9_]", "_", base.database)
+    name = prefix[: 63 - len(suffix)] + suffix
+    connect_args = {"connect_timeout": 3}
+    admin = create_engine(base, isolation_level="AUTOCOMMIT", connect_args=connect_args)
     try:
-        try:
-            connection = admin.connect()
-        except OperationalError:
-            pytest.skip("Cannot connect to PostgreSQL via AIA_TEST_DATABASE_URL")
-        with connection:
+        with admin.connect() as connection:
             connection.execute(text(f'CREATE DATABASE "{name}"'))
-        engine = create_engine(base.set(database=name))
+        engine = create_engine(base.set(database=name), connect_args=connect_args)
         try:
             with engine.begin() as conn:
                 conn.execute(text("CREATE EXTENSION btree_gist"))
@@ -88,8 +96,20 @@ def database() -> Iterator[Engine]:
             engine.dispose()
             with admin.connect() as conn:
                 conn.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+    except OperationalError:
+        raise pytest.fail.Exception(
+            "Cannot connect to PostgreSQL via AIA_TEST_DATABASE_URL", pytrace=False
+        ) from None
     finally:
         admin.dispose()
+
+
+def test_database_requires_explicit_test_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AIA_TEST_DATABASE_URL", raising=False)
+    # Capture pytest's outcome so a fixture skip makes this test fail.
+    with pytest.raises(BaseException, match="AIA_TEST_DATABASE_URL is required") as outcome:
+        next(_create_database())
+    assert outcome.type is pytest.fail.Exception
 
 
 @pytest.fixture
@@ -174,6 +194,10 @@ def world(database: Engine) -> Iterator[Connection]:
 
 def report_body(conn: Connection) -> dict[str, Any]:
     report_id = service.build(conn, OWNER, DAY, at(18, 0))
+    return stored_report_body(conn, report_id)
+
+
+def stored_report_body(conn: Connection, report_id: uuid.UUID) -> dict[str, Any]:
     return cast(
         dict[str, Any],
         conn.execute(
@@ -216,7 +240,7 @@ def test_report_fills_only_final_close(world: Connection) -> None:
     assert early["data_status"] == "unavailable"
 
 
-def test_market_uses_same_day_coverage_beyond_watchlist(world: Connection) -> None:
+def test_market_keeps_snapshot_gaps_even_with_final_daily_bars(world: Connection) -> None:
     body = report_body(world)
     market = body["market"]
     assert market["regime"] is market["breadth"] is None
@@ -227,8 +251,53 @@ def test_market_uses_same_day_coverage_beyond_watchlist(world: Connection) -> No
     top = [gap for gap in body["gaps"] if gap["key"].startswith("market")]
     assert len(top) == 1
     assert top[0]["key"] == "market"
-    assert "2/4" in top[0]["message"]
+    assert "独立市场快照未接入（T-A209 §3.2）" in gaps["market.breadth"]["message"]
+    assert "覆盖" not in top[0]["message"]
     assert all(gap["message"] in top[0]["message"] for gap in gaps.values())
+
+
+def test_report_daily_bar_queries_stay_within_owned_universe(world: Connection) -> None:
+    # world seeds this listed, unwatched code with a same-day 17:20 mairui bar.
+    outside_code = CODES[2]
+    bar_queries: list[tuple[str, dict[str, object]]] = []
+    bar_table = r"\bmarket\s*\.\s*daily_bars\b"
+
+    def capture_daily_bars(
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: dict[str, object],
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        sql = statement.replace('"', "")
+        if re.search(bar_table, sql, re.IGNORECASE):
+            bar_queries.append((sql, parameters))
+
+    event.listen(world, "before_cursor_execute", capture_daily_bars)
+    try:
+        report_id = service.build(world, OWNER, DAY, at(18, 0))
+    finally:
+        event.remove(world, "before_cursor_execute", capture_daily_bars)
+
+    body = stored_report_body(world, report_id)
+    assert outside_code not in json.dumps(body, ensure_ascii=False)
+    assert bar_queries  # The two watched codes still use the owned close query.
+    bind = r"%\(\w+\)s(?:::\w+)?"
+    for statement, parameters in bar_queries:
+        code_filter = re.search(
+            rf"\bWHERE\b.*?{bar_table}\s*\.\s*code\s*"
+            rf"(IN\s*\({bind}(?:,\s*{bind})*\)|=\s*{bind})",
+            statement,
+            re.IGNORECASE | re.DOTALL,
+        )
+        assert code_filter is not None, statement
+        code_parameters = re.findall(r"%\((\w+)\)s", code_filter[1])
+        assert {parameters[key] for key in code_parameters} <= set(CODES[:2])
+        assert outside_code not in parameters.values()
+    assert all(
+        not re.search(r"覆盖|\d+\s*/\s*\d+", gap["message"]) for gap in body["market"]["gaps"]
+    )
 
 
 @pytest.mark.parametrize(("source", "ready"), [("mairui", True), ("mairui", False), ("off", True)])
@@ -304,18 +373,15 @@ def test_removed_stock_does_not_reuse_previous_daily_bar() -> None:
 
 
 @pytest.mark.parametrize(
-    ("licence", "observed", "expected"),
-    [(LICENCE, 2, "2/4"), (LICENCE, 4, "4/4"), (None, 0, "本人数据证书不可用")],
+    ("licence", "expected"),
+    [(LICENCE, "独立市场快照未接入（T-A209 §3.2）"), (None, "本人数据证书不可用")],
 )
-def test_market_gap_reports_coverage_without_calculating_breadth(
-    monkeypatch: pytest.MonkeyPatch, licence: uuid.UUID | None, observed: int, expected: str
+def test_market_gap_reports_missing_input_without_calculating_breadth(
+    monkeypatch: pytest.MonkeyPatch, licence: uuid.UUID | None, expected: str
 ) -> None:
     conn = MagicMock()
-    conn.execute.return_value.all.side_effect = [
-        [SimpleNamespace(_mapping={"code": code, "listing_status": "listed"}) for code in CODES],
-        [],
-    ]
-    conn.execute.return_value.scalar_one.return_value = observed
+    conn.execute.return_value.all.return_value = []
+    conn.execute.return_value.scalar_one.return_value = 0
     conn.execute.return_value.scalar_one_or_none.return_value = None
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=licence))
     monkeypatch.setattr(service, "select_account", Mock(return_value=None))
@@ -329,9 +395,9 @@ def test_market_gap_reports_coverage_without_calculating_breadth(
     )
     assert body["market"]["breadth"] is None
     assert expected in next(gap["message"] for gap in body["gaps"] if gap["key"] == "market")
-    assert body["market"]["gaps"][0]["key"] == "market.breadth"
-    if observed == len(CODES):
-        assert "未达" not in body["market"]["gaps"][0]["message"]
+    breadth_gap = body["market"]["gaps"][0]
+    assert breadth_gap["key"] == "market.breadth"
+    assert expected in breadth_gap["message"]
 
 
 @pytest.fixture
@@ -742,7 +808,10 @@ def test_report_broker_pnl_day_with_cash_movement(
             marks=pytest.mark.xfail(
                 strict=True,
                 raises=AssertionError,
-                reason="pnl_day 算法: 昨收筛选使用 15:00 门槛，接受 17:10 前的未终版日线",
+                reason=(
+                    "G-BE-PNLDAY-1710（740a56e0）：pnl_day 算法昨收筛选使用 15:00 门槛，"
+                    "接受 17:10 前的未终版日线"
+                ),
             ),
         ),
         ("today_cash", "user_input_missing", "缺少当前现金余额。"),
@@ -829,3 +898,21 @@ def test_report_broker_pnl_day_missing_input(
     assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
         {"key": "account.pnl_day", "reason": reason, "message": message}
     ]
+
+
+def test_base_final_close_xfail_names_responsible_task() -> None:
+    parametrize = next(
+        mark
+        for mark in test_report_broker_pnl_day_missing_input.pytestmark
+        if mark.name == "parametrize"
+    )
+    cases = parametrize.args[1]
+    case = next(
+        case
+        for case, case_id in zip(cases, parametrize.kwargs["ids"], strict=True)
+        if case_id == "base-final-close"
+    )
+    (xfail,) = (mark for mark in case.marks if mark.name == "xfail")
+    assert "G-BE-PNLDAY-1710" in xfail.kwargs["reason"]
+    assert xfail.kwargs["strict"] is True
+    assert xfail.kwargs["raises"] is AssertionError
