@@ -7,7 +7,7 @@
   "migrations": [
     {
       "migration_file": "0001_baseline.py",
-      "sha256_checksum": "c6913130aacf79771d285678e5b590b9ade53728be23d0b5b05f6578809810d9"
+      "sha256_checksum": "e0afc697755a4d69525f22b385845cbd6c286f7c0c40c27d5257ddaed9cfefca"
     },
     {
       "migration_file": "0002_contract_v022.py",
@@ -171,7 +171,7 @@
     },
     {
       "migration_file": "0046_halt_clear_maint_entry.py",
-      "sha256_checksum": "4c4a9b522a81e01a9f182f495bf46ce89790d258536a19fcea651f0293b3883b"
+      "sha256_checksum": "b6cf6d04c63ab32892370e364c5203d40ee798e8b213f5476b08cf37edf152fb"
     }
   ]
 }

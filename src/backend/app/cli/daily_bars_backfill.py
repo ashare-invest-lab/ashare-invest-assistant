@@ -31,7 +31,7 @@ from app.marketdata.daily_bars import (
     backfill_window_days,
     daily_universe,
 )
-from app.marketdata.daily_bars_outbox import CallCap
+from app.marketdata.daily_bars_outbox import CallCap, parse_call_cap
 from app.marketdata.daily_snapshot import active_licence_id
 from app.reports.service import covered
 from app.workers import jobs as jobs_mod
@@ -82,21 +82,18 @@ def _universe_size(conn: Connection, trade_date: dt.date, codes: list[str] | Non
 def _capped_list_counts(
     conn: Connection, trade_date: dt.date, codes: list[str], now: dt.datetime
 ) -> tuple[int, int]:
-    requested = set(codes)
-    eligible: set[str] = set()
+    selected = set(codes).intersection(listed_sh_sz_history_codes(conn, trade_date))
+    if not selected:
+        return 0, 0
     unready: set[str] = set()
     for owner in _approved_owners(conn):
-        selected = requested.intersection(daily_universe(conn, owner, trade_date))
-        eligible.update(selected)
-        if not selected:
-            continue
         licence = active_licence_id(conn, owner, now)
         if licence is not None:
             unready.update(
                 code for code in selected
                 if not ready_for_window(conn, code, licence, [trade_date], now=now, user_id=owner)
             )
-    return len(eligible), len(unready)
+    return len(selected), len(unready)
 
 
 def main(
@@ -116,6 +113,7 @@ def main(
     parser.add_argument("--codes")
     parser.add_argument("--codes-file", type=Path, help="UTF-8 file, one SH/SZ code per line")
     parser.add_argument("--max-calls", type=int, help="total HTTP call cap for a one-day list")
+    parser.add_argument("--tag", help="batch identifier for a capped one-day backfill")
     parser.add_argument(
         "--universe",
         choices=["listed-sh-sz"],
@@ -134,9 +132,11 @@ def main(
         print("refused: --codes-file cannot combine with --codes")
         return 1
     if universe is not None:
-        if args.codes is not None or args.codes_file is not None:
-            option = "--codes" if args.codes is not None else "--codes-file"
-            print(f"refused: --universe cannot combine with {option}")
+        if args.codes is not None:
+            print("refused: --universe cannot combine with --codes")
+            return 1
+        if args.codes_file is not None and args.max_calls is None:
+            print("refused: --universe with --codes-file requires --max-calls on one day")
             return 1
         if not (args.start and args.end) or args.years is not None or args.trade_date is not None:
             print("refused: --universe requires --start/--end without --years/--trade-date")
@@ -167,11 +167,19 @@ def main(
             print("refused: --codes invalid")
             return 1
     call_cap: CallCap | None = None
+    if args.tag is not None and args.max_calls is None:
+        print("refused: --tag requires --max-calls")
+        return 1
     if args.max_calls is not None:
         if args.max_calls < 1 or codes is None or not args.start or args.start != args.end:
             print("refused: --max-calls requires a positive limit, explicit codes and one date")
             return 1
-        call_cap = {"tag": str(uuid.uuid4()), "max_calls": args.max_calls}
+        tag = args.tag if args.tag is not None else str(uuid.uuid4())
+        try:
+            call_cap = parse_call_cap({"tag": tag, "max_calls": args.max_calls})
+        except ValueError:
+            print("refused: invalid --tag (use a UUID or 1–32 uppercase letters, digits, _ or -)")
+            return 1
 
     cfg = settings if settings is not None else Settings()
     stamp = now if now is not None else dt.datetime.now(dt.UTC)
@@ -247,16 +255,22 @@ def main(
         if window is None:
             print("calendar_not_covered")
             return 1
-        if universe is not None:
+        if call_cap is not None and codes is not None:
+            count, estimated_calls = _capped_list_counts(conn, day, codes, stamp)
+            outside = len(codes) - count
+            print(f"outside_listed_pool={outside}")
+            if universe is not None and outside:
+                print("refused: --codes-file contains codes outside the eligible SH/SZ listed pool")
+                return 1
+        elif universe is not None:
             listed_counts = [len(listed_sh_sz_history_codes(conn, date)) for date in days]
             count = listed_counts[-1]
             estimated_calls = sum(listed_counts)
-            approved_owners = len(_approved_owners(conn))
-        elif call_cap is not None and codes is not None:
-            count, estimated_calls = _capped_list_counts(conn, day, codes, stamp)
         else:
             count = _universe_size(conn, day, codes)
             estimated_calls = count * len(days) if ranged else count
+        if universe is not None:
+            approved_owners = len(_approved_owners(conn))
 
     if ranged:
         print(f"start={start}")

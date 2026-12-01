@@ -173,6 +173,28 @@ def _call_cap_available(conn: Connection, cap: CallCap) -> bool:
     )
 
 
+def _latest_capped_list_start(conn: Connection) -> dt.datetime | None:
+    """A new capped dispatch is not approval to resume any earlier listed batch."""
+    started = conn.scalar(
+        select(func.max(outbox.c.created_at))
+        .join(pipeline_runs)
+        .where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.batch_seq == 0,
+            pipeline_runs.c.stats.has_key("call_cap"),
+        )
+    )
+    return started if isinstance(started, dt.datetime) else None
+
+
+def _superseded_listed_resume(conn: Connection, item: RowMapping) -> bool:
+    stats = item["stats"]
+    if stats.get("universe") != "listed_sh_sz" or "call_cap" in stats:
+        return False
+    capped_start = _latest_capped_list_start(conn)
+    return capped_start is not None and item["created_at"] <= capped_start
+
+
 def _needs_recovery_reapproval(item: RowMapping) -> bool:
     stats = item["stats"]
     if "recovery" not in stats:
@@ -664,23 +686,26 @@ def process(
                 item["trade_date"], item["user_id"], item["window_trading_days"]
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
+            quota_resume = (
+                (continue_batches or window_deferred)
+                and "daily_bars_quota_deferred" in issues
+            )
+            cap_finished = (
+                call_cap is not None and (resume_pending or quota_resume)
+                and not _call_cap_available(conn, call_cap)
+            )
+            if cap_finished:
+                outcome = status = "failed"
+                error = issue = CALL_CAP_REACHED
+                resume_pending = False
+                if issue not in issues:
+                    stats["issues"] = [*issues, issue]
+                stats.pop("retry_at", None)
             finalizing = True
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if (
-                "recovery" not in audit and (continue_batches or window_deferred)
-                and isinstance(issues, (list, tuple))
-                and "daily_bars_quota_deferred" in issues
-            ):
-                if call_cap is not None and not _call_cap_available(conn, call_cap):
-                    outcome, issue = "failed", CALL_CAP_REACHED
-                    resume_pending = False
-                    conn.execute(run_update.values(
-                        status="failed", error=issue, finished_at=clock(),
-                        stats={**stats, "issues": [*issues, issue]},
-                    ))
-                    return
+            if not cap_finished and "recovery" not in audit and quota_resume:
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -728,6 +753,7 @@ def process(
                     save_plan=save_plan,
                     codes_filter=codes_filter,
                     universe=universe,
+                    capped_list=call_cap is not None,
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -833,6 +859,8 @@ def _resume(
                         conn, item, CALL_CAP_REACHED, item["run_finished_at"] or clock()
                     )
                     continue
+                if _superseded_listed_resume(conn, item):
+                    continue
                 is_routine = routine(conn, item)
                 if not _halted(conn, is_routine):
                     scoped = halt_file(halt, is_routine)
@@ -919,6 +947,8 @@ def wake_delayed(
         for item in items:
             if _needs_recovery_reapproval(item):
                 continue
+            if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
+                continue
             scope = routine(conn, item)
             if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
                 continue
@@ -966,14 +996,22 @@ def wake_delayed(
                     )
 
 
-def _listed_history(conn: Connection, owner: uuid.UUID, day: dt.date) -> Sequence[RowMapping]:
-    return conn.execute(ITEMS.where(
+def _listed_history(
+    conn: Connection, owner: uuid.UUID, day: dt.date, *, newer_than: dt.datetime | None = None
+) -> Sequence[RowMapping]:
+    history = ITEMS.where(
         outbox.c.user_id == owner, outbox.c.trade_date == day,
         outbox.c.batch_kind == "backfill", outbox.c.window_trading_days == 1,
         pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
+        ~pipeline_runs.c.stats.has_key("call_cap"),
         pipeline_runs.c.step == "daily_bars.fetch", pipeline_runs.c.run_date == day,
         pipeline_runs.c.stats["user_id"].astext == str(owner),
-    ).order_by(outbox.c.created_at.desc(), outbox.c.batch_seq.desc())).mappings().all()
+    )
+    if newer_than is not None:
+        history = history.where(outbox.c.created_at > newer_than)
+    return conn.execute(
+        history.order_by(outbox.c.created_at.desc(), outbox.c.batch_seq.desc())
+    ).mappings().all()
 
 
 def _page_list(value: object) -> TypeGuard[list[list[str]]]:
@@ -1030,14 +1068,25 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
         )
         if conn.scalar(select(capped.exists())):
             return 0
-        chains = conn.execute(select(outbox.c.user_id, outbox.c.trade_date).join(pipeline_runs)
-            .where(outbox.c.batch_kind == "backfill", outbox.c.window_trading_days == 1,
-                   pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
-                   outbox.c.trade_date < now.date()).distinct().order_by(outbox.c.user_id,
-                                                                         outbox.c.trade_date))
-        for owner, day in chains:
+        capped_start = _latest_capped_list_start(conn)
+        chains = (
+            select(outbox.c.user_id, outbox.c.trade_date)
+            .join(pipeline_runs)
+            .where(
+                outbox.c.batch_kind == "backfill",
+                outbox.c.window_trading_days == 1,
+                pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
+                ~pipeline_runs.c.stats.has_key("call_cap"),
+                outbox.c.trade_date < now.date(),
+            )
+        )
+        if capped_start is not None:
+            chains = chains.where(outbox.c.created_at > capped_start)
+        for owner, day in conn.execute(
+            chains.distinct().order_by(outbox.c.user_id, outbox.c.trade_date)
+        ):
             intents.lock_listed(conn, owner, day, 1)
-            history = _listed_history(conn, owner, day)
+            history = _listed_history(conn, owner, day, newer_than=capped_start)
             if not history:
                 continue
             row = history[0]
