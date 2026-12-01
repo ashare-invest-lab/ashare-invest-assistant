@@ -23,6 +23,7 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import daily_bars
 from app.importing.pipeline import live_snapshots
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -59,7 +60,7 @@ def _read_base_closes(
         v.source_licence_id == licence_id,
         v.is_suspended.is_(False),
         *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
-        v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
+        final_daily_bar_clause(v.trade_date, v.fetched_at),
         v.fetched_at <= now,
     )
     return dict(conn.execute(query).all())
