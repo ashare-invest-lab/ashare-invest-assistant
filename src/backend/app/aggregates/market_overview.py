@@ -115,11 +115,12 @@ def _gap(key: str, message: str, reason: GapReason = GapReason.NO_SOURCE) -> m.G
 
 
 def _dedupe_gaps(gaps: list[m.Gap]) -> list[m.Gap]:
-    seen: set[str] = set()
+    seen: set[tuple[str, GapReason]] = set()
     result: list[m.Gap] = []
     for gap in gaps:
-        if gap.key not in seen:
-            seen.add(gap.key)
+        identity = (gap.key, gap.reason)
+        if identity not in seen:
+            seen.add(identity)
             result.append(gap)
     return result
 
@@ -459,8 +460,12 @@ def _overview(
         bj_gate_applied = True
         rows = [row for row in rows if str(_row_value(row, "code")) not in bj_codes]
         stock_codes = [code for code in stock_codes if code not in bj_codes]
-        if not any(gap.key == "market.breadth" for gap in gaps):
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
             gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
+    if not rows:
+        gaps.append(_gap("market", "交易日行情全部缺失。"))
     if not rows and not cards and not bj_gate_applied:
         gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
         return _empty(clock, cards, gaps)
@@ -472,14 +477,14 @@ def _overview(
             as_of_values.append(stamp)
     for card in cards:
         row = by_code.get(card.security_code)
-        if row is None:
+        if row is not None:
+            price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
+            card.price = _text(price)
+            card.change_pct = _change_pct_text(change)
+            card.amount = _text(amount)
+            card.t = _row_time(row, close_mode)
+        if any(value is None for value in (card.price, card.change_pct, card.amount, card.t)):
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
-            continue
-        price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
-        card.price = _text(price)
-        card.change_pct = _change_pct_text(change)
-        card.amount = _text(amount)
-        card.t = _row_time(row, close_mode)
     candidate = set(stock_codes)
     observed = candidate & set(by_code)
     up = down = flat = trading = suspended = 0
@@ -531,7 +536,9 @@ def _overview(
     if limit_up is None or limit_down is None:
         gaps.append(_gap("market.breadth.limit_counts", "涨跌停来源字段和规则版本未验证。"))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
-    if breadth is None and not any(gap.key == "market.breadth" for gap in gaps):
+    if breadth is None and not any(
+        (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+    ):
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
     if not turnover_complete:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
@@ -546,7 +553,7 @@ def _overview(
             missing=len(candidate - observed),
             source="mairui",
         )
-        if candidate or had_stock_universe
+        if rows and (candidate or had_stock_universe)
         else None
     )
     status = DataStatus.UNAVAILABLE
@@ -579,7 +586,9 @@ def _overview(
     if not rows:
         if cards:
             gaps.append(_gap("market.indices", "交易日行情全部缺失。"))
-        if not any(gap.key == "market.breadth" for gap in gaps):
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
             gaps.append(_gap("market.breadth", "交易日行情全部缺失。"))
         gaps.append(_gap("market.turnover_total", "交易日行情全部缺失。"))
     return MarketOverview(

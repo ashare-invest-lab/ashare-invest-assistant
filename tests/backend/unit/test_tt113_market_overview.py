@@ -1120,8 +1120,7 @@ def test_market_overview_bj_gate_stays_closed_below_twenty_clean_rows(world: Ove
         close_fact("830021.BJ", "10.1", "10.0", is_suspended=True, source="mairui"),
     ]
     payload = get_overview(world)
-    assert payload["basis"] is not None
-    assert payload["basis"]["scope"] == "沪深股票口径"
+    assert payload["basis"] is None
     assert payload["breadth"] is None or (
         payload["breadth"]["up"]
         + payload["breadth"]["down"]
