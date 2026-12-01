@@ -385,6 +385,8 @@ def today(
     interval_s: int,
     stale_threshold_s: int,
 ) -> m.Today:
+    from app.marketdata.daily_snapshot import active_licence_id
+
     base = terminal(
         conn,
         user_id,
@@ -433,6 +435,11 @@ def today(
     previous_open = (
         previous_open_day(conn, now.astimezone(t_view.BEIJING).date()) if basis else None
     )
+    licence = (
+        active_licence_id(conn, user_id, now)
+        if any(row.holding is not None for row in base.rows)
+        else None
+    )
     focus = []
     for row in base.rows:
         view = None
@@ -446,8 +453,12 @@ def today(
                 base_qty=qty - bought + sold,
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
-                bars=t_view.today_bars(conn, code, clock.trade_date, now),
-                history=t_view.history_volumes(conn, code, clock.trade_date, now),
+                bars=t_view.today_bars(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None
+                else (),
+                history=t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None
+                else (),
                 now=now,
                 trading_day=clock.session is not MarketSession.NON_TRADING_DAY
                 and clock.trade_date == now.astimezone(t_view.BEIJING).date(),
@@ -462,6 +473,7 @@ def today(
                 sellable_known=basis[1].get(code, False) if basis is not None else True,
                 snapshot_at=basis.snapshot_at if basis is not None else None,
                 previous_open=previous_open,
+                licence_available=licence is not None,
             )
         focus.append(
             m.TodayRow(**{k: getattr(row, k) for k in m.TerminalRow.model_fields}, t_view=view)

@@ -13,18 +13,20 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from sqlalchemy import create_engine, insert
+from sqlalchemy import Connection, create_engine, insert
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 
 from app.aggregates import t_view as tv
-from app.db.tables.market import minute_bars
+from app.db.tables.market import minute_bars, trading_calendar
 from selfchecks.test_tb127_daily_bars import _upgrade
 from selfchecks.test_tb133_tdx_db import temp_db
 
 BJ = dt.timezone(dt.timedelta(hours=8))
 TODAY = dt.date(2026, 11, 10)
 NOW = dt.datetime.combine(TODAY, dt.time(9, 40), BJ)
-FIXTURE_LICENCE_ID = UUID(int=134)  # 隔离测试库专用的虚构归属 ID
+# 与 CI 包装器 test_tb134_t_view_db_r25 的虚构证书 ID 一致。
+FIXTURE_LICENCE_ID = UUID(int=0x134D0)
 # 过去 6 个开市日（11-02 至 11-09，跳过周末）；11-05 停牌、没有分钟线
 PAST = [dt.date(2026, 11, d) for d in (2, 3, 4, 5, 6, 9)]
 
@@ -54,6 +56,7 @@ def _row(code: str, day: dt.date, hh: int, mm: int, vol: int, source: str) -> di
         "source": source,
         "source_licence_id": FIXTURE_LICENCE_ID if source == "mairui" else None,
         "fetched_at": ts,
+        "is_final": True,
     }
 
 
@@ -73,6 +76,15 @@ def _day_rows(
     ]
 
 
+def _seed_calendar(conn: Connection) -> None:
+    conn.execute(
+        pg_insert(trading_calendar).on_conflict_do_update(
+            index_elements=[trading_calendar.c.date], set_={"is_open": True}
+        ),
+        [{"date": day, "is_open": True} for day in [*PAST, TODAY]],
+    )
+
+
 def test_t_view_volume_ratio_skips_suspended_days(db: Engine) -> None:
     tv._HISTORY.clear()
     rows = []
@@ -82,49 +94,54 @@ def test_t_view_volume_ratio_skips_suspended_days(db: Engine) -> None:
         rows.extend(_day_rows("999991.SH", day, 200 * (i + 1)))
     rows.append(_row("999991.SH", TODAY, 9, 31, 999, "mairui"))  # 当日不进分母
     with db.begin() as conn:
+        _seed_calendar(conn)
         conn.execute(insert(minute_bars), rows)
     with db.connect() as conn:
-        got = tv.history_volumes(conn, "999991.SH", TODAY, NOW)
+        got = tv.history_volumes(conn, "999991.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
     # 取 11-09、11-06、11-04、11-03、11-02，跳过 11-05
-    assert got == [Decimal(1200), Decimal(1000), Decimal(600), Decimal(400), Decimal(200)]
+    assert got == tv.History((Decimal(1200), Decimal(1000), Decimal(600), Decimal(400), Decimal(200)))
 
 
 def test_t_view_history_cached_once_per_day(db: Engine) -> None:
     # T-B134b：按 T-A149 ⑥ 只缓存非空结果，故首次即给满 5 日，再改历史验证当天不刷新
     tv._HISTORY.clear()
     with db.begin() as conn:
+        _seed_calendar(conn)
         conn.execute(
             insert(minute_bars), [row for day in PAST[1:] for row in _day_rows("999992.SH", day, 50)]
         )
     with db.connect() as conn:
-        first = tv.history_volumes(conn, "999992.SH", TODAY, NOW)
+        first = tv.history_volumes(conn, "999992.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
         # 将 11:30 的零量修订为 50 股，最近一日总量从 50 增至 100 股。
         revised = _row("999992.SH", PAST[-1], 11, 30, 50, "mairui")
         revised.update(revision=1, fetched_at=NOW)
         conn.execute(insert(minute_bars), revised)
         conn.commit()
-        assert tv.history_volumes(conn, "999992.SH", TODAY, NOW) == first == [Decimal(50)] * 5
+        cached = tv.history_volumes(conn, "999992.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
+        assert cached == first == tv.History((Decimal(50),) * 5)
         tv._HISTORY.clear()
-        assert tv.history_volumes(conn, "999992.SH", TODAY, NOW)[0] == Decimal(100)
+        refreshed = tv.history_volumes(conn, "999992.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
+        assert refreshed.volumes[0] == Decimal(100)
 
 
 def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:
     # T-A149 ⑥：首次历史不足（量比为空）不缓存，同日补齐后下次请求得到非空量比
     tv._HISTORY.clear()
     with db.begin() as conn:
+        _seed_calendar(conn)
         conn.execute(
             insert(minute_bars), [row for day in PAST[:3] for row in _day_rows("999995.SH", day, 240)]
         )
     with db.connect() as conn:
-        first = tv.history_volumes(conn, "999995.SH", TODAY, NOW)
-        assert tv.volume_ratio(Decimal(240), 1, first) == (None, "历史分时不足 5 个交易日")
+        first = tv.history_volumes(conn, "999995.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
+        assert tv.volume_ratio(Decimal(240), 1, first.volumes) == (None, "历史分时不足 5 个交易日")
         conn.execute(
             insert(minute_bars), [row for day in PAST[3:] for row in _day_rows("999995.SH", day, 240)]
         )
         conn.commit()
-        again = tv.history_volumes(conn, "999995.SH", TODAY, NOW)
-    assert len(again) == 5
-    assert tv.volume_ratio(Decimal(240), 1, again) == ("240.00", None)
+        again = tv.history_volumes(conn, "999995.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
+    assert len(again.volumes) == 5
+    assert tv.volume_ratio(Decimal(240), 1, again.volumes) == ("240.00", None)
 
 
 def test_t_view_ignores_tdx_local(db: Engine) -> None:
@@ -133,6 +150,7 @@ def test_t_view_ignores_tdx_local(db: Engine) -> None:
     unfinished = _row("999994.SH", TODAY, 9, 33, 100, "mairui")
     unfinished["fetched_at"] = now - dt.timedelta(seconds=30)
     with db.begin() as conn:
+        _seed_calendar(conn)
         conn.execute(
             insert(minute_bars),
             [
@@ -143,9 +161,9 @@ def test_t_view_ignores_tdx_local(db: Engine) -> None:
             ],
         )
     with db.connect() as conn:
-        assert tv.history_volumes(conn, "999993.SH", TODAY, NOW) == []
-        assert tv.today_bars(conn, "999993.SH", TODAY, now) == []
-        got = tv.today_bars(conn, "999994.SH", TODAY, now)
+        assert tv.history_volumes(conn, "999993.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID) == tv.History(())
+        assert tv.today_bars(conn, "999993.SH", TODAY, now, licence=FIXTURE_LICENCE_ID) == []
+        got = tv.today_bars(conn, "999994.SH", TODAY, now, licence=FIXTURE_LICENCE_ID)
     assert [b.ts for b in got] == [
         dt.datetime.combine(TODAY, dt.time(9, 31), BJ)
     ]  # 晚于 now 的不计
