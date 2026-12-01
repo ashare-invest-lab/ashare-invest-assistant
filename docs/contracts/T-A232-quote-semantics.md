@@ -51,7 +51,7 @@ RT-03 验收（按入口）：
 ### 2.5 SSE `quote` 帧与发布返回值
 
 - `quote` 帧允许日线回落项，条件是 `t` 为可信行情时点（交易日 15:00+08:00）；允许 stale 项同帧。出处为 A-12「至少一条有可信行情时点的变化项」与 #385 `build_quote_data`（只要求非空 `t`，不过滤来源和 `data_status`）。不改 §8 既有形状 `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of}`。
-- 客户端按 `t`、#387 时段表和 `stale_threshold_s` 自行判断过期，不把旧 `t` 当新行情。帧级 `data_as_of` 仍取 `items[].t` 最早值，旧 stale 项会按既有规则拉低该值。
+- 客户端按 `t`、#387 时段表和 `stale_threshold_s` 自行判断过期，不把旧 `t` 当新行情。帧级 `data_as_of` 仍取 `items[].t` 最早值，旧 stale 项会按既有规则拉低该值。只消费 `GET /quotes` 的视图（如个股页），缓存中没有 `GET /terminal` / `GET /today` 返回的有效 `stale_threshold_s` 时，以 `/quotes` 服务端 `data_status` 为准，前端不计龄、不整体标 `stale`、不回退任何常数；有有效聚合阈值时可按该值与项级 `t` 计龄。有效阈值指 ≥1 的整数；`0`、负数、小数、非有限数、非数值与缺字段、`null` 同样处理：聚合行按 `stale`，个股按上句保留服务端状态。收盘标签口径对 `/quotes` 项同样适用（见 §2.3），不得用项级或帧级 `data_as_of` 核验采集。（G-REVIEW-573）
 - `quote` / `heartbeat` 帧形状不变，均不含 `stale_threshold_s`、行级 `data_status` 或行级合并 `data_as_of`。客户端可用项级 `t` 更新报价字段并按聚合返回的阈值计龄；不得仅凭新报价把缓存中服务端标记的 `stale` / `unavailable` 视为已恢复，也不得用帧级 `data_as_of` 覆盖 `TerminalRow.data_as_of`。行状态与合并时点的恢复证据来自 `GET /terminal`（断线后 ≥15 秒带 `If-None-Match` 轮询已规定；对缓存中为 `stale`/`unavailable` 或 `quote` 为 null 的行，收到更新报价后须再读一次 `/terminal`）。生产发布方须在采集写入后把变更编成 §8 `quote` 帧并写入 stream（`marketdata.realtime_publish.publish_quote` 或等价路径）。基线指定路径（`realtime_collect`、`tick_realtime_quotes`、`notify.transport` 既有调用附近）未见此接线，属后端待实现；指定范围内未见不得写成已证伪，完整发布路径未验证。
 - `notify.transport.publish` 去重未出帧返回空串。`marketdata.realtime_publish.publish_quote` 必须仅在实际写入新 quote 事件时返回 `True`。数据为空、发布失败或 transport 返回空标识均返回 `False`。出处为 Lua `SET NX` 去重逻辑、`publish_quote` 现状与 A-12「无 quote 变化不发布」；#385 须跟改。
 
