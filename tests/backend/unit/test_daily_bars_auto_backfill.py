@@ -20,8 +20,9 @@ from app.ingest.egress import mairui_get
 from app.ingest.state import Priority
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import create_engine, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from tests.backend.unit.test_daily_bars_consumer_c2 import (
-    CODES, DAY, GRANT, NOW, facts, process, queue, world,  # noqa: F401
+    CODES, DAY, GRANT, NOW, facts, install_halt_clear, process, queue, world,  # noqa: F401
 )
 
 
@@ -132,6 +133,7 @@ def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gat
     ("plan", {"reserved": 1}, False), ("plan", {"reserved": 1, "settled": 0}, False),
     ("plan", {"reserved": 1, "settled": True}, False), ("plan", {"reserved": 1, "settled": 1}, True)])
 def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkeypatch, field, proof, with_proof):
+    install_halt_clear(world.engine)
     day = dt.date(2026, 11, 18)
     created = dt.datetime.combine(day, dt.time(19), BEIJING)
     tomorrow = created + dt.timedelta(days=1)
@@ -168,25 +170,26 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     assert cli(*ids, "--apply") == 3
     halt.unlink()
     assert cli(*ids, "--apply", "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
-    from sqlalchemy import event
-    def fail_audit(_conn, _cursor, stmt, *_):
-        if stmt.startswith("INSERT INTO app.pipeline_runs"):
-            raise RuntimeError("synthetic audit failure")
-    event.listen(world.engine, "before_cursor_execute", fail_audit)
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("""
+            ALTER TABLE app.pipeline_runs ADD CONSTRAINT synthetic_audit_failure
+              CHECK (step IS DISTINCT FROM 'daily_bars.halt_clear') NOT VALID
+        """)
     try:
-        with pytest.raises(RuntimeError, match="synthetic audit failure"):
+        with pytest.raises(IntegrityError, match="synthetic_audit_failure"):
             cli(*ids, "--apply")
     finally:
-        event.remove(world.engine, "before_cursor_execute", fail_audit)
-    assert facts(world)[0][0] == old
+        with world.engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE app.pipeline_runs DROP CONSTRAINT synthetic_audit_failure")
+    assert facts(world) == before
     assert cli(*ids, "--apply") == cli(*ids, "--apply") == 0
     cleared = facts(world)[0][0]
     assert dict(cleared._mapping) == {**old._mapping, "status": "failed", "error_code": "daily_bars_halt_cleared"}
     with world.engine.connect() as conn:
         audit = conn.execute(select(pipeline_runs.c.stats).where(
             pipeline_runs.c.step == "daily_bars.halt_clear")).scalar_one()
-        assert audit == {"approval_id": "test-card", "ids": [str(old.id)], "scope": "listed",
-                         "halt_reasons": {str(old.id): old.error_code}}
+        assert audit == {"approval_id": "test-card", "id": str(old.id),
+                         "original_error_code": old.error_code}
     assert cli("--approval", "unused-card") == 5
     if field == "remaining":  # A newer verified plan cannot repair an older ambiguous subset.
         with world.engine.begin() as conn:

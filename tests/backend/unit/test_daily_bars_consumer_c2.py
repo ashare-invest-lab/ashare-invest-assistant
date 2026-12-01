@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import psycopg
 import pytest
-from redis import ConnectionError as RedisConnectionError
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.market import daily_bars, trading_calendar
@@ -24,6 +25,7 @@ from app.ingest.egress import single_egress
 from app.marketdata.daily_bars import DailyBar
 from app.marketdata.daily_bars_outbox import enqueue
 from psycopg import sql
+from redis import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine, event, func, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -46,6 +48,15 @@ def implementation():
     name = "app.ingest.daily_bars_consumer"
     assert importlib.util.find_spec(name), "C2 ingest consumer missing"
     return importlib.import_module(name)
+
+
+def install_halt_clear(engine):
+    """Install the production function in the disposable synthetic C2 database."""
+    migration = importlib.import_module("migrations.versions.0046_halt_clear_maint_entry")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA ops")
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
 
 
 @pytest.fixture
