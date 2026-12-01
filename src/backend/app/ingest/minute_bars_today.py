@@ -9,9 +9,8 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import TypedDict
 
 from sqlalchemy import Connection, Engine, select, text
 from sqlalchemy.dialects.postgresql import insert
@@ -19,14 +18,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
 from app.db.tables.market import minute_bars
-from app.ingest import egress
+from app.ingest import daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
-from app.ingest.daily_lists import HALT, STOP, DailyHaltError
+from app.ingest.daily_lists import DailyHaltError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 
 MINUTE_BARS_TODAY_BATCH_LIMIT = 0
+LIVE_CALL_BUDGETS = range(1, 6)
 _SOURCE = "mairui"
 _FIELDS = dict(zip("ohlcva", ("open", "high", "low", "close", "volume", "amount"), strict=True))
 _MAX_VALUE = Decimal("9999999999999999.9999")  # minute_bars uses numeric(20,4).
@@ -43,6 +43,11 @@ def today_path(code: str, level: int = 1) -> str:
         except CodeReject:
             pass
     raise ValueError("minute-bars today requires a valid SH or SZ A-share code")
+
+
+def check_today_date(day: dt.date, now: dt.datetime) -> None:
+    if now.astimezone(BEIJING).date() != day:
+        raise DailyHaltError("minute-bars today requires the current Beijing date")
 
 
 @dataclass(frozen=True)
@@ -186,20 +191,14 @@ def _write_bars(
     return written
 
 
-class _WireOptions(TypedDict, total=False):
-    transport: Callable[..., tuple[int, object]]
-
-
 @dataclass(frozen=True)
 class TodayEgress:
     engine: Engine
-    core: IngestCore
+    core: IngestCore | None
     lease: egress.EgressLease
     user_id: uuid.UUID
     licence_id: uuid.UUID
-    secret: str = field(repr=False)
     clock: Callable[[], dt.datetime]
-    transport: Callable[..., tuple[int, object]] | None = None
 
 
 def backfill_today(
@@ -209,40 +208,54 @@ def backfill_today(
     dry_run: bool = True,
     body: object = None,
     live: TodayEgress | None = None,
+    max_calls: int = MINUTE_BARS_TODAY_BATCH_LIMIT,
 ) -> TodayResult:
     if dry_run:
         return parse_today(code, day, [] if body is None else body)
-    if MINUTE_BARS_TODAY_BATCH_LIMIT <= 0:
-        raise DailyHaltError("MINUTE_BARS_TODAY_BATCH_LIMIT=0，禁止实取")
+    if type(max_calls) is not int or max_calls not in LIVE_CALL_BUDGETS:
+        raise DailyHaltError("minute-bars today requires an explicit max_calls of 1–5")
     path = today_path(code)
     if live is None or not isinstance(live.licence_id, uuid.UUID):
         raise DailyHaltError("minute-bars today requires controlled egress and a source licence ID")
+    if live.core is None:
+        raise egress.EgressDenied("core_unavailable")
     clock = live.clock
 
     def check_day() -> None:
-        if clock().astimezone(BEIJING).date() != day:
-            raise DailyHaltError("minute-bars today requires the current Beijing date")
+        check_today_date(day, clock())
 
-    wire: _WireOptions = {} if live.transport is None else {"transport": live.transport}
-    response = egress.mairui_get(
-        lease=live.lease,
-        core=live.core,
-        engine=live.engine,
-        licence_id=live.licence_id,
-        user_id=live.user_id,
-        path=path,
-        secret=live.secret,
-        priority=Priority.P1,
-        clock=clock,
-        stop=STOP,
-        halt=HALT,
-        decimal=True,
-        preflight=check_day,
-        before_send=check_day,
-        **wire,
-    )
+    check_day()
+    stop, halt = daily_lists.STOP, daily_lists.HALT
+    if stop.exists() or halt.exists():
+        raise egress.EgressDenied("halt_present")
+    try:
+        secret = daily_lists.credential(live.engine, live.licence_id)
+    except Exception:  # noqa: BLE001 — never expose vault or DB diagnostics with credential data
+        raise DailyHaltError("minute-bars today credential unavailable") from None
+    try:
+        # This single-symbol entry has exactly one send site and no retry.
+        response = egress.mairui_get(
+            lease=live.lease,
+            core=live.core,
+            engine=live.engine,
+            licence_id=live.licence_id,
+            user_id=live.user_id,
+            path=path,
+            secret=secret,
+            priority=Priority.P1,
+            clock=clock,
+            stop=stop,
+            halt=halt,
+            decimal=True,
+            preflight=check_day,
+            before_send=check_day,
+        )
+    finally:
+        secret = ""
     if response.signal is not Signal.OK:
         raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
+    if response.status != 200:
+        raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
     fetched_at = clock()
     parsed = parse_today(code, day, response.body)
     if not parsed.bars:

@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli daily-bars-backfill --years 3 "
             "[--trade-date YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli minute-bars-backfill --code <######.SH|######.SZ> "
-            "--date YYYY-MM-DD\n"
+            "--date YYYY-MM-DD [--apply --max-calls N [--licence-id UUID]]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
             "      python -m app.cli daily-bars-import-tdx --root <dir> --audit-dir <dir> "
