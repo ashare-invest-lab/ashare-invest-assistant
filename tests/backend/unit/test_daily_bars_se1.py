@@ -1,0 +1,415 @@
+"""Fictional responses and in-memory DB/Redis fakes. No service or network fixtures."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import uuid
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from decimal import Decimal
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, create_autospec
+
+import pytest
+from sqlalchemy import Connection, Engine
+from sqlalchemy.sql import Select
+from sqlalchemy.sql.dml import Insert, Update
+from sqlalchemy.sql.elements import TextClause
+
+from app.cli import daily_bars_se1 as se1
+from app.cli.__main__ import COMMANDS
+from app.config import Settings
+from app.db.tables.licences import data_licence_events, user_data_licences
+from app.ingest import daily_bars, egress, netguard
+from app.ingest.state import Priority
+
+NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
+DAY = dt.date(2026, 12, 1)
+CODE = "600000.SH"
+OWNER = uuid.UUID(int=1)
+LICENCE = uuid.UUID(int=2)
+FICTIONAL_VALUE = "fake fixture value / 不是真许可"
+MAIRUI_GET = egress.mairui_get
+
+
+@dataclass
+class World:
+    root: Path
+    stops: se1.StopPaths
+    engine: Mock
+    conn: Mock
+    wire: Mock
+    write: Mock
+    redis: Mock
+    settings: Settings
+    lease: Mock
+    grant: Mock
+    now: dt.datetime = NOW
+    paused: dt.datetime | None = None
+    prior_retry: dt.datetime | None = None
+    escalated_at: dt.datetime | None = None
+    halted: list[dict[str, object]] = field(default_factory=list)
+    pending: list[dict[str, str]] = field(default_factory=lambda: [
+        {"status": "pending", "batch_kind": "backfill", "id": str(i)} for i in range(9)
+    ])
+    writes: list[object] = field(default_factory=list)
+
+    @property
+    def out(self) -> Path:
+        return self.root / "result"
+
+    @property
+    def ledger(self) -> Path:
+        return self.root / "canonical" / se1.SENT
+
+    def cli(self, *args: str, out: Path | None = None) -> int:
+        return se1.main(
+            ["--code", CODE, "--trade-date", str(DAY),
+             "--receipt-dir", str(out or self.out), *args],
+            settings=self.settings, engine=self.engine, ledger=self.ledger, stops=self.stops,
+            clock=lambda: self.now,
+        )
+
+    def scalar(self, stmt: Select) -> object:
+        columns = list(stmt.selected_columns.keys())
+        if columns == ["paused_until"]:
+            return self.paused
+        if columns == ["is_open"]:
+            return True
+        assert columns == ["max"]
+        return self.prior_retry
+
+    def execute(self, stmt: Select | Insert | Update | TextClause, *_args: object) -> Mock:
+        if isinstance(stmt, (Insert, Update)):
+            assert stmt.table in (user_data_licences, data_licence_events)
+            self.writes.append(stmt.table)
+            return Mock(**{"scalar_one.return_value": LICENCE})
+        if isinstance(stmt, TextClause):
+            return Mock(**{
+                "scalar_one_or_none.return_value": self.escalated_at,
+                "scalars.return_value": [],
+            })
+        columns = list(stmt.selected_columns.keys())
+        if "stats" in columns:
+            return Mock(**{"mappings.return_value": self.halted})
+        if columns == ["is_open"]:
+            return Mock(**{"scalar_one_or_none.return_value": True})
+        if columns == ["id"]:
+            result = Mock()
+            result.first.return_value = (LICENCE,)
+            result.scalars.return_value.all.return_value = [OWNER]
+            return result
+        assert "status" in columns
+        row = SimpleNamespace(
+            status="active", tier="free", held=None, paused_until=self.paused, expires_on=None,
+            deleted_at=None,
+        )
+        return Mock(**{"first.return_value": row})
+
+
+@pytest.fixture
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    conn = create_autospec(Connection, instance=True)
+    engine = create_autospec(Engine, instance=True)
+    conn.engine = engine
+    engine.connect.return_value = nullcontext(conn)
+    engine.begin.return_value = nullcontext(conn)
+    conn.begin.return_value = nullcontext()
+    wire = Mock(return_value=(200, [{
+        "t": str(DAY), "o": 10, "h": 12, "l": 9, "c": Decimal("10.123456789123456789"),
+        "v": Decimal("3.12"), "a": 3000, "sf": 0, "code": CODE,
+    }]))
+    grant = Mock(return_value=daily_bars.DailyBarsGrant(
+        OWNER, LICENCE, uuid.UUID(int=3), NOW - dt.timedelta(days=1),
+        NOW + dt.timedelta(days=1), "fictional digest",
+    ))
+    redis = Mock(**{"exists.return_value": 0})
+    lease = Mock(return_value=nullcontext(Mock(spec=egress.EgressLease)))
+    world = World(
+        tmp_path, se1.StopPaths(tmp_path / "STOP", tmp_path / "shared", tmp_path / "routine"),
+        engine, conn, wire, Mock(), redis, Settings(_env_file=None, daily_bars_source="mairui"),
+        lease, grant,
+    )
+    conn.execute.side_effect = world.execute
+    conn.scalar.side_effect = world.scalar
+    elapsed = 0.0
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    monkeypatch.setattr(se1, "_attempted", False)
+    monkeypatch.setattr(se1.jobs, "_redis", Mock(return_value=redis))
+    monkeypatch.setattr(se1, "upsert_daily_bars", world.write)
+    monkeypatch.setattr(daily_bars, "read_daily_bars_grant", grant)
+    monkeypatch.setattr(se1.daily_lists, "credential", Mock(return_value=FICTIONAL_VALUE))
+    monkeypatch.setattr(egress, "single_egress", lease)
+    monkeypatch.setattr(egress, "_lease_is_valid", Mock(return_value=True))
+    monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(netguard, "egress_window", Mock(return_value=nullcontext()))
+    real_get = partial(MAIRUI_GET, transport=wire)
+    monkeypatch.setattr(egress, "mairui_get", Mock(side_effect=real_get))
+    return world
+
+
+def test_dry_run(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    assert COMMANDS["daily-bars-se1"] is se1.main
+    assert world.cli() == 0
+    assert "window=2026-12-01..2026-12-01 estimated_calls=1" in capsys.readouterr().out
+    world.wire.assert_not_called()
+    world.lease.assert_not_called()
+    se1.daily_lists.credential.assert_not_called()
+    world.write.assert_not_called()
+    assert not world.writes
+    assert not world.ledger.exists()
+    assert not world.out.exists()
+
+
+def test_keeps_receipt_and_refuses_second_attempt(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, body = world.wire.return_value
+    body[0].update({
+        "echo": f"url/{FICTIONAL_VALUE}?id={LICENCE}",
+        "AUTHORIZATION": "fixture only",
+        "secret": "fixture only",
+        "nested": {"licence_id": str(LICENCE)},
+    })
+    receipt = world.out / se1.RESPONSE
+    parse = daily_bars.parse_history
+
+    def parse_saved(code: str, start: dt.date, end: dt.date, saved: object) -> object:
+        assert world.ledger.exists()
+        assert (world.out / se1.SENT).exists()
+        assert saved == json.loads(receipt.read_text(), parse_float=Decimal)
+        assert saved != body
+        return parse(code, start, end, saved)
+
+    monkeypatch.setattr(daily_bars, "parse_history", parse_saved)
+    assert world.cli("--apply") == 0
+    marker = world.out / se1.SENT
+    assert marker.stat().st_mode & 0o777 == 0o600
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    payload = receipt.read_text()
+    for sensitive in (FICTIONAL_VALUE, str(LICENCE), "authorization", "secret", "licence_id"):
+        assert sensitive not in payload.lower()
+    world.wire.assert_called_once_with(
+        "/hsstock/history/600000.SH/d/n/", FICTIONAL_VALUE, "?st=20261201&et=20261201",
+        decimal=True,
+    )
+    kwargs = egress.mairui_get.call_args.kwargs
+    assert kwargs["stop"] == world.stops.stop
+    assert kwargs["halt"] == world.stops.shared
+    assert kwargs["priority"] == Priority.P1
+    written = world.write.call_args
+    assert written.kwargs == {"source": "mairui", "licence_id": LICENCE, "fetched_at": NOW}
+    assert written.args[1].bars[0].volume == Decimal(312)
+    assert written.args[1].bars[0].close == Decimal("10.123456789123456789")
+    assert world.cli("--apply") == 1
+    assert "already_attempted" in capsys.readouterr().out
+    # Emulate a fresh CLI process, including a different response directory.
+    monkeypatch.setattr(se1, "_attempted", False)
+    assert world.cli("--apply", out=world.root / "other") == 1
+    assert world.wire.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("gate", "reason"),
+    [
+        ("stop", "stop_present"), ("shared", "shared_halt_present"),
+        ("routine", "routine_halt_present"), ("routine_db", "routine_db_halt_present"),
+        ("paused", "licence_cooldown"), ("prior_retry", "licence_cooldown"),
+        ("escalated_at", "licence_cooldown"), ("redis", "ingest_paused"),
+        ("lease", "single_egress_not_held"), ("grant", "data_licence_unavailable"),
+        ("early", "trade_date_not_final"),
+    ],
+)
+def test_sends_zero_when_blocked(
+    world: World, gate: str, reason: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    if gate == "routine_db":
+        world.halted.append({
+            "batch_kind": "daily", "window_trading_days": None, "trade_date": DAY,
+            "created_at": NOW, "stats": {}, "user_id": OWNER, "batch_seq": 0,
+            "idempotency_key": f"{OWNER}:{DAY}:None:daily:0",
+        })
+    elif gate in {"paused", "prior_retry", "escalated_at"}:
+        setattr(world, gate, NOW + dt.timedelta(minutes=1))
+    elif gate == "redis":
+        world.redis.exists.return_value = 1
+    elif gate == "lease":
+        world.lease.return_value = nullcontext(None)
+    elif gate == "grant":
+        world.grant.return_value = None
+    elif gate == "early":
+        world.now = NOW - dt.timedelta(hours=4)
+    else:
+        getattr(world.stops, gate).touch()
+    assert world.cli("--apply") == 1
+    assert reason in capsys.readouterr().out
+    world.wire.assert_not_called()
+    world.write.assert_not_called()
+    assert not world.writes
+    assert not world.ledger.exists()
+
+
+def test_listed_halts_and_nine_pending_are_untouched(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listed = world.root / "listed"
+    listed.write_text("halt fixture")
+    monkeypatch.setattr(daily_bars, "HALT", listed)
+    listed_row = {"batch_kind": "backfill", "status": "halted", "trade_date": DAY, "stats": {}}
+    world.halted.append(listed_row)
+    pending = [row.copy() for row in world.pending]
+    assert world.cli("--apply") == 0
+    assert world.wire.call_count == 1
+    assert listed.read_text() == "halt fixture"
+    assert world.halted == [listed_row]
+    assert world.pending == pending
+    assert not world.writes
+
+
+@pytest.mark.parametrize(("status", "body"), [(200, {"error_code": 103}), (429, "103: throttled")])
+def test_limit_response_is_saved_then_settled(
+    world: World, status: int, body: object, capsys: pytest.CaptureFixture[str],
+) -> None:
+    world.wire.return_value = status, body
+    assert world.cli("--apply") == 1
+    assert "daily_bars_ip_limited" in capsys.readouterr().out
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == body
+    assert data_licence_events in world.writes
+    assert user_data_licences in world.writes
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_hard_response_keeps_receipt_and_halts_routine(world: World) -> None:
+    world.wire.return_value = 403, {"error": "fixture denial"}
+    assert world.cli("--apply") == 1
+    assert not world.stops.routine.is_file()
+    assert not world.stops.shared.is_file()
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == {"error": "fixture denial"}
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_receipt_survives_parse_failure(world: World) -> None:
+    invalid = [{"t": str(DAY), "sf": 0}]
+    world.wire.return_value = 200, invalid
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == invalid
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_refuses_replaced_receipt(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    load = se1.Receipt.load
+
+    def replace_before_read(receipt: se1.Receipt) -> object:
+        receipt.path.write_text("[]")
+        return load(receipt)
+
+    monkeypatch.setattr(se1.Receipt, "load", replace_before_read)
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_receipt_survives_failed_cooldown_persistence(world: World) -> None:
+    world.wire.return_value = 429, "103: throttled"
+
+    def fail_pause(stmt: Select | Insert | Update | TextClause, *args: object) -> Mock:
+        if isinstance(stmt, Update) and stmt.table is user_data_licences:
+            raise RuntimeError("fictional storage failure")
+        return world.execute(stmt, *args)
+
+    world.conn.execute.side_effect = fail_pause
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == "103: throttled"
+    assert world.stops.shared.is_file()
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_wire_observer_retains_malformed_json(
+    world: World, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exercise the production decode branch with an entirely synthetic wire.
+    egress.mairui_get.side_effect = MAIRUI_GET
+    address = ("192.0.2.1", 443)
+    fake_socket = SimpleNamespace(
+        AF_INET=2, SOCK_STREAM=1, socket=Mock(),
+        getaddrinfo=Mock(return_value=[(2, 1, 0, "", address)]),
+    )
+    payload = "malformed fixture " + FICTIONAL_VALUE
+    fake_http = Mock()
+    fake_response = Mock(status=200)
+    fake_response.read.return_value = payload.encode()
+    fake_http.getresponse.return_value = fake_response
+    monkeypatch.setattr(egress, "socket", fake_socket)
+    monkeypatch.setattr(egress, "ssl", SimpleNamespace(create_default_context=Mock()))
+    monkeypatch.setattr(netguard, "register_resolved_ip", Mock())
+    monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=fake_http))
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == "malformed fixture [REDACTED]"
+    assert world.ledger.is_file()
+    assert world.cli("--apply") == 1
+    assert fake_http.request.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_transport_failure_does_not_release_attempt(world: World) -> None:
+    world.wire.side_effect = TimeoutError
+    assert world.cli("--apply") == 1
+    assert world.ledger.is_file()
+    assert not (world.out / se1.RESPONSE).exists()
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+def test_stop_during_pacing_blocks_wire(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    advance = egress.time.sleep
+
+    def stop_during_sleep(seconds: float) -> None:
+        world.stops.stop.touch()
+        advance(seconds)
+
+    monkeypatch.setattr(egress.time, "sleep", stop_during_sleep)
+    assert world.cli("--apply") == 1
+    world.wire.assert_not_called()
+    assert not world.ledger.exists()
+
+
+def test_stop_during_response_keeps_receipt_without_upsert(world: World) -> None:
+    status_body = world.wire.return_value
+
+    def stop_then_reply(*_args: object, **_kwargs: object) -> object:
+        world.stops.stop.touch()
+        return status_body
+
+    world.wire.side_effect = stop_then_reply
+    assert world.cli("--apply") == 1
+    assert (world.out / se1.RESPONSE).is_file()
+    assert world.cli("--apply") == 1
+    assert world.wire.call_count == 1
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [("--code", CODE), ("--max-calls", "2")])
+def test_rejects_widening_request(world: World, args: tuple[str, str]) -> None:
+    if args[0] == "--code":
+        assert world.cli("--apply", *args) == 1
+    else:
+        with pytest.raises(SystemExit, match="2"):
+            world.cli("--apply", *args)
+    world.wire.assert_not_called()

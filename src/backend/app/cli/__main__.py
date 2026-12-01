@@ -10,6 +10,7 @@ from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
 from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
+from app.cli.daily_bars_se1 import main as daily_bars_se1_main
 from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
@@ -23,6 +24,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
+    "daily-bars-se1": daily_bars_se1_main,
     "daily-bars-halt-clear": daily_bars_halt_clear_main,
     "cards-import": cards_import_main,
     "daily-bars-import-tdx": tdx_daily_main,
@@ -43,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
             "[--trade-date YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
+            "      python -m app.cli daily-bars-se1 --code <6位>.SH|SZ --trade-date YYYY-MM-DD "
+            "[--receipt-dir DIR] [--apply]\n"
             "      python -m app.cli daily-bars-import-tdx --root <dir> --audit-dir <dir> "
             "--until YYYY-MM-DD [--from YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli intraday-bars-import-tdx --kind lc1|lc5 --root <dir> "

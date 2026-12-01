@@ -71,6 +71,11 @@ class EgressDenied(Exception):  # noqa: N818
         super().__init__(code)
 
 
+def install_guard() -> None:
+    """Install the network guard for a standalone process using this egress."""
+    ng.install()
+
+
 # Release records only (T-A91: not the admit criterion). Issued nonces live in the
 # HMAC closure below; stuffing these dicts must not admit a forged lease.
 _ISSUED_LEASES: dict[str, EgressLease] = {}
@@ -244,6 +249,7 @@ class _BeforeRequestError(Exception):
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -288,11 +294,16 @@ def _https_get(
             raise DailyHaltError("response_too_large")
         try:
             body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
-            if decimal and isinstance(body, dict):
-                body = json.loads(payload)
         except (ValueError, UnicodeError):
             message = payload.decode("utf-8", errors="replace")
+            if on_response is not None:
+                on_response(message)
             body = message if response_signal(response.status, message)[0] != Signal.OK else None
+        else:
+            if on_response is not None:
+                on_response(body)
+            if decimal and isinstance(body, dict):
+                body = json.loads(payload)
         return response.status, body
     except (DailyHaltError, _BeforeRequestError, ng.EgressBlocked):
         raise
@@ -520,8 +531,12 @@ def mairui_get(
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
     preflight: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
 ) -> EgressResult:
-    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement."""
+    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
+
+    A response observer must handle its own I/O failures so settlement can proceed.
+    """
     earliest = time.monotonic() + 2
 
     if verify and verification_is_offline():
@@ -605,7 +620,8 @@ def mairui_get(
             if transport is _https_get:
                 final_check(at_wire=False)
                 status_code, body = transport(
-                    path, secret, query, decimal=decimal, at_wire=final_check
+                    path, secret, query, decimal=decimal, at_wire=final_check,
+                    on_response=on_response,
                 )
             else:
                 final_check()
@@ -615,6 +631,8 @@ def mairui_get(
                     status_code, body = transport(path, secret, query)
                 else:
                     status_code, body = transport(path, secret)
+                if on_response is not None and status_code:
+                    on_response(body)
     except _BeforeRequestError as exc:
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
