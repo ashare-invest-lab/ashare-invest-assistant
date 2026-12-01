@@ -25,6 +25,7 @@ from app.db.tables.market import trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
+from app.marketdata.index_bars import FEATURE, SOURCE, IndexRegime
 from app.replay.baseline import VERSION
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
@@ -32,6 +33,7 @@ from app.signals.models import Evidence
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 SCHEMA = "p2n04-analysis-v1"
+_G02_APPROVAL_GAP = "g02_approval_unavailable"
 GROUPS = {
     "technical": ("f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14"),
     "capital": ("f.amount", "f.main_net_20d"),
@@ -81,6 +83,8 @@ def load_inputs(
     day: dt.date,
     now: dt.datetime,
     registry: dict[str, Any] | None = None,
+    *,
+    index_regime: IndexRegime | None = None,
 ) -> dict[str, Any]:
     cutoff = min(now, dt.datetime.combine(day, dt.time.max, BEIJING))
     if registry is None:
@@ -164,6 +168,7 @@ def load_inputs(
         "frame": frame,
         "frame_error": frame_error,
         "scalars": scalars,
+        "index_regime": index_regime,
         "cached": None,
         "sources": sources,
         "day": day,
@@ -230,6 +235,15 @@ def scalar(
         ):
             candidates.append(r)
     candidates.sort(key=lambda r: instant(r["available_at"]), reverse=True)
+    index = data.get("index_regime") if key == FEATURE else None
+    if index is not None and (
+        not candidates or candidates[0].get("basis", {}).get("source") == SOURCE
+    ):
+        if index.reason:
+            return None, "enum", None, [missing(key, index.reason)], index.as_scalar(day)["basis"]
+        candidates = [index.as_scalar(day)]
+    if not candidates and key == "f.market_regime":
+        return None, None, None, [missing(key, _G02_APPROVAL_GAP)], {}
     if not candidates or entry is None or entry["unit"] is None:
         return None, None, None, [missing(key)], {}
     row = candidates[0]
@@ -242,7 +256,12 @@ def scalar(
         return None, row["unit"], None, [missing(key, "no_current_session_value")], basis
     value = row["value"]
     if basis.get("null_reason"):
-        return None, row["unit"], None, [missing(key, "upstream_null_reason")], basis
+        reason = (
+            basis["null_reason"]
+            if key == FEATURE and basis.get("source") == SOURCE
+            else "upstream_null_reason"
+        )
+        return None, row["unit"], None, [missing(key, reason)], basis
     if value is None:
         return None, row["unit"], None, [missing(key)], basis
     if key in {"f.market_regime", "f.market_regime_idx"}:
@@ -398,6 +417,8 @@ def build_with_suspension(
     code: str,
     day: dt.date,
     now: dt.datetime,
+    *,
+    index_regime: IndexRegime | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -412,7 +433,9 @@ def build_with_suspension(
     load_error = None
     try:
         with conn.begin_nested():
-            data = load_inputs(conn, owner, code, day, now, registry=registry)
+            data = load_inputs(
+                conn, owner, code, day, now, registry=registry, index_regime=index_regime,
+            )
     except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
         load_error = type(exc).__name__
         data = {
@@ -424,6 +447,7 @@ def build_with_suspension(
             "frame_error": True,
             "frame": None,
             "scalars": [],
+            "index_regime": index_regime,
             "cached": None,
             "sources": [],
         }

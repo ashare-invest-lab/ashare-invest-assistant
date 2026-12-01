@@ -24,6 +24,8 @@ from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import (
     daily_bars,
+    index_daily_bar_versions,
+    raw_payloads,
     securities,
     security_listing_status_history,
     trading_calendar,
@@ -553,6 +555,103 @@ def upsert_daily_bars(
         _replacement_results=tuple(replacement_results),
         _reconcile_sink=reconcile_sink,
     )
+
+def upsert_index_daily_bars(
+    conn: Connection,
+    bars: Sequence[DailyBar],
+    *,
+    code: str,
+    licence_id: uuid.UUID,
+    receipt_id: uuid.UUID,
+    seen_at: dt.datetime,
+) -> tuple[int, int]:
+    """Project accepted index bars and retain observed revisions for PIT readers."""
+    from app.marketdata.index_bars import SOURCE, final_at
+
+    if seen_at.tzinfo is None:
+        raise ValueError("index_seen_at_must_be_aware")
+    if any(
+        bar.code != code or bar.adj_type != "none"
+        or any(value is None for value in (bar.open, bar.high, bar.low, bar.close))
+        for bar in bars
+    ):
+        raise ValueError("invalid_index_daily_bar")
+    if conn.scalar(select(securities.c.type).where(securities.c.code == code)) != "index":
+        raise ValueError("index_security_identity_unverified")
+    eligible = [bar for bar in bars if seen_at >= final_at(bar.trade_date)]
+    if not eligible:
+        return 0, 0
+
+    conn.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended(f"index-bars:{code}", 0)))
+    )
+    versions = index_daily_bar_versions.c
+    latest = {
+        row.trade_date: row
+        for row in conn.execute(
+            select(versions.trade_date, versions.seen_at, versions.bar_hash)
+            .where(
+                versions.code == code,
+                versions.licence_id == licence_id,
+                versions.trade_date.in_([bar.trade_date for bar in eligible]),
+            )
+            .distinct(versions.trade_date)
+            .order_by(versions.trade_date, versions.seen_at.desc())
+        )
+    }
+    revised: list[DailyBar] = []
+    version_rows = []
+    for bar in eligible:
+        encoded = ":".join(str(v.normalize()) for v in (
+            bar.open, bar.high, bar.low, bar.close,
+        ) if v is not None)
+        bar_hash = hashlib.sha256(encoded.encode()).hexdigest()
+        previous = latest.get(bar.trade_date)
+        if previous is not None and previous.bar_hash == bar_hash:
+            continue
+        if previous is not None and seen_at <= previous.seen_at:
+            raise ValueError("index_revision_timestamp_conflict")
+        revised.append(bar)
+        version_rows.append({
+            "code": code,
+            "licence_id": licence_id,
+            "trade_date": bar.trade_date,
+            "seen_at": seen_at,
+            "close": bar.close,
+            "bar_hash": bar_hash,
+            "raw_payload_id": receipt_id,
+        })
+    if revised:
+        conn.execute(insert(index_daily_bar_versions), version_rows)
+        conn.execute(
+            update(raw_payloads).where(raw_payloads.c.id == receipt_id).values(pinned=True)
+        )
+    # First projection reuses the existing writer. Revisions of this index
+    # licence can update its own projection while retaining all PIT versions.
+    initial = [bar for bar in revised if bar.trade_date not in latest]
+    new = upsert_daily_bars(
+        conn, DailyBarsResult(bars=initial), source=SOURCE, licence_id=licence_id,
+        fetched_at=seen_at,
+    )
+    changed = new.inserted
+    for bar in revised:
+        if bar.trade_date not in latest:
+            continue
+        changed += conn.execute(update(daily_bars).where(
+            daily_bars.c.code == code,
+            daily_bars.c.trade_date == bar.trade_date,
+            daily_bars.c.adj_type == "none",
+            daily_bars.c.source == SOURCE,
+            daily_bars.c.source_licence_id == licence_id,
+            daily_bars.c.fetched_at < seen_at,
+        ).values(
+            open=bar.open,
+            high=bar.high,
+            low=bar.low,
+            close=bar.close,
+            fetched_at=seen_at,
+        )).rowcount
+    return len(revised), changed
 
 
 def daily_universe(
