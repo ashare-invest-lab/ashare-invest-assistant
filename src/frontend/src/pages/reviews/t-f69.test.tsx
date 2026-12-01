@@ -71,7 +71,7 @@ describe('T-F69 复盘页面', () => {
     await waitFor(() => expect(router.state.location.pathname).toBe('/reviews/review-example-legacy'));
     expect(await screen.findByText('暂无版本内容。')).toBeInTheDocument();
     expect(screen.getByTestId('review-gap')).toHaveTextContent('无数据源');
-    expect(screen.getByTestId('review-save-version')).toBeDisabled();
+    expect(screen.getByTestId('review-edit-version')).toBeDisabled();
 
     const body = await fetch(`${API}/reviews/review-example-legacy`).then((response) => response.json()) as {
       data_status: string;
@@ -186,7 +186,9 @@ describe('T-F69 复盘页面', () => {
     server.use(http.post(`${API}/reviews/review-example-1/versions`, () => HttpResponse.json({ error: { code: 'VERSION_CONFLICT', message: '版本号已变化', details: { current_version_no: 3 }, request_id: 'mock-conflict' } }, { status: 409 })));
     renderAt('/reviews/review-example-1');
     await screen.findByText(/先记录执行条件/);
-    await user.click(screen.getByTestId('review-save-version'));
-    expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('第 3 版');
+    await user.click(screen.getByTestId('review-edit-version'));
+    await user.type(screen.getByLabelText('复盘笔记'), '补充执行记录');
+    await user.click(screen.getByTestId('review-version-submit'));
+    expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('保存失败：当前已是第 3 版。你的草稿已保留，可改以第 3 版为底后再提交。');
   });
 });
