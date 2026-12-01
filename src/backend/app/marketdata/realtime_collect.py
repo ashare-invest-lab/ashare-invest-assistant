@@ -18,6 +18,7 @@ from inspect import Parameter, signature
 from pathlib import Path
 from typing import Final
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Engine, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -53,18 +54,20 @@ OPEN_SESSIONS = frozenset({"morning", "afternoon"})
 _TIMESTAMP_TEXT = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
+_LOCAL_TIMESTAMP_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
 
-# 原始字段名均未验证（U8，T-B195）。每个系统字段只允许一个原始字段名。
-REALTIME_FIELD_MAP: Final[Mapping[str, str]] = {
-    "code": "code",
-    "ts": "ts",
-    "price": "price",
-    "pct_change": "pct_change",
-    "volume": "volume",
-    "amount": "amount",
-    "is_suspended": "is_suspended",
-    "limit_up": "limit_up",
-    "limit_down": "limit_down",
+# 出处：T003 §1 与 T-B195 U8 Q2 实测映射登记，实测键优先于兼容键。
+# t 无时区时按 Asia/Shanghai 解释为约定，尚未验证；volume、停牌、涨跌停也未验证。
+REALTIME_FIELD_MAP: Final[Mapping[str, tuple[str, ...]]] = {
+    "code": ("dm",),
+    "ts": ("t", "ts"),
+    "price": ("p", "price"),
+    "pct_change": ("pc", "pct_change"),
+    "volume": ("volume",),
+    "amount": ("cje", "amount"),
+    "is_suspended": (),
+    "limit_up": (),
+    "limit_down": (),
 }
 
 Transport = Callable[[str, str], tuple[int, object]]
@@ -102,7 +105,10 @@ def _response_rows(body: object) -> list[Mapping[str, object]]:
 
 
 def _mapped_value(row: Mapping[str, object], field: str) -> object | None:
-    return row.get(REALTIME_FIELD_MAP[field])
+    for key in REALTIME_FIELD_MAP[field]:
+        if (value := row.get(key)) is not None:
+            return value
+    return None
 
 
 def _quote_timestamp(value: object) -> dt.datetime:
@@ -125,6 +131,21 @@ def _quote_timestamp(value: object) -> dt.datetime:
     return stamp.astimezone(dt.UTC)
 
 
+def _mapped_quote_timestamp(row: Mapping[str, object]) -> dt.datetime:
+    value = _mapped_value(row, "ts")
+    if (
+        row.get("t") is not None
+        and isinstance(value, str)
+        and _LOCAL_TIMESTAMP_TEXT.fullmatch(value)
+    ):
+        try:
+            stamp = dt.datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise RealtimeCollectionStoppedError("realtime_timestamp_invalid") from exc
+        value = stamp.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    return _quote_timestamp(value)
+
+
 def _parse_response_code(value: object) -> tuple[str, str | None] | None:
     if not isinstance(value, str):
         return None
@@ -145,9 +166,10 @@ def _match_response_code(
         return None
     digits, exchange = parsed
     candidates = requested_by_digits.get(digits, [])
-    if exchange is not None:
-        candidates = [code for code in candidates if code.partition(".")[2] == exchange]
-    return candidates[0] if len(candidates) == 1 else None
+    if len(candidates) != 1:
+        return None
+    code = candidates[0]
+    return code if exchange is None or code.partition(".")[2] == exchange else None
 
 
 def _normalise_rows(
@@ -159,8 +181,9 @@ def _normalise_rows(
     reasons = {"dm_missing": 0, "dm_format": 0, "unmatched": 0, "duplicate": 0, "coverage": 0}
     forms = {"form_digits": 0, "form_suffix": 0, "form_prefix": 0, "form_other": 0}
     matched: dict[str, Mapping[str, object]] = {}
+    seen: set[str] = set()
     for row in rows:
-        dm_value = row.get("dm")
+        dm_value = _mapped_value(row, "code")
         parsed_dm = _parse_response_code(dm_value)
         if parsed_dm is None:
             reasons["dm_missing" if dm_value is None else "dm_format"] += 1
@@ -174,7 +197,7 @@ def _normalise_rows(
             forms["form_prefix"] += 1
 
         dm_code = _match_response_code(parsed_dm, requested_by_digits)
-        code_value = _mapped_value(row, "code")
+        code_value = row.get("code")
         if dm_code is None or (
             code_value is not None
             and _match_response_code(_parse_response_code(code_value), requested_by_digits)
@@ -182,27 +205,32 @@ def _normalise_rows(
         ):
             reasons["unmatched"] += 1
             continue
-        if dm_code in matched:
+        if dm_code in seen:
+            # duplicate 计每个代码首条之后的多余记录，所有重复记录均不入库。
             reasons["duplicate"] += 1
+            matched.pop(dm_code, None)
             continue
+        seen.add(dm_code)
         matched[dm_code] = row
 
     reasons["coverage"] = len(set(requested) - matched.keys())
-    if any(reasons.values()):
+    if not matched or any(reasons.values()):
         log.warning(
-            "实时行情代码校验失败 requested=%d rows=%d matched=%d %s",
+            "%s requested=%d rows=%d matched=%d %s",
+            "实时行情代码部分覆盖" if matched else "实时行情代码校验失败",
             len(requested),
             sum(forms.values()),
             len(matched),
             " ".join(f"{key}={count}" for key, count in {**reasons, **forms}.items()),
         )
+    if not matched:
         raise RealtimeCollectionStoppedError("realtime_code_invalid")
 
-    # 整批代码通过后再处理时间戳和行情字段。
+    # 只对通过代码校验的记录处理时间戳和行情字段。
     output: list[dict[str, object]] = []
     for code, row in matched.items():
         payload = dict(row)
-        quote_ts = _quote_timestamp(_mapped_value(row, "ts"))
+        quote_ts = _mapped_quote_timestamp(row)
         output.append(
             {
                 "code": code,
@@ -348,7 +376,8 @@ def _write_rows(conn: Connection, rows: Sequence[dict[str, object]], batch_id: u
         index_where=quotes_snapshot.c.source_licence_id.is_not(None)
         & quotes_snapshot.c.source.in_([SOURCE]),
     )
-    result = conn.execute(stmt)
+    # psycopg 在 INSERT 结果关闭后可能不再提供 rowcount。
+    result = conn.execute(stmt.execution_options(preserve_rowcount=True))
     return max(int(result.rowcount or 0), 0)
 
 
@@ -539,7 +568,8 @@ def collect_realtime_quotes(
         request_licence = active_licence_id(conn, owner, request_stamp)
         if request_licence is None:
             raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
-        query = "?stock_codes=" + quote(",".join(group), safe=",")
+        query = "?stock_codes=" + quote(",".join(code.split(".", 1)[0] for code in group), safe=",")
+
         def check_session(licence: uuid.UUID = request_licence) -> None:
             stamp = _now(read_clock())
             current = _open_clock(conn, settings, stamp)

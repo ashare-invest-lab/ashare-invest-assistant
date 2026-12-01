@@ -357,15 +357,18 @@ def test_normalization_rejects_ambiguous_dm_prefix() -> None:
         )
 
 
-def test_normalization_rejects_mixed_valid_and_invalid_batch() -> None:
-    with pytest.raises(
-        realtime_collect.RealtimeCollectionStoppedError, match="realtime_code_invalid"
-    ):
-        realtime_collect._normalise_rows(
-            ["600000.SH", "000001.SZ"],
-            [{"dm": "600000", "ts": NOW}, {"dm": "invalid", "ts": NOW}],
-            NOW,
-        )
+#563 裁定②：格式错误的记录单独丢弃，保留已回挂的行情并记录缺口。
+def test_normalization_mixed_batch_keeps_valid_rows(caplog: pytest.LogCaptureFixture) -> None:
+    rows = realtime_collect._normalise_rows(
+        ["600000.SH", "000001.SZ"],
+        [{"dm": "600000", "ts": NOW}, {"dm": "invalid", "ts": NOW}],
+        NOW,
+    )
+    assert [row["code"] for row in rows] == ["600000.SH"]
+    assert "dm_format=1" in caplog.text
+    assert "coverage=1" in caplog.text
+    assert "600000" not in caplog.text
+    assert "000001" not in caplog.text
 
 
 def test_nonmapped_response_keys_do_not_populate_snapshot_fields() -> None:
@@ -388,7 +391,8 @@ def test_nonmapped_response_keys_do_not_populate_snapshot_fields() -> None:
         ],
         NOW,
     )
-    assert rows[0]["price"] is None
+    #563 裁定①：U8 登记的 p 填入最新价，未登记的原始键不填入快照。
+    assert rows[0]["price"] == "99.99"
     assert rows[0]["pct_change"] is None
     assert rows[0]["volume"] is None
     assert rows[0]["amount"] is None
@@ -472,15 +476,18 @@ def test_stop_and_halt_after_response_prevent_write(
     assert engine.begin_calls == 0
 
 
-def test_normalization_rejects_partial_batch() -> None:
-    with pytest.raises(
-        realtime_collect.RealtimeCollectionStoppedError, match="realtime_code_invalid"
-    ):
-        realtime_collect._normalise_rows(
-            ["600000.SH", "000001.SZ"],
-            [{"code": "600000.SH", "dm": "600000", "ts": NOW}],
-            NOW,
-        )
+#563 裁定②：少返回一只只计覆盖缺口，其余已回挂行情照常返回。
+def test_normalization_partial_batch_keeps_matched_rows(caplog: pytest.LogCaptureFixture) -> None:
+    rows = realtime_collect._normalise_rows(
+        ["600000.SH", "000001.SZ"],
+        [{"code": "600000.SH", "dm": "600000", "ts": NOW}],
+        NOW,
+    )
+    assert [row["code"] for row in rows] == ["600000.SH"]
+    assert "dm_format=0" in caplog.text
+    assert "coverage=1" in caplog.text
+    assert "600000" not in caplog.text
+    assert "000001" not in caplog.text
 
 
 def test_calendar_gate_returns_without_transport(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -733,7 +740,8 @@ def test_live_get_target_separates_credential_and_batch_query(
     credential_path = "/hsrl/ssjy_more/" + quote(SYNTHETIC_PLACEHOLDER, safe="")
     for request, batch in zip(client.request.call_args_list, batches, strict=True):
         method, target = request.args
-        stock_codes = ",".join(batch)
+        #563 裁定③：stock_codes 使用实测的六位无后缀代码。
+        stock_codes = ",".join(code.split(".", 1)[0] for code in batch)
         assert method == "GET"
         assert target == credential_path + "?stock_codes=" + stock_codes
         query = parse_qs(urlsplit(target).query, strict_parsing=True)
@@ -771,9 +779,11 @@ def test_live_two_argument_transport_receives_synthetic_path(
         )
 
     assert result == len(codes)
+    #563 裁定③：注入传输也接收六位无后缀的 stock_codes。
+    digits = [code.split(".", 1)[0] for code in codes]
     assert calls == [
-        ("/hsrl/ssjy_more?stock_codes=" + ",".join(codes[:20]), SYNTHETIC_PLACEHOLDER),
-        ("/hsrl/ssjy_more?stock_codes=" + codes[20], SYNTHETIC_PLACEHOLDER),
+        ("/hsrl/ssjy_more?stock_codes=" + ",".join(digits[:20]), SYNTHETIC_PLACEHOLDER),
+        ("/hsrl/ssjy_more?stock_codes=" + digits[20], SYNTHETIC_PLACEHOLDER),
     ]
     resolve.assert_not_called()
 
@@ -1080,7 +1090,8 @@ def test_replay_transport_runs_collection_without_socket_or_credential(
     )
 
     assert result == 1
-    assert calls == [("/hsrl/ssjy_more?stock_codes=990000.SH", "")]
+    #563 裁定③：回放请求同样使用六位无后缀代码。
+    assert calls == [("/hsrl/ssjy_more?stock_codes=990000", "")]
     assert len(writes) == 1
     assert writes[0][0]["code"] == "990000.SH"
     secret_loader.assert_not_called()
