@@ -228,3 +228,4 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_halt.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "isolated HALT"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_wake.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_recover_552_legacy.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
