@@ -168,7 +168,7 @@ def test_recheck_replaces_first_slot(
     conn: Connection, missing: tuple[str, ...], bj_gate: tuple[str, ...], detail: str
 ) -> None:
     record(conn, missing=CODES[:2])
-    record(conn, owner=2, missing=CODES[2:3])
+    record(conn, owner=2)
     record(
         conn,
         "19:00",
@@ -477,6 +477,41 @@ def assert_status_message(
     for value in forbidden:
         assert value.casefold() not in alert["message"].casefold()
     assert alert["message"] == f"{DAY} {expected}"
+
+
+@pytest.mark.parametrize(
+    ("remaining", "detail"),
+    [
+        (0, "复检未完成 1 人（17:40 缺 4，已补齐 2）"),
+        (1, "仍缺 1；17:40 缺 4，已补齐 1；复检未完成 1 人"),
+    ],
+    ids=["other-user-filled", "other-user-still-missing"],
+)
+def test_partial_recheck_failure_counts_missing_user_as_incomplete(
+    conn: Connection,
+    alerts_at: Callable[[str], list[dict[str, str]]],
+    synthetic_users: tuple[list[uuid.UUID], list[str]],
+    remaining: int,
+    detail: str,
+) -> None:
+    (first, second), forbidden = synthetic_users
+    first_gaps = SYNTHETIC_CODES[:2]
+    conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+    record(conn, owner=first.int, missing=first_gaps)
+    record(conn, owner=second.int, missing=SYNTHETIC_CODES[2:])
+    record(
+        conn,
+        "19:00",
+        owner=first.int,
+        missing=first_gaps[:remaining],
+        first_missing=first_gaps,
+    )
+
+    expected = f"19:00 收盘复检（2 人）：{detail}"
+    result = message(conn, "19:05")
+    assert result == f"{DAY} {expected}"
+    assert "已补齐（" not in result
+    assert_status_message(alerts_at("19:05"), expected, forbidden)
 
 
 @pytest.mark.parametrize(

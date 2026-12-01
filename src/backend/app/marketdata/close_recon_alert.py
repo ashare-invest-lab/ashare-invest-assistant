@@ -52,8 +52,26 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
         return []
     day, latest_slot, _ = rows[0]
     stats = [row.stats for row in rows if row.run_date == day and row.slot == latest_slot]
+    users = {item["user_id"] for item in stats}
     missing = sum(len(item["missing"]) for item in stats)
     first_missing = sum(len(item["first_missing"] or []) for item in stats)
+    incomplete = 0
+    if latest_slot == "19:00":
+        missing_rechecks = {
+            row.stats["user_id"]: len(row.stats["missing"])
+            for row in rows
+            if row.run_date == day
+            and row.slot == "17:40"
+            and row.stats["missing"]
+            and row.stats["user_id"] not in users
+        }
+        first_missing += sum(missing_rechecks.values())
+        skipped_users = {
+            item["user_id"] for item in stats if item["unavailable"] and item["first_missing"]
+        }
+        incomplete = len(missing_rechecks) + len(skipped_users)
+        users.update(missing_rechecks)
+
     excluded = sum(
         len(item["suspended"])
         + len(item.get("bj_gate", []))
@@ -63,12 +81,7 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
     if not (missing or first_missing or excluded):
         return []
 
-    incomplete = (
-        len({item["user_id"] for item in stats if item["unavailable"] and item["first_missing"]})
-        if latest_slot == "19:00"
-        else 0
-    )
-    message = f"{day} {latest_slot} {_LABELS[latest_slot]}（{len(stats)} 人）："
+    message = f"{day} {latest_slot} {_LABELS[latest_slot]}（{len(users)} 人）："
     if missing and latest_slot == "17:40":
         message += f"缺 {missing}"
     elif missing or incomplete:
