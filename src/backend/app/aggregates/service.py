@@ -447,7 +447,7 @@ def today(
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
                 bars=t_view.today_bars(conn, code, clock.trade_date, now),
-                history=t_view.history_volumes(conn, code, clock.trade_date),
+                history=t_view.history_volumes(conn, code, clock.trade_date, now),
                 now=now,
                 trading_day=clock.session is not MarketSession.NON_TRADING_DAY
                 and clock.trade_date == now.astimezone(t_view.BEIJING).date(),
