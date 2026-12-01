@@ -179,14 +179,16 @@ def _enqueue(
     """
     if multiday is not None and (
         user_id is None or batch_kind != "backfill" or not window_trading_days or batch_seq != 0
-        or recovery is not None or call_cap is not None or auto_cap is not None or universe is not None
+        or recovery is not None or call_cap is not None or auto_cap is not None
+        or universe is not None
         or remaining is not None or codes is None or len(codes) != 1
         or len(multiday_days) != window_trading_days or multiday_days[-1] != trade_date
     ):
         raise ValueError("multiday requires one stock and an explicit backfill window")
     if auto_cap is not None and (
         type(auto_cap) is not int or auto_cap < 1 or user_id is None
-        or recovery is not None or call_cap is not None or batch_kind != "backfill" or window_trading_days != 1
+        or recovery is not None or call_cap is not None
+        or batch_kind != "backfill" or window_trading_days != 1
         or universe is not None or codes is None or len(codes) != 1 or batch_seq != 0
     ):
         raise ValueError("automatic gapfill requires one code, one day and a backfill batch")

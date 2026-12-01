@@ -318,7 +318,8 @@ def process(
                 try:
                     tag_budget = item["stats"]["call_cap"]
                     batch = multiday_history.MultidayBatch(
-                        tag_budget["tag"], tag_budget["max_calls"], item["stats"]["multiday_page_days"],
+                        tag_budget["tag"], tag_budget["max_calls"],
+                        item["stats"]["multiday_page_days"],
                         item["stats"].get("multiday_daily_limit"),
                     )
                 except (KeyError, TypeError, DailyBarsPlanError):
@@ -671,6 +672,11 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
+            except (WireNetworkError, ConnectionError, TimeoutError):
+                if approval is None:
+                    raise
+                # Preserve the uncertain charge without installing a durable HALT.
+                raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except DailyHaltError as exc:
                 if multiday and exc.args == ("daily_bars_payload_invalid",):
                     # The history adapter received HTTP 200 and rejected its row schema.
@@ -678,11 +684,6 @@ def process(
                     audit["payload_issue"] = "daily_bars_payload_invalid"
                     raise UpstreamHaltError("daily_bars_payload_invalid") from None
                 raise
-            except (WireNetworkError, ConnectionError, TimeoutError):
-                if approval is None:
-                    raise
-                # Preserve the uncertain charge without installing a durable HALT.
-                raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 if approval is not None:
                     audit["recovery_tag_stopped"] = True
@@ -799,7 +800,8 @@ def process(
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if not auto and not multiday and not cap_finished and "recovery" not in audit and quota_resume:
+            if (quota_resume and not auto and not multiday and not cap_finished
+                    and "recovery" not in audit):
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
