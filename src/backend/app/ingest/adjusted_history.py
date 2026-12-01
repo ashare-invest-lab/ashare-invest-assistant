@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -20,7 +20,6 @@ from app.bj_offline_volume import _decimal, _trade_date
 from app.db.tables.market import (
     adj_factor_versions,
     adj_factors,
-    daily_bars,
     ex_rights_events,
     raw_payloads,
     trading_calendar,
@@ -33,7 +32,7 @@ from app.ingest.minute_bars_history import _sensitive_echo
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.adjusted_history import SHANGHAI
-from app.marketdata.daily_bars import DailyBar
+from app.marketdata.daily_bars import DailyBar, upsert_mairui_hfq_bar
 
 HFQ = "/hsstock/history/{code}/d/b/"
 JNFH = "/hscp/jnfh/{code}/"
@@ -274,35 +273,7 @@ def _serialize_code(conn: Connection, code: str) -> None:
 def _record_bar(
     conn: Connection, bar: DailyBar, licence: UUID, receipt: UUID, seen: datetime
 ) -> bool:
-    b = daily_bars.c
-    key = (b.code == bar.code) & (b.trade_date == bar.trade_date)
-    unadjusted = conn.execute(
-        select(b.close, b.source_licence_id, b.fetched_at)
-        .where(key, b.adj_type == "none", b.source == "mairui")
-        .with_for_update()
-    ).one_or_none()
-    if unadjusted and unadjusted.source_licence_id != licence:
-        return False
-    latest = conn.execute(
-        select(b.source_licence_id, b.fetched_at).where(key, b.adj_type == "hfq").with_for_update()
-    ).one_or_none()
-    if latest and (
-        latest.fetched_at > seen or (latest.source_licence_id != licence and unadjusted is None)
-    ):
-        return False
-    fields = dict(
-        asdict(bar), adj_type="hfq", fetched_at=seen, source="mairui", source_licence_id=licence
-    )
-    keys = ("code", "trade_date", "adj_type")
-    hfq = conn.execute(
-        pg_insert(daily_bars)
-        .values(fields)
-        .on_conflict_do_update(
-            index_elements=list(keys), set_={k: v for k, v in fields.items() if k not in keys}
-        )
-        .returning(b.close)
-    ).scalar_one()
-    raw = unadjusted.close if unadjusted and unadjusted.fetched_at <= seen else None
+    raw, hfq = upsert_mairui_hfq_bar(conn, bar, licence=licence, seen=seen)
     if raw is None or raw <= 0 or hfq is None or hfq <= 0:
         return False
     values = {
