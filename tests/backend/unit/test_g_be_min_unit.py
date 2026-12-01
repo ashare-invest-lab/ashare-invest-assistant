@@ -31,12 +31,12 @@ def _build_from_source(price: int, volume: int, amount: int) -> TView:
         )
     ]
     return t_view.build(
-        code="689999.SH",
+        code="999991.SH",
         security_type=SecurityType.STOCK,
         base_qty=Decimal(50),
         sold_today=Decimal(0),
         holding_sellable=None,
-        bars=t_view.today_bars(conn, "689999.SH", NOW.date(), NOW),
+        bars=t_view.today_bars(conn, "999991.SH", NOW.date(), NOW),
         history=[Decimal(2400)] * t_view.HISTORY_DAYS,
         now=NOW,
         trading_day=True,
