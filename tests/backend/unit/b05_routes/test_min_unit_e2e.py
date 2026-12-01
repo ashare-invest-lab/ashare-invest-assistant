@@ -257,3 +257,64 @@ def test_pagination_keeps_cumulative_avg_and_no_overlap(
 
     stamps = [item["t"] for item in [*newest["items"], *older["items"]]]
     assert len(stamps) == len(set(stamps)) == 4
+
+
+def _minute_stamps(day: dt.date) -> list[dt.datetime]:
+    return [
+        dt.datetime.combine(day, dt.time(9, 31), BEIJING) + dt.timedelta(minutes=i)
+        for i in range(120)
+    ] + [
+        dt.datetime.combine(day, dt.time(13, 1), BEIJING) + dt.timedelta(minutes=i)
+        for i in range(120)
+    ]
+
+
+def test_five_zero_trade_days_report_no_history_trades(world: object) -> None:
+    prepare(world)
+    history_days = [DAY - dt.timedelta(days=n) for n in (1, 2, 3, 6, 7)]
+    rows = [
+        {
+            "code": CODE,
+            "ts": stamp,
+            "open": Decimal("10"),
+            "high": Decimal("10"),
+            "low": Decimal("10"),
+            "close": Decimal("10"),
+            "volume": Decimal("0"),
+            "amount": Decimal("0"),
+            "source": "mairui",
+            "source_licence_id": LID,
+            "fetched_at": at(17, 20, day),
+        }
+        for day in history_days
+        for stamp in _minute_stamps(day)
+    ]
+    with world.engine.begin() as conn:  # type: ignore[attr-defined]
+        conn.execute(insert(minute_bars), rows)
+    t_view._HISTORY.clear()
+    with world.engine.connect() as conn:  # type: ignore[attr-defined]
+        history = t_view.history_volumes(conn, CODE, DAY, NOW.astimezone(BEIJING))
+    assert history == [Decimal("0")] * 5
+    view = t_view.build(
+        code=CODE,
+        security_type=SecurityType.STOCK,
+        base_qty=Decimal("100"),
+        sold_today=Decimal("0"),
+        holding_sellable=None,
+        bars=[
+            t_view.Bar(
+                ts=AT_0931,
+                close=Decimal("10"),
+                volume=Decimal("100"),
+                amount=Decimal("1000"),
+            )
+        ],
+        history=history,
+        now=at(10, 0),
+        trading_day=True,
+        scheduled=False,
+        interval_s=60,
+        thresholds=None,
+    )
+    assert view.volume_ratio is None
+    assert any(gap.message == "历史 5 日无成交" for gap in view.gaps)
