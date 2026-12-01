@@ -86,7 +86,15 @@ FIXTURE_MARKER = "# SYNTHETIC"
 
 A = re.ASCII  # \b 只按 ASCII 判定（与 gitleaks/RE2 一致：中文字符视为非单词字符）
 LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
-    ("S1", BLOCK, re.compile(r"(?i)mairuiapi\.com/\S+/[A-Za-z0-9-]{16,}", A)),
+    (
+        "S1",
+        BLOCK,
+        re.compile(
+            r"(?i)(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)"
+            r"/[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]+/[A-Za-z0-9-]{16,}",
+            A,
+        ),
+    ),
     ("S1", BLOCK, re.compile(r"""(?i)(mairui[_-]?)?licen[cs]e\s*[:=]\s*["']?[A-Za-z0-9-]{16,}""", A)),
     ("S2", BLOCK, re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b", A)),  # 启发式；真实值精确比对在本机 check_real_secrets.sh（CI 不做）
     (
@@ -408,6 +416,12 @@ def scan_blob(path: str, data: bytes, snap: Snapshot, allow: AllowList, where: s
     for no, line in enumerate(lines, 1):
         for (rule, level, rx), gl_rule in zip(LINE_RULES, LINE_RULE_GL_IDS, strict=True):
             for m in rx.finditer(line):
+                if gl_rule == "S1-mairui-licence-url":
+                    host = m.group("s1_host").lower()
+                    if host == "www.mairuiapi.com" and m.group(0)[len(host) :].lower().startswith(
+                        "/news/"
+                    ):
+                        continue
                 add(no, rule, level, m.group(0), gl_rule)
         if header_has_holder or HOLDER in line:
             for m in S6_RE.finditer(line):
