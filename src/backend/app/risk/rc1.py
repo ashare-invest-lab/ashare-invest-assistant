@@ -360,6 +360,8 @@ def assess(
                 if stops.stop_loss is not None and low is not None and low <= stops.stop_loss:
                     flag(
                         "stop_loss",
+                        # RC1 triggers at the price observation time, independently
+                        # of the tracking period's end and eligibility to sell.
                         facts.observed_at,
                         {"raw_low_or_last": low, "stop_loss": stops.stop_loss},
                     )
