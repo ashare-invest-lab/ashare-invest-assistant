@@ -56,7 +56,7 @@ DAY = dt.date(2030, 4, 9)
 AT = dt.datetime.combine(DAY, dt.time(18, 5), BEIJING)
 PREVIOUS = DAY - dt.timedelta(days=1)
 FOLLOWING = DAY + dt.timedelta(days=1)
-CODES = ("699991.SH", "889992.BJ", "689993.SH")
+CODES = ("999991.SH", "999992.SH", "999993.SH")
 POSITIONS = tuple(zip(daily.LISTS, CODES, strict=True))
 VALUE = "fixture-only-list-value"
 
@@ -201,7 +201,7 @@ class World:
                         "code": code,
                         "name": "合成证券",
                         "exchange": code[-2:],
-                        "board": "bse" if code.endswith("BJ") else "main",
+                        "board": "main",
                         "type": "stock",
                         "listing_status": "listed",
                     }
