@@ -4,6 +4,7 @@ import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshnes
 import { requestBars } from './barsRequest';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
+import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
 import type {
   CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
   SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
@@ -116,6 +117,13 @@ export const useBars = (code: string | undefined, freq: BarFreq) => {
     enabled: !!code,
   });
 };
+
+export const useTerminalMin1Bars = (code: string | undefined, session?: string, tradeDate?: string | null) => useQuery({
+  queryKey: ['terminal-min1-bars', code ?? '', USE_MIN1_API, tradeDate ?? ''],
+  queryFn: ({ signal }) => readMin1Bars(code!, signal, USE_MIN1_API, tradeDate ?? undefined),
+  enabled: !!code,
+  refetchInterval: min1PollInterval(session, USE_MIN1_API),
+});
 
 export const useSuggestion = (id: string | undefined) =>
   useQuery({

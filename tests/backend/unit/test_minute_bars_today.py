@@ -445,7 +445,7 @@ def test_halt_appearing_after_initial_check_prevents_send(
     ("status", "body", "signal", "reason"),
     [(429, [ROW], Signal.IP_LIMITED, "ip_limited"),
      (200, {"code": 103}, Signal.IP_LIMITED, "ip_limited"),
-     (503, None, Signal.UNKNOWN_RESPONSE, "unknown_response"),
+     (503, None, Signal.SERVER_ERROR, "server_error"),
      (302, [ROW], Signal.OK, "unexpected HTTP status")],
 )
 def test_unsuccessful_response_stops_with_no_minute_write(
@@ -460,7 +460,7 @@ def test_unsuccessful_response_stops_with_no_minute_write(
     live_cli.transport.assert_called_once()
     core = live_cli.core.return_value
     assert core.complete.call_args.args[1] is signal
-    assert daily_lists.HALT.exists() is (signal is Signal.UNKNOWN_RESPONSE)
+    assert not daily_lists.HALT.exists()
     write.assert_not_called()
 
 

@@ -24,6 +24,7 @@ from app.auth.sessions import SESSION_COOKIE, Session
 from app.common.errors import install_exception_handlers
 from app.db.tables.market import quotes_snapshot
 
+BEIJING = ZoneInfo("Asia/Shanghai")
 OWNER, OTHER = uuid.UUID(int=711), uuid.UUID(int=712)
 CODE, ETF = "999991.SH", "999992.SH"
 LICENCE = uuid.UUID(int=713)
@@ -57,7 +58,7 @@ def bar(**values: Any) -> SimpleNamespace:
             "volume": Decimal("123"),
             "amount": Decimal("456"),
             "is_suspended": False,
-            "fetched_at": dt.datetime(2041, 5, 5, 9, 5, tzinfo=dt.UTC),
+            "fetched_at": dt.datetime(2041, 5, 5, 9, 10, tzinfo=dt.UTC),
             **values,
         }
     )
@@ -112,7 +113,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
             assert params["adj_type_1"] == "none"
             assert params["source_licence_id_1"] == LICENCE
             assert params["trade_date_1"] == state.latest_close_date
-            assert params["trade_date_2"] == dt.time(15)
+            assert params["trade_date_2"] == dt.time(17, 10)
             assert params["param_1"] == "Asia/Shanghai"
             assert params["fetched_at_1"] == state.now
             for field in ("open", "high", "low", "close"):
@@ -383,7 +384,7 @@ def test_missing_or_nonpositive_pre_close_has_no_change_pct(world: Any, pre_clos
 def test_only_latest_eligible_bound_mairui_bar_is_used(world: Any) -> None:
     newer = {
         "trade_date": dt.date(2041, 5, 6), "close": Decimal("999"),
-        "fetched_at": dt.datetime(2041, 5, 6, 9, 5, tzinfo=dt.UTC),
+        "fetched_at": dt.datetime(2041, 5, 6, 9, 10, tzinfo=dt.UTC),
     }
     world.state.bars = [
         bar(),
@@ -419,7 +420,7 @@ def test_incomplete_latest_bar_falls_back_or_reports_no_source(world: Any, inval
     world.state.bars = [
         bar(
             trade_date=dt.date(2041, 5, 6),
-            fetched_at=dt.datetime(2041, 5, 6, 9, 5, tzinfo=dt.UTC),
+            fetched_at=dt.datetime(2041, 5, 6, 9, 10, tzinfo=dt.UTC),
             **invalid,
         ),
         bar(),
@@ -530,7 +531,7 @@ def test_intraday_fetch_is_not_a_close_even_after_beijing_1500(
     world.state.latest_close_date = dt.date(2041, 5, latest_day)
     previous = bar(
         trade_date=dt.date(2041, 5, 6),
-        fetched_at=dt.datetime(2041, 5, 6, 9, 5, tzinfo=dt.UTC),
+        fetched_at=dt.datetime(2041, 5, 6, 9, 10, tzinfo=dt.UTC),
     )
     world.state.bars = [
         bar(
@@ -556,17 +557,27 @@ def test_intraday_fetch_is_not_a_close_even_after_beijing_1500(
 
 
 @pytest.mark.parametrize(
-    ("minute", "fetch_hour", "fetch_minute"),
-    [(10, 7, 0), (10, 7, 1), (10, 9, 5), (10, 9, 10), (21, 9, 20)],
+    ("minute", "fetch_hour", "fetch_minute", "expected_day", "status", "price"),
+    [
+        (10, 7, 0, 6, "stale", "7.8750"),
+        (10, 7, 1, 6, "stale", "7.8750"),
+        (10, 9, 5, 6, "stale", "7.8750"),
+        (10, 9, 10, 7, "fresh", "8.1250"),
+        (21, 9, 20, 7, "fresh", "8.1250"),
+    ],
 )
 def test_today_close_is_eligible_at_or_after_beijing_1710(
-    world: Any, minute: int, fetch_hour: int, fetch_minute: int
+    world: Any, minute: int, fetch_hour: int, fetch_minute: int,
+    expected_day: int, status: str, price: str,
 ) -> None:
     world.state.now = dt.datetime(2041, 5, 7, 9, minute, tzinfo=dt.UTC)
     world.state.latest_close_date = dt.date(2041, 5, 7)
     fetched_at = dt.datetime(2041, 5, 7, fetch_hour, fetch_minute, tzinfo=dt.UTC)
     world.state.bars = [
-        bar(),
+        bar(
+            trade_date=dt.date(2041, 5, 6),
+            fetched_at=dt.datetime(2041, 5, 6, 9, 10, tzinfo=dt.UTC),
+        ),
         bar(
             trade_date=dt.date(2041, 5, 7),
             close=Decimal("8.1250"),
@@ -574,14 +585,10 @@ def test_today_close_is_eligible_at_or_after_beijing_1710(
         ),
     ]
     item = world.client.get("/api/v1/quotes", params={"codes": CODE}).json()["items"][0]
-    assert item["data_status"] == "fresh" and item["price"] == "8.1250"
-    assert item["t"] == "2041-05-07T15:00:00+08:00"
-    # BE-2 gates formal closes on query time while retaining the 15:00 row threshold.
+    assert item["data_status"] == status and item["price"] == price
+    assert item["t"] == f"2041-05-{expected_day:02d}T15:00:00+08:00"
     assert item["data_as_of"] == item["t"]
-    market_time = dt.datetime.fromisoformat(item["t"])
-    assert market_time <= fetched_at <= world.state.now
-    if (fetch_hour, fetch_minute) != (7, 0):
-        assert market_time < fetched_at  # noqa: S101
+    assert dt.datetime.fromisoformat(item["t"]) < fetched_at <= world.state.now
     assert "fetched_at" not in item  # noqa: S101
 
 
@@ -603,11 +610,10 @@ def test_open_day_close_freshness_before_and_after_beijing_1710(
     world.state.now = dt.datetime(2041, 5, 7, hour, minute, tzinfo=dt.UTC)
     world.state.latest_close_date = dt.date(2041, 5, trade_day)
     world.state.calendar = {dt.date(2041, 5, 6): True, dt.date(2041, 5, 7): True}
-    # BE-2 excludes today's bar before 17:10 even when the 15:00 fetch is visible.
     world.state.bars = [
         bar(
             trade_date=dt.date(2041, 5, day),
-            fetched_at=dt.datetime(2041, 5, day, 7, 0, tzinfo=dt.UTC),
+            fetched_at=dt.datetime(2041, 5, day, 9, 10, tzinfo=dt.UTC),
             close=Decimal(close), volume=Decimal("123.00"), amount=Decimal("456.000"),
         )
         for day, close in [(6, "7.8750"), (7, "8.1250")]
@@ -650,8 +656,11 @@ def test_nontrading_day_close_requires_calendar_and_same_day_fetch(
         dt.date(2041, 5, 12): True,  # Future open dates must not be selected.
     }
     trade_day = 9 if scenario == "older_close" else 10
-    fetch_day = 11 if scenario == "cross_day_fetch" else trade_day
-    fetch_hour = 1 if scenario == "cross_day_fetch" else 9
+    fetched_at = (
+        dt.datetime(2041, 5, 11, 1, 5, tzinfo=dt.UTC)
+        if scenario == "cross_day_fetch"
+        else dt.datetime(2041, 5, trade_day, 9, 10, tzinfo=dt.UTC)
+    )
     if scenario == "missing_calendar":
         del world.state.calendar[dt.date(2041, 5, 11)]
     elif scenario == "no_open_day":
@@ -659,7 +668,7 @@ def test_nontrading_day_close_requires_calendar_and_same_day_fetch(
     world.state.bars = [
         bar(
             trade_date=dt.date(2041, 5, trade_day),
-            fetched_at=dt.datetime(2041, 5, fetch_day, fetch_hour, 5, tzinfo=dt.UTC),
+            fetched_at=fetched_at,
         )
     ]
     response = world.client.get("/api/v1/quotes", params={"codes": CODE})
@@ -700,6 +709,120 @@ def test_close_fetched_after_query_as_of_is_invisible_after_beijing_1710(
     assert item["data_status"] == "stale"  # noqa: S101
     assert item["data_as_of"] == item["t"] == "2041-05-05T15:00:00+08:00"  # noqa: S101
     assert "fetched_at" not in item  # noqa: S101
+
+
+def test_quotes_daily_close_excludes_row_fetched_before_trade_day_1710(
+    world: SimpleNamespace,
+) -> None:
+    world.state.now = dt.datetime(2041, 5, 7, 17, 30, tzinfo=BEIJING)
+    world.state.latest_close_date = dt.date(2041, 5, 7)
+    world.state.bars = [
+        bar(
+            trade_date=dt.date(2041, 5, 6),
+            fetched_at=dt.datetime(2041, 5, 6, 17, 10, tzinfo=BEIJING),
+        ),
+        bar(
+            trade_date=dt.date(2041, 5, 7),
+            fetched_at=dt.datetime(2041, 5, 7, 16, tzinfo=BEIJING),
+            close=Decimal("8.1250"),
+        ),
+    ]
+
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["data_status"] == "stale" and item["price"] == "7.8750"
+    assert item["data_as_of"] == item["t"] == "2041-05-06T15:00:00+08:00"
+
+
+def test_quotes_daily_close_accepts_row_fetched_at_1710_boundary(world: SimpleNamespace) -> None:
+    boundary = dt.datetime(2041, 5, 7, 17, 10, tzinfo=BEIJING)
+    world.state.now = boundary
+    world.state.latest_close_date = boundary.date()
+    world.state.bars = [bar(trade_date=boundary.date(), fetched_at=boundary)]
+
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["data_status"] == "fresh" and item["price"] == "7.8750"
+    assert item["data_as_of"] == item["t"] == "2041-05-07T15:00:00+08:00"
+
+
+def test_quotes_daily_close_excludes_future_fetch(world: SimpleNamespace) -> None:
+    query_as_of = dt.datetime(2041, 5, 7, 17, 30, tzinfo=BEIJING)
+    world.state.now = query_as_of
+    world.state.latest_close_date = query_as_of.date()
+    world.state.bars = [
+        bar(trade_date=query_as_of.date(), fetched_at=query_as_of + dt.timedelta(seconds=1)),
+    ]
+
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["data_status"] == "unavailable" and item["gaps"][0]["reason"] == "no_source"
+    assert item["price"] is item["t"] is item["data_as_of"] is None
+
+
+def test_quotes_cross_day_backfill_row_still_eligible(world: SimpleNamespace) -> None:
+    world.state.now = dt.datetime(2041, 5, 7, 10, 1, tzinfo=BEIJING)
+    world.state.latest_close_date = dt.date(2041, 5, 6)
+    world.state.bars = [
+        bar(
+            trade_date=world.state.latest_close_date,
+            fetched_at=dt.datetime(2041, 5, 7, 10, tzinfo=BEIJING),
+        ),
+    ]
+
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["data_status"] == "stale" and item["price"] == "7.8750"
+    assert item["data_as_of"] == item["t"] == "2041-05-06T15:00:00+08:00"
+
+
+@pytest.mark.parametrize(
+    ("prior_minute", "status", "price", "timestamp"),
+    [
+        (10, "stale", "7.8750", "2041-05-06T15:00:00+08:00"),
+        (9, "unavailable", None, None),
+    ],
+    ids=["older-final", "both-early"],
+)
+def test_quotes_early_row_falls_back_to_older_final(
+    world: SimpleNamespace,
+    prior_minute: int,
+    status: str,
+    price: str | None,
+    timestamp: str | None,
+) -> None:
+    world.state.now = dt.datetime(2041, 5, 7, 17, 10, tzinfo=BEIJING)
+    world.state.latest_close_date = dt.date(2041, 5, 7)
+    world.state.bars = [
+        bar(
+            trade_date=dt.date(2041, 5, 6),
+            fetched_at=dt.datetime(2041, 5, 6, 17, prior_minute, tzinfo=BEIJING),
+        ),
+        bar(
+            trade_date=dt.date(2041, 5, 7),
+            fetched_at=dt.datetime(2041, 5, 7, 17, 9, tzinfo=BEIJING),
+            close=Decimal("8.1250"),
+        ),
+    ]
+
+    response = world.client.get("/api/v1/quotes", params={"codes": CODE})
+
+    assert response.status_code == 200
+    (item,) = response.json()["items"]
+    assert item["data_status"] == status and item["price"] == price
+    assert item["data_as_of"] == item["t"] == timestamp
+    if timestamp is None:
+        assert item["gaps"][0]["reason"] == "no_source"
+    else:
+        assert item["gaps"] == []
 
 
 @pytest.mark.parametrize(

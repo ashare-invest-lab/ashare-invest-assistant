@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 from urllib.parse import quote
 
 from sqlalchemy import Engine, func, insert, select, text, update
@@ -69,6 +69,11 @@ class EgressDenied(Exception):  # noqa: N818
             raise ValueError("invalid EgressDenied code")
         self.code = code
         super().__init__(code)
+
+
+def install_guard() -> None:
+    """Install the network guard for a standalone process using this egress."""
+    ng.install()
 
 
 # Release records only (T-A91: not the admit criterion). Issued nonces live in the
@@ -241,9 +246,14 @@ class _BeforeRequestError(Exception):
     """Carry a pre-send gate refusal across the sanitizing transport boundary."""
 
 
+def _reject_json_constant(_value: str) -> NoReturn:
+    raise ValueError("non_finite_json_number")
+
+
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -276,23 +286,44 @@ def _https_get(
         sending = True
         conn.request("GET", path + quote(secret, safe="") + query)
         response = conn.getresponse()
+        max_payload = 16 * 1024 * 1024
         try:
-            payload = response.read(16 * 1024 * 1024 + 1)
+            payload = response.read(max_payload + 1)
+            # A bounded HTTPResponse.read can return a short Content-Length body silently.
+            remaining = getattr(response, "length", None)
+            if len(payload) <= max_payload and isinstance(remaining, int) and remaining > 0:
+                raise http.client.HTTPException("incomplete_response")
         except (OSError, http.client.HTTPException):
             if response.status != 200:
                 return response.status, None
             raise
-        if len(payload) > 16 * 1024 * 1024:
+        if len(payload) > max_payload:
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
         try:
-            body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
+            body = json.loads(
+                payload, parse_float=Decimal if decimal else float,
+                parse_constant=_reject_json_constant,
+            )
+        except (RecursionError, ValueError) as exc:
+            message = payload.decode("utf-8", errors="replace")
+            if on_response is not None:
+                on_response(message)
+            # An unreadable JSON container cannot supply a business code. Preserve its text
+            # for the observer and use HTTP status for settlement.
+            body = None
+            if (
+                isinstance(exc, ValueError)
+                and not message.lstrip("\ufeff \t\r\n").startswith(("[", "{"))
+                and response_signal(response.status, message)[0] != Signal.OK
+            ):
+                body = message
+        else:
+            if on_response is not None:
+                on_response(body)
             if decimal and isinstance(body, dict):
                 body = json.loads(payload)
-        except (ValueError, UnicodeError):
-            message = payload.decode("utf-8", errors="replace")
-            body = message if response_signal(response.status, message)[0] != Signal.OK else None
         return response.status, body
     except (DailyHaltError, _BeforeRequestError, ng.EgressBlocked):
         raise
@@ -501,6 +532,27 @@ def _settle_failed_call(
         core.complete(dispatched, Signal.NETWORK, clock())
 
 
+def _persist_pause(
+    engine: Engine, core: IngestCore, licence_id: uuid.UUID, user_id: uuid.UUID,
+    signal: Signal, recognized: dt.datetime,
+) -> None:
+    state = core.state(licence_id)
+    until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
+                              state.backoff_until)))
+    if signal == Signal.QUOTA:
+        from app.ingest.state import next_quota_resume
+
+        until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(user_data_licences).where(
+                user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
+            ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
+                         .returning(user_data_licences.c.id)).scalar_one()
+    except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
+        raise DailyHaltError("backoff_persist_failed") from None
+
+
 def mairui_get(
     *,
     lease: EgressLease | None,
@@ -520,9 +572,22 @@ def mairui_get(
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
     preflight: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
+    persist_network_backoff: bool = False,
 ) -> EgressResult:
-    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement."""
+    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
+
+    An observer failure is isolated from settlement. A standalone caller can persist
+    transport backoff so it remains visible after its in-memory core exits.
+    """
     earliest = time.monotonic() + 2
+
+    def observe_response(body: object) -> None:
+        if on_response is not None:
+            try:
+                on_response(body)
+            except Exception:  # noqa: BLE001 - observer failures must not change settlement
+                logging.getLogger(__name__).warning("Mairui response observer failed")
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
@@ -605,7 +670,8 @@ def mairui_get(
             if transport is _https_get:
                 final_check(at_wire=False)
                 status_code, body = transport(
-                    path, secret, query, decimal=decimal, at_wire=final_check
+                    path, secret, query, decimal=decimal, at_wire=final_check,
+                    on_response=None if on_response is None else observe_response,
                 )
             else:
                 final_check()
@@ -615,6 +681,8 @@ def mairui_get(
                     status_code, body = transport(path, secret, query)
                 else:
                     status_code, body = transport(path, secret)
+                if on_response is not None and status_code:
+                    observe_response(body)
     except _BeforeRequestError as exc:
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
@@ -624,6 +692,10 @@ def mairui_get(
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
         _settle_failed_call(core, dispatched, clock, verify=verify)
+        if persist_network_backoff and not verify and isinstance(
+            exc, (WireNetworkError, OSError, http.client.HTTPException)
+        ):
+            _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock())
         if isinstance(exc, DailyHaltError):
             raise
         if isinstance(exc, (OSError, http.client.HTTPException)):
@@ -633,6 +705,8 @@ def mairui_get(
         raise
 
     signal, business_code = response_signal(status_code, body)
+    if status_code == 503 and signal == Signal.UNKNOWN_RESPONSE:
+        signal = Signal.SERVER_ERROR
     recognized = clock()
     if signal != Signal.OK:
         logging.getLogger(__name__).info(
@@ -656,8 +730,6 @@ def mairui_get(
             core.complete(dispatched, Signal.INVALID, clock())
             raise EgressDenied("core_denied") from None
 
-    if signal == Signal.UNKNOWN_RESPONSE:
-        _write_halt(halt, HALT_HARD)
     if verify and signal != Signal.IP_LIMITED:
         core.scheduler.release(licence_id)
         transitions: list[Transition] = []
@@ -666,19 +738,5 @@ def mairui_get(
                           upstream_code=business_code or str(status_code))
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
-        state = core.state(licence_id)
-        until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
-                                  state.backoff_until)))
-        if signal == Signal.QUOTA:
-            from app.ingest.state import next_quota_resume
-            until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
-        try:
-            with engine.begin() as conn:
-                conn.execute(update(user_data_licences).where(
-                    user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
-                ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
-                             .returning(user_data_licences.c.id)).scalar_one()
-        except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
-            _halt_or_die(halt)
-            raise DailyHaltError("backoff_persist_failed") from None
+        _persist_pause(engine, core, licence_id, user_id, signal, recognized)
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)
