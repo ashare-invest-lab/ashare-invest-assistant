@@ -102,9 +102,13 @@ raise INTRADAY_REVISION_RETRY_EXHAUSTED              # 零部分提交
 
 1. 证书必须是该 owner 当前可用的 active 证书，精确匹配 `source_licence_id`。不允许跨证书 fallback。
 2. `fetched_at <= as_of`，并且 `ts <= as_of`。比较带时区的实际时刻，不用“现在已经收盘”放行未来采集行。
-3. 同一归属键选最高可见 `revision`。分钟表还要求 `is_final=true`，未完成 1m 不可见。
+3. 同一归属键选最高可见 `revision`。分钟表的计算类读取方还要求 `is_final=true`，未完成 1m 不可见；展示类读取方例外见第 6 条。
 4. `volume` 或 `amount` 缺失时返回 NULL 或公共层的缺数状态。不得转成零、拼接旧日线、插值或计算 VWAP。
 5. `tdx_local`、`offline_unowned` 和 `legacy_unowned` 不进入本人盘中数据、today 或日报。研究复测可在明确隔离的文件层读取 `tdx_local`，并保留原始 `source`，不改变 owner 读规则。
+6. **展示类读取方例外（G-FE-MIN1-READ O-1，编排者 2026-12-01 裁定）**：只把分钟数据原样显示给本人、不据此产出任何结论或数值的读取方，第 3 条改为“同一归属键取最高可见 `revision`，**含 `is_final=false` 行**”，`is_final` 原样透传给调用方。`is_final IS NULL` 的旧行仍不可见。第 1、2、4、5 条照常适用。§2.3「1m 或 5m 行只有 `is_final=true` 才可见」和 §6「未完成 1m」两处只约束计算类读取方，展示类以本条为准（本次只改 §4，那两处原文未动）。
+   - 展示类：`GET /securities/{code}/bars?freq=1m`（终端分时；口径见 `docs/api-contract.md` §7.3「`freq=1m` 读取口径」）。读取实现尚未落地，当前 1m 仍是占位 `no_source`。
+   - 计算类（仍只读 `is_final=true`）：跟踪、回测、指标，以及其他据分钟数据产出数值或结论的读取方。当前 main 上有 `src/backend/app/tracking/service.py:minutes`（跟踪）、`src/backend/app/aggregates/t_view.py:today_bars` 与 `history_volumes`（做 T 视图的量比等指标）。这三处目前都未按本节过滤 `is_final`；`tracking.minutes` 还未过滤 source/证书；`t_view` 两处未过滤证书和 `fetched_at`，并把空量额转零。现状不构成已实现证据，收口由后续 BE 单承接【未验证】。
+   - 新增分钟读取方须在 PR 中声明自己属于展示类还是计算类；无法归类的按计算类处理。
 
 `src/backend/app/marketdata/quotes_read.py:read_quotes` 目前只有日 K 回退，`src/backend/app/aggregates/t_view.py:today_bars` 目前把空量额转零，这两处均不构成契约已实现证据。日 K 回退仍须遵守 `src/backend/app/marketdata/quotes_read.py:_daily_closes` 的本人证书、北京时间收盘时点和 `fetched_at <= now` 规则。1m 的完成和缺字段边界沿 `docs/contracts/T-B195-intraday-field-evidence.md:U8 逐项清单`，未验证字段保持 NULL。
 
