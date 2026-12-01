@@ -29,6 +29,7 @@ from app.config import Settings
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import (
     data_licence_events,
+    mairui_egress_limits,
     user_data_licence_holds,
     user_data_licences,
 )
@@ -105,12 +106,13 @@ def _seed(engine: Engine) -> None:
         conn.execute(text("CREATE SCHEMA ops"))
         for table in (
             users, pipeline_runs, outbox, user_data_licences, user_data_licence_holds,
-            data_licence_events, trading_calendar, bars_table,
+            data_licence_events, mairui_egress_limits, trading_calendar, bars_table,
         ):
             table.create(conn)
         conn.execute(text(
             "CREATE VIEW app.user_data_licence_status AS "
-            "SELECT id, user_id, tier, status, expires_on, paused_until, deleted_at "
+            "SELECT id, user_id, tier, status, expires_on, paused_until, deleted_at, "
+            "per_minute_limit_override "
             "FROM app.user_data_licences"
         ))
         conn.execute(insert(users).values(

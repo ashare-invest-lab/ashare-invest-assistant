@@ -49,6 +49,13 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path) -> SimpleNamespace:
     monkeypatch.setattr(core, "user_reset", reset)
     monkeypatch.setattr(eg, "_lease_is_valid", lambda *_args: True)
     monkeypatch.setattr(eg, "_admit", lambda **_kw: (DataLicenceTier.ANNUAL, row.status, None))
+    monkeypatch.setattr(eg.pacing, "pause", lambda _engine: None)
+    monkeypatch.setattr(eg, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
+    monkeypatch.setattr(eg.pacing, "reserve", lambda *_args, **_kwargs: eg.pacing.Slot(
+        uuid.uuid4(), NOW, (),
+    ))
+    monkeypatch.setattr(eg.pacing, "mark_wire", lambda *_args: None)
+    monkeypatch.setattr(eg.pacing, "settle", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(eg.ng, "egress_window", lambda *_a, **_kw: nullcontext())
     monkeypatch.setattr(vl, "single_egress", lambda _engine: nullcontext(object()))
     transport = Mock(return_value=(200, [{"date": "2026-11-13", "is_open": 1}]))

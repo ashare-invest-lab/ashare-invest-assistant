@@ -38,6 +38,7 @@ class Call:
     params: tuple[tuple[str, str], ...] = ()
     verify: bool = False
     meta: Any = None
+    shared_pacing: bool = False
 
 
 @dataclass
@@ -277,11 +278,12 @@ class IngestCore:
             until = self._user_mem(lic.user_id).escalated_until
             if not lic.state.allows(p, now, verify=verify, user_escalated_until=until):
                 return False
-            if not lic.bucket.available(ts):
+            shared_pacing = head is not None and head.shared_pacing
+            if not shared_pacing and not lic.bucket.available(ts):
                 return False
             if not lic.state.take_daily(now):
                 return False
-            return lic.bucket.try_take(ts)
+            return shared_pacing or lic.bucket.try_take(ts)
 
         return self.scheduler.acquire(eligible)
 

@@ -118,6 +118,12 @@ BEGIN
     EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO aia_api, aia_ingest', owner_role, s);
   END LOOP;
 
+  -- Only the shared wire runtime may maintain pacing and the provider-wide stop.
+  IF to_regclass('ops.mairui_egress_limits') IS NOT NULL THEN
+    REVOKE ALL ON ops.mairui_egress_limits FROM aia_api, aia_ingest, PUBLIC;
+    GRANT SELECT, INSERT, UPDATE ON ops.mairui_egress_limits TO aia_ingest;
+  END IF;
+
   -- 与通配授权在同一事务中收口，避免脚本执行期间开放清闩入口或审计表写权限。
   IF to_regprocedure('ops.daily_bars_halt_clear(text,uuid,integer)') IS NOT NULL THEN
     REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear(text, uuid, integer)

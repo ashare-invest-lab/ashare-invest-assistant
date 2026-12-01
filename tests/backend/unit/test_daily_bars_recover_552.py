@@ -710,6 +710,12 @@ def _assert_next_routine_lands(world, *, now=SCAN):
 @pytest.fixture(params=[ConnectionError, TimeoutError], ids=["connection", "timeout"])
 def wire_failure(recovery, wire_world, capsys, monkeypatch, request):
     recovery.now = CREATED.replace(hour=19, minute=0)
+    # Give this wire-failure case an idle history slot. A pending routine wins it.
+    with recovery.engine.begin() as conn:
+        original = conn.execute(
+            consumer.ITEMS.where(consumer.outbox.c.id == recovery.original)
+        ).mappings().one()
+        consumer._finish_with_issue(conn, original, "daily_bars_batch_expired", recovery.now)
     item, _ = _submit(recovery, capsys)
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: wire_world.core)
     monkeypatch.setattr(fetcher, "history_path", lambda code: f"/fictional/{code}/")
