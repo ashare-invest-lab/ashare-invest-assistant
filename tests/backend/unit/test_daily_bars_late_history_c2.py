@@ -327,3 +327,44 @@ def test_incomplete_or_nonfinal_payload_cannot_record_per_code_ok_evidence(late,
         grant_reader=lambda _: late.grant, clock=lambda: stamp, page_days=2,
         stop=late.root / "STOP", halt=late.root / "HALTED") == "done"
     assert not facts(late)[1][0].stats.get("history_evidence")
+
+
+@pytest.mark.parametrize("conflicting", [False, True])
+def test_page_checkpoint_keeps_listing_coverage_evidence(late, monkeypatch, conflicting):
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BATCH_LIMIT", 6)
+    bid = queue(late, window=5)
+    transport = late.transport
+
+    def send(code, start, end):
+        status, payload = transport(code, start, end)
+        if conflicting and code == CODES[0] and start == late.days[2]:
+            payload = replace(payload, history_confirmation=confirmation(late, first=late.days[3]))
+        return status, payload
+
+    consumer = implementation()
+    for page_number in range(1, 7):
+        result = consumer.process(
+            late.engine, bid, transport=send, grant_reader=lambda _: late.grant,
+            clock=lambda: NOW, page_days=2, stop=late.root / "STOP",
+            halt=late.root / "HALTED", yield_history=True,
+        )
+        assert result == ("yielded" if page_number < 6 else "done")
+        assert len(late.calls) == page_number
+        items, runs, count = facts(late)
+        assert len(items) == len(runs) == 1
+        assert runs[0].stats["reserved"] == runs[0].stats["settled"] == page_number
+        if page_number == 1:
+            assert count == 0
+            assert runs[0].stats["history_checkpoint"]["missing"] == 2
+            assert "history_evidence" not in runs[0].stats
+
+    assert count == 8
+    stats = runs[0].stats
+    assert "history_checkpoint" not in stats
+    assert stats["inserted"] == 8
+    assert stats["missing"] == (2 if conflicting else 0)
+    assert ready(late) is not conflicting
+    if conflicting:
+        assert not stats.get("history_evidence")
+    else:
+        assert stats["history_evidence"][CODES[0]]["first"] == late.first.isoformat()

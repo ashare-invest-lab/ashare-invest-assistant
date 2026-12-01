@@ -421,6 +421,19 @@ def _history_first(value: object, code: str, days: tuple[dt.date, ...]) -> dt.da
     return value.first
 
 
+class HistoryCheckpoint(TypedDict):
+    """Evidence from committed pages of the security currently being fetched."""
+
+    code: str
+    first: str | None
+    earliest_seen: str | None
+    seen_count: int
+    missing: int
+    final_rows: bool
+    consistent: bool
+    all_pages_ok: bool
+
+
 def fetch_mairui_daily_bars(
     conn: Connection,
     *,
@@ -442,8 +455,9 @@ def fetch_mairui_daily_bars(
     capped_list: bool = False,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
-    yield_after_code: bool = False,
+    yield_after_page: bool = False,
     prior_calls: int = 0,
+    history_checkpoint: HistoryCheckpoint | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -561,7 +575,7 @@ def fetch_mairui_daily_bars(
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
     ready = {
-        code for code in codes if not yield_after_code and code_ready and code_ready(code)
+        code for code in codes if not yield_after_page and code_ready and code_ready(code)
     }
     plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
@@ -590,6 +604,7 @@ def fetch_mairui_daily_bars(
     yielded = False
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
+    next_checkpoint: HistoryCheckpoint | None = None
 
     if halt.is_file() or stop.is_file():
         issues.extend(["daily_bars_upstream_halted"] * len(codes))
@@ -609,9 +624,7 @@ def fetch_mairui_daily_bars(
     response_stop = None
     window_deferred = False
     for index, code in enumerate(codes):
-        if yield_after_code:
-            # Keep one security's pages together: coverage evidence and IP-limit
-            # rollback are computed across those pages.
+        if yield_after_page:
             if calls > prior_calls:
                 yielded = True
                 break
@@ -622,11 +635,20 @@ def fetch_mairui_daily_bars(
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
-        code_missing = 0
+        previous = (
+            history_checkpoint if history_checkpoint and history_checkpoint["code"] == code
+            else None
+        )
+        code_missing = previous["missing"] if previous else 0
         code_start = len(bars)
-        first: dt.date | None = None
-        consistent = all_pages_ok = len(planned[code]) == len(pages)
+        first_text = previous["first"] if previous else None
+        first = dt.date.fromisoformat(first_text) if first_text else None
+        all_pages_ok = previous["all_pages_ok"] if previous else len(planned[code]) == len(pages)
+        consistent = previous["consistent"] if previous else all_pages_ok
         for start, end in planned[code]:
+            if yield_after_page and calls > prior_calls:
+                yielded = True
+                break
             if halt.exists() or stop.exists():
                 batch_halted = True
                 break
@@ -699,8 +721,14 @@ def fetch_mairui_daily_bars(
             bars.extend(received)
             code_missing += len(expected_days - {bar.trade_date for bar in received})
         seen = {bar.trade_date for bar in bars[code_start:]}
+        # The page plan partitions the window, so distinct pages cannot return the same date.
+        seen_count = len(seen) + (previous["seen_count"] if previous else 0)
+        earliest_text = previous["earliest_seen"] if previous else None
+        if earliest_text:
+            seen.add(dt.date.fromisoformat(earliest_text))
+        earliest = min(seen) if seen else None
         final_rows = False
-        if first is not None and last_received is not None:
+        if last_received is not None:
             stamp = last_received
             final_rows = all(
                 stamp >= dt.datetime.combine(bar.trade_date, FINAL_AFTER, BEIJING)
@@ -723,6 +751,18 @@ def fetch_mairui_daily_bars(
                 )
                 for bar in bars[code_start:]
             )
+        if previous:
+            final_rows = final_rows and previous["final_rows"]
+        if yielded:
+            # Keep per-security coverage proof until its last page; partly read
+            # pre-listing dates may only be classified after all pages arrive.
+            next_checkpoint = {
+                "code": code, "first": first.isoformat() if first else None,
+                "earliest_seen": earliest.isoformat() if earliest else None,
+                "seen_count": seen_count, "missing": code_missing,
+                "final_rows": final_rows, "consistent": consistent, "all_pages_ok": all_pages_ok,
+            }
+            break
         if (
             first is not None
             and final_rows
@@ -732,7 +772,8 @@ def fetch_mairui_daily_bars(
             and not response_stop
             and not batch_halted
             and not window_deferred
-            and seen == {day for day in days if day >= first}
+            and earliest == first
+            and seen_count == sum(day >= first for day in days)
         ):
             code_missing = 0
             history_evidence[code] = {
@@ -801,6 +842,10 @@ def fetch_mairui_daily_bars(
     )
     if yielded:
         stats["segment_yielded"] = True
+    if next_checkpoint is not None:
+        if bars and upsert.blocked_bj_unconfirmed:
+            next_checkpoint["all_pages_ok"] = False
+        stats["history_checkpoint"] = next_checkpoint
     if written and last_received is not None:
         stats["fetched_at"] = fetched_at.isoformat()
     if response_stop:

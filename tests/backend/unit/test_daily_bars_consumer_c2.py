@@ -715,7 +715,8 @@ def test_daily_fresh_across_two_successful_batches(
         )
 
 
-@pytest.mark.parametrize("scenario", ["realtime", "routine", "restart"])
+@pytest.mark.parametrize("scenario", ["realtime", "routine", "restart",
+                                      "realtime_500", "routine_500"])
 def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypatch, scenario):
     import json
     from itertools import pairwise
@@ -732,9 +733,14 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
 
     consumer = implementation()
     historical_day = DAY - dt.timedelta(days=1)
+    history_pages = 100 if scenario.endswith("_500") else 1
+    realtime_case = scenario.startswith("realtime")
+    single_page_s = 3.8 if history_pages == 100 else 10.0
+    close_offset_s = 10.0
+    poll_s = 1.0
     codes = [f"99999{number}.SH" for number in range(1, 6)]
     origin = dt.datetime.combine(
-        DAY, dt.time(6, 57) if scenario == "realtime" else dt.time(8, 59, 50), dt.UTC,
+        DAY, dt.time(6, 57) if realtime_case else dt.time(8, 59, 50), dt.UTC,
     )
     owner, licence = uuid.uuid4(), uuid.uuid4()
     grant = replace(GRANT, user_id=owner, licence_id=licence,
@@ -758,18 +764,19 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
             assert enqueue(
                 conn, user_id=owner, trade_date=day, now=now, grant_reader=lambda _: grant,
                 batch_kind="daily" if day == DAY else "backfill",
-                window_trading_days=1 if listed else None,
+                window_trading_days=history_pages if listed else None,
                 universe="listed_sh_sz" if listed else None,
-                codes=codes if listed else None,
-                call_cap={"tag": str(owner), "max_calls": 5} if listed else None,
+                codes=codes if listed and history_pages == 1 else None,
+                call_cap={"tag": str(owner), "max_calls": 5}
+                if listed and history_pages == 1 else None,
             ) == 1
 
     def advance(seconds):
         nonlocal elapsed, routine_queued
-        elapsed += seconds
-        if scenario != "realtime" and elapsed >= 10 and not routine_queued:
+        elapsed = round(elapsed + seconds, 6)
+        if not realtime_case and elapsed >= close_offset_s and not routine_queued:
             routine_queued = True
-            enqueue_for(DAY, origin + dt.timedelta(seconds=10))
+            enqueue_for(DAY, origin + dt.timedelta(seconds=close_offset_s))
 
     class Stop:
         def is_set(self):
@@ -778,8 +785,12 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
         def wait(self, seconds):
             advance(seconds)
 
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", history_pages * len(codes))
     with world.engine.begin() as conn:
-        conn.execute(insert(trading_calendar).values(date=historical_day, is_open=True))
+        conn.execute(insert(trading_calendar), [
+            {"date": DAY - dt.timedelta(days=index), "is_open": True}
+            for index in range(1, history_pages + 1)
+        ])
         conn.execute(insert(users).values(
             id=owner, username="synthetic_yield", display_name="synthetic", role="user",
             status="approved", password_hash="unusable",
@@ -838,7 +849,7 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
         with single_egress(world.engine) as other:
             assert other is None, "daily fake upstream must run under the shared egress lease"
         requests.append((start, elapsed, code))
-        advance(10 if start == historical_day else 1)
+        advance(single_page_s if start != DAY else 1)
         price = Decimal(1)
         return 200, DailyBar(
             code, start, "none", price, price, price, price, price, price, price, False,
@@ -850,7 +861,7 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
             realtime.append(elapsed)
 
     def session(_conn, _settings, _now):
-        state = "afternoon" if scenario == "realtime" else "closed"
+        state = "afternoon" if realtime_case else "closed"
         return SimpleNamespace(session=SimpleNamespace(value=state))
 
     original_tick = consumer.tick
@@ -859,7 +870,7 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
     def isolated_tick(engine, **kwargs):
         return original_tick(
             engine, **{**kwargs, "transport": transport}, grant_reader=lambda _: grant,
-            clock=clock, stop=world.root / "STOP", halt=world.root / fetcher.HALT.name,
+            clock=clock, stop=world.root / "STOP", halt=world.root / fetcher.HALT.name, page_days=1,
         )
 
     def publish(*args):
@@ -879,6 +890,31 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
         assert worker.main() == 0
 
     try:
+        if history_pages == 100:
+            drive(65 if realtime_case else 32)
+            assert json.loads(rds.get(settings.ingest_heartbeat_key))["ts"] > 0
+            heartbeat_gap = max(b - a for a, b in pairwise([0, *heartbeats, elapsed]))
+            alive_gap = max(b - a for a, b in pairwise([0, *alive, elapsed]))
+            history_requests = [(code, day) for day, _, code in requests if day != DAY]
+            outboxes, runs, _ = facts(world)
+            history = runs[0].stats
+            print(f"{scenario}: realtime={realtime}, heartbeats max={heartbeat_gap}, "
+                  f"alive max={alive_gap}, history pages sent={len(history_requests)}/500")
+            if realtime_case:
+                assert len(realtime) >= 4
+                assert max(b - a for a, b in pairwise(realtime)) <= 15
+            else:
+                first = min(offset for day, offset, _ in requests if day == DAY)
+                print(f"{scenario}: close lag={first - close_offset_s}s, "
+                      f"bound={single_page_s + poll_s}s")
+                assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
+                assert day_close_events == ["fresh"]
+            assert heartbeat_gap < 45 and alive_gap < 45
+            assert outboxes[0].status == "pending" and len(history["plan"]) == 500
+            assert 1 < history["reserved"] == history["settled"] == history["inserted"] < 500
+            assert len(history_requests) == len(set(history_requests)) == history["reserved"]
+            return
+
         if scenario == "realtime":
             drive(45)
         elif scenario == "routine":
@@ -899,12 +935,13 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
             assert outboxes[0].status == "pending" and runs[0].stats["settled"] == count == 3
             drive(95)
         else:
-            assert min(offset for day, offset, _ in requests if day == DAY) == 10
+            first = min(offset for day, offset, _ in requests if day == DAY)
+            assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
             assert day_close_events == ["fresh"]
             close_gaps = [max((b - a for a, b in pairwise(timeline)), default=0)
                           for timeline in (heartbeats, alive)]
             assert max(close_gaps) < 45
-            print(f"{scenario}: close first send at 17:00:00, max hb/alive gaps={close_gaps}")
+            print(f"{scenario}: close lag={first - close_offset_s}s, max hb/alive gaps={close_gaps}")
             # Resume outside the existing 17:00–17:45 protected window.
             advance(2700 - elapsed + 10)
             heartbeats.clear()

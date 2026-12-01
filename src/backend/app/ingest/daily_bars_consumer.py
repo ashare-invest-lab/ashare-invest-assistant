@@ -634,6 +634,7 @@ def process(
         ) -> None:
             nonlocal resume_pending, outcome, issue, finalizing
             yielded = stats.pop("segment_yielded", False)
+            has_checkpoint = "history_checkpoint" in stats
             if evidence := stats.get("history_evidence"):
                 stats["history_evidence"] = {
                     **audit.get("history_evidence", {}), **cast(dict[str, object], evidence),
@@ -732,6 +733,8 @@ def process(
                 if issue not in issues:
                     stats["issues"] = [*issues, issue]
                 stats.pop("retry_at", None)
+            if outcome != "pending" or (yielded and not has_checkpoint):
+                stats.pop("history_checkpoint", None)
             finalizing = True
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
@@ -792,8 +795,9 @@ def process(
                     run_recorder=record,
                     page_days=page_days,
                     code_ready=lambda code: code_ready(conn, code),
-                    yield_after_code=segmented,
+                    yield_after_page=segmented,
                     prior_calls=charged if segmented else 0,
+                    history_checkpoint=audit.get("history_checkpoint") if segmented else None,
                 )
                 conn.execute(
                     update(outbox)
