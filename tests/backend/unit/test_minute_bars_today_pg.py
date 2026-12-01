@@ -19,7 +19,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
-from sqlalchemy import Engine, create_engine, insert, select
+from sqlalchemy import Connection, Engine, create_engine, insert, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
@@ -29,9 +29,11 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import minute_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
-from app.ingest import daily_lists, egress
+from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.daily_bars_consumer import _halted
 from app.ingest.minute_bars_today import _check_db_egress, _write_bars, backfill_today, parse_today
+from app.ingest.upstream import Signal
+from app.marketdata.daily_bars_outbox import enqueue
 from app.master import daily_delivery, vendor
 from tests.backend.unit.test_minute_bars_today import (
     APPLY,
@@ -40,6 +42,7 @@ from tests.backend.unit.test_minute_bars_today import (
     DAY,
     LICENCE,
     NOW,
+    ROW,
     USER,
     _live,
     block_live_io,
@@ -50,6 +53,10 @@ from tests.backend.unit.test_minute_bars_today import (
 @pytest.fixture(autouse=True)
 def no_upstream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     block_live_io(monkeypatch, tmp_path)
+    monkeypatch.setattr(daily_bars, "HALT", tmp_path / "mairui-daily-bars.HALTED")
+    monkeypatch.setattr(daily_bars, "ROUTINE_HALT", tmp_path / "mairui-daily-bars-routine.HALTED")
+    monkeypatch.setenv("PGPASSFILE", str(tmp_path / "unused-pgpass"))
+    monkeypatch.setenv("PGSSLMODE", "disable")
 
 
 @pytest.fixture
@@ -169,17 +176,50 @@ def test_apply_persists_one_fictional_response(
     )
 
 
-def test_listed_halt_without_routine_halt_blocks_before_egress(
-    isolated_pg: Engine,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    get = Mock(side_effect=AssertionError("unexpected upstream call"))
-    credential = Mock(side_effect=AssertionError("unexpected credential access"))
+@pytest.fixture
+def minute_get(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    get = Mock(return_value=egress.EgressResult(200, [ROW], Signal.OK, []))
     monkeypatch.setattr(egress, "mairui_get", get)
-    monkeypatch.setattr(daily_lists, "credential", credential)
+    monkeypatch.setattr(daily_lists, "credential", Mock(return_value=""))
+    return get
 
+
+def _insert_halted_intent(
+    conn: Connection, *, seq: int, stats: dict[str, str],
+) -> uuid.UUID:
+    # The legacy listed row shares the routine key shape and open date.
+    run_id = conn.execute(
+        insert(pipeline_runs).values(
+            kind="daily_batch",
+            step="daily_bars.fetch",
+            run_date=DAY,
+            status="failed",
+            started_at=NOW,
+            stats={"user_id": str(USER), **stats},
+        ).returning(pipeline_runs.c.id)
+    ).scalar_one()
+    return conn.execute(
+        insert(outbox).values(
+            pipeline_run_id=run_id,
+            idempotency_key=f"{USER}:{DAY}:None:daily:{seq}",
+            kind="mairui_daily_bars",
+            status="halted",
+            user_id=USER,
+            trade_date=DAY,
+            batch_kind="daily",
+            batch_seq=seq,
+            created_at=NOW,
+            source_licence_id=LICENCE,
+            receipt_id=uuid.UUID(int=4),
+            receipt_digest="0" * 64,
+        ).returning(outbox.c.id)
+    ).scalar_one()
+
+
+@pytest.fixture
+def listed_halt(isolated_pg: Engine) -> uuid.UUID:
     # Fictional rows in the disposable database, including the open calendar day.
-    run_id = uuid.UUID(int=3)
+    daily_bars.HALT.write_text("limit_103_or_429", encoding="utf-8")
     with isolated_pg.begin() as conn:
         conn.execute(
             insert(users),
@@ -196,6 +236,7 @@ def test_listed_halt_without_routine_halt_blocks_before_egress(
                 id=LICENCE,
                 user_id=USER,
                 status="active",
+                paused_until=None,
                 tier="free",
                 seal_key_version=1,
                 ciphertext=b"",
@@ -203,44 +244,114 @@ def test_listed_halt_without_routine_halt_blocks_before_egress(
             )
         )
         conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
-        conn.execute(
-            insert(pipeline_runs).values(
-                id=run_id,
-                kind="daily_batch",
-                run_date=DAY,
-                status="failed",
-                started_at=NOW,
-                stats={"universe": "listed_sh_sz"},
-            )
-        )
-        # The open date and daily key otherwise match a routine batch.
-        conn.execute(
-            insert(outbox).values(
-                pipeline_run_id=run_id,
-                idempotency_key=f"{USER}:{DAY}:None:daily:0",
-                kind="mairui_daily_bars",
-                status="halted",
-                user_id=USER,
-                trade_date=DAY,
-                batch_kind="daily",
-                batch_seq=0,
-                created_at=NOW,
-                source_licence_id=LICENCE,
-                receipt_id=uuid.UUID(int=4),
-                receipt_digest="0" * 64,
-            )
-        )
-
-    with isolated_pg.connect() as conn:
+        halted_id = _insert_halted_intent(conn, seq=0, stats={"universe": "listed_sh_sz"})
         assert daily_delivery.upstream_halted(conn) is False
         assert vendor.licence_available(conn, LICENCE, NOW) is True
         assert _halted(conn, is_routine=False) is True
         assert _halted(conn, is_routine=True) is False
+    assert not daily_lists.STOP.exists()
+    assert not daily_lists.HALT.exists()
+    assert not daily_bars.ROUTINE_HALT.exists()
+    return halted_id
+
+
+def test_listed_halts_allow_minute_egress_and_keep_listed_queue_blocked(
+    isolated_pg: Engine, listed_halt: uuid.UUID, minute_get: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grant = daily_bars.DailyBarsGrant(
+        user_id=USER,
+        licence_id=LICENCE,
+        receipt_id=uuid.UUID(int=4),
+        start=NOW - dt.timedelta(hours=1),
+        end=NOW + dt.timedelta(hours=1),
+        digest="0" * 64,
+    )
+    grant_reader = Mock(return_value=grant)
+    with isolated_pg.begin() as conn:
+        assert enqueue(
+            conn,
+            trade_date=DAY,
+            user_id=USER,
+            window_trading_days=1,
+            batch_kind="backfill",
+            universe="listed_sh_sz",
+            now=NOW,
+            grant_reader=grant_reader,
+        ) == 1
+        pending_id = conn.execute(
+            select(outbox.c.id).where(outbox.c.status == "pending")
+        ).scalar_one()
+        assert _halted(conn, is_routine=False) is True
+
+    live = _live(isolated_pg)
+    _check_db_egress(live, NOW)
+    result = backfill_today(CODE, DAY, dry_run=False, max_calls=1, live=live)
+    assert result.written == 1
+    minute_get.assert_called_once()
+    assert minute_get.call_args.kwargs["path"] == "/hsstock/today/689999/1/"
+
+    listed_codes = Mock(return_value=[CODE])
+    monkeypatch.setattr(daily_bars, "listed_sh_sz_history_codes", listed_codes)
+    transport = Mock(side_effect=AssertionError("listed transport must stay blocked"))
+    assert daily_bars_consumer.process(
+        isolated_pg,
+        pending_id,
+        transport=transport,
+        grant_reader=grant_reader,
+        clock=live.clock,
+        stop=daily_lists.STOP,
+        halt=daily_bars.HALT,
+        skip_blocked=True,
+    ) == "blocked"
+    listed_codes.assert_not_called()
+    transport.assert_not_called()
+    minute_get.assert_called_once()
+    assert daily_bars.HALT.exists()
+    with isolated_pg.connect() as conn:
+        rows = conn.execute(select(outbox.c.id, outbox.c.status)).all()
+        assert {row.id: row.status for row in rows} == {
+            pending_id: "pending",
+            listed_halt: "halted",
+        }
+        assert _halted(conn, is_routine=False) is True
+        assert _halted(conn, is_routine=True) is False
+
+
+@pytest.mark.usefixtures("listed_halt")
+@pytest.mark.parametrize("flag", ["STOP", "HALT"])
+def test_shared_stop_files_block_minute_egress(
+    isolated_pg: Engine, minute_get: Mock, flag: str,
+) -> None:
+    getattr(daily_lists, flag).touch()
+    with pytest.raises(egress.EgressDenied, match="halt_present"):
+        backfill_today(CODE, DAY, dry_run=False, max_calls=1, live=_live(isolated_pg))
+    minute_get.assert_not_called()
+
+
+@pytest.mark.usefixtures("listed_halt")
+def test_routine_db_halt_blocks_minute_egress(isolated_pg: Engine, minute_get: Mock) -> None:
+    with isolated_pg.begin() as conn:
+        _insert_halted_intent(conn, seq=1, stats={})
+        assert _halted(conn, is_routine=True) is True
 
     live = _live(isolated_pg)
     with pytest.raises(egress.EgressDenied, match="halt_present"):
         _check_db_egress(live, NOW)
     with pytest.raises(egress.EgressDenied, match="halt_present"):
         backfill_today(CODE, DAY, dry_run=False, max_calls=1, live=live)
-    get.assert_not_called()
-    credential.assert_not_called()
+    minute_get.assert_not_called()
+
+
+@pytest.mark.usefixtures("listed_halt")
+def test_licence_cooldown_blocks_minute_egress(isolated_pg: Engine, minute_get: Mock) -> None:
+    with isolated_pg.begin() as conn:
+        conn.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == LICENCE)
+            .values(paused_until=NOW + dt.timedelta(minutes=1))
+        )
+        assert vendor.licence_available(conn, LICENCE, NOW) is False
+    with pytest.raises(egress.EgressDenied, match="licence_unavailable"):
+        backfill_today(CODE, DAY, dry_run=False, max_calls=1, live=_live(isolated_pg))
+    minute_get.assert_not_called()
