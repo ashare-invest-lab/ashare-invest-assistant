@@ -27,6 +27,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
+from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_plan import (
     BEIJING,
@@ -45,7 +46,7 @@ from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
-from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
+from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.master.vendor import licence_available
 from app.notify.transport import publish
 
@@ -166,6 +167,12 @@ def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = No
     )
 
 
+def _call_cap_available(conn: Connection, cap: CallCap) -> bool:
+    return recovery.cap_available(
+        conn, cap["tag"], cap["max_calls"], additional=1, scope="call_cap"
+    )
+
+
 def _needs_recovery_reapproval(item: RowMapping) -> bool:
     stats = item["stats"]
     if "recovery" not in stats:
@@ -272,6 +279,7 @@ def process(
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
             approval = item["stats"].get("recovery")
+            call_cap: CallCap | None = item["stats"].get("call_cap")
             held = _held_recovery_plan(item)
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
                 _recovery_tag_stopped(
@@ -485,6 +493,8 @@ def process(
                     if manual_history:
                         raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
+                if call_cap is not None and not _call_cap_available(conn, call_cap):
+                    raise DailyBarsPlanError(CALL_CAP_REACHED)
                 if not mark:
                     return
                 cursor = position[cast(tuple[str, ...], current_page)]
@@ -496,7 +506,7 @@ def process(
                     )
                 progress = {}
                 original_position = cursor
-                if approval is not None:
+                if approval is not None or call_cap is not None:
                     # Keep the charged plan prefix contiguous when skipped pages had no reservation.
                     skipped = cursor - last_reserved_position - 1
                     charged = audit["reserved"]
@@ -520,17 +530,23 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
-                check_db_halt(conn, reserved=True)
-                if not egress.lease_is_valid(
-                    lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
-                ):
-                    raise UpstreamHaltError()
-                if (stop.exists() or halt.exists()
-                        or (routine_stop is not None and routine_stop.exists())):
-                    raise UpstreamHaltError()
-                now = fetcher._stamp(clock)
-                if now >= cutoff:
-                    raise DailyBarsPlanError("daily_bars_batch_expired")
+                try:
+                    check_db_halt(conn, reserved=True)
+                    if not egress.lease_is_valid(
+                        lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
+                    ):
+                        raise UpstreamHaltError()
+                    if (stop.exists() or halt.exists()
+                            or (routine_stop is not None and routine_stop.exists())):
+                        raise UpstreamHaltError()
+                    now = fetcher._stamp(clock)
+                    if now >= cutoff:
+                        raise DailyBarsPlanError("daily_bars_batch_expired")
+                except (DailyBarsPlanError, UpstreamHaltError):
+                    if call_cap is not None:
+                        del audit["plan"][audit["reserved"] - 1]
+                        release_unsent_reservation(conn)
+                    raise
                 if approval is not None:
                     try:
                         check_history_window(conn, now)
@@ -623,7 +639,7 @@ def process(
                         resume_pending = retry < cutoff
                         if not resume_pending:
                             outcome, issue = "failed", "daily_bars_batch_expired"
-            elif error == "daily_bars_batch_expired":
+            elif error in {"daily_bars_batch_expired", CALL_CAP_REACHED}:
                 outcome, issue = "failed", error
             elif status == "failed":
                 raise DailyBarsPlanError(error or "daily_bars_plan_invalid")
@@ -657,6 +673,14 @@ def process(
                 and isinstance(issues, (list, tuple))
                 and "daily_bars_quota_deferred" in issues
             ):
+                if call_cap is not None and not _call_cap_available(conn, call_cap):
+                    outcome, issue = "failed", CALL_CAP_REACHED
+                    resume_pending = False
+                    conn.execute(run_update.values(
+                        status="failed", error=issue, finished_at=clock(),
+                        stats={**stats, "issues": [*issues, issue]},
+                    ))
+                    return
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -803,6 +827,12 @@ def _resume(
                         conn, item, RECOVERY_STOPPED, item["run_finished_at"] or clock()
                     )
                     continue
+                call_cap = item["stats"].get("call_cap")
+                if call_cap is not None and not _call_cap_available(conn, call_cap):
+                    _finish_with_issue(
+                        conn, item, CALL_CAP_REACHED, item["run_finished_at"] or clock()
+                    )
+                    continue
                 is_routine = routine(conn, item)
                 if not _halted(conn, is_routine):
                     scoped = halt_file(halt, is_routine)
@@ -854,6 +884,7 @@ def _resume(
                 now=now,
                 codes=item["stats"].get("codes_filter"),
                 universe=item["stats"].get("universe"),
+                call_cap=item["stats"].get("call_cap"),
             )
             conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(
                 error_code=item["stats"].get("response", {}).get("classification")))
@@ -924,6 +955,8 @@ def wake_delayed(
                             "batch_seq": item["batch_seq"],
                             **({"codes": item["stats"]["codes_filter"]}
                                if "codes_filter" in item["stats"] else {}),
+                            **({"call_cap": item["stats"]["call_cap"]}
+                               if "call_cap" in item["stats"] else {}),
                             **recovery_args,
                             **({"universe": item["stats"]["universe"]}
                                if "universe" in item["stats"] else {}),
@@ -989,6 +1022,13 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
         if (lease is None or batch_budget("backfill").kind == "unset" or _halted(conn, False)
                 or not conn.scalar(select(trading_calendar.c.is_open).where(
                     trading_calendar.c.date == now.date()))):
+            return 0
+        capped = select(outbox.c.id).join(pipeline_runs).where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.status.in_(["pending", "running"]) | (outbox.c.error_code == RESUME_PENDING),
+            pipeline_runs.c.stats.has_key("call_cap"),
+        )
+        if conn.scalar(select(capped.exists())):
             return 0
         chains = conn.execute(select(outbox.c.user_id, outbox.c.trade_date).join(pipeline_runs)
             .where(outbox.c.batch_kind == "backfill", outbox.c.window_trading_days == 1,

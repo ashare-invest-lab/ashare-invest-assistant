@@ -88,6 +88,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_consumer_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "tmp_path", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_auto_backfill.py", "group": "serial_pg", "keywords": ["world->pg_url", "fake transport and clock"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_halt_clear_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "halt_clear", "isolated one-shot PG", "禁止容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed.py", "group": "parallel", "keywords": ["argument validation", "Mock Connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed_pg.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake transport", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "PGHOST", "real PG", "worker _engines singleton"], "unverified": false}
@@ -251,3 +252,6 @@ tests:
   - {"file": "tests/backend/unit/test_close_recon_alert.py", "group": "serial_pg", "keywords": ["pg_url", "disposable PG", "synthetic reconciliation rows", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today.py", "group": "parallel", "keywords": ["fictional rows", "blocked sockets and injected egress", "fake engine"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional rows and licence ID", "no upstream calls"], "unverified": false}
+  - {"file": "tests/backend/unit/test_minute_bars_history.py", "group": "parallel", "keywords": ["fictional history rows", "blocked sockets and injected egress", "offline gap planning"], "unverified": false}
+  - {"file": "tests/backend/unit/test_minute_bars_history_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional history rows and licence ID", "injected egress"], "unverified": false}
+  - {"file": "tests/backend/unit/test_minute_bars_history_matrix.py", "group": "parallel", "keywords": ["fictional stub upstream", "blocked sockets and injected egress", "offline request estimates"], "unverified": false}
