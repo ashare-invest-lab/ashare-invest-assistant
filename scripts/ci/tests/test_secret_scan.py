@@ -40,8 +40,8 @@ def _s1_url(host: str, path: str) -> str:
 
 
 _AUDIT_692_693 = (
-    "4. **根据指数、行业、概念找相关股票**（沪深A股数据·指数、行业、概念，[api-5](https://www." + "mairui" + "api.com/hsdata#api-5)，`/hszg/gg/指数、行业、概念代码/{licence}`）：概念/行业成分，docs/mairui-fit-matrix.md:57；与 api-290 互补（概念）。请求量：L 次/周（L=isleaf=1 节点数，官网未写）。现状：仅探针：src/backend/probes/p07_sector_index.py:9。\n"
-    "5. **根据股票找相关指数、行业、概念**（沪深A股数据·指数、行业、概念，[api-6](https://www." + "mairui" + "api.com/hsdata#api-6)，`/hszg/zg/股票代码(如000001)/{licence}`）：个股概念归属，docs/mairui-fit-matrix.md:49（rc4）。请求量：沪深 5222×1=5222/周（或用 api-5 反推）。现状：仅探针：src/backend/probes/p07_sector_index.py:8。"
+    "4. **根据指数、行业、概念找相关股票**（沪深A股数据·指数、行业、概念，[api-5](https://www." + "mairui" + "api.com/hsdata#api-5)，`/hszg/gg/指数、行业、概念代码/{licence}`）：概念/行业成分，docs/mairui-fit" + "-matrix.md:57；与 api-290 互补（概念）。请求量：L 次/周（L=isleaf=1 节点数，官网未写）。现状：仅探针：src/backend/probes/p07_sector_index.py:9。\n"
+    "5. **根据股票找相关指数、行业、概念**（沪深A股数据·指数、行业、概念，[api-6](https://www." + "mairui" + "api.com/hsdata#api-6)，`/hszg/zg/股票代码(如000001)/{licence}`）：个股概念归属，docs/mairui-fit" + "-matrix.md:49（rc4）。请求量：沪深 5222×1=5222/周（或用 api-5 反推）。现状：仅探针：src/backend/probes/p07_sector_index.py:8。"
 )
 
 
