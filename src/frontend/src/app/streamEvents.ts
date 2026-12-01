@@ -109,13 +109,21 @@ function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayRespo
   return latest;
 }
 
+function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | undefined {
+  // 契约未给 /quotes 阈值，待裁，未验证。缺少聚合阈值时沿用个股缓存中的状态。
+  const snapshot = latestAggregateSnapshot(qc);
+  if (snapshot?.stale_threshold_s == null) return undefined;
+  return quoteFreshnessAt(qc, snapshot);
+}
+
 export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
       if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
-      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
+      const freshness = individualQuoteFreshness(qc);
+      if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
         if (!old) return undefined;
         const next = withQuoteFreshness(old, old.t, freshness);
@@ -133,13 +141,14 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
       updateAggregateQuotes(qc, byCode);
-      const freshness = quoteFreshnessAt(qc, latestAggregateSnapshot(qc));
+      const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          return withQuoteFreshness({ ...old, ...patch, data_as_of: d.data_as_of as string }, patch.t, freshness);
+          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
       return;

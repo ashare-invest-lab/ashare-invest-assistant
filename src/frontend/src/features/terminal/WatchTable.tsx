@@ -37,7 +37,7 @@ export function AccountStrip({ account }: { account: TerminalAccount | null | un
 /** 行 id 用稳定引用（批量事务按 id 对齐） */
 const rowIdOf = (r: TerminalRow) => r.security_code;
 
-export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate }: {
+export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate, staleThresholdS }: {
   rows: TerminalRow[];
   loading: boolean;
   scope: TerminalScope;
@@ -48,7 +48,9 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
   serverTime?: string;
   session?: string;
   tradeDate?: string;
+  staleThresholdS?: number | null;
 }) {
+  const freshness = useMemo(() => ({ now: serverTime, session, tradeDate, staleThresholdS }), [serverTime, session, tradeDate, staleThresholdS]);
   const columns = useMemo<DataColumn<TerminalRow>[]>(() => [
     {
       key: 'name', header: '简称 / 代码', width: 150, pinned: 'left', value: (r) => r.security_code,
@@ -65,8 +67,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
-        const freshness = { now: serverTime, session, tradeDate };
-        const aged = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness);
+        const aged = r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(q.t, freshness);
         const closeTag = quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness);
         const quoteTime = !closeTag && q.t && (aged || r.data_status === 'stale') ? fmtTime(q.t) : null;
         const hasPrice = q.price !== null && q.price !== undefined && q.price !== '';
@@ -122,8 +123,8 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'risk', header: '风控', width: 50, sortable: false,
       render: (r) => (r.max_risk_level ? <span style={{ color: tagOf(RISK_LEVEL, r.max_risk_level).color === 'red' ? '#ff7b72' : tagOf(RISK_LEVEL, r.max_risk_level).color === 'orange' ? '#f0b429' : labelOf(RISK_LEVEL, r.max_risk_level) ? '#58a6ff' : '#7d8794' }}>{tagOf(RISK_LEVEL, r.max_risk_level).text}</span> : <span className="muted">—</span>),
     },
-    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate }) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
-  ], [serverTime, session, tradeDate]);
+    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
+  ], [freshness]);
 
   return (
     <>
@@ -142,7 +143,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         selectedId={selected}
         onRowClick={onSelect}
         onRowDoubleClick={onOpen}
-        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate })) ? 'row-stale' : undefined)}
+        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness)) ? 'row-stale' : undefined)}
         emptyText="暂无自选或持仓"
       />
       <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 灰显行 = 数据已过期/不可用</div>

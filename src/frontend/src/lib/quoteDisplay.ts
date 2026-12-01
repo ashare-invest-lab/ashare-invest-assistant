@@ -5,19 +5,16 @@ import { fmtTime } from './format';
 
 export { quoteClockText } from './format';
 
-// T-A232 生效阈值待接入（未验证）：当前行情 API 未返回配置值，暂沿用 30 秒。
-export const QUOTE_STALE_THRESHOLD_S = 30;
-
 export interface QuoteFreshnessOptions {
   /** 聚合行情用服务端时钟计龄，测试可传固定观察时点。 */
   now?: Date | string;
   session?: string;
   /** 服务端快照的 trade_date，与 now 来自同一快照。 */
   tradeDate?: string;
-  staleThresholdS?: number;
+  staleThresholdS?: number | null;
 }
 
-type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string };
+type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string; stale_threshold_s?: number | null };
 const quoteObservations = new WeakMap<QueryClient, number>();
 const shanghaiClock = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
@@ -39,7 +36,7 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
   const observedAt = quoteObservations.get(client);
   const observed = observedAt === undefined ? undefined : new Date(observedAt);
   if (!snapshot) return { now: observed };
-  const { server_time: now, session, trade_date: tradeDate } = snapshot;
+  const { server_time: now, session, trade_date: tradeDate, stale_threshold_s: staleThresholdS } = snapshot;
   const snapshotAt = quoteTime(now);
   if (observed && snapshotAt !== null && observed.getTime() > snapshotAt) {
     const observedDate = localParts(observed).date;
@@ -49,13 +46,13 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
       const weekday = calendarDay.getUTCDay();
       if ((weekday === 0 || weekday === 6) && (session === 'closed' || session === 'non_trading_day')) {
         calendarDay.setUTCDate(calendarDay.getUTCDate() - (weekday === 6 ? 1 : 2));
-        if (tradeDate === calendarDay.toISOString().slice(0, 10)) return { now: observed, session, tradeDate };
+        if (tradeDate === calendarDay.toISOString().slice(0, 10)) return { now: observed, session, tradeDate, staleThresholdS };
       }
-      return { now: observed };
+      return { now: observed, staleThresholdS };
     }
-    return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate };
+    return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate, staleThresholdS };
   }
-  return { now, session, tradeDate };
+  return { now, session, tradeDate, staleThresholdS };
 }
 
 function localParts(now: Date): { date: string; minutes: number } {
@@ -95,9 +92,10 @@ export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): b
   if (quoteAt === null) return false;
   const now = options.now === undefined ? new Date() : new Date(options.now);
   if (!Number.isFinite(now.getTime())) return false;
+  const threshold = options.staleThresholdS;
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 1) return true;
   const reference = referenceTime(now, options.session, options.tradeDate) ?? now.getTime();
-  const threshold = options.staleThresholdS ?? QUOTE_STALE_THRESHOLD_S;
-  return Number.isFinite(reference) && reference - quoteAt > Math.max(0, threshold) * 1000;
+  return Number.isFinite(reference) && reference - quoteAt > threshold * 1000;
 }
 
 /** 缓存内记录前端计龄产生的过期标记，服务端状态和缺口随原对象保留。 */
@@ -131,7 +129,7 @@ function parseCloseTime(value: unknown, { requireExactMilliseconds = false } = {
   if (!match) return null;
 
   const [, dateAndMinute, second = '00', fraction = ''] = match;
-  // Date.parse 截去亚毫秒。行情时点要精确匹配收盘整点，采集时点只需达到这个整数毫秒下界。
+  // Date.parse 截去亚毫秒，行情时点要精确匹配收盘整点。
   if (requireExactMilliseconds && /[1-9]/.test(fraction.slice(3))) return null;
   // 暂用 UTC 回写原始年月日时分秒，以识别 Date.parse 自动进位的无效字段。
   const wallTime = `${dateAndMinute}:${second}`;
@@ -140,12 +138,13 @@ function parseCloseTime(value: unknown, { requireExactMilliseconds = false } = {
   return quoteTime(value);
 }
 
-export function quoteCloseTag(dataStatus: unknown, t: unknown, dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
+export function quoteCloseTag(dataStatus: unknown, t: unknown, _dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
+  // 行级 data_as_of 是合并内容时点，不是采集证据（G-ARCH FE-2）。
+  void _dataAsOf;
   const observedAt = freshness.now;
   if (dataStatus !== 'stale' && !(dataStatus === 'fresh' && observedAt !== undefined)) return null;
   const quoteAt = parseCloseTime(t, { requireExactMilliseconds: true });
-  const collectedAt = parseCloseTime(dataAsOf);
-  if (quoteAt === null || collectedAt === null || collectedAt < quoteAt) return null;
+  if (quoteAt === null) return null;
   if (observedAt !== undefined && typeof observedAt !== 'string' && !(observedAt instanceof Date)) return null;
   const now = observedAt === undefined ? new Date() : new Date(observedAt);
   if (!Number.isFinite(now.getTime())) return null;
