@@ -168,14 +168,26 @@ def test_source_route_and_units(source, monkeypatch):
     row = dict(ROW, o=Decimal("3.10"), v=Decimal("1.23"))
     get = Mock(return_value=egress.EgressResult(200, [row], Signal.OK, []))
     monkeypatch.setattr(egress, "mairui_get", get)
-    assert send("999991.BJ", DAY, DAY) == (200, None)
+    monkeypatch.setattr(bars, "daily_bar_write_allowed", lambda _code: True)
+    status, result = send("920991.BJ", DAY, DAY)
+    assert status == 200 and result is not None
+    get.assert_called_once_with(
+        **args,
+        core=runtime.get_ingest_core(),
+        priority=Priority.P1,
+        path="/bj/history/920991.BJ/d/n/",
+        secret=loader.return_value,
+        query="?st=20261112&et=20261112",
+        decimal=True,
+    )
+    with pytest.raises(bars.DailyHaltError, match="bj_code_invalid"):
+        send("999991.BJ", DAY, DAY)
     with pytest.raises(bars.DailyHaltError, match="daily_bars_code_invalid"):
         send("600000.SZ", DAY, DAY)
-    loader.assert_not_called()
-    get.assert_not_called()
+    assert loader.call_count == 1 and get.call_count == 1
     status, result = send("600000.SH", DAY, DAY)
-    loader.assert_called_once_with(args["engine"], GRANT.licence_id)
-    get.assert_called_once_with(
+    assert loader.call_count == 2 and get.call_count == 2
+    get.assert_called_with(
         **args,
         core=runtime.get_ingest_core(),
         priority=Priority.P1,
