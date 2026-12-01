@@ -79,12 +79,12 @@ def test_t_view_volume_ratio_skips_suspended_days(db: Engine) -> None:
     for i, day in enumerate(PAST):
         if day == dt.date(2026, 11, 5):
             continue  # 停牌：无分钟线，向前顺延
-        rows.extend(_day_rows("600001", day, 200 * (i + 1)))
-    rows.append(_row("600001", TODAY, 9, 31, 999, "mairui"))  # 当日不进分母
+        rows.extend(_day_rows("999991.SH", day, 200 * (i + 1)))
+    rows.append(_row("999991.SH", TODAY, 9, 31, 999, "mairui"))  # 当日不进分母
     with db.begin() as conn:
         conn.execute(insert(minute_bars), rows)
     with db.connect() as conn:
-        got = tv.history_volumes(conn, "600001", TODAY, NOW)
+        got = tv.history_volumes(conn, "999991.SH", TODAY, NOW)
     # 取 11-09、11-06、11-04、11-03、11-02，跳过 11-05
     assert got == [Decimal(1200), Decimal(1000), Decimal(600), Decimal(400), Decimal(200)]
 
@@ -94,18 +94,18 @@ def test_t_view_history_cached_once_per_day(db: Engine) -> None:
     tv._HISTORY.clear()
     with db.begin() as conn:
         conn.execute(
-            insert(minute_bars), [row for day in PAST[1:] for row in _day_rows("600002", day, 50)]
+            insert(minute_bars), [row for day in PAST[1:] for row in _day_rows("999992.SH", day, 50)]
         )
     with db.connect() as conn:
-        first = tv.history_volumes(conn, "600002", TODAY, NOW)
+        first = tv.history_volumes(conn, "999992.SH", TODAY, NOW)
         # 将 11:30 的零量修订为 50 股，最近一日总量从 50 增至 100 股。
-        revised = _row("600002", PAST[-1], 11, 30, 50, "mairui")
+        revised = _row("999992.SH", PAST[-1], 11, 30, 50, "mairui")
         revised.update(revision=1, fetched_at=NOW)
         conn.execute(insert(minute_bars), revised)
         conn.commit()
-        assert tv.history_volumes(conn, "600002", TODAY, NOW) == first == [Decimal(50)] * 5
+        assert tv.history_volumes(conn, "999992.SH", TODAY, NOW) == first == [Decimal(50)] * 5
         tv._HISTORY.clear()
-        assert tv.history_volumes(conn, "600002", TODAY, NOW)[0] == Decimal(100)
+        assert tv.history_volumes(conn, "999992.SH", TODAY, NOW)[0] == Decimal(100)
 
 
 def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:
@@ -113,16 +113,16 @@ def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:
     tv._HISTORY.clear()
     with db.begin() as conn:
         conn.execute(
-            insert(minute_bars), [row for day in PAST[:3] for row in _day_rows("600005", day, 240)]
+            insert(minute_bars), [row for day in PAST[:3] for row in _day_rows("999995.SH", day, 240)]
         )
     with db.connect() as conn:
-        first = tv.history_volumes(conn, "600005", TODAY, NOW)
+        first = tv.history_volumes(conn, "999995.SH", TODAY, NOW)
         assert tv.volume_ratio(Decimal(240), 1, first) == (None, "历史分时不足 5 个交易日")
         conn.execute(
-            insert(minute_bars), [row for day in PAST[3:] for row in _day_rows("600005", day, 240)]
+            insert(minute_bars), [row for day in PAST[3:] for row in _day_rows("999995.SH", day, 240)]
         )
         conn.commit()
-        again = tv.history_volumes(conn, "600005", TODAY, NOW)
+        again = tv.history_volumes(conn, "999995.SH", TODAY, NOW)
     assert len(again) == 5
     assert tv.volume_ratio(Decimal(240), 1, again) == ("240.00", None)
 
@@ -130,22 +130,22 @@ def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:
 def test_t_view_ignores_tdx_local(db: Engine) -> None:
     now = dt.datetime.combine(TODAY, dt.time(9, 32, 30), BJ)
     # 已抓取的未结束分钟线仍须按结束标签排除。
-    unfinished = _row("600004", TODAY, 9, 33, 100, "mairui")
+    unfinished = _row("999994.SH", TODAY, 9, 33, 100, "mairui")
     unfinished["fetched_at"] = now - dt.timedelta(seconds=30)
     with db.begin() as conn:
         conn.execute(
             insert(minute_bars),
             [
-                *_day_rows("600003", PAST[-1], 240, "tdx_local"),
-                _row("600003", TODAY, 9, 31, 100, "tdx_local"),
-                _row("600004", TODAY, 9, 31, 100, "mairui"),
+                *_day_rows("999993.SH", PAST[-1], 240, "tdx_local"),
+                _row("999993.SH", TODAY, 9, 31, 100, "tdx_local"),
+                _row("999994.SH", TODAY, 9, 31, 100, "mairui"),
                 unfinished,
             ],
         )
     with db.connect() as conn:
-        assert tv.history_volumes(conn, "600003", TODAY, NOW) == []
-        assert tv.today_bars(conn, "600003", TODAY, now) == []
-        got = tv.today_bars(conn, "600004", TODAY, now)
+        assert tv.history_volumes(conn, "999993.SH", TODAY, NOW) == []
+        assert tv.today_bars(conn, "999993.SH", TODAY, now) == []
+        got = tv.today_bars(conn, "999994.SH", TODAY, now)
     assert [b.ts for b in got] == [
         dt.datetime.combine(TODAY, dt.time(9, 31), BJ)
     ]  # 晚于 now 的不计
