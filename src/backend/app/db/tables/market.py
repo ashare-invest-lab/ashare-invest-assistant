@@ -552,12 +552,104 @@ fund_flows = Table(
 )
 
 
+_READER_VERSION_OWNER = ("source", "source_licence_id")
+_READER_BATCH_KEY = (*_READER_VERSION_OWNER, "batch_id")
+_READER_RECEIPT_KEY = (*_READER_BATCH_KEY, "receipt_id")
+_READER_RECEIPT_OWNER_KEY = (*_READER_VERSION_OWNER, "receipt_id")
+_READER_REQUEST_KEY = (
+    *_READER_VERSION_OWNER,
+    "dataset",
+    "endpoint_template",
+    "subject",
+    "window_start",
+    "window_end",
+)
+_FUND_FLOW_VERSION_KEY = (*_READER_VERSION_OWNER, "code", "trade_date")
+_FINANCIAL_VERSION_KEY = (
+    *_READER_VERSION_OWNER,
+    "issuer_id",
+    "security_class",
+    "report_type",
+    "period_end",
+)
+
+
+def _reader_licence_fk(table: str) -> ForeignKeyConstraint:
+    return ForeignKeyConstraint(
+        ["source_licence_id"],
+        ["app.user_data_licences.id"],
+        ondelete="RESTRICT",
+        name=f"fk_{table}_licence",
+    )
+
+
+def _reader_shared_key_fk(
+    table: str, name: str, target: str, key: tuple[str, ...]
+) -> ForeignKeyConstraint:
+    return ForeignKeyConstraint(
+        key, [f"market.{target}.{column}" for column in key], name=f"fk_{table}_{name}"
+    )
+
+
+def _reader_owner_columns() -> tuple[Column[Any], ...]:
+    return (txt("source", nullable=False), uuid_col("source_licence_id", nullable=False))
+
+
+def _reader_ledger_columns() -> tuple[Column[Any], ...]:
+    return (
+        *_reader_owner_columns(),
+        uuid_col("batch_id", nullable=False),
+        txt("dataset", nullable=False),
+        day("window_start", nullable=False),
+        day("window_end", nullable=False),
+    )
+
+
+reader_ingest_batches = Table(
+    "reader_ingest_batches",
+    metadata,
+    *_reader_ledger_columns(),
+    ts("registered_at", nullable=False),
+    PrimaryKeyConstraint(*_READER_BATCH_KEY),
+    _reader_licence_fk("reader_ingest_batches"),
+    CheckConstraint("source = 'mairui'", name="source"),
+    one_of("dataset", ["fund_flow", "financial_report"]),
+    CheckConstraint("window_start <= window_end", name="window_order"),
+    schema=MARKET,
+)
+
+reader_ingest_receipts = Table(
+    "reader_ingest_receipts",
+    metadata,
+    *_reader_ledger_columns(),
+    uuid_col("receipt_id", nullable=False),
+    txt("endpoint_template", nullable=False),
+    txt("subject", nullable=False),
+    ts("requested_at", nullable=False),
+    ts("received_at"),
+    txt("result"),
+    txt("raw_hash"),
+    txt("normalization_version"),
+    ts("paused_at"),
+    ts("committed_at"),
+    UniqueConstraint(*_READER_RECEIPT_OWNER_KEY, name="uq_reader_ingest_receipts_owner_receipt"),
+    UniqueConstraint(*_READER_RECEIPT_KEY, name="uq_reader_ingest_receipts_batch_receipt"),
+    UniqueConstraint(*_READER_REQUEST_KEY, name="uq_reader_ingest_receipts_request"),
+    _reader_shared_key_fk(
+        "reader_ingest_receipts", "batch", "reader_ingest_batches", _READER_BATCH_KEY
+    ),
+    CheckConstraint("received_at >= requested_at", name="received_at"),
+    CheckConstraint("raw_hash IS NULL OR raw_hash ~ '^[0-9A-Fa-f]{64}$'", name="raw_hash"),
+    CheckConstraint("committed_at IS NULL OR received_at IS NOT NULL", name="committed_at"),
+    schema=MARKET,
+)
+
+
 def _reader_version_evidence(
     table: str, available: str
 ) -> tuple[Column[Any] | CheckConstraint | ForeignKeyConstraint, ...]:
     return (
-        txt("source", nullable=False),
-        uuid_col("source_licence_id", nullable=False),
+        *_reader_owner_columns(),
         integer("revision", nullable=False),
         jsonb("payload", nullable=False),
         txt("payload_hash", nullable=False),
@@ -565,15 +657,12 @@ def _reader_version_evidence(
         ts("fetched_at", nullable=False),
         ts("ingested_at", nullable=False),
         ts(available, nullable=False),
+        ts("source_published_at"),
         uuid_col("batch_id", nullable=False),
         uuid_col("receipt_id", nullable=False),
         txt("observation_key", nullable=False),
-        ForeignKeyConstraint(
-            ["source_licence_id"],
-            ["app.user_data_licences.id"],
-            ondelete="RESTRICT",
-            name=f"fk_{table}_licence",
-        ),
+        _reader_licence_fk(table),
+        _reader_shared_key_fk(table, "receipt", "reader_ingest_receipts", _READER_RECEIPT_KEY),
         CheckConstraint("source = 'mairui'", name="source"),
         CheckConstraint("revision > 0", name="revision_positive"),
         CheckConstraint("payload_hash ~ '^[0-9a-f]{64}$'", name="payload_hash"),
@@ -582,17 +671,12 @@ def _reader_version_evidence(
             f"AND ingested_at <= {available}",
             name="time_order",
         ),
+        CheckConstraint(
+            f"source_published_at IS NULL OR {available} >= source_published_at",
+            name="source_published_at",
+        ),
     )
 
-
-_READER_VERSION_OWNER = ("source", "source_licence_id")
-_FINANCIAL_VERSION_KEY = (
-    *_READER_VERSION_OWNER,
-    "issuer_id",
-    "security_class",
-    "report_type",
-    "period_end",
-)
 
 fund_flow_versions = Table(
     "fund_flow_versions",
@@ -611,12 +695,21 @@ fund_flow_versions = Table(
     boolean("is_suspended", nullable=False),
     boolean("is_correction", nullable=False),
     uuid_col("finality_receipt_id"),
-    PrimaryKeyConstraint(*_READER_VERSION_OWNER, "code", "trade_date", "revision"),
+    PrimaryKeyConstraint(*_FUND_FLOW_VERSION_KEY, "revision"),
+    ForeignKeyConstraint(
+        [*_READER_VERSION_OWNER, "finality_receipt_id"],
+        [f"market.reader_ingest_receipts.{column}" for column in _READER_RECEIPT_OWNER_KEY],
+        name="fk_fund_flow_versions_finality_receipt",
+    ),
     CheckConstraint(
         "jsonb_typeof(payload) = 'object' AND payload <> '{}'::jsonb", name="payload_object"
     ),
     CheckConstraint("NOT is_final OR finality_receipt_id IS NOT NULL", name="finality_receipt"),
     CheckConstraint("NOT is_correction OR is_final", name="correction_final"),
+    CheckConstraint(
+        "NOT is_final OR fetched_at >= ((trade_date + time '15:00') AT TIME ZONE 'Asia/Shanghai')",
+        name="final_after_close",
+    ),
     schema=MARKET,
 )
 Index(
@@ -666,6 +759,9 @@ financial_report_versions = Table(
     CheckConstraint("announce_date > period_end", name="announce_date"),
     CheckConstraint("jsonb_typeof(payload) = 'object'", name="payload_object"),
     CheckConstraint("NOT is_restated OR supersedes_id IS NOT NULL", name="restatement_supersedes"),
+    CheckConstraint("supersedes_id IS NULL OR supersedes_id <> id", name="supersedes_not_self"),
+    CheckConstraint("issuer_id <> ''", name="issuer_id_nonempty"),
+    CheckConstraint("security_class <> ''", name="security_class_nonempty"),
     schema=MARKET,
 )
 Index(
@@ -678,6 +774,47 @@ Index(
     financial_report_versions.c.available_from.desc(),
     financial_report_versions.c.revision.desc(),
 )
+
+
+def _reader_observation_table(
+    name: str, version: str, business_key: tuple[str, ...], *columns: Column[Any]
+) -> Table:
+    return Table(
+        name,
+        metadata,
+        *_reader_owner_columns(),
+        *columns,
+        txt("observation_key", nullable=False),
+        integer("revision", nullable=False),
+        uuid_col("batch_id", nullable=False),
+        uuid_col("receipt_id", nullable=False),
+        txt("payload_hash", nullable=False),
+        ts("observed_at", nullable=False),
+        PrimaryKeyConstraint(*business_key, "observation_key"),
+        _reader_shared_key_fk(name, "version", version, (*business_key, "revision")),
+        _reader_shared_key_fk(name, "receipt", "reader_ingest_receipts", _READER_RECEIPT_KEY),
+        schema=MARKET,
+    )
+
+
+fund_flow_version_observations = _reader_observation_table(
+    "fund_flow_version_observations",
+    "fund_flow_versions",
+    _FUND_FLOW_VERSION_KEY,
+    txt("code", nullable=False),
+    day("trade_date", nullable=False),
+)
+
+financial_report_version_observations = _reader_observation_table(
+    "financial_report_version_observations",
+    "financial_report_versions",
+    _FINANCIAL_VERSION_KEY,
+    txt("issuer_id", nullable=False),
+    txt("security_class", nullable=False),
+    txt("report_type", nullable=False),
+    day("period_end", nullable=False),
+)
+
 
 factor_values = Table(
     "factor_values",
