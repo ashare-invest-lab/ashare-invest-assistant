@@ -8,7 +8,7 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 
 ## 1. 缺口统计与代码入口
 
-任务单基线（总管理员口径，未独立复核）：5 只，页面 108 项；25 缺输入或预热、55 缺来源、20 来源或单位未核被读端排除、8 市场／盈亏／策略／建议。本人 `owned-daily-v1` 为 0；近 20 开市日 `market.fund_flows`、`market.factor_values`、`market.feature_bars_daily` 为 0；日报时点可见 `market.financial_reports` 为 0，本人 `app.horizon_input_versions` 为 0；11-30 日线 0/5。任务单称收盘、涨跌幅、成交额读端可读 5/5；`app/reports/service.py` 的 `_fill_close()` 单独接本人已绑定且终态的麦蕊收盘／前收，填收盘和涨跌幅，成交额仍按下述帧分支取值。原报告逐条及成交额展示入口未验证（U01）。
+任务单基线（总管理员口径，未独立复核）：5 只，页面 108 项；25 缺输入或预热、55 缺来源、20 来源或单位未核被读端排除、8 市场／盈亏／策略／建议。本人 `owned-daily-v1` 为 0；近 20 开市日 `market.fund_flow_versions`、`market.factor_value_versions`、`market.feature_bars_daily` 为 0；日报时点可见 `market.financial_report_versions` 为 0，本人 `app.horizon_input_versions` 为 0；11-30 日线 0/5。任务单称收盘、涨跌幅、成交额读端可读 5/5；`app/reports/service.py` 的 `_fill_close()` 单独接本人已绑定且终态的麦蕊收盘／前收，填收盘和涨跌幅，成交额仍按下述帧分支取值。原报告逐条及成交额展示入口未验证（U01）。
 
 | 入口 | 推定条数 | 条件与缺口 |
 | --- | ---: | --- |
@@ -42,25 +42,25 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 ### 2.1 `f.main_net_20d`（capital，5 条）
 
 - F21，目录 `declared`，`unit: pending`，来源为麦蕊个股资金流。最近 20 个开市日对有效成交日累加 `zmbtdcje + zmbddcje − zmstdcje − zmsddcje`（主买特大／大单减主卖特大／大单）。有效 K 少于 15，或任一成交日缺资金流或分量，结果为空。15:40 后才有候选，逐日定稿、单位／大单阈值未验证（U06），实测前不取整、不换算。输出 `available_at` 不早于各合格回执可见时间及实际计算时间。
-- §E③，`/hsstock/history/transaction/{code}` → `market.fund_flows`。端点、四字段有仓库实测出处，许可未验证（U02）。现有路由为读取入口，采集待建，归后端 `app/ingest/fund_flows.py`（建议位置），运维运行；计算待建，归后端 `app/features/fund_flows.py`。[`docs/mairui-fit-matrix.md`](../mairui-fit-matrix.md)、[`T003-mairui-capability.md`](../handover/team/reports/T003-mairui-capability.md)、[`feature_spec.md`](../strategies/feature_spec.md)
-- 验收样本若五只均满 20 个有效日，则 100 条按代码／日唯一的合格行，每只 20 条。停牌组按可信日线剔除明确停牌日，逐只有效日不少于 15 且合格流量行数等于成交日数。表只有 `payload/fetched_at`，定稿需独立回执。重算四字段精确对照，`stocks.<code>.capital.f.main_net_20d` 消失。`market.factor_values` 的麦蕊 `main_20d_net` 仅作对照，不能代入；`docs/strategies/T-R28/f21_ready_thresholds.json` 锁定对照就绪 5 只、窗 20 日、每只至少 15 日，不等于 F21 上线验收。
+- §E③，`/hsstock/history/transaction/{code}` → `market.fund_flow_versions`。端点、四字段有仓库实测出处，许可未验证（U02）。现有路由为读取入口，采集待建，归后端 `app/ingest/fund_flows.py`（建议位置），运维运行；计算待建，归后端 `app/features/fund_flows.py`。[`docs/mairui-fit-matrix.md`](../mairui-fit-matrix.md)、[`T003-mairui-capability.md`](../handover/team/reports/T003-mairui-capability.md)、[`feature_spec.md`](../strategies/feature_spec.md)
+- 验收样本若五只均满 20 个有效日，则 100 条按代码／日唯一的合格行，每只 20 条。停牌组按可信日线剔除明确停牌日，逐只有效日不少于 15 且合格流量行数等于成交日数。定稿以行内 `is_final` 及同证书回执为准。重算四字段精确对照，`stocks.<code>.capital.f.main_net_20d` 消失。`market.factor_value_versions` 的麦蕊 `main_20d_net` 仅作对照，不能代入；`docs/strategies/T-R28/f21_ready_thresholds.json` 锁定对照就绪 5 只、窗 20 日、每只至少 15 日，不等于 F21 上线验收。
 
 ### 2.2 `f.ind_rs20`（sector_market，5 条）
 
 - F27，目录 `declared`、`pct`（百分点，2 位），源为 `pending`。用 D 日有效申万一级行业，计算 `(R20(行业指数) − R20(中证全指)) × 100`，各 `R20 = close(D) / close(D−20 开市日) − 1`。任一指数端点缺失、基期无有效正价或行业未知则空。盘后取两指数和当日行业回执，仅当其最大可见时点与计算时点均 ≤ T。
-- §E①指数、③行业。基准代码／近况、行业指数来源及许可未验证（U04、U02）；拟按独立指数身份保存在 `app.data_snapshots` 版本证据中，当前表定义无专用指数日线表。`docs/mairui-fit-matrix.md` 记载通达信中证全指离线文件仅覆盖旧区间，行业指数源缺失。指数采集和计算待建，归后端（建议 `app/ingest/index_bars.py`、`app/features/sector_strength.py`）。基准指数（中证全指或任何过渡基准）的选定归策略研究员（§5），本文不定；交付前该键保持空。
+- §E①指数、③行业。基准代码／近况、行业指数来源及许可未验证（U04、U02）；行业指数写入 `market.industry_index_bars`。`docs/mairui-fit-matrix.md` 记载通达信中证全指离线文件仅覆盖旧区间，行业指数源缺失。指数采集和计算待建，归后端（建议 `app/ingest/index_bars.py`、`app/features/sector_strength.py`）。基准指数（中证全指或任何过渡基准）的选定归策略研究员（§5），本文不定；交付前该键保持空。
 - 验收：每个涉及的独立行业指数及共享基准均有截止 D 的 21 个开市日收盘证据覆盖（至少 D 与 D−20 两端各有唯一合格收盘），五只各有一条当日可见行业版本；跨日错位或缺端点为空，合格时 `stocks.<code>.sector_market.f.ind_rs20` 消失。[`feature_spec.md` F27](../strategies/feature_spec.md)
 
 ### 2.3 `f.sw_l1`（sector_market，5 条）
 
 - F26，目录初写 `declared`、`code`，值为申万一级代码字符串。用归属端点与板块树向上找一级父节点；每周存快照，版本自真正可见且生效时采用，`available_from <= T` 且覆盖 D。旧日无历史快照、身份不唯一、未分类或新股缺归属时为空。
-- §E③，麦蕊 `/hszg/zg/{code}` 与 `/hszg/list` 有文档出处；一级编码、父链与实际覆盖未验证（U07），许可未验证（U02）。归属生产者待建，归后端（建议 `app/ingest/industry_memberships.py` 和 `app/features/industry_memberships.py`），存本人 `app.data_snapshots` 周版证据。当前证券主数据不能补造历史行业。
+- §E③，麦蕊 `/hszg/zg/{code}` 与 `/hszg/list` 有文档出处；一级编码、父链与实际覆盖未验证（U07），许可未验证（U02）。归属生产者待建，归后端（建议 `app/ingest/industry_memberships.py` 和 `app/features/industry_memberships.py`），写入 `market.industry_memberships`。当前证券主数据不能补造历史行业。
 - 验收：五只各有一条 D 时点可用的唯一匹配归属和可重放的板块树版本；调整前后分别命中对应版本，晚到快照不会回填旧日。`scalar()` 须新增行业代码字符串分支并校验代码格式；不得走现有通用 `Decimal` 数值分支（纯数字代码会被误当数值，带前缀代码会抛错）。输出字符串且 `stocks.<code>.sector_market.f.sw_l1` 消失。[`feature_spec.md` F26](../strategies/feature_spec.md)、[`docs/mairui-verified.md` §⑤](../mairui-verified.md)
 
 ### 2.4 `f.ann_risk_count_10d`（news，5 条）
 
 - F23，目录 `declared`、`count`，按 D 及此前共 10 个开市日的可交易日计数，冻结于 D 09:30。通用 F23 规格写盘中下一分钟，日报拟验收采用较新的 T-R23 v2.1 冻结 matcher：披露或首次观测的带时区时刻若在开市日 09:30 前，归为当日开盘；其余归次一开市日开盘；纯日期也归次一开市日。取两者规整后较晚者作为 `available_from`，仅计窗内且不晚于 D 09:30 的公告。仅披露时间的记录不能充当完整首次观测证据。按链接或「证券＋去版本后缀标题＋可交易日」归并，实体任一标题命中只计一次。
-- §E③，`/hsstock/announcement/{code}`（`t/zt/nr`，日精度、盘后更新有据）→ `market.announcements`（`published_at/first_seen_at/title/url`，保留原始日期精度和来源回执）。采集及分类待建，归后端（建议 `app/ingest/announcements.py`、`app/features/announcement_risk.py`），以冻结词表和参考 matcher 为对照。许可未验证（U02），窗口覆盖／新鲜度与冻结规则正式验收未验证（U08）。[`feature_spec.md` F23、V7](../strategies/feature_spec.md)、[`T-R23/rules_freeze_v2_1.yaml`](../strategies/T-R23/rules_freeze_v2_1.yaml)、[`T-R23/match_f23_v2_1.py`](../strategies/T-R23/match_f23_v2_1.py)
+- §E③，`/hsstock/announcement/{code}`（`t/zt/nr`，日精度、盘后更新有据）→ `market.announcement_versions`（保留原始日期精度和来源回执）。采集及分类待建，归后端（建议 `app/ingest/announcements.py`、`app/features/announcement_risk.py`），以冻结词表和参考 matcher 为对照。许可未验证（U02），窗口覆盖／新鲜度与冻结规则正式验收未验证（U08）。[`feature_spec.md` F23、V7](../strategies/feature_spec.md)、[`T-R23/rules_freeze_v2_1.yaml`](../strategies/T-R23/rules_freeze_v2_1.yaml)、[`T-R23/match_f23_v2_1.py`](../strategies/T-R23/match_f23_v2_1.py)
 - 验收：5 只各有覆盖完整 10 开市日可交易窗的合格采集回执（50 个证券日覆盖断言，公告行按实际发生数，允许 0 条）；冻结版本与哈希、截止时间和去重均可重放，正式留出验收通过后接线。缺覆盖、时点不明或过期为空；完整且无命中为 0；重复公告和 D 开盘后刚可见公告不抬高当日值。合格时 `stocks.<code>.news.f.ann_risk_count_10d` 消失。
 
 ## 3. 其余缺口
@@ -74,7 +74,7 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 | technical | `f.low_qfq` | 同输入，D 日最低价依法前复权，元／股；核 D 最低与因子回执、出值。 |
 | technical | `f.rsi14` | `prepare()` 按 Wilder(14)，0–100；满足 §4 窗口，日报值非空且该键缺口消失。 |
 | capital | `f.amount` | D 日不复权成交额，契约 CNY；麦蕊日线 `a` 经本人快照和 `prepare()`；逐只核 D 日终态非停牌行有额且归属正确，无复权因子依赖。源单位实测未验证（U09）。 |
-| fundamental | `f.np_yoy_latest` | F22，最新可见同口径归母累计利润同比，百分数；`market.financial_reports` income。核本期、上年同期两份可见报告，有效正基期。 |
+| fundamental | `f.np_yoy_latest` | F22，最新可见同口径归母累计利润同比，百分数；`market.financial_report_versions` income。核本期、上年同期两份可见报告，有效正基期。 |
 | fundamental | `f.pe_ttm_pit` | F42，D 不复权收盘 × 可见总股本 ÷ 归母利润 TTM，倍；日线、capital 回执、income；核股本和正 TTM，版本满足 PIT。 |
 | fundamental | `f.roe_ttm_pit` | F44，归母利润 TTM ÷ 期末与上年同期归母权益均值 × 100，百分数；income＋balance；核同一 P 的 TTM 分量及两期合格权益。 |
 | fundamental | `f.ocf_to_np_ttm_pit` | F45，经营现金流 TTM ÷ 归母利润 TTM，ratio；cashflow＋income；核同一 P 的两套分量及正归母利润。 |
@@ -88,7 +88,7 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 
 帧的三个前复权价格与成交额先验收值和回执，四个待实测消息的清除须后端接入实际单位／适用范围核证。限价源文档见 `docs/mairui-fit-matrix.md`，历史涨跌停接口实测及历史 ST 规则覆盖未验证（U11）；候选用同日官方前收、板别及生效规则，有停牌／无限价证据的日子不假作封板。
 
-财务六键统一 §E③，采集与 PIT 派生待建，归后端（建议 `app/ingest/financial_reports.py`、`app/features/report_financials.py`）。原始财报用 `market.financial_reports` 追加保留版本；股本回执用本人 `app.data_snapshots`（现有财报表的 `report_type` 不含 capital）。`feature_spec.md` §7A–B 记载的 `market.financial_derived` 未见主线表定义，日报验收落点为本人快照标量，不能把规划表当现表。Q1–Q3 的 TTM 用本年累计、上年全年及上年同期三项，年报直接用全年。逐键复核报告期、披露日、版本、计算版本、单位、首见与可见时点。依据 `financial_pit()`，`plrq > period`，日历连续且 `available_from` 不早于披露日次一开市日 09:30，`available_from`、`first_seen_at` 和标量 `available_at` 均 ≤ T。归属、重述、币种单位与回退边界参照 `docs/plan-finance-inputs.md`、`docs/contracts/finance-inputs.md` 和 F22／§7A–B；该财务契约 B9–B12 不是这六键的生产实现。财务源适配与币种单位／覆盖未验证（U12）。
+财务六键统一 §E③，采集与 PIT 派生待建，归后端（建议 `app/ingest/financial_reports.py`、`app/features/report_financials.py`）。原始财报用 `market.financial_report_versions` 追加保留版本；股本回执用本人 `app.data_snapshots`（财务版本表的 `report_type` 不含 capital）。`feature_spec.md` §7A–B 记载的 `market.financial_derived` 未见主线表定义，日报验收落点为本人快照标量，不能把规划表当现表。Q1–Q3 的 TTM 用本年累计、上年全年及上年同期三项，年报直接用全年。逐键复核报告期、披露日、版本、计算版本、单位、首见与可见时点。依据 `financial_pit()`，`plrq > period`，日历连续且 `available_from` 不早于披露日次一开市日 09:30，`available_from`、`first_seen_at` 和标量 `available_at` 均 ≤ T。归属、重述、币种单位与回退边界参照 `docs/plan-finance-inputs.md`、`docs/contracts/finance-inputs.md` 和 F22／§7A–B；该财务契约 B9–B12 不是这六键的生产实现。财务源适配与币种单位／覆盖未验证（U12）。
 
 ### 顶层直接追加项
 
@@ -154,10 +154,10 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 
 | 指标 | 与现行策略卡关系 | 策略侧需要的输入（口径） | 原料与端点（已有记载） | 生产者建议（架构师指定） |
 |---|---|---|---|---|
-| F21 `f.main_net_20d` 20 日主力净流入 | **相关**：W-01 data_needs（`sw_ma_trend_pullback.md:99`，「待T003验证」）、A1 入场加分 `>0`（`sw_ma_trend_pullback.md:179`，缺失=dimension_unknown）、C2 反证 `<0`（`sw_ma_trend_pullback.md:186`） | `Σ最近20交易日(zmbtdcje+zmbddcje−zmstdcje−zmsddcje)`；有效 K<15 → null；某日有成交缺资金流 → 整体 null（不得当 0）；可得 T 日 15:40 后；单位与盘后定稿时刻**未验证**，实测前不换算；不得用内置 `main_20d_net` 替代（`feature_spec.md:291-296`） | 麦蕊 `/hsstock/history/transaction/{code}?st&et`、按日 `/hsstock/history/transaction/{yyyyMMdd}/{code}`（`reports/T003-mairui-capability.md:59-62`）；原料表 `market.fund_flows`（基线 0） | 建议：运维采原料（5 只 × 与 §5.2 相同的 20 开市日，示例 11-05～12-02，未验证，E 单③核单位后）；后端写派生任务产标量并挂快照 scalars；`dimensions.py:219-222` 对该键的硬缺口须经架构师先批单位／身份方可放开（§5.4 Q-S6）。W-01 未启用前此项只影响六维 capital 一格 |
+| F21 `f.main_net_20d` 20 日主力净流入 | **相关**：W-01 data_needs（`sw_ma_trend_pullback.md:99`，「待T003验证」）、A1 入场加分 `>0`（`sw_ma_trend_pullback.md:179`，缺失=dimension_unknown）、C2 反证 `<0`（`sw_ma_trend_pullback.md:186`） | `Σ最近20交易日(zmbtdcje+zmbddcje−zmstdcje−zmsddcje)`；有效 K<15 → null；某日有成交缺资金流 → 整体 null（不得当 0）；可得 T 日 15:40 后；单位与盘后定稿时刻**未验证**，实测前不换算；不得用内置 `main_20d_net` 替代（`feature_spec.md:291-296`） | 麦蕊 `/hsstock/history/transaction/{code}?st&et`、按日 `/hsstock/history/transaction/{yyyyMMdd}/{code}`（`reports/T003-mairui-capability.md:59-62`）；原料表 `market.fund_flow_versions`（基线 0） | 建议：运维采原料（5 只 × 与 §5.2 相同的 20 开市日，示例 11-05～12-02，未验证，E 单③核单位后）；后端写派生任务产标量并挂快照 scalars；`dimensions.py:219-222` 对该键的硬缺口须经架构师先批单位／身份方可放开（§5.4 Q-S6）。W-01 未启用前此项只影响六维 capital 一格 |
 | F27 `f.ind_rs20` 行业相对强弱 | **现行卡不用**：W-01 v2 起删除 C1 与该 data_need（`sw_ma_trend_pullback.md:48`） | 六维用申万一级行业指数 20 日收益 − 中证全指 20 日收益，pct（`feature_spec.md:346-351`）；需 F26 归属及两条指数各 21 根；基准按 §5.4 Q-S7 裁定为中证全指 `<6d>` | 申万行业指数行情无接口；tdx 中证全指只到 2016-06-13（`docs/mairui-fit-matrix.md:55`）；当前无可用历史源，历史覆盖未验证 | 留架构师；策略侧无需求，可缓；无可用历史源前 `f.ind_rs20` 保持 null |
 | F26 `f.sw_l1` 行业分类 | 现行卡不作规则输入；H-01 G3 只说明「来源仍 declared、无历史成分」（`hold_risk_monitor.md:185`） | 交易日有效的申万一级代码，有效期快照，未落库前 null（`feature_spec.md:339-344`） | 麦蕊 `/hszg/list`、`/hszg/gg/{板块}`（`T003-mairui-capability.md:100-103`），周更 | 留架构师；策略侧无需求 |
-| F23 `f.ann_risk_count_10d` 10 日公告风险次数 | 现行三卡规则无该键（rg cards 无命中） | 近 10 交易日风险标题命中数，`max(t, first_seen_at)` 定可见、盘后按次一交易日开盘；源缺失 null，齐备无命中 0（`feature_spec.md:305-310`） | 麦蕊 `/hsstock/announcement/{code}`（`T003-mairui-capability.md:107`）；原料 `market.announcements` | 留架构师；策略侧无需求 |
+| F23 `f.ann_risk_count_10d` 10 日公告风险次数 | 现行三卡规则无该键（rg cards 无命中） | 近 10 交易日风险标题命中数，`max(t, first_seen_at)` 定可见、盘后按次一交易日开盘；源缺失 null，齐备无命中 0（`feature_spec.md:305-310`） | 麦蕊 `/hsstock/announcement/{code}`（`T003-mairui-capability.md:107`）；原料 `market.announcement_versions` | 留架构师；策略侧无需求 |
 
 ### 5.4 架构师裁定 Q-S1..S8
 
@@ -220,11 +220,13 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 | ① | 指数日线，沪深 300 候选通达信或麦蕊 `/hsindex/history/000300.SH/d` | 拟用 `app.data_snapshots` 存指数版本 | `f.market_regime_idx`、`f.market_regime`、`f.ind_rs20`，并支持顶层 `market` | 15＋1（后两特征有跨源依赖） | 沪深 300 麦蕊路径有实测；指数时效／语义、F27 两指数 U04，许可 U02。出处 `docs/mairui-fit-matrix.md`。 |
 | ① | 授权同日全市场汇总，候选麦蕊 `/hsrl/ssjy/all` | 拟用 `app.data_snapshots` 存汇总和覆盖回执 | `f.market_regime`、`market` | 5＋1（与上一行重叠） | 端点、涨跌幅字段有文档；本次授权 U02、完整覆盖和同日口径 U10。出处 `T003-mairui-capability.md`、`feature_spec.md` F24。 |
 | ② | 麦蕊 `/hsstock/pro/history/{code.市场}/1/n` | `market.minute_bars`（拟接线）；通达信本地 `.lc1` 已有 `app/cli/tdx_import.py` 的 `intraday_main()` | 先以五只短窗验交易时段、单位和重复请求幂等；当前日报六维无直接分钟依赖 | 0 | 文档有路径及不复权口径，实际覆盖、边界、单位和去重 U05，许可 U02。出处 `T003-mairui-capability.md` §2。 |
-| ③ | 麦蕊财报／股本 `/hsstock/financial/` 下的 income、balance、cashflow、capital | `market.financial_reports`、本人 `app.data_snapshots` | §3 六个 fundamental 键 | 30 | 披露字段及路径有据；U12、U02。出处 `docs/plan-finance-inputs.md`。 |
-| ③ | 麦蕊申万归属与板块树 | 拟用 `app.data_snapshots` 存行业周版 | `f.sw_l1`、`f.ind_rs20` | 5＋5（F27 与①重叠） | 路径见 §2.3；身份及历史覆盖 U07，许可 U02。 |
-| ③ | 麦蕊个股日资金流 | `market.fund_flows` → 本人标量凭证 | `f.main_net_20d` | 5 | 路径和字段见 §2.1；单位、终态 U06，许可 U02。 |
+| ③ | 麦蕊财报／股本 `/hsstock/financial/` 下的 income、balance、cashflow、capital | `market.financial_report_versions`、本人 `app.data_snapshots` | §3 六个 fundamental 键 | 30 | 披露字段及路径有据；U12、U02。出处 `docs/plan-finance-inputs.md`。 |
+| ③ | 麦蕊申万归属与板块树 | `market.industry_memberships`；行业指数 `market.industry_index_bars` | `f.sw_l1`、`f.ind_rs20` | 5＋5（F27 与①重叠） | 路径见 §2.3；身份及历史覆盖 U07，许可 U02。 |
+| ③ | 麦蕊个股日资金流 | `market.fund_flow_versions` → 本人标量凭证 | `f.main_net_20d` | 5 | 路径和字段见 §2.1；单位、终态 U06，许可 U02。 |
 | ③ | 止价／官方前收及生效规则，麦蕊候选 `/hsstock/stopprice/history` | `market.daily_bars` 提供收盘及官方前收；拟用 `app.data_snapshots` 保存规则／止价回执 | `f.limit_up_count_20d`、`f.is_limit_up_close`、`f.is_limit_down_close` | 15 | 路径文档有据，实际止价及规则覆盖 U11，许可 U02。出处 `docs/mairui-fit-matrix.md`。 |
-| ③ | 麦蕊交易所公告 | `market.announcements` → 本人分类凭证 | `f.ann_risk_count_10d` | 5 | 路径与日精度有实测出处；窗口和正式验收 U08，许可 U02。见 §2.4。 |
+| ③ | 麦蕊交易所公告 | `market.announcement_versions` → 本人分类凭证 | `f.ann_risk_count_10d` | 5 | 路径与日精度有实测出处；窗口和正式验收 U08，许可 U02。见 §2.4。 |
+
+§E③ 表名以 #622 readers-4-write 为准（编排者 12-01 22:32 D1），实施不做映射。
 
 其余推定顶层 7 条（策略装配 1、建议 5、盈亏 1）由 §A／§C 与既有策略、账户链路按真实状态验收。保持策略关闭时，装配／建议提示可以保留。
 
