@@ -1,5 +1,6 @@
 """T-O115 merge queue rule mirrors and offline self-tests."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parents[3]
 MERGEQ = REPO / "deploy/mergeq/mergeq.sh"
+MERGE_APPROVED = REPO / "deploy/mergeq/merge-approved.sh"
 STALL = REPO / "deploy/mergeq/mergeq-stall.sh"
 
 
@@ -29,23 +31,33 @@ if {{ [ "$mode" = fail ] || [ -n "$fail_on" ]; }} && {{ [ -z "$fail_on" ] || [[ 
 if [ "$mode" = hang ] || {{ [ -n "$hang_on" ] && [[ "$*" == *"$hang_on"* ]]; }}; then sleep "${{FAKE_GH_SLEEP:-5}}"; exit 0; fi
 case "$*" in
   *"api repos/"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
-  *"run list"*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed success\\n' ;;
-  *"pr list"*) printf '%s\\n' "${{FAKE_PR_LIST:-[]}}" ;;
-  *"pr view 12"*"mergeCommit"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
-  *"pr view 12"*)
-    mergeable="${{FAKE_MERGEABLE:-MERGEABLE}}"
-    if [ -f "$MQ_RT/pr-view-12" ]; then
-      case "${{FAKE_PR_VIEW_RETRY:-$mergeable}}" in
-        fail) echo boom >&2; exit 7 ;;
-        timeout) sleep 2; exit 0 ;;
-        *) mergeable="${{FAKE_PR_VIEW_RETRY:-$mergeable}}" ;;
-      esac
+  "run list "*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed %s\\n' "${{FAKE_MAIN_CI:-success}}" ;;
+  "pr list "*)
+    if [ "${{FAKE_STOP_AFTER_TWO_ROUNDS:-0}}" = 1 ] && [ "$(grep -c '^pr list ' "$MQ_RT/gh-calls")" -eq 3 ]; then
+      touch "$MQ_RT/mergeq.STOP"
     else
-      touch "$MQ_RT/pr-view-12"
+      printf '%s\\n' "${{FAKE_PR_LIST:-[]}}"
+    fi
+    ;;
+  "pr view 12 "*"mergeCommit"*|"pr view 13 "*"mergeCommit"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
+  "pr view 12 "*|"pr view 13 "*)
+    mergeable="${{FAKE_MERGEABLE:-MERGEABLE}}"
+    if [ "$3" = 12 ]; then
+      if [ -f "$MQ_RT/pr-view-12" ]; then
+        case "${{FAKE_PR_VIEW_RETRY:-$mergeable}}" in
+          fail) echo boom >&2; exit 7 ;;
+          timeout) sleep 2; exit 0 ;;
+          *) mergeable="${{FAKE_PR_VIEW_RETRY:-$mergeable}}" ;;
+        esac
+      else
+        touch "$MQ_RT/pr-view-12"
+      fi
     fi
     file="src/a.py"
     if [ "${{FAKE_FILES:-sensitive}}" = sensitive ]; then file="deploy/env/.env"; fi
-    printf '{{"baseRefName":"main","isDraft":false,"mergeable":"%s","statusCheckRollup":[{{"name":"ci","conclusion":"SUCCESS"}}],"files":[{{"path":"%s"}}],"headRefName":"x"}}\\n' "$mergeable" "$file"
+    statusCheckRollup='[{{"name":"ci","conclusion":"SUCCESS"}}]'
+    printf '{{"baseRefName":"main","isDraft":false,"mergeable":"%s","statusCheckRollup":%s,"files":[{{"path":"%s"}}],"headRefName":"x"}}\\n' \\
+      "$mergeable" "${{FAKE_STATUS_CHECK_ROLLUP:-$statusCheckRollup}}" "$file"
     ;;
   *) printf '{{}}\\n' ;;
 esac
@@ -57,12 +69,13 @@ def run(cmd, env, timeout=30):
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def run_merge_case(tmp_path: Path, fail_on: str = "", **overrides):
+def run_merge_case(tmp_path: Path, fail_on: str = "", *, with_gate: bool = True, **overrides):
     app, bindir, rt = tmp_path / "app", tmp_path / "bin", tmp_path / "runtime"
     app.mkdir(); bindir.mkdir(); rt.mkdir()
     shutil.copy2(MERGEQ, app / "mergeq.sh")
-    (app / "merge-approved.sh").write_text("#!/bin/bash\nexit 0\n")
-    (app / "merge-approved.sh").chmod(0o755)
+    if with_gate:
+        (app / "merge-approved.sh").write_text("#!/bin/bash\nexit 0\n")
+        (app / "merge-approved.sh").chmod(0o755)
     make_gh(bindir / "gh")
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GH_REPO": "test/example", "MQ_RT": str(rt), "MQ_GH_TIMEOUT": "1", "MQ_SLEEP": "0", "MQ_ONCE": "1", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
     if fail_on:
@@ -132,7 +145,8 @@ def test_non_sensitive_gate_reject(tmp_path: Path) -> None:
     shutil.copy2(MERGEQ, app / "mergeq.sh"); (app / "merge-approved.sh").write_text("#!/bin/bash\nexit 1\n"); (app / "merge-approved.sh").chmod(0o755); make_gh(bindir / "gh")
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GH_REPO": "test/example", "MQ_RT": str(rt), "MQ_GH_TIMEOUT": "1", "MQ_SLEEP": "0", "MQ_ONCE": "1", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
     result = run(["bash", str(app / "mergeq.sh")], env); assert result.returncode == 0
-    log = (rt / "mergeq.log").read_text(); assert "敏感路径" not in log and "#12 合并门禁拒绝" in log and "GH-FAIL" not in log
+    log = (rt / "mergeq.log").read_text()
+    assert "敏感路径" not in log and "#12 合并门禁拒绝（批准），跳过" in log and "GH-FAIL" not in log
 
 
 def test_sensitive_regex_matches_rule(tmp_path: Path) -> None:
@@ -178,12 +192,27 @@ def test_gate_exit_two_aborts_without_rejection(tmp_path: Path) -> None:
     log = (rt / "mergeq.log").read_text(); assert "GH-FAIL" in log and "合并门禁拒绝" not in log
 
 
-def test_merge_failure_aborts_with_gh_fail(tmp_path: Path) -> None:
-    require_tools(); result, rt = run_merge_case(tmp_path, "pr merge")
+def test_merge_failure_continues_to_next_pr(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13")
     log = (rt / "mergeq.log").read_text(); heartbeat = (rt / "mergeq.heartbeat").read_text()
-    assert result.returncode == 0 and "MERGED" not in log
+    assert result.returncode == 0
     assert "GH-FAIL 合并 #12 rc=7" in log and "#12 merge 命令失败 rc=7" in log
-    assert "说明=本轮因 GH-FAIL 放弃（合并 #12）" in heartbeat
+    assert "本轮因 GH-FAIL 放弃（合并 #12）" not in heartbeat
+    assert "MERGED #12" not in log and "MERGED #13 -> abcdef0" in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert [call.split()[2] for call in calls if call.startswith("pr merge ")] == ["12", "13"]
+
+
+def test_merge_timeout_aborts_before_next_pr(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, FAKE_GH_HANG_ON="pr merge 12 ", FAKE_GH_SLEEP="2", FAKE_PR_LIST="12\n13"
+    )
+    assert result.returncode == 0
+    assert "GH-TIMEOUT 合并 #12 rc=124" in (rt / "mergeq.log").read_text()
+    assert "本轮因 GH-TIMEOUT 放弃（合并 #12）" in (rt / "mergeq.heartbeat").read_text()
+    assert "pr view 13 " not in (rt / "gh-calls").read_text()
 
 
 def test_merge_view_failure_aborts_with_gh_fail(tmp_path: Path) -> None:
@@ -208,6 +237,96 @@ def test_merge_success_is_logged_as_merged(tmp_path: Path) -> None:
     require_tools(); result, rt = run_merge_case(tmp_path)
     log = (rt / "mergeq.log").read_text()
     assert result.returncode == 0 and "MERGED #12 -> abcdef0" in log
+
+
+@pytest.mark.parametrize("has_success", [True, False])
+def test_cancelled_check_requires_success_with_same_name(tmp_path: Path, has_success: bool) -> None:
+    require_tools()
+    checks = [{"name": "ci", "conclusion": "CANCELLED"}]
+    checks.append({"name": "ci" if has_success else "other", "conclusion": "SUCCESS"})
+    result, rt = run_merge_case(tmp_path, FAKE_STATUS_CHECK_ROLLUP=json.dumps(checks))
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    if has_success:
+        assert "MERGED #12 -> abcdef0" in log
+    else:
+        assert "#12 跳过：CI未全绿" in log and "MERGED" not in log
+        assert "pr merge " not in (rt / "gh-calls").read_text()
+
+
+def test_cancelled_unexpanded_matrix_check_is_ignored(tmp_path: Path) -> None:
+    require_tools()
+    checks = [
+        {"name": "ci", "conclusion": "SUCCESS"},
+        {"name": "like-backend-shard-${{ matrix.shard }}", "conclusion": "CANCELLED"},
+    ]
+    result, rt = run_merge_case(tmp_path, FAKE_STATUS_CHECK_ROLLUP=json.dumps(checks))
+
+    assert result.returncode == 0
+    assert "MERGED #12 -> abcdef0" in (rt / "mergeq.log").read_text()
+
+
+@pytest.mark.parametrize("mergeable", ["BLOCKED", "BEHIND", "UNSTABLE", "CONFLICTING"])
+def test_non_mergeable_pr_is_logged_and_skipped(tmp_path: Path, mergeable: str) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE=mergeable)
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert f"#12 跳过：mergeable={mergeable}" in log and "MERGED" not in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 1
+    assert not any(call.startswith("pr merge ") for call in calls)
+
+
+@pytest.mark.parametrize(
+    ("mergeable", "retry", "reasons", "view_count"),
+    [
+        ("BLOCKED", "BLOCKED", ["BLOCKED"], 2),
+        ("BLOCKED", "BEHIND", ["BLOCKED", "BEHIND"], 2),
+        ("UNKNOWN", "UNKNOWN", ["UNKNOWN"], 4),
+    ],
+)
+def test_skip_reason_logged_only_when_it_changes(
+    tmp_path: Path, mergeable: str, retry: str, reasons: list[str], view_count: int
+) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path,
+        MQ_ONCE="0",
+        FAKE_STOP_AFTER_TWO_ROUNDS="1",
+        FAKE_MERGEABLE=mergeable,
+        FAKE_PR_VIEW_RETRY=retry,
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert [line.split("跳过：", 1)[1] for line in log.splitlines() if "#12 跳过：" in line] == [
+        f"mergeable={reason}" for reason in reasons
+    ]
+    assert "STOP" in log and "MERGED" not in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == view_count
+    assert not any(call.startswith("pr merge ") for call in calls)
+
+
+def test_merge_approved_is_executable_and_documents_usage() -> None:
+    assert MERGE_APPROVED.is_file() and os.access(MERGE_APPROVED, os.X_OK)
+    script = MERGE_APPROVED.read_text(encoding="utf-8")
+    assert "校验当前 head 的白名单批准" in script
+    assert "用法：merge-approved.sh <PR号>" in script
+
+
+def test_missing_merge_approved_aborts_without_rejection(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, with_gate=False)
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "GH-FAIL 合并门禁 #12 rc=127" in log and "合并门禁拒绝" not in log
+    assert "本轮因 GH-FAIL 放弃（合并门禁 #12）" in (rt / "mergeq.heartbeat").read_text()
+    assert "pr merge " not in (rt / "gh-calls").read_text()
 
 
 def test_unknown_retried_as_mergeable_is_merged(tmp_path: Path) -> None:
@@ -250,6 +369,21 @@ def test_unknown_retried_as_conflicting_uses_refreshed_json(tmp_path: Path) -> N
     assert not any(call.startswith("pr merge ") for call in calls)
     log = (rt / "mergeq.log").read_text()
     assert "检查未过 1 个" in log and "跳过：mergeable=UNKNOWN" not in log
+    assert "#12 跳过：mergeable=CONFLICTING" in log
+
+
+def test_unknown_non_main_fix_is_skipped_without_retry_when_main_ci_is_red(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, FAKE_MAIN_CI="failure", FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="fail"
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "只放行修主线单" in log and "重查" not in log and "MERGED" not in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 1
+    assert not any(call.startswith("pr merge ") for call in calls)
 
 
 @pytest.mark.parametrize(("retry", "kind", "rc"), [("fail", "GH-FAIL", 7), ("timeout", "GH-TIMEOUT", 124)])
