@@ -21,7 +21,7 @@ from sqlalchemy import Engine
 
 from app.cli import minute_bars_backfill as cli
 from app.cli.__main__ import main as cli_main
-from app.ingest import daily_lists, egress
+from app.ingest import daily_bars, daily_lists, egress
 from app.ingest import minute_bars_today as today
 from app.ingest.scheduler import Dispatch
 from app.ingest.upstream import Signal
@@ -260,17 +260,40 @@ def test_unavailable_licence_refuses_before_egress(engine: MagicMock) -> None:
     egress.mairui_get.assert_not_called()
 
 
-@pytest.mark.parametrize("routine_halted", [True, False])
-def test_daily_bar_halt_refuses_before_egress(
-    monkeypatch: pytest.MonkeyPatch, engine: MagicMock, routine_halted: bool,
+def test_routine_daily_bar_db_halt_refuses_before_egress(
+    monkeypatch: pytest.MonkeyPatch, engine: MagicMock,
 ) -> None:
     monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
     monkeypatch.setattr(
-        today.daily_bars_consumer, "_halted", lambda conn, is_routine: is_routine == routine_halted
+        today.daily_bars_consumer, "_halted", lambda conn, is_routine: is_routine
     )
     with pytest.raises(egress.EgressDenied, match="halt_present"):
         today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
     egress.mairui_get.assert_not_called()
+
+
+def test_listed_daily_bar_latch_and_file_allow_minute_egress(
+    monkeypatch: pytest.MonkeyPatch, engine: MagicMock, tmp_path: Path,
+) -> None:
+    # t659：listed 库闩与 listed 文件仍在时，分钟门放行；不写 outbox。
+    listed = tmp_path / "mairui-daily-bars.HALTED"
+    listed.write_text("limit_103_or_429")
+    monkeypatch.setattr(daily_bars, "HALT", listed)
+    monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
+    halted = Mock(side_effect=lambda conn, is_routine: not is_routine)
+    monkeypatch.setattr(today.daily_bars_consumer, "_halted", halted)
+    monkeypatch.setattr(daily_lists, "credential", Mock(return_value=""))
+    get = Mock(return_value=egress.EgressResult(200, [], Signal.OK, []))
+    monkeypatch.setattr(egress, "mairui_get", get)
+
+    result = today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+
+    assert result == today.TodayResult((), 0)
+    conn = engine.connect.return_value.__enter__.return_value
+    halted.assert_called_once_with(conn, is_routine=True)
+    get.assert_called_once()
+    engine.begin.assert_not_called()
+    assert listed.exists()
 
 
 @pytest.mark.parametrize("failure", ["connect", "query"])

@@ -205,16 +205,14 @@ class TodayEgress:
 
 
 def _check_db_egress(live: TodayEgress, now: dt.datetime) -> None:
-    # G-REVIEW-581-ARCH §2 B2：分钟线口径未验证，暂共用日线和主数据停采闩。
+    # t659 B-1：listed 队列闩（_halted False）不属于分钟门；例行库闩保守保留。
     try:
         with live.engine.connect() as conn:
             if daily_delivery.upstream_halted(conn):
                 raise egress.EgressDenied("halt_present")
             if not vendor.licence_available(conn, live.licence_id, now):
                 raise egress.EgressDenied("licence_unavailable")
-            if daily_bars_consumer._halted(conn, is_routine=True) or daily_bars_consumer._halted(
-                conn, is_routine=False
-            ):
+            if daily_bars_consumer._halted(conn, is_routine=True):
                 raise egress.EgressDenied("halt_present")
     except egress.EgressDenied:
         raise
