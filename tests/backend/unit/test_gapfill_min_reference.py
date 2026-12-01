@@ -76,7 +76,7 @@ def test_actual_counts_distinct_legal_labels_only() -> None:
 def test_n1_batch_counts_shape_is_six_independent_counts() -> None:
     bars = make_bars("990001.SZ", DAY, missing=("09:31",))
     result = evaluate_case(CaseSpec((PairSpec("990001.SZ", DAY),), bars))
-    assert result.batch_counts(daily_gap_symbol_days=0) == {
+    assert result.batch_counts() == {
         "gap_count": {"daily": 0, "minute": 1},
         "deduped_enqueued": 0,
         "requests": 0,

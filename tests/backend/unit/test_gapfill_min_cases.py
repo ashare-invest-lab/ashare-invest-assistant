@@ -3,8 +3,10 @@
 N1 命令 ``daily-bars-gaps --days X``（PR #608@921a0f9d，只读 dry-run）尚未合入
 main。用例先把 ``current.totals.minute.terminal_readable`` 的六类数（bars、
 expected、missing、suspended_symbol_days、special_session_symbol_days、
-pending_symbol_days）以及重复、越界、非交易日三个单列计数锁定；N1 合入后只需把
-evaluate_case 换成“隔离子库夹具 + 命令输出”适配器，下面的断言不用改。
+pending_symbol_days）、``batch_counts`` 的六个独立计数，以及重复、越界、
+非交易日三个单列计数锁定。夹具假设每个股票日另配可读日线（C12 配有据停牌），
+daily 缺口为 0，以隔离分钟口径。N1 合入后只需把 evaluate_case 换成“隔离子库
+夹具 + 命令输出”适配器，下面的断言不用改。
 """
 
 from __future__ import annotations
@@ -63,6 +65,14 @@ def check(
         non_trading,
     )
     assert result.gap_symbol_days == gaps
+    assert result.batch_counts() == {
+        "gap_count": {"daily": 0, "minute": gaps},
+        "deduped_enqueued": 0,
+        "requests": 0,
+        "receipts": 0,
+        "filled": 0,
+        "terminal_readable_target_days": 0,
+    }
     assert result.pair_count == pairs
     assert (
         result.complete_pairs,
