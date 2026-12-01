@@ -599,7 +599,8 @@ def test_legacy_egress_retry_at(recovery, capsys, recovering):
                                       "retry_at": until.isoformat(),
                                       "issues": ["daily_bars_quota_deferred"] * len(plan)}),
         ))
-    assert (item["status"], item["attempted_at"], world.calls) == ("pending", None, [])
+    before = _item(world, item_id)
+    assert (before["status"], before["attempted_at"], world.calls) == ("pending", None, [])
     _wake(world)
     world.now = until + dt.timedelta(seconds=1)
     transport = _transport(world, lambda code: (200, _bar(code)), DAY)
@@ -614,9 +615,9 @@ def test_legacy_egress_retry_at(recovery, capsys, recovering):
     expected = (0, (0, 0)) if recovering else (3, (3, 3))
     assert (len(world.calls), _charges(saved)) == expected, f"sent {world.calls}"
     if recovering:
-        assert saved["pipeline_run_id"] == item["pipeline_run_id"]
+        # 07:20/t444u: legacy rows are left untouched and stay traceable.
+        assert dict(saved) == dict(before)
         assert saved["stats"]["recovery"]["tag"] == rules.TAG
-        _assert_recovery_requires_apply(saved)
     else:
         assert saved["status"] == "done" and world.calls == list(CODES)
 
