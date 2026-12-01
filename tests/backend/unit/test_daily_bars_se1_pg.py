@@ -44,15 +44,14 @@ from app.workers import jobs
 
 DAY = dt.date(2026, 12, 1)
 NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
-CODE = "688000.SH"
-CONCURRENT_CODE = "999991.SH"
+CODE = "999991.SH"
 OWNER, LICENCE, RECEIPT = (uuid.UUID(int=value) for value in (161, 162, 163))
 GRANT = daily_bars.DailyBarsGrant(
     OWNER, LICENCE, RECEIPT, NOW - dt.timedelta(hours=1), NOW + dt.timedelta(hours=1),
     "fictional SE1 digest",
 )
-BODY = """[{"t":"2026-12-01","code":"688000.SH","o":10,"h":12,"l":9,"c":10.25,
-"v":3.12,"a":3000,"sf":0}]"""
+BODY = f"""[{{"t":"2026-12-01","code":"{CODE}","o":10,"h":12,"l":9,"c":10.25,
+"v":3.12,"a":3000,"sf":0}}]"""
 
 
 def _isolated_url() -> URL | None:
@@ -146,7 +145,6 @@ def _run_child(name: str, root: Path, args: list[str]) -> int:
     concurrent = args[0] == "--concurrent"
     if concurrent:
         args = args[1:]
-    code = CONCURRENT_CODE if concurrent else CODE
     engine = _connect_db(url, name)
     default_dir = root / "ingest_state" / "daily-bars-se1"
     stops = se1.StopPaths(root / "stop", root / "shared_halt", root / "routine_halt")
@@ -154,8 +152,8 @@ def _run_child(name: str, root: Path, args: list[str]) -> int:
     market_of = daily_bars.market_of
 
     def fixture_market(raw: str) -> str:
-        # Keep the requested fictional code local to the concurrent subprocesses.
-        return "SH" if raw == CONCURRENT_CODE[:6] else market_of(raw)
+        # Admit the fictional code only at the child CLI's market validation boundary.
+        return "SH" if raw == CODE[:6] else market_of(raw)
 
     @contextmanager
     def synchronized_egress(engine: Engine) -> Iterator[egress.EgressLease | None]:
@@ -167,12 +165,12 @@ def _run_child(name: str, root: Path, args: list[str]) -> int:
 
     def wire(path: str, _value: str, query: str, *, decimal: bool) -> tuple[int, object]:
         assert (default_dir / se1.SENT).is_file()
-        assert path == daily_bars.history_path(code)
+        assert path == daily_bars.history_path(CODE)
         assert query == "?st=20261201&et=20261201"
         assert decimal
         with (root / "wire").open("a") as trace:
             trace.write(f"{os.getpid()}\n")
-        return 200, json.loads(BODY.replace(CODE, code), parse_float=Decimal)
+        return 200, json.loads(BODY, parse_float=Decimal)
 
     try:
         with (
@@ -180,11 +178,11 @@ def _run_child(name: str, root: Path, args: list[str]) -> int:
             patch.object(se1, "DEFAULT_RECEIPT_DIR", default_dir),
             patch.object(jobs, "_redis", return_value=Mock(**{"exists.return_value": 0})),
             patch.object(daily_bars, "read_daily_bars_grant", return_value=GRANT),
+            patch.object(daily_bars, "market_of", fixture_market),
             patch.object(daily_lists, "credential", return_value="fictional placeholder"),
             patch.object(egress, "mairui_get", partial(egress.mairui_get, transport=wire)),
         ):
             if concurrent:
-                stack.enter_context(patch.object(daily_bars, "market_of", fixture_market))
                 stack.enter_context(patch.object(egress, "single_egress", synchronized_egress))
             return se1.main(
                 args, engine=engine, settings=Settings(_env_file=None, daily_bars_source="mairui"),
@@ -203,10 +201,9 @@ def _apply_process(
     name = engine.url.database
     assert name is not None
     args = ["--concurrent"] if concurrent else []
-    code = CONCURRENT_CODE if concurrent else CODE
     with subprocess.Popen(  # noqa: S603 - current interpreter and local test module only
         [sys.executable, str(test_file), name, str(root), *args,
-         "--apply", "--code", code, "--trade-date", str(DAY), "--receipt-dir", str(out)],
+         "--apply", "--code", CODE, "--trade-date", str(DAY), "--receipt-dir", str(out)],
         cwd=backend,
         env={
             "PYTHONPATH": str(backend),
@@ -330,7 +327,7 @@ def test_se1_concurrent_processes_send_at_most_once(pg_engine: Engine, tmp_path:
     assert not losing_out.exists()  # noqa: S101
     with pg_engine.connect() as conn:
         assert conn.execute(select(bars_table.c.code, bars_table.c.trade_date)).one() == (  # noqa: S101
-            CONCURRENT_CODE, DAY,
+            CODE, DAY,
         )
 
 
