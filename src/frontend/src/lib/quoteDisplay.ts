@@ -128,12 +128,14 @@ export function quoteCloseTagText(dataStatus: unknown, t: unknown, freshness: Qu
   return quoteAt === atClose(formatted.slice(0, 10)) ? `${QUOTE_CLOSE_PRICE}·${formatted.slice(5, 10)}` : null;
 }
 
-function parseCloseTime(value: unknown): number | null {
+function parseCloseTime(value: unknown, { requireExactMilliseconds = false } = {}): number | null {
   if (typeof value !== 'string') return null;
-  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
   if (!match) return null;
 
-  const [, dateAndMinute, second = '00'] = match;
+  const [, dateAndMinute, second = '00', fraction = ''] = match;
+  // Date.parse 截去亚毫秒。行情时点要精确匹配收盘整点，采集时点只需达到这个整数毫秒下界。
+  if (requireExactMilliseconds && /[1-9]/.test(fraction.slice(3))) return null;
   // 暂用 UTC 回写原始年月日时分秒，以识别 Date.parse 自动进位的无效字段。
   const wallTime = `${dateAndMinute}:${second}`;
   const wallAt = quoteTime(`${wallTime}Z`);
@@ -144,7 +146,7 @@ function parseCloseTime(value: unknown): number | null {
 export function quoteCloseTag(dataStatus: unknown, t: unknown, dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
   const observedAt = freshness.now;
   if (dataStatus !== 'stale' && !(dataStatus === 'fresh' && observedAt !== undefined)) return null;
-  const quoteAt = parseCloseTime(t);
+  const quoteAt = parseCloseTime(t, { requireExactMilliseconds: true });
   const collectedAt = parseCloseTime(dataAsOf);
   if (quoteAt === null || collectedAt === null || collectedAt < quoteAt) return null;
   if (observedAt !== undefined && typeof observedAt !== 'string' && !(observedAt instanceof Date)) return null;

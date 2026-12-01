@@ -15,7 +15,7 @@ import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
 import { dayMinutes } from '../../lib/market';
-import { isQuoteStale, quoteCloseTag } from '../../lib/quoteDisplay';
+import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
 export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session }: { row: TerminalRow | undefined; suggestion: Suggestion | undefined; tradeDate?: string | null; serverTime?: string; session?: string }) {
   const code = row?.security_code;
@@ -63,7 +63,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
               {hasPrice && pre ? `${signed(Number(q.price) - Number(pre))} ` : ''}{q.change_pct != null ? `(${signed(q.change_pct)}%)` : '—'}
             </span>
             <span className="muted small mono">成交额 {fmtAmount(q.amount)}</span>
-            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
+            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteClockText(quoteTime)}</span> : null}
           </>
         ) : <span className="muted">无实时行情</span>}
         <DataStatusTag status={displayStatus} asOf={row.data_as_of} gaps={minute.data?.gaps} />

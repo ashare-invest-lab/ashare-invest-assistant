@@ -53,6 +53,21 @@ describe('quoteCloseTag', () => {
     expect(quoteCloseTag('stale', t, dataAsOf, { now: '2026-12-01T15:01:00+08:00' })).toBeNull();
   });
 
+  it.each([
+    { status: 'stale', freshness: { now: '2026-11-02T15:01:00+08:00' } },
+    { status: 'fresh', freshness: { now: '2026-11-03T15:01:00+08:00', session: 'closed', tradeDate: '2026-11-03' } },
+  ])('$status 行仅在行情时点精确收盘且采集不早于收盘时显示标签', ({ status, freshness }) => {
+    const collectedAt = '2026-11-02T15:00:01+08:00';
+    for (const fraction of ['000', '000000']) {
+      expect(quoteCloseTag(status, `2026-11-02T15:00:00.${fraction}+08:00`, collectedAt, freshness), fraction).toBe('收盘价·11-02');
+    }
+    for (const fraction of ['0001', '000001', '1234', '000x']) {
+      expect(quoteCloseTag(status, `2026-11-02T15:00:00.${fraction}+08:00`, collectedAt, freshness), fraction).toBeNull();
+    }
+    expect(quoteCloseTag(status, close, '2026-11-02T15:00:00.000001+08:00', freshness)).toBe('收盘价·11-02');
+    expect(quoteCloseTag(status, close, '2026-11-02T14:59:59.999999+08:00', freshness)).toBeNull();
+  });
+
   it('data_as_of 缺少时区偏移时不显示收盘标签', () => {
     const freshness = { now: '2026-11-04T15:00:00+08:00' };
     expect(quoteCloseTag('stale', close, '2026-11-03T12:00:00', freshness)).toBeNull();
