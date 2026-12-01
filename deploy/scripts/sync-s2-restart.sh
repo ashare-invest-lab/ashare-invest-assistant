@@ -22,6 +22,7 @@ log=$work/s2-$(date +%H%M%S).log
 exec > >(tee -a "$log") 2>&1
 ts() { echo "[$(date '+%F %T')] $*"; }
 die() { ts "停止：$*"; exit 1; }
+case $SYNC_PLAN$SYNC_APPROVED in *$'\n'*) echo "停止：计划或批准清单含换行（只认单行），零重启" >&2; exit 9 ;; esac
 read -r -a plan <<< "$SYNC_PLAN"
 
 # 1) 范围：第一次重启之前一次性比对（无副作用执行器）
@@ -53,7 +54,8 @@ step() {  # sg_restart_plan 的执行器：ingest 紧前 Q7 复查；B≥1 或�
   if [ "$s" = ingest ]; then
     qf=$(mktemp) || { q7_block=1; return 1; }
     ${S2_Q7:-q7_psql} > "$qf"; rc=$?
-    q=$(head -c 64 "$qf" | tr -cd '0-9|')
+    q=
+    if [ "$(wc -c < "$qf")" -le 64 ] 2>/dev/null; then IFS= read -r q < "$qf" || [ -n "$q" ] || q=; fi
     # 原始字节必须恰为「A|0」或「A|0\n」：NUL、多行、尾部空行、其它字符都不放行
     if [ $rc = 0 ] && [[ $q =~ ^[0-9]+\|0$ ]] && { cmp -s "$qf" <(printf '%s\n' "$q") || cmp -s "$qf" <(printf '%s' "$q"); }; then ok7=1; else ok7=0; fi
     rm -f "$qf"

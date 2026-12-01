@@ -69,5 +69,9 @@ check "通配用例执行器调用 0 次" 0 "$(wc -l < "$calls" | tr -d ' ')"
 _sg_blob "$T" src/backend/app/pkg; check "目录（非 blob）→ 1" 1 $?
 _sg_blob "$T" $'src/backend/app/a\nb.py'; check "路径含换行 → 2" 2 $?
 
+mkdir -p "src/backend/app/x blob y" && printf 'v = 1\n' > "src/backend/app/x blob y/m.py" && git add -A && git commit -qm sp && SP=$(git rev-parse HEAD)
+_sg_blob "$SP" "src/backend/app/x blob y"; check "目录名含 blob 字样 → 1（非文件）" 1 $?
+_sg_blob "$SP" "src/backend/app/x blob y/m.py"; check "该目录下文件 → 0" 0 $?
+
 echo "合计 PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

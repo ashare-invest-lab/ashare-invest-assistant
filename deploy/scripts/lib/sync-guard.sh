@@ -9,11 +9,14 @@
 
 # 判断 TARGET:path 是否为普通文件 blob：0=是 1=Git 成功返回且确实不存在/非 blob 2=查询出错或路径含换行
 _sg_blob() {
-  local out
+  local out mode type
   case $2 in *$'\n'*) return 2 ;; esac
-  out=$(git ls-tree -z "$1" -- "$2") || return 2
+  out=$(git ls-tree "$1" -- "$2") || return 2
   [ -n "$out" ] || return 1
-  case $out in [0-9]*' blob '*) return 0 ;; *) return 1 ;; esac
+  read -r mode type _ <<< "$out"
+  case $mode in 100644|100755) ;; *) return 1 ;; esac
+  [ "$type" = blob ] && return 0
+  return 1
 }
 
 # 输出 TARGET 中、相对 BASE 新增/修改/类型变化的 src/backend/app 下 Python 模块（点分名，每行一个）。
@@ -47,8 +50,10 @@ sg_smoke_modules() {
     mod=${path#src/backend/}; mod=${mod%.py}; mod=${mod%/__init__}; mod=${mod//\//.}
     mods+=("$mod")
   done
-  [ ${#mods[@]} -gt 0 ] && printf '%s\n' "${mods[@]}" | sort -u
-  return 0
+  [ ${#mods[@]} -gt 0 ] || return 0
+  local sorted
+  sorted=$(printf '%s\n' "${mods[@]}" | sort -u) || return 2
+  printf '%s\n' "$sorted"
 }
 
 # 0=OID 在 stash 列表中；1=Git 成功返回的列表中无匹配；2=列表读取失败或 OID 格式无效（不得当作缺失处理）。
@@ -71,6 +76,7 @@ sg_exec_docker() { docker restart -t 30 "aia-local-$1-1" >/dev/null; }
 sg_restart_plan() {
   local s a ok
   local -a approved=() bad=()
+  case $1 in *$'\n'*) echo "sg_restart_plan: 批准清单含换行，拒绝" >&2; return 9 ;; esac
   read -r -a approved <<< "$1"
   shift; [ "${1-}" = "--" ] && shift
   [ $# -gt 0 ] || { echo "sg_restart_plan: 计划清单为空" >&2; return 9; }

@@ -70,6 +70,52 @@ rc=$(EXEC_FAIL=api s2 "api ingest" "api ingest"); check "执行器失败 → 4" 
 rc=$(s2 "worker* ingest" "worker ingest"); check "批准串通配不展开 → 9" 9 "$rc"
 rc=$(S2_HM=0335 s2 "api ingest" "api ingest"); check "03:30–03:45 窗口 → 1" 1 "$rc"; check "窗口内重启计数 0" 0 "$(grep -c '^exec:' "$ev")"
 
+echo "== 补测（r3b 审阅）"
+rc=$(s2 "api ingest" $'api\nworker'); check "多行计划（次行越界）→ 9" 9 "$rc"; check "多行计划重启计数 0" 0 "$(grep -c '^exec:' "$ev")"
+FB=$TMP/fakebin; mkdir -p "$FB"
+printf '#!/usr/bin/env bash\n[ -n "${FAKE_CP_FAIL:-}" ] && exit 1\nexec /bin/cp "$@"\n' > "$FB/cp"; chmod +x "$FB/cp"
+reset_live; rc=$(PATH="$FB:$PATH" FAKE_CP_FAIL=1 s1 "$CONF"); check "B1 恢复复制失败 → 2（不报 B1 完成）" 2 "$rc"
+grep -q 'B1 完成' "$TMP/s1.out"; check "B1 复制失败时日志无「B1 完成」" 1 $?
+
+echo "== 完整命令序列：假 docker 置于 PATH，入口全部走默认执行器（docker restart/inspect/tag/exec）"
+SEQ=${SELFTEST_SEQ_DIR:-$TMP/seq}; mkdir -p "$SEQ"
+cat > "$FB/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'docker' >> "$FAKE_LOG"; printf ' %q' "$@" >> "$FAKE_LOG"; echo >> "$FAKE_LOG"
+case $1 in
+  inspect) echo running/healthy ;;
+  restart|tag) exit 0 ;;
+  exec)
+    case " $* " in
+      *" psql "*|*psql*) cat >/dev/null; printf '%s\n' "${FAKE_Q7:-3|0}"; exit "${FAKE_Q7_RC:-0}" ;;
+      *sha256sum*) f=${*: -1}; sha256sum "$FAKE_ROOT/${f#/app/}"; exit ;;
+      *) exit 0 ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "$FB/docker"; export FAKE_ROOT=$R
+seq_s2() { local name=$1; shift; : > "$SEQ/$name.txt"
+  env PATH="$FB:$PATH" FAKE_LOG="$SEQ/$name.txt" "$@" SYNC_LIVE="$R" SYNC_TARGET="$TGT" SYNC_DIRTY=src/backend/app/workers/ingest.py SYNC_MERGED_SHA="$MSHA" \
+    SYNC_RUNTIME="$TMP/rt" SYNC_ORDER=SELFTEST S2_HM=1200 bash "$HERE/sync-s2-restart.sh" > "$SEQ/$name.log" 2>&1; echo $?; }
+reset_live; s1 >/dev/null; MSHA=$(sha256sum "$R/src/backend/app/workers/ingest.py" | cut -c1-64)
+rc=$(seq_s2 s2-reject SYNC_APPROVED="api ingest" SYNC_PLAN="api worker beat ingest")
+check "序列·拒绝 rc" 9 "$rc"; check "序列·拒绝 docker 调用总数（零启动零重启）" 0 "$(grep -c . "$SEQ/s2-reject.txt")"
+rc=$(seq_s2 s2-ok SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")
+check "序列·合规 rc" 0 "$rc"
+check "序列·合规 动作序列" "tag restart:api inspect:api exec:psql restart:ingest inspect:ingest" \
+  "$(awk '{a=$2} a=="restart"{a=a":"$5} a=="inspect"{a=a":"$NF} a=="exec"{a="exec:psql"} {print a}' "$SEQ/s2-ok.txt" | sed 's/aia-local-//;s/-1$//' | tr '\n' ' ' | sed 's/ $//')"
+rc=$(seq_s2 s2-q7b1 FAKE_Q7="0|1" SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")
+check "序列·Q7 B≥1 rc" 7 "$rc"; check "序列·Q7 B≥1 时 restart ingest 次数" 0 "$(grep -c 'restart .*ingest' "$SEQ/s2-q7b1.txt")"
+rc=$(seq_s2 s2-q7rd FAKE_Q7_RC=1 SYNC_APPROVED="api ingest" SYNC_PLAN="api ingest")
+check "序列·Q7 读失败 rc" 7 "$rc"; check "序列·Q7 读失败时 restart ingest 次数" 0 "$(grep -c 'restart .*ingest' "$SEQ/s2-q7rd.txt")"
+reset_live; : > "$SEQ/s1-ok.txt"
+rc=$(env PATH="$FB:$PATH" FAKE_LOG="$SEQ/s1-ok.txt" SYNC_LIVE="$R" SYNC_RUNTIME="$TMP/rt" SYNC_ORDER=SELFTEST SYNC_BASE="$BASE" SYNC_TARGET="$TGT" \
+  SYNC_DIRTY=src/backend/app/workers/ingest.py SYNC_DIRTY_SHA="$DSHA" SYNC_FETCH=0 bash "$HERE/sync-s1.sh" > "$SEQ/s1-ok.log" 2>&1; echo $?)
+check "序列·S1 合规 rc" 0 "$rc"
+check "序列·S1 docker 调用只有 exec（无 restart/up/start/rm）" 0 "$(grep -cvE '^docker exec ' "$SEQ/s1-ok.txt")"
+check "序列·S1 import 冒烟数=动态清单 3" 3 "$(grep -c 'import\\ app' "$SEQ/s1-ok.txt")"
+
 cat "$TMP/s1.out" "$TMP/s2.out" > "${SELFTEST_KEEP:-/dev/null}"
 echo "合计 PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]

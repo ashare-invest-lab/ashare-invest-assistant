@@ -10,7 +10,7 @@
 #   SYNC_SMOKE    冒烟执行器，参数为一段 python 源码；默认 docker exec -w /app/src/backend aia-local-ingest-1 python -B -c
 #   SYNC_MOUNT_SHA 读取容器内 SYNC_DIRTY sha 的命令；默认 docker exec aia-local-ingest-1 sha256sum /app/<SYNC_DIRTY>
 #   SYNC_FETCH    1=先 fetch origin（默认 1）
-# 退出码：0 完成；1 前置停止（未改运行树）；3 已按 B1 回到 BASE；5 冒烟清单脚本错误（切换前停）；6 stash 列表读取失败（停在现场）
+# 退出码：0 完成；1 前置停止（未改运行树）；2 B1 未能完成（保持现场）；3 已按 B1 回到 BASE；5 冒烟清单脚本错误（切换前停）；6 stash 列表读取失败（停在现场）
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/sync-guard.sh
@@ -34,8 +34,8 @@ b1() {  # B1：P4 失败、未重启 → 回 BASE，恢复本地改动
   git reset -q HEAD -- "$dirty"; git checkout -- "$dirty"
   [ "$(git ls-files -u | wc -l)" = 0 ] || ts "B1 警告：仍有未合并索引"
   git checkout -q --detach "$B" || { ts "B1 checkout 失败，保持现场"; exit 2; }
-  cp -- "$backup" "$dirty"
-  printf '%s  %s\n' "$orig" "$dirty" | sha256sum -c - >/dev/null || ts "B1 警告：sha 不符"
+  cp -- "$backup" "$dirty" || { ts "B1 恢复本地改动失败，保持现场（未完成）"; exit 2; }
+  printf '%s  %s\n' "$orig" "$dirty" | sha256sum -c - >/dev/null || { ts "B1 恢复后 sha 不符，保持现场（未完成）"; exit 2; }
   ts "B1 HEAD=$(git rev-parse HEAD) status=[$(git status --porcelain --untracked-files=all)]"
   ts "B1 完成；stash 保留；stack-busy 保留待人工确认"
   exit 3
