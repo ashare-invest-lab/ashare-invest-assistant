@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import os
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import Mock
 from uuid import uuid4
@@ -17,7 +19,7 @@ import sqlalchemy as sa
 from psycopg.errors import ReadOnlySqlTransaction
 from sqlalchemy import Connection, Engine, delete, insert, update
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import ArgumentError, DBAPIError, OperationalError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.cli import daily_bars_gaps as cli
@@ -77,13 +79,19 @@ def no_egress(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 def pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     preset = os.getenv("AIA_TEST_DATABASE_URL")
     if not preset:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
-    url = make_url(preset).set(drivername="postgresql+psycopg")
-    # CI supplies its own isolated loopback service and port.
-    port = 5432 if os.getenv("GITHUB_ACTIONS") == "true" else 55432
-    if (url.host, url.port) != ("127.0.0.1", port) or url.query:
-        pytest.skip("测试 PG 地址不符合本机或 CI 隔离配置")
-    engine = sa.create_engine(url, connect_args={"connect_timeout": 2})
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
+    try:
+        url = make_url(preset)
+    except (ArgumentError, ValueError):
+        pytest.fail("测试 PG DSN 格式不合规", pytrace=False)
+    if (
+        url.drivername not in {"postgresql", "postgresql+psycopg", "postgresql+psycopg2"}
+        or not url.host or url.port is None or not 1 <= url.port <= 65535
+        or not url.database or url.query
+    ):
+        pytest.fail("测试 PG DSN 格式不合规", pytrace=False)
+    engine = sa.create_engine(url.set(drivername="postgresql+psycopg"),
+                              connect_args={"connect_timeout": 2})
     schema = "gap_n1_" + uuid4().hex
     isolated = engine.execution_options(schema_translate_map={"app": schema, "market": schema})
     monkeypatch.setattr(user_data_licence_status, "_use_schema_map", True)
@@ -96,8 +104,8 @@ def pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
     try:
         try:
             conn = isolated.connect()
-        except OperationalError:
-            pytest.skip(f"隔离 PG {port} 无法连接")
+        except (DBAPIError, OSError):
+            pytest.fail("隔离测试 PG 无法连接", pytrace=False)
         with conn, conn.begin():
             conn.execute(CreateSchema(schema))
             # 复制查询依赖的列和类型，隔离迁移、触发器与生产表。
@@ -120,6 +128,35 @@ def pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
                 conn.execute(DropSchema(schema, cascade=True))
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(("preset", "message"), [
+    (None, "未设置"),
+    ("not-a-url", "格式不合规"),
+    ("postgresql://localhost:not-a-port/aia", "格式不合规"),
+    ("postgresql://localhost/aia", "格式不合规"),
+    ("sqlite://localhost:15433/aia", "格式不合规"),
+    ("postgresql://localhost:15433/aia", "无法连接"),
+])
+def test_pg_fixture_fails(
+    monkeypatch: pytest.MonkeyPatch, preset: str | None, message: str,
+) -> None:
+    if preset is None:
+        monkeypatch.delenv("AIA_TEST_DATABASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("AIA_TEST_DATABASE_URL", preset)
+    endpoints = []
+
+    def cannot_connect(engine: Engine) -> Connection:
+        endpoints.append((engine.url.host, engine.url.port))
+        raise OperationalError(None, None, OSError("模拟连接失败"))
+
+    monkeypatch.setattr(Engine, "connect", cannot_connect)
+    # Require the precise pytest failure outcome for bad setup.
+    with pytest.raises(BaseException, match=message) as result:
+        next(inspect.unwrap(pg)(monkeypatch))
+    assert isinstance(result.value, pytest.fail.Exception)
+    assert endpoints == ([("localhost", 15433)] if message == "无法连接" else [])
 
 
 def at(day: dt.date, hour: int, minute: int = 0) -> dt.datetime:
@@ -308,8 +345,30 @@ def test_intervals(pg: Engine, run: Run) -> None:
     ]
 
 
+@pytest.mark.parametrize(("hour", "minute", "expected"), [
+    (14, 59, OPEN[-3:-1]), (15, 0, OPEN[-2:]), (15, 1, OPEN[-2:]),
+])
+def test_closed_session_window(
+    pg: Engine, run: Run, hour: int, minute: int, expected: list[dt.date],
+) -> None:
+    seed(pg, gaps=True)
+    report = run("--days", "2", now=at(LATEST, hour, minute).astimezone(dt.UTC))
+    assert report["known_trading_days"] == 2
+    assert report["calendar_uncovered_dates"] == 0
+    for scope in ("current", "historical", "market"):
+        assert [row["date"] for row in report[scope]["days"]] == list(map(str, expected))
+
+
 def test_complete_readonly(pg: Engine, run: Run, monkeypatch: pytest.MonkeyPatch) -> None:
     seed(pg)
+
+    @contextmanager
+    def connect() -> Iterator[Mock]:
+        with pg.connect() as live:
+            # Make the returned connection distinct while applying the real PG options.
+            unconfigured = Mock(spec=Connection)
+            unconfigured.execution_options.side_effect = live.execution_options
+            yield unconfigured
 
     def checked(conn: Connection, *args: Any, **kwargs: Any) -> Any:
         assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
@@ -319,6 +378,9 @@ def test_complete_readonly(pg: Engine, run: Run, monkeypatch: pytest.MonkeyPatch
         assert isinstance(error.value.orig, ReadOnlySqlTransaction)
         return scan(conn, *args, **kwargs)
 
+    cli_engine = Mock(spec=Engine)
+    cli_engine.connect.side_effect = connect
+    monkeypatch.setattr(cli, "engine_for", lambda _url: cli_engine)
     monkeypatch.setattr(cli, "scan", checked)
     both = run("--days", "1", "--format", "both")
     document, markdown = both.split("\n\n# 行情缺口", 1)
@@ -345,6 +407,33 @@ def test_lifecycle_and_history(pg: Engine, run: Run) -> None:
         [str(OPEN[-3]), str(MONDAY)]
     ]
     assert current[-2]["daily"]["as_of_backtestable"]["bars"] == 3
+
+
+def test_list_date_unknown(pg: Engine, run: Run) -> None:
+    seed(pg, gaps=True, lifecycle=True)
+    code = CODES[-1]
+    with pg.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code.in_((code, OLD)))
+                     .values(list_date=None))
+        conn.execute(insert(listing_history).values(
+            code=OLD, listing_status="listed", valid_from=OPEN[0], valid_until=LATEST,
+        ))
+
+    report = run("--days", "2")
+    current, historical, market = (report[key] for key in ("current", "historical", "market"))
+    for kind in ("daily", "minute"):
+        assert current["totals"][kind]["denominator_symbol_days"] == 10
+        assert historical["totals"][kind]["denominator_symbol_days"] == 1
+        assert market["totals"][kind]["denominator_symbol_days"] == 13
+    assert current["gap_intervals"]["daily"][code] == [[str(MONDAY), str(LATEST)]]
+    assert current["gap_intervals"]["minute"][code] == [[str(MONDAY), str(MONDAY)]]
+    assert historical["gap_intervals"]["daily"][OLD] == [[str(MONDAY), str(MONDAY)]]
+    assert current["list_date_unknown"] == {code: 2}
+    assert historical["list_date_unknown"] == {OLD: 1}
+    assert market["list_date_unknown"] == {code: 2, OLD: 1}
+    markdown = run("--days", "2", "--format", "md")
+    assert "### 上市日未知（list_date_unknown）" in markdown
+    assert f"- {code} × 2 日" in markdown
 
 
 def test_auction_and_special_day(pg: Engine, run: Run) -> None:
@@ -393,16 +482,14 @@ def test_visibility(pg: Engine, run: Run) -> None:
     d, m = daily_bars.c, minute_bars.c
     with pg.begin() as conn:
         for code, stamp in zip(
-            CODES[:4],
-            [at(LATEST, 14, 59), at(LATEST, 17, 9), at(LATEST, 18), at(LATEST, 20)],
+            CODES,
+            [at(LATEST, 14, 59), at(LATEST, 15), at(LATEST, 15, 6),
+             at(LATEST, 17, 9), at(LATEST, 17, 10)],
             strict=True,
         ):
             conn.execute(update(daily_bars).where(
                 d.code == code, d.trade_date == LATEST,
             ).values(fetched_at=stamp))
-        conn.execute(update(daily_bars).where(
-            d.code == CODES[-1], d.trade_date == LATEST,
-        ).values(fetched_at=at(LATEST, 15, 6), source_licence_id=uuid4()))
         code, label = CODES[1], at(LATEST, 9, 31)
         conn.execute(update(minute_bars).where(m.code == code, m.ts == label).values(is_final=True))
         conn.execute(insert(minute_bars).values(
@@ -410,21 +497,43 @@ def test_visibility(pg: Engine, run: Run) -> None:
             is_final=False, revision=1, row_id=uuid4(), fetched_at=at(LATEST, 18),
             **OHLC,
         ))
-    scope = run("--days", "1")["current"]
+    report = run("--days", "1", now=at(LATEST, 17, 10))
+    scope = report["current"]
     row = scope["days"][0]
-    assert row["daily"]["has_rows"]["rows"] == 5
+    assert row["daily"]["has_rows"] == {"rows": 4, "symbol_days": 4, "no_row_symbol_days": 1}
     assert row["daily"]["terminal_readable"]["bars"] == 1
-    assert row["daily"]["terminal_readable"]["missing"] == 2
-    assert [item["code"] for item in scope["daily_early_final_unverified"]] == CODES[:2]
+    assert row["daily"]["terminal_readable"]["missing"] == 1
+    assert scope["gap_intervals"]["daily"] == {CODES[0]: [[str(LATEST), str(LATEST)]]}
+    assert report["batch_counts"]["gap_count"]["daily"] == 1
+    assert [(item["code"], item["enqueue_eligible"])
+            for item in scope["daily_early_final_unverified"]] == [
+        (code, False) for code in CODES[1:4]
+    ]
     assert row["daily"]["as_of_backtestable"]["bars"] == 0
     assert row["minute"]["has_rows"]["rows"] == 1201
     assert row["minute"]["terminal_readable"]["bars"] == 1200
     assert row["minute"]["as_of_backtestable"]["bars"] == 1
     early = run("--days", "1", now=at(LATEST, 17, 9))["current"]["days"][0]
     terminal = early["daily"]["terminal_readable"]
-    assert terminal["early_final_unverified_symbol_days"] == 2
-    assert terminal["pending_symbol_days"] == 3
+    assert terminal["early_final_unverified_symbol_days"] == 3
+    assert terminal["pending_symbol_days"] == 2
     assert terminal["missing"] == terminal["bars"] == 0
+    markdown = run("--days", "1", "--format", "md")
+    assert "early_not_final" in markdown
+    assert "15:00 ≤ fetched_at < 17:10" in markdown
+
+    with pg.begin() as conn:
+        latest = d.trade_date == LATEST
+        conn.execute(update(daily_bars).where(latest, d.code == CODES[1])
+                     .values(source_licence_id=uuid4()))
+        conn.execute(update(daily_bars).where(latest, d.code == CODES[2]).values(open=None))
+        conn.execute(update(daily_bars).where(latest, d.code == CODES[-1])
+                     .values(fetched_at=at(LATEST, 20)))
+    scope = run("--days", "1")["current"]
+    assert [item["code"] for item in scope["daily_early_final_unverified"]] == [CODES[3]]
+    terminal = scope["days"][0]["daily"]["terminal_readable"]
+    assert terminal["bars"] == 0
+    assert terminal["missing"] == 4
 
 
 def test_verified_suspension(pg: Engine, run: Run) -> None:

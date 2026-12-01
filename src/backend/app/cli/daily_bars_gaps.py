@@ -68,9 +68,16 @@ def _markdown(report: dict[str, Any]) -> str:
             for issue, count in sorted(counts["issues"].items()):
                 if count:
                     lines.append(f"\n- {kind} · {issue} × {count}")
+        if scope.get(EARLY_FINAL):
+            lines.append(f"\n{EARLY_FINAL} 对应方案 early_not_final，"
+                         "交易日北京时间 15:00 ≤ fetched_at < 17:10。")
         for row in scope.get(EARLY_FINAL, ()):
             lines.append(f"\n- {row['date']} · {row['code']} · 已有早到、最终值待验证"
                          f" · enqueue_eligible={str(row['enqueue_eligible']).lower()}")
+        unknown_list_dates = scope["list_date_unknown"]
+        if unknown_list_dates:
+            lines += ["", "### 上市日未知（list_date_unknown）", ""]
+            lines.extend(f"- {code} × {days} 日" for code, days in unknown_list_dates.items())
     lines += ["", "## 待核与例外", ""]
     lines.extend(f"- 特殊交易日 {day} · {evidence}" for day, evidence
                  in report["minute_policy"]["special_days"].items())
@@ -104,7 +111,7 @@ def main(argv: list[str] | None = None, *, now: dt.datetime | None = None) -> in
     if not url:
         raise RuntimeError("DATABASE_URL 未设置")
     with engine_for(url).connect() as conn:
-        conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+        conn = conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
         report = scan(conn, args.days, now or dt.datetime.now(dt.UTC), special_days=special_days)
     if args.format != "md":
         print(json.dumps(report, ensure_ascii=False, indent=2))

@@ -37,6 +37,7 @@ CLOSE = dt.time(15)
 MINUTE_SESSIONS = ((dt.time(9, 31), dt.time(11, 30)), (dt.time(13, 1), CLOSE))
 MINUTE_SLOTS = 240
 ONE_DAY = dt.timedelta(days=1)
+# The plan's early_not_final means 15:00 <= fetched_at < 17:10 on the Beijing trade date.
 EARLY_FINAL = "daily_early_final_unverified"
 
 
@@ -106,8 +107,11 @@ class ScopeReport:
     early_daily: list[dict[str, str | bool]] = field(default_factory=list)
     gap_count: dict[str, int] = field(default_factory=lambda: {"daily": 0, "minute": 0})
     terminal_readable_target_days: int = 0
+    list_date_unknown: Counter[str] = field(default_factory=Counter)
 
-    def add(self, day: dt.date, daily: Coverage, minute: Coverage) -> None:
+    def add(self, day: dt.date, daily: Coverage, minute: Coverage, *,
+            unknown_list_dates: Iterable[str] = ()) -> None:
+        self.list_date_unknown.update(unknown_list_dates)
         entry: dict[str, object] = {"date": day.isoformat()}
         readable_codes: set[str] = set()
         for kind, coverage in (("daily", daily), ("minute", minute)):
@@ -131,6 +135,7 @@ class ScopeReport:
     def output(self) -> dict[str, object]:
         return {
             "days": self.days,
+            "list_date_unknown": dict(sorted(self.list_date_unknown.items())),
             "totals": {key: counts.output(market=self.market, minute=key == "minute")
                        for key, counts in self.totals.items()},
             **({} if self.market else {
@@ -213,11 +218,11 @@ def _eligible(
         security = master.get(code)
         if security is None:
             issues["security_missing"] += 1
-        elif security.type != "stock":
-            continue
-        elif not security.list_date:
-            issues["list_date_unavailable"] += 1
-        elif security.list_date > day or (security.delist_date and day >= security.delist_date):
+        elif (
+            security.type != "stock"
+            or (security.list_date is not None and day < security.list_date)
+            or (security.delist_date is not None and day >= security.delist_date)
+        ):
             continue
         elif security.delist_date is None and security.listing_status in (
             "delisted", "delisting_period",
@@ -354,9 +359,10 @@ def scan(
     if days < 1 or now.utcoffset() is None:
         raise ValueError("positive days and timezone-aware now required")
     now = now.astimezone(BEIJING)
+    today_or_last_closed = now.date() - ONE_DAY if now.time() < CLOSE else now.date()
     calendar = trading_calendar.c
     session_days = list(reversed(conn.scalars(select(calendar.date).where(
-        calendar.date <= now.date(), calendar.is_open.is_(True),
+        calendar.date <= today_or_last_closed, calendar.is_open.is_(True),
     ).order_by(calendar.date.desc()).limit(days)).all()))
     current, historical, market = ScopeReport(), ScopeReport(), ScopeReport(market=True)
     issues: Counter[str] = Counter()
@@ -365,9 +371,9 @@ def scan(
     if session_days:
         start = session_days[0]
         known = set(conn.scalars(select(calendar.date).where(
-            calendar.date.between(start, now.date()),
+            calendar.date.between(start, today_or_last_closed),
         )))
-        uncovered = (now.date() - start).days + 1 - len(known)
+        uncovered = (today_or_last_closed - start).days + 1 - len(known)
         master = {row.code: row for row in conn.execute(select(
             securities.c.code, securities.c.type, securities.c.exchange,
             securities.c.listing_status, securities.c.list_date, securities.c.delist_date,
@@ -441,8 +447,9 @@ def _scan_day(
     d, m = daily_bars.c, minute_bars.c
     cutoff = min(now, _at(day, dt.time.max))
     replay_at = min(now, _at(day, ANALYZE_AS_OF))
+    after_close = d.fetched_at >= _at(day, CLOSE)
     raw_daily: dict[str, int] = dict(conn.execute(
-        select(d.code, func.count()).where(d.trade_date == day).group_by(d.code)
+        select(d.code, func.count()).where(d.trade_date == day, after_close).group_by(d.code)
     ).all())
     raw_minute: dict[str, int] = dict(conn.execute(
         select(m.code, func.count()).where(
@@ -453,7 +460,8 @@ def _scan_day(
     listed = listed_sh_sz_codes(conn, day)
     market_daily.inventory(listed, raw_daily)
     market_minute.inventory(listed, raw_minute)
-    market.add(day, market_daily, market_minute)
+    market.add(day, market_daily, market_minute,
+               unknown_list_dates=(code for code in listed if master[code].list_date is None))
     lookups = []
     owned_codes: set[str] = set()
     for owner in owners:
@@ -469,15 +477,17 @@ def _scan_day(
         ).label("close_candidate"),
         final_daily_bar_clause(d.trade_date, d.fetched_at).label("meets_finality"),
     ).where(
-        d.trade_date == day, d.adj_type == "none", d.code.in_(sorted(owned_codes)),
+        d.trade_date == day, after_close, d.adj_type == "none", d.code.in_(sorted(owned_codes)),
     ))} if owned_codes else {}
     for scope in (current, historical):
         daily, minute = Coverage(), Coverage()
         historical_scope = scope is historical
+        unknown_list_dates: set[str] = set()
         for owner, former, replay, snapshot in lookups:
             candidates, visible_at = (former, cutoff) if historical_scope else (owner.current, now)
             reasons: Counter[str] = Counter()
             codes = _eligible(master, candidates, day, reasons)
+            unknown_list_dates.update(code for code in codes if master[code].list_date is None)
             daily.inventory(codes, raw_daily)
             minute.inventory(codes, raw_minute)
             if historical_scope:
@@ -493,4 +503,4 @@ def _scan_day(
             _assess(conn, owner, codes, bars, day, visible_at,
                     codes & replay if owner.binding_since <= replay_at else set(),
                     replay_at, daily, minute, special=special, scope=scope, previous=previous)
-        scope.add(day, daily, minute)
+        scope.add(day, daily, minute, unknown_list_dates=unknown_list_dates)
