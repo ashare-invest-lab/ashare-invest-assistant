@@ -1,0 +1,275 @@
+"""Market overview acceptance against an isolated PostgreSQL DB with fictional rows."""
+
+# ruff: noqa: S101
+from __future__ import annotations
+
+import datetime as dt
+import os
+import socket
+from argparse import Namespace
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from psycopg import sql
+from sqlalchemy import Connection, Engine, create_engine, insert
+from sqlalchemy.engine import make_url
+
+from app.aggregates import service
+from app.aggregates.market_overview import MarketOverview, _dedupe_gaps, build_market_overview
+from app.aggregates.models import Gap, MarketClock
+from app.api.v1 import aggregates
+from app.auth import deps
+from app.config import Settings
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import quotes_snapshot, securities
+from app.db.tables.users import users
+from app.schemas.enums import DataStatus, GapReason, MarketSession
+
+NOW = dt.datetime(2026, 11, 13, 2, tzinfo=dt.UTC)  # 10:00 Beijing
+CLOCK = MarketClock(trade_date=NOW.date(), session=MarketSession.MORNING)
+INCOMPLETE_INDEX = "999991.SH"
+COMPLETE_INDEX = "999992.SH"
+STOCK = "999993.SH"
+
+
+@pytest.fixture
+def pg_engine(repo_root: Path) -> Iterator[Engine]:
+    dsn = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+    url = make_url(dsn)
+    name = f"gbe_gap_582_{uuid4().hex}"
+    admin_dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
+    try:
+        admin = psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5)
+    except psycopg.OperationalError:
+        pytest.skip("AIA_TEST_DATABASE_URL 指向的隔离 PG 连不上")
+
+    test_url = url.set(drivername="postgresql+psycopg", database=name)
+    engine = create_engine(test_url, connect_args={"connect_timeout": 5})
+    database = sql.Identifier(name)
+    with admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
+        try:
+            config = Config(
+                cmd_opts=Namespace(x=[f"url={test_url.render_as_string(hide_password=False)}"])
+            )
+            config.set_main_option("script_location", str(repo_root / "src/backend/migrations"))
+            command.upgrade(config, "head")
+            yield engine
+        finally:
+            engine.dispose()
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+
+
+def seed_owner(conn: Connection, *, expires_on: dt.date | None = None) -> tuple[UUID, UUID]:
+    # Only fictional users and licence metadata in the per-test database.
+    owner, licence = uuid4(), uuid4()
+    conn.execute(
+        insert(users).values(
+            id=owner,
+            username=f"gap_{owner.hex[:16]}",
+            password_hash=owner.hex,
+            role="user",
+            status="approved",
+        )
+    )
+    conn.execute(
+        insert(user_data_licences).values(
+            id=licence,
+            user_id=owner,
+            status="active",
+            ciphertext=b"\x00",
+            licence_hmac=licence.bytes,
+            seal_key_version=1,
+            tier="annual",
+            expires_on=expires_on,
+        )
+    )
+    return owner, licence
+
+
+def seed_security(conn: Connection, code: str, kind: str = "index") -> None:
+    conn.execute(
+        insert(securities).values(
+            code=code, type=kind, name=f"虚构证券 {code}", exchange="SH", listing_status="listed"
+        )
+    )
+
+
+def seed_quote(
+    conn: Connection,
+    licence: UUID,
+    code: str,
+    batch: UUID,
+    *,
+    fetched_at: dt.datetime = NOW,
+    complete: bool = True,
+) -> None:
+    conn.execute(
+        insert(quotes_snapshot).values(
+            code=code,
+            ts=NOW,
+            fetched_at=fetched_at,
+            source="mairui",
+            source_licence_id=licence,
+            batch_id=batch,
+            price=120 if complete else None,
+            pct_change=1 if complete else None,
+            amount=12000 if complete else None,
+        )
+    )
+
+
+def read_three_entries(
+    pg_engine: Engine, owner: UUID, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> MarketOverview:
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    from app.main import create_app
+
+    settings = Settings(app_env="test", database_url=None, redis_url=None, _env_file=None)
+    app = create_app(settings)
+    # A read-only transaction also rejects any attempt to enqueue via a DB outbox.
+    reader = pg_engine.execution_options(postgresql_readonly=True)
+    app.dependency_overrides[deps.get_engine] = lambda: reader
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=owner)
+    app.dependency_overrides[deps.get_settings] = lambda: settings
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    def frozen_clock(_conn: Connection, as_of: dt.datetime, _rules: object) -> MarketClock:
+        assert as_of == NOW
+        return CLOCK
+
+    def deny_socket(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("market overview attempted a socket connection (queue or upstream)")
+
+    monkeypatch.setattr(aggregates, "dt", SimpleNamespace(datetime=FrozenDateTime, UTC=dt.UTC))
+    monkeypatch.setattr(aggregates, "market_clock", frozen_clock)
+    # psycopg uses libpq. Python socket connections to Redis or vendors are forbidden.
+    monkeypatch.setattr(socket.socket, "connect", deny_socket)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_socket)
+    monkeypatch.setattr(socket, "create_connection", deny_socket)
+
+    stale_threshold = settings.business.realtime.intervals.effective_stale_threshold_s
+    with TestClient(app) as client:
+        response = client.get("/api/v1/market/overview")
+    assert response.status_code == 200, response.text
+    with reader.connect() as conn:
+        via_service = service.market(conn, owner, CLOCK, NOW, stale_threshold)
+        via_builder = build_market_overview(conn, owner, CLOCK, NOW, stale_threshold)
+
+    assert via_builder.data_status != DataStatus.PENDING
+    assert (
+        response.json()
+        == via_service.model_dump(mode="json")
+        == via_builder.model_dump(mode="json")
+    )
+    return via_builder
+
+
+def assert_unavailable(result: MarketOverview, expected_codes: list[str]) -> None:
+    assert result.data_status == DataStatus.UNAVAILABLE
+    assert result.data_as_of is None
+    assert result.basis is None
+    assert result.breadth is None
+    assert result.turnover_total is None
+    assert [card.security_code for card in result.indices] == expected_codes
+    for card in result.indices:
+        assert card.price is card.change_pct is card.amount is card.t is None
+
+
+def test_market_overview_index_null_fields_emit_one_gap_per_code(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        batch = uuid4()
+        seed_security(conn, INCOMPLETE_INDEX)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(conn, licence, INCOMPLETE_INDEX, batch, complete=False)
+        seed_quote(conn, licence, COMPLETE_INDEX, batch)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    assert result.data_status == DataStatus.PARTIAL
+    incomplete, complete = result.indices
+    assert incomplete.security_code == INCOMPLETE_INDEX
+    assert incomplete.price is incomplete.change_pct is incomplete.amount is None
+    assert incomplete.t == NOW  # Proves that the persisted row participated in the batch.
+    assert complete.security_code == COMPLETE_INDEX
+    assert all(
+        field is not None for field in (complete.price, complete.change_pct, complete.amount)
+    )
+    assert complete.t == NOW
+    assert [gap for gap in result.gaps if gap.key.startswith("market.indices.")] == [
+        Gap(
+            key=f"market.indices.{INCOMPLETE_INDEX}",
+            reason=GapReason.NO_SOURCE,
+            message="指数行情缺失。",
+        )
+    ]
+
+
+@pytest.mark.parametrize("with_card", [True, False], ids=["with-card", "empty-card-list"])
+def test_market_overview_no_eligible_batch_emits_market_gap(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_card: bool
+) -> None:
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, STOCK, kind="stock")
+        if with_card:
+            seed_security(conn, COMPLETE_INDEX)
+            seed_quote(
+                conn, licence, COMPLETE_INDEX, uuid4(), fetched_at=NOW + dt.timedelta(seconds=1)
+            )
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    assert [(gap.key, gap.reason) for gap in result.gaps].count(
+        ("market", GapReason.NO_SOURCE)
+    ) == 1
+    assert_unavailable(result, [COMPLETE_INDEX] if with_card else [])
+
+
+def test_market_overview_licence_unavailable_prefers_data_licence_gap(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn, expires_on=CLOCK.trade_date - dt.timedelta(days=1))
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(conn, licence, COMPLETE_INDEX, uuid4())
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    assert_unavailable(result, [COMPLETE_INDEX])
+    assert any(gap.reason == GapReason.DATA_LICENCE_UNAVAILABLE for gap in result.gaps)
+    assert ("market", GapReason.NO_SOURCE) not in [(gap.key, gap.reason) for gap in result.gaps]
+
+
+def test_market_overview_dedupes_key_reason_and_preserves_distinct_reasons(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pg_engine.begin() as conn:
+        owner, _licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    pairs = [(gap.key, gap.reason) for gap in result.gaps]
+    assert pairs.count(("market.turnover_total", GapReason.NO_SOURCE)) == 1
+    assert len(pairs) == len(set(pairs))
+
+    key = "market.indices"
+    first = Gap(key=key, reason=GapReason.NO_SOURCE, message="指数行情缺失。")
+    duplicate = Gap(key=key, reason=GapReason.NO_SOURCE, message="重复的来源提示。")
+    different = Gap(
+        key=key, reason=GapReason.DATA_LICENCE_UNAVAILABLE, message="本人数据证书不可用。"
+    )
+    assert _dedupe_gaps([first, duplicate, different]) == [first, different]
