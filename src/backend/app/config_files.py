@@ -256,6 +256,8 @@ class IngestLicences(_Strict):
     """``licences``（plan §2.1B / §6.1，T-A07）：每用户证书的限额、调度与状态机参数。"""
 
     tier_per_minute: IngestTierPerMinute
+    shared_per_minute: Annotated[int, Field(gt=0, le=6000)] = 5000
+    history_full_per_minute: Annotated[int, Field(gt=0, le=60)] = 60
     diamond_after_expiry_per_day: PosInt
     per_licence_max_concurrency: PosInt
     global_max_concurrency: PosInt

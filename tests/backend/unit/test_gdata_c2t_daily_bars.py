@@ -233,11 +233,18 @@ def test_http_decimal_error_body_uses_legacy_types(http_response):
 def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
     _, _, args = source
     core = Mock()
+    core.licences = {GRANT.licence_id: SimpleNamespace(bucket=SimpleNamespace(per_minute=5000))}
     core.next_call.side_effect = lambda _: SimpleNamespace(
         licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1]
     )
     monkeypatch.setattr(egress, "_lease_is_valid", lambda *_: True)
     monkeypatch.setattr(egress, "_admit", lambda **_: (None, None, None))
+    monkeypatch.setattr(egress.pacing, "pause", lambda _engine: None)
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
+    monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
+        GRANT.licence_id, NOW, (),
+    ))
+    monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     transport = Mock(return_value=(200, []))
     egress.mairui_get(
         **args, core=core, priority=Priority.P1, path="/", secret="", transport=transport,

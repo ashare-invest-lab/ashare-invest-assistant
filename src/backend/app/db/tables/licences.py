@@ -177,6 +177,21 @@ Index(
     data_licence_events.c.at.desc(),
 )
 
+mairui_egress_limits = Table(
+    "mairui_egress_limits",
+    metadata,
+    txt("scope", nullable=False, primary_key=True),
+    ts("finished_at"),
+    ts("paused_until"),
+    uuid_col("token"),
+    CheckConstraint(
+        "scope = 'provider' OR (paused_until IS NULL AND token IS NULL)",
+        name="provider_pause_and_token",
+    ),
+    schema=OPS,
+)
+
+
 #: 视图 ``app.user_data_licence_status`` 的列（= 表去掉 ciphertext、licence_hmac）
 VIEW_COLUMNS: tuple[str, ...] = tuple(
     c.name for c in user_data_licences.columns if c.name not in {"ciphertext", "licence_hmac"}

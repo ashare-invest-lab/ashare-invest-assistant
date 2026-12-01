@@ -86,6 +86,10 @@ def fake_cli_egress(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> FakeEgre
     monkeypatch.setattr(cli, "engine_for", engine_for)
     monkeypatch.setattr(cli, "Settings", Mock(return_value=settings))
     core = Mock()
+    core.cfg = SimpleNamespace(
+        shared_per_minute=5000, history_full_per_minute=60, ip_limited_pause_s=120,
+    )
+    core.licences = {LICENCE: SimpleNamespace(bucket=SimpleNamespace(per_minute=5000))}
     core.state.return_value = SimpleNamespace(
         status="active", paused_until=None, backoff_until=None
     )
@@ -105,6 +109,12 @@ def fake_cli_egress(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> FakeEgre
     monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=ticks.__next__))
     admit = Mock()
     monkeypatch.setattr(egress, "_admit", admit)
+    monkeypatch.setattr(egress.pacing, "pause", lambda _engine: None)
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
+    monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
+        uuid.uuid4(), NOW, (),
+    ))
+    monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     credential = Mock(return_value="")
     monkeypatch.setattr(daily_lists, "credential", credential)
     transport = Mock(return_value=(200, [ROW]))
