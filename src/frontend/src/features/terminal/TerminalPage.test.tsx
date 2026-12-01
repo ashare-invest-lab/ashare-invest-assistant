@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import type { TerminalResponse } from '../../api/types';
+import type { TerminalResponse, TerminalRow } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { SIGNAL_EVENTS, TERMINAL_ACCOUNT, TERMINAL_ROWS } from '../../mocks/fixtures';
@@ -10,6 +10,7 @@ import { errorBody } from '../../mocks/handlerUtils';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
 import { TerminalPage } from './TerminalPage';
+import { AccountStrip, WatchTable } from './WatchTable';
 
 // 与现有终端测试一致，仅替换依赖真实 canvas 的图表。
 vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div>日 K 图</div> }));
@@ -35,6 +36,70 @@ function renderTerminal() {
   render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={router} /></AppProviders>);
   return router;
 }
+
+function fixtureRow(id: number, data_status: TerminalRow['data_status'], t: string | null): TerminalRow {
+  return {
+    security_code: `fixture-quote-${id}`, name: `虚构行情 ${id}`, in_watchlist: true, focus: false,
+    security_type: null, holding: null, suggestion: null, active_reason_count: 0, max_risk_level: null,
+    quote: t ? { price: '12.34', change_pct: null, amount: null, t } : null, data_status, data_as_of: t,
+  };
+}
+
+describe('终端账户栏与当前列表行情状态', () => {
+  it('五行均过期时置顶显示汇总，账户状态旁标出缺少当日盈亏基准', async () => {
+    const outdated = Array.from({ length: 5 }, (_, i) => fixtureRow(i + 1, 'stale', '2026-11-02T10:30:00+08:00'));
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({
+      ...body, account: { ...TERMINAL_ACCOUNT, data_status: 'partial', pnl_day: null }, rows: outdated, truncated: false,
+    })));
+    renderTerminal();
+    const summary = await screen.findByTestId('watch-status-summary');
+    expect(summary).toHaveTextContent('当前列表行情状态 · 最新 0 · 已过期 5 · 不可用 0');
+    const account = within(screen.getByTestId('account-strip'));
+    const status = account.getByText('账户数据状态').parentElement;
+    expect(status).toHaveTextContent('部分缺失');
+    expect(status?.nextElementSibling).toHaveTextContent('当日盈亏—（缺少计算基准）');
+    const table = screen.getByTestId('watch-table');
+    expect(summary.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(await within(table).findAllByText(/虚构行情/)).toHaveLength(5);
+  });
+
+  it('混合状态汇总与列表数据列一致，fresh 旧报价计为过期', async () => {
+    const mixed = [
+      fixtureRow(1, 'fresh', '2026-11-02T10:30:45+08:00'),
+      fixtureRow(2, 'fresh', '2026-11-02T10:30:00+08:00'),
+      fixtureRow(3, 'stale', '2026-11-02T10:30:45+08:00'),
+      fixtureRow(4, 'unavailable', null),
+    ];
+    render(<>
+      <AccountStrip terminal={{ ...body, account: { ...TERMINAL_ACCOUNT, data_status: 'fresh', pnl_day: '35' }, rows: mixed }} />
+      <WatchTable rows={mixed} loading={false} scope="all" onScope={() => undefined} selected={null} onSelect={() => undefined} onOpen={() => undefined}
+        serverTime={body.server_time} session={body.session} tradeDate={body.trade_date} />
+    </>);
+    expect(screen.getByTestId('watch-status-summary')).toHaveTextContent('当前列表行情状态 · 最新 1 · 已过期 2 · 不可用 1');
+    const account = within(screen.getByTestId('account-strip'));
+    expect(account.getByText('当日盈亏').parentElement).toHaveTextContent('当日盈亏+35');
+    expect(account.queryByText(/缺少计算基准/)).not.toBeInTheDocument();
+    const table = within(screen.getByTestId('watch-table'));
+    expect(await table.findAllByText('已过期')).toHaveLength(2);
+    expect(table.getAllByText('最新')).toHaveLength(1);
+    expect(table.getAllByText('不可用')).toHaveLength(1);
+  });
+
+  it('切换到空列表时只汇总当前范围，账户数据仍独立显示', async () => {
+    const available = fixtureRow(1, 'fresh', '2026-11-02T10:30:45+08:00');
+    server.use(http.get('/api/v1/terminal', ({ request }) => HttpResponse.json({
+      ...body, rows: new URL(request.url).searchParams.get('scope') === 'all' ? [available] : [],
+    })));
+    renderTerminal();
+    expect(await screen.findByTestId('watch-status-summary')).toHaveTextContent('最新 1 · 已过期 0 · 不可用 0');
+    const table = within(screen.getByTestId('watch-table'));
+    expect(await table.findByText(available.name, { exact: false })).toBeInTheDocument();
+    fireEvent.click(screen.getByText('持仓', { exact: true }));
+    expect(await table.findByText('暂无自选或持仓')).toBeInTheDocument();
+    expect(screen.getByTestId('watch-status-summary')).toHaveTextContent('最新 0 · 已过期 0 · 不可用 0');
+    expect(screen.getByTestId('account-strip')).toHaveTextContent('账户数据状态');
+  });
+});
 
 describe('T-F51 交易终端', () => {
   it('默认选中首只证券，单击切换图表和信号卡', async () => {

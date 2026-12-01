@@ -76,6 +76,9 @@ describe.each(paths)('%s 共用市场展示', (path) => {
       expect(breadth).toHaveTextContent('上涨占比—');
       expect(breadth).toHaveTextContent('涨停0');
     }
+    if (responseBasis?.observed === null) {
+      expect(within(breadth).getByTestId('breadth-coverage')).toHaveTextContent(`已观察 / 资格池：— / ${responseBasis.eligible ?? '—'} · 覆盖率：—`);
+    }
     expect(container.innerHTML).not.toMatch(/NaN|Infinity|undefined/);
   });
 
@@ -114,6 +117,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     mount(path, { ...base, breadth: { ...base.breadth!, up: 9000, down: 500, flat: 500, up_ratio: '0.2500' } });
     const panel = await screen.findByTestId('breadth-panel');
     expect(panel).toHaveTextContent('上涨占比25.0%');
+    expect(panel.querySelector('.breadth-bar .up-bg')).toHaveStyle({ width: '25%' });
   });
 
   it('计数部分缺失时仍按完整比例绘制条形', async () => {
@@ -124,6 +128,41 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel).toHaveTextContent('下跌 1');
     expect(panel).toHaveTextContent('上涨占比66.7%');
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
+    expect(panel.querySelector('.breadth-bar .up-bg')).toHaveStyle({ width: '66.67%' });
+    expect(panel.querySelector('.breadth-bar .flat-bg')).toHaveStyle({ width: '0%' });
+    expect(panel.querySelector('.breadth-bar .down-bg')).toHaveStyle({ width: '33.33%' });
+    expect(within(panel).getByTestId('breadth-coverage')).toHaveTextContent('已观察 / 资格池：3 / 3 · 覆盖率：100.0%');
+  });
+
+  it('低覆盖时在图条与上涨占比旁展示已观察、资格池和覆盖率', async () => {
+    mount(path, {
+      ...base,
+      data_status: 'partial',
+      basis: { ...basis, eligible: 250, observed: 2, trading: 2, missing: 248 },
+      breadth: { ...base.breadth!, up: 2, down: 0, flat: 0, up_ratio: '1.0000', down_ratio: '0.0000', flat_ratio: '0.0000' },
+    });
+    const panel = await screen.findByTestId('breadth-panel');
+    const bar = panel.querySelector('.breadth-bar');
+    const coverage = within(panel).getByTestId('breadth-coverage');
+    expect(coverage).toHaveTextContent('已观察 / 资格池：2 / 250 · 覆盖率：0.8%');
+    expect(coverage.parentElement).toHaveTextContent('上涨占比100.0%');
+    expect(coverage.parentElement?.nextElementSibling).toBe(bar);
+    expect(bar?.querySelector('.up-bg')).toHaveStyle({ width: '100%' });
+    expect(screen.getByTestId('market-basis')).toHaveTextContent('资格池家数：250 · 已观察家数：2');
+  });
+
+  it('按快照计数显示正常覆盖率', async () => {
+    mount(path, base);
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(within(panel).getByTestId('breadth-coverage')).toHaveTextContent('已观察 / 资格池：3 / 3 · 覆盖率：100.0%');
+  });
+
+  it('旧响应无 basis 时显示后端比例和图条，省略覆盖计数', async () => {
+    mount(path, withoutBasis(base));
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(within(panel).queryByTestId('breadth-coverage')).not.toBeInTheDocument();
+    expect(panel).toHaveTextContent('上涨占比66.7%');
+    expect(panel.querySelector('.breadth-bar .up-bg')).toHaveStyle({ width: '66.67%' });
   });
 
   it('比例缺失时不显示上涨占比或条形', async () => {

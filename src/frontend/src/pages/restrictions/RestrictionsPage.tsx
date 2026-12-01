@@ -31,6 +31,8 @@ export function RestrictionsPage() {
     target_type: parseChoice(searchParams.get('target_type'), TARGET_TYPES),
   };
   const list = useRestrictions(filter);
+  const hasItems = list.items.length > 0;
+  const isConfirmedEmpty = !hasItems && list.isSuccess && !list.isFetching;
   const cooldownReasons = useQuery({
     queryKey: ['non-executable-reasons', 'restrictions-page', 'SAME_TEMPLATE_COOLDOWN'],
     queryFn: ({ signal }) => apiGet<Paged<NonExecutableReason>>('/non-executable-reasons', { status: 'active', code: 'SAME_TEMPLATE_COOLDOWN' }, signal),
@@ -116,8 +118,19 @@ export function RestrictionsPage() {
         </div>
       ) : null}
       <Table<Restriction>
-        rowKey="id" size="small" loading={list.isPending} dataSource={list.items} pagination={false}
-        locale={{ emptyText: '暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。' }} data-testid="restrictions-table"
+        rowKey="id" size="small" loading={list.isPending || (!hasItems && list.isFetching)} dataSource={list.items} pagination={false}
+        title={() => (
+          <Space wrap>
+            <span className="panel-title">限制列表</span>
+            {hasItems || isConfirmedEmpty ? (
+              <strong data-testid="restriction-list-count">
+                {filter.kind || filter.target_type ? '当前筛选 · ' : ''}{list.hasNextPage ? '已加载' : '共'} {list.items.length} 项
+              </strong>
+            ) : null}
+          </Space>
+        )}
+        locale={{ emptyText: isConfirmedEmpty ? <strong style={{ color: 'var(--text)' }}>暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。</strong> : null }}
+        data-testid="restrictions-table"
         columns={[
           { title: '类型', key: 'kind', render: (_: unknown, row) => <Tag>{labelOf(RESTRICTION_KIND, row.kind) ?? '未知'}</Tag> },
           { title: '目标', key: 'target', render: (_: unknown, row) => <>{row.name ? <>{row.name} <span className="mono muted">{row.target_id}</span></> : <><span className="muted">名称：缺证</span> <span className="mono">{row.target_id}</span></>}</> },
