@@ -85,13 +85,14 @@ S7_EXEMPT_PATH = re.compile(r"^(?:docs/[^/]+\.md|tests/fixtures/broker_statement
 FIXTURE_MARKER = "# SYNTHETIC"
 
 A = re.ASCII  # \b 只按 ASCII 判定（与 gitleaks/RE2 一致：中文字符视为非单词字符）
+S1_PUBLIC_NEWS_RE = re.compile(r"(?i)^www\.mairuiapi\.com/news/[a-z0-9-]+/?$", A)
 LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     (
         "S1",
         BLOCK,
         re.compile(
             r"(?i)(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)"
-            r"/[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]+/[A-Za-z0-9-]{16,}",
+            r"/\S+/[A-Za-z0-9-]{16,}",
             A,
         ),
     ),
@@ -416,12 +417,8 @@ def scan_blob(path: str, data: bytes, snap: Snapshot, allow: AllowList, where: s
     for no, line in enumerate(lines, 1):
         for (rule, level, rx), gl_rule in zip(LINE_RULES, LINE_RULE_GL_IDS, strict=True):
             for m in rx.finditer(line):
-                if gl_rule == "S1-mairui-licence-url":
-                    host = m.group("s1_host").lower()
-                    if host == "www.mairuiapi.com" and m.group(0)[len(host) :].lower().startswith(
-                        "/news/"
-                    ):
-                        continue
+                if gl_rule == "S1-mairui-licence-url" and S1_PUBLIC_NEWS_RE.fullmatch(m.group(0)):
+                    continue
                 add(no, rule, level, m.group(0), gl_rule)
         if header_has_holder or HOLDER in line:
             for m in S6_RE.finditer(line):

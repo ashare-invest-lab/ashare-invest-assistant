@@ -45,12 +45,22 @@ _AUDIT_692_693 = (
 )
 
 
+_REVIEW_FAKE = "FAKE" * 4 + "0000"
+_S1_REVIEW_NEGATIVES = [
+    _s1_url("api", "/hszg/gg/指数代码/" + _REVIEW_FAKE),
+    _s1_url("api", "/hsrl/ssjy/{code}/" + _REVIEW_FAKE),
+    _s1_url("api", "/hszg/zg/x(1)/" + _REVIEW_FAKE),
+    _s1_url("api", "/hszg/a\"|\\^<>`/" + _REVIEW_FAKE),
+    _s1_url("www", "/news/x?u=") + _s1_url("api", "/hsstock/a/" + _REVIEW_FAKE),
+    _s1_url("www", "/news/private/" + "FAKE-" * 3 + "FAKE"),
+]
+
 _S1_NEWS_CASES = [
     (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/"), False),
     (_s1_url("api", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
     (_s1_url("pro", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
     (_s1_url("www", "/hsdata/ABCDEFGHIJKLMNOPQRST"), True),
-    (_AUDIT_692_693, False),
+    (_AUDIT_692_693, True),
     (
         _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
         + " licence="
@@ -58,6 +68,7 @@ _S1_NEWS_CASES = [
         True,
     ),
     (_s1_url("WWW", "/NEWS/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), False),
+    *((line, True) for line in _S1_REVIEW_NEGATIVES),
 ]
 
 
@@ -67,10 +78,26 @@ def test_s1_public_news_scope(line: str, blocked: bool) -> None:
     assert any(f.rule == "S1" and f.level == ss.BLOCK for f in findings) is blocked
 
 
+def test_s1_audit_allow_requires_exact_path_and_sha256() -> None:
+    data = _AUDIT_692_693.encode()
+    name = "MAIRUI-API-FULL-AUDIT-1201.md"
+    path = "docs/" + name
+    allow = ss.load_allow(None, yaml.safe_dump({"entries": [{
+        "rule": "S1", "path": "**/" + name, "sha256": hashlib.sha256(data).hexdigest(),
+        "reason": "synthetic audit fixture", "added_by": "test", "added_at": "2026-12-01",
+    }]}))
+    assert allow.errors == []
+    assert not any(f.rule == "S1" for f in ss.scan_blob(path, data, NO_SNAP, allow))
+    assert any(f.rule == "S1" for f in ss.scan_blob("docs/example.md", data, NO_SNAP, allow))
+    assert any(f.rule == "S1" for f in ss.scan_blob(path, data + b"\n", NO_SNAP, allow))
+    assert any(f.rule == "S1" for f in ss.scan_blob(path, data, NO_SNAP, ALLOW))
+
+
 def test_s1_public_news_scope_gitleaks(tmp_path: Path) -> None:
     gl = gitleaks_bin()
     if gl is None:
         pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    actual = []
     for index, (line, blocked) in enumerate(_S1_NEWS_CASES):
         repo = tmp_path / str(index)
         repo.mkdir()
@@ -102,7 +129,8 @@ def test_s1_public_news_scope_gitleaks(tmp_path: Path) -> None:
             text=True,
         )
         findings = json.loads(report.read_text())
-        assert any(f["RuleID"].startswith("S1-") for f in findings) is blocked
+        actual.append(any(f["RuleID"].startswith("S1-") for f in findings))
+    assert actual == [blocked for _, blocked in _S1_NEWS_CASES]
 
 
 def test_every_rule_has_positive_and_negative() -> None:
