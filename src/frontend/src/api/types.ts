@@ -119,10 +119,10 @@ export interface Bar {
   low: Decimal;
   close: Decimal;
   pre_close: Decimal | null;
-  /** 股 */
-  volume: Decimal;
-  /** 元 */
-  amount: Decimal;
+  /** 股；1m 可为 null（O-2），日/周仍应非空。 */
+  volume: Decimal | null;
+  /** 元；1m 可为 null（O-2），日/周仍应非空。 */
+  amount: Decimal | null;
   /** 仅 1m */
   avg_price: Decimal | null;
   /** v0.2.7：日 K 当日收盘入库后为 true；周 K 见 §6.2；1m 正在形成的一分钟为 false */

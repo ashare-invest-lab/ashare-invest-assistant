@@ -399,6 +399,19 @@ describe('Mock 业务一致性', () => {
     for (const b of m.items) expect(allowed).toContain(b.t.slice(11, 16));
   });
 
+  it('F10 分时契约：北京整分钟按升序、不复权、复权基准和逐根昨收为空', () => {
+    const bars = intradayBars(SECURITY_CODES[0])!;
+    expect(bars.freq).toBe('1m');
+    expect(bars.adjust).toBe('none');
+    expect(bars.adjust_as_of).toBeNull();
+    expect(bars.items.length).toBeGreaterThan(0);
+    for (const [index, bar] of bars.items.entries()) {
+      expect(bar.t).toMatch(/T\d{2}:\d{2}:00\+08:00$/);
+      expect(bar.pre_close).toBeNull();
+      if (index > 0) expect(bar.t > bars.items[index - 1].t).toBe(true);
+    }
+  });
+
   it('通知 target.route 只指向已实现或占位的站内路由', () => {
     for (const n of NOTIFICATIONS) {
       if (n.target.route) expect(n.target.route.startsWith('/')).toBe(true);
