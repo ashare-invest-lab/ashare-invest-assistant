@@ -106,6 +106,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_resume_c2.py", "group": "serial_pg", "keywords": ["batch/history->consumer.world->pg_url", "docker", "tmp_path"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_se1.py", "group": "parallel", "keywords": ["fake egress", "tmp 账本", "虚构数据", "无 PG/Redis/真网"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_se1_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL 127.0.0.1:55432", "隔离 PG", "独立 CLI 进程", "虚构出口和离线重放"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_se1_redact.py", "group": "parallel", "keywords": ["虚构数据", "直接测函数", "无 PG/Redis/真网"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_source_impl_a_t_t70.py", "group": "serial_pg", "keywords": ["temp_db->_open_temp_db", "PGHOST", "create_engine real PG", "template database"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_source_impl_a_t_t72.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "real PG", "worker _engines singleton"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_time_gate_c2.py", "group": "serial_pg", "keywords": ["gated->history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
@@ -130,6 +131,8 @@ tests:
   - {"file": "tests/backend/unit/test_import_storage_offline_cov_t6.py", "group": "parallel", "keywords": ["socket.connect/create_connection denied", "generated synthetic keys and tmp_path only", "no real DB or import files"], "unverified": false}
   - {"file": "tests/backend/unit/test_importing_preview_coverage_repair.py", "group": "parallel", "keywords": ["pure synthetic preview context"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_expiry_offline.py", "group": "parallel", "keywords": ["synthetic dates", "deny_network monkeypatch"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gapfill_min_cases.py", "group": "parallel", "keywords": ["synthetic minute labels", "N1 six-count skeleton", "no DB/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gapfill_min_reference.py", "group": "parallel", "keywords": ["synthetic 240 end labels", "no DB/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_intents_offline.py", "group": "parallel", "keywords": ["synthetic intents", "deny_network monkeypatch", "SHARING read-only"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_vendor_lists_offline.py", "group": "parallel", "keywords": ["fake DB/transport", "deny_network monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_mairui_guard.py", "group": "parallel", "keywords": ["guarded DNS rejects before network", "environment read-only"], "unverified": false}
