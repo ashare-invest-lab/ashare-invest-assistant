@@ -6,12 +6,22 @@ from __future__ import annotations
 import datetime as dt
 import os
 import uuid
+from argparse import Namespace
+from collections.abc import Iterator
 from decimal import Decimal
+from inspect import unwrap
+from ipaddress import ip_address
 from pathlib import Path
+from unittest.mock import Mock
 
+import psycopg
 import pytest
-from sqlalchemy import Engine, insert, select, update
-from sqlalchemy.engine import make_url
+from _pytest.outcomes import OutcomeException
+from alembic import command
+from alembic.config import Config
+from psycopg import sql
+from sqlalchemy import Engine, create_engine, insert, select, update
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
 from app.db.tables.accounts import (
@@ -40,21 +50,107 @@ from tests.backend.unit.test_minute_bars_history import (
     response_row,
 )
 from tests.backend.unit.test_minute_bars_today import LICENCE, USER, block_live_io
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg as isolated_pg
 
 
 @pytest.fixture(autouse=True)
-def loopback_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def no_upstream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     block_live_io(monkeypatch, tmp_path)
-    configured = os.environ.get("AIA_TEST_DATABASE_URL")
-    if configured:
+
+
+def _admin_connection(configured: str | None) -> tuple[psycopg.Connection, URL, str]:
+    if not configured:
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
+
+    invalid_dsn = "AIA_TEST_DATABASE_URL 格式不合规，须指定回环 PostgreSQL 地址及端口"
+    try:
+        url = make_url(configured)
+        host = (url.host or "").lower()
+        address = ip_address("127.0.0.1" if host == "localhost" else host)
+    except (ArgumentError, ValueError):
+        pytest.fail(invalid_dsn, pytrace=False)
+    if (
+        url.drivername.split("+", 1)[0] != "postgresql"
+        or not address.is_loopback
+        or url.port is None
+        or not 1 <= url.port <= 65535
+        or not url.database
+        or "?" in configured  # make_url discards query parameters with empty values.
+    ):
+        pytest.fail(invalid_dsn, pytrace=False)
+
+    hostaddr = str(address)
+    admin_url = url.set(drivername="postgresql")
+    try:
+        admin = psycopg.connect(
+            admin_url.render_as_string(hide_password=False),
+            hostaddr=hostaddr, connect_timeout=2, autocommit=True,
+        )
+    except psycopg.OperationalError:
+        pytest.fail("AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL 无法连接", pytrace=False)
+    return admin, url, hostaddr
+
+
+@pytest.fixture
+def isolated_pg() -> Iterator[Engine]:
+    admin, url, hostaddr = _admin_connection(os.environ.get("AIA_TEST_DATABASE_URL"))
+    name = "test_minute_history_" + uuid.uuid4().hex
+    database = sql.Identifier(name)
+    test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
+        {"hostaddr": hostaddr, "connect_timeout": "2"}
+    )
+    with admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
         try:
-            url = make_url(configured)
-        except ArgumentError:
-            pytest.fail("history requires a loopback PostgreSQL URL", pytrace=False)
-        if (url.host, url.port) != ("127.0.0.1", 55432) or url.query:
-            pytest.fail("history requires the isolated PostgreSQL on 127.0.0.1:55432",
-                        pytrace=False)
+            engine = create_engine(test_url)
+            try:
+                migration_url = test_url.render_as_string(hide_password=False)
+                config = Config(cmd_opts=Namespace(x=[f"url={migration_url}"]))
+                migrations = Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"
+                config.set_main_option("script_location", str(migrations))
+                command.upgrade(config, "head")
+                yield engine
+            finally:
+                engine.dispose()
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+
+
+@pytest.mark.parametrize(
+    ("configured", "message"),
+    [
+        (None, "未设置"),
+        ("not a url", "格式不合规"),
+        ("postgresql://localhost:5432/aia?sslmode=", "格式不合规"),
+        ("postgresql://10.0.0.1:5432/aia", "格式不合规"),
+        ("sqlite://localhost:5432/aia", "格式不合规"),
+        ("postgresql://localhost:bad/aia", "格式不合规"),
+        ("postgresql://localhost/aia", "格式不合规"),
+        ("postgresql://localhost:5432/aia", "无法连接"),
+    ],
+    ids=["unset", "malformed", "query", "remote", "dialect", "bad-port", "no-port", "offline"],
+)
+def test_isolated_pg_fails(
+    monkeypatch: pytest.MonkeyPatch, configured: str | None, message: str,
+) -> None:
+    if configured is None:
+        monkeypatch.delenv("AIA_TEST_DATABASE_URL", raising=False)
+    else:
+        monkeypatch.setenv("AIA_TEST_DATABASE_URL", configured)
+    connect = Mock(side_effect=psycopg.OperationalError("fictional connection error"))
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    try:
+        with pytest.raises(pytest.fail.Exception, match=message):
+            next(unwrap(isolated_pg)())
+    except OutcomeException as outcome:
+        pytest.fail(f"预期 Failed，实际为 {type(outcome).__name__}", pytrace=False)
+
+    if message == "无法连接":
+        connect.assert_called_once_with(
+            configured, hostaddr="127.0.0.1", connect_timeout=2, autocommit=True,
+        )
+    else:
+        connect.assert_not_called()
 
 
 def _seed_licence(engine: Engine) -> None:
@@ -177,11 +273,12 @@ def test_fake_history_writes_once_replays_and_keeps_revisions(
         assert fake.get.call_count == index
     assert result.conflict == 1
     with isolated_pg.connect() as conn:
-        versions = conn.execute(select(minute_bars)
-                                .order_by(minute_bars.c.ts, minute_bars.c.revision)).all()
-    assert [(v.ts, v.revision, v.close) for v in versions] == [
+        rows = conn.execute(select(minute_bars)
+                            .order_by(minute_bars.c.ts, minute_bars.c.revision)).all()
+    versions = [row._mapping for row in rows]
+    assert [(v["ts"], v["revision"], v["close"]) for v in versions] == [
         (first, 0, Decimal("11.5")), (first, 1, Decimal("11.75")), (second, 0, Decimal("11.5")),
     ]
-    assert all(v.source_licence_id == LICENCE and v.source == "mairui" for v in versions)
-    assert all(v.fetched_at == NOW and v.is_final is False for v in versions)
-    assert all(v.volume == 0 and v.amount is None for v in versions)
+    assert all(v["source_licence_id"] == LICENCE and v["source"] == "mairui" for v in versions)
+    assert all(v["fetched_at"] == NOW and v["is_final"] is False for v in versions)
+    assert all(v["volume"] == 0 and v["amount"] is None for v in versions)
