@@ -428,6 +428,7 @@ def test_tt119_market_overview_empty_shape(world: Any, monkeypatch: pytest.Monke
     response = world.client.get("/api/v1/market/overview")
     assert response.status_code == 200
     body = response.json()
+    assert "stale_threshold_s" not in body  # noqa: S101
     for key in ("trade_date", "session", "indices", "breadth", "regime", "regime_position_range", "turnover_total", "basis", "data_status", "data_as_of", "gaps"):
         assert key in body
     assert body["indices"] == []

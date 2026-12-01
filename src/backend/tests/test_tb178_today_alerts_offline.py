@@ -108,6 +108,7 @@ def today_payload(block: models.ProductBlock[models.TodayAlert], evidence: list[
             "server_time": AT.isoformat(),
             "trade_date": AT.date().isoformat(),
             "session": "non_trading_day",
+            "stale_threshold_s": 30,
             "market": {"regime": None, "regime_position_range": None, "data_status": "unavailable"},
             "focus": empty,
             "pending_plan_drafts": empty,

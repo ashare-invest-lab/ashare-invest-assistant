@@ -591,10 +591,27 @@ def test_pn06_entry_today_service(conn):
     owner = _base(conn)[0]
     account_id = uuid.uuid5(owner, "account")
     clock = market_clock(conn, _at(D2, 18), BUSINESS.market_rules)
-    empty = today(conn, owner, account_id, clock, _at(D2, 18), interval_s=60)
+    stale_threshold_s = BUSINESS.realtime.intervals.effective_stale_threshold_s
+    empty = today(
+        conn,
+        owner,
+        account_id,
+        clock,
+        _at(D2, 18),
+        interval_s=60,
+        stale_threshold_s=stale_threshold_s,
+    )
     assert empty.daily_report.status == "not_yet" and empty.gaps
     build(conn, owner, D2, _at(D2, 18))
-    ready = today(conn, owner, account_id, clock, _at(D2, 18), interval_s=60)
+    ready = today(
+        conn,
+        owner,
+        account_id,
+        clock,
+        _at(D2, 18),
+        interval_s=60,
+        stale_threshold_s=stale_threshold_s,
+    )
     assert ready.daily_report.status == "ready" and ready.gaps
 
 def test_pn06_entry_tracking_task(pn06_engine, pg_url, monkeypatch):

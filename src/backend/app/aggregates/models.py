@@ -237,6 +237,7 @@ class Terminal(DataBlock):
     server_time: dt.datetime
     trade_date: dt.date
     session: MarketSession
+    stale_threshold_s: int = Field(ge=1)
     account: Account | None
     rows: list[TerminalRow] = Field(max_length=300)
     truncated: bool
@@ -366,6 +367,7 @@ class Today(DataBlock):
     server_time: dt.datetime
     trade_date: dt.date
     session: MarketSession
+    stale_threshold_s: int = Field(ge=1)
     market: TodayMarket
     focus: Focus
     pending_plan_drafts: ProductBlock[PendingDraft]
