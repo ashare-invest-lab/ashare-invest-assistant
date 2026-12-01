@@ -17,12 +17,12 @@ from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
+from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
 
 OWNED_VERSION = "owned-daily-v1"
 ANALYZE_AS_OF = dt.time(17, 30)
-FINAL_AFTER = dt.time(17, 10)
 BEIJING = ZoneInfo("Asia/Shanghai")
 _CALENDAR_BASIS = "trading_calendar"
 _STEP = "daily_bars.fetch"
