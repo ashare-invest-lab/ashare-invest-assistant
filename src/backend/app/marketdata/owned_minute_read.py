@@ -55,6 +55,14 @@ def _day_bounds(query: BarsQuery, conn: Connection, now: dt.datetime) -> tuple[
     return day, day
 
 
+def _owned_suspensions(code: str, licence: uuid.UUID, now: dt.datetime) -> Select[tuple[dt.date]]:
+    bars = daily_bars.c
+    return select(bars.trade_date).where(
+        bars.code == code, bars.adj_type == "none", bars.source == "mairui",
+        bars.source_licence_id == licence, bars.fetched_at <= now, bars.is_suspended.is_(True),
+    )
+
+
 def _visible_minutes(
     conn: Connection,
     code: str,
@@ -78,6 +86,9 @@ def _visible_minutes(
         cols.fetched_at <= now,
         cols.ts <= now,
         trading_calendar.c.is_open,
+        ~_owned_suspensions(code, licence, now).where(
+            daily_bars.c.trade_date == trading_calendar.c.date,
+        ).exists(),
     )
     if start is not None:
         stmt = stmt.where(cols.ts >= _at(start))
@@ -119,32 +130,50 @@ def _previous_close(
     return close
 
 
-def _single_day_gap(
+def _opening_gap(
     conn: Connection,
-    code: str,
-    licence: uuid.UUID,
+    query: BarsQuery,
     now: dt.datetime,
     start: dt.date | None,
     end: dt.date | None,
+    before: dt.datetime | None,
     key: str,
-    *,
-    explicit: bool,
 ) -> dict[str, str] | None:
-    if start is not None and start == end:
-        opened = conn.scalar(select(trading_calendar.c.is_open).where(
-            trading_calendar.c.date == start,
-        ))
-        if opened is False:
-            return _gap(key, "非交易日，无分钟线")
-        if explicit and opened and start == now.date() and now.time() < SESSIONS[0][0]:
-            return _gap(key, "今日尚无首根分钟线", "not_yet_published")
-        bars = daily_bars.c
-        if conn.scalar(select(bars.is_suspended).where(
-            bars.code == code, bars.trade_date == start, bars.adj_type == "none",
-            bars.source == "mairui", bars.source_licence_id == licence, bars.fetched_at <= now,
-        )) is True:
-            return _gap(f"{key}.{start}", "当日停牌", "suspended")
+    today = now.date()
+    upper_day = before.date() if before is not None else query.end
+    explicit_today = query.start == today or (
+        query.start is None and upper_day == today
+    )
+    opening_pending = explicit_today and now.time() < SESSIONS[0][0]
+    single_day = start is not None and start == end
+    day = start if single_day else (today if opening_pending else None)
+    if day is None:
+        return None
+    opened = conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
+    if single_day and opened is False:
+        return _gap(key, "非交易日，无分钟线")
+    if opened and opening_pending:
+        return _gap(key, "今日尚无首根分钟线", "not_yet_published")
     return None
+
+
+def _suspended_days(
+    conn: Connection, code: str, licence: uuid.UUID, now: dt.datetime,
+    start: dt.date | None, end: dt.date | None, before: dt.datetime | None,
+) -> list[dt.date]:
+    last_day = min(end or now.date(), now.date())
+    trade_date = daily_bars.c.trade_date
+    stmt = _owned_suspensions(code, licence, now).join(
+        trading_calendar, trading_calendar.c.date == trade_date,
+    ).where(trading_calendar.c.is_open, trade_date <= last_day)
+    if before is not None:
+        # An exclusive cursor at or before 09:31 admits no minutes of its own day.
+        cursor_day = before.date()
+        stmt = stmt.where(trade_date < cursor_day if before.time() <= SESSIONS[0][0]
+                          else trade_date <= cursor_day)
+    if start is not None:
+        stmt = stmt.where(trade_date >= start)
+    return list(conn.scalars(stmt.order_by(trade_date)))
 
 
 def _minute_items(
@@ -204,10 +233,18 @@ def _minute_items(
                 t += ONE_MINUTE
             if missing_from is not None:
                 gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
+    return items, gaps
+
+
+def _minute_gaps(
+    key: str, suspended: Sequence[dt.date], missing: Sequence[dict[str, str]] = (),
+) -> list[dict[str, str]]:
+    gaps = [_gap(f"{key}.{day}", "当日停牌", "suspended") for day in suspended]
+    gaps.extend(missing)
     if len(gaps) > 20:
         day_text = gaps[19]["key"].removeprefix(key + ".")[:10]
         gaps[19:] = [_gap(f"{key}.{day_text}.overflow", "其余分钟缺口已合并")]
-    return items, gaps
+    return gaps
 
 
 def _missing_gap(key: str, first: dt.datetime, last: dt.datetime) -> dict[str, str]:
@@ -225,20 +262,21 @@ def read_owned_minutes(
     if start is None and end is None and query.before is None:
         content["gaps"] = [_gap(key, "交易日历无可见开市日")]
         return content
-    day_gap = _single_day_gap(
-        conn, code, licence, local, start, end, key,
-        explicit=query.start is not None or query.end is not None,
+    before = (
+        dt.datetime.fromisoformat(query.before).astimezone(BEIJING)
+        if query.before is not None else None
     )
+    day_gap = _opening_gap(conn, query, local, start, end, before, key)
     if day_gap is not None:
         content["gaps"] = [day_gap]
         return content
-    before = dt.datetime.fromisoformat(query.before) if query.before is not None else None
     visible = _visible_minutes(conn, code, licence, now, start, end, before, warn_off_grid=True)
     # Order by the projected timestamp; the ranked rows expose no Row.t aliases.
     rows = conn.execute(visible.order_by(visible.selected_columns.ts.desc()).limit(query.limit + 1))
     page = list(rows.mappings())
     if not page:
-        content["gaps"] = [_gap(key, "该时段无可见分钟线")]
+        suspended = _suspended_days(conn, code, licence, local, start, end, before)
+        content["gaps"] = _minute_gaps(key, suspended) or [_gap(key, "该时段无可见分钟线")]
         return content
     more = len(page) > query.limit
     page = page[:query.limit]
@@ -255,7 +293,13 @@ def read_owned_minutes(
             trading_calendar.c.is_open,
             trading_calendar.c.date.between(first.date(), latest.date()),
         ).order_by(trading_calendar.c.date)))
-    items, gaps = _minute_items([*prefix, *page], days, local, before, key)
+    # Report suspensions through the requested upper bound. Older days belong to the next page.
+    gap_start = first.date() if more or start is None else start
+    suspended = _suspended_days(conn, code, licence, local, gap_start, end, before)
+    suspended_set = set(suspended)
+    open_days = [day for day in days if day not in suspended_set]
+    items, missing = _minute_items([*prefix, *page], open_days, local, before, key)
+    gaps = _minute_gaps(key, suspended, missing)
     pre_close = _previous_close(conn, code, licence, first.date(), now)
     if pre_close is None:
         gaps.append(_gap(f"{key}.pre_close", "本人证书无上一开市日终值"))

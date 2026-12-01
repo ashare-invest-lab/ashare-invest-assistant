@@ -168,6 +168,69 @@ def test_minute_default_preopen_uses_previous_open_day(world, monkeypatch):
     assert [item["t"] for item in content["items"]] == [at(15, 0, PREVIOUS).isoformat()]
 
 
+@pytest.mark.parametrize("bound", ["from", "before"])
+def test_minute_explicit_opening_window_reports_e3(world, monkeypatch, bound):
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 30))
+    seed(world, is_suspended=True, fetched_at=at(9, 0))
+    put(world, row(at(15, 0, PREVIOUS)), row(at(9, 31)))
+    cursor = quote(at(9, 35).astimezone(dt.UTC).isoformat(), safe="")
+    value = DAY.isoformat() if bound == "from" else cursor
+    content = read(world, f"&{bound}={value}")
+    assert content["items"] == [] and content["next_before"] is None
+    assert content["data_status"] == "unavailable" and content["data_as_of"] is None
+    assert [gap["reason"] for gap in content["gaps"]] == ["not_yet_published"]
+
+
+@pytest.mark.parametrize("bound", ["from", "before"])
+def test_minute_suspended_window_reports_e4_and_hides_cached_rows(world, bound):
+    seed(world, is_suspended=True)
+    put(world, row(at(9, 31)), row(at(9, 32)))
+    cursor = quote(at(10, 0).isoformat(), safe="")
+    value = DAY.isoformat() if bound == "from" else cursor
+    content = read(world, f"&limit=1&{bound}={value}")
+    assert content["items"] == [] and content["next_before"] is None
+    assert content["data_status"] == "unavailable" and content["data_as_of"] is None
+    assert [(gap["key"], gap["reason"]) for gap in content["gaps"]] == [
+        (f"bars.{CODE}.1m.{DAY}", "suspended"),
+    ]
+
+
+def test_minute_pagination_skips_suspended_rows_before_limit(world):
+    start = DAY - dt.timedelta(days=2)
+    seed(world, day=PREVIOUS, is_suspended=True)
+    put(world, row(at(15, 0, start)), row(at(9, 31, PREVIOUS)),
+        row(at(9, 32, PREVIOUS)), row(at(9, 31)))
+
+    full = read(world, f"&from={start}")
+    assert [item["t"] for item in full["items"]] == [
+        at(15, 0, start).isoformat(), at(9, 31).isoformat(),
+    ]
+    assert full["data_status"] == "partial"
+    assert [(gap["key"], gap["reason"]) for gap in full["gaps"]
+            if f".{PREVIOUS}" in gap["key"]] == [(f"bars.{CODE}.1m.{PREVIOUS}", "suspended")]
+
+    newest = read(world, f"&from={start}&limit=1")
+    assert newest["next_before"] == at(9, 31).isoformat()
+    older = read(world, "&limit=1&before=" + quote(newest["next_before"], safe=""))
+    assert [item["t"] for item in older["items"]] == [at(15, 0, start).isoformat()]
+    assert older["next_before"] is None
+    assert any(gap["reason"] == "suspended" for gap in older["gaps"])
+
+
+@pytest.mark.parametrize("evidence", ["other-licence", "other-source", "future"])
+def test_minute_ignores_suspension_evidence_not_visible_to_caller(world, evidence):
+    overrides = {
+        "other-licence": {"lid": uuid.UUID(int=8)},
+        "other-source": {"source": "tdx_local"},
+        "future": {"fetched_at": NOW + dt.timedelta(seconds=1)},
+    }
+    seed(world, is_suspended=True, **overrides[evidence])
+    put(world, row(at(9, 31)))
+    content = read(world, f"&from={DAY}")
+    assert [item["t"] for item in content["items"]] == [at(9, 31).isoformat()]
+    assert all(gap["reason"] != "suspended" for gap in content["gaps"])
+
+
 @pytest.mark.parametrize("missing", [False, True])
 def test_minute_intraday_age_and_pagination(world, monkeypatch, missing):
     monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 40))
