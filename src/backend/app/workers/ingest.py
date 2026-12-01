@@ -208,14 +208,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
         core = get_ingest_core()
         shared_engine = core.engine if core is not None else None
 
-        def round_for(engine: Engine) -> None:
-            tick_realtime_quotes(settings, engine=engine)
-            if maintenance:
-                tick(engine, client, pause=heartbeat_wait)
-                try:
-                    tick_verify(engine, client)
-                except Exception:  # noqa: BLE001 - keep heartbeat running
-                    logging.warning("verify_licence tick failed")
+        def run_daily_bars(engine: Engine) -> None:
             if getattr(settings, "daily_bars_source", "off") == "mairui":
                 daily_bars_seam(
                     tick_bars,
@@ -230,11 +223,25 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
 
         if not client.exists(settings.ingest_paused_key):
             if shared_engine is not None:
-                round_for(shared_engine)
+                tick_realtime_quotes(settings, engine=shared_engine)
+                if maintenance:
+                    tick(shared_engine, client, pause=heartbeat_wait)
+                    try:
+                        tick_verify(shared_engine, client)
+                    except Exception:  # noqa: BLE001 - keep heartbeat running
+                        logging.warning("verify_licence tick failed")
+                run_daily_bars(shared_engine)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:
-                    round_for(engine)
+                    tick_realtime_quotes(settings, engine=engine)
+                    if maintenance:
+                        tick(engine, client, pause=heartbeat_wait)
+                        try:
+                            tick_verify(engine, client)
+                        except Exception:  # noqa: BLE001 - keep heartbeat running
+                            logging.warning("verify_licence tick failed")
+                    run_daily_bars(engine)
                 finally:
                     engine.dispose()
         # T-B113 / T-A84: every heartbeat round ticks IngestCore (pending IP-limit flush).

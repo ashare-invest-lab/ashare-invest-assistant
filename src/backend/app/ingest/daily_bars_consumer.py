@@ -1136,10 +1136,12 @@ def _settled_plan(stats: Mapping[str, object]) -> tuple[list[list[str]], int] | 
 
 
 def _held_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
-    if item["status"] != "pending" or item["attempted_at"] is None:
+    # Exempt only a proven pending continuation from the HALT check.
+    if item.get("status") != "pending" or item.get("attempted_at") is None:
         return None
-    if item["error_code"] == SEGMENT_YIELDED or (
-        item["error_code"] == RECOVERY_WINDOW_HELD and "recovery" in item["stats"]
+    marker = item.get("error_code")
+    if marker == SEGMENT_YIELDED or (
+        marker == RECOVERY_WINDOW_HELD and "recovery" in item["stats"]
     ):
         return _settled_plan(item["stats"])
     return None
