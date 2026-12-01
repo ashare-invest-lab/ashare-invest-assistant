@@ -1,3 +1,5 @@
+> **2026-12-02 Grok 组交接（最新）**：先读 [grok-1202/README.md](grok-1202/README.md)；本文以下为 2026-11-10 的历史手册。
+
 新账号建队先看 [NEW-ACCOUNT-SETUP.md](NEW-ACCOUNT-SETUP.md)
 
 # 脱敏收尾交接手册（草案）
