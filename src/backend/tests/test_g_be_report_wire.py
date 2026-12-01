@@ -562,7 +562,8 @@ def test_report_valuations_use_previous_final_bar_when_today_is_intraday(
             code=CODES[0],
             trade_date=DAY - dt.timedelta(days=1),
             close=10,
-            source=None,
+            source="mairui",
+            source_licence_id=LICENCE,
             fetched_at=at(17, 10) - dt.timedelta(days=1),
         )
     )
@@ -588,6 +589,80 @@ def test_report_valuations_exclude_final_tdx_bar(pnl_world: Connection) -> None:
     body = report_body(pnl_world)
     assert body["account"] is None
     assert [gap["key"] for gap in body["gaps"] if gap["key"].startswith("account")] == ["account"]
+
+
+@pytest.mark.parametrize(
+    "provenance",
+    ["another-owner", "missing-licence-id", "missing-source", "no-active-licence"],
+)
+def test_report_valuation_rejects_unapproved_closes(
+    pnl_world: Connection, provenance: str,
+) -> None:
+    code = CODES[0]
+    close = update(daily_bars).where(daily_bars.c.code == code, daily_bars.c.trade_date == DAY)
+    values: dict[str, Any] = {"close": Decimal("700")}
+    position_value = Decimal(909)  # 101 shares × broker cost 9
+    if provenance == "another-owner":
+        other_owner = uuid.UUID(int=106)
+        other_licence = uuid.UUID(int=107)
+        pnl_world.execute(
+            insert(users).values(
+                id=other_owner, username="other_report_fixture", password_hash=uuid.uuid4().hex,
+                role="user", status="approved",
+            )
+        )
+        pnl_world.execute(
+            insert(user_data_licences).values(
+                id=other_licence, user_id=other_owner, seal_key_version=1, tier="free",
+                status="active", ciphertext=b"", licence_hmac=b"other",
+            )
+        )
+        values["source_licence_id"] = other_licence
+    elif provenance == "missing-licence-id":
+        values["source_licence_id"] = None
+    elif provenance == "missing-source":
+        values["source"] = None
+    else:
+        pnl_world.execute(
+            update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+            .values(status="invalid")
+        )
+        pnl_world.execute(
+            update(broker_position_snapshot_items)
+            .where(broker_position_snapshot_items.c.security_code == code)
+            .values(last_price_ref=8)
+        )
+        position_value = Decimal(808)  # 101 shares × broker reference 8
+    pnl_world.execute(close.values(values))
+
+    bar_queries: list[str] = []
+
+    def capture_bar_queries(
+        _conn: Connection, _cursor: object, statement: str, _parameters: object,
+        _context: object, _executemany: bool,
+    ) -> None:
+        if "FROM market.daily_bars" in statement:
+            bar_queries.append(statement)
+
+    event.listen(pnl_world, "before_cursor_execute", capture_bar_queries)
+    try:
+        body = report_body(pnl_world)
+    finally:
+        event.remove(pnl_world, "before_cursor_execute", capture_bar_queries)
+
+    total = position_value + Decimal(1050)
+    assert body["account"]["total_assets"] == f"{total:.2f}"
+    assert Decimal(body["account"]["position_pct"]) == position_value / total * 100
+    assert body["account"]["pnl_day"] is None
+    assert any(gap["key"] == "account.pnl_day" for gap in body["gaps"])
+    if provenance == "no-active-licence":
+        assert bar_queries == []
+    else:
+        assert any(
+            "ORDER BY market.daily_bars.trade_date DESC, market.daily_bars.fetched_at DESC"
+            in statement
+            for statement in bar_queries
+        )
 
 
 @pytest.mark.parametrize("bar_state", ["final", "suspended", "missing"])

@@ -203,7 +203,6 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
     report_account = None
     used_times: list[dt.datetime] = []
     if identifier is not None and account and (positions or account.cash is not None):
-        from app.marketdata.daily_bars import TDX_LOCAL_SOURCE
         from app.marketdata.daily_snapshot import active_licence_id
 
         # Same daily-close > broker-reference > cost valuation as /portfolio,
@@ -219,20 +218,21 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         for code, position in positions.items():
             bar = (
                 conn.execute(
-                    select(daily_bars)
+                    select(daily_bars.c.trade_date, daily_bars.c.close, daily_bars.c.is_suspended)
                     .where(
                         daily_bars.c.code == code,
                         daily_bars.c.adj_type == "none",
                         daily_bars.c.trade_date <= date,
                         daily_bars.c.fetched_at <= now,
                         final_daily_bar_clause(daily_bars.c.trade_date, daily_bars.c.fetched_at),
-                        daily_bars.c.source.is_distinct_from(TDX_LOCAL_SOURCE),
+                        daily_bars.c.source == "mairui",
+                        daily_bars.c.source_licence_id == licence_id,
                         daily_bars.c.close > 0,
                     )
-                    .order_by(daily_bars.c.trade_date.desc())
+                    .order_by(daily_bars.c.trade_date.desc(), daily_bars.c.fetched_at.desc())
                     .limit(1)
                 ).first()
-                if code in master
+                if code in master and licence_id is not None
                 else None
             )
             close_at = (
@@ -243,13 +243,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             is_final_close = False
             if bar and close_at is not None and close_at <= now:
                 price, price_at = Decimal(bar.close), close_at
-                is_final_close = (
-                    bar.trade_date == date
-                    and bar.is_suspended is False
-                    and bar.source == "mairui"
-                    and licence_id is not None
-                    and bar.source_licence_id == licence_id
-                )
+                is_final_close = bar.trade_date == date and bar.is_suspended is False
             else:
                 price, price_at = position.price, position.price_at
             if price_at is not None and price_at > now:

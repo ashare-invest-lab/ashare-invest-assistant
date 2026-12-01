@@ -38,8 +38,8 @@ ONE_SECOND = dt.timedelta(seconds=1)
 OWNER = uuid.UUID(int=1)
 LICENCE_ID = uuid.UUID(int=2)
 OTHER_LICENCE_ID = uuid.UUID(int=3)
-CURRENT = "999901.SH"
-REMOVED = "999902.SH"
+CURRENT = "999991.SH"
+REMOVED = "999992.SH"
 
 
 @pytest.fixture
@@ -48,13 +48,14 @@ def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     if not configured_url:
         pytest.skip("AIA_TEST_DATABASE_URL 未设置")
     url = make_url(configured_url)
-    # GitHub Actions supplies its own loopback PostgreSQL service on 5432.
+    # GitHub Actions uses 5432. A disposable local service can publish a random port.
     endpoint = (url.port, url.database)
     ci_service = os.environ.get("GITHUB_ACTIONS") == "true" and endpoint == (5432, "o67_aia_test")
+    disposable_service = url.database == "o67_aia_test" and url.port not in (None, 5432)
     if (
         (url.host, url.username) != ("127.0.0.1", "aia")
         or url.query
-        or (url.port != 55432 and not ci_service)
+        or not (ci_service or disposable_service or url.port == 55432)
     ):
         pytest.fail("G-DATA-C3 requires the isolated loopback PostgreSQL test service")
 
@@ -97,6 +98,7 @@ def seed_bar(conn: Connection, code: str, **overrides: object) -> None:
         "is_suspended": False,
         "close": Decimal("11"),
         "pre_close": Decimal("10"),
+        "amount": Decimal("1000"),
     }
     conn.execute(insert(daily_bars).values(row | overrides))
 
@@ -114,13 +116,15 @@ def test_fetch_time_visibility(
     conn: Connection, fetched_at: dt.datetime, expected_close: str | None
 ) -> None:
     seed_bar(conn, CURRENT, fetched_at=fetched_at)
-    stock = {"security_code": CURRENT, "close": None, "change_pct": None}
+    stock = {"security_code": CURRENT, "data_status": "unavailable", "close": None, "change_pct": None}
 
     assert service._fill_close(conn, OWNER, DAY, NOW, [stock]) == (
         [CLOSE_AT] if expected_close is not None else []
     )
     assert stock["close"] == expected_close
     assert stock["change_pct"] == ("10.0" if expected_close is not None else None)
+    assert stock.get("close_trade_date") == (DAY.isoformat() if expected_close is not None else None)
+    assert stock["data_status"] == ("partial" if expected_close is not None else "unavailable")
 
 
 @pytest.mark.parametrize(
@@ -147,7 +151,7 @@ def test_ineligible_bar_leaves_both_fields_null(
     assert (stock["close"], stock["change_pct"]) == (None, None)
 
 
-def test_build_fills_normal_and_removed_stocks_in_one_query(
+def test_build_fills_current_stocks_in_one_query_and_keeps_removed_empty(
     conn: Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conn.execute(
@@ -194,18 +198,18 @@ def test_build_fills_normal_and_removed_stocks_in_one_query(
         dimensions, "build_with_suspension", Mock(return_value=(uuid.UUID(int=4), facts, [], False))
     )
 
-    bar_queries: list[str] = []
+    bar_parameters: list[object] = []
 
     def record_query(
         _conn: Connection,
         _cursor: object,
         statement: str,
-        _parameters: object,
+        parameters: object,
         _context: object,
         _executemany: bool,
     ) -> None:
         if "FROM market.daily_bars" in statement:
-            bar_queries.append(statement)
+            bar_parameters.append(parameters)
 
     event.listen(conn, "before_cursor_execute", record_query)
     try:
@@ -216,13 +220,19 @@ def test_build_fills_normal_and_removed_stocks_in_one_query(
     body = conn.execute(
         select(daily_reports.c.body).where(daily_reports.c.id == report_id)
     ).scalar_one()
-    assert len(bar_queries) == 1
+    assert len(bar_parameters) == 1
+    assert CURRENT in repr(bar_parameters[0])
+    assert REMOVED not in repr(bar_parameters[0])
     assert [
         (stock["security_code"], stock["change_from_previous"], stock["close"], stock["change_pct"])
         for stock in body["stocks"]
     ] == [
         (CURRENT, "new", "12.3457", "23.4570"),
-        (REMOVED, "removed", "9.5000", "-5.00"),
+        (REMOVED, "removed", None, None),
     ]
+    current, removed = body["stocks"]
+    assert Decimal(current["amount"]) == Decimal("1000")
+    assert current["close_trade_date"] == DAY.isoformat()
+    assert removed["amount"] is removed["close_trade_date"] is None
     assert body["data_as_of"] == CLOSE_AT.isoformat()
     assert body["data_status"] == "partial"
