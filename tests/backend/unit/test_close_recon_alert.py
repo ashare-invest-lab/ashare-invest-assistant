@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import uuid
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -82,10 +83,13 @@ def record(
     missing: tuple[str, ...] = (),
     first_missing: tuple[str, ...] | None = None,
     suspended: tuple[str, ...] = (),
+    bj_gate: tuple[str, ...] = (),
     unavailable: str | None = None,
 ) -> None:
     instant = clock(slot, day)
-    present = 0 if unavailable else expected - len(missing) - len(suspended)
+    present = (
+        0 if unavailable else expected - len(missing) - len(suspended) - len(bj_gate)
+    )
     conn.execute(
         insert(pipeline_runs).values(
             kind="daily_batch",
@@ -103,7 +107,7 @@ def record(
                 "present": present,
                 "missing": sorted(missing),
                 "suspended": list(suspended),
-                "bj_gate": [],
+                "bj_gate": list(bj_gate),
                 "unavailable": unavailable,
                 "first_missing": list(first_missing)
                 if first_missing is not None
@@ -119,30 +123,46 @@ def message(conn: Connection, time: str) -> str:
     (alert,) = close_recon_alerts(conn, clock(time))
     assert alert["level"] == "warning"
     assert alert["key"] == STEP
-    return alert["message"]
-
-
-def test_first_check_gap(conn: Connection) -> None:
-    record(conn, missing=CODES[:2])
-    assert message(conn, "17:44") == (
-        f"{DAY} 17:40 收盘对账：应覆盖 8，已有 6，缺 2（600001.SH、600002.SH）"
+    result = alert["message"]
+    assert not re.search(r"\d{6}\.(?:SH|SZ|BJ)", result, re.IGNORECASE)
+    assert not re.search(
+        r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", result, re.IGNORECASE
     )
+    return result
 
 
 @pytest.mark.parametrize(
-    ("missing", "detail"),
+    ("suspended", "suffix"), [((), ""), (CODES[2:3], "，单列 1 项")]
+)
+def test_first_check_gap(
+    conn: Connection, suspended: tuple[str, ...], suffix: str
+) -> None:
+    record(conn, missing=CODES[:2], suspended=suspended)
+    assert message(conn, "17:44") == f"{DAY} 17:40 收盘对账（1 人）：缺 2{suffix}"
+
+
+@pytest.mark.parametrize(
+    ("missing", "bj_gate", "detail"),
     [
-        ((), "已有 8，已补齐（17:40 缺 2）"),
-        (CODES[:1], "已有 7，仍缺 1（600001.SH）；17:40 缺 2，已补齐 1"),
+        ((), (), "已补齐（17:40 缺 2）"),
+        ((), ("920001.BJ",), "已补齐（17:40 缺 2），单列 1 项"),
+        (CODES[:1], ("920001.BJ",), "仍缺 1；17:40 缺 2，已补齐 1，单列 1 项"),
     ],
 )
 def test_recheck_replaces_first_slot(
-    conn: Connection, missing: tuple[str, ...], detail: str
+    conn: Connection, missing: tuple[str, ...], bj_gate: tuple[str, ...], detail: str
 ) -> None:
     record(conn, missing=CODES[:2])
     record(conn, owner=2, missing=CODES[2:3])
-    record(conn, "19:00", missing=missing, first_missing=CODES[:2])
-    assert message(conn, "19:04") == f"{DAY} 19:00 收盘复检：应覆盖 8，{detail}"
+    record(
+        conn,
+        "19:00",
+        expected=8 + len(bj_gate),
+        missing=missing,
+        first_missing=CODES[:2],
+        bj_gate=bj_gate,
+    )
+    assert message(conn, "19:04") == f"{DAY} 19:00 收盘复检（1 人）：{detail}"
 
 
 def test_complete_without_gap(conn: Connection) -> None:
@@ -183,37 +203,46 @@ def test_latest_day_within_beijing_lookback(conn: Connection) -> None:
     assert close_recon_alerts(conn, clock("02:00")) == []
     boundary = DAY - dt.timedelta(days=3)
     record(conn, "19:00", day=boundary, missing=CODES[:1])
-    assert message(conn, "02:00").startswith(f"{boundary} 19:00 收盘复检")
+    assert message(conn, "02:00") == (
+        f"{boundary} 19:00 收盘复检（1 人）：仍缺 1；17:40 缺 0，已补齐 0"
+    )
     recent = DAY - dt.timedelta(days=2)
     record(conn, day=recent, missing=CODES[1:2])
-    assert message(conn, "02:00") == (
-        f"{recent} 17:40 收盘对账：应覆盖 8，已有 7，缺 1（600002.SH）"
-    )
+    assert message(conn, "02:00") == f"{recent} 17:40 收盘对账（1 人）：缺 1"
     record(conn, day=DAY - dt.timedelta(days=1))
     assert close_recon_alerts(conn, clock("02:00")) == []
 
 
-def test_aggregate_counts_by_user_and_truncates_unique_codes(conn: Connection) -> None:
+def test_aggregate_counts_by_user_without_listing_codes(conn: Connection) -> None:
     record(conn, owner=1, expected=12, missing=CODES[5:])
     record(conn, owner=2, expected=8, missing=CODES[:7])
-    shown = "、".join(CODES[:10])
-    assert message(conn, "17:44") == (
-        f"{DAY} 17:40 收盘对账：应覆盖 20，已有 6，缺 14（{shown}等 12 只）"
-    )
+    assert message(conn, "17:44") == f"{DAY} 17:40 收盘对账（2 人）：缺 14"
 
 
-def test_appends_exclusions_even_without_gaps(conn: Connection) -> None:
+def test_summarizes_suspension_and_unavailable_licences_without_gaps(
+    conn: Connection,
+) -> None:
     record(conn, suspended=CODES[:1])
     record(conn, owner=2, expected=2, unavailable="licence_unavailable")
     record(conn, owner=3, expected=4, unavailable="licence_unavailable")
     assert message(conn, "17:44") == (
-        f"{DAY} 17:40 收盘对账：应覆盖 14，已有 7；停牌 1；证书不可用 2 人"
+        f"{DAY} 17:40 收盘对账（3 人）：无缺口，单列 3 项"
+    )
+
+
+def test_bj_gate_alone_is_reported(conn: Connection) -> None:
+    record(conn, "19:00", first_missing=(), bj_gate=("920001.BJ",))
+    assert message(conn, "19:04") == (
+        f"{DAY} 19:00 收盘复检（1 人）：无缺口，单列 1 项"
     )
 
 
 def test_unknown_calendar_is_reported_without_missed_slot(conn: Connection) -> None:
     record(conn, expected=0, unavailable="calendar_unknown")
-    assert message(conn, "19:06") == f"{DAY} 17:40 收盘对账：应覆盖 0，已有 0；日历未知"
+    record(conn, owner=2, expected=0, unavailable="calendar_unknown")
+    assert message(conn, "19:06") == (
+        f"{DAY} 17:40 收盘对账（2 人）：无缺口，单列 2 项"
+    )
 
 
 def test_alert_is_read_only(conn: Connection) -> None:
@@ -226,11 +255,11 @@ def test_alert_is_read_only(conn: Connection) -> None:
     bars = select(func.count()).select_from(daily_bars)
     before = (conn.scalar(runs), conn.scalar(bars))
     assert before == (1, 1)
-    assert "缺 1" in message(conn, "17:44")
+    assert message(conn, "17:44") == f"{DAY} 17:40 收盘对账（1 人）：缺 1"
     assert (conn.scalar(runs), conn.scalar(bars)) == before
 
 
-def test_ingest_status_appends_after_real_master_alert(
+def test_ingest_status_orders_close_recon_before_master_warning(
     conn: Connection, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record(conn, missing=CODES[:2])
@@ -267,9 +296,9 @@ def test_ingest_status_appends_after_real_master_alert(
     )
 
     alerts = ingest_status.build(conn, rds, settings)["alerts"]
-    assert [alert["key"] for alert in alerts] == ["master.vendor_unknown", STEP]
-    assert alerts[-1] == {
+    assert [alert["key"] for alert in alerts] == [STEP, "master.vendor_unknown"]
+    assert alerts[0] == {
         "level": "warning",
         "key": STEP,
-        "message": f"{DAY} 17:40 收盘对账：应覆盖 8，已有 6，缺 2（600001.SH、600002.SH）",
+        "message": f"{DAY} 17:40 收盘对账（1 人）：缺 2",
     }

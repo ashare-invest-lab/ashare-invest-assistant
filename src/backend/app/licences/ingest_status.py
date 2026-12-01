@@ -186,8 +186,12 @@ def build(conn: Connection, rds: redis.Redis, settings: Settings) -> dict[str, A
         "freshness": [],
         "licences": licences,
         "licences_truncated": truncated,
-        "alerts": master_alerts(conn, settings.business.securities.master)
-        + close_recon_alerts(conn, now),
+        # §7.9 ④⑧：critical 在前；同级 #31 ② 的键（含 close_recon）排在 master.* 之前
+        "alerts": sorted(
+            close_recon_alerts(conn, now)
+            + master_alerts(conn, settings.business.securities.master),
+            key=lambda a: a["level"] != "critical",
+        ),
     }
 
 

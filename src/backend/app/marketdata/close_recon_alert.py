@@ -32,6 +32,7 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
                 runs.step == STEP,
                 runs.run_date.between(today - dt.timedelta(days=3), today),
                 slot.in_(_LABELS),
+                runs.finished_at <= now,
             )
             .order_by(runs.run_date.desc(), slot.desc())
         )
@@ -51,33 +52,27 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
         return []
     day, latest_slot, _ = rows[0]
     stats = [row.stats for row in rows if row.run_date == day and row.slot == latest_slot]
-    expected = sum(item["expected"] for item in stats)
-    present = sum(item["present"] for item in stats)
     missing = sum(len(item["missing"]) for item in stats)
     first_missing = sum(len(item["first_missing"] or []) for item in stats)
-    suspended = sum(len(item["suspended"]) for item in stats)
-    unavailable = sum(item["unavailable"] == "licence_unavailable" for item in stats)
-    calendar_unknown = any(item["unavailable"] == "calendar_unknown" for item in stats)
-    if not (missing or first_missing or suspended or unavailable or calendar_unknown):
+    excluded = sum(
+        len(item["suspended"])
+        + len(item.get("bj_gate", []))
+        + (item["unavailable"] in {"licence_unavailable", "calendar_unknown"})
+        for item in stats
+    )
+    if not (missing or first_missing or excluded):
         return []
 
-    message = f"{day} {latest_slot} {_LABELS[latest_slot]}：应覆盖 {expected}，已有 {present}"
-    if missing:
-        codes = sorted({code for item in stats for code in item["missing"]})
-        listed = "、".join(codes[:10])
-        if len(codes) > 10:
-            listed += f"等 {len(codes)} 只"
-        if latest_slot == "17:40":
-            message += f"，缺 {missing}（{listed}）"
-        else:
-            filled = sum(len(item["filled"]) for item in stats)
-            message += f"，仍缺 {missing}（{listed}）；17:40 缺 {first_missing}，已补齐 {filled}"
+    message = f"{day} {latest_slot} {_LABELS[latest_slot]}（{len(stats)} 人）："
+    if missing and latest_slot == "17:40":
+        message += f"缺 {missing}"
+    elif missing:
+        filled = sum(len(item["filled"]) for item in stats)
+        message += f"仍缺 {missing}；17:40 缺 {first_missing}，已补齐 {filled}"
     elif first_missing:
-        message += f"，已补齐（17:40 缺 {first_missing}）"
-    if suspended:
-        message += f"；停牌 {suspended}"
-    if unavailable:
-        message += f"；证书不可用 {unavailable} 人"
-    if calendar_unknown:
-        message += "；日历未知"
+        message += f"已补齐（17:40 缺 {first_missing}）"
+    else:
+        message += "无缺口"
+    if excluded:
+        message += f"，单列 {excluded} 项"
     return _warning(message)
