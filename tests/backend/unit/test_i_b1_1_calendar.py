@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -18,6 +19,7 @@ from unittest.mock import Mock
 import pytest
 from app.db.tables.market import raw_payloads, trading_calendar
 from app.ingest import egress, trading_calendar as calendar_ingest
+from app.ingest.upstream import Signal
 from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -26,6 +28,7 @@ pytestmark = pytest.mark.unit
 
 YEARS = (2091, 2092, 2093)
 NEXT_YEAR = 2094
+EMPTY_YEAR = 2095
 LICENCE_ID = uuid.UUID("00000000-0000-4000-8000-000000000101")
 USER_ID = uuid.UUID("00000000-0000-4000-8000-000000000102")
 BODIES = {
@@ -55,7 +58,9 @@ def engine():
         with eng.begin() as conn:
             conn.execute(
                 delete(trading_calendar).where(
-                    trading_calendar.c.date.between(dt.date(2091, 1, 1), dt.date(2094, 12, 31))
+                    trading_calendar.c.date.between(
+                        dt.date(2091, 1, 1), dt.date(EMPTY_YEAR, 12, 31)
+                    )
                 )
             )
             hashes = [
@@ -224,3 +229,113 @@ def test_revision_updates_first_seen_at_and_keeps_raw_versions(engine, monkeypat
             .where(raw_payloads.c.params_hash == hashlib.sha256(b"2093").hexdigest())
         )
         assert raw_count == 2
+
+
+def test_year_path_and_parser_reject_invalid_inputs() -> None:
+    with pytest.raises(ValueError):
+        calendar_ingest.year_path(20951)
+    with pytest.raises(ValueError):
+        calendar_ingest.year_path("2026")  # type: ignore[arg-type]
+    assert calendar_ingest.parse_open_days({"data": ["20910102"]}, year=2091) == [
+        dt.date(2091, 1, 2)
+    ]
+    for bad in ({"x": 1}, "20910102", ["2091-01-02"], ["20910230"], ["20920102"]):
+        with pytest.raises(calendar_ingest.CalendarPayloadError):
+            calendar_ingest.parse_open_days(bad, year=2091)
+
+
+def test_collect_year_uses_direct_egress_when_sender_is_none(engine, monkeypatch):
+    calls: list[dict[str, object]] = []
+
+    def fake_get(**kwargs: object) -> egress.EgressResult:
+        calls.append(kwargs)
+        return egress.EgressResult(status=200, body=[], signal=Signal.OK, transitions=[])
+
+    monkeypatch.setattr(egress, "mairui_get", fake_get)
+    result = calendar_ingest.collect_year(
+        engine,
+        EMPTY_YEAR,
+        lease=None,
+        core=None,
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        secret="",
+        clock=lambda: NOW,
+        sender=None,
+        stop=Path("/nonexistent/STOP"),
+        halt=Path("/nonexistent/HALT"),
+    )
+    assert result.status == "unpublished"
+    assert calls and calls[0]["path"] == f"/tcalendar/list/{EMPTY_YEAR}/"
+
+
+def test_collect_year_raises_on_non_ok(engine, monkeypatch):
+    def fake_get(**_kwargs: object) -> egress.EgressResult:
+        return egress.EgressResult(
+            status=500, body=None, signal=Signal.SERVER_ERROR, transitions=[]
+        )
+
+    monkeypatch.setattr(egress, "mairui_get", fake_get)
+    with pytest.raises(calendar_ingest.CalendarIngestError):
+        calendar_ingest.collect_year(
+            engine,
+            NEXT_YEAR,
+            lease=None,
+            core=None,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+
+
+def test_collect_years_rejects_empty_list(engine) -> None:
+    with pytest.raises(ValueError):
+        calendar_ingest.collect_years(
+            engine, [], lease=None, core=None, licence_id=LICENCE_ID, user_id=USER_ID, secret=""
+        )
+
+
+def test_rolling_years_uses_beijing_year() -> None:
+    at = dt.datetime(2026, 12, 31, 20, 0, tzinfo=dt.UTC)
+    assert calendar_ingest.rolling_years(at) == [2027, 2028]
+
+
+def test_task_wrapper_uses_lease_and_secret(engine, monkeypatch):
+    seen: dict[str, object] = {}
+
+    monkeypatch.setattr(egress, "single_egress", lambda _engine: nullcontext(object()))
+    monkeypatch.setattr(
+        calendar_ingest,
+        "collect_years",
+        lambda *args, **kwargs: seen.update(kwargs) or [],
+    )
+    out = calendar_ingest.task(
+        engine,
+        [EMPTY_YEAR],
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        core=None,
+        clock=lambda: NOW,
+        sender=lambda *a, **k: (200, []),
+        secret_loader=lambda _engine, _licence: "fixture",
+    )
+    assert out == []
+    assert seen["sender"] is not None
+
+
+def test_task_wrapper_rejects_missing_lease(engine, monkeypatch):
+    monkeypatch.setattr(egress, "single_egress", lambda _engine: nullcontext(None))
+    with pytest.raises(calendar_ingest.CalendarIngestError):
+        calendar_ingest.task(
+            engine,
+            [EMPTY_YEAR],
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            core=None,
+            clock=lambda: NOW,
+            secret_loader=lambda _engine, _licence: "fixture",
+        )
