@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from sqlalchemy import column, func, insert, select, tuple_, update, values
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -35,7 +35,11 @@ from app.ingest.tdx_local import AMOUNT_ABS_TOL, AMOUNT_REL_TOL
 from app.reports.service import covered
 from app.schemas.enums import GapReason
 
+if TYPE_CHECKING:
+    from app.marketdata.daily_bars_recovery import OwnerTarget
+
 DAILY_BARS_FETCH: str = "daily_bars_fetch"
+DAILY_BARS_RECOVER: str = "daily_bars_recover"
 DELIVERY_DAY: ContextVar[dt.date | None] = ContextVar("daily_bars_delivery_day", default=None)
 UPSERT_BATCH_ROWS: Final[int] = 1000
 UPSERT_PARAMS_PER_ROW: Final[int] = 14
@@ -852,6 +856,72 @@ def _validate_task_args(
     ):
         raise ValueError("window_trading_days must be a positive integer")
     return day, uid
+
+
+def daily_bars_recover_task(
+    settings: Settings, trade_date: str, user_id: str, codes: list[str], recovery: str,
+    *, approved_scope: str | None = None, frozen_targets: dict[str, OwnerTarget] | None = None,
+    max_calls: int | None = None, approved_on: str | None = None,
+) -> int:
+    from app.ingest import daily_bars as ingest
+    from app.ingest import daily_lists
+    from app.ingest.daily_bars_plan import BEIJING
+    from app.marketdata import daily_bars_outbox
+    from app.marketdata import daily_bars_recovery as rules
+    from app.workers.jobs import _engine
+
+    unapproved = daily_bars_outbox.RECOVERY_APPROVED_AT.get() is None
+    day, uid = _validate_task_args(trade_date, user_id, 1)
+    if uid is None:
+        raise ValueError("user_id is required for recovery")
+    if settings.daily_bars_source != "mairui":
+        raise ValueError("recovery requires the mairui outbox")
+    if (
+        not isinstance(codes, list) or not codes
+        or any(not isinstance(code, str) or not code for code in codes)
+    ):
+        raise ValueError("codes must be a nonempty list of nonempty strings")
+    if not isinstance(recovery, str) or not recovery:
+        raise ValueError("recovery tag is required")
+    if (
+        day != rules.DAY or recovery != rules.TAG or not isinstance(frozen_targets, dict)
+        or approved_scope != rules.digest(day, recovery, frozen_targets)
+        or type(max_calls) is not int or not 0 < len(set(codes)) <= max_calls
+    ):
+        return 0
+    target = frozen_targets.get(str(uid))
+    if (
+        not isinstance(target, dict) or not isinstance(target.get("licence_id"), str)
+        or not isinstance(target.get("codes"), list)
+        or not all(isinstance(code, str) for code in target["codes"])
+        or not set(codes) <= set(target["codes"])
+    ):
+        return 0
+    approval = {
+        "approved_scope": approved_scope, "frozen_targets": frozen_targets,
+        "max_calls": max_calls, "approved_on": approved_on,
+    }
+    with _engine(settings).begin() as conn:
+        def blocked() -> bool:
+            now = daily_bars_outbox.utcnow()
+            return (
+                approved_on != now.astimezone(BEIJING).date().isoformat()
+                or daily_lists.STOP.exists() or ingest.HALT.exists() or ingest.ROUTINE_HALT.exists()
+                or rules.window_issue(conn, day, now) is not None
+                or not conn.scalar(select(trading_calendar.c.is_open).where(
+                    trading_calendar.c.date == day
+                ))
+            )
+
+        if not unapproved and blocked():
+            return 0
+        daily_bars_outbox.enqueue(
+            conn, trade_date=day, user_id=uid, window_trading_days=1,
+            batch_kind="backfill", codes=codes, recovery=recovery, approval=approval,
+        )
+        if not unapproved and blocked():
+            raise DeliveryExpiredError
+    return 0
 
 
 def daily_bars_fetch_task(

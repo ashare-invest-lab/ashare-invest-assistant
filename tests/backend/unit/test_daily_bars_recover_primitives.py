@@ -13,7 +13,6 @@ from uuid import UUID
 import pytest
 from sqlalchemy import delete, insert, select, update
 
-from app.cli import __main__ as cli
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars
@@ -35,15 +34,14 @@ c2_world = c2.world
 plan = planning.plan
 
 
-def test_recovery_execution_entrypoints_are_closed(capsys: pytest.CaptureFixture[str]) -> None:
-    """尚未开放恢复执行入口。帮助输出只经过参数解析。"""
-    with pytest.raises(SystemExit) as exc:
-        cli.main(["daily-bars-recover", "--help"])
-    assert exc.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "--trade-date" in help_text
-    assert "--apply" not in help_text
-    assert "daily_bars_recover" not in jobs.TASKS
+@pytest.mark.parametrize(("flags", "reason"), [
+    ((), "approval_required"),
+    (("--approved-scope", "0" * 64, "--max-calls", "3"), "scope_changed"),
+])
+def test_recovery_execution_entrypoints_are_closed(plan, capsys, flags, reason):
+    assert "daily_bars_recover" in jobs.TASKS
+    output, _ = planning._run(plan, capsys, "--apply", *flags, result=1)
+    assert f"refused: {reason}" in output.splitlines()
 
 
 def test_routine_enqueue_and_wakeup_match_main(world: SimpleNamespace) -> None:

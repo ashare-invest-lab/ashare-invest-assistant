@@ -30,7 +30,10 @@ def delayed_until(
     return None
 
 
-def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None:
+def delay(
+    client: redis.Redis, args: dict[str, Any], until: dt.datetime,
+    *, approved_at: str | None = None,
+) -> None:
     # Stable member: repeated polls or Redis failures never multiply wakeups.
     args = {
         "user_id": None,
@@ -45,4 +48,6 @@ def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None
 
         fields = ("trade_date", "user_id", "codes", "recovery", *APPROVAL_FIELDS)
         body.update(task="daily_bars_recover", args={k: args[k] for k in fields if k in args})
+        if approved_at is not None:
+            body["approved_at"] = approved_at
     client.zadd("jobs:delayed", {json.dumps(body, sort_keys=True): until.timestamp()})

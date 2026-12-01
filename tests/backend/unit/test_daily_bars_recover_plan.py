@@ -26,6 +26,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
+from app.ingest import daily_lists
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_bars_routine import ITEMS
 from app.marketdata import daily_bars as market
@@ -84,6 +85,9 @@ def plan(c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator
         )
     _enqueue(world, world.grant)
     monkeypatch.setattr(fetcher, "daily_universe", market.daily_universe)
+    monkeypatch.setattr(daily_lists, "STOP", world.root / "STOP")
+    for flag in ("HALT", "ROUTINE_HALT"):
+        monkeypatch.setattr(fetcher, flag, world.root / getattr(fetcher, flag).name)
     world.blocked = Mock()
     for attribute, guard in (
         ("app.workers.jobs._redis", world.blocked.worker_redis),
@@ -103,16 +107,17 @@ def plan(c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator
 def _run(
     world: SimpleNamespace,
     capsys: pytest.CaptureFixture[str],
-    *,
+    *flags: str,
     result: int = 0,
 ) -> tuple[str, dict[str, str]]:
     before = c2.facts(world)
     task_registry = jobs.TASKS.copy()
     status = cli.COMMANDS["daily-bars-recover"](
-        ["--trade-date", str(DAY)], now=SCAN, settings=world.settings
+        ["--trade-date", str(DAY), *flags], now=SCAN, settings=world.settings
     )
     output = capsys.readouterr().out
     assert before == c2.facts(world)
+    assert world.calls == []
     assert world.blocked.mock_calls == []
     assert task_registry == jobs.TASKS
     assert status == result, output
@@ -121,19 +126,13 @@ def _run(
     return output, dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
 
 
-def test_recovery_has_only_read_only_entrypoint(capsys: pytest.CaptureFixture[str]) -> None:
-    assert {name for name in cli.COMMANDS if name.startswith("daily-bars-recover")} == {
-        "daily-bars-recover"
-    }
-    assert {name: task for name, task in jobs.TASKS.items() if name.startswith("daily_bars")} == {
-        market.DAILY_BARS_FETCH: market.daily_bars_fetch_task
-    }
-    with pytest.raises(SystemExit) as exit_info:
-        cli.main(["daily-bars-recover", "--help"])
-    assert exit_info.value.code == 0
-    help_text = capsys.readouterr().out
-    assert "--trade-date" in help_text
-    assert "--apply" not in help_text
+def test_recovery_has_only_read_only_entrypoint(
+    plan: SimpleNamespace, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    readonly = plan.engine.execution_options(postgresql_readonly=True)
+    monkeypatch.setattr(jobs, "_engine", lambda _: readonly)
+    _, fields = _run(plan, capsys)
+    assert fields["requested_calls"] == "3"
 
 
 def _bar(code: str, day: dt.date = DAY) -> market.DailyBar:

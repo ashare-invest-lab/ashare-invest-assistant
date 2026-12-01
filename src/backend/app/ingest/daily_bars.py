@@ -58,6 +58,7 @@ HALT = Path("/run/aia/state/halt/mairui-daily-bars.HALTED")
 ROUTINE_HALT = HALT.with_name("mairui-daily-bars-routine.HALTED")
 # 日 K 回执与日 K outbox 共用。
 KIND = "mairui_daily_bars"
+RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -201,6 +202,10 @@ class ResponseStopError(DailyHaltError):
     def hard(self) -> bool:
         return self.signal in {Signal.UNKNOWN_RESPONSE, Signal.INVALID, Signal.NOT_ENTITLED,
                                Signal.CLIENT_ERROR, Signal.SERVER_ERROR}
+
+
+class PageAlreadyReadyError(Exception):
+    """Recovery's final check found the requested close before reserving HTTP."""
 
 
 class _SendChecks(TypedDict, total=False):
@@ -575,6 +580,7 @@ def fetch_mairui_daily_bars(
         return 0
 
     cap = budget.cap or 0
+    approval_issue = None
     batch_halted = expired = False
     response_stop = None
     window_deferred = False
@@ -605,7 +611,16 @@ def fetch_mairui_daily_bars(
                 if exc.signal == Signal.DATA_MISSING:
                     code_missing += sum(start <= day <= end for day in days)
                 break
+            except PageAlreadyReadyError:
+                ready.add(code)
+                break
             except DailyBarsPlanError as exc:
+                if str(exc) in {
+                    "daily_bars_recovery_scope_changed", "daily_bars_recovery_cap_exceeded",
+                    RECOVERY_STOPPED,
+                }:
+                    approval_issue = str(exc)
+                    break
                 if str(exc) != "daily_bars_batch_expired":
                     raise
                 expired = True
@@ -698,6 +713,9 @@ def fetch_mairui_daily_bars(
         if code_missing:
             missing += code_missing
             issues.append(f"daily_bars_missing:{code}")
+        if approval_issue:
+            issues.append(approval_issue)
+            break
         if window_deferred:
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
@@ -740,7 +758,7 @@ def fetch_mairui_daily_bars(
     stats = _empty_stats(
         user_id,
         window_trading_days,
-        codes=len(codes) + len(ready),
+        codes=len(set(codes) | ready),
         inserted=written,
         unchanged=upsert.unchanged if bars else 0,
         conflicts=upsert.conflicts if bars else 0,
@@ -758,12 +776,12 @@ def fetch_mairui_daily_bars(
         trade_date,
         user_id,
         window_trading_days,
-        status="failed" if expired else run_status,
+        status="failed" if expired or approval_issue else run_status,
         error="daily_bars_batch_expired"
         if expired
         else str(response_stop)
         if response_stop
-        else None,
+        else approval_issue,
         stats=stats,
     )
     return written
