@@ -36,6 +36,7 @@ from app.config import Settings
 from app.db.tables.licences import data_licence_events
 from app.db.tables.ops import ingest_leases, ingest_request_log
 from app.licences import service
+from app.marketdata.close_recon_alert import close_recon_alerts
 from app.master.alerts import master_alerts
 from app.schemas.enums import DataLicenceStatus, IngestHealth
 
@@ -185,7 +186,8 @@ def build(conn: Connection, rds: redis.Redis, settings: Settings) -> dict[str, A
         "freshness": [],
         "licences": licences,
         "licences_truncated": truncated,
-        "alerts": master_alerts(conn, settings.business.securities.master),
+        "alerts": master_alerts(conn, settings.business.securities.master)
+        + close_recon_alerts(conn, now),
     }
 
 
