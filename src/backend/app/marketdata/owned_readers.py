@@ -15,6 +15,7 @@ from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import trading_calendar
 from app.marketdata.daily_finality import BEIJING
 from app.marketdata.datasets import Dataset, dataset_identities, unavailable_reason
+from app.marketdata.owned_fund_flow_versions import select_fund_flow_versions
 from app.marketdata.security_types import GAP_KEYS, dataset_gap_reason
 from app.marketdata.subresource_read import SecurityIdentity
 from app.schemas.enums import (
@@ -282,7 +283,7 @@ def _empty_versions(
     return ()
 
 
-_fund_flow_source: VersionSource[FlowWindow, FundFlowVersion] = _empty_versions
+_fund_flow_source: VersionSource[FlowWindow, FundFlowVersion] = select_fund_flow_versions
 _financial_source: VersionSource[FinancialWindow, FinancialVersion] = _empty_versions
 
 
@@ -497,22 +498,34 @@ def _flow_day(row: FundFlowVersion, as_of: dt.datetime, gaps: list[ReadGap]) -> 
     evidence: dict[str, ObservationEvidence] = {}
     at = max(row.first_seen_at, row.available_at, row.fetched_at)
     prefix = f"fund_flows.{row.trade_date}"
-    for field_name, keys in _FLOW_COMPONENTS.items():
-        buy, sell = (
-            _normalise(row.values.get(key), "yuan", as_of, f"{prefix}.{key}", gaps) for key in keys
+    units = _FLOW_OPTIONAL
+    if "main_net" in row.values:
+        # The version table supplies qualified net values in yuan, including explicit nulls.
+        units = {
+            **_FLOW_OPTIONAL,
+            "main_net": "yuan",
+            "large_net": "yuan",
+            "super_large_net": "yuan",
+        }
+    else:
+        for field_name, keys in _FLOW_COMPONENTS.items():
+            buy, sell = (
+                _normalise(row.values.get(key), "yuan", as_of, f"{prefix}.{key}", gaps)
+                for key in keys
+            )
+            values[field_name] = buy - sell if buy is not None and sell is not None else None
+            if values[field_name] is not None:
+                dependencies = (t for key in keys for t in row.values[key].dependency_available_at)
+                seen = max((at, *dependencies))
+                evidence[field_name] = _evidence(row, row.trade_date, seen, "yuan")
+        large, super_large = values["large_net"], values["super_large_net"]
+        values["main_net"] = (
+            large + super_large if large is not None and super_large is not None else None
         )
-        values[field_name] = buy - sell if buy is not None and sell is not None else None
-        if values[field_name] is not None:
-            seen = max((at, *(t for key in keys for t in row.values[key].dependency_available_at)))
-            evidence[field_name] = _evidence(row, row.trade_date, seen, "yuan")
-    large, super_large = values["large_net"], values["super_large_net"]
-    values["main_net"] = (
-        large + super_large if large is not None and super_large is not None else None
-    )
-    if values["main_net"] is not None:
-        seen = max(item.available_at for item in evidence.values())
-        evidence["main_net"] = _evidence(row, row.trade_date, seen, "yuan")
-    for field_name, unit in _FLOW_OPTIONAL.items():
+        if values["main_net"] is not None:
+            seen = max(item.available_at for item in evidence.values())
+            evidence["main_net"] = _evidence(row, row.trade_date, seen, "yuan")
+    for field_name, unit in units.items():
         raw = row.values.get(field_name)
         if raw is not None:
             values[field_name] = _normalise(raw, unit, as_of, f"{prefix}.{field_name}", gaps)
@@ -522,9 +535,9 @@ def _flow_day(row: FundFlowVersion, as_of: dt.datetime, gaps: list[ReadGap]) -> 
     return FundFlowDay(
         row.trade_date,
         amount=values.get("amount"),
-        main_net=values["main_net"],
-        super_large_net=super_large,
-        large_net=large,
+        main_net=values.get("main_net"),
+        super_large_net=values.get("super_large_net"),
+        large_net=values.get("large_net"),
         medium_net=values.get("medium_net"),
         small_net=values.get("small_net"),
         main_net_pct=values.get("main_net_pct"),

@@ -155,8 +155,8 @@ expect_attr_early "aia_maint 在 app/ops/market 无任何表级 SELECT/INSERT/UP
   "SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','TRUNCATE','REFERENCES','TRIGGER']) p WHERE n.nspname IN ('app','ops','market') AND c.relkind IN ('r','p','v','m','f') AND has_table_privilege('aia_maint', c.oid, p))"
 expect_attr_early "aia_maint 无序列权限、无默认权限" \
   "SELECT NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname IN ('app','ops','market') AND CASE WHEN c.relkind = 'S' THEN has_sequence_privilege('aia_maint', c.oid, 'USAGE,SELECT,UPDATE') ELSE false END) AND NOT EXISTS (SELECT 1 FROM pg_default_acl d, aclexplode(d.defaclacl) a WHERE a.grantee = 'aia_maint'::regrole)"
-expect_attr_early "aia_maint 在 market 只可读 source_licence_id" \
-  "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'market' AND c.relkind IN ('r','p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'source_licence_id' AND has_column_privilege('aia_maint', c.oid, a.attnum, 'SELECT'))"
+expect_attr_early "aia_maint 在 market 只读现有归属列和 0046 清闩所需日历列" \
+  "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'market' AND c.relkind IN ('r','p') AND a.attnum > 0 AND NOT a.attisdropped AND a.attname <> 'source_licence_id' AND NOT (c.relname = 'trading_calendar' AND a.attname IN ('date', 'is_open') AND to_regprocedure('ops.daily_bars_halt_clear(text,uuid,integer)') IS NOT NULL) AND has_column_privilege('aia_maint', c.oid, a.attnum, 'SELECT'))"
 expect_denied aia_maint "INSERT INTO app.users (username, password_hash, role, status) VALUES ('t_o11_denied', 'x', 'user', 'purging')"
 expect_denied aia_maint "INSERT INTO app.trades DEFAULT VALUES"
 expect_denied aia_maint "TRUNCATE ops.pending_file_purges"
@@ -549,4 +549,55 @@ fi
 
 [ "$(own -c "SELECT count(*) FROM app.users WHERE username LIKE 't\_o11\_%'")" = 0 ] \
   || { echo "FAIL 仍有 t_o11_ 探针用户残留"; fail=1; }
+
+# G-BE-HALTCLR-PERM：探针不匹配任何数据，函数只检查调用权限。
+halt_clear_fn='ops.daily_bars_halt_clear(text,uuid,integer)'
+halt_unfreeze_fn='ops.daily_bars_halt_clear_unfreeze(text,uuid)'
+halt_relatch_fn='ops.daily_bars_halt_relatch(text,uuid,text)'
+halt_relatch_audit='app.daily_bars_halt_relatch_audit'
+halt_clear_audit='app.daily_bars_halt_clear_audit'
+halt_clear_freeze='app.daily_bars_halt_clear_freeze'
+halt_clear_objects="ARRAY[
+  to_regprocedure('$halt_clear_fn')::oid,
+  to_regprocedure('$halt_unfreeze_fn')::oid,
+  to_regprocedure('$halt_relatch_fn')::oid,
+  to_regclass('$halt_clear_audit')::oid,
+  to_regclass('$halt_clear_freeze')::oid,
+  to_regclass('$halt_relatch_audit')::oid
+]"
+if [ "$(own -c "SELECT array_position($halt_clear_objects, NULL) IS NULL")" = t ]; then
+  expect_denied aia_maint "UPDATE app.daily_bars_outbox SET status = 'failed' WHERE false"
+  expect_denied aia_maint "UPDATE app.daily_bars_outbox SET error_code = NULL WHERE false"
+  expect_denied aia_maint "INSERT INTO app.pipeline_runs (kind) SELECT 'daily_batch' WHERE false"
+  expect_ok aia_maint "SELECT date, is_open FROM market.trading_calendar WHERE false"
+  expect_attr "aia_maint 对 outbox 无列 UPDATE，对 pipeline_runs 无列 INSERT" \
+    "SELECT NOT has_any_column_privilege('aia_maint', 'app.daily_bars_outbox', 'UPDATE') AND NOT has_any_column_privilege('aia_maint', 'app.pipeline_runs', 'INSERT')"
+  expect_attr "清闩仅有三参入口" \
+    "SELECT count(*) = 1 FROM pg_catalog.pg_proc p WHERE p.pronamespace = to_regnamespace('ops') AND p.proname = 'daily_bars_halt_clear'"
+  for entry in "$halt_clear_fn" "$halt_unfreeze_fn" "$halt_relatch_fn"; do
+    expect_attr "aia_maint 可执行 $entry" \
+      "SELECT has_function_privilege('aia_maint', '$entry'::regprocedure, 'EXECUTE')"
+    for role in aia_api aia_ingest public pg_read_all_stats; do
+      expect_attr "$role 无 $entry EXECUTE" \
+        "SELECT NOT has_function_privilege('$role', '$entry'::regprocedure, 'EXECUTE')"
+    done
+    expect_attr "$entry 使用受限 SECURITY DEFINER 属主与固定 search_path" \
+      "SELECT p.prosecdef AND r.rolname = 'aia_halt_clear_owner' AND NOT r.rolsuper AND NOT r.rolcanlogin AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.oid = '$entry'::regprocedure"
+  done
+  for log_table in "$halt_clear_audit" "$halt_clear_freeze" "$halt_relatch_audit"; do
+    expect_denied aia_maint "SELECT * FROM $log_table WHERE false"
+    expect_attr "aia_halt_clear_owner 可读写追加到 $log_table" \
+      "SELECT has_table_privilege('aia_halt_clear_owner', '$log_table', 'SELECT') AND has_table_privilege('aia_halt_clear_owner', '$log_table', 'INSERT')"
+    for role in aia_api aia_ingest aia_maint public; do
+      expect_attr "$role 无 $log_table 表级和列级权限" \
+        "SELECT NOT has_table_privilege('$role', '$log_table', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') AND NOT has_any_column_privilege('$role', '$log_table', 'SELECT, INSERT, UPDATE, REFERENCES')"
+    done
+  done
+elif [ "$(own -c "SELECT to_regprocedure('$halt_clear_fn') IS NULL AND to_regprocedure('$halt_unfreeze_fn') IS NULL AND to_regprocedure('$halt_relatch_fn') IS NULL AND NOT EXISTS (SELECT FROM public.alembic_version WHERE substring(version_num from '^[0-9]+')::numeric >= 46)")" = t ]; then
+  echo "OK   日线维护函数不存在（未到 0046），跳过"
+else
+  echo "FAIL 0046 清闩和解冻的函数或审计表不全"
+  fail=1
+fi
+
 exit "$fail"

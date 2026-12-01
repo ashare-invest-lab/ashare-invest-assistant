@@ -17,7 +17,7 @@ from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from threading import Lock
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from sqlalchemy import Engine
 
@@ -136,16 +136,22 @@ def _sensitive_text(body: str, redaction: re.Pattern[str]) -> bool:
                 return True
         if separator and _SENSITIVE_FIELD.search(token):
             return True
-    for _ in range(3):
-        if "\\" not in body:
+    for _ in range(8):
+        if "\\" not in body and "%" not in body:
             break
-        decoded = _TEXT_ESCAPE.sub(_decode_text_escape, body)
+        decoded = unquote(_TEXT_ESCAPE.sub(_decode_text_escape, body))
         if decoded == body:
             break
         # Combine surrogate pairs emitted by separate escapes before matching.
         body = decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
         if redaction.search(body) or _has_sensitive_text_member(body):
             return True
+    else:
+        # Treat text that still needs decoding after eight rounds as sensitive.
+        if "\\" in body or "%" in body:
+            decoded = unquote(_TEXT_ESCAPE.sub(_decode_text_escape, body))
+            if decoded != body:
+                return True
     return False
 
 
