@@ -2,11 +2,12 @@ import { labelOf } from '../../lib/explanations';
 import { additionalSignalInstances } from '../../lib/signalEvents';
 import { useMemo } from 'react';
 import type { Time } from 'lightweight-charts';
+import { ApiError } from '../../api/client';
 import { useBars, useCandidateSignals, useSecuritySignals } from '../../api/queries';
 import { useBarsWindow } from '../../api/marketQueries';
 import { chartStops, markerSignals } from './chartStops';
 import { securityTypeOf, type Suggestion, type TerminalRow } from '../../api/types';
-import { DataStatusTag } from '../../components/common';
+import { DataStatusTag, GapNote } from '../../components/common';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
@@ -31,6 +32,10 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   // T-F21：日 K 按窗口加载（先 120 根，向左拖到边缘再按 before 取更早一页）
   const daily = useBarsWindow(code, 'd', 120);
   const minute = useBars(code, '1m');
+  const minuteNotFound = minute.error instanceof ApiError && minute.error.status === 404;
+  const minuteData = minuteNotFound ? undefined : minute.data;
+  const minuteStatus = minuteData?.data_status;
+  const showMinuteStatus = minuteStatus === 'stale' || minuteStatus === 'partial' || minuteStatus === 'unavailable';
   const cs = useCandidateSignals(code);
 
   const klineMarkers = useMemo<ChartMarker[]>(
@@ -38,7 +43,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
     [cs.data],
   );
   // v0.2.3 #16：交易日取 /terminal.trade_date，不再从行情时间截取
-  const minuteTradeDate = minute.data?.items[0]?.t.slice(0, 10);
+  const minuteTradeDate = minuteData?.items[0]?.t.slice(0, 10);
   const tradeDate = serverTradeDate ?? minuteTradeDate ?? null;
   const events = useSecuritySignals(code, tradeDate);
   const chartTradeDate = minuteTradeDate ?? tradeDate;
@@ -54,7 +59,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
 
   if (!row) return <div className="loading-box">请选择左侧的一只证券</div>;
   const q = row.quote;
-  const pre = minute.data?.pre_close ?? null;
+  const pre = minuteData?.pre_close ?? null;
   const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined, staleThresholdS };
   const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
   const closeTag = q ? quoteCloseTag(row.data_status, q.t, row.data_as_of, freshness) : null;
@@ -77,7 +82,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
             {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteClockText(quoteTime)}</span> : null}
           </>
         ) : <span className="muted">无实时行情</span>}
-        <DataStatusTag status={displayStatus} asOf={row.data_as_of} gaps={minute.data?.gaps} />
+        <DataStatusTag status={displayStatus} asOf={row.data_as_of} gaps={minuteData?.gaps} />
       </div>
       <div className="chart-title">
         日 K（{daily.first?.adjust === 'none' ? '不复权，前复权数据不可用已回落' : '前复权'}）<span className="muted small">　▲/▼ = 候选信号标记（策略简称 + 动作）</span>
@@ -92,12 +97,21 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
           <KlineChart bars={daily.bars} markers={klineMarkers} stopLoss={stops?.stopLoss} takeProfit={stops?.takeProfit} viewKey={`${code}${daily.first.adjust === 'none' ? ':none' : ''}`} onReachStart={daily.loadOlderAuto} />
         ) : <div className="chart-empty">{daily.isError ? '日 K 加载失败' : '加载中…'}</div>}
       </div>
-      <div className="chart-title">分时（不复权 · 黄线 = 均价 · 点线 = 昨收）<span className="muted small">　● = 盘中规则事件</span></div>
-      {minute.data ? <IntradayChartCaption bars={minute.data.items} securityType={securityTypeOf(row)} /> : null}
+      <div className="chart-title">
+        分时（不复权 · 黄线 = 均价 · 点线 = 昨收）<span className="muted small">　● = 盘中规则事件</span>
+        {showMinuteStatus ? <span data-testid="min1-status"> <DataStatusTag status={minuteStatus} asOf={minuteData?.data_as_of} /></span> : null}
+      </div>
+      {minuteData ? <IntradayChartCaption bars={minuteData.items} securityType={securityTypeOf(row)} /> : null}
+      {minuteData && minuteData.gaps.length > 0 ? (
+        <div className="chart-title">
+          <GapNote status={minuteData.data_status} gaps={minuteData.gaps} asOf={minuteData.data_as_of} testId="chart-gap-note" />
+        </div>
+      ) : null}
       <div className="chart-wrap intraday">
-        {minute.data ? (
-          <IntradayChart bars={minute.data.items} preClose={minute.data.pre_close} allMinutes={minutes} markers={intradayMarkers} empty={min1EmptyText(minute.data.gaps[0])} />
-        ) : <div className="chart-empty">{minute.isError ? '分时加载失败' : '加载中…'}</div>}
+        {minuteData ? (
+          <IntradayChart bars={minuteData.items} preClose={minuteData.pre_close} allMinutes={minutes} markers={intradayMarkers} empty={min1EmptyText(minuteData.gaps[0])} />
+        ) : minute.isError ? <div className="chart-empty" data-testid="min1-error">分时加载失败</div>
+          : <div className="chart-empty">加载中…</div>}
       </div>
       <div style={{ height: 6, flex: 'none' }} />
     </>
