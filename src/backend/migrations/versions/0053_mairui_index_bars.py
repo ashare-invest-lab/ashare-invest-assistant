@@ -4,8 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-# Placeholder retains the parent's numeric prefix for the existing ACL gate.
-revision = "0046_m4_placeholder"
+revision = "0053"
 down_revision = "0046"
 branch_labels = None
 depends_on = None
