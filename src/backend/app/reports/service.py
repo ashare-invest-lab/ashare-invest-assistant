@@ -11,16 +11,16 @@ from typing import Any
 
 from sqlalchemy import Connection, func, insert, or_, select, text, update
 
-from app.aggregates import market_overview
+from app.aggregates import market_overview, pnl_day
 from app.aggregates.service import select_account
-from app.api.v1.portfolio import _account, _ledger_as_of
+from app.api.v1.portfolio import _account, _ledger_as_of, previous_open_day
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_runs, suggestions
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import final_daily_bar_clause, is_final_daily_bar
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import DailyReport
 from app.schemas.enums import GapReason
@@ -224,10 +224,15 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         )
     report_account = None
     used_times: list[dt.datetime] = []
-    if account and (positions or account.cash is not None):
+    if identifier is not None and account and (positions or account.cash is not None):
+        from app.marketdata.daily_bars import TDX_LOCAL_SOURCE
+        from app.marketdata.daily_snapshot import active_licence_id
+
         # Same daily-close > broker-reference > cost valuation as /portfolio,
         # bounded by the immutable report's actual knowledge time.
+        licence_id = active_licence_id(conn, user_id, now) if positions else None
         values: list[Decimal] = []
+        pnl_positions: list[tuple[Decimal, dt.datetime | None]] = []
         account_times: list[dt.datetime] = []
         computable = True
         used_cost_estimate = False
@@ -255,14 +260,31 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 if bar
                 else None
             )
+            is_final_close = False
             if bar and close_at is not None and close_at <= now:
                 price, price_at = Decimal(bar.close), close_at
+                is_final_close = (
+                    bar.trade_date == date
+                    and bar.is_suspended is False
+                    and is_final_daily_bar(date, bar.fetched_at)
+                    and (
+                        bar.source == TDX_LOCAL_SOURCE
+                        or (
+                            bar.source == "mairui"
+                            and licence_id is not None
+                            and bar.source_licence_id == licence_id
+                        )
+                    )
+                )
             else:
                 price, price_at = position.price, position.price_at
             if price_at is not None and price_at > now:
                 price = None
             if price is not None and code in master:
-                values.append(position.qty * price)
+                position_value = position.qty * price
+                values.append(position_value)
+                if is_final_close:
+                    pnl_positions.append((position_value, price_at))
                 if price_at is not None:
                     account_times.append(price_at)
             elif position.cost_known:
@@ -309,7 +331,19 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 account_times.append(ledger_at)
             report_account["data_as_of"] = min(account_times).isoformat() if account_times else None
             used_times.extend(account_times)
-            gaps.append(_gap("account.pnl_day", "缺上日持仓/前收净值；日盈亏保持null。"))
+        if len(pnl_positions) != len(positions):
+            gaps.append(_gap("account.pnl_day", "部分持仓缺少当日收盘价，日盈亏不计算。"))
+        elif report_account is not None:
+            day_pnl, day_gap = pnl_day.account_pnl_day(
+                conn, user_id, identifier, date, now, account.cash, pnl_positions, previous_open_day
+            )
+            if day_pnl is not None:
+                rounded = day_pnl.quantize(Decimal("0.01"))
+                report_account["pnl_day"] = format(abs(rounded) if rounded == 0 else rounded, "f")
+            if day_gap is not None:
+                gaps.append(
+                    {"key": day_gap.key, "reason": day_gap.reason.value, "message": day_gap.message}
+                )
     if report_account is None:
         gaps.append(_gap("account", "无账户/持仓现金数据，或估值整体不可计算。"))
     from app.aggregates.reconciliation import read as read_reconciliation

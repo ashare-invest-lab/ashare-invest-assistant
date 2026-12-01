@@ -17,8 +17,17 @@ from sqlalchemy import Connection, Engine, create_engine, insert, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
+from app.aggregates import pnl_day
+from app.api.v1.portfolio import _Acc, _Pos, previous_open_day
 from app.config import Settings
 from app.db.base import SCHEMAS, metadata
+from app.db.tables.accounts import (
+    accounts,
+    broker_position_snapshot_items,
+    broker_position_snapshots,
+    cash_movements,
+    import_batches,
+)
 from app.db.tables.licences import VIEW_COLUMNS, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import daily_reports, pipeline_runs
@@ -26,7 +35,8 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.marketdata import daily_snapshot
-from app.reports import comparison, service
+from app.reports import comparison, dimensions, service
+from app.schemas.enums import Dimension
 from app.workers import daily
 
 DAY = dt.date(2020, 1, 2)
@@ -318,3 +328,171 @@ def test_market_gap_reports_coverage_without_calculating_breadth(
     assert body["market"]["gaps"][0]["key"] == "market.breadth"
     if observed == len(CODES):
         assert "未达" not in body["market"]["gaps"][0]["message"]
+
+
+@pytest.fixture
+def pnl_world(world: Connection) -> Connection:
+    previous = DAY - dt.timedelta(days=1)
+    previous_at = at(17, 20) - dt.timedelta(days=1)
+    account_id = world.execute(
+        insert(accounts).values(user_id=OWNER, name="虚构账户").returning(accounts.c.id)
+    ).scalar_one()
+    world.execute(insert(trading_calendar).values(date=previous, is_open=True))
+    for version, stamp, cash in [(1, previous_at, 1000), (2, at(17, 20), 1050)]:
+        batch_id = world.execute(
+            insert(import_batches)
+            .values(user_id=OWNER, account_id=account_id, kind="positions", status="committed")
+            .returning(import_batches.c.id)
+        ).scalar_one()
+        snapshot_id = world.execute(
+            insert(broker_position_snapshots)
+            .values(
+                account_id=account_id,
+                import_batch_id=batch_id,
+                version_no=version,
+                cash_balance=cash,
+                as_of=stamp,
+                created_at=stamp,
+            )
+            .returning(broker_position_snapshots.c.id)
+        ).scalar_one()
+        world.execute(
+            insert(broker_position_snapshot_items).values(
+                snapshot_id=snapshot_id,
+                security_code=CODES[0],
+                quantity=101,
+                broker_cost_price=9,
+            )
+        )
+    cash_batch = world.execute(
+        insert(import_batches)
+        .values(
+            user_id=OWNER,
+            account_id=account_id,
+            kind="cash_movements",
+            status="committed",
+            coverage_from=DAY,
+            coverage_to=DAY,
+            coverage_source="declared",
+        )
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    world.execute(
+        insert(cash_movements).values(
+            account_id=account_id,
+            import_batch_id=cash_batch,
+            kind="deposit",
+            amount=50,
+            occurred_at=at(10, 0),
+        )
+    )
+    return world
+
+
+def test_report_pnl_day_uses_previous_close_and_net_flow(pnl_world: Connection) -> None:
+    # Isolated test database only. Both bars and account records are synthetic fixtures.
+    pnl_world.execute(
+        insert(daily_bars).values(
+            code=CODES[0],
+            trade_date=DAY - dt.timedelta(days=1),
+            open=10,
+            high=11,
+            low=10,
+            close=Decimal("10.1234"),
+            volume=100,
+            source="mairui",
+            source_licence_id=LICENCE,
+            is_suspended=False,
+            fetched_at=at(17, 20) - dt.timedelta(days=1),
+        )
+    )
+    body = report_body(pnl_world)
+    assert body["account"]["pnl_day"] == "88.54"
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+
+
+def test_report_pnl_day_keeps_algorithm_gap_without_previous_close(pnl_world: Connection) -> None:
+    body = report_body(pnl_world)
+    assert body["account"]["pnl_day"] is None
+    assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
+        {
+            "key": "account.pnl_day",
+            "reason": "no_source",
+            "message": "部分持仓缺少上一交易日的合格收盘价。",
+        }
+    ]
+
+
+@pytest.mark.parametrize("fetched_at", [at(17, 10), at(14, 59), None])
+def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
+    monkeypatch: pytest.MonkeyPatch, fetched_at: dt.datetime | None
+) -> None:
+    conn = MagicMock()
+    code = CODES[0]
+    bar = (
+        SimpleNamespace(
+            trade_date=DAY,
+            open=10,
+            high=11,
+            low=10,
+            close=11,
+            source="mairui",
+            source_licence_id=LICENCE,
+            is_suspended=False,
+            fetched_at=fetched_at,
+        )
+        if fetched_at is not None
+        else None
+    )
+    conn.execute.return_value.__iter__.return_value = [SimpleNamespace(code=code, name="虚构证券")]
+    conn.execute.return_value.first.side_effect = [bar, None]
+    conn.execute.return_value.scalar_one_or_none.return_value = None
+    account_id = uuid.UUID(int=104)
+    now = at(18, 0)
+    cash = Decimal("1000")
+    account = _Acc(cash=cash, positions={code: _Pos(qty=Decimal(100), cost_total=Decimal(900))})
+    calculate = Mock(return_value=(Decimal("-0.004"), None))
+    empty_dimensions = [
+        {
+            "dimension": dimension.value,
+            "facts": [],
+            "feature_refs": [],
+            "data_status": "unavailable",
+            "data_as_of": None,
+            "gaps": [],
+        }
+        for dimension in Dimension
+    ]
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=LICENCE))
+    monkeypatch.setattr(
+        dimensions,
+        "build_with_suspension",
+        Mock(return_value=(uuid.UUID(int=105), empty_dimensions, [], False)),
+    )
+    monkeypatch.setattr(service, "select_account", Mock(return_value=account_id))
+    monkeypatch.setattr(service, "_account", Mock(return_value=account))
+    monkeypatch.setattr(service, "_ledger_as_of", Mock(return_value=None))
+    monkeypatch.setattr(service, "_market_gaps", Mock(return_value=[]))
+    monkeypatch.setattr(service, "_fill_close", Mock(return_value=[]))
+    monkeypatch.setattr(service, "apply_comparison", Mock(return_value=True))
+    monkeypatch.setattr(service, "latest", Mock(return_value=None))
+    monkeypatch.setattr(pnl_day, "account_pnl_day", calculate)
+
+    service.build(conn, OWNER, DAY, now)
+    # Read the persisted payload from the INSERT rather than mocking its contents.
+    body = next(
+        statement.compile().params["body"]
+        for call in conn.execute.call_args_list
+        if (statement := call.args[0]).is_insert and statement.table is daily_reports
+    )
+    day_gaps = [gap["message"] for gap in body["gaps"] if gap["key"] == "account.pnl_day"]
+    if fetched_at == at(17, 10):
+        assert body["account"]["pnl_day"] == "0.00"
+        assert day_gaps == []
+        calculate.assert_called_once_with(
+            conn, OWNER, account_id, DAY, now, cash, [(Decimal(1100), at(15, 0))], previous_open_day
+        )
+    else:
+        assert body["account"]["pnl_day"] is None
+        assert day_gaps == ["部分持仓缺少当日收盘价，日盈亏不计算。"]
+        calculate.assert_not_called()
