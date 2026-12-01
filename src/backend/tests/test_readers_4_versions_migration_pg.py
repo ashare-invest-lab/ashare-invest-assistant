@@ -44,7 +44,7 @@ from app.db.migration_check import script_directory
 from app.db.tables.licences import user_data_licences
 from app.db.tables.users import users
 
-REVISION = "0044"
+REVISION = "0047"
 PARENT = "0043"
 SCHEMA = "market"
 DB_PREFIX = "aia_t_readers4c_"

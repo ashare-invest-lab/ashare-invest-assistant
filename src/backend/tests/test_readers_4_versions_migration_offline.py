@@ -8,7 +8,7 @@ from app.db.tables import market
 def test_offline_single_head() -> None:
     script = script_directory()
     assert len(script.get_heads()) == 1
-    revision = script.get_revision("0044")
+    revision = script.get_revision("0047")
     assert revision is not None
     assert revision.down_revision == "0043"
 

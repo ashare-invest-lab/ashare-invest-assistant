@@ -1,5 +1,5 @@
 # ruff: noqa: S101
-"""0044 清除回归。每例独建一个有库名守卫的 PG 库，仅含虚构数据。"""
+"""0047 清除回归。每例独建一个有库名守卫的 PG 库，仅含虚构数据。"""
 
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -284,7 +284,7 @@ def test_purge_failure_mid_transaction_rolls_back_reader_rows_and_status(
         )
 
 
-def test_purge_regression_dry_run_and_execute_on_0044(
+def test_purge_regression_dry_run_and_execute_on_0047(
     database: Engine,
     people: tuple[Owner, Owner],
     monkeypatch: pytest.MonkeyPatch,
