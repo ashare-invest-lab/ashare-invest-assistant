@@ -6,7 +6,7 @@ import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useDailyReport, useDailyReportPages, useDailyReports } from '../api/queries';
-import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/types';
+import type { DailyReport, DailyReportStock, Evidence, Gap, TextWithEvidence } from '../api/types';
 import { ActionBadge, ConsensusBadge, DataStatusTag, EmptyState, ErrorBox, Loading } from '../components/common';
 import { EvidenceChips } from '../components/EvidenceChips';
 import { CardDisclaimer } from '../components/RiskDisclosure';
@@ -26,6 +26,7 @@ const matchFilter = (s: DailyReportStock, f: StockFilter) =>
 
 
 const clampPct = (v: number) => Math.min(100, Math.max(0, Number.isFinite(v) ? v : 0));
+const formatDataTime = (t: string | null | undefined) => t == null ? '—（无来源）' : fmtTime(t);
 
 function Lines({ items, r }: { items: TextWithEvidence[]; r: DailyReport }) {
   if (!items.length) return <span className="muted small">无</span>;
@@ -100,6 +101,15 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
   const to = s.suggestion_id ? `/suggestions/${s.suggestion_id}` : null;
   const open = () => to && navigate(to);
   const titleId = useId();
+  const hasClose = s.close != null;
+  const stockGaps = [
+    ...r.gaps.filter((g) => g.key.includes(s.security_code)),
+    ...(s.dimensions ?? []).flatMap((dimension) => dimension.gaps),
+  ];
+  const lacksResearch = stockGaps.some((g) => g.reason !== 'suspended') || (
+    stockGaps.length === 0 && hasClose && (s.data_status === 'partial' || s.data_status === 'unavailable')
+  );
+  const strategyDisabled = s.suggestion == null && s.change_from_previous !== 'removed';
   return (
     // 评审 b23401a N4/N5：卡片本身不再是 role="link"（避免证据标签这类可聚焦元素嵌套在链接里）；
     // 键盘和读屏用标题上的真实链接，链接名带“查看候选信号卡”的去向说明；鼠标点卡片空白处仍可进入
@@ -128,6 +138,13 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
         {s.max_risk_level ? <Tag color={tagOf(RISK_LEVEL, s.max_risk_level).color}>风险 {tagOf(RISK_LEVEL, s.max_risk_level).text}</Tag> : null}
         {s.suggestion ? <ConsensusBadge status={s.suggestion.consensus} /> : null}
       </div>
+      {hasClose || lacksResearch || strategyDisabled ? (
+        <div className="badges report-stock-states">
+          {hasClose ? <Tag className="report-state-close">收盘价可用</Tag> : null}
+          {lacksResearch ? <Tag className="report-state-research">研究数据不足</Tag> : null}
+          {strategyDisabled ? <Tag>策略未启用</Tag> : null}
+        </div>
+      ) : null}
       {s.suggestion?.actions.length ? (
         <div className="badges">{s.suggestion.actions.map((x) => <ActionBadge key={x.strategy_key} action={x.action} strategyName={x.strategy_name} tLeg={x.t_leg} lifecycle={x.lifecycle} />)}</div>
       ) : <div className="small muted">{s.change_from_previous === 'removed' ? '已移出持仓与自选，本期不再生成策略结论' : '暂无启用的策略实例'}</div>}
@@ -220,6 +237,85 @@ export function DailyReportPage() {
   );
 }
 
+function ReportGapDetails({ gaps, gapCount }: { gaps: Gap[]; gapCount: number }) {
+  const groups = new Map<string, Gap[]>();
+  for (const gap of gaps) {
+    // 展示约定：Gap 没有来源字段，按 key 首段归组。
+    const group = gap.key.split('.', 1)[0];
+    const items = groups.get(group);
+    if (items) items.push(gap);
+    else groups.set(group, [gap]);
+  }
+  return (
+    <details className="report-gap-details" data-testid="report-gap-details">
+      <summary>查看全部 {gaps.length} 项{gapCount === gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
+      <div className="muted small report-gap-rule">按缺口键首段归组</div>
+      {[...groups].map(([group, items]) => (
+        <section className="report-gap-group" key={group} aria-label={group}>
+          <h3>{group}</h3>
+          <ul className="report-gap-list">
+            {items.map((g, i) => (
+              <li key={`${g.key}-${i}`}>
+                <details open>
+                  <summary><Tag>{labelOf(GAP_REASON, g.reason) ?? '未知'}</Tag><span className="mono small">{g.key}</span></summary>
+                  <p>{g.message}</p>
+                </details>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </details>
+  );
+}
+
+function ReportEvidenceTimes({ evidence }: { evidence: Evidence[] }) {
+  return (
+    <section className="report-section" aria-labelledby="report-evidence-times-title">
+      <h2 id="report-evidence-times-title">证据时点</h2>
+      <details className="panel report-table-panel">
+        <summary>查看 {evidence.length} 项证据时点</summary>
+        <table className="report-table" aria-labelledby="report-evidence-times-title">
+          <thead><tr><th scope="col">证据</th><th scope="col">数据时点</th><th scope="col">抓取时点</th></tr></thead>
+          <tbody>
+            {evidence.map((item) => (
+              <tr key={item.id}>
+                <th scope="row" className="mono">{item.id}</th>
+                <td className="mono">{formatDataTime(item.data_as_of)}</td>
+                <td className="mono">{formatDataTime(item.fetched_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </section>
+  );
+}
+
+function SnapshotQuotes({ date, stocks }: Pick<DailyReport, 'date' | 'stocks'>) {
+  return (
+    <section id="report-snapshot-quotes" className="report-section" tabIndex={-1} aria-labelledby="report-snapshot-quotes-title">
+      <h2 id="report-snapshot-quotes-title">{date} 本快照当日收盘</h2>
+      {stocks.length ? (
+        <div className="panel report-table-panel">
+          <table className="report-table" aria-labelledby="report-snapshot-quotes-title">
+            <thead><tr><th scope="col">证券</th><th scope="col">收盘价</th><th scope="col">涨跌幅</th></tr></thead>
+            <tbody>
+              {stocks.map((stock) => (
+                <tr key={stock.security_code}>
+                  <th scope="row">{stock.name} <span className="mono muted small">{stock.security_code}</span></th>
+                  <td className="mono">{stock.close ?? '—（缺数据）'}</td>
+                  <td className={`mono ${pctClass(stock.change_pct)}`}>{stock.change_pct == null ? '—（缺数据）' : `${signed(stock.change_pct)}%`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : <p className="muted small">本快照没有证券行情。</p>}
+    </section>
+  );
+}
+
 function DailyReportBody({ r }: { r: DailyReport }) {
   const [sp, setSp] = useSearchParams();
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
@@ -238,7 +334,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
       <div className="report-meta small" role="group" aria-label="日报快照信息">
         <p>日报日期 {r.date}</p>
         <p>生成于 {fmtTime(r.generated_at)}</p>
-        <p>数据截至 {r.data_as_of === null ? '—（无来源）' : fmtTime(r.data_as_of)}</p>
+        <p>数据截至 {formatDataTime(r.data_as_of)}</p>
         <p>说明来源 {r.explanation.source === 'template' ? '模板' : 'LLM'}</p>
       </div>
       <nav className="report-nav small" aria-label="日报章节">
@@ -246,6 +342,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         {r.gaps.length ? <a href="#report-data-gaps">{gapCount ? `数据缺口（${gapCount}）` : gapHeading}</a> : null}
         <a href="#report-context">账户与市场</a>
         <a href="#report-stocks">逐股卡片</a>
+        <a href="#report-snapshot-quotes">去当日行情 {r.date}</a>
       </nav>
       {IS_MOCK ? <Alert type="info" title="示例数据 · 日报六维事实与缺口均为合成示例" /> : <Alert type="info" title="真实日报接口 · 仅读取已生成的本人不可变快照；缺数据不补算、不当中性。" />}
       <section id="report-overview" className="report-section" aria-labelledby="report-overview-title">
@@ -253,20 +350,14 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         <div className="report-summary"><ExplanationView explanation={r.explanation} evidence={r.evidence} testId="report-explanation" title="日报整体解释" /></div>
         <CardDisclaimer />
       </section>
+      {r.evidence.length ? <ReportEvidenceTimes evidence={r.evidence} /> : null}
       {r.gaps.length ? (
         <section id="report-data-gaps" className="report-section" aria-labelledby="report-data-gaps-title">
           <h2 id="report-data-gaps-title">{gapHeading}</h2>
           <Alert
             className="gap-alert" type={gapCount ? 'warning' : 'info'} showIcon data-testid="report-gaps"
             title={gapCount ? `数据缺口 ${gapCount} 项（缺失不臆测；相关维度标为“未知”）` : '已确认停牌'}
-            description={
-              <details className="report-gap-details" data-testid="report-gap-details">
-                <summary>查看全部 {r.gaps.length} 项{gapCount === r.gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
-                <ul className="gap-grid report-gap-list">
-                  {r.gaps.map((g, i) => <li key={`${g.key}-${i}`}><Tag>{labelOf(GAP_REASON, g.reason) ?? '未知'}</Tag><span className="mono muted small">{g.key}</span><p>{g.message}</p></li>)}
-                </ul>
-              </details>
-            }
+            description={<ReportGapDetails gaps={r.gaps} gapCount={gapCount} />}
           />
         </section>
       ) : null}
@@ -277,6 +368,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         <AccountPanel r={r} />
         <section className="panel expo">
           <div className="panel-head"><span className="panel-title">市场</span></div>
+          <div className="muted small">市场数据时点 {formatDataTime(r.market.data_as_of)}</div>
           {r.market.breadth ? (
             <div className="small mono">上涨 <b className="up">{r.market.breadth.up}</b> · 下跌 <b className="down">{r.market.breadth.down}</b> · 涨停 {r.market.breadth.limit_up} · 跌停 {r.market.breadth.limit_down}</div>
           ) : <div className="muted small" data-testid="report-no-breadth">市场宽度：缺失</div>}
@@ -296,6 +388,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         </div>
       </section>
 
+      <SnapshotQuotes date={r.date} stocks={r.stocks} />
       <section id="report-stocks" className="report-section" aria-labelledby="report-stocks-title">
       <div className="panel-head section-gap">
         <h2 id="report-stocks-title">逐股卡片（持仓 + 自选，共 {r.stocks.length} 只）</h2>
