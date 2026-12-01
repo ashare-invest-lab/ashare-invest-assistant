@@ -44,6 +44,14 @@ SOURCE = "mairui"
 PATH_TEMPLATE = "/tcalendar/list/{year}/"
 _ENDPOINT = "/tcalendar/list/{年份}/"
 _DEFAULT_PRIORITY = Priority.P2
+_DEFER_CODES = frozenset(
+    {
+        "higher_priority_pending",
+        "shared_pause",
+        "shared_rate_limited",
+        "shared_limiter_unavailable",
+    }
+)
 _BEIJING = dt.timezone(dt.timedelta(hours=8))
 _YEAR_RE = re.compile(r"[0-9]{4}")
 _DAY_RE = re.compile(r"[0-9]{8}")
@@ -60,9 +68,10 @@ class CalendarPayloadError(ValueError):
 @dataclass(frozen=True)
 class YearResult:
     year: int
-    status: Literal["written", "unpublished"]
+    status: Literal["written", "unpublished", "deferred"]
     open_days: int
     written_days: int
+    retry_at: dt.datetime | None = None
 
 
 def year_path(year: int) -> str:
@@ -243,20 +252,31 @@ def collect_year(
     stop: Path = daily_lists.STOP,
     halt: Path = daily_lists.HALT,
 ) -> YearResult:
-    """Fetch and store one year. A 404/empty response is ``unpublished``."""
-    result = _call(
-        engine,
-        year=year,
-        lease=lease,
-        core=core,
-        licence_id=licence_id,
-        user_id=user_id,
-        secret=secret,
-        clock=clock,
-        sender=sender,
-        stop=stop,
-        halt=halt,
-    )
+    """Fetch and store one year. A 404/empty response is ``unpublished``.
+
+    A shared-limiter/P2 yield means the page was not sent: it must not create a
+    raw row, count as a failure, write HALT, or enter 103/429 handling.  The
+    caller may retry at ``retry_at`` when it is set; otherwise this is a normal
+    deferred finish (mirrors daily_bars_consumer.py:641-648).
+    """
+    try:
+        result = _call(
+            engine,
+            year=year,
+            lease=lease,
+            core=core,
+            licence_id=licence_id,
+            user_id=user_id,
+            secret=secret,
+            clock=clock,
+            sender=sender,
+            stop=stop,
+            halt=halt,
+        )
+    except egress.EgressDenied as exc:
+        if exc.code in _DEFER_CODES:
+            return YearResult(year, "deferred", 0, 0, retry_at=exc.until)
+        raise
     now = clock()
     if result.status == 404:
         with engine.begin() as conn:

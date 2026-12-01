@@ -84,9 +84,19 @@ def _fake_egress(monkeypatch: pytest.MonkeyPatch, bodies: dict[int, list[str]]):
     monkeypatch.setattr(egress.time, "sleep", sleep)
     monkeypatch.setattr(egress, "_lease_is_valid", lambda *_: True)
     monkeypatch.setattr(egress, "_admit", lambda **_: (None, None, None))
+    monkeypatch.setattr(egress, "_wait_for_slot", lambda *a, **k: object())
+    monkeypatch.setattr(egress.pacing, "mark_wire", lambda *a, **k: None)
+    monkeypatch.setattr(egress.pacing, "settle", lambda *a, **k: None)
     core = Mock()
     core.next_call.side_effect = lambda _: SimpleNamespace(
         licence_id=LICENCE_ID, item=core.submit.call_args.args[-1]
+    )
+    core.licences = {LICENCE_ID: SimpleNamespace(bucket=SimpleNamespace(per_minute=100))}
+    core.cfg = SimpleNamespace(
+        shared_per_minute=100,
+        history_full_per_minute=60,
+        history_per_minute=60,
+        ip_limited_pause_s=120,
     )
     lease = SimpleNamespace(held=True)
     calls: list[str] = []
@@ -339,3 +349,55 @@ def test_task_wrapper_rejects_missing_lease(engine, monkeypatch):
             clock=lambda: NOW,
             secret_loader=lambda _engine, _licence: "fixture",
         )
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "higher_priority_pending",
+        "shared_pause",
+        "shared_rate_limited",
+        "shared_limiter_unavailable",
+    ],
+)
+def test_p2_yield_is_deferred_without_side_effects(engine, monkeypatch, code):
+    until = NOW + dt.timedelta(minutes=5) if code != "shared_limiter_unavailable" else None
+    sent: list[object] = []
+    calls: list[dict[str, object]] = []
+
+    def deny(**kwargs: object) -> None:
+        calls.append(kwargs)
+        raise egress.EgressDenied(code, until=until)
+
+    monkeypatch.setattr(egress, "mairui_get", deny)
+    with engine.connect() as conn:
+        before = conn.execute(
+            select(func.count())
+            .select_from(trading_calendar)
+            .where(trading_calendar.c.date.between(dt.date(2096, 1, 1), dt.date(2096, 12, 31)))
+        ).scalar_one()
+        before_raw = conn.execute(select(func.count()).select_from(raw_payloads)).scalar_one()
+    result = calendar_ingest.collect_year(
+        engine,
+        2096,
+        lease=None,
+        core=None,
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        secret="",
+        clock=lambda: NOW,
+        sender=lambda *a, **k: sent.append((a, k)) or (200, []),
+        stop=Path("/nonexistent/STOP"),
+        halt=Path("/nonexistent/HALT"),
+    )
+    assert result.status == "deferred"
+    assert result.retry_at == until
+    assert calls and not sent
+    with engine.connect() as conn:
+        after = conn.execute(
+            select(func.count())
+            .select_from(trading_calendar)
+            .where(trading_calendar.c.date.between(dt.date(2096, 1, 1), dt.date(2096, 12, 31)))
+        ).scalar_one()
+        after_raw = conn.execute(select(func.count()).select_from(raw_payloads)).scalar_one()
+    assert (after, after_raw) == (before, before_raw)
