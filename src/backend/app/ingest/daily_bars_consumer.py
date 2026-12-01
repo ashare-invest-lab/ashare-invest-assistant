@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TypeGuard, cast
+from typing import TYPE_CHECKING, TypeGuard, cast
 
 import redis
 from sqlalchemy import Connection, DateTime, Engine, case, func, select, update
@@ -48,6 +48,9 @@ from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
 from app.master.vendor import licence_available
 from app.notify.transport import publish
+
+if TYPE_CHECKING:
+    from app.ingest.core import IngestCore
 
 GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 IntentRow = RowMapping | Mapping[str, object]
@@ -103,7 +106,9 @@ def _cutoff(item: RowMapping) -> dt.datetime:
     return dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING)
 
 
-def _pause(conn: Connection, item: IntentRow, now: dt.datetime) -> dt.datetime | None:
+def _pause(
+    conn: Connection, item: IntentRow, now: dt.datetime, *, core: IngestCore | None = None
+) -> dt.datetime | None:
     paused = conn.scalar(select(licences.c.paused_until).where(
         licences.c.id == item["source_licence_id"], licences.c.user_id == item["user_id"],
         licences.c.status.in_(["active", "ip_limited", "quota_exceeded"])))
@@ -118,7 +123,8 @@ def _pause(conn: Connection, item: IntentRow, now: dt.datetime) -> dt.datetime |
     stats = cast(Mapping[str, object], item["stats"])
     own = cast(str | None, stats.get("retry_at"))
     deadlines = [paused, prior, dt.datetime.fromisoformat(own) if own else None]
-    core = runtime.get_ingest_core()
+    if core is None:
+        core = runtime.get_ingest_core()
     if core is not None and core.engine is conn.engine:
         owner = cast(uuid.UUID, item["user_id"])
         cfg = core.cfg.ip_limited_escalate
