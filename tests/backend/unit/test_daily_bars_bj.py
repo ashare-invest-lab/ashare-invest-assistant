@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import time
 from dataclasses import replace
 from decimal import Decimal
 
@@ -12,7 +13,11 @@ from app.cli import __main__ as cli
 from app.cli import daily_bars_bj as bj_cli
 from app.config import Settings
 from app.db.tables.daily_bars import outbox
-from app.db.tables.licences import data_licence_events, user_data_licences
+from app.db.tables.licences import (
+    data_licence_events,
+    mairui_egress_limits,
+    user_data_licences,
+)
 from app.db.tables.market import (
     daily_bars,
     master_snapshots,
@@ -23,7 +28,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
-from app.ingest import daily_lists, egress, runtime
+from app.ingest import daily_lists, egress, egress_limiter, runtime
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars import BJ_ROUTE
 from app.ingest.state import Priority
@@ -79,13 +84,14 @@ def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture 
         conn.exec_driver_sql("CREATE SCHEMA ops")
         for table in (
             securities, master_snapshots, security_listing_status_history,
-            user_data_licences, data_licence_events, raw_payloads,
+            user_data_licences, data_licence_events, mairui_egress_limits, raw_payloads,
         ):
             table.create(conn)
         conn.exec_driver_sql("DROP TABLE app.user_data_licence_status")
         conn.exec_driver_sql(
             "CREATE VIEW app.user_data_licence_status AS "
-            "SELECT id,user_id,tier,status,expires_on,deleted_at,paused_until "
+            "SELECT id,user_id,tier,status,expires_on,deleted_at,paused_until,"
+            "per_minute_limit_override "
             "FROM app.user_data_licences"
         )
         conn.execute(insert(user_data_licences).values(
@@ -127,6 +133,13 @@ def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture 
     cfg = Settings(
         _env_file=None, daily_bars_source="mairui", redis_url=redis_url,
         ingest_paused_key=GATE_KEY,
+    )
+    monkeypatch.setattr(egress, "get_settings", lambda: cfg)
+    # Advance shared pacing within a synthetic session and across clock changes.
+    started = time.monotonic()
+    monkeypatch.setattr(
+        egress_limiter, "_clock",
+        lambda _: world.clock + dt.timedelta(seconds=time.monotonic() - started),
     )
     monkeypatch.setattr(
         runtime, "get_ingest_core",
@@ -397,6 +410,43 @@ def test_write_gate_rechecked_after_response_keeps_the_page_partial(bj_world, mo
     assert not rows and len(runs) == 1
     assert runs[0][0] == "partial" and runs[0][1]["missing_days"] == [D1.isoformat()]
     assert runs[0][1]["blocked"] == 1 and runs[0][1]["raw_payload_id"]
+
+
+def test_bj_counts_in_shared_history_bucket_and_yields_to_realtime(bj_world):
+    world = bj_world
+    world.clock = dt.datetime.combine(D4, dt.time(6, 58), dt.UTC)
+    normal = _reply(world, FIRST, D1, D2, D1, D2)
+    adjusted = _reply(world, FIRST, D1, D2, D1, D2, adjust="b")
+    realtime = ("/hsrl/ssjy_more/999991.SH/", "")
+    world.responses[realtime] = (200, [])
+
+    rc, report = world.run(FIRST)
+    assert rc == 1 and report["stop_reason"] == "higher_priority_pending"
+    assert report["reserved"] == "0" and world.calls == [] and _facts(world) == ([], [])
+
+    with egress.single_egress(world.engine) as lease:
+        assert lease is not None
+        reply = egress.mairui_get(
+            lease=lease, core=runtime.get_ingest_core(), engine=world.engine,
+            licence_id=world.grant.licence_id, user_id=world.grant.user_id,
+            path=realtime[0], secret=daily_lists.credential(world.engine, world.grant.licence_id),
+            priority=Priority.P0,
+            clock=lambda: world.clock, stop=world.stops.stop, halt=world.stops.shared, decimal=True,
+        )
+    assert reply.status == 200 and world.calls == [realtime]
+    world.clock = NOW
+    rc, report = world.run(FIRST)
+    assert rc == 0 and report["reserved"] == report["settled"] == "2"
+    assert world.calls == [realtime, normal, adjusted]
+    assert world.priorities == [Priority.P0, Priority.P2, Priority.P2]
+    limits = mairui_egress_limits.c
+    with world.engine.connect() as conn:
+        usage = {scope: (attempts, units) for scope, attempts, units in conn.execute(
+            select(limits.scope, limits.http_attempts, limits.quota_units)
+        )}
+    assert usage["provider"] == (3, 3)
+    assert usage["history"] == (2, 2)
+    assert [v for k, v in usage.items() if k.startswith("licence:")] == [(3, 3)]
 
 
 def test_same_day_pending_routine_takes_priority(bj_world):
