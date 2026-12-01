@@ -843,6 +843,10 @@ def test_stop_during_pacing_blocks_wire(world: World, monkeypatch: pytest.Monkey
         world.stops.stop.touch()
         advance(seconds)
 
+    monkeypatch.setattr(
+        egress.pacing, "reserve",
+        lambda *_args, **_kwargs: egress.pacing.Wait(NOW, NOW + dt.timedelta(milliseconds=12)),
+    )
     monkeypatch.setattr(egress.time, "sleep", stop_during_sleep)
     assert world.cli("--apply") == 1
     world.wire.assert_not_called()
