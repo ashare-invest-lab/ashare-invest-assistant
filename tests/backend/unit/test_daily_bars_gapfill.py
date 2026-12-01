@@ -17,14 +17,14 @@ from sqlalchemy import func, insert, select, update
 from app import bj_offline_volume
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
-from app.db.tables.licences import user_data_licences
+from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
-from app.ingest import daily_lists, egress, runtime
+from app.ingest import daily_lists, egress, egress_limiter, runtime
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars_outbox import enqueue
@@ -82,7 +82,11 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
             [{"date": day, "is_open": True} for day in (DAY, NOW.date(), dt.date(2026, 11, 13))],
         )
     cfg = yaml.safe_load((repo_root / "config/ingest.yaml").read_text())
-    core = IngestCore(IngestConfig.model_validate(cfg).licences, engine=engine)
+    limits = IngestConfig.model_validate(cfg).licences
+    core = IngestCore(limits, engine=engine)
+    pacing_interval = 60 / min(
+        limits.tier_per_minute.free, limits.shared_per_minute, limits.history_per_minute,
+    )
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: core)
     monkeypatch.setattr(fetcher, "DAILY_BARS_BATCH_LIMIT", 5)
     monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 5)
@@ -122,11 +126,15 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
     )
     client = redis.Redis.from_url(redis_url)
     key = "gapfill-test:" + uuid.uuid4().hex
+    monkeypatch.setattr(egress, "get_settings", lambda: SimpleNamespace(
+        redis_url=redis_url, health_check_timeout_s=1, ingest_paused_key=key,
+    ))
     w = SimpleNamespace(
         engine=engine,
         root=tmp_path,
         calls=calls,
         receipts=[],
+        pacing_interval=pacing_interval,
         grant=grant,
         client=client,
         key=key,
@@ -194,7 +202,7 @@ def test_gapfill_deduplicates_and_uses_existing_consumer(world):
         assert len(w.calls) <= 2
     assert counts(w) == [2, 2]
     assert sorted(p for p, _ in w.calls) == sorted(fetcher.history_path(c) for c in CODES[:2])
-    assert w.calls[1][1] - w.calls[0][1] >= 2
+    assert w.calls[1][1] - w.calls[0][1] >= w.pacing_interval
     with w.engine.connect() as conn:
         rows = conn.execute(
             select(outbox.c.status, outbox.c.batch_kind, pipeline_runs.c.stats).join_from(
@@ -356,16 +364,16 @@ def test_pause_between_admission_and_wire_leaves_no_charge(world, monkeypatch):
     w.observations = [(OWNER, DAY, CODES[0])]
     assert schedule_only(w) == 1
 
-    def pause_during_pacing(seconds):
-        w.client.set(w.key, "1")
-        time.sleep(seconds)
+    reserve = egress_limiter.reserve
+
+    def pause_after_shared_reservation(*args, **kwargs):
+        slot = reserve(*args, **kwargs)
+        if isinstance(slot, egress_limiter.Slot):
+            w.client.set(w.key, "1")
+        return slot
 
     with monkeypatch.context() as patch:
-        patch.setattr(
-            egress,
-            "time",
-            SimpleNamespace(monotonic=time.monotonic, sleep=pause_during_pacing),
-        )
+        patch.setattr(egress_limiter, "reserve", pause_after_shared_reservation)
         assert polling(w) == 0
     with w.engine.connect() as conn:
         row = conn.execute(
@@ -681,4 +689,4 @@ def test_shared_outbox_one_intent_can_send_two_pages(world):
             for code in CODES[:2]
         )
     assert (2, created, len(w.calls), len(w.receipts), counts(w)[1], readable) == (2, 1, 2, 2, 2, 2)
-    assert w.calls[1][1] - w.calls[0][1] >= 2
+    assert w.calls[1][1] - w.calls[0][1] >= w.pacing_interval
