@@ -80,17 +80,30 @@ def test_s1_public_news_scope(line: str, blocked: bool) -> None:
 
 def test_s1_audit_allow_requires_exact_path_and_sha256() -> None:
     data = _AUDIT_692_693.encode()
-    name = "MAIRUI-API-FULL-AUDIT-1201.md"
-    path = "docs/" + name
-    allow = ss.load_allow(None, yaml.safe_dump({"entries": [{
-        "rule": "S1", "path": "**/" + name, "sha256": hashlib.sha256(data).hexdigest(),
+    corrected = data + b"\n"
+    path = "docs/handover/team/reports/MAIRUI-API-FULL-AUDIT-1201.md"
+    entry = {
+        "rule": "S1", "path": path, "sha256": hashlib.sha256(data).hexdigest(),
         "reason": "synthetic audit fixture", "added_by": "test", "added_at": "2026-12-01",
-    }]}))
+    }
+    allow = ss.load_allow(None, yaml.safe_dump({"entries": [entry]}))
     assert allow.errors == []
     assert not any(f.rule == "S1" for f in ss.scan_blob(path, data, NO_SNAP, allow))
     assert any(f.rule == "S1" for f in ss.scan_blob("docs/example.md", data, NO_SNAP, allow))
-    assert any(f.rule == "S1" for f in ss.scan_blob(path, data + b"\n", NO_SNAP, allow))
+    assert any(f.rule == "S1" for f in ss.scan_blob(path, corrected, NO_SNAP, allow))
+    registered = ss.load_allow(None, yaml.safe_dump({"entries": [
+        entry, {**entry, "sha256": hashlib.sha256(corrected).hexdigest()},
+    ]}))
+    assert not any(f.rule == "S1" for f in ss.scan_blob(path, corrected, NO_SNAP, registered))
     assert any(f.rule == "S1" for f in ss.scan_blob(path, data, NO_SNAP, ALLOW))
+    actual = yaml.safe_load((REPO / ".secretscan-allow.yaml").read_text(encoding="utf-8"))
+    registered_hashes = {
+        item.get("sha256") for item in actual["entries"] if item.get("path") == path
+    }
+    assert {
+        "f1982b8eb289ff2008341cd20c61793ce2b8799362892c38d8520c493404aa29",
+        "15e78d823e70b4daa984645a4b52abeee42d23c870f113ae2bed2d5e56a66764",
+    } <= registered_hashes
 
 
 def test_s1_public_news_scope_gitleaks(tmp_path: Path) -> None:
