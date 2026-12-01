@@ -19,6 +19,7 @@ import {
   RELEASE_KIND, SIGNAL_STATE, SUGGESTION_STATUS, VIEW,
 } from '../i18n/labels';
 import { fmtTime, providerText, ruleCountText } from '../lib/format';
+import { quoteClockText } from '../lib/quoteDisplay';
 import { AddToResearch } from '../features/research/AddToResearch';
 import { useCreatePlanDraft } from '../api/planQueries';
 import { useMarkViewed, useRefreshSuggestion, useSuggestionAction, useSuggestionTracking } from '../api/suggestionQueries';
@@ -174,7 +175,7 @@ function StrategyCard({ s, sg }: { s: StrategyConclusion; sg: Suggestion }) {
                 解除条件（{(labelOf(RELEASE_KIND, r.release_condition.kind) ?? '未知')}）：{r.release_condition.human_text}
                 {r.release_condition.expr ? <code>{r.release_condition.expr}</code> : null}
               </div>
-              <div className="muted small">检查时机：{r.release_condition.check_on.map((c) => (labelOf(CHECK_ON, c) ?? '未知')).join('、')} · {r.release_condition.machine_checkable ? '系统自动检查' : '需您操作'} · 检出 {fmtTime(r.detected_at).slice(11)}{r.released_at ? ` · 解除 ${fmtTime(r.released_at).slice(11)}` : ''}</div>
+              <div className="muted small">检查时机：{r.release_condition.check_on.map((c) => (labelOf(CHECK_ON, c) ?? '未知')).join('、')} · {r.release_condition.machine_checkable ? '系统自动检查' : '需您操作'} · 检出 <span title={fmtTime(r.detected_at)}>{quoteClockText(fmtTime(r.detected_at))}</span>{r.released_at ? <> · 解除 <span title={fmtTime(r.released_at)}>{quoteClockText(fmtTime(r.released_at))}</span></> : null}</div>
             </div>
           ))}
         </div>

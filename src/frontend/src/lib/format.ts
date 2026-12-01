@@ -13,7 +13,7 @@ export const fmtTime = (t: unknown) => {
   // 后端误传数字等非字符串时不抛错（G-FE-DST-FMTTIME）。
   if (typeof t !== 'string') return '—';
   if (t.endsWith('+08:00') || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(t)) {
-    return t.replace('T', ' ').replace(/\+08:00$/, '').replace(/(:\d{2})\.\d+$/, '$1').replace(/:00$/, '');
+    return t.replace('T', ' ').replace(/\+08:00$/, '').replace(/(:\d{2})\.\d+$/, '$1').replace(/(\d{2}:\d{2}):00$/, '$1');
   }
   const date = new Date(t);
   if (Number.isNaN(date.getTime())) return t;

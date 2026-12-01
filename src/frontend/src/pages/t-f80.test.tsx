@@ -78,11 +78,17 @@ describe('T-F80 终端行情显示', () => {
     }
   });
 
-  it.each([['00', '10:31'], ['05', '10:31:05']])('合法行情时点（秒为 %s）在自选表和图表保留时钟文本与 title', (second, clock) => {
+  it.each([
+    ['2026-11-02T10:31:00+08:00', '10:31'],
+    ['2026-11-02T10:31:05+08:00', '10:31:05'],
+    ['2026-11-02T15:00+08:00', '15:00'],
+    ['2026-11-02T07:00Z', '15:00'],
+  ])('合法行情时点 %s 在自选表和图表保留时钟文本与 title', (t, clock) => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
-    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t: `2026-11-02T10:31:${second}+08:00` } };
+    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
+    const title = `2026-11-02 ${clock}`;
     for (const component of [renderWatch([row]), renderChart(row)]) {
-      expect(within(component).getByTitle(`2026-11-02 ${clock}`).textContent).toBe(clock);
+      expect(within(component).getByTitle(title).textContent).toBe(clock);
     }
   });
 

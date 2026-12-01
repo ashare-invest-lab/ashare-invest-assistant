@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { fmtPrice, fmtTime } from './format';
+import { quoteClockText } from './quoteDisplay';
 
 const ORIGINAL_TZ = process.env.TZ;
 const inputs = [
@@ -42,6 +43,17 @@ describe('fmtTime 北京时间显示', () => {
     expect(fmtTime('2026-11-10T02:31:00.000Z')).toBe('2026-11-10 10:31');
   });
 
+  it.each(['2026-11-02T15:00+08:00', '2026-11-02T07:00Z'])('不带秒的 %s 保留整点分钟', (input) => {
+    const formatted = fmtTime(input);
+    expect(formatted).toBe('2026-11-02 15:00');
+    expect(quoteClockText(formatted)).toBe('15:00');
+  });
+
+  it('不带秒的本地时间及其他偏移保留整点分钟', () => {
+    expect(fmtTime('2026-11-02T15:00')).toBe('2026-11-02 15:00');
+    expect(fmtTime('2026-11-02T15:00+09:00')).toBe('2026-11-02 14:00');
+  });
+
   it('t-f37 fmtTime 非法输入原样返回', () => {
     expect(() => fmtTime('not-a-time')).not.toThrow();
     expect(fmtTime('not-a-time')).toBe('not-a-time');
@@ -57,6 +69,12 @@ describe('fmtTime 北京时间显示', () => {
 });
 
 describe('T-F47 秒级时间与价格位数', () => {
+  it('整点时间剥去零秒及小数秒，保留非零秒', () => {
+    expect(fmtTime('2026-11-02T15:00:00+08:00')).toBe('2026-11-02 15:00');
+    expect(fmtTime('2026-11-02T15:00:05+08:00')).toBe('2026-11-02 15:00:05');
+    expect(fmtTime('2026-11-02T15:00:00.5+08:00')).toBe('2026-11-02 15:00');
+  });
+
   it('fmtTime 截去微秒', () => {
     expect(fmtTime('2026-11-13T15:06:59.586199+08:00')).toBe('2026-11-13 15:06:59');
     expect(fmtTime('2026-11-13 15:06:59.586199')).toBe('2026-11-13 15:06:59');
