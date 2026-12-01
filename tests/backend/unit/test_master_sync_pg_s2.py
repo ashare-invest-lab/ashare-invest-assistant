@@ -329,6 +329,33 @@ def test_bse_pre_open_listing_basis_and_prefix_warning_do_not_override_board(
     assert result.stats["prefix_mismatch"] == ["000101.SH"]
 
 
+def test_bse_prefix_mismatch_is_a_warning_and_keeps_the_parsed_row(conn, tmp_path):
+    good = "920991.BJ"
+    other_market = "999991.SH"
+    outside_bj = other_market.split(".")[0]
+    doc = [{"content": [
+        {"xxzqdm": good.split(".")[0], "xxzqjc": "合成匹配", "fxssrq": "20200102"},
+        {"xxzqdm": outside_bj, "xxzqjc": "合成前缀不符", "fxssrq": "20200102"},
+    ]}]
+    item = sync.Fetched(
+        "bse_list",
+        [Part("https://example.invalid/synthetic", ("callback(" + json.dumps(doc) + ")").encode())],
+    )
+
+    result = run(conn, tmp_path, [item])
+    mismatched = f"{outside_bj}.BJ"
+    assert result.status == "ok"
+    assert result.stats["prefix_mismatch"] == [mismatched]
+    assert result.stats["sources"]["bse_list"]["rows"] == 2
+    assert security(conn, good).exchange == "BJ"
+    assert security(conn, mismatched).exchange == "BJ"
+    assert security(conn, mismatched).name == "合成前缀不符"
+    stored = conn.scalar(
+        select(m.master_runs.c.stats).where(m.master_runs.c.id == result.run_id)
+    )
+    assert stored["prefix_mismatch"] == [mismatched]
+
+
 def test_delist_current_list_wins_and_future_date_does_not_apply(conn, tmp_path):
     seed(conn, "600102.SH")
     rows = [
