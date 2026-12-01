@@ -71,7 +71,10 @@ def _date(value: object) -> dt.date:
         r"[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}", value
     ):
         raise ValueError("invalid security status date")
-    return dt.date.fromisoformat(value)
+    try:
+        return dt.date.fromisoformat(value)
+    except ValueError:
+        raise ValueError("invalid security status date") from None
 
 
 def _price(value: object) -> Decimal | None:

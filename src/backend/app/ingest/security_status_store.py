@@ -14,6 +14,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.tables.market import raw_payloads, security_status_daily, trading_calendar
 from app.ingest.security_status import Observation, StatusRequest, parse_status
+from app.marketdata.daily_finality import BEIJING
 
 _CURRENT_FIELDS = ("od", "is", "up", "dp", "fv", "tv")
 _HISTORY_FIELDS = ("t", "h", "l")
@@ -100,7 +101,14 @@ def record_status(
             "raw_payload_id": receipt,
         }
 
-    valid = [values(row) for row in observations if row.trade_date in dates]
+    today = first_seen_at.astimezone(BEIJING).date()
+    # The historical endpoint can include today's record. Reserve that day
+    # for M5 so arrival order cannot make M6 preempt the current observation.
+    valid = [
+        values(row)
+        for row in observations
+        if row.trade_date in dates and (row.source == "mairui" or row.trade_date < today)
+    ]
     if not valid:
         return 0
     statement = pg_insert(security_status_daily).on_conflict_do_nothing(
