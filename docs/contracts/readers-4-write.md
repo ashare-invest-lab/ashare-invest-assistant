@@ -120,8 +120,9 @@ HTTP 和快照共用基于 `Connection` 的只读批量查询。每次用认证�
 10. **源发布时刻**（账本定案，编排者 12-01 22:42）：两张 `*_versions` 表加 `source_published_at timestamptz NULL`，为空即「未验证」（D8），不另设标志列；CHECK `source_published_at IS NULL OR available_* >= source_published_at`。
 11. **迁移号**（账本定案，编排者 12-01 22:42）：第 1–10 条全部并入迁移 0044（PR #630），写入 PR 必须排在 0044 合入之后。
 12. **账户清除与只追加（待人类定）**：只追加触发器、证书外键 RESTRICT 与账户清除流程（删除用户数据）冲突。删除用户数据属红线，须编排者与用户本人定案；**写入启用前必须定案**，定案前不得开启任何写入。
+13. **清除兼容约束**（账本定案补充，编排者 12-01 22:55；依据团队评审 G-REVIEW-630-ARCH「PURGE-COMPAT」节）：账本内部外键（`batch_id`、`receipt_id`、`finality_receipt_id` 及观察映射表到版本表、回执表的外键）一律 `DEFERRABLE INITIALLY DEFERRED`；证书外键（→ `app.user_data_licences`）保持 `RESTRICT`，不延迟。六张新表（两张版本表、两张观察映射表、批次表、回执表）纳入现行清除机制：只追加触发器走 `app.reject_mutation` 并按 `app.purge_permits`（行属主为 purging 用户）放行，清除 CLI 的触发器允许清单（`TRIGGER_ALLOWLIST`）与 0044 同版更新；**不得**使用会话变量、`session_replication_role` 或专用角色旁路。物理删除还是标注归属失效仍按第 12 条待人类定。
 
-**对 `*_versions` 的契约要求（后端迁移 PR 的验收点）**：上列 1–11 全部落在迁移 0044 里（第 12 条待人类定）；同版测试另含「任一新表非空时 downgrade 拒绝」；同版带测试覆盖：UPDATE／DELETE 被拒、重放不增版本、内容变化 `revision+1`、缺任一时间列或证书 FK 插入失败、换证后旧证书行不可读；读方 `VersionSource` 适配层按 §2.5 X1–X4 对齐。
+**对 `*_versions` 的契约要求（后端迁移 PR 的验收点）**：上列 1–11 与第 13 条全部落在迁移 0044 里（第 12 条待人类定）；同版测试另含「任一新表非空时 downgrade 拒绝」；同版带测试覆盖：UPDATE／DELETE 被拒、重放不增版本、内容变化 `revision+1`、缺任一时间列或证书 FK 插入失败、换证后旧证书行不可读；读方 `VersionSource` 适配层按 §2.5 X1–X4 对齐。
 
 **建议定案时间**：契约侧不卡——本节即架构裁定，#622 待主 ci 全绿后由测试复审，**架构评审于 12-02 北京 10:00 前给出**（以 #622 当时头为准）。实际卡点在**后端尚未开迁移 PR**：后端可即刻按本节开工，无需等 #622 合入；迁移 PR 由架构师按上列验收点评审。
 
