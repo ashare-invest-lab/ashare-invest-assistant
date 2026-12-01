@@ -5,26 +5,32 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 
 import psycopg
 import pytest
 from psycopg import sql
-from sqlalchemy import Connection, Engine, insert
+from sqlalchemy import Connection, Engine, insert, select
 
 from app.cli import daily_bars_se1_batch as batch
-from app.cli.daily_bars_se1 import StopPaths
+from app.cli.daily_bars_se1 import RESPONSE_META, StopPaths
 from app.config import Settings
 from app.db.tables.accounts import accounts
 from app.db.tables.daily_bars import outbox
+from app.db.tables.market import daily_bars as bars_table
 from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
-from app.ingest import daily_bars, daily_lists, egress
+from app.ingest import daily_bars, daily_lists, egress, netguard
+from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata import daily_bars_recovery as recovery
+from app.marketdata.daily_bars import upsert_daily_bars
 from app.workers import jobs
 from tests.backend.unit.test_daily_bars_se1_pg import (
     CODE,
@@ -117,12 +123,9 @@ def pg_engine() -> Iterator[Engine]:
 
 
 @pytest.fixture
-def check_batch(
-    pg_engine: Engine,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> Callable[[bool, str | None], None]:
+def batch_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, StopPaths]:
     ledger, receipts = tmp_path / "ledger", tmp_path / "receipts"
     ledger.mkdir()
     stops = StopPaths(tmp_path / "STOP", tmp_path / "shared-halt", tmp_path / "routine-halt")
@@ -130,6 +133,17 @@ def check_batch(
     monkeypatch.setattr(daily_bars, "read_daily_bars_grant", Mock(return_value=GRANT))
     monkeypatch.setattr(daily_lists, "credential", Mock(return_value="fictional placeholder"))
     monkeypatch.setattr(jobs, "_redis", Mock(return_value=Mock(**{"exists.return_value": 0})))
+    return ledger, receipts, stops
+
+
+@pytest.fixture
+def check_batch(
+    pg_engine: Engine,
+    batch_paths: tuple[Path, Path, StopPaths],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> Callable[[bool, str | None], None]:
+    ledger, receipts, stops = batch_paths
     send = Mock(side_effect=AssertionError("unexpected upstream call in PG test"))
     monkeypatch.setattr(egress, "mairui_get", send)
 
@@ -193,3 +207,79 @@ def test_dry_run_without_halt_or_prior_attempt(
     check_batch: Callable[[bool, str | None], None],
 ) -> None:
     check_batch(False, None)
+
+
+def _body() -> list[dict[str, object]]:
+    return [{"t": str(DAY), "o": 10, "h": 12, "l": 9, "c": 10, "v": 3, "a": 3000, "sf": 0}]
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["dry-run", "apply"])
+@pytest.mark.parametrize("hour", [16, 18], ids=["early", "final"])
+def test_existing_target_row_blocks_batch(
+    pg_engine: Engine, check_batch: Callable[[bool, str | None], None], *, apply: bool, hour: int,
+) -> None:
+    fetched_at = dt.datetime.combine(DAY, dt.time(hour), BEIJING)
+    source, licence_id = ("mairui", LICENCE) if hour == 16 else ("tdx_local", None)
+    with pg_engine.begin() as conn:
+        result = upsert_daily_bars(
+            conn, daily_bars.parse_history(CODE, DAY, DAY, _body()),
+            source=source, licence_id=licence_id, fetched_at=fetched_at,
+        )
+        assert result.inserted == 1
+
+    check_batch(apply, "target_row_exists")
+
+    with pg_engine.connect() as conn:
+        assert conn.execute(select(
+            bars_table.c.fetched_at, bars_table.c.source, bars_table.c.source_licence_id,
+        )).one() == (fetched_at, source, licence_id)
+
+
+def test_applied_rows_use_each_page_receipt_time(
+    pg_engine: Engine, batch_paths: tuple[Path, Path, StopPaths], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ledger, receipts, stops = batch_paths
+    other = "688001.SH"
+    codes = [CODE, other]
+    scope = recovery.digest(DAY, batch.TAG, {
+        str(OWNER): {"codes": codes, "licence_id": str(LICENCE)},
+    })
+    with pg_engine.begin() as conn:
+        conn.execute(insert(securities).values(
+            code=other, type="stock", name="Fictional second batch stock",
+            exchange="SH", listing_status="listed",
+        ))
+        conn.execute(insert(watchlist_items).values(user_id=OWNER, security_code=other))
+
+    now = NOW
+    received: dict[str, dt.datetime] = {}
+
+    def wire(path: str, _value: str, _query: str, *, decimal: bool) -> tuple[int, object]:
+        nonlocal now
+        code = path.split("/")[3]
+        assert decimal
+        assert code in codes
+        assert code not in received
+        now += dt.timedelta(seconds=1)
+        received[code] = now
+        return 200, _body()
+
+    monkeypatch.setattr(netguard, "egress_window", Mock(return_value=nullcontext()))
+    monkeypatch.setattr(egress, "mairui_get", partial(egress.mairui_get, transport=wire))
+    status = batch.main(
+        ["--trade-date", str(DAY), "--apply", "--approved-scope", scope,
+         "--max-calls", "2", "--receipt-dir", str(receipts)],
+        engine=pg_engine, settings=Settings(_env_file=None, daily_bars_source="mairui"),
+        clock=lambda: now, stops=stops, ledger_root=ledger,
+    )
+    assert (status, capsys.readouterr().out) == (0, f"sent=2 codes={CODE},{other}\n")
+    assert NOW < received[CODE] < received[other]
+    for code in codes:
+        meta = json.loads((receipts / code / RESPONSE_META).read_text())
+        assert dt.datetime.fromisoformat(meta["fetched_at"]) == received[code]
+    with pg_engine.connect() as conn:
+        rows = conn.execute(select(bars_table.c.code, bars_table.c.fetched_at).where(
+            bars_table.c.trade_date == DAY, bars_table.c.adj_type == "none",
+        )).all()
+        assert dict(rows) == received

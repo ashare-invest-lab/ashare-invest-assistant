@@ -16,9 +16,11 @@ from pathlib import Path
 from textwrap import dedent
 
 import pytest
+from sqlalchemy import Select
 
 from app.cli import daily_bars_se1 as se1
 from app.cli.__main__ import COMMANDS
+from app.db.tables.market import daily_bars as bars_table
 from app.ingest import egress, netguard
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata import daily_bars_recovery as recovery
@@ -44,6 +46,16 @@ class Batch:
     codes: list[str] = field(default_factory=lambda: [A, B, C])
     licence: str | None = str(LICENCE)
     owners: int = 1
+    bars: dict[tuple[str, dt.date, str], dt.datetime] = field(default_factory=dict)
+
+    def scalar(self, stmt: Select) -> object:
+        if stmt.get_final_froms() != [bars_table]:
+            return self.fake.scalar(stmt)
+        params = stmt.compile().params
+        return next((
+            code for code in params["code_1"]
+            if (code, params["trade_date_1"], params["adj_type_1"]) in self.bars
+        ), None)
 
     @property
     def root(self) -> Path:
@@ -112,6 +124,7 @@ class Batch:
 @pytest.fixture
 def batch(world: World, monkeypatch: pytest.MonkeyPatch) -> Batch:  # noqa: F811
     batch = Batch(world)
+    world.conn.scalar.side_effect = batch.scalar
     monkeypatch.setattr(recovery, "targets", lambda _conn, _day, _now: batch.targets())
     monkeypatch.setattr(recovery, "prior_attempts", lambda _conn, _owner, _day: set())
     world.wire.return_value[1][0].pop("code")
@@ -131,6 +144,66 @@ def test_dry_run_only_estimates(batch: Batch, capsys: pytest.CaptureFixture[str]
     batch.fake.lease.assert_not_called()
     batch.fake.wire.assert_not_called()
     se1.daily_lists.credential.assert_not_called()
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "apply"])
+@pytest.mark.parametrize("hour", [16, 18], ids=["early", "final"])
+def test_existing_target_row_refuses_before_freeze(
+    batch: Batch, capsys: pytest.CaptureFixture[str], *, dry_run: bool, hour: int,
+) -> None:
+    batch.bars[B, DAY, "none"] = dt.datetime.combine(DAY, dt.time(hour), BEIJING)
+    invoke = batch.invoke if dry_run else batch.apply
+    assert invoke() == 1
+    summary = "" if dry_run else "sent=0 codes=\n"
+    assert capsys.readouterr().out == f"{summary}refused: target_row_exists\n"
+    batch.fake.wire.assert_not_called()
+    batch.fake.write.assert_not_called()
+    assert not batch.root.exists()
+    assert not batch.fake.out.exists()
+
+
+def test_target_row_is_rechecked_at_second_wire_gate(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    @contextmanager
+    def window(*_args: object) -> Iterator[None]:
+        if batch.fake.wire.call_count == 1:
+            batch.bars[C, DAY, "none"] = NOW
+        yield
+
+    monkeypatch.setattr(netguard, "egress_window", window)
+    assert batch.apply() == 1
+    assert capsys.readouterr().out == f"sent=1 codes={A}\nrefused: target_row_exists\n"
+    assert batch.sent_codes() == [A]
+    assert not batch.marker(B).exists()
+    assert not (batch.fake.out / B / se1.RESPONSE).exists()
+    assert batch.fake.write.call_count == 1
+
+
+@pytest.mark.parametrize("response_time", [dt.time(17, 9, 59), dt.time(17, 10)])
+def test_batch_receipt_finality(
+    batch: Batch, response_time: dt.time, capsys: pytest.CaptureFixture[str],
+) -> None:
+    batch.codes = [A]
+    received_at = dt.datetime.combine(DAY, response_time, BEIJING)
+
+    def reply(*_args: object, **_kwargs: object) -> object:
+        batch.fake.now = received_at
+        return batch.fake.wire.return_value
+
+    batch.fake.wire.side_effect = reply
+    status = batch.apply()
+    output = capsys.readouterr().out
+    assert batch.sent_codes() == [A]
+    if response_time < dt.time(17, 10):
+        assert (status, output) == (
+            1, f"sent=1 codes={A}\nrefused: stage=finality reason=response_before_final\n",
+        )
+        batch.fake.write.assert_not_called()
+    else:
+        assert (status, output) == (0, f"sent=1 codes={A}\n")
+        batch.fake.write.assert_called_once()
+        assert batch.fake.write.call_args.kwargs["fetched_at"] == received_at
 
 
 def test_sends_sorted_targets_and_persists_frozen_approval(

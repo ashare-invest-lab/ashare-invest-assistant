@@ -13,18 +13,20 @@ from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine
+from sqlalchemy import Connection, Engine, select
 
 from app.cli import daily_bars_se1 as se1
 from app.cli.daily_bars_se1 import Receipt, Se1RefusedError, StopPaths
 from app.common.errors import AppError
 from app.config import Settings
+from app.db.tables.market import daily_bars as bars_table
 from app.ingest import daily_bars, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_consumer import _halted
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars_outbox import valid_grant
+from app.marketdata.daily_finality import is_final_daily_bar
 
 TAG = "se1b-1130"
 MAX_CALLS = 5
@@ -134,6 +136,16 @@ def _check_target_files(stops: StopPaths, receipt: Receipt, marker: Path) -> Non
         raise Se1RefusedError("already_attempted")
 
 
+def _apply_final_receipt(
+    receipt: Receipt, engine: Engine, stops: StopPaths, licence_id: uuid.UUID,
+) -> int:
+    if receipt.digest is not None and receipt.received_at is not None and not is_final_daily_bar(
+        receipt.day, receipt.received_at,
+    ):
+        raise Se1RefusedError("stage=finality reason=response_before_final")
+    return se1._apply_receipt(receipt, engine, stops, licence_id)
+
+
 def _run_batch(
     *,
     day: dt.date,
@@ -184,9 +196,17 @@ def _run_batch(
         if not valid_grant(grant, owner_id, now) or str(grant.licence_id) != licence_id:
             raise Se1RefusedError("data_licence_unavailable")
         core = IngestCore(cfg=settings.business.ingest.licences, engine=engine)
+        # Recheck every target until its receipt has been applied by this batch.
+        pending_codes = set(codes)
 
         def check_batch_db(conn: Connection) -> None:
             _check_listed_halts(conn)
+            bars = bars_table.c
+            existing = conn.scalar(select(bars.code).where(
+                bars.code.in_(pending_codes), bars.trade_date == day, bars.adj_type == "none",
+            ).limit(1))
+            if existing is not None:
+                raise Se1RefusedError("target_row_exists")
             prior = recovery.prior_attempts(conn, owner_id, day)
             if prior is None:
                 raise Se1RefusedError("prior_outbox_unknown")
@@ -232,7 +252,9 @@ def _run_batch(
                     receipt, grant, lease, engine=engine, core=core, stops=stops,
                     preflight=partial(preflight, check_files), ledger_dir=ledger,
                     reserve=partial(_reserve_target, marker, receipt, sent),
+                    apply_receipt=_apply_final_receipt,
                 )
+            pending_codes.remove(code)
 
 
 def main(

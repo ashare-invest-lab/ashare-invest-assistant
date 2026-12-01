@@ -356,6 +356,7 @@ def _send_one(
     preflight: Callable[[], None],
     ledger_dir: Path,
     reserve: Callable[[], None],
+    apply_receipt: Callable[[Receipt, Engine, StopPaths, uuid.UUID], int] = _apply_receipt,
 ) -> int:
     def before_send() -> None:
         preflight()
@@ -409,7 +410,7 @@ def _send_one(
         )
     if result.status != 200 or not isinstance(result.body, list):
         raise Se1RefusedError("stage=response_format reason=daily_bars_payload_invalid")
-    return _apply_receipt(receipt, engine, stops, grant.licence_id)
+    return apply_receipt(receipt, engine, stops, grant.licence_id)
 
 
 def _run(
