@@ -231,7 +231,7 @@ def test_tb216_committed_at_after_snapshot_is_not_visible_without_gap() -> None:
         [row],
         [_batch(batch_id, committed_at=dt.datetime(2026, 1, 11, tzinfo=dt.UTC))],
     )
-    _, evidence, data_as_of, gaps = service._compute_outcome_metrics(
+    _, evidence, data_as_of, gaps, _ = service._compute_outcome_metrics(
         conn,
         OWNER,
         dt.date(2026, 1, 1),
@@ -304,7 +304,7 @@ def test_tb216_other_owner_or_account_batch_is_hidden() -> None:
         ),
     ):
         conn = BatchTradeConnection([row], [batch])
-        _, evidence, data_as_of, gaps = service._compute_outcome_metrics(
+        _, evidence, data_as_of, gaps, excluded = service._compute_outcome_metrics(
             conn,
             OWNER,
             dt.date(2026, 1, 1),
@@ -314,6 +314,7 @@ def test_tb216_other_owner_or_account_batch_is_hidden() -> None:
         )
         assert evidence == [] and data_as_of is None
         assert gaps["trades.import_commit_unproven"] == ["no_source"]
+        assert excluded == {row.id: "not_yet_available"}
 
 
 def test_tb216_manual_trade_keeps_created_and_traded_visibility() -> None:
@@ -327,7 +328,7 @@ def test_tb216_manual_trade_keeps_created_and_traded_visibility() -> None:
         source="manual",
     )
     conn = BatchTradeConnection([row], [])
-    _, evidence, data_as_of, gaps = service._compute_outcome_metrics(
+    _, evidence, data_as_of, gaps, _ = service._compute_outcome_metrics(
         conn,
         OWNER,
         dt.date(2026, 1, 1),
@@ -362,7 +363,7 @@ def test_c_actual_trades_are_used_and_missing_sources_are_gaps() -> None:
             ),
         )
     ]
-    metrics, _, _, metric_gaps = service._compute_outcome_metrics(
+    metrics, _, _, metric_gaps, _ = service._compute_outcome_metrics(
         TradeConnection(rows),
         OWNER,
         dt.date(2026, 1, 1),
@@ -406,7 +407,7 @@ def test_c_complete_sources_stay_unpublished_until_outcome_metric_contract_is_fi
         "_benchmark_and_drawdowns",
         lambda *_args: ([Decimal(2)], [Decimal(-3)], [Decimal(8)], at),
     )
-    metrics, _, _, metric_gaps = service._compute_outcome_metrics(
+    metrics, _, _, metric_gaps, _ = service._compute_outcome_metrics(
         TradeConnection(rows),
         OWNER,
         dt.date(2026, 1, 1),
@@ -957,7 +958,7 @@ def test_g_outcome_metric_gate_clears_values_but_keeps_evidence(
         )
     ]
     monkeypatch.setattr(service, "OUTCOME_METRICS_ENABLED", True)
-    metrics, evidence, _, gaps = service._compute_outcome_metrics(
+    metrics, evidence, _, gaps, _ = service._compute_outcome_metrics(
         TradeConnection(rows),
         OWNER,
         dt.date(2026, 1, 1),
@@ -968,7 +969,7 @@ def test_g_outcome_metric_gate_clears_values_but_keeps_evidence(
     assert metrics["holding_return"]["value"] is not None
     assert evidence and not gaps.get("holding_return")
     monkeypatch.setattr(service, "OUTCOME_METRICS_ENABLED", False)
-    gated, _, _, gated_gaps = service._compute_outcome_metrics(
+    gated, _, _, gated_gaps, _ = service._compute_outcome_metrics(
         TradeConnection(rows),
         OWNER,
         dt.date(2026, 1, 1),

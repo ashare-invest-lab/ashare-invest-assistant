@@ -96,10 +96,11 @@ def _validate_links(
         if code is None:
             code = str(rows[0].security_code)
     if trade_ids:
-        # source is deliberately not filtered here. The table's source enum has
-        # only real-import values. Simulated rows are excluded in the metric
-        # projection, where their epistemic type is visible.
-        rows = conn.execute(select(trades.c.id, trades.c.security_code, trades.c.plan_version_id).where(trades.c.id.in_(trade_ids), trades.c.user_id == owner, trades.c.voided_at.is_(None))).all()
+        # Validate every link before checking visibility at the version cutoff.
+        rows = conn.execute(
+            select(trades.c.id, trades.c.security_code, trades.c.plan_version_id)
+            .where(trades.c.id.in_(trade_ids), trades.c.user_id == owner)
+        ).all()
         if len(rows) != len(set(trade_ids)):
             raise _bad("trade_ids", "not_owned")
         if code is not None and any(r.security_code != code for r in rows):
@@ -134,14 +135,30 @@ def _executed_at(row: Any) -> dt.datetime | None:
 
 
 def _available_at(row: Any, *, committed_at: dt.datetime | None = None) -> dt.datetime | None:
-    values = [_executed_at(row), _as_datetime(row.created_at)]
+    executed_at = _executed_at(row)
+    created_at = _as_datetime(row.created_at)
+    if executed_at is None or created_at is None:
+        return None
     if row.import_batch_id is not None:
         committed = _as_datetime(committed_at)
         if committed is None:
             return None
-        values.append(committed)
-    available = [value for value in values if value is not None]
-    return max(available) if available else None
+        return max(executed_at, created_at, committed)
+    return max(executed_at, created_at)
+
+
+def _trade_visibility(
+    row: Any, calculation_as_of: dt.datetime, *, committed_at: dt.datetime | None = None
+) -> tuple[dt.datetime | None, str | None]:
+    if row.epistemic_type != "execution":
+        return None, "not_execution"
+    available_at = _available_at(row, committed_at=committed_at)
+    if available_at is None or available_at > calculation_as_of:
+        return None, "not_yet_available"
+    voided_at = _as_datetime(row.voided_at)
+    if voided_at is not None and voided_at <= calculation_as_of:
+        return None, "voided_by_cutoff"
+    return available_at, None
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -218,17 +235,14 @@ def _visible_trade_rows(
         else calculation_as_of.replace(tzinfo=dt.UTC)
     )
     for row in rows:
-        traded_at = _executed_at(row)
-        if row.voided_at is not None or row.epistemic_type != "execution":
-            continue
         row_date = _trade_date(row)
-        if traded_at is None or row_date is None:
+        if row_date is None or row_date < period_start or row_date > period_end:
             continue
         committed_at = batch_committed_at.get(row.id) if batch_committed_at is not None else None
-        available_at = _available_at(row, committed_at=committed_at)
-        if available_at is None or available_at > calculation_as_of_normalized:
-            continue
-        if row_date < period_start or row_date > period_end:
+        available_at, _ = _trade_visibility(
+            row, calculation_as_of_normalized, committed_at=committed_at
+        )
+        if available_at is None:
             continue
         visible.append(row)
         data_as_of = max(data_as_of, available_at) if data_as_of else available_at
@@ -516,10 +530,21 @@ def _compute_outcome_metrics(
     end: dt.date,
     trade_ids: Sequence[uuid.UUID],
     calculation_as_of: dt.datetime,
-) -> tuple[dict[str, Any], list[dict[str, Any]], dt.datetime | None, dict[str, list[str]]]:
+) -> tuple[
+    dict[str, Any], list[dict[str, Any]], dt.datetime | None, dict[str, list[str]],
+    dict[uuid.UUID, str],
+]:
     window = f"{start.isoformat()}/{end.isoformat()}"
     rows = _trade_rows(conn, owner, trade_ids)
     batch_committed_at, unproven_imports = _batch_commitments(conn, owner, rows)
+    calculation_as_of_normalized = _as_datetime(calculation_as_of) or calculation_as_of
+    excluded: dict[uuid.UUID, str] = {}
+    for row in rows:
+        _, reason = _trade_visibility(
+            row, calculation_as_of_normalized, committed_at=batch_committed_at.get(row.id)
+        )
+        if reason is not None:
+            excluded[row.id] = reason
     pending = period_pending_state(end, now=calculation_as_of, conn=conn)[0]
     holding, _, _, _, data_as_of, has_open_positions = _observations(
         rows,
@@ -578,7 +603,7 @@ def _compute_outcome_metrics(
             metric_gaps[name] = ["no_source"]
     if unproven_imports:
         metric_gaps["trades.import_commit_unproven"] = ["no_source"]
-    return metrics, evidence, data_as_of, metric_gaps
+    return metrics, evidence, data_as_of, metric_gaps, excluded
 
 
 def _snapshot_items(
@@ -596,8 +621,9 @@ def _snapshot_items(
     calculation_as_of: dt.datetime | None = None,
 ) -> dict[str, Any]:
     calculation_as_of = calculation_as_of or _now()
+    excluded: dict[uuid.UUID, str] = {}
     if conn is not None and owner is not None:
-        metrics, trade_evidence, data_as_of, metric_reasons = _compute_outcome_metrics(
+        metrics, trade_evidence, data_as_of, metric_reasons, excluded = _compute_outcome_metrics(
             conn, owner, start, end, trade_ids, calculation_as_of
         )
     else:
@@ -637,7 +663,7 @@ def _snapshot_items(
         "tags": tags,
     }
     outcome_snapshot = {
-        "trade_ids": [str(identifier) for identifier in trade_ids],
+        "trade_ids": [str(identifier) for identifier in trade_ids if identifier not in excluded],
         "metrics": metrics,
         "evidence": evidence,
     }
@@ -666,6 +692,11 @@ def _snapshot_items(
         "plan": plan_snapshot,
         "outcome": outcome_snapshot,
         "calculation_as_of": calculation_as_of.isoformat(),
+        "excluded_trades": [
+            {"trade_id": str(identifier), "reason": excluded[identifier]}
+            for identifier in dict.fromkeys(trade_ids)
+            if identifier in excluded
+        ],
         **block,
         "data_as_of": data_as_of.isoformat() if data_as_of else None,
         "evidence": evidence,
@@ -689,9 +720,10 @@ def _new_version(
     snapshot_id, version_id = uuid.uuid4(), uuid.uuid4()
     calculation_as_of = _now()
     items = _snapshot_items(start, end, lessons, tags, judgement, bool(trade_ids), conn=conn, owner=owner, trade_ids=trade_ids, plan_version_ids=plan_version_ids, calculation_as_of=calculation_as_of)
+    visible_trade_ids = [uuid.UUID(identifier) for identifier in items["outcome_snapshot"]["trade_ids"]]
     raw = json.dumps(items, sort_keys=True, default=str, ensure_ascii=False).encode()
     conn.execute(insert(data_snapshots).values(id=snapshot_id, user_id=owner, purpose="review", items=items, hash=hashlib.sha256(raw).hexdigest()))
-    conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
+    conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=visible_trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
     return conn.execute(select(review_versions).where(review_versions.c.id == version_id)).one()
 
 
@@ -787,6 +819,7 @@ def version_body(conn: Connection, owner: uuid.UUID, row: Row[Any], *, period_en
         "version_no": row.version_no,
         "plan_version_ids": [str(x) for x in row.plan_version_ids or []],
         "trade_ids": [str(x) for x in row.trade_ids or []],
+        "excluded_trade_ids": [item["trade_id"] for item in snap.get("excluded_trades", [])],
         "snapshot_id": str(row.snapshot_id) if row.snapshot_id else None,
         "lessons": row.lessons,
         "tags": list(row.tags or []),
