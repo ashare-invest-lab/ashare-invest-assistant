@@ -15,12 +15,14 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import insert, select, text
 
+from app.aggregates import t_view
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.config import Settings
 from app.db.tables.market import daily_bars, minute_bars
 from app.ingest.minute_bars_today import MinuteBar, _write_bars
 from app.main import create_app
+from app.schemas.enums import SecurityType
 from selfchecks.test_b04_bars import MemorySessions
 from selfchecks.test_s2_owned_daily_bars import DAY, LID, NOW, OWNER, world
 
@@ -144,3 +146,41 @@ def test_ingest_to_read_api_uses_lots_then_shares(
     assert data["pre_close"] == "9.5000"
     assert data["data_status"] == "partial"
     assert any("缺" in gap["message"] for gap in data["gaps"])
+
+
+@pytest.mark.parametrize(
+    ("lots", "amount", "price", "shares", "vwap"),
+    [
+        (1, 1000, 10, Decimal("100"), "10.00"),
+        (10, 12000, 12, Decimal("1000"), "12.00"),
+    ],
+)
+def test_tview_page_avg_and_deviation_use_shares(
+    world: object,
+    lots: int,
+    amount: int,
+    price: int,
+    shares: Decimal,
+    vwap: str,
+) -> None:
+    prepare(world)
+    write_bar(world, lots=lots, amount=amount, price=price)
+    with world.engine.connect() as conn:  # type: ignore[attr-defined]
+        bars = t_view.today_bars(conn, CODE, DAY, NOW.astimezone(BEIJING))
+    assert [bar.volume for bar in bars] == [shares]
+    view = t_view.build(
+        code=CODE,
+        security_type=SecurityType.STOCK,
+        base_qty=Decimal("100"),
+        sold_today=Decimal("0"),
+        holding_sellable=None,
+        bars=bars,
+        history=[Decimal("10")] * 5,
+        now=at(10, 0),
+        trading_day=True,
+        scheduled=False,
+        interval_s=60,
+        thresholds=None,
+    )
+    assert view.vwap == vwap
+    assert view.dev_pct == "0.0000"
