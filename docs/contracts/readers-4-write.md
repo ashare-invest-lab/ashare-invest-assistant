@@ -245,6 +245,29 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 | P3 | F26 `f.sw_l1` | 见 daily-report-inputs.md §2.3、§E③、U07，#617 分支（`docs/contracts/daily-report-inputs.md:54`、`docs/contracts/daily-report-inputs.md:224`、`docs/contracts/daily-report-inputs.md:239`）。 |
 | P3 | F27 `f.ind_rs20` | 见 daily-report-inputs.md §2.2、§5.4 Q-S7、§E①／③、U04，#617 分支（`docs/contracts/daily-report-inputs.md:48`、`docs/contracts/daily-report-inputs.md:200`、`docs/contracts/daily-report-inputs.md:220`、`docs/contracts/daily-report-inputs.md:224`、`docs/contracts/daily-report-inputs.md:236`）。 |
 
+### 4.3 dimensions:219 接入裁定（架构师）
+
+现状：`scalar()` 对 `f.main_net_20d`、`f.ind_rs20`、`f.sw_l1`、`f.ann_risk_count_10d` 一律返回 `unit_identity_or_frozen_producer_unverified` 硬缺口；快照 `_instrument()` 只带 bars/gaps，读端从 `raw.factors`、`raw.scalars`、`raw.announcements` 取值。见 `src/backend/app/reports/dimensions.py:219`、`src/backend/app/reports/dimensions.py:120`、`src/backend/app/reports/dimensions.py:329`、`src/backend/app/marketdata/daily_snapshot.py:167`。
+
+共同前提（每键都须满足，缺一保持硬缺口）：
+
+1. **快照位置**：owned 快照已移出实例／lifecycle 循环，无策略用户也建（#617 §5.4 Q-S1，`src/backend/app/workers/daily.py:130`）；禁止以建实例或启用策略过验收。
+2. **归属**：输入行来自 §1 版本表，`source='mairui'` 且 `source_licence_id` 为快照时点的当前 active 证书；旧无归属表、他人或旧证书行不进快照。`tdx_local` 不进快照、不进因子、不作预热（#617 §5.4 Q-S5）。
+3. **PIT**：派生行 `available_at` = 所有依赖版本可见时点与实际计算时点的最大值，且 ≤ 快照截点；补采行按 §2.3 只服务其后新日报。
+4. **空值**：有效样本不足、任一依赖缺失或单位未证 → `null` 并写缺口原因，不当 0；只有覆盖完整且无事件才可为 0（仅 F23）。
+5. **逐键放开**：`dimensions.py:219` 的集合按键移除，每移除一键须带该键的同版测试与架构师签字；不得四键一次放开。
+
+| 键 | ① 数据来源 → 快照挂载 | ② 放开前提（共同前提之外） | ③ 未满足时 |
+| --- | --- | --- | --- |
+| F21 `f.main_net_20d` | `market.fund_flow_versions`（§1.3）→ 派生任务（后端，建议 `app/features/fund_flows.py`）→ 快照 `scalars`，`basis` 带 20 个开市日所用版本 id、定稿回执与单位证据 | §E③ 已核原始单位与盘后定稿时刻（#617 §5.4 Q-S6，U4/U06）；每个参与日为定稿版；口径与有效 K 规则见 #617 §2.1；不得用 `market.factor_values` 的 `main_20d_net` 代入 | 硬缺口 |
+| F27 `f.ind_rs20` | `market.industry_index_bars` + 中证全指日线 + 当日 F26 归属（§3）→ 派生任务（建议 `app/features/sector_strength.py`）→ `scalars` | 基准为中证全指，有可授权历史源（#617 §5.4 Q-S7，U9）；行业指数与基准各有 D 与 D−20 合格收盘；F26 已放开 | 硬缺口；无源期间恒 `null`，**不以沪深 300 替代** |
+| F26 `f.sw_l1` | `market.industry_memberships`（§3.1，D 日可见、有效期覆盖 D）→ `scalars`（类目值；`feature_catalog` 单位登记方式 **未验证**） | 申万一级树身份与周版覆盖已核（U8/U07）；当前成分只能自首次合格可见日起生效，历史空缺保持空 | 硬缺口 |
+| F23 `f.ann_risk_count_10d` | `market.announcement_versions`（§1.4）+ 覆盖登记 → 派生任务（建议 `app/features/announcement_risk.py`，T-R23 v2.1 冻结 matcher）→ `scalars`；同批公告条目另挂 `raw.announcements` 供 news 证据 | 10 开市日窗口覆盖完整、首见时点可证（U7/U08）；F23 v2.1 正式留出验收通过（#617 §2.4）；覆盖完整且无命中才为 0 | 硬缺口 |
+| 复权因子 `raw.factors` | `app.horizon_input_versions`（`produce_adjust_factors` → `read_adjustment_factors` → `to_prepare_factors`）→ 快照 `factors`；`market.factor_value_versions` 的供应商因子**不**进 `raw.factors` | 权息来源与窗口无洞（#617 §E①）；仅绑定证书的麦蕊日线作参考收盘 | `raw.factors` 为空，qfq 相关键按现有缺口 |
+| 公告 `raw.announcements` | `market.announcement_versions` → 快照 `announcements`（`published_at` 投影 + `first_seen_at` + 白名单链接） | 同 F23 覆盖登记；日期精度按 §1.4 投影，不作披露时刻证据 | 不挂，news 维度保持缺证据 |
+
+依据：`src/backend/app/features/horizon_adjust_factors.py:285`、`src/backend/app/features/horizon_adjust_factors.py:404`、`src/backend/app/features/horizon_adjust_factors.py:474`；F21/F23/F26/F27 口径以 #617 原节为准，本节只定接入位置与放开条件。
+
 ## 5. 待裁定
 
 | 编号 | 问题 | 建议 |
