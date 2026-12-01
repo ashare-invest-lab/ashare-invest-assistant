@@ -44,12 +44,17 @@ RESPONSE_META = "response-meta.json"
 _SEND_LOCK = Lock()
 _attempted = False
 _SENSITIVE_FIELD = re.compile(
-    r"authorization|secret|licen[cs]e|(?:api|access)[_-]?key|token", re.IGNORECASE
+    r"authorization|secret|licen[cs]e|(?:api|access)[_-]?key|token|"
+    r"certificate|cert|account|password|private[_-]?key|credential|账号|证书",
+    re.IGNORECASE,
 )
 _TEXT_MEMBER = re.compile(
     r"""(?<![\w-])([\w-]++(?:[ \t]+id\b)?)(?:\\?["'])?\s*[:=]""", re.IGNORECASE
 )
 _QUOTED_TEXT = re.compile(r'("(?:[^"\\]++|\\.)*+")(?:\s*([:=]))?')
+_TEXT_ESCAPE = re.compile(
+    r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|.)", re.DOTALL
+)
 
 
 class Se1RefusedError(Exception):
@@ -102,9 +107,21 @@ def _reserve(ledger: Path, receipt_marker: Path) -> None:
         _attempted = True
 
 
+def _decode_text_escape(match: re.Match[str]) -> str:
+    escape = match[0][1:]
+    if len(escape) > 1:
+        codepoint = int(escape[1:], 16)
+        return chr(codepoint) if codepoint <= 0x10FFFF else ""
+    return {"n": "\n", "t": "\t", "r": "\r"}.get(escape, escape)
+
+
+def _has_sensitive_text_member(body: str) -> bool:
+    return any(_SENSITIVE_FIELD.search(match[1]) for match in _TEXT_MEMBER.finditer(body))
+
+
 def _sensitive_text(body: str, redaction: re.Pattern[str]) -> bool:
     # Undecodable UTF-16/32 payloads contain NULs when received as fallback UTF-8 text.
-    if "\x00" in body or any(_SENSITIVE_FIELD.search(m[1]) for m in _TEXT_MEMBER.finditer(body)):
+    if "\x00" in body or _has_sensitive_text_member(body):
         return True
     for match in _QUOTED_TEXT.finditer(body):
         token, separator = match.groups()
@@ -118,6 +135,16 @@ def _sensitive_text(body: str, redaction: re.Pattern[str]) -> bool:
             if redaction.search(token):
                 return True
         if separator and _SENSITIVE_FIELD.search(token):
+            return True
+    for _ in range(3):
+        if "\\" not in body:
+            break
+        decoded = _TEXT_ESCAPE.sub(_decode_text_escape, body)
+        if decoded == body:
+            break
+        # Combine surrogate pairs emitted by separate escapes before matching.
+        body = decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        if redaction.search(body) or _has_sensitive_text_member(body):
             return True
     return False
 
