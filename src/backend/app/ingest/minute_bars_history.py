@@ -16,6 +16,7 @@ from decimal import Decimal
 from fractions import Fraction
 from itertools import groupby
 from threading import Lock
+from typing import Literal
 from urllib.parse import quote
 
 from sqlalchemy import Connection, select
@@ -35,12 +36,15 @@ from app.ingest.upstream import Signal
 _ONE_MINUTE = dt.timedelta(minutes=1)
 _SESSION_CLOSE = dt.time(15)
 _SLOTS_PER_DAY = 240
-DEFAULT_ROW_CAP = 240  # 上游行数上限和截断方向未验证，默认最多规划一个普通日的根数。
+# cap、截断方向、et 包含性和 lt 优先级均未验证，待②单次实测后由编排者裁定。
+# 默认按一个普通交易日的根数保守规划。
+DEFAULT_ROW_CAP = 240
 _PLAN_LOCK = Lock()
 
 type Gap = tuple[dt.datetime, dt.datetime]  # inclusive end labels on the session grid
 type RequestKey = tuple[str, dt.datetime, dt.datetime]
 type ListingDates = tuple[dt.date | None, dt.date | None]
+type Truncation = Literal["complete", "head_missing", "tail_missing", "interior_missing", "empty"]
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,13 @@ class HistoryPlan:
     @property
     def request_count(self) -> int:
         return len(self.items)
+
+
+@dataclass(frozen=True)
+class HistoryRequestEstimate:
+    gap_count: int
+    missing_rows: int
+    requests_by_row_cap: Mapping[int, int]
 
 
 @dataclass(frozen=True)
@@ -387,6 +398,51 @@ def plan_history_backfill(
     return HistoryPlan(tuple(pending))
 
 
+def estimate_requests(
+    inputs: HistoryInputs,
+    codes: Collection[str],
+    days: Collection[dt.date],
+    *,
+    max_window_days: int,
+    row_cap_options: Collection[int] = (240, 480, 1200, 4800),
+) -> HistoryRequestEstimate:
+    """Count merged t758 gaps and estimate requests under each batching cap."""
+    if type(max_window_days) is not int or max_window_days < 1:
+        raise ValueError("minute-bars history requires positive max_window_days")
+    # Count across each full calendar span so batching cannot split a logical gap.
+    span_days = max(1, len(set(days)))
+    coverage = plan_history_backfill(
+        inputs, codes, days, max_window_days=span_days, row_cap=span_days * _SLOTS_PER_DAY,
+    )
+    requests_by_row_cap = {
+        cap: plan_history_backfill(
+            inputs, codes, days, max_window_days=max_window_days, row_cap=cap,
+        ).request_count
+        for cap in row_cap_options
+    }
+    return HistoryRequestEstimate(
+        gap_count=sum(item.gap_count for item in coverage.items),
+        missing_rows=sum(item.expected_rows for item in coverage.items),
+        requests_by_row_cap=requests_by_row_cap,
+    )
+
+
+def classify_truncation(window: HistoryWindow, returned_ts: Iterable[dt.datetime]) -> Truncation:
+    """Classify grid coverage, using interior_missing for mixed gaps at both ends as well."""
+    returned = {_beijing(ts) for ts in returned_ts}
+    covered = tuple(ts in returned for ts in window.slots if window.st <= ts <= window.et)
+    count = sum(covered)
+    if not count:
+        return "empty"
+    if count == len(covered):
+        return "complete"
+    if all(covered[-count:]):
+        return "head_missing"
+    if all(covered[:count]):
+        return "tail_missing"
+    return "interior_missing"
+
+
 def parse_history(code: str, window: HistoryWindow, body: object) -> HistoryResult:
     history_path(code)
     if not isinstance(body, list):
@@ -433,15 +489,14 @@ def parse_history(code: str, window: HistoryWindow, body: object) -> HistoryResu
         today.MinuteBar(code, ts, dict(zip(today._FIELDS.values(), confirmed[ts], strict=True)))
         for ts in window.missing if ts in confirmed
     )
-    covered_ends = bool(window.slots) and (
-        window.slots[0] in confirmed and window.slots[-1] in confirmed
-    )
     return HistoryResult(
         bars=bars,
         rejected=rejected,
         duplicate=duplicate,
         conflict=conflict,
-        truncated=len(body) >= window.row_cap or not covered_ends,
+        truncated=(
+            len(body) >= window.row_cap or classify_truncation(window, confirmed) != "complete"
+        ),
         remaining=_segments(window.slots, set(window.missing).difference(confirmed)),
     )
 
