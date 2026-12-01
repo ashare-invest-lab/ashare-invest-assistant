@@ -442,6 +442,8 @@ def fetch_mairui_daily_bars(
     capped_list: bool = False,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
+    yield_after_code: bool = False,
+    prior_calls: int = 0,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -558,7 +560,9 @@ def fetch_mairui_daily_bars(
     page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
-    ready = {code for code in codes if code_ready and code_ready(code)}
+    ready = {
+        code for code in codes if not yield_after_code and code_ready and code_ready(code)
+    }
     plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
@@ -582,7 +586,8 @@ def fetch_mairui_daily_bars(
     issues = []
     bars: list[DailyBar] = []
     last_received: dt.datetime | None = None
-    calls = 0
+    calls = prior_calls
+    yielded = False
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
 
@@ -604,6 +609,16 @@ def fetch_mairui_daily_bars(
     response_stop = None
     window_deferred = False
     for index, code in enumerate(codes):
+        if yield_after_code:
+            # Keep one security's pages together: coverage evidence and IP-limit
+            # rollback are computed across those pages.
+            if calls > prior_calls:
+                yielded = True
+                break
+            # Read readiness only for the portion examined on this round.
+            if code_ready and code_ready(code):
+                ready.add(code)
+                continue
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
@@ -784,6 +799,8 @@ def fetch_mairui_daily_bars(
         missing=missing,
         issues=issues,
     )
+    if yielded:
+        stats["segment_yielded"] = True
     if written and last_received is not None:
         stats["fetched_at"] = fetched_at.isoformat()
     if response_stop:
