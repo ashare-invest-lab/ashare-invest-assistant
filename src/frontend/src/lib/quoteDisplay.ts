@@ -142,6 +142,16 @@ function parseCloseTime(value: unknown, { requireExactMilliseconds = false } = {
   return quoteTime(value);
 }
 
+/** /terminal 的 closed 快照中，仅识别北京观察当日交易日的 15:00 整。 */
+export function closedSessionQuoteDate(t: unknown, { now, session, tradeDate }: QuoteFreshnessOptions): string | null {
+  if (session !== 'closed' || now === undefined || !isDateString(tradeDate)) return null;
+  const quoteAt = parseCloseTime(t, { requireExactMilliseconds: true });
+  if (quoteAt === null || quoteAt !== atClose(tradeDate)) return null;
+  const observedAt = new Date(now);
+  if (!Number.isFinite(observedAt.getTime()) || observedAt.getTime() < quoteAt) return null;
+  return localParts(observedAt).date === tradeDate ? tradeDate : null;
+}
+
 export function quoteCloseTag(dataStatus: unknown, t: unknown, _dataAsOf: unknown, freshness: QuoteFreshnessOptions = {}): string | null {
   // 行级 data_as_of 是合并内容时点，不是采集证据（G-ARCH FE-2）。
   void _dataAsOf;
