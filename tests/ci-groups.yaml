@@ -129,6 +129,8 @@ tests:
   - {"file": "tests/backend/unit/test_import_storage_offline_cov_t6.py", "group": "parallel", "keywords": ["socket.connect/create_connection denied", "generated synthetic keys and tmp_path only", "no real DB or import files"], "unverified": false}
   - {"file": "tests/backend/unit/test_importing_preview_coverage_repair.py", "group": "parallel", "keywords": ["pure synthetic preview context"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_expiry_offline.py", "group": "parallel", "keywords": ["synthetic dates", "deny_network monkeypatch"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gapfill_min_cases.py", "group": "parallel", "keywords": ["synthetic minute labels", "N1 six-count skeleton", "no DB/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gapfill_min_reference.py", "group": "parallel", "keywords": ["synthetic 240 end labels", "no DB/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_intents_offline.py", "group": "parallel", "keywords": ["synthetic intents", "deny_network monkeypatch", "SHARING read-only"], "unverified": false}
   - {"file": "tests/backend/unit/test_ingest_vendor_lists_offline.py", "group": "parallel", "keywords": ["fake DB/transport", "deny_network monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_mairui_guard.py", "group": "parallel", "keywords": ["guarded DNS rejects before network", "environment read-only"], "unverified": false}
