@@ -268,6 +268,33 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 
 依据：`src/backend/app/features/horizon_adjust_factors.py:285`、`src/backend/app/features/horizon_adjust_factors.py:404`、`src/backend/app/features/horizon_adjust_factors.py:474`；F21/F23/F26/F27 口径以 #617 原节为准，本节只定接入位置与放开条件。
 
+### 4.4 最小读取契约
+
+最小读取契约是 Reader（个股页签与日报快照共用）对四张版本表的最低读取要求，后端同轮确认。表结构与写入链见 `docs/contracts/readers-4-write.md` §1–§2（PR #622）。HTTP 字段形状以 `docs/api-contract.md:708`、`docs/api-contract.md:710`、`docs/api-contract.md:712`、`docs/api-contract.md:714` 为准，本节不改字段名。
+
+**共用规则（四表都适用）**
+
+- **许可归属**：每行带 `source text NOT NULL`、`source_licence_id uuid NOT NULL`（FK `app.user_data_licences.id`）。读方每次按认证用户和请求时刻解析当前 active 证书，只读 `source='mairui' AND source_licence_id = <当前 active 证书>` 的行；旧证书行、他人行、无归属旧表（`market.fund_flows` 等）一律不读，结果按 `data_licence_unavailable` / `no_source` 返回。口径同 `src/backend/app/marketdata/owned_daily_read.py:42`。证书 UUID 不出响应。
+- **单位**：金额一律**元**（CNY，不用万元），数量一律**股**（不用手），比例为百分数。源单位未核实的字段标「未验证」，此时规范化列留 `NULL`、原值只留审计凭据；核实后在入库时**只换算一次**（`Decimal`），读方不再换算。
+- **可见时点 `available_at`**（财务、因子沿用列名 `available_from`，语义相同）：取 `max(源发布时刻（有源且可证时）, fetched_at, 表的业务门槛)`。没有可证的源发布时刻就取 `fetched_at`；**不得**用交易日、报告期或公告日（日期）当作可见时点；任何情况下不早于 `fetched_at`。
+- **修订**：一律追加版本行（`revision` 递增，`payload_hash` 区分内容），不覆盖、不删除旧版。
+- **PIT 选版**：对每个业务键，读方取 `available_at <= 截止时点` 的最新版本（按 `available_at DESC, revision DESC`）。HTTP 截止＝请求时刻（财务 `as_of` 再收窄）；日报截止＝快照截止 T。补采行只进 `fetched_at` 之后的快照。
+- **空值**：缺行、缺分量、单位未证 → `null`，不当 0。
+
+| 表 | ① 读方字段及类型 | ② 业务键（同证书内） | ③ 单位 | ④ 业务门槛与修订 |
+| --- | --- | --- | --- | --- |
+| 资金流 `market.fund_flow_versions` | `code text`、`trade_date date`、`amount numeric NULL`、`main_net / super_large_net / large_net / medium_net / small_net numeric NULL`、`main_net_pct numeric NULL`、`is_final boolean`、`available_at timestamptz`、`revision int`；原始四字段 `zmbtdcje/zmbddcje/zmstdcje/zmsddcje` 作审计凭据 | `(code, trade_date)` | 金额元、`main_net_pct` 百分数（`docs/api-contract.md:710`）；麦蕊原始金额单位、分档阈值、占比分母 **未验证**（`docs/strategies/feature_spec.md:292`、U4） | 门槛：不早于交易日 15:40 候选时点（`docs/strategies/feature_spec.md:294`），15:00 前取得的只作盘中证据；定稿以独立回执追加 `is_final=true` 版，定稿后有证更正追加版本 |
+| 财务 `market.financial_report_versions` | `code text`、`report_type text`（`balance/income/cashflow/pershareindex`）、`period_end date`、`report_period text`、`announce_date date`、`available_from timestamptz`、`is_restated boolean`、`supersedes_id uuid NULL`、规范化分量 `numeric NULL`、`currency text NULL`、`amount_unit text NULL`、`revision int` | `(issuer_id, security_class, report_type, period_end)` | 金额元、`eps/bvps` 元/股、`*_pct` 百分数，累计口径（`docs/api-contract.md:708`）；源币种与单位映射 **未验证**（U5） | 门槛：公告日下一开市日北京 09:30（`src/backend/app/reports/dimensions.py:175`）；重述／更正追加版本并以 `supersedes_id` 链接前版，不覆盖 |
+| 因子 `market.factor_value_versions` | `code text`、`trade_date date`、`factor_set_version text`、`factor_id text`、`category text`、`value numeric NULL`、`unit text NULL`、`market_rank int NULL`、`market_rank_pct numeric NULL`、`calc_version text`、`available_from timestamptz`、`revision int` | `(code, trade_date, factor_set_version, factor_id)` | 每个因子的单位、排名方向与样本数 **未验证**（`docs/api-contract.md:712`、U6）；单位未证的因子 `value` 读方返回 `null`；金额类因子核实后按元、数量类按股入库 | 同集同日同因子取最新可见版；不跨 `factor_set_version` 拼集；历史端点回填按实际 `fetched_at` 入账，不按 `trade_date` 反推 |
+| 公告 `market.announcement_versions` | `code text`、`announcement_key text`、`published_date date`、`published_precision text`（`date/time`）、`published_at timestamptz NULL`、`title text`、`category_raw text NULL`、`level_raw text NULL`、`url text NULL`、`first_seen_at timestamptz`、`available_at timestamptz`、`revision int`、撤回标记 | `(code, announcement_key)` | 无数值单位；日期按北京日期，`date` 精度的行 `published_at` 为 `NULL` | 门槛：`available_at >= first_seen_at`；纯日期公告不得以披露日 00:00 作可见时点；更正、撤回、时间精度修订追加版本 |
+
+**20 日完备口径（F21 及任何 20 日资金流窗口）**
+
+- 窗口＝截止 D（含）向前**连续 20 个开市日**，以受审 `market.trading_calendar` 为准；日历在窗口内缺覆盖 → 整体 `null`（不自行补日）。
+- 停牌日：按可信日线判定为当日无成交的开市日，计入 20 日窗口长度，但**不算有效 K**，也不要求有资金流行。
+- 有效 K：窗口内有成交的开市日。有效 K **< 15 → `null`**；任一有成交日缺资金流行或缺任一所需分量 → 整体 **`null`**（不当 0）。见 `docs/strategies/feature_spec.md:291`–`docs/strategies/feature_spec.md:296`。
+- 每个参与日须为定稿版且 `available_at <= 截止`；单位与盘后定稿时刻核实前（#617 §5.4 Q-S6），F21 保持硬缺口。完整公式与验收以 daily-report-inputs.md §2.1（#617 分支）为准。
+
 ## 5. 待裁定
 
 | 编号 | 问题 | 建议 |
