@@ -30,6 +30,7 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import suggestion_tracking, suggestions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog, strategies, strategy_instances
+from app.marketdata.daily_finality import final_at
 from app.tracking.engine import BEIJING, close_at, direction, due_date, evaluate, interval_return
 from app.tracking.service import OBS_SCHEMA, digest, stat
 from app.tracking.worker import TASK
@@ -305,6 +306,7 @@ def produced(env: Any) -> Any:
 
 
 def seed_market(env: Any, suggestion: Any) -> dt.datetime:
+    # Fictional daily bars in the dedicated, isolated selfcheck database.
     engine, _, _, owner, _, _ = env
     with engine.begin() as conn:
         days = {r.date: r.is_open for r in conn.execute(select(trading_calendar))}
@@ -338,7 +340,7 @@ def seed_market(env: Any, suggestion: Any) -> dt.datetime:
                         close=value * Decimal("1.01"),
                         volume=2000,
                         amount=200000,
-                        fetched_at=close_at(day),
+                        fetched_at=final_at(day),
                     )
                     .on_conflict_do_update(
                         index_elements=["code", "trade_date", "adj_type"],
@@ -347,7 +349,7 @@ def seed_market(env: Any, suggestion: Any) -> dt.datetime:
                             "high": value * Decimal("1.02"),
                             "low": value * Decimal("0.99"),
                             "close": value * Decimal("1.01"),
-                            "fetched_at": close_at(day),
+                            "fetched_at": final_at(day),
                         },
                     )
                 )

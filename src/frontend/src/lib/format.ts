@@ -8,10 +8,12 @@ import { ownValue } from './enumValue';
  * 崩成 ErrorBoundary（市场页实测），这属于白屏级缺陷，不能等类型可空化才修。
  * 调用方仍应自行决定 null 时显示什么文案（本函数只保证不崩）。
  */
-export const fmtTime = (t: string | null | undefined) => {
+export const fmtTime = (t: unknown) => {
   if (t === null || t === undefined || t === '') return '';
+  // 后端误传数字等非字符串时不抛错（G-FE-DST-FMTTIME）。
+  if (typeof t !== 'string') return '—';
   if (t.endsWith('+08:00') || !/(?:Z|[+-]\d{2}:?\d{2})$/i.test(t)) {
-    return t.replace('T', ' ').replace(/\+08:00$/, '').replace(/(:\d{2})\.\d+$/, '$1').replace(/:00$/, '');
+    return t.replace('T', ' ').replace(/\+08:00$/, '').replace(/(:\d{2})\.\d+$/, '$1').replace(/(\d{2}:\d{2}):00$/, '$1');
   }
   const date = new Date(t);
   if (Number.isNaN(date.getTime())) return t;
@@ -26,6 +28,18 @@ export const fmtTime = (t: string | null | undefined) => {
   const base = `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}`;
   return g('second') === '00' ? base : `${base}:${g('second')}`;
 };
+
+/** 由 fmtTime 结果取可显示的行情时分（含非零秒）；短的或非法值用破折号占位（G-FE-SLICE-DASH）。 */
+export function quoteClockText(formatted: string): string {
+  return /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(formatted) ? formatted.slice(11) : '—';
+}
+
+/** 从同一份格式化时间得到完整 title 和可见时钟文本。 */
+export function fmtClock(t: unknown): { title: string; text: string } {
+  const title = fmtTime(t);
+  return { title, text: quoteClockText(title) };
+}
+
 /** 行情价格：股票按既有规则显示，ETF 固定 3 位；cdr/index 的特殊位数未验证，按默认规则显示。 */
 const PRICE_RULES = {
   stock: { minimumFractionDigits: 2, maximumFractionDigits: 3 },

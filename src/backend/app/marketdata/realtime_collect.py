@@ -13,10 +13,13 @@ import json
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Final
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Engine, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -31,13 +34,14 @@ from app.db.tables.market import quotes_snapshot, securities
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.daily_lists import HALT as DAILY_HALT
-from app.ingest.daily_lists import STOP, credential, limited
+from app.ingest.daily_lists import STOP, credential, response_signal
 from app.ingest.egress import EgressDenied, mairui_get, single_egress
 from app.ingest.mode import verification_is_offline
 from app.ingest.runtime import get_ingest_core
 from app.ingest.state import Priority
-from app.ingest.upstream import Signal, classify
+from app.ingest.upstream import Signal
 from app.marketdata.daily_snapshot import active_licence_id
+from app.marketdata.realtime_publish import publish_committed_batch
 
 log = logging.getLogger("app.marketdata.realtime_collect")
 
@@ -45,25 +49,29 @@ log = logging.getLogger("app.marketdata.realtime_collect")
 HALT = DAILY_HALT
 SOURCE = "mairui"
 # Endpoint documented in docs/plan.md §2.1 and §0A.6.
-PATH = "/hsrl/ssjy_more?stock_codes="
+PATH = "/hsrl/ssjy_more/"
 # docs/plan.md §0A.6 / §2.1: the multi-stock endpoint accepts at most 20 codes.
 MAX_CODES_PER_REQUEST = 20
 OPEN_SESSIONS = frozenset({"morning", "afternoon"})
 _TIMESTAMP_TEXT = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
+_LOCAL_TIMESTAMP_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
+_CODE_GAP_REASONS = ("dm_missing", "dm_format", "unmatched", "duplicate", "coverage")
 
-# 原始字段名均未验证（U8，T-B195）。每个系统字段只允许一个原始字段名。
-REALTIME_FIELD_MAP: Final[Mapping[str, str]] = {
-    "code": "code",
-    "ts": "ts",
-    "price": "price",
-    "pct_change": "pct_change",
-    "volume": "volume",
-    "amount": "amount",
-    "is_suspended": "is_suspended",
-    "limit_up": "limit_up",
-    "limit_down": "limit_down",
+# 出处：T003 §1 与 T-B195 U8 Q2 实测映射登记，实测键优先于兼容键。
+# t 无时区时按 Asia/Shanghai 解释为约定，尚未验证。
+# volume、停牌、涨跌停暂不映射，保持 null。
+REALTIME_FIELD_MAP: Final[Mapping[str, tuple[str, ...]]] = {
+    "code": ("dm",),
+    "ts": ("t", "ts"),
+    "price": ("p", "price"),
+    "pct_change": ("pc", "pct_change"),
+    "volume": (),
+    "amount": ("cje", "amount"),
+    "is_suspended": (),
+    "limit_up": (),
+    "limit_down": (),
 }
 
 Transport = Callable[[str, str], tuple[int, object]]
@@ -101,7 +109,10 @@ def _response_rows(body: object) -> list[Mapping[str, object]]:
 
 
 def _mapped_value(row: Mapping[str, object], field: str) -> object | None:
-    return row.get(REALTIME_FIELD_MAP[field])
+    for key in REALTIME_FIELD_MAP[field]:
+        if (value := row.get(key)) is not None:
+            return value
+    return None
 
 
 def _quote_timestamp(value: object) -> dt.datetime:
@@ -124,38 +135,108 @@ def _quote_timestamp(value: object) -> dt.datetime:
     return stamp.astimezone(dt.UTC)
 
 
-def _normalise_rows(
-    requested: Sequence[str], rows: Iterable[Mapping[str, object]], fetched_at: dt.datetime
-) -> list[dict[str, object]]:
-    expected = set(requested)
-    raw_codes: dict[str, list[str]] = {}
+def _mapped_quote_timestamp(row: Mapping[str, object]) -> dt.datetime:
+    value = _mapped_value(row, "ts")
+    if (
+        row.get("t") is not None
+        and isinstance(value, str)
+        and _LOCAL_TIMESTAMP_TEXT.fullmatch(value)
+    ):
+        try:
+            stamp = dt.datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise RealtimeCollectionStoppedError("realtime_timestamp_invalid") from exc
+        value = stamp.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+    return _quote_timestamp(value)
+
+
+def _parse_response_code(value: object) -> tuple[str, str | None] | None:
+    if not isinstance(value, str):
+        return None
+    code = value.strip()
+    if re.fullmatch(r"\d{6}", code):
+        return code, None
+    if suffix := re.fullmatch(r"(\d{6})\.(?ai:(SH|SZ|BJ))", code):
+        return suffix[1], suffix[2].upper()
+    if prefix := re.fullmatch(r"(?ai:(SH|SZ|BJ))(\d{6})", code):
+        return prefix[2], prefix[1].upper()
+    return None
+
+
+def _match_response_code(
+    parsed: tuple[str, str | None] | None, requested_by_digits: Mapping[str, list[str]]
+) -> str | None:
+    if parsed is None:
+        return None
+    digits, exchange = parsed
+    candidates = requested_by_digits.get(digits, [])
+    if len(candidates) != 1:
+        return None
+    code = candidates[0]
+    return code if exchange is None or code.partition(".")[2] == exchange else None
+
+
+def _match_response_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]]
+) -> tuple[dict[str, Mapping[str, object]], dict[str, int]]:
+    requested_by_digits: dict[str, list[str]] = {}
     for code in requested:
-        raw_codes.setdefault(code.split(".", 1)[0], []).append(code)
-    found: set[str] = set()
-    output: list[dict[str, object]] = []
+        requested_by_digits.setdefault(code.split(".", 1)[0], []).append(code)
+    reasons = dict.fromkeys(_CODE_GAP_REASONS, 0)
+    forms = {"form_digits": 0, "form_suffix": 0, "form_prefix": 0, "form_other": 0}
+    matched: dict[str, Mapping[str, object]] = {}
+    seen: set[str] = set()
     for row in rows:
-        # 既有测试入口使用规范 code，ssjy_more 的响应使用六位无后缀 dm。
-        code_value = _mapped_value(row, "code")
-        dm_value = row.get("dm")
-        if dm_value is None:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        if not isinstance(dm_value, str) or not re.fullmatch(r"\d{6}", dm_value):
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        dm_candidates = raw_codes.get(dm_value, [])
-        if len(dm_candidates) != 1:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        dm_code = dm_candidates[0]
-        if code_value is not None and code_value != dm_code:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        code_value = dm_code
-        if not isinstance(code_value, str) or code_value not in expected or code_value in found:
-            raise RealtimeCollectionStoppedError("realtime_code_invalid")
-        found.add(code_value)
+        dm_value = _mapped_value(row, "code")
+        parsed_dm = _parse_response_code(dm_value)
+        if parsed_dm is None:
+            reasons["dm_missing" if dm_value is None else "dm_format"] += 1
+            forms["form_other"] += 1
+            continue
+        if parsed_dm[1] is None:
+            forms["form_digits"] += 1
+        elif "." in str(dm_value):
+            forms["form_suffix"] += 1
+        else:
+            forms["form_prefix"] += 1
+
+        dm_code = _match_response_code(parsed_dm, requested_by_digits)
+        code_value = row.get("code")
+        if dm_code is None or (
+            code_value is not None
+            and _match_response_code(_parse_response_code(code_value), requested_by_digits)
+            != dm_code
+        ):
+            reasons["unmatched"] += 1
+            continue
+        if dm_code in seen:
+            # duplicate 计每个代码首条之后的多余记录，所有重复记录均不入库。
+            reasons["duplicate"] += 1
+            matched.pop(dm_code, None)
+            continue
+        seen.add(dm_code)
+        matched[dm_code] = row
+
+    reasons["coverage"] = len(set(requested) - matched.keys())
+    counts = {
+        "requested": len(requested),
+        "rows": sum(forms.values()),
+        "matched": len(matched),
+        **reasons,
+        **forms,
+    }
+    return matched, counts
+
+
+def _assemble_rows(matched: Mapping[str, Mapping[str, object]]) -> list[dict[str, object]]:
+    # 只对通过代码校验的记录处理时间戳和行情字段。
+    output: list[dict[str, object]] = []
+    for code, row in matched.items():
         payload = dict(row)
-        quote_ts = _quote_timestamp(_mapped_value(row, "ts"))
+        quote_ts = _mapped_quote_timestamp(row)
         output.append(
             {
-                "code": code_value,
+                "code": code,
                 "ts": quote_ts,
                 "price": _mapped_value(row, "price"),
                 "pct_change": _mapped_value(row, "pct_change"),
@@ -169,21 +250,46 @@ def _normalise_rows(
                 "limit_down": None,
             }
         )
-    if found != expected:
-        raise RealtimeCollectionStoppedError("realtime_code_invalid")
     return output
+
+
+def _match_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]]
+) -> tuple[list[dict[str, object]], dict[str, int]]:
+    matched, counts = _match_response_rows(requested, rows)
+    return _assemble_rows(matched), counts
+
+
+def _log_code_counts(counts: Mapping[str, int], *, batch_id: str | None = None) -> None:
+    heading = "实时行情代码部分覆盖" if counts["matched"] else "实时行情代码校验失败"
+    details = " ".join(f"{key}={count}" for key, count in counts.items())
+    if batch_id is not None:
+        details = f"batch_id={batch_id} {details}"
+    log.warning("%s %s", heading, details)
+
+
+def _normalise_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]], fetched_at: dt.datetime
+) -> list[dict[str, object]]:
+    matched, counts = _match_response_rows(requested, rows)
+    if not matched or any(counts[reason] for reason in _CODE_GAP_REASONS):
+        _log_code_counts(counts)
+    if not matched:
+        raise RealtimeCollectionStoppedError("realtime_code_invalid")
+    return _assemble_rows(matched)
 
 
 def _validate_response(
     status: int, body: object, *, halt: Path | None = None
 ) -> list[Mapping[str, object]]:
-    if status in (101, 103, 429, 503) or status != 200:
-        if status in (101, 103, 429, 503) and halt is not None:
-            _persist_halt(halt, f"realtime_http_{status}")
+    signal, _ = response_signal(status, body)
+    if signal in {Signal.UNKNOWN_RESPONSE, Signal.INVALID} and halt is not None:
+        _persist_halt(halt, signal.value)
+    if status != 200:
         if status in (103, 429):
             log.error("实时行情上游触发限流，停止本轮")
         raise RealtimeCollectionStoppedError(f"realtime_http_{status}")
-    if limited(status, body) or classify(status, body) is not Signal.OK:
+    if signal != Signal.OK:
         raise RealtimeCollectionStoppedError("realtime_upstream_error")
     return _response_rows(body)
 
@@ -299,7 +405,8 @@ def _write_rows(conn: Connection, rows: Sequence[dict[str, object]], batch_id: u
         index_where=quotes_snapshot.c.source_licence_id.is_not(None)
         & quotes_snapshot.c.source.in_([SOURCE]),
     )
-    result = conn.execute(stmt)
+    # psycopg 在 INSERT 结果关闭后可能不再提供 rowcount。
+    result = conn.execute(stmt.execution_options(preserve_rowcount=True))
     return max(int(result.rowcount or 0), 0)
 
 
@@ -360,7 +467,29 @@ def realtime_quotes_seam[T](
 ) -> T:
     if sender is None:
         return operation(*args, **options)
+    if (before_send := options.get("before_send")) is not None:
+        params = signature(operation).parameters
+        if not any(
+            p.kind == Parameter.VAR_KEYWORD
+            or (p.name == "before_send"
+                and p.kind in {Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD})
+            for p in params.values()
+        ):
+            assert callable(before_send)  # noqa: S101 - supplied by collection.
+            before_send()
+            del options["before_send"]
     return operation(*args, transport=sender, **options)
+
+
+def _transport_with_query(upstream: Transport) -> Callable[..., tuple[int, object]]:
+    # Injected realtime transports take two arguments and return decoded bodies.
+    def send(
+        path: str, secret: str, query: str = "", decimal: bool = False
+    ) -> tuple[int, object]:
+        del decimal
+        return upstream(path.removesuffix("/") + query if query else path, secret)
+
+    return send
 
 
 def _fetch_with_egress(
@@ -375,16 +504,19 @@ def _fetch_with_egress(
     secret_loader: SecretLoader,
     stop: Path,
     halt: Path,
+    query: str = "",
+    before_send: Callable[[], None] | None = None,
 ) -> tuple[int, object]:
     if stop.is_file():
         _persist_halt(halt, "STOP")
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
     if halt.is_file():
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
-    if upstream is not None and verification_is_offline():
+    sender = _transport_with_query(upstream) if upstream is not None else None
+    if sender is not None and verification_is_offline():
         # Replay transport is an explicit offline seam. It never loads a
         # credential or enters the live egress path.
-        return upstream(path, "")
+        return sender(path, "", query)
     core = get_ingest_core()
     if core is None:
         raise RealtimeCollectionStoppedError("ingest_core_unavailable")
@@ -401,12 +533,14 @@ def _fetch_with_egress(
                 licence_id=licence_id,
                 user_id=owner,
                 path=path,
+                query=query,
                 secret=secret,
                 priority=Priority.P0,
                 clock=lambda: _now(None),
                 stop=stop,
                 halt=halt,
-                sender=upstream,
+                sender=sender,
+                **({"before_send": before_send} if before_send is not None else {}),
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
@@ -455,6 +589,7 @@ def collect_realtime_quotes(
     if engine is None:
         raise ValueError("engine is required for a live realtime collection")
     fetched_rows: list[dict[str, object]] = []
+    counts: Counter[str] = Counter()
     for group in _chunks(codes, MAX_CODES_PER_REQUEST):
         request_stamp = _now(read_clock())
         request_clock = _open_clock(conn, settings, request_stamp)
@@ -463,33 +598,54 @@ def collect_realtime_quotes(
         request_licence = active_licence_id(conn, owner, request_stamp)
         if request_licence is None:
             raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
-        path = PATH + quote(",".join(group), safe=",")
+        query = "?stock_codes=" + quote(",".join(code.split(".", 1)[0] for code in group), safe=",")
+
+        def check_session(licence: uuid.UUID = request_licence) -> None:
+            stamp = _now(read_clock())
+            current = _open_clock(conn, settings, stamp)
+            if current is None or current.session.value not in OPEN_SESSIONS:
+                raise RealtimeCollectionStoppedError("realtime_session_closed")
+            if active_licence_id(conn, owner, stamp) != licence:
+                raise RealtimeCollectionStoppedError("realtime_licence_unavailable")
+
         status, body = _fetch_with_egress(
             engine,
             settings,
             owner=owner,
             licence_id=request_licence,
-            now=request_stamp,
-            path=path,
+            now=request_stamp, before_send=check_session,
+            path=PATH,
+            query=query,
             upstream=hook,
             secret_loader=secret_loader,
             stop=stop,
             halt=halt_path,
         )
+        rows, group_counts = _match_rows(group, _validate_response(status, body, halt=halt_path))
+        counts.update(group_counts)
         fetched_rows.extend(
             {
                 **row,
                 "source_licence_id": request_licence,
                 "fetched_at": request_stamp,
             }
-            for row in _normalise_rows(
-                group, _validate_response(status, body, halt=halt_path), request_stamp
-            )
+            for row in rows
         )
+    if not fetched_rows:
+        _log_code_counts(counts, batch_id="-")
+        raise RealtimeCollectionStoppedError("realtime_code_invalid")
     if stop.is_file() or halt_path.is_file():
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
+    batch_id = uuid.uuid4()
+    if any(counts[reason] for reason in _CODE_GAP_REASONS):
+        _log_code_counts(counts, batch_id=str(batch_id))
     with engine.begin() as write_conn:
-        return _write_rows(write_conn, fetched_rows, uuid.uuid4())
+        written = _write_rows(write_conn, fetched_rows, batch_id)
+    if written > 0 and hook is None:
+        publish_committed_batch(
+            engine, settings, owner=owner, batch_id=batch_id, codes=tuple(codes), clock=read_clock
+        )
+    return written
 
 
 def realtime_quotes_task(

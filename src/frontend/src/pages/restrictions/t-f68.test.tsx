@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter, RouterProvider, createMemoryRouter } from 'react-router';
@@ -29,6 +29,25 @@ describe('T-F68 限制管理页', () => {
     expect(await screen.findByText('示例银行')).toBeInTheDocument();
   });
 
+  it('目标名称缺失或为空时，目标单元格显示名称缺证和原始 ID', async () => {
+    const base = {
+      kind: 'blocklist', target_type: 'security', until: null, reason: null,
+      created_at: '2026-11-20T12:00:00+08:00', status: 'active', removed_at: null,
+    } satisfies Omit<Restriction, 'id' | 'target_id' | 'name'>;
+    const items = [
+      { ...base, id: 'restriction-example-null', target_id: '600000.SH', name: null },
+      { ...base, id: 'restriction-example-empty', target_id: '600001.SH', name: '' },
+      { ...base, id: 'restriction-example-missing', target_id: '600002.SH' },
+    ];
+    server.use(http.get(`${API}/restrictions`, () => HttpResponse.json({ items, next_cursor: null, gaps: [] })));
+    renderPage();
+    for (const { target_id } of items) {
+      const cell = await screen.findByRole('cell', { name: `名称：缺证 ${target_id}` });
+      expect(within(cell).getByText('名称：缺证', { exact: true })).toBeVisible();
+      expect(within(cell).getByText(target_id, { exact: true })).toBeVisible();
+    }
+  });
+
   it('空列表显示明确空态，且可以按类型筛选并写入 URL', async () => {
     server.use(http.get(`${API}/restrictions`, () => HttpResponse.json({ items: [], next_cursor: null })));
     renderPage();
@@ -43,17 +62,22 @@ describe('T-F68 限制管理页', () => {
   });
 
   it('冷静期缺少未来截止时间时不可提交，补齐后新增项进入列表', async () => {
+    server.use(http.get(`${API}/securities/search`, () => HttpResponse.json({
+      items: [{ security_code: '999993.SH', name: '虚构证券甲' }], master_as_of: '2026-11-21',
+    })));
     const user = userEvent.setup();
     renderPage();
     await screen.findByTestId('restrictions-page');
     fireEvent.mouseDown(screen.getByRole('combobox', { name: '限制类型' }));
     fireEvent.click(await screen.findByText('冷静期', { selector: '.ant-select-item-option-content' }));
     expect(screen.getByTestId('restriction-create')).toBeDisabled();
-    await user.type(screen.getByLabelText('目标 ID'), 'strategy-example-new');
+    await user.type(screen.getByRole('combobox', { name: '目标' }), '虚构证券甲');
+    await user.click(await screen.findByText('虚构证券甲 · 999993.SH'));
+    expect(screen.getByTestId('restriction-create')).toBeDisabled();
     fireEvent.change(screen.getByLabelText('截止时间'), { target: { value: '2099-12-31T23:00' } });
     expect(screen.getByTestId('restriction-create')).toBeEnabled();
     await user.click(screen.getByTestId('restriction-create'));
-    expect(await screen.findByText('strategy-example-new')).toBeInTheDocument();
+    expect(await within(screen.getByTestId('restrictions-table')).findByText('999993.SH')).toBeInTheDocument();
   });
 
   it('删除后默认列表不再显示该行，页面没有把删除说成可交易', async () => {

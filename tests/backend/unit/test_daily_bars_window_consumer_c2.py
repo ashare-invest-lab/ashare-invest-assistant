@@ -119,25 +119,48 @@ def test_calendar_hole_never_reserves_or_sends(history, missing):
 @pytest.mark.parametrize("signal", ["STOP", "HALTED", 103, 429])
 def test_stop_on_second_history_page_rolls_back_and_blocks_next_tick(history, monkeypatch, signal):
     original = history.transport
+    code = "999991.SH"
+    first_page = (code, dt.date(2026, 11, 6), dt.date(2026, 11, 9))
+    second_page = (code, dt.date(2026, 11, 10), dt.date(2026, 11, 11))
+    first_page_bars = ()
+    hard_stop = isinstance(signal, str)
 
     def send(code, start, end):
-        result = original(code, start, end)
+        nonlocal first_page_bars
+        status, payload = original(code, start, end)
+        if (code, start, end) == first_page:
+            first_page_bars = tuple((bar.code, bar.trade_date) for bar in payload.bars)
         if len(history.calls) == 2:
-            if isinstance(signal, str):
+            if hard_stop:
                 (history.root / signal).touch()
             else:
                 return signal, None
-        return result
+        return status, payload
 
-    monkeypatch.setattr(fetcher, "persist_halt", lambda *args: False)
-    assert consume(history, queue(history, window=5), transport=send) == "halted"
-    assert len(history.calls) == 2
-    assert facts(history)[2] == 0
-    assert facts(history)[0][0].error_code == "daily_bars_halt_persist_failed"
-    if isinstance(signal, str):
+    if hard_stop:
+        monkeypatch.setattr(fetcher, "persist_halt", lambda *args: False)
+    assert consume(history, queue(history, window=5), transport=send) == (
+        "halted" if hard_stop else "failed"
+    )
+    assert history.calls == [first_page, second_page]
+    assert first_page_bars == ((code, first_page[1]), (code, first_page[2]))
+    items, runs, bars = facts(history)
+    assert bars == 0
+    assert code not in (runs[0].stats.get("history_evidence") or {})
+    if hard_stop:
+        assert items[0].status == "halted"
+        assert items[0].error_code == "daily_bars_halt_persist_failed"
         (history.root / signal).unlink()
-    assert consume(history, queue(history, seq=1, window=5)) == "halted"
-    assert len(history.calls) == 2
+        assert consume(history, queue(history, seq=1, window=5)) == "halted"
+        assert history.calls == [first_page, second_page]
+        assert facts(history)[2] == 0
+    else:
+        assert items[0].status == "failed"
+        assert items[0].error_code == "daily_bars_resume_pending"
+        assert runs[0].error == "daily_bars_ip_limited"
+        # The first page was complete before its bars were discarded on the second page.
+        assert runs[0].stats["missing"] == 0
+        assert not list(history.root.glob("*HALTED"))
 
 
 def test_second_page_exception_keeps_original_failed_run_and_no_bars(history):

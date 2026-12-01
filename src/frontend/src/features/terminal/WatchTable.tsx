@@ -5,9 +5,9 @@ import { StarFilled } from '@ant-design/icons';
 import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalScope } from '../../api/types';
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
-import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
+import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale, quoteCloseTagText } from '../../lib/quoteDisplay';
+import { closedSessionQuoteDate, isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -37,7 +37,17 @@ export function AccountStrip({ account }: { account: TerminalAccount | null | un
 /** 行 id 用稳定引用（批量事务按 id 对齐） */
 const rowIdOf = (r: TerminalRow) => r.security_code;
 
-export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate }: {
+function finiteDecimal(value: unknown): number | null {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+const weightOf = (r: TerminalRow) => finiteDecimal(r.holding?.weight_pct);
+const amountOf = (r: TerminalRow) => finiteDecimal(r.quote?.amount);
+const weightFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2, useGrouping: false });
+
+export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate, staleThresholdS }: {
   rows: TerminalRow[];
   loading: boolean;
   scope: TerminalScope;
@@ -48,10 +58,12 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
   serverTime?: string;
   session?: string;
   tradeDate?: string;
+  staleThresholdS?: number | null;
 }) {
+  const freshness = useMemo(() => ({ now: serverTime, session, tradeDate, staleThresholdS }), [serverTime, session, tradeDate, staleThresholdS]);
   const columns = useMemo<DataColumn<TerminalRow>[]>(() => [
     {
-      key: 'name', header: '简称 / 代码', width: 150, pinned: 'left', value: (r) => r.security_code,
+      key: 'name', header: '简称 / 代码', width: 162, pinned: 'left', value: (r) => r.security_code,
       render: (r) => (
         <div className="cell-name">
           {r.focus ? <StarFilled className="star" /> : null}{r.name}
@@ -61,21 +73,32 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       ),
     },
     {
-      key: 'price', header: '现价', width: 118, numeric: true, value: (r) => (r.quote?.price != null && r.quote.price !== '' ? Number(r.quote.price) : null),
+      key: 'price', header: '现价', width: 132, numeric: true, value: (r) => (r.quote?.price != null && r.quote.price !== '' ? Number(r.quote.price) : null),
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
-        const freshness = { now: serverTime, session, tradeDate };
-        const aged = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness);
-        const closeTag = quoteCloseTagText(r.data_status, q.t, freshness);
-        const quoteTime = !closeTag && q.t && (aged || r.data_status === 'stale') ? fmtTime(q.t) : null;
-        const hasPrice = q.price !== null && q.price !== undefined && q.price !== '';
+        const aged = r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(q.t, freshness);
+        const stale = aged || r.data_status === 'stale';
+        const closeTag = quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness);
+        const quoteTime = stale && !closeTag ? fmtTime(q.t) : '';
+        const clock = quoteTime ? quoteClockText(quoteTime) : null;
+        const date = clock && clock !== '—' ? quoteTime.slice(0, 10) : null;
+        const hasPrice = q.price != null && q.price !== '';
+        const freshCloseDate = hasPrice && r.data_status === 'fresh' && !stale ? closedSessionQuoteDate(q.t, freshness) : null;
         return (
-          <>
-            <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
-            {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
-            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
-          </>
+          <div className="watch-quote">
+            <div className="watch-quote-main">
+              <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
+              {clock ? <span className="muted small mono" title={quoteTime}>{clock}</span> : null}
+            </div>
+            {stale ? (
+              <div className="watch-quote-meta small">
+                <span className="watch-quote-stale">{DATA_STATUS.stale.text}{closeTag || date ? ' ·' : ''}</span>
+                {closeTag ? <span data-testid="quote-stale-tag">{closeTag}</span> : date ? <span>{date}</span> : null}
+              </div>
+            ) : null}
+            {freshCloseDate ? <div className="watch-quote-meta small muted">收盘·{freshCloseDate}</div> : null}
+          </div>
         );
       },
     },
@@ -83,11 +106,21 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'chg', header: '涨跌%', width: 66, numeric: true, value: (r) => (r.quote?.change_pct != null ? Number(r.quote.change_pct) : null),
       render: (r) => (r.quote?.change_pct != null ? <span className={pctClass(r.quote.change_pct)}>{signed(r.quote.change_pct)}%</span> : <span className="muted">—</span>),
     },
-    { key: 'amount', header: '成交额', width: 66, numeric: true, value: (r) => (r.quote?.amount != null ? Number(r.quote.amount) : null), render: (r) => fmtAmount(r.quote?.amount) },
     {
-      key: 'weight', header: '持仓占比', width: 70, numeric: true, value: (r) => (r.holding ? Number(r.holding.weight_pct) : null),
+      key: 'amount', header: '成交额', width: 90, numeric: true, value: amountOf,
+      render: (r) => {
+        const amount = amountOf(r);
+        return amount === null ? '—' : `${fmtAmount(amount)}元`;
+      },
+    },
+    {
+      key: 'weight', header: '持仓占比', width: 70, numeric: true, value: weightOf,
       tooltip: (r) => (r.holding ? `持仓 ${r.holding.qty} 股 · 可卖 ${r.holding.sellable_qty} · 成本 ${r.holding.cost_price}` : undefined),
-      render: (r) => (r.holding ? <span className={Number(r.holding.weight_pct) > 20 ? 'warn' : ''}>{r.holding.weight_pct}%</span> : <span className="muted">—</span>),
+      render: (r) => {
+        const weight = weightOf(r);
+        if (weight === null) return <span className="muted">—</span>;
+        return <span className={weight > 20 ? 'warn' : undefined}>{weightFormat.format(weight)}%</span>;
+      },
     },
     {
       key: 'pnl', header: '浮盈%', width: 64, numeric: true, value: (r) => (r.holding?.pnl_pct != null ? Number(r.holding.pnl_pct) : null),
@@ -122,8 +155,8 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'risk', header: '风控', width: 50, sortable: false,
       render: (r) => (r.max_risk_level ? <span style={{ color: tagOf(RISK_LEVEL, r.max_risk_level).color === 'red' ? '#ff7b72' : tagOf(RISK_LEVEL, r.max_risk_level).color === 'orange' ? '#f0b429' : labelOf(RISK_LEVEL, r.max_risk_level) ? '#58a6ff' : '#7d8794' }}>{tagOf(RISK_LEVEL, r.max_risk_level).text}</span> : <span className="muted">—</span>),
     },
-    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate }) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
-  ], [serverTime, session, tradeDate]);
+    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
+  ], [freshness]);
 
   return (
     <>
@@ -136,16 +169,17 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         testId="watch-table"
         rows={rows}
         columns={columns}
+        rowHeight={36}
         loading={loading}
         getRowId={rowIdOf}
         batchUpdates
         selectedId={selected}
         onRowClick={onSelect}
         onRowDoubleClick={onOpen}
-        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (serverTime !== undefined && isQuoteStale(r.quote?.t, { now: serverTime, session, tradeDate })) ? 'row-stale' : undefined)}
+        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness)) ? 'row-stale' : undefined)}
         emptyText="暂无自选或持仓"
       />
-      <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 灰显行 = 数据已过期/不可用</div>
+      <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 过期行情在现价列标记「已过期」，不可用见数据列</div>
     </>
   );
 }

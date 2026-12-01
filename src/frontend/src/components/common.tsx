@@ -42,9 +42,22 @@ export function ConsensusBadge({ status, actions }: { status: ConsensusStatus; a
   return <span className="cons-badge none">无</span>;
 }
 
+function safeAsOfText(asOf: unknown): string | null {
+  if (typeof asOf !== 'string') return null;
+  const timestamp = asOf.trim();
+  if (!timestamp || !Number.isFinite(Date.parse(timestamp.replace(/^(\d{4}-\d{2}-\d{2}) (?=\d{2}:)/, '$1T')))) return null;
+  // Date.parse 会把部分越界日期顺延到下个月，单独核对日期部分。
+  const date = timestamp.match(/^\d{4}-\d{2}-\d{2}(?=[Tt ]|$)/)?.[0];
+  if (date && new Date(date).toJSON()?.slice(0, 10) !== date) return null;
+  return fmtTime(asOf);
+}
+
 /** 数据状态的原因文字：数据时间 + 每条缺口（GAP_REASON + message） */
-function dataStatusLines(asOf?: string | null, gaps?: Gap[]): string[] {
-  return [asOf ? `数据时间 ${fmtTime(asOf)}` : null, ...(gaps ?? []).map((g) => `${g.key}：${ownValue(GAP_REASON, g.reason, '未知')} — ${g.message}`)]
+function dataStatusLines(asOf: unknown, gaps?: Gap[]): string[] {
+  // asOf 为 null/undefined 表示无来源或未提供（S1F18 契约用例锁定不加说明）；空串、数字、非法字符串显示兜底文案。
+  const asOfText = asOf == null ? null : safeAsOfText(asOf);
+  const asOfLine = asOf == null ? null : asOfText === null ? '数据时间未知' : `数据时间 ${asOfText}`;
+  return [asOfLine, ...(gaps ?? []).map((g) => `${g.key}：${ownValue(GAP_REASON, g.reason, '未知')} — ${g.message}`)]
     .filter((x): x is string => !!x);
 }
 
@@ -54,7 +67,7 @@ function dataStatusLines(asOf?: string | null, gaps?: Gap[]): string[] {
  */
 const NOT_APPLICABLE_TAG = { text: '不适用', color: 'var(--text-3, #8c8c8c)' };
 
-export function DataStatusTag({ status, asOf, gaps }: { status: DataStatus; asOf?: string | null; gaps?: Gap[] }) {
+export function DataStatusTag({ status, asOf, gaps }: { status: DataStatus; asOf?: unknown; gaps?: Gap[] }) {
   const d = isNotApplicable(gaps) ? NOT_APPLICABLE_TAG : ownValue(DATA_STATUS, status, UNKNOWN_ENUM);
   const lines = dataStatusLines(asOf, gaps);
   const body = (
@@ -101,7 +114,7 @@ const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
  * 正文里可见的缺数 / 过期原因（评审 T-F22a M2）：stale / partial / unavailable 或有 gaps 时显示。
  * 原因含 data_licence_unavailable 时附“去设置数据证书”链接。
  */
-export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: string | null; testId?: string }) {
+export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: unknown; testId?: string }) {
   if (!gaps.length && !NOTE_STATUS.includes(status)) return null;
   if (isNotApplicable(gaps)) {
     return (
@@ -112,8 +125,11 @@ export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: D
   }
   const licence = gaps.some((g) => g.reason === 'data_licence_unavailable');
   const onlySuspended = gaps.length > 0 && gaps.every((g) => g.reason === 'suspended');
+  const asOfText = status === 'stale' && asOf != null ? safeAsOfText(asOf) : null;
   const head = onlySuspended && status !== 'stale' ? '停牌说明'
-    : status === 'unavailable' ? '数据暂不可用' : status === 'stale' ? `数据已过期${asOf ? `（截至 ${fmtTime(asOf)}）` : ''}` : status === 'partial' ? '部分数据缺失' : '数据提示';
+    : status === 'unavailable' ? '数据暂不可用'
+    : status === 'stale' ? `数据已过期${asOf == null ? '' : asOfText === null ? '（截至时间未知）' : `（截至 ${asOfText}）`}`
+    : status === 'partial' ? '部分数据缺失' : '数据提示';
   return (
     <div className="gap-note small" role="note" aria-label="数据状态说明" data-testid={testId} data-status={status}>
       <b>{head}</b>

@@ -18,7 +18,7 @@ import {
   ACTION_SHORT, CHECK_ON, DIMENSION, EPISTEMIC, EVAL_STATE, EXECUTABILITY, GAP_REASON, HORIZON, LIFECYCLE, ORIGIN, REASON_CODE,
   RELEASE_KIND, SIGNAL_STATE, SUGGESTION_STATUS, VIEW,
 } from '../i18n/labels';
-import { fmtTime, providerText, ruleCountText } from '../lib/format';
+import { fmtClock, fmtTime, providerText, ruleCountText } from '../lib/format';
 import { AddToResearch } from '../features/research/AddToResearch';
 import { useCreatePlanDraft } from '../api/planQueries';
 import { useMarkViewed, useRefreshSuggestion, useSuggestionAction, useSuggestionTracking } from '../api/suggestionQueries';
@@ -167,16 +167,23 @@ function StrategyCard({ s, sg }: { s: StrategyConclusion; sg: Suggestion }) {
       {rs.length ? (
         <div className="sc-sec blocked">
           <h4>不可执行原因 · 解除条件</h4>
-          {rs.map((r) => (
-            <div key={r.id} className={`reason reason-${r.status}`} data-testid={`sg-reason-${r.id}`}>
-              <div>{r.status === 'released' ? <Tag color="green">已解除</Tag> : null}<Tag color={r.status === 'active' ? 'orange' : 'default'}>{r.code}</Tag><b>{(labelOf(REASON_CODE, r.code) ?? '未知')}</b>：{r.description}</div>
-              <div className="rc">
-                解除条件（{(labelOf(RELEASE_KIND, r.release_condition.kind) ?? '未知')}）：{r.release_condition.human_text}
-                {r.release_condition.expr ? <code>{r.release_condition.expr}</code> : null}
+          {rs.map((r) => {
+            const detectedAt = fmtClock(r.detected_at);
+            const releasedAt = r.released_at ? fmtClock(r.released_at) : null;
+            return (
+              <div key={r.id} className={`reason reason-${r.status}`} data-testid={`sg-reason-${r.id}`}>
+                <div>{r.status === 'released' ? <Tag color="green">已解除</Tag> : null}<Tag color={r.status === 'active' ? 'orange' : 'default'}>{r.code}</Tag><b>{(labelOf(REASON_CODE, r.code) ?? '未知')}</b>：{r.description}</div>
+                <div className="rc">
+                  解除条件（{(labelOf(RELEASE_KIND, r.release_condition.kind) ?? '未知')}）：{r.release_condition.human_text}
+                  {r.release_condition.expr ? <code>{r.release_condition.expr}</code> : null}
+                </div>
+                <div className="muted small">
+                  检查时机：{r.release_condition.check_on.map((c) => (labelOf(CHECK_ON, c) ?? '未知')).join('、')} · {r.release_condition.machine_checkable ? '系统自动检查' : '需您操作'} · 检出 <span title={detectedAt.title}>{detectedAt.text}</span>
+                  {releasedAt ? <> · 解除 <span title={releasedAt.title}>{releasedAt.text}</span></> : null}
+                </div>
               </div>
-              <div className="muted small">检查时机：{r.release_condition.check_on.map((c) => (labelOf(CHECK_ON, c) ?? '未知')).join('、')} · {r.release_condition.machine_checkable ? '系统自动检查' : '需您操作'} · 检出 {fmtTime(r.detected_at).slice(11)}{r.released_at ? ` · 解除 ${fmtTime(r.released_at).slice(11)}` : ''}</div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
       <div className="sc-foot">

@@ -434,21 +434,18 @@ def test_a4_fake_103_writes_event_and_halt(tmp_path: Path) -> None:
         uid, lid = uuid.uuid4(), uuid.uuid4()
         _seed_licence(eng, uid, lid)
         core = _make_core(eng)
-        try:
-            _call_mairui(
-                eg,
-                engine=eng,
-                core=core,
-                lid=lid,
-                uid=uid,
-                transport=tr,
-                halt=halt,
-                stop=tmp_path / "STOP",
-                priority=Priority.P1,
-            )
-        except Exception:
-            pass  # may raise DailyHaltError after recording
-        assert halt.exists(), "A4: HALT 文件应在 103 后写入"
+        _call_mairui(
+            eg,
+            engine=eng,
+            core=core,
+            lid=lid,
+            uid=uid,
+            transport=tr,
+            halt=halt,
+            stop=tmp_path / "STOP",
+            priority=Priority.P1,
+        )
+        assert not halt.exists() and len(tr.calls) == 1
         with eng.connect() as conn:
             n = conn.execute(
                 text(

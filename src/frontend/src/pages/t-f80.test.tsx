@@ -37,7 +37,7 @@ vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div
 
 beforeEach(() => mockLoginAs('demo_user'));
 
-type QuoteClockProps = { serverTime?: string; session?: string; tradeDate?: string };
+type QuoteClockProps = { serverTime?: string; session?: string; tradeDate?: string; staleThresholdS?: number | null };
 
 function renderWatch(rows: TerminalRow[], clock?: QuoteClockProps) {
   render(<WatchTable rows={rows} loading={false} scope="all" onScope={() => undefined} selected={null} onSelect={() => undefined} onOpen={() => undefined} {...clock} />);
@@ -62,6 +62,37 @@ function renderTerminal() {
 }
 
 describe('T-F80 终端行情显示', () => {
+  it.each([
+    'abc', '2026-11-02', '—', '99:99', '2026-11-02 99:99',
+    '2026-11-02 24:00', '2026-11-02 10:60', '2026-11-02 10:31:60',
+    'prefix 2026-11-02 10:31',
+  ])('非法行情时点 %s 在自选表和图表显示破折号并保留 title', (t) => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
+    for (const component of [renderWatch([row]), renderChart(row)]) {
+      expect(within(component).getByTitle(t).textContent).toBe('—');
+    }
+  });
+
+  it.each([
+    ['2026-11-02T10:31:00+08:00', '10:31', '2026-11-02 10:31'],
+    ['2026-11-02T10:31:05+08:00', '10:31:05', '2026-11-02 10:31:05'],
+    ['2026-11-02T15:00+08:00', '15:00', '2026-11-02 15:00'],
+    ['2026-11-02T07:00Z', '15:00', '2026-11-02 15:00'],
+    ['2026-11-02T16:00+08:00', '16:00', '2026-11-02 16:00'],
+    ['2026-11-02T16:00:00.000500Z', '00:00', '2026-11-03 00:00'],
+    ['2026-11-02T16:00Z', '00:00', '2026-11-03 00:00'],
+    ['2026-11-03T00:00+08:00', '00:00', '2026-11-03 00:00'],
+    ['2026-11-02T16:00:05.123456Z', '00:00:05', '2026-11-03 00:00:05'],
+  ])('合法行情时点 %s 在自选表和图表保留时钟文本与 title', (t, clock, title) => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
+    const observation = { serverTime: '2026-11-02T14:59:59+08:00' };
+    for (const component of [renderWatch([row], observation), renderChart(row, observation)]) {
+      expect(within(component).getByTitle(title).textContent).toBe(clock);
+    }
+  });
+
   it('quoteCloseTagText 只接受 stale 与有值时点，并按北京时间取收盘日', () => {
     for (const status of ['__proto__', 'constructor', 'unknown', null, undefined, 'fresh', 'unavailable']) {
       expect(quoteCloseTagText(status, '2026-10-30T15:00:00+08:00')).toBeNull();
@@ -85,11 +116,50 @@ describe('T-F80 终端行情显示', () => {
   it.each(['fresh', 'stale'] as const)('盘中旧价（行状态 %s）在自选表和图表保留过期标记及行情时点', (data_status) => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
     const row = { ...fixture, data_status, quote: { ...fixture.quote!, t: '2026-11-02T10:00:00+08:00' } };
-    const clock = { serverTime: '2026-11-02T10:31:00+08:00', tradeDate: '2026-11-02', session: 'morning' };
+    const clock = { serverTime: '2026-11-02T10:31:00+08:00', tradeDate: '2026-11-02', session: 'morning', staleThresholdS: 30 };
     for (const component of [renderWatch([row], clock), renderChart(row, clock)]) {
       expect(within(component).getByText('已过期')).toBeInTheDocument();
       expect(within(component).getByText('10:00')).toHaveAttribute('title', '2026-11-02 10:00');
       expect(component).not.toHaveTextContent('收盘价');
+    }
+  });
+
+  it('服务端时钟判为过期的 fresh 收盘行情在自选表和图表显示收盘标签', () => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const close = '2026-11-02T15:00:00+08:00';
+    const row: TerminalRow = {
+      ...fixture, data_status: 'fresh', data_as_of: close, quote: { ...fixture.quote!, t: close },
+    };
+    const clock = { serverTime: '2026-11-03T15:01:00+08:00', tradeDate: '2026-11-03', session: 'closed', staleThresholdS: 30 };
+    for (const component of [renderWatch([row], clock), renderChart(row, clock)]) {
+      expect(within(component).getByText('已过期')).toBeInTheDocument();
+      expect(within(component).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
+    }
+  });
+
+  it('行级数据时间早于收盘行情时，自选表和图表仍显示已可见的收盘标签', () => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row: TerminalRow = {
+      ...fixture, security_code: '999992.SH', name: '虚构证券乙', holding: null, suggestion: null,
+      data_status: 'stale', data_as_of: '2026-11-02T14:59:59+08:00',
+      quote: { price: '12.34', change_pct: '0.25', amount: '1234', t: '2026-11-02T15:00:00+08:00' },
+    };
+    const observation = { serverTime: '2026-11-02T15:01:00+08:00' };
+    for (const component of [renderWatch([row], observation), renderChart(row, observation)]) {
+      expect(within(component).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
+    }
+  });
+
+  it('无服务端时钟且行情晚于当前时间时，自选表和图表均保留原行情时点', () => {
+    vi.setSystemTime(new Date('2026-11-02T14:59:59+08:00'));
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row: TerminalRow = {
+      ...fixture, data_status: 'stale', data_as_of: '2026-11-02T15:00:00+08:00',
+      quote: { ...fixture.quote!, t: '2026-11-02T15:00:00+08:00' },
+    };
+    for (const component of [renderWatch([row]), renderChart(row)]) {
+      expect(component).not.toHaveTextContent('收盘价');
+      expect(within(component).getByText('15:00')).toHaveAttribute('title', '2026-11-02 15:00');
     }
   });
 

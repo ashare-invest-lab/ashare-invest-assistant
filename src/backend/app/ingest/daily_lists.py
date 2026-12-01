@@ -15,7 +15,7 @@ import re
 import stat
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
 from app.db.tables.vendor import master_vendor_batches as batches
 from app.db.tables.vendor import master_vendor_list_rows as rows
+from app.ingest.upstream import Signal, classify, scalar_business_code
 from app.ingest.vault import LicenceVault, SealedLicence
 from app.master.daily_delivery import (
     APPLY,
@@ -53,22 +54,28 @@ class DailyHaltError(RuntimeError):
 def limited(status: int, body: object) -> bool:
     if status in (103, 429):
         return True
-    if isinstance(body, dict):
-        for key, value in body.items():
-            if str(key).lower() in {"code", "error_code", "status"} and (
+    pending: list[Iterator[tuple[object, object]]] = [iter(((None, body),))]
+    while pending:
+        item = next(pending[-1], None)
+        if item is None:
+            pending.pop()
+            continue
+        key, value = item
+        if isinstance(value, dict):
+            pending.append(iter(value.items()))
+        elif isinstance(value, list):
+            pending.append((None, element) for element in value)
+        else:
+            field = str(key).lower()
+            if field in {"code", "error_code", "status"} and (
                 str(value) in {"103", "429"}
                 or (isinstance(value, (int, float)) and value in (103, 429))
             ):
                 return True
-            if (
-                isinstance(value, (dict, list)) or str(key).lower() in {"error", "msg", "message"}
-            ) and limited(200, value):
+            if (key is None or field in {"error", "msg", "message"}) and isinstance(
+                value, str
+            ) and re.search(r"(?<!\d)(103|429)(?!\d)", value):
                 return True
-        return False
-    if isinstance(body, list):
-        return any(limited(200, item) for item in body)
-    if isinstance(body, str):
-        return bool(re.search(r"(?<!\d)(103|429)(?!\d)", body))
     return False
 
 
@@ -184,7 +191,6 @@ def process(
     from app.ingest.egress import EgressDenied, mairui_get, single_egress
     from app.ingest.runtime import get_ingest_core
     from app.ingest.state import Priority
-    from app.ingest.upstream import Signal
 
     # Session lock spans reservation commits and every HTTP request. No retry.
     with single_egress(engine) as lease:
@@ -271,7 +277,6 @@ def process(
                 # HTTP only via egress; must not hold an open transaction here.
                 try:
                     # T-A88 B-2: default transport lives only inside egress.mairui_get;
-                    # Selfchecks may inject a fake upstream, never a private transport import.
                     get_kwargs: dict[str, object] = {
                         "lease": lease,
                         "core": get_ingest_core(),
@@ -281,6 +286,7 @@ def process(
                         "path": PATHS[dataset],
                         "secret": secret,
                         "priority": Priority.P1,
+                        "before_send": lambda: _check_grant(engine, grant, b.deadline_at, clock),
                         "clock": clock,
                         "stop": stop,
                         "halt": halt,
@@ -291,25 +297,14 @@ def process(
                 except EgressDenied as denied:
                     raise DailyHaltError(denied.code) from None
                 status, body = result.status, result.body
-                if result.signal == Signal.IP_LIMITED or limited(status, body):
+                if result.signal != Signal.OK:
                     with engine.begin() as conn:
-                        parent = conn.execute(
-                            select(master_runs)
-                            .where(master_runs.c.id == parent_id)
-                            .with_for_update()
-                        ).one()
-                        conn.execute(
-                            update(master_runs)
-                            .where(master_runs.c.id == parent_id)
-                            .values(
-                                stats={
-                                    **parent.stats,
-                                    "upstream_halted": True,
-                                    "halt_reason": "limit_103_or_429",
-                                }
-                            )
-                        )
-                    raise DailyHaltError("limit_103_or_429")
+                        parent = conn.execute(select(master_runs).where(
+                            master_runs.c.id == parent_id).with_for_update()).one()
+                        conn.execute(update(master_runs).where(master_runs.c.id == parent_id)
+                                     .values(stats={**parent.stats, "http_status": status,
+                                                    "stop_reason": result.signal.value}))
+                    raise DailyHaltError(result.signal.value)
                 if status != 200 or isinstance(body, dict):
                     raise DailyHaltError("upstream_failed_no_retry")
                 encoded = json.dumps(body, ensure_ascii=False)
@@ -350,6 +345,60 @@ def process(
             secret = None
             if identity is not None:
                 remove_owned(temp, identity)
+
+
+def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
+    """Classify bounded upstream evidence without retaining the response text."""
+    fields = body if isinstance(body, dict) else {}
+    message = fields.get("error", fields.get("message", fields.get("msg", body)))
+    message = message.strip().lower() if isinstance(message, str) else ""
+    raw_code = fields.get("error_code", fields.get("code", ""))
+    value = "" if isinstance(raw_code, (dict, list)) else str(raw_code)
+    match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
+                     r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
+    code = scalar_business_code(body) if status == 200 else None
+    if value in {"101", "102", "103"}:
+        code = value
+    elif match:
+        code = match[1]
+    if status == 102 or code == "102":
+        return Signal.INVALID, code
+    if status == 101 or code == "101":
+        return Signal.QUOTA, code
+    if status in (103, 429) or code == "103":
+        return Signal.IP_LIMITED, code
+    if status == 503:
+        message = re.sub(r"^503[：:\s]+", "", message)
+        if message.startswith(("redis history miss", "数据缺失", "数据不存在")):
+            return Signal.DATA_MISSING, code
+        compact = "".join(message.split())
+        if re.fullmatch(
+            r"(?:请求过于频繁|请求频率超限|请求频率过高|访问过于频繁|toomanyrequests|ratelimitexceeded|"
+            r"requeststoofrequent|(?:已?触发)?(?:单ip多线程|同一ip多线程|多ip限额)"
+            r"(?:请求|访问)?(?:限制)?(?:已触发|超限|被限流)?)"
+            r"(?:[，,。:：;；]?(?:请)?(?:稍后(?:再试|重试)|降低请求频率))?[。.!！]?", compact
+        ):
+            return Signal.RATE_LIMITED, code
+        if re.search(r"(?:未|没有|并非)(?:触发|超限|限流|超过)", compact) and re.search(
+                r"ip多线程|ip限额|频率|频繁", compact):
+            return Signal.UNKNOWN_RESPONSE, code
+    if limited(status, body):
+        return Signal.SUSPECTED_LIMIT, code
+    if status == 503:
+        return Signal.UNKNOWN_RESPONSE, code
+    if status == 0:
+        return Signal.NETWORK, code
+    # Business codes above require a top-level number, field, or anchored error message.
+    return classify(status, {"error": ""} if "error" in fields else None), code
+
+
+def _check_grant(
+    engine: Engine, grant: Grant, deadline: dt.datetime, clock: Callable[[], dt.datetime]
+) -> None:
+    current, now = read_grant(), clock()
+    with engine.connect() as conn:
+        if current != grant or now >= deadline or not eligible(conn, grant, now):
+            raise DailyHaltError("authorization_expired_or_licence_paused")
 
 
 def tick(

@@ -699,6 +699,11 @@ def test_stream_observes_cached_quote_event_with_market_timestamp(
         return chunks
 
     chunks = asyncio.run(collect())
+    heartbeat = next(chunk for chunk in chunks if chunk.startswith("event: heartbeat\n"))
+    heartbeat_data = json.loads(heartbeat.split("data: ", 1)[1])
+    assert heartbeat_data.keys() == {"at"}  # noqa: S101
+    heartbeat_time = dt.datetime.fromisoformat(heartbeat_data["at"])
+    assert heartbeat_time.utcoffset() == dt.timedelta(hours=8)  # noqa: S101
     quote_events = [
         chunk
         for chunk in chunks
@@ -707,6 +712,7 @@ def test_stream_observes_cached_quote_event_with_market_timestamp(
     assert quote_events
     for chunk in quote_events:
         data = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
+        assert "stale_threshold_s" not in data  # noqa: S101
         data_as_of = data.get("data_as_of")
         assert isinstance(data_as_of, str) and data_as_of
         items = data.get("items")
@@ -714,6 +720,7 @@ def test_stream_observes_cached_quote_event_with_market_timestamp(
         item_times: list[dt.datetime] = []
         for value in items:
             assert isinstance(value, dict)
+            assert "stale_threshold_s" not in value  # noqa: S101
             assert {
                 "security_code",
                 "name",

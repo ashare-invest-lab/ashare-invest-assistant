@@ -131,8 +131,7 @@ def test_running_batch_stops_at_1700_commits_completed_pages_and_delays_rest(gat
     gated.stamp = at(17, 45)
     assert tick(gated) == 1 and facts(gated)[2] == 10
     assert tick(gated) == 0
-    # A completed code is not resent; an incomplete code recomputes its full plan.
-    assert len(gated.calls) == (7 if cutoff_page == 1 else 6)
+    assert len(gated.calls) == len(set(gated.calls)) == 6
     assert len(facts(gated)[0]) == 2
 
 
@@ -153,6 +152,12 @@ def test_stop_halt_and_limit_take_precedence_over_time_continuation(gated, signa
     gated.transport = send
     assert tick(gated) == 1
     items, runs, count = facts(gated)
+    if isinstance(signal, int):
+        assert items[0].status == "failed" and len(gated.calls) == 1
+        assert tick(gated) == 0 and not (gated.root / "HALTED").exists()
+        gated.stamp = at(17, 45)
+        assert tick(gated) == 1 and len(set(gated.calls)) == len(gated.calls)
+        return
     assert len(items) == 1 and items[0].status == "halted" and count == 0
     assert len(gated.calls) == 1 and gated.redis.delayed == {}
     gated.stamp = at(17, 45)
@@ -250,7 +255,7 @@ def test_uncertain_attempt_during_window_fails_without_being_delayed(gated):
         conn.execute(update(outbox).where(outbox.c.id == bid).values(status="running", attempted_at=NOW))
     assert tick(gated) == 1
     item = facts(gated)[0][0]
-    assert item.status == "failed" and item.error_code == "daily_bars_uncertain_attempt_no_retry"
+    assert item.status == "halted" and item.error_code == "daily_bars_uncertain_attempt_no_retry"
     assert gated.calls == [] and gated.redis.delayed == {}
 
 
@@ -263,11 +268,12 @@ def test_expired_batch_during_window_is_failed_without_new_delay(gated):
     assert gated.calls == [] and gated.redis.delayed == {}
 
 
-def test_first_batch_stop_in_window_is_persisted_instead_of_delayed(gated):
+def test_first_batch_stop_in_window_leaves_intent_unclaimed(gated):
     queue(gated, window=5)
     (gated.root / "STOP").touch()
-    assert tick(gated) == 1
-    assert facts(gated)[0][0].status == "halted" and gated.calls == []
+    assert tick(gated) == 0
+    item = facts(gated)[0][0]
+    assert item.status == "pending" and item.attempted_at is None and gated.calls == []
     assert gated.redis.delayed == {}
 
 
@@ -326,10 +332,10 @@ def test_clock_reaches_window_during_receipt_recheck_before_first_send(gated):
     module = implementation()
     assert module.tick(gated.engine, redis_client=gated.redis, transport=gated.transport,
         grant_reader=read, clock=lambda: gated.stamp, stop=gated.root / "STOP",
-        halt=gated.root / "HALTED", page_days=2) == 1
+        halt=gated.root / "HALTED", page_days=2) == 0
     items, runs, count = facts(gated)
     assert items[0].attempted_at is None and count == 0 and gated.calls == []
-    assert items[0].error_code == "daily_bars_resume_pending" and len(gated.redis.delayed) == 1
+    assert items[0].status == "pending" and len(gated.redis.delayed) == 1
     assert "daily_bars_resume_stalled" not in runs[0].stats["issues"]
     gated.stamp = at(17, 45)
     assert tick(gated) == 1 and facts(gated)[2] == 10
@@ -402,7 +408,7 @@ def test_task_signature_preserves_old_arguments_and_safe_batch_defaults():
     signature = inspect.signature(daily_bars_fetch_task)
     assert list(signature.parameters) == [
         "settings", "trade_date", "user_id", "window_trading_days", "batch_kind", "batch_seq",
-        "codes", "universe"]
+        "codes", "universe", "call_cap"]
     assert signature.parameters["codes"].default is None
     assert signature.parameters["batch_kind"].default == "daily"
     assert signature.parameters["batch_seq"].default == 0

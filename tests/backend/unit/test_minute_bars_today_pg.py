@@ -1,0 +1,275 @@
+"""Fictional fixtures in a disposable database on the isolated test PostgreSQL."""
+
+# ruff: noqa: S101
+from __future__ import annotations
+
+import datetime as dt
+import os
+import re
+import uuid
+from argparse import Namespace
+from collections.abc import Iterator
+from decimal import Decimal
+from ipaddress import ip_address
+from pathlib import Path
+from unittest.mock import Mock
+
+import psycopg
+import pytest
+from alembic import command
+from alembic.config import Config
+from psycopg import sql
+from sqlalchemy import Engine, create_engine, insert, select, update
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+from tests.backend.unit.test_minute_bars_today import (
+    APPLY,
+    CODE,
+    COMMAND,
+    DAY,
+    LICENCE,
+    NOW,
+    USER,
+    _refused,
+    block_live_io,
+    fake_cli_egress,
+)
+
+from app.cli.__main__ import main as cli_main
+from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import minute_bars, trading_calendar
+from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users
+from app.ingest import daily_bars, daily_bars_consumer, daily_lists
+from app.ingest.minute_bars_today import _write_bars, parse_today
+from app.marketdata.daily_bars_outbox import enqueue
+
+
+@pytest.fixture(autouse=True)
+def no_upstream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    block_live_io(monkeypatch, tmp_path)
+
+
+@pytest.fixture
+def isolated_pg() -> Iterator[Engine]:
+    configured = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not configured:
+        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+    try:
+        url = make_url(configured)
+        host = (url.host or "").lower()
+        address = ip_address("127.0.0.1" if host == "localhost" else host)
+    except (ArgumentError, ValueError):
+        pytest.fail("AIA_TEST_DATABASE_URL 必须指定回环 PostgreSQL 地址", pytrace=False)
+    if url.query or not address.is_loopback:
+        pytest.fail("AIA_TEST_DATABASE_URL 必须是无查询参数的回环 PostgreSQL 地址", pytrace=False)
+
+    name = "test_minute_today_" + uuid.uuid4().hex
+    if not re.fullmatch(r"test_minute_today_[0-9a-f]{32}", name):
+        pytest.fail("分钟线测试临时库名不符合隔离命名规则")
+    database = sql.Identifier(name)
+    hostaddr = str(address)
+    admin_url = url.set(drivername="postgresql")
+    test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
+        {"hostaddr": hostaddr, "connect_timeout": "2"}
+    )
+    try:
+        admin = psycopg.connect(
+            admin_url.render_as_string(hide_password=False), hostaddr=hostaddr,
+            connect_timeout=2, autocommit=True,
+        )
+    except psycopg.OperationalError:
+        pytest.skip("AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL 无法连接")
+    with admin:
+        engine = create_engine(test_url)
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
+        try:
+            migration_url = test_url.render_as_string(hide_password=False)
+            config = Config(cmd_opts=Namespace(x=[f"url={migration_url}"]))
+            migrations = Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"
+            config.set_main_option("script_location", str(migrations))
+            command.upgrade(config, "head")
+            yield engine
+        finally:
+            engine.dispose()
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+
+
+def test_writes_owned_minute_bars_and_preserves_revisions(isolated_pg: Engine) -> None:
+    day = dt.date(2026, 12, 1)
+    code = "689999.SH"
+    licence_id = uuid.UUID(int=1)  # Fictional ownership ID for isolated PG only.
+    row = {"t": "202612010931", "o": 11, "h": 12, "l": 10, "c": "11.5", "v": 37, "a": 426}
+    fetched_at = dt.datetime(2026, 12, 1, 8, tzinfo=dt.UTC)
+    later = fetched_at + dt.timedelta(minutes=1)
+    for content, observed_at, expected in [
+        (row, fetched_at, 1),
+        (row | {"c": "11.5000"}, later, 0),
+        (row | {"c": "11.75"}, later, 1),
+        (row, later, 0),
+    ]:
+        parsed = parse_today(code, day, [content])
+        with isolated_pg.begin() as conn:
+            written = _write_bars(conn, parsed.bars, licence_id=licence_id, fetched_at=observed_at)
+            assert written == expected
+    with isolated_pg.connect() as conn:
+        versions = conn.execute(select(minute_bars).order_by(minute_bars.c.revision)).all()
+    assert [(v.revision, v.close, v.fetched_at) for v in versions] == [
+        (0, Decimal("11.5"), fetched_at), (1, Decimal("11.75"), later)
+    ]
+    assert all(v.source == "mairui" and v.source_licence_id == licence_id for v in versions)
+    assert all(v.volume == Decimal(37) and v.is_final is False for v in versions)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", v.content_fingerprint) for v in versions)
+    assert len({v.content_fingerprint for v in versions}) == 2
+
+
+@pytest.mark.parametrize("explicit_licence", [False, True])
+def test_apply_persists_one_fictional_response(
+    isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    explicit_licence: bool,
+) -> None:
+    fake = fake_cli_egress(monkeypatch, isolated_pg)
+    invalid_owner = uuid.UUID(int=7)
+    owner_ids = [USER, invalid_owner]
+    licences = [
+        (LICENCE, USER, "active", None),
+        (uuid.UUID(int=3), USER, "active", NOW),
+        (uuid.UUID(int=4), invalid_owner, "invalid", None),
+    ]
+    if explicit_licence:
+        other_owner = uuid.UUID(int=6)
+        owner_ids.append(other_owner)
+        licences.append((uuid.UUID(int=5), other_owner, "active", None))
+    with isolated_pg.begin() as conn:
+        # Fictional rows in the disposable database. Binary placeholders satisfy NOT NULL checks.
+        conn.execute(insert(users), [
+            {"id": owner, "username": f"minute_fixture_{owner.int}",
+             "password_hash": "unused", "role": "user", "status": "approved"}
+            for owner in owner_ids
+        ])
+        conn.execute(insert(user_data_licences), [
+            {"id": lid, "user_id": owner, "status": status, "deleted_at": deleted_at,
+             "tier": "free", "seal_key_version": 1,
+             "ciphertext": b"" if deleted_at is None else None,
+             "licence_hmac": lid.bytes if deleted_at is None else None}
+            for lid, owner, status, deleted_at in licences
+        ])
+    extra = ["--licence-id", str(LICENCE)] if explicit_licence else []
+    assert cli_main([*COMMAND, *APPLY, *extra]) == 0
+    assert "accepted=1 rejected=0 written=1" in capsys.readouterr().out
+    fake.credential.assert_called_once_with(isolated_pg, LICENCE)
+    fake.get.assert_called_once()
+    fake.transport.assert_called_once_with("/hsstock/today/689999/1/", "", "", decimal=True)
+    with isolated_pg.connect() as conn:
+        row = conn.execute(select(minute_bars)).one()
+    assert (row.code, row.source, row.source_licence_id, row.fetched_at) == (
+        CODE, "mairui", LICENCE, NOW,
+    )
+
+
+@pytest.fixture
+def legacy_listed_grant(isolated_pg: Engine) -> daily_bars.DailyBarsGrant:
+    """Leave fictional listed halts and an unsent listed job in the disposable database."""
+    daily_bars.HALT.write_text("limit_103_or_429", encoding="utf-8")
+    legacy_at = dt.datetime(2026, 11, 18, 11, tzinfo=dt.UTC)
+    legacy_day = legacy_at.date()
+    grant = daily_bars.DailyBarsGrant(
+        USER, LICENCE, uuid.UUID(int=3), legacy_at, NOW + dt.timedelta(hours=1),
+        "fictional-listed-receipt",
+    )
+    with isolated_pg.begin() as conn:
+        conn.execute(insert(users), {
+            "id": USER, "username": "listed_fixture", "password_hash": "unused",
+            "role": "user", "status": "approved",
+        })
+        conn.execute(insert(user_data_licences).values(
+            id=LICENCE, user_id=USER, status="active", tier="free", seal_key_version=1,
+            ciphertext=b"", licence_hmac=LICENCE.bytes,
+        ))
+        conn.execute(insert(trading_calendar), [
+            {"date": date, "is_open": True} for date in (legacy_day, DAY)
+        ])
+        for seq, now in enumerate((legacy_at, NOW)):
+            assert enqueue(
+                conn, trade_date=legacy_day, user_id=USER, batch_kind="backfill", batch_seq=seq,
+                universe="listed_sh_sz", window_trading_days=1, now=now,
+                grant_reader=lambda _: grant,
+            ) == 1
+        run_id = conn.execute(
+            update(outbox).where(outbox.c.batch_seq == 0)
+            .values(status="halted", attempted_at=legacy_at, finished_at=legacy_at)
+            .returning(outbox.c.pipeline_run_id)
+        ).scalar_one()
+        conn.execute(
+            update(pipeline_runs).where(pipeline_runs.c.id == run_id)
+            .values(status="failed", finished_at=legacy_at,
+                    stats=pipeline_runs.c.stats.concat({"reserved": 1, "settled": 1}))
+        )
+    return grant
+
+
+def test_legacy_listed_halts_allow_minute_and_block_listed_tick(
+    isolated_pg: Engine, legacy_listed_grant: daily_bars.DailyBarsGrant,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake = fake_cli_egress(monkeypatch, isolated_pg)
+    listed_transport = Mock(side_effect=AssertionError("listed dispatch would send"))
+    listed_items = daily_bars_consumer.ITEMS.order_by(outbox.c.batch_seq)
+    with isolated_pg.connect() as conn:
+        before = conn.execute(listed_items).all()
+    assert [(row.kind, row.status) for row in before] == [
+        (daily_bars.KIND, "halted"), (daily_bars.KIND, "pending"),
+    ]
+    assert (before[0].stats["reserved"], before[0].stats["settled"]) == (1, 1)
+
+    assert cli_main([*COMMAND, *APPLY]) == 0
+    assert "accepted=1 rejected=0 written=1" in capsys.readouterr().out
+    fake.get.assert_called_once()
+    fake.transport.assert_called_once()
+    with isolated_pg.connect() as conn:
+        assert conn.execute(listed_items).all() == before
+
+    assert daily_bars_consumer.tick(
+        isolated_pg, transport=listed_transport, clock=lambda: NOW,
+        grant_reader=lambda _: legacy_listed_grant, stop=daily_lists.STOP, halt=daily_bars.HALT,
+    ) == 0
+    listed_transport.assert_not_called()
+    assert daily_bars.HALT.read_text(encoding="utf-8") == "limit_103_or_429"
+    with isolated_pg.connect() as conn:
+        assert conn.execute(listed_items).all() == before
+
+
+@pytest.mark.parametrize(("gate", "reason"), [
+    ("routine_file", "halt_present"), ("shared_halt", "halt_present"),
+    ("stop", "halt_present"), ("routine_db", "halt_present"),
+    ("cooldown", "licence_unavailable"),
+])
+def test_active_gates_block_minute_with_legacy_listed_halts(
+    isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    legacy_listed_grant: daily_bars.DailyBarsGrant, gate: str, reason: str,
+) -> None:
+    fake = fake_cli_egress(monkeypatch, isolated_pg)
+    files = {
+        "routine_file": daily_bars.ROUTINE_HALT, "shared_halt": daily_lists.HALT,
+        "stop": daily_lists.STOP,
+    }
+    if gate in files:
+        files[gate].touch()
+    else:
+        with isolated_pg.begin() as conn:
+            if gate == "cooldown":
+                conn.execute(
+                    update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+                    .values(paused_until=NOW + dt.timedelta(minutes=1))
+                )
+            else:
+                assert enqueue(
+                    conn, trade_date=DAY, user_id=USER, now=NOW,
+                    grant_reader=lambda _: legacy_listed_grant,
+                ) == 1
+                conn.execute(update(outbox).where(outbox.c.batch_kind == "daily")
+                             .values(status="halted"))
+    _refused(capsys, reason)
+    fake.get.assert_not_called()
+    fake.transport.assert_not_called()

@@ -94,6 +94,7 @@ def terminal(
     now: dt.datetime,
     scope: str,
     *,
+    stale_threshold_s: int,
     _focus_only: bool = False,
 ) -> m.Terminal:
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
@@ -141,7 +142,9 @@ def terminal(
     quotes = (
         {
             item.security_code: item
-            for item in read_quotes(conn, user_id, tuple(sorted(master))).items
+            for item in read_quotes(
+                conn, user_id, tuple(sorted(master)), stale_threshold_s=stale_threshold_s
+            ).items
         }
         if master
         else {}
@@ -220,6 +223,7 @@ def terminal(
     for code in codes:
         position = positions.get(code)
         info = master.get(code)
+        security_type = SecurityType(info.type) if info else None
         item = quotes.get(code)
         quote = row_quotes.get(code)
         suggestion = (
@@ -252,13 +256,14 @@ def terminal(
                 pnl_pct=str(pnl / position.cost_total * 100)
                 if pnl is not None and position.cost_total > 0
                 else None,
-                security_type=SecurityType(info.type) if info else None,
+                security_type=security_type,
                 estimated=code not in priced,
             )
         result_rows.append(
             m.TerminalRow(
                 security_code=code,
                 name=info.name if info else code,
+                security_type=security_type,
                 in_watchlist=code in watch_codes,
                 focus=code in focused,
                 quote=quote,
@@ -348,6 +353,7 @@ def terminal(
         server_time=now,
         trade_date=clock.trade_date,
         session=clock.session,
+        stale_threshold_s=stale_threshold_s,
         account_id=account_id,
         account=account_out,
         rows=returned_rows,
@@ -377,8 +383,18 @@ def today(
     now: dt.datetime,
     *,
     interval_s: int,
+    stale_threshold_s: int,
 ) -> m.Today:
-    base = terminal(conn, user_id, account_id, clock, now, "all", _focus_only=True)
+    base = terminal(
+        conn,
+        user_id,
+        account_id,
+        clock,
+        now,
+        "all",
+        stale_threshold_s=stale_threshold_s,
+        _focus_only=True,
+    )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
         products.encoded(
@@ -470,6 +486,7 @@ def today(
         server_time=now,
         trade_date=clock.trade_date,
         session=clock.session,
+        stale_threshold_s=base.stale_threshold_s,
         account_id=account_id,
         market=m.TodayMarket(
             regime=None, regime_position_range=None, data_status=DataStatus.UNAVAILABLE

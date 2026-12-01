@@ -23,12 +23,17 @@ def delayed_until(
     if batch_kind != "backfill" and window is None:
         return None
     local = now.astimezone(BEIJING)
-    if dt.time(17) <= local.time() < dt.time(17, 45) and covered(conn, local.date()):
-        return dt.datetime.combine(local.date(), dt.time(17, 45), BEIJING)
+    for start, end in ((dt.time(9, 30), dt.time(11, 30)), (dt.time(13), dt.time(14, 57)),
+                       (dt.time(17), dt.time(17, 45))):
+        if start <= local.time() < end and covered(conn, local.date()):
+            return dt.datetime.combine(local.date(), end, BEIJING)
     return None
 
 
-def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None:
+def delay(
+    client: redis.Redis, args: dict[str, Any], until: dt.datetime,
+    *, approved_at: str | None = None,
+) -> None:
     # Stable member: repeated polls or Redis failures never multiply wakeups.
     args = {
         "user_id": None,
@@ -38,4 +43,11 @@ def delay(client: redis.Redis, args: dict[str, Any], until: dt.datetime) -> None
         **args,
     }
     body = {"task": "daily_bars_fetch", "args": args, "enqueued_at": int(until.timestamp())}
+    if "recovery" in args:
+        from app.marketdata.daily_bars_recovery import APPROVAL_FIELDS
+
+        fields = ("trade_date", "user_id", "codes", "recovery", *APPROVAL_FIELDS)
+        body.update(task="daily_bars_recover", args={k: args[k] for k in fields if k in args})
+        if approved_at is not None:
+            body["approved_at"] = approved_at
     client.zadd("jobs:delayed", {json.dumps(body, sort_keys=True): until.timestamp()})

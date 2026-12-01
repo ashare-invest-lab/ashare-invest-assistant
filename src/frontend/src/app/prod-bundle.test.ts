@@ -3,7 +3,9 @@
  * 源码层：除测试与 main.tsx 里受 MODE 守卫的动态导入外，任何业务代码都不得引用 src/mocks/ 或 msw。
  * 产物层：pnpm build 后由 scripts/check-dist.mjs（pnpm check:dist）扫描 dist/，见 reports/T-F02b.md。
  */
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { join, relative, resolve } from 'node:path';
 
 const SRC = resolve(__dirname, '..');
@@ -21,6 +23,45 @@ const app = files.filter((f) => {
   return !r.startsWith('mocks/') && !r.startsWith('test/') && !/\.test\.tsx?$/.test(r);
 });
 const IMPORT = /(?:from\s+|import\s*\(\s*)['"]([^'"]+)['"]/g;
+const CHECK_DIST = resolve(SRC, '..', 'scripts/check-dist.mjs');
+const MIN1_FIXTURE_MARKERS = [
+  '999993.SH',
+  '999994.SH',
+  'setMin1Scenario',
+  '2041-05-07',
+  '虚构股票甲',
+  '虚构股票乙',
+  'mockMin1Bars',
+  'Min1Scenario',
+];
+
+const runCheckDist = (dir: string) => spawnSync(process.execPath, [CHECK_DIST, dir], { encoding: 'utf8' });
+
+describe('生产包检查脚本拒绝分钟线 mock 夹具标记', () => {
+  it.each(MIN1_FIXTURE_MARKERS)('拒绝包含夹具标记 %s 的文件', (marker) => {
+    const dir = mkdtempSync(join(tmpdir(), 'check-dist-min1-'));
+    try {
+      writeFileSync(join(dir, 'fixture.js'), `const fixture = ${JSON.stringify(marker)};\n`);
+      const result = runCheckDist(dir);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(marker);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('通过不包含夹具、session 或 MSW 标记的干净目录', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'check-dist-min1-'));
+    try {
+      writeFileSync(join(dir, 'clean.js'), 'export const answer = 42;\n');
+      const result = runCheckDist(dir);
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('生产包不含示例数据与 MSW（源码层）', () => {
   it('业务代码不引用 mocks/ 与 msw（main.tsx 的受守卫动态导入除外）', () => {

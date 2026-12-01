@@ -11,6 +11,7 @@ import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
 import type { BarsResponse } from '../api/types';
+import { fundFlows } from '../mocks/marketFixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
 import { preloadRoutes } from '../test/preloadRoutes';
@@ -66,7 +67,10 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
     server.use(http.get(`${API}/securities/:code/fund-flows`, () => noData({})));
     renderAt(`/stocks/${code}?tab=fund-flow`);
     const tab = await screen.findByTestId('tab-fund-flow', {}, { timeout: 10_000 });
-    await waitFor(() => expect(tab.querySelector('.error-box')).toBeNull(), { timeout: 8000 });
+    for (const label of ['近 5 日主力净流入', '近 20 日', '近 60 日']) {
+      expect(within(tab).getByText(label).parentElement?.textContent).toBe(label + '—');
+    }
+    expect(tab.querySelector('.error-box')).toBeNull();
     expectNoBadTime(tab);
   });
 
@@ -93,5 +97,43 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
     const head = await screen.findByTestId('stock-head', {}, { timeout: 10_000 });
     await waitFor(() => expect(within(head).getByText('10.24')).toBeInTheDocument(), { timeout: 8000 });
     expectNoBadTime(head);
+  });
+});
+
+describe('资金流主力净流入汇总', () => {
+  const labels = ['近 5 日主力净流入', '近 20 日', '近 60 日'];
+  it.each([
+    { name: '整窗为零', values: Array<string>(60).fill('0'), expected: ['0', '0', '0'] },
+    { name: '全缺', values: Array<null>(60).fill(null), expected: ['—', '—', '—'] },
+    {
+      name: '返回五天且每天有值，仅五日窗口完整',
+      values: ['1', '2', '3', '4', '5'],
+      expected: ['+15', '+15部分合计（5/20 天）', '+15部分合计（5/60 天）'],
+    },
+    {
+      name: '只合计各窗口有值的日子，零也计入覆盖',
+      values: ['9', null, '1', null, '-1', '0'],
+      expected: ['0部分合计（3/5 天）', '+9部分合计（4/20 天）', '+9部分合计（4/60 天）'],
+    },
+    {
+      name: '最近五日缺整行时不借用窗口外的日期',
+      values: ['100', '1', undefined, '2', '3', '4'],
+      expected: ['+10部分合计（4/5 天）', '+110部分合计（5/20 天）', '+110部分合计（5/60 天）'],
+    },
+  ])('$name', async ({ values, expected }) => {
+    mockLoginAs('demo_user');
+    const flow = fundFlows(code, 60)!;
+    const dates = flow.items.slice(-values.length);
+    server.use(http.get(`${API}/securities/:code/fund-flows`, ({ request }) => {
+      const days = Number(new URL(request.url).searchParams.get('days'));
+      const items = dates.map((row, i) => ({ ...row, main_net: values[i] }))
+        .slice(-days).filter(row => row.main_net !== undefined);
+      return HttpResponse.json({ ...flow, items });
+    }));
+    renderAt(`/stocks/${code}?tab=fund-flow`);
+    const tab = await screen.findByTestId('tab-fund-flow');
+    await waitFor(() => labels.forEach((label, i) => {
+      expect(within(tab).getByText(label).parentElement?.textContent).toBe(label + expected[i]);
+    }));
   });
 });

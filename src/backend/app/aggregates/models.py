@@ -102,8 +102,11 @@ class SuggestionSummary(Model):
 
 
 class TerminalRow(Model):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     security_code: str
     name: str
+    security_type: SecurityType | None = None
     in_watchlist: bool
     focus: bool
     quote: TerminalQuote | None
@@ -237,6 +240,7 @@ class Terminal(DataBlock):
     server_time: dt.datetime
     trade_date: dt.date
     session: MarketSession
+    stale_threshold_s: int = Field(ge=1)
     account: Account | None
     rows: list[TerminalRow] = Field(max_length=300)
     truncated: bool
@@ -366,6 +370,7 @@ class Today(DataBlock):
     server_time: dt.datetime
     trade_date: dt.date
     session: MarketSession
+    stale_threshold_s: int = Field(ge=1)
     market: TodayMarket
     focus: Focus
     pending_plan_drafts: ProductBlock[PendingDraft]

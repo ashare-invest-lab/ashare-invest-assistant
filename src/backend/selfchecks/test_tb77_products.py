@@ -165,7 +165,15 @@ def test_real_nonempty_products_reconciliation_scope_etag_and_fixed_queries(asse
     def measured() -> int:
         statements.clear()
         with engine.connect() as conn:
-            service.terminal(conn, owner, account, market_clock(conn, now, RULES), now, "all")
+            service.terminal(
+                conn,
+                owner,
+                account,
+                market_clock(conn, now, RULES),
+                now,
+                "all",
+                stale_threshold_s=30,
+            )
         return len(statements)
 
     event.listen(engine, "before_cursor_execute", count)

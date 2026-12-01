@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import math
-import re
+import uuid
+from pathlib import Path
 from typing import cast
 from zoneinfo import ZoneInfo
 
@@ -17,8 +18,12 @@ from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import trading_calendar
 from app.db.tables.users import users
-from app.ingest.daily_bars import listed_sh_sz_history_codes
-from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, backfill_start_blocked
+from app.ingest.daily_bars import SH_SZ_CODE, listed_sh_sz_history_codes
+from app.ingest.daily_bars_plan import (
+    BACKFILL_LATEST_START,
+    backfill_start_blocked,
+    ready_for_window,
+)
 from app.marketdata.daily_bars import (
     DAILY_BARS_FETCH,
     UPSERT_BATCH_ROWS,
@@ -26,6 +31,8 @@ from app.marketdata.daily_bars import (
     backfill_window_days,
     daily_universe,
 )
+from app.marketdata.daily_bars_outbox import CallCap
+from app.marketdata.daily_snapshot import active_licence_id
 from app.reports.service import covered
 from app.workers import jobs as jobs_mod
 
@@ -72,6 +79,26 @@ def _universe_size(conn: Connection, trade_date: dt.date, codes: list[str] | Non
     return len(universe if codes is None else universe.intersection(codes))
 
 
+def _capped_list_counts(
+    conn: Connection, trade_date: dt.date, codes: list[str], now: dt.datetime
+) -> tuple[int, int]:
+    requested = set(codes)
+    eligible: set[str] = set()
+    unready: set[str] = set()
+    for owner in _approved_owners(conn):
+        selected = requested.intersection(daily_universe(conn, owner, trade_date))
+        eligible.update(selected)
+        if not selected:
+            continue
+        licence = active_licence_id(conn, owner, now)
+        if licence is not None:
+            unready.update(
+                code for code in selected
+                if not ready_for_window(conn, code, licence, [trade_date], now=now, user_id=owner)
+            )
+    return len(eligible), len(unready)
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -87,6 +114,8 @@ def main(
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--codes")
+    parser.add_argument("--codes-file", type=Path, help="UTF-8 file, one SH/SZ code per line")
+    parser.add_argument("--max-calls", type=int, help="total HTTP call cap for a one-day list")
     parser.add_argument(
         "--universe",
         choices=["listed-sh-sz"],
@@ -101,9 +130,13 @@ def main(
     args = parser.parse_args(argv)
     ranged = args.start is not None or args.end is not None
     universe = "listed_sh_sz" if args.universe == "listed-sh-sz" else None
+    if args.codes is not None and args.codes_file is not None:
+        print("refused: --codes-file cannot combine with --codes")
+        return 1
     if universe is not None:
-        if args.codes is not None:
-            print("refused: --universe cannot combine with --codes")
+        if args.codes is not None or args.codes_file is not None:
+            option = "--codes" if args.codes is not None else "--codes-file"
+            print(f"refused: --universe cannot combine with {option}")
             return 1
         if not (args.start and args.end) or args.years is not None or args.trade_date is not None:
             print("refused: --universe requires --start/--end without --years/--trade-date")
@@ -117,14 +150,28 @@ def main(
         print("years must be a positive integer")
         return 1
     codes = None
-    if args.codes is not None:
+    if args.codes_file is not None:
+        try:
+            lines = args.codes_file.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            print("refused: cannot read --codes-file as UTF-8")
+            return 1
+        codes = sorted({code for line in lines if (code := line.partition("#")[0].strip())})
+    elif args.codes is not None:
         codes = sorted(set(args.codes.split(",")))
+    if codes is not None:
         if any(code.endswith(".BJ") for code in codes):
             print("refused: --codes BJ not supported")
             return 1
-        if not all(re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code) for code in codes):
+        if not codes or not all(SH_SZ_CODE.fullmatch(code) for code in codes):
             print("refused: --codes invalid")
             return 1
+    call_cap: CallCap | None = None
+    if args.max_calls is not None:
+        if args.max_calls < 1 or codes is None or not args.start or args.start != args.end:
+            print("refused: --max-calls requires a positive limit, explicit codes and one date")
+            return 1
+        call_cap = {"tag": str(uuid.uuid4()), "max_calls": args.max_calls}
 
     cfg = settings if settings is not None else Settings()
     stamp = now if now is not None else dt.datetime.now(dt.UTC)
@@ -205,6 +252,8 @@ def main(
             count = listed_counts[-1]
             estimated_calls = sum(listed_counts)
             approved_owners = len(_approved_owners(conn))
+        elif call_cap is not None and codes is not None:
+            count, estimated_calls = _capped_list_counts(conn, day, codes, stamp)
         else:
             count = _universe_size(conn, day, codes)
             estimated_calls = count * len(days) if ranged else count
@@ -227,6 +276,10 @@ def main(
         print(f"estimated_rows={rows}")
         print(f"estimated_statements={statements}")
         print(f"estimated_calls={count}")
+    if call_cap is not None:
+        print(f"max_calls={call_cap['max_calls']}")
+        print(f"capped_calls={min(estimated_calls, call_cap['max_calls'])}")
+        print(f"call_cap_tag={call_cap['tag']}")
     if not args.apply:
         print("dry-run")
         return 0
@@ -243,6 +296,8 @@ def main(
                 payload["codes"] = codes
             if universe is not None:
                 payload["universe"] = universe
+            if call_cap is not None:
+                payload["call_cap"] = call_cap
             jobs_mod._push(client, DAILY_BARS_FETCH, payload)
     finally:
         if redis_client is None:

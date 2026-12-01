@@ -30,7 +30,7 @@ from redis.exceptions import ResponseError
 from sqlalchemy import Engine, select, update
 
 from app.db.tables.licences import data_licence_events, user_data_licences
-from app.ingest.daily_lists import HALT, STOP, DailyHaltError, credential
+from app.ingest.daily_lists import HALT, STOP, DailyHaltError, credential, response_signal
 from app.ingest.egress import EgressDenied, EgressLease, mairui_get, single_egress
 from app.ingest.intents import VerifyIntent, parse_intent
 from app.ingest.mode import VERIFY_OFFLINE_REASON, verification_is_offline
@@ -72,7 +72,9 @@ def light_path(now: dt.datetime) -> str:
 def reason_for(status_code: int, body: object, signal: Signal) -> str:
     """Upstream outcome → reason token (``DATA_LICENCE_ERROR_CODES`` where possible)."""
     if signal == Signal.IP_LIMITED:
-        return "429" if status_code == 429 and "103" not in str(body) else "103"
+        return response_signal(status_code, body)[1] or str(status_code)
+    if signal in {Signal.SUSPECTED_LIMIT, Signal.NETWORK}:
+        return signal.value
     if signal == Signal.INVALID:
         return "102"
     if signal == Signal.QUOTA:

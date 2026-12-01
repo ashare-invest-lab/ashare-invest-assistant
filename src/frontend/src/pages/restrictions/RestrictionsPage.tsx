@@ -11,6 +11,7 @@ import { ErrorBox } from '../../components/common';
 import { CHECK_ON, GAP_REASON, REASON_CODE, RELEASE_KIND, RESTRICTION_KIND, RESTRICTION_STATUS, RESTRICTION_TARGET_TYPE } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
 import { labelOf } from '../../lib/explanations';
+import { RestrictionTargetPicker } from './RestrictionTargetPicker';
 
 const KINDS = ENUMS.restriction_kind as readonly RestrictionKind[];
 const TARGET_TYPES = RESTRICTION_TARGET_TYPES;
@@ -22,6 +23,10 @@ function parseChoice<T extends string>(value: string | null, choices: readonly T
 
 function toApiUntil(value: string): string | null {
   return value ? `${value}:00+08:00` : null;
+}
+
+function isFutureUntil(until: string | null): boolean {
+  return until !== null && Date.parse(until) > Date.now();
 }
 
 export function RestrictionsPage() {
@@ -38,10 +43,9 @@ export function RestrictionsPage() {
   const create = useCreateRestriction();
   const remove = useDeleteRestriction();
   const [form, setForm] = useState(EMPTY_FORM);
-  const [now, setNow] = useState(0);
+  const [futureUntil, setFutureUntil] = useState(false);
   const untilInput = form.until?.replace(/:00\+08:00$/, '').slice(0, 16) ?? '';
-  const futureUntil = form.until !== null && now > 0 && !Number.isNaN(Date.parse(form.until)) && Date.parse(form.until) > now;
-  const canSubmit = !!form.target_id.trim() && (form.kind !== 'cooling_off' || futureUntil);
+  const canSubmit = !!form.target_id && (form.kind !== 'cooling_off' || futureUntil);
   const listGaps = Array.isArray(list.first?.gaps) ? list.first.gaps : [];
   const recheckGaps = Array.isArray(remove.data?.gaps) ? remove.data.gaps : [];
   const recheckGapsInvalid = remove.data != null && !Array.isArray(remove.data.gaps);
@@ -56,9 +60,16 @@ export function RestrictionsPage() {
   };
 
   const submit = () => {
-    if (!canSubmit || create.isPending) return;
-    create.mutate({ ...form, target_id: form.target_id.trim(), reason: form.reason?.trim() || null }, {
-      onSuccess: () => setForm(EMPTY_FORM),
+    if (!form.target_id || create.isPending) return;
+    if (form.kind === 'cooling_off' && !isFutureUntil(form.until)) {
+      setFutureUntil(false);
+      return;
+    }
+    create.mutate({ ...form, reason: form.reason?.trim() || null }, {
+      onSuccess: () => {
+        setForm(EMPTY_FORM);
+        setFutureUntil(false);
+      },
     });
   };
 
@@ -71,9 +82,13 @@ export function RestrictionsPage() {
         <h4>新增限制</h4>
         <Space wrap align="end">
           <label>类型<Select aria-label="限制类型" value={form.kind} style={{ width: 130, display: 'block' }} onChange={(v: RestrictionKind) => setForm((old) => ({ ...old, kind: v }))} options={KINDS.map((k) => ({ value: k, label: labelOf(RESTRICTION_KIND, k) ?? '未知' }))} /></label>
-          <label>目标类型<Select aria-label="目标类型" value={form.target_type} style={{ width: 130, display: 'block' }} onChange={(v: RestrictionTargetType) => setForm((old) => ({ ...old, target_type: v }))} options={TARGET_TYPES.map((t) => ({ value: t, label: labelOf(RESTRICTION_TARGET_TYPE, t) ?? '未知' }))} /></label>
-          <label>目标 ID<Input aria-label="目标 ID" value={form.target_id} onChange={(e) => setForm((old) => ({ ...old, target_id: e.target.value }))} placeholder="例如 600000.SH" /></label>
-          <label>截止时间<Input aria-label="截止时间" type="datetime-local" value={untilInput} onChange={(e) => { setNow(Date.now()); setForm((old) => ({ ...old, until: toApiUntil(e.target.value) })); }} /></label>
+          <label>目标类型<Select aria-label="目标类型" value={form.target_type} style={{ width: 130, display: 'block' }} onChange={(v: RestrictionTargetType) => setForm((old) => ({ ...old, target_type: v, target_id: '' }))} options={TARGET_TYPES.map((t) => ({ value: t, label: labelOf(RESTRICTION_TARGET_TYPE, t) ?? '未知' }))} /></label>
+          <RestrictionTargetPicker type={form.target_type} value={form.target_id} onChange={(id) => setForm((old) => ({ ...old, target_id: id }))} />
+          <label>截止时间<Input aria-label="截止时间" type="datetime-local" value={untilInput} onChange={(e) => {
+            const until = toApiUntil(e.target.value);
+            setFutureUntil(isFutureUntil(until));
+            setForm((old) => ({ ...old, until }));
+          }} /></label>
           <label>原因<Input aria-label="原因" value={form.reason ?? ''} onChange={(e) => setForm((old) => ({ ...old, reason: e.target.value || null }))} placeholder="可选" /></label>
           <Button type="primary" onClick={submit} disabled={!canSubmit} loading={create.isPending} data-testid="restriction-create">新增</Button>
         </Space>
@@ -120,7 +135,7 @@ export function RestrictionsPage() {
         locale={{ emptyText: '暂无限制项。你可以在上方新增禁投、冷静期或屏蔽。' }} data-testid="restrictions-table"
         columns={[
           { title: '类型', key: 'kind', render: (_: unknown, row) => <Tag>{labelOf(RESTRICTION_KIND, row.kind) ?? '未知'}</Tag> },
-          { title: '目标', key: 'target', render: (_: unknown, row) => <>{row.name ? <>{row.name} <span className="mono muted">{row.target_id}</span></> : <span className="mono">{row.target_id}</span>}</> },
+          { title: '目标', key: 'target', render: (_: unknown, row) => <>{row.name ? <>{row.name} <span className="mono muted">{row.target_id}</span></> : <><span className="muted">名称：缺证</span> <span className="mono">{row.target_id}</span></>}</> },
           { title: '目标类型', key: 'target_type', render: (_: unknown, row) => labelOf(RESTRICTION_TARGET_TYPE, row.target_type) ?? '未知' },
           { title: '截止时间', dataIndex: 'until', render: (value: string | null) => value ? fmtTime(value) : '无截止时间' },
           { title: '原因', dataIndex: 'reason', render: (value: string | null) => value ?? '—' },

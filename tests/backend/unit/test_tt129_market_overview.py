@@ -285,8 +285,9 @@ def test_http_empty_state_deduplicates_gaps_and_keeps_beijing_clock(
     assert body["breadth"] is None
     assert body["turnover_total"] is None
     keys = [gap["key"] for gap in body["gaps"]]
-    assert len(keys) == len(set(keys))
+    assert len(keys) == len({(gap["key"], gap["reason"]) for gap in body["gaps"]})
     assert keys == [
+        "market",
         "market.indices.000300.SH",
         "market.breadth.limit_counts",
         "market.regime",

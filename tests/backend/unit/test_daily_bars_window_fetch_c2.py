@@ -107,7 +107,9 @@ def test_every_page_rechecks_stop_and_never_retries(window, signal):
     window.transport = send
     assert fetch(window) == 0
     assert len(window.calls) == 2
-    assert "daily_bars_upstream_halted" in window.runs[-1]["stats"]["issues"]
+    issue = "daily_bars_upstream_halted" if isinstance(signal, str) else "daily_bars_ip_limited"
+    assert issue in window.runs[-1]["stats"]["issues"]
+    assert (window.root / "HALTED").exists() == isinstance(signal, str)
 
 
 def test_history_payload_writes_all_received_days_with_last_response_stamp(window):
@@ -164,6 +166,11 @@ def test_empty_pages_count_missing_pairs_once_per_code(window, status):
     window.transport = send
     assert fetch(window) == 0
     stats = window.runs[-1]["stats"]
+    if status == 503:
+        assert len(window.calls) == 1 and stats["missing"] == 0
+        assert stats["response"]["classification"] == "unknown_response"
+        assert (window.root / "HALTED").exists()
+        return
     assert len(window.calls) == 3 and stats["missing"] == 5
     assert stats["issues"] == ["daily_bars_missing:999990.SH"] + ["daily_bars_quota_deferred"] * 4
     assert window.runs[-1]["status"] == "partial"
@@ -197,7 +204,7 @@ def test_halted_and_unsent_pages_do_not_inflate_missing_pairs(window):
     stats = window.runs[-1]["stats"]
     assert len(window.calls) == 2 and stats["missing"] == 2
     assert stats["issues"].count("daily_bars_missing:999990.SH") == 1
-    assert stats["issues"].count("daily_bars_upstream_halted") == 5
+    assert stats["issues"].count("daily_bars_ip_limited") == 1
 
 
 def test_single_day_missing_pairs_remain_per_requested_code(window):
