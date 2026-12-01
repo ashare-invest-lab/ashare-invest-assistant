@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from itertools import groupby
 from typing import Any
@@ -18,7 +18,7 @@ from app.config_files import MarketRulesConfig
 from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.marketdata.bars_read import BarsQuery
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
-from app.marketdata.minute_units import UNIT_PENDING, share_factor
+from app.marketdata.minute_units import UNIT_PENDING, factor_counts, pick_factor
 from app.schemas.enums import MarketSession
 
 log = logging.getLogger(__name__)
@@ -114,6 +114,21 @@ def _visible_minutes(
     )
 
 
+def _day_share_factors(
+    conn: Connection, code: str, licence: uuid.UUID, now: dt.datetime,
+    start: dt.date, end: dt.date,
+) -> dict[dt.date, int | None]:
+    # 同一证书和来源按整日可见修订判定，翻页游标仅用于展示查询。
+    bars = _visible_minutes(conn, code, licence, now, start, end, None).subquery().c
+    day = cast(bars.ts.op("AT TIME ZONE")(BEIJING.key), Date)
+    checked, ok_by_factor = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
+    rows = conn.execute(select(day, checked, *ok_by_factor.values()).group_by(day))
+    return {
+        trade_day: pick_factor(day_checked, dict(zip(ok_by_factor, counts, strict=True)))
+        for trade_day, day_checked, *counts in rows
+    }
+
+
 def _previous_close(
     conn: Connection, code: str, licence: uuid.UUID, day: dt.date, now: dt.datetime,
 ) -> Decimal | None:
@@ -177,7 +192,8 @@ def _suspended_days(
 
 
 def _minute_items(
-    rows: Sequence[RowMapping], days: Sequence[dt.date], now: dt.datetime,
+    rows: Sequence[RowMapping], days: Sequence[dt.date], factors: Mapping[dt.date, int | None],
+    now: dt.datetime,
     before: dt.datetime | None, key: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]]:
     items: list[dict[str, Any]] = []
@@ -193,11 +209,7 @@ def _minute_items(
             missing_gaps.extend(_missing_gap(key, _at(day, first), _at(day, last))
                                 for first, last in SESSIONS)
             continue
-        # 经 minute_units 沿用 daily-bars-tdx §3.3；#586 O-8「证实前不得猜测」。
-        factor = share_factor(
-            (row["low"], row["high"], row["volume"], row["amount"])
-            for row in by_minute.values()
-        )
+        factor = factors.get(day)
         if factor is None:
             unit_gaps.append(_gap(f"{key}.{day.isoformat()}.unit", UNIT_PENDING))
         gap_end = _at(day, CLOSE) if day < now.date() or now.time() >= CLOSE else max(by_minute)
@@ -310,7 +322,10 @@ def read_owned_minutes(
     suspended = _suspended_days(conn, code, licence, local, gap_start, end, before)
     suspended_set = set(suspended)
     open_days = [day for day in days if day not in suspended_set]
-    items, unit_gaps, missing = _minute_items([*prefix, *page], open_days, local, before, key)
+    factors = _day_share_factors(conn, code, licence, now, first.date(), latest.date())
+    items, unit_gaps, missing = _minute_items(
+        [*prefix, *page], open_days, factors, local, before, key,
+    )
     gaps = _minute_gaps(key, suspended, missing, unit_gaps=unit_gaps)
     pre_close = _previous_close(conn, code, licence, first.date(), now)
     if pre_close is None:
