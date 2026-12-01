@@ -18,12 +18,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
 from app.db.tables.market import minute_bars
-from app.ingest import daily_lists, egress
+from app.ingest import daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
+from app.master import daily_delivery, vendor
 
 MINUTE_BARS_TODAY_BATCH_LIMIT = 0
 LIVE_CALL_BUDGETS = range(1, 6)
@@ -94,6 +95,8 @@ def _value(value: object, *, nullable: bool) -> Decimal | None:
 
 
 def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
+    # T-B195 U8：v/a 单位、首根时刻、竞价量归属及原始 t 格式仍未验证。
+    # 沿用当前时间解析和时段过滤，保留 v/a 原值，不换算、不补零。
     today_path(code)
     if not isinstance(body, list):
         raise ValueError("minute-bars today response must be a list")
@@ -112,7 +115,7 @@ def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
             ):
                 raise ValueError("bar outside requested session")
             values = {
-                column: _value(row.get(key), nullable=key in "va")
+                column: _value(row.get(key), nullable=key in {"v", "a"})
                 for key, column in _FIELDS.items()
             }
         except (ValueError, ArithmeticError):
@@ -201,6 +204,24 @@ class TodayEgress:
     clock: Callable[[], dt.datetime]
 
 
+def _check_db_egress(live: TodayEgress, now: dt.datetime) -> None:
+    # G-REVIEW-581-ARCH §2 B2：分钟线口径未验证，暂共用日线和主数据停采闩。
+    try:
+        with live.engine.connect() as conn:
+            if daily_delivery.upstream_halted(conn):
+                raise egress.EgressDenied("halt_present")
+            if not vendor.licence_available(conn, live.licence_id, now):
+                raise egress.EgressDenied("licence_unavailable")
+            if daily_bars_consumer._halted(conn, is_routine=True) or daily_bars_consumer._halted(
+                conn, is_routine=False
+            ):
+                raise egress.EgressDenied("halt_present")
+    except egress.EgressDenied:
+        raise
+    except Exception:  # noqa: BLE001 — any failed state read denies egress
+        raise DailyHaltError("minute-bars today cannot read database egress state") from None
+
+
 def backfill_today(
     code: str,
     day: dt.date,
@@ -221,13 +242,15 @@ def backfill_today(
         raise egress.EgressDenied("core_unavailable")
     clock = live.clock
 
-    def check_day() -> None:
+    def check_egress() -> None:
+        _check_db_egress(live, clock())
         check_today_date(day, clock())
 
-    check_day()
+    check_today_date(day, clock())
     stop, halt = daily_lists.STOP, daily_lists.HALT
     if stop.exists() or halt.exists():
         raise egress.EgressDenied("halt_present")
+    check_egress()
     try:
         secret = daily_lists.credential(live.engine, live.licence_id)
     except Exception:  # noqa: BLE001 — never expose vault or DB diagnostics with credential data
@@ -247,8 +270,8 @@ def backfill_today(
             stop=stop,
             halt=halt,
             decimal=True,
-            preflight=check_day,
-            before_send=check_day,
+            preflight=check_egress,
+            before_send=check_egress,
         )
     finally:
         secret = ""

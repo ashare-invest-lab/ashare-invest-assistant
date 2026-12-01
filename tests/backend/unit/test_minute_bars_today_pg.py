@@ -1,24 +1,26 @@
 """Fictional fixtures in a disposable database on the isolated test PostgreSQL."""
 
+# ruff: noqa: S101
 from __future__ import annotations
 
 import datetime as dt
 import os
 import re
 import uuid
+from argparse import Namespace
 from collections.abc import Iterator
 from decimal import Decimal
+from ipaddress import ip_address
 from pathlib import Path
 
 import psycopg
 import pytest
-from app.cli.__main__ import main as cli_main
-from app.db.tables.market import minute_bars
-from app.ingest.minute_bars_today import _write_bars, parse_today
+from alembic import command
+from alembic.config import Config
 from psycopg import sql
-from sqlalchemy import Engine, create_engine, select, text
+from sqlalchemy import Engine, create_engine, insert, select
 from sqlalchemy.engine import make_url
-
+from sqlalchemy.exc import ArgumentError
 from tests.backend.unit.test_minute_bars_today import (
     APPLY,
     CODE,
@@ -29,6 +31,12 @@ from tests.backend.unit.test_minute_bars_today import (
     block_live_io,
     fake_cli_egress,
 )
+
+from app.cli.__main__ import main as cli_main
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import minute_bars
+from app.db.tables.users import users
+from app.ingest.minute_bars_today import _write_bars, parse_today
 
 
 @pytest.fixture(autouse=True)
@@ -41,35 +49,44 @@ def isolated_pg() -> Iterator[Engine]:
     configured = os.environ.get("AIA_TEST_DATABASE_URL")
     if not configured:
         pytest.skip("AIA_TEST_DATABASE_URL 未设置")
-    if (
-        (url := make_url(configured)).query
-        or (url.host, url.port, url.database, url.username) != ("127.0.0.1", 55432, "aia", "aia")
-    ):
-        pytest.skip("仅使用 127.0.0.1:55432 隔离测试 PostgreSQL")
+    try:
+        url = make_url(configured)
+        host = (url.host or "").lower()
+        address = ip_address("127.0.0.1" if host == "localhost" else host)
+    except (ArgumentError, ValueError):
+        pytest.skip("AIA_TEST_DATABASE_URL 必须指定回环 PostgreSQL 地址")
+    if url.query or not address.is_loopback:
+        pytest.skip("AIA_TEST_DATABASE_URL 必须是无查询参数的回环 PostgreSQL 地址")
+
+    name = "test_minute_today_" + uuid.uuid4().hex
+    if not re.fullmatch(r"test_minute_today_[0-9a-f]{32}", name):
+        pytest.fail("分钟线测试临时库名不符合隔离命名规则")
+    database = sql.Identifier(name)
+    hostaddr = str(address)
     admin_url = url.set(drivername="postgresql")
+    test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
+        {"hostaddr": hostaddr, "connect_timeout": "2"}
+    )
     try:
         admin = psycopg.connect(
-            admin_url.render_as_string(hide_password=False), hostaddr="127.0.0.1",
+            admin_url.render_as_string(hide_password=False), hostaddr=hostaddr,
             connect_timeout=2, autocommit=True,
         )
     except psycopg.OperationalError:
-        pytest.skip("127.0.0.1:55432 测试 PostgreSQL 无法连接")
-    name = "test_minute_today_" + uuid.uuid4().hex
-    database = sql.Identifier(name)
+        pytest.skip("AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL 无法连接")
     with admin:
+        engine = create_engine(test_url)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
-        engine = create_engine(
-            url.set(drivername="postgresql+psycopg", database=name),
-            connect_args={"hostaddr": "127.0.0.1", "connect_timeout": 2},
-        )
         try:
-            with engine.begin() as conn:
-                conn.execute(text("CREATE SCHEMA market"))
-                minute_bars.create(conn)
+            migration_url = test_url.render_as_string(hide_password=False)
+            config = Config(cmd_opts=Namespace(x=[f"url={migration_url}"]))
+            migrations = Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"
+            config.set_main_option("script_location", str(migrations))
+            command.upgrade(config, "head")
             yield engine
         finally:
             engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {}").format(database))
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
 
 
 def test_writes_owned_minute_bars_and_preserves_revisions(isolated_pg: Engine) -> None:
@@ -106,29 +123,31 @@ def test_apply_persists_one_fictional_response(
     explicit_licence: bool,
 ) -> None:
     fake = fake_cli_egress(monkeypatch, isolated_pg)
+    invalid_owner = uuid.UUID(int=7)
+    owner_ids = [USER, invalid_owner]
+    licences = [
+        (LICENCE, USER, "active", None),
+        (uuid.UUID(int=3), USER, "active", NOW),
+        (uuid.UUID(int=4), invalid_owner, "invalid", None),
+    ]
+    if explicit_licence:
+        other_owner = uuid.UUID(int=6)
+        owner_ids.append(other_owner)
+        licences.append((uuid.UUID(int=5), other_owner, "active", None))
     with isolated_pg.begin() as conn:
-        conn.execute(text("CREATE SCHEMA app"))
-        # Only the selection columns are needed in this disposable fixture. No credential data.
-        conn.execute(text("""
-            CREATE TABLE app.user_data_licences (
-                id uuid PRIMARY KEY, user_id uuid NOT NULL, status text NOT NULL,
-                deleted_at timestamptz
-            )
-        """))
-        stmt = text("""
-            INSERT INTO app.user_data_licences (id, user_id, status, deleted_at)
-            VALUES (:id, :user_id, :status, :deleted_at)
-        """)
-        conn.execute(stmt, [
-            {"id": LICENCE, "user_id": USER, "status": "active", "deleted_at": None},
-            {"id": uuid.UUID(int=3), "user_id": USER, "status": "active", "deleted_at": NOW},
-            {"id": uuid.UUID(int=4), "user_id": USER, "status": "invalid", "deleted_at": None},
+        # Fictional rows in the disposable database. Binary placeholders satisfy NOT NULL checks.
+        conn.execute(insert(users), [
+            {"id": owner, "username": f"minute_fixture_{owner.int}",
+             "password_hash": "unused", "role": "user", "status": "approved"}
+            for owner in owner_ids
         ])
-        if explicit_licence:
-            conn.execute(stmt, {
-                "id": uuid.UUID(int=5), "user_id": uuid.UUID(int=6), "status": "active",
-                "deleted_at": None,
-            })
+        conn.execute(insert(user_data_licences), [
+            {"id": lid, "user_id": owner, "status": status, "deleted_at": deleted_at,
+             "tier": "free", "seal_key_version": 1,
+             "ciphertext": b"" if deleted_at is None else None,
+             "licence_hmac": lid.bytes if deleted_at is None else None}
+            for lid, owner, status, deleted_at in licences
+        ])
     extra = ["--licence-id", str(LICENCE)] if explicit_licence else []
     assert cli_main([*COMMAND, *APPLY, *extra]) == 0
     assert "accepted=1 rejected=0 written=1" in capsys.readouterr().out

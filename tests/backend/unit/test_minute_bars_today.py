@@ -171,6 +171,14 @@ def test_empty_response_and_invalid_response_shape() -> None:
         today.parse_today(CODE, DAY, {"error": "fictional failure"})
 
 
+def test_parse_today_preserves_raw_volume_and_missing_amount() -> None:
+    parsed = today.parse_today(CODE, DAY, [ROW | {"v": "37.125", "a": None}])
+    assert parsed.rejected == 0
+    (bar,) = parsed.bars
+    assert bar.ohlcva["volume"] == Decimal("37.125")
+    assert bar.ohlcva["amount"] is None
+
+
 def _live(engine: Engine) -> today.TodayEgress:
     return today.TodayEgress(
         engine=engine, core=Mock(), lease=egress.EgressLease(held=False),
@@ -225,15 +233,56 @@ def test_cli_refuses_invalid_budget(budget: list[str], capsys: pytest.CaptureFix
 @pytest.fixture
 def engine() -> MagicMock:
     engine = MagicMock(spec=Engine)
-    engine.connect.return_value.__enter__.return_value.execute.return_value.all.return_value = [
-        SimpleNamespace(id=LICENCE, user_id=USER)
-    ]
+    result = engine.connect.return_value.__enter__.return_value.execute.return_value
+    result.all.return_value = [SimpleNamespace(id=LICENCE, user_id=USER)]
+    result.first.return_value = None
+    result.mappings.return_value = []
     return engine
 
 
 @pytest.fixture
 def live_cli(monkeypatch: pytest.MonkeyPatch, engine: MagicMock) -> FakeEgress:
+    monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
     return fake_cli_egress(monkeypatch, engine)
+
+
+def test_master_upstream_halt_refuses_before_egress(engine: MagicMock) -> None:
+    conn = engine.connect.return_value.__enter__.return_value
+    conn.execute.return_value.first.return_value = SimpleNamespace(id=1)
+    with pytest.raises(egress.EgressDenied, match="halt_present"):
+        today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+    egress.mairui_get.assert_not_called()
+
+
+def test_unavailable_licence_refuses_before_egress(engine: MagicMock) -> None:
+    with pytest.raises(egress.EgressDenied, match="licence_unavailable"):
+        today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+    egress.mairui_get.assert_not_called()
+
+
+@pytest.mark.parametrize("routine_halted", [True, False])
+def test_daily_bar_halt_refuses_before_egress(
+    monkeypatch: pytest.MonkeyPatch, engine: MagicMock, routine_halted: bool,
+) -> None:
+    monkeypatch.setattr(today.vendor, "licence_available", Mock(return_value=True))
+    monkeypatch.setattr(
+        today.daily_bars_consumer, "_halted", lambda conn, is_routine: is_routine == routine_halted
+    )
+    with pytest.raises(egress.EgressDenied, match="halt_present"):
+        today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+    egress.mairui_get.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["connect", "query"])
+def test_db_state_read_failure_refuses_before_egress(engine: MagicMock, failure: str) -> None:
+    if failure == "connect":
+        engine.connect.side_effect = ConnectionError("fictional connection error")
+    else:
+        conn = engine.connect.return_value.__enter__.return_value
+        conn.execute.side_effect = TimeoutError("fictional query timeout")
+    with pytest.raises(today.DailyHaltError, match="cannot read database egress state"):
+        today.backfill_today(CODE, DAY, dry_run=False, live=_live(engine), max_calls=1)
+    egress.mairui_get.assert_not_called()
 
 
 def _refused(capsys: pytest.CaptureFixture[str], reason: str, *extra: str) -> None:
@@ -285,6 +334,33 @@ def test_stop_appearing_during_admission_prevents_send(
     live_cli.transport.assert_not_called()
     engine.begin.assert_not_called()
     assert daily_lists.STOP.exists()
+
+
+@pytest.mark.parametrize("stage", ["admission", "dispatch"])
+def test_db_halt_appearing_after_initial_check_prevents_send(
+    live_cli: FakeEgress, engine: MagicMock, capsys: pytest.CaptureFixture[str], stage: str,
+) -> None:
+    conn = engine.connect.return_value.__enter__.return_value
+
+    def halt_upstream() -> None:
+        conn.execute.return_value.first.return_value = SimpleNamespace(id=1)
+
+    if stage == "admission":
+        live_cli.admit.side_effect = lambda **_: halt_upstream()
+    else:
+        core = live_cli.core.return_value
+        dispatch = core.next_call.side_effect
+
+        def dispatch_after_halt(now: dt.datetime) -> Dispatch[egress.Call]:
+            halt_upstream()
+            return dispatch(now)
+
+        core.next_call.side_effect = dispatch_after_halt
+
+    _refused(capsys, "halt_present")
+    live_cli.get.assert_called_once()
+    live_cli.transport.assert_not_called()
+    engine.begin.assert_not_called()
 
 
 @pytest.mark.parametrize(
