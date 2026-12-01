@@ -58,6 +58,7 @@ import redis
 from redis.typing import EncodableT
 from sqlalchemy import Engine, select
 
+from app.common.errors import AppError
 from app.config import Settings
 from app.db.engine import engine_for
 from app.feedback.worker import TASK as RC5_EXPIRY
@@ -65,6 +66,8 @@ from app.feedback.worker import task as rc5_expiry_task
 from app.ingest.daily_bars_plan import BEIJING
 from app.intraday.engine import TASK as INTRADAY_UPDATED
 from app.intraday.engine import task as intraday_updated_task
+from app.marketdata import close_recon
+from app.marketdata.close_recon_alert import STEP as CLOSE_RECON
 from app.marketdata.daily_bars import (
     DAILY_BARS_FETCH,
     DAILY_BARS_RECOVER,
@@ -109,6 +112,7 @@ SLOT_PREFIX: Final = "beat:slot:"
 LOCK_PREFIX: Final = "lock:"
 #: 钟点任务的触发窗口（秒）与去重键寿命
 SLOT_WINDOW_S: Final = 15 * 60
+CLOSE_RECON_WINDOW_S: Final = 300
 SLOT_TTL_S: Final = 2 * 86400
 MAX_ATTEMPTS: Final = 3
 RETRY_DELAY_S: Final = 600
@@ -187,6 +191,12 @@ def purge_raw_files_task(settings: Settings) -> int:
 
     with _engine(settings).begin() as conn:
         return purge_expired_raw_files(conn, settings)
+
+
+def close_recon_task(settings: Settings, trade_date: str, slot: str) -> int:
+    return close_recon.run_close_recon(
+        _engine(settings), dt.date.fromisoformat(trade_date), slot, _now()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +428,7 @@ TASKS: Final[dict[str, Task]] = {
     RECONCILE_VENDOR_APPLY: reconcile_vendor_apply_task,
     VENDOR_SWEEP: vendor_sweep_task,
     DAILY_BARS_FETCH: daily_bars_fetch_task,
+    CLOSE_RECON: close_recon_task,
     DAILY_BARS_RECOVER: daily_bars_recover_task,
 }
 #: 失败重试（10 分钟后，共 3 次）且执行时持锁的任务 → 重试用尽时的处理
@@ -443,6 +454,7 @@ LOCKED_TASKS: Final = frozenset(
         RECONCILE_VENDOR,
         VENDOR_SWEEP,
         DAILY_BARS_FETCH,
+        CLOSE_RECON,
     }
 )
 
@@ -516,22 +528,39 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
         with _engine(settings).connect() as conn:
             is_open = covered(conn, bj.date())
         plan.append((MAIRUI_SNAPSHOT, "18:00", {"trade_date": str(bj.date())}, is_open))
-    if any(
-        dt.datetime.combine(bj.date(), _hhmm(h), BEIJING)
-        <= bj
-        < dt.datetime.combine(bj.date(), _hhmm(h), BEIJING) + dt.timedelta(seconds=SLOT_WINDOW_S)
-        for h in ("17:30",)
-    ):
+    report_start = dt.datetime.combine(bj.date(), dt.time(17, 30), BEIJING)
+    in_report_window = report_start <= bj < report_start + dt.timedelta(seconds=SLOT_WINDOW_S)
+    recon_slot = next(
+        (
+            slot
+            for slot in close_recon.SLOTS
+            if dt.timedelta()
+            <= bj - dt.datetime.combine(bj.date(), _hhmm(slot), BEIJING)
+            < dt.timedelta(seconds=CLOSE_RECON_WINDOW_S)
+        ),
+        None,
+    )
+    if in_report_window or recon_slot is not None:
         from app.reports.service import covered
 
         with _engine(settings).connect() as conn:
-            is_open = covered(conn, bj.date())
-        plan.extend(
-            [
-                (ANALYZE, "17:30", {"trade_date": str(bj.date())}, is_open),
-                (REPORT, "17:30", {"trade_date": str(bj.date())}, is_open),
-            ]
-        )
+            try:
+                calendar_open = covered(conn, bj.date())
+            except AppError:
+                if recon_slot is None:
+                    raise
+                calendar_open = None
+        if in_report_window and calendar_open:
+            plan.extend(
+                [
+                    (ANALYZE, "17:30", {"trade_date": str(bj.date())}, True),
+                    (REPORT, "17:30", {"trade_date": str(bj.date())}, True),
+                ]
+            )
+        if recon_slot is not None and calendar_open is not False:
+            plan.append(
+                (CLOSE_RECON, recon_slot, {"trade_date": str(bj.date()), "slot": recon_slot}, True)
+            )
     out = []
     for task, hhmm, args, on_day in plan:
         start = dt.datetime.combine(bj.date(), _hhmm(hhmm), BEIJING)
