@@ -114,6 +114,7 @@ def enqueue(
     codes: Sequence[str] | None = None,
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
+    auto_cap: int | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
 ) -> int:
@@ -123,7 +124,7 @@ def enqueue(
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
-            recovery=recovery, approval=approval,
+            recovery=recovery, approval=approval, auto_cap=auto_cap,
         )
 
 
@@ -140,6 +141,7 @@ def _enqueue(
     codes: Sequence[str] | None = None,
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
+    auto_cap: int | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
 ) -> int:
@@ -148,6 +150,12 @@ def _enqueue(
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if auto_cap is not None and (
+        type(auto_cap) is not int or auto_cap < 1 or user_id is None
+        or recovery is not None or batch_kind != "backfill" or window_trading_days != 1
+        or universe is not None or codes is None or len(codes) != 1 or batch_seq != 0
+    ):
+        raise ValueError("automatic gapfill requires one code, one day and a backfill batch")
     if recovery is not None and (
         not isinstance(recovery, str) or not recovery or batch_kind != "backfill"
         or not codes or universe is not None or window_trading_days != 1
@@ -193,6 +201,8 @@ def _enqueue(
                 # Queue redelivery and scheduled wakes keep the original approval identity.
                 suffix += f":approved={approved_at.isoformat()}"
 
+    if auto_cap is not None:
+        suffix += f":auto_gapfill={stamp.astimezone(BEIJING):%Y%m%d}"
     if universe is not None:
         suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if not unapproved and batch_budget(batch_kind).kind == "unset":
@@ -267,6 +277,13 @@ def _enqueue(
             stats["recovery"] = recovery_stats
         if remaining is not None:
             stats["remaining"] = list(remaining)
+        if auto_cap is not None:
+            from app.ingest.daily_bars_gapfill import DailyGap
+
+            assert codes is not None  # noqa: S101 - single-code guard above
+            cell = DailyGap(owner, trade_date, codes[0], grant.licence_id)
+            stats.update(auto_gapfill=True, auto_cap=auto_cap,
+                         auto_scope=cell.scope_digest(auto_cap))
         if codes is not None:
             stats["codes_filter"] = codes
         if universe is not None:
