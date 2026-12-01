@@ -104,7 +104,7 @@ def test_hard_halt_update_joins_each_row_to_its_own_run(halt_world):
     # Exercise the production function against the isolated synthetic rows, then roll back.
     # The unmarked candidate has the same status and error as the marked runs.
     with world.engine.connect() as conn, conn.begin() as tx:
-        clear = text("SELECT ops.daily_bars_halt_clear('synthetic-approval', :id)")
+        clear = text("SELECT ops.daily_bars_halt_clear('synthetic-approval', :id, 0)")
         for target in (legacy, hard):
             assert conn.scalar(clear, {"id": target}) == "cleared"
         with pytest.raises(DBAPIError) as denied, conn.begin_nested():

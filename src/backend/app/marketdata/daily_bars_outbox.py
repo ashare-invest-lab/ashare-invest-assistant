@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TypeGuard
+from typing import TypedDict, TypeGuard
 
 from sqlalchemy import Connection, Insert, event, insert, select, text, update
 from sqlalchemy.engine import ExecutionContext
@@ -23,6 +23,22 @@ GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
 RECOVERY_APPROVED_AT: ContextVar[dt.datetime | None] = ContextVar(
     "RECOVERY_APPROVED_AT", default=None,
 )
+
+
+class CallCap(TypedDict):
+    tag: str
+    max_calls: int
+
+
+def parse_call_cap(value: object) -> CallCap:
+    if isinstance(value, dict):
+        tag, cap = value.get("tag"), value.get("max_calls")
+        if isinstance(tag, str) and type(cap) is int and cap >= 1:
+            try:
+                return {"tag": str(uuid.UUID(tag)), "max_calls": cap}
+            except ValueError:
+                pass
+    raise ValueError("call_cap requires a UUID tag and a positive integer max_calls")
 
 
 def utcnow() -> dt.datetime:
@@ -116,6 +132,7 @@ def enqueue(
     remaining: Sequence[list[str]] | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
+    call_cap: CallCap | None = None,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
@@ -123,7 +140,7 @@ def enqueue(
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
-            recovery=recovery, approval=approval,
+            recovery=recovery, approval=approval, call_cap=call_cap,
         )
 
 
@@ -142,6 +159,7 @@ def _enqueue(
     remaining: Sequence[list[str]] | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
+    call_cap: CallCap | None = None,
 ) -> int:
     """Commit intent and its pipeline row together; DB is the durable queue.
 
@@ -158,6 +176,13 @@ def _enqueue(
 
         if recovery is None or approval.keys() - set(APPROVAL_FIELDS):
             raise ValueError("invalid recovery approval fields")
+    if call_cap is not None:
+        call_cap = parse_call_cap(call_cap)
+        if (recovery is not None or universe is not None or batch_kind != "backfill"
+                or window_trading_days != 1 or not codes
+                or any(not isinstance(code, str) or not ingest.SH_SZ_CODE.fullmatch(code)
+                       for code in codes)):
+            raise ValueError("call_cap requires an explicit SH/SZ list and one-day backfill")
     ingest.validate_backfill_universe(universe, batch_kind, codes)
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0
@@ -195,6 +220,8 @@ def _enqueue(
 
     if universe is not None:
         suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
+    if call_cap is not None:
+        suffix += f":call_cap={call_cap['tag']}"
     if not unapproved and batch_budget(batch_kind).kind == "unset":
         _record_run(
             conn,
@@ -267,6 +294,8 @@ def _enqueue(
             stats["recovery"] = recovery_stats
         if remaining is not None:
             stats["remaining"] = list(remaining)
+        if call_cap is not None:
+            stats["call_cap"] = call_cap
         if codes is not None:
             stats["codes_filter"] = codes
         if universe is not None:

@@ -170,12 +170,8 @@
       "sha256_checksum": "08ca53dbb33e29c3e4c6f456aa5b290d3f6412d6de1dd0717b2e4f705986aa4a"
     },
     {
-      "migration_file": "0044_readers_4_p1_versions.py",
-      "sha256_checksum": "a978b864d897ffc473e0cfed0c9f7a70a49b08dfbaa81b8226ae31acf8dbf72e"
-    },
-    {
       "migration_file": "0046_halt_clear_maint_entry.py",
-      "sha256_checksum": "fb51257b76bbe5bf0e396997c136868715e7f501b79260991f07cce6a12b4646"
+      "sha256_checksum": "4c4a9b522a81e01a9f182f495bf46ce89790d258536a19fcea651f0293b3883b"
     }
   ]
 }

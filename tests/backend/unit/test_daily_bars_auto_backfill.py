@@ -160,16 +160,17 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     def cli(*argv):
         return clear(list(argv), engine=world.engine, stop=stop, halt=halt)
     ids = ("--approval", "test-card", "--id", str(old.id))
+    apply = ("--apply", "--expect-frozen", "0")
     before = facts(world)
-    assert cli("--apply", "--id", str(old.id)) == 4 and facts(world) == before
+    assert cli(*apply, "--id", str(old.id)) == 4 and facts(world) == before
     assert cli() == 4 and cli(*ids) == 0 and facts(world)[0][0] == old
     stop.touch()
-    assert cli(*ids, "--apply") == 2
+    assert cli(*ids, *apply) == 2
     stop.unlink()
     halt.touch()
-    assert cli(*ids, "--apply") == 3
+    assert cli(*ids, *apply) == 3
     halt.unlink()
-    assert cli(*ids, "--apply", "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
+    assert cli(*ids, *apply, "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
     with world.engine.begin() as conn:
         conn.exec_driver_sql("""
             ALTER TABLE app.daily_bars_halt_clear_audit ADD CONSTRAINT synthetic_audit_failure
@@ -177,7 +178,7 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
         """)
     try:
         with pytest.raises(IntegrityError, match="synthetic_audit_failure"):
-            cli(*ids, "--apply")
+            cli(*ids, *apply)
     finally:
         with world.engine.begin() as conn:
             conn.exec_driver_sql(
@@ -189,7 +190,7 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
             "SELECT count(*) FROM app.daily_bars_halt_clear_audit"
         ).scalar_one()
         assert audit_count == 0
-    assert cli(*ids, "--apply") == cli(*ids, "--apply") == 0
+    assert cli(*ids, *apply) == cli(*ids, *apply) == 0
     cleared = facts(world)[0][0]
     assert dict(cleared._mapping) == {**old._mapping, "status": "failed", "error_code": "daily_bars_halt_cleared"}
     with world.engine.connect() as conn:

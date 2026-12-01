@@ -59,6 +59,8 @@ ROUTINE_HALT = HALT.with_name("mairui-daily-bars-routine.HALTED")
 # 日 K 回执与日 K outbox 共用。
 KIND = "mairui_daily_bars"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
+CALL_CAP_REACHED = "daily_bars_call_cap_reached"
+SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -89,7 +91,7 @@ class DailyBarsBudget:
 
 
 def history_path(code: str) -> str:
-    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code):
+    if isinstance(code, str) and SH_SZ_CODE.fullmatch(code):
         try:
             if market_of(code[:6]) == code[-2:]:
                 return f"/hsstock/history/{code}/d/n/"
@@ -580,7 +582,7 @@ def fetch_mairui_daily_bars(
         return 0
 
     cap = budget.cap or 0
-    approval_issue = None
+    plan_issue = None
     batch_halted = expired = False
     response_stop = None
     window_deferred = False
@@ -617,9 +619,9 @@ def fetch_mairui_daily_bars(
             except DailyBarsPlanError as exc:
                 if str(exc) in {
                     "daily_bars_recovery_scope_changed", "daily_bars_recovery_cap_exceeded",
-                    RECOVERY_STOPPED,
+                    RECOVERY_STOPPED, CALL_CAP_REACHED,
                 }:
-                    approval_issue = str(exc)
+                    plan_issue = str(exc)
                     break
                 if str(exc) != "daily_bars_batch_expired":
                     raise
@@ -713,8 +715,8 @@ def fetch_mairui_daily_bars(
         if code_missing:
             missing += code_missing
             issues.append(f"daily_bars_missing:{code}")
-        if approval_issue:
-            issues.append(approval_issue)
+        if plan_issue:
+            issues.append(plan_issue)
             break
         if window_deferred:
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
@@ -778,12 +780,12 @@ def fetch_mairui_daily_bars(
         trade_date,
         user_id,
         window_trading_days,
-        status="failed" if expired or approval_issue else run_status,
+        status="failed" if expired or plan_issue else run_status,
         error="daily_bars_batch_expired"
         if expired
         else str(response_stop)
         if response_stop
-        else approval_issue,
+        else plan_issue,
         stats=stats,
     )
     return written
