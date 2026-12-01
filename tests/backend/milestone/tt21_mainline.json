@@ -1,13 +1,13 @@
 {
   "baseline": "18e27b3aadc3bd3fb21e829f1a97c25498cbf0d2",
   "main_migration_baseline": "465e02046fa8d971897603742497444f884e89a2",
-  "expected_head": "0043",
+  "expected_head": "0047",
   "previous_baseline": "6190fbb17057094843e22d2e7a7935c9a270c770",
   "purpose": "PR141 be/T-B143 candidate 18e27b3 adds 0036 after the previously pinned 0035 graph. Pin the complete candidate migration graph for T-T81c; this does not assert PR141 is merged. main_migration_baseline retains the historical main reference. Updating requires a new reviewed manifest commit.",
   "migrations": [
     {
       "migration_file": "0001_baseline.py",
-      "sha256_checksum": "c6913130aacf79771d285678e5b590b9ade53728be23d0b5b05f6578809810d9"
+      "sha256_checksum": "e0afc697755a4d69525f22b385845cbd6c286f7c0c40c27d5257ddaed9cfefca"
     },
     {
       "migration_file": "0002_contract_v022.py",
@@ -168,6 +168,14 @@
     {
       "migration_file": "0043_gdata_c11_cash_movements_import.py",
       "sha256_checksum": "08ca53dbb33e29c3e4c6f456aa5b290d3f6412d6de1dd0717b2e4f705986aa4a"
+    },
+    {
+      "migration_file": "0046_halt_clear_maint_entry.py",
+      "sha256_checksum": "b6cf6d04c63ab32892370e364c5203d40ee798e8b213f5476b08cf37edf152fb"
+    },
+    {
+      "migration_file": "0047_readers_4_p1_versions.py",
+      "sha256_checksum": "430f9b0e44ac4b9657a48b5690a26dd7170c30f301a6d2e54d0d17b0fa698b41"
     }
   ]
 }

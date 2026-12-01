@@ -7,7 +7,7 @@
 --                例外（plan 4.6.5A 第 9 条）：master_vendor_batches 只有 SELECT，以及
 --                status、fetched_at、datasets、error_code 的 UPDATE；master_vendor_list_rows 只有 INSERT。
 --   两者对 ops.pending_file_purges（待清文件队列，path 含 uid）没有任何权限（T-O11，评审 45589c2 m3、plan §7.3）。
---   aia_maint  ：只给删除用户数据 CLI（app.cli.delete_user_data）用，api/ingest 进程不持有其凭据（T-O11，plan §7.3
+--   aia_maint  ：给删除用户数据和日线清闩 CLI 用，api/ingest 进程不持有其凭据（T-O11，plan §7.3
 --                “purging 的写入权”）。只有 0013 的触发器认它能把 app.users.status 写成 purging；对其他不可变表
 --                它和普通角色一样受触发器约束。权限只到 CLI 必需：app 全表 SELECT/UPDATE/DELETE（删除/匿名化/解除关联）、
 --                app.audit_logs INSERT（admin.user_data_deleted）、ops.data_licence_events / ops.ingest_request_log
@@ -91,6 +91,13 @@ DECLARE
   r          record;
   allowed    text;
 BEGIN
+  IF EXISTS (
+    SELECT FROM pg_catalog.pg_proc AS p
+    WHERE p.pronamespace = to_regnamespace('ops') AND p.proname = 'daily_bars_halt_clear'
+      AND p.oid IS DISTINCT FROM to_regprocedure('ops.daily_bars_halt_clear(text,uuid,integer)')
+  ) THEN
+    RAISE EXCEPTION 'db-roles: ops.daily_bars_halt_clear 存在非预期重载';
+  END IF;
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO aia_api, aia_ingest', current_database());
 
   -- 业务 schema = owner 拥有的非系统 schema（app、ops、market、evaluation …；新 schema 下次 up 自动覆盖）。
@@ -110,6 +117,30 @@ BEGIN
     EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO aia_api, aia_ingest', owner_role, s);
     EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO aia_api, aia_ingest', owner_role, s);
   END LOOP;
+
+  -- 与通配授权在同一事务中收口，避免脚本执行期间开放清闩入口或审计表写权限。
+  IF to_regprocedure('ops.daily_bars_halt_clear(text,uuid,integer)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear(text, uuid, integer)
+      FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+  IF to_regprocedure('ops.daily_bars_halt_clear_unfreeze(text,uuid)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear_unfreeze(text, uuid)
+      FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+  IF to_regprocedure('ops.daily_bars_halt_relatch(text,uuid,text)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION ops.daily_bars_halt_relatch(text, uuid, text)
+      FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+  IF to_regclass('app.daily_bars_halt_clear_audit') IS NOT NULL THEN
+    REVOKE ALL ON app.daily_bars_halt_clear_audit FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+  IF to_regclass('app.daily_bars_halt_clear_freeze') IS NOT NULL THEN
+    REVOKE ALL ON app.daily_bars_halt_clear_freeze FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+
+  IF to_regclass('app.daily_bars_halt_relatch_audit') IS NOT NULL THEN
+    REVOKE ALL ON app.daily_bars_halt_relatch_audit FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
 
   -- 列级：对每张含 deny 列的表，撤掉 aia_api 的表级 SELECT 与密文列 SELECT，只授其余列的 SELECT。
   FOR r IN
@@ -268,7 +299,7 @@ BEGIN
 END
 $worker$;
 
--- T-O11：aia_maint（删除用户数据 CLI 专用）——列级最小授权（升级部署门槛）。
+-- T-O11：aia_maint —— 列级最小授权（清闩只读列在文件末尾按迁移版本授予）。
 -- 清单来源：后端 reports/aia_maint-grants.md §3（78c5281；由 CLI 实际语句的 RTEPermissionInfo 采集）。
 --   SELECT / UPDATE / INSERT 只按列授予；DELETE 是表级权限，只在清单里的表上给；不给任何表级 SELECT/UPDATE/INSERT、
 --   不给序列、不给默认权限（新表不会自动获得权限：迁移新增带 user FK 的表，须后端更新清单，否则 CLI 报 permission denied，不会静默漏删）。
@@ -469,7 +500,9 @@ DECLARE
     'app.purge_scrub_json(jsonb, text[])', 'app.purge_scrub_json(jsonb)', 'app.purge_pii_key(text)',
     'app.purge_permits(text, text, jsonb, jsonb)', 'app.purge_user_ids()', 'app.purge_row_owner(text, jsonb)',
     'app.purge_anonymize_ok(text, jsonb, jsonb, uuid[])',
-    'ops.gate_user_refs(uuid)', 'ops.purge_user_gate_facts(uuid)'];
+    'ops.gate_user_refs(uuid)', 'ops.purge_user_gate_facts(uuid)',
+    'ops.daily_bars_halt_clear(text,uuid,integer)', 'ops.daily_bars_halt_clear_unfreeze(text,uuid)',
+    'ops.daily_bars_halt_relatch(text,uuid,text)'];
   -- 不可读的列（后端 §1）；另有 users.role / users.password_hash 不可写
   maint_deny text[] := ARRAY[
     'app.users.password_hash', 'app.user_data_licences.ciphertext', 'app.user_data_licences.licence_hmac',
@@ -497,7 +530,7 @@ BEGIN
     IF to_regnamespace(s) IS NOT NULL THEN EXECUTE format('GRANT USAGE ON SCHEMA %I TO aia_maint', s); END IF;
   END LOOP;
 
-  -- 1. 函数（都是 SECURITY INVOKER；PUBLIC 默认也有 EXECUTE，这里显式给，防将来收回 PUBLIC）
+  -- 1. 函数（维护专用入口的 EXECUTE 在文件末尾复核）
   FOREACH t IN ARRAY funcs LOOP
     IF to_regprocedure(t) IS NULL THEN RAISE WARNING 'db-roles: 函数 % 不存在，aia_maint 跳过', t; CONTINUE; END IF;
     EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO aia_maint', to_regprocedure(t));
@@ -1321,3 +1354,79 @@ BEGIN
   END IF;
 END
 $o60_gate_funcs$;
+
+-- G-BE-HALTCLR-PERM：重跑 roles 脚本后仍只允许维护角色调用 0046 清闩函数。
+DO $halt_clear_grants$
+DECLARE
+  clear_entry regprocedure := to_regprocedure('ops.daily_bars_halt_clear(text,uuid,integer)');
+  unfreeze_entry regprocedure := to_regprocedure('ops.daily_bars_halt_clear_unfreeze(text,uuid)');
+  relatch_entry regprocedure := to_regprocedure('ops.daily_bars_halt_relatch(text,uuid,text)');
+  relatch_table regclass := to_regclass('app.daily_bars_halt_relatch_audit');
+  audit_table regclass := to_regclass('app.daily_bars_halt_clear_audit');
+  freeze_table regclass := to_regclass('app.daily_bars_halt_clear_freeze');
+  entry regprocedure;
+  log_table regclass;
+  role_name text;
+BEGIN
+  IF clear_entry IS NULL AND unfreeze_entry IS NULL AND relatch_entry IS NULL
+     AND NOT EXISTS (SELECT FROM public.alembic_version
+                     WHERE substring(version_num from '^[0-9]+')::numeric >= 46) THEN
+    -- A downgrade deliberately retains the protected audit tables.
+    RAISE NOTICE 'db-roles: 日线维护函数不存在（未到 0046），跳过';
+    RETURN;
+  END IF;
+  IF clear_entry IS NULL OR unfreeze_entry IS NULL OR relatch_entry IS NULL
+     OR audit_table IS NULL OR freeze_table IS NULL OR relatch_table IS NULL THEN
+    RAISE EXCEPTION 'db-roles: 0046 日线维护函数或审计表不全';
+  END IF;
+
+  REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear(text, uuid, integer),
+    ops.daily_bars_halt_clear_unfreeze(text, uuid), ops.daily_bars_halt_relatch(text, uuid, text)
+    FROM aia_api, aia_ingest, PUBLIC;
+  GRANT EXECUTE ON FUNCTION ops.daily_bars_halt_clear(text, uuid, integer),
+    ops.daily_bars_halt_clear_unfreeze(text, uuid), ops.daily_bars_halt_relatch(text, uuid, text)
+    TO aia_maint;
+  REVOKE ALL ON app.daily_bars_halt_clear_audit, app.daily_bars_halt_clear_freeze,
+    app.daily_bars_halt_relatch_audit FROM aia_api, aia_ingest, aia_maint, PUBLIC;
+  FOREACH log_table IN ARRAY ARRAY[audit_table, freeze_table, relatch_table] LOOP
+    FOREACH role_name IN ARRAY ARRAY['aia_api', 'aia_ingest', 'aia_maint', 'public'] LOOP
+      IF has_any_column_privilege(role_name, log_table, 'SELECT, INSERT, UPDATE, REFERENCES')
+         OR has_table_privilege(role_name, log_table, 'DELETE, TRUNCATE, TRIGGER') THEN
+      RAISE EXCEPTION 'db-roles: % 对 % 的权限与审计矩阵不一致', role_name, log_table;
+      END IF;
+    END LOOP;
+    IF NOT has_table_privilege('aia_halt_clear_owner', log_table, 'SELECT')
+       OR NOT has_table_privilege('aia_halt_clear_owner', log_table, 'INSERT') THEN
+      RAISE EXCEPTION 'db-roles: 清闩属主缺少 % 的 SELECT 或 INSERT', log_table;
+    END IF;
+  END LOOP;
+  FOREACH entry IN ARRAY ARRAY[clear_entry, unfreeze_entry, relatch_entry] LOOP
+    IF has_function_privilege('aia_api', entry, 'EXECUTE')
+       OR has_function_privilege('aia_ingest', entry, 'EXECUTE')
+       OR has_function_privilege('public', entry, 'EXECUTE')
+       OR has_function_privilege('pg_read_all_stats', entry, 'EXECUTE')
+       OR NOT has_function_privilege('aia_maint', entry, 'EXECUTE') THEN
+      RAISE EXCEPTION 'db-roles: % 的 EXECUTE 权限与矩阵不一致', entry;
+    END IF;
+    IF NOT EXISTS (
+      SELECT FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
+      WHERE p.oid = entry AND p.prosecdef AND r.rolname = 'aia_halt_clear_owner'
+        AND NOT r.rolsuper AND NOT r.rolcanlogin
+        AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
+    ) THEN
+      RAISE EXCEPTION 'db-roles: % 的 SECURITY DEFINER 属主或 search_path 配置错误', entry;
+    END IF;
+  END LOOP;
+
+  GRANT SELECT (id, user_id, error_code, finished_at, trade_date, batch_kind, window_trading_days,
+                created_at, idempotency_key, batch_seq, kind, status, pipeline_run_id)
+    ON app.daily_bars_outbox TO aia_maint;
+  GRANT SELECT (id, stats) ON app.pipeline_runs TO aia_maint;
+  GRANT USAGE ON SCHEMA market TO aia_maint;
+  GRANT SELECT (date, is_open) ON market.trading_calendar TO aia_maint;
+  IF has_any_column_privilege('aia_maint', 'app.daily_bars_outbox', 'UPDATE')
+     OR has_any_column_privilege('aia_maint', 'app.pipeline_runs', 'INSERT') THEN
+    RAISE EXCEPTION 'db-roles: aia_maint 不得直接更新日线 outbox 或插入 pipeline_runs';
+  END IF;
+END
+$halt_clear_grants$;

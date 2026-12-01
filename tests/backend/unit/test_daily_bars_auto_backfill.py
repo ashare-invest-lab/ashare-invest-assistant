@@ -20,8 +20,9 @@ from app.ingest.egress import mairui_get
 from app.ingest.state import Priority
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import create_engine, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from tests.backend.unit.test_daily_bars_consumer_c2 import (
-    CODES, DAY, GRANT, NOW, facts, process, queue, world,  # noqa: F401
+    CODES, DAY, GRANT, NOW, facts, install_halt_clear, process, queue, world,  # noqa: F401
 )
 
 
@@ -132,6 +133,7 @@ def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gat
     ("plan", {"reserved": 1}, False), ("plan", {"reserved": 1, "settled": 0}, False),
     ("plan", {"reserved": 1, "settled": True}, False), ("plan", {"reserved": 1, "settled": 1}, True)])
 def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkeypatch, field, proof, with_proof):
+    install_halt_clear(world.engine)
     day = dt.date(2026, 11, 18)
     created = dt.datetime.combine(day, dt.time(19), BEIJING)
     tomorrow = created + dt.timedelta(days=1)
@@ -158,35 +160,45 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     def cli(*argv):
         return clear(list(argv), engine=world.engine, stop=stop, halt=halt)
     ids = ("--approval", "test-card", "--id", str(old.id))
+    apply = ("--apply", "--expect-frozen", "0")
     before = facts(world)
-    assert cli("--apply", "--id", str(old.id)) == 4 and facts(world) == before
+    assert cli(*apply, "--id", str(old.id)) == 4 and facts(world) == before
     assert cli() == 4 and cli(*ids) == 0 and facts(world)[0][0] == old
     stop.touch()
-    assert cli(*ids, "--apply") == 2
+    assert cli(*ids, *apply) == 2
     stop.unlink()
     halt.touch()
-    assert cli(*ids, "--apply") == 3
+    assert cli(*ids, *apply) == 3
     halt.unlink()
-    assert cli(*ids, "--apply", "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
-    from sqlalchemy import event
-    def fail_audit(_conn, _cursor, stmt, *_):
-        if stmt.startswith("INSERT INTO app.pipeline_runs"):
-            raise RuntimeError("synthetic audit failure")
-    event.listen(world.engine, "before_cursor_execute", fail_audit)
+    assert cli(*ids, *apply, "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("""
+            ALTER TABLE app.daily_bars_halt_clear_audit ADD CONSTRAINT synthetic_audit_failure
+              CHECK (approval IS DISTINCT FROM 'test-card') NOT VALID
+        """)
     try:
-        with pytest.raises(RuntimeError, match="synthetic audit failure"):
-            cli(*ids, "--apply")
+        with pytest.raises(IntegrityError, match="synthetic_audit_failure"):
+            cli(*ids, *apply)
     finally:
-        event.remove(world.engine, "before_cursor_execute", fail_audit)
-    assert facts(world)[0][0] == old
-    assert cli(*ids, "--apply") == cli(*ids, "--apply") == 0
+        with world.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "ALTER TABLE app.daily_bars_halt_clear_audit DROP CONSTRAINT synthetic_audit_failure"
+            )
+    assert facts(world) == before
+    with world.engine.connect() as conn:
+        audit_count = conn.exec_driver_sql(
+            "SELECT count(*) FROM app.daily_bars_halt_clear_audit"
+        ).scalar_one()
+        assert audit_count == 0
+    assert cli(*ids, *apply) == cli(*ids, *apply) == 0
     cleared = facts(world)[0][0]
     assert dict(cleared._mapping) == {**old._mapping, "status": "failed", "error_code": "daily_bars_halt_cleared"}
     with world.engine.connect() as conn:
-        audit = conn.execute(select(pipeline_runs.c.stats).where(
-            pipeline_runs.c.step == "daily_bars.halt_clear")).scalar_one()
-        assert audit == {"approval_id": "test-card", "ids": [str(old.id)], "scope": "listed",
-                         "halt_reasons": {str(old.id): old.error_code}}
+        audit = conn.exec_driver_sql("""
+            SELECT approval, outbox_id, reason, old_status, old_error_code
+            FROM app.daily_bars_halt_clear_audit
+        """).one()
+        assert audit == ("test-card", old.id, "daily_bars_halt_cleared", old.status, old.error_code)
     assert cli("--approval", "unused-card") == 5
     if field == "remaining":  # A newer verified plan cannot repair an older ambiguous subset.
         with world.engine.begin() as conn:
