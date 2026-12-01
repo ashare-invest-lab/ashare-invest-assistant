@@ -32,10 +32,10 @@ function row(index: number, options: Options = {}): TerminalRow {
   };
 }
 
-function renderWatch(rows: TerminalRow[]) {
+function renderWatch(rows: TerminalRow[], { serverTime = '2026-11-02T10:31:00+08:00', session = 'morning', staleThresholdS = 30 } = {}) {
   const noop = () => undefined;
   render(<WatchTable rows={rows} loading={false} scope="all" selected={null} onScope={noop} onSelect={noop} onOpen={noop}
-    serverTime="2026-11-02T10:31:00+08:00" tradeDate="2026-11-02" session="morning" staleThresholdS={30} />);
+    serverTime={serverTime} tradeDate="2026-11-02" session={session} staleThresholdS={staleThresholdS} />);
   return screen.getByTestId('watch-table');
 }
 
@@ -162,5 +162,30 @@ describe('WatchTable 行情与持仓格式', () => {
     expect(within(price).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
     expect(within(price).getByText('已过期 ·')).toBeVisible();
     expect(screen.getByText(/过期行情在现价列标记「已过期」/)).toBeVisible();
+  });
+
+  it('当天 fresh 收盘价在现价列显示收盘和交易日，数据列仍为最新', async () => {
+    const item = row(0);
+    item.quote = { ...item.quote!, t: '2026-11-02T15:00:00+08:00' };
+    const table = renderWatch([item], { serverTime: '2026-11-02T17:15:00+08:00', session: 'closed' });
+    const price = await cell(table, item, 'price');
+    expect(within(price).getByText('收盘·2026-11-02')).toBeVisible();
+    expect(price).not.toHaveTextContent('已过期');
+    expect(price.querySelector('.watch-quote-stale')).toBeNull();
+    expect(await cell(table, item, 'ds')).toHaveTextContent('最新');
+  });
+
+  it.each([
+    ['盘中', '2026-11-02T10:30:00+08:00', 18_000],
+    ['收盘前一秒', '2026-11-02T14:59:59+08:00', 30],
+    ['收盘后一秒', '2026-11-02T15:00:01+08:00', 30],
+    ['收盘后亚毫秒', '2026-11-02T15:00:00.000001+08:00', 30],
+  ] as const)('闭市后仍为最新的%s报价不显示收盘', async (_label, t, staleThresholdS) => {
+    const item = row(0);
+    item.quote = { ...item.quote!, t };
+    const table = renderWatch([item], { serverTime: '2026-11-02T17:15:00+08:00', session: 'closed', staleThresholdS });
+    const price = await cell(table, item, 'price');
+    expect(price).not.toHaveTextContent(/收盘|已过期/);
+    expect(await cell(table, item, 'ds')).toHaveTextContent('最新');
   });
 });

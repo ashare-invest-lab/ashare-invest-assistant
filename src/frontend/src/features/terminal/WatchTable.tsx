@@ -7,7 +7,7 @@ import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
+import { closedSessionQuoteDate, isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -84,6 +84,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         const clock = quoteTime ? quoteClockText(quoteTime) : null;
         const date = clock && clock !== '—' ? quoteTime.slice(0, 10) : null;
         const hasPrice = q.price != null && q.price !== '';
+        const freshCloseDate = hasPrice && r.data_status === 'fresh' && !stale ? closedSessionQuoteDate(q.t, freshness) : null;
         return (
           <div className="watch-quote">
             <div className="watch-quote-main">
@@ -96,6 +97,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
                 {closeTag ? <span data-testid="quote-stale-tag">{closeTag}</span> : date ? <span>{date}</span> : null}
               </div>
             ) : null}
+            {freshCloseDate ? <div className="watch-quote-meta small muted">收盘·{freshCloseDate}</div> : null}
           </div>
         );
       },
