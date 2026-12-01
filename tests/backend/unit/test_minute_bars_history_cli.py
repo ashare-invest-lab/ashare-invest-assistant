@@ -28,7 +28,7 @@ from tests.backend.unit.test_minute_bars_today import engine as engine
 
 DAYS = tuple(dt.date(2026, 11, day) for day in (24, 25, 26, 27, 30))
 CALENDAR = {dt.date(2026, 11, day): day not in (28, 29) for day in range(24, 31)}
-CODES = tuple(f"60099{i}.SH" for i in range(1, 7))
+CODES = tuple(f"68990{i}.SH" for i in range(1, 7))  # 虚构号段（T-B52）
 COMMAND = ["minute-bars-history", "--days", ",".join(day.isoformat() for day in DAYS)]
 APPLY = ["--apply", "--probe-one", "--max-calls", "1"]
 
@@ -76,7 +76,7 @@ def test_dry_run_counts_gaps_without_live_io(
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == requests + 1
     assert lines[0] == (
-        "600991.SH 2026-11-24T09:30:01+08:00 "
+        "689901.SH 2026-11-24T09:30:01+08:00 "
         + ("2026-11-24T15:00:00+08:00 240 1" if requests == 25 else
            "2026-11-30T15:00:00+08:00 1200 1")
     )
@@ -110,7 +110,7 @@ def test_probe_dry_run_prints_only_the_first_day(
 ) -> None:
     assert cli_main([*COMMAND, "--probe-one", "--row-cap", "1200"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "600991.SH 2026-11-24T09:30:01+08:00 2026-11-24T15:00:00+08:00 240 1",
+        "689901.SH 2026-11-24T09:30:01+08:00 2026-11-24T15:00:00+08:00 240 1",
         "codes=1 days=1 missing_rows=240 gap_count=1 requests=1",
     ]
     assert_no_send(offline_cli)
