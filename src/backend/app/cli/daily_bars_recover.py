@@ -1,4 +1,4 @@
-"""Print the read-only recovery plan for the approved owner of the original intent."""
+"""Plan recovery for the original owner and enqueue it with explicit approval."""
 
 from __future__ import annotations
 
@@ -6,18 +6,20 @@ import argparse
 import datetime as dt
 import os
 import uuid
-from typing import TYPE_CHECKING
+from typing import cast
 
+import redis
 from sqlalchemy import select
 
+from app.config import Settings
 from app.db.engine import engine_for
 from app.db.tables.market import daily_bars, trading_calendar
 from app.ingest import daily_bars as ingest
+from app.ingest import daily_bars_consumer, daily_lists
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata import daily_bars_recovery as recovery
-
-if TYPE_CHECKING:
-    from app.config import Settings
+from app.marketdata.daily_bars import DAILY_BARS_RECOVER
+from app.workers import jobs
 
 STATUSES = (
     "readable",
@@ -33,17 +35,22 @@ def main(
     argv: list[str] | None = None,
     *,
     now: dt.datetime | None = None,
+    redis_client: object | None = None,
     settings: Settings | None = None,
 ) -> int:
-    parser = argparse.ArgumentParser(
-        prog="daily-bars-recover", description="Print the recovery plan (dry-run)."
-    )
+    parser = argparse.ArgumentParser(prog="daily-bars-recover")
     parser.add_argument("--trade-date", required=True)
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--approved-scope")
+    parser.add_argument("--max-calls", type=int)
     args = parser.parse_args(argv)
     if args.trade_date != recovery.DAY.isoformat():
         print("refused: trade-date not recoverable")
         return 1
     day = recovery.DAY
+    if args.apply and (not args.approved_scope or not args.max_calls or args.max_calls < 1):
+        print("refused: approval_required")
+        return 1
 
     stamp = now if now is not None else dt.datetime.now(dt.UTC)
     if stamp.tzinfo is None:
@@ -52,12 +59,13 @@ def main(
 
     if settings is None:
         url = os.environ.get("DATABASE_URL")
+        if not url:
+            raise RuntimeError("DATABASE_URL 未设置")
+        engine = engine_for(url)
     else:
-        url = settings.database_url.get_secret_value() if settings.database_url else None
-    if not url:
-        raise RuntimeError("DATABASE_URL 未设置")
+        engine = jobs._engine(settings)
 
-    with engine_for(url).connect() as conn:
+    with engine.connect() as conn:
         conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
         opened = conn.scalar(
             select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
@@ -68,13 +76,24 @@ def main(
         if not opened:
             print("refused: trade-date is not an open trading day")
             return 1
+        window = recovery.window_issue(conn, day, stamp)
+        if args.apply:
+            if window:
+                print(f"refused: {window}")
+                return 1
+            if (
+                daily_lists.STOP.exists() or ingest.HALT.exists() or ingest.ROUTINE_HALT.exists()
+                or daily_bars_consumer._halted(conn, True, uncertain_blocks=False)
+                or daily_bars_consumer._halted(conn, False, uncertain_blocks=False)
+            ):
+                print("refused: STOP_or_halt_present")
+                return 1
         scopes = recovery.targets(conn, day, stamp)
         if len(scopes) != 1:
             print("refused: original_owner_not_unique")
             return 1
         owner_id, target = next(iter(scopes.items()))
         owner = uuid.UUID(owner_id)
-        window = recovery.window_issue(conn, day, stamp)
         universe = target["codes"]
         v = daily_bars.c
         bars = select(daily_bars).where(
@@ -82,18 +101,20 @@ def main(
         )
         existing = {row.code: row for row in conn.execute(bars)}
         counts = dict.fromkeys(STATUSES, 0)
-        unfillable_reasons = {
-            "suspension_unverified": "suspension_row_exists_unverified",
-            "business_row_unreadable": "business_row_unreadable",
-            "licence_unavailable": "licence_unavailable",
-        }
+        unfillable_reasons = recovery.UNFILLABLE_REASONS
         unfillable = dict.fromkeys(unfillable_reasons.values(), 0)
+        requested = []
         for code in universe:
             row = existing.get(code)
             status = recovery.bar_status(conn, row, owner, target["licence_id"], day, stamp)
             counts[status] += 1
-            if row is not None and status in unfillable_reasons:
+            if status == "missing":
+                requested.append(code)
+            elif row is not None and status in unfillable_reasons:
                 unfillable[unfillable_reasons[status]] += 1
+        cap_ok = not (args.apply and requested) or recovery.cap_available(
+            conn, recovery.TAG, args.max_calls, additional=1
+        )
 
     scope_sha256 = recovery.digest(day, recovery.TAG, scopes)
     total = counts["missing"]
@@ -146,7 +167,35 @@ def main(
     print(f"scope_sha256={scope_sha256}")
     print(f"requested_calls={total}")
     print(f"requested_calls_union={total}")
-    print("dry-run")
+    if not args.apply:
+        print("dry-run")
+        return 0
+    if args.approved_scope != scope_sha256:
+        print("refused: scope_changed")
+        return 1
+    if not cap_ok or total > args.max_calls:
+        print("refused: exceeds_approved_calls")
+        return 1
+    if total > limit:
+        print("refused: exceeds single batch")
+        return 1
+    if not total:
+        print("nothing_to_recover")
+        return 0
+    client = jobs._redis(settings or Settings()) if redis_client is None else cast(
+        redis.Redis, redis_client
+    )
+    try:
+        jobs._push(client, DAILY_BARS_RECOVER, {
+            "trade_date": day.isoformat(), "user_id": owner_id, "codes": requested,
+            "recovery": recovery.TAG, "approved_scope": scope_sha256, "frozen_targets": scopes,
+            "max_calls": args.max_calls,
+            "approved_on": stamp.astimezone(BEIJING).date().isoformat(),
+        }, approved_at=stamp)
+    finally:
+        if redis_client is None:
+            client.close()
+    print(f"enqueued daily_bars_recover x{batches}")
     return 0
 
 

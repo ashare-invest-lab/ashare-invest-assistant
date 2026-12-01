@@ -68,7 +68,12 @@ from app.intraday.engine import TASK as INTRADAY_UPDATED
 from app.intraday.engine import task as intraday_updated_task
 from app.marketdata import close_recon
 from app.marketdata.close_recon_alert import STEP as CLOSE_RECON
-from app.marketdata.daily_bars import DAILY_BARS_FETCH, daily_bars_fetch_task
+from app.marketdata.daily_bars import (
+    DAILY_BARS_FETCH,
+    DAILY_BARS_RECOVER,
+    daily_bars_fetch_task,
+    daily_bars_recover_task,
+)
 from app.master.mairui_snapshot import TASK as MAIRUI_SNAPSHOT
 from app.plans.worker import TASK as PLAN_CONDITIONS
 from app.plans.worker import task as plan_conditions_task
@@ -424,6 +429,7 @@ TASKS: Final[dict[str, Task]] = {
     VENDOR_SWEEP: vendor_sweep_task,
     DAILY_BARS_FETCH: daily_bars_fetch_task,
     CLOSE_RECON: close_recon_task,
+    DAILY_BARS_RECOVER: daily_bars_recover_task,
 }
 #: 失败重试（10 分钟后，共 3 次）且执行时持锁的任务 → 重试用尽时的处理
 RETRY_TASKS: Final[dict[str, Callable[[Settings, dict[str, Any], BaseException], None]]] = {
@@ -563,8 +569,13 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
     return out
 
 
-def _push(r: redis.Redis, task: str, args: dict[str, Any] | None = None, attempt: int = 1) -> None:
+def _push(
+    r: redis.Redis, task: str, args: dict[str, Any] | None = None, attempt: int = 1,
+    *, approved_at: dt.datetime | None = None,
+) -> None:
     body: dict[str, Any] = {"task": task, "enqueued_at": int(time.time())}
+    if approved_at is not None:
+        body["approved_at"] = approved_at.isoformat()
     if args:
         body["args"] = args
     if attempt > 1:
@@ -615,8 +626,9 @@ def beat_slots(
 
 
 def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[tuple[str, str]]:
-    """执行队列里的任务，返回 ``[(任务名, ok / failed / unknown / bad_payload)]``。"""
+    """执行队列里的任务，返回任务名和执行或跳过状态。"""
     from app.marketdata.daily_bars import DELIVERY_DAY, DeliveryExpiredError
+    from app.marketdata.daily_bars_outbox import RECOVERY_APPROVED_AT, parse_recovery_approved_at
 
     r = client or _redis(settings)
     done: list[tuple[str, str]] = []
@@ -628,9 +640,14 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             try:
                 body = json.loads(raw)  # type: ignore[arg-type]
                 task = str(body["task"])
+                approved_at = None
+                if task == DAILY_BARS_RECOVER:
+                    approved_at = parse_recovery_approved_at(body.get("approved_at"))
+                    if approved_at is None:
+                        log.warning("legacy recovery without approved_at, needs fresh --apply")
                 args = dict(body.get("args") or {})
                 attempt = int(body.get("attempt", 1))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
                 log.warning("worker 丢弃无法解析的任务")
                 done.append(("", "bad_payload"))
                 continue
@@ -659,11 +676,16 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 delivery_token = (
                     DELIVERY_DAY.set(enqueued_day) if enqueued_day is not None else None
                 )
+                approval_token = (
+                    RECOVERY_APPROVED_AT.set(approved_at) if task == DAILY_BARS_RECOVER else None
+                )
                 try:
                     n = fn(settings, **args)
                 finally:
                     if delivery_token is not None:
                         DELIVERY_DAY.reset(delivery_token)
+                    if approval_token is not None:
+                        RECOVERY_APPROVED_AT.reset(approval_token)
                 if task == DAILY_BARS_FETCH:
                     from app.ingest.daily_bars_schedule import delay, delayed_until
 
@@ -691,6 +713,9 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             finally:
                 if task in LOCKED_TASKS and r.get(lock) == token.encode():
                     r.delete(lock)
+            if task == DAILY_BARS_RECOVER and approved_at is None:
+                done.append((task, "blocked"))
+                continue
             log.info("worker 任务 %s 完成：%s", task, n)
             done.append((task, "ok"))
             if task == ANALYZE:
