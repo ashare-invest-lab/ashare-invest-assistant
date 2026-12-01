@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.dialects.postgresql import insert
@@ -121,7 +121,7 @@ def parse_capital_rows(body: object, *, code: str) -> list[CapitalRow]:
     return rows
 
 
-def _payload_text(payload: dict[str, Any]) -> str:
+def _payload_text(payload: object) -> str:
     return json.dumps(
         payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str
     )
@@ -148,7 +148,7 @@ def _next_day(conn: Connection, day: dt.date) -> dt.date:
     ).scalar_one_or_none()
     if found is None:
         raise CapitalIngestError("trading calendar does not cover the capital date")
-    return found
+    return cast(dt.date, found)
 
 
 def _at_0930(day: dt.date) -> dt.datetime:
@@ -258,6 +258,7 @@ def write_capital_rows(
     response: object | None = None,
     window_start: dt.date | None = None,
     window_end: dt.date | None = None,
+    supersedes_id: uuid.UUID | None = None,
 ) -> list[CapitalWrite]:
     if not rows:
         return []
@@ -265,8 +266,13 @@ def write_capital_rows(
         raise CapitalIngestError("capital code must be six digits plus .SH/.SZ/.BJ")
     payload_text = _payload_text(response if response is not None else [r.payload for r in rows])
     raw_hash = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
-    # A replay of the same observation is idempotent and does not create a ledger row.
-    observation_keys = {f"{code}:{row.bdrq.isoformat()}:{raw_hash}" for row in rows}
+    first_window = window_start or min(row.bdrq for row in rows)
+    last_window = window_end or max(row.bdrq for row in rows)
+    # A replay of the same observation (same request window) is idempotent.
+    observation_keys = {
+        f"{code}:{row.bdrq.isoformat()}:{first_window.isoformat()}:{last_window.isoformat()}"
+        for row in rows
+    }
     existing = set(
         conn.execute(
             select(security_capital_version_observations.c.observation_key).where(
@@ -283,8 +289,8 @@ def write_capital_rows(
         code=code,
         licence_id=licence_id,
         now=now,
-        window_start=window_start or min(row.bdrq for row in rows),
-        window_end=window_end or max(row.bdrq for row in rows),
+        window_start=first_window,
+        window_end=last_window,
         raw_hash=raw_hash,
     )
     conn.execute(
@@ -315,7 +321,9 @@ def write_capital_rows(
                 .with_for_update()
             ).mappings()
         )
-        observation_key = f"{code}:{row.bdrq.isoformat()}:{raw_hash}"
+        observation_key = (
+            f"{code}:{row.bdrq.isoformat()}:{first_window.isoformat()}:{last_window.isoformat()}"
+        )
         if any(v["observation_key"] == observation_key for v in versions):
             continue
         revision = (versions[0]["revision"] + 1) if versions else 1
@@ -347,9 +355,9 @@ def write_capital_rows(
                 plrq=row.plrq,
                 zgb=row.zgb,
                 unit_evidence=None,
-                is_restated=False,
+                is_restated=supersedes_id is not None,
                 is_first_backfill=is_first,
-                supersedes_id=None,
+                supersedes_id=supersedes_id,
                 pit_visible_from=visible,
                 pit_basis=basis,
             )
@@ -392,23 +400,36 @@ def collect_capital(
     backfill_day: dt.date | None = None,
 ) -> list[CapitalWrite]:
     path = _path(code)
-    kwargs: dict[str, Any] = {
-        "lease": lease,
-        "core": core,
-        "engine": engine,
-        "licence_id": licence_id,
-        "user_id": user_id,
-        "path": path,
-        "secret": secret,
-        "priority": Priority.P2,
-        "clock": clock,
-        "stop": stop,
-        "halt": halt,
-    }
     if sender is None:
-        result = egress.mairui_get(**kwargs)
+        result = egress.mairui_get(
+            lease=lease,
+            core=core,
+            engine=engine,
+            licence_id=licence_id,
+            user_id=user_id,
+            path=path,
+            secret=secret,
+            priority=Priority.P2,
+            clock=clock,
+            stop=stop,
+            halt=halt,
+        )
     else:
-        result = daily_lists.daily_bars_seam(egress.mairui_get, sender=sender, **kwargs)
+        result = daily_lists.daily_bars_seam(
+            egress.mairui_get,
+            lease=lease,
+            core=core,
+            engine=engine,
+            licence_id=licence_id,
+            user_id=user_id,
+            path=path,
+            secret=secret,
+            priority=Priority.P2,
+            clock=clock,
+            stop=stop,
+            halt=halt,
+            sender=sender,
+        )
     if result.status == 404:
         return []
     if result.status != 200 or result.signal is not Signal.OK:

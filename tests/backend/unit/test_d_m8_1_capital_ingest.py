@@ -19,12 +19,13 @@ from app.db.tables.market import (
 )
 from app.db.tables.users import users
 from app.ingest import capital_versions, egress
+from app.marketdata.owned_capital_versions import select_capital_version
 from app.ingest.upstream import Signal
 from app.cli import delete_user_data
 from sqlalchemy import Connection, create_engine, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError
 
 pytestmark = pytest.mark.unit
 CODE = "999991.SH"
@@ -245,3 +246,305 @@ def test_collect_capital_uses_registered_seam(conn: Connection, monkeypatch) -> 
     )
     assert result == []
     assert calls and calls[0]["path"] == "/hsstock/financial/capital/999991.SH/"
+
+
+def _at(day: dt.date) -> dt.datetime:
+    return dt.datetime.combine(day, dt.time(10), tzinfo=BJ)
+
+
+def test_reader_honours_pit_and_latest_bdrq(conn: Connection) -> None:
+    _write(
+        conn,
+        [{"bdrq": "20260331", "plrq": "20260331", "zgb": "800000000"}],
+        now=dt.datetime(2026, 4, 1, 18, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 4, 1),
+    )
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "1000000000"}],
+        now=dt.datetime(2026, 6, 15, 20, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 6, 15),
+    )
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "1050000000"}],
+        now=dt.datetime(2026, 7, 10, 11, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 7, 10),
+    )
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "1000000000"}],
+        now=dt.datetime(2026, 7, 20, 18, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 7, 20),
+    )
+    expected = [
+        (dt.date(2026, 4, 1), None),
+        (dt.date(2026, 4, 2), Decimal("800000000")),
+        (dt.date(2026, 6, 12), Decimal("800000000")),
+        (dt.date(2026, 6, 15), Decimal("800000000")),
+        (dt.date(2026, 6, 16), Decimal("1000000000")),
+        (dt.date(2026, 7, 10), Decimal("1000000000")),
+        (dt.date(2026, 7, 13), Decimal("1050000000")),
+        (dt.date(2026, 7, 20), Decimal("1050000000")),
+        (dt.date(2026, 7, 21), Decimal("1000000000")),
+    ]
+    for day, zgb in expected:
+        picked = select_capital_version(conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(day))
+        if zgb is None:
+            assert picked is None, day
+        else:
+            assert picked is not None, day
+            assert picked.zgb == zgb, day
+
+
+def test_reader_returns_conflict_for_same_pit_without_chain(conn: Connection) -> None:
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "900000000"}],
+        window_end=dt.date(2026, 6, 15),
+    )
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "950000000"}],
+        window_end=dt.date(2026, 6, 16),
+    )
+    picked = select_capital_version(
+        conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(dt.date(2026, 6, 16))
+    )
+    assert picked is not None and picked.conflict is True and picked.zgb is None
+
+
+def test_reader_follows_proven_correction_chain(conn: Connection) -> None:
+    first = _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "900000000"}],
+        window_end=dt.date(2026, 6, 15),
+    )
+    assert first
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "950000000"}],
+        window_end=dt.date(2026, 6, 16),
+        supersedes_id=first[0].version_id,
+    )
+    picked = select_capital_version(
+        conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(dt.date(2026, 6, 16))
+    )
+    assert picked is not None and picked.conflict is False and picked.zgb == Decimal("950000000")
+
+
+def test_reader_uses_first_seen_as_second_key(conn: Connection) -> None:
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "900000000"}],
+        now=dt.datetime(2026, 6, 15, 10, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 6, 15),
+    )
+    _write(
+        conn,
+        [{"bdrq": "20260615", "plrq": "20260615", "zgb": "950000000"}],
+        now=dt.datetime(2026, 6, 15, 11, tzinfo=dt.UTC),
+        window_end=dt.date(2026, 6, 16),
+    )
+    picked = select_capital_version(
+        conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(dt.date(2026, 6, 16))
+    )
+    assert picked is not None and picked.conflict is False and picked.zgb == Decimal("950000000")
+
+
+def test_backfilled_row_is_visible_after_commit(conn: Connection) -> None:
+    _write(
+        conn,
+        [{"bdrq": "20251231", "plrq": "20251231", "zgb": "800000000"}],
+        now=dt.datetime(2026, 12, 1, 12, tzinfo=dt.UTC),
+        first_backfill=True,
+        backfill_day=dt.date(2026, 12, 1),
+        window_end=dt.date(2026, 12, 1),
+    )
+    before = select_capital_version(
+        conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(dt.date(2026, 4, 30))
+    )
+    assert before is None
+    picked = select_capital_version(
+        conn, licence_id=LICENCE_ID, code=CODE, as_of=_at(dt.date(2026, 5, 1))
+    )
+    assert picked is not None and picked.zgb == Decimal("800000000")
+
+
+def test_parse_rejects_invalid_shapes_and_values() -> None:
+    assert capital_versions.parse_capital_rows(
+        {"data": [{"bdrq": "2026-06-15", "plrq": "2026-06-15", "zgb": "1"}]}, code=CODE
+    )
+    for bad in ("x", {"x": 1}, [1]):
+        with pytest.raises(capital_versions.CapitalIngestError):
+            capital_versions.parse_capital_rows(bad, code=CODE)
+    for bad in (
+        {"bdrq": "2026-13-01", "plrq": "2026-06-15", "zgb": "1"},
+        {"bdrq": "20260615", "plrq": "20261301", "zgb": "1"},
+        {"bdrq": "20260615", "plrq": "20260615", "zgb": "abc"},
+        {"bdrq": "20260615", "plrq": "20260615", "zgb": "NaN"},
+    ):
+        with pytest.raises(capital_versions.CapitalIngestError):
+            capital_versions.parse_capital_rows([bad], code=CODE)
+
+
+def test_invalid_code_empty_rows_and_no_plrq(conn: Connection) -> None:
+    with pytest.raises(capital_versions.CapitalIngestError):
+        capital_versions.write_capital_rows(
+            conn,
+            "999991",
+            _rows({"bdrq": "20260615", "plrq": "20260615", "zgb": "1"}),
+            licence_id=LICENCE_ID,
+            now=NOW,
+        )
+    assert capital_versions.write_capital_rows(conn, CODE, [], licence_id=LICENCE_ID, now=NOW) == []
+    row = capital_versions.CapitalRow(
+        code=CODE,
+        bdrq=dt.date(2026, 6, 15),
+        plrq=None,
+        zgb=Decimal("1"),
+        payload={},
+    )
+    with pytest.raises(capital_versions.CapitalIngestError):
+        capital_versions.visible_from(
+            conn, row, first_seen=NOW, first_backfill=False, backfill_day=None
+        )
+
+
+def test_deadline_branches_and_calendar_gap(conn: Connection) -> None:
+    assert capital_versions._deadline(dt.date(2026, 3, 31)) == dt.date(2026, 4, 30)
+    assert capital_versions._deadline(dt.date(2026, 6, 30)) == dt.date(2026, 8, 31)
+    assert capital_versions._deadline(dt.date(2026, 9, 30)) == dt.date(2026, 10, 31)
+    assert capital_versions._deadline(dt.date(2026, 12, 31)) == dt.date(2027, 4, 30)
+    far = capital_versions.CapitalRow(
+        code=CODE,
+        bdrq=dt.date(2035, 1, 1),
+        plrq=dt.date(2035, 1, 1),
+        zgb=Decimal("1"),
+        payload={},
+    )
+    with pytest.raises(capital_versions.CapitalIngestError):
+        capital_versions.visible_from(
+            conn, far, first_seen=NOW, first_backfill=False, backfill_day=None
+        )
+
+
+def test_first_backfill_non_quarter_uses_plrq_only(conn: Connection) -> None:
+    _write(
+        conn,
+        [{"bdrq": "20260515", "plrq": "20260515", "zgb": "1000000000"}],
+        now=dt.datetime(2026, 12, 1, 12, tzinfo=dt.UTC),
+        first_backfill=True,
+        backfill_day=dt.date(2026, 12, 1),
+        window_end=dt.date(2026, 12, 1),
+    )
+    row = _versions(conn)[0]
+    assert row["pit_basis"] == ["plrq_only"]
+    assert row["is_first_backfill"] is True
+
+
+def test_collect_capital_direct_egress_and_errors(conn: Connection, monkeypatch) -> None:
+    monkeypatch.setattr(capital_versions, "write_capital_rows", lambda *a, **k: [])
+    bodies = iter(
+        [
+            egress.EgressResult(status=200, body=[], signal=Signal.OK, transitions=[]),
+            egress.EgressResult(status=404, body=None, signal=Signal.CLIENT_ERROR, transitions=[]),
+            egress.EgressResult(status=500, body=None, signal=Signal.SERVER_ERROR, transitions=[]),
+        ]
+    )
+    monkeypatch.setattr(egress, "mairui_get", lambda **k: next(bodies))
+    assert (
+        capital_versions.collect_capital(
+            conn.engine,
+            CODE,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            lease=None,
+            core=None,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+        == []
+    )
+    assert (
+        capital_versions.collect_capital(
+            conn.engine,
+            CODE,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            lease=None,
+            core=None,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+        == []
+    )
+    with pytest.raises(capital_versions.CapitalIngestError):
+        capital_versions.collect_capital(
+            conn.engine,
+            CODE,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            lease=None,
+            core=None,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+
+
+def test_reader_rejects_naive_and_empty_scope(conn: Connection) -> None:
+    with pytest.raises(ValueError):
+        select_capital_version(
+            conn, licence_id=LICENCE_ID, code="999992.SH", as_of=NOW.replace(tzinfo=None)
+        )
+    assert (
+        select_capital_version(
+            conn, licence_id=LICENCE_ID, code="999992.SH", as_of=_at(dt.date(2026, 6, 16))
+        )
+        is None
+    )
+
+
+def test_capital_version_constraints_reject_bad_rows(conn: Connection) -> None:
+    _write(conn, [{"bdrq": "20260615", "plrq": "20260615", "zgb": "1000000000"}])
+    base = _versions(conn)[0].copy()
+    variants = {
+        "missing_time": lambda r: r.pop("first_seen_at"),
+        "bad_licence": lambda r: r.update(source_licence_id=uuid.uuid4()),
+        "payload_not_object": lambda r: r.update(payload="x"),
+        "payload_hash_not_hex": lambda r: r.update(payload_hash="x"),
+        "empty_code": lambda r: r.update(code=""),
+    }
+    for mutate in variants.values():
+        row = base.copy()
+        row["id"] = uuid.uuid4()
+        row["revision"] = 99
+        row["bdrq"] = dt.date(2026, 6, 16)
+        row["payload_hash"] = "0" * 64
+        mutate(row)
+        with pytest.raises(DBAPIError):
+            with conn.begin_nested():
+                conn.execute(insert(security_capital_versions).values(**row))
+
+
+def test_capital_fk_modes(conn: Connection) -> None:
+    rows = conn.execute(
+        __import__("sqlalchemy").text(
+            "SELECT conname, condeferred, confdeltype FROM pg_constraint "
+            "WHERE conname IN ('fk_security_capital_versions_licence', "
+            "'fk_security_capital_versions_receipt', 'fk_security_capital_versions_supersedes')"
+        )
+    ).all()
+    by_name = {row[0]: row for row in rows}
+    assert by_name["fk_security_capital_versions_licence"][2] == "r"
+    assert by_name["fk_security_capital_versions_receipt"][1] is True
+    assert by_name["fk_security_capital_versions_supersedes"][1] is True

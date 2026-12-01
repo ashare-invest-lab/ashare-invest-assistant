@@ -854,10 +854,11 @@ security_capital_versions = Table(
         initially="DEFERRED",
     ),
     CheckConstraint("code <> ''", name="code_nonempty"),
-    CheckConstraint("payload <> '{}'::jsonb", name="payload_nonempty"),
     CheckConstraint(
-        "is_restated = (supersedes_id IS NOT NULL)", name="restatement_supersedes"
+        "jsonb_typeof(payload) = 'object' AND payload <> '{}'::jsonb",
+        name="payload_nonempty",
     ),
+    CheckConstraint("is_restated = (supersedes_id IS NOT NULL)", name="restatement_supersedes"),
     CheckConstraint("supersedes_id IS NULL OR supersedes_id <> id", name="supersedes_not_self"),
     schema=MARKET,
 )

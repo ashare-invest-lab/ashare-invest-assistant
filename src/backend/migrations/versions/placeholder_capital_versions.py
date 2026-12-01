@@ -120,7 +120,11 @@ def _create_versions() -> None:
             initially="DEFERRED",
         ),
         _check(VERSIONS, "code_nonempty", "code <> ''"),
-        _check(VERSIONS, "payload_nonempty", "payload <> '{}'::jsonb"),
+        _check(
+            VERSIONS,
+            "payload_nonempty",
+            "jsonb_typeof(payload) = 'object' AND payload <> '{}'::jsonb",
+        ),
         _check(
             VERSIONS,
             "restatement_supersedes",
