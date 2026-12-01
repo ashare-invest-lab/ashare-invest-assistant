@@ -592,8 +592,8 @@ def daily_universe(
     return sorted(listed)
 
 
-def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
-    """Match the market overview's as-of listing rules for SH/SZ stocks."""
+def listed_codes(conn: Connection, trade_date: dt.date, exchanges: tuple[str, ...]) -> list[str]:
+    """Match the market overview's as-of listing rules for the selected exchanges."""
     s = securities.c
     h = security_listing_status_history.c
     return list(
@@ -609,7 +609,7 @@ def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
             )
             .where(
                 s.type == "stock",
-                s.exchange.in_(("SH", "SZ")),
+                s.exchange.in_(exchanges),
                 s.list_date.is_(None) | (s.list_date <= trade_date),
                 s.delist_date.is_(None) | (s.delist_date > trade_date),
                 func.coalesce(h.listing_status, s.listing_status) == "listed",
@@ -618,6 +618,10 @@ def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
             .order_by(s.code)
         )
     )
+
+
+def listed_sh_sz_codes(conn: Connection, trade_date: dt.date) -> list[str]:
+    return listed_codes(conn, trade_date, ("SH", "SZ"))
 
 
 def _approved_owners(conn: Connection) -> list[uuid.UUID]:
