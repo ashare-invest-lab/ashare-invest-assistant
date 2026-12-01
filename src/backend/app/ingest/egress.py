@@ -512,6 +512,28 @@ def _settle_failed_call(
         core.complete(dispatched, Signal.NETWORK, clock())
 
 
+def _persist_pause(
+    engine: Engine, core: IngestCore, licence_id: uuid.UUID, user_id: uuid.UUID,
+    signal: Signal, recognized: dt.datetime, halt: Path,
+) -> None:
+    state = core.state(licence_id)
+    until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
+                              state.backoff_until)))
+    if signal == Signal.QUOTA:
+        from app.ingest.state import next_quota_resume
+
+        until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(user_data_licences).where(
+                user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
+            ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
+                         .returning(user_data_licences.c.id)).scalar_one()
+    except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
+        _halt_or_die(halt)
+        raise DailyHaltError("backoff_persist_failed") from None
+
+
 def mairui_get(
     *,
     lease: EgressLease | None,
@@ -532,12 +554,21 @@ def mairui_get(
     before_send: Callable[[], None] | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
+    persist_network_backoff: bool = False,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
 
-    A response observer must handle its own I/O failures so settlement can proceed.
+    An observer failure is isolated from settlement. A standalone caller can persist
+    transport backoff so it remains visible after its in-memory core exits.
     """
     earliest = time.monotonic() + 2
+
+    def observe_response(body: object) -> None:
+        if on_response is not None:
+            try:
+                on_response(body)
+            except Exception:  # noqa: BLE001 - observer failures must not change settlement
+                logging.getLogger(__name__).warning("Mairui response observer failed")
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
@@ -621,7 +652,7 @@ def mairui_get(
                 final_check(at_wire=False)
                 status_code, body = transport(
                     path, secret, query, decimal=decimal, at_wire=final_check,
-                    on_response=on_response,
+                    on_response=None if on_response is None else observe_response,
                 )
             else:
                 final_check()
@@ -632,7 +663,7 @@ def mairui_get(
                 else:
                     status_code, body = transport(path, secret)
                 if on_response is not None and status_code:
-                    on_response(body)
+                    observe_response(body)
     except _BeforeRequestError as exc:
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
@@ -642,6 +673,10 @@ def mairui_get(
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
         _settle_failed_call(core, dispatched, clock, verify=verify)
+        if persist_network_backoff and not verify and isinstance(
+            exc, (WireNetworkError, OSError, http.client.HTTPException)
+        ):
+            _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock(), halt)
         if isinstance(exc, DailyHaltError):
             raise
         if isinstance(exc, (OSError, http.client.HTTPException)):
@@ -684,19 +719,5 @@ def mairui_get(
                           upstream_code=business_code or str(status_code))
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
-        state = core.state(licence_id)
-        until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
-                                  state.backoff_until)))
-        if signal == Signal.QUOTA:
-            from app.ingest.state import next_quota_resume
-            until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
-        try:
-            with engine.begin() as conn:
-                conn.execute(update(user_data_licences).where(
-                    user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
-                ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
-                             .returning(user_data_licences.c.id)).scalar_one()
-        except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
-            _halt_or_die(halt)
-            raise DailyHaltError("backoff_persist_failed") from None
+        _persist_pause(engine, core, licence_id, user_id, signal, recognized, halt)
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)

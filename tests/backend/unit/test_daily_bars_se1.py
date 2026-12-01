@@ -24,11 +24,11 @@ from app.cli.__main__ import COMMANDS
 from app.config import Settings
 from app.db.tables.licences import data_licence_events, user_data_licences
 from app.ingest import daily_bars, egress, netguard
-from app.ingest.state import Priority
+from app.ingest.state import Priority, next_quota_resume
 
 NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
 DAY = dt.date(2026, 12, 1)
-CODE = "600000.SH"
+CODE = "688000.SH"  # Fictional instrument in an accepted SH code range.
 OWNER = uuid.UUID(int=1)
 LICENCE = uuid.UUID(int=2)
 FICTIONAL_VALUE = "fake fixture value / 不是真许可"
@@ -49,6 +49,7 @@ class World:
     grant: Mock
     now: dt.datetime = NOW
     paused: dt.datetime | None = None
+    licence_status: str = "active"
     prior_retry: dt.datetime | None = None
     escalated_at: dt.datetime | None = None
     halted: list[dict[str, object]] = field(default_factory=list)
@@ -64,6 +65,15 @@ class World:
     @property
     def ledger(self) -> Path:
         return self.root / "canonical" / se1.SENT
+
+    @property
+    def listed(self) -> Path:
+        return self.root / "listed"
+
+    def assert_no_halts(self) -> None:
+        paths = (self.stops.routine, self.stops.shared, self.listed)
+        assert not any(path.exists() for path in paths)
+        assert not self.halted
 
     def cli(self, *args: str, out: Path | None = None) -> int:
         return se1.main(
@@ -86,6 +96,12 @@ class World:
         if isinstance(stmt, (Insert, Update)):
             assert stmt.table in (user_data_licences, data_licence_events)
             self.writes.append(stmt.table)
+            if isinstance(stmt, Update):
+                params = stmt.compile().params
+                if "greatest_1" in params:
+                    self.paused = params["greatest_1"]
+                if "status" in params:
+                    self.licence_status = params["status"]
             return Mock(**{"scalar_one.return_value": LICENCE})
         if isinstance(stmt, TextClause):
             return Mock(**{
@@ -104,7 +120,8 @@ class World:
             return result
         assert "status" in columns
         row = SimpleNamespace(
-            status="active", tier="free", held=None, paused_until=self.paused, expires_on=None,
+            status=self.licence_status, tier="free", held=None, paused_until=self.paused,
+            expires_on=None,
             deleted_at=None,
         )
         return Mock(**{"first.return_value": row})
@@ -142,6 +159,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
         elapsed += seconds
 
     monkeypatch.setattr(se1, "_attempted", False)
+    monkeypatch.setattr(daily_bars, "HALT", world.listed)
     monkeypatch.setattr(se1.jobs, "_redis", Mock(return_value=redis))
     monkeypatch.setattr(se1, "upsert_daily_bars", world.write)
     monkeypatch.setattr(daily_bars, "read_daily_bars_grant", grant)
@@ -197,7 +215,7 @@ def test_keeps_receipt_and_refuses_second_attempt(
     for sensitive in (FICTIONAL_VALUE, str(LICENCE), "authorization", "secret", "licence_id"):
         assert sensitive not in payload.lower()
     world.wire.assert_called_once_with(
-        "/hsstock/history/600000.SH/d/n/", FICTIONAL_VALUE, "?st=20261201&et=20261201",
+        f"/hsstock/history/{CODE}/d/n/", FICTIONAL_VALUE, "?st=20261201&et=20261201",
         decimal=True,
     )
     kwargs = egress.mairui_get.call_args.kwargs
@@ -256,12 +274,9 @@ def test_sends_zero_when_blocked(
     assert not world.ledger.exists()
 
 
-def test_listed_halts_and_nine_pending_are_untouched(
-    world: World, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    listed = world.root / "listed"
+def test_listed_halts_and_nine_pending_are_untouched(world: World) -> None:
+    listed = world.listed
     listed.write_text("halt fixture")
-    monkeypatch.setattr(daily_bars, "HALT", listed)
     listed_row = {"batch_kind": "backfill", "status": "halted", "trade_date": DAY, "stats": {}}
     world.halted.append(listed_row)
     pending = [row.copy() for row in world.pending]
@@ -273,43 +288,146 @@ def test_listed_halts_and_nine_pending_are_untouched(
     assert not world.writes
 
 
-@pytest.mark.parametrize(("status", "body"), [(200, {"error_code": 103}), (429, "103: throttled")])
-def test_limit_response_is_saved_then_settled(
-    world: World, status: int, body: object, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize(
+    ("status", "body", "signal"),
+    [
+        (200, {"error": "101: 当日额度已用完"}, "quota"),
+        (200, {"error_code": 102}, "invalid"),
+        (200, {"error_code": 103}, "ip_limited"),
+        (429, "103: throttled", "ip_limited"),
+        (503, {"error": "请求过于频繁"}, "rate_limited"),
+        (502, {"error": "fictional gateway failure"}, "server_error"),
+        (403, {"error": "fixture denial"}, "not_entitled"),
+    ],
+)
+def test_upstream_response_is_saved_then_settled(
+    world: World, status: int, body: object, signal: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
     world.wire.return_value = status, body
     assert world.cli("--apply") == 1
-    assert "daily_bars_ip_limited" in capsys.readouterr().out
+    assert f"stage=upstream_response reason=daily_bars_{signal}" in capsys.readouterr().out
     assert json.loads((world.out / se1.RESPONSE).read_text()) == body
-    assert data_licence_events in world.writes
-    assert user_data_licences in world.writes
+    world.assert_no_halts()
+    if signal in {"ip_limited", "invalid"}:
+        assert data_licence_events in world.writes
+    if signal == "invalid":
+        assert world.licence_status == "invalid"
+        assert world.paused is None
+    elif signal == "not_entitled":
+        assert not world.writes
+        assert world.paused is None
+        assert world.licence_status == "active"
+    else:
+        assert user_data_licences in world.writes
+        assert world.paused is not None
+        assert world.paused > NOW
+        if signal == "quota":
+            cfg = world.settings.business.ingest.licences
+            assert world.paused == next_quota_resume(NOW, cfg.quota_resume_at)
     assert world.cli("--apply") == 1
     assert world.wire.call_count == 1
     world.write.assert_not_called()
 
 
-def test_hard_response_keeps_receipt_and_halts_routine(world: World) -> None:
-    world.wire.return_value = 403, {"error": "fixture denial"}
+@pytest.mark.parametrize(
+    ("body", "diagnostic"),
+    [
+        ({"unexpected": "mapping"}, "stage=response_format reason=daily_bars_payload_invalid"),
+        ([{"t": str(DAY), "sf": 0}], "stage=parse_history reason=daily_bars_payload_invalid"),
+        ([{"t": "2026-11-30"}], "stage=parse_history reason=target_date_missing"),
+        ([{"t": str(DAY), "sf": 9}], "stage=parse_history reason=daily_bars_sf_unknown"),
+    ],
+)
+def test_single_ticket_response_failure_keeps_receipt(
+    world: World, body: object, diagnostic: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    world.wire.return_value = 200, body
     assert world.cli("--apply") == 1
-    assert not world.stops.routine.is_file()
-    assert not world.stops.shared.is_file()
-    assert json.loads((world.out / se1.RESPONSE).read_text()) == {"error": "fixture denial"}
+    assert diagnostic in capsys.readouterr().out
+    assert json.loads((world.out / se1.RESPONSE).read_text()) == body
+    world.assert_no_halts()
+    assert not world.writes
     assert world.cli("--apply") == 1
     assert world.wire.call_count == 1
     world.write.assert_not_called()
 
 
-def test_receipt_survives_parse_failure(world: World) -> None:
-    invalid = [{"t": str(DAY), "sf": 0}]
-    world.wire.return_value = 200, invalid
+def test_receipt_survives_upsert_failure(world: World, capsys: pytest.CaptureFixture[str]) -> None:
+    world.write.side_effect = RuntimeError("fictional storage failure")
     assert world.cli("--apply") == 1
-    assert json.loads((world.out / se1.RESPONSE).read_text()) == invalid
+    assert "stage=upsert_daily_bars reason=daily_bars_write_failed" in capsys.readouterr().out
+    saved = json.loads((world.out / se1.RESPONSE).read_text(), parse_float=Decimal)
+    replayed = daily_bars.parse_history(CODE, DAY, DAY, saved)
+    assert replayed.bars == world.write.call_args.args[1].bars
+    world.assert_no_halts()
+    assert not world.writes
     assert world.cli("--apply") == 1
     assert world.wire.call_count == 1
+    world.write.assert_called_once()
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_receipt_failure_keeps_ledger_and_settles_response(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *,
+    limited: bool,
+) -> None:
+    if limited:
+        world.wire.return_value = 429, "103: throttled"
+    write_once = se1._write_once
+
+    def fail_receipt(path: Path, payload: bytes) -> None:
+        if path.name == se1.RESPONSE:
+            if limited:
+                # Unexpected observer exceptions must also leave settlement intact.
+                raise RuntimeError("fictional observer failure")
+            raise OSError("fictional filesystem failure")
+        write_once(path, payload)
+
+    monkeypatch.setattr(se1, "_write_once", fail_receipt)
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    assert "stage=receipt_write reason=response_receipt_failed" in output
+    if limited:
+        assert "stage=upstream_response reason=daily_bars_ip_limited" in output
+        assert world.paused is not None
+        assert world.paused > NOW
+        assert data_licence_events in world.writes
+    else:
+        assert not world.writes
+    assert world.ledger.is_file()
+    assert not (world.out / se1.RESPONSE).exists()
+    world.assert_no_halts()
+    assert world.cli("--apply") == 1
+    world.wire.assert_called_once()
     world.write.assert_not_called()
 
 
-def test_refuses_replaced_receipt(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_metadata_write_failure_retains_body(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_once = se1._write_once
+
+    def fail_metadata(path: Path, payload: bytes) -> None:
+        if path.name == se1.RESPONSE_META:
+            raise OSError("fictional filesystem failure")
+        write_once(path, payload)
+
+    monkeypatch.setattr(se1, "_write_once", fail_metadata)
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    assert "stage=receipt_write reason=response_receipt_failed sent=1" in output
+    assert f"fetched_at={NOW.isoformat()}" in output
+    saved = json.loads((world.out / se1.RESPONSE).read_text(), parse_float=Decimal)
+    assert daily_bars.parse_history(CODE, DAY, DAY, saved).bars[0].volume == Decimal(312)
+    world.assert_no_halts()
+    assert world.cli("--apply") == 1
+    world.wire.assert_called_once()
+    world.write.assert_not_called()
+
+
+def test_refuses_replaced_receipt(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     load = se1.Receipt.load
 
     def replace_before_read(receipt: se1.Receipt) -> object:
@@ -318,6 +436,8 @@ def test_refuses_replaced_receipt(world: World, monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(se1.Receipt, "load", replace_before_read)
     assert world.cli("--apply") == 1
+    assert "stage=receipt_read reason=response_receipt_changed" in capsys.readouterr().out
+    world.assert_no_halts()
     assert world.wire.call_count == 1
     world.write.assert_not_called()
 
@@ -340,7 +460,7 @@ def test_receipt_survives_failed_cooldown_persistence(world: World) -> None:
 
 
 def test_wire_observer_retains_malformed_json(
-    world: World, monkeypatch: pytest.MonkeyPatch,
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     # Exercise the production decode branch with an entirely synthetic wire.
     egress.mairui_get.side_effect = MAIRUI_GET
@@ -360,16 +480,24 @@ def test_wire_observer_retains_malformed_json(
     monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=fake_http))
 
     assert world.cli("--apply") == 1
+    assert "stage=response_format reason=daily_bars_payload_invalid" in capsys.readouterr().out
     assert json.loads((world.out / se1.RESPONSE).read_text()) == "malformed fixture [REDACTED]"
+    world.assert_no_halts()
     assert world.ledger.is_file()
     assert world.cli("--apply") == 1
     assert fake_http.request.call_count == 1
     world.write.assert_not_called()
 
 
-def test_transport_failure_does_not_release_attempt(world: World) -> None:
+def test_transport_failure_does_not_release_attempt(
+    world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
     world.wire.side_effect = TimeoutError
     assert world.cli("--apply") == 1
+    assert "stage=transport reason=daily_bars_network" in capsys.readouterr().out
+    assert world.paused is not None
+    assert world.paused > NOW
+    world.assert_no_halts()
     assert world.ledger.is_file()
     assert not (world.out / se1.RESPONSE).exists()
     assert world.cli("--apply") == 1

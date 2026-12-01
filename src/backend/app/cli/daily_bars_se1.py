@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ from app.workers import jobs
 DEFAULT_RECEIPT_DIR = Path("/run/aia/state/daily-bars-se1")
 SENT = "sent"
 RESPONSE = "response.json"
+RESPONSE_META = "response-meta.json"
 _SEND_LOCK = Lock()
 _attempted = False
 _SENSITIVE_FIELD = re.compile(
@@ -93,6 +95,8 @@ def _reserve(ledger: Path, receipt_marker: Path) -> None:
                 _write_once(receipt_marker, b"attempt reserved\n")
         except FileExistsError:
             raise Se1RefusedError("already_attempted") from None
+        except OSError:
+            raise Se1RefusedError("stage=reserve reason=attempt_ledger_write_failed") from None
         _attempted = True
 
 
@@ -120,6 +124,8 @@ def _receipt_json(body: object, redaction: re.Pattern[str]) -> str:
 class Receipt:
     path: Path
     clock: daily_bars.Clock
+    code: str
+    day: dt.date
     received_at: dt.datetime | None = field(init=False, default=None)
     digest: bytes | None = field(init=False, default=None)
 
@@ -127,30 +133,78 @@ class Receipt:
         try:
             self.received_at = daily_bars._stamp(self.clock)
             content = (_receipt_json(body, redaction) + "\n").encode()
+            digest = hashlib.sha256(content)
             _write_once(self.path, content)
+            meta = {
+                "code": self.code,
+                "trade_date": self.day.isoformat(),
+                "fetched_at": self.received_at.isoformat(),
+                "sha256": digest.hexdigest(),
+            }
+            _write_once(self.path.with_name(RESPONSE_META), (json.dumps(meta) + "\n").encode())
         except (OSError, ValueError, TypeError, RecursionError):
             # Let egress settle the original upstream signal even if the receipt failed.
             return
-        self.digest = hashlib.sha256(content).digest()
+        self.digest = digest.digest()
 
     def load(self) -> object:
         content = self.path.read_bytes()
         if hashlib.sha256(content).digest() != self.digest:
-            raise Se1RefusedError("response_receipt_changed")
+            raise Se1RefusedError("stage=receipt_read reason=response_receipt_changed")
         return json.loads(content, parse_float=Decimal)
 
 
 @contextmanager
-def _handle_hard_stop(_stops: StopPaths) -> Iterator[None]:
+def _handle_hard_stop() -> Iterator[None]:
     try:
         yield
+    except egress.WireNetworkError:
+        raise Se1RefusedError("stage=transport reason=daily_bars_network") from None
     except daily_lists.DailyHaltError as exc:
-        if isinstance(exc, daily_bars.ResponseStopError):
-            reason = str(exc)
-        else:
-            reason = "daily_bars_collection_failed_no_retry"
-        # One-shot ledger already blocks retry; do not plant routine/shared HALT files.
-        raise Se1RefusedError(reason) from None
+        reason = str(exc)
+        if reason == "backoff_persist_failed":
+            raise Se1RefusedError(
+                "stage=upstream_settlement reason=backoff_persist_failed"
+            ) from None
+        if reason == "response_too_large":
+            raise Se1RefusedError("stage=response_format reason=response_too_large") from None
+        raise Se1RefusedError(
+            "stage=transport reason=daily_bars_collection_failed_no_retry"
+        ) from None
+
+
+def _apply_receipt(
+    receipt: Receipt, engine: Engine, stops: StopPaths, licence_id: uuid.UUID,
+) -> int:
+    if receipt.digest is None or receipt.received_at is None:
+        raise Se1RefusedError("stage=receipt_write reason=response_receipt_failed")
+    stops.check()
+    try:
+        body = receipt.load()
+    except (OSError, ValueError, RecursionError):
+        raise Se1RefusedError("stage=receipt_read reason=response_receipt_unreadable") from None
+    try:
+        bars = daily_bars.parse_history(receipt.code, receipt.day, receipt.day, body)
+    except Exception:  # noqa: BLE001 - parsing diagnostics must not include response content
+        raise Se1RefusedError("stage=parse_history reason=daily_bars_payload_invalid") from None
+    if not bars.bars:
+        reason = "daily_bars_sf_unknown" if bars.gaps else "target_date_missing"
+        raise Se1RefusedError(f"stage=parse_history reason={reason}")
+    if receipt.received_at.astimezone(BEIJING) < dt.datetime.combine(
+        receipt.day, dt.time(15), BEIJING,
+    ):
+        raise Se1RefusedError("stage=finality reason=response_before_close")
+    try:
+        with engine.begin() as conn:
+            stops.check()
+            upsert_daily_bars(
+                conn, bars, source="mairui", licence_id=licence_id, fetched_at=receipt.received_at,
+            )
+    except Se1RefusedError:
+        raise
+    except Exception:  # noqa: BLE001 - do not expose DB exceptions or parameters
+        raise Se1RefusedError("stage=upsert_daily_bars reason=daily_bars_write_failed") from None
+    return len(bars.bars)
 
 
 def _check_global_pause(settings: Settings) -> None:
@@ -178,9 +232,8 @@ def _run(
 
     def check_files() -> None:
         stops.check()
-        if apply and (
-            _attempted or any(os.path.lexists(path) for path in (ledger, marker, receipt.path))
-        ):
+        reserved_paths = (ledger, marker, receipt.path, receipt.path.with_name(RESPONSE_META))
+        if apply and (_attempted or any(os.path.lexists(path) for path in reserved_paths)):
             raise Se1RefusedError("already_attempted")
 
     check_files()
@@ -229,7 +282,7 @@ def _run(
         print("dry-run sent=0")
         return
 
-    with egress.single_egress(engine) as lease, _handle_hard_stop(stops):
+    with egress.single_egress(engine) as lease, _handle_hard_stop():
         if lease is None:
             raise Se1RefusedError("single_egress_not_held")
 
@@ -241,8 +294,11 @@ def _run(
             stops.check()
 
         preflight()
-        for directory in {receipt.path.parent, ledger.parent}:
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            for directory in {receipt.path.parent, ledger.parent}:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError:
+            raise Se1RefusedError("stage=reserve reason=attempt_directory_unavailable") from None
         secret = daily_lists.credential(engine, grant.licence_id)
         if not secret:
             raise Se1RefusedError("data_licence_unavailable")
@@ -270,32 +326,20 @@ def _run(
                 preflight=preflight,
                 before_send=before_send,
                 on_response=lambda body: receipt.save(body, redaction),
+                persist_network_backoff=True,
             )
         finally:
             secret = ""
-        signal, business_code = daily_lists.response_signal(result.status, result.body)
-        if signal == Signal.OK:
-            signal = result.signal
-        if signal == Signal.OK and (result.status != 200 or not isinstance(result.body, list)):
-            signal = Signal.UNKNOWN_RESPONSE
-        if signal != Signal.OK:
-            raise daily_bars.ResponseStopError(result.status, signal, business_code)
-        if receipt.digest is None or receipt.received_at is None:
-            raise Se1RefusedError("response_receipt_failed")
-        stops.check()
-        bars = daily_bars.parse_history(code, day, day, receipt.load())
-        if not bars.bars:
-            print("sent=1 eligible_rows=0")
-            return
-        if receipt.received_at.astimezone(BEIJING) < dt.datetime.combine(day, dt.time(15), BEIJING):
-            raise Se1RefusedError("response_before_close")
-        with engine.begin() as conn:
-            stops.check()
-            upsert_daily_bars(
-                conn, bars, source="mairui", licence_id=grant.licence_id,
-                fetched_at=receipt.received_at,
+        # Egress classifies and settles business codes before SE1 validates the payload format.
+        if result.signal != Signal.OK:
+            raise Se1RefusedError(
+                f"stage=upstream_response reason=daily_bars_{result.signal.value} "
+                f"http={result.status}"
             )
-        print(f"sent=1 eligible_rows={len(bars.bars)}")
+        if result.status != 200 or not isinstance(result.body, list):
+            raise Se1RefusedError("stage=response_format reason=daily_bars_payload_invalid")
+        eligible = _apply_receipt(receipt, engine, stops, grant.licence_id)
+        print(f"sent=1 eligible_rows={eligible}")
 
 
 def main(
@@ -333,7 +377,7 @@ def main(
         # An explicit output directory cannot reset the production attempt ledger.
         ledger = ledger or DEFAULT_RECEIPT_DIR / SENT
         ledger = ledger.parent.resolve() / ledger.name
-        receipt = Receipt(receipt_dir / RESPONSE, clock)
+        receipt = Receipt(receipt_dir / RESPONSE, clock, code, day)
         print(f"code={code} trade_date={day} window={day}..{day} estimated_calls=1")
         print(f"receipt={receipt.path} ledger={ledger}")
         stops.check()
@@ -355,14 +399,18 @@ def main(
         return 0
     except egress.EgressDenied as exc:
         reason = exc.code if exc.until is None else f"{exc.code} until={exc.until.isoformat()}"
+        if receipt is not None and receipt.received_at is not None:
+            reason = f"stage=upstream_settlement reason={reason}"
     except Se1RefusedError as exc:
         reason = str(exc)
     except AppError:
         reason = "calendar_unavailable"
     except Exception:  # noqa: BLE001 - never print upstream, filesystem or DB exception detail
         reason = "se1_failed_no_retry"
-    print(f"refused: {reason}")
-    if (reason != "response_receipt_failed" and receipt is not None
+    received_at = receipt.received_at if receipt is not None else None
+    sent = f" sent=1 fetched_at={received_at.isoformat()}" if received_at is not None else ""
+    print(f"refused: {reason}{sent}")
+    if ("stage=receipt_write" not in reason and receipt is not None
             and receipt.received_at is not None and receipt.digest is None):
-        print("response_receipt_failed")
+        print("refused: stage=receipt_write reason=response_receipt_failed")
     return 1
