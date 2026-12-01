@@ -194,6 +194,7 @@ const routeHandlers = [
     // v0.2.3 #16：trade_date 由服务端给出；弱 ETag，If-None-Match 未变时 304
     return jsonWithEtag(request, {
       account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows: rows.slice(0, 300), truncated: rows.length > 300,
+      stale_threshold_s: 2 * 15, // 同 todayBody，config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
       unread_notifications: notifications().filter((n) => n.read_at === null).length,
     });
   }),
