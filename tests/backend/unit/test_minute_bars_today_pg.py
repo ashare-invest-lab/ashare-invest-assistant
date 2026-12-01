@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from ipaddress import ip_address
 from pathlib import Path
+from unittest.mock import Mock
 
 import psycopg
 import pytest
@@ -21,22 +22,29 @@ from psycopg import sql
 from sqlalchemy import Engine, create_engine, insert, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+
+from app.cli.__main__ import main as cli_main
+from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import minute_bars, trading_calendar
+from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users
+from app.ingest import daily_lists, egress
+from app.ingest.daily_bars_consumer import _halted
+from app.ingest.minute_bars_today import _check_db_egress, _write_bars, backfill_today, parse_today
+from app.master import daily_delivery, vendor
 from tests.backend.unit.test_minute_bars_today import (
     APPLY,
     CODE,
     COMMAND,
+    DAY,
     LICENCE,
     NOW,
     USER,
+    _live,
     block_live_io,
     fake_cli_egress,
 )
-
-from app.cli.__main__ import main as cli_main
-from app.db.tables.licences import user_data_licences
-from app.db.tables.market import minute_bars
-from app.db.tables.users import users
-from app.ingest.minute_bars_today import _write_bars, parse_today
 
 
 @pytest.fixture(autouse=True)
@@ -159,3 +167,80 @@ def test_apply_persists_one_fictional_response(
     assert (row.code, row.source, row.source_licence_id, row.fetched_at) == (
         CODE, "mairui", LICENCE, NOW,
     )
+
+
+def test_listed_halt_without_routine_halt_blocks_before_egress(
+    isolated_pg: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    get = Mock(side_effect=AssertionError("unexpected upstream call"))
+    credential = Mock(side_effect=AssertionError("unexpected credential access"))
+    monkeypatch.setattr(egress, "mairui_get", get)
+    monkeypatch.setattr(daily_lists, "credential", credential)
+
+    # Fictional rows in the disposable database, including the open calendar day.
+    run_id = uuid.UUID(int=3)
+    with isolated_pg.begin() as conn:
+        conn.execute(
+            insert(users),
+            {
+                "id": USER,
+                "username": "minute_fixture_listed",
+                "password_hash": "unused",
+                "role": "user",
+                "status": "approved",
+            },
+        )
+        conn.execute(
+            insert(user_data_licences).values(
+                id=LICENCE,
+                user_id=USER,
+                status="active",
+                tier="free",
+                seal_key_version=1,
+                ciphertext=b"",
+                licence_hmac=LICENCE.bytes,
+            )
+        )
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        conn.execute(
+            insert(pipeline_runs).values(
+                id=run_id,
+                kind="daily_batch",
+                run_date=DAY,
+                status="failed",
+                started_at=NOW,
+                stats={"universe": "listed_sh_sz"},
+            )
+        )
+        # The open date and daily key otherwise match a routine batch.
+        conn.execute(
+            insert(outbox).values(
+                pipeline_run_id=run_id,
+                idempotency_key=f"{USER}:{DAY}:None:daily:0",
+                kind="mairui_daily_bars",
+                status="halted",
+                user_id=USER,
+                trade_date=DAY,
+                batch_kind="daily",
+                batch_seq=0,
+                created_at=NOW,
+                source_licence_id=LICENCE,
+                receipt_id=uuid.UUID(int=4),
+                receipt_digest="0" * 64,
+            )
+        )
+
+    with isolated_pg.connect() as conn:
+        assert daily_delivery.upstream_halted(conn) is False
+        assert vendor.licence_available(conn, LICENCE, NOW) is True
+        assert _halted(conn, is_routine=False) is True
+        assert _halted(conn, is_routine=True) is False
+
+    live = _live(isolated_pg)
+    with pytest.raises(egress.EgressDenied, match="halt_present"):
+        _check_db_egress(live, NOW)
+    with pytest.raises(egress.EgressDenied, match="halt_present"):
+        backfill_today(CODE, DAY, dry_run=False, max_calls=1, live=live)
+    get.assert_not_called()
+    credential.assert_not_called()
