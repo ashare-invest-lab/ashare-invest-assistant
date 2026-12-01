@@ -230,6 +230,7 @@ tests:
   - {"file": "tests/backend/api_app/test_t_t137_rv03_rv06.py", "group": "parallel", "keywords": ["create_app + TestClient HTTP", "虚构复盘/跟踪/风控夹具", "fake Engine/Redis", "不连 PG/Redis/外网/麦蕊"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c4_overview_two_step.py", "group": "parallel", "keywords": ["fake Connection", "PostgreSQL SQL compilation", "synthetic rows; no DB/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c4_overview_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "per-test temporary PostgreSQL", "Alembic upgrade head", "fictional daily bars"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gdoc_546_align_ip_limited_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "per-test temporary PostgreSQL", "Alembic upgrade head", "fictional 999991-999994", "mairui_get IP_LIMITED pause"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors.py", "group": "parallel", "keywords": ["synthetic payloads", "metadata and OpenAPI only"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors_pg.py", "group": "serial_pg", "keywords": ["local isolated PostgreSQL", "CREATE DATABASE per case", "synthetic versions"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c3_report_close.py", "group": "parallel", "keywords": ["fake Connection and monkeypatch", "synthetic daily bars", "no PG/Redis/network"], "unverified": false}
