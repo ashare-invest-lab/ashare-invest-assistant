@@ -423,6 +423,8 @@
 
 ### 8.1 Q1：不设每日上限
 
+> 2026-12-01 补注（§ADMIN-t777③）：本文各处「`daily_delivery.DAILY_HTTP_LIMIT=1`、`live_budget_issue()` 原样保留」只对日线各单成立。名单链路的每日上限改按 `docs/contracts/daily-lists-batch.md` 执行；各 `test_daily_http_limit_unchanged` 对 `DAILY_HTTP_LIMIT` 的期望，在名单实现的同一提交里按该文 §4 更新，对日线常量的断言不动。
+
 > **T-A142 修订：** 本节的哨兵 `DAILY_BARS_HTTP_UNLIMITED`、`DAILY_BARS_HTTP_LIMIT` 与 `daily_bars_http_budget` 由 §9.3 的两个每批上限常量取代（单 C2）。「不设每日上限」本身不变：每日总量仍不封顶，靠每批上限加自动续接完成。回执校验（下文 ②）不变。
 
 - 用户原话：不设置上限。表达方式：**一个显式的「不限」取值，而不是把默认值改成不限**。
