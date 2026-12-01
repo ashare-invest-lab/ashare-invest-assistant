@@ -935,14 +935,6 @@ def test_report_broker_pnl_day_with_cash_movement(
             "base_final_close",
             "no_source",
             "部分持仓缺少上一交易日的合格收盘价。",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason=(
-                    "G-BE-PNLDAY-1710（740a56e0）：pnl_day 算法昨收筛选使用 15:00 门槛，"
-                    "接受 17:10 前的未终版日线"
-                ),
-            ),
         ),
         ("today_cash", "user_input_missing", "缺少当前现金余额。"),
         ("today_final_close", "no_source", "部分持仓缺少当日收盘价，日盈亏不计算。"),
@@ -1030,7 +1022,7 @@ def test_report_broker_pnl_day_missing_input(
     ]
 
 
-def test_base_final_close_xfail_names_responsible_task() -> None:
+def test_base_final_close_runs_without_expected_failure_or_skip() -> None:
     parametrize = next(
         mark
         for mark in test_report_broker_pnl_day_missing_input.pytestmark
@@ -1042,7 +1034,4 @@ def test_base_final_close_xfail_names_responsible_task() -> None:
         for case, case_id in zip(cases, parametrize.kwargs["ids"], strict=True)
         if case_id == "base-final-close"
     )
-    (xfail,) = (mark for mark in case.marks if mark.name == "xfail")
-    assert "G-BE-PNLDAY-1710" in xfail.kwargs["reason"]
-    assert xfail.kwargs["strict"] is True
-    assert xfail.kwargs["raises"] is AssertionError
+    assert all(mark.name not in {"xfail", "skip", "skipif"} for mark in case.marks)
