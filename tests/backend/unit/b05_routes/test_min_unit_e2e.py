@@ -10,6 +10,7 @@ import datetime as dt
 import uuid
 from decimal import Decimal
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
@@ -65,10 +66,12 @@ def prepare(world: object) -> None:
         )
 
 
-def write_bar(world: object, *, lots: int, amount: int, price: int) -> None:
+def ingest_bar(
+    world: object, ts: dt.datetime, *, lots: int, amount: int, price: int
+) -> None:
     bar = MinuteBar(
         CODE,
-        AT_0931,
+        ts,
         {
             "open": Decimal(price),
             "high": Decimal(price),
@@ -83,7 +86,15 @@ def write_bar(world: object, *, lots: int, amount: int, price: int) -> None:
     assert written == 1
 
 
-def read_via_http(world: object, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+def write_bar(world: object, *, lots: int, amount: int, price: int) -> None:
+    ingest_bar(world, AT_0931, lots=lots, amount=amount, price=price)
+
+
+def read_via_http(
+    world: object,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str = "freq=1m&adjust=none&limit=240",
+) -> dict[str, object]:
     settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
     app = create_app(settings)
     store = MemorySessions({
@@ -96,7 +107,7 @@ def read_via_http(world: object, monkeypatch: pytest.MonkeyPatch) -> dict[str, o
     )
     with TestClient(app) as client:
         client.cookies.set(SESSION_COOKIE, "one")
-        response = client.get(f"/api/v1/securities/{CODE}/bars?freq=1m&adjust=none&limit=240")
+        response = client.get(f"/api/v1/securities/{CODE}/bars?{query}")
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -184,3 +195,65 @@ def test_tview_page_avg_and_deviation_use_shares(
     )
     assert view.vwap == vwap
     assert view.dev_pct == "0.0000"
+
+
+def test_incomplete_day_reports_gap_without_fabricated_minutes(
+    world: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(world)
+    ingest_bar(world, AT_0931, lots=1, amount=1000, price=10)
+    ingest_bar(world, at(9, 33), lots=1, amount=1000, price=10)
+    data = read_via_http(world, monkeypatch)
+    assert [item["t"] for item in data["items"]] == [
+        AT_0931.isoformat(),
+        at(9, 33).isoformat(),
+    ]
+    assert data["items"][0]["avg_price"] == "10.0000"
+    assert data["items"][1]["avg_price"] is None
+    assert data["data_status"] == "partial"
+    assert any("缺 1 分钟" in gap["message"] for gap in data["gaps"])
+    assert all(item["t"] != at(9, 32).isoformat() for item in data["items"])
+
+
+def test_duplicate_revision_uses_latest_visible_once(
+    world: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(world)
+    ingest_bar(world, AT_0931, lots=1, amount=1000, price=10)
+    ingest_bar(world, AT_0931, lots=2, amount=2400, price=12)
+    data = read_via_http(world, monkeypatch)
+    assert len(data["items"]) == 1
+    item = data["items"][0]
+    assert item["volume"] == "200.0000"
+    assert item["amount"] == "2400.0000"
+    assert item["avg_price"] == "12.0000"
+
+
+def test_pagination_keeps_cumulative_avg_and_no_overlap(
+    world: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepare(world)
+    for hour, minute, price in ((9, 31, 10), (9, 32, 12), (9, 33, 10), (9, 34, 12)):
+        ingest_bar(world, at(hour, minute), lots=1, amount=price * 100, price=price)
+
+    newest = read_via_http(world, monkeypatch, "freq=1m&adjust=none&limit=2")
+    assert [item["t"] for item in newest["items"]] == [
+        at(9, 33).isoformat(),
+        at(9, 34).isoformat(),
+    ]
+    assert newest["next_before"] == at(9, 33).isoformat()
+    assert newest["items"][0]["avg_price"] == "10.6667"
+    assert newest["items"][1]["avg_price"] == "11.0000"
+
+    cursor = quote(str(newest["next_before"]), safe="")
+    older = read_via_http(world, monkeypatch, f"freq=1m&adjust=none&limit=2&before={cursor}")
+    assert [item["t"] for item in older["items"]] == [
+        at(9, 31).isoformat(),
+        at(9, 32).isoformat(),
+    ]
+    assert older["next_before"] is None
+    assert older["items"][0]["avg_price"] == "10.0000"
+    assert older["items"][1]["avg_price"] == "11.0000"
+
+    stamps = [item["t"] for item in [*newest["items"], *older["items"]]]
+    assert len(stamps) == len(set(stamps)) == 4
