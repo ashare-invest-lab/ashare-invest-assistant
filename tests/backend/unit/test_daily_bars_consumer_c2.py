@@ -177,7 +177,7 @@ def close_sse_client():
         claimed.add(key)
         return True
 
-    return SimpleNamespace(set=set_if_absent)
+    return SimpleNamespace(set=set_if_absent, delete=claimed.discard)
 
 
 def test_consumer_finishes_original_run_and_redelivery_never_sends(world):
@@ -630,27 +630,53 @@ def test_routine_close_considers_only_pending_routine_batches(
     assert published == [(expected, f"daily-close:{first}")]
 
 
-def test_another_successful_batch_does_not_publish_a_second_daily_fresh(
-    world, monkeypatch, close_sse_client,
+@pytest.mark.parametrize("case", ["success", "publish-failure", "delete-failure"])
+def test_daily_fresh_across_two_successful_batches(
+    world, monkeypatch, close_sse_client, caplog, case,
 ):
     module = implementation()
+    first = queue(world)
+    first_token = f"daily-close:{first}"
     published = []
-    monkeypatch.setattr(
-        module, "publish", lambda *args: published.append((args[3]["data_status"], args[5])),
-    )
+    deletions = []
+    remove_claim = close_sse_client.delete
+
+    def publish(_client, _owner, _kind, data, _at, token):
+        if case != "success" and token == first_token:
+            raise RedisConnectionError()
+        published.append((data["data_status"], token))
+
+    def delete(key):
+        deletions.append(key)
+        if case == "delete-failure":
+            raise RedisConnectionError()
+        remove_claim(key)
+
+    monkeypatch.setattr(module, "publish", publish)
+    monkeypatch.setattr(close_sse_client, "delete", delete)
     options = {
         "sse_client": close_sse_client, "transport": world.transport, "grant_reader": lambda _: GRANT,
         "clock": lambda: NOW, "stop": world.root / "STOP", "halt": world.root / "HALTED",
     }
-    first = queue(world)
     assert module.tick(world.engine, **options) == 1
+    assert published == ([("fresh", first_token)] if case == "success" else [])
+
     extended = [*CODES, "999993.SH"]
     monkeypatch.setattr(fetcher, "daily_universe", lambda *_: extended)
-    queue(world, seq=1)
+    second = queue(world, seq=1)
     assert module.tick(world.engine, **options) == 1
 
     items, runs, count = facts(world)
     assert [item.status for item in items] == ["done", "done"]
     assert all(run.status == "ok" and run.stats["inserted"] > 0 for run in runs)
     assert world.calls == extended and count == len(extended)
-    assert published == [("fresh", f"daily-close:{first}")]
+    if case == "success":
+        assert published == [("fresh", first_token)]
+        assert deletions == []
+    else:
+        assert published == ([("fresh", f"daily-close:{second}")] if case == "publish-failure" else [])
+        assert deletions == [f"p2n06:sse:{OWNER}:daily-close-fresh:{DAY}"]
+        assert "daily_bars_close_publish_failed: ConnectionError" in caplog.text
+        assert ("daily_bars_close_release_failed: ConnectionError" in caplog.text) == (
+            case == "delete-failure"
+        )

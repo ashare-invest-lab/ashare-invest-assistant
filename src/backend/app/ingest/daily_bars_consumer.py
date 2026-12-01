@@ -1184,13 +1184,15 @@ def _publish_routine_close(
     except Exception as exc:  # noqa: BLE001 - the post-commit read is best-effort.
         log.warning("daily_bars_close_read_failed: %s", type(exc).__name__)
         return
+    claimed_key: str | None = None
     try:
         owner = item["user_id"]
         # Only one batch can declare the day fresh, even if another one commits later.
-        if fresh and not client.set(
-            f"p2n06:sse:{owner}:daily-close-fresh:{item['trade_date']}", "1", nx=True, ex=86400,
-        ):
-            return
+        if fresh:
+            key = f"p2n06:sse:{owner}:daily-close-fresh:{item['trade_date']}"
+            if not client.set(key, "1", nx=True, ex=86400):
+                return
+            claimed_key = key
         publish(
             client,
             owner,
@@ -1204,6 +1206,11 @@ def _publish_routine_close(
             f"daily-close:{item['id']}",
         )
     except redis.RedisError as exc:
+        if claimed_key is not None:
+            try:
+                client.delete(claimed_key)
+            except redis.RedisError as release_exc:
+                log.warning("daily_bars_close_release_failed: %s", type(release_exc).__name__)
         log.warning("daily_bars_close_publish_failed: %s", type(exc).__name__)
 
 
