@@ -17,6 +17,7 @@ from app.db.tables.licences import user_data_licences
 from app.ingest import daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_lists import DailyHaltError
+from app.ingest.minute_bars_audit import MinuteRequest, minute_request
 from app.ingest.minute_bars_today import (
     LIVE_CALL_BUDGETS,
     TodayEgress,
@@ -50,7 +51,7 @@ def _utc_now() -> dt.datetime:
 
 
 def _apply_today(
-    code: str, day: dt.date, *, max_calls: int, licence_id: uuid.UUID | None
+    code: str, day: dt.date, *, max_calls: int, licence_id: uuid.UUID | None, audit: MinuteRequest
 ) -> TodayResult:
     today_path(code)
     check_today_date(day, _utc_now())
@@ -69,13 +70,14 @@ def _apply_today(
             engine=engine, core=core, lease=lease, user_id=user_id, licence_id=chosen_id,
             clock=_utc_now,
         )
-        return backfill_today(code, day, dry_run=False, live=live, max_calls=max_calls)
+        return backfill_today(code, day, dry_run=False, live=live, max_calls=max_calls, audit=audit)
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="minute-bars-backfill", description="沪深当日 1 分钟线（默认 dry-run）",
         allow_abbrev=False,
+        epilog="实取证据目录由 AIA_MINUTE_AUDIT_DIR 指定，须由当前用户独占（0700）。",
     )
     parser.add_argument("--code", required=True, metavar="######.SH|######.SZ")
     parser.add_argument("--date", required=True, type=dt.date.fromisoformat, metavar="YYYY-MM-DD")
@@ -90,9 +92,11 @@ def main(argv: list[str]) -> int:
         if args.apply:
             if args.max_calls is None:
                 parser.error("--apply 必须带 --max-calls N（1–5）")
-            result = _apply_today(
-                args.code, args.date, max_calls=args.max_calls, licence_id=args.licence_id
-            )
+            with minute_request(args.code) as audit:
+                result = _apply_today(
+                    args.code, args.date, max_calls=args.max_calls,
+                    licence_id=args.licence_id, audit=audit,
+                )
         else:
             result = backfill_today(args.code, args.date)
     except (ConfigError, SQLAlchemyError, ValidationError) as exc:

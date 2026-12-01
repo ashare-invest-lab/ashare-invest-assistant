@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import uuid
@@ -127,7 +128,7 @@ def test_writes_owned_minute_bars_and_preserves_revisions(isolated_pg: Engine) -
 @pytest.mark.parametrize("explicit_licence", [False, True])
 def test_apply_persists_one_fictional_response(
     isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    explicit_licence: bool,
+    explicit_licence: bool, tmp_path: Path,
 ) -> None:
     fake = fake_cli_egress(monkeypatch, isolated_pg)
     invalid_owner = uuid.UUID(int=7)
@@ -158,6 +159,9 @@ def test_apply_persists_one_fictional_response(
     extra = ["--licence-id", str(LICENCE)] if explicit_licence else []
     assert cli_main([*COMMAND, *APPLY, *extra]) == 0
     assert "accepted=1 rejected=0 written=1" in capsys.readouterr().out
+    record, = (tmp_path / "audit").glob("*.json")
+    receipt = json.loads(record.read_bytes())
+    assert receipt["outcome"] == "completed" and receipt["written"] == 1
     fake.credential.assert_called_once_with(isolated_pg, LICENCE)
     fake.get.assert_called_once()
     fake.transport.assert_called_once_with("/hsstock/today/689999/1/", "", "", decimal=True)

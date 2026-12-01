@@ -254,6 +254,7 @@ def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
+    on_raw_response: Callable[[int, bytes], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -301,6 +302,8 @@ def _https_get(
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
+        if on_raw_response is not None:
+            on_raw_response(response.status, payload)
         try:
             body = json.loads(
                 payload, parse_float=Decimal if decimal else float,
@@ -574,6 +577,7 @@ def mairui_get(
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     persist_network_backoff: bool = False,
+    on_raw_response: Callable[[int, bytes], None] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
 
@@ -667,20 +671,22 @@ def mairui_get(
             # Admission and dispatch count toward the exclusive send interval.
             while (remaining := earliest - time.monotonic()) > 0:
                 time.sleep(remaining)
+            raw_hook = {"on_raw_response": on_raw_response} if on_raw_response is not None else {}
             if transport is _https_get:
                 final_check(at_wire=False)
                 status_code, body = transport(
                     path, secret, query, decimal=decimal, at_wire=final_check,
                     on_response=None if on_response is None else observe_response,
+                    **raw_hook,
                 )
             else:
                 final_check()
                 if decimal:
-                    status_code, body = transport(path, secret, query, decimal=True)
+                    status_code, body = transport(path, secret, query, decimal=True, **raw_hook)
                 elif query:
-                    status_code, body = transport(path, secret, query)
+                    status_code, body = transport(path, secret, query, **raw_hook)
                 else:
-                    status_code, body = transport(path, secret)
+                    status_code, body = transport(path, secret, **raw_hook)
                 if on_response is not None and status_code:
                     observe_response(body)
     except _BeforeRequestError as exc:
