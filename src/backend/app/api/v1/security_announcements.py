@@ -20,7 +20,7 @@ from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import decode_cursor, encode_cursor
 from app.config import Settings
-from app.marketdata.datasets import empty_dataset
+from app.marketdata import owned_readers
 from app.marketdata.subresource_read import (
     ResourceReader,
     Shape,
@@ -29,6 +29,7 @@ from app.marketdata.subresource_read import (
     day,
     integer,
     one,
+    project_read,
 )
 from app.master.search import invalid
 from app.schemas.enums import AnnouncementCategory
@@ -118,19 +119,25 @@ def aware_stamp(value: str) -> dt.datetime:
     return stamp
 
 
-class PlaceholderAnnouncementsReader:
+class AnnouncementsReader:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
     def read(self, owner: uuid.UUID, code: str, query: AnnouncementsQuery) -> dict[str, Any]:
+        now = dt.datetime.now(dt.UTC)
+        requested = owned_readers.AnnouncementWindow(query.start, query.end, query.categories)
         with self.engine.connect() as conn:
-            result = empty_dataset(conn, owner, code, "announcements")
-        result.update(next_cursor=None, disclaimer=DISCLAIMER)
-        return result
+            scope = owned_readers.ReadScope.for_owner(conn, owner, now)
+            result = owned_readers.read_announcements(
+                conn, scope, (code,), as_of=now, window=requested
+            )
+        value = project_read(result[code], Announcement, url_host=None)
+        value.update(next_cursor=None, disclaimer=DISCLAIMER)
+        return value
 
 
 def get_announcements_reader(engine: EngineDep) -> ResourceReader[AnnouncementsQuery]:
-    return PlaceholderAnnouncementsReader(engine)
+    return AnnouncementsReader(engine)
 
 
 ReaderDep = Annotated[ResourceReader[AnnouncementsQuery], Depends(get_announcements_reader)]
@@ -204,11 +211,6 @@ def window(
     if not selected:
         body["data_as_of"] = None
         body["sources"] = []
-        if body["data_status"] not in {"pending", "unavailable"}:
-            body["data_status"] = "unavailable"
-            body["gaps"] = [
-                {"key": "announcements", "reason": "no_source", "message": "请求区间无公告数据"}
-            ]
     return body
 
 
