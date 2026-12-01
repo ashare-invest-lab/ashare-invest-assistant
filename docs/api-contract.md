@@ -1076,10 +1076,11 @@ RS-02 受影响入口与验收（按入口）：
 - **顶层 `pre_close`**：本次返回首个交易日的上一开市日日线 `close`（`daily_bars` `d/none`、本人证书、`fetched_at ≤ as_of`，并满足 `app.marketdata.daily_finality.final_daily_bar_clause` 的 17:10 终值）。取不到时为 `null`，加 gap `{key:"bars.<code>.1m.pre_close", reason:"no_source"}`；**不退回** `quotes_snapshot` 昨收（O-6）。分钟线本身不套用 17:10。
 - **`data_as_of`** = 返回 items 中最大的 `t`（市场时刻，非 `fetched_at`）；无 items 时为 `null`。响应不带 `stale_threshold_s`。
 - **新鲜度**（O-4）：盘中（`market_clock()` 为 `morning`/`afternoon`/`closing_auction`）最新 `t` 落后请求时刻超过 **180 秒**为 `stale`（同 `/admin/ingest/status` 的 `minute_bars` 初值；目前无对应配置项，常量或配置由后端定）；午休、闭市后与历史日**不判 stale**。
-- **空态与降级**：HTTP 一律 `200`（参数错误仍 `400`）；按下表自上而下先命中先返回；gap `key` 前缀统一为 `bars.<code>.1m`；状态优先级 `unavailable` > `partial` > `stale` > `fresh`。不新增 `gap_reason`，原因写进 `message`（O-5）。**任何情形都不补零、不插值、不用日线拼接、不合成 bar。**
+- **空态与降级**：E1–E8 的空态与降级响应为 HTTP `200`；参数错误为 `400 VALIDATION_ERROR`；`{code}` 不在证券主数据或为北交所旧代码为 `404 NOT_FOUND`（旧代码带 `details.superseded_by`，其余无 `details`，先于 E1，无 `BarsResponse` 体）；未登录或会话失效为 `401 AUTH_REQUIRED`。按下表自上而下先命中先返回；gap `key` 前缀统一为 `bars.<code>.1m`；状态优先级 `unavailable` > `partial` > `stale` > `fresh`。不新增 `gap_reason`，原因写进 `message`（O-5）。**任何情形都不补零、不插值、不用日线拼接、不合成 bar。**
 
 | # | 情形 | `items` | `data_status` | `gaps` |
 |---|---|---|---|---|
+| 404 | `{code}` 不在证券主数据，或为北交所旧代码（`security_code_history.old_code`） | 无 `BarsResponse` 体 | — | HTTP `404 NOT_FOUND`（旧代码带 `details.superseded_by`，其余无 `details`）。先于 E1。与 §4 错误码表、§7.3 `/securities/*` 通规则及 `PlaceholderBarsReader.read` 一致，日线与 `1m` 同一路径。 |
 | E1 | 本人无可用证书 | `[]` | `unavailable` | `{key:"bars.<code>.1m", reason:"data_licence_unavailable"}`（先于 E2–E6 判定，见 §1.1 T-A194） |
 | E2 | 显式请求非交易日 | `[]` | `unavailable` | `reason:"no_source"`，message 如「非交易日，无分钟线」 |
 | E3 | 显式请求当日且请求时刻早于 09:31 | `[]` | `unavailable` | `reason:"not_yet_published"`，message 如「今日尚未开盘」 |
