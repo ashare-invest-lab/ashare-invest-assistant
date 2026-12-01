@@ -1,10 +1,10 @@
 """分钟缺口用例骨架（C01–C21），锁定 N1 六类数的新口径预期。
 
-N1 命令 ``daily-bars-gaps --days X``（只读 dry-run）尚未合入 main。用例先把
-``current.days[].minute.terminal_readable`` 的六类数（bars、expected、missing、
-suspended_symbol_days、special_session_symbol_days、pending_symbol_days）以及
-重复、越界、非交易日三个单列计数锁定；N1 合入后只需把 evaluate_case 换成
-“隔离子库夹具 + 命令输出”适配器，下面的断言不用改。
+N1 命令 ``daily-bars-gaps --days X``（PR #608@921a0f9d，只读 dry-run）尚未合入
+main。用例先把 ``current.totals.minute.terminal_readable`` 的六类数（bars、
+expected、missing、suspended_symbol_days、special_session_symbol_days、
+pending_symbol_days）以及重复、越界、非交易日三个单列计数锁定；N1 合入后只需把
+evaluate_case 换成“隔离子库夹具 + 命令输出”适配器，下面的断言不用改。
 """
 
 from __future__ import annotations
@@ -49,12 +49,14 @@ def check(
     zero: int = 0,
     exempt: int = 0,
 ) -> None:
-    assert (result.bars, result.expected, result.missing) == (bars, expected, missing)
-    assert (
-        result.suspended_symbol_days,
-        result.special_session_symbol_days,
-        result.pending_symbol_days,
-    ) == (suspended, special, pending)
+    assert result.terminal_readable() == {
+        "bars": bars,
+        "expected": expected,
+        "missing": missing,
+        "suspended_symbol_days": suspended,
+        "special_session_symbol_days": special,
+        "pending_symbol_days": pending,
+    }
     assert (result.duplicate_rows, result.out_of_range_rows, result.non_trading_rows) == (
         duplicates,
         out_of_range,

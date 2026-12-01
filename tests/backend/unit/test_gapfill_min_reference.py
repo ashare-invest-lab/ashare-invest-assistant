@@ -62,5 +62,25 @@ def test_utc_instant_maps_to_beijing_date_and_label() -> None:
 def test_actual_counts_distinct_legal_labels_only() -> None:
     bars = make_bars("990001.SZ", DAY, duplicate=("10:00",), extra=("15:01",))
     result = evaluate_case(CaseSpec((PairSpec("990001.SZ", DAY),), bars))
-    assert (result.bars, result.expected, result.missing) == (240, 240, 0)
+    assert result.terminal_readable() == {
+        "bars": 240,
+        "expected": 240,
+        "missing": 0,
+        "suspended_symbol_days": 0,
+        "special_session_symbol_days": 0,
+        "pending_symbol_days": 0,
+    }
     assert (result.duplicate_rows, result.out_of_range_rows) == (1, 1)
+
+
+def test_n1_batch_counts_shape_is_six_independent_counts() -> None:
+    bars = make_bars("990001.SZ", DAY, missing=("09:31",))
+    result = evaluate_case(CaseSpec((PairSpec("990001.SZ", DAY),), bars))
+    assert result.batch_counts(daily_gap_symbol_days=0) == {
+        "gap_count": {"daily": 0, "minute": 1},
+        "deduped_enqueued": 0,
+        "requests": 0,
+        "receipts": 0,
+        "filled": 0,
+        "terminal_readable_target_days": 0,
+    }

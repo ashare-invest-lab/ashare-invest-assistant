@@ -1,10 +1,12 @@
 """测试侧参考集合、合成夹具与 N1 六类数骨架；不调用生产代码。
 
-N1 命令 ``daily-bars-gaps --days X`` 的分钟结果落在
-``current.days[].minute.terminal_readable``，六类数为 bars、expected、missing、
-suspended_symbol_days、special_session_symbol_days、pending_symbol_days。
-本文件先按这六类数锁定期望；N1 合入后把 evaluate_case 换成“隔离子库夹具 +
-命令输出”适配器即可，断言不变。重复、越界、非交易日是夹具侧单列计数。
+N1 命令 ``daily-bars-gaps --days X``（PR #608@921a0f9d）的分钟汇总落在
+``current.totals.minute.terminal_readable``，六类数为 bars、expected、missing、
+suspended_symbol_days、special_session_symbol_days、pending_symbol_days；
+顶层 ``batch_counts`` 另有 gap_count、deduped_enqueued、requests、receipts、
+filled、terminal_readable_target_days 六个独立计数。本文件先按这些字段锁定期望；
+N1 合入后把 evaluate_case 换成“隔离子库夹具 + 命令输出”适配器即可，断言不变。
+重复、越界、非交易日是夹具侧单列计数，N1 当前输出没有这三个字段。
 """
 
 from __future__ import annotations
@@ -94,6 +96,26 @@ class MinuteCoverage:
     zero_pairs: int
     exempt_pairs: int
     pair_count: int
+
+    def terminal_readable(self) -> dict[str, int]:
+        return {
+            "bars": self.bars,
+            "expected": self.expected,
+            "missing": self.missing,
+            "suspended_symbol_days": self.suspended_symbol_days,
+            "special_session_symbol_days": self.special_session_symbol_days,
+            "pending_symbol_days": self.pending_symbol_days,
+        }
+
+    def batch_counts(self, *, daily_gap_symbol_days: int) -> dict[str, object]:
+        return {
+            "gap_count": {"daily": daily_gap_symbol_days, "minute": self.gap_symbol_days},
+            "deduped_enqueued": 0,
+            "requests": 0,
+            "receipts": 0,
+            "filled": 0,
+            "terminal_readable_target_days": 0,
+        }
 
 
 def make_bars(
