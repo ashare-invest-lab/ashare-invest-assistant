@@ -20,11 +20,17 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, insert, select, text, update
 
+from app.config_files import IngestLicences
 from app.db.tables.licences import user_data_licence_status
 from app.db.tables.market import master_runs
 from app.db.tables.vendor import master_vendor_batches as batches
 from app.db.tables.vendor import master_vendor_list_rows as rows
-from app.master.mairui_snapshot import DATASETS, DailyNames, apply_delivery
+from app.master.mairui_snapshot import (
+    DATASETS,
+    DailyNames,
+    apply_delivery,
+    latest_complete_version_date,
+)
 from app.master.sync import BEIJING
 from app.master.vendor import licence_available
 from app.reports.service import covered
@@ -35,15 +41,22 @@ KIND = "mairui_daily_snapshot"
 APPLY = "master.mairui_daily_apply"
 SWEEP = "master.mairui_daily_sweep"
 LISTS = ("hslt_list", "bj_list", "kc_list")
-# T-B90 correction: one scheduling slot is NOT one external HTTP request.
-# The current complete-source plan requires three distinct HTTP requests, while
-# the assigned authorization permits only one. No receipt/env/client flag may
-# widen this cap. Keep collection blocked pending an explicit contract ruling.
-DAILY_HTTP_LIMIT = 1
+DAILY_HTTP_LIMIT = 3
 
 
-def live_budget_issue() -> str | None:
-    return "daily_http_budget_unresolved" if len(LISTS) > DAILY_HTTP_LIMIT else None
+def live_budget_issue(cap: int) -> str | None:
+    return "daily_list_budget_below_complete" if cap < len(LISTS) else None
+
+
+@dataclass(frozen=True)
+class DailyQuota:
+    """N0 evidence supplied separately from authorization to collect."""
+
+    trade_date: dt.date
+    upstream_day_allowance: int | None
+    remaining: int | None
+    reference: str
+    frequency_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -54,6 +67,88 @@ class Grant:
     start: dt.datetime
     end: dt.datetime
     digest: str
+    daily_quota: DailyQuota | None = None
+
+
+@dataclass(frozen=True)
+class DailyBudget:
+    cap: int
+    unverified: tuple[str, ...]
+    reference: str | None
+    mode: str
+
+
+def list_budget(
+    conn: Connection, grant: Grant, day: dt.date, licences: IngestLicences | None
+) -> DailyBudget:
+    scope = user_data_licence_status
+    row = conn.execute(
+        select(scope.c.tier, scope.c.per_minute_limit_override).where(
+            scope.c.id == grant.licence_id,
+            scope.c.user_id == grant.user_id,
+            scope.c.deleted_at.is_(None),
+        )
+    ).first()
+    tier_cap = getattr(licences.tier_per_minute, row.tier, None) if licences and row else None
+    if tier_cap is not None and row is not None and row.per_minute_limit_override is not None:
+        tier_cap = min(tier_cap, row.per_minute_limit_override)
+    quota = grant.daily_quota
+    if quota is not None and (quota.trade_date != day or not quota.reference.strip()):
+        quota = None
+    bounds: dict[str, int | None] = {"licence_tier": tier_cap}
+    mode = "unverified"
+    if quota is not None and quota.frequency_only:
+        # Confirmed frequency-only tiers have no daily balance to derive from the rate.
+        if quota.upstream_day_allowance is None and quota.remaining is None:
+            mode = "frequency_only"
+        else:
+            bounds["upstream_daily_terms"] = None
+    else:
+        if quota is not None:
+            mode = "daily"
+        remaining = quota.remaining if quota else None
+        allowance = quota.upstream_day_allowance if quota else None
+        bounds["upstream_day_allowance"] = allowance if allowance is not None else remaining
+        bounds["remaining"] = remaining
+    unknown = tuple(
+        name
+        for name, value in bounds.items()
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0
+    )
+    cap = 0 if unknown else min(DAILY_HTTP_LIMIT, *(v for v in bounds.values() if v is not None))
+    return DailyBudget(cap, unknown, quota.reference if quota else None, mode)
+
+
+def record_budget(
+    conn: Connection, bid: uuid.UUID, run_id: int, stats: dict[str, Any], budget: DailyBudget
+) -> str | None:
+    issue = live_budget_issue(budget.cap)
+    conn.execute(
+        update(master_runs)
+        .where(master_runs.c.id == run_id)
+        .values(
+            stats={
+                **stats,
+                "cap": budget.cap,
+                "budget_unverified": list(budget.unverified),
+                "budget_reference": budget.reference,
+                "budget_mode": budget.mode,
+            }
+        )
+    )
+    if issue:
+        conn.execute(
+            update(batches)
+            .where(batches.c.id == bid)
+            .values(
+                status="failed",
+                error_code=issue,
+                datasets=[
+                    {"dataset": name, "status": "missing", "cap": budget.cap} for name in LISTS
+                ],
+            )
+        )
+    return issue
 
 
 def read_grant(path: Path = AUTHORIZATION) -> Grant | None:
@@ -108,14 +203,17 @@ def read_grant(path: Path = AUTHORIZATION) -> Grant | None:
 
 
 def upstream_halted(conn: Connection) -> bool:
-    return conn.execute(
-        select(master_runs.c.id)
-        .where(
-            master_runs.c.stats["task"].astext == KIND,
-            master_runs.c.stats["upstream_halted"].astext == "true",
-        )
-        .limit(1)
-    ).first() is not None
+    return (
+        conn.execute(
+            select(master_runs.c.id)
+            .where(
+                master_runs.c.stats["task"].astext == KIND,
+                master_runs.c.stats["upstream_halted"].astext == "true",
+            )
+            .limit(1)
+        ).first()
+        is not None
+    )
 
 
 def eligible(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
@@ -134,8 +232,6 @@ def eligible(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
 
 
 def request(conn: Connection, grant: Grant, now: dt.datetime) -> uuid.UUID | None:
-    if live_budget_issue():
-        return None
     day = now.astimezone(BEIJING).date()
     if (
         now.astimezone(BEIJING).time() < dt.time(18)
@@ -185,13 +281,27 @@ def request(conn: Connection, grant: Grant, now: dt.datetime) -> uuid.UUID | Non
     return bid
 
 
-def publish_pending(engine: Engine, rds: Any) -> int:  # noqa: ANN401
+def publish_pending(
+    engine: Engine,
+    rds: Any,  # noqa: ANN401
+    *,
+    licences: IngestLicences | None = None,
+    now: dt.datetime | None = None,
+) -> int:
     """Durable DB outbox replay also repairs commit->Redis and fetched->apply gaps."""
-    if live_budget_issue():
-        return 0
-    with engine.connect() as conn:
+    now = now if now is not None else dt.datetime.now(dt.UTC)
+    grant = read_grant()
+    messages: list[tuple[uuid.UUID, bool]] = []
+    with engine.begin() as conn:
         pending = conn.execute(
-            select(batches.c.id, batches.c.status)
+            select(
+                batches.c.id,
+                batches.c.status,
+                batches.c.source_licence_id,
+                batches.c.deadline_at,
+                master_runs.c.id.label("run_id"),
+                master_runs.c.stats,
+            )
             .join(master_runs, master_runs.c.id == batches.c.master_run_id)
             .where(
                 master_runs.c.stats["task"].astext == KIND,
@@ -199,13 +309,33 @@ def publish_pending(engine: Engine, rds: Any) -> int:  # noqa: ANN401
                 master_runs.c.finished_at.is_(None),
             )
             .order_by(batches.c.requested_at)
+            .with_for_update(of=batches, skip_locked=True)
         ).all()
-    for b in pending:
-        if b.status == "requested":
-            rds.xadd(STREAM, {"kind": KIND, "batch_id": str(b.id)})
+        for batch in pending:
+            collect = batch.status == "requested"
+            if (
+                collect
+                and not batch.stats.get("attempted")
+                and grant is not None
+                and grant.licence_id == batch.source_licence_id
+                and grant.digest == batch.stats.get("receipt_digest")
+                and grant.start <= now < min(grant.end, batch.deadline_at)
+            ):
+                day = dt.date.fromisoformat(batch.stats["trade_date"])
+                collect = not record_budget(
+                    conn,
+                    batch.id,
+                    batch.run_id,
+                    batch.stats,
+                    list_budget(conn, grant, day, licences),
+                )
+            messages.append((batch.id, collect))
+    for bid, collect in messages:
+        if collect:
+            rds.xadd(STREAM, {"kind": KIND, "batch_id": str(bid)})
         else:
-            rds.lpush("jobs:worker", json.dumps({"task": APPLY, "args": {"batch_id": str(b.id)}}))
-    return len(pending)
+            rds.lpush("jobs:worker", json.dumps({"task": APPLY, "args": {"batch_id": str(bid)}}))
+    return len(messages)
 
 
 def apply_batch(conn: Connection, bid: uuid.UUID, *, now: dt.datetime, cfg: Any, root: Path) -> int:  # noqa: ANN401
@@ -222,31 +352,60 @@ def apply_batch(conn: Connection, bid: uuid.UUID, *, now: dt.datetime, cfg: Any,
     if batch.status == "requested":
         return int(parent.id)
     day = dt.date.fromisoformat(parent.stats["trade_date"])
+    summaries = {
+        item["dataset"]: item
+        for item in batch.datasets
+        if isinstance(item, dict) and item.get("dataset") in LISTS
+    }
+    missing = [name for name in LISTS if summaries.get(name, {}).get("status") != "ok"]
+    error_code = batch.error_code
     delivery = None
     if batch.status == "fetched":
-        summaries = {s["dataset"]: s for s in batch.datasets}
-        if set(summaries) != set(LISTS) or any(s["status"] != "ok" for s in summaries.values()):
-            raise ValueError("daily_dataset_incomplete")
-        names: dict[str, str] = {}
-        for row in conn.execute(select(rows).where(rows.c.batch_id == bid)):
-            if (
-                row.dataset not in LISTS
-                or not row.vendor_name
-                or (row.security_code in names and names[row.security_code] != row.vendor_name)
-            ):
-                raise ValueError("daily_name_conflict")
-            names[row.security_code] = row.vendor_name
-        delivery = DailyNames(names, batch.fetched_at, DATASETS)
+        if missing or len(batch.datasets) != len(LISTS):
+            error_code = "daily_dataset_incomplete"
+        else:
+            names: dict[str, str] = {}
+            for row in conn.execute(select(rows).where(rows.c.batch_id == bid)):
+                if (
+                    row.dataset not in LISTS
+                    or not row.vendor_name
+                    or (row.security_code in names and names[row.security_code] != row.vendor_name)
+                ):
+                    raise ValueError("daily_name_conflict")
+                names[row.security_code] = row.vendor_name
+            delivery = DailyNames(names, batch.fetched_at, DATASETS)
     rid = apply_delivery(conn, delivery, now=now, cfg=cfg, root=root, snapshot_day=day)
     status = conn.execute(select(master_runs.c.status).where(master_runs.c.id == rid)).scalar_one()
+    stats = {**parent.stats, "applied_run_id": rid}
+    datasets = batch.datasets
+    if status != "ok":
+        prior = latest_complete_version_date(conn, day - dt.timedelta(days=1), as_of=now)
+        retained_date = prior.isoformat() if prior else None
+        stats.update(missing_sources=missing, retained_version_date=retained_date)
+        datasets = [
+            {
+                **summaries.get(name, {}),
+                "dataset": name,
+                "status": "missing",
+                "retained_version_date": retained_date,
+            }
+            if name in missing
+            else summaries[name]
+            for name in LISTS
+        ]
     conn.execute(
         update(batches)
         .where(batches.c.id == bid)
-        .values(status="reconciled" if status == "ok" else "failed", reconciled_at=now)
+        .values(
+            status="reconciled" if status == "ok" else "failed",
+            reconciled_at=now,
+            datasets=datasets,
+            error_code=error_code,
+        )
     )
     conn.execute(
         update(master_runs)
         .where(master_runs.c.id == parent.id)
-        .values(status=status, finished_at=now, stats={**parent.stats, "applied_run_id": rid})
+        .values(status=status, finished_at=now, stats=stats)
     )
     return rid

@@ -41,6 +41,7 @@ _UNITS = {"f.list_days": "trading_days"}
 class Inputs:
     d: dt.date | None = None
     gaps: tuple[str, ...] = ()
+    mairui_list_version_date: dt.date | None = None
     values: dict[str, Any] = field(default_factory=dict)
     #: 输入键 → Evidence（契约 §5.1 结构，不含 id；id 由 :func:`evidence` 分配）
     sources: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -105,9 +106,13 @@ def collect(
         from app.master.mairui_snapshot import latest_visible_flags
 
         flags = latest_visible_flags(conn, code, as_of=now)
+        out.mairui_list_version_date = flags["version_date"]
         for key in ("f.is_st", "f.is_delisting_period"):
-            value = flags[key]
-            if key in vals and value is not None:
+            if key not in vals:
+                continue
+            if (value := flags[key]) is None:
+                out.gaps += (key,)
+            else:
                 vals[key] = value
                 srcs[key] = _src(
                     key, value, "mairui_list", flags["data_as_of"], flags["fetched_at"]

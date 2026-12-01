@@ -267,7 +267,9 @@ def mairui_snapshot_task(settings: Settings, trade_date: str) -> int:
         bid = request(conn, grant, now)
     rds = _redis(settings)
     try:
-        publish_pending(_engine(settings), rds)
+        publish_pending(
+            _engine(settings), rds, licences=settings.business.ingest.licences, now=now
+        )
     finally:
         rds.close()
     return int(bid is not None)
@@ -278,7 +280,9 @@ def mairui_daily_sweep(settings: Settings) -> int:
 
     rds = _redis(settings)
     try:
-        return publish_pending(_engine(settings), rds)
+        return publish_pending(
+            _engine(settings), rds, licences=settings.business.ingest.licences, now=_now()
+        )
     finally:
         rds.close()
 

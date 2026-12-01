@@ -485,16 +485,13 @@ def test_batch_budget_halts_on_stop(
 
 
 def test_daily_http_limit_unchanged() -> None:
-    """§8.1 :440、:443：DAILY_HTTP_LIMIT 仍为 1，live_budget_issue 仍为 daily_http_budget_unresolved；达上限拒绝出队。"""
+    """§ADMIN-t777③ applies only to the lists budget. Daily-bar limits stay in force."""
     from app.master import daily_delivery as daily
 
-    assert daily.DAILY_HTTP_LIMIT == 1
+    assert daily.DAILY_HTTP_LIMIT == len(daily.LISTS) == 3
     assert type(daily.DAILY_HTTP_LIMIT) is int
-    assert len(daily.LISTS) > daily.DAILY_HTTP_LIMIT
-    assert daily.live_budget_issue() == "daily_http_budget_unresolved"
-    # 达到上限时 request / publish_pending 直接拒绝，不写出队。
-    assert daily.request(None, object(), CLOCK) is None  # type: ignore[arg-type]
-    assert daily.publish_pending(None, None) == 0  # type: ignore[arg-type]
+    assert daily.live_budget_issue(2) == "daily_list_budget_below_complete"
+    assert daily.live_budget_issue(3) is None
     ibars = _require_ingest("DAILY_BARS_BATCH_LIMIT", "DAILY_BARS_BACKFILL_BATCH_LIMIT")
     assert ibars.DAILY_BARS_BATCH_LIMIT == 500
     assert not hasattr(ibars, "DAILY_BARS_HTTP_UNLIMITED")
