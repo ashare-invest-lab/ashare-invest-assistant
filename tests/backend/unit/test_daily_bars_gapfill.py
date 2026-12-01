@@ -14,6 +14,7 @@ import redis
 import yaml
 from sqlalchemy import func, insert, select, update
 
+from app import bj_offline_volume
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
@@ -31,12 +32,15 @@ from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F4
 
 DAY = dt.date(2026, 11, 16)
 NOW = dt.datetime(2026, 12, 1, 19, 5, tzinfo=BEIJING)
-CODES = [f"{600000 + i:06d}.SH" for i in range(10, 18)]
+CODES = [f"{number}.SH" for number in range(999991, 999999)]
 OWNER, LICENCE, RID = (uuid.UUID(int=i) for i in (8001, 8002, 8003))
 
 
 @pytest.fixture
 def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
+    # Register only these fictional symbols with the exchange classifier for this test.
+    fictional_sh = tuple(code.removesuffix(".SH") for code in CODES)
+    monkeypatch.setattr(bj_offline_volume, "_SH", bj_offline_volume._SH + fictional_sh)
     engine = isolated_pg
     with engine.begin() as conn:
         conn.execute(
