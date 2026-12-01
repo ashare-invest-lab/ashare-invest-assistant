@@ -1,8 +1,18 @@
 import { QueryClient } from '@tanstack/react-query';
-import { advanceQuoteObservation, quoteCloseTag, quoteFreshnessAt } from './quoteDisplay';
+import { advanceQuoteObservation, isValidStaleThreshold, quoteCloseTag, quoteFreshnessAt } from './quoteDisplay';
 
 const close = '2026-11-02T15:00:00+08:00';
 const beforeClose = '2026-11-02T14:59:59+08:00';
+
+describe('isValidStaleThreshold', () => {
+  it.each([1, 2, 30])('接受整数秒 %s', (threshold) => {
+    expect(isValidStaleThreshold(threshold)).toBe(true);
+  });
+
+  it.each([0, -1, 0.5, 1.5, NaN, Infinity, -Infinity, '30', null, undefined])('拒绝无效阈值 %O', (threshold) => {
+    expect(isValidStaleThreshold(threshold)).toBe(false);
+  });
+});
 
 describe('quoteCloseTag', () => {
   it.each([undefined, null, '', 17, 'abc', beforeClose])('服务端 stale 时 data_as_of=%j 仍显示收盘标签', (dataAsOf) => {

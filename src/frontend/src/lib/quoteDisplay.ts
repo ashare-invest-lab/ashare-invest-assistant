@@ -86,6 +86,10 @@ function referenceTime(now: Date, session?: string, tradeDate?: string): number 
   return now.getTime();
 }
 
+export function isValidStaleThreshold(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1;
+}
+
 /** 按 #387 时段表和实时 stale_threshold_s 判断单项行情是否过期。 */
 export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): boolean {
   const quoteAt = quoteTime(t);
@@ -93,7 +97,7 @@ export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): b
   const now = options.now === undefined ? new Date() : new Date(options.now);
   if (!Number.isFinite(now.getTime())) return false;
   const threshold = options.staleThresholdS;
-  if (typeof threshold !== 'number' || !Number.isFinite(threshold) || threshold < 1) return true;
+  if (!isValidStaleThreshold(threshold)) return true;
   const reference = referenceTime(now, options.session, options.tradeDate) ?? now.getTime();
   return Number.isFinite(reference) && reference - quoteAt > threshold * 1000;
 }

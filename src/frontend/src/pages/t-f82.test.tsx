@@ -584,3 +584,65 @@ describe('G-REVIEW-573 裁定 1/3：个股无有效阈值时保留服务端状�
     },
   );
 });
+
+describe('G-REVIEW-573：Today 快照阈值与个股心跳计龄', () => {
+  const tradeDate = '2026-11-02';
+  const quoteAt = `${tradeDate}T10:30:00+08:00`;
+  const securityCode = '999993.SH';
+  const quoteKey = mk.quote(securityCode);
+
+  function seedCaches(qc: QueryClient, threshold: number | null) {
+    qc.setQueryData<TodayResponse>(qk.today, {
+      account_id: null,
+      server_time: quoteAt,
+      trade_date: tradeDate,
+      session: 'morning',
+      stale_threshold_s: threshold,
+      market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+      focus: { items: [], more: false },
+      pending_plan_drafts: { items: [], more: false },
+      released_reasons: { items: [], more: false },
+      risk_flags: { items: [], more: false },
+      invalidations_today: { items: [], more: false },
+      daily_report: { date: tradeDate, status: 'not_yet' },
+      reconciliation: { status: 'not_imported', as_of: null, diff_count: 0, important_count: 0 },
+      unread_notifications: 0,
+      alerts: { items: [], more: false },
+      plan_triggers: { items: [], more: false },
+      data_gaps: { items: [], more: false },
+      evidence: [],
+    });
+    qc.setQueryData<QuoteItem>(quoteKey, {
+      security_code: securityCode,
+      name: '虚构证券',
+      price: '12.34',
+      change_pct: '1.20',
+      volume: '100',
+      amount: '1234.00',
+      t: quoteAt,
+      data_as_of: quoteAt,
+      data_status: 'fresh',
+      gaps: [],
+    });
+  }
+
+  it('Today 阈值为 null 时，心跳后个股仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    seedCaches(qc, null);
+
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: `${tradeDate}T10:31:00+08:00` } });
+
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('fresh');
+  });
+
+  it('Today 阈值为 1 时，个股报价满 1 秒仍 fresh，再过 1ms 变 stale', () => {
+    const qc = makeQueryClient(true);
+    seedCaches(qc, 1);
+
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: `${tradeDate}T10:30:01+08:00` } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('fresh');
+
+    applyStreamEvent(qc, { id: '2', type: 'heartbeat', data: { at: `${tradeDate}T10:30:01.001+08:00` } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('stale');
+  });
+});

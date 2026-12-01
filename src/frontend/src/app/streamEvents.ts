@@ -11,7 +11,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
 
@@ -110,9 +110,9 @@ function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayRespo
 }
 
 function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | undefined {
-  // 契约未给 /quotes 阈值，待裁，未验证。缺少聚合阈值时沿用个股缓存中的状态。
+  // G-REVIEW-573 裁定 1：无有效聚合阈值时以 /quotes 服务端 data_status 为准。
   const snapshot = latestAggregateSnapshot(qc);
-  if (snapshot?.stale_threshold_s == null) return undefined;
+  if (!snapshot || !isValidStaleThreshold(snapshot.stale_threshold_s)) return undefined;
   return quoteFreshnessAt(qc, snapshot);
 }
 
