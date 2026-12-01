@@ -29,6 +29,7 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import minute_bars
 from app.importing.pipeline import live_snapshots
+from app.marketdata.minute_units import UNIT_PENDING, factor_counts, pick_factor, share_factor
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
 logger = logging.getLogger(__name__)
@@ -64,12 +65,16 @@ def minutes_elapsed(as_of: dt.datetime) -> int:
 
 
 def volume_ratio(
-    today_volume: Decimal, n: int, history: Sequence[Decimal]
+    today_volume: Decimal, n: int, history: Sequence[Decimal | None]
 ) -> tuple[str | None, str | None]:
     """计算五日每分钟均量的量比及缺口；出处 intraday-bars.md §3.8。"""
+    v5 = Decimal(0)
+    for volume in history[:HISTORY_DAYS]:
+        if volume is None:
+            return None, UNIT_PENDING
+        v5 += volume
     if len(history) < HISTORY_DAYS:
         return None, "历史分时不足 5 个交易日"
-    v5 = sum(history[:HISTORY_DAYS], Decimal(0))
     if v5 == 0:
         return None, "历史 5 日无成交"
     if today_volume == 0 or n <= 0:
@@ -93,6 +98,7 @@ class Bar(NamedTuple):
     close: Decimal
     volume: Decimal
     amount: Decimal
+    unit_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,7 +120,7 @@ def build(
     sold_today: Decimal,
     holding_sellable: Decimal | None,
     bars: Sequence[Bar],
-    history: Sequence[Decimal],
+    history: Sequence[Decimal | None],
     now: dt.datetime,
     trading_day: bool,
     scheduled: bool,
@@ -223,23 +229,31 @@ def build(
         )
 
     as_of = used[-1].ts.astimezone(BEIJING)
-    vol = sum((b.volume for b in used), Decimal(0))
-    amt = sum((b.amount for b in used), Decimal(0))
-    vwap = dev = None
-    if vol > 0 and amt > 0:
-        vwap_exact = amt / vol
-        vwap = format(vwap_exact.quantize(Decimal("0.01"), ROUND_HALF_UP), "f")
-        dev = format(
-            ((used[-1].close - vwap_exact) / vwap_exact * 100).quantize(
-                Decimal("0.0001"), ROUND_HALF_UP
-            ),
-            "f",
-        )
+    vwap = dev = ratio = vwap_msg = None
+    ratio_msg: str | None
+    if any(b.unit_pending for b in used):
+        vwap_msg = ratio_msg = UNIT_PENDING
     else:
-        gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message="今日无成交"))
-    ratio, msg = volume_ratio(vol, minutes_elapsed(as_of), history)
-    if msg:
-        gaps.append(models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=msg))
+        vol = sum((b.volume for b in used), Decimal(0))
+        amt = sum((b.amount for b in used), Decimal(0))
+        if vol > 0 and amt > 0:
+            vwap_exact = amt / vol
+            vwap = format(vwap_exact.quantize(Decimal("0.01"), ROUND_HALF_UP), "f")
+            dev = format(
+                ((used[-1].close - vwap_exact) / vwap_exact * 100).quantize(
+                    Decimal("0.0001"), ROUND_HALF_UP
+                ),
+                "f",
+            )
+        else:
+            vwap_msg = "今日无成交"
+        ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), history)
+    if vwap_msg:
+        gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
+    if ratio_msg:
+        gaps.append(
+            models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=ratio_msg)
+        )
     data_status = DataStatus.PARTIAL if gaps else DataStatus.FRESH
     if (
         trading_day
@@ -267,33 +281,37 @@ def build(
 
 def today_bars(conn: Connection, code: str, day: dt.date, now: dt.datetime) -> list[Bar]:
     start = dt.datetime.combine(day, dt.time(), BEIJING)
-    rows = conn.execute(
-        select(minute_bars.c.ts, minute_bars.c.close, minute_bars.c.volume, minute_bars.c.amount)
+    bars = minute_bars.c
+    query = (
+        select(bars.ts, bars.close, bars.volume, bars.amount, bars.low, bars.high)
         .where(
-            minute_bars.c.code == code,
-            minute_bars.c.source == "mairui",
-            minute_bars.c.ts >= start,
-            minute_bars.c.ts < start + dt.timedelta(days=1),
-            minute_bars.c.ts <= now,
-            minute_bars.c.close.is_not(None),
+            bars.code == code,
+            bars.source == "mairui",
+            bars.ts >= start,
+            bars.ts < start + dt.timedelta(days=1),
+            bars.ts <= now,
+            bars.close.is_not(None),
         )
-        .order_by(minute_bars.c.ts.asc())
+        .order_by(bars.ts.asc())
     )
+    rows = list(conn.execute(query))
+    factor = share_factor((row.low, row.high, row.volume, row.amount) for row in rows)
     return [
         Bar(
             ts=row.ts.astimezone(BEIJING),
             close=Decimal(row.close),
-            volume=Decimal(row.volume) if row.volume is not None else Decimal(0),
+            volume=Decimal(row.volume or 0) * (factor or 1),
             amount=Decimal(row.amount) if row.amount is not None else Decimal(0),
+            unit_pending=factor is None,
         )
         for row in rows
     ]
 
 
-_HISTORY: dict[tuple[str, dt.date], list[Decimal]] = {}
+_HISTORY: dict[tuple[str, dt.date], list[Decimal | None]] = {}
 
 
-def history_volumes(conn: Connection, code: str, day: dt.date) -> list[Decimal]:
+def history_volumes(conn: Connection, code: str, day: dt.date) -> list[Decimal | None]:
     """§3.8 分母每日算一次并缓存。
 
     「有成交的交易日」按该日有 mairui 分钟线计，停牌日无分钟线即被跳过。
@@ -303,22 +321,27 @@ def history_volumes(conn: Connection, code: str, day: dt.date) -> list[Decimal]:
     for key in list(_HISTORY):
         if key[1] != day:
             del _HISTORY[key]
-    date = func.date(func.timezone("Asia/Shanghai", minute_bars.c.ts))
-    volumes = conn.execute(
-        select(func.sum(minute_bars.c.volume))
+    bars = minute_bars.c
+    date = func.date(func.timezone("Asia/Shanghai", bars.ts))
+    checked, ok_by_factor = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
+    rows = conn.execute(
+        select(func.sum(bars.volume), checked, *ok_by_factor.values())
         .where(
-            minute_bars.c.code == code,
-            minute_bars.c.source == "mairui",
-            minute_bars.c.ts < dt.datetime.combine(day, dt.time(), BEIJING),
+            bars.code == code,
+            bars.source == "mairui",
+            bars.ts < dt.datetime.combine(day, dt.time(), BEIJING),
         )
         .group_by(date)
         .order_by(date.desc())
         .limit(HISTORY_DAYS)
-    ).scalars()
-    result = [Decimal(volume) if volume is not None else Decimal(0) for volume in volumes]
-    if len(result) < HISTORY_DAYS or sum(result, Decimal(0)) == 0:
-        return result
-    _HISTORY[code, day] = result
+    )
+    result: list[Decimal | None] = []
+    for volume, checked_count, *ok_counts in rows:
+        factor = pick_factor(checked_count, dict(zip(ok_by_factor, ok_counts, strict=True)))
+        result.append(Decimal(volume) * factor if factor is not None else None)
+    known_volumes = [volume for volume in result if volume is not None]
+    if len(known_volumes) == HISTORY_DAYS and sum(known_volumes, Decimal(0)) != 0:
+        _HISTORY[code, day] = result
     return result
 
 

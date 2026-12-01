@@ -18,6 +18,7 @@ from app.config_files import MarketRulesConfig
 from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.marketdata.bars_read import BarsQuery
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.marketdata.minute_units import UNIT_PENDING, share_factor
 from app.schemas.enums import MarketSession
 
 log = logging.getLogger(__name__)
@@ -27,7 +28,6 @@ CLOSE = SESSIONS[-1][1]
 ONE_MINUTE = dt.timedelta(minutes=1)
 ACTIVE = {MarketSession.MORNING, MarketSession.AFTERNOON, MarketSession.CLOSING_AUCTION}
 PRICES = ("open", "high", "low", "close")
-SHARES_PER_LOT = 100
 
 
 def _at(day: dt.date, time: dt.time = dt.time()) -> dt.datetime:
@@ -179,9 +179,10 @@ def _suspended_days(
 def _minute_items(
     rows: Sequence[RowMapping], days: Sequence[dt.date], now: dt.datetime,
     before: dt.datetime | None, key: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]]:
     items: list[dict[str, Any]] = []
-    gaps: list[dict[str, str]] = []
+    unit_gaps: list[dict[str, str]] = []
+    missing_gaps: list[dict[str, str]] = []
     by_day = {
         day: {row["ts"].astimezone(BEIJING): row for row in same_day}
         for day, same_day in groupby(rows, key=lambda row: row["ts"].astimezone(BEIJING).date())
@@ -189,9 +190,16 @@ def _minute_items(
     for day in days:
         by_minute = by_day.get(day, {})
         if not by_minute:
-            gaps.extend(_missing_gap(key, _at(day, first), _at(day, last))
-                        for first, last in SESSIONS)
+            missing_gaps.extend(_missing_gap(key, _at(day, first), _at(day, last))
+                                for first, last in SESSIONS)
             continue
+        # 经 minute_units 沿用 daily-bars-tdx §3.3；#586 O-8「证实前不得猜测」。
+        factor = share_factor(
+            (row["low"], row["high"], row["volume"], row["amount"])
+            for row in by_minute.values()
+        )
+        if factor is None:
+            unit_gaps.append(_gap(f"{key}.{day.isoformat()}.unit", UNIT_PENDING))
         gap_end = _at(day, CLOSE) if day < now.date() or now.time() >= CLOSE else max(by_minute)
         total_shares = total_amount = Decimal(0)
         complete_prefix = True
@@ -207,11 +215,10 @@ def _minute_items(
                         missing_from = t
                 else:
                     if missing_from is not None:
-                        gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
+                        missing_gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
                         missing_from = None
-                    # This ingest stores source lots. The Bar response uses shares.
                     volume = row["volume"]
-                    shares = None if volume is None else volume * SHARES_PER_LOT
+                    shares = None if volume is None or factor is None else volume * factor
                     amount = row["amount"]
                     avg = None
                     if shares is None or amount is None:
@@ -232,19 +239,24 @@ def _minute_items(
                     })
                 t += ONE_MINUTE
             if missing_from is not None:
-                gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
-    return items, gaps
+                missing_gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
+    return items, unit_gaps, missing_gaps
 
 
 def _minute_gaps(
     key: str, suspended: Sequence[dt.date], missing: Sequence[dict[str, str]] = (),
+    *, unit_gaps: Sequence[dict[str, str]] = (),
 ) -> list[dict[str, str]]:
-    gaps = [_gap(f"{key}.{day}", "当日停牌", "suspended") for day in suspended]
-    gaps.extend(missing)
-    if len(gaps) > 20:
-        day_text = gaps[19]["key"].removeprefix(key + ".")[:10]
-        gaps[19:] = [_gap(f"{key}.{day_text}.overflow", "其余分钟缺口已合并")]
-    return gaps
+    suspension_gaps = [_gap(f"{key}.{day}", "当日停牌", "suspended") for day in suspended]
+    other_gaps = [*suspension_gaps, *missing]
+    suspension_count = len(suspension_gaps)
+    # 为每个待核日保留提示，合并其余缺口。
+    if other_gaps and len(other_gaps) + len(unit_gaps) > 20:
+        cutoff = max(0, 19 - len(unit_gaps))
+        day_text = other_gaps[cutoff]["key"].removeprefix(key + ".")[:10]
+        other_gaps[cutoff:] = [_gap(f"{key}.{day_text}.overflow", "其余分钟缺口已合并")]
+        suspension_count = min(suspension_count, cutoff)
+    return [*other_gaps[:suspension_count], *unit_gaps, *other_gaps[suspension_count:]]
 
 
 def _missing_gap(key: str, first: dt.datetime, last: dt.datetime) -> dict[str, str]:
@@ -298,8 +310,8 @@ def read_owned_minutes(
     suspended = _suspended_days(conn, code, licence, local, gap_start, end, before)
     suspended_set = set(suspended)
     open_days = [day for day in days if day not in suspended_set]
-    items, missing = _minute_items([*prefix, *page], open_days, local, before, key)
-    gaps = _minute_gaps(key, suspended, missing)
+    items, unit_gaps, missing = _minute_items([*prefix, *page], open_days, local, before, key)
+    gaps = _minute_gaps(key, suspended, missing, unit_gaps=unit_gaps)
     pre_close = _previous_close(conn, code, licence, first.date(), now)
     if pre_close is None:
         gaps.append(_gap(f"{key}.pre_close", "本人证书无上一开市日终值"))
