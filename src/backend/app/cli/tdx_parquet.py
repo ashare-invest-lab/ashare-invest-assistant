@@ -221,9 +221,13 @@ def convert(
     *,
     apply: bool,
     registered_at: dt.datetime,
+    start: dt.date | None = None,
+    until: dt.date | None = None,
 ) -> ConvertReport:
     if registered_at.utcoffset() is None:
         raise ValueError("registered_at_must_be_timezone_aware")
+    if start is not None and until is not None and start > until:
+        raise ValueError("date_window_inverted")
     _outside_root(root, out, catalog)
     previous = _read_previous_catalog(catalog) if apply else None
     registered = registered_at.astimezone(dt.UTC).isoformat(timespec="microseconds")
@@ -258,17 +262,26 @@ def convert(
             if not parsed.bars:
                 counts["skipped:empty"] += 1
                 continue
-            content = _parquet_bytes(code, exchange.upper(), parsed.bars)
+            bars = [
+                bar
+                for bar in parsed.bars
+                if (start is None or bar.trade_date >= start)
+                and (until is None or bar.trade_date <= until)
+            ]
+            if not bars:
+                counts["skipped:out_of_window"] += 1
+                continue
+            content = _parquet_bytes(code, exchange.upper(), bars)
             rel_path = validate_rel_path(f"tdx-local/1m/{exchange.upper()}/{symbol}.parquet")
             row = CatalogRow(
                 source=SOURCE,
                 code=code,
                 kind="1m",
-                date_from=parsed.bars[0].trade_date.isoformat(),
-                date_to=parsed.bars[-1].trade_date.isoformat(),
+                date_from=bars[0].trade_date.isoformat(),
+                date_to=bars[-1].trade_date.isoformat(),
                 rel_path=rel_path,
                 sha256=hashlib.sha256(content).hexdigest(),
-                row_count=len(parsed.bars),
+                row_count=len(bars),
                 splice_segment="vipdoc_1m",
                 generator=GENERATOR,
                 registered_at=registered,
@@ -314,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, required=True, help="通达信 vipdoc 根目录，只读")
     parser.add_argument("--out", type=Path, required=True, help="Parquet 输出根目录")
     parser.add_argument("--catalog", type=Path, required=True, help="目录 CSV 输出路径")
+    parser.add_argument("--from", dest="start", type=dt.date.fromisoformat, help="首个交易日（含）")
+    parser.add_argument("--until", type=dt.date.fromisoformat, help="最后交易日（含）")
     parser.add_argument("--apply", action="store_true", help="实际写文件；默认只规划和校验")
     args = parser.parse_args(argv)
     try:
@@ -323,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
             args.catalog,
             apply=args.apply,
             registered_at=dt.datetime.now(dt.UTC),
+            start=args.start,
+            until=args.until,
         )
     except (TdxRefused, ValueError, OSError, pa.ArrowException) as exc:
         print(f"refused={exc}", file=sys.stderr)

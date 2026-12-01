@@ -75,6 +75,8 @@ def run(
     apply: bool = True,
     name: str = "output",
     registered_at: dt.datetime = NOW,
+    start: dt.date | None = None,
+    until: dt.date | None = None,
 ) -> converter.ConvertReport:
     return converter.convert(
         root,
@@ -82,6 +84,8 @@ def run(
         tmp_path / f"{name}.csv",
         apply=apply,
         registered_at=registered_at,
+        start=start,
+        until=until,
     )
 
 
@@ -397,3 +401,26 @@ def test_changed_source_with_different_registered_at_keeps_catalog_unchanged(
     assert second.counts["conflict:catalog"] == 0
     assert second.counts["catalog_unchanged"] == 1
     assert (parquet.read_bytes(), catalog.read_bytes()) == before
+
+
+def test_closed_date_window_excludes_outer_days_and_sets_actual_catalog_dates(
+    tmp_path: Path,
+) -> None:
+    root = make_root(tmp_path)
+    inside = [DAY, DAY + dt.timedelta(days=1)]
+    source = record(DAY - dt.timedelta(days=1))
+    source += b"".join(record(day, minute) for day in inside for minute in (571, 572))
+    source += record(DAY + dt.timedelta(days=2))
+    write_lc(root, "sh", SYMBOL, source)
+
+    report = run(root, tmp_path, start=inside[0], until=inside[1])
+
+    assert report.status == "ok"
+    assert report.counts["rows_written"] == 4
+    assert report.catalog[0].date_from == inside[0].isoformat()
+    assert report.catalog[0].date_to == inside[1].isoformat()
+    table = pq.read_table(tmp_path / "output" / report.catalog[0].rel_path)
+    dates = [row["timestamp"].date() for row in table.to_pylist()]
+    assert dates.count(inside[0]) == 2
+    assert dates.count(inside[1]) == 2
+    assert set(dates) == set(inside)

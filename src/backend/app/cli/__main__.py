@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli intraday-bars-import-tdx --kind lc1|lc5 --root <dir> "
             "--audit-dir <dir> [--until YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli intraday-bars-convert-tdx --root <dir> --out <dir> "
-            "--catalog <file> [--apply]",
+            "--catalog <file> [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--apply]",
             file=sys.stderr,
         )
         return 2
