@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import uuid
 from contextlib import nullcontext
@@ -25,6 +26,7 @@ from app.config import Settings
 from app.db.tables.licences import data_licence_events, user_data_licences
 from app.ingest import daily_bars, egress, netguard
 from app.ingest.state import Priority, next_quota_resume
+from app.ingest.upstream import classify
 
 NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
 DAY = dt.date(2026, 12, 1)
@@ -296,6 +298,7 @@ def test_listed_halts_and_nine_pending_are_untouched(world: World) -> None:
         (200, {"error_code": 103}, "ip_limited"),
         (429, "103: throttled", "ip_limited"),
         (503, {"error": "请求过于频繁"}, "rate_limited"),
+        (503, "fictional service unavailable", "server_error"),
         (502, {"error": "fictional gateway failure"}, "server_error"),
         (403, {"error": "fixture denial"}, "not_entitled"),
     ],
@@ -305,9 +308,9 @@ def test_upstream_response_is_saved_then_settled(
 ) -> None:
     world.wire.return_value = status, body
     assert world.cli("--apply") == 1
-    assert f"stage=upstream_response reason=daily_bars_{signal}" in capsys.readouterr().out
     assert json.loads((world.out / se1.RESPONSE).read_text()) == body
     world.assert_no_halts()
+    assert f"stage=upstream_response reason=daily_bars_{signal}" in capsys.readouterr().out
     if signal in {"ip_limited", "invalid"}:
         assert data_licence_events in world.writes
     if signal == "invalid":
@@ -325,7 +328,8 @@ def test_upstream_response_is_saved_then_settled(
             cfg = world.settings.business.ingest.licences
             assert world.paused == next_quota_resume(NOW, cfg.quota_resume_at)
     assert world.cli("--apply") == 1
-    assert world.wire.call_count == 1
+    assert "already_attempted" in capsys.readouterr().out
+    world.wire.assert_called_once()
     world.write.assert_not_called()
 
 
@@ -442,7 +446,9 @@ def test_refuses_replaced_receipt(
     world.write.assert_not_called()
 
 
-def test_receipt_survives_failed_cooldown_persistence(world: World) -> None:
+def test_receipt_survives_failed_cooldown_persistence(
+    world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
     world.wire.return_value = 429, "103: throttled"
 
     def fail_pause(stmt: Select | Insert | Update | TextClause, *args: object) -> Mock:
@@ -453,31 +459,37 @@ def test_receipt_survives_failed_cooldown_persistence(world: World) -> None:
     world.conn.execute.side_effect = fail_pause
     assert world.cli("--apply") == 1
     assert json.loads((world.out / se1.RESPONSE).read_text()) == "103: throttled"
-    assert world.stops.shared.is_file()
+    assert "stage=upstream_settlement reason=backoff_persist_failed sent=1" in capsys.readouterr().out
+    world.assert_no_halts()
     assert world.cli("--apply") == 1
-    assert world.wire.call_count == 1
+    assert "already_attempted" in capsys.readouterr().out
+    world.wire.assert_called_once()
     world.write.assert_not_called()
 
 
-def test_wire_observer_retains_malformed_json(
-    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
+@pytest.fixture
+def https_reply(world: World, monkeypatch: pytest.MonkeyPatch) -> Mock:
     # Exercise the production decode branch with an entirely synthetic wire.
-    egress.mairui_get.side_effect = MAIRUI_GET
+    monkeypatch.setattr(egress, "mairui_get", MAIRUI_GET)
     address = ("192.0.2.1", 443)
     fake_socket = SimpleNamespace(
         AF_INET=2, SOCK_STREAM=1, socket=Mock(),
         getaddrinfo=Mock(return_value=[(2, 1, 0, "", address)]),
     )
-    payload = "malformed fixture " + FICTIONAL_VALUE
     fake_http = Mock()
-    fake_response = Mock(status=200)
-    fake_response.read.return_value = payload.encode()
-    fake_http.getresponse.return_value = fake_response
+    fake_http.getresponse.return_value.status = 200
     monkeypatch.setattr(egress, "socket", fake_socket)
     monkeypatch.setattr(egress, "ssl", SimpleNamespace(create_default_context=Mock()))
     monkeypatch.setattr(netguard, "register_resolved_ip", Mock())
     monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=fake_http))
+    return fake_http
+
+
+def test_wire_observer_retains_malformed_json(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    payload = "malformed fixture " + FICTIONAL_VALUE
+    https_reply.getresponse.return_value.read.return_value = payload.encode()
 
     assert world.cli("--apply") == 1
     assert "stage=response_format reason=daily_bars_payload_invalid" in capsys.readouterr().out
@@ -485,7 +497,111 @@ def test_wire_observer_retains_malformed_json(
     world.assert_no_halts()
     assert world.ledger.is_file()
     assert world.cli("--apply") == 1
-    assert fake_http.request.call_count == 1
+    https_reply.request.assert_called_once()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [101, 102, 103])
+@pytest.mark.parametrize("shape", ["integer", "decimal", "field", "message"])
+def test_http_200_wire_business_code(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str],
+    code: int, shape: str,
+) -> None:
+    payload = {
+        "integer": str(code), "decimal": f"{code}.00",
+        "field": json.dumps({"code": code}), "message": f"错误码:{code}",
+    }[shape]
+    https_reply.getresponse.return_value.read.return_value = payload.encode()
+
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    signal = {101: "quota", 102: "invalid", 103: "ip_limited"}[code]
+    assert f"stage=upstream_response reason=daily_bars_{signal}" in output
+    assert "stage=response_format" not in output
+    if code == 102:
+        assert world.licence_status == "invalid"
+        assert data_licence_events in world.writes
+        assert world.paused is None
+    elif code == 101:
+        cfg = world.settings.business.ingest.licences
+        assert world.paused == next_quota_resume(NOW, cfg.quota_resume_at)
+    else:
+        assert world.paused is not None
+        assert world.paused > NOW
+        assert data_licence_events in world.writes
+    if shape in {"integer", "decimal"}:
+        assert classify(200, json.loads(payload, parse_float=Decimal)) == signal
+    world.assert_no_halts()
+    assert (world.out / se1.RESPONSE).is_file()
+    assert world.ledger.is_file()
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("depth", "leaf"), [(2000, "0"), (10000, "103")])
+def test_http_200_undecodable_nesting_stays_in_response_format(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], depth: int, leaf: str,
+) -> None:
+    payload = "[" * depth + leaf + "]" * depth
+    https_reply.getresponse.return_value.read.return_value = payload.encode()
+
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    receipt = world.out / se1.RESPONSE
+    assert "stage=response_format" in output
+    assert receipt.is_file()
+    assert "stage=receipt_write" not in output
+    assert "se1_failed_no_retry" not in output
+    assert "sent=1" in output
+    content = receipt.read_bytes()
+    recovered = json.loads(content)
+    if isinstance(recovered, str):
+        assert recovered == payload
+    else:
+        assert content == payload.encode() + b"\n"
+    meta = json.loads((world.out / se1.RESPONSE_META).read_bytes())
+    assert meta["sha256"] == hashlib.sha256(content).hexdigest()
+    assert meta["fetched_at"] == NOW.isoformat()
+    assert world.ledger.is_file()
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    assert not world.writes
+    world.write.assert_not_called()
+
+
+def test_http_200_daily_bar_values_are_not_business_codes(
+    world: World, https_reply: Mock,
+) -> None:
+    row = {"t": str(DAY), "o": 102, "h": 103, "l": 101, "c": 102, "v": 103, "a": 101, "sf": 0}
+    https_reply.getresponse.return_value.read.return_value = json.dumps([row]).encode()
+
+    assert world.cli("--apply") == 0
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == [row]
+    world.write.assert_called_once()
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    assert not world.writes
+
+
+def test_deep_decoded_response_receipt_is_redacted(
+    world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
+    body: object = {"authorization": "fixture only", "echo": FICTIONAL_VALUE}
+    for _ in range(2000):
+        body = [body]
+    world.wire.return_value = 200, body
+
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    assert "stage=response_format" in output
+    assert "stage=receipt_write" not in output
+    content = (world.out / se1.RESPONSE).read_text()
+    assert content == "[" * 2000 + '{"echo":"[REDACTED]"}' + "]" * 2000 + "\n"
+    world.wire.assert_called_once()
+    world.assert_no_halts()
+    assert not world.writes
     world.write.assert_not_called()
 
 

@@ -15,7 +15,7 @@ import re
 import stat
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
@@ -27,7 +27,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
 from app.db.tables.vendor import master_vendor_batches as batches
 from app.db.tables.vendor import master_vendor_list_rows as rows
-from app.ingest.upstream import Signal, classify
+from app.ingest.upstream import Signal, classify, scalar_business_code
 from app.ingest.vault import LicenceVault, SealedLicence
 from app.master.daily_delivery import (
     APPLY,
@@ -54,22 +54,28 @@ class DailyHaltError(RuntimeError):
 def limited(status: int, body: object) -> bool:
     if status in (103, 429):
         return True
-    if isinstance(body, dict):
-        for key, value in body.items():
-            if str(key).lower() in {"code", "error_code", "status"} and (
+    pending: list[Iterator[tuple[object, object]]] = [iter(((None, body),))]
+    while pending:
+        item = next(pending[-1], None)
+        if item is None:
+            pending.pop()
+            continue
+        key, value = item
+        if isinstance(value, dict):
+            pending.append(iter(value.items()))
+        elif isinstance(value, list):
+            pending.append((None, element) for element in value)
+        else:
+            field = str(key).lower()
+            if field in {"code", "error_code", "status"} and (
                 str(value) in {"103", "429"}
                 or (isinstance(value, (int, float)) and value in (103, 429))
             ):
                 return True
-            if (
-                isinstance(value, (dict, list)) or str(key).lower() in {"error", "msg", "message"}
-            ) and limited(200, value):
+            if (key is None or field in {"error", "msg", "message"}) and isinstance(
+                value, str
+            ) and re.search(r"(?<!\d)(103|429)(?!\d)", value):
                 return True
-        return False
-    if isinstance(body, list):
-        return any(limited(200, item) for item in body)
-    if isinstance(body, str):
-        return bool(re.search(r"(?<!\d)(103|429)(?!\d)", body))
     return False
 
 
@@ -346,10 +352,15 @@ def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
     fields = body if isinstance(body, dict) else {}
     message = fields.get("error", fields.get("message", fields.get("msg", body)))
     message = message.strip().lower() if isinstance(message, str) else ""
-    value = str(fields.get("error_code", fields.get("code", "")))
+    raw_code = fields.get("error_code", fields.get("code", ""))
+    value = "" if isinstance(raw_code, (dict, list)) else str(raw_code)
     match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
                      r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
-    code = value if value in {"101", "102", "103"} else match[1] if match else None
+    code = scalar_business_code(body) if status == 200 else None
+    if value in {"101", "102", "103"}:
+        code = value
+    elif match:
+        code = match[1]
     if status == 102 or code == "102":
         return Signal.INVALID, code
     if status == 101 or code == "101":
@@ -377,7 +388,7 @@ def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
         return Signal.UNKNOWN_RESPONSE, code
     if status == 0:
         return Signal.NETWORK, code
-    # Business codes above require a structured field or an anchored error message.
+    # Business codes above require a top-level number, field, or anchored error message.
     return classify(status, {"error": ""} if "error" in fields else None), code
 
 

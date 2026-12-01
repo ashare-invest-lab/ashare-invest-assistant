@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
+from io import StringIO
 from pathlib import Path
 from threading import Lock
 from urllib.parse import quote
@@ -100,17 +101,7 @@ def _reserve(ledger: Path, receipt_marker: Path) -> None:
         _attempted = True
 
 
-def _receipt_json(body: object, redaction: re.Pattern[str]) -> str:
-    """Encode JSON with the original precision of JSON numbers."""
-    if isinstance(body, dict):
-        fields = (
-            f"{json.dumps(key)}:{_receipt_json(value, redaction)}"
-            for key, value in body.items()
-            if not (_SENSITIVE_FIELD.search(key) or redaction.search(key))
-        )
-        return "{" + ",".join(fields) + "}"
-    if isinstance(body, list):
-        return "[" + ",".join(_receipt_json(value, redaction) for value in body) + "]"
+def _receipt_scalar(body: object, redaction: re.Pattern[str]) -> str:
     if isinstance(body, str):
         value = "[REDACTED]" if _SENSITIVE_TEXT.search(body) else redaction.sub("[REDACTED]", body)
         return json.dumps(value)
@@ -118,6 +109,46 @@ def _receipt_json(body: object, redaction: re.Pattern[str]) -> str:
         return '"[REDACTED]"' if redaction.search(str(body)) else str(body)
     value = json.dumps(body, allow_nan=False)
     return '"[REDACTED]"' if redaction.search(value) else value
+
+
+def _receipt_items(
+    body: dict[str, object] | list[object], redaction: re.Pattern[str],
+) -> Iterator[tuple[str, object]]:
+    if isinstance(body, dict):
+        fields = (
+            (key, value) for key, value in body.items()
+            if not (_SENSITIVE_FIELD.search(key) or redaction.search(key))
+        )
+        for index, (key, value) in enumerate(fields):
+            yield ("," if index else "") + json.dumps(key) + ":", value
+    else:
+        for index, value in enumerate(body):
+            yield ("," if index else ""), value
+
+
+def _receipt_json(body: object, redaction: re.Pattern[str]) -> str:
+    """Preserve JSON number precision and redact without recursing into containers."""
+    output = StringIO()
+    pending: list[tuple[str, Iterator[tuple[str, object]]]] = [("", iter((("", body),)))]
+    while pending:
+        closing, items = pending[-1]
+        item = next(items, None)
+        if item is None:
+            output.write(closing)
+            pending.pop()
+            continue
+        prefix, value = item
+        if prefix:
+            output.write(prefix)
+        if isinstance(value, dict):
+            output.write("{")
+            pending.append(("}", _receipt_items(value, redaction)))
+        elif isinstance(value, list):
+            output.write("[")
+            pending.append(("]", _receipt_items(value, redaction)))
+        else:
+            output.write(_receipt_scalar(value, redaction))
+    return output.getvalue()
 
 
 @dataclass
@@ -181,10 +212,16 @@ def _apply_receipt(
     stops.check()
     try:
         body = receipt.load()
-    except (OSError, ValueError, RecursionError):
+    except RecursionError:
+        raise Se1RefusedError("stage=response_format reason=daily_bars_payload_invalid") from None
+    except (OSError, ValueError):
         raise Se1RefusedError("stage=receipt_read reason=response_receipt_unreadable") from None
+    if not isinstance(body, list) or any(not isinstance(row, dict) for row in body):
+        raise Se1RefusedError("stage=response_format reason=daily_bars_payload_invalid")
     try:
         bars = daily_bars.parse_history(receipt.code, receipt.day, receipt.day, body)
+    except RecursionError:
+        raise Se1RefusedError("stage=response_format reason=daily_bars_payload_invalid") from None
     except Exception:  # noqa: BLE001 - parsing diagnostics must not include response content
         raise Se1RefusedError("stage=parse_history reason=daily_bars_payload_invalid") from None
     if not bars.bars:
