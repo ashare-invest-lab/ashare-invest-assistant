@@ -11,7 +11,7 @@ from typing import Any
 
 from sqlalchemy import Connection, func, insert, or_, select, text, update
 
-from app.aggregates.market_overview import _change_pct_text
+from app.aggregates import market_overview
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account, _ledger_as_of
 from app.common.errors import AppError, ErrorCode
@@ -20,6 +20,7 @@ from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_r
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import DailyReport
 from app.schemas.enums import GapReason
@@ -58,6 +59,44 @@ def _gap(key: str, message: str) -> dict[str, str]:
     return {"key": key, "reason": "no_source", "message": message}
 
 
+def _market_gaps(
+    conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime
+) -> list[dict[str, str]]:
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    licence_id = active_licence_id(conn, user_id, now)
+    if licence_id is None:
+        breadth = "市场宽度：本人数据证书不可用"
+    else:
+        codes = [
+            market_overview._row_value(row, "code")
+            for row in market_overview._stock_rows(conn, date)
+        ]
+        eligible = len(codes)
+        bars = daily_bars.c
+        observed = conn.execute(
+            select(func.count(bars.code.distinct())).where(
+                bars.code.in_(codes),
+                bars.source == "mairui",
+                bars.source_licence_id == licence_id,
+                bars.adj_type == "none",
+                bars.trade_date == date,
+                final_daily_bar_clause(bars.trade_date, bars.fetched_at),
+                bars.fetched_at <= now,
+            )
+        ).scalar_one()
+        breadth = f"市场宽度：当日终版日线覆盖 {observed}/{eligible}"
+        if observed == eligible and eligible > 0:
+            breadth += "，已覆盖全市场，宽度汇总未接线"
+        else:
+            breadth += "，未达全市场同日汇总，暂不计算"
+    return [
+        _gap("market.breadth", breadth),
+        _gap("market.regime", "市场环境：F25/G-02 参数未批准"),
+        _gap("market.turnover_total", "成交额合计未接线"),
+    ]
+
+
 def _fill_close(
     conn: Connection,
     user_id: uuid.UUID,
@@ -77,7 +116,13 @@ def _fill_close(
     codes = sorted({stock["security_code"] for stock in stocks})
     bar_columns = daily_bars.c
     rows = conn.execute(
-        select(bar_columns.code, bar_columns.close, bar_columns.pre_close)
+        select(
+            bar_columns.code,
+            bar_columns.close,
+            bar_columns.pre_close,
+            bar_columns.amount,
+            bar_columns.trade_date,
+        )
         .where(
             bar_columns.code.in_(codes),
             bar_columns.adj_type == "none",
@@ -101,10 +146,14 @@ def _fill_close(
         pre_close: Decimal | None = bar.pre_close
         stock["close"] = format(close, "f")
         stock["change_pct"] = (
-            _change_pct_text((close - pre_close) / pre_close * 100)
+            market_overview._change_pct_text((close - pre_close) / pre_close * 100)
             if pre_close is not None and pre_close > 0
             else None
         )
+        stock["amount"] = format(bar.amount, "f") if bar.amount is not None else None
+        stock["close_trade_date"] = bar.trade_date.isoformat()
+        if stock["data_status"] == "unavailable":
+            stock["data_status"] = "partial"
     # Like account valuation, attribute these prices to the trading day's
     # Beijing close and include that timestamp only once it is visible.
     close_at = dt.datetime.combine(date, dt.time(15), BEIJING)
@@ -150,7 +199,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         row.code: row
         for row in conn.execute(select(securities).where(securities.c.code.in_(codes)))
     }
-    gaps = [_gap("market", "市场环境、宽度与现金估值基准尚未接线，不作默认推断。")]
+    market_gaps = _market_gaps(conn, user_id, date, now)
+    gaps = [_gap("market", "；".join(gap["message"] for gap in market_gaps) + "。")]
     # Both shared and per-user runs record their results under stats.users.
     owner_result = pipeline_runs.c.stats["users"][str(user_id)]
     own_analysis = conn.execute(
@@ -372,6 +422,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 "name": master[code].name if code in master else code,
                 "close": None,
                 "change_pct": None,
+                "amount": None,
+                "close_trade_date": None,
                 "data_status": "partial"
                 if suggestion or any(d["facts"] for d in dimensions)
                 else "unavailable",
@@ -419,7 +471,14 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         "date": str(date),
         "generated_at": now.isoformat(),
         "account_id": str(identifier) if identifier else None,
-        "market": {"regime": None, "regime_position_range": None, "breadth": None, "summary": []},
+        "market": {
+            "regime": None,
+            "regime_position_range": None,
+            "breadth": None,
+            "summary": [],
+            "data_status": "unavailable",
+            "gaps": market_gaps,
+        },
         "account": report_account,
         "reconciliation": reconciliation,
         "stocks": stocks,
