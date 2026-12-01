@@ -200,6 +200,7 @@ tests:
   - {"file": "tests/backend/unit/test_tb213_realtime_collect.py", "group": "parallel", "keywords": ["fake transport and synthetic rows", "calendar/session gates", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_be3_sse.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "AIA_TEST_REDIS_URL or redis_url fixture", "fictional 999991.SH/999992.SH", "ASGI SSE stream", "no network"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_quote_publish.py", "group": "parallel", "keywords": ["synthetic quote and owner fixtures", "fake engine and Redis client", "no real PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_slice1_quote_publish_row_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "fictional quote literal SELECT", "SQLAlchemy Row.t"], "unverified": false}
   - {"file": "tests/backend/unit/test_rt_code_invalid.py", "group": "parallel", "keywords": ["fake transport and synthetic rows", "code validation and redacted counts", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_rt_code_invalid_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "mocked HTTPS", "synthetic Q2 quotes"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb221_ingest_realtime.py", "group": "parallel", "keywords": ["fake realtime task and ingest heartbeat gate", "no real PG/Redis/network"], "unverified": false}

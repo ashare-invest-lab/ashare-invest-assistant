@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import redis
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, Row, select
 
 from app.aggregates.market_overview import BEIJING, _change_pct_text, _decimal
 from app.config import Settings
@@ -24,6 +24,12 @@ from app.notify.transport import publish
 from app.schemas.enums import SecurityType
 
 log = logging.getLogger(__name__)
+
+
+def _quote_field(item: object, name: str) -> object:
+    if isinstance(item, Row):
+        return item._mapping.get(name)
+    return getattr(item, name, None)
 
 
 def _quote_time(value: object) -> tuple[dt.datetime, str] | None:
@@ -66,17 +72,17 @@ def build_quote_data(
     items: list[dict[str, object]] = []
     times: list[tuple[dt.datetime, str]] = []
     for item in getattr(response, "items", ()) or ():
-        quote_time = _quote_time(getattr(item, "t", None))
+        quote_time = _quote_time(_quote_field(item, "t"))
         if quote_time is None or (as_of is not None and quote_time[0] > as_of):
             continue
-        price_spec = f".{ETF_PRICE_DP}f" if getattr(item, "type", None) == SecurityType.ETF else "f"
+        price_spec = f".{ETF_PRICE_DP}f" if _quote_field(item, "type") == SecurityType.ETF else "f"
         items.append(
             {
-                "security_code": getattr(item, "security_code", None),
-                "name": getattr(item, "name", None),
-                "price": _number_text(getattr(item, "price", None), price_spec),
-                "change_pct": _quote_change_pct(getattr(item, "change_pct", None)),
-                "amount": _number_text(getattr(item, "amount", None)),
+                "security_code": _quote_field(item, "security_code"),
+                "name": _quote_field(item, "name"),
+                "price": _number_text(_quote_field(item, "price"), price_spec),
+                "change_pct": _quote_change_pct(_quote_field(item, "change_pct")),
+                "amount": _number_text(_quote_field(item, "amount")),
                 "t": quote_time[1],
             }
         )
