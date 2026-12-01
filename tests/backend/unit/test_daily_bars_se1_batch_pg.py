@@ -18,6 +18,7 @@ import pytest
 from psycopg import sql
 from sqlalchemy import Connection, Engine, insert, select
 
+from app.bj_offline_volume import market_of as real_market_of
 from app.cli import daily_bars_se1_batch as batch
 from app.cli.daily_bars_se1 import RESPONSE_META, StopPaths
 from app.config import Settings
@@ -126,6 +127,10 @@ def pg_engine() -> Iterator[Engine]:
 def batch_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[Path, Path, StopPaths]:
+    monkeypatch.setattr(
+        daily_bars, "market_of",
+        lambda code: "SH" if code in {f"99999{i}" for i in range(6)} else real_market_of(code),
+    )
     ledger, receipts = tmp_path / "ledger", tmp_path / "receipts"
     ledger.mkdir()
     stops = StopPaths(tmp_path / "STOP", tmp_path / "shared-halt", tmp_path / "routine-halt")
@@ -240,7 +245,7 @@ def test_applied_rows_use_each_page_receipt_time(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     ledger, receipts, stops = batch_paths
-    other = "688001.SH"
+    other = "999991.SH"
     codes = [CODE, other]
     scope = recovery.digest(DAY, batch.TAG, {
         str(OWNER): {"codes": codes, "licence_id": str(LICENCE)},

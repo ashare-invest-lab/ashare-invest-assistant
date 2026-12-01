@@ -22,6 +22,7 @@ from sqlalchemy.sql import Select
 from sqlalchemy.sql.dml import Insert, Update
 from sqlalchemy.sql.elements import TextClause
 
+from app.bj_offline_volume import market_of as real_market_of
 from app.cli import daily_bars_se1 as se1
 from app.cli.__main__ import COMMANDS
 from app.config import Settings
@@ -32,7 +33,7 @@ from app.ingest.upstream import classify
 
 NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
 DAY = dt.date(2026, 12, 1)
-CODE = "688000.SH"  # Fictional instrument in an accepted SH code range.
+CODE = "999990.SH"
 OWNER = uuid.UUID(int=1)
 LICENCE = uuid.UUID(int=2)
 FICTIONAL_VALUE = "fake fixture value / 不是真许可"
@@ -133,6 +134,10 @@ class World:
 
 @pytest.fixture
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
+    monkeypatch.setattr(
+        daily_bars, "market_of",
+        lambda code: "SH" if code in {f"99999{i}" for i in range(6)} else real_market_of(code),
+    )
     conn = create_autospec(Connection, instance=True)
     engine = create_autospec(Engine, instance=True)
     conn.engine = engine

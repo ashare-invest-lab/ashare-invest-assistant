@@ -35,7 +35,7 @@ from tests.backend.unit.test_daily_bars_se1 import (
 DAY = recovery.DAY
 TAG = "se1b-1130"
 COMMAND = "daily-bars-se1-batch"
-CODES = [f"68800{i}.SH" for i in range(6)]
+CODES = [f"99999{i}.SH" for i in range(6)]
 A, B, C, OTHER = CODES[:4]
 FIXTURE_DETAIL = "error detail must stay out of CLI output"
 
