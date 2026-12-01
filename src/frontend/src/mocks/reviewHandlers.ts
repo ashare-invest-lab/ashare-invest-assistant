@@ -132,19 +132,26 @@ export const reviewHandlers = [
     const currentVersionNo = review.current_version_no;
     if (!previous || currentVersionNo === null) return validation('base_version_no', '复盘没有当前版本');
     if (body.base_version_no !== currentVersionNo) return conflict(currentVersionNo);
+    if (!body.plan_id && !body.security_code) return validation('plan_id', '计划或证券至少填一项');
+    if (!body.period_start || !body.period_end || body.period_start > body.period_end) return validation('period_start', '起止日期必须有序');
     const version: ReviewVersion = {
       ...previous,
       id: `${review.id}-version-${currentVersionNo + 1}`,
       version_no: currentVersionNo + 1,
-      plan_version_ids: body.plan_version_ids ?? previous.plan_version_ids,
-      trade_ids: body.trade_ids ?? previous.trade_ids,
-      lessons: body.lessons ?? previous.lessons,
-      tags: body.tags ?? previous.tags,
-      attribution: { ...previous.attribution, judgement: body.judgement ?? previous.attribution.judgement },
+      plan_version_ids: body.plan_version_ids ?? [],
+      trade_ids: body.trade_ids ?? [],
+      lessons: body.lessons ?? null,
+      tags: body.tags ?? [],
+      attribution: { ...previous.attribution, judgement: body.judgement ?? [] },
+      outcome_metrics: emptyMetrics(body.period_start, body.period_end),
       created_at: now,
     };
     const updated: ReviewDetail = {
       ...review,
+      plan_id: body.plan_id ?? null,
+      security_code: body.security_code ?? null,
+      period_start: body.period_start,
+      period_end: body.period_end,
       current_version_no: version.version_no,
       current_version: version,
       data_status: version.data_status,

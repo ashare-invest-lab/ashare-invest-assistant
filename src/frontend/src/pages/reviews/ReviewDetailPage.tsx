@@ -1,9 +1,10 @@
-import { Button, Select, Tag } from 'antd';
+import { Button, Input, Select, Tag } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
+import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useCreateReviewVersion, useReview, useReviewVersions } from '../../api/reviewQueries';
 import type { DataStatus } from '../../api/enums';
-import type { Evidence, Gap, ReviewCreate, ReviewVersion } from '../../api/types';
+import type { Evidence, Gap, ReviewDetail, ReviewVersion } from '../../api/types';
 import { ApiError } from '../../api/client';
 import { DataStatusTag, ErrorBox, Loading } from '../../components/common';
 import { EvidenceChips } from '../../components/EvidenceChips';
@@ -67,19 +68,80 @@ function EvidenceBlock({ evidence }: { evidence: Evidence[] }) {
   );
 }
 
-function versionBody(review: { plan_id: string | null; security_code: string | null; period_start: string; period_end: string }, version: ReviewVersion, baseVersionNo: number): ReviewCreate & { base_version_no: number } {
-  return {
-    base_version_no: baseVersionNo,
-    plan_id: review.plan_id,
-    security_code: review.security_code,
-    period_start: review.period_start,
-    period_end: review.period_end,
-    plan_version_ids: version.plan_version_ids,
-    trade_ids: version.trade_ids,
-    lessons: version.lessons,
-    tags: version.tags,
-    judgement: version.attribution.judgement,
+const normalizeLessons = (value: string | null) => value?.trim() ? value : null;
+const parseTags = (value: string) => [...new Set(value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean))];
+
+function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review: ReviewDetail; shownVersionNo: number | null; selectVersion: (versionNo: number) => void }) {
+  const [draft, setDraft] = useState<{ baseVersionNo: number; lessons: string; tags: string } | null>(null);
+  const saveVersion = useCreateReviewVersion(review.id);
+  const { current_version: current, current_version_no: currentNo } = review;
+  const openDraft = () => {
+    if (!current || currentNo === null) return;
+    saveVersion.reset();
+    setDraft({ baseVersionNo: currentNo, lessons: current.lessons ?? '', tags: current.tags.join(', ') });
   };
+
+  if (!draft) return <Button size="small" onClick={openDraft} disabled={!current || currentNo === null} data-testid="review-edit-version">修订当前版</Button>;
+
+  const lessons = normalizeLessons(draft.lessons);
+  const tags = parseTags(draft.tags);
+  const currentTags = parseTags(current?.tags.join(', ') ?? '');
+  const changed = lessons !== normalizeLessons(current?.lessons ?? null)
+    || tags.length !== currentTags.length || tags.some((tag, i) => tag !== currentTags[i]);
+  const tooManyTags = tags.length > 50;
+  // A background refetch can advance the current version while the draft is open.
+  const baseChanged = draft.baseVersionNo !== currentNo;
+  const saveError = saveVersion.error;
+  const conflictVersion = baseChanged && !saveVersion.isPending ? currentNo
+    : saveError instanceof ApiError && saveError.status === 409 && saveError.code === 'VERSION_CONFLICT' && typeof saveError.details?.current_version_no === 'number'
+      ? saveError.details.current_version_no : null;
+  const canSubmit = current && currentNo !== null && !baseChanged && changed && !tooManyTags && !saveVersion.isPending;
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+    saveVersion.mutate({
+      base_version_no: currentNo,
+      plan_id: review.plan_id,
+      security_code: review.security_code,
+      period_start: review.period_start,
+      period_end: review.period_end,
+      plan_version_ids: current.plan_version_ids,
+      trade_ids: current.trade_ids,
+      judgement: current.attribution.judgement,
+      lessons,
+      tags,
+    }, {
+      onSuccess: (updated) => {
+        setDraft(null);
+        if (updated.current_version_no !== null) selectVersion(updated.current_version_no);
+      },
+    });
+  };
+
+  return (
+    <form onSubmit={submit} data-testid="review-version-draft" style={{ display: 'grid', gap: 8, maxWidth: 620, marginTop: 12 }}>
+      <div className="small muted" data-testid="review-version-draft-base">
+        将以当前第 {draft.baseVersionNo} 版为底修订{shownVersionNo !== null && shownVersionNo !== draft.baseVersionNo ? `（你正在看第 ${shownVersionNo} 版，历史版不会被修改）` : ''}
+      </div>
+      <label>
+        复盘笔记
+        <Input.TextArea aria-label="复盘笔记" rows={4} maxLength={5000} value={draft.lessons} disabled={saveVersion.isPending}
+          onChange={(event) => setDraft({ ...draft, lessons: event.target.value })} />
+      </label>
+      <label>
+        标签
+        <Input aria-label="标签" placeholder="用逗号分隔" value={draft.tags} status={tooManyTags ? 'error' : undefined}
+          aria-describedby={tooManyTags ? 'review-version-tags-limit' : undefined} disabled={saveVersion.isPending}
+          onChange={(event) => setDraft({ ...draft, tags: event.target.value })} />
+      </label>
+      {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
+      {conflictVersion !== null ? <div className="small error-box" role="alert" data-testid="review-version-save-error">保存失败：当前已是第 {conflictVersion} 版，请重新加载。</div> : saveError ? <ErrorBox error={saveError} prefix="保存新版本失败" /> : null}
+      <div style={{ display: 'flex', gap: 8 }}>
+        <Button type="primary" htmlType="submit" loading={saveVersion.isPending} disabled={!canSubmit} data-testid="review-version-submit">提交新版本</Button>
+        <Button onClick={() => setDraft(null)} disabled={saveVersion.isPending} data-testid="review-version-cancel">取消</Button>
+      </div>
+    </form>
+  );
 }
 
 export function ReviewDetailPage() {
@@ -88,7 +150,6 @@ export function ReviewDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const review = useReview(id);
   const versions = useReviewVersions(id);
-  const saveVersion = useCreateReviewVersion(id);
   if (review.isPending) return <div className="page-scroll page" data-testid="review-detail"><Loading /></div>;
   if (review.isError || !review.data) {
     const notFound = review.error instanceof ApiError && review.error.status === 404;
@@ -96,12 +157,14 @@ export function ReviewDetailPage() {
   }
   const r = review.data;
   const evidence = r.evidence ?? [];
-  const allVersions = versions.items.length ? versions.items : (r.current_version ? [r.current_version] : []);
-  const defaultNo = r.current_version && allVersions.some((v) => v.version_no === r.current_version_no) ? r.current_version_no : allVersions[0]?.version_no ?? null;
+  const currentVersion = r.current_version;
+  const allVersions = currentVersion && !versions.items.some((v) => v.version_no === currentVersion.version_no)
+    ? [currentVersion, ...versions.items] : versions.items;
+  const defaultNo = currentVersion?.version_no ?? allVersions[0]?.version_no ?? null;
   const requestedNo = Number(searchParams.get('version'));
   const queryNo = Number.isInteger(requestedNo) && requestedNo > 0 ? requestedNo : null;
-  const shownNo = queryNo ?? defaultNo;
-  const version = allVersions.find((v) => v.version_no === shownNo) ?? r.current_version;
+  const version = allVersions.find((v) => v.version_no === (queryNo ?? defaultNo)) ?? currentVersion;
+  const shownNo = version?.version_no ?? null;
   const selectVersion = (versionNo: number) => {
     const next = new URLSearchParams(searchParams);
     next.set('version', String(versionNo));
@@ -109,14 +172,6 @@ export function ReviewDetailPage() {
   };
   const planVersionId = version?.plan_version_ids[0];
   const planHref = r.plan_id ? `/plans/${encodeURIComponent(r.plan_id)}${planVersionId ? `?plan_version_id=${encodeURIComponent(planVersionId)}` : ''}` : null;
-  const currentVersion = r.current_version;
-  const saveError = saveVersion.error;
-  const conflictVersion = saveError instanceof ApiError && saveError.code === 'VERSION_CONFLICT' && typeof saveError.details?.current_version_no === 'number'
-    ? saveError.details.current_version_no : null;
-  const save = () => {
-    if (!currentVersion || r.current_version_no === null) return;
-    saveVersion.mutate(versionBody(r, currentVersion, r.current_version_no));
-  };
   return (
     <div className="page-scroll page" data-testid="review-detail">
       <div className="detail-head"><Button size="small" icon={<ArrowLeftOutlined />} onClick={() => navigate('/reviews')}>复盘列表</Button><h2 className="page-title" style={{ margin: 0 }}>{r.name ?? '复盘详情'}</h2><DataStatusTag status={r.data_status} asOf={r.data_as_of} gaps={r.gaps} /></div>
@@ -137,8 +192,7 @@ export function ReviewDetailPage() {
       <section className="panel" data-testid="review-versions">
         <div className="panel-head"><span className="panel-title">版本</span><Select aria-label="复盘版本" value={shownNo ?? undefined} placeholder="选择版本" loading={versions.isPending} style={{ width: 140 }} options={allVersions.map((v) => ({ value: v.version_no, label: `第 ${v.version_no} 版` }))} onChange={(v: number) => selectVersion(v)} /></div>
         {allVersions.map((v) => <Button key={v.version_no} size="small" type={v.version_no === shownNo ? 'primary' : 'default'} onClick={() => selectVersion(v.version_no)} data-testid={`review-version-${v.version_no}`}>第 {v.version_no} 版 · {fmtTime(v.created_at)}</Button>)}
-        <Button size="small" onClick={save} loading={saveVersion.isPending} disabled={!currentVersion || r.current_version_no === null} data-testid="review-save-version">保存为新版本</Button>
-        {conflictVersion !== null ? <div className="small error-box" role="alert" data-testid="review-version-save-error">保存失败：当前已是第 {conflictVersion} 版，请重新加载。</div> : saveError ? <ErrorBox error={saveError} prefix="保存新版本失败" /> : null}
+        <ReviewVersionEditor key={r.id} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
       </section>
       <section className="panel" data-testid="review-timeline"><div className="panel-head"><span className="panel-title">时间线</span></div>{r.timeline.length ? r.timeline.map((item, i) => { const label = labelOf(TIMELINE_LABELS, item.kind); return <div key={`${item.at}-${i}`} className="small"><span className={label ? undefined : 'muted'}>{label ?? '未知'}</span> · {fmtTime(item.at)}{item.version_no ? ` · 第 ${item.version_no} 版` : ''}{item.evidence_ids.length ? <> · <EvidenceChips ids={item.evidence_ids} evidence={evidence} /></> : null}</div>; }) : <span className="muted small">暂无时间线。</span>}</section>
     </div>
