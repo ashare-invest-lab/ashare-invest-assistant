@@ -34,6 +34,7 @@ from app.master.mairui_snapshot import (
 from app.master.sync import BEIJING
 from app.master.vendor import licence_available
 from app.reports.service import covered
+from app.schemas.enums import DataLicenceTier
 
 AUTHORIZATION = Path("/run/aia/receipts/mairui-daily.json")
 STREAM = "ingest:requests"
@@ -49,6 +50,14 @@ def live_budget_issue(cap: int) -> str | None:
 
 
 @dataclass(frozen=True)
+class VerifiedTierFrequency:
+    """Supplier rate for a named tier, verified by the enclosing N0 reference."""
+
+    tier: DataLicenceTier
+    per_minute: int
+
+
+@dataclass(frozen=True)
 class DailyQuota:
     """N0 evidence supplied separately from authorization to collect."""
 
@@ -57,6 +66,7 @@ class DailyQuota:
     remaining: int | None
     reference: str
     frequency_only: bool = False
+    verified_frequency: VerifiedTierFrequency | None = None
 
 
 @dataclass(frozen=True)
@@ -92,24 +102,29 @@ def list_budget(
     tier_cap = getattr(licences.tier_per_minute, row.tier, None) if licences and row else None
     if tier_cap is not None and row is not None and row.per_minute_limit_override is not None:
         tier_cap = min(tier_cap, row.per_minute_limit_override)
-    quota = grant.daily_quota
+    requested_quota = grant.daily_quota
+    quota = requested_quota
     if quota is not None and (quota.trade_date != day or not quota.reference.strip()):
         quota = None
     bounds: dict[str, int | None] = {"licence_tier": tier_cap}
     mode = "unverified"
-    if quota is not None and quota.frequency_only:
-        # Confirmed frequency-only tiers have no daily balance to derive from the rate.
-        if quota.upstream_day_allowance is None and quota.remaining is None:
-            mode = "frequency_only"
-        else:
-            bounds["upstream_daily_terms"] = None
+    if requested_quota is not None and requested_quota.frequency_only:
+        frequency = quota.verified_frequency if quota else None
+        bounds["verified_tier_frequency"] = (
+            frequency.per_minute
+            if frequency is not None and row is not None and frequency.tier == row.tier
+            else None
+        )
+        if quota is not None:
+            if quota.upstream_day_allowance is None and quota.remaining is None:
+                mode = "frequency_only"
+            else:
+                bounds["upstream_daily_terms"] = None
     else:
         if quota is not None:
             mode = "daily"
-        remaining = quota.remaining if quota else None
-        allowance = quota.upstream_day_allowance if quota else None
-        bounds["upstream_day_allowance"] = allowance if allowance is not None else remaining
-        bounds["remaining"] = remaining
+        bounds["upstream_day_allowance"] = quota.upstream_day_allowance if quota else None
+        bounds["remaining"] = quota.remaining if quota else None
     unknown = tuple(
         name
         for name, value in bounds.items()

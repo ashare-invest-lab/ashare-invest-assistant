@@ -48,6 +48,7 @@ from app.master.mairui_snapshot import (
     read_flags,
 )
 from app.master.sync import BEIJING
+from app.schemas.enums import DataLicenceTier
 from app.strategy.horizon import inputs as horizon_inputs
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -334,7 +335,7 @@ def test_concurrent_request_reuses_the_same_batch_and_parent(
 
 
 @pytest.mark.parametrize(
-    ("allowance", "remaining", "expected"), [(1, 3, 1), (3, 2, 2), (None, 2, 2), (None, None, 0)]
+    ("allowance", "remaining", "expected"), [(1, 3, 1), (3, 2, 2), (None, 2, 0), (None, None, 0)]
 )
 @pytest.mark.parametrize("entry", ["outbox", "collector"])
 def test_insufficient_cap_records_reason_and_never_calls_upstream(
@@ -366,6 +367,167 @@ def test_insufficient_cap_records_reason_and_never_calls_upstream(
     assert all(item["cap"] == expected for item in batch.datasets)
 
 
+@pytest.mark.parametrize(
+    ("allowance", "remaining", "frequency_only", "unknown"),
+    [
+        pytest.param(None, 3, False, "upstream_day_allowance", id="missing-day-allowance"),
+        pytest.param(3, None, False, "remaining", id="missing-remaining"),
+        pytest.param(None, None, True, "verified_tier_frequency", id="frequency-config-only"),
+    ],
+)
+@pytest.mark.parametrize("entry", ["outbox", "collector"])
+def test_missing_budget_evidence_never_calls_upstream(
+    world: World,
+    allowance: int | None,
+    remaining: int | None,
+    frequency_only: bool,
+    unknown: str,
+    entry: str,
+) -> None:
+    world.grant = replace(
+        world.grant,
+        daily_quota=daily.DailyQuota(
+            DAY, allowance, remaining, "synthetic-n0", frequency_only=frequency_only
+        ),
+    )
+    bid = world.open_batch()
+    if entry == "outbox":
+        assert world.publish() == 1
+    result = world.collect(bid)
+    batch, parent = world.read_batch(bid)
+    assert world.wire == [], (parent.stats.get("cap"), parent.stats.get("budget_unverified"))
+    assert result == ("noop" if entry == "outbox" else "failed")
+    assert not world.queue.messages
+    assert batch.status == "failed" and batch.error_code == "daily_list_budget_below_complete"
+    assert parent.stats["cap"] == 0
+    assert parent.stats["budget_unverified"] == [unknown]
+    assert parent.stats["attempted"] == []
+
+
+@pytest.mark.parametrize("has_tier", [True, False], ids=["tier-present", "tier-absent"])
+@pytest.mark.parametrize(
+    ("mode", "allowance", "remaining", "unknown_with_tier"),
+    [
+        pytest.param("daily", None, None, {"upstream_day_allowance", "remaining"}, id="D00"),
+        pytest.param("daily", None, 3, {"upstream_day_allowance"}, id="D01"),
+        pytest.param("daily", 3, None, {"remaining"}, id="D10"),
+        pytest.param("daily", 3, 3, set(), id="D11"),
+        pytest.param("default", None, None, {"verified_tier_frequency"}, id="F00"),
+        pytest.param(
+            "default", None, 3, {"verified_tier_frequency", "upstream_daily_terms"}, id="F01"
+        ),
+        pytest.param(
+            "default", 3, None, {"verified_tier_frequency", "upstream_daily_terms"}, id="F10"
+        ),
+        pytest.param(
+            "default", 3, 3, {"verified_tier_frequency", "upstream_daily_terms"}, id="F11"
+        ),
+        pytest.param("verified", None, None, set(), id="V00"),
+        pytest.param("verified", None, 3, {"upstream_daily_terms"}, id="V01"),
+        pytest.param("verified", 3, None, {"upstream_daily_terms"}, id="V10"),
+        pytest.param("verified", 3, 3, {"upstream_daily_terms"}, id="V11"),
+    ],
+)
+def test_budget_evidence_matrix(
+    world: World,
+    mode: str,
+    allowance: int | None,
+    remaining: int | None,
+    unknown_with_tier: set[str],
+    has_tier: bool,
+) -> None:
+    frequency = daily.VerifiedTierFrequency(DataLicenceTier.FREE, 3) if mode == "verified" else None
+    world.grant = replace(
+        world.grant,
+        daily_quota=daily.DailyQuota(
+            DAY,
+            allowance,
+            remaining,
+            "synthetic-n0",
+            frequency_only=(mode != "daily"),
+            verified_frequency=frequency,
+        ),
+    )
+    bid = world.open_batch()
+    expected_unknown = set(unknown_with_tier)
+    if not has_tier:
+        # Lose the eligible tier after request, before the outbox makes its budget decision.
+        with world.engine.begin() as conn:
+            conn.execute(
+                update(user_data_licences)
+                .where(user_data_licences.c.id == world.grant.licence_id)
+                .values(deleted_at=AT, ciphertext=None, licence_hmac=None)
+            )
+        expected_unknown.add("licence_tier")
+        if mode != "daily":
+            expected_unknown.add("verified_tier_frequency")
+
+    assert world.publish() == 1
+    assert len(world.queue.messages) == (0 if expected_unknown else 1)
+    result = world.collect(bid)
+    batch, parent = world.read_batch(bid)
+    assert set(parent.stats["budget_unverified"]) == expected_unknown
+    if expected_unknown:
+        assert result == "noop"
+        assert batch.status == "failed" and batch.error_code == "daily_list_budget_below_complete"
+        assert parent.stats["cap"] == 0 and parent.stats["attempted"] == []
+        assert world.wire == []
+    else:
+        assert result == batch.status == "fetched"
+        assert parent.stats["cap"] == 3 and parent.stats["budget_reference"] == "synthetic-n0"
+        assert world.wire == parent.stats["attempted"] == list(daily.LISTS)
+
+
+@pytest.mark.parametrize(
+    ("tier", "verified_limit", "local_limit", "day", "reference", "expected_cap"),
+    [
+        pytest.param(None, None, 10, DAY, "synthetic-n0", 0, id="override-is-not-evidence"),
+        pytest.param(DataLicenceTier.TRIAL, 10, 10, DAY, "synthetic-n0", 0, id="wrong-tier"),
+        pytest.param(DataLicenceTier.FREE, 10, 10, DAY, " ", 0, id="blank-reference"),
+        pytest.param(DataLicenceTier.FREE, 10, 10, PREVIOUS, "synthetic-n0", 0, id="stale-proof"),
+        pytest.param(
+            DataLicenceTier.FREE, 2, 10, DAY, "synthetic-n0", 2, id="verified-limit-lower"
+        ),
+        pytest.param(DataLicenceTier.FREE, 10, 2, DAY, "synthetic-n0", 2, id="local-limit-lower"),
+    ],
+)
+def test_frequency_only_requires_matching_supplier_rate(
+    world: World,
+    tier: DataLicenceTier | None,
+    verified_limit: int | None,
+    local_limit: int,
+    day: dt.date,
+    reference: str,
+    expected_cap: int,
+) -> None:
+    frequency = (
+        daily.VerifiedTierFrequency(tier, verified_limit)
+        if tier is not None and verified_limit is not None
+        else None
+    )
+    world.grant = replace(
+        world.grant,
+        daily_quota=daily.DailyQuota(
+            day, None, None, reference, frequency_only=True, verified_frequency=frequency
+        ),
+    )
+    with world.engine.begin() as conn:
+        conn.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == world.grant.licence_id)
+            .values(per_minute_limit_override=local_limit)
+        )
+    bid = world.open_batch()
+    assert world.publish() == 1
+    assert world.collect(bid) == "noop"
+    batch, parent = world.read_batch(bid)
+    assert batch.error_code == "daily_list_budget_below_complete"
+    assert parent.stats["cap"] == expected_cap
+    expected_unknown = [] if expected_cap else ["verified_tier_frequency"]
+    assert parent.stats["budget_unverified"] == expected_unknown
+    assert world.wire == [] and not world.queue.messages
+
+
 def test_local_licence_rate_is_also_a_cap(world: World) -> None:
     with world.engine.begin() as conn:
         conn.execute(
@@ -392,7 +554,14 @@ def test_tick_three_calls_share_one_bucket_and_replayed_messages_do_not_send(
     if frequency_only:
         world.grant = replace(
             world.grant,
-            daily_quota=daily.DailyQuota(DAY, None, None, "synthetic-n0", frequency_only=True),
+            daily_quota=daily.DailyQuota(
+                DAY,
+                None,
+                None,
+                "synthetic-n0",
+                frequency_only=True,
+                verified_frequency=daily.VerifiedTierFrequency(DataLicenceTier.FREE, 3),
+            ),
         )
 
     real = daily_lists.process
