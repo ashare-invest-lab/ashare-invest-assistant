@@ -45,35 +45,64 @@ _AUDIT_692_693 = (
 )
 
 
-@pytest.mark.parametrize(
-    ("line", "blocked"),
-    [
-        (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/"), False),
-        (_s1_url("api", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
-        (_s1_url("pro", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
-        (_s1_url("www", "/hsdata/ABCDEFGHIJKLMNOPQRST"), True),
-        (_AUDIT_692_693, False),
-        (
-            _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
-            + " licence="
-            + "ABCDEF0123456789ABCD",
-            True,
-        ),
-        (_s1_url("WWW", "/NEWS/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), False),
-    ],
-    ids=[
-        "公开文档",
-        "api 主机",
-        "pro 主机",
-        "www 非 news",
-        "审计 692/693 原文",
-        "其它 S1 不豁免",
-        "大小写与无斜杠",
-    ],
-)
+_S1_NEWS_CASES = [
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/"), False),
+    (_s1_url("api", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
+    (_s1_url("pro", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
+    (_s1_url("www", "/hsdata/ABCDEFGHIJKLMNOPQRST"), True),
+    (_AUDIT_692_693, False),
+    (
+        _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
+        + " licence="
+        + "ABCDEF0123456789ABCD",
+        True,
+    ),
+    (_s1_url("WWW", "/NEWS/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), False),
+]
+
+
+@pytest.mark.parametrize(("line", "blocked"), _S1_NEWS_CASES)
 def test_s1_public_news_scope(line: str, blocked: bool) -> None:
     findings = ss.scan_blob("docs/example.md", line.encode(), NO_SNAP, ALLOW)
     assert any(f.rule == "S1" and f.level == ss.BLOCK for f in findings) is blocked
+
+
+def test_s1_public_news_scope_gitleaks(tmp_path: Path) -> None:
+    gl = gitleaks_bin()
+    if gl is None:
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    for index, (line, blocked) in enumerate(_S1_NEWS_CASES):
+        repo = tmp_path / str(index)
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        write(repo, "docs/example.md", line + "\n")
+        commit_all(repo)
+        report = tmp_path / f"{index}.json"
+        subprocess.run(
+            [
+                gl,
+                "git",
+                str(repo),
+                "--no-banner",
+                "-c",
+                str(REPO / ".gitleaks.toml"),
+                "--ignore-gitleaks-allow",
+                "--log-opts=--all",
+                "-f",
+                "json",
+                "-r",
+                str(report),
+                "--exit-code",
+                "0",
+                "-l",
+                "error",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        findings = json.loads(report.read_text())
+        assert any(f["RuleID"].startswith("S1-") for f in findings) is blocked
 
 
 def test_every_rule_has_positive_and_negative() -> None:
