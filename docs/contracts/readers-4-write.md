@@ -173,6 +173,33 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 
 涉及日线收盘的依赖按该行交易日北京时间 15:00 检查 `fetched_at`，同时满足查询时点及日快照 `FINAL_AFTER` 17:10。见 `docs/threat-model.md:41`、`src/backend/app/marketdata/quotes_read.py:58`、`src/backend/app/marketdata/daily_finality.py:11`。
 
+### 2.4 逐步证据表
+
+对照 `team/reports/G-BE-READERS-4-contract.md:71`（资金流可见证据）与 `team/reports/G-BE-READERS-4-contract.md:72`（财务可见证据）。四表写入链共六步；「账本」指 §1.2 拟议的批次表、回执表和覆盖登记（下称 batch / receipt / coverage），列名为本方案拟议名。实现侧（PR #625 @ea8289e3、PR #626 @9523486b）目前只有读方，写入链六步中前五步**尚无实现**，读方经 `VersionSource` 适配层取版本，默认返回空（`src/backend/app/marketdata/owned_readers.py:272`–`:286` @9523486b）。
+
+| 步骤 | 取得时间证据（列／账本） | 授权归属证据（列／在哪核当前 active 证书） | 修订证据（版本号／是否变更／旧版在哪） | 缺该证据时读方处理 |
+| --- | --- | --- | --- | --- |
+| ① 取数 | receipt：`requested_at`、`received_at`（发前登记尝试、收件固化）；版本行 `fetched_at` = 该回执 `received_at` | receipt、batch：`source`、`source_licence_id`；发请求前由采集器按授权计划核 `app.user_data_licences` 当前 active（同 `active_licence_id`），不取任务传参 | receipt 存原始响应摘要（`raw_hash`）；本步不产生版本 | 无回执或回执未固化 → 该行不可读（拒读，计缺口 `no_source`） |
+| ② 解析／换算 | 版本行 `fetched_at` 沿用①；`first_seen_at`（无前序可信观察时 = `fetched_at`） | 版本行继承回执的 `source`、`source_licence_id`（复合 FK 对齐 receipt） | 规范化版本号 `normalization_version`、原始单位证据引用；入库**只换算一次**为元／股 | 单位未证 → 规范化列为 `NULL`，读方该字段返回 `null` 并计「单位待核」缺口；不在读方换算 |
+| ③ upsert | `ingested_at`（耐久入库时刻）；`available_at`／`available_from` = max(可证源发布时刻, `fetched_at`, `first_seen_at`, `ingested_at`, 表业务门槛) | 提交前再核一次证书仍为 active 且未撤销；`(source, source_licence_id)` 为业务键首列 | `revision`、`payload_hash`、`observation_key`；同内容复用、不增版本 | 缺 `ingested_at` 或可见时点 → 拒读该版本（`team/reports/G-BE-READERS-4-contract.md:71`：缺证即排除） |
+| ④ 修订版本 | 新版本独立 `fetched_at`／`available_at`；旧版时间不移动 | 修订须同证书；换证即新批次 | `revision+1`，资金流 `is_final`／`is_correction`／`finality_receipt_id`，财务 `is_restated`／`supersedes_id`，公告修订／撤回标记；旧版原行保留在同一版本表 | 新版 `available_at > 截止` → 读方用截止前最新旧版；同键同排序键两版冲突 → 该日／该期计冲突缺口，不回退旧值 |
+| ⑤ 停采／暂停 | receipt：结果码、`paused_at`、未发余项；共享暂停记录（t692／#590 共享链路） | 暂停按证书生效；102 停用证书 → 后续读按无 active 证书处理 | 不产生版本；部分成功只登记可证子范围的 coverage | 覆盖未登记的日／期 → `null` + 缺口，不当 0；读方不触发重采 |
+| ⑥ 读方可见 | 读方只认版本行 `available_at <= 截止` 且 `fetched_at <= 截止`；资金流另要求 `fetched_at >= 交易日北京 15:00` | 读方每次按认证用户与请求时刻解析当前 active 证书（`ReadScope.for_owner`，`src/backend/app/marketdata/owned_readers.py:36` @9523486b），存储层按 `source_licence_id` 精确过滤 | 取截止前最新可见版本（§4.4 PIT） | 无 active 证书 → `data_licence_unavailable`；有证无合格行 → `no_source`；他人／旧证书／无归属行 → 拒读 |
+
+### 2.5 契约与实现差异（PR #625 / #626）
+
+| # | 契约（本文） | 实现（文件:行 @9523486b，除注明外） | 处理归属 |
+| --- | --- | --- | --- |
+| X1 | 列名 `source text`、`source_licence_id uuid` | 版本对象用 `provider: DataProvider`、`licence_id`（`owned_readers.py:229`、`owned_readers.py:234`） | 归后端：`VersionSource` 适配层把存储列映射为对象字段即可，契约列名不改 |
+| X2 | 版本号 `revision int`；PIT 按 `available_at DESC, revision DESC` 取最新 | 只有 `version_id: str`；资金流按 `(trade_date, first_seen_at)`、财务按 `(announce_date, first_seen_at)` 排序取最新（`owned_readers.py:555`、`owned_readers.py:714`） | 归后端：排序键改为 `(available_at, revision)`，并保留同键并列即冲突缺口的做法 |
+| X3 | 入库只换算一次，读方不换算 | 读方接受 `wan_yuan` 并 ×10⁴ 转元（`owned_readers.py:401`–`:409`） | 归后端：换算移到写入链②，读方只收 `yuan`，其它单位一律「单位待核」 |
+| X4 | 财务版本带 `fetched_at`、`ingested_at`、`supersedes_id`、`revision` | `FinancialVersion` 无 `fetched_at`／`ingested_at`／`supersedes_id`（`owned_readers.py:248`–`:252`），可见时点取 `max(次开市日 09:30, first_seen_at, available_at)`（`owned_readers.py:665`） | 归后端：补字段并把 `fetched_at` 纳入 max；契约不改 |
+| X5 | 资金流可见门槛（§4.4 初稿写「不早于 15:40 候选时点」） | 读方门槛 `fetched_at >= 交易日 15:00`（`owned_readers.py:552`）；15:40 在团队契约中为暂定、未验证（`team/reports/G-BE-READERS-4-contract.md:71`） | 归契约：§4.4 已改为 15:00 硬门槛，15:40 仅作暂定更新时间（未验证） |
+| X6 | 停牌日计入窗口长度、不算有效 K，未要求停牌证据行 | 资金流版本有 `is_suspended`，须独立停牌证据（`owned_readers.py:244`、`owned_readers.py:568`） | 归契约：§1.3／§4.4 补 `is_suspended boolean`（须有停牌证据回执），无证据的无行日按缺资金流处理 |
+| X7 | 读方时点比较为「证据时刻 ≤ 截止」 | 因子守卫写成 `_visible(evidence.available_at, as_of)`、`_visible(source.fetched_at, as_of)`，参数顺序与 `_visible(as_of, *instants)`（`owned_readers.py:349`）相反，实为要求截止 ≤ 证据时刻（`src/backend/app/api/v1/security_factors.py:99`、`:118`） | 归后端：交换参数并补测试；因子 Reader 目前恒 `_unavailable`（`owned_readers.py:905`），尚未生效 |
+| X8 | 因子、公告读方按 §1.4 版本表 | `read_factors`／`read_announcements` 恒返回 `_unavailable`（`owned_readers.py:905`–`:924`） | 归后端：P2 接入，当前 fail-closed 与契约一致 |
+| X9 | 写入链①–⑤证据（batch／receipt／coverage、`ingested_at`） | 两 PR 均未实现写入链与账本 | 归后端：P1 另单实施；读方在此之前保持空来源 |
+
 ## 3. 行业与概念
 
 旧证券主数据的 `industry_codes` 已由迁移删除；本地结构核对未见专门的行业、概念归属与行情表。市场页行业、概念共用只返回空态的 `GET /api/v1/market/sector-flows`。见 `src/backend/migrations/versions/0009_t_b02y_contract_v027.py:18`、`src/backend/migrations/versions/0009_t_b02y_contract_v027.py:192`、`team/reports/G-BE-READERS-4.md:20`、`team/reports/G-BE-READERS-4.md:21`、`src/backend/app/api/v1/sector_flows.py:79`。
@@ -283,7 +310,7 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 
 | 表 | ① 读方字段及类型 | ② 业务键（同证书内） | ③ 单位 | ④ 业务门槛与修订 |
 | --- | --- | --- | --- | --- |
-| 资金流 `market.fund_flow_versions` | `code text`、`trade_date date`、`amount numeric NULL`、`main_net / super_large_net / large_net / medium_net / small_net numeric NULL`、`main_net_pct numeric NULL`、`is_final boolean`、`available_at timestamptz`、`revision int`；原始四字段 `zmbtdcje/zmbddcje/zmstdcje/zmsddcje` 作审计凭据 | `(code, trade_date)` | 金额元、`main_net_pct` 百分数（`docs/api-contract.md:710`）；麦蕊原始金额单位、分档阈值、占比分母 **未验证**（`docs/strategies/feature_spec.md:292`、U4） | 门槛：不早于交易日 15:40 候选时点（`docs/strategies/feature_spec.md:294`），15:00 前取得的只作盘中证据；定稿以独立回执追加 `is_final=true` 版，定稿后有证更正追加版本 |
+| 资金流 `market.fund_flow_versions` | `code text`、`trade_date date`、`amount numeric NULL`、`main_net / super_large_net / large_net / medium_net / small_net numeric NULL`、`main_net_pct numeric NULL`、`is_final boolean`、`is_suspended boolean`、`available_at timestamptz`、`revision int`；原始四字段 `zmbtdcje/zmbddcje/zmstdcje/zmsddcje` 作审计凭据 | `(code, trade_date)` | 金额元、`main_net_pct` 百分数（`docs/api-contract.md:710`）；麦蕊原始金额单位、分档阈值、占比分母 **未验证**（`docs/strategies/feature_spec.md:292`、U4） | 门槛：`fetched_at >= 交易日北京 15:00`，15:00 前取得的只作盘中证据；15:40 为暂定更新时间（`docs/strategies/feature_spec.md:294`），**未验证**；停牌日以 `is_suspended=true` 版本并附停牌证据回执表示；定稿以独立回执追加 `is_final=true` 版，定稿后有证更正追加版本 |
 | 财务 `market.financial_report_versions` | `code text`、`report_type text`（`balance/income/cashflow/pershareindex`）、`period_end date`、`report_period text`、`announce_date date`、`available_from timestamptz`、`is_restated boolean`、`supersedes_id uuid NULL`、规范化分量 `numeric NULL`、`currency text NULL`、`amount_unit text NULL`、`revision int` | `(issuer_id, security_class, report_type, period_end)` | 金额元、`eps/bvps` 元/股、`*_pct` 百分数，累计口径（`docs/api-contract.md:708`）；源币种与单位映射 **未验证**（U5） | 门槛：公告日下一开市日北京 09:30（`src/backend/app/reports/dimensions.py:175`）；重述／更正追加版本并以 `supersedes_id` 链接前版，不覆盖 |
 | 因子 `market.factor_value_versions` | `code text`、`trade_date date`、`factor_set_version text`、`factor_id text`、`category text`、`value numeric NULL`、`unit text NULL`、`market_rank int NULL`、`market_rank_pct numeric NULL`、`calc_version text`、`available_from timestamptz`、`revision int` | `(code, trade_date, factor_set_version, factor_id)` | 每个因子的单位、排名方向与样本数 **未验证**（`docs/api-contract.md:712`、U6）；单位未证的因子 `value` 读方返回 `null`；金额类因子核实后按元、数量类按股入库 | 同集同日同因子取最新可见版；不跨 `factor_set_version` 拼集；历史端点回填按实际 `fetched_at` 入账，不按 `trade_date` 反推 |
 | 公告 `market.announcement_versions` | `code text`、`announcement_key text`、`published_date date`、`published_precision text`（`date/time`）、`published_at timestamptz NULL`、`title text`、`category_raw text NULL`、`level_raw text NULL`、`url text NULL`、`first_seen_at timestamptz`、`available_at timestamptz`、`revision int`、撤回标记 | `(code, announcement_key)` | 无数值单位；日期按北京日期，`date` 精度的行 `published_at` 为 `NULL` | 门槛：`available_at >= first_seen_at`；纯日期公告不得以披露日 00:00 作可见时点；更正、撤回、时间精度修订追加版本 |
