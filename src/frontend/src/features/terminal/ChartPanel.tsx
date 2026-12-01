@@ -2,11 +2,11 @@ import { labelOf } from '../../lib/explanations';
 import { additionalSignalInstances } from '../../lib/signalEvents';
 import { useMemo } from 'react';
 import type { Time } from 'lightweight-charts';
-import { useBars, useCandidateSignals, useSecuritySignals } from '../../api/queries';
+import { useCandidateSignals, useSecuritySignals, useTerminalMin1Bars } from '../../api/queries';
 import { useBarsWindow } from '../../api/marketQueries';
 import { chartStops, markerSignals } from './chartStops';
 import { securityTypeOf, type Suggestion, type TerminalRow } from '../../api/types';
-import { DataStatusTag } from '../../components/common';
+import { DataStatusTag, GapNote } from '../../components/common';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
@@ -28,7 +28,8 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const code = row?.security_code;
   // T-F21：日 K 按窗口加载（先 120 根，向左拖到边缘再按 before 取更早一页）
   const daily = useBarsWindow(code, 'd', 120);
-  const minute = useBars(code, '1m');
+  const minute = useTerminalMin1Bars(code);
+  const minuteBars = minute.data;
   const cs = useCandidateSignals(code);
 
   const klineMarkers = useMemo<ChartMarker[]>(
@@ -90,7 +91,20 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
       </div>
       <div className="chart-title">分时（不复权 · 黄线 = 均价 · 点线 = 昨收）<span className="muted small">　● = 盘中规则事件</span></div>
       <div className="chart-wrap intraday">
-        {minute.data ? <IntradayChart bars={minute.data.items} preClose={minute.data.pre_close} allMinutes={minutes} markers={intradayMarkers} /> : <div className="chart-empty">{minute.isError ? '分时加载失败' : '加载中…'}</div>}
+        {minute.isError ? (
+          <div className="chart-empty" data-testid="min1-error">分时加载失败</div>
+        ) : !minuteBars ? (
+          <div className="chart-empty" data-testid="min1-loading">分时加载中…</div>
+        ) : minuteBars.items.length === 0 ? (
+          <div className="chart-empty" data-testid="min1-empty">
+            <div>
+              暂无分时数据
+              <GapNote status={minuteBars.data_status} gaps={minuteBars.gaps} asOf={minuteBars.data_as_of} />
+            </div>
+          </div>
+        ) : (
+          <IntradayChart bars={minuteBars.items} preClose={minuteBars.pre_close} allMinutes={minutes} markers={intradayMarkers} />
+        )}
       </div>
       <div style={{ height: 6, flex: 'none' }} />
     </>
