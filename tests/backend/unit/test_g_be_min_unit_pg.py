@@ -8,18 +8,23 @@ import os
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import Connection, create_engine, insert, update
+from sqlalchemy import Column, Connection, MetaData, Table, create_engine, event, insert, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
 from sqlalchemy.schema import CreateSchema
 
-from app.aggregates import t_view
+from app.aggregates import models, products, service, t_view
 from app.aggregates.models import TView
-from app.db.tables.market import minute_bars
+from app.db.base import metadata
+from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
+from app.db.tables.market import minute_bars, securities, trading_calendar
+from app.db.tables.realtime import daily_reports
+from app.marketdata import daily_snapshot
 from app.marketdata.minute_units import UNIT_PENDING
-from app.schemas.enums import GapReason, SecurityType
+from app.schemas.enums import DataStatus, GapReason, MarketSession, SecurityType
 
 NOW = dt.datetime(2026, 12, 1, 9, 31, tzinfo=t_view.BEIJING)
 PAST_DAYS = (
@@ -32,6 +37,10 @@ PAST_DAYS = (
 )
 CODE = "999991.SH"
 LICENCE_ID = uuid.UUID(int=1)  # 隔离库专用的虚构归属 ID。
+OTHER_LICENCE = uuid.UUID(int=2)
+OWNER = uuid.UUID(int=3)
+OTHER_OWNER = uuid.UUID(int=4)
+CLOSED_DAY = dt.date(2026, 11, 29)
 
 
 @pytest.fixture
@@ -50,7 +59,7 @@ def isolated_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     engine = create_engine(
         url.set(drivername="postgresql+psycopg"),
         connect_args={"connect_timeout": 2},
-        execution_options={"schema_translate_map": {minute_bars.schema: schema}},
+        execution_options={"schema_translate_map": {"app": schema, "market": schema}},
     )
     try:
         try:
@@ -61,10 +70,48 @@ def isolated_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
             # 建表与造数同一事务，连接退出时回滚整个测试 schema。
             conn.execute(CreateSchema(schema))
             minute_bars.create(conn)
+            trading_calendar.create(conn)
+            conn.execute(
+                insert(trading_calendar),
+                [{"date": day, "is_open": True} for day in (*PAST_DAYS, NOW.date())]
+                + [{"date": CLOSED_DAY, "is_open": False}],
+            )
             monkeypatch.setattr(t_view, "_HISTORY", {})
             yield conn
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def licence_status(isolated_pg: Connection, monkeypatch: pytest.MonkeyPatch) -> Table:
+    # 用无证书内容的状态投影和空业务表运行真实 service.today 与证书查询。
+    tables = {
+        user_data_licence_holds,
+        securities,
+        daily_reports,
+        products.suggestions,
+        products.plan_drafts,
+        products.alerts,
+        products.action_plans,
+        products.risk_events,
+    }
+    pending = list(tables)
+    while pending:
+        for fk in pending.pop().foreign_keys:
+            dependency = fk.column.table
+            if dependency not in tables:
+                tables.add(dependency)
+                pending.append(dependency)
+    metadata.create_all(isolated_pg, tables=tables)
+    status = Table(
+        user_data_licence_status.name,
+        MetaData(),
+        *(Column(column.name, column.type) for column in user_data_licence_status.c),
+        schema="app",
+    )
+    status.create(isolated_pg)
+    monkeypatch.setattr(daily_snapshot, "licence_status", status)
+    return status
 
 
 def _row(
@@ -75,6 +122,8 @@ def _row(
     price: int = 12,
     revision: int = 0,
     fetched_at: dt.datetime | None = None,
+    licence_id: uuid.UUID = LICENCE_ID,
+    is_final: bool | None = True,
 ) -> dict[str, object]:
     return {
         "code": CODE,
@@ -85,9 +134,10 @@ def _row(
         "volume": Decimal(volume),
         "amount": Decimal(amount),
         "source": "mairui",
-        "source_licence_id": LICENCE_ID,
+        "source_licence_id": licence_id,
         "revision": revision,
         "fetched_at": ts if fetched_at is None else fetched_at,
+        "is_final": is_final,
     }
 
 
@@ -103,14 +153,14 @@ def _day_rows(day: dt.date, volume: int = 100, amount: int = 1200) -> list[dict[
     ]
 
 
-def _build(conn: Connection, history: list[Decimal | None]) -> TView:
+def _build(conn: Connection, history: t_view.History | list[Decimal | None]) -> TView:
     return t_view.build(
         code=CODE,
         security_type=SecurityType.STOCK,
         base_qty=Decimal(50),
         sold_today=Decimal(0),
         holding_sellable=None,
-        bars=t_view.today_bars(conn, CODE, NOW.date(), NOW),
+        bars=t_view.today_bars(conn, CODE, NOW.date(), NOW, licence=LICENCE_ID),
         history=history,
         now=NOW,
         trading_day=True,
@@ -137,7 +187,7 @@ def test_today_bars_projects_only_visible_mairui_rows(
         ],
     )
 
-    bars = t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW)
+    bars = t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
 
     assert bars == [t_view.Bar(NOW, Decimal(12), Decimal(shares), Decimal(amount), pending)]
 
@@ -160,11 +210,11 @@ def test_history_volumes_projects_each_day_and_does_not_cache_pending(
         [*rows, _row(NOW, 10, 4440)],
     )
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
 
-    assert history == [Decimal(1200), Decimal(200), None, Decimal(300), Decimal(400)]
-    assert t_view.volume_ratio(Decimal(100), 1, history) == (None, UNIT_PENDING)
-    assert (CODE, NOW.date()) not in t_view._HISTORY
+    assert list(history.volumes) == [Decimal(1200), Decimal(200), None, Decimal(300), Decimal(400)]
+    assert t_view.volume_ratio(Decimal(100), 1, history.volumes) == (None, UNIT_PENDING)
+    assert (LICENCE_ID, CODE, NOW.date()) not in t_view._HISTORY
 
     isolated_pg.execute(
         update(minute_bars)
@@ -173,14 +223,15 @@ def test_history_volumes_projects_each_day_and_does_not_cache_pending(
         )
         .values(volume=50, amount=600)
     )
-    assert t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW) == [
+    repaired = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    assert repaired.volumes == (
         Decimal(1200),
         Decimal(200),
         Decimal(50),
         Decimal(300),
         Decimal(400),
-    ]
-    assert (CODE, NOW.date()) in t_view._HISTORY
+    )
+    assert (LICENCE_ID, CODE, NOW.date()) in t_view._HISTORY
 
 
 def test_five_complete_zero_volume_days_report_no_trades(isolated_pg: Connection) -> None:
@@ -189,14 +240,14 @@ def test_five_complete_zero_volume_days_report_no_trades(isolated_pg: Connection
         [*(row for day in PAST_DAYS[:5] for row in _day_rows(day, 0, 0)), _row(NOW, 6, 7200)],
     )
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
     assert view.volume_ratio is None
     assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
         ("t_view.volume_ratio", GapReason.NO_SOURCE, "历史 5 日无成交"),
     ]
-    assert history == [Decimal(0)] * 5
+    assert list(history.volumes) == [Decimal(0)] * 5
 
 
 @pytest.mark.parametrize(
@@ -209,13 +260,13 @@ def test_complete_zero_and_hand_volume_days_share_the_denominator(
     rows.extend(row for day in PAST_DAYS[zero_days:5] for row in _day_rows(day, 2, 2400))
     isolated_pg.execute(insert(minute_bars), [*rows, _row(NOW, 6, 7200)])
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
     # 当日 600 股，非零日每分钟 200 股，五日均量的分母固定为 1200 分钟。
     assert view.volume_ratio == expected_ratio
     assert view.gaps == []
-    assert history == [Decimal(0)] * zero_days + [Decimal(48000)] * (5 - zero_days)
+    assert list(history.volumes) == [Decimal(0)] * zero_days + [Decimal(48000)] * (5 - zero_days)
 
 
 @pytest.mark.parametrize("missing_price", [False, True], ids=["正量矛盾", "正量缺价"])
@@ -238,21 +289,21 @@ def test_zero_volume_rows_do_not_hide_pending_positive_rows(
         ],
     )
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
     assert view.volume_ratio is None
     assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
         ("t_view.volume_ratio", GapReason.NO_SOURCE, UNIT_PENDING),
     ]
-    assert history == [None] + [Decimal(0)] * 4
+    assert list(history.volumes) == [None] + [Decimal(0)] * 4
 
 
 @pytest.mark.parametrize(
     ("complete_days", "expected_message"),
-    [(5, "历史 5 日无成交"), (4, "历史分时不足 5 个交易日")],
+    [(5, "历史分时缺 2026-11-30 共 1 根"), (3, "历史分时不足 5 个交易日")],
 )
-def test_newer_incomplete_day_is_skipped_with_zero_volume_history(
+def test_history_gap_takes_priority_over_zero_volume(
     isolated_pg: Connection, complete_days: int, expected_message: str
 ) -> None:
     isolated_pg.execute(
@@ -264,14 +315,13 @@ def test_newer_incomplete_day_is_skipped_with_zero_volume_history(
         ],
     )
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
     assert view.volume_ratio is None
     assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
         ("t_view.volume_ratio", GapReason.NO_SOURCE, expected_message),
     ]
-    assert history == [Decimal(0)] * complete_days
 
 
 def test_today_zero_volume_reports_no_trades(isolated_pg: Connection) -> None:
@@ -280,7 +330,7 @@ def test_today_zero_volume_reports_no_trades(isolated_pg: Connection) -> None:
         [*(row for day in PAST_DAYS[:5] for row in _day_rows(day)), _row(NOW, 0, 0)],
     )
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
     assert (view.vwap, view.dev_pct, view.volume_ratio) == (None, None, None)
@@ -288,13 +338,13 @@ def test_today_zero_volume_reports_no_trades(isolated_pg: Connection) -> None:
         ("t_view.vwap", GapReason.NO_SOURCE, "今日无成交"),
         ("t_view.volume_ratio", GapReason.NO_SOURCE, "今日无成交"),
     ]
-    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW) == [
+    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID) == [
         t_view.Bar(NOW, Decimal(12), Decimal(0), Decimal(0), unit_pending=False),
     ]
 
 
-@pytest.mark.parametrize("older_day", [False, True], ids=["仅四完整日", "顺延更早日"])
-def test_history_skips_day_missing_last_minute(isolated_pg: Connection, older_day: bool) -> None:
+@pytest.mark.parametrize("older_day", [False, True], ids=["仅四完整日", "有更早完整日"])
+def test_history_reports_day_missing_last_minute(isolated_pg: Connection, older_day: bool) -> None:
     rows = [*_day_rows(PAST_DAYS[0])[:-1], _row(NOW, 200, 2400)]
     for day in PAST_DAYS[1:5]:
         rows.extend(_day_rows(day))
@@ -302,19 +352,60 @@ def test_history_skips_day_missing_last_minute(isolated_pg: Connection, older_da
         rows.extend(_day_rows(PAST_DAYS[5], 200, 2400))
     isolated_pg.execute(insert(minute_bars), rows)
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
     view = _build(isolated_pg, history)
 
-    if older_day:
-        assert history == [Decimal(24000)] * 4 + [Decimal(48000)]
-        assert view.volume_ratio == "1.67"
-    else:
-        assert view.volume_ratio is None
-        assert [(gap.key, gap.message) for gap in view.gaps] == [
-            ("t_view.volume_ratio", "历史分时不足 5 个交易日")
-        ]
-        assert history == [Decimal(24000)] * 4
-        assert (CODE, NOW.date()) not in t_view._HISTORY
+    assert view.volume_ratio is None
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, "历史分时缺 2026-11-30 共 1 根"),
+    ]
+    assert not t_view._HISTORY
+
+
+def test_history_lists_missing_days_before_pending_units(isolated_pg: Connection) -> None:
+    rows = [
+        *_day_rows(PAST_DAYS[0])[:-1],
+        *_day_rows(PAST_DAYS[1])[:-3],
+        *_day_rows(PAST_DAYS[2], 10, 4440),
+        *(row for day in PAST_DAYS[3:5] for row in _day_rows(day)),
+        _row(NOW, 10, 4440),
+    ]
+    isolated_pg.execute(insert(minute_bars), rows)
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    view = _build(isolated_pg, history)
+
+    assert view.volume_ratio is None
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.vwap", GapReason.NO_SOURCE, UNIT_PENDING),
+        (
+            "t_view.volume_ratio",
+            GapReason.NO_SOURCE,
+            "历史分时缺 2026-11-30 共 1 根、2026-11-27 共 3 根",
+        ),
+    ]
+    assert not t_view._HISTORY
+
+
+def test_history_skips_open_day_without_rows_and_excludes_closed_day(
+    isolated_pg: Connection,
+) -> None:
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *_day_rows(PAST_DAYS[0]),
+            # PAST_DAYS[1] 开市但无分钟行。
+            *(row for day in PAST_DAYS[2:] for row in _day_rows(day)),
+            *_day_rows(CLOSED_DAY, 400, 4800),
+            _row(NOW, 200, 2400),
+        ],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    view = _build(isolated_pg, history)
+
+    assert view.volume_ratio == "2.00"
+    assert view.gaps == []
 
 
 @pytest.mark.parametrize("off_grid", [dt.time(13, 0), dt.time(14, 59, 30)])
@@ -327,7 +418,9 @@ def test_history_rejects_240_rows_with_an_invalid_label(
         [*_day_rows(day)[:-1], _row(dt.datetime.combine(day, off_grid, t_view.BEIJING), 100, 1200)],
     )
 
-    assert t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW) == []
+    assert t_view.history_volumes(
+        isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID
+    ) == t_view.History((None,), ((day, 1),))
 
 
 @pytest.mark.parametrize("missing", ["volume", "amount"])
@@ -339,7 +432,9 @@ def test_history_rejects_null_in_latest_revision(isolated_pg: Connection, missin
         [*_day_rows(day), _row(ts, 100, 1200, revision=1) | {missing: None}],
     )
 
-    assert t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW) == []
+    assert t_view.history_volumes(
+        isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID
+    ) == t_view.History((None,), ((day, 1),))
 
 
 def test_history_reports_shortage_even_if_a_complete_day_has_pending_units(
@@ -354,7 +449,8 @@ def test_history_reports_shortage_even_if_a_complete_day_has_pending_units(
         ],
     )
 
-    view = _build(isolated_pg, t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW))
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    view = _build(isolated_pg, history)
 
     assert view.volume_ratio is None
     assert [(gap.key, gap.message) for gap in view.gaps] == [
@@ -390,17 +486,16 @@ def test_today_ignores_future_revision(isolated_pg: Connection) -> None:
     assert (view.vwap, view.dev_pct, view.volume_ratio) == ("12.00", "0.0000", "2.00")
 
 
-def test_today_breaks_revision_tie_by_row_id(isolated_pg: Connection) -> None:
+def test_today_ranks_revision_before_row_id(isolated_pg: Connection) -> None:
     isolated_pg.execute(
         insert(minute_bars),
         [
-            _row(NOW, 100, 1000, price=10)
-            | {"row_id": uuid.UUID(int=1), "source_licence_id": uuid.UUID(int=2)},
-            _row(NOW, 200, 2400) | {"row_id": uuid.UUID(int=2)},
+            _row(NOW, 100, 1000, price=10) | {"row_id": uuid.UUID(int=2)},
+            _row(NOW, 200, 2400, revision=1) | {"row_id": uuid.UUID(int=1)},
         ],
     )
 
-    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW) == [
+    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID) == [
         t_view.Bar(NOW, Decimal(12), Decimal(200), Decimal(2400))
     ]
 
@@ -412,7 +507,7 @@ def test_today_never_falls_back_from_latest_null(isolated_pg: Connection, missin
         [_row(NOW, 200, 2400), _row(NOW, 200, 2400, revision=1) | {missing: None}],
     )
 
-    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW) == []
+    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID) == []
 
 
 def test_today_factor_uses_visible_revision_with_null_close(isolated_pg: Connection) -> None:
@@ -425,7 +520,7 @@ def test_today_factor_uses_visible_revision_with_null_close(isolated_pg: Connect
         ],
     )
 
-    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), later) == [
+    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), later, licence=LICENCE_ID) == [
         t_view.Bar(later, Decimal(12), Decimal(200), Decimal(2400), unit_pending=True)
     ]
 
@@ -441,10 +536,10 @@ def test_history_uses_only_latest_visible_revision(isolated_pg: Connection, futu
         rows.append(_row(ts, 100, 1200, revision=1))
     isolated_pg.execute(insert(minute_bars), [*rows, _row(NOW, 200, 2400)])
 
-    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
 
     assert _build(isolated_pg, history).volume_ratio == "2.00"
-    assert history == [Decimal(24000)] * 5
+    assert list(history.volumes) == [Decimal(24000)] * 5
 
 
 def test_history_cache_does_not_leak_later_snapshot(isolated_pg: Connection) -> None:
@@ -456,7 +551,195 @@ def test_history_cache_does_not_leak_later_snapshot(isolated_pg: Connection) -> 
         [*rows, _row(ts, 400, 4800, revision=1, fetched_at=later)],
     )
 
-    assert t_view.history_volumes(isolated_pg, CODE, later.date(), later) == (
-        [Decimal(24300)] + [Decimal(24000)] * 4
+    after = t_view.history_volumes(isolated_pg, CODE, later.date(), later, licence=LICENCE_ID)
+    before = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    assert after == t_view.History((Decimal(24300),) + (Decimal(24000),) * 4)
+    assert before == t_view.History((Decimal(24000),) * 5)
+
+
+def _grant(
+    conn: Connection,
+    status: Table,
+    licence_id: uuid.UUID,
+    owner: uuid.UUID,
+    **state: object,
+) -> None:
+    conn.execute(
+        insert(status).values(id=licence_id, user_id=owner, status="active", **state)
     )
-    assert t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW) == [Decimal(24000)] * 5
+
+
+def _focus(conn: Connection, monkeypatch: pytest.MonkeyPatch, now: dt.datetime = NOW) -> TView:
+    clock = models.MarketClock(trade_date=NOW.date(), session=MarketSession.MORNING)
+    row = models.TerminalRow(
+        security_code=CODE,
+        name="虚构股票",
+        security_type=SecurityType.STOCK,
+        in_watchlist=False,
+        focus=True,
+        holding=models.TerminalHolding(
+            qty="100",
+            sellable_qty="100",
+            cost_price="12",
+            weight_pct="100",
+            pnl=None,
+            pnl_pct=None,
+            security_type=SecurityType.STOCK,
+            estimated=False,
+        ),
+        quote=None,
+        suggestion=None,
+        active_reason_count=0,
+        max_risk_level=None,
+        data_status=DataStatus.UNAVAILABLE,
+        data_as_of=None,
+    )
+    terminal = models.Terminal(
+        account_id=None,
+        server_time=now,
+        trade_date=clock.trade_date,
+        session=clock.session,
+        stale_threshold_s=60,
+        account=None,
+        rows=[row],
+        truncated=False,
+        unread_notifications=0,
+        data_status=DataStatus.UNAVAILABLE,
+        data_as_of=None,
+        gaps=[],
+    )
+    monkeypatch.setattr(service, "terminal", lambda *_args, **_kwargs: terminal)
+    view = service.today(
+        conn, OWNER, None, clock, now, interval_s=60, stale_threshold_s=60
+    ).focus.items[0].t_view
+    assert view is not None
+    return view
+
+
+def test_today_without_active_licence_skips_minute_reads_and_cache(
+    isolated_pg: Connection, licence_status: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grant(isolated_pg, licence_status, LICENCE_ID, OWNER, expires_on=PAST_DAYS[0])
+    isolated_pg.execute(
+        insert(minute_bars),
+        [*(row for day in PAST_DAYS[:5] for row in _day_rows(day)), _row(NOW, 100, 1200)],
+    )
+    cache = MagicMock(spec=dict, wraps={})
+    monkeypatch.setattr(t_view, "_HISTORY", cache)
+    minute_reads = []
+
+    @event.listens_for(isolated_pg, "before_cursor_execute")
+    def record_minutes(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        if "minute_bars" in statement.lower():
+            minute_reads.append(statement)
+
+    view = _focus(isolated_pg, monkeypatch)
+
+    assert view.data_status is DataStatus.UNAVAILABLE
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == (None, None, None)
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view", GapReason.DATA_LICENCE_UNAVAILABLE, "本人证书不可用，不计算做 T 指标"),
+    ]
+    assert minute_reads == []
+    assert cache.mock_calls == []
+
+
+@pytest.mark.parametrize("excluded", ["他人", "本人过期", "本人已删除"])
+def test_today_and_history_use_only_current_owner_licence(
+    isolated_pg: Connection,
+    licence_status: Table,
+    monkeypatch: pytest.MonkeyPatch,
+    excluded: str,
+) -> None:
+    _grant(isolated_pg, licence_status, LICENCE_ID, OWNER)
+    if excluded == "他人":
+        _grant(isolated_pg, licence_status, OTHER_LICENCE, OTHER_OWNER)
+    elif excluded == "本人过期":
+        _grant(isolated_pg, licence_status, OTHER_LICENCE, OWNER, expires_on=PAST_DAYS[0])
+    else:
+        _grant(isolated_pg, licence_status, OTHER_LICENCE, OWNER, deleted_at=NOW)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *(row for day in PAST_DAYS[:5] for row in _day_rows(day)),
+            *(
+                row | {"source_licence_id": OTHER_LICENCE, "revision": 1}
+                for row in _day_rows(PAST_DAYS[0], 200, 2400)
+            ),
+            _row(NOW, 100, 1200),
+            _row(NOW, 300, 9000, price=30, licence_id=OTHER_LICENCE, revision=1),
+        ],
+    )
+
+    view = _focus(isolated_pg, monkeypatch)
+
+    assert (view.vwap, view.volume_ratio) == ("12.00", "1.00")
+    assert view.gaps == []
+
+
+@pytest.mark.parametrize("is_final", [False, None], ids=["false", "null"])
+def test_today_and_history_do_not_fall_back_from_latest_nonfinal(
+    isolated_pg: Connection,
+    licence_status: Table,
+    monkeypatch: pytest.MonkeyPatch,
+    is_final: bool | None,
+) -> None:
+    query_at = NOW + dt.timedelta(minutes=1)
+    later = query_at + dt.timedelta(seconds=1)
+    historical_ts = dt.datetime.combine(PAST_DAYS[0], dt.time(15), t_view.BEIJING)
+    _grant(isolated_pg, licence_status, LICENCE_ID, OWNER)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *(row for day in PAST_DAYS[:5] for row in _day_rows(day)),
+            _row(NOW, 100, 1200),
+            _row(query_at, 300, 9000, price=30),
+            _row(query_at, 300, 9000, price=30, revision=1, is_final=is_final),
+            _row(historical_ts, 100, 1200, revision=1, is_final=is_final),
+            _row(query_at, 300, 9000, price=30, revision=2, fetched_at=later),
+            _row(historical_ts, 100, 1200, revision=2, fetched_at=later),
+        ],
+    )
+
+    view = _focus(isolated_pg, monkeypatch, query_at)
+    assert (view.as_of, view.vwap, view.volume_ratio) == (NOW, "12.00", None)
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, "历史分时缺 2026-11-30 共 1 根"),
+    ]
+    assert not t_view._HISTORY
+
+    view = _focus(isolated_pg, monkeypatch, later)
+    assert (view.as_of, view.vwap, view.volume_ratio) == (query_at, "25.50", "2.00")
+    assert view.gaps == []
+
+
+def test_today_switches_licence_with_warm_history_cache(
+    isolated_pg: Connection, licence_status: Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _grant(isolated_pg, licence_status, LICENCE_ID, OWNER)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [*(row for day in PAST_DAYS[:5] for row in _day_rows(day)), _row(NOW, 100, 1200)],
+    )
+    assert _focus(isolated_pg, monkeypatch).volume_ratio == "1.00"
+    assert len(t_view._HISTORY) == 1
+
+    later = NOW + dt.timedelta(seconds=1)
+    isolated_pg.execute(
+        update(licence_status).where(licence_status.c.id == LICENCE_ID).values(deleted_at=later)
+    )
+    _grant(isolated_pg, licence_status, OTHER_LICENCE, OWNER)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *(
+                row | {"source_licence_id": OTHER_LICENCE, "revision": 1}
+                for day in PAST_DAYS[:5]
+                for row in _day_rows(day, 200, 2400)
+            ),
+            _row(NOW, 100, 1200, licence_id=OTHER_LICENCE, revision=1),
+        ],
+    )
+
+    assert _focus(isolated_pg, monkeypatch, later).volume_ratio == "0.50"
+    assert len(t_view._HISTORY) == 2
