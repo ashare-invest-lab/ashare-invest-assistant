@@ -9,6 +9,7 @@ import os
 import stat
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -31,7 +32,7 @@ LEGACY_FILES = (se1.SENT, se1.RESPONSE, se1.RESPONSE_META)
 
 
 def _check_listed_halts(conn: Connection) -> None:
-    """Conservative additional scope pending G-ARCH-1130-HALT-SCOPE."""
+    """Conservative non-routine halt scope; applicability pending G-ARCH-1130-HALT-SCOPE."""
     if daily_bars.HALT.exists():
         raise Se1RefusedError("listed_halt_present")
     if _halted(conn, is_routine=False):
@@ -118,6 +119,11 @@ def _reserve(path: Path, content: bytes) -> None:
         raise Se1RefusedError("stage=reserve reason=attempt_ledger_write_failed") from None
 
 
+def _reserve_target(marker: Path, receipt: Receipt, sent: list[Receipt]) -> None:
+    _reserve(marker, b"attempt reserved\n")
+    sent.append(receipt)
+
+
 def _check_target_files(stops: StopPaths, receipt: Receipt, marker: Path) -> None:
     stops.check()
     if receipt.path.parent.resolve() != receipt.path.parent:
@@ -128,21 +134,22 @@ def _check_target_files(stops: StopPaths, receipt: Receipt, marker: Path) -> Non
         raise Se1RefusedError("already_attempted")
 
 
-def _apply(
+def _run_batch(
     *,
     day: dt.date,
-    approved_scope: str,
+    approved_scope: str | None,
     max_calls: int,
     root: Path,
-    receipt_dir: Path,
+    receipt_dir: Path | None,
     engine: Engine,
     settings: Settings,
     clock: daily_bars.Clock,
     stops: StopPaths,
+    sent: list[Receipt],
 ) -> None:
     # SE1 uses the same lease. Hold it from the legacy ledger check through the last settlement.
-    with egress.single_egress(engine) as lease:
-        if lease is None:
+    with (egress.single_egress(engine) if receipt_dir is not None else nullcontext()) as lease:
+        if receipt_dir is not None and lease is None:
             raise Se1RefusedError("single_egress_not_held")
         now = daily_bars._stamp(clock)
         approved_on = now.astimezone(BEIJING).date().isoformat()
@@ -159,8 +166,8 @@ def _apply(
 
         ledger = root / "se1b" / day.isoformat()
         frozen = ledger / "frozen.json"
-        _check_frozen(frozen, approval, approved_scope)
-        if approved_scope != digest:
+        _check_frozen(frozen, approval, digest if approved_scope is None else approved_scope)
+        if approved_scope is not None and approved_scope != digest:
             raise Se1RefusedError("scope_changed")
         _check_legacy(root, day, codes)
         _check_attempts(ledger, codes, max_calls)
@@ -178,14 +185,31 @@ def _apply(
             raise Se1RefusedError("data_licence_unavailable")
         core = IngestCore(cfg=settings.business.ingest.licences, engine=engine)
 
+        def check_batch_db(conn: Connection) -> None:
+            _check_listed_halts(conn)
+            prior = recovery.prior_attempts(conn, owner_id, day)
+            if prior is None:
+                raise Se1RefusedError("prior_outbox_unknown")
+            if prior.intersection(codes):
+                raise Se1RefusedError("already_attempted")
+
         def preflight(check_files: Callable[[], None]) -> None:
             se1._preflight(
                 day, clock, grant, engine=engine, core=core, settings=settings,
-                check_files=check_files, check_extra_halts=_check_listed_halts,
+                check_files=check_files, check_extra_halts=check_batch_db,
             )
             if daily_bars._stamp(clock).astimezone(BEIJING).date().isoformat() != approved_on:
                 raise Se1RefusedError("scope_changed")
 
+        if receipt_dir is None:
+            preflight(stops.check)
+            print(
+                f"dry-run owners={len(targets)} targets={len(codes)} "
+                f"digest={digest} estimated_calls={len(codes)} sent=0"
+            )
+            return
+
+        assert lease is not None  # noqa: S101 - apply has already checked the lease.
         if any(
             (path.parent == root and path.name in LEGACY_FILES)
             or (path.parent == ledger and (path == frozen or path.suffix == ".sent"))
@@ -199,18 +223,16 @@ def _apply(
             raise Se1RefusedError("stage=reserve reason=attempt_directory_unavailable") from None
         _reserve(frozen, (json.dumps(approval) + "\n").encode())
 
-        eligible = 0
         for code in codes:
             marker = ledger / f"{code}.sent"
             receipt = Receipt(receipt_dir / code / se1.RESPONSE, clock, code, day)
             check_files = partial(_check_target_files, stops, receipt, marker)
             with se1._handle_hard_stop():
-                eligible += se1._send_one(
+                se1._send_one(
                     receipt, grant, lease, engine=engine, core=core, stops=stops,
                     preflight=partial(preflight, check_files), ledger_dir=ledger,
-                    reserve=partial(_reserve, marker, b"attempt reserved\n"),
+                    reserve=partial(_reserve_target, marker, receipt, sent),
                 )
-    print(f"sent={len(codes)} eligible_rows={eligible}")
 
 
 def main(
@@ -231,37 +253,31 @@ def main(
     args = parser.parse_args(argv)
     day = recovery.DAY
     stops = stops or StopPaths()
+    sent: list[Receipt] = []
     try:
         if args.trade_date != day.isoformat():
             raise Se1RefusedError("trade_date_not_supported")
-        if args.apply:
-            if not args.approved_scope or args.max_calls is None:
-                raise Se1RefusedError("approval_required")
-            stops.check()
+        if args.apply and (not args.approved_scope or args.max_calls is None):
+            raise Se1RefusedError("approval_required")
+        stops.check()
         cfg = settings if settings is not None else Settings(_env_file=None)
         if cfg.daily_bars_source != "mairui":
             raise Se1RefusedError("daily_bars_source_off")
         engine = se1._runtime_engine(cfg, engine, apply=args.apply)
+        # The output setting cannot reset the production attempt ledger.
+        root = (ledger_root or se1.DEFAULT_RECEIPT_DIR).resolve()
+        receipt_dir = None
         if args.apply:
-            # The output setting cannot reset the production attempt ledger.
-            root = (ledger_root or se1.DEFAULT_RECEIPT_DIR).resolve()
             default_dir = Path(
                 os.environ.get("DAILY_BARS_SE1_RECEIPT_DIR") or se1.DEFAULT_RECEIPT_DIR
             )
             receipt_dir = (args.receipt_dir or default_dir).resolve()
-            _apply(
-                day=day, approved_scope=args.approved_scope, max_calls=args.max_calls, root=root,
-                receipt_dir=receipt_dir, engine=engine, settings=cfg, clock=clock, stops=stops,
-            )
-        else:
-            now = daily_bars._stamp(clock)
-            with engine.connect() as conn:
-                targets = recovery.targets(conn, day, now)
-            count = sum(len(target["codes"]) for target in targets.values())
-            print(
-                f"dry-run owners={len(targets)} targets={count} "
-                f"digest={recovery.digest(day, TAG, targets)} estimated_calls={count} sent=0"
-            )
+        _run_batch(
+            day=day, approved_scope=args.approved_scope if args.apply else None,
+            max_calls=args.max_calls if args.apply else MAX_CALLS, root=root,
+            receipt_dir=receipt_dir, engine=engine, settings=cfg, clock=clock, stops=stops,
+            sent=sent,
+        )
         return 0
     except egress.EgressDenied as exc:
         reason = exc.code if exc.until is None else f"{exc.code} until={exc.until.isoformat()}"
@@ -271,7 +287,16 @@ def main(
         reason = "calendar_unavailable"
     except daily_lists.DailyHaltError:
         reason = "invalid_targets"
+    except KeyboardInterrupt:
+        reason = "interrupted"
     except Exception:  # noqa: BLE001 - never print upstream, filesystem or DB exception detail
         reason = "se1_batch_failed_no_retry"
+    finally:
+        if args.apply:
+            summary = f"sent={len(sent)} codes={','.join(receipt.code for receipt in sent)}"
+            # The response observer sets received_at before trying to save the receipt.
+            if sent and sent[-1].received_at is None:
+                summary += f" unknown={sent[-1].code}"
+            print(summary)
     print(f"refused: {reason}")
     return 1

@@ -113,6 +113,7 @@ class Batch:
 def batch(world: World, monkeypatch: pytest.MonkeyPatch) -> Batch:  # noqa: F811
     batch = Batch(world)
     monkeypatch.setattr(recovery, "targets", lambda _conn, _day, _now: batch.targets())
+    monkeypatch.setattr(recovery, "prior_attempts", lambda _conn, _owner, _day: set())
     world.wire.return_value[1][0].pop("code")
     world.wire.return_value[1][0]["t"] = str(DAY)
     return batch
@@ -133,8 +134,9 @@ def test_dry_run_only_estimates(batch: Batch, capsys: pytest.CaptureFixture[str]
 
 
 def test_sends_sorted_targets_and_persists_frozen_approval(
-    batch: Batch, capsys: pytest.CaptureFixture[str],
+    batch: Batch, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(recovery, "prior_attempts", lambda _conn, _owner, _day: {OTHER})
     batch.codes.reverse()
     digest = batch.digest()
     assert batch.apply(cap=3) == 0
@@ -150,7 +152,7 @@ def test_sends_sorted_targets_and_persists_frozen_approval(
         assert (out / se1.RESPONSE).exists()
         assert json.loads((out / se1.RESPONSE_META).read_text())["code"] == code
     assert batch.fake.write.call_count == 3
-    assert "sent=3" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"sent=3 codes={A},{B},{C}\n"
     batch.fake.lease.assert_called_once()
     assert all(call.kwargs["persist_network_backoff"] for call in egress.mairui_get.call_args_list)
 
@@ -342,6 +344,7 @@ def test_new_tag_and_matching_new_digest_cannot_replay_target(
     batch.fake.wire.assert_not_called()
 
 
+@pytest.mark.parametrize("dry_run", [False, True], ids=["apply", "dry-run"])
 @pytest.mark.parametrize(("gate", "reason"), [
     ("stop", "stop_present"),
     ("shared", "shared_halt_present"),
@@ -358,7 +361,7 @@ def test_new_tag_and_matching_new_digest_cannot_replay_target(
     ("licence", "data_licence_unavailable"),
 ])
 def test_preflight_refuses_before_any_send(
-    batch: Batch, gate: str, reason: str, capsys: pytest.CaptureFixture[str],
+    batch: Batch, gate: str, reason: str, dry_run: bool, capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = batch.fake
@@ -391,11 +394,85 @@ def test_preflight_refuses_before_any_send(
         batch.licence = str(uuid.UUID(int=42))
     else:
         getattr(fake.stops, gate).touch()
-    assert batch.apply() == 1
-    assert reason in capsys.readouterr().out
+    invoke = batch.invoke if dry_run else batch.apply
+    assert invoke() == 1
+    summary = "" if dry_run else "sent=0 codes=\n"
+    assert capsys.readouterr().out == f"{summary}refused: {reason}\n"
     fake.wire.assert_not_called()
     fake.write.assert_not_called()
-    assert not batch.frozen.exists()
+    assert not batch.root.exists()
+    assert not fake.out.exists()
+
+
+@pytest.mark.parametrize(("gate", "reason"), [
+    ("legacy", "prior_ledger_unknown"),
+    ("marker", "already_attempted"),
+    ("frozen", "scope_changed"),
+    ("cap", "cap_exceeded"),
+])
+def test_dry_run_refuses_ledger_or_cap_without_writing(
+    batch: Batch, gate: str, reason: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    if gate == "legacy":
+        batch.prior(None)
+    elif gate == "marker":
+        batch.ledger.mkdir(parents=True)
+        batch.marker(B).touch()
+    elif gate == "frozen":
+        batch.ledger.mkdir(parents=True)
+        batch.frozen.write_text("{}", encoding="utf-8")
+    else:
+        batch.codes = CODES
+    before = {path: path.stat().st_mtime_ns for path in batch.fake.root.rglob("*")}
+    assert batch.invoke() == 1
+    assert capsys.readouterr().out == f"refused: {reason}\n"
+    assert {path: path.stat().st_mtime_ns for path in batch.fake.root.rglob("*")} == before
+    batch.fake.lease.assert_not_called()
+    batch.fake.wire.assert_not_called()
+
+
+@pytest.mark.parametrize("dry_run", [False, True], ids=["apply", "dry-run"])
+@pytest.mark.parametrize(("prior", "reason"), [
+    (None, "prior_outbox_unknown"),
+    ({B}, "already_attempted"),
+])
+def test_prior_outbox_attempt_refuses_before_freeze(
+    batch: Batch, prior: set[str] | None, reason: str, dry_run: bool,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def prior_attempts(conn: object, owner: uuid.UUID, day: dt.date) -> set[str] | None:
+        assert (conn, owner, day) == (batch.fake.conn, OWNER, DAY)
+        return prior
+
+    monkeypatch.setattr(recovery, "prior_attempts", prior_attempts)
+    invoke = batch.invoke if dry_run else batch.apply
+    assert invoke() == 1
+    summary = "" if dry_run else "sent=0 codes=\n"
+    assert capsys.readouterr().out == f"{summary}refused: {reason}\n"
+    assert not batch.root.exists()
+    assert not batch.fake.out.exists()
+    batch.fake.wire.assert_not_called()
+
+
+@pytest.mark.parametrize(("prior", "reason"), [
+    (None, "prior_outbox_unknown"),
+    ({C}, "already_attempted"),
+])
+def test_prior_outbox_is_rechecked_at_second_wire_gate(
+    batch: Batch, prior: set[str] | None, reason: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    @contextmanager
+    def window(*_args: object) -> Iterator[None]:
+        if batch.fake.wire.call_count == 1:
+            monkeypatch.setattr(recovery, "prior_attempts", lambda _conn, _owner, _day: prior)
+        yield
+
+    monkeypatch.setattr(netguard, "egress_window", window)
+    assert batch.apply() == 1
+    assert capsys.readouterr().out == f"sent=1 codes={A}\nrefused: {reason}\n"
+    assert batch.sent_codes() == [A]
+    assert not batch.marker(B).exists()
 
 
 @pytest.mark.parametrize(("flags", "reason"), [
@@ -424,7 +501,7 @@ def test_listed_halt_at_second_wire_gate_stops_before_reservation(
 
     monkeypatch.setattr(netguard, "egress_window", window)
     assert batch.apply() == 1
-    assert "listed_halt_present" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"sent=1 codes={A}\nrefused: listed_halt_present\n"
     assert batch.sent_codes() == [A]
     assert batch.marker(A).exists()
     assert not batch.marker(B).exists()
@@ -435,6 +512,7 @@ def test_listed_halt_at_second_wire_gate_stops_before_reservation(
     ("upstream", "daily_bars_server_error"),
     ("receipt", "response_receipt_failed"),
     ("write", "daily_bars_write_failed"),
+    ("transport", "daily_bars_network"),
 ])
 def test_second_target_failure_never_sends_third(
     batch: Batch, failure: str, reason: str, capsys: pytest.CaptureFixture[str],
@@ -449,6 +527,8 @@ def test_second_target_failure_never_sends_third(
                 return 503, FIXTURE_DETAIL
             if failure == "receipt":
                 (fake.out / B / se1.RESPONSE).touch()
+            if failure == "transport":
+                raise OSError(FIXTURE_DETAIL)
         return ok
 
     fake.wire.side_effect = reply
@@ -456,7 +536,11 @@ def test_second_target_failure_never_sends_third(
         fake.write.side_effect = [None, RuntimeError(FIXTURE_DETAIL)]
     assert batch.apply() == 1
     output = capsys.readouterr().out
-    assert reason in output
+    summary, refusal = output.splitlines()
+    unknown = f" unknown={B}" if failure == "transport" else ""
+    assert summary == f"sent=2 codes={A},{B}{unknown}"
+    assert refusal.startswith("refused: ")
+    assert reason in refusal
     assert FIXTURE_DETAIL not in output
     assert batch.sent_codes() == [A, B]
     assert not batch.marker(C).exists()
