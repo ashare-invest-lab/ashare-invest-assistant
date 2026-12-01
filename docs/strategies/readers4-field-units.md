@@ -17,7 +17,7 @@
 | 资金流 | `main_net` | 目标元 → 源为四字段和 `zmbtdcje+zmbddcje−zmstdcje−zmsddcje`，源单位未验证，过渡期规范化列为 `null`，F21 维持硬缺口，见 §3 C1 | `docs/api-contract.md:710`；`docs/strategies/feature_spec.md:292`（「单位与盘后定稿时间仍缺证」）；[因子 资金面](https://www.mairuiapi.com/factordata#factor-323-fields)；[架构裁定 G-REVIEW-633-ARCH（#633 评论 7315245061）](https://github.com/ashare-invest-lab/ashare-invest-assistant/pull/633#issuecomment-7315245061) | 未验证（已裁 C1） |
 | 资金流 | `super_large_net` | 目标元 → `zmbtdcje − zmstdcje`，源字段只写「主买/主卖特大单成交额」，没有单位 | `docs/api-contract.md:710`；[区间](https://www.mairuiapi.com/hsdata#api-273)；`docs/handover/team/reports/T-B81.md:8`（「单位/大单阈值/定稿时间未闭合」） | 未验证 |
 | 资金流 | `large_net` | 目标元 → `zmbddcje − zmsddcje`，源字段只写「主买/主卖大单成交额」，没有单位 | 同上 | 未验证 |
-| 资金流 | `medium_net` | 目标元 → `zmbzdcje − zmszdcje`（「主买/主卖中单成交额」），没有单位，也未见映射实测 | `docs/api-contract.md:710`；[区间](https://www.mairuiapi.com/hsdata#api-273)；`docs/handover/team/reports/T003-mairui-capability.md:62` | 未验证 |
+| 资金流 | `medium_net` | 目标元 → `zmbzdcje − zmszdcje`（「主买/主卖中单成交额」），没有单位，也未见映射实测 | `docs/api-contract.md:710`；区间（沪深数据文档，mairuiapi.com 的 hsdata 页 api-273 节）；`docs/handover/team/reports/T003-mairui-capability.md:62` | 未验证 |
 | 资金流 | `small_net` | 目标元 → `zmbxdcje − zmsxdcje`（「主买/主卖小单成交额」），没有单位，也未见映射实测 | 同上 | 未验证 |
 | 资金流 | `main_net_pct` | 目标为百分数 → 源端没有这个字段；分母（因此单位口径）待补测 | `docs/api-contract.md:710`；#622 §4.4 资金流行（「占比分母 未验证」） | 未验证 |
 | 资金流 | `zmbtdcje`（审计原值） | 公开原文「主买特大单成交额」，`number`，没有单位 | [区间](https://www.mairuiapi.com/hsdata#api-273)、[单日](https://www.mairuiapi.com/hsdata#api-353)；`docs/handover/team/reports/T-B81.md:8`（「原始单位」） | 未验证 |
