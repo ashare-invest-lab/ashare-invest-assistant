@@ -45,7 +45,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.users import users
 
 REVISION = "0047"
-PARENT = "0043"
+PARENT = "0046"
 SCHEMA = "market"
 DB_PREFIX = "aia_t_readers4c_"
 AT = dt.datetime(2026, 11, 30, 8, tzinfo=dt.UTC)

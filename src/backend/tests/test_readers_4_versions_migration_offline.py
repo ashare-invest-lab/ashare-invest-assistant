@@ -10,7 +10,7 @@ def test_offline_single_head() -> None:
     assert len(script.get_heads()) == 1
     revision = script.get_revision("0047")
     assert revision is not None
-    assert revision.down_revision == "0043"
+    assert revision.down_revision == "0046"
 
 
 def test_metadata_declares_version_keys() -> None:
