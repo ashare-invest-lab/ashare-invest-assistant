@@ -46,10 +46,17 @@ describe('T-F70 /restrictions R6', () => {
 
     cleanup();
     server.resetHandlers();
-    server.use(http.post(`${API}/restrictions`, () => HttpResponse.json(errorBody('VALIDATION_ERROR', '目标不可用'), { status: 400 })));
+    server.use(
+      http.get(`${API}/securities/search`, () => HttpResponse.json({
+        items: [{ security_code: '999993.SH', name: '虚构证券甲' }], master_as_of: '2026-11-21',
+      })),
+      http.post(`${API}/restrictions`, () => HttpResponse.json(errorBody('VALIDATION_ERROR', '目标不可用'), { status: 400 })),
+    );
     renderPage();
-    await userEvent.setup().type(await screen.findByLabelText('目标 ID'), '600000.SH');
-    await userEvent.setup().click(screen.getAllByTestId('restriction-create').at(-1)!);
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('combobox', { name: '目标' }), '虚构证券甲');
+    await user.click(await screen.findByText('虚构证券甲 · 999993.SH'));
+    await user.click(screen.getAllByTestId('restriction-create').at(-1)!);
     expect((await screen.findByRole('alert')).getAttribute('data-code')).toBe('VALIDATION_ERROR');
 
     cleanup();
