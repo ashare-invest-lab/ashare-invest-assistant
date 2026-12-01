@@ -30,7 +30,7 @@ PAST_DAYS = (
     dt.date(2026, 11, 24),
     dt.date(2026, 11, 23),
 )
-CODE = "689999.SH"
+CODE = "999991.SH"
 LICENCE_ID = uuid.UUID(int=1)  # 隔离库专用的虚构归属 ID。
 
 

@@ -73,7 +73,7 @@ def minute_client(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Te
 @pytest.fixture
 def minute_unit_code(world: SimpleNamespace) -> str:
     """Register a fictional security in the isolated test database."""
-    code = "689999.SH"
+    code = "999992.SH"
     with world.engine.begin() as conn:
         conn.execute(text("INSERT INTO market.securities VALUES (:code,'合成股份')"), {"code": code})
     return code
@@ -107,12 +107,12 @@ def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
         }
         cached = client.get(PATH, headers={"If-None-Match": response.headers["etag"]})
         assert cached.status_code == 304 and cached.headers["x-volume-unit"] == "share"
-        unknown = client.get("/api/v1/securities/999999.SH/bars?freq=1m")
+        unknown = client.get("/api/v1/securities/999993.SH/bars?freq=1m")
         assert unknown.status_code == 404 and unknown.json()["error"]["code"] == "NOT_FOUND"
         with world.engine.begin() as conn:
             conn.execute(text("INSERT INTO market.security_code_history VALUES (:code, :old)"),
-                         {"code": CODE, "old": "999998.BJ"})
-        old = client.get("/api/v1/securities/999998.BJ/bars?freq=1m")
+                         {"code": CODE, "old": "999994.SH"})
+        old = client.get("/api/v1/securities/999994.SH/bars?freq=1m")
         assert old.status_code == 404 and old.json()["error"]["details"]["superseded_by"] == CODE
         client.cookies.set(SESSION_COOKIE, "two")
         other = client.get(PATH + f"&user_id={OWNER}")
