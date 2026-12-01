@@ -39,7 +39,7 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.ingest import egress
 from app.marketdata import daily_bars_outbox, quotes_read
-from app.marketdata.daily_bars_gaps import scan
+from app.marketdata.daily_bars_gaps import Coverage, ScopeReport, scan
 from app.marketdata.daily_finality import BEIJING
 from app.workers import jobs
 
@@ -242,12 +242,50 @@ def test_baseline(pg: Engine, run: Run) -> None:
     assert current["totals"]["minute"]["terminal_readable"]["missing"] == 22800
     assert report["market"]["totals"]["daily"]["denominator_symbol_days"] == 140
     assert report["requested_calls"] == 0
+    assert report["batch_counts"]["gap_count"] == {"daily": 6, "minute": 95}
     assert "enqueue_eligible=false" in run("--format", "md")
 
     with pg.connect() as conn:
         for day, expected in ((early_day, set()), (LATEST, set(CODES[:-1]))):
             closes = quotes_read._daily_closes(conn, tuple(CODES), LICENCE, at(day, 17, 10))
             assert {code for code, row in closes.items() if row.trade_date == day} == expected
+
+
+@pytest.mark.parametrize(("day", "daily", "minute"), [(MONDAY, 5, 5), (LATEST, 1, 0)])
+def test_batch_counts(pg: Engine, run: Run, day: dt.date, daily: int, minute: int) -> None:
+    seed(pg, gaps=True)
+    with pg.begin() as conn:
+        conn.execute(update(watchlist_items).values(added_at=at(OPEN[0], 0)))
+    report = run("--days", "1", now=at(day, 19))
+    assert report["batch_counts"] == {
+        "gap_count": {"daily": daily, "minute": minute},
+        "deduped_enqueued": 0,
+        "requests": 0,
+        "receipts": 0,
+        "filled": 0,
+        "terminal_readable_target_days": 0,
+    }
+    assert "只读 dry-run" in report["batch_counts_notes"]
+    assert report["requested_calls"] == 0
+    markdown = run("--days", "1", "--format", "md", now=at(day, 19))
+    assert (
+        f"gap_count（日线={daily}，分钟={minute}），deduped_enqueued=0，requests=0，"
+        "receipts=0，filled=0，terminal_readable_target_days=0"
+    ) in markdown.splitlines()
+
+
+def test_batch_targets_match_owner_and_frequency() -> None:
+    other_owner = uuid4()
+    daily, minute = Coverage(), Coverage()
+    daily.gap_targets.update((OWNER, code) for code in CODES[:3])
+    daily.gap_targets.add((other_owner, CODES[0]))
+    minute.gap_targets.add((OWNER, CODES[0]))
+    daily.readable_targets.update({(OWNER, CODES[0]), (other_owner, CODES[1])})
+    minute.readable_targets.update({(OWNER, CODES[0]), (OWNER, CODES[2])})
+    scope = ScopeReport()
+    scope.add(LATEST, daily, minute)
+    assert scope.gap_count == {"daily": 3, "minute": 1}
+    assert scope.terminal_readable_target_days == 1
 
 
 def test_intervals(pg: Engine, run: Run) -> None:
@@ -322,7 +360,10 @@ def test_auction_and_special_day(pg: Engine, run: Run) -> None:
         if removed:
             with pg.begin() as conn:
                 conn.execute(delete(minute_bars).where(sa.or_(*removed)))
-        current = run(*flags)["current"]
+        report = run(*flags)
+        assert report["batch_counts"]["gap_count"] == {"daily": 0, "minute": missing}
+        assert report["batch_counts"]["terminal_readable_target_days"] == 0
+        current = report["current"]
         minute = current["days"][0]["minute"]
         assert minute["terminal_readable"]["bars"] == 1200 - missing
         assert minute["terminal_readable"]["missing"] == missing
@@ -405,7 +446,9 @@ def test_verified_suspension(pg: Engine, run: Run) -> None:
             trade_date=LATEST, status="done", receipt_digest="fictional",
             attempted_at=at(LATEST, 17, 15), finished_at=at(LATEST, 17, 25),
         ))
-    row = run("--days", "1")["current"]["days"][0]
+    report = run("--days", "1")
+    assert report["batch_counts"]["gap_count"] == {"daily": 0, "minute": 0}
+    row = report["current"]["days"][0]
     assert row["daily"]["terminal_readable"]["suspended_symbol_days"] == 2
     assert row["daily"]["terminal_readable"]["expected"] == 3
     assert row["minute"]["terminal_readable"]["suspended_symbol_days"] == 1

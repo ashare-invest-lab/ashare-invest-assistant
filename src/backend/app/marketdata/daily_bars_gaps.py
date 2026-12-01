@@ -56,6 +56,8 @@ class Coverage:
         bars=0, evidenced_symbol_days=0,
     ))
     issues: Counter[str] = field(default_factory=Counter)
+    gap_targets: set[tuple[uuid.UUID, str]] = field(default_factory=set)
+    readable_targets: set[tuple[uuid.UUID, str]] = field(default_factory=set)
 
     def inventory(self, codes: Iterable[str], raw: dict[str, int]) -> None:
         for code in codes:
@@ -102,12 +104,20 @@ class ScopeReport:
         "daily": {}, "minute": {},
     })
     early_daily: list[dict[str, str | bool]] = field(default_factory=list)
+    gap_count: dict[str, int] = field(default_factory=lambda: {"daily": 0, "minute": 0})
+    terminal_readable_target_days: int = 0
 
     def add(self, day: dt.date, daily: Coverage, minute: Coverage) -> None:
         entry: dict[str, object] = {"date": day.isoformat()}
+        readable_codes: set[str] = set()
         for kind, coverage in (("daily", daily), ("minute", minute)):
             self.totals[kind].merge(coverage)
             entry[kind] = coverage.output(market=self.market, minute=kind == "minute")
+            self.gap_count[kind] += len({code for _, code in coverage.gap_targets})
+            # Match the owner's evidence at the same frequency, then count each code once.
+            readable_codes.update(code for _, code in
+                                  coverage.gap_targets & coverage.readable_targets)
+        self.terminal_readable_target_days += len(readable_codes)
         self.days.append(entry)
 
     def gap(self, kind: str, code: str, day: dt.date, previous: dt.date | None) -> None:
@@ -277,6 +287,7 @@ def _assess(
     before_final, before_close = cutoff < final_at(day), cutoff < _at(day, CLOSE)
 
     for code in sorted(codes):
+        target = (owner.id, code)
         row = bars.get(code)
         if row is None or row.fetched_at is None or row.fetched_at > cutoff:
             status = "missing"
@@ -301,12 +312,14 @@ def _assess(
         else:
             d["expected"] += 1
             if status == "readable" and row is not None:
+                daily.readable_targets.add(target)
                 d["bars"] += 1
                 daily.as_of_backtestable["bars"] += (
                     code in replay_codes and row.fetched_at <= replay_at
                 )
             else:
                 scope.gap("daily", code, day, previous)
+                daily.gap_targets.add(target)
                 d["missing"] += 1
                 daily.issues[status] += 1
         m = minute.terminal_readable
@@ -329,6 +342,9 @@ def _assess(
                 m["missing"] += MINUTE_SLOTS - labels
                 if labels < MINUTE_SLOTS:
                     scope.gap("minute", code, day, previous)
+                    minute.gap_targets.add(target)
+                else:
+                    minute.readable_targets.add(target)
 
 
 def scan(
@@ -375,6 +391,20 @@ def scan(
         "as_of": now.isoformat(), "requested_trading_days": days,
         "known_trading_days": len(session_days), "calendar_uncovered_dates": uncovered,
         "recovery_window_issues": windows, "requested_calls": 0,
+        "batch_counts": {
+            "gap_count": current.gap_count,
+            "deduped_enqueued": 0,
+            "requests": 0,
+            "receipts": 0,
+            "filled": 0,
+            "terminal_readable_target_days": current.terminal_readable_target_days,
+        },
+        "batch_counts_notes": (
+            "N1 为只读 dry-run，不入队、不发实际 HTTP、不接收回执、不补入，各项单独计数。"
+            "缺口按当前名单的股票日分频率统计，排除该频率的早到待验证、停牌和待核。"
+            "终端可读目标日按同一用户和对应频率匹配查询时点可见的缺口与可读证据，"
+            "股票日只计一次。本批无补入，同一查询快照中的缺口仍未达到对应的可读条件。"
+        ),
         "issues": dict(issues),
         "scope_units": {"current": "owner_symbol_day", "historical": "owner_symbol_day",
                         "market": "listed_sh_sz_symbol_day"},

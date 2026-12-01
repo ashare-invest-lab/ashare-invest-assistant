@@ -13,10 +13,16 @@ from app.marketdata.daily_bars_gaps import EARLY_FINAL, scan
 
 
 def _markdown(report: dict[str, Any]) -> str:
+    batch = report["batch_counts"]
+    gaps = batch["gap_count"]
     lines = [
         "# 行情缺口",
         f"查询时点 {report['as_of']}，已知开市日 {report['known_trading_days']}"
         f"/{report['requested_trading_days']}，requested_calls={report['requested_calls']}",
+        f"\ngap_count（日线={gaps['daily']}，分钟={gaps['minute']}），"
+        f"deduped_enqueued={batch['deduped_enqueued']}，requests={batch['requests']}，"
+        f"receipts={batch['receipts']}，filled={batch['filled']}，"
+        f"terminal_readable_target_days={batch['terminal_readable_target_days']}",
         "\n普通交易日按北京时间 09:31–11:30、13:01–15:00 的 240 个分钟结束标签计数，"
         "含 14:58、14:59、15:00。is_final 仅用于分钟回测参考，不影响缺口、完整或待核计数。",
     ]
