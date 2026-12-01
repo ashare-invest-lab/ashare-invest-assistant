@@ -1,11 +1,14 @@
+import { IS_MOCK } from '../lib/env';
 import { fmtTime } from '../lib/format';
 import { dayMinutes } from '../lib/market';
 import { apiGet } from './client';
 import { ENUMS } from './enums';
 import type { Bar, BarsResponse, Gap } from './types';
 
-// 后端 1m 读取接口合入并可用后只需改成 true，ChartPanel 和其它调用方无需改动。
-export const USE_MIN1_API: boolean = false;
+const isProduction = import.meta.env.MODE === 'production';
+const isTest = import.meta.env.MODE === 'test';
+export const USE_MIN1_API: boolean = isProduction
+  || !(IS_MOCK || (isTest && import.meta.env.VITE_USE_MOCK !== 'false'));
 export function min1PollInterval(session: string | undefined, useApi: boolean): number | false {
   return useApi && (session === 'morning' || session === 'afternoon' || session === 'closing_auction') ? 60_000 : false;
 }
@@ -102,6 +105,7 @@ function adaptMin1Bars(value: unknown): BarsResponse {
   };
 }
 
+// 本地编号对照 #586 契约：E1–E4 同号，E6 → E5，E7 → E6，E5/E8 → E7，E9 → E8。
 export type Min1Scenario = 'E1' | 'E2' | 'E3' | 'E4' | 'E5' | 'E6' | 'E7' | 'E8' | 'E9';
 
 const mockDate = '2041-05-07';
@@ -114,9 +118,9 @@ export function setMin1Scenario(scenario?: Min1Scenario) {
 }
 
 function mockMin1Bars(code: string, tradeDate?: string): BarsResponse {
-  // 未切换 scenario 时：999994 走空态 E6；其余（含既有演示代码）按终端交易日生成可画的 E9，避免现有分时标记用例被空态打掉。
-  const scenario = mockScenario ?? (code === '999994.SH' ? 'E6' : 'E9');
-  const date = mockScenario || code === '999993.SH' || code === '999994.SH' ? mockDate : (tradeDate ?? mockDate);
+  const scenario = mockScenario ?? (code === '999993.SH' ? 'E9' : 'E6');
+  // 测试显式启用 E9 时可跟随终端夹具交易日，以便和既有盘中事件对齐。
+  const date = isTest && mockScenario === 'E9' ? (tradeDate ?? mockDate) : mockDate;
   const name = mockNames.get(code) ?? (code ? '虚构证券' : '');
   const key = `bars.${code}.1m`;
   const empty: BarsResponse = {
@@ -174,7 +178,7 @@ function mockMin1Bars(code: string, tradeDate?: string): BarsResponse {
 }
 
 export async function readMin1Bars(code: string, signal?: AbortSignal, useApi = USE_MIN1_API, tradeDate?: string): Promise<BarsResponse> {
-  const payload = useApi
+  const payload = isProduction || useApi
     ? await apiGet<unknown>(`/securities/${encodeURIComponent(code)}/bars`, params, signal)
     : mockMin1Bars(code, tradeDate);
   return adaptMin1Bars(payload);

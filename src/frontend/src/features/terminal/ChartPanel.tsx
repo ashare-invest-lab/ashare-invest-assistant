@@ -70,7 +70,6 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
   const closeTag = q ? quoteCloseTag(row.data_status, q.t, row.data_as_of, freshness) : null;
   const quoteTime = !closeTag && q?.t ? fmtTime(q.t) : null;
-  const hasPrice = q?.price !== null && q?.price !== undefined && q?.price !== '';
   return (
     <>
       <div className="quote-head" data-testid="quote-head">
@@ -82,7 +81,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
             <span className={`q-price mono ${pctClass(q.change_pct)}`}>{fmtPrice(q.price, securityTypeOf(row))}</span>
             {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
             <span className={`mono ${pctClass(changePct)}`}>
-              {hasPrice && pre ? `${signed(Number(q.price) - Number(pre))} ` : ''}{changePct != null ? `(${signed(changePct)}%)` : '—'}
+              {changePct != null ? `(${signed(changePct)}%)` : '—'}
             </span>
             <span className="muted small mono">成交额 {fmtAmount(q.amount)}</span>
             {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteClockText(quoteTime)}</span> : null}

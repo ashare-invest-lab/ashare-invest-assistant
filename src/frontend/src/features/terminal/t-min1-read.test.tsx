@@ -34,6 +34,7 @@ vi.mock('../../components/charts/IntradayChart', () => ({
 }));
 
 const code = '999993.SH';
+const nonFixtureCode = '999995.SH';
 const date = '2041-05-07';
 const barsPath = '/api/v1/securities/:code/bars';
 
@@ -52,6 +53,7 @@ function renderChart(securityCode = code, tradeDate = date, session = 'morning')
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 function expectOnlyState(state: 'loading' | 'error' | 'empty') {
@@ -65,6 +67,7 @@ function expectOnlyState(state: 'loading' | 'error' | 'empty') {
 afterEach(() => {
   source.useApi = undefined;
   setMin1Scenario();
+  vi.unstubAllEnvs();
 });
 
 describe('F1 可切换分时 mock', () => {
@@ -122,16 +125,51 @@ describe('F1 可切换分时 mock', () => {
     expect(onBars).not.toHaveBeenCalled();
   });
 
-  it('默认未切换时按终端交易日生成可画分时，不把其他证券打成空态', async () => {
-    const bars = await readMin1Bars('999995.SH', undefined, false, '2026-11-02');
-    expect(bars.data_status).toBe('fresh');
-    expect(bars.items[0].t).toBe('2026-11-02T09:31:00+08:00');
-    expect(bars.items.at(-1)?.t).toBe('2026-11-02T10:31:00+08:00');
+  it.each(['999994.SH', nonFixtureCode])('默认未切换时 %s 显示未采集且不画图', async (securityCode) => {
+    const bars = await readMin1Bars(securityCode);
+    expect(bars.data_status).toBe('unavailable');
+    expect(bars.items).toHaveLength(0);
 
-    renderChart('999995.SH', '2026-11-02');
-    const chart = await screen.findByTestId('intraday');
-    expect(chart).toHaveAttribute('data-first-minute', '2026-11-02T09:31:00+08:00');
+    renderChart(securityCode);
+    expect(within(await screen.findByTestId('min1-empty')).getByText('未采集', { exact: true })).toBeVisible();
+    expectOnlyState('empty');
   });
+});
+
+it('生产模式下真实路径的证券不走 mock，显示未采集且不画图', async () => {
+  vi.stubEnv('MODE', 'production');
+  vi.stubEnv('DEV', false);
+  vi.stubEnv('VITE_USE_MOCK', 'true');
+  vi.resetModules();
+  const production = await vi.importActual<typeof import('../../api/min1Bars')>('../../api/min1Bars');
+  expect(production.USE_MIN1_API).toBe(true);
+  source.useApi = production.USE_MIN1_API;
+
+  const onBars = vi.fn(() => HttpResponse.json({
+    security_code: nonFixtureCode, name: '虚构股票', freq: '1m', adjust: 'none',
+    pre_close: null, items: [], next_before: null, adjust_as_of: null,
+    data_status: 'unavailable', data_as_of: null,
+    gaps: [{ key: `bars.${nonFixtureCode}.1m`, reason: 'no_source', message: '行情读取源尚未接入' }],
+  }));
+  server.use(http.get(barsPath, onBars));
+
+  const client = renderChart(nonFixtureCode);
+  expect(within(await screen.findByTestId('min1-empty')).getByText('未采集', { exact: true })).toBeVisible();
+  expectOnlyState('empty');
+  expect(onBars).toHaveBeenCalledOnce();
+  const results = client.getQueriesData<BarsResponse>({ queryKey: ['terminal-min1-bars'] }).map(([, bars]) => bars);
+  expect(results).toMatchObject([{ data_status: 'unavailable', items: [] }]);
+  expect(within(screen.getByTestId('quote-head')).getByText('(+1.41%)')).toBeVisible();
+});
+
+it('价头涨跌不用分钟线或 mock 的前收', async () => {
+  setMin1Scenario('E9');
+  renderChart();
+  const chart = await screen.findByTestId('intraday');
+  expect(chart).toHaveAttribute('data-pre-close', '"9.90"');
+  const head = within(screen.getByTestId('quote-head'));
+  expect(head.getByText('(+1.41%)')).toBeVisible();
+  expect(head.queryByText(/\+0\.14/)).not.toBeInTheDocument();
 });
 
 it('F4 顶层昨收为空时原样传给图表，涨跌幅显示占位', async () => {
@@ -142,6 +180,15 @@ it('F4 顶层昨收为空时原样传给图表，涨跌幅显示占位', async (
   const head = within(screen.getByTestId('quote-head'));
   expect(head.getByText('—')).toBeVisible();
   expect(head.queryByText(/1\.41%/)).not.toBeInTheDocument();
+});
+
+it('F10 readMin1Bars 的 E9 输出符合 1m 分时契约', async () => {
+  setMin1Scenario('E9');
+  const result = await readMin1Bars(code);
+  expect(result).toMatchObject({ freq: '1m', adjust: 'none', adjust_as_of: null });
+  expect(result.items.map(({ t, pre_close }) => ({ t, pre_close }))).toEqual(
+    minuteEnds().slice(0, 61).map((clock) => ({ t: `${date}T${clock}:00+08:00`, pre_close: null })),
+  );
 });
 
 const emptyScenarios: [Min1Scenario, string][] = [
