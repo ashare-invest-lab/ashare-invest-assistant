@@ -12,7 +12,7 @@ from typing import Any, Literal
 import pytest
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from app.marketdata.bars_read import Bar
+from app.marketdata.bars_read import Bar, BarsResponse
 from app.marketdata.quotes_read import QuoteItem
 from app.marketdata.subresource_read import Gap
 
@@ -104,15 +104,36 @@ def test_complete_minute_preserves_decimal_strings_and_end_time(
 
 
 @pytest.mark.parametrize("field", ["volume", "amount"])
-def test_unknown_minute_quantity_omits_the_public_bar(
+def test_unknown_minute_quantity_remains_null_in_public_bar(
     normalized: dict[str, Any], field: str
 ) -> None:
     minute = normalized["minute"]
     variant = minute["variants"][f"{field}_unverified"]
     assert variant["overrides"] == {field: None}
-    assert variant["emit"] is False
     gaps = [Gap.model_validate(gap) for gap in variant["gaps"]]
     assert [(gap.key, gap.reason) for gap in gaps] == [(f"bars.{field}", "no_source")]
-    with pytest.raises(ValidationError) as exc:
-        Bar.model_validate(minute["item"] | variant["overrides"])
-    assert [error["loc"] for error in exc.value.errors()] == [(field,)]
+    item = minute["item"] | variant["overrides"]
+    # G-FE-MIN1-READ O-2 retains the priced minute with an explicit null measure.
+    assert Bar.model_validate(item).model_dump(mode="json") == item
+
+
+@pytest.mark.parametrize("freq", ["d", "w"])
+@pytest.mark.parametrize("field", ["volume", "amount"])
+def test_non_minute_response_rejects_null_quantity(
+    normalized: dict[str, Any], freq: str, field: str
+) -> None:
+    response = {
+        "security_code": "SYNTHETIC-BAR",
+        "name": "合成证券",
+        "freq": freq,
+        "adjust": "none",
+        "pre_close": None,
+        "adjust_as_of": None,
+        "next_before": None,
+        "items": [normalized["minute"]["item"] | {"t": "2031-01-07", field: None}],
+        "data_status": "fresh",
+        "data_as_of": "2031-01-07T15:00:00+08:00",
+        "gaps": [],
+    }
+    with pytest.raises(ValidationError, match="nullable only for 1m bars"):
+        BarsResponse.model_validate(response)

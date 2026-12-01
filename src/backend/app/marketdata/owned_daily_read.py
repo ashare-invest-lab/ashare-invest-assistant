@@ -1,4 +1,4 @@
-"""Read only proven caller-owned mairui daily bars; never enqueue or fetch."""
+"""Read proven caller-owned mairui bars without scheduling or fetching."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ import uuid
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Engine, select
 
+from app.config import get_settings
+from app.config_files import MarketRulesConfig
 from app.db.tables.market import daily_bars, trading_calendar
 from app.marketdata.bars_read import BarsQuery, PlaceholderBarsReader
 from app.marketdata.daily_snapshot import FINAL_AFTER, active_licence_id
+from app.marketdata.owned_minute_read import read_owned_minutes
 from app.schemas.enums import GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -40,9 +43,14 @@ def _expected_day(conn: Connection, now: dt.datetime) -> dt.date | None:
 
 
 class OwnedDailyBarsReader(PlaceholderBarsReader):
+    def __init__(self, engine: Engine, *, market_rules: MarketRulesConfig | None = None) -> None:
+        super().__init__(engine)
+        self.market_rules = market_rules
+
     def read(self, owner: uuid.UUID, code: str, query: BarsQuery) -> dict[str, Any]:
         content = super().read(owner, code, query)
-        if query.freq != "d" or query.adjust != "none":
+        minute = query.freq == "1m"
+        if not minute and (query.freq != "d" or query.adjust != "none"):
             return content
         now = _now()
         with self.engine.connect() as conn:
@@ -50,12 +58,15 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
             if lid is None:
                 content["gaps"] = [
                     {
-                        "key": "bars",
+                        "key": f"bars.{code}.1m" if minute else "bars",
                         "reason": "data_licence_unavailable",
                         "message": "本人数据证书不可用",
                     }
                 ]
                 return content
+            if minute:
+                rules = self.market_rules or get_settings().business.market_rules
+                return read_owned_minutes(conn, code, lid, query, now, rules, content)
             stmt = select(daily_bars).where(
                 daily_bars.c.code == code,
                 daily_bars.c.adj_type == "none",
