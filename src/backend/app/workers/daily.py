@@ -202,6 +202,10 @@ def analyze(
                 continue
             # P2's factor evidence is for the report. Strategy inputs retain their prior scope.
             factors = [] if "factor_evidence" in instrument else instrument.get("factors", [])
+            # Keep the report-only close-limit receipts out of the strategy registry.
+            scalars = [row for row in instrument.get("scalars", [])
+                       if not (isinstance(row.get("basis"), dict)
+                               and row["basis"].get("close_limit_receipt"))]
             result = evaluate_snapshot(
                 conn,
                 user_id=owner,
@@ -213,7 +217,7 @@ def analyze(
                 registry=registry,
                 market_rules=settings.business.market_rules,
                 factors=factors,
-                scalars=instrument.get("scalars", []),
+                scalars=scalars,
                 lots=instrument.get("lots", []),
                 entry=instrument.get("entry"),
                 holding={

@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, or_, select
+from sqlalchemy import Connection, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.tables.licences import user_data_licence_holds as licence_holds
@@ -16,6 +16,7 @@ from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
+from app.features.close_limits import report_close_limits
 from app.features.horizon_adjust_factors import (
     produce_report_factors,
     read_report_factors,
@@ -275,6 +276,43 @@ def _mairui_unbound(row: object, active: uuid.UUID | None) -> bool:
     return active is None or _col(row, "source_licence_id") != active
 
 
+def _attach_limits(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, day: dt.date,
+    instruments: list[dict[str, Any]], grouped: dict[str, list[Any]], cutoff: dt.datetime,
+) -> None:
+    codes = [i["security_code"] for i in instruments]
+    scalars = report_close_limits(conn, codes, grouped, day, owner, licence, min(cutoff, _utcnow()))
+    if not scalars:
+        return
+    # Two first builds of the same material must publish the same first-seen time.
+    conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:day))"),
+                 {"scope": f"owned-close-limits:{owner}", "day": str(day)})
+    clock = _utcnow()
+    prior: dict[str, str] = {}
+    s = data_snapshots.c
+    for old in conn.execute(select(s["items"], s.hash, s.created_at).where(
+        s.user_id == owner, s.purpose == "report", s.created_at <= clock,
+        s["items"]["schema_version"].astext == OWNED_VERSION,
+        s["items"]["trade_date"].astext == day.isoformat(),
+    ).order_by(s.created_at)):
+        body = old._mapping["items"]
+        if manifest_hash(body) != old.hash:
+            raise ValueError("owned_source_hash_conflict")
+        for inst in body["instruments"]:
+            for scalar in inst.get("scalars", []):
+                receipt = scalar.get("basis", {}).get("close_limit_receipt")
+                if receipt:
+                    prior.setdefault(receipt, scalar["available_at"])
+    for instrument in instruments:
+        code = instrument["security_code"]
+        for scalar in scalars.get(code, []):
+            receipt = manifest_hash({"producer": "close-limits-v1", "code": code,
+                                     "licence": str(licence), "scalar": scalar})
+            scalar["basis"] = {**scalar["basis"], "close_limit_receipt": receipt}
+            scalar["available_at"] = prior.get(receipt, _iso(clock))
+            instrument.setdefault("scalars", []).append(scalar)
+
+
 def build_owned_snapshot(
     conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
 ) -> tuple[uuid.UUID | None, tuple[str, ...]]:
@@ -355,6 +393,7 @@ def build_owned_snapshot(
         sessions = []
 
     if active is not None and sessions:
+        _attach_limits(conn, owner, active, trade_date, instruments, grouped, min(now, as_of))
         end_of_day = _at(trade_date, dt.time.max)
         factor_cutoff = min(now, end_of_day)
         can_produce = derive_factors and now.astimezone(BEIJING).date() == trade_date
