@@ -71,27 +71,60 @@ function EvidenceBlock({ evidence }: { evidence: Evidence[] }) {
 
 const normalizeLessons = (value: string | null) => value?.trim() ? value : null;
 const parseTags = (value: string) => [...new Set(value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean))];
+const sameTags = (left: string[], right: string[]) => left.length === right.length && left.every((tag, i) => tag === right[i]);
 const isVersionConflict = (error: unknown): error is ApiError =>
   error instanceof ApiError && error.status === 409 && error.code === 'VERSION_CONFLICT';
 
+type ReviewVersionDraft = {
+  baseVersionNo: number;
+  baseLessons: string | null;
+  baseTags: string[];
+  baseTagsText: string;
+  lessons: string;
+  tags: string;
+  retainedTags?: string[];
+  rebaseNotes: string[];
+};
+
+function rebaseFieldHint(versionNo: number, draftChanged: boolean, latestChanged: boolean) {
+  if (!draftChanged) return `将采用第 ${versionNo} 版`;
+  if (latestChanged) return `你和第 ${versionNo} 版都改了，改底后保留你的草稿`;
+  return '保留你的草稿';
+}
+
 function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review: ReviewDetail; shownVersionNo: number | null; selectVersion: (versionNo: number) => void }) {
-  const [draft, setDraft] = useState<{ baseVersionNo: number; lessons: string; tags: string } | null>(null);
+  const [draft, setDraft] = useState<ReviewVersionDraft | null>(null);
   const queryClient = useQueryClient();
   const saveVersion = useCreateReviewVersion(review.id);
   const { current_version: current, current_version_no: currentNo } = review;
   const openDraft = () => {
     if (!current || currentNo === null) return;
     saveVersion.reset();
-    setDraft({ baseVersionNo: currentNo, lessons: current.lessons ?? '', tags: current.tags.join(', ') });
+    const tagsText = current.tags.join(', ');
+    setDraft({
+      baseVersionNo: currentNo,
+      baseLessons: normalizeLessons(current.lessons),
+      baseTags: current.tags,
+      baseTagsText: tagsText,
+      lessons: current.lessons ?? '',
+      tags: tagsText,
+      rebaseNotes: [],
+    });
   };
 
   if (!draft) return <Button size="small" onClick={openDraft} disabled={!current || currentNo === null} data-testid="review-edit-version">修订当前版</Button>;
 
   const lessons = normalizeLessons(draft.lessons);
-  const tags = parseTags(draft.tags);
-  const currentTags = parseTags(current?.tags.join(', ') ?? '');
-  const changed = lessons !== normalizeLessons(current?.lessons ?? null)
-    || tags.length !== currentTags.length || tags.some((tag, i) => tag !== currentTags[i]);
+  // A rebase resets the text baseline while keeping any outstanding draft tag edits.
+  const editedTags = draft.tags === draft.baseTagsText ? draft.retainedTags : parseTags(draft.tags);
+  const currentTags = current?.tags ?? draft.baseTags;
+  const currentLessons = normalizeLessons(current?.lessons ?? null);
+  const tags = editedTags ?? currentTags;
+  const changed = lessons !== currentLessons || !sameTags(tags, currentTags);
+  const draftLessonsChanged = lessons !== draft.baseLessons;
+  const draftTagsChanged = editedTags !== undefined && !sameTags(editedTags, draft.baseTags);
+  const latestLessonsChanged = currentLessons !== draft.baseLessons;
+  const latestTagsChanged = !sameTags(currentTags, draft.baseTags);
   const tooManyTags = tags.length > 50;
   // A background refetch can advance the current version while the draft is open.
   const baseChanged = draft.baseVersionNo !== currentNo;
@@ -103,6 +136,31 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
     : baseChanged && !saveVersion.isPending ? currentNo : null;
   const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
   const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !tooManyTags && !saveVersion.isPending;
+  const latestLessonsText = currentLessons ?? '暂无笔记';
+  const latestTagsText = currentTags.length ? currentTags.join('、') : '（无）';
+  const rebase = () => {
+    if (!canRebase) return;
+    const tagsText = draftTagsChanged ? draft.tags : current.tags.join(', ');
+    const rebaseNotes: string[] = [];
+    if (draftLessonsChanged && latestLessonsChanged) {
+      rebaseNotes.push(`笔记：你和第 ${conflictVersion} 版都改了，已保留你的草稿；第 ${conflictVersion} 版的笔记是「${latestLessonsText}」，提交将覆盖它，请核对。`);
+    }
+    if (draftTagsChanged && latestTagsChanged) {
+      rebaseNotes.push(`标签：你和第 ${conflictVersion} 版都改了，已保留你的草稿；第 ${conflictVersion} 版的标签是「${latestTagsText}」，提交将覆盖它，请核对。`);
+    }
+    setDraft({
+      baseVersionNo: conflictVersion,
+      baseLessons: currentLessons,
+      baseTags: current.tags,
+      baseTagsText: tagsText,
+      lessons: draftLessonsChanged ? draft.lessons : current.lessons ?? '',
+      tags: tagsText,
+      retainedTags: draftTagsChanged && !sameTags(tags, currentTags) ? tags : undefined,
+      rebaseNotes,
+    });
+    saveVersion.reset();
+    selectVersion(conflictVersion);
+  };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSubmit) return;
@@ -125,6 +183,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
         }
       },
       onSuccess: (updated) => {
+        queryClient.setQueryData(reviewKeys.one(review.id), updated);
         setDraft(null);
         if (updated.current_version_no !== null) selectVersion(updated.current_version_no);
       },
@@ -151,15 +210,22 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       {conflictVersion !== null ? (
         <div className="small error-box" role="alert" data-testid="review-version-save-error">
           <div>保存失败：当前已是第 {conflictVersion} 版。你的草稿已保留，可改以第 {conflictVersion} 版为底后再提交。</div>
-          <Button size="small" data-testid="review-version-rebase" disabled={!canRebase} onClick={() => {
-            if (!canRebase) return;
-            setDraft({ ...draft, baseVersionNo: conflictVersion });
-            saveVersion.reset();
-          }}>
+          {canRebase ? (
+            <div data-testid="review-version-conflict-latest" style={{ whiteSpace: 'pre-wrap' }}>
+              <div>第 {conflictVersion} 版笔记：{latestLessonsText}（{rebaseFieldHint(conflictVersion, draftLessonsChanged, latestLessonsChanged)}）</div>
+              <div>第 {conflictVersion} 版标签：{latestTagsText}（{rebaseFieldHint(conflictVersion, draftTagsChanged, latestTagsChanged)}）</div>
+            </div>
+          ) : null}
+          <Button size="small" data-testid="review-version-rebase" disabled={!canRebase} onClick={rebase}>
             {canRebase ? `改以第 ${conflictVersion} 版为底` : `正在获取第 ${conflictVersion} 版…`}
           </Button>
         </div>
       ) : saveError ? <ErrorBox error={saveError} prefix="保存新版本失败" /> : null}
+      {draft.rebaseNotes.length ? (
+        <div className="small gap-note" role="note" data-testid="review-version-rebase-note" style={{ whiteSpace: 'pre-wrap' }}>
+          {draft.rebaseNotes.map((note) => <div key={note}>{note}</div>)}
+        </div>
+      ) : null}
       <div style={{ display: 'flex', gap: 8 }}>
         <Button type="primary" htmlType="submit" loading={saveVersion.isPending} disabled={!canSubmit} data-testid="review-version-submit">提交新版本</Button>
         <Button onClick={() => setDraft(null)} disabled={saveVersion.isPending} data-testid="review-version-cancel">取消</Button>

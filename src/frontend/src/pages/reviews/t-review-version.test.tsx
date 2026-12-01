@@ -32,8 +32,8 @@ const original: ReviewCreate = {
   judgement: [{ condition_text: '遵守演示条件', fulfilled: null, note: '待复核' }],
   lessons: '初版笔记', tags: ['初版标签'],
 };
-const createReview = async () => {
-  const response = await post('/reviews', original);
+const createReview = async (body = original) => {
+  const response = await post('/reviews', body);
   expect(response.status).toBe(201);
   return await response.json() as ReviewDetail;
 };
@@ -207,6 +207,123 @@ describe('复盘笔记和标签修订', () => {
     expect(router.state.location.search).toBe('?version=3');
     expect(requests.map(({ base_version_no }) => base_version_no)).toEqual([1, 2]);
     expect(requests[1]).toEqual({ ...current, base_version_no: 2, lessons: draftLessons, tags: ['执行', '复核'] });
+  });
+
+  it.each([
+    {
+      field: '复盘笔记', input: '我的笔记',
+      latest: { lessons: original.lessons, tags: ['新版标签、复核', '观察'] },
+      expected: { lessons: '我的笔记', tags: ['新版标签、复核', '观察'] },
+      lessonHint: '保留你的草稿', tagHint: '将采用第 2 版',
+    },
+    {
+      field: '标签', input: '我的标签，观察',
+      latest: { lessons: '新版笔记', tags: original.tags },
+      expected: { lessons: '新版笔记', tags: ['我的标签', '观察'] },
+      lessonHint: '将采用第 2 版', tagHint: '保留你的草稿',
+    },
+  ])('409 后改底：只改 $field 时采用新版的另一字段', async ({ field, input, latest, expected, lessonHint, tagHint }) => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    const router = renderAt(`${path}?version=1`);
+    await openDraft(user);
+    const edited = screen.getByLabelText(field);
+    await user.clear(edited);
+    await user.type(edited, input);
+    expect((await post(`${path}/versions`, { ...original, ...latest, base_version_no: 1 })).status).toBe(201);
+
+    const requests: ReviewVersionCreate[] = [];
+    server.use(http.post(`${API}${path}/versions`, async ({ request }) => {
+      requests.push(await request.clone().json() as ReviewVersionCreate);
+    }));
+    await user.click(screen.getByTestId('review-version-submit'));
+    const conflict = await screen.findByTestId('review-version-conflict-latest');
+    expect(conflict).toHaveTextContent(`第 2 版笔记：${latest.lessons}（${lessonHint}）`);
+    expect(conflict).toHaveTextContent(`第 2 版标签：${latest.tags.join('、')}（${tagHint}）`);
+    expect(screen.getByTestId('review-notes')).toHaveTextContent('第 1 版笔记');
+
+    await user.click(screen.getByTestId('review-version-rebase'));
+    expect(router.state.location.search).toBe('?version=2');
+    expect(screen.getByTestId('review-notes')).toHaveTextContent('第 2 版笔记');
+    expect(screen.getByLabelText('复盘笔记')).toHaveValue(expected.lessons);
+    expect(screen.getByLabelText('标签')).toHaveValue(field === '标签' ? input : latest.tags.join(', '));
+    expect(screen.queryByTestId('review-version-rebase-note')).toBeNull();
+    await user.click(screen.getByTestId('review-version-submit'));
+
+    await screen.findByText('第 3 版笔记');
+    expect(requests.map(({ base_version_no }) => base_version_no)).toEqual([1, 2]);
+    expect(requests[1]).toEqual({ ...original, ...expected, base_version_no: 2 });
+  });
+
+  it('双方都改笔记时改底保留草稿，并展示冲突版本的笔记原文', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    renderAt(path);
+    await openDraft(user);
+    const lessons = screen.getByLabelText('复盘笔记');
+    await user.clear(lessons);
+    await user.type(lessons, '我的笔记');
+
+    const latestLessons = '对方的笔记\n保留  原文';
+    expect((await post(`${path}/versions`, { ...original, lessons: latestLessons, tags: [], base_version_no: 1 })).status).toBe(201);
+    await user.click(screen.getByTestId('review-version-submit'));
+    const conflict = await screen.findByTestId('review-version-conflict-latest');
+    expect(conflict).toHaveTextContent('第 2 版笔记：对方的笔记 保留 原文（你和第 2 版都改了，改底后保留你的草稿）');
+    expect(conflict).toHaveTextContent('第 2 版标签：（无）（将采用第 2 版）');
+
+    await user.click(screen.getByTestId('review-version-rebase'));
+    expect(lessons).toHaveValue('我的笔记');
+    const note = screen.getByTestId('review-version-rebase-note');
+    expect(note).toHaveAttribute('role', 'note');
+    expect(note.textContent).toBe(`笔记：你和第 2 版都改了，已保留你的草稿；第 2 版的笔记是「${latestLessons}」，提交将覆盖它，请核对。`);
+    await user.type(lessons, '补充');
+    expect(note).toBeVisible();
+    await user.click(screen.getByTestId('review-version-cancel'));
+    await openDraft(user);
+    expect(screen.queryByTestId('review-version-rebase-note')).toBeNull();
+  });
+
+  it('只改笔记时原样提交含顿号的历史标签', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview({ ...original, tags: ['观察、复核'] });
+    const path = `/reviews/${id}`;
+    const requests: ReviewVersionCreate[] = [];
+    server.use(http.post(`${API}${path}/versions`, async ({ request }) => {
+      requests.push(await request.clone().json() as ReviewVersionCreate);
+    }));
+    renderAt(path);
+    await openDraft(user);
+    expect(screen.getByLabelText('标签')).toHaveValue('观察、复核');
+    expect(screen.getByTestId('review-version-submit')).toBeDisabled();
+    await user.type(screen.getByLabelText('复盘笔记'), '补充');
+    await user.click(screen.getByTestId('review-version-submit'));
+
+    await screen.findByText('第 2 版笔记');
+    expect(requests).toEqual([{ ...original, base_version_no: 1, lessons: `${original.lessons}补充`, tags: ['观察、复核'] }]);
+  });
+
+  it('保存成功后详情和版本列表重取失败，仍显示 POST 返回的新笔记', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    const router = renderAt(path);
+    await openDraft(user);
+    await screen.findByTestId('review-version-1');
+    const fail = () => HttpResponse.json({ error: { code: 'TEST_ERROR', message: '虚构重取错误' } }, { status: 500 });
+    const detailGet = vi.fn(fail);
+    server.use(http.get(`${API}${path}`, detailGet), http.get(`${API}${path}/versions`, fail));
+    const lessons = screen.getByLabelText('复盘笔记');
+    await user.clear(lessons);
+    await user.type(lessons, '保存成功的新笔记');
+    await user.click(screen.getByTestId('review-version-submit'));
+
+    await screen.findByText('第 2 版笔记');
+    expect(detailGet).toHaveBeenCalled();
+    expect(screen.getByTestId('review-notes')).toHaveTextContent('保存成功的新笔记');
+    expect(screen.queryByTestId('review-version-draft')).toBeNull();
+    expect(router.state.location.search).toBe('?version=2');
   });
 
   it('后台重取发现新版时可改底，草稿与新版内容相同时禁止提交', async () => {
