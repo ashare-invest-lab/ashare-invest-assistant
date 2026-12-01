@@ -249,7 +249,7 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
                 live,
                 shared_budget_check=budget,
                 credential_loader=loader,
-                transport=wire,
+                sender=wire,
             )
             assert written == 1
             wire.assert_called_once_with(
@@ -264,7 +264,7 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
                     live,
                     shared_budget_check=budget,
                     credential_loader=loader,
-                    transport=wire,
+                    sender=wire,
                 )
             wire.assert_not_called()
             loader.assert_not_called()

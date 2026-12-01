@@ -11,7 +11,7 @@ from pathlib import Path
 from sqlalchemy import Engine, select
 
 from app.db.tables.market import securities
-from app.ingest import egress
+from app.ingest import daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.security_status import StatusRequest
@@ -41,7 +41,7 @@ def collect_status(
     *,
     shared_budget_check: Callable[[], None],
     credential_loader: Callable[[Engine, uuid.UUID], str],
-    transport: Callable[..., tuple[int, object]],
+    sender: Callable[..., tuple[int, object]],
 ) -> int:
     """Run one bounded collection. The caller supplies the existing shared gate."""
     # U12: Beijing exchange endpoint coverage remains unverified.
@@ -91,7 +91,8 @@ def collect_status(
     except Exception:  # noqa: BLE001 - the caller must not receive credential diagnostics
         raise DailyHaltError("security status credential unavailable") from None
     try:
-        response = egress.mairui_get(
+        response = daily_lists.daily_bars_seam(
+            egress.mairui_get,
             lease=live.lease,
             core=live.core,
             engine=live.engine,
@@ -103,7 +104,7 @@ def collect_status(
             clock=live.clock,
             stop=live.stop,
             halt=live.halt,
-            transport=transport,
+            sender=sender,
             query=request.query,
             decimal=True,
             preflight=before_send,
