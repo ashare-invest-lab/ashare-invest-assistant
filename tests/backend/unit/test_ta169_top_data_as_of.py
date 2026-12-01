@@ -101,9 +101,12 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         return result
 
     def read_quotes(
-        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...]
+        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
     ) -> Any:
         assert connection is conn and owner == OWNER
+        assert (  # noqa: S101
+            stale_threshold_s == settings.business.realtime.intervals.effective_stale_threshold_s
+        )
         return quotes_read.QuotesResponse(
             items=[
                 quotes_read.QuoteItem(
