@@ -222,7 +222,7 @@ B2 的**写入**另有一道前置：READERS-4 的版本表迁移（0047/PR #630
 
 B1 各单：
 
-B1 的三张迁移单（I-B1-1 交易日历、I-B1-2 复权与权息、I-B1-5 证券状态与主数据有效段）不预占编号，按合入顺序串行取号：每张在合入前先 rebase 或合入当时的 main，再取当时 main 上 alembic 唯一 head 的下一号作为本单 revision，down_revision 指向该 head；禁止出现多个 head，也禁止使用 merge revision。以 #630 头 `aca999b7` 为基点示例：当时唯一 head 为 0046，本单取 revision=0047、down_revision=0046（文件 `src/backend/migrations/versions/0047_readers_4_p1_versions.py`，`revision = "0047"`，`down_revision = "0046"`）。此后若 B1 第一张合入时 main 的唯一 head 已是 0047，则取 0048←0047，依此类推。CI 已校验 `alembic heads` 只有 1 个，且 down_revision 必须是单值、链连续、无分叉：`tests/backend/unit/test_tb110_migration_heads_chain_t_t70b.py` 的 `test_migration_heads_single_and_chain_continuous`（登记于 `tests/ci-groups.yaml` 的 parallel 组）。
+B1 的三张迁移单（I-B1-1 交易日历、I-B1-2 复权与权息、I-B1-5 证券状态与主数据有效段）不预占编号，按合入顺序串行取号：每张在合入前只用普通 merge（`git merge origin/main`）把当时的 main 同步进本分支（禁止 rebase、禁止强推），再取当时 main 上 alembic 唯一 head 的下一号作为本单 revision，down_revision 指向该 head；禁止出现多个 head，也禁止使用 merge revision。以 #630 头 `aca999b7` 为基点示例：当时唯一 head 为 0046，本单取 revision=0047、down_revision=0046（文件 `src/backend/migrations/versions/0047_readers_4_p1_versions.py`，`revision = "0047"`，`down_revision = "0046"`）。此后若 B1 第一张合入时 main 的唯一 head 已是 0047，则取 0048←0047，依此类推。CI 已校验 `alembic heads` 只有 1 个，且 down_revision 必须是单值、链连续、无分叉：`tests/backend/unit/test_tb110_migration_heads_chain_t_t70b.py` 的 `test_migration_heads_single_and_chain_continuous`（登记于 `tests/ci-groups.yaml` 的 parallel 组）。
 
 | 单号 | 目标 | 验收要点 |
 |---|---|---|
@@ -696,3 +696,6 @@ QC 出处有三处：
 |---|---|---|
 | 把指 READERS-4 迁移的「0044」改为实际编号 | 全文检索到 10 处「0044」，全部是 READERS-4 迁移残留（M8/M9/M10 依赖列、B2 写入前置、I-B2-1、U21、r2 知悉第 1 条），无一处与 READERS-4 无关，全部改为 0047；知悉第 1 条补记核实出处与「原契约写 0044，以本核实为准」 | §2.2 M8/M9/M10、§3 后 B2 写入前置、§4 I-B2-1、§7 U21、修订记录 r2 知悉第 1 条 |
 | 加 B1 三张迁移单的编号规则 | 在「B1 各单」表前写入编号规则（不预占、按合入顺序串行取号、禁止多 head 与 merge revision、CI 已有单头校验的位置、以 0047←0046 为基点示例） | §4「B1 各单」之前 |
+
+## 修订记录 r4（t1164）
+- §4「B1 各单」编号规则：「先 rebase 或合入当时的 main」改为「只用普通 merge 同步 main，禁止 rebase、禁止强推」，与项目纪律一致；其余不动。
