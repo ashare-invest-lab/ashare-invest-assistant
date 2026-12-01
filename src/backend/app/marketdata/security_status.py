@@ -1,15 +1,16 @@
-"""Use an observed limit row and qualified, unadjusted daily bars."""
+"""Compute session flags from qualified, unadjusted daily bars and reviewed rules."""
 
 from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import Connection, and_, select
 
-from app.db.tables.market import daily_bars, security_status_daily, trading_calendar
+from app.db.tables.market import daily_bars, trading_calendar
 from app.marketdata.daily_finality import final_daily_bar_clause
 
 
@@ -21,6 +22,34 @@ class LimitSession:
     is_limit_down_close: bool | None
 
 
+def pc_limits(
+    pre_close: Decimal | None,
+    ratio: Decimal | None,
+    *,
+    cross_check: Decimal | None = None,
+) -> tuple[Decimal | None, Decimal | None]:
+    """F35/F36 arithmetic after the caller resolves the applicable daily rule.
+
+    Supply a fraction, or None when the rule is missing, uncertain or has no
+    limits. A verified jnfh reference can veto pc but cannot supply it.
+    """
+    if (pre_close is None or not pre_close.is_finite() or pre_close <= 0
+            or ratio is None or not ratio.is_finite() or not 0 < ratio < 1):
+        return None, None
+    cent = Decimal("0.01")
+    reference = pre_close.quantize(cent, rounding=ROUND_HALF_UP)
+    if reference <= 0:
+        return None, None
+    if cross_check is not None and (
+        not cross_check.is_finite() or cross_check <= 0
+        or cross_check.quantize(cent, rounding=ROUND_HALF_UP) != reference
+    ):
+        return None, None
+    up = (pre_close * (1 + ratio)).quantize(cent, rounding=ROUND_HALF_UP)
+    down = (pre_close * (1 - ratio)).quantize(cent, rounding=ROUND_HALF_UP)
+    return max(reference + cent, up), max(cent, min(reference - cent, down))
+
+
 def read_limit_sessions(
     conn: Connection,
     code: str,
@@ -28,13 +57,14 @@ def read_limit_sessions(
     *,
     licence_id: uuid.UUID,
     as_of: dt.datetime,
+    daily_ratios: Mapping[dt.date, Decimal | None],
+    reference_checks: Mapping[dt.date, Decimal] | None = None,
 ) -> tuple[LimitSession, ...]:
-    """Read available evidence; absent bars and unqualified limits stay unknown."""
+    """Use final owned bars; missing rules or pc leave the close flags unknown."""
     if as_of.utcoffset() is None:
         raise ValueError("limit session cutoff requires a time zone")
     if not trade_dates:
         return ()
-    values = security_status_daily.c
     calendar = trading_calendar.c
     bars = daily_bars.c
     rows = conn.execute(
@@ -43,8 +73,7 @@ def read_limit_sessions(
             bars.is_suspended,
             bars.close,
             bars.volume,
-            values.limit_up,
-            values.limit_down,
+            bars.pre_close,
         )
         .select_from(
             trading_calendar.outerjoin(
@@ -57,13 +86,6 @@ def read_limit_sessions(
                     bars.source_licence_id == licence_id,
                     bars.fetched_at <= as_of,
                     final_daily_bar_clause(bars.trade_date, bars.fetched_at),
-                ),
-            ).outerjoin(
-                security_status_daily,
-                and_(
-                    values.trade_date == calendar.date,
-                    values.code == code,
-                    values.first_seen_at <= as_of,
                 ),
             )
         )
@@ -83,12 +105,14 @@ def read_limit_sessions(
         ):
             sessions.append(LimitSession(row.date, None, None, None))
         else:
-            sessions.append(
-                LimitSession(
-                    row.date,
-                    True,
-                    row.close == row.limit_up if row.limit_up is not None else None,
-                    row.close == row.limit_down if row.limit_down is not None else None,
-                )
+            upper, lower = pc_limits(
+                row.pre_close, daily_ratios.get(row.date),
+                cross_check=reference_checks.get(row.date) if reference_checks else None,
             )
+            sessions.append(LimitSession(
+                row.date,
+                True,
+                row.close == upper if upper is not None else None,
+                row.close == lower if lower is not None else None,
+            ))
     return tuple(sessions)

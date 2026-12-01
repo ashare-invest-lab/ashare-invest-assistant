@@ -911,7 +911,9 @@ security_status_daily = Table(
     num("limit_down"),
     num("float_shares"),
     num("total_shares"),
-    txt("source", nullable=False),
+    txt("source", comment="Origin of the status fields only"),
+    txt("limit_source"),
+    ts("limit_first_seen_at"),
     ts("first_seen_at", nullable=False),
     uuid_col("raw_payload_id"),
     PrimaryKeyConstraint("code", "trade_date"),
@@ -919,12 +921,21 @@ security_status_daily = Table(
     ForeignKeyConstraint(
         ["raw_payload_id"], ["market.raw_payloads.id"], ondelete="SET NULL",
     ),
-    one_of("source", ("mairui", "mairui_stopprice")),
+    one_of("source", ("mairui_instrument",)),
+    one_of("limit_source", ("vendor_instrument", "vendor_stopprice", "derived_pc")),
     CheckConstraint(
-        "source <> 'mairui_stopprice' OR (list_date IS NULL AND suspend_days IS NULL "
+        "source IS NOT NULL OR (list_date IS NULL AND suspend_days IS NULL "
         "AND float_shares IS NULL AND total_shares IS NULL)",
-        name="history_limits_only",
+        name="status_fields_require_source",
+    ),
+    CheckConstraint(
+        "limit_source IS NOT NULL OR (limit_up IS NULL AND limit_down IS NULL)",
+        name="limit_fields_require_source",
+    ),
+    CheckConstraint(
+        "(limit_source IS NULL) = (limit_first_seen_at IS NULL)",
+        name="limit_source_seen_together",
     ),
     schema=MARKET,
-    comment="M5 observed current status and M6 historical executable limits",
+    comment="M5 observed status and M5/M6 vendor limit evidence",
 )

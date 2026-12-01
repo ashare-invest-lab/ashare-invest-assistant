@@ -44,6 +44,9 @@ def collect_status(
     transport: Callable[..., tuple[int, object]],
 ) -> int:
     """Run one bounded collection. The caller supplies the existing shared gate."""
+    # U12: Beijing exchange endpoint coverage remains unverified.
+    if request.code.endswith(".BJ"):
+        raise DailyHaltError("security status provider coverage is unverified for this exchange")
     requested_at = live.clock()
     if requested_at.utcoffset() is None:
         raise ValueError("security status collection requires a time zone")

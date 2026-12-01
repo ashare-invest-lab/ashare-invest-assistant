@@ -13,8 +13,11 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.ingest.security_status import StatusRequest
-from app.ingest.security_status_store import record_status
-from sqlalchemy import Engine, select
+from app.ingest.security_status_store import (
+    record_derived_limit_comparison,
+    record_status,
+)
+from sqlalchemy import Engine, select, update
 
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg as isolated_pg  # noqa: PLC0414
 
@@ -25,12 +28,12 @@ CLOSED = PAST + dt.timedelta(days=1)
 SEEN = dt.datetime(2026, 11, 30, 3, tzinfo=dt.UTC)
 
 
-def seed(eng: Engine) -> None:
+def seed(eng: Engine, code: str = CODE) -> None:
     with eng.begin() as conn:
         conn.execute(
             securities.insert().values(
-                code=CODE,
-                exchange="SH",
+                code=code,
+                exchange=code.split(".")[1],
                 type="stock",
                 name="合成证券",
                 listing_status="listed",
@@ -46,95 +49,108 @@ def seed(eng: Engine) -> None:
         )
 
 
-def test_m6_does_not_replace_m5_and_never_invents_historical_status(
-    isolated_pg: Engine,
+@pytest.mark.parametrize("code", ["999991.SH", "999991.BJ"])
+@pytest.mark.parametrize("different", [False, True])
+def test_vendor_limit_family_takeover_retains_first_observation(
+    isolated_pg: Engine, code: str, different: bool,
 ):
+    seed(isolated_pg, code)
+    current = StatusRequest(code, "mairui")
+    history = StatusRequest(code, "mairui_stopprice")
+    past = {"t": PAST.isoformat(), "h": "11.00", "l": "9.00"}
+    m6_today = {"t": CURRENT.isoformat(), "h": "12.00", "l": "10.00"}
+    m5_today = {
+        "od": "20100105",
+        "up": "12.10" if different else m6_today["h"],
+        "dp": "9.90" if different else m6_today["l"],
+        "is": 1,
+        "payload_note": "unrecognized field",
+    }
+    later = SEEN + dt.timedelta(minutes=1)
+    stmt = select(security_status_daily).order_by(security_status_daily.c.trade_date)
+    with isolated_pg.begin() as conn:
+        def record(request, payload, at):
+            return record_status(
+                conn, request, payload, first_seen_at=at, credential="fictional-only",
+            )
+
+        assert record(history, [past, m6_today, past | {"t": CLOSED.isoformat()}], SEEN) == 2
+        older, today = conn.execute(stmt).all()
+        assert older.source is today.source is None
+        assert (older.limit_up, older.limit_down, older.limit_source) == (
+            Decimal("11.00"), Decimal("9.00"), "vendor_stopprice",
+        )
+        assert (today.limit_up, today.limit_down, today.limit_source) == (
+            Decimal("12.00"), Decimal("10.00"), "vendor_stopprice",
+        )
+        assert record(history, [past], later) == 0
+        assert record(current, m5_today, later) == 1
+        assert record(history, [m6_today], later + dt.timedelta(seconds=1)) == 0
+        assert record(current, m5_today, later + dt.timedelta(seconds=2)) == 0
+
+        gap_rows = conn.scalars(select(raw_payloads.c.body).where(
+            raw_payloads.c.status == "limit_conflict",
+        )).all()
+        if different:
+            assert gap_rows == [{
+                "trade_date": CURRENT.isoformat(), "existing_source": "vendor_stopprice",
+                "incoming_source": "vendor_instrument",
+                "existing": ["12.00", "10.00"], "incoming": ["12.10", "9.90"],
+            }]
+        else:
+            assert gap_rows == []
+
+        older, today = conn.execute(stmt).all()
+        assert today.source == "mairui_instrument"
+        assert today.list_date == dt.date(2010, 1, 5)
+        assert today.suspend_days is today.float_shares is today.total_shares is None
+        assert (today.limit_up, today.limit_down, today.limit_source) == (
+            Decimal(m5_today["up"]), Decimal(m5_today["dp"]), "vendor_instrument",
+        )
+        assert older.first_seen_at == older.limit_first_seen_at == today.limit_first_seen_at == SEEN
+        assert older.list_date is older.suspend_days is older.float_shares is older.total_shares is None
+        assert conn.scalar(select(securities.c.list_date)) == dt.date(2009, 1, 1)
+        m5_raw = conn.scalars(select(raw_payloads.c.body).where(
+            raw_payloads.c.endpoint == "/hsstock/instrument/{code}",
+        )).all()
+        assert len(m5_raw) == 2
+        assert all(body == {k: m5_today[k] for k in ("od", "up", "dp", "is")} for body in m5_raw)
+        assert len(conn.scalars(select(raw_payloads.c.body).where(
+            raw_payloads.c.endpoint == "/hsstock/stopprice/history/{code}",
+        )).all()) == 3
+        assert record(history, [past | {"h": "11.50"}], later) == 0
+        assert conn.execute(stmt).first().limit_up == Decimal("11.00")
+        assert len(conn.scalars(select(raw_payloads.c.id).where(
+            raw_payloads.c.status == "limit_conflict",
+        )).all()) == int(different) + 1
+
+
+def test_unverified_no_limit_leaves_source_empty_and_schema_is_closed(isolated_pg: Engine):
+    from sqlalchemy.exc import IntegrityError
+
     seed(isolated_pg)
     with isolated_pg.begin() as conn:
-        current = StatusRequest(CODE, "mairui")
-        history = StatusRequest(CODE, "mairui_stopprice")
-        assert (
-            record_status(
-                conn,
-                history,
-                [{"t": CURRENT.isoformat(), "h": "8.00", "l": "7.00"}],
-                first_seen_at=SEEN,
-                credential="fictional-only",
-            )
-            == 0
-        )
-        assert (
-            record_status(
-                conn,
-                current,
-                {
-                    "od": "20100105",
-                    "up": "15.30",
-                    "dp": "13.00",
-                    "is": 1,
-                    "payload_note": "fixture should not enter audit",
-                },
-                first_seen_at=SEEN,
-                credential="fictional-only",
-            )
-            == 1
-        )
-        assert (
-            record_status(
-                conn,
-                history,
-                [
-                    {"t": day.isoformat(), "h": "7.00", "l": "6.00"}
-                    for day in (CURRENT, PAST, CLOSED)
-                ],
-                first_seen_at=SEEN,
-                credential="fictional-only",
-            )
-            == 1
-        )
-        assert (
-            record_status(
-                conn,
-                history,
-                [{"t": PAST.isoformat(), "h": "7.50", "l": "6.00"}],
-                first_seen_at=SEEN + dt.timedelta(minutes=1),
-                credential="fictional-only",
-            )
-            == 0
-        )
-        older, today = conn.execute(
-            select(security_status_daily).order_by(security_status_daily.c.trade_date)
-        ).all()
-        assert (today.trade_date, today.source, today.limit_up) == (
-            CURRENT,
-            "mairui",
-            Decimal("15.30"),
-        )
-        assert today.suspend_days is None
-        assert (
-            older.trade_date,
-            older.source,
-            older.first_seen_at,
-            older.limit_up,
-        ) == (
-            PAST,
-            "mairui_stopprice",
-            SEEN,
-            Decimal("7.00"),
-        )
-        assert (
-            older.list_date
-            is older.suspend_days
-            is older.float_shares
-            is older.total_shares
-            is None
-        )
-        stored_date = conn.scalar(select(securities.c.list_date))
-        assert stored_date == dt.date(2009, 1, 1)
-        raw = conn.scalar(
-            select(raw_payloads.c.body).where(raw_payloads.c.id == today.raw_payload_id)
-        )
-        assert raw == {"od": "20100105", "up": "15.30", "dp": "13.00", "is": 1}
+        assert record_status(
+            conn, StatusRequest(CODE, "mairui_stopprice"),
+            [{"t": PAST.isoformat(), "h": 0, "l": None}],
+            first_seen_at=SEEN, credential="fixture-only",
+        ) == 0
+        assert record_status(
+            conn, StatusRequest(CODE, "mairui"), {"od": "20100105", "up": None, "dp": 0},
+            first_seen_at=SEEN, credential="fixture-only",
+        ) == 1
+        current = conn.execute(select(security_status_daily)).one()
+        assert current.limit_up is current.limit_down is current.limit_source is None
+        assert current.limit_first_seen_at is None
+        for invalid in [
+            {"limit_source": "unverified", "limit_first_seen_at": SEEN},
+            {"limit_up": Decimal("1.00")},
+            {"source": "vendor_stopprice"},
+        ]:
+            with pytest.raises(IntegrityError), conn.begin_nested():
+                conn.execute(security_status_daily.insert().values(
+                    code=CODE, trade_date=PAST, first_seen_at=SEEN, **invalid,
+                ))
 
 
 def test_credential_echo_in_contract_field_is_rejected(isolated_pg: Engine):
@@ -152,7 +168,7 @@ def test_credential_echo_in_contract_field_is_rejected(isolated_pg: Engine):
         assert conn.scalar(select(security_status_daily.c.code)) is None
 
 
-@pytest.mark.parametrize("gate", [None, "budget", "priority", "halt"])
+@pytest.mark.parametrize("gate", [None, "budget", "priority", "halt", "bse"])
 def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path, gate):
     import uuid
     from unittest.mock import Mock
@@ -163,6 +179,7 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
     from app.db.tables.users import users
     from app.ingest import egress
     from app.ingest.core import Call, IngestCore
+    from app.ingest.daily_lists import DailyHaltError
     from app.ingest.security_status_collect import StatusEgress, collect_status
     from app.ingest.state import Priority
 
@@ -208,7 +225,7 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
             now=SEEN,
         )
         core.submit(licence, Priority.P1, Call(endpoint="synthetic-routine"))
-    request = StatusRequest(CODE, "mairui")
+    request = StatusRequest("999991.BJ" if gate == "bse" else CODE, "mairui")
     budget = Mock(
         side_effect=egress.EgressDenied("core_denied") if gate == "budget" else None
     )
@@ -240,7 +257,8 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
             )
             assert budget.call_count >= 2
         else:
-            with pytest.raises(egress.EgressDenied):
+            failure = DailyHaltError if gate == "bse" else egress.EgressDenied
+            with pytest.raises(failure):
                 collect_status(
                     request,
                     live,
@@ -252,20 +270,30 @@ def test_shared_egress_gate_and_single_request(isolated_pg, repo_root, tmp_path,
             loader.assert_not_called()
 
 
-def test_pit_limits_and_suspended_sessions(isolated_pg: Engine):
+@pytest.mark.parametrize("code", ["999991.SH", "999991.BJ"])
+def test_pit_limits_and_suspended_sessions(isolated_pg: Engine, repo_root, code: str):
     import uuid
 
+    import yaml
+    from app.config_files import MarketRulesConfig
     from app.db.tables.market import daily_bars
-    from app.marketdata.security_status import read_limit_sessions
+    from app.marketdata.security_status import pc_limits, read_limit_sessions
 
-    seed(isolated_pg)
+    seed(isolated_pg, code)
+    rules = MarketRulesConfig.model_validate(yaml.safe_load(
+        (repo_root / "config/market_rules.yaml").read_text(encoding="utf-8"),
+    ))
+    pct = rules.segment_for(CURRENT).price_limit_pct
+    ratio = (pct.bse if code.endswith(".BJ") else pct.main_board) / 100
+    limit_up = Decimal("13.00" if code.endswith(".BJ") else "11.00")
+    limit_down = Decimal("7.00" if code.endswith(".BJ") else "9.00")
     licence = uuid.uuid4()
     with isolated_pg.begin() as conn:
         # A historical row is visible on its actual receipt day.
         assert (
             record_status(
                 conn,
-                StatusRequest(CODE, "mairui_stopprice"),
+                StatusRequest(code, "mairui_stopprice"),
                 [
                     {"t": PAST.isoformat(), "h": "15.30", "l": "13.00"},
                 ],
@@ -277,8 +305,8 @@ def test_pit_limits_and_suspended_sessions(isolated_pg: Engine):
         assert (
             record_status(
                 conn,
-                StatusRequest(CODE, "mairui"),
-                {"up": "15.30", "dp": "13.00"},
+                StatusRequest(code, "mairui"),
+                {"up": str(limit_up + Decimal("0.01")), "dp": str(limit_down), "is": 1},
                 first_seen_at=SEEN + dt.timedelta(hours=7),
                 credential="fictional-only",
             )
@@ -288,7 +316,7 @@ def test_pit_limits_and_suspended_sessions(isolated_pg: Engine):
             daily_bars.insert(),
             [
                 {
-                    "code": CODE,
+                    "code": code,
                     "trade_date": PAST,
                     "source": "mairui",
                     "source_licence_id": licence,
@@ -303,33 +331,35 @@ def test_pit_limits_and_suspended_sessions(isolated_pg: Engine):
                     "amount": None,
                 },
                 {
-                    "code": CODE,
+                    "code": code,
                     "trade_date": CURRENT,
                     "source": "mairui",
                     "source_licence_id": licence,
                     "fetched_at": SEEN + dt.timedelta(hours=7),
                     "is_suspended": False,
-                    "open": Decimal("14.00"),
-                    "high": Decimal("15.30"),
-                    "low": Decimal("14.00"),
-                    "close": Decimal("15.30"),
-                    "pre_close": Decimal("14.00"),
+                    "open": Decimal("10.00"),
+                    "high": limit_up,
+                    "low": Decimal("10.00"),
+                    "close": limit_up,
+                    "pre_close": Decimal("10.00"),
                     "volume": 100,
                     "amount": 1500,
                 },
             ],
         )
         cutoff = SEEN + dt.timedelta(hours=7)
+        ratios = {CURRENT: ratio}
         earlier = read_limit_sessions(
-            conn, CODE, [PAST, CURRENT], licence_id=licence, as_of=SEEN
+            conn, code, [PAST, CURRENT], licence_id=licence, as_of=SEEN, daily_ratios=ratios,
         )
         assert all(row.is_limit_up_close is None for row in earlier)
         old, current = read_limit_sessions(
             conn,
-            CODE,
+            code,
             [PAST, CURRENT],
             licence_id=licence,
             as_of=cutoff,
+            daily_ratios=ratios,
         )
         assert (old.valid_k, old.is_limit_up_close, old.is_limit_down_close) == (
             False,
@@ -346,6 +376,40 @@ def test_pit_limits_and_suspended_sessions(isolated_pg: Engine):
             False,
         )
         assert sum(row.valid_k is True for row in (old, current)) == 1
+        assert pc_limits(Decimal("10.00"), ratio) == (limit_up, limit_down)
+        assert pc_limits(None, ratio, cross_check=Decimal("10.00")) == (None, None)
+        assert pc_limits(Decimal("10.00"), ratio, cross_check=Decimal("10.01")) == (None, None)
+        assert pc_limits(Decimal("10.00"), None) == (None, None)
+        (conflict,) = read_limit_sessions(
+            conn, code, [CURRENT], licence_id=licence, as_of=cutoff, daily_ratios=ratios,
+            reference_checks={CURRENT: Decimal("10.01")},
+        )
+        assert conflict.valid_k and conflict.is_limit_up_close is None
+        record_derived_limit_comparison(
+            conn, code=code, day=CURRENT, observed_at=cutoff,
+            derived=(limit_up + Decimal("0.01"), limit_down),
+        )
+        assert conn.scalar(select(raw_payloads.c.id).where(
+            raw_payloads.c.status == "limit_conflict",
+        )) is None
+        record_derived_limit_comparison(
+            conn, code=code, day=CURRENT, observed_at=cutoff, derived=(limit_up, limit_down),
+        )
+        gap = conn.scalar(select(raw_payloads.c.body).where(raw_payloads.c.status == "limit_conflict"))
+        assert gap["incoming_source"] == "derived_pc" and gap["incoming"] == [
+            str(limit_up), str(limit_down),
+        ]
+        assert conn.scalar(select(security_status_daily.c.limit_up).where(
+            security_status_daily.c.trade_date == CURRENT,
+        )) == limit_up + Decimal("0.01")
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == code, daily_bars.c.trade_date == CURRENT,
+        ).values(pre_close=None))
+        (missing_pc,) = read_limit_sessions(
+            conn, code, [CURRENT], licence_id=licence, as_of=cutoff, daily_ratios=ratios,
+        )
+        assert missing_pc.valid_k
+        assert missing_pc.is_limit_up_close is missing_pc.is_limit_down_close is None
 
 
 def test_exchange_delist_day_closes_observed_listing_span(isolated_pg: Engine):

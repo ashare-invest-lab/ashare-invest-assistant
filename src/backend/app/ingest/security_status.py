@@ -15,7 +15,7 @@ type StatusSource = Literal["mairui", "mairui_stopprice"]
 
 _INSTRUMENT_ENDPOINT = "/hsstock/instrument"
 _STOPPRICE_ENDPOINT = "/hsstock/stopprice/history"
-_SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+_CANONICAL_CODE = re.compile(r"[0-9]{6}\.(SH|SZ|BJ)")
 
 
 @dataclass(frozen=True)
@@ -28,8 +28,8 @@ class StatusRequest:
     def __post_init__(self) -> None:
         if self.source not in {"mairui", "mairui_stopprice"}:
             raise ValueError("unknown security status source")
-        if not _SH_SZ_CODE.fullmatch(self.code):
-            raise ValueError("security status requires a canonical SH/SZ code")
+        if not _CANONICAL_CODE.fullmatch(self.code):
+            raise ValueError("security status requires a canonical exchange code")
         if self.start is None and self.end is None:
             return
         if (

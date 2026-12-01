@@ -24,7 +24,9 @@ def upgrade() -> None:
         sa.Column("limit_down", sa.Numeric),
         sa.Column("float_shares", sa.Numeric),
         sa.Column("total_shares", sa.Numeric),
-        sa.Column("source", sa.Text, nullable=False),
+        sa.Column("source", sa.Text, comment="Origin of the status fields only"),
+        sa.Column("limit_source", sa.Text),
+        sa.Column("limit_first_seen_at", sa.DateTime(timezone=True)),
         sa.Column("first_seen_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("raw_payload_id", postgresql.UUID),
         sa.PrimaryKeyConstraint("code", "trade_date"),
@@ -32,14 +34,26 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(
             ["raw_payload_id"], ["market.raw_payloads.id"], ondelete="SET NULL"
         ),
-        sa.CheckConstraint("source IN ('mairui', 'mairui_stopprice')", name="source"),
+        sa.CheckConstraint("source IN ('mairui_instrument')", name="source"),
         sa.CheckConstraint(
-            "source <> 'mairui_stopprice' OR (list_date IS NULL AND suspend_days IS NULL "
+            "limit_source IN ('vendor_instrument', 'vendor_stopprice', 'derived_pc')",
+            name="limit_source",
+        ),
+        sa.CheckConstraint(
+            "source IS NOT NULL OR (list_date IS NULL AND suspend_days IS NULL "
             "AND float_shares IS NULL AND total_shares IS NULL)",
-            name="history_limits_only",
+            name="status_fields_require_source",
+        ),
+        sa.CheckConstraint(
+            "limit_source IS NOT NULL OR (limit_up IS NULL AND limit_down IS NULL)",
+            name="limit_fields_require_source",
+        ),
+        sa.CheckConstraint(
+            "(limit_source IS NULL) = (limit_first_seen_at IS NULL)",
+            name="limit_source_seen_together",
         ),
         schema="market",
-        comment="M5 observed current status and M6 historical executable limits",
+        comment="M5 observed status and M5/M6 vendor limit evidence",
     )
 
 
