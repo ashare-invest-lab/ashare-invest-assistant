@@ -55,5 +55,15 @@ failer() { echo "$1" >> "$calls"; [ "$1" != api ]; }
 : > "$calls"; SG_EXEC=failer sg_restart_plan "api ingest" -- api ingest 2>/dev/null; rc=$?
 check "执行器失败 → 4 且停在第一项" 4 $rc; check "失败后不继续（调用 1 次）" 1 "$(wc -l < "$calls" | tr -d ' ')"
 
+echo "== ④ r3 补测（Codex L3 指出的三处）"
+m2=$(cd src/backend && sg_smoke_modules "$BASE" "$T"); [ "$m2" = "$mods" ]; check "子目录调用结果与仓库根相同" 0 $?
+SG_SMOKE_EXTRA=tools.x sg_smoke_modules "$BASE" "$T" >/dev/null 2>&1; check "追加 app 外模块 → 3" 3 $?
+SG_SMOKE_EXTRA=app.pkg.nope sg_smoke_modules "$BASE" "$T" >/dev/null 2>&1; check "追加不存在模块 → 3" 3 $?
+[ "$(git stash list | wc -l | tr -d ' ')" = 8 ]; check "stash 记录数 = 8" 0 $?
+( set -e; cd "$TMP"; sg_stash_locate "$top" ); check "set -e 下读取失败仍返回 2（不被 git 码 128 截断）" 2 $?
+mkdir -p "$TMP/g" && touch "$TMP/g/worker" && : > "$calls"
+( cd "$TMP/g" && SG_EXEC=fake sg_restart_plan "worker*" -- worker 2>/dev/null ); check "批准串 worker* 不做通配展开 → 9" 9 $?
+check "通配用例执行器调用 0 次" 0 "$(wc -l < "$calls" | tr -d ' ')"
+
 echo "合计 PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
