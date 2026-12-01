@@ -104,6 +104,7 @@ class DailyBarsResult:
     gaps: Sequence[BarGap] = ()
     halted: str | None = None
     history_confirmation: HistoryConfirmation | None = None
+    outside_rows: int = 0
 
 
 FetchResult = DailyBarsResult

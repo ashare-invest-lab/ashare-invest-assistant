@@ -26,6 +26,7 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
+from app.ingest import daily_bars_multiday as multiday_history
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_gapfill import (
@@ -46,8 +47,9 @@ from app.ingest.daily_bars_routine import ITEMS as ITEMS
 from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
-from app.ingest.daily_lists import daily_bars_seam
+from app.ingest.daily_lists import DailyHaltError, daily_bars_seam
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
+from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
@@ -254,6 +256,7 @@ def process(
     continue_batches: bool = False,
     skip_blocked: bool = False,
     gapfill: GapfillInputs | None = None,
+    paused_check: Callable[[], bool] | None = None,
 ) -> str:
     """Reserve before HTTP, never replay an uncertain batch, update its original run."""
     if transport is None:
@@ -280,6 +283,19 @@ def process(
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
             auto = item["stats"].get("auto_gapfill") is True
+            multiday = "multiday_page_days" in item["stats"]
+            if multiday:
+                try:
+                    call_cap = item["stats"]["call_cap"]
+                    batch = multiday_history.MultidayBatch(
+                        call_cap["tag"], call_cap["max_calls"], item["stats"]["multiday_page_days"],
+                        item["stats"].get("multiday_daily_limit"),
+                    )
+                except (KeyError, TypeError, DailyBarsPlanError):
+                    return _finish_with_issue(conn, item, "daily_bars_multiday_scope_invalid", now)
+                page_days = batch.page_days
+                if paused_check is None or not isinstance(transport, fetcher.MairuiDailyBarsSource):
+                    return "blocked"
             if auto and (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
                          or gapfill.held(halt, now)):
                 return "blocked"
@@ -336,7 +352,7 @@ def process(
             paused = _pause(conn, item, now)
             if max(now, paused or now) >= _cutoff(item):
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
-            if paused:
+            if paused or (multiday and multiday_history.held(conn, now, halt, paused_check)):
                 return "delayed"
             if batch_budget(item["batch_kind"]).kind == "unset":
                 return "disabled"
@@ -359,6 +375,9 @@ def process(
             try:
                 days = window_days(conn, item["trade_date"], item["window_trading_days"])
                 segments(days, page_days)
+                if (multiday and multiday_history.session_digest(days)
+                        != item["stats"]["multiday_sessions"]):
+                    raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
             except DailyBarsPlanError as exc:
                 _finish_with_issue(conn, item, str(exc), clock())
                 return "failed"
@@ -391,7 +410,7 @@ def process(
                     if excluded is None:
                         raise DailyBarsPlanError("daily_bars_unverified_attempt")
                     plan = [p for p in plan if p[0] not in excluded]
-                else:
+                elif not multiday:
                     history = conn.execute(ITEMS.where(
                         outbox.c.user_id == item["user_id"],
                         outbox.c.trade_date == item["trade_date"],
@@ -514,6 +533,21 @@ def process(
                         raise HistoryWindowDeferredError()
                     if not needed:
                         raise fetcher.PageAlreadyReadyError
+                if multiday:
+                    if multiday_history.held(conn, now, halt, paused_check):
+                        window_deferred = True
+                        raise HistoryWindowDeferredError()
+                    assert current_page is not None  # noqa: S101 - set by send()
+                    code, first, last = current_page
+                    page_start, page_end = dt.date.fromisoformat(first), dt.date.fromisoformat(last)
+                    expected = {day for day in days if page_start <= day <= page_end}
+                    if multiday_history.missing_days(conn, code, page_start, page_end) != expected:
+                        raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
+                    room, reason = multiday_history.remaining_calls(
+                        conn, batch, now, current=item_id,
+                    )
+                    if not room:
+                        raise DailyBarsPlanError(reason)
                 if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
@@ -559,6 +593,10 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
+                if multiday and multiday_history.held(conn, clock(), halt, paused_check):
+                    release_unsent_reservation(conn)
+                    window_deferred = True
+                    raise HistoryWindowDeferredError()
                 if auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock)):
                     release_unsent_reservation(conn)
                     window_deferred = True
@@ -593,6 +631,13 @@ def process(
             except fetcher.ResponseStopError as exc:
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
+                raise
+            except DailyHaltError as exc:
+                if multiday and exc.args == ("daily_bars_payload_invalid",):
+                    # The history adapter received HTTP 200 and rejected its row schema.
+                    audit["settled"] += 1
+                    audit["payload_issue"] = "daily_bars_payload_invalid"
+                    raise UpstreamHaltError("daily_bars_payload_invalid") from None
                 raise
             except (WireNetworkError, ConnectionError, TimeoutError):
                 if approval is None:
@@ -666,6 +711,11 @@ def process(
                         resume_pending = retry < cutoff
                         if not resume_pending:
                             outcome, issue = "failed", "daily_bars_batch_expired"
+            elif multiday and (error or window_deferred):
+                if not attempted and window_deferred:
+                    outcome = "pending"
+                else:
+                    outcome, issue = "failed", error or "daily_bars_multiday_window_closed"
             elif error == "daily_bars_batch_expired":
                 outcome, issue = "failed", error
             elif status == "failed":
@@ -696,7 +746,8 @@ def process(
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
             if (
-                not auto and "recovery" not in audit and (continue_batches or window_deferred)
+                not auto and not multiday and "recovery" not in audit
+                and (continue_batches or window_deferred)
                 and isinstance(issues, (list, tuple))
                 and "daily_bars_quota_deferred" in issues
             ):
@@ -728,6 +779,7 @@ def process(
                     clock=clock,
                     stop=stop,
                     halt=halt,
+                    **({"priority": Priority.P2} if multiday else {}),
                     **(
                         {"before_send": reserve, "preflight": lambda: reserve(mark=False)}
                         if adapter
@@ -753,6 +805,7 @@ def process(
                     halt_path=halt,
                     run_recorder=record,
                     page_days=page_days,
+                    multiday=multiday,
                     code_ready=lambda code: code_ready(conn, code),
                 )
                 conn.execute(
@@ -762,7 +815,7 @@ def process(
                         status=outcome,
                         finished_at=None if outcome == "pending" else clock(),
                         error_code=RESUME_PENDING
-                        if not auto and resume_pending and outcome != "pending"
+                        if not auto and not multiday and resume_pending and outcome != "pending"
                         else issue,
                     )
                 )
@@ -774,7 +827,7 @@ def process(
                 recovery_response = "recovery" in audit and "response" in audit
                 if recovery_response and not persisted:
                     audit.setdefault("issues", []).append("daily_bars_halt_persist_failed")
-                if "response" in audit:
+                if "response" in audit or "payload_issue" in audit:
                     conn.execute(run_update.values(stats=audit))
                 return _finish_with_issue(
                     conn,
@@ -932,7 +985,7 @@ def wake_delayed(
             if _needs_recovery_reapproval(item):
                 continue
             # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
-            if item["stats"].get("auto_gapfill"):
+            if item["stats"].get("auto_gapfill") or "multiday_page_days" in item["stats"]:
                 continue
             scope = routine(conn, item)
             if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
@@ -1278,6 +1331,7 @@ def tick(
     halt: Path = fetcher.HALT,
     page_days: int | None = None,
     gapfill: GapfillInputs | None = None,
+    paused_check: Callable[[], bool] | None = None,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
@@ -1301,6 +1355,11 @@ def tick(
         ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
         for item in conn.execute(pending).mappings():
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
+                continue
+            if "multiday_page_days" in item["stats"] and (
+                not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                or multiday_history.held(conn, fetcher._stamp(clock), halt, paused_check)
+            ):
                 continue
             if item["stats"].get("auto_gapfill"):
                 stamp = fetcher._stamp(clock)
@@ -1347,6 +1406,7 @@ def tick(
         page_days=page_days,
         continue_batches=True,
         skip_blocked=True,
+        **({"paused_check": paused_check} if paused_check is not None else {}),
         **({"gapfill": gapfill} if gapfill is not None else {}),
     )
     if scope and result == "failed":

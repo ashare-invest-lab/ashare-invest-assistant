@@ -198,7 +198,8 @@ def write_heartbeat(settings: Settings) -> None:
                     logging.warning("verify_licence tick failed")
                 if getattr(settings, "daily_bars_source", "off") == "mairui":
                     daily_bars_seam(
-                        tick_bars, shared_engine, sender=MairuiDailyBarsSource(), sse_client=client
+                        tick_bars, shared_engine, sender=MairuiDailyBarsSource(), sse_client=client,
+                        paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
                     )
                     wake_delayed(shared_engine, client)
                 tick_realtime_quotes(settings, engine=shared_engine)
@@ -212,7 +213,8 @@ def write_heartbeat(settings: Settings) -> None:
                         logging.warning("verify_licence tick failed")
                     if getattr(settings, "daily_bars_source", "off") == "mairui":
                         daily_bars_seam(
-                            tick_bars, engine, sender=MairuiDailyBarsSource(), sse_client=client
+                            tick_bars, engine, sender=MairuiDailyBarsSource(), sse_client=client,
+                            paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
                         )
                         wake_delayed(engine, client)
                     tick_realtime_quotes(settings, engine=engine)

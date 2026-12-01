@@ -16,6 +16,7 @@ from sqlalchemy.engine import ExecutionContext
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as ingest
+from app.ingest.daily_bars_multiday import MultidayBatch, session_digest
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars import _approved_owners, _empty_stats, _record_run
 
@@ -115,6 +116,8 @@ def enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    multiday: MultidayBatch | None = None,
+    multiday_days: Sequence[dt.date] = (),
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
 ) -> int:
@@ -125,6 +128,7 @@ def enqueue(
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap,
+            multiday=multiday, multiday_days=multiday_days,
         )
 
 
@@ -142,6 +146,8 @@ def _enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    multiday: MultidayBatch | None = None,
+    multiday_days: Sequence[dt.date] = (),
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
 ) -> int:
@@ -150,6 +156,13 @@ def _enqueue(
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if multiday is not None and (
+        user_id is None or batch_kind != "backfill" or not window_trading_days or batch_seq != 0
+        or recovery is not None or auto_cap is not None or universe is not None
+        or remaining is not None or codes is None or len(codes) != 1
+        or len(multiday_days) != window_trading_days or multiday_days[-1] != trade_date
+    ):
+        raise ValueError("multiday requires one stock and an explicit backfill window")
     if auto_cap is not None and (
         type(auto_cap) is not int or auto_cap < 1 or user_id is None
         or recovery is not None or batch_kind != "backfill" or window_trading_days != 1
@@ -201,6 +214,8 @@ def _enqueue(
                 # Queue redelivery and scheduled wakes keep the original approval identity.
                 suffix += f":approved={approved_at.isoformat()}"
 
+    if multiday is not None:
+        suffix += f":multiday={multiday.tag}"
     if auto_cap is not None:
         suffix += f":auto_gapfill={stamp.astimezone(BEIJING):%Y%m%d}"
     if universe is not None:
@@ -275,6 +290,13 @@ def _enqueue(
             if approved_at is not None:
                 recovery_stats["approved_at"] = approved_at.isoformat()
             stats["recovery"] = recovery_stats
+        if multiday is not None:
+            stats["universe"] = "multiday_history"
+            stats["call_cap"] = {"tag": multiday.tag, "max_calls": multiday.max_calls}
+            stats["multiday_page_days"] = multiday.page_days
+            stats["provider_page_limit_verified"] = False
+            stats["multiday_sessions"] = session_digest(multiday_days)
+            stats["multiday_daily_limit"] = multiday.daily_max_calls
         if remaining is not None:
             stats["remaining"] = list(remaining)
         if auto_cap is not None:

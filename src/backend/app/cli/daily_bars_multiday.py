@@ -1,0 +1,75 @@
+"""Plan or queue missing SH/SZ daily history for a bounded request budget."""
+
+import argparse
+import datetime as dt
+import uuid
+from pathlib import Path
+
+from app.config import Settings
+from app.ingest.daily_bars_multiday import DEFAULT_PAGE_DAYS, MultidayBatch, schedule
+from app.ingest.daily_bars_plan import DailyBarsPlanError
+from app.ingest.daily_lists import DailyHaltError
+from app.workers.jobs import _engine
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="daily-bars-multiday")
+    parser.add_argument("--owner", required=True, type=uuid.UUID)
+    parser.add_argument("--start", required=True, type=dt.date.fromisoformat)
+    parser.add_argument("--end", required=True, type=dt.date.fromisoformat)
+    parser.add_argument("--codes-file", required=True, type=Path)
+    parser.add_argument("--tag", required=True)
+    parser.add_argument("--max-calls", required=True, type=int)
+    parser.add_argument(
+        "--page-days",
+        type=int,
+        default=DEFAULT_PAGE_DAYS,
+        help="开市日/请求，缺省 250；上游单次行数上限未验证",
+    )
+    parser.add_argument("--daily-max-calls", type=int, help="可选的北京日运维授权额度")
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        batch = MultidayBatch(args.tag, args.max_calls, args.page_days, args.daily_max_calls)
+        codes = [
+            line.strip()
+            for line in args.codes_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        settings = Settings()
+        if args.apply and settings.daily_bars_source != "mairui":
+            print("daily_bars_source_disabled")
+            return 1
+        with _engine(settings).begin() as conn:
+            plan = schedule(
+                conn,
+                owner=args.owner,
+                codes=codes,
+                start=args.start,
+                end=args.end,
+                batch=batch,
+                now=_now(),
+                apply=args.apply,
+            )
+    except (OSError, UnicodeError):
+        print("daily_bars_multiday_list_unreadable")
+        return 1
+    except (DailyBarsPlanError, DailyHaltError) as exc:
+        print(str(exc))
+        return 1
+    except ValueError:
+        print("daily_bars_multiday_invalid_configuration")
+        return 1
+    print(
+        f"missing={plan.missing} estimated_pages={plan.pages} max_calls={batch.max_calls} "
+        f"remaining_calls={plan.available_calls} enqueued={plan.enqueued} "
+        f"page_days={batch.page_days} provider_page_limit=未验证"
+    )
+    if plan.limit_issue:
+        print(plan.limit_issue)
+        return int(args.apply)
+    return 0
