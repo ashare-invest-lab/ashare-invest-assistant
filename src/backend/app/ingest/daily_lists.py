@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import Engine, insert, select, update
+from sqlalchemy import Connection, Engine, Row, insert, select, update
 
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
@@ -207,22 +207,9 @@ def process(
                     return "not_daily"
                 if b.status != "requested":
                     return "noop"
-                issue = None
-                current_grant = read_grant()
-                if (
-                    current_grant != grant
-                    or grant is None
-                    or grant.digest != p.stats.get("receipt_digest")
-                    or grant.licence_id != b.source_licence_id
-                    or not eligible(conn, grant, clock())
-                ):
-                    issue = "authorization_unavailable"
-                elif stop.exists() or halt.exists():
-                    issue = "STOP_or_halt_present"
-                elif clock() >= b.deadline_at:
-                    issue = "deadline_exceeded"
-                elif p.stats.get("attempted"):
-                    issue = "uncertain_prior_attempt_no_retry"
+                issue = _batch_issue(
+                    conn, b, p, grant, clock(), halted=stop.exists() or halt.exists()
+                )
                 if issue or grant is None:
                     conn.execute(
                         update(batches)
@@ -351,6 +338,32 @@ def process(
             secret = None
             if identity is not None:
                 remove_owned(temp, identity)
+
+
+def _batch_issue(
+    conn: Connection,
+    batch: Row[Any],
+    parent: Row[Any],
+    grant: Grant | None,
+    now: dt.datetime,
+    *,
+    halted: bool,
+) -> str | None:
+    if (
+        read_grant() != grant
+        or grant is None
+        or grant.digest != parent.stats.get("receipt_digest")
+        or grant.licence_id != batch.source_licence_id
+        or not eligible(conn, grant, now)
+    ):
+        return "authorization_unavailable"
+    if halted:
+        return "STOP_or_halt_present"
+    if now >= batch.deadline_at:
+        return "deadline_exceeded"
+    if parent.stats.get("attempted"):
+        return "uncertain_prior_attempt_no_retry"
+    return None
 
 
 def response_signal(status: int, body: object) -> tuple[Signal, str | None]:

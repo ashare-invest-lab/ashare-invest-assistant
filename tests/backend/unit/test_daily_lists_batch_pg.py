@@ -459,26 +459,61 @@ def test_second_response_103_stops_before_third_source(world: World) -> None:
         assert conn.scalar(select(func.count()).select_from(rows)) == 0
 
 
-class Interrupted(BaseException):
-    pass
+def _exit_after_wire(url: URL, grant: daily.Grant, bid: uuid.UUID, root: Path) -> None:
+    engine = create_engine(url, hide_parameters=True)
+    business = BusinessConfig.model_validate(load_yaml_dir(ROOT / "config"))
+    runtime.set_ingest_core(IngestCore(business.ingest.licences, engine=engine))
+
+    def interrupted_wire(path: str, value: str) -> tuple[int, object]:
+        assert path == daily_lists.PATHS["hslt_list"]
+        assert value == VALUE
+        (root / "attempted-wire").write_text("hslt_list\n")
+        os._exit(73)
+
+    with pytest.MonkeyPatch.context() as fixture:
+        fixture.setattr(daily_lists, "read_grant", lambda: grant)
+        daily_lists.process(
+            engine,
+            bid,
+            grant,
+            clock=lambda: AT,
+            upstream=interrupted_wire,
+            secret_loader=lambda *_: VALUE,
+            temp=root / "temporary",
+            stop=root / "STOP",
+            halt=root / "HALT",
+            pause=lambda _: None,
+        )
 
 
-def test_new_core_after_interrupted_send_does_not_repeat_attempt(world: World) -> None:
+def test_new_process_after_interrupted_send_does_not_repeat_attempt(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bid = world.open_batch()
-
-    def wire(path: str, value: str) -> tuple[int, object]:
-        world.source(bid, path, value)
-        raise Interrupted
-
-    with pytest.raises(Interrupted):
-        world.collect(bid, wire)
+    monkeypatch.syspath_prepend(str(ROOT / "tests"))
+    context = multiprocessing.get_context("spawn")
+    child = context.Process(
+        target=_exit_after_wire, args=(world.engine.url, world.grant, bid, world.root)
+    )
+    child.start()
+    try:
+        child.join(25)
+        assert child.exitcode == 73
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join()
     assert world.read_batch(bid)[0].status == "requested"
     runtime.set_ingest_core(IngestCore(world.config.ingest.licences, engine=world.engine))
     assert world.publish() == 1
     assert world.collect(bid) == "failed"
     batch, parent = world.read_batch(bid)
     assert batch.error_code == "uncertain_prior_attempt_no_retry"
-    assert parent.stats["attempted"] == world.wire == ["hslt_list"]
+    assert parent.stats["attempted"] == ["hslt_list"]
+    assert (world.root / "attempted-wire").read_text() == "hslt_list\n"
+    assert world.wire == []
+    print(f"request worker {child.pid} exited after one simulated send; restart sent zero")
 
 
 def test_missing_source_retains_version_but_never_fills_missing_flags(
