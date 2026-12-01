@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 from urllib.parse import quote
 
 from sqlalchemy import Engine, func, insert, select, text, update
@@ -246,6 +246,10 @@ class _BeforeRequestError(Exception):
     """Carry a pre-send gate refusal across the sanitizing transport boundary."""
 
 
+def _reject_json_constant(_value: str) -> NoReturn:
+    raise ValueError("non_finite_json_number")
+
+
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
@@ -282,30 +286,39 @@ def _https_get(
         sending = True
         conn.request("GET", path + quote(secret, safe="") + query)
         response = conn.getresponse()
+        max_payload = 16 * 1024 * 1024
         try:
-            payload = response.read(16 * 1024 * 1024 + 1)
+            payload = response.read(max_payload + 1)
+            # A bounded HTTPResponse.read can return a short Content-Length body silently.
+            remaining = getattr(response, "length", None)
+            if len(payload) <= max_payload and isinstance(remaining, int) and remaining > 0:
+                raise http.client.HTTPException("incomplete_response")
         except (OSError, http.client.HTTPException):
             if response.status != 200:
                 return response.status, None
             raise
-        if len(payload) > 16 * 1024 * 1024:
+        if len(payload) > max_payload:
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
         try:
-            body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
-        except RecursionError:
-            if response.status != 200:
-                raise
-            # Preserve the complete payload using the undecodable-text receipt format.
-            if on_response is not None:
-                on_response(payload.decode("utf-8", errors="replace"))
-            body = None
-        except (ValueError, UnicodeError):
+            body = json.loads(
+                payload, parse_float=Decimal if decimal else float,
+                parse_constant=_reject_json_constant,
+            )
+        except (RecursionError, ValueError) as exc:
             message = payload.decode("utf-8", errors="replace")
             if on_response is not None:
                 on_response(message)
-            body = message if response_signal(response.status, message)[0] != Signal.OK else None
+            # An unreadable JSON container cannot supply a business code. Preserve its text
+            # for the observer and use HTTP status for settlement.
+            body = None
+            if (
+                isinstance(exc, ValueError)
+                and not message.lstrip("\ufeff \t\r\n").startswith(("[", "{"))
+                and response_signal(response.status, message)[0] != Signal.OK
+            ):
+                body = message
         else:
             if on_response is not None:
                 on_response(body)

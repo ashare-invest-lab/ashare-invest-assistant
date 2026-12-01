@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import http.client
 import json
 import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from decimal import Decimal
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, create_autospec
@@ -429,20 +431,29 @@ def test_metadata_write_failure_retains_body(
     world.write.assert_not_called()
 
 
-def test_refuses_replaced_receipt(
+@pytest.mark.parametrize(("mode", "reason"), [
+    ("changed", "response_receipt_changed"), ("unreadable", "response_receipt_unreadable"),
+])
+def test_receipt_read_failure_does_not_retry(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    mode: str, reason: str,
 ) -> None:
     load = se1.Receipt.load
 
-    def replace_before_read(receipt: se1.Receipt) -> object:
+    def fail_read(receipt: se1.Receipt) -> object:
+        if mode == "unreadable":
+            raise OSError("fictional filesystem failure")
         receipt.path.write_text("[]")
         return load(receipt)
 
-    monkeypatch.setattr(se1.Receipt, "load", replace_before_read)
+    monkeypatch.setattr(se1.Receipt, "load", fail_read)
     assert world.cli("--apply") == 1
-    assert "stage=receipt_read reason=response_receipt_changed" in capsys.readouterr().out
+    assert f"stage=receipt_read reason={reason} sent=1" in capsys.readouterr().out
+    assert (world.out / se1.RESPONSE_META).is_file()
     world.assert_no_halts()
-    assert world.wire.call_count == 1
+    assert world.cli("--apply") == 1
+    assert "already_attempted" in capsys.readouterr().out
+    world.wire.assert_called_once()
     world.write.assert_not_called()
 
 
@@ -463,6 +474,30 @@ def test_receipt_survives_failed_cooldown_persistence(
     world.assert_no_halts()
     assert world.cli("--apply") == 1
     assert "already_attempted" in capsys.readouterr().out
+    world.wire.assert_called_once()
+    world.write.assert_not_called()
+
+
+def test_receipt_survives_failed_invalid_status_persistence(
+    world: World, capsys: pytest.CaptureFixture[str],
+) -> None:
+    world.wire.return_value = 102, {"authorization": FICTIONAL_VALUE, "error": "102: invalid"}
+
+    def fail_invalid(stmt: Select | Insert | Update | TextClause, *args: object) -> Mock:
+        if isinstance(stmt, Update) and stmt.table is user_data_licences:
+            raise RuntimeError("fictional storage failure")
+        return world.execute(stmt, *args)
+
+    world.conn.execute.side_effect = fail_invalid
+    assert world.cli("--apply") == 1
+    assert "stage=upstream_settlement reason=core_denied sent=1" in capsys.readouterr().out
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == {"error": "102: invalid"}
+    assert world.licence_status == "active"
+    assert world.stops.shared.read_bytes() == b"licence_status_persist_failed"
+    assert not world.stops.routine.exists()
+    assert not world.listed.exists()
+    assert world.cli("--apply") == 1
+    assert "shared_halt_present" in capsys.readouterr().out
     world.wire.assert_called_once()
     world.write.assert_not_called()
 
@@ -498,6 +533,28 @@ def test_wire_observer_retains_malformed_json(
     assert world.ledger.is_file()
     assert world.cli("--apply") == 1
     https_reply.request.assert_called_once()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("body", "signal"), [
+    ("503: 请求过于频繁", "rate_limited"), ("fictional outage", "server_error"),
+    ("Redis history miss", "data_missing"),
+])
+def test_wire_text_503_retains_classification(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], body: str, signal: str,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.status = 503
+    response.read.return_value = body.encode()
+
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    assert f"stage=upstream_response reason=daily_bars_{signal} http=503 sent=1" in output
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == body
+    assert (world.paused is not None and world.paused > NOW) == (signal != "data_missing")
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
     world.write.assert_not_called()
 
 
@@ -602,6 +659,155 @@ def test_deep_decoded_response_receipt_is_redacted(
     world.wire.assert_called_once()
     world.assert_no_halts()
     assert not world.writes
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("member", "encoding"), [
+    ('"authorization"', "utf-8"), ('"secret"', "utf-8"), ('"licence"', "utf-8"),
+    ('"refreshToken"', "utf-8"), ('"x-api-key"', "utf-8"),
+    (r'"\u0061uthorization"', "utf-8"), ('"authorization"', "utf-16"),
+])
+def test_undecodable_depth_preserves_sensitive_field_redaction(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], member: str, encoding: str,
+) -> None:
+    payload = "[" * 10000 + "{" + member + ': "fictional sensitive value"}' + "]" * 10000
+    https_reply.getresponse.return_value.read.return_value = payload.encode(encoding)
+
+    assert world.cli("--apply") == 1
+    assert "stage=response_format" in capsys.readouterr().out
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    assert (world.out / se1.RESPONSE_META).is_file()
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    assert not world.writes
+    world.write.assert_not_called()
+
+
+def test_undecodable_depth_redacts_escaped_credential_echo(
+    world: World, https_reply: Mock,
+) -> None:
+    escaped = json.dumps(FICTIONAL_VALUE, ensure_ascii=True)
+    payload = "[" * 10000 + '{"echo":' + escaped + "}" + "]" * 10000
+    https_reply.getresponse.return_value.read.return_value = payload.encode()
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["access_token", "x-api-key", "licence id"])
+def test_fallback_text_redacts_sensitive_assignment(
+    world: World, https_reply: Mock, key: str,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.read.return_value = f"{key}: fictional response value".encode()
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+def test_malformed_text_with_unbalanced_quotes_redacts_sensitive_member(
+    world: World, https_reply: Mock,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.read.return_value = b'noise " {"authorization": "fictional response value"}'
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "signal"), [
+    (503, "server_error"), (502, "server_error"), (429, "ip_limited"), (103, "ip_limited"),
+])
+def test_undecodable_status_uses_shared_settlement(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], status: int, signal: str,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.status = status
+    leaf = b'{"token":"fictional response value", "v":103}'
+    response.read.return_value = b"[" * 10000 + leaf + b"]" * 10000
+
+    assert world.cli("--apply") == 1
+    output = capsys.readouterr().out
+    assert f"stage=upstream_response reason=daily_bars_{signal} http={status} sent=1" in output
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    assert (world.out / se1.RESPONSE_META).is_file()
+    assert world.paused is not None and world.paused > NOW
+    assert (data_licence_events in world.writes) == (signal == "ip_limited")
+    assert world.cli("--apply") == 1
+    assert "already_attempted" in capsys.readouterr().out
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b'[{"v":103,', b'[{"o": NaN, "v": 103}]'])
+def test_wire_invalid_json_is_a_single_ticket_format_failure(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], payload: bytes,
+) -> None:
+    https_reply.getresponse.return_value.read.return_value = payload
+
+    assert world.cli("--apply") == 1
+    assert "stage=response_format reason=daily_bars_payload_invalid" in capsys.readouterr().out
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == payload.decode()
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    assert not world.writes
+    world.write.assert_not_called()
+
+
+def test_short_content_length_is_a_transport_failure(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str],
+) -> None:
+    status, body = world.wire.return_value
+    payload = json.dumps(body, default=str).encode()
+    header = f"HTTP/1.1 {status} OK\r\nContent-Length: {len(payload) + 1}\r\n\r\n".encode()
+    response = http.client.HTTPResponse(Mock(makefile=Mock(return_value=BytesIO(header + payload))))
+    response.begin()
+    https_reply.getresponse.return_value = response
+
+    assert world.cli("--apply") == 1
+    assert "stage=transport reason=daily_bars_network" in capsys.readouterr().out
+    assert not (world.out / se1.RESPONSE).exists()
+    assert world.paused is not None and world.paused > NOW
+    assert world.cli("--apply") == 1
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize(("status", "diagnostic"), [
+    (200, "stage=response_format reason=response_too_large"),
+    (503, "stage=upstream_response reason=daily_bars_server_error"),
+    (429, "stage=upstream_response reason=daily_bars_ip_limited"),
+])
+def test_oversized_response_preserves_read_limit_and_known_status(
+    world: World, https_reply: Mock, capsys: pytest.CaptureFixture[str], status: int,
+    diagnostic: str,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.status = status
+    response.read.side_effect = lambda limit: b" " * limit
+
+    assert world.cli("--apply") == 1
+    assert diagnostic in capsys.readouterr().out
+    response.read.assert_called_once_with(16 * 1024 * 1024 + 1)
+    assert not (world.out / se1.RESPONSE).exists()
+    assert (world.paused is not None and world.paused > NOW) == (status != 200)
+    assert world.cli("--apply") == 1
+    assert "already_attempted" in capsys.readouterr().out
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
     world.write.assert_not_called()
 
 
