@@ -5,6 +5,7 @@ import { useDailyReports, useMarkNotificationRead, useNotifications, useSignals 
 import { NOTIFY_KIND, RECONCILIATION, REGIME, severityTag, SIGNAL_KIND } from '../../i18n/labels';
 import { notificationRoute } from '../../lib/notificationTarget';
 import { fmtTime } from '../../lib/format';
+import { quoteClockText } from '../../lib/quoteDisplay';
 
 /** 底部面板：盘中规则事件（/signals，不含动作建议）、通知、日报 */
 export function BottomPanel({ selected, onSelect }: { selected: string | null; onSelect: (code: string) => void }) {
@@ -26,7 +27,7 @@ export function BottomPanel({ selected, onSelect }: { selected: string | null; o
               <div className="bottom-scroll">
                 {(signals.data?.items ?? []).map((e) => (
                   <div key={e.signal_event_id} className={`event-row ${e.security_code === selected ? 'hl' : ''}`} onClick={() => onSelect(e.security_code)}>
-                    <span className="mono muted">{fmtTime(e.at).slice(11)}</span>
+                    <span className="mono muted" title={fmtTime(e.at)}>{quoteClockText(fmtTime(e.at))}</span>
                     <span className="ev-name">{e.name}</span>
                     <Tag className="ev-kind">{SIGNAL_KIND[e.kind]}</Tag>
                     <span className="ev-text">{e.message}</span>
@@ -68,7 +69,7 @@ export function BottomPanel({ selected, onSelect }: { selected: string | null; o
                 {(reports.data?.items ?? []).map((r) => (
                   <div key={r.date} className="list-row" onClick={() => navigate(`/daily-reports/${r.date}`)}>
                     <span className="mono">{r.date}</span>
-                    <span className="muted">生成 {fmtTime(r.generated_at).slice(11)}</span>
+                    <span className="muted" title={fmtTime(r.generated_at)}>生成 {quoteClockText(fmtTime(r.generated_at))}</span>
                     <span>大盘 {r.regime ? REGIME[r.regime] : '—'}</span>
                     <Tag color={RECONCILIATION[r.reconciliation_status].color}>{RECONCILIATION[r.reconciliation_status].text}</Tag>
                     <span className="muted">{r.stock_count} 只</span>

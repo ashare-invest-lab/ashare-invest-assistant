@@ -15,6 +15,11 @@ export interface QuoteFreshnessOptions {
   staleThresholdS?: number;
 }
 
+/** 由 fmtTime 结果取可显示的行情时分（含非零秒）；短的或非法值用破折号占位（G-FE-SLICE-DASH）。 */
+export function quoteClockText(formatted: string): string {
+  return /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(formatted) ? formatted.slice(11) : '—';
+}
+
 type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string };
 const quoteObservations = new WeakMap<QueryClient, number>();
 const shanghaiClock = new Intl.DateTimeFormat('en-CA', {
