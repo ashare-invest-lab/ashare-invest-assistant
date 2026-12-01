@@ -5,7 +5,7 @@ import type { BarsResponse } from './types';
 export type VolumeUnit = '股' | '单位待核';
 
 export function parseVolumeUnit(header: string | null): VolumeUnit {
-  return header?.trim().toLowerCase() === 'share' ? '股' : '单位待核';
+  return header?.trim() === 'share' ? '股' : '单位待核';
 }
 
 export async function requestBars(

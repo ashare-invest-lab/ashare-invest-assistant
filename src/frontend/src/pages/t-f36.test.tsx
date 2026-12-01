@@ -27,7 +27,7 @@ const base = TERMINAL_ROWS.find((r) => r.holding)!;
 const TV: TView = {
   vwap: '10.18', dev_pct: '0.5900', volume_ratio: '1.35', base_qty: '1000', sellable_qty: '700', data_status: 'fresh', as_of: '2026-11-10T02:31:00Z', gaps: [],
 };
-const row = (t: TView | null | undefined, code = '000001.SZ'): TodayFocusRow => ({ ...base, security_code: code, name: '示例甲', suggestion: null, t_view: t });
+const row = (t: TView | null | undefined, code = '999991.SH'): TodayFocusRow => ({ ...base, security_code: code, name: '示例甲', suggestion: null, t_view: t });
 
 function today(items: TodayFocusRow[]): TodayResponse {
   return {
@@ -55,15 +55,15 @@ async function setup(items: TodayFocusRow[]) {
 describe('T-F36 做 T 视图（契约 §5.2 四条）', () => {
   it('t-f36 t_view 正常显示', async () => {
     const page = await setup([row(TV)]);
-    const cell = await screen.findByTestId('t-view-000001.SZ');
+    const cell = await screen.findByTestId('t-view-999991.SH');
     expect(cell).toHaveAttribute('data-state', 'fresh');
-    expect(within(cell).getByTestId('t-view-000001.SZ-vwap')).toHaveTextContent('10.18');
-    expect(within(cell).getByTestId('t-view-000001.SZ-dev')).toHaveTextContent(/^\+0\.59%$/);
-    expect(within(cell).getByTestId('t-view-000001.SZ-vr')).toHaveTextContent('1.35');
-    expect(within(cell).getByTestId('t-view-000001.SZ-avail')).toHaveTextContent('今日可用底仓 700 股');
-    expect(within(cell).getByTestId('t-view-000001.SZ-asof')).toHaveTextContent('数据时间 2026-11-10 10:31');
+    expect(within(cell).getByTestId('t-view-999991.SH-vwap')).toHaveTextContent('10.18');
+    expect(within(cell).getByTestId('t-view-999991.SH-dev')).toHaveTextContent(/^\+0\.59%$/);
+    expect(within(cell).getByTestId('t-view-999991.SH-vr')).toHaveTextContent('1.35');
+    expect(within(cell).getByTestId('t-view-999991.SH-avail')).toHaveTextContent('今日可用底仓 700 股');
+    expect(within(cell).getByTestId('t-view-999991.SH-asof')).toHaveTextContent('数据时间 2026-11-10 10:31');
     expect(cell).toHaveTextContent('分时均价');
-    expect(within(cell).queryByTestId('t-view-000001.SZ-hint')).toBeNull();
+    expect(within(cell).queryByTestId('t-view-999991.SH-hint')).toBeNull();
     expect(page.textContent).not.toMatch(/买入|卖出/); // 合规禁词另由 test/wording.test.ts 全源扫描
     expect(screen.getByTestId('card-disclaimer')).toBeVisible();
     expect(screen.getByTestId('card-disclaimer')).toHaveTextContent(DISCLAIMER_TEXT);
@@ -73,23 +73,23 @@ describe('T-F36 做 T 视图（契约 §5.2 四条）', () => {
     // T-F36b：持仓行一律带 t_view；不可用 = data_status unavailable 且无 not_applicable，并附原因；非持仓行 t_view 为 null，不显示做 T 视图
     const gap = { key: 't_view', reason: 'no_source' as const, message: '今日分时数据未取到（示例）' };
     await setup([
-      row({ ...TV, vwap: null, dev_pct: null, volume_ratio: null, as_of: null, data_status: 'unavailable', gaps: [gap] }, '000002.SZ'),
-      { ...row(null, '000003.SZ'), holding: null },
+      row({ ...TV, vwap: null, dev_pct: null, volume_ratio: null, as_of: null, data_status: 'unavailable', gaps: [gap] }, '999992.SH'),
+      { ...row(null, '999993.SH'), holding: null },
     ]);
-    const cell = await screen.findByTestId('t-view-000002.SZ');
+    const cell = await screen.findByTestId('t-view-999992.SH');
     expect(cell).toHaveAttribute('data-state', 'unavailable');
     expect(cell).toHaveTextContent(T_VIEW_UNAVAILABLE);
     expect(cell).toHaveTextContent('今日分时数据未取到（示例）');
     expect(cell).not.toHaveTextContent('偏离');
-    expect(within(cell).queryByTestId('t-view-000002.SZ-dev')).toBeNull();
-    expect(screen.queryByTestId('t-view-000003.SZ')).toBeNull();
+    expect(within(cell).queryByTestId('t-view-999992.SH-dev')).toBeNull();
+    expect(screen.queryByTestId('t-view-999993.SH')).toBeNull();
   });
 
-  it('t-f36 t_view partial：缺的指标为「—」', async () => {
+  it('t-f36 t_view partial：量比格显示 gap message 原文', async () => {
     await setup([row({ ...TV, volume_ratio: null, dev_pct: null, data_status: 'partial', gaps: [{ key: 't_view.volume_ratio', reason: 'no_source', message: '历史分时不足 5 个交易日' }] })]);
-    const cell = await screen.findByTestId('t-view-000001.SZ');
-    expect(within(cell).getByTestId('t-view-000001.SZ-vr')).toHaveTextContent(/^—$/);
-    expect(within(cell).getByTestId('t-view-000001.SZ-dev')).toHaveTextContent(/^—$/);
+    const cell = await screen.findByTestId('t-view-999991.SH');
+    expect(within(cell).getByTestId('t-view-999991.SH-vr')).toHaveTextContent(/^历史分时不足 5 个交易日$/);
+    expect(within(cell).getByTestId('t-view-999991.SH-dev')).toHaveTextContent(/^—$/);
     expect(cell).toHaveTextContent('部分数据');
   });
 
@@ -103,7 +103,7 @@ describe('T-F36 做 T 视图（契约 §5.2 四条）', () => {
     expect(availableBase({ base_qty: null, sellable_qty: '300' })).toBe('300');
     expect(availableBase({ base_qty: '1000', sellable_qty: null })).toBeNull();
     await setup([row({ ...TV, base_qty: '1000', sellable_qty: '1500' })]);
-    const avail = await screen.findByTestId('t-view-000001.SZ-avail');
+    const avail = await screen.findByTestId('t-view-999991.SH-avail');
     expect(avail).toHaveTextContent('今日可用底仓 — 股（数据核对中）');
     expect(avail).not.toHaveTextContent('1,000');
     expect(avail).not.toHaveTextContent('1,500');
@@ -120,7 +120,7 @@ describe('T-F36 做 T 视图（契约 §5.2 四条）', () => {
     expect(fmtShanghai(null)).toBeNull();
     expect(fmtShanghai('bad')).toBeNull();
     await setup([row({ ...TV, as_of: '2026-11-10T07:00:00Z' })]);
-    expect(await screen.findByTestId('t-view-000001.SZ-asof')).toHaveTextContent('数据时间 2026-11-10 15:00');
+    expect(await screen.findByTestId('t-view-999991.SH-asof')).toHaveTextContent('数据时间 2026-11-10 15:00');
   });
 });
 
@@ -141,12 +141,12 @@ describe('T-F36 提示位（编排者更正：只在后端返回阈值字段时�
     expect(tViewHints({ ...TV, dev_pct: '50.0000', volume_ratio: '9.00' })).toEqual([]);
     expect(tViewHints({ ...TV, dev_pct: '-50.0000', volume_ratio: '9.00', dev_pct_threshold: null, volume_ratio_threshold: null })).toEqual([]);
     await setup([row({ ...TV, dev_pct: '-50.0000', volume_ratio: '9.00' })]);
-    const cell = await screen.findByTestId('t-view-000001.SZ');
-    expect(within(cell).queryByTestId('t-view-000001.SZ-hint')).toBeNull();
+    const cell = await screen.findByTestId('t-view-999991.SH');
+    expect(within(cell).queryByTestId('t-view-999991.SH-hint')).toBeNull();
   });
   it('有阈值字段时页面显示提示', async () => {
     await setup([row({ ...TV, dev_pct: '-2.0000', volume_ratio: '2.00', dev_pct_threshold: '2', volume_ratio_threshold: '2.00' })]);
-    const hints = await screen.findAllByTestId('t-view-000001.SZ-hint');
+    const hints = await screen.findAllByTestId('t-view-999991.SH-hint');
     expect(hints.map((h) => h.textContent?.trim())).toEqual(['偏离分时均价已达阈值（±2.00%）', '量比已达阈值（2.00 倍）']);
   });
   it('默认 mock：持仓行带 t_view，且不带阈值字段', async () => {

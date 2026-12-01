@@ -112,10 +112,10 @@ it('分时响应带 X-Volume-Unit: share 时只显示股', async () => {
   expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^12\.5001$/);
 });
 
-it('个股分时响应头单位未知时显示单位待核', async () => {
+it.each(['unknown', 'ShArE', 'SHARE', 'Share', '  ShArE  '])('个股分时响应头 %j 显示单位待核', async (unitHeader) => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [{ ...latest, avg_price: '12.5001' }], data_status: 'fresh', data_as_of: latest.t,
-  }, { headers: { 'X-Volume-Unit': 'unknown' } }));
+  }, { headers: { 'X-Volume-Unit': unitHeader } }));
   openMinute();
   expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
@@ -128,7 +128,7 @@ it.each([
   { scenario: '无头', unitHeader: null },
   { scenario: '空头', unitHeader: '' },
   { scenario: 'unknown', unitHeader: 'unknown' },
-])('终端分时 $scenario 显示单位待核，304 读取当次单位头并复用量额', async ({ unitHeader }) => {
+])('终端分时 $scenario 显示单位待核，304 按当次单位头展示并复用量额', async ({ unitHeader }) => {
   const key = terminalMinuteKey();
   const etag = 'W/"test-minute-bars"';
   const headers = new Headers({ ETag: etag });
@@ -146,7 +146,7 @@ it.each([
   expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
   expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '单位待核' });
 
-  serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': 'ShArE' } }));
+  serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': '  share  ' } }));
   await act(() => client.invalidateQueries({ queryKey: key }));
 
   expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '股', items: [bar] });
@@ -156,6 +156,17 @@ it.each([
   expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^154312\.5$/);
   expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '12345');
   expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '12.5001');
+
+  serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': 'ShArE' } }));
+  await act(() => client.invalidateQueries({ queryKey: key }));
+
+  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '单位待核', items: [bar] });
+  await waitFor(() => expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/));
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^154312\.5$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
 });
 
 it('终端 share 命中单位缺口时保留价格，量和均价显示单位待核', async () => {
@@ -193,7 +204,7 @@ it('分时空白成交额显示破折号，share 的零量和零额均显示 0',
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [{ ...latest, volume: '0.0000', amount: '0' }],
     data_status: 'fresh', data_as_of: latest.t,
-  }, { headers: { 'X-Volume-Unit': '  ShArE  ' } }));
+  }, { headers: shareHeaders }));
   openMinute();
   expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^0$/);
   expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^—$/);
@@ -320,8 +331,8 @@ it('终端正常收盘显示交易日、末价、北京时间与量单位', asyn
 
 it('终端切换五只证券时显示同一交易日、各自末价与量单位', async () => {
   const prices = new Map([
-    ['999981.SH', '11.51'], ['999982.SH', '12.52'], ['999983.SH', '13.53'],
-    ['999984.SH', '14.54'], ['999985.SH', '15.55'],
+    ['999991.SH', '11.51'], ['999992.SH', '12.52'], ['999993.SH', '13.53'],
+    ['999994.SH', '14.54'], ['999995.SH', '15.55'],
   ]);
   serveMinute((securityCode) => HttpResponse.json(
     closedMinute(securityCode, prices.get(securityCode)!), { headers: shareHeaders },
