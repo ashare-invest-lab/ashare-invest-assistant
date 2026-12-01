@@ -55,12 +55,17 @@ def targets(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, Owner
         return {}
 
     owner = owners[0]
+    return {str(owner): owner_target(conn, owner, day, now)}
+
+
+def owner_target(
+    conn: Connection, owner: uuid.UUID, day: dt.date, now: dt.datetime
+) -> OwnerTarget:
+    """Resolve an owner's current universe and active licence."""
     licence = active_licence_id(conn, owner, now)
     return {
-        str(owner): {
-            "codes": daily_universe(conn, owner, day),
-            "licence_id": str(licence) if licence is not None else None,
-        }
+        "codes": daily_universe(conn, owner, day),
+        "licence_id": str(licence) if licence is not None else None,
     }
 
 
@@ -186,16 +191,20 @@ def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date) -> set[str]
     return excluded
 
 
-def cap_available(conn: Connection, tag: str, cap: object, *, additional: int) -> bool:
+def cap_available(
+    conn: Connection, tag: str, cap: object, *, additional: int, scope: str = "recovery"
+) -> bool:
     """Caller holds the shared single-egress lease across count and reservation."""
     if type(cap) is not int or cap < 1:
         return False
     used = 0
     stats = pipeline_runs.c.stats
-    for attempted, reserved, settled in conn.execute(
-        select(outbox.c.attempted_at, stats["reserved"], stats["settled"])
+    for attempted, reserved, settled, row_cap in conn.execute(
+        select(
+            outbox.c.attempted_at, stats["reserved"], stats["settled"], stats[scope]["max_calls"]
+        )
         .join_from(outbox, pipeline_runs)
-        .where(stats["recovery"]["tag"].astext == tag)
+        .where(stats[scope]["tag"].astext == tag)
     ):
         if reserved is None and attempted is None:
             reserved = 0
@@ -204,6 +213,7 @@ def cap_available(conn: Connection, tag: str, cap: object, *, additional: int) -
             or reserved < 0
             or (attempted and not reserved)
             or (settled is not None and (type(settled) is not int or not 0 <= settled <= reserved))
+            or (scope == "call_cap" and (type(row_cap) is not int or row_cap != cap))
         ):
             return False  # Unknown legacy charge cannot prove remaining budget.
         used += reserved

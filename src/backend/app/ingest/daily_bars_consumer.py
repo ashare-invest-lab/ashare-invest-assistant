@@ -28,6 +28,7 @@ from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_multiday as multiday_history
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
+from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_gapfill import (
     DailyGap,
@@ -54,7 +55,7 @@ from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
-from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
+from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.master.vendor import licence_available
 from app.notify.transport import publish
 
@@ -175,6 +176,35 @@ def _recovery_attempted(stats: Mapping[str, object], at: dt.datetime | None = No
     )
 
 
+def _call_cap_available(conn: Connection, cap: CallCap) -> bool:
+    return recovery.cap_available(
+        conn, cap["tag"], cap["max_calls"], additional=1, scope="call_cap"
+    )
+
+
+def _latest_capped_list_start(conn: Connection) -> dt.datetime | None:
+    """A new capped dispatch is not approval to resume any earlier listed batch."""
+    started = conn.scalar(
+        select(func.max(outbox.c.created_at))
+        .join(pipeline_runs)
+        .where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.batch_seq == 0,
+            pipeline_runs.c.stats.has_key("call_cap"),
+            ~pipeline_runs.c.stats.has_key("multiday_page_days"),
+        )
+    )
+    return started if isinstance(started, dt.datetime) else None
+
+
+def _superseded_listed_resume(conn: Connection, item: RowMapping) -> bool:
+    stats = item["stats"]
+    if stats.get("universe") != "listed_sh_sz" or "call_cap" in stats:
+        return False
+    capped_start = _latest_capped_list_start(conn)
+    return capped_start is not None and item["created_at"] <= capped_start
+
+
 def _needs_recovery_reapproval(item: RowMapping) -> bool:
     stats = item["stats"]
     if "recovery" not in stats:
@@ -286,9 +316,9 @@ def process(
             multiday = "multiday_page_days" in item["stats"]
             if multiday:
                 try:
-                    call_cap = item["stats"]["call_cap"]
+                    tag_budget = item["stats"]["call_cap"]
                     batch = multiday_history.MultidayBatch(
-                        call_cap["tag"], call_cap["max_calls"], item["stats"]["multiday_page_days"],
+                        tag_budget["tag"], tag_budget["max_calls"], item["stats"]["multiday_page_days"],
                         item["stats"].get("multiday_daily_limit"),
                     )
                 except (KeyError, TypeError, DailyBarsPlanError):
@@ -300,6 +330,7 @@ def process(
                          or gapfill.held(halt, now)):
                 return "blocked"
             approval = item["stats"].get("recovery")
+            call_cap: CallCap | None = None if multiday else item["stats"].get("call_cap")
             held = _held_recovery_plan(item)
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
                 _recovery_tag_stopped(
@@ -558,6 +589,8 @@ def process(
                     if manual_history or auto:
                         raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
+                if call_cap is not None and not _call_cap_available(conn, call_cap):
+                    raise DailyBarsPlanError(CALL_CAP_REACHED)
                 if not mark:
                     return
                 cursor = position[cast(tuple[str, ...], current_page)]
@@ -569,7 +602,7 @@ def process(
                     )
                 progress = {}
                 original_position = cursor
-                if approval is not None:
+                if approval is not None or call_cap is not None:
                     # Keep the charged plan prefix contiguous when skipped pages had no reservation.
                     skipped = cursor - last_reserved_position - 1
                     charged = audit["reserved"]
@@ -601,17 +634,23 @@ def process(
                     release_unsent_reservation(conn)
                     window_deferred = True
                     raise HistoryWindowDeferredError()
-                check_db_halt(conn, reserved=True)
-                if not egress.lease_is_valid(
-                    lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
-                ):
-                    raise UpstreamHaltError()
-                if (stop.exists() or halt.exists()
-                        or (routine_stop is not None and routine_stop.exists())):
-                    raise UpstreamHaltError()
-                now = fetcher._stamp(clock)
-                if now >= cutoff:
-                    raise DailyBarsPlanError("daily_bars_batch_expired")
+                try:
+                    check_db_halt(conn, reserved=True)
+                    if not egress.lease_is_valid(
+                        lease, time.monotonic() + egress.WINDOW_RECHECK_BUDGET_S
+                    ):
+                        raise UpstreamHaltError()
+                    if (stop.exists() or halt.exists()
+                            or (routine_stop is not None and routine_stop.exists())):
+                        raise UpstreamHaltError()
+                    now = fetcher._stamp(clock)
+                    if now >= cutoff:
+                        raise DailyBarsPlanError("daily_bars_batch_expired")
+                except (DailyBarsPlanError, UpstreamHaltError):
+                    if call_cap is not None:
+                        del audit["plan"][audit["reserved"] - 1]
+                        release_unsent_reservation(conn)
+                    raise
                 if approval is not None:
                     try:
                         check_history_window(conn, now)
@@ -716,7 +755,7 @@ def process(
                     outcome = "pending"
                 else:
                     outcome, issue = "failed", error or "daily_bars_multiday_window_closed"
-            elif error == "daily_bars_batch_expired":
+            elif error in {"daily_bars_batch_expired", CALL_CAP_REACHED}:
                 outcome, issue = "failed", error
             elif status == "failed":
                 raise DailyBarsPlanError(error or "daily_bars_plan_invalid")
@@ -741,16 +780,26 @@ def process(
                 item["trade_date"], item["user_id"], item["window_trading_days"]
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
+            quota_resume = (
+                (continue_batches or window_deferred)
+                and "daily_bars_quota_deferred" in issues
+            )
+            cap_finished = (
+                call_cap is not None and (resume_pending or quota_resume)
+                and not _call_cap_available(conn, call_cap)
+            )
+            if cap_finished:
+                outcome = status = "failed"
+                error = issue = CALL_CAP_REACHED
+                resume_pending = False
+                if issue not in issues:
+                    stats["issues"] = [*issues, issue]
+                stats.pop("retry_at", None)
             finalizing = True
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if (
-                not auto and not multiday and "recovery" not in audit
-                and (continue_batches or window_deferred)
-                and isinstance(issues, (list, tuple))
-                and "daily_bars_quota_deferred" in issues
-            ):
+            if not auto and not multiday and not cap_finished and "recovery" not in audit and quota_resume:
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -799,6 +848,7 @@ def process(
                     save_plan=save_plan,
                     codes_filter=codes_filter,
                     universe=universe,
+                    capped_list=call_cap is not None,
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -899,6 +949,14 @@ def _resume(
                         conn, item, RECOVERY_STOPPED, item["run_finished_at"] or clock()
                     )
                     continue
+                call_cap = item["stats"].get("call_cap")
+                if call_cap is not None and not _call_cap_available(conn, call_cap):
+                    _finish_with_issue(
+                        conn, item, CALL_CAP_REACHED, item["run_finished_at"] or clock()
+                    )
+                    continue
+                if _superseded_listed_resume(conn, item):
+                    continue
                 is_routine = routine(conn, item)
                 if not _halted(conn, is_routine):
                     scoped = halt_file(halt, is_routine)
@@ -950,6 +1008,7 @@ def _resume(
                 now=now,
                 codes=item["stats"].get("codes_filter"),
                 universe=item["stats"].get("universe"),
+                call_cap=item["stats"].get("call_cap"),
             )
             conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(
                 error_code=item["stats"].get("response", {}).get("classification")))
@@ -987,6 +1046,8 @@ def wake_delayed(
             # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
             if item["stats"].get("auto_gapfill") or "multiday_page_days" in item["stats"]:
                 continue
+            if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
+                continue
             scope = routine(conn, item)
             if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
                 continue
@@ -1023,6 +1084,8 @@ def wake_delayed(
                             "batch_seq": item["batch_seq"],
                             **({"codes": item["stats"]["codes_filter"]}
                                if "codes_filter" in item["stats"] else {}),
+                            **({"call_cap": item["stats"]["call_cap"]}
+                               if "call_cap" in item["stats"] else {}),
                             **recovery_args,
                             **({"universe": item["stats"]["universe"]}
                                if "universe" in item["stats"] else {}),
@@ -1032,14 +1095,22 @@ def wake_delayed(
                     )
 
 
-def _listed_history(conn: Connection, owner: uuid.UUID, day: dt.date) -> Sequence[RowMapping]:
-    return conn.execute(ITEMS.where(
+def _listed_history(
+    conn: Connection, owner: uuid.UUID, day: dt.date, *, newer_than: dt.datetime | None = None
+) -> Sequence[RowMapping]:
+    history = ITEMS.where(
         outbox.c.user_id == owner, outbox.c.trade_date == day,
         outbox.c.batch_kind == "backfill", outbox.c.window_trading_days == 1,
         pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
+        ~pipeline_runs.c.stats.has_key("call_cap"),
         pipeline_runs.c.step == "daily_bars.fetch", pipeline_runs.c.run_date == day,
         pipeline_runs.c.stats["user_id"].astext == str(owner),
-    ).order_by(outbox.c.created_at.desc(), outbox.c.batch_seq.desc())).mappings().all()
+    )
+    if newer_than is not None:
+        history = history.where(outbox.c.created_at > newer_than)
+    return conn.execute(
+        history.order_by(outbox.c.created_at.desc(), outbox.c.batch_seq.desc())
+    ).mappings().all()
 
 
 def _page_list(value: object) -> TypeGuard[list[list[str]]]:
@@ -1089,14 +1160,33 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
                 or not conn.scalar(select(trading_calendar.c.is_open).where(
                     trading_calendar.c.date == now.date()))):
             return 0
-        chains = conn.execute(select(outbox.c.user_id, outbox.c.trade_date).join(pipeline_runs)
-            .where(outbox.c.batch_kind == "backfill", outbox.c.window_trading_days == 1,
-                   pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
-                   outbox.c.trade_date < now.date()).distinct().order_by(outbox.c.user_id,
-                                                                         outbox.c.trade_date))
-        for owner, day in chains:
+        capped = select(outbox.c.id).join(pipeline_runs).where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.status.in_(["pending", "running"]) | (outbox.c.error_code == RESUME_PENDING),
+            pipeline_runs.c.stats.has_key("call_cap"),
+            ~pipeline_runs.c.stats.has_key("multiday_page_days"),
+        )
+        if conn.scalar(select(capped.exists())):
+            return 0
+        capped_start = _latest_capped_list_start(conn)
+        chains = (
+            select(outbox.c.user_id, outbox.c.trade_date)
+            .join(pipeline_runs)
+            .where(
+                outbox.c.batch_kind == "backfill",
+                outbox.c.window_trading_days == 1,
+                pipeline_runs.c.stats["universe"].astext == "listed_sh_sz",
+                ~pipeline_runs.c.stats.has_key("call_cap"),
+                outbox.c.trade_date < now.date(),
+            )
+        )
+        if capped_start is not None:
+            chains = chains.where(outbox.c.created_at > capped_start)
+        for owner, day in conn.execute(
+            chains.distinct().order_by(outbox.c.user_id, outbox.c.trade_date)
+        ):
             intents.lock_listed(conn, owner, day, 1)
-            history = _listed_history(conn, owner, day)
+            history = _listed_history(conn, owner, day, newer_than=capped_start)
             if not history:
                 continue
             row = history[0]

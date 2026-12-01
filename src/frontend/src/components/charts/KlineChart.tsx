@@ -21,7 +21,7 @@ export function KlineChart({ bars, markers, stopLoss, takeProfit, empty = 'æ— æ—
   useEffect(() => {
     if (!ref.current || bars.length === 0) return;
     const chart = createChart(ref.current, { ...baseOptions, timeScale: { ...baseOptions.timeScale, rightOffset: 4, barSpacing: 6 } });
-    const data = bars.map((b) => ({ time: b.t.slice(0, 10) as Time, open: +b.open, high: +b.high, low: +b.low, close: +b.close, volume: +b.volume }));
+    const data = bars.map((b) => ({ time: b.t.slice(0, 10) as Time, open: +b.open, high: +b.high, low: +b.low, close: +b.close, volume: b.volume }));
     const candle = chart.addSeries(CandlestickSeries, {
       upColor: UP, downColor: DOWN, borderUpColor: UP, borderDownColor: DOWN, wickUpColor: UP, wickDownColor: DOWN,
     });
@@ -29,7 +29,7 @@ export function KlineChart({ bars, markers, stopLoss, takeProfit, empty = 'æ— æ—
     const vol = chart.addSeries(HistogramSeries, { priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
     chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
     candle.priceScale().applyOptions({ scaleMargins: { top: 0.08, bottom: 0.24 } });
-    vol.setData(data.map((b) => ({ time: b.time, value: b.volume, color: b.close >= b.open ? 'rgba(245,56,74,0.45)' : 'rgba(31,179,107,0.45)' })));
+    vol.setData(data.map((b) => b.volume === null ? { time: b.time } : { time: b.time, value: +b.volume, color: b.close >= b.open ? 'rgba(245,56,74,0.45)' : 'rgba(31,179,107,0.45)' }));
     const closes = data.map((b) => b.close);
     ([[5, '#e3b341'], [20, '#58a6ff'], [60, '#bc8cff']] as const).forEach(([n, color]) => {
       const s = chart.addSeries(LineSeries, { color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });

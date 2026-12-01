@@ -408,7 +408,7 @@ def test_task_signature_preserves_old_arguments_and_safe_batch_defaults():
     signature = inspect.signature(daily_bars_fetch_task)
     assert list(signature.parameters) == [
         "settings", "trade_date", "user_id", "window_trading_days", "batch_kind", "batch_seq",
-        "codes", "universe"]
+        "codes", "universe", "call_cap"]
     assert signature.parameters["codes"].default is None
     assert signature.parameters["batch_kind"].default == "daily"
     assert signature.parameters["batch_seq"].default == 0

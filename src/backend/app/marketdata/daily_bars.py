@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 DAILY_BARS_FETCH: str = "daily_bars_fetch"
 DAILY_BARS_RECOVER: str = "daily_bars_recover"
 DELIVERY_DAY: ContextVar[dt.date | None] = ContextVar("daily_bars_delivery_day", default=None)
+_NO_CALL_CAP = object()
 UPSERT_BATCH_ROWS: Final[int] = 1000
 UPSERT_PARAMS_PER_ROW: Final[int] = 14
 if UPSERT_BATCH_ROWS * UPSERT_PARAMS_PER_ROW > 65535:
@@ -934,12 +935,17 @@ def daily_bars_fetch_task(
     batch_seq: int = 0,
     codes: list[str] | None = None,
     universe: str | None = None,
+    call_cap: object = _NO_CALL_CAP,
 ) -> int:
     from app.ingest.daily_bars import validate_backfill_universe
     from app.marketdata import daily_bars_outbox
     from app.workers.jobs import _engine
 
-    validate_backfill_universe(universe, batch_kind, codes)
+    cap = None if call_cap is _NO_CALL_CAP else daily_bars_outbox.parse_call_cap(call_cap)
+    validate_backfill_universe(
+        universe, batch_kind, codes,
+        capped_list=cap is not None, window_trading_days=window_trading_days,
+    )
     day, uid = _validate_task_args(trade_date, user_id, window_trading_days)
     if batch_kind == "backfill" and window_trading_days is None:
         raise ValueError("window_trading_days is required for backfill")
@@ -962,6 +968,7 @@ def daily_bars_fetch_task(
                 enqueue_intent(
                     conn, trade_date=day, user_id=uid, window_trading_days=window_trading_days,
                     batch_kind=batch_kind, batch_seq=batch_seq, codes=codes, universe=universe,
+                    call_cap=cap,
                 )
                 # The worker schedules only; inserted bars remain zero until ingest consumes.
                 return 0

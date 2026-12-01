@@ -275,6 +275,22 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # 0046 retains nonempty append-only halt audits through a downgrade to base.
+    # Their dedicated trigger function already lives in the retained schema.
+    op.execute("""
+        DO $retain_halt_audits$
+        BEGIN
+          IF pg_catalog.to_regnamespace('halt_clear_audit_retained') IS NOT NULL THEN
+            ALTER TABLE IF EXISTS app.daily_bars_halt_clear_audit
+              SET SCHEMA halt_clear_audit_retained;
+            ALTER TABLE IF EXISTS app.daily_bars_halt_clear_freeze
+              SET SCHEMA halt_clear_audit_retained;
+            ALTER TABLE IF EXISTS app.daily_bars_halt_relatch_audit
+              SET SCHEMA halt_clear_audit_retained;
+          END IF;
+        END
+        $retain_halt_audits$;
+    """)
     # 连续聚合（运维脚本建的 market.bars_*）、hypertable chunk、分区子表、触发器与函数
     # 都随 schema 一并删除；timescaledb 扩展保留（由镜像 / 运维管理）。
     for schema in reversed(SCHEMAS):
