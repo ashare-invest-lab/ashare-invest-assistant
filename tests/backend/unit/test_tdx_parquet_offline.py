@@ -74,13 +74,14 @@ def run(
     *,
     apply: bool = True,
     name: str = "output",
+    registered_at: dt.datetime = NOW,
 ) -> converter.ConvertReport:
     return converter.convert(
         root,
         tmp_path / name,
         tmp_path / f"{name}.csv",
         apply=apply,
-        registered_at=NOW,
+        registered_at=registered_at,
     )
 
 
@@ -317,10 +318,82 @@ def test_changed_source_reports_conflict_and_preserves_delivered_files(
     second = run(root, tmp_path)
 
     assert second.status == "partial"
-    assert second.counts["conflict"] == 2
+    assert second.counts["conflict"] == 1
     assert second.counts["conflict:parquet"] == 1
-    assert second.counts["conflict:catalog"] == 1
+    assert second.counts["conflict:catalog"] == 0
+    assert second.counts["catalog_unchanged"] == 1
     assert second.counts["files_written"] == 0
     assert second.catalog == []
     assert (parquet.read_bytes(), catalog.read_bytes()) == before
     assert pq.read_table(parquet).num_rows == 1
+
+
+def test_same_input_with_different_registered_at_keeps_catalog_unchanged(
+    tmp_path: Path,
+) -> None:
+    root = make_root(tmp_path)
+    write_lc(root, "sh", SYMBOL, record())
+    first = run(root, tmp_path)
+    parquet = tmp_path / "output" / first.catalog[0].rel_path
+    catalog = tmp_path / "output.csv"
+    before = (parquet.read_bytes(), catalog.read_bytes())
+
+    second = run(root, tmp_path, registered_at=NOW + dt.timedelta(hours=1))
+
+    assert second.status == "ok"
+    assert second.counts["conflict"] == 0
+    assert second.counts["files_unchanged"] == 1
+    assert second.counts["catalog_unchanged"] == 1
+    assert (parquet.read_bytes(), catalog.read_bytes()) == before
+
+
+def test_new_file_with_different_registered_at_appends_without_rewriting_old_rows(
+    tmp_path: Path,
+) -> None:
+    root = make_root(tmp_path)
+    write_lc(root, "sh", SYMBOL, record())
+    first = run(root, tmp_path)
+    catalog = tmp_path / "output.csv"
+    old_bytes = catalog.read_bytes()
+    old_parquet = tmp_path / "output" / first.catalog[0].rel_path
+    old_parquet_bytes = old_parquet.read_bytes()
+    write_lc(root, "sz", "302991", record())
+
+    second = run(root, tmp_path, registered_at=NOW + dt.timedelta(hours=1))
+
+    assert second.status == "ok"
+    assert second.counts["conflict"] == 0
+    assert second.counts["files_written"] == 1
+    assert second.counts["files_unchanged"] == 1
+    assert second.counts["catalog_written"] == 1
+    assert old_parquet.read_bytes() == old_parquet_bytes
+    new_bytes = catalog.read_bytes()
+    assert new_bytes.startswith(old_bytes)
+    assert new_bytes.count(b"\n") == old_bytes.count(b"\n") + 1
+    with catalog.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 2
+    assert rows[0]["registered_at"] == "2026-12-01T12:00:00.000000+00:00"
+    assert rows[1]["registered_at"] == "2026-12-01T13:00:00.000000+00:00"
+
+
+def test_changed_source_with_different_registered_at_keeps_catalog_unchanged(
+    tmp_path: Path,
+) -> None:
+    root = make_root(tmp_path)
+    source = root / "sh" / "minline" / f"sh{SYMBOL}.lc1"
+    write_lc(root, "sh", SYMBOL, record())
+    first = run(root, tmp_path)
+    parquet = tmp_path / "output" / first.catalog[0].rel_path
+    catalog = tmp_path / "output.csv"
+    before = (parquet.read_bytes(), catalog.read_bytes())
+
+    source.write_bytes(record() + record(minute=572))
+    second = run(root, tmp_path, registered_at=NOW + dt.timedelta(hours=1))
+
+    assert second.status == "partial"
+    assert second.counts["conflict"] == 1
+    assert second.counts["conflict:parquet"] == 1
+    assert second.counts["conflict:catalog"] == 0
+    assert second.counts["catalog_unchanged"] == 1
+    assert (parquet.read_bytes(), catalog.read_bytes()) == before

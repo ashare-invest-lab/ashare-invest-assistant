@@ -13,7 +13,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import pyarrow as pa  # type: ignore[import-untyped]
@@ -89,6 +89,66 @@ class ConvertReport:
     catalog: list[CatalogRow]
 
 
+@dataclass
+class PreviousCatalog:
+    text: str
+    rows: dict[tuple[str, str, str, str], CatalogRow]
+
+
+def _catalog_key(row: CatalogRow) -> tuple[str, str, str, str]:
+    return row.source, row.code, row.kind, row.rel_path
+
+
+def _read_previous_catalog(path: Path) -> PreviousCatalog | None:
+    if not path.exists():
+        return None
+    text = path.read_text(encoding="utf-8")
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    if reader.fieldnames != list(CATALOG_COLUMNS):
+        raise ValueError("catalog_columns_invalid")
+    rows: dict[tuple[str, str, str, str], CatalogRow] = {}
+    for raw in reader:
+        row = CatalogRow(
+            source=raw["source"],
+            code=raw["code"],
+            kind=raw["kind"],
+            date_from=raw["date_from"],
+            date_to=raw["date_to"],
+            rel_path=raw["rel_path"],
+            sha256=raw["sha256"],
+            row_count=int(raw["row_count"]),
+            splice_segment=raw["splice_segment"],
+            generator=raw["generator"],
+            registered_at=raw["registered_at"],
+        )
+        key = _catalog_key(row)
+        if key in rows:
+            raise ValueError("catalog_duplicate_key")
+        rows[key] = row
+    return PreviousCatalog(text=text, rows=rows)
+
+
+def _merged_catalog(
+    previous: PreviousCatalog | None, rows: Sequence[CatalogRow]
+) -> tuple[bytes, int]:
+    if previous is None:
+        return _catalog_csv(rows), len(rows)
+    added: list[CatalogRow] = []
+    for row in rows:
+        old = previous.rows.get(_catalog_key(row))
+        if old is not None:
+            if old.sha256 != row.sha256:
+                raise OutputConflictError
+            continue
+        added.append(row)
+    if not added:
+        return previous.text.encode("utf-8"), 0
+    if previous.text and not previous.text.endswith("\n"):
+        raise ValueError("catalog_missing_final_newline")
+    suffix = b"".join(_catalog_csv([row]).split(b"\n", 1)[1] for row in added)
+    return previous.text.encode("utf-8") + suffix, len(added)
+
+
 def _parquet_bytes(code: str, exchange: str, bars: Sequence[TdxBar]) -> bytes:
     symbol = code.split(".", 1)[0]
     timestamps = [bar.ts for bar in bars]
@@ -126,11 +186,12 @@ def _catalog_csv(rows: Sequence[CatalogRow]) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
-def _atomic_write(path: Path, content: bytes) -> bool:
+def _atomic_write(path: Path, content: bytes, *, allow_update: bool = False) -> bool:
     if path.exists():
         if file_sha256(path) == hashlib.sha256(content).hexdigest():
             return False
-        raise OutputConflictError
+        if not allow_update:
+            raise OutputConflictError
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".part")
     created = False
@@ -164,6 +225,7 @@ def convert(
     if registered_at.utcoffset() is None:
         raise ValueError("registered_at_must_be_timezone_aware")
     _outside_root(root, out, catalog)
+    previous = _read_previous_catalog(catalog) if apply else None
     registered = registered_at.astimezone(dt.UTC).isoformat(timespec="microseconds")
     counts: Counter[str] = Counter()
     rows: list[CatalogRow] = []
@@ -211,6 +273,9 @@ def convert(
                 generator=GENERATOR,
                 registered_at=registered,
             )
+            old = previous.rows.get(_catalog_key(row)) if previous is not None else None
+            if old is not None and old.sha256 == row.sha256:
+                row = replace(row, registered_at=old.registered_at)
             counts["files_planned"] += 1
             counts["rows_planned"] += row.row_count
             if apply:
@@ -228,12 +293,14 @@ def convert(
             rows.append(row)
     if apply:
         try:
-            catalog_written = _atomic_write(catalog, _catalog_csv(rows))
+            catalog_content, added = _merged_catalog(previous, rows)
         except OutputConflictError:
             counts["conflict"] += 1
             counts["conflict:catalog"] += 1
         else:
+            catalog_written = _atomic_write(catalog, catalog_content, allow_update=True)
             counts["catalog_written" if catalog_written else "catalog_unchanged"] += 1
+            counts["catalog_added"] = added
     status = (
         "partial"
         if any(key.startswith("file_rejected:") for key in counts) or counts["conflict"]
