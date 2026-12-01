@@ -20,7 +20,7 @@ from app.aggregates import models, products, service, t_view
 from app.aggregates.models import TView
 from app.db.base import metadata
 from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
-from app.db.tables.market import minute_bars, securities, trading_calendar
+from app.db.tables.market import daily_bars, minute_bars, securities, trading_calendar
 from app.db.tables.realtime import daily_reports
 from app.marketdata import daily_snapshot
 from app.marketdata.minute_units import UNIT_PENDING
@@ -69,6 +69,7 @@ def isolated_pg(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
         with conn:
             # 建表与造数同一事务，连接退出时回滚整个测试 schema。
             conn.execute(CreateSchema(schema))
+            daily_bars.create(conn)
             minute_bars.create(conn)
             trading_calendar.create(conn)
             conn.execute(
@@ -267,6 +268,74 @@ def test_complete_zero_and_hand_volume_days_share_the_denominator(
     assert view.volume_ratio == expected_ratio
     assert view.gaps == []
     assert list(history.volumes) == [Decimal(0)] * zero_days + [Decimal(48000)] * (5 - zero_days)
+
+
+@pytest.mark.parametrize(
+    ("evidence_overrides", "nonzero_minutes", "expected_third_volume", "expected_ratio"),
+    [
+        pytest.param({}, 0, None, "1.67", id="本人停牌顺延"),
+        pytest.param(None, 0, 0, "2.50", id="无停牌证据"),
+        pytest.param({"source_licence_id": OTHER_LICENCE}, 0, 0, "2.50", id="他人停牌证据"),
+        pytest.param(
+            {"fetched_at": NOW + dt.timedelta(seconds=1)}, 0, 0, "2.50", id="未来停牌证据"
+        ),
+        pytest.param({"code": "999992.SH"}, 0, 0, "2.50", id="其他代码停牌"),
+        pytest.param({"trade_date": PAST_DAYS[1]}, 0, 0, "2.50", id="其他日期停牌"),
+        pytest.param({"adj_type": "qfq"}, 0, 0, "2.50", id="复权日线"),
+        pytest.param({"source": "tdx_local"}, 0, 0, "2.50", id="其他来源日线"),
+        pytest.param({"is_suspended": False}, 0, 0, "2.50", id="未停牌"),
+        pytest.param({}, 240, 72000, "2.00", id="停牌证据与分钟成交矛盾"),
+        pytest.param({}, 239, 71700, "2.00", id="保留单根零量分钟"),
+    ],
+)
+def test_history_skips_zero_volume_day_only_with_owned_suspension(
+    isolated_pg: Connection,
+    evidence_overrides: dict[str, object] | None,
+    nonzero_minutes: int,
+    expected_third_volume: int | None,
+    expected_ratio: str,
+) -> None:
+    third_day = PAST_DAYS[2]
+    third_rows = _day_rows(third_day, 300, 3600)[:nonzero_minutes]
+    third_rows.extend(_day_rows(third_day, 0, 0)[nonzero_minutes:])
+    first = dt.datetime.combine(third_day, NOW.timetz())
+    third_rows[0]["revision"] = 1
+    rows = [
+        *third_rows,
+        # 旧版、未来版和他人版的正量都不属于该日的本人最高可见分钟。
+        _row(first, 800, 9600),
+        _row(first, 800, 9600, revision=2, fetched_at=NOW + dt.timedelta(seconds=1)),
+        _row(first, 800, 9600, revision=3, licence_id=OTHER_LICENCE),
+        _row(NOW, 6, 7200),
+    ]
+    for day, volume in zip(PAST_DAYS, (100, 200, 300, 400, 500, 600), strict=True):
+        if day != third_day:
+            rows.extend(_day_rows(day, volume, volume * 12))
+    isolated_pg.execute(insert(minute_bars), rows)
+    if evidence_overrides is not None:
+        # 直接写入仅用于本隔离 schema 的虚构停牌夹具。
+        evidence = {
+            "code": CODE,
+            "trade_date": third_day,
+            "adj_type": "none",
+            "source": "mairui",
+            "source_licence_id": LICENCE_ID,
+            "fetched_at": NOW,
+            "is_suspended": True,
+        }
+        isolated_pg.execute(insert(daily_bars), evidence | evidence_overrides)
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    view = _build(isolated_pg, history)
+
+    expected = [24000, 48000, 96000, 500 * 240]
+    if expected_third_volume is None:
+        expected.append(600 * 240)
+    else:
+        expected.insert(2, expected_third_volume)
+    assert history == t_view.History(tuple(map(Decimal, expected)))
+    assert view.volume_ratio == expected_ratio
+    assert view.gaps == []
 
 
 @pytest.mark.parametrize("missing_price", [False, True], ids=["正量矛盾", "正量缺价"])

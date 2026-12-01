@@ -1,6 +1,6 @@
 """/today 持仓行的做 T 视图 t_view（契约 docs/T-A146=1fe3ab9 intraday-bars.md §3.7、§3.8）。
 
-计算只使用 ``market.minute_bars`` 中归属本人有效证书的麦蕊定稿行（intraday-ownership.md §4）。
+分时指标只使用 ``market.minute_bars`` 中归属本人有效证书的麦蕊定稿行（intraday-ownership.md §4）。
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal, NamedTuple
 
-from sqlalchemy import ColumnElement, Connection, Time, and_, case, cast, func, or_, select
+from sqlalchemy import ColumnElement, Connection, Time, and_, case, cast, exists, func, or_, select
 from sqlalchemy.sql import Subquery
 
 from app.aggregates import models
@@ -28,7 +28,7 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     trades,
 )
-from app.db.tables.market import minute_bars, trading_calendar
+from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
 from app.marketdata.minute_units import UNIT_PENDING, factor_counts, pick_factor, share_factor
 from app.schemas.enums import DataStatus, GapReason, SecurityType
@@ -371,7 +371,7 @@ _HISTORY: dict[tuple[uuid.UUID, str, dt.date], tuple[dt.datetime, History]] = {}
 def history_volumes(
     conn: Connection, code: str, day: dt.date, now: dt.datetime, *, licence: uuid.UUID
 ) -> History:
-    """选最近五个可见开市日，再按 §3.8 核对定稿分钟的完整性。"""
+    """跳过有停牌证据的零量日，选最近五个可见开市日核对定稿分钟完整性。"""
     key = (licence, code, day)
     cached = _HISTORY.get(key)
     if cached is not None and cached[0] <= now:
@@ -384,7 +384,7 @@ def history_volumes(
     bars = ranked.c
     local = func.timezone("Asia/Shanghai", bars.ts)
     date, clock = func.date(local), cast(local, Time)
-    # 任意可见最高版都能使当日入选，只有合格分钟才能计入根数和量额。
+    # 候选日取决于可见最高版，只有合格分钟才能计入根数和量额。
     qualified = and_(
         bars.is_final.is_(True),
         bars.amount.is_not(None),
@@ -397,12 +397,25 @@ def history_volumes(
     volume = case((qualified, bars.volume))
     checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, volume, bars.amount)
     count, total = func.count(volume), func.sum(volume)
+    trade_date = trading_calendar.c.date
+    daily = daily_bars.c
+    owned_suspension = exists().where(
+        daily.code == code,
+        daily.trade_date == trade_date,
+        daily.adj_type == "none",
+        daily.source == "mairui",
+        daily.source_licence_id == licence,
+        daily.fetched_at <= now,
+        daily.is_suspended.is_(True),
+    )
     rows = conn.execute(
-        select(date, count, total, checked, positive, *ok_by_factor.values())
-        .select_from(ranked.join(trading_calendar, trading_calendar.c.date == date))
+        select(trade_date, count, total, checked, positive, *ok_by_factor.values())
+        .select_from(ranked.join(trading_calendar, trade_date == date))
         .where(bars.position == 1, trading_calendar.c.is_open.is_(True))
-        .group_by(date)
-        .order_by(date.desc())
+        .group_by(trade_date)
+        # 停牌判定先看整日可见量，再让其余候选日进入完整性检查。
+        .having(or_(func.sum(bars.volume).is_distinct_from(0), ~owned_suspension))
+        .order_by(trade_date.desc())
         .limit(HISTORY_DAYS)
     )
     volumes: list[Decimal | None] = []
