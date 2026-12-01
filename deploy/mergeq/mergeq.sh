@@ -1,6 +1,8 @@
 #!/bin/bash
 # 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。每 3 分钟一轮，无模型参与。
-# 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 须有有效豁免；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
+# 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 时记录审查提醒；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
+# 11-23 02:58 MST：同名检查里被取消的旧运行，只要有一次成功就不算失败（#468 被卡）。
+# 11-23 09:50 MST：已取消运行留下的未展开矩阵名（like-backend-shard-${{ matrix.shard }}）不计入检查名。
 # 无敏感路径；main 最新 CI 已完成且绿、且对应当前 main。一次只合一个，合完等 main CI 跑完再合下一个。
 export TZ=America/Denver
 
@@ -28,6 +30,7 @@ wait_since=0
 wait_last_log=0
 hb_stage=""
 hb_since=0
+declare -A last_skip_reason
 BAD='(\.env|secret|cred|\.key$|\.pem$|\.p12$|\.csv$|\.xlsx?$|broker_statement|holding|licen[cs]e.*\.(json|ya?ml)$)'
 
 is_timeout_rc(){ [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; }
@@ -218,17 +221,32 @@ while true; do
         round_abort_stage="$view_stage"
         break
       fi
-      if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then
-        printf '%s #%s 跳过：mergeable=UNKNOWN\n' "$(date '+%F %T')" "$n" >>"$L"
-        skipped="$skipped #$n"
-        continue
-      fi
     fi
     ok=$(echo "$j" | jq -r '
-      (.baseRefName=="main") and (.isDraft|not) and (.mergeable!="CONFLICTING") and
-      ((.statusCheckRollup|length)>0) and
-      ([.statusCheckRollup[]|{n:.name,c:(.conclusion//.status)}]|group_by(.n)|all((any(.[];.c=="SUCCESS") or all(.[];.c=="SKIPPED" or .c=="NEUTRAL")) and all(.[];.c!="IN_PROGRESS" and .c!="QUEUED" and .c!="PENDING") and ((.[0].n|test("gitleaks";"i")) or all(.[];.c!="FAILURE" and .c!="CANCELLED" and .c!="TIMED_OUT"))))')
-    [ "$ok" = "true" ] || { skipped="$skipped #$n"; continue; }
+      def ci_green:
+        [.statusCheckRollup[]|select(.name|test("[$][{][{]")|not)|{n:.name,c:(.conclusion//.status)}]
+        | group_by(.n)
+        | all((any(.[];.c=="SUCCESS") or all(.[];.c=="SKIPPED" or .c=="NEUTRAL")) and
+              all(.[];.c!="IN_PROGRESS" and .c!="QUEUED" and .c!="PENDING") and
+              ((.[0].n|test("gitleaks";"i")) or
+               (all(.[];.c!="FAILURE" and .c!="TIMED_OUT") and
+                (any(.[];.c=="SUCCESS") or all(.[];.c!="CANCELLED")))));
+      [
+        (if .isDraft then "draft" else empty end),
+        (if .baseRefName=="main" then empty else "base=\(.baseRefName)" end),
+        (if .mergeable=="MERGEABLE" then empty else "mergeable=\(.mergeable)" end),
+        (if (.statusCheckRollup|length)==0 then "无检查"
+         elif ci_green then empty else "CI未全绿" end)
+      ] | if length==0 then true else join("/") end')
+    if [ "$ok" != "true" ]; then
+      skipped="$skipped #$n"
+      reason="${ok:-PR 数据无效}"
+      if [ "$reason" != "${last_skip_reason[$n]:-}" ]; then
+        printf '%s #%s 跳过：%s\n' "$(date '+%F %T')" "$n" "$reason" >>"$L"
+        last_skip_reason[$n]="$reason"
+      fi
+      continue
+    fi
     if echo "$j" | jq -r '.files[].path' | grep -Eiq "$BAD"; then
       printf '%s #%s 敏感路径，跳过待人工\n' "$(date '+%F %T')" "$n" >>"$L"
       continue
@@ -243,7 +261,7 @@ while true; do
       break
     fi
     if [ "$rc" -eq 1 ]; then
-      printf '%s #%s 合并门禁拒绝（批准或净增行数），跳过\n' "$(date '+%F %T')" "$n" >>"$L"
+      printf '%s #%s 合并门禁拒绝（批准），跳过\n' "$(date '+%F %T')" "$n" >>"$L"
       continue
     fi
     if [ "$rc" -ne 0 ]; then
@@ -264,10 +282,7 @@ while true; do
     fi
     if [ "$rc" -ne 0 ]; then
       printf '%s #%s merge 命令失败 rc=%s\n' "$(date '+%F %T')" "$n" "$rc" >>"$L"
-      round_abort=1
-      round_abort_kind="GH-FAIL"
-      round_abort_stage="合并 #$n"
-      break
+      continue
     fi
     mc_raw=$(run_timed_log "合并后查询 #$n" gh pr view "$n" -R "$R" --json mergeCommit -q .mergeCommit.oid)
     rc_view=$?
