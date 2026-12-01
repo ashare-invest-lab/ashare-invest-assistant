@@ -29,8 +29,12 @@ def test_report_factor_evidence_stays_out_of_strategy_evaluation(
     identifier = uuid.UUID(int=1)
     replay_factors = [{"date": DAY.isoformat(), "value": "1"}]
     instrument = {"security_code": CODE, "factors": replay_factors}
+    existing_scalar = {"feature_key": "f.amount", "value": "12"}
+    instrument["scalars"] = [existing_scalar]
     schema = daily.VERSION if source == "off" else "owned-daily-v1"
     if source != "off":
+        instrument["scalars"].append({"feature_key": "f.is_limit_up_close", "value": False,
+                                      "basis": {"close_limit_receipt": "fictional"}})
         instrument["factor_evidence"] = {"version_ids": [str(identifier)]}
     snapshot = SimpleNamespace(
         id=identifier, items={"schema_version": schema, "instruments": [instrument]}
@@ -81,4 +85,5 @@ def test_report_factor_evidence_stays_out_of_strategy_evaluation(
         daily.analyze(conn, settings, identifier, DAY, "user")
 
     assert evaluate.call_count == 1
+    assert evaluate.call_args.kwargs["scalars"] == [existing_scalar]
     assert evaluate.call_args.kwargs["factors"] == (replay_factors if source == "off" else [])

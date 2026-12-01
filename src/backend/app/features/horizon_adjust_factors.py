@@ -454,15 +454,20 @@ def _report_material_ok(row: RowMapping) -> bool:
     )
 
 
+def report_event_heads(
+    conn: Connection, user_id: UUID, licence_id: UUID, code: str,
+    first: date, last: date, as_of: datetime,
+) -> list[RowMapping]:
+    """Return the owner's visible event versions, retaining conflicts for callers to reject."""
+    return _heads(conn, _scope(licence_id), c.available_at <= _aware(as_of),
+                  c.data_date.between(first, last), user_id=user_id, code=code, kind="ex_rights")
+
+
 def _report_materials(
     conn: Connection, *, user_id: UUID, licence_id: UUID, code: str,
     dates: Sequence[date], as_of: datetime,
 ) -> tuple[list[RowMapping], list[RowMapping]]:
-    rights = _heads(
-        conn, _scope(licence_id), c.available_at <= _aware(as_of),
-        c.data_date.between(dates[0], dates[-1]),
-        user_id=user_id, code=code, kind="ex_rights",
-    )
+    rights = report_event_heads(conn, user_id, licence_id, code, dates[0], dates[-1], as_of)
     if not rights:
         return [], []
     _require(all(_report_material_ok(row) for row in rights), "report_event_unverified")
