@@ -626,7 +626,7 @@ def test_two_pages_report_independent_batch_counts_and_zero_repeat(world):
 @pytest.mark.parametrize(
     "kind", ["missing", "no_balance", "stale", "zero", "bounded", "no_permission"]
 )
-def test_no_assumption_of_daily_balance_from_frequency(world, kind):
+def test_no_assumption_of_daily_balance_from_frequency(world, kind, caplog):
     from app.ingest.daily_bars_gapfill import QuotaEvidence
 
     w = world
@@ -645,7 +645,10 @@ def test_no_assumption_of_daily_balance_from_frequency(world, kind):
         assert polling(w) == 1 and len(w.calls) == 1
     else:
         assert result.enqueued == 0 and result.quota_unknown == (0 if kind == "zero" else 3)
-        assert polling(w) == 0 and w.calls == []
+        with caplog.at_level("INFO", logger=consumer.__name__):
+            assert polling(w) == 0 and w.calls == []
+        if kind != "zero":
+            assert "enqueued=0 early_not_final=0 quota_unknown=3" in caplog.text
 
 
 def test_shared_outbox_one_intent_can_send_two_pages(world):

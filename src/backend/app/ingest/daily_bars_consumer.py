@@ -1286,8 +1286,11 @@ def tick(
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
         _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
         if gapfill is not None:
-            enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
-                         stop=stop, halt=halt)
+            summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
+                                   stop=stop, halt=halt)
+            if summary.enqueued or summary.early_not_final or summary.quota_unknown:
+                log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d",
+                         summary.enqueued, summary.early_not_final, summary.quota_unknown)
     except OSError:
         return 0
     if redis_client is not None:
