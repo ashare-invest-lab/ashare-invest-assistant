@@ -126,7 +126,7 @@ class World:
         row = SimpleNamespace(
             status=self.licence_status, tier="free", held=None, paused_until=self.paused,
             expires_on=None,
-            deleted_at=None,
+            deleted_at=None, per_minute_limit_override=None,
         )
         return Mock(**{"first.return_value": row})
 
@@ -170,6 +170,16 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(se1.daily_lists, "credential", Mock(return_value=FICTIONAL_VALUE))
     monkeypatch.setattr(egress, "single_egress", lease)
     monkeypatch.setattr(egress, "_lease_is_valid", Mock(return_value=True))
+    monkeypatch.setattr(egress, "get_settings", lambda: SimpleNamespace(
+        redis_url="redis://127.0.0.1", health_check_timeout_s=1, ingest_paused_key="test:paused",
+    ))
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: redis)
+    monkeypatch.setattr(egress.pacing, "pause", lambda _engine: None)
+    monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
+        uuid.uuid4(), NOW, (),
+    ))
+    monkeypatch.setattr(egress.pacing, "mark_wire", lambda *_args: None)
+    monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     monkeypatch.setattr(netguard, "egress_window", Mock(return_value=nullcontext()))
     real_get = partial(MAIRUI_GET, transport=wire)
@@ -834,6 +844,10 @@ def test_stop_during_pacing_blocks_wire(world: World, monkeypatch: pytest.Monkey
         world.stops.stop.touch()
         advance(seconds)
 
+    monkeypatch.setattr(
+        egress.pacing, "reserve",
+        lambda *_args, **_kwargs: egress.pacing.Wait(NOW, NOW + dt.timedelta(milliseconds=12)),
+    )
     monkeypatch.setattr(egress.time, "sleep", stop_during_sleep)
     assert world.cli("--apply") == 1
     world.wire.assert_not_called()

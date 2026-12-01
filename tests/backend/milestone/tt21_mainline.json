@@ -174,8 +174,12 @@
       "sha256_checksum": "b6cf6d04c63ab32892370e364c5203d40ee798e8b213f5476b08cf37edf152fb"
     },
     {
-      "migration_file": "0050_placeholder_b1_1_calendar.py",
-      "sha256_checksum": "1250e9740f2954f6cffc757f8becc7ac48d4b4026db05d319515a897eb529424"
+      "migration_file": "0049_mairui_egress_limits.py",
+      "sha256_checksum": "3d769eb4d3bf976a22d4907ad99cec06ad55e8ee9187b10d4572d5c45ae18b3f"
+    },
+    {
+      "migration_file": "0050_trading_calendar_provenance.py",
+      "sha256_checksum": "76c43f6e0d7c1b4f71258d53b6d5994aad74fafa24e19b9be8be6296f149c5b9"
     }
   ]
 }

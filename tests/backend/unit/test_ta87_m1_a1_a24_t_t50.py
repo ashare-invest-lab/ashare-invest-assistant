@@ -175,6 +175,10 @@ def _temp_db(suffix: str):
         dsn = sa_url.render_as_string(hide_password=False)
         eng = create_engine(sa_url, pool_pre_ping=True)
         try:
+            from app.db.tables.licences import mairui_egress_limits
+
+            with eng.begin() as conn:
+                mairui_egress_limits.create(conn, checkfirst=True)
             yield eng, name, dsn
         finally:
             eng.dispose()
