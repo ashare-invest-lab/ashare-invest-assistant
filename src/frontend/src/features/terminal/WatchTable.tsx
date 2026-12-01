@@ -7,7 +7,7 @@ import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale, quoteCloseTag } from '../../lib/quoteDisplay';
+import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -74,7 +74,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
           <>
             <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
             {closeTag ? <span data-testid="quote-stale-tag" className="muted small">{closeTag}</span> : null}
-            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteTime.slice(11)}</span> : null}
+            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteClockText(quoteTime)}</span> : null}
           </>
         );
       },

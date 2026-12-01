@@ -11,7 +11,7 @@ import { WatchTable } from '../features/terminal/WatchTable';
 import { TERMINAL_LICENCE_UNAVAILABLE_EXAMPLE, TERMINAL_ROWS } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
-import { quoteCloseTagText } from '../lib/quoteDisplay';
+import { quoteCloseTagText, quoteClockText } from '../lib/quoteDisplay';
 
 type Column = { render?: (row: TerminalRow) => ReactNode };
 
@@ -62,6 +62,30 @@ function renderTerminal() {
 }
 
 describe('T-F80 终端行情显示', () => {
+  it('quoteClockText 对合法与非法行情时点格式化时分', () => {
+    expect(quoteClockText('2026-11-02 10:31')).toBe('10:31');
+    expect(quoteClockText('2026-11-02 10:31:05')).toBe('10:31:05');
+    for (const formatted of ['', '—', 'abc', '2026-11-02', 'abcdefghijk10:31', '2026-11-02 24:00', '2026-11-02 10:60', '2026-11-02 10:31:60', '2026-11-02 10:31\n']) {
+      expect(quoteClockText(formatted), JSON.stringify(formatted)).toBe('—');
+    }
+  });
+
+  it.each(['abc', '2026-11-02', '—', '2026-11-02 99:99'])('非法行情时点 %s 在自选表和图表显示破折号并保留 title', (t) => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
+    for (const component of [renderWatch([row]), renderChart(row)]) {
+      expect(within(component).getByTitle(t).textContent).toBe('—');
+    }
+  });
+
+  it.each([['00', '10:31'], ['05', '10:31:05']])('合法行情时点（秒为 %s）在自选表和图表保留时钟文本与 title', (second, clock) => {
+    const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t: `2026-11-02T10:31:${second}+08:00` } };
+    for (const component of [renderWatch([row]), renderChart(row)]) {
+      expect(within(component).getByTitle(`2026-11-02 ${clock}`).textContent).toBe(clock);
+    }
+  });
+
   it('quoteCloseTagText 只接受 stale 与有值时点，并按北京时间取收盘日', () => {
     for (const status of ['__proto__', 'constructor', 'unknown', null, undefined, 'fresh', 'unavailable']) {
       expect(quoteCloseTagText(status, '2026-10-30T15:00:00+08:00')).toBeNull();
