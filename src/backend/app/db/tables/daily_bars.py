@@ -1,8 +1,8 @@
-"""Durable daily-bar intents; entirely separate from the daily-name delivery tables."""
+"""Durable daily-bar intents and their halt-clear audit."""
 
 from __future__ import annotations
 
-from sqlalchemy import CheckConstraint, Table, UniqueConstraint
+from sqlalchemy import CheckConstraint, Column, DateTime, Table, UniqueConstraint, text
 
 from app.db.base import APP, day, integer, metadata, one_of, pk_uuid, ts, txt, user_fk, uuid_col
 
@@ -35,5 +35,25 @@ outbox = Table(
         "window_trading_days IS NULL OR window_trading_days > 0", name="window_positive"
     ),
     CheckConstraint("batch_seq >= 0", name="batch_seq_nonnegative"),
+    schema=APP,
+)
+
+halt_clear_audit = Table(
+    "daily_bars_halt_clear_audit",
+    metadata,
+    pk_uuid(),
+    txt("actor", nullable=False),
+    Column(
+        "cleared_at",
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("pg_catalog.clock_timestamp()"),
+    ),
+    uuid_col("outbox_id", nullable=False),
+    txt("approval", nullable=False),
+    txt("reason", nullable=False),
+    txt("old_status", nullable=False),
+    txt("old_error_code"),
+    UniqueConstraint("approval", "outbox_id"),
     schema=APP,
 )

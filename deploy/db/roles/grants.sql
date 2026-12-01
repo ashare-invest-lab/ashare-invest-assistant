@@ -111,9 +111,12 @@ BEGIN
     EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO aia_api, aia_ingest', owner_role, s);
   END LOOP;
 
-  -- 与通配授权在同一事务中收口，避免脚本执行期间把清闩入口开放给业务角色。
+  -- 与通配授权在同一事务中收口，避免脚本执行期间开放清闩入口或审计表写权限。
   IF to_regprocedure('ops.daily_bars_halt_clear(text,uuid)') IS NOT NULL THEN
     REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear(text, uuid) FROM aia_api, aia_ingest, PUBLIC;
+  END IF;
+  IF to_regclass('app.daily_bars_halt_clear_audit') IS NOT NULL THEN
+    REVOKE ALL ON app.daily_bars_halt_clear_audit FROM aia_api, aia_ingest, PUBLIC;
   END IF;
 
   -- 列级：对每张含 deny 列的表，撤掉 aia_api 的表级 SELECT 与密文列 SELECT，只授其余列的 SELECT。
@@ -1332,6 +1335,8 @@ $o60_gate_funcs$;
 DO $halt_clear_grants$
 DECLARE
   entry regprocedure := to_regprocedure('ops.daily_bars_halt_clear(text,uuid)');
+  audit_table regclass := to_regclass('app.daily_bars_halt_clear_audit');
+  role_name text;
 BEGIN
   IF entry IS NULL THEN
     IF EXISTS (SELECT FROM public.alembic_version
@@ -1341,9 +1346,20 @@ BEGIN
     RAISE NOTICE 'db-roles: 清闩函数不存在（未到 0046），跳过';
     RETURN;
   END IF;
+  IF audit_table IS NULL THEN
+    RAISE EXCEPTION 'db-roles: 清闩函数缺少 app.daily_bars_halt_clear_audit';
+  END IF;
 
   REVOKE ALL ON FUNCTION ops.daily_bars_halt_clear(text, uuid) FROM aia_api, aia_ingest, PUBLIC;
   GRANT EXECUTE ON FUNCTION ops.daily_bars_halt_clear(text, uuid) TO aia_maint;
+  REVOKE ALL ON app.daily_bars_halt_clear_audit FROM aia_api, aia_ingest, aia_maint, PUBLIC;
+  GRANT SELECT ON app.daily_bars_halt_clear_audit TO aia_maint;
+  FOREACH role_name IN ARRAY ARRAY['aia_api', 'aia_ingest', 'aia_maint', 'public'] LOOP
+    IF has_any_column_privilege(role_name, audit_table, 'INSERT, UPDATE')
+       OR has_table_privilege(role_name, audit_table, 'DELETE, TRUNCATE') THEN
+      RAISE EXCEPTION 'db-roles: % 不得写入或修改清闩审计表', role_name;
+    END IF;
+  END LOOP;
   IF has_function_privilege('aia_api', entry, 'EXECUTE')
      OR has_function_privilege('aia_ingest', entry, 'EXECUTE')
      OR has_function_privilege('public', entry, 'EXECUTE')
@@ -1352,9 +1368,11 @@ BEGIN
   END IF;
   IF NOT EXISTS (
     SELECT FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
-    WHERE p.oid = entry AND p.prosecdef AND r.rolname = 'aia_halt_clear_owner' AND NOT r.rolsuper
+    WHERE p.oid = entry AND p.prosecdef AND r.rolname = 'aia_halt_clear_owner'
+      AND NOT r.rolsuper AND NOT r.rolcanlogin
+      AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp']
   ) THEN
-    RAISE EXCEPTION 'db-roles: 清闩函数缺少非超级用户 SECURITY DEFINER 属主';
+    RAISE EXCEPTION 'db-roles: 清闩函数的 SECURITY DEFINER 属主或 search_path 配置错误';
   END IF;
 
   GRANT SELECT (id, user_id, error_code, finished_at, trade_date, batch_kind, window_trading_days,

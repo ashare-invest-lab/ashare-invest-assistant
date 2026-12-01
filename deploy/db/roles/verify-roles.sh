@@ -552,6 +552,7 @@ fi
 
 # G-BE-HALTCLR-PERM：探针不匹配任何数据，函数只检查调用权限。
 halt_clear_fn='ops.daily_bars_halt_clear(text,uuid)'
+halt_clear_audit='app.daily_bars_halt_clear_audit'
 if [ "$(own -c "SELECT to_regprocedure('$halt_clear_fn') IS NOT NULL")" = t ]; then
   expect_denied aia_maint "UPDATE app.daily_bars_outbox SET status = 'failed' WHERE false"
   expect_denied aia_maint "UPDATE app.daily_bars_outbox SET error_code = NULL WHERE false"
@@ -565,8 +566,13 @@ if [ "$(own -c "SELECT to_regprocedure('$halt_clear_fn') IS NOT NULL")" = t ]; t
     expect_attr "$role 无清闩函数 EXECUTE" \
       "SELECT NOT has_function_privilege('$role', '$halt_clear_fn'::regprocedure, 'EXECUTE')"
   done
-  expect_attr "清闩函数由非超级用户 SECURITY DEFINER 执行" \
-    "SELECT p.prosecdef AND r.rolname = 'aia_halt_clear_owner' AND NOT r.rolsuper FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.oid = '$halt_clear_fn'::regprocedure"
+  expect_ok aia_maint "SELECT 1 FROM $halt_clear_audit WHERE false"
+  for role in aia_api aia_ingest aia_maint public; do
+    expect_attr "$role 无清闩审计表写权限" \
+      "SELECT NOT has_any_column_privilege('$role', '$halt_clear_audit', 'INSERT, UPDATE') AND NOT has_table_privilege('$role', '$halt_clear_audit', 'DELETE, TRUNCATE')"
+  done
+  expect_attr "清闩函数使用受限 SECURITY DEFINER 属主与固定 search_path" \
+    "SELECT p.prosecdef AND r.rolname = 'aia_halt_clear_owner' AND NOT r.rolsuper AND NOT r.rolcanlogin AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.oid = '$halt_clear_fn'::regprocedure"
 elif [ "$(own -c "SELECT EXISTS (SELECT FROM public.alembic_version WHERE substring(version_num from '^[0-9]+')::numeric >= 46)")" = f ]; then
   echo "OK   清闩函数不存在（未到 0046），跳过"
 else

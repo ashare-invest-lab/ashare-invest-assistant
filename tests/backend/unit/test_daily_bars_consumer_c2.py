@@ -54,7 +54,29 @@ def install_halt_clear(engine):
     """Install the production function in the disposable synthetic C2 database."""
     migration = importlib.import_module("migrations.versions.0046_halt_clear_maint_entry")
     with engine.begin() as conn:
-        conn.exec_driver_sql("CREATE SCHEMA ops")
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        conn.execute(text("""
+            DO $guards$
+            BEGIN
+              IF pg_catalog.to_regprocedure('app.reject_mutation()') IS NULL THEN
+                CREATE FUNCTION app.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $guard$
+                BEGIN
+                  RAISE EXCEPTION '%.% 只追加/不可变：禁止 %', TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP
+                    USING ERRCODE = 'restrict_violation';
+                END;
+                $guard$;
+              END IF;
+              IF pg_catalog.to_regprocedure('app.reject_truncate()') IS NULL THEN
+                CREATE FUNCTION app.reject_truncate() RETURNS trigger LANGUAGE plpgsql AS $guard$
+                BEGIN
+                  RAISE EXCEPTION '%.% 只追加/不可变：禁止 TRUNCATE', TG_TABLE_SCHEMA, TG_TABLE_NAME
+                    USING ERRCODE = 'restrict_violation';
+                END;
+                $guard$;
+              END IF;
+            END
+            $guards$;
+        """))
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
 
