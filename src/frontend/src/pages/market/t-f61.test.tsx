@@ -20,6 +20,18 @@ const paths = ['/market', '/market/overview'];
 const basis: MarketBasis = { ...MARKET_OVERVIEW.basis!, eligible: 3, observed: 3, trading: 3, suspended: 0, missing: 0 };
 const base: MarketOverview = { ...MARKET_OVERVIEW, basis, indices: [], trade_date: '2026-11-02', data_status: 'fresh', gaps: [] };
 const chartIndex = MARKET_OVERVIEW.indices[0];
+// 复现现场的聚合计数，其他指标与缺口说明使用虚构夹具。
+const sparseOverview: MarketOverview = {
+  ...base,
+  data_status: 'partial',
+  basis: { ...basis, eligible: 5222, observed: 5, trading: 5, missing: 5217 },
+  breadth: { up: 5, down: 0, flat: 0, limit_up: null, limit_down: null, up_ratio: '1.0000', down_ratio: '0.0000', flat_ratio: '0.0000' },
+  turnover_total: null,
+  gaps: [
+    { key: 'market.breadth', reason: 'no_source', message: '合成：宽度批次覆盖不足' },
+    { key: 'market.indices', reason: 'no_source', message: '合成：无指数行情来源' },
+  ],
+};
 type MarketCaseBody = MarketOverview | Omit<MarketOverview, 'basis'>;
 function withoutBasis(body: MarketOverview): Omit<MarketOverview, 'basis'> {
   const copy = { ...body } as Partial<MarketOverview>;
@@ -91,13 +103,12 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(screen.getByTestId('sector-meta')).toHaveTextContent('未知');
   });
 
-  it('涨跌停或计数为 null 时显示破折号并保留缺口说明', async () => {
+  it('仅有涨跌停缺口且计数为 null 时显示破折号并保留完整比例条形', async () => {
     mount(path, {
       ...base,
       breadth: { ...base.breadth!, limit_up: null, limit_down: null, up: null, down: null, flat: null },
       gaps: [
         { key: 'market.breadth.limit_counts', reason: 'no_source', message: '合成：无涨跌停来源' },
-        { key: 'market.breadth', reason: 'no_source', message: '合成：缺少涨跌家数' },
       ],
     });
     const panel = await screen.findByTestId('breadth-panel');
@@ -108,6 +119,52 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel).toHaveTextContent(/下跌\s*—/);
     expect(screen.getByTestId('market-gap-note')).toHaveTextContent('合成：无涨跌停来源');
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
+  });
+
+  it('5222 家中仅观察 5 家时展示原有缺口和批次依据', async () => {
+    mount(path, sparseOverview);
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent('涨跌家数暂不可用');
+    expect(panel).toHaveTextContent(/上涨\s*—.*平盘\s*—.*下跌\s*—/);
+    expect(panel).toHaveTextContent('上涨占比—');
+    expect(panel.querySelector('.breadth-bar')).toBeNull();
+    expect(panel).toHaveTextContent(/涨停—.*跌停—.*两市成交额—/);
+    const note = screen.getByTestId('market-gap-note');
+    expect(note).toHaveTextContent('部分数据缺失');
+    expect(note).toHaveTextContent('无数据源（合成：宽度批次覆盖不足）');
+    expect(note).toHaveTextContent('无数据源（合成：无指数行情来源）');
+    expect(screen.getByTestId('market-basis')).toHaveTextContent(/资格池家数：5222.*已观察家数：5.*成交家数：5.*缺失家数：5217/);
+    expect(screen.queryByRole('list', { name: '主要指数' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['仅批次覆盖不足', { ...sparseOverview, gaps: [] }],
+    ['仅有宽度缺口', { ...base, gaps: [sparseOverview.gaps[0]] }],
+    ['宽度和涨跌停缺口并存', { ...base, gaps: [sparseOverview.gaps[0], MARKET_OVERVIEW.gaps[0]] }],
+  ] satisfies [string, MarketOverview][])('%s 时隐藏全市场涨跌分布', async (_name, body) => {
+    mount(path, body);
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent('涨跌家数暂不可用');
+    expect(panel).toHaveTextContent(/上涨\s*—.*平盘\s*—.*下跌\s*—/);
+    expect(panel).toHaveTextContent('上涨占比—');
+    expect(panel.querySelector('.breadth-bar')).toBeNull();
+  });
+
+  it.each([
+    ['仅有指数缺口', [sparseOverview.gaps[1]], false],
+    ['仅有单项指数缺口', [{ ...sparseOverview.gaps[1], key: `market.indices.${chartIndex.security_code}` }], false],
+    ['仅有涨跌停缺口', [MARKET_OVERVIEW.gaps[0]], true],
+    ['还有其他缺口', MARKET_OVERVIEW.gaps, true],
+  ] satisfies [string, MarketOverview['gaps'], boolean][])('覆盖完整且%s时保留涨跌分布', async (_name, gaps, showIndexStrip) => {
+    mount(path, { ...base, data_status: 'partial', gaps });
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).not.toHaveTextContent('涨跌家数暂不可用');
+    expect(panel).toHaveTextContent(/上涨\s*2.*平盘\s*0.*下跌\s*1/);
+    expect(panel).toHaveTextContent('上涨占比66.7%');
+    expect(panel.querySelector('.breadth-bar')).not.toBeNull();
+    expect(!!screen.queryByRole('list', { name: '主要指数' })).toBe(showIndexStrip);
+    expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
   });
 
   it('上涨占比直接采用后端比例，不按计数自算', async () => {

@@ -5,12 +5,23 @@ import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router';
 import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
 import type { SectorFlow, SectorKind } from '../../api/marketTypes';
-import type { MarketOverview } from '../../api/types';
+import type { Gap, MarketOverview } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
 import { GAP_REASON, INDUSTRY_TAXONOMY, REGIME, SESSION } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
 import { MarketBasis } from './MarketBasis';
+
+const isIndexGap = ({ key }: Gap) => key === 'market.indices' || key.startsWith('market.indices.');
+
+function fullMarketBreadth({ basis, breadth, gaps }: MarketOverview) {
+  const { eligible, observed } = basis ?? {};
+  if (typeof eligible === 'number' && typeof observed === 'number' && observed !== eligible) return null;
+
+  // 涨跌停有独立的来源和规则版本，单独缺失时仍可展示涨跌家数。
+  const hasGap = gaps.some(({ key }) => key === 'market.breadth');
+  return hasGap ? null : breadth;
+}
 
 /** /market 市场概览（plan §2.3 能力 1 / §2.4）：指数、涨跌家数与涨跌停、regime 与参考仓位区间、两市成交额、板块资金 */
 export function MarketPage() {
@@ -19,8 +30,9 @@ export function MarketPage() {
   if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading /></div>;
   if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} /></div>;
   const m = q.data;
-  const sel = picked ?? m.indices[0]?.security_code ?? null;
-  const selName = m.indices.find((i) => i.security_code === sel)?.name ?? sel;
+  const selectedIndex = m.indices.find((i) => i.security_code === picked) ?? m.indices[0];
+  const sel = selectedIndex?.security_code;
+  const showIndexStrip = m.indices.length > 0 || !m.gaps.some(isIndexGap);
   return (
     <div className="page-scroll market-page" data-testid="market-page">
       <div className="mk-head">
@@ -36,27 +48,31 @@ export function MarketPage() {
       </div>
       <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
       <MarketBasis m={m} />
-      <div className="index-strip" role="list" aria-label="主要指数">
-        {m.indices.map((i) => (
-          <button
-            type="button"
-            role="listitem"
-            key={i.security_code}
-            className={`index-card${i.security_code === sel ? ' active' : ''}`}
-            onClick={() => setPicked(i.security_code)}
-            aria-pressed={i.security_code === sel}
-          >
-            <span className="ic-name">{i.name}</span>
-            <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
-            <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
-            <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
-          </button>
-        ))}
-      </div>
+      {showIndexStrip ? (
+        <div className="index-strip" role="list" aria-label="主要指数">
+          {m.indices.map((i) => (
+            <button
+              type="button"
+              role="listitem"
+              key={i.security_code}
+              className={`index-card${i.security_code === sel ? ' active' : ''}`}
+              onClick={() => setPicked(i.security_code)}
+              aria-pressed={i.security_code === sel}
+            >
+              <span className="ic-name">{i.name}</span>
+              <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
+              <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
+              <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
       <div className="mk-grid">
         <div>
-          <div className="chart-caption"><b>{selName}</b> <span className="mono muted">{sel}</span></div>
-          {sel ? <PriceChartPanel key={sel} code={sel} initial="1m" height={330} testId="index-chart" /> : null}
+          {selectedIndex ? <>
+            <div className="chart-caption"><b>{selectedIndex.name}</b> <span className="mono muted">{selectedIndex.security_code}</span></div>
+            <PriceChartPanel key={selectedIndex.security_code} code={selectedIndex.security_code} initial="1m" height={330} testId="index-chart" />
+          </> : null}
         </div>
         <div className="mk-side">
           <BreadthPanel m={m} />
@@ -69,7 +85,7 @@ export function MarketPage() {
 }
 
 function BreadthPanel({ m }: { m: MarketOverview }) {
-  const b = m.breadth;
+  const b = fullMarketBreadth(m);
   const hasRatios = b?.up_ratio !== null && b?.up_ratio !== undefined
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
