@@ -65,7 +65,11 @@ def t788_sample_rows() -> tuple[dict[str, Any], ...]:
 def assert_fetched_before_snapshot() -> None:
     """夹具自检：取数时间早于快照，不必等产品接线。"""
     assert FETCHED_AT_MST < SNAPSHOT_AT_MST
-    assert FETCHED_AT.date() == TRADE_DATE
+    assert FETCHED_AT.astimezone(BEIJING).date() == TRADE_DATE
+    lower = dt.datetime.combine(TRADE_DATE, dt.time(15, 0), tzinfo=BEIJING)
+    fetched_beijing = FETCHED_AT.astimezone(BEIJING)
+    assert fetched_beijing >= lower, "取数时间须不早于交易日北京时间 15:00"
+    assert fetched_beijing < SNAPSHOT_AT.astimezone(BEIJING)
     assert SNAPSHOT_AT.timetz().hour == 17 and SNAPSHOT_AT.timetz().minute == 10
     assert all(row["fetched_at"] < SNAPSHOT_AT for row in t788_sample_rows())
 
