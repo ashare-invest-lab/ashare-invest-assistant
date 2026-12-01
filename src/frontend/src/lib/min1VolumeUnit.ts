@@ -4,7 +4,7 @@ export const VOLUME_UNIT_PENDING = '单位待核';
 
 // 后端 #602 在读取边界确认并投影为股后才提供 share。
 export function parseVolumeUnit(header: string | null | undefined): VolumeUnit {
-  return header?.trim().toLowerCase() === 'share' ? 'share' : 'unverified';
+  return header?.trim() === 'share' ? 'share' : 'unverified';
 }
 
 function parseDecimal(value: string | null | undefined) {

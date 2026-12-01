@@ -1,10 +1,10 @@
 import { computeDevPct, computeVwap, parseVolumeUnit } from './min1VolumeUnit';
 
-it.each(['share', 'SHARE', ' Share '])('识别已核股量响应头 %j', (header) => {
+it.each(['share', ' share ', '\tshare\n'])('识别已核股量响应头 %j', (header) => {
   expect(parseVolumeUnit(header)).toBe('share');
 });
 
-it.each([null, undefined, '', 'unknown', 'lot', 'share, share'])('其余响应头 %j 均视为单位未核', (header) => {
+it.each([null, undefined, '', 'unknown', 'lot', 'share, share', 'ShArE', 'SHARE', 'Share', '  ShArE '])('其余响应头 %j 均视为单位未核', (header) => {
   expect(parseVolumeUnit(header)).toBe('unverified');
 });
 
