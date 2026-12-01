@@ -1011,3 +1011,48 @@ def test_history_yield_preserves_settlement_and_stop(world, monkeypatch, failure
     else:
         assert outboxes[0].status == "failed"
         assert runs[0].stats["response"]["classification"] == "ip_limited"
+
+
+@pytest.mark.parametrize("denial", [
+    "higher_priority_pending", "shared_pause", "shared_rate_limited", "shared_limiter_unavailable",
+])
+def test_yield_after_provisional_reservation_keeps_the_settled_prefix(world, monkeypatch, denial):
+    from app.ingest.egress import EgressDenied
+
+    consumer = implementation()
+    bid = queue(world, window=1, kind="backfill")
+    deferred = False
+
+    def bind(_source, *, preflight, before_send, **_):
+        def fixture_sender(code, start, end):
+            preflight()
+            before_send()
+            if deferred:
+                raise EgressDenied(denial)
+            return world.transport(code, start, end)
+
+        return fixture_sender
+
+    monkeypatch.setattr(fetcher.MairuiDailyBarsSource, "bind", bind)
+    options = {
+        "transport": fetcher.MairuiDailyBarsSource(),
+        "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW,
+        "stop": world.root / "STOP",
+        "halt": world.root / fetcher.HALT.name,
+        "yield_history": True,
+    }
+    assert consumer.process(world.engine, bid, **options) == "yielded"
+    deferred = True
+    assert consumer.process(world.engine, bid, **options) == "yielded"
+    items, runs, rows = facts(world)
+    assert items[0].status == "pending" and items[0].error_code == consumer.SEGMENT_YIELDED
+    assert runs[0].stats["reserved"] == runs[0].stats["settled"] == rows == 1
+    assert len(runs[0].stats["plan"]) == 2
+    assert "response" not in runs[0].stats and not options["halt"].exists()
+    assert world.calls == CODES[:1]
+    deferred = False
+    assert consumer.process(world.engine, bid, **options) == "done"
+    _, runs, rows = facts(world)
+    assert runs[0].stats["reserved"] == runs[0].stats["settled"] == rows == 2
+    assert world.calls == CODES

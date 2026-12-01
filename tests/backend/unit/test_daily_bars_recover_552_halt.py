@@ -7,7 +7,7 @@ import pytest
 import yaml
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
-from app.db.tables.licences import data_licence_events
+from app.db.tables.licences import data_licence_events, mairui_egress_limits
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import egress
 from app.ingest.core import IngestCore
@@ -139,8 +139,9 @@ def test_https_get_preserves_daily_halt_catch(monkeypatch, error, code):
 
 
 @pytest.fixture
-def wire_world(c2_world, repo_root):
+def wire_world(c2_world, repo_root, monkeypatch):
     world = c2_world
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
     with world.engine.begin() as conn:
         # Synthetic licence state in the disposable database, without credential columns.
         conn.exec_driver_sql(
@@ -148,13 +149,15 @@ def wire_world(c2_world, repo_root):
         )
         conn.exec_driver_sql(
             "ALTER TABLE app.user_data_licences ADD PRIMARY KEY (id), "
-            "ADD COLUMN tier text NOT NULL DEFAULT 'trial'"
+            "ADD COLUMN tier text NOT NULL DEFAULT 'trial', "
+            "ADD COLUMN per_minute_limit_override integer"
         )
         conn.exec_driver_sql(
             "CREATE VIEW app.user_data_licence_status AS SELECT * FROM app.user_data_licences"
         )
         conn.exec_driver_sql("CREATE SCHEMA ops")
         data_licence_events.create(conn)
+        mairui_egress_limits.create(conn)
     config = yaml.safe_load((repo_root / "config/ingest.yaml").read_text(encoding="utf-8"))
     world.core = IngestCore(IngestConfig.model_validate(config).licences, engine=world.engine)
     return world

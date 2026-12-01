@@ -249,6 +249,7 @@ class MairuiDailyBarsSource:
         clock: Clock,
         stop: Path,
         halt: Path,
+        priority: Priority = Priority.P1,
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
     ) -> Transport:
@@ -267,7 +268,7 @@ class MairuiDailyBarsSource:
                     user_id=user_id,
                     path=path,
                     secret=secret,
-                    priority=Priority.P1,
+                    priority=priority,
                     clock=clock,
                     stop=stop,
                     halt=halt,

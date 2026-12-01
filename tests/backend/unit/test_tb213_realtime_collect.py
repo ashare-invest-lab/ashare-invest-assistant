@@ -651,6 +651,13 @@ def live_collection(
     if not pg_url:
         pytest.skip("live collection requires AIA_TEST_DATABASE_URL for isolated PostgreSQL")
 
+    from app.ingest import egress
+
+    # This suite replaces provider DNS/TLS; the separate Redis gate is covered by its PG suite.
+    monkeypatch.setattr(egress, "get_settings", lambda: SimpleNamespace(
+        redis_url="redis://127.0.0.1", health_check_timeout_s=1, ingest_paused_key="test:paused",
+    ))
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
     cfg = IngestLicences.model_validate(load_yaml_dir(repo_root / "config")["ingest"]["licences"])
     alembic = Config(str(repo_root / "src" / "backend" / "alembic.ini"))
     alembic.cmd_opts = SimpleNamespace(x=[f"url={pg_url}"])
