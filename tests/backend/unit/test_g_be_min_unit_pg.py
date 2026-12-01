@@ -275,6 +275,39 @@ def test_complete_zero_and_hand_volume_days_share_the_denominator(
 
 
 @pytest.mark.parametrize(
+    ("today_volume", "today_amount", "history_volume", "history_amount"),
+    [(1, 1200, 2, 2400), (100, 1200, 200, 2400)],
+    ids=["手", "股"],
+)
+def test_hand_and_share_inputs_produce_same_three_metrics(
+    isolated_pg: Connection,
+    today_volume: int,
+    today_amount: int,
+    history_volume: int,
+    history_amount: int,
+) -> None:
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *(
+                row
+                for day in PAST_DAYS[:5]
+                for row in _day_rows(day, history_volume, history_amount)
+            ),
+            _row(NOW, today_volume, today_amount),
+        ],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW, licence=LICENCE_ID)
+    view = _build(isolated_pg, history)
+
+    assert history.volumes == (Decimal(48000),) * 5
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == ("12.00", "0.0000", "0.50")
+    assert view.data_status is DataStatus.FRESH
+    assert view.gaps == []
+
+
+@pytest.mark.parametrize(
     ("evidence_overrides", "nonzero_minutes", "expected_third_volume", "expected_ratio"),
     [
         pytest.param({}, 0, None, "1.67", id="本人停牌顺延"),
