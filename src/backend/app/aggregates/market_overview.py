@@ -18,10 +18,10 @@ from app.db.tables.market import (
     securities,
     security_listing_status_history,
 )
+from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
-FINAL_AFTER = dt.time(17, 10)
 RATIO_QUANTUM = Decimal("0.0001")
 
 
