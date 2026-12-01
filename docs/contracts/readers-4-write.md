@@ -102,6 +102,23 @@ HTTP 和快照共用基于 `Connection` 的只读批量查询。每次用认证�
 
 按证书、来源、业务窗及完整可见性条件筛选后，再选版、排序、分页及计算覆盖。无许可按 `data_licence_unavailable`，有许可但缺合格来源按 `no_source`，结构不适用时沿用适用性缺口。当前许可变更后，旧证书行、他人行和无归属行均拒读；隐藏证书 UUID、原始载荷与内部回执。Reader 不入队、不出网。见 `src/backend/app/marketdata/datasets.py:23`、`src/backend/app/marketdata/security_types.py:60`、`src/backend/app/marketdata/subresource_read.py:128`。
 
+### 1.6 #622 定案（P1 `*_versions` 表与迁移）
+
+**现状**（`gh pr view 622`，12-01 22:2x 北京）：PR #622 只含本文档（docs-only），作者为架构席账号，状态 OPEN，无评审请求、无评论，主 ci 在头上排队中。P1 的 `*_versions` 表与迁移**不在 #622 内**：#622 只给契约，迁移与写入函数归后端另开 PR（§4），目前尚无该 PR。
+
+**架构裁定（本节即定案，后端可按此直接开迁移 PR，不必等 #622 合入）**
+
+1. **表名与范围**：P1 只建 `market.fund_flow_versions`、`market.financial_report_versions` 及共用 batch／receipt／coverage 账本；P2 再建因子、公告版本表。旧表不改、不迁数据（§1.1）。
+2. **主键**：`(source, source_licence_id, <业务键>, revision)`。资金流业务键 `(code, trade_date)`；财务业务键 `(issuer_id, security_class, report_type, period_end)`，另保留 UUID `id` 唯一以供 `supersedes_id` 引用（§1.3）。`revision` 为 `integer > 0`，同业务键内从 1 连续递增。
+3. **追加不覆盖**：版本行只 INSERT；业务列、时间列、`payload_hash` 不得 UPDATE，不得 DELETE（回退靠停写与切读，§4）。同内容重放复用既有版本，只登记回执与观察映射（§1.2）。数据库层用触发器或权限拒绝对版本行的 UPDATE／DELETE，具体手段后端定。
+4. **时间列**：`fetched_at`、`first_seen_at`、`ingested_at`、`available_at`（财务为 `available_from`）均 `timestamptz NOT NULL`，无数据库默认值（不用 `DEFAULT now()` 冒充证据）；CHECK `first_seen_at <= fetched_at <= ingested_at <= available_*`（§1.2）。资金流另有 `is_final`、`is_suspended`、`is_correction boolean NOT NULL`。
+5. **归属**：`source text NOT NULL CHECK (source='mairui')`、`source_licence_id uuid NOT NULL REFERENCES app.user_data_licences(id) ON DELETE RESTRICT`，无默认值。
+6. **读索引**：按 §1.3 所列，前缀 `(source, source_licence_id, code, …, available_* DESC, revision DESC)`。
+
+**对 `*_versions` 的契约要求（后端迁移 PR 的验收点）**：上列 1–6 全部落在迁移里；同版带测试覆盖：UPDATE／DELETE 被拒、重放不增版本、内容变化 `revision+1`、缺任一时间列或证书 FK 插入失败、换证后旧证书行不可读；读方 `VersionSource` 适配层按 §2.5 X1–X4 对齐。
+
+**建议定案时间**：契约侧不卡——本节即架构裁定，#622 待主 ci 全绿后由测试复审，**架构评审于 12-02 北京 10:00 前给出**（以 #622 当时头为准）。实际卡点在**后端尚未开迁移 PR**：后端可即刻按本节开工，无需等 #622 合入；迁移 PR 由架构师按上列验收点评审。
+
 ## 2. 写入链与补采
 
 ### 2.1 申请、扣额和停采
@@ -196,7 +213,7 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 | X4 | 财务版本带 `fetched_at`、`ingested_at`、`supersedes_id`、`revision` | `FinancialVersion` 无 `fetched_at`／`ingested_at`／`supersedes_id`（`owned_readers.py:248`–`:252`），可见时点取 `max(次开市日 09:30, first_seen_at, available_at)`（`owned_readers.py:665`） | 归后端：补字段并把 `fetched_at` 纳入 max；契约不改 |
 | X5 | 资金流可见门槛（§4.4 初稿写「不早于 15:40 候选时点」） | 读方门槛 `fetched_at >= 交易日 15:00`（`owned_readers.py:552`）；15:40 在团队契约中为暂定、未验证（`team/reports/G-BE-READERS-4-contract.md:71`） | 归契约：§4.4 已改为 15:00 硬门槛，15:40 仅作暂定更新时间（未验证） |
 | X6 | 停牌日计入窗口长度、不算有效 K，未要求停牌证据行 | 资金流版本有 `is_suspended`，须独立停牌证据（`owned_readers.py:244`、`owned_readers.py:568`） | 归契约：§1.3／§4.4 补 `is_suspended boolean`（须有停牌证据回执），无证据的无行日按缺资金流处理 |
-| X7 | 读方时点比较为「证据时刻 ≤ 截止」 | 因子守卫写成 `_visible(evidence.available_at, as_of)`、`_visible(source.fetched_at, as_of)`，参数顺序与 `_visible(as_of, *instants)`（`owned_readers.py:349`）相反，实为要求截止 ≤ 证据时刻（`src/backend/app/api/v1/security_factors.py:99`、`:118`） | 归后端：交换参数并补测试；因子 Reader 目前恒 `_unavailable`（`owned_readers.py:905`），尚未生效 |
+| X7 | （撤回）初稿称因子守卫 `_visible` 参数反序 | 复核：`src/backend/app/api/v1/security_factors.py:75`–`:76` 另有本地 `_visible(stamp, as_of)`，返回 `stamp <= as_of`；`:99`、`:118` 调用的是该本地函数，顺序正确，与 `owned_readers.py:349` 的同名函数无关。**X7 所称反序在 9523486b（PR #626）与 ea8289e3（PR #625）上未复现**，撤回，无需改动 | 无 |
 | X8 | 因子、公告读方按 §1.4 版本表 | `read_factors`／`read_announcements` 恒返回 `_unavailable`（`owned_readers.py:905`–`:924`） | 归后端：P2 接入，当前 fail-closed 与契约一致 |
 | X9 | 写入链①–⑤证据（batch／receipt／coverage、`ingested_at`） | 两 PR 均未实现写入链与账本 | 归后端：P1 另单实施；读方在此之前保持空来源 |
 
