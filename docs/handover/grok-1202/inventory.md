@@ -12,7 +12,7 @@
 | 看板流水 board.md（云端，约 240KB） | 已替代：近期决定已写入 03/06；旧版镜像 [docs/handover/team/board.md](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/docs/handover/team/board.md) | 全文含成员 ID 与会话号，不入库 |
 | 决定依据（编排者裁定、总管理员 t 号指令） | 已入 Git：[06 §2–§7](06-governance.md)、[03 §5](03-work-status.md) | 原始对话在 Grok 会话转录中，不入库 |
 | 发给总管理员的回执（outbox/reply-orch-*） | 已替代：结论已在 03/05 | 发送通道为本机 Codex 会话，离线后不再使用 |
-| 未推实现 | 尚缺（见下各岗位）| 只在云端仓库检出中的提交：R4-EGRESS `63730de4`、北交所入口 `bf6dd9c8` |
+| 未推实现 | 已保全 | R4-EGRESS → #657；北交所入口 → #658（均 WIP 草稿，禁止随交接合入） |
 | 本机运行树改动 ingest.py | 尚缺（本机私有补丁）| 运行树相对 main 只差 `src/backend/app/workers/ingest.py`（+33/−1，sha256 前缀 12a4482c）；原文件备份与 diff 在本机 `<团队目录>/runtime/sync83d5/`（ingest.py.local-79a587fc、ingest.local.diff）。恢复：每次同步保留该文件；要入 main 须另开 PR 审核 |
 | 本机回退点 | 尚缺（本机定位）| 代码 394f8cda + 本机备份镜像 tag（名称见运维账本 SYNC-615 行） |
 | 私有样本、证书、交割单 | 不入库（规则）| 由用户本人保管；名称与用途见 [docs/handover/private-prerequisites.md](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/docs/handover/private-prerequisites.md) |
@@ -33,7 +33,7 @@
 | 108 方案定稿 | 已入 Git：main@57adc02b `docs/handover/team/reports/G-DAILYREPORT-108-PLAN.md`（#637） |
 | READERS-4 写入链方案 | 已入 Git（PR）：#622@3e9db4ce（open，未合） |
 | D-M8-1 评审 r1/r2、I-B1-5 裁定 | 已替代：结论写入 03 §5；原稿在云端 reports/G-REVIEW-D-M8-1*.md、G-REVIEW-I-B1-5-source.md |
-| 在审：D-M8-1 r3 复审 | 尚缺：等 ai.3 出 r3 |
+| D-M8-1 r3 复审 | 已替代：结论（退回小改 R3-1/R3-2 与最小修法）写入 03 §5；原稿云端 reports/G-REVIEW-D-M8-1-r3.md |
 
 ## 3. 策略研究员
 | 材料 | 状态 |
@@ -48,8 +48,8 @@
 | 材料 | 状态 |
 |---|---|
 | 后端交接单（12-02 00:16，全部转 tmux ai.1） | 已入 Git：本节下表为脱敏正文 |
-| R4-EGRESS 实现 | **尚缺：未推**，云端检出提交 `63730de4`（分支 be/G-BE-R4-EGRESS，门禁绿）。原计划 HALTCLR PR 出后、queued<4 时推送开草稿；Grok 离线前须推到远端或丢弃，待编排者/总管理员裁定 |
-| 北交所 FULLMKT 入口 | **尚缺：未推**，云端检出提交 `bf6dd9c8`（WIP，+441 行），待 3 项裁定（北交所写库门闩开法、虚构 .BJ 用例、行数）后再审推 |
+| R4-EGRESS 实现 | 已入 Git（保全）：草稿 PR #657，分支 `preserve/r4-egress-63730de4`@63730de439f89eb7efef7f563a12ecd133f8f566（WIP，禁止随交接合入；未审、未 merge main） |
+| 北交所 FULLMKT 入口 | 已入 Git（保全）：草稿 PR #658，分支 `preserve/bj-bf6dd9c8`@bf6dd9c88e0fba154251689f861dafd47a5faa9d（WIP，6 文件 +776/−3，Codex 产出未审完；待 3 项裁定；禁止随交接合入） |
 | INGEST-YIELD-1202 | 已替代：t1172 改交 tmux，后端未改代码 |
 后端交接表（脱敏）：
 | 单 | 固定头 | 下一步 | 接手 |
@@ -81,11 +81,13 @@
 |---|---|
 | 交班规则、批次、对账、让渡 | 已入 Git：[05-ops-handoff.md](05-ops-handoff.md) |
 | 只读命令模板、脚本 sha256、位置、交割步骤 | 已入 Git：[ops-templates/](ops-templates/README.md) |
-| 执行脚本原稿（rollq/roll/mon/batch/common 等） | 尚缺（含本机路径、容器名、写操作）：恢复来源本机 `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`；版本以 sha256 登记 |
+| 执行脚本（rollq/roll/mon/batch/common 等） | 已入 Git（脱敏模板）：[ops-templates/scripts/](ops-templates/scripts/OPS-README.md)；原件 sha256 与本机副本位置见 [MANIFEST](ops-templates/MANIFEST.md)。原件只在云端工作区 b1-exec/ 与本机 /tmp/b1、/tmp/roll（用户机团队目录无 b1-exec，t1183 实测）；**待运维保全，见云端 handover-src/ops/ops-templates-t1183.md** |
 | 补采账本 ledger.md | 尚缺（含运行细节，持续增长）：以本机文件为准；摘要在 05 §2 |
 | 健康核对报告 FM1127-B1-health-t1170 | 已替代：要点写入 04 §5、05 |
 | 同步报告 SYNC-615 | 已替代：步骤写入 04 §3 |
-| 用户机实际运行副本 sha256、首段逐日最新覆盖、FM1126-B1 批末 | 尚缺：**等运维席提供** |
+| 用户机实际运行副本 sha256 | 已入 Git：ops-templates/MANIFEST.md |
+| FM1126-B1 批末 | 已入 Git：05 §2（结算/新增 500，沪 253 深 252 北 0） |
+| 首段逐日最新覆盖 | 尚缺：**等运维席提供** |
 | 同步守卫自检 | 已入 Git（PR）：#636@7105701f（草稿） |
 
 ## 8. 代码治理员
@@ -105,9 +107,9 @@
 | 窗格 | 在途 | Git 位置 | 未推/本机 |
 |---|---|---|---|
 | ai.0 | 共享限速器、北交所 I-B1-3 | #653@e2bee792（含 5baaa984） | I-B1-3 未见 PR |
-| ai.1 组长 | 队列与派工（额度暂停中） | — | 队列见 §0 |
+| ai.1 组长 | 队列与派工（额度暂停中） | — | 队列见 §0；五席停点文件 cli-queue/done/STOP-1202-0506.*（用户机） |
 | ai.2 | DOCSLUG、I-B1-4 | 未见 PR | DOCSLUG 未推 |
-| ai.3 | I-B1-1 日历、D-M8-1 股本 | #652@f52c5854 | D-M8-1 r3 未交；回执在本机 cli-queue/done/ |
+| ai.3 | I-B1-1 日历、D-M8-1 股本 | #652@f52c5854 | D-M8-1 r3 已交、退回小改待 r4；回执在本机 cli-queue/done/ |
 | ai.4 | ALIGN、I-B1-5 | #655@748bb825 | I-B1-5 实现未见 PR |
 | ai.5 | #648、I-B1-2、P-LIMITS | #648@e57ac7f0、#654@7b62cb3d、#649@22ff70a8 | — |
 tmux 组的 worktree 在本机仓库 `.worktrees/` 下；恢复后由 ai.1 核对队列从断点续办（t1174）。

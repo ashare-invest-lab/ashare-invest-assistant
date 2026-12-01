@@ -3,31 +3,18 @@
 > 本目录只放**只读**模板与说明；真实执行脚本（选批、入队、守卫、告警）含本机路径与运行细节，留在原处，不入库。
 > 路径写法：`<团队目录>` = 用户机上团队工作区根（WSL 下挂载的 F 盘 workspace/team）；`<运行目录>` = `<团队目录>/runtime/sync-G-OPS-MAIRUI-FULLMKT-1201`。
 
-## 1. 脚本与状态位置
-| 对象 | 本机位置（相对） | 说明 |
-|---|---|---|
-| 滚动执行器 v2 `rollq.sh` | 源：`<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`；**实际运行副本**：WSL `/tmp/roll/`（由 `bgrollq.sh` 从 `/tmp/b1/` 复制） | `/tmp` 在 WSL 重启后会丢；恢复来源为 b1-exec 原稿 |
-| 旧执行器 `roll.sh` | 同上 | 已被 rollq 替代，只留作历史 |
-| 监控与守卫库 `mon.sh` | 同上 | 7 项告警、错峰守卫 |
-| 公共环境 `common.sh` | 同上 | 定义只读 psql 包装、运行树路径、容器名（私有，不入库） |
-| 选批 SQL `batch-list.sql` | 同上 | 去重：只选该日无麦蕊不复权行的在市股 |
-| 告警自测 `tests/mon-selftest.sh` | 同上 | 伪造输入逐项触发，结果 30 PASS / 0 FAIL |
-| 单进程锁 | `<运行目录>/roll.lock`（flock，fd 9） | 已有持锁进程时新进程退出（rc 20） |
-| 滚动状态/告警 | `<运行目录>/roll-state.txt`、`ALERT.txt`、`roll-prev.txt` | prev = 上一批「TAG:日期」，续跑时据此先复核上一批 |
-| 账本 | `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/ledger.md`（执行器批末自动追加）+ Windows 侧镜像 ledger-auto.md | 与 Grok 云端工作区的同名账本**不是同一文件**，不自动同步；以用户机文件为准 |
+## 1. 脚本与状态位置（以运维席本机实测 MANIFEST 为准）
+- 完整位置、sha256、账本、锁清单：[MANIFEST.md](MANIFEST.md)（运维席 2026-12-02 05:06–05:12 北京本机实测，编排者审核后入库）。
+- **恢复来源**：用户机团队目录下 **不存在** b1-exec 脚本目录（t1183 实测）；原件只在 Grok 云端工作区 `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`，以及本机部署副本 `/tmp/b1/`（与原件 sha256 一致）和在跑副本 `/tmp/roll/`（`/tmp` 随 WSL 重启丢失）。**保全待运维完成，见云端 handover-src/ops/ops-templates-t1183.md（待运维提供）**；在此之前，接手以本目录 [scripts/](scripts/) 的脱敏模板为恢复源。
+- 单进程锁：`${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/roll.lock`（flock，fd 9）；出口互斥另由 ingest 的 PostgreSQL 顾问锁 `ingest:single-egress` 保证（`src/backend/app/ingest/egress.py` 的 `single_egress`）。
+- 账本：用户机 `${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/ledger.md`（rollq 批末自动追加，**以此为准**）+ 镜像 `${OBS}/ledger-auto.md`；Grok 云端同名文件只是历史副本。
+- 状态：`roll-state.txt`、`roll-prev.txt`、`ALERT.txt`（05:06 不存在＝无告警）在 `${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/`。
 
-## 2. 版本摘要（sha256）
-以下为 **Grok 云端工作区副本**在 2026-12-02 05:10 北京的 sha256。用户机实际运行副本（`/tmp/roll/`）是否一致：**等运维席提供**本机实测值后核对；不一致以本机为准并登记。
-| 文件 | sha256（云端副本） |
-|---|---|
-| rollq.sh | 4222a9c4361df8546078dc8069ac27231b44702441e92724cba47b64bbbb1d13 |
-| roll.sh | a622f2c91e15199293018f7426f390d086f28cdc16036ff5edf2502b12e54ae1 |
-| mon.sh | a425bbcab01f99042f051d158453b66c8150ffb8a70d2740783d1254578f2f5d |
-| bgrollq.sh | 4f02639c3adcfcfc264699ae96522f93fd043b823e3e0864c41843b079a79b7e |
-| common.sh | 98a011d9d78dc4cf5540d9f0263e909facc03bbf4a107cf7ee94519d89051a1d |
-| batch-list.sql | 9b37ee43cb8d524efcc71d31440b2668b0a4f0b6f6ec1b210f431126c442efe4 |
-| tests/mon-selftest.sh | b7a00969a4caeafe074c9bae8dddf881856e088e91223a06bf12b44868ac2ce0 |
-本机核对命令（只读）：`sha256sum /tmp/roll/*.sh /tmp/roll/*.sql`。
+## 2. 脚本模板（scripts/，运维席脱敏版）
+- 来源：运维席 HANDOVER-OPS-1202 模板（说明见 [scripts/OPS-README.md](scripts/OPS-README.md)），路径改为环境变量，麦蕊许可只由运行环境注入 `${MAIRUI_LICENCE}`，不含个人路径、许可明文、密钥。编排者审核：逐文件检索个人路径/许可/密钥/长 hex，0 命中；容器名 `aia-local-*` 为项目 compose 默认名。
+- **注意**：batch.sh（`--apply` 入队）、s615.sh（同步）含写操作，只限总管理员指定的唯一发送席使用；其余为只读或监控。
+- 原件 sha256（运维本机实测，原件 = 暂存 = /tmp/b1）：rollq.sh `4222a9c4…bd13`、roll.sh `a622f2c9…a1e2`、mon.sh `a425bbca…5f2d`、batch-list.sql `9b37ee43…efe4`、common.sh `98a011d9…1a1d`，全表见 MANIFEST。模板与原件的差异只在路径/环境变量（common.sh、rollq.sh、bgroll*.sh、load.sh、s615.sh 哈希因此不同；mon.sh、roll.sh、cov.sh、q.sh、batch.sh、post.sh、batch-list.sql、tests/mon-selftest.sh 与原件相同）。
+- 模板 sha256（本目录 scripts/，入库时计算）：见 [scripts/SHA256SUMS](scripts/SHA256SUMS)。
 
 ## 3. 只读命令模板（本目录）
 | 文件 | 用途 |

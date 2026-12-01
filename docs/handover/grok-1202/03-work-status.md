@@ -41,6 +41,7 @@ tmux 窗格分工：ai.0 共享限速器、北交所 I-B1-3；ai.1 组长；ai.2
 5. G-BE-INGEST-YIELD-1202（见 §5）独立，tmux 恢复后开工。
 
 ## 4. tmux 暂停与恢复（t1174）
+- **已核停点（t1183）**：五个执行窗格已在用户机 `<团队目录>/cli-queue/done/STOP-1202-0506.*` 写下 STOP 停点文件（2026-12-02 05:06 北京），恢复时以该文件为各窗格断点。文件在用户机，未入 Git（Grok 云端无副本）。
 - 组长 ai.1 触发五小时额度上限。界面显示重置 2026-12-02 05:15:57（时区未注明），以实际恢复为准。
 - 暂停期间：在途单停在安全断点；待派单留在组长队列；**不直派其他窗格、不换组长**。
 - 恢复后：ai.1 核对队列和已完成步骤，从原单断点续办，报一次恢复与接续情况。
@@ -59,16 +60,21 @@ tmux 窗格分工：ai.0 共享限速器、北交所 I-B1-3；ai.1 组长；ai.2
 ### D-M8-1 股本变动历史（来源 t1162/t1167）
 - 已定：①拆 `pit_visible_from` 与 `pit_basis`；回填记录也进 PIT，可见时点按披露日或首见日；同日多版和修订各留一版；feature_spec 不改。②删除 `unit_unknown` 与逐行单位守卫；zgb 单位按 spec「股」核；「缺证留空」只指 zgb 缺失、为 '-'、或 <=0。③读端只按 `pit_visible_from <= d` 过滤，`committed_at` 仅作审计。④完全平局（同 bdrq、同 pit_visible_from、zgb 不同且无修订先后）两版都入库，读端返回 null + `data_conflict`；能分先后的取最新可见版。
 - 约束（t1162）：复用合法载体，先列现有和缺失证据；禁止加 report_type；禁止以报告期代替变动日；用虚构样例验证。
-- 进度：r2 关闭架构师 10 条中的 8 条；r3 待 ai.3 出（只交证据和契约），然后架构师复审。
+- 进度：r2 关闭架构师 10 条中的 8 条；**r3 已交（2026-12-01 14:03 MST），架构师复审退回小改**（G-REVIEW-D-M8-1-r3，云端）：单位、历史时间比较已改对；两处阻断——
+  - R3-1：r3 删掉了回执存在性门；须恢复「所属回执 committed_at IS NOT NULL」（时间戳只作审计、不与 d 比），并加「回执未提交 → 拒读」用例；
+  - R3-2：按主键 (source, source_licence_id, code, bdrq, revision) 同业务键 revision 唯一，「完全平局」不可构造。架构师建议最小修法：读端依次按最大 bdrq、最大 pit_visible_from、最大 first_seen_at 取候选；只有写入时有独立修订证据（is_restated=true 且 supersedes_id 指向同业务键前版）才算修订先后、沿链取新；剩余值不同即 null + data_conflict（用例：999991.SH、bdrq 2026-09-15、两版同 PIT 同首见、zgb 900,000,000/950,000,000）。**此修法须编排者/接手方确认后交 ai.3 出 r4**（待裁）。
 ### I-B1-5 涨跌停来源（架构师裁定）
 - 继续共用 (code, trade_date) 一行；新增可空封闭枚举列 `limit_source`（vendor_instrument / vendor_stopprice / derived_pc / 空）；不拆表、不复用 source；M5 的 is 保留原证并标 U12 未验证；F35/F36 只从 pc 派生。
 
 ## 6. 未推工作
 - 限速器候选 5baaa984（迁移工作号 0049）已是 #653 head e2bee792 的祖先（git merge-base 核过），即已推；#653 仍草稿、CI 红。
 - DOCSLUG（ai.2）未推 PR。
-- 运维滚动脚本（roll/rollq/mon 等）在云端工作区和用户机，**未入 Git**，原因见 05 §8。
+- 运维滚动脚本：脱敏模板已入本目录 ops-templates/scripts/，原件与位置见 ops-templates/MANIFEST.md。
+- 已保全为 WIP 草稿 PR（禁止随交接自动合入）：#657 `preserve/r4-egress-63730de4`（R4-EGRESS）、#658 `preserve/bj-bf6dd9c8`（北交所日线 CLI）。
 
 ## 7. 待裁项
+- D-M8-1 R3-2 平局口径（架构师最小修法，见 §5）是否采纳。
+- #657/#658 保全 PR 续做还是关闭。
 - #651/#655/#644 等 gitleaks+secret_scan 红因是否同一误报（与 #640 关系），未核。
 - 补采「系统自动续跑」是否保留，由后端设计决定（见 05 §6）。
 - 北交所 355 只/日无回补路由，待正式路由验收后纳入（t1161）。
