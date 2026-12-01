@@ -27,7 +27,7 @@ from tests.backend.unit.test_minute_bars_today import (
     fake_cli_egress,
 )
 
-CODE = "600999.SH"
+CODE = "689901.SH"
 FRI = dt.date(2024, 6, 7)
 SAT = dt.date(2024, 6, 8)
 SUN = dt.date(2024, 6, 9)
@@ -70,15 +70,15 @@ def item_for(*missing: dt.datetime, row_cap: int = 8) -> history.HistoryItem:
     return item
 
 
-@pytest.mark.parametrize("code", ["920999.BJ", "920999.SH", "689999.SZ", "999991.SH", "600999.sh",
-                                  "600999.SH/extra", "600999", "６００９９９.SH"])
+@pytest.mark.parametrize("code", ["920999.BJ", "920999.SH", "689999.SZ", "999991.SH", "689901.sh",
+                                  "689901.SH/extra", "689901", "６８９９０１.SH"])
 def test_history_route_rejects_invalid_and_non_sh_sz(code: str) -> None:
     with pytest.raises(ValueError, match="valid SH or SZ"):
         history.history_path(code)
 
 
 def test_history_path_and_query() -> None:
-    assert history.history_path(CODE) == "/hsstock/pro/history/600999.SH/1/n/"
+    assert history.history_path(CODE) == "/hsstock/pro/history/689901.SH/1/n/"
     assert history.history_path("302999.SZ") == "/hsstock/pro/history/302999.SZ/1/n/"
     st = dt.datetime(2024, 6, 7, 1, 30, 1, tzinfo=dt.UTC)
     et = dt.datetime(2024, 6, 7, 15)
@@ -112,7 +112,7 @@ def test_full_coverage_of_unfinalized_bars_needs_no_requests() -> None:
 
 
 def test_fictional_lc1_relabels_1300_and_preserves_share_and_yuan_units(tmp_path: Path) -> None:
-    raw_path = tmp_path / "sh600999.lc1"
+    raw_path = tmp_path / "sh689901.lc1"
     slots = history.expected_slots(FRI)
     raw_path.write_bytes(b"".join(
         struct.pack(
@@ -161,7 +161,7 @@ def test_volume_unit_factor(reference_volumes: tuple[int, ...], expected: int | 
         for ts, volume in zip(slots[:len(reference_volumes)], reference_volumes, strict=True)
     ]
     # A different code at the same time cannot supply a missing pair.
-    reference.append(today.MinuteBar("600998.SH", slots[1], {"volume": Decimal(3_000)}))
+    reference.append(today.MinuteBar("689902.SH", slots[1], {"volume": Decimal(3_000)}))
     assert history.volume_unit_factor(mairui, reference) == expected
 
 
@@ -359,7 +359,7 @@ def test_truncation_writes_only_confirmed_rows_without_another_send(
     assert fake.get.call_args.kwargs["priority"] is Priority.P2
     assert FAKE_SECRET not in fake.get.call_args.kwargs["path"]
     fake.transport.assert_called_once_with(
-        "/hsstock/pro/history/600999.SH/1/n/", FAKE_SECRET,
+        "/hsstock/pro/history/689901.SH/1/n/", FAKE_SECRET,
         "?st=20240607093001&et=20240607093300", decimal=True,
     )
 
