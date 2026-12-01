@@ -8,7 +8,7 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict
-from sqlalchemy import Connection, DateTime, func, select
+from sqlalchemy import Connection, DateTime, and_, func, or_, select
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
@@ -268,19 +268,19 @@ def _daily_rows(
         b.adj_type == "none",
         b.source == "mairui",
         b.source_licence_id == licence,
-        b.close.is_not(None),
-        b.pre_close.is_not(None),
         b.fetched_at <= as_of,
     ]
+    has_prices = and_(b.close.is_not(None), b.pre_close.is_not(None))
     if exact_day:
         statement = select(*b).where(
             *clauses,
             b.is_suspended.is_not(None),
+            or_(b.is_suspended.is_(True), has_prices),
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
     else:
-        clauses.append(b.is_suspended.is_(False))
+        clauses.extend((b.is_suspended.is_(False), has_prices))
         final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
         final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
         is_final = b.fetched_at >= final_at

@@ -110,9 +110,10 @@ class MarketFact:
     kind: str = "stock"
     pre_close: Decimal | None = None
     close: Decimal | None = None
-    is_suspended: bool = False
+    is_suspended: bool | None = False
     listing_status: str = "listed"
     risk_flag: str | None = None
+    is_daily_bar: bool = False
 
 
 @dataclass
@@ -338,7 +339,7 @@ class FixtureConnection:
     def _quotes(self) -> list[dict[tuple[tuple[object, object], str], object]]:
         rows = []
         for fact in self.state.facts:
-            if fact.close is not None:
+            if fact.is_daily_bar:
                 continue
             payload = {
                 key: value
@@ -398,7 +399,7 @@ class FixtureConnection:
                 },
             )
             for fact in self.state.facts
-            if fact.close is not None
+            if fact.is_daily_bar
         ]
 
     def _licences(self) -> list[dict[tuple[tuple[object, object], str], object]]:
@@ -543,6 +544,7 @@ def close_fact(
         volume=Decimal(volume),
         amount=Decimal(amount),
         kind=kind,
+        is_daily_bar=True,
         **extra,
     )
 
@@ -1278,6 +1280,7 @@ def test_market_overview_pit_cross_licence_does_not_borrow_rows(world: OverviewS
 
 
 SUSPENSION_AS_OF = dt.datetime.combine(TRADE_DATE, dt.time(17, 15), SHANGHAI)
+SUSPENSION_FINAL_AT = dt.datetime.combine(TRADE_DATE, dt.time(17, 10), SHANGHAI)
 SUSPENSION_PREVIOUS_DAY = TRADE_DATE - dt.timedelta(days=1)
 TRADING_STOCK, SUSPENDED_STOCK, MISSING_STOCK = "999991.SH", "999992.SH", "999993.SH"
 
@@ -1290,6 +1293,26 @@ def _suspended_bar(
 ) -> MarketFact:
     bar = close_fact(
         code, "10", "10", trade_date=trade_date, volume="0", amount="0", is_suspended=True
+    )
+    return replace(bar, **changes)
+
+
+def _suspended_placeholder(
+    code: str = SUSPENDED_STOCK,
+    *,
+    trade_date: dt.date = TRADE_DATE,
+    **changes: object,
+) -> MarketFact:
+    # Contract §7④: OHLC, pre_close, volume, and amount are all NULL.
+    bar = MarketFact(
+        code=code,
+        query_as_of=SUSPENSION_AS_OF,
+        ts=dt.datetime.combine(trade_date, dt.time(15), SHANGHAI),
+        fetched_at=SUSPENSION_FINAL_AT,
+        source="mairui",
+        source_licence_id=LICENCE_A,
+        is_suspended=True,
+        is_daily_bar=True,
     )
     return replace(bar, **changes)
 
@@ -1320,38 +1343,75 @@ def test_close_suspension_counts_separately_from_observed_and_trading(has_missin
     assert result.turnover_total == (None if has_missing else "12.50")
 
 
+def test_close_suspension_counts_unpriced_placeholder() -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10", amount="12.50"),
+        _suspended_placeholder(),
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.mode == "close"
+    assert basis.eligible == 2
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 1, 0)
+    assert result.breadth is not None
+    assert (result.breadth.up, result.breadth.down, result.breadth.flat) == (1, 0, 0)
+    assert result.turnover_total == "12.50"
+    assert all(gap.key != "market.turnover_total" for gap in result.gaps)
+
+
 @pytest.mark.parametrize(
     "invalid_bar",
     [
-        pytest.param(_suspended_bar(MISSING_STOCK, source_licence_id=LICENCE_B), id="other-licence"),
         pytest.param(
-            _suspended_bar(
-                MISSING_STOCK, trade_date=SUSPENSION_PREVIOUS_DAY, fetched_at=SUSPENSION_AS_OF
-            ),
+            _suspended_placeholder(MISSING_STOCK, source_licence_id=LICENCE_B), id="other-licence"
+        ),
+        pytest.param(
+            _suspended_placeholder(MISSING_STOCK, trade_date=SUSPENSION_PREVIOUS_DAY),
             id="other-day",
         ),
-        pytest.param(_suspended_bar(MISSING_STOCK, source="tdx_local"), id="other-source"),
+        pytest.param(_suspended_placeholder(MISSING_STOCK, source="tdx_local"), id="other-source"),
         pytest.param(
-            _suspended_bar(MISSING_STOCK, fetched_at=SUSPENSION_AS_OF.replace(minute=9, second=59)),
+            _suspended_placeholder(
+                MISSING_STOCK, fetched_at=SUSPENSION_FINAL_AT - dt.timedelta(seconds=1)
+            ),
             id="before-final",
         ),
         pytest.param(
-            _suspended_bar(MISSING_STOCK, fetched_at=SUSPENSION_AS_OF + dt.timedelta(seconds=1)),
+            _suspended_placeholder(
+                MISSING_STOCK, fetched_at=SUSPENSION_AS_OF + dt.timedelta(seconds=1)
+            ),
             id="after-as-of",
         ),
-        pytest.param(_suspended_bar(MISSING_STOCK, pre_close=None), id="missing-pre-close"),
     ],
 )
 def test_close_suspension_rejects_untrusted_bar(invalid_bar: MarketFact) -> None:
     result = _suspension_overview([
         close_fact(TRADING_STOCK, "11", "10"),
-        _suspended_bar(fetched_at=SUSPENSION_AS_OF.replace(minute=10)),
+        _suspended_bar(),
         invalid_bar,
     ])
 
     basis = result.basis
     assert basis is not None
     assert (basis.suspended, basis.missing) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"close": None}, id="missing-close"),
+        pytest.param({"pre_close": None}, id="missing-pre-close"),
+        pytest.param({"is_suspended": None}, id="unknown-suspension"),
+    ],
+)
+def test_close_requires_prices_and_known_suspension_status(changes: dict[str, object]) -> None:
+    incomplete_bar = replace(close_fact(MISSING_STOCK, "10", "10"), **changes)
+    result = _suspension_overview([close_fact(TRADING_STOCK, "11", "10"), incomplete_bar])
+
+    basis = result.basis
+    assert basis is not None
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 0, 1)
 
 
 def test_close_suspension_alone_keeps_current_trade_date() -> None:
@@ -1379,4 +1439,5 @@ def test_close_suspension_daily_rows_sql_predicate(exact_day: bool) -> None:
     exclusions = re.findall(r"\bis_suspended\s*(?:IS\s+|=\s*)FALSE\b", where, re.IGNORECASE)
     # Fallback excludes suspension in both date selection and row selection.
     assert len(exclusions) == (0 if exact_day else 2)
-    assert "market.daily_bars.close IS NOT NULL" in where
+    for price in ("close", "pre_close"):
+        assert where.count(f"market.daily_bars.{price} IS NOT NULL") == (1 if exact_day else 2)
