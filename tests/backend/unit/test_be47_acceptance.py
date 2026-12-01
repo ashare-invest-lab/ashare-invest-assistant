@@ -24,6 +24,7 @@ from app.common.errors import install_exception_handlers
 from app.config import Settings, load_yaml_dir
 from app.db.tables.accounts import accounts, holdings, trades
 from app.db.tables.market import securities, trading_calendar
+from app.db.tables.realtime import user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.marketdata import quotes_read
@@ -80,6 +81,11 @@ class World:
                 {"user_id": self.owner, "security_code": code, "added_at": KNOWN}
                 for code in codes
             ],
+        )
+
+    def focus(self, *codes: str) -> None:
+        self.conn.execute(
+            insert(user_realtime_prefs).values(user_id=self.owner, focus_codes=list(codes))
         )
 
     def holding(self, code: str) -> None:
@@ -269,3 +275,29 @@ def test_be4_holding_and_terminal_row_security_types_match_master(world: World) 
     row = terminal_rows(world)[HELD]
     actual = (row.get("security_type", MISSING), row["holding"]["security_type"])
     assert actual == ("etf", "etf")
+
+def today_focus_items(world: World) -> dict[str, Any]:
+    payload = response_json(world.http.get(f"{API}/today"), 200)
+    return {row["security_code"]: row for row in payload["focus"]["items"]}
+
+
+def test_be4_today_focus_projects_etf_and_missing_master_security_type(world: World) -> None:
+    """G-REVIEW-572 S1: GET /today focus items project row-level security_type."""
+    calendar(world, PREVIOUS, DAY, NEXT_OPEN)
+    world.security(ETF, "etf")
+    assert (
+        world.conn.scalar(select(securities.c.code).where(securities.c.code == UNKNOWN))
+        is None
+    )
+    world.watch(ETF, UNKNOWN)
+    world.focus(ETF, UNKNOWN)
+
+    rows = today_focus_items(world)
+    etf = rows[ETF]
+    assert etf["in_watchlist"] and etf["holding"] is None, etf
+    assert etf.get("security_type", MISSING) == "etf"
+
+    missing = rows[UNKNOWN]
+    assert missing["in_watchlist"] and missing["holding"] is None, missing
+    assert "security_type" in missing, missing
+    assert missing["security_type"] is None
