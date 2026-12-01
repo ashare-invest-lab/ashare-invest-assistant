@@ -189,6 +189,6 @@ describe('T-F69 复盘页面', () => {
     await user.click(screen.getByTestId('review-edit-version'));
     await user.type(screen.getByLabelText('复盘笔记'), '补充执行记录');
     await user.click(screen.getByTestId('review-version-submit'));
-    expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('第 3 版');
+    expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('保存失败：当前已是第 3 版。你的草稿已保留，可改以第 3 版为底后再提交。');
   });
 });

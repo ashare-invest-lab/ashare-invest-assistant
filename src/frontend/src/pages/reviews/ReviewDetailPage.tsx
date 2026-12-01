@@ -1,8 +1,9 @@
 import { Button, Input, Select, Tag } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useCreateReviewVersion, useReview, useReviewVersions } from '../../api/reviewQueries';
+import { reviewKeys, useCreateReviewVersion, useReview, useReviewVersions } from '../../api/reviewQueries';
 import type { DataStatus } from '../../api/enums';
 import type { Evidence, Gap, ReviewDetail, ReviewVersion } from '../../api/types';
 import { ApiError } from '../../api/client';
@@ -70,9 +71,12 @@ function EvidenceBlock({ evidence }: { evidence: Evidence[] }) {
 
 const normalizeLessons = (value: string | null) => value?.trim() ? value : null;
 const parseTags = (value: string) => [...new Set(value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean))];
+const isVersionConflict = (error: unknown): error is ApiError =>
+  error instanceof ApiError && error.status === 409 && error.code === 'VERSION_CONFLICT';
 
 function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review: ReviewDetail; shownVersionNo: number | null; selectVersion: (versionNo: number) => void }) {
   const [draft, setDraft] = useState<{ baseVersionNo: number; lessons: string; tags: string } | null>(null);
+  const queryClient = useQueryClient();
   const saveVersion = useCreateReviewVersion(review.id);
   const { current_version: current, current_version_no: currentNo } = review;
   const openDraft = () => {
@@ -92,10 +96,13 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   // A background refetch can advance the current version while the draft is open.
   const baseChanged = draft.baseVersionNo !== currentNo;
   const saveError = saveVersion.error;
-  const conflictVersion = baseChanged && !saveVersion.isPending ? currentNo
-    : saveError instanceof ApiError && saveError.status === 409 && saveError.code === 'VERSION_CONFLICT' && typeof saveError.details?.current_version_no === 'number'
-      ? saveError.details.current_version_no : null;
-  const canSubmit = current && currentNo !== null && !baseChanged && changed && !tooManyTags && !saveVersion.isPending;
+  const versionConflict = isVersionConflict(saveError);
+  const reportedVersion = versionConflict ? saveError.details?.current_version_no : null;
+  // Refetched data may already be newer than the version reported by the 409.
+  const conflictVersion = typeof reportedVersion === 'number' ? (currentNo !== null && currentNo > reportedVersion ? currentNo : reportedVersion)
+    : baseChanged && !saveVersion.isPending ? currentNo : null;
+  const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
+  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !tooManyTags && !saveVersion.isPending;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!canSubmit) return;
@@ -111,6 +118,12 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       lessons,
       tags,
     }, {
+      onError: (error) => {
+        if (isVersionConflict(error)) {
+          void queryClient.invalidateQueries({ queryKey: reviewKeys.one(review.id) });
+          void queryClient.invalidateQueries({ queryKey: reviewKeys.versions(review.id) });
+        }
+      },
       onSuccess: (updated) => {
         setDraft(null);
         if (updated.current_version_no !== null) selectVersion(updated.current_version_no);
@@ -135,7 +148,18 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
           onChange={(event) => setDraft({ ...draft, tags: event.target.value })} />
       </label>
       {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
-      {conflictVersion !== null ? <div className="small error-box" role="alert" data-testid="review-version-save-error">保存失败：当前已是第 {conflictVersion} 版，请重新加载。</div> : saveError ? <ErrorBox error={saveError} prefix="保存新版本失败" /> : null}
+      {conflictVersion !== null ? (
+        <div className="small error-box" role="alert" data-testid="review-version-save-error">
+          <div>保存失败：当前已是第 {conflictVersion} 版。你的草稿已保留，可改以第 {conflictVersion} 版为底后再提交。</div>
+          <Button size="small" data-testid="review-version-rebase" disabled={!canRebase} onClick={() => {
+            if (!canRebase) return;
+            setDraft({ ...draft, baseVersionNo: conflictVersion });
+            saveVersion.reset();
+          }}>
+            {canRebase ? `改以第 ${conflictVersion} 版为底` : `正在获取第 ${conflictVersion} 版…`}
+          </Button>
+        </div>
+      ) : saveError ? <ErrorBox error={saveError} prefix="保存新版本失败" /> : null}
       <div style={{ display: 'flex', gap: 8 }}>
         <Button type="primary" htmlType="submit" loading={saveVersion.isPending} disabled={!canSubmit} data-testid="review-version-submit">提交新版本</Button>
         <Button onClick={() => setDraft(null)} disabled={saveVersion.isPending} data-testid="review-version-cancel">取消</Button>
@@ -151,8 +175,9 @@ export function ReviewDetailPage() {
   const review = useReview(id);
   const versions = useReviewVersions(id);
   if (review.isPending) return <div className="page-scroll page" data-testid="review-detail"><Loading /></div>;
-  if (review.isError || !review.data) {
-    const notFound = review.error instanceof ApiError && review.error.status === 404;
+  const errorStatus = review.error instanceof ApiError ? review.error.status : null;
+  if (!review.data || errorStatus === 401 || errorStatus === 403 || errorStatus === 404) {
+    const notFound = errorStatus === 404;
     return <div className="page-scroll page" data-testid="review-detail">{notFound ? <div data-testid="review-not-found">复盘不存在或不属于你。<Link to="/reviews">返回复盘</Link></div> : <ErrorBox error={review.error} />}</div>;
   }
   const r = review.data;
@@ -175,6 +200,7 @@ export function ReviewDetailPage() {
   return (
     <div className="page-scroll page" data-testid="review-detail">
       <div className="detail-head"><Button size="small" icon={<ArrowLeftOutlined />} onClick={() => navigate('/reviews')}>复盘列表</Button><h2 className="page-title" style={{ margin: 0 }}>{r.name ?? '复盘详情'}</h2><DataStatusTag status={r.data_status} asOf={r.data_as_of} gaps={r.gaps} /></div>
+      {review.isRefetchError ? <ErrorBox error={review.error} /> : null}
       <div className="muted small" style={{ margin: '6px 0 10px' }}>{r.security_code ? `证券 ${r.security_code}` : '未填证券'}{planHref ? <> · 计划 <Link to={planHref} data-testid="review-plan-link">{r.plan_id}</Link></> : null} · {r.period_start} ～ {r.period_end} · 创建于 {fmtTime(r.created_at)}</div>
       <ReviewGapNote status={r.data_status} gaps={r.gaps} asOf={r.data_as_of} testId="review-gap" />
       {version ? <>

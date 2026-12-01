@@ -2,6 +2,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { http, HttpResponse } from 'msw';
+import { reviewKeys } from '../../api/reviewQueries';
 import type { ReviewCreate, ReviewDetail, ReviewVersionCreate } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
@@ -13,9 +14,9 @@ import { preloadRoutes } from '../../test/preloadRoutes';
 const API = '/api/v1';
 const examplePath = '/reviews/review-example-1';
 const exampleLessons = '先记录执行条件，再复核结果。';
-const renderAt = (path: string) => {
+const renderAt = (path: string, client = makeQueryClient(true)) => {
   const router = createMemoryRouter(routes, { initialEntries: [path] });
-  render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={router} /></AppProviders>);
+  render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
   return router;
 };
 const post = (path: string, body: Partial<ReviewVersionCreate>) => fetch(`${API}${path}`, {
@@ -119,7 +120,7 @@ describe('复盘笔记和标签修订', () => {
   });
 
   it.each([
-    { status: 409, code: 'VERSION_CONFLICT', details: { current_version_no: 4 }, message: '保存失败：当前已是第 4 版，请重新加载。' },
+    { status: 409, code: 'VERSION_CONFLICT', details: { current_version_no: 4 }, message: '保存失败：当前已是第 4 版。你的草稿已保留，可改以第 4 版为底后再提交。' },
     { status: 400, code: 'VALIDATION_ERROR', details: {}, message: '保存新版本失败' },
   ])('保存返回 $status 时保留草稿输入', async ({ status, code, details, message }) => {
     const user = userEvent.setup();
@@ -137,6 +138,118 @@ describe('复盘笔记和标签修订', () => {
     expect(screen.getByLabelText('复盘笔记')).toHaveValue(`${exampleLessons}保留此修改`);
     expect(screen.getByLabelText('标签')).toHaveValue('执行纪律、 新标签');
     expect(router.state.location.search).toBe('');
+  });
+
+  it('409 后自动重取详情和版本列表，保留草稿并用新版关联提交', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    const router = renderAt(path);
+    await openDraft(user);
+    await screen.findByTestId('review-version-1');
+    const lessons = screen.getByLabelText('复盘笔记');
+    const tags = screen.getByLabelText('标签');
+    const draftLessons = ' 用户草稿\n保留  空格 ';
+    const draftTags = ' 执行，复核、执行 ';
+    await user.clear(lessons);
+    await user.type(lessons, ' 用户草稿{Enter}保留  空格 ');
+    await user.clear(tags);
+    await user.type(tags, draftTags);
+
+    const current: ReviewCreate = {
+      ...original,
+      plan_version_ids: ['plan-version-fictional-3'],
+      trade_ids: ['trade-fictional-3'],
+      judgement: [{ condition_text: '遵守新版演示条件', fulfilled: true, note: '已核对' }],
+      lessons: '并发更新的笔记',
+      tags: ['并发更新的标签'],
+    };
+    expect((await post(`${path}/versions`, { ...current, base_version_no: 1 })).status).toBe(201);
+
+    let releaseDetail = () => {};
+    const detailReady = new Promise<void>((resolve) => { releaseDetail = resolve; });
+    const requests: ReviewVersionCreate[] = [];
+    server.use(
+      http.get(`${API}${path}`, async () => { await detailReady; }, { once: true }),
+      http.post(`${API}${path}/versions`, async ({ request }) => {
+        requests.push(await request.clone().json() as ReviewVersionCreate);
+      }),
+    );
+    const submit = screen.getByTestId('review-version-submit');
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    try {
+      expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('保存失败：当前已是第 2 版。你的草稿已保留，可改以第 2 版为底后再提交。');
+      await screen.findByTestId('review-version-2');
+      expect(screen.getByTestId('review-version-rebase')).toBeDisabled();
+      expect(screen.getByTestId('review-version-rebase')).toHaveTextContent('正在获取第 2 版…');
+      expect(submit).toBeDisabled();
+      expect(lessons).toHaveValue(draftLessons);
+      expect(tags).toHaveValue(draftTags);
+    } finally {
+      releaseDetail();
+    }
+
+    const rebase = screen.getByTestId('review-version-rebase');
+    await waitFor(() => expect(rebase).toBeEnabled());
+    expect(rebase).toHaveTextContent('改以第 2 版为底');
+    expect(submit).toBeDisabled();
+    await user.click(rebase);
+    expect(screen.getByTestId('review-version-draft-base')).toHaveTextContent('将以当前第 2 版为底修订');
+    expect(screen.queryByTestId('review-version-save-error')).toBeNull();
+    expect(lessons).toHaveValue(draftLessons);
+    expect(tags).toHaveValue(draftTags);
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    await screen.findByText('第 3 版笔记');
+    expect(router.state.location.search).toBe('?version=3');
+    expect(requests.map(({ base_version_no }) => base_version_no)).toEqual([1, 2]);
+    expect(requests[1]).toEqual({ ...current, base_version_no: 2, lessons: draftLessons, tags: ['执行', '复核'] });
+  });
+
+  it('后台重取发现新版时可改底，草稿与新版内容相同时禁止提交', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    const client = makeQueryClient(true);
+    renderAt(path, client);
+    await openDraft(user);
+    await user.type(screen.getByLabelText('复盘笔记'), '补充');
+    const lessons = `${original.lessons}补充`;
+    expect((await post(`${path}/versions`, { ...original, base_version_no: 1, lessons })).status).toBe(201);
+    await client.invalidateQueries({ queryKey: reviewKeys.one(id) });
+
+    expect(await screen.findByTestId('review-version-save-error')).toHaveTextContent('保存失败：当前已是第 2 版。你的草稿已保留，可改以第 2 版为底后再提交。');
+    const submit = screen.getByTestId('review-version-submit');
+    expect(submit).toBeDisabled();
+    await user.click(screen.getByTestId('review-version-rebase'));
+    expect(screen.getByTestId('review-version-draft-base')).toHaveTextContent('将以当前第 2 版为底修订');
+    expect(screen.getByLabelText('复盘笔记')).toHaveValue(lessons);
+    expect(screen.queryByTestId('review-version-save-error')).toBeNull();
+    expect(submit).toBeDisabled();
+  });
+
+  it('409 报的版号落后于重取结果时，按最新版改底', async () => {
+    const user = userEvent.setup();
+    const { id } = await createReview();
+    const path = `/reviews/${id}`;
+    renderAt(path);
+    await openDraft(user);
+    await user.type(screen.getByLabelText('复盘笔记'), '待改底');
+    expect((await post(`${path}/versions`, { ...original, base_version_no: 1, lessons: '第 2 版笔记' })).status).toBe(201);
+    expect((await post(`${path}/versions`, { ...original, base_version_no: 2, lessons: '第 3 版笔记' })).status).toBe(201);
+    server.use(http.post(`${API}${path}/versions`, () => HttpResponse.json({
+      error: { code: 'VERSION_CONFLICT', details: { current_version_no: 2 }, message: '示例冲突', request_id: 'mock-stale-conflict' },
+    }, { status: 409 }), { once: true }));
+    await user.click(screen.getByTestId('review-version-submit'));
+    const rebase = await screen.findByTestId('review-version-rebase');
+    await waitFor(() => expect(rebase).toBeEnabled());
+    expect(rebase).toHaveTextContent('改以第 3 版为底');
+    await user.click(rebase);
+    expect(screen.getByTestId('review-version-draft-base')).toHaveTextContent('将以当前第 3 版为底修订');
+    expect(screen.getByLabelText('复盘笔记')).toHaveValue(`${original.lessons}待改底`);
   });
 
   it('超过 50 个不同标签时提示并禁止提交，缩减到 50 个后可提交', async () => {
