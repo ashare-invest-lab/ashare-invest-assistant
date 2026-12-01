@@ -36,6 +36,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError
 from app.config import ConfigError, get_settings
+from app.config_files import DEFAULT_HISTORY_PER_MINUTE
 from app.db.tables.licences import data_licence_events, user_data_licence_status, user_data_licences
 from app.ingest import egress_limiter as pacing
 from app.ingest import ip_limit as ipl
@@ -604,11 +605,10 @@ def _operator_redis(url: str, timeout: float) -> redis.Redis:
     return redis.Redis.from_url(url, socket_connect_timeout=timeout, socket_timeout=timeout)
 
 
-def _check_operator_pause(*, required: bool) -> None:
+def _check_operator_pause() -> None:
     settings = get_settings()
     if settings.redis_url is None:
-        if required:
-            raise EgressDenied("shared_limiter_unavailable")
+        # PostgreSQL remains the shared limiter for callers without a Redis configuration.
         return
     client = _operator_redis(settings.redis_url, settings.health_check_timeout_s)
     if client.exists(settings.ingest_paused_key):
@@ -692,7 +692,7 @@ def mairui_get(
         try:
             if wait := pacing.pause(engine):
                 raise EgressDenied("shared_pause", until=wait.until)
-            _check_operator_pause(required=transport is _https_get)
+            _check_operator_pause()
             if priority == Priority.P2 and (until := _history_yield(engine, clock())):
                 raise EgressDenied("higher_priority_pending", until=until)
         except (SQLAlchemyError, redis.RedisError, ConfigError, AppError):
@@ -763,7 +763,7 @@ def mairui_get(
             if before_send is not None:
                 before_send()
             check_gates()
-            _check_operator_pause(required=transport is _https_get)
+            _check_operator_pause()
             if slot is None:
                 raise EgressDenied("shared_limiter_unavailable")
             pacing.mark_wire(engine, slot)
@@ -785,7 +785,8 @@ def mairui_get(
                         path, check_wire, shared_per_minute=core.cfg.shared_per_minute,
                         history_full_per_minute=core.cfg.history_full_per_minute,
                         history_per_minute=(
-                            core.cfg.history_per_minute if priority == Priority.P2 else None
+                            getattr(core.cfg, "history_per_minute", DEFAULT_HISTORY_PER_MINUTE)
+                            if priority == Priority.P2 else None
                         ),
                     )
                 except Exception as exc:
