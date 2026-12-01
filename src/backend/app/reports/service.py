@@ -84,13 +84,14 @@ def _fill_close(
     # daily_snapshot imports covered from this module.
     from app.marketdata.daily_snapshot import BEIJING, FINAL_AFTER, active_licence_id
 
-    if not stocks:
+    current_stocks = [stock for stock in stocks if stock.get("change_from_previous") != "removed"]
+    if not current_stocks:
         return []
     licence_id = active_licence_id(conn, user_id, now)
     if licence_id is None:
         return []
 
-    codes = sorted({stock["security_code"] for stock in stocks})
+    codes = sorted({stock["security_code"] for stock in current_stocks})
     bar_columns = daily_bars.c
     rows = conn.execute(
         select(
@@ -115,7 +116,7 @@ def _fill_close(
     )
     # Rows arrive oldest first, so a later fetch replaces any duplicate code.
     bars = {row.code: row for row in rows}
-    for stock in stocks:
+    for stock in current_stocks:
         bar = bars.get(stock["security_code"])
         if bar is None:
             continue

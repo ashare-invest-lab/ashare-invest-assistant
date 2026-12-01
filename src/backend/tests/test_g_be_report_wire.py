@@ -372,6 +372,61 @@ def test_removed_stock_does_not_reuse_previous_daily_bar() -> None:
     assert stocks[0]["amount"] is stocks[0]["close_trade_date"] is None
 
 
+def test_report_does_not_query_or_fill_close_for_removed_stock(world: Connection) -> None:
+    # The isolated world fixture gives this unwatched code a fictitious 17:20 mairui bar.
+    removed_code = CODES[2]
+    previous_day = DAY - dt.timedelta(days=1)
+    world.execute(insert(trading_calendar).values(date=previous_day, is_open=True))
+    world.execute(
+        insert(daily_reports).values(
+            user_id=OWNER,
+            trade_date=previous_day,
+            status="ready",
+            body={
+                "stocks": [
+                    {
+                        "security_code": removed_code,
+                        "name": "虚构证券",
+                        "data_status": "partial",
+                        "close": "10",
+                        "change_pct": "0",
+                        "amount": "1000",
+                        "close_trade_date": previous_day.isoformat(),
+                    }
+                ]
+            },
+        )
+    )
+    bar_parameters: list[object] = []
+
+    def capture_daily_bars(
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if re.search(r"\bmarket\s*\.\s*daily_bars\b", statement.replace('"', ""), re.IGNORECASE):
+            bar_parameters.append(parameters)
+
+    event.listen(world, "before_cursor_execute", capture_daily_bars)
+    try:
+        report_id = service.build(world, OWNER, DAY, at(18, 0))
+    finally:
+        event.remove(world, "before_cursor_execute", capture_daily_bars)
+
+    stocks = {
+        stock["security_code"]: stock for stock in stored_report_body(world, report_id)["stocks"]
+    }
+    removed = stocks[removed_code]
+    assert removed["change_from_previous"] == "removed"
+    assert removed["close"] is removed["change_pct"] is removed["amount"] is None
+    assert removed["close_trade_date"] is None
+    assert bar_parameters  # The currently watched codes still query daily bars.
+    assert all(removed_code not in repr(parameters) for parameters in bar_parameters)
+
+
 @pytest.mark.parametrize(
     ("licence", "expected"),
     [(LICENCE, "独立市场快照未接入（T-A209 §3.2）"), (None, "本人数据证书不可用")],
