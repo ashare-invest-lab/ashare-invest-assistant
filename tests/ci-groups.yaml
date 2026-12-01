@@ -13,6 +13,7 @@
 # 对账命令：env -u MAIRUI_LICENCE PYTHONPATH=src/backend python -m pytest -c tests/pytest.ini tests/backend tests/replay --collect-only -q
 version: 1
 tests:
+  - {"file": "tests/backend/unit/test_owned_financial_versions_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "synthetic financial receipts", "in-process HTTP"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb199_g6_history.py", "group": "parallel", "keywords": ["synthetic history provider", "no network/PG/Redis/docker"], "unverified": false}
   - {"file": "src/backend/tests/test_daily_snapshot_ready.py", "group": "parallel", "keywords": ["MagicMock Connection/monkeypatch", "no real PG/Redis/docker/network"], "unverified": false}
   - {"file": "src/backend/tests/test_market_read_tb185.py", "group": "parallel", "keywords": ["MagicMock/monkeypatch", "synthetic database and Redis; no external IO"], "unverified": false}
