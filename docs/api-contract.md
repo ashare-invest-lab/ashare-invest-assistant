@@ -10,7 +10,7 @@
 
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
-- G-DOC-RECON-DIFF-TYPES（2026-12-01，不升版本）：在账户对账相关响应登记可选脱敏字段 `diff_types`（元素为 `kind`/`count`/`important`，kind 沿用既有 `reconciliation_item_kind`，important 沿用 T-A16）。旧存档缺该字段时 HTTP 投影为 `[]`，不得当成「当时无差异」。本字段属于账户对账（`/reconciliation` 与日报/`/today` 的 `reconciliation` 块），不属于 §7.9 `daily_bars.close_recon`。
+- G-DOC-RECON-DIFF-TYPES（2026-12-01，不升版本）：在账户对账相关响应登记脱敏字段 `diff_types`（元素为 `kind`/`count`/`important`，kind 沿用既有 `reconciliation_item_kind`，important 沿用 T-A16）。按 §5.3，HTTP 投影中该键必须出现。旧存档缺该字段时 HTTP 投影为 `[]`，不得当成「当时无差异」。本字段属于账户对账（`/reconciliation` 与日报/`/today` 的 `reconciliation` 块），不属于 §7.9 `daily_bars.close_recon`。r2 明确 `GET /daily-reports` 的 `items[].reconciliation` 键必须存在，没有对账时为 `null`（§7.8）。
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
 - G-DOC-1129a r2（2026-11-28）：将 #510 的 cash_flow 与 security_transfer_value 取数窗口由 occurred 日等于 trade_date 改为基准日之后至 trade_date 的各自然日；窗口内每个自然日均须已覆盖，否则 pnl_day 为 null（user_input_missing）。
 - G-DOC-1129a（2026-11-28）：新增 kind=cash_movements 资金流水导入、覆盖区间与去重口径；依赖 #510 的 pnl_day cash_flow 分项；标未验证项。
@@ -576,7 +576,7 @@
 
 ### 4.1 导入提示码（`IMPORT_*`，出现在 `ImportFinding.code`，**不是** HTTP 错误码）
 - 共 **46 个**：21 个 `error`（文件级 8、行/字段级 13）+ 25 个 `warning`（文件级 10、行/字段级 15）。`error` 阻止写入该文件或该行；`warning` 不阻止，`needs_action=true` 的需逐项处理或确认时统一接受默认处理。
-- 对账差异**不是**提示码：完整带证券代码与金额的 `items` 仍只出现在 `GET /reconciliation`；允许 `GET /reconciliation`、`GET /today`、`GET /daily-reports`、`GET /daily-reports/{date}` 返回仅含 `kind`/`count`/`important` 的脱敏摘要 `diff_types`（形状见 §5.3）。完整 `items` 不得出现在 `/today` 或日报。`IMPORT_CASH_CHAIN_BREAK`（单文件内逐行）与对账的 `cash_chain_break`（汇总结论）并存。
+- 对账差异**不是**提示码。完整带证券代码与金额的 `items` 仍只出现在 `GET /reconciliation`。`GET /reconciliation` 的顶层及 `GET /today`、`GET /daily-reports/{date}` 的 `reconciliation` 对象均按 §5.3 返回仅含 `kind`/`count`/`important` 的脱敏摘要 `diff_types`。`GET /daily-reports` 的 `items[].reconciliation` 非 `null` 时，该对象也按 §5.3 返回 `diff_types`。完整 `items` 不得出现在 `/today` 或日报。`IMPORT_CASH_CHAIN_BREAK`（单文件内逐行）与对账的 `cash_chain_break`（汇总结论）并存。
 - 判定顺序、截断/“0 视为缺失”/撤单等规则见 plan.md 3.5A-1；本表与 plan.md 3.5A-1 的表由同一份数据生成，CI 比对两处逐行一致（§9）。消息模板中的 `{…}` 是 `params` 的键；股东代码、资金账号在 `params` 和 `message` 中一律先掩码。
 
 | # | code | 级别 | 范围 | 消息模板 | 处理与是否可覆盖 | 测试夹具 / 提示 |
@@ -1343,7 +1343,7 @@ evidence: Evidence[]
 | POST | `/suggestions/{id}/actions` 🔒 | `{kind: "viewed"\|"dismissed"\|"acted_trade_linked", trade_id: uuid \| null, note}`。**没有 `converted_to_plan`**；`draft_requested`、`draft_confirmed`、`reason_manually_released` 由服务端在相应接口里自动写入 |
 | POST | `/suggestions/refresh` 🔒 ⚖ | `{security_code}`，只读缓存重算；可能返回 `409 SUGGESTION_REFRESH_TOO_FREQUENT`。**v0.2.9 内，架构师裁定（review-05d8a16 m2）**：**同步处理**，在请求内只用缓存重算，不做外部拉取，完成后再响应 → `200 {suggestion: Suggestion \| null, changed: boolean, superseded_id: string \| null, data_as_of: string(datetime)}`：新建 → `changed=true`、`superseded_id=null`；取代旧建议 → `changed=true`、`superseded_id` 为被取代那条的 id；无变化 → `changed=false`，`suggestion` 为当前有效的那条，只有当前没有任何建议时才为 `null`。错误码沿用：`409 SUGGESTION_REFRESH_TOO_FREQUENT{retry_after_s}`、`409 DATA_LICENCE_UNAVAILABLE{status}`、`503 FRESH_DATA_REQUIRED{data_as_of}`。前端以响应体为准；刷新后再 `GET /suggestions` 也允许，结果一致 |
 | GET | `/suggestions/{id}/tracking` 🔒 | `{t1: Stat, t5: Stat, t20: Stat}`，并附各期的价格依据 |
-| GET | `/daily-reports` 🔒 ⚖ · `/daily-reports/{date}` 🔒 ⚖ | 盘后日报（不可变）：列表保留元素 `{date, generated_at, regime, reconciliation_status, stock_count}`，并允许附加 `items[].reconciliation`，与同日详情为同一存档投影（按 §5.3，含 `diff_types`，旧档缺字段投影为 `[]`）；列表按 `date` 倒序（最新在前）；详情 `DailyReport`（§5.3，`reconciliation` 含 `diff_types`，旧档规则同 §5.3） |
+| GET | `/daily-reports` 🔒 ⚖ · `/daily-reports/{date}` 🔒 ⚖ | 盘后日报（不可变）。列表元素为 `{date, generated_at, regime, reconciliation_status, stock_count, reconciliation: object \| null}`，按 `date` 倒序（最新在前）。每个元素都必须有 `reconciliation` 键，值见下表。详情 `DailyReport.reconciliation` 为 §5.3 定义的对象。 |
 | GET | `/signals` 🔒 ⚖ | 盘中事件流 `?security_code=&kind=&since=`：元素 `SignalEvent`（规则事件，不含动作建议）。图表标记不设专用端点（v0.2.3）：分时标记用本接口、日 K 标记用 `/candidate-signals`，两者都**须带 `security_code`** |
 | GET/POST/PATCH/DELETE | `/alert-rules` 🔒 | 提醒规则（结构另定，不在 v0.2.9 #30 范围；前端本版不做规则页） |
 | GET | `/alerts` 🔒 · `/alerts/{id}` 🔒 | 提醒触发记录（含 `origin=plan_condition`），结构、筛选与排序见 §7.7B（v0.2.9 #30） |
@@ -1351,6 +1351,12 @@ evidence: Evidence[]
 | GET/POST | `/reviews` 🔒 · `/reviews/{id}` 🔒 · `/reviews/{id}/versions` 🔒 · `/reviews/{id}/versions/{n}` 🔒 | 复盘；完整字段和判定见下文 |
 | GET | `/notifications` 🔒 · `/notifications/unread-count` 🔒 · POST `/notifications/{id}/read` 🔒 · POST `/notifications/read-all` 🔒 | 通知中心：列表 `?unread=&kind=` 元素为 `Notification`；`unread-count` → `{count: int}`；`read` 与 `read-all` 均返回 `204 No Content`，幂等（已读再标不改 `read_at`，v0.2.3） |
 | GET/PUT | `/notification-preferences` 🔒 · `/channels` 🔒 | 渠道与免打扰设置 |
+
+`GET /daily-reports` 列表字段
+
+| 字段 | 类型 | 出现要求 | 投影规则 |
+|---|---|---|---|
+| `items[].reconciliation` | `object \| null` | 必现 | 存档 body 缺 `reconciliation` 键或其值为 JSON `null` 时，投影为 `null`。存档有对账对象时，使用与同日 `GET /daily-reports/{date}` 相同的存档投影，形状与缺省语义同 §5.3。`status=not_imported` 仍为带 `status` 的对象。对象中的 `diff_types` 键必须出现。旧档缺 `diff_types` 时投影为 `[]`，不得当成当时无差异。 |
 
 #### 7.8.1 复盘对象、类型与状态
 
@@ -1965,7 +1971,7 @@ RV-05 验收（按入口）：
 | `GET /reconciliation` | 顶层 `diff_types`；`items` 仍含代码与金额。验收：`test_all_kinds_and_redacted_reconciliation_api`（`tests/backend/unit/test_gbe_recon_diff.py`）；另见 `test_no_visible_run`、`test_snapshot_without_ledger_stays_not_imported`、`test_matched_with_complete_or_incomplete_evidence`。相对当前 main【未验证】。 |
 | `GET /today` | `reconciliation.diff_types` 为 live。验收：`test_rebuild_uses_first_completed_reconciliation`（`tests/backend/unit/test_gbe_recon_diff_pg.py`）核对 today 随新 run 变化、与详情冻结块分离。实现与测试目前只在本地 `be/G-BE-RECON-DIFF@ad106f5e`，相对当前 main【未验证】。 |
 | `GET /daily-reports/{date}` | 存档投影；旧档缺字段 → `[]`，且 `status=diff`、`diff_count>0` 时该 `[]` 不得当成当时无差异。验收：`test_legacy_archive_defaults_without_live_read_or_write`、`test_rebuild_preserves_legacy_reconciliation`、`test_rebuild_uses_first_completed_reconciliation`。相对当前 main【未验证】。 |
-| `GET /daily-reports` | 保留 `reconciliation_status`；`items[].reconciliation` 与详情同一投影。验收同详情行。相对当前 main【未验证】。 |
+| `GET /daily-reports` | 保留 `reconciliation_status`。逐项断言 `"reconciliation" in item`。存档 body 缺该键或其值为 JSON `null` 时，断言 `item["reconciliation"] is None`。存档有对账对象时，断言该值与同日详情的 `reconciliation` 相等，且 `"diff_types" in item["reconciliation"]`。覆盖 `status=not_imported` 的对象和旧档缺 `diff_types` 时投影为 `[]` 的情形。相对当前 main【未验证】。 |
 | `GET /terminal` | 不返回 `diff_types`（实现未改）；主线是否已无该字段【未验证】（本工作树契约原亦未列）。 |
 
 前端是否消费 `diff_types` 或列表新字段【未验证】；现网旧档抽样【未验证】。

@@ -131,7 +131,7 @@
   gaps: [{ key: "pipeline.daily_bars_missing:000002.SZ", reason: "no_source", message: "…" }] }
 ```
 
-可选字段 `diff_types` 的形状与缺省语义以 `docs/api-contract.md` §5.3 为准；旧档投影的 `[]` 不得当成当时无差异。
+`diff_types` 的形状与缺省语义以 `docs/api-contract.md` §5.3 为准。HTTP 投影中该键必须出现。旧档缺该字段时投影为 `[]`，不得当成当时无差异。
 
 **用例**（共 16 条）：
 1. Given `reconciliation.status` 为 not_imported，focus 中没有持仓 / When 渲染 / Then 状态条显示「还没有导入持仓…」，并有指向 /portfolio/import 的「导入交割单」，不请求日报。
