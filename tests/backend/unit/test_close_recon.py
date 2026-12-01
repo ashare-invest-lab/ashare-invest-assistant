@@ -9,6 +9,7 @@ import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +17,7 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
+from app.cli import __main__ as cli
 from app.config import Settings
 from app.db.tables.accounts import accounts
 from app.db.tables.daily_bars import outbox
@@ -31,9 +33,11 @@ from app.marketdata import close_recon
 from app.marketdata.close_recon import BEIJING, run_close_recon
 from app.marketdata.close_recon_alert import close_recon_alerts
 from app.workers import jobs
-from sqlalchemy import Row, delete, insert, select, text, update
+from sqlalchemy import Connection, Row, delete, insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from tests.backend.unit import test_daily_bars_consumer_c2 as c2
+from tests.backend.unit import test_daily_bars_recover_plan as recovery_plan
 from tests.backend.unit.test_daily_bars_source_impl_a_t_t72 import _MemRedis
 
 c2_world = c2.world
@@ -430,30 +434,44 @@ def test_invalid_slot_is_rejected(world: SimpleNamespace) -> None:
     assert runs(world) == []
 
 
+@pytest.mark.parametrize(
+    ("hour", "minute", "offset"), [(17, 40, 0), (17, 40, 299), (19, 0, 0), (19, 0, 299)]
+)
 def test_close_recon_beat_window_boundaries_without_http(
     world: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    hour: int,
+    minute: int,
+    offset: int,
 ) -> None:
+    start = at(hour, minute)
+    now = start + dt.timedelta(seconds=offset)
+    last = start + dt.timedelta(seconds=299)
+    slot = start.strftime("%H:%M")
+    monkeypatch.setattr(jobs, "_now", lambda: now.astimezone(dt.UTC))
+    add_codes(world, c2.CODES)
     # 17:30 的分析已排过，避免和首检窗口重叠时再次入队。
-    analyze_key = f"{jobs.SLOT_PREFIX}{jobs.ANALYZE}:{DAY:%Y%m%d}:1730"
-    world.redis.set(analyze_key, 1)
-    for slot, before, start, last, end in (
-        ("17:40", at(17, 39, 59), at(17, 40), at(17, 44, 59), at(17, 45)),
-        ("19:00", at(18, 59, 59), at(19), at(19, 4, 59), at(19, 5)),
-    ):
-        assert jobs.beat_slots(world.settings, client=world.redis, now=before) == []
-        assert jobs.beat_slots(world.settings, client=world.redis, now=start) == [STEP]
+    world.redis.set(f"{jobs.SLOT_PREFIX}{jobs.ANALYZE}:{DAY:%Y%m%d}:1730", 1)
+    with unchanged_market(world):
+        for outside in (
+            start - dt.timedelta(seconds=1),
+            start + dt.timedelta(minutes=5),
+        ):
+            assert (
+                jobs.beat_slots(world.settings, client=world.redis, now=outside) == []
+            )
+        assert jobs.beat_slots(world.settings, client=world.redis, now=now) == [STEP]
         assert jobs.beat_slots(world.settings, client=world.redis, now=last) == []
         (queued,) = world.redis.lrange(jobs.QUEUE_KEY, 0, -1)
         assert json.loads(queued)["args"] == {"trade_date": str(DAY), "slot": slot}
-        world.redis.rpop(jobs.QUEUE_KEY)
-
-        fresh = _MemRedis()
-        fresh.set(analyze_key, 1)
-        assert jobs.beat_slots(world.settings, client=fresh, now=end) == []
-        assert fresh.lrange(jobs.QUEUE_KEY, 0, -1) == []
-        assert jobs.beat_slots(world.settings, client=fresh, now=last) == [STEP]
-        (queued,) = fresh.lrange(jobs.QUEUE_KEY, 0, -1)
-        assert json.loads(queued)["args"] == {"trade_date": str(DAY), "slot": slot}
+        assert jobs.worker_tick(world.settings, client=world.redis) == [(STEP, "ok")]
+    (row,) = runs(world)
+    assert (row.run_date, row.stats["slot"], row.finished_at) == (DAY, slot, now)
+    assert (row.stats["user_id"], row.status, row.stats["missing"]) == (
+        str(OWNER),
+        "partial",
+        c2.CODES,
+    )
 
 
 def _database_rows(world: SimpleNamespace) -> dict[tuple[str, str], list[str]]:
@@ -523,11 +541,15 @@ def test_first_recon_never_fetches_or_writes_ingest_state(
     assert after == before
 
 
-def test_program_window_does_not_block_read_only_recon(world: SimpleNamespace) -> None:
+def test_program_window_does_not_block_read_only_recon(
+    world: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
     # 午后回填保护截至 14:57，傍晚为 [17:00, 17:45)；
     # 22:45 起由最晚启动守卫拦截，延迟函数本身不处理这一边界。
     with world.engine.connect() as conn:
         for now, until, blocked in (
+            (at(14, 56, 59), at(14, 57), False),
+            (at(14, 57), None, False),
             (at(14, 59, 59), None, False),
             (at(15), None, False),
             (at(16, 59, 59), None, False),
@@ -541,14 +563,45 @@ def test_program_window_does_not_block_read_only_recon(world: SimpleNamespace) -
             assert backfill_start_blocked(now) == blocked, now
         assert delayed_until(conn, at(17, 40), "backfill", None) == at(17, 45)
 
+    day = recovery_plan.DAY
+    now = at(17, 40, day=day)
+    with world.engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=day, is_open=True))
     add_codes(world, c2.CODES)
-    assert run(world) == 1
+    recovery_plan._enqueue(
+        world,
+        replace(
+            world.grant, start=recovery_plan.CREATED, end=now + dt.timedelta(hours=1)
+        ),
+    )
+
+    def dry_run() -> str:
+        before = c2.facts(world)
+        assert (
+            cli.COMMANDS["daily-bars-recover"](
+                ["--trade-date", str(day)], now=now, settings=world.settings
+            )
+            == 0
+        )
+        assert c2.facts(world) == before
+        assert world.redis.lrange(jobs.QUEUE_KEY, 0, -1) == []
+        return capsys.readouterr().out
+
+    report = dry_run()
+    assert {
+        "dry-run",
+        "requested_calls=2",
+        "window_issue=open-day 17:00-17:45 Beijing lock window",
+    } <= set(report.splitlines())
+    with unchanged_market(world):
+        assert run_close_recon(world.engine, day, "17:40", now) == 1
     (row,) = runs(world)
     assert (row.status, row.stats["checked_at"], row.stats["missing"]) == (
         "partial",
-        at(17, 40).isoformat(),
+        now.isoformat(),
         c2.CODES,
     )
+    assert dry_run() == report
 
 
 def test_close_recon_replayed_message_has_one_alert(
@@ -623,21 +676,36 @@ def test_close_recon_calendar_aug06_to_aug08_and_weekend(
                     assert recon == [{"trade_date": str(day), "slot": slot}]
         assert runs(world) == []
 
-    for day, present in ((aug06, codes[0]), (aug08, codes[1])):
-        add_bars(world, [present], at(17, 30, day=day), trade_date=day)
-        with unchanged_market(world):
+    for day, present in ((aug06, codes[:1]), (aug08, codes[1:2]), (friday, codes)):
+        add_bars(world, present, at(17, 30, day=day), trade_date=day)
+    with unchanged_market(world):
+        for day in open_days:
             assert run_close_recon(world.engine, day, "17:40", at(17, 40, day=day)) == 1
     by_day = {row.run_date: row for row in runs(world)}
-    assert by_day.keys() == {aug06, aug08}
-    assert by_day[aug06].stats["missing"] == codes[1:]
-    assert by_day[aug08].stats["missing"] == [codes[0], codes[2]]
-    assert all(
-        row.status == "partial" and row.stats["present"] == 1 for row in by_day.values()
-    )
+    assert by_day.keys() == set(open_days)
+    for day, status, present, missing in (
+        (aug06, "partial", 1, codes[1:]),
+        (aug08, "partial", 1, [codes[0], codes[2]]),
+        (friday, "ok", len(codes), []),
+        (monday, "partial", 0, codes),
+    ):
+        row = by_day[day]
+        assert (row.status, row.stats["present"], row.stats["missing"]) == (
+            status,
+            present,
+            missing,
+        )
 
 
+class UnknownUniverseError(RuntimeError):
+    pass
+
+
+@pytest.mark.parametrize(
+    "error", [UnknownUniverseError, DBAPIError], ids=["unknown_universe", "pg_query"]
+)
 def test_close_recon_fails_closed_when_inputs_are_unavailable(
-    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
     codes = c2.CODES
     add_codes(world, codes)
@@ -673,13 +741,55 @@ def test_close_recon_fails_closed_when_inputs_are_unavailable(
     assert first.stats["missing"] == codes
     assert all(row.stats["filled"] == [] for row in before)
 
-    # 已有可补齐的虚构行情，但读取覆盖集失败时不能写出成功复检。
-    add_bars(world, codes[:1], at(18))
-    universe_error = Mock(side_effect=RuntimeError("虚构覆盖集查询失败"))
-    monkeypatch.setattr(close_recon, "daily_universe", universe_error)
-    with pytest.raises(RuntimeError, match="虚构覆盖集查询失败"):
-        run(world, "19:00", at(19))
+    # 已有全量虚构行情，复检读取失败时仍不能写出补齐结论。
+    add_bars(world, codes, at(18))
+    execute = Connection.execute
+
+    def fail_coverage(
+        conn: Connection, statement: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        if statement.is_select and statement.get_final_froms() == [daily_bars]:
+            return execute(conn, text("SELECT 1 / 0"))
+        return execute(conn, statement, *args, **kwargs)
+
+    with unchanged_market(world), monkeypatch.context() as patch:
+        if error is UnknownUniverseError:
+            patch.setattr(
+                close_recon, "daily_universe", Mock(side_effect=UnknownUniverseError)
+            )
+        else:
+            patch.setattr(Connection, "execute", fail_coverage)
+        with pytest.raises(error) as failure:
+            run_close_recon(world.engine, DAY, "19:00", at(19))
+    if isinstance(failure.value, DBAPIError):
+        assert failure.value.orig.sqlstate == "22012"
     assert runs(world) == before
     with world.engine.connect() as conn:
         (alert,) = close_recon_alerts(conn, at(19, 5))
     assert alert["message"] == f"{DAY} 19:00 收盘复检漏检：后台未按时运行"
+
+
+def test_recheck_skipped_after_first_gap_is_not_filled(world: SimpleNamespace) -> None:
+    codes = c2.CODES
+    add_codes(world, codes)
+    assert run(world) == 1
+    (first,) = runs(world)
+    assert (first.status, first.stats["missing"]) == ("partial", codes)
+
+    add_bars(world, codes, at(18))
+    with world.engine.begin() as conn:
+        conn.execute(
+            text("UPDATE app.user_data_licence_status SET paused_until = :until"),
+            {"until": at(20)},
+        )
+    assert run(world, "19:00", at(19)) == 1
+    first_after, second = runs(world)
+    assert first_after == first
+    assert (second.run_date, second.stats["user_id"], second.stats["slot"]) == (
+        DAY,
+        str(OWNER),
+        "19:00",
+    )
+    assert (second.status, second.error) == ("skipped", "licence_unavailable")
+    assert second.stats["first_missing"] == codes
+    assert second.stats["filled"] == []
