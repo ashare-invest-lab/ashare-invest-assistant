@@ -239,3 +239,5 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_legacy.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_close_recon.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PostgreSQL", "synthetic bars and licence state", "fake Redis and Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_close_recon_alert.py", "group": "serial_pg", "keywords": ["pg_url", "disposable PG", "synthetic reconciliation rows", "fixed Beijing clock"], "unverified": false}
+  - {"file": "tests/backend/unit/test_minute_bars_today.py", "group": "parallel", "keywords": ["fictional rows", "blocked sockets and injected egress", "fake engine"], "unverified": false}
+  - {"file": "tests/backend/unit/test_minute_bars_today_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional rows and licence ID", "no upstream calls"], "unverified": false}

@@ -1,0 +1,261 @@
+"""Single-symbol, same-day 1m bars through the controlled Mairui egress."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import re
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from typing import TypedDict
+
+from sqlalchemy import Connection, Engine, select, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.bj_offline_volume import CodeReject, market_of
+from app.db.tables.market import minute_bars
+from app.ingest import egress
+from app.ingest.core import IngestCore
+from app.ingest.daily_bars_plan import BEIJING
+from app.ingest.daily_lists import HALT, STOP, DailyHaltError
+from app.ingest.state import Priority
+from app.ingest.upstream import Signal
+
+MINUTE_BARS_TODAY_BATCH_LIMIT = 0
+_SOURCE = "mairui"
+_FIELDS = dict(zip("ohlcva", ("open", "high", "low", "close", "volume", "amount"), strict=True))
+_MAX_VALUE = Decimal("9999999999999999.9999")  # minute_bars uses numeric(20,4).
+_LOG = logging.getLogger(__name__)
+
+
+def today_path(code: str, level: int = 1) -> str:
+    if type(level) is not int or level != 1:
+        raise ValueError("minute-bars today supports level 1 only")
+    if isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code):
+        try:
+            if market_of(code[:6]) == code[-2:]:
+                return f"/hsstock/today/{code[:6]}/{level}/"
+        except CodeReject:
+            pass
+    raise ValueError("minute-bars today requires a valid SH or SZ A-share code")
+
+
+@dataclass(frozen=True)
+class MinuteBar:
+    code: str
+    ts: dt.datetime
+    ohlcva: dict[str, Decimal | None]
+
+
+@dataclass(frozen=True)
+class TodayResult:
+    bars: tuple[MinuteBar, ...]
+    rejected: int
+    written: int = 0
+
+
+def _bar_end(value: object) -> dt.datetime:
+    if not isinstance(value, (str, int)):
+        raise ValueError("invalid bar timestamp")
+    raw = str(value).strip()
+    if re.fullmatch(r"[0-9]{12}", raw):
+        ts = dt.datetime.strptime(raw, "%Y%m%d%H%M")
+        # strptime accepts some unpadded fields, so require an exact round trip.
+        if ts.strftime("%Y%m%d%H%M") != raw:
+            raise ValueError("invalid compact bar timestamp")
+    else:
+        ts = dt.datetime.fromisoformat(raw)
+    return ts.replace(tzinfo=BEIJING) if ts.tzinfo is None else ts.astimezone(BEIJING)
+
+
+def _value(value: object, *, nullable: bool) -> Decimal | None:
+    if nullable and value in (None, ""):
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise ValueError("invalid bar value")
+    number = Decimal(str(value))
+    if not number.is_finite() or not 0 <= number <= _MAX_VALUE:
+        raise ValueError("invalid bar value")
+    if number != number.quantize(Decimal("0.0001")):
+        raise ValueError("bar value exceeds storage precision")
+    if not nullable and number == 0:
+        raise ValueError("invalid bar price")
+    return number
+
+
+def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
+    today_path(code)
+    if not isinstance(body, list):
+        raise ValueError("minute-bars today response must be a list")
+    bars: list[MinuteBar] = []
+    rejected = 0
+    for row in body:
+        if not isinstance(row, dict):
+            rejected += 1
+            continue
+        try:
+            ts = _bar_end(row.get("t"))
+            end = ts.time()
+            if ts.date() != day or not (
+                dt.time(9, 31) <= end <= dt.time(11, 30)
+                or dt.time(13, 1) <= end <= dt.time(15)
+            ):
+                raise ValueError("bar outside requested session")
+            values = {
+                column: _value(row.get(key), nullable=key in "va")
+                for key, column in _FIELDS.items()
+            }
+        except (ValueError, ArithmeticError):
+            rejected += 1
+            continue
+        bars.append(MinuteBar(code, ts, values))
+    return TodayResult(tuple(bars), rejected)
+
+
+def _fingerprint(values: dict[str, Decimal | None], *, is_final: bool) -> str:
+    content: dict[str, str | bool | None] = {"is_final": is_final}
+    for key, value in values.items():
+        if value is None:
+            content[key] = None
+        else:
+            fixed = format(value, ".4f")
+            content[key] = fixed.rstrip("0").rstrip(".") if value else "0"
+    canonical = json.dumps(content, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _write_bars(
+    conn: Connection, bars: Sequence[MinuteBar], *, licence_id: uuid.UUID, fetched_at: dt.datetime
+) -> int:
+    if not isinstance(licence_id, uuid.UUID):
+        raise ValueError("minute-bars today requires a source licence ID")
+    written = 0
+    is_final = False  # Provider completion semantics have yet to be verified.
+    # Keep lock ordering stable if responses list bars in different orders.
+    for bar in sorted(bars, key=lambda bar: (bar.code, bar.ts)):
+        fingerprint = _fingerprint(bar.ohlcva, is_final=is_final)
+        timestamp = bar.ts.astimezone(dt.UTC).isoformat()
+        scope = f"market.minute_bars|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope}
+        )
+        versions = (
+            select(minute_bars.c.revision, minute_bars.c.content_fingerprint)
+            .where(
+                minute_bars.c.code == bar.code,
+                minute_bars.c.ts == bar.ts,
+                minute_bars.c.source == _SOURCE,
+                minute_bars.c.source_licence_id == licence_id,
+            )
+            .order_by(minute_bars.c.revision.desc())
+        )
+        for _ in range(3):
+            known = conn.execute(versions).all()
+            if any(row.content_fingerprint == fingerprint for row in known):
+                break
+            latest = known[0] if known else None
+            stmt = insert(minute_bars).values(
+                code=bar.code,
+                ts=bar.ts,
+                source=_SOURCE,
+                source_licence_id=licence_id,
+                fetched_at=fetched_at,
+                revision=latest.revision + 1 if latest is not None else 0,
+                content_fingerprint=fingerprint,
+                is_final=is_final,
+                **bar.ohlcva,
+            )
+            if conn.execute(
+                stmt.on_conflict_do_nothing().returning(minute_bars.c.revision)
+            ).scalar_one_or_none() is not None:
+                written += 1
+                if latest is not None:
+                    _LOG.info(
+                        "minute bar revised scope=%s old_fingerprint=%s "
+                        "new_fingerprint=%s observed_at=%s",
+                        scope, latest.content_fingerprint, fingerprint, fetched_at.isoformat(),
+                    )
+                break
+        else:
+            raise DailyHaltError("INTRADAY_REVISION_RETRY_EXHAUSTED")
+    return written
+
+
+class _WireOptions(TypedDict, total=False):
+    transport: Callable[..., tuple[int, object]]
+
+
+@dataclass(frozen=True)
+class TodayEgress:
+    engine: Engine
+    core: IngestCore
+    lease: egress.EgressLease
+    user_id: uuid.UUID
+    licence_id: uuid.UUID
+    secret: str = field(repr=False)
+    clock: Callable[[], dt.datetime]
+    transport: Callable[..., tuple[int, object]] | None = None
+
+
+def backfill_today(
+    code: str,
+    day: dt.date,
+    *,
+    dry_run: bool = True,
+    body: object = None,
+    live: TodayEgress | None = None,
+) -> TodayResult:
+    if dry_run:
+        return parse_today(code, day, [] if body is None else body)
+    if MINUTE_BARS_TODAY_BATCH_LIMIT <= 0:
+        raise DailyHaltError("MINUTE_BARS_TODAY_BATCH_LIMIT=0，禁止实取")
+    path = today_path(code)
+    if live is None or not isinstance(live.licence_id, uuid.UUID):
+        raise DailyHaltError("minute-bars today requires controlled egress and a source licence ID")
+    clock = live.clock
+
+    def check_day() -> None:
+        if clock().astimezone(BEIJING).date() != day:
+            raise DailyHaltError("minute-bars today requires the current Beijing date")
+
+    wire: _WireOptions = {} if live.transport is None else {"transport": live.transport}
+    response = egress.mairui_get(
+        lease=live.lease,
+        core=live.core,
+        engine=live.engine,
+        licence_id=live.licence_id,
+        user_id=live.user_id,
+        path=path,
+        secret=live.secret,
+        priority=Priority.P1,
+        clock=clock,
+        stop=STOP,
+        halt=HALT,
+        decimal=True,
+        preflight=check_day,
+        before_send=check_day,
+        **wire,
+    )
+    if response.signal is not Signal.OK:
+        raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
+    fetched_at = clock()
+    parsed = parse_today(code, day, response.body)
+    if not parsed.bars:
+        return parsed
+    try:
+        with live.engine.begin() as conn:
+            written = _write_bars(
+                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at
+            )
+    except (DailyHaltError, SQLAlchemyError) as exc:
+        received = len(parsed.bars) + parsed.rejected
+        reason = str(exc) if isinstance(exc, DailyHaltError) else type(exc).__name__
+        raise DailyHaltError(
+            f"minute-bars today write failed: received={received} reason={reason}"
+        ) from None
+    return replace(parsed, written=written)
