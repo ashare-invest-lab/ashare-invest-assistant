@@ -572,6 +572,7 @@ _FINANCIAL_VERSION_KEY = (
     "report_type",
     "period_end",
 )
+_SECURITY_CAPITAL_VERSION_KEY = (*_READER_VERSION_OWNER, "code", "bdrq")
 
 
 def _reader_licence_fk(table: str) -> ForeignKeyConstraint:
@@ -617,7 +618,7 @@ reader_ingest_batches = Table(
     PrimaryKeyConstraint(*_READER_BATCH_KEY),
     _reader_licence_fk("reader_ingest_batches"),
     CheckConstraint("source = 'mairui'", name="source"),
-    one_of("dataset", ["fund_flow", "financial_report"]),
+    one_of("dataset", ["fund_flow", "financial_report", "capital"]),
     CheckConstraint("window_start <= window_end", name="window_order"),
     schema=MARKET,
 )
@@ -819,6 +820,64 @@ financial_report_version_observations = _reader_observation_table(
     txt("security_class", nullable=False),
     txt("report_type", nullable=False),
     day("period_end", nullable=False),
+)
+
+
+security_capital_versions = Table(
+    "security_capital_versions",
+    metadata,
+    *_reader_version_evidence("security_capital_versions", "available_from"),
+    uuid_col("id", nullable=False),
+    txt("code", nullable=False),
+    day("bdrq", nullable=False),
+    day("plrq", nullable=False),
+    num("zgb"),
+    txt("unit_evidence"),
+    boolean("is_restated", nullable=False),
+    boolean("is_first_backfill", nullable=False),
+    uuid_col("supersedes_id"),
+    ts("pit_visible_from", nullable=False),
+    text_array("pit_basis", nullable=False),
+    PrimaryKeyConstraint(*_SECURITY_CAPITAL_VERSION_KEY, "revision"),
+    UniqueConstraint("id"),
+    UniqueConstraint(
+        *_SECURITY_CAPITAL_VERSION_KEY, "id", name="uq_security_capital_versions_business_id"
+    ),
+    ForeignKeyConstraint(
+        [*_SECURITY_CAPITAL_VERSION_KEY, "supersedes_id"],
+        [
+            f"market.security_capital_versions.{column}"
+            for column in (*_SECURITY_CAPITAL_VERSION_KEY, "id")
+        ],
+        name="fk_security_capital_versions_supersedes",
+        deferrable=True,
+        initially="DEFERRED",
+    ),
+    CheckConstraint("code <> ''", name="code_nonempty"),
+    CheckConstraint("payload <> '{}'::jsonb", name="payload_nonempty"),
+    CheckConstraint(
+        "is_restated = (supersedes_id IS NOT NULL)", name="restatement_supersedes"
+    ),
+    CheckConstraint("supersedes_id IS NULL OR supersedes_id <> id", name="supersedes_not_self"),
+    schema=MARKET,
+)
+Index(
+    "ix_security_capital_versions_read",
+    security_capital_versions.c.source,
+    security_capital_versions.c.source_licence_id,
+    security_capital_versions.c.code,
+    security_capital_versions.c.bdrq.desc(),
+    security_capital_versions.c.pit_visible_from.desc(),
+    security_capital_versions.c.first_seen_at.desc(),
+    security_capital_versions.c.revision.desc(),
+)
+
+security_capital_version_observations = _reader_observation_table(
+    "security_capital_version_observations",
+    "security_capital_versions",
+    _SECURITY_CAPITAL_VERSION_KEY,
+    txt("code", nullable=False),
+    day("bdrq", nullable=False),
 )
 
 
