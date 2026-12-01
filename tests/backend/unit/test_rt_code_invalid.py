@@ -309,7 +309,7 @@ def mocked_collection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[
 def _collect(engine: Mock, tmp_path: Path) -> int:
     return realtime_collect.collect_realtime_quotes(
         Mock(),
-        Mock(realtime_quotes_source="mairui"),
+        SimpleNamespace(realtime_quotes_source="mairui", redis_url=None),
         owner=uuid.UUID(int=1),
         now=NOW,
         engine=engine,
