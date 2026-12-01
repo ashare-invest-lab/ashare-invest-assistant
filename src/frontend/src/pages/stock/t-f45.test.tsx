@@ -150,6 +150,8 @@ it('心跳使 useQuote 盘中行情过期后保留过期标记和原时点，无
   const client = makeQueryClient(true);
   const key = mk.quote(STALE_QUOTE_EXAMPLE.item.security_code);
   const t = '2026-11-02T10:30:10+08:00';
+  // FE-1：/quotes 不带阈值，个股缓存借聚合快照的 stale_threshold_s 计龄（缺聚合阈值时不做前端计龄，待裁）。
+  client.setQueryData(['terminal', 'all'], { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 30, rows: [] });
   renderQuote({ data_status: 'fresh', t, data_as_of: '2026-11-02T10:30:11+08:00' }, client);
   const head = await screen.findByTestId('stock-head');
   expect(await within(head).findByText('2026-11-02 10:30:10')).toBeInTheDocument();
@@ -171,7 +173,8 @@ it.each([
   ['行情晚于 15:00 整点一微秒', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00.000001+08:00', '2026-11-02 15:00', '2026-11-02T15:00:01+08:00'],
   ['整点收盘行情晚一微秒采集', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', null, '2026-11-02T15:00:00.000001+08:00'],
   ['快照时尚未到达的收盘时点', '2026-11-02T10:31:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00'],
-  ['采集早于收盘', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', '2026-11-02 15:00', '2026-11-02T14:59:59+08:00'],
+  // FE-2：data_as_of 不再作为采集证据，早于收盘也照常显示收盘标签。
+  ['data_as_of 早于收盘', '2026-11-02T17:30:00+08:00', '2026-11-02T15:00:00+08:00', null, '2026-11-02T14:59:59+08:00'],
 ])('服务端过期行情的原时点、收盘标签和量额提示：%s', async (_scenario, snapshotAt, t, displayedTime, collectedAt = t) => {
   // /quotes 没有 session 或 server_time，固定收到快照的时间，按接口提供 stale 状态。
   vi.setSystemTime(new Date(snapshotAt));

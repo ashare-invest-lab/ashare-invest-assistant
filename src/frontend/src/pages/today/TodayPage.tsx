@@ -13,7 +13,7 @@ import {
   RISK_CONTROL, RISK_LEVEL, SESSION, severityTag,
 } from '../../i18n/labels';
 import { fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale } from '../../lib/quoteDisplay';
+import { isQuoteStale, type QuoteFreshnessOptions } from '../../lib/quoteDisplay';
 import { WatchlistToggle } from '../../features/watchlist/WatchlistToggle';
 import { WatchlistSection } from '../../features/watchlist/WatchlistSection';
 import { TViewCell } from './tView';
@@ -51,7 +51,7 @@ function Section({ title, k, data, testId, empty = '无', children, extra = 0, a
 const stockLink = (code: string | null, name: string | null) =>
   code ? <Link to={`/stocks/${encodeURIComponent(code)}`}><span className="mono">{code}</span> {name}</Link> : <span className="muted">账户级</span>;
 
-const focusColumns = (nonTradingDay: boolean, freshness: { now: string; session: string; tradeDate: string }): ColumnsType<TodayFocusRow> => [
+const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions): ColumnsType<TodayFocusRow> => [
   { title: '证券', key: 'sec', width: 150, render: (_, r) => stockLink(r.security_code, r.name) },
   { title: '现价', key: 'price', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{fmtPrice(r.quote?.price, securityTypeOf(r))}</span> },
   { title: '涨跌幅', key: 'chg', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{r.quote?.change_pct != null ? `${signed(r.quote.change_pct)}%` : '—'}</span> },
@@ -154,7 +154,10 @@ export function TodayPage() {
 
       <Section title="重点关注" k="focus" data={t} testId="today-focus">
         <Table<TodayFocusRow>
-          size="small" pagination={false} rowKey="security_code" dataSource={t.focus.items} columns={focusColumns(t.session === 'non_trading_day', { now: t.server_time, session: t.session, tradeDate: t.trade_date })}
+          size="small" pagination={false} rowKey="security_code" dataSource={t.focus.items}
+          columns={focusColumns(t.session === 'non_trading_day', {
+            now: t.server_time, session: t.session, tradeDate: t.trade_date, staleThresholdS: t.stale_threshold_s,
+          })}
           aria-label="重点关注列表"
         />
       </Section>

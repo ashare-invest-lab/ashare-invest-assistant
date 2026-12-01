@@ -68,12 +68,12 @@ describe('T-F82 stream consumption', () => {
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
     const snapshot = {
-      account_id: null, server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning',
+      account_id: null, server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 30,
       account: null, rows: [{ ...row, quote: { ...row.quote!, t: '2026-11-02T09:00:00+08:00' }, data_status: 'fresh' }], truncated: false, unread_notifications: 0,
     } satisfies TerminalResponse;
     qc.setQueryData<TerminalResponse>(['terminal', 'all'], snapshot);
     qc.setQueryData<TodayResponse>(['today'], {
-      server_time: snapshot.server_time, trade_date: snapshot.trade_date, session: snapshot.session,
+      server_time: snapshot.server_time, trade_date: snapshot.trade_date, session: snapshot.session, stale_threshold_s: snapshot.stale_threshold_s,
       focus: { items: snapshot.rows, more: false },
     } as unknown as TodayResponse);
     qc.setQueryData<QuoteItem>(['quotes', row.security_code], { ...STALE_QUOTE_EXAMPLE.item, t: '2026-11-02T09:00:00+08:00', data_status: 'fresh' });
@@ -97,7 +97,7 @@ describe('T-F82 stream consumption', () => {
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
     const before = { ...row, quote: null, data_status: serverStatus };
-    const clock = { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning' } as const;
+    const clock = { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 30 } as const;
     qc.setQueryData(qk.terminal('all'), { ...clock, rows: [before] });
     qc.setQueryData(qk.today, { ...clock, focus: { items: [before] } });
     const gaps: QuoteItem['gaps'] = serverStatus === 'partial' ? [{ key: 'quotes', reason: 'upstream_error', message: '模拟行情缺口' }] : [];
@@ -144,7 +144,7 @@ describe('T-F82 stream consumption', () => {
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
     const close = snapshotDate === '2026-10-31' ? '2026-10-30T15:00:00+08:00' : null;
     const before = { ...row, quote: close ? { ...row.quote!, t: close } : null, data_status: 'fresh' as const };
-    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session };
+    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session, stale_threshold_s: 30 };
     const terminalKey = qk.terminal('all');
     const quoteKey = mk.quote(row.security_code);
     qc.setQueryData(terminalKey, { ...clock, rows: [before] });
@@ -210,7 +210,7 @@ describe('T-F82 stream consumption', () => {
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
     const t = `${tradeDate}T15:00:00+08:00`;
     const before = { ...row, quote: { ...row.quote!, t }, data_status: 'fresh' as const };
-    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session };
+    const clock = { server_time: `${snapshotDate}T18:00:00+08:00`, trade_date: tradeDate, session, stale_threshold_s: 30 };
     const terminalKey = qk.terminal('all');
     const quoteKey = mk.quote(row.security_code);
     qc.setQueryData(terminalKey, { ...clock, rows: [before] });
@@ -260,19 +260,19 @@ describe('T-F82 stream consumption', () => {
   });
 
   it('按 #387 时段表使用 30 秒 stale_threshold_s', () => {
-    expect(isQuoteStale('2026-11-02T10:30:31+08:00', { now: '2026-11-02T10:31:00+08:00', session: 'morning' })).toBe(false);
-    expect(isQuoteStale('2026-11-02T10:30:00+08:00', { now: '2026-11-02T10:31:00+08:00', session: 'morning' })).toBe(true);
-    expect(isQuoteStale('2026-11-02T11:29:00+08:00', { now: '2026-11-02T12:30:00+08:00', session: 'lunch_break' })).toBe(true);
-    expect(isQuoteStale('2026-11-02T15:00:00+08:00', { now: '2026-11-02T15:00:20+08:00', session: 'closed' })).toBe(false);
-    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:20:00+08:00', session: 'call_auction', tradeDate: '2026-10-30' })).toBe(false);
-    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-10-30' })).toBe(false);
-    expect(isQuoteStale('2026-09-30T14:59:29+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
-    expect(isQuoteStale('2026-09-30T14:59:30+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(false);
-    expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(false);
-    expect(isQuoteStale('2026-09-30T00:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
-    expect(isQuoteStale('2026-09-28T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30' })).toBe(true);
-    expect(isQuoteStale('2026-11-02T09:00:00+08:00', { now: '2026-11-02T09:31:00+08:00', session: 'pre_open', tradeDate: '2026-11-02' })).toBe(true);
-    expect(isQuoteStale('2026-11-02T09:15:00+08:00', { now: '2026-11-02T09:46:00+08:00', session: 'call_auction', tradeDate: '2026-11-02' })).toBe(true);
+    expect(isQuoteStale('2026-11-02T10:30:31+08:00', { now: '2026-11-02T10:31:00+08:00', session: 'morning', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-11-02T10:30:00+08:00', { now: '2026-11-02T10:31:00+08:00', session: 'morning', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-11-02T11:29:00+08:00', { now: '2026-11-02T12:30:00+08:00', session: 'lunch_break', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-11-02T15:00:00+08:00', { now: '2026-11-02T15:00:20+08:00', session: 'closed', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:20:00+08:00', session: 'call_auction', tradeDate: '2026-10-30', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-10-30T15:00:00+08:00', { now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-10-30', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-09-30T14:59:29+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-09-30T14:59:30+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30', staleThresholdS: 30 })).toBe(false);
+    expect(isQuoteStale('2026-09-30T00:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-09-28T15:00:00+08:00', { now: '2026-10-05T09:00:00+08:00', session: 'non_trading_day', tradeDate: '2026-09-30', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-11-02T09:00:00+08:00', { now: '2026-11-02T09:31:00+08:00', session: 'pre_open', tradeDate: '2026-11-02', staleThresholdS: 30 })).toBe(true);
+    expect(isQuoteStale('2026-11-02T09:15:00+08:00', { now: '2026-11-02T09:46:00+08:00', session: 'call_auction', tradeDate: '2026-11-02', staleThresholdS: 30 })).toBe(true);
   });
 
   it('显式传入 45 秒阈值时，仅超过边界才标过期', () => {
@@ -283,7 +283,7 @@ describe('T-F82 stream consumption', () => {
 
   it('盘前快照交易日等于观察日时，盘前同日行情以观察时点计龄', () => {
     expect(isQuoteStale('2026-11-02T08:59:55+08:00', {
-      now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-11-02',
+      now: '2026-11-02T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-11-02', staleThresholdS: 30,
     })).toBe(false);
   });
 
@@ -291,20 +291,20 @@ describe('T-F82 stream consumption', () => {
     ['pre_open', '2026-10-08T09:00:00+08:00'],
     ['call_auction', '2026-10-08T09:20:00+08:00'],
   ] as const)('%s 跨假期按快照交易日比较，缺少上一开市日时按 now 计龄', (session, now) => {
-    const priorDay = { now, session, tradeDate: '2026-09-30' };
+    const priorDay = { now, session, tradeDate: '2026-09-30', staleThresholdS: 30 };
     expect(isQuoteStale('2026-09-28T15:00:00+08:00', priorDay)).toBe(true);
     expect(isQuoteStale('2026-09-30T00:00:00+08:00', priorDay)).toBe(true);
     expect(isQuoteStale('2026-09-30T15:00:00+08:00', priorDay)).toBe(false);
 
-    const currentDay = { now, session, tradeDate: '2026-10-08' };
+    const currentDay = { now, session, tradeDate: '2026-10-08', staleThresholdS: 30 };
     expect(isQuoteStale('2026-09-28T15:00:00+08:00', currentDay)).toBe(true);
     expect(isQuoteStale('2026-09-30T15:00:00+08:00', currentDay)).toBe(true);
-    expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now, session })).toBe(true);
+    expect(isQuoteStale('2026-09-30T15:00:00+08:00', { now, session, staleThresholdS: 30 })).toBe(true);
   });
 
   it('盘前快照的无效日期不得被归一化成收盘参考日', () => {
     expect(isQuoteStale('2026-03-02T15:00:00+08:00', {
-      now: '2026-03-03T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-02-30',
+      now: '2026-03-03T09:00:00+08:00', session: 'pre_open', tradeDate: '2026-02-30', staleThresholdS: 30,
     })).toBe(true);
   });
 
@@ -318,12 +318,12 @@ describe('T-F82 stream consumption', () => {
     const serverTime = '2026-10-08T09:00:00+08:00';
     const before = { ...row, quote: null, data_status: 'fresh' as const };
     const snapshot = {
-      account_id: null, server_time: serverTime, trade_date: tradeDate, session: 'pre_open',
+      account_id: null, server_time: serverTime, trade_date: tradeDate, session: 'pre_open', stale_threshold_s: 30,
       account: null, rows: [before], truncated: false, unread_notifications: 0,
     } satisfies TerminalResponse;
     qc.setQueryData<TerminalResponse>(['terminal', 'all'], snapshot);
     qc.setQueryData<TodayResponse>(['today'], {
-      server_time: serverTime, trade_date: tradeDate, session: snapshot.session,
+      server_time: serverTime, trade_date: tradeDate, session: snapshot.session, stale_threshold_s: snapshot.stale_threshold_s,
       focus: { items: [before], more: false },
     } as unknown as TodayResponse);
     qc.setQueryData<QuoteItem>(['quotes', row.security_code], { ...STALE_QUOTE_EXAMPLE.item, t: null, data_status: 'fresh' });
@@ -395,6 +395,42 @@ describe('T-F82 stream consumption', () => {
     expect(seen).toEqual([null, 'W/"quote-test"']);
     expect(view.result.current.data?.price).toBe(item.price);
     view.unmount();
+  });
+  it('FE-1 聚合快照缺 stale_threshold_s 时聚合行按 stale，个股缓存不回退常数、保留服务端状态', () => {
+    const qc = new QueryClient();
+    const row = TERMINAL_ROWS.find((item) => item.quote)!;
+    const t = '2026-11-02T10:30:50+08:00';
+    const clock = { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning' };
+    const before = { ...row, quote: { ...row.quote!, t }, data_status: 'fresh' as const };
+    qc.setQueryData(qk.terminal('all'), { ...clock, rows: [before] });
+    const quoteKey = mk.quote(row.security_code);
+    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t, data_status: 'fresh' });
+
+    applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at: '2026-11-02T10:31:05+08:00' } });
+    expect(qc.getQueryData<TerminalResponse>(qk.terminal('all'))!.rows[0].data_status).toBe('stale');
+    expect(qc.getQueryData<QuoteItem>(quoteKey)!.data_status).toBe('fresh');
+
+    const event = quoteEvent(row.security_code);
+    event.data.items[0].t = event.data.data_as_of = '2026-11-02T10:31:04+08:00';
+    applyStreamEvent(qc, event);
+    expect(qc.getQueryData<TerminalResponse>(qk.terminal('all'))!.rows[0]).toMatchObject({ data_status: 'stale', quote: { price: '12.34' } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)).toMatchObject({ data_status: 'fresh', price: '12.34', t: '2026-11-02T10:31:04+08:00' });
+  });
+
+  it('FE-1 个股缓存在聚合快照带阈值时按该阈值计龄', () => {
+    const qc = new QueryClient();
+    const row = TERMINAL_ROWS.find((item) => item.quote)!;
+    const t = '2026-11-02T10:30:50+08:00';
+    const clock = { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 10 };
+    qc.setQueryData(qk.terminal('all'), { ...clock, rows: [{ ...row, quote: { ...row.quote!, t }, data_status: 'fresh' as const }] });
+    const quoteKey = mk.quote(row.security_code);
+    qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t, data_status: 'fresh' });
+
+    applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at: '2026-11-02T10:31:00+08:00' } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)!.data_status).toBe('fresh');
+    applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at: '2026-11-02T10:31:00.001+08:00' } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)!.data_status).toBe('stale');
+    expect(qc.getQueryData<TerminalResponse>(qk.terminal('all'))!.rows[0].data_status).toBe('stale');
   });
 });
 
@@ -481,5 +517,132 @@ describe('T-F82 行情展示口径', () => {
     expect(head).not.toHaveTextContent('86.90');
     expect(head).not.toHaveTextContent('-1.81%');
     expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
+  });
+});
+
+describe('G-REVIEW-573 裁定 1/3：个股无有效阈值时保留服务端状态', () => {
+  const row = TERMINAL_ROWS.find((item) => item.quote)!;
+  const quoteT = '2026-11-02T10:30:00+08:00';
+  const heartbeatAt = '2026-11-02T10:31:20+08:00';
+
+  function seedFreshQuote(qc: QueryClient) {
+    qc.setQueryData<QuoteItem>(['quotes', row.security_code], {
+      ...STALE_QUOTE_EXAMPLE.item,
+      security_code: row.security_code,
+      t: quoteT,
+      data_status: 'fresh',
+    });
+  }
+
+  function todaySnapshot(threshold?: unknown) {
+    const snapshot: Record<string, unknown> = {
+      account_id: null,
+      server_time: '2026-11-02T10:31:00+08:00',
+      trade_date: '2026-11-02',
+      session: 'morning',
+      market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+      focus: { items: [], more: false },
+      pending_plan_drafts: { items: [], more: false },
+      released_reasons: { items: [], more: false },
+      risk_flags: { items: [], more: false },
+      invalidations_today: { items: [], more: false },
+      daily_report: { date: '2026-11-02', status: 'not_yet' },
+      reconciliation: { status: 'not_started', as_of: null, diff_count: 0, important_count: 0 },
+      unread_notifications: 0,
+      alerts: { items: [], more: false },
+      plan_triggers: { items: [], more: false },
+      data_gaps: { items: [], more: false },
+      evidence: [],
+    };
+    if (threshold !== undefined) snapshot.stale_threshold_s = threshold;
+    return snapshot as unknown as TodayResponse;
+  }
+
+  it('裁定1：无任何聚合快照时，心跳后仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    seedFreshQuote(qc);
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+    expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+  });
+
+  it('裁定1：只有 Today 快照且未带阈值时，心跳后仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    qc.setQueryData<TodayResponse>(['today'], todaySnapshot());
+    seedFreshQuote(qc);
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+    expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+  });
+
+  it.each([0, -1, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '30'])(
+    '裁定1+3：快照阈值 %s 无效时，心跳后仍保留服务端 fresh',
+    (threshold) => {
+      const qc = makeQueryClient(true);
+      qc.setQueryData<TodayResponse>(['today'], todaySnapshot(threshold));
+      seedFreshQuote(qc);
+      applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+      expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+    },
+  );
+});
+
+describe('G-REVIEW-573：Today 快照阈值与个股心跳计龄', () => {
+  const tradeDate = '2026-11-02';
+  const quoteAt = `${tradeDate}T10:30:00+08:00`;
+  const securityCode = '999993.SH';
+  const quoteKey = mk.quote(securityCode);
+
+  function seedCaches(qc: QueryClient, threshold: number | null) {
+    qc.setQueryData<TodayResponse>(qk.today, {
+      account_id: null,
+      server_time: quoteAt,
+      trade_date: tradeDate,
+      session: 'morning',
+      stale_threshold_s: threshold,
+      market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+      focus: { items: [], more: false },
+      pending_plan_drafts: { items: [], more: false },
+      released_reasons: { items: [], more: false },
+      risk_flags: { items: [], more: false },
+      invalidations_today: { items: [], more: false },
+      daily_report: { date: tradeDate, status: 'not_yet' },
+      reconciliation: { status: 'not_imported', as_of: null, diff_count: 0, important_count: 0 },
+      unread_notifications: 0,
+      alerts: { items: [], more: false },
+      plan_triggers: { items: [], more: false },
+      data_gaps: { items: [], more: false },
+      evidence: [],
+    });
+    qc.setQueryData<QuoteItem>(quoteKey, {
+      security_code: securityCode,
+      name: '虚构证券',
+      price: '12.34',
+      change_pct: '1.20',
+      volume: '100',
+      amount: '1234.00',
+      t: quoteAt,
+      data_as_of: quoteAt,
+      data_status: 'fresh',
+      gaps: [],
+    });
+  }
+
+  it('Today 阈值为 null 时，心跳后个股仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    seedCaches(qc, null);
+
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: `${tradeDate}T10:31:00+08:00` } });
+
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('fresh');
+  });
+
+  it('Today 阈值为 1 时，个股报价满 1 秒仍 fresh，再过 1ms 变 stale', () => {
+    const qc = makeQueryClient(true);
+    seedCaches(qc, 1);
+
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: `${tradeDate}T10:30:01+08:00` } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('fresh');
+
+    applyStreamEvent(qc, { id: '2', type: 'heartbeat', data: { at: `${tradeDate}T10:30:01.001+08:00` } });
+    expect(qc.getQueryData<QuoteItem>(quoteKey)?.data_status).toBe('stale');
   });
 });
