@@ -194,9 +194,9 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
 .report-table th { font-weight: 600; }
 .report-table thead th { color: var(--muted); }
 .report-table tbody tr { border-top: 1px solid var(--line); }
-.report-gap-rule { margin-top: 8px; }
 .report-gap-group { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
-.report-gap-group h3 { margin: 0 0 6px; font-size: 13px; overflow-wrap: anywhere; }
+.report-gap-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; margin-bottom: 6px; }
+.report-gap-group h3 { min-width: 0; margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .report-gap-list { display: grid; margin: 0; padding: 0; list-style: none; gap: 10px 20px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
 .report-gap-list li { min-width: 0; overflow-wrap: anywhere; }
 .report-gap-list p { margin: 4px 0 0; }

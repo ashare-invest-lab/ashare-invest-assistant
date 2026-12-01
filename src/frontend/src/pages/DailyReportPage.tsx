@@ -106,9 +106,8 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
     ...r.gaps.filter((g) => g.key.includes(s.security_code)),
     ...(s.dimensions ?? []).flatMap((dimension) => dimension.gaps),
   ];
-  const lacksResearch = stockGaps.some((g) => g.reason !== 'suspended') || (
-    stockGaps.length === 0 && hasClose && (s.data_status === 'partial' || s.data_status === 'unavailable')
-  );
+  const lacksResearch = stockGaps.some((g) => g.reason !== 'suspended');
+  const researchUnverified = !lacksResearch && hasClose && (s.data_status === 'partial' || s.data_status === 'unavailable');
   const strategyDisabled = s.suggestion == null && s.change_from_previous !== 'removed';
   return (
     // 评审 b23401a N4/N5：卡片本身不再是 role="link"（避免证据标签这类可聚焦元素嵌套在链接里）；
@@ -142,6 +141,7 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
         <div className="badges report-stock-states">
           {hasClose ? <Tag className="report-state-close">收盘价可用</Tag> : null}
           {lacksResearch ? <Tag className="report-state-research">研究数据不足</Tag> : null}
+          {researchUnverified ? <Tag>研究状态未验证</Tag> : null}
           {strategyDisabled ? <Tag>策略未启用</Tag> : null}
         </div>
       ) : null}
@@ -237,22 +237,37 @@ export function DailyReportPage() {
   );
 }
 
+function reportGapGroup(key: string): string | undefined {
+  if (key === 'cash' || key === 'account' || key === 'account.pnl_day' || /^account\.[0-9A-Za-z]+\.[A-Z]{2}\.price$/.test(key)) {
+    return 'account';
+  }
+  if (key === 'market' || key.startsWith('market.')) return 'market';
+  if (key === 'pipeline' || key.startsWith('pipeline.')) return 'pipeline';
+  if (key === 'stocks.change_from_previous') return 'stocks';
+
+  // 证券代码包含交易所后缀，例如 <code>.SH；维度从后缀之后匹配。
+  const stock = /^stocks\.[0-9A-Za-z]+\.[A-Z]{2}(?:\.bars|\.(technical|capital|fundamental|sentiment|sector_market|news)\..+)?$/.exec(key);
+  if (stock) return stock[1] ?? 'stocks';
+}
+
 function ReportGapDetails({ gaps, gapCount }: { gaps: Gap[]; gapCount: number }) {
-  const groups = new Map<string, Gap[]>();
+  const groups = new Map<string, { name: string; unverified: boolean; items: Gap[] }>();
   for (const gap of gaps) {
-    // 展示约定：Gap 没有来源字段，按 key 首段归组。
-    const group = gap.key.split('.', 1)[0];
-    const items = groups.get(group);
-    if (items) items.push(gap);
-    else groups.set(group, [gap]);
+    const group = reportGapGroup(gap.key);
+    const id = group === undefined ? `key:${gap.key}` : `group:${group}`;
+    const existing = groups.get(id);
+    if (existing) existing.items.push(gap);
+    else groups.set(id, { name: group ?? gap.key, unverified: group === undefined, items: [gap] });
   }
   return (
     <details className="report-gap-details" data-testid="report-gap-details">
       <summary>查看全部 {gaps.length} 项{gapCount === gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
-      <div className="muted small report-gap-rule">按缺口键首段归组</div>
-      {[...groups].map(([group, items]) => (
-        <section className="report-gap-group" key={group} aria-label={group}>
-          <h3>{group}</h3>
+      {[...groups].map(([id, { name, unverified, items }]) => (
+        <section className="report-gap-group" key={id} aria-label={unverified ? `${name} 未验证` : name}>
+          <div className="report-gap-group-head">
+            <h3>{name}</h3>
+            {unverified ? <span className="muted small">未验证</span> : null}
+          </div>
           <ul className="report-gap-list">
             {items.map((g, i) => (
               <li key={`${g.key}-${i}`}>

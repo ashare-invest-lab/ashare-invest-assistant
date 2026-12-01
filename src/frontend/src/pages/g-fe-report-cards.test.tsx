@@ -24,6 +24,7 @@ const CODE_REMOVED = '999994.SH';
 const CODE_DIMENSION = '999995.SH';
 const CODE_PARTIAL = '999996.SH';
 const CODE_SUSPENDED = '999997.SH';
+const CODE_UNAVAILABLE = '999998.SH';
 const EVIDENCE_ID = `${CODE_A}:close`;
 const SUGGESTION_ID = '00000000-0000-4000-8000-000000000001';
 
@@ -116,10 +117,14 @@ it.each(['缺键', '显式 null'] as const)('旧快照的顶层空时点与市�
   expect(page.queryByText(`市场数据时点 ${fmtTime(GENERATED)}`)).not.toBeInTheDocument();
 });
 
-it('逐股三态可并列，区分本股缺口、六维缺口、停牌与已移出', async () => {
+it('逐股三态可并列，区分本股缺口、六维缺口、研究状态未验证、停牌与已移出', async () => {
   const snapshot = report();
-  const suspended: Gap = { key: `market.${CODE_SUSPENDED}`, reason: 'suspended', message: '虚构股票仅有停牌说明。' };
-  snapshot.gaps.push({ key: `pipeline.fund_flows:${CODE_B}`, reason: 'no_source', message: '虚构股票乙缺少资金流。' }, suspended);
+  const suspended: Gap = { key: `stocks.${CODE_SUSPENDED}.bars`, reason: 'suspended', message: '虚构股票仅有停牌说明。' };
+  snapshot.gaps.push(
+    { key: `stocks.${CODE_B}.capital.f.main_net_20d`, reason: 'no_source', message: '虚构股票乙缺少资金流。' },
+    suspended,
+    { ...suspended, key: `stocks.${CODE_UNAVAILABLE}.bars` },
+  );
   snapshot.stocks = [
     stock(CODE_A, '虚构股票甲', {
       suggestion_id: SUGGESTION_ID,
@@ -131,10 +136,11 @@ it('逐股三态可并列，区分本股缺口、六维缺口、停牌与已移�
     stock(CODE_C, '虚构股票丙', { close: null, change_pct: null, data_status: 'unavailable' }),
     stock(CODE_REMOVED, '虚构股票丁', { close: null, change_pct: null, change_from_previous: 'removed' }),
     stock(CODE_DIMENSION, '虚构股票戊', { close: null, change_pct: null, dimensions: dimensions([
-      { key: 'fund_flows', reason: 'upstream_error', message: '虚构六维资金流缺口。' },
+      { key: 'f.main_net_20d', reason: 'upstream_error', message: '虚构六维资金流缺口。' },
     ]) }),
     stock(CODE_PARTIAL, '虚构股票己', { data_status: 'partial' }),
     stock(CODE_SUSPENDED, '虚构股票庚', { close: null, change_pct: null, data_status: 'unavailable', dimensions: dimensions([suspended]) }),
+    stock(CODE_UNAVAILABLE, '虚构股票辛', { data_status: 'unavailable' }),
   ];
   const page = await mount(snapshot);
   function card(code: string) { return within(page.getByTestId(`stc-${code}`)); }
@@ -144,16 +150,23 @@ it('逐股三态可并列，区分本股缺口、六维缺口、停牌与已移�
   expect(card(CODE_A).queryByText('策略未启用')).not.toBeInTheDocument();
   expect(card(CODE_B).getByText('收盘价可用')).toBeVisible();
   expect(card(CODE_B).getByText('研究数据不足')).toBeVisible();
+  expect(card(CODE_B).queryByText('研究状态未验证')).not.toBeInTheDocument();
   expect(card(CODE_B).getByText('策略未启用')).toBeVisible();
   expect(card(CODE_C).getByText('策略未启用')).toBeVisible();
   expect(card(CODE_C).getByText('暂无启用的策略实例')).toBeVisible();
   expect(card(CODE_C).queryByText('收盘价可用')).not.toBeInTheDocument();
   expect(card(CODE_C).queryByText('研究数据不足')).not.toBeInTheDocument();
+  expect(card(CODE_C).queryByText('研究状态未验证')).not.toBeInTheDocument();
   expect(card(CODE_REMOVED).getByText('已移出持仓与自选，本期不再生成策略结论')).toBeVisible();
   expect(card(CODE_REMOVED).queryByText('策略未启用')).not.toBeInTheDocument();
   expect(card(CODE_DIMENSION).getByText('研究数据不足')).toBeVisible();
-  expect(card(CODE_PARTIAL).getByText('研究数据不足')).toBeVisible();
+  for (const code of [CODE_PARTIAL, CODE_UNAVAILABLE]) {
+    expect(card(code).getByText('收盘价可用')).toBeVisible();
+    expect(card(code).getByText('研究状态未验证')).toBeVisible();
+    expect(card(code).queryByText('研究数据不足')).not.toBeInTheDocument();
+  }
   expect(card(CODE_SUSPENDED).queryByText('研究数据不足')).not.toBeInTheDocument();
+  expect(card(CODE_SUSPENDED).queryByText('研究状态未验证')).not.toBeInTheDocument();
 });
 
 it('去当日行情只读旧快照，原价格、时点、缺口、证据与说明逐字保留', async () => {
@@ -185,33 +198,67 @@ it('去当日行情只读旧快照，原价格、时点、缺口、证据与说�
   expect(quoteRequests).toBe(0);
 });
 
-it('缺口按 key 首段归并，保留条数、已知原因和每项独立展开', async () => {
+it('缺口按六维及顶层域分组，保留原键、已知原因和每项独立展开', async () => {
   const snapshot = report();
-  const keys = [`fund_flows.${CODE_A}`, `financial_reports.${CODE_A}`, 'market.breadth', 'news',
-    `fund_flows.${CODE_B}`, `financial_reports.${CODE_B}`, 'market.turnover_total', `fund_flows.${CODE_C}`, 'market.basis'];
-  snapshot.gaps = keys.map((key, index) => ({
-    key, reason: index === 2 ? 'upstream_error' : 'no_source', message: `虚构缺口说明 ${index + 1}`,
+  const cases = [
+    [`stocks.${CODE_A}.capital.f.main_net_20d`, 'capital'],
+    ['market.breadth', 'market'],
+    [`stocks.${CODE_B}.capital.f.amount`, 'capital'],
+    [`stocks.${CODE_A}.news.f.ann_risk_count_10d`, 'news'],
+    [`stocks.${CODE_A}.technical.f.rsi14`, 'technical'],
+    [`stocks.${CODE_A}.fundamental.f.roe`, 'fundamental'],
+    [`stocks.${CODE_A}.sentiment.f.limit_up`, 'sentiment'],
+    [`stocks.${CODE_A}.sector_market.f.ind_rs20`, 'sector_market'],
+    ['market.turnover_total', 'market'],
+    ['market', 'market'],
+    ['pipeline.analysis', 'pipeline'],
+    ['pipeline', 'pipeline'],
+    ['account.pnl_day', 'account'],
+    ['cash', 'account'],
+    ['account', 'account'],
+    [`account.${CODE_A}.price`, 'account'],
+    [`stocks.${CODE_C}`, 'stocks'],
+    [`stocks.${CODE_SUSPENDED}.bars`, 'stocks'],
+    ['stocks.change_from_previous', 'stocks'],
+    ['news', 'news 未验证'],
+    ['synthetic.demo', 'synthetic.demo 未验证'],
+    ['synthetic.other', 'synthetic.other 未验证'],
+    [`capital.${CODE_B}`, `capital.${CODE_B} 未验证`],
+    ['trades', 'trades 未验证'],
+    [`stocks.${CODE_A}.other.f.example`, `stocks.${CODE_A}.other.f.example 未验证`],
+  ];
+  snapshot.gaps = cases.map(([key], index) => ({
+    key, reason: key.endsWith('.bars') ? 'suspended' : index === 1 ? 'upstream_error' : 'no_source',
+    message: `虚构缺口说明 ${index + 1}`,
   }));
   const page = await mount(snapshot);
   const details = page.getByTestId('report-gap-details');
   expect(details).not.toHaveAttribute('open');
-  expect(page.getByTestId('report-gaps')).toHaveTextContent('数据缺口 9 项');
-  expect(details.querySelectorAll('li')).toHaveLength(9);
-  await userEvent.click(within(details).getByText('查看全部 9 项缺口与来源说明'));
+  expect(page.getByTestId('report-gaps')).toHaveTextContent(`数据缺口 ${cases.length - 1} 项`);
+  expect(details.querySelectorAll('li')).toHaveLength(cases.length);
+  await userEvent.click(within(details).getByText(`查看全部 ${cases.length} 项数据与来源说明`));
+  expect(within(details).getAllByRole('region')).toHaveLength(new Set(cases.map(([, group]) => group)).size);
+  expect(within(details).queryByText('未知', { exact: true })).not.toBeInTheDocument();
 
-  for (const gap of snapshot.gaps) {
-    const group = within(details).getByRole('region', { name: gap.key.split('.')[0] });
-    const list = within(group).getByRole('list');
-    const item = within(list).getByText(gap.key).closest('li')!;
-    expect(within(item).getByText(gap.reason === 'upstream_error' ? '上游错误' : '无数据源')).toBeVisible();
+  for (const [index, gap] of snapshot.gaps.entries()) {
+    const [, name] = cases[index];
+    const group = within(details).getByRole('region', { name });
+    const unverified = name.endsWith(' 未验证');
+    if (unverified) {
+      expect(within(group).getByRole('heading', { name: gap.key })).toBeVisible();
+      expect(within(group).getByText('未验证')).toBeVisible();
+    }
+    const item = within(within(group).getByRole('list')).getByText(gap.key).closest('li')!;
+    const reason = gap.reason === 'suspended' ? '停牌' : gap.reason === 'upstream_error' ? '上游错误' : '无数据源';
+    expect(within(item).getByText(reason)).toBeVisible();
     expect(within(item).getByText(gap.message)).toBeVisible();
   }
-  const fundFlows = within(details).getByRole('region', { name: 'fund_flows' });
-  const firstKey = within(fundFlows).getByText(keys[0]);
-  const message = within(fundFlows).getByText(snapshot.gaps[0].message);
+  const capital = within(within(details).getByRole('region', { name: 'capital' }));
+  const firstKey = capital.getByText(snapshot.gaps[0].key);
+  const message = capital.getByText(snapshot.gaps[0].message);
   await userEvent.click(firstKey);
   expect(message).not.toBeVisible();
-  expect(within(fundFlows).getByText(snapshot.gaps[4].message)).toBeVisible();
+  expect(capital.getByText(snapshot.gaps[2].message)).toBeVisible();
   await userEvent.click(firstKey);
   expect(message).toBeVisible();
 });
