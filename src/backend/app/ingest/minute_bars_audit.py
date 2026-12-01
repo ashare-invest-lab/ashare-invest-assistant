@@ -105,7 +105,7 @@ def _has_sensitive_member(text: str) -> bool:
 
 
 def _mentions_secret(text: str, secret: str) -> bool:
-    return bool(secret and secret in unquote(text))
+    return bool(secret and secret.casefold() in text.casefold())
 
 
 def _sensitive_text(text: str, secret: str) -> bool:
@@ -121,14 +121,14 @@ def _sensitive_text(text: str, secret: str) -> bool:
                 if separator:
                     return True
                 continue
-            if _mentions_secret(token, secret):
+            if _mentions_secret(unquote(token), secret):
                 return True
         if separator and _SENSITIVE_FIELD.search(token):
             return True
     for _ in range(3):
-        if "\\" not in text:
+        if "\\" not in text and "%" not in text:
             break
-        decoded = _TEXT_ESCAPE.sub(_decode_text_escape, text)
+        decoded = unquote(_TEXT_ESCAPE.sub(_decode_text_escape, text))
         if decoded == text:
             break
         # Combine separately escaped surrogate pairs before matching the credential.

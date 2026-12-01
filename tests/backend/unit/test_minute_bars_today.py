@@ -698,13 +698,30 @@ def test_audit_rejects_escaped_credential_member(peer: SimpleNamespace, member: 
     assert_credential_body_rejected(peer)
 
 
-@pytest.mark.parametrize("initial", [r"\x66", r"\U00000066", r"\\u0066", r"\\\\u0066"])
+@pytest.mark.parametrize("initial", [r"\u0066", r"\x66", r"\U00000066", r"\\u0066", r"\\\\u0066"])
 def test_audit_rejects_layered_credential_echo(peer: SimpleNamespace, initial: str) -> None:
     fictional = "fictional-\U0001f680\nresponse"
     peer.secret = fictional
     peer.fake.credential.return_value = fictional
     escaped = json.dumps(fictional, ensure_ascii=True)[1:-1]
     peer.reply.read.return_value = ("echo: " + initial + escaped[1:]).encode()
+    assert_credential_body_rejected(peer)
+
+
+@pytest.mark.parametrize("shape", ["unquoted-all-unicode", "quoted-double-escape", "mixed-case-url"])
+def test_audit_rejects_review_credential_shape(peer: SimpleNamespace, shape: str) -> None:
+    fictional = "Mock-response-value"
+    peer.secret = fictional
+    peer.fake.credential.return_value = fictional
+    if shape == "unquoted-all-unicode":
+        escaped = "".join(rf"\u{ord(char):04x}" for char in fictional)
+        payload = "echo: " + escaped
+    elif shape == "quoted-double-escape":
+        payload = json.dumps({"detail": r"\u004d" + fictional[1:]})
+    else:
+        escaped = "".join(f"%{ord(char):02X}" for char in fictional.upper())
+        payload = "echo: " + escaped.replace("%", "%25")
+    peer.reply.read.return_value = payload.encode()
     assert_credential_body_rejected(peer)
 
 
