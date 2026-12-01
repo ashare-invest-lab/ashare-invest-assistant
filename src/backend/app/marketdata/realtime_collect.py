@@ -41,6 +41,7 @@ from app.ingest.runtime import get_ingest_core
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_snapshot import active_licence_id
+from app.marketdata.realtime_publish import publish_committed_batch
 
 log = logging.getLogger("app.marketdata.realtime_collect")
 
@@ -639,7 +640,12 @@ def collect_realtime_quotes(
     if any(counts[reason] for reason in _CODE_GAP_REASONS):
         _log_code_counts(counts, batch_id=str(batch_id))
     with engine.begin() as write_conn:
-        return _write_rows(write_conn, fetched_rows, batch_id)
+        written = _write_rows(write_conn, fetched_rows, batch_id)
+    if written > 0 and hook is None:
+        publish_committed_batch(
+            engine, settings, owner=owner, batch_id=batch_id, codes=tuple(codes), clock=read_clock
+        )
+    return written
 
 
 def realtime_quotes_task(
