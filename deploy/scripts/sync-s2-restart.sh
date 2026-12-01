@@ -49,11 +49,16 @@ SQL
 wait_docker() { local c="aia-local-$1-1" s; for _ in $(seq 1 40); do s=$(docker inspect -f '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$c"); [ "$s" = running/healthy ] && return 0; sleep 5; done; return 1; }
 q7_block=0
 step() {  # sg_restart_plan 的执行器：ingest 紧前 Q7 复查；B≥1 或读失败 → 不执行 ingest
-  local s=$1 q rc
+  local s=$1 q rc qf ok7
   if [ "$s" = ingest ]; then
-    q=$(${S2_Q7:-q7_psql}); rc=$?
-    ts "Q7 复核（ingest 紧前）A|B=$q rc=$rc"
-    if [ $rc != 0 ] || ! [[ $q =~ ^[0-9]+\|0$ ]]; then q7_block=1; ts "Q7 B≥1 或读取失败，不重启 ingest"; return 1; fi
+    qf=$(mktemp) || { q7_block=1; return 1; }
+    ${S2_Q7:-q7_psql} > "$qf"; rc=$?
+    q=$(head -c 64 "$qf" | tr -cd '0-9|')
+    # 原始字节必须恰为「A|0」或「A|0\n」：NUL、多行、尾部空行、其它字符都不放行
+    if [ $rc = 0 ] && [[ $q =~ ^[0-9]+\|0$ ]] && { cmp -s "$qf" <(printf '%s\n' "$q") || cmp -s "$qf" <(printf '%s' "$q"); }; then ok7=1; else ok7=0; fi
+    rm -f "$qf"
+    ts "Q7 复核（ingest 紧前）A|B=$q rc=$rc 原样=$ok7"
+    if [ $ok7 != 1 ]; then q7_block=1; ts "Q7 B≥1、读取失败或输出异常，不重启 ingest"; return 1; fi
   fi
   ts "restart $s"
   "${S2_EXEC:-sg_exec_docker}" "$s" || { ts "restart $s 失败"; return 1; }

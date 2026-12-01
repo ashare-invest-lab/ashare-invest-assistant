@@ -7,16 +7,13 @@
 # 约定：调用方不在这些函数外层依赖 pipefail 结果做判断；在 set -e 下也只以返回码表达结果。
 # 固定入口：deploy/scripts/sync-s1.sh（P1–P4）、deploy/scripts/sync-s2-restart.sh（P5/P6）。
 
-# 判断 TARGET:path 是否为普通文件 blob：0=是 1=不存在/非 blob 2=查询出错
+# 判断 TARGET:path 是否为普通文件 blob：0=是 1=Git 成功返回且确实不存在/非 blob 2=查询出错或路径含换行
 _sg_blob() {
   local out
-  if out=$(git cat-file -t "$1:$2" 2>/dev/null); then
-    [ "$out" = blob ] && return 0
-    return 1
-  fi
-  # 区分「不存在」与读取错误：目标提交本身可解析则视为不存在
-  git rev-parse -q --verify "$1^{commit}" >/dev/null 2>&1 && return 1
-  return 2
+  case $2 in *$'\n'*) return 2 ;; esac
+  out=$(git ls-tree -z "$1" -- "$2") || return 2
+  [ -n "$out" ] || return 1
+  case $out in [0-9]*' blob '*) return 0 ;; *) return 1 ;; esac
 }
 
 # 输出 TARGET 中、相对 BASE 新增/修改/类型变化的 src/backend/app 下 Python 模块（点分名，每行一个）。
@@ -70,7 +67,7 @@ sg_stash_locate() {
 # 用法：sg_restart_plan "api ingest" -- api worker beat ingest
 # 批准清单按字面服务名解析（不做通配展开）。计划里任何一项不在批准列表 → 打印「范围偏差」返回 9，调用方须零重启；
 # 全部在内 → 按计划顺序逐个调用 ${SG_EXEC:-sg_exec_docker} <服务>，任一失败返回 4（已重启的不回滚，交调用方）。
-sg_exec_docker() { docker restart -t 30 "${SG_PREFIX:-aia-local-}$1-1" >/dev/null; }
+sg_exec_docker() { docker restart -t 30 "aia-local-$1-1" >/dev/null; }
 sg_restart_plan() {
   local s a ok
   local -a approved=() bad=()

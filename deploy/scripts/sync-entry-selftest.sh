@@ -54,7 +54,7 @@ reset_live; s1 >/dev/null; MSHA=$(sha256sum "$R/src/backend/app/workers/ingest.p
 ev=$TMP/events
 fake_exec() { echo "exec:$1" >> "$ev"; [ "$1" != "${EXEC_FAIL:-}" ]; }
 fake_wait() { :; }
-fake_q7() { echo "q7" >> "$ev"; case ${Q7:-ok} in ok) echo "3|0";; b1) echo "0|1";; rdfail) return 1;; junk) echo "?";; esac; }
+fake_q7() { echo "q7" >> "$ev"; case ${Q7:-ok} in ok) echo "3|0";; b1) echo "0|1";; rdfail) return 1;; junk) echo "?";; nul) printf '3|0\0\n';; multi) printf '3|0\n\n';; two) printf '3|0\n1|0\n';; esac; }
 export -f fake_exec fake_wait fake_q7; export ev
 s2() { : > "$ev"; env SYNC_LIVE="$R" SYNC_TARGET="$TGT" SYNC_DIRTY=src/backend/app/workers/ingest.py SYNC_MERGED_SHA="$MSHA" \
   SYNC_APPROVED="$1" SYNC_PLAN="$2" SYNC_RUNTIME="$TMP/rt" SYNC_ORDER=SELFTEST S2_EXEC=fake_exec S2_WAIT=fake_wait \
@@ -63,7 +63,7 @@ rc=$(s2 "api ingest" "api worker beat ingest"); check "a 计划夹 worker/beat �
 rc=$(s2 "api ingest" "worker api ingest"); check "a' worker 打头 → 9" 9 "$rc"; check "a' 重启计数 0（第一个也不发生）" 0 "$(grep -c '^exec:' "$ev")"
 rc=$(s2 "api ingest" "api ingest"); check "b 合规+Q7 0 → 0" 0 "$rc"
 check "b 顺序 exec:api→q7→exec:ingest（Q7 紧贴 ingest 前）" "exec:api q7 exec:ingest" "$(tr '\n' ' ' < "$ev" | sed 's/ $//')"
-for q in b1 rdfail junk; do
+for q in b1 rdfail junk nul multi two; do
   rc=$(Q7=$q s2 "api ingest" "api ingest"); check "b Q7=$q → 7" 7 "$rc"; check "b Q7=$q ingest 执行数 0" 0 "$(cnt "$ev" exec:ingest)"
 done
 rc=$(EXEC_FAIL=api s2 "api ingest" "api ingest"); check "执行器失败 → 4" 4 "$rc"; check "执行器失败后 ingest 0、Q7 0" "0 0" "$(cnt "$ev" exec:ingest) $(cnt "$ev" q7)"

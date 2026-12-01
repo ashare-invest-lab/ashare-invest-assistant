@@ -65,5 +65,9 @@ mkdir -p "$TMP/g" && touch "$TMP/g/worker" && : > "$calls"
 ( cd "$TMP/g" && SG_EXEC=fake sg_restart_plan "worker*" -- worker 2>/dev/null ); check "批准串 worker* 不做通配展开 → 9" 9 $?
 check "通配用例执行器调用 0 次" 0 "$(wc -l < "$calls" | tr -d ' ')"
 
+( GIT_DIR="$TMP/nope" _sg_blob "$T" src/backend/app/pkg/__init__.py ); check "逐路径读取失败 → 2（不当缺失）" 2 $?
+_sg_blob "$T" src/backend/app/pkg; check "目录（非 blob）→ 1" 1 $?
+_sg_blob "$T" $'src/backend/app/a\nb.py'; check "路径含换行 → 2" 2 $?
+
 echo "合计 PASS=$pass FAIL=$fail"
 [ "$fail" = 0 ]
