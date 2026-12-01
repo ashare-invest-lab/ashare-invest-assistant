@@ -121,11 +121,13 @@ def _day_share_factors(
     # 同一证书和来源按整日可见修订判定，翻页游标仅用于展示查询。
     bars = _visible_minutes(conn, code, licence, now, start, end, None).subquery().c
     day = cast(bars.ts.op("AT TIME ZONE")(BEIJING.key), Date)
-    checked, ok_by_factor = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
-    rows = conn.execute(select(day, checked, *ok_by_factor.values()).group_by(day))
+    checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
+    rows = conn.execute(select(day, checked, positive, *ok_by_factor.values()).group_by(day))
     return {
-        trade_day: pick_factor(day_checked, dict(zip(ok_by_factor, counts, strict=True)))
-        for trade_day, day_checked, *counts in rows
+        trade_day: pick_factor(
+            day_checked, dict(zip(ok_by_factor, counts, strict=True)), positive=day_positive,
+        )
+        for trade_day, day_checked, day_positive, *counts in rows
     }
 
 

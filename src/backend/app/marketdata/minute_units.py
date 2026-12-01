@@ -20,8 +20,12 @@ _HIGH_MULTIPLIER = 1 + _TOLERANCE
 _REJECT_RATIO = Decimal(str(UNIT_REJECT_RATIO))
 
 
-def pick_factor(checked: int, ok_by_factor: Mapping[int, int]) -> int | None:
-    """只在恰有一个候选的可疑比例达标时返回因子。"""
+def pick_factor(checked: int, ok_by_factor: Mapping[int, int], *, positive: int) -> int | None:
+    """有正量时，只在恰有一个候选的可疑比例达标时返回因子。"""
+    if positive == 0:
+        # 零量乘任何因子仍为零，取 1 仅为等值换算，单位仍未经核实。
+        # intraday-bars.md §3.8 要求保留「过去 5 日总量为 0」的情形。
+        return 1
     if checked <= 0:
         return None
     allowed_bad = checked * _REJECT_RATIO
@@ -38,9 +42,13 @@ def share_factor(
 ) -> int | None:
     """用同日的（最低价、最高价、源量、成交额）核定股数因子。"""
     checked = 0
+    positive = 0
     ok_by_factor = dict.fromkeys(CANDIDATE_FACTORS, 0)
     for low, high, volume, amount in rows:
-        if volume is None or volume <= 0 or low is None or high is None or amount is None:
+        if volume is None or volume <= 0:
+            continue
+        positive += 1
+        if low is None or high is None or amount is None:
             continue
         checked += 1
         lower, upper = low * _LOW_MULTIPLIER, high * _HIGH_MULTIPLIER
@@ -48,7 +56,7 @@ def share_factor(
             avg = amount / (volume * factor)
             if lower <= avg <= upper:
                 ok_by_factor[factor] += 1
-    return pick_factor(checked, ok_by_factor)
+    return pick_factor(checked, ok_by_factor, positive=positive)
 
 
 def factor_counts(
@@ -56,9 +64,10 @@ def factor_counts(
     high: ColumnElement[Decimal],
     volume: ColumnElement[Decimal],
     amount: ColumnElement[Decimal],
-) -> tuple[ColumnElement[int], dict[int, ColumnElement[int]]]:
-    """生成分组查询所需的可检行数和各因子通过行数。"""
-    checked = and_(volume > 0, low.is_not(None), high.is_not(None), amount.is_not(None))
+) -> tuple[ColumnElement[int], dict[int, ColumnElement[int]], ColumnElement[int]]:
+    """生成分组查询所需的可检行数、各因子通过行数和正量行数。"""
+    positive = volume > 0
+    checked = and_(positive, low.is_not(None), high.is_not(None), amount.is_not(None))
     ok_by_factor: dict[int, ColumnElement[int]] = {}
     for factor in CANDIDATE_FACTORS:
         # 只检查正量，乘回股数即可比较成交额，避免 SQL 除零。
@@ -68,4 +77,4 @@ def factor_counts(
             amount >= shares * low * _LOW_MULTIPLIER,
             amount <= shares * high * _HIGH_MULTIPLIER,
         )
-    return func.count().filter(checked), ok_by_factor
+    return func.count().filter(checked), ok_by_factor, func.count().filter(positive)

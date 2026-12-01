@@ -79,13 +79,15 @@ def test_build_with_pending_units() -> None:
 PRICE = Decimal(10)
 HANDS = (PRICE, PRICE, Decimal(1), Decimal(1000))
 SHARES = (PRICE, PRICE, Decimal(100), Decimal(1000))
+ZERO = (PRICE, PRICE, Decimal(0), Decimal(0))
 
 
 @pytest.mark.parametrize(
     ("rows", "expected"),
     [
-        ([(PRICE, PRICE, Decimal(0), Decimal(0))], None),
+        ([ZERO], 1),
         ([(None, PRICE, Decimal(1), Decimal(1000))], None),
+        ([ZERO, (None, PRICE, Decimal(1), Decimal(1000))], None),
         ([HANDS, SHARES], None),
         ([HANDS] * 19 + [SHARES], 100),
         ([HANDS] * 18 + [SHARES], None),
@@ -98,7 +100,16 @@ SHARES = (PRICE, PRICE, Decimal(100), Decimal(1000))
             1,
         ),
     ],
-    ids=["零量", "缺最低价", "混杂", "恰好百分之五", "超过百分之五", "双候选", "容差两端"],
+    ids=[
+        "零量",
+        "缺最低价",
+        "零量加缺价正量",
+        "混杂",
+        "恰好百分之五",
+        "超过百分之五",
+        "双候选",
+        "容差两端",
+    ],
 )
 def test_share_factor(
     rows: list[tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]],
@@ -112,10 +123,17 @@ def test_share_factor(
 def test_pick_factor() -> None:
     from app.marketdata.minute_units import pick_factor
 
-    assert pick_factor(0, {1: 0, 100: 0}) is None
-    assert pick_factor(20, {1: 1, 100: 19}) == 100
-    assert pick_factor(20, {1: 19, 100: 19}) is None
-    assert pick_factor(20, {1: 18, 100: 18}) is None
+    assert pick_factor(0, {1: 0, 100: 0}, positive=1) is None
+    assert pick_factor(20, {1: 1, 100: 19}, positive=20) == 100
+    assert pick_factor(20, {1: 19, 100: 19}, positive=20) is None
+    assert pick_factor(20, {1: 18, 100: 18}, positive=20) is None
+
+
+@pytest.mark.parametrize(("positive", "expected"), [(0, 1), (3, None)])
+def test_pick_factor_with_no_checkable_rows(positive: int, expected: int | None) -> None:
+    from app.marketdata.minute_units import pick_factor
+
+    assert pick_factor(0, {}, positive=positive) == expected
 
 
 def test_volume_ratio_with_pending_history() -> None:

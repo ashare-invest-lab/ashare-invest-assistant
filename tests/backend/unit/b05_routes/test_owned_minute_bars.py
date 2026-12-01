@@ -50,20 +50,12 @@ def prior_close(world):
     seed(world, day=PREVIOUS, close=Decimal("9.50"), fetched_at=at(17, 10, PREVIOUS))
 
 
-def read(world, suffix=""):
-    content = world.reader.read(OWNER, CODE, query("freq=1m" + suffix))
+def read(world, suffix="", *, code=CODE):
+    content = world.reader.read(OWNER, code, query("freq=1m" + suffix))
     return BarsResponse.model_validate(content).model_dump(mode="json")
 
 
-def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
-    prior_close(world)
-    stamps = [
-        first + dt.timedelta(minutes=i)
-        for first in (at(9, 31), at(13, 1))
-        for i in range(120)
-    ]
-    put(world, *(row(ts, close=Decimal("10.25") if ts == stamps[-1] else Decimal("10"))
-                 for ts in stamps))
+def minute_client(world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
     app = create_app(settings)
     store = MemorySessions({
@@ -75,7 +67,28 @@ def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
     monkeypatch.setattr(
         deps, "load_user", lambda _engine, uid: SimpleNamespace(id=uid, status="approved"),
     )
-    with TestClient(app) as client:
+    return TestClient(app)
+
+
+@pytest.fixture
+def minute_unit_code(world: SimpleNamespace) -> str:
+    """Register a fictional security in the isolated test database."""
+    code = "689999.SH"
+    with world.engine.begin() as conn:
+        conn.execute(text("INSERT INTO market.securities VALUES (:code,'合成股份')"), {"code": code})
+    return code
+
+
+def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
+    prior_close(world)
+    stamps = [
+        first + dt.timedelta(minutes=i)
+        for first in (at(9, 31), at(13, 1))
+        for i in range(120)
+    ]
+    put(world, *(row(ts, close=Decimal("10.25") if ts == stamps[-1] else Decimal("10"))
+                 for ts in stamps))
+    with minute_client(world, monkeypatch) as client:
         assert client.get(PATH).status_code == 401
         client.cookies.set(SESSION_COOKIE, "one")
         response = client.get(PATH)
@@ -107,6 +120,65 @@ def test_minute_http_returns_240_owned_bars_and_unit(world, monkeypatch):
         assert other.json()["gaps"][0]["reason"] == "data_licence_unavailable"
         daily = client.get(PATH.replace("freq=1m", "freq=d"))
         assert "x-volume-unit" not in daily.headers
+
+
+def test_minute_zero_volume_day_returns_zero_shares(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, minute_unit_code: str,
+) -> None:
+    stamps = (at(9, 31), at(9, 32))
+    put(world, *(row(ts, code=minute_unit_code, volume=Decimal(0), amount=Decimal(0))
+                 for ts in stamps))
+
+    with minute_client(world, monkeypatch) as client:
+        client.cookies.set(SESSION_COOKIE, "one")
+        response = client.get(f"/api/v1/securities/{minute_unit_code}/bars?freq=1m")
+
+    assert response.status_code == 200
+    assert response.headers["x-volume-unit"] == "share"
+    data = response.json()
+    assert [(item["t"], item["volume"], item["avg_price"]) for item in data["items"]] == [
+        (ts.isoformat(), "0.0000", None) for ts in stamps
+    ]
+    assert all(gap["message"] != "单位待核" for gap in data["gaps"])
+
+
+def test_minute_zero_volume_with_conflicting_positive_rows_remains_pending(
+    world: SimpleNamespace, minute_unit_code: str,
+) -> None:
+    stamps = (at(9, 31), at(9, 32), at(9, 33))
+    put(
+        world,
+        row(stamps[0], code=minute_unit_code, volume=Decimal(0), amount=Decimal(0)),
+        row(stamps[1], code=minute_unit_code, volume=Decimal(3)),
+        row(stamps[2], code=minute_unit_code, volume=Decimal(300)),
+    )
+
+    data = read(world, code=minute_unit_code)
+    assert [(item["t"], item["volume"], item["avg_price"]) for item in data["items"]] == [
+        (ts.isoformat(), None, None) for ts in stamps
+    ]
+    assert {"key": f"bars.{minute_unit_code}.1m.{DAY}.unit", "reason": "no_source",
+            "message": "单位待核"} in data["gaps"]
+
+
+def test_minute_zero_volume_with_consistent_lot_rows_converts_to_shares(
+    world: SimpleNamespace, minute_unit_code: str,
+) -> None:
+    first, second, third = at(9, 31), at(9, 32), at(9, 33)
+    put(
+        world,
+        row(first, code=minute_unit_code, volume=Decimal(0), amount=Decimal(0)),
+        row(second, code=minute_unit_code, volume=Decimal(3)),
+        row(third, code=minute_unit_code, volume=Decimal(4), amount=Decimal(4000)),
+    )
+
+    data = read(world, code=minute_unit_code)
+    assert [(item["t"], item["volume"], item["avg_price"]) for item in data["items"]] == [
+        (first.isoformat(), "0.0000", None),
+        (second.isoformat(), "300.0000", "10.0000"),
+        (third.isoformat(), "400.0000", "10.0000"),
+    ]
+    assert all(gap["message"] != "单位待核" for gap in data["gaps"])
 
 
 @pytest.mark.parametrize("source_volume", ["10", "1000"], ids=["lots", "shares"])
