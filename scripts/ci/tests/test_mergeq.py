@@ -204,6 +204,45 @@ def test_merge_failure_continues_to_next_pr(tmp_path: Path) -> None:
     assert [call.split()[2] for call in calls if call.startswith("pr merge ")] == ["12", "13"]
 
 
+def test_merge_failure_does_not_carry_unapproved_next_pr(tmp_path: Path) -> None:
+    # 第 6 项：#12 merge 非超时失败后继续下一张；下一张双签不全（门禁拒绝）不得被带合。
+    require_tools()
+    app, bindir, rt = tmp_path / "app", tmp_path / "bin", tmp_path / "runtime"
+    app.mkdir(); bindir.mkdir(); rt.mkdir()
+    shutil.copy2(MERGEQ, app / "mergeq.sh")
+    (app / "merge-approved.sh").write_text(
+        "#!/bin/bash\n"
+        "if [ \"$1\" = 12 ]; then "
+        "printf 'abcdef0123456789abcdef0123456789abcdef01\\n'; exit 0; fi\n"
+        "printf '未批准：缺少晚于当前 head、绑定当前哈希的无条件白名单批准\\n' >&2\n"
+        "exit 1\n"
+    )
+    (app / "merge-approved.sh").chmod(0o755)
+    make_gh(bindir / "gh")
+    env = {
+        **os.environ,
+        "PATH": f"{bindir}:{os.environ['PATH']}",
+        "GH_REPO": "test/example",
+        "MQ_RT": str(rt),
+        "MQ_GH_TIMEOUT": "1",
+        "MQ_SLEEP": "0",
+        "MQ_ONCE": "1",
+        "FAKE_PR_LIST": "12\n13",
+        "FAKE_FILES": "normal",
+        "FAKE_GH_FAIL_ON": "pr merge 12 ",
+        "MQ_UNKNOWN_RETRY_SLEEP": "0",
+    }
+    result = run(["bash", str(app / "mergeq.sh")], env)
+    log = (rt / "mergeq.log").read_text()
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert result.returncode == 0
+    assert "GH-FAIL 合并 #12 rc=7" in log and "#12 merge 命令失败 rc=7" in log
+    assert "本轮因 GH-FAIL 放弃（合并 #12）" not in (rt / "mergeq.heartbeat").read_text()
+    assert "#13 合并门禁拒绝（批准），跳过" in log
+    assert "MERGED #13" not in log and "MERGED #12" not in log
+    assert [call.split()[2] for call in calls if call.startswith("pr merge ")] == ["12"]
+
+
 def test_merge_timeout_aborts_before_next_pr(tmp_path: Path) -> None:
     require_tools()
     result, rt = run_merge_case(
