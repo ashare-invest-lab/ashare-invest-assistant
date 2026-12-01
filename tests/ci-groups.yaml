@@ -80,6 +80,7 @@ tests:
   - {"file": "tests/backend/unit/b05_routes/test_b05_fund_flows.py", "group": "parallel", "keywords": ["b05_harness.environment", "SQLite memory", "ASGI TestClient", "monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/b05_routes/test_s2_owned_daily_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "psycopg.connect", "PGHOST", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/b05_routes/test_owned_minute_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "PGHOST", "minute_bars", "ASGI TestClient"], "unverified": false}
+  - {"file": "tests/backend/unit/b05_routes/test_min_unit_e2e.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "PGHOST", "synthetic minute lots", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_1710a_s1_terminal.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "未设置或连不上则 skip", "虚构数据", "ASGI TestClient", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置或连不上则 skip", "虚构数据", "走 run_one", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}
@@ -109,6 +110,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_window_consumer_c2.py", "group": "serial_pg", "keywords": ["history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_window_fetch_c2.py", "group": "parallel", "keywords": ["window->batch_fetch.world", "tmp_path", "fake transport", "monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_finality.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 只读 SELECT", "未设置或连不上则 skip", "虚构数据", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_min_unit_t_view.py", "group": "parallel", "keywords": ["synthetic minute lots", "strict xfail pins t_view vwap unit bug", "no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_snapshot_impl_b.py", "group": "serial_pg", "keywords": ["b_db->daily_bars_t70_support._open_temp_db", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_db_metadata.py", "group": "parallel", "keywords": ["SQLAlchemy metadata read-only", "DDL compile only"], "unverified": false}
   - {"file": "tests/backend/unit/test_domain_portfolio_cov_t6.py", "group": "parallel", "keywords": ["autouse deny_network rejects socket.connect/create_connection", "app.domain.portfolio only", "synthetic data; no external resources"], "unverified": false}

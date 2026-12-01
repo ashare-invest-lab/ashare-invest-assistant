@@ -1,0 +1,146 @@
+"""A/B 端到端：入库按手、1m 读接口按股，同一份合成数据贯穿两段。
+
+只在 selfchecks.test_s2_owned_daily_bars.world 创建的一次性 PostgreSQL
+隔离库里写虚构夹具；其中的 daily_bars 直接 INSERT 仅用于测试，不是生产写入口。
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import insert, select, text
+
+from app.auth import deps
+from app.auth.sessions import SESSION_COOKIE, Session
+from app.config import Settings
+from app.db.tables.market import daily_bars, minute_bars
+from app.ingest.minute_bars_today import MinuteBar, _write_bars
+from app.main import create_app
+from selfchecks.test_b04_bars import MemorySessions
+from selfchecks.test_s2_owned_daily_bars import DAY, LID, NOW, OWNER, world
+
+CODE = "999991.SZ"
+PREVIOUS = DAY - dt.timedelta(days=1)
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+AT_0931 = dt.datetime.combine(DAY, dt.time(9, 31), BEIJING)
+
+
+def at(hour: int, minute: int, day: dt.date = DAY) -> dt.datetime:
+    return dt.datetime.combine(day, dt.time(hour, minute), BEIJING)
+
+
+def prepare(world: object) -> None:
+    with world.engine.begin() as conn:  # type: ignore[attr-defined]
+        conn.execute(
+            text(
+                "INSERT INTO market.securities (code, name) VALUES (:code, '合成股份') "
+                "ON CONFLICT (code) DO NOTHING"
+            ),
+            {"code": CODE},
+        )
+        conn.execute(
+            insert(daily_bars).values(
+                code=CODE,
+                trade_date=PREVIOUS,
+                adj_type="none",
+                open=Decimal("9.50"),
+                high=Decimal("9.60"),
+                low=Decimal("9.40"),
+                close=Decimal("9.50"),
+                volume=Decimal("100"),
+                amount=Decimal("950"),
+                pre_close=None,
+                is_suspended=False,
+                source="mairui",
+                source_licence_id=LID,
+                fetched_at=at(17, 20, PREVIOUS),
+            )
+        )
+
+
+def write_bar(world: object, *, lots: int, amount: int, price: int) -> None:
+    bar = MinuteBar(
+        CODE,
+        AT_0931,
+        {
+            "open": Decimal(price),
+            "high": Decimal(price),
+            "low": Decimal(price),
+            "close": Decimal(price),
+            "volume": Decimal(lots),
+            "amount": Decimal(amount),
+        },
+    )
+    with world.engine.begin() as conn:  # type: ignore[attr-defined]
+        written = _write_bars(conn, [bar], licence_id=LID, fetched_at=at(15, 5))
+    assert written == 1
+
+
+def read_via_http(world: object, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
+    app = create_app(settings)
+    store = MemorySessions({
+        "one": Session("synthetic", str(OWNER), "synthetic", NOW.isoformat()),
+    })
+    app.dependency_overrides[deps.get_engine] = lambda: world.engine  # type: ignore[attr-defined]
+    app.dependency_overrides[deps.get_session_store] = lambda: store
+    monkeypatch.setattr(
+        deps, "load_user", lambda _engine, uid: SimpleNamespace(id=uid, status="approved"),
+    )
+    with TestClient(app) as client:
+        client.cookies.set(SESSION_COOKIE, "one")
+        response = client.get(f"/api/v1/securities/{CODE}/bars?freq=1m&adjust=none&limit=240")
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("lots", "amount", "price", "shares", "avg"),
+    [
+        (1, 1000, 10, "100.0000", "10.0000"),
+        (10, 12000, 12, "1000.0000", "12.0000"),
+    ],
+)
+def test_ingest_to_read_api_uses_lots_then_shares(
+    world: object,
+    monkeypatch: pytest.MonkeyPatch,
+    lots: int,
+    amount: int,
+    price: int,
+    shares: str,
+    avg: str,
+) -> None:
+    prepare(world)
+    write_bar(world, lots=lots, amount=amount, price=price)
+    with world.engine.connect() as conn:  # type: ignore[attr-defined]
+        stored = conn.execute(
+            select(minute_bars.c.volume, minute_bars.c.amount).where(
+                minute_bars.c.code == CODE, minute_bars.c.ts == AT_0931,
+            )
+        ).one()
+    assert stored.volume == Decimal(lots)
+    assert stored.amount == Decimal(amount)
+
+    data = read_via_http(world, monkeypatch)
+    assert data["items"] == [
+        {
+            "t": AT_0931.isoformat(),
+            "open": f"{price}.0000",
+            "high": f"{price}.0000",
+            "low": f"{price}.0000",
+            "close": f"{price}.0000",
+            "pre_close": None,
+            "volume": shares,
+            "amount": f"{amount}.0000",
+            "avg_price": avg,
+            "is_final": False,
+        }
+    ]
+    assert data["pre_close"] == "9.5000"
+    assert data["data_status"] == "partial"
+    assert any("缺" in gap["message"] for gap in data["gaps"])
