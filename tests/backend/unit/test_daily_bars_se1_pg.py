@@ -24,6 +24,7 @@ from sqlalchemy import Engine, create_engine, insert, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
+from app.bj_offline_volume import market_of as real_market_of
 from app.cli import daily_bars_se1 as se1
 from app.config import Settings
 from app.db.tables.daily_bars import outbox
@@ -42,14 +43,26 @@ from app.workers import jobs
 
 DAY = dt.date(2026, 12, 1)
 NOW = dt.datetime(2026, 12, 1, 10, tzinfo=dt.UTC)
-CODE = "688000.SH"
+CODE = "999990.SH"
 OWNER, LICENCE, RECEIPT = (uuid.UUID(int=value) for value in (161, 162, 163))
 GRANT = daily_bars.DailyBarsGrant(
     OWNER, LICENCE, RECEIPT, NOW - dt.timedelta(hours=1), NOW + dt.timedelta(hours=1),
     "fictional SE1 digest",
 )
-BODY = """[{"t":"2026-12-01","code":"688000.SH","o":10,"h":12,"l":9,"c":10.25,
+BODY = """[{"t":"2026-12-01","code":"999990.SH","o":10,"h":12,"l":9,"c":10.25,
 "v":3.12,"a":3000,"sf":0}]"""
+
+
+def _allow_fictional_codes(monkeypatch: pytest.MonkeyPatch | None = None) -> None:
+    def market(code: str) -> str:
+        if code in {f"99999{i}" for i in range(6)}:
+            return "SH"
+        return real_market_of(code)
+
+    if monkeypatch is not None:
+        monkeypatch.setattr(daily_bars, "market_of", market)
+    else:
+        daily_bars.market_of = market
 
 
 def _isolated_url() -> URL | None:
@@ -126,6 +139,7 @@ def _seed(engine: Engine) -> None:
 
 
 def _run_child(name: str, root: Path, args: list[str]) -> int:
+    _allow_fictional_codes()
     url = _isolated_url()
     if url is None:
         raise ValueError("child requires the isolated SE1 test service")
