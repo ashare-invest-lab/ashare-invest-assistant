@@ -116,7 +116,7 @@
 
 ### 3.3 指标与信号（只用当日 mairui 分钟行）
 
-- VWAP：当日 09:30 起累计成交额 ÷ 累计成交量。
+- VWAP：当日 09:30 起累计成交额 ÷ 累计成交量。当日分钟的可见口径（含未定稿分钟）见 §3.8「当日部分的分钟可见口径」。
 - 偏离 dev_pct：(最新收盘 − VWAP) ÷ VWAP × 100，单位是**百分数**（T-A145 修订，见 §3.7 ②）。
 - 量比：口径与公式只在 §3.8 定义（T-A146）。历史不足 5 日时为空，并记 gap。
 - 信号：复用既有 signal_kind 里的 vwap_deviation 与 volume_spike（`SignalEvent`，经 `/signals`，不含动作建议）。阈值未验证，复测前只显示指标、不出信号。阈值数值不由本契约定，等研究员 T-R58 复测；未经验证前也不下发阈值字段（T-A145 修订，见 §3.7 ③）。
@@ -376,6 +376,67 @@
   - 不引入新的缓存时长参数。
   - 新增用例：`test_t_view_volume_ratio_null_not_cached`：Given 首次计算时历史不足、随后补齐 / Then 同一交易日内的下次请求得到非空量比。
 - 权属：本节只定口径。实现改动由后端 T-B134 续单完成，用例由测试 T-T78 复核。T-B134 的裁定把这 4 项分给了 T-A150，本单按 T-A149 §追加（11:50）先写入，T-A150 是否还需要由编排者定。
+
+**当日部分的分钟可见口径（G-BE-MIN-UNIT r6 架构裁定，2026-12-01；依据 `/workspace/team/reports/G-BE-MIN-UNIT.md` §13、§14）**
+- 背景：当日分钟入口写入时 `is_final` 固定为 false（#618@c15bff1b `src/backend/app/ingest/minute_bars_today.py:146`），仓库里没有任何把分钟写为 true 的应用路径或定稿作业。当日也按计算类只读 `is_final=true` 的话，盘中 vwap、dev_pct、量比三项会一直为空。G-REVIEW-MIN-UNIT r5（t986）的 `is_final` 过滤针对的是历史分母；终端分时（#602）作为展示类读取方，允许未定稿分钟（`intraday-ownership.md` §4 第 6 条）。
+- 适用范围：只覆盖 t_view 的**当日部分**，即 `/today` 持仓行 t_view 的 vwap、dev_pct，以及量比分子 V今。它们读取的是请求时北京当日（`trading_day` 为真）的分钟行。量比分母 V5、跟踪、回测、日报「当日分时摘要」以及其他计算类读取方都不在范围内，仍只读 `is_final=true`。
+- ① 历史部分维持严格口径（t986，不变）：
+  - 只读本人当前有效证书（`source_licence_id` 精确匹配）下 `is_final=true` 的分钟；
+  - 分母缓存键为（证书、代码、交易日）；
+  - 缺日列出，不以更早完整日顶替，不回退前一日（见上文「历史分母的选日与缺数」）。
+  - 未定稿的分钟视为不合格分钟，计入「历史分时缺 {YYYY-MM-DD} 共 {n} 根」中的 n。
+  - 已知后果：分钟定稿流程落地之前，生产环境的量比每天都为 null，并给出缺日 message。不靠放宽历史口径来解决；定稿流程另开单裁定（候选方案见 `/workspace/team/reports/G-DATA-AUTO-GAPFILL-MIN-HIST/is_final-assessment-draft.md`）。
+- ② 当日可见谓词，按以下顺序判定：
+  1. 证书：只读本人当前有效证书，精确匹配。没有有效证书时，沿用 `data_licence_unavailable`：不读分钟，不读写缓存。
+  2. 时点：`fetched_at <= now`，并且 `ts <= now`。
+  3. 修订：同一 `ts` 取最高可见 `revision`（`revision DESC, row_id DESC`），取出后再判定这一版能否使用：
+     - `is_final` 为 true 或 false 时可用，为 NULL 时不可用；
+     - 最高版不可用时，舍弃这一分钟，不回退到更低的 revision。
+  4. 抓取截止：令 L 为满足 1–2 的本人证书、本代码、当日分钟行中 `fetched_at` 的最大值。只使用 `ts <= L` 的分钟。
+     - 理由：`ts` 是分钟结束标签，入口不拒绝 `ts > fetched_at` 的行；供应商是否返回进行中的分钟未验证（T-B195 U8）。`ts > L` 的行是在该分钟走完之前抓到的，内容可能不全。
+     - 不按单行判定 `fetched_at >= ts`：同内容重抓时指纹命中，不增 revision（`intraday-ownership.md` §2.3），按单行判定会把内容其实已经完整的分钟永久排除。
+  5. 字段：close、volume、amount 任一为空的分钟，按现行实现不计入，本裁定不改。单位因子仍按同一可见集合判定（§3.7 ⑦「单位待核」不变）。
+- ③ 未定稿标记：
+  - 盘中（09:30–15:00）不加 gap，也不改 data_status。
+    - 理由：按本口径参与计算的都是已过结束时刻的分钟，as_of 已标出截止；常设一项 gap 会让 partial 成为常态，盖过真实缺数，而 §3.7 ③ 的达阈值提示要求 fresh。
+  - 15:00 以后，参与计算的当日分钟中只要有一根 `is_final=false`：
+    - gaps 加一项：key 为 `t_view`，reason 为 `not_yet_published`，message 为「今日分时尚未定稿，数值按盘中数据计算」；
+    - data_status 为 partial，数值照常给出。这项 partial 不表示缺值，前端照 §3.7 ⑥ 显示数值并附 GapNote；
+    - 全部为 true 时不加这项 gap。
+  - 不新增 TView 字段，不改 `/today` 响应结构。后端内部的 Bar 可以带上 `is_final`，供 build 判定。
+- ④ 缓存：
+  - 当日部分不缓存，每次请求都按 now 重读（#618@c15bff1b 的 `today_bars` 本来就没有缓存，保持现状）。
+  - 当日按本口径算出的结果，不得写入 `_HISTORY` 或任何跨请求缓存。`_HISTORY` 只存 ① 的严格历史结果，键为（证书、代码、交易日）。
+  - 不新增缓存时长参数。
+- ⑤ 收盘后与次日：
+  - 定稿流程以更高 revision 写入 true 之后，当日读取按 ② 第 3 条自动取到定稿版，③ 的 gap 随之消失，不需要另行重算。
+  - 次日该日转入历史部分，按 ① 严格判定：仍未定稿的分钟计为缺根，不因前一日曾按盘中口径显示过而放行。
+- ⑥ 空数据：
+  - 没有可用的当日分钟时（包括所有分钟的最高版都是 NULL，或全部 `ts > L`），沿用 §3.7 ⑥：pending 时为「今日分时拉取中」，unavailable 时为「今日分时数据未取到」。
+  - 不回退到前一交易日的分钟、日 K 或实时报价，也不回退更低的 revision。
+- ⑦ 与 #602 终端分时的一致性：
+  - 相同的四项：证书、时点、最高可见 revision、「false 可见、NULL 不可见」，与展示类读取方一致（#602 `src/backend/app/marketdata/owned_minute_read.py:77–114`）。
+  - 允许的差异：
+    - t_view 另加 ② 第 4 条的抓取截止，所以 t_view.as_of 可以早于终端分时的最后一根；
+    - #602 只取整分钟网格并排除停牌日，均价从首个缺根或缺量额的分钟起为空；t_view 跳过缺字段的分钟，仍计 VWAP（既有差异，本裁定不处理）。
+  - 当日分钟连续、齐全、单位可定，且全部 `ts <= L` 时，t_view.vwap 与 #602 在 as_of 那一根的 avg_price 由同一组分钟、同一单位因子求和得出：后者舍入到 2 位后须等于前者（§3.7 ⑧）。
+- ⑧ 归属：本条对计算类规则的放宽只限 t_view 当日部分，登记为 `intraday-ownership.md` §4 第 7 条。
+- ⑨ 验收用例：
+  - 共同要求：真实 PG，夹具读 `AIA_TEST_DATABASE_URL`，登记 serial_pg，CI JUnit 0 skip；代码只用 999991–999995.SH，不外呼。
+  - `test_t_view_today_uses_non_final_minutes`：Given 本人证书、当日 09:31–10:00 共 30 根 `is_final=false`，now 为 10:00:30 / Then vwap、dev_pct 非空，量比分子计入这 30 根，gaps 不含 `t_view` 未定稿项。
+  - `test_t_view_today_null_final_hidden_no_fallback`：Given 某分钟 rev0 为 true、rev1 为 NULL / Then 该分钟不计入，也不回退 rev0。
+  - `test_t_view_today_highest_revision_wins`：Given 某分钟 rev0 为 true、rev1 为 false 且量额不同 / Then 按 rev1 计。
+  - `test_t_view_today_fetch_cutoff`：Given 10:01 一根 `fetched_at` 为 10:00:30，其余各根最晚 `fetched_at` 也是 10:00:30，now 为 10:01:10 / Then as_of 为 10:00，10:01 不计入；再加一次抓取（`fetched_at` 10:01:30，写入 10:02 新行，10:01 指纹相同、不增 revision）后，在 now 为 10:01:40 时 10:01 计入。
+  - `test_t_view_today_other_or_expired_licence_hidden`：Given 他人证书（revision 更高）以及本人过期或删除证书的当日行 / Then 不可见；无有效证书时给 `data_licence_unavailable`。
+  - `test_t_view_post_close_not_final_gap`：Given now 为 15:30，当日分钟全为 false / Then 三项照常给出，gaps 含 `t_view`、`not_yet_published`、「今日分时尚未定稿，数值按盘中数据计算」，data_status 为 partial；Given 全部为 true（更高 revision）/ Then 不含该项；Given now 为 14:00、全为 false / Then 不含该项。
+  - `test_t_view_history_stays_final_only`：Given 过去 5 个候选日的分钟全为 false，当日全为 false / Then 量比为 null，message 列出 5 个缺日（各缺 240 根）；当日 vwap 非空。
+  - `test_t_view_today_not_cached_no_leak`：Given D 日 14:00 按未定稿分钟算出 t_view，再以 D+1 日 10:00 请求 / Then D 日在历史部分按缺根判定，`_HISTORY` 中没有任何由未定稿分钟算出的条目。
+  - `test_t_view_today_empty_no_fallback`：Given 有证书，当日无可用分钟，前一交易日有完整定稿分钟 / Then 三项为 null，gap 为 §3.7 ⑥ 的拉取中或未取到，不用前一日的数据。
+  - `test_t_view_vwap_matches_602_avg_price`：Given 同一夹具（连续 30 根、单位可定、全部 `ts <= L`，数值不存在二次舍入歧义）/ Then `/securities/{code}/bars?freq=1m` 在 as_of 那一根的 avg_price 舍入到 2 位后等于 t_view.vwap。
+- 落点：
+  - 后端 #618 续单：`today_bars` 把 `is_final IS TRUE` 改为 `IS NOT NULL`，并加 L 截止；Bar 带上 `is_final`；build 加 ③ 的收盘后 gap。`history_volumes` 与 `_HISTORY` 不变。
+  - #602 不改。
+  - 测试方按本条改写 t986 中的当日 `is_final` 用例。
 
 ### 3.6 压后
 
