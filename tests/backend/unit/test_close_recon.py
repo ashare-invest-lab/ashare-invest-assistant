@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -212,12 +213,14 @@ def test_first_check_and_recheck(
         "filled": [],
         "still_missing": [],
     }
-    assert caplog.messages == [
-        (
-            f"daily_bars_close_recon_gap trade_date={DAY} slot=17:40 user={str(OWNER)[:8]} "
-            "expected=8 present=6 missing=2"
-        )
-    ]
+    # CI 装有日志脱敏过滤器，纯数字的用户前缀会被替换为 ***（app.common.logging）。
+    (gap_log,) = caplog.messages
+    user = re.escape(str(OWNER)[:8])
+    assert re.fullmatch(
+        rf"daily_bars_close_recon_gap trade_date={DAY} slot=17:40 user=(?:{user}|\*\*\*) "
+        "expected=8 present=6 missing=2",
+        gap_log,
+    )
 
     add_bars(world, gap, at(17, 50))
     assert run(world, "19:00", at(19)) == 1
