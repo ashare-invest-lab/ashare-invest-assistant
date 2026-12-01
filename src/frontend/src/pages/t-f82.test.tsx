@@ -519,3 +519,68 @@ describe('T-F82 行情展示口径', () => {
     expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
   });
 });
+
+describe('G-REVIEW-573 裁定 1/3：个股无有效阈值时保留服务端状态', () => {
+  const row = TERMINAL_ROWS.find((item) => item.quote)!;
+  const quoteT = '2026-11-02T10:30:00+08:00';
+  const heartbeatAt = '2026-11-02T10:31:20+08:00';
+
+  function seedFreshQuote(qc: QueryClient) {
+    qc.setQueryData<QuoteItem>(['quotes', row.security_code], {
+      ...STALE_QUOTE_EXAMPLE.item,
+      security_code: row.security_code,
+      t: quoteT,
+      data_status: 'fresh',
+    });
+  }
+
+  function todaySnapshot(threshold?: unknown) {
+    const snapshot: Record<string, unknown> = {
+      account_id: null,
+      server_time: '2026-11-02T10:31:00+08:00',
+      trade_date: '2026-11-02',
+      session: 'morning',
+      market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+      focus: { items: [], more: false },
+      pending_plan_drafts: { items: [], more: false },
+      released_reasons: { items: [], more: false },
+      risk_flags: { items: [], more: false },
+      invalidations_today: { items: [], more: false },
+      daily_report: { date: '2026-11-02', status: 'not_yet' },
+      reconciliation: { status: 'not_started', as_of: null, diff_count: 0, important_count: 0 },
+      unread_notifications: 0,
+      alerts: { items: [], more: false },
+      plan_triggers: { items: [], more: false },
+      data_gaps: { items: [], more: false },
+      evidence: [],
+    };
+    if (threshold !== undefined) snapshot.stale_threshold_s = threshold;
+    return snapshot as unknown as TodayResponse;
+  }
+
+  it('裁定1：无任何聚合快照时，心跳后仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    seedFreshQuote(qc);
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+    expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+  });
+
+  it('裁定1：只有 Today 快照且未带阈值时，心跳后仍保留服务端 fresh', () => {
+    const qc = makeQueryClient(true);
+    qc.setQueryData<TodayResponse>(['today'], todaySnapshot());
+    seedFreshQuote(qc);
+    applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+    expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+  });
+
+  it.each([0, -1, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '30'])(
+    '裁定1+3：快照阈值 %s 无效时，心跳后仍保留服务端 fresh',
+    (threshold) => {
+      const qc = makeQueryClient(true);
+      qc.setQueryData<TodayResponse>(['today'], todaySnapshot(threshold));
+      seedFreshQuote(qc);
+      applyStreamEvent(qc, { id: '1', type: 'heartbeat', data: { at: heartbeatAt } });
+      expect(qc.getQueryData<QuoteItem>(['quotes', row.security_code])).toMatchObject({ data_status: 'fresh' });
+    },
+  );
+});

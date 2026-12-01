@@ -16,7 +16,7 @@ const securityCode = '999991.SH';
 const name = '虚构证券甲';
 const price = '12.34';
 
-function terminalResponse(ageMs: number, threshold: number | null | undefined) {
+function terminalResponse(ageMs: number, threshold: unknown) {
   const t = new Date(Date.parse(serverTime) - ageMs).toISOString();
   const row: TerminalRow = {
     security_code: securityCode,
@@ -87,6 +87,11 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
     { label: '缺阈值，30 秒的报价按过期显示', threshold: undefined, ageMs: 30_000, stale: true },
     { label: '阈值为 JSON null，10 秒的报价按过期显示', threshold: null, ageMs: 10_000, stale: true },
     { label: '阈值为 JSON null，30 秒的报价按过期显示', threshold: null, ageMs: 30_000, stale: true },
+    // G-REVIEW-573 裁定 3：非整数 / <1 / 非数值与缺字段同样按 stale。用 1 秒年龄，避免把 1.5 误当作有效阈值而显示「最新」。
+    { label: '裁定3：阈值为 0，1 秒的报价按过期显示', threshold: 0, ageMs: 1_000, stale: true },
+    { label: '裁定3：阈值为 1.5，1 秒的报价按过期显示', threshold: 1.5, ageMs: 1_000, stale: true },
+    { label: '裁定3：阈值为字符串 \"30\"，1 秒的报价按过期显示', threshold: '30', ageMs: 1_000, stale: true },
+    { label: '裁定3：阈值 1 是有效下限，恰好 1 秒不过期', threshold: 1, ageMs: 1_000, stale: false },
   ])('FE-1 $label', async ({ threshold, ageMs, stale }) => {
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(terminalResponse(ageMs, threshold))));
     render(
