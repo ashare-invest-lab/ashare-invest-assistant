@@ -477,7 +477,12 @@ jobs:
       - name: vitest
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: src/frontend
-        run: pnpm exec vitest run
+        run: pnpm exec vitest run --exclude src/pages/portfolio/t-f58.test.tsx
+      - name: vitest (t-f58)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: src/frontend
+        # Rendering the 201-trade fixture hit Vitest's 5 s default on a CI runner.
+        run: pnpm exec vitest run src/pages/portfolio/t-f58.test.tsx --testTimeout=10000
       - name: pnpm audit
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         working-directory: src/frontend
