@@ -15,6 +15,7 @@ from app.db.tables.licences import mairui_egress_limits as limits
 WINDOW = dt.timedelta(seconds=60)
 WINDOW_US = 60_000_000
 PROVIDER = "provider"
+HISTORY = "history"
 HISTORY_FULL_PREFIXES = (
     "/hsstock/history/full/",
     "/hsindex/history/full/",
@@ -27,6 +28,7 @@ class Slot:
     token: uuid.UUID
     admitted_at: dt.datetime
     scopes: tuple[str, ...]
+    quota_units: int = 1
 
 
 @dataclass(frozen=True)
@@ -40,23 +42,38 @@ def _clock(conn: Connection) -> dt.datetime:
     return cast(dt.datetime, conn.execute(select(func.clock_timestamp())).scalar_one())
 
 
-def _gap(per_minute: int) -> dt.timedelta:
-    return dt.timedelta(microseconds=(WINDOW_US + per_minute - 1) // per_minute)
+def _gap(per_minute: int, previous_units: int, current_units: int) -> dt.timedelta:
+    # Charging both ends of each gap (with one base unit shared) bounds every
+    # rolling interval, including one beginning on a multi-unit request.
+    units = previous_units + current_units - 1
+    return dt.timedelta(microseconds=(WINDOW_US * units + per_minute - 1) // per_minute)
 
 
-def _gaps(
+def _quota_policy(path: str) -> tuple[str | None, int]:
+    # T003 capability report §6. Match an operation segment, not similarly named routes.
+    family, separator, route = path.lstrip("/").partition("/")
+    if family != "factor" or not separator:
+        return None, 1
+    operation = route.split("/", 1)[0]
+    units = {
+        "batch": 10, "screen": 10, "all": 5, "history": 5,
+        "rank": 3, "top": 3, "percentile": 3,
+    }.get(operation, 1)
+    return (f"/factor/{operation}/" if units > 1 else None), units
+
+
+def _pacing_rates(
     licence_id: uuid.UUID, per_minute: int, path: str, *,
-    shared_per_minute: int, history_full_per_minute: int,
-) -> dict[str, dt.timedelta]:
-    gaps = {
-        PROVIDER: _gap(shared_per_minute),
-        f"licence:{licence_id}": _gap(min(per_minute, shared_per_minute)),
-    }
+    shared_per_minute: int, history_full_per_minute: int, history_per_minute: int | None,
+) -> dict[str, int]:
+    rates = {PROVIDER: shared_per_minute, f"licence:{licence_id}": per_minute}
+    if history_per_minute is not None:
+        rates[HISTORY] = history_per_minute
     for prefix in HISTORY_FULL_PREFIXES:
         if path.startswith(prefix):
-            gaps[prefix] = _gap(history_full_per_minute)
+            rates[prefix] = history_full_per_minute
             break
-    return gaps
+    return rates
 
 
 def pause(engine: Engine) -> Wait | None:
@@ -71,18 +88,20 @@ def pause(engine: Engine) -> Wait | None:
 
 def reserve(
     engine: Engine, licence_id: uuid.UUID, per_minute: int, path: str, *,
-    shared_per_minute: int, history_full_per_minute: int,
+    shared_per_minute: int, history_full_per_minute: int, history_per_minute: int | None = None,
 ) -> Slot | Wait:
     """Reserve immediately before the GET. Caller still holds the shared egress lease."""
-    gaps = _gaps(
+    quota_scope, units = _quota_policy(path)
+    rates = _pacing_rates(
         licence_id, per_minute, path, shared_per_minute=shared_per_minute,
-        history_full_per_minute=history_full_per_minute,
+        history_full_per_minute=history_full_per_minute, history_per_minute=history_per_minute,
     )
+    scopes = (*rates, quota_scope) if quota_scope is not None else tuple(rates)
     c = limits.c
     with engine.begin() as conn:
-        query = select(limits).where(c.scope.in_(gaps)).order_by(c.scope).with_for_update()
+        query = select(limits).where(c.scope.in_(scopes)).order_by(c.scope).with_for_update()
         rows = {row.scope: row for row in conn.execute(query)}
-        if missing := gaps.keys() - rows.keys():
+        if missing := set(scopes) - rows.keys():
             conn.execute(
                 insert(limits).values([{"scope": scope} for scope in sorted(missing)])
                 .on_conflict_do_nothing(index_elements=[c.scope])
@@ -95,19 +114,42 @@ def reserve(
             # gone, so wait a full window from the first observer of the crash.
             until = max(now + WINDOW, provider.paused_until or now)
             conn.execute(update(limits).where(c.scope == PROVIDER)
-                         .values(token=None, paused_until=until))
+                         .values(token=None, wire_charged=False, paused_until=until))
             return Wait(now, until, paused=True)
         if provider.paused_until is not None and provider.paused_until > now:
             return Wait(now, provider.paused_until, paused=True)
+        if any(units > rate for scope, rate in rates.items() if not scope.startswith("/")):
+            return Wait(now, now + WINDOW)
         earliest = max(
-            row.finished_at + gaps[scope] if row.finished_at is not None else now
+            row.finished_at + _gap(
+                rates[scope], row.last_quota_units, 1 if scope.startswith("/") else units,
+            )
+            if row.finished_at is not None else now
             for scope, row in rows.items()
+            if scope in rates
         )
         if earliest > now:
             return Wait(now, earliest)
         token = uuid.uuid4()
         conn.execute(update(limits).where(c.scope == PROVIDER).values(token=token))
-        return Slot(token, now, tuple(gaps))
+        return Slot(token, now, scopes, units)
+
+
+def mark_wire(engine: Engine, slot: Slot) -> None:
+    """Durably charge one attempted HTTP and its documented quota units before sending."""
+    c = limits.c
+    with engine.begin() as conn:
+        token, charged = conn.execute(
+            select(c.token, c.wire_charged).where(c.scope == PROVIDER).with_for_update()
+        ).one()
+        if token != slot.token or charged:
+            raise RuntimeError("egress_wire_charge_not_owned")
+        conn.execute(update(limits).where(c.scope.in_(slot.scopes)).values(
+            http_attempts=c.http_attempts + 1,
+            quota_units=c.quota_units + slot.quota_units,
+            last_quota_units=case((c.scope.startswith("/"), 1), else_=slot.quota_units),
+            wire_charged=(c.scope == PROVIDER),
+        ))
 
 
 def settle(engine: Engine, slot: Slot, *, stop_for: dt.timedelta | None = None) -> None:
@@ -118,7 +160,7 @@ def settle(engine: Engine, slot: Slot, *, stop_for: dt.timedelta | None = None) 
         if owner != slot.token:
             raise RuntimeError("egress_slot_ownership_lost")
         now = max(slot.admitted_at, _clock(conn))
-        values: dict[str, object] = {"finished_at": now, "token": None}
+        values: dict[str, object] = {"finished_at": now, "token": None, "wire_charged": False}
         if stop_for is not None:
             values["paused_until"] = case((c.scope == PROVIDER, now + stop_for))
         conn.execute(update(limits).where(c.scope.in_(slot.scopes)).values(**values))

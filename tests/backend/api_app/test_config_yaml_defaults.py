@@ -507,7 +507,9 @@ def test_repo_yaml_equals_plan_defaults(name):
     expected = snap(name)
     if name == "ingest":
         # 0435 and 0450 update runtime limits; the plan snapshot remains historical.
-        expected["licences"].update(shared_per_minute=5000, history_full_per_minute=60)
+        expected["licences"].update(
+            shared_per_minute=5000, history_per_minute=3000, history_full_per_minute=60,
+        )
         expected["licences"]["tier_per_minute"]["diamond"] = 5000
     diffs = diff_paths(got, expected)
     if _only_v029_keys(name, diffs):

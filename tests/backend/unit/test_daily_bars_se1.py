@@ -178,6 +178,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
         uuid.uuid4(), NOW, (),
     ))
+    monkeypatch.setattr(egress.pacing, "mark_wire", lambda *_args: None)
     monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
     monkeypatch.setattr(netguard, "egress_window", Mock(return_value=nullcontext()))

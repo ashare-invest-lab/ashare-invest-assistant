@@ -16,8 +16,12 @@ def upgrade() -> None:
         sa.Column("finished_at", sa.DateTime(timezone=True)),
         sa.Column("paused_until", sa.DateTime(timezone=True)),
         sa.Column("token", sa.Uuid()),
+        sa.Column("wire_charged", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("http_attempts", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
+        sa.Column("quota_units", sa.BigInteger(), nullable=False, server_default=sa.text("0")),
+        sa.Column("last_quota_units", sa.Integer(), nullable=False, server_default=sa.text("1")),
         sa.CheckConstraint(
-            "scope = 'provider' OR (paused_until IS NULL AND token IS NULL)",
+            "scope = 'provider' OR (paused_until IS NULL AND token IS NULL AND NOT wire_charged)",
             name=op.f("ck_mairui_egress_limits_provider_pause_and_token"),
         ),
         schema="ops",

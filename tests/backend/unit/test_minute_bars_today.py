@@ -114,6 +114,7 @@ def fake_cli_egress(monkeypatch: pytest.MonkeyPatch, engine: Engine) -> FakeEgre
     monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
         uuid.uuid4(), NOW, (),
     ))
+    monkeypatch.setattr(egress.pacing, "mark_wire", lambda *_args: None)
     monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     credential = Mock(return_value="")
     monkeypatch.setattr(daily_lists, "credential", credential)

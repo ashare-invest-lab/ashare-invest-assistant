@@ -29,7 +29,9 @@ from tests.backend.unit.test_daily_bars_consumer_c2 import (
 
 def dispatch_core():
     core = Mock()
-    core.cfg = SimpleNamespace(shared_per_minute=5000, history_full_per_minute=60)
+    core.cfg = SimpleNamespace(
+        shared_per_minute=5000, history_per_minute=3000, history_full_per_minute=60,
+    )
     core.licences = {GRANT.licence_id: SimpleNamespace(bucket=SimpleNamespace(per_minute=5000))}
     core.next_call.side_effect = lambda _: SimpleNamespace(
         licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1])

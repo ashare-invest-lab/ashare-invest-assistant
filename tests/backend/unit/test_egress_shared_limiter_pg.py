@@ -36,6 +36,7 @@ HISTORY = "/hsstock/history/999991.SH/d/n/"
 FULL = "/hsstock/history/full/999991.SH/"
 INDEX_FULL = "/hsindex/history/full/999992.SH/"
 REALTIME = "/hsrl/ssjy_more/999991.SH/"
+FACTOR_BATCH = "/factor/batch/"
 OTHER_USER, OTHER_LICENCE = uuid.UUID(int=8102), uuid.UUID(int=8103)
 MICROSECOND = dt.timedelta(microseconds=1)
 SLOT = dt.timedelta(milliseconds=12)
@@ -128,7 +129,10 @@ def test_competing_certificate_counts_and_cold_start_peak(shared, capsys):
             }
             with egress.single_egress(engines[0]) as issued:
                 assert issued is not None
-                ticket = limiter.reserve(engines[0], owners[actor], 5000, CALENDAR, **config)
+                ticket = limiter.reserve(
+                    engines[0], owners[actor], 5000, CALENDAR, **config,
+                    history_per_minute=world.core.cfg.history_per_minute if actor == 0 else None,
+                )
                 assert isinstance(ticket, limiter.Slot)
                 sends.append((world.clock, actor))
                 limiter.settle(engines[0], ticket)
@@ -161,9 +165,65 @@ def test_competing_certificate_counts_and_cold_start_peak(shared, capsys):
     assert min(right - left for left, right in zip(times, times[1:], strict=False)) == SLOT
     counts = [sum(actor == i for _, actor in sends) for i in range(2)]
     assert counts == [2501, 2500]
+    assert sum(actor == 0 and stamp < NOW + limiter.WINDOW for stamp, actor in sends) <= 3000
     with capsys.disabled():
         print(f"synthetic sends={len(times)} first_1s={cold_first_second} "
               f"rolling_60s_max={rolling_max} actor_counts={counts} request_5001_before_expiry=denied")
+
+
+def test_history_request_3001_yields_while_routine_still_has_capacity(shared, capsys):
+    world = shared
+    config = dict(shared_per_minute=5000, history_per_minute=3000, history_full_per_minute=60)
+    history_gap = dt.timedelta(milliseconds=20)
+    with egress.single_egress(world.engine) as lease:
+        assert lease is not None
+        for index in range(3000):
+            world.clock = NOW + index * history_gap
+            slot = limiter.reserve(world.engine, GRANT.licence_id, 5000, HISTORY, **config)
+            assert isinstance(slot, limiter.Slot)
+            limiter.mark_wire(world.engine, slot)
+            limiter.settle(world.engine, slot)
+
+        world.clock = NOW + limiter.WINDOW - MICROSECOND
+        with pytest.raises(egress.EgressDenied, match="shared_rate_limited") as too_early:
+            _run(world, lease=lease, path=HISTORY, priority=Priority.P2, other=True)
+        assert too_early.value.until == NOW + limiter.WINDOW
+        assert _run(world, lease=lease, priority=Priority.P1, other=True).signal == Signal.OK
+        assert len(world.calls) == 1
+        with world.engine.connect() as conn:
+            rows = dict(conn.execute(select(
+                mairui_egress_limits.c.scope,
+                mairui_egress_limits.c.http_attempts,
+            )).all())
+        assert rows[limiter.HISTORY] == 3000 and rows[limiter.PROVIDER] == 3001
+    with capsys.disabled():
+        print("history_60s=3000 request_3001_before_expiry=denied routine_after_denial=sent")
+
+
+def test_weighted_wire_keeps_distinct_http_and_quota_counts(shared):
+    world = shared
+    world.core.cfg = world.core.cfg.model_copy(update={"shared_per_minute": 9})
+    with pytest.raises(egress.EgressDenied, match="shared_rate_limited"):
+        _run(world, path=FACTOR_BATCH)
+    assert world.calls == []
+
+    world.core.cfg = world.core.cfg.model_copy(update={"shared_per_minute": 10})
+    assert _run(world, path=FACTOR_BATCH).signal == Signal.OK
+    world.clock = NOW + limiter.WINDOW - MICROSECOND
+    with pytest.raises(egress.EgressDenied, match="shared_rate_limited"):
+        _run(world, other=True)
+    world.clock += MICROSECOND
+    assert _run(world, other=True).signal == Signal.OK
+    with world.engine.connect() as conn:
+        counts = {
+            scope: (http, units) for scope, http, units in conn.execute(select(
+                mairui_egress_limits.c.scope, mairui_egress_limits.c.http_attempts,
+                mairui_egress_limits.c.quota_units,
+            ))
+        }
+    assert counts[limiter.PROVIDER] == (2, 11)
+    assert counts[FACTOR_BATCH] == (1, 10)
+    assert len(world.calls) == 2
 
 
 def test_full_egress_fake_wire_first_second(shared):
@@ -296,6 +356,9 @@ def test_pause_raised_by_last_presend_check_sends_zero(shared):
     with pytest.raises(egress.EgressDenied, match="shared_pause"):
         _run(world, before_send=lambda: world.redis.set(PAUSE_KEY, "1"))
     assert world.calls == [] and world.redis.exists(PAUSE_KEY) == 1
+    with world.engine.connect() as conn:
+        assert conn.scalar(select(mairui_egress_limits.c.http_attempts)
+                           .where(mairui_egress_limits.c.scope == limiter.PROVIDER)) == 0
 
 
 def _process_send(url, root, when, result, linger=False, crash=False):
@@ -374,6 +437,12 @@ def test_independent_process_contention_and_restart_preserve_allowance(shared, m
         assert [_read(after), _read(after)] == ["wire", "settled"]
         resumed.join(5)
         assert resumed.exitcode == 0
+        with world.engine.connect() as conn:
+            counted = conn.execute(
+                select(mairui_egress_limits.c.http_attempts, mairui_egress_limits.c.quota_units)
+                .where(mairui_egress_limits.c.scope == limiter.PROVIDER)
+            ).one()
+        assert counted == (3, 3)
     finally:
         for process in procs:
             if process.is_alive():

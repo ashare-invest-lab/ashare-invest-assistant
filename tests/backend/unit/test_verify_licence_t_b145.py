@@ -54,6 +54,7 @@ def world(monkeypatch: pytest.MonkeyPatch, tmp_path) -> SimpleNamespace:
     monkeypatch.setattr(eg.pacing, "reserve", lambda *_args, **_kwargs: eg.pacing.Slot(
         uuid.uuid4(), NOW, (),
     ))
+    monkeypatch.setattr(eg.pacing, "mark_wire", lambda *_args: None)
     monkeypatch.setattr(eg.pacing, "settle", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(eg.ng, "egress_window", lambda *_a, **_kw: nullcontext())
     monkeypatch.setattr(vl, "single_egress", lambda _engine: nullcontext(object()))

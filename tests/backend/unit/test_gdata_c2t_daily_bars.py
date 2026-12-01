@@ -244,6 +244,7 @@ def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
     monkeypatch.setattr(egress.pacing, "reserve", lambda *_args, **_kwargs: egress.pacing.Slot(
         GRANT.licence_id, NOW, (),
     ))
+    monkeypatch.setattr(egress.pacing, "mark_wire", lambda *_args: None)
     monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
     transport = Mock(return_value=(200, []))
     egress.mairui_get(

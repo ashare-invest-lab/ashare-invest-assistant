@@ -33,6 +33,7 @@ on_demand:
   priority: p1_daily
 licences:                       # T-A07 每用户证书（2.1B）
   shared_per_minute: 5000        # 0435：所有证书共用滚动 60 秒上限
+  history_per_minute: 3000      # 0500：共享窗口内历史补采的首档
   history_full_per_minute: 60    # 官方 api-347/348/349：完整历史分时
   tier_per_minute:              # 各档位默认每证书每分钟上限；钻石按 0435
     diamond: 5000

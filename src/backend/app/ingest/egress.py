@@ -576,6 +576,7 @@ def _persist_pause(
 def _wait_for_slot(
     engine: Engine, licence_id: uuid.UUID, per_minute: int, path: str,
     check: Callable[[], None], *, shared_per_minute: int, history_full_per_minute: int,
+    history_per_minute: int | None,
 ) -> pacing.Slot:
     deadline = time.monotonic() + MAX_SLOT_WAIT_S
     while True:
@@ -584,6 +585,7 @@ def _wait_for_slot(
             slot = pacing.reserve(
                 engine, licence_id, per_minute, path, shared_per_minute=shared_per_minute,
                 history_full_per_minute=history_full_per_minute,
+                history_per_minute=history_per_minute,
             )
         except SQLAlchemyError:
             raise EgressDenied("shared_limiter_unavailable") from None
@@ -762,7 +764,11 @@ def mairui_get(
                 before_send()
             check_gates()
             _check_operator_pause(required=transport is _https_get)
-        except (redis.RedisError, ConfigError):
+            if slot is None:
+                raise EgressDenied("shared_limiter_unavailable")
+            pacing.mark_wire(engine, slot)
+            check_gates()
+        except (SQLAlchemyError, redis.RedisError, ConfigError):
             raise _BeforeRequestError from EgressDenied("shared_limiter_unavailable")
         except Exception as exc:
             raise _BeforeRequestError from exc
@@ -778,6 +784,9 @@ def mairui_get(
                         engine, licence_id, core.licences[licence_id].bucket.per_minute,
                         path, check_wire, shared_per_minute=core.cfg.shared_per_minute,
                         history_full_per_minute=core.cfg.history_full_per_minute,
+                        history_per_minute=(
+                            core.cfg.history_per_minute if priority == Priority.P2 else None
+                        ),
                     )
                 except Exception as exc:
                     raise _BeforeRequestError from exc

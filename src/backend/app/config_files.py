@@ -257,6 +257,7 @@ class IngestLicences(_Strict):
 
     tier_per_minute: IngestTierPerMinute
     shared_per_minute: Annotated[int, Field(gt=0, le=6000)] = 5000
+    history_per_minute: Annotated[int, Field(gt=0, le=6000)] = 3000
     history_full_per_minute: Annotated[int, Field(gt=0, le=60)] = 60
     diamond_after_expiry_per_day: PosInt
     per_licence_max_concurrency: PosInt

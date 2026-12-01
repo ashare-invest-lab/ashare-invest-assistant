@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import CheckConstraint, Column, Index, Table, column, table, text
+from sqlalchemy import BigInteger, CheckConstraint, Column, Index, Table, column, table, text
 from sqlalchemy.dialects.postgresql import BYTEA, UUID
 from sqlalchemy.types import Boolean, Date, DateTime, Integer, Text, TypeEngine
 
@@ -184,8 +184,12 @@ mairui_egress_limits = Table(
     ts("finished_at"),
     ts("paused_until"),
     uuid_col("token"),
+    boolean("wire_charged", nullable=False, server_default=text("false")),
+    Column("http_attempts", BigInteger, nullable=False, server_default=text("0")),
+    Column("quota_units", BigInteger, nullable=False, server_default=text("0")),
+    integer("last_quota_units", nullable=False, server_default=text("1")),
     CheckConstraint(
-        "scope = 'provider' OR (paused_until IS NULL AND token IS NULL)",
+        "scope = 'provider' OR (paused_until IS NULL AND token IS NULL AND NOT wire_charged)",
         name="provider_pause_and_token",
     ),
     schema=OPS,
