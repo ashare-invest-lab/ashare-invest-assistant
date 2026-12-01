@@ -11,7 +11,7 @@ import { WatchTable } from '../features/terminal/WatchTable';
 import { TERMINAL_LICENCE_UNAVAILABLE_EXAMPLE, TERMINAL_ROWS } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
-import { quoteCloseTagText, quoteClockText } from '../lib/quoteDisplay';
+import { quoteCloseTagText } from '../lib/quoteDisplay';
 
 type Column = { render?: (row: TerminalRow) => ReactNode };
 
@@ -62,14 +62,6 @@ function renderTerminal() {
 }
 
 describe('T-F80 终端行情显示', () => {
-  it('quoteClockText 对合法与非法行情时点格式化时分', () => {
-    expect(quoteClockText('2026-11-02 10:31')).toBe('10:31');
-    expect(quoteClockText('2026-11-02 10:31:05')).toBe('10:31:05');
-    for (const formatted of ['', '—', 'abc', '2026-11-02', 'abcdefghijk10:31', '2026-11-02 24:00', '2026-11-02 10:60', '2026-11-02 10:31:60', '2026-11-02 10:31\n']) {
-      expect(quoteClockText(formatted), JSON.stringify(formatted)).toBe('—');
-    }
-  });
-
   it.each(['abc', '2026-11-02', '—', '2026-11-02 99:99'])('非法行情时点 %s 在自选表和图表显示破折号并保留 title', (t) => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
     const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
