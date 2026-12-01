@@ -219,13 +219,16 @@ def test_q2_response_is_written_to_owned_quotes_snapshot(
 
     coverage_logs = [message for message in caplog.messages if message.startswith("实时行情代码")]
     if len(returned_codes) < len(CODES):
-        assert len(coverage_logs) == 1
-        assert coverage_logs[0].startswith("实时行情代码部分覆盖 requested=2 rows=1 matched=1")
-        assert "coverage=1" in coverage_logs[0]
+        assert coverage_logs == [
+            f"实时行情代码部分覆盖 batch_id={batch_id} requested=2 rows=1 matched=1 "
+            "dm_missing=0 dm_format=0 unmatched=0 duplicate=0 coverage=1 "
+            "form_digits=1 form_suffix=0 form_prefix=0 form_other=0"
+        ]
     else:
         assert coverage_logs == []
+    log_text = caplog.text.replace(f"batch_id={batch_id}", "")
     for code in CODES:
-        assert code.split(".", 1)[0] not in caplog.text
+        assert code.split(".", 1)[0] not in log_text
     assert str(owner) not in caplog.text
     assert synthetic_placeholder not in caplog.text
     assert json.dumps(body) not in caplog.text

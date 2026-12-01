@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from inspect import Parameter, signature
 from pathlib import Path
@@ -55,15 +56,17 @@ _TIMESTAMP_TEXT = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
 _LOCAL_TIMESTAMP_TEXT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}")
+_CODE_GAP_REASONS = ("dm_missing", "dm_format", "unmatched", "duplicate", "coverage")
 
 # 出处：T003 §1 与 T-B195 U8 Q2 实测映射登记，实测键优先于兼容键。
-# t 无时区时按 Asia/Shanghai 解释为约定，尚未验证；volume、停牌、涨跌停也未验证。
+# t 无时区时按 Asia/Shanghai 解释为约定，尚未验证。
+# volume、停牌、涨跌停暂不映射，保持 null。
 REALTIME_FIELD_MAP: Final[Mapping[str, tuple[str, ...]]] = {
     "code": ("dm",),
     "ts": ("t", "ts"),
     "price": ("p", "price"),
     "pct_change": ("pc", "pct_change"),
-    "volume": ("volume",),
+    "volume": (),
     "amount": ("cje", "amount"),
     "is_suspended": (),
     "limit_up": (),
@@ -172,13 +175,13 @@ def _match_response_code(
     return code if exchange is None or code.partition(".")[2] == exchange else None
 
 
-def _normalise_rows(
-    requested: Sequence[str], rows: Iterable[Mapping[str, object]], fetched_at: dt.datetime
-) -> list[dict[str, object]]:
+def _match_response_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]]
+) -> tuple[dict[str, Mapping[str, object]], dict[str, int]]:
     requested_by_digits: dict[str, list[str]] = {}
     for code in requested:
         requested_by_digits.setdefault(code.split(".", 1)[0], []).append(code)
-    reasons = {"dm_missing": 0, "dm_format": 0, "unmatched": 0, "duplicate": 0, "coverage": 0}
+    reasons = dict.fromkeys(_CODE_GAP_REASONS, 0)
     forms = {"form_digits": 0, "form_suffix": 0, "form_prefix": 0, "form_other": 0}
     matched: dict[str, Mapping[str, object]] = {}
     seen: set[str] = set()
@@ -214,18 +217,17 @@ def _normalise_rows(
         matched[dm_code] = row
 
     reasons["coverage"] = len(set(requested) - matched.keys())
-    if not matched or any(reasons.values()):
-        log.warning(
-            "%s requested=%d rows=%d matched=%d %s",
-            "实时行情代码部分覆盖" if matched else "实时行情代码校验失败",
-            len(requested),
-            sum(forms.values()),
-            len(matched),
-            " ".join(f"{key}={count}" for key, count in {**reasons, **forms}.items()),
-        )
-    if not matched:
-        raise RealtimeCollectionStoppedError("realtime_code_invalid")
+    counts = {
+        "requested": len(requested),
+        "rows": sum(forms.values()),
+        "matched": len(matched),
+        **reasons,
+        **forms,
+    }
+    return matched, counts
 
+
+def _assemble_rows(matched: Mapping[str, Mapping[str, object]]) -> list[dict[str, object]]:
     # 只对通过代码校验的记录处理时间戳和行情字段。
     output: list[dict[str, object]] = []
     for code, row in matched.items():
@@ -248,6 +250,32 @@ def _normalise_rows(
             }
         )
     return output
+
+
+def _match_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]]
+) -> tuple[list[dict[str, object]], dict[str, int]]:
+    matched, counts = _match_response_rows(requested, rows)
+    return _assemble_rows(matched), counts
+
+
+def _log_code_counts(counts: Mapping[str, int], *, batch_id: str | None = None) -> None:
+    heading = "实时行情代码部分覆盖" if counts["matched"] else "实时行情代码校验失败"
+    details = " ".join(f"{key}={count}" for key, count in counts.items())
+    if batch_id is not None:
+        details = f"batch_id={batch_id} {details}"
+    log.warning("%s %s", heading, details)
+
+
+def _normalise_rows(
+    requested: Sequence[str], rows: Iterable[Mapping[str, object]], fetched_at: dt.datetime
+) -> list[dict[str, object]]:
+    matched, counts = _match_response_rows(requested, rows)
+    if not matched or any(counts[reason] for reason in _CODE_GAP_REASONS):
+        _log_code_counts(counts)
+    if not matched:
+        raise RealtimeCollectionStoppedError("realtime_code_invalid")
+    return _assemble_rows(matched)
 
 
 def _validate_response(
@@ -560,6 +588,7 @@ def collect_realtime_quotes(
     if engine is None:
         raise ValueError("engine is required for a live realtime collection")
     fetched_rows: list[dict[str, object]] = []
+    counts: Counter[str] = Counter()
     for group in _chunks(codes, MAX_CODES_PER_REQUEST):
         request_stamp = _now(read_clock())
         request_clock = _open_clock(conn, settings, request_stamp)
@@ -591,20 +620,26 @@ def collect_realtime_quotes(
             stop=stop,
             halt=halt_path,
         )
+        rows, group_counts = _match_rows(group, _validate_response(status, body, halt=halt_path))
+        counts.update(group_counts)
         fetched_rows.extend(
             {
                 **row,
                 "source_licence_id": request_licence,
                 "fetched_at": request_stamp,
             }
-            for row in _normalise_rows(
-                group, _validate_response(status, body, halt=halt_path), request_stamp
-            )
+            for row in rows
         )
+    if not fetched_rows:
+        _log_code_counts(counts, batch_id="-")
+        raise RealtimeCollectionStoppedError("realtime_code_invalid")
     if stop.is_file() or halt_path.is_file():
         raise RealtimeCollectionStoppedError("STOP_or_halt_present")
+    batch_id = uuid.uuid4()
+    if any(counts[reason] for reason in _CODE_GAP_REASONS):
+        _log_code_counts(counts, batch_id=str(batch_id))
     with engine.begin() as write_conn:
-        return _write_rows(write_conn, fetched_rows, uuid.uuid4())
+        return _write_rows(write_conn, fetched_rows, batch_id)
 
 
 def realtime_quotes_task(

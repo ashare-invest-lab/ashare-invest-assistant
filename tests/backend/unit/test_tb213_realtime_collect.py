@@ -316,7 +316,8 @@ def test_normalization_preserves_snapshot_fields_and_timestamp() -> None:
     )
     assert rows[0]["source"] == "mairui"
     assert rows[0]["ts"] == dt.datetime(2030, 6, 11, 2, tzinfo=dt.UTC)
-    assert rows[0]["volume"] == "100"
+    # #563 评审 B3：契约 U8 Q2 volume 暂不映射，保持 null
+    assert rows[0]["volume"] is None
     assert rows[0]["is_suspended"] is None
     assert rows[0]["limit_up"] is None
     assert rows[0]["limit_down"] is None
