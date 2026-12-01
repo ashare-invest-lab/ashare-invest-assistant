@@ -16,6 +16,7 @@ dependencies = [
     "argon2-cffi>=23.1",
     "cryptography>=44",
     "python-multipart>=0.0.18",
+    "pyarrow==21.0.0",
     "pypinyin==0.55.0",
 ]
 
