@@ -8,6 +8,7 @@ from collections.abc import Callable
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
+from app.cli.daily_bars_gaps import main as daily_bars_gaps_main
 from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
 from app.cli.daily_bars_se1 import main as daily_bars_se1_main
@@ -26,6 +27,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "daily-bars-backfill": daily_bars_backfill_main,
     "minute-bars-backfill": minute_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
+    "daily-bars-gaps": daily_bars_gaps_main,
     "daily-bars-se1": daily_bars_se1_main,
     "daily-bars-halt-clear": daily_bars_halt_clear_main,
     "cards-import": cards_import_main,
@@ -49,8 +51,13 @@ def main(argv: list[str] | None = None) -> int:
             "--date YYYY-MM-DD [--apply --max-calls N [--licence-id UUID]]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
+            "      python -m app.cli daily-bars-gaps [--days X] [--format json|md|both]\n"
             "      python -m app.cli daily-bars-se1 --code <6位>.SH|SZ --trade-date YYYY-MM-DD "
             "[--receipt-dir DIR] [--apply]\n"
+            "      python -m app.cli daily-bars-halt-clear --approval ID "
+            "[--scope listed|routine] [--id UUID]（默认只读）\n"
+            "      python -m app.cli daily-bars-halt-clear --approval ID "
+            "[--scope listed|routine] --apply --id UUID（仅一个 --id）\n"
             "      python -m app.cli daily-bars-import-tdx --root <dir> --audit-dir <dir> "
             "--until YYYY-MM-DD [--from YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli intraday-bars-import-tdx --kind lc1|lc5 --root <dir> "
