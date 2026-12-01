@@ -26,7 +26,10 @@ from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
+    holdings,
     import_batches,
+    opening_positions,
+    trades,
 )
 from app.db.tables.licences import VIEW_COLUMNS, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
@@ -34,6 +37,7 @@ from app.db.tables.realtime import daily_reports, pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
+from app.importing.pipeline import rebuild_holdings
 from app.marketdata import daily_snapshot
 from app.reports import comparison, dimensions, service
 from app.schemas.enums import Dimension
@@ -534,3 +538,294 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
         assert body["account"]["pnl_day"] is None
         assert day_gaps == ["部分持仓缺少当日收盘价，日盈亏不计算。"]
         calculate.assert_not_called()
+
+
+BROKER_BASE_DAY = dt.date(2019, 12, 31)
+BROKER_BASE_AT = dt.datetime.combine(BROKER_BASE_DAY, dt.time(17, 20), daily_snapshot.BEIJING)
+
+
+def record_broker_snapshot(
+    conn: Connection,
+    account_id: uuid.UUID,
+    version: int,
+    stamp: dt.datetime,
+    cash: int | None,
+    positions: dict[str, int | None],
+) -> None:
+    batch_id = conn.execute(
+        insert(import_batches)
+        .values(user_id=OWNER, account_id=account_id, kind="positions", status="committed")
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    snapshot_id = conn.execute(
+        insert(broker_position_snapshots)
+        .values(
+            account_id=account_id,
+            import_batch_id=batch_id,
+            version_no=version,
+            cash_balance=cash,
+            as_of=stamp,
+            created_at=stamp,
+        )
+        .returning(broker_position_snapshots.c.id)
+    ).scalar_one()
+    for code, qty in positions.items():
+        conn.execute(
+            insert(broker_position_snapshot_items).values(
+                snapshot_id=snapshot_id, security_code=code, quantity=qty, broker_cost_price=9
+            )
+        )
+
+
+@pytest.fixture
+def broker_pnl_world(world: Connection) -> tuple[uuid.UUID, uuid.UUID]:
+    account_id = world.execute(
+        insert(accounts).values(user_id=OWNER, name="虚构账户").returning(accounts.c.id)
+    ).scalar_one()
+    holiday = DAY - dt.timedelta(days=1)
+    world.execute(
+        insert(trading_calendar),
+        [{"date": BROKER_BASE_DAY, "is_open": True}, {"date": holiday, "is_open": False}],
+    )
+    # 虚构 A 股日线，仅供隔离测试库核对昨收口径。
+    world.execute(
+        insert(daily_bars).values(
+            code=CODES[0],
+            trade_date=BROKER_BASE_DAY,
+            open=10,
+            high=10,
+            low=10,
+            close=10,
+            volume=100,
+            source="mairui",
+            source_licence_id=LICENCE,
+            is_suspended=False,
+            fetched_at=BROKER_BASE_AT,
+        )
+    )
+    cash_batch_id = world.execute(
+        insert(import_batches)
+        .values(
+            user_id=OWNER,
+            account_id=account_id,
+            kind="cash_movements",
+            status="committed",
+            coverage_from=holiday,
+            coverage_to=DAY,
+            coverage_source="declared",
+        )
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    return account_id, cash_batch_id
+
+
+@pytest.mark.parametrize(
+    ("side", "code", "base_qty", "trade_price", "stamp_tax", "cash", "assets", "pnl"),
+    [
+        # 买 B 后现金 5000 - 10×100 - 5 = 3995，今值 3995 + 11×200 = 6195。
+        # 盈亏 (11-10)×100 + (11-10)×100 - 5 = 195。
+        ("buy", CODES[2], 100, 10, 0, 3995, "6195.00", "195.00"),
+        # 卖 A 后现金 5000 + 12×100 - 5 - 1 = 6194，今值 6194 + 11×100 = 7294。
+        # 盈亏 (11-10)×100 + (12-10)×100 - 6 = 294。
+        ("sell", CODES[0], 200, 12, 1, 6194, "7294.00", "294.00"),
+    ],
+    ids=["buy", "sell"],
+)
+def test_report_broker_pnl_day_with_trade(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    side: str,
+    code: str,
+    base_qty: int,
+    trade_price: int,
+    stamp_tax: int,
+    cash: int,
+    assets: str,
+    pnl: str,
+) -> None:
+    account_id, _ = broker_pnl_world
+    record_broker_snapshot(world, account_id, 1, BROKER_BASE_AT, 5000, {CODES[0]: base_qty})
+    world.execute(
+        insert(opening_positions).values(
+            account_id=account_id,
+            security_code=CODES[0],
+            quantity=base_qty,
+            cost_price=9,
+            as_of_date=BROKER_BASE_DAY,
+        )
+    )
+    world.execute(
+        insert(trades).values(
+            user_id=OWNER,
+            account_id=account_id,
+            security_code=code,
+            side=side,
+            quantity=100,
+            price=trade_price,
+            commission=5,
+            stamp_tax=stamp_tax,
+            cash_balance_after=cash,
+            trade_date=DAY,
+            traded_at=at(10, 0),
+            created_at=at(10, 1),
+            source="manual",
+        )
+    )
+    rebuild_holdings(world, account_id)
+    # 重放默认盖上执行时钟，夹具将重建时间固定在历史日报可见范围内。
+    world.execute(
+        update(holdings).where(holdings.c.account_id == account_id).values(rebuilt_at=at(10, 1))
+    )
+    body = report_body(world)
+    assert Decimal(body["account"]["cash"]) == Decimal(cash)
+    assert body["account"]["total_assets"] == assets
+    assert body["account"]["pnl_day"] == pnl
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+
+
+@pytest.mark.parametrize(
+    ("kind", "amount", "cash", "assets", "pnl"),
+    [
+        # 入金后现金 15000，盈亏 (15000 + 11×100) - (5000 + 10×100) - 10000 = 100。
+        ("deposit", 10000, 15000, "16100.00", "100.00"),
+        # pnl_day.read_net_flow 的 kind 过滤只扣 deposit/withdraw，分红 30 留在收益。
+        # 盈亏 (5030 + 11×100) - (5000 + 10×100) = 130。
+        ("dividend", 30, 5030, "6130.00", "130.00"),
+    ],
+    ids=["deposit", "dividend"],
+)
+def test_report_broker_pnl_day_with_cash_movement(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    kind: str,
+    amount: int,
+    cash: int,
+    assets: str,
+    pnl: str,
+) -> None:
+    account_id, cash_batch_id = broker_pnl_world
+    record_broker_snapshot(world, account_id, 1, BROKER_BASE_AT, 5000, {CODES[0]: 100})
+    record_broker_snapshot(world, account_id, 2, at(17, 20), cash, {CODES[0]: 100})
+    world.execute(
+        insert(cash_movements).values(
+            account_id=account_id,
+            import_batch_id=cash_batch_id,
+            kind=kind,
+            amount=amount,
+            occurred_at=at(10, 0),
+        )
+    )
+    body = report_body(world)
+    assert Decimal(body["account"]["cash"]) == Decimal(cash)
+    assert body["account"]["total_assets"] == assets
+    assert body["account"]["pnl_day"] == pnl
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+
+
+@pytest.mark.parametrize(
+    ("missing", "reason", "message"),
+    [
+        ("calendar", "no_source", "交易日历缺少严格上一交易日。"),
+        (
+            "active_licence",
+            "data_licence_unavailable",
+            "本人数据证书不可用，无法读取上一交易日收盘价。",
+        ),
+        ("base_snapshot", "user_input_missing", "缺少上一交易日持仓快照。"),
+        ("base_cash", "user_input_missing", "上一交易日持仓快照缺少现金余额。"),
+        ("base_quantity", "user_input_missing", "基准快照缺少持仓数量。"),
+        ("base_close_licence", "no_source", "部分持仓缺少上一交易日的合格收盘价。"),
+        pytest.param(
+            "base_final_close",
+            "no_source",
+            "部分持仓缺少上一交易日的合格收盘价。",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=AssertionError,
+                reason="pnl_day 算法: 昨收筛选使用 15:00 门槛，接受 17:10 前的未终版日线",
+            ),
+        ),
+        ("today_cash", "user_input_missing", "缺少当前现金余额。"),
+        ("today_final_close", "no_source", "部分持仓缺少当日收盘价，日盈亏不计算。"),
+        ("cash_coverage", "user_input_missing", "缺少窗口内完整银证流水覆盖。"),
+    ],
+    ids=[
+        "calendar",
+        "active-licence",
+        "base-snapshot",
+        "base-cash",
+        "base-quantity",
+        "base-close-licence",
+        "base-final-close",
+        "today-cash",
+        "today-final-close",
+        "cash-coverage",
+    ],
+)
+def test_report_broker_pnl_day_missing_input(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    missing: str,
+    reason: str,
+    message: str,
+) -> None:
+    account_id, cash_batch_id = broker_pnl_world
+    # 空仓账户仍需核验本人证书，且能直接走到聚合函数的证书检查。
+    base_positions = (
+        {}
+        if missing == "active_licence"
+        else {CODES[0]: None if missing == "base_quantity" else 100}
+    )
+    today_positions = {} if missing == "active_licence" else {CODES[0]: 100}
+    if missing != "base_snapshot":
+        record_broker_snapshot(
+            world,
+            account_id,
+            1,
+            BROKER_BASE_AT,
+            None if missing == "base_cash" else 5000,
+            base_positions,
+        )
+    record_broker_snapshot(
+        world, account_id, 2, at(17, 20), None if missing == "today_cash" else 5000, today_positions
+    )
+    base_bar = update(daily_bars).where(
+        daily_bars.c.code == CODES[0], daily_bars.c.trade_date == BROKER_BASE_DAY
+    )
+    # 只在隔离测试库移除单项虚构输入，其余估值条件齐备。
+    if missing == "calendar":
+        world.execute(
+            update(trading_calendar)
+            .where(trading_calendar.c.date == BROKER_BASE_DAY)
+            .values(is_open=False)
+        )
+    elif missing == "active_licence":
+        world.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == LICENCE)
+            .values(paused_until=at(19, 0))
+        )
+    elif missing == "base_close_licence":
+        world.execute(base_bar.values(source_licence_id=uuid.UUID(int=106)))
+    elif missing == "base_final_close":
+        world.execute(base_bar.values(fetched_at=BROKER_BASE_AT.replace(minute=9)))
+    elif missing == "today_final_close":
+        world.execute(
+            update(daily_bars)
+            .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+            .values(fetched_at=at(17, 9))
+        )
+    elif missing == "cash_coverage":
+        world.execute(
+            update(import_batches)
+            .where(import_batches.c.id == cash_batch_id)
+            .values(coverage_from=None, coverage_to=None)
+        )
+
+    # 输入齐备时，持仓场景 (5000 + 11×100) - (5000 + 10×100) = 100，空仓 5000 - 5000 = 0。
+    # 任一必需输入缺失时，空值和具体缺口一起保留。
+    body = report_body(world)
+    assert body["account"]["pnl_day"] is None
+    assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
+        {"key": "account.pnl_day", "reason": reason, "message": message}
+    ]
