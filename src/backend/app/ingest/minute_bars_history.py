@@ -114,6 +114,7 @@ class HistoryResult:
     truncated: bool
     remaining: tuple[Gap, ...]
     written: int = 0
+    response_bars: tuple[today.MinuteBar, ...] = ()  # Includes confirmed locally covered labels.
 
     @property
     def accepted(self) -> int:
@@ -487,10 +488,11 @@ def parse_history(code: str, window: HistoryWindow, body: object) -> HistoryResu
     # or pad the response at either end, even if the wire row count reached the cap.
     bars = tuple(
         today.MinuteBar(code, ts, dict(zip(today._FIELDS.values(), confirmed[ts], strict=True)))
-        for ts in window.missing if ts in confirmed
+        for ts in window.slots if ts in confirmed
     )
+    missing = set(window.missing)
     return HistoryResult(
-        bars=bars,
+        bars=tuple(bar for bar in bars if bar.ts in missing),
         rejected=rejected,
         duplicate=duplicate,
         conflict=conflict,
@@ -498,6 +500,7 @@ def parse_history(code: str, window: HistoryWindow, body: object) -> HistoryResu
             len(body) >= window.row_cap or classify_truncation(window, confirmed) != "complete"
         ),
         remaining=_segments(window.slots, set(window.missing).difference(confirmed)),
+        response_bars=bars,
     )
 
 
