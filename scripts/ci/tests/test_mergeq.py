@@ -24,6 +24,7 @@ def make_gh(path: Path, mode: str = "empty") -> None:
 mode="${{FAKE_GH_MODE:-{mode}}}"
 fail_on="${{FAKE_GH_FAIL_ON:-}}"
 hang_on="${{FAKE_GH_HANG_ON:-}}"
+printf '%s\\n' "$*" >>"$MQ_RT/gh-calls"
 if {{ [ "$mode" = fail ] || [ -n "$fail_on" ]; }} && {{ [ -z "$fail_on" ] || [[ "$*" == *"$fail_on"* ]]; }}; then echo boom >&2; exit 7; fi
 if [ "$mode" = hang ] || {{ [ -n "$hang_on" ] && [[ "$*" == *"$hang_on"* ]]; }}; then sleep "${{FAKE_GH_SLEEP:-5}}"; exit 0; fi
 case "$*" in
@@ -31,7 +32,21 @@ case "$*" in
   *"run list"*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed success\\n' ;;
   *"pr list"*) printf '%s\\n' "${{FAKE_PR_LIST:-[]}}" ;;
   *"pr view 12"*"mergeCommit"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
-  *"pr view 12"*) if [ "${{FAKE_FILES:-sensitive}}" = sensitive ]; then printf '%s\\n' '{{"baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","conclusion":"SUCCESS"}}],"files":[{{"path":"deploy/env/.env"}}],"headRefName":"x"}}'; else printf '%s\\n' '{{"baseRefName":"main","isDraft":false,"mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","conclusion":"SUCCESS"}}],"files":[{{"path":"src/a.py"}}],"headRefName":"x"}}'; fi ;;
+  *"pr view 12"*)
+    mergeable="${{FAKE_MERGEABLE:-MERGEABLE}}"
+    if [ -f "$MQ_RT/pr-view-12" ]; then
+      case "${{FAKE_PR_VIEW_RETRY:-$mergeable}}" in
+        fail) echo boom >&2; exit 7 ;;
+        timeout) sleep 2; exit 0 ;;
+        *) mergeable="${{FAKE_PR_VIEW_RETRY:-$mergeable}}" ;;
+      esac
+    else
+      touch "$MQ_RT/pr-view-12"
+    fi
+    file="src/a.py"
+    if [ "${{FAKE_FILES:-sensitive}}" = sensitive ]; then file="deploy/env/.env"; fi
+    printf '{{"baseRefName":"main","isDraft":false,"mergeable":"%s","statusCheckRollup":[{{"name":"ci","conclusion":"SUCCESS"}}],"files":[{{"path":"%s"}}],"headRefName":"x"}}\\n' "$mergeable" "$file"
+    ;;
   *) printf '{{}}\\n' ;;
 esac
 ''', encoding="utf-8")
@@ -42,7 +57,7 @@ def run(cmd, env, timeout=30):
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def run_merge_case(tmp_path: Path, fail_on: str = ""):
+def run_merge_case(tmp_path: Path, fail_on: str = "", **overrides):
     app, bindir, rt = tmp_path / "app", tmp_path / "bin", tmp_path / "runtime"
     app.mkdir(); bindir.mkdir(); rt.mkdir()
     shutil.copy2(MERGEQ, app / "mergeq.sh")
@@ -52,7 +67,13 @@ def run_merge_case(tmp_path: Path, fail_on: str = ""):
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GH_REPO": "test/example", "MQ_RT": str(rt), "MQ_GH_TIMEOUT": "1", "MQ_SLEEP": "0", "MQ_ONCE": "1", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
     if fail_on:
         env["FAKE_GH_FAIL_ON"] = fail_on
+    env["MQ_UNKNOWN_RETRY_SLEEP"] = "0"
+    env.update(overrides)
     return run(["bash", str(app / "mergeq.sh")], env), rt
+
+
+def pr_view_calls(calls: list[str]) -> list[str]:
+    return [call for call in calls if call.startswith("pr view 12 ") and "mergeCommit" not in call]
 
 
 def test_timeout_and_heartbeat_and_flock(tmp_path: Path) -> None:
@@ -187,6 +208,60 @@ def test_merge_success_is_logged_as_merged(tmp_path: Path) -> None:
     require_tools(); result, rt = run_merge_case(tmp_path)
     log = (rt / "mergeq.log").read_text()
     assert result.returncode == 0 and "MERGED #12 -> abcdef0" in log
+
+
+def test_unknown_retried_as_mergeable_is_merged(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="MERGEABLE")
+    assert result.returncode == 0
+    assert "MERGED #12 -> abcdef0" in (rt / "mergeq.log").read_text()
+    views = pr_view_calls((rt / "gh-calls").read_text().splitlines())
+    assert len(views) == 2
+    assert views[0] == views[1]
+
+
+def test_unknown_after_retry_is_logged_and_skipped(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="UNKNOWN")
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "#12 跳过：mergeable=UNKNOWN" in log and "MERGED" not in log
+    assert "检查未过 1 个" in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 2
+    assert not any(call.startswith("pr merge ") for call in calls)
+
+
+def test_initially_mergeable_is_merged_without_retry(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="MERGEABLE", FAKE_PR_VIEW_RETRY="fail")
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "MERGED #12 -> abcdef0" in log and "重查" not in log
+    assert len(pr_view_calls((rt / "gh-calls").read_text().splitlines())) == 1
+
+
+def test_unknown_retried_as_conflicting_uses_refreshed_json(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="CONFLICTING")
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 2
+    assert not any(call.startswith("pr merge ") for call in calls)
+    log = (rt / "mergeq.log").read_text()
+    assert "检查未过 1 个" in log and "跳过：mergeable=UNKNOWN" not in log
+
+
+@pytest.mark.parametrize(("retry", "kind", "rc"), [("fail", "GH-FAIL", 7), ("timeout", "GH-TIMEOUT", 124)])
+def test_unknown_retry_error_aborts_round(tmp_path: Path, retry: str, kind: str, rc: int) -> None:
+    require_tools()
+    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY=retry, FAKE_PR_LIST="12\n13")
+    assert result.returncode == 0
+    assert f"{kind} 重查 PR #12 rc={rc}" in (rt / "mergeq.log").read_text()
+    assert f"说明=本轮因 {kind} 放弃（重查 PR #12）" in (rt / "mergeq.heartbeat").read_text()
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 2
+    assert not any(call.startswith(("pr merge ", "pr view 13 ")) for call in calls)
 
 
 def test_run_list_timeout_is_logged(tmp_path: Path) -> None:
