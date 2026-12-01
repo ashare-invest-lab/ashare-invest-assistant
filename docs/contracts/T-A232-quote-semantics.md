@@ -42,6 +42,7 @@ RT-03 验收（按入口）：
 - 遵循 A-12（§1.1、§5.1 `DataStatusBlock`），`data_as_of` 取实际参与内容的数据时点中最早的非空值，不能用生成、评估、当前、发布或心跳时刻替代。Evidence 示例已区分 `data_as_of=2026-11-02T15:00:00+08:00` 与 `fetched_at=2026-11-02T16:40:00+08:00`。
 - 项级 `t` 是行情时点，实时取行情 ts，日线回落取交易日 15:00+08:00。有可信 `t` 时，项级 `data_as_of` 必须等于该条 `t`。仅有采集时点时才可用对应 `fetched_at`。出处为 §5.1、§8、#385 `realtime_publish.build_quote_data`（`min(items[].t)`）、#390 实时分支 `data_as_of = stamp` 与 #371 `_row_time`。
 - 日线回落现状把 `row.fetched_at` 写入项级 `data_as_of`，与本裁定不符，后端须改为与 `t` 相同。不得前视，`fetched_at` 不在 `/quotes` 项级输出。
+- 与聚合行级字段的区分：`GET /quotes` 项级 `data_as_of` 按上款，有可信 `t` 时必须等于该条 `t`。`GET /terminal` / `GET /today` 的 `TerminalRow.data_as_of` 按 §5.1，取该行行情时点与建议时点中最早的非空值，是内容时点的合并，不是 `fetched_at`，也不得当作采集完成证据。前端收盘标签以行情 `t` 是否恰为该日北京时间 15:00、以及按 `stale_threshold_s` 与 #387 时段表判定的过期为准，不得用行级 `data_as_of` 核验采集是否晚于 `t`。17:10 终值门槛与 `fetched_at` 的同行可见性只在后端正式收盘路径（`_daily_closes` 的目标口径、`/market/overview`、owned 日线 `is_final`）执行。
 
 ### 2.4 `volume` 与 `amount`
 
@@ -51,12 +52,13 @@ RT-03 验收（按入口）：
 
 - `quote` 帧允许日线回落项，条件是 `t` 为可信行情时点（交易日 15:00+08:00）；允许 stale 项同帧。出处为 A-12「至少一条有可信行情时点的变化项」与 #385 `build_quote_data`（只要求非空 `t`，不过滤来源和 `data_status`）。不改 §8 既有形状 `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of}`。
 - 客户端按 `t`、#387 时段表和 `stale_threshold_s` 自行判断过期，不把旧 `t` 当新行情。帧级 `data_as_of` 仍取 `items[].t` 最早值，旧 stale 项会按既有规则拉低该值。
+- `quote` / `heartbeat` 帧形状不变，均不含 `stale_threshold_s`、行级 `data_status` 或行级合并 `data_as_of`。客户端可用项级 `t` 更新报价字段并按聚合返回的阈值计龄；不得仅凭新报价把缓存中服务端标记的 `stale` / `unavailable` 视为已恢复，也不得用帧级 `data_as_of` 覆盖 `TerminalRow.data_as_of`。行状态与合并时点的恢复证据来自 `GET /terminal`（断线后 ≥15 秒带 `If-None-Match` 轮询已规定；对缓存中为 `stale`/`unavailable` 或 `quote` 为 null 的行，收到更新报价后须再读一次 `/terminal`）。生产发布方须在采集写入后把变更编成 §8 `quote` 帧并写入 stream（`marketdata.realtime_publish.publish_quote` 或等价路径）。基线指定路径（`realtime_collect`、`tick_realtime_quotes`、`notify.transport` 既有调用附近）未见此接线，属后端待实现；指定范围内未见不得写成已证伪，完整发布路径未验证。
 - `notify.transport.publish` 去重未出帧返回空串。`marketdata.realtime_publish.publish_quote` 必须仅在实际写入新 quote 事件时返回 `True`。数据为空、发布失败或 transport 返回空标识均返回 `False`。出处为 Lua `SET NX` 去重逻辑、`publish_quote` 现状与 A-12「无 quote 变化不发布」；#385 须跟改。
 
 ## 3. 须跟改
 
-- 后端：修正日线 `change_pct` 四舍五入、项级 `data_as_of=t`，并使 `publish_quote` 传播空标识和发布失败；保持 15:00 与 17:10 两道门槛。
-- 前端：按 SSE 项级 `t` 判断 stale；展示位数由前端自定，不改变字段类型或 §8 帧结构。
+- 后端：修正日线 `change_pct` 四舍五入、项级 `data_as_of=t`；`_daily_closes` 正式收盘输入须达 17:10 门槛；并把采集写入接到 `publish_quote`（或等价发布方），传播空标识和发布失败。
+- 前端：按聚合返回的 `stale_threshold_s` 与项级 `t` 判断过期，旧响应缺字段时按 stale、不回退常数；收盘标签不用行级 `data_as_of` 作采集证据；收到报价帧后，对缓存中为 stale/unavailable 或 quote 为 null 的行再读 `/terminal`。展示位数由前端自定，不改变字段类型或 §8 帧结构。
 
 ## 4. 未验证清单
 
