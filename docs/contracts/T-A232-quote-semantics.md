@@ -29,7 +29,7 @@ RT-03 验收（按入口）：
 ### 2.1 市场收盘与日线终值
 
 - 北京时间 15:00 是市场收盘时点，用于 `GET /quotes` 日线回落资格、项级行情时点 `t` 与 freshness 收盘后参考时刻。实现出处为 `src/backend/app/marketdata/quotes_read.py:_daily_closes`，契约出处为 plan 0A.3、§7.9；`_fresh_close_day` 还要求开市日 15:00 前不视为当日 fresh 收盘日。
-- 北京时间 17:10 是日线终值和正式收盘批完成门槛，用于 `/market/overview` 收盘模式及 owned 日线 `is_final`，不能以 15:00 替代。出处为 `daily_snapshot.py:FINAL_AFTER`、`aggregates/market_overview.py:FINAL_AFTER`、`docs/contracts/T-A219-market-overview.md` §4 与 `T-A209-market-wiring.md`；公开说明见 [麦蕊沪深历史分时交易](https://www.mairuiapi.com/hsdata)（「日线及以上级别每日15:30开始更新，预计17:10完成」）与 [麦蕊指数历史分时交易](https://www.mairuiapi.com/hszsdata)（「日线以上数据每日下午15:30开始更新，预计17:10完成更新」）；T-A219 见 PR #359@4d0ad2d0（尚未合入 main）。
+- 北京时间 17:10 是日线终值和正式收盘批完成门槛，用于 `/market/overview` 收盘模式及 owned 日线 `is_final`，不能以 15:00 替代。出处为 `daily_snapshot.py:FINAL_AFTER`、`aggregates/market_overview.py:FINAL_AFTER`、`docs/contracts/T-A219-market-overview.md` §4 与 `T-A209-market-wiring.md`；公开说明见 [麦蕊沪深历史分时交易](https://www.mairuiapi.com/hsdata)（「日线及以上级别每日15:30开始更新，预计17:10完成」）与 [麦蕊指数历史分时交易](https://www.mairuiapi.com/hszsdata)（「日线以上数据每日下午15:30开始更新，预计17:10完成更新」）；T-A219 见 PR #359@4d0ad2d0（尚未合入 main）。`GET /quotes` 日线回落（`_daily_closes`、`_fresh_close_day`）中的 17:10 只作查询时点门槛：查询时点早于该交易日北京时间 17:10 时，不把当日日线作为正式收盘，也不判 fresh；行资格仍为「交易日北京时间 15:00 ≤ `fetched_at` ≤ `query_as_of`」，不要求 `fetched_at ≥ 17:10`，不改写存量行，不改采集调度。按采集时点 `fetched_at ≥ 17:10` 判终值的 `is_final` 只用于 `/market/overview` 与 owned 日线。已知局限：15:00–17:10 间采到、尚未按终值重采的当日日线，17:10 后会作为回落收盘返回【未验证】。
 - 厂商仅称预计 17:10 完成，实际每日完成时刻未实测，门槛仍按本仓契约执行。
 
 ### 2.2 `change_pct` 与价格小数位
@@ -42,7 +42,7 @@ RT-03 验收（按入口）：
 - 遵循 A-12（§1.1、§5.1 `DataStatusBlock`），`data_as_of` 取实际参与内容的数据时点中最早的非空值，不能用生成、评估、当前、发布或心跳时刻替代。Evidence 示例已区分 `data_as_of=2026-11-02T15:00:00+08:00` 与 `fetched_at=2026-11-02T16:40:00+08:00`。
 - 项级 `t` 是行情时点，实时取行情 ts，日线回落取交易日 15:00+08:00。有可信 `t` 时，项级 `data_as_of` 必须等于该条 `t`。仅有采集时点时才可用对应 `fetched_at`。出处为 §5.1、§8、#385 `realtime_publish.build_quote_data`（`min(items[].t)`）、#390 实时分支 `data_as_of = stamp` 与 #371 `_row_time`。
 - 日线回落现状把 `row.fetched_at` 写入项级 `data_as_of`，与本裁定不符，后端须改为与 `t` 相同。不得前视，`fetched_at` 不在 `/quotes` 项级输出。
-- 与聚合行级字段的区分：`GET /quotes` 项级 `data_as_of` 按上款，有可信 `t` 时必须等于该条 `t`。`GET /terminal` / `GET /today` 的 `TerminalRow.data_as_of` 按 §5.1，取该行行情时点与建议时点中最早的非空值，是内容时点的合并，不是 `fetched_at`，也不得当作采集完成证据。前端收盘标签以行情 `t` 是否恰为该日北京时间 15:00、以及按 `stale_threshold_s` 与 #387 时段表判定的过期为准，不得用行级 `data_as_of` 核验采集是否晚于 `t`。17:10 终值门槛与 `fetched_at` 的同行可见性只在后端正式收盘路径（`_daily_closes` 的目标口径、`/market/overview`、owned 日线 `is_final`）执行。
+- 与聚合行级字段的区分：`GET /quotes` 项级 `data_as_of` 按上款，有可信 `t` 时必须等于该条 `t`。`GET /terminal` / `GET /today` 的 `TerminalRow.data_as_of` 按 §5.1，取该行行情时点与建议时点中最早的非空值，是内容时点的合并，不是 `fetched_at`，也不得当作采集完成证据。前端收盘标签以行情 `t` 是否恰为该日北京时间 15:00、以及按 `stale_threshold_s` 与 #387 时段表判定的过期为准，不得用行级 `data_as_of` 核验采集是否晚于 `t`。17:10 的两处口径互相独立，详见 §2.1：`GET /quotes` 日线回落（`_daily_closes`、`_fresh_close_day`）只把 17:10 当作查询时点门槛，行资格仍为「交易日北京时间 15:00 ≤ `fetched_at` ≤ `query_as_of`」，不要求 `fetched_at ≥ 17:10`；按采集时点 `fetched_at ≥ 17:10` 判终值的 `is_final` 只用于 `/market/overview` 与 owned 日线。
 
 ### 2.4 `volume` 与 `amount`
 
