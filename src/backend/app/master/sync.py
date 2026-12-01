@@ -604,15 +604,29 @@ def merge_delists(
                 )
             )
             if old.listing_status != "delisted":
-                set_period(
+                # Preserve the prior listed span and end it on the exchange's
+                # effective date when the known history can accept that date.
+                recorded = set_period(
                     conn,
                     security_listing_status_history,
                     code,
-                    trade_date,
+                    r.delist_date,
                     "listing_status",
                     "delisted",
                     sid,
                 )
+                if not recorded and r.delist_date < trade_date:
+                    # A newer open period may contradict late-arriving evidence.
+                    # Retain that evidence and record the newly observed status.
+                    set_period(
+                        conn,
+                        security_listing_status_history,
+                        code,
+                        trade_date,
+                        "listing_status",
+                        "delisted",
+                        sid,
+                    )
                 stats.delisted += 1
                 stats.status_changed += 1
 
