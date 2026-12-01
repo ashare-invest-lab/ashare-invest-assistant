@@ -4,7 +4,6 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { BottomPanel } from '../features/terminal/BottomPanel';
-import { fmtTime } from '../lib/format';
 import { DAILY_REPORT_LIST, REASONS, SIGNAL_EVENTS, suggestionOf } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
@@ -19,12 +18,21 @@ const suggestion = suggestionOf(reason.security_code)!;
 beforeEach(() => mockLoginAs('demo_user'));
 
 it.each([
-  ...['abc', '2026-11-02', '2026-11-02T99:99:00+08:00', ''].map((at) => ({
-    at, clock: '—', releasedAt: at, releasedClock: '—',
+  ...[['abc', 'abc'], ['2026-11-02', '2026-11-02'], ['2026-11-02T99:99:00+08:00', '2026-11-02 99:99'], ['', '']].map(([at, title]) => ({
+    at, clock: '—', title, releasedAt: at, releasedClock: '—', releasedTitle: title,
   })),
-  { at: '2026-11-02T09:13:00+08:00', clock: '09:13', releasedAt: '2026-11-02T16:47:25+08:00', releasedClock: '16:47:25' },
-  { at: '2026-11-02T09:13:25+08:00', clock: '09:13:25', releasedAt: '2026-11-02T16:47:00+08:00', releasedClock: '16:47' },
-])('事件、日报和不可执行原因的时点 "$at"', async ({ at, clock, releasedAt, releasedClock }) => {
+  {
+    at: '2026-11-02T09:13:00+08:00', clock: '09:13', title: '2026-11-02 09:13',
+    releasedAt: '2026-11-02T16:47:25+08:00', releasedClock: '16:47:25', releasedTitle: '2026-11-02 16:47:25',
+  },
+  {
+    at: '2026-11-02T09:13:25+08:00', clock: '09:13:25', title: '2026-11-02 09:13:25',
+    releasedAt: '2026-11-02T16:47:00+08:00', releasedClock: '16:47', releasedTitle: '2026-11-02 16:47',
+  },
+  ...['2026-11-02T15:00+08:00', '2026-11-02T07:00Z'].map((at) => ({
+    at, clock: '15:00', title: '2026-11-02 15:00', releasedAt: at, releasedClock: '15:00', releasedTitle: '2026-11-02 15:00',
+  })),
+])('事件、日报和不可执行原因的时点 "$at"', async ({ at, clock, title, releasedAt, releasedClock, releasedTitle }) => {
   server.use(
     http.get('/api/v1/signals', () => HttpResponse.json({ items: [{ ...event, at }], next_cursor: null })),
     http.get('/api/v1/daily-reports', () => HttpResponse.json({ items: [{ ...dailyReport, generated_at: at }], next_cursor: null })),
@@ -48,12 +56,12 @@ it.each([
   const eventMessage = await bottomPanel.findByText(event.message);
   const eventTime = eventMessage.closest('.event-row')?.firstElementChild;
   expect(eventTime?.textContent).toBe(clock);
-  expect(eventTime?.getAttribute('title')).toBe(fmtTime(at));
+  expect(eventTime?.getAttribute('title')).toBe(title);
 
   fireEvent.click(bottomPanel.getByRole('tab', { name: '盘后日报' }));
   const reportTime = await bottomPanel.findByText(`生成 ${clock}`);
   expect(reportTime.textContent).toBe(`生成 ${clock}`);
-  expect(reportTime.getAttribute('title')).toBe(fmtTime(at));
+  expect(reportTime.getAttribute('title')).toBe(title);
 
   const reasonRow = await screen.findByTestId(`sg-reason-${reason.id}`);
   const reasonTimes = reasonRow.querySelector('.muted.small');
@@ -62,9 +70,9 @@ it.each([
   const timeSpans = reasonTimes?.querySelectorAll('span');
   expect(timeSpans).toHaveLength(releasedAt ? 2 : 1);
   expect(timeSpans?.[0]?.textContent).toBe(clock);
-  expect(timeSpans?.[0]?.getAttribute('title')).toBe(fmtTime(at));
+  expect(timeSpans?.[0]?.getAttribute('title')).toBe(title);
   if (releasedAt) {
     expect(timeSpans?.[1]?.textContent).toBe(releasedClock);
-    expect(timeSpans?.[1]?.getAttribute('title')).toBe(fmtTime(releasedAt));
+    expect(timeSpans?.[1]?.getAttribute('title')).toBe(releasedTitle);
   }
 });
