@@ -32,7 +32,7 @@ LEGACY_FILES = (se1.SENT, se1.RESPONSE, se1.RESPONSE_META)
 
 
 def _check_listed_halts(conn: Connection) -> None:
-    """Conservative non-routine halt scope; applicability pending G-ARCH-1130-HALT-SCOPE."""
+    """Non-routine halts apply here per G-ARCH-1130-HALT-SCOPE §一; refuse when present."""
     if daily_bars.HALT.exists():
         raise Se1RefusedError("listed_halt_present")
     if _halted(conn, is_routine=False):
