@@ -220,6 +220,7 @@ def terminal(
     for code in codes:
         position = positions.get(code)
         info = master.get(code)
+        security_type = SecurityType(info.type) if info else None
         item = quotes.get(code)
         quote = row_quotes.get(code)
         suggestion = (
@@ -252,13 +253,14 @@ def terminal(
                 pnl_pct=str(pnl / position.cost_total * 100)
                 if pnl is not None and position.cost_total > 0
                 else None,
-                security_type=SecurityType(info.type) if info else None,
+                security_type=security_type,
                 estimated=code not in priced,
             )
         result_rows.append(
             m.TerminalRow(
                 security_code=code,
                 name=info.name if info else code,
+                security_type=security_type,
                 in_watchlist=code in watch_codes,
                 focus=code in focused,
                 quote=quote,

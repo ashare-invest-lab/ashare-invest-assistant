@@ -102,8 +102,11 @@ class SuggestionSummary(Model):
 
 
 class TerminalRow(Model):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     security_code: str
     name: str
+    security_type: SecurityType | None = None
     in_watchlist: bool
     focus: bool
     quote: TerminalQuote | None
