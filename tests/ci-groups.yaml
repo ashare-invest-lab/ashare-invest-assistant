@@ -163,6 +163,7 @@ tests:
   - {"file": "tests/backend/unit/test_tb113_l1_l10_runner_h12_h17_t_t46.py", "group": "serial_pg", "keywords": ["TT41_DATABASE_URL", "create_engine real PG", "thread contention", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb114_bootstrap_restart_t_t47.py", "group": "serial_pg", "keywords": ["TT41_DATABASE_URL", "TB114_DATABASE_URL", "create_engine real PG", "tmp_path"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb115_o66b_paths_b2_t_t47.py", "group": "parallel", "keywords": ["fixed /run constants asserted only", "writes exclusively tmp_path"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tb116d_a1s_new_callsite.py", "group": "parallel", "keywords": ["A1s S5 AST scan", "synthetic modules in tmp_path", "no DB or network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb117_session_filter_t_t61.py", "group": "parallel", "keywords": ["pure session calculations", "existing probe results read-only", "no probe execution"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_day_load_cli.py", "group": "parallel", "keywords": ["Mock/monkeypatch/tmp_path", "synthetic CSV and fake transactions", "no real PG/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_multi_source_offline.py", "group": "parallel", "keywords": ["offline DDL compile", "tmp_path ZIP/CSV", "no_socket monkeypatch", "import-only RNG"], "unverified": false}
