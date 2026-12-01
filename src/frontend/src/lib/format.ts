@@ -28,6 +28,18 @@ export const fmtTime = (t: unknown) => {
   const base = `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}`;
   return g('second') === '00' ? base : `${base}:${g('second')}`;
 };
+
+/** 由 fmtTime 结果取可显示的行情时分（含非零秒）；短的或非法值用破折号占位（G-FE-SLICE-DASH）。 */
+export function quoteClockText(formatted: string): string {
+  return /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(formatted) ? formatted.slice(11) : '—';
+}
+
+/** 从同一份格式化时间得到完整 title 和可见时钟文本。 */
+export function fmtClock(t: unknown): { title: string; text: string } {
+  const title = fmtTime(t);
+  return { title, text: quoteClockText(title) };
+}
+
 /** 行情价格：股票按既有规则显示，ETF 固定 3 位；cdr/index 的特殊位数未验证，按默认规则显示。 */
 const PRICE_RULES = {
   stock: { minimumFractionDigits: 2, maximumFractionDigits: 3 },

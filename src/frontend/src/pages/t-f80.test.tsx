@@ -11,7 +11,7 @@ import { WatchTable } from '../features/terminal/WatchTable';
 import { TERMINAL_LICENCE_UNAVAILABLE_EXAMPLE, TERMINAL_ROWS } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
-import { quoteCloseTagText, quoteClockText } from '../lib/quoteDisplay';
+import { quoteCloseTagText } from '../lib/quoteDisplay';
 
 type Column = { render?: (row: TerminalRow) => ReactNode };
 
@@ -62,15 +62,11 @@ function renderTerminal() {
 }
 
 describe('T-F80 终端行情显示', () => {
-  it('quoteClockText 对合法与非法行情时点格式化时分', () => {
-    expect(quoteClockText('2026-11-02 10:31')).toBe('10:31');
-    expect(quoteClockText('2026-11-02 10:31:05')).toBe('10:31:05');
-    for (const formatted of ['', '—', 'abc', '2026-11-02', 'abcdefghijk10:31', '2026-11-02 24:00', '2026-11-02 10:60', '2026-11-02 10:31:60', '2026-11-02 10:31\n']) {
-      expect(quoteClockText(formatted), JSON.stringify(formatted)).toBe('—');
-    }
-  });
-
-  it.each(['abc', '2026-11-02', '—', '2026-11-02 99:99'])('非法行情时点 %s 在自选表和图表显示破折号并保留 title', (t) => {
+  it.each([
+    'abc', '2026-11-02', '—', '99:99', '2026-11-02 99:99',
+    '2026-11-02 24:00', '2026-11-02 10:60', '2026-11-02 10:31:60',
+    'prefix 2026-11-02 10:31',
+  ])('非法行情时点 %s 在自选表和图表显示破折号并保留 title', (t) => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
     const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
     for (const component of [renderWatch([row]), renderChart(row)]) {
@@ -79,14 +75,18 @@ describe('T-F80 终端行情显示', () => {
   });
 
   it.each([
-    ['2026-11-02T10:31:00+08:00', '10:31'],
-    ['2026-11-02T10:31:05+08:00', '10:31:05'],
-    ['2026-11-02T15:00+08:00', '15:00'],
-    ['2026-11-02T07:00Z', '15:00'],
-  ])('合法行情时点 %s 在自选表和图表保留时钟文本与 title', (t, clock) => {
+    ['2026-11-02T10:31:00+08:00', '10:31', '2026-11-02 10:31'],
+    ['2026-11-02T10:31:05+08:00', '10:31:05', '2026-11-02 10:31:05'],
+    ['2026-11-02T15:00+08:00', '15:00', '2026-11-02 15:00'],
+    ['2026-11-02T07:00Z', '15:00', '2026-11-02 15:00'],
+    ['2026-11-02T16:00+08:00', '16:00', '2026-11-02 16:00'],
+    ['2026-11-02T16:00:00.000500Z', '00:00', '2026-11-03 00:00'],
+    ['2026-11-02T16:00Z', '00:00', '2026-11-03 00:00'],
+    ['2026-11-03T00:00+08:00', '00:00', '2026-11-03 00:00'],
+    ['2026-11-02T16:00:05.123456Z', '00:00:05', '2026-11-03 00:00:05'],
+  ])('合法行情时点 %s 在自选表和图表保留时钟文本与 title', (t, clock, title) => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
     const row = { ...fixture, data_status: 'stale' as const, quote: { ...fixture.quote!, t } };
-    const title = `2026-11-02 ${clock}`;
     for (const component of [renderWatch([row]), renderChart(row)]) {
       expect(within(component).getByTitle(title).textContent).toBe(clock);
     }
