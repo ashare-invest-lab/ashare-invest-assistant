@@ -36,6 +36,7 @@ AFTER_DAY = TRADE_DAY + dt.timedelta(days=1)
 PRICE_AT = dt.datetime(2026, 11, 22, 17, tzinfo=dt.UTC)  # 北京周一凌晨
 NOW = dt.datetime(2026, 11, 28, 8, tzinfo=dt.UTC)
 CLOCK = m.MarketClock(trade_date=TRADE_DAY, session=MarketSession.NON_TRADING_DAY)
+STALE_THRESHOLD_S = 45
 
 
 @pytest.fixture(autouse=True)
@@ -82,7 +83,9 @@ class World:
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
 
-    def read_quotes(self, _conn: Connection, _user: uuid.UUID, codes: list[str]) -> QuotesResponse:
+    def read_quotes(
+        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+    ) -> QuotesResponse:
         return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
@@ -140,7 +143,9 @@ class World:
         return result
 
     def terminal(self, scope: str = "all", account_id: uuid.UUID | None = ACCOUNT) -> m.Terminal:
-        return service.terminal(self.conn, USER, account_id, CLOCK, NOW, scope)
+        return service.terminal(
+            self.conn, USER, account_id, CLOCK, NOW, scope, stale_threshold_s=STALE_THRESHOLD_S
+        )
 
     def sql(self, table: str, *, qualified: bool = False) -> str:
         (query,) = self.selects[table]
@@ -362,11 +367,15 @@ def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPa
     blocks = dict.fromkeys(names, empty) | {"alerts": empty, "gaps": block_gaps, "evidence": []}
     monkeypatch.setattr(products, "blocks", Mock(return_value=blocks))
     assert world.terminal().data_status is DataStatus.STALE
-    fresh = service.today(world.conn, USER, ACCOUNT, CLOCK, NOW, interval_s=60)
+    fresh = service.today(
+        world.conn, USER, ACCOUNT, CLOCK, NOW, interval_s=60, stale_threshold_s=STALE_THRESHOLD_S
+    )
     assert [item.security_code for item in fresh.focus.items] == [WATCHED]
     assert fresh.data_status is DataStatus.FRESH
     block_gaps.append(("alerts", "缺少提醒证据"))
-    partial = service.today(world.conn, USER, ACCOUNT, CLOCK, NOW, interval_s=60)
+    partial = service.today(
+        world.conn, USER, ACCOUNT, CLOCK, NOW, interval_s=60, stale_threshold_s=STALE_THRESHOLD_S
+    )
     assert partial.data_status is DataStatus.PARTIAL
     assert [item.key for item in partial.gaps] == ["alerts"]
 

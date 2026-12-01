@@ -3,6 +3,8 @@ import type { DataStatus } from '../api/enums';
 import { QUOTE_CLOSE_PRICE } from '../i18n/labels';
 import { fmtTime } from './format';
 
+export { quoteClockText } from './format';
+
 // T-A232 生效阈值待接入（未验证）：当前行情 API 未返回配置值，暂沿用 30 秒。
 export const QUOTE_STALE_THRESHOLD_S = 30;
 
@@ -13,11 +15,6 @@ export interface QuoteFreshnessOptions {
   /** 服务端快照的 trade_date，与 now 来自同一快照。 */
   tradeDate?: string;
   staleThresholdS?: number;
-}
-
-/** 由 fmtTime 结果取可显示的行情时分（含非零秒）；短的或非法值用破折号占位（G-FE-SLICE-DASH）。 */
-export function quoteClockText(formatted: string): string {
-  return /^\d{4}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$/.test(formatted) ? formatted.slice(11) : '—';
 }
 
 type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string };

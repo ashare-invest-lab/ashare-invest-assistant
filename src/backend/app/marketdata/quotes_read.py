@@ -37,10 +37,12 @@ class QuotesResponse(Shape):
 def _daily_closes(
     conn: Connection, codes: tuple[str, ...], licence: uuid.UUID, now: dt.datetime
 ) -> dict[str, Row[*tuple[Any, ...]]]:
+    from app.marketdata.daily_snapshot import FINAL_AFTER
+
     v = daily_bars.c
     local_now = now.astimezone(BEIJING)
     latest_close_date = local_now.date()
-    if local_now.time() < dt.time(15):
+    if local_now.time() < FINAL_AFTER:
         latest_close_date -= dt.timedelta(days=1)
     rows = conn.execute(
         select(v.code, v.close, v.pre_close, v.trade_date, v.fetched_at, v.volume, v.amount)
@@ -113,14 +115,16 @@ def _realtime_snapshots(
 
 
 def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
+    from app.marketdata.daily_snapshot import FINAL_AFTER
+
     local = now.astimezone(BEIJING)
     calendar = trading_calendar.c
     is_open = conn.execute(
         select(calendar.is_open).where(calendar.date == local.date())
     ).scalar_one_or_none()
     # A daily fallback cannot satisfy the realtime.yaml intraday quote threshold.
-    # Missing calendar facts and an open day's pre-close data remain stale.
-    if is_open is None or (is_open and local.time() < dt.time(15)):
+    # Missing calendar facts and an open day before finalization remain stale.
+    if is_open is None or (is_open and local.time() < FINAL_AFTER):
         return None
     return conn.execute(
         select(calendar.date)
@@ -193,7 +197,7 @@ def read_quotes(
             if row.pre_close is not None and row.pre_close > 0:
                 item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
             item.t = dt.datetime.combine(row.trade_date, dt.time(15), BEIJING).isoformat()
-            item.data_as_of = row.fetched_at.astimezone(BEIJING).isoformat()
+            item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
             item.amount = None if row.amount is None else format(row.amount, "f")
             # Cross-day backfills do not prove a close fetched on its own session.
