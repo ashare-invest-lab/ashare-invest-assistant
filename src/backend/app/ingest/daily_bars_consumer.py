@@ -1,4 +1,4 @@
-"""DB-owned daily-bar consumer. No Redis dependency or default live transport.
+"""DB-owned daily-bar consumer with no default live transport.
 
 Windows use real open days and an explicitly verified page size. The tick
 coordinates durable quota continuation; process remains a single-batch primitive.
@@ -47,6 +47,7 @@ from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import batch_budget, valid_grant
 from app.master.vendor import licence_available
+from app.notify.transport import publish
 
 GrantReader = Callable[[uuid.UUID], fetcher.DailyBarsGrant | None]
 IntentRow = RowMapping | Mapping[str, object]
@@ -56,6 +57,7 @@ RECOVERY_WINDOW_HELD = "daily_bars_recovery_window_held"
 _RESPONSE_STOP_ERRORS = tuple(
     f"daily_bars_{signal.value}" for signal in Signal if signal != Signal.OK
 )
+log = logging.getLogger(__name__)
 
 
 class UpstreamHaltError(RuntimeError):
@@ -1096,10 +1098,127 @@ def enqueue_listed_gaps(engine: Engine, *, grant_reader: GrantReader | None,
     return count
 
 
+def _routine_close_complete(conn: Connection, item: RowMapping, now: dt.datetime) -> bool:
+    rows = conn.execute(
+        ITEMS.add_columns(pipeline_runs.c.status.label("run_status")).where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.user_id == item["user_id"],
+            outbox.c.trade_date == item["trade_date"],
+            outbox.c.batch_kind == "daily",
+            outbox.c.window_trading_days.is_(None),
+        ).order_by(outbox.c.batch_seq)
+    ).mappings()
+    batches = [batch for batch in rows if routine(conn, batch)]
+    if not batches or batches[-1]["run_status"] != "ok":
+        return False
+    for index, batch in enumerate(batches):
+        stats = batch["stats"]
+        if (
+            batch["status"] != "done"
+            or batch["error_code"] is not None
+            or stats.get("recovery") is not None
+            or stats.get("approval") is not None
+        ):
+            return False
+        if batch["run_status"] == "ok":
+            continue
+        # A quota-only partial can be cleared by a verified continuation of its exact tail.
+        if (
+            batch["run_status"] != "partial"
+            or set(stats.get("issues", ())) != {"daily_bars_quota_deferred"}
+        ):
+            return False
+        settled = _settled_plan(stats)
+        if settled is None:
+            return False
+        plan, reserved = settled
+        successor = batches[index + 1]
+        tail = plan[reserved:]
+        if (
+            not tail
+            or successor["batch_seq"] != batch["batch_seq"] + 1
+            or successor["source_licence_id"] != batch["source_licence_id"]
+            or successor["stats"].get("remaining") != tail
+        ):
+            return False
+        # A changed universe can trim the tail before planning. A page skipped
+        # by the successor counts only if the existing close is independently ready.
+        successor_plan = successor["stats"].get("plan")
+        if not _page_list(successor_plan):
+            return False
+        for code, _, _ in set(map(tuple, tail)) - set(map(tuple, successor_plan)):
+            if not ready_for_window(
+                conn, code, batch["source_licence_id"], (item["trade_date"],), now=now,
+            ):
+                return False
+    return True
+
+
+def _publish_routine_close(
+    engine: Engine, client: redis.Redis, item: RowMapping, now: dt.datetime
+) -> None:
+    stats = pipeline_runs.c.stats
+    try:
+        with engine.connect() as conn:
+            status, inserted, fetched_at, recovery, approval = conn.execute(
+                select(
+                    pipeline_runs.c.status,
+                    stats["inserted"].as_integer(),
+                    stats["fetched_at"].astext.cast(DateTime(timezone=True)),
+                    stats["recovery"].astext,
+                    stats["approval"].astext,
+                ).where(pipeline_runs.c.id == item["pipeline_run_id"])
+            ).one()
+            if (
+                status not in {"ok", "partial"}
+                or not inserted
+                or fetched_at is None
+                or recovery is not None
+                or approval is not None
+            ):
+                return
+            received = fetched_at.astimezone(BEIJING)
+            if received.date() != item["trade_date"] or received.time() <= dt.time(15):
+                return
+            fresh = status == "ok" and _routine_close_complete(conn, item, now)
+    except Exception as exc:  # noqa: BLE001 - the post-commit read is best-effort.
+        log.warning("daily_bars_close_read_failed: %s", type(exc).__name__)
+        return
+    claimed_key: str | None = None
+    try:
+        owner = item["user_id"]
+        # Only one batch can declare the day fresh, even if another one commits later.
+        if fresh:
+            key = f"p2n06:sse:{owner}:daily-close-fresh:{item['trade_date']}"
+            if not client.set(key, "1", nx=True, ex=86400):
+                return
+            claimed_key = key
+        publish(
+            client,
+            owner,
+            "data_status",
+            {
+                "dataset": "daily_bars",
+                "data_status": "fresh" if fresh else "partial",
+                "data_as_of": received.isoformat(),
+            },
+            now,
+            f"daily-close:{item['id']}",
+        )
+    except redis.RedisError as exc:
+        if claimed_key is not None:
+            try:
+                client.delete(claimed_key)
+            except redis.RedisError as release_exc:
+                log.warning("daily_bars_close_release_failed: %s", type(release_exc).__name__)
+        log.warning("daily_bars_close_publish_failed: %s", type(exc).__name__)
+
+
 def tick(
     engine: Engine,
     *,
     redis_client: redis.Redis | None = None,
+    sse_client: redis.Redis | None = None,
     transport: fetcher.Transport | None = None,
     grant_reader: GrantReader | None = None,
     clock: fetcher.Clock = lambda: dt.datetime.now(dt.UTC),
@@ -1178,6 +1297,9 @@ def tick(
                 item["id"],
             )
     if result == "done":
+        # The consumer has committed the bars and released the egress lock.
+        if scope and sse_client is not None:
+            _publish_routine_close(engine, sse_client, item, clock())
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):
             _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)

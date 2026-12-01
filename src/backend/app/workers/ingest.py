@@ -197,7 +197,9 @@ def write_heartbeat(settings: Settings) -> None:
                 except Exception:  # noqa: BLE001 - keep heartbeat running
                     logging.warning("verify_licence tick failed")
                 if getattr(settings, "daily_bars_source", "off") == "mairui":
-                    daily_bars_seam(tick_bars, shared_engine, sender=MairuiDailyBarsSource())
+                    daily_bars_seam(
+                        tick_bars, shared_engine, sender=MairuiDailyBarsSource(), sse_client=client
+                    )
                     wake_delayed(shared_engine, client)
                 tick_realtime_quotes(settings, engine=shared_engine)
             elif settings.database_url is not None:
@@ -209,7 +211,9 @@ def write_heartbeat(settings: Settings) -> None:
                     except Exception:  # noqa: BLE001 - keep heartbeat running
                         logging.warning("verify_licence tick failed")
                     if getattr(settings, "daily_bars_source", "off") == "mairui":
-                        daily_bars_seam(tick_bars, engine, sender=MairuiDailyBarsSource())
+                        daily_bars_seam(
+                            tick_bars, engine, sender=MairuiDailyBarsSource(), sse_client=client
+                        )
                         wake_delayed(engine, client)
                     tick_realtime_quotes(settings, engine=engine)
                 finally:

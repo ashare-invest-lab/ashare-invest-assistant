@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import psycopg
 import pytest
+from redis import ConnectionError as RedisConnectionError
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.market import daily_bars, trading_calendar
@@ -23,8 +24,9 @@ from app.ingest.egress import single_egress
 from app.marketdata.daily_bars import DailyBar
 from app.marketdata.daily_bars_outbox import enqueue
 from psycopg import sql
-from sqlalchemy import create_engine, func, insert, select, text, update
+from sqlalchemy import create_engine, event, func, insert, select, text, update
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 DAY = dt.date(2026, 11, 12)
 NOW = dt.datetime(2026, 11, 12, 10, tzinfo=dt.UTC)
@@ -162,6 +164,20 @@ def facts(world):
             conn.execute(select(pipeline_runs).order_by(pipeline_runs.c.started_at)).all(),
             conn.scalar(select(func.count()).select_from(daily_bars)),
         )
+
+
+@pytest.fixture
+def close_sse_client():
+    claimed = set()
+
+    def set_if_absent(key, _value, *, nx, ex):
+        assert nx and ex > 0
+        if key in claimed:
+            return None
+        claimed.add(key)
+        return True
+
+    return SimpleNamespace(set=set_if_absent, delete=claimed.discard)
 
 
 def test_consumer_finishes_original_run_and_redelivery_never_sends(world):
@@ -350,6 +366,7 @@ def test_heartbeat_hooks_only_matching_source_with_zero_default_io(monkeypatch, 
 
     def observed_tick(arg, **kwargs):
         assert isinstance(kwargs["transport"], fetcher.MairuiDailyBarsSource)
+        assert kwargs["sse_client"] is client
         assert arg is engine
         events.append("bars")
         return actual_tick(arg, **kwargs)
@@ -386,3 +403,280 @@ def test_tick_consumes_durable_pending_without_a_redis_delivery(world):
         == 1
     )
     assert process(world, bid) == "noop" and world.calls == CODES
+
+
+@pytest.mark.parametrize("case", ["new", "unchanged", "backfill", "upstream_failure", "redis_failure"])
+def test_tick_notifies_owner_only_after_a_routine_close_is_committed(
+    world, monkeypatch, caplog, case, close_sse_client,
+):
+    module = implementation()
+    client = close_sse_client
+    published = []
+    if case == "unchanged":
+        assert process(world, queue(world)) == "done"
+    bid = queue(
+        world,
+        seq=int(case == "unchanged"),
+        window=1 if case == "backfill" else None,
+        kind="backfill" if case == "backfill" else "daily",
+    )
+
+    def publish(target, owner, kind, data, at, token):
+        assert target is client
+        items, runs, count = facts(world)
+        assert count == len(CODES) and items[-1].status == "done" and runs[-1].status == "ok"
+        published.append((owner, kind, data, at, token))
+        if case == "redis_failure":
+            raise RedisConnectionError()
+
+    monkeypatch.setattr(module, "publish", publish)
+    options = {
+        "sse_client": client,
+        "transport": (lambda *args: (503, None)) if case == "upstream_failure" else world.transport,
+        "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW,
+        "stop": world.root / "STOP",
+        "halt": world.root / "HALTED",
+    }
+    assert module.tick(world.engine, **options) == 1
+    assert module.tick(world.engine, **options) == 0
+    if case in {"new", "redis_failure"}:
+        assert published == [(
+            OWNER,
+            "data_status",
+            {"dataset": "daily_bars", "data_status": "fresh", "data_as_of": f"{DAY}T18:00:00+08:00"},
+            NOW,
+            f"daily-close:{bid}",
+        )]
+        assert facts(world)[0][0].status == "done"
+    else:
+        assert published == []
+    if case == "redis_failure":
+        assert "daily_bars_close_publish_failed: ConnectionError" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("utc_hour", "eligible"), [(6, False), (7, False), (9, True)],
+    ids=["fetched_14_beijing", "fetched_15_boundary", "fetched_after_close"],
+)
+def test_routine_sse_uses_same_batch_fetched_at(
+    world, monkeypatch, utc_hour, eligible, close_sse_client,
+):
+    module = implementation()
+    received = NOW.replace(hour=utc_hour)
+    if eligible:
+        received = received.replace(minute=25, second=7)
+    clock = received
+    grant = replace(GRANT, start=received - dt.timedelta(minutes=1))
+    with world.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, grant_reader=lambda _: grant, now=received
+        ) == 1
+
+    @event.listens_for(world.engine, "before_cursor_execute")
+    def finish_after_reception(conn, cursor, statement, parameters, context, executemany):
+        nonlocal clock
+        if context.isinsert and "INSERT INTO market.daily_bars" in statement:
+            clock = NOW
+
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
+    assert module.tick(
+        world.engine,
+        sse_client=close_sse_client,
+        transport=world.transport,
+        grant_reader=lambda _: grant,
+        clock=lambda: clock,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == 1
+    items, runs, count = facts(world)
+    with world.engine.connect() as conn:
+        assert set(conn.scalars(select(daily_bars.c.fetched_at))) == {received}
+    assert items[0].status == "done" and runs[0].finished_at == NOW and count == len(CODES)
+    if eligible:
+        beijing = dt.timezone(dt.timedelta(hours=8))
+        assert published == [{
+            "dataset": "daily_bars", "data_status": "fresh",
+            "data_as_of": received.astimezone(beijing).isoformat(),
+        }]
+    else:
+        assert published == []
+
+
+def test_routine_sse_read_failure_does_not_fail_tick_or_change_commit(world, monkeypatch, caplog):
+    module = implementation()
+    queue(world)
+    attempted = []
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
+
+    @event.listens_for(world.engine, "before_cursor_execute")
+    def fail_notification_read(conn, cursor, statement, parameters, context, executemany):
+        if (
+            statement.startswith("SELECT")
+            and "app.pipeline_runs.stats" in statement
+            and isinstance(parameters, dict)
+            and "inserted" in parameters.values()
+        ):
+            attempted.append(True)
+            raise OperationalError("fixture notification read", None, RuntimeError("synthetic"))
+
+    assert module.tick(
+        world.engine,
+        sse_client=object(),
+        transport=world.transport,
+        grant_reader=lambda _: GRANT,
+        clock=lambda: NOW,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == 1
+    items, runs, count = facts(world)
+    assert attempted == [True] and not published
+    assert "daily_bars_close_read_failed: OperationalError" in caplog.text
+    assert items[0].status == "done" and runs[0].status == "ok" and count == len(CODES)
+
+
+@pytest.mark.parametrize("approval", [None, {}, {"approved_scope": "synthetic"}])
+@pytest.mark.parametrize("field", ["recovery", "approval"])
+def test_routine_sse_checks_committed_approval_even_if_classified_as_routine(
+    world, monkeypatch, approval, field, close_sse_client,
+):
+    module = implementation()
+    bid = queue(world)
+    assert process(world, bid) == "done"
+    with world.engine.begin() as conn:
+        item = module.ITEMS.where(outbox.c.id == bid)
+        run_id = conn.execute(item).mappings().one()["pipeline_run_id"]
+        fetched_at = conn.scalar(select(func.max(daily_bars.c.fetched_at)))
+        assert fetched_at is not None
+        # A committed synthetic success with a routine-shaped intent isolates the notification veto.
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
+            stats=pipeline_runs.c.stats.concat(
+                {field: approval, "fetched_at": fetched_at.isoformat()}
+            ),
+        ))
+        committed = conn.execute(item).mappings().one()
+        assert module.routine(conn, committed)
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
+    module._publish_routine_close(world.engine, close_sse_client, committed, NOW)
+    assert len(published) == int(approval is None)
+
+
+@pytest.mark.parametrize("approval_only", [True, False], ids=["approval-only", "routine"])
+def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only, close_sse_client):
+    module = implementation()
+    options = {
+        "trade_date": DAY, "user_id": OWNER, "grant_reader": lambda _: GRANT, "now": NOW,
+    }
+    with world.engine.begin() as conn:
+        if approval_only:
+            with pytest.raises(ValueError, match="invalid recovery approval fields"):
+                enqueue(conn, **options, approval={"approved_scope": "synthetic", "max_calls": 5})
+        else:
+            assert enqueue(conn, **options) == 1
+            assert enqueue(conn, **options) == 0
+
+    published = []
+    monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
+    assert module.tick(
+        world.engine,
+        sse_client=close_sse_client,
+        transport=world.transport,
+        grant_reader=lambda _: GRANT,
+        clock=lambda: NOW,
+        stop=world.root / "STOP",
+        halt=world.root / "HALTED",
+    ) == int(not approval_only)
+    if approval_only:
+        assert facts(world) == ([], [], 0)
+        assert world.calls == [] and published == []
+        return
+
+    items, runs, count = facts(world)
+    assert len(items) == len(runs) == 1
+    assert items[0].status == "done" and count == len(CODES)
+    assert [event["data_status"] for event in published] == ["fresh"]
+    assert "approval" not in runs[0].stats
+
+
+@pytest.mark.parametrize(
+    ("next_kind", "next_window", "expected"),
+    [("daily", None, "partial"), ("daily", 1, "fresh"), ("backfill", 1, "fresh")],
+    ids=["routine-pending", "explicit-window", "backfill"],
+)
+def test_routine_close_considers_only_pending_routine_batches(
+    world, monkeypatch, close_sse_client, next_kind, next_window, expected,
+):
+    module = implementation()
+    first = queue(world)
+    queue(world, seq=1, kind=next_kind, window=next_window)
+    published = []
+    monkeypatch.setattr(
+        module, "publish", lambda *args: published.append((args[3]["data_status"], args[5])),
+    )
+
+    assert module.tick(
+        world.engine, sse_client=close_sse_client, transport=world.transport,
+        grant_reader=lambda _: GRANT, clock=lambda: NOW,
+        stop=world.root / "STOP", halt=world.root / "HALTED",
+    ) == 1
+
+    items, runs, count = facts(world)
+    assert [item.status for item in items] == ["done", "pending"]
+    assert next(run.status for run in runs if run.id == items[0].pipeline_run_id) == "ok"
+    assert count == len(CODES)
+    assert published == [(expected, f"daily-close:{first}")]
+
+
+@pytest.mark.parametrize("case", ["success", "publish-failure", "delete-failure"])
+def test_daily_fresh_across_two_successful_batches(
+    world, monkeypatch, close_sse_client, caplog, case,
+):
+    module = implementation()
+    first = queue(world)
+    first_token = f"daily-close:{first}"
+    published = []
+    deletions = []
+    remove_claim = close_sse_client.delete
+
+    def publish(_client, _owner, _kind, data, _at, token):
+        if case != "success" and token == first_token:
+            raise RedisConnectionError()
+        published.append((data["data_status"], token))
+
+    def delete(key):
+        deletions.append(key)
+        if case == "delete-failure":
+            raise RedisConnectionError()
+        remove_claim(key)
+
+    monkeypatch.setattr(module, "publish", publish)
+    monkeypatch.setattr(close_sse_client, "delete", delete)
+    options = {
+        "sse_client": close_sse_client, "transport": world.transport, "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW, "stop": world.root / "STOP", "halt": world.root / "HALTED",
+    }
+    assert module.tick(world.engine, **options) == 1
+    assert published == ([("fresh", first_token)] if case == "success" else [])
+
+    extended = [*CODES, "999993.SH"]
+    monkeypatch.setattr(fetcher, "daily_universe", lambda *_: extended)
+    second = queue(world, seq=1)
+    assert module.tick(world.engine, **options) == 1
+
+    items, runs, count = facts(world)
+    assert [item.status for item in items] == ["done", "done"]
+    assert all(run.status == "ok" and run.stats["inserted"] > 0 for run in runs)
+    assert world.calls == extended and count == len(extended)
+    if case == "success":
+        assert published == [("fresh", first_token)]
+        assert deletions == []
+    else:
+        assert published == ([("fresh", f"daily-close:{second}")] if case == "publish-failure" else [])
+        assert deletions == [f"p2n06:sse:{OWNER}:daily-close-fresh:{DAY}"]
+        assert "daily_bars_close_publish_failed: ConnectionError" in caplog.text
+        assert ("daily_bars_close_release_failed: ConnectionError" in caplog.text) == (
+            case == "delete-failure"
+        )
