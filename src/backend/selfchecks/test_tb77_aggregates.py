@@ -48,6 +48,7 @@ def test_strict_empty_and_row_limit() -> None:
             server_time=dt.datetime.now(dt.UTC),
             trade_date=dt.date(2026, 11, 6),
             session=MarketSession.CLOSED,
+            stale_threshold_s=30,
             account=None,
             account_id=None,
             rows=[row] * 301,
