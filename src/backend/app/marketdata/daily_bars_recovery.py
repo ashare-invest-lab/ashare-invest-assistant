@@ -55,12 +55,17 @@ def targets(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, Owner
         return {}
 
     owner = owners[0]
+    return {str(owner): owner_target(conn, owner, day, now)}
+
+
+def owner_target(
+    conn: Connection, owner: uuid.UUID, day: dt.date, now: dt.datetime
+) -> OwnerTarget:
+    """Resolve an owner's current universe and active licence."""
     licence = active_licence_id(conn, owner, now)
     return {
-        str(owner): {
-            "codes": daily_universe(conn, owner, day),
-            "licence_id": str(licence) if licence is not None else None,
-        }
+        "codes": daily_universe(conn, owner, day),
+        "licence_id": str(licence) if licence is not None else None,
     }
 
 
