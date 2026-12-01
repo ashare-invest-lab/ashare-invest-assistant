@@ -113,16 +113,29 @@ def listed_sh_sz_history_codes(conn: Connection, trade_date: dt.date) -> list[st
 
 
 def validate_backfill_universe(
-    universe: str | None, batch_kind: str, codes: Sequence[str] | None
+    universe: str | None,
+    batch_kind: str,
+    codes: Sequence[str] | None,
+    *,
+    capped_list: bool = False,
+    window_trading_days: int | None = None,
 ) -> None:
+    if capped_list and (
+        batch_kind != "backfill"
+        or type(window_trading_days) is not int
+        or window_trading_days != 1
+        or not codes
+        or any(not isinstance(code, str) or not SH_SZ_CODE.fullmatch(code) for code in codes)
+    ):
+        raise ValueError("call_cap requires an explicit SH/SZ list and one-day backfill")
     if universe is None:
         return
     if universe != "listed_sh_sz":
         raise ValueError("invalid daily-bar universe")
     if batch_kind != "backfill":
         raise ValueError("universe requires batch_kind=backfill")
-    if codes is not None:
-        raise ValueError("universe and codes are mutually exclusive")
+    if codes is not None and not capped_list:
+        raise ValueError("universe and codes are mutually exclusive without a call cap")
 
 
 def history_query(start: dt.date, end: dt.date) -> str:
@@ -426,11 +439,15 @@ def fetch_mairui_daily_bars(
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
+    capped_list: bool = False,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
-    validate_backfill_universe(universe, batch_kind, codes_filter)
+    validate_backfill_universe(
+        universe, batch_kind, codes_filter,
+        capped_list=capped_list, window_trading_days=window_trading_days,
+    )
     send = transport if transport is not None else _transport_disabled
     stop = stop_path if stop_path is not None else LISTS_STOP
     halt = halt_path if halt_path is not None else HALT
@@ -526,13 +543,13 @@ def fetch_mairui_daily_bars(
         )
         return 0
 
-    if universe == "listed_sh_sz":
+    if universe == "listed_sh_sz" or capped_list:
         codes = listed_sh_sz_history_codes(conn, trade_date)
     else:
         codes = daily_universe(conn, user_id, trade_date)
-        if codes_filter is not None:
-            selected = set(codes_filter)
-            codes = [code for code in codes if code in selected]
+    if codes_filter is not None:
+        selected = set(codes_filter)
+        codes = [code for code in codes if code in selected]
     if (halt_path is None and batch_kind == "daily" and window_trading_days is None
             and universe is None and codes_filter is None
             and trade_date == _stamp(now).astimezone(BEIJING).date()):

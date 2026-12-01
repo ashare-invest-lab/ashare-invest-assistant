@@ -64,6 +64,8 @@ _AUDIT_TABLES = {
     ),
 }
 _TABLES = ", ".join(f"app.{table}" for table in _AUDIT_TABLES)
+_RETAINED_SCHEMA = "halt_clear_audit_retained"
+_AUDIT_GUARD = f"{_RETAINED_SCHEMA}.reject_change()"
 _FUNCTIONS = (
     "ops.daily_bars_halt_clear(text, uuid, integer)",
     "ops.daily_bars_halt_clear_unfreeze(text, uuid)",
@@ -105,6 +107,7 @@ def _ensure_audit_table(
             f"('{name}', '{type_name}'::pg_catalog.regtype::pg_catalog.oid, "
             f"{required}, {default_value})"
         )
+    op.execute(f"ALTER TABLE IF EXISTS {_RETAINED_SCHEMA}.{table} SET SCHEMA app")
     op.execute(f"""
         CREATE TABLE IF NOT EXISTS app.{table} (
           {", ".join(definitions)},
@@ -144,21 +147,40 @@ def _ensure_audit_table(
         END
         $shape$;
     """)
+    _protect_audit_table(table)
+    op.execute(f"GRANT SELECT, INSERT ON app.{table} TO aia_halt_clear_owner")
+
+
+def _ensure_audit_guard() -> None:
+    op.execute(f"CREATE SCHEMA IF NOT EXISTS {_RETAINED_SCHEMA}")
+    op.execute(f"REVOKE ALL ON SCHEMA {_RETAINED_SCHEMA} FROM PUBLIC")
+    op.execute(f"""
+        CREATE OR REPLACE FUNCTION {_AUDIT_GUARD} RETURNS trigger
+        LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $guard$
+        BEGIN
+          RAISE EXCEPTION '%.% 只追加/不可变：禁止 %', TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP
+            USING ERRCODE = 'restrict_violation';
+        END;
+        $guard$;
+    """)
+    op.execute(f"REVOKE ALL ON FUNCTION {_AUDIT_GUARD} FROM PUBLIC")
+
+
+def _protect_audit_table(table: str) -> None:
     op.execute(f"""
         CREATE OR REPLACE TRIGGER {table}_no_mutation
           BEFORE UPDATE OR DELETE ON app.{table}
-          FOR EACH ROW EXECUTE FUNCTION app.reject_mutation()
+          FOR EACH ROW EXECUTE FUNCTION {_AUDIT_GUARD}
     """)
     op.execute(f"""
         CREATE OR REPLACE TRIGGER {table}_no_truncate
           BEFORE TRUNCATE ON app.{table}
-          FOR EACH STATEMENT EXECUTE FUNCTION app.reject_truncate()
+          FOR EACH STATEMENT EXECUTE FUNCTION {_AUDIT_GUARD}
     """)
     op.execute(f"""
         ALTER TABLE app.{table}
           ENABLE TRIGGER {table}_no_mutation, ENABLE TRIGGER {table}_no_truncate
     """)
-    op.execute(f"GRANT SELECT, INSERT ON app.{table} TO aia_halt_clear_owner")
 
 
 def upgrade() -> None:
@@ -194,6 +216,7 @@ def upgrade() -> None:
           ON app.daily_bars_outbox TO aia_halt_clear_owner
     """)
     op.execute("GRANT SELECT (id, stats) ON app.pipeline_runs TO aia_halt_clear_owner")
+    _ensure_audit_guard()
     for table, (columns, constraints) in _AUDIT_TABLES.items():
         _ensure_audit_table(table, columns, constraints)
     op.execute(f"""
@@ -467,6 +490,22 @@ def downgrade() -> None:
     for signature in _FUNCTIONS:
         op.execute(f"DROP FUNCTION IF EXISTS {signature}")
     op.execute(f"REVOKE SELECT, INSERT ON {_TABLES} FROM aia_halt_clear_owner")
+    # Rebind tables from early 0046 builds before 0003 removes its generic guard.
+    _ensure_audit_guard()
+    for table in _AUDIT_TABLES:
+        _protect_audit_table(table)
+    any_audit_rows = " OR ".join(f"EXISTS (SELECT FROM app.{table})" for table in _AUDIT_TABLES)
+    op.execute(f"""
+        DO $drop_empty$
+        BEGIN
+          IF NOT ({any_audit_rows}) THEN
+            DROP TABLE {_TABLES};
+            DROP FUNCTION {_AUDIT_GUARD};
+            DROP SCHEMA {_RETAINED_SCHEMA};
+          END IF;
+        END
+        $drop_empty$;
+    """)
     op.execute("""
         DO $acl$
         BEGIN

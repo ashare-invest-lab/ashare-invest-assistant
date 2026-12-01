@@ -940,8 +940,11 @@ def daily_bars_fetch_task(
     from app.marketdata import daily_bars_outbox
     from app.workers.jobs import _engine
 
-    validate_backfill_universe(universe, batch_kind, codes)
     cap = None if call_cap is _NO_CALL_CAP else daily_bars_outbox.parse_call_cap(call_cap)
+    validate_backfill_universe(
+        universe, batch_kind, codes,
+        capped_list=cap is not None, window_trading_days=window_trading_days,
+    )
     day, uid = _validate_task_args(trade_date, user_id, window_trading_days)
     if batch_kind == "backfill" and window_trading_days is None:
         raise ValueError("window_trading_days is required for backfill")

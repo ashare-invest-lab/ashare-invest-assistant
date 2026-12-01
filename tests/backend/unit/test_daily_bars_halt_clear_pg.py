@@ -66,7 +66,7 @@ class HaltClearDB:
 def _halt_clear_database() -> Iterator[HaltClearDB]:
     preset = os.environ.get("AIA_TEST_DATABASE_URL", "").strip()
     if not preset:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PG 用例")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL，须使用隔离 PG", pytrace=False)
     try:
         url = make_url(preset)
         if url.get_backend_name() not in {"postgresql", "postgres"}:
@@ -84,7 +84,7 @@ def _halt_clear_database() -> Iterator[HaltClearDB]:
     try:
         admin = psycopg.connect(admin_url, autocommit=True)
     except psycopg.Error:
-        pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG")
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG", pytrace=False)
 
     run_id = uuid.uuid4().hex
     db_name = "halt_clear_test_" + run_id
@@ -138,7 +138,7 @@ def _halt_clear_database() -> Iterator[HaltClearDB]:
                 try:
                     with pytest.MonkeyPatch.context() as env:
                         env.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
-                        action = command.downgrade if revision == "0043" else command.upgrade
+                        action = command.downgrade if revision in {"0043", "base"} else command.upgrade
                         action(Config(str(ROOT / "src/backend/alembic.ini")), revision)
                 finally:
                     if not ci:
@@ -996,7 +996,71 @@ def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
         assert (freezes, relatches) == before[1:]
 
 
+def test_base_roundtrip_preserves_nonempty_audit_tables(roundtrip_db: HaltClearDB) -> None:
+    db = roundtrip_db.engine
+    tables = (halt_clear_audit, halt_clear_freeze, halt_relatch_audit)
+    # These are isolated audit fixtures, independent of any operational outbox.
+    # The 0035 guard still refuses a downgrade when there are real outbox rows.
+    item = uuid.uuid4()
+    seed = {
+        "actor": "fictional-roundtrip",
+        "outbox_id": item,
+        "approval": APPROVAL,
+        "reason": "manual_stop",
+        "old_status": "halted",
+    }
+    with db.begin() as conn:
+        conn.execute(insert(halt_clear_audit).values(**seed, frozen_count=1, frozen_ids=[item]))
+        conn.execute(insert(halt_clear_freeze).values(**seed, action="frozen", halt_outbox_id=item))
+        conn.execute(insert(halt_relatch_audit).values(**seed))
+        expected = [conn.execute(select(table)).one() for table in tables]
+        oids = [
+            conn.scalar(text("SELECT pg_catalog.to_regclass(:table)::oid"), {"table": table.fullname})
+            for table in tables
+        ]
+
+    roundtrip_db.migrate("base")
+    with db.begin() as conn:
+        assert not conn.execute(text("SELECT version_num FROM public.alembic_version")).all()
+        for table, row, oid in zip(tables, expected, oids, strict=True):
+            retained_table = f"halt_clear_audit_retained.{table.name}"
+            assert conn.scalar(
+                text("SELECT pg_catalog.to_regclass(:table)::oid"), {"table": retained_table}
+            ) == oid
+            assert conn.execute(text(f"SELECT * FROM {retained_table}")).one() == row
+            _assert_append_only(conn, retained_table, row.id)
+
+    roundtrip_db.migrate("head")
+    with db.begin() as conn:
+        for table, row, oid in zip(tables, expected, oids, strict=True):
+            assert conn.execute(select(table)).one() == row
+            assert conn.scalar(
+                text("SELECT pg_catalog.to_regclass(:table)::oid"), {"table": table.fullname}
+            ) == oid
+            _assert_append_only(conn, table.fullname, row.id)
+
+
+def test_empty_audit_tables_are_removed_on_downgrade(roundtrip_db: HaltClearDB) -> None:
+    db = roundtrip_db.engine
+    roundtrip_db.migrate("0043")
+    with db.connect() as conn:
+        for table in (AUDIT, FREEZE, RELATCH_AUDIT):
+            assert conn.scalar(text("SELECT pg_catalog.to_regclass(:table)"), {"table": table}) is None
+        assert conn.scalar(
+            text("SELECT pg_catalog.to_regnamespace('halt_clear_audit_retained')")
+        ) is None
+    roundtrip_db.migrate("base")
+    roundtrip_db.migrate("head")
+    with db.connect() as conn:
+        for table in (AUDIT, FREEZE, RELATCH_AUDIT):
+            assert conn.execute(text(f"SELECT * FROM {table}")).all() == []
+
+
 def test_reupgrade_rejects_incompatible_retained_columns(roundtrip_db: HaltClearDB) -> None:
+    with roundtrip_db.engine.begin() as conn:
+        target = _seed_intent(conn, _seed_user(conn), 0, status="halted")
+    with _maint_engine(roundtrip_db) as maint, maint.begin() as conn:
+        assert conn.scalar(CALL, {"approval": APPROVAL, "id": target, "expected_frozen": 0}) == "cleared"
     roundtrip_db.migrate("0043")
     with roundtrip_db.engine.begin() as conn:
         conn.exec_driver_sql(f"ALTER TABLE {FREEZE} ADD COLUMN fictional_incompatible text")
