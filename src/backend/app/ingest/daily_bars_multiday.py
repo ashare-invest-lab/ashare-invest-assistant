@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 # Request-window assumption; the provider does not publish a per-response row limit.
 DEFAULT_PAGE_DAYS = 250
+MAX_CALLS_PER_TAG = 500
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class MultidayBatch:
     def __post_init__(self) -> None:
         if not isinstance(self.tag, str) or not re.fullmatch(r"[A-Z0-9_-]{1,32}", self.tag):
             raise DailyBarsPlanError("daily_bars_multiday_tag_invalid")
-        if type(self.max_calls) is not int or self.max_calls < 1:
+        if type(self.max_calls) is not int or not 1 <= self.max_calls <= MAX_CALLS_PER_TAG:
             raise DailyBarsPlanError("daily_bars_multiday_cap_invalid")
         if self.daily_max_calls is not None and (
             type(self.daily_max_calls) is not int or self.daily_max_calls < 1

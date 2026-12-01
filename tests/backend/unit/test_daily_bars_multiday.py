@@ -12,6 +12,7 @@ from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import egress
 from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
+from app.ingest.daily_bars_plan import DailyBarsPlanError
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 
@@ -26,6 +27,12 @@ DAYS = tuple(day for day in CALENDAR if day.weekday() < 5 and day not in HOLIDAY
 
 def test_calendar_segments_do_not_bridge_existing_bars():
     assert list(missing_runs(DAYS, set(DAYS) - {DAYS[4]})) == [DAYS[:4], DAYS[5:]]
+
+
+def test_batch_approval_has_a_per_tag_ceiling_without_a_default_daily_ceiling():
+    assert MultidayBatch("EDGE", 500).daily_max_calls is None
+    with pytest.raises(DailyBarsPlanError, match="daily_bars_multiday_cap_invalid"):
+        MultidayBatch("OVER", 501)
 
 
 @pytest.fixture
