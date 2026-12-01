@@ -620,6 +620,7 @@ def test_audit_committed_counts_and_exact_payload(
 
 @pytest.mark.parametrize(("status", "raw", "signal", "business", "halted"), [
     (503, b"unrecognized synthetic text", Signal.UNKNOWN_RESPONSE, None, True),
+    (503, rb"unrecognized synthetic \u0074ext", Signal.UNKNOWN_RESPONSE, None, True),
     (200, b' { "code" : 103 } ', Signal.IP_LIMITED, "103", False),
     (404, b"", Signal.CLIENT_ERROR, None, False),
 ])
@@ -662,14 +663,50 @@ def test_audit_dry_run_creates_nothing(peer: SimpleNamespace) -> None:
 def test_audit_rejects_credential_echo(peer: SimpleNamespace, escape: bool) -> None:
     echoed = (rf"\u{ord(peer.secret[0]):04x}" + peer.secret[1:]) if escape else peer.secret
     peer.reply.read.return_value = ('{ "note": "' + echoed + '" }').encode()
+    assert_credential_body_rejected(peer)
+
+
+def assert_credential_body_rejected(peer: SimpleNamespace) -> None:
     with pytest.raises(SystemExit):
         cli_main([*COMMAND, *APPLY])
     assert peer.wire.call_count == peer.get.call_count == 1
+    assert not list(peer.root.glob("*.body"))
     record = audit_record(peer)
     assert record["outcome"] == "credential_echo_rejected" and record["written"] == 0
     assert record["http_status"] == 200 and record["body_file"] is None
-    assert not list(peer.root.glob("*.body"))
     peer.fake.core.return_value.complete.assert_called_once()
+
+
+@pytest.mark.parametrize("member", [
+    "authorization", "secret", "licence", "license", "api-key", "access_key", "token",
+    "certificate", "cert", "account", "password", "private_key", "credential", "账号", "证书",
+])
+@pytest.mark.parametrize("separator", [":", "="])
+def test_audit_rejects_unquoted_credential_member(
+    peer: SimpleNamespace, member: str, separator: str,
+) -> None:
+    peer.reply.read.return_value = f"{member}{separator} fictional response value".encode()
+    assert_credential_body_rejected(peer)
+
+
+@pytest.mark.parametrize("member", [
+    r'noise "certificate":"fictional response value"',
+    r'\"\u0063ertificate\":\"fictional response value\"',
+    r'\\\"\\u0063ertificate\\\":\\\"fictional response value\\\"',
+])
+def test_audit_rejects_escaped_credential_member(peer: SimpleNamespace, member: str) -> None:
+    peer.reply.read.return_value = member.encode()
+    assert_credential_body_rejected(peer)
+
+
+@pytest.mark.parametrize("initial", [r"\x66", r"\U00000066", r"\\u0066", r"\\\\u0066"])
+def test_audit_rejects_layered_credential_echo(peer: SimpleNamespace, initial: str) -> None:
+    fictional = "fictional-\U0001f680\nresponse"
+    peer.secret = fictional
+    peer.fake.credential.return_value = fictional
+    escaped = json.dumps(fictional, ensure_ascii=True)[1:-1]
+    peer.reply.read.return_value = ("echo: " + initial + escaped[1:]).encode()
+    assert_credential_body_rejected(peer)
 
 
 def test_audit_uncertain_transport(peer: SimpleNamespace) -> None:

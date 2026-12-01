@@ -19,6 +19,20 @@ from urllib.parse import unquote
 from app.ingest import egress
 from app.ingest.daily_lists import DailyHaltError, response_signal
 
+# Keep the text aliases and escape limit aligned with the SE1 receipt (PR #590).
+_SENSITIVE_FIELD = re.compile(
+    r"authorization|secret|licen[cs]e|(?:api|access)[_-]?key|token|"
+    r"certificate|cert|account|password|private[_-]?key|credential|账号|证书",
+    re.IGNORECASE,
+)
+_TEXT_MEMBER = re.compile(
+    r"""(?<![\w-])([\w-]++(?:[ \t]+id\b)?)(?:\\?["'])?\s*[:=]""", re.IGNORECASE
+)
+_QUOTED_TEXT = re.compile(r'("(?:[^"\\]++|\\.)*+")(?:\s*([:=]))?')
+_TEXT_ESCAPE = re.compile(
+    r"\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|.)", re.DOTALL
+)
+
 
 class MinuteAuditError(DailyHaltError):
     """A local evidence failure never authorizes another send."""
@@ -78,24 +92,56 @@ def _anonymous_subject(directory: Path, code: str) -> str:
     return hmac.digest(key, code.encode(), "sha256").hex()[:24]
 
 
-def _echoes(raw: bytes, secret: str) -> bool:
-    if not secret:
-        return False
-    text = raw.decode(json.detect_encoding(raw), errors="replace")
-    if secret.encode() in raw or secret in unquote(text):
+def _decode_text_escape(match: re.Match[str]) -> str:
+    escape = match[0][1:]
+    if len(escape) > 1:
+        codepoint = int(escape[1:], 16)
+        return chr(codepoint) if codepoint <= 0x10FFFF else ""
+    return {"n": "\n", "t": "\t", "r": "\r"}.get(escape, escape)
+
+
+def _has_sensitive_member(text: str) -> bool:
+    return any(_SENSITIVE_FIELD.search(match[1]) for match in _TEXT_MEMBER.finditer(text))
+
+
+def _mentions_secret(text: str, secret: str) -> bool:
+    return bool(secret and secret in unquote(text))
+
+
+def _sensitive_text(text: str, secret: str) -> bool:
+    if "\x00" in text or _has_sensitive_member(text) or _mentions_secret(text, secret):
         return True
-    # Inspect all escaped JSON strings, including repeated keys lost by a JSON decoder.
-    if "\\" in text:
-        for match in re.finditer(r'"(?:[^"\\]|\\.)*"', text):
-            token = match.group()
-            if "\\" in token:
-                try:
-                    value: str = json.loads(token)
-                except ValueError:
-                    continue
-                if secret in unquote(value):
+    # Inspect strings individually so repeated keys and embedded text are not lost.
+    for match in _QUOTED_TEXT.finditer(text):
+        token, separator = match.groups()
+        if "\\" in token:
+            try:
+                token = json.loads(token)
+            except ValueError:
+                if separator:
                     return True
+                continue
+            if _mentions_secret(token, secret):
+                return True
+        if separator and _SENSITIVE_FIELD.search(token):
+            return True
+    for _ in range(3):
+        if "\\" not in text:
+            break
+        decoded = _TEXT_ESCAPE.sub(_decode_text_escape, text)
+        if decoded == text:
+            break
+        # Combine separately escaped surrogate pairs before matching the credential.
+        text = decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        if _mentions_secret(text, secret) or _has_sensitive_member(text):
+            return True
     return False
+
+
+def _sensitive_payload(raw: bytes, secret: str) -> bool:
+    return bool(secret and secret.encode() in raw) or _sensitive_text(
+        raw.decode(json.detect_encoding(raw), errors="replace"), secret,
+    )
 
 
 class MinuteRequest:
@@ -134,7 +180,7 @@ class MinuteRequest:
         """Persist the bounded entity before decoding. Let egress finish its own settlement."""
         self.fields.update(http_status=status, delivery="response_received")
         try:
-            if _echoes(payload, secret):
+            if _sensitive_payload(payload, secret):
                 self.save("credential_echo_rejected")
                 self.retention_error = "minute audit rejected a credential echo; do not retry"
                 return
