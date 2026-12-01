@@ -109,7 +109,7 @@ def _collect(engine, monkeypatch, bodies, years, *, now=NOW):
         user_id=USER_ID,
         secret="",
         clock=lambda: now,
-        transport=transport,
+        sender=transport,
         stop=Path("/nonexistent/STOP"),
         halt=Path("/nonexistent/HALT"),
     )

@@ -110,7 +110,9 @@ def calendar_state(
 ) -> tuple[bool, dt.datetime | None]:
     day = at.astimezone(BJT).date()
     current = conn.execute(
-        select(trading_calendar).where(trading_calendar.c.date == day)
+        select(trading_calendar.c.date, trading_calendar.c.is_open).where(
+            trading_calendar.c.date == day
+        )
     ).one_or_none()
     if current is None:
         lo, hi = conn.execute(

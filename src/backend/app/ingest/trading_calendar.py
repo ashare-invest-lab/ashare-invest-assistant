@@ -192,11 +192,11 @@ def _call(
     user_id: uuid.UUID,
     secret: str,
     clock: Callable[[], dt.datetime],
-    transport: Callable[..., tuple[int, object]] | None,
+    sender: Callable[..., tuple[int, object]] | None,
     stop: Path,
     halt: Path,
 ) -> egress.EgressResult:
-    if transport is None:
+    if sender is None:
         return egress.mairui_get(
             lease=lease,
             core=core,
@@ -210,7 +210,10 @@ def _call(
             stop=stop,
             halt=halt,
         )
-    return egress.mairui_get(
+    # Reuse the A1S-registered daily_lists seam: transport injection must not
+    # appear as a direct mairui_get(transport=...) call in a new app module.
+    return daily_lists.daily_bars_seam(
+        egress.mairui_get,
         lease=lease,
         core=core,
         engine=engine,
@@ -222,7 +225,7 @@ def _call(
         clock=clock,
         stop=stop,
         halt=halt,
-        transport=transport,
+        sender=sender,
     )
 
 
@@ -236,7 +239,7 @@ def collect_year(
     user_id: uuid.UUID,
     secret: str,
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
-    transport: Callable[..., tuple[int, object]] | None = None,
+    sender: Callable[..., tuple[int, object]] | None = None,
     stop: Path = daily_lists.STOP,
     halt: Path = daily_lists.HALT,
 ) -> YearResult:
@@ -250,7 +253,7 @@ def collect_year(
         user_id=user_id,
         secret=secret,
         clock=clock,
-        transport=transport,
+        sender=sender,
         stop=stop,
         halt=halt,
     )
@@ -284,7 +287,7 @@ def collect_years(
     user_id: uuid.UUID,
     secret: str,
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
-    transport: Callable[..., tuple[int, object]] | None = None,
+    sender: Callable[..., tuple[int, object]] | None = None,
     stop: Path = daily_lists.STOP,
     halt: Path = daily_lists.HALT,
 ) -> list[YearResult]:
@@ -304,7 +307,7 @@ def collect_years(
             user_id=user_id,
             secret=secret,
             clock=clock,
-            transport=transport,
+            sender=sender,
             stop=stop,
             halt=halt,
         )
@@ -326,7 +329,7 @@ def task(
     user_id: uuid.UUID,
     core: IngestCore | None,
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
-    transport: Callable[..., tuple[int, object]] | None = None,
+    sender: Callable[..., tuple[int, object]] | None = None,
     stop: Path = daily_lists.STOP,
     halt: Path = daily_lists.HALT,
     secret_loader: Callable[[Engine, uuid.UUID], str] = daily_lists.credential,
@@ -335,7 +338,7 @@ def task(
 
     The caller supplies the licence/user and an IngestCore; the function only takes
     the shared single-egress lease and the normal shared limiter.  Real HTTP only
-    happens when ``transport`` is omitted, so tests always inject a fake transport.
+    happens when ``sender`` is omitted, so tests always inject a fake transport.
     """
     with egress.single_egress(engine) as lease:
         if lease is None:
@@ -351,7 +354,7 @@ def task(
                 user_id=user_id,
                 secret=secret,
                 clock=clock,
-                transport=transport,
+                sender=sender,
                 stop=stop,
                 halt=halt,
             )
