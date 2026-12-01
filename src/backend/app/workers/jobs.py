@@ -616,8 +616,6 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                     approved_at = parse_recovery_approved_at(body.get("approved_at"))
                     if approved_at is None:
                         log.warning("legacy recovery without approved_at, needs fresh --apply")
-                        done.append((task, "blocked"))
-                        continue
                 args = dict(body.get("args") or {})
                 attempt = int(body.get("attempt", 1))
             except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
@@ -649,7 +647,9 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 delivery_token = (
                     DELIVERY_DAY.set(enqueued_day) if enqueued_day is not None else None
                 )
-                approval_token = RECOVERY_APPROVED_AT.set(approved_at) if approved_at else None
+                approval_token = (
+                    RECOVERY_APPROVED_AT.set(approved_at) if task == DAILY_BARS_RECOVER else None
+                )
                 try:
                     n = fn(settings, **args)
                 finally:
@@ -684,6 +684,9 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             finally:
                 if task in LOCKED_TASKS and r.get(lock) == token.encode():
                     r.delete(lock)
+            if task == DAILY_BARS_RECOVER and approved_at is None:
+                done.append((task, "blocked"))
+                continue
             log.info("worker 任务 %s 完成：%s", task, n)
             done.append((task, "ok"))
             if task == ANALYZE:

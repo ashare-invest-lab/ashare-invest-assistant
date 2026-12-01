@@ -16,6 +16,7 @@ from typing import TypeGuard, cast
 
 import redis
 from sqlalchemy import Connection, DateTime, Engine, case, func, select, update
+from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
@@ -51,6 +52,9 @@ IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
 RECOVERY_WINDOW_HELD = "daily_bars_recovery_window_held"
+_RESPONSE_STOP_ERRORS = tuple(
+    f"daily_bars_{signal.value}" for signal in Signal if signal != Signal.OK
+)
 
 
 class UpstreamHaltError(RuntimeError):
@@ -173,13 +177,19 @@ def _recovery_tag_stopped(
     if not isinstance(tag, str):
         return False
     stats = pipeline_runs.c.stats
+    # A fully sent batch with missing bars can also report RECOVERY_STOPPED.
+    legacy_response_stop = (pipeline_runs.c.status == "failed") & (
+        pipeline_runs.c.error.in_(_RESPONSE_STOP_ERRORS)
+        | stats["issues"].has_any(array(_RESPONSE_STOP_ERRORS))
+    )
     stopped = select(pipeline_runs.c.id).where(
         pipeline_runs.c.id != run_id,
         pipeline_runs.c.finished_at >= created_at,
         stats["recovery"]["tag"].astext == tag,
         stats.contains({"recovery_tag_stopped": True})
         | stats.contains({"recovery_hard_halt": True})
-        | stats["response"].astext.is_not(None),
+        | stats["response"].astext.is_not(None)
+        | legacy_response_stop,
     )
     return bool(conn.scalar(select(stopped.exists())))
 

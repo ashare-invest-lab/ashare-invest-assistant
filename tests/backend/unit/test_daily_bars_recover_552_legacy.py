@@ -140,13 +140,9 @@ def test_legacy_recovery_message_without_approved_at_fails_closed(
         "recovery": rules.TAG,
         **_legacy_approval(world, other, codes),
     }
-    if source == "jobs":
-        message = _legacy_message(market.DAILY_BARS_RECOVER, args, world.now)
-        world.queue.lpush(jobs.QUEUE_KEY, message)
-    else:
-        message = _legacy_message(market.DAILY_BARS_RECOVER, args, delivery)
-        world.queue.zadd(jobs.DELAYED_KEY, {message: delivery.timestamp()})
-    world.queue.zadd.reset_mock()
+    message = _legacy_message(
+        market.DAILY_BARS_RECOVER, args, world.now if source == "jobs" else delivery,
+    )
 
     _stop_with_429(world, first.id)
     # Make B the sole eligible original owner when its already queued message arrives.
@@ -161,21 +157,40 @@ def test_legacy_recovery_message_without_approved_at_fails_closed(
     old_rows = _snapshot(world)
 
     world.now = delivery
-    jobs.beat_slots(world.settings, world.queue, world.now)
-    jobs.worker_tick(world.settings, world.queue)
-    _poll(world)
+    seen = set()
+    for _ in range(3):
+        if source == "jobs":
+            world.queue.lpush(jobs.QUEUE_KEY, message)
+        else:
+            world.queue.zadd(jobs.DELAYED_KEY, {message: delivery.timestamp()})
+        world.queue.zadd.reset_mock()
+        jobs.beat_slots(world.settings, world.queue, world.now)
+        assert jobs.worker_tick(world.settings, world.queue) == [
+            (market.DAILY_BARS_RECOVER, "blocked"),
+        ]
+
+        (new,) = [item for item in base._batches(world) if item.id not in old_rows[0]]
+        seen.add(new.id)
+        saved = base._item(world, new.id)
+        assert saved["error_code"] == consumer.RECOVERY_STOPPED
+        assert consumer.RECOVERY_STOPPED in saved["stats"]["issues"]
+        base._assert_recovery_requires_apply(saved)
+        assert base._charges(saved) == (0, 0)
+        _poll(world)
+        assert world.calls == []
+        world.queue.zadd.assert_not_called()
 
     items, runs = _snapshot(world)
-    new_ids = items.keys() - old_rows[0].keys()
-    new_stats = [runs[items[item_id].pipeline_run_id].stats for item_id in new_ids]
-    new_ledger = [(stats.get("reserved", 0), stats.get("settled", 0)) for stats in new_stats]
-    assert (
-        len(world.calls), len(new_ids), new_ledger, world.queue.zadd.call_count
-    ) == (0, 0, [], 0)
+    old_items, old_runs = old_rows
+    assert items.keys() - old_items.keys() == seen == {new.id}
+    assert runs.keys() - old_runs.keys() == {new.pipeline_run_id}
+    run = runs[new.pipeline_run_id]
+    assert (run.error, run.finished_at) == (consumer.RECOVERY_STOPPED, new.finished_at)
+    assert {item_id: items[item_id] for item_id in old_items} == old_items
+    assert {run_id: runs[run_id] for run_id in old_runs} == old_runs
     assert world.queue.messages == []
     assert world.queue.zrangebyscore(jobs.DELAYED_KEY, 0, float("inf")) == []
-    assert (items, runs) == old_rows
-    _apply_fresh(world, capsys, codes, old_rows)
+    _apply_fresh(world, capsys, codes, (items, runs))
 
 
 def test_legacy_egress_denied_retry_intent_fails_closed_after_upgrade(

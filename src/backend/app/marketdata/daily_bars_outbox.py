@@ -143,7 +143,7 @@ def _enqueue(
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
 ) -> int:
-    """Commit intent and its running pipeline row together; DB is the durable queue.
+    """Commit intent and its pipeline row together; DB is the durable queue.
 
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
@@ -169,6 +169,7 @@ def _enqueue(
     if stamp.tzinfo is None:
         raise ValueError("now must include timezone")
     approved_at = RECOVERY_APPROVED_AT.get() if recovery is not None else None
+    unapproved = recovery is not None and approved_at is None
     if approved_at is not None and (
         approved_at > stamp
         or approved_at.astimezone(BEIJING).date() != stamp.astimezone(BEIJING).date()
@@ -186,6 +187,7 @@ def _enqueue(
         codes = sorted(set(codes))
         suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
         if recovery is not None:
+            # Unapproved messages reuse the legacy key to preserve existing rows.
             suffix = f":recover={recovery}"
             if approved_at is not None:
                 # Queue redelivery and scheduled wakes keep the original approval identity.
@@ -193,7 +195,7 @@ def _enqueue(
 
     if universe is not None:
         suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
-    if batch_budget(batch_kind).kind == "unset":
+    if not unapproved and batch_budget(batch_kind).kind == "unset":
         _record_run(
             conn,
             trade_date,
@@ -214,6 +216,8 @@ def _enqueue(
             else ingest.read_daily_bars_grant(now=stamp, user_id=owner)
         )
         if not valid_grant(grant, owner, stamp):
+            if unapproved:
+                continue
             _record_run(
                 conn,
                 trade_date,
@@ -235,7 +239,8 @@ def _enqueue(
         ).first()
         if existing:
             if (
-                remaining is not None
+                not unapproved
+                and remaining is not None
                 and existing.status == "pending"
                 and existing.attempted_at is None
             ):
@@ -249,6 +254,10 @@ def _enqueue(
                 )
             continue
         stats = _empty_stats(owner, window_trading_days)
+        error = ingest.RECOVERY_STOPPED if unapproved else None
+        finished_at = stamp if unapproved else None
+        if unapproved:
+            stats.update(issues=[ingest.RECOVERY_STOPPED], reserved=0, settled=0)
         if recovery is not None:
             recovery_stats = {
                 **(approval or {}), "tag": recovery, "requested_at": stamp.isoformat(),
@@ -268,9 +277,10 @@ def _enqueue(
                 kind="daily_batch",
                 step="daily_bars.fetch",
                 run_date=trade_date,
-                status="running",
+                status="failed" if unapproved else "running",
                 started_at=stamp,
-                finished_at=None,
+                finished_at=finished_at,
+                error=error,
                 stats=stats,
             )
             .returning(pipeline_runs.c.id)
@@ -288,8 +298,10 @@ def _enqueue(
                 source_licence_id=grant.licence_id,
                 receipt_id=grant.receipt_id,
                 receipt_digest=grant.digest,
-                status="pending",
+                status="failed" if unapproved else "pending",
                 created_at=approved_at or stamp,
+                finished_at=finished_at,
+                error_code=error,
             )
         )
         count += 1

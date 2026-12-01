@@ -870,8 +870,7 @@ def daily_bars_recover_task(
     from app.marketdata import daily_bars_recovery as rules
     from app.workers.jobs import _engine
 
-    if daily_bars_outbox.RECOVERY_APPROVED_AT.get() is None:
-        return 0
+    unapproved = daily_bars_outbox.RECOVERY_APPROVED_AT.get() is None
     day, uid = _validate_task_args(trade_date, user_id, 1)
     if uid is None:
         raise ValueError("user_id is required for recovery")
@@ -914,13 +913,13 @@ def daily_bars_recover_task(
                 ))
             )
 
-        if blocked():
+        if not unapproved and blocked():
             return 0
         daily_bars_outbox.enqueue(
             conn, trade_date=day, user_id=uid, window_trading_days=1,
             batch_kind="backfill", codes=codes, recovery=recovery, approval=approval,
         )
-        if blocked():
+        if not unapproved and blocked():
             raise DeliveryExpiredError
     return 0
 
