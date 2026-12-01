@@ -66,7 +66,7 @@ MONEY = Example(
 )
 INCOME = Example(
     "income", "/hsstock/financial/income/{code}/", "/hsstock/financial/income/999992.SH/",
-    "999992.SH", (dt.date(2026, 7, 1), dt.date(2026, 10, 31)), "",
+    "999992.SH", (dt.date(2026, 7, 1), dt.date(2026, 10, 31)), "?st=20260701&et=20261031",
 )
 
 
@@ -85,6 +85,7 @@ class FakeEgress:
         assert self.shared_get.call_count == shared_calls
         kwargs = self.shared_get.call_args_list[0].kwargs
         assert kwargs["path"] == example.path
+        assert kwargs["query"] == example.query
         assert kwargs["stop"] == self.readers.stops.stop
         assert kwargs["halt"] == self.readers.stops.shared
         assert kwargs["halt"] != self.listed

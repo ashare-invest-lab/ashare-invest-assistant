@@ -132,6 +132,25 @@ def test_matching_scope_uses_shared_egress_once(pg_egress: FakeEgress, example: 
     pg_egress.assert_no_halts()
 
 
+@pytest.mark.parametrize("example", [MONEY, INCOME], ids=["moneyflow", "income"])
+def test_request_outside_official_window_does_not_send(
+    pg_egress: FakeEgress, example: Example,
+) -> None:
+    assert example.window is not None
+    start, end = example.window
+    grant = example.authorization()
+    requested_window = (start - dt.timedelta(days=1), end)
+    readers = pg_egress.readers
+    read = getattr(readers, example.dataset)
+    with pytest.raises(egress.EgressDenied, match="licence_unavailable"):
+        read(grant, code=example.code, window=requested_window, user_id=OWNER, licence_id=LICENCE)
+    pg_egress.assert_no_send()
+    pg_egress.shared_get.assert_not_called()
+    assert readers.ledger.calls == {}
+    assert read_pause(readers.engine) is None
+    pg_egress.assert_no_halts()
+
+
 def test_exhausted_scope_does_not_send_again(pg_egress: FakeEgress) -> None:
     readers = pg_egress.readers
     grant = MONEY.authorization(max_calls=1)

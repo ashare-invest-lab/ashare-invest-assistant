@@ -67,9 +67,8 @@ class Readers:
         self, grant: Authorization | None, *, code: str, window: Window | None,
         user_id: uuid.UUID, licence_id: uuid.UUID,
     ) -> egress.EgressResult:
-        query = f"?st={window[0]:%Y%m%d}&et={window[1]:%Y%m%d}" if window else ""
         return self._read(
-            grant, "moneyflow", _MONEYFLOW, code[:6], code, window, user_id, licence_id, query,
+            grant, "moneyflow", _MONEYFLOW, code[:6], code, window, user_id, licence_id,
         )
 
     def income(
@@ -77,13 +76,12 @@ class Readers:
         user_id: uuid.UUID, licence_id: uuid.UUID,
     ) -> egress.EgressResult:
         return self._read(
-            grant, "income", _INCOME, code, code, window, user_id, licence_id, "",
+            grant, "income", _INCOME, code, code, window, user_id, licence_id,
         )
 
     def _read(
         self, grant: Authorization | None, dataset: str, template: str, path_code: str,
         subject: str, window: Window | None, user_id: uuid.UUID, licence_id: uuid.UUID,
-        query: str,
     ) -> egress.EgressResult:
         if (
             grant is None
@@ -112,6 +110,7 @@ class Readers:
             calls[grant.authorization_id] = calls.get(grant.authorization_id, 0) + 1
 
         check_grant()
+        query = f"?st={window[0]:%Y%m%d}&et={window[1]:%Y%m%d}" if window else ""
         with egress.single_egress(self.engine) as lease:
             return egress.mairui_get(
                 lease=lease, core=self.core, engine=self.engine, licence_id=licence_id,
