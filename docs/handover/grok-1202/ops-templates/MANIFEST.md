@@ -21,11 +21,11 @@ HEAD 完整值以 short=8 已核 `f26db718` 为准；完整 40 位来自已完�
 
 | 角色 | 位置 | 说明 |
 |---|---|---|
-| 工作区原件（恢复来源） | `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（相对 team 根） | 本交接未改 |
-| 本机暂存 | `${OBS}/b1/`（`load.sh` 亦在 `${OBS}/load.sh`） | 与工作区原件 sha256 全一致 |
-| 本机部署 | `/tmp/b1/`（由 `load.sh` 从 `${OBS}/b1` 去 CR 落入） | 与原件 sha256 全一致；`/tmp/load.sh` 亦一致 |
-| 本机在跑副本 | `/tmp/roll/`（`bgrollq.sh` 从 `/tmp/b1` 拷入，并把脚本内 `/tmp/b1` 改写为 `/tmp/roll`） | `rollq.sh`、`batch.sh` 因路径改写哈希不同；其余与 `/tmp/b1` 相同 |
-| 工作区用户机 reports 树 | `${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/` | 实测**无** `b1-exec` 脚本，只有自动 ledger |
+| **用户机持久恢复源**（t1183 写入） | `${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（Windows：`<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`） | 从当时 WSL `/tmp/b1`（及 `/tmp/load.sh`）只拷不改写入；与 `/tmp/b1`、Windows `Get-FileHash` 三方 sha256 一致。详见 [ops-templates-t1183.md](ops-templates-t1183.md) |
+| 本机暂存 | `${OBS}/b1/`（`load.sh` 亦在 `${OBS}/load.sh`） | 与 `/tmp/b1` / 用户机 `b1-exec` sha256 一致 |
+| 本机部署 | `/tmp/b1/`（由 `load.sh` 从 `${OBS}/b1` 去 CR 落入） | 运行时源；`/tmp` 丢失后从 用户机 `b1-exec` 恢复 |
+| 本机在跑副本 | `/tmp/roll/`（`bgrollq.sh` 从 `/tmp/b1` 拷入，并把脚本内 `/tmp/b1` 改写为 `/tmp/roll`） | `rollq.sh`、`batch.sh` 因路径改写哈希不同；不要用它覆盖 用户机持久目录 |
+| 编排箱工作区副本 | 编排箱 `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/` | **另一文件系统**，不能当作用户机恢复源 |
 
 不要对 `/tmp/roll` 跑 `load.sh`（会清 `B1_DIR`）。更新脚本：先写入 `${OBS}/b1` 与 `/tmp/b1`，再在**无在途批且滚动进程已停**后用 `bgrollq.sh` 换 `/tmp/roll`。
 
@@ -46,6 +46,7 @@ HEAD 完整值以 short=8 已核 `f26db718` 为准；完整 40 位来自已完�
 | bgroll.sh | `a500e3e8de925200e914383d172a187649a3512705daf1f63e0d85ab1182c3f6` |
 | bgrollq.sh | `4f02639c3adcfcfc264699ae96522f93fd043b823e3e0864c41843b079a79b7e` |
 | batch-list.sql | `9b37ee43cb8d524efcc71d31440b2668b0a4f0b6f6ec1b210f431126c442efe4` |
+| sqlcheck.sh | `f0a8caeb8e2b85c4aedf0fd861bb575180f76e30fce3386178961bfb7ed11dd1` |
 
 ## 在跑副本 `/tmp/roll`（仅路径改写者不同）
 
@@ -54,6 +55,9 @@ HEAD 完整值以 short=8 已核 `f26db718` 为准；完整 40 位来自已完�
 | rollq.sh | `69aefbfe35f6fa6ee79e4ad99d5962ff61bb413b8704706d934c4419b3c55618` | 不同（`/tmp/b1`→`/tmp/roll`） |
 | batch.sh | `4a6cf6585a57df465d00f7d8f92d4fcfcc3422955c3ea3f865f87e7e27041156` | 不同（同上） |
 | roll.sh / mon.sh / common.sh | 与上表 `/tmp/b1` 相同 | 相同 |
+
+**rollq.sh 原件与运行版对照（总管理员 t1186 实测）**：用户机 `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/rollq.sh` sha256 = `4222a9c4361df8546078dc8069ac27231b44702441e92724cba47b64bbbb1d13`；把文件中的 `/tmp/b1` 全部换成 `/tmp/roll` 后（即 `bgrollq.sh` 所做的改写，`sed 's#/tmp/b1#/tmp/roll#g'`），sha256 精确等于运行版 `/tmp/roll/rollq.sh` 的 `69aefbfe35f6fa6ee79e4ad99d5962ff61bb413b8704706d934c4419b3c55618`。还原办法：从 b1-exec 拷回 `/tmp/b1`（及 `/tmp/load.sh`），核 sha256 与表一致，由 `bgrollq.sh` 生成 `/tmp/roll` 改写副本；不要反向用 `/tmp/roll` 覆盖持久目录。
+
 
 ## 账本与状态文件
 

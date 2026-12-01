@@ -58,5 +58,5 @@
 - 研究文档：#627（S-01 §6 离线复算）、#631（S-01 严格时点缺口）。
 
 ## 9. 缺项
-- 麦蕊全接口审计原稿（MAIRUI-API-FULL-AUDIT-1201）与官方限额核对原稿：在云端，含官方页面链接，未入 Git；结论已并入 #650。
+- 麦蕊全接口审计（MAIRUI-API-FULL-AUDIT-1201，246 接口，808 行）：脱敏全文已归档入 Git，固定链接 [docs/handover/grok-1202/mairui-api-audit-1201.md@d4e802a6](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/d4e802a68faece76b1f255fa9b90e8148576fceb/docs/handover/grok-1202/mairui-api-audit-1201.md)（同目录 [mairui-api-audit-1201.md](mairui-api-audit-1201.md)）；脱敏只删官网链接、证书占位与套餐日期，结论已并入 #650。官方限额核对页面原稿含官方页面链接，留在原处。
 - 108 各角色取证原件（冻结日报导出、逐条表）：含真实持仓代码，留在原处；结论已在 108 方案（编号脱敏为 C1–C5）。

@@ -5,7 +5,11 @@
 
 ## 1. 脚本与状态位置（以运维席本机实测 MANIFEST 为准）
 - 完整位置、sha256、账本、锁清单：[MANIFEST.md](MANIFEST.md)（运维席 2026-12-02 05:06–05:12 北京本机实测，编排者审核后入库）。
-- **恢复来源**：用户机团队目录下 **不存在** b1-exec 脚本目录（t1183 实测）；原件只在 Grok 云端工作区 `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`，以及本机部署副本 `/tmp/b1/`（与原件 sha256 一致）和在跑副本 `/tmp/roll/`（`/tmp` 随 WSL 重启丢失）。**保全待运维完成，见云端 handover-src/ops/ops-templates-t1183.md（待运维提供）**；在此之前，接手以本目录 [scripts/](scripts/) 的脱敏模板为恢复源。
+- **恢复来源（t1183 已保全）**：运维 05:15–05:19 北京把 WSL `/tmp/b1`（未改写版）与 `/tmp/load.sh` 只拷不改写入用户机持久目录 `<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`（WSL `<团队目录WSL>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`），共 14 文件；WSL `/tmp/b1` = 持久目录 = Windows `Get-FileHash` 三方 sha256 一致；零外呼演练：`bash -n` 13/13 通过，只读 `cov.sh 2026-11-13`、`days_desc`、`all_gaps` 通过；未跑 batch.sh、未持 roll.lock、未碰在途批。未复制 `s67-clear.sh`（含 outbox 标识，非滚动依赖）。全文、哈希表与恢复命令见 [ops-templates-t1183.md](ops-templates-t1183.md)。
+- **恢复路径**：WSL `/tmp` 丢失时，在**在途批=0 且 roll.lock 无持有者**时从用户机持久目录 `cp -a` 到 `/tmp/b1` 与 `/tmp/load.sh`，核 sha256 后用 `bgrollq.sh` 启动（不要用 `bgroll.sh`，会覆盖 roll-prev）。在跑副本 `/tmp/roll/` 的 rollq.sh、batch.sh 因路径改写哈希不同，**不要用它覆盖持久目录**；编排箱 `reports/…/b1-exec/` 是另一文件系统，**不能**当用户机恢复源。本目录 [scripts/](scripts/) 是脱敏模板，仅供阅读与重建参考。
+
+**rollq.sh 原件与运行版对照（总管理员 t1186 实测）**：用户机 `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/rollq.sh` sha256 = `4222a9c4361df8546078dc8069ac27231b44702441e92724cba47b64bbbb1d13`；把文件中的 `/tmp/b1` 全部换成 `/tmp/roll` 后（即 `bgrollq.sh` 所做的改写，`sed 's#/tmp/b1#/tmp/roll#g'`），sha256 精确等于运行版 `/tmp/roll/rollq.sh` 的 `69aefbfe35f6fa6ee79e4ad99d5962ff61bb413b8704706d934c4419b3c55618`。还原办法：从 b1-exec 拷回 `/tmp/b1`（及 `/tmp/load.sh`），核 sha256 与表一致，由 `bgrollq.sh` 生成 `/tmp/roll` 改写副本；不要反向用 `/tmp/roll` 覆盖持久目录。
+
 - 单进程锁：`${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/roll.lock`（flock，fd 9）；出口互斥另由 ingest 的 PostgreSQL 顾问锁 `ingest:single-egress` 保证（`src/backend/app/ingest/egress.py` 的 `single_egress`）。
 - 账本：用户机 `${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/ledger.md`（rollq 批末自动追加，**以此为准**）+ 镜像 `${OBS}/ledger-auto.md`；Grok 云端同名文件只是历史副本。
 - 状态：`roll-state.txt`、`roll-prev.txt`、`ALERT.txt`（05:06 不存在＝无告警）在 `${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/`。
@@ -15,6 +19,17 @@
 - **注意**：batch.sh（`--apply` 入队）、s615.sh（同步）含写操作，只限总管理员指定的唯一发送席使用；其余为只读或监控。
 - 原件 sha256（运维本机实测，原件 = 暂存 = /tmp/b1）：rollq.sh `4222a9c4…bd13`、roll.sh `a622f2c9…a1e2`、mon.sh `a425bbca…5f2d`、batch-list.sql `9b37ee43…efe4`、common.sh `98a011d9…1a1d`，全表见 MANIFEST。模板与原件的差异只在路径/环境变量（common.sh、rollq.sh、bgroll*.sh、load.sh、s615.sh 哈希因此不同；mon.sh、roll.sh、cov.sh、q.sh、batch.sh、post.sh、batch-list.sql、tests/mon-selftest.sh 与原件相同）。
 - 模板 sha256（本目录 scripts/，入库时计算）：见 [scripts/SHA256SUMS](scripts/SHA256SUMS)。
+
+## 运维席原文（05:20，编排者逐行审核、脱敏后入库）
+| 文件 | 内容 |
+|---|---|
+| [runbook.md](runbook.md) | 实发口径、续批 vs 硬停、守卫时段、监控 11–17、唯一发送席交割四步、未验证项 |
+| [queries.md](queries.md) | 三类只读命令（单批逐行、按 tag 聚合、首段各日覆盖）及 05:11 北京实测 |
+| [coverage.md](coverage.md) | 首段 13 个交易日 vs 全历史；05:11:47–05:11:50 北京逐日沪深北实测 |
+| [ops-templates-t1183.md](ops-templates-t1183.md) | 用户机 b1-exec 保全、三方 sha256、恢复步骤、零外呼演练 |
+| [MANIFEST.md](MANIFEST.md) | 位置、sha256、账本、锁清单（05:20 版） |
+
+脱敏：用户机盘符路径统一改写为 `<团队目录>` / `<团队目录WSL>`；其余文字、数字照运维原文，未验证项照标。
 
 ## 3. 只读命令模板（本目录）
 | 文件 | 用途 |

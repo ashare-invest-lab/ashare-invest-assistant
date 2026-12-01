@@ -1,4 +1,4 @@
-> 入库说明（编排者）：本文为运维席 HANDOVER-OPS-1202 说明原文，随模板入库。原文引用的 runbook.md、queries.md、coverage.md、templates/SCAN.md 在交付时运维尚未写出，链接已改指 Git 中实际交付物：交割与续批/硬停 → [05-ops-handoff.md](../../05-ops-handoff.md) 与 [../README.md](../README.md)；只读命令 → [../README.md](../README.md) §3 的四份 SQL；首段覆盖 → [../04-gaps-first-segment.sql](../04-gaps-first-segment.sql)（逐日最新覆盖数等运维席提供）；脱敏扫描 → [SCAN.md](SCAN.md)；MANIFEST → [../MANIFEST.md](../MANIFEST.md)。文中「templates/」即本目录。
+> 入库说明（编排者）：本文为运维席 HANDOVER-OPS-1202 说明原文（05:20 版），随模板入库；原文同目录链接已按 Git 位置改指 `../`（runbook、queries、coverage、MANIFEST、ops-templates-t1183 在上一级 ops-templates/），文中「templates/」即本目录 scripts/。用户机盘符路径以 `<团队目录>` 代替。
 
 # 全市场麦蕊日线补采交接（HANDOVER-OPS-1202）
 
@@ -10,9 +10,10 @@
 
 1. 唯一发送席是用户机 WSL 上的**一个** `rollq` 进程（`flock` 持 `roll.lock`），经 ingest 容器的 `single_egress` 顾问锁出网。禁止第二出口。
 2. 实发数一律以已结算账本 `sum(stats.settled)`（按 tag 汇总）为准，**不要用 reserved−1**。在途批会出现 reserved 递增而 settled=0，属批末落库设计。
-3. 网络错误（非 103/429）由系统按同一 tag 自动续跑；103/429、错误率>5%、截断、告警 11–17 为硬停。详见 [runbook.md](../../05-ops-handoff.md)。
-4. 只读核对命令见 [queries.md](../README.md)；首段 13 个交易日覆盖见 [coverage.md](../04-gaps-first-segment.sql)。
-5. 交割步骤（停滚动进程 → 核在途为零 → 移交锁与状态 → 接手方重启）见 05-ops-handoff.md §5–§7 与 ../README.md §5–§6「唯一发送席交割」。**本单未执行交割停批。**
+3. 网络错误（非 103/429）由系统按同一 tag 自动续跑；103/429、错误率>5%、截断、告警 11–17 为硬停。详见 [runbook.md](../runbook.md)。
+4. 只读核对命令见 [queries.md](../queries.md)；首段 13 个交易日覆盖见 [coverage.md](../coverage.md)。
+5. 交割步骤（停滚动进程 → 核在途为零 → 移交锁与状态 → 接手方重启）见 runbook「唯一发送席交割」。**本单未执行交割停批。**
+6. `/tmp` 丢失时从用户机 用户机 `b1-exec` 恢复，不要假定编排箱工作区副本可用。见 [ops-templates-t1183.md](../ops-templates-t1183.md)。
 
 ## 环境变量（模板必设，勿写入个人用户路径或许可明文）
 
@@ -35,7 +36,8 @@
 - 从本目录 `templates/` 填好环境变量后，同步到 `${OBS}/b1/`，再 `bash load.sh …` 落到 `${B1_DIR}`。
 - 滚动进程用 `bgrollq.sh` 启动：拷到 `/tmp/roll` 并改写路径，持 `flock`；已有进程则退出。**不要用 `bgroll.sh`（会覆盖 `roll-prev.txt`）。**
 - `load.sh` 会删除并重建 `B1_DIR`，不得对正在被执行的目录使用。
-- 原件仍在工作区 `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`；本机 `/tmp/b1` 与之 sha256 一致；`/tmp/roll` 的 `rollq.sh`/`batch.sh` 仅路径改写，哈希不同。见 MANIFEST。
+- **用户机持久恢复源**（t1183 起）：`<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`（WSL `<团队目录WSL>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`）。由当时 WSL `/tmp/b1` 只拷不改写入，两端 sha256 已核。`/tmp` 丢失时从此恢复，步骤见 [ops-templates-t1183.md](../ops-templates-t1183.md)。
+- 运行时：`/tmp/b1` 为部署目录；`/tmp/roll` 为在跑副本（`rollq.sh`/`batch.sh` 仅路径改写，哈希不同）。编排箱工作区 `reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/` 是另一文件系统，**不能**当作用户机恢复源。见 MANIFEST 与 t1183 文档。
 
 ## 已有验证
 

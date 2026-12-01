@@ -32,7 +32,7 @@
 | 麦蕊证书、数据库口令、密钥 | 凭据 | 运行环境注入；见 [private-prerequisites](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/docs/handover/private-prerequisites.md) |
 | 私有样本、交割单、持仓/成交、股东代码 | 个人数据 | 用户本人保管 |
 | 补采账本 ledger、roll-state、ALERT、完成代码清单 | 运行态、持续增长、含代码清单 | 用户机运行目录，见 ops-templates/MANIFEST.md |
-| 执行脚本原件（含本机路径与容器写操作） | 本机细节 | 已入库脱敏模板 + 原件 sha256；原件在云端 b1-exec/ 与本机 /tmp/b1；保全待运维（handover-src/ops/ops-templates-t1183.md） |
+| 执行脚本原件（含本机路径与容器写操作） | 本机细节 | 已入库脱敏模板 + 原件 sha256；原件在用户机 `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（t1183 保全，三方 sha256 一致；rollq.sh 原件 4222a9c4，`/tmp/b1`→`/tmp/roll` 替换后 = 运行版 69aefbfe，t1186 实测）；还原：拷回 /tmp/b1 核 sha256 → bgrollq.sh 生成 /tmp/roll，见 ops-templates/README.md §1 |
 | 本机 ingest.py 补丁（+33/−1） | 运行树私有改动，未审 | 本机运行目录备份 ingest.py.local-12a4482c |
 | 产品基线汇总 SQL | 读用户账户与持仓表 | 用户机 cli-queue/done/ 原件 |
 | tmux 停点文件 STOP-1202-0506.*、cli-queue 队列本体 | 用户机运行态 | 正文已写入 03 §4–§5 |
@@ -50,9 +50,9 @@
 云端工作区（团队目录 tasks/、reports/、status/、outbox/、board.md、rules/）不随仓库迁移。本目录已把接手必需的内容写成脱敏正文；凡仍只在仓外的，在各文件「缺项」节与上表「保留例外」列明内容、原因和恢复办法。
 
 ## 交付自证
-自证时间：2026-12-02 约 05:20 北京；方法可复跑（脚本思路：抽取本目录全部 .md 中的链接，固定 SHA 链接逐条 `git cat-file -e <sha>:<path>`，相对链接逐条检查文件存在，PR 链接对 `gh api pulls` 的 open 列表核；另把文中 `#PR@sha` 与 gh 读取的 head 逐条比对）。
+自证时间：2026-12-02 约 05:25 北京（运维原文与 t1186 实测并入后重跑）；方法可复跑（脚本思路：抽取本目录全部 .md 中的链接，固定 SHA 链接逐条 `git cat-file -e <sha>:<path>`，相对链接逐条检查文件存在，PR 链接对 `gh api pulls` 的 open 列表核；另把文中 `#PR@sha` 与 gh 读取的 head 逐条比对）。
 
-**链接**：文件 36；固定 SHA 链接 37（git cat-file -e 逐条核）；相对链接 36（逐文件逐条核存在）；PR 链接 1；断链 0。`#PR@sha` 写法与 gh 读到的 head 比对 22 处一致、0 处不符（#349@daefbbe7 为非 open PR 的历史引用，未比对）。
+**链接**：文件 40；固定 SHA 链接 38（git cat-file -e 逐条核）；相对链接 51（逐文件逐条核存在）；PR 链接 1；断链 0。`#PR@sha` 写法与 gh 读到的 head 比对 22 处一致、0 处不符（#349@daefbbe7 为非 open PR 的历史引用，未比对）。
 
 **各节齐全**（总管理员 t1178 六类 + t1179/t1181/t1183 追加）：
 | 要求 | 位置 | 状态 |
@@ -61,11 +61,11 @@
 | ② 架构、数据源/许可/单位、补采与自动刷新、日报 108、读端、策略复跑 | 02-architecture-data.md §1–§8；mairui-api-audit-1201.md | 齐 |
 | ③ 分工、未完单、PR/分支/SHA、依赖、未推工作、下一动作、待裁 | 03-work-status.md §1–§8 + 附录 A | 齐 |
 | ④ 部署、迁移（含 #650 §4 取号）、发布/回滚、健康、故障、开收盘验收 | 04-deploy-ops.md §1–§7 | 齐 |
-| ⑤ 唯一发送席、最新/在途/下一批、只读对账、去重、让渡停止、离线分工 | 05-ops-handoff.md §1–§9；ops-templates/ | 齐（首段逐日最新覆盖等运维提供） |
+| ⑤ 唯一发送席、最新/在途/下一批、只读对账、去重、让渡停止、离线分工 | 05-ops-handoff.md §1–§9；ops-templates/ | 齐（运维 runbook/queries/coverage 原文已入库） |
 | ⑥ 权限、CI/mergeq（merge-approved 流程、queued 规则）、现行决定、作废项（带出处） | 06-governance.md §1–§7 | 齐 |
 | 逐岗位清点（已入 Git/已替代/尚缺） | inventory.md §0–§10 | 齐 |
 | 三类只读命令（核批次、按 tag 聚合、查覆盖）+ 首段缺口 | ops-templates/01–04 *.sql | 齐，隔离库跑通 |
-| 脚本位置、sha256、恢复来源、锁、账本、交割、续批与硬停区别 | ops-templates/README.md、MANIFEST.md、scripts/ | 齐（用户机原件保全待运维） |
+| 脚本位置、sha256、恢复来源、锁、账本、交割、续批与硬停区别 | ops-templates/README.md、MANIFEST.md、scripts/ | 齐（t1183 保全与恢复路径已写回） |
 | 实发以已结算账本为准（不用 reserved−1） | 05 §5、ops-templates §4 | 齐 |
 | 首段 13 个交易日与全历史目标分开 | 05 §2「首段与全历史目标」、02 §5 | 齐 |
 | 按文件名找不到的原稿去向（baseline、quote-time、全量审计、#638） | inventory.md §11 | 齐，无失佚 |
