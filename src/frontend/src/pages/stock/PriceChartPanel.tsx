@@ -78,7 +78,7 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
       </div>
       {curRes && curReady ? <GapNote status={curRes.data_status} gaps={curRes.gaps} asOf={curRes.data_as_of} testId="chart-gap-note" /> : null}
       {!curError && shownFreq === '1m' && minute.data && minute.data.data_status !== 'pending'
-        ? <IntradayChartCaption bars={minute.data.items} /> : null}
+        ? <IntradayChartCaption bars={minute.data.items} volumeUnit={minute.data.volumeUnit} /> : null}
       <div className="chart-wrap" style={{ height, margin: 6 }} aria-busy={(!curReady && !!shownRes) || undefined}>
         {curError ? (
           <ErrorBox error={curError} />

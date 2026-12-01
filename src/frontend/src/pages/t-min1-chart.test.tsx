@@ -80,14 +80,42 @@ it('分时标题按 t 取交易日、末价和北京时间，量额原值带单�
   expect(time).toHaveTextContent(/^09:34$/);
   expect(time).toHaveAttribute('title', `${tradeDate} 09:34`);
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
-  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent('股（源单位为手，按 1 手 = 100 股换算，待核实）');
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
   const amount = screen.getByTestId('intraday-last-amount');
   expect(amount).toHaveTextContent(/^154312\.5$/);
   expect(amount.parentElement).toHaveTextContent('成交额 154312.5 元');
   expect(screen.queryByTestId('chart-empty')).not.toBeInTheDocument();
 });
 
-it('终端末根量额为 null 时留空，单位保留，按 bar 日绘图', async () => {
+it('分时响应带 X-Volume-Unit: share 时只显示股', async () => {
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+  }, { headers: { 'X-Volume-Unit': 'share' } }));
+  openMinute();
+  expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
+});
+
+it('终端分时未知单位回退为股，304 读取当次单位头并复用量额', async () => {
+  const key = qk.bars(code, '1m', 'none');
+  const etag = 'W/"test-minute-bars"';
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+  }, { headers: { ETag: etag, 'X-Volume-Unit': 'unknown' } }));
+  const { client } = renderPanel(<ChartPanel row={row} suggestion={undefined} />);
+  expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: undefined });
+
+  serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': 'ShArE' } }));
+  await act(() => client.invalidateQueries({ queryKey: key }));
+
+  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '股', items: [latest] });
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
+  expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^154312\.5$/);
+});
+
+it('终端末根量额为 null 时显示破折号，单位保留，按 bar 日绘图', async () => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [earlier, { ...latest, volume: null, amount: null }],
     data_status: 'fresh', data_as_of: latest.t,
@@ -96,9 +124,11 @@ it('终端末根量额为 null 时留空，单位保留，按 bar 日绘图', as
   expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
   expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.50$/);
   expect(screen.getByTestId('intraday')).toHaveAttribute('data-first-minute', earlier.t);
-  expect(screen.getByTestId('intraday-last-volume')).toBeEmptyDOMElement();
-  expect(screen.getByTestId('intraday-last-amount')).toBeEmptyDOMElement();
-  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent('股');
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^—$/);
+  const amount = screen.getByTestId('intraday-last-amount');
+  expect(amount).toHaveTextContent(/^—$/);
+  expect(amount.parentElement).toHaveTextContent('成交额 — 元');
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
 });
 
 it.each([

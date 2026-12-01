@@ -101,7 +101,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
         分时（不复权 · 黄线 = 均价 · 点线 = 昨收）<span className="muted small">　● = 盘中规则事件</span>
         {showMinuteStatus ? <span data-testid="min1-status"> <DataStatusTag status={minuteStatus} asOf={minuteData?.data_as_of} /></span> : null}
       </div>
-      {minuteData ? <IntradayChartCaption bars={minuteData.items} securityType={securityTypeOf(row)} /> : null}
+      {minuteData ? <IntradayChartCaption bars={minuteData.items} securityType={securityTypeOf(row)} volumeUnit={minuteData.volumeUnit} /> : null}
       {minuteData && minuteData.gaps.length > 0 ? (
         <div className="chart-title">
           <GapNote status={minuteData.data_status} gaps={minuteData.gaps} asOf={minuteData.data_as_of} testId="chart-gap-note" />

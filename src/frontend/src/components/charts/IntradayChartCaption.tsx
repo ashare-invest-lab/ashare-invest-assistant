@@ -6,7 +6,11 @@ type CaptionBar = Pick<Bar, 't' | 'close'> & {
   amount: Bar['amount'] | null;
 };
 
-export function IntradayChartCaption({ bars, securityType }: { bars: readonly CaptionBar[]; securityType?: string | null }) {
+export function IntradayChartCaption({ bars, securityType, volumeUnit = '股' }: {
+  bars: readonly CaptionBar[];
+  securityType?: string | null;
+  volumeUnit?: '股';
+}) {
   // 契约的 t 统一带 +08:00，可直接按字符串取最新 bar。
   const last = bars.reduce<CaptionBar | undefined>((latest, bar) => !latest || bar.t >= latest.t ? bar : latest, undefined);
   if (!last) return null;
@@ -16,9 +20,9 @@ export function IntradayChartCaption({ bars, securityType }: { bars: readonly Ca
       交易日 <span data-testid="intraday-trade-date">{last.t.slice(0, 10)}</span>
       {' · 末价 '}<span data-testid="intraday-last-close">{fmtPrice(last.close, securityType)}</span>
       {' · 北京时间 '}<time data-testid="intraday-last-time" dateTime={last.t} title={clock.title}>{clock.text}</time>
-      {' · 成交量 '}<span data-testid="intraday-last-volume">{last.volume}</span>
-      {' '}<span data-testid="intraday-volume-unit">股（源单位为手，按 1 手 = 100 股换算，待核实）</span>
-      {' · 成交额 '}<span data-testid="intraday-last-amount">{last.amount}</span> 元
+      {' · 成交量 '}<span data-testid="intraday-last-volume">{last.volume?.trim() ? last.volume : '—'}</span>
+      {' '}<span data-testid="intraday-volume-unit">{volumeUnit}</span>
+      {' · 成交额 '}<span data-testid="intraday-last-amount">{last.amount?.trim() ? last.amount : '—'}</span> 元
     </div>
   );
 }
