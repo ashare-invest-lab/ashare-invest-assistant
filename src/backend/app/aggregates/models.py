@@ -177,16 +177,19 @@ class MarketBasis(Model):
             if any(count is not None for count in counts):
                 raise ValueError("market_counts_without_eligibility")
             return self
+        suspended = self.suspended or 0
+        separately_counted = suspended if self.mode == "close" else 0
+        covered = None if self.observed is None else self.observed + separately_counted
         if (
-            self.observed is not None
+            covered is not None
             and self.missing is not None
-            and self.missing != self.eligible - self.observed
+            and self.missing != self.eligible - covered
         ):
             raise ValueError("market_missing_count_mismatch")
-        if any(count is not None and count > self.eligible for count in counts):
+        if any(count is not None and count > self.eligible for count in (*counts, covered)):
             raise ValueError("market_count_exceeds_eligibility")
         if self.observed is not None:
-            explained = (self.trading or 0) + (self.suspended or 0)
+            explained = (self.trading or 0) + suspended - separately_counted
             if explained > self.observed:
                 raise ValueError("market_count_exceeds_observed")
         return self

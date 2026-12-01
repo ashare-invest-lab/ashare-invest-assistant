@@ -11,20 +11,23 @@ from __future__ import annotations
 import datetime as dt
 import inspect
 import operator
+import re
 import socket
 import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import DateTime
+from sqlalchemy import Connection, DateTime
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -41,6 +44,7 @@ from sqlalchemy.sql.functions import Function
 from sqlalchemy.sql.selectable import ScalarSelect, Select
 
 from app.aggregates import models as aggregate_models
+from app.aggregates.market_overview import MarketOverview, _daily_rows, build_market_overview
 from app.api.v1 import aggregates as routes
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE
@@ -1271,3 +1275,108 @@ def test_market_overview_pit_cross_licence_does_not_borrow_rows(world: OverviewS
     assert not unowned or (
         unowned[0]["price"] is None and unowned[0]["change_pct"] is None
     )
+
+
+SUSPENSION_AS_OF = dt.datetime.combine(TRADE_DATE, dt.time(17, 15), SHANGHAI)
+SUSPENSION_PREVIOUS_DAY = TRADE_DATE - dt.timedelta(days=1)
+TRADING_STOCK, SUSPENDED_STOCK, MISSING_STOCK = "999991.SH", "999992.SH", "999993.SH"
+
+
+def _suspended_bar(
+    code: str = SUSPENDED_STOCK,
+    *,
+    trade_date: dt.date = TRADE_DATE,
+    **changes: object,
+) -> MarketFact:
+    bar = close_fact(
+        code, "10", "10", trade_date=trade_date, volume="0", amount="0", is_suspended=True
+    )
+    return replace(bar, **changes)
+
+
+def _suspension_overview(facts: list[MarketFact]) -> MarketOverview:
+    conn = cast(Connection, FixtureConnection(OverviewState(facts=facts, licence=LICENCE_A)))
+    clock = aggregate_models.MarketClock(trade_date=TRADE_DATE, session=MarketSession.CLOSED)
+    return build_market_overview(conn, OWNER, clock, SUSPENSION_AS_OF)
+
+
+@pytest.mark.parametrize("has_missing", [True, False], ids=["missing-bar", "complete-coverage"])
+def test_close_suspension_counts_separately_from_observed_and_trading(has_missing: bool) -> None:
+    facts = [close_fact(TRADING_STOCK, "11", "10", amount="12.50"), _suspended_bar()]
+    if has_missing:
+        facts.append(intraday_fact(MISSING_STOCK, "0"))  # Listed stock with no daily bar.
+
+    result = _suspension_overview(facts)
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.mode == "close"
+    assert basis.suspended == 1
+    assert basis.eligible == (3 if has_missing else 2)
+    assert basis.observed == basis.trading == 1
+    assert basis.missing == int(has_missing)
+    assert result.breadth is not None
+    assert (result.breadth.up, result.breadth.down, result.breadth.flat) == (1, 0, 0)
+    assert result.turnover_total == (None if has_missing else "12.50")
+
+
+@pytest.mark.parametrize(
+    "invalid_bar",
+    [
+        pytest.param(_suspended_bar(MISSING_STOCK, source_licence_id=LICENCE_B), id="other-licence"),
+        pytest.param(
+            _suspended_bar(
+                MISSING_STOCK, trade_date=SUSPENSION_PREVIOUS_DAY, fetched_at=SUSPENSION_AS_OF
+            ),
+            id="other-day",
+        ),
+        pytest.param(_suspended_bar(MISSING_STOCK, source="tdx_local"), id="other-source"),
+        pytest.param(
+            _suspended_bar(MISSING_STOCK, fetched_at=SUSPENSION_AS_OF.replace(minute=9, second=59)),
+            id="before-final",
+        ),
+        pytest.param(
+            _suspended_bar(MISSING_STOCK, fetched_at=SUSPENSION_AS_OF + dt.timedelta(seconds=1)),
+            id="after-as-of",
+        ),
+        pytest.param(_suspended_bar(MISSING_STOCK, pre_close=None), id="missing-pre-close"),
+    ],
+)
+def test_close_suspension_rejects_untrusted_bar(invalid_bar: MarketFact) -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10"),
+        _suspended_bar(fetched_at=SUSPENSION_AS_OF.replace(minute=10)),
+        invalid_bar,
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert (basis.suspended, basis.missing) == (1, 1)
+
+
+def test_close_suspension_alone_keeps_current_trade_date() -> None:
+    result = _suspension_overview([
+        _suspended_bar(),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.observed_date == TRADE_DATE
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (0, 0, 1, 1)
+
+
+@pytest.mark.parametrize("exact_day", [True, False], ids=["exact-day", "fallback"])
+def test_close_suspension_daily_rows_sql_predicate(exact_day: bool) -> None:
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = []
+
+    _daily_rows(conn, (SUSPENDED_STOCK,), LICENCE_A, TRADE_DATE, SUSPENSION_AS_OF, exact_day=exact_day)
+
+    conn.execute.assert_called_once()
+    statement = conn.execute.call_args.args[0]
+    where = str(statement.compile(dialect=postgresql.dialect())).split("WHERE", 1)[1]
+    exclusions = re.findall(r"\bis_suspended\s*(?:IS\s+|=\s*)FALSE\b", where, re.IGNORECASE)
+    # Fallback excludes suspension in both date selection and row selection.
+    assert len(exclusions) == (0 if exact_day else 2)
+    assert "market.daily_bars.close IS NOT NULL" in where
