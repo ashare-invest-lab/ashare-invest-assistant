@@ -155,6 +155,77 @@ def test_minute_share_factor_is_resolved_separately_for_each_day(world):
     ]
 
 
+def test_minute_unit_pending_is_consistent_across_cursor_pages(world: SimpleNamespace) -> None:
+    first, second = at(9, 31), at(9, 32)
+    put(world, *(row(stamp, volume=Decimal(volume), amount=Decimal(1000))
+                 for stamp, volume in ((first, 1), (second, 100))))
+
+    newest = read(world, "&limit=1")
+    assert newest["next_before"] == second.isoformat()
+    older = read(world, "&limit=1&before=" + quote(newest["next_before"], safe=""))
+    assert older["next_before"] is None
+    key = f"bars.{CODE}.1m.{DAY}.unit"
+    for content, stamp in ((newest, second), (older, first)):
+        item, = content["items"]
+        assert item["t"] == stamp.isoformat()
+        assert (item["volume"], item["avg_price"], item["amount"]) == (None, None, "1000.0000")
+        assert [gap for gap in content["gaps"] if gap["key"] == key] == [
+            {"key": key, "reason": "no_source", "message": "单位待核"},
+        ]
+
+
+@pytest.mark.parametrize(("bad_rows", "pending"), [(2, True), (1, False)])
+def test_minute_unit_uses_full_day_outside_query_window(
+    world: SimpleNamespace, bad_rows: int, pending: bool,
+) -> None:
+    lots = [row(at(9, 31) + dt.timedelta(minutes=i)) for i in range(20)]
+    shares = [row(at(9, 51 + i), volume=Decimal(300)) for i in range(bad_rows)]
+    put(world, *lots, *shares)
+
+    bounded = read(world, f"&from={DAY}&to={DAY}")
+    assert len(bounded["items"]) == 20 + bad_rows
+    window = read(world, "&limit=2&before=" + quote(at(9, 51).isoformat(), safe=""))
+    assert window["next_before"] == at(9, 49).isoformat()
+    older = read(world, "&limit=2&before=" + quote(window["next_before"], safe=""))
+    expected = (None, None) if pending else ("300.0000", "10.0000")
+    key = f"bars.{CODE}.1m.{DAY}.unit"
+    for content, items, first, count in (
+        (bounded, bounded["items"][:20], at(9, 31), 20),
+        (window, window["items"], at(9, 49), 2),
+        (older, older["items"], at(9, 47), 2),
+    ):
+        assert [item["t"] for item in items] == [
+            (first + dt.timedelta(minutes=i)).isoformat() for i in range(count)
+        ]
+        assert [(item["volume"], item["avg_price"]) for item in items] == [expected] * len(items)
+        assert [gap["message"] for gap in content["gaps"] if gap["key"] == key] == (
+            ["单位待核"] if pending else []
+        )
+
+
+def test_minute_unit_ignores_invisible_revision(
+    world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 33))
+    first, second = at(9, 31), at(9, 32)
+    put(world, row(first), row(second),
+        row(second, revision=1, volume=Decimal(300), fetched_at=at(9, 34)))
+
+    content = read(world, "&limit=1")
+    item, = content["items"]
+    assert (item["t"], item["volume"], item["avg_price"]) == (
+        second.isoformat(), "300.0000", "10.0000",
+    )
+    key = f"bars.{CODE}.1m.{DAY}.unit"
+    assert all(gap["key"] != key for gap in content["gaps"])
+
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 34))
+    visible = read(world, "&limit=1")
+    item, = visible["items"]
+    assert (item["volume"], item["avg_price"]) == (None, None)
+    assert [gap["message"] for gap in visible["gaps"] if gap["key"] == key] == ["单位待核"]
+
+
 def test_owner_visibility_revision_grid_and_null_measures(world, monkeypatch, caplog):
     stamp = at(9, 31)
     monkeypatch.setattr(owned_daily_read, "_now", lambda: at(9, 33))
