@@ -221,8 +221,10 @@
   - 过去 5 个有成交的交易日分钟数据不足（§3.8），reason 为 no_source，message 为「历史分时不足 5 个交易日」；
   - 过去 5 日总量为 0，reason 为 no_source，message 为「历史 5 日无成交」；
   - 当日成交量为 0（如开盘即停牌），reason 为 no_source，message 为「今日无成交」。
+  - 单位待核（DOC-XVU-1201 r3 补登，G-BE-MIN-UNIT §11）：当日或参与计算的过去 5 个完整日中任一日股数因子核不出（`app.marketdata.minute_units`，口径见 `api-contract.md` §7.3「单位待核」），reason 为 no_source，message 为「单位待核」；同 key `t_view.volume_ratio`，不新增 key。当日待核时 `t_view.vwap` 也给 reason no_source、message「单位待核」，vwap 与 dev_pct 同为 null（#618@c4e2045b `t_view.py:236`/`:253`；dev_pct 无独立 gap key【以实现为准，前端 r5 对照】）。全零量日不算待核，仍按上两条给「历史 5 日无成交」/「今日无成交」。单位待核的历史结果不缓存。
   - 有其他字段时，data_status 为 partial。
 - 前端：量比显示「—」，原因经 `GapNote` 或 `DataStatusTag` 的说明显示，不另写文案。
+  - message 为「单位待核」时，对应格显示「单位待核」，值为 null 时一律不显示数字（G-BE-MIN-UNIT §11 ②）。
 - 依据：§3.3、§3.8「历史不足 5 日时为空，并记 gap」；T-F36 第 7 条「t_view 里没有 gaps 字段」由 ① 补上。
 
 **⑧ 均价的精度**
