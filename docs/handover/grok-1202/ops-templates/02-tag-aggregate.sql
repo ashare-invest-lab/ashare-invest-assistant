@@ -4,6 +4,7 @@
 --   last_status=done 且 last_error='-'；前序行全部为 failed 且错误码 network / daily_bars_resume_pending（okfail = nrows-1）；
 --   settled = reserved；inserted + suspended = settled；missing = 0；last_issues = 0。
 -- 实发数 = settled（已结算账本），不是 reserved。
+-- 本查询不含「是否写入了其它交易日」的跨日核查；批末通过判断须配合 05-ops-handoff.md 的人工核查。
 with x as (
   select o.status, o.error_code, o.created_at, o.attempted_at, o.finished_at, r.stats
   from app.daily_bars_outbox o

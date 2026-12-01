@@ -1,6 +1,6 @@
 # 运维补采：脚本位置、版本摘要、只读核验与交割（安全模板）
 
-> 本目录只放**只读**模板与说明；真实执行脚本（选批、入队、守卫、告警）含本机路径与运行细节，留在原处，不入库。
+> 已入库：只读 SQL（01–04、batch-list.sql、ro-psql 示例）；**含写/发批能力的脚本（batch/rollq/s615/roll 等）已入库为留档，不得作为只读模板运行，只由运维席（唯一发送席）按 [05](../05-ops-handoff.md) 启动条件执行，`--apply` 前须核用户授权范围**。用户机运行原件仍在仓外（见 §1）。分类见入口 README「已入库脚本」。
 > 路径写法：`<团队目录>` = 用户机上团队工作区根（WSL 下挂载的 F 盘 workspace/team）；`<运行目录>` = `<团队目录>/runtime/sync-G-OPS-MAIRUI-FULLMKT-1201`。
 
 ## 1. 脚本与状态位置（以运维席本机实测 MANIFEST 为准）
@@ -16,7 +16,7 @@
 
 ## 2. 脚本模板（scripts/，运维席脱敏版）
 - 来源：运维席 HANDOVER-OPS-1202 模板（说明见 [scripts/OPS-README.md](scripts/OPS-README.md)），路径改为环境变量，麦蕊许可只由运行环境注入 `${MAIRUI_LICENCE}`，不含个人路径、许可明文、密钥。编排者审核：逐文件检索个人路径/许可/密钥/长 hex，0 命中；容器名 `aia-local-*` 为项目 compose 默认名。
-- **注意**：batch.sh（`--apply` 入队）、s615.sh（同步）含写操作，只限总管理员指定的唯一发送席使用；其余为只读或监控。
+- **注意**：`batch.sh`（`--apply` 入队）、`rollq.sh`/`roll.sh`（调 apply）、`s615.sh`（可重启服务）、`load.sh`（删除并重建部署目录）、`bgroll.sh`（覆盖 roll-prev）、`mon.sh`（写 ALERT）均含写或发批能力，已入库为留档，**不得作为只读模板运行**；只由运维席按 05 启动条件执行，`--apply` 前须核用户授权范围。只读可用：01–04 SQL、ro-psql 示例、batch-list.sql、cov.sh、q.sh、post.sh、sqlcheck.sh。
 - 原件 sha256（运维本机实测，原件 = 暂存 = /tmp/b1）：rollq.sh `4222a9c4…bd13`、roll.sh `a622f2c9…a1e2`、mon.sh `a425bbca…5f2d`、batch-list.sql `9b37ee43…efe4`、common.sh `98a011d9…1a1d`，全表见 MANIFEST。模板与原件的差异只在路径/环境变量（common.sh、rollq.sh、bgroll*.sh、load.sh、s615.sh 哈希因此不同；mon.sh、roll.sh、cov.sh、q.sh、batch.sh、post.sh、batch-list.sql、tests/mon-selftest.sh 与原件相同）。
 - 模板 sha256（本目录 scripts/，入库时计算）：见 [scripts/SHA256SUMS](scripts/SHA256SUMS)。
 

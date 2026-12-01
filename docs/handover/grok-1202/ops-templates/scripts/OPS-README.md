@@ -13,7 +13,7 @@
 3. 网络错误（非 103/429）由系统按同一 tag 自动续跑；103/429、错误率>5%、截断、告警 11–17 为硬停。详见 [runbook.md](../runbook.md)。
 4. 只读核对命令见 [queries.md](../queries.md)；首段 13 个交易日覆盖见 [coverage.md](../coverage.md)。
 5. 交割步骤（停滚动进程 → 核在途为零 → 移交锁与状态 → 接手方重启）见 runbook「唯一发送席交割」。**本单未执行交割停批。**
-6. `/tmp` 丢失时从用户机 用户机 `b1-exec` 恢复，不要假定编排箱工作区副本可用。见 [ops-templates-t1183.md](../ops-templates-t1183.md)。
+6. `/tmp` 丢失时从用户机 `b1-exec` 恢复，不要假定编排箱工作区副本可用。见 [ops-templates-t1183.md](../ops-templates-t1183.md)。
 
 ## 环境变量（模板必设，勿写入个人用户路径或许可明文）
 

@@ -1,6 +1,7 @@
 -- ③ 查覆盖：目标交易日沪/深/北 按当日在市名录的 收盘/停牌/缺口（麦蕊不复权）。只读。
 -- 用法：-v day=2026-11-26
 -- 收盘 = 麦蕊非停牌且 close、pre_close 均非空；停牌 = 麦蕊 is_suspended；其余为缺口/未知。
+-- 仅收盘后跑；本查询无 fetched_at 收盘时点/查询时点过滤，盘中行会记作「收盘」，盘中结果不得当终态。是否有 fetched_at 列未在本交接中核，标未验证。
 with elig as (
   select s.code, s.exchange
   from market.securities s

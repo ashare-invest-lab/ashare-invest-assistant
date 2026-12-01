@@ -81,7 +81,7 @@
 |---|---|
 | 交班规则、批次、对账、让渡 | 已入 Git：[05-ops-handoff.md](05-ops-handoff.md) |
 | 只读命令模板、脚本 sha256、位置、交割步骤 | 已入 Git：[ops-templates/](ops-templates/README.md) |
-| 执行脚本（rollq/roll/mon/batch/common 等） | 已入 Git（脱敏模板）：[ops-templates/scripts/](ops-templates/scripts/OPS-README.md)；原件 sha256 与本机副本位置见 [MANIFEST](ops-templates/MANIFEST.md)。已保全到用户机持久目录 `<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`（t1183，14 文件，三方 sha256 一致；t1186 实测 rollq.sh 原件 `4222a9c4…bd13`，`/tmp/b1`→`/tmp/roll` 替换后精确等于运行版 `69aefbfe…5618`）；还原：拷回 `/tmp/b1` 核 sha256 后由 `bgrollq.sh` 生成 `/tmp/roll`，见 [ops-templates-t1183.md](ops-templates/ops-templates-t1183.md) |
+| 执行脚本（rollq/roll/mon/batch/common 等） | **已入 Git 为留档（含可写/发批脚本，不得当只读模板运行）**：[ops-templates/scripts/](ops-templates/scripts/OPS-README.md)，分类见入口 README「已入库脚本」。只读：01–04 SQL、ro-psql、batch-list.sql、cov/q/post/sqlcheck。可写已入库：batch.sh/roll.sh/mon.sh（与原件 sha256 相同，batch 含 `--apply` 与 `docker run --user 0:0`）；rollq/s615/common/load/bgroll* 为路径改写版。只由唯一发送席按 05 启动条件执行，`--apply` 前须核用户授权范围。用户机原件仍在仓外：`<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（t1183，14 文件，三方 sha256 一致；t1186 实测 rollq.sh 原件 `4222a9c4…bd13`，`/tmp/b1`→`/tmp/roll` 替换后精确等于运行版 `69aefbfe…5618`）；还原见 [ops-templates-t1183.md](ops-templates/ops-templates-t1183.md) |
 | 补采账本 ledger.md | 尚缺（含运行细节，持续增长）：以本机文件为准；摘要在 05 §2 |
 | 健康核对报告 FM1127-B1-health-t1170 | 已替代：要点写入 04 §5、05 |
 | 同步报告 SYNC-615 | 已替代：步骤写入 04 §3 |
