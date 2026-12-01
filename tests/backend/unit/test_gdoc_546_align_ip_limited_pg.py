@@ -1,4 +1,4 @@
-"""G-DOC-546-ALIGN：103/429 经 mairui_get 的暂停落库、共享暂停与写库失败 HALT。
+"""G-DOC-546-ALIGN：103/429 暂停落库、共享暂停及写库失败不写 HALT。
 
 只用虚构代码 999991–999994 与 AIA_TEST_DATABASE_URL 上的每例临时库。
 未设置或非回环隔离库则失败（不 skip）。假 transport，不出网，不读真实 licence。
@@ -370,7 +370,7 @@ def _assert_persist_and_shared_pause(
         assert not halt.exists(), "共享暂停路径不得写 HALT"
 
 
-def _assert_persist_failure_writes_halt(
+def _assert_persist_failure_does_not_write_halt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
 ) -> None:
     from app.ingest import egress as eg
@@ -396,8 +396,7 @@ def _assert_persist_failure_writes_halt(
                 tmp_path=tmp_path,
             )
         assert ei.value.args[0] == "backoff_persist_failed"
-        assert halt.is_file(), f"{status} 写库失败须写 HALT"
-        assert halt.read_text(encoding="utf-8") == "licence_status_persist_failed"
+        assert not halt.exists(), f"{status} pause 写库失败不得写 HALT"
         assert len(tr.calls) == 1
 
 
@@ -446,16 +445,16 @@ def test_mairui_get_429_persists_paused_until_at_least_60s_and_shares_pause_with
     _assert_persist_and_shared_pause(tmp_path, monkeypatch, 429)
 
 
-def test_mairui_get_103_persist_failure_writes_halt(
+def test_mairui_get_103_persist_failure_does_not_write_halt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _assert_persist_failure_writes_halt(tmp_path, monkeypatch, 103)
+    _assert_persist_failure_does_not_write_halt(tmp_path, monkeypatch, 103)
 
 
-def test_mairui_get_429_persist_failure_writes_halt(
+def test_mairui_get_429_persist_failure_does_not_write_halt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _assert_persist_failure_writes_halt(tmp_path, monkeypatch, 429)
+    _assert_persist_failure_does_not_write_halt(tmp_path, monkeypatch, 429)
 
 
 def test_fetch_via_mairui_get_103_records_daily_bars_ip_limited_without_halt(
