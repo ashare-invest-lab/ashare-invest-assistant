@@ -1134,9 +1134,9 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | 原行早到、本次 ≥17:10、归属相同、异值 | 写 revises 证据，原行不动 | `final_revised`，issue `daily_bar_final_revised:<code>:<date>` |
 | 该归属已有证据 | do nothing；同指纹 unchanged，异指纹 conflict | 幂等 |
 | 原行归属不同 | 已裁定：别的证书重收到同一早到行，首版不写证据，照旧 unchanged / conflict（20:10 出处见 §11.1） | unchanged / conflicts |
-| 原行 tdx_local 且有 replacement sink | 现有替换路径不变 | replaced |
-- 任何路径不得 UPDATE daily_bars.fetched_at，也不得把证据时刻写回原行。
-- 真源整批共用「最后一个响应之后」的 fetched_at（§8.4）只用于原行；证据必须用逐页实收时刻，由 `app/ingest/daily_bars_consumer.py:process` 的发送路径在每个响应返回后取时钟传入（取点【未验证】）。
+| 原行为 `tdx_local` 且调用方提供 `reconcile_sink` | 走 `upsert_daily_bars` 的既有替换路径，含更新 `fetched_at`；不适用「归属不同则不写证据、只记 unchanged / conflict」 | replaced |
+- 终值证据路径（N11a 写、N11b 读）和麦蕊重收路径不得 UPDATE `daily_bars.fetched_at`，也不得把证据时刻写回原行。上表中 `upsert_daily_bars` 对 `tdx_local` 原行且提供 `reconcile_sink` 的既有替换是唯一例外，优先于此 UPDATE 禁令。
+- 真源整批共用「最后一个响应之后」的 fetched_at（T-A135 §8.4）只用于原行；证据必须用逐页实收时刻，由 `app/ingest/daily_bars_consumer.py:process` 的发送路径在每个响应返回后取时钟传入（取点【未验证】）。
 
 ### 11.4 读取「最终可用」
 - 新增共用函数（`app/marketdata/daily_finality.py`，建议名 `final_owned_daily_bars`），入参为键或日期范围、本人证书、as_of：
@@ -1151,7 +1151,7 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | 入口 | 改动 | 验收 |
 | --- | --- | --- |
 | `app/marketdata/daily_bars.py:upsert_daily_bars` | 11.3 | `test_final_evidence_confirms_early_row`、`test_final_evidence_revises_early_row`、`test_final_evidence_idempotent_and_concurrent`、`test_final_evidence_boundary_1710`、`test_final_row_conflict_unchanged`（均新增）；回归 `test_daily_bars_source_impl_a_t_t70.py:test_upsert_conflict_never_overwrites`、`test_same_values_different_source_is_unchanged`、`test_fake_source_deterministic_and_idempotent` |
-| `app/ingest/daily_bars.py:fetch_mairui_daily_bars`、`app/ingest/daily_bars_consumer.py:process` | 传逐页实收时刻与出处 | `test_final_evidence_uses_page_receipt_time`（新增）；全仓静态断言无更新 daily_bars.fetched_at 的语句 |
+| `app/ingest/daily_bars.py:fetch_mairui_daily_bars`、`app/ingest/daily_bars_consumer.py:process` | 传逐页实收时刻与出处 | `test_final_evidence_uses_page_receipt_time`（新增）；静态断言终值证据路径（N11a 写、N11b 读）和麦蕊重收路径内无 UPDATE `daily_bars.fetched_at`，白名单仅豁免 §11.3 中 `upsert_daily_bars` 对 `tdx_local` 原行且提供 `reconcile_sink` 的既有替换路径 |
 | `app/marketdata/daily_finality.py` 新函数 | 11.4 | `test_final_owned_daily_bars_as_of_gate`、`test_final_owned_daily_bars_owner_isolation`（新增）；回归 `tests/backend/unit/test_daily_finality.py` |
 | `app/marketdata/quotes_read.py:_daily_closes`；`app/aggregates/service.py:terminal`、`today` | 改用新函数 | 有证据 → 当日收盘可用；回归 `test_quotes_empty_s3.py:test_quotes_early_row_falls_back_to_older_final`、`test_be_1710a_s1_terminal.py:test_terminal_early_row_falls_back_to_prior_final_stale`（无证据时） |
 | `app/aggregates/market_overview.py:_daily_rows` | 改用新函数 | 回归 `test_gdata_c4_overview_pg.py:test_fallback_includes_171000_and_excludes_170959_beijing` |
