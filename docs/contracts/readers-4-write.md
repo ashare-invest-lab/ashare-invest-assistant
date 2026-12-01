@@ -68,14 +68,14 @@
 **资金流**（保留 `code, trade_date, payload, fetched_at` 的语义，来源见 §2.2）。
 
 - `K` 追加 `(code, trade_date)`。以 `(K, revision)` 为主键。把 `payload jsonb` 收紧为非空对象，保留原字段或回执中的原始证据引用；标准化分量单存，可空，记录字段映射和原始单位证明。
-- 使用 `available_at`。新增 `is_final boolean`、`is_correction boolean`、可空 `finality_receipt_id uuid`。CHECK 要求定稿有回执，定稿更正为定稿版。该回执 FK 与行同证书，写入验证它对应同码同日同内容或明确修订。
+- 使用 `available_at`。新增 `is_final boolean`、`is_suspended boolean`（须附停牌证据回执）、`is_correction boolean`、可空 `finality_receipt_id uuid`。CHECK 要求定稿有回执，定稿更正为定稿版。该回执 FK 与行同证书，写入验证它对应同码同日同内容或明确修订。
 - 标准化分量与盘后状态均纳入版本摘要。缺单位证明的原始金额可以留审计凭据，展示字段保持空值。
 - 查询索引 `(source, source_licence_id, code, trade_date DESC, available_at DESC, revision DESC)`。读取同证同日的可见版本，明示待校准与定稿，存储不靠晚时钟升级旧行。
 
 **财务**（已有字段见 `src/backend/app/db/tables/market.py:523`，身份与版本设计依据 `docs/contracts/finance-inputs.md:10`）。
 
-- 保留 UUID 主键 `id` 和 `code, report_type, period_end, payload, payload_hash, announce_date, available_from, first_seen_at`。新增共用证据列、`issuer_id, security_class`、`report_period`、`is_restated boolean`，以及可空 `supersedes_id uuid`。合格版本的 `announce_date, available_from` 改为非空；`last_seen_at` 由回执统计取得，版本表省略该列。
-- `K` 追加 `(issuer_id, security_class, report_type, period_end)`，设唯一 `(K, revision)`。新表不带旧的跨证书哈希唯一规则。
+- 保留 UUID `id`（改为唯一键，非主键）和 `code, report_type, period_end, payload, payload_hash, announce_date, available_from, first_seen_at`。新增共用证据列、`issuer_id, security_class`、`report_period`、`is_restated boolean`，以及可空 `supersedes_id uuid`。合格版本的 `announce_date, available_from` 改为非空；`last_seen_at` 由回执统计取得，版本表省略该列。
+- `K` 追加 `(issuer_id, security_class, report_type, period_end)`，以 `(K, revision)` 为主键，`id` 另设唯一（§1.6）。新表不带旧的跨证书哈希唯一规则。
 - 规范代码与发行人／股份类别的关系须有时点证据。设唯一 `(K, id)` 供复合自引用 FK `(K, supersedes_id)` 使用，写入验证链无环、顺序向前。
 - 保留 `report_type` 的 `balance/income/cashflow/pershareindex` CHECK；`report_period` 限 `q1/h1/q3/fy`。CHECK 要求 `announce_date > period_end`、`payload` 为对象。重述须有前版与更正证据引用；缺少任一证据的记录进入待核区并登记受影响的报告期、表种与缺口。
 - 加可空的 `currency, amount_unit, accounting_basis_id, consolidation_scope_basis, restatement_chain_id` 及可比桥接回执引用。只给单位、币种、会计口径和桥接可证的分量出值；按回执保留原字段、归一化版本及依赖。更新披露日或会计基础也要留版本。
@@ -114,10 +114,39 @@ HTTP 和快照共用基于 `Connection` 的只读批量查询。每次用认证�
 4. **时间列**：`fetched_at`、`first_seen_at`、`ingested_at`、`available_at`（财务为 `available_from`）均 `timestamptz NOT NULL`，无数据库默认值（不用 `DEFAULT now()` 冒充证据）；CHECK `first_seen_at <= fetched_at <= ingested_at <= available_*`（§1.2）。资金流另有 `is_final`、`is_suspended`、`is_correction boolean NOT NULL`。
 5. **归属**：`source text NOT NULL CHECK (source='mairui')`、`source_licence_id uuid NOT NULL REFERENCES app.user_data_licences(id) ON DELETE RESTRICT`，无默认值。
 6. **读索引**：按 §1.3 所列，前缀 `(source, source_licence_id, code, …, available_* DESC, revision DESC)`。
+7. **幂等键**：每张版本表配观察映射表 `*_version_observations`，唯一 `(source, source_licence_id, <业务键>, observation_key)`，FK 指向同业务键版本；receipt 表持久化请求幂等键 `request_key`，唯一 `(source, source_licence_id, dataset, endpoint_template, subject, window)`（§1.2、§2.3）。
+8. **迁移回退**：P1 迁移只新建表、不改旧表；`downgrade` 仅在新表全空时 DROP，非空则拒绝执行并报错。新表一旦有行，回退一律走「停写＋切回原读取路径」（§4），删表即删用户数据，须用户本人批准。
 
 **对 `*_versions` 的契约要求（后端迁移 PR 的验收点）**：上列 1–6 全部落在迁移里；同版带测试覆盖：UPDATE／DELETE 被拒、重放不增版本、内容变化 `revision+1`、缺任一时间列或证书 FK 插入失败、换证后旧证书行不可读；读方 `VersionSource` 适配层按 §2.5 X1–X4 对齐。
 
 **建议定案时间**：契约侧不卡——本节即架构裁定，#622 待主 ci 全绿后由测试复审，**架构评审于 12-02 北京 10:00 前给出**（以 #622 当时头为准）。实际卡点在**后端尚未开迁移 PR**：后端可即刻按本节开工，无需等 #622 合入；迁移 PR 由架构师按上列验收点评审。
+
+### 1.7 #622 P1 核对（核对意见，非签字）
+
+核对对象：PR #622 @933eb7df（`gh pr diff 622` 只含 `docs/contracts/readers-4-write.md`）。**#622 内没有 `*_versions` 迁移或 SQLAlchemy 表定义**，下列「实际列名」均为本文 §1.2／§1.3／§1.6 写定的契约列名；迁移本身待后端 PR 落地后按同一清单复核。未起 DB。
+
+| 核对项 | 结论 | 依据 |
+| --- | --- | --- |
+| 主键含证书 | 符合：`(source, source_licence_id, <业务键>, revision)` | §1.2「`K` 以 `(source, source_licence_id)` 起首」、§1.6 第 2 条 |
+| 追加不覆盖 | 符合：只 INSERT，禁 UPDATE／DELETE，数据库层拒绝 | §1.6 第 3 条、§2.4 ④ |
+| `available_at` 与 `fetched_at` | 符合：均 `timestamptz NOT NULL` 无默认，`first_seen_at <= fetched_at <= ingested_at <= available_*` | §1.2、§1.6 第 4 条 |
+| 幂等键 | 初稿只在 §1.2／§2.3 文字描述，§1.6 未列表名与唯一键 → 本提交补 §1.6 第 7 条 | §1.2、§2.3、§1.6 第 7 条 |
+| 迁移可回退 | 初稿只写「停写切读」，未规定 `downgrade` → 本提交补 §1.6 第 8 条 | §4、§1.6 第 8 条 |
+
+**阻断点**（均为契约文字层面，本提交已修正）
+
+1. 财务主键前后不一：§1.3 写「保留 UUID 主键 `id`、唯一 `(K, revision)`」，§1.6 写主键 `(K, revision)`。已统一为主键 `(K, revision)`、`id` 唯一。
+2. 幂等键未落到表结构（同上第 4 行）。已补。
+3. 迁移回退未定义，`downgrade` 若直接 DROP 非空表即删除用户数据。已补「仅空表可 DROP，否则拒绝」。
+
+**建议**（不阻断）
+
+- §1.3 资金流列表补 `is_suspended`（已随本提交补上，与 §1.6、§4.4 一致）。
+- UPDATE／DELETE 拒绝建议用 `BEFORE UPDATE OR DELETE` 触发器加写入角色只授 INSERT，二选一由后端定。
+- 首期普通表；资金流行数随覆盖增长后再评估分区（§1.1）。
+- 后端迁移 PR 同版附 §1.6 验收测试，读方 `VersionSource` 适配按 §2.5 X1–X4 一并改。
+
+**定案时间**：契约层阻断已在本头修正；#622 待主 ci 全绿、测试复审后，**架构评审于 12-02 北京 10:00 前给出**。真正卡点是后端 P1 迁移 PR 尚未开（卡在后端），可即刻按 §1.6 开工，无需等 #622 合入。
 
 ## 2. 写入链与补采
 
@@ -213,7 +242,7 @@ F21 见 daily-report-inputs.md §2.1、U06，#617 分支（`docs/contracts/daily
 | X4 | 财务版本带 `fetched_at`、`ingested_at`、`supersedes_id`、`revision` | `FinancialVersion` 无 `fetched_at`／`ingested_at`／`supersedes_id`（`owned_readers.py:248`–`:252`），可见时点取 `max(次开市日 09:30, first_seen_at, available_at)`（`owned_readers.py:665`） | 归后端：补字段并把 `fetched_at` 纳入 max；契约不改 |
 | X5 | 资金流可见门槛（§4.4 初稿写「不早于 15:40 候选时点」） | 读方门槛 `fetched_at >= 交易日 15:00`（`owned_readers.py:552`）；15:40 在团队契约中为暂定、未验证（`team/reports/G-BE-READERS-4-contract.md:71`） | 归契约：§4.4 已改为 15:00 硬门槛，15:40 仅作暂定更新时间（未验证） |
 | X6 | 停牌日计入窗口长度、不算有效 K，未要求停牌证据行 | 资金流版本有 `is_suspended`，须独立停牌证据（`owned_readers.py:244`、`owned_readers.py:568`） | 归契约：§1.3／§4.4 补 `is_suspended boolean`（须有停牌证据回执），无证据的无行日按缺资金流处理 |
-| X7 | （撤回）初稿称因子守卫 `_visible` 参数反序 | 复核：`src/backend/app/api/v1/security_factors.py:75`–`:76` 另有本地 `_visible(stamp, as_of)`，返回 `stamp <= as_of`；`:99`、`:118` 调用的是该本地函数，顺序正确，与 `owned_readers.py:349` 的同名函数无关。**X7 所称反序在 9523486b（PR #626）与 ea8289e3（PR #625）上未复现**，撤回，无需改动 | 无 |
+| X7 | X7 已由 #622@933eb7df 撤回。 | — | — |
 | X8 | 因子、公告读方按 §1.4 版本表 | `read_factors`／`read_announcements` 恒返回 `_unavailable`（`owned_readers.py:905`–`:924`） | 归后端：P2 接入，当前 fail-closed 与契约一致 |
 | X9 | 写入链①–⑤证据（batch／receipt／coverage、`ingested_at`） | 两 PR 均未实现写入链与账本 | 归后端：P1 另单实施；读方在此之前保持空来源 |
 
