@@ -6,6 +6,8 @@ import { MemoryRouter } from 'react-router';
 import { USE_MIN1_API } from '../api/min1Bars';
 import type { Bar, BarsResponse, TerminalRow } from '../api/types';
 import { makeQueryClient } from '../app/queryClient';
+import { buildIntradaySeries } from '../components/charts/intradaySeries';
+import type { IntradayUnitStatus } from '../components/charts/intradayUnitStatus';
 import { ChartPanel } from '../features/terminal/ChartPanel';
 import { dayMinutes } from '../lib/market';
 import { server } from '../mocks/server';
@@ -18,10 +20,15 @@ vi.mock('../api/min1Bars', async (importOriginal) => {
 });
 vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
 vi.mock('../components/charts/IntradayChart', () => ({
-  IntradayChart: ({ bars, allMinutes, empty }: { bars: Bar[]; allMinutes: string[]; empty: ReactNode }) =>
-    bars.length
-      ? <div data-testid="intraday" data-first-minute={allMinutes[0]} />
-      : <div data-testid="chart-empty">{empty}</div>,
+  IntradayChart: ({ bars, preClose, allMinutes, unitStatus, empty }: {
+    bars: Bar[]; preClose: string | null; allMinutes: string[]; unitStatus: IntradayUnitStatus; empty: ReactNode;
+  }) => {
+    if (!bars.length) return <div data-testid="chart-empty">{empty}</div>;
+    const series = buildIntradaySeries(bars, preClose, allMinutes, unitStatus);
+    const values = (points: { time: number; value?: number }[]) =>
+      points.flatMap(({ value }) => value === undefined ? [] : [value]).join(',');
+    return <div data-testid="intraday" data-first-minute={allMinutes[0]} data-prices={values(series.price)} data-volumes={values(series.volume)} data-averages={values(series.average)} />;
+  },
 }));
 
 const code = '999993.SH';
@@ -33,6 +40,7 @@ const latest: Bar = {
   pre_close: null, volume: '12345', amount: '154312.5', avg_price: null, is_final: false,
 };
 const earlier: Bar = { ...latest, t: `${tradeDate}T09:31:00+08:00`, close: '12.42', is_final: true };
+const unitGap = { key: `bars.${code}.1m.${tradeDate}.unit`, reason: 'no_source', message: '单位待核' };
 const response = {
   security_code: code, name: '合成分时证券', adjust: 'none', pre_close: null, next_before: null,
   adjust_as_of: null, items: [], data_status: 'unavailable', data_as_of: null, gaps: [],
@@ -96,20 +104,24 @@ it('分时标题按 t 取交易日、末价和北京时间，量额原值带单�
 
 it('分时响应带 X-Volume-Unit: share 时只显示股', async () => {
   serveMinute(() => HttpResponse.json({
-    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+    ...response, freq: '1m', items: [{ ...latest, avg_price: '12.5001' }], data_status: 'fresh', data_as_of: latest.t,
   }, { headers: { 'X-Volume-Unit': 'share' } }));
   openMinute();
   expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^12\.5001$/);
 });
 
 it('个股分时响应头单位未知时显示单位待核', async () => {
   serveMinute(() => HttpResponse.json({
-    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+    ...response, freq: '1m', items: [{ ...latest, avg_price: '12.5001' }], data_status: 'fresh', data_as_of: latest.t,
   }, { headers: { 'X-Volume-Unit': 'unknown' } }));
   openMinute();
   expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
-  expect(screen.getByTestId('intraday-last-volume').parentElement).toHaveTextContent('成交量 12345 单位待核');
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
 });
 
 it.each([
@@ -121,60 +133,93 @@ it.each([
   const etag = 'W/"test-minute-bars"';
   const headers = new Headers({ ETag: etag });
   if (unitHeader !== null) headers.set('X-Volume-Unit', unitHeader);
+  const bar = { ...latest, avg_price: '12.5001' };
   serveMinute(() => HttpResponse.json({
-    ...response, freq: '1m', items: [latest], data_status: 'fresh', data_as_of: latest.t,
+    ...response, freq: '1m', items: [bar], data_status: 'fresh', data_as_of: latest.t,
   }, { headers }));
   const { client } = renderPanel(<ChartPanel row={row} suggestion={undefined} />);
   expect(await screen.findByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
-  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
-  expect(screen.getByTestId('intraday-last-volume').parentElement).toHaveTextContent('成交量 12345 单位待核');
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-prices', '12.5');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
   expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '单位待核' });
 
   serveMinute(() => new HttpResponse(null, { status: 304, headers: { ETag: etag, 'X-Volume-Unit': 'ShArE' } }));
   await act(() => client.invalidateQueries({ queryKey: key }));
 
-  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '股', items: [latest] });
+  expect(client.getQueryData(key)).toMatchObject({ volumeUnit: '股', items: [bar] });
   await waitFor(() => expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/));
   expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^12345$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^12\.5001$/);
   expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^154312\.5$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '12345');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '12.5001');
 });
 
-it('终端末根量额为 null 时显示破折号，单位保留，按 bar 日绘图', async () => {
+it('终端 share 命中单位缺口时保留价格，量和均价显示单位待核', async () => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [earlier, { ...latest, volume: null, amount: null }],
-    data_status: 'fresh', data_as_of: latest.t,
-  }));
+    data_status: 'partial', data_as_of: latest.t, gaps: [unitGap],
+  }, { headers: shareHeaders }));
   renderPanel(<ChartPanel row={row} suggestion={undefined} tradeDate="2042-03-19" />);
   expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(tradeDate);
   expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.50$/);
   expect(screen.getByTestId('intraday')).toHaveAttribute('data-first-minute', earlier.t);
-  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^—$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-prices', '12.42,12.5');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^单位待核$/);
   const amount = screen.getByTestId('intraday-last-amount');
   expect(amount).toHaveTextContent(/^—$/);
   expect(amount.parentElement).toHaveTextContent('成交额 — 元');
   expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
 });
 
-it('分时空白量额显示破折号，真实零量额显示 0', async () => {
+it('分时空白成交额显示破折号，share 的零量和零额均显示 0', async () => {
   serveMinute(() => HttpResponse.json({
     ...response, freq: '1m', items: [{ ...latest, volume: '  ', amount: '' }],
     data_status: 'fresh', data_as_of: latest.t,
   }));
   const first = renderPanel(<PriceChartPanel code={code} />);
   fireEvent.click(within(screen.getByTestId('price-chart')).getByText('分时'));
-  expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^—$/);
+  expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^单位待核$/);
   expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^—$/);
   expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^单位待核$/);
   first.unmount();
 
   serveMinute(() => HttpResponse.json({
-    ...response, freq: '1m', items: [{ ...latest, volume: '0', amount: '0' }],
+    ...response, freq: '1m', items: [{ ...latest, volume: '0.0000', amount: '0' }],
     data_status: 'fresh', data_as_of: latest.t,
   }, { headers: { 'X-Volume-Unit': '  ShArE  ' } }));
   openMinute();
   expect(await screen.findByTestId('intraday-last-volume')).toHaveTextContent(/^0$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^—$/);
   expect(screen.getByTestId('intraday-last-amount')).toHaveTextContent(/^0$/);
   expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '0');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
+  expect(screen.queryByText('单位待核')).not.toBeInTheDocument();
+});
+
+it('终端 share 跨日按最新零量日显示读数，待核日仅绘制价格', async () => {
+  const nextDate = '2042-03-19';
+  const zero = { ...earlier, t: `${nextDate}T09:31:00+08:00`, volume: '0.0000', amount: '0' };
+  serveMinute(() => HttpResponse.json({
+    ...response, freq: '1m', items: [zero, { ...latest, volume: null }],
+    data_status: 'partial', data_as_of: zero.t, gaps: [unitGap],
+  }, { headers: shareHeaders }));
+  renderPanel(<ChartPanel row={row} suggestion={undefined} />);
+  expect(await screen.findByTestId('intraday-trade-date')).toHaveTextContent(nextDate);
+  expect(screen.getByTestId('intraday-last-close')).toHaveTextContent(/^12\.42$/);
+  expect(screen.getByTestId('intraday-last-volume')).toHaveTextContent(/^0$/);
+  expect(screen.getByTestId('intraday-last-avg')).toHaveTextContent(/^—$/);
+  expect(screen.getByTestId('intraday-volume-unit')).toHaveTextContent(/^股$/);
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-prices', '12.5,12.42');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-volumes', '0');
+  expect(screen.getByTestId('intraday')).toHaveAttribute('data-averages', '');
 });
 
 it.each([

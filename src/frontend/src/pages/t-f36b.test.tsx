@@ -144,7 +144,7 @@ describe('T-F36b（契约 §3.7 前端八条）', () => {
     expect(tViewHints(t1)).toEqual(['偏离分时均价已达阈值（±2.00%）']);
     await setup([row(t1, '000001.SZ'), row({ ...TV, volume_ratio: null, data_status: 'partial', gaps: [g('今日无成交')] }, '000002.SZ')]);
     const c1 = await cell('000001.SZ');
-    expect(within(c1).getByTestId('t-view-000001.SZ-vr')).toHaveTextContent(/^—$/);
+    expect(within(c1).getByTestId('t-view-000001.SZ-vr')).toHaveTextContent(/^历史分时不足 5 个交易日$/);
     expect(within(c1).getByTestId('t-view-000001.SZ-gaps')).toHaveTextContent('历史分时不足 5 个交易日');
     expect(within(c1).getAllByTestId('t-view-000001.SZ-hint')).toHaveLength(1);
     expect(within(await cell('000002.SZ')).getByTestId('t-view-000002.SZ-gaps')).toHaveTextContent('今日无成交');

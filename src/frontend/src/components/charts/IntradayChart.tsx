@@ -3,14 +3,17 @@ import { HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarker
 import type { Bar } from '../../api/types';
 import { baseOptions, toSeriesMarker, type ChartMarker } from './chartBase';
 import { buildIntradaySeries } from './intradaySeries';
+import type { IntradayUnitStatus } from './intradayUnitStatus';
 
 /** 分时（1m，不复权）：价格线 + 均价线（avg_price）+ 昨收线 + 成交量；未来分钟留白到 15:00 */
-export function IntradayChart({ bars, preClose, allMinutes, markers, empty }: { bars: Bar[]; preClose: string | null; allMinutes: string[]; markers: ChartMarker[]; empty: React.ReactNode }) {
+export function IntradayChart({ bars, preClose, allMinutes, unitStatus, markers, empty }: {
+  bars: Bar[]; preClose: string | null; allMinutes: string[]; unitStatus: IntradayUnitStatus; markers: ChartMarker[]; empty: React.ReactNode;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  const series = useMemo(() => buildIntradaySeries(bars, preClose, allMinutes), [bars, preClose, allMinutes]);
+  const series = useMemo(() => buildIntradaySeries(bars, preClose, allMinutes, unitStatus), [bars, preClose, allMinutes, unitStatus]);
   const { dropped } = series;
   useEffect(() => {
-    if (dropped > 0 && import.meta.env.DEV) console.warn(`[分时] ${dropped} 根 1m bar 不在本交易日的分钟网格上，未绘制`);
+    if (dropped > 0 && import.meta.env.DEV) console.warn(`[分时] ${dropped} 根 1m bar 不在交易日分钟网格上，未绘制`);
   }, [dropped]);
   useEffect(() => {
     const { times, previousClose, price, priceSegments, averageSegments, volume } = series;

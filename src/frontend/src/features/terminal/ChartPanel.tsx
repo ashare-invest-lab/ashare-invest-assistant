@@ -13,11 +13,12 @@ import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import { IntradayChart } from '../../components/charts/IntradayChart';
 import { IntradayChartCaption } from '../../components/charts/IntradayChartCaption';
+import { getIntradayUnitStatus } from '../../components/charts/intradayUnitStatus';
 import { min1EmptyText } from '../../components/charts/min1EmptyText';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtClock, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { dayMinutes } from '../../lib/market';
+import { intradayMinutes } from '../../lib/market';
 import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
 
 export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session, staleThresholdS }: {
@@ -42,12 +43,12 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
     () => markerSignals(cs.data?.items ?? []).map((c) => ({ time: c.created_at.slice(0, 10) as Time, action: c.proposed_action, label: c.strategy_name.slice(0, 2) })),
     [cs.data],
   );
-  // 默认窗口在开盘前可返回上一交易日。时间轴和盘中标记均跟随分钟线交易日。
+  // 默认窗口在开盘前可返回上一交易日，盘中标记跟随分钟线交易日。
   const minuteTradeDate = minuteBars?.items[0]?.t.slice(0, 10);
   const tradeDate = minuteTradeDate ?? serverTradeDate;
   const events = useSecuritySignals(code, tradeDate);
-  const chartTradeDate = minuteTradeDate ?? tradeDate;
-  const minutes = useMemo(() => (chartTradeDate ? dayMinutes(chartTradeDate) : []), [chartTradeDate]);
+  const minutes = useMemo(() => intradayMinutes(minuteBars?.items, tradeDate), [minuteBars?.items, tradeDate]);
+  const unitStatus = useMemo(() => getIntradayUnitStatus(minuteBars), [minuteBars]);
   const intradayMarkers = useMemo<ChartMarker[]>(
     () =>
       (events.data?.items ?? [])
@@ -106,7 +107,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
         ) : null}
         {asOf ? <span className="muted small mono" data-testid="min1-as-of" title={`${asOf.title}（北京时间）`}>　{asOf.text}</span> : null}
       </div>
-      {minuteBars ? <IntradayChartCaption bars={minuteBars.items} securityType={securityTypeOf(row)} volumeUnit={minuteBars.volumeUnit} /> : null}
+      {minuteBars ? <IntradayChartCaption bars={minuteBars.items} securityType={securityTypeOf(row)} unitStatus={unitStatus} /> : null}
       {minuteBars && minuteBars.gaps.length > 0 ? (
         <div className="chart-title">
           <GapNote status={minuteBars.data_status} gaps={minuteBars.gaps} asOf={minuteBars.data_as_of} testId="chart-gap-note" />
@@ -125,7 +126,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
             </div>
           </div>
         ) : (
-          <IntradayChart bars={minuteBars.items} preClose={minuteBars.pre_close} allMinutes={minutes} markers={intradayMarkers} empty={min1EmptyText(minuteGap)} />
+          <IntradayChart bars={minuteBars.items} preClose={minuteBars.pre_close} allMinutes={minutes} unitStatus={unitStatus} markers={intradayMarkers} empty={min1EmptyText(minuteGap)} />
         )}
       </div>
       <div style={{ height: 6, flex: 'none' }} />
