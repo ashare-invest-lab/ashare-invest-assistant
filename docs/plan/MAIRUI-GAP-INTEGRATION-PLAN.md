@@ -155,9 +155,9 @@
 | M5 | `/hsstock/instrument/{code}`（chk_hsdata#api-249，字段 od/is/up/dp/fv/tv 出自该页字段表） | G-01 停牌/上市年龄过滤；当日涨跌停价；流通股本 | 17–19 等涨跌停键的当日值 | 新表 `security_status_daily(code, trade_date) PK, list_date, suspend_days, limit_up, limit_down, float_shares, total_shares, source, first_seen_at` | 每日全量，官网「每日1点」更新 | 从首次采集日开始（无历史） | 采集时刻即首次可见；**过去的状态不能回补**，见 §5 | 0 / 5222 | 5000 共享 | 名单 | P0 | B1 |
 | M6 | `/hsstock/stopprice/history/{code}`（chk_hsdata#api-250，字段 t/h/l） | 历史涨跌停价，用于回测「是否可成交」和涨跌停计数 | 17–19、38–40、59–61、80–82、101–103 | 写入 M5 表的 `limit_up/limit_down`，source=mairui_stopprice，不覆盖 M5 当日值，按 source 区分 | 全量一次（官网写「不设置开始时间和结束时间则为全部历史数据」） | 策略首段 2019 起，全量请求即取到最早可得日（§2.1a）；涨跌停计数 20 日窗口 | 是否随历史 ST 身份变化未验证（U13） | 5222 / 0（日常由 M5 接替） | 5000 共享 | M1 | P0 | B1 |
 | M7 | `/hscp/jnfh/{code}`（chk_hsdata#api-38，字段 sdate 公告日 / cdate 除权除息日 / give / change / send） | 权息事件，用于和 M2 推出的 A(d) 交叉核对 | 同 M2 | 现有表 `ex_rights_events(code, ex_date, source) PK`，source=mairui_jnfh；新增 `announced_on`（=sdate） | 全量一次，之后每周 1 次 | 策略首段 2019 起；「近年」具体多少年未验证（U16）；更早的用通达信 gbbq（`app/ingest/gbbq.py`） | **首次可见 = sdate 公告日**；除权日 cdate 之前不得用于 A(d) | 5222 / 5222 每周 | 5000 共享 | 无 | P0 | B1 |
-| M8 | `/hsstock/financial/{balance,income,cashflow,capital}/{code}`（chk_hsdata#api-255/256/257/259；字段 jzrq 截止日、plrq 披露日；股本表 bdrq 变动日、plrq 公告日） | 个股财务页；F22、F42–F48；W-01 的 V2 否决 | 11–16、32–37、53–58、74–79、95–100 | **不新建表、不扩旧表 `market.financial_reports`**，按 READERS-4 已定契约（`/workspace/team/reports/G-ARCH-READERS-4-WRITE.md` §1.1、§1.6、§4.4；PR #622 OPEN，头 3e9db4ce；迁移并入 0044/PR #630）写 `market.financial_report_versions`：键 `(source, source_licence_id, issuer_id, security_class, report_type, period_end, revision)`，只追加，`supersedes_id` 重述链，`available_from`、`fetched_at/first_seen_at/ingested_at` 全为 NOT NULL，经 `reader_ingest_batches/receipts` 回执入账，读侧 `OwnedFinancialsReader` 按当前 active 许可过滤。`report_type` 契约内是 balance/income/cashflow/pershareindex；**capital（股本，api-259）不在其中**，READERS-4 §2.2 写「独立落本人股本凭据」。本方案的缺口：capital 要进同表须由架构师在 #622 追加一行类型（依赖 D-M8-1，未决），否则 F47 pb_pit 无股本。旧表保留不迁（READERS-4 §1.1）。本方案原先「加唯一键 `(code, report_type, period_end, payload_hash)`」**作废** | 全量一次用 st/et；增量：每日对 M10 中当日出现定期报告公告的代码拉对应表，另每周做一次近 18 个月全量兜底 | 策略首段 st=20170101（TTM 加同比），之后补到最早可得日（§2.1a） | **available_from = max(公告日的下一开市日北京 09:30, fetched_at, first_seen_at, ingested_at)**，下限出处 `src/backend/app/reports/dimensions.py:175`、READERS-4 §1.6 第 4 条；缺 `announce_date` 的版本排除。重述追加新版本并以 `supersedes_id` 链接，不覆盖。麦蕊返回的是否「最新修订覆盖旧值」未验证（U4）。金额单位：net_profit（`income.gsmgsyzzdjlr`）源为元，样本已实测（READERS-4 §4.4 引 `feature_spec.md:441`）；现金流量表单位和其余字段映射**未验证**（READERS-4 U5），单位未证的列入库为 NULL | 20,888 / 每周 20,888，加披露季每日 ≤4×当日披露数 | 5000 共享 | M1、M10；READERS-4 的 0044 迁移合入；账户清除与只追加冲突（READERS-4 §1.6 第 12 条）由人类定案**之前不得开写** | P0 | B2 |
-| M9 | `/hsstock/history/transaction/{code}?st&et`（chk_hsdata#api-273：「同时传 st 与 et…单次最多 365 个自然日」「仅一侧有参返回 422」） | 个股资金页；F21 `main_net_20d`（W-01） | 10、31、52、73、94 | 按 READERS-4 契约写 `market.fund_flow_versions`（业务键 `(code, trade_date)`，只追加，含 `is_final/is_suspended`、可见时点 `available_at`；旧表 `market.fund_flows` 保留不迁）。`main_net` 及分档净额的源单位**未验证**，核实前规范化列为 NULL，只留原始四字段作审计凭据（READERS-4 §4.4） | 回补按 365 天切片；日常不带 st/et，只返回最近 1 个交易日 | 策略首段 2019 起 → 8 片/只，之后补到最早可得日（§2.1a，未验证）；窗口 20 日、至少 15 根有效 K（ADMIN-DATA-COVERAGE W-01 行） | 盘中约每 30 分钟刷新，网站公告写 15 分钟，口径冲突未验证（U5）；**可见门槛采 READERS-4 的口径**：`fetched_at ≥ 交易日北京 15:00` 之前取得的只作盘中证据；定稿须独立回执追加 `is_final=true` 一版。15:40 为暂定更新时间，未验证；本方案原先写的「16:00 为终值」**作废** | 41,776 / 5222 | 5000 共享 | M1；0044 迁移合入；账户清除定案前不开写 | P0 | B2 |
-| M10 | `/hsstock/announcement/{code}?st&et&lt`（chk_hsdata#api-295，参数 st/et/lt 出自该页参数表） | 公告页；F23 `ann_risk_count_10d`；N-01 | 24、45、66、87、108 | 按 READERS-4 §1.4/§4.4 的 `market.announcement_versions`（业务键 `(code, announcement_key)`，`published_precision` ∈ date/time，只追加；P2 阶段建，**表尚不存在**）。旧表 `announcements` 保留，不加唯一键 | 回补按年 st/et；日常 st=T | 策略首段 2019 起，之后补到最早可得日（§2.1a，U6 未验证）；窗口 10 个交易日 | 日期精度的公告不得以披露日 00:00 作可见时点；可见时点 `available_at ≥ first_seen_at`（READERS-4 §4.4）；本方案原先「没有时分时按 T 日收盘后可见」**作废**，改按此口径 | 5222×年片数（未验证）/ 5222 | 5000 共享 | 0044 迁移合入后的 P2 阶段迁移（READERS-4 §1.6 第 1 条）；账户清除定案前不开写 | P0 | B2 |
+| M8 | `/hsstock/financial/{balance,income,cashflow,capital}/{code}`（chk_hsdata#api-255/256/257/259；字段 jzrq 截止日、plrq 披露日；股本表 bdrq 变动日、plrq 公告日） | 个股财务页；F22、F42–F48；W-01 的 V2 否决 | 11–16、32–37、53–58、74–79、95–100 | **不新建表、不扩旧表 `market.financial_reports`**，按 READERS-4 已定契约（`/workspace/team/reports/G-ARCH-READERS-4-WRITE.md` §1.1、§1.6、§4.4；PR #622 OPEN，头 3e9db4ce；迁移并入 0047/PR #630）写 `market.financial_report_versions`：键 `(source, source_licence_id, issuer_id, security_class, report_type, period_end, revision)`，只追加，`supersedes_id` 重述链，`available_from`、`fetched_at/first_seen_at/ingested_at` 全为 NOT NULL，经 `reader_ingest_batches/receipts` 回执入账，读侧 `OwnedFinancialsReader` 按当前 active 许可过滤。`report_type` 契约内是 balance/income/cashflow/pershareindex；**capital（股本，api-259）不在其中**，READERS-4 §2.2 写「独立落本人股本凭据」。本方案的缺口：capital 要进同表须由架构师在 #622 追加一行类型（依赖 D-M8-1，未决），否则 F47 pb_pit 无股本。旧表保留不迁（READERS-4 §1.1）。本方案原先「加唯一键 `(code, report_type, period_end, payload_hash)`」**作废** | 全量一次用 st/et；增量：每日对 M10 中当日出现定期报告公告的代码拉对应表，另每周做一次近 18 个月全量兜底 | 策略首段 st=20170101（TTM 加同比），之后补到最早可得日（§2.1a） | **available_from = max(公告日的下一开市日北京 09:30, fetched_at, first_seen_at, ingested_at)**，下限出处 `src/backend/app/reports/dimensions.py:175`、READERS-4 §1.6 第 4 条；缺 `announce_date` 的版本排除。重述追加新版本并以 `supersedes_id` 链接，不覆盖。麦蕊返回的是否「最新修订覆盖旧值」未验证（U4）。金额单位：net_profit（`income.gsmgsyzzdjlr`）源为元，样本已实测（READERS-4 §4.4 引 `feature_spec.md:441`）；现金流量表单位和其余字段映射**未验证**（READERS-4 U5），单位未证的列入库为 NULL | 20,888 / 每周 20,888，加披露季每日 ≤4×当日披露数 | 5000 共享 | M1、M10；READERS-4 的 0047 迁移合入；账户清除与只追加冲突（READERS-4 §1.6 第 12 条）由人类定案**之前不得开写** | P0 | B2 |
+| M9 | `/hsstock/history/transaction/{code}?st&et`（chk_hsdata#api-273：「同时传 st 与 et…单次最多 365 个自然日」「仅一侧有参返回 422」） | 个股资金页；F21 `main_net_20d`（W-01） | 10、31、52、73、94 | 按 READERS-4 契约写 `market.fund_flow_versions`（业务键 `(code, trade_date)`，只追加，含 `is_final/is_suspended`、可见时点 `available_at`；旧表 `market.fund_flows` 保留不迁）。`main_net` 及分档净额的源单位**未验证**，核实前规范化列为 NULL，只留原始四字段作审计凭据（READERS-4 §4.4） | 回补按 365 天切片；日常不带 st/et，只返回最近 1 个交易日 | 策略首段 2019 起 → 8 片/只，之后补到最早可得日（§2.1a，未验证）；窗口 20 日、至少 15 根有效 K（ADMIN-DATA-COVERAGE W-01 行） | 盘中约每 30 分钟刷新，网站公告写 15 分钟，口径冲突未验证（U5）；**可见门槛采 READERS-4 的口径**：`fetched_at ≥ 交易日北京 15:00` 之前取得的只作盘中证据；定稿须独立回执追加 `is_final=true` 一版。15:40 为暂定更新时间，未验证；本方案原先写的「16:00 为终值」**作废** | 41,776 / 5222 | 5000 共享 | M1；0047 迁移合入；账户清除定案前不开写 | P0 | B2 |
+| M10 | `/hsstock/announcement/{code}?st&et&lt`（chk_hsdata#api-295，参数 st/et/lt 出自该页参数表） | 公告页；F23 `ann_risk_count_10d`；N-01 | 24、45、66、87、108 | 按 READERS-4 §1.4/§4.4 的 `market.announcement_versions`（业务键 `(code, announcement_key)`，`published_precision` ∈ date/time，只追加；P2 阶段建，**表尚不存在**）。旧表 `announcements` 保留，不加唯一键 | 回补按年 st/et；日常 st=T | 策略首段 2019 起，之后补到最早可得日（§2.1a，U6 未验证）；窗口 10 个交易日 | 日期精度的公告不得以披露日 00:00 作可见时点；可见时点 `available_at ≥ first_seen_at`（READERS-4 §4.4）；本方案原先「没有时分时按 T 日收盘后可见」**作废**，改按此口径 | 5222×年片数（未验证）/ 5222 | 5000 共享 | 0047 迁移合入后的 P2 阶段迁移（READERS-4 §1.6 第 1 条）；账户清除定案前不开写 | P0 | B2 |
 | M11 | `/hslt/primarylist`、`/hslt/sectors/{一级板块名}`（chk_hsdata#api-289/290） | F26 `sw_l1`；ind_rs20 用成分股日线本地计算；W3 集中度 | 20、41、62、83、104（sw_l1）；23、44、65、86、107（ind_rs20，本地计算） | 新表 `industry_membership(code, scheme, sector_name, valid_from) PK, valid_to, first_seen_at`；scheme='sw_l1_broker' | 每周全量（官网「每日16:20」更新，周频已够） | 从首次采集日开始；**历史成分无官方端点**，见 §5 | 成分变化在发现日开新段；历史段不回补 | 1+K / 1+K 每周（K≈31 是申万一级个数的常识值，未验证 U7） | 5000 共享 | 名单、M2（ind_rs20） | P0 | B2 |
 | M12 | `/hibk/zjhhy`、`/hibk/gnbk`（chk_hanalyse#api-113/114） | `/market/sector-flows` 页（现在是空态，见 `sector_flows.py:43`） | 无 | 新表 `sector_fund_flows(trade_date, scheme, sector_code) PK, payload, first_seen_at` | 每日 1 次，15:40 之后（官网更新时间） | 从首次采集日开始；有无历史未验证（U9） | 采集日即可见 | 0 / 2 | 5000 共享 | 无 | P0 | B2 |
 | M13 | `/factor/list`（chk_factordata#api-317）、`/factor/batch`（chk_factordata#api-330：codes ≤50、factor_ids ≤20、trade_date 可选） | 因子页；F02/F08/F09/F10/F33 | 无直接编号（因子页空态） | `feature_catalog` 加 vendor 因子目录；因子值按 READERS-4 §4.4 写 `market.factor_value_versions`（键 `(code, trade_date, factor_set_version, factor_id)`，只追加，P2 阶段建，**表尚不存在**）；`factor_id` 原样存接口实返，单位未证的值读方返回 null；旧表 `factor_values` 保留 | 每日截面：⌈5222/50⌉=105 次 × G 组，G=⌈82/20⌉=5 | 策略首段 2019 起；最早可得日 packs 写 1991，fit-matrix 实测到 2025-05-06，二者冲突，未验证（U10） | available_from = T 日 16:30 之后（官网主题因子「每个交易日 16:30 后」） | — / **525 次 HTTP = 5,250 额度单位**（105 批 × 5 组 × 每次计 10），单日超过 1 分钟额度，须分摊到 ≥2 分钟；加权取法见 §0 额度口径 | 5000 共享，每次计 10 | M1 | P1 | B3 |
@@ -211,7 +211,7 @@
 
 B2 的实现单可以和 B1 **并行开发**，只是**采集上线**排在 B1 验收之后。
 
-B2 的**写入**另有一道前置：READERS-4 的版本表迁移（0044/PR #630）合入，且账户清除与只追加的冲突由人类定案（`G-ARCH-READERS-4-WRITE.md` §1.6 第 11、12 条）。在此之前，B2 的实现单只能做到「假上游加假库」的开发和测试，不得开启真实写入。
+B2 的**写入**另有一道前置：READERS-4 的版本表迁移（0047/PR #630）合入，且账户清除与只追加的冲突由人类定案（`G-ARCH-READERS-4-WRITE.md` §1.6 第 11、12 条）。在此之前，B2 的实现单只能做到「假上游加假库」的开发和测试，不得开启真实写入。
 
 ## 4. 实现单（可派 tmux）
 
@@ -221,6 +221,8 @@ B2 的**写入**另有一道前置：READERS-4 的版本表迁移（0044/PR #630
 - 不碰 HALT，不用 `--apply`。真实请求只由运维席发。
 
 B1 各单：
+
+B1 的三张迁移单（I-B1-1 交易日历、I-B1-2 复权与权息、I-B1-5 证券状态与主数据有效段）不预占编号，按合入顺序串行取号：每张在合入前先 rebase 或合入当时的 main，再取当时 main 上 alembic 唯一 head 的下一号作为本单 revision，down_revision 指向该 head；禁止出现多个 head，也禁止使用 merge revision。以 #630 头 `aca999b7` 为基点示例：当时唯一 head 为 0046，本单取 revision=0047、down_revision=0046（文件 `src/backend/migrations/versions/0047_readers_4_p1_versions.py`，`revision = "0047"`，`down_revision = "0046"`）。此后若 B1 第一张合入时 main 的唯一 head 已是 0047，则取 0048←0047，依此类推。CI 已校验 `alembic heads` 只有 1 个，且 down_revision 必须是单值、链连续、无分叉：`tests/backend/unit/test_tb110_migration_heads_chain_t_t70b.py` 的 `test_migration_heads_single_and_chain_continuous`（登记于 `tests/ci-groups.yaml` 的 parallel 组）。
 
 | 单号 | 目标 | 验收要点 |
 |---|---|---|
@@ -234,7 +236,7 @@ B2 各单：
 
 | 单号 | 目标 | 验收要点 |
 |---|---|---|
-| I-B2-1 财务表（M8） | **先做对齐，后写代码**：逐项对照 READERS-4 已有的迁移（0044/PR #630 的 `financial_report_versions`、批次与回执表）、写入函数和读取契约（`G-BE-READERS-4-contract.md`、`G-ARCH-READERS-4-WRITE.md` §4.4），产出「已有/缺口」清单，**不重复建表**；缺口只限 capital 类型、采集调度和 F22、F42–F48 派生；接通个股财务读端（去掉 `security_financials.py` 显式空源） | 对齐清单随 PR 附上；PIT 例子见 §6.2；同一 period 出现两个版本时两行都留存，`supersedes_id` 指向前版；缺 `announce_date` 的版本被排除；0044 未合入或账户清除未定案时写入保持关闭 |
+| I-B2-1 财务表（M8） | **先做对齐，后写代码**：逐项对照 READERS-4 已有的迁移（0047/PR #630 的 `financial_report_versions`、批次与回执表）、写入函数和读取契约（`G-BE-READERS-4-contract.md`、`G-ARCH-READERS-4-WRITE.md` §4.4），产出「已有/缺口」清单，**不重复建表**；缺口只限 capital 类型、采集调度和 F22、F42–F48 派生；接通个股财务读端（去掉 `security_financials.py` 显式空源） | 对齐清单随 PR 附上；PIT 例子见 §6.2；同一 period 出现两个版本时两行都留存，`supersedes_id` 指向前版；缺 `announce_date` 的版本被排除；0047 未合入或账户清除未定案时写入保持关闭 |
 | I-B2-2 个股资金流（M9） | 回补按 365 天切片，日常取最近 1 日；写 `market.fund_flow_versions`；接通 F21 和资金读端 | 422（只传 st 或只传 et）不重试并报错；有效 K 不足 15 根时为合法空；15:00 前取得的只作盘中证据；源单位未证时规范化列为 NULL |
 | I-B2-3 公告（M10） | 采集、去重，写 `market.announcement_versions`（P2 阶段表），接通 F23、N-01 和公告读端 | 同一 `announcement_key` 重复采集不新增版本；10 日窗口按交易日计；纯日期公告不按披露日 00:00 可见 |
 | I-B2-4 申万一级（M11） | 新建 `industry_membership`；`sw_l1` 读端；ind_rs20 用成分股日线本地计算 | 板块名参数必须是一级名（api-290 原句）；用概念词时拒绝 |
@@ -386,7 +388,7 @@ QC 出处有三处：
 | U19 | ssjy_more 是否覆盖北交所和 ETF | 有代码入口 | 请求 1 次 |
 
 | U20 | 各数据集的授权最早可得日（§2.1a 里标未验证的各行） | M2–M10、M13 | 运维席对每个数据集挑 1–2 只上市最早的股票，不带起止日期（官网写明「不设置则为全部」的端点）取一次，只记最早日期和行数 |
-| U21 | READERS-4 的 `financial_report_versions` 能否容纳 capital 类型；#622 与 0044 的合入时点 | M8 | 架构师在 #622 增补，不需要真实请求 |
+| U21 | READERS-4 的 `financial_report_versions` 能否容纳 capital 类型；#622 与 0047 的合入时点 | M8 | 架构师在 #622 增补，不需要真实请求 |
 | U22 | `Call` 能否携带权重、调度器是否按权重扣额 | M13 | 代码审阅，交后端，不需要真实请求 |
 | U23 | `999991.BJ`–`999995.BJ` 是否通过 `app/master/sync.py:332` 的北交所代码前缀规则（该处写 `92/8/4`）；不通过则夹具走登记入口而不走名单解析 | I-B1-3 | 后端写测试时核，不需要真实请求 |
 
@@ -396,6 +398,7 @@ QC 出处有三处：
 - DeepSeek：未用。接口清单直接由 `apis.json` 加 Codex 脚本生成，计数有断言；时间也紧，没有再外送整理。
 - 结论：由架构师本人逐条判定，没有外包。
 - **r2（t1155）**：Codex 和 DeepSeek 均未使用。改动是对已有契约文档（READERS-4）的对齐和对任务单四点的逐条落实，全部由架构师直接撰写，出处逐条自核。
+- **r3（t1162）**：Codex 和 DeepSeek 均未使用。迁移编号由 `gh pr view` 与 `git show` 当场核实，替换与编号规则由架构师直接撰写。
 
 ### 8.1 Codex 使用与审核删改
 
@@ -682,5 +685,14 @@ QC 出处有三处：
 
 **r2 另外发现、需要编排者知悉的两点**：
 
-1. READERS-4 的 `fund_flow_versions` 与 `financial_report_versions` 迁移还没合入（#622 是 docs-only，OPEN；迁移并入 0044/PR #630），因子和公告版本表是 P2 才建。**B2 的写入因此排在 0044 合入之后**，且 READERS-4 §1.6 第 12 条「账户清除与只追加冲突」要人类定案后才能开写。B1 各表（日历、日线、权息、证券状态、指数）不在 READERS-4 范围内，不受此限。
+1. READERS-4 的 `fund_flow_versions` 与 `financial_report_versions` 迁移还没合入（#622 是 docs-only，OPEN；迁移在 #630，头 `aca999b7` 实际编号为 0047，down_revision=0046；原契约写「并入 0044」，以本核实为准），因子和公告版本表是 P2 才建。**B2 的写入因此排在 0047 合入之后**，且 READERS-4 §1.6 第 12 条「账户清除与只追加冲突」要人类定案后才能开写。B1 各表（日历、日线、权息、证券状态、指数）不在 READERS-4 范围内，不受此限。
 2. READERS-4 把 capital（股本）单独处理，类型约束里没有它。M8 的 F47 需要总股本，缺口记为 D-M8-1，由架构师在 #622 追加，本方案不代定。
+
+## 修订记录 r3（t1162）
+
+基线：r2 头 `c54e74ca`。依据：`gh pr view 630 -R ashare-invest-lab/ashare-invest-assistant --json headRefOid,files` 得头 `aca999b779531b7df38be70d6b15f9b122d60248`；`git show aca999b7:src/backend/migrations/versions/0047_readers_4_p1_versions.py` 第 8–9 行：`revision = "0047"`，`down_revision = "0046"`。#630 标题仍写「迁移 0044」，以文件为准。
+
+| 要求 | 改动 | 位置 |
+|---|---|---|
+| 把指 READERS-4 迁移的「0044」改为实际编号 | 全文检索到 10 处「0044」，全部是 READERS-4 迁移残留（M8/M9/M10 依赖列、B2 写入前置、I-B2-1、U21、r2 知悉第 1 条），无一处与 READERS-4 无关，全部改为 0047；知悉第 1 条补记核实出处与「原契约写 0044，以本核实为准」 | §2.2 M8/M9/M10、§3 后 B2 写入前置、§4 I-B2-1、§7 U21、修订记录 r2 知悉第 1 条 |
+| 加 B1 三张迁移单的编号规则 | 在「B1 各单」表前写入编号规则（不预占、按合入顺序串行取号、禁止多 head 与 merge revision、CI 已有单头校验的位置、以 0047←0046 为基点示例） | §4「B1 各单」之前 |
