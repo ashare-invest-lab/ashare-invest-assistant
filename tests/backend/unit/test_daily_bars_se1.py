@@ -863,3 +863,58 @@ def test_rejects_widening_request(world: World, args: tuple[str, str]) -> None:
         with pytest.raises(SystemExit, match="2"):
             world.cli("--apply", *args)
     world.wire.assert_not_called()
+
+
+@pytest.mark.parametrize("initial", ["f", r"\x66", r"\U00000066", r"\\u0066", r"\\\\u0066"])
+def test_fallback_text_redacts_unquoted_escaped_credential_echo(
+    world: World, https_reply: Mock, initial: str,
+) -> None:
+    escaped = json.dumps(FICTIONAL_VALUE, ensure_ascii=True)[1:-1]
+    escaped = initial + escaped[1:]
+    https_reply.getresponse.return_value.read.return_value = b"echo: " + escaped.encode()
+
+    assert world.cli("--apply") == 1
+    receipt = (world.out / se1.RESPONSE).read_bytes()
+    assert json.loads(receipt) == "[REDACTED]"
+    assert escaped.encode() not in receipt
+    assert json.dumps(escaped)[1:-1].encode() not in receipt
+    assert FICTIONAL_VALUE.encode() not in receipt
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+@pytest.mark.parametrize("key", [
+    "certificate", "cert", "account", "password", "private_key", "private-key", "privatekey",
+    "credential", "账号", "证书", "token", "licence",
+])
+@pytest.mark.parametrize("template", [
+    pytest.param('noise "{key}":"fictional response value"', id="quoted"),
+    pytest.param("{key}=fictional response value", id="unquoted-equals"),
+    pytest.param("{key}: fictional response value", id="unquoted-colon"),
+    pytest.param(r'\"{key}\":\"fictional response value\"', id="escaped-quotes"),
+    pytest.param(r'\\\"{key}\\\":\\\"fictional response value\\\"', id="nested-escaped-quotes"),
+    pytest.param(r"'\u{first:04x}{rest}': fictional response value", id="escaped-key"),
+])
+def test_fallback_text_redacts_sensitive_aliases(
+    world: World, https_reply: Mock, key: str, template: str,
+) -> None:
+    response = https_reply.getresponse.return_value
+    response.read.return_value = template.format(key=key, first=ord(key[0]), rest=key[1:]).encode()
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == "[REDACTED]"
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
+
+
+def test_fallback_text_preserves_nonsensitive_text(world: World, https_reply: Mock) -> None:
+    payload = b"service unavailable, retry later"
+    https_reply.getresponse.return_value.read.return_value = payload
+
+    assert world.cli("--apply") == 1
+    assert json.loads((world.out / se1.RESPONSE).read_bytes()) == payload.decode()
+    https_reply.request.assert_called_once()
+    world.assert_no_halts()
+    world.write.assert_not_called()
