@@ -16,6 +16,7 @@ MQ_SLEEP="${MQ_SLEEP:-180}"
 MQ_ONCE="${MQ_ONCE:-0}"
 WAIT_LOG_MIN="${MQ_WAIT_LOG_MIN:-30}"
 GAP_WARN="${MQ_GAP_WARN:-300}"
+DEPENDENCY_COMPARE_BUDGET="${MQ_DEPENDENCY_COMPARE_BUDGET:-90}"
 
 exec 9>"$RT/mergeq.lock"
 if ! flock -n 9; then
@@ -47,15 +48,20 @@ log_gh_result(){
   fi
 }
 
-run_timed(){
+run_with_gh_result(){
   local stage="$1"; shift
   local errf rc
   errf=$(mktemp "${TMPDIR:-/tmp}/mergeq-gh.XXXXXX")
-  timeout -k 10 "$GH_TIMEOUT" "$@" 2>"$errf"
+  "$@" 2>"$errf"
   rc=$?
   log_gh_result "$stage" "$rc" "$errf"
   rm -f "$errf"
   return "$rc"
+}
+
+run_timed(){
+  local stage="$1"; shift
+  run_with_gh_result "$stage" timeout -k 10 "$GH_TIMEOUT" "$@"
 }
 
 run_timed_log(){
@@ -97,6 +103,65 @@ note(){
       wait_last_log="$now"
     fi
   fi
+}
+
+skip_pr(){
+  local n="$1" reason="$2"
+  skipped="$skipped #$n"
+  if [ "$reason" != "${last_skip_reason[$n]:-}" ]; then
+    printf '%s #%s 跳过：%s\n' "$(date '+%F %T')" "$n" "$reason" >>"$L"
+    last_skip_reason[$n]="$reason"
+  fi
+}
+
+# 返回 0 表示包含，1 表示不包含，2 表示无法判定。
+compare_ancestor(){
+  local base="${1,,}" head="${2,,}" key response merge_base started rc=2
+  if ! [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then return 2; fi
+  if [ "$base" = "$head" ]; then return 0; fi
+  key="$base...$head"
+  if [ -n "${dependency_compare_cache[$key]:-}" ]; then
+    return "${dependency_compare_cache[$key]}"
+  fi
+  if [ "$dependency_compare_remaining" -le 0 ]; then return 2; fi
+
+  # 单次超时留在同一进程组，整轮预算耗尽时可终止整个只读请求。
+  started=$SECONDS
+  if response=$(run_with_gh_result "依赖比较 #$3 -> #$4" \
+      timeout -s KILL "${dependency_compare_remaining}s" \
+      timeout --foreground -k 10 "$GH_TIMEOUT" gh api "repos/$R/compare/$key") &&
+     merge_base=$(jq -ser --arg base "$base" '
+      def full_sha: type == "string" and test("\\A[0-9a-fA-F]{40}\\z");
+      select(length == 1) | .[0]
+      | select((.base_commit.sha | full_sha) and (.merge_base_commit.sha | full_sha))
+      | select((.base_commit.sha | ascii_downcase) == $base)
+      | .merge_base_commit.sha | ascii_downcase' <<<"$response" 2>/dev/null); then
+    rc=1
+    [ "$merge_base" = "$base" ] && rc=0
+  fi
+  # SECONDS 以整秒计，向上扣减，快速请求也计入预算。
+  dependency_compare_remaining=$((dependency_compare_remaining - (SECONDS - started + 1)))
+  dependency_compare_cache[$key]=$rc
+  return "$rc"
+}
+
+dependency_skip_reason(){
+  local failed unknown="" rc
+  dependency_reason=""
+  for failed in "${failed_prs[@]}"; do
+    compare_ancestor "${failed_sha[$failed]}" "$1" "$failed" "$2"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      compare_ancestor "${failed_sha[$failed]}" "$main" "$failed" "$2"
+      case $? in
+        0) rc=1 ;;
+        1) dependency_reason="依赖 #$failed merge 失败"; return ;;
+        2) rc=2 ;;
+      esac
+    fi
+    if [ "$rc" -eq 2 ] && [ -z "$unknown" ]; then unknown="$failed"; fi
+  done
+  if [ -n "$unknown" ]; then dependency_reason="无法确认是否依赖 #$unknown"; fi
 }
 
 end_round(){
@@ -185,10 +250,14 @@ while true; do
   round_abort_kind=""
   round_abort_stage=""
   skipped=""
+  failed_prs=()
+  declare -A failed_sha=() failed_head=() dependency_compare_cache=()
+  dependency_compare_remaining=$DEPENDENCY_COMPARE_BUDGET
   for n in $pri $(echo "$open" | grep -vxF -f <(echo "${pri:-__none__}")); do
+    if [ -n "${failed_sha[$n]+x}" ]; then continue; fi
     hb "检查 PR #$n" "main=${main:0:7}"
     view_stage="检查 PR #$n"
-    view_args=(gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isDraft,comments,statusCheckRollup,files,mergeable)
+    view_args=(gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isCrossRepository,isDraft,comments,statusCheckRollup,files,mergeable)
     j=$(run_timed "$view_stage" "${view_args[@]}")
     rc=$?
     if is_timeout_rc "$rc"; then
@@ -239,17 +308,32 @@ while true; do
          elif ci_green then empty else "CI未全绿" end)
       ] | if length==0 then true else join("/") end')
     if [ "$ok" != "true" ]; then
-      skipped="$skipped #$n"
       reason="${ok:-PR 数据无效}"
-      if [ "$reason" != "${last_skip_reason[$n]:-}" ]; then
-        printf '%s #%s 跳过：%s\n' "$(date '+%F %T')" "$n" "$reason" >>"$L"
-        last_skip_reason[$n]="$reason"
+      if [ "${#failed_prs[@]}" -gt 0 ]; then
+        base=$(jq -r '.baseRefName // empty' <<<"$j")
+        if [ -n "$base" ] && [ "$base" != "main" ]; then
+          for failed in "${failed_prs[@]}"; do
+            if [ "$base" = "${failed_head[$failed]:-}" ]; then
+              reason="$reason/依赖 #$failed merge 失败"
+              break
+            fi
+          done
+        fi
       fi
+      skip_pr "$n" "$reason"
       continue
     fi
     if echo "$j" | jq -r '.files[].path' | grep -Eiq "$BAD"; then
       printf '%s #%s 敏感路径，跳过待人工\n' "$(date '+%F %T')" "$n" >>"$L"
       continue
+    fi
+    head=$(jq -r '.headRefOid | strings | select(test("\\A[0-9a-fA-F]{40}\\z"))' <<<"$j")
+    if [ "${#failed_prs[@]}" -gt 0 ]; then
+      dependency_skip_reason "$head" "$n"
+      if [ -n "$dependency_reason" ]; then
+        skip_pr "$n" "$dependency_reason"
+        continue
+      fi
     fi
     hb "合并前" "PR=#$n"
     sha=$(run_timed_log "合并门禁 #$n" bash "$(dirname "$0")/merge-approved.sh" "$n")
@@ -270,6 +354,10 @@ while true; do
       round_abort_stage="合并门禁 #$n"
       break
     fi
+    if [ "${#failed_prs[@]}" -gt 0 ] && [ "${sha,,}" != "${head,,}" ]; then
+      skip_pr "$n" "headRefOid 已变化，需重查依赖"
+      continue
+    fi
     hb "合并前" "PR=#$n head=${sha:0:7}"
     merge_output=$(run_timed_log "合并 #$n" gh pr merge "$n" -R "$R" --merge --match-head-commit "$sha")
     rc=$?
@@ -282,6 +370,11 @@ while true; do
     fi
     if [ "$rc" -ne 0 ]; then
       printf '%s #%s merge 命令失败 rc=%s\n' "$(date '+%F %T')" "$n" "$rc" >>"$L"
+      failed_prs+=("$n")
+      failed_sha[$n]="$sha"
+      if [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]] && [ "${head,,}" = "${sha,,}" ]; then
+        failed_head[$n]=$(jq -r 'select(.isCrossRepository == false) | .headRefName // empty' <<<"$j")
+      fi
       continue
     fi
     mc_raw=$(run_timed_log "合并后查询 #$n" gh pr view "$n" -R "$R" --json mergeCommit -q .mergeCommit.oid)
