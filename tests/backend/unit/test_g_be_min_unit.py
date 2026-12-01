@@ -29,6 +29,8 @@ def _build_from_source(price: int, volume: int, amount: int) -> TView:
             high=Decimal(price),
             volume=Decimal(volume),
             amount=Decimal(amount),
+            fetched_at=NOW,
+            is_final=True,
         )
     ]
     return t_view.build(

@@ -154,16 +154,20 @@ def _day_rows(day: dt.date, volume: int = 100, amount: int = 1200) -> list[dict[
     ]
 
 
-def _build(conn: Connection, history: t_view.History | list[Decimal | None]) -> TView:
+def _build(
+    conn: Connection,
+    history: t_view.History | list[Decimal | None],
+    now: dt.datetime = NOW,
+) -> TView:
     return t_view.build(
         code=CODE,
         security_type=SecurityType.STOCK,
         base_qty=Decimal(50),
         sold_today=Decimal(0),
         holding_sellable=None,
-        bars=t_view.today_bars(conn, CODE, NOW.date(), NOW, licence=LICENCE_ID),
+        bars=t_view.today_bars(conn, CODE, now.date(), now, licence=LICENCE_ID),
         history=history,
-        now=NOW,
+        now=now,
         trading_day=True,
         scheduled=False,
         interval_s=60,
@@ -626,6 +630,72 @@ def test_history_cache_does_not_leak_later_snapshot(isolated_pg: Connection) -> 
     assert before == t_view.History((Decimal(24000),) * 5)
 
 
+def test_today_bars_applies_fetch_cutoff_and_keeps_final_flag(
+    isolated_pg: Connection,
+) -> None:
+    later = NOW + dt.timedelta(minutes=1)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            _row(NOW, 200, 2400, is_final=False),
+            _row(later, 200, 2400, fetched_at=NOW, is_final=False),
+        ],
+    )
+
+    bars = t_view.today_bars(isolated_pg, CODE, NOW.date(), later, licence=LICENCE_ID)
+
+    assert bars == [
+        t_view.Bar(NOW, Decimal(12), Decimal(200), Decimal(2400), is_final=False)
+    ]
+
+
+def test_unverified_today_unit_fails_closed_on_real_pg(isolated_pg: Connection) -> None:
+    isolated_pg.execute(insert(minute_bars), [_row(NOW, 1, 370, price=10, is_final=False)])
+
+    view = _build(isolated_pg, [Decimal(2400)] * 5)
+
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == (None, None, None)
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.vwap", GapReason.NO_SOURCE, UNIT_PENDING),
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, UNIT_PENDING),
+    ]
+
+
+def test_intraday_unfinalized_bar_has_no_finality_gap(isolated_pg: Connection) -> None:
+    isolated_pg.execute(insert(minute_bars), [_row(NOW, 200, 2400, is_final=False)])
+
+    view = _build(isolated_pg, [Decimal(24000)] * 5)
+
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == ("12.00", "0.0000", "2.00")
+    assert view.data_status is DataStatus.FRESH
+    assert view.gaps == []
+
+
+@pytest.mark.parametrize("is_final", [False, True], ids=["未定稿", "已定稿"])
+def test_after_close_finality_gap_preserves_values(
+    isolated_pg: Connection, is_final: bool
+) -> None:
+    bar_at = dt.datetime.combine(NOW.date(), dt.time(15), t_view.BEIJING)
+    query_at = bar_at + dt.timedelta(minutes=1)
+    isolated_pg.execute(insert(minute_bars), [_row(bar_at, 200, 2400, is_final=is_final)])
+
+    view = _build(isolated_pg, [Decimal(100)] * 5, query_at)
+
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == ("12.00", "0.0000", "2.00")
+    if is_final:
+        assert view.data_status is DataStatus.FRESH
+        assert view.gaps == []
+    else:
+        assert view.data_status is DataStatus.PARTIAL
+        assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+            (
+                "t_view",
+                GapReason.NOT_YET_PUBLISHED,
+                "今日分时尚未定稿，数值按盘中数据计算",
+            )
+        ]
+
+
 def _grant(
     conn: Connection,
     status: Table,
@@ -747,7 +817,7 @@ def test_today_and_history_use_only_current_owner_licence(
 
 
 @pytest.mark.parametrize("is_final", [False, None], ids=["false", "null"])
-def test_today_and_history_do_not_fall_back_from_latest_nonfinal(
+def test_today_allows_false_while_history_rejects_all_nonfinal(
     isolated_pg: Connection,
     licence_status: Table,
     monkeypatch: pytest.MonkeyPatch,
@@ -771,7 +841,9 @@ def test_today_and_history_do_not_fall_back_from_latest_nonfinal(
     )
 
     view = _focus(isolated_pg, monkeypatch, query_at)
-    assert (view.as_of, view.vwap, view.volume_ratio) == (NOW, "12.00", None)
+    expected_as_of = query_at if is_final is False else NOW
+    expected_vwap = "25.50" if is_final is False else "12.00"
+    assert (view.as_of, view.vwap, view.volume_ratio) == (expected_as_of, expected_vwap, None)
     assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
         ("t_view.volume_ratio", GapReason.NO_SOURCE, "历史分时缺 2026-11-30 共 1 根"),
     ]

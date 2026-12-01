@@ -114,6 +114,7 @@ class Bar(NamedTuple):
     volume: Decimal
     amount: Decimal
     unit_pending: bool = False
+    is_final: bool = True
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,14 @@ def build(
         gaps.append(
             models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=ratio_msg)
         )
+    if trading_day and local_time >= CLOSE and any(not bar.is_final for bar in used):
+        gaps.append(
+            models.Gap(
+                key="t_view",
+                reason=GapReason.NOT_YET_PUBLISHED,
+                message="今日分时尚未定稿，数值按盘中数据计算",
+            )
+        )
     data_status = DataStatus.PARTIAL if gaps else DataStatus.FRESH
     if (
         trading_day
@@ -322,6 +331,7 @@ def _ranked_minutes(
             bars.amount,
             bars.low,
             bars.high,
+            bars.fetched_at,
             bars.is_final,
             position.label("position"),
         )
@@ -347,10 +357,14 @@ def today_bars(
     )
     query = (
         select(ranked)
-        .where(ranked.c.position == 1, ranked.c.is_final.is_(True))
+        .where(ranked.c.position == 1, ranked.c.is_final.is_not(None))
         .order_by(ranked.c.ts)
     )
-    rows = list(conn.execute(query))
+    visible = list(conn.execute(query))
+    if not visible:
+        return []
+    fetch_cutoff = max(row.fetched_at for row in visible)
+    rows = [row for row in visible if row.ts <= fetch_cutoff]
     factor = share_factor((row.low, row.high, row.volume, row.amount) for row in rows)
     return [
         Bar(
@@ -359,6 +373,7 @@ def today_bars(
             volume=Decimal(row.volume) * (factor or 1),
             amount=Decimal(row.amount),
             unit_pending=factor is None,
+            is_final=row.is_final,
         )
         for row in rows
         if row.close is not None and row.volume is not None and row.amount is not None
