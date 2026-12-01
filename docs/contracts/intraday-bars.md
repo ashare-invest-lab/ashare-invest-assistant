@@ -408,7 +408,7 @@
 - 盘后补齐（D 档）是批，复用源契约 §9.3 的批机制与 `DAILY_BARS_BATCH_LIMIT`（500 次/批，续接直到做完）。在 15:30 起跑，17:00 前须结束，未完成的按 §9.3 顺延到 17:45 以后，避开 17:15 日 K 批。
 - 共享的红线：
   - 同一条串行单连接、同一固定出口 IP；
-  - STOP、HALT、103、429 时，盘中采集与所有批一起停，不重试；HALT 由运维人工清除。
+  - 已有 STOP/HALT 时，盘中采集与所有批一起停、不重试；HALT 由运维人工清除。103/429 时也一起停、不重试，定时暂停、不写 HALT（暂停写库失败时例外），此后由运维人工停。
   - 开市日 09:15–15:05 盘中采集开启时，日 K 回填批与新股补历史批不运行，顺延到 15:05 以后，避免与盘中争用唯一连接。
 - 不推荐共享一个配额：500 次/批的语义是一次性的、可续接的批；盘中需要每分钟稳定的节拍，放进批里会出现「批用完就等下一批」的空窗。
 
@@ -454,7 +454,7 @@
 - `test_intraday_budget_resolution_table`：Given 0、1、30、31、-1、True、None、字符串 30 / Then 只有 1 和 30 为 capped。
 - `test_intraday_calls_per_minute_never_exceed_cap`：Given 上限 monkeypatch 为 5、持仓 8 只 / Then 每分钟 transport 不超过 5 次，余下的记 quota_deferred，下一分钟优先。
 - `test_intraday_writes_closed_minutes_only`：Given 返回含当前未走完的那一分钟 / Then 只写已结束的分钟。
-- `test_intraday_halts_on_stop_halt_103_429`：Then 盘中采集与批一起停，不重试，写 HALT。
+- `test_intraday_halts_on_stop_halt_103_429`：Then 盘中采集与批一起停、不重试；103/429 组写 `paused_until`、不写 HALT。
 - `test_backfill_paused_during_session_when_intraday_on`：Given 开市日 10:00、盘中采集开启 / Then 日 K 回填与补历史批进 `jobs:delayed`，15:05 放出。
 - `test_postclose_completion_uses_batch_limit`：Given 上限 monkeypatch 为 3、持仓加自选 5 只 / Then 首批 3 次并续接；17:00 未完成的顺延到 17:45。
 - ~~`test_postclose_same_source_update_cross_source_nothing`：Then 同为 mairui 的同键行被更新；已有 tdx_local 行不变。~~ **I2 失效**：由 `intraday-ownership.md §2.2–§2.3` 取代，按指纹重放或新 revision 处理。

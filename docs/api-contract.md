@@ -10,6 +10,7 @@
 
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
+- G-DOC-546-ALIGN（2026-12-01）：§7.11.5⑧/⑥ 将 103/429（IP_LIMITED）从「先写 HALT」改为定时暂停（paused_until 至少 +60s），仅写库失败时写 HALT。依据已合入 #546。
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
 - G-DOC-1129a r2（2026-11-28）：将 #510 的 cash_flow 与 security_transfer_value 取数窗口由 occurred 日等于 trade_date 改为基准日之后至 trade_date 的各自然日；窗口内每个自然日均须已覆盖，否则 pnl_day 为 null（user_input_missing）。
 - G-DOC-1129a（2026-11-28）：新增 kind=cash_movements 资金流水导入、覆盖区间与去重口径；依赖 #510 的 pnl_day cash_flow 分项；标未验证项。
@@ -1758,9 +1759,9 @@ RV-05 验收（按入口）：
      - 解除：沿用 `deploy/runbooks/ingest-halt.md`「解除停机标志（必须由用户本人确认）」——先人工核对库内证书状态（并按需由管理员或用户本人重新添加/启用证书），经用户本人确认后再删 HALT；egress、core、重启都不自动清除。
    - 证书一旦变为 `INVALID`，或本会话已收到 102 并完成落库：以后每一次 `mairui_get` 都必须拒绝 `licence_unavailable`，transport 0 次。**解除**：必须由管理员或用户本人重新添加 / 启用证书；不得因重启、user_reset、换同值证书、或内存 rehydrate 自动恢复。
    - 库行不存在、已删除或非 active → `licence_unavailable`。
-   ⑤ `core.submit` 加 `core.next_call`，返回 None 或不是本次 Call 时 `core_denied`，并丢弃本次排队项；⑥ 再判一次 STOP/HALT；⑦ 在 `_egress_window(lease)` 内调 transport（超时 20s，不重试、不跟随跳转；窗口只包这一步，①b）；⑧ 若为 102 → 先按上款落库为 `INVALID` 再拒绝后续（写库失败按 M-c：同时写 HALT，HALT 也失败则退出码 74）；若为限流（`limited()` 或 classify 结果为 IP_LIMITED），先写 HALT 文件；⑨ `core.complete(d, signal, now)`，IP_LIMITED 时写 `ops.data_licence_events`。
+   ⑤ `core.submit` 加 `core.next_call`，返回 None 或不是本次 Call 时 `core_denied`，并丢弃本次排队项；⑥ 再判一次 STOP/HALT；⑦ 在 `_egress_window(lease)` 内调 transport（超时 20s，不重试、不跟随跳转；窗口只包这一步，①b）；⑧ 若为 102 → 先按上款落库为 `INVALID` 再拒绝后续（写库失败按 M-c：同时写 HALT，HALT 也失败则退出码 74）；若为限流（`limited()` 或 classify 结果为 IP_LIMITED），常规路径不写 HALT；⑨ `core.complete(d, signal, now)`，IP_LIMITED 时先 `complete`，再将同一许可的 `paused_until` 至少延后 60 秒并持久化（仅这次写库失败时写 HALT，`licence_status_persist_failed`，走 `_halt_or_die`），并写 `ops.data_licence_events`。
 5. **调用方义务**：调用时不得有未提交的事务；在 `upstream_halted` 检查（`eligible`）之后调用；限流时由调用方把 `upstream_halted` 写入 master_runs；TEMP 的创建和清理（R13）仍由调用方在 lease 内完成；不得自行构造 `EgressLease`，不得在 egress 外持有或转发 `_https_get` / `HOST`；不得把 lease 交给其他线程使用（T-A91）；生产代码不得向 `mairui_get` 传 `transport=`（S5）。
-6. **优先级**：HALT 文件和库内 `upstream_halted` 高于 IngestCore 的任何状态。egress 和 core 都不清除这两者，user_reset、换证书、重启也不行。库内证书终态（`INVALID` 等）同样不被 upsert/rehydrate/重启自动清除。M-c 写入的 HALT（`licence_status_persist_failed`）与限流 HALT 同级，同样只能按 runbook 由用户本人确认后解除。netguard 拒绝（①b）不写 HALT、不改证书状态，只让本次外呼失败。
+6. **优先级**：HALT 文件和库内 `upstream_halted` 高于 IngestCore 的任何状态。egress 和 core 都不清除这两者，user_reset、换证书、重启也不行。库内证书终态（`INVALID` 等）同样不被 upsert/rehydrate/重启自动清除。M-c 写入的 HALT（`licence_status_persist_failed`）仍只能按 runbook 由用户本人确认后解除；103/429（IP_LIMITED）不再写限流 HALT，只延长 `paused_until`。netguard 拒绝（①b）不写 HALT、不改证书状态，只让本次外呼失败。
 7. **ingest 启动（L-1/L-2）**：`engine_for(url, profile="ingest")` 使用 NullPool，并设 `connect_timeout=2`（T-A91 由 3 改 2，配合④的 3s 准入上限；libpq 最小有效值 2）、keepalives、`tcp_user_timeout=5000`、`statement_timeout=5000`、`lock_timeout=2000`（后两者是 tick/批处理兜底，准入路径按④用 `SET LOCAL` 覆盖）。`main()` 第一行先 `netguard.install()`（①b）。拿不到 DATABASE_URL、URL 格式错、Settings 校验失败、连接探测失败、停机标志目录不可写（④ M-c）都以退出码 78 拒绝启动，stderr 只有固定文案加异常类型名，不出现 traceback 和口令。
 
 ## 8. SSE `GET /stream` 🔒
