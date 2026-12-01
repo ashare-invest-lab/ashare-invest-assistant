@@ -17,7 +17,7 @@ from sqlalchemy import func, insert, select, update
 from app import bj_offline_volume
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
-from app.db.tables.licences import user_data_licences
+from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
@@ -123,6 +123,7 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
     client = redis.Redis.from_url(redis_url)
     key = "gapfill-test:" + uuid.uuid4().hex
     w = SimpleNamespace(
+        rates=core.cfg,
         engine=engine,
         root=tmp_path,
         calls=calls,
@@ -187,6 +188,20 @@ def counts(w):
         return [conn.scalar(select(func.count()).select_from(t)) for t in (outbox, daily_bars)]
 
 
+def wire_charges(w):
+    c = mairui_egress_limits.c
+    with w.engine.connect() as conn:
+        rows = conn.execute(select(c.scope, c.http_attempts, c.quota_units))
+        return {row.scope: (row.http_attempts, row.quota_units) for row in rows}
+
+
+def assert_two_paced_history_calls(w):
+    rate = min(w.rates.shared_per_minute, w.rates.history_per_minute, w.rates.tier_per_minute.free)
+    assert len(w.calls) == 2
+    assert w.calls[1][1] - w.calls[0][1] >= 60 / rate
+    assert wire_charges(w) == {"provider": (2, 2), "history": (2, 2), f"licence:{LICENCE}": (2, 2)}
+
+
 def test_gapfill_deduplicates_and_uses_existing_consumer(world):
     w = world
     w.observations.append(w.observations[0])
@@ -194,7 +209,7 @@ def test_gapfill_deduplicates_and_uses_existing_consumer(world):
         assert len(w.calls) <= 2
     assert counts(w) == [2, 2]
     assert sorted(p for p, _ in w.calls) == sorted(fetcher.history_path(c) for c in CODES[:2])
-    assert w.calls[1][1] - w.calls[0][1] >= 2
+    assert_two_paced_history_calls(w)
     with w.engine.connect() as conn:
         rows = conn.execute(
             select(outbox.c.status, outbox.c.batch_kind, pipeline_runs.c.stats).join_from(
@@ -351,36 +366,64 @@ def test_n1_withdraws_cell_while_pending(world):
     assert counts(w) == [1, 0] and w.calls == []
 
 
-def test_pause_between_admission_and_wire_leaves_no_charge(world, monkeypatch):
+@pytest.mark.parametrize("boundary", ["pacing_wait", "after_page_reservation"])
+def test_pause_between_admission_and_wire_leaves_no_charge(world, redis_url, monkeypatch, boundary):
     w = world
     w.observations = [(OWNER, DAY, CODES[0])]
     assert schedule_only(w) == 1
+    deadline_clock = NOW
 
     def pause_during_pacing(seconds):
+        nonlocal deadline_clock
+        assert seconds > 0
         w.client.set(w.key, "1")
-        time.sleep(seconds)
+        deadline_clock += dt.timedelta(seconds=seconds)
 
     with monkeypatch.context() as patch:
-        patch.setattr(
-            egress,
-            "time",
-            SimpleNamespace(monotonic=time.monotonic, sleep=pause_during_pacing),
-        )
-        assert polling(w) == 0
+        if boundary == "pacing_wait":
+            # A fresh shared limiter admits immediately. Seed a real per-licence wait.
+            with w.engine.begin() as conn:
+                conn.execute(insert(mairui_egress_limits).values(
+                    scope=f"licence:{LICENCE}", finished_at=deadline_clock))
+            monkeypatch.setattr(egress.pacing, "_clock", lambda _: deadline_clock)
+            patch.setattr(egress, "time", SimpleNamespace(
+                monotonic=time.monotonic, sleep=pause_during_pacing))
+        else:
+            # Pause only after the consumer's before_send has committed its reservation.
+            get = egress.mairui_get
+
+            def pause_after_reserve(*, before_send, **kwargs):
+                def reserve_then_pause():
+                    before_send()
+                    w.client.set(w.key, "1")
+
+                return get(before_send=reserve_then_pause, **kwargs)
+
+            patch.setattr(egress, "mairui_get", pause_after_reserve)
+            patch.setattr(egress, "get_settings", lambda: SimpleNamespace(
+                redis_url=redis_url, health_check_timeout_s=1, ingest_paused_key=w.key))
+        processed = polling(w)
+    assert w.client.exists(w.key) == 1
+    assert w.calls == []
+    assert wire_charges(w) == {
+        "provider": (0, 0), "history": (0, 0), f"licence:{LICENCE}": (0, 0),
+    }
     with w.engine.connect() as conn:
         row = conn.execute(
             select(outbox.c.status, outbox.c.attempted_at, pipeline_runs.c.stats).join_from(
                 outbox, pipeline_runs
             )
         ).one()
-        assert (row.status, row.attempted_at, row.stats.get("reserved", 0)) == (
-            "pending",
-            None,
-            0,
+        assert (row.status, row.attempted_at is None, row.stats["reserved"], row.stats["settled"]) == (
+            "pending", True, 0, 0,
         )
-    assert w.calls == []
+    assert processed == 0
     w.client.delete(w.key)
+    deadline_clock += dt.timedelta(minutes=1)
     assert polling(w) == 1 and len(w.calls) == 1 and counts(w) == [1, 1]
+    assert wire_charges(w) == {
+        "provider": (1, 1), "history": (1, 1), f"licence:{LICENCE}": (1, 1),
+    }
 
 
 def test_five_existing_nonfinal_cells_are_never_queued(world):
@@ -681,4 +724,4 @@ def test_shared_outbox_one_intent_can_send_two_pages(world):
             for code in CODES[:2]
         )
     assert (2, created, len(w.calls), len(w.receipts), counts(w)[1], readable) == (2, 1, 2, 2, 2, 2)
-    assert w.calls[1][1] - w.calls[0][1] >= 2
+    assert_two_paced_history_calls(w)
