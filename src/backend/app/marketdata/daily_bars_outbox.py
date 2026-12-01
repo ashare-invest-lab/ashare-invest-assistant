@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import re
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ GrantReader = Callable[[uuid.UUID], ingest.DailyBarsGrant | None]
 RECOVERY_APPROVED_AT: ContextVar[dt.datetime | None] = ContextVar(
     "RECOVERY_APPROVED_AT", default=None,
 )
+_CALL_CAP_TAG = re.compile(r"[A-Z0-9][A-Z0-9_-]{0,31}")
 
 
 class CallCap(TypedDict):
@@ -37,8 +39,9 @@ def parse_call_cap(value: object) -> CallCap:
             try:
                 return {"tag": str(uuid.UUID(tag)), "max_calls": cap}
             except ValueError:
-                pass
-    raise ValueError("call_cap requires a UUID tag and a positive integer max_calls")
+                if _CALL_CAP_TAG.fullmatch(tag):
+                    return {"tag": tag, "max_calls": cap}
+    raise ValueError("call_cap requires a valid tag and a positive integer max_calls")
 
 
 def utcnow() -> dt.datetime:
@@ -178,12 +181,12 @@ def _enqueue(
             raise ValueError("invalid recovery approval fields")
     if call_cap is not None:
         call_cap = parse_call_cap(call_cap)
-        if (recovery is not None or universe is not None or batch_kind != "backfill"
-                or window_trading_days != 1 or not codes
-                or any(not isinstance(code, str) or not ingest.SH_SZ_CODE.fullmatch(code)
-                       for code in codes)):
-            raise ValueError("call_cap requires an explicit SH/SZ list and one-day backfill")
-    ingest.validate_backfill_universe(universe, batch_kind, codes)
+        if recovery is not None:
+            raise ValueError("call_cap cannot combine with recovery")
+    ingest.validate_backfill_universe(
+        universe, batch_kind, codes,
+        capped_list=call_cap is not None, window_trading_days=window_trading_days,
+    )
     if window_trading_days is not None and (
         type(window_trading_days) is not int or window_trading_days <= 0
     ):
@@ -219,7 +222,7 @@ def _enqueue(
                 suffix += f":approved={approved_at.isoformat()}"
 
     if universe is not None:
-        suffix = f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
+        suffix += f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if call_cap is not None:
         suffix += f":call_cap={call_cap['tag']}"
     if not unapproved and batch_budget(batch_kind).kind == "unset":
