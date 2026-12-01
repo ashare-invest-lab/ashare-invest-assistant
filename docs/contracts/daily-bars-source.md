@@ -1110,6 +1110,7 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 ## 11. 终值取数证据：早到行与 17:10 后重收并存（§ADMIN-t796，架构师 2026-12-01）
 
 ### 11.1 出处与问题
+- 本节四项收口口径按编排者 2026-12-01 20:10 裁定（`tasks/G-DATA-AUTO-GAPFILL.md`「## 20:10 t796 方案（#606@012aed84）编排者裁定」）。
 - `app/marketdata/daily_bars.py:upsert_daily_bars` 对 `(code, trade_date, adj_type)` 只插入不覆盖（§7 ⑤；「同键、不同值：不覆盖」）；终值判定 `app/marketdata/daily_finality.py:final_daily_bar_clause` 只看该行 `fetched_at ≥ 交易日北京 17:10`（#577 起各读端统一为 17:10）。
 - 因此 17:10 前写入的早到行永远不是终值，17:10 后原路重收同值只记 unchanged。出箱和 `pipeline_runs.stats` 只有批次级时间，证明不了某码某日何时、以何值被重新收到。
 - 本节规则：**不改旧行，不伪造采集时间**；另记一份只追加的终值取数证据。
@@ -1128,11 +1129,11 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | --- | --- | --- |
 | 无原行 | 照旧插入；本身 ≥17:10 即终值，不写证据 | inserted |
 | 本次实收 < 17:10 | 照旧，不写证据 | unchanged / conflicts |
-| 原行已是终值 | 照旧，异值仍为 conflict 留人工（Q8） | unchanged / conflicts |
+| 原行已是终值 | 已裁定维持此口径：之后收到异值只记 conflict，留人工（Q8；20:10 出处见 §11.1） | unchanged / conflicts |
 | 原行早到、本次 ≥17:10、归属相同、同值 | 写 confirms 证据，原行不动 | `final_confirmed` |
 | 原行早到、本次 ≥17:10、归属相同、异值 | 写 revises 证据，原行不动 | `final_revised`，issue `daily_bar_final_revised:<code>:<date>` |
 | 该归属已有证据 | do nothing；同指纹 unchanged，异指纹 conflict | 幂等 |
-| 原行归属不同 | 首版不写证据，照旧【待裁】 | unchanged / conflicts |
+| 原行归属不同 | 已裁定：别的证书重收到同一早到行，首版不写证据，照旧 unchanged / conflict（20:10 出处见 §11.1） | unchanged / conflicts |
 | 原行 tdx_local 且有 replacement sink | 现有替换路径不变 | replaced |
 - 任何路径不得 UPDATE daily_bars.fetched_at，也不得把证据时刻写回原行。
 - 真源整批共用「最后一个响应之后」的 fetched_at（§8.4）只用于原行；证据必须用逐页实收时刻，由 `app/ingest/daily_bars_consumer.py:process` 的发送路径在每个响应返回后取时钟传入（取点【未验证】）。
@@ -1164,9 +1165,12 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 ### 11.6 迁移与回退
 - 只加表和索引，不回填、不改 daily_bars。
 - 分两步实现、各自可回退：① 表 + 写入 + 新函数（读端不切换，行为与现状相同）；② 读端切换。回退先撤②，再撤①（downgrade 删表），两步都不动 daily_bars。
-- 已有早到行（如 11-13 的个别键）在①上线后经批准逐键重收一次，写入证据；具体键和次数由总管理员批准，不写进本文。
+- 11-13 的五份早到行最多重收 5 次；须待 N11a、N11b 合入并经测试独立验证后执行，走现有 outbox 出口；执行前报总管理员审过再放行（20:10 出处见 §11.1）。
 
-### 11.7 待裁与未验证
-- 【待裁】归属不同的重收是否写证据；原行已是终值后的异值重收是否另记只读证据。
+### 11.7 已裁定与未验证
+- 以下四项均据 `tasks/G-DATA-AUTO-GAPFILL.md`「## 20:10 t796 方案（#606@012aed84）编排者裁定」（编排者 2026-12-01 20:10）：
+  1. 归属不同的重收，首版不写证据，维持 §11.3 的 unchanged / conflict 口径。
+  2. 原行已是终值后收到异值，只记 conflict，留人工处理，维持 §11.3 口径。
+  3. 11-13 的五份早到行最多重收 5 次；待 N11a、N11b 合入并经测试独立验证后执行，走现有 outbox 出口，执行前报总管理员审过再放行。
+  4. `pnl_day._read_base_closes` 使用 15:00 口径的差异另开 G-BE-PNLDAY-1710 交后端处理，在 N1 首版之后做。
 - 【未验证】hypertable 外键；逐页实收时刻在 `daily_bars_consumer.process` 中的取点；迁移编号。
-- 已知差异（不在本节修）：`app/aggregates/pnl_day.py:_read_base_closes` 仍按 15:00，与 #577 的 17:10 不一致。
