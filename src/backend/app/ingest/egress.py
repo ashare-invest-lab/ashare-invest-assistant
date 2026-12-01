@@ -294,6 +294,13 @@ def _https_get(
             raise DailyHaltError("response_too_large")
         try:
             body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
+        except RecursionError:
+            if response.status != 200:
+                raise
+            # Preserve the complete payload using the undecodable-text receipt format.
+            if on_response is not None:
+                on_response(payload.decode("utf-8", errors="replace"))
+            body = None
         except (ValueError, UnicodeError):
             message = payload.decode("utf-8", errors="replace")
             if on_response is not None:
@@ -514,7 +521,7 @@ def _settle_failed_call(
 
 def _persist_pause(
     engine: Engine, core: IngestCore, licence_id: uuid.UUID, user_id: uuid.UUID,
-    signal: Signal, recognized: dt.datetime, halt: Path,
+    signal: Signal, recognized: dt.datetime,
 ) -> None:
     state = core.state(licence_id)
     until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
@@ -530,7 +537,6 @@ def _persist_pause(
             ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
                          .returning(user_data_licences.c.id)).scalar_one()
     except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
-        _halt_or_die(halt)
         raise DailyHaltError("backoff_persist_failed") from None
 
 
@@ -676,7 +682,7 @@ def mairui_get(
         if persist_network_backoff and not verify and isinstance(
             exc, (WireNetworkError, OSError, http.client.HTTPException)
         ):
-            _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock(), halt)
+            _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock())
         if isinstance(exc, DailyHaltError):
             raise
         if isinstance(exc, (OSError, http.client.HTTPException)):
@@ -686,6 +692,8 @@ def mairui_get(
         raise
 
     signal, business_code = response_signal(status_code, body)
+    if status_code == 503 and signal == Signal.UNKNOWN_RESPONSE:
+        signal = Signal.SERVER_ERROR
     recognized = clock()
     if signal != Signal.OK:
         logging.getLogger(__name__).info(
@@ -709,8 +717,6 @@ def mairui_get(
             core.complete(dispatched, Signal.INVALID, clock())
             raise EgressDenied("core_denied") from None
 
-    if signal == Signal.UNKNOWN_RESPONSE:
-        _write_halt(halt, HALT_HARD)
     if verify and signal != Signal.IP_LIMITED:
         core.scheduler.release(licence_id)
         transitions: list[Transition] = []
@@ -719,5 +725,5 @@ def mairui_get(
                           upstream_code=business_code or str(status_code))
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
-        _persist_pause(engine, core, licence_id, user_id, signal, recognized, halt)
+        _persist_pause(engine, core, licence_id, user_id, signal, recognized)
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)
