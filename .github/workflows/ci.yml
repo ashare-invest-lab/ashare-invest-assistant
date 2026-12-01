@@ -709,8 +709,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cid=""
+          trap 'if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null || true; fi' EXIT
           cid=$(docker create aia-frontend:ci)
-          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          test -n "$cid"
           docker cp "$cid":/usr/share/nginx/html "$RUNNER_TEMP/frontend-dist"
           node src/frontend/scripts/check-dist.mjs "$RUNNER_TEMP/frontend-dist"
       - name: SPA / 深链 / 静态资源 / /api 未登录
