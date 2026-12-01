@@ -345,11 +345,11 @@ def history_volumes(
     bars = _ranked_minutes(code, now, minute_bars.c.ts < start).c
     local = func.timezone("Asia/Shanghai", bars.ts)
     date, clock = func.date(local), cast(local, Time)
-    checked, ok_by_factor = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
+    checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, bars.volume, bars.amount)
     # 去重后时段内最多 240 个整分标签，每个标签都必须有量、额。
     complete = func.count().filter(bars.volume.is_not(None), bars.amount.is_not(None))
     rows = conn.execute(
-        select(func.sum(bars.volume), checked, *ok_by_factor.values())
+        select(func.sum(bars.volume), checked, positive, *ok_by_factor.values())
         .where(
             bars.position == 1,
             local == func.date_trunc("minute", local),
@@ -364,8 +364,10 @@ def history_volumes(
         .limit(HISTORY_DAYS)
     )
     result: list[Decimal | None] = []
-    for volume, checked_count, *ok_counts in rows:
-        factor = pick_factor(checked_count, dict(zip(ok_by_factor, ok_counts, strict=True)))
+    for volume, checked_count, positive_count, *ok_counts in rows:
+        factor = pick_factor(
+            checked_count, dict(zip(ok_by_factor, ok_counts, strict=True)), positive=positive_count
+        )
         result.append(Decimal(volume) * factor if factor is not None else None)
     known_volumes = [volume for volume in result if volume is not None]
     # 较早时点的查询单独计算，保留当天已缓存的快照。

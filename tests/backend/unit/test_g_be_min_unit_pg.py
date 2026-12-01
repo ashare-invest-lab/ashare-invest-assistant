@@ -19,7 +19,7 @@ from app.aggregates import t_view
 from app.aggregates.models import TView
 from app.db.tables.market import minute_bars
 from app.marketdata.minute_units import UNIT_PENDING
-from app.schemas.enums import SecurityType
+from app.schemas.enums import GapReason, SecurityType
 
 NOW = dt.datetime(2026, 12, 1, 9, 31, tzinfo=t_view.BEIJING)
 PAST_DAYS = (
@@ -147,7 +147,7 @@ def test_history_volumes_projects_each_day_and_does_not_cache_pending(
 ) -> None:
     rows = []
     for day, volume, amount in zip(
-        PAST_DAYS, [10, 200, 0, 3, 400, 500], [12000, 2400, 0, 3600, 4800, 6000], strict=True
+        PAST_DAYS, [10, 200, 10, 3, 400, 500], [12000, 2400, 4440, 3600, 4800, 6000], strict=True
     ):
         first = dt.datetime.combine(day, dt.time(9, 31), t_view.BEIJING)
         day_rows = _day_rows(day, 0, 0)
@@ -181,6 +181,116 @@ def test_history_volumes_projects_each_day_and_does_not_cache_pending(
         Decimal(400),
     ]
     assert (CODE, NOW.date()) in t_view._HISTORY
+
+
+def test_five_complete_zero_volume_days_report_no_trades(isolated_pg: Connection) -> None:
+    isolated_pg.execute(
+        insert(minute_bars),
+        [*(row for day in PAST_DAYS[:5] for row in _day_rows(day, 0, 0)), _row(NOW, 6, 7200)],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    view = _build(isolated_pg, history)
+
+    assert view.volume_ratio is None
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, "历史 5 日无成交"),
+    ]
+    assert history == [Decimal(0)] * 5
+
+
+@pytest.mark.parametrize(
+    ("zero_days", "expected_ratio"), [(1, "3.75"), (2, "5.00"), (3, "7.50"), (4, "15.00")]
+)
+def test_complete_zero_and_hand_volume_days_share_the_denominator(
+    isolated_pg: Connection, zero_days: int, expected_ratio: str
+) -> None:
+    rows = [row for day in PAST_DAYS[:zero_days] for row in _day_rows(day, 0, 0)]
+    rows.extend(row for day in PAST_DAYS[zero_days:5] for row in _day_rows(day, 2, 2400))
+    isolated_pg.execute(insert(minute_bars), [*rows, _row(NOW, 6, 7200)])
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    view = _build(isolated_pg, history)
+
+    # 当日 600 股，非零日每分钟 200 股，五日均量的分母固定为 1200 分钟。
+    assert view.volume_ratio == expected_ratio
+    assert view.gaps == []
+    assert history == [Decimal(0)] * zero_days + [Decimal(48000)] * (5 - zero_days)
+
+
+@pytest.mark.parametrize("missing_price", [False, True], ids=["正量矛盾", "正量缺价"])
+def test_zero_volume_rows_do_not_hide_pending_positive_rows(
+    isolated_pg: Connection, missing_price: bool
+) -> None:
+    pending_day = _day_rows(PAST_DAYS[0], 0, 0)
+    first = dt.datetime.combine(PAST_DAYS[0], NOW.timetz())
+    pending_day[0] = _row(first, 2, 2400)
+    if missing_price:
+        pending_day[0]["low"] = None
+    else:
+        pending_day[1] = _row(first + dt.timedelta(minutes=1), 200, 2400)
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *pending_day,
+            *(row for day in PAST_DAYS[1:5] for row in _day_rows(day, 0, 0)),
+            _row(NOW, 6, 7200),
+        ],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    view = _build(isolated_pg, history)
+
+    assert view.volume_ratio is None
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, UNIT_PENDING),
+    ]
+    assert history == [None] + [Decimal(0)] * 4
+
+
+@pytest.mark.parametrize(
+    ("complete_days", "expected_message"),
+    [(5, "历史 5 日无成交"), (4, "历史分时不足 5 个交易日")],
+)
+def test_newer_incomplete_day_is_skipped_with_zero_volume_history(
+    isolated_pg: Connection, complete_days: int, expected_message: str
+) -> None:
+    isolated_pg.execute(
+        insert(minute_bars),
+        [
+            *_day_rows(PAST_DAYS[0])[:-1],
+            *(row for day in PAST_DAYS[1 : complete_days + 1] for row in _day_rows(day, 0, 0)),
+            _row(NOW, 6, 7200),
+        ],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    view = _build(isolated_pg, history)
+
+    assert view.volume_ratio is None
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, expected_message),
+    ]
+    assert history == [Decimal(0)] * complete_days
+
+
+def test_today_zero_volume_reports_no_trades(isolated_pg: Connection) -> None:
+    isolated_pg.execute(
+        insert(minute_bars),
+        [*(row for day in PAST_DAYS[:5] for row in _day_rows(day)), _row(NOW, 0, 0)],
+    )
+
+    history = t_view.history_volumes(isolated_pg, CODE, NOW.date(), NOW)
+    view = _build(isolated_pg, history)
+
+    assert (view.vwap, view.dev_pct, view.volume_ratio) == (None, None, None)
+    assert [(gap.key, gap.reason, gap.message) for gap in view.gaps] == [
+        ("t_view.vwap", GapReason.NO_SOURCE, "今日无成交"),
+        ("t_view.volume_ratio", GapReason.NO_SOURCE, "今日无成交"),
+    ]
+    assert t_view.today_bars(isolated_pg, CODE, NOW.date(), NOW) == [
+        t_view.Bar(NOW, Decimal(12), Decimal(0), Decimal(0), unit_pending=False),
+    ]
 
 
 @pytest.mark.parametrize("older_day", [False, True], ids=["仅四完整日", "顺延更早日"])
