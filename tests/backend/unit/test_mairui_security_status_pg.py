@@ -412,7 +412,10 @@ def test_pit_limits_and_suspended_sessions(isolated_pg: Engine, repo_root, code:
         assert missing_pc.is_limit_up_close is missing_pc.is_limit_down_close is None
 
 
-def test_exchange_delist_day_closes_observed_listing_span(isolated_pg: Engine):
+@pytest.mark.parametrize("older_than_seen_span", [False, True])
+def test_exchange_delist_day_closes_observed_listing_span(
+    isolated_pg: Engine, older_than_seen_span: bool,
+):
     import json
 
     from app.config_files import SecuritiesMaster
@@ -432,7 +435,7 @@ def test_exchange_delist_day_closes_observed_listing_span(isolated_pg: Engine):
         crosscheck_weekday=5,
     )
     known_listed = CURRENT - dt.timedelta(days=5)
-    effective_delist = CURRENT - dt.timedelta(days=2)
+    effective_delist = (known_listed if older_than_seen_span else CURRENT) - dt.timedelta(days=2)
     with isolated_pg.begin() as conn:
         sync.apply_run(
             conn,
@@ -499,7 +502,12 @@ def test_exchange_delist_day_closes_observed_listing_span(isolated_pg: Engine):
             .where(history.code == code)
             .order_by(history.valid_from)
         ).all()
-        assert listed == ("listed", known_listed, effective_delist)
-        assert delisted == ("delisted", effective_delist, None)
-        assert code in listed_sh_sz_codes(conn, effective_delist - dt.timedelta(days=1))
-        assert code not in listed_sh_sz_codes(conn, effective_delist)
+        boundary = CURRENT if older_than_seen_span else effective_delist
+        assert listed == ("listed", known_listed, boundary)
+        assert delisted == ("delisted", boundary, None)
+        assert conn.scalar(select(securities.c.delist_date).where(
+            securities.c.code == code,
+        )) == effective_delist
+        if not older_than_seen_span:
+            assert code in listed_sh_sz_codes(conn, effective_delist - dt.timedelta(days=1))
+        assert code not in listed_sh_sz_codes(conn, boundary)

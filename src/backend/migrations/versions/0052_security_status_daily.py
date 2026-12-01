@@ -1,13 +1,13 @@
 """Add M5 and M6 security status observations.
 
-The revision number is assigned against main's sole head before pushing.
+Keep the status and limit evidence on one row per security and trading day.
 """
 
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "b1_5_placeholder"
+revision = "0052"
 down_revision = "0046"
 branch_labels = None
 depends_on = None
