@@ -49,6 +49,7 @@ from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, de
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import daily_bars_seam
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
+from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
@@ -622,7 +623,7 @@ def process(
         def send(
             code: str, start: dt.date, end: dt.date
         ) -> tuple[int, DailyBar | DailyBarsResult | None]:
-            nonlocal current_page, window_deferred
+            nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
             if not adapter:
                 reserve()
@@ -638,6 +639,13 @@ def process(
                 # Preserve the uncertain charge without installing a durable HALT.
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
+                if exc.code in {
+                    "higher_priority_pending", "shared_rate_limited", "shared_pause",
+                    "shared_limiter_unavailable",
+                }:
+                    # This unsent page must not pause the licence or higher-priority work.
+                    window_deferred = history_window_deferred = True
+                    raise HistoryWindowDeferredError() from None
                 if approval is not None:
                     audit["recovery_tag_stopped"] = True
                     raise DailyBarsPlanError(RECOVERY_STOPPED) from None
@@ -778,7 +786,10 @@ def process(
                     stop=stop,
                     halt=halt,
                     **(
-                        {"before_send": reserve, "preflight": lambda: reserve(mark=False)}
+                        {
+                            "before_send": reserve, "preflight": lambda: reserve(mark=False),
+                            "priority": Priority.P1 if is_routine else Priority.P2,
+                        }
                         if adapter
                         else {}
                     ),
