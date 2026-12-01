@@ -50,6 +50,7 @@ def terminal(
             market_clock(conn, now, settings.business.market_rules),
             now,
             scope,
+            stale_threshold_s=settings.business.realtime.intervals.effective_stale_threshold_s,
         )
     return response(value, if_none_match)
 
@@ -71,8 +72,9 @@ def today(
             identifier,
             market_clock(conn, now, settings.business.market_rules),
             now,
-            # 持仓属 Tier-1，见 config/realtime.yaml tier1_priority；§3.7⑥ 过期阈值 = 采集间隔 × 2。
+            # 持仓分钟线走 Tier-1，见 config/realtime.yaml tier1_priority。
             interval_s=settings.business.realtime.intervals.pro_tier1_interval_s,
+            stale_threshold_s=settings.business.realtime.intervals.effective_stale_threshold_s,
         )
     return response(value, if_none_match)
 

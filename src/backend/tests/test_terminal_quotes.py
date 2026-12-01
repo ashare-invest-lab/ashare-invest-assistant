@@ -22,7 +22,9 @@ OWNER = uuid.UUID(int=167)
 CODE, SECOND, UNKNOWN = "999991.SH", "999992.SH", "999993.SH"
 NOW = dt.datetime(2026, 11, 15, 9, tzinfo=dt.UTC)
 FETCHED_AT = dt.datetime(2026, 11, 13, 9, 5, tzinfo=dt.UTC)
+CLOSE_AT = dt.datetime(2026, 11, 13, 7, tzinfo=dt.UTC)
 CLOCK = models.MarketClock(trade_date=NOW.date(), session=MarketSession.NON_TRADING_DAY)
+STALE_THRESHOLD_S = 45
 
 
 @dataclass
@@ -34,7 +36,9 @@ class World:
     closes: dict[str, SimpleNamespace] = field(default_factory=dict)
 
     def terminal(self) -> models.Terminal:
-        return service.terminal(self.conn, OWNER, None, CLOCK, NOW, "watchlist")
+        return service.terminal(
+            self.conn, OWNER, None, CLOCK, NOW, "watchlist", stale_threshold_s=STALE_THRESHOLD_S
+        )
 
 
 @pytest.fixture
@@ -101,14 +105,17 @@ def test_watchlist_reads_one_batch_and_preserves_stale_close(
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(
+        world.conn, OWNER, (CODE, SECOND), stale_threshold_s=STALE_THRESHOLD_S
+    )
     row = next(row for row in terminal.rows if row.security_code == CODE)
     assert row.in_watchlist
     assert row.quote is not None
     assert row.quote.price == "7.8750"
-    assert row.quote.t == dt.datetime(2026, 11, 13, 7, tzinfo=dt.UTC)
+    assert row.quote.t == CLOSE_AT
     assert row.data_status is DataStatus.STALE
-    assert row.data_as_of == FETCHED_AT
+    # BE-2 carries the quote's market time through to the aggregation row.
+    assert row.data_as_of == row.quote.t
     payload = row.model_dump(mode="json")
     assert payload["quote"]["amount"] is None
     if pre_close is None:
@@ -126,7 +133,9 @@ def test_unknown_security_is_excluded_from_quote_batch(world: World) -> None:
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(
+        world.conn, OWNER, (CODE, SECOND), stale_threshold_s=STALE_THRESHOLD_S
+    )
     row = next(row for row in terminal.rows if row.security_code == UNKNOWN)
     assert row.quote is None
     assert row.name == UNKNOWN
@@ -192,7 +201,9 @@ def test_review_terminal_propagates_licence_gap(
 
     terminal = world.terminal()
 
-    world.reader.assert_called_once_with(world.conn, OWNER, (CODE, SECOND))
+    world.reader.assert_called_once_with(
+        world.conn, OWNER, (CODE, SECOND), stale_threshold_s=STALE_THRESHOLD_S
+    )
     licence.assert_called_once()
     assert licence.call_args.args[:2] == (world.conn, OWNER)
     closes.assert_not_called()
@@ -243,7 +254,7 @@ def suggestion_row(data_as_of: str | None) -> SimpleNamespace:
 
 @pytest.mark.parametrize(
     "suggestion_as_of",
-    ["2026-11-12T07:00:00Z", "2026-11-13T17:00:00+09:00"],
+    ["2026-11-12T07:00:00Z", "2026-11-13T15:30:00+09:00"],
 )
 def test_review_terminal_row_as_of_keeps_older_suggestion(
     world: World, monkeypatch: pytest.MonkeyPatch, suggestion_as_of: str
@@ -258,29 +269,33 @@ def test_review_terminal_row_as_of_keeps_older_suggestion(
     assert row.suggestion is not None
     assert row.suggestion.created_at == NOW
     assert row.suggestion.top_score == 70
-    assert row.data_as_of == dt.datetime.fromisoformat(suggestion_as_of)
+    # BE-2 compares against the 15:00 market time across time zones.
+    suggestion_time = dt.datetime.fromisoformat(suggestion_as_of)
+    assert suggestion_time < row.quote.t
+    assert row.data_as_of == suggestion_time
 
 
+@pytest.mark.parametrize("suggestion_as_of", ["2026-11-13T17:00:00+09:00", "2026-11-14T07:00:00Z"])
 def test_review_terminal_row_as_of_keeps_older_quote(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, suggestion_as_of: str
 ) -> None:
     monkeypatch.setattr(
         products,
         "owned_suggestions",
-        Mock(return_value={CODE: suggestion_row("2026-11-14T07:00:00Z")}),
+        Mock(return_value={CODE: suggestion_row(suggestion_as_of)}),
     )
 
     row = next(row for row in world.terminal().rows if row.security_code == CODE)
 
     assert row.quote is not None
     assert row.suggestion is not None
-    assert row.data_as_of == FETCHED_AT
+    assert row.data_as_of == CLOSE_AT
 
 
 @pytest.mark.parametrize(
     ("has_quote", "suggestion_as_of", "expected"),
     [
-        (True, None, FETCHED_AT),
+        (True, None, CLOSE_AT),
         (False, "2026-11-12T07:00:00Z", dt.datetime(2026, 11, 12, 7, tzinfo=dt.UTC)),
         (False, None, None),
     ],

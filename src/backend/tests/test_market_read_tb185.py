@@ -36,7 +36,7 @@ CODE = "999991.SH"
 @pytest.mark.parametrize(
     ("now", "is_open", "expected_day", "fetched", "status"),
     [
-        ("2026-11-13T15:00:00+08:00", True, DAY, "2026-11-13T15:00:00+08:00", "fresh"),
+        ("2026-11-13T17:10:00+08:00", True, DAY, "2026-11-13T15:00:00+08:00", "fresh"),
         ("2026-11-13T20:00:00+08:00", True, DAY, "2026-11-13T17:00:00+08:00", "fresh"),
         ("2026-11-15T12:00:00+08:00", False, DAY, "2026-11-13T17:00:00+08:00", "fresh"),
         ("2026-11-16T10:00:00+08:00", True, DAY, "2026-11-13T17:00:00+08:00", "stale"),
@@ -108,7 +108,7 @@ def test_quote_close_freshness(
     assert item.data_status == status
     assert item.volume == "12300"
     assert item.amount == "101475.00"
-    assert item.data_as_of == dt.datetime.fromisoformat(fetched).isoformat()
+    assert item.data_as_of == item.t  # BE-2: daily fallback data_as_of equals t
 
 
 def test_quote_query_selects_raw_volume_and_amount() -> None:
