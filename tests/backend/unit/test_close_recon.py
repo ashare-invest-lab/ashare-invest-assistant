@@ -1,4 +1,3 @@
-# ruff: noqa: S101
 """一次性隔离 PostgreSQL 中的虚构行情和证书状态，外部 I/O 使用替身。"""
 
 from __future__ import annotations
@@ -16,10 +15,6 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from sqlalchemy import Row, delete, insert, select, text, update
-from tests.backend.unit import test_daily_bars_consumer_c2 as c2
-from tests.backend.unit.test_daily_bars_source_impl_a_t_t72 import _MemRedis
-
 from app.config import Settings
 from app.db.tables.accounts import accounts
 from app.db.tables.daily_bars import outbox
@@ -31,6 +26,10 @@ from app.ingest import daily_bars as fetcher
 from app.ingest import egress
 from app.marketdata.close_recon import BEIJING, run_close_recon
 from app.workers import jobs
+from sqlalchemy import Row, delete, insert, select, text, update
+
+from tests.backend.unit import test_daily_bars_consumer_c2 as c2
+from tests.backend.unit.test_daily_bars_source_impl_a_t_t72 import _MemRedis
 
 c2_world = c2.world
 DAY, OWNER, LICENCE = c2.DAY, c2.OWNER, c2.LID
@@ -42,10 +41,15 @@ def at(hour: int, minute: int = 0, second: int = 0, day: dt.date = DAY) -> dt.da
     return dt.datetime.combine(day, dt.time(hour, minute, second), BEIJING)
 
 
-def add_codes(world: SimpleNamespace, codes: list[str], owner: uuid.UUID = OWNER) -> None:
+def add_codes(
+    world: SimpleNamespace, codes: list[str], owner: uuid.UUID = OWNER
+) -> None:
     with world.engine.begin() as conn:
         for code in codes:
-            if conn.scalar(select(securities.c.code).where(securities.c.code == code)) is None:
+            if (
+                conn.scalar(select(securities.c.code).where(securities.c.code == code))
+                is None
+            ):
                 conn.execute(
                     insert(securities).values(
                         code=code,
@@ -62,7 +66,10 @@ def add_codes(world: SimpleNamespace, codes: list[str], owner: uuid.UUID = OWNER
 
 
 def add_bars(
-    world: SimpleNamespace, codes: list[str], fetched_at: dt.datetime, **overrides: object
+    world: SimpleNamespace,
+    codes: list[str],
+    fetched_at: dt.datetime,
+    **overrides: object,
 ) -> None:
     # 仅给隔离库造虚构夹具，含正常写入口会拦截的行。
     row = {
@@ -82,11 +89,16 @@ def add_bars(
 
 
 def _halt_state(paths: tuple[Path, ...]) -> list[tuple[bytes, int, int]]:
-    return [(path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino) for path in paths]
+    return [
+        (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+        for path in paths
+    ]
 
 
 @pytest.fixture
-def world(c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+def world(
+    c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[SimpleNamespace]:
     state = c2_world
     with state.engine.begin() as conn:
         for table in (accounts, watchlist_items, securities):
@@ -107,7 +119,9 @@ def world(c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterato
     monkeypatch.setattr(state.redis, "zadd", delayed, raising=False)
     monkeypatch.setattr(state.redis, "xadd", stream, raising=False)
 
-    halt_paths = tuple(state.root / getattr(fetcher, key).name for key in ("HALT", "ROUTINE_HALT"))
+    halt_paths = tuple(
+        state.root / getattr(fetcher, key).name for key in ("HALT", "ROUTINE_HALT")
+    )
     for attr, path in zip(("HALT", "ROUTINE_HALT"), halt_paths, strict=True):
         path.write_bytes(b"synthetic halt")
         monkeypatch.setattr(fetcher, attr, path)
@@ -144,7 +158,9 @@ def unchanged_market(world: SimpleNamespace) -> Iterator[None]:
         assert snapshot() == before
 
 
-def run(world: SimpleNamespace, slot: str = "17:40", now: dt.datetime | None = None) -> int:
+def run(
+    world: SimpleNamespace, slot: str = "17:40", now: dt.datetime | None = None
+) -> int:
     with unchanged_market(world):
         return run_close_recon(world.engine, DAY, slot, now or at(17, 40))
 
@@ -156,13 +172,16 @@ def runs(world: SimpleNamespace) -> list[Row[Any]]:
                 select(pipeline_runs)
                 .where(pipeline_runs.c.step == STEP)
                 .order_by(
-                    pipeline_runs.c.stats["slot"].astext, pipeline_runs.c.stats["user_id"].astext
+                    pipeline_runs.c.stats["slot"].astext,
+                    pipeline_runs.c.stats["user_id"].astext,
                 )
             )
         )
 
 
-def test_first_check_and_recheck(world: SimpleNamespace, caplog: pytest.LogCaptureFixture) -> None:
+def test_first_check_and_recheck(
+    world: SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
     add_codes(world, CODES)
     add_bars(world, CODES[:6], at(17, 30))
     with caplog.at_level(logging.WARNING):
@@ -190,8 +209,10 @@ def test_first_check_and_recheck(world: SimpleNamespace, caplog: pytest.LogCaptu
         "still_missing": [],
     }
     assert caplog.messages == [
-        f"daily_bars_close_recon_gap trade_date={DAY} slot=17:40 user={str(OWNER)[:8]} "
-        "expected=8 present=6 missing=2"
+        (
+            f"daily_bars_close_recon_gap trade_date={DAY} slot=17:40 user={str(OWNER)[:8]} "
+            "expected=8 present=6 missing=2"
+        )
     ]
 
     add_bars(world, gap, at(17, 50))
@@ -220,7 +241,9 @@ def test_same_user_day_slot_is_idempotent(world: SimpleNamespace) -> None:
     assert runs(world) == first
 
 
-def test_close_cutoff_is_strict_and_check_time_is_inclusive(world: SimpleNamespace) -> None:
+def test_close_cutoff_is_strict_and_check_time_is_inclusive(
+    world: SimpleNamespace,
+) -> None:
     add_codes(world, CODES[:5])
     times = (at(14, 59, 59), at(15), at(15, 0, 1), at(17, 40), at(17, 40, 1))
     for code, stamp in zip(CODES[:5], times, strict=True):
@@ -248,7 +271,7 @@ def test_mairui_close_is_visible_to_its_licence_owner(world: SimpleNamespace) ->
             insert(users).values(
                 id=other_owner,
                 username="synthetic_other",
-                password_hash="unusable",  # noqa: S106  隔离库账号不可登录
+                password_hash="unusable",
                 status="approved",
                 role="user",
             )
@@ -295,7 +318,9 @@ def test_recheck_keeps_unfilled_invalid_bars_as_gaps(world: SimpleNamespace) -> 
     add_codes(world, CODES[:3])
     assert run(world) == 1
     for code, overrides in zip(
-        CODES[:3], ({"open": None}, {"adj_type": "qfq"}, {"source": "tdx_local"}), strict=True
+        CODES[:3],
+        ({"open": None}, {"adj_type": "qfq"}, {"source": "tdx_local"}),
+        strict=True,
     ):
         add_bars(world, [code], at(17, 50), **overrides)
     assert run(world, "19:00", at(19)) == 1
@@ -311,7 +336,8 @@ def test_unavailable_licence_skips_with_universe_count(world: SimpleNamespace) -
     add_bars(world, CODES[:1], at(17, 30))
     with world.engine.begin() as conn:
         conn.execute(
-            text("UPDATE app.user_data_licence_status SET paused_until = :until"), {"until": at(20)}
+            text("UPDATE app.user_data_licence_status SET paused_until = :until"),
+            {"until": at(20)},
         )
     assert run(world, "19:00", at(19)) == 1
     (row,) = runs(world)
@@ -341,7 +367,9 @@ def test_beat_and_worker_run_without_opening_management_page(
     # 模拟此交易日 17:30 已排过分析，保留与 17:40 重叠的既有窗口。
     world.redis.set(f"{jobs.SLOT_PREFIX}{jobs.ANALYZE}:{DAY:%Y%m%d}:1730", 1)
     with unchanged_market(world):
-        assert [task for task, _, _ in jobs.slot_jobs(world.settings, at(17, 39, 59))] == [
+        assert [
+            task for task, _, _ in jobs.slot_jobs(world.settings, at(17, 39, 59))
+        ] == [
             jobs.ANALYZE,
             jobs.REPORT,
         ]
@@ -349,8 +377,12 @@ def test_beat_and_worker_run_without_opening_management_page(
         assert jobs.beat_slots(world.settings, client=world.redis, now=at(17, 46)) == []
         assert jobs.slot_jobs(world.settings, at(19, 5)) == []
         for stamp, slot in ((at(17, 40, 30), "17:40"), (at(19, 1), "19:00")):
-            monkeypatch.setattr(jobs, "_now", lambda stamp=stamp: stamp.astimezone(dt.UTC))
-            assert jobs.beat_slots(world.settings, client=world.redis, now=stamp) == [STEP]
+            monkeypatch.setattr(
+                jobs, "_now", lambda stamp=stamp: stamp.astimezone(dt.UTC)
+            )
+            assert jobs.beat_slots(world.settings, client=world.redis, now=stamp) == [
+                STEP
+            ]
             assert jobs.beat_slots(world.settings, client=world.redis, now=stamp) == []
             (queued,) = world.redis.lrange(jobs.QUEUE_KEY, 0, -1)
             body = json.loads(queued)
@@ -358,7 +390,9 @@ def test_beat_and_worker_run_without_opening_management_page(
                 STEP,
                 {"trade_date": DAY.isoformat(), "slot": slot},
             )
-            assert jobs.worker_tick(world.settings, client=world.redis) == [(STEP, "ok")]
+            assert jobs.worker_tick(world.settings, client=world.redis) == [
+                (STEP, "ok")
+            ]
             row = runs(world)[-1]
             assert row.stats["slot"] == slot
             assert row.stats["checked_at"] == stamp.isoformat()
@@ -372,7 +406,9 @@ def test_unknown_calendar_is_queued_and_recorded(world: SimpleNamespace) -> None
     with world.engine.begin() as conn:
         conn.execute(delete(trading_calendar).where(trading_calendar.c.date == DAY))
     with unchanged_market(world):
-        assert jobs.beat_slots(world.settings, client=world.redis, now=at(17, 40)) == [STEP]
+        assert jobs.beat_slots(world.settings, client=world.redis, now=at(17, 40)) == [
+            STEP
+        ]
     assert run(world) == 1
     (row,) = runs(world)
     assert row.status == "skipped"

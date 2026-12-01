@@ -9,8 +9,9 @@ from sqlalchemy import Connection, select
 from app.auth.service import BEIJING
 from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
-from app.marketdata.close_recon import STEP
 
+#: 收盘对账 pipeline_runs.step；close_recon 从这里引用（本模块被 ingest_status 引入，须保持轻依赖）
+STEP = "daily_bars.close_recon"
 _LABELS = {"17:40": "收盘对账", "19:00": "收盘复检"}
 
 

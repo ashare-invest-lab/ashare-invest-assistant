@@ -10,10 +10,10 @@ from sqlalchemy import Connection, Engine, insert, select, text
 
 from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
+from app.marketdata.close_recon_alert import STEP
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, _approved_owners, daily_universe
 from app.marketdata.daily_snapshot import BEIJING, active_licence_id
 
-STEP = "daily_bars.close_recon"
 KIND = "daily_batch"
 SLOTS = ("17:40", "19:00")
 CLOSE_AFTER = dt.time(15)

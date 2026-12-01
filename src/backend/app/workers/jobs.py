@@ -67,6 +67,7 @@ from app.ingest.daily_bars_plan import BEIJING
 from app.intraday.engine import TASK as INTRADAY_UPDATED
 from app.intraday.engine import task as intraday_updated_task
 from app.marketdata import close_recon
+from app.marketdata.close_recon_alert import STEP as CLOSE_RECON
 from app.marketdata.daily_bars import DAILY_BARS_FETCH, daily_bars_fetch_task
 from app.master.mairui_snapshot import TASK as MAIRUI_SNAPSHOT
 from app.plans.worker import TASK as PLAN_CONDITIONS
@@ -121,7 +122,6 @@ VENDOR_SWEEP: Final = "master.vendor_batches_sweep"
 CODE_MAP_TIME: Final = "18:30"
 DAILY_BARS_FETCH_TIME: Final = "17:15"
 PURGE_SNAPSHOTS_TIME: Final = "03:30"
-CLOSE_RECON: Final = close_recon.STEP
 
 
 def _now() -> dt.datetime:
