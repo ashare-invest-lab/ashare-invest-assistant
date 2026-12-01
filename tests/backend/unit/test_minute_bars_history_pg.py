@@ -177,13 +177,13 @@ def test_read_only_planning_respects_ownership_calendar_and_listing(isolated_pg:
         conn.execute(insert(securities), [
             {"code": code, "type": "stock", "name": "fictional", "exchange": "SH",
              "list_date": TUE, "delist_date": WED}
-            for code in (CODE, "600998.SH", "600997.SH", "600996.SH")
+            for code in (CODE, "689902.SH", "689903.SH", "689904.SH")
         ])
         conn.execute(insert(watchlist_items), [
             {"user_id": USER, "security_code": code, "removed_at": removed_at}
-            for code, removed_at in [(CODE, None), ("600998.SH", NOW)]
+            for code, removed_at in [(CODE, None), ("689902.SH", NOW)]
         ])
-        for offset, code in [(4, "600997.SH"), (7, "600996.SH")]:
+        for offset, code in [(4, "689903.SH"), (7, "689904.SH")]:
             account, batch, snapshot = (uuid.UUID(int=offset + n) for n in range(3))
             conn.execute(insert(accounts).values(id=account, user_id=USER, name="fictional"))
             conn.execute(insert(import_batches).values(
@@ -205,7 +205,7 @@ def test_read_only_planning_respects_ownership_calendar_and_listing(isolated_pg:
     with isolated_pg.connect() as conn, conn.begin():
         conn.exec_driver_sql("SET TRANSACTION READ ONLY")
         assert history.current_history_codes(conn, USER, NOW.date()) == (
-            "600996.SH", "600997.SH", CODE,
+            CODE, "689903.SH", "689904.SH",
         )
         plan = history.plan_history_backfill(
             conn, [CODE], list(CALENDAR), max_window_days=2, row_cap=10,
