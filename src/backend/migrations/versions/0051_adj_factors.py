@@ -6,7 +6,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "pending_adj_factors"
+revision = "0051"
 down_revision = "0046"
 branch_labels = None
 depends_on = None
