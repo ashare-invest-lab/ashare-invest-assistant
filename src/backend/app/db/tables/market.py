@@ -587,7 +587,11 @@ def _reader_shared_key_fk(
     table: str, name: str, target: str, key: tuple[str, ...]
 ) -> ForeignKeyConstraint:
     return ForeignKeyConstraint(
-        key, [f"market.{target}.{column}" for column in key], name=f"fk_{table}_{name}"
+        key,
+        [f"market.{target}.{column}" for column in key],
+        name=f"fk_{table}_{name}",
+        deferrable=True,
+        initially="DEFERRED",
     )
 
 
@@ -700,6 +704,8 @@ fund_flow_versions = Table(
         [*_READER_VERSION_OWNER, "finality_receipt_id"],
         [f"market.reader_ingest_receipts.{column}" for column in _READER_RECEIPT_OWNER_KEY],
         name="fk_fund_flow_versions_finality_receipt",
+        deferrable=True,
+        initially="DEFERRED",
     ),
     CheckConstraint(
         "jsonb_typeof(payload) = 'object' AND payload <> '{}'::jsonb", name="payload_object"

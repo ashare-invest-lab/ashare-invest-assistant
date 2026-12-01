@@ -25,7 +25,6 @@ RECEIPT_OWNER_KEY = (*OWNER_KEY, "receipt_id")
 REQUEST_KEY = (*OWNER_KEY, "dataset", "endpoint_template", "subject", "window_start", "window_end")
 FUND_FLOW_KEY = (*OWNER_KEY, "code", "trade_date")
 FINANCIAL_KEY = (*OWNER_KEY, "issuer_id", "security_class", "report_type", "period_end")
-MUTATION_GUARD = "market.reject_reader_version_mutation"
 
 
 def _check(table: str, name: str, condition: str) -> sa.CheckConstraint:
@@ -45,7 +44,11 @@ def _shared_key_fk(
     table: str, name: str, target: str, key: tuple[str, ...]
 ) -> sa.ForeignKeyConstraint:
     return sa.ForeignKeyConstraint(
-        key, [f"{SCHEMA}.{target}.{column}" for column in key], name=op.f(f"fk_{table}_{name}")
+        key,
+        [f"{SCHEMA}.{target}.{column}" for column in key],
+        name=op.f(f"fk_{table}_{name}"),
+        deferrable=True,
+        initially="DEFERRED",
     )
 
 
@@ -179,6 +182,8 @@ def upgrade() -> None:
             [*OWNER_KEY, "finality_receipt_id"],
             [f"{SCHEMA}.{RECEIPT}.{column}" for column in RECEIPT_OWNER_KEY],
             name=op.f(f"fk_{FUND_FLOW}_finality_receipt"),
+            deferrable=True,
+            initially="DEFERRED",
         ),
         _check(
             FUND_FLOW,
@@ -279,34 +284,45 @@ def upgrade() -> None:
         sa.Column("period_end", sa.Date(), nullable=False),
     )
 
+    op.execute("ALTER FUNCTION app.purge_row_owner(text,jsonb) RENAME TO purge_row_owner_pre0044")
+    owner_tables = ", ".join(f"'{SCHEMA}.{table}'" for table in NEW_TABLES)
     op.execute(f"""
-        CREATE FUNCTION {MUTATION_GUARD}() RETURNS trigger
-        LANGUAGE plpgsql AS $$
+        CREATE FUNCTION app.purge_row_owner(tbl text, o jsonb) RETURNS uuid
+        LANGUAGE plpgsql STABLE AS $$
+        DECLARE base text := regexp_replace(tbl, '_(p[0-9]{{6}}|default)$', '');
         BEGIN
-            RAISE EXCEPTION '% is append-only: % rejected', TG_TABLE_NAME, TG_OP
-                USING ERRCODE = '55000';
-        END;
-        $$
-    """)
-    for table in (BATCH, FUND_FLOW, FINANCIAL, FUND_FLOW_OBSERVATION, FINANCIAL_OBSERVATION):
-        op.execute(f"""
-            CREATE TRIGGER reject_version_mutation BEFORE UPDATE OR DELETE ON {SCHEMA}.{table}
-            FOR EACH ROW EXECUTE FUNCTION {MUTATION_GUARD}()
-        """)
-    op.execute(f"""
-        CREATE TRIGGER reject_receipt_delete BEFORE DELETE ON {SCHEMA}.{RECEIPT}
-        FOR EACH ROW EXECUTE FUNCTION {MUTATION_GUARD}()
-    """)
-    op.execute(f"""
-        CREATE TRIGGER reject_committed_receipt_update BEFORE UPDATE ON {SCHEMA}.{RECEIPT}
-        FOR EACH ROW WHEN (OLD.committed_at IS NOT NULL)
-        EXECUTE FUNCTION {MUTATION_GUARD}()
+            IF base IN ({owner_tables}) THEN
+                RETURN (SELECT user_id FROM app.user_data_licences
+                        WHERE id = (o->>'source_licence_id')::uuid);
+            END IF;
+            RETURN app.purge_row_owner_pre0044(tbl, o);
+        END $$;
+    """)  # noqa: S608 - 表名只来自本迁移的六表常量
+    # 未部署服务角色的空库也能先跑迁移。旧函数在重命名时保留原 ACL。
+    op.execute("""
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aia_maint') THEN
+                GRANT EXECUTE ON FUNCTION app.purge_row_owner(text,jsonb),
+                    app.purge_row_owner_pre0044(text,jsonb) TO aia_maint;
+            END IF;
+        END $$;
     """)
     for table in NEW_TABLES:
+        operations = "DELETE" if table == RECEIPT else "UPDATE OR DELETE"
         op.execute(f"""
-            CREATE TRIGGER reject_reader_truncate BEFORE TRUNCATE ON {SCHEMA}.{table}
-            FOR EACH STATEMENT EXECUTE FUNCTION {MUTATION_GUARD}()
+            CREATE TRIGGER trg_{table}_immutable BEFORE {operations} ON {SCHEMA}.{table}
+            FOR EACH ROW EXECUTE FUNCTION app.reject_mutation()
         """)
+        op.execute(f"""
+            CREATE TRIGGER trg_no_truncate BEFORE TRUNCATE ON {SCHEMA}.{table}
+            FOR EACH STATEMENT EXECUTE FUNCTION app.reject_truncate()
+        """)
+    op.execute(f"""
+        CREATE TRIGGER trg_reader_ingest_receipts_committed BEFORE UPDATE ON {SCHEMA}.{RECEIPT}
+        FOR EACH ROW WHEN (OLD.committed_at IS NOT NULL)
+        EXECUTE FUNCTION app.reject_mutation()
+    """)
 
 
 def downgrade() -> None:
@@ -333,4 +349,5 @@ def downgrade() -> None:
     # DROP TABLE 同时删除该表的触发器和索引。
     for table in reversed(NEW_TABLES):
         op.drop_table(table, schema=SCHEMA)
-    op.execute(f"DROP FUNCTION {MUTATION_GUARD}()")
+    op.execute("DROP FUNCTION app.purge_row_owner(text,jsonb)")
+    op.execute("ALTER FUNCTION app.purge_row_owner_pre0044(text,jsonb) RENAME TO purge_row_owner")

@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -36,7 +37,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import Dialect, make_url
 from sqlalchemy.exc import ArgumentError, DBAPIError
-from sqlalchemy.pool import ConnectionPoolEntry
+from sqlalchemy.pool import ConnectionPoolEntry, NullPool
 
 from app.db.base import metadata
 from app.db.migration_check import script_directory
@@ -131,8 +132,8 @@ def _migrate(engine: Engine, direction: str, revision: str) -> None:
         migration(config, revision)
 
 
-@pytest.fixture(scope="module")
-def isolated_database(
+@contextmanager
+def disposable_database(
     record_testsuite_property: Callable[[str, str], None],
 ) -> Iterator[Engine]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
@@ -158,7 +159,9 @@ def isolated_database(
         try:
             record_testsuite_property("readers4c_migration_database", name)
             engine = create_engine(
-                url.set(drivername="postgresql+psycopg", database=name), hide_parameters=True
+                url.set(drivername="postgresql+psycopg", database=name),
+                hide_parameters=True,
+                poolclass=NullPool,  # 回滚／提交后的核验使用独立 PG 会话
             )
 
             @event.listens_for(engine, "do_connect")
@@ -199,6 +202,12 @@ def isolated_database(
                 is None
             )
             record_testsuite_property("readers4c_dropped_database", name)
+
+
+@pytest.fixture(scope="module")
+def isolated_database(record_testsuite_property: Callable[[str, str], None]) -> Iterator[Engine]:
+    with disposable_database(record_testsuite_property) as engine:
+        yield engine
 
 
 @pytest.fixture(scope="module")
@@ -368,9 +377,13 @@ def test_version_rows_are_append_only(
 ) -> None:
     migrated.execute(table.insert().values(row))
     statement = _mutation(table, operation, {"revision": row["revision"]})
-    with pytest.raises(DBAPIError, match=f"{table.name} is append-only") as rejected:
+    if operation == "TRUNCATE":
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    with pytest.raises(
+        DBAPIError, match=rf"market\.{table.name} 只追加/不可变：禁止 {operation}"
+    ) as rejected:
         migrated.execute(statement)
-    _assert_sqlstate(rejected.value, "55000")
+    _assert_sqlstate(rejected.value, "23001")
 
 
 @pytest.mark.parametrize("column", [*TIME_COLUMNS, "available", *OWNERSHIP])
@@ -478,6 +491,16 @@ def test_structure_matches_metadata(migrated: Connection, name: str) -> None:
         assert actual.server_default is expected.server_default is None
         assert actual.default is expected.default is None
     assert tuple(reflected.primary_key.columns.keys()) == tuple(declared.primary_key.columns.keys())
+    foreign_keys = inspector.get_foreign_keys(name, schema=SCHEMA)
+    for fk in foreign_keys:
+        options = fk["options"]
+        ledger_reference = fk["referred_schema"] == SCHEMA and fk["referred_table"] != name
+        assert bool(options.get("deferrable")) == ledger_reference
+        assert options.get("initially") == ("DEFERRED" if ledger_reference else None)
+        if fk["referred_schema"] == "app":
+            assert options["ondelete"] == "RESTRICT"
+        else:
+            assert options.get("ondelete", "NO ACTION") == "NO ACTION"
     assert {
         (
             tuple(fk["constrained_columns"]),
@@ -485,8 +508,10 @@ def test_structure_matches_metadata(migrated: Connection, name: str) -> None:
             fk["referred_table"],
             tuple(fk["referred_columns"]),
             fk["options"].get("ondelete"),
+            bool(fk["options"].get("deferrable")),
+            fk["options"].get("initially"),
         )
-        for fk in inspector.get_foreign_keys(name, schema=SCHEMA)
+        for fk in foreign_keys
     } == {
         (
             tuple(fk.columns.keys()),
@@ -494,6 +519,8 @@ def test_structure_matches_metadata(migrated: Connection, name: str) -> None:
             fk.referred_table.name,
             tuple(element.column.name for element in fk.elements),
             fk.ondelete,
+            bool(fk.deferrable),
+            fk.initially,
         )
         for fk in declared.foreign_key_constraints
     }
@@ -542,16 +569,20 @@ def test_trigger_events_and_granularity(migrated: Connection, name: str) -> None
     ]
 
 
-def test_upgrade_downgrade_removes_all_tables_and_trigger_function(
+def test_upgrade_downgrade_restores_tables_and_purge_row_owner(
     upgraded_database: Engine,
 ) -> None:
     with upgraded_database.connect() as conn:
         assert _version(conn) == REVISION
         head_tables = set(inspect(conn).get_table_names(schema=SCHEMA))
         assert set(TABLES) <= head_tables
+        previous = conn.scalar(
+            text("SELECT 'app.purge_row_owner_pre0044(text,jsonb)'::regprocedure::oid")
+        )
+        assert previous is not None
         assert (
             conn.scalar(text("SELECT to_regprocedure('market.reject_reader_version_mutation()')"))
-            is not None
+            is None
         )
 
     _migrate(upgraded_database, "downgrade", PARENT)
@@ -560,8 +591,12 @@ def test_upgrade_downgrade_removes_all_tables_and_trigger_function(
             assert _version(conn) == PARENT
             assert set(inspect(conn).get_table_names(schema=SCHEMA)) == head_tables - set(TABLES)
             assert (
+                conn.scalar(text("SELECT 'app.purge_row_owner(text,jsonb)'::regprocedure::oid"))
+                == previous
+            )
+            assert (
                 conn.scalar(
-                    text("SELECT to_regprocedure('market.reject_reader_version_mutation()')")
+                    text("SELECT to_regprocedure('app.purge_row_owner_pre0044(text,jsonb)')")
                 )
                 is None
             )
@@ -581,8 +616,9 @@ def test_version_requires_same_batch_receipt_and_licence(
     column: str,
 ) -> None:
     row[column] = _licence(migrated) if column == "source_licence_id" else uuid4()
+    migrated.execute(table.insert().values(row))
     with pytest.raises(DBAPIError) as rejected:
-        migrated.execute(table.insert().values(row))
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     _assert_constraint(rejected.value, "23503", f"fk_{spec.name}_receipt")
 
 
@@ -594,8 +630,9 @@ def test_finality_receipt_must_belong_to_version_licence(
     other = _register(migrated, _licence(migrated), "fund_flow")
     row = _version_values(FUND_FLOW, receipt)
     row.update(is_final=True, finality_receipt_id=other["receipt_id"])
+    migrated.execute(_table(migrated, FUND_FLOW.name).insert().values(row))
     with pytest.raises(DBAPIError) as rejected:
-        migrated.execute(_table(migrated, FUND_FLOW.name).insert().values(row))
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     _assert_constraint(rejected.value, "23503", "fk_fund_flow_versions_finality_receipt")
 
 
@@ -713,8 +750,12 @@ def test_receipt_rejects_invalid_evidence(
     row = _receipt_values(batch)
     row[column] = value
     prefix = "fk" if state == "23503" else "ck"
+    statement: sa.Executable = _table(migrated, RECEIPT).insert().values(row)
+    if state == "23503":
+        migrated.execute(statement)
+        statement = text("SET CONSTRAINTS ALL IMMEDIATE")
     with pytest.raises(DBAPIError) as rejected:
-        migrated.execute(_table(migrated, RECEIPT).insert().values(row))
+        migrated.execute(statement)
     _assert_constraint(rejected.value, state, f"{prefix}_{RECEIPT}_{constraint}")
 
 
@@ -744,18 +785,26 @@ def test_receipt_commit_and_mutation_rules(
         migrated.execute(table.update().values(received_at=AT, raw_hash="aB" * 32))
         migrated.execute(table.update().values(committed_at=AT + dt.timedelta(seconds=1)))
         assert migrated.scalar(select(table.c.committed_at)) == AT + dt.timedelta(seconds=1)
-    with pytest.raises(DBAPIError, match=f"{table.name} is append-only") as rejected:
+    if operation == "TRUNCATE":
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    with pytest.raises(
+        DBAPIError, match=rf"market\.{table.name} 只追加/不可变：禁止 {operation}"
+    ) as rejected:
         migrated.execute(_mutation(table, operation, {"committed_at": None}))
-    _assert_sqlstate(rejected.value, "55000")
+    _assert_sqlstate(rejected.value, "23001")
 
 
 @pytest.mark.parametrize("operation", ["UPDATE", "DELETE", "TRUNCATE"])
 def test_batch_is_append_only(migrated: Connection, licence_id: UUID, operation: str) -> None:
     table = _table(migrated, BATCH)
     migrated.execute(table.insert().values(_batch_values(licence_id)))
-    with pytest.raises(DBAPIError, match=f"{table.name} is append-only") as rejected:
+    if operation == "TRUNCATE":
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    with pytest.raises(
+        DBAPIError, match=rf"market\.{table.name} 只追加/不可变：禁止 {operation}"
+    ) as rejected:
         migrated.execute(_mutation(table, operation, {"registered_at": AT}))
-    _assert_sqlstate(rejected.value, "55000")
+    _assert_sqlstate(rejected.value, "23001")
 
 
 @pytest.mark.parametrize("operation", ["UPDATE", "DELETE", "TRUNCATE"])
@@ -769,9 +818,13 @@ def test_observation_is_append_only(
     migrated.execute(table.insert().values(row))
     observation = _table(migrated, spec.observation)
     migrated.execute(observation.insert().values(_observation_values(spec, row)))
-    with pytest.raises(DBAPIError, match=f"{observation.name} is append-only") as rejected:
+    if operation == "TRUNCATE":
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    with pytest.raises(
+        DBAPIError, match=rf"market\.{observation.name} 只追加/不可变：禁止 {operation}"
+    ) as rejected:
         migrated.execute(_mutation(observation, operation, {"observed_at": AT}))
-    _assert_sqlstate(rejected.value, "55000")
+    _assert_sqlstate(rejected.value, "23001")
 
 
 @pytest.mark.parametrize(
@@ -793,8 +846,9 @@ def test_observation_requires_same_version_and_receipt(
     observation = _table(migrated, spec.observation)
     values = _observation_values(spec, row)
     values[column] = 2 if column == "revision" else uuid4()
+    migrated.execute(observation.insert().values(values))
     with pytest.raises(DBAPIError) as rejected:
-        migrated.execute(observation.insert().values(values))
+        migrated.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
     _assert_constraint(rejected.value, "23503", f"fk_{spec.observation}_{constraint}")
 
 
