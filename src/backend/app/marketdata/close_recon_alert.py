@@ -63,12 +63,23 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
     if not (missing or first_missing or excluded):
         return []
 
+    incomplete = (
+        len({item["user_id"] for item in stats if item["unavailable"] and item["first_missing"]})
+        if latest_slot == "19:00"
+        else 0
+    )
     message = f"{day} {latest_slot} {_LABELS[latest_slot]}（{len(stats)} 人）："
     if missing and latest_slot == "17:40":
         message += f"缺 {missing}"
-    elif missing:
+    elif missing or incomplete:
         filled = sum(len(item["filled"]) for item in stats)
-        message += f"仍缺 {missing}；17:40 缺 {first_missing}，已补齐 {filled}"
+        comparison = f"17:40 缺 {first_missing}，已补齐 {filled}"
+        if missing:
+            message += f"仍缺 {missing}；{comparison}"
+            if incomplete:
+                message += f"；复检未完成 {incomplete} 人"
+        else:
+            message += f"复检未完成 {incomplete} 人（{comparison}）"
     elif first_missing:
         message += f"已补齐（17:40 缺 {first_missing}）"
     else:

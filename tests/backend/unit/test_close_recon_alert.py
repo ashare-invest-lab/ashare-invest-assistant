@@ -10,12 +10,14 @@ import socket
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import httpx
 import psycopg
 import pytest
+from app.auth import deps
 from app.auth.service import BEIJING
 from app.db.tables.market import (
     daily_bars,
@@ -31,6 +33,9 @@ from app.marketdata.close_recon_alert import close_recon_alerts
 from psycopg import sql
 from sqlalchemy import Connection, Engine, create_engine, insert, select, text
 from sqlalchemy.engine import make_url
+
+from tests.backend.api_app.conftest import backend, clean_env, make_settings  # noqa: F401
+from tests.backend.api_app.test_admin_users_patch_t_b150 import offline_client  # noqa: F401
 
 DAY = dt.date(2026, 11, 12)
 CODES = tuple(f"600{i:03}.SH" for i in range(1, 13))
@@ -120,7 +125,9 @@ def record(
                 "first_missing": list(first_missing)
                 if first_missing is not None
                 else None,
-                "filled": sorted(set(first_missing or ()) - set(missing)),
+                "filled": []
+                if unavailable
+                else sorted(set(first_missing or ()) - set(missing)),
                 "still_missing": sorted(set(first_missing or ()) & set(missing)),
             },
         )
@@ -171,6 +178,40 @@ def test_recheck_replaces_first_slot(
         bj_gate=bj_gate,
     )
     assert message(conn, "19:04") == f"{DAY} 19:00 收盘复检（1 人）：{detail}"
+
+
+@pytest.mark.parametrize("unavailable", ["licence_unavailable", "calendar_unknown"])
+def test_recheck_skipped_after_first_gap_is_not_filled(
+    conn: Connection, unavailable: str
+) -> None:
+    record(conn, missing=SYNTHETIC_CODES[:2])
+    record(conn, "19:00", first_missing=SYNTHETIC_CODES[:2], unavailable=unavailable)
+
+    result = message(conn, "19:04")
+    assert "已补齐（" not in result
+    assert "复检未完成 1 人" in result
+    assert result == (
+        f"{DAY} 19:00 收盘复检（1 人）：复检未完成 1 人（17:40 缺 2，已补齐 0），单列 1 项"
+    )
+
+
+def test_recheck_reports_remaining_gaps_and_skipped_users(conn: Connection) -> None:
+    record(conn, missing=SYNTHETIC_CODES[:2])
+    record(conn, owner=2, missing=SYNTHETIC_CODES[2:])
+    record(
+        conn, "19:00", missing=SYNTHETIC_CODES[:1], first_missing=SYNTHETIC_CODES[:2]
+    )
+    record(
+        conn,
+        "19:00",
+        owner=2,
+        first_missing=SYNTHETIC_CODES[2:],
+        unavailable="licence_unavailable",
+    )
+
+    assert message(conn, "19:04") == (
+        f"{DAY} 19:00 收盘复检（2 人）：仍缺 1；17:40 缺 4，已补齐 1；复检未完成 1 人，单列 1 项"
+    )
 
 
 def test_complete_without_gap(conn: Connection) -> None:
@@ -283,9 +324,9 @@ def test_alert_is_read_only(conn: Connection) -> None:
 
 
 @pytest.fixture
-def alerts_at(
-    conn: Connection, monkeypatch: pytest.MonkeyPatch
-) -> Callable[[str], list[dict[str, str]]]:
+def status_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Mock, Mock, SimpleNamespace]:
     now = Mock()
     monkeypatch.setattr(ingest_status, "now_utc", now)
     monkeypatch.setattr(
@@ -309,6 +350,14 @@ def alerts_at(
         ingest_stale_after_s=120,
         business=SimpleNamespace(securities=SimpleNamespace(master=master)),
     )
+    return now, rds, settings
+
+
+@pytest.fixture
+def alerts_at(
+    conn: Connection, status_inputs: tuple[Mock, Mock, SimpleNamespace]
+) -> Callable[[str], list[dict[str, str]]]:
+    now, rds, settings = status_inputs
 
     def read(time: str) -> list[dict[str, str]]:
         now.return_value = clock(time)
@@ -317,8 +366,36 @@ def alerts_at(
     return read
 
 
+@pytest.fixture
+def route_alerts_at(
+    conn: Connection,
+    status_inputs: tuple[Mock, Mock, SimpleNamespace],
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> Callable[[str], list[dict[str, str]]]:
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    client = request.getfixturevalue("offline_client").client
+    now, rds, _ = status_inputs
+    client.app.dependency_overrides.update(
+        {
+            deps.get_engine: lambda: SimpleNamespace(connect=lambda: nullcontext(conn)),
+            deps.get_redis: lambda: rds,
+        }
+    )
+
+    def read(time: str) -> list[dict[str, str]]:
+        now.return_value = clock(time)
+        response = client.get("/api/v1/admin/ingest/status")
+        assert response.status_code == 200
+        return response.json()["alerts"]
+
+    return read
+
+
+@pytest.mark.parametrize("critical", [False, True], ids=["warnings", "critical-first"])
 def test_ingest_status_orders_close_recon_before_master_warning(
-    conn: Connection, alerts_at: Callable[[str], list[dict[str, str]]]
+    conn: Connection, alerts_at: Callable[[str], list[dict[str, str]]], critical: bool
 ) -> None:
     record(conn, missing=CODES[:2])
     conn.execute(
@@ -331,15 +408,80 @@ def test_ingest_status_orders_close_recon_before_master_warning(
         )
     )
 
+    expected = [(STEP, "warning"), ("master.vendor_unknown", "warning")]
+    if critical:
+        prior_day = DAY - dt.timedelta(days=1)
+        snapshot_id = conn.scalar(
+            insert(master_snapshots)
+            .values(
+                source="sse_list",
+                url="https://snapshot.example.invalid/list",
+                fetched_at=clock("18:00", prior_day),
+                trade_date=prior_day,
+                sha256="a" * 64,
+                parse_status="rejected",
+            )
+            .returning(master_snapshots.c.id)
+        )
+        for trigger, started_at in (
+            ("beat_1800", clock("18:00", prior_day)),
+            ("beat_0730", clock("07:30")),
+        ):
+            conn.execute(
+                insert(master_runs).values(
+                    trigger=trigger,
+                    started_at=started_at,
+                    finished_at=started_at,
+                    status="partial",
+                    snapshot_ids=[snapshot_id],
+                )
+            )
+        expected.insert(0, ("master.snapshot_rejected", "critical"))
     alerts = alerts_at("17:44")
-    assert [alert["key"] for alert in alerts] == [STEP, "master.vendor_unknown"]
-    assert alerts[0] == {
-        "level": "warning",
-        "key": STEP,
-        "message": f"{DAY} 17:40 收盘对账（1 人）：缺 2",
-    }
+    assert [(alert["key"], alert["level"]) for alert in alerts] == expected
+    assert next(alert["message"] for alert in alerts if alert["key"] == STEP) == (
+        f"{DAY} 17:40 收盘对账（1 人）：缺 2"
+    )
 
 
+@pytest.fixture
+def synthetic_users(
+    monkeypatch: pytest.MonkeyPatch, status_inputs: tuple[Mock, Mock, SimpleNamespace]
+) -> tuple[list[uuid.UUID], list[str]]:
+    owners = [uuid.uuid4(), uuid.uuid4()]
+    licences = []
+    forbidden = [*SYNTHETIC_CODES, *(code.split(".")[0] for code in SYNTHETIC_CODES)]
+    for i, owner in enumerate(owners):
+        user_id, username = str(owner), f"synthetic_recon_user_{i}"
+        licences.append(
+            {
+                "user_id": user_id,
+                "username": username,
+                "status": "active",
+                "queue_depth": {},
+                "per_minute_limit": 1,
+            }
+        )
+        forbidden.extend((username, user_id, user_id[:8]))
+    monkeypatch.setattr(
+        ingest_status.service, "ingest_licences", Mock(return_value=(licences, False))
+    )
+    return owners, forbidden
+
+
+def assert_status_message(
+    alerts: list[dict[str, str]], expected: str, forbidden: list[str]
+) -> None:
+    (alert,) = [alert for alert in alerts if alert["key"] == STEP]
+    assert alert["level"] == "warning"
+    for value in forbidden:
+        assert value.casefold() not in alert["message"].casefold()
+    assert alert["message"] == f"{DAY} {expected}"
+
+
+@pytest.mark.parametrize(
+    "reader", ["alerts_at", "route_alerts_at"], ids=["build", "route"]
+)
 @pytest.mark.parametrize(
     ("slot", "gaps", "excluded", "expected"),
     [
@@ -357,28 +499,16 @@ def test_ingest_status_orders_close_recon_before_master_warning(
 )
 def test_ingest_close_recon_message_counts_only(
     conn: Connection,
-    alerts_at: Callable[[str], list[dict[str, str]]],
-    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    synthetic_users: tuple[list[uuid.UUID], list[str]],
+    reader: str,
     slot: str,
     gaps: tuple[int, int],
     excluded: tuple[str, ...],
     expected: str,
 ) -> None:
-    licences = []
-    forbidden = list(SYNTHETIC_CODES)
-    for i, gap_count in enumerate(gaps):
-        owner = uuid.uuid4()
-        user_id, username = str(owner), f"synthetic_recon_user_{i}"
-        licences.append(
-            {
-                "user_id": user_id,
-                "username": username,
-                "status": "active",
-                "queue_depth": {},
-                "per_minute_limit": 1,
-            }
-        )
-        forbidden.extend((username, user_id, user_id[:8]))
+    owners, forbidden = synthetic_users
+    for i, (owner, gap_count) in enumerate(zip(owners, gaps, strict=True)):
         codes = SYNTHETIC_CODES[i : i + 2]
         if slot == "19:00":
             record(conn, owner=owner.int, missing=codes)
@@ -390,26 +520,59 @@ def test_ingest_close_recon_message_counts_only(
             first_missing=codes if slot == "19:00" else None,
             suspended=excluded if i == 0 else (),
         )
-    monkeypatch.setattr(
-        ingest_status.service, "ingest_licences", Mock(return_value=(licences, False))
-    )
-
-    (alert,) = [alert for alert in alerts_at(slot) if alert["key"] == STEP]
-    assert alert["level"] == "warning"
-    assert alert["message"] == f"{DAY} {expected}"
-    for value in forbidden:
-        assert value.casefold() not in alert["message"].casefold()
+    assert_status_message(request.getfixturevalue(reader)(slot), expected, forbidden)
 
 
-@pytest.mark.parametrize("slot", ["17:40", "19:00"])
-def test_close_recon_alert_one_per_key_on_replayed_rows(
-    conn: Connection, alerts_at: Callable[[str], list[dict[str, str]]], slot: str
+@pytest.mark.parametrize(
+    "calendar_known", [False, True], ids=["calendar-unknown", "missed"]
+)
+def test_ingest_close_recon_diagnostics_counts_only(
+    conn: Connection,
+    alerts_at: Callable[[str], list[dict[str, str]]],
+    synthetic_users: tuple[list[uuid.UUID], list[str]],
+    calendar_known: bool,
 ) -> None:
-    for owner in (1, 2, 1):
-        record(conn, slot, owner=owner, missing=SYNTHETIC_CODES[:1])
+    (owner, earlier_owner), forbidden = synthetic_users
+    record(
+        conn,
+        day=DAY - dt.timedelta(days=1),
+        owner=earlier_owner.int,
+        missing=SYNTHETIC_CODES[:1],
+    )
+    if calendar_known:
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        record(conn, owner=owner.int, missing=SYNTHETIC_CODES[1:2])
+        expected = "19:00 收盘复检漏检：后台未按时运行"
+    else:
+        record(conn, owner=owner.int, expected=0, unavailable="calendar_unknown")
+        expected = "17:40 收盘对账（1 人）：无缺口，单列 1 项"
 
-    (alert,) = [alert for alert in alerts_at(slot) if alert["key"] == STEP]
-    assert alert["level"] == "warning"
+    assert_status_message(alerts_at("19:05"), expected, forbidden)
+
+
+@pytest.mark.parametrize(
+    ("slot", "unavailable"), [("17:40", None), ("19:00", "licence_unavailable")]
+)
+def test_close_recon_alert_one_per_key_on_replayed_rows(
+    conn: Connection,
+    alerts_at: Callable[[str], list[dict[str, str]]],
+    slot: str,
+    unavailable: str | None,
+) -> None:
+    gap = SYNTHETIC_CODES[:1]
+    record(conn, slot, owner=2, missing=SYNTHETIC_CODES[1:2])
+    for _ in range(2):
+        record(
+            conn,
+            slot,
+            missing=() if unavailable else gap,
+            first_missing=gap if unavailable else None,
+            unavailable=unavailable,
+        )
+        (alert,) = [alert for alert in alerts_at(slot) if alert["key"] == STEP]
+        assert alert["level"] == "warning"
+        if unavailable:
+            assert "；复检未完成 1 人，" in alert["message"]
 
 
 def test_close_recon_gap_handoff_to_on_call(
