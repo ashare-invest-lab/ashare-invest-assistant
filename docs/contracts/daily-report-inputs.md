@@ -114,9 +114,100 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 - `app/features/pipeline.py` 的 `prepare()` 核原始 none／CNY／CNY/share／share 单位。对当日及历史输入按可见版本取累计因子 A，前复权价为 `raw(d) × A(d) / A(D)`。因子须正且有限，并且 `available_at <= T`；取截至对应日期最新已知观测，缺因子不补 1。成交额直接来自日线。
 - RSI14 的实际最小窗口为 **28 根有效前复权收盘**（27 个相邻变化），显式停牌日跳过。完整选中序列都须非空，缺口即使在最新 28 根以前也会阻断；从固定可得起点重算，末日须为 D。先以 14 个变化初始化，再 Wilder 递推，保留两位。全平盘在 `prepare()` 可得 100，日报 `load_inputs()` 显式清空；非平盘且无下跌可为 100。仅采近 20 开市日不够，五只最低 140 根有效收盘及对应因子覆盖，停牌时需回溯更远。因子按「取日期 ≤ 该日的最新可见观测」生效，所以每只须有一条日期不晚于序列首日的可见因子观测，且 `A(D)` 可见，否则全序列前复权价为空、RSI 随之为空。
 
-## 5. 策略输入（待策略研究员交，架构师合并）
+## 5. 策略侧输入与裁定
 
-策略所需输入与基准指数由策略研究员提交，架构师合并。本节在其交付前为空，本文不代写；与之相关的待定项有 §2.2 `f.ind_rs20` 的基准指数、§3 `f.market_regime_idx`／`f.market_regime` 沿用的沪深 300 是否作为日报基准。
+本节合并策略研究员于 2026-12-01 21:45（北京）交付的 R1.3 输入总表、R2 第一轮最小补采集、R3 四指标策略侧输入和 R4 Q-S1..S8，并写入架构师裁定。代码基线为 `3a096821`，未连库、未外呼、未调麦蕊。未与 `trading_calendar` 核对的日期窗口标为「未验证」。
+
+**总则**：补采只服务 T≥2026-12-02 的新日报；已冻结的历史日报不回写、不重算。
+
+### 5.1 输入总表（R1.3）
+
+| 输入 | 口径（公式·对齐·时点·禁未来） | 数据源（仅引用已有记载，未实测） | 写入表 | 验收依赖 |
+|---|---|---|---|---|
+| I1 个股不复权日线 | adj=none；按 `trading_calendar` 开市日对齐；行可见 = `fetched_at`；历史行 ≤T 17:30、T 日行 17:10–17:30；不得用 tdx_local 行、不得用他人证书行 | 麦蕊 `/hsstock/history/{<6d>.SH\|SZ}/d/n/`，`st/et` 区间（`ingest/daily_bars.py:91-98`；`reports/T003-mairui-capability.md:46-50`） | `market.daily_bars`（经 `upsert_daily_bars`，source=mairui，`source_licence_id`=当前 active 证书） | §5.2 窗口内逐日有行、无洞；证书绑定；后端 A 建出 owned 快照 |
+| I2 权息事件 | 除权除息日 `ex_date`；送/转/配/派按 gbbq；表内无 `available_at` 时，可见时点取该行入库时点（§5.4 Q-S3，实际列**未验证**，`docs/contracts/trading-calendar-exrights.md:39`） | 通达信本地 gbbq（`ingest/gbbq.py:21-35`）；本地文件，不外呼 | `market.ex_rights_events`（`cli/tb143_export.py gbbq` + `probes/tb143_load_meta.sql`） | 覆盖 5 只在窗口内的全部 ex_date；snapshot_sha256 一致 |
+| I3 累计复权因子 A(d) | 由 I2 + I1 参考收盘（除权前一交易日）派生；available_at ≥ 依赖与落库时点；A(T) 只用 T 已可得事件；无事件时也须有**显式** A 观测（不得默认 1） | 本地派生（`horizon_adjust_factors.py:210-230`） | `app.horizon_input_versions` kind=adjust_factor（依赖 kind=daily_bar/ex_rights 版本也在此表） | **接线**：后端须调用生产函数并把 factors 挂进快照（`daily_snapshot.py:167-183` 缺）；否则 qfq/RSI 恒空 |
+| I4 沪深 300（`<6d>`）指数日线（F50／regime 原料） | adj=none（指数不复权，F50 裁定③）；单位 `index_points`；按开市日对齐；可见时点 = 落库后，具体时刻**待核**（`feature_spec.md:333`）；F50：收盘 vs MA20/MA60 三态、连续 2 日确认；MA60 有效 K<45 或当日缺 → null | 麦蕊 `/hsindex/history/<6d>.SH/d`（`feature_spec.md:332`；`docs/mairui-fit-matrix.md:43` T-B81 实测 64 根，未落库）；备选 tdx `sh<6d>.day`（同行，2005 起） | 主数据 `market.securities` type=index（基线 0）；日线 `market.daily_bars` adj=none（tracking 读法 `tracking/service.py:58-99`，单位 :96-98） | 指数主数据行先建；例行池只取 `type='stock'`（`marketdata/daily_bars.py:581-586`），须另接指数写入；F50 生产者与 F25/G-02 参数未批（见上一单 S3）⇒ **入库后日报 regime 仍为空，第一轮只验原料入库**（§5.4 Q-S4） |
+| I5 交易日历 | 开市日序列，快照必须连续覆盖首槽到 T，否则 `calendar_not_covered` | 既有 | `market.trading_calendar` | 覆盖 §5.2 最早日到 T |
+| I6 标量（基本面/情绪/regime） | 经快照 `scalars` 传入，须 unit 与目录一致、available_at ≤ cutoff、非基本面须 date=T、基本面须 PIT 凭据 | 生产者未接 | 快照 `scalars`（现缺） | 接线（后端/架构），不在第一轮采集 |
+
+目录状态（运维 §补查 Q2）：`f.close_qfq/high/low/market_regime_idx/rsi14/np_yoy_latest` = verified_doc，`f.main_net_20d` = declared；verified_doc 只许 simulating（`strategy/cards/source_reviews.py:194-221`，上一单引）。这影响策略运行，不影响日报六维取值。
+
+### 5.2 第一轮最小补采集（R2）
+
+本小节以 **T 表示新日报交易日**，窗口按开市日倒数；示例 T=2026-12-02（周三）。日期按周一至周五推算，仅 11-28/29 休市已有库证（运维节交易日历），其余**未与 `trading_calendar` 核对，未验证**，运维以日历表为准。
+
+| 优先 | 输入 | 标的 | 日期范围（T=12-02 示例） | 根数 | 为什么 | 必须/可缓 |
+|---|---|---|---|---|---|---|
+| P1 | I1 个股不复权日线（mairui，绑定当前证书） | 5 只（按本机获准范围） | **10-26 ～ 12-01**（T−27…T−1）；T 日 12-02 由例行 17:10–17:30 采 | 28 槽（含 T） | RSI14 代码门槛 28；同时覆盖「近 20 开市日」（11-05～12-02）与 MA20/20 日涨幅（21） | **必须** |
+| P1a | 同上，补洞规则 | 5 只 | 首轮补采窗口首日至 T−1 的每个开市日；计算起点固定为首轮窗口首日（§5.4 Q-S2） | 视库存 | 运维先只读查每只 `min(trade_date)` 与窗口内缺日；起点前零散行不进快照序列。起点后任一开市日缺行则 RSI／ATR 整体 null，不得插补（`pipeline.py:248`、`pipeline.py:58-60`） | **必须** |
+| P1b | 同上，参考收盘缓冲 | 5 只 | 10-23（T−28） | +1 | 若某只 ex_date 恰为 10-26，因子需前一交易日收盘 | 可缓（有该情形才必须） |
+| P2 | I2 权息 gbbq | 5 只（gbbq 为全市场整包，按代码过滤入库即可） | ex_date ∈ (窗口首日, T]，另录窗口首日前最近一次事件以便给出显式 A 观测 | — | qfq 跨除权日不失真；无事件也要能产出显式因子 | **必须**（本地文件，非外呼） |
+| P2a | I3 因子派生 | 5 只 | 同 P1 窗口逐日 | — | 第一轮只能**备料**；派生与挂快照属后端接线，未接前日报 qfq/RSI 仍空 | 必须（备料）/接线归后端 |
+| P3 | I4 指数主数据 + 日线（`<6d>.SH`） | 1 只指数 | T−60…T（61 根；最低 46 根 = 45+1） | 61 | F50 MA60+2 日确认；tracking 基准 | 原料**必须**入第一轮（E 单①）；但对本次日报验收**无可见效果**（当前无 F50 生产者，regime 为空；见 §5.4 Q-S4） |
+| P4 | I1 扩到策略卡预热 | 5 只 | T−64…T（W-01 65 / H-01 62） | 65 | 只在将来用户决定启用策略时才需要 | **可缓**（不为过验收启用策略） |
+| — | 1 分钟、资金流、行业、公告、财报 | — | — | — | E 单②③另轮；四个硬缺口见 §5.3 | 可缓 |
+
+运维每批回执建议附：每只 `count(*)`、`min/max(trade_date)`、窗口内缺日列表、`source/source_licence_id` 是否全绑定当前证书、`max(fetched_at)`；权息附 snapshot_sha256 与 5 只命中事件数。验收顺序：原料入库 → 后端 A 建出 owned 快照 → 后端挂 factors → 新日报 T 日六维 technical 非空；任一步未到，页面应写「研究数据不足：<具体缺项>」而不是「策略未启用」。
+
+### 5.3 四个硬缺口指标的策略侧输入（R3）
+
+| 指标 | 与现行策略卡关系 | 策略侧需要的输入（口径） | 原料与端点（已有记载） | 生产者建议（架构师指定） |
+|---|---|---|---|---|
+| F21 `f.main_net_20d` 20 日主力净流入 | **相关**：W-01 data_needs（`sw_ma_trend_pullback.md:99`，「待T003验证」）、A1 入场加分 `>0`（`sw_ma_trend_pullback.md:179`，缺失=dimension_unknown）、C2 反证 `<0`（`sw_ma_trend_pullback.md:186`） | `Σ最近20交易日(zmbtdcje+zmbddcje−zmstdcje−zmsddcje)`；有效 K<15 → null；某日有成交缺资金流 → 整体 null（不得当 0）；可得 T 日 15:40 后；单位与盘后定稿时刻**未验证**，实测前不换算；不得用内置 `main_20d_net` 替代（`feature_spec.md:291-296`） | 麦蕊 `/hsstock/history/transaction/{code}?st&et`、按日 `/hsstock/history/transaction/{yyyyMMdd}/{code}`（`reports/T003-mairui-capability.md:59-62`）；原料表 `market.fund_flows`（基线 0） | 建议：运维采原料（5 只 × 与 §5.2 相同的 20 开市日，示例 11-05～12-02，未验证，E 单③核单位后）；后端写派生任务产标量并挂快照 scalars；`dimensions.py:219-222` 对该键的硬缺口须经架构师先批单位／身份方可放开（§5.4 Q-S6）。W-01 未启用前此项只影响六维 capital 一格 |
+| F27 `f.ind_rs20` 行业相对强弱 | **现行卡不用**：W-01 v2 起删除 C1 与该 data_need（`sw_ma_trend_pullback.md:48`） | 六维用申万一级行业指数 20 日收益 − 中证全指 20 日收益，pct（`feature_spec.md:346-351`）；需 F26 归属及两条指数各 21 根；基准按 §5.4 Q-S7 裁定为中证全指 `<6d>` | 申万行业指数行情无接口；tdx 中证全指只到 2016-06-13（`docs/mairui-fit-matrix.md:55`）；当前无可用历史源，历史覆盖未验证 | 留架构师；策略侧无需求，可缓；无可用历史源前 `f.ind_rs20` 保持 null |
+| F26 `f.sw_l1` 行业分类 | 现行卡不作规则输入；H-01 G3 只说明「来源仍 declared、无历史成分」（`hold_risk_monitor.md:185`） | 交易日有效的申万一级代码，有效期快照，未落库前 null（`feature_spec.md:339-344`） | 麦蕊 `/hszg/list`、`/hszg/gg/{板块}`（`T003-mairui-capability.md:100-103`），周更 | 留架构师；策略侧无需求 |
+| F23 `f.ann_risk_count_10d` 10 日公告风险次数 | 现行三卡规则无该键（rg cards 无命中） | 近 10 交易日风险标题命中数，`max(t, first_seen_at)` 定可见、盘后按次一交易日开盘；源缺失 null，齐备无命中 0（`feature_spec.md:305-310`） | 麦蕊 `/hsstock/announcement/{code}`（`T003-mairui-capability.md:107`）；原料 `market.announcements` | 留架构师；策略侧无需求 |
+
+### 5.4 架构师裁定 Q-S1..S8
+
+#### Q-S1 采纳
+
+- **原文要点**　owned 快照当前只在实例循环内生成（`workers/daily.py:125-134`）。建议无策略也建本人快照，禁止以建实例或启用策略绕过。
+- **裁定**　owned 快照须移出实例／lifecycle 判断，无策略用户也建本人快照（`workers/daily.py:125-134`）；禁止以建实例或启用策略过验收。
+- **归属**　后端 A。
+
+#### Q-S2 裁定
+
+- **原文要点**　代码从快照首槽起算，RSI／ATR 要求整段无洞（`pipeline.py:248`、`pipeline.py:58-60`）；F20 要求固定起点并记录 PIT 元数据（`docs/strategies/feature_spec.md:280-285`）。建议取首轮补采窗口首日并写入元数据，或限定快照回看长度。
+- **裁定**　RSI／ATR 计算起点固定为首轮补采窗口首日（示例 10-26，以运维回执的实际首日为准，未验证），写入快照元数据（字段名建议 `calc_start_date`，由后端定名并登契约）。起点前的零散早期行不进快照序列；起点后任一开市日缺行则该指标为 null，不得插补。
+- **归属**　架构师裁定，后端改代码。
+
+#### Q-S3 裁定
+
+- **原文要点**　`ex_rights_events` 无 `available_at`，登记时点能否作为可得时点未验证（`docs/contracts/trading-calendar-exrights.md:39`），交架构师裁定。
+- **裁定**　`ex_rights_events` 无 `available_at` 时，可见时点取该行入库时点（`fetched_at`／`created_at`，以表实际列为准，未验证）；不得以除权除息日或公告日当可得时点。快照只用入库时点 ≤ 快照截止的权息行。后端后续补 `available_at` 列须走契约变更。
+- **归属**　架构师裁定，后端按契约接线。
+
+#### Q-S4 采纳
+
+- **原文要点**　F25／G-02 未批、F50 无生产者，`service.py` 将 regime 置空。建议第一轮只验指数原料，页面沿用现有提示。
+- **裁定**　第一轮指数只验原料入库，不作日报 regime 验收项；页面沿用「F25/G-02 参数未批准」。
+- **归属**　架构师／编排者。
+
+#### Q-S5 采纳
+
+- **原文要点**　owned 快照排除 `tdx_local`（`daily_snapshot.py:205-206`），因子依赖白名单也不收该来源（`features/horizon_adjust_factors.py:127-131,210-230`）。建议仅用已绑定证书的麦蕊行预热。
+- **裁定**　`tdx_local` 日线不作 RSI／ATR 预热，也不作因子参考收盘；预热只用 `source=mairui` 且绑定当前 active 证书的行。本次不改契约放开 tdx。
+- **归属**　架构师。
+
+#### Q-S6 采纳
+
+- **原文要点**　F21 的单位与盘后定稿时刻未验证（`feature_spec.md:291-296`）。建议 E 单③先核证，核前保留硬缺口。
+- **裁定**　E 单③先核 F21 单位与盘后定稿时刻，核前不放开 `dimensions.py:219-222` 对 `f.main_net_20d` 的硬缺口；有成交但缺资金流时整体为 null，不当作 0。
+- **归属**　架构师／运维。
+
+#### Q-S7 裁定
+
+- **原文要点**　建议沿用规格的中证全指（`feature_spec.md:346-351`），无源前保持 null；如变更基准，须由架构师裁定并改规格版本。
+- **裁定**　F27 基准沿用规格的中证全指（`feature_spec.md:346-351`），无可用历史源前 `f.ind_rs20` 保持 null；不得以沪深 300 静默替代，改基准须架构师裁定并升规格版本。
+- **归属**　架构师。
+
+#### Q-S8 采纳
+
+- **原文要点**　架构师简报第 22 行与策略节一致：RSI 28 根、整段无空、首日前须有因子观测（`pipeline.py:245-258`、`pipeline.py:137-139,153-169,201-219`）。建议纳入补采时点、预热来源与快照生成位置三点。
+- **裁定**　① 验收 T 必须晚于补采行 `fetched_at`，补采行不进早于其 `fetched_at` 的快照（PIT，`daily_snapshot.py:124-128,156,310-322`）。② `tdx_local` 不可作预热。③ 快照当前只在实例循环内生成，须由 A 单改掉（见 Q-S1），改前不得以建实例绕过。
+- **归属**　架构师，快照接线归后端 A。
 
 ## 6. §E 按数据源分轮
 
