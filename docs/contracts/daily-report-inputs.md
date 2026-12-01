@@ -31,7 +31,7 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 
 `load_inputs()` 接受本人、用途为 report、已创建且哈希匹配的 `owned-daily-v1` 或回放 `VERSION` 快照，前者须同日。在两种快照都没有该证券时构造空 bars 和空帧。单有 `owned-daily-v1 = 0` 无法断定无回放输入。标量只从选中快照的 `scalars` 取，当前无全局表回退。静态对照见 `src/backend/selfchecks/test_p2n04_daily_dimensions.py` 的 `test_no_sources_unknown_not_neutral_and_flat_rsi`、`test_corrupt_owned_source_is_partial_not_global_fallback`、`test_foreign_and_unowned_global_caches_never_fill_dimensions`。
 
-`scalar()` 取日期 ≤ D、`available_at <= T` 的最新候选，要求目录单位匹配。财务凭证不合格出 `financial_pit_receipt_unavailable`，非财务候选非 D 出 `no_current_session_value`，有空值原因出 `upstream_null_reason`。有值也可能各添 `source_verification_pending`、`upstream_marked_stale`。单位、枚举、布尔、有限数值及计数域错误走维度异常。页面 `src/frontend/src/pages/DailyReportPage.tsx` 的 `DailyReportBody()` 标题计数排除 reason 为 `suspended` 的条目，展开明细仍列出。
+`scalar()` 取日期 ≤ D、`available_at <= T` 的最新候选，要求目录单位匹配。财务凭证不合格出 `financial_pit_receipt_unavailable`，非财务候选非 D 出 `no_current_session_value`，有空值原因出 `upstream_null_reason`。有值也可能各添 `source_verification_pending`、`upstream_marked_stale`。单位、枚举、布尔、有限数值及计数域错误走维度异常。页面 `src/frontend/src/pages/DailyReportPage.tsx` 的 `DailyReportBody()` 标题计数排除 reason 为 `suspended` 的条目，展开明细仍列出。展示分组见 §8。
 
 ## 2. 四个无条件返回空的指标
 
@@ -244,3 +244,38 @@ G-DAILYREPORT-108 §D／§E，代码基线 `3a096821`。本文记录主线读写
 10. **U10**　授权全市场汇总的同日完整范围、历史覆盖、除权日比较口径及 F25 正式规则阈值。
 11. **U11**　历史涨跌停价路径实测、单位、官方前收和历史 ST／板别／限价规则的时点覆盖。
 12. **U12**　财报币种单位、披露／首见及重述版本覆盖、股本版本和经营现金流累计口径的源适配。
+
+## 8. 展示分组
+
+本节规定日报页面对 `DailyReport.gaps[]` 的展示分组。组名不得写成数据源或供应商；不得把 `key` 第一个 `.` 之前的片段当作来源。#620 `@7b1c1185` 已按此表实现，专节与该头对齐。
+
+`gaps[]` 沿用 `docs/api-contract.md` §1.1 的 `Gap`：`{key, reason, message}`（`docs/api-contract.md:369`），不增设 `dataset` / `provider` / `source`。不得用 `/today` 的 `TodayDataGap` 解释或改写这些条目。真实日报 key 形态见本文 §1（`:30`，`service.py` 的 `build()` 展平为 `stocks.<code>.<dimension>.<feature_key>`）与「顶层直接追加项」（`:93`）。前端算法见 `src/frontend/src/pages/DailyReportPage.tsx` 的 `reportGapGroup()`、`ReportGapDetails()`（#620 `@7b1c1185`，`:240-285`）。拟稿与 r2 跟改见团队报告 `reports/G-FE-REPORT-CARDS.md` 架构裁定第 2 条（`:128-141`）及 r2 节（`:190-202`）。
+
+下文 `<code>` 均含交易所两位后缀（如 `.SH`／`.SZ`），与实现正则一致。
+
+### 8.1 分组依据的字段
+
+只根据 `gaps[].key` 分组，不看 `reason` 或 `message`（`DailyReportPage.tsx:240-252,256`）。
+
+| key 形态 | 组名 | 出处 |
+| --- | --- | --- |
+| `stocks.<code>.<dimension>.*`，其中 `<dimension>` 为 `technical`／`capital`／`fundamental`／`sentiment`／`sector_market`／`news` | 该 `<dimension>` | `DailyReportPage.tsx:249-251`；维度名与本文 §1 `:30` 展平一致 |
+| `stocks.<code>`、`stocks.<code>.bars`、`stocks.change_from_previous` | `stocks` | `:247-251`；停牌键见本文顶层项 `stocks.<code>.bars`（`:107`） |
+| `market` 或 `market.*` | `market` | `:245` |
+| `account`、`account.pnl_day`、`account.<code>.price`、`cash` | `account` | `:242-243` |
+| `pipeline` 或 `pipeline.*` | `pipeline` | `:246` |
+| 其余未列形态 | 单独一组，组名用该条 `key` 原文，并标「未验证」 | `:256-270`；例如裸 `news`、`stocks.<code>.other.*` |
+
+`account.<code>.price` 与 `stocks.<code>`／`stocks.<code>.bars`／六维形态均要求代码后接两位交易所后缀，否则落入未列形态（`:242,249`）。组名保持上表用语，不得改写成资金流、财报、公告等数据源名称。
+
+### 8.2 组的顺序
+
+组的展示顺序为 `r.gaps[]` 中该组首条出现的先后；组内条目保持该组在数组中的相对顺序。实现以 `Map` 保插入序，代码未见按组名或固定枚举再排序（`DailyReportPage.tsx:255-267`）。本契约不另规定与数组无关的稳定组序；若需要固定组序，未验证，须另裁。
+
+### 8.3 缺数与未知分组的显示
+
+- `r.gaps.length === 0` 时不渲染缺口专节（`DailyReportPage.tsx:369`）。
+- 标题计数 `gapCount` 排除 `reason === "suspended"` 的条目（`:336`；与本文 §1 `DailyReportBody()` 及顶层 `stocks.<code>.bars` 一致）。`gapCount > 0` 时标题为「数据缺口」，提示「数据缺口 N 项（缺失不臆测；相关维度标为“未知”）」；若数组非空但 `gapCount` 为 0，标题为「停牌说明」，提示「已确认停牌」（`:336-374`）。停牌条目仍出现在展开明细中，不从分组中删除。
+- 未列入 §8.1 的 key：每条单独成组，组名用 key 原文，组标题旁及 `aria-label` 标「未验证」（`:256-270`）。不得把这些组名或夹具前缀写成已核维度或数据源。
+- 组内逐条展示完整 `key`、`reason` 文案和 `message`，默认展开、可单独收起（`:272-280`）。`reason` 文案取 `GAP_REASON`（`src/frontend/src/i18n/labels.ts:89-91`）；枚举外的 `reason` 显示「未知」（`:276`，`labelOf(...) ?? '未知'`）。
+- #623 的 `reports/G-BE-REPORT-WIRE.md` §10：`change_from_previous == "removed"` 的卡不回填 `close`／`amount`／`close_trade_date`。若此类证券仍出现缺口，按 §8.1 归组（通常为 `stocks` 或 `account`）；§10 本身不定义分组算法。
