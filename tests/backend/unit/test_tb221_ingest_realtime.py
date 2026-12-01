@@ -13,7 +13,10 @@ def _settings(source: str = "mairui", interval: int = 15) -> SimpleNamespace:
     return SimpleNamespace(
         realtime_quotes_source=source,
         business=SimpleNamespace(
-            realtime=SimpleNamespace(intervals=SimpleNamespace(quote_interval_s=interval))
+            realtime=SimpleNamespace(
+                intervals=SimpleNamespace(quote_interval_s=interval),
+                adaptive=SimpleNamespace(breaker_cooldown_s=300),
+            )
         ),
     )
 

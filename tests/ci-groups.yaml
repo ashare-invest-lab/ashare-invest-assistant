@@ -201,6 +201,7 @@ tests:
   - {"file": "tests/backend/unit/test_rt_code_invalid.py", "group": "parallel", "keywords": ["fake transport and synthetic rows", "code validation and redacted counts", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_rt_code_invalid_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "mocked HTTPS", "synthetic Q2 quotes"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb221_ingest_realtime.py", "group": "parallel", "keywords": ["fake realtime task and ingest heartbeat gate", "no real PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tb224_realtime_breaker.py", "group": "parallel", "keywords": ["synthetic monotonic clock and current stop reasons", "fake realtime task; no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_s14_m3_realtime_snapshot_offline.py", "group": "parallel", "keywords": ["synthetic replay rows", "quotes_snapshot writer boundary", "socket.connect/create_connection denied", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb213_realtime_read.py", "group": "parallel", "keywords": ["synthetic owner-scoped snapshot rows", "FRESH/STALE and daily close fallback", "no PG/Redis/network"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata only", "no IO"], "unverified": false}
