@@ -200,6 +200,8 @@ def analyze(
             if instrument is None:
                 issues.append("owned_source_security_missing:" + code)
                 continue
+            # P2's factor evidence is for the report. Strategy inputs retain their prior scope.
+            factors = [] if "factor_evidence" in instrument else instrument.get("factors", [])
             result = evaluate_snapshot(
                 conn,
                 user_id=owner,
@@ -210,7 +212,7 @@ def analyze(
                 spec=spec,
                 registry=registry,
                 market_rules=settings.business.market_rules,
-                factors=instrument.get("factors", []),
+                factors=factors,
                 scalars=instrument.get("scalars", []),
                 lots=instrument.get("lots", []),
                 entry=instrument.get("entry"),

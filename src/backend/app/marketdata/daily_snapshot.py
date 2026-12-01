@@ -16,6 +16,11 @@ from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
+from app.features.horizon_adjust_factors import (
+    produce_report_factors,
+    read_report_factors,
+    to_prepare_factors,
+)
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.replay.baseline import manifest_hash
@@ -34,6 +39,10 @@ _CONFLICT_PREFIX = "daily_bar_conflict:"
 
 def _at(day: dt.date, clock: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, clock, BEIJING)
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
 
 
 def _as_str(value: object) -> str | None:
@@ -283,8 +292,8 @@ def build_owned_snapshot(
     instruments: list[dict[str, Any]] = []
     omitted: list[dict[str, str]] = []
     included_dates: list[dt.date] = []
-    if now is None:
-        now = dt.datetime.now(dt.UTC)
+    derive_factors = now is None
+    now = now if now is not None else _utcnow()
     active = active_licence_id(conn, owner, now)
 
     for code in codes:
@@ -345,6 +354,40 @@ def build_owned_snapshot(
     else:
         sessions = []
 
+    if active is not None and sessions:
+        end_of_day = _at(trade_date, dt.time.max)
+        factor_cutoff = min(now, end_of_day)
+        can_produce = derive_factors and now.astimezone(BEIJING).date() == trade_date
+        factor_dates = [dt.date.fromisoformat(day) for day in sessions]
+        for instrument in instruments:
+            code = instrument["security_code"]
+            bundle = read_report_factors(
+                conn, user_id=owner, licence_id=active, code=code,
+                dates=factor_dates, as_of=factor_cutoff,
+            )
+            if bundle is None and can_produce:
+                try:
+                    produce_report_factors(
+                        conn, user_id=owner, licence_id=active, code=code,
+                        dates=factor_dates, as_of=factor_cutoff,
+                    )
+                except ValueError:
+                    # An ambiguous event or missing reference cannot borrow an older package.
+                    continue
+                bundle = read_report_factors(
+                    conn, user_id=owner, licence_id=active, code=code,
+                    dates=factor_dates, as_of=min(_utcnow(), end_of_day),
+                )
+            if bundle is not None and bundle.factors:
+                instrument["factors"] = to_prepare_factors(bundle)
+                instrument["factor_evidence"] = {
+                    "snapshot_sha256": bundle.snapshot_sha256,
+                    "version_ids": sorted({str(row["version_id"]) for row in bundle.factors}),
+                    "dependency_ids": [str(identifier) for identifier in bundle.dependency_ids],
+                    "coverage": bundle.coverage,
+                    "gaps": bundle.gaps,
+                }
+
     items = {
         "schema_version": OWNED_VERSION,
         "trade_date": trade_date.isoformat(),
@@ -364,7 +407,7 @@ def build_owned_snapshot(
             purpose="report",
             items=items,
             hash=digest,
-            created_at=dt.datetime.now(dt.UTC),
+            created_at=_utcnow(),
         )
         .on_conflict_do_nothing(index_elements=[data_snapshots.c.id])
     )
