@@ -62,17 +62,22 @@ describe('T-F68 限制管理页', () => {
   });
 
   it('冷静期缺少未来截止时间时不可提交，补齐后新增项进入列表', async () => {
+    server.use(http.get(`${API}/securities/search`, () => HttpResponse.json({
+      items: [{ security_code: '999993.SH', name: '虚构证券甲' }], master_as_of: '2026-11-21',
+    })));
     const user = userEvent.setup();
     renderPage();
     await screen.findByTestId('restrictions-page');
     fireEvent.mouseDown(screen.getByRole('combobox', { name: '限制类型' }));
     fireEvent.click(await screen.findByText('冷静期', { selector: '.ant-select-item-option-content' }));
     expect(screen.getByTestId('restriction-create')).toBeDisabled();
-    await user.type(screen.getByLabelText('目标 ID'), 'strategy-example-new');
+    await user.type(screen.getByRole('combobox', { name: '目标' }), '虚构证券甲');
+    await user.click(await screen.findByText('虚构证券甲 · 999993.SH'));
+    expect(screen.getByTestId('restriction-create')).toBeDisabled();
     fireEvent.change(screen.getByLabelText('截止时间'), { target: { value: '2099-12-31T23:00' } });
     expect(screen.getByTestId('restriction-create')).toBeEnabled();
     await user.click(screen.getByTestId('restriction-create'));
-    expect(await screen.findByText('strategy-example-new')).toBeInTheDocument();
+    expect(await within(screen.getByTestId('restrictions-table')).findByText('999993.SH')).toBeInTheDocument();
   });
 
   it('删除后默认列表不再显示该行，页面没有把删除说成可交易', async () => {
