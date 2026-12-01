@@ -113,3 +113,15 @@
 | ai.4 | ALIGN、I-B1-5 | #655@748bb825 | I-B1-5 实现未见 PR |
 | ai.5 | #648、I-B1-2、P-LIMITS | #648@e57ac7f0、#654@7b62cb3d、#649@22ff70a8 | — |
 tmux 组的 worktree 在本机仓库 `.worktrees/` 下；恢复后由 ai.1 核对队列从断点续办（t1174）。
+
+## 11. 单列缺项：按文件名在 main@f26db718 找不到的原稿（t1181）
+查找范围：Grok 云端 `/workspace`（含 `/workspace/team` 全部子目录、各工作树）与 `/tmp`（`find -name`）；本地仓库 `git log --all -- '*baseline.md' '*quote-time.md' '*MAIRUI-API-FULL-AUDIT*'`、`git log --all --diff-filter=DR --name-status`（删除/改名，无命中）、`git log --all -S 'PW-D1-546-ACCEPT-RO'`（命中 2 个提交）、`git grep` origin/main。
+
+| 文件 | 确切去向 | Git 固定引用 | 状态 |
+|---|---|---|---|
+| `baseline.md`（全名 PW-D1-546-ACCEPT-RO.baseline.md，11-30 产品基线，ai.0） | 从未单独入 Git。原件在用户机 `<团队目录>/cli-queue/done/`；云端副本 `reports/G-OPS-D1-doc-evidence-inputs/` 与工作树 `wt-ops-G-OPS-D1-doc-evidence/inputs/`（两份内容一致，6976 字节） | 结论入草稿 PR #548 `docs/D1-doc-handoff`@c8f6019481e9512fc0f7e0f08f4b2f4df98ac9b2 的 `docs/handover/START-HERE.md` 第 73–74 行（提交 eb00c66e）；#547@01df597b 已关闭未合 | 已入 Git（脱敏正文）：[product-baseline-quote-time.md](product-baseline-quote-time.md) §1 |
+| `quote-time.md`（全名 PW-D1-546-ACCEPT-RO.quote-time.md，报价时点，ai.4） | 同上（577 字节，结论「实际报价时点未取得」）；附打码截图在云端 G-DATA-1128 目录，不入库 | #548@c8f60194 `docs/handover/START-HERE.md` 第 75 行 | 已入 Git（脱敏正文）：[product-baseline-quote-time.md](product-baseline-quote-time.md) §2 |
+| `MAIRUI-API-FULL-AUDIT-1201.md`（麦蕊 246 接口全量审计，808 行） | 从未入 Git；云端 `reports/` 与 `outbox/` 两份一致。#650 方案第 9 行以云端路径引用它 | 结论被 main@f26db718 `docs/plan/MAIRUI-GAP-INTEGRATION-PLAN.md` 复核采用 | 已入 Git（脱敏全文）：[mairui-api-audit-1201.md](mairui-api-audit-1201.md)（删官网链接、证书占位、套餐日期） |
+| 审计抓取页 `/workspace/mairui-audit/`（官网 8 个文档页 HTML 与解析结果 apis.json） | 仅云端 | — | 尚缺：官网公开页面，可重新抓取；#650 附录 A 的「chk_*.html#api-N」引用离线后不可打开，以官网同名 api 编号代替 |
+| 策略四栏表（G-STRAT-DATA-MATRIX） | 草稿 PR | [#638](https://github.com/ashare-invest-lab/ashare-invest-assistant/pull/638) `strat/data-matrix`@562f4eaba2b9ccb4a356e2748c4c5a700e119aba | 已入 Git（草稿，未合） |
+| 失佚 | 无：以上三份原稿均已找到 | — | — |

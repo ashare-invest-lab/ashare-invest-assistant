@@ -1,16 +1,18 @@
+> 入库说明（编排者）：本文为运维席 HANDOVER-OPS-1202 说明原文，随模板入库。原文引用的 runbook.md、queries.md、coverage.md、templates/SCAN.md 在交付时运维尚未写出，链接已改指 Git 中实际交付物：交割与续批/硬停 → [05-ops-handoff.md](../../05-ops-handoff.md) 与 [../README.md](../README.md)；只读命令 → [../README.md](../README.md) §3 的四份 SQL；首段覆盖 → [../04-gaps-first-segment.sql](../04-gaps-first-segment.sql)（逐日最新覆盖数等运维席提供）；脱敏扫描 → [SCAN.md](SCAN.md)；MANIFEST → [../MANIFEST.md](../MANIFEST.md)。文中「templates/」即本目录。
+
 # 全市场麦蕊日线补采交接（HANDOVER-OPS-1202）
 
 让滚动补采在 Grok 不在线时也能由接手席按同一出口、同一账本续跑。本目录只含说明与脱敏模板，**不改原脚本、不推 PR、不入队、不外呼**。
 
-版本（本机实测，北京 2026-12-02）：仓库 HEAD `f26db718` + 本机 `ingest.py` sha8 `12a4482c`。完整哈希与脚本 sha256 见 [MANIFEST.md](MANIFEST.md)。
+版本（本机实测，北京 2026-12-02）：仓库 HEAD `f26db718` + 本机 `ingest.py` sha8 `12a4482c`。完整哈希与脚本 sha256 见 [MANIFEST.md](../MANIFEST.md)。
 
 ## 接手先看
 
 1. 唯一发送席是用户机 WSL 上的**一个** `rollq` 进程（`flock` 持 `roll.lock`），经 ingest 容器的 `single_egress` 顾问锁出网。禁止第二出口。
 2. 实发数一律以已结算账本 `sum(stats.settled)`（按 tag 汇总）为准，**不要用 reserved−1**。在途批会出现 reserved 递增而 settled=0，属批末落库设计。
-3. 网络错误（非 103/429）由系统按同一 tag 自动续跑；103/429、错误率>5%、截断、告警 11–17 为硬停。详见 [runbook.md](runbook.md)。
-4. 只读核对命令见 [queries.md](queries.md)；首段 13 个交易日覆盖见 [coverage.md](coverage.md)。
-5. 交割步骤（停滚动进程 → 核在途为零 → 移交锁与状态 → 接手方重启）见 runbook「唯一发送席交割」。**本单未执行交割停批。**
+3. 网络错误（非 103/429）由系统按同一 tag 自动续跑；103/429、错误率>5%、截断、告警 11–17 为硬停。详见 [runbook.md](../../05-ops-handoff.md)。
+4. 只读核对命令见 [queries.md](../README.md)；首段 13 个交易日覆盖见 [coverage.md](../04-gaps-first-segment.sql)。
+5. 交割步骤（停滚动进程 → 核在途为零 → 移交锁与状态 → 接手方重启）见 05-ops-handoff.md §5–§7 与 ../README.md §5–§6「唯一发送席交割」。**本单未执行交割停批。**
 
 ## 环境变量（模板必设，勿写入个人用户路径或许可明文）
 
@@ -39,7 +41,7 @@
 
 - se1 抽核（SYNC-615，北京 2026-12-02 04:31）：`reports/G-OPS-SYNC-615.md`、`reports/FM1127-B1-health-t1170.md`「## t1172」③。结论：UUID/密钥/证书/用户标识 0，仅脱敏代码回显；se1 文件 sha8 `2b8812c7`（本机=容器）。本单未再跑 se1（避免误外呼）。
 - 7 项告警：`templates/tests/mon-selftest.sh` 伪造输入 30/30 通过（见 health 报告「## t1175 接续」②）。真实故障注入未做，标「逻辑已验证，实战未验证」。
-- 模板脱敏扫描：见 [templates/SCAN.md](templates/SCAN.md)。
+- 模板脱敏扫描：见 [templates/SCAN.md](SCAN.md)。
 
 ## 本单约束与工具
 
