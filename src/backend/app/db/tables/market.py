@@ -551,6 +551,134 @@ fund_flows = Table(
     comment="hypertable（trade_date，chunk 1 年）",
 )
 
+
+def _reader_version_evidence(
+    table: str, available: str
+) -> tuple[Column[Any] | CheckConstraint | ForeignKeyConstraint, ...]:
+    return (
+        txt("source", nullable=False),
+        uuid_col("source_licence_id", nullable=False),
+        integer("revision", nullable=False),
+        jsonb("payload", nullable=False),
+        txt("payload_hash", nullable=False),
+        ts("first_seen_at", nullable=False),
+        ts("fetched_at", nullable=False),
+        ts("ingested_at", nullable=False),
+        ts(available, nullable=False),
+        uuid_col("batch_id", nullable=False),
+        uuid_col("receipt_id", nullable=False),
+        txt("observation_key", nullable=False),
+        ForeignKeyConstraint(
+            ["source_licence_id"],
+            ["app.user_data_licences.id"],
+            ondelete="RESTRICT",
+            name=f"fk_{table}_licence",
+        ),
+        CheckConstraint("source = 'mairui'", name="source"),
+        CheckConstraint("revision > 0", name="revision_positive"),
+        CheckConstraint("payload_hash ~ '^[0-9a-f]{64}$'", name="payload_hash"),
+        CheckConstraint(
+            "first_seen_at <= fetched_at AND fetched_at <= ingested_at "
+            f"AND ingested_at <= {available}",
+            name="time_order",
+        ),
+    )
+
+
+_READER_VERSION_OWNER = ("source", "source_licence_id")
+_FINANCIAL_VERSION_KEY = (
+    *_READER_VERSION_OWNER,
+    "issuer_id",
+    "security_class",
+    "report_type",
+    "period_end",
+)
+
+fund_flow_versions = Table(
+    "fund_flow_versions",
+    metadata,
+    *_reader_version_evidence("fund_flow_versions", "available_at"),
+    txt("code", nullable=False),
+    day("trade_date", nullable=False),
+    num("amount"),
+    num("main_net"),
+    num("super_large_net"),
+    num("large_net"),
+    num("medium_net"),
+    num("small_net"),
+    num("main_net_pct"),
+    boolean("is_final", nullable=False),
+    boolean("is_suspended", nullable=False),
+    boolean("is_correction", nullable=False),
+    uuid_col("finality_receipt_id"),
+    PrimaryKeyConstraint(*_READER_VERSION_OWNER, "code", "trade_date", "revision"),
+    CheckConstraint(
+        "jsonb_typeof(payload) = 'object' AND payload <> '{}'::jsonb", name="payload_object"
+    ),
+    CheckConstraint("NOT is_final OR finality_receipt_id IS NOT NULL", name="finality_receipt"),
+    CheckConstraint("NOT is_correction OR is_final", name="correction_final"),
+    schema=MARKET,
+)
+Index(
+    "ix_fund_flow_versions_read",
+    fund_flow_versions.c.source,
+    fund_flow_versions.c.source_licence_id,
+    fund_flow_versions.c.code,
+    fund_flow_versions.c.trade_date.desc(),
+    fund_flow_versions.c.available_at.desc(),
+    fund_flow_versions.c.revision.desc(),
+)
+
+financial_report_versions = Table(
+    "financial_report_versions",
+    metadata,
+    *_reader_version_evidence("financial_report_versions", "available_from"),
+    uuid_col("id", nullable=False),
+    txt("code", nullable=False),
+    txt("issuer_id", nullable=False),
+    txt("security_class", nullable=False),
+    txt("report_type", nullable=False),
+    day("period_end", nullable=False),
+    txt("report_period", nullable=False),
+    day("announce_date", nullable=False),
+    boolean("is_restated", nullable=False),
+    uuid_col("supersedes_id"),
+    txt("currency"),
+    txt("amount_unit"),
+    txt("accounting_basis_id"),
+    txt("consolidation_scope_basis"),
+    txt("restatement_chain_id"),
+    PrimaryKeyConstraint(*_FINANCIAL_VERSION_KEY, "revision"),
+    UniqueConstraint("id"),
+    UniqueConstraint(
+        *_FINANCIAL_VERSION_KEY, "id", name="uq_financial_report_versions_business_id"
+    ),
+    ForeignKeyConstraint(
+        [*_FINANCIAL_VERSION_KEY, "supersedes_id"],
+        [
+            f"market.financial_report_versions.{column}"
+            for column in (*_FINANCIAL_VERSION_KEY, "id")
+        ],
+        name="fk_financial_report_versions_supersedes",
+    ),
+    one_of("report_type", ["balance", "income", "cashflow", "pershareindex"]),
+    one_of("report_period", ["q1", "h1", "q3", "fy"]),
+    CheckConstraint("announce_date > period_end", name="announce_date"),
+    CheckConstraint("jsonb_typeof(payload) = 'object'", name="payload_object"),
+    CheckConstraint("NOT is_restated OR supersedes_id IS NOT NULL", name="restatement_supersedes"),
+    schema=MARKET,
+)
+Index(
+    "ix_financial_report_versions_read",
+    financial_report_versions.c.source,
+    financial_report_versions.c.source_licence_id,
+    financial_report_versions.c.code,
+    financial_report_versions.c.report_type,
+    financial_report_versions.c.period_end.desc(),
+    financial_report_versions.c.available_from.desc(),
+    financial_report_versions.c.revision.desc(),
+)
+
 factor_values = Table(
     "factor_values",
     metadata,
