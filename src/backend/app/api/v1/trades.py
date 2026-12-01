@@ -28,7 +28,7 @@ from app.config import Settings
 from app.db.tables.accounts import import_rows, trades
 from app.db.tables.market import securities
 from app.domain import trades as dtr
-from app.importing.pipeline import rebuild_holdings
+from app.importing.pipeline import lock_holdings_account, rebuild_holdings
 from app.importing.preview import infer_market
 from app.schemas.enums import TradeSide
 
@@ -352,14 +352,16 @@ def create_trade(
 
     def _do() -> tuple[int, Any]:
         new_id = uuid.uuid4()
-        now = dt.datetime.now(dt.UTC)
         with engine.begin() as conn:
             owned_account(conn, auth, body.account_id)
+            lock_holdings_account(conn, body.account_id)
+            now = dt.datetime.now(dt.UTC)
             code = normalize_code(conn, body.security_code)
             if body.corrects_trade_id is not None:
-                orig = _owned_trade(conn, auth, body.corrects_trade_id, lock=True)
+                orig = _owned_trade(conn, auth, body.corrects_trade_id)
                 if orig.account_id != body.account_id:
                     raise _bad("corrects_trade_id", "account_mismatch")
+                orig = _owned_trade(conn, auth, body.corrects_trade_id, lock=True)
                 dtr.ensure_voidable(orig.voided_at)
                 conn.execute(
                     update(trades)
@@ -430,6 +432,8 @@ def void_trade(
     )
     reason = dtr.validate_void_reason(body.reason)
     with engine.begin() as conn:
+        account_id = _owned_trade(conn, auth, trade_id).account_id
+        lock_holdings_account(conn, account_id)
         row = _owned_trade(conn, auth, trade_id, lock=True)
         dtr.ensure_voidable(row.voided_at)
         conn.execute(

@@ -259,6 +259,7 @@ holdings = Table(
     Column("avg_cost", PRICE8),  # 0014：摊薄成本价，应用层量化到 8 位小数
     money("realized_pnl"),
     ts("last_trade_at"),
+    ts("retired_at"),
     ts("rebuilt_at"),
     uuid_col("rebuild_batch_id"),
     PrimaryKeyConstraint("account_id", "security_code"),

@@ -3,7 +3,7 @@
 输入来源（``horizon_classifier.yaml`` ``features``）：
 
 - ``profile.*``：最新一版 ``user_profiles``（未填写 → null → 画像类 hint 规则跳过）。
-- ``user.has_position``：该用户任一账户 ``holdings.quantity > 0``；``user.has_t_trades``：有同日
+- ``user.has_position``：该用户任一账户有未退役的正仓；``user.has_t_trades``：有同日
   买卖（未作废成交）；无任何成交时为 null。``user.avg_holding_days``：持有期口径待 plan 第 9 节
   （交易日 FIFO 配对）确认，暂为 null（null 只是不计分，不触发数据不足）。
 - ``sec.type`` / ``sec.board``：无历史版本证据，保留 null 并记录 gap。
@@ -23,7 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Connection, and_, exists, func, select
+from sqlalchemy import Connection, and_, case, exists, func, select
 from sqlalchemy.orm import aliased
 
 from app.auth.service import bj, latest_profile
@@ -124,16 +124,33 @@ def collect(
     n_trades, last_trade = conn.execute(
         select(func.count(), func.max(trades.c.created_at)).where(live)
     ).one()
-    held = conn.execute(
-        select(func.max(holdings.c.rebuilt_at), func.count().filter(holdings.c.quantity > 0)).where(
+    visible_holding = holdings.c.retired_at.is_(None) & (holdings.c.rebuilt_at <= as_of)
+    visible_position = visible_holding & (holdings.c.quantity > 0)
+    missing_version = (
+        (holdings.c.retired_at > as_of)
+        | (holdings.c.rebuilt_at > as_of)
+        | holdings.c.rebuilt_at.is_(None)
+    )
+    # A visible positive proves existence even with missing versions in other accounts.
+    evidence_at = func.coalesce(
+        func.max(holdings.c.rebuilt_at).filter(visible_position),
+        case(
+            (
+                func.count().filter(missing_version) == 0,
+                func.max(holdings.c.rebuilt_at).filter(visible_holding),
+            )
+        ),
+    )
+    rebuilt_at, position_count = conn.execute(
+        select(evidence_at, func.count().filter(visible_position)).where(
             holdings.c.account_id.in_(acc_ids),
             holdings.c.security_code == code,
         )
     ).one()
-    if "user.has_position" in vals and held[0] is not None and held[0] <= as_of:
-        vals["user.has_position"] = bool(held[1])
+    if "user.has_position" in vals and rebuilt_at is not None and rebuilt_at <= as_of:
+        vals["user.has_position"] = bool(position_count)
         srcs["user.has_position"] = _src(
-            "user.has_position", bool(held[1]), "user_import", held[0], now
+            "user.has_position", bool(position_count), "user_import", rebuilt_at, now
         )
     if "user.has_t_trades" in vals and n_trades:
         other = aliased(trades)

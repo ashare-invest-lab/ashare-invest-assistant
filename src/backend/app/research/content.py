@@ -240,7 +240,10 @@ def _fit(
             select(func.sum(holdings.c.quantity), func.max(holdings.c.rebuilt_at)).where(
                 holdings.c.account_id.in_(acc_ids),
                 holdings.c.security_code == code,
+                holdings.c.retired_at.is_(None),
                 holdings.c.quantity > 0,
+                holdings.c.rebuilt_at.is_not(None),
+                holdings.c.rebuilt_at <= as_of,
             )
         ).one()
         if qty:

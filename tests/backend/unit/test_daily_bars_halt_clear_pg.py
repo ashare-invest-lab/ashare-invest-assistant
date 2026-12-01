@@ -939,7 +939,7 @@ def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
 ) -> None:
     db = roundtrip_db.engine
     with db.begin() as conn:
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0046"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0048"
         owner = _seed_user(conn)
         target = _seed_intent(conn, owner, 0, status="halted")
         frozen = _seed_intent(conn, owner, 1)
@@ -982,7 +982,7 @@ def test_downgrade_preserves_audits_and_reupgrade_restores_functions(
     roundtrip_db.apply_grants()
     roundtrip_db.migrate("head")
     with db.begin() as conn:
-        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0046"
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0048"
         assert retained(conn) == before
         for table, rows in zip((AUDIT, FREEZE, RELATCH_AUDIT), before, strict=True):
             _assert_append_only(conn, table, rows[0].id)

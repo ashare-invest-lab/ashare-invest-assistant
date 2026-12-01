@@ -429,16 +429,26 @@ def test_trade_confirm_and_revert(case):
     bid = UUID(path.rsplit("/", 1)[1])
     trade = select(trades.c.voided_at, trades.c.void_reason).filter_by(import_batch_id=bid)
     event = select(account_events.c.id).filter_by(import_batch_id=bid)
-    position = select(holdings.c.quantity).filter_by(account_id=UUID(account))
+    position = select(holdings).filter_by(account_id=UUID(account))
+    current = position.where(holdings.c.retired_at.is_(None), holdings.c.quantity > 0)
     assert conn.execute(trade).one().voided_at is None
     assert conn.execute(event).one()
-    assert conn.execute(position).scalar_one() == 150
+    active = conn.execute(current).one()
+    assert active.quantity == 150
+    assert active.rebuild_batch_id == bid
     assert call("POST", path + "/revert")["status"] == "reverted"
     voided = conn.execute(trade).one()
     assert voided.voided_at is not None
     assert voided.void_reason == f"batch_reverted:{bid}"
     assert conn.execute(event).first() is None
-    assert conn.execute(position).first() is None
+    retired = conn.execute(position).one()
+    assert retired.retired_at == retired.rebuilt_at >= active.rebuilt_at
+    assert retired.rebuild_batch_id == bid
+    fields = ("quantity", "avg_cost", "realized_pnl", "last_trade_at")
+    assert tuple(retired._mapping[key] for key in fields) == tuple(
+        active._mapping[key] for key in fields
+    )
+    assert conn.execute(current).first() is None
 
 
 def test_positions_reject_coverage_acknowledgement(case):

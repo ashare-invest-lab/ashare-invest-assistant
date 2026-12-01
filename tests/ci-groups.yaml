@@ -38,6 +38,7 @@ tests:
   - {"file": "tests/backend/api_app/test_delete_user_data_cli_t_t24.py", "group": "serial_pg", "keywords": ["roles/cli->_t23.authdb->pg_url", "psycopg.connect", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_errors_and_validation.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "fake routes"], "unverified": false}
   - {"file": "tests/backend/api_app/test_health.py", "group": "serial_pg", "keywords": ["psycopg AsyncConnection actual negative probe on closed port", "Redis actual negative probe", "other cases monkeypatch"], "unverified": false}
+  - {"file": "tests/backend/api_app/test_holdings_retire.py", "group": "serial_pg", "keywords": ["authdb->pg_url", "redis_url", "synthetic holdings and ledger", "threads"], "unverified": false}
   - {"file": "tests/backend/api_app/test_horizon_t_b30a_acceptance.py", "group": "serial_pg", "keywords": ["hz->_t25d.session/sql->authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_http_diagnostics.py", "group": "parallel", "keywords": ["fake HTTP responses", "monkeypatch", "subprocess child under tmp_path"], "unverified": false}
   - {"file": "tests/backend/api_app/test_integration_t_t25c.py", "group": "serial_pg", "keywords": ["_t24.roles/cli/session->authdb->pg_url", "redis_url", "docker"], "unverified": false}
@@ -215,6 +216,9 @@ tests:
   - {"file": "tests/backend/unit/test_tb213_realtime_read.py", "group": "parallel", "keywords": ["synthetic owner-scoped snapshot rows", "FRESH/STALE and daily close fallback", "no PG/Redis/network"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata only", "no IO"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "CREATE DATABASE per test", "alembic upgrade"], "unverified": false}
+  - {"file": "src/backend/tests/test_readers_4_purge_compat_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "guarded disposable PostgreSQL", "purge roles and deferred constraints"], "unverified": false}
+  - {"file": "src/backend/tests/test_readers_4_versions_migration_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata only", "no IO"], "unverified": false}
+  - {"file": "src/backend/tests/test_readers_4_versions_migration_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated CREATE DATABASE", "alembic upgrade and downgrade"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1b_completion_evidence_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata and purge wiring", "no IO"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1b_completion_evidence_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "CREATE DATABASE per test", "synthetic evidence"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt110_reviews_v1_v4.py", "group": "parallel", "keywords": ["in-memory fake Engine/Connection", "network denied", "synthetic UUID/security code", "no PG/Redis/docker/network"], "unverified": false}
