@@ -5,7 +5,7 @@
     - 后端：`aggregates/service.today`、`aggregates/models.Today`、`reports/service.build`、`workers/daily`（analyze）、`marketdata/daily_snapshot.daily_bars_ready` 与 `build_owned_snapshot`；
     - 前端：`pages/today/TodayPage`、`api/queries.useToday` 与 `useDailyReport`。
   - 日 K 口径见 `docs/contracts/daily-snapshot-from-bars.md`（docs/T-A128=f8aeef0）。
-- 范围：P2N 闭环第 3 环。只规定前端展示；**后端不加接口、不改字段**。
+- 范围：P2N 闭环第 3 环。只规定前端展示；**后端不加接口、不改字段**。（账户对账 `diff_types` 的登记见 `api-contract`，不在本空态契约的后端改动范围内。）
 
 ## 1. 数据来源（裁定）
 
@@ -122,7 +122,7 @@
 ```ts
 // GET /today
 { server_time: "2026-11-10T10:40:00Z", trade_date: "2026-11-10", session: "closed",
-  reconciliation: { status: "matched", as_of: null, diff_count: 0, important_count: 0 },
+  reconciliation: { status: "matched", as_of: null, diff_count: 0, important_count: 0, diff_types: [] },
   daily_report: { date: "2026-11-10", status: "ready" },
   focus: { items: [{ security_code: "000001.SZ", name: "示例甲", security_type: "stock", holding: { weight_pct: "12.5" }, suggestion: null }], more: false },
   data_gaps: { items: [], more: false }, gaps: [] /* 其余块为空块 */ }
@@ -130,6 +130,8 @@
 { date: "2026-11-10", account: null,
   gaps: [{ key: "pipeline.daily_bars_missing:000002.SZ", reason: "no_source", message: "…" }] }
 ```
+
+可选字段 `diff_types` 的形状与缺省语义以 `docs/api-contract.md` §5.3 为准；旧档投影的 `[]` 不得当成当时无差异。
 
 **用例**（共 16 条）：
 1. Given `reconciliation.status` 为 not_imported，focus 中没有持仓 / When 渲染 / Then 状态条显示「还没有导入持仓…」，并有指向 /portfolio/import 的「导入交割单」，不请求日报。
