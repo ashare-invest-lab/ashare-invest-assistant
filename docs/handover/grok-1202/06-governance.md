@@ -33,7 +33,7 @@
 - secret 扫描两种事件：pull_request 事件只扫本 PR 范围（range）；push 事件扫**全历史**，会被任一远端分支中的历史命中拖红（见 §5）。mergeq 对「push 全历史扫描红」已裁定豁免。
 ### 4.2 审核批准
 - 审核席在 PR 评论贴一行无条件批准：「可合入 @<head 短哈希 7–40 位>（编排者）」；评论须晚于当前 head 的首个 workflow 时间，作者在白名单内；含「如果/待/若/是否/？」等条件词无效；之后出现「不可合入/退回/撤销」视为撤销。
-- 净增 >800 行：提醒加看，需「豁免800 @sha」评论或 size-exempt 标签（TEAM-RULES §11-15 13:05 MST）。
+- 净增 >800 行：**只提醒审查人加看，不需要豁免，也不因行数退回或拦截**。现行常驻队列 `/workspace/team/rules/merge-approved.sh`（sha256 前缀 `209e477dc99b`，由 `mergeq.sh`〔`933a14e1f304`〕第 235 行调用）在净增超过 800 时只向 stderr 输出 `SIZE-NOTE … 提醒审查人加看`，照常返回 head sha 放行（脚本第 65–78 行；其中「豁免：…」字段只是记录有无 size-exempt 标签或「豁免800」评论，不影响放行）。规则出处 [AGENTS.md@f26db718](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/AGENTS.md) 第 16 行：「净增超过 800 行只提醒审查人加看，不再单纯按行数退回或先拆」；「豁免800 @短哈希」只用于 mergeq 门禁改完前的过渡期，现已不需要（总管理员 t1187 核定；旧口径「需豁免800 或 size-exempt 标签」〔TEAM-RULES §11-15 13:05 MST〕作废）。超 800 的 PR 按正常独立审查和 CI 后交队列。
 - 校验脚本：[deploy/mergeq/merge-approved.sh](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/deploy/mergeq/merge-approved.sh)（与云端规则目录同名脚本 sha 一致）。用法：`GH_REPO=<仓库> bash merge-approved.sh <PR号>`，rc=0 并输出 SHA 即批准有效，rc=1 未批准，rc=2 内部错误。
 ### 4.3 mergeq（自动合入队列）
 - 脚本：[deploy/mergeq/mergeq.sh](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/deploy/mergeq/mergeq.sh)、[deploy/mergeq/mergeq-stall.sh](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/deploy/mergeq/mergeq-stall.sh)、说明 [deploy/mergeq/README.md](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/f26db7183e178ae6b1353ad0c2f88fd2de8c1c06/deploy/mergeq/README.md)。
