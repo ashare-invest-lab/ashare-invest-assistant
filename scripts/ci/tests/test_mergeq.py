@@ -13,6 +13,9 @@ REPO = Path(__file__).resolve().parents[3]
 MERGEQ = REPO / "deploy/mergeq/mergeq.sh"
 MERGE_APPROVED = REPO / "deploy/mergeq/merge-approved.sh"
 STALL = REPO / "deploy/mergeq/mergeq-stall.sh"
+MAIN_SHA = "abcdef0123456789abcdef0123456789abcdef01"
+HEAD_12, HEAD_13, HEAD_14 = "12" * 20, "13" * 20, "14" * 20
+PR_HEADS = {"12": HEAD_12, "13": HEAD_13, "14": HEAD_14}
 
 
 def require_tools() -> None:
@@ -26,10 +29,30 @@ def make_gh(path: Path, mode: str = "empty") -> None:
 mode="${{FAKE_GH_MODE:-{mode}}}"
 fail_on="${{FAKE_GH_FAIL_ON:-}}"
 hang_on="${{FAKE_GH_HANG_ON:-}}"
+empty_object='{{}}'
 printf '%s\\n' "$*" >>"$MQ_RT/gh-calls"
 if {{ [ "$mode" = fail ] || [ -n "$fail_on" ]; }} && {{ [ -z "$fail_on" ] || [[ "$*" == *"$fail_on"* ]]; }}; then echo boom >&2; exit 7; fi
 if [ "$mode" = hang ] || {{ [ -n "$hang_on" ] && [[ "$*" == *"$hang_on"* ]]; }}; then sleep "${{FAKE_GH_SLEEP:-5}}"; exit 0; fi
 case "$*" in
+  "api repos/"*"/compare/"*)
+    pair="${{2##*/}}"
+    base="${{pair%%...*}}"
+    result=$(jq -r --arg pair "$pair" '.[$pair] // "non-ancestor"' <<<"${{FAKE_COMPARE:-$empty_object}}")
+    case "$result" in
+      ancestor) merge_base="$base" ;;
+      non-ancestor) merge_base="{MAIN_SHA}" ;;
+      fail) echo boom >&2; exit 7 ;;
+      timeout) sleep 2; exit 0 ;;
+      missing-fields) printf '{{"base_commit":{{"sha":"%s"}}}}\\n' "$base"; exit 0 ;;
+      wrong-base) printf '{{"base_commit":{{"sha":"{MAIN_SHA}"}}, "merge_base_commit":{{"sha":"%s"}}}}\\n' "$base"; exit 0 ;;
+      *) exit 1 ;;
+    esac
+    printf '{{"base_commit":{{"sha":"%s"}},"merge_base_commit":{{"sha":"%s"}}}}\\n' "$base" "$merge_base"
+    ;;
+  "pr merge "*)
+    if [[ " ${{FAKE_MERGE_FAIL_PRS:-}} " == *" $3 "* ]]; then echo boom >&2; exit 7; fi
+    printf '{{}}\\n'
+    ;;
   *"api repos/"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
   "run list "*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed %s\\n' "${{FAKE_MAIN_CI:-success}}" ;;
   "pr list "*)
@@ -39,8 +62,8 @@ case "$*" in
       printf '%s\\n' "${{FAKE_PR_LIST:-[]}}"
     fi
     ;;
-  "pr view 12 "*"mergeCommit"*|"pr view 13 "*"mergeCommit"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
-  "pr view 12 "*|"pr view 13 "*)
+  "pr view 12 "*"mergeCommit"*|"pr view 13 "*"mergeCommit"*|"pr view 14 "*"mergeCommit"*) printf '{MAIN_SHA}\\n' ;;
+  "pr view 12 "*|"pr view 13 "*|"pr view 14 "*)
     mergeable="${{FAKE_MERGEABLE:-MERGEABLE}}"
     if [ "$3" = 12 ]; then
       if [ -f "$MQ_RT/pr-view-12" ]; then
@@ -56,8 +79,14 @@ case "$*" in
     file="src/a.py"
     if [ "${{FAKE_FILES:-sensitive}}" = sensitive ]; then file="deploy/env/.env"; fi
     statusCheckRollup='[{{"name":"ci","conclusion":"SUCCESS"}}]'
-    printf '{{"baseRefName":"main","isDraft":false,"mergeable":"%s","statusCheckRollup":%s,"files":[{{"path":"%s"}}],"headRefName":"x"}}\\n' \\
-      "$mergeable" "${{FAKE_STATUS_CHECK_ROLLUP:-$statusCheckRollup}}" "$file"
+    round=$(grep -c '^pr list ' "$MQ_RT/gh-calls")
+    jq -n --arg n "$3" --arg round "$round" --arg mergeable "$mergeable" --arg file "$file" \\
+      --argjson checks "${{FAKE_STATUS_CHECK_ROLLUP:-$statusCheckRollup}}" \\
+      --argjson heads '{json.dumps(PR_HEADS)}' --argjson views "${{FAKE_PR_VIEWS:-$empty_object}}" '
+      {{baseRefName:"main", headRefName:("feature-" + $n), headRefOid:$heads[$n],
+        isCrossRepository:false, isDraft:false, mergeable:$mergeable,
+        statusCheckRollup:$checks, files:[{{path:$file}}]}}
+      + ($views[$n] // {{}}) + ($views[$round + ":" + $n] // {{}})'
     ;;
   *) printf '{{}}\\n' ;;
 esac
@@ -69,17 +98,28 @@ def run(cmd, env, timeout=30):
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def run_merge_case(tmp_path: Path, fail_on: str = "", *, with_gate: bool = True, **overrides):
+def run_merge_case(
+    tmp_path: Path, fail_on: str = "", *, with_gate: bool = True,
+    priority: str = "", compare=None, views=None, gate_heads=None, **overrides,
+):
     app, bindir, rt = tmp_path / "app", tmp_path / "bin", tmp_path / "runtime"
     app.mkdir(); bindir.mkdir(); rt.mkdir()
     shutil.copy2(MERGEQ, app / "mergeq.sh")
     if with_gate:
-        (app / "merge-approved.sh").write_text("#!/bin/bash\nexit 0\n")
+        (app / "merge-approved.sh").write_text(f"""#!/bin/bash
+if [ "$1" = "${{FAKE_GATE_REJECT_PR:-}}" ]; then exit 1; fi
+jq -nr --arg n "$1" --argjson heads '{json.dumps(gate_heads or {})}' \
+  --argjson defaults '{json.dumps(PR_HEADS)}' '$heads[$n] // $defaults[$n]'
+""")
         (app / "merge-approved.sh").chmod(0o755)
+    if priority:
+        (rt / "mergeq.priority").write_text(priority)
     make_gh(bindir / "gh")
     env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GH_REPO": "test/example", "MQ_RT": str(rt), "MQ_GH_TIMEOUT": "1", "MQ_SLEEP": "0", "MQ_ONCE": "1", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
     if fail_on:
         env["FAKE_GH_FAIL_ON"] = fail_on
+    env["FAKE_COMPARE"] = json.dumps(compare or {})
+    env["FAKE_PR_VIEWS"] = json.dumps(views or {})
     env["MQ_UNKNOWN_RETRY_SLEEP"] = "0"
     env.update(overrides)
     return run(["bash", str(app / "mergeq.sh")], env), rt
@@ -204,6 +244,276 @@ def test_merge_failure_continues_to_next_pr(tmp_path: Path) -> None:
     assert [call.split()[2] for call in calls if call.startswith("pr merge ")] == ["12", "13"]
 
 
+def test_merge_failure_skips_stacked_pr_with_main_base(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13",
+        compare={f"{HEAD_12}...{HEAD_13}": "ancestor"},
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 跳过：依赖 #12 merge 失败" in log and "MERGED #13" not in log
+    assert "检查未过 1 个" in log
+    calls = (rt / "gh-calls").read_text()
+    assert f"/compare/{HEAD_12}...{MAIN_SHA}" in calls and "pr merge 13 " not in calls
+    assert "阶段=sleep 说明=本轮结束 merged=0" in (rt / "mergeq.heartbeat").read_text()
+
+
+@pytest.mark.parametrize(
+    ("listed", "cross_repository", "depends"),
+    [(True, False, True), (True, True, False), (True, None, False), (False, False, False)],
+)
+def test_merge_failure_skips_pr_with_failed_head_as_base(
+    tmp_path: Path, listed: bool, cross_repository: bool | None, depends: bool,
+) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13" if listed else "12",
+        views={"12": {"isCrossRepository": cross_repository}, "13": {"baseRefName": "feature-12"}},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert "pr list -R test/example --state open --base main " in calls
+    assert "pr merge 13 " not in calls and "/compare/" not in calls
+    assert ("pr view 13 " in calls) == listed
+    reasons = [
+        line.split("跳过：", 1)[1] for line in (rt / "mergeq.log").read_text().splitlines()
+        if "#13 跳过：" in line
+    ]
+    expected = "base=feature-12/依赖 #12 merge 失败" if depends else "base=feature-12"
+    assert reasons == ([expected] if listed else [])
+
+
+@pytest.mark.parametrize("stacked_14", [False, True])
+def test_merge_failure_skips_downstream_and_merges_independent_priority_pr(
+    tmp_path: Path, stacked_14: bool,
+) -> None:
+    require_tools()
+    compare = {f"{HEAD_12}...{HEAD_13}": "ancestor"}
+    if stacked_14:
+        compare[f"{HEAD_12}...{HEAD_14}"] = "ancestor"
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13\n14",
+        priority="12\n14\n13\n" if stacked_14 else "12\n13\n14\n", compare=compare,
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 跳过：依赖 #12 merge 失败" in log and "MERGED #13" not in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    merges = [call.split()[2] for call in calls if call.startswith("pr merge ")]
+    heartbeat = (rt / "mergeq.heartbeat").read_text()
+    if stacked_14:
+        assert merges == ["12"] and "#14 跳过：依赖 #12 merge 失败" in log
+        assert "阶段=sleep 说明=本轮结束 merged=0" in heartbeat
+        assert sum(f"/compare/{HEAD_12}...{MAIN_SHA}" in call for call in calls) == 1
+    else:
+        assert merges == ["12", "14"] and "MERGED #14 -> abcdef0" in log
+        assert "阶段=sleep 说明=本轮结束 merged=1" in heartbeat
+
+
+def test_merge_failure_continues_to_unstacked_pr_touching_same_file(tmp_path: Path) -> None:
+    require_tools()
+    files = [{"path": "src/a.py"}]
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13",
+        views={"12": {"files": files}, "13": {"files": files}},
+        compare={f"{HEAD_12}...{HEAD_13}": "non-ancestor"},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert calls.index("pr merge 12 ") < calls.index(f"/compare/{HEAD_12}...{HEAD_13}") < calls.index("pr merge 13 ")
+    log = (rt / "mergeq.log").read_text()
+    assert "MERGED #13 -> abcdef0" in log and "#13 跳过：" not in log
+
+
+@pytest.mark.parametrize(
+    ("compare_result", "fault"),
+    [("fail", "GH-FAIL"), ("timeout", "GH-TIMEOUT"), ("missing-fields", None), ("wrong-base", None)],
+)
+def test_merge_failure_skips_candidate_when_compare_is_unavailable(
+    tmp_path: Path, compare_result: str, fault: str | None,
+) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13\n14",
+        compare={f"{HEAD_12}...{HEAD_13}": compare_result},
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 跳过：无法确认是否依赖 #12" in log and "MERGED #13" not in log
+    if fault:
+        assert f"{fault} 依赖比较 #12 -> #13" in log
+    assert "MERGED #14 -> abcdef0" in log
+    assert "pr merge 13 " not in (rt / "gh-calls").read_text()
+    heartbeat = (rt / "mergeq.heartbeat").read_text()
+    assert "本轮因 GH-FAIL 放弃" not in heartbeat
+    assert "阶段=sleep 说明=本轮结束 merged=1" in heartbeat
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_dependency_compare_uses_cache_after_budget_is_exhausted(tmp_path: Path, cached: bool) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13\n14",
+        MQ_DEPENDENCY_COMPARE_BUDGET="1", FAKE_GATE_REJECT_PR="13",
+        views={"14": {"headRefOid": HEAD_13}} if cached else {},
+        gate_heads={"14": HEAD_13} if cached else {},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert calls.count("/compare/") == 1 and f"/compare/{HEAD_12}...{HEAD_13}" in calls
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 合并门禁拒绝（批准），跳过" in log
+    assert ("pr merge 14 " in calls) == cached
+    assert ("#14 跳过：无法确认是否依赖 #12" in log) == (not cached)
+    assert f"阶段=sleep 说明=本轮结束 merged={int(cached)}" in (rt / "mergeq.heartbeat").read_text()
+
+
+def test_dependency_compare_request_is_cut_off_by_round_budget(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13", MQ_GH_TIMEOUT="3",
+        MQ_DEPENDENCY_COMPARE_BUDGET="1", compare={f"{HEAD_12}...{HEAD_13}": "timeout"},
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert "GH-TIMEOUT 依赖比较 #12 -> #13 rc=137" in log
+    assert "#13 跳过：无法确认是否依赖 #12" in log
+    assert "pr merge 13 " not in (rt / "gh-calls").read_text()
+    assert "阶段=sleep 说明=本轮结束 merged=0" in (rt / "mergeq.heartbeat").read_text()
+
+
+@pytest.mark.parametrize("head", [None, HEAD_13[:7], HEAD_13 + "\n"])
+def test_merge_failure_skips_candidate_without_full_head_sha(tmp_path: Path, head: str | None) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13\n14", views={"13": {"headRefOid": head}},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert calls.count("/compare/") == 1 and f"/compare/{HEAD_12}...{HEAD_14}" in calls
+    assert "pr merge 13 " not in calls
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 跳过：无法确认是否依赖 #12" in log and "MERGED #14 -> abcdef0" in log
+
+
+@pytest.mark.parametrize(("first_result", "failed_pr"), [("fail", 13), ("ancestor", 12)])
+def test_merge_failure_prefers_first_confirmed_dependency(
+    tmp_path: Path, first_result: str, failed_pr: int,
+) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, FAKE_PR_LIST="12\n13\n14", FAKE_MERGE_FAIL_PRS="12 13",
+        compare={f"{HEAD_12}...{HEAD_14}": first_result, f"{HEAD_13}...{HEAD_14}": "ancestor"},
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert f"#14 跳过：依赖 #{failed_pr} merge 失败" in log
+    assert "#14 跳过：无法确认是否依赖" not in log
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert [call.split()[2] for call in calls if call.startswith("pr merge ")] == ["12", "13"]
+
+
+@pytest.mark.parametrize(
+    ("view", "gate_reject", "reason"),
+    [
+        ({"isDraft": True}, "", "#12 跳过：draft"),
+        ({"statusCheckRollup": [{"name": "ci", "conclusion": "FAILURE"}]}, "", "#12 跳过：CI未全绿"),
+        ({"files": [{"path": "deploy/env/.env"}]}, "", "#12 敏感路径，跳过待人工"),
+        ({}, "12", "#12 合并门禁拒绝（批准），跳过"),
+    ],
+)
+def test_dependency_check_requires_merge_command_failure(
+    tmp_path: Path, view: dict, gate_reject: str, reason: str,
+) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, FAKE_PR_LIST="12\n13", FAKE_GATE_REJECT_PR=gate_reject, views={"12": view},
+        compare={f"{HEAD_12}...{HEAD_13}": "ancestor"},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert "pr merge 12 " not in calls and "/compare/" not in calls
+    log = (rt / "mergeq.log").read_text()
+    assert reason in log and "MERGED #13 -> abcdef0" in log
+
+
+@pytest.mark.parametrize("head_changes", [False, True])
+def test_dependency_skip_reason_logged_only_when_it_changes(tmp_path: Path, head_changes: bool) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13", priority="12\n12\n13\n",
+        MQ_ONCE="0", FAKE_STOP_AFTER_TWO_ROUNDS="1",
+        compare={f"{HEAD_12}...{HEAD_13}": "ancestor"},
+        views={"2:13": {"headRefOid": HEAD_14}} if head_changes else {},
+        gate_heads={"13": HEAD_14} if head_changes else {},
+    )
+
+    assert result.returncode == 0
+    log = (rt / "mergeq.log").read_text()
+    assert log.count("GH-FAIL 合并 #12 rc=7") == log.count("#12 merge 命令失败 rc=7") == 2
+    assert log.count("#13 跳过：依赖 #12 merge 失败") == 1
+    assert ("MERGED #13" in log) == head_changes
+    calls = (rt / "gh-calls").read_text().splitlines()
+    assert len(pr_view_calls(calls)) == 2
+    assert sum(call.startswith("pr merge 12 ") for call in calls) == 2
+    assert sum(f"/compare/{HEAD_12}...{HEAD_13}" in call for call in calls) == (1 if head_changes else 2)
+
+
+def test_merge_failure_uses_attempted_sha_for_dependency_check(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13\n14", gate_heads={"12": HEAD_14},
+        views={"14": {"baseRefName": "feature-12"}},
+        compare={f"{HEAD_14}...{HEAD_13}": "ancestor"},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_14}" in calls
+    assert f"/compare/{HEAD_14}...{HEAD_13}" in calls and f"/compare/{HEAD_12}..." not in calls
+    assert "pr merge 13 " not in calls
+    log = (rt / "mergeq.log").read_text()
+    assert "#13 跳过：依赖 #12 merge 失败" in log
+    assert "#14 跳过：base=feature-12\n" in log
+
+
+def test_merge_failure_allows_candidate_if_failed_sha_is_already_on_main(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13",
+        compare={f"{HEAD_12}...{HEAD_13}": "ancestor", f"{HEAD_12}...{MAIN_SHA}": "ancestor"},
+    )
+
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert calls.index(f"/compare/{HEAD_12}...{MAIN_SHA}") < calls.index("pr merge 13 ")
+    assert "MERGED #13 -> abcdef0" in (rt / "mergeq.log").read_text()
+
+
+def test_merge_failure_skips_candidate_if_head_changes_after_comparison(tmp_path: Path) -> None:
+    require_tools()
+    result, rt = run_merge_case(
+        tmp_path, "pr merge 12 ", FAKE_PR_LIST="12\n13", gate_heads={"13": HEAD_14},
+    )
+
+    assert result.returncode == 0
+    assert "#13 跳过：headRefOid 已变化，需重查依赖" in (rt / "mergeq.log").read_text()
+    calls = (rt / "gh-calls").read_text()
+    assert f"/compare/{HEAD_12}...{HEAD_13}" in calls and "pr merge 13 " not in calls
+    assert "阶段=sleep 说明=本轮结束 merged=0" in (rt / "mergeq.heartbeat").read_text()
+
+
 def test_merge_timeout_aborts_before_next_pr(tmp_path: Path) -> None:
     require_tools()
     result, rt = run_merge_case(
@@ -212,7 +522,8 @@ def test_merge_timeout_aborts_before_next_pr(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert "GH-TIMEOUT 合并 #12 rc=124" in (rt / "mergeq.log").read_text()
     assert "本轮因 GH-TIMEOUT 放弃（合并 #12）" in (rt / "mergeq.heartbeat").read_text()
-    assert "pr view 13 " not in (rt / "gh-calls").read_text()
+    calls = (rt / "gh-calls").read_text()
+    assert "pr view 13 " not in calls and "/compare/" not in calls
 
 
 def test_merge_view_failure_aborts_with_gh_fail(tmp_path: Path) -> None:

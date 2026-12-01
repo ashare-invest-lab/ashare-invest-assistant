@@ -15,6 +15,7 @@ from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import trading_calendar
 from app.marketdata.daily_finality import BEIJING
 from app.marketdata.datasets import Dataset, dataset_identities, unavailable_reason
+from app.marketdata.owned_financial_versions import select_financial_versions
 from app.marketdata.security_types import GAP_KEYS, dataset_gap_reason
 from app.marketdata.subresource_read import SecurityIdentity
 from app.schemas.enums import (
@@ -250,6 +251,7 @@ class FinancialVersion(SourceVersion):
     report_period: ReportPeriod
     announce_date: dt.date | None
     is_restated: bool = False
+    fetched_at: dt.datetime | None = None
 
 
 class VersionSource[W: ReadWindow, V: SourceVersion](Protocol):
@@ -283,7 +285,7 @@ def _empty_versions(
 
 
 _fund_flow_source: VersionSource[FlowWindow, FundFlowVersion] = _empty_versions
-_financial_source: VersionSource[FinancialWindow, FinancialVersion] = _empty_versions
+_financial_source: VersionSource[FinancialWindow, FinancialVersion] = select_financial_versions
 
 
 def _unavailable(
@@ -732,7 +734,10 @@ def _financial_result(
         items,
         gaps,
         [item for period in items for item in period.value_evidence.values()],
-        max((row.first_seen_at for day, row in selected.items() if day in keep), default=as_of),
+        max(
+            ((row.fetched_at or row.first_seen_at) for day, row in selected.items() if day in keep),
+            default=as_of,
+        ),
     )
 
 
