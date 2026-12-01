@@ -14,20 +14,14 @@ from app.db.engine import engine_for
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as bars
+from app.ingest.daily_bars_consumer import HALT_CLEARED as HALT_CLEARED
+from app.ingest.daily_bars_consumer import HALTED as _HARD_HALT
 from app.ingest.daily_bars_consumer import ITEMS, halt_file, routine
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.daily_lists import STOP
 from app.ingest.egress import single_egress
 
 STEP = "daily_bars.halt_clear"
-HALT_CLEARED = "daily_bars_halt_cleared"
-
-# Legacy halted rows and failed rows whose own run recorded a durable hard stop.
-_HARD_HALT = (outbox.c.status == "halted") | (
-    (outbox.c.status == "failed")
-    & (outbox.c.error_code != HALT_CLEARED)
-    & pipeline_runs.c.stats.contains({"recovery_hard_halt": True})
-)
 
 
 def main(

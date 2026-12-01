@@ -15,7 +15,7 @@ import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
 import { dayMinutes } from '../../lib/market';
-import { isQuoteStale, quoteCloseTagText } from '../../lib/quoteDisplay';
+import { isQuoteStale, quoteCloseTag } from '../../lib/quoteDisplay';
 
 export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session }: { row: TerminalRow | undefined; suggestion: Suggestion | undefined; tradeDate?: string | null; serverTime?: string; session?: string }) {
   const code = row?.security_code;
@@ -46,7 +46,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const pre = minute.data?.pre_close ?? null;
   const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined };
   const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
-  const closeTag = q ? quoteCloseTagText(row.data_status, q.t, freshness) : null;
+  const closeTag = q ? quoteCloseTag(row.data_status, q.t, row.data_as_of, freshness) : null;
   const quoteTime = !closeTag && q?.t ? fmtTime(q.t) : null;
   const hasPrice = q?.price !== null && q?.price !== undefined && q?.price !== '';
   return (

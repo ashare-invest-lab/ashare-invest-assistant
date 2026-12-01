@@ -9,7 +9,9 @@ from app.db.tables.daily_bars import outbox
 from app.ingest import daily_bars as fetcher
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import select
+from tests.backend.unit import test_daily_bars_recover_552 as recovery_cases
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, NOW, facts, implementation, process, queue, world  # noqa: F401
+from tests.backend.unit.test_daily_bars_recover_552 import c2_world, plan, recovery  # noqa: F401
 from tests.backend.unit.test_daily_bars_window_consumer_c2 import history  # noqa: F401
 
 CODES = [f"99999{i}.SH" for i in range(5)]
@@ -56,15 +58,19 @@ def test_batch_cap_defers_rest_and_continues(batch, kind):
     assert process(batch, items[0].id) == "noop" and batch.calls == CODES
 
 
-@pytest.mark.parametrize("approved", [True, False], ids=["approved", "routine"])
-def test_routine_close_preserves_approval_across_continuations(batch, monkeypatch, approved):
+@pytest.mark.parametrize("approval_only", [True, False], ids=["approval-only", "routine"])
+def test_routine_close_uses_only_enqueued_continuations(batch, monkeypatch, approval_only):
     module = implementation()
-    approval = {"approved_scope": "synthetic", "limits": {"targets": [1, 2]}} if approved else None
-    with batch.engine.begin() as conn:
-        assert enqueue(
-            conn, trade_date=DAY, user_id=batch.grant.user_id, now=NOW,
-            grant_reader=lambda _: batch.grant, approval=approval,
-        ) == 1
+    if approval_only:
+        with batch.engine.begin() as conn:
+            with pytest.raises(ValueError, match="invalid recovery approval fields"):
+                enqueue(
+                    conn, trade_date=DAY, user_id=batch.grant.user_id, now=NOW,
+                    grant_reader=lambda _: batch.grant,
+                    approval={"approved_scope": "synthetic", "limits": {"targets": [1, 2]}},
+                )
+    else:
+        queue(batch)
 
     def send(code, start, end):
         if code in (CODES[1], CODES[3]):
@@ -74,20 +80,48 @@ def test_routine_close_preserves_approval_across_continuations(batch, monkeypatc
 
     published = []
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args))
-    for seconds in (0, 60, 120):
+    for seconds in ((0,) if approval_only else (0, 60, 120)):
         now = NOW + dt.timedelta(seconds=seconds)
         assert module.tick(
             batch.engine, sse_client=object(), transport=send,
             grant_reader=lambda _: batch.grant, clock=lambda now=now: now,
             stop=batch.root / "STOP", halt=batch.root / "HALTED",
-        ) == 1
+        ) == int(not approval_only)
+
+    if approval_only:
+        assert facts(batch) == ([], [], 0)
+        assert batch.calls == [] and published == []
+        return
 
     items, runs, count = runs_by_id(batch)
     assert batch.calls == CODES and count == 3
     assert [item.batch_seq for item in items] == [0, 1, 2]
     assert [item.status for item in items] == ["failed", "failed", "done"]
-    assert [event[3]["data_status"] for event in published] == ([] if approved else ["fresh"])
-    assert [runs[item.pipeline_run_id].stats.get("approval") for item in items] == [approval] * 3
+    assert [event[3]["data_status"] for event in published] == ["fresh"]
+    assert all("approval" not in runs[item.pipeline_run_id].stats for item in items)
+
+
+def test_approved_recovery_writes_without_routine_event(recovery, capsys, monkeypatch):
+    assert recovery_cases._process(recovery, recovery.original) == "failed"
+    item, _ = recovery_cases._submit(recovery, capsys)
+    consumer = implementation()
+    published = []
+    monkeypatch.setattr(consumer, "publish", lambda *args: published.append(args))
+    transport = recovery_cases._transport(
+        recovery, lambda code: (200, recovery_cases._bar(code)), recovery_cases.DAY,
+    )
+
+    assert consumer.tick(
+        recovery.engine, sse_client=object(), transport=transport, **recovery.gates,
+    ) == 1
+
+    saved = recovery_cases._item(recovery, item.id)
+    assert (saved["status"], saved["run_status"]) == ("done", "ok")
+    approval = saved["stats"]["recovery"]
+    assert approval["tag"] == recovery_cases.rules.TAG
+    assert dt.datetime.fromisoformat(approval["approved_at"]) == recovery.now
+    assert recovery.calls == list(recovery_cases.CODES) and facts(recovery)[2] == len(recovery_cases.CODES)
+    assert published == []
 
 
 def test_resume_stalled_no_infinite_loop(batch):

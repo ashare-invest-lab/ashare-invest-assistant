@@ -520,8 +520,9 @@ def test_routine_sse_read_failure_does_not_fail_tick_or_change_commit(world, mon
 
 
 @pytest.mark.parametrize("approval", [None, {}, {"approved_scope": "synthetic"}])
-def test_routine_sse_checks_committed_recovery_approval_even_if_classified_as_routine(
-    world, monkeypatch, approval,
+@pytest.mark.parametrize("field", ["recovery", "approval"])
+def test_routine_sse_checks_committed_approval_even_if_classified_as_routine(
+    world, monkeypatch, approval, field,
 ):
     module = implementation()
     bid = queue(world)
@@ -534,7 +535,7 @@ def test_routine_sse_checks_committed_recovery_approval_even_if_classified_as_ro
         # A committed synthetic success with a routine-shaped intent isolates the notification veto.
         conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
             stats=pipeline_runs.c.stats.concat(
-                {"recovery": approval, "fetched_at": fetched_at.isoformat()}
+                {field: approval, "fetched_at": fetched_at.isoformat()}
             ),
         ))
         committed = conn.execute(item).mappings().one()
@@ -545,22 +546,19 @@ def test_routine_sse_checks_committed_recovery_approval_even_if_classified_as_ro
     assert len(published) == int(approval is None)
 
 
-@pytest.mark.parametrize("case", ["approval_only", "tagged_recovery", "routine"])
-def test_routine_sse_uses_approval_from_real_enqueue(world, monkeypatch, case):
+@pytest.mark.parametrize("approval_only", [True, False], ids=["approval-only", "routine"])
+def test_routine_sse_requires_a_valid_enqueue(world, monkeypatch, approval_only):
     module = implementation()
-    approval = {"approved_scope": "synthetic", "max_calls": 5}
     options = {
         "trade_date": DAY, "user_id": OWNER, "grant_reader": lambda _: GRANT, "now": NOW,
     }
-    if case != "routine":
-        options["approval"] = approval
-    if case == "tagged_recovery":
-        options.update(
-            batch_kind="backfill", window_trading_days=1, codes=CODES, recovery="synthetic-recovery",
-        )
     with world.engine.begin() as conn:
-        assert enqueue(conn, **options) == 1
-        assert enqueue(conn, **options) == 0
+        if approval_only:
+            with pytest.raises(ValueError, match="invalid recovery approval fields"):
+                enqueue(conn, **options, approval={"approved_scope": "synthetic", "max_calls": 5})
+        else:
+            assert enqueue(conn, **options) == 1
+            assert enqueue(conn, **options) == 0
 
     published = []
     monkeypatch.setattr(module, "publish", lambda *args: published.append(args[3]))
@@ -572,18 +570,14 @@ def test_routine_sse_uses_approval_from_real_enqueue(world, monkeypatch, case):
         clock=lambda: NOW,
         stop=world.root / "STOP",
         halt=world.root / "HALTED",
-    ) == 1
+    ) == int(not approval_only)
+    if approval_only:
+        assert facts(world) == ([], [], 0)
+        assert world.calls == [] and published == []
+        return
+
     items, runs, count = facts(world)
     assert len(items) == len(runs) == 1
     assert items[0].status == "done" and count == len(CODES)
-    assert len(published) == int(case == "routine")
-    if case == "approval_only":
-        assert runs[0].stats["approval"] == approval
-        assert "recovery" not in runs[0].stats
-    elif case == "tagged_recovery":
-        assert runs[0].stats["recovery"] == {
-            **approval, "tag": "synthetic-recovery", "requested_at": NOW.isoformat(),
-        }
-    else:
-        assert published[0]["data_status"] == "fresh"
-        assert "approval" not in runs[0].stats
+    assert [event["data_status"] for event in published] == ["fresh"]
+    assert "approval" not in runs[0].stats

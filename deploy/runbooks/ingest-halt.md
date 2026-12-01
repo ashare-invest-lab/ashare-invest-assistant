@@ -18,6 +18,18 @@
 - **权威来源是数据库**（如事件行上的 `upstream_halted` / `ops.data_licence_events` 中 ingest 写入的限流暂停）。卷里的停机标志只是本机缓存。
 - 文件丢了（新卷、换机、误删）也照样停；不要靠「文件不在了」来判断可以恢复外呼。
 
+## 收盘日线例行批次漏采
+
+在 ingest 日志中查找 `daily_bars_routine_missed`。这条 WARNING 表示该例行批次已因窗口到期失败，提交时仍无请求尝试记录。日志含交易日和 outbox ID；可用下面的只读查询核对该批次（psql 变量 `outbox_id` 取日志所给的值）。
+
+```sql
+SELECT trade_date, batch_seq, status, error_code, attempted_at
+FROM app.daily_bars_outbox
+WHERE id = :'outbox_id'::uuid;
+```
+
+漏采对应 `failed`、`daily_bars_batch_expired`、`attempted_at IS NULL`。已有尝试记录的到期批次和正常完成的批次都不会触发此提醒。后续 tick 跳过已终结批次；重复查阅同一 ID 是同一次事件。
+
 ## 解除停机标志（必须由用户本人确认）
 
 1. 先确认数据库侧限流/暂停条件已消除或用户明确要求恢复（人工核对，不自动）。

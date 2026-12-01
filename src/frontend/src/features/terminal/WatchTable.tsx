@@ -7,7 +7,7 @@ import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale, quoteCloseTagText } from '../../lib/quoteDisplay';
+import { isQuoteStale, quoteCloseTag } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -67,7 +67,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         if (!q) return <span className="muted">—</span>;
         const freshness = { now: serverTime, session, tradeDate };
         const aged = r.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness);
-        const closeTag = quoteCloseTagText(r.data_status, q.t, freshness);
+        const closeTag = quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness);
         const quoteTime = !closeTag && q.t && (aged || r.data_status === 'stale') ? fmtTime(q.t) : null;
         const hasPrice = q.price !== null && q.price !== undefined && q.price !== '';
         return (
