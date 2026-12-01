@@ -584,7 +584,7 @@ def test_bj_gate_needs_twenty_clean_codes_and_both_sources() -> None:
         dt.datetime(2031, 2, 3, 17, 30, tzinfo=BEIJING),
     )
     assert result.breadth is None
-    assert result.basis is not None and result.basis.eligible == 0
+    assert result.basis is None
     assert any(
         gap.key == "market.breadth"
         and gap.reason is GapReason.NO_SOURCE

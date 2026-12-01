@@ -37,7 +37,7 @@ class QuotesResponse(Shape):
 def _daily_closes(
     conn: Connection, codes: tuple[str, ...], licence: uuid.UUID, now: dt.datetime
 ) -> dict[str, Row[*tuple[Any, ...]]]:
-    from app.marketdata.daily_snapshot import FINAL_AFTER
+    from app.marketdata.daily_finality import FINAL_AFTER, final_daily_bar_clause
 
     v = daily_bars.c
     local_now = now.astimezone(BEIJING)
@@ -57,8 +57,7 @@ def _daily_closes(
             # Filter before DISTINCT ON so an unclosed day falls back to an older close.
             v.trade_date <= latest_close_date,
             # Compare instants: a later day's intraday backfill is still eligible.
-            v.fetched_at
-            >= (v.trade_date + dt.time(15)).self_group().op("AT TIME ZONE")("Asia/Shanghai"),
+            final_daily_bar_clause(v.trade_date, v.fetched_at),
             v.fetched_at <= now,
         )
         .order_by(v.code, v.trade_date.desc())
@@ -115,7 +114,7 @@ def _realtime_snapshots(
 
 
 def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
-    from app.marketdata.daily_snapshot import FINAL_AFTER
+    from app.marketdata.daily_finality import FINAL_AFTER
 
     local = now.astimezone(BEIJING)
     calendar = trading_calendar.c
