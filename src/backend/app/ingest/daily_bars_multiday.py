@@ -230,18 +230,23 @@ def schedule(
 
 def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
     stats = pipeline_runs.c.stats
-    rows = conn.execute(select(outbox.c.attempted_at, stats).join_from(outbox, pipeline_runs).where(
+    rows = conn.execute(select(outbox.c.status, outbox.c.attempted_at, stats).join(
+        pipeline_runs
+    ).where(
         (stats["call_cap"]["tag"].astext == batch.tag)
         | outbox.c.idempotency_key.endswith(":call_cap=" + batch.tag, autoescape=True)
     ))
     used = 0
-    for attempted, ledger in rows:
+    for status, attempted, ledger in rows:
         if (ledger.get("call_cap") != {"tag": batch.tag, "max_calls": batch.max_calls}
                 or not str(ledger.get("multiday", "")).startswith(scope + ":")):
             raise DailyBarsPlanError("daily_bars_budget_mismatch")
         reserved = ledger.get("reserved", 0)
         if type(reserved) is not int or reserved not in (0, 1) or bool(reserved) != bool(attempted):
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
+        if reserved and (status != "done" or ledger.get("settled") != 1
+                         or ledger.get("missing") != 0):
+            raise DailyBarsPlanError("daily_bars_multiday_tag_stopped")
         used += reserved
     return max(0, batch.max_calls - used)
 

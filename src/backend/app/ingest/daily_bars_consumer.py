@@ -325,6 +325,11 @@ def process(
             if multiday:
                 if not isinstance(transport, fetcher.MairuiDailyBarsSource) or paused_check is None:
                     return "blocked"
+                ledger = item["stats"]
+                if (item["attempted_at"] is None and {"plan", "reserved", "settled"} & ledger.keys()
+                        and any(type(ledger.get(k)) is not int or ledger[k] != 0
+                                for k in ("reserved", "settled"))):
+                    return _finish_with_issue(conn, item, "daily_bars_unverified_attempt", now)
                 page_days = multi.DEFAULT_PAGE_DAYS
             auto = item["stats"].get("auto_gapfill") is True
             if auto and (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
@@ -332,7 +337,7 @@ def process(
                 return "blocked"
             approval = item["stats"].get("recovery")
             call_cap: CallCap | None = item["stats"].get("call_cap")
-            held = _held_plan(item)
+            held = None if multiday else _held_plan(item)
             segmented = not is_routine and (yield_history or item["error_code"] == SEGMENT_YIELDED)
             segment_waiting = item["error_code"] == SEGMENT_YIELDED and held is not None
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
