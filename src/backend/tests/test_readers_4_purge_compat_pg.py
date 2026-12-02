@@ -1,6 +1,7 @@
 # ruff: noqa: S101
 """0047 清除回归。每例独建一个有库名守卫的 PG 库，仅含虚构数据。"""
 
+import json
 import os
 import shutil
 import subprocess
@@ -20,6 +21,9 @@ from tests import test_readers_4_versions_migration_pg as ledger
 TABLES = {f"market.{name}": metadata.tables[f"market.{name}"] for name in ledger.TABLES}
 ROOT = Path(__file__).resolve().parents[3]
 GRANTS = ROOT / "deploy/db/roles/grants.sql"
+EXPECTED_HEAD = json.loads(
+    (ROOT / "tests/backend/milestone/tt21_mainline.json").read_text(encoding="utf-8")
+)["expected_head"]
 ROLES = ("aia_api", "aia_ingest", "aia_maint")
 Owner = tuple[UUID, UUID]
 
@@ -89,7 +93,7 @@ def database(
         # 前两段设置服务角色 DML 和队列撤权，后三段是 T-T24 的维护授权。
         script = GRANTS.read_text(encoding="utf-8")
         with engine.begin() as conn:
-            assert ledger._version(conn) == ledger.REVISION
+            assert ledger._version(conn) == EXPECTED_HEAD
             for tag in ("grants", "purges", "maint", "o33", "o60_gate_funcs"):
                 start = script.index(f"DO ${tag}$")
                 end = script.index(f"\n${tag}$;", start) + len(f"\n${tag}$;")
