@@ -268,6 +268,8 @@ def route_app(rows: Rows, settings: Settings) -> FastAPI:
     for router in (aggregates.router, quotes.router):
         app.include_router(router)
     app.dependency_overrides[deps.get_engine] = lambda: rows.engine
+    # The synthetic setup and GET intentionally share uncommitted rollback-only fixtures.
+    app.dependency_overrides[aggregates.terminal_connection] = lambda: rows.conn
     app.dependency_overrides[deps.get_settings] = lambda: settings
     return app
 

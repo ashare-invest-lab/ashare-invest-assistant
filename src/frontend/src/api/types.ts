@@ -189,7 +189,7 @@ export interface TerminalHolding {
   sellable_qty: Decimal;
   /** 摊薄成本 */
   cost_price: Decimal;
-  weight_pct: Decimal;
+  weight_pct: Decimal | null;
   /** v0.2.9 #3：无行情时为 null */
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
@@ -482,8 +482,9 @@ export interface BarsResponse extends DataStatusBlock {
 }
 export interface TerminalAccount {
   account_id: Uuid;
-  total_assets: Decimal;
-  cash_available: Decimal;
+  total_assets: Decimal | null;
+  cash_available: Decimal | null;
+  cash_available_basis?: 'broker_available' | 'snapshot_balance' | 'trade_balance' | null;
   position_pct: Decimal | null;
   pnl_day: Decimal | null;
   regime: MarketRegime | null;
@@ -491,6 +492,7 @@ export interface TerminalAccount {
   data_status: DataStatus;
 }
 export interface TerminalResponse {
+  gaps?: Gap[];
   /** T-A12：实际选中的本人账户；没有账户时为 null。 */
   account_id: Uuid | null;
   server_time: DateTime;
@@ -563,21 +565,32 @@ export interface MarketBasis {
   eligible: number | null; observed: number | null; trading: number | null; suspended: number | null; missing: number | null;
   source: string | null;
 }
+export interface MarketBreadth {
+  up: number | null;
+  down: number | null;
+  flat: number | null;
+  limit_up: number | null;
+  limit_down: number | null;
+  up_ratio: Decimal | null;
+  down_ratio: Decimal | null;
+  flat_ratio: Decimal | null;
+}
+export interface MarketIntradayObservation {
+  scope: '沪深京股票口径';
+  eligible: number;
+  data_as_of: DateTime;
+  observed: number;
+  trading: number;
+  suspended: number | null;
+  breadth: MarketBreadth | null;
+}
 export interface MarketOverview extends DataStatusBlock {
   basis: MarketBasis | null;
+  intraday_observation?: MarketIntradayObservation | null;
   trade_date: DateStr;
   session: MarketSession;
   indices: MarketIndexQuote[];
-  breadth: {
-    up: number | null;
-    down: number | null;
-    flat: number | null;
-    limit_up: number | null;
-    limit_down: number | null;
-    up_ratio: Decimal | null;
-    down_ratio: Decimal | null;
-    flat_ratio: Decimal | null;
-  } | null;
+  breadth: MarketBreadth | null;
   regime: MarketRegime | null;
   regime_position_range: RegimePositionRange | null;
   turnover_total: Decimal | null;

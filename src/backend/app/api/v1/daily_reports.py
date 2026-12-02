@@ -88,10 +88,20 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
         account = body.get("account")
         if account is not None and any(account.get(k) is None for k in ("total_assets", "cash")):
             body["account"] = None
-            body["gaps"] = [
-                *body.get("gaps", []),
-                {"key": "account", "reason": "no_source", "message": "旧快照账户估值不可计算。"},
-            ]
+            gaps = body.get("gaps", [])
+            if not any(
+                g.get("message")
+                and g.get("key") in {"account", "account.cash", "account.total_assets"}
+                for g in gaps
+            ):
+                body["gaps"] = [
+                    *gaps,
+                    {
+                        "key": "account",
+                        "reason": "no_source",
+                        "message": "缺少可核的账户估值依据。",
+                    },
+                ]
         body = project_component_clock(body, row.generated_at)
         body["market"] = project_daily_report_market(body["market"])
         return body

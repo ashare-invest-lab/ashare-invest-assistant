@@ -98,6 +98,7 @@ def test_t_view_volume_ratio_skips_suspended_days(db: Engine) -> None:
         conn.execute(insert(minute_bars), rows)
         missing = tv.history_volumes(conn, "999991.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
         assert missing.missing == ((dt.date(2026, 11, 5), 240),)
+        assert missing.details == (tv.MinuteShortfall(dt.date(2026, 11, 5), 240, 0, 0),)
         conn.execute(insert(daily_bars).values(
             code="999991.SH", trade_date=dt.date(2026, 11, 5), adj_type="none",
             source="mairui", source_licence_id=FIXTURE_LICENCE_ID,
@@ -134,6 +135,23 @@ def test_t_view_history_cached_once_per_day(db: Engine) -> None:
         conn.execute(insert(minute_bars), revised)
         result = tv.history_volumes(conn, "999992.SH", TODAY, later, licence=FIXTURE_LICENCE_ID)
         assert result.missing == ((PAST[-1], 1),)
+        assert result.details == (tv.MinuteShortfall(PAST[-1], 0, 1, 0),)
+        assert "已到待定稿 1 根" in tv._history_gap(result.details).message
+        provisional = _day_rows("999992.SH", PAST[-1], 100)
+        for row in provisional:
+            row.update(revision=3, fetched_at=later, is_final=False)
+        conn.execute(insert(minute_bars), provisional)
+        result = tv.history_volumes(conn, "999992.SH", TODAY, later, licence=FIXTURE_LICENCE_ID)
+        assert result.volumes[0] is None
+        assert result.details == (tv.MinuteShortfall(PAST[-1], 0, 240, 0),)
+        gap = tv._history_gap(result.details)
+        assert gap.reason == tv.GapReason.NOT_YET_PUBLISHED
+        assert "已收到 240 根" in gap.message
+        provisional[0].update(revision=4, close=None)
+        conn.execute(insert(minute_bars), provisional[0])
+        result = tv.history_volumes(conn, "999992.SH", TODAY, later, licence=FIXTURE_LICENCE_ID)
+        assert result.details == (tv.MinuteShortfall(PAST[-1], 0, 239, 1),)
+        assert "无效 1 根" in tv._history_gap(result.details).message
 
 
 def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:

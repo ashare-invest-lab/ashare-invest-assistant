@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql.elements import BinaryExpression, BindParameter
 
+from app.api.v1 import aggregates
 from app.auth import deps
 from app.auth.sessions import CSRF_COOKIE, SESSION_COOKIE, Session
 from app.config import Settings
@@ -335,6 +337,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
     settings = Settings(app_env="test", database_url=None, redis_url=None, _env_file=None)
     app = create_app(settings)
     app.dependency_overrides[deps.get_engine] = lambda: engine
+    # This HTTP matrix uses a fixed in-memory view per GET. PG transactions are tested separately.
+    app.dependency_overrides[aggregates.terminal_connection] = lambda: Connection(deepcopy(state))
     app.dependency_overrides[deps.get_session_store] = lambda: store
     app.dependency_overrides[deps.get_redis] = lambda: redis
     with TestClient(app, raise_server_exceptions=False) as client:

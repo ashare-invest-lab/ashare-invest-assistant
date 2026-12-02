@@ -13,6 +13,7 @@
 # 对账命令：env -u MAIRUI_LICENCE PYTHONPATH=src/backend python -m pytest -c tests/pytest.ini tests/backend tests/replay --collect-only -q
 version: 1
 tests:
+  - {"file": "tests/backend/unit/test_adjusted_events_pg.py", "group": "serial_pg", "keywords": ["disposable PG", "mairui_jnfh", "synthetic rows"], "unverified": false}
   - {"file": "src/backend/tests/test_g_data_autogapfill_n1.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL schema", "synthetic data", "no HTTP or queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb199_g6_history.py", "group": "parallel", "keywords": ["synthetic history provider", "no network/PG/Redis/docker"], "unverified": false}
   - {"file": "src/backend/tests/test_daily_snapshot_ready.py", "group": "parallel", "keywords": ["MagicMock Connection/monkeypatch", "no real PG/Redis/docker/network"], "unverified": false}
@@ -20,6 +21,7 @@ tests:
   - {"file": "src/backend/tests/test_tb163r4_bj_lock.py", "group": "parallel", "keywords": ["MagicMock/monkeypatch", "synthetic BJ list; no real PG", "read-only AST/SQL guards"], "unverified": false}
   - {"file": "src/backend/tests/test_tb178_today_alerts_offline.py", "group": "parallel", "keywords": ["synthetic SQL result pages", "real alert/evidence validation", "socket connections denied; no PG"], "unverified": false}
   - {"file": "src/backend/tests/test_tb178_today_alerts.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL only", "isolated PostgreSQL database", "synthetic alerts; in-process Today API"], "unverified": false}
+  - {"file": "src/backend/tests/test_g_be_report_wire.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL only", "isolated PostgreSQL database", "synthetic accounts/bars; no network"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172a_horizon_asof.py", "group": "parallel", "keywords": ["synthetic evidence/calendar", "fake connection/provider", "deny_network monkeypatch"], "unverified": false}
   - {"file": "src/backend/tests/test_terminal_quotes.py", "group": "parallel", "keywords": ["MagicMock/monkeypatch", "socket.connect/create_connection denied", "synthetic data; no real PG/Redis/docker"], "unverified": false}
   - {"file": "src/backend/tests/test_tb171_unavailable_recompute.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL/TT41_DATABASE_URL real PG", "skip when no DSN"], "unverified": false}
@@ -81,11 +83,15 @@ tests:
   - {"file": "tests/backend/unit/b05_routes/test_b05_fund_flows.py", "group": "parallel", "keywords": ["b05_harness.environment", "SQLite memory", "ASGI TestClient", "monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/b05_routes/test_s2_owned_daily_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "psycopg.connect", "PGHOST", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_1710a_s1_terminal.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "未设置或连不上则 skip", "虚构数据", "ASGI TestClient", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_pnlday_1710.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置、连不上或缺表则 skip", "虚构数据", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_today_opening_auction_hint.py", "group": "serial_pg", "keywords": ["loopback PostgreSQL", "synthetic auction and minute ownership", "GET /today"], "unverified": false}
+  - {"file": "tests/backend/unit/test_terminal_cash_clock.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "并发事务与终端 HTTP", "虚构账户"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置或连不上则 skip", "虚构数据", "走 run_one", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_ci_template_worker_wait.py", "group": "parallel", "keywords": ["fake PG metadata", "monkeypatch connects/docker/socket", "tmp_path", "virtual clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_gapfill.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic gap scan and HTTP"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_consumer_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "tmp_path", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
@@ -260,6 +266,7 @@ tests:
   - {"file": "tests/backend/unit/test_close_recon.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PostgreSQL", "synthetic bars and licence state", "fake Redis and Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_close_recon_alert.py", "group": "serial_pg", "keywords": ["pg_url", "disposable PG", "synthetic reconciliation rows", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today.py", "group": "parallel", "keywords": ["fictional rows", "blocked sockets and injected egress", "fake engine"], "unverified": false}
+  - {"file": "tests/backend/unit/test_market_close_bulk.py", "group": "serial_pg", "keywords": ["isolated PG", "realtime market snapshots", "replay"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional rows and licence ID", "no upstream calls"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history.py", "group": "parallel", "keywords": ["fictional history rows", "blocked sockets and injected egress", "offline gap planning"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional history rows and licence ID", "injected egress"], "unverified": false}

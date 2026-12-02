@@ -103,6 +103,9 @@ def seed_account(conn: Connection, owner: uuid.UUID, account: uuid.UUID) -> None
             account_id=account,
             status="committed",
             kind="positions",
+            snapshot_as_of=PRIOR_CLOSE_AT,
+            created_at=PRIOR_CLOSE_AT,
+            committed_at=PRIOR_CLOSE_AT,
         )
     )
     conn.execute(

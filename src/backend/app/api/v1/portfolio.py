@@ -42,11 +42,13 @@ from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
     holdings,
+    import_batches,
     opening_positions,
     trades,
 )
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.domain.portfolio import MONEY_DP, instrument_kind
+from app.importing.account_evidence import CashBasis, positions_match, read_cash
 from app.importing.pipeline import last_cash_balance, live_snapshots
 from app.schemas.enums import BarAdjust, DataStatus, GapReason, SecurityType
 
@@ -119,6 +121,9 @@ class _Acc:
     positions: dict[str, _Pos] = field(default_factory=dict)
     price_at: dt.datetime | None = None
     gaps: list[dict[str, str]] = field(default_factory=list)
+    cash_available: Decimal | None = None
+    cash_available_basis: CashBasis | None = None
+    positions_verified: bool = True
 
 
 def _s(v: Decimal | None, q: Decimal = MONEY_DP) -> str | None:
@@ -229,11 +234,23 @@ def snapshot_stale_message(
     return f"持仓快照停在 {day.isoformat()}，早于上一交易日，之后的买卖未反映，持仓与可卖可能已变"
 
 
-def _account(conn: Connection, account_id: uuid.UUID, today: dt.date) -> _Acc:
+def _account(
+    conn: Connection, account_id: uuid.UUID, today: dt.date, valuation_at: dt.datetime | None = None
+) -> _Acc:
     acc = _Acc()
-    snap = conn.execute(
-        live_snapshots(account_id).order_by(broker_position_snapshots.c.version_no.desc()).limit(1)
-    ).first()
+    s = broker_position_snapshots.c
+    snapshots = live_snapshots(account_id)
+    if valuation_at is not None:
+        snapshots = (
+            snapshots.add_columns(
+                import_batches.c.file_findings.contains(
+                    [{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]
+                ).label("assumed_time")
+            )
+            .where(func.coalesce(s.as_of, s.created_at) <= valuation_at)
+            .order_by(func.coalesce(s.as_of, s.created_at).desc())
+        )
+    snap = conn.execute(snapshots.order_by(s.version_no.desc()).limit(1)).first()
     items: dict[str, Any] = {}
     snap_day: dt.date | None = None
     snap_at: dt.datetime | None = None
@@ -279,6 +296,7 @@ def _account(conn: Connection, account_id: uuid.UUID, today: dt.date) -> _Acc:
             else:
                 p.sellable = max(ZERO, qty - buys_today.get(h.security_code, ZERO))
             acc.positions[h.security_code] = p
+    if ledger and valuation_at is None:
         last_trade_day = conn.execute(
             select(func.max(trades.c.trade_date)).where(
                 trades.c.account_id == account_id, trades.c.voided_at.is_(None)
@@ -292,7 +310,7 @@ def _account(conn: Connection, account_id: uuid.UUID, today: dt.date) -> _Acc:
             acc.cash = Decimal(snap.cash_balance)
         else:
             acc.cash = last_cash_balance(conn, account_id)
-    elif snap is not None:
+    elif not ledger and snap is not None:
         missing_sellable: set[str] = set()
         stale_message = snapshot_stale_message(snap_at, previous_open_day(conn, today))
         if stale_message:
@@ -333,6 +351,33 @@ def _account(conn: Connection, account_id: uuid.UUID, today: dt.date) -> _Acc:
         if item is not None and item.last_price_ref is not None:
             p.price = Decimal(item.last_price_ref)
             p.price_at = acc.price_at
+    if valuation_at is not None:
+        evidence = read_cash(conn, account_id, snap, valuation_at)
+        acc.cash, acc.cash_available = evidence.balance, evidence.available
+        acc.cash_available_basis = evidence.basis
+        if evidence.missing:
+            acc.gaps.append(
+                {"key": "cash", "reason": "user_input_missing", "message": evidence.missing}
+            )
+        if evidence.available is None and evidence.balance is not None:
+            acc.gaps.append(
+                {
+                    "key": "account.cash_available",
+                    "reason": "user_input_missing",
+                    "message": "当前凭据仅确认余额，先前的券商可用资金已过时。",
+                }
+            )
+        if snap is not None and not positions_match(
+            conn, account_id, snap, items, acc.positions, ledger
+        ):
+            acc.positions_verified = False
+            acc.gaps.append(
+                {
+                    "key": "positions.quantity",
+                    "reason": "user_input_missing",
+                    "message": "券商快照数量和持仓账本无法核对，资产及持仓占比不可计算。",
+                }
+            )
     return acc
 
 

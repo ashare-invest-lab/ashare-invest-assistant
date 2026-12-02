@@ -14,6 +14,7 @@ import operator
 import re
 import socket
 import uuid
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
@@ -56,6 +57,7 @@ from app.db.tables.market import (
     securities,
     security_listing_status_history,
 )
+from app.db.tables.ops import ingest_request_log
 from app.schemas.enums import MarketSession
 
 
@@ -201,6 +203,8 @@ def _expression_value(
                 return timestamp.replace(tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
     if isinstance(expression, ScalarSelect):
         statement = expression.element
+        if statement.get_final_froms() == [ingest_request_log]:
+            return ()  # The legacy fixture has no request receipts.
         selected = list(statement.selected_columns)
         if (
             source_rows is not None
@@ -259,6 +263,8 @@ def _matches(
         if operation is operators.in_op:
             # max() returns a single NULL when there are no matching dates.
             return right is not None and left == right
+        if operation is operators.not_in_op and right == ():
+            return True
         raise AssertionError(f"unsupported fixture subquery operator: {operation!r}")
     if operation in {operator.eq, operators.eq}:
         return left == right
@@ -435,6 +441,8 @@ class FixtureConnection:
             return self._listing_history()
         if name == quotes_snapshot.name:
             return self._quotes()
+        if name == ingest_request_log.name:
+            return []
         if name == daily_bars.name:
             return self._daily_bars()
         if name == user_data_licence_status.name:
@@ -445,11 +453,27 @@ class FixtureConnection:
         if not hasattr(statement, "selected_columns") or not hasattr(statement, "_where_criteria"):
             raise AssertionError(f"fixture only executes SQLAlchemy SELECT statements: {statement!r}")
         source_rows = self._candidates(statement)
+        legacy_head = list(statement.selected_columns) == [quotes_snapshot.c.batch_id]
+        criteria = statement._where_criteria
+        # Emulate the old unreceipted data here; the isolated PG test runs the real SQL.
+        candidate_filters = criteria[:2] if legacy_head else criteria
         candidates = [
             values
             for values in source_rows
-            if all(_matches(clause, values, source_rows) for clause in statement._where_criteria)
+            if all(_matches(clause, values, source_rows) for clause in candidate_filters)
         ]
+        if legacy_head:
+            batches = defaultdict(list)
+            for row in candidates:
+                batches[_expression_value(quotes_snapshot.c.batch_id, row)].append(row)
+            cutoff = criteria[2].right.value
+            visible = []
+            for batch, rows in batches.items():
+                stamp = max(_expression_value(quotes_snapshot.c.ts, row) for row in rows)
+                fetched = max(_expression_value(quotes_snapshot.c.fetched_at, row) for row in rows)
+                if stamp <= cutoff and fetched <= cutoff:
+                    visible.append((fetched, stamp, batch))
+            return FixtureResult([FixtureRow({"batch_id": max(visible)[2]})] if visible else [])
         for ordering in reversed(list(statement._order_by_clauses)):
             descending = isinstance(ordering, UnaryExpression) and ordering.modifier is operators.desc_op
             expression = ordering.element if isinstance(ordering, UnaryExpression) else ordering

@@ -36,6 +36,11 @@ def _at(day: dt.date, clock: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, clock, BEIJING)
 
 
+def report_bar_cutoff(day: dt.date, generated_at: dt.datetime) -> dt.datetime:
+    """A delayed report cannot extend the trading day's analysis window."""
+    return min(generated_at, _at(day, ANALYZE_AS_OF))
+
+
 def _as_str(value: object) -> str | None:
     if value is None:
         return None

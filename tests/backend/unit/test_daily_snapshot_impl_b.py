@@ -895,8 +895,12 @@ def test_impl_b_has_no_network_imports() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> None:
-    """§8 :180；§0 :14；§7 :135；§10.1 J11。不依赖 fetched_at 参数（A 现状即可）。"""
+@pytest.mark.parametrize(("owned", "reported_cash"), [(True, 0), (False, 0), (True, None)],
+                         ids=["owner-final", "global-fake", "owner-missing-cash"])
+def test_placeholder_rows_ignored_by_price_readers(
+    b_db: SimpleNamespace, owned: bool, reported_cash: int | None,
+) -> None:
+    """§8 :180；§0 :14；§7 :135；§10.1 J11。账户估值只用本人可见的终值。"""
     m = _impl()
     from app.aggregates.service import select_account
     from app.api.v1.portfolio import _account, latest_daily_close
@@ -912,27 +916,49 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> Non
     with b_db.engine.begin() as conn:
         # 持仓行只追加、禁止 DELETE。本例另写 version_no=2 快照（不含 H），使估值可计算。
         batch_id, snap2 = uuid.uuid4(), uuid.uuid4()
+        close_at, confirmed_at = _at(OPEN_10, 15, 0), _at(OPEN_10, 15, 1)
         conn.execute(insert(import_batches).values(
-            id=batch_id, user_id=b_db.u1, account_id=b_db.acc1, status="committed", kind="positions"))
+            id=batch_id, user_id=b_db.u1, account_id=b_db.acc1, status="committed", kind="positions",
+            snapshot_as_of=close_at, created_at=confirmed_at, committed_at=confirmed_at))
         conn.execute(insert(broker_position_snapshots).values(
-            id=snap2, account_id=b_db.acc1, import_batch_id=batch_id,
-            as_of=dt.datetime(2026, 11, 10, 15, 0, tzinfo=BEIJING), version_no=2))
+            id=snap2, account_id=b_db.acc1, import_batch_id=batch_id, cash_balance=reported_cash,
+            as_of=close_at, created_at=confirmed_at, version_no=2))
         conn.execute(insert(broker_position_snapshot_items), [
             {"id": uuid.uuid4(), "snapshot_id": snap2, "security_code": code,
              "quantity": 100, "sellable_quantity": 100}
             for code in (CODE_A, CODE_B)
         ])
-        for day, sus in ((OPEN_06, ()), (OPEN_09, ()), (OPEN_10, (CODE_B,))):
-            m.fetch_and_record(conn, m.FakeDailyBarsSource(suspended=sus), trade_date=day,
-                               user_id=None, window_trading_days=None)
         far = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+        licence = _seed_licence(conn, b_db.u1) if owned else None
+        for day, sus in ((OPEN_06, ()), (OPEN_09, ()), (OPEN_10, (CODE_B,))):
+            synthetic = m.FakeDailyBarsSource(suspended=sus)
+            final_at = _at(day, 17, 15)
+            if owned:
+                # Only A/B in this isolated fixture model licensed provider observations.
+                rows = synthetic.fetch((CODE_A, CODE_B), day, day, "none")
+                written = m.upsert_daily_bars(
+                    conn, rows, source="mairui", licence_id=licence, fetched_at=final_at,
+                )
+                assert written.inserted == 2
+            else:
+                m.fetch_and_record(conn, synthetic, trade_date=day, user_id=None,
+                                   window_trading_days=None, fetched_at=final_at)
         bars = instrument(conn, CODE_B, OPEN_10, far)["bars"]
         assert OPEN_10.isoformat() not in {b["trade_date"] for b in bars}
         close = latest_daily_close(conn, {CODE_B}, OPEN_10)
         assert close[CODE_B][1].date() == OPEN_09
         rid = build(conn, b_db.u1, OPEN_10, far)
         report = conn.execute(select(daily_reports).where(daily_reports.c.id == rid)).one()
+        if not owned:
+            # The global fake closes cannot price this account, which has no broker fallback.
+            assert report.body["account"] is None
+            return
         assert report.body["account"] is not None
+        if reported_cash is None:
+            assert report.body["account"]["cash"] is None
+            assert report.body["account"]["total_assets"] is None
+            assert any(g["key"] == "account" for g in report.body["gaps"])
+            return
         prices = {
             (r.code, r.trade_date): r.close
             for r in conn.execute(text(
@@ -941,7 +967,8 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> Non
             ))
         }
         acc = _account(conn, select_account(conn, b_db.u1, None), OPEN_10)
-        cash = acc.cash if acc.cash is not None else Decimal("0.00")
+        cash = acc.cash
+        assert cash == Decimal("0.00")
         # 本例最新快照只保留 A、B：H 按 J11 去掉；ETF D 不在 daily_universe、无日 K，
         # 留下会使估值不可计算。与 :245 的 A+B+现金口径一致。
         qty = Decimal("100")
@@ -950,6 +977,7 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> Non
             + Decimal(str(prices[(CODE_B, OPEN_09)])) * qty
             + cash
         ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        assert total == Decimal("5573.00")
         assert report.body["account"]["total_assets"] == format(total, "f")
         assert all(g.get("key") != "account." + CODE_B + ".price" for g in (report.gaps or []))
 

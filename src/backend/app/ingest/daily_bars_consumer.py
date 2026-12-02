@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import redis
 from sqlalchemy import Connection, DateTime, Engine, case, func, insert, select, update
@@ -27,6 +27,7 @@ from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
+from app.ingest import daily_bars_multiday as multi
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
 from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
@@ -107,7 +108,8 @@ def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None
 def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
                    current: uuid.UUID | None = None, *, uncertain_blocks: bool = True) -> bool:
     return _halted(conn, is_routine, current, uncertain_blocks=uncertain_blocks) or (
-        ("recovery" in item["stats"] or item["stats"].get("auto_gapfill") is True)
+        ("recovery" in item["stats"] or "multiday" in item["stats"]
+         or item["stats"].get("auto_gapfill") is True)
         and _halted(conn, not is_routine, current, uncertain_blocks=not is_routine)
     )
 
@@ -366,6 +368,7 @@ def process(
     skip_blocked: bool = False,
     yield_history: bool = False,
     gapfill: GapfillInputs | None = None,
+    paused_check: Callable[[], bool] | None = None,
 ) -> str:
     """Reserve before HTTP, never replay an uncertain batch, update its original run."""
     if transport is None:
@@ -391,13 +394,28 @@ def process(
             is_routine = routine(conn, item)
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
+            multiday = ":universe=multiday_history:" in item["idempotency_key"]
+            if multiday != ("multiday" in item["stats"]) or multiday != (
+                item["stats"].get("universe") == "multiday_history"
+            ):
+                return _finish_with_issue(conn, item, "daily_bars_multiday_scope_changed", now,
+                                          halted=item["attempted_at"] is not None)
+            if multiday:
+                if not isinstance(transport, fetcher.MairuiDailyBarsSource) or paused_check is None:
+                    return "blocked"
+                ledger = item["stats"]
+                if (item["attempted_at"] is None and {"plan", "reserved", "settled"} & ledger.keys()
+                        and any(type(ledger.get(k)) is not int or ledger[k] != 0
+                                for k in ("reserved", "settled"))):
+                    return _finish_with_issue(conn, item, "daily_bars_unverified_attempt", now)
+                page_days = multi.DEFAULT_PAGE_DAYS
             auto = item["stats"].get("auto_gapfill") is True
             if auto and (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
                          or gapfill.held(halt, now)):
                 return "blocked"
             approval = item["stats"].get("recovery")
             call_cap: CallCap | None = item["stats"].get("call_cap")
-            held = _held_plan(item)
+            held = None if multiday else _held_plan(item)
             segmented = not is_routine and (yield_history or item["error_code"] == SEGMENT_YIELDED)
             segment_waiting = item["error_code"] == SEGMENT_YIELDED and held is not None
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
@@ -451,7 +469,7 @@ def process(
             paused = _pause(conn, item, now)
             if max(now, paused or now) >= _cutoff(item):
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
-            if paused:
+            if paused or (multiday and multi.held(conn, now, halt, paused_check)):
                 return "delayed"
             if batch_budget(item["batch_kind"]).kind == "unset":
                 return "disabled"
@@ -464,7 +482,7 @@ def process(
             if approval is not None and not scope_valid(conn, now):
                 return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
             if not _authorized(conn, item, read(item["user_id"]), clock()):
-                if auto:
+                if auto or multiday:
                     return _finish_with_issue(conn, item, "data_licence_unavailable", clock())
                 if approval is not None:
                     return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, clock())
@@ -507,7 +525,7 @@ def process(
                     if excluded is None:
                         raise DailyBarsPlanError("daily_bars_unverified_attempt")
                     plan = [p for p in plan if p[0] not in excluded]
-                else:
+                elif not multiday:
                     listed_batch = item if call_cap and universe == "listed_sh_sz" else None
                     pool = pipeline_runs.c.stats["universe"].astext
                     same_pool = pool.is_not_distinct_from(universe)
@@ -645,6 +663,12 @@ def process(
                         raise HistoryWindowDeferredError()
                     if not needed:
                         raise fetcher.PageAlreadyReadyError
+                if multiday:
+                    if multi.held(conn, now, halt, paused_check):
+                        window_deferred = True
+                        raise HistoryWindowDeferredError()
+                    if mark:
+                        multi.check_page(conn, item, days)
                 if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
@@ -654,13 +678,15 @@ def process(
                 if current["status"] != expected or bool(current["attempted_at"]) != attempted:
                     raise UpstreamHaltError("data_licence_unavailable")
                 if approval is None and not _authorized(conn, current, grant, now):
-                    if manual_history or auto:
+                    if manual_history or auto or multiday:
                         raise DailyBarsPlanError("data_licence_unavailable")
                     raise UpstreamHaltError("data_licence_unavailable")
                 if call_cap is not None and not _call_cap_available(conn, call_cap):
                     raise DailyBarsPlanError(CALL_CAP_REACHED)
                 if not mark:
                     return
+                if item["batch_kind"] == "backfill" and current_page is not None:
+                    multi.guard_previous(conn, item["user_id"], current_page)
                 cursor = position[cast(tuple[str, ...], current_page)]
                 if cursor <= last_reserved_position:
                     raise UpstreamHaltError("daily_bars_duplicate_reservation")
@@ -698,7 +724,9 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
-                if auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock)):
+                if (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock))) or (
+                    multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+                ):
                     release_unsent_reservation(conn)
                     window_deferred = True
                     raise HistoryWindowDeferredError()
@@ -811,7 +839,12 @@ def process(
                 if response:
                     audit["response"] = response
                 raise UpstreamHaltError(error or "daily_bars_upstream_halted")
-            if (approval is not None and attempted and history_window_deferred
+            if multiday and window_deferred and not attempted:
+                outcome = "pending"
+            elif multiday and (error or status != "ok" or stats.get("missing")):
+                outcome = "failed"
+                issue = error = error or "daily_bars_multiday_incomplete"
+            elif (approval is not None and attempted and history_window_deferred
                     and response is None and _settled_plan(stats) is not None):
                 outcome = "pending"
                 issue = error = RECOVERY_WINDOW_HELD
@@ -879,7 +912,7 @@ def process(
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
             quota_resume = (
-                issue != SEGMENT_YIELDED and (continue_batches or window_deferred)
+                not multiday and issue != SEGMENT_YIELDED and (continue_batches or window_deferred)
                 and "daily_bars_quota_deferred" in issues
             )
             cap_finished = (
@@ -1052,7 +1085,7 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                if _needs_recovery_reapproval(item):
+                if "multiday" in item["stats"] or _needs_recovery_reapproval(item):
                     continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(
@@ -1154,7 +1187,7 @@ def wake_delayed(
             if _needs_recovery_reapproval(item):
                 continue
             # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
-            if item["stats"].get("auto_gapfill"):
+            if item["stats"].get("auto_gapfill") or "multiday" in item["stats"]:
                 continue
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
@@ -1252,7 +1285,7 @@ def _held_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
 
 
 def _cleared_listed_prefix(
-    row: RowMapping, batch: RowMapping, history: Sequence[RowMapping],
+    row: RowMapping, batch: Mapping[str, Any] | RowMapping, history: Sequence[RowMapping],
 ) -> set[str] | None:
     """Prove which codes a cleared, capped one-day batch could have sent."""
     stats = row["stats"]
@@ -1604,6 +1637,7 @@ def tick(
     yield_history: bool = False,
     allow_history: bool = True,
     gapfill: GapfillInputs | None = None,
+    paused_check: Callable[[], bool] | None = None,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
@@ -1634,6 +1668,11 @@ def tick(
             if not scope and not allow_history:
                 continue
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
+                continue
+            if "multiday" in item["stats"] and (
+                not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                or multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+            ):
                 continue
             if item["stats"].get("auto_gapfill"):
                 stamp = fetcher._stamp(clock)
@@ -1680,6 +1719,7 @@ def tick(
         continue_batches=True,
         skip_blocked=True,
         yield_history=yield_history,
+        **({"paused_check": paused_check} if paused_check is not None else {}),
         **({"gapfill": gapfill} if gapfill is not None else {}),
     )
     if scope and result == "failed":

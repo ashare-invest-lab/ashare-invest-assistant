@@ -160,6 +160,8 @@ class Connection:
             return Result(scalar=self.licence)
         if "security_listing_status_history" in sql:
             return Result(self.history)
+        if sql.startswith("SELECT ops.ingest_request_log.id"):
+            return Result()
         if "quotes_snapshot" in sql:
             rows = [
                 item
@@ -172,6 +174,14 @@ class Connection:
                     and item._mapping["source_licence_id"] == self.licence
                 )
             ]
+            if sql.startswith("SELECT market.quotes_snapshot.batch_id"):
+                batches = [row for row in rows if row._mapping["batch_id"] is not None]
+                latest = max(batches, key=lambda row: row._mapping["fetched_at"], default=None)
+                return Result(scalar=latest._mapping["batch_id"] if latest else None)
+            if self.as_of is not None:
+                params = statement.compile().params  # type: ignore[attr-defined]
+                batch = params["batch_id_1"]
+                rows = [row for row in rows if row._mapping["batch_id"] == batch]
             return Result(rows)
         if "daily_bars" in sql:
             params = statement.compile().params  # type: ignore[attr-defined]

@@ -37,6 +37,26 @@ function renderTerminal() {
 }
 
 describe('T-F51 交易终端', () => {
+  it('账户金额未知时保留缺因与行情，券商余额参考明确标示', async () => {
+    const reason = '最新成交未提供末余额，较早的现金不能代表成交后资金。';
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
+      account: { ...TERMINAL_ACCOUNT, cash_available: null, total_assets: null, pnl_day: null, position_pct: null, data_status: 'partial' },
+      gaps: [{ key: 'cash', reason: 'user_input_missing', message: reason }] })));
+    renderTerminal();
+    const strip = await screen.findByTestId('account-strip');
+    expect(await within(strip).findByText(reason)).toBeInTheDocument();
+    expect(within(strip).getByText('可用资金').parentElement).toHaveTextContent('可用资金—');
+    expect(within(strip).getByText('总资产').parentElement).toHaveTextContent('总资产—');
+    expect(await screen.findByTestId('quote-head')).toHaveTextContent(rows[0].name);
+  });
+
+  it.each([['trade_balance', '按成交末余额参考'], ['snapshot_balance', '按快照余额参考']])('注明余额来源 %s', async (basis, label) => {
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
+      account: { ...TERMINAL_ACCOUNT, cash_available: '0', cash_available_basis: basis } })));
+    renderTerminal();
+    expect((await screen.findByText(label)).parentElement).toHaveTextContent(`可用资金0${label}`);
+  });
+
   it('默认选中首只证券，单击切换图表和信号卡', async () => {
     renderTerminal();
     expect(await screen.findByTestId('quote-head')).toHaveTextContent(rows[0].name);

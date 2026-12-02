@@ -101,7 +101,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         return result
 
     def read_quotes(
-        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int,
+        as_of: dt.datetime | None = None,
     ) -> Any:
         assert connection is conn and owner == OWNER
         assert (  # noqa: S101
