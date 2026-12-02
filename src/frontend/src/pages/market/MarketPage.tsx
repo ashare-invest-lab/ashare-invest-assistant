@@ -75,13 +75,19 @@ function countText(value: number | null | undefined): string {
 
 function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   const observation = m.intraday_observation;
-  if (!observation || m.basis?.mode === 'intraday') return null;
+  if (!observation) return null;
+  const basis = m.basis;
+  if (basis?.mode === 'intraday' && basis.scope === observation.scope && basis.eligible === observation.eligible) return null;
   const breadth = observation.breadth;
   return (
     <section className="panel side-panel" data-testid="market-intraday-observation" aria-label="当日全市场观察">
       <div className="panel-head"><span className="panel-title">当日全市场观察</span></div>
-      <div className="muted small">沪深京 · 行情时点 <time dateTime={observation.data_as_of}>{fmtTime(observation.data_as_of)}</time></div>
-      <div>已观察 {observation.observed} · 成交 {observation.trading} · 停牌 {countText(observation.suspended)}</div>
+      <div className="muted small">
+        {observation.scope} · 行情时点 <time dateTime={observation.data_as_of}>{fmtTime(observation.data_as_of)}</time>
+      </div>
+      <div>
+        已观察 {observation.observed} / {observation.eligible} 家 · 成交 {observation.trading} · 停牌 {countText(observation.suspended)}
+      </div>
       <div>上涨 {countText(breadth?.up)} · 平盘 {countText(breadth?.flat)} · 下跌 {countText(breadth?.down)}</div>
       <div>涨停 {countText(breadth?.limit_up)} · 跌停 {countText(breadth?.limit_down)}</div>
     </section>

@@ -374,12 +374,16 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
 
     with pg_engine.execution_options(postgresql_readonly=True).connect() as conn:
         before_receipt = build_market_overview(conn, owner, close_clock, observation_at, 30)
-        live = build_market_overview(conn, owner, close_clock, observation_at + dt.timedelta(minutes=5), 30)
         pending_close = build_market_overview(conn, owner, close_clock, close_at, 30)
+    live = read_three_entries(
+        pg_engine, owner, monkeypatch, tmp_path,
+        now=observation_at + dt.timedelta(minutes=5), clock=close_clock,
+    )
     assert before_receipt.intraday_observation is None
     assert before_receipt.basis is not None and before_receipt.basis.observed == 1
     assert before_receipt.data_as_of == observation_at - dt.timedelta(minutes=1)
-    assert live.basis is not None and live.data_as_of == observation_at
+    assert live.basis is not None and live.basis.mode == "intraday"
+    assert live.basis.scope == "沪深股票口径" and live.data_as_of == observation_at
     assert (live.basis.eligible, live.basis.observed, live.basis.missing) == (5, 3, 2)
     assert (live.basis.trading, live.basis.suspended) == (2, None)
     assert live.breadth is not None
@@ -403,6 +407,7 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     assert result.breadth is not None and (result.breadth.up, result.breadth.down) == (0, 1)
     observation = result.intraday_observation
     assert observation is not None and observation == live.intraday_observation
+    assert observation.scope == "沪深京股票口径" and observation.eligible == 10
     assert (observation.data_as_of, observation.observed, observation.trading) == (observation_at, 8, 3)
     assert observation.suspended is None and observation.breadth is not None
     assert (observation.breadth.up, observation.breadth.down, observation.breadth.flat) == (2, 1, 0)

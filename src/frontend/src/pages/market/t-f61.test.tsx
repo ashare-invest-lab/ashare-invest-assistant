@@ -2,7 +2,7 @@ import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import type { Bar, MarketBasis, MarketOverview } from '../../api/types';
+import type { Bar, MarketBasis, MarketIntradayObservation, MarketOverview } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { routes } from '../../app/routes';
@@ -112,25 +112,47 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
   });
 
-  it('收盘后分开展示正式覆盖和当日全市场观察', async () => {
-    const dataAsOf = '2026-11-02T15:01:02+08:00';
+  const fullObservation: MarketIntradayObservation = {
+    scope: '沪深京股票口径', eligible: 5577, data_as_of: '2026-11-02T15:01:02+08:00',
+    observed: 5575, trading: 5567, suspended: null,
+    breadth: { ...base.breadth!, up: 2790, down: 2777, flat: 0, limit_up: null, limit_down: null },
+  };
+
+  it.each(['intraday', 'close'] as const)('%s 分开展示沪深主口径和沪深京观察', async (mode) => {
+    const close = mode === 'close';
     mount(path, {
       ...base,
-      basis: { ...basis, mode: 'close', eligible: 5, observed: 1, trading: 1, suspended: 1, missing: 3 },
+      basis: close
+        ? { ...basis, mode, eligible: 5, observed: 1, trading: 1, suspended: 1, missing: 3 }
+        : { ...basis, mode, eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 },
       breadth: { ...base.breadth!, up: 0, down: 1, flat: 0 },
-      intraday_observation: {
-        data_as_of: dataAsOf, observed: 4, trading: 3, suspended: null,
-        breadth: { ...base.breadth!, up: 2, down: 1, flat: 0, limit_up: null, limit_down: null },
-      },
+      intraday_observation: fullObservation,
     });
     const observation = await screen.findByTestId('market-intraday-observation');
-    expect(observation).toHaveTextContent('当日全市场观察');
-    expect(observation.querySelector('time')).toHaveAttribute('datetime', dataAsOf);
-    expect(observation).toHaveTextContent('已观察 4 · 成交 3 · 停牌 —');
-    expect(observation).toHaveTextContent('上涨 2 · 平盘 0 · 下跌 1');
+    expect(observation).toHaveTextContent('沪深京股票口径');
+    expect(observation.querySelector('time')).toHaveAttribute('datetime', fullObservation.data_as_of);
+    expect(observation).toHaveTextContent('已观察 5575 / 5577 家 · 成交 5567 · 停牌 —');
+    expect(observation).toHaveTextContent('上涨 2790 · 平盘 0 · 下跌 2777');
     expect(observation).toHaveTextContent('涨停 — · 跌停 —');
-    expect(screen.getByTestId('market-basis')).toHaveTextContent('收盘已核实比例（含停牌）：40.0%');
-    expect(screen.getByTestId('breadth-panel')).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+    const main = screen.getByTestId('market-basis');
+    expect(main).toHaveTextContent('沪深股票口径');
+    if (close) {
+      expect(main).toHaveTextContent('收盘已核实比例（含停牌）：40.0%');
+      expect(screen.getByTestId('breadth-panel')).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+    } else {
+      expect(main).toHaveTextContent('盘中观察覆盖率：99.96%');
+    }
+  });
+
+  it('主盘中口径和观察范围一致时只显示一组', async () => {
+    const { scope, eligible, observed, trading, suspended } = fullObservation;
+    mount(path, {
+      ...base,
+      basis: { ...basis, mode: 'intraday', scope, eligible, observed, trading, suspended, missing: 2 },
+      intraday_observation: fullObservation,
+    });
+    expect(await screen.findByTestId('market-basis')).toHaveTextContent(scope);
+    expect(screen.queryByTestId('market-intraday-observation')).not.toBeInTheDocument();
   });
 
   it('上涨占比直接采用后端比例，不按计数自算', async () => {

@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict, Field
@@ -52,6 +52,8 @@ MarketIndex = MarketIndexQuote
 
 
 class IntradayObservation(m.Model):
+    scope: Literal["沪深京股票口径"]
+    eligible: m.MarketCount
     data_as_of: dt.datetime
     observed: int
     trading: int
@@ -615,6 +617,8 @@ def _full_market_observation(
         return None
     tally = _tally(stocks, close=False, full_market=True, complete=False)
     return IntradayObservation(
+        scope="沪深京股票口径",
+        eligible=len(stock_codes),
         data_as_of=min(stamps),
         observed=len(stocks),
         trading=tally.trading,

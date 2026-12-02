@@ -574,6 +574,8 @@ export interface MarketBreadth {
   flat_ratio: Decimal | null;
 }
 export interface MarketIntradayObservation {
+  scope: '沪深京股票口径';
+  eligible: number;
   data_as_of: DateTime;
   observed: number;
   trading: number;
