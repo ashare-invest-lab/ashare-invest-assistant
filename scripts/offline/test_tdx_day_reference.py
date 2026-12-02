@@ -155,3 +155,64 @@ def test_independent_cli_processes_match_preview(roots):
     digest = json.loads(subprocess.check_output(cli))["sha256"]
     result = json.loads(subprocess.check_output([*cli, "--apply", digest]))
     assert result["sha256"] == digest and result["written"]
+
+
+def test_price_export_exact_payload_hash_and_repeat(roots):
+    import gzip
+    import tdx_reference_export as xp
+
+    src, out = roots
+    (src / "sh/lday/sh999991.day").write_bytes(row(C) + row(A))
+    digest = tool.build(src, out, A, C)["sha256"]
+    tool.build(src, out, A, C, digest)
+    report = xp.export(out, digest)
+    pack = (out / tool.AREA / (report["sha256"] + ".json.gz")).read_bytes()
+    assert tool.sha(pack) == report["sha256"] and report["written"]
+    assert not xp.export(out, digest)["written"]
+    assert json.loads(gzip.decompress(pack)) == dict(
+        schema="tdx-price-v1",
+        source="tdx_local",
+        usage="historical_reference_only",
+        adjustment="raw",
+        snapshot_sha256=digest,
+        dates=[str(A), str(B), str(C)],
+        symbols={"999991.SH": [[0, 1001, 1111, 1000, 1010], [2, 1001, 1111, 1000, 1010]]},
+    )
+    wrong = "0" * 64
+    (out / tool.AREA / (wrong + ".sqlite")).write_bytes(tool.snapshot(src, A, C)[0])
+    with pytest.raises(tool.Refused, match="snapshot_mismatch"):
+        xp.export(out, wrong)
+
+
+@pytest.mark.parametrize(
+    "alter",
+    [
+        "CREATE VIEW alien AS SELECT 1",
+        "UPDATE sources SET sha256=''",
+        "DELETE FROM meta WHERE key='finality'",
+        "UPDATE bars SET open_cents=1.1",
+        "UPDATE bars SET close_cents=1",
+        "UPDATE bars SET volume_shares=1",
+        "UPDATE sources SET code='999991.BJ'",
+        "UPDATE bars SET trade_date='2000-01-01'",
+        "WITH RECURSIVE x(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM x WHERE i<125) "
+        "INSERT INTO sessions SELECT i FROM x",
+        "WITH RECURSIVE x(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM x WHERE i<7000) "
+        "INSERT INTO sources SELECT i,'',0,'{}' FROM x",
+    ],
+)
+def test_refuse_noncontract_price_export_even_with_matching_hash(roots, alter):
+    import tdx_reference_export as xp
+
+    src, out = roots
+    (src / "sh/lday/sh999991.day").write_bytes(row(A))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.deserialize(tool.snapshot(src, A, B)[0])
+        conn.execute(alter)
+        conn.commit()
+        data = conn.serialize()
+    digest = tool.sha(data)
+    tool.publish(out / tool.AREA / (digest + ".sqlite"), data)
+    with pytest.raises(tool.Refused):
+        xp.export(out, digest)
+    assert not list(out.rglob("*.gz"))
