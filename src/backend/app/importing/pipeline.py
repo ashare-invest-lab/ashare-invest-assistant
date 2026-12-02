@@ -59,6 +59,7 @@ from app.domain.trades import batch_revert_void_reason
 from app.importing import findings as fnd
 from app.importing import storage
 from app.importing.cash_movements import revert_cash, write_cash
+from app.importing.ledger_at import compare, trade_entry
 from app.importing.masking import holder_hmac
 from app.importing.preview import (
     Preview,
@@ -84,10 +85,6 @@ _HOLDER_MARKET: Final = {"A": "SH", "0": "SZ"}
 
 def _bj_day(ts: dt.datetime) -> dt.date:
     return ts.astimezone(BEIJING).date()
-
-
-def _time_str(ts: dt.datetime | None) -> str:
-    return "" if ts is None else ts.astimezone(BEIJING).time().isoformat("seconds")
 
 
 def _dec(v: str | None) -> Decimal | None:
@@ -160,27 +157,7 @@ def ledger_entries(conn: Connection, account_id: uuid.UUID) -> list[pf.LedgerEnt
         cost = Decimal(o["cost_price"]) if o["cost_price"] is not None else Decimal(0)
         out.append(pf.LedgerEntry(o["as_of_date"], "", 0, o["security_code"], qty, -(cost * qty)))
     for t in conn.execute(select(trades).where(_live_trades(account_id))).mappings():
-        qty = Decimal(t["quantity"])
-        fees = [t[c] for c in ("commission", "stamp_tax", "transfer_fee", "other_fee")]
-        fee_sum = sum((Decimal(f) for f in fees if f is not None), Decimal(0))
-        amount = Decimal(t["amount"]) if t["amount"] is not None else qty * Decimal(t["price"])
-        cash = pf.trade_cash(
-            t["side"],
-            amount,
-            fee_sum,
-            None if t["net_amount"] is None else Decimal(t["net_amount"]),
-        )
-        out.append(
-            pf.LedgerEntry(
-                t["trade_date"],
-                _time_str(t["traded_at"]),
-                1,
-                t["security_code"],
-                qty if t["side"] == "buy" else -qty,
-                cash,
-                t["traded_at"],
-            )
-        )
+        out.append(trade_entry(t))
     for e in conn.execute(
         select(account_events).where(
             account_events.c.account_id == account_id,
@@ -702,7 +679,9 @@ def confirm(
         snap_id = _commit_snapshot(conn, batch, selected)
         written["snapshot_positions"] = len(selected)
         rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
-        reconciliation = run_reconciliation(conn, batch.account_id, snap_id, trigger="import")
+        reconciliation = run_reconciliation(
+            conn, batch.account_id, snap_id, trigger="import", pending_batch_id=batch.id
+        )
     if batch.kind == "trades":
         if written["trades"] == 0 and written["events"] == 0:
             raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
@@ -713,7 +692,9 @@ def confirm(
             .limit(1)
         ).first()
         if latest is not None:
-            reconciliation = run_reconciliation(conn, batch.account_id, latest.id, trigger="import")
+            reconciliation = run_reconciliation(
+                conn, batch.account_id, latest.id, trigger="import", pending_batch_id=batch.id
+            )
     conn.execute(
         update(import_batches)
         .where(import_batches.c.id == batch.id)
@@ -931,61 +912,19 @@ def last_cash_balance(conn: Connection, account_id: uuid.UUID) -> Decimal | None
     return None if row is None else Decimal(row[0])
 
 
-def _chain_breaks(conn: Connection, account_id: uuid.UUID) -> int:
-    n = 0
-    for fl in conn.execute(
-        select(import_rows.c.findings)
-        .join(import_batches, import_batches.c.id == import_rows.c.batch_id)
-        .where(
-            import_batches.c.account_id == account_id,
-            import_batches.c.status == "committed",
-            import_rows.c.committed_trade_id.is_not(None),
-        )
-    ).scalars():
-        n += sum(1 for f in fl or [] if f["code"] == "IMPORT_CASH_CHAIN_BREAK")
-    return n
-
-
 def run_reconciliation(
-    conn: Connection, account_id: uuid.UUID, snapshot_id: uuid.UUID, *, trigger: str
+    conn: Connection,
+    account_id: uuid.UUID,
+    snapshot_id: uuid.UUID,
+    *,
+    trigger: str,
+    pending_batch_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    has_ledger = bool(ledger_entries(conn, account_id))
-    snap = conn.execute(
-        select(broker_position_snapshots).where(broker_position_snapshots.c.id == snapshot_id)
-    ).one()
+    result = compare(conn, account_id, snapshot_id, pending_batch_id)
+    verified, unknown = result or ([], [])
+    items = verified + unknown
+    status = "diff" if verified else "not_imported" if unknown or result is None else "matched"
     run_id = uuid.uuid4()
-    if not has_ledger:
-        conn.execute(
-            insert(reconciliation_runs).values(
-                id=run_id,
-                account_id=account_id,
-                snapshot_id=snapshot_id,
-                trigger=trigger,
-                status="not_imported",
-            )
-        )
-        return {"status": "not_imported", "diff_count": 0}
-    lots = pf.replay(ledger_entries(conn, account_id))
-    broker: dict[str, tuple[Decimal, Decimal | None]] = {}
-    for it in conn.execute(
-        select(broker_position_snapshot_items).where(
-            broker_position_snapshot_items.c.snapshot_id == snapshot_id
-        )
-    ).mappings():
-        q = Decimal(it["quantity"] or 0)
-        prev = broker.get(it["security_code"])
-        broker[it["security_code"]] = (
-            q + (prev[0] if prev else Decimal(0)),
-            None if it["broker_cost_price"] is None else Decimal(it["broker_cost_price"]),
-        )
-    items = pf.reconcile(
-        lots,
-        broker,
-        ours_cash=last_cash_balance(conn, account_id),
-        broker_cash=None if snap.cash_balance is None else Decimal(snap.cash_balance),
-        chain_breaks=_chain_breaks(conn, account_id),
-    )
-    status = "diff" if items else "matched"
     conn.execute(
         insert(reconciliation_runs).values(
             id=run_id,
@@ -1006,14 +945,18 @@ def run_reconciliation(
                     "security_code": i.security_code,
                     "ours": {"value": i.ours},
                     "broker": {"value": i.broker},
-                    "diff": {"value": i.diff},
+                    "diff": (
+                        {"value": i.diff}
+                        if i.diff is not None
+                        else {"value": None, "verification": "unknown"}
+                    ),
                     "possible_causes": [i.note],
                     "suggested_actions": list(i.actions),
                 }
                 for i in items
             ],
         )
-    return {"status": status, "diff_count": len(items)}
+    return {"status": status, "diff_count": len(verified)}
 
 
 # ---------------------------------------------------------------------------

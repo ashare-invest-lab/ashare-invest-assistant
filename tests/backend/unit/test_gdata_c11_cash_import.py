@@ -445,3 +445,215 @@ def test_positions_reject_coverage_acknowledgement(case):
     call, _, account, _ = case
     path = batch(call, account, kind="positions")
     field_error(confirm(call, path, 400, acknowledge_coverage=False), "acknowledge_coverage")
+
+
+@pytest.mark.parametrize(
+    ("scenario", "verified", "pending"),
+    [
+        ("pre-sale", {}, set()),
+        ("wrong-pre-sale", {"quantity_mismatch": "-10", "cash_gap": "-10.00"}, set()),
+        ("cost-before-sale", {"cost_differs": "-1.0000"}, set()),
+        ("post-sale", {}, set()),
+        ("zero-balance", {}, set()),
+        ("tied-last-trades", {}, {"cash_gap"}),
+        ("no-snapshot-cash", {}, {"cash_gap"}),
+        ("sibling-currency", {}, {"cash_gap", "cost_differs"}),
+        ("no-balance", {}, {"cash_gap"}),
+        ("partial", {"missing_in_ours": "-100"}, {"cash_gap"}),
+        ("chain-before-cut", {"cash_chain_break": "1"}, set()),
+        ("chain-after-cut", {}, set()),
+        ("later-opening", {}, set()),
+        ("later-event", {}, set()),
+        ("earlier-event", {"quantity_mismatch": "10"}, set()),
+        ("undated-event", {}, {"quantity_mismatch"}),
+        ("same-second", {}, {"cash_gap", "quantity_mismatch"}),
+        ("undated-sale", {}, {"cash_gap", "quantity_mismatch"}),
+        ("cash-before-cut", {}, {"cash_gap"}),
+        ("cash-after-cut", {}, set()),
+        ("unknown-quantity", {}, {"quantity_mismatch"}),
+        ("assumed-time", {}, {"cash_gap", "quantity_mismatch"}),
+    ],
+)
+def test_recon_asof(case, scenario, verified, pending):
+    """A new reconciliation must not borrow the live ledger's later cash or quantities."""
+    from sqlalchemy import insert
+
+    from app.db.tables.accounts import (
+        accounts,
+        broker_position_snapshot_items,
+        broker_position_snapshots,
+        import_batches,
+        opening_positions,
+        reconciliation_items,
+        reconciliation_runs,
+    )
+    from app.importing.pipeline import run_reconciliation
+
+    _, _, ident, conn = case
+    aid = UUID(ident)
+    owner = conn.execute(select(accounts.c.user_id).where(accounts.c.id == aid)).scalar_one()
+    code = "999991.SH"
+
+    def put(table, **values):
+        return conn.execute(insert(table).values(**values).returning(table.c.id)).scalar_one()
+
+    def at(n, h):
+        return dt.datetime.combine(day(n), dt.time(h), BEIJING).astimezone(dt.UTC)
+
+    after = scenario in {"post-sale", "no-balance", "partial", "chain-before-cut"}
+    cutoff = at(3, 16 if after else 10)
+    source = put(import_batches, account_id=aid, user_id=owner, kind="trades", status="previewed")
+    parts = 2 if scenario == "tied-last-trades" else 1
+    for i in range(parts):
+        put(
+            trades,
+            account_id=aid,
+            user_id=owner,
+            source="import",
+            import_batch_id=source,
+            security_code=code,
+            side="buy",
+            quantity=200 // parts,
+            price=5,
+            trade_date=day(2),
+            traded_at=at(2, 14),
+            cash_balance_after=0 if scenario == "zero-balance" else 1000 + i * 500,
+        )
+    sale = put(
+        trades,
+        account_id=aid,
+        user_id=owner,
+        source="import",
+        import_batch_id=source,
+        security_code=code,
+        side="sell",
+        quantity=200,
+        price=5,
+        trade_date=day(3),
+        traded_at={"undated-sale": None, "same-second": cutoff}.get(scenario, at(3, 14)),
+        cash_balance_after=None if scenario in {"no-balance", "partial"} else 2000,
+    )
+    if scenario.startswith("chain-"):
+        put(
+            import_rows,
+            batch_id=source,
+            row_no=2,
+            kind="trade",
+            status="warning",
+            committed_trade_id=sale,
+            findings=[{"code": "IMPORT_CASH_CHAIN_BREAK"}],
+        )
+    if scenario == "later-opening":
+        put(
+            opening_positions,
+            account_id=aid,
+            security_code="999992.SH",
+            as_of_date=day(4),
+            quantity=50,
+            cost_price=3,
+        )
+    if scenario.endswith("-event"):
+        event = put(
+            account_events,
+            account_id=aid,
+            import_batch_id=source,
+            security_code=code,
+            occurred_on=day(3),
+            kind="bonus_share",
+            quantity=10,
+            amount=0,
+        )
+        clock = {"earlier-event": "09:00:00", "later-event": "11:00:00"}.get(scenario)
+        put(
+            import_rows,
+            batch_id=source,
+            row_no=3,
+            kind="event",
+            status="ok",
+            committed_event_id=event,
+            normalized={"trade_time": clock},
+        )
+    if scenario.startswith("cash-"):
+        put(
+            cash_movements,
+            account_id=aid,
+            kind="deposit",
+            amount=50,
+            occurred_at=at(3, 9 if scenario == "cash-before-cut" else 11),
+        )
+    b = put(
+        import_batches,
+        account_id=aid,
+        user_id=owner,
+        kind="positions",
+        status="committed",
+        snapshot_as_of=cutoff,
+        file_findings=(
+            [{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}] if scenario == "assumed-time" else []
+        ),
+    )
+    cash = {"wrong-pre-sale": 1010, "zero-balance": 0, "no-snapshot-cash": None}.get(
+        scenario, 2000 if after else 1000
+    )
+    s = put(
+        broker_position_snapshots,
+        account_id=aid,
+        import_batch_id=b,
+        version_no=1,
+        as_of=cutoff,
+        cash_balance=cash,
+        currency="USD" if scenario == "sibling-currency" else "CNY",
+    )
+    qty = {"wrong-pre-sale": 210, "partial": 100, "unknown-quantity": None}.get(
+        scenario, 0 if after else 200
+    )
+    put(
+        broker_position_snapshot_items,
+        snapshot_id=s,
+        security_code=code,
+        quantity=qty,
+        broker_cost_price=6 if scenario == "cost-before-sale" else 5,
+    )
+    summary = run_reconciliation(conn, aid, s, trigger="import", pending_batch_id=source)
+    rows = conn.execute(
+        select(reconciliation_items)
+        .join(reconciliation_runs)
+        .where(reconciliation_runs.c.snapshot_id == s)
+    ).all()
+    assert summary == {
+        "status": "diff" if verified else "not_imported" if pending else "matched",
+        "diff_count": len(verified),
+    }
+    assert len(rows) == len(verified) + len(pending)
+    for item in rows:
+        if item.kind in pending:
+            assert item.diff == {"value": None, "verification": "unknown"}
+            assert item.ours == {"value": None}
+            assert "不可核" in item.possible_causes[0]
+        else:
+            assert item.diff == {"value": verified[item.kind]}
+
+
+def test_recon_asof_rejects_sibling_snapshot(case):
+    from sqlalchemy import insert
+
+    from app.common.errors import AppError, ErrorCode
+    from app.db.tables.accounts import accounts, broker_position_snapshots, import_batches
+    from app.importing.pipeline import run_reconciliation
+
+    _, create, ident, conn = case
+    aid, sibling = UUID(ident), UUID(create())
+    owner = conn.execute(select(accounts.c.user_id).where(accounts.c.id == aid)).scalar_one()
+    b = conn.execute(
+        insert(import_batches)
+        .values(user_id=owner, account_id=sibling, kind="positions", status="committed")
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    s = conn.execute(
+        insert(broker_position_snapshots)
+        .values(account_id=sibling, import_batch_id=b, version_no=1)
+        .returning(broker_position_snapshots.c.id)
+    ).scalar_one()
+    with pytest.raises(AppError) as caught:
+        run_reconciliation(conn, aid, s, trigger="manual")
+    assert caught.value.code == ErrorCode.NOT_FOUND
