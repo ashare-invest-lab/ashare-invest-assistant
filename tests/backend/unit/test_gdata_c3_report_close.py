@@ -131,7 +131,7 @@ def test_fill_close_filters_out_ineligible_bars(
         "adj_type_1": "none",
         "source_1": "mairui",
         "source_licence_id_1": LICENCE_ID,
-        "fetched_at_1": NOW,
+        "fetched_at_1": dt.datetime.combine(DAY, dt.time(17, 30), BEIJING),
         "fetched_at_2": dt.datetime(2026, 11, 18, 17, 10, tzinfo=BEIJING),
         "close_1": 0,
     }

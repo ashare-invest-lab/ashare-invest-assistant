@@ -82,7 +82,12 @@ def _fill_close(
     stocks: list[dict[str, Any]],
 ) -> list[dt.datetime]:
     # daily_snapshot imports covered from this module.
-    from app.marketdata.daily_snapshot import BEIJING, FINAL_AFTER, active_licence_id
+    from app.marketdata.daily_snapshot import (
+        BEIJING,
+        FINAL_AFTER,
+        active_licence_id,
+        report_bar_cutoff,
+    )
 
     current_stocks = [stock for stock in stocks if stock.get("change_from_previous") != "removed"]
     if not current_stocks:
@@ -107,7 +112,7 @@ def _fill_close(
             bar_columns.trade_date == date,
             bar_columns.source == "mairui",
             bar_columns.source_licence_id == licence_id,
-            bar_columns.fetched_at <= now,
+            bar_columns.fetched_at <= report_bar_cutoff(date, now),
             bar_columns.fetched_at >= dt.datetime.combine(date, FINAL_AFTER, BEIJING),
             bar_columns.is_suspended.is_(False),
             bar_columns.close > 0,

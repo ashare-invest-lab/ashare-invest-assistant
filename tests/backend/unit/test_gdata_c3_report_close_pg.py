@@ -33,6 +33,7 @@ DAY = dt.date(2026, 11, 18)
 PREVIOUS_DAY = DAY - dt.timedelta(days=1)
 CLOSE_AT = dt.datetime.combine(DAY, dt.time(15), BEIJING)
 FINAL_AT = dt.datetime.combine(DAY, dt.time(17, 10), BEIJING)
+AS_OF = dt.datetime.combine(DAY, dt.time(17, 30), BEIJING)
 NOW = dt.datetime.combine(DAY, dt.time(18), BEIJING).astimezone(dt.UTC)
 ONE_SECOND = dt.timedelta(seconds=1)
 OWNER = uuid.UUID(int=1)
@@ -108,7 +109,10 @@ def seed_bar(conn: Connection, code: str, **overrides: object) -> None:
     [
         pytest.param(FINAL_AT - ONE_SECOND, None, id="17-09-59-excluded"),
         pytest.param(FINAL_AT, "11.0000", id="17-10-00-included"),
-        pytest.param(NOW, "11.0000", id="now-included"),
+        pytest.param(AS_OF - dt.timedelta(minutes=1), "11.0000", id="17-29-included"),
+        pytest.param(AS_OF, "11.0000", id="17-30-included"),
+        pytest.param(AS_OF + dt.timedelta(minutes=1), None, id="17-31-excluded"),
+        pytest.param(NOW, None, id="after-analysis-at-generation"),
         pytest.param(NOW + ONE_SECOND, None, id="future-excluded"),
     ],
 )
@@ -179,7 +183,7 @@ def test_build_fills_current_stocks_in_one_query_and_keeps_removed_empty(
     )
     # Allow multiple fetch versions only inside this test's disposable database.
     conn.execute(text("ALTER TABLE market.daily_bars DROP CONSTRAINT pk_daily_bars"))
-    seed_bar(conn, CURRENT, fetched_at=NOW, close=Decimal("12.3457"))
+    seed_bar(conn, CURRENT, fetched_at=AS_OF, close=Decimal("12.3457"))
     seed_bar(conn, CURRENT, fetched_at=FINAL_AT, close=Decimal("9"))
     seed_bar(conn, REMOVED, close=Decimal("9.50"))
     # Keep the unrelated dimension clocks empty while using the real report archive.

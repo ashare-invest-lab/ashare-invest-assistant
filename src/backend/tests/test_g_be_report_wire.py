@@ -40,6 +40,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.importing.pipeline import rebuild_holdings
+from app.licences import service as licences
 from app.marketdata import daily_snapshot
 from app.reports import comparison, dimensions, service
 from app.schemas.enums import Dimension
@@ -204,6 +205,84 @@ def stored_report_body(conn: Connection, report_id: uuid.UUID) -> dict[str, Any]
             select(daily_reports.c.body).where(daily_reports.c.id == report_id)
         ).scalar_one(),
     )
+
+
+def analyzed_report_source(conn: Connection) -> uuid.UUID:
+    daily.analyze(
+        conn, cast(Settings, SimpleNamespace(daily_bars_source="mairui")), OWNER, DAY, "user"
+    )
+    # The fixture's trade date is historical. Place this newly created test snapshot
+    # at that day's analysis slot so the report can select it by its creation time.
+    return conn.execute(
+        update(data_snapshots)
+        .where(data_snapshots.c["items"]["schema_version"].astext == daily_snapshot.OWNED_VERSION)
+        .values(created_at=at(17, 30))
+        .returning(data_snapshots.c.id)
+    ).scalar_one()
+
+
+def report_amount(body: dict[str, Any], code: str) -> tuple[Any, Any, list[str]]:
+    stock = next(s for s in body["stocks"] if s["security_code"] == code)
+    evidence = next(e for e in body["evidence"] if e["id"] == code + ":dimension:f.amount")
+    gaps = [g["message"] for g in body["gaps"] if g["key"] == f"stocks.{code}.capital.f.amount"]
+    return stock["amount"], evidence["value"], gaps
+
+
+def test_report_amount_unit_needs_the_matching_daily_source(world: Connection) -> None:
+    # Both instruments carry identical CNY metadata. Only the licensed, normalized
+    # adapter row corroborates a production amount. A synthetic source stays pending.
+    world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0])
+        .values(amount=0, fetched_at=at(17, 30))
+    )
+    world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[1])
+        .values(source="fake", source_licence_id=None, fetched_at=at(17, 29))
+    )
+    analyzed_report_source(world)
+    body = report_body(world)
+    assert report_amount(body, CODES[0]) == ("0.0000", "0.0000", [])
+    header, value, gaps = report_amount(body, CODES[1])
+    assert header is None
+    assert Decimal(value) == Decimal("1234.56")
+    assert len(gaps) == 1
+    assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
+
+
+def test_report_does_not_borrow_another_observations_amount_basis(world: Connection) -> None:
+    analyzed_report_source(world)
+    # Same day, licence and numerical amount, but not the observation in the snapshot.
+    world.execute(
+        update(daily_bars).where(daily_bars.c.code == CODES[0]).values(fetched_at=at(17, 29))
+    )
+    header, value, gaps = report_amount(report_body(world), CODES[0])
+    assert Decimal(header) == Decimal("1234.56")
+    assert value is None
+    assert gaps
+
+
+@pytest.mark.parametrize("operation", ["hold", "delete"])
+def test_new_report_rechecks_licence_and_preserves_archive(
+    world: Connection, operation: str
+) -> None:
+    source_id = analyzed_report_source(world)
+    frozen = select(data_snapshots).where(data_snapshots.c.id == source_id)
+    source = world.execute(frozen).one()
+    first_id = service.build(world, OWNER, DAY, at(17, 45))
+    first = stored_report_body(world, first_id)
+    assert report_amount(first, CODES[0]) == ("1234.5600", "1234.5600", [])
+    if operation == "hold":
+        licences.hold(world, OWNER)
+    else:
+        assert licences.delete_licence(world, user_id=OWNER)
+    header, value, gaps = report_amount(report_body(world), CODES[0])
+    assert header is None
+    assert value is None
+    assert gaps
+    assert world.execute(frozen).one() == source
+    assert stored_report_body(world, first_id) == first
 
 
 def test_analyze_persists_owned_snapshot_without_active_strategy(world: Connection) -> None:
