@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 
 from app.config import Settings
-from app.ingest.daily_bars_multiday import DEFAULT_PAGE_DAYS, MultidayBatch, schedule
+from app.ingest.daily_bars_multiday import DEFAULT_PAGE_DAYS, MAX_PAGE_DAYS, MultidayBatch, schedule
 from app.ingest.daily_bars_plan import DailyBarsPlanError
 from app.ingest.daily_lists import DailyHaltError
 from app.workers.jobs import _engine
@@ -28,7 +28,8 @@ def main(argv: list[str] | None = None) -> int:
         "--page-days",
         type=int,
         default=DEFAULT_PAGE_DAYS,
-        help="开市日/请求，最多 8 天，上游单次行数上限未验证",
+        help=f"每次请求的开市日数，默认 {DEFAULT_PAGE_DAYS}，最多 {MAX_PAGE_DAYS}。"
+             "上游单次行数上限未验证，长页请先单股单页核对。",
     )
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args(argv)
