@@ -155,7 +155,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
       {hasEst ? (
         <div className="muted small" data-testid="est-note" style={{ margin: '4px 0 8px' }}>
           {[hasOffMaster ? '部分持仓不在证券主数据中' : null, hasNoPrice ? '部分持仓没有日线收盘价，也没有持仓快照参考价' : null].filter(Boolean).join('；')}
-          ，其现价、市值、盈亏显示“—”。{p.total_assets != null ? '仓位与总资产按成本估算。' : ''}
+          ，相应行的现价、市值和盈亏显示“—”。{p.total_assets != null ? '仓位与总资产仅对缺价部分按成本估算。' : ''}
         </div>
       ) : null}
       <Table<PortfolioPosition>
@@ -177,7 +177,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
           { title: '可卖', dataIndex: 'sellable_qty', align: 'right', render: (v: string) => <span className="mono">{fmtNum(v, 0)}</span> },
           { title: '摊薄成本', dataIndex: 'cost_price', align: 'right', render: (v: string) => <span className="mono">{fmtNum(v, 3)}</span> },
           {
-            title: '现价', key: 'last', align: 'right',
+            title: scope === 'all' ? '加权参考价' : '现价', key: 'last', align: 'right',
             render: (_: unknown, r) => { const lp = lastPrice(r); return lp === null ? dashCell : <span className="mono">{fmtNum(lp, 3)}</span>; },
           },
           { title: '市值', dataIndex: 'market_value', align: 'right', render: (v: string | null) => (v === null ? dashCell : <span className="mono">{fmtAmount(v)}</span>) },

@@ -1,10 +1,18 @@
 """Portfolio account evidence against synthetic rows in a rollback-only PostgreSQL transaction."""
 
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
 from app.api.v1 import portfolio
-from app.db.tables.accounts import accounts, holdings, trades
+from app.db.tables.accounts import (
+    accounts,
+    broker_position_snapshot_items,
+    broker_position_snapshots,
+    holdings,
+    import_batches,
+    trades,
+)
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars
 from sqlalchemy import insert
@@ -21,7 +29,9 @@ CODE = "689901.SH"
 @pytest.fixture(autouse=True)
 def synthetic_clock(monkeypatch, clock):
     monkeypatch.setattr(fixture, "CODE", CODE)
-    monkeypatch.setattr(fixture, "PRIOR_CLOSE_AT", fixture.slice1.at(fixture.DAY, "10:00"))
+    monkeypatch.setattr(
+        fixture, "PRIOR_CLOSE_AT", fixture.slice1.at(fixture.DAY, "10:00")
+    )
     monkeypatch.setattr(portfolio, "dt", fixture.slice1.aggregates.dt)
 
 
@@ -106,3 +116,70 @@ def test_ineligible_daily_prices_fall_back_to_labelled_cost(rows, reason):
     assert gap["reason"] == (
         "data_licence_unavailable" if reason == "licence" else "no_source"
     )
+
+
+@pytest.mark.parametrize(
+    "licenced,second_reference,total,mv,weight",
+    [
+        (False, None, "3700.00", None, "45.95"),
+        (False, 8, "4300.00", "2300.00", "53.49"),
+        (True, None, "5300.00", "3300.00", "62.26"),
+    ],
+)
+def test_broker_references_stay_with_their_own_quantities(
+    rows, licenced, second_reference, total, mv, weight
+):
+    second = uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副户")
+    )
+    if not licenced:
+        rows.conn.execute(
+            user_data_licences.update()
+            .where(user_data_licences.c.id == rows.licence)
+            .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+        )
+    for aid, qty, ref, stamp in [
+        (rows.account, 100, 7, "15:00"),
+        (second, 200, second_reference, "16:00"),
+    ]:
+        batch, sid = uuid4(), uuid4()
+        rows.conn.execute(
+            insert(import_batches).values(
+                id=batch,
+                user_id=rows.owner,
+                account_id=aid,
+                status="committed",
+                kind="positions",
+            )
+        )
+        rows.conn.execute(
+            insert(broker_position_snapshots).values(
+                id=sid,
+                import_batch_id=batch,
+                account_id=aid,
+                version_no=2,
+                as_of=fixture.slice1.at(fixture.DAY, stamp),
+                cash_balance=1000,
+            )
+        )
+        rows.conn.execute(
+            insert(broker_position_snapshot_items).values(
+                snapshot_id=sid,
+                security_code=CODE,
+                quantity=qty,
+                sellable_quantity=qty,
+                broker_cost_price=5,
+                last_price_ref=ref,
+            )
+        )
+    value = read(rows, rows.account, second)
+    a, b = (read(rows, aid) for aid in (rows.account, second))
+    assert Decimal(value["total_assets"]) == Decimal(a["total_assets"]) + Decimal(
+        b["total_assets"]
+    )
+    row = value["positions"][0]
+    assert value["total_assets"] == total and row["qty"] == "300"
+    assert row["market_value"] == mv and row["weight_pct"] == weight
+    assert row["estimated"] == (mv is None) and (row["pnl"] is None) == (mv is None)
+    assert (value["data_status"] == "partial") == (mv is None)

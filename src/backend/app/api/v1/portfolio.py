@@ -407,7 +407,7 @@ def build_portfolio(
 ) -> dict[str, Any]:
     now = dt.datetime.now(BEIJING)
     today = now.date()
-    merged: dict[str, _Pos] = {}
+    by_code: dict[str, list[_Pos]] = {}
     gaps: list[dict[str, str]] = []
     cash = ZERO
     positions_verified = True
@@ -423,16 +423,8 @@ def build_portfolio(
         else:
             cash += acc.cash
         for code, p in acc.positions.items():
-            m = merged.setdefault(code, _Pos())
-            m.qty += p.qty
-            m.cost_total += p.cost_total
-            m.sellable += p.sellable
-            m.cost_known = m.cost_known and p.cost_known
-            if p.price is not None and (
-                m.price_at is None or (p.price_at and p.price_at > m.price_at)
-            ):
-                m.price, m.price_at = p.price, p.price_at
-    codes = set(merged)
+            by_code.setdefault(code, []).append(p)
+    codes = set(by_code)
     types: dict[str, str] = {}
     names: dict[str, str] = {}
     if codes:
@@ -452,54 +444,58 @@ def build_portfolio(
     from app.marketdata.quotes_read import _daily_closes
 
     licence = active_licence_id(conn, owner, now) if owner and types else None
-    if licence is not None:
-        for code, bar in _daily_closes(conn, tuple(sorted(types)), licence, now).items():
-            if bar.close > 0:
-                merged[code].price = bar.close
-                merged[code].price_at = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
+    closes = _daily_closes(conn, tuple(sorted(types)), licence, now) if licence else {}
 
     rows: list[dict[str, Any]] = []
     total_value = ZERO
     value_missing = False
     no_price = cb = unknown = no_cost = False
     price_times: list[dt.datetime] = []
-    for code in sorted(merged):
-        p = merged[code]
-        kind = instrument_kind(code, types.get(code))
-        # R6 ③ cost_price 不为 null；成本缺失（防御：导入要求成本价必填）按 0 输出并列缺口
-        cost_price = (p.cost_total / p.qty) if p.cost_known and p.qty else ZERO
-        if not p.cost_known:
-            no_cost = True
-        # v0.2.9 #1：不在证券主数据中（可转债或其他）→ 无行情、按成本估算
+    for code, parts in sorted(by_code.items()):
         stype = types.get(code)
-        price = None if stype is None else p.price
-        mv = pnl = pnl_pct = None
+        qty = sum((p.qty for p in parts), ZERO)
+        sellable = sum((p.sellable for p in parts), ZERO)
+        cost = sum((p.cost_total for p in parts), ZERO)
+        cost_known = all(p.cost_known for p in parts)
+        cost_price = cost / qty if cost_known and qty else ZERO
+        no_cost |= not cost_known
+        value = ZERO
         estimated = False
-        if price is not None and price > 0:
-            mv = price * p.qty
-            value = mv
-            if p.price_at is not None:
-                price_times.append(p.price_at)
-            if p.cost_known:
-                pnl = mv - p.cost_total
-                pnl_pct = (pnl / p.cost_total * 100) if p.cost_total else None
-        else:
-            estimated = True
+        bar = closes.get(code)
+        # An owner-visible market close applies to all selected accounts. A broker
+        # reference is only evidence for the specific account that supplied it.
+        for part in parts:
+            if bar is not None and bar.close > 0:
+                price = bar.close
+                stamp = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
+            else:
+                price, stamp = (part.price, part.price_at) if stype else (None, None)
+            if price is not None and price > 0:
+                value += price * part.qty
+                if stamp is not None:
+                    price_times.append(stamp)
+            else:
+                estimated = True
+                value += part.cost_total
+                value_missing |= not part.cost_known
+        if estimated:
+            kind = instrument_kind(code, stype)
             if kind == "convertible_bond":
                 cb = True
             elif stype is None:
                 unknown = True
             else:
                 no_price = True
-            value = p.cost_total
-            value_missing |= not p.cost_known
+        mv = None if estimated else value
+        pnl = mv - cost if mv is not None and cost_known else None
+        pnl_pct = pnl / cost * 100 if pnl is not None and cost else None
         total_value += value
         rows.append(
             {
                 "security_code": code,
                 "name": names.get(code, code),
-                "qty": format(p.qty.normalize(), "f"),
-                "sellable_qty": format(p.sellable.normalize(), "f"),
+                "qty": format(qty.normalize(), "f"),
+                "sellable_qty": format(sellable.normalize(), "f"),
                 "cost_price": _n(cost_price, PRICE_DP),
                 "market_value": _s(mv),
                 "pnl": _s(pnl),
