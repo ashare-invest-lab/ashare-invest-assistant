@@ -21,6 +21,7 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -39,6 +40,22 @@ from app.workers.runner import run
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 _last_realtime_quotes_tick: float | None = None
 HISTORY_START_SLACK_S = 11
+_REALTIME_STOP_REASONS = frozenset(
+    {
+        "realtime_json_invalid",
+        "realtime_timestamp_missing",
+        "realtime_timestamp_invalid",
+        "realtime_code_invalid",
+        "realtime_upstream_error",
+        "credential_echo_rejected",
+        "STOP_or_halt_present",
+        "ingest_core_unavailable",
+        "egress_lease_unavailable",
+        "realtime_session_closed",
+        "realtime_licence_unavailable",
+        "engine_unavailable",
+    }
+)
 
 #: 已废弃的全站证书变量（T-A07）；只判断是否非空，从不读取或输出它的值
 LEGACY_LICENCE_ENV = "MAIRUI_LICENCE"
@@ -116,15 +133,39 @@ def tick_realtime_quotes(
         return
 
     _last_realtime_quotes_tick = now
+    stopped_error: type[Exception] | None = None
+    denied_codes: frozenset[str] | None = None
     try:
-        from app.marketdata.realtime_collect import realtime_quotes_task
+        from app.ingest.egress import EGRESS_DENIED_CODES
+        from app.marketdata.realtime_collect import (
+            RealtimeCollectionStoppedError,
+            realtime_quotes_task,
+        )
 
+        stopped_error = RealtimeCollectionStoppedError
+        denied_codes = EGRESS_DENIED_CODES
         if engine is None:
             realtime_quotes_task(settings)
         else:
             realtime_quotes_task(settings, engine=engine)
     except Exception as exc:  # noqa: BLE001 - realtime collection must not stop heartbeat
-        logging.warning("realtime quotes tick failed: %s", type(exc).__name__)
+        if stopped_error is not None and isinstance(exc, stopped_error):
+            reason = "unknown"
+            if exc.args and isinstance(exc.args[0], str):
+                candidate = str.__str__(exc.args[0])
+                if (
+                    candidate in _REALTIME_STOP_REASONS
+                    or re.fullmatch(r"realtime_http_[0-9]{3}", candidate)
+                    or (
+                        denied_codes is not None
+                        and candidate.startswith("egress_")
+                        and candidate.removeprefix("egress_") in denied_codes
+                    )
+                ):
+                    reason = candidate
+            logging.warning("realtime quotes tick failed: %s reason=%s", type(exc).__name__, reason)
+        else:
+            logging.warning("realtime quotes tick failed: %s", type(exc).__name__)
 
 
 def bootstrap_ingest_core(settings: Settings) -> Engine:
