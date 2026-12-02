@@ -730,3 +730,127 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     result = run(["bash", str(STALL)], {**env, "MQ_INODE_WARN": "-1"})
     assert result.returncode == 0
     assert "MERGEQ-GH-FAIL" in result.stdout and "BOX-INODE-HIGH" in result.stdout
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "old_cancelled", "later_retry", "empty", "push_only", "wrong_path",
+    "short_index", "foreign_head", "foreign_repo", "different_pr", "unlinked",
+    "different_base", "fork", "closed", "queued", "new_failure", "new_cancelled",
+    "invalid_date", "before_green", "skipped_scan", "no_scan_job", "wrong_attempt",
+    "empty_jobs", "stale", "conditional", "revoked", "changed_during_check", "skipped_step",
+])
+def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
+    require_tools()
+    repo = {"id": 1, "full_name": "test/example"}
+    link = {"number": 12, "base": {"repo": repo, "ref": "main"},
+            "head": {"sha": HEAD_12, "repo": repo}}
+
+    def stamp(n):
+        return f"2026-01-01T00:00:{n:02d}Z"
+
+    def workflow(n, file):
+        return {"id": n, "event": "pull_request", "path": ".github/workflows/" + file,
+                "head_sha": HEAD_12, "run_attempt": 1, "created_at": stamp(1),
+                "run_started_at": stamp(1), "updated_at": stamp(6), "status": "completed",
+                "conclusion": "success", "repository": repo, "head_repository": repo,
+                "pull_requests": [link]}
+
+    author = {"login": "fictional-author"}
+    comment = {"author": author, "createdAt": stamp(9), "body": f"可合入 @{HEAD_12[:8]}"}
+    pr = {"number": 12, "headRefOid": HEAD_12, "baseRefName": "main", "state": "OPEN",
+          "isDraft": False, "isCrossRepository": False, "comments": [comment],
+          "additions": 1, "deletions": 0, "labels": []}
+    ci = workflow(101, "ci.yml")
+    scan = workflow(102, "secret-scan.yml")
+    runs = [ci, scan, {**scan, "id": 103, "event": "push", "conclusion": "failure"}]
+    if case == "empty":
+        runs.clear()
+    if case == "push_only":
+        scan["event"] = "push"
+    if case == "wrong_path":
+        ci["path"] = ".github/workflows/fake.yml"
+    if case == "foreign_head":
+        scan["head_sha"] = HEAD_13
+    if case == "foreign_repo":
+        ci["head_repository"] = {"id": 2, "full_name": "test/other"}
+    if case == "different_pr":
+        link["number"] = 13
+    if case == "unlinked":
+        ci["pull_requests"] = []
+    if case == "different_base":
+        pr["baseRefName"] = "other"
+    if case == "fork":
+        pr["isCrossRepository"] = True
+    if case == "closed":
+        pr["state"] = "MERGED"
+    if case == "invalid_date":
+        scan["updated_at"] = None
+    if case == "stale":
+        ci["conclusion"] = "stale"
+    if case == "before_green":
+        comment["createdAt"] = stamp(5)
+    if case == "conditional":
+        comment["body"] += " 待核"
+    if case == "revoked":
+        pr["comments"].append({"author": author, "createdAt": stamp(10), "body": "撤销"})
+    if case in {"old_cancelled", "later_retry", "queued", "new_failure", "new_cancelled"}:
+        other = {**ci, "id": 104, "created_at": stamp(2), "run_started_at": stamp(2),
+                 "updated_at": stamp(4), "conclusion": "cancelled"}
+        runs.append(other)
+        if case == "old_cancelled":
+            ci.update(created_at=stamp(3), run_started_at=stamp(3))
+        if case == "later_retry":
+            ci.update(run_attempt=2, run_started_at=stamp(3))
+        if case == "queued":
+            other.update(status="queued", conclusion=None)
+        if case == "new_failure":
+            other["conclusion"] = "failure"
+
+    def jobs(r, label):
+        return {"total_count": 1, "jobs": [{
+            "id": r["id"] + 200, "name": label, "run_id": r["id"], "head_sha": HEAD_12,
+            "run_attempt": r["run_attempt"], "status": "completed",
+            "conclusion": "success", "completed_at": stamp(5),
+        }]}
+
+    range_jobs = jobs(scan, "gitleaks + secret_scan (S1–S9)")
+    steps = ("确定扫描范围", "gitleaks（.gitleaks.toml）", "secret_scan.py（同一套 S1–S9，含告警级规则）")
+    range_jobs["jobs"][0]["steps"] = [
+        {"name": name, "status": "completed", "conclusion": "success"} for name in steps
+    ]
+    if case == "skipped_step":
+        range_jobs["jobs"][0]["steps"][1]["conclusion"] = "skipped"
+    if case == "skipped_scan":
+        range_jobs["jobs"][0]["conclusion"] = "skipped"
+    if case == "no_scan_job":
+        range_jobs["jobs"][0]["name"] = "secret-scan rules self-test"
+    if case == "wrong_attempt":
+        range_jobs["jobs"][0]["run_attempt"] = 2
+    if case == "empty_jobs":
+        range_jobs = {"total_count": 0, "jobs": []}
+
+    index = {"workflow_runs": runs, "total_count": len(runs) + (case == "short_index")}
+    for name, data in {"pr": pr, "index": index, "101": jobs(ci, "fixtures"), "102": range_jobs}.items():
+        (tmp_path / name).write_text(json.dumps(data))
+    gh = tmp_path / "gh"
+    gh.write_text('''#!/bin/bash
+cd "$FIXTURE" || exit 1
+case "$*" in
+  "pr view 12 -R test/example --json "*) cat pr ;;
+  "api repos/test/example/actions/runs?head_sha=$HEAD&per_page=100")
+      if test -f checked && test "$CASE" = changed_during_check; then exit 1; fi
+      touch checked; cat index ;;
+  "api repos/test/example/actions/runs/101/jobs?per_page=100") cat 101 ;;
+  "api repos/test/example/actions/runs/102/jobs?per_page=100") cat 102 ;;
+  *) exit 1 ;;
+esac
+''')
+    gh.chmod(0o755)
+    env = {**os.environ, "R": "test/example", "MERGEQ_APPROVERS": author["login"],
+           "HEAD": HEAD_12, "CASE": case, "FIXTURE": str(tmp_path),
+           "PATH": str(tmp_path) + ":" + os.environ["PATH"]}
+    result = run(["bash", str(MERGE_APPROVED), "12"], env)
+    if case in {"valid", "old_cancelled", "later_retry"}:
+        assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
+    else:
+        assert result.returncode != 0 and not result.stdout

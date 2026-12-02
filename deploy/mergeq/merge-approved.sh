@@ -1,7 +1,7 @@
 #!/bin/bash
 # 校验当前 head 的白名单批准；stdout 仅输出可合并 SHA。
 # 已批准且净增超过 800 行时，在 stderr 提醒审查并注明过渡期豁免。
-set -u
+set -u -o pipefail
 
 deny() { printf '%s\n' "$1" >&2; exit 1; }
 error() { printf '%s\n' "$1" >&2; exit 2; }
@@ -17,9 +17,15 @@ R=${R:-${GH_REPO:-}}
 # 未设置时使用默认名单；显式空名单不允许任何人批准。
 approvers=${MERGEQ_APPROVERS-codeman840425-del}
 # 使用同一快照的 head、评论、标签和相对 base 的增删行数，避免混用不同 head。
-pr=$(gh pr view "$1" -R "$R" --json headRefOid,comments,additions,deletions,labels 2>/dev/null) ||
-  error '内部错误：无法读取 PR'
-sha=$(printf '%s\n' "$pr" | jq -er '
+read_pr() {
+  gh pr view "$1" -R "$R" --json number,baseRefName,isCrossRepository,state,isDraft,headRefOid,comments,additions,deletions,labels 2>/dev/null
+}
+pr=$(read_pr "$1") || error '内部错误：无法读取 PR'
+sha=$(printf '%s\n' "$pr" | jq -esr --argjson n "$1" '
+  if length == 1 then .[0] else error("invalid PR") end |
+  if .number == $n and .state == "OPEN" and .isDraft == false
+     and .baseRefName == "main" and .isCrossRepository == false
+  then . else error("invalid PR scope") end |
   def line_count: type == "number" and . >= 0 and floor == .;
   if (.headRefOid | type) == "string" and (.headRefOid | test("^[0-9a-fA-F]{40}$"))
      and (.comments | type) == "array"
@@ -29,15 +35,72 @@ sha=$(printf '%s\n' "$pr" | jq -er '
   then .headRefOid else error("invalid PR") end
 ' 2>/dev/null) || error '内部错误：PR 数据无效'
 
-runs=$(gh api "repos/$R/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null) ||
-  deny '未批准：无法取得当前 head 的工作流时间'
-arrival=$(printf '%s\n' "$runs" | jq -er '
-  if (.workflow_runs | type) != "array" then error("invalid runs")
-  else [.workflow_runs[].created_at | fromdateiso8601] |
-    if length == 0 then "none" else min end
-  end
-' 2>/dev/null) || error '内部错误：工作流时间数据无效'
-[ "$arrival" != none ] || deny '未批准：当前 head 没有工作流记录'
+# 当前头的首次工作流时间不足以证明 CI。按路径核必要运行和关联，
+# 使用本次尝试的开始时间识别重新运行，禁止旧绿覆盖新取消/失败。
+required() {
+  gh api "repos/$R/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null |
+  jq -ecs --arg repo "$R" --arg head "$sha" --argjson n "$1" '
+    def positive: type == "number" and . > 0 and floor == .;
+    def stamp: fromdateiso8601;
+    def started: (if .run_attempt > 1 then .run_started_at else .created_at end) | stamp;
+    def valid:
+      .repository.full_name == $repo and (.repository.id | positive)
+      and .head_repository.full_name == $repo and .head_repository.id == .repository.id
+      and (.pull_requests | type) == "array" and (.pull_requests | length) == 1
+      and .pull_requests[0].number == $n and .pull_requests[0].head.sha == $head
+      and .pull_requests[0].base.ref == "main"
+      and .pull_requests[0].head.repo.id == .repository.id
+      and .pull_requests[0].base.repo.id == .repository.id
+      and (.run_attempt | positive) and .status == "completed"
+      and (.conclusion == "success" or .conclusion == "cancelled")
+      and (.created_at | stamp) <= (.run_started_at | stamp)
+      and (.run_started_at | stamp) <= (.updated_at | stamp);
+    def choose($file):
+      map(select(.event == "pull_request" and .path == (".github/workflows/" + $file))) |
+      if length > 0 and all(.[]; valid) then . else error("incomplete workflow") end |
+      max_by([started,.id]) as $r |
+      if $r.conclusion == "success" and all(.[]; .conclusion == "success" or
+         ((started < ($r | started)) and (.updated_at | stamp) <= ($r.updated_at | stamp)))
+      then {id:$r.id, attempt:$r.run_attempt, finished:($r.updated_at | stamp),
+            latest:([.[].updated_at | stamp] | max)}
+      else error("workflow not green") end;
+    if length == 1 then .[0] else error("invalid response") end |
+    if (.workflow_runs | type) == "array" and .total_count == (.workflow_runs | length)
+       and .total_count == ([.workflow_runs[].id] | unique | length)
+       and all(.workflow_runs[]; (.id | positive) and .head_sha == $head
+         and (.event | type == "string" and length>0) and (.path | type == "string" and length>0))
+    then .workflow_runs else error("incomplete index") end |
+    {arrival:([.[].created_at | stamp] | min), ci:choose("ci.yml"), scan:choose("secret-scan.yml")}
+  ' 2>/dev/null
+}
+evidence=$(required "$1") || deny '未批准：当前 PR 主 CI 或增量扫描不完整或未通过'
+# 无条件签注须晚于首次到达和两条工作流的最终更新。
+arrival=$(jq -er '[.arrival,.ci.latest,.scan.latest] | max' <<<"$evidence") ||
+  error '内部错误：工作流时间无效'
+
+check_jobs() {
+  local job=$1 id
+  id=$(jq -er --arg job "$job" '.[$job].id' <<<"$evidence") || return 1
+  gh api "repos/$R/actions/runs/$id/jobs?per_page=100" 2>/dev/null |
+  jq -es --arg job "$job" --arg sha "$sha" --argjson runs "$evidence" '
+    def passed($step):
+      [.steps[] | select(.name == $step) | [.status,.conclusion]] == [["completed","success"]];
+    $runs[$job] as $r |
+    if length == 1 then .[0] else error("invalid jobs") end |
+    (.jobs | type) == "array" and .total_count == (.jobs | length)
+    and .total_count == ([.jobs[].id] | unique | length)
+    and all(.jobs[]; (.id | type == "number" and . > 0) and .run_id == $r.id
+        and .head_sha == $sha and .run_attempt == $r.attempt and .status == "completed"
+        and (.conclusion == "success" or .conclusion == "skipped")
+        and (.completed_at | fromdateiso8601) <= $r.finished)
+    and any(.jobs[]; .conclusion == "success")
+    and ($job != "scan" or
+      [.jobs[] | select(.name == "gitleaks + secret_scan (S1–S9)") |
+        .conclusion == "success" and passed("确定扫描范围")
+        and passed("gitleaks（.gitleaks.toml）")
+        and passed("secret_scan.py（同一套 S1–S9，含告警级规则）")] == [true])
+  ' >/dev/null 2>&1
+}
 
 decision=$(printf '%s\n' "$pr" | jq -er --arg approvers "$approvers" --argjson arrival "$arrival" '
   def revoke_body:
@@ -72,11 +135,15 @@ decision=$(printf '%s\n' "$pr" | jq -er --arg approvers "$approvers" --argjson a
 ' 2>/dev/null) || error '内部错误：批准评论数据无效'
 
 case "$decision" in
-  approved) printf '%s\n' "$sha" ;;
+  approved) ;;
   SIZE-NOTE\ *)
-    printf 'SIZE-NOTE #%s %s\n' "$1" "${decision#SIZE-NOTE }" >&2
-    printf '%s\n' "$sha" ;;
-  missing) deny '未批准：缺少晚于当前 head、绑定当前哈希的无条件白名单批准' ;;
+    printf 'SIZE-NOTE #%s %s\n' "$1" "${decision#SIZE-NOTE }" >&2 ;;
+  missing) deny '未批准：缺少晚于必要工作流完成时间、绑定当前哈希的无条件白名单批准' ;;
   revoked) deny '未批准：白名单作者已否决或撤销批准' ;;
   *) error '内部错误：批准判定结果无效' ;;
 esac
+
+check_jobs ci && check_jobs scan || deny '未批准：无法确认当前尝试的必要任务'
+again=$(required "$1") && [ "$again" = "$evidence" ] || deny '未批准：工作流状态变化或无法复核'
+current=$(read_pr "$1") && [ "$current" = "$pr" ] || deny '未批准：PR 状态变化或无法复核'
+printf '%s\n' "$sha"
