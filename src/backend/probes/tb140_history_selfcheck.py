@@ -1133,16 +1133,19 @@ def test_supervisor_interval_below_floor_rejected() -> None:
     _check_interval(supervised=True, interval=0.19, accepted=False)
 
 
-def test_direct_http_client_connection() -> None:
-    # 同时替换 TLS 上下文及连接构造器，既不读证书也不打开网络。
-    with patch.object(bf.ssl, "create_default_context") as context_factory:
-        with patch.object(bf.http.client, "HTTPSConnection") as connection_factory:
-            conn = bf.open_connection(timeout=12.0)
-            connection_factory.assert_called_once_with(
-                bf.HOST, timeout=12.0, context=context_factory.return_value,
-            )
-            assert conn is connection_factory.return_value
-            conn.set_tunnel.assert_not_called()
+def test_default_transport_is_offline() -> None:
+    unused = Path("not-a-probe-input")
+    with patch.object(http.client, "HTTPSConnection") as connection_factory:
+        assert bf.main([]) == 1
+        assert sv.main([]) == 1
+        try:
+            bf.run_batch(codes_file=unused, licence_file=unused, counter_path=unused,
+                         stop_path=unused, run_dir=unused)
+        except bf.ProbeOffline:
+            pass
+        else:
+            raise AssertionError("default history transport was not refused")
+        connection_factory.assert_not_called()
 
 
 def test_proxy_env_presence_only() -> None:
@@ -1250,7 +1253,7 @@ def main() -> int:
         ("backfill_interval_0.19_rejected", test_backfill_interval_below_floor_rejected),
         ("supervisor_interval_0.2_accepted", test_supervisor_interval_floor_accepted),
         ("supervisor_interval_0.19_rejected", test_supervisor_interval_below_floor_rejected),
-        ("direct_http_client_connection", test_direct_http_client_connection),
+        ("default_transport_is_offline", test_default_transport_is_offline),
         ("proxy_env_presence_only", test_proxy_env_presence_only),
         ("supervisor_existing_stop_halts_and_appends", test_supervisor_existing_stop_halts_and_appends),
         ("parameterized_insert_and_conflict", test_parameterized_insert_and_conflict),

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 spec = importlib.util.spec_from_file_location(
-    "tb81_probe", Path(__file__).resolve().parents[1] / "probes/tb81.py"
+    "probes.tb81_probe", Path(__file__).resolve().parents[1] / "probes/tb81.py"
 )
 assert spec
 assert spec.loader
@@ -113,8 +113,10 @@ def test_cleanup_on_synthetic_abort(
         def close(self) -> None:
             raise RuntimeError("synthetic_close_error")
 
-    monkeypatch.setattr(probe.requests, "Session", SyntheticSession)
-    assert probe.main() == 2
+    assert probe.main() == 1
+    assert fake_secret.exists()
+    assert "探针已离线" in capsys.readouterr().err
+    assert probe.main(session_factory=SyntheticSession) == 2
     assert not fake_secret.exists()
     assert stop.exists() == stop_present
     output = capsys.readouterr().out

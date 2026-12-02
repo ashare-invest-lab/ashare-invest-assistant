@@ -42,6 +42,7 @@ def context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         "stop": tmp_path / "STOP",
         "secret_path": tmp_path / "synthetic.tmp",
         "root": root,
+        "connection_factory": FakeConnection,
     }
 
 
@@ -69,7 +70,6 @@ class FakeConnection:
 def enable_synthetic(monkeypatch: pytest.MonkeyPatch) -> None:
     # Only synthetic control tests bypass document processing; actual runner does not.
     monkeypatch.setattr(probe, "validate_notices", lambda *_: None)
-    monkeypatch.setattr(probe, "SingleConnection", FakeConnection)
     monkeypatch.setattr(FakeConnection, "calls", 0)
     monkeypatch.setattr(FakeConnection, "status", 200)
     monkeypatch.setattr(FakeConnection, "body", b'[{"t":"synthetic","sf":0}]')
@@ -241,28 +241,22 @@ def test_preflight_only_does_not_read_credential_or_dispatch(
     assert context["counter"].read_bytes() == before
 
 
-def test_cli_runtime_paths_still_require_explicit_authorization_flag(
-    context: Any, monkeypatch: pytest.MonkeyPatch
+def test_cli_refuses_even_with_old_authorization_flag(
+    context: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    calls = []
+    def forbidden(**_kwargs: Any) -> Any:
+        pytest.fail("retired CLI must not enter the simulated execution path")
 
-    def execute(**kwargs: Any) -> Any:
-        calls.append(kwargs)
-        return {"outcome": "completed_history_collection_only", "temporary_secret_deleted": True}
-
-    monkeypatch.setattr(probe, "execute", execute)
+    monkeypatch.setattr(probe, "execute", forbidden)
     paths = ["--counter", str(context["counter"]), "--secret-path", str(context["secret_path"])]
-    assert probe.main(paths) == 2
-    assert calls == []
-    assert probe.main(["--execute-authorized-history", *paths]) == 0
-    assert calls == [{"counter": context["counter"], "secret_path": context["secret_path"]}]
+    assert probe.main(paths) == 1
+    assert probe.main(["--execute-authorized-history", *paths]) == 1
+    assert capsys.readouterr().err.count("探针已离线") == 2
 
 
-def test_connection_never_reconnects() -> None:
-    connection = probe.SingleConnection()
-    connection.connect_attempts = 1
-    with pytest.raises(probe.HaltError, match="no_reconnect"):
-        connection.connect()
+def test_no_default_connection() -> None:
+    with pytest.raises(SystemExit, match="探针已离线"):
+        probe.execute()
 
 
 def test_interrupt_also_cleans_and_consumes(context: Any, monkeypatch: pytest.MonkeyPatch) -> None:

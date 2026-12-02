@@ -1,12 +1,11 @@
 # ruff: noqa: BLE001
-"""T-B81 opt-in evidence probe. No environment credential fallback or exception rendering."""
+"""T-B81 simulation with an injected session. CLI retired."""
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
 import hashlib
-import http.client
 import json
 import logging
 import os
@@ -14,14 +13,15 @@ import re
 import signal
 import stat
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-import requests
-import urllib3.connection
-import urllib3.connectionpool
-from requests.adapters import HTTPAdapter
+if __package__:
+    from ._offline import refuse
+else:
+    from _offline import refuse
 
 HERE = Path(__file__).resolve().parent
 SECRET = Path("/workspace/team/runtime/mairui-T-B81.tmp")
@@ -112,9 +112,10 @@ def write(path: Path, value: Any) -> None:  # noqa: ANN401
         json.dump(value, stream, ensure_ascii=False, indent=2)
 
 
-def main() -> int:
+def main(*, session_factory: Callable[[], Any] | None = None) -> int:  # noqa: ANN401
+    if session_factory is None:
+        return refuse()
     logging.disable(logging.CRITICAL)
-    http.client.HTTPConnection.debuglevel = 0
 
     def interrupted(_signal: int, _frame: Any) -> None:  # noqa: ANN401
         raise KeyboardInterrupt
@@ -128,7 +129,6 @@ def main() -> int:
     session = None
     secret = ""
     cleared = False
-    original = urllib3.connectionpool.HTTPSConnectionPool.ConnectionCls
     try:
         run.mkdir(parents=True, exist_ok=False)
         write(
@@ -161,19 +161,7 @@ def main() -> int:
         if not secret or len(secret) > 4096 or any(c.isspace() for c in secret):
             raise HaltError("secret_file_format_invalid")
 
-        class SingleConnection(urllib3.connection.HTTPSConnection):
-            def connect(self) -> None:
-                budget.connect()
-                super().connect()
-
-        urllib3.connectionpool.HTTPSConnectionPool.ConnectionCls = SingleConnection
-        session = requests.Session()
-        session.trust_env = False
-        session.proxies = {}
-        session.mount(
-            "https://",
-            HTTPAdapter(max_retries=0, pool_connections=1, pool_maxsize=1, pool_block=True),
-        )
+        session = session_factory()
         for identifier, family, path, params in PLAN:
             budget.reserve(family, STOP)
             # Count durably before dispatch; a failure consumes its reservation, never a retry.
@@ -240,7 +228,6 @@ def main() -> int:
     except BaseException:
         outcome = "local_precondition_or_execution_failure"
     finally:
-        urllib3.connectionpool.HTTPSConnectionPool.ConnectionCls = original
         try:
             SECRET.unlink(missing_ok=True)
             cleared = not SECRET.exists()

@@ -2,7 +2,7 @@
 #   1) 麦蕊回放模式：ingest 强制 MAIRUI_MODE=replay。compose 不向任何容器传全站证书变量（T-O09），
 #      所以即使开发者 shell 里临时设置了真实证书（本机实测用），本地容器也拿不到（plan §2.1A/§2.1B）。
 #      回放数据读 tests/fixtures（只读挂载），录制的麦蕊样本约定放在 tests/fixtures/mairui/。
-#   2) 热重载：把源码只读挂载进容器（覆盖镜像内 /app/src/backend；依赖在镜像 /opt/venv，不受影响）。
+#   2) 热重载：只读挂载 app/，migrate 另挂 Alembic 配置和 migrations/。
 #      api 已用 `uvicorn app.main:app --reload`（T-O01a，只监视 app/，轮询模式）；
 #      worker/beat/ingest/signal-rt 已用后端镜像的真实入口（T-O01b），改代码后 `compose.sh restart <服务>` 生效；
 #      migrate 也挂源码，新加的迁移不用重建镜像即可在下次 up 时执行。
@@ -30,7 +30,9 @@ services:
     environment:
       <<: *dev-env
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
 
   api:
@@ -40,7 +42,7 @@ services:
     environment:
       <<: *dev-env
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
       - ../../config:/app/config:ro
 
   worker:
@@ -48,7 +50,7 @@ services:
     environment:
       <<: *dev-env
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
       - ../../config:/app/config:ro
 
   ingest:
@@ -58,7 +60,7 @@ services:
       MAIRUI_MODE: replay
       MAIRUI_REPLAY_DIR: /fixtures/mairui
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
       - ../../config:/app/config:ro
       - ../../tests/fixtures:/fixtures:ro
 
@@ -67,7 +69,7 @@ services:
     environment:
       <<: *dev-env
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
       - ../../config:/app/config:ro
 
   beat:
@@ -75,7 +77,7 @@ services:
     environment:
       <<: *dev-env
     volumes:
-      - ../../src/backend:/app/src/backend:ro
+      - ../../src/backend/app:/app/src/backend/app:ro
       - ../../config:/app/config:ro
 
   # 网关限流（T-O10）：dev 改挂宽松取值（同一容器路径覆盖基础文件的 limits.conf），避免测试方 live 契约套件/e2e 被网关 429。
