@@ -207,6 +207,7 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
 _WIRE_NETWORK_TOKENS = frozenset({
     "uncertain_network_result",
     "transport_or_response_failed_no_retry",
+    "incomplete_response",
 })
 _UNKNOWN_NETWORK_RESULT = "unknown_network_result"
 
@@ -243,6 +244,10 @@ class _SendChecks(TypedDict, total=False):
     before_send: Callable[[], None]
 
 
+class _TransportObserver(TypedDict, total=False):
+    on_transport: Callable[[str, dict[str, object]], None]
+
+
 class MairuiDailyBarsSource:
     """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
@@ -267,11 +272,25 @@ class MairuiDailyBarsSource:
         priority: Priority = Priority.P1,
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
+        on_transport: Callable[[str, dict[str, object]], None] | None = None,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
                 return 200, None
             path = history_path(code)
+            attempt_id = uuid.uuid4()
+            wire_seen = False
+
+            def observe(phase: str, data: dict[str, object]) -> None:
+                nonlocal wire_seen
+                if phase in {"wire", "wire_reject"}:
+                    wire_seen = True
+                if on_transport is not None:
+                    on_transport(phase, {
+                        **data, "attempt_id": str(attempt_id), "code": code,
+                        "start": start.isoformat(), "end": end.isoformat(),
+                    })
+
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -289,12 +308,24 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
+                    **cast(
+                        _TransportObserver,
+                        {"on_transport": observe} if on_transport is not None else {},
+                    ),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
                         if check is not None
                     }),
                 )
+            except BaseException as exc:
+                if (
+                    on_transport is not None
+                    and not wire_seen
+                    and not isinstance(exc, (WireNetworkError, ResponseStopError))
+                ):
+                    observe("pre_send", {"path": path, "reason": "rejected"})
+                raise
             finally:
                 secret = ""
             signal, code_value = response_signal(result.status, result.body)
