@@ -30,6 +30,7 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
+from app.ingest.minute_bars_today import _MAX_VALUE as MINUTE_FIELD_MAX
 from app.marketdata.minute_units import (
     UNIT_PENDING,
     checked_turnover,
@@ -124,6 +125,7 @@ class Bar(NamedTuple):
     unit_pending: bool = False
     is_final: bool = True
     incomplete: bool = False
+    at_storage_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -265,6 +267,12 @@ def build(
         )
 
     as_of = used[-1].ts.astimezone(BEIJING)
+    if any(b.at_storage_limit for b in used):
+        thresholds = None
+        gaps.append(models.Gap(
+            key="t_view.volume_ratio", reason=GapReason.UPSTREAM_ERROR,
+            message="分钟成交量或成交额已达存储上限，量比待核",
+        ))
     vwap = dev = vwap_msg = None
     vol: Decimal | None = None
     if any(b.incomplete for b in used):
@@ -394,6 +402,7 @@ def today_bars(
             unit_pending=factor is None,
             is_final=row.is_final,
             incomplete=len(usable) != len(rows),
+            at_storage_limit=max(row.amount, row.volume) >= MINUTE_FIELD_MAX,
         )
         for row in usable
     ]
@@ -459,6 +468,8 @@ def history_volumes(
         bars.is_final.is_(True),
         bars.close > 0,
         bars.fetched_at >= bars.ts,
+        bars.volume < MINUTE_FIELD_MAX,
+        bars.amount < MINUTE_FIELD_MAX,
         or_(
             and_(bars.volume == 0, bars.amount == 0),
             and_(bars.volume > 0, bars.amount > 0, bars.low > 0, bars.high >= bars.low),

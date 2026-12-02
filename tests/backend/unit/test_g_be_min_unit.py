@@ -19,7 +19,10 @@ from app.schemas.enums import DataStatus, GapReason, SecurityType
 NOW = dt.datetime(2026, 12, 1, 9, 31, tzinfo=t_view.BEIJING)
 
 
-def _build_from_source(price: int, volume: int, amount: int) -> TView:
+def _build_from_source(
+    price: int, volume: int | Decimal, amount: int | Decimal,
+    thresholds: t_view.Thresholds | None = None,
+) -> TView:
     conn = Mock(spec=Connection)
     conn.execute.return_value = [
         SimpleNamespace(
@@ -45,7 +48,7 @@ def _build_from_source(price: int, volume: int, amount: int) -> TView:
         trading_day=True,
         scheduled=True,
         interval_s=60,
-        thresholds=None,
+        thresholds=thresholds,
     )
 
 
@@ -156,6 +159,12 @@ def test_inconsistent_amount_cannot_dominate_day() -> None:
     from app.marketdata.minute_units import share_factor
 
     huge = Decimal("9999999999999999.9999")
+    consistent = _build_from_source(1, huge, huge, t_view.Thresholds(PRICE, PRICE, True))
+    assert consistent.vwap == "1.00"
+    assert consistent.volume_ratio_threshold is None
+    assert consistent.dev_pct_threshold is None
+    assert consistent.data_status is DataStatus.PARTIAL
+    assert any("量比待核" in gap.message for gap in consistent.gaps)
     assert share_factor([SHARES, (PRICE, PRICE, Decimal(0), PRICE)]) is None
     assert share_factor([SHARES, (PRICE, PRICE, -PRICE, -PRICE)]) is None
     assert share_factor([SHARES] * 19 + [(huge, huge, huge, Decimal("0.0001"))]) is None
