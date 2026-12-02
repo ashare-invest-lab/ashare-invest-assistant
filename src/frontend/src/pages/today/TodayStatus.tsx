@@ -13,7 +13,9 @@ export function TodayStatusBar({ state, today }: { state: GlobalState | null; to
   if (!state || state === 'S9') return null;
   return (
     <div className="today-card today-status-bar" role="status" data-testid="today-status-bar" data-state={state}>
-      <span data-testid="today-status-text">{(labelOf(STATE_TEXT, state) ?? '未知')}</span>
+      <span data-testid="today-status-text">{state === 'S1' && today.reconciliation.as_of
+        ? '当前没有可展示的持仓，未完成对账。'
+        : (labelOf(STATE_TEXT, state) ?? '未知')}</span>
       {state === 'S1' && !today.reconciliation.as_of ? <> <Link to="/portfolio/import" data-testid="today-status-import">导入交割单</Link></> : null}
       {state === 'S3' ? <span className="muted small"> 交易日 <span className="mono">{today.trade_date}</span></span> : null}
       {state === 'S4' && hasSuggestion(today) ? <span data-testid="today-status-signals-updated">{S4_SIGNALS_UPDATED}</span> : null}
