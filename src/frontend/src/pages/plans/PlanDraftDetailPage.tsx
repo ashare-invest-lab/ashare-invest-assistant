@@ -5,7 +5,7 @@ import { ArrowLeftOutlined } from '@ant-design/icons';
 import { Link, useNavigate, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { stateErrorText } from '../../lib/stateTransition';
-import { useConfirmPlanDraft, useCreatePlanDraft, useDiscardPlanDraft, usePlanDraft } from '../../api/planQueries';
+import { useConfirmPlanDraft, useCreatePlanDraft, useDiscardPlanDraft, useDraftCooling, usePlanDraft } from '../../api/planQueries';
 import type { ChecklistAnswerValue, PlanDraft } from '../../api/planTypes';
 import { ActionBadge, ErrorBox, KeyTip, Loading } from '../../components/common';
 import { CardDisclaimer } from '../../components/RiskDisclosure';
@@ -37,6 +37,9 @@ export function PlanDraftDetailPage() {
 
 function DraftView({ d }: { d: PlanDraft }) {
   const st = tagOf(PLAN_DRAFT_STATUS, d.status);
+  const actionable = canAct(d.status) || canRegenerate(d.status);
+  const cooling = useDraftCooling(d.signal_ids, actionable);
+  const held = actionable && (cooling.isPending || cooling.isError || cooling.data === true);
   return (
     <>
       <div className="sig-head" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 }}>
@@ -45,7 +48,11 @@ function DraftView({ d }: { d: PlanDraft }) {
         <Tag color={st.color} data-testid="draft-status">{st.text}</Tag>
         <span className="muted small">有效至 <span className="mono">{d.valid_until ? fmtTime(d.valid_until) : '—'}</span> · 生成于 <span className="mono">{fmtTime(d.created_at)}</span></span>
       </div>
-      <StatusBanner d={d} />
+      {(!canRegenerate(d.status) || !cooling.isPending) && <StatusBanner d={d} held={held} />}
+      {held && <Alert type="warning" showIcon
+        message={cooling.isPending ? '正在核对冷静期' : cooling.isError ? '暂时无法核对冷静期' : '原候选仍在冷静期内，暂不能确认或重新生成草案'}
+        action={<Button size="small" loading={cooling.isFetching} onClick={() => void cooling.refetch()}>重新核对</Button>}
+      />}
       <div className="plan-grid">
         <div>
           <Figures d={d} />
@@ -60,13 +67,13 @@ function DraftView({ d }: { d: PlanDraft }) {
             </Space>
           </section>
         </div>
-        <div>{canAct(d.status) ? <ConfirmForm d={d} /> : <ReadonlyChecklist d={d} />}</div>
+        <div>{canAct(d.status) ? <ConfirmForm d={d} held={held} /> : <ReadonlyChecklist d={d} />}</div>
       </div>
     </>
   );
 }
 
-function StatusBanner({ d }: { d: PlanDraft }) {
+function StatusBanner({ d, held }: { d: PlanDraft; held: boolean }) {
   const nav = useNavigate();
   const regen = useCreatePlanDraft();
   if (canRegenerate(d.status)) {
@@ -79,7 +86,7 @@ function StatusBanner({ d }: { d: PlanDraft }) {
         message={d.status === 'stale' ? '生成草案后行情、持仓或规则条件已变化，该草案已失效，不能再确认或修改' : '该草案已过有效期，不能再确认或修改'}
         description={
           <div>
-            <div className="small">可以按原候选信号重新生成一份新草案；新草案与本草案互不关联，本草案保持不变。</div>
+            {!held && <div className="small">可以按原候选信号重新生成一份新草案；新草案与本草案互不关联，本草案保持不变。</div>}
             {regen.isError ? <div className="error-text small" data-testid="regen-error">{stateErrorText(regen.error, 'signal', { regen: true })}</div> : null}
           </div>
         }
@@ -87,6 +94,7 @@ function StatusBanner({ d }: { d: PlanDraft }) {
           <Button
             size="small"
             loading={regen.isPending}
+            disabled={held}
             onClick={() => regen.mutate(d.signal_ids, { onSuccess: (n) => nav(`/plan-drafts/${n.id}`) })}
             data-testid="regen-btn"
           >
@@ -143,7 +151,7 @@ function ReadonlyChecklist({ d }: { d: PlanDraft }) {
   );
 }
 
-function ConfirmForm({ d }: { d: PlanDraft }) {
+function ConfirmForm({ d, held }: { d: PlanDraft; held: boolean }) {
   const nav = useNavigate();
   const confirm = useConfirmPlanDraft(d.id);
   const discard = useDiscardPlanDraft(d.id);
@@ -164,7 +172,7 @@ function ConfirmForm({ d }: { d: PlanDraft }) {
   const missing = missingRequired(d, answers);
   const doubtful = d.judgment_checklist.filter((c) => c.required && (answers[c.id] === 'no' || answers[c.id] === 'unsure'));
   const serverMissing = confirm.error instanceof ApiError && confirm.error.code === 'CHECKLIST_INCOMPLETE' ? ((confirm.error.details?.missing as string[] | undefined) ?? []) : [];
-  const ready = !qErr && !pErr && !missing.length && riskAck && (!dev.length || devAck);
+  const ready = !held && !qErr && !pErr && !missing.length && riskAck && (!dev.length || devAck);
   const blockers = [
     qErr, pErr,
     missing.length ? `判断清单还有 ${missing.length} 项必答未作答` : null,
@@ -250,8 +258,8 @@ function ConfirmForm({ d }: { d: PlanDraft }) {
         open={review}
         title="再次确认"
         okText="确认生成计划"
-        okButtonProps={{ loading: confirm.isPending, 'data-testid': 'review-ok' } as ButtonProps}
-        onOk={() => { setReview(false); submit(); }}
+        okButtonProps={{ disabled: !ready, loading: confirm.isPending, 'data-testid': 'review-ok' } as ButtonProps}
+        onOk={() => { setReview(false); if (ready) submit(); }}
         onCancel={() => setReview(false)}
         destroyOnHidden
       >
