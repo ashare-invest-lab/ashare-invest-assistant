@@ -356,6 +356,9 @@ trading_calendar = Table(
     metadata,
     Column("date", Date, primary_key=True),
     Column("is_open", Boolean, nullable=False),
+    txt("source"),  # mairui / reference / NULL for legacy rows
+    ts("first_seen_at"),
+    ts("fetched_at"),
     schema=MARKET,
 )
 
@@ -400,7 +403,13 @@ ex_rights_events = Table(
     txt("snapshot_sha256", nullable=False),
     _now("registered_at"),
     PrimaryKeyConstraint("code", "ex_date", "snapshot_sha256"),
-    one_of("source", ["tdx_gbbq"]),
+    one_of("source", ["tdx_gbbq", "mairui_jnfh"]),
+    day("announced_on"),
+    uuid_col("source_licence_id"),
+    uuid_col("raw_payload_id", fk="market.raw_payloads.id"),
+    CheckConstraint("source <> 'mairui_jnfh' OR (announced_on IS NOT NULL AND "
+                    "source_licence_id IS NOT NULL AND raw_payload_id IS NOT NULL)",
+                    name="jnfh_provenance"),
     CheckConstraint("snapshot_sha256 ~ '^[0-9a-f]{64}$'", name="snapshot_sha256_hex"),
     schema=MARKET,
 )
@@ -467,6 +476,22 @@ quotes_snapshot = Table(
     schema=MARKET,
     comment="只保留当日 + 近 5 日（清理由后端定时任务做）",
 )
+Index(
+    "ix_quotes_snapshot_licence_batch_ts",
+    quotes_snapshot.c.source_licence_id,
+    quotes_snapshot.c.batch_id,
+    quotes_snapshot.c.ts,
+    postgresql_include=["fetched_at", "code", "source"],
+    postgresql_where=quotes_snapshot.c.batch_id.is_not(None),
+)
+Index(
+    "ix_quotes_snapshot_licence_fetch",
+    quotes_snapshot.c.source_licence_id,
+    quotes_snapshot.c.fetched_at.desc(),
+    postgresql_include=["code", "source", "batch_id", "ts"],
+    postgresql_where=quotes_snapshot.c.batch_id.is_not(None),
+)
+
 Index(
     "uq_quotes_snapshot_ownership_licence_revision",
     quotes_snapshot.c.code,

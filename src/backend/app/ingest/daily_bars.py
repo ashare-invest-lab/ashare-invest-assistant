@@ -31,7 +31,7 @@ from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, wi
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, response_signal
-from app.ingest.egress import HALT_HARD, EgressDenied
+from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
@@ -120,6 +120,12 @@ def validate_backfill_universe(
     capped_list: bool = False,
     window_trading_days: int | None = None,
 ) -> None:
+    if universe == "multiday_history":
+        if (not capped_list or batch_kind != "backfill" or type(window_trading_days) is not int
+                or not 1 <= window_trading_days <= 8 or not codes or len(codes) != 1):
+            raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
+        history_path(codes[0])
+        return
     if capped_list and (
         batch_kind != "backfill"
         or type(window_trading_days) is not int
@@ -204,13 +210,29 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
     return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
 
 
+_WIRE_NETWORK_TOKENS = frozenset({
+    "uncertain_network_result",
+    "transport_or_response_failed_no_retry",
+    "incomplete_response",
+})
+_UNKNOWN_NETWORK_RESULT = "unknown_network_result"
+
+
+def _wire_token(value: str) -> str:
+    return value if value in _WIRE_NETWORK_TOKENS else _UNKNOWN_NETWORK_RESULT
+
+
 class ResponseStopError(DailyHaltError):
     """Sanitized HTTP and business evidence, shared by the adapter and offline seam."""
 
-    def __init__(self, status: int, signal: Signal, code: str | None) -> None:
+    def __init__(self, status: int, signal: Signal, code: str | None,
+                 network_result: str | None = None) -> None:
         self.signal = signal
+        self.network_result = None if network_result is None else _wire_token(network_result)
         self.evidence = {"http_status": status or None, "business_code": code,
                          "classification": signal.value}
+        if self.network_result is not None:
+            self.evidence["network_result"] = self.network_result
         super().__init__(f"daily_bars_{signal.value}")
 
     @property
@@ -226,6 +248,10 @@ class PageAlreadyReadyError(Exception):
 class _SendChecks(TypedDict, total=False):
     preflight: Callable[[], None]
     before_send: Callable[[], None]
+
+
+class _TransportObserver(TypedDict, total=False):
+    on_transport: Callable[[str, dict[str, object]], None]
 
 
 class MairuiDailyBarsSource:
@@ -252,11 +278,25 @@ class MairuiDailyBarsSource:
         priority: Priority = Priority.P1,
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
+        on_transport: Callable[[str, dict[str, object]], None] | None = None,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
                 return 200, None
             path = history_path(code)
+            attempt_id = uuid.uuid4()
+            wire_seen = False
+
+            def observe(phase: str, data: dict[str, object]) -> None:
+                nonlocal wire_seen
+                if phase in {"wire", "wire_reject"}:
+                    wire_seen = True
+                if on_transport is not None:
+                    on_transport(phase, {
+                        **data, "attempt_id": str(attempt_id), "code": code,
+                        "start": start.isoformat(), "end": end.isoformat(),
+                    })
+
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -274,12 +314,24 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
+                    **cast(
+                        _TransportObserver,
+                        {"on_transport": observe} if on_transport is not None else {},
+                    ),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
                         if check is not None
                     }),
                 )
+            except BaseException as exc:
+                if (
+                    on_transport is not None
+                    and not wire_seen
+                    and not isinstance(exc, (WireNetworkError, ResponseStopError))
+                ):
+                    observe("pre_send", {"path": path, "reason": "rejected"})
+                raise
             finally:
                 secret = ""
             signal, code_value = response_signal(result.status, result.body)
@@ -422,6 +474,19 @@ def _history_first(value: object, code: str, days: tuple[dt.date, ...]) -> dt.da
     return value.first
 
 
+class HistoryCheckpoint(TypedDict):
+    """Evidence from committed pages of the security currently being fetched."""
+
+    code: str
+    first: str | None
+    earliest_seen: str | None
+    seen_count: int
+    missing: int
+    final_rows: bool
+    consistent: bool
+    all_pages_ok: bool
+
+
 def fetch_mairui_daily_bars(
     conn: Connection,
     *,
@@ -443,6 +508,9 @@ def fetch_mairui_daily_bars(
     capped_list: bool = False,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
+    yield_after_page: bool = False,
+    prior_calls: int = 0,
+    history_checkpoint: HistoryCheckpoint | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -544,7 +612,9 @@ def fetch_mairui_daily_bars(
         )
         return 0
 
-    if universe == "listed_sh_sz" or capped_list:
+    if universe == "multiday_history":
+        codes = list(codes_filter or ())
+    elif universe == "listed_sh_sz" or capped_list:
         codes = listed_sh_sz_history_codes(conn, trade_date)
     else:
         codes = daily_universe(conn, user_id, trade_date)
@@ -559,7 +629,9 @@ def fetch_mairui_daily_bars(
     page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
-    ready = {code for code in codes if code_ready and code_ready(code)}
+    ready = {
+        code for code in codes if not yield_after_page and code_ready and code_ready(code)
+    }
     plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
@@ -583,9 +655,11 @@ def fetch_mairui_daily_bars(
     issues = []
     bars: list[DailyBar] = []
     last_received: dt.datetime | None = None
-    calls = 0
+    calls = prior_calls
+    yielded = False
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
+    next_checkpoint: HistoryCheckpoint | None = None
 
     if halt.is_file() or stop.is_file():
         issues.extend(["daily_bars_upstream_halted"] * len(codes))
@@ -603,16 +677,34 @@ def fetch_mairui_daily_bars(
     plan_issue = None
     batch_halted = expired = False
     response_stop = None
+    network_result: str | None = None
     window_deferred = False
     for index, code in enumerate(codes):
+        if yield_after_page:
+            if calls > prior_calls:
+                yielded = True
+                break
+            # Read readiness only for the portion examined on this round.
+            if code_ready and code_ready(code):
+                ready.add(code)
+                continue
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
             break
-        code_missing = 0
+        previous = (
+            history_checkpoint if history_checkpoint and history_checkpoint["code"] == code
+            else None
+        )
+        code_missing = previous["missing"] if previous else 0
         code_start = len(bars)
-        first: dt.date | None = None
-        consistent = all_pages_ok = len(planned[code]) == len(pages)
+        first_text = previous["first"] if previous else None
+        first = dt.date.fromisoformat(first_text) if first_text else None
+        all_pages_ok = previous["all_pages_ok"] if previous else len(planned[code]) == len(pages)
+        consistent = previous["consistent"] if previous else all_pages_ok
         for start, end in planned[code]:
+            if yield_after_page and calls > prior_calls:
+                yielded = True
+                break
             if halt.exists() or stop.exists():
                 batch_halted = True
                 break
@@ -623,6 +715,8 @@ def fetch_mairui_daily_bars(
                     raise ResponseStopError(http_status, signal, business_code)
             except ResponseStopError as exc:
                 response_stop = exc
+                if exc.network_result is not None:
+                    network_result = exc.network_result
                 batch_halted = exc.hard
                 last_received = _stamp(now)
                 if exc.signal == Signal.IP_LIMITED:
@@ -647,6 +741,15 @@ def fetch_mairui_daily_bars(
                 break
             except HistoryWindowDeferredError:
                 window_deferred = True
+                break
+            except WireNetworkError as exc:
+                # Keep the network class and its fixed uncertain-delivery token before
+                # the generic DailyHaltError branch erases it.  This is still a hard
+                # stop: no retry, no automatic resume, and no second send.
+                response_stop = ResponseStopError(0, Signal.NETWORK, None, str(exc))
+                network_result = response_stop.network_result
+                batch_halted = True
+                last_received = _stamp(now)
                 break
             except (DailyHaltError, EgressDenied):
                 batch_halted = True
@@ -685,8 +788,14 @@ def fetch_mairui_daily_bars(
             bars.extend(received)
             code_missing += len(expected_days - {bar.trade_date for bar in received})
         seen = {bar.trade_date for bar in bars[code_start:]}
+        # The page plan partitions the window, so distinct pages cannot return the same date.
+        seen_count = len(seen) + (previous["seen_count"] if previous else 0)
+        earliest_text = previous["earliest_seen"] if previous else None
+        if earliest_text:
+            seen.add(dt.date.fromisoformat(earliest_text))
+        earliest = min(seen) if seen else None
         final_rows = False
-        if first is not None and last_received is not None:
+        if last_received is not None:
             stamp = last_received
             final_rows = all(
                 stamp >= dt.datetime.combine(bar.trade_date, FINAL_AFTER, BEIJING)
@@ -709,8 +818,20 @@ def fetch_mairui_daily_bars(
                 )
                 for bar in bars[code_start:]
             )
+        if previous:
+            final_rows = final_rows and previous["final_rows"]
+        if yielded:
+            # Keep per-security coverage proof until its last page; partly read
+            # pre-listing dates may only be classified after all pages arrive.
+            next_checkpoint = {
+                "code": code, "first": first.isoformat() if first else None,
+                "earliest_seen": earliest.isoformat() if earliest else None,
+                "seen_count": seen_count, "missing": code_missing,
+                "final_rows": final_rows, "consistent": consistent, "all_pages_ok": all_pages_ok,
+            }
+            break
         if (
-            first is not None
+            universe != "multiday_history" and first is not None
             and final_rows
             and consistent
             and all_pages_ok
@@ -718,7 +839,8 @@ def fetch_mairui_daily_bars(
             and not response_stop
             and not batch_halted
             and not window_deferred
-            and seen == {day for day in days if day >= first}
+            and earliest == first
+            and seen_count == sum(day >= first for day in days)
         ):
             code_missing = 0
             history_evidence[code] = {
@@ -730,7 +852,8 @@ def fetch_mairui_daily_bars(
                 "user_id": str(user_id),
                 "source_licence_id": str(grant.licence_id),
             }
-        if code_missing:
+        # An unsent segmented round leaves provisional missing days in the checkpoint.
+        if code_missing and not (yield_after_page and window_deferred):
             missing += code_missing
             issues.append(f"daily_bars_missing:{code}")
         if plan_issue:
@@ -785,11 +908,22 @@ def fetch_mairui_daily_bars(
         missing=missing,
         issues=issues,
     )
+    if universe == "multiday_history":
+        observed = {b.trade_date for b in bars}
+        stats["missing_dates"] = [str(d) for d in days if d not in observed]
+    if yielded:
+        stats["segment_yielded"] = True
+    if next_checkpoint is not None:
+        if bars and upsert.blocked_bj_unconfirmed:
+            next_checkpoint["all_pages_ok"] = False
+        stats["history_checkpoint"] = next_checkpoint
     if written and last_received is not None:
         stats["fetched_at"] = fetched_at.isoformat()
     if response_stop:
         assert last_received is not None  # noqa: S101 - recorded with response_stop.
         stats["response"] = {**response_stop.evidence, "recognized_at": last_received.isoformat()}
+        if network_result is not None:
+            stats["network_result"] = network_result
         run_status = "failed"
     if history_evidence and not batch_halted:
         stats["history_evidence"] = history_evidence

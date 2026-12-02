@@ -43,7 +43,10 @@ def digest(value: Any) -> str:  # noqa: ANN401
 
 
 def calendar(conn: Connection) -> dict[dt.date, bool]:
-    return {r.date: r.is_open for r in conn.execute(select(trading_calendar))}
+    return {
+        r.date: r.is_open
+        for r in conn.execute(select(trading_calendar.c.date, trading_calendar.c.is_open))
+    }
 
 
 def owned(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID) -> Any:  # noqa: ANN401

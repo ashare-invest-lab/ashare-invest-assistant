@@ -32,6 +32,11 @@ class CallCap(TypedDict):
     max_calls: int
 
 
+def codes_key(codes: Sequence[str]) -> str:
+    """Identity of an ordered list, as stored on the outbox and its continuations."""
+    return ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
+
+
 def parse_call_cap(value: object) -> CallCap:
     if isinstance(value, dict):
         tag, cap = value.get("tag"), value.get("max_calls")
@@ -134,6 +139,7 @@ def enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    multiday: str | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -145,6 +151,7 @@ def enqueue(
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
+            multiday=multiday,
         )
 
 
@@ -162,6 +169,7 @@ def _enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    multiday: str | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -192,6 +200,14 @@ def _enqueue(
         call_cap = parse_call_cap(call_cap)
         if recovery is not None:
             raise ValueError("call_cap cannot combine with recovery")
+    if multiday is not None:
+        if (universe is not None or batch_seq != 0 or user_id is None or remaining is not None
+                or call_cap is None or call_cap["max_calls"] > 500
+                or not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}:[0-9-]{10}", multiday)):
+            raise ValueError("invalid multiday scope")
+        universe = "multiday_history"
+    elif universe == "multiday_history":
+        raise ValueError("missing multiday scope")
     ingest.validate_backfill_universe(
         universe, batch_kind, codes,
         capped_list=call_cap is not None, window_trading_days=window_trading_days,
@@ -222,7 +238,7 @@ def _enqueue(
         ):
             raise ValueError("codes must contain nonempty strings")
         codes = sorted(set(codes))
-        suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
+        suffix = codes_key(codes)
         if recovery is not None:
             # Unapproved messages reuse the legacy key to preserve existing rows.
             suffix = f":recover={recovery}"
@@ -235,6 +251,8 @@ def _enqueue(
     if universe is not None:
         suffix += f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if call_cap is not None:
+        if multiday is not None:
+            suffix += f":md={multiday}:limit={call_cap['max_calls']}"
         suffix += f":call_cap={call_cap['tag']}"
     if not unapproved and batch_budget(batch_kind).kind == "unset":
         _record_run(
@@ -315,6 +333,8 @@ def _enqueue(
             cell = DailyGap(owner, trade_date, codes[0], grant.licence_id)
             stats.update(auto_gapfill=True, auto_cap=auto_cap,
                          auto_scope=cell.scope_digest(auto_cap))
+        if multiday is not None:
+            stats["multiday"] = multiday
         if call_cap is not None:
             stats["call_cap"] = call_cap
         if codes is not None:

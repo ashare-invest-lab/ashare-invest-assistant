@@ -176,7 +176,10 @@ def load(
     today = at.astimezone(SH).date()
     facts = Facts(
         stale_seconds=settings.business.realtime.intervals.effective_stale_threshold_s,
-        calendar={r.date: r.is_open for r in conn.execute(select(trading_calendar))},
+        calendar={
+            r.date: r.is_open
+            for r in conn.execute(select(trading_calendar.c.date, trading_calendar.c.is_open))
+        },
     )
     facts.ex_rights, facts.basis_evidence = price_basis(conn, code, stops_at, at, facts.calendar)
     if position_known and account is not None:

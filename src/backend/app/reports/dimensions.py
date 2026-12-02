@@ -16,16 +16,15 @@ from typing import Any
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, insert, select
+from sqlalchemy import Connection, and_, insert, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
-from app.db.tables.market import trading_calendar
+from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
-from app.marketdata.index_bars import FEATURE, SOURCE, IndexRegime
 from app.replay.baseline import VERSION
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
@@ -33,7 +32,6 @@ from app.signals.models import Evidence
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 SCHEMA = "p2n04-analysis-v1"
-_G02_APPROVAL_GAP = "g02_approval_unavailable"
 GROUPS = {
     "technical": ("f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14"),
     "capital": ("f.amount", "f.main_net_20d"),
@@ -76,6 +74,50 @@ def catalog(conn: Connection) -> dict[str, Any]:
     }
 
 
+def _daily_amount_basis(
+    conn: Connection,
+    owner: uuid.UUID,
+    code: str,
+    day: dt.date,
+    now: dt.datetime,
+    seen: dt.datetime,
+    amount: Decimal,
+) -> tuple[bool, dict[str, str]]:
+    """Bind an owned frame observation to its normalized source row at generation."""
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    bar = daily_bars.c
+    active = active_licence_id(conn, owner, now)
+    source = conn.execute(
+        select(bar.source).where(
+            bar.code == code,
+            bar.trade_date == day,
+            bar.adj_type == "none",
+            bar.fetched_at == seen,
+            bar.amount == amount,
+            bar.is_suspended.is_(False),
+            bar.close > 0,
+            or_(
+                and_(bar.source == "fake", bar.source_licence_id.is_(None)),
+                and_(
+                    bar.source == "mairui",
+                    bar.source_licence_id.is_not(None),
+                    bar.source_licence_id == active,
+                ),
+            ),
+        )
+    ).scalar_one_or_none()
+    if source != "mairui":
+        return source == "fake", {}
+    # This identifies the normalized observation used for display (daily-bars-source §1).
+    return True, {
+        "source": source,
+        "field": "market.daily_bars.amount",
+        "trade_date": day.isoformat(),
+        "first_seen_at": seen.isoformat(),
+    }
+
+
 def load_inputs(
     conn: Connection,
     owner: uuid.UUID,
@@ -83,13 +125,11 @@ def load_inputs(
     day: dt.date,
     now: dt.datetime,
     registry: dict[str, Any] | None = None,
-    *,
-    index_regime: IndexRegime | None = None,
 ) -> dict[str, Any]:
     cutoff = min(now, dt.datetime.combine(day, dt.time.max, BEIJING))
     if registry is None:
         registry = catalog(conn)
-    from app.marketdata.daily_snapshot import FINAL_AFTER, OWNED_VERSION
+    from app.marketdata.daily_snapshot import FINAL_AFTER, OWNED_VERSION, report_bar_cutoff
 
     sources = []
     suspended_today = False
@@ -148,12 +188,24 @@ def load_inputs(
     )
     frame = None
     frame_error = False
+    amount_basis: dict[str, str] = {}
     try:
         frame = (
             {"features": {}, "series": {"f.close_qfq": []}, "data_as_of": None, "visible_dates": []}
             if no_owned_source
             else prepare(raw, sessions, as_of=cutoff, factors=factors, registry=registry)
         )
+        amount = frame["features"].get("f.amount")
+        if amount is not None and frame["visible_dates"] and frame["visible_dates"][-1] == str(day):
+            observation = next(r for r in raw["bars"] if r["trade_date"] == str(day))
+            seen = instant(observation["first_seen_at"])
+            visible = seen <= report_bar_cutoff(day, now)
+            if visible and sources[0]["kind"] == OWNED_VERSION:
+                visible, amount_basis = _daily_amount_basis(
+                    conn, owner, code, day, now, seen, amount
+                )
+            if not visible:
+                frame["features"]["f.amount"] = None
         closes = frame["series"]["f.close_qfq"]
         # Mapping explicitly excludes the flat-series RSI; do not alter card votes.
         if closes and all(v is not None and v == closes[0] for v in closes):
@@ -167,8 +219,8 @@ def load_inputs(
         "raw": raw,
         "frame": frame,
         "frame_error": frame_error,
+        "amount_basis": amount_basis,
         "scalars": scalars,
-        "index_regime": index_regime,
         "cached": None,
         "sources": sources,
         "day": day,
@@ -195,7 +247,7 @@ def financial_pit(conn: Connection, basis: dict[str, Any], cutoff: dt.datetime) 
         return False
     rows = list(
         conn.execute(
-            select(trading_calendar)
+            select(trading_calendar.c.date, trading_calendar.c.is_open)
             .where(
                 trading_calendar.c.date >= plrq,
                 trading_calendar.c.date <= cutoff.astimezone(BEIJING).date(),
@@ -235,15 +287,6 @@ def scalar(
         ):
             candidates.append(r)
     candidates.sort(key=lambda r: instant(r["available_at"]), reverse=True)
-    index = data.get("index_regime") if key == FEATURE else None
-    if index is not None and (
-        not candidates or candidates[0].get("basis", {}).get("source") == SOURCE
-    ):
-        if index.reason:
-            return None, "enum", None, [missing(key, index.reason)], index.as_scalar(day)["basis"]
-        candidates = [index.as_scalar(day)]
-    if not candidates and key == "f.market_regime":
-        return None, None, None, [missing(key, _G02_APPROVAL_GAP)], {}
     if not candidates or entry is None or entry["unit"] is None:
         return None, None, None, [missing(key)], {}
     row = candidates[0]
@@ -256,12 +299,7 @@ def scalar(
         return None, row["unit"], None, [missing(key, "no_current_session_value")], basis
     value = row["value"]
     if basis.get("null_reason"):
-        reason = (
-            basis["null_reason"]
-            if key == FEATURE and basis.get("source") == SOURCE
-            else "upstream_null_reason"
-        )
-        return None, row["unit"], None, [missing(key, reason)], basis
+        return None, row["unit"], None, [missing(key, "upstream_null_reason")], basis
     if value is None:
         return None, row["unit"], None, [missing(key)], basis
     if key in {"f.market_regime", "f.market_regime_idx"}:
@@ -306,6 +344,12 @@ def collect(
                 unit = data["raw"].get("amount_unit" if key == "f.amount" else "price_unit")
             at = frame["data_as_of"] if value is not None else None
             local_gaps = [] if value is not None else [missing(key, "missing_input_or_warmup")]
+            if key == "f.amount" and value is not None and data.get("amount_basis"):
+                basis = data["amount_basis"]
+                unit = data["raw"]["amount_unit"]
+                at = instant(basis["first_seen_at"])
+            # F19's observation identifies the amount, but carries no endpoint-,
+            # market- and version-scoped verification of the upstream unit.
             if key != "f.rsi14" and value is not None:
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
@@ -417,8 +461,6 @@ def build_with_suspension(
     code: str,
     day: dt.date,
     now: dt.datetime,
-    *,
-    index_regime: IndexRegime | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -433,9 +475,7 @@ def build_with_suspension(
     load_error = None
     try:
         with conn.begin_nested():
-            data = load_inputs(
-                conn, owner, code, day, now, registry=registry, index_regime=index_regime,
-            )
+            data = load_inputs(conn, owner, code, day, now, registry=registry)
     except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
         load_error = type(exc).__name__
         data = {
@@ -447,7 +487,6 @@ def build_with_suspension(
             "frame_error": True,
             "frame": None,
             "scalars": [],
-            "index_regime": index_regime,
             "cached": None,
             "sources": [],
         }

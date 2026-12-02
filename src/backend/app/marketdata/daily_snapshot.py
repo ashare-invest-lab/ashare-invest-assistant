@@ -18,7 +18,6 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
-from app.marketdata.index_bars import read_regime
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
 
@@ -35,6 +34,11 @@ _CONFLICT_PREFIX = "daily_bar_conflict:"
 
 def _at(day: dt.date, clock: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, clock, BEIJING)
+
+
+def report_bar_cutoff(day: dt.date, generated_at: dt.datetime) -> dt.datetime:
+    """A delayed report cannot extend the trading day's analysis window."""
+    return min(generated_at, _at(day, ANALYZE_AS_OF))
 
 
 def _as_str(value: object) -> str | None:
@@ -287,7 +291,6 @@ def build_owned_snapshot(
     if now is None:
         now = dt.datetime.now(dt.UTC)
     active = active_licence_id(conn, owner, now)
-    index = read_regime(conn, active, trade_date, min(now, as_of))
 
     for code in codes:
         board = boards.get(code)
@@ -334,10 +337,7 @@ def build_owned_snapshot(
             elif _has_ohlc(row):
                 bars.append(_bar_item(row))
                 included_dates.append(row.trade_date)
-        instrument = _instrument(code, str(board), bars, gaps)
-        if index.available_at is not None:
-            instrument["scalars"] = [index.as_scalar(trade_date)]
-        instruments.append(instrument)
+        instruments.append(_instrument(code, str(board), bars, gaps))
 
     omitted.sort(key=lambda row: row["security_code"])
     issues = tuple(sorted({row["issue"] for row in omitted}))

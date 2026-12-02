@@ -67,7 +67,6 @@ def analyze(
     issues: list[str] = []
     evaluations: list[dict[str, Any]] = []
     bindings: list[dict[str, Any]] = []
-    owned_state: tuple[str, uuid.UUID | None] | None = None
     instances = conn.execute(
         select(strategy_instances)
         .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
@@ -75,6 +74,16 @@ def analyze(
     ).all()
     if not instances:
         issues.append("active_instances_missing")
+    owned_ready = False
+    owned_snapshot_id = None
+    if settings.daily_bars_source != "off":
+        owned_ready, ready_issues = daily_bars_ready(conn, owner, date)
+        if owned_ready:
+            owned_snapshot_id, build_issues = build_owned_snapshot(conn, owner, date)
+            issues.extend(ready_issues)
+            issues.extend(build_issues)
+        elif not instances:
+            issues.append("daily_bars_not_ready")
     for instance in instances:
         if instance.account_id != account_id:
             continue
@@ -122,24 +131,14 @@ def analyze(
                 (s for s in sources if (s.items or {}).get("schema_version") == VERSION), None
             )
         else:
-            if owned_state is None:
-                ready, ready_issues = daily_bars_ready(conn, owner, date)
-                if not ready:
-                    owned_state = ("not_ready", None)
-                else:
-                    snap_id, build_issues = build_owned_snapshot(conn, owner, date)
-                    issues.extend(ready_issues)
-                    issues.extend(build_issues)
-                    owned_state = ("ready", snap_id)
-            if owned_state[0] == "not_ready":
+            if not owned_ready:
                 issues.append("daily_bars_not_ready")
                 continue
-            snap_id = owned_state[1]
-            if snap_id is None:
+            if owned_snapshot_id is None:
                 issues.append("owned_source_or_card_missing")
                 continue
             source = conn.execute(
-                select(data_snapshots).where(data_snapshots.c.id == snap_id)
+                select(data_snapshots).where(data_snapshots.c.id == owned_snapshot_id)
             ).one()
         card = conn.execute(
             select(strategy_card_versions.c.fields).where(
@@ -266,6 +265,7 @@ def analyze(
         "bindings": bindings,
         "suggestion_ids": [entry["suggestion"]["id"] for entry in archives],
         "engine_policy_id": str(policy.id) if policy else None,
+        "owned_snapshot_id": str(owned_snapshot_id) if owned_snapshot_id is not None else None,
     }
 
 

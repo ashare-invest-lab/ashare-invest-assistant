@@ -17,9 +17,11 @@ T-B114：启动时正式接线 ``set_ingest_core(IngestCore(..., engine=...))``�
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import logging
 import os
+import re
 import socket
 import sys
 import time
@@ -37,6 +39,23 @@ from app.workers.runner import run
 
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 _last_realtime_quotes_tick: float | None = None
+HISTORY_START_SLACK_S = 11
+_REALTIME_STOP_REASONS = frozenset(
+    {
+        "realtime_json_invalid",
+        "realtime_timestamp_missing",
+        "realtime_timestamp_invalid",
+        "realtime_code_invalid",
+        "realtime_upstream_error",
+        "credential_echo_rejected",
+        "STOP_or_halt_present",
+        "ingest_core_unavailable",
+        "egress_lease_unavailable",
+        "realtime_session_closed",
+        "realtime_licence_unavailable",
+        "engine_unavailable",
+    }
+)
 
 #: 已废弃的全站证书变量（T-A07）；只判断是否非空，从不读取或输出它的值
 LEGACY_LICENCE_ENV = "MAIRUI_LICENCE"
@@ -114,15 +133,39 @@ def tick_realtime_quotes(
         return
 
     _last_realtime_quotes_tick = now
+    stopped_error: type[Exception] | None = None
+    denied_codes: frozenset[str] | None = None
     try:
-        from app.marketdata.realtime_collect import realtime_quotes_task
+        from app.ingest.egress import EGRESS_DENIED_CODES
+        from app.marketdata.realtime_collect import (
+            RealtimeCollectionStoppedError,
+            realtime_quotes_task,
+        )
 
+        stopped_error = RealtimeCollectionStoppedError
+        denied_codes = EGRESS_DENIED_CODES
         if engine is None:
             realtime_quotes_task(settings)
         else:
             realtime_quotes_task(settings, engine=engine)
     except Exception as exc:  # noqa: BLE001 - realtime collection must not stop heartbeat
-        logging.warning("realtime quotes tick failed: %s", type(exc).__name__)
+        if stopped_error is not None and isinstance(exc, stopped_error):
+            reason = "unknown"
+            if exc.args and isinstance(exc.args[0], str):
+                candidate = str.__str__(exc.args[0])
+                if (
+                    candidate in _REALTIME_STOP_REASONS
+                    or re.fullmatch(r"realtime_http_[0-9]{3}", candidate)
+                    or (
+                        denied_codes is not None
+                        and candidate.startswith("egress_")
+                        and candidate.removeprefix("egress_") in denied_codes
+                    )
+                ):
+                    reason = candidate
+            logging.warning("realtime quotes tick failed: %s reason=%s", type(exc).__name__, reason)
+        else:
+            logging.warning("realtime quotes tick failed: %s", type(exc).__name__)
 
 
 def bootstrap_ingest_core(settings: Settings) -> Engine:
@@ -154,7 +197,23 @@ def bootstrap_ingest_core(settings: Settings) -> Engine:
     return engine
 
 
-def write_heartbeat(settings: Settings) -> None:
+def _history_can_start(settings: Settings, engine: Engine) -> bool:
+    """Leave the next live slot room; a request already on the wire is not cancelled."""
+    if getattr(settings, "realtime_quotes_source", "off") != "mairui":
+        return True
+    last = _last_realtime_quotes_tick
+    interval = settings.business.realtime.intervals.quote_interval_s
+    if last is None or last + interval - time.monotonic() >= min(HISTORY_START_SLACK_S, interval):
+        return True
+
+    from app.marketdata.realtime_collect import OPEN_SESSIONS, _open_clock
+
+    with engine.connect() as conn:
+        clock = _open_clock(conn, settings, dt.datetime.fromtimestamp(time.time(), dt.UTC))
+    return clock is not None and clock.session.value not in OPEN_SESSIONS | {"closing_auction"}
+
+
+def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
     if not settings.redis_url:
         raise RuntimeError("REDIS_URL 未设置")
     hb = settings.business.ingest.heartbeat
@@ -163,13 +222,15 @@ def write_heartbeat(settings: Settings) -> None:
         settings.redis_url, socket_connect_timeout=timeout, socket_timeout=timeout
     )
     try:
-        client.set(settings.ingest_heartbeat_key, heartbeat_payload(), ex=hb.ttl_s)
+        if maintenance:
+            client.set(settings.ingest_heartbeat_key, heartbeat_payload(), ex=hb.ttl_s)
         from app.db.engine import engine_for
         from app.ingest.daily_bars import MairuiDailyBarsSource
         from app.ingest.daily_bars_consumer import tick as tick_bars
         from app.ingest.daily_bars_consumer import wake_delayed
         from app.ingest.daily_lists import daily_bars_seam, tick
         from app.ingest.runtime import get_ingest_core, tick_ingest_core
+        from app.ingest.verify_licence import tick as tick_verify
 
         # No live I/O is possible without the operator receipt; absent receipt
         # does not load the HPKE vault. Existing heartbeat remains available.
@@ -187,39 +248,47 @@ def write_heartbeat(settings: Settings) -> None:
         # a shared engine_for handle — that would break IngestCore mid-flight.
         core = get_ingest_core()
         shared_engine = core.engine if core is not None else None
-        if not client.exists(settings.ingest_paused_key):
-            from app.ingest.verify_licence import tick as tick_verify
 
+        def run_daily_bars(engine: Engine) -> None:
+            if getattr(settings, "daily_bars_source", "off") == "mairui":
+                daily_bars_seam(
+                    tick_bars,
+                    engine,
+                    sender=MairuiDailyBarsSource(),
+                    sse_client=client,
+                    paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
+                    yield_history=True,
+                    allow_history=_history_can_start(settings, engine),
+                )
+                if maintenance:
+                    wake_delayed(engine, client)
+
+        if not client.exists(settings.ingest_paused_key):
             if shared_engine is not None:
-                tick(shared_engine, client, pause=heartbeat_wait)
-                try:
-                    tick_verify(shared_engine, client)
-                except Exception:  # noqa: BLE001 - keep heartbeat running
-                    logging.warning("verify_licence tick failed")
-                if getattr(settings, "daily_bars_source", "off") == "mairui":
-                    daily_bars_seam(
-                        tick_bars, shared_engine, sender=MairuiDailyBarsSource(), sse_client=client
-                    )
-                    wake_delayed(shared_engine, client)
                 tick_realtime_quotes(settings, engine=shared_engine)
+                if maintenance:
+                    tick(shared_engine, client, pause=heartbeat_wait)
+                    try:
+                        tick_verify(shared_engine, client)
+                    except Exception:  # noqa: BLE001 - keep heartbeat running
+                        logging.warning("verify_licence tick failed")
+                run_daily_bars(shared_engine)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:
-                    tick(engine, client, pause=heartbeat_wait)
-                    try:
-                        tick_verify(engine, client)
-                    except Exception:  # noqa: BLE001 - keep heartbeat running
-                        logging.warning("verify_licence tick failed")
-                    if getattr(settings, "daily_bars_source", "off") == "mairui":
-                        daily_bars_seam(
-                            tick_bars, engine, sender=MairuiDailyBarsSource(), sse_client=client
-                        )
-                        wake_delayed(engine, client)
                     tick_realtime_quotes(settings, engine=engine)
+                    if maintenance:
+                        tick(engine, client, pause=heartbeat_wait)
+                        try:
+                            tick_verify(engine, client)
+                        except Exception:  # noqa: BLE001 - keep heartbeat running
+                            logging.warning("verify_licence tick failed")
+                    run_daily_bars(engine)
                 finally:
                     engine.dispose()
-        # T-B113 / T-A84: every heartbeat round must tick IngestCore (pending IP-limit flush).
-        tick_ingest_core()
+        # T-B113 / T-A84: every heartbeat round ticks IngestCore (pending IP-limit flush).
+        if maintenance:
+            tick_ingest_core()
     finally:
         client.close()
 
@@ -271,7 +340,23 @@ def main() -> int:
         return EXIT_LEGACY_LICENCE
 
     interval = settings.business.ingest.heartbeat.interval_s
-    return run("ingest", tick=write_heartbeat, interval_s=interval)
+    if settings.daily_bars_source != "mairui":
+        return run("ingest", tick=write_heartbeat, interval_s=interval)
+
+    last_maintenance = float("-inf")
+
+    def tick_with_yield(current: Settings) -> None:
+        nonlocal last_maintenance
+        now = time.monotonic()
+        due = now - last_maintenance >= interval
+        if due:
+            last_maintenance = now
+        write_heartbeat(current, maintenance=due)
+
+    return run(
+        "ingest", tick=tick_with_yield, interval_s=1, fixed_cadence=True,
+        alive_interval_s=interval,
+    )
 
 
 if __name__ == "__main__":

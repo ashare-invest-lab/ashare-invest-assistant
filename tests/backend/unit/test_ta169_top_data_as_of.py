@@ -365,8 +365,10 @@ def test_daily_report_market_projects_archive_without_rewriting_it(
     }
     if stamp:
         market["data_as_of"] = stamp
+    # Older close snapshots count a confirmed suspension inside observed.
+    archive_basis = {**KNOWN_BASIS, "trading": 1, "suspended": 1}
     if has_basis:
-        market.update(basis=KNOWN_BASIS, data_status="stale", data_as_of=stamp, gaps=[])
+        market.update(basis=archive_basis, data_status="stale", data_as_of=stamp, gaps=[])
     if has_summary:
         market["summary"] = [
             {"text": "合成旧日报市场说明", "expr": None, "evidence_ids": []},
@@ -409,7 +411,7 @@ def test_daily_report_market_projects_archive_without_rewriting_it(
     assert projected["summary"] == before["market"]["summary"]
     assert body == before
     assert projected == project_daily_report_market(market).model_dump(mode="json")
-    assert projected["basis"] == (KNOWN_BASIS if has_basis else None)
+    assert projected["basis"] == (archive_basis if has_basis else None)
     assert projected["data_as_of"] == stamp
     assert projected["breadth"] == market["breadth"]
     if has_basis:

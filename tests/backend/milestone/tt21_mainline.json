@@ -178,8 +178,20 @@
       "sha256_checksum": "3d769eb4d3bf976a22d4907ad99cec06ad55e8ee9187b10d4572d5c45ae18b3f"
     },
     {
+      "migration_file": "0050_trading_calendar_provenance.py",
+      "sha256_checksum": "76c43f6e0d7c1b4f71258d53b6d5994aad74fafa24e19b9be8be6296f149c5b9"
+    },
+    {
+      "migration_file": "0051_market_quote_batch_indexes.py",
+      "sha256_checksum": "3a46dc5aa1cb9a8d705d3aeef8c343b5125652858df0e842262f11daefb237c3"
+    },
+    {
+      "migration_file": "0052_adj_factors.py",
+      "sha256_checksum": "ee69178b548cac429f6ca7f3c5af84bc7c425f914781ff9accb71bbbd5beaf89"
+    },
+    {
       "migration_file": "0053_mairui_index_bars.py",
-      "sha256_checksum": "ed411fe6a959d2d3863f3beae302a423fc9d78f498d7ddc1fed84ec7831e5192"
+      "sha256_checksum": "56fcf3ee0bdfd10fc93074639ec1e8ef84b477c97115b83aab63a1afd19e4a6b"
     }
   ]
 }

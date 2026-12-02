@@ -15,6 +15,7 @@ ORM 映射类在各业务模块需要时再加。
 from __future__ import annotations
 
 from collections.abc import Iterable
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Final
 
@@ -53,6 +54,7 @@ NAMING_CONVENTION: Final[dict[str, str]] = {
 metadata = MetaData(naming_convention=NAMING_CONVENTION)
 
 MONEY: Final = Numeric(20, 4)
+MONEY_MAX: Final = Decimal("9999999999999999.9999")
 
 
 def pk_uuid(name: str = "id") -> Column[Any]:
