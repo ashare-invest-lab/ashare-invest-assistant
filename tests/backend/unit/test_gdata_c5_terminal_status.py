@@ -275,7 +275,7 @@ def test_missing_input_short_circuits(
         assert world.conn.begin_nested.return_value.__exit__.call_args.args[0] is ProgrammingError
     assert world.previous.call_count == int(queries >= 1)
     assert world.licence.call_count == int(queries >= 2)
-    assert len(world.selects["app.broker_position_snapshots"]) == 1 + int(queries >= 3)
+    assert len(world.selects.get("app.broker_position_snapshots", [])) == int(queries >= 3)
     assert len(world.selects.get("app.account_events", [])) == int(queries >= 4)
 
 

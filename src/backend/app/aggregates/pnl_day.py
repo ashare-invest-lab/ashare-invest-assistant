@@ -25,6 +25,7 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars
+from app.importing.account_evidence import unverified_same_time_cash
 from app.importing.pipeline import live_snapshots
 from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason
@@ -103,7 +104,7 @@ def read_base_total(
             t.trade_date == base_day,
             t.created_at <= now,
             (t.voided_at.is_(None) | (t.voided_at > now)),
-            t.traded_at.is_(None) | (t.traded_at > s.as_of),
+            t.traded_at.is_(None) | (t.traded_at >= s.as_of),
         )
         .exists()
     )
@@ -153,6 +154,7 @@ def read_base_total(
             (b.snapshot_as_of == s.as_of) | (b.snapshot_as_of.is_(None) & (s.as_of < b.created_at)),
             ~later_trade,
             ~later_cash,
+            ~unverified_same_time_cash(account_id, s.as_of, s.cash_balance, now),
             ~unordered_event,
             s.as_of <= s.created_at,
             s.as_of <= b.committed_at,
