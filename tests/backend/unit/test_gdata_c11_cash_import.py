@@ -462,6 +462,12 @@ def test_positions_reject_coverage_acknowledgement(case):
         ("partial", {"missing_in_ours": "-100"}, {"cash_gap"}),
         ("chain-before-cut", {"cash_chain_break": "1"}, set()),
         ("chain-after-cut", {}, set()),
+        ("chain-continuous", {}, set()),
+        ("chain-with-movement", {}, {"cash_chain_break"}),
+        ("chain-interleaved", {}, {"cash_chain_break"}),
+        ("chain-unknown-time", {}, {"cash_chain_break"}),
+        ("chain-tied", {}, {"cash_chain_break"}),
+        ("chain-no-net", {}, {"cash_chain_break"}),
         ("later-opening", {}, set()),
         ("later-event", {}, set()),
         ("earlier-event", {"quantity_mismatch": "10"}, set()),
@@ -483,6 +489,7 @@ def test_recon_asof(case, scenario, verified, pending):
         broker_position_snapshot_items,
         broker_position_snapshots,
         import_batches,
+        import_files,
         opening_positions,
         reconciliation_items,
         reconciliation_runs,
@@ -500,17 +507,22 @@ def test_recon_asof(case, scenario, verified, pending):
     def at(n, h):
         return dt.datetime.combine(day(n), dt.time(h), BEIJING).astimezone(dt.UTC)
 
-    after = scenario in {"post-sale", "no-balance", "partial", "chain-before-cut"}
+    chain = scenario.startswith("chain-")
+    after = scenario in {"post-sale", "no-balance", "partial"} or (
+        chain and scenario != "chain-after-cut"
+    )
     cutoff = at(3, 16 if after else 10)
     source = put(import_batches, account_id=aid, user_id=owner, kind="trades", status="previewed")
-    parts = 2 if scenario == "tied-last-trades" else 1
+    parts = 2 if scenario in {"tied-last-trades", "chain-tied"} else 1
+    buys = []
     for i in range(parts):
-        put(
+        buy = put(
             trades,
             account_id=aid,
             user_id=owner,
             source="import",
             import_batch_id=source,
+            import_row_no=i + 2,
             security_code=code,
             side="buy",
             quantity=200 // parts,
@@ -519,12 +531,14 @@ def test_recon_asof(case, scenario, verified, pending):
             traded_at=at(2, 14),
             cash_balance_after=0 if scenario == "zero-balance" else 1000 + i * 500,
         )
+        buys.append(buy)
     sale = put(
         trades,
         account_id=aid,
         user_id=owner,
         source="import",
         import_batch_id=source,
+        import_row_no=1,
         security_code=code,
         side="sell",
         quantity=200,
@@ -532,16 +546,51 @@ def test_recon_asof(case, scenario, verified, pending):
         trade_date=day(3),
         traded_at={"undated-sale": None, "same-second": cutoff}.get(scenario, at(3, 14)),
         cash_balance_after=None if scenario in {"no-balance", "partial"} else 2000,
+        net_amount={"chain-continuous": 1000, "chain-no-net": None}.get(scenario, 990),
     )
-    if scenario.startswith("chain-"):
-        put(
-            import_rows,
+    if chain:
+        file = put(
+            import_files,
             batch_id=source,
-            row_no=2,
-            kind="trade",
-            status="warning",
-            committed_trade_id=sale,
-            findings=[{"code": "IMPORT_CASH_CHAIN_BREAK"}],
+            original_filename="synthetic.txt",
+            size_bytes=1,
+            sha256="f" * 64,
+            storage_path="synthetic",
+        )
+        for n, tid in enumerate((sale, *buys), 1):
+            # Reversed file. The source warning can miss a real break or assert a false one.
+            flag = n == 2 and scenario != "chain-before-cut"
+            put(
+                import_rows,
+                batch_id=source,
+                file_id=file,
+                row_no=n,
+                kind="trade",
+                status="warning",
+                committed_trade_id=tid,
+                findings=[{"code": "IMPORT_CASH_CHAIN_BREAK"}] if flag else [],
+            )
+    if scenario == "chain-with-movement":
+        put(cash_movements, account_id=aid, kind="deposit", amount=10, occurred_at=at(3, 9))
+    if scenario == "chain-unknown-time":
+        put(account_events, account_id=aid, kind="fee", amount=-10, occurred_on=day(2))
+    if scenario == "chain-interleaved":
+        other = put(
+            import_batches, account_id=aid, user_id=owner, kind="trades", status="committed"
+        )
+        put(
+            trades,
+            account_id=aid,
+            user_id=owner,
+            source="import",
+            import_batch_id=other,
+            security_code="999992.SH",
+            side="buy",
+            quantity=100,
+            price=5,
+            trade_date=day(3),
+            traded_at=at(3, 9),
+            cash_balance_after=500,
         )
     if scenario == "later-opening":
         put(
@@ -614,6 +663,14 @@ def test_recon_asof(case, scenario, verified, pending):
         quantity=qty,
         broker_cost_price=6 if scenario == "cost-before-sale" else 5,
     )
+    if scenario == "chain-interleaved":
+        put(
+            broker_position_snapshot_items,
+            snapshot_id=s,
+            security_code="999992.SH",
+            quantity=100,
+            broker_cost_price=5,
+        )
     summary = run_reconciliation(conn, aid, s, trigger="import", pending_batch_id=source)
     rows = conn.execute(
         select(reconciliation_items)

@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import re
 import uuid
-from collections import defaultdict
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
@@ -14,6 +15,7 @@ from sqlalchemy import Connection, RowMapping, select, text
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import broker_position_snapshot_items, opening_positions
 from app.domain import portfolio as pf
+from app.importing.preview import CHAIN_TOLERANCE
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 ZERO = Decimal(0)
@@ -84,6 +86,49 @@ def _cash(
     return Decimal(last["cash_balance_after"]), None
 
 
+def _chain(
+    fills: list[RowMapping], changes: list[tuple[dt.date, dt.datetime | None]]
+) -> tuple[int, bool]:
+    """Compare adjacent account fills from the same file in economic order."""
+    timed = sorted((t for t in fills if t["traded_at"] is not None), key=lambda t: t["traded_at"])
+    stamps = [t["traded_at"].astimezone(BEIJING).replace(microsecond=0) for t in timed]
+    counts = Counter(stamps)
+    moves = sorted(at.replace(microsecond=0) for _, at in changes if at is not None)
+    undated = sorted(
+        [day for day, at in changes if at is None]
+        + [t["trade_date"] for t in fills if t["traded_at"] is None]
+    )
+    files = Counter(t["receipt_file"] for t in fills if t["receipt_file"])
+    uncertain = any(t["traded_at"] is None and files[t["receipt_file"]] > 1 for t in fills)
+    previous: dict[str, int] = {}
+    breaks = 0
+    for j, end in enumerate(timed):
+        file = end["receipt_file"]
+        if file is None:
+            continue
+        i = previous.get(file)
+        previous[file] = j
+        if i is None:
+            continue
+        start, stop = stamps[i], stamps[j]
+        balance = timed[i]["cash_balance_after"]
+        if (
+            j != i + 1
+            or counts[start] > 1
+            or counts[stop] > 1
+            or bisect_left(moves, start) < bisect_right(moves, stop)
+            or bisect_left(undated, start.date()) < bisect_right(undated, stop.date())
+            or balance is None
+            or end["cash_balance_after"] is None
+            or end["net_amount"] is None
+        ):
+            uncertain = True
+            continue
+        if abs(end["cash_balance_after"] - balance - end["net_amount"]) > CHAIN_TOLERANCE:
+            breaks += 1
+    return breaks, uncertain
+
+
 def compare(
     conn: Connection, account: uuid.UUID, snapshot: uuid.UUID, pending: uuid.UUID | None
 ) -> tuple[list[pf.ReconItem], list[pf.ReconItem]] | None:
@@ -112,15 +157,23 @@ def compare(
     trades = (
         conn.execute(
             text("""
+        WITH sources AS (
+          SELECT r.batch_id,r.committed_trade_id,min(r.row_no) AS row_no,
+                 min(f.id::text) AS file_id
+            FROM app.import_rows r JOIN app.import_batches b ON b.id=r.batch_id
+            JOIN app.import_files f ON f.id=r.file_id AND f.batch_id=b.id
+           WHERE b.account_id=:a AND b.user_id=:u AND r.kind='trade'
+             AND r.committed_trade_id IS NOT NULL AND r.status IN ('ok','warning')
+           GROUP BY r.batch_id,r.committed_trade_id HAVING count(*)=1)
         SELECT t.trade_date,t.traded_at,t.security_code,t.side,t.quantity,t.amount,t.price,
                t.commission,t.stamp_tax,t.transfer_fee,t.other_fee,t.net_amount,t.cash_balance_after,
                t.user_id=:u AND (t.import_batch_id IS NULL OR b.id IS NOT NULL) AS owned,
-               EXISTS (SELECT 1 FROM app.import_rows r WHERE r.batch_id=b.id
-                 AND r.committed_trade_id=t.id AND r.kind='trade'
-                 AND r.findings @> '[{"code":"IMPORT_CASH_CHAIN_BREAK"}]') AS broken
+               s.file_id AS receipt_file
           FROM app.trades t LEFT JOIN app.import_batches b ON b.id=t.import_batch_id
             AND b.account_id=:a AND b.user_id=:u AND b.kind='trades' AND b.reverted_at IS NULL
             AND (b.status='committed' OR (b.id=:pending AND b.status='previewed'))
+          LEFT JOIN sources s ON s.batch_id=b.id AND s.committed_trade_id=t.id
+            AND s.row_no=t.import_row_no
          WHERE t.account_id=:a AND t.voided_at IS NULL
     """),
             params,
@@ -187,6 +240,7 @@ def compare(
         if before is None:
             qty_missing[t["security_code"]] = timing
             cash_missing = timing
+            changes.append((t["trade_date"], t["traded_at"]))
             continue
         fills.append(t)
         entries.append(trade_entry(t))
@@ -298,11 +352,19 @@ def compare(
     if cash_missing:
         ours_cash = None
         pending_items.append(_unknown("cash_gap", cash_missing))
+    breaks, uncertain = _chain(fills, changes)
+    if uncertain:
+        pending_items.append(
+            _unknown(
+                "cash_chain_break",
+                "资金连续性不可核。请补全区间内各笔成交和流水的时刻、发生金额及末余额。",
+            )
+        )
     verified = pf.reconcile(
         lots,
         broker,
         ours_cash=ours_cash,
         broker_cash=snap.cash_balance,
-        chain_breaks=sum(t["broken"] for t in fills),
+        chain_breaks=breaks,
     )
     return verified, pending_items
