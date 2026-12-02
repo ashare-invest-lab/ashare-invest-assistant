@@ -19,6 +19,7 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.runtime.migration import MigrationStep
 from psycopg import sql
 from sqlalchemy import Engine, create_engine, insert, select, text, update
 from sqlalchemy.engine import make_url
@@ -37,7 +38,7 @@ from tests.backend.unit.test_minute_bars_today import (
 )
 
 from app.cli.__main__ import main as cli_main
-from app.db.migration_check import MigrationLineageError
+from app.db.migration_check import MigrationLineageError, require_safe_downgrade, script_directory
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import minute_bars, minute_opening_auctions, trading_calendar
@@ -100,6 +101,37 @@ def isolated_pg() -> Iterator[Engine]:
         finally:
             engine.dispose()
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+
+
+def _auction_downgrade_step() -> MigrationStep:
+    script = script_directory()
+    revision = script.get_revision("0053")
+    assert revision is not None
+    return MigrationStep.downgrade_from_script(script.revision_map, revision)
+
+
+def test_auction_check_requires_an_existing_transaction(isolated_pg: Engine) -> None:
+    with isolated_pg.connect() as conn:
+        assert not conn.in_transaction()
+        with pytest.raises(MigrationLineageError) as refused:
+            require_safe_downgrade(conn, [_auction_downgrade_step()])
+        assert str(refused.value) == "UNSAFE_DOWNGRADE_0053: migration transaction required"
+        assert not conn.in_transaction()  # No implicit transaction or lock was opened.
+
+
+def test_auction_lock_timeout_refuses_downgrade_without_sql_details(isolated_pg: Engine) -> None:
+    with isolated_pg.begin() as reader, isolated_pg.connect() as migration:
+        version = reader.scalar(text("SELECT version_num FROM public.alembic_version"))
+        # Hold ACCESS SHARE until the guard's ACCESS EXCLUSIVE request times out.
+        assert reader.execute(select(minute_opening_auctions).limit(1)).first() is None
+        with pytest.raises(MigrationLineageError) as refused, migration.begin():
+            migration.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            require_safe_downgrade(migration, [_auction_downgrade_step()])
+        assert str(refused.value) == "UNSAFE_DOWNGRADE_0053: auction check failed"
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+        assert not migration.in_transaction()
+        assert migration.scalar(text("SELECT version_num FROM public.alembic_version")) == version
+        assert migration.execute(select(minute_opening_auctions).limit(1)).first() is None
 
 
 def test_downgrade_preserves_auction_evidence(isolated_pg: Engine) -> None:
