@@ -35,7 +35,8 @@ gitleaks 一侧的同一排除在 scripts/ci/gitleaks_run.sh 里（git log paths
 哪个提交、哪个文件的第几行引入的；只有“引入它的提交+文件+规则+行号”恰好等于某条指纹时才放行。
 因此后续提交原样带过来的同一行仍被放行（gitleaks 本来也只报引入它的那个提交），
 而换了提交（重新引入同样内容）或换了行（新增一行同样内容）都照样拦。若该规则+路径在允许清单
-登记了 sha256，blame 原路径与当前文件版本摘要都必须匹配；即使只改非命中行或改名，旧指纹也不继续放行。
+登记了 sha256，blame 原路径与当前文件版本摘要都必须匹配；只改非命中行会重新阻断。纯改名仅在原路径
+登记且摘要相符时可由 range/history 继承；tree 不做 blame，仍按当前路径登记和全文摘要判定。
 工作区/暂存区模式没有提交，不适用指纹。
 """
 
@@ -88,7 +89,7 @@ FIXTURE_MARKER = "# SYNTHETIC"
 
 A = re.ASCII  # \b 只按 ASCII 判定（与 gitleaks/RE2 一致：中文字符视为非单词字符）
 S1_PUBLIC_NEWS_RE = re.compile(
-    r"(?i)^[(\[<\"'`]?www\.mairuiapi\.com(?-i:/news/[a-z0-9-]+/?)"
+    r"(?i)^[(\[<\"'`]?(?:https://)?www\.mairuiapi\.com(?-i:/news/[a-z0-9-]+/?)"
     r"[)\]>\"'`]?(?:[.,;。，；](?:\s|$))?\s?$",
     A,
 )
@@ -97,7 +98,8 @@ LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
         "S1",
         BLOCK,
         re.compile(
-            r"(?i)[(\[<\"'`]?(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)"
+            r"(?i)[(\[<\"'`]?(?:(?:https?://)?(?:[a-z0-9-]+\.)*[a-z0-9-]+/\S*?)?"
+            r"(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com(?:\.[a-z0-9-]+)*)"
             r"/\S+/[A-Za-z0-9-]{16,}\S*(?:\s|$)",
             A,
         ),

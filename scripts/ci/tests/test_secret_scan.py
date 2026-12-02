@@ -57,6 +57,32 @@ _S1_REVIEW_NEGATIVES = [
 
 _S1_NEWS_CASES = [
     (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/"), False),
+    (
+        _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
+        .replace("api.com", "api.com.evil.example"),
+        True,
+    ),
+    (
+        _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
+        .replace("www.", ""),
+        True,
+    ),
+    (
+        _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")
+        .replace("www.", "")
+        .replace("api.com", "api.com.evil.example"),
+        True,
+    ),
+    (
+        "https://example.com/archive/"
+        + _s1_url("www", "/news/history-full-minute-kline-pro-20260821/").removeprefix("https://"),
+        True,
+    ),
+    (
+        "https://example.com/redirect?next="
+        + _s1_url("www", "/news/history-full-minute-kline-pro-20260821/").removeprefix("https://"),
+        True,
+    ),
     (_s1_url("api", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
     (_s1_url("pro", "/hsstock/history/999991.SH/d/n/ABCDEFGHIJKLMNOPQRST"), True),
     (_s1_url("www", "/hsdata/ABCDEFGHIJKLMNOPQRST"), True),
@@ -272,6 +298,60 @@ def _dist_repo(tmp_repo: Path) -> tuple[str, str]:
 def _ss(tmp_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, str(CI_DIR / "secret_scan.py"), *args, "--repo", str(tmp_repo)],
                           capture_output=True, text=True)
+
+
+def test_workflow_python_runs_range_or_history_before_tree() -> None:
+    workflow = yaml.safe_load((REPO / ".github/workflows/secret-scan.yml").read_text(encoding="utf-8"))
+    step = next(
+        step for step in workflow["jobs"]["scan"]["steps"]
+        if step.get("name") == "secret_scan.py（同一套 S1–S9，含告警级规则）"
+    )
+    script = step["run"]
+    assert script.index('if [ "$MODE" = history ]') < script.index("run tree")
+    assert "then run history; else run range" in script
+
+
+@pytest.mark.parametrize("suffix", ["", "\n"])
+def test_registered_document_rename_is_still_blocked_by_tree(tmp_repo: Path, suffix: str) -> None:
+    path = "docs/handover/team/reports/MAIRUI-API-FULL-AUDIT-1201.md"
+    content = _AUDIT_692_693 + suffix
+    write(tmp_repo, path, content)
+    introduced = commit_all(tmp_repo, "introduce-registered-document")
+    entry = {
+        "rule": "S1", "path": path, "sha256": hashlib.sha256(content.encode()).hexdigest(),
+        "reason": "synthetic registered document", "added_by": "test", "added_at": "2026-12-01",
+    }
+    allow_data = yaml.safe_load((REPO / ".secretscan-allow.yaml").read_text(encoding="utf-8"))
+    allow_data["entries"].append(entry)
+    write(tmp_repo, ".secretscan-allow.yaml", yaml.safe_dump(allow_data))
+    write(tmp_repo, ".gitleaksignore", "".join(
+        f"{introduced}:{path}:S1-mairui-licence-url:{line}\n" for line in (1, 2)
+    ))
+    registered = commit_all(tmp_repo, "register-path-digest-and-fingerprints")
+
+    def stages(start: str, end: str) -> dict[str, subprocess.CompletedProcess[str]]:
+        return {
+            "range": _ss(tmp_repo, "range", f"{start}..{end}"),
+            "history": _ss(tmp_repo, "history"),
+            "tree": _ss(tmp_repo, "tree"),
+        }
+
+    before = stages(introduced, registered)
+    assert {name: result.returncode for name, result in before.items()} == {
+        "range": 0, "history": 0, "tree": 0,
+    }, {name: result.stdout for name, result in before.items()}
+    moved = "docs/handover/team/reports/UNREGISTERED-MAIRUI-API-AUDIT.md"
+    git(tmp_repo, "mv", path, moved)
+    after = commit_all(tmp_repo, "pure-rename")
+    actual = stages(registered, after)
+    assert actual["range"].returncode == 0, actual["range"].stdout
+    assert actual["history"].returncode == 0, actual["history"].stdout
+    assert actual["tree"].returncode == 1, actual["tree"].stdout
+    finding_lines = [
+        line for line in actual["tree"].stdout.splitlines() if line.startswith(f"{moved}:")
+    ]
+    assert len(finding_lines) == 2
+    assert all(":S1 " in line for line in finding_lines)
 
 
 def test_build_output_regex() -> None:
