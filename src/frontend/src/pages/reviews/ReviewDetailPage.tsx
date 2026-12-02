@@ -185,7 +185,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!canSubmit) return;
+    const owner = trades.owner;
+    if (!canSubmit || !owner) return;
     saveVersion.mutate({
       base_version_no: currentNo,
       plan_id: review.plan_id,
@@ -205,7 +206,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
         }
       },
       onSuccess: (updated) => {
-        queryClient.setQueryData(reviewKeys.one(review.id), updated);
+        queryClient.setQueryData(reviewKeys.detail(review.id, owner), updated);
         setDraft(null);
         if (updated.current_version_no !== null) selectVersion(updated.current_version_no);
       },
@@ -260,11 +261,17 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
 
 export function ReviewDetailPage() {
   const me = useMe();
+  if (me.isPending) return <Loading />;
+  if (!me.isSuccess || !me.data.id) return <ErrorBox error={me.error} />;
+  return <OwnedDetail key={me.data.id} owner={me.data.id} />;
+}
+
+function OwnedDetail({ owner }: { owner: string }) {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const review = useReview(id);
-  const versions = useReviewVersions(id);
+  const review = useReview(id, owner);
+  const versions = useReviewVersions(id, owner);
   if (review.isPending) return <div className="page-scroll page" data-testid="review-detail"><Loading /></div>;
   const errorStatus = review.error instanceof ApiError ? review.error.status : null;
   if (!review.data || errorStatus === 401 || errorStatus === 403 || errorStatus === 404) {
@@ -310,7 +317,7 @@ export function ReviewDetailPage() {
       <section className="panel" data-testid="review-versions">
         <div className="panel-head"><span className="panel-title">版本</span><Select aria-label="复盘版本" value={shownNo ?? undefined} placeholder="选择版本" loading={versions.isPending} style={{ width: 140 }} options={allVersions.map((v) => ({ value: v.version_no, label: `第 ${v.version_no} 版` }))} onChange={(v: number) => selectVersion(v)} /></div>
         {allVersions.map((v) => <Button key={v.version_no} size="small" type={v.version_no === shownNo ? 'primary' : 'default'} onClick={() => selectVersion(v.version_no)} data-testid={`review-version-${v.version_no}`}>第 {v.version_no} 版 · {fmtTime(v.created_at)}</Button>)}
-        <ReviewVersionEditor key={JSON.stringify([me.data?.id, r.id])} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
+        <ReviewVersionEditor key={r.id} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
       </section>
       <section className="panel" data-testid="review-timeline"><div className="panel-head"><span className="panel-title">时间线</span></div>{r.timeline.length ? r.timeline.map((item, i) => { const label = labelOf(TIMELINE_LABELS, item.kind); return <div key={`${item.at}-${i}`} className="small"><span className={label ? undefined : 'muted'}>{label ?? '未知'}</span> · {fmtTime(item.at)}{item.version_no ? ` · 第 ${item.version_no} 版` : ''}{item.evidence_ids.length ? <> · <EvidenceChips ids={item.evidence_ids} evidence={evidence} /></> : null}</div>; }) : <span className="muted small">暂无时间线。</span>}</section>
     </div>

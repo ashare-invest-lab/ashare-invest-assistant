@@ -3,7 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useState, type FormEvent } from 'react';
 import { useCreateReview, useReviews } from '../../api/reviewQueries';
 import type { ReviewCreate, ReviewSummary } from '../../api/types';
-import { DataStatusTag, EmptyState, ErrorBox } from '../../components/common';
+import { DataStatusTag, EmptyState, ErrorBox, Loading } from '../../components/common';
 import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
@@ -14,16 +14,18 @@ const trim = (value: string) => value.trim();
 
 export function ReviewsPage() {
   const me = useMe();
-  return <Reviews key={me.data?.id} />;
+  if (me.isPending) return <Loading />;
+  if (!me.isSuccess || !me.data.id) return <ErrorBox error={me.error} />;
+  return <Reviews key={me.data.id} owner={me.data.id} />;
 }
 
-function Reviews() {
+function Reviews({ owner }: { owner: string }) {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const filter = { security_code: params.get('security_code') ?? '', plan_id: params.get('plan_id') ?? '' };
-  const list = useReviews(filter);
+  const list = useReviews(filter, owner);
   const create = useCreateReview();
   const [subject, setSubject] = useState(emptySubject);
   const [picks, setPicks] = useState<TradePick[]>([]);

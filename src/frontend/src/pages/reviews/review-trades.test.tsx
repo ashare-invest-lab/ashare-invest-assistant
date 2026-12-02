@@ -85,6 +85,30 @@ it('更换账户或标的不能误用旧选择；换用户清除草稿', async (
   await waitFor(() => expect(screen.queryByLabelText('已选成交')).toBeNull());
 });
 
+it('身份改变后立即撤下已保存的笔记与成交，等待新身份的详情响应', async () => {
+  const { user, client, router } = await start();
+  await user.click(await screen.findByRole('checkbox', { name: /买入/ }));
+  await user.click(screen.getByTestId('submit-review'));
+  expect(await screen.findByTestId('review-trade-link-first')).toBeVisible();
+  const url = '/api/v1' + router.state.location.pathname;
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => { finish = resolve; });
+  server.use(
+    http.get('/api/v1/me', () => HttpResponse.json({ id: 'new-owner' })),
+    http.get(url, async () => {
+      await waiting;
+      return HttpResponse.json({ error: { code: 'NOT_FOUND', message: '缺少复盘' } }, { status: 404 });
+    }),
+    http.get(url + '/versions', () => page([])),
+  );
+  act(() => { client.setQueryData(qk.me, { id: 'new-owner' }); });
+  try {
+    await waitFor(() => expect(screen.queryByTestId('review-trade-link-first')).toBeNull());
+    expect(screen.queryByTestId('review-notes')).toBeNull();
+  } finally { finish(); }
+  expect(await screen.findByTestId('review-not-found')).toBeVisible();
+});
+
 it('旧账户慢响应不会回填，空源或保存失败不移除旧版引用', async () => {
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });

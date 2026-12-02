@@ -23,7 +23,7 @@ export function useReviewTrades(subject: Subject | null, picks: TradePick[], upd
   const planId = subject?.plan_id?.trim() ?? '';
   const typed = subject?.security_code?.trim().toUpperCase();
   const lookup = !!owner && /^[a-f0-9-]{36}$/i.test(planId);
-  const plan = usePlan(lookup ? planId : '');
+  const plan = usePlan(lookup ? planId : '', owner);
   const selectedPlan = lookup && plan.isSuccess && plan.data.id === planId ? plan.data : undefined;
   const code = typed || selectedPlan?.security_code || '';
   const mismatch = selectedPlan && code !== selectedPlan.security_code;
@@ -34,7 +34,7 @@ export function useReviewTrades(subject: Subject | null, picks: TradePick[], upd
   });
   const available = accounts.items.filter((a) => !selectedPlan?.account_id || a.id === selectedPlan.account_id);
   const account = ready && accounts.isSuccess ? available.find((a) => a.id === chosen) : undefined;
-  const trades = useTrades(account?.id, { security_code: code, from, to, include_voided: false });
+  const trades = useTrades(account?.id, { security_code: code, from, to, include_voided: false }, owner);
   const scope = JSON.stringify([owner, planId, code, from, to, chosen]);
   const rows = new Map((account && trades.isSuccess ? trades.items : []).filter((t) =>
     t.account_id === chosen && t.security_code === code && from <= t.trade_date && t.trade_date <= to
