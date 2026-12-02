@@ -451,6 +451,8 @@ _NO_TRUNCATE_TABLES: Final = (
     "market.fund_flow_versions",
     "market.reader_ingest_batches",
     "market.reader_ingest_receipts",
+    "market.security_capital_version_observations",
+    "market.security_capital_versions",
     "ops.pending_file_purges",
 )
 TRIGGER_ALLOWLIST: Final[frozenset[tuple[str, str, str]]] = frozenset(
@@ -489,6 +491,16 @@ TRIGGER_ALLOWLIST: Final[frozenset[tuple[str, str, str]]] = frozenset(
         (
             "market.reader_ingest_receipts",
             "trg_reader_ingest_receipts_committed",
+            "app.reject_mutation",
+        ),
+        (
+            "market.security_capital_version_observations",
+            "trg_security_capital_version_observations_immutable",
+            "app.reject_mutation",
+        ),
+        (
+            "market.security_capital_versions",
+            "trg_security_capital_versions_immutable",
             "app.reject_mutation",
         ),
         ("app.account_reviews", "trg_account_reviews_immutable", "app.reject_mutation"),
