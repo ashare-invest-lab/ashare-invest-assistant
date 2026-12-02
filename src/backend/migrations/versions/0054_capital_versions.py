@@ -1,8 +1,7 @@
-"""D-M8-1 placeholder: owner-scoped capital versions and observations.
+"""D-M8-1: owner-scoped capital versions and observations.
 
-Revision/file name are PLACEHOLDERS.  The formal number is assigned after #630
-merges and the single main head is known; down_revision is the #630 head 0047 on
-this working branch.
+Working revision 0054 sits on the stacked #630 branch; #630 still owns 0047.
+The final number is reassigned after #630 merges and the main head is known.
 
 Kept deliberately close to 0047: two new tables, two observation tables?  No:
 one version table and one observation table, same ledger, four triggers, the
@@ -15,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "placeholder_capital_versions"
+revision = "0054"
 down_revision = "0047"
 branch_labels = None
 depends_on = None
@@ -236,20 +235,19 @@ def downgrade() -> None:
         f"LOCK TABLE {SCHEMA}.{VERSIONS}, {SCHEMA}.{OBSERVATIONS}, "
         f"{SCHEMA}.{BATCH}, {SCHEMA}.{RECEIPT} IN ACCESS EXCLUSIVE MODE"
     )
-    op.execute(
-        f"""
+    guard_sql = f"""
         DO $$
         BEGIN
             IF EXISTS (SELECT 1 FROM {SCHEMA}.{VERSIONS})
                OR EXISTS (SELECT 1 FROM {SCHEMA}.{OBSERVATIONS})
                OR EXISTS (SELECT 1 FROM {SCHEMA}.{BATCH} WHERE dataset = 'capital')
                OR EXISTS (SELECT 1 FROM {SCHEMA}.{RECEIPT} WHERE dataset = 'capital') THEN
-                RAISE EXCEPTION 'capital reader tables or ledger rows are nonempty; downgrade refused'
+                RAISE EXCEPTION 'capital tables or ledger rows nonempty; downgrade refused'
                     USING ERRCODE = '55000';
             END IF;
         END $$;
-        """
-    )
+        """  # noqa: S608 - schema/table names are migration constants
+    op.execute(guard_sql)
     op.drop_table(OBSERVATIONS, schema=SCHEMA)
     op.drop_table(VERSIONS, schema=SCHEMA)
     op.drop_constraint(

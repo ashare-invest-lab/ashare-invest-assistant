@@ -26,6 +26,7 @@ from app.db.tables.market import (
     raw_payloads,
     reader_ingest_batches,
     reader_ingest_receipts,
+    securities,
     security_capital_version_observations,
     security_capital_versions,
     trading_calendar,
@@ -103,6 +104,13 @@ def _decimal(value: object) -> Decimal | None:
     if not result.is_finite():
         raise CapitalIngestError("capital zgb is not finite")
     return result
+
+
+def _readable_zgb(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    number = value if isinstance(value, Decimal) else Decimal(str(value))
+    return number if number > 0 else None
 
 
 def parse_capital_rows(body: object, *, code: str) -> list[CapitalRow]:
@@ -195,11 +203,20 @@ def visible_from(
             _at_0930(_next_day(conn, row.plrq)),
             _at_0930(_next_day(conn, _deadline(row.bdrq))),
         )
-        return visible, ["capital_deadline"], True
-    if is_first:
-        return _at_0930(_next_day(conn, row.plrq)), ["plrq_only"], True
-    visible = max(_at_0930(_next_day(conn, row.plrq)), _next_visible(conn, first_seen))
-    return visible, [], False
+        basis = ["capital_deadline"]
+    elif is_first:
+        visible, basis = _at_0930(_next_day(conn, row.plrq)), ["plrq_only"]
+    else:
+        visible, basis = (
+            max(_at_0930(_next_day(conn, row.plrq)), _next_visible(conn, first_seen)),
+            [],
+        )
+    list_date = conn.execute(
+        select(securities.c.list_date).where(securities.c.code == row.code)
+    ).scalar_one_or_none()
+    if list_date is not None:
+        visible = max(visible, _at_0930(cast(dt.date, list_date)))
+    return visible, basis, is_first
 
 
 def _insert_ledger(
@@ -246,6 +263,41 @@ def _insert_ledger(
     return batch_id, receipt_id
 
 
+def _free_window(
+    conn: Connection,
+    *,
+    code: str,
+    licence_id: uuid.UUID,
+    window_start: dt.date,
+    window_end: dt.date,
+) -> tuple[dt.date, dt.date]:
+    """Keep #630's request uniqueness intact while allowing new observations.
+
+    The response window is an audit field, not the observation identity.  If a
+    later response reuses it, move the end forward until the receipt request key
+    is free.  A byte-identical replay never reaches this function.
+    """
+    start, end = window_start, window_end
+    for _ in range(3660):
+        exists = conn.execute(
+            select(reader_ingest_receipts.c.receipt_id)
+            .where(
+                reader_ingest_receipts.c.source == SOURCE,
+                reader_ingest_receipts.c.source_licence_id == licence_id,
+                reader_ingest_receipts.c.dataset == DATASET,
+                reader_ingest_receipts.c.endpoint_template == ENDPOINT,
+                reader_ingest_receipts.c.subject == code,
+                reader_ingest_receipts.c.window_start == start,
+                reader_ingest_receipts.c.window_end == end,
+            )
+            .limit(1)
+        ).first()
+        if exists is None:
+            return start, end
+        end += dt.timedelta(days=1)
+    raise CapitalIngestError("capital ledger has no free window for this observation")
+
+
 def write_capital_rows(
     conn: Connection,
     code: str,
@@ -268,11 +320,12 @@ def write_capital_rows(
     raw_hash = hashlib.sha256(payload_text.encode("utf-8")).hexdigest()
     first_window = window_start or min(row.bdrq for row in rows)
     last_window = window_end or max(row.bdrq for row in rows)
-    # A replay of the same observation (same request window) is idempotent.
-    observation_keys = {
-        f"{code}:{row.bdrq.isoformat()}:{first_window.isoformat()}:{last_window.isoformat()}"
-        for row in rows
-    }
+    # Observation identity is the response content plus the row's position in
+    # that response.  Receipts, capture time and the request window never
+    # identify an observation.
+    observation_keys = [
+        f"{code}:{row.bdrq.isoformat()}:{raw_hash}:{index}" for index, row in enumerate(rows)
+    ]
     existing = set(
         conn.execute(
             select(security_capital_version_observations.c.observation_key).where(
@@ -282,8 +335,28 @@ def write_capital_rows(
             )
         ).scalars()
     )
-    if observation_keys <= existing:
+    if observation_keys and set(observation_keys) <= existing:
         return []
+    params_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
+    if not observation_keys:
+        seen = conn.execute(
+            select(raw_payloads.c.id)
+            .where(
+                raw_payloads.c.endpoint == ENDPOINT,
+                raw_payloads.c.params_hash == params_hash,
+                raw_payloads.c.body_hash == raw_hash,
+            )
+            .limit(1)
+        ).first()
+        if seen is not None:
+            return []
+    first_window, last_window = _free_window(
+        conn,
+        code=code,
+        licence_id=licence_id,
+        window_start=first_window,
+        window_end=last_window,
+    )
     batch_id, receipt_id = _insert_ledger(
         conn,
         code=code,
@@ -296,7 +369,7 @@ def write_capital_rows(
     conn.execute(
         insert(raw_payloads).values(
             endpoint=ENDPOINT,
-            params_hash=hashlib.sha256(code.encode("ascii")).hexdigest(),
+            params_hash=params_hash,
             fetched_at=now,
             status="200",
             body=response if response is not None else [r.payload for r in rows],
@@ -304,7 +377,7 @@ def write_capital_rows(
         )
     )
     written: list[CapitalWrite] = []
-    for row in rows:
+    for index, row in enumerate(rows):
         # Missing plrq has no readable version; the raw response remains in raw_payloads.
         if row.plrq is None:
             continue
@@ -321,9 +394,7 @@ def write_capital_rows(
                 .with_for_update()
             ).mappings()
         )
-        observation_key = (
-            f"{code}:{row.bdrq.isoformat()}:{first_window.isoformat()}:{last_window.isoformat()}"
-        )
+        observation_key = observation_keys[index]
         if any(v["observation_key"] == observation_key for v in versions):
             continue
         revision = (versions[0]["revision"] + 1) if versions else 1
@@ -353,7 +424,7 @@ def write_capital_rows(
                 code=row.code,
                 bdrq=row.bdrq,
                 plrq=row.plrq,
-                zgb=row.zgb,
+                zgb=_readable_zgb(row.zgb),
                 unit_evidence=None,
                 is_restated=supersedes_id is not None,
                 is_first_backfill=is_first,
