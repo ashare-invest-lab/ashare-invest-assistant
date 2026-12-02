@@ -393,6 +393,7 @@ def today(
     stale_threshold_s: int,
 ) -> m.Today:
     from app.marketdata.daily_snapshot import active_licence_id
+    from app.marketdata.opening_auction_read import zero_grid_opening_auction_hint
 
     base = terminal(
         conn,
@@ -447,6 +448,10 @@ def today(
         if any(row.holding is not None for row in base.rows)
         else None
     )
+    trading_day = (
+        clock.session is not MarketSession.NON_TRADING_DAY
+        and clock.trade_date == now.astimezone(t_view.BEIJING).date()
+    )
     focus = []
     for row in base.rows:
         view = None
@@ -454,21 +459,33 @@ def today(
             code = row.security_code
             qty = Decimal(row.holding.qty)
             bought, sold = trades.get(code, (Decimal(0), Decimal(0)))
+            bars = (
+                t_view.today_bars(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None else ()
+            )
+            opening_auction_hint = None
+            if (
+                trading_day and licence is not None and bars
+                and all(
+                    not bar.incomplete and not bar.unit_pending and bar.volume == bar.amount == 0
+                    for bar in bars
+                )
+            ):
+                opening_auction_hint = zero_grid_opening_auction_hint(
+                    conn, code, clock.trade_date, now, licence=licence,
+                )
             view = t_view.build(
                 code=code,
                 security_type=row.holding.security_type,
                 base_qty=qty - bought + sold,
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
-                bars=t_view.today_bars(conn, code, clock.trade_date, now, licence=licence)
-                if licence is not None
-                else (),
+                bars=bars,
                 history=t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
                 if licence is not None
                 else (),
                 now=now,
-                trading_day=clock.session is not MarketSession.NON_TRADING_DAY
-                and clock.trade_date == now.astimezone(t_view.BEIJING).date(),
+                trading_day=trading_day,
                 # 未接调度事实源（T-B185 裁定②）：仓库里没有分时拉取排程（任务注册和 ingest
                 # 入口都没有），无法得出真值，先保留 False，按 §3.7⑥ 没数据即 unavailable。
                 # 事实源随 T-A209 M0（真实盘中采集器）立项后再接。
@@ -481,6 +498,7 @@ def today(
                 snapshot_at=basis.snapshot_at if basis is not None else None,
                 previous_open=previous_open,
                 licence_available=licence is not None,
+                opening_auction_hint=opening_auction_hint,
             )
         focus.append(
             m.TodayRow(**{k: getattr(row, k) for k in m.TerminalRow.model_fields}, t_view=view)

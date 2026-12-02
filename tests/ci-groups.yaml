@@ -13,6 +13,7 @@
 # 对账命令：env -u MAIRUI_LICENCE PYTHONPATH=src/backend python -m pytest -c tests/pytest.ini tests/backend tests/replay --collect-only -q
 version: 1
 tests:
+  - {"file": "tests/backend/unit/test_adjusted_events_pg.py", "group": "serial_pg", "keywords": ["disposable PG", "mairui_jnfh", "synthetic rows"], "unverified": false}
   - {"file": "src/backend/tests/test_g_data_autogapfill_n1.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL schema", "synthetic data", "no HTTP or queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb199_g6_history.py", "group": "parallel", "keywords": ["synthetic history provider", "no network/PG/Redis/docker"], "unverified": false}
   - {"file": "src/backend/tests/test_daily_snapshot_ready.py", "group": "parallel", "keywords": ["MagicMock Connection/monkeypatch", "no real PG/Redis/docker/network"], "unverified": false}
@@ -83,6 +84,7 @@ tests:
   - {"file": "tests/backend/unit/b05_routes/test_s2_owned_daily_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "psycopg.connect", "PGHOST", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_1710a_s1_terminal.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "未设置或连不上则 skip", "虚构数据", "ASGI TestClient", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_pnlday_1710.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置、连不上或缺表则 skip", "虚构数据", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_today_opening_auction_hint.py", "group": "serial_pg", "keywords": ["loopback PostgreSQL", "synthetic auction and minute ownership", "GET /today"], "unverified": false}
   - {"file": "tests/backend/unit/test_terminal_cash_clock.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "并发事务与终端 HTTP", "虚构账户"], "unverified": false}
   - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置或连不上则 skip", "虚构数据", "走 run_one", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}

@@ -403,7 +403,13 @@ ex_rights_events = Table(
     txt("snapshot_sha256", nullable=False),
     _now("registered_at"),
     PrimaryKeyConstraint("code", "ex_date", "snapshot_sha256"),
-    one_of("source", ["tdx_gbbq"]),
+    one_of("source", ["tdx_gbbq", "mairui_jnfh"]),
+    day("announced_on"),
+    uuid_col("source_licence_id"),
+    uuid_col("raw_payload_id", fk="market.raw_payloads.id"),
+    CheckConstraint("source <> 'mairui_jnfh' OR (announced_on IS NOT NULL AND "
+                    "source_licence_id IS NOT NULL AND raw_payload_id IS NOT NULL)",
+                    name="jnfh_provenance"),
     CheckConstraint("snapshot_sha256 ~ '^[0-9a-f]{64}$'", name="snapshot_sha256_hex"),
     schema=MARKET,
 )
@@ -807,6 +813,41 @@ Index(
 )
 
 # T-B133 / 0034：只存通达信 .lc5 历史；以后的 5 分钟线读取时由 1 分钟聚合（intraday-bars §2.2）。
+minute_opening_auctions = Table(
+    "minute_opening_auctions",
+    metadata,
+    txt("code", nullable=False),
+    ts("ts", nullable=False),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id", nullable=False),
+    ts("fetched_at", nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    txt("content_fingerprint", nullable=False),
+    boolean("is_final", nullable=False),
+    money("open", nullable=False),
+    money("high", nullable=False),
+    money("low", nullable=False),
+    money("close", nullable=False),
+    money("volume"),
+    money("amount"),
+    ForeignKeyConstraint(
+        ["source_licence_id"], ["app.user_data_licences.id"], ondelete="CASCADE",
+    ),
+    PrimaryKeyConstraint("code", "ts", "source", "source_licence_id", "revision"),
+    UniqueConstraint(
+        "code", "ts", "source", "source_licence_id", "content_fingerprint",
+        name="uq_minute_opening_auction_fingerprint",
+    ),
+    one_of("source", ["mairui"]),
+    CheckConstraint("revision >= 0", name="revision_nonnegative"),
+    CheckConstraint("NOT is_final", name="finality_unverified"),
+    CheckConstraint(
+        "CAST(ts AT TIME ZONE 'Asia/Shanghai' AS time) = TIME '09:30:00'",
+        name="opening_timestamp",
+    ),
+    schema=MARKET,
+)
+
 minute5_bars = Table(
     "minute5_bars",
     metadata,
