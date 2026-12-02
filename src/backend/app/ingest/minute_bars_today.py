@@ -17,6 +17,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
+from app.db.base import MONEY_MAX as _MAX_VALUE
 from app.db.tables.market import minute_bars
 from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
@@ -30,7 +31,6 @@ MINUTE_BARS_TODAY_BATCH_LIMIT = 0
 LIVE_CALL_BUDGETS = range(1, 6)
 _SOURCE = "mairui"
 _FIELDS = dict(zip("ohlcva", ("open", "high", "low", "close", "volume", "amount"), strict=True))
-_MAX_VALUE = Decimal("9999999999999999.9999")  # minute_bars uses numeric(20,4).
 _LOG = logging.getLogger(__name__)
 
 

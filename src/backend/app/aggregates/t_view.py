@@ -23,6 +23,7 @@ from app.api.v1.portfolio import (
     _has_ledger,
     snapshot_stale_message,
 )
+from app.db.base import MONEY_MAX as MINUTE_FIELD_MAX
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
@@ -30,7 +31,6 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
-from app.ingest.minute_bars_today import _MAX_VALUE as MINUTE_FIELD_MAX
 from app.marketdata.minute_units import (
     UNIT_PENDING,
     checked_turnover,
