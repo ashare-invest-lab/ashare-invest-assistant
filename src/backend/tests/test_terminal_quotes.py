@@ -93,6 +93,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> World:
     monkeypatch.setattr(products, "reasons", Mock(return_value=[]))
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=uuid.UUID(int=168)))
     monkeypatch.setattr(quotes_read, "_daily_closes", Mock(return_value=state.closes))
+    # The projection fixture supplies quote-reader facts, without allowing raw daily-bar SQL.
+    monkeypatch.setattr(quotes_read, "_suspended_today", Mock(return_value=set()))
     monkeypatch.setattr(quotes_read, "read_quotes", reader)
     return state
 
