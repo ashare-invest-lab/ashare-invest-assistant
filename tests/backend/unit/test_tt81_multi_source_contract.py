@@ -645,7 +645,7 @@ def test_local_minutes_original_values(local_minutes):
             r._minute(stamp, values)
 
 
-def test_local_minutes_pyarrow_original_and_checked(local_minutes):
+def test_local_minutes_pyarrow_original_and_checked(local_minutes, capsys, monkeypatch):
     from dataclasses import replace
 
     pa = pytest.importorskip("pyarrow", reason="optional local Parquet reader")
@@ -705,3 +705,44 @@ def test_local_minutes_pyarrow_original_and_checked(local_minutes):
                    {"open": [1]}, {"volume": [1.5]}, {"timestamp": [times[0].replace(tzinfo=None)]}):
         with pytest.raises(r.MinuteReadError, match="identity_invalid|schema_invalid|bar_invalid"):
             read(code, day, make(code, times[:1], change=change))
+
+    import csv
+    import hashlib
+    from dataclasses import asdict
+
+    path = Path(__file__).resolve().parents[3] / "scripts/offline/minute_view.py"
+    spec = importlib.util.spec_from_file_location("local_view", path)
+    view = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(view)
+    monkeypatch.setattr(r, "PREFIXES", {"SH": {"999"}, "SZ": set()})
+    monkeypatch.setattr(view, "show", lambda *_: pytest.fail("must not open GUI"))
+
+    def catalog(relative, entry):
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, list(asdict(entry)))
+        writer.writeheader()
+        writer.writerow(asdict(entry))
+        raw = buf.getvalue().encode()
+        file = a.root / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    no_trades = {"volume": [0], "turnover": [0.0], "open": [10.02],
+                 "low": [10.02], "high": [10.02]}
+    cli = ["--root", str(a.root), "--code", code[:6], "--check", "--hf-sha",
+           catalog(view.HF, e), "--tdx-sha",
+           catalog(view.TDX, make(code, [first], hf=False, change=no_trades))]
+    assert view.main([*cli, "--day", str(DAY)]) == 0
+    check = json.loads(capsys.readouterr().out)
+    assert check["source"] == "tdx_local" and check["count"] == 1
+    assert check["missing"] == 239 and "成交未核实" in check["note"]
+    assert not {"volume", "turnover", "vwap"} & check.keys()
+    assert list(view.segments([571, 572, 574, 690, 781, 782])) == [
+        [571, 572], [574], [690], [781, 782],
+    ]
+    assert view.main([*cli, "--day", str(hf_end)]) == 0
+    assert json.loads(capsys.readouterr().out)["source"] == "hf_1min"
+    assert view.main([*cli, "--day", "20260807"]) == 1
+    (a.root / view.HF).write_bytes(b"replaced")
+    assert view.main([*cli, "--day", str(DAY)]) == 1

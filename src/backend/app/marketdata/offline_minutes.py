@@ -110,14 +110,15 @@ def _validate(entry: CatalogEntry) -> None:
         raise MinuteReadError("catalog_invalid")
 
 
-def _verified_bytes(root: Path, entry: CatalogEntry) -> bytes:
-    path = root / entry.rel_path
+def _verified_bytes(root: Path, relative: str, digest: str, limit: int = _MAX_BYTES) -> bytes:
+    path = root / relative
     try:
         if (not root.is_absolute() or root.as_posix().startswith("//")
+                or not _SHA.fullmatch(digest) or not path.is_relative_to(root)
                 or path.resolve(strict=True) != path):
             raise MinuteReadError("file_unsafe")
         found = path.stat()
-        if not stat.S_ISREG(found.st_mode) or not 0 < found.st_size <= _MAX_BYTES:
+        if not stat.S_ISREG(found.st_mode) or not 0 < found.st_size <= limit:
             raise MinuteReadError("file_unsafe")
         with path.open("rb") as stream:
             if not os.path.samestat(found, os.fstat(stream.fileno())):
@@ -125,7 +126,7 @@ def _verified_bytes(root: Path, entry: CatalogEntry) -> bytes:
             data = stream.read(found.st_size + 1)
     except (OSError, RuntimeError):
         raise MinuteReadError("file_unavailable") from None
-    if len(data) != found.st_size or hashlib.sha256(data).hexdigest() != entry.sha256:
+    if len(data) != found.st_size or hashlib.sha256(data).hexdigest() != digest:
         raise MinuteReadError("file_changed")
     return data
 
@@ -197,13 +198,20 @@ def read_day(
     """One source per stock-day. Absent or short days never imply a suspension."""
     if (access is None or not isinstance(user_id, uuid.UUID) or access.owner_id != user_id):
         raise MinuteReadError("access_denied")
+    return _local_day(access.root, access.entries, code, trade_date)
+
+
+def _local_day(
+    root: Path, entries: tuple[CatalogEntry, ...], code: str, trade_date: dt.date,
+) -> MinuteDay:
+    """Internal to the owner gate and standalone on-machine viewer. Never expose as a route."""
     if (type(trade_date) is not dt.date or not isinstance(code, str)
             or not re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code)
             or code[:3] not in PREFIXES[code[-2:]]):
         raise MinuteReadError("query_invalid")
     expected = "hf_1min" if trade_date <= HF_END else "tdx_local"
     selected = None
-    for entry in access.entries:
+    for entry in entries:
         if entry.code != code or entry.kind != "1m" or entry.source != expected:
             continue
         _validate(entry)
@@ -214,7 +222,7 @@ def read_day(
             selected = entry
     bars = {}
     if selected is not None:
-        raw = _verified_bytes(access.root, selected)
+        raw = _verified_bytes(root, selected.rel_path, selected.sha256)
         try:
             bars = _decode(raw, selected, trade_date)
         except MinuteReadError:
