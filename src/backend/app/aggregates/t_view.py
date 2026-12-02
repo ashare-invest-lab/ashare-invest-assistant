@@ -52,9 +52,40 @@ HISTORY_DAYS = 5
 DAY_MINUTES = 240
 
 
+class MinuteShortfall(NamedTuple):
+    day: dt.date
+    absent: int
+    provisional: int
+    invalid: int
+
+
 class History(NamedTuple):
     volumes: tuple[Decimal | None, ...]
     missing: tuple[tuple[dt.date, int], ...] = ()
+    details: tuple[MinuteShortfall, ...] = ()
+
+
+def _history_gap(details: tuple[MinuteShortfall, ...]) -> models.Gap:
+    pending_only = all(not row.absent and not row.invalid for row in details)
+    if pending_only and all(row.provisional == DAY_MINUTES for row in details):
+        days = sorted(row.day for row in details)
+        period = str(days[0]) if len(days) == 1 else f"{days[0]} 至 {days[-1]}"
+        message = f"量比待定稿，{period} 的 {len(days)} 个交易日均已收到 {DAY_MINUTES} 根"
+    else:
+        dates = []
+        for row in details:
+            counts = (
+                ("缺", row.absent),
+                ("已到待定稿", row.provisional),
+                ("数值或时点无效", row.invalid),
+            )
+            issues = "、".join(f"{label} {n} 根" for label, n in counts if n)
+            dates.append(f"{row.day} {issues}")
+        message = "量比所需历史分时 " + "，".join(dates)
+    return models.Gap(
+        key="t_view.volume_ratio", message=message,
+        reason=GapReason.NOT_YET_PUBLISHED if pending_only else GapReason.NO_SOURCE,
+    )
 
 
 def minutes_elapsed(as_of: dt.datetime) -> int:
@@ -285,13 +316,16 @@ def build(
             )
         else:
             vwap_msg = "今日无成交"
-    volumes, missing = history if isinstance(history, History) else (history, ())
+    volumes = history.volumes if isinstance(history, History) else history
+    missing = history.missing if isinstance(history, History) else ()
     ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), volumes, missing=missing)
     if ratio_msg == UNIT_PENDING and vol is None:
         ratio_msg = vwap_msg
     if vwap_msg:
         gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
-    if ratio_msg:
+    if isinstance(history, History) and history.details:
+        gaps.append(_history_gap(history.details))
+    elif ratio_msg:
         gaps.append(
             models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=ratio_msg)
         )
@@ -455,26 +489,30 @@ def history_volumes(
     local = func.timezone("Asia/Shanghai", bars.ts)
     date, clock = func.date(local), cast(local, Time)
     # 候选日取决于可见最高版，只有合格分钟才能计入根数和量额。
-    qualified = and_(
-        bars.is_final.is_(True),
-        bars.close > 0,
-        bars.fetched_at >= bars.ts,
-        or_(
-            and_(bars.volume == 0, bars.amount == 0),
-            and_(bars.volume > 0, bars.amount > 0, bars.low > 0, bars.high >= bars.low),
-        ),
+    on_grid = and_(
         local == func.date_trunc("minute", local),
         or_(
             (clock > OPEN) & (clock <= MORNING_END),
             (clock > AFTERNOON_START) & (clock <= CLOSE),
         )
     )
+    usable = and_(
+        on_grid, bars.close > 0, bars.fetched_at >= bars.ts,
+        or_(
+            and_(bars.volume == 0, bars.amount == 0),
+            and_(bars.volume > 0, bars.amount > 0, bars.low > 0, bars.high >= bars.low),
+        ),
+    )
+    qualified = and_(usable, bars.is_final.is_(True))
+    present = func.count().filter(on_grid)
+    provisional = func.count().filter(usable, bars.is_final.is_(False))
     volume = case((qualified, bars.volume))
     checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, volume, bars.amount)
     count, total = func.count(volume), func.sum(volume)
     rows = conn.execute(
         select(
-            trade_date, count, total, checked, positive, func.sum(bars.low * volume),
+            trade_date, count, present, provisional, total, checked, positive,
+            func.sum(bars.low * volume),
             func.sum(bars.high * volume), func.sum(case((qualified, bars.amount))),
             *ok_by_factor.values(),
         )
@@ -490,17 +528,25 @@ def history_volumes(
     )
     volumes: list[Decimal | None] = []
     missing: list[tuple[dt.date, int]] = []
-    for date_key, size, day_volume, checked_n, positive_n, low, high, amount, *matches in rows:
+    details = []
+    for row in rows:
+        (
+            date_key, size, seen, pending, day_volume, checked_n, positive_n,
+            low, high, amount, *matches,
+        ) = row
         if size < DAY_MINUTES:
             volumes.append(None)
             missing.append((date_key, DAY_MINUTES - size))
+            details.append(
+                MinuteShortfall(date_key, DAY_MINUTES - seen, pending, seen - size - pending)
+            )
             continue
         factor = pick_factor(
             checked_n, dict(zip(ok_by_factor, matches, strict=True)), positive=positive_n
         )
         factor = checked_turnover(factor, low or Decimal(0), high or Decimal(0), amount)
         volumes.append(Decimal(day_volume) * factor if factor is not None else None)
-    result = History(tuple(volumes), tuple(missing))
+    result = History(tuple(volumes), tuple(missing), tuple(details))
     known_volumes = [volume for volume in volumes if volume is not None]
     # 较早时点的查询单独计算，保留当天已缓存的快照。
     if (
