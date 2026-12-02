@@ -9,7 +9,6 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from decimal import Decimal
-from importlib import import_module
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,6 +20,7 @@ from app.api.v1.security_factors import get_factors_reader
 from app.api.v1.security_financials import get_financials_reader
 from app.api.v1.security_fund_flows import get_flows_reader
 from app.auth.sessions import SESSION_COOKIE
+from app.marketdata import owned_readers
 from app.marketdata.daily_finality import BEIJING
 from app.schemas.enums import DataProvider, DataStatus, GapReason, ReportPeriod
 from selfchecks.b05_harness import ETF, INDEX, OLD, STOCK, environment
@@ -61,7 +61,7 @@ def env(
 
 @pytest.fixture
 def owned() -> ModuleType:
-    return import_module("app.marketdata.owned_readers")
+    return owned_readers
 
 
 def test_factory_returns_resource_reader(env: SimpleNamespace) -> None:

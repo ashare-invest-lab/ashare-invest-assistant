@@ -536,7 +536,8 @@ def test_structure_matches_metadata(migrated: Connection, name: str) -> None:
     if name == BATCH:
         assert tuple(reflected.primary_key.columns.keys()) == BATCH_KEY
     if name == RECEIPT:
-        assert {key for _, key in unique_keys} == {RECEIPT_OWNER_KEY, RECEIPT_KEY, REQUEST_KEY}
+        assert tuple(reflected.primary_key.columns.keys()) == RECEIPT_KEY
+        assert {key for _, key in unique_keys} == {RECEIPT_OWNER_KEY, REQUEST_KEY}
     assert {check["name"] for check in inspector.get_check_constraints(name, schema=SCHEMA)} == {
         check.name for check in declared.constraints if isinstance(check, sa.CheckConstraint)
     }
