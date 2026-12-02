@@ -32,6 +32,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.tdx_local import AMOUNT_ABS_TOL, AMOUNT_REL_TOL
+from app.marketdata.daily_finality import EARLY_FINAL, is_final_daily_bar
 from app.reports.service import covered
 from app.schemas.enums import GapReason
 
@@ -105,6 +106,53 @@ class DailyBarsResult:
     gaps: Sequence[BarGap] = ()
     halted: str | None = None
     history_confirmation: HistoryConfirmation | None = None
+    # Count before range filtering, only after a complete response was decoded.
+    source_rows: int | None = field(default=None, compare=False)
+
+
+SF_UNKNOWN = "daily_bars_sf_unknown"
+
+
+def target_results(
+    result: DailyBarsResult,
+    codes: Sequence[str],
+    days: set[dt.date],
+    received_at: dt.datetime,
+) -> list[dict[str, str]]:
+    """Record only fixed tokens. An empty projection alone cannot prove an empty response."""
+    present = {(bar.code, bar.trade_date): bar for bar in result.bars}
+    gaps = {(gap.code, gap.trade_date): gap for gap in result.gaps}
+    details = []
+    ordered_days = sorted(days)
+    for code in codes:
+        for day in ordered_days:
+            bar = present.get((code, day))
+            if bar is not None:
+                if bar.is_suspended or is_final_daily_bar(day, received_at):
+                    continue
+                reason = EARLY_FINAL
+            elif result.halted or result.source_rows is None:
+                reason = "unknown"
+            elif gap := gaps.get((code, day)):
+                reason = SF_UNKNOWN if gap.issue == SF_UNKNOWN else "unknown"
+            elif (code, None) in gaps:
+                reason = "unknown"
+            else:
+                reason = "empty_response" if result.source_rows == 0 else "target_date_missing"
+            details.append({"code": code, "trade_date": day.isoformat(), "missing_reason": reason})
+    return details
+
+
+def record_target_results(
+    stats: dict[str, object], details: list[dict[str, str]], issues: Sequence[str],
+) -> None:
+    # A write conflict takes precedence over the observation's finality.
+    conflicts = [issue.split(":") for issue in issues if issue.startswith("daily_bar_conflict:")]
+    by_target = {(item["code"], item["trade_date"]): item for item in details}
+    for reason, code, day in conflicts:
+        by_target[code, day] = {"code": code, "trade_date": day, "missing_reason": reason}
+    if by_target:
+        stats["target_results"] = list(by_target.values())
 
 
 FetchResult = DailyBarsResult
@@ -246,7 +294,7 @@ class FakeDailyBarsSource:
                         is_suspended=False,
                     )
                 )
-        return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps), halted=None)
+        return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps), source_rows=len(bars))
 
 
 def _q(value: Decimal | None) -> Decimal | None:
@@ -837,6 +885,10 @@ def _run_fetch(
         suspended=suspended,
         issues=issues,
     )
+    # Unowned fake runs aggregate multiple owners; keep per-target details private.
+    if uid is not None:
+        details = target_results(raw, codes, open_days, fetched_at)
+        record_target_results(stats, details, upsert.issues)
     _record_run(conn, day, uid, window_trading_days, status=status, stats=stats)
     return upsert.inserted
 

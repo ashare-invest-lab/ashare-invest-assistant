@@ -801,3 +801,125 @@ def test_shared_outbox_one_intent_can_send_two_pages(world):
         )
     assert (2, created, len(w.calls), len(w.receipts), counts(w)[1], readable) == (2, 1, 2, 2, 2, 2)
     assert_two_paced_history_calls(w)
+
+
+@pytest.mark.parametrize("hard_stop", [False, True])
+def test_routine_records_only_same_response_target_evidence(world, monkeypatch, hard_stop):
+    w = world
+    w.stamp = NOW.replace(hour=17, minute=9)
+    day = w.stamp.date()
+    base = {"t": str(day), "sf": 0, "o": 8, "h": 8, "l": 8, "c": 8, "v": 1, "a": 8}
+    replies = dict(zip(CODES, [
+        (200, []),
+        (200, [{**base, "t": str(day - dt.timedelta(days=1))}]),
+        (200, [{**base, "sf": "unrecognized"}]),
+        (200, [base]),
+        (500 if hard_stop else 503, {"message": "数据不存在（合成响应细节）"}),
+    ], strict=True))
+
+    def wire(path, secret, query, *, decimal):
+        code = path.split("/")[3]
+        w.calls.append(code)
+        return replies[code]
+
+    monkeypatch.setattr(egress, "mairui_get", partial(egress.mairui_get, transport=wire))
+    with w.engine.begin() as conn:
+        assert enqueue(conn, trade_date=day, user_id=OWNER, window_trading_days=None,
+                       now=w.stamp, grant_reader=lambda _: w.grant) == 1
+    assert polling(w, with_inputs=False) == 1
+    assert w.calls == CODES
+    from app.ingest.daily_bars_routine import ITEMS
+
+    def scoped(conn, owner, licence):
+        return conn.execute(ITEMS.where(outbox.c.user_id == owner,
+                                        outbox.c.source_licence_id == licence)).mappings().all()
+
+    with w.engine.connect() as conn:
+        assert scoped(conn, OWNER, uuid.uuid4()) == []
+        assert scoped(conn, uuid.uuid4(), LICENCE) == []
+        row, = scoped(conn, OWNER, LICENCE)
+        stats = row["stats"]
+        assert stats["reserved"] == stats["settled"] == len(w.calls)
+        expected = dict(zip(CODES, [
+            "empty_response", "target_date_missing", "daily_bars_sf_unknown",
+            "daily_early_final_unverified", "data_missing",
+        ], strict=True))
+        if hard_stop:
+            assert row["status"] == "halted"
+            assert conn.scalar(select(func.count()).select_from(daily_bars)) == 0
+            expected[CODES[3]] = "daily_bars_upstream_halted"  # Its write rolled back.
+            expected[CODES[4]] = "daily_bars_server_error"
+        else:
+            assert (stats["inserted"], stats["missing"]) == (1, 4)
+        assert stats["target_results"] == [
+            {"code": code, "trade_date": str(day), "missing_reason": reason}
+            for code, reason in expected.items()
+        ]
+        assert "合成响应细节" not in json.dumps(stats, ensure_ascii=False)
+    assert polling(w, with_inputs=False) == 0
+    assert w.calls == CODES
+
+
+def test_generic_results_keep_unknown_private_and_read_legacy(world):
+    from app.marketdata import daily_bars as daily
+    from app.marketdata.daily_snapshot import daily_bars_ready
+
+    calls = []
+
+    class PartialSource:
+        name = "fake"
+
+        def fetch(self, codes, start, end, adjust):
+            calls.append((tuple(codes), start, end, adjust))
+            # No proof of a completely decoded page. The opaque issue must never escape.
+            return daily.DailyBarsResult(gaps=(
+                daily.BarGap(CODES[1], DAY, "no_source", "private-upstream-description"),
+            ))
+
+    with world.engine.begin() as conn:
+        assert daily.fetch_and_record(conn, PartialSource(), trade_date=DAY, user_id=OWNER,
+                                      window_trading_days=None, fetched_at=NOW) == 0
+        run = conn.execute(select(pipeline_runs)).one()
+        assert run.stats["target_results"] == [
+            {"code": code, "trade_date": str(DAY), "missing_reason": "unknown"}
+            for code in CODES
+        ]
+        assert "private-upstream-description" not in str(run.stats)
+        expected = daily_bars_ready(conn, OWNER, DAY)
+        assert expected == (True, tuple(f"daily_bars_missing:{code}" for code in CODES))
+        assert daily_bars_ready(conn, uuid.uuid4(), DAY) == (False, ())
+        legacy = dict(run.stats)
+        del legacy["target_results"]
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run.id).values(stats=legacy))
+        assert daily_bars_ready(conn, OWNER, DAY) == expected
+    assert calls == [(tuple(CODES), DAY, DAY, "none")]
+
+
+@pytest.mark.parametrize("outside_row,expected", [
+    ({"t": "2026-11-15", "sf": 0, "o": -1}, "unknown"),
+    ({"t": "2026-11-15", "sf": 1}, "target_date_missing"),
+    ({"t": "2026-11-16", "sf": "unspecified"}, "daily_bars_sf_unknown"),
+    (None, "empty_response"),
+])
+def test_generic_fetch_preserves_parsed_response_evidence(world, outside_row, expected):
+    from app.marketdata import daily_bars as daily
+
+    calls = []
+
+    class HistorySource:
+        name = "fake"
+
+        def fetch(self, codes, start, end, adjust):
+            calls.append(tuple(codes))
+            body = [] if outside_row is None else [outside_row]
+            return fetcher.parse_history(CODES[0], start, end, body)
+
+    with world.engine.begin() as conn:
+        conn.execute(watchlist_items.delete().where(watchlist_items.c.security_code != CODES[0]))
+        assert daily.fetch_and_record(conn, HistorySource(), trade_date=DAY, user_id=OWNER,
+                                      window_trading_days=None, fetched_at=NOW) == 0
+        stats = conn.execute(select(pipeline_runs.c.stats)).scalar_one()
+        assert stats["target_results"] == [
+            {"code": CODES[0], "trade_date": str(DAY), "missing_reason": expected},
+        ]
+    assert calls == [(CODES[0],)]

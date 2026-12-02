@@ -57,6 +57,7 @@ from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
+from app.marketdata.daily_finality import EARLY_FINAL
 from app.master.vendor import licence_available
 from app.notify.transport import publish
 
@@ -823,10 +824,17 @@ def process(
             nonlocal resume_pending, outcome, issue, finalizing
             yielded = stats.pop("segment_yielded", False)
             has_checkpoint = "history_checkpoint" in stats
+            prior_details = audit.get("target_results", [])
             if evidence := stats.get("history_evidence"):
+                # Previously checkpointed gaps for this code are now proven pre-listing.
+                confirmed = cast(dict[str, object], evidence)
+                prior_details = [row for row in prior_details if row["code"] not in confirmed]
                 stats["history_evidence"] = {
-                    **audit.get("history_evidence", {}), **cast(dict[str, object], evidence),
+                    **audit.get("history_evidence", {}), **confirmed,
                 }
+            new_details = cast(list[dict[str, str]], stats.get("target_results", []))
+            if prior_details or "target_results" in audit:
+                stats["target_results"] = [*prior_details, *new_details]
             stats = {**audit, **stats}
             issues = cast(Sequence[str], stats.get("issues", []))
             prior_issues = [
@@ -836,6 +844,21 @@ def process(
                 status = "partial"
             response = cast(Mapping[str, object] | None, stats.get("response"))
             if "daily_bars_upstream_halted" in issues:
+                # Bar writes from the current transaction roll back. A settled
+                # target without a more specific response-side fact keeps the stop.
+                reasons = {(r["code"], r["trade_date"]): r["missing_reason"] for r in new_details
+                           if r["missing_reason"] != EARLY_FINAL}
+                for code, start, end in audit.get("plan", [])[charged:audit.get("settled", 0)]:
+                    for trade_day in days:
+                        date = trade_day.isoformat()
+                        if start <= date <= end:
+                            reasons.setdefault((code, date), "daily_bars_upstream_halted")
+                if reasons:
+                    audit["target_results"] = [
+                        *audit.get("target_results", []),
+                        *({"code": code, "trade_date": date, "missing_reason": reason}
+                          for (code, date), reason in sorted(reasons.items())),
+                    ]
                 if response:
                     audit["response"] = response
                 raise UpstreamHaltError(error or "daily_bars_upstream_halted")
@@ -1022,6 +1045,10 @@ def process(
                     audit.setdefault("issues", []).append("daily_bars_halt_persist_failed")
                 if "response" in audit:
                     conn.execute(run_update.values(stats=audit))
+                elif "target_results" in audit:
+                    conn.execute(run_update.values(stats=pipeline_runs.c.stats.concat(
+                        {"target_results": audit["target_results"]}
+                    )))
                 return _finish_with_issue(
                     conn,
                     item,
