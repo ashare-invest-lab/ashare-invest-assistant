@@ -85,7 +85,8 @@ class Position(BaseModel):
     name: str
     qty: str
     sellable_qty: str
-    cost_price: str
+    cost_price: str | None
+    cost_known: bool
     market_value: str | None
     pnl: str | None
     pnl_pct: str | None
@@ -458,7 +459,7 @@ def build_portfolio(
         sellable = sum((p.sellable for p in parts), ZERO)
         cost = sum((p.cost_total for p in parts), ZERO)
         cost_known = all(p.cost_known for p in parts)
-        cost_price = cost / qty if cost_known and qty else ZERO
+        cost_price = cost / qty if cost_known and qty else None
         no_cost |= not cost_known
         value = ZERO
         estimated = False
@@ -497,7 +498,8 @@ def build_portfolio(
                 "name": names.get(code, code),
                 "qty": format(qty.normalize(), "f"),
                 "sellable_qty": format(sellable.normalize(), "f"),
-                "cost_price": _n(cost_price, PRICE_DP),
+                "cost_price": _s(cost_price, PRICE_DP),
+                "cost_known": cost_price is not None,
                 "market_value": _s(mv),
                 "pnl": _s(pnl),
                 "pnl_pct": _s(pnl_pct, PCT_DP),
@@ -559,7 +561,7 @@ def build_portfolio(
             {
                 "key": "positions.cost",
                 "reason": GapReason.USER_INPUT_MISSING.value,
-                "message": "部分持仓缺少成本，成本价按 0 输出",
+                "message": "部分持仓缺少成本，摊薄成本和浮动盈亏暂无法核实。",
             }
         )
     if rows:

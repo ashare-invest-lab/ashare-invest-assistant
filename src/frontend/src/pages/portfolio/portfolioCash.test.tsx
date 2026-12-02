@@ -39,3 +39,24 @@ it('有凭据的零和实际权重照常显示', async () => {
   expect(screen.getByText('现金余额').querySelector('b')).toHaveTextContent(/^0$/);
   expect(screen.getByText('100.00%')).toBeInTheDocument();
 });
+
+it('合并持仓缺成本时保留已知市值，逐行区分未知、旧响应和已证实的零', async () => {
+  const position = { ...base.positions[0], pnl: null, pnl_pct: null };
+  mount({ ...base, cash: '0', total_assets: '4000',
+    gaps: [{ key: 'positions.cost', reason: 'user_input_missing', message: '部分持仓缺少成本，成本价按 0 输出' }],
+    positions: [
+      { ...position, security_code: '999991.SH', name: '合并缺成本', cost_price: null, cost_known: false },
+      { ...position, security_code: '999992.SH', name: '确认零成本', cost_price: '0.0000', cost_known: true, pnl: '1000' },
+      { ...position, security_code: '999993.SH', name: '旧响应零值', cost_price: '0.0000' },
+      { ...position, security_code: '999994.SH', name: '旧响应非零', cost_price: '5' },
+    ],
+  });
+  expect(await screen.findByTestId('valuation-gap')).not.toHaveTextContent('按 0 输出');
+  const cells = (name: string) => within(screen.getByText(name).closest('tr')!).getAllByRole('cell');
+  expect(cells('合并缺成本')[4].textContent).toBe('—');
+  expect(cells('合并缺成本')[6]).toHaveTextContent('1000');
+  expect(cells('合并缺成本')[7].textContent).toBe('—');
+  expect(cells('确认零成本')[4].textContent).toBe('0.000');
+  expect(cells('旧响应零值')[4].textContent).toBe('—');
+  expect(cells('旧响应非零')[4].textContent).toBe('5.000');
+});

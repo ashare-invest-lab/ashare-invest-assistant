@@ -129,7 +129,10 @@ function PositionsTab({ accountId }: { accountId: string }) {
   const hasOffMaster = p.positions.some((r) => r.security_type === null);
   // R6 ②：在主数据中、但既没有日线收盘价也没有持仓快照参考价的行（问题 79）
   const hasNoPrice = p.positions.some((r) => r.estimated && r.security_type !== null);
-  const reasons = [...new Set(p.gaps.filter(g => ['cash', 'positions.quantity', 'positions.cost', 'positions.weight_pct'].includes(g.key)).map(g => g.message))];
+  const gaps = p.gaps.map(g => g.key === 'positions.cost' && g.message.includes('按 0 输出')
+    ? { ...g, message: '部分持仓缺少成本，摊薄成本和浮动盈亏暂无法核实。' }
+    : g);
+  const reasons = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'positions.cost', 'positions.weight_pct'].includes(g.key)).map(g => g.message))];
   const estLabel = (r: PortfolioPosition) => (r.security_type === null ? '不在主数据·估算' : '估算');
   const dashCell = <span className="mono muted">—</span>;
   const estTag = <Tag className="est-tag" style={{ marginInlineStart: 4, marginInlineEnd: 0 }}>估算</Tag>;
@@ -142,7 +145,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
       <Space size={24} className="kv-line">
         <span>总资产 <b className="mono">{fmtAmount(p.total_assets)}</b>{hasEst && p.total_assets != null ? <span data-testid="total-est">{estTag}</span> : null}</span>
         <span>现金余额 <b className="mono">{fmtAmount(p.cash)}</b></span>
-        <DataStatusTag status={p.data_status} asOf={p.data_as_of} gaps={p.gaps} />
+        <DataStatusTag status={p.data_status} asOf={p.data_as_of} gaps={gaps} />
         <Radio.Group size="small" value={scope} onChange={(e) => setScope(e.target.value as 'account' | 'all')} optionType="button" data-testid="portfolio-scope"
           options={[{ value: 'account', label: '当前账户' }, { value: 'all', label: '合并全部账户' }]} />
         <span className="muted">成本为摊薄成本（分红计入成本）</span>
@@ -175,7 +178,16 @@ function PositionsTab({ accountId }: { accountId: string }) {
           },
           { title: '数量', dataIndex: 'qty', align: 'right', render: (v: string) => <span className="mono">{fmtNum(v, 0)}</span> },
           { title: '可卖', dataIndex: 'sellable_qty', align: 'right', render: (v: string) => <span className="mono">{fmtNum(v, 0)}</span> },
-          { title: '摊薄成本', dataIndex: 'cost_price', align: 'right', render: (v: string) => <span className="mono">{fmtNum(v, 3)}</span> },
+          {
+            title: '摊薄成本', dataIndex: 'cost_price', align: 'right',
+            render: (v: string | null, r) => {
+              // 旧读口用零代替缺失成本，只有行级确认才能显示零。
+              if (v === null || r.cost_known === false || (Number(v) === 0 && !r.cost_known)) {
+                return <span className="mono muted" title="摊薄成本尚未核实">—</span>;
+              }
+              return <span className="mono">{fmtNum(v, 3)}</span>;
+            },
+          },
           {
             title: scope === 'all' ? '加权参考价' : '现价', key: 'last', align: 'right',
             render: (_: unknown, r) => { const lp = lastPrice(r); return lp === null ? dashCell : <span className="mono">{fmtNum(lp, 3)}</span>; },
