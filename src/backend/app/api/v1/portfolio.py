@@ -36,6 +36,7 @@ from app.api.v1.accounts import owned_account, user_account_ids
 from app.api.v1.imports import ETAG_RESPONSES, etag_response
 from app.api.v1.trades import names_from_imports
 from app.auth.deps import AuthDep, EngineDep
+from app.db.read_snapshot import repeatable_read
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
@@ -599,7 +600,7 @@ def get_portfolio(
     account_id: uuid.UUID | None = None,
     if_none_match: Annotated[str | None, Header()] = None,
 ) -> Response:
-    with engine.connect() as conn:
+    with repeatable_read(engine) as conn:
         if account_id is not None:
             owned_account(conn, auth, account_id)
             ids = [account_id]

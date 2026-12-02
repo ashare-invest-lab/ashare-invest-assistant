@@ -1,6 +1,7 @@
 """Portfolio account evidence against synthetic rows in a rollback-only PostgreSQL transaction."""
 
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -183,3 +184,28 @@ def test_broker_references_stay_with_their_own_quantities(
     assert row["market_value"] == mv and row["weight_pct"] == weight
     assert row["estimated"] == (mv is None) and (row["pnl"] is None) == (mv is None)
     assert (value["data_status"] == "partial") == (mv is None)
+
+
+def test_route_pins_read_only_snapshot_before_owner_selection(db_engine, monkeypatch):
+    observed = []
+
+    def scope(conn, _auth):
+        observed.append(
+            conn.exec_driver_sql(
+                "select current_setting('transaction_isolation'), current_setting('transaction_read_only'), "
+                "pg_current_snapshot()::text"
+            ).one()
+        )
+        return []
+
+    original = portfolio.build_portfolio
+
+    def build(conn, ids, *, owner):
+        scope(conn, owner)
+        return original(conn, ids, owner=owner)
+
+    monkeypatch.setattr(portfolio, "user_account_ids", scope)
+    monkeypatch.setattr(portfolio, "build_portfolio", build)
+    response = portfolio.get_portfolio(SimpleNamespace(user_id=uuid4()), db_engine)
+    assert response.status_code == 200 and len(observed) == 2
+    assert observed[0] == observed[1] and observed[0][:2] == ("repeatable read", "on")
