@@ -273,11 +273,17 @@ class MairuiDailyBarsSource:
             if code.endswith(".BJ"):
                 return 200, None
             path = history_path(code)
+            attempt_id = uuid.uuid4()
+            wire_seen = False
 
             def observe(phase: str, data: dict[str, object]) -> None:
+                nonlocal wire_seen
+                if phase in {"wire", "wire_reject"}:
+                    wire_seen = True
                 if on_transport is not None:
                     on_transport(phase, {
-                        **data, "code": code, "start": start.isoformat(), "end": end.isoformat(),
+                        **data, "attempt_id": str(attempt_id), "code": code,
+                        "start": start.isoformat(), "end": end.isoformat(),
                     })
 
             loader = self._secret_loader or daily_lists.credential
@@ -304,6 +310,14 @@ class MairuiDailyBarsSource:
                         if check is not None
                     }),
                 )
+            except BaseException as exc:
+                if (
+                    on_transport is not None
+                    and not wire_seen
+                    and not isinstance(exc, (WireNetworkError, ResponseStopError))
+                ):
+                    observe("pre_send", {"path": path, "reason": "rejected"})
+                raise
             finally:
                 secret = ""
             signal, code_value = response_signal(result.status, result.body)

@@ -283,8 +283,7 @@ def _transport_evidence(
     """Keep one lifecycle row per attempt; evidence failures never retry or resend."""
     def observe(phase: str, data: dict[str, object]) -> None:
         page = f"{data.get('code')}:{data.get('start')}:{data.get('end')}"
-        reserved = audit.get("reserved")
-        attempt = reserved if isinstance(reserved, int) and not isinstance(reserved, bool) else 0
+        attempt = str(data.get("attempt_id") or "fixture")
         base = f"transport:{item_id}:{page}:{attempt}"
         row_id = uuid.uuid5(uuid.NAMESPACE_URL, base)
         now = dt.datetime.now(dt.UTC)
@@ -329,7 +328,9 @@ def _transport_evidence(
                     conn.execute(update(ingest_request_log).where(
                         ingest_request_log.c.id == row_id
                     ).values(status="failed", http_status=None,
-                             mairui_code=str(data.get("token", "uncertain_result")),
+                             mairui_code=fetcher._wire_token(
+                                 str(data.get("token", "unknown_network_result"))
+                             ),
                              finished_at=now))
                 elif phase == "response":
                     conn.execute(update(ingest_request_log).where(

@@ -25,7 +25,7 @@ def test_evidence_rows_are_fixed_and_deduplicated(c2_world):  # noqa: F811
     audit = {"reserved": 1}
     observe = _transport_evidence(engine, item_id, item, audit, Priority.P1)
     base = {"path": "/synthetic/999991.SH/", "code": "999991.SH", "start": "2026-11-19",
-            "end": "2026-11-19"}
+            "end": "2026-11-19", "attempt_id": "a1"}
     observe("pre_send", {**base, "reason": "rejected"})
     observe("wire", {**base, "http_status": None})
     observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 5})
@@ -82,16 +82,16 @@ def test_three_readers_see_lifecycle_without_pollution(c2_world):  # noqa: F811
         assert call_counts(conn, [licence_id]) == {licence_id: (1, 1)}
     audit = {"reserved": 2}
     observe2 = _transport_evidence(engine, uuid.uuid4(), item, audit, Priority.P1)
-    observe2("wire", {**base, "http_status": None})
+    observe2("wire", {**base, "attempt_id": "a2", "http_status": None})
     with engine.connect() as conn:
         assert _oldest_queued(conn, now) == {"P1": 0}
-    observe2("error", {**base, "token": "uncertain_network_result"})
+    observe2("error", {**base, "attempt_id": "a2", "token": "uncertain_network_result"})
     with engine.connect() as conn:
         assert _oldest_queued(conn, now) == {}
         assert _errors_24h(conn, now) == [{"upstream_code": "uncertain_network_result",
                                            "count": 1}]
         first = conn.execute(select(ingest_request_log).where(
-            ingest_request_log.c.dedup_key.like("%:1"))).mappings().one()
+            ingest_request_log.c.status == "done")).mappings().one()
         assert (first["status"], first["http_status"]) == ("done", 200)
 
 
@@ -146,7 +146,7 @@ def test_connect_failure_marks_unknown(wire_world, monkeypatch):  # noqa: F811
         rows = conn.execute(select(ingest_request_log)).mappings().all()
     assert len(rows) == 1
     assert (rows[0]["status"], rows[0]["http_status"]) == ("failed", None)
-    assert rows[0]["mairui_code"] in {"uncertain_network_result", "transport_or_egress_failed_no_retry"}
+    assert rows[0]["mairui_code"] == "unknown_network_result"
 
 
 def test_presend_shared_reject_is_dropped_without_transport(wire_world, monkeypatch):  # noqa: F811
