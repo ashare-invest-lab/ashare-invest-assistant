@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import pytest
@@ -40,6 +42,20 @@ from selfchecks.test_tb74_candidates import AT, ROOT, setup  # noqa: F401
 DATE = dt.date(2026, 10, 30)
 
 
+@contextmanager
+def synthetic_exchange_day(day: dt.date) -> Iterator[None]:
+    """Run the fixed session with real DB/HTTP clocks for the freshly made accounts."""
+    from app.workers import daily
+
+    exchange_day = daily._session_date
+    # Translate only the session calendar. Elapsed time and date boundaries still apply.
+    start = dt.datetime.combine(day, dt.time(17, 30), daily.BEIJING)
+    offset = start - daily._phase_now()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(daily, "_session_date", lambda at: exchange_day(at + offset))
+        yield
+
+
 def settings() -> Settings:
     return Settings(_env_file=None, database_url=SecretStr(DB), redis_url=REDIS, app_env="test")
 
@@ -49,7 +65,8 @@ def enqueue(task: str, owner: uuid.UUID) -> list[tuple[str, str]]:
     try:
         assert r.llen(jobs.QUEUE_KEY) == 0
         jobs._push(r, task, {"trade_date": str(DATE), "user_id": str(owner)})
-        return jobs.worker_tick(settings(), client=r)
+        with synthetic_exchange_day(DATE):
+            return jobs.worker_tick(settings(), client=r)
     finally:
         r.close()
 
@@ -301,10 +318,11 @@ def test_orphaned_job_recovered_via_real_worker_and_committed_report(setup: Any)
                 stats={"user_id": str(owner)},
             )
         )
-    assert recover_task(settings(), user_id=str(owner)) == 1
     r = redis.Redis.from_url(REDIS)
     try:
-        assert jobs.worker_tick(settings(), client=r) == [(REPORT, "ok")]
+        with synthetic_exchange_day(DATE):
+            assert recover_task(settings(), user_id=str(owner)) == 1
+            assert jobs.worker_tick(settings(), client=r) == [(REPORT, "ok")]
     finally:
         r.close()
     assert client.get("/api/v1/daily-reports/2026-10-30").status_code == 200

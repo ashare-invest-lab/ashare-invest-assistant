@@ -18,7 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
 from app.db.base import MONEY_MAX as _MAX_VALUE
-from app.db.tables.market import minute_bars
+from app.db.tables.market import minute_bars, minute_opening_auctions
 from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
@@ -95,8 +95,8 @@ def _value(value: object, *, nullable: bool) -> Decimal | None:
 
 
 def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
-    # T-B195 U8：v/a 单位、首根时刻、竞价量归属及原始 t 格式仍未验证。
-    # 沿用当前时间解析和时段过滤，保留 v/a 原值，不换算、不补零。
+    # Preserve the provider's 09:30 observation separately from the minute grid.
+    # Raw v/a are kept for unit and opening-auction reconciliation at read time.
     today_path(code)
     if not isinstance(body, list):
         raise ValueError("minute-bars today response must be a list")
@@ -110,7 +110,8 @@ def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
             ts = _bar_end(row.get("t"))
             end = ts.time()
             if ts.date() != day or not (
-                dt.time(9, 31) <= end <= dt.time(11, 30)
+                end == dt.time(9, 30)
+                or dt.time(9, 31) <= end <= dt.time(11, 30)
                 or dt.time(13, 1) <= end <= dt.time(15)
             ):
                 raise ValueError("bar outside requested session")
@@ -146,28 +147,33 @@ def _write_bars(
     is_final = False  # Provider completion semantics have yet to be verified.
     # Keep lock ordering stable if responses list bars in different orders.
     for bar in sorted(bars, key=lambda bar: (bar.code, bar.ts)):
+        # Keep auction evidence out of consumers of the continuous minute grid.
+        table = (
+            minute_opening_auctions
+            if bar.ts.astimezone(BEIJING).time() == dt.time(9, 30) else minute_bars
+        )
         fingerprint = _fingerprint(bar.ohlcva, is_final=is_final)
         timestamp = bar.ts.astimezone(dt.UTC).isoformat()
-        scope = f"market.minute_bars|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+        scope = f"{table.fullname}|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope}
         )
         versions = (
-            select(minute_bars.c.revision, minute_bars.c.content_fingerprint)
+            select(table.c.revision, table.c.content_fingerprint)
             .where(
-                minute_bars.c.code == bar.code,
-                minute_bars.c.ts == bar.ts,
-                minute_bars.c.source == _SOURCE,
-                minute_bars.c.source_licence_id == licence_id,
+                table.c.code == bar.code,
+                table.c.ts == bar.ts,
+                table.c.source == _SOURCE,
+                table.c.source_licence_id == licence_id,
             )
-            .order_by(minute_bars.c.revision.desc())
+            .order_by(table.c.revision.desc())
         )
         for _ in range(3):
             known = conn.execute(versions).all()
             if any(row.content_fingerprint == fingerprint for row in known):
                 break
             latest = known[0] if known else None
-            stmt = insert(minute_bars).values(
+            stmt = insert(table).values(
                 code=bar.code,
                 ts=bar.ts,
                 source=_SOURCE,
@@ -179,7 +185,7 @@ def _write_bars(
                 **bar.ohlcva,
             )
             if conn.execute(
-                stmt.on_conflict_do_nothing().returning(minute_bars.c.revision)
+                stmt.on_conflict_do_nothing().returning(table.c.revision)
             ).scalar_one_or_none() is not None:
                 written += 1
                 if latest is not None:

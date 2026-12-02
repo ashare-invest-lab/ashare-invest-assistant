@@ -601,11 +601,12 @@ def test_snapshot_conflict_keeps_first_row(b_db: SimpleNamespace) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_analyze_off_keeps_legacy_issue_and_report(b_db: SimpleNamespace) -> None:
+def test_analyze_off_keeps_legacy_issue_and_report(b_db: SimpleNamespace, monkeypatch) -> None:
     """§8 :169；§3 :86。经 phase 跑 daily_analysis、daily_report。"""
     from app.db.tables.realtime import daily_reports, pipeline_runs
     from app.workers.daily import ANALYZE, REPORT, phase
 
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: _at(OPEN_10, 17, 30))
     settings = _settings(app_env="local", daily_bars_source="off", database_url=b_db.url)
     with b_db.engine.connect() as conn:
         before = _snap_count(conn)
@@ -895,8 +896,11 @@ def test_impl_b_has_no_network_imports() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("owned", [True, False], ids=["owner-final", "global-fake"])
-def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace, owned: bool) -> None:
+@pytest.mark.parametrize(("owned", "reported_cash"), [(True, 0), (False, 0), (True, None)],
+                         ids=["owner-final", "global-fake", "owner-missing-cash"])
+def test_placeholder_rows_ignored_by_price_readers(
+    b_db: SimpleNamespace, owned: bool, reported_cash: int | None,
+) -> None:
     """§8 :180；§0 :14；§7 :135；§10.1 J11。账户估值只用本人可见的终值。"""
     m = _impl()
     from app.aggregates.service import select_account
@@ -913,11 +917,13 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace, owned:
     with b_db.engine.begin() as conn:
         # 持仓行只追加、禁止 DELETE。本例另写 version_no=2 快照（不含 H），使估值可计算。
         batch_id, snap2 = uuid.uuid4(), uuid.uuid4()
+        close_at, confirmed_at = _at(OPEN_10, 15, 0), _at(OPEN_10, 15, 1)
         conn.execute(insert(import_batches).values(
-            id=batch_id, user_id=b_db.u1, account_id=b_db.acc1, status="committed", kind="positions"))
+            id=batch_id, user_id=b_db.u1, account_id=b_db.acc1, status="committed", kind="positions",
+            snapshot_as_of=close_at, created_at=confirmed_at, committed_at=confirmed_at))
         conn.execute(insert(broker_position_snapshots).values(
-            id=snap2, account_id=b_db.acc1, import_batch_id=batch_id,
-            as_of=dt.datetime(2026, 11, 10, 15, 0, tzinfo=BEIJING), version_no=2))
+            id=snap2, account_id=b_db.acc1, import_batch_id=batch_id, cash_balance=reported_cash,
+            as_of=close_at, created_at=confirmed_at, version_no=2))
         conn.execute(insert(broker_position_snapshot_items), [
             {"id": uuid.uuid4(), "snapshot_id": snap2, "security_code": code,
              "quantity": 100, "sellable_quantity": 100}
@@ -949,6 +955,11 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace, owned:
             assert report.body["account"] is None
             return
         assert report.body["account"] is not None
+        if reported_cash is None:
+            assert report.body["account"]["cash"] is None
+            assert report.body["account"]["total_assets"] is None
+            assert any(g["key"] == "account" for g in report.body["gaps"])
+            return
         prices = {
             (r.code, r.trade_date): r.close
             for r in conn.execute(text(
@@ -957,7 +968,8 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace, owned:
             ))
         }
         acc = _account(conn, select_account(conn, b_db.u1, None), OPEN_10)
-        cash = acc.cash if acc.cash is not None else Decimal("0.00")
+        cash = acc.cash
+        assert cash == Decimal("0.00")
         # 本例最新快照只保留 A、B：H 按 J11 去掉；ETF D 不在 daily_universe、无日 K，
         # 留下会使估值不可计算。与 :245 的 A+B+现金口径一致。
         qty = Decimal("100")
@@ -1042,10 +1054,11 @@ def test_report_account_null_when_holding_unpriced_uncosted(b_db: SimpleNamespac
     assert any(g.get("key") == "account" for g in (report.body.get("gaps") or report.gaps or []))
 
 
-def test_analyze_empty_catalog_rejects_run(b_db: SimpleNamespace) -> None:
+def test_analyze_empty_catalog_rejects_run(b_db: SimpleNamespace, monkeypatch) -> None:
     """§12.2 :446。虚构卡无 source_hash；空目录整次 ANALYZE 被拒。"""
     from app.workers.daily import analysis_task
 
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: _at(OPEN_10, 17, 30))
     mod = _snapshot_mod()
     with b_db.engine.begin() as conn:
         conn.execute(text("DELETE FROM app.feature_catalog"))
