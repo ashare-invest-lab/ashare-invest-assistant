@@ -461,7 +461,9 @@ def _sync_factors(
         by_day.setdefault(row["trade_date"], {})[row["adj_type"]] = row["close"]
         by_day[row["trade_date"]]["fetched_at"] = row["fetched_at"]
     ordered_days = sorted(by_day)
-    for index, day in enumerate(ordered_days):
+    factor_values: list[dict[str, str]] = []
+    bar_deps: list[UUID] = []
+    for day in ordered_days:
         values = by_day[day]
         raw_close = values.get("none")
         hfq_close = values.get("hfq")
@@ -469,112 +471,82 @@ def _sync_factors(
             continue
         if raw_close <= 0 or hfq_close <= 0:
             continue
-        prior_day = ordered_days[index - 1] if index else None
-        if day >= event["ex_date"] and prior_day is None:
-            continue
-        factor = hfq_close / raw_close
-        bar_dep = _dependency_id(
-            conn,
-            user_id=user_id,
-            licence_id=licence_id,
-            kind="daily_bar",
-            source="mairui",
-            code=code,
-            data_date=day,
-            source_key="none",
-            source_version="hfq/raw.v1",
-            payload={
-                "code": code,
-                "adj_type": "none",
-                "trade_date": day.isoformat(),
-                "close": str(raw_close),
-            },
-            first_seen_at=seen,
-            available_at=seen,
-        )
-        bar_deps = [bar_dep]
-        if prior_day is not None:
-            prior_raw_close = by_day[prior_day].get("none")
-            if not isinstance(prior_raw_close, Decimal):
-                continue
-            bar_deps.append(
-                _dependency_id(
-                    conn,
-                    user_id=user_id,
-                    licence_id=licence_id,
-                    kind="daily_bar",
-                    source="mairui",
-                    code=code,
-                    data_date=prior_day,
-                    source_key="none",
-                    source_version="hfq/raw.v1",
-                    payload={
-                        "code": code,
-                        "adj_type": "none",
-                        "trade_date": prior_day.isoformat(),
-                        "close": str(prior_raw_close),
-                    },
-                    first_seen_at=seen,
-                    available_at=seen,
-                )
+        factor_values.append({"date": day.isoformat(), "value": str(hfq_close / raw_close)})
+        bar_deps.append(
+            _dependency_id(
+                conn,
+                user_id=user_id,
+                licence_id=licence_id,
+                kind="daily_bar",
+                source="mairui",
+                code=code,
+                data_date=day,
+                source_key="none",
+                source_version="hfq/raw.v1",
+                payload={
+                    "code": code,
+                    "adj_type": "none",
+                    "trade_date": day.isoformat(),
+                    "close": str(raw_close),
+                },
+                first_seen_at=seen,
+                available_at=seen,
             )
-        deps = sorted((event_id, *bar_deps))
-        coverage_start = day if prior_day is None else min(prior_day, day)
-        trade_dates = (
-            [coverage_start.isoformat(), day.isoformat()] if prior_day else [day.isoformat()]
         )
-        payload = {
-            "transform_version": "hfq/raw.v1",
-            "algo_audit": {"rule": "hfq_close/raw_close"},
-            "integrity_audit": {"source": "mairui"},
-            "coverage_start": coverage_start.isoformat(),
-            "coverage_end": day.isoformat(),
-            "trade_dates": sorted(set(trade_dates)),
-            "factors": [{"date": day.isoformat(), "value": str(factor)}],
-            "snapshot_sha256": snapshot,
-            "persisted_receipt": snapshot,
-            "issues": [],
-        }
-        h = horizon_input_versions.c
-        latest = (
-            conn.execute(
-                select(h.id, h.payload, h.dependency_ids)
-                .where(
-                    h.user_id == user_id,
-                    h.licence_id == licence_id,
-                    h.kind == "adjust_factor",
-                    h.source == "derived",
-                    h.code == code,
-                    h.data_date == day,
-                    h.source_key == "hfq/raw.v1",
-                )
-                .order_by(h.first_seen_at.desc())
-                .limit(1)
+    if not factor_values:
+        return
+    deps = sorted((event_id, *bar_deps))
+    payload = {
+        "transform_version": "hfq/raw.v1",
+        "algo_audit": {"rule": "hfq_close/raw_close"},
+        "integrity_audit": {"source": "mairui"},
+        "coverage_start": ordered_days[0].isoformat(),
+        "coverage_end": ordered_days[-1].isoformat(),
+        "trade_dates": [day.isoformat() for day in ordered_days],
+        "factors": factor_values,
+        "snapshot_sha256": snapshot,
+        "persisted_receipt": snapshot,
+        "issues": [],
+    }
+    h = horizon_input_versions.c
+    latest = (
+        conn.execute(
+            select(h.id, h.payload, h.dependency_ids)
+            .where(
+                h.user_id == user_id,
+                h.licence_id == licence_id,
+                h.kind == "adjust_factor",
+                h.source == "derived",
+                h.code == code,
+                h.data_date == ordered_days[-1],
+                h.source_key == "cumulative",
             )
-            .mappings()
-            .first()
+            .order_by(h.first_seen_at.desc())
+            .limit(1)
         )
-        if (
-            latest is not None
-            and latest["payload"] == payload
-            and sorted(latest["dependency_ids"]) == deps
-        ):
-            continue
-        supersedes = None if latest is None else latest["id"]
-        _register_version_at(
-            conn,
-            user_id=user_id,
-            licence_id=licence_id,
-            code=code,
-            data_date=day,
-            source_key="hfq/raw.v1",
-            source_version=snapshot,
-            transform_version="hfq/raw.v1",
-            payload=payload,
-            dependency_ids=deps,
-            supersedes_id=supersedes,
-            computed_at=max(seen, event_available),
-        )
+        .mappings()
+        .first()
+    )
+    if (
+        latest is not None
+        and latest["payload"] == payload
+        and sorted(latest["dependency_ids"]) == deps
+    ):
+        return
+    _register_version_at(
+        conn,
+        user_id=user_id,
+        licence_id=licence_id,
+        code=code,
+        data_date=ordered_days[-1],
+        source_key="cumulative",
+        source_version=snapshot,
+        transform_version="hfq/raw.v1",
+        payload=payload,
+        dependency_ids=deps,
+        supersedes_id=None if latest is None else latest["id"],
+        computed_at=max(seen, event_available),
+    )
 
 
 def _record_bar(

@@ -12,8 +12,9 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import func, or_, select
 from sqlalchemy.engine import Connection
 
+from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import daily_bars, ex_rights_events
+from app.db.tables.market import ex_rights_events, trading_calendar
 from app.features.horizon_adjust_factors import read_adjustment_factors
 from app.ingest.gbbq import ref_price
 
@@ -50,7 +51,8 @@ def _owner(conn: Connection, licence: UUID) -> UUID | None:
 
 
 def _factor(
-    conn: Connection, *, code: str, licence: UUID, day: date, as_of: datetime, snapshot: str
+    conn: Connection, *, code: str, licence: UUID, day: date, as_of: datetime, snapshot: str,
+    anchor: date | None = None,
 ) -> Decimal | None:
     owner = _owner(conn, licence)
     if owner is None:
@@ -63,10 +65,39 @@ def _factor(
         dates=[day],
         as_of=as_of,
         snapshot_sha256=snapshot,
+        anchor=anchor,
     )
     if not bundle.factors:
         return None
     return Decimal(bundle.factors[0]["value"])
+
+
+def _raw_close_visible(
+    conn: Connection, *, user_id: UUID, licence: UUID, code: str, day: date, as_of: datetime
+) -> Decimal | None:
+    h = horizon_input_versions.c
+    row = conn.execute(
+        select(h.payload)
+        .where(
+            h.user_id == user_id,
+            h.licence_id == licence,
+            h.kind == "daily_bar",
+            h.source == "mairui",
+            h.scope == "per_licence",
+            h.code == code,
+            h.data_date == day,
+            h.available_at <= as_of,
+        )
+        .order_by(h.first_seen_at.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if not isinstance(row, dict) or row.get("adj_type") != "none":
+        return None
+    try:
+        value = Decimal(str(row["close"]))
+    except (KeyError, ValueError, ArithmeticError):
+        return None
+    return value if value > 0 else None
 
 
 def qfq_close(
@@ -78,24 +109,21 @@ def qfq_close(
     snapshot = _event_snapshot(conn, code, licence, anchor, as_of)
     if snapshot is None:
         return None
-    old_factor = _factor(conn, code=code, licence=licence, day=day, as_of=as_of, snapshot=snapshot)
+    old_factor = _factor(
+        conn, code=code, licence=licence, day=day, as_of=as_of, snapshot=snapshot, anchor=anchor
+    )
     current_factor = _factor(
-        conn, code=code, licence=licence, day=anchor, as_of=as_of, snapshot=snapshot
+        conn, code=code, licence=licence, day=anchor, as_of=as_of, snapshot=snapshot, anchor=anchor
     )
     if old_factor is None or current_factor is None:
         return None
-    raw = conn.scalar(
-        select(daily_bars.c.close).where(
-            daily_bars.c.code == code,
-            daily_bars.c.trade_date == day,
-            daily_bars.c.adj_type == "none",
-            daily_bars.c.source == "mairui",
-            daily_bars.c.source_licence_id == licence,
-        )
-    )
+    owner = _owner(conn, licence)
+    if owner is None:
+        return None
+    raw = _raw_close_visible(conn, user_id=owner, licence=licence, code=code, day=day, as_of=as_of)
     if raw is None:
         return None
-    return Decimal(raw) * old_factor / current_factor
+    return raw * old_factor / current_factor
 
 
 @dataclass(frozen=True)
@@ -112,18 +140,20 @@ def compare_event(
 ) -> list[Comparison]:
     """Compare each distinct visible snapshot against the implied ex-rights reference in yuan."""
     previous = conn.scalar(
-        select(func.max(daily_bars.c.trade_date)).where(
-            daily_bars.c.code == code,
-            daily_bars.c.adj_type == "none",
-            daily_bars.c.source == "mairui",
-            daily_bars.c.source_licence_id == licence,
-            daily_bars.c.trade_date < ex_day,
+        select(func.max(trading_calendar.c.date)).where(
+            trading_calendar.c.is_open, trading_calendar.c.date < ex_day
         )
     )
     if previous is None:
         return []
+    owner = _owner(conn, licence)
+    if owner is None:
+        return []
+    raw_previous = _raw_close_visible(
+        conn, user_id=owner, licence=licence, code=code, day=previous, as_of=as_of
+    )
     implied = qfq_close(conn, code, licence, previous, ex_day, as_of)
-    if implied is None:
+    if raw_previous is None or implied is None:
         return []
     e = ex_rights_events.c
     rows = conn.execute(
@@ -144,7 +174,7 @@ def compare_event(
     result = []
     for event in rows:
         reference = ref_price(
-            implied,
+            raw_previous,
             event.cash_per_share,
             event.rights_price,
             event.bonus_ratio,
