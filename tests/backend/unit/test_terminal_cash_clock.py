@@ -22,6 +22,7 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import quotes_snapshot
 from app.db.read_snapshot import repeatable_read
+from app.schemas.enums import MarketSession
 from tests.backend.unit import test_be_1710a_s1_terminal as fixture
 
 block_upstream = fixture.block_upstream
@@ -79,7 +80,7 @@ def test_terminal_pins_visibility_before_selecting_account(
         "market_clock",
         lambda *_: aggregates.models.MarketClock(
             trade_date=fixture.DAY,
-            session="morning",
+            session=MarketSession.MORNING,
         ),
     )
     select_account = aggregates.service.select_account
