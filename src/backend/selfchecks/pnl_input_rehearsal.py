@@ -330,7 +330,9 @@ def diagnose(stamp: dt.datetime) -> dict[str, str] | None:
         == "8168ead4c7254ba907a4d1dd250f444fe8c45b4f053cd86891738f88993a68b8"
     )
     cmd = [
-        "docker",
+        "/bin/bash",
+        str(Path(__file__).with_name("pnl-local-docker.sh")),
+        str(root / "docker-client"),
         "exec",
         "-i",
         pg,

@@ -8,9 +8,13 @@
 
 ```bash
 bash src/backend/selfchecks/pnl-input-rehearsal.sh
+# 只验证被拒配置，不启动容器
+bash src/backend/selfchecks/pnl-local-docker-test.sh
 # 可选，按指定 SHA-256 复用已经审阅的只读 SQL，逐一核验四份修订
 bash src/backend/selfchecks/pnl-input-rehearsal.sh "$REVIEWED_READINESS_SQL"
 ```
+
+演习仅支持受信本机 WSL，要求 /var/run/docker.sock 指向 /run/docker.sock，后者为 root 拥有的 0600 或 0660 Unix 套接字，且 /run 属于 root 并为 0755。所有启动、诊断和清理使用同一固定 Docker CLI、Unix 地址和专用空配置目录，不读用户 Docker 配置或凭据。非空 DOCKER_CONTEXT 和其他 DOCKER_HOST 会在首次调用前拒绝；TCP、SSH 及自定义路径均不探测。此约束依赖操作系统管理员管理的本地 socket 与 Docker CLI。
 
 未传 SQL 时会清楚标为跳过。脚本创建无网络、无映射端口、用 Unix 套接字通信的临时 PostgreSQL 与 Redis，完成真实 Alembic 迁移。测试入口不接受数据库 URL；上传文件只保存在临时目录内，退出后清理。脚本使用真实 FastAPI 路由、认证 cookie、CSRF、后台解析、明细预览、确认、提交与数据库读取。注册用户审批和虚构的行情主数据、交易日历、不可用于上游的授权占位状态属于夹具。两个交易日的虚构收盘通过唯一日线写入口准备，入库时使用测试时钟的当前时间，不访问行情服务。所有券商账户、现金、持仓和证券事件由 API 创建或导入。
 
