@@ -216,7 +216,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         values: list[Decimal] = []
         pnl_positions: list[tuple[Decimal, dt.datetime | None]] = []
         account_times: list[dt.datetime] = []
-        from app.reports.report_pnl_evidence import cash_endpoint, inputs_visible
+        from app.reports.report_pnl_evidence import cash_endpoint, inputs_visible, intraday_receipt
 
         computable = True
         used_cost_estimate = False
@@ -294,6 +294,21 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             if account.cash is not None
             else (None, False)
         )
+        cash = account.cash
+        if mixed and computable and len(pnl_positions) == len(positions):
+            receipt = intraday_receipt(
+                conn,
+                user_id,
+                identifier,
+                date,
+                now,
+                positions,
+                licence_id if positions else active_licence_id(conn, user_id, now),
+                report_bar_cutoff(date, now),
+            )
+            if receipt is not None:
+                cash, cash_at = receipt
+                mixed = False
         if mixed:
             gaps.append(_gap("account.pnl_day", "快照与后续已知持仓或现金记录时序不一致。"))
         elif computable and (account.cash is None or cash_at is None):
@@ -307,8 +322,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 {"key": k, "reason": "user_input_missing", "message": msg}
                 for k in ("account", "account.pnl_day")
             )
-        elif computable and account.cash is not None and cash_at is not None:
-            cash = account.cash
+        elif computable and cash is not None and cash_at is not None:
             value = sum(values, Decimal(0))
             total = value + cash
             report_account = {
@@ -338,7 +352,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     identifier,
                     date,
                     now,
-                    account.cash,
+                    cash,
                     pnl_positions,
                     previous_open_day,
                 )
