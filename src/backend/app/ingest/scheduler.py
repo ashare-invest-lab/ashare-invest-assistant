@@ -69,6 +69,9 @@ class Scheduler[T]:
             self._deficit[key] = 0
         q.append(item)
 
+    def has_pending_before(self, priority: Priority) -> bool:
+        return any(self._rings[p] for p in Priority if p < priority)
+
     def peek(self, licence_id: LicenceId, priority: Priority) -> T | None:
         q = self._queues.get((licence_id, priority))
         return q[0] if q else None

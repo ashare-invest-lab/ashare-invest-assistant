@@ -28,10 +28,29 @@ DAY = dt.date(2026, 11, 18)
 NOW = dt.datetime(2026, 11, 18, 10, tzinfo=dt.UTC)
 BEIJING = ZoneInfo("Asia/Shanghai")
 CLOSE_AT = dt.datetime(2026, 11, 18, 15, tzinfo=BEIJING)
-CURRENT = "999901.SH"
-REMOVED = "999902.SH"
-NO_PRE_CLOSE = "999903.SH"
-ZERO_PRE_CLOSE = "999904.SH"
+CURRENT = "999991.SH"
+REMOVED = "999992.SH"
+NO_PRE_CLOSE = "999993.SH"
+ZERO_PRE_CLOSE = "999994.SH"
+
+
+def _stock(code: str, **fields: object) -> dict[str, object]:
+    return {
+        "security_code": code, "data_status": "unavailable", "close": None,
+        "change_pct": None, "amount": None, "close_trade_date": None, **fields,
+    }
+
+
+def _bar(
+    code: str, close: str, pre_close: str | None, *, amount: str | None = None
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        code=code,
+        close=Decimal(close),
+        pre_close=Decimal(pre_close) if pre_close is not None else None,
+        amount=Decimal(amount) if amount is not None else None,
+        trade_date=DAY,
+    )
 
 
 def test_fill_close_uses_latest_prices_and_formats_changes(
@@ -42,24 +61,17 @@ def test_fill_close_uses_latest_prices_and_formats_changes(
     conn = Mock()
     # The database returns rows in ascending fetched_at order.
     conn.execute.return_value = [
-        SimpleNamespace(code=CURRENT, close=Decimal(10), pre_close=Decimal(10)),
-        SimpleNamespace(code=REMOVED, close=Decimal("9.50"), pre_close=Decimal(10)),
-        SimpleNamespace(code=NO_PRE_CLOSE, close=Decimal("8.00"), pre_close=None),
-        SimpleNamespace(code=ZERO_PRE_CLOSE, close=Decimal("8.10"), pre_close=Decimal(0)),
-        SimpleNamespace(
-            code=CURRENT, close=Decimal("12.345665"), pre_close=Decimal(10)
-        ),
+        _bar(CURRENT, "10", "10"),
+        _bar(REMOVED, "9.50", "10"),
+        _bar(NO_PRE_CLOSE, "8.00", None),
+        _bar(ZERO_PRE_CLOSE, "8.10", "0"),
+        _bar(CURRENT, "12.345665", "10", amount="123.45"),
     ]
     stocks = [
-        {"security_code": CURRENT, "close": None, "change_pct": None},
-        {
-            "security_code": REMOVED,
-            "change_from_previous": "removed",
-            "close": None,
-            "change_pct": None,
-        },
-        {"security_code": NO_PRE_CLOSE, "close": None, "change_pct": None},
-        {"security_code": ZERO_PRE_CLOSE, "close": None, "change_pct": None},
+        _stock(CURRENT),
+        _stock(REMOVED, change_from_previous="removed"),
+        _stock(NO_PRE_CLOSE),
+        _stock(ZERO_PRE_CLOSE),
     ]
 
     assert service._fill_close(conn, OWNER, DAY, NOW, stocks) == [CLOSE_AT]
@@ -68,9 +80,15 @@ def test_fill_close_uses_latest_prices_and_formats_changes(
     conn.execute.assert_called_once()
     assert [(stock["close"], stock["change_pct"]) for stock in stocks] == [
         ("12.345665", "23.4567"),
-        ("9.50", "-5.00"),
+        (None, None),
         ("8.00", None),
         ("8.10", None),
+    ]
+    assert (stocks[0]["amount"], stocks[0]["close_trade_date"]) == ("123.45", DAY.isoformat())
+    assert stocks[0]["data_status"] == "partial"
+    assert stocks[1] == _stock(REMOVED, change_from_previous="removed")
+    assert conn.execute.call_args.args[0].compile().params["code_1"] == [
+        CURRENT, NO_PRE_CLOSE, ZERO_PRE_CLOSE,
     ]
 
 
@@ -84,8 +102,8 @@ def test_fill_close_filters_out_ineligible_bars(
     # One synthetic code is suspended and the other has no bar on DAY.
     conn.execute.return_value = []
     stocks = [
-        {"security_code": CURRENT, "close": None, "change_pct": None},
-        {"security_code": REMOVED, "close": None, "change_pct": None},
+        _stock(CURRENT),
+        _stock(REMOVED),
     ]
 
     assert service._fill_close(conn, OWNER, DAY, NOW, stocks) == []
@@ -113,7 +131,7 @@ def test_fill_close_filters_out_ineligible_bars(
         "adj_type_1": "none",
         "source_1": "mairui",
         "source_licence_id_1": LICENCE_ID,
-        "fetched_at_1": NOW,
+        "fetched_at_1": dt.datetime.combine(DAY, dt.time(17, 30), BEIJING),
         "fetched_at_2": dt.datetime(2026, 11, 18, 17, 10, tzinfo=BEIJING),
         "close_1": 0,
     }
@@ -125,7 +143,7 @@ def test_fill_close_without_active_licence_does_not_query_bars(
     licence = Mock(return_value=None)
     monkeypatch.setattr(daily_snapshot, "active_licence_id", licence)
     conn = Mock()
-    stock = {"security_code": CURRENT, "close": None, "change_pct": None}
+    stock = _stock(CURRENT)
 
     assert service._fill_close(conn, OWNER, DAY, NOW, [stock]) == []
 
@@ -141,10 +159,8 @@ def test_fill_close_does_not_contribute_a_future_close_time(
     conn = Mock()
     # SQL cannot return this row before 15:00 because it requires a visible
     # fetch at or after 17:10. Inject a row to exercise the timestamp guard.
-    conn.execute.return_value = [
-        SimpleNamespace(code=CURRENT, close=Decimal("8.00"), pre_close=None)
-    ]
-    stock = {"security_code": CURRENT, "close": None, "change_pct": None}
+    conn.execute.return_value = [_bar(CURRENT, "8.00", None)]
+    stock = _stock(CURRENT)
     before_close = CLOSE_AT - dt.timedelta(seconds=1)
 
     assert service._fill_close(conn, OWNER, DAY, before_close, [stock]) == []
@@ -152,7 +168,7 @@ def test_fill_close_does_not_contribute_a_future_close_time(
 
 
 @pytest.mark.parametrize("dimension_hour", [None, 14, 16])
-def test_build_archives_removed_close_and_merges_data_as_of(
+def test_build_leaves_removed_close_empty_and_merges_data_as_of(
     monkeypatch: pytest.MonkeyPatch, dimension_hour: int | None
 ) -> None:
     conn = MagicMock()
@@ -172,7 +188,7 @@ def test_build_archives_removed_close_and_merges_data_as_of(
         },
     ]
     other_result.scalar_one.return_value = 0
-    bars = [SimpleNamespace(code=REMOVED, close=Decimal("7.50"), pre_close=None)]
+    bars = [_bar(CURRENT, "8.00", None, amount="250"), _bar(REMOVED, "7.50", None)]
 
     def execute(statement: Executable, *_: object) -> MagicMock | list[SimpleNamespace]:
         if isinstance(statement, Select) and statement.get_final_froms() == [daily_bars]:
@@ -225,7 +241,8 @@ def test_build_archives_removed_close_and_merges_data_as_of(
         if (statement := call.args[0]).is_insert and statement.table is daily_reports
     )
     current, removed = body["stocks"]
-    assert (current["security_code"], current["close"]) == (CURRENT, None)
+    assert (current["security_code"], current["close"]) == (CURRENT, "8.00")
+    assert (current["amount"], current["close_trade_date"]) == ("250", DAY.isoformat())
     assert (
         removed["security_code"],
         removed["change_from_previous"],
@@ -233,9 +250,15 @@ def test_build_archives_removed_close_and_merges_data_as_of(
     ) == (
         REMOVED,
         "removed",
-        "7.50",
+        None,
     )
-    assert removed["change_pct"] is None
+    assert removed["change_pct"] is removed["amount"] is removed["close_trade_date"] is None
+    close_query = next(
+        statement for call in conn.execute.call_args_list
+        if isinstance(statement := call.args[0], Select)
+        and statement.get_final_froms() == [daily_bars]
+    )
+    assert close_query.compile().params["code_1"] == [CURRENT]
     assert body["data_status"] == "partial"
     expected_as_of = (
         min(CLOSE_AT, dimension_as_of) if dimension_as_of is not None else CLOSE_AT

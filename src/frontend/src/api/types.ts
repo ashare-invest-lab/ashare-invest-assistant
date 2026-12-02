@@ -563,21 +563,32 @@ export interface MarketBasis {
   eligible: number | null; observed: number | null; trading: number | null; suspended: number | null; missing: number | null;
   source: string | null;
 }
+export interface MarketBreadth {
+  up: number | null;
+  down: number | null;
+  flat: number | null;
+  limit_up: number | null;
+  limit_down: number | null;
+  up_ratio: Decimal | null;
+  down_ratio: Decimal | null;
+  flat_ratio: Decimal | null;
+}
+export interface MarketIntradayObservation {
+  scope: '沪深京股票口径';
+  eligible: number;
+  data_as_of: DateTime;
+  observed: number;
+  trading: number;
+  suspended: number | null;
+  breadth: MarketBreadth | null;
+}
 export interface MarketOverview extends DataStatusBlock {
   basis: MarketBasis | null;
+  intraday_observation?: MarketIntradayObservation | null;
   trade_date: DateStr;
   session: MarketSession;
   indices: MarketIndexQuote[];
-  breadth: {
-    up: number | null;
-    down: number | null;
-    flat: number | null;
-    limit_up: number | null;
-    limit_down: number | null;
-    up_ratio: Decimal | null;
-    down_ratio: Decimal | null;
-    flat_ratio: Decimal | null;
-  } | null;
+  breadth: MarketBreadth | null;
   regime: MarketRegime | null;
   regime_position_range: RegimePositionRange | null;
   turnover_total: Decimal | null;
