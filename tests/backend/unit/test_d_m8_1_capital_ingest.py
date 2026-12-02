@@ -614,7 +614,56 @@ def test_same_window_different_payload_gets_new_receipt_and_version(
     assert len(_write(conn, [second], **window)) == 1
     assert len(_versions(conn)) == 2
     assert len(conn.execute(select(security_capital_version_observations)).all()) == 2
-    assert len(conn.execute(select(reader_ingest_receipts)).all()) == 2
+    receipts = conn.execute(
+        select(
+            reader_ingest_receipts.c.window_start, reader_ingest_receipts.c.window_end
+        )
+    ).all()
+    assert receipts == [(dt.date(2026, 6, 15), dt.date(2026, 6, 15))] * 2
+
+
+def test_all_missing_plrq_replay_does_not_add_receipt_or_raw(conn: Connection) -> None:
+    item = {"bdrq": "20260615", "plrq": "-", "zgb": "1000000000"}
+    assert _write(conn, [item]) == []
+    assert _write(conn, [item]) == []
+    assert len(_versions(conn)) == 0
+    assert len(conn.execute(select(reader_ingest_receipts)).all()) == 1
+    assert len(conn.execute(select(raw_payloads)).all()) == 1
+
+
+def test_mixed_missing_plrq_replay_does_not_add_receipt_or_raw(
+    conn: Connection,
+) -> None:
+    rows = _rows(
+        {"bdrq": "20260615", "plrq": "-", "zgb": "1000000000"},
+        {"bdrq": "20260616", "plrq": "20260616", "zgb": "1000000000"},
+    )
+    assert (
+        len(
+            capital_versions.write_capital_rows(
+                conn,
+                CODE,
+                rows,
+                licence_id=LICENCE_ID,
+                now=dt.datetime(2026, 6, 16, 20, tzinfo=dt.UTC),
+            )
+        )
+        == 1
+    )
+    assert (
+        capital_versions.write_capital_rows(
+            conn,
+            CODE,
+            rows,
+            licence_id=LICENCE_ID,
+            now=dt.datetime(2026, 6, 16, 21, tzinfo=dt.UTC),
+        )
+        == []
+    )
+    assert len(_versions(conn)) == 1
+    assert len(conn.execute(select(security_capital_version_observations)).all()) == 1
+    assert len(conn.execute(select(reader_ingest_receipts)).all()) == 1
+    assert len(conn.execute(select(raw_payloads)).all()) == 1
 
 
 def test_missing_plrq_then_same_window_later_is_readable(conn: Connection) -> None:

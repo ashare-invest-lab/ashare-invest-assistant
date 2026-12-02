@@ -228,8 +228,11 @@ def _insert_ledger(
     window_start: dt.date,
     window_end: dt.date,
     raw_hash: str,
+    receipt_id: uuid.UUID | None = None,
+    subject: str | None = None,
 ) -> tuple[uuid.UUID, uuid.UUID]:
-    batch_id, receipt_id = uuid.uuid4(), uuid.uuid4()
+    batch_id = uuid.uuid4()
+    receipt_id = receipt_id or uuid.uuid4()
     conn.execute(
         insert(reader_ingest_batches).values(
             source=SOURCE,
@@ -251,7 +254,7 @@ def _insert_ledger(
             window_end=window_end,
             receipt_id=receipt_id,
             endpoint_template=ENDPOINT,
-            subject=code,
+            subject=subject or code,
             requested_at=now,
             received_at=now,
             result="ok",
@@ -261,41 +264,6 @@ def _insert_ledger(
         )
     )
     return batch_id, receipt_id
-
-
-def _free_window(
-    conn: Connection,
-    *,
-    code: str,
-    licence_id: uuid.UUID,
-    window_start: dt.date,
-    window_end: dt.date,
-) -> tuple[dt.date, dt.date]:
-    """Keep #630's request uniqueness intact while allowing new observations.
-
-    The response window is an audit field, not the observation identity.  If a
-    later response reuses it, move the end forward until the receipt request key
-    is free.  A byte-identical replay never reaches this function.
-    """
-    start, end = window_start, window_end
-    for _ in range(3660):
-        exists = conn.execute(
-            select(reader_ingest_receipts.c.receipt_id)
-            .where(
-                reader_ingest_receipts.c.source == SOURCE,
-                reader_ingest_receipts.c.source_licence_id == licence_id,
-                reader_ingest_receipts.c.dataset == DATASET,
-                reader_ingest_receipts.c.endpoint_template == ENDPOINT,
-                reader_ingest_receipts.c.subject == code,
-                reader_ingest_receipts.c.window_start == start,
-                reader_ingest_receipts.c.window_end == end,
-            )
-            .limit(1)
-        ).first()
-        if exists is None:
-            return start, end
-        end += dt.timedelta(days=1)
-    raise CapitalIngestError("capital ledger has no free window for this observation")
 
 
 def write_capital_rows(
@@ -326,37 +294,43 @@ def write_capital_rows(
     observation_keys = [
         f"{code}:{row.bdrq.isoformat()}:{raw_hash}:{index}" for index, row in enumerate(rows)
     ]
-    existing = set(
+    # A whole-response replay is identified by content, owner and security,
+    # before the ledger is touched.  This also covers responses whose rows all
+    # lack plrq and therefore never get an observation key.
+    receipt_id = uuid.uuid5(uuid.NAMESPACE_URL, f"capital:{licence_id}:{code}:{raw_hash}")
+    if (
         conn.execute(
-            select(security_capital_version_observations.c.observation_key).where(
-                security_capital_version_observations.c.source == SOURCE,
-                security_capital_version_observations.c.source_licence_id == licence_id,
-                security_capital_version_observations.c.observation_key.in_(observation_keys),
-            )
-        ).scalars()
-    )
-    if observation_keys and set(observation_keys) <= existing:
-        return []
-    params_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
-    if not observation_keys:
-        seen = conn.execute(
-            select(raw_payloads.c.id)
+            select(reader_ingest_receipts.c.receipt_id)
             .where(
-                raw_payloads.c.endpoint == ENDPOINT,
-                raw_payloads.c.params_hash == params_hash,
-                raw_payloads.c.body_hash == raw_hash,
+                reader_ingest_receipts.c.source == SOURCE,
+                reader_ingest_receipts.c.source_licence_id == licence_id,
+                reader_ingest_receipts.c.dataset == DATASET,
+                reader_ingest_receipts.c.receipt_id == receipt_id,
             )
             .limit(1)
         ).first()
-        if seen is not None:
-            return []
-    first_window, last_window = _free_window(
-        conn,
-        code=code,
-        licence_id=licence_id,
-        window_start=first_window,
-        window_end=last_window,
-    )
+        is not None
+    ):
+        return []
+    params_hash = hashlib.sha256(code.encode("ascii")).hexdigest()
+    subject = code
+    if (
+        conn.execute(
+            select(reader_ingest_receipts.c.receipt_id)
+            .where(
+                reader_ingest_receipts.c.source == SOURCE,
+                reader_ingest_receipts.c.source_licence_id == licence_id,
+                reader_ingest_receipts.c.dataset == DATASET,
+                reader_ingest_receipts.c.endpoint_template == ENDPOINT,
+                reader_ingest_receipts.c.subject == subject,
+                reader_ingest_receipts.c.window_start == first_window,
+                reader_ingest_receipts.c.window_end == last_window,
+            )
+            .limit(1)
+        ).first()
+        is not None
+    ):
+        subject = f"{code}:{raw_hash}"
     batch_id, receipt_id = _insert_ledger(
         conn,
         code=code,
@@ -365,6 +339,8 @@ def write_capital_rows(
         window_start=first_window,
         window_end=last_window,
         raw_hash=raw_hash,
+        receipt_id=receipt_id,
+        subject=subject,
     )
     conn.execute(
         insert(raw_payloads).values(
