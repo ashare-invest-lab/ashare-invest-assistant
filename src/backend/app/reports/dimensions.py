@@ -190,7 +190,7 @@ def financial_pit(conn: Connection, basis: dict[str, Any], cutoff: dt.datetime) 
         return False
     rows = list(
         conn.execute(
-            select(trading_calendar)
+            select(trading_calendar.c.date, trading_calendar.c.is_open)
             .where(
                 trading_calendar.c.date >= plrq,
                 trading_calendar.c.date <= cutoff.astimezone(BEIJING).date(),
