@@ -1,6 +1,9 @@
 # ruff: noqa: S101
 """0047 清除回归。每例独建一个有库名守卫的 PG 库，仅含虚构数据。"""
 
+import os
+import shutil
+import subprocess
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -15,8 +18,62 @@ from app.db.tables.licences import user_data_licences
 from tests import test_readers_4_versions_migration_pg as ledger
 
 TABLES = {f"market.{name}": metadata.tables[f"market.{name}"] for name in ledger.TABLES}
-GRANTS = Path(__file__).resolve().parents[3] / "deploy/db/roles/grants.sql"
+ROOT = Path(__file__).resolve().parents[3]
+GRANTS = ROOT / "deploy/db/roles/grants.sql"
+ROLES = ("aia_api", "aia_ingest", "aia_maint")
 Owner = tuple[UUID, UUID]
+
+
+def _ensure_roles(engine: Engine, tmp_path: Path) -> None:
+    """Create the DB roles through the deploy entry point, or its exact fallback DDL."""
+    with engine.connect() as conn:
+        existing = set(conn.scalars(text("SELECT rolname FROM pg_roles")))
+    missing = set(ROLES) - existing
+    if not missing:
+        return
+    if shutil.which("psql"):
+        pwdir = tmp_path / "roles"
+        env = {
+            **os.environ,
+            "PGHOST": engine.url.host or "127.0.0.1",
+            "PGPORT": str(engine.url.port or 5432),
+            "PGUSER": engine.url.username or "postgres",
+            "PGPASSWORD": engine.url.password or "",
+            "PGDATABASE": engine.url.database or "",
+            "AIA_DB_ROLE_PASSWORD_DIR": str(pwdir),
+        }
+        bash = shutil.which("bash") or "/bin/bash"
+        subprocess.run(  # noqa: S603 - repository script with fixed arguments
+            [bash, str(ROOT / "deploy/scripts/db-role-passwords.sh"), str(pwdir)],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(  # noqa: S603 - repository script with fixed arguments
+            [bash, str(ROOT / "deploy/db/roles/apply-roles.sh")],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return
+    # Local clientless fallback: the same role DDL as the official entry point.
+    with engine.begin() as conn:
+        for role in sorted(missing):
+            conn.exec_driver_sql(f"CREATE ROLE {role} LOGIN")
+        conn.exec_driver_sql(
+            "ALTER ROLE aia_api LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+            "NOREPLICATION NOBYPASSRLS INHERIT"
+        )
+        conn.exec_driver_sql(
+            "ALTER ROLE aia_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+            "NOREPLICATION NOBYPASSRLS INHERIT"
+        )
+        conn.exec_driver_sql(
+            "ALTER ROLE aia_maint LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+            "NOREPLICATION NOBYPASSRLS NOINHERIT"
+        )
 
 
 @pytest.fixture
@@ -27,11 +84,7 @@ def database(
 ) -> Iterator[Engine]:
     monkeypatch.setenv("AIA_IMPORTS_DIR", str(tmp_path))
     with ledger.disposable_database(record_testsuite_property) as engine:
-        with engine.connect() as conn:
-            roles = {"aia_api", "aia_ingest", "aia_maint"}
-            existing = set(conn.scalars(text("SELECT rolname FROM pg_roles")))
-            if missing := roles - existing:
-                pytest.fail(f"实例缺少测试角色 {sorted(missing)}")
+        _ensure_roles(engine, tmp_path)
         ledger._migrate(engine, "upgrade", "head")
         # 前两段设置服务角色 DML 和队列撤权，后三段是 T-T24 的维护授权。
         script = GRANTS.read_text(encoding="utf-8")
