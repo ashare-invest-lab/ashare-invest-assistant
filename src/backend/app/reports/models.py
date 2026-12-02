@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from pydantic import ConfigDict, Field, JsonValue, model_validator
 
@@ -67,13 +67,17 @@ class Market(Model):
         return self
 
 
-class Account(Model):
+class _Valuation[T](Model):
     data_as_of: dt.datetime | None = None
-    total_assets: Money
-    cash: Money
+    total_assets: T
+    cash: T
     position_pct: Money | None
     pnl_day: Money | None
     position_vs_regime: Literal["below", "within", "above"] | None
+
+
+class Account(_Valuation[Money]):
+    pass
 
 
 class Reconciliation(Model):
@@ -141,12 +145,12 @@ class Explanation(Model):
     llm_call_id: uuid.UUID | None
 
 
-class DailyReport(Model):
+class _Report[T](Model):
     date: dt.date
     generated_at: dt.datetime
     account_id: uuid.UUID | None
     market: Market
-    account: Account | None
+    account: T | None
     reconciliation: Reconciliation
     stocks: list[Stock]
     pending: Pending
@@ -157,7 +161,7 @@ class DailyReport(Model):
     gaps: list[Gap]
 
     @model_validator(mode="after")
-    def dimension_evidence_resolves(self) -> DailyReport:
+    def dimension_evidence_resolves(self) -> Self:
         ids = {e.id for e in self.evidence}
         for stock in self.stocks:
             for dimension in stock.dimensions or []:
@@ -168,3 +172,11 @@ class DailyReport(Model):
                 ):
                     raise ValueError("daily_dimension_evidence_unresolved")
         return self
+
+
+class DailyReport(_Report[Account]):
+    pass
+
+
+class ArchivedReport(_Report[Account | _Valuation[None]]):
+    """An unavailable cash basis is stored as null and projected to a null public account."""

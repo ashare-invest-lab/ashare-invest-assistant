@@ -51,6 +51,7 @@ CLOSE = dt.time(15, 0)
 # §3.8：过去 5 个有成交交易日、每日 240 分钟（T-R58 惯例口径，未经检验）
 HISTORY_DAYS = 5
 DAY_MINUTES = 240
+NO_TRADES = "今日无成交"
 
 
 class MinuteShortfall(NamedTuple):
@@ -131,7 +132,7 @@ def volume_ratio(
     if v5 == 0:
         return None, "历史 5 日无成交"
     if today_volume == 0 or n <= 0:
-        return None, "今日无成交"
+        return None, NO_TRADES
     # 等价于 (V今 ÷ N) ÷ (V5 ÷ 1200)；合成一次除法，避免中间结果先被截到 28 位影响 HALF_UP 边界
     with localcontext() as ctx:
         ctx.prec = 50
@@ -190,6 +191,7 @@ def build(
     previous_open: dt.date | None = None,
     snapshot_at: dt.datetime | None = None,
     licence_available: bool = True,
+    opening_auction_hint: str | None = None,
 ) -> models.TView:
     local_time = now.astimezone(BEIJING).time()
     if security_type is not SecurityType.STOCK:
@@ -323,12 +325,14 @@ def build(
                 "f",
             )
         else:
-            vwap_msg = "今日无成交"
+            vwap_msg = opening_auction_hint or NO_TRADES
     volumes = history.volumes if isinstance(history, History) else history
     missing = history.missing if isinstance(history, History) else ()
     ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), volumes, missing=missing)
     if ratio_msg == UNIT_PENDING and vol is None:
         ratio_msg = vwap_msg
+    elif ratio_msg == NO_TRADES and opening_auction_hint is not None:
+        ratio_msg = opening_auction_hint
     if vwap_msg:
         gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
     if isinstance(history, History) and history.details:
