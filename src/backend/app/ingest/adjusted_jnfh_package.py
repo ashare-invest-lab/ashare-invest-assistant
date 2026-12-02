@@ -214,7 +214,9 @@ def _load_decoded_receipts(
     return ordered_ids, decoded_by_id
 
 
-def _event_visible_at(announced_on: date, registered_at: datetime, fetched_at: datetime) -> datetime:
+def _event_visible_at(
+    announced_on: date, registered_at: datetime, fetched_at: datetime
+) -> datetime:
     avail_930 = datetime.combine(announced_on, datetime.min.time(), tzinfo=SHANGHAI).replace(
         hour=9, minute=30
     )
@@ -373,7 +375,8 @@ def verify_jnfh_dependency_proof(
     registered = ev_row["registered_at"]
     if not isinstance(registered, datetime) or registered.utcoffset() is None:
         return False
-    if _event_visible_at(ev.announced_on, registered, max(origin_fetched, pkg_fetched)) > available_at:
+    visible_at = _event_visible_at(ev.announced_on, registered, max(origin_fetched, pkg_fetched))
+    if visible_at > available_at:
         return False
     return (
         ev_row["cash_per_share"], ev_row["bonus_ratio"],

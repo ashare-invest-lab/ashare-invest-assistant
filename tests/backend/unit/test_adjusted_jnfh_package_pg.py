@@ -115,6 +115,16 @@ def insert_jnfh(
     return raw_id
 
 
+def _dep_payload(pkg_sha: str, ev, *, raw_id: UUID, pkg_id: UUID) -> dict[str, str]:
+    return {
+        "code": CODE, "snapshot_sha256": pkg_sha, "event_snapshot_sha256": ev.event_digest,
+        "raw_payload_id": str(raw_id), "package_receipt_id": str(pkg_id),
+        "ex_date": ev.ex_date.isoformat(), "cash_per_share": str(ev.cash_per_share),
+        "bonus_ratio": str(ev.bonus_ratio), "rights_price": str(ev.rights_price),
+        "rights_ratio": str(ev.rights_ratio),
+    }
+
+
 def test_parse_package_validation_conflicts_and_order_invariance() -> None:
     sha_ab, ev_ab = parse_jnfh_package([EV1, EV2], code=CODE, licence_id=LIC_A)
     sha_ba, ev_ba = parse_jnfh_package([EV2, EV1, EV1], code=CODE, licence_id=LIC_A)
@@ -162,14 +172,7 @@ def test_same_package_retransmit_reorder_revision_and_dependency_proof(
         assert pkg_re.receipt_id == r1 and pkg_re.fetched_at == at(16, 10)
 
         # Dependency proof passes for matching owner/licence/package/origin; fails on wrong owner/licence/future.
-        ev0 = pkg1.events[0]
-        dep_payload = {
-            "code": CODE, "snapshot_sha256": pkg1.package_sha256,
-            "event_snapshot_sha256": ev0.event_digest, "raw_payload_id": str(r1),
-            "package_receipt_id": str(r1), "ex_date": ev0.ex_date.isoformat(),
-            "cash_per_share": str(ev0.cash_per_share), "bonus_ratio": str(ev0.bonus_ratio),
-            "rights_price": str(ev0.rights_price), "rights_ratio": str(ev0.rights_ratio),
-        }
+        dep_payload = _dep_payload(pkg1.package_sha256, pkg1.events[0], raw_id=r1, pkg_id=r1)
         assert verify_jnfh_dependency_proof(
             conn, user_id=USER_A, licence_id=LIC_A, code=CODE, payload=dep_payload, available_at=at(16, 10)
         )
@@ -214,13 +217,8 @@ def test_origin_membership_cross_package_and_tamper_refused(isolated_pg):  # noq
         )
         r_ab = insert_jnfh(conn, [EV1, EV2], fetched_at=at(16, 10), insert_events=False)
         assert latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=at(16, 10)) is None
-        bad_dep = {
-            "code": CODE, "snapshot_sha256": parse_jnfh_package([EV1, EV2], code=CODE, licence_id=LIC_A)[0],
-            "event_snapshot_sha256": ev2.event_digest, "raw_payload_id": str(r_a),
-            "package_receipt_id": str(r_ab), "ex_date": ev2.ex_date.isoformat(),
-            "cash_per_share": str(ev2.cash_per_share), "bonus_ratio": str(ev2.bonus_ratio),
-            "rights_price": str(ev2.rights_price), "rights_ratio": str(ev2.rights_ratio),
-        }
+        pkg_sha_ab = parse_jnfh_package([EV1, EV2], code=CODE, licence_id=LIC_A)[0]
+        bad_dep = _dep_payload(pkg_sha_ab, ev2, raw_id=r_a, pkg_id=r_ab)
         assert not verify_jnfh_dependency_proof(
             conn, user_id=USER_A, licence_id=LIC_A, code=CODE, payload=bad_dep, available_at=at(16, 10)
         )
@@ -312,14 +310,7 @@ def test_announcement_0930_shanghai_blocks_both_package_and_dependency_at_0929(
         seed_world(conn)
         r1 = insert_jnfh(conn, [EV1, EV2], fetched_at=t0928, registered_at=t0928)
         pkg_sha, parsed = parse_jnfh_package([EV1, EV2], code=CODE, licence_id=LIC_A)
-        ev2 = parsed[1]  # announced_on = 2026-06-12 -> visible at 09:30 Shanghai
-        dep_b = {
-            "code": CODE, "snapshot_sha256": pkg_sha, "event_snapshot_sha256": ev2.event_digest,
-            "raw_payload_id": str(r1), "package_receipt_id": str(r1),
-            "ex_date": ev2.ex_date.isoformat(), "cash_per_share": str(ev2.cash_per_share),
-            "bonus_ratio": str(ev2.bonus_ratio), "rights_price": str(ev2.rights_price),
-            "rights_ratio": str(ev2.rights_ratio),
-        }
+        dep_b = _dep_payload(pkg_sha, parsed[1], raw_id=r1, pkg_id=r1)
         assert latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=t0929) is None
         assert not verify_jnfh_dependency_proof(
             conn, user_id=USER_A, licence_id=LIC_A, code=CODE, payload=dep_b, available_at=t0929
