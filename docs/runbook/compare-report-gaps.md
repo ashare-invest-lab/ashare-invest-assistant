@@ -10,7 +10,7 @@ python -m unittest -v tests.tools.test_compare_report_gaps
 ## 准备输入
 
 - 同一人及同一账户范围，两份文件共用一个明确分配的 `scope-N`。每张卡使用同一个 `CN`，卡片移除后也保留原映射，新增卡另外编号。卡清单包含当份日报全部卡，包括没有缺项的卡。映射和真实标识保留在原取证环境。
-- 输入完整的主 `gaps` 数组，`n` 是当份日报从 1 开始的原序号。按脱敏后的原键匹配，例如 `stocks.C1.capital.f.amount`。账户卡片价格键写作 `account.C1.price`。108 项原编号来自 [108 方案](../../docs/handover/team/reports/G-DAILYREPORT-108-PLAN.md)第 6 节。市场子缺项若进入新版主数组，保留原子键。
+- 输入完整的主 `gaps` 数组，`n` 是当份日报从 1 开始的原序号。按脱敏后的原键匹配，例如 `stocks.C1.capital.f.amount`。账户卡片价格键写作 `account.C1.price`。108 项原编号来自 [108 方案](../handover/team/reports/G-DAILYREPORT-108-PLAN.md)第 6 节。市场子缺项若进入新版主数组，保留原子键。
 - `reason` 是统一的小写原因码，允许下划线和数字。冻结日报的原原因码均为 `no_source`，若取证已确认具体原因，用同一套原因码在两份快照整理，例如 `missing_input_or_warmup`。保留冻结原号，去除原消息及自由文本。
 - 对准备核实的条目，在原缺项和新报同字段核验中填相同的 `basis`、`value_type` 和 `unit`。匿名 `basis-N` 绑定取证人员核对过的字段含义、单位、账户/卡片覆盖、适用条件及取值口径。变更口径时换编号。原项可省略这三项，之后仍可比对缺项清单。已知的成交额和日盈亏使用 `number` / `cny`，涨跌停布尔键使用 `boolean` / `bool`。
 - 可选的 `checks` 给出新报实际字段读数。核对读数有效交易日 `for_trade_date`、新报采用的时点 `for_cutoff` 和读数最早可见时刻 `available_at`。日报 `cutoff` 应使用冻结生成所用的知识截止时刻。历史公告等读数可以较早发布，取证人员须确认该读数在指定交易日及截止时点有效。日线、日盈亏等要求当期读数的字段须核对真实归属。
