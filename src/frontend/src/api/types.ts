@@ -189,7 +189,7 @@ export interface TerminalHolding {
   sellable_qty: Decimal;
   /** 摊薄成本 */
   cost_price: Decimal;
-  weight_pct: Decimal;
+  weight_pct: Decimal | null;
   /** v0.2.9 #3：无行情时为 null */
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
@@ -482,8 +482,9 @@ export interface BarsResponse extends DataStatusBlock {
 }
 export interface TerminalAccount {
   account_id: Uuid;
-  total_assets: Decimal;
-  cash_available: Decimal;
+  total_assets: Decimal | null;
+  cash_available: Decimal | null;
+  cash_available_basis?: 'broker_available' | 'snapshot_balance' | 'trade_balance' | null;
   position_pct: Decimal | null;
   pnl_day: Decimal | null;
   regime: MarketRegime | null;
@@ -491,6 +492,7 @@ export interface TerminalAccount {
   data_status: DataStatus;
 }
 export interface TerminalResponse {
+  gaps?: Gap[];
   /** T-A12：实际选中的本人账户；没有账户时为 null。 */
   account_id: Uuid | null;
   server_time: DateTime;

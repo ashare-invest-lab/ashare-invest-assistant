@@ -16,16 +16,12 @@ from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.accounts import (
-    accounts,
-    broker_position_snapshots,
-)
+from app.db.tables.accounts import accounts
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
 from app.db.tables.realtime import daily_reports, user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.domain.portfolio import instrument_kind
-from app.importing.pipeline import live_snapshots
 from app.schemas.enums import (
     DataGapScope,
     DataStatus,
@@ -118,7 +114,7 @@ def terminal(
     # Existing own-account reader reuses real imports/holdings/T+1; unlike build_portfolio,
     # it never reads unscoped market.daily_bars or another certificate's cache.
     account = (
-        _account(conn, account_id, now.astimezone(dt.timezone(dt.timedelta(hours=8))).date())
+        _account(conn, account_id, now.astimezone(dt.timezone(dt.timedelta(hours=8))).date(), now)
         if account_id
         else None
     )
@@ -206,10 +202,11 @@ def terminal(
             priced.add(code)
             valuations[code] = held.qty * price, at
     cash_known = account is not None and account.cash is not None
-    cash = account.cash if account and account.cash is not None else Decimal(0)
+    cash = account.cash if account else None
+    verified = getattr(account, "positions_verified", True)
     market_value = sum((value for value, _ in valuations.values()), Decimal(0))
-    total = market_value + cash
-    if account is not None and not cash_known:
+    total = market_value + cash if cash is not None and verified else None
+    if account is not None and not cash_known and "cash" not in gaps:
         gaps["cash"] = gap(
             "cash", "未录入可核实的现金余额，仓位比例不可计算。", GapReason.USER_INPUT_MISSING
         )
@@ -244,14 +241,16 @@ def terminal(
             holding_value = valuations[code][0]
             pnl = (
                 holding_value - position.cost_total
-                if code in priced and position.cost_known
+                if verified and code in priced and position.cost_known
                 else None
             )
             holding = m.TerminalHolding(
                 qty=str(position.qty),
                 sellable_qty=str(position.sellable),
                 cost_price=str(cost),
-                weight_pct=str(holding_value / total * 100) if total > 0 else "0",
+                weight_pct=str(holding_value / total * 100)
+                if total is not None and total > 0
+                else None,
                 pnl=str(pnl) if pnl is not None else None,
                 pnl_pct=str(pnl / position.cost_total * 100)
                 if pnl is not None and position.cost_total > 0
@@ -291,7 +290,7 @@ def terminal(
     result_rows.sort(
         key=lambda row: (
             0 if row.holding else 1 if row.focus else 2,
-            -Decimal(row.holding.weight_pct)
+            -valuations[row.security_code][0]
             if row.holding
             else Decimal(watch_order.get(row.security_code, 0)),
             row.security_code,
@@ -300,7 +299,10 @@ def terminal(
     account_out = None
     if account_id is not None and account is not None:
         day_gap: m.Gap | None
-        if account_gaps is None:
+        if not verified:
+            day_pnl = None
+            day_gap = gap("account.pnl_day", "当前持仓数量无法核对。", GapReason.USER_INPUT_MISSING)
+        elif account_gaps is None:
             # Account readers without gap facts cannot prove the P&L inputs (e.g. test doubles).
             day_pnl = None
             day_gap = gap("account.pnl_day", "缺少账户输入的核验信息，日盈亏不可计算。")
@@ -317,24 +319,24 @@ def terminal(
             )
         if day_gap is not None:
             gaps.setdefault(day_gap.key, day_gap)
-        status = pnl_day.account_status(bool(positions), cash_known, gaps.values())
+        available = getattr(account, "cash_available", None)
+        status = pnl_day.account_status(
+            bool(positions), cash_known or available is not None, gaps.values()
+        )
         if status is DataStatus.FRESH and valuations:
             oldest = min((at for _, at in valuations.values() if at is not None), default=None)
             status = pnl_day.account_status(
                 bool(positions), cash_known, gaps.values(), oldest, latest_close_at(conn, now)
             )
         rounded_pnl = day_pnl.quantize(Decimal("0.01")) if day_pnl is not None else None
-        snap = conn.execute(
-            live_snapshots(account_id)
-            .order_by(broker_position_snapshots.c.version_no.desc())
-            .limit(1)
-        ).first()
-        available = snap.cash_available if snap and snap.cash_available is not None else cash
         account_out = m.Account(
             account_id=account_id,
-            total_assets=str(total),
-            cash_available=str(available),
-            position_pct=str(market_value / total * 100) if cash_known and total > 0 else None,
+            total_assets=str(total) if total is not None else None,
+            cash_available=str(available) if available is not None else None,
+            cash_available_basis=getattr(account, "cash_available_basis", None),
+            position_pct=str(market_value / total * 100)
+            if total is not None and total > 0
+            else None,
             pnl_day=format(abs(rounded_pnl) if rounded_pnl == 0 else rounded_pnl, "f")
             if rounded_pnl is not None
             else None,

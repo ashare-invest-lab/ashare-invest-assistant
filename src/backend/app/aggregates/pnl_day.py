@@ -9,7 +9,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from psycopg.errors import UndefinedColumn, UndefinedTable
-from sqlalchemy import Connection, Date, and_, cast, column, func, literal_column, select
+from sqlalchemy import Connection, Date, and_, cast, column, func, literal_column, or_, select
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -20,6 +20,7 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     cash_movements,
     import_batches,
+    trades,
 )
 from app.db.tables.market import daily_bars
 from app.importing.pipeline import live_snapshots
@@ -78,14 +79,37 @@ def read_base_total(
         return _missing(gaps, _gap("本人数据证书不可用，无法读取上一交易日收盘价。"))
     s = broker_position_snapshots.c
     local_at = func.timezone("Asia/Shanghai", func.coalesce(s.as_of, s.created_at))
+    t = trades.c
+    after_snapshot = (
+        select(t.id)
+        .where(
+            t.account_id == account_id,
+            t.voided_at.is_(None),
+            t.trade_date == base_day,
+            or_(t.traded_at.is_(None), t.traded_at >= s.as_of),
+        )
+        .correlate(broker_position_snapshots)
+        .exists()
+    )
     snap = conn.execute(
         live_snapshots(account_id)
-        .where(cast(local_at, Date) == base_day)
-        .order_by(s.version_no.desc())
+        .where(
+            cast(local_at, Date) == base_day,
+            s.as_of.is_not(None),
+            ~after_snapshot,
+            import_batches.c.file_findings.contains(
+                literal_column("""'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb""")
+            ).is_not(True),
+        )
+        .order_by(s.as_of.desc(), s.version_no.desc())
         .limit(1)
     ).first()
     if snap is None or snap.cash_balance is None:
-        message = "缺少上一交易日持仓快照。" if snap is None else "上一交易日持仓快照缺少现金余额。"
+        message = (
+            "缺少覆盖上一交易日最后成交的持仓快照。"
+            if snap is None
+            else "上一交易日持仓快照缺少现金余额。"
+        )
         return _missing(gaps, _gap(message, GapReason.USER_INPUT_MISSING))
 
     i = broker_position_snapshot_items.c

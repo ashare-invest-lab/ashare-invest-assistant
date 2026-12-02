@@ -55,7 +55,7 @@ const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions):
   { title: '证券', key: 'sec', width: 150, render: (_, r) => stockLink(r.security_code, r.name) },
   { title: '现价', key: 'price', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{fmtPrice(r.quote?.price, securityTypeOf(r))}</span> },
   { title: '涨跌幅', key: 'chg', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{r.quote?.change_pct != null ? `${signed(r.quote.change_pct)}%` : '—'}</span> },
-  { title: '持仓占比', key: 'w', width: 80, align: 'right', render: (_, r) => (r.holding ? <span className="num">{fmtNum(r.holding.weight_pct)}%</span> : <span className="muted">未持有</span>) },
+  { title: '持仓占比', key: 'w', width: 80, align: 'right', render: (_, r) => (r.holding ? <span className="num">{r.holding.weight_pct == null ? '—' : `${fmtNum(r.holding.weight_pct)}%`}</span> : <span className="muted">未持有</span>) },
   {
     title: '候选信号', key: 'sg', render: (_, r) => (r.suggestion ? (
       <Link to={`/suggestions/${r.suggestion.id}`} className="today-sg">

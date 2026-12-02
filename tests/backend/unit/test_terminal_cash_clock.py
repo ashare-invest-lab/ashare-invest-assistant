@@ -1,0 +1,137 @@
+"""Current cash and position dates on the real terminal route, using isolated PostgreSQL."""
+
+from decimal import Decimal
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import insert
+
+from app.db.tables.accounts import (
+    broker_position_snapshot_items,
+    broker_position_snapshots,
+    holdings,
+    import_batches,
+    trades,
+)
+from app.db.tables.market import quotes_snapshot
+from tests.backend.unit import test_be_1710a_s1_terminal as fixture
+
+block_upstream = fixture.block_upstream
+clock = fixture.clock
+db_engine = fixture.db_engine
+business_config = fixture.business_config
+rows = fixture.rows
+
+CODE = "688977.SH"
+
+
+@pytest.fixture(autouse=True)
+def synthetic_code(monkeypatch):
+    monkeypatch.setattr(fixture, "CODE", CODE)
+
+
+def snapshot(rows, day, time, version, qty, balance, available=None):
+    batch, sid = uuid4(), uuid4()
+    rows.conn.execute(
+        insert(import_batches).values(
+            id=batch,
+            user_id=rows.owner,
+            account_id=rows.account,
+            status="committed",
+            kind="positions",
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshots).values(
+            id=sid,
+            import_batch_id=batch,
+            account_id=rows.account,
+            as_of=fixture.slice1.at(day, time),
+            version_no=version,
+            cash_balance=balance,
+            cash_available=available,
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshot_items).values(
+            snapshot_id=sid,
+            security_code=CODE,
+            quantity=qty,
+            sellable_quantity=qty,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("side", "balance", "qty", "assets", "pnl"),
+    [
+        ("buy", 8900, 200, 11100, "0.00"),
+        ("buy", None, 200, None, None),
+        ("sell", 10600, 50, 11150, "50.00"),
+    ],
+)
+def test_intraday_then_backfilled_snapshot(
+    rows, clock, business_config, side, balance, qty, assets, pnl
+):
+    day = fixture.DAY
+    clock.now = fixture.slice1.at(day, "14:50")
+    rows.conn.execute(
+        insert(quotes_snapshot).values(
+            code=CODE,
+            ts=clock.now,
+            fetched_at=clock.now,
+            price=11,
+            source="mairui",
+            source_licence_id=rows.licence,
+            batch_id=uuid4(),
+        )
+    )
+    snapshot(rows, day, "10:00", 2, 100, 10000, 9800)
+    rows.conn.execute(
+        insert(trades).values(
+            account_id=rows.account,
+            user_id=rows.owner,
+            security_code=CODE,
+            side=side,
+            quantity=100 if side == "buy" else 50,
+            price=11 if side == "buy" else 12,
+            source="manual",
+            trade_date=day,
+            traded_at=fixture.slice1.at(day, "14:40"),
+            cash_balance_after=balance,
+        )
+    )
+    rows.conn.execute(
+        holdings.update()
+        .where(holdings.c.account_id == rows.account)
+        .values(quantity=qty)
+    )
+    body = fixture.api_get(rows, business_config, "/terminal")
+    acc = body["account"]
+    assert (
+        body["session"] == "afternoon" and body["rows"][0]["quote"]["price"] is not None
+    )
+    assert (
+        None if acc["total_assets"] is None else Decimal(acc["total_assets"])
+    ) == assets
+    assert (acc["pnl_day"], acc["cash_available"], acc["cash_available_basis"]) == (
+        pnl,
+        None,
+        None,
+    )
+    assert acc["data_status"] == "partial"
+    gaps = {g["key"] for g in body["gaps"]}
+    assert ("cash" if balance is None else "account.cash_available") in gaps
+    assert (body["rows"][0]["holding"]["weight_pct"] is None) == (assets is None)
+    # Same-day broker evidence restores a real available amount, including a verified zero.
+    cash = balance if balance is not None else 8900
+    snapshot(rows, day, "14:45", 3, qty, cash, 0)
+    snapshot(rows, day, "09:40", 4, 100, 10001, 10000)
+    # An older baseline statement entered later must not supersede the prior close either.
+    snapshot(rows, fixture.PRIOR_DAY, "09:40", 5, 100, 10001, 10000)
+    after = fixture.api_get(rows, business_config, "/terminal")
+    assert Decimal(after["account"]["total_assets"]) == cash + qty * 11
+    assert Decimal(after["account"]["cash_available"]) == 0
+    assert after["account"]["cash_available_basis"] == "broker_available"
+    assert after["account"]["pnl_day"] == (pnl or "0.00")
+    assert after["account"]["data_status"] == "fresh"
