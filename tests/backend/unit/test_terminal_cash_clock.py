@@ -31,7 +31,7 @@ db_engine = fixture.db_engine
 business_config = fixture.business_config
 rows = fixture.rows
 
-CODE = "688977.SH"
+CODE = "999991.SH"
 
 
 def test_read_snapshot_is_pinned_before_first_business_query(db_engine):
