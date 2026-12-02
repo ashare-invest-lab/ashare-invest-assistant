@@ -224,12 +224,11 @@ const TOTAL = CASH + MV + CB_MV;
 /** 证券所属行业（示例；T-F18 计划草案的 sector_pct 用） */
 export const sectorOf = (code: string): string | null => SPECS.find((x) => x.code === code)?.sector ?? null;
 
-type SamplePosition = PortfolioPosition & { cost_price: string; cost_known: true };
-export const PORTFOLIO: Omit<Portfolio, 'positions'> & { positions: SamplePosition[] } = {
+export const PORTFOLIO: Portfolio = {
   cash: f2(CASH),
   total_assets: f2(TOTAL),
   positions: positionsRaw
-    .map(({ s, h, mv, pnl }): SamplePosition => ({
+    .map(({ s, h, mv, pnl }): PortfolioPosition => ({
       cost_known: true,
       security_code: s.code, name: s.name, security_type: 'stock', qty: String(h.qty), sellable_qty: String(h.sellable), cost_price: f2(h.cost),
       market_value: f2(mv), pnl: f2(pnl), pnl_pct: f2(((s.price - h.cost) / h.cost) * 100),

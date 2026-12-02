@@ -241,7 +241,7 @@ def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_
     (row,) = confirmed["positions"]
     assert (confirmed["cash"], confirmed["total_assets"]) == ("20000.00", "22200.00")
     assert (row["market_value"], row["weight_pct"]) == ("2200.00", "9.91")
-    assert row["cost_price"] is None and row["cost_known"] is False
+    assert row["cost_price"] == "0.0000" and row["cost_known"] is False
     (known,) = read(rows, second)["positions"]
     assert known["cost_price"] == "5.0000" and known["cost_known"] is True
     assert row["pnl"] is None and row["pnl_pct"] is None and not row["estimated"]
@@ -258,7 +258,7 @@ def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_
     (row,) = mixed["positions"]
     assert mixed["cash"] == "20000.00" and mixed["total_assets"] is None
     assert row["qty"] == "200" and row["estimated"]
-    assert row["cost_price"] is None and row["cost_known"] is False
+    assert row["cost_price"] == "0.0000" and row["cost_known"] is False
     assert row["market_value"] is None and row["weight_pct"] is None
     assert {"positions.cost", "positions.price"} <= {gap["key"] for gap in mixed["gaps"]}
 

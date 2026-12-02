@@ -442,7 +442,7 @@ export interface PortfolioPosition {
   security_type: SecurityType | null;
   qty: Decimal;
   sellable_qty: Decimal;
-  cost_price: Decimal | null;
+  cost_price: Decimal;
   /** 合并行中所有账户均有成本依据。旧响应缺少此字段。 */
   cost_known?: boolean;
   /** v0.2.9 #1：无行情的行为 null（不是 0） */

@@ -85,7 +85,7 @@ class Position(BaseModel):
     name: str
     qty: str
     sellable_qty: str
-    cost_price: str | None
+    cost_price: str
     cost_known: bool
     market_value: str | None
     pnl: str | None
@@ -498,7 +498,8 @@ def build_portfolio(
                 "name": names.get(code, code),
                 "qty": format(qty.normalize(), "f"),
                 "sellable_qty": format(sellable.normalize(), "f"),
-                "cost_price": _s(cost_price, PRICE_DP),
+                # R6 requires a decimal string. The placeholder is only for serialization.
+                "cost_price": _n(ZERO if cost_price is None else cost_price, PRICE_DP),
                 "cost_known": cost_price is not None,
                 "market_value": _s(mv),
                 "pnl": _s(pnl),
@@ -561,7 +562,7 @@ def build_portfolio(
             {
                 "key": "positions.cost",
                 "reason": GapReason.USER_INPUT_MISSING.value,
-                "message": "部分持仓缺少成本，摊薄成本和浮动盈亏暂无法核实。",
+                "message": "部分持仓缺少成本，浮动盈亏未知。旧版显示的占位零不能用于估值。",
             }
         )
     if rows:

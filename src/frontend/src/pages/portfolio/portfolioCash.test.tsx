@@ -45,7 +45,7 @@ it('合并持仓缺成本时保留已知市值，逐行区分未知、旧响应�
   mount({ ...base, cash: '0', total_assets: '4000',
     gaps: [{ key: 'positions.cost', reason: 'user_input_missing', message: '部分持仓缺少成本，成本价按 0 输出' }],
     positions: [
-      { ...position, security_code: '999991.SH', name: '合并缺成本', cost_price: null, cost_known: false },
+      { ...position, security_code: '999991.SH', name: '合并缺成本', cost_price: '0.0000', cost_known: false },
       { ...position, security_code: '999992.SH', name: '确认零成本', cost_price: '0.0000', cost_known: true, pnl: '1000' },
       { ...position, security_code: '999993.SH', name: '旧响应零值', cost_price: '0.0000' },
       { ...position, security_code: '999994.SH', name: '旧响应非零', cost_price: '5' },
