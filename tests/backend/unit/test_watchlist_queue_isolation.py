@@ -25,7 +25,14 @@ from sqlalchemy import func, insert, select, update
 from tests.backend.unit.test_daily_bars_gapfill import world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 from tests.backend.unit.test_watchlist_history import (
-    CODES, DAYS, LICENCE, NOW, OWNER, RID, add, bars,
+    CODES,
+    DAYS,
+    LICENCE,
+    NOW,
+    OWNER,
+    RID,
+    add,
+    bars,
 )
 from tests.backend.unit.test_watchlist_history import service as wl_service  # noqa: F401
 
