@@ -292,7 +292,7 @@ def _transport_evidence(
                 if phase == "pre_send":
                     dedup = base + ":pre_send"
                     if conn.scalar(select(ingest_request_log.c.id).where(
-                        ingest_request_log.c.dedup_key == dedup
+                        ingest_request_log.c.dedup_key.in_((base, dedup))
                     ).limit(1)) is None:
                         conn.execute(insert(ingest_request_log).values(
                             requester="ingest", priority=priority.name,
