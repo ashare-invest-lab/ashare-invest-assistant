@@ -43,6 +43,8 @@ services:
       <<: *dev-env
     volumes:
       - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
 
   worker:
@@ -51,6 +53,8 @@ services:
       <<: *dev-env
     volumes:
       - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
 
   ingest:
@@ -61,6 +65,8 @@ services:
       MAIRUI_REPLAY_DIR: /fixtures/mairui
     volumes:
       - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
       - ../../tests/fixtures:/fixtures:ro
 
@@ -70,6 +76,8 @@ services:
       <<: *dev-env
     volumes:
       - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
 
   beat:
@@ -78,6 +86,8 @@ services:
       <<: *dev-env
     volumes:
       - ../../src/backend/app:/app/src/backend/app:ro
+      - ../../src/backend/migrations:/app/src/backend/migrations:ro
+      - ../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro
       - ../../config:/app/config:ro
 
   # 网关限流（T-O10）：dev 改挂宽松取值（同一容器路径覆盖基础文件的 limits.conf），避免测试方 live 契约套件/e2e 被网关 429。
