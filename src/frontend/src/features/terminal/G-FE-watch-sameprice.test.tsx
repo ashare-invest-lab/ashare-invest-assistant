@@ -16,6 +16,8 @@ const key = qk.terminal('all');
 const code = 'SYN-A';
 const close = '2026-10-30T15:00:00+08:00';
 const monday = '2026-11-02T10:31:00+08:00';
+const threshold = 30;
+const staleCell = (price: string, dateOrClose: string, time = '') => `${price}${time}已过期 ·${dateOrClose}`;
 
 // 全部证券和行情均为虚构夹具。日期与盘口时点均按北京时间构造。
 function row(t: string, fields: Partial<TerminalRow> = {}): TerminalRow {
@@ -26,8 +28,13 @@ function row(t: string, fields: Partial<TerminalRow> = {}): TerminalRow {
   };
 }
 
+function formalRow(t: string): TerminalRow {
+  const item = row(t);
+  return { ...item, quote: { ...item.quote!, formal_close_at: t } };
+}
+
 function snapshot(rows: TerminalRow[], server_time = monday, session: TerminalResponse['session'] = 'morning', trade_date = server_time.slice(0, 10)): TerminalResponse {
-  return { rows, server_time, session, trade_date, account: null, account_id: null, truncated: false, unread_notifications: 0 };
+  return { rows, server_time, session, trade_date, stale_threshold_s: threshold, account: null, account_id: null, truncated: false, unread_notifications: 0 };
 }
 
 function LiveWatch() {
@@ -36,7 +43,7 @@ function LiveWatch() {
   return <WatchTable
     rows={data?.rows ?? []} loading={isLoading} scope="all" onScope={() => {}}
     selected={selected} onSelect={(item) => setSelected(item.security_code)} onOpen={() => {}}
-    serverTime={data?.server_time} session={data?.session} tradeDate={data?.trade_date}
+    serverTime={data?.server_time} session={data?.session} tradeDate={data?.trade_date} staleThresholdS={data?.stale_threshold_s}
   />;
 }
 
@@ -98,13 +105,14 @@ async function openWatch(initial: TerminalResponse, revalidatedAt?: string) {
 
 describe('G-FE-watch-sameprice 真实现价单元格', () => {
   it('同价盘中 SSE 替换旧收盘标签，随后验证新鲜同价、变价、同价反向和倒序回放', async () => {
-    const watch = await openWatch(snapshot([row(close)]));
+    const initial = formalRow(close);
+    const watch = await openWatch(snapshot([initial]));
     const originalNode = watch.api.getRowNode(code);
-    await watch.expectCell(code, { quote: row(close).quote, data_status: 'stale' }, '12.34收盘价·10-30');
+    await watch.expectCell(code, { quote: initial.quote, data_status: 'stale' }, staleCell('12.34', '收盘价·10-30'));
 
     const oldIntraday = '2026-11-02T10:00:00+08:00';
     act(() => watch.quote(oldIntraday));
-    await watch.expectCell(code, { quote: row(oldIntraday).quote, data_status: 'stale' }, '12.3410:00');
+    await watch.expectCell(code, { quote: row(oldIntraday).quote, data_status: 'stale' }, staleCell('12.34', '2026-11-02', '10:00'));
     expect(watch.cell(code)?.querySelector('[data-testid="quote-stale-tag"]')).toBeNull();
 
     const fresh = '2026-11-02T10:30:55+08:00';
@@ -113,12 +121,12 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const latest = '2026-11-02T10:30:56+08:00';
     act(() => watch.quote(latest, { price: '13.00' }));
     await watch.expectCell(code, { quote: { ...row(latest).quote!, price: '13.00' }, data_status: 'fresh' }, '13.00');
-    expect(watch.cell(code)?.firstElementChild).toHaveClass('up');
+    expect(watch.cell(code)?.querySelector('.watch-quote-main > span')).toHaveClass('up');
 
     const reversed = { ...row(latest).quote!, price: '13.00', change_pct: '-1' };
     act(() => watch.quote(latest, { price: '13.00', change_pct: '-1' }));
     await watch.expectCell(code, { quote: reversed }, '13.00');
-    await waitFor(() => expect(watch.cell(code)?.firstElementChild).toHaveClass('down'));
+    await waitFor(() => expect(watch.cell(code)?.querySelector('.watch-quote-main > span')).toHaveClass('down'));
 
     const cached = watch.cache();
     act(() => watch.quote(oldIntraday, { price: '99.00' }));
@@ -140,7 +148,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const next = '2026-11-02T10:31:01+08:00';
     act(() => watch.quote(next, { id: etf, price: '1.200', change_pct: '-1' }));
     await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '1.200', change_pct: '-1' } }, '1.200');
-    await waitFor(() => expect(watch.cell(etf)?.firstElementChild).toHaveClass('down'));
+    await waitFor(() => expect(watch.cell(etf)?.querySelector('.watch-quote-main > span')).toHaveClass('down'));
 
     act(() => watch.quote(next, { id: etf, price: '0' }));
     await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '0' } }, '0.000');
@@ -153,9 +161,10 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
   it('周五心跳让周四的同价同 t 报价分别补出原收盘日和原盘中时点', async () => {
     const thursdayClose = '2026-10-29T15:00:00+08:00';
     const thursdayIntraday = '2026-10-29T14:59:45+08:00';
-    const rows = [row(thursdayClose), row(thursdayIntraday, { security_code: 'SYN-B' })];
+    const rows = [formalRow(thursdayClose), row(thursdayIntraday, { security_code: 'SYN-B' })];
     const watch = await openWatch(snapshot(rows, '2026-10-29T18:00:00+08:00', 'closed'));
-    for (const item of rows) await watch.expectCell(item.security_code, { quote: item.quote, data_status: 'fresh' }, '12.34');
+    await watch.expectCell(code, { quote: rows[0].quote, data_status: 'fresh' }, '12.34收盘·2026-10-29');
+    await watch.expectCell('SYN-B', { quote: rows[1].quote, data_status: 'fresh' }, '12.34');
 
     for (const at of ['2026-10-30T10:31:00+08:00', '2026-10-31T00:00:05+08:00']) {
       act(() => watch.heartbeat(at));
@@ -164,8 +173,8 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
       expect(isQuoteStale(thursdayClose, freshness)).toBe(true);
       expect(quoteCloseTagText('fresh', thursdayClose, freshness)).toBe('收盘价·10-29');
       expect(quoteCloseTagText('fresh', thursdayIntraday, freshness)).toBeNull();
-      await watch.expectCell(code, { quote: rows[0].quote, data_status: 'stale' }, '12.34收盘价·10-29');
-      await watch.expectCell('SYN-B', { quote: rows[1].quote, data_status: 'stale' }, '12.3414:59:45');
+      await watch.expectCell(code, { quote: rows[0].quote, data_status: 'stale' }, staleCell('12.34', '收盘价·10-29'));
+      await watch.expectCell('SYN-B', { quote: rows[1].quote, data_status: 'stale' }, staleCell('12.34', '2026-10-29', '14:59:45'));
     }
   });
 
@@ -173,25 +182,26 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     ['同日闭市', '2026-10-30T18:00:00+08:00', 'closed'],
     ['可信非交易日快照', '2026-10-31T18:00:00+08:00', 'non_trading_day'],
   ] as const)('%s保留周五收盘至同周末，下一周末过期', async (_, serverTime, session) => {
-    const item = row(close);
+    const item = formalRow(close);
     const watch = await openWatch(snapshot([item], serverTime, session, '2026-10-30'));
     const fresh = { quote: item.quote, data_status: 'fresh' } as const;
-    await watch.expectCell(code, fresh, '12.34');
+    const freshLabel = session === 'closed' ? '12.34收盘·2026-10-30' : '12.34';
+    await watch.expectCell(code, fresh, freshLabel);
     act(() => watch.heartbeat(`${serverTime.slice(0, 10)}T18:00:40+08:00`));
     expect(isQuoteStale(close, quoteFreshnessAt(watch.client, watch.cache()))).toBe(false);
-    await watch.expectCell(code, fresh, '12.34');
+    await watch.expectCell(code, fresh, freshLabel);
 
     act(() => watch.heartbeat('2026-11-01T12:00:00+08:00'));
     const weekend = quoteFreshnessAt(watch.client, watch.cache());
-    expect(weekend).toEqual({ now: new Date('2026-11-01T12:00:00+08:00'), session, tradeDate: '2026-10-30' });
+    expect(weekend).toEqual({ now: new Date('2026-11-01T12:00:00+08:00'), session, tradeDate: '2026-10-30', staleThresholdS: threshold });
     expect(isQuoteStale(close, weekend)).toBe(false);
-    await watch.expectCell(code, fresh, '12.34');
+    await watch.expectCell(code, fresh, freshLabel);
 
     act(() => watch.heartbeat('2026-11-07T12:00:00+08:00'));
     const later = quoteFreshnessAt(watch.client, watch.cache());
-    expect(later).toEqual({ now: new Date('2026-11-07T12:00:00+08:00') });
+    expect(later).toEqual({ now: new Date('2026-11-07T12:00:00+08:00'), staleThresholdS: threshold });
     expect(quoteCloseTagText('fresh', close, later)).toBe('收盘价·10-30');
-    await watch.expectCell(code, { quote: item.quote, data_status: 'stale' }, '12.34收盘价·10-30');
+    await watch.expectCell(code, { quote: item.quote, data_status: 'stale' }, staleCell('12.34', '收盘价·10-30'));
   });
 
   it.each([
@@ -201,7 +211,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const watch = await openWatch(snapshot([row(old)], now, session, tradeDate));
     const freshness = quoteFreshnessAt(watch.client, watch.cache());
     expect(isQuoteStale(old, freshness)).toBe(true);
-    await watch.expectCell(code, { quote: row(old).quote, data_status: 'stale' }, `12.34${shortTime}`);
+    await watch.expectCell(code, { quote: row(old).quote, data_status: 'stale' }, staleCell('12.34', old.slice(0, 10), shortTime));
 
     act(() => watch.quote(fresh));
     expect(isQuoteStale(fresh, freshness)).toBe(false);
@@ -210,7 +220,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
 
   it('仅快照时钟推进时按新列定义判断精确收盘、前后相邻时点和未来时点', async () => {
     const rows = [
-      row(close),
+      formalRow(close),
       row('2026-10-30T14:59:59+08:00', { security_code: 'SYN-B' }),
       row('2026-10-30T15:00:01+08:00', { security_code: 'SYN-C' }),
       row('2026-10-30T16:00:00+08:00', { security_code: 'SYN-D' }),
@@ -219,18 +229,19 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const initial = snapshot(rows, '2026-10-30T14:59:58+08:00', 'afternoon');
     const watch = await openWatch(initial);
     for (const item of rows.slice(0, 4)) await watch.expectCell(item.security_code, { quote: item.quote, data_status: 'fresh' }, '12.34');
-    await watch.expectCell('SYN-E', { quote: rows[4].quote, data_status: 'stale' }, '12.3415:00');
+    await watch.expectCell('SYN-E', { quote: rows[4].quote, data_status: 'stale' }, staleCell('12.34', '2026-11-02', '15:00'));
 
     const next = { ...initial, server_time: '2026-10-30T15:01:00+08:00' };
     await act(() => watch.read(next));
     const freshness = quoteFreshnessAt(watch.client, watch.cache());
-    expect(freshness).toEqual({ now: next.server_time, session: next.session, tradeDate: next.trade_date });
+    expect(freshness).toEqual({ now: next.server_time, session: next.session, tradeDate: next.trade_date, staleThresholdS: threshold });
     const labels = ['收盘价·10-30', '14:59:59', '15:00:01', '', '15:00'];
     for (const [index, item] of rows.entries()) {
       const stale = index < 3 || index === 4;
       expect(isQuoteStale(item.quote!.t, freshness)).toBe(index < 3);
       expect(quoteCloseTagText(stale ? 'stale' : 'fresh', item.quote!.t, freshness)).toBe(index === 0 ? labels[0] : null);
-      await watch.expectCell(item.security_code, { quote: item.quote, data_status: stale ? 'stale' : 'fresh' }, `12.34${labels[index]}`);
+      await watch.expectCell(item.security_code, { quote: item.quote, data_status: stale ? 'stale' : 'fresh' }, index === 0 ? staleCell('12.34', labels[0])
+        : stale ? staleCell('12.34', item.quote!.t.slice(0, 10), labels[index]) : '12.34');
     }
   });
 
@@ -295,8 +306,9 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     expect(watch.reads).toEqual([null, 'W/"synthetic-watch"']);
     expect(quoteFreshnessAt(watch.client, watch.cache()).now).toEqual(new Date('2026-11-02T10:31:30+08:00'));
     expect(watch.cache().rows[46].data_status).toBe('stale');
+    // 304 重建保留更新行情的目标行，AG Grid 最终仍只对每个已提交节点刷新一次。
     expect(enqueue.mock.calls.map(([transaction]) => transaction.update?.map((item) => item.security_code)))
-      .toEqual([[target], [target], [target], [neighbor]]);
+      .toEqual([[target], [target], [target], [target, neighbor]]);
     expect(targetNode.data?.quote?.t).toBe(firstT);
     expect(api.getRowNode(neighbor)?.data?.data_status).toBe('fresh');
     expect(cell(target)?.textContent).toBe('46.00');
@@ -311,10 +323,10 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     expect(enqueue).toHaveBeenCalledTimes(4);
     vi.useRealTimers();
     const targetQuote = { ...rows[45].quote!, t: latest, change_pct: '-1' };
-    await watch.expectCell(target, { quote: targetQuote, data_status: 'stale' }, '46.0010:30:55');
-    await watch.expectCell(neighbor, { quote: rows[46].quote, data_status: 'stale' }, '47.0010:30:59');
+    await watch.expectCell(target, { quote: targetQuote, data_status: 'stale' }, staleCell('46.00', '2026-11-02', '10:30:55'));
+    await watch.expectCell(neighbor, { quote: rows[46].quote, data_status: 'stale' }, staleCell('47.00', '2026-11-02', '10:30:59'));
     expect(refresh).toHaveBeenCalledExactlyOnceWith({ rowNodes: [targetNode, api.getRowNode(neighbor)], columns: ['price'], force: true });
-    expect(cell(target)?.firstElementChild).toHaveClass('down');
+    expect(cell(target)?.querySelector('.watch-quote-main > span')).toHaveClass('down');
     expect(watch.cache().rows[47]).toBe(untouchedData);
     expect(api.getRowNode(untouched)?.data).toBe(untouchedData);
     expect(cell(untouched)).toBe(untouchedCell);
