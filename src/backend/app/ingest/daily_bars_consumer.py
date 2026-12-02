@@ -10,7 +10,7 @@ import datetime as dt
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard, cast
@@ -66,6 +66,7 @@ IntentRow = RowMapping | Mapping[str, object]
 RESUME_PENDING = "daily_bars_resume_pending"
 RESUME_STALLED = "daily_bars_resume_stalled"
 RECOVERY_WINDOW_HELD = "daily_bars_recovery_window_held"
+SEGMENT_YIELDED = "daily_bars_segment_yielded"
 _RESPONSE_STOP_ERRORS = tuple(
     f"daily_bars_{signal.value}" for signal in Signal if signal != Signal.OK
 )
@@ -82,7 +83,6 @@ def halt_file(listed: Path, is_routine: bool) -> Path:
 
 UNCERTAIN = (
     outbox.c.status.in_(["pending", "running"]) & outbox.c.attempted_at.is_not(None)
-    & ((outbox.c.status == "running") | outbox.c.error_code.is_distinct_from(RECOVERY_WINDOW_HELD))
 )
 HALT_CLEARED = "daily_bars_halt_cleared"
 HALTED = (outbox.c.status == "halted") | (
@@ -97,7 +97,10 @@ def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None
                           HALTED | UNCERTAIN if uncertain_blocks else HALTED)
     if current:
         blocked = blocked.where(outbox.c.id != current)
-    return any(routine(conn, row) == is_routine for row in conn.execute(blocked).mappings())
+    return any(
+        _held_plan(row) is None and routine(conn, row) == is_routine
+        for row in conn.execute(blocked).mappings()
+    )
 
 
 def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
@@ -283,6 +286,7 @@ def process(
     page_days: int | None = None,
     continue_batches: bool = False,
     skip_blocked: bool = False,
+    yield_history: bool = False,
     gapfill: GapfillInputs | None = None,
 ) -> str:
     """Reserve before HTTP, never replay an uncertain batch, update its original run."""
@@ -315,7 +319,9 @@ def process(
                 return "blocked"
             approval = item["stats"].get("recovery")
             call_cap: CallCap | None = item["stats"].get("call_cap")
-            held = _held_recovery_plan(item)
+            held = _held_plan(item)
+            segmented = not is_routine and (yield_history or item["error_code"] == SEGMENT_YIELDED)
+            segment_waiting = item["error_code"] == SEGMENT_YIELDED and held is not None
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
                 _recovery_tag_stopped(
                     conn, approval.get("tag"), item["created_at"], item["pipeline_run_id"]
@@ -393,7 +399,8 @@ def process(
             except DailyBarsPlanError as exc:
                 _finish_with_issue(conn, item, str(exc), clock())
                 return "failed"
-            conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
+            if not segment_waiting:
+                conn.execute(update(outbox).where(outbox.c.id == item_id).values(status="running"))
         attempted = held is not None
         prior_plan, charged = held if held is not None else ([], 0)
         last_reserved_position = charged
@@ -549,7 +556,9 @@ def process(
                     window_deferred = True
                     raise HistoryWindowDeferredError()
                 check_history_window(conn, now)
-                if current["status"] != "running" or bool(current["attempted_at"]) != attempted:
+                first_after_yield = segment_waiting and last_reserved_position == charged
+                expected = "pending" if first_after_yield else "running"
+                if current["status"] != expected or bool(current["attempted_at"]) != attempted:
                     raise UpstreamHaltError("data_licence_unavailable")
                 if approval is None and not _authorized(conn, current, grant, now):
                     if manual_history or auto:
@@ -566,16 +575,20 @@ def process(
                     conn.execute(
                         update(outbox).where(outbox.c.id == item_id).values(attempted_at=now)
                     )
+                if expected == "pending":
+                    conn.execute(update(outbox).where(outbox.c.id == item_id).values(
+                        status="running", error_code=None,
+                    ))
                 progress = {}
                 original_position = cursor
-                if approval is not None or call_cap is not None:
+                if approval is not None or call_cap is not None or segmented:
                     # Keep the charged plan prefix contiguous when skipped pages had no reservation.
                     skipped = cursor - last_reserved_position - 1
-                    charged = audit["reserved"]
+                    prefix_len = audit["reserved"]
                     if skipped:
-                        del audit["plan"][charged:charged + skipped]
+                        del audit["plan"][prefix_len:prefix_len + skipped]
                         progress["plan"] = audit["plan"]
-                    cursor = charged + 1
+                    cursor = prefix_len + 1
                 last_reserved_position = original_position
                 audit["reserved"] = cursor
                 progress["reserved"] = cursor
@@ -644,9 +657,14 @@ def process(
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
                 }:
-                    # A final shared gate can refuse after before_send booked this auto page.
-                    if auto and last_reserved_position > previous_position:
+                    # A shared denial may refund only the active page's reservation.
+                    if (previous_position < last_reserved_position == position[current_page]
+                            and audit["reserved"] > audit["settled"]):
                         with engine.connect() as conn:
+                            if segment_waiting:
+                                conn.execute(update(outbox).where(outbox.c.id == item_id).values(
+                                    status="pending", error_code=SEGMENT_YIELDED,
+                                ))
                             release_unsent_reservation(conn)
                     window_deferred = history_window_deferred = True
                     raise HistoryWindowDeferredError() from None
@@ -675,8 +693,19 @@ def process(
             error: str | None = None,
         ) -> None:
             nonlocal resume_pending, outcome, issue, finalizing
+            yielded = stats.pop("segment_yielded", False)
+            has_checkpoint = "history_checkpoint" in stats
+            if evidence := stats.get("history_evidence"):
+                stats["history_evidence"] = {
+                    **audit.get("history_evidence", {}), **cast(dict[str, object], evidence),
+                }
             stats = {**audit, **stats}
             issues = cast(Sequence[str], stats.get("issues", []))
+            prior_issues = [
+                i for i in item["stats"].get("issues", []) if i != RECOVERY_WINDOW_HELD
+            ] if held is not None else []
+            if prior_issues and status in {"ok", "skipped"}:
+                status = "partial"
             response = cast(Mapping[str, object] | None, stats.get("response"))
             if "daily_bars_upstream_halted" in issues:
                 if response:
@@ -688,6 +717,13 @@ def process(
                 issue = error = RECOVERY_WINDOW_HELD
                 stats["issues"] = [i for i in issues if i != "daily_bars_quota_deferred"] + [issue]
                 stats.pop("retry_at", None)
+            elif segmented and response is None and (yielded or (
+                segment_waiting and window_deferred and stats["reserved"] == charged
+            )):
+                if _settled_plan(stats) is None:
+                    raise UpstreamHaltError("daily_bars_uncertain_attempt_no_retry")
+                outcome = "pending"
+                issue = error = SEGMENT_YIELDED
             elif "recovery" in audit and (
                 response is not None or error == RECOVERY_STOPPED
                 or (attempted and status in {"partial", "failed"})
@@ -732,8 +768,9 @@ def process(
                     stats[key] = prior.get(key, 0) + cast(int, stats[key])
                 stats["codes"] = max(prior.get("codes", 0), stats["codes"])
                 stats["issues"] = [
-                    *(i for i in prior.get("issues", []) if i != RECOVERY_WINDOW_HELD),
-                    *cast(Sequence[str], stats["issues"]),
+                    *prior_issues,
+                    *(i for i in cast(Sequence[str], stats["issues"])
+                      if not (outcome == "pending" and i == "daily_bars_quota_deferred")),
                 ]
                 if status in {"ok", "skipped"}:
                     status = "partial" if stats["issues"] else "ok"
@@ -742,7 +779,7 @@ def process(
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
             quota_resume = (
-                (continue_batches or window_deferred)
+                issue != SEGMENT_YIELDED and (continue_batches or window_deferred)
                 and "daily_bars_quota_deferred" in issues
             )
             cap_finished = (
@@ -756,6 +793,8 @@ def process(
                 if issue not in issues:
                     stats["issues"] = [*issues, issue]
                 stats.pop("retry_at", None)
+            if outcome != "pending" or (yielded and not has_checkpoint):
+                stats.pop("history_checkpoint", None)
             finalizing = True
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
@@ -819,6 +858,9 @@ def process(
                     run_recorder=record,
                     page_days=page_days,
                     code_ready=lambda code: code_ready(conn, code),
+                    yield_after_page=segmented,
+                    prior_calls=charged if segmented else 0,
+                    history_checkpoint=audit.get("history_checkpoint") if segmented else None,
                 )
                 conn.execute(
                     update(outbox)
@@ -831,7 +873,9 @@ def process(
                         else issue,
                     )
                 )
-            return "delayed" if outcome == "pending" else outcome
+            return "yielded" if issue == SEGMENT_YIELDED else (
+                "delayed" if outcome == "pending" else outcome
+            )
         except UpstreamHaltError as exc:
             # Even a failed fsync must leave the independently committed DB stop.
             persisted = fetcher.persist_halt(halt)
@@ -1091,9 +1135,14 @@ def _settled_plan(stats: Mapping[str, object]) -> tuple[list[list[str]], int] | 
     return None
 
 
-def _held_recovery_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
-    if (item["status"] == "pending" and item["error_code"] == RECOVERY_WINDOW_HELD
-            and item["attempted_at"] is not None and "recovery" in item["stats"]):
+def _held_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
+    # Exempt only a proven pending continuation from the HALT check.
+    if item.get("status") != "pending" or item.get("attempted_at") is None:
+        return None
+    marker = item.get("error_code")
+    if marker == SEGMENT_YIELDED or (
+        marker == RECOVERY_WINDOW_HELD and "recovery" in item["stats"]
+    ):
         return _settled_plan(item["stats"])
     return None
 
@@ -1381,6 +1430,8 @@ def tick(
     stop: Path = LISTS_STOP,
     halt: Path = fetcher.HALT,
     page_days: int | None = None,
+    yield_history: bool = False,
+    allow_history: bool = True,
     gapfill: GapfillInputs | None = None,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
@@ -1403,7 +1454,14 @@ def tick(
         pending = ITEMS.where(
             outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
         ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
-        for item in conn.execute(pending).mappings():
+        scoped: Iterable[tuple[RowMapping, bool]] = (
+            (item, routine(conn, item)) for item in conn.execute(pending).mappings()
+        )
+        if yield_history:
+            scoped = sorted(scoped, key=lambda row: not row[1])
+        for item, scope in scoped:
+            if not scope and not allow_history:
+                continue
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
                 continue
             if item["stats"].get("auto_gapfill"):
@@ -1417,9 +1475,8 @@ def tick(
                             budget(conn, cell, gapfill, stamp) or 0)
                             or gapfill.needed(conn, cell, item["id"], stamp) is None):
                         continue
-            scope = routine(conn, item)
             unsent = item["attempted_at"] is None
-            held = _held_recovery_plan(item)
+            held = _held_plan(item)
             if "recovery" in item["stats"] and halt_file(halt, True).exists():
                 continue
             if halt_file(halt, scope).exists() or _intent_halted(
@@ -1451,6 +1508,7 @@ def tick(
         page_days=page_days,
         continue_batches=True,
         skip_blocked=True,
+        yield_history=yield_history,
         **({"gapfill": gapfill} if gapfill is not None else {}),
     )
     if scope and result == "failed":
