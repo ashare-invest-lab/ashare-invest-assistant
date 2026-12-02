@@ -95,16 +95,18 @@ function DateSwitcher({ date }: { date: string }) {
   );
 }
 
-function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
+function StockCard({ s, r, noActiveInstances }: { s: DailyReportStock; r: DailyReport; noActiveInstances: boolean }) {
   const navigate = useNavigate();
   const to = s.suggestion_id ? `/suggestions/${s.suggestion_id}` : null;
   const open = () => to && navigate(to);
   const titleId = useId();
+  const removed = s.change_from_previous === 'removed';
+  const hasArchivedSuggestion = s.suggestion != null || s.suggestion_id != null;
   return (
     // 评审 b23401a N4/N5：卡片本身不再是 role="link"（避免证据标签这类可聚焦元素嵌套在链接里）；
     // 键盘和读屏用标题上的真实链接，链接名带“查看候选信号卡”的去向说明；鼠标点卡片空白处仍可进入
     <section
-      className={`panel stock-card ${s.change_from_previous === 'removed' ? 'dim' : ''} ${to ? 'clickable' : 'static'}`}
+      className={`panel stock-card ${removed ? 'dim' : ''} ${to ? 'clickable' : 'static'}`}
       data-testid={`stc-${s.security_code}`}
       aria-labelledby={titleId}
       {...(to ? { onClick: open } : {})}
@@ -120,17 +122,24 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
         {s.change_from_previous === null ? <Tag>无比较基准 · 见数据缺口</Tag> : <Tag color={(labelOf(CHANGE, s.change_from_previous) ?? { t: '未知', c: undefined }).c}>{(labelOf(CHANGE, s.change_from_previous) ?? { t: '未知', c: undefined }).t}</Tag>}
         {s.change_fields?.length ? <span className="muted small">变化：{s.change_fields.map((field) => (labelOf(CHANGE_FIELD, field) ?? '未知')).join('、')}</span> : null}
         <span className="spacer" />
-        {/* v0.2.3 #3：收盘价、涨跌幅、数据状态、最高风险级别 */}
-        <span className={`mono small ${pctClass(s.change_pct)}`} data-testid="stc-close">
-          收盘价 {s.close ?? '—（缺数据）'} · 涨跌幅 {s.change_pct == null ? '—（缺数据）' : `${signed(s.change_pct)}%`}
+        <span className="small" data-testid="stc-close">
+          归档行情（未复权） · <span className={`mono ${pctClass(s.change_pct)}`}>
+            收盘价 {s.close ?? '—（缺数据）'} · 涨跌幅 {s.change_pct == null ? '—（缺数据）' : `${signed(s.change_pct)}%`}
+          </span>
         </span>
-        <DataStatusTag status={s.data_status} />
+        <span className="small">本卡归档状态 <DataStatusTag status={s.data_status} /></span>
         {s.max_risk_level ? <Tag color={tagOf(RISK_LEVEL, s.max_risk_level).color}>风险 {tagOf(RISK_LEVEL, s.max_risk_level).text}</Tag> : null}
         {s.suggestion ? <ConsensusBadge status={s.suggestion.consensus} /> : null}
       </div>
       {s.suggestion?.actions.length ? (
         <div className="badges">{s.suggestion.actions.map((x) => <ActionBadge key={x.strategy_key} action={x.action} strategyName={x.strategy_name} tLeg={x.t_leg} lifecycle={x.lifecycle} />)}</div>
-      ) : <div className="small muted">{s.change_from_previous === 'removed' ? '已移出持仓与自选，本期不再生成策略结论' : '暂无启用的策略实例'}</div>}
+      ) : (
+        <div className="small muted">
+          {removed ? '已移出持仓与自选，本期不再生成策略结论'
+            : hasArchivedSuggestion ? '本期未归档策略动作'
+            : <>本期未归档策略建议{noActiveInstances ? ' · 盘后装配未找到启用的策略实例' : null}</>}
+        </div>
+      )}
       {s.suggestion ? (
         <div className="small muted">
           {tagOf(EXECUTABILITY, s.suggestion.executability_status).text}
@@ -228,6 +237,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
   const filter: StockFilter = (STOCK_FILTERS as readonly string[]).includes(raw ?? '') ? (raw as StockFilter) : 'all';
   const count = (f: StockFilter) => r.stocks.filter((s) => matchFilter(s, f)).length;
   const shown = r.stocks.filter((s) => matchFilter(s, filter));
+  const noActiveInstances = r.gaps.some((gap) => gap.key === 'pipeline.active_instances_missing' && gap.reason === 'no_source');
   const setFilter = (f: StockFilter) => {
     const next = new URLSearchParams(sp);
     if (f === 'all') next.delete('filter'); else next.set('filter', f);
@@ -306,7 +316,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
       {shown.length ? (
-        <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} />)}</div>
+        <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>
       ) : <div data-testid="report-empty"><EmptyState title={r.stocks.length ? '没有符合筛选条件的证券' : '本期没有持仓或自选证券'} description="可调整日期或筛选条件查看已有内容；空列表不代表数据齐全。" /></div>}
       </section>
     </>
