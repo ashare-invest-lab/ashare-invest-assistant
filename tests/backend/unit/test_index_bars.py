@@ -219,6 +219,12 @@ def test_receipt_binding_rejects_bad_sources_without_current_regime(db) -> None:
             ("orphan_payload", "index_receipt_request_mismatch", {"linked": False}),
             ("payload_price", "index_receipt_payload_invalid", {"body": payload(DAY, Decimal(999))}),
             ("payload_day", "index_receipt_payload_invalid", {"body": payload(DAY - dt.timedelta(days=1), Decimal(145))}),
+            ("code_alias", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "code": MISSING}],
+            }),
+            ("conflicting_aliases", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "dm": INDEX, "code": MISSING}],
+            }),
             ("batch", "index_receipt_batch_mismatch", {"batch_id": BATCH}),
         ]
         for name, message, options in cases:

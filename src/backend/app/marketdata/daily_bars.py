@@ -647,11 +647,12 @@ def upsert_index_daily_bars(
         row = payload_rows.get(item.trade_date)
         if row is None:
             raise ValueError("index_receipt_payload_invalid")
-        identity = row.get("dm")
-        if identity is not None and str(identity).strip().upper() not in (
-            code, code[:6], code.replace(".", "")
-        ):
-            raise ValueError("index_receipt_payload_invalid")
+        for key in ("dm", "code", "symbol", "secu_code", "security"):
+            identity = row.get(key)
+            if identity is not None and str(identity).strip().upper() not in (
+                code, code[:6], code.replace(".", "")
+            ):
+                raise ValueError("index_receipt_payload_invalid")
         try:
             matches = all(
                 Decimal(str(row[key])) == actual and Decimal(str(row[key])).is_finite()
