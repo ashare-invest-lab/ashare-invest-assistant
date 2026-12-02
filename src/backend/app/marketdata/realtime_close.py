@@ -181,18 +181,16 @@ def request_market(
         slot = f"live:{int(now.timestamp()) // interval}" if intraday else f"close:{day}"
         requester = "market.intraday" if intraday else "market.close"
         attempt = uuid.uuid5(licence, f"{SOURCE_KEY}:{slot}")
-        # Reserve before sending, across processes and certificates. An unfinished
-        # reservation blocks the endpoint; a failed attempt stops this owner for the day.
+        # The endpoint has one close per market day, including an unusable response.
+        # Changing owners cannot bypass an unresolved attempt or retry a failed call.
         acquired = conn.scalar(
             text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"), {"k": SOURCE_KEY}
         )
         if not acquired:
             return totals
-        same_day = (c.licence_id == licence) & (c.requested_at >= day_start)
+        same_day = c.requested_at >= day_start
         failed = (c.status == "failed") & c.mairui_code.is_distinct_from("no_eligible_quote")
-        consumed = ((c.id == attempt) & (c.status != "dropped")) | (
-            (c.requester == "market.close") & (c.status == "done")
-        )
+        consumed = (c.status != "dropped") & ((c.id == attempt) | (c.requester == "market.close"))
         unresolved = (c.status == "queued") | c.finished_at.is_(None)
         cooling = c.finished_at > now - dt.timedelta(seconds=interval)
         used = conn.scalar(

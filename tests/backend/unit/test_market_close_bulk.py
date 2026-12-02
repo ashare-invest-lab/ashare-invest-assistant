@@ -15,24 +15,24 @@ from tests.backend.unit.test_daily_bars_gapfill import CODES, LICENCE, NOW, OWNE
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 CLOSE = NOW.replace(hour=15, minute=5)
-QUOTE = dict(
-    dm=CODES[0],
-    t=CLOSE.replace(minute=1).isoformat(),
-    p=10,
-    pc=2,
-    v=7,
-    cje=7000,
-    h=11,
-    l=9,
-)
+QUOTE = {
+    "dm": CODES[0],
+    "t": CLOSE.replace(minute=1).isoformat(),
+    "p": 10,
+    "pc": 2,
+    "v": 7,
+    "cje": 7000,
+    "h": 11,
+    "l": 9,
+}
 
 
-def allow_bulk(engine):
+def allow_bulk(engine, licence=LICENCE):
     previous = CLOSE - dt.timedelta(days=1)
     with engine.begin() as conn:
         conn.execute(
             ingest_request_log.insert().values(
-                licence_id=LICENCE,
+                licence_id=licence,
                 endpoint_key=bulk.SOURCE_KEY,
                 priority="P0",
                 requested_at=previous,
@@ -100,6 +100,60 @@ def test_owned_close_persisted_once(world, monkeypatch, tmp_path):  # noqa: F811
         assert result.status == "done" and result.http_status == 200
 
 
+@pytest.mark.parametrize("price", [10, 0])
+def test_close_is_consumed_across_authorized_owners(world, monkeypatch, tmp_path, price):  # noqa: F811
+    import uuid
+
+    from app.db.tables.licences import user_data_licences
+    from app.db.tables.users import users
+
+    other = uuid.uuid4()
+    licence = uuid.uuid4()
+    with world.engine.begin() as conn:
+        conn.execute(
+            users.insert().values(
+                id=other,
+                username="synthetic_other",
+                role="user",
+                status="approved",
+                password_hash="unused",
+            )
+        )
+        conn.execute(
+            user_data_licences.insert().values(
+                id=licence,
+                user_id=other,
+                status="active",
+                tier="free",
+                seal_key_version=1,
+                ciphertext=b"",
+                licence_hmac=licence.bytes,
+            )
+        )
+    allow_bulk(world.engine)
+    allow_bulk(world.engine, licence)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    sent = []
+
+    def send(path, _secret):
+        sent.append(path)
+        return 200, [dict(QUOTE, p=price)]
+
+    settings = Settings(realtime_quotes_source="mairui")
+    first = bulk.request_market(settings, world.engine, OWNER, clock=lambda: CLOSE, upstream=send)
+    assert first["responses"] == 1
+    later = CLOSE + dt.timedelta(seconds=61)
+    assert not bulk.request_market(
+        settings, world.engine, other, clock=lambda: later, upstream=send
+    )
+    assert sent == [bulk.ENDPOINT]
+    with world.engine.connect() as conn:
+        owners = conn.scalars(select(quotes_snapshot.c.source_licence_id)).all()
+        assert owners == ([LICENCE] if price else [])
+
+
 def test_unconfirmed_attempt_is_not_reissued(world, monkeypatch, tmp_path):  # noqa: F811
     allow_bulk(world.engine)
     settings = Settings(realtime_quotes_source="mairui")
@@ -139,8 +193,8 @@ def test_bulk_insert_with_generic_prepared_plan(world):  # noqa: F811
 
 
 def test_normal_scheduler_keeps_personal_first_and_requires_endpoint_access(
-    world, monkeypatch, tmp_path
-):  # noqa: F811
+    world, monkeypatch, tmp_path  # noqa: F811
+):
     settings = Settings(realtime_quotes_source="mairui")
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
