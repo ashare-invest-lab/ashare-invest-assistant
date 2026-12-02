@@ -62,10 +62,14 @@ def test_compose_exposes_stop_without_probe_source(repo_root: Path) -> None:
     dev = yaml.safe_load((folder / "docker-compose.dev.yml").read_text(encoding="utf-8"))
     stop = "../../src/backend/probes/results:/app/src/backend/probes/results:ro"
     app = "../../src/backend/app:/app/src/backend/app:ro"
+    migrations = "../../src/backend/migrations:/app/src/backend/migrations:ro"
+    alembic = "../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro"
     for name in ("api", "worker", "ingest", "beat", "signal-rt"):
         assert stop in compose["services"][name]["volumes"]
         assert app in dev["services"][name]["volumes"]
+        assert migrations in dev["services"][name]["volumes"]
+        assert alembic in dev["services"][name]["volumes"]
     assert "../../src/backend:/app/src/backend:ro" not in str(dev)
     migrate = dev["services"]["migrate"]["volumes"]
-    assert "../../src/backend/migrations:/app/src/backend/migrations:ro" in migrate
-    assert "../../src/backend/alembic.ini:/app/src/backend/alembic.ini:ro" in migrate
+    assert migrations in migrate
+    assert alembic in migrate
