@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
+import pytest
 from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import (
@@ -14,7 +15,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.users import users
 from app.features.horizon_adjust_factors import read_adjustment_factors
-from app.ingest.adjusted_history import _sync_factors
+from app.ingest.adjusted_history import _event_dependency, _sync_factors
 from app.marketdata.adjusted_history import compare_event, qfq_close
 from sqlalchemy import func, insert, select, update
 
@@ -284,3 +285,23 @@ def test_compare_event_requires_the_previous_open_day(isolated_pg) -> None:  # n
         )
     with engine.connect() as conn:
         assert compare_event(conn, CODE, LICENCE, date(2026, 6, 16), at(16)) == []
+
+
+def test_event_dependency_rejects_invalid_ex_date() -> None:
+    with pytest.raises(ValueError, match="event ex-date"):
+        _event_dependency(
+            None,  # type: ignore[arg-type]
+            user_id=OWNER,
+            licence_id=LICENCE,
+            event={
+                "code": CODE,
+                "snapshot_sha256": "c" * 64,
+                "announced_on": date(2026, 6, 16),
+                "registered_at": at(15, 10),
+                "ex_date": "not-a-date",
+                "cash_per_share": 0,
+                "rights_price": 0,
+                "bonus_ratio": 0,
+                "rights_ratio": 0,
+            },
+        )

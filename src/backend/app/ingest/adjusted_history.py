@@ -389,8 +389,11 @@ def _event_dependency(
     snapshot = str(event["snapshot_sha256"])
     announced = event["announced_on"]
     registered = event["registered_at"]
+    ex_date = event["ex_date"]
     if not isinstance(announced, date) or not isinstance(registered, datetime):
         raise ValueError("event announcement missing")
+    if not isinstance(ex_date, date):
+        raise ValueError("event ex-date missing")
     available = datetime.combine(announced, datetime.min.time(), tzinfo=SHANGHAI)
     available = available.replace(hour=9, minute=30)
     first_seen = max(registered, available)
@@ -401,13 +404,13 @@ def _event_dependency(
         kind="ex_rights",
         source="mairui_jnfh",
         code=str(event["code"]),
-        data_date=event["ex_date"],
+        data_date=ex_date,
         source_key=snapshot,
         source_version=snapshot,
         payload={
             "code": str(event["code"]),
             "snapshot_sha256": snapshot,
-            "ex_date": str(event["ex_date"]),
+            "ex_date": ex_date.isoformat(),
             "cash_per_share": str(event["cash_per_share"]),
             "rights_price": str(event["rights_price"]),
             "bonus_ratio": str(event["bonus_ratio"]),
@@ -439,7 +442,7 @@ def _sync_factors(
     if event is None:
         return
     event_id, snapshot, event_available = _event_dependency(
-        conn, user_id=user_id, licence_id=licence_id, event=event
+        conn, user_id=user_id, licence_id=licence_id, event=dict(event)
     )
     b = daily_bars.c
     rows = (
