@@ -14,6 +14,10 @@ function isAmountIssue(gap: Gap, issue: string): boolean {
   return gap.key === AMOUNT && (gap.message === issue || gap.message === '六维事实缺口：' + issue);
 }
 
+function hasOnlyEvidence(ids: readonly string[], expectedId: string): boolean {
+  return ids.length === 1 && ids[0] === expectedId;
+}
+
 function amountText(item: Evidence | undefined): string | null {
   if (!item || (item.epistemic_type !== 'fact' && item.epistemic_type !== 'estimate')) return null;
   if (typeof item.value !== 'string' && typeof item.value !== 'number') return null;
@@ -35,14 +39,16 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
   const ids = [...new Set((dimensions ?? []).flatMap((d) => [...d.facts.flatMap((f) => f.evidence_ids), ...d.feature_refs.flatMap((f) => f.evidence_ids)]))];
   const capital = dimensions?.find((d) => d.dimension === 'capital');
   const amountId = stock.security_code + ':dimension:' + AMOUNT;
-  const amountRefs = capital?.feature_refs.some((f) => f.feature_key === AMOUNT && f.evidence_ids.includes(amountId));
-  const amountMatches = amountRefs ? evidence.filter((item) => item.id === amountId) : [];
+  const amountRefs = capital?.feature_refs.filter((f) => f.feature_key === AMOUNT) ?? [];
+  const amountMatches = amountRefs.length === 1 && hasOnlyEvidence(amountRefs[0].evidence_ids, amountId)
+    ? evidence.filter((item) => item.id === amountId) : [];
   const amountEvidence = amountMatches.length === 1 && amountMatches[0].key === AMOUNT ? amountMatches[0] : undefined;
   const rawAmount = amountText(amountEvidence);
-  // The archived fact and its same-stock evidence must describe the same stored reading.
-  const amountFact = rawAmount === null ? undefined : capital?.facts.find((fact) =>
-    fact.evidence_ids.includes(amountId) && fact.text === AMOUNT_FACT_PREFIX + rawAmount,
-  );
+  const amountFacts = capital?.facts.filter((fact) => fact.text.startsWith(AMOUNT_FACT_PREFIX)) ?? [];
+  // Both archive references must identify only the same reading.
+  const amountFact = amountFacts.length === 1 && rawAmount !== null
+    && hasOnlyEvidence(amountFacts[0].evidence_ids, amountId)
+    && amountFacts[0].text === AMOUNT_FACT_PREFIX + rawAmount ? amountFacts[0] : undefined;
   const unitPending = capital?.gaps.some((gap) => isAmountIssue(gap, UNIT_PENDING));
   const missingAmount = amountEvidence?.value === null
     || capital?.gaps.some((gap) => isAmountIssue(gap, 'missing_input_or_warmup'));
@@ -63,9 +69,9 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
         {dimensions.map((d) => <section key={d.dimension} className="stc-sec" data-testid={`dimension-${stock.security_code}-${d.dimension}`}>
           <b>{(labelOf(DIMENSION, d.dimension) ?? '未知')}</b> <DataStatusTag status={d.data_status} /><span className="small muted"> 数据时点：{d.data_as_of === null ? '—（无来源）' : fmtTime(d.data_as_of)}</span>
           {(d.data_status === 'unavailable' || d.data_as_of === null || !d.facts.length || d.gaps.length > 0) ? <Tag color="warning" data-testid={`dimension-missing-${stock.security_code}-${d.dimension}`}>{!d.facts.length || d.data_as_of === null ? '未知/缺数据（非中性）' : '存在缺口（不代表中性）'}</Tag> : null}
-          {d.facts.length ? d.facts.map((fact, i) => <p key={i}>{factText(fact, d === capital)} {fact.evidence_ids.map((id) => <a key={id} href={`#${anchor(id)}`} aria-label={`查看六维证据 ${id}`}>[{id}]</a>)}</p>) : <p className="muted">暂无已知事实；缺数据不填0，不判定为中性。</p>}
+          {d.facts.length ? d.facts.map((fact, i) => <p key={i}>{factText(fact, d === capital)} {fact.evidence_ids.map((id, j) => <a key={`${id}-${j}`} href={`#${anchor(id)}`} aria-label={`查看六维证据 ${id}`}>[{id}]</a>)}</p>) : <p className="muted">暂无已知事实；缺数据不填0，不判定为中性。</p>}
           {d === capital && !amountFact && missingAmount ? <p>成交额 —（缺数据）</p> : null}
-          {d.feature_refs.map((f) => <div key={f.feature_key} className="small"><code>{f.feature_key}</code> · {d === capital && f.feature_key === AMOUNT ? '字段登记：' : ''}{f.status === null ? '未登记' : (labelOf(STATUS, f.status) ?? '未知')} {f.evidence_ids.map((id) => <a key={id} href={`#${anchor(id)}`}>证据 {id}</a>)}</div>)}
+          {d.feature_refs.map((f, i) => <div key={`${f.feature_key}-${i}`} className="small"><code>{f.feature_key}</code> · {d === capital && f.feature_key === AMOUNT ? '字段登记：' : ''}{f.status === null ? '未登记' : (labelOf(STATUS, f.status) ?? '未知')} {f.evidence_ids.map((id, j) => <a key={`${id}-${j}`} href={`#${anchor(id)}`}>证据 {id}</a>)}</div>)}
           {d.gaps.map((g, i) => {
             const key = `${g.key}-${i}`;
             if (d === capital && isAmountIssue(g, UNIT_PENDING)) {

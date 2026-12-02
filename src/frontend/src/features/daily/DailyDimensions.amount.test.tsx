@@ -144,3 +144,43 @@ it('金额引用属于另一股票时保留原始文字与链接，并明确证�
   expect(within(unbound).getByRole('link')).toHaveAttribute('href', '#' + within(disclosure)
     .getByTestId('dimension-evidence-' + amountId(B)).id);
 });
+
+it.each([
+  { name: '事实与字段登记都引用两股', fact: [A, B], refs: [[A, B]] },
+  { name: '只有事实引用两股', fact: [A, B], refs: [[A]] },
+  { name: '只有字段登记引用两股', fact: [A], refs: [[A, B]] },
+  { name: '事实重复引用同一编号', fact: [A, A], refs: [[A]] },
+  { name: '字段登记重复引用同一编号', fact: [A], refs: [[A, A]] },
+  { name: '出现两条同字段登记', fact: [A], refs: [[A], [B]] },
+])('$name 时不把原文升格为已关联成交额', ({ fact, refs }) => {
+  const archived = stock(A, '11.0000', [gap('f.amount')]);
+  const capital = archived.dimensions!.find((d) => d.dimension === 'capital')!;
+  capital.facts[0].evidence_ids = fact.map(amountId);
+  capital.feature_refs = refs.map((codes) => ({
+    ...capital.feature_refs[0], evidence_ids: codes.map(amountId),
+  }));
+  render(<DailyDimensions stock={archived} evidence={[reading(A, '11.0000'), reading(B, '22.0000')]} />);
+  const { capital: shown, disclosure } = open(A);
+  const unbound = within(shown).getByText('f.amount = 11.0000（成交额证据归属待核）');
+  expect(unbound).toBeVisible();
+  expect(shown).not.toHaveTextContent('成交额 11.0000');
+  expect(within(unbound).getAllByRole('link').map((link) => link.getAttribute('href')))
+    .toEqual(fact.map((code) => '#' + within(disclosure).getByTestId('dimension-evidence-' + amountId(code)).id));
+  const registrationLinks = within(shown).getAllByRole('link', { name: /^证据 / });
+  expect(registrationLinks.map((link) => link.getAttribute('href')))
+    .toEqual(refs.flat().map((code) => '#' + within(disclosure).getByTestId('dimension-evidence-' + amountId(code)).id));
+  if (fact.includes(B) || refs.flat().includes(B)) {
+    expect(within(disclosure).getByTestId('dimension-evidence-' + amountId(B))).toHaveTextContent('22.0000');
+  }
+});
+
+it('同一资金维度出现相冲突的金额事实时，双方都保留归属待核', () => {
+  const archived = stock(A, '11.0000', [gap('f.amount')]);
+  const capital = archived.dimensions!.find((d) => d.dimension === 'capital')!;
+  capital.facts.push({ ...capital.facts[0], text: 'f.amount = 22.0000' });
+  render(<DailyDimensions stock={archived} evidence={[reading(A, '11.0000')]} />);
+  const { capital: shown } = open(A);
+  expect(within(shown).getByText('f.amount = 11.0000（成交额证据归属待核）')).toBeVisible();
+  expect(within(shown).getByText('f.amount = 22.0000（成交额证据归属待核）')).toBeVisible();
+  expect(shown).not.toHaveTextContent('成交额 11.0000');
+});
