@@ -129,6 +129,10 @@ class ReadOnlyConnection:
             return Result(scalar=self.state.licence)
         if "security_listing_status_history" in text:
             return Result([])
+        if text.startswith("SELECT ops.ingest_request_log.id"):
+            return Result()
+        if text.startswith("SELECT market.quotes_snapshot.batch_id"):
+            return Result(scalar=self.state.quotes[0]._mapping["batch_id"]) if self.state.quotes else Result()
         if "quotes_snapshot" in text:
             return Result(list(self.state.quotes))
         if "daily_bars" in text:

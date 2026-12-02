@@ -18,7 +18,11 @@ function snapshotPercentage({ mode, source, eligible, observed, trading, suspend
   if (mode === 'close' && suspended != null && fitsPool(observed + suspended)) totals.add(observed + suspended);
   const [known] = totals;
   if (totals.size !== 1 || known === undefined) return '—';
-  return `${((known / eligible) * 100).toFixed(1)}%`;
+  const percentage = (known / eligible) * 100;
+  const ordinary = percentage.toFixed(1);
+  if (known === eligible || ordinary !== '100.0') return `${ordinary}%`;
+  const detailed = percentage.toFixed(2);
+  return detailed === '100.00' ? '<100%' : `${detailed}%`;
 }
 
 /** v0.2.11 §5.1：只展示响应批次，不用客户端日期或指数样本补造 basis。 */

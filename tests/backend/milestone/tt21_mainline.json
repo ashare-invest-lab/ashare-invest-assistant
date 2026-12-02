@@ -182,8 +182,12 @@
       "sha256_checksum": "76c43f6e0d7c1b4f71258d53b6d5994aad74fafa24e19b9be8be6296f149c5b9"
     },
     {
+      "migration_file": "0051_market_quote_batch_indexes.py",
+      "sha256_checksum": "3a46dc5aa1cb9a8d705d3aeef8c343b5125652858df0e842262f11daefb237c3"
+    },
+    {
       "migration_file": "0052_adj_factors.py",
-      "sha256_checksum": "787e22c36aabd3ea5fa91974aa80f9b7fd2599f6bb9ecd84166df9539184a499"
+      "sha256_checksum": "ee69178b548cac429f6ca7f3c5af84bc7c425f914781ff9accb71bbbd5beaf89"
     }
   ]
 }
