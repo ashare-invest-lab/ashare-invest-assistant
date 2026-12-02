@@ -35,10 +35,21 @@ python -B scripts/offline/tdx_price_reference.py @args5 --apply $snapshot
 ## 查看
 
 ```powershell
-python -B scripts/offline/minute_view.py --root $data --hf-sha $hf --tdx-sha $tdx `
+python -E -P -X utf8 -B scripts/offline/minute_view.py --root $data --hf-sha $hf --tdx-sha $tdx `
   --five-file (Join-Path $review "$snapshot.tdx5") --five-sha $snapshot
 ```
 
+单独复制查看器时，以下五个文件须保持相对目录结构和原始字节。
+按可信记录校验这些文件后再启动。启动路径可以与脚本目录不同。
+
+- `scripts/offline/minute_view.py`
+- `scripts/offline/tdx_price_reference.py`
+- `src/backend/app/marketdata/offline_minutes.py`
+- `src/backend/app/ingest/minute_catalog.py`
+- `config/trading_calendar.json`
+
+仍需本地数据根目录、两份已核准的分钟目录、对应行情分片和五分钟快照。
+Python 环境须提供 NumPy、PyArrow 和上海时区数据，显示图形窗口需要 Tk。
 原目录、快照摘要或日期不符即停止。未配置快照时行为不变。
 查无分钟记录时，仅快照包含的股票日可显示 5 分钟价格。不能覆盖原来源或补个别分钟。
 脚本、日历或目录字节变化后，须重新核验并核准新快照。

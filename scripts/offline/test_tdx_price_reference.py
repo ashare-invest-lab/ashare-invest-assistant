@@ -124,3 +124,89 @@ def test_refuse_partial_or_divergent_day(packet, change):
         one["v"][0] = 0
     with pytest.raises(ValueError):
         ref.prices(one, five, day)
+
+
+def test_safe_python_entry_from_minimal_copy(packet):
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root, vip, _, _ = packet
+    original = Path(view.__file__).resolve().parents[2]
+    pkg = root / "local"
+    script = "scripts/offline/minute_view.py"
+    catalog = "src/backend/app/ingest/minute_catalog.py"
+    cal = "config/trading_calendar.json"
+    partner = "scripts/offline/tdx_price_reference.py"
+    for rel in (script, partner, catalog, cal, "src/backend/app/marketdata/offline_minutes.py"):
+        dst = pkg / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original / rel, dst)
+    # Only the temporary interpreter fixture knows this fictional stock prefix.
+    with (pkg / catalog).open("a", encoding="utf8") as f:
+        f.write("\nPREFIXES['SH'].add('999')\n")
+    digests = []
+    for name, source, segment, key in [
+        (view.HF, "hf_1min", "hf_1m", "hf"),
+        (view.TDX, "tdx_local", "vipdoc_1m", "tdx"),
+    ]:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        value = "a" * 64
+        sub = name.split("/")[0] + "/checked-v1/SH/999992." + value + ".parquet"
+        path.write_text(
+            "source,code,kind,date_from,date_to,rel_path,sha256,row_count,splice_segment,generator\n"
+            f"{source},999992.SH,1m,2026-08-06,2026-08-07,{sub},{value},1,{segment},{key}-checked-v1:{value}\n"
+        )
+        digests.append(ref.sha(path.read_bytes()))
+    raw, info = ref.build(vip, root, root, ref.proof_of(ref.inputs(root, root)))
+    snap = root / "local.tdx5"
+    snap.write_bytes(raw)
+    (root / "tdx_price_reference.py").write_text("raise AssertionError('wrong directory')\n")
+    args = [
+        sys.executable,
+        "-E",
+        "-P",
+        "-X",
+        "utf8",
+        "-B",
+        str(pkg / script),
+        "--check",
+        "--root",
+        str(root),
+        "--code",
+        "999991",
+        "--day",
+        "2026-08-07",
+        "--hf-sha",
+        digests[0],
+        "--tdx-sha",
+        digests[1],
+        "--five-file",
+        str(snap),
+        "--five-sha",
+        info["sha256"],
+    ]
+
+    def invoke():
+        return subprocess.run(
+            args,
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": str(root)},
+            capture_output=True,
+            encoding="utf8",
+            timeout=15,
+        )
+
+    ok = invoke()
+    assert ok.returncode == 0, ok.stderr
+    assert json.loads(ok.stdout)["count"] == 48
+    for missing in (cal, partner):
+        (pkg / missing).unlink()
+        bad = invoke()
+        assert bad.returncode == 1 and "快照校验失败" in bad.stderr
+        assert "Traceback" not in bad.stderr
+        shutil.copyfile(original / missing, pkg / missing)

@@ -6,6 +6,8 @@ import datetime as dt
 import json
 import re
 import sys
+from functools import cache
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -17,6 +19,23 @@ HF = "hf-1min/checked-v1/catalog.csv"
 TDX = "tdx-min/checked-v1/batches/2026-08-07_2026-12-02/minute_file_catalog.csv"
 SOURCES = {"hf_1min": "HF", "tdx_local": "通达信", "tdx_5m_reference": "通达信 5 分钟价格参考"}
 LABELS = reader._LABELS
+
+
+@cache
+def _five():
+    """Load only the sibling of this trusted script, including under Python -P."""
+    file = Path(__file__).resolve().with_name("tdx_price_reference.py")
+    try:
+        if file.resolve(strict=True) != file or not file.is_file():
+            raise reader.MinuteReadError("reference_invalid")
+        spec = spec_from_file_location("tdx_price_reference", file)
+        if spec is None or spec.loader is None:
+            raise reader.MinuteReadError("reference_invalid")
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (ImportError, OSError, SyntaxError, RuntimeError):
+        raise reader.MinuteReadError("reference_invalid") from None
 
 
 def load(root, hf_sha, tdx_sha):
@@ -48,8 +67,7 @@ def query(root, entries, code, day, reference=None):
                 or result.state != "missing"
                 or any(e.source == "tdx_local" and e.code == code for e in entries)):
             raise reader.MinuteReadError("catalog_overlap")
-        from tdx_price_reference import lookup
-        return lookup(reference, code, date)
+        return _five().lookup(reference, code, date)
     return result
 
 
@@ -239,8 +257,7 @@ def main(argv=None):
         entries = load(args.root, args.hf_sha, args.tdx_sha)
         args.reference = None
         if args.five_file is not None:
-            from tdx_price_reference import load as load_prices
-            args.reference = load_prices(args.five_file, args.five_sha, args.tdx_sha, entries)
+            args.reference = _five().load(args.five_file, args.five_sha, args.tdx_sha, entries)
         if args.check:
             result = query(args.root, entries, args.code, args.day, args.reference)
             print(json.dumps(dict(state=result.state, source=result.source,
