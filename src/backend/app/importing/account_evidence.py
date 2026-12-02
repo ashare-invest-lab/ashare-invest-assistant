@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import Connection, Row, case, func, or_, select
+from sqlalchemy import Connection, Numeric, Row, and_, case, cast, func, literal, or_, select
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshots,
     cash_movements,
+    import_batches,
     import_rows,
     trades,
 )
@@ -31,6 +34,55 @@ class Cash:
 
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
+
+
+def unverified_same_time_cash(
+    account: uuid.UUID,
+    stamp: ColumnElement[dt.datetime],
+    balance: ColumnElement[Decimal],
+    now: dt.datetime,
+) -> ColumnElement[bool]:
+    """Only one visible, matching original receipt can prove a balance within the same second."""
+    m, b, r = cash_movements.c, import_batches.alias("cash_batch"), import_rows.alias("cash_row")
+    owner = select(accounts.c.user_id).where(accounts.c.id == account).scalar_subquery()
+    receipt = cash_movements.outerjoin(b, b.c.id == m.import_batch_id).outerjoin(
+        r,
+        and_(
+            r.c.batch_id == b.c.id,
+            r.c.dedup_key == m.dedup_key,
+            r.c.kind == "cash_movement",
+            r.c.status.in_(("ok", "warning")),
+        ),
+    )
+
+    def number(field: str) -> ColumnElement[Decimal]:
+        value = r.c.normalized[field].as_string()
+        return case((value.regexp_match(r"^-?[0-9]{1,20}([.][0-9]{1,4})?$"), cast(value, Numeric)))
+
+    local = func.timezone("Asia/Shanghai", stamp)
+    matched = and_(
+        b.c.user_id == owner,
+        b.c.account_id == account,
+        b.c.kind == "cash_movements",
+        b.c.status == "committed",
+        b.c.reverted_at.is_(None),
+        r.c.normalized["kind"].as_string() == m.kind,
+        r.c.normalized["occurred_on"].as_string() == func.to_char(local, "YYYY-MM-DD"),
+        r.c.normalized["occurred_time"].as_string() == func.to_char(local, "HH24:MI:SS"),
+        number("amount") == m.amount,
+        number("balance_after") == balance,
+    )
+    return (
+        select(func.count())
+        .select_from(receipt)
+        .where(
+            m.account_id == account,
+            m.occurred_at == stamp,
+            or_(m.import_batch_id.is_(None), and_(b.c.created_at <= now, b.c.committed_at <= now)),
+        )
+        .having(or_(func.count() > 1, func.count() != func.count().filter(matched)))
+        .exists()
+    )
 
 
 def read_cash(
@@ -87,8 +139,9 @@ def read_cash(
     if conn.scalar(
         select(
             select(c.id)
-            .where(c.account_id == account, c.occurred_at >= stamp, c.occurred_at <= now)
+            .where(c.account_id == account, c.occurred_at > stamp, c.occurred_at <= now)
             .exists()
+            | unverified_same_time_cash(account, literal(stamp), literal(balance), now)
         )
     ):
         return Cash(missing="资金凭据同一时点或之后存在资金流水，需更新余额。")
