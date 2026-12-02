@@ -226,6 +226,38 @@ def test_gapfill_deduplicates_and_uses_existing_consumer(world):
     assert polling(w) == 0 and counts(w) == [2, 2] and len(w.calls) == 2
 
 
+@pytest.mark.parametrize("legacy", ["intact", "changed_list", "partial_ledger", "unbounded"])
+def test_old_completed_list_holds_only_its_proven_members(world, legacy):
+    w = world
+    w.observations = [(OWNER, DAY, code) for code in CODES[:2]]
+    with w.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, window_trading_days=1,
+            batch_kind="backfill", codes=None if legacy == "unbounded" else CODES[:1],
+            now=NOW, grant_reader=lambda _: w.grant,
+        ) == 1
+        prior = conn.execute(select(outbox)).mappings().one()
+        stats = dict(conn.scalar(select(pipeline_runs.c.stats)))
+        stats.update(codes=1, missing=1)
+        if legacy == "changed_list":
+            stats["codes_filter"] = CODES[1:2]
+        if legacy == "partial_ledger":
+            stats["reserved"] = 1
+        conn.execute(update(pipeline_runs).values(stats=stats, status="partial", finished_at=NOW))
+        conn.execute(update(outbox).values(status="done", attempted_at=NOW, finished_at=NOW))
+
+    for _ in range(3):
+        polling(w)
+    expected = [CODES[1]] if legacy == "intact" else []
+    assert [path for path, _ in w.calls] == [fetcher.history_path(code) for code in expected]
+    with w.engine.connect() as conn:
+        assert list(conn.scalars(select(daily_bars.c.code))) == expected
+        assert conn.scalar(select(pipeline_runs.c.stats).where(
+            pipeline_runs.c.id == prior["pipeline_run_id"],
+        )) == stats
+    assert counts(w) == [1 + len(expected), len(expected)]
+
+
 def test_gapfill_pause_sends_zero(world):
     w = world
     w.client.set(w.key, "1")

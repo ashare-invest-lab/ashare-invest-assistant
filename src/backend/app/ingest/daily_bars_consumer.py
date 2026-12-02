@@ -523,6 +523,13 @@ def process(
                         outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
                         same_pool,
                     )).mappings().all()
+                    if auto_cell is not None:
+                        # The automatic intent has one code. Ignore only proven disjoint lists.
+                        history = [
+                            row for row in history
+                            if (scope := recovery.legacy_attempt_scope(row)) is None
+                            or auto_cell.code in scope
+                        ]
                     if manual_history:
                         # A new explicit window can repair a hole in a completed run.
                         history = [
