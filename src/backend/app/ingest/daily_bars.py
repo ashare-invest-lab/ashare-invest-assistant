@@ -244,6 +244,10 @@ class _SendChecks(TypedDict, total=False):
     before_send: Callable[[], None]
 
 
+class _TransportObserver(TypedDict, total=False):
+    on_transport: Callable[[str, dict[str, object]], None]
+
+
 class MairuiDailyBarsSource:
     """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
@@ -287,6 +291,9 @@ class MairuiDailyBarsSource:
                         "start": start.isoformat(), "end": end.isoformat(),
                     })
 
+            observer: _TransportObserver = (
+                {"on_transport": observe} if on_transport is not None else {}
+            )
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -304,7 +311,7 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **({"on_transport": observe} if on_transport is not None else {}),
+                    **observer,
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
