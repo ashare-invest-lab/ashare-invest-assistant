@@ -112,6 +112,63 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
             .where(daily_bars.c.code == CODE, daily_bars.c.trade_date == d15, daily_bars.c.adj_type == "hfq")
         ) == Decimal(44)
 
+        # 7. Existing foreign hfq row MUST NOT be overwritten even when caller owns none bar on same day.
+        d16 = dt.date(2026, 6, 16)
+        assert upsert_mairui_hfq_bar(conn, _bar(CODE, Decimal(48), d16), licence=LIC_A, seen=T10) == (
+            None, Decimal(48),
+        )
+        conn.execute(
+            insert(daily_bars).values(
+                code=CODE, trade_date=d16, adj_type="none", close=Decimal(13),
+                source="mairui", source_licence_id=LIC_B, fetched_at=T11,
+            )
+        )
+        before_hfq = dict(
+            conn.execute(
+                select(daily_bars).where(
+                    daily_bars.c.code == CODE, daily_bars.c.trade_date == d16, daily_bars.c.adj_type == "hfq"
+                )
+            ).mappings().one()
+        )
+        assert upsert_mairui_hfq_bar(conn, _bar(CODE, Decimal(52), d16), licence=LIC_B, seen=T12) == (
+            None, None,
+        )
+        after_hfq = dict(
+            conn.execute(
+                select(daily_bars).where(
+                    daily_bars.c.code == CODE, daily_bars.c.trade_date == d16, daily_bars.c.adj_type == "hfq"
+                )
+            ).mappings().one()
+        )
+        assert after_hfq == before_hfq
+
+        # 8. SQL ON CONFLICT WHERE guard itself blocks foreign overwrite even if pre-SELECT saw no row.
+        class _RaceConn:
+            def __init__(self, inner) -> None:
+                self._inner, self._calls = inner, 0
+
+            def execute(self, stmt, *args, **kwargs):
+                self._calls += 1
+                if self._calls == 2:
+                    class _Empty:
+                        def one_or_none(self):
+                            return None
+
+                    return _Empty()
+                return self._inner.execute(stmt, *args, **kwargs)
+
+        assert upsert_mairui_hfq_bar(
+            _RaceConn(conn), _bar(CODE, Decimal(52), d16), licence=LIC_B, seen=T12  # type: ignore[arg-type]
+        ) == (None, None)
+        after_race = dict(
+            conn.execute(
+                select(daily_bars).where(
+                    daily_bars.c.code == CODE, daily_bars.c.trade_date == d16, daily_bars.c.adj_type == "hfq"
+                )
+            ).mappings().one()
+        )
+        assert after_race == before_hfq
+
 
 def test_horizon_keeps_mairui_jnfh_disabled_and_original_sources_intact() -> None:
     """1433 S2-1 boundary: without whole-package verifier, Horizon keeps mairui_jnfh disabled."""

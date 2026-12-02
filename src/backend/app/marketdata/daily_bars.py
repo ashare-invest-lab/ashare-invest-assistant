@@ -439,10 +439,14 @@ def upsert_mairui_hfq_bar(
     if unadjusted and unadjusted.source_licence_id != licence:
         return None, None
     latest = conn.execute(
-        select(b.source_licence_id, b.fetched_at).where(key, b.adj_type == "hfq").with_for_update()
+        select(b.source, b.source_licence_id, b.fetched_at)
+        .where(key, b.adj_type == "hfq")
+        .with_for_update()
     ).one_or_none()
     if latest and (
-        latest.fetched_at > seen or (latest.source_licence_id != licence and unadjusted is None)
+        latest.source != "mairui"
+        or latest.source_licence_id != licence
+        or latest.fetched_at > seen
     ):
         return None, None
     fields = dict(
@@ -453,10 +457,16 @@ def upsert_mairui_hfq_bar(
         pg_insert(daily_bars)
         .values(fields)
         .on_conflict_do_update(
-            index_elements=list(keys), set_={k: v for k, v in fields.items() if k not in keys}
+            index_elements=list(keys),
+            set_={k: v for k, v in fields.items() if k not in keys},
+            where=(b.source == "mairui")
+            & (b.source_licence_id == licence)
+            & (b.fetched_at <= seen),
         )
         .returning(b.close)
-    ).scalar_one()
+    ).scalar_one_or_none()
+    if hfq is None:
+        return None, None
     raw = unadjusted.close if unadjusted and unadjusted.fetched_at <= seen else None
     return raw, hfq
 
