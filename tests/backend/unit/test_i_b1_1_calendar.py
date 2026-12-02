@@ -18,7 +18,8 @@ from unittest.mock import Mock
 
 import pytest
 from app.db.tables.market import raw_payloads, trading_calendar
-from app.ingest import egress, trading_calendar as calendar_ingest
+from app.ingest import egress
+from app.ingest import trading_calendar as calendar_ingest
 from app.ingest.upstream import Signal
 from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.engine import make_url
@@ -65,9 +66,11 @@ def engine():
             )
             hashes = [
                 hashlib.sha256(str(year).encode("ascii")).hexdigest()
-                for year in (*YEARS, NEXT_YEAR)
+                for year in (*YEARS, NEXT_YEAR, EMPTY_YEAR)
             ]
-            conn.execute(delete(raw_payloads).where(raw_payloads.c.params_hash.in_(hashes)))
+            conn.execute(
+                delete(raw_payloads).where(raw_payloads.c.params_hash.in_(hashes))
+            )
         eng.dispose()
 
 
@@ -91,7 +94,9 @@ def _fake_egress(monkeypatch: pytest.MonkeyPatch, bodies: dict[int, list[str]]):
     core.next_call.side_effect = lambda _: SimpleNamespace(
         licence_id=LICENCE_ID, item=core.submit.call_args.args[-1]
     )
-    core.licences = {LICENCE_ID: SimpleNamespace(bucket=SimpleNamespace(per_minute=100))}
+    core.licences = {
+        LICENCE_ID: SimpleNamespace(bucket=SimpleNamespace(per_minute=100))
+    }
     core.cfg = SimpleNamespace(
         shared_per_minute=100,
         history_full_per_minute=60,
@@ -132,7 +137,10 @@ def _collect(engine, monkeypatch, bodies, years, *, now=NOW):
 
 
 def _count(conn, where) -> int:
-    return int(conn.scalar(select(func.count()).select_from(trading_calendar).where(where)) or 0)
+    return int(
+        conn.scalar(select(func.count()).select_from(trading_calendar).where(where))
+        or 0
+    )
 
 
 def test_three_year_fixture_counts(engine, monkeypatch):
@@ -144,10 +152,16 @@ def test_three_year_fixture_counts(engine, monkeypatch):
             start, end = dt.date(year, 1, 1), dt.date(year, 12, 31)
             between = trading_calendar.c.date.between(start, end)
             assert _count(conn, between) == (end - start).days + 1
-            assert _count(conn, between & trading_calendar.c.is_open.is_(True)) == len(BODIES[year])
+            assert _count(conn, between & trading_calendar.c.is_open.is_(True)) == len(
+                BODIES[year]
+            )
         sources = conn.scalars(
             select(trading_calendar.c.source)
-            .where(trading_calendar.c.date.between(dt.date(2091, 1, 1), dt.date(2093, 12, 31)))
+            .where(
+                trading_calendar.c.date.between(
+                    dt.date(2091, 1, 1), dt.date(2093, 12, 31)
+                )
+            )
             .distinct()
         ).all()
         assert sources == ["mairui"]
@@ -186,7 +200,11 @@ def test_repeat_collection_keeps_first_seen_at(engine, monkeypatch):
                 select(
                     trading_calendar.c.date,
                     trading_calendar.c.first_seen_at,
-                ).where(trading_calendar.c.date.between(dt.date(2093, 1, 1), dt.date(2093, 12, 31)))
+                ).where(
+                    trading_calendar.c.date.between(
+                        dt.date(2093, 1, 1), dt.date(2093, 12, 31)
+                    )
+                )
             )
         }
     _collect(engine, monkeypatch, BODIES, (2093,))
@@ -197,13 +215,18 @@ def test_repeat_collection_keeps_first_seen_at(engine, monkeypatch):
                 trading_calendar.c.first_seen_at,
                 trading_calendar.c.is_open,
             )
-            .where(trading_calendar.c.date.between(dt.date(2093, 1, 1), dt.date(2093, 12, 31)))
+            .where(
+                trading_calendar.c.date.between(
+                    dt.date(2093, 1, 1), dt.date(2093, 12, 31)
+                )
+            )
             .order_by(trading_calendar.c.date)
         ).all()
         assert len(rows) == 365
         assert {row.date: row.first_seen_at for row in rows} == before
         assert [row.date for row in rows if row.is_open] == [
-            dt.date.fromisoformat(f"{value[:4]}-{value[4:6]}-{value[6:]}") for value in BODIES[2093]
+            dt.date.fromisoformat(f"{value[:4]}-{value[4:6]}-{value[6:]}")
+            for value in BODIES[2093]
         ]
         raw_count = conn.scalar(
             select(func.count())
@@ -225,7 +248,11 @@ def test_revision_updates_first_seen_at_and_keeps_raw_versions(engine, monkeypat
                     trading_calendar.c.date,
                     trading_calendar.c.is_open,
                     trading_calendar.c.first_seen_at,
-                ).where(trading_calendar.c.date.between(dt.date(2093, 1, 1), dt.date(2093, 12, 31)))
+                ).where(
+                    trading_calendar.c.date.between(
+                        dt.date(2093, 1, 1), dt.date(2093, 12, 31)
+                    )
+                )
             )
         }
         assert rows[dt.date(2093, 1, 2)].first_seen_at == NOW
@@ -246,10 +273,15 @@ def test_year_path_and_parser_reject_invalid_inputs() -> None:
         calendar_ingest.year_path(20951)
     with pytest.raises(ValueError):
         calendar_ingest.year_path("2026")  # type: ignore[arg-type]
-    assert calendar_ingest.parse_open_days({"data": ["20910102"]}, year=2091) == [
-        dt.date(2091, 1, 2)
-    ]
-    for bad in ({"x": 1}, "20910102", ["2091-01-02"], ["20910230"], ["20920102"]):
+    for bad in (
+        {"data": ["20910102"]},
+        {"error": "bad", "data": ["20910102"]},
+        {"x": 1},
+        "20910102",
+        ["2091-01-02"],
+        ["20910230"],
+        ["20920102"],
+    ):
         with pytest.raises(calendar_ingest.CalendarPayloadError):
             calendar_ingest.parse_open_days(bad, year=2091)
 
@@ -259,7 +291,9 @@ def test_collect_year_uses_direct_egress_when_sender_is_none(engine, monkeypatch
 
     def fake_get(**kwargs: object) -> egress.EgressResult:
         calls.append(kwargs)
-        return egress.EgressResult(status=200, body=[], signal=Signal.OK, transitions=[])
+        return egress.EgressResult(
+            status=200, body=[], signal=Signal.OK, transitions=[]
+        )
 
     monkeypatch.setattr(egress, "mairui_get", fake_get)
     result = calendar_ingest.collect_year(
@@ -305,7 +339,13 @@ def test_collect_year_raises_on_non_ok(engine, monkeypatch):
 def test_collect_years_rejects_empty_list(engine) -> None:
     with pytest.raises(ValueError):
         calendar_ingest.collect_years(
-            engine, [], lease=None, core=None, licence_id=LICENCE_ID, user_id=USER_ID, secret=""
+            engine,
+            [],
+            lease=None,
+            core=None,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            secret="",
         )
 
 
@@ -361,7 +401,9 @@ def test_task_wrapper_rejects_missing_lease(engine, monkeypatch):
     ],
 )
 def test_p2_yield_is_deferred_without_side_effects(engine, monkeypatch, code):
-    until = NOW + dt.timedelta(minutes=5) if code != "shared_limiter_unavailable" else None
+    until = (
+        NOW + dt.timedelta(minutes=5) if code != "shared_limiter_unavailable" else None
+    )
     sent: list[object] = []
     calls: list[dict[str, object]] = []
 
@@ -374,9 +416,15 @@ def test_p2_yield_is_deferred_without_side_effects(engine, monkeypatch, code):
         before = conn.execute(
             select(func.count())
             .select_from(trading_calendar)
-            .where(trading_calendar.c.date.between(dt.date(2096, 1, 1), dt.date(2096, 12, 31)))
+            .where(
+                trading_calendar.c.date.between(
+                    dt.date(2096, 1, 1), dt.date(2096, 12, 31)
+                )
+            )
         ).scalar_one()
-        before_raw = conn.execute(select(func.count()).select_from(raw_payloads)).scalar_one()
+        before_raw = conn.execute(
+            select(func.count()).select_from(raw_payloads)
+        ).scalar_one()
     result = calendar_ingest.collect_year(
         engine,
         2096,
@@ -397,7 +445,196 @@ def test_p2_yield_is_deferred_without_side_effects(engine, monkeypatch, code):
         after = conn.execute(
             select(func.count())
             .select_from(trading_calendar)
-            .where(trading_calendar.c.date.between(dt.date(2096, 1, 1), dt.date(2096, 12, 31)))
+            .where(
+                trading_calendar.c.date.between(
+                    dt.date(2096, 1, 1), dt.date(2096, 12, 31)
+                )
+            )
         ).scalar_one()
-        after_raw = conn.execute(select(func.count()).select_from(raw_payloads)).scalar_one()
+        after_raw = conn.execute(
+            select(func.count()).select_from(raw_payloads)
+        ).scalar_one()
     assert (after, after_raw) == (before, before_raw)
+
+
+def test_200_business_error_object_is_rejected_without_calendar_change(
+    engine, monkeypatch
+):
+    _collect(engine, monkeypatch, BODIES, (2091,))
+    with engine.connect() as conn:
+        before = {
+            row.date: (row.is_open, row.first_seen_at)
+            for row in conn.execute(
+                select(
+                    trading_calendar.c.date,
+                    trading_calendar.c.is_open,
+                    trading_calendar.c.first_seen_at,
+                ).where(
+                    trading_calendar.c.date.between(
+                        dt.date(2091, 1, 1), dt.date(2091, 12, 31)
+                    )
+                )
+            )
+        }
+
+    def fake_get(**_kwargs: object) -> egress.EgressResult:
+        return egress.EgressResult(
+            status=200,
+            body={"error": "business failure", "data": ["20910102"]},
+            signal=Signal.CLIENT_ERROR,
+            transitions=[],
+        )
+
+    monkeypatch.setattr(egress, "mairui_get", fake_get)
+    with pytest.raises(calendar_ingest.CalendarIngestError):
+        calendar_ingest.collect_year(
+            engine,
+            2091,
+            lease=None,
+            core=None,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+    with engine.connect() as conn:
+        after = {
+            row.date: (row.is_open, row.first_seen_at)
+            for row in conn.execute(
+                select(
+                    trading_calendar.c.date,
+                    trading_calendar.c.is_open,
+                    trading_calendar.c.first_seen_at,
+                ).where(
+                    trading_calendar.c.date.between(
+                        dt.date(2091, 1, 1), dt.date(2091, 12, 31)
+                    )
+                )
+            )
+        }
+    assert after == before
+    assert after[dt.date(2091, 1, 3)][0] is True
+
+
+def test_plain_404_stores_only_safe_receipt(engine, monkeypatch):
+    marker = "synthetic-credential-echo"
+
+    def fake_get(**_kwargs: object) -> egress.EgressResult:
+        return egress.EgressResult(
+            status=404,
+            body={"echo": marker, "error": marker},
+            signal=Signal.CLIENT_ERROR,
+            transitions=[],
+        )
+
+    monkeypatch.setattr(egress, "mairui_get", fake_get)
+    result = calendar_ingest.collect_year(
+        engine,
+        EMPTY_YEAR,
+        lease=None,
+        core=None,
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        secret="",
+        clock=lambda: NOW,
+        sender=None,
+        stop=Path("/nonexistent/STOP"),
+        halt=Path("/nonexistent/HALT"),
+    )
+    assert result.status == "unpublished"
+    with engine.connect() as conn:
+        body = conn.scalar(
+            select(raw_payloads.c.body).where(
+                raw_payloads.c.params_hash
+                == hashlib.sha256(str(EMPTY_YEAR).encode("ascii")).hexdigest()
+            )
+        )
+    assert body == {"status": 404, "unpublished": True}
+    assert marker not in str(body)
+
+
+@pytest.mark.parametrize("signal", [Signal.IP_LIMITED, Signal.INVALID, Signal.QUOTA])
+def test_404_with_limiter_auth_or_quota_signal_is_not_unpublished(
+    engine, monkeypatch, signal
+):
+    def fake_get(**_kwargs: object) -> egress.EgressResult:
+        return egress.EgressResult(status=404, body=None, signal=signal, transitions=[])
+
+    monkeypatch.setattr(egress, "mairui_get", fake_get)
+    with pytest.raises(calendar_ingest.CalendarIngestError):
+        calendar_ingest.collect_year(
+            engine,
+            EMPTY_YEAR,
+            lease=None,
+            core=None,
+            licence_id=LICENCE_ID,
+            user_id=USER_ID,
+            secret="",
+            clock=lambda: NOW,
+            sender=None,
+            stop=Path("/nonexistent/STOP"),
+            halt=Path("/nonexistent/HALT"),
+        )
+    with engine.connect() as conn:
+        count = conn.scalar(
+            select(func.count())
+            .select_from(raw_payloads)
+            .where(
+                raw_payloads.c.params_hash
+                == hashlib.sha256(str(EMPTY_YEAR).encode("ascii")).hexdigest()
+            )
+        )
+    assert count == 0
+
+
+def test_first_deferred_year_releases_lease_and_keeps_remaining(engine, monkeypatch):
+    calls: list[int] = []
+    until = NOW + dt.timedelta(minutes=5)
+
+    def fake_collect(_engine, year, **_kwargs):
+        calls.append(year)
+        return calendar_ingest.YearResult(year, "deferred", 0, 0, retry_at=until)
+
+    monkeypatch.setattr(calendar_ingest, "collect_year", fake_collect)
+    out = calendar_ingest.task(
+        engine,
+        [2091, 2092, 2093],
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        core=None,
+        clock=lambda: NOW,
+        sender=lambda *a, **k: (200, []),
+        secret_loader=lambda _engine, _licence: "fixture",
+    )
+    assert calls == [2091]
+    assert len(out) == 1 and out[0].remaining_years == (2092, 2093)
+    assert out[0].retry_at == until
+    with egress.single_egress(engine) as lease:
+        assert lease is not None
+
+
+def test_task_completes_normal_three_years_and_releases_lease(engine, monkeypatch):
+    calls: list[int] = []
+
+    def fake_collect(_engine, year, **_kwargs):
+        calls.append(year)
+        return calendar_ingest.YearResult(year, "written", 1, 365)
+
+    monkeypatch.setattr(calendar_ingest, "collect_year", fake_collect)
+    out = calendar_ingest.task(
+        engine,
+        [2091, 2092, 2093],
+        licence_id=LICENCE_ID,
+        user_id=USER_ID,
+        core=None,
+        clock=lambda: NOW,
+        sender=lambda *a, **k: (200, []),
+        secret_loader=lambda _engine, _licence: "fixture",
+    )
+    assert calls == [2091, 2092, 2093]
+    assert [r.status for r in out] == ["written", "written", "written"]
+    with egress.single_egress(engine) as lease:
+        assert lease is not None

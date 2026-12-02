@@ -26,7 +26,7 @@ import json
 import re
 import uuid
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
@@ -72,6 +72,7 @@ class YearResult:
     open_days: int
     written_days: int
     retry_at: dt.datetime | None = None
+    remaining_years: tuple[int, ...] = ()
 
 
 def year_path(year: int) -> str:
@@ -88,8 +89,6 @@ def parse_open_days(body: object, *, year: int) -> list[dt.date]:
     :class:`CalendarPayloadError`; dates outside ``year`` are rejected so a wrong
     response can never rewrite another year.
     """
-    if isinstance(body, dict) and isinstance(body.get("data"), list):
-        body = body["data"]
     if not isinstance(body, list):
         raise CalendarPayloadError("trading-calendar body must be a JSON array")
     days: set[dt.date] = set()
@@ -279,8 +278,20 @@ def collect_year(
         raise
     now = clock()
     if result.status == 404:
+        if result.signal is not Signal.CLIENT_ERROR:
+            raise CalendarIngestError(
+                f"trading-calendar year {year} 404 carries {result.signal.value}"
+            )
+        # A plain 404 is "not published yet".  The upstream body is not trusted
+        # here (it can echo credentials), so persist only a fixed safe receipt.
         with engine.begin() as conn:
-            store_raw_payload(conn, year=year, status=result.status, body=result.body, now=now)
+            store_raw_payload(
+                conn,
+                year=year,
+                status=result.status,
+                body={"status": 404, "unpublished": True},
+                now=now,
+            )
         return YearResult(year=year, status="unpublished", open_days=0, written_days=0)
     if result.status != 200 or result.signal is not Signal.OK:
         raise CalendarIngestError(
@@ -317,8 +328,9 @@ def collect_years(
     unique = sorted({int(year) for year in years})
     for year in unique:
         year_path(year)
-    return [
-        collect_year(
+    results: list[YearResult] = []
+    for index, year in enumerate(unique):
+        result = collect_year(
             engine,
             year,
             lease=lease,
@@ -331,8 +343,11 @@ def collect_years(
             stop=stop,
             halt=halt,
         )
-        for year in unique
-    ]
+        results.append(result)
+        if result.status == "deferred":
+            results[-1] = replace(result, remaining_years=tuple(unique[index + 1 :]))
+            break
+    return results
 
 
 def rolling_years(now: dt.datetime) -> list[int]:
