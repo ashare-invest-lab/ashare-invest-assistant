@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
+import pytest
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars as bars
 from app.ingest import daily_bars_consumer as consumer
@@ -79,3 +80,57 @@ def test_network_classification_survives_two_segments(wire_world, monkeypatch): 
         resumed_row["error_code"],
         resumed_row["stats"].get("response", {}).get("classification"),
     ) == ("daily_bars_network", "network")
+
+
+def _run_first_page(world, monkeypatch, fake):
+    monkeypatch.setattr(egress, "mairui_get", fake)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: world.core)
+    monkeypatch.setattr(bars, "history_path", lambda code: f"/synthetic/{code}/")
+    source = bars.MairuiDailyBarsSource(secret_loader=lambda *_: "synthetic")
+    item = c2.queue(world, seq=0, kind="backfill")
+    outcome = c2.process(world, item, transport=source)
+    with world.engine.connect() as conn:
+        row = conn.execute(consumer.ITEMS.where(consumer.outbox.c.id == item)).mappings().one()
+    return outcome, row
+
+
+def test_pre_send_network_is_not_uncertain(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    def fake_egress(**_kwargs):
+        return egress.EgressResult(0, None, Signal.NETWORK, [])
+    outcome, row = _run_first_page(world, monkeypatch, fake_egress)
+    assert outcome == "delayed"
+    assert "network_result" not in row["stats"]
+
+
+@pytest.mark.parametrize("token", ["uncertain_network_result", "transport_or_response_failed_no_retry"])
+def test_wire_network_tokens_are_preserved(wire_world, monkeypatch, token):  # noqa: F811
+    world = wire_world
+    calls = []
+    def fake_egress(**kwargs):
+        calls.append(1)
+        kwargs["before_send"]()
+        raise egress.WireNetworkError(token)
+    outcome, row = _run_first_page(world, monkeypatch, fake_egress)
+    assert outcome == "halted"
+    assert (row["error_code"], row["stats"]["response"]["classification"]) == (
+        "daily_bars_network", "network"
+    )
+    assert row["stats"]["response"]["network_result"] == token
+    assert calls == [1]
+
+
+def test_halted_resumed_page_does_not_send_again(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    calls = []
+    def fake_egress(**kwargs):
+        calls.append(1)
+        kwargs["before_send"]()
+        raise egress.WireNetworkError("uncertain_network_result")
+    outcome, row = _run_first_page(world, monkeypatch, fake_egress)
+    assert outcome == "halted"
+    assert (world.root / "HALTED").exists()
+    assert len(calls) == 1
+    again = c2.process(world, row["id"], transport=bars.MairuiDailyBarsSource(
+        secret_loader=lambda *_: "synthetic"))
+    assert len(calls) == 1 and again in {"halted", "noop"}

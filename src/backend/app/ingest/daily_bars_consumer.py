@@ -647,10 +647,20 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
-            except (WireNetworkError, ConnectionError, TimeoutError):
+            except WireNetworkError as exc:
                 if approval is None:
                     raise
-                # Preserve the uncertain charge without installing a durable HALT.
+                # Preserve the uncertain charge and fixed transport token without
+                # installing a durable HALT.
+                audit["network_result"] = str(exc)
+                if isinstance(audit.get("response"), dict):
+                    audit["response"]["network_result"] = str(exc)
+                raise fetcher.ResponseStopError(
+                    0, Signal.NETWORK, None, str(exc)
+                ) from None
+            except (ConnectionError, TimeoutError):
+                if approval is None:
+                    raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 if exc.code in {
