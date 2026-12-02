@@ -27,6 +27,7 @@ from sqlalchemy.engine import Connection, Engine
 from app.bj_offline_volume import CodeReject, _decimal, _is_suspended, _trade_date, market_of
 from app.common.errors import AppError
 from app.ingest import daily_lists, egress, runtime
+from app.ingest.daily_bars_multiday import MAX_PAGE_DAYS
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, window_days
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
@@ -125,7 +126,7 @@ def validate_backfill_universe(
 ) -> None:
     if universe == "multiday_history":
         if (not capped_list or batch_kind != "backfill" or type(window_trading_days) is not int
-                or not 1 <= window_trading_days <= 8 or not codes or len(codes) != 1):
+                or not 1 <= window_trading_days <= MAX_PAGE_DAYS or not codes or len(codes) != 1):
             raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
         history_path(codes[0])
         return

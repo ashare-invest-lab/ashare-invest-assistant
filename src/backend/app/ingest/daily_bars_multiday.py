@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 # Request-window assumption; the provider does not publish a per-response row limit.
 DEFAULT_PAGE_DAYS = 8
+# Local opt-in limit, not a verified provider capacity.
+MAX_PAGE_DAYS = 10
 MAX_CALLS_PER_TAG = 500
 
 
@@ -47,7 +49,7 @@ class MultidayBatch:
             raise DailyBarsPlanError("daily_bars_multiday_tag_invalid")
         if type(self.max_calls) is not int or not 1 <= self.max_calls <= MAX_CALLS_PER_TAG:
             raise DailyBarsPlanError("daily_bars_multiday_cap_invalid")
-        if type(self.page_days) is not int or not 1 <= self.page_days <= DEFAULT_PAGE_DAYS:
+        if type(self.page_days) is not int or not 1 <= self.page_days <= MAX_PAGE_DAYS:
             raise DailyBarsPlanError("daily_bars_history_page_size_unverified")
 
 
@@ -289,7 +291,7 @@ def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) ->
     expected = (f"{owner}:{day}:{len(days)}:backfill:0{codes_key([code])}"
                 f":universe=multiday_history:d={local:%Y%m%d}:md={scope}:{sessions}:{days[0]}"
                 f":limit={batch.max_calls}:call_cap={batch.tag}")
-    if (item["idempotency_key"] != expected or not 1 <= len(days) <= DEFAULT_PAGE_DAYS
+    if (item["idempotency_key"] != expected or not 1 <= len(days) <= MAX_PAGE_DAYS
             or first != str(days[0]) or session_digest(days) != sessions
             or open_days(conn, days[0], day) != days
             or missing_days(conn, code, days[0], day) != set(days)):
