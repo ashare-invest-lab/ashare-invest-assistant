@@ -813,6 +813,41 @@ Index(
 )
 
 # T-B133 / 0034：只存通达信 .lc5 历史；以后的 5 分钟线读取时由 1 分钟聚合（intraday-bars §2.2）。
+minute_opening_auctions = Table(
+    "minute_opening_auctions",
+    metadata,
+    txt("code", nullable=False),
+    ts("ts", nullable=False),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id", nullable=False),
+    ts("fetched_at", nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    txt("content_fingerprint", nullable=False),
+    boolean("is_final", nullable=False),
+    money("open", nullable=False),
+    money("high", nullable=False),
+    money("low", nullable=False),
+    money("close", nullable=False),
+    money("volume"),
+    money("amount"),
+    ForeignKeyConstraint(
+        ["source_licence_id"], ["app.user_data_licences.id"], ondelete="CASCADE",
+    ),
+    PrimaryKeyConstraint("code", "ts", "source", "source_licence_id", "revision"),
+    UniqueConstraint(
+        "code", "ts", "source", "source_licence_id", "content_fingerprint",
+        name="uq_minute_opening_auction_fingerprint",
+    ),
+    one_of("source", ["mairui"]),
+    CheckConstraint("revision >= 0", name="revision_nonnegative"),
+    CheckConstraint("NOT is_final", name="finality_unverified"),
+    CheckConstraint(
+        "CAST(ts AT TIME ZONE 'Asia/Shanghai' AS time) = TIME '09:30:00'",
+        name="opening_timestamp",
+    ),
+    schema=MARKET,
+)
+
 minute5_bars = Table(
     "minute5_bars",
     metadata,

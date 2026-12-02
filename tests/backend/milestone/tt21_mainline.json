@@ -1,7 +1,7 @@
 {
   "baseline": "18e27b3aadc3bd3fb21e829f1a97c25498cbf0d2",
   "main_migration_baseline": "465e02046fa8d971897603742497444f884e89a2",
-  "expected_head": "0052",
+  "expected_head": "min_opening_auction_local",
   "previous_baseline": "6190fbb17057094843e22d2e7a7935c9a270c770",
   "purpose": "PR141 be/T-B143 candidate 18e27b3 adds 0036 after the previously pinned 0035 graph. Pin the complete candidate migration graph for T-T81c; this does not assert PR141 is merged. main_migration_baseline retains the historical main reference. Updating requires a new reviewed manifest commit.",
   "migrations": [
@@ -188,6 +188,10 @@
     {
       "migration_file": "0052_adj_factors.py",
       "sha256_checksum": "ee69178b548cac429f6ca7f3c5af84bc7c425f914781ff9accb71bbbd5beaf89"
+    },
+    {
+      "migration_file": "min_opening_auction_local.py",
+      "sha256_checksum": "f19ba81c42e1b663040f0a65673c3a7c7aea80ed1c340724c029f493b6afec40"
     }
   ]
 }
