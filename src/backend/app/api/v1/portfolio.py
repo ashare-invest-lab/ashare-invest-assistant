@@ -468,7 +468,7 @@ def build_portfolio(
         for part in parts:
             if bar is not None and bar.close > 0:
                 price = bar.close
-                stamp = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
+                stamp: dt.datetime | None = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
             else:
                 price, stamp = (part.price, part.price_at) if stype else (None, None)
             if price is not None and price > 0:
