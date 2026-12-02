@@ -55,7 +55,22 @@ _S1_REVIEW_NEGATIVES = [
     _s1_url("www", "/news/private/" + "FAKE-" * 3 + "FAKE"),
 ]
 
+_LEAD_R4_PUBLIC = _s1_url("www", "/news/some-slug-1234567890")
+_LEAD_R4_BLOCKED = [
+    "https://evil.example?next=" + _LEAD_R4_PUBLIC,
+    "https://evil.example#" + _LEAD_R4_PUBLIC,
+    "//evil.example?u=" + _LEAD_R4_PUBLIC,
+    "https://evil.example:443?" + _LEAD_R4_PUBLIC,
+    "evil.example?u=" + _LEAD_R4_PUBLIC,
+    "See https://evil.example?u=" + _LEAD_R4_PUBLIC + ".",
+]
+
 _S1_NEWS_CASES = [
+    *((line, True) for line in _LEAD_R4_BLOCKED),
+    ("https://evil.example/redirect?u=" + _LEAD_R4_PUBLIC, True),
+    (_LEAD_R4_PUBLIC, False),
+    (_LEAD_R4_PUBLIC.removeprefix("https://"), False),
+    ("(" + _LEAD_R4_PUBLIC + ")", False),
     (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/"), False),
     (
         _s1_url("www", "/news/history-full-minute-kline-pro-20260821/")

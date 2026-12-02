@@ -98,7 +98,7 @@ LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
         "S1",
         BLOCK,
         re.compile(
-            r"(?i)[(\[<\"'`]?(?:(?:https?://)?(?:[a-z0-9-]+\.)*[a-z0-9-]+/\S*?)?"
+            r"(?i)[(\[<\"'`]?(?:(?:(?:https?:)?//)?(?:[a-z0-9-]+\.)*[a-z0-9-]+(?::\d+)?[/?#]\S*?)?"
             r"(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com(?:\.[a-z0-9-]+)*)"
             r"/\S+/[A-Za-z0-9-]{16,}\S*(?:\s|$)",
             A,
