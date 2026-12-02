@@ -88,7 +88,8 @@ def seed(
     fetched_at: dt.datetime | None = None,
     *,
     licence: UUID = LICENCE_A,
-    suspended: bool = False,
+    source: str = "mairui",
+    suspended: bool | None = False,
     close: int | None = 12,
     pre_close: int | None = 11,
 ) -> None:
@@ -98,7 +99,7 @@ def seed(
             code=code,
             trade_date=day,
             adj_type="none",
-            source="mairui",
+            source=source,
             source_licence_id=licence,
             fetched_at=fetched_at if fetched_at is not None else at(day),
             is_suspended=suspended,
@@ -258,6 +259,43 @@ def test_exact_day_requires_equality_final_cutoff_and_visibility(pg: Connection)
 
     assert code_dates(rows) == [(CODE_A, NOV_12)]
     assert rows[0]["fetched_at"] == as_of
+
+
+def test_exact_day_includes_suspended_but_excludes_unknown_status(pg: Connection) -> None:
+    suspended_code, unknown_code, other_licence_code, other_source_code, early_code = (
+        "999991.SH",
+        "999992.SH",
+        "999993.SH",
+        "999994.SH",
+        "999995.SH",
+    )
+    as_of = at(DAY, 17, 10)
+    seed(pg, suspended_code, DAY, as_of, suspended=True)
+    seed(pg, unknown_code, DAY, as_of, suspended=None)
+    seed(pg, other_licence_code, DAY, as_of, licence=LICENCE_B)
+    seed(pg, other_source_code, DAY, as_of, source="fake")
+    seed(pg, early_code, DAY, at(DAY, 17, 9, 59))
+
+    rows = read(
+        pg,
+        (suspended_code, unknown_code, other_licence_code, other_source_code, early_code),
+        as_of=as_of,
+        exact_day=True,
+    )
+
+    assert code_dates(rows) == [(suspended_code, DAY)]
+    assert rows[0]["is_suspended"] is True
+
+
+def test_fallback_suspended_rows_neither_qualify_a_day_nor_return(pg: Connection) -> None:
+    active_code, suspended_code = "999991.SH", "999992.SH"
+    seed(pg, active_code, NOV_11)
+    seed(pg, suspended_code, NOV_11, suspended=True)
+    seed(pg, suspended_code, NOV_12, suspended=True)
+
+    rows = read(pg, (active_code, suspended_code), exact_day=False)
+
+    assert code_dates(rows) == [(active_code, NOV_11)]
 
 
 def test_fallback_reaches_final_day_after_twelve_nonfinal_days(
