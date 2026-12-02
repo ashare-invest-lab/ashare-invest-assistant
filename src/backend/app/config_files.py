@@ -268,7 +268,7 @@ class IngestLicences(_Strict):
     cross_licence_scheduling: Literal["drr"]
     drr_quantum: PosInt
     breaker: IngestLicenceBreaker
-    ip_limited_pause_s: PosInt
+    ip_limited_pause_s: PosInt = 120
     ip_limited_escalate: IngestIpLimitedEscalate
     quota_resume_at: Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
     expiry_reminder_days: Annotated[list[PosInt], Field(min_length=1)]
