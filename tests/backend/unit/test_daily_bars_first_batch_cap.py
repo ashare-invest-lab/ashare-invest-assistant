@@ -341,6 +341,75 @@ def _maintain(world, target, *flags):
     )
 
 
+@pytest.mark.parametrize("case", ["disjoint", "reserved", "incomplete"])
+def test_new_capped_list_after_clearing_an_uncertain_page(first_batch, capsys, case):
+    world = first_batch
+    install_halt_clear(world.engine)
+    with world.engine.begin() as conn:
+        intents.enqueue(
+            conn, trade_date=DAY, batch_kind="backfill", window_trading_days=1,
+            codes=CODES[:2], universe="listed_sh_sz", now=NOW,
+            call_cap={"tag": "PRIOR", "max_calls": 2}, grant_reader=lambda _: world.grant,
+        )
+
+    def interrupted(code, start, end):
+        world.calls.append((code, start, end))
+        raise egress.WireNetworkError("uncertain_network_result")
+
+    old, = _rows(world)
+    args = {**_args(world), "transport": interrupted}
+    assert consumer.process(world.engine, old.id, **args) == "halted"
+    uncertain, = _rows(world)
+    assert (uncertain.stats["reserved"], uncertain.stats["settled"]) == (1, 0)
+    assert _tick(world) == 0
+    (world.root / "HALTED").rename(world.root / "halt-backup")
+    assert _maintain(world, old.id, "--apply", "--expect-frozen", "0") == 0
+    if case == "incomplete":
+        with world.engine.begin() as conn:
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == old.pipeline_run_id)
+                         .values(stats={**uncertain.stats, "plan": uncertain.stats["plan"][1:]}))
+    cleared, = _rows(world)
+    selected = CODES[:2] if case == "reserved" else [CODES[1]]
+    cap = _cli_queue(world, capsys, selected, len(selected), listed_pool=True)
+    assert _tick(world) == 1
+    rows = _rows(world)
+    assert next(row for row in rows if row.id == old.id) == cleared
+    new = next(row for row in rows if row.stats["call_cap"] == cap)
+    if case == "disjoint":
+        assert new.status == "done"
+        assert new.stats["reserved"] == new.stats["settled"] == new.stats["inserted"] == 1
+        assert _market_observed(world) == 1
+        _sent(world, CODES[:2])
+    else:
+        assert (new.status, new.error_code) == ("failed", "daily_bars_unverified_attempt")
+        assert new.attempted_at is None and not new.stats.get("reserved")
+        _sent(world, [CODES[0]])
+    assert _tick(world) == 0
+
+
+def test_cleared_continuation_proof_requires_intact_order_and_a_different_tag():
+    owner, licence = uuid.uuid4(), uuid.uuid4()
+    plan = [[code, str(DAY), str(DAY)] for code in CODES[1:3]]
+    batch = {"trade_date": DAY, "user_id": owner, "source_licence_id": licence,
+             "stats": {"call_cap": {"tag": "NEW", "max_calls": 1}}}
+    stats = {"plan": plan, "remaining": plan, "reserved": 1, "settled": 0,
+             "user_id": str(owner), "codes_filter": CODES[:3],
+             "call_cap": {"tag": "PRIOR", "max_calls": 3}}
+    old = {"status": "failed", "error_code": consumer.HALT_CLEARED, "run_date": DAY,
+           "step": "daily_bars.fetch", "source_licence_id": licence, "stats": stats}
+    assert consumer._unattempted([old], plan[1:]) == []
+    assert consumer._unattempted([old], plan[1:], listed_batch=batch) == plan[1:]
+    for change in [
+        {"user_id": str(uuid.uuid4())}, {"call_cap": None}, {"call_cap": batch["stats"]["call_cap"]},
+        {"codes_filter": None}, {"settled": None}, {"reserved": True}, {"reserved": 3},
+        {"remaining": plan[:1]}, {"plan": plan[::-1]}, {"plan": [plan[0], plan[0]]},
+        {"plan": [[CODES[1], "2026-01-01", str(DAY)], plan[1]]},
+    ]:
+        invalid = {**old, "stats": {**stats, **change}}
+        with pytest.raises(consumer.DailyBarsPlanError, match="daily_bars_unverified_attempt"):
+            consumer._unattempted([invalid], plan[1:], listed_batch=batch)
+
+
 def test_nine_frozen_backfills_are_invisible_to_consumer_and_reversible(first_batch):
     world = first_batch
     target = _seed_november_freeze(world)

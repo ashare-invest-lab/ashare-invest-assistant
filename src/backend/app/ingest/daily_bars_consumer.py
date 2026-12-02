@@ -444,7 +444,8 @@ def process(
                             row for row in history
                             if row["status"] != "done" or row["stats"].get("issues")
                         ]
-                    plan = _unattempted(history, plan)
+                    listed_batch = item if call_cap and universe == "listed_sh_sz" else None
+                    plan = _unattempted(history, plan, listed_batch=listed_batch)
             # Keep the charged prefix in the ledger while giving the fetcher only the tail.
             audit.update(plan=[*prior_plan[:charged], *plan], reserved=charged, settled=charged)
             position.update((tuple(page), idx) for idx, page in enumerate(plan, charged + 1))
@@ -1147,12 +1148,59 @@ def _held_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
     return None
 
 
-def _unattempted(history: Sequence[RowMapping], candidates: list[list[str]]) -> list[list[str]]:
+def _cleared_listed_prefix(row: RowMapping, batch: RowMapping) -> set[str] | None:
+    """Prove which codes a cleared, capped one-day batch could have sent."""
+    stats = row["stats"]
+    if (row["status"] != "failed" or row["error_code"] != HALT_CLEARED
+            or row["source_licence_id"] != batch["source_licence_id"]
+            or stats.get("user_id") != str(batch["user_id"])
+            or row["step"] != "daily_bars.fetch" or row["run_date"] != batch["trade_date"]):
+        return None
+    try:
+        old_cap = intents.parse_call_cap(stats.get("call_cap"))
+        new_cap = intents.parse_call_cap(batch["stats"].get("call_cap"))
+    except ValueError:
+        return None
+    if old_cap["tag"] == new_cap["tag"]:
+        return None
+
+    plan, reserved, settled = stats.get("plan"), stats.get("reserved"), stats.get("settled")
+    if (not _page_list(plan) or type(reserved) is not int or type(settled) is not int
+            or not 0 <= settled < reserved <= min(len(plan), old_cap["max_calls"])):
+        return None
+    codes = stats.get("codes_filter")
+    if not isinstance(codes, list) or not all(
+        isinstance(code, str) and fetcher.SH_SZ_CODE.fullmatch(code) for code in codes
+    ):
+        return None
+    day = batch["trade_date"].isoformat()
+    planned = {code for code, start, end in plan if start == day == end}
+    if [page[0] for page in plan] != sorted(planned) or not planned.issubset(codes):
+        return None
+    if "remaining" in stats:
+        if stats["remaining"] != plan:
+            return None
+    elif planned != set(codes):
+        return None
+    return {page[0] for page in plan[:reserved]}
+
+
+def _unattempted(
+    history: Sequence[RowMapping], candidates: list[list[str]], *,
+    listed_batch: RowMapping | None = None,
+) -> list[list[str]]:
     sent: set[tuple[str, ...]] = set()
     for row in history:
         proof = _settled_plan(row["stats"])
         if proof is None:
-            return []
+            if listed_batch is None:
+                return []
+            # Automatic resume still needs settlement. Only a fresh explicit list
+            # wholly outside the cleared batch's reservations may proceed.
+            prefix = _cleared_listed_prefix(row, listed_batch)
+            if prefix is None or any(page[0] in prefix for page in candidates):
+                raise DailyBarsPlanError("daily_bars_unverified_attempt")
+            continue
         plan, reserved = proof
         sent.update(map(tuple, plan[:reserved]))
     return [page for page in candidates if tuple(page) not in sent]
