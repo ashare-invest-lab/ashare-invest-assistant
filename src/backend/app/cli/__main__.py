@@ -8,6 +8,7 @@ from collections.abc import Callable
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
+from app.cli.daily_bars_bj import main as daily_bars_bj_main
 from app.cli.daily_bars_gaps import main as daily_bars_gaps_main
 from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
@@ -25,6 +26,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
+    "daily-bars-bj": daily_bars_bj_main,
     "minute-bars-backfill": minute_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
     "daily-bars-gaps": daily_bars_gaps_main,
@@ -49,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
             "[--trade-date YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli minute-bars-backfill --code <######.SH|######.SZ> "
             "--date YYYY-MM-DD [--apply --max-calls N [--licence-id UUID]]\n"
+            "      python -m app.cli daily-bars-bj --start YYYY-MM-DD --end YYYY-MM-DD "
+            "[--apply --tag TAG --max-calls N]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
             "      python -m app.cli daily-bars-gaps [--days X] [--format json|md|both]\n"

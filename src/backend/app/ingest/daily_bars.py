@@ -41,6 +41,7 @@ from app.marketdata.daily_bars import (
     HistoryConfirmation,
     _empty_stats,
     _record_run,
+    daily_bar_write_allowed,
     daily_universe,
     listed_sh_sz_codes,
     upsert_daily_bars,
@@ -61,6 +62,10 @@ KIND = "mairui_daily_bars"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 CALL_CAP_REACHED = "daily_bars_call_cap_reached"
 SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+BJ_ROUTE = "/bj/history/{code}/d/{adjust}/"
+BjAdjustment = Literal["n", "b"]
+BJ_ADJUSTMENTS: tuple[BjAdjustment, ...] = ("n", "b")
+BJ_STORAGE_ADJUSTMENT = {"n": "none", "b": "hfq"}
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -90,7 +95,23 @@ class DailyBarsBudget:
     cap: int | None = None
 
 
+class OldBjCodeError(DailyHaltError):
+    """A historical BJ identity that is deliberately excluded from requests."""
+
+
+def bj_history_path(code: str, adjust: BjAdjustment = "n") -> str:
+    if not re.fullmatch(r"[0-9]{6}\.BJ", code):
+        raise DailyHaltError("bj_code_invalid")
+    if code.startswith(("43", "83", "87")):
+        raise OldBjCodeError("bj_old_code_not_requested")
+    if not code.startswith("920") or adjust not in BJ_ADJUSTMENTS:
+        raise DailyHaltError("bj_code_invalid")
+    return BJ_ROUTE.format(code=code, adjust=adjust)
+
+
 def history_path(code: str) -> str:
+    if isinstance(code, str) and code.endswith(".BJ"):
+        return bj_history_path(code)
     if isinstance(code, str) and SH_SZ_CODE.fullmatch(code):
         try:
             if market_of(code[:6]) == code[-2:]:
@@ -104,6 +125,8 @@ def listed_sh_sz_history_codes(conn: Connection, trade_date: dt.date) -> list[st
     """Filter bad master codes before any request can turn them into a HALT."""
     codes = []
     for code in listed_sh_sz_codes(conn, trade_date):
+        if not SH_SZ_CODE.fullmatch(code):
+            continue
         try:
             history_path(code)
         except DailyHaltError:
@@ -143,7 +166,9 @@ def history_query(start: dt.date, end: dt.date) -> str:
     return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
 
 
-def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
+def parse_history(
+    code: str, start: dt.date, end: dt.date, body: object, *, adj_type: str = "none",
+) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
     seen: set[dt.date] = set()
@@ -197,7 +222,9 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
                 if shares < 0 or shares != shares.to_integral_value():
                     raise ValueError
             bars.append(
-                DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
+                DailyBar(
+                    code, day, adj_type, open_, high, low, close, pc, shares, amount, suspended,
+                )
             )
     except (ValueError, ArithmeticError):
         raise DailyHaltError("daily_bars_payload_invalid") from None
@@ -229,7 +256,7 @@ class _SendChecks(TypedDict, total=False):
 
 
 class MairuiDailyBarsSource:
-    """沪深日 K 只在绑定本批用户、证书及租约后可拉取。"""
+    """日 K 只在绑定本批用户、证书及租约后可拉取。"""
 
     name = "mairui"
 
@@ -254,9 +281,9 @@ class MairuiDailyBarsSource:
         preflight: Callable[[], None] | None = None,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
-            if code.endswith(".BJ"):
-                return 200, None
             path = history_path(code)
+            if code.endswith(".BJ") and not daily_bar_write_allowed(code):
+                raise DailyHaltError("bj_write_gate_closed")
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -560,7 +587,20 @@ def fetch_mairui_daily_bars(
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
     ready = {code for code in codes if code_ready and code_ready(code)}
-    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
+    bj_issues: list[str] = []
+    ineligible: set[str] = set()
+    for code in codes:
+        if code in ready or not code.endswith(".BJ"):
+            continue
+        try:
+            bj_history_path(code)
+            if not daily_bar_write_allowed(code):
+                raise DailyHaltError("bj_write_gate_closed")
+        except DailyHaltError as exc:
+            bj_issues.append(str(exc))
+            ineligible.add(code)
+    plan = [[code, a.isoformat(), b.isoformat()] for code in codes
+            if code not in ready and code not in ineligible
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
     planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
@@ -568,7 +608,7 @@ def fetch_mairui_daily_bars(
         planned.setdefault(code, []).append((dt.date.fromisoformat(first_day),
                                              dt.date.fromisoformat(last_day)))
     if not planned:
-        issues: list[str] = ["daily_bars_unverified_attempt"] if plan else []
+        issues = bj_issues + (["daily_bars_unverified_attempt"] if plan else [])
         record_run(
             conn,
             trade_date,
@@ -580,7 +620,7 @@ def fetch_mairui_daily_bars(
         return 0
     codes = list(planned)
 
-    issues = []
+    issues = bj_issues
     bars: list[DailyBar] = []
     last_received: dt.datetime | None = None
     calls = 0
