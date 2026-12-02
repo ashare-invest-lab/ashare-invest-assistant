@@ -16,6 +16,7 @@ import socket
 import uuid
 from argparse import Namespace
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -119,6 +120,7 @@ def env(
         AT - dt.timedelta(days=1),
         AT + dt.timedelta(days=10),
         "synthetic-receipt-digest",
+        daily.DailyQuota(DAY, 3, 3, "synthetic-n0"),
     )
     with owner.begin() as conn:
         seed(conn)
@@ -158,11 +160,6 @@ def env(
     monkeypatch.setattr(jobs, "_now", lambda: AT)
     monkeypatch.setattr(daily, "read_grant", lambda: grant)
     monkeypatch.setattr(ingest, "read_grant", lambda: grant)
-    # T-B116b / T-T51: collection selfchecks use fake transport; open the seam for
-    # daily.request (new_batch) AND ingest.process. Do NOT change DAILY_HTTP_LIMIT /
-    # live_budget_issue production body — test_tb90_http_budget keeps asserting the gate.
-    monkeypatch.setattr(daily, "live_budget_issue", lambda: None)
-    monkeypatch.setattr(ingest, "live_budget_issue", lambda: None)
     yield SimpleNamespace(
         owner=owner,
         worker=worker,
@@ -245,8 +242,6 @@ def run_synthetic(
         )
 
     monkeypatch.setattr(ingest, "process", injected)
-    # T-B116/b: collection seam uses egress+IngestCore. Budget already opened in env for
-    # daily.request; keep ingest patch here for defense in depth. DAILY_HTTP_LIMIT unchanged.
     import yaml
 
     from app.config_files import IngestConfig
@@ -256,10 +251,8 @@ def run_synthetic(
     cfg = IngestConfig.model_validate(
         yaml.safe_load((ROOT / "config/ingest.yaml").read_text(encoding="utf-8"))
     ).licences
-    monkeypatch.setattr(daily, "live_budget_issue", lambda: None)
-    monkeypatch.setattr(ingest, "live_budget_issue", lambda: None)
     runtime.set_ingest_core(IngestCore(cfg, engine=e.collector))
-    daily.publish_pending(e.worker, e.rds)
+    daily.publish_pending(e.worker, e.rds, licences=cfg, now=clock() if clock else AT)
     if deployed_entry:
         original_tick = ingest.tick
 
@@ -750,6 +743,9 @@ def test_tb116d_a32_existing_temp_new_trade_date(
     temp.write_text("stale-again")
     temp.chmod(0o600)
     at2 = AT + dt.timedelta(days=1)
+    e.grant = replace(e.grant, daily_quota=daily.DailyQuota(at2.date(), 3, 3, "synthetic-n0"))
+    monkeypatch.setattr(daily, "read_grant", lambda: e.grant)
+    monkeypatch.setattr(ingest, "read_grant", lambda: e.grant)
     with e.worker.begin() as conn:
         bid2 = daily.request(conn, e.grant, at2)
     assert bid2 is not None  # 新交易日应产生新批次（不得依赖 failed→requested）

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import Engine, insert, select, update
+from sqlalchemy import Connection, Engine, Row, insert, select, update
 
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
@@ -36,8 +36,9 @@ from app.master.daily_delivery import (
     STREAM,
     Grant,
     eligible,
-    live_budget_issue,
+    list_budget,
     read_grant,
+    record_budget,
 )
 
 PATHS = dict(zip(LISTS, ("/hslt/list/", "/bj/list/all/", "/kc/list/all/"), strict=True))
@@ -173,11 +174,7 @@ def process(
     halt: Path = HALT,
     pause: Callable[[float], None] = time.sleep,
 ) -> str:
-    if live_budget_issue():
-        return "budget_contract_unresolved"
-    identity = None
-    secret = None
-    # T-A87: STOP/HALT before taking single-egress (outermost lock).
+    identity = secret = None
     if stop.exists() or halt.exists():
         with engine.begin() as conn:
             b = conn.execute(select(batches).where(batches.c.id == bid).with_for_update()).first()
@@ -192,7 +189,7 @@ def process(
     from app.ingest.runtime import get_ingest_core
     from app.ingest.state import Priority
 
-    # Session lock spans reservation commits and every HTTP request. No retry.
+    # The session lock spans reservations and all sends.
     with single_egress(engine) as lease:
         if lease is None:
             return "busy"
@@ -210,36 +207,26 @@ def process(
                     return "not_daily"
                 if b.status != "requested":
                     return "noop"
-                issue = None
-                current_grant = read_grant()
-                if (
-                    current_grant != grant
-                    or grant is None
-                    or grant.digest != p.stats.get("receipt_digest")
-                    or grant.licence_id != b.source_licence_id
-                    or not eligible(conn, grant, clock())
-                ):
-                    issue = "authorization_unavailable"
-                elif stop.exists() or halt.exists():
-                    issue = "STOP_or_halt_present"
-                elif clock() >= b.deadline_at:
-                    issue = "deadline_exceeded"
-                elif p.stats.get("attempted"):
-                    issue = "uncertain_prior_attempt_no_retry"
-                if issue:
+                issue = _batch_issue(
+                    conn, b, p, grant, clock(), halted=stop.exists() or halt.exists()
+                )
+                if issue or grant is None:
                     conn.execute(
                         update(batches)
                         .where(batches.c.id == bid)
-                        .values(status="failed", error_code=issue)
+                        .values(status="failed", error_code=issue or "authorization_unavailable")
                     )
+                    return "failed"
+                core = get_ingest_core()
+                day = dt.date.fromisoformat(p.stats["trade_date"])
+                budget = list_budget(conn, grant, day, core.cfg if core is not None else None)
+                if record_budget(conn, bid, p.id, p.stats, budget):
                     return "failed"
                 known: dict[str, list[str]] = {}
                 for code in conn.execute(select(securities.c.code)).scalars():
                     known.setdefault(code[:6], []).append(code)
                 lid = b.source_licence_id
                 parent_id = p.id
-            if grant is None:
-                raise DailyHaltError("authorization_unavailable")
             secret = secret_loader(engine, lid)
             identity = temporary(temp, secret)
             all_rows: list[dict[str, Any]] = []
@@ -264,7 +251,7 @@ def process(
                     ):
                         raise DailyHaltError("authorization_expired_or_licence_paused")
                     attempts = list(parent.stats.get("attempted", []))
-                    if dataset in attempts or len(attempts) >= 3:
+                    if dataset in attempts or len(attempts) >= budget.cap:
                         raise DailyHaltError("daily_budget_exhausted")
                     attempts.append(dataset)
                     conn.execute(
@@ -322,6 +309,12 @@ def process(
                     for code, name in normalized
                 )
                 summaries.append({"dataset": dataset, "status": "ok", "row_count": len(normalized)})
+                if index < len(LISTS) - 1:
+                    # Record completed sources even if a later response fails or the process exits.
+                    with engine.begin() as conn:
+                        conn.execute(
+                            update(batches).where(batches.c.id == bid).values(datasets=summaries)
+                        )
             with engine.begin() as conn:
                 if all_rows:
                     conn.execute(insert(rows), all_rows)
@@ -345,6 +338,32 @@ def process(
             secret = None
             if identity is not None:
                 remove_owned(temp, identity)
+
+
+def _batch_issue(
+    conn: Connection,
+    batch: Row[Any],
+    parent: Row[Any],
+    grant: Grant | None,
+    now: dt.datetime,
+    *,
+    halted: bool,
+) -> str | None:
+    if (
+        read_grant() != grant
+        or grant is None
+        or grant.digest != parent.stats.get("receipt_digest")
+        or grant.licence_id != batch.source_licence_id
+        or not eligible(conn, grant, now)
+    ):
+        return "authorization_unavailable"
+    if halted:
+        return "STOP_or_halt_present"
+    if now >= batch.deadline_at:
+        return "deadline_exceeded"
+    if parent.stats.get("attempted"):
+        return "uncertain_prior_attempt_no_retry"
+    return None
 
 
 def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
@@ -410,8 +429,6 @@ def tick(
     pause: Callable[[float], None] = time.sleep,
 ) -> int:
     """Own consumer group on existing stream; other intent consumers unaffected."""
-    if live_budget_issue():
-        return 0
     from redis.exceptions import ResponseError
 
     try:

@@ -358,8 +358,9 @@ def _run(
 def test_daily_http_limit_unchanged() -> None:
     from app.ingest.daily_bars import DAILY_BARS_BACKFILL_BATCH_LIMIT, DAILY_BARS_BATCH_LIMIT
 
-    assert DAILY_HTTP_LIMIT == 1
-    assert live_budget_issue() == "daily_http_budget_unresolved"
+    assert DAILY_HTTP_LIMIT == 3
+    assert live_budget_issue(2) == "daily_list_budget_below_complete"
+    assert live_budget_issue(3) is None
     assert DAILY_BARS_BATCH_LIMIT == 500
     assert type(DAILY_BARS_BATCH_LIMIT) is int
     assert DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000

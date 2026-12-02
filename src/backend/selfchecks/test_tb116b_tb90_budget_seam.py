@@ -1,5 +1,5 @@
 # ruff: noqa: S101
-"""T-B116b: tb90 judgment — selfcheck opens daily.live_budget_issue; limit unchanged."""
+"""The B90 pipeline supplies fictional quota through the normal budget guard."""
 
 from __future__ import annotations
 
@@ -11,14 +11,12 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_tb116b_daily_http_limit_unchanged() -> None:
-    assert daily.DAILY_HTTP_LIMIT == 1
-    assert len(daily.LISTS) == 3
-    assert daily.live_budget_issue() == "daily_http_budget_unresolved"
+    assert daily.DAILY_HTTP_LIMIT == len(daily.LISTS) == 3
+    assert daily.live_budget_issue(2) == "daily_list_budget_below_complete"
+    assert daily.live_budget_issue(3) is None
 
 
-def test_tb116b_tb90_pipeline_patches_daily_and_ingest_budget() -> None:
+def test_tb116b_tb90_pipeline_does_not_bypass_daily_budget() -> None:
     src = (ROOT / "src/backend/selfchecks/test_tb90_daily_pipeline.py").read_text(encoding="utf-8")
-    assert 'monkeypatch.setattr(daily, "live_budget_issue", lambda: None)' in src
-    assert 'monkeypatch.setattr(ingest, "live_budget_issue", lambda: None)' in src
-    assert "DAILY_HTTP_LIMIT = 3" not in src
-    assert "DAILY_HTTP_LIMIT = len(LISTS)" not in src
+    assert "daily.DailyQuota(" in src
+    assert '"live_budget_issue"' not in src

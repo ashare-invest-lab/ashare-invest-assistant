@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Connection, Table, func, insert, select, text, update
+from sqlalchemy import Connection, Table, any_, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.config_files import SecuritiesMaster
@@ -310,15 +310,44 @@ def apply_delivery(
     return rid
 
 
+def latest_complete_version_date(
+    conn: Connection, through: dt.date, *, as_of: dt.datetime
+) -> dt.date | None:
+    """Return the latest accepted snapshot visible by the supplied cutoff."""
+    day = conn.scalar(
+        select(func.max(master_snapshots.c.trade_date))
+        .select_from(
+            master_snapshots.join(
+                master_runs, master_snapshots.c.id == any_(master_runs.c.snapshot_ids)
+            )
+        )
+        .where(
+            master_snapshots.c.source == SOURCE,
+            master_snapshots.c.parse_status == "ok",
+            master_snapshots.c.trade_date <= through,
+            master_snapshots.c.trade_date < as_of.astimezone(BEIJING).date(),
+            master_snapshots.c.fetched_at <= as_of,
+            master_runs.c.stats["task"].astext == TASK,
+            master_runs.c.status == "ok",
+            master_runs.c.finished_at <= as_of,
+        )
+    )
+    return day if isinstance(day, dt.date) else None
+
+
 def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime) -> dict[str, Any]:
     if as_of.tzinfo is None:
         raise ValueError("timezone_required")
-    unknown = {
-        "f.is_st": None,
-        "f.is_delisting_period": None,
-        "source": SOURCE,
-        "gap": "snapshot_missing_or_not_visible",
-    }
+
+    def unavailable() -> dict[str, Any]:
+        return {
+            "f.is_st": None,
+            "f.is_delisting_period": None,
+            "source": SOURCE,
+            "gap": "snapshot_missing_or_not_visible",
+            "version_date": latest_complete_version_date(conn, day, as_of=as_of),
+        }
+
     run = _runs(conn, day)
     if (
         run is None
@@ -327,7 +356,7 @@ def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime)
         or as_of.astimezone(BEIJING).date() <= day
         or code not in run.stats["seen_codes"]
     ):
-        return unknown
+        return unavailable()
     values = {}
     for table, key in [
         (security_risk_flag_history, "risk_flag"),
@@ -343,10 +372,10 @@ def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime)
             )
         ).first()
         if row is None or row.source != SOURCE or row.fetched_at > as_of:
-            return unknown
+            return unavailable()
         values[key] = row[0]
     if values["listing_status"] not in {"listed", "delisting_period"}:
-        return unknown
+        return unavailable()
     fetched = conn.execute(
         select(master_snapshots.c.fetched_at).where(master_snapshots.c.id == run.snapshot_ids[0])
     ).scalar_one()
@@ -357,15 +386,13 @@ def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime)
         "f.is_delisting_period": values["listing_status"] == "delisting_period",
         "source": SOURCE,
         "snapshot_id": run.snapshot_ids[0],
+        "version_date": day,
         "gap": None,
     }
 
 
 def latest_visible_flags(conn: Connection, code: str, *, as_of: dt.datetime) -> dict[str, Any]:
-    """Pick the preceding calendar trading day, NOT the latest successful delivery.
-
-    A failed trading day must not silently fall back to an older success.
-    """
+    """Read flags for the preceding trading day with retained-version provenance."""
     if as_of.tzinfo is None:
         raise ValueError("timezone_required")
     today = as_of.astimezone(BEIJING).date()
@@ -373,6 +400,7 @@ def latest_visible_flags(conn: Connection, code: str, *, as_of: dt.datetime) -> 
         "f.is_st": None,
         "f.is_delisting_period": None,
         "gap": "calendar_or_snapshot_missing",
+        "version_date": None,
     }
     if (
         conn.execute(

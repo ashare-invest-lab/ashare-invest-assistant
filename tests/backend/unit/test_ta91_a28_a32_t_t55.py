@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -818,7 +819,7 @@ def test_a32_existing_temp_second_batch_new_trade_day(monkeypatch: pytest.Monkey
     """A32：用新交易日触发第二次批次（不用 owner 把 failed 改回 requested）；
     残留普通文件被替换为 0600 并在成功后清掉；非普通文件 temp_path_not_regular。
     """
-    from selfchecks.test_tb89_full_migrations import AT, DAY
+    from selfchecks.test_tb89_full_migrations import AT
     from selfchecks.test_tb90_daily_pipeline import run_synthetic
     from app.ingest.daily_lists import temporary, DailyHaltError
     from app.master import daily_delivery as daily
@@ -857,9 +858,13 @@ def test_a32_existing_temp_second_batch_new_trade_day(monkeypatch: pytest.Monkey
                 temp = e.root / "daily.tmp"
                 temp.write_text("stale-again")
                 temp.chmod(0o600)
-                day2 = DAY + dt.timedelta(days=1)
                 at2 = AT + dt.timedelta(days=1)
+                e.grant = replace(
+                    e.grant, daily_quota=daily.DailyQuota(at2.date(), 3, 3, "synthetic-n0")
+                )
                 monkeypatch.setattr(tb90.jobs, "_now", lambda: at2)
+                monkeypatch.setattr(daily, "read_grant", lambda: e.grant)
+                monkeypatch.setattr(tb90.ingest, "read_grant", lambda: e.grant)
                 with e.worker.begin() as conn:
                     bid2 = daily.request(conn, e.grant, at2)
                 assert bid2 is not None, "新交易日应产生新批次（不得依赖 failed→requested）"
