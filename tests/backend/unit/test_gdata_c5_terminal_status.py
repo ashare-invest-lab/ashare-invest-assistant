@@ -400,7 +400,9 @@ def test_base_total_queries_owner_visible_close(world: World, close: Decimal | N
         "source = 'mairui'",
         f"source_licence_id = '{LICENCE.hex}'",
         "is_suspended IS false",
-        f"fetched_at >= '{BASE_DAY} 15:00:00+08:00'",
+        "close > 0",
+        "close < Infinity",
+        "fetched_at >= ((trade_date + '17:10:00') AT TIME ZONE 'Asia/Shanghai')",
         f"fetched_at <= '{NOW}'",
         *(f"{field} IS NOT NULL" for field in ("open", "high", "low", "close")),
     }

@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import re
 import uuid
 from collections.abc import Iterator
+from contextlib import nullcontext
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,6 +20,9 @@ from sqlalchemy import Connection, Engine, create_engine, event, insert, select,
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
+from app.aggregates.market_projection import project_daily_report_market
+from app.api.v1.daily_reports import detail
+from app.common.errors import AppError
 from app.config import Settings
 from app.db.base import SCHEMAS, metadata
 from app.db.tables.accounts import (
@@ -35,7 +40,8 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.licences import service as licences
 from app.marketdata import daily_snapshot
-from app.reports import service
+from app.reports import comparison, service
+from app.reports.models import DailyReport
 from app.workers import daily
 
 DAY = dt.date(2020, 1, 2)
@@ -123,6 +129,9 @@ def world(database: Engine) -> Iterator[Connection]:
                 user_id=OWNER,
                 seal_key_version=1,
                 tier="free",
+                created_at=at(10, 0) - dt.timedelta(days=2),
+                status_changed_at=at(10, 0) - dt.timedelta(days=2),
+                updated_at=at(10, 0) - dt.timedelta(days=2),
                 status="active",
                 ciphertext=b"",
                 licence_hmac=b"",
@@ -322,6 +331,66 @@ def test_report_fills_only_final_close(world: Connection) -> None:
     assert early["data_status"] == "unavailable"
 
 
+def test_market_keeps_snapshot_gaps_even_with_final_daily_bars(world: Connection) -> None:
+    body = report_body(world)
+    market = body["market"]
+    assert market["regime"] is market["breadth"] is None
+    assert market["data_status"] == "unavailable"
+    gaps = {gap["key"]: gap for gap in market["gaps"]}
+    assert set(gaps) == {"market.breadth", "market.regime", "market.turnover_total"}
+    assert {gap["reason"] for gap in gaps.values()} == {"no_source"}
+    top = [gap for gap in body["gaps"] if gap["key"].startswith("market")]
+    assert len(top) == 1
+    assert top[0]["key"] == "market"
+    assert "独立市场快照未接入（T-A209 §3.2）" in gaps["market.breadth"]["message"]
+    assert "覆盖" not in top[0]["message"]
+    assert all(gap["message"] in top[0]["message"] for gap in gaps.values())
+
+
+def test_report_daily_bar_queries_stay_within_owned_universe(world: Connection) -> None:
+    # world seeds this listed, unwatched code with a same-day 17:20 mairui bar.
+    outside_code = CODES[2]
+    bar_queries: list[tuple[str, dict[str, object]]] = []
+    bar_table = r"\bmarket\s*\.\s*daily_bars\b"
+
+    def capture_daily_bars(
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: dict[str, object],
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        sql = statement.replace('"', "")
+        if re.search(bar_table, sql, re.IGNORECASE):
+            bar_queries.append((sql, parameters))
+
+    event.listen(world, "before_cursor_execute", capture_daily_bars)
+    try:
+        report_id = service.build(world, OWNER, DAY, at(18, 0))
+    finally:
+        event.remove(world, "before_cursor_execute", capture_daily_bars)
+
+    body = stored_report_body(world, report_id)
+    assert outside_code not in json.dumps(body, ensure_ascii=False)
+    assert bar_queries  # The two watched codes still use the owned close query.
+    bind = r"%\(\w+\)s(?:::\w+)?"
+    for statement, parameters in bar_queries:
+        code_filter = re.search(
+            rf"\bWHERE\b.*?{bar_table}\s*\.\s*code\s*"
+            rf"(IN\s*\({bind}(?:,\s*{bind})*\)|=\s*{bind})",
+            statement,
+            re.IGNORECASE | re.DOTALL,
+        )
+        assert code_filter is not None, statement
+        code_parameters = re.findall(r"%\((\w+)\)s", code_filter[1])
+        assert {parameters[key] for key in code_parameters} <= set(CODES[:2])
+        assert outside_code not in parameters.values()
+    assert all(
+        not re.search(r"覆盖|\d+\s*/\s*\d+", gap["message"]) for gap in body["market"]["gaps"]
+    )
+
+
 @pytest.mark.parametrize(("source", "ready"), [("mairui", True), ("mairui", False), ("off", True)])
 def test_analyze_without_instances(
     monkeypatch: pytest.MonkeyPatch, source: str, ready: bool
@@ -353,6 +422,130 @@ def test_analyze_without_instances(
             assert result["issues"] == ["active_instances_missing", "daily_bars_not_ready"]
 
 
+def test_close_projects_amount_and_trade_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    conn = MagicMock()
+    conn.execute.return_value = [
+        SimpleNamespace(
+            code=CODES[0],
+            close=Decimal(11),
+            pre_close=Decimal(10),
+            amount=Decimal("1234.5600"),
+            trade_date=DAY,
+        ),
+        SimpleNamespace(
+            code=CODES[1], close=Decimal(11), pre_close=None, amount=None, trade_date=DAY
+        ),
+    ]
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=LICENCE))
+    stocks: list[dict[str, Any]] = [
+        {"security_code": code, "data_status": "unavailable"} for code in CODES[:2]
+    ]
+    service._fill_close(conn, OWNER, DAY, at(18, 0), stocks)
+    assert [stock["amount"] for stock in stocks] == ["1234.5600", None]
+    assert {stock["close_trade_date"] for stock in stocks} == {DAY.isoformat()}
+    assert {stock["data_status"] for stock in stocks} == {"partial"}
+
+
+def test_removed_stock_does_not_reuse_previous_daily_bar() -> None:
+    conn = MagicMock()
+    previous_day = DAY - dt.timedelta(days=1)
+    conn.execute.return_value.scalar_one_or_none.side_effect = [
+        previous_day,
+        {
+            "stocks": [
+                {"security_code": CODES[0], "amount": "1234", "close_trade_date": str(previous_day)}
+            ]
+        },
+    ]
+    stocks: list[dict[str, Any]] = []
+    assert comparison.apply(conn, OWNER, DAY, stocks)
+    assert stocks[0]["change_from_previous"] == "removed"
+    assert stocks[0]["amount"] is stocks[0]["close_trade_date"] is None
+
+
+def test_report_does_not_query_or_fill_close_for_removed_stock(world: Connection) -> None:
+    # The isolated world fixture gives this unwatched code a fictitious 17:20 mairui bar.
+    removed_code = CODES[2]
+    previous_day = DAY - dt.timedelta(days=1)
+    world.execute(insert(trading_calendar).values(date=previous_day, is_open=True))
+    world.execute(
+        insert(daily_reports).values(
+            user_id=OWNER,
+            trade_date=previous_day,
+            status="ready",
+            body={
+                "stocks": [
+                    {
+                        "security_code": removed_code,
+                        "name": "虚构证券",
+                        "data_status": "partial",
+                        "close": "10",
+                        "change_pct": "0",
+                        "amount": "1000",
+                        "close_trade_date": previous_day.isoformat(),
+                    }
+                ]
+            },
+        )
+    )
+    bar_parameters: list[object] = []
+
+    def capture_daily_bars(
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        if re.search(r"\bmarket\s*\.\s*daily_bars\b", statement.replace('"', ""), re.IGNORECASE):
+            bar_parameters.append(parameters)
+
+    event.listen(world, "before_cursor_execute", capture_daily_bars)
+    try:
+        report_id = service.build(world, OWNER, DAY, at(18, 0))
+    finally:
+        event.remove(world, "before_cursor_execute", capture_daily_bars)
+
+    stocks = {
+        stock["security_code"]: stock for stock in stored_report_body(world, report_id)["stocks"]
+    }
+    removed = stocks[removed_code]
+    assert removed["change_from_previous"] == "removed"
+    assert removed["close"] is removed["change_pct"] is removed["amount"] is None
+    assert removed["close_trade_date"] is None
+    assert bar_parameters  # The currently watched codes still query daily bars.
+    assert all(removed_code not in repr(parameters) for parameters in bar_parameters)
+
+
+@pytest.mark.parametrize(
+    ("licence", "expected"),
+    [(LICENCE, "独立市场快照未接入（T-A209 §3.2）"), (None, "本人数据证书不可用")],
+)
+def test_market_gap_reports_missing_input_without_calculating_breadth(
+    monkeypatch: pytest.MonkeyPatch, licence: uuid.UUID | None, expected: str
+) -> None:
+    conn = MagicMock()
+    conn.execute.return_value.all.return_value = []
+    conn.execute.return_value.scalar_one.return_value = 0
+    conn.execute.return_value.scalar_one_or_none.return_value = None
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=licence))
+    monkeypatch.setattr(service, "select_account", Mock(return_value=None))
+    monkeypatch.setattr(service, "apply_comparison", Mock(return_value=True))
+    monkeypatch.setattr(service, "latest", Mock(return_value=None))
+    service.build(conn, OWNER, DAY, at(18, 0))
+    body = next(
+        statement.compile().params["body"]
+        for call in conn.execute.call_args_list
+        if (statement := call.args[0]).is_insert and statement.table is daily_reports
+    )
+    assert body["market"]["breadth"] is None
+    assert expected in next(gap["message"] for gap in body["gaps"] if gap["key"] == "market")
+    breadth_gap = body["market"]["gaps"][0]
+    assert breadth_gap["key"] == "market.breadth"
+    assert expected in breadth_gap["message"]
+
+
 @pytest.fixture
 def pnl_world(world: Connection) -> Connection:
     previous = DAY - dt.timedelta(days=1)
@@ -364,7 +557,14 @@ def pnl_world(world: Connection) -> Connection:
     for version, stamp, cash in [(1, previous_at, 1000), (2, at(17, 20), 1050)]:
         batch_id = world.execute(
             insert(import_batches)
-            .values(user_id=OWNER, account_id=account_id, kind="positions", status="committed")
+            .values(
+                user_id=OWNER,
+                account_id=account_id,
+                kind="positions",
+                status="committed",
+                created_at=stamp,
+                committed_at=stamp,
+            )
             .returning(import_batches.c.id)
         ).scalar_one()
         snapshot_id = world.execute(
@@ -412,12 +612,56 @@ def pnl_world(world: Connection) -> Connection:
     return world
 
 
+def test_report_valuations_use_previous_final_bar_when_today_is_intraday(
+    pnl_world: Connection,
+) -> None:
+    # Only synthetic bars in the isolated test database.
+    pnl_world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+        .values(fetched_at=at(14, 30))
+    )
+    pnl_world.execute(
+        insert(daily_bars).values(
+            code=CODES[0],
+            trade_date=DAY - dt.timedelta(days=1),
+            close=10,
+            source="mairui",
+            source_licence_id=LICENCE,
+            fetched_at=at(17, 10) - dt.timedelta(days=1),
+        )
+    )
+
+    body = report_body(pnl_world)
+    assert body["account"]["total_assets"] == "2060.00"
+    assert body["account"]["pnl_day"] is None
+
+
+def test_report_valuations_exclude_final_tdx_bar(pnl_world: Connection) -> None:
+    # Only synthetic bars and broker positions in the isolated test database.
+    pnl_world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+        .values(source="tdx_local", source_licence_id=None)
+    )
+    pnl_world.execute(
+        update(broker_position_snapshot_items)
+        .where(broker_position_snapshot_items.c.security_code == CODES[0])
+        .values(broker_cost_price=None)
+    )
+
+    body = report_body(pnl_world)
+    assert body["account"] is None
+    assert [gap["key"] for gap in body["gaps"] if gap["key"].startswith("account")] == ["account"]
+
+
 @pytest.mark.parametrize(
     "provenance",
     ["another-owner", "missing-licence-id", "missing-source", "no-active-licence"],
 )
 def test_report_valuation_rejects_unapproved_closes(
-    pnl_world: Connection, provenance: str,
+    pnl_world: Connection,
+    provenance: str,
 ) -> None:
     code = CODES[0]
     close = update(daily_bars).where(daily_bars.c.code == code, daily_bars.c.trade_date == DAY)
@@ -428,14 +672,22 @@ def test_report_valuation_rejects_unapproved_closes(
         other_licence = uuid.UUID(int=107)
         pnl_world.execute(
             insert(users).values(
-                id=other_owner, username="other_report_fixture", password_hash=uuid.uuid4().hex,
-                role="user", status="approved",
+                id=other_owner,
+                username="other_report_fixture",
+                password_hash=uuid.uuid4().hex,
+                role="user",
+                status="approved",
             )
         )
         pnl_world.execute(
             insert(user_data_licences).values(
-                id=other_licence, user_id=other_owner, seal_key_version=1, tier="free",
-                status="active", ciphertext=b"", licence_hmac=b"other",
+                id=other_licence,
+                user_id=other_owner,
+                seal_key_version=1,
+                tier="free",
+                status="active",
+                ciphertext=b"",
+                licence_hmac=b"other",
             )
         )
         values["source_licence_id"] = other_licence
@@ -445,7 +697,8 @@ def test_report_valuation_rejects_unapproved_closes(
         values["source"] = None
     else:
         pnl_world.execute(
-            update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+            update(user_data_licences)
+            .where(user_data_licences.c.id == LICENCE)
             .values(status="invalid")
         )
         pnl_world.execute(
@@ -459,8 +712,12 @@ def test_report_valuation_rejects_unapproved_closes(
     bar_queries: list[str] = []
 
     def capture_bar_queries(
-        _conn: Connection, _cursor: object, statement: str, _parameters: object,
-        _context: object, _executemany: bool,
+        _conn: Connection,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
     ) -> None:
         if "FROM market.daily_bars" in statement:
             bar_queries.append(statement)
@@ -484,3 +741,70 @@ def test_report_valuation_rejects_unapproved_closes(
             in statement
             for statement in bar_queries
         )
+
+
+@pytest.mark.parametrize(("prior", "change"), [(11, "0"), (0, None)])
+def test_frozen_market_does_not_turn_personal_changes_into_breadth(
+    world: Connection, prior: int, change: str | None
+) -> None:
+    world.execute(
+        update(daily_bars).where(daily_bars.c.code == CODES[0]).values(pre_close=prior, amount=0)
+    )
+    rid = service.build(world, OWNER, DAY, at(17, 30))
+    frozen = stored_report_body(world, rid)
+    scoped = MagicMock()
+    scoped.connect.side_effect = lambda: nullcontext(world)
+
+    def read(owner: uuid.UUID) -> dict[str, Any]:
+        body = detail(DAY, cast(Any, SimpleNamespace(user_id=owner)), scoped)
+        return DailyReport.model_validate(body).model_dump(mode="json")
+
+    own = read(OWNER)
+    current = next(s for s in own["stocks"] if s["security_code"] == CODES[0])
+    assert Decimal(current["amount"]) == 0
+    if change is None:
+        assert current["change_pct"] is None
+    else:
+        assert Decimal(current["change_pct"]) == Decimal(change)
+    assert own["market"]["breadth"] is own["market"]["regime"] is own["market"]["basis"] is None
+    assert own["market"]["gaps"] == frozen["market"]["gaps"]
+    assert len(own["market"]["gaps"]) == 3
+    # New personal bars and a licence state change cannot rewrite a completed revision.
+    world.execute(
+        update(daily_bars)
+        .where(daily_bars.c.code == CODES[0])
+        .values(close=22, amount=100, fetched_at=at(17, 31))
+    )
+    world.execute(
+        update(user_data_licences)
+        .where(user_data_licences.c.id == LICENCE)
+        .values(status="invalid")
+    )
+    assert read(OWNER) == own
+    assert stored_report_body(world, rid) == frozen
+    with pytest.raises(AppError) as err:
+        read(uuid.uuid4())
+    assert err.value.status_code == 404
+
+
+@pytest.mark.parametrize("trading", [0, 3])
+def test_reader_preserves_frozen_market_zero_and_empty_denominator(trading: int) -> None:
+    # Existing archived facts are readable, independent of the current market page.
+    breadth = {"up": 0, "down": trading, "limit_up": 0, "limit_down": 0} if trading else None
+    frozen = project_daily_report_market(
+        {
+            "regime": None,
+            "regime_position_range": None,
+            "summary": [],
+            "breadth": breadth,
+            "basis": {"eligible": trading, "observed": trading, "trading": trading},
+        }
+    )
+    assert frozen.basis is not None
+    assert frozen.basis.trading == trading
+    if trading:
+        assert frozen.breadth is not None
+        assert frozen.breadth.up == 0
+        assert frozen.breadth.down == 3
+    else:
+        assert frozen.breadth is None

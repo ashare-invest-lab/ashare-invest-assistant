@@ -59,6 +59,21 @@ def _gap(key: str, message: str) -> dict[str, str]:
     return {"key": key, "reason": "no_source", "message": message}
 
 
+def _market_gaps(conn: Connection, user_id: uuid.UUID, now: dt.datetime) -> list[dict[str, str]]:
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    snapshot_gap = "独立市场快照未接入（T-A209 §3.2）"
+    if active_licence_id(conn, user_id, now) is None:
+        breadth = "市场宽度：本人数据证书不可用"
+    else:
+        breadth = f"市场宽度：{snapshot_gap}，全市场日K按 daily-bars-source §9.6 不进日报，不计算"
+    return [
+        _gap("market.breadth", breadth),
+        _gap("market.regime", f"市场环境：{snapshot_gap}；F25/G-02 参数未批准"),
+        _gap("market.turnover_total", f"成交额合计：{snapshot_gap}"),
+    ]
+
+
 def _fill_close(
     conn: Connection,
     user_id: uuid.UUID,
@@ -167,7 +182,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         row.code: row
         for row in conn.execute(select(securities).where(securities.c.code.in_(codes)))
     }
-    gaps = [_gap("market", "市场环境、宽度与现金估值基准尚未接线，不作默认推断。")]
+    market_gaps = _market_gaps(conn, user_id, now)
+    gaps = [_gap("market", "；".join(gap["message"] for gap in market_gaps) + "。")]
     # Both shared and per-user runs record their results under stats.users.
     owner_result = pipeline_runs.c.stats["users"][str(user_id)]
     own_analysis = conn.execute(
@@ -444,7 +460,14 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         "date": str(date),
         "generated_at": now.isoformat(),
         "account_id": str(identifier) if identifier else None,
-        "market": {"regime": None, "regime_position_range": None, "breadth": None, "summary": []},
+        "market": {
+            "regime": None,
+            "regime_position_range": None,
+            "breadth": None,
+            "summary": [],
+            "data_status": "unavailable",
+            "gaps": market_gaps,
+        },
         "account": report_account,
         "reconciliation": reconciliation,
         "stocks": stocks,

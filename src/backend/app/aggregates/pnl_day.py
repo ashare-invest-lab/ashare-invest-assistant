@@ -16,13 +16,16 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.aggregates.models import Gap
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
     import_batches,
 )
+from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars
 from app.importing.pipeline import live_snapshots
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -59,7 +62,9 @@ def _read_base_closes(
         v.source_licence_id == licence_id,
         v.is_suspended.is_(False),
         *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
-        v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
+        v.close > 0,
+        v.close < Decimal("Infinity"),
+        final_daily_bar_clause(v.trade_date, v.fetched_at),
         v.fetched_at <= now,
     )
     return dict(conn.execute(query).all())
@@ -77,10 +82,30 @@ def read_base_total(
     if licence_id is None:
         return _missing(gaps, _gap("本人数据证书不可用，无法读取上一交易日收盘价。"))
     s = broker_position_snapshots.c
+    b = import_batches.c
+    a, lic = accounts.c, licence_status.c
+    # The caller resolved the active licence. Bind the snapshot and its import
+    # to that same owner, including for cash-only accounts with no market rows.
+    owner = (
+        select(a.user_id)
+        .select_from(accounts.join(licence_status, lic.user_id == a.user_id))
+        .where(a.id == account_id, lic.id == licence_id, lic.created_at <= now)
+        .scalar_subquery()
+    )
     local_at = func.timezone("Asia/Shanghai", func.coalesce(s.as_of, s.created_at))
     snap = conn.execute(
         live_snapshots(account_id)
-        .where(cast(local_at, Date) == base_day)
+        .where(
+            cast(local_at, Date) == base_day,
+            s.created_at <= now,
+            func.coalesce(s.as_of, s.created_at) <= now,
+            b.account_id == account_id,
+            b.user_id == owner,
+            b.kind == "positions",
+            b.created_at <= now,
+            b.committed_at <= now,
+            b.reverted_at.is_(None),
+        )
         .order_by(s.version_no.desc())
         .limit(1)
     ).first()
