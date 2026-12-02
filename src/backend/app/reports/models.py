@@ -103,6 +103,8 @@ class Stock(Model):
     name: str
     close: Money | None
     change_pct: Money | None
+    amount: Money | None = None
+    close_trade_date: dt.date | None = None
     data_status: DataStatus
     max_risk_level: RiskLevel | None
     suggestion_id: uuid.UUID | None
