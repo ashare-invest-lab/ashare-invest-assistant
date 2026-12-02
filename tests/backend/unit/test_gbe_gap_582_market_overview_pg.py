@@ -285,8 +285,9 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     bj, bj_no_amount, bj_bad_unit, bj_no_volume, bj_suspended = (
         "920991.BJ", "920992.BJ", "920993.BJ", "920994.BJ", "920995.BJ",
     )
-    close_at = NOW.replace(hour=10)
-    close_clock = MarketClock(trade_date=NOW.date(), session=MarketSession.CLOSED)
+    observation_at = dt.datetime(2026, 11, 16, 7, 5, tzinfo=dt.UTC)
+    close_at = observation_at.replace(hour=10, minute=0)
+    close_clock = MarketClock(trade_date=observation_at.date(), session=MarketSession.CLOSED)
     full_id = uuid4()
     with pg_engine.begin() as conn:
         owner, licence = seed_owner(conn)
@@ -299,40 +300,50 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
 
         def receipt(
             batch: UUID, grant: UUID, stamp: dt.datetime, finished: dt.datetime | None,
+            *, requester: str = "market.close", http_status: int = 200,
         ) -> None:
             conn.execute(insert(ingest_request_log).values(
-                id=batch, licence_id=grant, requester="synthetic", requested_at=stamp,
+                id=batch, licence_id=grant, requester=requester, requested_at=stamp,
                 priority="P0", status="done" if finished is not None else "queued",
                 finished_at=finished, endpoint_key="mairui.ssjy_all",
+                http_status=http_status if finished is not None else None,
             ))
 
         rows = [
-            (sh_a, 10, 1, 100, 1000, 1),
+            (sh_a, 10, 2, 700, 7000, 100),
             (sh_b, 10, -1, 100, 1000, 100),
             (sh_c, 10, None, 100, 1000, 100),
             (invalid_a, None, 1, 100, 1000, 1),
             (invalid_b, 0, 1, 100, 1000, 1),
             (bj, 10, 1, 100, 1000, 1),
             (bj_no_amount, 10, 1, 100, None, 1),
-            (bj_bad_unit, 10, 1, 100, 1000, 10),
+            (bj_bad_unit, 10, 1, None, 1000, None),
             (bj_no_volume, 10, 1, 0, 1000, 1),
             (bj_suspended, None, None, None, None, 1),
         ]
-        receipt(full_id, licence, NOW, NOW + dt.timedelta(seconds=30))
+        receipt(full_id, licence, observation_at, observation_at + dt.timedelta(seconds=30))
         for code, price, change, volume, amount, unit in rows:
+            payload = {"endpoint": "mairui.ssjy_all", "pc": "0"}
+            if unit is not None:
+                payload["shares_per_unit"] = str(unit)
+            if code == sh_a:
+                payload.update(
+                    dm=code, t="2026-11-16T15:05:00+08:00", p="10", h="11",
+                    l="9", o="10", pc="2", yc="9.8", v="7", cje="7000",
+                )
             conn.execute(insert(quotes_snapshot).values(
-                code=code, ts=NOW, fetched_at=NOW, batch_id=full_id, price=price,
+                code=code, ts=observation_at, fetched_at=observation_at, batch_id=full_id, price=price,
                 pct_change=change, volume=volume, amount=amount, source="mairui",
                 is_suspended=True if code == bj_suspended else None,
                 source_licence_id=licence,
-                payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": unit, "pct_change": "0"},
+                payload=payload,
             ))
         # Unreceipted batches retain the old path and are visible only as a whole.
         personal_batch, future_peer_batch = uuid4(), uuid4()
         for code, batch, stamp in (
-            (sh_a, personal_batch, NOW - dt.timedelta(minutes=1)),
-            (sh_a, future_peer_batch, NOW - dt.timedelta(seconds=20)),
-            (sh_b, future_peer_batch, NOW + dt.timedelta(seconds=1)),
+            (sh_a, personal_batch, observation_at - dt.timedelta(minutes=1)),
+            (sh_a, future_peer_batch, observation_at - dt.timedelta(seconds=20)),
+            (sh_b, future_peer_batch, observation_at + dt.timedelta(seconds=1)),
         ):
             conn.execute(insert(quotes_snapshot).values(
                 code=code, ts=stamp, fetched_at=stamp, source="mairui", source_licence_id=licence,
@@ -340,33 +351,35 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
             ))
         # A newer personal row, queued receipt, future receipt and the other user's
         # completed batch must each leave the completed full-market width intact.
-        later = NOW + dt.timedelta(minutes=1)
+        later = observation_at + dt.timedelta(minutes=1)
         conn.execute(insert(quotes_snapshot).values(
             code=sh_a, ts=later, fetched_at=later, source="mairui", source_licence_id=licence,
             batch_id=uuid4(), price=11, pct_change=0, is_suspended=False, volume=100, amount=1100,
         ))
         receipt(uuid4(), licence, later, later)  # A completed receipt without quote rows.
-        for offset, grant, finish in (
-            (2, licence, None),
-            (3, licence, close_at + dt.timedelta(minutes=1)),
-            (4, other_licence, NOW + dt.timedelta(minutes=4)),
+        for offset, grant, finish, requester, status in (
+            (2, licence, None, "market.close", 200),
+            (3, licence, close_at + dt.timedelta(minutes=1), "market.close", 200),
+            (4, other_licence, observation_at + dt.timedelta(minutes=4), "market.close", 200),
+            (4, licence, observation_at + dt.timedelta(minutes=4), "market.close", 429),
+            (5, licence, observation_at + dt.timedelta(minutes=5), "synthetic", 200),
         ):
-            batch, stamp = uuid4(), NOW + dt.timedelta(minutes=offset)
-            receipt(batch, grant, stamp, finish)
+            batch, stamp = uuid4(), observation_at + dt.timedelta(minutes=offset)
+            receipt(batch, grant, stamp, finish, requester=requester, http_status=status)
             conn.execute(insert(quotes_snapshot).values(
                 code=sh_a, ts=stamp, fetched_at=stamp, source="mairui", source_licence_id=grant,
                 batch_id=batch, price=11, pct_change=0, volume=100, amount=1100,
-                payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": 1},
+                payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": "1"},
             ))
 
     with pg_engine.execution_options(postgresql_readonly=True).connect() as conn:
-        before_receipt = build_market_overview(conn, owner, CLOCK, NOW, 30)
-        live = build_market_overview(conn, owner, CLOCK, NOW + dt.timedelta(minutes=5), 30)
+        before_receipt = build_market_overview(conn, owner, close_clock, observation_at, 30)
+        live = build_market_overview(conn, owner, close_clock, observation_at + dt.timedelta(minutes=5), 30)
         pending_close = build_market_overview(conn, owner, close_clock, close_at, 30)
     assert before_receipt.intraday_observation is None
     assert before_receipt.basis is not None and before_receipt.basis.observed == 1
-    assert before_receipt.data_as_of == NOW - dt.timedelta(minutes=1)
-    assert live.basis is not None and live.data_as_of == NOW
+    assert before_receipt.data_as_of == observation_at - dt.timedelta(minutes=1)
+    assert live.basis is not None and live.data_as_of == observation_at
     assert (live.basis.eligible, live.basis.observed, live.basis.missing) == (5, 3, 2)
     assert (live.basis.trading, live.basis.suspended) == (2, None)
     assert live.breadth is not None
@@ -376,7 +389,7 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     with pg_engine.begin() as conn:
         for code, close, suspended in ((sh_a, 9, False), (sh_b, None, True)):
             conn.execute(insert(daily_bars).values(
-                code=code, trade_date=NOW.date(), adj_type="none", source="mairui",
+                code=code, trade_date=observation_at.date(), adj_type="none", source="mairui",
                 source_licence_id=licence, fetched_at=close_at - dt.timedelta(minutes=1),
                 close=close, pre_close=10, volume=100 if close else 0,
                 amount=900 if close else 0, is_suspended=suspended,
@@ -386,11 +399,11 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     assert result.basis is not None and result.basis.mode == "close"
     assert (result.basis.eligible, result.basis.observed, result.basis.suspended) == (5, 1, 1)
     assert result.basis.missing == 3
-    assert result.data_as_of == NOW.replace(hour=7)
+    assert result.data_as_of == observation_at.replace(minute=0)
     assert result.breadth is not None and (result.breadth.up, result.breadth.down) == (0, 1)
     observation = result.intraday_observation
     assert observation is not None and observation == live.intraday_observation
-    assert (observation.data_as_of, observation.observed, observation.trading) == (NOW, 8, 3)
+    assert (observation.data_as_of, observation.observed, observation.trading) == (observation_at, 8, 3)
     assert observation.suspended is None and observation.breadth is not None
     assert (observation.breadth.up, observation.breadth.down, observation.breadth.flat) == (2, 1, 0)
     assert observation.breadth.limit_up is observation.breadth.limit_down is None

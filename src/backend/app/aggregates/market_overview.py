@@ -258,6 +258,8 @@ def _latest_full_market_id(
         .where(
             *_full_market_receipts(licence, day),
             r.status == "done",
+            r.requester.in_(("market.intraday", "market.close")),
+            r.http_status == 200,
             r.finished_at <= as_of,
             visible_row.exists(),
         )
@@ -496,8 +498,7 @@ def _full_market_trade(row: object, price: Decimal | None, change: Decimal | Non
     unit = _payload(row, "shares_per_unit")
     return (
         _payload(row, "endpoint") == FULL_MARKET_ENDPOINT
-        and type(unit) is int
-        and unit in (1, 100)
+        and unit in ("1", "100")
         and _positive(price)
         and change is not None
         and _positive(_decimal(_row_value(row, "volume")))
