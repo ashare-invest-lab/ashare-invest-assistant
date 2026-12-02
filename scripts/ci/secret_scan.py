@@ -34,7 +34,9 @@ gitleaks 一侧的同一排除在 scripts/ci/gitleaks_run.sh 里（git log paths
 本脚本的命中先换算成对应的 gitleaks 规则 ID（LINE_RULE_GL_IDS 等），再用 ``git blame`` 找出这一行是
 哪个提交、哪个文件的第几行引入的；只有“引入它的提交+文件+规则+行号”恰好等于某条指纹时才放行。
 因此后续提交原样带过来的同一行仍被放行（gitleaks 本来也只报引入它的那个提交），
-而换了提交（重新引入同样内容）或换了行（新增一行同样内容）都照样拦。工作区/暂存区模式没有提交，不适用指纹。
+而换了提交（重新引入同样内容）或换了行（新增一行同样内容）都照样拦。若该规则+路径在允许清单
+登记了 sha256，当前文件版本摘要还必须匹配；即使只改非命中行，旧指纹也不继续放行。
+工作区/暂存区模式没有提交，不适用指纹。
 """
 
 from __future__ import annotations
@@ -85,14 +87,14 @@ S7_EXEMPT_PATH = re.compile(r"^(?:docs/[^/]+\.md|tests/fixtures/broker_statement
 FIXTURE_MARKER = "# SYNTHETIC"
 
 A = re.ASCII  # \b 只按 ASCII 判定（与 gitleaks/RE2 一致：中文字符视为非单词字符）
-S1_PUBLIC_NEWS_RE = re.compile(r"(?i)^www\.mairuiapi\.com/news/[a-z0-9-]+/?$", A)
+S1_PUBLIC_NEWS_RE = re.compile(r"(?i)^www\.mairuiapi\.com(?-i:/news/[a-z0-9-]+/?$)", A)
 LINE_RULES: list[tuple[str, str, re.Pattern[str]]] = [
     (
         "S1",
         BLOCK,
         re.compile(
             r"(?i)(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)"
-            r"/\S+/[A-Za-z0-9-]{16,}",
+            r"/\S+/[A-Za-z0-9-]{16,}[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]*",
             A,
         ),
     ),
@@ -182,6 +184,13 @@ class AllowList:
             return True
         return False
 
+    def fingerprint_digest_allowed(self, rule: str, path: str, sha256: str) -> bool:
+        registered = [
+            e for e in self.path_entries
+            if e["rule"] in (rule, "*") and fnmatch.fnmatchcase(path, e["path"]) and e.get("sha256")
+        ]
+        return not registered or any(e["sha256"] == sha256 for e in registered)
+
     def desensitized_entry(self, path: str, sha256: str) -> dict | None:
         for e in self.path_entries:
             if e["path"] == path and e.get("sha256") == sha256 and e.get("reviewer"):
@@ -260,10 +269,12 @@ def blame_origin(repo: Path, commit: str, path: str, line: int) -> tuple[str, st
     return head[0], fname, int(head[1])
 
 
-def fingerprint_allowed(repo: Path, fps: set[Fingerprint], f: "Finding") -> bool:
+def fingerprint_allowed(repo: Path, fps: set[Fingerprint], f: Finding, allow: AllowList) -> bool:
     if not fps or not f.gl_rule or f.line < 1 or not FULL_SHA.match(f.where):
         return False
     if not any(fp[2] == f.gl_rule for fp in fps):
+        return False
+    if not allow.fingerprint_digest_allowed(f.rule, f.path, f.digest):
         return False
     origin = blame_origin(repo, f.where, f.path, f.line)
     return origin is not None and (origin[0], origin[1], f.gl_rule, origin[2]) in fps
@@ -353,6 +364,7 @@ class Finding:
     value: str
     where: str = ""  # 提交（完整 sha）或 staged/空
     gl_rule: str = ""  # 对应的 gitleaks 规则 ID（指纹匹配用；告警级规则为空）
+    digest: str = ""  # 当前文件版本摘要；有登记的指纹不得跨内容版本继承
 
     def render(self) -> str:
         where = self.where[:10] if FULL_SHA.match(self.where) else self.where
@@ -384,7 +396,7 @@ def scan_blob(path: str, data: bytes, snap: Snapshot, allow: AllowList, where: s
             return
         if rule in FIXTURE_RULES and fx is not None and fx.exempt and value in fx.fake_ids:
             return
-        out.append(Finding(path, line, rule, level, value, where, gl_rule))
+        out.append(Finding(path, line, rule, level, value, where, gl_rule, digest))
 
     fx = fixture_verdict(path, data, snap, allow)
 
@@ -546,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     for path, data, snap, where in it:
         scanned += 1
         for f in scan_blob(path, data, snap, allow, where):
-            if fingerprint_allowed(repo, fps, f):
+            if fingerprint_allowed(repo, fps, f, allow):
                 continue
             if f.level == BLOCK:
                 blocks += 1

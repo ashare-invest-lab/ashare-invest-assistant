@@ -67,7 +67,17 @@ _S1_NEWS_CASES = [
         + "ABCDEF0123456789ABCD",
         True,
     ),
-    (_s1_url("WWW", "/NEWS/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), False),
+    (_s1_url("WWW", "/NEWS/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821/") + "/", True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821") + "//", True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821") + "?x=1", True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821") + "/?x=1", True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821") + "#x", True),
+    (_s1_url("www", "/news/history-full-minute-kline-pro-20260821") + "/#x", True),
+    (_s1_url("www", "/NEWS/history-full-minute-kline-pro-20260821"), True),
+    (_s1_url("www", "/news/HISTORY-FULL-MINUTE-KLINE-PRO-20260821"), True),
+    (_s1_url("WWW", "/news/history-full-minute-kline-pro-20260821/"), False),
+    ("[news](" + _s1_url("www", "/news/history-full-minute-kline-pro-20260821/") + ")", False),
     *((line, True) for line in _S1_REVIEW_NEGATIVES),
 ]
 
@@ -729,6 +739,30 @@ def test_gitleaksignore_positive(tmp_repo: Path) -> None:
     assert r.returncode == 0, r.stdout  # A 引入、B 原样带过去的同一行都放行
     if gitleaks_bin():
         assert _gl_history(tmp_repo) == set()
+
+
+def test_gitleaksignore_content_change_requires_registered_digest(tmp_repo: Path) -> None:
+    a = _fingerprint_repo(tmp_repo)
+    content_a = "x = 1\n" + _s1_line() + "\n"
+    content_b = "x = 2\n" + _s1_line() + "\ny = 3\n"
+    entries = [
+        {
+            "rule": "S1", "path": "a.py", "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            "reason": "synthetic exact version", "added_by": "test", "added_at": "2026-12-01",
+        }
+        for content in (content_a, content_b)
+    ]
+    write(tmp_repo, ".secretscan-allow.yaml", yaml.safe_dump({"entries": entries}))
+    write(tmp_repo, ".gitleaksignore", f"{a}:a.py:{S1_GL}:2\n")
+    commit_all(tmp_repo, "register-digests-and-fingerprint")
+    before = git(tmp_repo, "rev-parse", "HEAD").strip()
+    write(tmp_repo, "a.py", "x = 3\n" + _s1_line() + "\ny = 3\n")
+    after = commit_all(tmp_repo, "change-nonmatching-line")
+    result = subprocess.run(
+        [sys.executable, str(CI_DIR / "secret_scan.py"), "range", f"{before}..{after}",
+         "--repo", str(tmp_repo)], capture_output=True, text=True,
+    )
+    assert result.returncode == 1 and "a.py:2:S1" in result.stdout
 
 
 @pytest.mark.parametrize("variant", ["other-commit", "other-line", "other-file", "other-rule", "wrong-line-fp"])
