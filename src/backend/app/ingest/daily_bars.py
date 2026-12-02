@@ -208,7 +208,7 @@ _WIRE_NETWORK_TOKENS = frozenset({
     "uncertain_network_result",
     "transport_or_response_failed_no_retry",
 })
-_UNKNOWN_NETWORK_RESULT = "uncertain_network_result"
+_UNKNOWN_NETWORK_RESULT = "unknown_network_result"
 
 
 def _wire_token(value: str) -> str:

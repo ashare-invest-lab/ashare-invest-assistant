@@ -12,8 +12,6 @@ from types import SimpleNamespace
 import pytest
 import redis
 import yaml
-from sqlalchemy import func, insert, select, update
-
 from app import bj_offline_volume
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
@@ -28,6 +26,8 @@ from app.ingest import daily_lists, egress, runtime
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars_outbox import enqueue
+from sqlalchemy import func, insert, select, update
+
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 DAY = dt.date(2026, 11, 16)
@@ -145,7 +145,12 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
 
 
 def sources(w):
-    from app.ingest.daily_bars_gapfill import DailyGap, GapfillInputs, Observation, QuotaEvidence
+    from app.ingest.daily_bars_gapfill import (
+        DailyGap,
+        GapfillInputs,
+        Observation,
+        QuotaEvidence,
+    )
 
     return GapfillInputs(
         scan=lambda conn, now: [
@@ -228,18 +233,18 @@ def test_gapfill_pause_sends_zero(world):
     assert counts(w) == [0, 0] and w.calls == []
 
 
-def seed_pending(w):
+def seed_pending(w, *, day=DAY, window=1, codes=CODES[:1]):
     with w.engine.begin() as conn:
         assert (
             enqueue(
                 conn,
-                trade_date=DAY,
+                trade_date=day,
                 user_id=OWNER,
-                window_trading_days=1,
+                window_trading_days=window,
                 batch_kind="backfill",
-                codes=CODES[:1],
+                codes=codes,
                 now=NOW,
-                auto_cap=5,
+                auto_cap=5 if window == 1 else None,
                 grant_reader=lambda _: w.grant,
             )
             == 1
@@ -534,6 +539,45 @@ def test_missing_entire_middle_day_and_latest_day_one_cell(world):
             NOW.date(),
         ]
 
+
+
+def test_outstanding_window_one_skips_pending_later_batch(world):
+    from app.ingest.daily_bars_gapfill import DailyGap
+
+    w = world
+    w.booked, w.planned = set(), set()
+    seed_pending(w, day=NOW.date(), window=1)
+    with w.engine.connect() as conn:
+        cell = DailyGap(OWNER, DAY, CODES[0], LICENCE)
+        assert sources(w).outstanding(conn, cell, None) is True
+
+
+def test_outstanding_full_window_skips_pending_later_batch(world):
+    from app.ingest.daily_bars_gapfill import DailyGap
+
+    w = world
+    w.booked, w.planned = set(), set()
+    with w.engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [
+            {"date": dt.date(2026, 11, n), "is_open": True} for n in (17, 18, 19)
+        ])
+    seed_pending(w, day=NOW.date(), window=3, codes=CODES[:1])
+    with w.engine.connect() as conn:
+        cell = DailyGap(OWNER, DAY, CODES[0], LICENCE)
+        assert sources(w).outstanding(conn, cell, None) is True
+
+
+def test_outstanding_short_window_falls_back_to_codes(world):
+    from app.ingest.daily_bars_gapfill import DailyGap
+
+    w = world
+    w.booked, w.planned = set(), set()
+    seed_pending(w, day=NOW.date(), window=3, codes=CODES[:1])
+    with w.engine.connect() as conn:
+        first = DailyGap(OWNER, DAY, CODES[0], LICENCE)
+        other = DailyGap(OWNER, DAY, CODES[1], LICENCE)
+        assert sources(w).outstanding(conn, first, None) is False
+        assert sources(w).outstanding(conn, other, None) is True
 
 def test_after_send_failure_charges_once_and_does_not_replay(world):
     w = world

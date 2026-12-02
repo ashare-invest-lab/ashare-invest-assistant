@@ -143,5 +143,5 @@ def test_unknown_wire_text_is_normalized(wire_world, monkeypatch):  # noqa: F811
         raise egress.WireNetworkError("arbitrary transport text")
     outcome, row = _run_first_page(world, monkeypatch, fake_egress)
     assert outcome == "halted"
-    assert row["stats"]["response"]["network_result"] == "uncertain_network_result"
+    assert row["stats"]["response"]["network_result"] == "unknown_network_result"
     assert "arbitrary" not in str(row["stats"])
