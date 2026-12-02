@@ -194,16 +194,45 @@ describe('T-F34 全局状态 S1–S9（契约 §4 用例 1–9、16）', () => {
     expect(screen.getByRole('link', { name: '导入交割单' })).toHaveAttribute('href', '/portfolio/import');
     expect(reportRequests()).toHaveLength(0);
   });
-  it('有核对记录但未完成且无持仓，摘要和顶部提示不要求重新导入', async () => {
-    await setup(today({
-      reconciliation: { status: 'not_imported', as_of: '2026-10-21T01:45:00Z', diff_count: 0, important_count: 0 },
-      focus: { items: [], more: false },
-    }));
-    await settled(false);
+  const account = '00000000-0000-4000-8000-000000000001';
+  const sold = () => today({
+    account_id: account,
+    reconciliation: { status: 'not_imported', as_of: '2026-10-21T01:45:00Z', diff_count: 0, important_count: 0 },
+    focus: { items: [], more: false },
+  });
+  it('无账户或休市时，核对时间不解除原有的日报请求限制', () => {
+    expect(preReportState({ ...sold(), account_id: null })).toBe('S1');
+    expect(preReportState({ ...sold(), session: 'non_trading_day' })).toBe('S3');
+  });
+  it.each([false, true])('清仓后仍有待核项，读取同账户已完成日报（有估值 %s）', async (known) => {
+    const valuation = { ...ACCOUNT, total_assets: '2000.00', cash: '2000.00', position_pct: '0', pnl_day: '0' };
+    await setup(sold(), { ...todayViewReport(DATE, [], known ? valuation : null), account_id: account });
+    await settled(true);
+    expect(barState()).toBe('S2');
+    expect(reportRequests()).toHaveLength(1);
+    if (known) {
+      expect(screen.getByTestId('today-account-cash')).toHaveTextContent('2,000.00');
+      expect(screen.getByTestId('today-account-pnl')).toHaveTextContent('0.00');
+    } else {
+      expect(screen.getByTestId('today-account-unavailable')).toBeInTheDocument();
+    }
     expect(screen.getByTestId('today-status-bar')).not.toHaveTextContent(/没有导入|导入交割单/);
     const rec = screen.getByTestId('today-reconciliation');
     expect(rec).toHaveTextContent('未完成对账');
     expect(within(rec).getByRole('link')).toHaveAttribute('href', '/portfolio?tab=reconciliation');
+  });
+  it('日报不属于当前账户时不借用其估值', async () => {
+    await setup(sold(), { ...todayViewReport(DATE, [], ACCOUNT), account_id: '00000000-0000-4000-8000-000000000002' });
+    expect(await screen.findByText(/日报未关联当前账户/)).toBeInTheDocument();
+    expect(screen.queryByTestId('today-account-total')).toBeNull();
+  });
+  it.each([null, 'invalid', '2099-01-01T00:00:00Z'])('缺少有效核对时间 %s 不放行空持仓日报', async (at) => {
+    const input = sold();
+    input.reconciliation.as_of = at;
+    await setup(input);
+    await settled(false);
+    expect(barState()).toBe('S1');
+    expect(reportRequests()).toHaveLength(0);
   });
   it('用例2 S2：已对账但无持仓', async () => {
     await setup(today({ focus: { items: [{ ...held, holding: null }], more: false } }));

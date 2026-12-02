@@ -38,8 +38,8 @@
 
 | # | 状态 | 判定（字段） | 用户文案 | 显示字段 / 操作 |
 | --- | --- | --- | --- | --- |
-| S1 | 未导入持仓 | `/today.reconciliation.status` 为 not_imported，且 `focus.items` 中没有任何一行 `holding` 非空 | 还没有导入持仓，导入后才能生成你的日报。 | 按钮「导入交割单」，去向 /portfolio/import |
-| S2 | 已导入但无持仓 | reconciliation 不是 not_imported，且 `focus.items` 中没有任何一行 `holding` 非空 | 当前没有持仓，日报只覆盖你的自选。 | 无 |
+| S1 | 未导入持仓 | `/today.reconciliation.status` 为 not_imported，当前账户无可核实的对账记录，且 `focus.items` 中没有任何一行 `holding` 非空 | 还没有导入持仓，导入后才能生成你的日报。 | 按钮「导入交割单」，去向 /portfolio/import |
+| S2 | 已导入但无持仓 | 无持仓且对账已完成，或交易日内无持仓、未完成对账但当前账户已有核对记录 | 当前没有持仓，日报只覆盖你的自选。未完成对账时显示「当前没有可展示的持仓，未完成对账。」 | 无 |
 | S3 | 非交易日 | `session` 为 non_trading_day | 今天休市，没有新的日报。 | `trade_date` |
 | S4 | 盘后数据准备中 | 交易日；`daily_report.status` 为 not_yet 或 generating；北京时间 ≥ 15:00（含收盘后的 closed 时段），且不满足 S5（§7 ①，T-A142 修订） | 盘后数据准备中，日报约 17:30 生成。 | 若已有 `focus` 行带候选信号，追加一句：「候选信号已更新。」 |
 | S5 | 日报逾时未生成 | 交易日；北京时间已到 17:45（含）；`daily_report.status` 仍为 not_yet | 今日日报还没有生成，请稍后再看。 | 无 |
@@ -134,7 +134,7 @@
 `diff_types` 的形状与缺省语义以 `docs/api-contract.md` §5.3 为准。HTTP 投影中该键必须出现。旧档缺该字段时投影为 `[]`，不得当成当时无差异。
 
 **用例**（共 16 条）：
-1. Given `reconciliation.status` 为 not_imported，focus 中没有持仓 / When 渲染 / Then 状态条显示「还没有导入持仓…」，并有指向 /portfolio/import 的「导入交割单」，不请求日报。
+1. Given `reconciliation.status` 为 not_imported，无核对记录，focus 中没有持仓 / When 渲染 / Then 状态条显示「还没有导入持仓…」，并有指向 /portfolio/import 的「导入交割单」，不请求日报。若当前账户已有有效核对时间且不晚于 `server_time`，交易日按 S2 处理，休市按 S3 处理。S2 照常请求 ready 日报。当前账户与日报归属不符时，不展示该日报的账户数据或缺口。
 2. Given reconciliation 为 matched、focus 中没有持仓 / Then 显示「当前没有持仓，日报只覆盖你的自选。」
 3. Given session 为 non_trading_day / Then 显示「今天休市，没有新的日报。」，不请求日报。
 4. Given server_time 为北京 17:20、status 为 not_yet / Then 显示 S4，不请求日报。

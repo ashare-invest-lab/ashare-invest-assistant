@@ -87,7 +87,9 @@ export function TodayPage() {
   const rec = Object.hasOwn(RECONCILIATION, t.reconciliation.status) ? RECONCILIATION[t.reconciliation.status] : { text: '未知状态', color: undefined };
   const dr = t.daily_report;
   // T-F34 全局状态（契约 §2.1）：先看不依赖日报的 S1–S5；日报 ready 时由日报 gaps 判 S6–S8/S9；日报未取回前不判定
-  const report = reportDate && rq.data ? rq.data : null;
+  const received = reportDate && rq.data ? rq.data : null;
+  const otherAccount = received && t.account_id && received.account_id !== t.account_id;
+  const report = otherAccount ? null : received;
   const reportFaults = report?.gaps.filter((g) => g.reason !== 'suspended') ?? [];
   const reportSuspensions = report?.gaps.filter((g) => g.reason === 'suspended') ?? [];
   const pre = preReportState(t);
@@ -149,7 +151,9 @@ export function TodayPage() {
             )}
           </span>
         </section>
-        {report ? <TodayAccount report={report} today={t} /> : null}
+        {otherAccount ? (
+          <section className="today-card" aria-label="账户总览">这份日报未关联当前账户，无法展示账户总览。</section>
+        ) : report ? <TodayAccount report={report} today={t} /> : null}
       </div>
 
       <Section title="重点关注" k="focus" data={t} testId="today-focus">

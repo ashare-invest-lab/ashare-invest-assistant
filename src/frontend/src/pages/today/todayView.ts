@@ -55,7 +55,13 @@ export const hasSuggestion = (t: TodayResponse) => t.focus.items.some((r) => r.s
 
 /** 不依赖日报的前置状态（S1–S5）；都不命中返回 null */
 export function preReportState(t: TodayResponse, expectedAt: string = REPORT_EXPECTED_AT): GlobalState | null {
-  if (!hasHolding(t)) return t.reconciliation.status === 'not_imported' ? 'S1' : 'S2';
+  if (!hasHolding(t)) {
+    if (t.reconciliation.status !== 'not_imported') return 'S2';
+    // 清仓后可能已完成估值，但仍缺独立核对证据。有本账户核对记录时照常读取已完成的日报。
+    const at = t.reconciliation.as_of;
+    if (!t.account_id || !at || !(Date.parse(at) <= Date.parse(t.server_time))) return 'S1';
+    return t.session === 'non_trading_day' ? 'S3' : 'S2';
+  }
   if (t.session === 'non_trading_day') return 'S3';
   const st = t.daily_report.status;
   if (st === 'ready') return null;
