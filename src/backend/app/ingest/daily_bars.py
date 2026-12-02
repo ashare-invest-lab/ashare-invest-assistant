@@ -207,6 +207,7 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
 _WIRE_NETWORK_TOKENS = frozenset({
     "uncertain_network_result",
     "transport_or_response_failed_no_retry",
+    "incomplete_response",
 })
 _UNKNOWN_NETWORK_RESULT = "unknown_network_result"
 
@@ -303,7 +304,7 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    on_transport=observe if on_transport is not None else None,
+                    **({"on_transport": observe} if on_transport is not None else {}),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))

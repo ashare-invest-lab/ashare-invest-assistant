@@ -327,7 +327,7 @@ def _transport_evidence(
                 elif phase == "error":
                     conn.execute(update(ingest_request_log).where(
                         ingest_request_log.c.id == row_id
-                    ).values(status="failed", http_status=None,
+                    ).values(status="failed", http_status=data.get("http_status"),
                              mairui_code=fetcher._wire_token(
                                  str(data.get("token", "unknown_network_result"))
                              ),

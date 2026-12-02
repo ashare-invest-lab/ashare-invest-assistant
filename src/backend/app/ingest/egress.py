@@ -255,6 +255,15 @@ class WireNetworkError(DailyHaltError):
     """Transport failed with unknown delivery after admission to the shared exit."""
 
 
+class IncompleteResponseError(WireNetworkError):
+    """The 200 header arrived, but its body could not be read completely."""
+
+    def __init__(self) -> None:
+        super().__init__("transport_or_response_failed_no_retry")
+        self.http_status = 200
+        self.evidence_code = "incomplete_response"
+
+
 class _BeforeRequestError(Exception):
     """Carry a pre-send gate refusal across the sanitizing transport boundary."""
 
@@ -309,7 +318,7 @@ def _https_get(
         except (OSError, http.client.HTTPException):
             if response.status != 200:
                 return response.status, None
-            raise
+            raise IncompleteResponseError() from None
         if len(payload) > max_payload:
             if response.status != 200:
                 return response.status, None
@@ -833,15 +842,19 @@ def mairui_get(
                         status_code, body = transport(path, secret)
                     if on_response is not None and status_code:
                         observe_response(body)
+            pre_send_failed = status_code == 0 and not wire_started
+            if pre_send_failed:
+                observe_transport("pre_send", {"path": path, "reason": "rejected"})
             signal, business_code = response_signal(status_code, body)
-            observe_transport("response", {
+            if not pre_send_failed:
+                observe_transport("response", {
                 "path": path, "http_status": status_code or None,
                 "mairui_code": business_code, "classification": signal.value,
-                "latency_ms": (
-                    int((time.monotonic() - wire_started_at) * 1000)
-                    if wire_started_at is not None else None
-                ),
-            })
+                    "latency_ms": (
+                        int((time.monotonic() - wire_started_at) * 1000)
+                        if wire_started_at is not None else None
+                    ),
+                })
             limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
         finally:
             if slot is not None:
@@ -863,8 +876,12 @@ def mairui_get(
         elif wire_started:
             observe_transport("error", {
                 "path": path,
-                "token": str(exc) if isinstance(exc, WireNetworkError)
-                else "transport_or_egress_failed_no_retry",
+                "http_status": getattr(exc, "http_status", None),
+                "token": getattr(
+                    exc, "evidence_code",
+                    str(exc) if isinstance(exc, WireNetworkError)
+                    else "transport_or_egress_failed_no_retry",
+                ),
             })
         _settle_failed_call(core, dispatched, clock, verify=verify)
         if persist_network_backoff and not verify and isinstance(
@@ -913,5 +930,6 @@ def mairui_get(
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
         _persist_pause(engine, core, licence_id, user_id, signal, recognized)
-    observe_transport("settled", {"path": path})
+    if not pre_send_failed:
+        observe_transport("settled", {"path": path})
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)
