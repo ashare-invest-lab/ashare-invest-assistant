@@ -471,6 +471,22 @@ quotes_snapshot = Table(
     comment="只保留当日 + 近 5 日（清理由后端定时任务做）",
 )
 Index(
+    "ix_quotes_snapshot_licence_batch_ts",
+    quotes_snapshot.c.source_licence_id,
+    quotes_snapshot.c.batch_id,
+    quotes_snapshot.c.ts,
+    postgresql_include=["fetched_at", "code", "source"],
+    postgresql_where=quotes_snapshot.c.batch_id.is_not(None),
+)
+Index(
+    "ix_quotes_snapshot_licence_fetch",
+    quotes_snapshot.c.source_licence_id,
+    quotes_snapshot.c.fetched_at.desc(),
+    postgresql_include=["code", "source", "batch_id", "ts"],
+    postgresql_where=quotes_snapshot.c.batch_id.is_not(None),
+)
+
+Index(
     "uq_quotes_snapshot_ownership_licence_revision",
     quotes_snapshot.c.code,
     quotes_snapshot.c.ts,
