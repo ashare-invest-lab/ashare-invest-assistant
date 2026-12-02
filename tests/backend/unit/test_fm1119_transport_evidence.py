@@ -40,12 +40,14 @@ def test_evidence_rows_are_fixed_and_deduplicated(c2_world):  # noqa: F811
 def test_evidence_write_failure_is_swallowed(c2_world, monkeypatch):  # noqa: F811
     engine = c2_world.engine
     item = {"priority": "P1", "source_licence_id": uuid.uuid4()}
-    observe = _transport_evidence(engine, uuid.uuid4(), item, {"reserved": 1}, Priority.P1)
+    audit = {"reserved": 1}
+    observe = _transport_evidence(engine, uuid.uuid4(), item, audit, Priority.P1)
     def boom():
         raise RuntimeError("write failed")
     monkeypatch.setattr(engine, "begin", boom)
     observe("wire", {"path": "/synthetic/999991.SH/", "code": "999991.SH",
                      "start": "2026-11-19", "end": "2026-11-19"})
+    assert audit["transport_evidence_write_failed"] is True
 
 
 def test_three_readers_see_lifecycle_without_pollution(c2_world):  # noqa: F811
