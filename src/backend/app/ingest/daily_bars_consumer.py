@@ -446,6 +446,13 @@ def process(
                         outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
                         same_pool,
                     )).mappings().all()
+                    if auto_cell is not None:
+                        # The automatic intent has one code. Ignore only proven disjoint lists.
+                        history = [
+                            row for row in history
+                            if (scope := recovery.legacy_attempt_scope(row)) is None
+                            or auto_cell.code in scope
+                        ]
                     if manual_history:
                         # A new explicit window can repair a hole in a completed run.
                         history = [
@@ -655,10 +662,17 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
-            except (WireNetworkError, ConnectionError, TimeoutError):
+            except WireNetworkError as exc:
                 if approval is None:
                     raise
-                # Preserve the uncertain charge without installing a durable HALT.
+                # Preserve the uncertain charge and fixed transport token without
+                # installing a durable HALT.
+                raise fetcher.ResponseStopError(
+                    0, Signal.NETWORK, None, str(exc)
+                ) from None
+            except (ConnectionError, TimeoutError):
+                if approval is None:
+                    raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 if exc.code in {
