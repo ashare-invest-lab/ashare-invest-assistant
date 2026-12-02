@@ -139,6 +139,7 @@ def read_quotes(
     codes: tuple[str, ...],
     *,
     stale_threshold_s: int = 30,  # config/realtime.yaml default: 2 × 15 seconds.
+    as_of: dt.datetime | None = None,
 ) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
     from app.marketdata.daily_snapshot import active_licence_id
@@ -151,7 +152,7 @@ def read_quotes(
     identities = {row.code: row for row in rows}
     if set(identities) != set(codes):
         raise AppError(ErrorCode.NOT_FOUND)
-    now = dt.datetime.now(dt.UTC)
+    now = as_of if as_of is not None else dt.datetime.now(dt.UTC)
     licence = active_licence_id(conn, owner, now)
     realtime = _realtime_snapshots(conn, codes, licence, now) if licence is not None else {}
     closes = _daily_closes(conn, codes, licence, now) if licence is not None else {}

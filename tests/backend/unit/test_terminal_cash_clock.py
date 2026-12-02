@@ -1,11 +1,16 @@
 """Current cash and position dates on the real terminal route, using isolated PostgreSQL."""
 
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import insert
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import insert, text
 
+from app.api.v1 import aggregates
+from app.auth import deps
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
@@ -16,6 +21,8 @@ from app.db.tables.accounts import (
     trades,
 )
 from app.db.tables.market import quotes_snapshot
+from app.db.read_snapshot import repeatable_read
+from app.schemas.enums import MarketSession
 from tests.backend.unit import test_be_1710a_s1_terminal as fixture
 
 block_upstream = fixture.block_upstream
@@ -27,9 +34,80 @@ rows = fixture.rows
 CODE = "688977.SH"
 
 
+def test_read_snapshot_is_pinned_before_first_business_query(db_engine):
+    visibility = text(
+        "SELECT pg_visible_in_snapshot(CAST(:xid AS xid8), pg_current_snapshot())"
+    )
+    with db_engine.connect() as writer:
+        xid = writer.exec_driver_sql("SELECT pg_current_xact_id()::text").scalar_one()
+        with repeatable_read(db_engine) as reader:
+            # The concurrent transaction finishes before any business SELECT on the reader.
+            writer.commit()
+            assert not reader.scalar(visibility, {"xid": xid})
+            assert (
+                reader.exec_driver_sql("SHOW transaction_isolation").scalar_one()
+                == "repeatable read"
+            )
+            assert (
+                reader.exec_driver_sql("SHOW transaction_read_only").scalar_one()
+                == "on"
+            )
+        with repeatable_read(db_engine) as after:
+            assert after.scalar(visibility, {"xid": xid})
+        assert (
+            writer.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "off"
+        )
+
+
 @pytest.fixture(autouse=True)
 def synthetic_code(monkeypatch):
     monkeypatch.setattr(fixture, "CODE", CODE)
+
+
+def test_terminal_pins_visibility_before_selecting_account(
+    db_engine, clock, business_config, monkeypatch
+):
+    app = FastAPI()
+    app.include_router(aggregates.router)
+    owner = uuid4()
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=owner)
+    app.dependency_overrides[deps.get_engine] = lambda: db_engine
+    app.dependency_overrides[deps.get_settings] = lambda: fixture.slice1.settings_for(
+        business_config, None
+    )
+    monkeypatch.setattr(
+        aggregates,
+        "market_clock",
+        lambda *_: aggregates.models.MarketClock(
+            trade_date=fixture.DAY,
+            session=MarketSession.MORNING,
+        ),
+    )
+    select_account = aggregates.service.select_account
+
+    def concurrent_commit(reader, user, account):
+        with db_engine.begin() as writer:
+            xid = writer.exec_driver_sql(
+                "SELECT pg_current_xact_id()::text"
+            ).scalar_one()
+        assert not reader.scalar(
+            text(
+                "SELECT pg_visible_in_snapshot(CAST(:xid AS xid8), pg_current_snapshot())"
+            ),
+            {"xid": xid},
+        )
+        return select_account(reader, user, account)
+
+    monkeypatch.setattr(aggregates.service, "select_account", concurrent_commit)
+    with TestClient(app) as client:
+        first = client.get("/terminal")
+        assert first.status_code == 200
+        assert (
+            client.get(
+                "/terminal", headers={"If-None-Match": first.headers["etag"]}
+            ).status_code
+            == 304
+        )
 
 
 def snapshot(rows, day, time, version, qty, balance, available=None):
