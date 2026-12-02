@@ -314,7 +314,11 @@ def _transport_evidence(
                             licence_id=item.get("source_licence_id"),
                         ))
                     return
-                if existing is None or existing["status"] != "queued":
+                if existing is None:
+                    return
+                if phase == "wire_reject" and existing["status"] != "queued":
+                    return
+                if phase in {"error", "response"} and existing["status"] != "queued":
                     return
                 if phase == "wire_reject":
                     conn.execute(update(ingest_request_log).where(
@@ -335,9 +339,8 @@ def _transport_evidence(
                         http_status=data.get("http_status"),
                         mairui_code=data.get("mairui_code"),
                         latency_ms=data.get("latency_ms"),
-                        finished_at=now,
                     ))
-                elif phase == "settled":
+                elif phase == "settled" and existing["status"] in {"done", "failed"}:
                     conn.execute(update(ingest_request_log).where(
                         ingest_request_log.c.id == row_id
                     ).values(finished_at=now))

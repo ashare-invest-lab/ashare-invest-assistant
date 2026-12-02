@@ -720,8 +720,12 @@ def mairui_get(
         verify=verify,
     )
     now = clock()
-    check_gates()
-    check_shared_state()
+    try:
+        check_gates()
+        check_shared_state()
+    except Exception:
+        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        raise
     if preflight:
         preflight()
     mem_status = core.state(licence_id).status
@@ -854,7 +858,9 @@ def mairui_get(
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
-        if wire_started:
+        if not wire_started:
+            observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        elif wire_started:
             observe_transport("error", {
                 "path": path,
                 "token": str(exc) if isinstance(exc, WireNetworkError)

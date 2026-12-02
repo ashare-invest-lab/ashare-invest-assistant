@@ -4,11 +4,15 @@ from __future__ import annotations
 import uuid
 
 from app.db.tables.ops import ingest_request_log
+from app.ingest import egress as _egress
 from app.ingest.daily_bars_consumer import _transport_evidence
 from app.ingest.state import Priority
 from sqlalchemy import select
 
+_REAL_GET = _egress.mairui_get
+
 from tests.backend.unit.test_daily_bars_consumer_c2 import world as c2_world  # noqa: F401
+from tests.backend.unit.test_daily_bars_recover_552_halt import wire_world  # noqa: F401
 
 
 def test_evidence_rows_are_fixed_and_deduplicated(c2_world):  # noqa: F811
@@ -89,3 +93,129 @@ def test_three_readers_see_lifecycle_without_pollution(c2_world):  # noqa: F811
         first = conn.execute(select(ingest_request_log).where(
             ingest_request_log.c.dedup_key.like("%:1"))).mappings().one()
         assert (first["status"], first["http_status"]) == ("done", 200)
+
+
+def _run_real(world, monkeypatch, transport, item=None):
+    from app.ingest import daily_bars as bars
+    from app.ingest import egress, runtime
+
+    from tests.backend.unit import test_daily_bars_consumer_c2 as c2
+
+    real_get = _REAL_GET
+    def wrapped(**kwargs):
+        return real_get(**kwargs, transport=transport)
+    monkeypatch.setattr(egress, "mairui_get", wrapped)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: world.core)
+    monkeypatch.setattr(bars, "history_path", lambda code: f"/synthetic/{code}/")
+    source = bars.MairuiDailyBarsSource(secret_loader=lambda *_: "synthetic")
+    if item is None:
+        item = c2.queue(world, seq=0, kind="backfill")
+    outcome = c2.process(world, item, transport=source)
+    return outcome, item
+
+
+def test_normal_process_lifecycle(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    def transport(path, secret, query="", decimal=False):
+        day = query.split("st=")[1].split("&")[0]
+        return 200, [{"t": day, "o": 10, "h": 11, "l": 9, "c": 10, "pc": 10,
+                      "v": 1, "a": 10, "sf": 0}]
+    outcome, _item = _run_real(world, monkeypatch, transport)
+    assert outcome in {"done", "failed", "halted", "pending", "yielded"}
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(ingest_request_log).order_by(
+            ingest_request_log.c.requested_at)).mappings().all()
+    assert rows and any(row["status"] == "done" for row in rows)
+    done = [row for row in rows if row["status"] == "done"]
+    assert all(row["http_status"] == 200 and row["latency_ms"] is not None for row in done)
+
+
+def test_connect_failure_marks_unknown(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    def transport(path, secret, query="", decimal=False):
+        raise OSError("fictional connect failure")
+    outcome, _ = _run_real(world, monkeypatch, transport)
+    assert outcome in {"halted", "failed"}
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(ingest_request_log)).mappings().all()
+    assert len(rows) == 1
+    assert (rows[0]["status"], rows[0]["http_status"]) == ("failed", None)
+    assert rows[0]["mairui_code"] in {"uncertain_network_result", "transport_or_egress_failed_no_retry"}
+
+
+def test_presend_shared_reject_is_dropped_without_transport(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    called = []
+    def transport(*_args, **_kwargs):
+        called.append(1)
+        return 200, []
+    def reject(*_args, **_kwargs):
+        raise _egress.EgressDenied("shared_pause")
+    monkeypatch.setattr(_egress, "_check_operator_pause", reject)
+    outcome, _ = _run_real(world, monkeypatch, transport)
+    assert outcome in {"delayed", "failed"}
+    assert called == []
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(ingest_request_log)).mappings().all()
+    assert [row["status"] for row in rows] == ["dropped"]
+
+
+def test_explicit_limit_is_failed(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    def transport(*_args, **_kwargs):
+        return 429, None
+    outcome, _ = _run_real(world, monkeypatch, transport)
+    assert outcome in {"halted", "failed"}
+    with world.engine.connect() as conn:
+        row = conn.execute(select(ingest_request_log)).mappings().one()
+    assert row["status"] == "failed"
+    assert row["http_status"] == 429
+
+
+def test_settle_failure_keeps_response_row(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    def transport(path, secret, query="", decimal=False):
+        day = query.split("st=")[1].split("&")[0]
+        return 200, [{"t": day, "o": 10, "h": 11, "l": 9, "c": 10, "pc": 10,
+                      "v": 1, "a": 10, "sf": 0}]
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("fictional settle failure")
+    monkeypatch.setattr(_egress.pacing, "settle", boom)
+    outcome, _item = _run_real(world, monkeypatch, transport)
+    assert outcome in {"failed", "halted", "pending", "delayed"}
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(ingest_request_log)).mappings().all()
+    assert len(rows) == 1
+    assert rows[0]["status"] == "done" and rows[0]["http_status"] == 200
+    assert rows[0]["finished_at"] is None
+
+
+def test_repeated_process_adds_no_evidence(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    def transport(path, secret, query="", decimal=False):
+        day = query.split("st=")[1].split("&")[0]
+        return 200, [{"t": day, "o": 10, "h": 11, "l": 9, "c": 10, "pc": 10,
+                      "v": 1, "a": 10, "sf": 0}]
+    _outcome, item = _run_real(world, monkeypatch, transport)
+    _run_real(world, monkeypatch, transport, item=item)
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(ingest_request_log)).mappings().all()
+    assert len(rows) == 2
