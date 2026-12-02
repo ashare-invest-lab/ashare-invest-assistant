@@ -713,3 +713,124 @@ def test_migration_emits_postgres_ddl():
     assert "CREATE TABLE market.ex_rights_events" in ddl
     assert "CREATE TABLE market.minute_file_catalog" in ddl
     assert "create_hypertable" not in ddl
+
+
+def test_hf_checked_catalog_rejects_unknown_and_preserves_originals(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta
+
+    pa = pytest.importorskip("pyarrow")
+    pytest.importorskip("numpy")
+    from probes import hf_minute_check as hf
+
+    monkeypatch.setattr(hf, "PREFIXES", {"SH": {"999"}, "SZ": {"999"}})
+    start = datetime.fromisoformat("2026-08-04T09:31:00+08:00")
+    full = [start + timedelta(minutes=m) for m in (*range(120), *range(210, 330))]
+    second, third, tail = [start + timedelta(days=n) for n in (1, 2, 3)]
+    rows = []
+
+    def sample(ex, sid, times, edits):
+        symbol = str(999990 + sid)
+        p = tmp_path / hf.INPUT / ex / (symbol + ".parquet")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        template = {
+            "symbol": symbol,
+            "exchange": ex,
+            "is_bj": ex == "BJ",
+            "volume": 101,
+            "open": 12.5,
+            "high": 12.5,
+            "low": 12.5,
+            "close": 12.5,
+            "turnover": 1262.5,
+        }
+        table = pa.Table.from_pylist(
+            [template | edits.get(i, {}) for i in range(len(times))]
+        )
+        table = table.append_column(
+            "timestamp", pa.array(times, type=pa.timestamp("us", tz="Asia/Shanghai"))
+        )
+        hf.pq.write_table(table, p, row_group_size=2)
+        sizes = hf.Counter(t.date() for t in times)
+        rows.append(
+            {
+                "exchange": ex,
+                "symbol": symbol,
+                "is_bj": str(ex == "BJ"),
+                "rows": len(times),
+                "days": len(sizes),
+                "first_ts": min(times).isoformat(),
+                "last_ts": max(times).isoformat(),
+                "bars_per_day_min": min(sizes.values()),
+                "bars_per_day_max": max(sizes.values()),
+                "bytes": p.stat().st_size,
+                "sha256": hf.sha(p.read_bytes()),
+            }
+        )
+        return p
+
+    clean = sample("SH", 1, [*full, tail], {1: {"volume": 0, "turnover": 0.0}})
+    dirty = sample(
+        "SZ",
+        2,
+        [second, start, third, start, second],
+        {2: {"close": 12.5002}, 4: {"volume": 2, "turnover": 25.0}},
+    )
+    sample("BJ", 3, full, {})
+    sample("SH", 4, [start], {0: {"symbol": "999995"}})
+    sample(
+        "SZ",
+        5,
+        [start, second - timedelta(minutes=1), third],
+        {0: {"turnover": 12.5}, 2: {"low": float("nan")}},
+    )
+    folder = tmp_path / hf.INPUT
+    with (folder / "manifest_files.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=rows[0])
+        w.writeheader()
+        w.writerows(rows)
+    summary = {
+        "source_repo": hf.SOURCE,
+        "revision": hf.REV,
+        "failed_files": 0,
+        "stocks": len(rows),
+        "total_rows": sum(r["rows"] for r in rows),
+        "total_bytes": sum(r["bytes"] for r in rows),
+        "first_ts": start.isoformat(),
+        "last_ts": tail.isoformat(),
+    }
+    (folder / "manifest.json").write_bytes(hf.packed(summary))
+    assert hf.run(tmp_path, max_mib=0)["SZ"]["over_budget_files"] == 1
+    totals = hf.run(tmp_path)
+    sh, sz, bj = (totals[e] for e in ("SH", "SZ", "BJ"))
+    assert (
+        sh["resumed"]
+        == sh["reject_identity"]
+        == sh["full_days"]
+        == sh["after_segment"]
+        == 1
+    )
+    assert sh["catalog_minutes"] == 240 and sz["catalog_minutes"] == 1
+    assert (
+        sz["deduplicated_rows"] == sz["conflicting_duplicates"] == sz["rewritten"] == 1
+    )
+    assert sz["invalid_time"] == sz["invalid_flow"] == 1 and sz["invalid_price"] == 2
+    assert sz["missing_minutes"] == 239 and sz["quarantined_days"] == 5
+    assert bj["audit_only"] == 1 and not bj["catalog_files"]
+    assert hf.sha(dirty.read_bytes()) == rows[1]["sha256"]
+    with (tmp_path / hf.OUTPUT / "catalog.csv").open() as f:
+        a, b = list(csv.DictReader(f))
+    assert tmp_path / a["rel_path"] == clean and int(a["row_count"]) == 241
+    out = tmp_path / b["rel_path"]
+    assert hf.pq.read_table(out)["volume"][0].as_py() == 101
+    assert hf.run(tmp_path)["SZ"]["resumed"] == 2
+    out.write_bytes(b"bad")
+    clean.write_bytes(b"a" * clean.stat().st_size)
+    changed = hf.run(tmp_path)
+    assert changed["SH"]["reject_sha256"] == changed["SZ"]["reject_derived_sha256"] == 1
+    (folder / "manifest.json").write_bytes(
+        hf.packed(summary | {"revision": "different"})
+    )
+    with pytest.raises(hf.Refusal, match="source"):
+        hf.run(tmp_path)
