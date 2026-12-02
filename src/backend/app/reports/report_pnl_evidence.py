@@ -8,6 +8,72 @@ import uuid
 from sqlalchemy import Connection, text
 
 
+def cash_endpoint(
+    conn: Connection,
+    owner: uuid.UUID,
+    account: uuid.UUID,
+    day: dt.date,
+    generated: dt.datetime,
+) -> tuple[dt.datetime | None, bool]:
+    """Reject a current portfolio projection whose cash and positions have different clocks."""
+    row = conn.execute(
+        text("""
+        WITH s AS (SELECT s.*, b.user_id, b.kind, b.committed_at, b.account_id AS batch_account,
+             b.created_at AS imported, b.snapshot_as_of, b.file_findings
+          FROM app.broker_position_snapshots s JOIN app.import_batches b ON b.id=s.import_batch_id
+          WHERE s.account_id=:a AND b.status='committed' ORDER BY s.version_no DESC LIMIT 1),
+        t AS (SELECT * FROM app.trades WHERE account_id=:a AND voided_at IS NULL
+          ORDER BY trade_date DESC,traded_at DESC NULLS LAST,import_row_no DESC NULLS LAST,
+                   created_at DESC LIMIT 1),
+        basis AS (SELECT CASE WHEN s.cash_balance IS NOT NULL AND (t.id IS NULL OR
+              (s.as_of AT TIME ZONE 'Asia/Shanghai')::date>=t.trade_date) THEN
+            CASE WHEN s.user_id=:u AND s.batch_account=:a AND s.kind='positions'
+              AND s.as_of<=s.created_at AND s.created_at<=:cut AND s.imported<=:cut
+              AND s.as_of<=s.committed_at AND s.committed_at<=:cut
+              AND (s.file_findings @> '[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]') IS NOT TRUE
+              AND (s.snapshot_as_of=s.as_of OR (s.snapshot_as_of IS NULL AND s.as_of<s.imported))
+              THEN s.as_of END
+          WHEN t.user_id=:u AND t.cash_balance_after IS NOT NULL AND t.created_at<=:cut
+              AND t.traded_at<=:cut AND NOT EXISTS(SELECT 1 FROM app.trades x WHERE x.account_id=:a
+                AND x.voided_at IS NULL AND x.trade_date=t.trade_date
+                AND (x.traded_at IS NULL OR (x.id<>t.id AND x.traded_at=t.traded_at)))
+              THEN t.traded_at END AS stamp
+          FROM (VALUES (1)) seed LEFT JOIN s ON true LEFT JOIN t ON true),
+        mixed AS (SELECT EXISTS(SELECT 1 FROM s JOIN app.broker_position_snapshots x
+            ON x.account_id=:a JOIN app.import_batches b ON b.id=x.import_batch_id
+            WHERE b.status='committed' AND x.as_of>s.as_of)
+          OR EXISTS(SELECT 1 FROM s JOIN app.trades x ON x.account_id=:a AND x.voided_at IS NULL
+            WHERE x.trade_date=(s.as_of AT TIME ZONE 'Asia/Shanghai')::date
+              AND (x.traded_at IS NULL OR x.traded_at>=s.as_of))
+          OR EXISTS(SELECT 1 FROM s LEFT JOIN t ON true WHERE s.cash_balance IS NOT NULL
+            AND (t.trade_date<=(s.as_of AT TIME ZONE 'Asia/Shanghai')::date OR (t.id IS NULL AND
+              EXISTS(SELECT 1 FROM app.opening_positions WHERE account_id=:a)))
+            AND EXISTS(SELECT 1 FROM (SELECT security_code,quantity FROM app.holdings
+                WHERE account_id=:a AND quantity>0) h FULL JOIN
+              (SELECT security_code,quantity FROM app.broker_position_snapshot_items
+                WHERE snapshot_id=s.id AND quantity IS DISTINCT FROM 0) i USING(security_code)
+              WHERE h.quantity IS DISTINCT FROM i.quantity OR i.quantity IS NULL))
+          OR EXISTS(SELECT 1 FROM t WHERE t.cash_balance_after IS NULL AND NOT EXISTS(
+            SELECT 1 FROM s WHERE s.cash_balance IS NOT NULL AND
+            (s.as_of AT TIME ZONE 'Asia/Shanghai')::date>=t.trade_date)) AS bad)
+        SELECT (SELECT stamp FROM basis WHERE stamp<=:cut
+          AND (stamp AT TIME ZONE 'Asia/Shanghai')::date<=:day AND NOT EXISTS(
+          SELECT 1 FROM app.cash_movements c WHERE c.account_id=:a AND c.occurred_at>stamp
+            AND c.occurred_at<=:cut AND (c.occurred_at AT TIME ZONE 'Asia/Shanghai')::date<=:day)
+          AND NOT EXISTS(SELECT 1 FROM app.account_events e
+           LEFT JOIN app.import_rows r ON r.committed_event_id=e.id AND r.batch_id=e.import_batch_id
+            WHERE e.account_id=:a AND e.occurred_on<=:day AND (e.occurred_on>
+              (stamp AT TIME ZONE 'Asia/Shanghai')::date OR (e.occurred_on=
+              (stamp AT TIME ZONE 'Asia/Shanghai')::date AND (r.normalized->>'trade_time'
+              ~ '^([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]$' AND r.normalized->>'trade_time'
+              <=to_char(stamp AT TIME ZONE 'Asia/Shanghai','HH24:MI:SS')) IS NOT TRUE)))),
+          bad FROM mixed
+        """),
+        {"a": account, "u": owner, "cut": generated, "day": day},
+    ).one()
+    return row[0], row[1]
+
+
 def inputs_visible(
     conn: Connection,
     owner: uuid.UUID,
@@ -16,6 +82,7 @@ def inputs_visible(
     day: dt.date,
     generated: dt.datetime,
     bar_cutoff: dt.datetime,
+    cash_at: dt.datetime,
 ) -> bool:
     if base is None:
         return False
@@ -24,21 +91,7 @@ def inputs_visible(
     return bool(
         conn.execute(
             text("""
-        WITH latest_snapshot AS (
-          SELECT s.id, s.as_of, s.cash_balance, s.created_at, b.user_id, b.account_id,
-                 b.committed_at, b.created_at AS imported, b.kind, b.snapshot_as_of, b.file_findings
-          FROM app.broker_position_snapshots s JOIN app.import_batches b ON b.id=s.import_batch_id
-          WHERE s.account_id=:account AND b.status='committed'
-          ORDER BY s.version_no DESC LIMIT 1
-        ), selected_snapshot AS (
-          SELECT * FROM latest_snapshot WHERE (as_of AT TIME ZONE 'Asia/Shanghai')::date=:day
-        ), endpoint AS (
-          SELECT coalesce((SELECT as_of FROM selected_snapshot WHERE cash_balance IS NOT NULL),
-            (SELECT max(t.traded_at) FROM app.trades t WHERE t.account_id=:account AND
-              t.user_id=:owner
-              AND t.trade_date=:day AND t.voided_at IS NULL AND t.cash_balance_after IS NOT NULL
-              AND t.created_at<=:generated AND t.traded_at<=:generated)) AS cash_as_of
-        ), relevant_cash AS (
+        WITH relevant_cash AS (
           SELECT b.* FROM app.import_batches b WHERE b.account_id=:account
             AND b.kind='cash_movements' AND b.status='committed' AND b.reverted_at IS NULL
             AND b.coverage_from<=:day AND b.coverage_to>:base
@@ -68,18 +121,11 @@ def inputs_visible(
             AND v.status='active' AND v.deleted_at IS NULL AND v.created_at<=:bar_cutoff
             AND v.status_changed_at<=:bar_cutoff
             AND (v.paused_until IS NULL OR v.paused_until<=:bar_cutoff))
-          AND NOT EXISTS(SELECT 1 FROM selected_snapshot WHERE user_id IS DISTINCT FROM :owner
-            OR account_id IS DISTINCT FROM :account OR kind<>'positions' OR as_of IS NULL
-            OR as_of>created_at OR as_of>committed_at
-            OR file_findings @> '[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb
-            OR (snapshot_as_of IS DISTINCT FROM as_of AND
-                  (snapshot_as_of IS NOT NULL OR as_of>=imported))
-            OR committed_at IS NULL OR committed_at>:generated OR imported>:generated OR
-              created_at>:generated
-            OR as_of>:generated OR (as_of AT TIME ZONE 'Asia/Shanghai')::time < time '15:00')
-          AND (SELECT cash_as_of IS NOT NULL FROM endpoint)
-          AND NOT EXISTS(SELECT 1 FROM selected_snapshot s JOIN app.broker_position_snapshot_items i
-            ON i.snapshot_id=s.id WHERE i.quantity IS NULL)
+          AND (CAST(:cash_at AS timestamptz) AT TIME ZONE 'Asia/Shanghai')::date=:day
+          AND NOT EXISTS(SELECT 1 FROM app.broker_position_snapshot_items i
+            JOIN app.broker_position_snapshots s ON s.id=i.snapshot_id
+            JOIN app.import_batches b ON b.id=s.import_batch_id WHERE s.account_id=:account
+            AND b.status='committed' AND s.as_of=:cash_at AND i.quantity IS NULL)
           AND EXISTS(SELECT 1 FROM relevant_cash)
           AND NOT EXISTS(SELECT 1 FROM relevant_cash WHERE user_id IS DISTINCT FROM :owner
             OR committed_at IS NULL OR committed_at>:generated OR created_at>:generated OR
@@ -88,7 +134,7 @@ def inputs_visible(
             OR batch_account IS DISTINCT FROM :account OR batch_kind IS DISTINCT FROM
               'cash_movements'
             OR batch_status IS DISTINCT FROM 'committed' OR reverted_at IS NOT NULL
-            OR occurred_at>(SELECT cash_as_of FROM endpoint) OR occurred_at>:generated OR
+            OR occurred_at>:cash_at OR occurred_at>:generated OR
               committed_at IS NULL OR committed_at>:generated)
           AND NOT EXISTS(SELECT 1 FROM movements WHERE dedup_key IS NOT NULL
             GROUP BY dedup_key HAVING count(DISTINCT(kind,amount))>1)
@@ -111,6 +157,7 @@ def inputs_visible(
                 "day": day,
                 "generated": generated,
                 "bar_cutoff": bar_cutoff,
+                "cash_at": cash_at,
             },
         ).scalar_one()
     )

@@ -22,7 +22,7 @@ from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.marketdata.daily_finality import final_daily_bar_clause
 from app.reports.comparison import apply as apply_comparison
-from app.reports.models import DailyReport
+from app.reports.models import Account, ArchivedReport
 from app.schemas.enums import GapReason
 from app.suggestions.service import summary
 
@@ -216,6 +216,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         values: list[Decimal] = []
         pnl_positions: list[tuple[Decimal, dt.datetime | None]] = []
         account_times: list[dt.datetime] = []
+        from app.reports.report_pnl_evidence import cash_endpoint, inputs_visible
+
         computable = True
         used_cost_estimate = False
         price: Decimal | None
@@ -287,16 +289,26 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             computable = False
         if account.price_at is not None and account.price_at > now:
             computable = False
-        if computable:
-            cash = account.cash if account.cash is not None else Decimal("0.00")
-            if account.cash is None:
-                gaps.append(
-                    {
-                        "key": "cash",
-                        "reason": "user_input_missing",
-                        "message": "未录入现金，按portfolio约定展示0.00，不代表已核实资金。",
-                    }
-                )
+        cash_at, mixed = (
+            cash_endpoint(conn, user_id, identifier, date, now)
+            if account.cash is not None
+            else (None, False)
+        )
+        if mixed:
+            gaps.append(_gap("account.pnl_day", "快照与后续已知持仓或现金记录时序不一致。"))
+        elif computable and (account.cash is None or cash_at is None):
+            report_account = dict.fromkeys(Account.model_fields)
+            msg = (
+                "缺少当前现金余额。"
+                if account.cash is None
+                else "成交、持仓与现金余额的业务时点无法核对。"
+            )
+            gaps.extend(
+                {"key": k, "reason": "user_input_missing", "message": msg}
+                for k in ("account", "account.pnl_day")
+            )
+        elif computable and account.cash is not None and cash_at is not None:
+            cash = account.cash
             value = sum(values, Decimal(0))
             total = value + cash
             report_account = {
@@ -308,8 +320,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 "pnl_day": None,
                 "position_vs_regime": None,
             }
-            if account.cash is not None and account.price_at is not None:
-                account_times.append(account.price_at)
+            account_times.append(cash_at)
             if used_cost_estimate:
                 estimate_at = account.price_at or ledger_at
                 if estimate_at is not None:
@@ -332,11 +343,16 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     previous_open_day,
                 )
                 if day_pnl is not None:
-                    from app.reports.report_pnl_evidence import inputs_visible
-
                     base = previous_open_day(conn, date)
                     if not inputs_visible(
-                        conn, user_id, identifier, base, date, now, report_bar_cutoff(date, now)
+                        conn,
+                        user_id,
+                        identifier,
+                        base,
+                        date,
+                        now,
+                        report_bar_cutoff(date, now),
+                        cash_at,
                     ):
                         gaps.append(
                             _gap(
@@ -558,7 +574,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
     previous = latest(conn, user_id, date)
     if previous and (previous.summary or {}).get("input_hash") == digest:
         return uuid.UUID(str(previous.id))
-    body = DailyReport.model_validate_json(canonical(body)).model_dump(mode="json")
+    body = ArchivedReport.model_validate_json(canonical(body)).model_dump(mode="json")
     revision = (
         int(
             conn.execute(
