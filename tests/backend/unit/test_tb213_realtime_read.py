@@ -230,3 +230,223 @@ def test_future_fetch_is_hidden_only_for_its_code(monkeypatch: pytest.MonkeyPatc
     assert hidden.price is None
     assert visible.data_status == DataStatus.FRESH
     assert visible.price == str(b.price)
+
+
+# PostgreSQL checks exercise the same SELECTs as the public GET without external IO.
+PIT_CODE = "999991.SH"
+PIT_DAY = dt.date(2041, 5, 6)
+
+
+def _at(hour, minute, second=0, *, offset=0):
+    return dt.datetime.combine(
+        PIT_DAY + dt.timedelta(days=offset), dt.time(hour, minute, second), BEIJING,
+    )
+
+
+class _QuoteCache:
+    def __init__(self, conn):
+        self.conn = conn
+        self.now = _at(17, 11)
+
+    def quote(self, stamp, *, observed=None, **overrides):
+        self.conn.execute(quotes_read.quotes_snapshot.insert().values({
+            "code": PIT_CODE, "ts": stamp, "fetched_at": observed or stamp,
+            "price": Decimal("11"), "pct_change": Decimal("1"), "volume": Decimal(20),
+            "amount": Decimal(220), "source": "mairui", "source_licence_id": LICENCE,
+            "batch_id": uuid.uuid4(), **overrides,
+        }))
+
+    def close(self, observed, *, offset=0, **overrides):
+        self.conn.execute(quotes_read.daily_bars.insert().values({
+            "code": PIT_CODE, "trade_date": PIT_DAY + dt.timedelta(days=offset),
+            "adj_type": "none", "source": "mairui", "source_licence_id": LICENCE,
+            "is_suspended": False, "fetched_at": observed, "open": Decimal("13"),
+            "high": Decimal("13"), "low": Decimal("13"), "close": Decimal("13"),
+            "pre_close": Decimal("12"), "volume": Decimal(30), "amount": Decimal(390),
+            **overrides,
+        }))
+
+    def read(self, now=None, *, owner=OWNER):
+        if now is not None:
+            self.now = now
+        (item,) = quotes_read.read_quotes(self.conn, owner, (PIT_CODE,)).items
+        return item
+
+
+@pytest.fixture
+def quote_cache(pg_url, monkeypatch):
+    from psycopg import connect, sql
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+
+    url = make_url(pg_url)
+    assert url.host in {"127.0.0.1", "localhost", "::1"} and url.port != 55432
+    assert not url.query
+    database = "aia_quote_pit_" + uuid.uuid4().hex
+    admin_url = url.set(drivername="postgresql")
+    test_url = url.set(drivername="postgresql+psycopg", database=database)
+
+    with connect(admin_url.render_as_string(hide_password=False), autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        engine = create_engine(test_url)
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("CREATE SCHEMA market"))
+                conn.execute(text("CREATE SCHEMA app"))
+                for table in (
+                    quotes_read.securities, quotes_read.trading_calendar,
+                    quotes_read.daily_bars, quotes_read.quotes_snapshot,
+                ):
+                    table.create(conn)
+                conn.execute(text(
+                    "CREATE TABLE app.user_data_licence_status (id UUID, user_id UUID, "
+                    "status TEXT, deleted_at TIMESTAMPTZ, paused_until TIMESTAMPTZ, expires_on DATE)"
+                ))
+                conn.execute(text("CREATE TABLE app.user_data_licence_holds (user_id UUID)"))
+                conn.execute(text(
+                    "INSERT INTO app.user_data_licence_status (id,user_id,status) "
+                    "VALUES (:licence,:owner,'active')"
+                ), {"licence": LICENCE, "owner": OWNER})
+                conn.execute(quotes_read.trading_calendar.insert(), [
+                    {"date": PIT_DAY + dt.timedelta(days=n), "is_open": True}
+                    for n in (-1, 0, 1)
+                ])
+                conn.execute(quotes_read.securities.insert().values(
+                    code=PIT_CODE, type="stock", name="合成证券", exchange="SH",
+                ))
+                cache = _QuoteCache(conn)
+
+                class Clock(dt.datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cache.now.astimezone(tz)
+
+                monkeypatch.setattr(
+                    quotes_read, "dt",
+                    SimpleNamespace(datetime=Clock, time=dt.time, timedelta=dt.timedelta, UTC=dt.UTC),
+                )
+                yield cache
+        finally:
+            engine.dispose()
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
+def test_confirmed_same_day_close_replaces_expired_intraday_quote(quote_cache):
+    quote_cache.quote(_at(9, 15))
+    quote_cache.close(_at(17, 10))
+    before = quote_cache.read(_at(17, 9))
+    assert before.price == "11.0000" and before.data_status == DataStatus.STALE
+    after = quote_cache.read(_at(17, 10))
+    assert after.price == "13.0000" and after.data_status == DataStatus.FRESH
+    assert after.t == after.data_as_of == _at(15, 0).isoformat()
+    assert any("盘中行情已过期" in gap.message for gap in after.gaps if gap.message)
+
+
+def test_revision_visibility_and_latest_empty_price(quote_cache):
+    tick = _at(9, 45)
+    quote_cache.quote(tick, observed=_at(9, 45, 1))
+    quote_cache.quote(tick, observed=_at(9, 45, 2), revision=1, price=None)
+    old = quote_cache.read(_at(9, 45, 1))
+    latest = quote_cache.read(_at(9, 45, 2))
+    assert old.price == "11.0000"
+    assert latest.price is None and latest.t == tick.isoformat()
+
+
+def test_latest_daily_close_null_does_not_borrow_an_earlier_price(quote_cache):
+    quote_cache.quote(_at(9, 15))
+    quote_cache.close(_at(17, 10, offset=-1), offset=-1)
+    quote_cache.close(_at(17, 10), close=None)
+    latest = quote_cache.read()
+    assert latest.price is None and latest.change_pct is None
+    assert latest.t == latest.data_as_of == _at(15, 0).isoformat()
+
+
+def test_late_previous_day_close_can_replace_a_stale_intraday_quote(quote_cache):
+    quote_cache.quote(_at(9, 15))
+    quote_cache.close(_at(10, 0), offset=-1)
+    assert quote_cache.read(_at(9, 59)).price == "11.0000"
+    late = quote_cache.read(_at(10, 0))
+    assert late.price == "13.0000" and late.data_status == DataStatus.STALE
+    assert late.t == late.data_as_of == _at(15, 0, offset=-1).isoformat()
+
+
+def test_later_trading_day_close_replaces_older_intraday_quote(quote_cache):
+    quote_cache.quote(_at(9, 15), observed=_at(18, 0, offset=1))
+    quote_cache.close(_at(17, 10, offset=1), offset=1)
+    latest = quote_cache.read(_at(18, 1, offset=1))
+    assert latest.price == "13.0000" and latest.t == _at(15, 0, offset=1).isoformat()
+
+
+def test_fresh_next_day_tick_keeps_priority_over_late_close(quote_cache):
+    tick = _at(10, 0, offset=1)
+    quote_cache.quote(tick)
+    quote_cache.close(_at(10, 0, 2, offset=1))
+    fresh = quote_cache.read(_at(10, 0, 3, offset=1))
+    assert fresh.price == "11.0000" and fresh.t == tick.isoformat()
+    assert fresh.data_status == DataStatus.FRESH and fresh.gaps == []
+
+
+def test_existing_prior_close_does_not_override_later_stale_quote(quote_cache):
+    tick = _at(10, 0)
+    quote_cache.close(_at(17, 10, offset=-1), offset=-1)
+    quote_cache.quote(tick)
+    stale = quote_cache.read(_at(10, 1))
+    assert stale.price == "11.0000" and stale.t == tick.isoformat()
+    assert stale.data_status == DataStatus.STALE and stale.gaps == []
+
+
+@pytest.mark.parametrize("field", ["volume", "amount"])
+def test_latest_realtime_revision_does_not_fill_null_measures(quote_cache, field):
+    tick = _at(10, 0)
+    quote_cache.quote(tick)
+    quote_cache.quote(tick, observed=_at(10, 0, 1), revision=1, **{field: None})
+    assert getattr(quote_cache.read(_at(10, 0)), field) is not None
+    latest = quote_cache.read(_at(10, 0, 1))
+    assert getattr(latest, field) is None and latest.price == "11.0000"
+
+
+@pytest.mark.parametrize("field", ["volume", "amount"])
+def test_formal_close_does_not_backfill_null_measures_from_quote(quote_cache, field):
+    quote_cache.quote(_at(9, 15))
+    quote_cache.close(_at(17, 10), **{field: None})
+    latest = quote_cache.read()
+    assert latest.price == "13.0000" and getattr(latest, field) is None
+
+
+def test_visible_candidates_remain_bound_to_owners_licence(quote_cache):
+    foreign = uuid.UUID(int=9)
+    quote_cache.quote(_at(9, 15))
+    quote_cache.quote(_at(9, 16), source_licence_id=foreign, price=Decimal("99"))
+    quote_cache.close(_at(17, 10), close=Decimal("99"), source_licence_id=foreign)
+    quote_cache.close(_at(17, 15), offset=-1)
+    assert quote_cache.read(_at(17, 14)).price == "11.0000"
+    assert quote_cache.read(_at(17, 15)).price == "13.0000"
+    assert quote_cache.read(owner=uuid.UUID(int=8)).data_status == DataStatus.UNAVAILABLE
+
+
+@pytest.mark.parametrize("endpoint", ["mairui.ssjy_all", "mairui.ssjy"])
+def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, endpoint):
+    mark = _at(15, 0) if endpoint == "mairui.ssjy_all" else _at(15, 1)
+    receipt = mark + dt.timedelta(seconds=1)
+    quote_cache.quote(mark, observed=receipt, payload={"endpoint": endpoint})
+    quote_cache.close(receipt + dt.timedelta(seconds=1), offset=-1, close=Decimal("10"))
+    quote_cache.close(_at(17, 10))
+    snapshot = quote_cache.read(receipt + dt.timedelta(seconds=2))
+    assert snapshot.price == "11.0000" and snapshot.data_status == DataStatus.STALE
+    assert snapshot.t == snapshot.data_as_of == mark.isoformat()
+    assert any(
+        "盘后快照" in gap.message and mark.strftime("%Y-%m-%d %H:%M:%S") in gap.message
+        for gap in snapshot.gaps if gap.message
+    )
+    official = quote_cache.read(_at(17, 10))
+    assert official.price == "13.0000" and official.data_status == DataStatus.FRESH
+    assert official.t == _at(15, 0).isoformat()
+
+
+def test_only_intraday_cache_stays_visible(quote_cache):
+    tick = _at(10, 0)
+    quote_cache.quote(tick)
+    assert quote_cache.read(tick).data_status == DataStatus.FRESH
+    last = quote_cache.read(_at(10, 1))
+    assert last.price == "11.0000" and last.t == tick.isoformat()
+    assert last.data_status == DataStatus.STALE and last.gaps == []

@@ -116,7 +116,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
             assert params["trade_date_2"] == dt.time(17, 10)
             assert params["param_1"] == "Asia/Shanghai"
             assert params["fetched_at_1"] == state.now
-            for field in ("open", "high", "low", "close"):
+            for field in ("open", "high", "low"):
                 assert f"market.daily_bars.{field} IS NOT NULL" in rendered
             assert "market.daily_bars.is_suspended IS false" in rendered
             assert "market.daily_bars.code IN" in rendered
@@ -139,7 +139,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
                 and row.adj_type == params["adj_type_1"]
                 and row.source_licence_id == params["source_licence_id_1"]
                 and row.is_suspended is False
-                and all(getattr(row, f) is not None for f in ("open", "high", "low", "close"))
+                and all(getattr(row, f) is not None for f in ("open", "high", "low"))
                 and row.trade_date <= params["trade_date_1"]
                 and row.fetched_at >= dt.datetime.combine(
                     row.trade_date, params["trade_date_2"], ZoneInfo(params["param_1"])
@@ -408,7 +408,6 @@ def test_only_latest_eligible_bound_mairui_bar_is_used(world: Any) -> None:
 @pytest.mark.parametrize(
     "invalid",
     [
-        {"close": None},
         {"is_suspended": True},
         {"is_suspended": None},
         {"open": None},

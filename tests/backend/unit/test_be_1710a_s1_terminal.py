@@ -277,14 +277,18 @@ def test_today_focus_early_row_matches_terminal(rows, business_config):
     assert today_gap == terminal_gap
 
 
-def test_terminal_realtime_wins_over_early_daily_row(rows, business_config):
-    tick = QUERY_AT - dt.timedelta(seconds=2)
+@pytest.mark.parametrize(("query_time", "status"), [("14:00", "fresh"), ("17:30", "stale")])
+def test_terminal_snapshot_wins_over_unfinalized_daily_row(
+    rows, business_config, clock, query_time, status,
+):
+    clock.now = slice1.at(DAY, query_time)
+    tick = clock.now - dt.timedelta(seconds=2)
     with skip_missing_tables():
         rows.conn.execute(
             insert(quotes_snapshot).values(
                 code=CODE,
                 ts=tick,
-                fetched_at=QUERY_AT,
+                fetched_at=clock.now,
                 price=REALTIME_PRICE,
                 source="mairui",
                 source_licence_id=rows.licence,
@@ -295,7 +299,7 @@ def test_terminal_realtime_wins_over_early_daily_row(rows, business_config):
     row = next(row for row in body["rows"] if row["security_code"] == CODE)
     assert Decimal(row["quote"]["price"]) == REALTIME_PRICE, row
     assert dt.datetime.fromisoformat(row["quote"]["t"]) == tick, row
-    assert row["data_status"] == "fresh", row
+    assert row["data_status"] == status, row
     # The same account can calculate P&L once a quote has today's trade date.
     assert body["account"]["pnl_day"] == "300.00", body["gaps"]
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
