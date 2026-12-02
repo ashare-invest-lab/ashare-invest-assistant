@@ -504,8 +504,9 @@ def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, end
     snapshot = quote_cache.read(receipt + dt.timedelta(seconds=2))
     assert snapshot.price == "11.0000" and snapshot.data_status == DataStatus.STALE
     assert snapshot.t == snapshot.data_as_of == mark.isoformat()
+    label = "盘后报价／待日线终值" if endpoint == "mairui.ssjy_all" else "盘后快照"
     assert any(
-        "盘后快照" in gap.message and mark.strftime("%Y-%m-%d %H:%M:%S") in gap.message
+        label in gap.message and mark.strftime("%Y-%m-%d %H:%M:%S") in gap.message
         for gap in snapshot.gaps if gap.message
     )
     official = quote_cache.read(_at(17, 10))
@@ -546,3 +547,84 @@ def test_only_intraday_cache_stays_visible(quote_cache):
     last = quote_cache.read(_at(10, 1))
     assert last.price == "11.0000" and last.t == tick.isoformat()
     assert last.data_status == DataStatus.STALE and last.gaps == []
+
+
+def _write_verified_close(quote_cache, stamp):
+    batch = uuid.uuid4()
+    observed = stamp + dt.timedelta(seconds=1)
+    finished = observed + dt.timedelta(seconds=1)
+    quote_cache.quote(
+        stamp, observed=observed, batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+    )
+    quote_cache.receipt(batch, stamp, finished, requester="market.close")
+    return finished
+
+
+@pytest.mark.parametrize(("hour", "minute", "second"), [
+    (15, 5, 0), (15, 30, 27), (15, 59, 0), (21, 14, 7),
+])
+def test_verified_closing_observation_has_distinct_same_day_semantics(
+    quote_cache, hour, minute, second,
+):
+    stamp = _at(hour, minute, second)
+    done = _write_verified_close(quote_cache, stamp)
+    item = quote_cache.read(done).model_dump(mode="json")
+    assert item.get("closing_snapshot_at") == item["t"] == item["data_as_of"] == stamp.isoformat()
+    assert item["data_status"] == "stale"
+    assert [gap["key"] for gap in item["gaps"]] == ["quotes.close_pending"]
+    message = item["gaps"][0]["message"]
+    assert "盘后报价／待日线终值" in message and stamp.strftime("%Y-%m-%d %H:%M:%S") in message
+
+
+def test_formal_daily_close_replaces_verified_closing_observation(quote_cache):
+    stamp = _at(15, 30, 27)
+    _write_verified_close(quote_cache, stamp)
+    quote_cache.close(_at(17, 10))
+    before = quote_cache.read(_at(17, 9, 59)).model_dump(mode="json")
+    assert before.get("closing_snapshot_at") == stamp.isoformat()
+    official = quote_cache.read(_at(17, 10)).model_dump(mode="json")
+    assert official["price"] == "13.0000" and official["data_status"] == "fresh"
+    assert official["t"] == _at(15, 0).isoformat()
+    assert "closing_snapshot_at" not in official
+    assert official["gaps"] == []
+
+
+@pytest.mark.parametrize(("stamp_minute", "end_hour", "day_offset"), [(30, 8, 1), (0, 12, 2)])
+def test_old_verified_closing_observation_is_stale_without_pending_semantics(
+    quote_cache, stamp_minute, end_hour, day_offset,
+):
+    stamp = _at(15, stamp_minute, 27 if stamp_minute else 0)
+    _write_verified_close(quote_cache, stamp)
+    item = quote_cache.read(_at(end_hour, 0, offset=day_offset)).model_dump(mode="json")
+    assert item.get("closing_snapshot_at") == item["t"] == stamp.isoformat()
+    assert item["data_status"] == "stale"
+    assert all(gap["key"] != "quotes.close_pending" for gap in item["gaps"])
+
+
+@pytest.mark.parametrize("missing_evidence", ["unfinished", "failed", "http_error", "other_licence"])
+def test_unverified_bulk_receipt_retains_ordinary_stale_semantics(quote_cache, missing_evidence):
+    stamp = _at(15, 30, 27)
+    observed = stamp + dt.timedelta(seconds=1)
+    finished = observed + dt.timedelta(seconds=1)
+    batch = uuid.uuid4()
+    quote_cache.quote(
+        stamp, observed=observed, batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+    )
+    receipt = {
+        "unfinished": {"status": "queued"},
+        "failed": {"status": "failed"},
+        "http_error": {"http_status": 503},
+        "other_licence": {"licence_id": uuid.uuid4()},
+    }[missing_evidence]
+    quote_cache.receipt(
+        batch, stamp, None if missing_evidence == "unfinished" else finished,
+        requester="market.close", **receipt,
+    )
+    item = quote_cache.read(finished).model_dump(mode="json")
+    assert item["price"] == "11.0000" and item["data_status"] == "stale"
+    assert item["t"] == stamp.isoformat() and "closing_snapshot_at" not in item
+    assert [gap["key"] for gap in item["gaps"]] == ["quotes.after_hours_snapshot"]
+
+    valid_stamp = stamp + dt.timedelta(minutes=1)
+    verified = quote_cache.read(_write_verified_close(quote_cache, valid_stamp))
+    assert verified.model_dump(mode="json").get("closing_snapshot_at") == valid_stamp.isoformat()

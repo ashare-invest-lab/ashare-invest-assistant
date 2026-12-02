@@ -20,13 +20,14 @@ from app.db.tables.accounts import (
     opening_positions,
 )
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import quotes_snapshot, securities, trading_calendar
+from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from psycopg.errors import UndefinedTable
-from sqlalchemy import Connection, Engine, create_engine, insert, select
+from sqlalchemy import Connection, Engine, create_engine, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, OperationalError, ProgrammingError
@@ -306,3 +307,51 @@ def test_terminal_snapshot_wins_over_unfinalized_daily_row(
     # The same account can calculate P&L once a quote has today's trade date.
     assert body["account"]["pnl_day"] == "300.00", body["gaps"]
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
+
+
+@pytest.mark.parametrize("transition", ["next_session", "formal_close"])
+def test_terminal_carries_verified_closing_observation(rows, business_config, clock, transition):
+    stamp = slice1.at(DAY, "15:30") + dt.timedelta(seconds=27)
+    batch = uuid.uuid4()
+    received = stamp + dt.timedelta(seconds=1)
+    clock.now = received + dt.timedelta(seconds=1)
+    rows.conn.execute(insert(ingest_request_log).values(
+        id=batch, requested_at=stamp, finished_at=clock.now, requester="market.close",
+        licence_id=rows.licence, endpoint_key="mairui.ssjy_all", dataset="quotes_snapshot",
+        priority="P0", status="done", http_status=200,
+    ))
+    rows.conn.execute(insert(quotes_snapshot).values(
+        code=CODE, ts=stamp, fetched_at=received, price=REALTIME_PRICE,
+        source="mairui", source_licence_id=rows.licence, batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
+    ))
+
+    def quote_row():
+        body = api_get(rows, business_config, "/terminal")
+        return next(row for row in body["rows"] if row["security_code"] == CODE)
+
+    pending = quote_row()
+    assert pending["data_status"] == "stale"
+    assert pending["quote"].get("closing_snapshot_at") == pending["quote"]["t"]
+    assert dt.datetime.fromisoformat(pending["quote"]["t"]) == stamp
+
+    if transition == "next_session":
+        next_day = DAY + dt.timedelta(days=1)
+        rows.conn.execute(
+            pg_insert(trading_calendar).values(date=next_day, is_open=True).on_conflict_do_nothing()
+        )
+        clock.now = slice1.at(next_day, "08:00")
+        expired = quote_row()
+        assert expired["data_status"] == "stale"
+        assert expired["quote"]["t"] == pending["quote"]["t"]
+        assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]
+    else:
+        clock.now = slice1.at(DAY, "17:10")
+        rows.conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
+        ).values(fetched_at=clock.now))
+        formal = quote_row()
+        assert formal["data_status"] == "fresh"
+        assert Decimal(formal["quote"]["price"]) == EARLY_PRICE
+        assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
+        assert "closing_snapshot_at" not in formal["quote"]

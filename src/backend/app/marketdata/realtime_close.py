@@ -309,6 +309,7 @@ def request_market(
         raise
     if totals["written"] and personal and upstream is None:
         publish_committed_batch(
-            engine, settings, owner=owner, batch_id=attempt, codes=tuple(personal), clock=clock
+            engine, settings, owner=owner, batch_id=attempt, codes=tuple(personal), clock=clock,
+            closing_observation=True,
         )
     return totals

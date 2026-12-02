@@ -78,6 +78,8 @@ class TerminalQuote(Model):
     change_pct: str | None
     amount: str | None
     t: dt.datetime
+    closing_snapshot_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    formal_close_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class SummaryAction(Model):
