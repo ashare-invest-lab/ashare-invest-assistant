@@ -1257,3 +1257,141 @@ def test_report_freezes_cash_inputs(
     body = report_body(world)
     assert body["account"]["pnl_day"] == expected
     assert any(g["key"] == "account.pnl_day" for g in body["gaps"]) == (expected is None)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "confirmed",
+        "missing-balance",
+        "late-trade-commit",
+        "late-trade-row",
+        "wrong-owner",
+        "wrong-stock",
+        "wrong-currency",
+        "wrong-quantity",
+        "same-second",
+        "ambiguous-trades",
+        "late-source-flow",
+        "later-flow",
+        "same-second-flow",
+        "wrong-close",
+        "late-close",
+    ],
+)
+def test_report_uses_only_corroborated_intraday_receipt(
+    world: Connection, broker_pnl_world: tuple[uuid.UUID, uuid.UUID], case: str
+) -> None:
+    a, flow_batch = broker_pnl_world
+    code = CODES[0]
+    record_broker_snapshot(world, a, 1, BROKER_BASE_AT, 2000, {})
+    record_broker_snapshot(
+        world, a, 2, at(10, 0), 2000, {code: 1 if case == "wrong-quantity" else 0}
+    )
+    world.execute(
+        update(broker_position_snapshots)
+        .where(broker_position_snapshots.c.account_id == a)
+        .values(currency="USD" if case == "wrong-currency" else "CNY")
+    )
+    market = update(daily_bars).where(daily_bars.c.code == code, daily_bars.c.trade_date == DAY)
+    world.execute(market.values(open=5, high=5, low=5, close=5))
+    if case == "wrong-close":
+        world.execute(market.values(source_licence_id=uuid.UUID(int=106)))
+    if case == "late-close":
+        world.execute(market.values(fetched_at=at(18, 1)))
+    owner = OWNER
+    if case == "wrong-owner":
+        owner = uuid.uuid4()
+        world.execute(
+            insert(users).values(
+                id=owner,
+                username="synthetic_receipt",
+                password_hash=uuid.uuid4().hex,
+                role="user",
+                status="approved",
+            )
+        )
+    stamp = at(10, 0) if case == "same-second" else at(14, 40)
+    batch_id = world.execute(
+        insert(import_batches)
+        .values(
+            user_id=owner,
+            account_id=a,
+            kind="trades",
+            status="committed",
+            created_at=at(15, 0),
+            committed_at=at(18, 1) if case == "late-trade-commit" else at(15, 1),
+        )
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    for n in range(2 if case == "ambiguous-trades" else 1):
+        tid = uuid.uuid4()
+        row = {
+            "security_code": CODES[1] if case == "wrong-stock" else code,
+            "side": "buy",
+            "qty": "200",
+            "_balance": None if case == "missing-balance" else "1000",
+            "trade_date": DAY.isoformat(),
+            "trade_time": stamp.strftime("%H:%M:%S"),
+        }
+        world.execute(
+            text("""INSERT INTO app.trades (id,user_id,account_id,security_code,side,quantity,price,
+              cash_balance_after,trade_date,traded_at,created_at,source,import_batch_id,import_row_no)
+              VALUES (:id,:u,:a,:code,'buy',200,5,:cash,:day,:stamp,:created,'import',:b,:n)"""),
+            {
+                "id": tid,
+                "u": OWNER,
+                "a": a,
+                "code": code,
+                "cash": row["_balance"],
+                "day": DAY,
+                "stamp": stamp,
+                "created": at(18, 1) if case == "late-trade-row" else at(15, 1),
+                "b": batch_id,
+                "n": n + 1,
+            },
+        )
+        world.execute(
+            text("""INSERT INTO app.import_rows
+               (batch_id,row_no,kind,status,normalized,committed_trade_id)
+               VALUES (:b,:n,'trade','ok',CAST(:data AS jsonb),:id)"""),
+            {"b": batch_id, "n": n + 1, "data": json.dumps(row), "id": tid},
+        )
+    rebuild_holdings(world, a)
+    world.execute(update(holdings).where(holdings.c.account_id == a).values(rebuilt_at=at(15, 1)))
+    if case in {"late-source-flow", "later-flow", "same-second-flow"}:
+        if case == "late-source-flow":
+            world.execute(
+                update(import_batches)
+                .where(import_batches.c.id == flow_batch)
+                .values(committed_at=at(18, 1))
+            )
+        world.execute(
+            insert(cash_movements).values(
+                account_id=a,
+                import_batch_id=flow_batch,
+                amount=400,
+                kind="deposit",
+                occurred_at={
+                    "late-source-flow": at(11, 0),
+                    "later-flow": at(15, 0),
+                    "same-second-flow": stamp,
+                }[case],
+            )
+        )
+    body = report_body(world)
+    if case == "confirmed":
+        summary = body["account"]
+        assert [
+            Decimal(summary[k]) for k in ("total_assets", "cash", "position_pct", "pnl_day")
+        ] == [2000, 1000, 50, 0]
+        assert not any(g["key"] == "account.pnl_day" for g in body["gaps"])
+    else:
+        assert body["account"] is None
+        assert any(g["key"] == "account" for g in body["gaps"])
+        if (
+            case != "late-trade-row"
+        ):  # A future ledger row blocks the entire account earlier in build.
+            assert any(
+                g["key"] == "account.pnl_day" and "时序不一致" in g["message"] for g in body["gaps"]
+            )
