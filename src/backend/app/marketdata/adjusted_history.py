@@ -30,6 +30,7 @@ def _event_snapshot(
         .where(
             e.code == code,
             e.ex_date <= day,
+            e.registered_at <= as_of,
             or_(
                 e.source == "tdx_gbbq",
                 (e.source == "mairui_jnfh")

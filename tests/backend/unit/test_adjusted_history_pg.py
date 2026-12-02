@@ -101,6 +101,36 @@ def seed(engine, prices=((D12, 12), (D15, 6))):
             )
 
 
+
+OWNER = USER
+
+
+def _base(engine) -> None:
+    seed(engine)
+    with engine.begin() as conn:
+        for day in (D12, D15):
+            conn.execute(
+                insert(daily_bars).values(
+                    code=CODE, trade_date=day, adj_type="hfq", close=12,
+                    source="mairui", source_licence_id=LICENCE, fetched_at=at(day.day, 8),
+                )
+            )
+        raw = conn.execute(
+            insert(raw_payloads).values(
+                endpoint="/hscp/jnfh/{code}/", params_hash="a" * 64,
+                body={"synthetic": True}, body_hash="b" * 64,
+            ).returning(raw_payloads.c.id)
+        ).scalar_one()
+        conn.execute(
+            insert(ex_rights_events).values(
+                code=CODE, ex_date=D15, source="mairui_jnfh", announced_on=D16,
+                source_licence_id=LICENCE, raw_payload_id=raw, snapshot_sha256="c" * 64,
+                registered_at=at(15, 10), cash_per_share=0, rights_price=0,
+                bonus_ratio=1, rights_ratio=0,
+            )
+        )
+
+
 def test_history_page_bounds_and_stop(isolated_pg, monkeypatch, tmp_path):
     source, wire, _ = setup_source(isolated_pg, monkeypatch, tmp_path)
     seed(isolated_pg)
@@ -322,3 +352,72 @@ def test_compare_event_requires_previous_open_day_raw(isolated_pg):
         _sync_factors(conn, user_id=USER, licence_id=LICENCE, code=CODE, seen=at(15, 10))
     with engine.connect() as conn:
         assert compare_event(conn, CODE, LICENCE, D16, at(16)) == []
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import insert, select, update
+from app.db.tables.market import daily_bars, ex_rights_events, trading_calendar
+from app.ingest.adjusted_history import _sync_factors
+from app.marketdata.adjusted_history import qfq_close, compare_event
+from tests.backend.unit.test_adjusted_history_pg import (
+    CODE, D12, D15, LICENCE, OWNER, _base, at, isolated_pg,
+)
+
+D16 = date(2026, 6, 16)
+
+
+def sync(conn, stamp):
+    _sync_factors(conn, user_id=OWNER, licence_id=LICENCE, code=CODE, seen=stamp)
+
+
+def old_price(conn, at_time):
+    return qfq_close(conn, CODE, LICENCE, D12, D15, at_time)
+
+
+def test_old_price_after_one_more_open_day(isolated_pg):
+    _base(isolated_pg)
+    with isolated_pg.begin() as conn:
+        sync(conn, at(16, 9))
+        before = old_price(conn, at(16, 10))
+        conn.execute(insert(trading_calendar).values(date=D16, is_open=True))
+        for mode, close in (("none", 6), ("hfq", 12)):
+            conn.execute(insert(daily_bars).values(code=CODE, trade_date=D16, adj_type=mode,
+                close=close, source="mairui", source_licence_id=LICENCE, fetched_at=at(16, 12)))
+        sync(conn, at(16, 12))
+        historical = old_price(conn, at(16, 10))
+        after = old_price(conn, at(16, 13))
+        extended = qfq_close(conn, CODE, LICENCE, D12, D16, at(16, 13))
+        print("NEXT-DAY before/historical/after/extended", before, historical, after, extended)
+        assert (before, historical, after, extended) == (Decimal(6),) * 4
+
+
+def test_later_received_dividend_snapshot_leaves_old_cutoff_alone(isolated_pg):
+    _base(isolated_pg)
+    with isolated_pg.begin() as conn:
+        sync(conn, at(16, 9))
+        before = old_price(conn, at(16, 10))
+        previous = conn.execute(select(ex_rights_events)).mappings().one()
+        revised = dict(previous)
+        revised.update(snapshot_sha256="d" * 64, registered_at=at(17, 12), cash_per_share=1)
+        conn.execute(insert(ex_rights_events).values(**revised))
+        sync(conn, at(17, 12))
+        after = old_price(conn, at(16, 10))
+        count = len(compare_event(conn, CODE, LICENCE, D15, at(16, 10)))
+        print("UNCHANGED-CUTOFF before/after/event-count", before, after, count)
+        assert before == after == Decimal(6)
+        assert count == 1
+
+
+def test_return_to_an_earlier_raw_price_is_a_later_revision(isolated_pg):
+    _base(isolated_pg)
+    with isolated_pg.begin() as conn:
+        sync(conn, at(16, 9))
+        values = [old_price(conn, at(16, 10))]
+        for day, raw in ((17, 12), (18, 6)):
+            conn.execute(update(daily_bars).where(daily_bars.c.code == CODE,
+                daily_bars.c.adj_type == "none", daily_bars.c.trade_date == D12)
+                .values(close=raw, fetched_at=at(day, 9)))
+            sync(conn, at(day, 9))
+            values.append(old_price(conn, at(day, 10)))
+        print("RAW-REVERSION adjusted-series", *values)
+        assert values == [Decimal(6)] * 3

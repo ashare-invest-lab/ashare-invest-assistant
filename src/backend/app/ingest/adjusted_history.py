@@ -521,7 +521,7 @@ def _sync_factors(
                 h.kind == "adjust_factor",
                 h.source == "derived",
                 h.code == code,
-                h.data_date == ordered_days[-1],
+                h.data_date == ordered_days[0],
                 h.source_key == "cumulative",
             )
             .order_by(h.first_seen_at.desc())
@@ -541,7 +541,7 @@ def _sync_factors(
         user_id=user_id,
         licence_id=licence_id,
         code=code,
-        data_date=ordered_days[-1],
+        data_date=ordered_days[0],
         source_key="cumulative",
         source_version=snapshot,
         transform_version="hfq/raw.v1",
