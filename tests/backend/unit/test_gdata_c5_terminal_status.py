@@ -388,9 +388,9 @@ def test_base_total_queries_owner_visible_close(world: World, close: Decimal | N
     assert result == (Decimal(2000) if close else None)
     snapshot = world.sql("app.broker_position_snapshots")
     assert f"account_id = '{ACCOUNT.hex}' AND app.import_batches.status = 'committed'" in snapshot
-    snapshot_day = "CAST(timezone('Asia/Shanghai', coalesce(as_of, created_at)) AS DATE)"
+    snapshot_day = "CAST(timezone('Asia/Shanghai', as_of) AS DATE)"
     assert f"{snapshot_day} = '{BASE_DAY}'" in snapshot
-    assert "ORDER BY version_no DESC\n LIMIT 1" in snapshot
+    assert "ORDER BY as_of DESC, version_no DESC\n LIMIT 1" in snapshot
     assert f"snapshot_id = '{SNAPSHOT.hex}'" in world.sql("app.broker_position_snapshot_items")
     where = world.sql("market.daily_bars").split("WHERE ", 1)[1]
     assert set(where.split(" AND ")) == {

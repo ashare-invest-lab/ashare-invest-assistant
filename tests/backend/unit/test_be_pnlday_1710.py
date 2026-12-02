@@ -19,6 +19,9 @@ from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
     import_batches,
+    cash_movements,
+    account_events,
+    trades,
 )
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities
@@ -81,57 +84,21 @@ def rows(db_engine: Engine) -> Iterator[Rows]:
         transaction = conn.begin()
         try:
             inspector = inspect(conn)
-            for table in (
-                daily_bars,
-                securities,
-                users,
-                user_data_licences,
-                accounts,
-                import_batches,
-                broker_position_snapshots,
-                broker_position_snapshot_items,
-            ):
+            required = (daily_bars, securities, users, user_data_licences, accounts, import_batches,
+                        broker_position_snapshots, broker_position_snapshot_items)
+            for table in required:
                 if not inspector.has_table(table.name, schema=table.schema):
                     pytest.skip(f"隔离 PG 缺少验收所需表 {table.fullname}")
             owner, licence = uuid.uuid4(), uuid.uuid4()
-            conn.execute(
-                insert(users).values(
-                    id=owner,
-                    username=f"pnlday_{owner.hex[:16]}",
-                    password_hash="unused",
-                    role="user",
-                    status="approved",
-                )
-            )
-            conn.execute(
-                insert(user_data_licences).values(
-                    id=licence,
-                    user_id=owner,
-                    status="active",
-                    ciphertext=b"\x00",  # Placeholder bytes for the table constraint.
-                    licence_hmac=uuid.uuid4().bytes,
-                    seal_key_version=1,
-                    tier="annual",
-                    created_at=at(OLDER_DAY, 10),
-                    updated_at=at(OLDER_DAY, 10),
-                    status_changed_at=at(OLDER_DAY, 10),
-                )
-            )
-            conn.execute(
-                pg_insert(securities)
-                .values(
-                    [
-                        {
-                            "code": code,
-                            "type": "stock",
-                            "name": "虚构证券",
-                            "exchange": "SH",
-                        }
-                        for code in (CODE, OTHER_CODE)
-                    ]
-                )
-                .on_conflict_do_nothing(index_elements=[securities.c.code])
-            )
+            born = at(OLDER_DAY, 10)
+            conn.execute(insert(users), dict(id=owner, username=f"pnlday_{owner.hex[:16]}",
+                         password_hash="unused", role="user", status="approved"))
+            conn.execute(insert(user_data_licences), dict(id=licence, user_id=owner, status="active",
+                         ciphertext=b"x", licence_hmac=licence.bytes, seal_key_version=1, tier="annual",
+                         created_at=born, updated_at=born, status_changed_at=born))
+            names = [dict(code=x, type="stock", name="虚构证券", exchange="SH") for x in (CODE, OTHER_CODE)]
+            seeding = pg_insert(securities).values(names)
+            conn.execute(seeding.on_conflict_do_nothing(index_elements=[securities.c.code]))
             yield Rows(conn, owner, licence)
         finally:
             transaction.rollback()
@@ -163,45 +130,23 @@ def seed_bar(
     assert result.inserted == 1
 
 
-def seed_base_snapshot(
-    rows: Rows,
-    *,
-    cash: int = 1000,
-    qty: int = 100,
-    committed: dt.datetime | None = None,
-    created: dt.datetime | None = None,
-) -> uuid.UUID:
-    account, batch, snapshot = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    rows.conn.execute(
-        insert(accounts).values(id=account, user_id=rows.owner, name="虚构账户")
-    )
-    rows.conn.execute(
-        insert(import_batches).values(
-            id=batch,
-            user_id=rows.owner,
-            account_id=account,
-            status="committed",
-            kind="positions",
-            created_at=at(BASE_DAY, 18),
-            committed_at=committed or at(BASE_DAY, 18),
-        )
-    )
-    rows.conn.execute(
-        insert(broker_position_snapshots).values(
-            id=snapshot,
-            account_id=account,
-            import_batch_id=batch,
-            as_of=at(BASE_DAY, 18),
-            cash_balance=Decimal(cash),
-            created_at=created or at(BASE_DAY, 18),
-            version_no=1,
-        )
-    )
-    rows.conn.execute(
-        insert(broker_position_snapshot_items).values(
-            snapshot_id=snapshot, security_code=CODE, quantity=Decimal(qty)
-        )
-    )
+def seed_base_snapshot(rows: Rows, *, cash=1000, qty=100, committed=None, created=None,
+                       as_of=None, declared=True, assumed=False, uploaded=None, account=None, version=1):
+    conn, user = rows.conn, rows.owner
+    effective, stamp = as_of or at(BASE_DAY, 18), uploaded or at(BASE_DAY, 18)
+    batch, snapshot = uuid.uuid4(), uuid.uuid4()
+    if account is None:
+        account = uuid.uuid4()
+        conn.execute(insert(accounts), dict(id=account, user_id=user, name="虚构账户"))
+    conn.execute(insert(import_batches), dict(
+        id=batch, user_id=user, account_id=account, status="committed", kind="positions",
+        created_at=stamp, committed_at=committed or stamp, snapshot_as_of=effective if declared else None,
+        file_findings=[{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}] if assumed else []))
+    conn.execute(insert(broker_position_snapshots), dict(
+        id=snapshot, account_id=account, import_batch_id=batch, as_of=effective,
+        cash_balance=cash, version_no=version, created_at=created or stamp))
+    item = dict(snapshot_id=snapshot, security_code=CODE, quantity=qty)
+    conn.execute(insert(broker_position_snapshot_items), item)
     return account
 
 
@@ -276,105 +221,77 @@ def test_pnlday_base_closes_where_uses_row_finality() -> None:
     assert "15:00" not in where
 
 
-def test_prior_total_becomes_known_when_the_final_price_arrives(rows: Rows) -> None:
+@pytest.mark.parametrize(("cash", "qty", "expected"), [(1000, 100, 1000 + 100 * CLOSE), (0, 0, 0)])
+def test_prior_total_only_from_visible_price_or_committed_cash(rows, cash, qty, expected):
     cutoff = at(NEXT_DAY, 9)
-    account = seed_base_snapshot(rows)
-    seed_bar(rows, BASE_DAY, cutoff)
-    assert (
-        pnl_day.read_base_total(
-            rows.conn,
-            account,
-            BASE_DAY,
-            rows.licence,
-            cutoff - dt.timedelta(microseconds=1),
-        )
-        is None
-    )
-    assert (
-        pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, cutoff)
-        == 1000 + 100 * CLOSE
-    )
+    account = seed_base_snapshot(rows, cash=cash, qty=qty, committed=None if qty else cutoff)
+    if qty:
+        seed_bar(rows, BASE_DAY, cutoff)
+    def read(t):
+        return pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, t)
+    assert read(cutoff - dt.timedelta(microseconds=1)) is None
+    assert read(cutoff) == expected
 
 
-def test_zero_cash_only_base_requires_visible_committed_snapshot(rows: Rows) -> None:
-    cutoff = at(NEXT_DAY, 9)
-    account = seed_base_snapshot(rows, cash=0, qty=0, committed=cutoff)
-    assert (
-        pnl_day.read_base_total(
-            rows.conn,
-            account,
-            BASE_DAY,
-            rows.licence,
-            cutoff - dt.timedelta(microseconds=1),
-        )
-        is None
-    )
-    assert (
-        pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, cutoff) == 0
-    )
-
-
-@pytest.mark.parametrize(
-    "mismatch", ["licence", "batch_owner", "batch_account", "future_snapshot"]
-)
-def test_previous_snapshot_rejects_foreign_or_late_inputs(
-    rows: Rows, mismatch: str
-) -> None:
+@pytest.mark.parametrize("mismatch", ["licence", "batch_owner", "batch_account", "future_snapshot"])
+def test_previous_snapshot_rejects_foreign_or_late_inputs(rows, mismatch):
     now = at(NEXT_DAY, 9)
-    account = seed_base_snapshot(
-        rows,
-        cash=77,
-        qty=0,
-        created=now + dt.timedelta(microseconds=1)
-        if mismatch == "future_snapshot"
-        else None,
-    )
-    other_owner = uuid.uuid4()
-    other_account = uuid.uuid4()
-    rows.conn.execute(
-        insert(users).values(
-            id=other_owner,
-            username=other_owner.hex,
-            password_hash="unused",
-            role="user",
-            status="approved",
-        )
-    )
-    rows.conn.execute(
-        insert(accounts).values(id=other_account, user_id=other_owner, name="虚构账户")
-    )
-    table = import_batches
+    account = seed_base_snapshot(rows, cash=77, qty=0,
+        created=now + dt.timedelta(microseconds=1) if mismatch == "future_snapshot" else None)
+    other, sibling = uuid.uuid4(), uuid.uuid4()
+    person = dict(id=other, username=other.hex, password_hash="unused", role="user", status="approved")
+    rows.conn.execute(insert(users), person)
+    rows.conn.execute(insert(accounts), dict(id=sibling, user_id=other, name="虚构账户"))
     if mismatch == "licence":
-        rows.conn.execute(
-            user_data_licences.update()
-            .where(user_data_licences.c.id == rows.licence)
-            .values(user_id=other_owner)
-        )
+        licence = user_data_licences.update().where(user_data_licences.c.id == rows.licence)
+        rows.conn.execute(licence.values(user_id=other))
     elif mismatch in {"batch_owner", "batch_account"}:
-        change = (
-            {"user_id": other_owner}
-            if mismatch == "batch_owner"
-            else {"account_id": other_account}
-        )
-        rows.conn.execute(
-            table.update().where(table.c.account_id == account).values(**change)
-        )
-    assert (
-        pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, now) is None
-    )
+        change = {"user_id": other} if mismatch == "batch_owner" else {"account_id": sibling}
+        batch = import_batches.update().where(import_batches.c.account_id == account)
+        rows.conn.execute(batch.values(**change))
+    assert pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, now) is None
 
 
 @pytest.mark.parametrize("bad", [Decimal(0), Decimal(-1), Decimal("NaN")])
-def test_invalid_stock_close_cannot_create_a_cash_only_base(
-    rows: Rows, bad: Decimal
-) -> None:
+def test_invalid_stock_close_cannot_create_a_cash_only_base(rows, bad):
     cutoff = at(NEXT_DAY, 9)
     account = seed_base_snapshot(rows, cash=0)
     seed_bar(rows, BASE_DAY, at(BASE_DAY, 17, 10))
-    rows.conn.execute(
-        daily_bars.update().where(daily_bars.c.code == CODE).values(close=bad)
-    )
-    assert (
-        pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, cutoff)
-        is None
-    )
+    rows.conn.execute(daily_bars.update().where(daily_bars.c.code == CODE).values(close=bad))
+    assert pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, cutoff) is None
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("morning_deposit", None), ("morning_sale", None), ("late_morning_revision", 12),
+    ("earlier_close_revision", 12), ("assumed_time", None), ("implicit_upload", None),
+    ("closing_deposit", None), ("closing_sale", None), ("at_close", 7), ("untimed_event", None),
+    ("written_before_asof", None), ("committed_before_asof", None), ("future_trade", 7), ("unknown_source_after_upload", None),
+])
+def test_day_end_snapshot_provenance_and_business_order(rows, case, expected):
+    closing = case.startswith("closing")
+    now = at(NEXT_DAY, 10)
+    when = at(BASE_DAY, 9, 40) if case.startswith("morning") else at(BASE_DAY, 15)
+    if case in {"late_morning_revision", "earlier_close_revision"}:
+        account = seed_base_snapshot(rows, as_of=at(BASE_DAY, 17), qty=0, cash=12)
+        when = at(BASE_DAY, 9, 40) if case == "late_morning_revision" else at(BASE_DAY, 16)
+        seed_base_snapshot(rows, as_of=when, account=account, version=2, cash=7, qty=0)
+    else:
+        account = seed_base_snapshot(rows, cash=7, qty=2 if "sale" in case else 0, as_of=when,
+            uploaded=when if case == "implicit_upload" else at(BASE_DAY, 14) if case == "unknown_source_after_upload" else None,
+            declared=case not in {"assumed_time", "implicit_upload", "unknown_source_after_upload"},
+            assumed=case == "assumed_time", created=at(BASE_DAY, 14) if case == "written_before_asof" else at(BASE_DAY, 18),
+            committed=at(BASE_DAY, 14) if case == "committed_before_asof" else at(BASE_DAY, 18))
+    later = at(BASE_DAY, 16, 30) if closing else at(BASE_DAY, 14)
+    if "deposit" in case:
+        movement = dict(account_id=account, kind="deposit", amount=5, occurred_at=later)
+        rows.conn.execute(insert(cash_movements), movement)
+    if case == "untimed_event":
+        event = dict(account_id=account, kind="transfer_in", occurred_on=BASE_DAY)
+        rows.conn.execute(insert(account_events), event)
+    if "sale" in case or case == "future_trade":
+        seed_bar(rows, BASE_DAY, at(BASE_DAY, 17, 10))
+        rows.conn.execute(insert(trades), dict(user_id=rows.owner, account_id=account, security_code=CODE,
+            side="sell", quantity=2, price=6, cash_balance_after=19, source="manual",
+            traded_at=later, trade_date=BASE_DAY,
+            created_at=now + dt.timedelta(seconds=1) if case == "future_trade" else later))
+    assert pnl_day.read_base_total(rows.conn, account, BASE_DAY, rows.licence, now) == expected

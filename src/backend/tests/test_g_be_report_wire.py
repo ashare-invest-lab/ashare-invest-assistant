@@ -564,6 +564,7 @@ def pnl_world(world: Connection) -> Connection:
                 status="committed",
                 created_at=stamp,
                 committed_at=stamp,
+                snapshot_as_of=stamp,
             )
             .returning(import_batches.c.id)
         ).scalar_one()

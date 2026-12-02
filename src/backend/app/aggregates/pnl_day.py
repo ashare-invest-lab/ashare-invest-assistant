@@ -21,6 +21,7 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     cash_movements,
     import_batches,
+    trades,
 )
 from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars
@@ -92,13 +93,70 @@ def read_base_total(
         .where(a.id == account_id, lic.id == licence_id, lic.created_at <= now)
         .scalar_subquery()
     )
-    local_at = func.timezone("Asia/Shanghai", func.coalesce(s.as_of, s.created_at))
+    close = dt.datetime.combine(base_day, dt.time(15), BEIJING)
+    end = dt.datetime.combine(base_day + dt.timedelta(days=1), dt.time.min, BEIJING)
+    t, m, e = trades.c, cash_movements.c, account_events.c
+    later_trade = (
+        select(t.id)
+        .where(
+            t.account_id == account_id,
+            t.trade_date == base_day,
+            t.created_at <= now,
+            (t.voided_at.is_(None) | (t.voided_at > now)),
+            t.traded_at.is_(None) | (t.traded_at > s.as_of),
+        )
+        .exists()
+    )
+    # Manual cash movements have no separate creation instant. A conflicting
+    # later business movement makes this snapshot insufficient as proof.
+    mb = import_batches.alias("movement_batch")
+    visible_batch = select(mb.c.id).where(
+        mb.c.account_id == account_id,
+        mb.c.user_id == owner,
+        mb.c.status == "committed",
+        mb.c.committed_at <= now,
+        mb.c.reverted_at.is_(None),
+    )
+    later_cash = (
+        select(m.id)
+        .where(
+            m.account_id == account_id,
+            m.occurred_at > s.as_of,
+            m.occurred_at < end,
+            m.import_batch_id.is_(None) | m.import_batch_id.in_(visible_batch),
+        )
+        .exists()
+    )
+    # An event with a date but no intraday business time cannot be reliably
+    # ordered against a same-day snapshot; there is no ledger replay here.
+    unordered_event = (
+        select(e.id)
+        .where(
+            e.account_id == account_id,
+            e.occurred_on == base_day,
+            e.import_batch_id.is_(None) | e.import_batch_id.in_(visible_batch),
+        )
+        .exists()
+    )
+    assumed = literal_column("""'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb""")
+    local_at = func.timezone("Asia/Shanghai", s.as_of)
     snap = conn.execute(
         live_snapshots(account_id)
         .where(
             cast(local_at, Date) == base_day,
+            s.as_of >= close,
+            # The importer substitutes batch.created_at for undeclared snapshot
+            # times and records the assumption. Upload time cannot prove a close.
+            b.file_findings.contains(assumed).is_not(True),
+            (b.snapshot_as_of == s.as_of)
+            | (b.snapshot_as_of.is_(None) & (s.as_of < b.created_at)),
+            ~later_trade,
+            ~later_cash,
+            ~unordered_event,
+            s.as_of <= s.created_at,
+            s.as_of <= b.committed_at,
             s.created_at <= now,
-            func.coalesce(s.as_of, s.created_at) <= now,
+            s.as_of <= now,
             b.account_id == account_id,
             b.user_id == owner,
             b.kind == "positions",
@@ -106,7 +164,7 @@ def read_base_total(
             b.committed_at <= now,
             b.reverted_at.is_(None),
         )
-        .order_by(s.version_no.desc())
+        .order_by(s.as_of.desc(), s.version_no.desc())
         .limit(1)
     ).first()
     if snap is None or snap.cash_balance is None:
