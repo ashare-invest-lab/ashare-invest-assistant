@@ -807,6 +807,12 @@ def mairui_get(
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
+                    try:
+                        check_gates()
+                        check_shared_state()
+                    except Exception as exc:
+                        observe_transport("wire_reject", {"path": path})
+                        raise _BeforeRequestError from exc
 
                 if transport is _https_get:
                     status_code, body = transport(
