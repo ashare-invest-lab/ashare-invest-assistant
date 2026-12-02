@@ -19,10 +19,10 @@ def _intact(row: RowMapping) -> bool:
     return af.horizon_hash_v1(content) == str(row.version_hash)
 
 
-def _capture(
+def _eligible(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
     days: list[date], cutoff: datetime,
-) -> None:
+) -> RowMapping | None:
     code = raw["security_code"]
     heads = [
         r for r in af._visible(conn, owner, licence, code, cutoff)
@@ -30,34 +30,45 @@ def _capture(
     ]
     # Do not splice different cumulative series, even if their coverage is adjacent.
     if len(heads) != 1:
-        return
+        return None
     row = heads[0]
     if row.branches != 1 or row.data_date > days[-1] or not _intact(row):
-        return
+        return None
     af.validate_payload(row.payload, row.transform_version)
     p = row.payload
     declared = set(p["trade_dates"])
     if (str(days[-1]) not in declared or af._issue_dates(p, "trade_dates_incomplete")
             or any(str(d) not in declared for d in days if str(d) >= p["coverage_start"])):
-        return
+        return None
     deps = af._dependencies(conn, row.dependency_ids, owner, licence, code)
     bars = {b["trade_date"]: b for b in raw["bars"]}
     for dep in deps:
         if not _intact(dep) or dep.data_date > days[-1]:
-            return
+            return None
         if dep.kind == "daily_bar" and dep.data_date >= days[0]:
             bar = bars.get(str(dep.data_date))
             if (not bar or not bar["is_final"]
                     or Decimal(bar["close"]) != Decimal(dep.payload["close"])):
-                return
+                return None
     if conn.scalar(select(c.id).where(
         c.user_id == owner, c.code == code, af._scope(licence),
         c.supersedes_id.in_(row.dependency_ids), c.available_at <= cutoff,
     ).limit(1)):
+        return None
+    return row
+
+
+def _capture(
+    conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
+    days: list[date], cutoff: datetime,
+) -> None:
+    row = _eligible(conn, owner, licence, raw, days, cutoff)
+    if row is None:
         return
     bundle = af.read_adjustment_factors(
-        conn, user_id=owner, licence_id=licence, code=code, dates=days, anchor=days[-1],
-        as_of=cutoff, snapshot_sha256=p["snapshot_sha256"], version_id=row.id,
+        conn, user_id=owner, licence_id=licence, code=raw["security_code"], dates=days,
+        anchor=days[-1], as_of=cutoff, snapshot_sha256=row.payload["snapshot_sha256"],
+        version_id=row.id,
     )
     if not bundle.factors or bundle.factors[-1]["date"] != str(days[-1]):
         return
@@ -101,11 +112,20 @@ def frozen_factors(
     licence = active_licence_id(conn, owner, now)
     if licence is None:
         return []
-    # The caller verifies the owned manifest digest. Recheck entitlement without
-    # reselecting today's head or placing a licence identifier in the manifest.
-    allowed = conn.scalar(select(c.id).where(
-        c.id == UUID(proof["version_id"]), c.user_id == owner, c.code == code,
-        c.kind == "adjust_factor", c.source == "derived", c.licence_id == licence,
-        c.version_hash == proof["version_hash"], c.available_at <= report_bar_cutoff(day, now),
-    ))
-    return list(proof["factors"]) if allowed else []
+    # A content-addressed rebuild can reuse an older snapshot without a proof.
+    # The newest creation timestamp alone cannot authorize the intervening proof.
+    # Only veto frozen factors here. Never fill from newly arrived versions.
+    try:
+        factors = list(proof["factors"])
+        days = [date.fromisoformat(f["date"]) for f in factors]
+        if not days or days[-1] != day or raw["security_code"] != code:
+            return []
+        row = _eligible(conn, owner, licence, raw, days, report_bar_cutoff(day, now))
+        if (row is None or str(row.id) != proof["version_id"]
+                or row.version_hash != proof["version_hash"]
+                or row.payload["snapshot_sha256"] != proof["snapshot_sha256"]
+                or sorted(map(str, row.dependency_ids)) != proof["dependency_ids"]):
+            return []
+        return factors
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return []
