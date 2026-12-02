@@ -123,6 +123,7 @@ def service(world, monkeypatch):  # noqa: F811
         def now(cls, tz=None):
             return NOW.astimezone(tz)
 
+    monkeypatch.setattr(watchlist, "dt", SimpleNamespace(datetime=Clock, UTC=dt.UTC))
     monkeypatch.setattr(
         quotes_read,
         "dt",
@@ -184,6 +185,7 @@ def test_later_post_readd_restart_and_readback(service):
     assert tick(w) == 0 and not bars(w)
     assert add(w) == 201 and add(w) == 409
     with w.engine.connect() as conn:
+        assert conn.scalar(select(watchlist_items.c.added_at)) == NOW
         assert conn.scalar(select(func.count()).select_from(outbox)) == 0
     assert scan(w) == 1
     w.client.set(w.key, "1")
