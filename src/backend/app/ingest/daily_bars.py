@@ -786,7 +786,8 @@ def fetch_mairui_daily_bars(
                 "user_id": str(user_id),
                 "source_licence_id": str(grant.licence_id),
             }
-        if code_missing:
+        # An unsent segmented round leaves provisional missing days in the checkpoint.
+        if code_missing and not (yield_after_page and window_deferred):
             missing += code_missing
             issues.append(f"daily_bars_missing:{code}")
         if plan_issue:

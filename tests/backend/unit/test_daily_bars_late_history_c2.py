@@ -10,7 +10,8 @@ from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
-from app.ingest.daily_bars_plan import ready_for_window
+from app.ingest.daily_bars_plan import ready_for_window, segments
+from app.ingest.egress import EgressDenied
 from app.marketdata import daily_bars as models
 from sqlalchemy import delete, update
 from tests.backend.unit.test_daily_bars_consumer_c2 import CODES, DAY, NOW, facts, implementation, queue, world  # noqa: F401
@@ -96,6 +97,64 @@ def test_late_confirmation_can_finish_whole_run_ok(late, monkeypatch):
     assert ready(late) is True
     queue(late, seq=1, window=5)
     assert tick(late) == 1 and len(late.calls) == 6
+
+
+@pytest.mark.parametrize(("denials", "mode", "expected_rows", "expected_missing"), [
+    pytest.param(0, "complete", 8, 0, id="uninterrupted"),
+    pytest.param(1, "complete", 8, 0, id="deferred-once"),
+    pytest.param(2, "complete", 8, 0, id="deferred-twice"),
+    pytest.param(2, "missing_tail", 7, 3, id="missing-tail"),
+    pytest.param(2, "conflicting", 8, 2, id="conflicting-evidence"),
+])
+def test_segmented_late_history_settles_missing_once(late, monkeypatch, denials, mode, expected_rows, expected_missing):
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BATCH_LIMIT", 6)
+    bid = queue(late, window=5)
+    original = late.transport
+    refused = 0
+
+    def send(code, start, end):
+        nonlocal refused
+        if len(late.calls) == 1 and refused < denials:
+            refused += 1
+            raise EgressDenied("shared_rate_limited")
+        status, result = original(code, start, end)
+        if code == CODES[0] and end == DAY:
+            if mode == "missing_tail":
+                result = replace(result, bars=tuple(bar for bar in result.bars if bar.trade_date != DAY))
+            if mode == "conflicting":
+                result = replace(result, history_confirmation=confirmation(late, first=late.days[3]))
+        return status, result
+
+    checkpoints = []
+    for _ in range(6 + denials):
+        implementation().process(
+            late.engine, bid, transport=send, grant_reader=lambda _: late.grant,
+            clock=lambda: NOW, page_days=2, stop=late.root / "STOP", halt=late.root / "HALTED",
+            yield_history=True,
+        )
+        items, runs, count = facts(late)
+        assert len(items) == len(runs) == 1
+        stats = runs[0].stats
+        assert stats["reserved"] == stats["settled"] == len(late.calls)
+        if len(late.calls) == 1:
+            checkpoints.append(stats)
+
+    assert refused == denials
+    assert late.calls == [(code, start, end) for code in CODES for start, end in segments(late.days, 2)]
+    assert len(checkpoints) == 1 + denials
+    first_checkpoint = checkpoints[0]["history_checkpoint"]
+    assert first_checkpoint["missing"] == 2
+    issue = f"daily_bars_missing:{CODES[0]}"
+    assert all(entry["history_checkpoint"] == first_checkpoint for entry in checkpoints)
+    assert [entry["missing"] for entry in checkpoints] == [0] * (1 + denials)
+    assert all(issue not in entry["issues"] for entry in checkpoints)
+    assert items[0].status == "done"
+    assert "history_checkpoint" not in stats
+    assert stats["inserted"] == count == expected_rows
+    assert stats["missing"] == expected_missing
+    assert stats["issues"].count(issue) == int(expected_missing > 0)
+    assert runs[0].status == ("partial" if expected_missing else "ok")
+    assert ready(late) is (expected_missing == 0)
 
 
 @pytest.mark.parametrize("change", [
