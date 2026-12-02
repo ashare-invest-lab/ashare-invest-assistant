@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import signal
 import tempfile
@@ -27,7 +28,14 @@ def alive_file(name: str) -> Path:
     return Path(base) / f"aia-{name}.alive"
 
 
-def run(name: str, tick: Tick | None = None, interval_s: float = ALIVE_INTERVAL_S) -> int:
+def run(
+    name: str,
+    tick: Tick | None = None,
+    interval_s: float = ALIVE_INTERVAL_S,
+    *,
+    fixed_cadence: bool = False,
+    alive_interval_s: float = 0,
+) -> int:
     """常驻运行直到收到 SIGTERM / SIGINT；返回进程退出码。"""
     settings = get_settings()  # 与 api 相同：配置有未知键 / 缺文件时直接失败
     from app.db.migration_check import check_startup
@@ -46,15 +54,26 @@ def run(name: str, tick: Tick | None = None, interval_s: float = ALIVE_INTERVAL_
 
     path = alive_file(name)
     log.info("%s 启动（占位实现）pid=%s env=%s", name, os.getpid(), settings.app_env)
+    deadline = time.monotonic()
+    last_alive = float("-inf")
     while not stop.is_set():
         if tick is not None:
             try:
                 tick(settings)
             except Exception as exc:  # noqa: BLE001  占位进程不因单次失败退出
                 log.warning("%s 本轮执行失败：%s", name, type(exc).__name__)
-        path.write_text(str(int(time.time())), encoding="ascii")
-        log.info("%s 存活", name)
-        stop.wait(interval_s)
+        now = time.monotonic()
+        if now - last_alive >= alive_interval_s:
+            path.write_text(str(int(time.time())), encoding="ascii")
+            log.info("%s 存活", name)
+            last_alive = now
+        wait = interval_s
+        if fixed_cadence:
+            deadline += interval_s
+            if now > deadline:
+                deadline += math.ceil((now - deadline) / interval_s) * interval_s
+            wait = max(0, deadline - now)
+        stop.wait(wait)
     path.unlink(missing_ok=True)
     log.info("%s 已退出", name)
     return 0
