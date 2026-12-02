@@ -92,6 +92,7 @@ def terminal(
     *,
     stale_threshold_s: int,
     _focus_only: bool = False,
+    quote_as_of: dt.datetime | None = None,
 ) -> m.Terminal:
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
     from app.marketdata.quotes_read import read_quotes
@@ -139,7 +140,11 @@ def terminal(
         {
             item.security_code: item
             for item in read_quotes(
-                conn, user_id, tuple(sorted(master)), stale_threshold_s=stale_threshold_s
+                conn,
+                user_id,
+                tuple(sorted(master)),
+                stale_threshold_s=stale_threshold_s,
+                **({"as_of": quote_as_of} if quote_as_of is not None else {}),
             ).items
         }
         if master

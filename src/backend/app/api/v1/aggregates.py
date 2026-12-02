@@ -6,14 +6,17 @@ import datetime as dt
 import hashlib
 import json
 import uuid
-from typing import Literal
+from collections.abc import Iterator
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Header, Response
+from fastapi import APIRouter, Depends, Header, Response
+from sqlalchemy import Connection
 
 from app.aggregates import models, service
 from app.aggregates.calendar import market_clock
 from app.aggregates.market_overview import MarketOverview
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
+from app.db.read_snapshot import repeatable_read
 
 router = APIRouter(tags=["aggregates"])
 
@@ -31,27 +34,32 @@ def response(model: models.Model, match: str | None) -> Response:
     )
 
 
+def terminal_connection(engine: EngineDep) -> Iterator[Connection]:
+    with repeatable_read(engine) as conn:
+        yield conn
+
+
 @router.get("/terminal", response_model=models.Terminal)
 def terminal(
     auth: AuthDep,
-    engine: EngineDep,
+    conn: Annotated[Connection, Depends(terminal_connection)],
     settings: SettingsDep,
     scope: Literal["all", "watchlist", "holdings"] = "all",
     account_id: uuid.UUID | None = None,
     if_none_match: str | None = Header(default=None),
 ) -> Response:
     now = dt.datetime.now(dt.UTC)
-    with engine.connect() as conn:
-        identifier = service.select_account(conn, auth.user_id, account_id)
-        value = service.terminal(
-            conn,
-            auth.user_id,
-            identifier,
-            market_clock(conn, now, settings.business.market_rules),
-            now,
-            scope,
-            stale_threshold_s=settings.business.realtime.intervals.effective_stale_threshold_s,
-        )
+    identifier = service.select_account(conn, auth.user_id, account_id)
+    value = service.terminal(
+        conn,
+        auth.user_id,
+        identifier,
+        market_clock(conn, now, settings.business.market_rules),
+        now,
+        scope,
+        stale_threshold_s=settings.business.realtime.intervals.effective_stale_threshold_s,
+        quote_as_of=now,
+    )
     return response(value, if_none_match)
 
 
