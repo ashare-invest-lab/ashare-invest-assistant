@@ -175,7 +175,7 @@
     },
     {
       "migration_file": "0047_readers_4_p1_versions.py",
-      "sha256_checksum": "430f9b0e44ac4b9657a48b5690a26dd7170c30f301a6d2e54d0d17b0fa698b41"
+      "sha256_checksum": "9a5f8a4aaf8b6bda553c064101d0344f8839aa5b8675de638afecaf04a9bc06c"
     },
     {
       "migration_file": "0054_capital_versions.py",
