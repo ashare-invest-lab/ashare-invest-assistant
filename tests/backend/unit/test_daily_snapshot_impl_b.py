@@ -894,8 +894,9 @@ def test_impl_b_has_no_network_imports() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> None:
-    """§8 :180；§0 :14；§7 :135；§10.1 J11。不依赖 fetched_at 参数（A 现状即可）。"""
+@pytest.mark.parametrize("owned", [True, False], ids=["owner-final", "global-fake"])
+def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace, owned: bool) -> None:
+    """§8 :180；§0 :14；§7 :135；§10.1 J11。账户估值只用本人可见的终值。"""
     m = _impl()
     from app.aggregates.service import select_account
     from app.api.v1.portfolio import _account, latest_daily_close
@@ -921,16 +922,31 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> Non
              "quantity": 100, "sellable_quantity": 100}
             for code in (CODE_A, CODE_B)
         ])
-        for day, sus in ((OPEN_06, ()), (OPEN_09, ()), (OPEN_10, (CODE_B,))):
-            m.fetch_and_record(conn, m.FakeDailyBarsSource(suspended=sus), trade_date=day,
-                               user_id=None, window_trading_days=None)
         far = dt.datetime(2030, 1, 1, tzinfo=dt.UTC)
+        licence = _seed_licence(conn, b_db.u1) if owned else None
+        for day, sus in ((OPEN_06, ()), (OPEN_09, ()), (OPEN_10, (CODE_B,))):
+            synthetic = m.FakeDailyBarsSource(suspended=sus)
+            final_at = _at(day, 17, 15)
+            if owned:
+                # Only A/B in this isolated fixture model licensed provider observations.
+                rows = synthetic.fetch((CODE_A, CODE_B), day, day, "none")
+                written = m.upsert_daily_bars(
+                    conn, rows, source="mairui", licence_id=licence, fetched_at=final_at,
+                )
+                assert written.inserted == 2
+            else:
+                m.fetch_and_record(conn, synthetic, trade_date=day, user_id=None,
+                                   window_trading_days=None, fetched_at=final_at)
         bars = instrument(conn, CODE_B, OPEN_10, far)["bars"]
         assert OPEN_10.isoformat() not in {b["trade_date"] for b in bars}
         close = latest_daily_close(conn, {CODE_B}, OPEN_10)
         assert close[CODE_B][1].date() == OPEN_09
         rid = build(conn, b_db.u1, OPEN_10, far)
         report = conn.execute(select(daily_reports).where(daily_reports.c.id == rid)).one()
+        if not owned:
+            # The global fake closes cannot price this account, which has no broker fallback.
+            assert report.body["account"] is None
+            return
         assert report.body["account"] is not None
         prices = {
             (r.code, r.trade_date): r.close
@@ -949,6 +965,7 @@ def test_placeholder_rows_ignored_by_price_readers(b_db: SimpleNamespace) -> Non
             + Decimal(str(prices[(CODE_B, OPEN_09)])) * qty
             + cash
         ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        assert total == Decimal("5573.00")
         assert report.body["account"]["total_assets"] == format(total, "f")
         assert all(g.get("key") != "account." + CODE_B + ".price" for g in (report.gaps or []))
 
