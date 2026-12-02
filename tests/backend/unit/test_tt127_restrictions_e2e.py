@@ -230,9 +230,9 @@ def test_cooling_off_requires_timezone_and_future_until(world: World) -> None:
     assert past_error["details"] == {"fields": [{"field": "until", "issue": "must_be_future"}]}
 
 
-@pytest.mark.parametrize("first_long", [False, True])
+@pytest.mark.parametrize("first_long,premature", [(False, False), (True, False), (False, True)])
 def test_overlapping_legacy_cooling_reasons_use_admission_time(
-    world: World, first_long: bool,
+    world: World, first_long: bool, premature: bool,
 ) -> None:
     """Legacy admission saved just the first deadline, in unspecified row order."""
     code = "999991.SH"
@@ -254,7 +254,8 @@ def test_overlapping_legacy_cooling_reasons_use_admission_time(
         explanation = [{"text": "fixture", "expr": None, "evidence_ids": refs}]
         conn.execute(insert(candidate_signals).values(
             id=sid, created_at=start, user_id=world.user_id, strategy_version_id=version,
-            security_code=code, state="blocked", proposed_action="buy", horizon="short",
+            security_code=code, state="released" if premature else "blocked",
+            proposed_action="buy", horizon="short",
             rule_refs=[{"rule_id": "R1", "snippet_id": None, "snippet_version": None,
                         "role": "entry", "dimension": "technical", "passed": True, "value": 5,
                         "threshold": "f.close_qfq > 0", "evidence_ids": refs}],
@@ -267,12 +268,33 @@ def test_overlapping_legacy_cooling_reasons_use_admission_time(
         conn.execute(insert(non_executable_reasons).values(
             id=rid, user_id=world.user_id, signal_id=sid, code="COOLING_OFF",
             detected_at=start, release_condition=condition("COOLING_OFF", at=first),
-            next_check_at=first,
+            status="released" if premature else "active",
+            released_at=short if premature else None, next_check_at=None if premature else first,
         ))
     for end in ([long, short] if first_long else [short, long]):
-        _seed_restriction(world, kind="cooling_off", target_id=code, created_at=start, until=end)
+        item = _seed_restriction(world, kind="cooling_off", target_id=code, created_at=start, until=end)
+        if end == long:
+            longest = item
     _seed_restriction(world, kind="cooling_off", target_id=code,
                       created_at=short, until=long + dt.timedelta(days=1))
+    if premature:
+        path = "/api/v1/non-executable-reasons"
+
+        def listed(status: str) -> list[dict[str, Any]]:
+            r = world.client.get(path, params={"signal_id": str(sid), "status": status})
+            assert r.status_code == 200
+            return r.json()["items"]
+
+        active, = listed("active")
+        assert active["id"] == str(rid) and active["released_at"] is None
+        assert dt.datetime.fromisoformat(active["release_condition"]["at"]) == long
+        assert listed("all") == [active] and not listed("released")
+        assert world.client.get(f"{path}/{rid}").json() == active
+        assert world.client.delete(f"{API}/{longest}").status_code == 200
+        assert not listed("active")
+        historical, = listed("released")
+        assert dt.datetime.fromisoformat(historical["released_at"]) == short
+        return
     with world.engine.begin() as conn:
         state = select(candidate_signals.c.state).where(candidate_signals.c.id == sid)
         assert release_due_schedule_reasons(conn, user_id=world.user_id, at=short) == []

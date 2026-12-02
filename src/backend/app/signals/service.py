@@ -287,20 +287,16 @@ def _last_until(deadlines: list[dt.datetime | None]) -> dt.datetime | None:
     return None if None in deadlines else max(d for d in deadlines if d is not None)
 
 
-def active_cooling(
-    conn: Connection, user_id: uuid.UUID, signal_ids: set[uuid.UUID], at: dt.datetime,
-) -> dict[uuid.UUID, dt.datetime | None]:
+def cooling_matches(user_id: uuid.UUID, at: dt.datetime) -> Any:
     """Only the owner's restrictions in force at admission AND still in force now."""
-    if not signal_ids:
-        return {}
     s, r = signals.c, user_restrictions.c
-    rows = conn.execute(
+    return (
         select(s.id, r.until)
         .select_from(signals)
         .outerjoin(versions, versions.c.id == s.strategy_version_id)
         .join(user_restrictions, r.user_id == s.user_id)
         .where(
-            s.id.in_(signal_ids), s.user_id == user_id, r.kind == "cooling_off",
+            s.user_id == user_id, r.kind == "cooling_off",
             r.created_at <= s.created_at,
             or_(r.removed_at.is_(None), and_(r.removed_at > s.created_at, r.removed_at > at)),
             or_(r.until.is_(None), and_(r.until > s.created_at, r.until > at)),
@@ -311,7 +307,15 @@ def active_cooling(
                      r.target_id == cast(versions.c.strategy_id, String)),
             ),
         )
-    ).all()
+    )
+
+
+def active_cooling(
+    conn: Connection, user_id: uuid.UUID, signal_ids: set[uuid.UUID], at: dt.datetime,
+) -> dict[uuid.UUID, dt.datetime | None]:
+    if not signal_ids:
+        return {}
+    rows = conn.execute(cooling_matches(user_id, at).where(signals.c.id.in_(signal_ids))).all()
     deadlines: dict[uuid.UUID, list[dt.datetime | None]] = {}
     for row in rows:
         deadlines.setdefault(row.id, []).append(row.until)
