@@ -251,6 +251,8 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_routine_miss_alert.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_halt.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "isolated HALT"], "unverified": false}
   - {"file": "tests/backend/unit/test_fm1119_halt_evidence_independent.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "network evidence", "no real HTTP"], "unverified": false}
+  - {"file": "tests/backend/unit/test_fm1119_transport_evidence.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "ops.ingest_request_log", "fixed evidence", "no resend"], "unverified": false}
+  - {"file": "tests/backend/unit/test_fm1119_b_verify_independent.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "independent verifier", "pre-wire evidence", "incomplete body"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_wake.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_legacy.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "in-memory queue"], "unverified": false}
