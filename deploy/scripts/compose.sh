@@ -8,6 +8,8 @@
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
 #   deploy/scripts/compose.sh --existing-only [-f 原叠加文件] <维护命令>
 #   仅支持下方列出的本机 dev 栈维护命令。禁止配置自建、口令生成、主密钥迁移和权限回退。
+#   --existing-only --restore-existing EPOCH SHA256 [-f 原叠加文件] <复原命令>
+#   仅用于已核定的回退。30 秒内可核对卡上留存的身份，不能替代窗口、锁、停采和回退状态检查。
 #
 # 项目名与卷名的优先级（T-O03；多个工作树共用一个 compose 项目“aia”就是因为 shell 里导出的
 # COMPOSE_PROJECT_NAME 盖过了 .env）：
@@ -30,13 +32,26 @@ ENV_EXAMPLE="$ROOT/deploy/env/.env.example"
 PROFILE="${AIA_PROFILE:-dev}"
 env_src=deploy/env/.env
 existing=0
+restore_epoch=
 deny_existing() { echo "拒绝维护现有栈：$1" >&2; exit 2; }
+check_age() {
+  local now
+  printf -v now '%(%s)T' -1
+  (( restore_epoch <= now && now - restore_epoch < 30 )) || deny_existing "回退摘要超时或时钟不符"
+}
 if [ "${1-}" = --existing-only ]; then
   existing=1
   shift
+  if [ "${1-}" = --restore-existing ]; then
+    [[ ${2-} =~ ^[1-9][0-9]{9}$ && ${3-} =~ ^[0-9a-f]{64}$ ]] || deny_existing "缺少回退卡摘要"
+    restore_epoch=$2
+    restore_hash=$3
+    check_age
+    shift 3
+  fi
 fi
 for arg in "$@"; do
-  case "$arg" in --existing-only*) deny_existing "维护标志必须单独放在首位" ;; esac
+  case "$arg" in --existing-only*|--restore-existing*) deny_existing "维护标志位置错误" ;; esac
 done
 
 # 只取元数据。realpath 要求路径各级均存在且没有符号链接。
@@ -165,6 +180,9 @@ if [ "$existing" = 1 ]; then
       target=frontend ;;
     *) deny_existing "不支持的维护命令" ;;
   esac
+  if [[ -n "$restore_epoch" ]]; then
+    [[ "$project" = aia-local && "$1" != config ]] || deny_existing "复原仅限原项目重启或恢复网页"
+  fi
   [[ "$PROFILE" = dev ]] || deny_existing "仅支持本机 dev 栈"
   wd="$ROOT/deploy/compose"
   base="$wd/docker-compose.yml"
@@ -182,14 +200,15 @@ if [ "$existing" = 1 ]; then
   # 比对项目的全部运行 ID 和按名称取得的元数据，转发前再重复一次。
   # Redis 可以保留自另一工作树，只验证数据服务的原项目、实例和卷，绝不重建它。
   stack_stamp() {
-    local services=(api ingest worker beat signal-rt nginx postgres redis)
+    local services=(api worker beat signal-rt ingest postgres redis nginx)
     local ids id svc row head layers app_layers mount tpl observed all_ids
+    local status image started backup=- digest records=()
     local names=() rows=() count=0
     for svc in "${services[@]}"; do names+=("$project-$svc-1"); done
     # restart 也可能命中同名服务已停止的副本。只排除其他服务已退出的一次性作业。
     tpl='{{if or (ne .State "exited") (eq (.Label "com.docker.compose.service") "api" "ingest" "worker" "beat" "signal-rt" "nginx" "postgres" "redis")}}{{.ID}}{{end}}'
     ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" --format "$tpl" | sed '/^$/d' | sort)" || return 1
-    tpl='{{.Id}}|{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|'
+    tpl='{{.Id}}|{{.Image}}|{{.State.StartedAt}}|{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|'
     tpl+='{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.environment_file"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|'
     tpl+='{{range .Mounts}}{{if eq .Destination "/run/secrets/app_master_key"}}{{.Type}}:{{.RW}}:{{.Source}}|{{else if or (eq .Destination "/var/lib/postgresql/data") (eq .Destination "/data")}}{{.Type}}:{{.RW}}:{{.Destination}}:{{.Name}}|{{end}}{{end}}'
     observed="$(docker container inspect --format "$tpl" "${names[@]}")" || return 1
@@ -197,9 +216,17 @@ if [ "$existing" = 1 ]; then
     [[ ${#rows[@]} = ${#services[@]} ]] || return 1
     for svc in "${services[@]}"; do
       row=${rows[count++]}
-      id=${row%%|*}
-      [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
-      head="$id|running|$project|$svc|"
+      IFS='|' read -r id image started status _ <<< "$row"
+      [[ "$id" =~ ^[0-9a-f]{64}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+      [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(\.[0-9]+)?Z$ ]] || return 1
+      head="$id|$image|$started|$status|$project|$svc|"
+      if [[ "$svc" = postgres || "$svc" = redis ]]; then
+        [[ "$status" = running ]] || return 1
+      else
+        [[ "$status" = running || ( -n "$restore_epoch" && "$status" = exited ) ]] || return 1
+        started=-
+      fi
+      records+=("$svc|$id|$image|$started")
       [[ "$row" = "$head"* ]] || return 1
       row=${row#"$head"}
       if [[ "$svc" = redis ]]; then
@@ -232,6 +259,18 @@ if [ "$existing" = 1 ]; then
     done
     all_ids="$(cut -d '|' -f 1 <<< "$observed" | sort)" || return 1
     [[ "$ids" = "$all_ids" && "$ids" = "$(uniq <<< "$all_ids")" ]] || return 1
+    if [[ -n "$restore_epoch" ]]; then
+      if [[ "$target" = frontend ]]; then
+        [[ "$AIA_FRONTEND_IMAGE" = "aia-frontend:$project" ]] || return 1
+        backup="$(docker image inspect -f '{{.Id}}' "$AIA_FRONTEND_IMAGE")" || return 1
+        [[ "$backup" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+      fi
+      # 卡按上述固定顺序取 apps.before、db.before、nginx.before 或已核定的 forward_front。
+      # 首行为时间、动作、项目及卡定的网页回退镜像 ID（后端为 -）。逐行 LF，含末尾。
+      # 本入口只比较；不得用复原现场采样充当卡上原值。示例见 test_compose_existing.py。
+      digest="$(printf '%s\n' "restore-v1|$restore_epoch|$target|$project|$backup" "${records[@]}" | sha256sum)" || return 1
+      [[ "${digest%% *}" = "$restore_hash" ]] || return 1
+    fi
     printf '%s' "$observed"
   }
   original_stack="$(stack_stamp 2>/dev/null)" || deny_existing "无法确认原栈、配置来源或只读挂载"
@@ -323,4 +362,5 @@ case "$PROFILE" in
   *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
 esac
 
+if [[ -n "$restore_epoch" ]]; then check_age; fi
 exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "$@"

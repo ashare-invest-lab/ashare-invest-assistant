@@ -1,16 +1,20 @@
 """Exercise the real wrapper with synthetic files and a Docker stub only."""
 
+import hashlib
 import os
 import secrets
 import shutil
 import subprocess
+import time
 
 import pytest
 
 from conftest import REPO
 
 
-SERVICES = ("api", "ingest", "worker", "beat", "signal-rt", "nginx", "postgres", "redis")
+SERVICES = ("api", "worker", "beat", "signal-rt", "ingest", "postgres", "redis", "nginx")
+START = "2026-01-02T03:04:05.987654321Z"
+BACK_IMAGE = f"sha256:{999:064x}"
 ROLES = ("db_password_aia_api", "db_password_aia_ingest", "db_password_aia_maint")
 KEY = "app_master_key"
 BACK = "config --images ingest".split()
@@ -32,6 +36,8 @@ case "$1" in
     if [ -n "$LOSE" ]; then rm -f "$LOSE"; fi
     exit "$INSPECT_RC" ;;
   info) exit "$INFO_RC" ;;
+  image) [[ "$*" = 'image inspect -f {{.Id}} aia-frontend:aia-local' ]] || exit 96
+    cat backup ;;
   compose) printf '%s\n' "$@" >sent; exit "$COMPOSE_RC" ;;
   *) exit 99 ;;
 esac
@@ -79,7 +85,7 @@ class Fixture:
             p.write_text(STUB if p.name == "docker" else '#!/bin/bash\ntouch "$FIXTURE/forbidden"\nexit 99\n')
             p.chmod(0o755)
         self.env.write_text(
-            f"COMPOSE_PROJECT_NAME=sample\nAIA_VOLUME_PREFIX=original\nAIA_SECRETS_DIR={self.private}\n"
+            f"COMPOSE_PROJECT_NAME=aia-local\nAIA_VOLUME_PREFIX=original\nAIA_SECRETS_DIR={self.private}\n"
         )
         (self.env.parent / ".env.example").write_text("COMPOSE_PROJECT_NAME=example-name\n")
         self.values = []
@@ -90,7 +96,7 @@ class Fixture:
         self.rows = root / "rows"
         self.roster(False)
 
-    def roster(self, extra):
+    def roster(self, extra, stopped=(), replaced=False):
         lines = []
         for i, service in enumerate(SERVICES):
             layers = f"{self.base},{self.dev}"
@@ -103,7 +109,10 @@ class Fixture:
                 fields += "volume:true:/var/lib/postgresql/data:original_pgdata|"
             if service == "redis":
                 fields = "old|old|old|volume:true:/data:original_redisdata|"
-            lines.append(f"{i:064x}|running|sample|{service}|{fields}")
+            if service == "nginx" and replaced:
+                i = 8
+            status = "exited" if service in stopped else "running"
+            lines.append(f"{i:064x}|sha256:{100 + i:064x}|{START}|{status}|aia-local|{service}|{fields}")
         self.rows.write_text("\n".join(lines) + "\n")
 
     def run(self, *args, script="compose.sh"):
@@ -144,7 +153,7 @@ def test_original_stack(f, args, extra):
     assert (f.root / "sent").read_text().splitlines() == [
         "compose",
         "-p",
-        "sample",
+        "aia-local",
         "--project-directory",
         str(f.wd),
         "--env-file",
@@ -197,7 +206,7 @@ def test_bad_files_stop_even_config(f, case):
         ("bind:false:", "volume:false:"),
         ("app_master_key|", "other|"),
         ("app_master_key|", "app_master_key|duplicate|"),
-        ("|sample|", "|other|"),
+        ("|aia-local|", "|other|"),
         ("|api|", "|worker|"),
         ("running", "exited"),
         ("/deploy/compose|", "/other|"),
@@ -264,3 +273,119 @@ def test_legacy_comparison_never_uses_sudo(f):
 def test_compose_failure_propagates(f):
     f.vars["COMPOSE_RC"] = "42"
     assert f.run("--existing-only", *BACK).returncode == 42
+
+
+def rollback_proof(f, command, forward=False, age=0):
+    """Independent inputs in the original recovery card's formats, never read stub Docker."""
+
+    def roster(i):
+        return f"/aia-local-{SERVICES[i]}-1 {i:064x} sha256:{100 + i:064x} {START}\n"
+
+    old = f"{7:064x}|sha256:{107:064x}|aia-local|nginx"
+    recorded_forward = f"{8:064x}|sha256:{108:064x}|aia-local|nginx"
+    (f.root / "apps.before").write_text("".join(map(roster, range(5))))
+    (f.root / "db.before").write_text(roster(5) + roster(6))
+    (f.root / "nginx.before").write_text(old + "\n")
+    (f.root / "backup").write_text(BACK_IMAGE + "\n")
+    # In a real card, select the saved signature indicated by successful front_state.
+    signature = recorded_forward if forward else (f.root / "nginx.before").read_text().strip()
+    cid, img, project, service = signature.split("|")
+    assert service == "nginx"
+    epoch = str(int(time.time()) - age)
+    action, tag = ("backend", "-") if command == RESTART else ("frontend", BACK_IMAGE)
+    records = [f"restore-v1|{epoch}|{action}|{project}|{tag}"]
+    for source, names in (("apps.before", SERVICES[:5]), ("db.before", SERVICES[5:7])):
+        raw = (f.root / source).read_text().splitlines()
+        assert len(raw) == len(names)
+        for expected, line in zip(names, raw):
+            name, ident, image, start = line.split()
+            assert name == f"/{project}-{expected}-1"
+            records.append(f"{expected}|{ident}|{image}|{start if source == 'db.before' else '-'}")
+    records.append(f"nginx|{cid}|{img}|-")
+    digest = hashlib.sha256(("\n".join(records) + "\n").encode("ascii")).hexdigest()
+    return ["--restore-existing", epoch, digest]
+
+
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("command", [RESTART, SWAP])
+def test_fixed_rollback_with_partially_stopped_stack(f, forward, command):
+    proof = rollback_proof(f, command, forward)
+    f.roster(True, stopped=("api", "beat", "nginx"), replaced=forward)
+    flags = ["-f", str(f.extra)] if command == RESTART else []
+    f.rejected([*flags, *command])  # Ordinary maintenance cannot accept exited services.
+    result = f.run("--existing-only", *proof, *flags, *command)
+    assert result.returncode == 0, result.stderr
+    sent = (f.root / "sent").read_text().splitlines()
+    assert sent[-len(command) :] == command
+    assert proof[-1] not in sent and proof[-1] not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("service", SERVICES)
+@pytest.mark.parametrize("index", [0, 1])
+def test_rollback_rejects_any_replaced_id_or_image(f, service, index):
+    proof = rollback_proof(f, RESTART)
+    rows = f.rows.read_text().splitlines()
+    n = SERVICES.index(service)
+    fields = rows[n].split("|")
+    fields[index] = ("sha256:" if index == 1 else "") + "f" * 64
+    rows[n] = "|".join(fields)
+    f.rows.write_text("\n".join(rows) + "\n")
+    f.rejected([*proof, *RESTART])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exited_pg",
+        "exited_redis",
+        "restarted_pg",
+        "paused",
+        "restarting",
+        "created",
+        "unknown_front",
+        "wrong_tag",
+        "bad_project",
+        "bad_source",
+        "no_file",
+        "late",
+        "future",
+        "bad_hash",
+        "wrong_command",
+        "config",
+        "missing_hash",
+    ],
+)
+def test_restore_denies(f, case):
+    proof = rollback_proof(f, SWAP, age={"late": 30, "future": -120}.get(case, 0))
+    command = SWAP
+    text = f.rows.read_text()
+    if case in ("exited_pg", "exited_redis"):
+        f.roster(False, stopped=("postgres" if case == "exited_pg" else "redis",))
+    elif case == "restarted_pg":
+        f.rows.write_text(
+            text.replace(
+                START + "|running|aia-local|postgres",
+                START.replace("2026", "2027") + "|running|aia-local|postgres",
+            )
+        )
+    elif case in ("paused", "restarting", "created"):
+        f.rows.write_text(text.replace("running", case, 1))
+    elif case == "unknown_front":
+        f.roster(False, replaced=True)
+    elif case == "wrong_tag":
+        (f.root / "backup").write_text(f"sha256:{888:064x}\n")
+    elif case == "bad_project":
+        f.rows.write_text(text.replace("|aia-local|", "|other|"))
+    elif case == "bad_source":
+        f.rows.write_text(text.replace("bind:false:", "bind:true:"))
+    elif case == "no_file":
+        (f.private / ROLES[2]).unlink()
+    elif case == "bad_hash":
+        proof[-1] = "f" * 64
+    elif case == "wrong_command":
+        command = RESTART
+    elif case == "config":
+        command = WEB
+    elif case == "missing_hash":
+        proof.pop()
+    f.rejected([*proof, *command])
