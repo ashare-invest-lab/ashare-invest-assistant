@@ -138,7 +138,9 @@ def read_base_total(
         )
         .exists()
     )
-    assumed: ColumnElement[object] = literal_column("""'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb""")
+    assumed: ColumnElement[object] = literal_column(
+        """'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb"""
+    )
     local_at = func.timezone("Asia/Shanghai", s.as_of)
     snap = conn.execute(
         live_snapshots(account_id)
@@ -148,8 +150,7 @@ def read_base_total(
             # The importer substitutes batch.created_at for undeclared snapshot
             # times and records the assumption. Upload time cannot prove a close.
             b.file_findings.contains(assumed).is_not(True),
-            (b.snapshot_as_of == s.as_of)
-            | (b.snapshot_as_of.is_(None) & (s.as_of < b.created_at)),
+            (b.snapshot_as_of == s.as_of) | (b.snapshot_as_of.is_(None) & (s.as_of < b.created_at)),
             ~later_trade,
             ~later_cash,
             ~unordered_event,
