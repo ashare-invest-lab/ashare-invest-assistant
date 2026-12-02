@@ -403,7 +403,13 @@ ex_rights_events = Table(
     txt("snapshot_sha256", nullable=False),
     _now("registered_at"),
     PrimaryKeyConstraint("code", "ex_date", "snapshot_sha256"),
-    one_of("source", ["tdx_gbbq"]),
+    one_of("source", ["tdx_gbbq", "mairui_jnfh"]),
+    day("announced_on"),
+    uuid_col("source_licence_id"),
+    uuid_col("raw_payload_id", fk="market.raw_payloads.id"),
+    CheckConstraint("source <> 'mairui_jnfh' OR (announced_on IS NOT NULL AND "
+                    "source_licence_id IS NOT NULL AND raw_payload_id IS NOT NULL)",
+                    name="jnfh_provenance"),
     CheckConstraint("snapshot_sha256 ~ '^[0-9a-f]{64}$'", name="snapshot_sha256_hex"),
     schema=MARKET,
 )
