@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -415,6 +415,50 @@ def daily_bar_write_allowed(code: str, *, licence_update: bool = False) -> bool:
     return not (licence_update and code.endswith(".BJ")) and not _bj_write_unconfirmed(
         {"code": code}
     )
+
+
+def upsert_mairui_hfq_bar(
+    conn: Connection, bar: DailyBar, *, licence: uuid.UUID, seen: dt.datetime
+) -> tuple[Decimal | None, Decimal | None]:
+    """Write the adjusted bar and return its as-of raw and stored adjusted closes.
+
+    The caller holds the per-instrument transaction lock through factor versioning.
+    A stale, blocked, or conflicting observation returns two missing closes.
+    """
+    if seen.utcoffset() is None:
+        raise ValueError("timezone_required")
+    if not daily_bar_write_allowed(bar.code):
+        return None, None
+    b = daily_bars.c
+    key = (b.code == bar.code) & (b.trade_date == bar.trade_date)
+    unadjusted = conn.execute(
+        select(b.close, b.source_licence_id, b.fetched_at)
+        .where(key, b.adj_type == "none", b.source == "mairui")
+        .with_for_update()
+    ).one_or_none()
+    if unadjusted and unadjusted.source_licence_id != licence:
+        return None, None
+    latest = conn.execute(
+        select(b.source_licence_id, b.fetched_at).where(key, b.adj_type == "hfq").with_for_update()
+    ).one_or_none()
+    if latest and (
+        latest.fetched_at > seen or (latest.source_licence_id != licence and unadjusted is None)
+    ):
+        return None, None
+    fields = dict(
+        asdict(bar), adj_type="hfq", fetched_at=seen, source="mairui", source_licence_id=licence
+    )
+    keys = ("code", "trade_date", "adj_type")
+    hfq = conn.execute(
+        pg_insert(daily_bars)
+        .values(fields)
+        .on_conflict_do_update(
+            index_elements=list(keys), set_={k: v for k, v in fields.items() if k not in keys}
+        )
+        .returning(b.close)
+    ).scalar_one()
+    raw = unadjusted.close if unadjusted and unadjusted.fetched_at <= seen else None
+    return raw, hfq
 
 
 def upsert_daily_bars(
