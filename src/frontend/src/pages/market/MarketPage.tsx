@@ -1,6 +1,7 @@
 import { labelOf } from '../../lib/explanations';
 import { useState } from 'react';
-import { Segmented, Table, Tag } from 'antd';
+import { Button, Segmented, Table, Tag } from 'antd';
+import { LocalHistory } from './LocalHistory';
 import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router';
 import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
@@ -14,10 +15,19 @@ import { MarketBasis } from './MarketBasis';
 
 /** /market 市场概览（plan §2.3 能力 1 / §2.4）：指数、涨跌家数与涨跌停、regime 与参考仓位区间、两市成交额、板块资金 */
 export function MarketPage() {
+  const [local, setLocal] = useState(false);
+  if (local) return <div className="page-scroll">
+    <LocalHistory back={() => setLocal(false)} />
+  </div>;
+  return <LiveMarket openLocal={() => setLocal(true)} />;
+}
+
+function LiveMarket({ openLocal }: { openLocal: () => void }) {
   const q = useMarketOverview();
   const [picked, setPicked] = useState<string | null>(null);
-  if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading /></div>;
-  if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} /></div>;
+  const history = <Button onClick={openLocal}>本机历史行情</Button>;
+  if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading />{history}</div>;
+  if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} />{history}</div>;
   const m = q.data;
   const sel = picked ?? m.indices[0]?.security_code ?? null;
   const selName = m.indices.find((i) => i.security_code === sel)?.name ?? sel;
@@ -33,6 +43,7 @@ export function MarketPage() {
         {m.data_as_of
           ? <span className="muted small mono">更新于 {fmtTime(m.data_as_of)}</span>
           : <span className="muted small mono">数据不可用（无数据时点）</span>}
+        {history}
       </div>
       <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
       <MarketBasis m={m} />
