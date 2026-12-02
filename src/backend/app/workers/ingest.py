@@ -256,6 +256,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                     engine,
                     sender=MairuiDailyBarsSource(),
                     sse_client=client,
+                    paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
                     yield_history=True,
                     allow_history=_history_can_start(settings, engine),
                 )

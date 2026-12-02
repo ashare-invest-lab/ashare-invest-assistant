@@ -1,0 +1,320 @@
+"""Fixed-list history requests. A durable intent covers one stock's contiguous gap."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import re
+import uuid
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from itertools import groupby
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from redis.exceptions import RedisError
+from sqlalchemy import Connection, func, select, text
+from sqlalchemy.engine import RowMapping
+
+from app.db.tables.daily_bars import outbox
+from app.db.tables.market import (
+    daily_bars,
+    securities,
+    security_listing_status_history,
+    trading_calendar,
+)
+from app.db.tables.realtime import pipeline_runs
+from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, backfill_start_blocked
+from app.marketdata.daily_finality import FINAL_AFTER
+
+if TYPE_CHECKING:
+    from app.marketdata.daily_bars_outbox import GrantReader
+
+
+# Request-window assumption; the provider does not publish a per-response row limit.
+DEFAULT_PAGE_DAYS = 8
+MAX_CALLS_PER_TAG = 500
+
+
+@dataclass(frozen=True)
+class MultidayBatch:
+    tag: str
+    max_calls: int
+    page_days: int = DEFAULT_PAGE_DAYS
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tag, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,31}", self.tag):
+            raise DailyBarsPlanError("daily_bars_multiday_tag_invalid")
+        if type(self.max_calls) is not int or not 1 <= self.max_calls <= MAX_CALLS_PER_TAG:
+            raise DailyBarsPlanError("daily_bars_multiday_cap_invalid")
+        if type(self.page_days) is not int or not 1 <= self.page_days <= DEFAULT_PAGE_DAYS:
+            raise DailyBarsPlanError("daily_bars_history_page_size_unverified")
+
+
+def held(conn: Connection, now: dt.datetime, halt: Path, paused: Callable[[], bool] | None) -> bool:
+    from app.ingest import daily_bars, daily_lists, runtime
+    from app.ingest.daily_bars_routine import ITEMS, routine
+    from app.ingest.state import Priority
+
+    try:
+        if (
+            paused is None
+            or paused()
+            or daily_lists.HALT.exists()
+            or halt.with_name(daily_bars.ROUTINE_HALT.name).exists()
+        ):
+            return True
+    except (OSError, RedisError):
+        return True
+    core = runtime.get_ingest_core()
+    if (
+        core is None
+        or core.engine is not conn.engine
+        or core.scheduler.has_pending_before(Priority.P2)
+    ):
+        return True
+    candidates = ITEMS.where(
+        outbox.c.trade_date == now.astimezone(BEIJING).date(),
+        outbox.c.kind == daily_bars.KIND,
+        outbox.c.batch_kind == "daily",
+        outbox.c.status.in_(("pending", "running")),
+    )
+    return any(routine(conn, item) for item in conn.execute(candidates).mappings())
+
+
+def session_digest(days: Sequence[dt.date]) -> str:
+    return hashlib.sha256(",".join(d.isoformat() for d in days).encode()).hexdigest()
+
+
+def missing_runs(days: Sequence[dt.date], missing: set[dt.date]) -> Iterator[tuple[dt.date, ...]]:
+    for needed, run in groupby(days, key=missing.__contains__):
+        if needed:
+            yield tuple(run)
+
+
+def open_days(conn: Connection, start: dt.date, end: dt.date) -> tuple[dt.date, ...]:
+    c = trading_calendar.c
+    rows = conn.execute(
+        select(c.date, c.is_open).where(c.date.between(start, end)).order_by(c.date)
+    ).all()
+    if end < start or len(rows) != (end - start).days + 1:
+        raise DailyBarsPlanError("calendar_not_covered")
+    return tuple(day for day, opened in rows if opened)
+
+
+def missing_days(conn: Connection, code: str, first: dt.date, last: dt.date) -> set[dt.date]:
+    """The listed pool is evaluated on each session. Preserve even early or foreign rows."""
+    c, s, h, b = trading_calendar.c, securities.c, security_listing_status_history.c, daily_bars.c
+    existing = select(b.code).where(b.code == code, b.trade_date == c.date, b.adj_type == "none")
+    dates = (
+        select(c.date)
+        .select_from(
+            trading_calendar.join(securities, s.code == code).outerjoin(
+                security_listing_status_history,
+                (h.code == s.code)
+                & (h.valid_from <= c.date)
+                & (h.valid_until.is_(None) | (h.valid_until > c.date)),
+            )
+        )
+        .where(
+            c.date.between(first, last),
+            c.is_open.is_(True),
+            s.type == "stock",
+            s.list_date.is_not(None) | h.code.is_not(None),
+            s.exchange == code[-2:],
+            s.list_date.is_(None) | (s.list_date <= c.date),
+            s.delist_date.is_(None) | (s.delist_date > c.date),
+            func.coalesce(h.listing_status, s.listing_status) == "listed",
+            ~existing.exists(),
+        )
+    )
+    return set(conn.scalars(dates))
+
+
+@dataclass(frozen=True)
+class Schedule:
+    missing: int
+    pages: int
+    enqueued: int
+    available_calls: int
+    limit_issue: str | None
+    protected: int
+    uncertain_days: int
+
+
+def schedule(
+    conn: Connection,
+    *,
+    owner: uuid.UUID,
+    codes: Sequence[str],
+    start: dt.date,
+    end: dt.date,
+    batch: MultidayBatch,
+    now: dt.datetime,
+    apply: bool,
+    grant_reader: GrantReader | None = None,
+) -> Schedule:
+    from app.ingest import daily_bars as fetcher
+    from app.ingest.daily_bars_consumer import _authorized
+    from app.marketdata.daily_bars_outbox import enqueue, parse_call_cap, valid_grant
+
+    if now.utcoffset() is None:
+        raise ValueError("multiday clock must include timezone")
+    local = now.astimezone(BEIJING)
+    if end > local.date() or (end == local.date() and local.time() < FINAL_AFTER):
+        raise DailyBarsPlanError("daily_bars_not_final")
+    if apply and backfill_start_blocked(now):
+        raise DailyBarsPlanError("daily_bars_batch_expired")
+    ordered = sorted(set(codes))
+    if not ordered:
+        raise DailyBarsPlanError("daily_bars_multiday_empty_list")
+    for code in ordered:
+        if code.endswith(".BJ"):
+            raise DailyBarsPlanError("daily_bars_multiday_sh_sz_only")
+        fetcher.history_path(code)
+    days = open_days(conn, start, end)
+    cap = parse_call_cap({"tag": batch.tag, "max_calls": batch.max_calls})
+    if cap["tag"] != batch.tag:
+        raise DailyBarsPlanError("daily_bars_multiday_tag_invalid")
+    grant = (grant_reader(owner) if grant_reader else
+             fetcher.read_daily_bars_grant(now=now, user_id=owner))
+    if not valid_grant(grant, owner, now) or not _authorized(conn, {
+        "user_id": owner, "source_licence_id": grant.licence_id,
+        "receipt_id": grant.receipt_id, "receipt_digest": grant.digest,
+    }, grant, now):
+        raise DailyBarsPlanError("data_licence_unavailable")
+    scope = hashlib.sha256(
+        f"{owner}:{grant.licence_id}:{start}:{end}:{batch.page_days}:{','.join(ordered)}".encode()
+    ).hexdigest()
+    if apply:
+        from app.marketdata.daily_bars_outbox import batch_budget
+
+        if batch_budget("backfill").kind == "unset":
+            raise DailyBarsPlanError("daily_bars_http_budget_unset")
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('multiday'),hashtext(:tag))"),
+                     {"tag": batch.tag})
+    available = allowance(conn, batch, scope)
+    # One history lookup per session, independent of the number of symbols.
+    excluded = {d: protected(conn, owner, d, grant.licence_id, batch) for d in days}
+    cells = pages = enqueued = skipped = 0
+    uncertain: set[dt.date] = set()
+    for code in ordered:
+        missing = missing_days(conn, code, start, end)
+        cells += len(missing)
+        permitted = set()
+        for day in missing:
+            previous = excluded[day]
+            if previous is None:
+                uncertain.add(day)
+            elif code not in previous:
+                permitted.add(day)
+        skipped += len(missing) - len(permitted)
+        for run in missing_runs(days, permitted):
+            for offset in range(0, len(run), batch.page_days):
+                page = run[offset:offset + batch.page_days]
+                pages += 1
+                if apply and pages <= available:
+                    enqueued += enqueue(
+                        conn, user_id=owner, trade_date=page[-1], batch_kind="backfill",
+                        window_trading_days=len(page), codes=[code], call_cap=cap, now=now,
+                        multiday=f"{scope}:{session_digest(page)}:{page[0]}",
+                        grant_reader=lambda _: grant,
+                    )
+    issue = None
+    if cells and not pages:
+        issue = "daily_bars_unverified_attempt" if uncertain else "daily_bars_prior_reservation"
+    elif pages and not available:
+        issue = fetcher.CALL_CAP_REACHED
+    return Schedule(cells, pages, enqueued, available, issue, skipped, len(uncertain))
+
+
+def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
+    stats = pipeline_runs.c.stats
+    rows = conn.execute(select(outbox.c.status, outbox.c.attempted_at, stats).join(
+        pipeline_runs
+    ).where(
+        (stats["call_cap"]["tag"].astext == batch.tag)
+        | outbox.c.idempotency_key.endswith(":call_cap=" + batch.tag, autoescape=True)
+    ))
+    used = 0
+    for status, attempted, ledger in rows:
+        if (ledger.get("call_cap") != {"tag": batch.tag, "max_calls": batch.max_calls}
+                or not str(ledger.get("multiday", "")).startswith(scope + ":")):
+            raise DailyBarsPlanError("daily_bars_budget_mismatch")
+        reserved = ledger.get("reserved", 0)
+        if type(reserved) is not int or reserved not in (0, 1) or bool(reserved) != bool(attempted):
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
+        if reserved and (status != "done" or ledger.get("settled") != 1
+                         or ledger.get("missing") != 0):
+            raise DailyBarsPlanError("daily_bars_multiday_tag_stopped")
+        used += reserved
+    return max(0, batch.max_calls - used)
+
+
+def protected(
+    conn: Connection, owner: uuid.UUID, day: dt.date, licence: uuid.UUID, batch: MultidayBatch,
+) -> set[str] | None:
+    from app.ingest.daily_bars_consumer import HALT_CLEARED, ITEMS, _cleared_listed_prefix
+    from app.marketdata.daily_bars_recovery import prior_attempts
+
+    result = prior_attempts(conn, owner, day)
+    if result is None or not result:
+        return result
+    # A cleared listed continuation must still match its parents and original file.
+    rows = conn.execute(ITEMS.where(
+        outbox.c.user_id == owner, outbox.c.trade_date == day,
+        outbox.c.window_trading_days == 1, outbox.c.attempted_at.is_not(None),
+        outbox.c.idempotency_key.contains(":universe=listed_sh_sz:", autoescape=True),
+    )).mappings().all()
+    for row in rows:
+        stats = row["stats"]
+        if row["error_code"] == HALT_CLEARED and stats.get("reserved") != stats.get("settled"):
+            probe = {"trade_date": day, "user_id": owner, "source_licence_id": licence,
+                     "stats": {"call_cap": {"tag": batch.tag, "max_calls": batch.max_calls}}}
+            if _cleared_listed_prefix(row, probe, rows) is None:
+                return None
+    return result
+
+
+def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) -> None:
+    from app.marketdata.daily_bars_outbox import codes_key, parse_call_cap
+
+    stats = item["stats"]
+    cap = parse_call_cap(stats["call_cap"])
+    batch = MultidayBatch(cap["tag"], cap["max_calls"])
+    code, = stats["codes_filter"]
+    scope, sessions, first = stats["multiday"].split(":")
+    owner, day = item["user_id"], item["trade_date"]
+    local = item["created_at"].astimezone(BEIJING)
+    expected = (f"{owner}:{day}:{len(days)}:backfill:0{codes_key([code])}"
+                f":universe=multiday_history:d={local:%Y%m%d}:md={scope}:{sessions}:{days[0]}"
+                f":limit={batch.max_calls}:call_cap={batch.tag}")
+    if (item["idempotency_key"] != expected or not 1 <= len(days) <= DEFAULT_PAGE_DAYS
+            or first != str(days[0]) or session_digest(days) != sessions
+            or open_days(conn, days[0], day) != days
+            or missing_days(conn, code, days[0], day) != set(days)):
+        raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
+    if not allowance(conn, batch, scope):
+        raise DailyBarsPlanError("daily_bars_call_cap_reached")
+    for target in days:
+        excluded = protected(conn, owner, target, item["source_licence_id"], batch)
+        if excluded is None or code in excluded:
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
+
+
+def guard_previous(conn: Connection, owner: uuid.UUID, page: tuple[str, ...]) -> None:
+    """An older single-day consumer must not replay a charged multiday gap."""
+    from app.marketdata.daily_bars_outbox import codes_key
+
+    code, start, end = page
+    c = outbox.c
+    marker = codes_key([code]) + ":universe=multiday_history:"
+    keys = conn.scalars(select(c.idempotency_key).where(
+        c.user_id == owner, c.attempted_at.is_not(None),
+        c.trade_date >= dt.date.fromisoformat(start),
+        c.idempotency_key.contains(marker, autoescape=True),
+    ))
+    for key in keys:
+        match = re.search(r":([0-9]{4}-[0-9]{2}-[0-9]{2}):limit=", key)
+        if match is None or match[1] <= end:
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
