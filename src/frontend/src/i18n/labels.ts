@@ -144,7 +144,7 @@ export const CONSENSUS: Record<ConsensusStatus, { text: string; color: string }>
   unanimous: { text: '一致', color: 'green' }, divergent: { text: '分歧', color: 'orange' }, single: { text: '单策略', color: 'blue' }, none: { text: '无策略', color: 'default' },
 };
 export const RECONCILIATION: Record<ReconciliationStatus, { text: string; color: string }> = {
-  matched: { text: '已对账一致', color: 'green' }, diff: { text: '存在差异', color: 'orange' }, not_imported: { text: '未导入', color: 'default' },
+  matched: { text: '已对账一致', color: 'green' }, diff: { text: '存在差异', color: 'orange' }, not_imported: { text: '未完成对账', color: 'default' },
 };
 export const TARGET_TYPE: Record<NotificationTargetType, string> = {
   suggestion: '候选信号卡', candidate_signal: '候选信号', plan_draft: '计划草案', plan: '交易计划', daily_report: '日报',

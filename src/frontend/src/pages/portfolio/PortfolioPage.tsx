@@ -404,7 +404,7 @@ function ReconTab({ accountId, onGo }: { accountId: string; onGo: (tab: TabKey) 
   return (
     <div data-testid="recon-tab">
       <Space className="kv-line" wrap>
-        对账结果 {r.status === 'not_imported' ? <Tag>未完成对账</Tag> : <EnumTag value={ownValue(RECON_STATUS, r.status)} />}
+        对账结果 <EnumTag value={ownValue(RECON_STATUS, r.status)} />
         {r.as_of ? <span className="muted">核对时间 <span className="mono">{fmtTime(r.as_of)}</span></span> : null}
         {r.snapshot_as_of
           ? <span className="muted">券商快照截至 <span className="mono">{fmtTime(r.snapshot_as_of)}</span></span>
@@ -426,7 +426,7 @@ function ReconTab({ accountId, onGo }: { accountId: string; onGo: (tab: TabKey) 
           <Empty description="缺少可对账的资料，请检查成交记录和券商持仓快照。">
             <Button onClick={() => onGo('imports')}>查看导入记录</Button>
           </Empty>
-        ) : <Empty description="暂无对账记录，请导入成交记录和券商持仓快照。">
+        ) : <Empty description="暂无对账记录。对账需要成交记录和券商持仓快照。">
           <Button type="primary" onClick={() => navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId)}&kind=positions`)}>导入持仓快照</Button>
         </Empty>
       ) : (

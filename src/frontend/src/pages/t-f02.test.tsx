@@ -6,7 +6,7 @@ import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
 import { preloadRoutes } from '../test/preloadRoutes';
-import { mockLoginAs } from '../mocks/session';
+import { mockLoginAs, state } from '../mocks/session';
 import { http, HttpResponse } from 'msw';
 import { server } from '../mocks/server';
 import { DILUTED_COST_NOTE } from '../i18n/importLabels';
@@ -133,6 +133,27 @@ describe('导入向导：上传 → 预览着色 → 确认 422 → 写入 → �
   });
   afterEach(() => vi.unstubAllGlobals());
   const mkFile = (parts: string[], name: string) => new NodeFile(parts, name, { type: 'text/plain' }) as unknown as File;
+  it('已写入快照而对账材料不足，完成页只说未完成对账', async () => {
+    server.use(http.post('*/imports/:id/confirm', ({ params }) => {
+      state.batches.find((b) => b.batch_id === params.id)!.status = 'committed';
+      return HttpResponse.json({
+        status: 'committed', written: { trades: 0, events: 0, snapshot_positions: 1, cash_movements: 0 },
+        reconciliation: { status: 'not_imported', diff_count: 0 },
+      });
+    }));
+    renderAt('/portfolio/import?kind=positions');
+    await screen.findByTestId('import-upload');
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [mkFile(['示例列A\t示例列B\n'], 'tdx_positions_示例.txt')] },
+    });
+    await waitFor(() => expect(screen.getByTestId('upload-submit')).toBeEnabled());
+    fireEvent.click(screen.getByTestId('upload-submit'));
+    fireEvent.click(await screen.findByTestId('confirm-import', {}, { timeout: 5000 }));
+    const done = await screen.findByTestId('import-done');
+    expect(done).toHaveTextContent('快照持仓 1 条');
+    expect(done).toHaveTextContent('未完成对账');
+    expect(done).not.toHaveTextContent('未导入');
+  });
   it('完整流程', async () => {
     const router = renderAt('/portfolio/import?kind=trades');
     await screen.findByTestId('import-upload');

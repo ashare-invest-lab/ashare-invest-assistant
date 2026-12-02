@@ -36,7 +36,7 @@ export function shanghaiMinutes(iso: string): number | null {
 export type GlobalState = 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7' | 'S8' | 'S9';
 
 export const STATE_TEXT: Record<Exclude<GlobalState, 'S9'>, string> = {
-  S1: '还没有导入持仓，导入后才能生成你的日报。',
+  S1: '当前没有可展示的持仓，未完成对账。',
   S2: '当前没有持仓，日报只覆盖你的自选。',
   S3: '今天休市，没有新的日报。',
   S4: s4Text(),

@@ -104,7 +104,20 @@ describe('T-F13 盘后日报', () => {
     expect(document.querySelectorAll('.stock-card')).toHaveLength(cur.stocks.length);
   });
 
-  it('上一期：未导入交割单 → 账户概览为空并给出导入入口；宽度缺失；已移出证券不可点击', async () => {
+  it('旧档有关联账户和核对记录但概览为空，入口指向该账户当前对账', async () => {
+    const account = '00000000-0000-4000-8000-000000000001';
+    server.use(http.get(`${API}/daily-reports/${REPORT_DATE}`, () => HttpResponse.json({
+      ...DAILY_REPORTS[0], account_id: account, account: null,
+      reconciliation: { status: 'not_imported', as_of: `${REPORT_DATE}T15:15:00+08:00`, diff_count: 0, important_count: 0 },
+    })));
+    renderAt(`/daily-reports/${REPORT_DATE}`);
+    const none = await screen.findByTestId('report-no-account');
+    expect(none).not.toHaveTextContent(/未导入|未关联账户/);
+    expect(screen.getByTestId('report-rec')).toHaveTextContent('未完成对账');
+    expect(within(none).getByRole('link')).toHaveAttribute('href', `/portfolio?tab=reconciliation&account_id=${account}`);
+  });
+
+  it('上一期无账户可展示时保留导入入口和宽度缺失提示，已移出证券不可点击', async () => {
     const router = renderAt(`/daily-reports/${REPORT_DATE}`);
     await screen.findByTestId('daily-report');
     await waitFor(() => expect(screen.getByRole('button', { name: '上一期' })).toBeEnabled());
@@ -112,9 +125,9 @@ describe('T-F13 盘后日报', () => {
     fireEvent.click(screen.getByRole('button', { name: '上一期' }));
     await waitFor(() => expect(router.state.location.pathname).toBe(`/daily-reports/${PREV_REPORT_DATE}`));
     const none = await screen.findByTestId('report-no-account');
-    expect(none.textContent).toContain('尚未导入交割单');
+    expect(none.textContent).toContain('本期日报未关联账户');
     expect(within(none).getByRole('link').getAttribute('href')).toBe('/portfolio/import');
-    expect(screen.getByTestId('report-rec').textContent).toBe('未导入');
+    expect(screen.getByTestId('report-rec').textContent).toBe('未完成对账');
     expect(screen.getByTestId('report-no-breadth')).toBeInTheDocument();
     const removed = screen.getByTestId('stc-000003.SZ');
     expect(removed.getAttribute('role')).toBeNull();

@@ -138,7 +138,7 @@ export const DILUTED_COST_NOTE =
 export const RECON_STATUS: Record<ReconciliationStatus, L> = {
   matched: { text: '一致', color: 'green' },
   diff: { text: '有差异', color: 'orange' },
-  not_imported: { text: '尚未导入券商数据', color: 'default' },
+  not_imported: { text: '未完成对账', color: 'default' },
 };
 export const TRADE_SIDE: Record<TradeSide, L> = {
   buy: { text: '买入', color: 'red' },

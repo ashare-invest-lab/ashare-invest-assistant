@@ -138,12 +138,12 @@ export function TodayPage() {
           <div className="today-card-head"><span className="today-card-title">对账</span><span className="muted small">默认账户</span></div>
           <span>
             <Tag color={rec.color}>{rec.text}</Tag>
-            {t.reconciliation.status === 'not_imported' ? (
+            {t.reconciliation.status === 'not_imported' && !t.reconciliation.as_of ? (
               <Link to="/portfolio/import">导入交割单 ›</Link>
             ) : (
               <>
-                差异 <span className="num">{t.reconciliation.diff_count}</span> 项，其中重要 <span className="num">{t.reconciliation.important_count}</span> 项
-                {t.reconciliation.as_of ? <span className="muted small">（截至 {fmtTime(t.reconciliation.as_of)}）</span> : null}
+                {t.reconciliation.status !== 'not_imported' ? <>差异 <span className="num">{t.reconciliation.diff_count}</span> 项，其中重要 <span className="num">{t.reconciliation.important_count}</span> 项</> : null}
+                {t.reconciliation.as_of ? <span className="muted small">（核对时间 {fmtTime(t.reconciliation.as_of)}）</span> : null}
                 {' '}<Link to="/portfolio?tab=reconciliation">查看默认账户对账 ›</Link>
               </>
             )}

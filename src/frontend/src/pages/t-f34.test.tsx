@@ -194,6 +194,17 @@ describe('T-F34 全局状态 S1–S9（契约 §4 用例 1–9、16）', () => {
     expect(screen.getByRole('link', { name: '导入交割单' })).toHaveAttribute('href', '/portfolio/import');
     expect(reportRequests()).toHaveLength(0);
   });
+  it('有核对记录但未完成且无持仓，摘要和顶部提示不要求重新导入', async () => {
+    await setup(today({
+      reconciliation: { status: 'not_imported', as_of: '2026-10-21T01:45:00Z', diff_count: 0, important_count: 0 },
+      focus: { items: [], more: false },
+    }));
+    await settled(false);
+    expect(screen.getByTestId('today-status-bar')).not.toHaveTextContent(/没有导入|导入交割单/);
+    const rec = screen.getByTestId('today-reconciliation');
+    expect(rec).toHaveTextContent('未完成对账');
+    expect(within(rec).getByRole('link')).toHaveAttribute('href', '/portfolio?tab=reconciliation');
+  });
   it('用例2 S2：已对账但无持仓', async () => {
     await setup(today({ focus: { items: [{ ...held, holding: null }], more: false } }));
     await settled(true);

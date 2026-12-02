@@ -199,8 +199,10 @@ function AccountPanel({ r }: { r: DailyReport }) {
         </>
       ) : (
         <div className="muted small" data-testid="report-no-account">
-          {r.reconciliation.status === 'not_imported' ? '尚未导入交割单，账户概览为空。' : '本期日报未关联账户。'}
-          <Link to="/portfolio/import">去导入交割单 ›</Link>
+          {r.account_id ? '本期日报缺少可展示的账户概览。' : '本期日报未关联账户。'}
+          {r.account_id
+            ? <Link to={`/portfolio?tab=reconciliation&account_id=${encodeURIComponent(r.account_id)}`}>查看当前账户对账 ›</Link>
+            : <Link to="/portfolio/import">账户导入入口 ›</Link>}
         </div>
       )}
     </section>
