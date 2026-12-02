@@ -20,6 +20,7 @@ from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_r
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import DailyReport
 from app.schemas.enums import GapReason
@@ -66,25 +67,37 @@ def _fill_close(
     stocks: list[dict[str, Any]],
 ) -> list[dt.datetime]:
     # daily_snapshot imports covered from this module.
-    from app.marketdata.daily_snapshot import BEIJING, FINAL_AFTER, active_licence_id
+    from app.marketdata.daily_snapshot import (
+        BEIJING,
+        FINAL_AFTER,
+        active_licence_id,
+        report_bar_cutoff,
+    )
 
-    if not stocks:
+    current_stocks = [stock for stock in stocks if stock.get("change_from_previous") != "removed"]
+    if not current_stocks:
         return []
     licence_id = active_licence_id(conn, user_id, now)
     if licence_id is None:
         return []
 
-    codes = sorted({stock["security_code"] for stock in stocks})
+    codes = sorted({stock["security_code"] for stock in current_stocks})
     bar_columns = daily_bars.c
     rows = conn.execute(
-        select(bar_columns.code, bar_columns.close, bar_columns.pre_close)
+        select(
+            bar_columns.code,
+            bar_columns.close,
+            bar_columns.pre_close,
+            bar_columns.amount,
+            bar_columns.trade_date,
+        )
         .where(
             bar_columns.code.in_(codes),
             bar_columns.adj_type == "none",
             bar_columns.trade_date == date,
             bar_columns.source == "mairui",
             bar_columns.source_licence_id == licence_id,
-            bar_columns.fetched_at <= now,
+            bar_columns.fetched_at <= report_bar_cutoff(date, now),
             bar_columns.fetched_at >= dt.datetime.combine(date, FINAL_AFTER, BEIJING),
             bar_columns.is_suspended.is_(False),
             bar_columns.close > 0,
@@ -93,7 +106,7 @@ def _fill_close(
     )
     # Rows arrive oldest first, so a later fetch replaces any duplicate code.
     bars = {row.code: row for row in rows}
-    for stock in stocks:
+    for stock in current_stocks:
         bar = bars.get(stock["security_code"])
         if bar is None:
             continue
@@ -105,6 +118,10 @@ def _fill_close(
             if pre_close is not None and pre_close > 0
             else None
         )
+        stock["amount"] = format(bar.amount, "f") if bar.amount is not None else None
+        stock["close_trade_date"] = bar.trade_date.isoformat()
+        if stock["data_status"] == "unavailable":
+            stock["data_status"] = "partial"
     # Like account valuation, attribute these prices to the trading day's
     # Beijing close and include that timestamp only once it is visible.
     close_at = dt.datetime.combine(date, dt.time(15), BEIJING)
@@ -174,9 +191,12 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         )
     report_account = None
     used_times: list[dt.datetime] = []
-    if account and (positions or account.cash is not None):
+    if identifier is not None and account and (positions or account.cash is not None):
+        from app.marketdata.daily_snapshot import active_licence_id
+
         # Same daily-close > broker-reference > cost valuation as /portfolio,
         # bounded by the immutable report's actual knowledge time.
+        licence_id = active_licence_id(conn, user_id, now) if positions else None
         values: list[Decimal] = []
         account_times: list[dt.datetime] = []
         computable = True
@@ -186,18 +206,21 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         for code, position in positions.items():
             bar = (
                 conn.execute(
-                    select(daily_bars)
+                    select(daily_bars.c.trade_date, daily_bars.c.close, daily_bars.c.is_suspended)
                     .where(
                         daily_bars.c.code == code,
                         daily_bars.c.adj_type == "none",
                         daily_bars.c.trade_date <= date,
                         daily_bars.c.fetched_at <= now,
+                        final_daily_bar_clause(daily_bars.c.trade_date, daily_bars.c.fetched_at),
+                        daily_bars.c.source == "mairui",
+                        daily_bars.c.source_licence_id == licence_id,
                         daily_bars.c.close > 0,
                     )
-                    .order_by(daily_bars.c.trade_date.desc())
+                    .order_by(daily_bars.c.trade_date.desc(), daily_bars.c.fetched_at.desc())
                     .limit(1)
                 ).first()
-                if code in master
+                if code in master and licence_id is not None
                 else None
             )
             close_at = (
@@ -245,7 +268,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"
                 ),
                 "cash": format(cash.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"),
-                "position_pct": str(value / total * 100) if total != 0 else None,
+                "position_pct": format(value / total * 100, "f") if total != 0 else None,
                 "pnl_day": None,
                 "position_vs_regime": None,
             }
@@ -372,6 +395,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 "name": master[code].name if code in master else code,
                 "close": None,
                 "change_pct": None,
+                "amount": None,
+                "close_trade_date": None,
                 "data_status": "partial"
                 if suggestion or any(d["facts"] for d in dimensions)
                 else "unavailable",
