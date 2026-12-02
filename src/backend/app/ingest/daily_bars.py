@@ -291,9 +291,6 @@ class MairuiDailyBarsSource:
                         "start": start.isoformat(), "end": end.isoformat(),
                     })
 
-            observer: _TransportObserver = (
-                {"on_transport": observe} if on_transport is not None else {}
-            )
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -311,7 +308,7 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **cast(_TransportObserver, observer),
+                    **cast(_TransportObserver, {"on_transport": observe} if on_transport is not None else {}),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
