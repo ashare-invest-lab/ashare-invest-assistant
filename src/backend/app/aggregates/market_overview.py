@@ -502,10 +502,10 @@ def _overview(
             if not close_mode:
                 turnover_complete = False
             continue
-        trading += 1
         if volume is None or volume <= 0:
             turnover_complete = False
             continue
+        trading += 1
         if change is None:
             turnover_complete = False
             continue

@@ -869,6 +869,7 @@ def test_market_overview_excludes_suspended_zero_delisted_but_keeps_st(world: Ov
         and any(g["key"] == "market.breadth.limit_counts" for g in payload["gaps"]),
         "停牌/零量/退市资格排除与 ST 基础宽度，契约 §3.1/§5.2/§9",
     )
+    assert payload["basis"]["trading"] == 1
     assert breadth["up"] + breadth["down"] + breadth["flat"] == 1
     assert breadth["limit_up"] is None and breadth["limit_down"] is None
 
