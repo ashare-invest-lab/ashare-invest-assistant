@@ -663,6 +663,7 @@ def mairui_get(
     before_send: Callable[[], None] | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
+    on_transport: Callable[[str, dict[str, object]], None] | None = None,
     persist_network_backoff: bool = False,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
@@ -670,6 +671,13 @@ def mairui_get(
     An observer failure is isolated from settlement. A standalone caller can persist
     transport backoff so it remains visible after its in-memory core exits.
     """
+    def observe_transport(phase: str, data: dict[str, object]) -> None:
+        if on_transport is not None:
+            try:
+                on_transport(phase, data)
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui transport observer failed")
+
     def observe_response(body: object) -> None:
         if on_response is not None:
             try:
@@ -791,13 +799,17 @@ def mairui_get(
                     )
                 except Exception as exc:
                     raise _BeforeRequestError from exc
+                def at_wire() -> None:
+                    final_check()
+                    observe_transport("wire", {"path": path, "http_status": None})
+
                 if transport is _https_get:
                     status_code, body = transport(
-                        path, secret, query, decimal=decimal, at_wire=final_check,
+                        path, secret, query, decimal=decimal, at_wire=at_wire,
                         on_response=None if on_response is None else observe_response,
                     )
                 else:
-                    final_check()
+                    at_wire()
                     if decimal:
                         status_code, body = transport(path, secret, query, decimal=True)
                     elif query:
@@ -807,6 +819,10 @@ def mairui_get(
                     if on_response is not None and status_code:
                         observe_response(body)
             signal, business_code = response_signal(status_code, body)
+            observe_transport("response", {
+                "path": path, "http_status": status_code or None,
+                "mairui_code": business_code, "classification": signal.value,
+            })
             limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
         finally:
             if slot is not None:
@@ -815,6 +831,7 @@ def mairui_get(
                     stop_for=dt.timedelta(seconds=core.cfg.ip_limited_pause_s) if limited else None,
                 )
     except _BeforeRequestError as exc:
+        observe_transport("pre_send", {"path": path, "reason": "rejected"})
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
     except ng.EgressBlocked:
@@ -869,4 +886,8 @@ def mairui_get(
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
         _persist_pause(engine, core, licence_id, user_id, signal, recognized)
+    observe_transport("settled", {
+        "path": path, "http_status": status_code or None,
+        "classification": signal.value,
+    })
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)

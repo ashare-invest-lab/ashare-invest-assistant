@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeGuard, cast
 
 import redis
-from sqlalchemy import Connection, DateTime, Engine, case, func, select, update
+from sqlalchemy import Connection, DateTime, Engine, case, func, insert, select, update
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
@@ -273,6 +274,44 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
     conn.execute(update(pipeline_runs).where(run).values(**run_values))
     return str(item_values.get("status", item["status"]))
 
+
+
+def _transport_evidence(engine: Engine, item_id: uuid.UUID, item: RowMapping,
+                        audit: dict[str, object]) -> Callable[[str, dict[str, object]], None]:
+    """Append fixed transport evidence; failures are audit-only and never resend."""
+    def observe(phase: str, data: dict[str, object]) -> None:
+        status = {
+            "pre_send": "dropped",
+            "wire": "queued",
+            "response": "done" if data.get("classification") == "ok" else "failed",
+            "settled": "queued",
+        }.get(phase)
+        if status is None:
+            return
+        page = f"{data.get('code')}:{data.get('start')}:{data.get('end')}"
+        attempt = int(audit.get("reserved", 0) or 0)
+        dedup = f"fm1119:{item_id}:{page}:{attempt}:{phase}"
+        try:
+            with engine.begin() as conn:
+                if conn.scalar(select(ingest_request_log.c.id).where(
+                    ingest_request_log.c.dedup_key == dedup
+                ).limit(1)) is not None:
+                    return
+                conn.execute(insert(ingest_request_log).values(
+                    requester="ingest", priority=str(item.get("priority", "P1")),
+                    dataset="daily_bars", endpoint_key=str(data.get("path", "")),
+                    symbols_count=1, dedup_key=dedup, status=status,
+                    http_status=data.get("http_status"),
+                    mairui_code=data.get("mairui_code"),
+                    licence_id=item.get("source_licence_id"),
+                    finished_at=(
+                        dt.datetime.now(dt.UTC)
+                        if phase in {"response", "settled"} else None
+                    ),
+                ))
+        except Exception:  # noqa: BLE001 - evidence write must never change delivery
+            log.warning("daily-bars transport evidence write failed", exc_info=False)
+    return observe
 
 def process(
     engine: Engine,
@@ -842,6 +881,7 @@ def process(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
                             "priority": Priority.P1 if is_routine else Priority.P2,
+                            "on_transport": _transport_evidence(engine, item_id, item, audit),
                         }
                         if adapter
                         else {}

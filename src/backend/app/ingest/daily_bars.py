@@ -254,11 +254,19 @@ class MairuiDailyBarsSource:
         priority: Priority = Priority.P1,
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
+        on_transport: Callable[[str, dict[str, object]], None] | None = None,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
                 return 200, None
             path = history_path(code)
+
+            def observe(phase: str, data: dict[str, object]) -> None:
+                if on_transport is not None:
+                    on_transport(phase, {
+                        **data, "code": code, "start": start.isoformat(), "end": end.isoformat(),
+                    })
+
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
             try:
@@ -276,6 +284,7 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
+                    on_transport=observe if on_transport is not None else None,
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
