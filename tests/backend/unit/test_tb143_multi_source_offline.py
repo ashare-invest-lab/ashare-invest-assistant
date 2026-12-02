@@ -654,14 +654,21 @@ def test_migration_matches_metadata(monkeypatch):
                 for c in expected.constraints
                 if isinstance(c, CheckConstraint)
             }
-            assert "tdx_gbbq" in expected_checks["ck_ex_rights_events_source"]
+            assert expected_checks["ck_ex_rights_events_source"] == (
+                "source IN ('tdx_gbbq', 'mairui_jnfh')"
+            )
             assert expected_checks["ck_ex_rights_events_snapshot_sha256_hex"] == (
                 "snapshot_sha256 ~ '^[0-9a-f]{64}$'"
             )
-            assert set(expected_checks) - {
+            assert expected_checks["ck_ex_rights_events_jnfh_provenance"] == (
+                "source <> 'mairui_jnfh' OR (announced_on IS NOT NULL AND "
+                "source_licence_id IS NOT NULL AND raw_payload_id IS NOT NULL)"
+            )
+            assert set(expected_checks) == {
                 "ck_ex_rights_events_source",
                 "ck_ex_rights_events_snapshot_sha256_hex",
-            } <= {"ck_ex_rights_events_jnfh_provenance"}
+                "ck_ex_rights_events_jnfh_provenance",
+            }
             continue
         assert str(CreateTable(actual).compile(dialect=dialect())) == str(
             CreateTable(expected).compile(dialect=dialect())
