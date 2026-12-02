@@ -3,14 +3,12 @@
 
 口径：
 - 账户有流水（期初持仓 / 未作废成交）→ 用重放得到的 ``holdings``；没有流水 → 用最新有效持仓快照。
-- 现价来源依次为（R6 ②）：① 库内该证券最近一个交易日的日线收盘价（``market.daily_bars``，
+- 现价来源依次为（R6 ②）：① 本人有效许可下该证券最近可见的合格日线收盘价（``market.daily_bars``，
   ``adj_type=none``；只读已有数据，不触发取数）；② 最近一次持仓快照的 ``last_price_ref``；
   ③ 都没有 → 该行按成本估算，``estimated=true``，``market_value``、``pnl``、``pnl_pct`` 为 null。
 - 不在证券主数据中（``security_type=null``，主要是可转债）：无行情，同样按成本估算、
   ``estimated=true``（问题 63 / U3、v0.2.9 #1–#3）。
-- 不为 null（R6 ③）：``cash``、``total_assets``、``qty``、``sellable_qty``、``cost_price``、
-  ``weight_pct``。没有现金记录 → ``cash="0.00"``，并列
-  ``{key:"cash", reason:"user_input_missing"}``。
+- 现金以最近可核实的时点为准。所选账户缺余额或数量未核实时，不展示依赖它的总资产或仓位。
 - 顶层没有 ``estimated``（#31 ①）。``data_status``（#31 ②）：任一行 ``estimated=true``，或除
   ``exposure.sector`` 以外的任一缺口（含 ``cash``）→ ``partial``；否则有现价 → ``stale``，
   一行现价都没有（含无持仓）→ ``fresh``。行业数据未接入时 ``exposure.sector=[]``，
@@ -90,14 +88,14 @@ class Position(BaseModel):
     market_value: str | None
     pnl: str | None
     pnl_pct: str | None
-    weight_pct: str
+    weight_pct: str | None
     security_type: SecurityType | None
     estimated: bool
 
 
 class Portfolio(BaseModel):
-    cash: str
-    total_assets: str
+    cash: str | None
+    total_assets: str | None
     positions: list[Position]
     exposure: Exposure
     data_status: DataStatus
@@ -404,18 +402,21 @@ def _ledger_as_of(conn: Connection, account_ids: list[uuid.UUID]) -> dt.datetime
     return max(got).astimezone(BEIJING) if got else None
 
 
-def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str, Any]:
+def build_portfolio(
+    conn: Connection, account_ids: list[uuid.UUID], *, owner: uuid.UUID | None = None
+) -> dict[str, Any]:
     now = dt.datetime.now(BEIJING)
     today = now.date()
     merged: dict[str, _Pos] = {}
     gaps: list[dict[str, str]] = []
     cash = ZERO
-    # R6 ③：没有现金记录（无账户，或任一账户既无快照现金也无流水现金）→ 按 0 计并列缺口
+    positions_verified = True
     cash_missing = not account_ids
     for aid in account_ids:
-        acc = _account(conn, aid, today)
+        acc = _account(conn, aid, today, valuation_at=now)
+        positions_verified &= acc.positions_verified
         for item in acc.gaps:
-            if item not in gaps:
+            if item["key"] != "account.cash_available" and item not in gaps:
                 gaps.append(item)
         if acc.cash is None:
             cash_missing = True
@@ -445,12 +446,21 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
                 names[code] = name
         for code, name in names_from_imports(conn, account_ids, codes - names.keys()).items():
             names.setdefault(code, name)
-    # R6 ②-1：日线收盘价优先于快照参考价（只对主数据中的证券；不在主数据中的行不取行情）
-    for code, (close, at) in latest_daily_close(conn, set(types) & codes, today).items():
-        merged[code].price, merged[code].price_at = close, at
+    # A daily close has to pass the same licence and finality checks as the quote API.
+    # Import here because daily_snapshot also depends on the aggregate views.
+    from app.marketdata.daily_snapshot import active_licence_id
+    from app.marketdata.quotes_read import _daily_closes
+
+    licence = active_licence_id(conn, owner, now) if owner and types else None
+    if licence is not None:
+        for code, bar in _daily_closes(conn, tuple(sorted(types)), licence, now).items():
+            if bar.close > 0:
+                merged[code].price = bar.close
+                merged[code].price_at = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
 
     rows: list[dict[str, Any]] = []
     total_value = ZERO
+    value_missing = False
     no_price = cb = unknown = no_cost = False
     price_times: list[dt.datetime] = []
     for code in sorted(merged):
@@ -465,7 +475,7 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
         price = None if stype is None else p.price
         mv = pnl = pnl_pct = None
         estimated = False
-        if price is not None:
+        if price is not None and price > 0:
             mv = price * p.qty
             value = mv
             if p.price_at is not None:
@@ -482,6 +492,7 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
             else:
                 no_price = True
             value = p.cost_total
+            value_missing |= not p.cost_known
         total_value += value
         rows.append(
             {
@@ -493,23 +504,27 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
                 "market_value": _s(mv),
                 "pnl": _s(pnl),
                 "pnl_pct": _s(pnl_pct, PCT_DP),
-                "weight_pct": "0.00",
+                "weight_pct": None,
                 "security_type": stype,
                 "estimated": estimated,
                 "_value": value,
             }
         )
-    total = cash + total_value
+    total = None if cash_missing or not positions_verified or value_missing else cash + total_value
     for r in rows:
         v = r.pop("_value")
-        if total > 0:
+        if total is not None and total > 0:
             r["weight_pct"] = _n(v / total * 100, PCT_DP)
-    if cash_missing:
+    if not account_ids:
+        gaps.append(
+            {"key": "cash", "reason": "user_input_missing", "message": "尚无可汇总的账户余额。"}
+        )
+    if total is not None and total <= 0 and rows:
         gaps.append(
             {
-                "key": "cash",
-                "reason": GapReason.USER_INPUT_MISSING.value,
-                "message": "未导入现金余额，现金按 0 计，总资产与仓位比例偏差",
+                "key": "positions.weight_pct",
+                "reason": "user_input_missing",
+                "message": "当前总资产不大于零，无法计算持仓占比。",
             }
         )
     if cb:
@@ -532,8 +547,14 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
         gaps.append(
             {
                 "key": "positions.price",
-                "reason": GapReason.NO_SOURCE.value,
-                "message": "部分持仓既无日线收盘价也无持仓快照参考价，仓位按成本估算",
+                "reason": (
+                    GapReason.NO_SOURCE if licence else GapReason.DATA_LICENCE_UNAVAILABLE
+                ).value,
+                "message": (
+                    "部分持仓没有合格的本人日线收盘价或快照参考价。"
+                    if licence
+                    else "本人行情证书不可用，部分持仓也缺少快照参考价。"
+                ),
             }
         )
     if no_cost:
@@ -565,8 +586,8 @@ def build_portfolio(conn: Connection, account_ids: list[uuid.UUID]) -> dict[str,
         else _ledger_as_of(conn, account_ids) or dt.datetime.combine(today, dt.time(), BEIJING)
     )
     return {
-        "cash": _n(cash),
-        "total_assets": _n(total),
+        "cash": _s(None if cash_missing else cash),
+        "total_assets": _s(total),
         "positions": rows,
         "exposure": {"sector": []},
         "data_status": status.value,
@@ -588,6 +609,6 @@ def get_portfolio(
             ids = [account_id]
         else:
             ids = user_account_ids(conn, auth)
-        content = build_portfolio(conn, ids)
+        content = build_portfolio(conn, ids, owner=auth.user_id)
     content = Portfolio.model_validate(content).model_dump(mode="json")
     return etag_response(content, if_none_match)

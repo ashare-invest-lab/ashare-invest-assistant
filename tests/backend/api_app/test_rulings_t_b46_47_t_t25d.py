@@ -2,7 +2,7 @@
 
 覆盖：
 - R6  持仓 /portfolio：行形状（无 instrument_kind、无顶层 estimated、每行 security_type）、价格来源优先级
-  （日线收盘 > 快照参考价 > 无价 → estimated）、cash 缺口与 ``"0.00"``、非空字段、行业缺口不单独致 partial；
+  （日线收盘 > 快照参考价 > 无价 → estimated）、cash 缺口与 null、非空字段、行业缺口不单独致 partial；
   手工 POST /trades 代码归一与 fee_total → other_fee、net_amount null。
 - R8  /horizon-assessments：security_code 格式（pattern → 400）与不在主数据（→ 404）、snapshot_id 必须是
   data_snapshots 中 purpose=horizon、带 user_id 的真实行、同输入同记录、trigger=on_demand、T-B30a 前 data_missing 封顶。
@@ -204,22 +204,22 @@ def test_r6_cash_gap_and_sector_gap(pf: SimpleNamespace) -> None:
     assert any(f == "exposure.sector" for f, _ in g), sorted(g)
 
 
-def test_r6_cash_zero_string(pf: SimpleNamespace) -> None:
+def test_r6_cash_without_evidence_is_null(pf: SimpleNamespace) -> None:
     p = _portfolio(pf.call, pf.acc)
-    assert p["cash"] == "0.00"
+    assert p["cash"] is None
 
 
 def test_r6_non_null_fields(pf: SimpleNamespace) -> None:
     p = _portfolio(pf.call, pf.acc)
-    assert p["cash"] is not None and p["total_assets"] is not None
+    assert p["cash"] is None and p["total_assets"] is None
     for row in p["positions"]:
-        assert row["cost_price"] is not None and row["weight_pct"] is not None, row["security_code"]
+        assert row["cost_price"] is not None and row["weight_pct"] is None, row["security_code"]
 
 
-def test_r6_daily_close_priority(pf: SimpleNamespace) -> None:
+def test_unbound_daily_close_cannot_supply_portfolio_price(pf: SimpleNamespace) -> None:
     row = _rows(_portfolio(pf.call, pf.acc))[pf.a]
-    assert row["estimated"] is False
-    assert _dec(row["market_value"]) == decimal.Decimal("12.34") * _dec(row["qty"])
+    assert row["estimated"] is True
+    assert row["market_value"] is None
 
 
 def _snapshot_account(call: Rec, sql: Callable[..., Any], user_id: str, items: list[tuple[str, int, str, str]],
@@ -289,7 +289,7 @@ def test_r6_snapshot_reference_price_stale(
     assert result["data_status"] == "stale", result.get("gaps")
 
 
-def test_r6_daily_close_beats_snapshot(session: Callable[..., SimpleNamespace], sql: Callable[..., Any]) -> None:
+def test_broker_reference_beats_unbound_daily_close(session: Callable[..., SimpleNamespace], sql: Callable[..., Any]) -> None:
     c = _snap_ctx(session, sql)
     code = f"{_uniq_code('601')}.SH"
     _seed_security(sql, code)
@@ -297,7 +297,7 @@ def test_r6_daily_close_beats_snapshot(session: Callable[..., SimpleNamespace], 
         "ON CONFLICT DO NOTHING", c=code, d=TRADE_DAY)
     acc = _snapshot_account(c.call, sql, str(c.s.user.id), [(code, 100, "10.00", "11.00")])
     row = _rows(_portfolio(c.call, acc))[code]
-    assert _dec(row["market_value"]) == decimal.Decimal("1234")
+    assert _dec(row["market_value"]) == decimal.Decimal("1100")
 
 
 def test_r6_sector_gap_alone_is_not_partial(session: Callable[..., SimpleNamespace], sql: Callable[..., Any]) -> None:

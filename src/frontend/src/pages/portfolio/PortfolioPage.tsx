@@ -129,6 +129,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
   const hasOffMaster = p.positions.some((r) => r.security_type === null);
   // R6 ②：在主数据中、但既没有日线收盘价也没有持仓快照参考价的行（问题 79）
   const hasNoPrice = p.positions.some((r) => r.estimated && r.security_type !== null);
+  const reasons = [...new Set(p.gaps.filter(g => ['cash', 'positions.quantity', 'positions.cost', 'positions.weight_pct'].includes(g.key)).map(g => g.message))];
   const estLabel = (r: PortfolioPosition) => (r.security_type === null ? '不在主数据·估算' : '估算');
   const dashCell = <span className="mono muted">—</span>;
   const estTag = <Tag className="est-tag" style={{ marginInlineStart: 4, marginInlineEnd: 0 }}>估算</Tag>;
@@ -139,17 +140,22 @@ function PositionsTab({ accountId }: { accountId: string }) {
   return (
     <div data-testid="positions-tab">
       <Space size={24} className="kv-line">
-        <span>总资产 <b className="mono">{fmtAmount(p.total_assets)}</b>{hasEst ? <span data-testid="total-est">{estTag}</span> : null}</span>
+        <span>总资产 <b className="mono">{fmtAmount(p.total_assets)}</b>{hasEst && p.total_assets != null ? <span data-testid="total-est">{estTag}</span> : null}</span>
         <span>现金余额 <b className="mono">{fmtAmount(p.cash)}</b></span>
         <DataStatusTag status={p.data_status} asOf={p.data_as_of} gaps={p.gaps} />
         <Radio.Group size="small" value={scope} onChange={(e) => setScope(e.target.value as 'account' | 'all')} optionType="button" data-testid="portfolio-scope"
           options={[{ value: 'account', label: '当前账户' }, { value: 'all', label: '合并全部账户' }]} />
         <span className="muted">成本为摊薄成本（分红计入成本）</span>
       </Space>
+      {((p.total_assets == null || p.cash == null) || (p.positions.length > 0 && p.positions.some(r => r.weight_pct == null))) && (
+        <Alert type="warning" showIcon style={{ marginBottom: 8 }} data-testid="valuation-gap"
+          title={p.total_assets == null ? '总资产和仓位占比暂不能核实' : '仓位占比暂不可算'}
+          description={reasons.join(' ') || '请核对所选账户的余额、持仓数量与估值。'} />
+      )}
       {hasEst ? (
         <div className="muted small" data-testid="est-note" style={{ margin: '4px 0 8px' }}>
           {[hasOffMaster ? '部分持仓不在证券主数据中' : null, hasNoPrice ? '部分持仓没有日线收盘价，也没有持仓快照参考价' : null].filter(Boolean).join('；')}
-          ，其现价、市值、盈亏显示“—”；仓位与总资产按成本估算。
+          ，其现价、市值、盈亏显示“—”。{p.total_assets != null ? '仓位与总资产按成本估算。' : ''}
         </div>
       ) : null}
       <Table<PortfolioPosition>
@@ -179,7 +185,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
           { title: '盈亏%', dataIndex: 'pnl_pct', align: 'right', render: (v: string | null) => (v === null ? dashCell : <span className={`mono ${pctClass(v)}`}>{signed(v)}%</span>) },
           {
             title: '仓位%', dataIndex: 'weight_pct', align: 'right',
-            render: (v: string, r) => <span className="mono" data-testid={est(r) ? `est-weight-${r.security_code}` : undefined}>{fmtNum(v)}%{est(r) ? estTag : null}</span>,
+            render: (v: string | null, r) => v == null ? dashCell : <span className="mono" data-testid={est(r) ? `est-weight-${r.security_code}` : undefined}>{fmtNum(v)}%{est(r) ? estTag : null}</span>,
           },
           {
             // T-F33：不在证券主数据中的持仓（如可转债）后端会返回 400 unknown_security，不给入口

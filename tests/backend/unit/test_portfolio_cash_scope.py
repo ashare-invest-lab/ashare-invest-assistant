@@ -1,0 +1,112 @@
+"""Portfolio account evidence against synthetic rows in a rollback-only PostgreSQL transaction."""
+
+from uuid import uuid4
+
+import pytest
+from app.api.v1 import portfolio
+from app.db.tables.accounts import accounts, broker_position_snapshots, holdings, trades
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import daily_bars
+from sqlalchemy import insert
+
+from tests.backend.unit import test_be_1710a_s1_terminal as fixture
+
+rows = fixture.rows
+db_engine = fixture.db_engine
+clock = fixture.clock
+block_upstream = fixture.block_upstream
+CODE = "689901.SH"
+
+
+@pytest.fixture(autouse=True)
+def synthetic_clock(monkeypatch, clock):
+    monkeypatch.setattr(fixture, "CODE", CODE)
+    monkeypatch.setattr(portfolio, "dt", fixture.slice1.aggregates.dt)
+
+
+def read(rows, *ids):
+    return portfolio.build_portfolio(rows.conn, list(ids), owner=rows.owner)
+
+
+@pytest.mark.parametrize(
+    "side,remaining,qty,expected_assets,weight",
+    [
+        ("buy", 8900, 200, "11100.00", "19.82"),
+        ("sell", 10550, 50, "11100.00", "4.95"),
+        ("buy", None, 200, None, None),
+    ],
+)
+def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight):
+    rows.conn.execute(
+        broker_position_snapshots.update()
+        .where(broker_position_snapshots.c.account_id == rows.account)
+        .values(as_of=fixture.slice1.at(fixture.DAY, "10:00"))
+    )
+    rows.conn.execute(
+        insert(trades).values(
+            account_id=rows.account,
+            user_id=rows.owner,
+            security_code=CODE,
+            side=side,
+            quantity=100 if side == "buy" else 50,
+            price=11,
+            source="manual",
+            trade_date=fixture.DAY,
+            traded_at=fixture.slice1.at(fixture.DAY, "14:40"),
+            cash_balance_after=remaining,
+        )
+    )
+    rows.conn.execute(
+        holdings.update()
+        .where(holdings.c.account_id == rows.account)
+        .values(quantity=qty)
+    )
+    value = read(rows, rows.account)
+    assert (value["cash"], value["total_assets"]) == (
+        None if remaining is None else f"{remaining}.00",
+        expected_assets,
+    )
+    row = value["positions"][0]
+    # Today's 16:00 bar is preliminary. Only the prior 17:10 close qualifies.
+    assert (row["market_value"], row["weight_pct"]) == (f"{qty * 11}.00", weight)
+    assert (value["data_status"] == "partial") == (remaining is None)
+    second = uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副账户")
+    )
+    mixed = read(rows, rows.account, second)
+    assert mixed["cash"] is None and mixed["total_assets"] is None
+    assert mixed["positions"][0]["weight_pct"] is None
+    assert mixed["positions"][0]["market_value"] == row["market_value"]
+    assert any(g["key"] == "cash" and g["message"] for g in mixed["gaps"])
+
+
+@pytest.mark.parametrize("reason", ["licence", "future_fetch", "suspended"])
+def test_ineligible_daily_prices_fall_back_to_labelled_cost(rows, reason):
+    if reason == "licence":
+        rows.conn.execute(
+            user_data_licences.update()
+            .where(user_data_licences.c.id == rows.licence)
+            .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+        )
+    else:
+        update = (
+            {"fetched_at": fixture.slice1.at(fixture.DAY, "18:00")}
+            if reason == "future_fetch"
+            else {"is_suspended": True}
+        )
+        rows.conn.execute(
+            daily_bars.update()
+            .where(
+                daily_bars.c.code == CODE, daily_bars.c.trade_date == fixture.PRIOR_DAY
+            )
+            .values(**update)
+        )
+    value = read(rows, rows.account)
+    row = value["positions"][0]
+    assert row["estimated"] and row["market_value"] is None and row["pnl"] is None
+    assert value["total_assets"] == "10900.00" and value["data_status"] == "partial"
+    gap = next(g for g in value["gaps"] if g["key"] == "positions.price")
+    assert gap["reason"] == (
+        "data_licence_unavailable" if reason == "licence" else "no_source"
+    )

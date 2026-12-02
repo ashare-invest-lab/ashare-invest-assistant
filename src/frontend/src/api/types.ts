@@ -447,14 +447,14 @@ export interface PortfolioPosition {
   market_value: Decimal | null;
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
-  /** 无行情的行按成本 qty × cost_price 估算 */
-  weight_pct: Decimal;
+  /** 总资产可核实且大于零时才计算占比 */
+  weight_pct: Decimal | null;
   /** v0.2.9 #2：true = 无行情、weight_pct 按成本估算 */
   estimated: boolean;
 }
 export interface Portfolio extends DataStatusBlock {
-  cash: Decimal;
-  total_assets: Decimal;
+  cash: Decimal | null;
+  total_assets: Decimal | null;
   positions: PortfolioPosition[];
   exposure: { sector: { name: string; pct: Decimal }[] };
 }
