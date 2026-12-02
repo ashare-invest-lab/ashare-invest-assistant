@@ -273,6 +273,10 @@ def _phase_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
 
+def _session_date(instant: dt.datetime) -> dt.date:
+    return instant.astimezone(BEIJING).date()
+
+
 def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None = None) -> int:
     import json
 
@@ -296,7 +300,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             # Membership, positions and strategy configuration are live views.
             # A delayed delivery must never reconstruct yesterday from today's views.
             start = _phase_now()
-            today = start.astimezone(BEIJING).date()
+            today = _session_date(start)
             if date > today:
                 return 0
             if date < today:
@@ -354,7 +358,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             expired = False
             for owner in owners:
                 now = _phase_now()
-                if now.astimezone(BEIJING).date() != date:
+                if _session_date(now) != date:
                     expired = True
                     break
                 with conn.begin() as tx:
@@ -363,7 +367,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     else:
                         outcome = {"report_id": str(build(conn, owner.id, date, now))}
                     # Waiting for the owner's lock can carry a query past midnight.
-                    if _phase_now().astimezone(BEIJING).date() != date:
+                    if _session_date(_phase_now()) != date:
                         tx.rollback()
                         expired = True
                         break
@@ -449,7 +453,7 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
         for row in rows:
             task = row.step.removeprefix("tb76.").removeprefix("intent.")
             owner = (row.stats or {}).get("user_id")
-            today = _phase_now().astimezone(BEIJING).date()
+            today = _session_date(_phase_now())
             if row.run_date != today:
                 if row.run_date < today:
                     # Retire under the same phase lock without publishing a recovery job.
