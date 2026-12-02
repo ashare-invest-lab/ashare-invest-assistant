@@ -269,16 +269,22 @@ def analyze(
     }
 
 
+def _phase_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
 def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None = None) -> int:
     import json
 
     from app.workers.jobs import _engine
 
     date = dt.date.fromisoformat(trade_date)
+    if phase not in (ANALYZE, REPORT):
+        raise ValueError("unknown_daily_phase")
     engine = _engine(settings)
     # Session lock survives per-user commits; duplicate consumers never overlap.
     with engine.connect() as conn:
-        lock = "tb76:" + phase + ":" + trade_date
+        lock = "tb76:" + phase + ":" + date.isoformat()
         locked = conn.execute(
             text("SELECT pg_try_advisory_lock(hashtextextended(:key,76))"), {"key": lock}
         ).scalar_one()
@@ -287,6 +293,26 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             return 0
         run_id = uuid.uuid4()
         try:
+            # Membership, positions and strategy configuration are live views.
+            # A delayed delivery must never reconstruct yesterday from today's views.
+            start = _phase_now()
+            today = start.astimezone(BEIJING).date()
+            if date > today:
+                return 0
+            if date < today:
+                # Retire only running jobs in this date, phase and owner scope.
+                conn.execute(
+                    update(pipeline_runs)
+                    .where(
+                        pipeline_runs.c.step.in_(("tb76." + phase, "tb76.intent." + phase)),
+                        pipeline_runs.c.run_date == date,
+                        pipeline_runs.c.status == "running",
+                        pipeline_runs.c.stats["user_id"].astext == user_id,
+                    )
+                    .values(status="skipped", finished_at=start, error="daily_date_expired")
+                )
+                conn.commit()
+                return 0
             if not covered(conn, date):
                 conn.commit()
                 return 0
@@ -298,7 +324,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     pipeline_runs.c.status == "running",
                     pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
                 )
-                .values(status="skipped", finished_at=dt.datetime.now(dt.UTC))
+                .values(status="skipped", finished_at=start)
             )
             conn.execute(
                 insert(pipeline_runs).values(
@@ -307,6 +333,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     run_date=date,
                     step="tb76." + phase,
                     status="running",
+                    started_at=start,
                     stats={"user_id": user_id},
                 )
             )
@@ -324,24 +351,32 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             policy = latest_policy(conn)
             conn.commit()
             outcomes: dict[str, Any] = {}
+            expired = False
             for owner in owners:
-                with conn.begin():
+                now = _phase_now()
+                if now.astimezone(BEIJING).date() != date:
+                    expired = True
+                    break
+                with conn.begin() as tx:
                     if phase == ANALYZE:
-                        outcomes[str(owner.id)] = analyze(
-                            conn, settings, owner.id, date, owner.role, policy
-                        )
-                    elif phase == REPORT:
-                        outcomes[str(owner.id)] = {
-                            "report_id": str(build(conn, owner.id, date, dt.datetime.now(dt.UTC)))
-                        }
+                        outcome = analyze(conn, settings, owner.id, date, owner.role, policy)
                     else:
-                        raise ValueError("unknown_daily_phase")
+                        outcome = {"report_id": str(build(conn, owner.id, date, now))}
+                    # Waiting for the owner's lock can carry a query past midnight.
+                    if _phase_now().astimezone(BEIJING).date() != date:
+                        tx.rollback()
+                        expired = True
+                        break
+                outcomes[str(owner.id)] = outcome
+            status = "skipped" if expired and not outcomes else "partial"
+            reason = "daily_date_expired" if expired else None
             conn.execute(
                 update(pipeline_runs)
                 .where(pipeline_runs.c.id == run_id)
                 .values(
-                    status="partial",
-                    finished_at=dt.datetime.now(dt.UTC),
+                    status=status,
+                    finished_at=_phase_now(),
+                    error=reason,
                     stats=json.loads(canonical({"users": outcomes, "user_id": user_id})),
                 )
             )
@@ -353,7 +388,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     pipeline_runs.c.status == "running",
                     pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
                 )
-                .values(status="partial", finished_at=dt.datetime.now(dt.UTC))
+                .values(status=status, finished_at=_phase_now(), error=reason)
             )
             conn.commit()
             return len(outcomes)
@@ -362,9 +397,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             conn.execute(
                 update(pipeline_runs)
                 .where(pipeline_runs.c.id == run_id)
-                .values(
-                    status="failed", finished_at=dt.datetime.now(dt.UTC), error=type(exc).__name__
-                )
+                .values(status="failed", finished_at=_phase_now(), error=type(exc).__name__)
             )
             conn.commit()
             raise
@@ -386,7 +419,7 @@ def report_task(settings: Settings, trade_date: str, user_id: str | None = None)
 def recover_task(settings: Settings, user_id: str | None = None) -> int:
     from app.workers.jobs import _engine, _push, _redis
 
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+    cutoff = _phase_now() - dt.timedelta(hours=1)
     with _engine(settings).connect() as conn:
         rows = conn.execute(
             select(
@@ -406,6 +439,7 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
                 ),
                 pipeline_runs.c.status == "running",
                 pipeline_runs.c.started_at < cutoff,
+                pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
             )
             .distinct()
         ).all()
@@ -413,18 +447,22 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
     try:
         count = 0
         for row in rows:
+            task = row.step.removeprefix("tb76.").removeprefix("intent.")
+            owner = (row.stats or {}).get("user_id")
+            today = _phase_now().astimezone(BEIJING).date()
+            if row.run_date != today:
+                if row.run_date < today:
+                    # Retire under the same phase lock without publishing a recovery job.
+                    phase(settings, task, str(row.run_date), owner)
+                continue
             key = "tb76:recover:" + str(row.id)
             if redis.set(key, 1, nx=True, ex=3600):
                 _push(
                     redis,
-                    row.step.removeprefix("tb76.").removeprefix("intent."),
+                    task,
                     {
                         "trade_date": str(row.run_date),
-                        **(
-                            {"user_id": row.stats["user_id"]}
-                            if (row.stats or {}).get("user_id")
-                            else {}
-                        ),
+                        **({"user_id": owner} if owner else {}),
                     },
                 )
                 count += 1
