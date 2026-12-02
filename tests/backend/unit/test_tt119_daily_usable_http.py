@@ -184,6 +184,18 @@ class Connection:
                 and isinstance(clause.right.value, dt.datetime)
             )
             source_licence = params.get("source_licence_id_1")
+            if "market.daily_bars.is_suspended IS true" in rendered:
+                assert list(statement.selected_columns.keys()) == ["code"]
+                assert source_licence == LICENCE and params["source_1"] == "mairui"
+                assert params["adj_type_1"] == "none"
+                return Result([
+                    row for row in self.state.bars
+                    if row.code in params["code_1"] and row.source_licence_id == source_licence
+                    and row.source == params["source_1"] and row.adj_type == params["adj_type_1"]
+                    and row.trade_date == params["trade_date_1"]
+                    and row.is_suspended is True
+                    and cutoff.operator(row.fetched_at, cutoff.right.value)
+                ])
             rows = [
                 row
                 for row in self.state.bars

@@ -227,10 +227,18 @@ def read_quotes(
     if set(identities) != set(codes):
         raise AppError(ErrorCode.NOT_FOUND)
     now = dt.datetime.now(dt.UTC)
+    today = now.astimezone(BEIJING).date()
     licence = active_licence_id(conn, owner, now)
     realtime = _realtime_snapshots(conn, codes, licence, now) if licence is not None else {}
     closes = _daily_closes(conn, codes, licence, now) if licence is not None else {}
-    suspended = _suspended_today(conn, codes, licence, now) if licence is not None else set()
+    # A valid close already established today's daily row as unsuspended.
+    suspension_candidates = tuple(
+        code for code in codes if code not in closes or closes[code].trade_date != today
+    )
+    suspended = (
+        _suspended_today(conn, suspension_candidates, licence, now)
+        if licence is not None and suspension_candidates else set()
+    )
     receipts = _bulk_receipts(conn, realtime, licence, now) if licence is not None else {}
     fresh_day = _fresh_close_day(conn, now) if closes else None
     reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
@@ -255,7 +263,7 @@ def read_quotes(
             data_status=DataStatus.UNAVAILABLE,
             gaps=[Gap(key="quotes", reason=reason, message=message)],
         )
-        suspended_on = now.astimezone(BEIJING).date() if code in suspended else None
+        suspended_on = today if code in suspended else None
         if (
             suspended_on is None and realtime_row is not None
             and getattr(realtime_row, "is_suspended", None) is True

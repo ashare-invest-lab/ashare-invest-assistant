@@ -88,6 +88,8 @@ def test_quote_close_freshness(
 
     conn.execute.side_effect = execute
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=OWNER))
+    # Only the calendar queries should consume the ordered calendar fixture.
+    monkeypatch.setattr(quotes_read, "_suspended_today", Mock(return_value=set()))
     monkeypatch.setattr(
         quotes_read,
         "_daily_closes",

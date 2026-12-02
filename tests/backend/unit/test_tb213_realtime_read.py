@@ -352,6 +352,16 @@ def test_confirmed_same_day_close_replaces_expired_intraday_quote(quote_cache):
     assert any("盘中行情已过期" in gap.message for gap in after.gaps if gap.message)
 
 
+def test_formal_same_day_close_skips_redundant_suspension_read(quote_cache, monkeypatch):
+    from unittest.mock import Mock
+
+    quote_cache.close(_at(17, 10))
+    suspensions = Mock(wraps=quotes_read._suspended_today)
+    monkeypatch.setattr(quotes_read, "_suspended_today", suspensions)
+    assert quote_cache.read(_at(17, 10)).data_status == DataStatus.FRESH
+    suspensions.assert_not_called()
+
+
 def test_revision_visibility_and_latest_empty_price(quote_cache):
     tick = _at(9, 45)
     quote_cache.quote(tick, observed=_at(9, 45, 1))
