@@ -48,20 +48,24 @@ required() {
       and .head_repository.full_name == $repo and .head_repository.id == .repository.id
       and (.pull_requests | type) == "array" and (.pull_requests | length) == 1
       and .pull_requests[0].number == $n and .pull_requests[0].head.sha == $head
-      and .pull_requests[0].base.ref == "main"
+      and (.pull_requests[0].base.ref | type == "string" and length > 0)
       and .pull_requests[0].head.repo.id == .repository.id
       and .pull_requests[0].base.repo.id == .repository.id
       and (.run_attempt | positive) and .status == "completed"
       and (.conclusion == "success" or .conclusion == "cancelled")
       and (.created_at | stamp) <= (.run_started_at | stamp)
       and (.run_started_at | stamp) <= (.updated_at | stamp);
-    def choose($file):
-      map(select(.event == "pull_request" and .path == (".github/workflows/" + $file))) |
-      if length > 0 and all(.[]; valid) then . else error("incomplete workflow") end |
+    def main: .pull_requests[0].base.ref == "main";
+    def choose($file; $boundary):
+      map(select(main and .path == (".github/workflows/" + $file))) |
       max_by([started,.id]) as $r |
-      if $r.conclusion == "success" and all(.[]; .conclusion == "success" or
+      if $r.conclusion == "success" and ($boundary == null or
+           (($r.created_at | stamp) > $boundary.created and ($r.created_at | stamp) >= $boundary.updated
+            and ($r.run_started_at | stamp) > $boundary.updated))
+         and all(.[]; .conclusion == "success" or
          ((started < ($r | started)) and (.updated_at | stamp) <= ($r.updated_at | stamp)))
-      then {id:$r.id, attempt:$r.run_attempt, finished:($r.updated_at | stamp),
+      then {id:$r.id, attempt:$r.run_attempt, created:($r.created_at | stamp),
+            finished:($r.updated_at | stamp),
             latest:([.[].updated_at | stamp] | max)}
       else error("workflow not green") end;
     if length == 1 then .[0] else error("invalid response") end |
@@ -70,7 +74,15 @@ required() {
        and all(.workflow_runs[]; (.id | positive) and .head_sha == $head
          and (.event | type == "string" and length>0) and (.path | type == "string" and length>0))
     then .workflow_runs else error("incomplete index") end |
-    {arrival:([.[].created_at | stamp] | min), ci:choose("ci.yml"), scan:choose("secret-scan.yml")}
+    ([.[].created_at | stamp] | min) as $arrival |
+    map(select(.event == "pull_request" and
+        (.path == ".github/workflows/ci.yml" or .path == ".github/workflows/secret-scan.yml"))) |
+    if all(.[]; valid) then . else error("incomplete workflow") end |
+    (map(select(main | not)) | if length == 0 then null else
+       {created:([.[].created_at | stamp] | max), updated:([.[].updated_at | stamp] | max)}
+     end) as $boundary |
+    {arrival:$arrival, moved_after:$boundary,
+     ci:choose("ci.yml"; $boundary), scan:choose("secret-scan.yml"; $boundary)}
   ' 2>/dev/null
 }
 evidence=$(required "$1") || deny '未批准：当前 PR 主 CI 或增量扫描不完整或未通过'
@@ -85,6 +97,22 @@ check_jobs() {
   jq -es --arg job "$job" --arg sha "$sha" --argjson runs "$evidence" '
     def passed($step):
       [.steps[] | select(.name == $step) | [.status,.conclusion]] == [["completed","success"]];
+    def timing($r):
+      (.started_at | fromdateiso8601) as $begin |
+      (.completed_at | fromdateiso8601) as $end |
+      $r.created <= $begin and $end <= $r.finished and (.steps | type == "array")
+      and (if .conclusion == "skipped" and .steps == [] then true
+           else $begin <= $end and all(.steps[];
+             (.completed_at | fromdateiso8601) as $done |
+             (if .started_at then (.started_at | fromdateiso8601) else $begin end) as $start |
+             $begin <= $start and $start <= $done and $done <= $end)
+           end);
+    # CI 的文档快捷路径也为这些任务提供同名 success。
+    def core:
+      ["classify docs-only PR", "backend (ruff, mypy, pytest+coverage)",
+       "frontend (eslint, tsc, vitest, pnpm audit)",
+       "contract (doc check, code namespaces, schemathesis)", "migrations (alembic up/down/up)"]
+      - [.jobs[] | select(.conclusion == "success") | .name] == [];
     $runs[$job] as $r |
     if length == 1 then .[0] else error("invalid jobs") end |
     (.jobs | type) == "array" and .total_count == (.jobs | length)
@@ -92,8 +120,8 @@ check_jobs() {
     and all(.jobs[]; (.id | type == "number" and . > 0) and .run_id == $r.id
         and .head_sha == $sha and .run_attempt == $r.attempt and .status == "completed"
         and (.conclusion == "success" or .conclusion == "skipped")
-        and (.completed_at | fromdateiso8601) <= $r.finished)
-    and any(.jobs[]; .conclusion == "success")
+        and timing($r))
+    and ($job != "ci" or core)
     and ($job != "scan" or
       [.jobs[] | select(.name == "gitleaks + secret_scan (S1–S9)") |
         .conclusion == "success" and passed("确定扫描范围")
@@ -120,7 +148,7 @@ decision=$(printf '%s\n' "$pr" | jq -er --arg approvers "$approvers" --argjson a
   [.comments[] |
     select(.author.login? as $login | $allowed | index($login)) |
     {body: .body, time: (.createdAt | fromdateiso8601)}] as $trusted |
-  ([$trusted[] | select(.time > $arrival and
+  ([$trusted[] | select(.time > $arrival and .time <= now and
     (.body | unconditional and for_head("可合入"; $head))) | .time] | max) as $latest |
   if $latest == null then "missing"
   elif any($trusted[]; .time > $latest and (.body | revoke_body))

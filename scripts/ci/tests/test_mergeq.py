@@ -738,6 +738,8 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "different_base", "fork", "closed", "queued", "new_failure", "new_cancelled",
     "invalid_date", "before_green", "skipped_scan", "no_scan_job", "wrong_attempt",
     "empty_jobs", "stale", "conditional", "revoked", "changed_during_check", "skipped_step",
+    "unrelated", "step_late", "reversed_clock", "docs", "future_sign", "moved",
+    "old_scan", "scan_before_move", "move_unlinked", "old_still_running", "ambiguous_move",
 ])
 def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
     require_tools()
@@ -810,13 +812,15 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         return {"total_count": 1, "jobs": [{
             "id": r["id"] + 200, "name": label, "run_id": r["id"], "head_sha": HEAD_12,
             "run_attempt": r["run_attempt"], "status": "completed",
-            "conclusion": "success", "completed_at": stamp(5),
+            "conclusion": "success", "started_at": stamp(4), "completed_at": stamp(5),
+            "steps": [],
         }]}
 
     range_jobs = jobs(scan, "gitleaks + secret_scan (S1–S9)")
     steps = ("确定扫描范围", "gitleaks（.gitleaks.toml）", "secret_scan.py（同一套 S1–S9，含告警级规则）")
     range_jobs["jobs"][0]["steps"] = [
-        {"name": name, "status": "completed", "conclusion": "success"} for name in steps
+        {"name": name, "status": "completed", "conclusion": "success",
+         "started_at": stamp(4), "completed_at": stamp(5)} for name in steps
     ]
     if case == "skipped_step":
         range_jobs["jobs"][0]["steps"][1]["conclusion"] = "skipped"
@@ -829,8 +833,45 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
     if case == "empty_jobs":
         range_jobs = {"total_count": 0, "jobs": []}
 
+    required = ("classify docs-only PR", "backend (ruff, mypy, pytest+coverage)",
+                "frontend (eslint, tsc, vitest, pnpm audit)",
+                "contract (doc check, code namespaces, schemathesis)",
+                "migrations (alembic up/down/up)")
+    checks = [dict(jobs(ci, name)["jobs"][0], id=i + 1) for i, name in enumerate(required)]
+    if case == "unrelated":
+        checks.append(dict(checks[0], name="unrelated", id=91))
+        for job in checks[:-1]:
+            job["conclusion"] = "skipped"
+    if case == "docs":
+        # CI 为免跑项报告同名 success，未执行的镜像项无步骤，时间可倒错。
+        checks += [dict(j, id=j["id"]+10, conclusion="skipped", started_at=stamp(6))
+                   for j in checks[1:]]
+    if case == "step_late":
+        range_jobs["jobs"][0]["steps"][0]["completed_at"] = stamp(10)
+    if case == "reversed_clock":
+        checks[0]["started_at"] = stamp(6)
+    if case == "future_sign":
+        comment["createdAt"] = "2099-01-01T00:00:00Z"
+    if case in {"moved", "old_scan", "scan_before_move", "move_unlinked", "old_still_running", "ambiguous_move"}:
+        old_link = dict(link, base={"repo": repo, "ref": "old-base"})
+        other = dict(ci, id=105, pull_requests=[old_link], created_at=stamp(0),
+                     run_started_at=stamp(0), updated_at=stamp(2))
+        runs.append(other)
+        for r in (ci, scan):
+            r.update(created_at=stamp(2), run_started_at=stamp(3))
+        if case == "old_scan":
+            scan["pull_requests"] = [old_link]
+        if case == "scan_before_move":
+            scan["created_at"] = stamp(1)
+        if case == "ambiguous_move":
+            other.update(created_at=stamp(2), run_started_at=stamp(2))
+        if case == "move_unlinked":
+            other["pull_requests"] = []
+        if case == "old_still_running":
+            other.update(status="in_progress", conclusion=None)
+    ci_jobs = {"total_count": len(checks), "jobs": checks}
     index = {"workflow_runs": runs, "total_count": len(runs) + (case == "short_index")}
-    for name, data in {"pr": pr, "index": index, "101": jobs(ci, "fixtures"), "102": range_jobs}.items():
+    for name, data in {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs}.items():
         (tmp_path / name).write_text(json.dumps(data))
     gh = tmp_path / "gh"
     gh.write_text('''#!/bin/bash
@@ -850,7 +891,7 @@ esac
            "HEAD": HEAD_12, "CASE": case, "FIXTURE": str(tmp_path),
            "PATH": str(tmp_path) + ":" + os.environ["PATH"]}
     result = run(["bash", str(MERGE_APPROVED), "12"], env)
-    if case in {"valid", "old_cancelled", "later_retry"}:
+    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
         assert result.returncode != 0 and not result.stdout
