@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 
+from app.cli.adj_factors_reconcile import main as adj_factors_reconcile_main
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
@@ -22,6 +23,7 @@ from app.cli.tdx_import import intraday_main as tdx_intraday_main
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "delete-user-data": delete_user_data_main,
     "master-bootstrap": master_bootstrap_main,
+    "adj-factors-reconcile": adj_factors_reconcile_main,
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
@@ -41,6 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args or args[0] not in COMMANDS:
         print(
             "用法：python -m app.cli delete-user-data --user-id <uuid> [--execute]\n"
+            "      python -m app.cli adj-factors-reconcile --code CODE --licence-id UUID "
+            "--ex-date YYYY-MM-DD --as-of TIMESTAMP\n"
             "      python -m app.cli master-bootstrap [--sources a,b]\n"
             "      python -m app.cli calendar-seed [--apply]\n"
             "      python -m app.cli mairui-licence-bind --manifest <file> "

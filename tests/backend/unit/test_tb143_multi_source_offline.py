@@ -25,7 +25,7 @@ from alembic.operations import Operations
 from alembic.script import ScriptDirectory
 from sqlalchemy import CheckConstraint, MetaData, Table
 from sqlalchemy.dialects.postgresql import dialect
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateColumn, CreateTable
 
 from app.cli import tb143_export
 from app.db.base import NAMING_CONVENTION
@@ -604,9 +604,24 @@ def test_migration_matches_metadata(monkeypatch):
     monkeypatch.setattr(migration.op, "create_table", create)
     migration.upgrade()
     for actual, expected in zip(tables, (ex_rights_events, minute_file_catalog), strict=True):
-        assert str(CreateTable(actual).compile(dialect=dialect())) == str(
-            CreateTable(expected).compile(dialect=dialect())
-        )
+        if expected is ex_rights_events:
+            # 0036 describes the original gbbq schema. M7 extends it in a later migration.
+            added = {"announced_on", "source_licence_id", "raw_payload_id"}
+            assert set(actual.c.keys()) == set(expected.c.keys()) - added
+            for col in actual.c:
+                assert str(CreateColumn(col).compile(dialect=dialect())) == str(
+                    CreateColumn(expected.c[col.name]).compile(dialect=dialect()))
+            assert actual.primary_key.columns.keys() == expected.primary_key.columns.keys()
+            checks = {str(c.name): str(c.sqltext) for c in actual.constraints
+                      if isinstance(c, CheckConstraint)}
+            assert checks == {
+                "ck_ex_rights_events_source": "source IN ('tdx_gbbq')",
+                "ck_ex_rights_events_snapshot_sha256_hex": "snapshot_sha256 ~ '^[0-9a-f]{64}$'",
+            }
+        else:
+            assert str(CreateTable(actual).compile(dialect=dialect())) == str(
+                CreateTable(expected).compile(dialect=dialect())
+            )
         assert all(not column.nullable for column in actual.columns)
         assert all(c.name for c in actual.constraints if isinstance(c, CheckConstraint))
 
