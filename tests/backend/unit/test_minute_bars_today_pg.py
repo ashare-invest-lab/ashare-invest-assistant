@@ -10,6 +10,7 @@ import uuid
 from argparse import Namespace
 from collections.abc import Iterator
 from decimal import Decimal
+from io import StringIO
 from ipaddress import ip_address
 from pathlib import Path
 from unittest.mock import Mock
@@ -19,7 +20,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
-from sqlalchemy import Engine, create_engine, insert, select, update
+from sqlalchemy import Engine, create_engine, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from tests.backend.unit.test_minute_bars_today import (
@@ -36,9 +37,10 @@ from tests.backend.unit.test_minute_bars_today import (
 )
 
 from app.cli.__main__ import main as cli_main
+from app.db.migration_check import MigrationLineageError
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import minute_bars, trading_calendar
+from app.db.tables.market import minute_bars, minute_opening_auctions, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars, daily_bars_consumer, daily_lists
@@ -49,6 +51,14 @@ from app.marketdata.daily_bars_outbox import enqueue
 @pytest.fixture(autouse=True)
 def no_upstream(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     block_live_io(monkeypatch, tmp_path)
+
+
+def _migration_config(engine: Engine) -> Config:
+    url = engine.url.render_as_string(hide_password=False)
+    config = Config(cmd_opts=Namespace(x=[f"url={url}"]))
+    migrations = Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"
+    config.set_main_option("script_location", str(migrations))
+    return config
 
 
 @pytest.fixture
@@ -85,15 +95,42 @@ def isolated_pg() -> Iterator[Engine]:
         engine = create_engine(test_url)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
         try:
-            migration_url = test_url.render_as_string(hide_password=False)
-            config = Config(cmd_opts=Namespace(x=[f"url={migration_url}"]))
-            migrations = Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"
-            config.set_main_option("script_location", str(migrations))
-            command.upgrade(config, "head")
+            command.upgrade(_migration_config(engine), "head")
             yield engine
         finally:
             engine.dispose()
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+
+
+def test_downgrade_preserves_auction_evidence(isolated_pg: Engine) -> None:
+    cfg = _migration_config(isolated_pg)
+    command.downgrade(cfg, "0052")
+    command.upgrade(cfg, "0053")
+    cfg.output_buffer = StringIO()
+    with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0053"):
+        command.downgrade(cfg, "0053:0051", sql=True)
+    assert "DROP TABLE" not in cfg.output_buffer.getvalue()
+
+    with isolated_pg.begin() as conn:
+        conn.execute(insert(users), {
+            "id": USER, "username": "auction_fixture", "password_hash": "unused",
+            "role": "user", "status": "approved",
+        })
+        conn.execute(insert(user_data_licences).values(
+            id=LICENCE, user_id=USER, status="active", tier="free", seal_key_version=1,
+            ciphertext=b"", licence_hmac=LICENCE.bytes,
+        ))
+        row = {"t": DAY.strftime("%Y%m%d0930"), "o": 10, "h": 10, "l": 10, "c": 10,
+               "v": 1, "a": 10}
+        bars = parse_today(CODE, DAY, [row]).bars
+        assert _write_bars(conn, bars, licence_id=LICENCE, fetched_at=NOW) == 1
+        original = conn.execute(select(minute_opening_auctions)).one()
+    for target in ("-1", "0051"):
+        with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0053"):
+            command.downgrade(cfg, target)
+        with isolated_pg.connect() as conn:
+            assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0053"
+            assert conn.execute(select(minute_opening_auctions)).one() == original
 
 
 def test_writes_owned_minute_bars_and_preserves_revisions(isolated_pg: Engine) -> None:

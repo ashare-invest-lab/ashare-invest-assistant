@@ -61,13 +61,38 @@ def require_database_mainline(
         )
 
 
-def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
-    """Guard the resolved migration plan, before ANY step's DDL is executed.
+def _require_empty_auctions(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0053: offline SQL cannot check auctions")
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0053: migration transaction required")
+    try:
+        # Take DROP's lock now. A fresh statement snapshot must include any writer
+        # that committed while we waited, and no policy may hide retained rows.
+        conn.execute(text("LOCK TABLE market.minute_opening_auctions IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.minute_opening_auctions') "
+            "AND NOT EXISTS (SELECT 1 FROM market.minute_opening_auctions)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0053: auction check failed") from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0053: auction table is not provably empty; keep 0053"
+        )
 
-    Alembic resolves relative revisions and descendants. Read-only commands and
-    upgrades have no downgrade step removing 0028, so never inspect settings.
-    """
-    if not any(step.is_downgrade and "0028" in step.from_revisions_no_deps for step in steps):
+
+def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
+    """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
+    removed = {
+        revision
+        for step in steps if step.is_downgrade
+        for revision in step.from_revisions_no_deps
+    }
+    if "0053" in removed:
+        _require_empty_auctions(conn)
+    if "0028" not in removed:
         return
     if conn is None:
         raise MigrationLineageError(
