@@ -60,8 +60,8 @@ function isAtLeastAsNew(incoming: string | undefined, current: string | null | u
   return typeof incoming === 'string' && incoming >= current;
 }
 
-function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
-  rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>,
+function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
+  rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
 ): T[] {
   let changed = false;
   const nextRows = rows.map((row) => {
@@ -71,8 +71,13 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
     if (patch) {
       const { price, change_pct, amount, t } = patch;
       const quote = row.quote;
-      if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount) {
-        next = { ...row, quote: { ...quote, price, change_pct, amount, t } };
+      if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
+          || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
+        next = {
+          ...row,
+          quote: { ...quote, price, change_pct, amount, t },
+          ...(dataAsOf === undefined ? {} : { data_as_of: dataAsOf }),
+        };
       }
     }
     if (freshness.now !== undefined) next = withQuoteFreshness(next, next.quote?.t, freshness);
@@ -82,15 +87,15 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
   return changed ? nextRows : rows;
 }
 
-function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>) {
+function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string) {
   qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
     if (!old) return undefined;
-    const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches);
+    const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches, dataAsOf);
     return rows === old.rows ? undefined : { ...old, rows };
   });
   qc.setQueryData<TodayResponse>(['today'], (old) => {
     if (!old) return undefined;
-    const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches);
+    const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches, dataAsOf);
     return items === old.focus.items ? undefined : { ...old, focus: { ...old.focus, items } };
   });
 }
@@ -140,7 +145,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         const previous = byCode.get(update.code);
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
-      updateAggregateQuotes(qc, byCode);
+      updateAggregateQuotes(qc, byCode, d.data_as_of);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
