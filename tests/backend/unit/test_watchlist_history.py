@@ -55,7 +55,7 @@ def service(world, monkeypatch):  # noqa: F811
             update(user_data_licences).values(
                 tier="diamond",
                 last_verified_at=NOW - dt.timedelta(days=2),
-                expires_on=NOW.date() + dt.timedelta(days=10),
+                expires_on=None,
             )
         )
         conn.execute(update(securities).values(list_date=min(CALENDAR)))
@@ -77,13 +77,24 @@ def service(world, monkeypatch):  # noqa: F811
             )
         )
     )
+    w.term = w.root / "package-term.json"
+    w.package = {
+        "licence_id": str(LICENCE),
+        "tier": "diamond",
+        "verified_at": (NOW - dt.timedelta(days=2)).isoformat(),
+        "reference": "synthetic package confirmation",
+        "not_before": w.grant.start.isoformat(),
+        "expires_at": w.grant.end.isoformat(),
+    }
+    w.term.write_text(json.dumps(w.package))
+    monkeypatch.setattr(history, "PACKAGE_TERM", w.term)
     w.proof = w.root / "quota.json"
     monkeypatch.setattr(history, "QUOTA_RECEIPT", w.proof)
     # Only the privilege check is injected. Parse and validate the real grant on every use.
     monkeypatch.setattr(
         fetcher,
         "_receipt_permission_ok",
-        lambda path: path in (receipt, w.proof) and path.is_file(),
+        lambda path: path in (receipt, w.proof, w.term) and path.is_file(),
     )
     monkeypatch.setattr(
         fetcher,
@@ -205,6 +216,39 @@ def test_later_post_readd_restart_and_readback(service):
     with w.engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(outbox)) == 3
         assert set(conn.scalars(select(daily_bars.c.code))) == {CODES[0]}
+
+
+def test_diamond_requires_current_grant_and_its_own_confirmed_package(service):
+    w = service
+    assert add(w) == 201
+    w.term.unlink()
+    assert scan(w) == 0
+    for invalid in (
+        {"licence_id": str(RID)},
+        {"tier": "free"},
+        {"reference": " "},
+        {"verified_at": (NOW + dt.timedelta(seconds=1)).isoformat()},
+        {"not_before": (NOW + dt.timedelta(seconds=1)).isoformat()},
+        {"expires_at": NOW.isoformat()},
+        {"expires_at": NOW.replace(tzinfo=None).isoformat()},
+    ):
+        w.term.write_text(json.dumps(w.package | invalid))
+        assert scan(w) == 0
+    w.term.write_text(json.dumps(w.package))
+    with w.engine.begin() as conn:
+        conn.execute(update(user_data_licences).values(expires_on=NOW.date()-dt.timedelta(days=1)))
+    assert scan(w) == 0
+    with w.engine.begin() as conn:
+        conn.execute(update(user_data_licences).values(expires_on=None))
+    assert scan(w) == 1
+    w.term.write_text(json.dumps(w.package | {"expires_at": NOW.isoformat()}))
+    assert tick(w) == 0 and not w.calls
+    w.term.write_text(json.dumps(w.package))
+    previous = w.receipt.read_text()
+    w.receipt.write_text("{}")
+    assert tick(w) == 0 and not w.calls
+    w.receipt.write_text(previous)
+    assert tick(w) == 1 and len(w.calls) == 1
 
 
 def test_quota_missing_or_consumed_by_another_job_blocks_pending_work(service):

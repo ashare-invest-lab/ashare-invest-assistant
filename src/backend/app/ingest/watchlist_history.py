@@ -33,6 +33,7 @@ from app.marketdata.daily_bars_outbox import GrantReader, batch_budget, valid_gr
 WINDOW = 20
 _TAG = "WL20-"
 QUOTA_RECEIPT = fetcher.AUTHORIZATION.with_name("mairui-daily-quota.json")
+PACKAGE_TERM = fetcher.AUTHORIZATION.with_name("mairui-package-term.json")
 log = logging.getLogger(__name__)
 
 
@@ -40,6 +41,37 @@ log = logging.getLogger(__name__)
 class Quota:
     kind: Literal["unknown", "unlimited", "finite"]
     calls: int
+
+
+def _controlled_proof(path: Path) -> dict[str, object]:
+    if not fetcher._receipt_permission_ok(path):
+        return {}
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
+            raw = file.read(8193)
+        proof = json.loads(raw) if len(raw) <= 8192 else None
+        return proof if isinstance(proof, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _diamond_term(licence_id: uuid.UUID, now: dt.datetime) -> bool:
+    """Ops attests the subscription term independently of the daily-bars grant."""
+    proof = _controlled_proof(PACKAGE_TERM)
+    if (
+        proof.get("licence_id") != str(licence_id)
+        or proof.get("tier") != "diamond"
+        or not isinstance(reference := proof.get("reference"), str)
+        or not reference.strip()
+    ):
+        return False
+    try:
+        start = dt.datetime.fromisoformat(str(proof["not_before"]))
+        end = dt.datetime.fromisoformat(str(proof["expires_at"]))
+        verified = dt.datetime.fromisoformat(str(proof["verified_at"]))
+        return verified <= now and start <= now < end
+    except (KeyError, ValueError, TypeError):
+        return False
 
 
 def _finite_remaining(
@@ -50,15 +82,9 @@ def _finite_remaining(
 ) -> int | None:
     # Ops may supply a verified remaining balance and the shared ledger watermark at
     # that observation. Every later wire charge (also from another job) consumes it.
-    if not fetcher._receipt_permission_ok(QUOTA_RECEIPT):
-        return None
+    proof = _controlled_proof(QUOTA_RECEIPT)
     try:
-        with os.fdopen(os.open(QUOTA_RECEIPT, os.O_RDONLY | os.O_NOFOLLOW), "rb") as file:
-            raw = file.read(8193)
-        if len(raw) > 8192:
-            return None
-        proof = json.loads(raw)
-        observed = dt.datetime.fromisoformat(proof["observed_at"])
+        observed = dt.datetime.fromisoformat(str(proof["observed_at"]))
         remaining, watermark = proof["remaining"], proof["quota_units"]
         if (
             observed.utcoffset() is None
@@ -67,8 +93,8 @@ def _finite_remaining(
             or observed.astimezone(BEIJING).date() != now.astimezone(BEIJING).date()
             or proof["grant_digest"] != grant.digest
             or proof["tier"] != tier
-            or not isinstance(proof["reference"], str)
-            or not proof["reference"].strip()
+            or not isinstance(reference := proof["reference"], str)
+            or not reference.strip()
             or type(remaining) is not int
             or remaining < 0
             or type(watermark) is not int
@@ -88,16 +114,17 @@ def quota(conn: Connection, grant: fetcher.DailyBarsGrant, now: dt.datetime) -> 
     cap = batch_budget("backfill").cap or 0
     v = licences.c
     row = conn.execute(
-        select(v.tier, v.expires_on).where(
+        select(v.tier).where(
             v.user_id == grant.user_id,
             v.id == grant.licence_id,
             v.provider == "mairui",
             v.status == "active",
             v.deleted_at.is_(None),
             v.last_verified_at <= now,
+            v.expires_on.is_(None) | (v.expires_on >= now.astimezone(BEIJING).date()),
         )
     ).first()
-    if row and row.tier == "diamond" and row.expires_on and row.expires_on >= now.date():
+    if row and row.tier == "diamond" and _diamond_term(grant.licence_id, now):
         # G-OPS-MAIRUI-FULLMKT-1201 §t808/t811: verified, unexpired diamond tier.
         return Quota("unlimited", cap)
     if row and (balance := _finite_remaining(conn, grant, now, row.tier)) is not None:
