@@ -604,6 +604,16 @@ def test_migration_matches_metadata(monkeypatch):
     monkeypatch.setattr(migration.op, "create_table", create)
     migration.upgrade()
     for actual, expected in zip(tables, (ex_rights_events, minute_file_catalog), strict=True):
+        if actual.name == "ex_rights_events":
+            # 0036 is historical; later 0052 adds licensed JNFH provenance columns/checks.
+            assert set(actual.c.keys()) <= set(expected.c.keys())
+            for column in actual.c:
+                assert column.type.compile(dialect=dialect()) == expected.c[column.name].type.compile(
+                    dialect=dialect()
+                )
+            assert all(not column.nullable for column in actual.columns)
+            assert all(c.name for c in actual.constraints if isinstance(c, CheckConstraint))
+            continue
         assert str(CreateTable(actual).compile(dialect=dialect())) == str(
             CreateTable(expected).compile(dialect=dialect())
         )
