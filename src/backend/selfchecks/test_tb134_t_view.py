@@ -41,7 +41,7 @@ def bars(n: int, per: int, price: str = "10", start: tuple[int, int] = (9, 31)) 
 
 def build(**kw: object) -> tv.TView:
     args: dict[str, object] = {
-        "code": "600000",
+        "code": "999991.SH",
         "security_type": SecurityType.STOCK,
         "base_qty": Decimal(1000),
         "sold_today": Decimal(0),
@@ -82,7 +82,7 @@ def test_t_view_volume_ratio_minutes_frozen_at_lunch() -> None:
 def test_t_view_volume_ratio_first_bar_as_is() -> None:
     assert tv.minutes_elapsed(at(9, 31)) == 1
     v = build(bars=bars(1, 5000), now=at(9, 31, 20))
-    # (5000 ÷ 1) ÷ (120000 ÷ 1200) = 50.00，竞价量不另加、不另加分钟
+    # (5000 ÷ 1) ÷ (120 × 1000 ÷ 1200) = 50.00，竞价量不另加、不另加分钟
     assert v.volume_ratio == "50.00"
 
 
@@ -228,8 +228,8 @@ def test_t_view_sellable_clamped_with_gap(
             (GapReason.UPSTREAM_ERROR, "可卖数量与底仓不一致，已按较小值显示")
         ]
         assert v.data_status is DataStatus.PARTIAL
-        warning.assert_called_once_with("t_view_sellable_exceeds_base:%s", "600000")
-        expected = "t_view_sellable_exceeds_base:600000"
+        warning.assert_called_once_with("t_view_sellable_exceeds_base:%s", "999991.SH")
+        expected = "t_view_sellable_exceeds_base:999991.SH"
         assert redact(expected) in caplog.text
         assert expected not in caplog.text
     else:
@@ -299,7 +299,7 @@ def test_t_view_only_on_today_focus_rows() -> None:
 
     assert "t_view" not in m.TerminalRow.model_fields  # /terminal 不变
     row = {
-        "security_code": "600000",
+        "security_code": "999991.SH",
         "name": "示例",
         "in_watchlist": False,
         "focus": False,
@@ -320,7 +320,7 @@ def test_t_view_only_on_today_focus_rows() -> None:
     assert out[0]["t_view"]["volume_ratio"] == "2.00"
 
 
-# ---- T-B134b：§3.8 T-A149 ④ 只有快照、没有成交流水（契约 a281095 intraday-bars.md §3.8 ④）----
+# ---- T-B134b：只有快照、没有成交流水（intraday-bars.md §3.8 T-A149 ④）----
 
 
 def test_t_view_base_qty_from_snapshot_without_trades() -> None:

@@ -10,6 +10,7 @@ from sqlalchemy import Engine
 
 from .test_auth_t_b03 import authdb  # noqa: F401
 
+test_t_view_uses_only_owned_visible_revision = source_tests.test_t_view_uses_only_owned_visible_revision
 test_t_view_history_cached_once_per_day = source_tests.test_t_view_history_cached_once_per_day
 test_t_view_ignores_tdx_local = source_tests.test_t_view_ignores_tdx_local
 test_t_view_volume_ratio_null_not_cached = source_tests.test_t_view_volume_ratio_null_not_cached

@@ -1,6 +1,6 @@
 """/today 持仓行的做 T 视图 t_view（契约 docs/T-A146=1fe3ab9 intraday-bars.md §3.7、§3.8）。
 
-只读 ``market.minute_bars`` 中 source 为 mairui 的行（§3.3、§3.5），不出网、不调用麦蕊。
+分时指标取本人有效证书的最高可见修订。当日可用盘中值，量比分母只取完整定稿日。
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal, NamedTuple
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import ColumnElement, Connection, Time, and_, case, cast, exists, func, or_, select
+from sqlalchemy.sql import Subquery
 
 from app.aggregates import models
 from app.api.v1.portfolio import (
@@ -27,8 +28,9 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     trades,
 )
-from app.db.tables.market import minute_bars
+from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
+from app.marketdata.minute_units import UNIT_PENDING, factor_counts, pick_factor, share_factor
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
 logger = logging.getLogger(__name__)
@@ -42,6 +44,11 @@ CLOSE = dt.time(15, 0)
 # §3.8：过去 5 个有成交交易日、每日 240 分钟（T-R58 惯例口径，未经检验）
 HISTORY_DAYS = 5
 DAY_MINUTES = 240
+
+
+class History(NamedTuple):
+    volumes: tuple[Decimal | None, ...]
+    missing: tuple[tuple[dt.date, int], ...] = ()
 
 
 def minutes_elapsed(as_of: dt.datetime) -> int:
@@ -64,12 +71,25 @@ def minutes_elapsed(as_of: dt.datetime) -> int:
 
 
 def volume_ratio(
-    today_volume: Decimal, n: int, history: Sequence[Decimal]
+    today_volume: Decimal | None,
+    n: int,
+    history: Sequence[Decimal | None],
+    *,
+    missing: Sequence[tuple[dt.date, int]] = (),
 ) -> tuple[str | None, str | None]:
     """计算五日每分钟均量的量比及缺口；出处 intraday-bars.md §3.8。"""
     if len(history) < HISTORY_DAYS:
         return None, "历史分时不足 5 个交易日"
-    v5 = sum(history[:HISTORY_DAYS], Decimal(0))
+    if missing:
+        dates = "、".join(f"{day.isoformat()} 共 {count} 根" for day, count in missing)
+        return None, f"历史分时缺 {dates}"
+    if today_volume is None:
+        return None, UNIT_PENDING
+    v5 = Decimal(0)
+    for volume in history[:HISTORY_DAYS]:
+        if volume is None:
+            return None, UNIT_PENDING
+        v5 += volume
     if v5 == 0:
         return None, "历史 5 日无成交"
     if today_volume == 0 or n <= 0:
@@ -93,6 +113,8 @@ class Bar(NamedTuple):
     close: Decimal
     volume: Decimal
     amount: Decimal
+    unit_pending: bool = False
+    is_final: bool = True
 
 
 @dataclass(frozen=True)
@@ -114,7 +136,7 @@ def build(
     sold_today: Decimal,
     holding_sellable: Decimal | None,
     bars: Sequence[Bar],
-    history: Sequence[Decimal],
+    history: History | Sequence[Decimal | None],
     now: dt.datetime,
     trading_day: bool,
     scheduled: bool,
@@ -125,6 +147,7 @@ def build(
     sellable_known: bool = True,
     previous_open: dt.date | None = None,
     snapshot_at: dt.datetime | None = None,
+    licence_available: bool = True,
 ) -> models.TView:
     local_time = now.astimezone(BEIJING).time()
     if security_type is not SecurityType.STOCK:
@@ -202,15 +225,25 @@ def build(
             )
         )
         logger.warning("t_view_sellable_exceeds_base:%s", code)
-    used = [b for b in bars if b.ts <= now]
+    used = [b for b in bars if b.ts <= now] if licence_available else []
     if not used:
-        gaps.append(
-            models.Gap(
+        if licence_available:
+            status = DataStatus.PENDING if scheduled else DataStatus.UNAVAILABLE
+            minute_gap = models.Gap(
                 key="t_view",
                 reason=GapReason.NOT_YET_PUBLISHED if scheduled else GapReason.NO_SOURCE,
                 message="今日分时拉取中" if scheduled else "今日分时数据未取到",
             )
-        )
+            gaps.append(minute_gap)
+        else:
+            status = DataStatus.UNAVAILABLE
+            gaps.append(
+                models.Gap(
+                    key="t_view",
+                    reason=GapReason.DATA_LICENCE_UNAVAILABLE,
+                    message="本人证书不可用，不计算做 T 指标",
+                )
+            )
         return models.TView(
             vwap=None,
             dev_pct=None,
@@ -218,28 +251,45 @@ def build(
             base_qty=format(base_qty.normalize(), "f"),
             sellable_qty=sellable_qty,
             as_of=None,
-            data_status=DataStatus.PENDING if scheduled else DataStatus.UNAVAILABLE,
+            data_status=status,
             gaps=gaps,
         )
 
     as_of = used[-1].ts.astimezone(BEIJING)
-    vol = sum((b.volume for b in used), Decimal(0))
-    amt = sum((b.amount for b in used), Decimal(0))
-    vwap = dev = None
-    if vol > 0 and amt > 0:
-        vwap_exact = amt / vol
-        vwap = format(vwap_exact.quantize(Decimal("0.01"), ROUND_HALF_UP), "f")
-        dev = format(
-            ((used[-1].close - vwap_exact) / vwap_exact * 100).quantize(
-                Decimal("0.0001"), ROUND_HALF_UP
-            ),
-            "f",
-        )
+    vwap = dev = vwap_msg = None
+    vol: Decimal | None = None
+    if any(b.unit_pending for b in used):
+        vwap_msg = UNIT_PENDING
     else:
-        gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message="今日无成交"))
-    ratio, msg = volume_ratio(vol, minutes_elapsed(as_of), history)
-    if msg:
-        gaps.append(models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=msg))
+        vol = sum((b.volume for b in used), Decimal(0))
+        amt = sum((b.amount for b in used), Decimal(0))
+        if vol > 0 and amt > 0:
+            vwap_exact = amt / vol
+            vwap = format(vwap_exact.quantize(Decimal("0.01"), ROUND_HALF_UP), "f")
+            dev = format(
+                ((used[-1].close - vwap_exact) / vwap_exact * 100).quantize(
+                    Decimal("0.0001"), ROUND_HALF_UP
+                ),
+                "f",
+            )
+        else:
+            vwap_msg = "今日无成交"
+    volumes, missing = history if isinstance(history, History) else (history, ())
+    ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), volumes, missing=missing)
+    if vwap_msg:
+        gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
+    if ratio_msg:
+        gaps.append(
+            models.Gap(key="t_view.volume_ratio", reason=GapReason.NO_SOURCE, message=ratio_msg)
+        )
+    if trading_day and local_time >= CLOSE and any(not bar.is_final for bar in used):
+        gaps.append(
+            models.Gap(
+                key="t_view",
+                reason=GapReason.NOT_YET_PUBLISHED,
+                message="今日分时尚未定稿，数值按盘中数据计算",
+            )
+        )
     data_status = DataStatus.PARTIAL if gaps else DataStatus.FRESH
     if (
         trading_day
@@ -265,60 +315,160 @@ def build(
     )
 
 
-def today_bars(conn: Connection, code: str, day: dt.date, now: dt.datetime) -> list[Bar]:
-    start = dt.datetime.combine(day, dt.time(), BEIJING)
-    rows = conn.execute(
-        select(minute_bars.c.ts, minute_bars.c.close, minute_bars.c.volume, minute_bars.c.amount)
-        .where(
-            minute_bars.c.code == code,
-            minute_bars.c.source == "mairui",
-            minute_bars.c.ts >= start,
-            minute_bars.c.ts < start + dt.timedelta(days=1),
-            minute_bars.c.ts <= now,
-            minute_bars.c.close.is_not(None),
-        )
-        .order_by(minute_bars.c.ts.asc())
+def _ranked_minutes(
+    code: str, licence: uuid.UUID, now: dt.datetime, *time_filters: ColumnElement[bool]
+) -> Subquery:
+    bars = minute_bars.c
+    # 先在证书可见的版本中排名，调用方再检查最高版的定稿状态和字段。
+    position = func.row_number().over(
+        partition_by=bars.ts, order_by=(bars.revision.desc(), bars.row_id.desc())
     )
+    return (
+        select(
+            bars.ts,
+            bars.close,
+            bars.volume,
+            bars.amount,
+            bars.low,
+            bars.high,
+            bars.fetched_at,
+            bars.is_final,
+            position.label("position"),
+        )
+        .where(
+            bars.code == code,
+            bars.source == "mairui",
+            bars.source_licence_id == licence,
+            bars.fetched_at <= now,
+            bars.ts <= now,
+            *time_filters,
+        )
+        .subquery()
+    )
+
+
+def today_bars(
+    conn: Connection, code: str, day: dt.date, now: dt.datetime, *, licence: uuid.UUID
+) -> list[Bar]:
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    end = start + dt.timedelta(days=1)
+    ranked = _ranked_minutes(
+        code, licence, now, minute_bars.c.ts >= start, minute_bars.c.ts < end
+    )
+    query = (
+        select(ranked)
+        .where(ranked.c.position == 1, ranked.c.is_final.is_not(None))
+        .order_by(ranked.c.ts)
+    )
+    visible = list(conn.execute(query))
+    if not visible:
+        return []
+    fetch_cutoff = max(row.fetched_at for row in visible)
+    rows = [row for row in visible if row.ts <= fetch_cutoff]
+    factor = share_factor((row.low, row.high, row.volume, row.amount) for row in rows)
     return [
         Bar(
             ts=row.ts.astimezone(BEIJING),
             close=Decimal(row.close),
-            volume=Decimal(row.volume) if row.volume is not None else Decimal(0),
-            amount=Decimal(row.amount) if row.amount is not None else Decimal(0),
+            volume=Decimal(row.volume) * (factor or 1),
+            amount=Decimal(row.amount),
+            unit_pending=factor is None,
+            is_final=row.is_final,
         )
         for row in rows
+        if row.close is not None and row.volume is not None and row.amount is not None
     ]
 
 
-_HISTORY: dict[tuple[str, dt.date], list[Decimal]] = {}
+_HISTORY: dict[tuple[uuid.UUID, str, dt.date], tuple[dt.datetime, History]] = {}
 
 
-def history_volumes(conn: Connection, code: str, day: dt.date) -> list[Decimal]:
-    """§3.8 分母每日算一次并缓存。
-
-    「有成交的交易日」按该日有 mairui 分钟线计，停牌日无分钟线即被跳过。
-    """
-    if (code, day) in _HISTORY:
-        return _HISTORY[code, day]
-    for key in list(_HISTORY):
-        if key[1] != day:
-            del _HISTORY[key]
-    date = func.date(func.timezone("Asia/Shanghai", minute_bars.c.ts))
-    volumes = conn.execute(
-        select(func.sum(minute_bars.c.volume))
-        .where(
-            minute_bars.c.code == code,
-            minute_bars.c.source == "mairui",
-            minute_bars.c.ts < dt.datetime.combine(day, dt.time(), BEIJING),
-        )
-        .group_by(date)
-        .order_by(date.desc())
+def history_volumes(
+    conn: Connection, code: str, day: dt.date, now: dt.datetime, *, licence: uuid.UUID
+) -> History:
+    """跳过有停牌证据的零量日，选最近五个可见开市日核对定稿分钟完整性。"""
+    key = (licence, code, day)
+    cached = _HISTORY.get(key)
+    if cached is not None and cached[0] <= now:
+        return cached[1]
+    for old_key in list(_HISTORY):
+        if old_key[2] != day:
+            _HISTORY.pop(old_key, None)
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    trade_date = trading_calendar.c.date
+    daily = daily_bars.c
+    owned_suspension = exists().where(
+        daily.code == code,
+        daily.trade_date == trade_date,
+        daily.adj_type == "none",
+        daily.source == "mairui",
+        daily.source_licence_id == licence,
+        daily.fetched_at <= now,
+        daily.is_suspended.is_(True),
+    )
+    # 先从日历取窗口。某日一分钟都没有时，仍需报告缺 240 根。
+    recent = (
+        select(trade_date)
+        .where(trade_date < day, trading_calendar.c.is_open.is_(True), ~owned_suspension)
+        .order_by(trade_date.desc())
         .limit(HISTORY_DAYS)
-    ).scalars()
-    result = [Decimal(volume) if volume is not None else Decimal(0) for volume in volumes]
-    if len(result) < HISTORY_DAYS or sum(result, Decimal(0)) == 0:
-        return result
-    _HISTORY[code, day] = result
+        .subquery()
+    )
+    oldest = conn.scalar(select(func.min(recent.c.date)))
+    if oldest is None:
+        return History(())
+    first = dt.datetime.combine(oldest, dt.time(), BEIJING)
+    ranked = _ranked_minutes(
+        code, licence, now, minute_bars.c.ts >= first, minute_bars.c.ts < start
+    )
+    bars = ranked.c
+    local = func.timezone("Asia/Shanghai", bars.ts)
+    date, clock = func.date(local), cast(local, Time)
+    # 候选日取决于可见最高版，只有合格分钟才能计入根数和量额。
+    qualified = and_(
+        bars.is_final.is_(True),
+        bars.amount.is_not(None),
+        local == func.date_trunc("minute", local),
+        or_(
+            (clock > OPEN) & (clock <= MORNING_END),
+            (clock > AFTERNOON_START) & (clock <= CLOSE),
+        )
+    )
+    volume = case((qualified, bars.volume))
+    checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, volume, bars.amount)
+    count, total = func.count(volume), func.sum(volume)
+    rows = conn.execute(
+        select(trade_date, count, total, checked, positive, *ok_by_factor.values())
+        .select_from(
+            trading_calendar.outerjoin(ranked, and_(trade_date == date, bars.position == 1))
+        )
+        .where(trade_date >= oldest, trade_date < day, trading_calendar.c.is_open.is_(True))
+        .group_by(trade_date)
+        # 停牌判定先看整日可见量，再让其余候选日进入完整性检查。
+        .having(or_(func.sum(bars.volume) > 0, ~owned_suspension))
+        .order_by(trade_date.desc())
+        .limit(HISTORY_DAYS)
+    )
+    volumes: list[Decimal | None] = []
+    missing: list[tuple[dt.date, int]] = []
+    for trade_date, qualified_count, day_volume, checked_count, positive_count, *ok_counts in rows:
+        if qualified_count < DAY_MINUTES:
+            volumes.append(None)
+            missing.append((trade_date, DAY_MINUTES - qualified_count))
+            continue
+        factor = pick_factor(
+            checked_count, dict(zip(ok_by_factor, ok_counts, strict=True)), positive=positive_count
+        )
+        volumes.append(Decimal(day_volume) * factor if factor is not None else None)
+    result = History(tuple(volumes), tuple(missing))
+    known_volumes = [volume for volume in volumes if volume is not None]
+    # 较早时点的查询单独计算，保留当天已缓存的快照。
+    if (
+        cached is None
+        and len(known_volumes) == HISTORY_DAYS
+        and sum(known_volumes, Decimal(0)) != 0
+    ):
+        _HISTORY.setdefault(key, (now, result))
     return result
 
 
