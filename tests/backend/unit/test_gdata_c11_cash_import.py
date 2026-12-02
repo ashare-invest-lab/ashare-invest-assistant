@@ -454,6 +454,7 @@ def test_positions_reject_coverage_acknowledgement(case):
         ("wrong-pre-sale", {"quantity_mismatch": "-10", "cash_gap": "-10.00"}, set()),
         ("cost-before-sale", {"cost_differs": "-1.0000"}, set()),
         ("post-sale", {}, set()),
+        ("manual-no-file", {}, set()),
         ("zero-balance", {}, set()),
         ("tied-last-trades", {}, {"cash_gap"}),
         ("no-snapshot-cash", {}, {"cash_gap"}),
@@ -467,6 +468,8 @@ def test_positions_reject_coverage_acknowledgement(case):
         ("chain-interleaved", {}, {"cash_chain_break"}),
         ("chain-unknown-time", {}, {"cash_chain_break"}),
         ("chain-tied", {}, {"cash_chain_break"}),
+        ("chain-unbound", {}, {"cash_chain_break"}),
+        ("chain-duplicate", {}, {"cash_chain_break"}),
         ("chain-no-net", {}, {"cash_chain_break"}),
         ("later-opening", {}, set()),
         ("later-event", {}, set()),
@@ -508,7 +511,8 @@ def test_recon_asof(case, scenario, verified, pending):
         return dt.datetime.combine(day(n), dt.time(h), BEIJING).astimezone(dt.UTC)
 
     chain = scenario.startswith("chain-")
-    after = scenario in {"post-sale", "no-balance", "partial"} or (
+    manual = scenario == "manual-no-file"
+    after = scenario in {"post-sale", "no-balance", "partial", "manual-no-file"} or (
         chain and scenario != "chain-after-cut"
     )
     cutoff = at(3, 16 if after else 10)
@@ -516,12 +520,20 @@ def test_recon_asof(case, scenario, verified, pending):
     parts = 2 if scenario in {"tied-last-trades", "chain-tied"} else 1
     buys = []
     for i in range(parts):
+        # A prior upload is a separate statement unless testing the same file.
+        first = (
+            source
+            if chain
+            else put(
+                import_batches, account_id=aid, user_id=owner, kind="trades", status="committed"
+            )
+        )
         buy = put(
             trades,
             account_id=aid,
             user_id=owner,
-            source="import",
-            import_batch_id=source,
+            source="manual" if manual else "import",
+            import_batch_id=None if manual else first,
             import_row_no=i + 2,
             security_code=code,
             side="buy",
@@ -536,8 +548,8 @@ def test_recon_asof(case, scenario, verified, pending):
         trades,
         account_id=aid,
         user_id=owner,
-        source="import",
-        import_batch_id=source,
+        source="manual" if manual else "import",
+        import_batch_id=None if manual else source,
         import_row_no=1,
         security_code=code,
         side="sell",
@@ -546,7 +558,9 @@ def test_recon_asof(case, scenario, verified, pending):
         trade_date=day(3),
         traded_at={"undated-sale": None, "same-second": cutoff}.get(scenario, at(3, 14)),
         cash_balance_after=None if scenario in {"no-balance", "partial"} else 2000,
-        net_amount={"chain-continuous": 1000, "chain-no-net": None}.get(scenario, 990),
+        net_amount={"chain-continuous": 1000, "chain-no-net": None}.get(
+            scenario, 990 if chain else 1000
+        ),
     )
     if chain:
         file = put(
@@ -563,12 +577,22 @@ def test_recon_asof(case, scenario, verified, pending):
             put(
                 import_rows,
                 batch_id=source,
-                file_id=file,
+                file_id=None if scenario == "chain-unbound" and n == 1 else file,
                 row_no=n,
                 kind="trade",
                 status="warning",
                 committed_trade_id=tid,
                 findings=[{"code": "IMPORT_CASH_CHAIN_BREAK"}] if flag else [],
+            )
+        if scenario == "chain-duplicate":
+            put(
+                import_rows,
+                batch_id=source,
+                file_id=file,
+                row_no=3,
+                kind="trade",
+                status="ok",
+                committed_trade_id=sale,
             )
     if scenario == "chain-with-movement":
         put(cash_movements, account_id=aid, kind="deposit", amount=10, occurred_at=at(3, 9))

@@ -88,7 +88,7 @@ def _cash(
 
 def _chain(
     fills: list[RowMapping], changes: list[tuple[dt.date, dt.datetime | None]]
-) -> tuple[int, bool]:
+) -> tuple[int, str | None]:
     """Compare adjacent account fills from the same file in economic order."""
     timed = sorted((t for t in fills if t["traded_at"] is not None), key=lambda t: t["traded_at"])
     stamps = [t["traded_at"].astimezone(BEIJING).replace(microsecond=0) for t in timed]
@@ -99,6 +99,8 @@ def _chain(
         + [t["trade_date"] for t in fills if t["traded_at"] is None]
     )
     files = Counter(t["receipt_file"] for t in fills if t["receipt_file"])
+    batches = Counter(t["import_batch_id"] for t in fills if t["import_batch_id"])
+    unbound = any(t["receipt_file"] is None and batches[t["import_batch_id"]] > 1 for t in fills)
     uncertain = any(t["traded_at"] is None and files[t["receipt_file"]] > 1 for t in fills)
     previous: dict[str, int] = {}
     breaks = 0
@@ -126,7 +128,11 @@ def _chain(
             continue
         if abs(end["cash_balance_after"] - balance - end["net_amount"]) > CHAIN_TOLERANCE:
             breaks += 1
-    return breaks, uncertain
+    if unbound:
+        return breaks, "资金连续性不可核。同批成交无法唯一关联原文件，请核实对应交割单。"
+    if uncertain:
+        return breaks, "资金连续性不可核。请补全各笔成交和流水的时刻、发生金额及末余额。"
+    return breaks, None
 
 
 def compare(
@@ -161,14 +167,14 @@ def compare(
           SELECT r.batch_id,r.committed_trade_id,min(r.row_no) AS row_no,
                  min(f.id::text) AS file_id
             FROM app.import_rows r JOIN app.import_batches b ON b.id=r.batch_id
-            JOIN app.import_files f ON f.id=r.file_id AND f.batch_id=b.id
+            LEFT JOIN app.import_files f ON f.id=r.file_id AND f.batch_id=b.id
            WHERE b.account_id=:a AND b.user_id=:u AND r.kind='trade'
              AND r.committed_trade_id IS NOT NULL AND r.status IN ('ok','warning')
            GROUP BY r.batch_id,r.committed_trade_id HAVING count(*)=1)
         SELECT t.trade_date,t.traded_at,t.security_code,t.side,t.quantity,t.amount,t.price,
                t.commission,t.stamp_tax,t.transfer_fee,t.other_fee,t.net_amount,t.cash_balance_after,
                t.user_id=:u AND (t.import_batch_id IS NULL OR b.id IS NOT NULL) AS owned,
-               s.file_id AS receipt_file
+               t.import_batch_id,s.file_id AS receipt_file
           FROM app.trades t LEFT JOIN app.import_batches b ON b.id=t.import_batch_id
             AND b.account_id=:a AND b.user_id=:u AND b.kind='trades' AND b.reverted_at IS NULL
             AND (b.status='committed' OR (b.id=:pending AND b.status='previewed'))
@@ -352,14 +358,9 @@ def compare(
     if cash_missing:
         ours_cash = None
         pending_items.append(_unknown("cash_gap", cash_missing))
-    breaks, uncertain = _chain(fills, changes)
-    if uncertain:
-        pending_items.append(
-            _unknown(
-                "cash_chain_break",
-                "资金连续性不可核。请补全区间内各笔成交和流水的时刻、发生金额及末余额。",
-            )
-        )
+    breaks, chain_reason = _chain(fills, changes)
+    if chain_reason:
+        pending_items.append(_unknown("cash_chain_break", chain_reason))
     verified = pf.reconcile(
         lots,
         broker,
