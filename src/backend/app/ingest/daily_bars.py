@@ -35,6 +35,7 @@ from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
+    SF_UNKNOWN,
     BarGap,
     DailyBar,
     DailyBarsResult,
@@ -43,6 +44,8 @@ from app.marketdata.daily_bars import (
     _record_run,
     daily_universe,
     listed_sh_sz_codes,
+    record_target_results,
+    target_results,
     upsert_daily_bars,
 )
 from app.marketdata.daily_snapshot import FINAL_AFTER
@@ -149,65 +152,82 @@ def history_query(start: dt.date, end: dt.date) -> str:
     return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
 
 
+def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | BarGap:
+    for key in ("code", "dm", "symbol", "secu_code", "security"):
+        identity = str(row.get(key, "")).upper().replace(" ", "")
+        if identity and identity not in (code, code[:6], code.replace(".", "")):
+            raise ValueError
+    sf: object = row.get("sf")
+    if not (
+        (type(sf) is int and sf in (0, 1))
+        or (isinstance(sf, str) and sf in ("0", "1"))
+        or (isinstance(sf, float) and sf in (0, 1))
+        or (isinstance(sf, Decimal) and sf.is_finite() and sf in (0, 1))
+    ):
+        return BarGap(code, day, "no_source", SF_UNKNOWN)
+    suspended = _is_suspended(int(sf))
+    open_, high, low, close, pc, lots, amount = (
+        None if (suspended or k == "pc") and row.get(k) in (None, "")
+        else _decimal(row.get(k), k)
+        for k in ("o", "h", "l", "c", "pc", "v", "a")
+    )
+    if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
+        raise ValueError
+    if (
+        not suspended
+        and open_ is not None and high is not None and low is not None and close is not None
+        and not low <= min(open_, close) <= max(open_, close) <= high
+    ):
+        raise ValueError
+    if amount is not None and amount < 0:
+        raise ValueError
+    shares = None
+    if lots is not None:
+        sign, digits, exponent = lots.as_tuple()
+        if not isinstance(exponent, int):
+            raise ValueError
+        shares = Decimal((sign, digits, exponent + 2))
+        if shares < 0 or shares != shares.to_integral_value():
+            raise ValueError
+    return DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
+
+
 def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
     seen: set[dt.date] = set()
     bars: list[DailyBar] = []
     gaps: list[BarGap] = []
+    complete = True
     try:
         for row in body:
             if not isinstance(row, dict):
                 raise ValueError
             day = _trade_date(row.get("t"))
-            if not start <= day <= end:
+            in_window = start <= day <= end
+            try:
+                if day in seen:
+                    raise ValueError
+                seen.add(day)
+                parsed = _history_row(code, day, row)
+            except (ValueError, ArithmeticError):
+                if in_window:
+                    raise
+                # Keep ignoring off-window rows for writes. A malformed one
+                # cannot support a conclusion that the target was absent.
+                complete = False
                 continue
-            if day in seen:
-                raise ValueError
-            seen.add(day)
-            for key in ("code", "dm", "symbol", "secu_code", "security"):
-                identity = str(row.get(key, "")).upper().replace(" ", "")
-                if identity and identity not in (code, code[:6], code.replace(".", "")):
-                    raise ValueError
-            sf: object = row.get("sf")
-            if not (
-                (type(sf) is int and sf in (0, 1))
-                or (isinstance(sf, str) and sf in ("0", "1"))
-                or (isinstance(sf, float) and sf in (0, 1))
-                or (isinstance(sf, Decimal) and sf.is_finite() and sf in (0, 1))
-            ):
-                gaps.append(BarGap(code, day, "no_source", "daily_bars_sf_unknown"))
+            if not in_window:
                 continue
-            suspended = _is_suspended(int(sf))
-            open_, high, low, close, pc, lots, amount = (
-                None if (suspended or k == "pc") and row.get(k) in (None, "")
-                else _decimal(row.get(k), k)
-                for k in ("o", "h", "l", "c", "pc", "v", "a")
-            )
-            if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
-                raise ValueError
-            if (
-                not suspended
-                and open_ is not None and high is not None and low is not None and close is not None
-                and not low <= min(open_, close) <= max(open_, close) <= high
-            ):
-                raise ValueError
-            if amount is not None and amount < 0:
-                raise ValueError
-            shares = None
-            if lots is not None:
-                sign, digits, exponent = lots.as_tuple()
-                if not isinstance(exponent, int):
-                    raise ValueError
-                shares = Decimal((sign, digits, exponent + 2))
-                if shares < 0 or shares != shares.to_integral_value():
-                    raise ValueError
-            bars.append(
-                DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
-            )
+            if isinstance(parsed, BarGap):
+                gaps.append(parsed)
+            else:
+                bars.append(parsed)
     except (ValueError, ArithmeticError):
         raise DailyHaltError("daily_bars_payload_invalid") from None
-    return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
+    return DailyBarsResult(
+        bars=tuple(bars), gaps=tuple(gaps), source_rows=len(body) if complete else None,
+    )
 
 
 _WIRE_NETWORK_TOKENS = frozenset({
@@ -659,6 +679,7 @@ def fetch_mairui_daily_bars(
     yielded = False
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
+    details: list[dict[str, str]] = []
     next_checkpoint: HistoryCheckpoint | None = None
 
     if halt.is_file() or stop.is_file():
@@ -696,6 +717,7 @@ def fetch_mairui_daily_bars(
             else None
         )
         code_missing = previous["missing"] if previous else 0
+        detail_start = len(details)
         code_start = len(bars)
         first_text = previous["first"] if previous else None
         first = dt.date.fromisoformat(first_text) if first_text else None
@@ -708,6 +730,7 @@ def fetch_mairui_daily_bars(
             if halt.exists() or stop.exists():
                 batch_halted = True
                 break
+            expected_days = {day for day in days if start <= day <= end}
             try:
                 http_status, payload = send(code, start, end)
                 signal, business_code = response_signal(http_status, payload)
@@ -720,10 +743,22 @@ def fetch_mairui_daily_bars(
                 batch_halted = exc.hard
                 last_received = _stamp(now)
                 if exc.signal == Signal.IP_LIMITED:
+                    details.extend(
+                        {"code": bar.code, "trade_date": bar.trade_date.isoformat(),
+                         "missing_reason": "daily_bars_ip_limited"}
+                        for bar in bars[code_start:]
+                    )
                     del bars[code_start:]
                     history_evidence.pop(code, None)
                 if exc.signal == Signal.DATA_MISSING:
-                    code_missing += sum(start <= day <= end for day in days)
+                    code_missing += len(expected_days)
+                if exc.evidence["http_status"]:
+                    reason = (Signal.DATA_MISSING.value if exc.signal == Signal.DATA_MISSING
+                              else f"daily_bars_{exc.signal.value}")
+                    details.extend(
+                        {"code": code, "trade_date": day.isoformat(), "missing_reason": reason}
+                        for day in sorted(expected_days)
+                    )
                 break
             except PageAlreadyReadyError:
                 ready.add(code)
@@ -766,9 +801,13 @@ def fetch_mairui_daily_bars(
                 if isinstance(payload, DailyBarsResult)
                 else ()
             )
-            expected_days = {day for day in days if start <= day <= end}
+            page = (
+                payload if isinstance(payload, DailyBarsResult) else DailyBarsResult(bars=received)
+            )
             if http_status != 200:
                 all_pages_ok = False
+                page = DailyBarsResult()  # No complete successful history response.
+            details.extend(target_results(page, [code], expected_days, last_received))
             if http_status == 200 and isinstance(payload, DailyBarsResult) and window_trading_days:
                 candidate = _history_first(payload.history_confirmation, code, days)
                 if payload.history_confirmation is not None and candidate is None:
@@ -842,6 +881,7 @@ def fetch_mairui_daily_bars(
             and earliest == first
             and seen_count == sum(day >= first for day in days)
         ):
+            del details[detail_start:]  # Confirmed pre-listing dates are outside the target.
             code_missing = 0
             history_evidence[code] = {
                 "status": "ok",
@@ -908,6 +948,7 @@ def fetch_mairui_daily_bars(
         missing=missing,
         issues=issues,
     )
+    record_target_results(stats, details, upsert.issues if bars else ())
     if universe == "multiday_history":
         observed = {b.trade_date for b in bars}
         stats["missing_dates"] = [str(d) for d in days if d not in observed]

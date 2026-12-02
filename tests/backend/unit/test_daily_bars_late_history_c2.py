@@ -152,6 +152,15 @@ def test_segmented_late_history_settles_missing_once(late, monkeypatch, denials,
     assert "history_checkpoint" not in stats
     assert stats["inserted"] == count == expected_rows
     assert stats["missing"] == expected_missing
+    # The injected transport returns projected rows without a complete-response count.
+    # Keep each settled gap once across resumes, then remove proven pre-listing dates.
+    expected_days = set(late.days[:2]) if expected_missing else set()
+    if mode == "missing_tail":
+        expected_days.add(DAY)
+    assert stats.get("target_results", []) == [
+        {"code": CODES[0], "trade_date": day.isoformat(), "missing_reason": "unknown"}
+        for day in sorted(expected_days)
+    ]
     assert stats["issues"].count(issue) == int(expected_missing > 0)
     assert runs[0].status == ("partial" if expected_missing else "ok")
     assert ready(late) is (expected_missing == 0)

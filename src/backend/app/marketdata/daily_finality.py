@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement
 
+EARLY_FINAL = "daily_early_final_unverified"
 FINAL_AFTER: Final = dt.time(17, 10)
 BEIJING = ZoneInfo("Asia/Shanghai")
 
