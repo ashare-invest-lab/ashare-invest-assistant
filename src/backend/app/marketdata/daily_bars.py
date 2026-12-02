@@ -512,13 +512,13 @@ def upsert_daily_bars(
             source="mairui",
             source_licence_id=licence_id,
         )
-        keys = ("code", "trade_date", "adj_type")
+        hfq_keys = ("code", "trade_date", "adj_type")
         hfq = conn.execute(
             pg_insert(daily_bars)
             .values(fields)
             .on_conflict_do_update(
-                index_elements=list(keys),
-                set_={k: v for k, v in fields.items() if k not in keys},
+                index_elements=list(hfq_keys),
+                set_={k: v for k, v in fields.items() if k not in hfq_keys},
                 where=(b.source == "mairui")
                 & (b.source_licence_id == licence_id)
                 & (b.fetched_at < fetched_at),
