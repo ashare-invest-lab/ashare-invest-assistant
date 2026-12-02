@@ -22,7 +22,7 @@ from app.marketdata.realtime_publish import publish_committed_batch
 
 ENDPOINT = "/hsrl/ssjy/all/"
 SOURCE_KEY = "mairui.ssjy_all"
-# docs/plan §0A.6：收盘后五分钟一次。补跑只在当日收盘后、例行开始前。
+# docs/plan.md §0A.6：收盘后五分钟一次。补跑只在当日收盘后、例行开始前。
 START = dt.time(15, 5)
 END = dt.time(17)
 FIELDS = ("p", "o", "h", "l", "yc", "pc", "v", "cje")
@@ -168,6 +168,7 @@ def request_market(
                 c.licence_id == licence,
                 c.endpoint_key == SOURCE_KEY,
                 c.status == "done",
+                c.requester.in_(("market.close", "market.intraday")),
                 c.http_status == 200,
                 c.requested_at >= now - dt.timedelta(days=30),
                 c.finished_at <= now,
@@ -187,24 +188,18 @@ def request_market(
         )
         if not acquired:
             return totals
+        same_day = (c.licence_id == licence) & (c.requested_at >= day_start)
+        failed = (c.status == "failed") & c.mairui_code.is_distinct_from("no_eligible_quote")
+        consumed = ((c.id == attempt) & (c.status != "dropped")) | (
+            (c.requester == "market.close") & (c.status == "done")
+        )
+        unresolved = (c.status == "queued") | c.finished_at.is_(None)
+        cooling = c.finished_at > now - dt.timedelta(seconds=interval)
         used = conn.scalar(
             select(c.id)
             .where(
                 c.endpoint_key == SOURCE_KEY,
-                c.requested_at >= day_start,
-                c.finished_at.is_(None)
-                | (c.finished_at > now - dt.timedelta(seconds=interval))
-                | (
-                    (c.licence_id == licence)
-                    & (
-                        (
-                            (c.status == "failed")
-                            & c.mairui_code.is_distinct_from("no_eligible_quote")
-                        )
-                        | ((c.id == attempt) & (c.status != "dropped"))
-                        | ((c.requester == "market.close") & (c.status == "done"))
-                    )
-                ),
+                unresolved | cooling | (same_day & (failed | consumed)),
             )
             .limit(1)
         )

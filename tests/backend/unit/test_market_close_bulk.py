@@ -300,3 +300,28 @@ def test_bulk_is_accounted_by_existing_egress(world, monkeypatch, tmp_path):  # 
     assert arrived == [bulk.ENDPOINT] and written == 1
     charges = wire_charges(world)
     assert charges["provider"] == charges[f"licence:{LICENCE}"] == (1, 1)
+
+
+def test_midnight_does_not_release_unresolved_bulk(world, monkeypatch, tmp_path):  # noqa: F811
+    allow_bulk(world.engine)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    with world.engine.begin() as conn:
+        conn.execute(
+            ingest_request_log.insert().values(
+                licence_id=LICENCE,
+                endpoint_key=bulk.SOURCE_KEY,
+                requester="market.close",
+                priority="P0",
+                status="queued",
+                requested_at=CLOSE - dt.timedelta(days=1),
+            )
+        )
+    assert not bulk.request_market(
+        Settings(realtime_quotes_source="mairui"),
+        world.engine,
+        OWNER,
+        clock=lambda: CLOSE,
+        upstream=lambda *_: pytest.fail("unresolved bulk attempt"),
+    )
