@@ -109,8 +109,7 @@ def _daily_amount_basis(
     ).scalar_one_or_none()
     if source != "mairui":
         return source == "fake", {}
-    # daily-bars-source §1: the normalized daily adapter supplies amount in CNY.
-    # prepare checked the matching instrument's unit; catalogue labels alone cannot attest it.
+    # This identifies the normalized observation used for display (daily-bars-source §1).
     return True, {
         "source": source,
         "field": "market.daily_bars.amount",
@@ -349,7 +348,9 @@ def collect(
                 basis = data["amount_basis"]
                 unit = data["raw"]["amount_unit"]
                 at = instant(basis["first_seen_at"])
-            elif key != "f.rsi14" and value is not None:
+            # F19's observation identifies the amount, but carries no endpoint-,
+            # market- and version-scoped verification of the upstream unit.
+            if key != "f.rsi14" and value is not None:
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)

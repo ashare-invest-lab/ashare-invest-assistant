@@ -228,13 +228,16 @@ def report_amount(body: dict[str, Any], code: str) -> tuple[Any, Any, list[str]]
     return stock["amount"], evidence["value"], gaps
 
 
-def test_report_amount_unit_needs_the_matching_daily_source(world: Connection) -> None:
-    # Both instruments carry identical CNY metadata. Only the licensed, normalized
-    # adapter row corroborates a production amount. A synthetic source stays pending.
+@pytest.mark.parametrize("amount", [Decimal("0.0000"), Decimal("1234.5600")])
+def test_report_normalized_amount_without_scoped_unit_evidence(
+    world: Connection, amount: Decimal
+) -> None:
+    # Both sources carry the target unit. The licensed observation supports display,
+    # but neither observation identifies a verified endpoint/market/version scope.
     world.execute(
         update(daily_bars)
         .where(daily_bars.c.code == CODES[0])
-        .values(amount=0, fetched_at=at(17, 30))
+        .values(amount=amount, fetched_at=at(17, 30))
     )
     world.execute(
         update(daily_bars)
@@ -243,7 +246,12 @@ def test_report_amount_unit_needs_the_matching_daily_source(world: Connection) -
     )
     analyzed_report_source(world)
     body = report_body(world)
-    assert report_amount(body, CODES[0]) == ("0.0000", "0.0000", [])
+    header, value, gaps = report_amount(body, CODES[0])
+    assert (header, value) == (str(amount), str(amount))
+    evidence = next(e for e in body["evidence"] if e["id"] == CODES[0] + ":dimension:f.amount")
+    assert evidence["unit"] == "CNY"
+    assert len(gaps) == 1
+    assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
     header, value, gaps = report_amount(body, CODES[1])
     assert header is None
     assert Decimal(value) == Decimal("1234.56")
@@ -272,7 +280,10 @@ def test_new_report_rechecks_licence_and_preserves_archive(
     source = world.execute(frozen).one()
     first_id = service.build(world, OWNER, DAY, at(17, 45))
     first = stored_report_body(world, first_id)
-    assert report_amount(first, CODES[0]) == ("1234.5600", "1234.5600", [])
+    header, value, gaps = report_amount(first, CODES[0])
+    assert (header, value) == ("1234.5600", "1234.5600")
+    assert len(gaps) == 1
+    assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
     if operation == "hold":
         licences.hold(world, OWNER)
     else:
