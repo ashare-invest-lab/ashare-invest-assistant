@@ -23,6 +23,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from alembic.script import ScriptDirectory
+import sqlalchemy as sa
 from sqlalchemy import CheckConstraint, MetaData, Table
 from sqlalchemy.dialects.postgresql import dialect
 from sqlalchemy.schema import CreateTable
@@ -603,7 +604,72 @@ def test_migration_matches_metadata(monkeypatch):
 
     monkeypatch.setattr(migration.op, "create_table", create)
     migration.upgrade()
+    historical = Table(
+        "ex_rights_events",
+        MetaData(naming_convention=NAMING_CONVENTION),
+        sa.Column("code", sa.Text(), nullable=False),
+        sa.Column("ex_date", sa.Date(), nullable=False),
+        sa.Column("cash_per_share", sa.Numeric(20, 6), nullable=False),
+        sa.Column("rights_price", sa.Numeric(20, 6), nullable=False),
+        sa.Column("bonus_ratio", sa.Numeric(20, 6), nullable=False),
+        sa.Column("rights_ratio", sa.Numeric(20, 6), nullable=False),
+        sa.Column("source", sa.Text(), nullable=False),
+        sa.Column("snapshot_sha256", sa.Text(), nullable=False),
+        sa.Column("registered_at", sa.DateTime(timezone=True), nullable=False,
+                  server_default=sa.text("now()")),
+        sa.PrimaryKeyConstraint("code", "ex_date", "snapshot_sha256"),
+        sa.CheckConstraint("source IN ('tdx_gbbq')", name="source"),
+        sa.CheckConstraint("snapshot_sha256 ~ '^[0-9a-f]{64}$'", name="snapshot_sha256_hex"),
+        schema="market",
+    )
     for actual, expected in zip(tables, (ex_rights_events, minute_file_catalog), strict=True):
+        if actual.name == "ex_rights_events":
+            # 0036 stays frozen. The 0052 model may add only licensed JNFH
+            # provenance, but every historical column, default, PK and check stays.
+            assert str(CreateTable(actual).compile(dialect=dialect())) == str(
+                CreateTable(historical).compile(dialect=dialect())
+            )
+            allowed_new = {"announced_on", "source_licence_id", "raw_payload_id"}
+            assert set(expected.c.keys()) - set(historical.c.keys()) <= allowed_new
+            assert tuple(expected.primary_key.columns.keys()) == tuple(
+                historical.primary_key.columns.keys()
+            )
+            for column in historical.c:
+                current = expected.c[column.name]
+                assert column.type.compile(dialect=dialect()) == current.type.compile(
+                    dialect=dialect()
+                )
+                assert column.nullable is current.nullable is False
+                assert (
+                    None if column.server_default is None else
+                    getattr(column.server_default.arg, "text", None)
+                    or str(column.server_default.arg)
+                ) == (
+                    None if current.server_default is None else
+                    getattr(current.server_default.arg, "text", None)
+                    or str(current.server_default.arg)
+                )
+            expected_checks = {
+                c.name: str(c.sqltext)
+                for c in expected.constraints
+                if isinstance(c, CheckConstraint)
+            }
+            assert expected_checks["ck_ex_rights_events_source"] == (
+                "source IN ('tdx_gbbq', 'mairui_jnfh')"
+            )
+            assert expected_checks["ck_ex_rights_events_snapshot_sha256_hex"] == (
+                "snapshot_sha256 ~ '^[0-9a-f]{64}$'"
+            )
+            assert expected_checks["ck_ex_rights_events_jnfh_provenance"] == (
+                "source <> 'mairui_jnfh' OR (announced_on IS NOT NULL AND "
+                "source_licence_id IS NOT NULL AND raw_payload_id IS NOT NULL)"
+            )
+            assert set(expected_checks) == {
+                "ck_ex_rights_events_source",
+                "ck_ex_rights_events_snapshot_sha256_hex",
+                "ck_ex_rights_events_jnfh_provenance",
+            }
+            continue
         assert str(CreateTable(actual).compile(dialect=dialect())) == str(
             CreateTable(expected).compile(dialect=dialect())
         )
