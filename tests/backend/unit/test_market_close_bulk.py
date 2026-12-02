@@ -1,0 +1,302 @@
+"""Day-close snapshots go through the owned scheduler and an isolated database."""
+
+import datetime as dt
+from decimal import Decimal
+
+import pytest
+from app.config import Settings
+from app.db.tables.market import quotes_snapshot
+from app.db.tables.ops import ingest_request_log
+from app.marketdata import realtime_close as bulk
+from app.marketdata import realtime_collect as rt
+from sqlalchemy import select
+
+from tests.backend.unit.test_daily_bars_gapfill import CODES, LICENCE, NOW, OWNER, world  # noqa: F401
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+CLOSE = NOW.replace(hour=15, minute=5)
+QUOTE = dict(
+    dm=CODES[0],
+    t=CLOSE.replace(minute=1).isoformat(),
+    p=10,
+    pc=2,
+    v=7,
+    cje=7000,
+    h=11,
+    l=9,
+)
+
+
+def allow_bulk(engine):
+    previous = CLOSE - dt.timedelta(days=1)
+    with engine.begin() as conn:
+        conn.execute(
+            ingest_request_log.insert().values(
+                licence_id=LICENCE,
+                endpoint_key=bulk.SOURCE_KEY,
+                priority="P0",
+                requested_at=previous,
+                finished_at=previous,
+                status="done",
+                http_status=200,
+                requester="market.close",
+            )
+        )
+
+
+def test_only_same_session_unique_quotes_with_verified_size():
+    rows, counts = bulk.validated_rows(
+        CODES,
+        [
+            QUOTE,
+            dict(QUOTE, dm=CODES[1], v=700),
+            dict(QUOTE, dm=CODES[2], t=(CLOSE - dt.timedelta(days=1)).isoformat()),
+            dict(QUOTE, dm=CODES[3]),
+            dict(QUOTE, dm=CODES[3]),
+            dict(QUOTE, dm=CODES[4], t=(CLOSE + dt.timedelta(seconds=1)).isoformat()),
+        ],
+        LICENCE,
+        CLOSE,
+    )
+    assert counts["outside_window"] == 2
+    assert counts["duplicate"] == 1
+    assert len(rows) == 2 and all(row["volume"] == Decimal(700) for row in rows)
+    assert all(row["is_suspended"] is None and row["limit_up"] is None for row in rows)
+
+
+def test_owned_close_persisted_once(world, monkeypatch, tmp_path):  # noqa: F811
+    allow_bulk(world.engine)
+    settings = Settings(realtime_quotes_source="mairui")
+    stop = tmp_path / "STOP"
+    monkeypatch.setattr(rt, "STOP", stop)
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    calls = []
+
+    def send(path, secret):
+        calls.append(path)
+        return 200, [QUOTE, dict(QUOTE, dm=CODES[1], p=0)]
+
+    def take(now=CLOSE):
+        return bulk.request_market(settings, world.engine, OWNER, clock=lambda: now, upstream=send)
+
+    assert not take(CLOSE - dt.timedelta(seconds=1))
+    stop.touch()
+    assert not take()
+    stop.unlink()
+    done = take()
+    assert done["written"] == done["invalid_price"] == 1
+    assert not take(CLOSE + dt.timedelta(minutes=2))
+    assert calls == [bulk.ENDPOINT]
+    with world.engine.connect() as conn:
+        row = conn.execute(select(quotes_snapshot)).one()
+        assert row.source_licence_id == LICENCE
+        assert row.ts == CLOSE.replace(minute=1) and row.fetched_at == CLOSE
+        assert row.price == 10 and row.volume == 700 and row.amount == 7000
+        assert row.payload["endpoint"] == bulk.SOURCE_KEY
+        result = conn.execute(
+            select(ingest_request_log).where(ingest_request_log.c.requested_at == CLOSE)
+        ).one()
+        assert result.status == "done" and result.http_status == 200
+
+
+def test_unconfirmed_attempt_is_not_reissued(world, monkeypatch, tmp_path):  # noqa: F811
+    allow_bulk(world.engine)
+    settings = Settings(realtime_quotes_source="mairui")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+
+    def uncertain(*_):
+        raise TimeoutError
+
+    def take():
+        return bulk.request_market(
+            settings, world.engine, OWNER, clock=lambda: CLOSE, upstream=uncertain
+        )
+
+    with pytest.raises(TimeoutError):
+        take()
+    assert not take()
+    with world.engine.connect() as conn:
+        receipt = conn.execute(
+            select(ingest_request_log).where(ingest_request_log.c.requested_at == CLOSE)
+        ).one()
+        assert receipt.status == "failed" and receipt.http_status is None
+        assert not conn.scalar(select(quotes_snapshot.c.code))
+
+
+def test_bulk_insert_with_generic_prepared_plan(world):  # noqa: F811
+    import uuid
+
+    rows, _ = bulk.validated_rows(CODES, [QUOTE], LICENCE, CLOSE)
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("SET LOCAL plan_cache_mode=force_generic_plan")
+        for i in range(16):
+            r = dict(rows[0], ts=CLOSE + dt.timedelta(seconds=i))
+            assert rt._write_rows(conn, [r], uuid.uuid4()) == 1
+        assert rt._write_rows(conn, [r], uuid.uuid4()) == 0
+
+
+def test_normal_scheduler_keeps_personal_first_and_requires_endpoint_access(
+    world, monkeypatch, tmp_path
+):  # noqa: F811
+    settings = Settings(realtime_quotes_source="mairui")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    seen = []
+    morning = NOW.replace(hour=10, minute=0)
+
+    def run(now):
+        def reply(path, secret):
+            bulk_request = path == bulk.ENDPOINT
+            seen.append("bulk" if bulk_request else "personal")
+            return 200, [dict(QUOTE, t=morning.isoformat() if now < CLOSE else QUOTE["t"])]
+
+        return rt.realtime_quotes_task(
+            settings, engine=world.engine, clock=lambda: now, upstream=reply
+        )
+
+    run(morning)
+    assert seen == ["personal"]
+    allow_bulk(world.engine)
+    for delay in (0, 59, 60, 61):
+        run(morning + dt.timedelta(seconds=delay))
+    assert seen == [
+        "personal",
+        "personal",
+        "bulk",
+        "personal",
+        "personal",
+        "bulk",
+        "personal",
+    ]
+    with world.engine.connect() as conn:
+        rows = conn.execute(select(quotes_snapshot).where(quotes_snapshot.c.ts == morning)).all()
+        assert (
+            len({row.batch_id for row in rows if row.payload.get("endpoint") == bulk.SOURCE_KEY})
+            == 2
+        )
+    for when in [
+        NOW.replace(hour=12),
+        CLOSE.replace(hour=14, minute=58),
+        CLOSE,
+        CLOSE,
+        NOW,
+    ]:
+        run(when)
+    assert seen[-1] == "bulk" and seen.count("bulk") == 3
+
+
+def test_pre_send_busy_can_yield_and_retry_but_response_error_cannot(world, monkeypatch, tmp_path):  # noqa: F811
+    settings = Settings(realtime_quotes_source="mairui")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    allow_bulk(world.engine)
+    sends = []
+
+    def guarded(*_, **kwargs):
+        kwargs["before_send"]()
+        if not sends:
+            sends.append("busy")
+            raise rt.RealtimeCollectionStoppedError("egress_lease_unavailable")
+        sends.append("wire")
+        return 429, {}
+
+    monkeypatch.setattr(rt, "_fetch_with_egress", guarded)
+
+    def take(minutes):
+        return bulk.request_market(
+            settings,
+            world.engine,
+            OWNER,
+            clock=lambda: CLOSE + dt.timedelta(minutes=minutes),
+            upstream=guarded,
+        )
+
+    with pytest.raises(rt.RealtimeCollectionStoppedError, match="lease_unavailable"):
+        take(0)
+    with pytest.raises(rt.RealtimeCollectionStoppedError, match="429"):
+        take(1)
+    assert not take(2) and sends == ["busy", "wire"]
+    with world.engine.connect() as conn:
+        c = ingest_request_log.c
+        assert conn.execute(
+            select(c.status, c.http_status).where(c.requested_at >= CLOSE).order_by(c.requested_at)
+        ).all() == [("dropped", None), ("failed", 429)]
+
+
+def test_invalid_numbers_or_unknown_units_do_not_poison_other_symbols():
+    rows, counts = bulk.validated_rows(
+        CODES,
+        [
+            dict(QUOTE, p="NaN"),
+            dict(QUOTE, dm=CODES[1], t="invalid"),
+            dict(QUOTE, dm=CODES[2], pc=True, o="0" * 60, cje="invalid", l=0, v="-1"),
+            dict(QUOTE, dm=CODES[3], cje=1, p=1, h=2, l=1, v=1),
+        ],
+        LICENCE,
+        CLOSE,
+    )
+    assert counts["invalid_price"] == counts["invalid_time"] == 1
+    assert len(rows) == 2 and all(row["volume"] is None for row in rows)
+    assert rows[0]["pct_change"] is rows[0]["amount"] is None
+
+
+def test_open_with_only_auction_quotes_waits_for_a_new_slot(world, monkeypatch, tmp_path):  # noqa: F811
+    settings = Settings(realtime_quotes_source="mairui")
+    allow_bulk(world.engine)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    opening = NOW.replace(hour=9, minute=30)
+    sent = []
+
+    def take(delay):
+        def reply(*_):
+            sent.append(delay)
+            ts = opening.replace(minute=25) if delay == 0 else opening
+            return 200, [dict(QUOTE, t=ts.isoformat())]
+
+        return bulk.request_market(
+            settings,
+            world.engine,
+            OWNER,
+            clock=lambda: opening + dt.timedelta(seconds=delay),
+            upstream=reply,
+        )
+
+    assert take(0)["outside_window"] == 1
+    assert not take(59)
+    assert take(60)["written"] == 1
+    assert sent == [0, 60]
+
+
+def test_bulk_is_accounted_by_existing_egress(world, monkeypatch, tmp_path):  # noqa: F811
+    from app.ingest import runtime
+
+    from tests.backend.unit.test_daily_bars_gapfill import wire_charges
+
+    allow_bulk(world.engine)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setattr(rt, "get_ingest_core", runtime.get_ingest_core)
+    monkeypatch.setenv("MAIRUI_MODE", "live")
+    arrived = []
+
+    def receive(path, _):
+        arrived.append(path)
+        return 200, [QUOTE]
+
+    written = rt.realtime_quotes_task(
+        Settings(realtime_quotes_source="mairui"),
+        engine=world.engine,
+        clock=lambda: CLOSE,
+        upstream=receive,
+        secret_loader=lambda *_: "fictional-test-placeholder",
+    )
+    assert arrived == [bulk.ENDPOINT] and written == 1
+    charges = wire_charges(world)
+    assert charges["provider"] == charges[f"licence:{LICENCE}"] == (1, 1)
