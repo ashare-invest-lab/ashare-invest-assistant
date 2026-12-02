@@ -23,14 +23,15 @@ def test_evidence_rows_are_fixed_and_deduplicated(c2_world):  # noqa: F811
             "end": "2026-11-19"}
     observe("pre_send", {**base, "reason": "rejected"})
     observe("wire", {**base, "http_status": None})
-    observe("response", {**base, "http_status": 200, "classification": "ok"})
-    observe("settled", {**base, "http_status": 200, "classification": "ok"})
-    observe("response", {**base, "http_status": 200, "classification": "ok"})
+    observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 5})
+    observe("settled", {**base})
+    observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 5})
+    observe("wire", {**base, "http_status": None})
     with engine.connect() as conn:
         rows = conn.execute(select(ingest_request_log).order_by(ingest_request_log.c.requested_at)).mappings().all()
-    assert len(rows) == 4
-    assert [row["status"] for row in rows] == ["dropped", "queued", "done", "queued"]
-    assert all(row["endpoint_key"] == base["path"] for row in rows)
+    assert len(rows) == 2
+    assert [row["status"] for row in rows] == ["dropped", "done"]
+    assert all(row["endpoint_key"] == "daily_bars.history" for row in rows)
     assert all("999991.SH" in row["dedup_key"] for row in rows)
 
 

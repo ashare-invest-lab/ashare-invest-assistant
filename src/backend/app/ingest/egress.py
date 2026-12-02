@@ -781,6 +781,8 @@ def mairui_get(
         except Exception as exc:
             raise _BeforeRequestError from exc
 
+    wire_started = False
+    wire_started_at: float | None = None
     try:
         limited = False
         try:
@@ -800,7 +802,10 @@ def mairui_get(
                 except Exception as exc:
                     raise _BeforeRequestError from exc
                 def at_wire() -> None:
+                    nonlocal wire_started, wire_started_at
                     final_check()
+                    wire_started = True
+                    wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
 
                 if transport is _https_get:
@@ -822,6 +827,10 @@ def mairui_get(
             observe_transport("response", {
                 "path": path, "http_status": status_code or None,
                 "mairui_code": business_code, "classification": signal.value,
+                "latency_ms": (
+                    int((time.monotonic() - wire_started_at) * 1000)
+                    if wire_started_at is not None else None
+                ),
             })
             limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
         finally:
@@ -839,6 +848,12 @@ def mairui_get(
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
+        if wire_started:
+            observe_transport("error", {
+                "path": path,
+                "token": str(exc) if isinstance(exc, WireNetworkError)
+                else "transport_or_egress_failed_no_retry",
+            })
         _settle_failed_call(core, dispatched, clock, verify=verify)
         if persist_network_backoff and not verify and isinstance(
             exc, (WireNetworkError, OSError, http.client.HTTPException)
@@ -886,8 +901,5 @@ def mairui_get(
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
         _persist_pause(engine, core, licence_id, user_id, signal, recognized)
-    observe_transport("settled", {
-        "path": path, "http_status": status_code or None,
-        "classification": signal.value,
-    })
+    observe_transport("settled", {"path": path})
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)

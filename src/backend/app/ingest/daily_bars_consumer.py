@@ -278,40 +278,64 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
 
 def _transport_evidence(engine: Engine, item_id: uuid.UUID, item: RowMapping,
                         audit: dict[str, object]) -> Callable[[str, dict[str, object]], None]:
-    """Append fixed transport evidence; failures are audit-only and never resend."""
+    """Keep one lifecycle row per attempt; evidence failures never retry or resend."""
     def observe(phase: str, data: dict[str, object]) -> None:
-        status = {
-            "pre_send": "dropped",
-            "wire": "queued",
-            "response": "done" if data.get("classification") == "ok" else "failed",
-            "settled": "queued",
-        }.get(phase)
-        if status is None:
-            return
         page = f"{data.get('code')}:{data.get('start')}:{data.get('end')}"
         attempt = int(audit.get("reserved", 0) or 0)
-        dedup = f"fm1119:{item_id}:{page}:{attempt}:{phase}"
+        base = f"fm1119:{item_id}:{page}:{attempt}"
+        now = dt.datetime.now(dt.UTC)
         try:
             with engine.begin() as conn:
-                if conn.scalar(select(ingest_request_log.c.id).where(
-                    ingest_request_log.c.dedup_key == dedup
-                ).limit(1)) is not None:
+                if phase == "pre_send":
+                    dedup = base + ":pre_send"
+                    if conn.scalar(select(ingest_request_log.c.id).where(
+                        ingest_request_log.c.dedup_key == dedup
+                    ).limit(1)) is None:
+                        conn.execute(insert(ingest_request_log).values(
+                            requester="ingest", priority=str(item.get("priority", "P1")),
+                            dataset="daily_bars", endpoint_key="daily_bars.history",
+                            symbols_count=1, dedup_key=dedup, status="dropped",
+                            licence_id=item.get("source_licence_id"),
+                        ))
                     return
-                conn.execute(insert(ingest_request_log).values(
-                    requester="ingest", priority=str(item.get("priority", "P1")),
-                    dataset="daily_bars", endpoint_key=str(data.get("path", "")),
-                    symbols_count=1, dedup_key=dedup, status=status,
-                    http_status=data.get("http_status"),
-                    mairui_code=data.get("mairui_code"),
-                    licence_id=item.get("source_licence_id"),
-                    finished_at=(
-                        dt.datetime.now(dt.UTC)
-                        if phase in {"response", "settled"} else None
-                    ),
-                ))
+                row = conn.execute(select(ingest_request_log.c.id).where(
+                    ingest_request_log.c.dedup_key == base
+                ).limit(1)).scalar_one_or_none()
+                if phase == "wire":
+                    if row is None:
+                        conn.execute(insert(ingest_request_log).values(
+                            requester="ingest", priority=str(item.get("priority", "P1")),
+                            dataset="daily_bars", endpoint_key="daily_bars.history",
+                            symbols_count=1, dedup_key=base, status="queued",
+                            licence_id=item.get("source_licence_id"),
+                        ))
+                    return
+                if row is None:
+                    return
+                if phase == "error":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row
+                    ).values(status="failed", http_status=None,
+                             mairui_code=str(data.get("token", "uncertain_result")),
+                             finished_at=now))
+                elif phase == "response":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row
+                    ).values(
+                        status="done" if data.get("classification") == "ok" else "failed",
+                        http_status=data.get("http_status"),
+                        mairui_code=data.get("mairui_code"),
+                        latency_ms=data.get("latency_ms"),
+                        finished_at=now,
+                    ))
+                elif phase == "settled":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row
+                    ).values(finished_at=now))
         except Exception:  # noqa: BLE001 - evidence write must never change delivery
             log.warning("daily-bars transport evidence write failed", exc_info=False)
     return observe
+
 
 def process(
     engine: Engine,
