@@ -356,6 +356,9 @@ trading_calendar = Table(
     metadata,
     Column("date", Date, primary_key=True),
     Column("is_open", Boolean, nullable=False),
+    txt("source"),  # mairui / reference / NULL for legacy rows
+    ts("first_seen_at"),
+    ts("fetched_at"),
     schema=MARKET,
 )
 

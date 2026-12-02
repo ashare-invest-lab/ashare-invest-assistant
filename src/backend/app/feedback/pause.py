@@ -121,7 +121,10 @@ def pause_until(
 
 
 def _calendar(conn: Connection) -> dict[dt.date, bool]:
-    return {r.date: r.is_open for r in conn.execute(select(trading_calendar))}
+    return {
+        r.date: r.is_open
+        for r in conn.execute(select(trading_calendar.c.date, trading_calendar.c.is_open))
+    }
 
 
 def _locked(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID) -> tuple[Row[Any], Row[Any]]:
