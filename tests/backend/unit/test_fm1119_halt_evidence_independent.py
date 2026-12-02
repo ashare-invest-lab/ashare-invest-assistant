@@ -134,3 +134,14 @@ def test_halted_resumed_page_does_not_send_again(wire_world, monkeypatch):  # no
     again = c2.process(world, row["id"], transport=bars.MairuiDailyBarsSource(
         secret_loader=lambda *_: "synthetic"))
     assert len(calls) == 1 and again in {"halted", "noop"}
+
+
+def test_unknown_wire_text_is_normalized(wire_world, monkeypatch):  # noqa: F811
+    world = wire_world
+    def fake_egress(**kwargs):
+        kwargs["before_send"]()
+        raise egress.WireNetworkError("arbitrary transport text")
+    outcome, row = _run_first_page(world, monkeypatch, fake_egress)
+    assert outcome == "halted"
+    assert row["stats"]["response"]["network_result"] == "uncertain_network_result"
+    assert "arbitrary" not in str(row["stats"])
