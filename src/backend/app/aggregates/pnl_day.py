@@ -138,7 +138,7 @@ def read_base_total(
         )
         .exists()
     )
-    assumed = literal_column("""'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb""")
+    assumed: ColumnElement[object] = literal_column("""'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb""")
     local_at = func.timezone("Asia/Shanghai", s.as_of)
     snap = conn.execute(
         live_snapshots(account_id)
