@@ -127,7 +127,7 @@ function StockCard({ s, r, noActiveInstances }: { s: DailyReportStock; r: DailyR
             收盘价 {s.close ?? '—（缺数据）'} · 涨跌幅 {s.change_pct == null ? '—（缺数据）' : `${signed(s.change_pct)}%`}
           </span>
         </span>
-        <span className="small">六维与建议归档 <DataStatusTag status={s.data_status} /></span>
+        <span className="small">本卡归档状态 <DataStatusTag status={s.data_status} /></span>
         {s.max_risk_level ? <Tag color={tagOf(RISK_LEVEL, s.max_risk_level).color}>风险 {tagOf(RISK_LEVEL, s.max_risk_level).text}</Tag> : null}
         {s.suggestion ? <ConsensusBadge status={s.suggestion.consensus} /> : null}
       </div>

@@ -57,9 +57,13 @@ async function mount(snapshot: DailyReport) {
   return within(await screen.findByRole('region', { name: /^逐股卡片/ }));
 }
 
-it('区分当日归档行情、六维与建议归档状态，以及没有前复权收盘价证据', async () => {
+it.each([
+  { status: 'unavailable', label: '不可用' },
+  { status: 'partial', label: '部分缺失' },
+] as const)('同一张合成卡的 $status 只说明整卡归档状态', async ({ status, label }) => {
   const cards = await mount(report([stock({
-    close: '12.3400', change_pct: '0.00', analysis_snapshot_id: '00000000-0000-4000-8000-000000000012',
+    close: '12.0000', change_pct: '0.00', data_status: status,
+    analysis_snapshot_id: '00000000-0000-4000-8000-000000000012',
     dimensions: ENUMS.dimension.map((dimension) => ({
       dimension, data_status: 'unavailable', data_as_of: null, facts: [],
       gaps: dimension === 'technical' ? [QFQ_GAP] : [],
@@ -74,14 +78,19 @@ it('区分当日归档行情、六维与建议归档状态，以及没有前复�
   }));
   const card = within(cards.getByTestId(`stc-${CODE}`));
   const quote = card.getByTestId('stc-close');
-  expect(quote).toHaveTextContent('收盘价 12.3400 · 涨跌幅 0.00%');
-  const dimensions = card.getByTestId(`dimensions-${CODE}`);
-  await userEvent.click(within(dimensions).getByText(/六维事实与缺口/));
-  const qfq = within(dimensions).getByTestId(`dimension-evidence-${QFQ_ID}`);
+  expect(quote).toHaveTextContent('归档行情（未复权） · 收盘价 12.0000 · 涨跌幅 0.00%');
+  expect(card.getByText('本期未归档策略建议')).toBeVisible();
+  const dimensions = within(card.getByTestId(`dimensions-${CODE}`));
+  await userEvent.click(dimensions.getByText(/六维事实与缺口/));
+  for (const dimension of ENUMS.dimension) {
+    const section = within(dimensions.getByTestId(`dimension-${CODE}-${dimension}`));
+    expect(section.getByText('不可用', { exact: true })).toBeVisible();
+    expect(section.getByText(/暂无已知事实/)).toBeVisible();
+  }
+  const qfq = dimensions.getByTestId(`dimension-evidence-${QFQ_ID}`);
   expect(qfq).toBeVisible();
   expect(qfq).toHaveTextContent('f.close_qfq = —（缺数据）');
-  expect(quote, quote.parentElement?.textContent).toHaveTextContent('归档行情（未复权）');
-  expect(card.getByText('六维与建议归档', { exact: false })).toHaveTextContent('六维与建议归档 不可用');
+  expect(quote.parentElement).toHaveTextContent(`本卡归档状态 ${label}`);
 });
 
 it('只有盘后装配缺口时，缺少建议保持未知的实例状态', async () => {
@@ -115,7 +124,7 @@ it('已归档建议无动作时保留建议入口和部分缺失状态', async (
   expect(card.getByRole('link', { name: /查看候选信号卡/ })).toHaveAttribute('href', `/suggestions/${SUGGESTION_ID}`);
   expect(card.getByText('本期未归档策略动作')).toBeVisible();
   expect(card.queryByText(/启用的策略实例|未归档策略建议/)).not.toBeInTheDocument();
-  expect(card.getByText('六维与建议归档', { exact: false })).toHaveTextContent('六维与建议归档 部分缺失');
+  expect(card.getByText('本卡归档状态', { exact: false })).toHaveTextContent('本卡归档状态 部分缺失');
 });
 
 it('已移出行仍显示移出状态及允许保留的当日归档行情', async () => {
