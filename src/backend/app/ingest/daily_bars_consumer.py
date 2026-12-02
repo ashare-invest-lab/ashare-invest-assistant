@@ -638,6 +638,7 @@ def process(
         ) -> tuple[int, DailyBar | DailyBarsResult | None]:
             nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
+            previous_position = last_reserved_position
             if not adapter:
                 reserve()
             try:
@@ -656,9 +657,8 @@ def process(
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
                 }:
-                    # A last pre-send check can yield after the outbox reservation.
-                    # Keep this page in the tail and restore a proven checkpoint if present.
-                    if (last_reserved_position == position[current_page]
+                    # A shared denial may refund only the active page's reservation.
+                    if (previous_position < last_reserved_position == position[current_page]
                             and audit["reserved"] > audit["settled"]):
                         with engine.connect() as conn:
                             if segment_waiting:
