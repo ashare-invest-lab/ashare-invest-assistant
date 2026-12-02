@@ -18,6 +18,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -96,7 +97,7 @@ with engine().connect() as c:
     tx.rollback()
 
 # ---------------------------------------------------------------- m1 持仓 data_status
-CODE = "600951.SH"
+CODE = "689901.SH"
 q(
     "insert into market.securities(code, type, name, exchange, board, listing_status) "
     "values (:c, 'stock', '自检鲜', 'SH', 'main', 'listed') on conflict (code) do nothing",
@@ -111,8 +112,8 @@ q(
 aid = uuid.uuid4()
 q("insert into app.accounts(id, user_id, name) values (:a, :u, 'tb49c')", a=aid, u=uid)
 q(
-    "insert into app.trades(account_id, user_id, security_code, side, quantity, price, trade_date, source, cash_balance_after) "
-    "values (:a, :u, :c, 'buy', 100, 10, date '2026-09-01', 'manual', 1000)",
+    "insert into app.trades(account_id, user_id, security_code, side, quantity, price, trade_date, source, cash_balance_after, traded_at) "
+    "values (:a, :u, :c, 'buy', 100, 10, date '2026-09-01', 'manual', 1000, '2026-09-01 10:00+08')",
     a=aid,
     u=uid,
     c=CODE,
@@ -124,15 +125,38 @@ q(
 )
 
 
+licence = uuid.uuid4()
+q(
+    "insert into app.user_data_licences (id,user_id,status,ciphertext,licence_hmac,seal_key_version,tier) "
+    "values (:id,:uid,'active',:blob,:hash,1,'annual')",
+    id=licence,
+    uid=uid,
+    blob=b"synthetic",
+    hash=uuid.uuid4().bytes,
+)
+
+
 def status_with_bar(day: dt.date) -> tuple[str, str]:
     q("delete from market.daily_bars where code = :c", c=CODE)
     q(
-        "insert into market.daily_bars(code, trade_date, adj_type, close) values (:c, :d, 'none', 11)",
+        "insert into market.daily_bars(code, trade_date, adj_type, open, high, low, close, source, source_licence_id, fetched_at, is_suspended) "
+        "values (:c, :d, 'none', 11, 11, 11, 11, 'mairui', :licence, :stamp, false)",
         c=CODE,
         d=day,
+        licence=licence,
+        stamp=dt.datetime.combine(day, dt.time(17, 10), BJ),
     )
-    with engine().connect() as c:
-        out = build_portfolio(c, [aid])
+
+    class AsOf(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return query_at.astimezone(tz)
+
+    with (
+        engine().connect() as c,
+        patch("app.api.v1.portfolio.dt", SimpleNamespace(**(vars(dt) | {"datetime": AsOf}))),
+    ):
+        out = build_portfolio(c, [aid], owner=uid)
     check(
         len(out["positions"]) == 1 and out["positions"][0]["security_code"] == CODE,
         f"m1：持仓含 {CODE}（{day}）",
@@ -142,6 +166,7 @@ def status_with_bar(day: dt.date) -> tuple[str, str]:
 
 with engine().connect() as c:
     last = latest_close_at(c, dt.datetime.now(BJ)).date()
+query_at = dt.datetime.combine(last, dt.time(17, 11), BJ)
 st_now, gaps_now = status_with_bar(last)
 check(
     st_now == "fresh",
