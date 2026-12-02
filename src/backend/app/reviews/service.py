@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, Row, insert, select, update
 
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.accounts import import_batches, trades
+from app.db.tables.accounts import accounts, import_batches, trades
 from app.db.tables.market import daily_bars, securities
 from app.db.tables.research import action_plans, plan_versions
 from app.db.tables.reviews import data_snapshots, review_versions, reviews
@@ -99,13 +99,14 @@ def _validate_links(
         # source is deliberately not filtered here. The table's source enum has
         # only real-import values. Simulated rows are excluded in the metric
         # projection, where their epistemic type is visible.
-        # Keep plan bindings and voids stable until the snapshot is saved.
+        # Keep both owners, plan bindings and voids stable until the snapshot is saved.
         # A void is a cutoff decision, never a substitute for ownership checks.
         rows = conn.execute(
             select(trades.c.id, trades.c.security_code, trades.c.plan_version_id)
+            .join(accounts, (accounts.c.id == trades.c.account_id) & (accounts.c.user_id == trades.c.user_id))
             .where(trades.c.id.in_(trade_ids), trades.c.user_id == owner)
             .order_by(trades.c.id)
-            .with_for_update(read=True)
+            .with_for_update(read=True, of=[trades, accounts])
         ).all()
         if len(rows) != len(set(trade_ids)):
             raise _bad("trade_ids", "not_owned")

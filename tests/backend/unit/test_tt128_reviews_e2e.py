@@ -193,6 +193,7 @@ def http(pg: Engine, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReq
         "test_timeline_separates_simulated_tracking_from_actual_trade_evidence": ["/api/v1/reviews/{identifier}"],
         "test_import_commit_visibility_and_pit_do_not_make_zero_samples": ["/api/v1/reviews"],
         "test_excluded_trades_are_frozen_per_version": ["/api/v1/reviews"],
+        "test_review_trade_and_account_must_both_be_owned": ["/api/v1/reviews"],
     }[request.node.name]
     missing = next((path for path in required if not any(route.path == path for route in app.routes)), None)
     if missing:
@@ -521,6 +522,9 @@ def test_excluded_trades_are_frozen_per_version(
         assert other.execute(
             select(trades.c.id).where(trades.c.id == first).with_for_update(skip_locked=True)
         ).first() is None
+        assert other.execute(
+            select(accounts.c.id).where(accounts.c.id == account).with_for_update(skip_locked=True)
+        ).first() is None
     with pg.begin() as conn:
         conn.execute(trades.update().where(trades.c.id == first).values(
             voided_at=later, void_reason="synthetic",
@@ -541,3 +545,37 @@ def test_excluded_trades_are_frozen_per_version(
     denied = http.post("/api/v1/reviews", json=body)
     assert denied.status_code == 400 and "not_owned" in denied.text
     assert str(first) not in denied.text and str(second) not in denied.text
+
+
+def test_review_trade_and_account_must_both_be_owned(http: TestClient, pg: Engine) -> None:
+    code = "999992.SH"
+    foreign, other = uuid.uuid4(), uuid.uuid4()
+    first, second, bad = (uuid.uuid4() for _ in range(3))
+    with pg.begin() as conn:
+        conn.execute(insert(securities).values(
+            code=code, type="stock", name="虚构复盘", exchange="SH", listing_status="listed",
+        ))
+        conn.execute(insert(users).values(
+            id=foreign, username="synthetic_review", password_hash="unused", role="user", status="approved",
+        ))
+        conn.execute(insert(accounts).values(id=other, user_id=foreign, name="虚构乙"))
+        _insert_trade(conn, bad, other, code=code)  # Trade claims OWNER, account belongs to foreign.
+        for trade_id in (first, second):
+            own = uuid.uuid4()
+            _insert_account(conn, own)
+            _insert_trade(conn, trade_id, own, code=code)
+    url = "/api/v1/reviews"
+    body = _body(security_code=code, trade_ids=[str(first), str(second)])
+    ok = http.post(url, json=body)
+    assert ok.status_code == 201
+    path = url + "/" + ok.json()["id"]
+    original = ok.json()["current_version"]
+    assert original["trade_ids"] == body["trade_ids"]
+    for target, args in [(url, body), (path + "/versions", {**body, "base_version_no": 1})]:
+        denied = http.post(target, json={**args, "trade_ids": [str(first), str(bad)]})
+        assert denied.status_code == 400
+        assert denied.json()["error"]["details"]["fields"] == [{"field": "trade_ids", "issue": "not_owned"}]
+        assert str(bad) not in denied.text
+        assert str(other) not in denied.text
+    assert http.get(path).json()["current_version"] == original
+    assert len(http.get(path + "/versions").json()["items"]) == 1
