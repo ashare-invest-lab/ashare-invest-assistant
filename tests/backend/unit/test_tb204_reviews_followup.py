@@ -7,6 +7,7 @@ import uuid
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 from app.reviews import service
 from app.reviews.metrics import period_pending, period_pending_state, project_metrics
@@ -401,12 +402,11 @@ def test_c_complete_sources_stay_unpublished_until_outcome_metric_contract_is_fi
             ),
         )
     ]
-    monkeypatch.setattr(
-        service,
-        "_benchmark_and_drawdowns",
-        lambda *_args: ([Decimal(2)], [Decimal(-3)], [Decimal(8)], at),
-    )
-    metrics, _, _, metric_gaps = service._compute_outcome_metrics(
+    market = Mock(return_value=([Decimal(2)], [Decimal(-3)], [Decimal(8)], at))
+    returns = Mock(wraps=service._fifo_holding)
+    monkeypatch.setattr(service, "_benchmark_and_drawdowns", market)
+    monkeypatch.setattr(service, "_fifo_holding", returns)
+    metrics, evidence, data_as_of, metric_gaps = service._compute_outcome_metrics(
         TradeConnection(rows),
         OWNER,
         dt.date(2026, 1, 1),
@@ -414,6 +414,10 @@ def test_c_complete_sources_stay_unpublished_until_outcome_metric_contract_is_fi
         [r.id for r in rows],
         at,
     )
+    assert data_as_of == rows[-1].created_at
+    assert {item["id"] for item in evidence} == {"trade:" + str(r.id) for r in rows}
+    market.assert_not_called()
+    returns.assert_not_called()
     for name in ("holding_return", "benchmark_return", "excess_return", "max_drawdown"):
         assert metrics[name]["value"] is None
         assert metrics[name]["n"] == 0

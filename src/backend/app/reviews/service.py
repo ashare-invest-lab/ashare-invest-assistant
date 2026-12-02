@@ -520,21 +520,28 @@ def _compute_outcome_metrics(
     window = f"{start.isoformat()}/{end.isoformat()}"
     rows = _trade_rows(conn, owner, trade_ids)
     batch_committed_at, unproven_imports = _batch_commitments(conn, owner, rows)
+    visible_rows, data_as_of = _visible_trade_rows(
+        rows,
+        calculation_as_of,
+        start,
+        end,
+        batch_committed_at=batch_committed_at,
+    )
+    evidence: list[dict[str, Any]] = []
+    for row in visible_rows:
+        item = _trade_evidence(row, committed_at=batch_committed_at.get(row.id))
+        if item is not None:
+            evidence.append(item)
+    metric_gaps: dict[str, list[str]] = {}
+    if unproven_imports:
+        metric_gaps["trades.import_commit_unproven"] = ["no_source"]
+    if not OUTCOME_METRICS_ENABLED:
+        # Unused market rows must not advance the frozen trade evidence cutoff.
+        metric_gaps.update({name: ["no_source"] for name in METRIC_NAMES})
+        return empty_metrics(start, end), evidence, data_as_of, metric_gaps
+
     pending = period_pending_state(end, now=calculation_as_of, conn=conn)[0]
-    holding, _, _, _, data_as_of, has_open_positions = _observations(
-        rows,
-        calculation_as_of,
-        start,
-        end,
-        batch_committed_at=batch_committed_at,
-    )
-    visible_rows, _ = _visible_trade_rows(
-        rows,
-        calculation_as_of,
-        start,
-        end,
-        batch_committed_at=batch_committed_at,
-    )
+    holding, has_open_positions = _fifo_holding(visible_rows)
     pairs = _closed_trade_observations(visible_rows)
     benchmark, drawdowns, excess, market_as_of = _benchmark_and_drawdowns(
         conn, pairs, calculation_as_of
@@ -546,7 +553,6 @@ def _compute_outcome_metrics(
         "benchmark_return": _metric("benchmark_return", window, benchmark),
         "max_drawdown": _metric("max_drawdown", window, drawdowns),
     }
-    metric_gaps: dict[str, list[str]] = {}
     if not holding:
         metric_gaps["holding_return"] = [
             "user_input_missing" if has_open_positions else "no_source"
@@ -558,26 +564,13 @@ def _compute_outcome_metrics(
     else:
         metrics["excess_return"] = _metric("excess_return", window, [])
         metric_gaps["excess_return"] = ["no_source"]
-    evidence: list[dict[str, Any]] = []
-    for row in visible_rows:
-        item = _trade_evidence(row, committed_at=batch_committed_at.get(row.id))
-        if item is not None:
-            evidence.append(item)
     if not benchmark:
         metric_gaps["benchmark_return"] = ["no_source"]
     if not drawdowns:
         metric_gaps["max_drawdown"] = ["no_source"]
-    if not OUTCOME_METRICS_ENABLED:
-        for name in ("holding_return", "benchmark_return", "excess_return", "max_drawdown"):
-            metrics[name]["value"] = None
-            metrics[name]["n"] = 0
-            metrics[name]["small_sample"] = True
-            metric_gaps[name] = ["no_source"]
     if pending:
         for name in METRIC_NAMES:
             metric_gaps[name] = ["no_source"]
-    if unproven_imports:
-        metric_gaps["trades.import_commit_unproven"] = ["no_source"]
     return metrics, evidence, data_as_of, metric_gaps
 
 
