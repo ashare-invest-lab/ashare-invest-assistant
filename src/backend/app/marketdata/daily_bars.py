@@ -19,7 +19,13 @@ from sqlalchemy.engine import Connection
 
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account
-from app.bj_offline_volume import _BJ, _QUALIFIED_RE, _bj_write_unconfirmed, qualified_code
+from app.bj_offline_volume import (
+    _BJ,
+    _QUALIFIED_RE,
+    _bj_write_unconfirmed,
+    has_reviewed_bj_volume,
+    qualified_code,
+)
 from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import (
@@ -364,9 +370,9 @@ def daily_bar_write_allowed(code: str, *, licence_update: bool = False) -> bool:
     ):
         raise ValueError("qualified_code_invalid")
     # licence 迁移完成前，即使本进程已确认量单位，也不允许 BJ 元数据 UPDATE。
-    return not (licence_update and code.endswith(".BJ")) and not _bj_write_unconfirmed(
-        {"code": code}
-    )
+    if licence_update and code.endswith(".BJ"):
+        return False
+    return has_reviewed_bj_volume(code) or not _bj_write_unconfirmed({"code": code})
 
 
 def upsert_daily_bars(

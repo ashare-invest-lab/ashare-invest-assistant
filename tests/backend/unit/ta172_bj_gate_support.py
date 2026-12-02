@@ -15,11 +15,13 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from app.ingest.tdx_local import DAY_LAYOUT
 from sqlalchemy.dialects.postgresql import dialect
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -80,6 +82,26 @@ def pairs(scenario="valid"):
         for pair in result:
             pair["mairui"]["t"] += f" {time}"
     return result
+
+
+def reviewed_volume_files(tmp_path, codes, day=DAY, *, lots="1", shares=100):
+    """Create independently parseable, synthetic JSON/.day and their review list."""
+    directory = tmp_path / "material"
+    directory.mkdir()
+    manifest = tmp_path / "reviewed.json"
+    entries = []
+    for code in codes:
+        mairui = json.dumps([{"t": day.isoformat(), "v": lots, "sf": 0}]).encode("ascii")
+        tdx = DAY_LAYOUT.pack(int(day.strftime("%Y%m%d")), 1000, 1100, 900, 1000, 1000, shares, 0)
+        (directory / f"{code}.json").write_bytes(mairui)
+        (directory / f"bj{code[:6]}.day").write_bytes(tdx)
+        entries.append({
+            "code": code, "endpoint": "/bj/history", "start": day.isoformat(), "end": day.isoformat(),
+            "mairui_sha256": sha256(mairui).hexdigest(), "tdx_sha256": sha256(tdx).hexdigest(),
+        })
+    manifest_doc = {"trade_date": day.isoformat(), "entries": entries}
+    manifest.write_text(json.dumps(manifest_doc), encoding="utf-8")
+    return directory, manifest, manifest_doc
 
 
 def raw(code=BJ):

@@ -1,16 +1,4 @@
-"""可信确认材料最小增量：synthetic / source=fake，绝非生产材料。
-
-契约出处：docs/contracts/daily-bars-source.md，origin/main 当前 f4e3525 上该文件
-blob 与 d02b0ac（docs(T-A180b): §10.12 治理员必改两处与建议 a–d）相同；
-章节「### 10.12 可信确认材料、tb143 SQL 定位与演练链（T-A180）」第 1 条
-「可信确认材料（T-A179 残项 R1）」。本条不在 PR base be/T-B163r3@444dae9 的 docs 中。
-
-raw_bytes 是虚构 JSON/CSV；解析字段仅兼容当前 confirm，不模拟可信解析器。
-隔离哈希清单按代码绑定接口族、请求范围及两侧 sha256，只交 bj_isolated_list。
-现有夹具仅保留清单的代码键，丢弃哈希值；confirm 忽略 raw_bytes。
-因此实绿只证明既有数值/隔离语义；三个 strict xfail 记录可信材料缺口，
-不宣称原始字节或哈希已被实现消费。未来材料 API/夹具落地时须适配此边界。
-"""
+"""Synthetic trusted-material regressions and legacy offline math controls."""
 
 import json
 import socket
@@ -20,22 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
 from app import bj_offline_volume as gate
+from app.bj_volume_evidence import confirm_reviewed_bj_volume
 from app.marketdata import daily_bars as writer
+
+from tests.backend.unit.ta172_bj_gate_support import reviewed_volume_files
 
 DAY = date(2031, 1, 2)
 CODES = tuple(f"9209{i:02d}.BJ" for i in range(20))
-TRUST_CONTRACT_SOURCE = (
-    "docs/contracts/daily-bars-source.md，origin/main 当前 f4e3525 上该文件 blob 与 "
-    "d02b0ac（docs(T-A180b): §10.12 治理员必改两处与建议 a–d）相同；"
-    "章节「### 10.12 可信确认材料、tb143 SQL 定位与演练链（T-A180）」"
-    "第 1 条「可信确认材料（T-A179 残项 R1）」"
-)
-TRUST_PENDING = pytest.mark.xfail(
-    strict=True,
-    raises=pytest.fail.Exception,  # 只容许预期的“应拒绝却未抛错”，不掩盖构造错误。
-)
 
 
 @pytest.fixture(autouse=True)
@@ -112,52 +92,36 @@ def upsert_one():
     return stats
 
 
-@TRUST_PENDING(reason=(
-    "T-B182：只给已解析对加自填 source 应拒绝；"
-    "缺口：confirm 仍接受已解析字段；出处：" + TRUST_CONTRACT_SOURCE
-))
-def test_ta172_parsed_pairs_with_self_filled_source_are_rejected(bj_isolated_list):
-    pairs, manifest = synthetic_material()
-    install_valid_material(bj_isolated_list, pairs, manifest)
-    for pair in pairs:
-        for side in ("mairui", "tdx_local"):
-            del pair[side]["raw_bytes"]
-    # 伪填当前要求的 tdx_local 标签、代码在隔离清单，也不能当可信材料。
-    with pytest.raises(gate.RowReject):
-        gate.confirm_bj_offline_volume_units(pairs)
+def test_ta172_parsed_pairs_with_self_filled_source_are_rejected(tmp_path):
+    root, manifest, _ = reviewed_volume_files(tmp_path, CODES, DAY)
+    pair, _ = synthetic_material()
+    parsed = [{key: value for key, value in row["mairui"].items() if key != "raw_bytes"}
+              for row in pair]
+    (root / f"{CODES[0]}.json").write_text(json.dumps(parsed), encoding="utf-8")
+    with pytest.raises(gate.RowReject, match="hash_mismatch"):
+        confirm_reviewed_bj_volume(root, manifest)
+    assert upsert_one().blocked_bj_unconfirmed == 1
 
 
-@TRUST_PENDING(reason=(
-    "T-B183：sha256 不在清单中应拒绝；"
-    "缺口：现有夹具丢弃哈希，confirm 未校验清单 sha256；出处：" + TRUST_CONTRACT_SOURCE
-))
-def test_ta172_sha256_absent_from_isolated_list_is_rejected(bj_isolated_list):
-    pairs, manifest = synthetic_material()
-    install_valid_material(bj_isolated_list, pairs, manifest)
-    manifest[CODES[0]]["mairui_sha256"] = sha256(b"synthetic absent material").hexdigest()
-    actual = sha256(pairs[0]["mairui"]["raw_bytes"]).hexdigest()
-    assert actual != manifest[CODES[0]]["mairui_sha256"]
-    bj_isolated_list(manifest)  # 代码仍在，只缺对应原始字节的哈希。
-    with pytest.raises(gate.RowReject):
-        gate.confirm_bj_offline_volume_units(pairs)
+def test_ta172_sha256_absent_from_isolated_list_is_rejected(tmp_path):
+    root, manifest, doc = reviewed_volume_files(tmp_path, CODES, DAY)
+    doc["entries"][0]["mairui_sha256"] = sha256(b"synthetic absent material").hexdigest()
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(gate.RowReject, match="hash_mismatch"):
+        confirm_reviewed_bj_volume(root, manifest)
+    assert upsert_one().blocked_bj_unconfirmed == 1
 
 
-@TRUST_PENDING(reason=(
-    "T-B184：字节被改动一位应拒绝；"
-    "缺口：confirm 忽略 raw_bytes，未拒绝字节篡改；出处：" + TRUST_CONTRACT_SOURCE
-))
-def test_ta172_one_bit_flip_in_raw_bytes_is_rejected(bj_isolated_list):
-    pairs, manifest = synthetic_material()
-    install_valid_material(bj_isolated_list, pairs, manifest)
-    original = pairs[0]["mairui"]["raw_bytes"]
-    changed = bytearray(original)
-    index = original.index(b'"v": "1"') + len(b'"v": "')
-    changed[index] ^= 1  # ASCII 1 -> 0；已解析 v 和原清单不动。
-    assert sum((a ^ b).bit_count() for a, b in zip(original, changed)) == 1
-    pairs[0]["mairui"]["raw_bytes"] = bytes(changed)
-    assert sha256(changed).hexdigest() != manifest[CODES[0]]["mairui_sha256"]
-    with pytest.raises(gate.RowReject):
-        gate.confirm_bj_offline_volume_units(pairs)
+def test_ta172_one_bit_flip_in_raw_bytes_is_rejected(tmp_path):
+    root, manifest, _ = reviewed_volume_files(tmp_path, CODES, DAY)
+    sample = root / f"{CODES[0]}.json"
+    changed = bytearray(sample.read_bytes())
+    index = changed.index(b'"v": "1"') + len(b'"v": "')
+    changed[index] ^= 1
+    sample.write_bytes(changed)
+    with pytest.raises(gate.RowReject, match="hash_mismatch"):
+        confirm_reviewed_bj_volume(root, manifest)
+    assert upsert_one().blocked_bj_unconfirmed == 1
 
 
 @pytest.mark.parametrize("tdx_date", ["20310102", "2031-01-02 00:00:00"])
