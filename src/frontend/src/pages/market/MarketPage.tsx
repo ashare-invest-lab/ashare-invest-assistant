@@ -60,6 +60,7 @@ export function MarketPage() {
         </div>
         <div className="mk-side">
           <BreadthPanel m={m} />
+          <IntradayObservationPanel m={m} />
           <RegimePanel m={m} />
         </div>
       </div>
@@ -68,15 +69,33 @@ export function MarketPage() {
   );
 }
 
+function countText(value: number | null | undefined): string {
+  return value == null ? '—' : String(value);
+}
+
+function IntradayObservationPanel({ m }: { m: MarketOverview }) {
+  const observation = m.intraday_observation;
+  if (!observation || m.basis?.mode === 'intraday') return null;
+  const breadth = observation.breadth;
+  return (
+    <section className="panel side-panel" data-testid="market-intraday-observation" aria-label="当日全市场观察">
+      <div className="panel-head"><span className="panel-title">当日全市场观察</span></div>
+      <div className="muted small">沪深京 · 行情时点 <time dateTime={observation.data_as_of}>{fmtTime(observation.data_as_of)}</time></div>
+      <div>已观察 {observation.observed} · 成交 {observation.trading} · 停牌 {countText(observation.suspended)}</div>
+      <div>上涨 {countText(breadth?.up)} · 平盘 {countText(breadth?.flat)} · 下跌 {countText(breadth?.down)}</div>
+      <div>涨停 {countText(breadth?.limit_up)} · 跌停 {countText(breadth?.limit_down)}</div>
+    </section>
+  );
+}
+
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
   const hasRatios = b?.up_ratio !== null && b?.up_ratio !== undefined
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
-  const countText = (value: number | null | undefined) => value === null || value === undefined ? '—' : String(value);
   return (
     <section className="panel side-panel" data-testid="breadth-panel">
-      <div className="panel-head"><span className="panel-title">涨跌分布</span></div>
+      <div className="panel-head"><span className="panel-title">{m.basis?.mode === 'close' ? '正式日线涨跌分布' : '涨跌分布'}</span></div>
       {!b ? <div className="muted small hz-empty">涨跌家数暂不可用</div> : null}
       <div className="breadth">
         {b && hasRatios ? <div className="breadth-bar" aria-label={`上涨 ${countText(b.up)} 家，平盘 ${countText(b.flat)} 家，下跌 ${countText(b.down)} 家`}>

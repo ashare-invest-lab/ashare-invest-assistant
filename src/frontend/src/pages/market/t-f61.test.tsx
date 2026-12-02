@@ -32,6 +32,8 @@ function mount(path: string, body: unknown) {
 }
 const cases: [string, MarketCaseBody, string, boolean, boolean, boolean][] = [
   ['同批', base, '覆盖率：100.0%', false, false, false],
+  ['只差两家', { ...base, basis: { ...basis, mode: 'intraday', eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 } }, '覆盖率：99.96%', true, false, false],
+  ['两位也会进位', { ...base, basis: { ...basis, mode: 'intraday', eligible: 1000001, observed: 1000000, missing: 1 } }, '覆盖率：<100%', true, false, false],
   ['部分批', { ...base, data_status: 'partial', breadth: null, turnover_total: null, basis: { ...basis, observed: 8, missing: 2 }, gaps: [{ key: 'market.breadth', reason: 'no_source', message: '合成：缺两个成员' }] }, '缺失家数：2', true, false, false],
   ['部分缺失', { ...base, basis: { ...basis, observed: null, suspended: null, missing: null } }, '覆盖率：—', false, false, false],
   ['旧收盘', { ...base, data_status: 'stale', basis: { ...basis, observed_date: '2026-10-30', mode: 'close' } }, '观察日期：2026-10-30', false, true, false],
@@ -108,6 +110,27 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel).toHaveTextContent(/下跌\s*—/);
     expect(screen.getByTestId('market-gap-note')).toHaveTextContent('合成：无涨跌停来源');
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
+  });
+
+  it('收盘后分开展示正式覆盖和当日全市场观察', async () => {
+    const dataAsOf = '2026-11-02T15:01:02+08:00';
+    mount(path, {
+      ...base,
+      basis: { ...basis, mode: 'close', eligible: 5, observed: 1, trading: 1, suspended: 1, missing: 3 },
+      breadth: { ...base.breadth!, up: 0, down: 1, flat: 0 },
+      intraday_observation: {
+        data_as_of: dataAsOf, observed: 4, trading: 3, suspended: null,
+        breadth: { ...base.breadth!, up: 2, down: 1, flat: 0, limit_up: null, limit_down: null },
+      },
+    });
+    const observation = await screen.findByTestId('market-intraday-observation');
+    expect(observation).toHaveTextContent('当日全市场观察');
+    expect(observation.querySelector('time')).toHaveAttribute('datetime', dataAsOf);
+    expect(observation).toHaveTextContent('已观察 4 · 成交 3 · 停牌 —');
+    expect(observation).toHaveTextContent('上涨 2 · 平盘 0 · 下跌 1');
+    expect(observation).toHaveTextContent('涨停 — · 跌停 —');
+    expect(screen.getByTestId('market-basis')).toHaveTextContent('收盘已核实比例（含停牌）：40.0%');
+    expect(screen.getByTestId('breadth-panel')).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
   });
 
   it('上涨占比直接采用后端比例，不按计数自算', async () => {
