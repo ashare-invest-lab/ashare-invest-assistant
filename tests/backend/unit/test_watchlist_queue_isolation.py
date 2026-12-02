@@ -151,7 +151,7 @@ def wire_heartbeat(w, monkeypatch, *, isolated: bool):
     settings = SimpleNamespace(
         redis_url="redis://127.0.0.1:6379/0", health_check_timeout_s=1,
         ingest_heartbeat_key="synthetic:hb", ingest_paused_key=w.key,
-        daily_bars_source="mairui", daily_bars_watchlist_isolated=isolated,
+        daily_bars_source="mairui", watchlist_daily_queue_isolation=isolated,
         realtime_quotes_source="off",
         business=SimpleNamespace(ingest=SimpleNamespace(heartbeat=SimpleNamespace(ttl_s=30))),
     )
@@ -184,7 +184,7 @@ def wire_heartbeat(w, monkeypatch, *, isolated: bool):
 def test_heartbeat_isolated_same_and_diff_code_completes_20_days(
     wl_service, monkeypatch, overlap  # noqa: F811
 ):
-    assert Settings(_env_file=None).daily_bars_watchlist_isolated is False
+    assert Settings(_env_file=None).watchlist_daily_queue_isolation is False
     w = wl_service
     grant = fetcher.read_daily_bars_grant(now=NOW, user_id=OWNER)
     settings, sent = wire_heartbeat(w, monkeypatch, isolated=True)
@@ -389,7 +389,7 @@ def test_heartbeat_isolated_fm1119_and_applicable_latches_zero_send(
 
 
 def test_heartbeat_default_false_preserves_generic_policy(wl_service, monkeypatch):  # noqa: F811
-    """Control: daily_bars_watchlist_isolated=False keeps original generic heartbeat policy."""
+    """Control: watchlist_daily_queue_isolation=False keeps original generic heartbeat policy."""
     w = wl_service
     settings, sent = wire_heartbeat(w, monkeypatch, isolated=False)
     with w.engine.begin() as conn:

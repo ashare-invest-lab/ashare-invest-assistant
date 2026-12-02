@@ -256,7 +256,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                     return bool(client.exists(settings.ingest_paused_key))
 
                 allow_history = _history_can_start(settings, engine)
-                if getattr(settings, "daily_bars_watchlist_isolated", False) is True:
+                if getattr(settings, "watchlist_daily_queue_isolation", False) is True:
                     consumed = daily_bars_seam(
                         tick_bars,
                         engine,
