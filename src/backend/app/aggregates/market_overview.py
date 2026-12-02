@@ -8,7 +8,7 @@ from typing import cast
 from zoneinfo import ZoneInfo
 
 from pydantic import ConfigDict
-from sqlalchemy import Connection, DateTime, func, select
+from sqlalchemy import Connection, DateTime, and_, func, or_, select
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
@@ -259,6 +259,7 @@ def _daily_rows(
     as_of: dt.datetime,
     *,
     exact_day: bool,
+    index_codes: tuple[str, ...] = (),
 ) -> list[object]:
     if not codes:
         return []
@@ -268,18 +269,21 @@ def _daily_rows(
         b.adj_type == "none",
         b.source == "mairui",
         b.source_licence_id == licence,
-        b.is_suspended.is_(False),
-        b.close.is_not(None),
-        b.pre_close.is_not(None),
         b.fetched_at <= as_of,
     ]
+    has_prices = and_(b.close.is_not(None), b.pre_close.is_not(None))
     if exact_day:
         statement = select(*b).where(
             *clauses,
+            or_(
+                and_(b.is_suspended.is_(False), has_prices),
+                and_(b.is_suspended.is_(True), b.code.not_in(index_codes)),
+            ),
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
     else:
+        clauses.extend((b.is_suspended.is_(False), has_prices))
         final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
         final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
         is_final = b.fetched_at >= final_at
@@ -426,8 +430,15 @@ def _overview(
     close_mode = local.time() >= FINAL_AFTER or clock.session == MarketSession.NON_TRADING_DAY
     stocks = _stock_rows(conn, clock.trade_date)
     stock_codes = [str(_row_value(row, "code")) for row in stocks]
-    had_stock_universe = bool(stock_codes)
-    index_codes = [card.security_code for card in cards]
+    bj_gate_applied = any(code.endswith(".BJ") for code in stock_codes)
+    if bj_gate_applied:
+        # Choose the batch date from the same eligible exchanges that will be displayed.
+        stock_codes = [code for code in stock_codes if not code.endswith(".BJ")]
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
+            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
+    index_codes = tuple(card.security_code for card in cards)
     codes = tuple(dict.fromkeys((*stock_codes, *index_codes)))
     rows = (
         _daily_rows(
@@ -437,6 +448,7 @@ def _overview(
             clock.trade_date,
             query_as_of,
             exact_day=True,
+            index_codes=index_codes,
         )
         if close_mode
         else (
@@ -453,17 +465,6 @@ def _overview(
         close_mode = True
         rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
         used_previous_close = bool(rows)
-    bj_codes = {code for code in stock_codes if code.endswith(".BJ")}
-    bj_gate_applied = False
-    if bj_codes:
-        # BJ 证据字段未验证。T-A172 §10 可信证据投影未接入此读路径，门闩保持关闭。
-        bj_gate_applied = True
-        rows = [row for row in rows if str(_row_value(row, "code")) not in bj_codes]
-        stock_codes = [code for code in stock_codes if code not in bj_codes]
-        if not any(
-            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
-        ):
-            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
     if not rows:
         gaps.append(_gap("market", "交易日行情全部缺失。"))
     if not rows and not cards and not bj_gate_applied:
@@ -486,11 +487,11 @@ def _overview(
         if any(value is None for value in (card.price, card.change_pct, card.amount, card.t)):
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
     candidate = set(stock_codes)
-    observed = candidate & set(by_code)
+    covered = candidate & set(by_code)
     up = down = flat = trading = suspended = 0
     turnover = Decimal(0)
-    turnover_complete = bool(candidate) and observed == candidate
-    for code in sorted(observed):
+    turnover_complete = bool(candidate) and covered == candidate
+    for code in sorted(covered):
         row = by_code[code]
         price, change, amount, is_suspended, volume = _row_metrics(row, close_mode)
         if is_suspended is None:
@@ -498,12 +499,14 @@ def _overview(
             continue
         if is_suspended is True:
             suspended += 1
-            turnover_complete = False
+            if not close_mode:
+                turnover_complete = False
+            continue
+        if volume is None or volume <= 0:
+            if volume != 0 or amount != 0:
+                turnover_complete = False
             continue
         trading += 1
-        if volume is None or volume <= 0:
-            turnover_complete = False
-            continue
         if change is None:
             turnover_complete = False
             continue
@@ -517,8 +520,10 @@ def _overview(
             turnover_complete = False
         else:
             turnover += amount
+    observed = len(covered) - suspended if close_mode else len(covered)
+    missing = len(candidate) - len(covered)
     denominator = up + down + flat
-    limit_up, limit_down = _limit_counts([by_code[code] for code in sorted(observed)], close_mode)
+    limit_up, limit_down = _limit_counts([by_code[code] for code in sorted(covered)], close_mode)
     breadth = (
         Breadth(
             up=up if denominator else None,
@@ -547,18 +552,18 @@ def _overview(
             observed_date=_observed_date(rows, close_mode) or clock.trade_date,
             mode="close" if close_mode else "intraday",
             eligible=len(candidate),
-            observed=len(observed),
+            observed=observed,
             trading=trading,
             suspended=suspended,
-            missing=len(candidate - observed),
+            missing=missing,
             source="mairui",
         )
-        if rows and (candidate or had_stock_universe)
+        if rows and candidate
         else None
     )
     status = DataStatus.UNAVAILABLE
     if rows:
-        status = DataStatus.PARTIAL if gaps or len(observed) < len(candidate) else DataStatus.FRESH
+        status = DataStatus.PARTIAL if gaps or missing else DataStatus.FRESH
         intraday_times = (
             [stamp for row in rows if (stamp := _row_time(row, False)) is not None]
             if not close_mode
