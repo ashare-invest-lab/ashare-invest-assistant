@@ -30,6 +30,7 @@ from app.db.tables.market import (
     security_listing_status_history,
     trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -564,23 +565,104 @@ def upsert_index_daily_bars(
     licence_id: uuid.UUID,
     receipt_id: uuid.UUID,
     seen_at: dt.datetime,
+    batch_id: uuid.UUID | None = None,
 ) -> tuple[int, int]:
     """Project accepted index bars and retain observed revisions for PIT readers."""
-    from app.marketdata.index_bars import SOURCE, final_at
+    from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, SOURCE, final_at
 
     if seen_at.tzinfo is None:
         raise ValueError("index_seen_at_must_be_aware")
-    if any(
-        bar.code != code or bar.adj_type != "none"
-        or any(value is None for value in (bar.open, bar.high, bar.low, bar.close))
-        for bar in bars
-    ):
-        raise ValueError("invalid_index_daily_bar")
+    for item in bars:
+        open_price, high_price = item.open, item.high
+        low_price, close_price = item.low, item.close
+        if (
+            item.code != code or item.adj_type != "none" or open_price is None
+            or high_price is None or low_price is None or close_price is None
+        ):
+            raise ValueError("invalid_index_daily_bar")
+        if (
+            high_price < max(open_price, close_price, low_price)
+            or low_price > min(open_price, close_price, high_price)
+        ):
+            raise ValueError("invalid_index_daily_bar")
     if conn.scalar(select(securities.c.type).where(securities.c.code == code)) != "index":
         raise ValueError("index_security_identity_unverified")
     eligible = [bar for bar in bars if seen_at >= final_at(bar.trade_date)]
     if not eligible:
         return 0, 0
+
+    payload = raw_payloads.c
+    request = ingest_request_log.c
+    evidence = conn.execute(
+        select(
+            payload.endpoint,
+            payload.status.label("payload_status"),
+            payload.body,
+            payload.fetched_at,
+            payload.batch_id,
+            payload.params_hash,
+            request.licence_id,
+            request.dataset,
+            request.endpoint_key,
+            request.dedup_key,
+            request.status.label("request_status"),
+            request.http_status,
+            request.finished_at,
+        ).join(ingest_request_log, request.id == payload.request_id).where(payload.id == receipt_id)
+    ).mappings().one_or_none()
+    if (
+        evidence is None or evidence.licence_id != licence_id
+        or evidence.dedup_key != evidence.params_hash
+    ):
+        raise ValueError("index_receipt_request_mismatch")
+    if (
+        evidence.endpoint != ENDPOINT or evidence.dataset != DATASET
+        or evidence.endpoint_key != ENDPOINT_KEY
+    ):
+        raise ValueError("index_receipt_endpoint_mismatch")
+    if (
+        evidence.payload_status != "ok" or evidence.request_status != "done"
+        or evidence.http_status != 200
+    ):
+        raise ValueError("index_receipt_not_successful")
+    if (
+        evidence.fetched_at != seen_at or evidence.finished_at is None
+        or evidence.finished_at > seen_at
+    ):
+        raise ValueError("index_receipt_observation_mismatch")
+    if evidence.batch_id != batch_id:
+        raise ValueError("index_receipt_batch_mismatch")
+    if not isinstance(evidence.body, list):
+        raise ValueError("index_receipt_payload_invalid")
+    payload_rows = {}
+    for row in evidence.body:
+        try:
+            day = dt.date.fromisoformat(str(row["t"])) if isinstance(row, dict) else None
+        except (KeyError, TypeError, ValueError):
+            day = None
+        if day is None or day in payload_rows:
+            raise ValueError("index_receipt_payload_invalid")
+        payload_rows[day] = row
+    for item in eligible:
+        row = payload_rows.get(item.trade_date)
+        if row is None:
+            raise ValueError("index_receipt_payload_invalid")
+        identity = row.get("dm")
+        if identity is not None and str(identity).strip().upper() not in (
+            code, code[:6], code.replace(".", "")
+        ):
+            raise ValueError("index_receipt_payload_invalid")
+        try:
+            matches = all(
+                Decimal(str(row[key])) == actual and Decimal(str(row[key])).is_finite()
+                for key, actual in zip(
+                    ("o", "h", "l", "c"), (item.open, item.high, item.low, item.close), strict=True,
+                )
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError("index_receipt_payload_invalid")
 
     conn.execute(
         select(func.pg_advisory_xact_lock(func.hashtextextended(f"index-bars:{code}", 0)))

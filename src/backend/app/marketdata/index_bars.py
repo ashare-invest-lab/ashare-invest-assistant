@@ -18,6 +18,9 @@ from app.db.tables.market import index_daily_bar_versions, trading_calendar
 from app.schemas.enums import MarketRegime
 
 SOURCE = "mairui_index"
+DATASET = "index_daily_bars"
+ENDPOINT = "/hsindex/history/{code}/d/"
+ENDPOINT_KEY = "index_bars.history"
 BENCHMARK = "000300.SH"
 FEATURE = "f.market_regime_idx"
 BEIJING = ZoneInfo("Asia/Shanghai")

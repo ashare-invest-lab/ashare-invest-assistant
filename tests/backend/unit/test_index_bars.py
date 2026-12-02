@@ -20,8 +20,17 @@ from app.db.tables.market import (
     securities,
     trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_bars import DailyBar, upsert_index_daily_bars
-from app.marketdata.index_bars import IndexClose, final_at, market_regime, read_regime
+from app.marketdata.index_bars import (
+    DATASET,
+    ENDPOINT,
+    ENDPOINT_KEY,
+    IndexClose,
+    final_at,
+    market_regime,
+    read_regime,
+)
 from psycopg import sql
 from sqlalchemy import Connection, Engine, create_engine, func, insert, select
 from sqlalchemy.engine import make_url
@@ -31,6 +40,7 @@ DAY = dt.date(2026, 11, 30)
 STAMP = final_at(DAY) + dt.timedelta(minutes=15)
 INDEX, MISSING = "999991.SH", "999992.SH"
 LICENCE, OTHER = uuid.UUID(int=402), uuid.UUID(int=403)
+BATCH = uuid.UUID(int=404)
 DAYS = [
     DAY - dt.timedelta(days=i)
     for i in reversed(range(140))
@@ -93,22 +103,50 @@ def seed(conn: Connection) -> None:
     ])
 
 
-def bar(code: str, price: Decimal) -> DailyBar:
-    return DailyBar(code, DAY, "none", price, price, price, price, None, None, None, False)
+def bar(code: str, price: Decimal, day: dt.date = DAY) -> DailyBar:
+    return DailyBar(code, day, "none", price, price, price, price, None, None, None, False)
 
 
-def receipt(conn: Connection, seen_at: dt.datetime) -> uuid.UUID:
+def payload(day: dt.date, price: Decimal) -> list[dict[str, str]]:
+    return [{"t": str(day), **{key: str(price) for key in "ohlc"}}]
+
+
+def receipt(
+    conn: Connection, seen_at: dt.datetime, body: object, *,
+    endpoint: str = ENDPOINT, status: str = "ok", licence_id: uuid.UUID = LICENCE,
+    request_status: str = "done", http_status: int = 200, dataset: str = DATASET,
+    endpoint_key: str = ENDPOINT_KEY, batch_id: uuid.UUID | None = None,
+    linked: bool = True, matching_params: bool = True,
+) -> uuid.UUID:
     marker = uuid.uuid4().hex
+    request_id = uuid.uuid4() if linked else None
+    if request_id is not None:
+        conn.execute(insert(ingest_request_log).values(
+            id=request_id, requested_at=seen_at, requester="ingest", priority="P2",
+            dataset=dataset, endpoint_key=endpoint_key, symbols_count=1,
+            dedup_key=marker if matching_params else uuid.uuid4().hex,
+            status=request_status, http_status=http_status, licence_id=licence_id,
+            finished_at=seen_at,
+        ))
     return conn.scalar(insert(raw_payloads).values(
-        endpoint="/hsindex/history/{code}/d/", params_hash=marker, body_hash=marker,
-        fetched_at=seen_at, status="ok", body=[],
+        endpoint=endpoint, params_hash=marker, body_hash=marker, fetched_at=seen_at,
+        status=status, body=body, request_id=request_id, batch_id=batch_id,
     ).returning(raw_payloads.c.id))
 
 
-def write(conn: Connection, price: Decimal, seen_at: dt.datetime, *, code: str = INDEX):
+def write(
+    conn: Connection, price: Decimal, seen_at: dt.datetime, *, code: str = INDEX,
+    day: dt.date = DAY, batch_id: uuid.UUID | None = None,
+    receipt_batch_id: uuid.UUID | None = None, body: object | None = None,
+    **receipt_options,
+):
+    raw = receipt(
+        conn, seen_at, payload(day, price) if body is None else body,
+        batch_id=receipt_batch_id, **receipt_options,
+    )
     return upsert_index_daily_bars(
-        conn, [bar(code, price)], code=code, licence_id=LICENCE,
-        receipt_id=receipt(conn, seen_at), seen_at=seen_at,
+        conn, [bar(code, price, day)], code=code, licence_id=LICENCE,
+        receipt_id=raw, seen_at=seen_at, batch_id=batch_id,
     )
 
 
@@ -122,12 +160,12 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
         assert read_regime(conn, LICENCE, DAY, early, code=INDEX).reason == "index_not_final_at_cutoff"
 
         original = STAMP
-        assert write(conn, Decimal(10), original) == (1, 1)
-        assert write(conn, Decimal(10), original) == (0, 0)
+        assert write(conn, Decimal(10), original, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
+        assert write(conn, Decimal(10), original, batch_id=BATCH, receipt_batch_id=BATCH) == (0, 0)
         corrected = original + dt.timedelta(days=1)
-        assert write(conn, Decimal(50), corrected) == (1, 1)
+        assert write(conn, Decimal(50), corrected, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
         restored = corrected + dt.timedelta(days=1)
-        assert write(conn, Decimal(10), restored) == (1, 1)
+        assert write(conn, Decimal(10), restored, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
 
     with engine.connect() as conn:
         revisions = conn.execute(select(index_daily_bar_versions).order_by(
@@ -141,11 +179,66 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
         assert conn.scalar(select(daily_bars.c.close).where(daily_bars.c.source == "mairui_index")) == Decimal(10)
 
     with engine.begin() as conn, pytest.raises(ValueError, match="index_revision_timestamp_conflict"):
-        write(conn, Decimal(40), restored)
+        write(conn, Decimal(40), restored, batch_id=BATCH, receipt_batch_id=BATCH)
     with pytest.raises(RuntimeError, match="retained mairui_index history"):
         command.downgrade(config, "-1")
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
+
+
+def test_receipt_binding_rejects_bad_sources_without_current_regime(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        for n, day in enumerate(DAYS[-46:-1]):
+            assert write(conn, Decimal(100 + n), STAMP, day=day) == (1, 1)
+
+        def current_regime():
+            return read_regime(conn, LICENCE, DAY, STAMP, code=INDEX)
+
+        baseline = current_regime()
+        assert baseline.reason == "missing_current_index_bar"
+        valid = conn.begin_nested()
+        raw = receipt(conn, STAMP, payload(DAY, Decimal(145)))
+        assert upsert_index_daily_bars(
+            conn, [bar(INDEX, Decimal(145))], code=INDEX, licence_id=LICENCE,
+            receipt_id=raw, seen_at=STAMP,
+        ) == (1, 1)
+        assert current_regime().value == "uptrend"
+        assert current_regime().sessions == 46
+        valid.rollback()
+
+        cases = [
+            ("wrong_endpoint", "index_receipt_endpoint_mismatch", {"endpoint": "/synthetic/non-index/"}),
+            ("failed_payload", "index_receipt_not_successful", {"status": "invalid_payload"}),
+            ("failed_request", "index_receipt_not_successful", {"request_status": "failed", "http_status": 500}),
+            ("foreign_licence", "index_receipt_request_mismatch", {"licence_id": OTHER}),
+            ("wrong_dataset", "index_receipt_endpoint_mismatch", {"dataset": "daily_bars"}),
+            ("wrong_endpoint_key", "index_receipt_endpoint_mismatch", {"endpoint_key": "daily_bars.history"}),
+            ("request_params", "index_receipt_request_mismatch", {"matching_params": False}),
+            ("orphan_payload", "index_receipt_request_mismatch", {"linked": False}),
+            ("payload_price", "index_receipt_payload_invalid", {"body": payload(DAY, Decimal(999))}),
+            ("payload_day", "index_receipt_payload_invalid", {"body": payload(DAY - dt.timedelta(days=1), Decimal(145))}),
+            ("batch", "index_receipt_batch_mismatch", {"batch_id": BATCH}),
+        ]
+        for name, message, options in cases:
+            savepoint = conn.begin_nested()
+            body = options.pop("body", payload(DAY, Decimal(145)))
+            raw = receipt(conn, STAMP, body, **options)
+            with pytest.raises(ValueError, match=message):
+                upsert_index_daily_bars(
+                    conn, [bar(INDEX, Decimal(145))], code=INDEX, licence_id=LICENCE,
+                    receipt_id=raw, seen_at=STAMP,
+                )
+            assert not conn.scalar(select(raw_payloads.c.pinned).where(raw_payloads.c.id == raw)), name
+            assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions).where(
+                index_daily_bar_versions.c.trade_date == DAY)) == 0, name
+            assert conn.scalar(select(func.count()).select_from(daily_bars).where(
+                daily_bars.c.trade_date == DAY)) == 0, name
+            observed = current_regime()
+            assert observed.value is None and observed.reason == "missing_current_index_bar", name
+            assert observed.input_hash == baseline.input_hash, name
+            savepoint.rollback()
 
 
 def test_writer_rejects_naive_time_and_unverified_identity(db) -> None:

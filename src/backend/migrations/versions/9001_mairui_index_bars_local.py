@@ -4,7 +4,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "0053"
+revision = "9001"
 down_revision = "0052"
 branch_labels = None
 depends_on = None
@@ -19,6 +19,8 @@ SELECT_NEW = "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local', 'mairu
 def upgrade() -> None:
     op.drop_constraint("ck_daily_bars_source_allowed", DAILY, schema=SCHEMA)
     op.create_check_constraint("source_allowed", DAILY, SELECT_NEW, schema=SCHEMA)
+    op.add_column("raw_payloads", sa.Column("request_id", UUID()), schema=SCHEMA)
+    op.add_column("raw_payloads", sa.Column("batch_id", UUID()), schema=SCHEMA)
     op.create_table(
         VERSIONS,
         sa.Column("code", sa.Text(), nullable=False),
@@ -55,5 +57,7 @@ def downgrade() -> None:
     """)):
         raise RuntimeError("refusing downgrade with retained mairui_index history")
     op.drop_table(VERSIONS, schema=SCHEMA)
+    op.drop_column("raw_payloads", "batch_id", schema=SCHEMA)
+    op.drop_column("raw_payloads", "request_id", schema=SCHEMA)
     op.drop_constraint("ck_daily_bars_source_allowed", DAILY, schema=SCHEMA)
     op.create_check_constraint("source_allowed", DAILY, SELECT_OLD, schema=SCHEMA)

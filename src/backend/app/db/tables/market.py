@@ -919,6 +919,8 @@ raw_payloads = Table(
     txt("status"),
     jsonb("body"),
     txt("body_hash"),
+    uuid_col("request_id"),
+    uuid_col("batch_id"),
     Column("pinned", Boolean, nullable=False, server_default=text("false")),
     schema=MARKET,
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
