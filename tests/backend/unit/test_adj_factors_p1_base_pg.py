@@ -1,15 +1,24 @@
 """S2-1 HFQ writer (upsert_mairui_hfq_bar) and Horizon mairui_jnfh disabled boundary on isolated PG."""
 
+import ast
 import datetime as dt
 import uuid
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars
 from app.db.tables.users import users
 from app.features import horizon_adjust_factors as af
-from app.marketdata.daily_bars import DailyBar, upsert_mairui_hfq_bar
+from app.marketdata import daily_bars as writer
+from app.marketdata.daily_bars import (
+    DailyBar,
+    DailyBarsResult,
+    SourceLicenceUpdate,
+    upsert_daily_bars,
+    upsert_mairui_hfq_bar,
+)
 from sqlalchemy import insert, select
 
 from tests.backend.unit.test_minute_bars_today import block_live_io
@@ -142,7 +151,25 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
         )
         assert after_hfq == before_hfq
 
-        # 8. SQL ON CONFLICT WHERE guard itself blocks foreign overwrite even if pre-SELECT saw no row.
+        # 8. Same-timestamp retransmit is idempotent; same-timestamp different value conflicts (no overwrite).
+        same_stats = upsert_daily_bars(
+            conn, source="mairui", licence_id=LIC_A, fetched_at=T11, hfq_bar=_bar(CODE, Decimal(44))
+        )
+        assert same_stats.unchanged == 1 and same_stats.conflicts == 0
+        assert upsert_mairui_hfq_bar(conn, _bar(CODE, Decimal(44)), licence=LIC_A, seen=T11) == (
+            Decimal(22), Decimal(44),
+        )
+        conflict_stats = upsert_daily_bars(
+            conn, source="mairui", licence_id=LIC_A, fetched_at=T11, hfq_bar=_bar(CODE, Decimal(50))
+        )
+        assert conflict_stats.conflicts == 1 and conflict_stats.issues == (f"daily_bar_conflict:{CODE}:{D12}",)
+        assert upsert_mairui_hfq_bar(conn, _bar(CODE, Decimal(50)), licence=LIC_A, seen=T11) == (None, None)
+        assert conn.scalar(
+            select(daily_bars.c.close)
+            .where(daily_bars.c.code == CODE, daily_bars.c.trade_date == D12, daily_bars.c.adj_type == "hfq")
+        ) == Decimal(44)
+
+        # 9. SQL ON CONFLICT WHERE guard blocks foreign/same-timestamp conflict and allows retransmit under race.
         class _RaceConn:
             def __init__(self, inner) -> None:
                 self._inner, self._calls = inner, 0
@@ -151,6 +178,9 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
                 self._calls += 1
                 if self._calls == 2:
                     class _Empty:
+                        def mappings(self):
+                            return self
+
                         def one_or_none(self):
                             return None
 
@@ -159,6 +189,12 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
 
         assert upsert_mairui_hfq_bar(
             _RaceConn(conn), _bar(CODE, Decimal(52), d16), licence=LIC_B, seen=T12  # type: ignore[arg-type]
+        ) == (None, None)
+        assert upsert_mairui_hfq_bar(
+            _RaceConn(conn), _bar(CODE, Decimal(44)), licence=LIC_A, seen=T11  # type: ignore[arg-type]
+        ) == (Decimal(22), Decimal(44))
+        assert upsert_mairui_hfq_bar(
+            _RaceConn(conn), _bar(CODE, Decimal(55)), licence=LIC_A, seen=T11  # type: ignore[arg-type]
         ) == (None, None)
         after_race = dict(
             conn.execute(
@@ -169,9 +205,39 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
         )
         assert after_race == before_hfq
 
+        # 10. Exclusive parameter validation on upsert_daily_bars(..., hfq_bar=...).
+        b1 = _bar(CODE, Decimal(44))
+        for bad_kwargs, match in (
+            ({"result": DailyBarsResult((b1,)), "source": "mairui", "licence_id": LIC_A, "fetched_at": T11, "hfq_bar": b1}, "exclusive"),
+            ({"source": "fake", "licence_id": LIC_A, "fetched_at": T11, "hfq_bar": b1}, "exclusive"),
+            ({"source": "mairui", "licence_id": LIC_A, "fetched_at": T11, "reconcile_sink": lambda _: None, "hfq_bar": b1}, "exclusive"),
+            ({"source": "mairui", "licence_id": LIC_A, "fetched_at": T11, "source_licence_update": SourceLicenceUpdate((), None, False), "hfq_bar": b1}, "exclusive"),
+            ({"source": "mairui", "licence_id": None, "fetched_at": T11, "hfq_bar": b1}, "licence_id"),
+            ({"source": "mairui", "licence_id": LIC_A, "fetched_at": None, "hfq_bar": b1}, "timezone_required"),
+        ):
+            with pytest.raises(ValueError, match=match):
+                upsert_daily_bars(conn, **bad_kwargs)
 
-def test_horizon_keeps_mairui_jnfh_disabled_and_original_sources_intact() -> None:
-    """1433 S2-1 boundary: without whole-package verifier, Horizon keeps mairui_jnfh disabled."""
+
+def test_sole_daily_bars_writer_boundary_and_horizon_disabled() -> None:
+    """1614/1433: all daily_bars DML lives inside upsert_daily_bars; Horizon keeps mairui_jnfh disabled."""
+    module = ast.parse(Path(writer.__file__).read_text(encoding="utf-8"))
+    fns = {n.name: n for n in module.body if isinstance(n, ast.FunctionDef)}
+    assert any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "upsert_daily_bars"
+        for n in ast.walk(fns["upsert_mairui_hfq_bar"])
+    )
+    write_fns = {
+        name
+        for name, fn in fns.items()
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and ast.unparse(n.func) in {"pg_insert", "insert", "update", "delete"}
+        and n.args
+        and ast.unparse(n.args[0]) == "daily_bars"
+    }
+    assert write_fns == {"upsert_daily_bars"}
+
     class _Row:
         def __init__(self, kind: str, source: str, scope: str) -> None:
             self.kind, self.source, self.scope = kind, source, scope
