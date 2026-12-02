@@ -825,6 +825,39 @@ def test_hf_checked_catalog_rejects_unknown_and_preserves_originals(
     out = tmp_path / b["rel_path"]
     assert hf.pq.read_table(out)["volume"][0].as_py() == 101
     assert hf.run(tmp_path)["SZ"]["resumed"] == 2
+    prior_time = out.stat().st_mtime_ns
+    prior_batch = hf.inventory(tmp_path)[1]
+    with monkeypatch.context() as patch:
+        code = tmp_path / "modified.py"
+        code.write_bytes(Path(hf.__file__).read_bytes() + b"\n")
+        patch.setattr(hf, "__file__", str(code))
+        assert hf.inventory(tmp_path)[1] != prior_batch
+        again = hf.run(tmp_path, max_mib=0)
+        assert again["SZ"]["catalog_files"] == 1 and not again["SZ"]["resumed"]
+        assert out.stat().st_mtime_ns == prior_time
+        assert hf.sha(out.read_bytes()) == b["sha256"]
+
+    src = hf.pq.read_table(clean)
+    k = src.schema.get_field_index("timestamp")
+    local = pa.timestamp("ns", tz="Asia/Shanghai")
+    ns = src["timestamp"].cast(local)
+
+    def nanoseconds(col):
+        sink = pa.BufferOutputStream()
+        hf.pq.write_table(src.set_column(k, "timestamp", col), sink)
+        data = sink.getvalue().to_pybytes()
+        return hf.inspect(data, rows[0] | {"sha256": hf.sha(data), "bytes": len(data)})
+
+    converted, entry, data = nanoseconds(ns)
+    assert converted["ns_input_files"] == converted["rewritten"] == 1
+    assert hf.pq.ParquetFile(pa.BufferReader(data)).read().equals(src)
+    assert entry["sha256"] == hf.sha(data) and entry["rel_path"].startswith(hf.OUTPUT)
+    with pytest.raises(hf.Refusal, match="schema"):
+        nanoseconds(ns.cast(pa.timestamp("ns", tz="UTC")))
+    with pytest.raises(hf.Refusal, match="time_precision"):
+        nanoseconds(hf.pc.add(ns.cast(pa.int64()), 1).cast(local))
+    assert hf.sha(clean.read_bytes()) == rows[0]["sha256"]
+
     out.write_bytes(b"bad")
     clean.write_bytes(b"a" * clean.stat().st_size)
     changed = hf.run(tmp_path)

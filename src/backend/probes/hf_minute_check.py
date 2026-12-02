@@ -137,6 +137,10 @@ def inspect(raw, row):
         is_bj=pa.bool_(),
         timestamp=pa.timestamp("us", tz="Asia/Shanghai"),
     )
+    target = expected["timestamp"]
+    nano = schema.get("timestamp") == pa.timestamp("ns", tz="Asia/Shanghai")
+    if nano:
+        expected["timestamp"] = schema["timestamp"]
     if schema.get("volume") == pa.int64():
         expected["volume"] = pa.int64()
     require(
@@ -151,6 +155,13 @@ def inspect(raw, row):
         require(col.null_count == 0 and pc.all(pc.equal(col, label)).as_py(), "identity")
     stamps = table["timestamp"]
     require(not stamps.null_count, "null_time")
+    if nano:
+        try:
+            stamps = stamps.cast(target, safe=True)
+        except pa.ArrowInvalid:
+            raise Refusal("time_precision") from None
+        k = table.schema.get_field_index("timestamp")
+        table = table.set_column(k, table.schema.field(k).with_type(target), stamps)
     t = stamps.cast(pa.int64()).to_numpy()
     require(t.min() == timestamp(row["first_ts"]) and t.max() == timestamp(row["last_ts"]), "span")
     require(
@@ -159,6 +170,8 @@ def inspect(raw, row):
         "span",
     )
     counts = Counter()
+    if nano:
+        counts["ns_input_files"] = 1
     dirty = bool(np.any(t[1:] < t[:-1]))
     if dirty:
         order = np.argsort(t, kind="stable")
@@ -222,7 +235,7 @@ def inspect(raw, row):
         return counts, None, None
     days = day[starts][per_day > 0]
     digest, output = row["sha256"], None
-    if dirty or not keep.all():
+    if nano or dirty or not keep.all():
         sink = pa.BufferOutputStream()
         pq.write_table(table.filter(pa.array(keep)), sink, compression="zstd")
         output = sink.getvalue().to_pybytes()
