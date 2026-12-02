@@ -636,6 +636,7 @@ reader_ingest_receipts = Table(
     txt("normalization_version"),
     ts("paused_at"),
     ts("committed_at"),
+    PrimaryKeyConstraint(*_READER_RECEIPT_KEY),
     UniqueConstraint(*_READER_RECEIPT_OWNER_KEY, name="uq_reader_ingest_receipts_owner_receipt"),
     UniqueConstraint(*_READER_RECEIPT_KEY, name="uq_reader_ingest_receipts_batch_receipt"),
     UniqueConstraint(*_READER_REQUEST_KEY, name="uq_reader_ingest_receipts_request"),

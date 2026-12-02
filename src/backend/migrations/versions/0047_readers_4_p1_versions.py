@@ -94,6 +94,7 @@ def _create_ledger() -> None:
         sa.Column("normalization_version", sa.Text()),
         sa.Column("paused_at", sa.DateTime(timezone=True)),
         sa.Column("committed_at", sa.DateTime(timezone=True)),
+        sa.PrimaryKeyConstraint(*RECEIPT_KEY, name=op.f(f"pk_{RECEIPT}")),
         sa.UniqueConstraint(*RECEIPT_OWNER_KEY, name=op.f(f"uq_{RECEIPT}_owner_receipt")),
         sa.UniqueConstraint(*RECEIPT_KEY, name=op.f(f"uq_{RECEIPT}_batch_receipt")),
         sa.UniqueConstraint(*REQUEST_KEY, name=op.f(f"uq_{RECEIPT}_request")),
