@@ -204,15 +204,28 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
     return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
 
 
+_WIRE_NETWORK_TOKENS = frozenset({
+    "uncertain_network_result",
+    "transport_or_response_failed_no_retry",
+})
+_UNKNOWN_NETWORK_RESULT = "unknown_network_result"
+
+
+def _wire_token(value: str) -> str:
+    return value if value in _WIRE_NETWORK_TOKENS else _UNKNOWN_NETWORK_RESULT
+
+
 class ResponseStopError(DailyHaltError):
     """Sanitized HTTP and business evidence, shared by the adapter and offline seam."""
 
     def __init__(self, status: int, signal: Signal, code: str | None,
                  network_result: str | None = None) -> None:
         self.signal = signal
-        self.network_result = network_result
+        self.network_result = None if network_result is None else _wire_token(network_result)
         self.evidence = {"http_status": status or None, "business_code": code,
                          "classification": signal.value}
+        if self.network_result is not None:
+            self.evidence["network_result"] = self.network_result
         super().__init__(f"daily_bars_{signal.value}")
 
     @property
@@ -704,8 +717,7 @@ def fetch_mairui_daily_bars(
                 # the generic DailyHaltError branch erases it.  This is still a hard
                 # stop: no retry, no automatic resume, and no second send.
                 response_stop = ResponseStopError(0, Signal.NETWORK, None, str(exc))
-                response_stop.evidence["network_result"] = str(exc)
-                network_result = str(exc)
+                network_result = response_stop.network_result
                 batch_halted = True
                 last_received = _stamp(now)
                 break

@@ -723,9 +723,6 @@ def process(
                     raise
                 # Preserve the uncertain charge and fixed transport token without
                 # installing a durable HALT.
-                audit["network_result"] = str(exc)
-                if isinstance(audit.get("response"), dict):
-                    audit["response"]["network_result"] = str(exc)
                 raise fetcher.ResponseStopError(
                     0, Signal.NETWORK, None, str(exc)
                 ) from None
