@@ -44,3 +44,36 @@ def test_evidence_write_failure_is_swallowed(c2_world, monkeypatch):  # noqa: F8
     monkeypatch.setattr(engine, "begin", boom)
     observe("wire", {"path": "/synthetic/999991.SH/", "code": "999991.SH",
                      "start": "2026-11-19", "end": "2026-11-19"})
+
+
+def test_three_readers_see_lifecycle_without_pollution(c2_world):
+    from datetime import UTC, datetime
+    from app.licences.ingest_status import _errors_24h, _oldest_queued
+    from app.licences.service import call_counts
+
+    engine = c2_world.engine
+    licence_id = uuid.uuid4()
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        ingest_request_log.create(conn, checkfirst=True)
+    item = {"priority": "P1", "source_licence_id": licence_id}
+    now = datetime.now(UTC)
+    observe = _transport_evidence(engine, uuid.uuid4(), item, {"reserved": 1})
+    base = {"path": "/synthetic/999991.SH/", "code": "999991.SH",
+            "start": "2026-11-19", "end": "2026-11-19"}
+    observe("pre_send", {**base, "reason": "rejected"})
+    observe("wire", {**base, "http_status": None})
+    with engine.connect() as conn:
+        assert _oldest_queued(conn, now) == {"P1": 0}
+        assert call_counts(conn, [licence_id]) == {}
+    observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 3})
+    observe("settled", {**base})
+    with engine.connect() as conn:
+        assert _oldest_queued(conn, now) == {}
+        assert call_counts(conn, [licence_id]) == {licence_id: (1, 1)}
+    observe("wire", {**base, "http_status": None})
+    observe("error", {**base, "token": "uncertain_network_result"})
+    with engine.connect() as conn:
+        assert _oldest_queued(conn, now) == {}
+        assert _errors_24h(conn, now) == [{"upstream_code": "uncertain_network_result",
+                                           "count": 1}]
