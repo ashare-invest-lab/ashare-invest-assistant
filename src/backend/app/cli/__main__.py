@@ -10,6 +10,7 @@ from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
 from app.cli.daily_bars_gaps import main as daily_bars_gaps_main
 from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
+from app.cli.daily_bars_multiday import main as daily_bars_multiday_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
 from app.cli.daily_bars_se1 import main as daily_bars_se1_main
 from app.cli.delete_user_data import main as delete_user_data_main
@@ -25,6 +26,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
+    "daily-bars-multiday": daily_bars_multiday_main,
     "minute-bars-backfill": minute_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
     "daily-bars-gaps": daily_bars_gaps_main,

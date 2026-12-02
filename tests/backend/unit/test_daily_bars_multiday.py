@@ -1,0 +1,304 @@
+"""Full history runs through the real daily outbox, shared egress and an isolated PG."""
+
+import datetime as dt
+import socket
+from functools import partial
+
+import pytest
+from app.db.tables.daily_bars import outbox
+from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.realtime import pipeline_runs
+from app.ingest import daily_bars as fetcher
+from app.ingest import daily_bars_consumer as consumer
+from app.ingest import egress
+from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
+from app.ingest.daily_bars_plan import DailyBarsPlanError
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+FIRST = dt.date(2025, 12, 22)
+CALENDAR = tuple(FIRST + dt.timedelta(days=i) for i in range(18))
+HOLIDAYS = {dt.date(2026, 1, 1), dt.date(2026, 1, 2)}
+DAYS = tuple(day for day in CALENDAR if day.weekday() < 5 and day not in HOLIDAYS)
+
+
+def test_calendar_segments_do_not_bridge_existing_bars():
+    assert list(missing_runs(DAYS, set(DAYS) - {DAYS[4]})) == [DAYS[:4], DAYS[5:]]
+
+
+def test_batch_approval_has_a_per_tag_ceiling_without_a_default_daily_ceiling():
+    assert MultidayBatch("EDGE", 500).page_days == 8
+    with pytest.raises(DailyBarsPlanError, match="daily_bars_multiday_cap_invalid"):
+        MultidayBatch("OVER", 501)
+
+
+@pytest.fixture
+def market(world, monkeypatch):  # noqa: F811
+    w = world
+    with w.engine.begin() as conn:
+        conn.execute(update(securities).values(list_date=FIRST))
+        conn.execute(
+            insert(trading_calendar),
+            [{"date": day, "is_open": day in DAYS} for day in CALENDAR],
+        )
+    connect = socket.socket.connect
+
+    def loopback(sock, address):
+        if isinstance(address, tuple):
+            assert address[0] in ("127.0.0.1", "::1")
+        return connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback)
+    w.omit = set()
+    w.extra = []
+    w.snapshot = False
+    original = egress.mairui_get.func  # world substituted only its transport
+
+    def wire(path, secret, query, *, decimal):
+        assert (
+            decimal and path.startswith("/hsstock/history/") and path.endswith("/d/n/")
+        )
+        code = path.split("/")[3]
+        start, end = (
+            dt.date.fromisoformat(part.split("=")[1]) for part in query[1:].split("&")
+        )
+        w.calls.append((code, start, end))
+        if w.snapshot:
+            return 200, [{"dm": code, "p": 10, "t": "15:00:00"}]
+        returned = [d for d in DAYS if start <= d <= end and d not in w.omit] + w.extra
+        return 200, [
+            {
+                "t": d.isoformat(),
+                "o": 10,
+                "h": 10,
+                "l": 10,
+                "c": 10,
+                "pc": 10,
+                "v": 1,
+                "a": 10,
+                "sf": 0,
+            }
+            for d in reversed(returned)
+        ]
+
+    monkeypatch.setattr(egress, "mairui_get", partial(original, transport=wire))
+    return w
+
+
+def queue(
+    w, *, codes=None, page=8, cap=10, tag="MULTI", days=DAYS, apply=True
+):
+    with w.engine.begin() as conn:
+        counts = schedule(
+            conn,
+            owner=OWNER,
+            codes=codes or CODES[:1],
+            start=days[0],
+            end=days[-1],
+            batch=MultidayBatch(tag, cap, page),
+            now=NOW,
+            apply=apply,
+            grant_reader=lambda _: w.grant,
+        )
+        return counts.missing, counts.pages, counts.enqueued
+
+
+def tick(w):
+    return consumer.tick(
+        w.engine,
+        grant_reader=lambda _: w.grant,
+        clock=lambda: w.stamp,
+        stop=w.root / "STOP",
+        halt=w.root / "listed-halt",
+        transport=fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: ""),
+        yield_history=True, paused_check=lambda: bool(w.client.exists(w.key)),
+    )
+
+
+def ledger(w):
+    with w.engine.connect() as conn:
+        return conn.execute(
+            select(outbox.c.status, outbox.c.error_code, pipeline_runs.c.stats)
+            .join_from(outbox, pipeline_runs)
+            .order_by(outbox.c.created_at)
+        ).all()
+
+
+def saved(w):
+    with w.engine.connect() as conn:
+        return set(conn.execute(select(daily_bars.c.code, daily_bars.c.trade_date)))
+
+
+def test_protected_window_and_stop_hold_until_normal_send(market):
+    w = market
+    assert queue(w, days=DAYS[:2], codes=CODES[:2]) == (4, 2, 2)
+    w.stamp = NOW.replace(hour=17, minute=15)
+    assert tick(w) == 0 and not w.calls
+    w.stamp = NOW
+    for stop in (w.root / "STOP", w.root / "listed-halt", w.root / "shared-halt"):
+        stop.touch()
+        assert tick(w) == 0 and not w.calls
+        stop.unlink()
+    assert tick(w) == tick(w) == 1
+    assert len(w.calls) == 2 and len(saved(w)) == 4
+    assert queue(w, days=DAYS[:2], codes=CODES[:2]) == (0, 0, 0)
+
+
+def test_cli_plans_and_enqueues_without_http(market, monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+
+    from app.cli import daily_bars_multiday as cli
+    from app.cli.__main__ import main
+
+    w = market
+    monkeypatch.setattr(
+        cli, "Settings", lambda: SimpleNamespace(daily_bars_source="mairui")
+    )
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: w.grant)
+    monkeypatch.setattr(cli, "_now", lambda: NOW)
+    listed = tmp_path / "fictional-list.txt"
+    listed.write_text(CODES[0], encoding="utf-8")
+    args = [
+        "daily-bars-multiday",
+        "--owner",
+        str(OWNER),
+        "--start",
+        str(DAYS[0]),
+        "--end",
+        str(DAYS[-1]),
+        "--codes-file",
+        str(listed),
+        "--max-calls",
+        "3",
+        "--tag",
+        "CLI",
+    ]
+    assert main(args) == 0
+    preview = capsys.readouterr().out
+    assert (
+        "estimated_pages=2" in preview
+        and "page_days=8 provider_page_limit=未验证" in preview
+    )
+    assert main([*args, "--page-days", "0"]) == 1
+    assert "daily_bars_history_page_size_unverified" in capsys.readouterr().out
+    assert main([*args, "--page-days", "6"]) == 0 and not ledger(w)
+    assert "estimated_pages=2" in capsys.readouterr().out
+    assert main([*args, "--page-days", "6", "--apply"]) == 0 and len(ledger(w)) == 2
+    assert not w.calls
+
+
+def test_pending_high_priority_yields_with_no_history_request(market):
+    from app.ingest import runtime
+    from app.ingest.state import Priority
+
+    from tests.backend.unit.test_daily_bars_gapfill import LICENCE
+
+    w = market
+    queue(w, days=DAYS[:2])
+    core = runtime.get_ingest_core()
+    core.scheduler.submit(LICENCE, Priority.P0, object())
+    assert tick(w) == 0 and not w.calls
+    core.scheduler.drop_licence(LICENCE)
+    assert tick(w) == 1 and len(w.calls) == 1
+
+
+def test_cap_and_tag_bind_original_list_across_rounds(market):
+    w = market
+    w.client.set(w.key, "1")
+    assert queue(w, codes=CODES[:2], cap=2) == (24, 4, 2)
+    assert tick(w) == 0 and not w.calls
+    w.client.delete(w.key)
+    assert queue(w, codes=CODES[:2], cap=2) == (24, 4, 0)
+    with pytest.raises(DailyBarsPlanError, match="budget_mismatch"):
+        queue(w, codes=CODES[1:2], cap=2)
+    assert tick(w) == tick(w) == 1
+    assert queue(w, codes=CODES[:2], cap=2) == (12, 2, 0)
+    assert sorted(w.calls) == [(CODES[0], DAYS[0], DAYS[7]), (CODES[0], DAYS[8], DAYS[-1])]
+    assert len(saved(w)) == 12 and tick(w) == 0
+    assert all(r.status == "done" and r.stats["reserved"] == r.stats["settled"] == 1
+               for r in ledger(w))
+
+
+def test_short_page_never_refunds_or_replays_missing_day(market):
+    w = market
+    w.omit = {DAYS[1]}
+    assert queue(w, days=DAYS[:3]) == (3, 1, 1)
+    assert tick(w) == 1
+    row, = ledger(w)
+    assert row.status == "failed" and row.stats["missing_dates"] == [str(DAYS[1])]
+    assert row.stats["reserved"] == row.stats["settled"] == 1
+    assert saved(w) == {(CODES[0], d) for d in (DAYS[0], DAYS[2])}
+    assert queue(w, days=DAYS[:3], tag="NEW") == (1, 0, 0)
+    from app.marketdata.daily_bars_outbox import enqueue
+
+    with w.engine.begin() as conn:
+        assert enqueue(conn, trade_date=DAYS[1], user_id=OWNER, batch_kind="backfill",
+                       window_trading_days=1, codes=CODES[:1], universe="listed_sh_sz",
+                       call_cap={"tag": "OTHER", "max_calls": 1}, now=NOW,
+                       grant_reader=lambda _: w.grant) == 1
+    assert tick(w) == 1 and len(w.calls) == 1
+    assert any(r.error_code == "daily_bars_unverified_attempt" for r in ledger(w))
+    assert tick(w) == 0 and len(w.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["legacy", "missing_proof", "licence", "list", "calendar"])
+def test_recheck_after_enqueue_before_wire(market, change):
+    from dataclasses import replace
+
+    from app.marketdata.daily_bars_outbox import enqueue
+
+    w = market
+    assert queue(w, days=DAYS[:3]) == (3, 1, 1)
+    with w.engine.begin() as conn:
+        if change == "licence":
+            w.grant = replace(w.grant, digest="changed")
+        elif change == "list":
+            conn.execute(update(pipeline_runs).values(
+                stats=pipeline_runs.c.stats.concat({"codes_filter": CODES[2:3]})))
+        elif change == "calendar":
+            conn.execute(update(trading_calendar).where(trading_calendar.c.date == DAYS[1])
+                         .values(is_open=False))
+        else:
+            assert enqueue(conn, trade_date=DAYS[1], user_id=OWNER, batch_kind="backfill",
+                           window_trading_days=1, codes=CODES[:2], now=NOW,
+                           grant_reader=lambda _: w.grant) == 1
+            prior = conn.scalar(update(outbox).where(outbox.c.trade_date == DAYS[1]).values(
+                status="done", attempted_at=NOW, finished_at=NOW,
+            ).returning(outbox.c.pipeline_run_id))
+            count = 2 if change == "legacy" else 1
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == prior).values(
+                stats=pipeline_runs.c.stats.concat({"codes": count})))
+    assert tick(w) == 1 and not w.calls
+    new, = [r for r in ledger(w) if "multiday" in r.stats]
+    assert new.status == "failed" and new.error_code and not new.stats.get("reserved")
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_old_cleared_single_day_does_not_replay_or_block_other_symbols(market, overlap):
+    from app.marketdata.daily_bars_outbox import enqueue
+
+    w = market
+    day = DAYS[1]
+    old_at = NOW - dt.timedelta(days=int(overlap))
+    with w.engine.begin() as conn:
+        assert enqueue(conn, trade_date=day, user_id=OWNER, batch_kind="backfill",
+                       window_trading_days=1, codes=CODES[:2], universe="listed_sh_sz",
+                       call_cap={"tag": "OLD", "max_calls": 2}, now=old_at,
+                       grant_reader=lambda _: w.grant) == 1
+        conn.execute(update(outbox).values(status="failed", error_code=consumer.HALT_CLEARED,
+                                           attempted_at=old_at, finished_at=old_at))
+        plan = [[c, str(day), str(day)] for c in CODES[:2]]
+        conn.execute(update(pipeline_runs).values(status="failed", finished_at=old_at,
+                     stats=pipeline_runs.c.stats.concat({"plan": plan, "reserved": 2, "settled": 1})))
+    code = CODES[1] if overlap else CODES[2]
+    pages = 2 if overlap else 1
+    assert queue(w, codes=[code], days=DAYS[:3]) == (3, pages, pages)
+    for _ in range(pages):
+        assert tick(w) == 1
+    assert tick(w) == 0
+    assert len(w.calls) == pages
+    assert saved(w) == {(code, d) for d in DAYS[:3] if not overlap or d != day}

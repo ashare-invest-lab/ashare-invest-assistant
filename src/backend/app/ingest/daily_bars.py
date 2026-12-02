@@ -120,6 +120,12 @@ def validate_backfill_universe(
     capped_list: bool = False,
     window_trading_days: int | None = None,
 ) -> None:
+    if universe == "multiday_history":
+        if (not capped_list or batch_kind != "backfill" or type(window_trading_days) is not int
+                or not 1 <= window_trading_days <= 8 or not codes or len(codes) != 1):
+            raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
+        history_path(codes[0])
+        return
     if capped_list and (
         batch_kind != "backfill"
         or type(window_trading_days) is not int
@@ -560,7 +566,9 @@ def fetch_mairui_daily_bars(
         )
         return 0
 
-    if universe == "listed_sh_sz" or capped_list:
+    if universe == "multiday_history":
+        codes = list(codes_filter or ())
+    elif universe == "listed_sh_sz" or capped_list:
         codes = listed_sh_sz_history_codes(conn, trade_date)
     else:
         codes = daily_universe(conn, user_id, trade_date)
@@ -765,7 +773,7 @@ def fetch_mairui_daily_bars(
             }
             break
         if (
-            first is not None
+            universe != "multiday_history" and first is not None
             and final_rows
             and consistent
             and all_pages_ok
@@ -842,6 +850,9 @@ def fetch_mairui_daily_bars(
         missing=missing,
         issues=issues,
     )
+    if universe == "multiday_history":
+        observed = {b.trade_date for b in bars}
+        stats["missing_dates"] = [str(d) for d in days if d not in observed]
     if yielded:
         stats["segment_yielded"] = True
     if next_checkpoint is not None:
