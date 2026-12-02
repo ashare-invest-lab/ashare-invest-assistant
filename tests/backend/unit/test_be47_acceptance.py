@@ -203,6 +203,8 @@ def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
                     {
                         deps.current_auth: lambda: SimpleNamespace(user_id=owner),
                         deps.get_engine: lambda: TransactionEngine(conn),
+                        # Securities are seeded in this rollback-only transaction.
+                        aggregates.terminal_connection: lambda: conn,
                         deps.get_settings: lambda: settings,
                     }
                 )
