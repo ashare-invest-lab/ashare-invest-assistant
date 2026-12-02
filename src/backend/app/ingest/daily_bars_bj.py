@@ -197,6 +197,7 @@ def previously_attempted(conn: Connection, page: Page, licence: uuid.UUID) -> bo
 
 def reserve(
     conn: Connection, page: Page, cap: CallCap, licence: uuid.UUID, now: dt.datetime,
+    *, unit_evidence: dict[str, str] | None = None,
 ) -> tuple[uuid.UUID, dict[str, object]]:
     stats: dict[str, object] = {
         "call_cap": cap, "licence": str(licence), "code": page.code, "adjust": page.adjust,
@@ -204,6 +205,8 @@ def reserve(
         "segment_end": page.segment_end.isoformat(),
         "reserved": 1, "settled": 0, "inserted": 0, "blocked": 0,
     }
+    if unit_evidence is not None:
+        stats["unit_evidence"] = unit_evidence
     run_id = conn.execute(
         insert(pipeline_runs).values(
             kind="daily_batch", step=BJ_HISTORY_STEP, run_date=page.end,

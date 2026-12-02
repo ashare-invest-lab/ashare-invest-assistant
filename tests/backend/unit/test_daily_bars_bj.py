@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import time
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 
 import pytest
 import redis
+from app.bj_offline_volume import (
+    RowReject,
+    _bj_write_unconfirmed,
+    revoke_reviewed_bj_volume,
+)
+from app.bj_volume_evidence import confirm_reviewed_bj_volume
 from app.cli import __main__ as cli
 from app.cli import daily_bars_bj as bj_cli
 from app.config import Settings
@@ -33,11 +41,13 @@ from app.ingest.core import IngestCore
 from app.ingest.daily_bars import BJ_ROUTE
 from app.ingest.state import Priority
 from app.marketdata import daily_bars as market
+from app.marketdata.daily_bars_gaps import listed_market_gap_codes
 from app.marketdata.daily_bars_outbox import enqueue
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP, cap_available
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
+from tests.backend.unit.ta172_bj_gate_support import pairs, reviewed_volume_files
 from tests.backend.unit.test_daily_bars_consumer_c2 import GRANT
 from tests.backend.unit.test_daily_bars_consumer_c2 import world as c2_world  # noqa: F401
 
@@ -46,6 +56,7 @@ D2 = dt.date(2026, 1, 5)
 D3 = dt.date(2026, 1, 6)
 D4 = dt.date(2026, 1, 7)
 NOW = dt.datetime(2026, 1, 7, 11, tzinfo=dt.UTC)
+SYNTHETIC_SH, SYNTHETIC_SZ = "999991.SH", "999992.SZ"
 FIRST, SECOND, UNKNOWN = ("920991.BJ", "920992.BJ", "920993.BJ")
 OLD_CODES = ("439997.BJ", "839997.BJ", "879997.BJ")
 TAG = "BJ-SYNTHETIC"
@@ -72,7 +83,7 @@ def _seed_security(conn, code, *, first=D1, exchange="BJ", basis="listing"):
 
 
 @pytest.fixture
-def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture forwarding
+def bj_world_with_real_gate(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture forwarding
     world = c2_world
     world.grant = replace(GRANT, start=NOW - dt.timedelta(days=1), end=NOW + dt.timedelta(days=1))
     world.responses = {}
@@ -110,9 +121,6 @@ def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture 
 
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: world.grant)
     monkeypatch.setattr(daily_lists, "credential", lambda *_: "synthetic-placeholder")
-    monkeypatch.setattr(
-        market, "_bj_write_unconfirmed", lambda row: not world.enabled and row["code"].endswith(".BJ"),
-    )
     # Reuse the real shared lease, admission, pacing, call classification and settlement.
     # Only the HTTP transport is replaced.
 
@@ -149,12 +157,14 @@ def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture 
     with redis.Redis.from_url(redis_url) as client:
         world.redis = client
 
-        def run(*codes, start=D1, end=D2, page_days=250, cap=5, tag=TAG, apply=True):
+        def run(*codes, start=D1, end=D2, page_days=250, cap=5, tag=TAG, apply=True, evidence=None):
             argv = ["--start", str(start), "--end", str(end), "--page-days", str(page_days)]
             if codes:
                 argv += ["--codes", ",".join(codes)]
             if apply:
                 argv += ["--apply", "--tag", tag, "--max-calls", str(cap)]
+            if evidence is not None:
+                argv += ["--unit-evidence", str(evidence)]
             rc = bj_cli.main(
                 argv, settings=cfg, engine=world.engine, clock=lambda: world.clock,
                 stops=world.stops,
@@ -167,6 +177,15 @@ def bj_world(c2_world, redis_url, monkeypatch, capsys):  # noqa: F811 - fixture 
             yield world
         finally:
             client.delete(GATE_KEY)
+
+
+@pytest.fixture
+def bj_world(bj_world_with_real_gate, monkeypatch):
+    world = bj_world_with_real_gate
+    monkeypatch.setattr(
+        market, "_bj_write_unconfirmed", lambda row: not world.enabled and row["code"].endswith(".BJ"),
+    )
+    return world
 
 
 def _reply(world, code, start, end, *days, adjust="n", status=200, body=None):
@@ -237,7 +256,7 @@ def test_two_codes_two_days_cross_year_and_replay(bj_world):
 
 def test_bound_daily_adapter_routes_bj_and_keeps_sh_sz_route(bj_world, monkeypatch):
     world = bj_world
-    sh, sz = "999991.SH", "999992.SZ"
+    sh, sz = SYNTHETIC_SH, SYNTHETIC_SZ
     existing_market = fetcher.market_of
     # Map the reserved synthetic bare codes without changing the real route logic.
     synthetic_markets = {sh[:6]: "SH", sz[:6]: "SZ"}
@@ -495,3 +514,94 @@ def test_uncertain_send_is_charged_and_never_resent(bj_world):
     runs, rows = _facts(world)
     assert len(runs) == 2 and runs[0][0] == "failed"
     assert rows == [(FIRST, D2, "hfq", Decimal(312))] and world.calls == [request, adjusted]
+
+
+@pytest.fixture
+def reviewed_material(tmp_path, monkeypatch):
+    """Use the same parsers and gate as production, with isolated reviewed bytes."""
+    codes = {FIRST, *(pair["mairui"]["code"] for pair in pairs()[:19])}
+    root, manifest, doc = reviewed_volume_files(tmp_path, sorted(codes), D1, lots="3.1200", shares=312)
+    monkeypatch.setattr(bj_cli, "REVIEWED_MANIFEST", manifest)
+    try:
+        yield root, manifest, doc, codes
+    finally:
+        revoke_reviewed_bj_volume()
+
+
+def test_reviewed_bytes_open_real_writer_only_for_matched_codes(reviewed_material):
+    root, manifest, _, codes = reviewed_material
+    assert not market.daily_bar_write_allowed(FIRST)
+    proof = confirm_reviewed_bj_volume(root, manifest)
+    assert proof.codes == codes and len(proof.codes) == 20
+    assert all(market.daily_bar_write_allowed(code) for code in codes)
+    assert not market.daily_bar_write_allowed(SECOND)
+    assert _bj_write_unconfirmed({"code": FIRST})
+    assert not market.daily_bar_write_allowed(FIRST, licence_update=True)
+
+
+@pytest.mark.parametrize(("problem", "reason"), [
+    ("missing_endpoint", "bj_volume_evidence_invalid"),
+    ("missing_date", "trade_date_invalid"),
+    ("changed_bytes", "bj_volume_evidence_hash_mismatch"),
+    ("wrong_units", "bj_offline_volume_mismatch"),
+    ("small", "bj_offline_requires_20_distinct_codes"),
+])
+def test_invalid_reviewed_material_revokes_previous_proof(reviewed_material, problem, reason):
+    root, manifest, doc, _ = reviewed_material
+    confirm_reviewed_bj_volume(root, manifest)
+    assert market.daily_bar_write_allowed(FIRST)
+    entry = next(item for item in doc["entries"] if item["code"] == FIRST)
+    if problem == "missing_endpoint":
+        del entry["endpoint"]
+    elif problem == "missing_date":
+        del doc["trade_date"]
+    elif problem in {"changed_bytes", "wrong_units"}:
+        raw = json.dumps([{"t": D1.isoformat(), "v": "3.1201", "sf": 0}]).encode("ascii")
+        (root / f"{FIRST}.json").write_bytes(raw)
+        if problem == "wrong_units":
+            entry["mairui_sha256"] = sha256(raw).hexdigest()
+    else:
+        doc["entries"].remove(entry)
+    manifest.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(RowReject, match=reason):
+        confirm_reviewed_bj_volume(root, manifest)
+    assert not market.daily_bar_write_allowed(FIRST)
+
+def test_cli_uses_real_evidence_gate_and_common_pool(bj_world_with_real_gate, reviewed_material):
+    world = bj_world_with_real_gate
+    root, manifest, _, _ = reviewed_material
+    with world.engine.begin() as conn:
+        _seed_security(conn, SYNTHETIC_SZ, exchange="SZ")
+        pool = set(listed_market_gap_codes(conn, D1))
+        assert {SYNTHETIC_SH, SYNTHETIC_SZ, FIRST, SECOND} <= pool
+        assert UNKNOWN not in pool
+    rc, result = world.run(FIRST, end=D1)
+    assert rc == 1 and result["stop_reason"] == "bj_write_gate_closed"
+    assert not world.calls and _facts(world) == ([], [])
+    rc, result = world.run(FIRST, end=D1, evidence=root, apply=False)
+    assert rc == 0 and result["bj_write_gate"] == "closed"
+    assert not world.calls
+    original = manifest.read_bytes()
+    invalid = json.loads(original)
+    del invalid["entries"][0]["endpoint"]
+    manifest.write_text(json.dumps(invalid), encoding="utf-8")
+    rc, result = world.run(FIRST, end=D1, evidence=root)
+    assert rc == 1 and result["stop_reason"] == "bj_volume_evidence_invalid"
+    assert not world.calls and _facts(world) == ([], [])
+    manifest.write_bytes(original)
+    requests = [_reply(world, FIRST, D1, D1, D1, adjust=adjust) for adjust in ("n", "b")]
+    rc, result = world.run(FIRST, end=D1, evidence=root)
+    assert rc == 0 and result["settled"] == result["inserted"] == "2"
+    assert world.calls == requests
+    runs, rows = _facts(world)
+    assert len(rows) == len(runs) == 2
+    assert all(row.code == FIRST and row.volume == 312 for row in rows)
+    with world.engine.connect() as conn:
+        assert set(conn.scalars(select(daily_bars.c.source))) == {"mairui"}
+    for _, statistics in runs:
+        audit = statistics["unit_evidence"]
+        assert audit["trade_date"] == D1.isoformat()
+        assert audit["manifest_sha256"] == sha256(manifest.read_bytes()).hexdigest()
+        assert audit["tdx_sha256"] == sha256((root / audit["tdx_file"]).read_bytes()).hexdigest()
+        assert audit["mairui_sha256"] == sha256((root / audit["mairui_file"]).read_bytes()).hexdigest()
+    assert not market.daily_bar_write_allowed(FIRST)

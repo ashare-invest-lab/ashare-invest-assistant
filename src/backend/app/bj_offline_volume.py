@@ -4,12 +4,29 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Iterable, Mapping
+from contextvars import ContextVar
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
 _BJ_ISOLATED_CONFIRMATIONS: frozenset[str] = frozenset()
 _bj_offline_volume_codes: frozenset[str] = frozenset()
 _bj_confirmation_pid: int | None = None
+_reviewed: ContextVar[tuple[int, frozenset[str]] | None] = ContextVar(
+    "bj_reviewed_volume", default=None,
+)
+
+
+def revoke_reviewed_bj_volume() -> None:
+    _reviewed.set(None)
+
+
+def _accept_reviewed_bj_volume(codes: frozenset[str]) -> None:
+    _reviewed.set((os.getpid(), codes))
+
+
+def has_reviewed_bj_volume(code: str) -> bool:
+    proof = _reviewed.get()
+    return proof is not None and proof[0] == os.getpid() and code in proof[1]
 
 # 公开交易所代码段 + 本批 codes_ashare.txt 实际前缀。
 _SH = ("600", "601", "603", "605", "688", "689")
@@ -81,9 +98,10 @@ def confirm_bj_offline_volume_units(
 
     同一共同交易日至少 20 个合法 BJ 码，两侧均非停牌且量为正，手×100 精确等于股。
     每次先撤销旧确认；返回匹配码仅表示对算通过，不构成生产许可。
-    只有显式注入的隔离测试清单与匹配码的交集可写；生产清单恒为空。
+    旧入口只允许隔离测试清单内的匹配码。正式写入另须审定原始字节证据。
     """
     global _bj_offline_volume_codes, _bj_confirmation_pid
+    revoke_reviewed_bj_volume()
     _bj_offline_volume_codes = frozenset()
     _bj_confirmation_pid = None
     by_day: dict[date, set[str]] = {}

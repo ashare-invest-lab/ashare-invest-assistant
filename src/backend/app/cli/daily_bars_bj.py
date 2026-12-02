@@ -16,6 +16,12 @@ from urllib.parse import quote
 from sqlalchemy import Connection, Engine, cast, insert, literal
 from sqlalchemy.dialects.postgresql import JSONB
 
+from app.bj_offline_volume import RowReject, revoke_reviewed_bj_volume
+from app.bj_volume_evidence import (
+    REVIEWED_MANIFEST,
+    BjVolumeConfirmation,
+    confirm_reviewed_bj_volume,
+)
 from app.cli.daily_bars_se1 import _receipt_json
 from app.config import Settings
 from app.db.engine import engine_for
@@ -148,6 +154,7 @@ class _Collector:
     grant: daily_bars.DailyBarsGrant
     core: IngestCore
     cap: CallCap
+    unit_evidence: BjVolumeConfirmation | None
 
     def preflight(self, page: Page) -> None:
         self.stops.check()
@@ -219,6 +226,8 @@ class _Collector:
                         self.check_budget(conn)
                         reservation = bj.reserve(
                             conn, page, self.cap, grant.licence_id, daily_bars._stamp(self.clock),
+                            unit_evidence=(self.unit_evidence.audit(page.code)
+                                           if self.unit_evidence is not None else None),
                         )
                     run_id, stats = reservation
                     totals.reserved += 1
@@ -384,7 +393,10 @@ def main(
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--tag")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--unit-evidence", type=Path, metavar="DIR",
+                        help="directory containing the reviewed JSON and TDX .day files")
     totals = Totals()
+    revoke_reviewed_bj_volume()
     try:
         args = parser.parse_args(argv)
         cap = None
@@ -422,6 +434,9 @@ def main(
             days = bj.open_days(conn, start, end)
             grant = _grant(conn, now)
             pages = _plan(conn, days, args, grant, now)
+        unit_evidence = None
+        if args.apply and args.unit_evidence is not None:
+            unit_evidence = confirm_reviewed_bj_volume(args.unit_evidence, REVIEWED_MANIFEST)
         gate_closed = {page.code for page in pages if not daily_bar_write_allowed(page.code)}
         print(f"bj_write_gate={'closed' if gate_closed else 'open'}")
         if not args.apply:
@@ -441,7 +456,7 @@ def main(
         )
         if production:
             ingest_worker._probe_halt_directory()
-        collector = _Collector(engine, cfg, clock, stop_paths, grant, core, cap)
+        collector = _Collector(engine, cfg, clock, stop_paths, grant, core, cap, unit_evidence)
         suppressed: tuple[str, daily_bars.BjAdjustment, dt.date] | None = None
         for page in pages:
             segment = (page.code, page.adjust, page.segment_end)
@@ -451,10 +466,12 @@ def main(
                 suppressed = segment
             if totals.stop_reason or totals.deferred_reason:
                 break
-    except BjRefusedError as exc:
+    except (BjRefusedError, RowReject) as exc:
         totals.stop_reason = str(exc)
     except Exception:  # noqa: BLE001 - do not expose aborted connection or upstream inputs
         totals.stop_reason = "daily_bars_bj_failed_no_retry"
+    finally:
+        revoke_reviewed_bj_volume()
 
     for key in ("reserved", "settled", "inserted", "blocked", "missing", "stop_reason"):
         print(f"{key}={getattr(totals, key)}")

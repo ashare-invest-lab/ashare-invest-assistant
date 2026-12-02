@@ -28,6 +28,7 @@ from app.db.tables.market import daily_bars, minute_bars, securities, trading_ca
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
+from app.ingest.daily_bars_bj import listed_bj_plan
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import listed_sh_sz_codes
 from app.marketdata.daily_finality import BEIJING, FINAL_AFTER, final_at, final_daily_bar_clause
@@ -413,7 +414,7 @@ def scan(
         ),
         "issues": dict(issues),
         "scope_units": {"current": "owner_symbol_day", "historical": "owner_symbol_day",
-                        "market": "listed_sh_sz_symbol_day"},
+                        "market": "listed_stock_symbol_day"},
         "read_side_sha": "8315c766", "read_side_predicate": final_daily_bar_clause.__name__,
         "daily_final_after_beijing": FINAL_AFTER.isoformat(), "daily_final_after_mst": "02:10",
         "deployed_read_side": {
@@ -439,6 +440,13 @@ def scan(
     }
 
 
+def listed_market_gap_codes(conn: Connection, day: dt.date) -> list[str]:
+    """Use the exchange-specific listing rules for the shared gap survey."""
+    bj_listed, _unknown = listed_bj_plan(conn, (day,))
+    bj_codes = {code for code in bj_listed if code.endswith(".BJ")}
+    return sorted(set(listed_sh_sz_codes(conn, day)) | bj_codes)
+
+
 def _scan_day(
     conn: Connection, day: dt.date, now: dt.datetime, previous: dt.date | None,
     owners: list[Owner], master: dict[str, Row[*tuple[Any, ...]]], special: bool,
@@ -457,7 +465,7 @@ def _scan_day(
         ).group_by(m.code)
     ).all())
     market_daily, market_minute = Coverage(), Coverage()
-    listed = listed_sh_sz_codes(conn, day)
+    listed = listed_market_gap_codes(conn, day)
     market_daily.inventory(listed, raw_daily)
     market_minute.inventory(listed, raw_minute)
     market.add(day, market_daily, market_minute,
