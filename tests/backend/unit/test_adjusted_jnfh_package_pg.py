@@ -56,26 +56,22 @@ def at(day: int, hour: int = 9) -> datetime:
 def seed_world(conn, *, none_prices=NONE_5, hfq_prices=HFQ_5) -> None:
     for uid, lid, name, hm in ((USER_A, LIC_A, "s2p2_a", b"a"), (USER_B, LIC_B, "s2p2_b", b"b")):
         conn.execute(
-            pg_insert(users)
-            .values(id=uid, username=name, role="user", status="approved", password_hash="x")
-            .on_conflict_do_nothing(index_elements=[users.c.id])
+            pg_insert(users).values(
+                id=uid, username=name, role="user", status="approved", password_hash="x",
+            ).on_conflict_do_nothing(index_elements=[users.c.id])
         )
         conn.execute(
-            pg_insert(user_data_licences)
-            .values(
+            pg_insert(user_data_licences).values(
                 id=lid, user_id=uid, provider="mairui", ciphertext=b"x",
                 seal_key_version=1, licence_hmac=hm, tier="free", status="active",
-            )
-            .on_conflict_do_nothing(index_elements=[user_data_licences.c.id])
+            ).on_conflict_do_nothing(index_elements=[user_data_licences.c.id])
         )
     for adj, series in (("none", none_prices), ("hfq", hfq_prices)):
         for d, price in series:
-            conn.execute(
-                insert(daily_bars).values(
-                    code=CODE, trade_date=d, adj_type=adj, close=price,
-                    source="mairui", source_licence_id=LIC_A, fetched_at=at(d.day, 8),
-                )
-            )
+            conn.execute(insert(daily_bars).values(
+                code=CODE, trade_date=d, adj_type=adj, close=price,
+                source="mairui", source_licence_id=LIC_A, fetched_at=at(d.day, 8),
+            ))
     open_set = {d for d, _ in none_prices}
     cur = min(open_set)
     while cur <= max(open_set):
@@ -100,18 +96,13 @@ def insert_jnfh(
     )
     if insert_events:
         for ev in events:
-            conn.execute(
-                pg_insert(ex_rights_events)
-                .values(
-                    code=CODE, ex_date=ev.ex_date, source="mairui_jnfh",
-                    announced_on=ev.announced_on, source_licence_id=licence_id,
-                    raw_payload_id=raw_override or raw_id, snapshot_sha256=ev.event_digest,
-                    registered_at=registered_at or fetched_at, cash_per_share=ev.cash_per_share,
-                    rights_price=ev.rights_price, bonus_ratio=ev.bonus_ratio,
-                    rights_ratio=ev.rights_ratio,
-                )
-                .on_conflict_do_nothing()
-            )
+            conn.execute(pg_insert(ex_rights_events).values(
+                code=CODE, ex_date=ev.ex_date, source="mairui_jnfh", announced_on=ev.announced_on,
+                source_licence_id=licence_id, raw_payload_id=raw_override or raw_id,
+                snapshot_sha256=ev.event_digest, registered_at=registered_at or fetched_at,
+                cash_per_share=ev.cash_per_share, rights_price=ev.rights_price,
+                bonus_ratio=ev.bonus_ratio, rights_ratio=ev.rights_ratio,
+            ).on_conflict_do_nothing())
     return raw_id
 
 
