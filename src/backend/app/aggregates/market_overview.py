@@ -430,7 +430,6 @@ def _overview(
     close_mode = local.time() >= FINAL_AFTER or clock.session == MarketSession.NON_TRADING_DAY
     stocks = _stock_rows(conn, clock.trade_date)
     stock_codes = [str(_row_value(row, "code")) for row in stocks]
-    had_stock_universe = bool(stock_codes)
     bj_gate_applied = any(code.endswith(".BJ") for code in stock_codes)
     if bj_gate_applied:
         # Choose the batch date from the same eligible exchanges that will be displayed.
@@ -559,7 +558,7 @@ def _overview(
             missing=missing,
             source="mairui",
         )
-        if rows and (candidate or had_stock_universe)
+        if rows and candidate
         else None
     )
     status = DataStatus.UNAVAILABLE

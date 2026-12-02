@@ -1440,11 +1440,22 @@ def test_suspension_outside_market_scope_preserves_prior_close() -> None:
     assert any("BJ" in gap.message for gap in result.gaps)
 
 
+def test_zero_eligible_stocks_preserves_independent_index_quote() -> None:
+    result = _suspension_overview([
+        close_fact("999994.BJ", "12", "11"),
+        close_fact("999995.SH", "11", "10", kind="index"),
+    ])
+
+    assert result.basis is None and result.breadth is None
+    assert any(gap.key == "market.breadth" and gap.reason.value == "no_source" for gap in result.gaps)
+    assert [(card.security_code, card.price) for card in result.indices] == [("999995.SH", "11")]
+
+
 @pytest.mark.parametrize("with_prices", [False, True])
 def test_suspended_index_cannot_select_a_close_batch(with_prices: bool) -> None:
     index_fact = _suspended_bar if with_prices else _suspended_placeholder
     result = _suspension_overview([
-        index_fact("999980.SH", kind="index"),
+        index_fact("999995.SH", kind="index"),
         close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
     ])
 
