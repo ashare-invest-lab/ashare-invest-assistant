@@ -15,13 +15,19 @@ const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '自选', value: 'watchlist' },
 ];
 
-export function AccountStrip({ account }: { account: TerminalAccount | null | undefined }) {
+export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount | null | undefined; gaps?: { key: string; message: string }[] }) {
   if (!account) return <div className="acct-strip muted small">未选择账户</div>;
   const r = account.regime_position_range;
+  const cashBasis = account.cash_available_basis;
+  const messages = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'account.cash_available', 'account.pnl_day'].includes(g.key)).map(g => g.message))];
   return (
     <div className="acct-strip" data-testid="account-strip">
       <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b></div>
-      <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b></div>
+      <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b>
+        {cashBasis === 'trade_balance' || cashBasis === 'snapshot_balance' ? (
+          <span className="muted small">{cashBasis === 'trade_balance' ? '按成交末余额参考' : '按快照余额参考'}</span>
+        ) : null}
+      </div>
       <div><label>总仓位</label><b className="mono">{account.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(account.position_pct, 1)}%`}</b></div>
       <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day, 0)}</b></div>
       <div>
@@ -30,6 +36,7 @@ export function AccountStrip({ account }: { account: TerminalAccount | null | un
         {r ? <span className="muted small"> 参考区间 {fmtNum(r.min_pct, 0)}–{fmtNum(r.max_pct, 0)}%</span> : null}
       </div>
       <div><label>数据</label><DataStatusTag status={account.data_status} /></div>
+      {messages.map(message => <span className="muted small" key={message}>{message}</span>)}
     </div>
   );
 }

@@ -66,7 +66,7 @@ class TerminalHolding(Model):
     qty: str
     sellable_qty: str
     cost_price: str
-    weight_pct: str
+    weight_pct: str | None
     pnl: str | None
     pnl_pct: str | None
     security_type: SecurityType | None
@@ -231,8 +231,11 @@ class Account(Model):
 
     basis: MarketBasis | None = None
     account_id: uuid.UUID
-    total_assets: str
-    cash_available: str
+    total_assets: str | None
+    cash_available: str | None
+    cash_available_basis: (
+        Literal["broker_available", "snapshot_balance", "trade_balance"] | None
+    ) = None
     position_pct: str | None
     pnl_day: str | None
     regime: MarketRegime | None
