@@ -112,11 +112,23 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
             assert params["source_1"] == "mairui"
             assert params["adj_type_1"] == "none"
             assert params["source_licence_id_1"] == LICENCE
+            assert params["fetched_at_1"] == state.now
+            if "market.daily_bars.is_suspended IS true" in rendered:
+                assert params["trade_date_1"] == state.now.astimezone(BEIJING).date()
+                return Result([
+                    row for row in state.bars
+                    if row.code in params["code_1"]
+                    and row.source == params["source_1"]
+                    and row.adj_type == params["adj_type_1"]
+                    and row.source_licence_id == params["source_licence_id_1"]
+                    and row.is_suspended is True
+                    and row.trade_date == params["trade_date_1"]
+                    and row.fetched_at <= params["fetched_at_1"]
+                ])
             assert params["trade_date_1"] == state.latest_close_date
             assert params["trade_date_2"] == dt.time(17, 10)
             assert params["param_1"] == "Asia/Shanghai"
-            assert params["fetched_at_1"] == state.now
-            for field in ("open", "high", "low"):
+            for field in ("open", "high", "low", "close"):
                 assert f"market.daily_bars.{field} IS NOT NULL" in rendered
             assert "market.daily_bars.is_suspended IS false" in rendered
             assert "market.daily_bars.code IN" in rendered
@@ -139,7 +151,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
                 and row.adj_type == params["adj_type_1"]
                 and row.source_licence_id == params["source_licence_id_1"]
                 and row.is_suspended is False
-                and all(getattr(row, f) is not None for f in ("open", "high", "low"))
+                and all(getattr(row, f) is not None for f in ("open", "high", "low", "close"))
                 and row.trade_date <= params["trade_date_1"]
                 and row.fetched_at >= dt.datetime.combine(
                     row.trade_date, params["trade_date_2"], ZoneInfo(params["param_1"])
@@ -254,7 +266,7 @@ def test_registered_quotes_has_explicit_empty_fields_and_no_made_up_time(
         )
         assert item["data_status"] == "unavailable"
         assert item["gaps"][0]["reason"] == "no_source"
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
     assert sum("market.quotes_snapshot" in sql for sql in world.state.reads) == 1
 
 
@@ -400,14 +412,15 @@ def test_only_latest_eligible_bound_mairui_bar_is_used(world: Any) -> None:
     item = world.client.get("/api/v1/quotes", params={"codes": CODE}).json()["items"][0]
     assert item["price"] == "7.8750"
     assert item["t"] == "2041-05-05T15:00:00+08:00"
-    assert sum("market.daily_bars" in sql for sql in world.state.reads) == 1
+    assert sum("market.daily_bars" in sql for sql in world.state.reads) == 2
     assert sum("market.trading_calendar" in sql for sql in world.state.reads) == 1
-    assert len(world.state.reads) == 5
+    assert len(world.state.reads) == 6
 
 
 @pytest.mark.parametrize(
     "invalid",
     [
+        {"close": None},
         {"is_suspended": True},
         {"is_suspended": None},
         {"open": None},
@@ -436,7 +449,7 @@ def test_incomplete_latest_bar_falls_back_or_reports_no_source(world: Any, inval
         item[key] is None
         for key in ("price", "change_pct", "volume", "amount", "t", "data_as_of")
     )
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 
@@ -471,9 +484,9 @@ def test_mixed_codes_keep_deduplicated_request_order_with_one_daily_select(
         assert items[0]["price"] == "7.875"
         assert Decimal(items[0]["change_pct"]) == Decimal(5)
     assert items[1]["price"] == "7.8750"
-    assert sum("market.daily_bars" in sql for sql in world.state.reads) == 1
+    assert sum("market.daily_bars" in sql for sql in world.state.reads) == 2
     assert sum("market.trading_calendar" in sql for sql in world.state.reads) == 1
-    assert len(world.state.reads) == 5
+    assert len(world.state.reads) == 6
     assert sum("market.quotes_snapshot" in sql for sql in world.state.reads) == 1
 
 
@@ -516,7 +529,7 @@ def test_intraday_complete_bar_falls_back_to_closed_day(
     assert item["gaps"][0]["reason"] == "no_source"
     assert item["price"] is None and item["t"] is None
     assert all(item[key] is None for key in ("change_pct", "volume", "amount", "data_as_of"))
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 
@@ -551,7 +564,7 @@ def test_intraday_fetch_is_not_a_close_even_after_beijing_1500(
     assert item["gaps"][0]["reason"] == "no_source"
     assert all(item[key] is None for key in ("price", "t", "data_as_of"))
     assert all(item[key] is None for key in ("change_pct", "volume", "amount"))
-    assert len(world.state.reads) == 4
+    assert len(world.state.reads) == 5
     assert all("market.trading_calendar" not in sql for sql in world.state.reads)
 
 

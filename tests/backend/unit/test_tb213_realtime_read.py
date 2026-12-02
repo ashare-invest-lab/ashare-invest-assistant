@@ -8,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from app.db.tables.ops import ingest_request_log
 from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
 from sqlalchemy import Select
@@ -266,6 +267,14 @@ class _QuoteCache:
             **overrides,
         }))
 
+    def receipt(self, batch, requested, finished, **overrides):
+        self.conn.execute(ingest_request_log.insert().values({
+            "id": batch, "requested_at": requested, "finished_at": finished,
+            "licence_id": LICENCE, "priority": "P0", "requester": "market.intraday",
+            "endpoint_key": "mairui.ssjy_all", "dataset": "quotes_snapshot",
+            "status": "done", "http_status": 200, **overrides,
+        }))
+
     def read(self, now=None, *, owner=OWNER):
         if now is not None:
             self.now = now
@@ -293,9 +302,10 @@ def quote_cache(pg_url, monkeypatch):
             with engine.connect() as conn:
                 conn.execute(text("CREATE SCHEMA market"))
                 conn.execute(text("CREATE SCHEMA app"))
+                conn.execute(text("CREATE SCHEMA ops"))
                 for table in (
                     quotes_read.securities, quotes_read.trading_calendar,
-                    quotes_read.daily_bars, quotes_read.quotes_snapshot,
+                    quotes_read.daily_bars, quotes_read.quotes_snapshot, ingest_request_log,
                 ):
                     table.create(conn)
                 conn.execute(text(
@@ -352,22 +362,25 @@ def test_revision_visibility_and_latest_empty_price(quote_cache):
     assert latest.price is None and latest.t == tick.isoformat()
 
 
-def test_latest_daily_close_null_does_not_borrow_an_earlier_price(quote_cache):
-    quote_cache.quote(_at(9, 15))
+@pytest.mark.parametrize(("hour", "minute"), [(9, 15), (15, 5)], ids=["intraday", "after_close"])
+def test_empty_daily_close_does_not_replace_valid_snapshot(quote_cache, hour, minute):
+    tick = _at(hour, minute)
+    quote_cache.quote(tick)
     quote_cache.close(_at(17, 10, offset=-1), offset=-1)
     quote_cache.close(_at(17, 10), close=None)
     latest = quote_cache.read()
-    assert latest.price is None and latest.change_pct is None
-    assert latest.t == latest.data_as_of == _at(15, 0).isoformat()
+    assert latest.price == "11.0000" and latest.change_pct == "1"
+    assert latest.t == latest.data_as_of == tick.isoformat()
 
 
-def test_late_previous_day_close_can_replace_a_stale_intraday_quote(quote_cache):
-    quote_cache.quote(_at(9, 15))
+def test_late_previous_day_close_does_not_replace_a_stale_intraday_quote(quote_cache):
+    tick = _at(9, 15)
+    quote_cache.quote(tick)
     quote_cache.close(_at(10, 0), offset=-1)
     assert quote_cache.read(_at(9, 59)).price == "11.0000"
     late = quote_cache.read(_at(10, 0))
-    assert late.price == "13.0000" and late.data_status == DataStatus.STALE
-    assert late.t == late.data_as_of == _at(15, 0, offset=-1).isoformat()
+    assert late.price == "11.0000" and late.data_status == DataStatus.STALE
+    assert late.t == late.data_as_of == tick.isoformat()
 
 
 def test_later_trading_day_close_replaces_older_intraday_quote(quote_cache):
@@ -420,15 +433,62 @@ def test_visible_candidates_remain_bound_to_owners_licence(quote_cache):
     quote_cache.close(_at(17, 10), close=Decimal("99"), source_licence_id=foreign)
     quote_cache.close(_at(17, 15), offset=-1)
     assert quote_cache.read(_at(17, 14)).price == "11.0000"
-    assert quote_cache.read(_at(17, 15)).price == "13.0000"
+    assert quote_cache.read(_at(17, 15)).price == "11.0000"
     assert quote_cache.read(owner=uuid.UUID(int=8)).data_status == DataStatus.UNAVAILABLE
+
+
+def test_same_bulk_endpoint_with_intraday_receipt_is_fresh(quote_cache):
+    batch = uuid.uuid4()
+    quote_cache.quote(
+        _at(10, 0), observed=_at(10, 0, 1), batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
+    )
+    quote_cache.receipt(batch, _at(10, 0), _at(10, 0, 2))
+    item = quote_cache.read(_at(10, 0, 3))
+    assert item.price == "11.0000" and item.data_status == DataStatus.FRESH
+    assert item.gaps == [] and item.t == _at(10, 0).isoformat()
+
+
+def test_bulk_snapshot_uses_receipt_start_even_if_intraday_call_finishes_after_close(quote_cache):
+    batch = uuid.uuid4()
+    mark = _at(15, 0)
+    quote_cache.quote(
+        mark, observed=_at(15, 0, 1), batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+    )
+    quote_cache.receipt(batch, _at(14, 59, 59), _at(15, 0, 2))
+    item = quote_cache.read(_at(15, 0, 3))
+    assert item.data_status == DataStatus.FRESH and item.gaps == []
+
+
+@pytest.mark.parametrize(
+    "invalid_receipt", ["other_batch", "other_licence", "future", "failed", "different_attempt"],
+)
+def test_bulk_snapshot_ignores_receipts_without_same_batch_evidence(quote_cache, invalid_receipt):
+    batch = uuid.uuid4()
+    quote_cache.quote(
+        _at(10, 0), observed=_at(10, 0, 1), batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
+    )
+    quote_cache.receipt(
+        uuid.uuid4() if invalid_receipt == "other_batch" else batch,
+        _at(10, 0, 2 if invalid_receipt == "different_attempt" else 0),
+        _at(10, 0, 4 if invalid_receipt == "future" else 2),
+        requester="market.close",
+        licence_id=uuid.uuid4() if invalid_receipt == "other_licence" else LICENCE,
+        status="failed" if invalid_receipt == "failed" else "done",
+    )
+    item = quote_cache.read(_at(10, 0, 3))
+    assert item.data_status == DataStatus.FRESH and item.gaps == []
 
 
 @pytest.mark.parametrize("endpoint", ["mairui.ssjy_all", "mairui.ssjy"])
 def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, endpoint):
     mark = _at(15, 0) if endpoint == "mairui.ssjy_all" else _at(15, 1)
     receipt = mark + dt.timedelta(seconds=1)
-    quote_cache.quote(mark, observed=receipt, payload={"endpoint": endpoint})
+    batch = uuid.uuid4()
+    quote_cache.quote(mark, observed=receipt, batch_id=batch, payload={"endpoint": endpoint})
+    if endpoint == "mairui.ssjy_all":
+        quote_cache.receipt(batch, mark, receipt, requester="market.close")
     quote_cache.close(receipt + dt.timedelta(seconds=1), offset=-1, close=Decimal("10"))
     quote_cache.close(_at(17, 10))
     snapshot = quote_cache.read(receipt + dt.timedelta(seconds=2))
@@ -441,6 +501,32 @@ def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, end
     official = quote_cache.read(_at(17, 10))
     assert official.price == "13.0000" and official.data_status == DataStatus.FRESH
     assert official.t == _at(15, 0).isoformat()
+
+
+@pytest.mark.parametrize("source", ["daily_bar", "snapshot"])
+def test_confirmed_suspension_has_status_and_no_price(quote_cache, source):
+    quote_cache.close(_at(17, 10, offset=-1), offset=-1)
+    quote_cache.quote(_at(9, 45), is_suspended=source == "snapshot")
+    if source == "daily_bar":
+        quote_cache.close(_at(10, 0), close=None, is_suspended=True)
+    item = quote_cache.read(_at(10, 1))
+    assert item.price is None and item.change_pct is None
+    assert item.volume is None and item.amount is None
+    assert item.t is None and item.data_as_of is None
+    assert item.data_status == DataStatus.UNAVAILABLE
+    assert [gap.reason.value for gap in item.gaps] == ["suspended"]
+
+
+@pytest.mark.parametrize("ownership", ["foreign_licence", "future_fetch"])
+def test_unconfirmed_suspension_does_not_hide_visible_snapshot(quote_cache, ownership):
+    quote_cache.quote(_at(9, 45))
+    quote_cache.close(
+        _at(10, 2) if ownership == "future_fetch" else _at(10, 0),
+        close=None, is_suspended=True,
+        source_licence_id=uuid.uuid4() if ownership == "foreign_licence" else LICENCE,
+    )
+    item = quote_cache.read(_at(10, 1))
+    assert item.price == "11.0000" and item.gaps == []
 
 
 def test_only_intraday_cache_stays_visible(quote_cache):

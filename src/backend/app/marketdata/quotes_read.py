@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Mapping, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -11,11 +12,13 @@ from sqlalchemy import Connection, Row, select
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 MARKET_CLOSE = dt.time(15)
+BULK_QUOTES = "mairui.ssjy_all"
 
 
 class QuoteItem(Shape):
@@ -53,8 +56,7 @@ def _daily_closes(
             v.adj_type == "none",
             v.source_licence_id == licence,
             v.is_suspended.is_(False),
-            # Select the latest valid session even if its close is explicitly missing.
-            *(v[field].is_not(None) for field in ("open", "high", "low")),
+            *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
             # Filter before DISTINCT ON so an unclosed day falls back to an older close.
             v.trade_date <= latest_close_date,
             # Compare instants: a later day's intraday backfill is still eligible.
@@ -65,6 +67,22 @@ def _daily_closes(
         .distinct(v.code)
     ).all()
     return {row.code: row for row in rows}
+
+
+def _suspended_today(
+    conn: Connection, codes: tuple[str, ...], licence: uuid.UUID, now: dt.datetime
+) -> set[str]:
+    v = daily_bars.c
+    rows = conn.execute(select(v.code).where(
+        v.code.in_(codes),
+        v.source == "mairui",
+        v.adj_type == "none",
+        v.source_licence_id == licence,
+        v.trade_date == now.astimezone(BEIJING).date(),
+        v.fetched_at <= now,
+        v.is_suspended.is_(True),
+    ))
+    return {row.code for row in rows.all()}
 
 
 def _realtime_snapshots(
@@ -134,11 +152,51 @@ def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
     ).scalar_one_or_none()
 
 
-def _is_post_close_snapshot(snapshot: Row[*tuple[Any, ...]]) -> bool:
+def _is_bulk_snapshot(snapshot: Row[*tuple[Any, ...]]) -> bool:
     payload = getattr(snapshot, "payload", None)
-    return snapshot.ts.astimezone(BEIJING).time() > MARKET_CLOSE or (
-        isinstance(payload, dict) and payload.get("endpoint") == "mairui.ssjy_all"
+    return isinstance(payload, dict) and payload.get("endpoint") == BULK_QUOTES
+
+
+def _bulk_receipts(
+    conn: Connection, snapshots: Mapping[str, Row[*tuple[Any, ...]]], licence: uuid.UUID,
+    now: dt.datetime,
+) -> dict[uuid.UUID, list[Row[*tuple[Any, ...]]]]:
+    batches = {row.batch_id for row in snapshots.values() if _is_bulk_snapshot(row)}
+    if not batches:
+        return {}
+    c = ingest_request_log.c
+    rows = conn.execute(
+        select(c.id, c.requester, c.requested_at, c.finished_at).where(
+            c.id.in_(batches),
+            c.licence_id == licence,
+            c.endpoint_key == BULK_QUOTES,
+            c.dataset == "quotes_snapshot",
+            c.status == "done",
+            c.http_status == 200,
+            c.finished_at <= now,
+        ).order_by(c.requested_at.desc())
     )
+    result: dict[uuid.UUID, list[Row[*tuple[Any, ...]]]] = {}
+    for row in rows:
+        result.setdefault(row.id, []).append(row)
+    return result
+
+
+def _is_post_close_snapshot(
+    snapshot: Row[*tuple[Any, ...]], receipts: Sequence[Row[*tuple[Any, ...]]],
+) -> bool:
+    stamp: dt.datetime = snapshot.ts.astimezone(BEIJING)
+    if _is_bulk_snapshot(snapshot):
+        # A reservation ID may recur. Match the attempt that actually observed this row.
+        for receipt in receipts:
+            requested: dt.datetime = receipt.requested_at.astimezone(BEIJING)
+            if (
+                requested.date() == stamp.date()
+                and requested <= snapshot.fetched_at <= receipt.finished_at
+            ):
+                requester: str = receipt.requester
+                return requester == "market.close" or requested.time() >= MARKET_CLOSE
+    return stamp.time() > MARKET_CLOSE
 
 
 def _formal_close_supersedes(
@@ -147,13 +205,7 @@ def _formal_close_supersedes(
 ) -> bool:
     close_day: dt.date = close.trade_date
     snapshot_time: dt.datetime = snapshot.ts
-    same_or_later_session = close_day >= snapshot_time.astimezone(BEIJING).date()
-    if post_close:
-        return same_or_later_session
-    # A late-arriving prior close can fill the gap only after the realtime tick expires.
-    close_observed: dt.datetime = close.fetched_at
-    snapshot_observed: dt.datetime = snapshot.fetched_at
-    return expired and (same_or_later_session or close_observed > snapshot_observed)
+    return (expired or post_close) and close_day >= snapshot_time.astimezone(BEIJING).date()
 
 
 def read_quotes(
@@ -178,6 +230,8 @@ def read_quotes(
     licence = active_licence_id(conn, owner, now)
     realtime = _realtime_snapshots(conn, codes, licence, now) if licence is not None else {}
     closes = _daily_closes(conn, codes, licence, now) if licence is not None else {}
+    suspended = _suspended_today(conn, codes, licence, now) if licence is not None else set()
+    receipts = _bulk_receipts(conn, realtime, licence, now) if licence is not None else {}
     fresh_day = _fresh_close_day(conn, now) if closes else None
     reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
     message = "本人行情缓存尚无可用读取源" if licence is not None else "本人数据证书不可用"
@@ -187,7 +241,9 @@ def read_quotes(
         row = closes.get(code)
         post_close = expired = False
         if realtime_row is not None:
-            post_close = _is_post_close_snapshot(realtime_row)
+            post_close = _is_post_close_snapshot(
+                realtime_row, receipts.get(realtime_row.batch_id, ()),
+            )
             expired = (now - realtime_row.ts).total_seconds() > stale_threshold_s
             if row is not None and _formal_close_supersedes(
                 row, realtime_row, post_close=post_close, expired=expired,
@@ -199,7 +255,17 @@ def read_quotes(
             data_status=DataStatus.UNAVAILABLE,
             gaps=[Gap(key="quotes", reason=reason, message=message)],
         )
-        if realtime_row is not None:
+        suspended_on = now.astimezone(BEIJING).date() if code in suspended else None
+        if (
+            suspended_on is None and realtime_row is not None
+            and getattr(realtime_row, "is_suspended", None) is True
+        ):
+            suspended_on = realtime_row.ts.astimezone(BEIJING).date()
+        if suspended_on is not None:
+            item.gaps = [
+                Gap(key="quotes", reason=GapReason.SUSPENDED, message=f"{suspended_on} 停牌"),
+            ]
+        elif realtime_row is not None:
             item.price = (
                 None
                 if realtime_row.price is None
@@ -227,12 +293,11 @@ def read_quotes(
                     message=f"盘后快照 {observed:%Y-%m-%d %H:%M:%S}（北京时间）",
                 ))
         elif row is not None:
-            if row.close is not None:
-                item.price = format(
-                    row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
-                )
-                if row.pre_close is not None and row.pre_close > 0:
-                    item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
+            item.price = format(
+                row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
+            )
+            if row.pre_close is not None and row.pre_close > 0:
+                item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
             item.t = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING).isoformat()
             item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
@@ -249,12 +314,6 @@ def read_quotes(
                 item.gaps.append(Gap(
                     key="quotes.realtime", reason=GapReason.NO_SOURCE,
                     message="盘中行情已过期，已采用可见日线",
-                ))
-            if row.close is None:
-                item.data_status = DataStatus.PARTIAL
-                item.gaps.append(Gap(
-                    key="quotes.price", reason=GapReason.NO_SOURCE,
-                    message="最新可见日线缺少收盘价",
                 ))
         items.append(item)
     return QuotesResponse(items=items)
