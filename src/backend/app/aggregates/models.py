@@ -411,7 +411,16 @@ class ReconciliationItem(Model):
     note: str
 
 
+class UnverifiedReconciliationItem(Model):
+    kind: e.ReconciliationItemKind
+    security_code: str | None
+    name: str | None
+    note: str
+
+
 class ReconciliationResult(Model):
+    snapshot_as_of: AwareDatetime | None = None
+    unverified_items: list[UnverifiedReconciliationItem] = Field(default_factory=list)
     status: ReconciliationStatus
     as_of: dt.datetime | None
     items: list[ReconciliationItem]

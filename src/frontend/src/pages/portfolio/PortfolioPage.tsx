@@ -403,19 +403,36 @@ function ReconTab({ accountId, onGo }: { accountId: string; onGo: (tab: TabKey) 
   const r = q.data;
   return (
     <div data-testid="recon-tab">
-      <Space className="kv-line">
-        对账结果 <EnumTag value={ownValue(RECON_STATUS, r.status)} />
-        {r.as_of ? <span className="muted">券商数据截至 <span className="mono">{fmtTime(r.as_of)}</span></span> : null}
+      <Space className="kv-line" wrap>
+        对账结果 {r.status === 'not_imported' ? <Tag>未完成对账</Tag> : <EnumTag value={ownValue(RECON_STATUS, r.status)} />}
+        {r.as_of ? <span className="muted">核对时间 <span className="mono">{fmtTime(r.as_of)}</span></span> : null}
+        {r.snapshot_as_of
+          ? <span className="muted">券商快照截至 <span className="mono">{fmtTime(r.snapshot_as_of)}</span></span>
+          : <span className="muted">券商快照截止时间未知</span>}
       </Space>
       <Alert type="info" showIcon title="成本口径" description={DILUTED_COST_NOTE} style={{ marginBottom: 12 }} data-testid="diluted-cost-note" />
-      {r.status === 'not_imported' ? (
-        <Empty description="还没有导入券商持仓快照，无法对账。">
+      {r.unverified_items?.length ? (
+        <Alert type="warning" showIcon title="以下项目无法核对，未计入差异" style={{ marginBottom: 12 }}
+          description={<ul>{r.unverified_items.map((x, index) => (
+            <li key={index}>
+              {x.security_code} {x.name} {x.kind === 'cash_gap' ? '现金' : x.kind === 'cost_differs' ? '成本' : x.kind === 'quantity_mismatch' ? '持仓数量' : '待核项目'}
+              {' · '}{x.note || '缺少可核对的资料'}
+            </li>
+          ))}</ul>}
+        />
+      ) : null}
+      {r.status === 'not_imported' && !r.items.length ? (
+        r.unverified_items?.length ? null : r.as_of ? (
+          <Empty description="缺少可对账的资料，请检查成交记录和券商持仓快照。">
+            <Button onClick={() => onGo('imports')}>查看导入记录</Button>
+          </Empty>
+        ) : <Empty description="暂无对账记录，请导入成交记录和券商持仓快照。">
           <Button type="primary" onClick={() => navigate(`/portfolio/import?account_id=${encodeURIComponent(accountId)}&kind=positions`)}>导入持仓快照</Button>
         </Empty>
       ) : (
         <Table<ReconciliationItem>
           size="small" rowKey={(x) => `${x.kind}-${x.security_code ?? 'cash'}`} pagination={false} dataSource={r.items}
-          locale={{ emptyText: '没有差异' }}
+          locale={{ emptyText: '没有待处理的已确认差异' }}
           columns={[
             { title: '差异', dataIndex: 'kind', render: (k: ReconciliationItem['kind'], x) => <Space size={4}><EnumTag value={ownValue(RECON_KIND, k)} />{x.important ? <Tag color="red">重要</Tag> : null}</Space> },
             { title: '证券', key: 'sec', render: (_v, x) => (x.security_code ? <span><span className="mono">{x.security_code}</span> {x.name}</span> : <span className="muted">资金</span>) },

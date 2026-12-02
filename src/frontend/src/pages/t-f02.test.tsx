@@ -7,6 +7,8 @@ import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
 import { preloadRoutes } from '../test/preloadRoutes';
 import { mockLoginAs } from '../mocks/session';
+import { http, HttpResponse } from 'msw';
+import { server } from '../mocks/server';
 import { DILUTED_COST_NOTE } from '../i18n/importLabels';
 import { IMPORT_422_TEXT } from '../api/importCodes';
 
@@ -84,6 +86,30 @@ describe('用户审核（管理员）', () => {
 });
 
 describe('持仓与对账', () => {
+  it('旧详情只有核对时间且缺资料时，不推断快照截止或上传状态', async () => {
+    server.use(http.get('*/reconciliation', () => HttpResponse.json({
+      status: 'not_imported', as_of: '2026-10-21T01:45:00Z', items: [],
+    })));
+    renderAt('/portfolio?tab=reconciliation');
+    const tab = await screen.findByTestId('recon-tab');
+    expect(tab).toHaveTextContent('核对时间 2026-10-21 09:45');
+    expect(tab).toHaveTextContent('券商快照截止时间未知');
+    expect(tab).toHaveTextContent('缺少可对账的资料');
+    expect(tab).not.toHaveTextContent(/尚未导入|还没有导入/);
+  });
+  it('只有不可核项时展示快照时刻与缺因，不展示现金差异建议', async () => {
+    server.use(http.get('*/reconciliation', () => HttpResponse.json({
+      status: 'not_imported', as_of: '2026-10-21T01:45:00Z', items: [],
+      snapshot_as_of: '2026-10-20T07:00:00Z',
+      unverified_items: [{ kind: 'cash_gap', security_code: null, name: null, note: '末笔成交缺少余额' }],
+    })));
+    renderAt('/portfolio?tab=reconciliation');
+    const tab = await screen.findByTestId('recon-tab');
+    expect(tab).toHaveTextContent('券商快照截至 2026-10-20 15:00');
+    expect(tab).toHaveTextContent('核对时间 2026-10-21 09:45');
+    expect(tab).toHaveTextContent('末笔成交缺少余额');
+    expect(tab).not.toHaveTextContent(/尚未导入|没有差异|补.*流水/);
+  });
   it('对账页显示“分红计入摊薄成本”口径说明与差异项', async () => {
     renderAt('/portfolio?tab=reconciliation');
     expect(await screen.findByTestId('diluted-cost-note')).toHaveTextContent(DILUTED_COST_NOTE.slice(0, 20));

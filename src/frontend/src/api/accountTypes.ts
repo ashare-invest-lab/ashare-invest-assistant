@@ -248,4 +248,10 @@ export interface ReconciliationItem {
   important: boolean;
   note: string;
 }
-export interface Reconciliation { status: ReconciliationStatus; as_of: DateTime | null; items: ReconciliationItem[] }
+export interface Reconciliation {
+  status: ReconciliationStatus;
+  as_of: DateTime | null;
+  snapshot_as_of?: DateTime | null;
+  items: ReconciliationItem[];
+  unverified_items?: Pick<ReconciliationItem, 'kind' | 'security_code' | 'name' | 'note'>[];
+}

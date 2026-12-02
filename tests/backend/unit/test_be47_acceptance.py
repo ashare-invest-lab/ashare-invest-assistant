@@ -301,3 +301,131 @@ def test_be4_today_focus_projects_etf_and_missing_master_security_type(world: Wo
     assert missing["in_watchlist"] and missing["holding"] is None, missing
     assert "security_type" in missing, missing
     assert missing["security_type"] is None
+
+
+def test_reconciliation_uses_only_its_referenced_declared_snapshot(world: World) -> None:
+    from app.db.tables.accounts import broker_position_snapshots as snapshots
+    from app.db.tables.accounts import import_batches as batches
+    from app.db.tables.accounts import reconciliation_runs as runs
+
+    def get() -> dict[str, Any]:
+        response = world.http.get(
+            f"{API}/reconciliation", params={"account_id": str(world.account)}
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    assert get()["snapshot_as_of"] is None
+    conn = world.conn
+    batch, snap, run = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    cutoff = KNOWN - dt.timedelta(hours=1)
+    batch_stmt = insert(batches).values(
+        id=batch,
+        user_id=world.owner,
+        account_id=world.account,
+        status="committed",
+        kind="positions",
+        snapshot_as_of=cutoff,
+        created_at=KNOWN,
+        committed_at=SAVE,
+    )
+    snap_stmt = insert(snapshots).values(
+        id=snap,
+        account_id=world.account,
+        import_batch_id=batch,
+        as_of=cutoff,
+        version_no=1,
+        created_at=SAVE,
+    )
+    run_stmt = insert(runs).values(
+        id=run,
+        account_id=world.account,
+        snapshot_id=snap,
+        status="not_imported",
+        created_at=SAVE,
+    )
+    conn.execute(
+        insert(snapshots).values(
+            id=uuid.uuid4(),
+            account_id=world.account,
+            as_of=SAVE,
+            version_no=2,
+            created_at=SAVE,
+        )
+    )
+    with conn.begin_nested() as txn:
+        conn.execute(batch_stmt)
+        conn.execute(snap_stmt)
+        conn.execute(run_stmt)
+        result = get()
+        assert dt.datetime.fromisoformat(result["as_of"]) == SAVE
+        assert dt.datetime.fromisoformat(result["snapshot_as_of"]) == cutoff
+        txn.rollback()
+
+    other = uuid.uuid4()
+    conn.execute(insert(accounts).values(id=other, user_id=world.owner, name="另一虚构户"))
+    future = SAVE + dt.timedelta(seconds=1)
+    for b, s in (
+        (batch_stmt.values(snapshot_as_of=None), snap_stmt),
+        (batch_stmt.values(file_findings=[{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]), snap_stmt),
+        (batch_stmt.values(account_id=other), snap_stmt),
+        (batch_stmt.values(user_id=add_user(conn)), snap_stmt),
+        (batch_stmt.values(kind="trades"), snap_stmt),
+        (batch_stmt.values(committed_at=future), snap_stmt),
+        (batch_stmt.values(committed_at=cutoff), snap_stmt),
+        (batch_stmt.values(committed_at=None), snap_stmt),
+        (batch_stmt.values(reverted_at=SAVE), snap_stmt),
+        (batch_stmt, snap_stmt.values(account_id=other)),
+        (batch_stmt, snap_stmt.values(import_batch_id=None)),
+        (batch_stmt, snap_stmt.values(as_of=KNOWN)),
+        (batch_stmt.values(snapshot_as_of=future), snap_stmt.values(as_of=future)),
+    ):
+        with conn.begin_nested() as txn:
+            conn.execute(b)
+            conn.execute(s)
+            conn.execute(run_stmt)
+            assert get() == result | {"snapshot_as_of": None}
+            txn.rollback()
+
+
+def test_reconciliation_separates_only_explicitly_unverified_items(world: World) -> None:
+    from app.aggregates.reconciliation import read
+    from app.db.tables.accounts import reconciliation_items, reconciliation_runs
+
+    run = uuid.uuid4()
+    world.conn.execute(
+        insert(reconciliation_runs).values(
+            id=run,
+            account_id=world.account,
+            status="diff",
+            created_at=SAVE,
+        )
+    )
+    for kind, diff in [
+        ("quantity_mismatch", {"value": None, "verification": "unknown"}),
+        ("missing_in_ours", {"value": "-100"}),
+        ("cash_chain_break", {"value": None}),
+    ]:
+        world.conn.execute(
+            insert(reconciliation_items).values(
+                id=uuid.uuid4(),
+                run_id=run,
+                kind=kind,
+                diff=diff,
+                possible_causes=["合成说明"],
+            )
+        )
+    response = world.http.get(f"{API}/reconciliation", params={"account_id": str(world.account)})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["unverified_items"] == [
+        {"kind": "quantity_mismatch", "security_code": None, "name": None, "note": "合成说明"}
+    ]
+    assert {i["kind"]: i["important"] for i in result["items"]} == {
+        "missing_in_ours": True,
+        "cash_chain_break": False,
+    }
+    summary = read(world.conn, world.account, SAVE)
+    assert (summary["diff_count"], summary["important_count"]) == (2, 1)
+    assert "unverified_items" not in summary
+    assert "snapshot_as_of" not in summary

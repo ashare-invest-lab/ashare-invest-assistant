@@ -106,7 +106,10 @@ def reconciliation(
 
     with engine.connect() as conn:
         identifier = service.select_account(conn, auth.user_id, account_id)
-        result = read(conn, identifier, dt.datetime.now(dt.UTC))
+        result = read(conn, identifier, dt.datetime.now(dt.UTC), detail_owner=auth.user_id)
     return models.ReconciliationResult.model_validate_json(
-        json.dumps({key: result[key] for key in ["status", "as_of", "items"]}, default=str)
+        json.dumps(
+            {k: v for k, v in result.items() if k in models.ReconciliationResult.model_fields},
+            default=str,
+        )
     )
