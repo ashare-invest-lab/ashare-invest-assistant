@@ -37,7 +37,10 @@ def cash_endpoint(
               AND t.traded_at<=:cut AND NOT EXISTS(SELECT 1 FROM app.trades x WHERE x.account_id=:a
                 AND x.voided_at IS NULL AND x.trade_date=t.trade_date
                 AND (x.traded_at IS NULL OR (x.id<>t.id AND x.traded_at=t.traded_at)))
-              THEN t.traded_at END AS stamp
+              THEN t.traded_at END AS stamp,
+            CASE WHEN s.cash_balance IS NOT NULL AND (t.id IS NULL OR
+              (s.as_of AT TIME ZONE 'Asia/Shanghai')::date>=t.trade_date) THEN s.cash_balance
+              ELSE t.cash_balance_after END AS cash
           FROM (VALUES (1)) seed LEFT JOIN s ON true LEFT JOIN t ON true),
         mixed AS (SELECT EXISTS(SELECT 1 FROM s JOIN app.broker_position_snapshots x
             ON x.account_id=:a JOIN app.import_batches b ON b.id=x.import_batch_id
@@ -60,6 +63,22 @@ def cash_endpoint(
           AND (stamp AT TIME ZONE 'Asia/Shanghai')::date<=:day AND NOT EXISTS(
           SELECT 1 FROM app.cash_movements c WHERE c.account_id=:a AND c.occurred_at>stamp
             AND c.occurred_at<=:cut AND (c.occurred_at AT TIME ZONE 'Asia/Shanghai')::date<=:day)
+          AND NOT EXISTS(SELECT 1 FROM app.cash_movements c
+            LEFT JOIN app.import_batches b ON b.id=c.import_batch_id AND b.user_id=:u
+              AND b.account_id=:a AND b.kind='cash_movements' AND b.status='committed'
+              AND b.reverted_at IS NULL AND b.created_at<=:cut AND b.committed_at<=:cut
+            LEFT JOIN app.import_rows r ON r.batch_id=b.id AND r.dedup_key=c.dedup_key
+              AND r.kind='cash_movement' AND r.status IN ('ok','warning')
+            WHERE c.account_id=:a AND c.occurred_at=stamp
+            HAVING count(*)>1 OR (count(*)=1 AND count(*) FILTER (WHERE
+              r.normalized->>'kind'=c.kind AND r.normalized->>'occurred_on'=
+                to_char(stamp AT TIME ZONE 'Asia/Shanghai','YYYY-MM-DD')
+              AND r.normalized->>'occurred_time'=to_char(stamp AT TIME ZONE 'Asia/Shanghai',
+                'HH24:MI:SS') AND CASE WHEN r.normalized->>'balance_after'
+                ~ '^-?[0-9]{1,20}([.][0-9]{1,4})?$'
+                THEN (r.normalized->>'balance_after')::numeric=cash AND
+                  CASE WHEN r.normalized->>'amount' ~ '^[0-9]{1,16}([.][0-9]{1,4})?$'
+                    THEN (r.normalized->>'amount')::numeric=c.amount END END)=0))
           AND NOT EXISTS(SELECT 1 FROM app.account_events e
            LEFT JOIN app.import_rows r ON r.committed_event_id=e.id AND r.batch_id=e.import_batch_id
             WHERE e.account_id=:a AND e.occurred_on<=:day AND (e.occurred_on>

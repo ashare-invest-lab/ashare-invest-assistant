@@ -868,23 +868,11 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
 ) -> None:
     conn = MagicMock()
     code = CODES[0]
-    bar = (
-        SimpleNamespace(
-            trade_date=DAY,
-            close=11,
-            source="mairui",
-            source_licence_id=LICENCE,
-            is_suspended=bar_state == "suspended",
-            open=10,
-            high=11,
-            low=10,
-            fetched_at=at(17, 10),
-        )
-        if bar_state != "missing"
-        else None
-    )
+    prices = {"open": 10, "high": 11, "low": 10, "close": 11}
+    source = {"source": "mairui", "source_licence_id": LICENCE, "fetched_at": at(17, 10)}
+    bar = SimpleNamespace(**prices, **source, trade_date=DAY, is_suspended=bar_state == "suspended")
     conn.execute.return_value.__iter__.return_value = [SimpleNamespace(code=code, name="虚构证券")]
-    conn.execute.return_value.first.side_effect = [bar, None]
+    conn.execute.return_value.first.side_effect = [None if bar_state == "missing" else bar, None]
     conn.execute.return_value.scalar_one_or_none.return_value = None
     account_id = uuid.UUID(int=104)
     now = at(18, 0)
@@ -1190,29 +1178,20 @@ def test_base_final_close_runs_without_expected_failure_or_skip() -> None:
     assert all(mark.name not in {"xfail", "skip", "skipif"} for mark in case.marks)
 
 
+VALID_SOURCE_CASES = ("timely", "withdrawal", "duplicate", "later-import-of-morning-base")
+MISSING_SOURCE_CASES = [
+    ("conflicting-duplicate", "inferred-only", "sibling-coverage"),
+    ("late-coverage", "late-flow", "flow-after-endpoint", "flow-at-endpoint-no-balance"),
+    ("late-licence", "licence-paused-at-cutoff"),
+    ("late-current-close", "incomplete-current-bar", "incomplete-current-quantity"),
+    ("late-base-snapshot", "intraday-base", "current-missing", "assumed-current-snapshot"),
+]
+
+
 @pytest.mark.parametrize(
     ("case", "expected"),
-    [
-        ("timely", "0.00"),
-        ("withdrawal", "0.00"),
-        ("duplicate", "0.00"),
-        ("conflicting-duplicate", None),
-        ("late-coverage", None),
-        ("late-flow", None),
-        ("late-current-close", None),
-        ("late-base-snapshot", None),
-        ("inferred-only", None),
-        ("late-licence", None),
-        ("intraday-base", None),
-        ("sibling-coverage", None),
-        ("current-missing", None),
-        ("incomplete-current-bar", None),
-        ("flow-after-endpoint", None),
-        ("incomplete-current-quantity", None),
-        ("later-import-of-morning-base", "0.00"),
-        ("licence-paused-at-cutoff", None),
-        ("assumed-current-snapshot", None),
-    ],
+    [(name, "0.00") for name in VALID_SOURCE_CASES]
+    + [(name, None) for group in MISSING_SOURCE_CASES for name in group],
 )
 def test_report_freezes_cash_inputs(
     world: Connection,
@@ -1260,6 +1239,7 @@ def test_report_freezes_cash_inputs(
         "late-coverage": batch_update.values(committed_at=at(18, 1)),
         "late-flow": movement.values(occurred_at=at(18, 1)),
         "flow-after-endpoint": movement.values(occurred_at=at(17, 25)),
+        "flow-at-endpoint-no-balance": movement.values(occurred_at=at(17, 20)),
         "late-current-close": today.values(fetched_at=at(17, 45)),
         "incomplete-current-bar": today.values(open=None),
         "late-base-snapshot": update(import_batches)
