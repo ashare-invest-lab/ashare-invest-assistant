@@ -452,7 +452,12 @@ def test_pn06_entry_analyze(conn):
     assert result["evaluations"] and result["evaluations"][0]["simulation"] is True
     assert any('adjust_factor_missing' in gap for gap in result['evaluations'][0]['gaps'])
 
-def test_pn06_entry_phase(pn06_engine, pg_url):
+@pytest.fixture
+def live_day(monkeypatch):
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: _at(D2))
+
+
+def test_pn06_entry_phase(pn06_engine, pg_url, live_day):
     with pn06_engine.begin() as conn:
         owners = _base(conn)
         for owner in owners:
@@ -463,7 +468,7 @@ def test_pn06_entry_phase(pn06_engine, pg_url):
         rows = _scalars(conn, pipeline_runs.c.stats, step="tb76.daily_analysis")
     expected_users = {str(x) for x in owners}; assert any(expected_users <= set(row['users']) for row in rows)
 
-def test_pn06_entry_analysis_task(pn06_engine, pg_url):
+def test_pn06_entry_analysis_task(pn06_engine, pg_url, live_day):
     with pn06_engine.begin() as conn:
         owner = _base(conn, strategy=True)[0]
     assert analysis_task(_settings(pg_url), str(D2), str(owner)) == 1
@@ -471,7 +476,7 @@ def test_pn06_entry_analysis_task(pn06_engine, pg_url):
         stats = _scalar(conn, pipeline_runs.c.stats, pipeline_runs.c.stats['user_id'].as_string() == str(owner), step='tb76.daily_analysis')
     assert "daily_bars_not_ready" in stats["users"][str(owner)]["issues"]
 
-def test_pn06_entry_report_task(pn06_engine, pg_url):
+def test_pn06_entry_report_task(pn06_engine, pg_url, live_day):
     with pn06_engine.begin() as conn:
         owner = _base(conn)[0]
     assert report_task(_settings(pg_url), str(D2), str(owner)) == 1
@@ -479,14 +484,60 @@ def test_pn06_entry_report_task(pn06_engine, pg_url):
         row = _one(conn, daily_reports, user_id=owner)
     assert row.body["data_status"] == "unavailable" and row.body["gaps"]
 
-def test_pn06_entry_recover_task(pn06_engine, pg_url, monkeypatch):
+def test_pn06_entry_recover_task(pn06_engine, pg_url, monkeypatch, live_day):
     with pn06_engine.begin() as conn:
-        owner = _base(conn)[0]; _run(conn, owner, step='tb76.intent.daily_analysis', status='running', started=dt.datetime.now(dt.UTC) - dt.timedelta(hours=3))
+        owner = _base(conn)[0]; _run(conn, owner, step='tb76.intent.daily_analysis', status='running', started=_at(D2, 14))
     cache = _Redis()
     monkeypatch.setattr(jobs, "_redis", lambda settings: cache)
     settings = _settings(pg_url)
     assert recover_task(settings) >= 1 and recover_task(settings) == 0
     assert any(x['task'] == ANALYZE and x['args'].get('user_id') == str(owner) for x in cache.rows)
+
+
+def test_daily_phase_rejects_noncurrent_trade_dates(pn06_engine, pg_url, monkeypatch, live_day):
+    settings = _settings(pg_url)
+    with pn06_engine.begin() as conn:
+        owner, other = _base(conn)
+    assert report_task(settings, str(D2), str(owner)) == 1
+    with pn06_engine.begin() as conn:
+        saved = _one(conn, daily_reports, user_id=owner)
+        stale = _run(conn, owner, step="tb76.intent.daily_analysis", status="running")
+        separate = _run(conn, other, step="tb76.intent.daily_analysis", status="running")
+    midnight = _at(D3, 0, 0).astimezone(dt.UTC)
+    assert midnight.date() == D2
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: midnight)
+    cache = _Redis()
+    monkeypatch.setattr(jobs, "_redis", lambda settings: cache)
+    assert recover_task(settings, str(owner)) == 0
+    assert not cache.rows
+    assert analysis_task(settings, str(D2), str(owner)) == 0
+    assert report_task(settings, str(D2), str(owner)) == 0
+    assert report_task(settings, str(D3 + dt.timedelta(days=1)), str(owner)) == 0
+    with pn06_engine.connect() as conn:
+        assert _one(conn, daily_reports, user_id=owner) == saved
+        closed = _one(conn, pipeline_runs, id=stale)
+        assert closed.status == "skipped" and closed.error == "daily_date_expired"
+        assert closed.stats["user_id"] == str(owner)
+        assert _one(conn, pipeline_runs, id=separate).status == "running"
+
+
+@pytest.mark.parametrize("checks_before_midnight", [1, 2])
+def test_live_report_cannot_commit_across_midnight(
+    pn06_engine, pg_url, monkeypatch, checks_before_midnight
+):
+    with pn06_engine.begin() as conn:
+        owner = _base(conn)[0]
+    clocks = iter([_at(D2, 23, 59)] * checks_before_midnight)
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: next(clocks, _at(D3, 0, 0)))
+    assert report_task(_settings(pg_url), str(D2), str(owner)) == 0
+    with pn06_engine.connect() as conn:
+        assert not _count(conn, daily_reports, user_id=owner)
+        row = conn.execute(select(pipeline_runs).where(
+            pipeline_runs.c.step == "tb76.daily_report",
+            pipeline_runs.c.stats["user_id"].astext == str(owner),
+        )).one()
+        assert row.status == "skipped" and not row.stats["users"]
+        assert row.error == "daily_date_expired"
 
 def test_pn06_entry_prepare():
     values = [D0.isoformat(), "2", _at(D0, 18).isoformat()]

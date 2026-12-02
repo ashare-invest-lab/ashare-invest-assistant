@@ -601,11 +601,12 @@ def test_snapshot_conflict_keeps_first_row(b_db: SimpleNamespace) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_analyze_off_keeps_legacy_issue_and_report(b_db: SimpleNamespace) -> None:
+def test_analyze_off_keeps_legacy_issue_and_report(b_db: SimpleNamespace, monkeypatch) -> None:
     """§8 :169；§3 :86。经 phase 跑 daily_analysis、daily_report。"""
     from app.db.tables.realtime import daily_reports, pipeline_runs
     from app.workers.daily import ANALYZE, REPORT, phase
 
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: _at(OPEN_10, 17, 30))
     settings = _settings(app_env="local", daily_bars_source="off", database_url=b_db.url)
     with b_db.engine.connect() as conn:
         before = _snap_count(conn)
@@ -1053,10 +1054,11 @@ def test_report_account_null_when_holding_unpriced_uncosted(b_db: SimpleNamespac
     assert any(g.get("key") == "account" for g in (report.body.get("gaps") or report.gaps or []))
 
 
-def test_analyze_empty_catalog_rejects_run(b_db: SimpleNamespace) -> None:
+def test_analyze_empty_catalog_rejects_run(b_db: SimpleNamespace, monkeypatch) -> None:
     """§12.2 :446。虚构卡无 source_hash；空目录整次 ANALYZE 被拒。"""
     from app.workers.daily import analysis_task
 
+    monkeypatch.setattr("app.workers.daily._phase_now", lambda: _at(OPEN_10, 17, 30))
     mod = _snapshot_mod()
     with b_db.engine.begin() as conn:
         conn.execute(text("DELETE FROM app.feature_catalog"))
