@@ -500,6 +500,16 @@ def _p13_phase(check, args, st_api, st_pro, base_api, base_pro, echo_url):
         check("p13 纯函数单测：" + n_, ok_, d_)
 
 
+def _is_egress_host(pool_key: str) -> bool:
+    from urllib.parse import urlsplit
+    e = urlsplit(c.ctx().egress_url)
+    p = urlsplit(pool_key)
+    return (p.hostname, p.port or (443 if p.scheme == "https" else 80)) == (
+        e.hostname,
+        e.port or (443 if e.scheme == "https" else 80),
+    )
+
+
 def dry_run(args) -> int:
     import dryrun_mock as m
 
