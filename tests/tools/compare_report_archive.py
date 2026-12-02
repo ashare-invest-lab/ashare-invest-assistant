@@ -56,9 +56,8 @@ SELECT r.id, r.user_id, r.account_id, r.trade_date, r.revision, r.status, r.gene
          FROM jsonb_array_elements(r.gaps) WITH ORDINALITY AS j(value, n)
        ) END
 FROM app.daily_reports AS r
-WHERE r.trade_date = %s
+WHERE r.user_id = %s AND r.account_id = %s AND r.trade_date = %s
   AND (%s::integer IS NULL OR r.revision = %s)
-  AND (%s::uuid IS NULL OR (r.user_id = %s AND r.account_id = %s))
 LIMIT 2
 """
 
@@ -109,7 +108,7 @@ class Archive:
 def _select(connection, selector, owner, account, label):
     rows = connection.execute(
         ARCHIVE_SQL,
-        (selector.day, selector.revision, selector.revision, owner, owner, account),
+        (owner, account, selector.day, selector.revision, selector.revision),
     ).fetchall()
     if len(rows) != 1:
         raise ArchiveError(f"{label}: expected one matching archive revision")
@@ -211,9 +210,9 @@ def _snapshot(archive, cards, aliases, label):
 
 
 def compare_archive(connection, baseline, later, *, owner=None, account=None):
-    """Compare an archive pair on a fresh connection and return aggregate counts."""
-    if (owner is None) != (account is None):
-        raise ArchiveError("provide both scope identifiers together")
+    """Compare an explicitly authorized scope on a fresh connection."""
+    if not isinstance(owner, UUID) or not isinstance(account, UUID):
+        raise ArchiveError("comparison requires an explicit owner and account scope")
     if baseline.day > later.day:
         raise ArchiveError("later archive precedes baseline")
     with connection.transaction():
@@ -294,7 +293,9 @@ def main(argv=None):
     try:
         args = parser.parse_args(argv)
         baseline, later = _selector(args.baseline), _selector(args.later)
-        owner, account = _scope_from_stdin() if args.scope_stdin else (None, None)
+        if not args.scope_stdin:
+            raise ArchiveError("supply the authorized owner and account via --scope-stdin")
+        owner, account = _scope_from_stdin()
         socket_dir = str(args.socket_dir)
         if not socket_dir.startswith("/") or "," in socket_dir or not args.socket_dir.is_dir():
             raise ArchiveError("use one existing absolute local socket directory")

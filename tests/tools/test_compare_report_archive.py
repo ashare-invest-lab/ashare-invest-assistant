@@ -125,6 +125,8 @@ class CompareArchivePG(unittest.TestCase):
             )
 
     def compare(self, *, old=1, new=1, old_day=None, new_day=None, **scope):
+        scope.setdefault("owner", self.user)
+        scope.setdefault("account", self.account)
         with self.connection() as connection:
             return compare_archive(
                 connection, Selection(old_day or self.old_day, old),
@@ -161,37 +163,47 @@ class CompareArchivePG(unittest.TestCase):
         self.archive(self.old_day, revision=2)
         self.archive(self.old_day, scope=another_owner)
         self.archive(self.new_day)
-        for old in (None, 1):
-            with self.subTest(old=old), self.assertRaisesRegex(ArchiveError, "one matching"):
-                self.compare(old=old)
+        with self.assertRaisesRegex(ArchiveError, "one matching"):
+            self.compare(old=None)
         self.assertEqual(self.compare(old=2, new=None)["verified_recovered"], 0)
-        self.assertEqual(
-            self.compare(old=1, owner=self.user, account=self.account)["baseline_gaps"], 0
-        )
-        with self.assertRaisesRegex(ArchiveError, "both scope"):
-            self.compare(owner=self.user)
+        self.assertEqual(self.compare(old=1)["baseline_gaps"], 0)
+
+    def test_scope_required_and_incorrect_scope_rejected_even_with_unique_dates(self):
+        self.archive(self.old_day)
+        self.archive(self.new_day)
+        with self.assertRaisesRegex(ArchiveError, "explicit owner and account"):
+            compare_archive(None, Selection(self.old_day, 1), Selection(self.new_day, 1))
+        with self.assertRaisesRegex(ArchiveError, "explicit owner and account"):
+            self.compare(account=None)
+        other_user, other_account = self.scope()
+        for owner, account in [(other_user, self.account), (self.user, other_account)]:
+            with self.subTest(owner_matches=owner == self.user):
+                with self.assertRaisesRegex(ArchiveError, "one matching") as error:
+                    self.compare(owner=owner, account=account)
+                self.assertNotIn(str(owner), str(error.exception))
+                self.assertNotIn(str(account), str(error.exception))
 
     def test_different_accounts_for_one_person_and_cross_person_are_rejected(self):
         self.archive(self.old_day)
         self.archive(self.new_day, scope=self.scope(user=self.user))
         self.archive(self.new_day + timedelta(days=1), scope=self.scope())
         for day in (self.new_day, self.new_day + timedelta(days=1)):
-            with self.subTest(day=day), self.assertRaisesRegex(ArchiveError, "same owner and account"):
+            with self.subTest(day=day), self.assertRaisesRegex(ArchiveError, "one matching"):
                 self.compare(new_day=day)
 
     def test_database_account_ownership_and_body_scope_must_both_agree(self):
         other_user, other_account = self.scope()
-        mismatches = [
-            ((self.user, other_account), {}),
-            ((other_user, other_account), {"account_id": str(self.account)}),
-            ((self.user, None), {}),
-        ]
+        mismatches = [((self.user, other_account), {}),
+                      ((other_user, other_account), {"account_id": str(self.account)})]
         for index, (scope, body) in enumerate(mismatches):
             old, new = self.old_day + timedelta(days=index * 2), self.new_day + timedelta(days=index * 2)
             self.archive(old, scope=scope, body_overrides=body)
             self.archive(new, scope=scope, body_overrides=body)
             with self.subTest(index=index), self.assertRaisesRegex(ArchiveError, "account scope"):
-                self.compare(old_day=old, new_day=new)
+                self.compare(old_day=old, new_day=new, owner=scope[0], account=scope[1])
+        self.archive(self.new_day + timedelta(days=3), scope=(self.user, None))
+        with self.assertRaisesRegex(ArchiveError, "one matching"):
+            self.compare(new_day=self.new_day + timedelta(days=3))
 
     def test_explicit_empty_is_valid_but_missing_legacy_inventory_is_rejected(self):
         self.archive(self.old_day)
@@ -285,13 +297,22 @@ class CompareArchivePG(unittest.TestCase):
         self.assertEqual(run.stderr, "")
         failed = subprocess.run(command + ["--unknown", code], capture_output=True, text=True)
         invalid_scope = subprocess.run(command, input=code, capture_output=True, text=True)
+        no_scope = subprocess.run(command[:-1], capture_output=True, text=True)
+        wrong_scope = subprocess.run(
+            command, input=f"{self.user}\n{uuid4()}\n", capture_output=True, text=True,
+        )
         self.assertEqual(failed.returncode, 2)
         self.assertEqual(invalid_scope.returncode, 2)
+        self.assertEqual(no_scope.returncode, 2)
+        self.assertEqual(wrong_scope.returncode, 2)
+        self.assertIn("via --scope-stdin", no_scope.stderr)
+        self.assertIn("one matching", wrong_scope.stderr)
         self.assertEqual(failed.stdout, "")
         for item in (str(self.user), str(self.account), code):
             self.assertNotIn(item, run.stdout)
             self.assertNotIn(item, failed.stderr)
             self.assertNotIn(item, invalid_scope.stderr)
+            self.assertNotIn(item, wrong_scope.stderr)
 
     def test_writer_role_is_rejected(self):
         self.archive(self.old_day)
@@ -300,6 +321,7 @@ class CompareArchivePG(unittest.TestCase):
             with self.assertRaisesRegex(ArchiveError, "without archive write grants"):
                 compare_archive(
                     connection, Selection(self.old_day, 1), Selection(self.new_day, 1),
+                    owner=self.user, account=self.account,
                 )
 
 
