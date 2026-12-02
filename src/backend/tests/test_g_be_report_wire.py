@@ -16,12 +16,24 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from sqlalchemy import Connection, Engine, create_engine, event, insert, select, text, update
+from sqlalchemy import (
+    Connection,
+    Engine,
+    Select,
+    create_engine,
+    event,
+    insert,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
+from app.aggregates import pnl_day
 from app.aggregates.market_projection import project_daily_report_market
 from app.api.v1.daily_reports import detail
+from app.api.v1.portfolio import _Acc, _Pos, previous_open_day
 from app.common.errors import AppError
 from app.config import Settings
 from app.db.base import SCHEMAS, metadata
@@ -30,6 +42,7 @@ from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
+    holdings,
     import_batches,
 )
 from app.db.tables.licences import VIEW_COLUMNS, user_data_licences
@@ -38,10 +51,12 @@ from app.db.tables.realtime import daily_reports, pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
+from app.importing.pipeline import rebuild_holdings
 from app.licences import service as licences
 from app.marketdata import daily_snapshot
-from app.reports import comparison, service
+from app.reports import comparison, dimensions, service
 from app.reports.models import DailyReport
+from app.schemas.enums import Dimension
 from app.workers import daily
 
 DAY = dt.date(2020, 1, 2)
@@ -598,6 +613,8 @@ def pnl_world(world: Connection) -> Connection:
             coverage_from=DAY,
             coverage_to=DAY,
             coverage_source="declared",
+            created_at=at(17, 19),
+            committed_at=at(17, 20),
         )
         .returning(import_batches.c.id)
     ).scalar_one()
@@ -611,6 +628,40 @@ def pnl_world(world: Connection) -> Connection:
         )
     )
     return world
+
+
+def _prior_bar(
+    conn: Connection, day: dt.date, high: int, close: Decimal, seen: dt.datetime
+) -> None:
+    values = {"day": day, "high": high, "close": close, "t": seen, "code": CODES[0], "l": LICENCE}
+    conn.execute(
+        text("""
+        INSERT INTO market.daily_bars (code,trade_date,open,high,low,close,volume,
+          source,source_licence_id,is_suspended,fetched_at)
+          VALUES (:code,:day,10,:high,10,:close,100,'mairui',:l,false,:t)
+        """),
+        values,
+    )
+
+
+def test_report_pnl_day_uses_previous_close_and_net_flow(pnl_world: Connection) -> None:
+    previous = dt.timedelta(days=1)
+    _prior_bar(pnl_world, DAY - previous, 11, Decimal("10.1234"), at(17, 20) - previous)
+    body = report_body(pnl_world)
+    assert body["account"]["pnl_day"] == "88.54"
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+
+
+def test_report_pnl_day_keeps_algorithm_gap_without_previous_close(pnl_world: Connection) -> None:
+    body = report_body(pnl_world)
+    assert body["account"]["pnl_day"] is None
+    assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
+        {
+            "key": "account.pnl_day",
+            "reason": "no_source",
+            "message": "部分持仓缺少上一交易日的合格收盘价。",
+        }
+    ]
 
 
 def test_report_valuations_use_previous_final_bar_when_today_is_intraday(
@@ -809,3 +860,400 @@ def test_reader_preserves_frozen_market_zero_and_empty_denominator(trading: int)
         assert frozen.breadth.down == 3
     else:
         assert frozen.breadth is None
+
+
+@pytest.mark.parametrize("bar_state", ["final", "suspended", "missing"])
+def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
+    monkeypatch: pytest.MonkeyPatch, bar_state: str
+) -> None:
+    conn = MagicMock()
+    code = CODES[0]
+    prices = {"open": 10, "high": 11, "low": 10, "close": 11}
+    source = {"source": "mairui", "source_licence_id": LICENCE, "fetched_at": at(17, 10)}
+    bar = SimpleNamespace(**prices, **source, trade_date=DAY, is_suspended=bar_state == "suspended")
+    conn.execute.return_value.__iter__.return_value = [SimpleNamespace(code=code, name="虚构证券")]
+    conn.execute.return_value.first.side_effect = [None if bar_state == "missing" else bar, None]
+    conn.execute.return_value.scalar_one_or_none.return_value = None
+    account_id = uuid.UUID(int=104)
+    now = at(18, 0)
+    cash = Decimal("1000")
+    account = _Acc(cash=cash, positions={code: _Pos(qty=Decimal(100), cost_total=Decimal(900))})
+    monkeypatch.setattr("app.reports.report_pnl_evidence.inputs_visible", Mock(return_value=True))
+    monkeypatch.setattr("app.reports.report_pnl_evidence.cash_endpoint", lambda *_: (now, False))
+    calculate = Mock(return_value=(Decimal("-0.004"), None))
+    empty = {"facts": [], "feature_refs": [], "gaps": [], "data_as_of": None}
+    empty_dimensions = [
+        dict(empty, dimension=d.value, data_status="unavailable") for d in Dimension
+    ]
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=LICENCE))
+    monkeypatch.setattr(
+        dimensions,
+        "build_with_suspension",
+        Mock(return_value=(uuid.UUID(int=105), empty_dimensions, [], False)),
+    )
+    reads = {
+        "select_account": account_id,
+        "_account": account,
+        "_ledger_as_of": None,
+        "_market_gaps": [],
+        "_fill_close": [],
+        "apply_comparison": True,
+        "latest": None,
+    }
+    for attr, value in reads.items():
+        monkeypatch.setattr(service, attr, Mock(return_value=value))
+    monkeypatch.setattr(pnl_day, "account_pnl_day", calculate)
+
+    service.build(conn, OWNER, DAY, now)
+    body = next(
+        statement.compile().params["body"]
+        for call in conn.execute.call_args_list
+        if (statement := call.args[0]).is_insert and statement.table is daily_reports
+    )
+    day_gaps = [gap["message"] for gap in body["gaps"] if gap["key"] == "account.pnl_day"]
+    if bar_state == "final":
+        assert body["account"]["pnl_day"] == "0.00"
+        assert day_gaps == []
+        calculate.assert_called_once_with(
+            conn, OWNER, account_id, DAY, now, cash, [(Decimal(1100), at(15, 0))], previous_open_day
+        )
+    else:
+        assert body["account"]["pnl_day"] is None
+        assert day_gaps == ["部分持仓缺少当日收盘价，日盈亏不计算。"]
+        calculate.assert_not_called()
+
+
+BROKER_BASE_DAY = dt.date(2019, 12, 31)
+BROKER_BASE_AT = dt.datetime.combine(BROKER_BASE_DAY, dt.time(17, 20), daily_snapshot.BEIJING)
+
+
+def record_broker_snapshot(
+    conn: Connection,
+    account_id: uuid.UUID,
+    version: int,
+    stamp: dt.datetime,
+    cash: int | None,
+    positions: dict[str, int | None],
+) -> None:
+    binding = {"a": account_id, "u": OWNER, "t": stamp, "v": version, "cash": cash}
+    snapshot_id = conn.execute(
+        text("""
+        WITH batch AS (INSERT INTO app.import_batches
+          (user_id,account_id,kind,status,created_at,committed_at,snapshot_as_of)
+          VALUES (:u,:a,'positions','committed',:t,:t,:t) RETURNING id)
+        INSERT INTO app.broker_position_snapshots
+          (account_id,import_batch_id,version_no,cash_balance,as_of,created_at)
+          SELECT :a,id,:v,:cash,:t,:t FROM batch RETURNING id
+        """),
+        binding,
+    ).scalar_one()
+    for code, qty in positions.items():
+        conn.execute(
+            insert(broker_position_snapshot_items).values(
+                snapshot_id=snapshot_id, security_code=code, quantity=qty, broker_cost_price=9
+            )
+        )
+
+
+@pytest.fixture
+def broker_pnl_world(world: Connection) -> tuple[uuid.UUID, uuid.UUID]:
+    account_id = world.execute(
+        insert(accounts).values(user_id=OWNER, name="虚构账户").returning(accounts.c.id)
+    ).scalar_one()
+    holiday = DAY - dt.timedelta(days=1)
+    world.execute(
+        insert(trading_calendar),
+        [{"date": BROKER_BASE_DAY, "is_open": True}, {"date": holiday, "is_open": False}],
+    )
+    _prior_bar(world, BROKER_BASE_DAY, 10, Decimal(10), BROKER_BASE_AT)
+    cash_batch_id = world.execute(
+        text("""
+        INSERT INTO app.import_batches
+          (user_id,account_id,kind,status,coverage_from,coverage_to,coverage_source,created_at,committed_at)
+          VALUES (:u,:a,'cash_movements','committed',:lo,:hi,'declared',:c,:t) RETURNING id
+        """),
+        {"u": OWNER, "a": account_id, "lo": holiday, "hi": DAY, "c": at(17, 19), "t": at(17, 20)},
+    ).scalar_one()
+    return account_id, cash_batch_id
+
+
+@pytest.mark.parametrize(
+    ("side", "code", "base_qty", "trade_price", "stamp_tax", "cash", "assets", "pnl"),
+    [
+        ("buy", CODES[2], 100, 10, 0, 3995, "6195.00", "195.00"),
+        ("sell", CODES[0], 200, 12, 1, 6194, "7294.00", "294.00"),
+    ],
+    ids=["buy", "sell"],
+)
+def test_report_broker_pnl_day_with_trade(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    side: str,
+    code: str,
+    base_qty: int,
+    trade_price: int,
+    stamp_tax: int,
+    cash: int,
+    assets: str,
+    pnl: str,
+) -> None:
+    account_id, _ = broker_pnl_world
+    record_broker_snapshot(world, account_id, 1, BROKER_BASE_AT, 5000, {CODES[0]: base_qty})
+    world.execute(
+        text("""
+        INSERT INTO app.opening_positions (account_id,security_code,quantity,cost_price,as_of_date)
+          VALUES (:a,:code,:qty,9,:day)
+        """),
+        {"a": account_id, "code": CODES[0], "qty": base_qty, "day": BROKER_BASE_DAY},
+    )
+    trade_params = {"u": OWNER, "a": account_id, "code": code, "side": side, "price": trade_price}
+    clocks = {"day": DAY, "t": at(10, 0), "c": at(10, 1)}
+    world.execute(
+        text("""
+        INSERT INTO app.trades (user_id,account_id,security_code,side,quantity,price,commission,
+          stamp_tax,cash_balance_after,trade_date,traded_at,created_at,source)
+          VALUES (:u,:a,:code,:side,100,:price,5,:tax,:cash,:day,:t,:c,'manual')
+        """),
+        {**trade_params, **clocks, "tax": stamp_tax, "cash": cash},
+    )
+    rebuild_holdings(world, account_id)
+    # 重放默认盖上执行时钟，夹具将重建时间固定在历史日报可见范围内。
+    world.execute(
+        update(holdings).where(holdings.c.account_id == account_id).values(rebuilt_at=at(10, 1))
+    )
+    body = report_body(world)
+    assert Decimal(body["account"]["cash"]) == Decimal(cash)
+    assert body["account"]["total_assets"] == assets
+    assert body["account"]["pnl_day"] == pnl
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+    record_broker_snapshot(world, account_id, 2, at(9, 30), 5000, {CODES[0]: base_qty})
+    assert report_body(world)["account"] is None  # a morning receipt cannot cover the later fill
+
+
+@pytest.mark.parametrize(
+    ("kind", "amount", "cash", "assets", "pnl"),
+    [
+        ("deposit", 10000, 15000, "16100.00", "100.00"),
+        ("dividend", 30, 5030, "6130.00", "130.00"),
+    ],
+    ids=["deposit", "dividend"],
+)
+def test_report_broker_pnl_day_with_cash_movement(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    kind: str,
+    amount: int,
+    cash: int,
+    assets: str,
+    pnl: str,
+) -> None:
+    account_id, cash_batch_id = broker_pnl_world
+    record_broker_snapshot(world, account_id, 1, BROKER_BASE_AT, 5000, {CODES[0]: 100})
+    record_broker_snapshot(world, account_id, 2, at(17, 20), cash, {CODES[0]: 100})
+    world.execute(
+        insert(cash_movements).values(
+            account_id=account_id,
+            import_batch_id=cash_batch_id,
+            kind=kind,
+            amount=amount,
+            occurred_at=at(10, 0),
+        )
+    )
+    body = report_body(world)
+    assert Decimal(body["account"]["cash"]) == Decimal(cash)
+    assert body["account"]["total_assets"] == assets
+    assert body["account"]["pnl_day"] == pnl
+    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
+
+
+MISSING_INPUTS = [
+    ("calendar", "no_source", "交易日历缺少严格上一交易日。"),
+    (
+        "active_licence",
+        "data_licence_unavailable",
+        "本人数据证书不可用，无法读取上一交易日收盘价。",
+    ),
+    ("base_snapshot", "user_input_missing", "缺少上一交易日持仓快照。"),
+    ("base_cash", "user_input_missing", "上一交易日持仓快照缺少现金余额。"),
+    ("base_quantity", "user_input_missing", "基准快照缺少持仓数量。"),
+    ("base_close_licence", "no_source", "部分持仓缺少上一交易日的合格收盘价。"),
+    pytest.param(
+        "base_final_close",
+        "no_source",
+        "部分持仓缺少上一交易日的合格收盘价。",
+    ),
+    ("today_cash", "user_input_missing", "缺少当前现金余额。"),
+    ("today_final_close", "no_source", "部分持仓缺少当日收盘价，日盈亏不计算。"),
+    ("cash_coverage", "user_input_missing", "缺少窗口内完整银证流水覆盖。"),
+]
+
+
+@pytest.mark.parametrize(
+    ("missing", "reason", "message"),
+    MISSING_INPUTS,
+    ids=[
+        (case.values[0] if hasattr(case, "values") else case[0]).replace("_", "-")
+        for case in MISSING_INPUTS
+    ],
+)
+def test_report_broker_pnl_day_missing_input(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    missing: str,
+    reason: str,
+    message: str,
+) -> None:
+    account_id, cash_batch_id = broker_pnl_world
+    today_positions = {} if missing == "active_licence" else {CODES[0]: 100}
+    base_positions = {CODES[0]: None} if missing == "base_quantity" else today_positions
+    if missing != "base_snapshot":
+        cash = None if missing == "base_cash" else 5000
+        record_broker_snapshot(world, account_id, 1, BROKER_BASE_AT, cash, base_positions)
+    record_broker_snapshot(
+        world, account_id, 2, at(17, 20), None if missing == "today_cash" else 5000, today_positions
+    )
+    base_bar = update(daily_bars).where(
+        daily_bars.c.code == CODES[0], daily_bars.c.trade_date == BROKER_BASE_DAY
+    )
+    targeted = {
+        "calendar": update(trading_calendar)
+        .where(trading_calendar.c.date == BROKER_BASE_DAY)
+        .values(is_open=False),
+        "active_licence": update(user_data_licences)
+        .where(user_data_licences.c.id == LICENCE)
+        .values(paused_until=at(19, 0)),
+        "base_close_licence": base_bar.values(source_licence_id=uuid.UUID(int=106)),
+        "base_final_close": base_bar.values(fetched_at=BROKER_BASE_AT.replace(minute=9)),
+        "today_final_close": update(daily_bars)
+        .where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+        .values(fetched_at=at(17, 9)),
+        "cash_coverage": update(import_batches)
+        .where(import_batches.c.id == cash_batch_id)
+        .values(coverage_from=None, coverage_to=None),
+    }
+    if missing in targeted:
+        world.execute(targeted[missing])
+    body = report_body(world)
+    if missing == "today_cash":
+        assert body["account"]["cash"] is None
+        assert body["account"]["total_assets"] is None
+    assert body["account"]["pnl_day"] is None
+    assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
+        {"key": "account.pnl_day", "reason": reason, "message": message}
+    ]
+
+
+def test_base_final_close_runs_without_expected_failure_or_skip() -> None:
+    parametrize = next(
+        mark
+        for mark in test_report_broker_pnl_day_missing_input.pytestmark
+        if mark.name == "parametrize"
+    )
+    cases = parametrize.args[1]
+    case = next(
+        case
+        for case, case_id in zip(cases, parametrize.kwargs["ids"], strict=True)
+        if case_id == "base-final-close"
+    )
+    assert all(mark.name not in {"xfail", "skip", "skipif"} for mark in case.marks)
+
+
+VALID_SOURCE_CASES = ("timely", "withdrawal", "duplicate", "later-import-of-morning-base")
+MISSING_SOURCE_CASES = [
+    ("conflicting-duplicate", "inferred-only", "sibling-coverage"),
+    ("late-coverage", "late-flow", "flow-after-endpoint", "flow-at-endpoint-no-balance"),
+    ("late-licence", "licence-paused-at-cutoff"),
+    ("late-current-close", "incomplete-current-bar", "incomplete-current-quantity"),
+    ("late-base-snapshot", "intraday-base", "current-missing", "assumed-current-snapshot"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [(name, "0.00") for name in VALID_SOURCE_CASES]
+    + [(name, None) for group in MISSING_SOURCE_CASES for name in group],
+)
+def test_report_freezes_cash_inputs(
+    world: Connection,
+    broker_pnl_world: tuple[uuid.UUID, uuid.UUID],
+    case: str,
+    expected: str | None,
+) -> None:
+    account, batch = broker_pnl_world
+    cash = 975 if case == "withdrawal" else 1025
+    stamp = BROKER_BASE_AT.replace(hour=10) if case == "intraday-base" else BROKER_BASE_AT
+    record_broker_snapshot(world, account, 1, stamp, 1000, {CODES[0]: 1})
+    if case == "later-import-of-morning-base":
+        record_broker_snapshot(
+            world, account, 2, BROKER_BASE_AT.replace(hour=10), 700, {CODES[0]: 2}
+        )
+    if case != "current-missing":
+        version = 3 if case == "later-import-of-morning-base" else 2
+        record_broker_snapshot(world, account, version, at(17, 20), cash, {CODES[0]: 1})
+    today = update(daily_bars).where(daily_bars.c.code == CODES[0], daily_bars.c.trade_date == DAY)
+    world.execute(today.values(close=10))
+    flow = {
+        "account_id": account,
+        "kind": "withdraw" if case == "withdrawal" else "deposit",
+        "amount": 25,
+        "dedup_key": "fixture-flow",
+        "occurred_at": at(10, 0),
+    }
+    world.execute(insert(cash_movements).values(**flow, import_batch_id=batch))
+    license_update = update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+    batch_update = update(import_batches).where(import_batches.c.id == batch)
+    movement = update(cash_movements).where(cash_movements.c.import_batch_id == batch)
+    snaps = broker_position_snapshots.c
+    own = snaps.account_id == account
+
+    def batch_for(version: int) -> Select[Any]:
+        return select(snaps.import_batch_id).where(own, snaps.version_no == version)
+
+    bad_snapshot = update(import_batches).where(import_batches.c.id.in_(batch_for(2)))
+    bad_item = update(broker_position_snapshot_items).where(
+        broker_position_snapshot_items.c.snapshot_id.in_(
+            select(snaps.id).where(own, snaps.version_no == 2)
+        )
+    )
+    cases = {
+        "late-coverage": batch_update.values(committed_at=at(18, 1)),
+        "late-flow": movement.values(occurred_at=at(18, 1)),
+        "flow-after-endpoint": movement.values(occurred_at=at(17, 25)),
+        "flow-at-endpoint-no-balance": movement.values(occurred_at=at(17, 20)),
+        "late-current-close": today.values(fetched_at=at(17, 45)),
+        "incomplete-current-bar": today.values(open=None),
+        "late-base-snapshot": update(import_batches)
+        .where(import_batches.c.id.in_(batch_for(1)))
+        .values(committed_at=at(18, 1)),
+        "assumed-current-snapshot": bad_snapshot.values(
+            file_findings=[{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}], snapshot_as_of=None
+        ),
+        "incomplete-current-quantity": bad_item.values(quantity=None),
+        "inferred-only": batch_update.values(coverage_source="inferred"),
+        "late-licence": license_update.values(status_changed_at=at(17, 45)),
+        "licence-paused-at-cutoff": license_update.values(paused_until=at(17, 45)),
+    }
+    if case in cases:
+        world.execute(cases[case])
+    elif case in ("duplicate", "conflicting-duplicate"):
+        source = select(import_batches).where(import_batches.c.id == batch)
+        original = world.execute(source).mappings().one()
+        other = {**original, "id": uuid.uuid4()}
+        world.execute(insert(import_batches), other)
+        if case == "conflicting-duplicate":
+            flow["amount"] = 26
+        world.execute(insert(cash_movements).values(**flow, import_batch_id=other["id"]))
+    elif case == "sibling-coverage":
+        other_id = uuid.uuid4()
+        world.execute(
+            insert(accounts).values(
+                id=other_id,
+                user_id=OWNER,
+                name="虚构第二账户",
+                created_at=dt.datetime.now(dt.UTC) + dt.timedelta(days=1),
+            )
+        )
+        world.execute(batch_update.values(account_id=other_id))
+    body = report_body(world)
+    assert body["account"]["pnl_day"] == expected
+    assert any(g["key"] == "account.pnl_day" for g in body["gaps"]) == (expected is None)
