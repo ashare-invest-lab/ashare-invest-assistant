@@ -30,13 +30,20 @@ def test_evidence_rows_are_fixed_and_deduplicated(c2_world):  # noqa: F811
     observe("wire", {**base, "http_status": None})
     observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 5})
     observe("settled", {**base})
+    with engine.connect() as conn:
+        first_finished = conn.scalar(select(ingest_request_log.c.finished_at).where(
+            ingest_request_log.c.status == "done"))
+    observe("settled", {**base})
     observe("response", {**base, "http_status": 200, "classification": "ok", "latency_ms": 5})
     observe("wire", {**base, "http_status": None})
     observe("error", {**base, "token": "uncertain_network_result"})
     with engine.connect() as conn:
         rows = conn.execute(select(ingest_request_log).order_by(ingest_request_log.c.requested_at)).mappings().all()
+        late_finished = conn.scalar(select(ingest_request_log.c.finished_at).where(
+            ingest_request_log.c.status == "done"))
     assert len(rows) == 2
     assert [row["status"] for row in rows] == ["dropped", "done"]
+    assert first_finished is not None and late_finished == first_finished
     assert all(row["endpoint_key"] == "daily_bars.history" for row in rows)
     assert all("999991.SH" in row["dedup_key"] for row in rows)
 

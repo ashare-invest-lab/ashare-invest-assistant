@@ -343,7 +343,8 @@ def _transport_evidence(
                     ))
                 elif phase == "settled" and existing["status"] in {"done", "failed"}:
                     conn.execute(update(ingest_request_log).where(
-                        ingest_request_log.c.id == row_id
+                        ingest_request_log.c.id == row_id,
+                        ingest_request_log.c.finished_at.is_(None),
                     ).values(finished_at=now))
         except Exception:  # noqa: BLE001 - evidence write must never change delivery
             audit["transport_evidence_write_failed"] = True

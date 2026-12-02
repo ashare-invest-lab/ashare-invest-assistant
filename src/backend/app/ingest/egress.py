@@ -820,6 +820,8 @@ def mairui_get(
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
+                    if on_transport is None:
+                        return
                     try:
                         check_gates()
                         check_shared_state()
