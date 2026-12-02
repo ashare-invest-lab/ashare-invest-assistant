@@ -3,6 +3,8 @@ import { ArrowLeftOutlined } from '@ant-design/icons';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { useMe } from '../../api/queries';
+import { useReviewTrades, type TradePick } from './ReviewTrades';
 import { reviewKeys, useCreateReviewVersion, useReview, useReviewVersions } from '../../api/reviewQueries';
 import type { DataStatus } from '../../api/enums';
 import type { Evidence, Gap, ReviewDetail, ReviewVersion } from '../../api/types';
@@ -78,6 +80,8 @@ const isVersionConflict = (error: unknown): error is ApiError =>
 type ReviewVersionDraft = {
   baseVersionNo: number;
   baseLessons: string | null;
+  baseTradeIds: string[];
+  picks: TradePick[];
   baseTags: string[];
   baseTagsText: string;
   lessons: string;
@@ -97,12 +101,18 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const queryClient = useQueryClient();
   const saveVersion = useCreateReviewVersion(review.id);
   const { current_version: current, current_version_no: currentNo } = review;
+  const trades = useReviewTrades(draft ? review : null, draft?.picks ?? [], (picks) => {
+    if (draft) setDraft({ ...draft, picks });
+  }, saveVersion.isPending);
   const openDraft = () => {
+    trades.reset();
     if (!current || currentNo === null) return;
     saveVersion.reset();
     const tagsText = current.tags.join(', ');
     setDraft({
       baseVersionNo: currentNo,
+      baseTradeIds: current.trade_ids,
+      picks: [...new Set(current.trade_ids)].map((id) => ({ id })),
       baseLessons: normalizeLessons(current.lessons),
       baseTags: current.tags,
       baseTagsText: tagsText,
@@ -112,7 +122,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
     });
   };
 
-  if (!draft) return <Button size="small" onClick={openDraft} disabled={!current || currentNo === null} data-testid="review-edit-version">修订当前版</Button>;
+  if (!draft) return <Button size="small" onClick={openDraft} disabled={!trades.owner || !current || currentNo === null} data-testid="review-edit-version">修订当前版</Button>;
 
   const lessons = normalizeLessons(draft.lessons);
   // A rebase resets the text baseline while keeping any outstanding draft tag edits.
@@ -120,7 +130,9 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const currentTags = current?.tags ?? draft.baseTags;
   const currentLessons = normalizeLessons(current?.lessons ?? null);
   const tags = editedTags ?? currentTags;
-  const changed = lessons !== currentLessons || !sameTags(tags, currentTags);
+  const latestIds = current?.trade_ids ?? draft.baseTradeIds;
+  const tradesChanged = !sameTags(trades.ids, draft.baseTradeIds);
+  const changed = tradesChanged || lessons !== currentLessons || !sameTags(tags, currentTags);
   const draftLessonsChanged = lessons !== draft.baseLessons;
   const draftTagsChanged = editedTags !== undefined && !sameTags(editedTags, draft.baseTags);
   const latestLessonsChanged = currentLessons !== draft.baseLessons;
@@ -135,7 +147,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const conflictVersion = typeof reportedVersion === 'number' ? (currentNo !== null && currentNo > reportedVersion ? currentNo : reportedVersion)
     : baseChanged && !saveVersion.isPending ? currentNo : null;
   const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
-  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !tooManyTags && !saveVersion.isPending;
+  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !trades.blocked && !tooManyTags && !saveVersion.isPending;
   const latestLessonsText = currentLessons ?? '暂无笔记';
   const latestTagsText = currentTags.length ? currentTags.join('、') : '（无）';
   const rebase = () => {
@@ -148,8 +160,18 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
     if (draftTagsChanged && latestTagsChanged) {
       rebaseNotes.push(`标签：你和第 ${conflictVersion} 版都改了，已保留你的草稿；第 ${conflictVersion} 版的标签是「${latestTagsText}」，提交将覆盖它，请核对。`);
     }
+    // Reapply only explicit additions/removals. Preserve concurrent additions
+    // and don't resurrect a reference the newer version removed.
+    const removed = draft.baseTradeIds.filter((id) => !trades.ids.includes(id));
+    const added = draft.picks.filter((p) => !draft.baseTradeIds.includes(p.id) && !latestIds.includes(p.id));
+    const picks = [...new Set(latestIds)].filter((id) => !removed.includes(id)).map((id) => ({ id }));
+    if (tradesChanged && !sameTags(latestIds, draft.baseTradeIds)) {
+      rebaseNotes.push('成交引用已按最新版本和你的增删合并。请核对已选明细后再保存。');
+    }
     setDraft({
       baseVersionNo: conflictVersion,
+      baseTradeIds: latestIds,
+      picks: [...picks, ...added],
       baseLessons: currentLessons,
       baseTags: current.tags,
       baseTagsText: tagsText,
@@ -171,7 +193,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       period_start: review.period_start,
       period_end: review.period_end,
       plan_version_ids: current.plan_version_ids,
-      trade_ids: current.trade_ids,
+      trade_ids: trades.ids,
       judgement: current.attribution.judgement,
       lessons,
       tags,
@@ -206,6 +228,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
           aria-describedby={tooManyTags ? 'review-version-tags-limit' : undefined} disabled={saveVersion.isPending}
           onChange={(event) => setDraft({ ...draft, tags: event.target.value })} />
       </label>
+      {trades.field}
       {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
       {conflictVersion !== null ? (
         <div className="small error-box" role="alert" data-testid="review-version-save-error">
@@ -213,6 +236,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
           {canRebase ? (
             <div data-testid="review-version-conflict-latest" style={{ whiteSpace: 'pre-wrap' }}>
               <div>第 {conflictVersion} 版笔记：{latestLessonsText}（{rebaseFieldHint(conflictVersion, draftLessonsChanged, latestLessonsChanged)}）</div>
+              <div>第 {conflictVersion} 版关联 {latestIds.length} 笔成交，改底后保留你的增删。</div>
               <div>第 {conflictVersion} 版标签：{latestTagsText}（{rebaseFieldHint(conflictVersion, draftTagsChanged, latestTagsChanged)}）</div>
             </div>
           ) : null}
@@ -235,6 +259,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
 }
 
 export function ReviewDetailPage() {
+  const me = useMe();
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -275,7 +300,8 @@ export function ReviewDetailPage() {
           <p style={{ whiteSpace: 'pre-wrap' }}>{version.lessons || '暂无笔记。'}</p>
           <DataStatusTag status={version.data_status} asOf={version.data_as_of} gaps={version.gaps} />
           <div className="small muted" style={{ marginTop: 6 }}>版本创建于 {fmtTime(version.created_at)}</div>
-          {version.trade_ids.length ? <div className="small" style={{ marginTop: 6 }}>成交引用：{version.trade_ids.map((tradeId) => <Link key={tradeId} to={`/portfolio?tab=trades&trade_id=${encodeURIComponent(tradeId)}`} data-testid={`review-trade-link-${tradeId}`}>{tradeId}</Link>)}</div> : null}
+          {version.excluded_trade_ids?.length ? <div className="small gap-note">有 {version.excluded_trade_ids.length} 笔成交未计入本版。</div> : null}
+          {version.trade_ids.length ? <div className="small" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>成交引用：{version.trade_ids.map((tradeId) => <Link key={tradeId} to={`/portfolio?tab=trades&trade_id=${encodeURIComponent(tradeId)}`} data-testid={`review-trade-link-${tradeId}`}>{tradeId}{version.evidence?.some((e) => e.key === 'trade' && e.value === tradeId) ? '（本版有证据）' : '（本版未见成交证据）'} </Link>)}</div> : null}
         </section>
         <section className="panel" data-testid="review-judgement"><div className="panel-head"><span className="panel-title">判断标注</span></div>{version.attribution.judgement.length ? version.attribution.judgement.map((j, i) => <div key={`${j.condition_text}-${i}`} className="small" style={{ marginBottom: 4 }}><b>{j.condition_text}</b> · {j.fulfilled === null ? '未知' : j.fulfilled ? '已满足' : '未满足'}{j.note ? ` · ${j.note}` : ''}</div>) : <span className="muted small">暂无判断标注。</span>}</section>
         <MetricBlock version={version} />
@@ -284,7 +310,7 @@ export function ReviewDetailPage() {
       <section className="panel" data-testid="review-versions">
         <div className="panel-head"><span className="panel-title">版本</span><Select aria-label="复盘版本" value={shownNo ?? undefined} placeholder="选择版本" loading={versions.isPending} style={{ width: 140 }} options={allVersions.map((v) => ({ value: v.version_no, label: `第 ${v.version_no} 版` }))} onChange={(v: number) => selectVersion(v)} /></div>
         {allVersions.map((v) => <Button key={v.version_no} size="small" type={v.version_no === shownNo ? 'primary' : 'default'} onClick={() => selectVersion(v.version_no)} data-testid={`review-version-${v.version_no}`}>第 {v.version_no} 版 · {fmtTime(v.created_at)}</Button>)}
-        <ReviewVersionEditor key={r.id} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
+        <ReviewVersionEditor key={JSON.stringify([me.data?.id, r.id])} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
       </section>
       <section className="panel" data-testid="review-timeline"><div className="panel-head"><span className="panel-title">时间线</span></div>{r.timeline.length ? r.timeline.map((item, i) => { const label = labelOf(TIMELINE_LABELS, item.kind); return <div key={`${item.at}-${i}`} className="small"><span className={label ? undefined : 'muted'}>{label ?? '未知'}</span> · {fmtTime(item.at)}{item.version_no ? ` · 第 ${item.version_no} 版` : ''}{item.evidence_ids.length ? <> · <EvidenceChips ids={item.evidence_ids} evidence={evidence} /></> : null}</div>; }) : <span className="muted small">暂无时间线。</span>}</section>
     </div>
