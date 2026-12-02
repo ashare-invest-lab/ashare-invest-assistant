@@ -287,6 +287,17 @@ def test_exact_day_includes_suspended_but_excludes_unknown_status(pg: Connection
     assert rows[0]["is_suspended"] is True
 
 
+def test_exact_day_admits_only_stock_suspensions(pg: Connection) -> None:
+    seed(pg, CODE_A, DAY, suspended=True, close=None, pre_close=None)
+    seed(pg, CODE_B, DAY, suspended=True)
+    seed(pg, CODE_C, DAY, suspended=False)
+    rows = _daily_rows(
+        pg, (CODE_A, CODE_B, CODE_C), LICENCE_A, DAY, at(DAY, 17, 15),
+        exact_day=True, index_codes=(CODE_B, CODE_C),
+    )
+    assert [cast(Row[tuple[object, ...]], row)._mapping["code"] for row in rows] == [CODE_A, CODE_C]
+
+
 def test_fallback_suspended_rows_neither_qualify_a_day_nor_return(pg: Connection) -> None:
     active_code, suspended_code = "999991.SH", "999992.SH"
     seed(pg, active_code, NOV_11)

@@ -4,25 +4,20 @@ import { ownValue } from '../../lib/enumValue';
 
 const snapshotLabels = { close: '收盘已核实比例（含停牌）', intraday: '盘中观察覆盖率' };
 
-function snapshotPercentage({ mode, eligible, observed, trading, suspended, missing }: MarketBasisData): string {
-  if (eligible === null || !Number.isSafeInteger(eligible) || eligible <= 0
-    || observed === null || !Number.isSafeInteger(observed) || observed < 0) return '—';
+function snapshotPercentage({ mode, source, eligible, observed, trading, suspended, missing }: MarketBasisData): string {
+  if ((mode !== 'close' && mode !== 'intraday') || typeof source !== 'string' || !source.trim()
+    || eligible == null || !Number.isSafeInteger(eligible) || eligible <= 0 || observed == null) return '—';
+  const counts = [observed, trading, suspended, missing];
+  if (counts.some(n => n != null && (!Number.isSafeInteger(n) || n < 0 || n > eligible))
+    || (trading ?? 0) > observed || (mode === 'close' && suspended == null)) return '—';
 
-  let known = observed;
-  if (mode === 'close') {
-    if (suspended === null || !Number.isSafeInteger(suspended) || suspended < 0) return '—';
-    if (suspended > 0) {
-      // The remaining count distinguishes old snapshots (suspensions inside observed)
-      // from new closes (suspensions counted separately). Both keep their stored counts.
-      if (missing == null) return '—';
-      const included = observed + missing === eligible && (trading ?? 0) + suspended <= observed;
-      if (!included) known += suspended;
-    }
-  } else if (mode !== 'intraday') {
-    return '—';
-  }
-
-  if (known > eligible || (missing != null && known + missing !== eligible)) return '—';
+  const fitsPool = (known: number) => known <= eligible && (missing == null || known + missing === eligible);
+  const totals = new Set<number>();
+  // Intraday and older archives include suspensions in observed. New closes count them separately.
+  if ((trading ?? 0) + (suspended ?? 0) <= observed && fitsPool(observed)) totals.add(observed);
+  if (mode === 'close' && suspended != null && fitsPool(observed + suspended)) totals.add(observed + suspended);
+  const [known] = totals;
+  if (totals.size !== 1 || known === undefined) return '—';
   return `${((known / eligible) * 100).toFixed(1)}%`;
 }
 

@@ -45,6 +45,10 @@ describe('MarketBasis 覆盖率', () => {
     ['旧收盘快照停牌已在观察内', { eligible: 5, observed: 3, trading: 2, suspended: 1, missing: 2 }, '60.0%'],
     ['新旧两种口径都不吻合', { eligible: 5, observed: 3, suspended: 1, missing: 3 }, '—'],
     ['不能区分停牌是否已计入时不推算', { eligible: 5, observed: 3, suspended: 1, missing: null }, '—'],
+    ['缺失未报但确认无停牌', { eligible: 4, observed: 2, trading: 2, suspended: 0, missing: null }, '50.0%'],
+    ['缺失未报但交易与停牌确定分列', { eligible: 4, observed: 2, trading: 2, suspended: 1, missing: null }, '75.0%'],
+    ['事后归档未列来源', { source: null }, '—'],
+    ['成交数大于观察数', { eligible: 4, observed: 2, trading: 5, suspended: 0, missing: 2 }, '—'],
     ['资格池非有限', { eligible: Infinity }, '—'],
     ['收盘覆盖家数非有限', { observed: Infinity }, '—'],
     ['收盘已观察数缺失', { observed: null }, '—'],
@@ -63,6 +67,11 @@ describe('MarketBasis 覆盖率', () => {
     const panel = renderPanel({ mode: 'intraday', eligible: 4, observed: 3, trading: 2, suspended: 1, missing: 1 });
     expect(panel).toHaveTextContent('盘中观察覆盖率：75.0%');
     expect(panel).not.toHaveTextContent('有效收盘覆盖率');
+  });
+
+  it('盘中成交与停牌之和超过观察家数时不显示比例', () => {
+    const panel = renderPanel({ mode: 'intraday', eligible: 4, observed: 2, trading: 2, suspended: 4, missing: 2 });
+    expect(panel).toHaveTextContent('盘中观察覆盖率：—');
   });
 
   it.each([null, 'future_mode', 'toString'])('未知或缺失的模式 %s 保留原数，比例待核', mode => {

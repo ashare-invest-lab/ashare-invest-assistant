@@ -118,7 +118,7 @@ MK-03 验收（按入口）：
 | `turnover_total` | `trading` 成员 `amount` 之和。任一 `amount=null` 时为 `null`，并记 `market.turnover_total/no_source`。 |
 | 成交与宽度 | 盘中及旧档为 `N ≤ trading ≤ observed − suspended`。新收盘快照为 `N ≤ trading ≤ observed`。 |
 
-收盘快照在缺失家数已知、计数相符时显示已核实比例 `(eligible − missing) / eligible`，其中包含已核实停牌。分交易所的有效收盘覆盖率使用 `有效收盘 / (当日池 − 核实停牌)`，独立统计有效收盘和实际可见收盘。详见[全市场接入方案 §6.1](../plan/MAIRUI-GAP-INTEGRATION-PLAN.md)。
+收盘快照的已核实比例包含已核实停牌。资格池大于零、来源可识别且原计数唯一确定分子时显示百分比。若缺失数已知，分子等于 `eligible − missing`。若缺失数未报且停牌数为零，两种口径的分子均为 `observed`。分交易所的有效收盘覆盖率使用 `有效收盘 / (当日池 − 核实停牌)`，独立统计有效收盘和实际可见收盘。详见[全市场接入方案 §6.1](../plan/MAIRUI-GAP-INTEGRATION-PLAN.md)。
 
 盘中 `batch_id` 为 `NULL` 的行不得参与宽度、成交额和 basis 计数，指数卡片可显示但不给 `fresh`，并记 `market.basis/no_source`。收盘计数只使用 §4 选定的单一 T* 日线。
 

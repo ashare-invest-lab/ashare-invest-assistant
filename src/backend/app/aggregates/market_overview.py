@@ -259,6 +259,7 @@ def _daily_rows(
     as_of: dt.datetime,
     *,
     exact_day: bool,
+    index_codes: tuple[str, ...] = (),
 ) -> list[object]:
     if not codes:
         return []
@@ -274,8 +275,10 @@ def _daily_rows(
     if exact_day:
         statement = select(*b).where(
             *clauses,
-            b.is_suspended.is_not(None),
-            or_(b.is_suspended.is_(True), has_prices),
+            or_(
+                and_(b.is_suspended.is_(False), has_prices),
+                and_(b.is_suspended.is_(True), b.code.not_in(index_codes)),
+            ),
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
@@ -428,7 +431,15 @@ def _overview(
     stocks = _stock_rows(conn, clock.trade_date)
     stock_codes = [str(_row_value(row, "code")) for row in stocks]
     had_stock_universe = bool(stock_codes)
-    index_codes = [card.security_code for card in cards]
+    bj_gate_applied = any(code.endswith(".BJ") for code in stock_codes)
+    if bj_gate_applied:
+        # Choose the batch date from the same eligible exchanges that will be displayed.
+        stock_codes = [code for code in stock_codes if not code.endswith(".BJ")]
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
+            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
+    index_codes = tuple(card.security_code for card in cards)
     codes = tuple(dict.fromkeys((*stock_codes, *index_codes)))
     rows = (
         _daily_rows(
@@ -438,6 +449,7 @@ def _overview(
             clock.trade_date,
             query_as_of,
             exact_day=True,
+            index_codes=index_codes,
         )
         if close_mode
         else (
@@ -454,17 +466,6 @@ def _overview(
         close_mode = True
         rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
         used_previous_close = bool(rows)
-    bj_codes = {code for code in stock_codes if code.endswith(".BJ")}
-    bj_gate_applied = False
-    if bj_codes:
-        # BJ 证据字段未验证。T-A172 §10 可信证据投影未接入此读路径，门闩保持关闭。
-        bj_gate_applied = True
-        rows = [row for row in rows if str(_row_value(row, "code")) not in bj_codes]
-        stock_codes = [code for code in stock_codes if code not in bj_codes]
-        if not any(
-            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
-        ):
-            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
     if not rows:
         gaps.append(_gap("market", "交易日行情全部缺失。"))
     if not rows and not cards and not bj_gate_applied:
@@ -503,7 +504,8 @@ def _overview(
                 turnover_complete = False
             continue
         if volume is None or volume <= 0:
-            turnover_complete = False
+            if volume != 0 or amount != 0:
+                turnover_complete = False
             continue
         trading += 1
         if change is None:

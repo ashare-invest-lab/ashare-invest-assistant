@@ -1427,6 +1427,41 @@ def test_close_suspension_alone_keeps_current_trade_date() -> None:
     assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (0, 0, 1, 1)
 
 
+def test_suspension_outside_market_scope_preserves_prior_close() -> None:
+    result = _suspension_overview([
+        _suspended_placeholder("999994.BJ"),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    basis = result.basis
+    assert basis is not None and basis.observed_date == SUSPENSION_PREVIOUS_DAY
+    assert (basis.eligible, basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 1, 0, 0)
+    assert result.turnover_total == "1000"
+    assert any("BJ" in gap.message for gap in result.gaps)
+
+
+@pytest.mark.parametrize("with_prices", [False, True])
+def test_suspended_index_cannot_select_a_close_batch(with_prices: bool) -> None:
+    index_fact = _suspended_bar if with_prices else _suspended_placeholder
+    result = _suspension_overview([
+        index_fact("999980.SH", kind="index"),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    assert result.basis is not None and result.basis.observed_date == SUSPENSION_PREVIOUS_DAY
+    assert result.basis.trading == 1 and result.turnover_total == "1000"
+    assert len(result.indices) == 1 and result.indices[0].price is None
+
+
+def test_zero_volume_zero_amount_preserves_proven_total() -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10", amount="15"),
+        close_fact(MISSING_STOCK, "10", "10", volume="0", amount="0"),
+    ])
+    assert result.basis is not None and result.basis.trading == 1
+    assert result.turnover_total == "15"
+
+
 @pytest.mark.parametrize("exact_day", [True, False], ids=["exact-day", "fallback"])
 def test_close_suspension_daily_rows_sql_predicate(exact_day: bool) -> None:
     conn = Mock(spec=Connection)
@@ -1438,7 +1473,7 @@ def test_close_suspension_daily_rows_sql_predicate(exact_day: bool) -> None:
     statement = conn.execute.call_args.args[0]
     where = str(statement.compile(dialect=postgresql.dialect())).split("WHERE", 1)[1]
     exclusions = re.findall(r"\bis_suspended\s*(?:IS\s+|=\s*)FALSE\b", where, re.IGNORECASE)
-    # Fallback excludes suspension in both date selection and row selection.
-    assert len(exclusions) == (0 if exact_day else 2)
+    # Exact-day prices still require an unsuspended row. Fallback applies it in both selects.
+    assert len(exclusions) == (1 if exact_day else 2)
     for price in ("close", "pre_close"):
         assert where.count(f"market.daily_bars.{price} IS NOT NULL") == (1 if exact_day else 2)
