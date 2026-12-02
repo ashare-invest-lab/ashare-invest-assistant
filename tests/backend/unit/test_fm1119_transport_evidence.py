@@ -46,8 +46,9 @@ def test_evidence_write_failure_is_swallowed(c2_world, monkeypatch):  # noqa: F8
                      "start": "2026-11-19", "end": "2026-11-19"})
 
 
-def test_three_readers_see_lifecycle_without_pollution(c2_world):
+def test_three_readers_see_lifecycle_without_pollution(c2_world):  # noqa: F811
     from datetime import UTC, datetime
+
     from app.licences.ingest_status import _errors_24h, _oldest_queued
     from app.licences.service import call_counts
 
