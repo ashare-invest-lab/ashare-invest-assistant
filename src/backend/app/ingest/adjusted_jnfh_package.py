@@ -39,7 +39,10 @@ def encode_json(value: object) -> str:
     if isinstance(value, list):
         return "[" + ",".join(map(encode_json, value)) + "]"
     if isinstance(value, dict):
-        items = (json.dumps(k, ensure_ascii=False) + ":" + encode_json(value[k]) for k in sorted(value))
+        items = (
+            json.dumps(k, ensure_ascii=False) + ":" + encode_json(value[k])
+            for k in sorted(value)
+        )
         return "{" + ",".join(items) + "}"
     return json.dumps(value, allow_nan=False, ensure_ascii=False)
 
@@ -160,7 +163,11 @@ def parse_jnfh_package(
 def decode_verified_receipt(
     *, body_text: str | None, body_hash: str | None, code: str, licence_id: UUID
 ) -> tuple[str, tuple[ParsedJnfhEvent, ...]] | None:
-    if not isinstance(body_text, str) or not isinstance(body_hash, str) or not _HEX64.fullmatch(body_hash):
+    if (
+        not isinstance(body_text, str)
+        or not isinstance(body_hash, str)
+        or not _HEX64.fullmatch(body_hash)
+    ):
         return None
     try:
         parsed_body = json.loads(body_text, parse_float=Decimal)
@@ -319,7 +326,8 @@ def verify_jnfh_dependency_proof(
     ):
         return False
     try:
-        pkg_id, raw_id = UUID(str(payload["package_receipt_id"])), UUID(str(payload["raw_payload_id"]))
+        pkg_id = UUID(str(payload["package_receipt_id"]))
+        raw_id = UUID(str(payload["raw_payload_id"]))
         pkg_sha, ev_sha = str(payload["snapshot_sha256"]), str(payload["event_snapshot_sha256"])
         ex_day = date.fromisoformat(str(payload["ex_date"]))
         terms = tuple(
@@ -370,7 +378,7 @@ def verify_jnfh_dependency_proof(
 def reconcile_bars(
     conn: Connection, *, code: str, licence_id: UUID, pkg: VerifiedJnfhPackage, seen: datetime
 ) -> ReconciledSpan | None:
-    """Pair same-licence visible (none, hfq) closes over a hole-free calendar and reconcile edges."""
+    """Pair same-licence visible (none, hfq) closes over a hole-free calendar and check edges."""
     if seen.utcoffset() is None:
         return None
     b = daily_bars.c
@@ -398,7 +406,8 @@ def reconcile_bars(
             or close <= 0
         ):
             continue
-        (none_by_day if row["adj_type"] == "none" else hfq_by_day)[row["trade_date"]] = (close, fetched)
+        target = none_by_day if row["adj_type"] == "none" else hfq_by_day
+        target[row["trade_date"]] = (close, fetched)
     paired = {
         day: (none_by_day[day][0], hfq_by_day[day][0], max(none_by_day[day][1], hfq_by_day[day][1]))
         for day in sorted(none_by_day.keys() & hfq_by_day.keys())

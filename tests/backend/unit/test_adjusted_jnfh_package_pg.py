@@ -7,7 +7,12 @@ from uuid import UUID
 
 import pytest
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import daily_bars, ex_rights_events, raw_payloads, trading_calendar
+from app.db.tables.market import (
+    daily_bars,
+    ex_rights_events,
+    raw_payloads,
+    trading_calendar,
+)
 from app.db.tables.users import users
 from app.features import horizon_adjust_factors as af
 from app.ingest.adjusted_jnfh_package import (
