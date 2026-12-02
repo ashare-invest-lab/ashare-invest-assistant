@@ -332,7 +332,9 @@ export interface DailyReport extends Omit<DataStatusBlock, 'data_as_of'> {
   date: DateStr;
   generated_at: DateTime;
   account_id: Uuid | null;
-  market: {
+  /** v0.2.11 市场快照字段，兼容尚未投影这些键的旧响应。 */
+  market: Partial<DataStatusBlock> & {
+    basis?: MarketBasis | null;
     regime: MarketRegime | null;
     regime_position_range: RegimePositionRange | null;
     breadth: { up: number; down: number; limit_up: number; limit_down: number } | null;
