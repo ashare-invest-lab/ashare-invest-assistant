@@ -150,3 +150,12 @@ def test_volume_ratio_with_pending_history() -> None:
 def test_volume_ratio_unchanged_when_all_volumes_use_the_same_factor() -> None:
     assert t_view.volume_ratio(Decimal(3), 30, [Decimal(24)] * 5) == ("1.00", None)
     assert t_view.volume_ratio(Decimal(300), 30, [Decimal(2400)] * 5) == ("1.00", None)
+
+
+def test_inconsistent_amount_cannot_dominate_day() -> None:
+    from app.marketdata.minute_units import share_factor
+
+    huge = Decimal("9999999999999999.9999")
+    assert share_factor([SHARES, (PRICE, PRICE, Decimal(0), PRICE)]) is None
+    assert share_factor([SHARES, (PRICE, PRICE, -PRICE, -PRICE)]) is None
+    assert share_factor([SHARES] * 19 + [(huge, huge, huge, Decimal("0.0001"))]) is None

@@ -129,6 +129,11 @@ def test_t_view_history_cached_once_per_day(db: Engine) -> None:
         tv._HISTORY.clear()
         refreshed = tv.history_volumes(conn, "999992.SH", TODAY, NOW, licence=FIXTURE_LICENCE_ID)
         assert refreshed.volumes[0] == Decimal(100)
+        later = NOW + dt.timedelta(minutes=1)
+        revised.update(revision=2, fetched_at=later, is_final=False)
+        conn.execute(insert(minute_bars), revised)
+        result = tv.history_volumes(conn, "999992.SH", TODAY, later, licence=FIXTURE_LICENCE_ID)
+        assert result.missing == ((PAST[-1], 1),)
 
 
 def test_t_view_volume_ratio_null_not_cached(db: Engine) -> None:
@@ -203,3 +208,8 @@ def test_t_view_uses_only_owned_visible_revision(db: Engine) -> None:
         )
         assert (view.vwap, view.dev_pct, view.volume_ratio) == ("12.00", "0.0000", None)
         assert any(g.message.startswith("今日分时尚未定稿") for g in view.gaps)
+        incomplete = {**base, "ts": stamp - dt.timedelta(minutes=1), "close": None}
+        conn.execute(insert(minute_bars).values(**incomplete))
+        bars = tv.today_bars(conn, code, TODAY, stamp, licence=FIXTURE_LICENCE_ID)
+        assert len(bars) == 1
+        assert bars[0].incomplete

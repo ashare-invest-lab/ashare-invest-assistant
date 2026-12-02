@@ -40,26 +40,46 @@ def pick_factor(checked: int, ok_by_factor: Mapping[int, int], *, positive: int)
     return passed[0] if len(passed) == 1 else None
 
 
+def checked_turnover(
+    factor: int | None, low: Decimal, high: Decimal, amount: Decimal
+) -> int | None:
+    """整日成交额也要自洽，防止单根异常大额或大量主导均价。"""
+    if factor is not None and low * _LOW_MULTIPLIER * factor <= amount <= (
+        high * _HIGH_MULTIPLIER * factor
+    ):
+        return factor
+    return None
+
+
 def share_factor(
     rows: Iterable[tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None]],
 ) -> int | None:
     """用同日的（最低价、最高价、源量、成交额）核定股数因子。"""
     checked = 0
     positive = 0
+    lower_sum = upper_sum = turnover = Decimal(0)
     ok_by_factor = dict.fromkeys(CANDIDATE_FACTORS, 0)
     for low, high, volume, amount in rows:
-        if volume is None or volume <= 0:
+        if volume is None or amount is None or volume < 0 or amount < 0:
+            return None
+        if (volume == 0) != (amount == 0):
+            return None
+        if volume == 0:
             continue
         positive += 1
-        if low is None or high is None or amount is None:
-            continue
+        if low is None or high is None or low <= 0 or high < low:
+            return None
         checked += 1
         lower, upper = low * _LOW_MULTIPLIER, high * _HIGH_MULTIPLIER
+        lower_sum += low * volume
+        upper_sum += high * volume
+        turnover += amount
         for factor in CANDIDATE_FACTORS:
             avg = amount / (volume * factor)
             if lower <= avg <= upper:
                 ok_by_factor[factor] += 1
-    return pick_factor(checked, ok_by_factor, positive=positive)
+    selected = pick_factor(checked, ok_by_factor, positive=positive)
+    return checked_turnover(selected, lower_sum, upper_sum, turnover)
 
 
 def factor_counts(

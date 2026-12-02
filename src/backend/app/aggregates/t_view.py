@@ -10,7 +10,7 @@ import logging
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Literal, NamedTuple
 
 from sqlalchemy import ColumnElement, Connection, Time, and_, case, cast, exists, func, or_, select
@@ -30,7 +30,13 @@ from app.db.tables.accounts import (
 )
 from app.db.tables.market import daily_bars, minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
-from app.marketdata.minute_units import UNIT_PENDING, factor_counts, pick_factor, share_factor
+from app.marketdata.minute_units import (
+    UNIT_PENDING,
+    checked_turnover,
+    factor_counts,
+    pick_factor,
+    share_factor,
+)
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
 logger = logging.getLogger(__name__)
@@ -95,8 +101,10 @@ def volume_ratio(
     if today_volume == 0 or n <= 0:
         return None, "今日无成交"
     # 等价于 (V今 ÷ N) ÷ (V5 ÷ 1200)；合成一次除法，避免中间结果先被截到 28 位影响 HALF_UP 边界
-    ratio = today_volume * (HISTORY_DAYS * DAY_MINUTES) / (Decimal(n) * v5)
-    return format(ratio.quantize(Decimal("0.01"), ROUND_HALF_UP), "f"), None
+    with localcontext() as ctx:
+        ctx.prec = 50
+        ratio = today_volume * (HISTORY_DAYS * DAY_MINUTES) / (Decimal(n) * v5)
+        return format(ratio.quantize(Decimal("0.01"), ROUND_HALF_UP), "f"), None
 
 
 def clamp_sellable(
@@ -115,6 +123,7 @@ class Bar(NamedTuple):
     amount: Decimal
     unit_pending: bool = False
     is_final: bool = True
+    incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,7 +267,9 @@ def build(
     as_of = used[-1].ts.astimezone(BEIJING)
     vwap = dev = vwap_msg = None
     vol: Decimal | None = None
-    if any(b.unit_pending for b in used):
+    if any(b.incomplete for b in used):
+        vwap_msg = "最新分钟记录缺少计算依据"
+    elif any(b.unit_pending for b in used):
         vwap_msg = UNIT_PENDING
     else:
         vol = sum((b.volume for b in used), Decimal(0))
@@ -276,6 +287,8 @@ def build(
             vwap_msg = "今日无成交"
     volumes, missing = history if isinstance(history, History) else (history, ())
     ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), volumes, missing=missing)
+    if ratio_msg == UNIT_PENDING and vol is None:
+        ratio_msg = vwap_msg
     if vwap_msg:
         gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
     if ratio_msg:
@@ -357,7 +370,7 @@ def today_bars(
     )
     query = (
         select(ranked)
-        .where(ranked.c.position == 1, ranked.c.is_final.is_not(None))
+        .where(ranked.c.position == 1)
         .order_by(ranked.c.ts)
     )
     visible = list(conn.execute(query))
@@ -365,6 +378,12 @@ def today_bars(
         return []
     fetch_cutoff = max(row.fetched_at for row in visible)
     rows = [row for row in visible if row.ts <= fetch_cutoff]
+    usable = [
+        row for row in rows
+        if row.fetched_at >= row.ts and row.is_final is not None
+        and row.close is not None and row.close > 0
+        and row.volume is not None and row.amount is not None
+    ]
     factor = share_factor((row.low, row.high, row.volume, row.amount) for row in rows)
     return [
         Bar(
@@ -374,9 +393,9 @@ def today_bars(
             amount=Decimal(row.amount),
             unit_pending=factor is None,
             is_final=row.is_final,
+            incomplete=len(usable) != len(rows),
         )
-        for row in rows
-        if row.close is not None and row.volume is not None and row.amount is not None
+        for row in usable
     ]
 
 
@@ -389,14 +408,25 @@ def history_volumes(
     """跳过有停牌证据的零量日，选最近五个可见开市日核对定稿分钟完整性。"""
     key = (licence, code, day)
     cached = _HISTORY.get(key)
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    daily, minutes = daily_bars.c, minute_bars.c
     if cached is not None and cached[0] <= now:
-        return cached[1]
+        since = cached[0]
+        revisions = [
+            exists().where(
+                cols.code == code, cols.source == "mairui", cols.source_licence_id == licence,
+                historical, cols.fetched_at > since, cols.fetched_at <= now,
+            )
+            for cols, historical in ((minutes, minutes.ts < start), (daily, daily.trade_date < day))
+        ]
+        if since == now or not conn.scalar(select(or_(*revisions))):
+            return cached[1]
+        _HISTORY.pop(key, None)
+        cached = None
     for old_key in list(_HISTORY):
         if old_key[2] != day:
             _HISTORY.pop(old_key, None)
-    start = dt.datetime.combine(day, dt.time(), BEIJING)
     trade_date = trading_calendar.c.date
-    daily = daily_bars.c
     owned_suspension = exists().where(
         daily.code == code,
         daily.trade_date == trade_date,
@@ -427,7 +457,12 @@ def history_volumes(
     # 候选日取决于可见最高版，只有合格分钟才能计入根数和量额。
     qualified = and_(
         bars.is_final.is_(True),
-        bars.amount.is_not(None),
+        bars.close > 0,
+        bars.fetched_at >= bars.ts,
+        or_(
+            and_(bars.volume == 0, bars.amount == 0),
+            and_(bars.volume > 0, bars.amount > 0, bars.low > 0, bars.high >= bars.low),
+        ),
         local == func.date_trunc("minute", local),
         or_(
             (clock > OPEN) & (clock <= MORNING_END),
@@ -438,7 +473,11 @@ def history_volumes(
     checked, ok_by_factor, positive = factor_counts(bars.low, bars.high, volume, bars.amount)
     count, total = func.count(volume), func.sum(volume)
     rows = conn.execute(
-        select(trade_date, count, total, checked, positive, *ok_by_factor.values())
+        select(
+            trade_date, count, total, checked, positive, func.sum(bars.low * volume),
+            func.sum(bars.high * volume), func.sum(case((qualified, bars.amount))),
+            *ok_by_factor.values(),
+        )
         .select_from(
             trading_calendar.outerjoin(ranked, and_(trade_date == date, bars.position == 1))
         )
@@ -451,14 +490,15 @@ def history_volumes(
     )
     volumes: list[Decimal | None] = []
     missing: list[tuple[dt.date, int]] = []
-    for trade_date, qualified_count, day_volume, checked_count, positive_count, *ok_counts in rows:
-        if qualified_count < DAY_MINUTES:
+    for date_key, size, day_volume, checked_n, positive_n, low, high, amount, *matches in rows:
+        if size < DAY_MINUTES:
             volumes.append(None)
-            missing.append((trade_date, DAY_MINUTES - qualified_count))
+            missing.append((date_key, DAY_MINUTES - size))
             continue
         factor = pick_factor(
-            checked_count, dict(zip(ok_by_factor, ok_counts, strict=True)), positive=positive_count
+            checked_n, dict(zip(ok_by_factor, matches, strict=True)), positive=positive_n
         )
+        factor = checked_turnover(factor, low or Decimal(0), high or Decimal(0), amount)
         volumes.append(Decimal(day_volume) * factor if factor is not None else None)
     result = History(tuple(volumes), tuple(missing))
     known_volumes = [volume for volume in volumes if volume is not None]
