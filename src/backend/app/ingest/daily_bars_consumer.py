@@ -430,13 +430,21 @@ def process(
                         raise DailyBarsPlanError("daily_bars_unverified_attempt")
                     plan = [p for p in plan if p[0] not in excluded]
                 else:
+                    listed_batch = item if call_cap and universe == "listed_sh_sz" else None
+                    pool = pipeline_runs.c.stats["universe"].astext
+                    same_pool = pool.is_not_distinct_from(universe)
+                    if listed_batch is not None:
+                        # A damaged run must not disappear from the deduplication check.
+                        same_pool = same_pool | outbox.c.idempotency_key.contains(
+                            ":universe=listed_sh_sz:", autoescape=True,
+                        )
                     history = conn.execute(ITEMS.where(
                         outbox.c.user_id == item["user_id"],
                         outbox.c.trade_date == item["trade_date"],
                         outbox.c.batch_kind == item["batch_kind"],
                         outbox.c.attempted_at.is_not(None),
                         outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
-                        pipeline_runs.c.stats["universe"].astext.is_not_distinct_from(universe),
+                        same_pool,
                     )).mappings().all()
                     if manual_history:
                         # A new explicit window can repair a hole in a completed run.
@@ -444,7 +452,7 @@ def process(
                             row for row in history
                             if row["status"] != "done" or row["stats"].get("issues")
                         ]
-                    plan = _unattempted(history, plan)
+                    plan = _unattempted(history, plan, listed_batch=listed_batch)
             # Keep the charged prefix in the ledger while giving the fetcher only the tail.
             audit.update(plan=[*prior_plan[:charged], *plan], reserved=charged, settled=charged)
             position.update((tuple(page), idx) for idx, page in enumerate(plan, charged + 1))
@@ -1147,12 +1155,79 @@ def _held_plan(item: RowMapping) -> tuple[list[list[str]], int] | None:
     return None
 
 
-def _unattempted(history: Sequence[RowMapping], candidates: list[list[str]]) -> list[list[str]]:
+def _cleared_listed_prefix(
+    row: RowMapping, batch: RowMapping, history: Sequence[RowMapping],
+) -> set[str] | None:
+    """Prove which codes a cleared, capped one-day batch could have sent."""
+    stats = row["stats"]
+    if (row["status"] != "failed" or row["error_code"] != HALT_CLEARED
+            or row["source_licence_id"] != batch["source_licence_id"]
+            or stats.get("user_id") != str(batch["user_id"])
+            or stats.get("universe") != "listed_sh_sz"
+            or row["step"] != "daily_bars.fetch" or row["run_date"] != batch["trade_date"]):
+        return None
+    try:
+        old_cap = intents.parse_call_cap(stats.get("call_cap"))
+        new_cap = intents.parse_call_cap(batch["stats"].get("call_cap"))
+    except ValueError:
+        return None
+    if old_cap["tag"] == new_cap["tag"]:
+        return None
+
+    plan, reserved, settled = stats.get("plan"), stats.get("reserved"), stats.get("settled")
+    if (not _page_list(plan) or type(reserved) is not int or type(settled) is not int
+            or not 0 <= settled < reserved <= min(len(plan), old_cap["max_calls"])):
+        return None
+    codes = stats.get("codes_filter")
+    if (not isinstance(codes, list)
+            or not all(isinstance(c, str) and fetcher.SH_SZ_CODE.fullmatch(c) for c in codes)
+            or codes != sorted(set(codes))):
+        return None
+    scope = intents.codes_key(codes) + ":universe=listed_sh_sz:"
+    tag = ":call_cap=" + old_cap["tag"]
+    if scope not in row["idempotency_key"] or not row["idempotency_key"].endswith(tag):
+        return None
+
+    # Reconstruct the unspent suffix from the original list and each settled
+    # parent. A shortened plan plus an equally shortened 'remaining' is not proof.
+    day = batch["trade_date"].isoformat()
+    expected = [[code, day, day] for code in codes]
+    parents = sorted(
+        (p for p in history if p["batch_seq"] < row["batch_seq"]
+         and p["idempotency_key"].endswith(tag)),
+        key=lambda p: p["batch_seq"],
+    )
+    if len(parents) != row["batch_seq"]:
+        return None
+    for seq, parent in enumerate(parents):
+        proof = _settled_plan(parent["stats"])
+        if (parent["batch_seq"] != seq or scope not in parent["idempotency_key"]
+                or parent["source_licence_id"] != row["source_licence_id"]
+                or parent["stats"].get("call_cap") != old_cap
+                or proof is None or proof[0] != expected):
+            return None
+        expected = expected[proof[1]:]
+    if plan != expected or (parents and stats.get("remaining") != expected):
+        return None
+    return {page[0] for page in plan[:reserved]}
+
+
+def _unattempted(
+    history: Sequence[RowMapping], candidates: list[list[str]], *,
+    listed_batch: RowMapping | None = None,
+) -> list[list[str]]:
     sent: set[tuple[str, ...]] = set()
     for row in history:
         proof = _settled_plan(row["stats"])
         if proof is None:
-            return []
+            if listed_batch is None:
+                return []
+            # Automatic resume still needs settlement. Only a fresh explicit list
+            # wholly outside the cleared batch's reservations may proceed.
+            prefix = _cleared_listed_prefix(row, listed_batch, history)
+            if prefix is None or any(page[0] in prefix for page in candidates):
+                raise DailyBarsPlanError("daily_bars_unverified_attempt")
+            continue
         plan, reserved = proof
         sent.update(map(tuple, plan[:reserved]))
     return [page for page in candidates if tuple(page) not in sent]
