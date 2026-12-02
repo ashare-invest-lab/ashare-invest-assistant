@@ -1277,6 +1277,11 @@ def test_report_freezes_cash_inputs(
         "same-second-flow",
         "wrong-close",
         "late-close",
+        "sold",
+        "sold-missing-balance",
+        "sold-unknown-quantity",
+        "sold-incomplete",
+        "sold-no-licence",
     ],
 )
 def test_report_uses_only_corroborated_intraday_receipt(
@@ -1284,10 +1289,34 @@ def test_report_uses_only_corroborated_intraday_receipt(
 ) -> None:
     a, flow_batch = broker_pnl_world
     code = CODES[0]
-    record_broker_snapshot(world, a, 1, BROKER_BASE_AT, 2000, {})
-    record_broker_snapshot(
-        world, a, 2, at(10, 0), 2000, {code: 1 if case == "wrong-quantity" else 0}
-    )
+    sale = case.startswith("sold")
+    starting_cash = 1000 if sale else 2000
+    starting_qty = 200 if sale else 0
+    record_broker_snapshot(world, a, 1, BROKER_BASE_AT, starting_cash, {code: 200} if sale else {})
+    morning: dict[str, int | None] = {code: 1 if case == "wrong-quantity" else starting_qty}
+    if case == "sold-unknown-quantity":
+        morning[code] = None
+    if case == "sold-incomplete":
+        morning[CODES[1]] = 100  # The empty ledger cannot explain this other holding.
+    record_broker_snapshot(world, a, 2, at(10, 0), starting_cash, morning)
+    if sale:
+        world.execute(
+            text("""INSERT INTO app.opening_positions
+                (account_id,security_code,quantity,cost_price,as_of_date)
+                VALUES (:a,:code,200,5,:day)"""),
+            {"a": a, "code": code, "day": BROKER_BASE_DAY},
+        )
+        world.execute(
+            update(daily_bars)
+            .where(daily_bars.c.code == code, daily_bars.c.trade_date == BROKER_BASE_DAY)
+            .values(open=5, high=5, low=5, close=5)
+        )
+    if case == "sold-no-licence":
+        world.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == LICENCE)
+            .values(paused_until=at(19, 0))
+        )
     world.execute(
         update(broker_position_snapshots)
         .where(broker_position_snapshots.c.account_id == a)
@@ -1328,21 +1357,22 @@ def test_report_uses_only_corroborated_intraday_receipt(
         tid = uuid.uuid4()
         row = {
             "security_code": CODES[1] if case == "wrong-stock" else code,
-            "side": "buy",
+            "side": "sell" if sale else "buy",
             "qty": "200",
-            "_balance": None if case == "missing-balance" else "1000",
+            "_balance": None if case.endswith("missing-balance") else ("2000" if sale else "1000"),
             "trade_date": DAY.isoformat(),
             "trade_time": stamp.strftime("%H:%M:%S"),
         }
         world.execute(
             text("""INSERT INTO app.trades (id,user_id,account_id,security_code,side,quantity,price,
               cash_balance_after,trade_date,traded_at,created_at,source,import_batch_id,import_row_no)
-              VALUES (:id,:u,:a,:code,'buy',200,5,:cash,:day,:stamp,:created,'import',:b,:n)"""),
+              VALUES (:id,:u,:a,:code,:side,200,5,:cash,:day,:stamp,:created,'import',:b,:n)"""),
             {
                 "id": tid,
                 "u": OWNER,
                 "a": a,
                 "code": code,
+                "side": row["side"],
                 "cash": row["_balance"],
                 "day": DAY,
                 "stamp": stamp,
@@ -1380,7 +1410,13 @@ def test_report_uses_only_corroborated_intraday_receipt(
             )
         )
     body = report_body(world)
-    if case == "confirmed":
+    if case == "sold":
+        summary = body["account"]
+        assert summary["total_assets"] == summary["cash"] == "2000.00"
+        assert Decimal(summary["position_pct"]) == 0
+        assert summary["pnl_day"] == "0.00"
+        assert not any(g["key"] == "account.pnl_day" for g in body["gaps"])
+    elif case == "confirmed":
         summary = body["account"]
         assert [
             Decimal(summary[k]) for k in ("total_assets", "cash", "position_pct", "pnl_day")

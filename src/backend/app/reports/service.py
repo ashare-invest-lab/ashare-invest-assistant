@@ -295,7 +295,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             else (None, False)
         )
         cash = account.cash
-        if mixed and computable and positions and len(pnl_positions) == len(positions):
+        if mixed and computable and len(pnl_positions) == len(positions):
             receipt = intraday_receipt(
                 conn,
                 user_id,
@@ -303,7 +303,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 date,
                 now,
                 positions,
-                licence_id,
+                licence_id if positions else active_licence_id(conn, user_id, now),
                 report_bar_cutoff(date, now),
             )
             if receipt is not None:

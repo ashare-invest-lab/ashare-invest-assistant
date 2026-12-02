@@ -127,7 +127,8 @@ def intraday_receipt(
               AND trade_date>=:day),
         last_trade AS (SELECT * FROM t ORDER BY traded_at DESC NULLS FIRST LIMIT 1)
         SELECT s.id,s.as_of,s.cash_balance,s.cash_available,false AS assumed_time,
-               t.traded_at AS receipt_time,t.cash_balance_after AS receipt_balance
+               t.traded_at AS receipt_time,t.cash_balance_after AS receipt_balance,
+               t.security_code,t.side,t.quantity
           FROM s JOIN visible b ON b.id=s.batch AND b.kind='positions' CROSS JOIN last_trade t
           JOIN app.import_rows r ON r.committed_trade_id=t.id AND r.batch_id=t.import_batch_id
             AND r.kind='trade' AND r.row_no=t.import_row_no AND r.status IN ('ok','warning')
@@ -185,6 +186,18 @@ def intraday_receipt(
     quantities = {row.security_code: row for row in rows}
     if len(quantities) != len(rows):
         return None
+    if not positions:
+        # An empty projection alone cannot prove liquidation. Require a sale of
+        # a known holding, then reconcile every security to zero below.
+        held = quantities.get(snap.security_code)
+        if (
+            snap.side != "sell"
+            or snap.quantity <= 0
+            or held is None
+            or held.quantity is None
+            or held.quantity <= 0
+        ):
+            return None
     if not positions_match(conn, account, snap, quantities, positions, ledger=True):
         return None
     return balance, snap.receipt_time
