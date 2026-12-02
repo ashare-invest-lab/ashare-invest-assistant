@@ -8,14 +8,14 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import Connection, Select, func, select, text
+from sqlalchemy import Connection, Engine, Select, func, select, text
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
@@ -27,7 +27,10 @@ from app.db.tables.research import watchlist_items
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_multiday as multi
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, backfill_start_blocked
-from app.ingest.daily_lists import DailyHaltError
+from app.ingest.daily_bars_routine import ITEMS
+from app.ingest.daily_bars_schedule import delayed_until
+from app.ingest.daily_lists import STOP as LISTS_STOP
+from app.ingest.daily_lists import DailyHaltError, daily_bars_seam
 from app.marketdata.daily_bars_outbox import GrantReader, batch_budget, valid_grant
 
 WINDOW = 20
@@ -198,6 +201,46 @@ def allowed(conn: Connection, item: RowMapping, grant: object, now: dt.datetime)
     return member is not None and quota(conn, grant, now.astimezone(BEIJING)).calls > 0
 
 
+def _blocked(
+    conn: Connection,
+    now: dt.datetime,
+    *,
+    stop: Path,
+    halt: Path,
+    paused: Callable[[], bool] | None,
+) -> bool:
+    from app.ingest.daily_bars_consumer import _halted
+
+    return (
+        stop.exists()
+        or halt.exists()
+        or backfill_start_blocked(now.astimezone(BEIJING))
+        or multi.held(conn, now, halt, paused)
+        or _halted(conn, True)
+        or _halted(conn, False)
+    )
+
+
+def _is_isolated_watchlist(item: RowMapping) -> bool:
+    stats = item["stats"]
+    cap = stats.get("call_cap")
+    return (
+        item["kind"] == fetcher.KIND
+        and item["batch_kind"] == "backfill"
+        and item["status"] == "pending"
+        and item["attempted_at"] is None
+        and is_watchlist(item)
+        and ":universe=multiday_history:" in item["idempotency_key"]
+        and stats.get("universe") == "multiday_history"
+        and "multiday" in stats
+        and "recovery" not in stats
+        and stats.get("auto_gapfill") is not True
+        and isinstance(cap, dict)
+        and isinstance(cap.get("tag"), str)
+        and cap["tag"].startswith(_TAG)
+    )
+
+
 def scan(
     conn: Connection,
     now: dt.datetime,
@@ -206,24 +249,21 @@ def scan(
     stop: Path,
     halt: Path,
     paused: Callable[[], bool] | None,
+    owners: Collection[uuid.UUID] | None = None,
 ) -> int:
-    from app.ingest.daily_bars_consumer import _halted
-
-    local = now.astimezone(BEIJING)
-    if (
-        stop.exists()
-        or halt.exists()
-        or backfill_start_blocked(local)
-        or multi.held(conn, now, halt, paused)
-        or _halted(conn, True)
-        or _halted(conn, False)
+    if (owners is not None and not owners) or _blocked(
+        conn, now, stop=stop, halt=halt, paused=paused
     ):
         return 0
+    local = now.astimezone(BEIJING)
     days = sessions(conn, local)
     if not days:
         return 0
     w = watchlist_items.c
-    members = _members().order_by(w.user_id, w.added_at.desc(), w.security_code)
+    members = _members()
+    if owners is not None:
+        members = members.where(w.user_id.in_(tuple(owners)))
+    members = members.order_by(w.user_id, w.added_at.desc(), w.security_code)
     enqueued = 0
     for owner, rows in groupby(conn.execute(members), key=itemgetter(0)):
         grant = (
@@ -314,3 +354,128 @@ def scan(
             slots -= planned.enqueued
             enqueued += planned.enqueued
     return enqueued
+
+
+def select_authorized(
+    conn: Connection,
+    now: dt.datetime,
+    *,
+    grant_reader: GrantReader | None = None,
+    stop: Path = LISTS_STOP,
+    halt: Path = fetcher.HALT,
+    paused: Callable[[], bool] | None = None,
+    owners: Collection[uuid.UUID] | None = None,
+) -> RowMapping | None:
+    """Select one unsent watchlist intent within the current authorized set.
+
+    Legacy non-watchlist rows (unsent, frozen, expired, uncertain, halted) are never
+    selected or mutated. Applicable STOP/HALT/DB latches still return None.
+    """
+    from app.ingest.daily_bars_consumer import _cutoff, _pause
+
+    if now.utcoffset() is None:
+        raise ValueError("watchlist clock must include timezone")
+    if (
+        (owners is not None and not owners)
+        or batch_budget("backfill").kind == "unset"
+        or _blocked(conn, now, stop=stop, halt=halt, paused=paused)
+    ):
+        return None
+    query = (
+        ITEMS.where(
+            outbox.c.kind == fetcher.KIND,
+            outbox.c.batch_kind == "backfill",
+            outbox.c.status == "pending",
+            outbox.c.attempted_at.is_(None),
+            outbox.c.idempotency_key.contains(":watchlist:md=", autoescape=True),
+            outbox.c.idempotency_key.contains(":universe=multiday_history:", autoescape=True),
+        )
+        .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
+    )
+    if owners is not None:
+        query = query.where(outbox.c.user_id.in_(tuple(owners)))
+    today = now.astimezone(BEIJING).date()
+    for item in conn.execute(query).mappings():
+        if not _is_isolated_watchlist(item):
+            continue
+        if item["created_at"].astimezone(BEIJING).date() != today or now >= _cutoff(item):
+            continue
+        if _pause(conn, item, now) is not None or delayed_until(
+            conn, now, item["batch_kind"], item["window_trading_days"]
+        ):
+            continue
+        owner = item["user_id"]
+        grant = (
+            grant_reader(owner)
+            if grant_reader
+            else fetcher.read_daily_bars_grant(now=now, user_id=owner)
+        )
+        if allowed(conn, item, grant, now):
+            return item
+    return None
+
+
+def tick(
+    engine: Engine,
+    *,
+    transport: fetcher.Transport | None = None,
+    grant_reader: GrantReader | None = None,
+    clock: fetcher.Clock = lambda: dt.datetime.now(dt.UTC),
+    stop: Path = LISTS_STOP,
+    halt: Path = fetcher.HALT,
+    paused_check: Callable[[], bool] | None = None,
+    scan_watchlist: bool = False,
+    owners: Collection[uuid.UUID] | None = None,
+    yield_history: bool = True,
+) -> int:
+    """Discover and consume one authorized watchlist intent without touching legacy rows."""
+    from app.ingest import daily_bars_consumer as consumer
+
+    if (
+        transport is None
+        or not isinstance(transport, fetcher.MairuiDailyBarsSource)
+        or paused_check is None
+        or batch_budget("backfill").kind == "unset"
+    ):
+        return 0
+    try:
+        if scan_watchlist:
+            with engine.begin() as conn:
+                scan(
+                    conn,
+                    fetcher._stamp(clock),
+                    grant_reader=grant_reader,
+                    stop=stop,
+                    halt=halt,
+                    paused=paused_check,
+                    owners=owners,
+                )
+        with engine.connect() as conn:
+            item = select_authorized(
+                conn,
+                fetcher._stamp(clock),
+                grant_reader=grant_reader,
+                stop=stop,
+                halt=halt,
+                paused=paused_check,
+                owners=owners,
+            )
+    except OSError:
+        return 0
+    if item is None:
+        return 0
+    result = daily_bars_seam(
+        consumer.process,
+        engine,
+        item["id"],
+        sender=transport,
+        grant_reader=grant_reader,
+        clock=clock,
+        stop=stop,
+        halt=halt,
+        continue_batches=False,
+        skip_blocked=True,
+        yield_history=yield_history,
+        paused_check=paused_check,
+    )
+    return int(result in {"done", "failed", "halted"})
