@@ -31,7 +31,7 @@ from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, wi
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, response_signal
-from app.ingest.egress import HALT_HARD, EgressDenied
+from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
@@ -685,6 +685,14 @@ def fetch_mairui_daily_bars(
             except HistoryWindowDeferredError:
                 window_deferred = True
                 break
+            except WireNetworkError:
+                # Keep the network class and uncertain-delivery evidence before the
+                # generic DailyHaltError branch erases it.  This is still a hard stop:
+                # no retry, no automatic resume, and no second send for the same page.
+                response_stop = ResponseStopError(0, Signal.NETWORK, None)
+                batch_halted = True
+                last_received = _stamp(now)
+                break
             except (DailyHaltError, EgressDenied):
                 batch_halted = True
                 break
@@ -853,6 +861,8 @@ def fetch_mairui_daily_bars(
     if response_stop:
         assert last_received is not None  # noqa: S101 - recorded with response_stop.
         stats["response"] = {**response_stop.evidence, "recognized_at": last_received.isoformat()}
+        if response_stop.signal == Signal.NETWORK:
+            stats["network_result"] = "uncertain_network_result"
         run_status = "failed"
     if history_evidence and not batch_halted:
         stats["history_evidence"] = history_evidence
