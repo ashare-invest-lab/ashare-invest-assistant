@@ -140,6 +140,7 @@ def enqueue(
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
     multiday: str | None = None,
+    watchlist_trigger: bool = False,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -151,7 +152,7 @@ def enqueue(
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
-            multiday=multiday,
+            multiday=multiday, watchlist_trigger=watchlist_trigger,
         )
 
 
@@ -170,6 +171,7 @@ def _enqueue(
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
     multiday: str | None = None,
+    watchlist_trigger: bool = False,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -200,6 +202,8 @@ def _enqueue(
         call_cap = parse_call_cap(call_cap)
         if recovery is not None:
             raise ValueError("call_cap cannot combine with recovery")
+    if watchlist_trigger and multiday is None:
+        raise ValueError("watchlist trigger requires multiday history")
     if multiday is not None:
         if (universe is not None or batch_seq != 0 or user_id is None or remaining is not None
                 or call_cap is None or call_cap["max_calls"] > 500
@@ -252,6 +256,8 @@ def _enqueue(
         suffix += f":universe={universe}:d={stamp.astimezone(BEIJING):%Y%m%d}"
     if call_cap is not None:
         if multiday is not None:
+            if watchlist_trigger:
+                suffix += ":watchlist"
             suffix += f":md={multiday}:limit={call_cap['max_calls']}"
         suffix += f":call_cap={call_cap['tag']}"
     if not unapproved and batch_budget(batch_kind).kind == "unset":
