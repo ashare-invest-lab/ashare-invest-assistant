@@ -415,27 +415,6 @@ ex_rights_events = Table(
 )
 
 
-def _adjustment_table(name: str, *, versions: bool) -> Table:
-    keys = ["code", "trade_date", "source"]
-    if versions:
-        keys.extend(["source_licence_id", "first_seen_at"])
-    return Table(
-        name, metadata, txt("code", nullable=False), day("trade_date", nullable=False),
-        txt("source", nullable=False), uuid_col("source_licence_id", nullable=False),
-        Column("factor", Numeric(), nullable=False), money("raw_close", nullable=False),
-        money("hfq_close", nullable=False), txt("calc_version", nullable=False),
-        ts("first_seen_at", nullable=False),
-        uuid_col("raw_payload_id", nullable=False, fk="market.raw_payloads.id"),
-        PrimaryKeyConstraint(*keys),
-        CheckConstraint("factor > 0 AND raw_close > 0 AND hfq_close > 0", name="positive"),
-        schema=MARKET,
-    )
-
-
-adj_factors = _adjustment_table("adj_factors", versions=False)
-adj_factor_versions = _adjustment_table("adj_factor_versions", versions=True)
-
-
 minute_file_catalog = Table(
     "minute_file_catalog",
     metadata,

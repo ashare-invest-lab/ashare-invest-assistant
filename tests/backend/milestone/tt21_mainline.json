@@ -183,7 +183,7 @@
     },
     {
       "migration_file": "0051_adj_factors.py",
-      "sha256_checksum": "66b3b6de538a694ca4e15f51c71635b141611a2b0d72184a4878d70883b36602"
+      "sha256_checksum": "802705c99dd8fcc039919a270a91090c90703f28a6081180ffe0f435d871418c"
     }
   ]
 }
