@@ -9,8 +9,10 @@ from sqlalchemy import insert
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
     broker_position_snapshots,
+    cash_movements,
     holdings,
     import_batches,
+    import_rows,
     trades,
 )
 from app.db.tables.market import quotes_snapshot
@@ -39,6 +41,9 @@ def snapshot(rows, day, time, version, qty, balance, available=None):
             account_id=rows.account,
             status="committed",
             kind="positions",
+            created_at=fixture.slice1.at(day, time),
+            committed_at=fixture.slice1.at(day, time),
+            snapshot_as_of=fixture.slice1.at(day, time),
         )
     )
     rows.conn.execute(
@@ -47,6 +52,7 @@ def snapshot(rows, day, time, version, qty, balance, available=None):
             import_batch_id=batch,
             account_id=rows.account,
             as_of=fixture.slice1.at(day, time),
+            created_at=fixture.slice1.at(day, time),
             version_no=version,
             cash_balance=balance,
             cash_available=available,
@@ -135,3 +141,74 @@ def test_intraday_then_backfilled_snapshot(
     assert after["account"]["cash_available_basis"] == "broker_available"
     assert after["account"]["pnl_day"] == (pnl or "0.00")
     assert after["account"]["data_status"] == "fresh"
+
+
+@pytest.mark.parametrize("receipt", [None, "10050", "10500"])
+def test_same_second_prior_cash_needs_matching_receipt_or_later_balance(
+    rows, clock, business_config, receipt
+):
+    prev, day = fixture.PRIOR_DAY, fixture.DAY
+    stamp = fixture.slice1.at(prev, "16:15")
+    batch = uuid4() if receipt is not None else None
+    if batch is not None:
+        rows.conn.execute(
+            insert(import_batches).values(
+                id=batch,
+                user_id=rows.owner,
+                account_id=rows.account,
+                kind="cash_movements",
+                status="committed",
+                created_at=stamp,
+                committed_at=stamp,
+            )
+        )
+        rows.conn.execute(
+            insert(import_rows).values(
+                batch_id=batch,
+                row_no=1,
+                kind="cash_movement",
+                status="ok",
+                dedup_key="synth-1",
+                normalized={
+                    "occurred_on": str(prev),
+                    "occurred_time": "16:15:00",
+                    "amount": "500.00",
+                    "kind": "deposit",
+                    "balance_after": receipt,
+                },
+            )
+        )
+    rows.conn.execute(
+        insert(cash_movements).values(
+            import_batch_id=batch,
+            dedup_key="synth-1",
+            account_id=rows.account,
+            kind="deposit",
+            amount=500,
+            occurred_at=fixture.slice1.at(prev, "16:15"),
+        )
+    )
+    snapshot(rows, prev, "16:15", 2, 100, 10500, 10500)
+    snapshot(rows, day, "16:00", 3, 100, 10500, 10500)
+    rows.conn.execute(
+        insert(quotes_snapshot).values(
+            code=CODE,
+            ts=clock.now,
+            fetched_at=clock.now,
+            price=11,
+            source="mairui",
+            source_licence_id=rows.licence,
+            batch_id=uuid4(),
+        )
+    )
+    first = fixture.api_get(rows, business_config, "/terminal")
+    assert Decimal(first["account"]["total_assets"]) == 11600
+    assert Decimal(first["account"]["cash_available"]) == 10500
+    verified = receipt == "10500"
+    assert first["account"]["pnl_day"] == ("0.00" if verified else None)
+    assert first["account"]["data_status"] == ("fresh" if verified else "partial")
+    assert any(gap["key"] == "account.pnl_day" for gap in first["gaps"]) != verified
+    snapshot(rows, prev, "16:15:01", 4, 100, 10500, 10500)
+    second = fixture.api_get(rows, business_config, "/terminal")
+    assert second["account"]["pnl_day"] == "0.00"
+    assert second["account"]["data_status"] == "fresh"
