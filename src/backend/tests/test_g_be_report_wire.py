@@ -878,15 +878,13 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
     now = at(18, 0)
     cash = Decimal("1000")
     account = _Acc(cash=cash, positions={code: _Pos(qty=Decimal(100), cost_total=Decimal(900))})
-    # This unit isolates rounding and delegates temporal coverage to PostgreSQL cases.
     monkeypatch.setattr("app.reports.report_pnl_evidence.inputs_visible", Mock(return_value=True))
     monkeypatch.setattr("app.reports.report_pnl_evidence.cash_endpoint", lambda *_: (now, False))
     calculate = Mock(return_value=(Decimal("-0.004"), None))
-    empty = {"facts": [], "feature_refs": [], "gaps": []} | {
-        "data_status": "unavailable",
-        "data_as_of": None,
-    }
-    empty_dimensions = [dict(empty, dimension=d.value) for d in Dimension]
+    empty = {"facts": [], "feature_refs": [], "gaps": [], "data_as_of": None}
+    empty_dimensions = [
+        dict(empty, dimension=d.value, data_status="unavailable") for d in Dimension
+    ]
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=LICENCE))
     monkeypatch.setattr(
         dimensions,
@@ -907,7 +905,6 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
     monkeypatch.setattr(pnl_day, "account_pnl_day", calculate)
 
     service.build(conn, OWNER, DAY, now)
-    # Read the persisted payload from the INSERT rather than mocking its contents.
     body = next(
         statement.compile().params["body"]
         for call in conn.execute.call_args_list
@@ -983,11 +980,7 @@ def broker_pnl_world(world: Connection) -> tuple[uuid.UUID, uuid.UUID]:
 @pytest.mark.parametrize(
     ("side", "code", "base_qty", "trade_price", "stamp_tax", "cash", "assets", "pnl"),
     [
-        # 买 B 后现金 5000 - 10×100 - 5 = 3995，今值 3995 + 11×200 = 6195。
-        # 盈亏 (11-10)×100 + (11-10)×100 - 5 = 195。
         ("buy", CODES[2], 100, 10, 0, 3995, "6195.00", "195.00"),
-        # 卖 A 后现金 5000 + 12×100 - 5 - 1 = 6194，今值 6194 + 11×100 = 7294。
-        # 盈亏 (11-10)×100 + (12-10)×100 - 6 = 294。
         ("sell", CODES[0], 200, 12, 1, 6194, "7294.00", "294.00"),
     ],
     ids=["buy", "sell"],
@@ -1014,20 +1007,14 @@ def test_report_broker_pnl_day_with_trade(
         {"a": account_id, "code": CODES[0], "qty": base_qty, "day": BROKER_BASE_DAY},
     )
     trade_params = {"u": OWNER, "a": account_id, "code": code, "side": side, "price": trade_price}
+    clocks = {"day": DAY, "t": at(10, 0), "c": at(10, 1)}
     world.execute(
         text("""
         INSERT INTO app.trades (user_id,account_id,security_code,side,quantity,price,commission,
           stamp_tax,cash_balance_after,trade_date,traded_at,created_at,source)
           VALUES (:u,:a,:code,:side,100,:price,5,:tax,:cash,:day,:t,:c,'manual')
         """),
-        {
-            **trade_params,
-            "tax": stamp_tax,
-            "cash": cash,
-            "day": DAY,
-            "t": at(10, 0),
-            "c": at(10, 1),
-        },
+        {**trade_params, **clocks, "tax": stamp_tax, "cash": cash},
     )
     rebuild_holdings(world, account_id)
     # 重放默认盖上执行时钟，夹具将重建时间固定在历史日报可见范围内。
@@ -1046,10 +1033,7 @@ def test_report_broker_pnl_day_with_trade(
 @pytest.mark.parametrize(
     ("kind", "amount", "cash", "assets", "pnl"),
     [
-        # 入金后现金 15000，盈亏 (15000 + 11×100) - (5000 + 10×100) - 10000 = 100。
         ("deposit", 10000, 15000, "16100.00", "100.00"),
-        # pnl_day.read_net_flow 的 kind 过滤只扣 deposit/withdraw，分红 30 留在收益。
-        # 盈亏 (5030 + 11×100) - (5000 + 10×100) = 130。
         ("dividend", 30, 5030, "6130.00", "130.00"),
     ],
     ids=["deposit", "dividend"],
@@ -1120,7 +1104,6 @@ def test_report_broker_pnl_day_missing_input(
     message: str,
 ) -> None:
     account_id, cash_batch_id = broker_pnl_world
-    # 空仓账户仍需核验本人证书，且能直接走到聚合函数的证书检查。
     today_positions = {} if missing == "active_licence" else {CODES[0]: 100}
     base_positions = {CODES[0]: None} if missing == "base_quantity" else today_positions
     if missing != "base_snapshot":
@@ -1132,7 +1115,6 @@ def test_report_broker_pnl_day_missing_input(
     base_bar = update(daily_bars).where(
         daily_bars.c.code == CODES[0], daily_bars.c.trade_date == BROKER_BASE_DAY
     )
-    # 只在隔离测试库移除单项虚构输入，其余估值条件齐备。
     targeted = {
         "calendar": update(trading_calendar)
         .where(trading_calendar.c.date == BROKER_BASE_DAY)
@@ -1151,8 +1133,6 @@ def test_report_broker_pnl_day_missing_input(
     }
     if missing in targeted:
         world.execute(targeted[missing])
-    # 输入齐备时，持仓场景 (5000 + 11×100) - (5000 + 10×100) = 100，空仓 5000 - 5000 = 0。
-    # 任一必需输入缺失时，空值和具体缺口一起保留。
     body = report_body(world)
     if missing == "today_cash":
         assert body["account"]["cash"] is None
@@ -1256,11 +1236,8 @@ def test_report_freezes_cash_inputs(
     if case in cases:
         world.execute(cases[case])
     elif case in ("duplicate", "conflicting-duplicate"):
-        original = (
-            world.execute(select(import_batches).where(import_batches.c.id == batch))
-            .mappings()
-            .one()
-        )
+        source = select(import_batches).where(import_batches.c.id == batch)
+        original = world.execute(source).mappings().one()
         other = {**original, "id": uuid.uuid4()}
         world.execute(insert(import_batches), other)
         if case == "conflicting-duplicate":
