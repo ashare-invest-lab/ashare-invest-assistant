@@ -209,3 +209,69 @@ def test_route_pins_read_only_snapshot_before_owner_selection(db_engine, monkeyp
     response = portfolio.get_portfolio(SimpleNamespace(user_id=uuid4()), db_engine)
     assert response.status_code == 200 and len(observed) == 2
     assert observed[0] == observed[1] and observed[0][:2] == ("repeatable read", "on")
+
+
+def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_price(rows):
+    second = uuid4()
+    batch, sid = uuid4(), uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副户")
+    )
+    rows.conn.execute(
+        insert(import_batches).values(
+            id=batch, account_id=second, user_id=rows.owner, status="committed", kind="positions"
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshots).values(
+            id=sid, account_id=second, import_batch_id=batch, version_no=1,
+            as_of=fixture.slice1.at(fixture.DAY, "15:00"), cash_balance=10000,
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshot_items).values(
+            snapshot_id=sid, security_code=CODE, quantity=100, sellable_quantity=100,
+            broker_cost_price=5, last_price_ref=7,
+        )
+    )
+    rows.conn.execute(
+        holdings.update().where(holdings.c.account_id == rows.account).values(avg_cost=None)
+    )
+    confirmed = read(rows, rows.account, second)
+    (row,) = confirmed["positions"]
+    assert (confirmed["cash"], confirmed["total_assets"]) == ("20000.00", "22200.00")
+    assert (row["market_value"], row["weight_pct"]) == ("2200.00", "9.91")
+    assert row["pnl"] is None and row["pnl_pct"] is None and not row["estimated"]
+    assert confirmed["data_status"] == "partial"
+    assert "positions.cost" in {gap["key"] for gap in confirmed["gaps"]}
+
+    rows.conn.execute(
+        user_data_licences.update()
+        .where(user_data_licences.c.id == rows.licence)
+        .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+    )
+    assert read(rows, second)["total_assets"] == "10700.00"
+    mixed = read(rows, rows.account, second)
+    (row,) = mixed["positions"]
+    assert mixed["cash"] == "20000.00" and mixed["total_assets"] is None
+    assert row["qty"] == "200" and row["estimated"]
+    assert row["market_value"] is None and row["weight_pct"] is None
+    assert {"positions.cost", "positions.price"} <= {gap["key"] for gap in mixed["gaps"]}
+
+
+def test_unknown_security_with_zero_cost_and_cash_has_no_weight(rows, monkeypatch):
+    # The account is consistent but its security has no master record.
+    account = uuid4()
+    monkeypatch.setattr(fixture, "CODE", "999991.SH")
+    monkeypatch.setattr(fixture, "CASH", Decimal(0))
+    monkeypatch.setattr(fixture, "COST", Decimal(0))
+    fixture.seed_account(rows.conn, rows.owner, account)
+    value = read(rows, account)
+    (row,) = value["positions"]
+    assert value["cash"] == value["total_assets"] == "0.00"
+    assert row["estimated"] and row["security_type"] is None
+    assert row["market_value"] is None and row["weight_pct"] is None
+    assert value["data_status"] == "partial"
+    gaps = {g["key"] for g in value["gaps"]}
+    assert {"positions.unknown_security", "positions.weight_pct"} <= gaps
+    assert "positions.cost" not in gaps
