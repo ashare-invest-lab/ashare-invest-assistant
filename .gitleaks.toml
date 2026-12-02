@@ -23,13 +23,13 @@ regexes = ['''^market\.indices\.000300\.SH$''']
 [[rules]]
 id = "S1-mairui-licence-url"
 description = "S1 麦蕊 licence（URL 路径形式）"
-regex = '''(?i)(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)/\S+/[A-Za-z0-9-]{16,}[A-Za-z0-9._~:/?#\[\]@!$&'*+,;=%-]*'''
+regex = '''(?i)[(\[<"'`]?(?P<s1_host>(?:[a-z0-9-]+\.)*mairuiapi\.com)/\S+/[A-Za-z0-9-]{16,}\S*(?:\s|$)'''
 keywords = ["mairuiapi"]
 tags = ["S1", "block"]
 [[rules.allowlists]]
 condition = "AND"
 regexTarget = "match"
-regexes = ['''(?i)^www\.mairuiapi\.com(?-i:/news/[a-z0-9-]+/?$)''']
+regexes = ['''(?i)^[(\[<"'`]?www\.mairuiapi\.com(?-i:/news/[a-z0-9-]+/?)[)\]>"'`]?(?:[.,;。，；](?:\s|$))?\s?$''']
 
 [[rules]]
 id = "S1-mairui-licence-assign"
