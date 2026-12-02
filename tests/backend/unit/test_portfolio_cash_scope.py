@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from app.api.v1 import portfolio
-from app.db.tables.accounts import accounts, broker_position_snapshots, holdings, trades
+from app.db.tables.accounts import accounts, holdings, trades
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars
 from sqlalchemy import insert
@@ -21,6 +21,7 @@ CODE = "689901.SH"
 @pytest.fixture(autouse=True)
 def synthetic_clock(monkeypatch, clock):
     monkeypatch.setattr(fixture, "CODE", CODE)
+    monkeypatch.setattr(fixture, "PRIOR_CLOSE_AT", fixture.slice1.at(fixture.DAY, "10:00"))
     monkeypatch.setattr(portfolio, "dt", fixture.slice1.aggregates.dt)
 
 
@@ -37,11 +38,6 @@ def read(rows, *ids):
     ],
 )
 def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight):
-    rows.conn.execute(
-        broker_position_snapshots.update()
-        .where(broker_position_snapshots.c.account_id == rows.account)
-        .values(as_of=fixture.slice1.at(fixture.DAY, "10:00"))
-    )
     rows.conn.execute(
         insert(trades).values(
             account_id=rows.account,
