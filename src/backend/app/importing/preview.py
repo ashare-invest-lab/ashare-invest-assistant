@@ -935,24 +935,50 @@ def weak_fingerprint(
 def _cash_chain(
     rows: list[RowResult], parsed: dict[int, dict[str, Any]], ctx: PreviewContext
 ) -> None:
-    prev: Decimal | None = None
+    # Sort references, never the uploaded rows. A missing or tied clock,
+    # event, or suspect row must not make two non-adjacent fills look adjacent.
+    timeline: dict[tuple[dt.date, dt.time], RowResult | None] = {}
+    uncertain_days: set[dt.date] = set()
+
+    def add(day: dt.date, clock: dt.time | None, row: RowResult | None) -> None:
+        if clock is None:
+            uncertain_days.add(day)
+        key = (day, clock or dt.time.min)
+        timeline[key] = None if key in timeline else row
+
     for r in rows:
-        if r.kind == "ignored" or r.dedup_status == "duplicate_in_file":
+        if any(f["code"] in {"IMPORT_ROW_CANCELLED", "IMPORT_ROW_REJECTED"} for f in r.findings):
             continue
         p = parsed.get(r.row_no)
-        if p is None:
+        if p is None or p.get("trade_date") is None:
+            return  # An unlocatable financial row could intervene anywhere.
+        valid = r.kind == "trade" and not r.has_error and r.dedup_status == "new"
+        add(p["trade_date"], p.get("trade_time"), r if valid else None)
+    if len(timeline) < 2:
+        return
+    # Known ledger activity can block a comparison but cannot supply a balance.
+    # PreviewContext does not contain the account's full cash/event history.
+    first, last = min(timeline)[0], max(timeline)[0]
+    for day, clock, _, _ in ctx.ledger:
+        if first <= day <= last:
+            add(day, _parse_time(clock)[1], None)
+
+    prev: Decimal | None = None
+    for key in sorted(timeline):
+        current = timeline[key]
+        if current is None or key[0] in uncertain_days:
+            prev = None
             continue
+        p = parsed[current.row_no]
         bal, net = p.get("balance"), p.get("net_amount")
-        if bal is None:
-            continue
-        if prev is not None and net is not None and not r.has_error:
+        if prev is not None and bal is not None and net is not None:
             diff = bal - (prev + net)
             if abs(diff) > CHAIN_TOLERANCE:
-                r.findings.append(
+                current.findings.append(
                     _mk(
                         ctx,
                         "IMPORT_CASH_CHAIN_BREAK",
-                        row_no=r.row_no,
+                        row_no=current.row_no,
                         field="balance",
                         diff=fmt_decimal(diff, 2),
                     )
