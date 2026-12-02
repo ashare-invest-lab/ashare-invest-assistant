@@ -35,7 +35,9 @@ case "$1" in
     if [ -e drift ]; then mv drift rows; fi
     if [ -n "$LOSE" ]; then rm -f "$LOSE"; fi
     exit "$INSPECT_RC" ;;
-  info) exit "$INFO_RC" ;;
+  info)
+    if [ -e drift_tag ]; then mv drift_tag backup; fi
+    exit "$INFO_RC" ;;
   image) [[ "$*" = 'image inspect -f {{.Id}} aia-frontend:aia-local' ]] || exit 96
     cat backup ;;
   compose) printf '%s\n' "$@" >sent; exit "$COMPOSE_RC" ;;
@@ -115,15 +117,23 @@ class Fixture:
             lines.append(f"{i:064x}|sha256:{100 + i:064x}|{START}|{status}|aia-local|{service}|{fields}")
         self.rows.write_text("\n".join(lines) + "\n")
 
-    def run(self, *args, script="compose.sh"):
+    def run(self, *args, script="compose.sh", cwd=None):
         r = subprocess.run(
-            ["bash", self.scripts / script, *args], capture_output=True, text=True, env=self.vars, timeout=10
+            ["bash", self.scripts / script, *args],
+            capture_output=True,
+            text=True,
+            env=self.vars,
+            cwd=cwd,
+            timeout=10,
         )
         assert not (self.root / "forbidden").exists()
         assert not any(v in r.stdout + r.stderr for v in self.values)
         return r
 
     def rejected(self, args=WEB):
+        if not args or args[0] not in ("--restore-existing", "--forward-existing"):
+            command = args[2:] if args[:1] == ["-f"] else args
+            args = [*card_proof(self, command, phase="forward"), *args]
         assert self.run("--existing-only", *args).returncode != 0
         assert not (self.root / "sent").exists()
 
@@ -148,7 +158,7 @@ def test_original_stack(f, args, extra):
     flags = ["-f", str(f.extra)] if extra and args in (BACK, RESTART) else []
     files = [f.env, f.base, f.dev, f.extra, *f.private.iterdir()]
     before = [p.stat().st_ctime_ns for p in files]
-    r = f.run("--existing-only", *flags, *args)
+    r = f.run("--existing-only", *card_proof(f, args, phase="forward"), *flags, *args)
     assert r.returncode == 0, r.stderr
     assert (f.root / "sent").read_text().splitlines() == [
         "compose",
@@ -272,10 +282,10 @@ def test_legacy_comparison_never_uses_sudo(f):
 
 def test_compose_failure_propagates(f):
     f.vars["COMPOSE_RC"] = "42"
-    assert f.run("--existing-only", *BACK).returncode == 42
+    assert f.run("--existing-only", *card_proof(f, BACK, phase="forward"), *BACK).returncode == 42
 
 
-def rollback_proof(f, command, forward=False, age=0):
+def card_proof(f, command, replaced=False, age=0, phase="restore"):
     """Independent inputs in the original recovery card's formats, never read stub Docker."""
 
     def roster(i):
@@ -286,14 +296,20 @@ def rollback_proof(f, command, forward=False, age=0):
     (f.root / "apps.before").write_text("".join(map(roster, range(5))))
     (f.root / "db.before").write_text(roster(5) + roster(6))
     (f.root / "nginx.before").write_text(old + "\n")
-    (f.root / "backup").write_text(BACK_IMAGE + "\n")
     # In a real card, select the saved signature indicated by successful front_state.
-    signature = recorded_forward if forward else (f.root / "nginx.before").read_text().strip()
+    signature = recorded_forward if replaced else (f.root / "nginx.before").read_text().strip()
     cid, img, project, service = signature.split("|")
     assert service == "nginx"
     epoch = str(int(time.time()) - age)
-    action, tag = ("backend", "-") if command == RESTART else ("frontend", BACK_IMAGE)
-    records = [f"restore-v1|{epoch}|{action}|{project}|{tag}"]
+    action = "backend" if command in (RESTART, BACK) else "frontend"
+    if command in (WEB, BACK):
+        action = "query-" + action
+    if phase == "forward":
+        tag = f"sha256:{108 if command == SWAP else 107:064x}"
+    else:
+        tag = "-" if command == RESTART else BACK_IMAGE
+    (f.root / "backup").write_text(tag + "\n")
+    records = [f"{phase}-v1|{epoch}|{action}|{project}|{tag}"]
     for source, names in (("apps.before", SERVICES[:5]), ("db.before", SERVICES[5:7])):
         raw = (f.root / source).read_text().splitlines()
         assert len(raw) == len(names)
@@ -303,16 +319,16 @@ def rollback_proof(f, command, forward=False, age=0):
             records.append(f"{expected}|{ident}|{image}|{start if source == 'db.before' else '-'}")
     records.append(f"nginx|{cid}|{img}|-")
     digest = hashlib.sha256(("\n".join(records) + "\n").encode("ascii")).hexdigest()
-    return ["--restore-existing", epoch, digest]
+    return [f"--{phase}-existing", epoch, digest]
 
 
 @pytest.mark.parametrize("forward", [False, True])
 @pytest.mark.parametrize("command", [RESTART, SWAP])
 def test_fixed_rollback_with_partially_stopped_stack(f, forward, command):
-    proof = rollback_proof(f, command, forward)
     f.roster(True, stopped=("api", "beat", "nginx"), replaced=forward)
     flags = ["-f", str(f.extra)] if command == RESTART else []
     f.rejected([*flags, *command])  # Ordinary maintenance cannot accept exited services.
+    proof = card_proof(f, command, forward)
     result = f.run("--existing-only", *proof, *flags, *command)
     assert result.returncode == 0, result.stderr
     sent = (f.root / "sent").read_text().splitlines()
@@ -320,17 +336,18 @@ def test_fixed_rollback_with_partially_stopped_stack(f, forward, command):
     assert proof[-1] not in sent and proof[-1] not in result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("phase", ["forward", "restore"])
 @pytest.mark.parametrize("service", SERVICES)
 @pytest.mark.parametrize("index", [0, 1])
-def test_rollback_rejects_any_replaced_id_or_image(f, service, index):
-    proof = rollback_proof(f, RESTART)
+def test_rejects_any_replaced_id_or_image(f, service, index, phase):
+    proof = card_proof(f, SWAP, phase=phase)
     rows = f.rows.read_text().splitlines()
     n = SERVICES.index(service)
     fields = rows[n].split("|")
     fields[index] = ("sha256:" if index == 1 else "") + "f" * 64
     rows[n] = "|".join(fields)
     f.rows.write_text("\n".join(rows) + "\n")
-    f.rejected([*proof, *RESTART])
+    f.rejected([*proof, *SWAP])
 
 
 @pytest.mark.parametrize(
@@ -356,7 +373,7 @@ def test_rollback_rejects_any_replaced_id_or_image(f, service, index):
     ],
 )
 def test_restore_denies(f, case):
-    proof = rollback_proof(f, SWAP, age={"late": 30, "future": -120}.get(case, 0))
+    proof = card_proof(f, SWAP, age={"late": 30, "future": -120}.get(case, 0))
     command = SWAP
     text = f.rows.read_text()
     if case in ("exited_pg", "exited_redis"):
@@ -389,3 +406,40 @@ def test_restore_denies(f, case):
     elif case == "missing_hash":
         proof.pop()
     f.rejected([*proof, *command])
+
+
+@pytest.mark.parametrize("phase", ["forward", "restore"])
+@pytest.mark.parametrize("command", [RESTART, SWAP])
+def test_maintenance_from_verified_external_tools(f, phase, command):
+    tools = f.root / "tools/deploy/scripts"
+    shutil.copytree(f.scripts, tools)
+    for script in ("compose.sh", "app-master-key-ensure.sh"):
+        shutil.copyfile(f.bin / "sudo", f.scripts / script)  # trap any use of old code
+    f.scripts = tools
+    proof = card_proof(f, command, phase=phase)
+    args = ["--existing-only", *proof, "--stack-cwd", *command]
+    assert f.run(*args, cwd=tools.parent.parent).returncode != 0
+    assert not (tools.parent / "env").exists()
+    r = f.run(*args, cwd=f.deploy.parent)
+    assert r.returncode == 0, r.stderr
+    sent = (f.root / "sent").read_text().splitlines()
+    assert sent[4] == str(f.wd) and sent[6] == str(f.env)
+
+
+@pytest.mark.parametrize(
+    "case", ["tag_name", "wrong_image", "drift_tag", "pg_epoch", "missing", "query", "direction", "late"]
+)
+def test_forward_requires_bound_card(f, case):
+    proof = card_proof(f, WEB if case == "query" else SWAP, phase="forward", age=30 if case == "late" else 0)
+    if case == "tag_name":
+        f.vars["AIA_FRONTEND_IMAGE"] = "other"
+    elif case in ("wrong_image", "drift_tag"):
+        (f.root / ("backup" if case == "wrong_image" else "drift_tag")).write_text(BACK_IMAGE)
+    elif case == "pg_epoch":
+        f.rows.write_text(f.rows.read_text().replace(START, START.replace("2026", "2027")))
+    elif case == "missing":
+        proof = []
+    elif case == "direction":
+        proof[0] = "--restore-existing"
+    assert f.run("--existing-only", *proof, *SWAP).returncode != 0
+    assert not (f.root / "sent").exists()

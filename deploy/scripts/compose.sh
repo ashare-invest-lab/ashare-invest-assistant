@@ -6,10 +6,9 @@
 # AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（只用基础文件；生产/live 要求 SESSION_COOKIE_SECURE=true）
 #   deploy/scripts/compose.sh --resolve   # 只打印解析出的 项目名 / 卷前缀 / 后端镜像 / 密钥目录 及来源，不调用 docker
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
-#   deploy/scripts/compose.sh --existing-only [-f 原叠加文件] <维护命令>
-#   仅支持下方列出的本机 dev 栈维护命令。禁止配置自建、口令生成、主密钥迁移和权限回退。
-#   --existing-only --restore-existing EPOCH SHA256 [-f 原叠加文件] <复原命令>
-#   仅用于已核定的回退。30 秒内可核对卡上留存的身份，不能替代窗口、锁、停采和回退状态检查。
+#   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
+#   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
+#   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
 #
 # 项目名与卷名的优先级（T-O03；多个工作树共用一个 compose 项目“aia”就是因为 shell 里导出的
 # COMPOSE_PROJECT_NAME 盖过了 .env）：
@@ -27,32 +26,40 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ENV_FILE="$ROOT/deploy/env/.env"
-ENV_EXAMPLE="$ROOT/deploy/env/.env.example"
+tool_root="$ROOT"
 PROFILE="${AIA_PROFILE:-dev}"
 env_src=deploy/env/.env
 existing=0
-restore_epoch=
+phase=
 deny_existing() { echo "拒绝维护现有栈：$1" >&2; exit 2; }
 check_age() {
   local now
   printf -v now '%(%s)T' -1
-  (( restore_epoch <= now && now - restore_epoch < 30 )) || deny_existing "回退摘要超时或时钟不符"
+  (( epoch <= now && now - epoch < 30 )) || deny_existing "摘要超时或时钟不符"
 }
 if [ "${1-}" = --existing-only ]; then
   existing=1
   shift
-  if [ "${1-}" = --restore-existing ]; then
-    [[ ${2-} =~ ^[1-9][0-9]{9}$ && ${3-} =~ ^[0-9a-f]{64}$ ]] || deny_existing "缺少回退卡摘要"
-    restore_epoch=$2
-    restore_hash=$3
-    check_age
-    shift 3
+  case "${1-}" in
+    --forward-existing) phase=forward ;;
+    --restore-existing) phase=restore ;;
+    *) deny_existing "须指定维护方向并提供原卡摘要" ;;
+  esac
+  [[ ${2-} =~ ^[1-9][0-9]{9}$ && ${3-} =~ ^[0-9a-f]{64}$ ]] || deny_existing "缺少原卡摘要"
+  epoch=$2
+  expected_hash=$3
+  check_age
+  shift 3
+  if [ "${1-}" = --stack-cwd ]; then
+    ROOT="$(pwd -P)"
+    shift
   fi
 fi
 for arg in "$@"; do
-  case "$arg" in --existing-only*|--restore-existing*) deny_existing "维护标志位置错误" ;; esac
+  case "$arg" in --existing-only*|--restore-existing*|--forward-existing*|--stack-cwd*) deny_existing "维护标志位置错误" ;; esac
 done
+ENV_FILE="$ROOT/deploy/env/.env"
+ENV_EXAMPLE="$ROOT/deploy/env/.env.example"
 
 # 只取元数据。realpath 要求路径各级均存在且没有符号链接。
 file_stamp() {
@@ -180,10 +187,13 @@ if [ "$existing" = 1 ]; then
       target=frontend ;;
     *) deny_existing "不支持的维护命令" ;;
   esac
-  if [[ -n "$restore_epoch" ]]; then
-    [[ "$project" = aia-local && "$1" != config ]] || deny_existing "复原仅限原项目重启或恢复网页"
+  [[ "$project" = aia-local && "$PROFILE" = dev ]] || deny_existing "仅支持本机 dev 栈"
+  [[ "$AIA_BACKEND_IMAGE" = "aia-backend:$project" && "$AIA_FRONTEND_IMAGE" = "aia-frontend:$project" ]] || deny_existing "镜像标签不符"
+  action=$target
+  if [[ "$1" = config ]]; then
+    [[ "$phase" = forward ]] || deny_existing "复原仅限重启或恢复网页"
+    action="query-$target"
   fi
-  [[ "$PROFILE" = dev ]] || deny_existing "仅支持本机 dev 栈"
   wd="$ROOT/deploy/compose"
   base="$wd/docker-compose.yml"
   dev="$wd/docker-compose.dev.yml"
@@ -202,7 +212,7 @@ if [ "$existing" = 1 ]; then
   stack_stamp() {
     local services=(api worker beat signal-rt ingest postgres redis nginx)
     local ids id svc row head layers app_layers mount tpl observed all_ids
-    local status image started backup=- digest records=()
+    local status image started tag=- digest records=()
     local names=() rows=() count=0
     for svc in "${services[@]}"; do names+=("$project-$svc-1"); done
     # restart 也可能命中同名服务已停止的副本。只排除其他服务已退出的一次性作业。
@@ -223,7 +233,7 @@ if [ "$existing" = 1 ]; then
       if [[ "$svc" = postgres || "$svc" = redis ]]; then
         [[ "$status" = running ]] || return 1
       else
-        [[ "$status" = running || ( -n "$restore_epoch" && "$status" = exited ) ]] || return 1
+        [[ "$status" = running || ( "$phase" = restore && "$status" = exited ) ]] || return 1
         started=-
       fi
       records+=("$svc|$id|$image|$started")
@@ -259,18 +269,15 @@ if [ "$existing" = 1 ]; then
     done
     all_ids="$(cut -d '|' -f 1 <<< "$observed" | sort)" || return 1
     [[ "$ids" = "$all_ids" && "$ids" = "$(uniq <<< "$all_ids")" ]] || return 1
-    if [[ -n "$restore_epoch" ]]; then
-      if [[ "$target" = frontend ]]; then
-        [[ "$AIA_FRONTEND_IMAGE" = "aia-frontend:$project" ]] || return 1
-        backup="$(docker image inspect -f '{{.Id}}' "$AIA_FRONTEND_IMAGE")" || return 1
-        [[ "$backup" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
-      fi
-      # 卡按上述固定顺序取 apps.before、db.before、nginx.before 或已核定的 forward_front。
-      # 首行为时间、动作、项目及卡定的网页回退镜像 ID（后端为 -）。逐行 LF，含末尾。
-      # 本入口只比较；不得用复原现场采样充当卡上原值。示例见 test_compose_existing.py。
-      digest="$(printf '%s\n' "restore-v1|$restore_epoch|$target|$project|$backup" "${records[@]}" | sha256sum)" || return 1
-      [[ "${digest%% *}" = "$restore_hash" ]] || return 1
+    if [[ "$phase" = forward || "$target" = frontend ]]; then
+      tag="$(docker image inspect -f '{{.Id}}' "$AIA_FRONTEND_IMAGE")" || return 1
+      [[ "$tag" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
     fi
+    # 卡按上述固定顺序取 apps.before、db.before、nginx.before 或已核定的 forward_front。
+    # 首行绑定方向、时间、动作、项目及卡定的前端标签镜像 ID（复原后端为 -）。逐行 LF，含末尾。
+    # 本入口只比较，不得以现场采样充当原值。示例见 test_compose_existing.py。
+    digest="$(printf '%s\n' "$phase-v1|$epoch|$action|$project|$tag" "${records[@]}" | sha256sum)" || return 1
+    [[ "${digest%% *}" = "$expected_hash" ]] || return 1
     printf '%s' "$observed"
   }
   original_stack="$(stack_stamp 2>/dev/null)" || deny_existing "无法确认原栈、配置来源或只读挂载"
@@ -338,7 +345,7 @@ compose_subcmd() {
 sub="$(compose_subcmd "$@")"
 if [ "${existing:-0}" = 1 ]; then
   # 额外参数可让不支持维护模式的旧版校验器在解析参数时就拒绝。
-  "$ROOT/deploy/scripts/app-master-key-ensure.sh" --existing-only "$secrets_dir" "$ENV_FILE" "$prefix" 2>/dev/null \
+  "$tool_root/deploy/scripts/app-master-key-ensure.sh" --existing-only "$secrets_dir" "$ENV_FILE" "$prefix" 2>/dev/null \
     || deny_existing "已有主文件验证失败"
   now="$(stack_stamp 2>/dev/null)" || deny_existing "无法复核原栈"
   [[ "$now" = "$original_stack" ]] || deny_existing "服务或挂载发生变化"
@@ -362,5 +369,5 @@ case "$PROFILE" in
   *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
 esac
 
-if [[ -n "$restore_epoch" ]]; then check_age; fi
+if [[ "$existing" = 1 ]]; then check_age; fi
 exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "$@"
