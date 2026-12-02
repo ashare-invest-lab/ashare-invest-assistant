@@ -31,6 +31,7 @@ from app.importing.text import display_width
 from app.main import create_app
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from app.reports.service import build
+from selfchecks.pnl_fixture_readings import Basis, archive_reading, fixture_basis
 
 
 def offline(event: str, args: tuple[Any, ...]) -> None:
@@ -287,7 +288,20 @@ print(
 )
 
 
-def report() -> dt.datetime:
+def basis_at(acc: str, cutoff: dt.datetime) -> Basis | None:
+    with engine.begin() as db:
+        db.execute(text("SET TRANSACTION READ ONLY"))
+        db.execute(text("SET LOCAL TIME ZONE 'Asia/Shanghai'"))
+        return fixture_basis(db, owner, acc, prev, day, cutoff)
+
+
+# Real negative controls: sibling owns the cash journal / sibling owns the only prior snapshot.
+absent_cash = basis_at(a, dt.datetime.now(dt.UTC))
+absent_prior = basis_at(b, dt.datetime.now(dt.UTC))
+assert absent_cash is None and absent_prior is None
+
+
+def report(expected: Basis) -> dt.datetime:
     now = dt.datetime.now(dt.UTC)
     with engine.begin() as db:
         rid = build(db, owner, day, now)
@@ -295,12 +309,14 @@ def report() -> dt.datetime:
             text("SELECT generated_at FROM app.daily_reports WHERE id=:i"), {"i": rid}
         ).scalar_one()
     body = check(c.get(f"{BASE}/daily-reports/{day}"), 200)
-    assert (
-        body["account_id"] == a
-        and body["account"] is not None
-        and body["account"]["pnl_day"] is None
-    )
-    assert any(x["key"] == "account.pnl_day" for x in body["gaps"])
+    assert body["account_id"] == a and body["date"] == day.isoformat()
+    assert dt.datetime.fromisoformat(body["generated_at"]) == stamp
+    assert body["account"] is not None
+    actual = basis_at(a, stamp)
+    assert actual == expected
+    has_gap = any(x["key"] == "account.pnl_day" for x in body["gaps"])
+    reading = archive_reading(body["account"]["pnl_day"], has_gap, actual)
+    print("observed archive:", reading, "; real external completeness unknown", flush=True)
     return stamp
 
 
@@ -350,13 +366,13 @@ v, gap = terminal(a)
 assert Decimal(v) == 0 and not gap, ("cash-only transfer must be neutral", v, gap)
 independent = (Decimal(125) + 2 * Decimal(8)) - (Decimal(100) + 2 * Decimal(8)) - Decimal(25)
 assert independent == 0
-stamp = report()
+stamp = report(Basis(Decimal(116), Decimal(141), Decimal(25), Decimal(0)))
 diag = diagnose(stamp)
 if diag:
     assert (
         diag["database_inputs_pass"] == PG_TRUE and diag["zero_if_external_events_complete"] == "t"
     ), diag
-print("PASS deposit: terminal 0.00; frozen report null; external completeness unproven", flush=True)
+print("PASS deposit: terminal 0.00; archive classified separately", flush=True)
 
 # The actual delivery statement and the updated broker snapshot are both imported by HTTP.
 events = tdx_header(
@@ -374,7 +390,7 @@ assert Decimal(v) == 0 and not gap, ("transfer-in at previous close must be neut
 assert (Decimal(125) + 3 * Decimal(8)) - (Decimal(100) + 2 * Decimal(8)) - Decimal(25) - Decimal(
     8
 ) == 0
-stamp2 = report()
+stamp2 = report(Basis(Decimal(116), Decimal(149), Decimal(25), Decimal(8)))
 assert stamp2 > stamp
 diag = diagnose(stamp2)
 if diag:
@@ -383,7 +399,7 @@ if diag:
         and diag["database_inputs_pass"] == PG_TRUE
         and diag["zero_if_external_events_complete"] == "t"
     ), diag
-print("PASS security transfer: terminal 0.00; new report revision remains null", flush=True)
+print("PASS security transfer: terminal 0.00; new archive classified separately", flush=True)
 
 
 # Positive control: imported cash dividend is internal return, not an external transfer.
@@ -402,18 +418,64 @@ assert Decimal(v) == 3 and not gap, ("internal dividend remains P&L", v, gap)
 assert (Decimal(128) + 3 * Decimal(8)) - (Decimal(100) + 2 * Decimal(8)) - Decimal(25) - Decimal(
     8
 ) == 3
-stamp3 = report()
+stamp3 = report(Basis(Decimal(116), Decimal(152), Decimal(25), Decimal(8)))
 assert stamp3 > stamp2
 diag = diagnose(stamp3)
 if diag:
     assert (
         diag["database_inputs_pass"] == PG_TRUE and diag["zero_if_external_events_complete"] == "f"
     ), diag
-print("PASS internal dividend positive control: terminal 3.00; new report null", flush=True)
-
 print(
-    "PASS 3 pinned readiness replays" if diag else "SKIP optional pinned readiness SQL", flush=True
+    "PASS internal dividend positive control: terminal 3.00; new archive classified separately",
+    flush=True,
 )
+
+# Withdraw cash and transfer securities back out through the same formal import APIs.
+withdraw = cashfile().replace("银行转证券,25", "证券转银行,7")
+assert (
+    upload(a, "cash_movements", withdraw, coverage_from=str(day), coverage_to=str(day))[
+        "cash_movements"
+    ]
+    == 1
+)
+transfer_out = events.replace("转托管转入", "转托管转出")
+assert upload(a, "trades", transfer_out)["events"] == 1
+assert (
+    upload(a, "positions", positions(121, 2), snapshot_as_of=dt.datetime.now(BJ).isoformat())[
+        "snapshot_positions"
+    ]
+    == 1
+)
+v, gap = terminal(a)
+assert Decimal(v) == 3 and not gap
+closed_basis = Basis(Decimal(116), Decimal(137), Decimal(18), Decimal(0))
+stamp4 = report(closed_basis)
+assert stamp4 > stamp3
+diag = diagnose(stamp4)
+if diag:
+    assert (
+        diag["database_inputs_pass"] == PG_TRUE and diag["zero_if_external_events_complete"] == "f"
+    )
+print("PASS withdrawal and transfer-out retain 3.00 internal return", flush=True)
+
+
+def must_refuse(raw: str, basis: Basis | None) -> None:
+    try:
+        archive_reading(raw, False, basis)
+    except ValueError:
+        return
+    raise AssertionError("accepted unsupported or incorrect reading")
+
+
+assert archive_reading("3.00", False, basis_at(a, stamp4)).startswith("3.00")
+assert archive_reading("0.00", False, basis_at(a, stamp)).startswith("0.00")
+must_refuse("0.00", basis_at(a, stamp3))  # supported inputs establish a positive dividend
+must_refuse("0.00", absent_cash)
+must_refuse("0.00", absent_prior)
+print(
+    "PASS acceptance controls: supported numeric zero and gain; wrong and unsupported zero refused"
+)
+print("PASS 4 pinned readiness replays" if diag else "SKIP optional pinned readiness SQL")
 
 
 # An explicitly covered empty cash journal is distinct from no evidence of coverage.
@@ -446,5 +508,5 @@ with engine.connect() as db:
             "(SELECT count(*) FROM app.account_events), (SELECT count(*) FROM app.daily_reports)"
         )
     ).one()
-assert tuple(stats) == (3, 12, 7, 2, 2, 3), tuple(stats)
-print("PASS 3 accounts, 12 confirmed batches, 7 snapshots, 2 movements, 2 events, 3 reports")
+assert tuple(stats) == (3, 15, 8, 3, 3, 4), tuple(stats)
+print("PASS 3 accounts, 15 confirmed batches, 8 snapshots, 3 movements, 3 events, 4 reports")
