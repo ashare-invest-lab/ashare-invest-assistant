@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
 import redis
-from sqlalchemy import Connection, DateTime, Engine, case, func, select, update
+from sqlalchemy import Connection, DateTime, Engine, case, func, insert, select, update
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
@@ -274,6 +275,83 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
     conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(**item_values))
     conn.execute(update(pipeline_runs).where(run).values(**run_values))
     return str(item_values.get("status", item["status"]))
+
+
+
+def _transport_evidence(
+    engine: Engine, item_id: uuid.UUID, item: RowMapping,
+    audit: dict[str, object], priority: Priority,
+) -> Callable[[str, dict[str, object]], None]:
+    """Keep one lifecycle row per attempt; evidence failures never retry or resend."""
+    def observe(phase: str, data: dict[str, object]) -> None:
+        page = f"{data.get('code')}:{data.get('start')}:{data.get('end')}"
+        attempt = str(data.get("attempt_id") or "fixture")
+        base = f"transport:{item_id}:{page}:{attempt}"
+        row_id = uuid.uuid5(uuid.NAMESPACE_URL, base)
+        now = dt.datetime.now(dt.UTC)
+        try:
+            with engine.begin() as conn:
+                existing = conn.execute(select(
+                    ingest_request_log.c.id, ingest_request_log.c.status
+                ).where(ingest_request_log.c.id == row_id).limit(1)).mappings().first()
+                if phase == "pre_send":
+                    marker_id = uuid.uuid5(uuid.NAMESPACE_URL, base + ":pre_send")
+                    if conn.scalar(select(ingest_request_log.c.id).where(
+                        ingest_request_log.c.id.in_((row_id, marker_id))
+                    ).limit(1)) is None:
+                        conn.execute(insert(ingest_request_log).values(
+                            id=marker_id, requester="ingest", priority=priority.name,
+                            dataset="daily_bars", endpoint_key="daily_bars.history",
+                            symbols_count=1, dedup_key=base + ":pre_send", status="dropped",
+                            licence_id=item.get("source_licence_id"),
+                        ))
+                    return
+                if phase == "wire":
+                    if existing is None:
+                        conn.execute(insert(ingest_request_log).values(
+                            id=row_id, requester="ingest", priority=priority.name,
+                            dataset="daily_bars", endpoint_key="daily_bars.history",
+                            symbols_count=1, dedup_key=base, status="queued",
+                            licence_id=item.get("source_licence_id"),
+                        ))
+                    return
+                if existing is None:
+                    return
+                if phase == "wire_reject" and existing["status"] != "queued":
+                    return
+                if phase in {"error", "response"} and existing["status"] != "queued":
+                    return
+                if phase == "wire_reject":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row_id
+                    ).values(status="dropped", http_status=None, mairui_code=None,
+                             finished_at=now))
+                elif phase == "error":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row_id
+                    ).values(status="failed", http_status=data.get("http_status"),
+                             mairui_code=fetcher._wire_token(
+                                 str(data.get("token", "unknown_network_result"))
+                             ),
+                             finished_at=now))
+                elif phase == "response":
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row_id
+                    ).values(
+                        status="done" if data.get("classification") == "ok" else "failed",
+                        http_status=data.get("http_status"),
+                        mairui_code=data.get("mairui_code"),
+                        latency_ms=data.get("latency_ms"),
+                    ))
+                elif phase == "settled" and existing["status"] in {"done", "failed"}:
+                    conn.execute(update(ingest_request_log).where(
+                        ingest_request_log.c.id == row_id,
+                        ingest_request_log.c.finished_at.is_(None),
+                    ).values(finished_at=now))
+        except Exception:  # noqa: BLE001 - evidence write must never change delivery
+            audit["transport_evidence_write_failed"] = True
+            log.warning("daily-bars transport evidence write failed", exc_info=False)
+    return observe
 
 
 def process(
@@ -690,10 +768,17 @@ def process(
                 if exc.evidence["http_status"]:
                     audit["settled"] += 1
                 raise
-            except (WireNetworkError, ConnectionError, TimeoutError):
+            except WireNetworkError as exc:
                 if approval is None:
                     raise
-                # Preserve the uncertain charge without installing a durable HALT.
+                # Preserve the uncertain charge and fixed transport token without
+                # installing a durable HALT.
+                raise fetcher.ResponseStopError(
+                    0, Signal.NETWORK, None, str(exc)
+                ) from None
+            except (ConnectionError, TimeoutError):
+                if approval is None:
+                    raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
                 if exc.code in {
@@ -880,6 +965,10 @@ def process(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
                             "priority": Priority.P1 if is_routine else Priority.P2,
+                            "on_transport": _transport_evidence(
+                                engine, item_id, item, audit,
+                                Priority.P1 if is_routine else Priority.P2,
+                            ),
                         }
                         if adapter
                         else {}
