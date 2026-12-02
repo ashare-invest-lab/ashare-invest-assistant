@@ -32,6 +32,11 @@ class CallCap(TypedDict):
     max_calls: int
 
 
+def codes_key(codes: Sequence[str]) -> str:
+    """Identity of an ordered list, as stored on the outbox and its continuations."""
+    return ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
+
+
 def parse_call_cap(value: object) -> CallCap:
     if isinstance(value, dict):
         tag, cap = value.get("tag"), value.get("max_calls")
@@ -222,7 +227,7 @@ def _enqueue(
         ):
             raise ValueError("codes must contain nonempty strings")
         codes = sorted(set(codes))
-        suffix = ":codes=" + hashlib.sha256(",".join(codes).encode()).hexdigest()[:16]
+        suffix = codes_key(codes)
         if recovery is not None:
             # Unapproved messages reuse the legacy key to preserve existing rows.
             suffix = f":recover={recovery}"
