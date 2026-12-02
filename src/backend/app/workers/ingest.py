@@ -231,6 +231,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
         from app.ingest.daily_lists import daily_bars_seam, tick
         from app.ingest.runtime import get_ingest_core, tick_ingest_core
         from app.ingest.verify_licence import tick as tick_verify
+        from app.ingest.watchlist_history import tick as tick_watchlist
 
         # No live I/O is possible without the operator receipt; absent receipt
         # does not load the HPKE vault. Existing heartbeat remains available.
@@ -251,14 +252,42 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
 
         def run_daily_bars(engine: Engine) -> None:
             if getattr(settings, "daily_bars_source", "off") == "mairui":
+                def is_paused() -> bool:
+                    return bool(client.exists(settings.ingest_paused_key))
+
+                allow_history = _history_can_start(settings, engine)
+                if getattr(settings, "daily_bars_watchlist_isolated", False) is True:
+                    consumed = daily_bars_seam(
+                        tick_bars,
+                        engine,
+                        sender=MairuiDailyBarsSource(),
+                        sse_client=client,
+                        paused_check=is_paused,
+                        yield_history=True,
+                        allow_history=False,
+                        scan_watchlist=False,
+                        routine_only=True,
+                    )
+                    if not consumed and allow_history:
+                        daily_bars_seam(
+                            tick_watchlist,
+                            engine,
+                            sender=MairuiDailyBarsSource(),
+                            paused_check=is_paused,
+                            scan_watchlist=maintenance,
+                            yield_history=True,
+                        )
+                    if maintenance:
+                        wake_delayed(engine, client, routine_only=True)
+                    return
                 daily_bars_seam(
                     tick_bars,
                     engine,
                     sender=MairuiDailyBarsSource(),
                     sse_client=client,
-                    paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
+                    paused_check=is_paused,
                     yield_history=True,
-                    allow_history=_history_can_start(settings, engine),
+                    allow_history=allow_history,
                     scan_watchlist=maintenance,
                 )
                 if maintenance:
