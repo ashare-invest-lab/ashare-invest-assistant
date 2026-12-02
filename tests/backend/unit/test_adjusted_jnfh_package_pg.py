@@ -297,3 +297,34 @@ def test_calendar_unknown_vs_closed_and_edge_reconcile_tolerance(isolated_pg):  
             conn.execute(update(daily_bars).where(daily_bars.c.trade_date == d, daily_bars.c.adj_type == "hfq").values(close=val))
         span_tol = reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10))
         assert span_tol is not None and Decimal(0) < Decimal(span_tol.edge_audits[1]["diff_yuan"]) <= Decimal("0.01")
+
+
+def test_announcement_0930_shanghai_blocks_both_package_and_dependency_at_0929(
+    isolated_pg,  # noqa: F811
+):
+    from zoneinfo import ZoneInfo
+
+    sh = ZoneInfo("Asia/Shanghai")
+    t0928 = datetime(2026, 6, 12, 9, 28, tzinfo=sh)
+    t0929 = datetime(2026, 6, 12, 9, 29, tzinfo=sh)
+    t0930 = datetime(2026, 6, 12, 9, 30, tzinfo=sh)
+    with isolated_pg.begin() as conn:
+        seed_world(conn)
+        r1 = insert_jnfh(conn, [EV1, EV2], fetched_at=t0928, registered_at=t0928)
+        pkg_sha, parsed = parse_jnfh_package([EV1, EV2], code=CODE, licence_id=LIC_A)
+        ev2 = parsed[1]  # announced_on = 2026-06-12 -> visible at 09:30 Shanghai
+        dep_b = {
+            "code": CODE, "snapshot_sha256": pkg_sha, "event_snapshot_sha256": ev2.event_digest,
+            "raw_payload_id": str(r1), "package_receipt_id": str(r1),
+            "ex_date": ev2.ex_date.isoformat(), "cash_per_share": str(ev2.cash_per_share),
+            "bonus_ratio": str(ev2.bonus_ratio), "rights_price": str(ev2.rights_price),
+            "rights_ratio": str(ev2.rights_ratio),
+        }
+        assert latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=t0929) is None
+        assert not verify_jnfh_dependency_proof(
+            conn, user_id=USER_A, licence_id=LIC_A, code=CODE, payload=dep_b, available_at=t0929
+        )
+        assert latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=t0930) is not None
+        assert verify_jnfh_dependency_proof(
+            conn, user_id=USER_A, licence_id=LIC_A, code=CODE, payload=dep_b, available_at=t0930
+        )

@@ -214,6 +214,13 @@ def _load_decoded_receipts(
     return ordered_ids, decoded_by_id
 
 
+def _event_visible_at(announced_on: date, registered_at: datetime, fetched_at: datetime) -> datetime:
+    avail_930 = datetime.combine(announced_on, datetime.min.time(), tzinfo=SHANGHAI).replace(
+        hour=9, minute=30
+    )
+    return max(registered_at, avail_930, fetched_at)
+
+
 def latest_verified_jnfh_package(
     conn: Connection, *, code: str, licence_id: UUID, seen: datetime
 ) -> VerifiedJnfhPackage | None:
@@ -284,10 +291,7 @@ def latest_verified_jnfh_package(
             != (ev.cash_per_share, ev.bonus_ratio, ev.rights_price, ev.rights_ratio)
         ):
             return None
-        avail_930 = datetime.combine(announced, datetime.min.time(), tzinfo=SHANGHAI).replace(
-            hour=9, minute=30
-        )
-        first_seen = max(registered, avail_930, origin_fetched)
+        first_seen = _event_visible_at(announced, registered, origin_fetched)
         if first_seen > seen:
             return None
         verified_events.append(
@@ -364,15 +368,17 @@ def verify_jnfh_dependency_proof(
         .mappings()
         .first()
     )
-    return bool(
-        ev_row is not None
-        and ev_row["announced_on"] == ev.announced_on
-        and (
-            ev_row["cash_per_share"], ev_row["bonus_ratio"],
-            ev_row["rights_price"], ev_row["rights_ratio"],
-        )
-        == terms
-    )
+    if ev_row is None or ev_row["announced_on"] != ev.announced_on:
+        return False
+    registered = ev_row["registered_at"]
+    if not isinstance(registered, datetime) or registered.utcoffset() is None:
+        return False
+    if _event_visible_at(ev.announced_on, registered, max(origin_fetched, pkg_fetched)) > available_at:
+        return False
+    return (
+        ev_row["cash_per_share"], ev_row["bonus_ratio"],
+        ev_row["rights_price"], ev_row["rights_ratio"],
+    ) == terms
 
 
 def reconcile_bars(
