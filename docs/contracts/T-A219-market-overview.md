@@ -96,7 +96,7 @@ MK-03 验收（按入口）：
 
 保守默认如下。
 
-- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。沪深资格池为空时，响应返回 `basis=null` 并列出 `market.breadth/no_source`。有行情证据的指数卡独立展示。
+- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。沪深资格池为空时，响应返回 `basis=null`。北交所门闩筛空资格池时列出 `market.breadth/no_source`。完全没有股票、指数或报价材料时沿用 `market/no_source`。有行情证据的指数卡独立展示。
 - 北交所股票默认拦截，不进入沪深合计、宽度分母、涨跌停计数或成交额。只有独立来源、规则版本和同日对账门闩全部具备时，另行启用 BJ 口径。当前 `MarketBasis.scope` 仍为既有的「沪深股票口径」。
 - `type='etf'`、`type='index'`、基金、债券和其他非股票证券不计入宽度和成交额资格池。指数只出现在 `indices` 卡片。
 - `listing_status='listed'` 才进入。`delisting_period`、`delisted`、`missing_from_list` 和无法在观察日确定上市状态的行排除，并给资格缺口。
