@@ -648,8 +648,10 @@ def upsert_index_daily_bars(
         if row is None:
             raise ValueError("index_receipt_payload_invalid")
         for key in ("dm", "code", "symbol", "secu_code", "security"):
-            identity = row.get(key)
-            if identity is not None and str(identity).strip().upper() not in (
+            if key not in row:
+                continue
+            identity = row[key]
+            if identity is None or str(identity).strip().upper() not in (
                 code, code[:6], code.replace(".", "")
             ):
                 raise ValueError("index_receipt_payload_invalid")

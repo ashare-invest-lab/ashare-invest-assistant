@@ -225,6 +225,12 @@ def test_receipt_binding_rejects_bad_sources_without_current_regime(db) -> None:
             ("conflicting_aliases", "index_receipt_payload_invalid", {
                 "body": [{**payload(DAY, Decimal(145))[0], "dm": INDEX, "code": MISSING}],
             }),
+            ("explicit_null", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "code": None}],
+            }),
+            ("explicit_null_matching_dm", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "dm": INDEX, "code": None}],
+            }),
             ("batch", "index_receipt_batch_mismatch", {"batch_id": BATCH}),
         ]
         for name, message, options in cases:
