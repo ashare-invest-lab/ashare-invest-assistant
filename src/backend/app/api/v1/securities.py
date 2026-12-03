@@ -63,7 +63,10 @@ def security_bars(
 ) -> Response:
     query = BarsQuery.parse(request.query_params)
     content = BarsResponse.model_validate(reader.read(auth.user_id, code, query))
-    return etag_response(content.model_dump(mode="json"), if_none_match)
+    response = etag_response(content.model_dump(mode="json"), if_none_match)
+    if query.freq == "1m":
+        response.headers["X-Volume-Unit"] = "share"
+    return response
 
 
 @router.get("/{code}")
