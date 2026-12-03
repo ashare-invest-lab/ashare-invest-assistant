@@ -13,6 +13,7 @@ from sqlalchemy import ColumnElement, Connection, DateTime, Select, and_, func, 
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
+from app.aggregates.market_limits import close_limit_counts
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -79,11 +80,14 @@ class MarketOverview(m.DataBlock):
     turnover_total: str | None
 
 
-def _row_value(row: object, name: str) -> object:
+def _row_mapping(row: object) -> Mapping[str, object]:
     if isinstance(row, Mapping):
-        return row[name]
-    mapping = cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
-    return mapping[name]
+        return row
+    return cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
+
+
+def _row_value(row: object, name: str) -> object:
+    return _row_mapping(row)[name]
 
 
 def _decimal(value: object) -> Decimal | None:
@@ -195,6 +199,12 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
             s.listing_status,
             s.list_date,
             s.delist_date,
+            s.board,
+            s.list_date_basis,
+            s.master_source,
+            s.master_as_of,
+            s.risk_flag,
+            s.field_sources,
         )
         .where(
             s.type == "stock",
@@ -817,8 +827,26 @@ def _overview(
     observed = len(covered) - (tally.suspended or 0) if close_mode else len(covered)
     missing = len(candidate) - len(covered)
     breadth = tally.breadth
+    limit_gap = "涨跌停来源字段和规则版本未验证。"
+    if close_mode and breadth is not None and breadth.up is not None and not used_previous_close:
+        evidence = close_limit_counts(
+            conn,
+            [_row_mapping(row) for row in stocks if _row_value(row, "code") in candidate],
+            {code: _row_mapping(by_code[code]) for code in covered},
+            clock.trade_date,
+            query_as_of,
+            licence=licence,
+        )
+        counts = evidence.complete_counts()
+        if counts is not None:
+            breadth.limit_up, breadth.limit_down = counts
+        elif evidence.verified:
+            limit_gap = (
+                f"沪深收盘涨跌停已核 {evidence.verified}/{evidence.eligible} 家，"
+                f"缺 {evidence.eligible - evidence.verified} 家。"
+            )
     if breadth is None or breadth.limit_up is None or breadth.limit_down is None:
-        gaps.append(_gap("market.breadth.limit_counts", "涨跌停来源字段和规则版本未验证。"))
+        gaps.append(_gap("market.breadth.limit_counts", limit_gap))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
     if breadth is None and not any(
         (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
