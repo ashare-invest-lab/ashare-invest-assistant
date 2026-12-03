@@ -412,3 +412,156 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     assert observation.suspended is None and observation.breadth is not None
     assert (observation.breadth.up, observation.breadth.down, observation.breadth.flat) == (2, 1, 0)
     assert observation.breadth.limit_up is observation.breadth.limit_down is None
+
+
+
+def test_daily_report_freezes_only_owned_after_close_quotes(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import select
+
+    from app.api.v1.daily_reports import detail
+    from app.db.tables.market import trading_calendar
+    from app.db.tables.reviews import data_snapshots
+    from app.reports.service import latest
+    from app.workers import daily, jobs
+
+    date = NOW.date()
+    close = NOW.replace(hour=7)
+    request = close + dt.timedelta(hours=1)
+    finish = request + dt.timedelta(seconds=2)
+    cutoff = close + dt.timedelta(hours=2, minutes=30)
+    tick = dt.timedelta(microseconds=1)
+    codes = ("999991.SH", "999992.SZ", "999993.SH", "999994.BJ")
+    with pg_engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=date, is_open=True))
+        owner, licence = seed_owner(conn)
+        peer, _ = seed_owner(conn)
+        conn.execute(users.update().values(created_at=NOW, reviewed_at=NOW))
+        conn.execute(user_data_licences.update().values(created_at=NOW, status_changed_at=NOW))
+        for code in codes:
+            seed_security(conn, code, "stock")
+        conn.execute(securities.update().values(updated_at=NOW, master_as_of=NOW, list_date=date))
+        batch = uuid4()
+        conn.execute(insert(ingest_request_log).values(
+            id=batch, licence_id=licence, requester="market.close", requested_at=request,
+            priority="P0", endpoint_key="mairui.ssjy_all", status="done",
+            finished_at=finish, http_status=200,
+        ))
+        for code, stamp in zip(codes, (close, close + tick, close - tick, close), strict=True):
+            conn.execute(insert(quotes_snapshot).values(
+                code=code, ts=stamp, fetched_at=request, batch_id=batch, price=12,
+                source="mairui", source_licence_id=licence,
+                payload={"endpoint": "mairui.ssjy_all", "t": stamp.isoformat(), "dm": code, "p": "12"},
+            ))
+
+    monkeypatch.setattr(jobs, "_engine", lambda _: pg_engine)
+
+    def run(when: dt.datetime, user: UUID = owner):
+        monkeypatch.setattr(daily, "_phase_now", lambda: when)
+        assert daily.report_task(SimpleNamespace(), str(date), str(user)) == 1
+        from app.reports.models import DailyReport
+
+        result = detail(date, SimpleNamespace(user_id=user), pg_engine)
+        return DailyReport.model_validate(result).model_dump(mode="json")
+
+    assert not run(finish - tick)["market"]["summary"]
+    with pg_engine.connect() as conn:
+        original = latest(conn, owner, date)
+    body = run(finish)
+    market = body["market"]
+    assert market["summary"]
+    assert market["regime"] is market["breadth"] is None
+    assert market["data_status"] == "partial" and body["stocks"] == []
+    assert dt.datetime.fromisoformat(str(market["data_as_of"])) == close
+    assert dt.datetime.fromisoformat(str(body["data_as_of"])) == close
+    basis = market["basis"]
+    assert (basis["eligible"], basis["observed"], basis["missing"]) == (3, 2, 1)
+    assert basis["trading"] is basis["suspended"] is None
+    ref = market["summary"][0]["evidence_ids"][0]
+    assert any(e["id"] == ref and e["value"] == 2 for e in body["evidence"])
+    assert "盘后报价" in market["summary"][0]["text"]
+    assert str(licence) not in str(body) and str(batch) not in str(body)
+    assert run(cutoff) == body
+    assert not run(cutoff, peer)["market"]["summary"]
+    with pg_engine.connect() as conn:
+        from app.reports.market_close import freeze
+        from app.reports.service import build
+
+        assert freeze(conn, owner, date, close - tick) is None
+        for invalid in ({"dm": "999995.SH"}, {"p": "10"}, {"t": "broken"}, {"t": NOW.isoformat()}):
+            with conn.begin_nested() as nested:
+                conn.execute(quotes_snapshot.update().values(
+                    payload={"endpoint": "mairui.ssjy_all", **invalid},
+                ))
+                assert freeze(conn, owner, date, cutoff) is None
+                nested.rollback()
+        with conn.begin_nested() as nested:
+            conn.execute(quotes_snapshot.update().values(payload={"endpoint": "mairui.ssjy_all"}))
+            result = freeze(conn, owner, date, cutoff)
+            assert result is not None and result.basis.observed == 2
+            nested.rollback()
+        with conn.begin_nested() as nested:
+            # No quote is usable on a disjoint or unlicensed batch.
+            conn.execute(ingest_request_log.update().values(id=uuid4()))
+            assert freeze(conn, owner, date, cutoff) is None
+            nested.rollback()
+        with conn.begin_nested() as nested:
+            conn.execute(insert(quotes_snapshot).values(
+                code=codes[1], ts=close + 2 * tick, fetched_at=request, batch_id=batch,
+                price=13, source="mairui", source_licence_id=licence,
+                payload={"endpoint": "mairui.ssjy_all"},
+            ))
+            result = freeze(conn, owner, date, cutoff)
+            assert result is not None and result.basis.observed == 1
+            nested.rollback()
+        with monkeypatch.context() as collision:
+            collision.setattr("app.reports.market_close.manifest_hash", lambda _: "invalid")
+            collision.setattr("app.reports.market_close.uuid.uuid5", lambda *_: UUID(str(basis["snapshot_id"])))
+            with pytest.raises(ValueError, match="report_market_snapshot_conflict"):
+                freeze(conn, owner, date, cutoff)
+        for changes in (
+            {"requester": "market.intraday"},
+            {"http_status": 403},
+            {"status": "queued"},
+            {"finished_at": cutoff + tick},
+            {"finished_at": request - tick},
+        ):
+            with conn.begin_nested() as nested:
+                conn.execute(ingest_request_log.update().values(**changes))
+                assert freeze(conn, owner, date, cutoff + tick) is None
+                nested.rollback()
+        with conn.begin_nested() as nested:
+            conn.execute(securities.update().where(securities.c.code == codes[1]).values(
+                updated_at=cutoff + tick,
+            ))
+            build(conn, owner, date, cutoff + tick)
+            incomplete = latest(conn, owner, date).body
+            assert incomplete["market"]["basis"]["eligible"] is None
+            assert incomplete["market"]["basis"]["missing"] is None
+            assert any(g["key"] == "market.basis" for g in incomplete["market"]["gaps"])
+            assert any(e["id"] == ref and e["value"] == 1 for e in incomplete["evidence"])
+            nested.rollback()
+        with conn.begin_nested() as nested:
+            conn.execute(securities.update().where(securities.c.code == codes[0]).values(
+                list_date=date + dt.timedelta(days=1),
+            ))
+            conn.execute(securities.update().where(securities.c.code == codes[1]).values(
+                listing_status=None,
+            ))
+            assert freeze(conn, owner, date, cutoff) is None
+            nested.rollback()
+    with pg_engine.begin() as conn:
+        from app.reports.service import daily_reports
+
+        assert conn.execute(select(daily_reports).where(daily_reports.c.id == original.id)).one() == original
+        assert latest(conn, owner, date).revision == original.revision + 1
+        record = conn.execute(select(data_snapshots).where(
+            data_snapshots.c.id == UUID(str(basis["snapshot_id"])),
+        )).one()
+        assert record.user_id == owner and record.licence_id == licence and record.purpose == "report"
+        assert record.items["batch_id"] == str(batch) and "instruments" not in record.items
+        conn.execute(user_data_licences.update().where(user_data_licences.c.id == licence).values(
+            paused_until=cutoff + dt.timedelta(days=1),
+        ))
+    assert not run(cutoff)["market"]["summary"]
