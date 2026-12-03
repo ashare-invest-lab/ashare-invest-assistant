@@ -109,6 +109,44 @@ def _require_empty_sector_flows(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_index_bars(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: offline SQL cannot check index history or raw payloads"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0055: migration transaction required")
+    try:
+        # Lock raw_payloads first (matching writers) together with the index tables before any DDL,
+        # so a fresh read-committed snapshot after the lock sees every committed writer and holds
+        # all three tables through the downgrade transaction.
+        conn.execute(text(
+            "LOCK TABLE market.raw_payloads, market.index_daily_bar_versions, "
+            "market.daily_bars IN ACCESS EXCLUSIVE MODE"
+        ))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.raw_payloads') "
+            "AND NOT row_security_active('market.index_daily_bar_versions') "
+            "AND NOT row_security_active('market.daily_bars') "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM market.raw_payloads "
+            "  WHERE request_id IS NOT NULL OR batch_id IS NOT NULL"
+            ") "
+            "AND NOT EXISTS (SELECT 1 FROM market.index_daily_bar_versions) "
+            "AND NOT EXISTS (SELECT 1 FROM market.daily_bars WHERE source = 'mairui_index')"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: index raw-payload check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: retained mairui_index history or raw payload links exist; "
+            "keep 0055"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -116,6 +154,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0055" in removed:
+        _require_empty_index_bars(conn)
     if "0054" in removed:
         _require_empty_sector_flows(conn)
     if "0053" in removed:
