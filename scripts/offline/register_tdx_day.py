@@ -150,18 +150,33 @@ def append_event(directory, day, events, event):
 
 
 def tx_scope(conn):
-    # Without special roles, an unacknowledged xid is only interpreted on this DB incarnation.
-    # Verified receipts survive a restart. Unknown evidence after a restart cannot authorize a retry.
-    return conn.exec_driver_sql("""
-        SELECT jsonb_build_array(current_database(),oid::text,pg_postmaster_start_time())
+    database, oid, started, reads_system = conn.exec_driver_sql("""
+        SELECT current_database(),oid::text,pg_postmaster_start_time()::text,
+               has_function_privilege(current_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
         FROM pg_database WHERE datname=current_database()
-    """).scalar_one()
+    """).one()
+    # A restricted role may lack pg_control_system(). Fail closed across restarts
+    # in that case, rather than equating identically named databases in different clusters.
+    cluster = (
+        conn.exec_driver_sql(
+            "SELECT system_identifier::text FROM pg_control_system()"
+        ).scalar_one()
+        if reads_system
+        else started
+    )
+    return {"database": [database, oid, cluster], "started": started}
 
 
 def transaction_status(conn, intent):
+    current = tx_scope(conn)
+    if (
+        not isinstance(intent["db"], dict)
+        or intent["db"].get("database") != current["database"]
+    ):
+        return "unknown"
     if intent["verified"]:
         return "committed"
-    if intent["db"] != tx_scope(conn):
+    if intent["db"] != current:
         return "unknown"
     return (
         conn.execute(

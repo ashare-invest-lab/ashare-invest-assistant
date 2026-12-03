@@ -59,6 +59,13 @@ def test_xid_status_after_commit_rollback_and_changed_instance(
                 else:
                     tx.rollback()
                 assert register.transaction_status(reader, intent) == expected
+                foreign = {"database": ["copy"], "started": intent["db"]["started"]}
+                assert (
+                    register.transaction_status(
+                        reader, {**intent, "verified": True, "db": foreign}
+                    )
+                    == "unknown"
+                )
                 assert (
                     register.transaction_status(reader, {**intent, "db": ["other"]})
                     == "unknown"
