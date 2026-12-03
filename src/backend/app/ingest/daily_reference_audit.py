@@ -6,7 +6,7 @@ import os
 import stat
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, select, update
@@ -44,10 +44,8 @@ def _audit_directory(*, create: bool = False) -> Iterator[int]:
             parent = directory
             last = index == len(names) - 1
             if last and create:
-                try:
+                with suppress(FileExistsError):
                     os.mkdir(name, 0o700, dir_fd=parent)
-                except FileExistsError:
-                    pass
             before = os.stat(name, dir_fd=parent, follow_symlinks=False)
             directory = os.open(name, flags, dir_fd=parent)
             stack.callback(os.close, directory)
