@@ -642,6 +642,100 @@ def test_local_minutes_original_values(local_minutes):
             r._minute(stamp, values)
 
 
+def test_local_minutes_file_limits_and_replacement(local_minutes, monkeypatch):
+    r, a = local_minutes
+    with pytest.raises(r.MinuteReadError, match="catalog_invalid"):
+        r.catalog_entries(b" " * (16 * 1024 * 1024 + 1))
+    e = _local_file(r, a, "999991.SH", b"data", [DAY], 1, hf=False)
+    with pytest.raises(r.MinuteReadError, match="file_unsafe"):
+        r._verified_bytes(a.root, e.rel_path, e.sha256, limit=3)
+
+    # Equal bytes and size do not prove this is the file stat() checked.
+    other = a.root / "replacement"
+    other.write_bytes(b"data")
+    original_open = Path.open
+
+    def replace_before_open(path, *args, **kwargs):
+        if path == a.root / e.rel_path:
+            other.replace(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_before_open)
+    with pytest.raises(r.MinuteReadError, match="file_changed"):
+        r._verified_bytes(a.root, e.rel_path, e.sha256)
+
+
+def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
+    """Exercise the reader's checks on two record batches even without Parquet installed."""
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+
+    r, a = local_minutes
+    e = _local_file(r, a, "999991.SH", b"two batches", [DAY], 2, hf=False)
+    stamp = dt.datetime.combine(DAY, dt.time(11, 30), SHANGHAI)
+    first = {"symbol": "999991", "exchange": "SH", "is_bj": False,
+             "timestamp": int(stamp.timestamp()) * 1_000_000, "volume": 0, "turnover": 0.0,
+             "open": 9.0, "high": 11.0, "low": 8.0, "close": 10.003}
+    last = dict(first, timestamp=first["timestamp"] + 91 * 60_000_000, close=10.007)
+    types = {k: type(v) for k, v in first.items()}
+    types["timestamp"] = ("us", "Asia/Shanghai")
+
+    class Column(list):
+        def __init__(self, value):
+            super().__init__([NS(as_py=lambda: value)])
+            self.null_count = int(value is None)
+
+        def cast(self, kind):
+            assert kind is int
+            return NS(to_pylist=lambda: [self[0].as_py()])
+
+    def batches(**_):
+        for row in (first, last):
+            if row is None:
+                raise OSError("damaged trailing batch")
+            cols = {k: Column(v) for k, v in row.items()}
+            yield NS(columns=cols.values(), column=cols.__getitem__)
+
+    def parquet(data):
+        assert data == b"two batches"
+        schema = NS(names=list(types), field=lambda k: NS(type=types[k]))
+        return nullcontext(NS(schema_arrow=schema, metadata=NS(num_rows=2), iter_batches=batches))
+
+    arrow = NS(
+        BufferReader=bytes, parquet=NS(ParquetFile=parquet),
+        string=lambda: str, large_string=lambda: "large", bool_=lambda: bool,
+        timestamp=lambda unit, tz: (unit, tz), int64=lambda: int, float64=lambda: float,
+        compute=NS(equal=lambda col, v: [x.as_py() == v for x in col],
+                   all=lambda flags: NS(as_py=lambda: all(flags))),
+    )
+    monkeypatch.setitem(sys.modules, "pyarrow", arrow)
+
+    def read(entry=e):
+        return r.read_day(a.owner_id, e.code, DAY, access=replace(a, entries=(entry,)))
+
+    result = read()
+    assert result.source == "tdx_local" and result.state == "partial"
+    assert len(result.missing) == 238 and "13:00" not in result.missing
+    assert [(m.timestamp, m.close, m.volume) for m in result.bars] == [
+        (stamp, 10.003, 0), (stamp + dt.timedelta(minutes=91), 10.007, 0),
+    ]
+    with pytest.raises(r.MinuteReadError, match="schema_invalid"):
+        read(replace(e, row_count=3))
+    with pytest.raises(r.MinuteReadError, match="catalog_mismatch"):
+        read(replace(e, date_to=DAY + dt.timedelta(days=1)))
+    for bad, reason in [
+        (dict(last, timestamp=first["timestamp"]), "timestamp_invalid"),
+        (dict(last, timestamp=first["timestamp"] - 60_000_000), "timestamp_invalid"),
+        (dict(last, symbol="999992"), "identity_invalid"),
+        (dict(last, close=None), "bar_invalid"),
+        (None, "file_invalid"),
+    ]:
+        last = bad
+        with pytest.raises(r.MinuteReadError, match=f"^{reason}$"):
+            read()
+
+
 def test_local_minutes_pyarrow_original_and_checked(local_minutes, capsys, monkeypatch):
     from dataclasses import replace
 
