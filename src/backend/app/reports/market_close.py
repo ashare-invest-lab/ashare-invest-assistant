@@ -71,9 +71,15 @@ def _pool(conn: Connection, day: dt.date, cutoff: dt.datetime) -> tuple[dict[str
         )
         .where(s.type == "stock", s.exchange.in_(("SH", "SZ")))
     )
-    members = {}
+    members: dict[str, str] = {}
+    seen: set[str] = set()
     complete = True
     for row in rows:
+        if row.code in seen:
+            members.pop(row.code, None)
+            complete = False
+            continue
+        seen.add(row.code)
         if (
             row.updated_at > cutoff
             or (row.master_as_of is not None and row.master_as_of > cutoff)
@@ -83,10 +89,13 @@ def _pool(conn: Connection, day: dt.date, cutoff: dt.datetime) -> tuple[dict[str
             continue
         if (row.list_date and row.list_date > day) or (row.delist_date and row.delist_date <= day):
             continue
-        status = row.status or row.listing_status
-        if status is None or not row.code.endswith("." + row.exchange):
+        status = row.status if row.valid_from is not None else row.listing_status
+        if status in ("delisted", "delisting_period"):
+            continue
+        # Absence from a list does not establish delisting.
+        if status != "listed" or not row.code.endswith("." + row.exchange):
             complete = False
-        elif status == "listed":
+        else:
             members[row.code] = canonical(tuple(row))
     return members, complete
 

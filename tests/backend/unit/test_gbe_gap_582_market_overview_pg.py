@@ -489,6 +489,41 @@ def test_daily_report_freezes_only_owned_after_close_quotes(
         from app.reports.service import build
 
         assert freeze(conn, owner, date, close - tick) is None
+        for status in ("missing_from_list", "delisting_period", "delisted"):
+            with conn.begin_nested() as nested:
+                conn.execute(securities.update().where(securities.c.code == codes[1]).values(
+                    listing_status=status,
+                ))
+                build(conn, owner, date, cutoff)
+                updated = latest(conn, owner, date).body["market"]
+                missing = status == "missing_from_list"
+                assert updated["basis"]["eligible"] == (None if missing else 2)
+                assert updated["basis"]["observed"] == (None if missing else 1)
+                assert ("market.basis" in {g["key"] for g in updated["gaps"]}) == missing
+                nested.rollback()
+
+        # PG excludes overlapping history intervals. Exercise the reader's
+        # defence on a conflicting result without disabling that constraint.
+        from app.reports.market_close import _pool
+
+        with conn.begin_nested() as nested:
+            from app.db.tables.market import security_listing_status_history
+
+            conn.execute(insert(security_listing_status_history).values(
+                code=codes[0], listing_status="missing_from_list", valid_from=date,
+                reason="missing_from_list", recorded_at=NOW,
+            ))
+            members, complete = _pool(conn, date, cutoff)
+            assert not complete and codes[0] not in members and codes[1] in members
+            nested.rollback()
+
+        def overlap(statement):
+            rows = conn.execute(statement).all()
+            row = next(row for row in rows if row.code == codes[0])
+            return [*rows, SimpleNamespace(**{**row._mapping, "status": "delisted"})]
+
+        members, complete = _pool(SimpleNamespace(execute=overlap), date, cutoff)
+        assert not complete and codes[0] not in members and codes[1] in members
         for invalid in ({"dm": "999995.SH"}, {"p": "10"}, {"t": "broken"}, {"t": NOW.isoformat()}):
             with conn.begin_nested() as nested:
                 conn.execute(quotes_snapshot.update().values(
