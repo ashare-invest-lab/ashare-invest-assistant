@@ -11,7 +11,7 @@ import pytest
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.config import Settings
-from app.db.tables.market import minute_bars, trading_calendar
+from app.db.tables.market import minute_bars, minute_opening_auctions, trading_calendar
 from app.main import create_app
 from app.marketdata import owned_daily_read
 from app.marketdata.bars_read import BarsResponse
@@ -219,3 +219,65 @@ def test_explicit_range_reports_wholly_missing_trade_day(world):
     assert [g["message"] for g in response["gaps"] if g["key"].startswith(f"bars.{CODE}.1m.{DAY}T")] == [
         "缺 120 分钟", "缺 120 分钟",
     ]
+
+
+def test_zero_shares_stay_visible_when_another_minute_has_unknown_units(world, monkeypatch):
+    first, zero, missing = at(9, 31), at(9, 32), at(9, 33)
+    put(world, row(first), row(zero, volume=0, amount=0), row(missing, volume=None, amount=None),
+        row(zero, revision=1, fetched_at=at(9, 35), volume=0, amount=None))
+    with minute_client(world, monkeypatch) as client:
+        client.cookies.set(SESSION_COOKIE, "one")
+        for cut, expected_zero in ((at(9, 33), "0.0000"), (at(9, 35), None)):
+            monkeypatch.setattr(owned_daily_read, "_now", lambda: cut)
+            response = client.get(PATH)
+            assert response.status_code == 200
+            data = response.json()
+            assert [b["volume"] for b in data["items"]] == [None, expected_zero, None]
+            assert [b["amount"] for b in data["items"]] == ["3000.0000", expected_zero, None]
+            assert all(b["avg_price"] is None for b in data["items"])
+            assert any(gap["message"] == "单位待核" for gap in data["gaps"])
+
+@pytest.mark.parametrize("day_qty,day_amount,opening,first,second", [
+    (100, 1050, None, None, None),          # independent 72,000 vs 100 shares
+    (72000, 720000, None, 300, 300),       # full regular grid already accounts for the day
+    (72100, 721000, (1, 1000), 400, 300),  # separate auction corroborated by both totals
+    (72100, 721000, None, None, None),      # a daily residual cannot invent an auction
+])
+def test_final_daily_corroboration(world, monkeypatch, day_qty, day_amount, opening, first, second):
+    stamps = [at(h, m) + dt.timedelta(minutes=i) for h, m in [(9, 31), (13, 1)] for i in range(120)]
+    put(world, *(row(t) for t in stamps))
+    seed(world, volume=day_qty, amount=day_amount, fetched_at=at(17, 10))
+    if opening:
+        with world.engine.begin() as conn:
+            conn.execute(insert(minute_opening_auctions).values(
+                **row(at(9, 30), volume=opening[0], amount=opening[1], content_fingerprint="a"*64)
+            ))
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: at(17, 9).astimezone(dt.UTC))
+    before = read(world)["items"]
+    assert before[1]["volume"] == "300.0000"
+    assert before[0]["volume"] == (None if opening else "300.0000")
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: at(17, 10).astimezone(dt.UTC))
+    data = read(world)
+    items = data["items"]
+    assert len(items) == 240 and all(b["close"] == "10.0000" for b in items)
+    assert [None if b["volume"] is None else Decimal(b["volume"]) for b in items[:2]] == [first, second]
+    assert (items[-1]["avg_price"] is None) == (second is None)
+    assert any(gap["message"] == "单位待核" for gap in data["gaps"]) == (second is None)
+
+def test_visible_opening_revision_precedes_regular_first_zero(world, monkeypatch):
+    put(world, *(row(at(9, m), volume=0, amount=0) for m in (31, 32)))
+    with world.engine.begin() as conn:
+        for revision, evidence in enumerate([(0, 0, at(9, 30)), (1, 1000, at(9, 34))]):
+            volume, amount, fetched_at = evidence
+            conn.execute(insert(minute_opening_auctions).values(**row(
+                at(9, 30), revision=revision, fetched_at=fetched_at, volume=volume, amount=amount,
+                content_fingerprint=str(revision)*64,
+            )))
+    for cut, first in ((at(9, 33), "0.0000"), (at(9, 34), None)):
+        monkeypatch.setattr(owned_daily_read, "_now", lambda: cut)
+        response = read(world)
+        assert [(b["volume"], b["amount"]) for b in response["items"]] == [
+            (first, first), ("0.0000", "0.0000"),
+        ]
+        assert all(b["avg_price"] is None for b in response["items"])
+        assert any(g["message"] == "开盘竞价量额归属待核" for g in response["gaps"]) == (first is None)

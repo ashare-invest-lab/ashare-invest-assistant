@@ -89,7 +89,7 @@ def visible_minutes(
 def opening_adjustments(
     conn: Connection, code: str, licence: uuid.UUID, now: dt.datetime,
     start: dt.date, end: dt.date, factors: Mapping[dt.date, int | None],
-    *, zero_regular_only: bool = False,
+    *, zero_regular_only: bool = False, ignore_zero_opening: bool = False,
 ) -> dict[dt.date, tuple[Decimal, Decimal] | None]:
     """Use visible minute and daily totals to prove whether the 09:30 row is separate."""
     cols = minute_opening_auctions.c
@@ -106,7 +106,8 @@ def opening_adjustments(
     rows = conn.execute(select(ranked).where(ranked.c.position == 1)).mappings()
     openings = {
         row["ts"].astimezone(BEIJING).date(): row for row in rows
-        if not zero_regular_only or (row["volume"], row["amount"]) != (0, 0)
+        if not (zero_regular_only or ignore_zero_opening)
+        or (row["volume"], row["amount"]) != (0, 0)
     }
     if not openings:
         return {}
@@ -140,6 +141,10 @@ def opening_adjustments(
             day not in totals or day not in confirmed or factor is None
             or raw is None or amount is None or opening["fetched_at"] < opening["ts"]
         ):
+            continue
+        if not raw.is_finite() or not amount.is_finite():
+            continue
+        if raw > 0 and not all(opening[k].is_finite() for k in ("low", "high")):
             continue
         if raw < 0 or amount < 0 or (raw == 0) != (amount == 0):
             continue

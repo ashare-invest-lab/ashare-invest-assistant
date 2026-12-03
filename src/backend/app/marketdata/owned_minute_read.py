@@ -3,25 +3,30 @@
 from __future__ import annotations
 
 import datetime as dt
-import logging
 import uuid
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from itertools import groupby
 from typing import Any
 
-from sqlalchemy import Date, Select, Time, cast, func, or_, select
+from sqlalchemy import Date, Select, cast, func, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from app.aggregates.calendar import market_clock
 from app.config_files import MarketRulesConfig
-from app.db.tables.market import daily_bars, minute_bars, trading_calendar
+from app.db.tables.market import daily_bars, trading_calendar
 from app.marketdata.bars_read import BarsQuery
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
 from app.marketdata.minute_units import UNIT_PENDING, share_factor
+from app.marketdata.opening_auction_read import (
+    GRID_SIZE,
+    OPENING_AUCTION_PENDING,
+    opening_adjustments,
+    owned_suspensions,
+    visible_minutes,
+)
 from app.schemas.enums import MarketSession
 
-log = logging.getLogger(__name__)
 OPEN = dt.time(9, 30)
 SESSIONS = ((dt.time(9, 31), dt.time(11, 30)), (dt.time(13, 1), dt.time(15)))
 CLOSE = SESSIONS[-1][1]
@@ -55,14 +60,6 @@ def _day_bounds(query: BarsQuery, conn: Connection, now: dt.datetime) -> tuple[
     return day, day
 
 
-def _owned_suspensions(code: str, licence: uuid.UUID, now: dt.datetime) -> Select[tuple[dt.date]]:
-    bars = daily_bars.c
-    return select(bars.trade_date).where(
-        bars.code == code, bars.adj_type == "none", bars.source == "mairui",
-        bars.source_licence_id == licence, bars.fetched_at <= now, bars.is_suspended.is_(True),
-    )
-
-
 def _visible_minutes(
     conn: Connection,
     code: str,
@@ -74,45 +71,13 @@ def _visible_minutes(
     *,
     warn_off_grid: bool = False,
 ) -> Select[Any]:
-    cols = minute_bars.c
-    local = cols.ts.op("AT TIME ZONE")(BEIJING.key)
-    clock = cast(local, Time)
-    stmt = select(minute_bars).join(
-        trading_calendar, trading_calendar.c.date == cast(local, Date),
-    ).where(
-        cols.code == code,
-        cols.source == "mairui",
-        cols.source_licence_id == licence,
-        cols.fetched_at <= now,
-        cols.ts <= now,
-        trading_calendar.c.is_open,
-        ~_owned_suspensions(code, licence, now).where(
-            daily_bars.c.trade_date == trading_calendar.c.date,
-        ).exists(),
+    visible = visible_minutes(
+        conn, code, licence, now, start, end, before, warn_off_grid=warn_off_grid,
     )
-    if start is not None:
-        stmt = stmt.where(cols.ts >= _at(start))
-    if end is not None:
-        stmt = stmt.where(cols.ts <= _at(end, dt.time.max))
-    if before is not None:
-        stmt = stmt.where(cols.ts < before)
-    grid = (func.date_trunc("minute", local) == local) & or_(
-        *(clock.between(first, last) for first, last in SESSIONS),
-    )
-    if warn_off_grid and conn.execute(stmt.where(~grid).limit(1)).first() is not None:
-        log.warning("owned_minute_read_off_grid")
-    # Select the highest visible revision before checking finality or completeness.
-    ranked = stmt.where(grid).add_columns(
-        func.row_number().over(
-            partition_by=cols.ts, order_by=(cols.revision.desc(), cols.row_id.desc()),
-        ).label("position"),
-    ).subquery()
-    return select(ranked).where(
-        ranked.c.position == 1,
-        ranked.c.is_final.is_not(None),
-        ranked.c.low > 0, ranked.c.high < Decimal("Infinity"),
-        ranked.c.open.between(ranked.c.low, ranked.c.high),
-        ranked.c.close.between(ranked.c.low, ranked.c.high),
+    cols = visible.selected_columns
+    return visible.where(
+        cols.low > 0, cols.high < Decimal("Infinity"),
+        cols.open.between(cols.low, cols.high), cols.close.between(cols.low, cols.high),
     )
 
 
@@ -123,18 +88,43 @@ def _measure(value: Decimal | None) -> Decimal | None:
 def _day_share_factors(
     conn: Connection, code: str, licence: uuid.UUID, now: dt.datetime,
     page_days: set[dt.date],
-) -> dict[dt.date, int | None]:
+) -> tuple[dict[dt.date, int | None], dict[dt.date, tuple[Decimal, Decimal] | None]]:
     # 同一证书和来源按整日可见修订判定，翻页游标仅用于展示查询。
     visible = _visible_minutes(conn, code, licence, now, min(page_days), max(page_days), None)
     bars = visible.subquery().c
     day = cast(bars.ts.op("AT TIME ZONE")(BEIJING.key), Date)
     measures = select(day, bars.low, bars.high, bars.volume, bars.amount)
     rows = conn.execute(measures.where(day.in_(page_days)).order_by(day))
-    return {
-        trade_day: share_factor((low, high, _measure(volume), _measure(amount))
-                                for _, low, high, volume, amount in same_day)
-        for trade_day, same_day in groupby(rows, key=lambda row: row[0])
-    }
+    factors = {}
+    totals = {}
+    for trade_day, same_day in groupby(rows, key=lambda row: row[0]):
+        values = [(lo, hi, _measure(v), _measure(a)) for _, lo, hi, v, a in same_day]
+        factor = factors[trade_day] = share_factor(values)
+        if factor is not None and len(values) == GRID_SIZE:
+            totals[trade_day] = (
+                sum(v * factor for _, _, v, _ in values if v is not None),
+                sum(a for _, _, _, a in values if a is not None),
+            )
+    opening = opening_adjustments(
+        conn, code, licence, now, min(page_days), max(page_days), factors, ignore_zero_opening=True,
+    )
+    for trade_day in opening.keys() - totals.keys():
+        opening[trade_day] = None
+    # Compare only all 240 regular minutes to this owner's visible final raw daily bar.
+    if totals:
+        d = daily_bars.c
+        daily = select(d.trade_date, d.volume, d.amount).where(
+            d.code == code, d.trade_date.in_(totals), d.adj_type == "none", d.source == "mairui",
+            d.source_licence_id == licence, d.is_suspended.is_(False), d.fetched_at <= now,
+            final_daily_bar_clause(d.trade_date, d.fetched_at),
+        )
+        for trade_day, day_volume, day_amount in conn.execute(daily):
+            volume, amount = totals[trade_day]
+            extra = opening.get(trade_day) or (0, 0)
+            if ((_measure(day_volume) is not None and day_volume != volume + extra[0])
+                or (_measure(day_amount) is not None and day_amount != amount + extra[1])):
+                factors[trade_day] = None
+    return factors, opening
 
 
 def _previous_close(
@@ -187,7 +177,7 @@ def _suspended_days(
 ) -> list[dt.date]:
     last_day = min(end or now.date(), now.date())
     trade_date = daily_bars.c.trade_date
-    stmt = _owned_suspensions(code, licence, now).join(
+    stmt = owned_suspensions(code, licence, now).join(
         trading_calendar, trading_calendar.c.date == trade_date,
     ).where(trading_calendar.c.is_open, trade_date <= last_day)
     if before is not None:
@@ -202,7 +192,7 @@ def _suspended_days(
 
 def _minute_items(
     rows: Sequence[RowMapping], days: Sequence[dt.date], factors: Mapping[dt.date, int | None],
-    now: dt.datetime,
+    opening: Mapping[dt.date, tuple[Decimal, Decimal] | None], now: dt.datetime,
     before: dt.datetime | None, key: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[dict[str, str]]]:
     items: list[dict[str, Any]] = []
@@ -225,6 +215,10 @@ def _minute_items(
                     finish = finish.replace(second=0, microsecond=0)
                     missing_gaps.append(_missing_gap(key, begin, finish))
             continue
+        adjustment = opening.get(day)
+        opening_unknown = day in opening and adjustment is None
+        if opening_unknown:
+            unit_gaps.append(_gap(f"{key}.{day}.auction", OPENING_AUCTION_PENDING))
         factor = factors.get(day)
         if factor is None:
             unit_gaps.append(_gap(f"{key}.{day.isoformat()}.unit", UNIT_PENDING))
@@ -245,9 +239,17 @@ def _minute_items(
                     if missing_from is not None:
                         missing_gaps.append(_missing_gap(key, missing_from, t - ONE_MINUTE))
                         missing_from = None
-                    volume = row["volume"]
-                    shares = None if volume is None or factor is None else volume * factor
+                    volume = _measure(row["volume"])
                     amount = _measure(row["amount"])
+                    shares = None if volume is None or factor is None else volume * factor
+                    if volume == 0 and amount == 0:
+                        shares = volume
+                    if t.time() == SESSIONS[0][0]:
+                        if opening_unknown:
+                            shares = amount = None
+                        elif adjustment is not None and shares is not None and amount is not None:
+                            shares += adjustment[0]
+                            amount += adjustment[1]
                     avg = None
                     if shares is None or amount is None:
                         complete_prefix = False
@@ -336,9 +338,9 @@ def read_owned_minutes(
     suspended_set = set(suspended)
     open_days = [day for day in days if day not in suspended_set]
     page_days = {row["ts"].astimezone(BEIJING).date() for row in page}
-    factors = _day_share_factors(conn, code, licence, now, page_days)
+    factors, opening = _day_share_factors(conn, code, licence, now, page_days)
     items, unit_gaps, missing = _minute_items(
-        [*prefix, *page], open_days, factors, local, before, key,
+        [*prefix, *page], open_days, factors, opening, local, before, key,
     )
     gaps = _minute_gaps(key, suspended, missing, unit_gaps=unit_gaps)
     pre_close = _previous_close(conn, code, licence, first.date(), now)

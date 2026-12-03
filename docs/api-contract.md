@@ -1079,6 +1079,7 @@ RS-02 受影响入口与验收（按入口）：
 - **读取规则**：见 `contracts/intraday-ownership.md` §4（本人 active 证书精确匹配、`fetched_at ≤ as_of` 且 `ts ≤ as_of`、同归属键取最高可见 revision、NULL 不补零、`tdx_local` 等不可见）；本端点属 §4 的**展示类读取**，含 `is_final=false` 行（O-1）。读 Row 一律用 `row._mapping[...]`，不得用 `row.t`、`getattr(row, 列名)` 或 Row 内置属性（`Row.t` 与 `Bar.t` 同名）。不入队、不出网、不返回 `pending`（T-A194）。
 - **顶层 `pre_close`**：本次返回首个交易日的上一开市日日线 `close`（`daily_bars` `d/none`、本人证书、`fetched_at ≤ as_of`，并满足 `app.marketdata.daily_finality.final_daily_bar_clause` 的 17:10 终值）。取不到时为 `null`，加 gap `{key:"bars.<code>.1m.pre_close", reason:"no_source"}`；**不退回** `quotes_snapshot` 昨收（O-6）。分钟线本身不套用 17:10。
 - **`data_as_of`** = 返回 items 中最大的 `t`（市场时刻，非 `fetched_at`）；无 items 时为 `null`。响应不带 `stale_threshold_s`。
+- **分钟量与开盘竞价**：本人同证券同日的 240 根完整网格有量额时，以同证书、截至请求时已取得的 17:10 后原始日线终值交叉核量额。先核已单列的开盘竞价是否可归入首根，不能调和时保留分钟价格与已知原始成交额，正成交量、累计均价为空并提示单位待核。已确认量额均零的普通分钟仍返回零；首根若另有归属未明的竞价，其量额及此后累计均价待核。缺任一量额不能证明零股。
 - **新鲜度**（O-4）：盘中（`market_clock()` 为 `morning`/`afternoon`/`closing_auction`）最新 `t` 落后请求时刻超过 **180 秒**为 `stale`（同 `/admin/ingest/status` 的 `minute_bars` 初值；目前无对应配置项，常量或配置由后端定）；午休、闭市后与历史日**不判 stale**。
 - **空态与降级**：E1–E8 的空态与降级响应为 HTTP `200`；参数错误为 `400 VALIDATION_ERROR`；`{code}` 不在证券主数据或为北交所旧代码为 `404 NOT_FOUND`（旧代码带 `details.superseded_by`，其余无 `details`，先于 E1，无 `BarsResponse` 体）；未登录或会话失效为 `401 AUTH_REQUIRED`。按下表自上而下先命中先返回；gap `key` 前缀统一为 `bars.<code>.1m`；状态优先级 `unavailable` > `partial` > `stale` > `fresh`。不新增 `gap_reason`，原因写进 `message`（O-5）。**任何情形都不补零、不插值、不用日线拼接、不合成 bar。**
 
