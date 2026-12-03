@@ -387,9 +387,6 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
   align-items: start;
 }
-@media (max-width: 800px) {
-  .mk-grid { grid-template-columns: minmax(0, 1fr); }
-}
 .chart-caption { padding: 0 2px 4px; }
 .breadth { padding: 6px 10px 2px; }
 .breadth-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #1a2230; }
