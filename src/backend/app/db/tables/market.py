@@ -383,7 +383,7 @@ daily_bars = Table(
     PrimaryKeyConstraint("code", "trade_date", "adj_type"),
     one_of("adj_type", BarAdjust),
     CheckConstraint(
-        "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local')",
+        "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local', 'mairui_index')",
         name="source_allowed",
     ),
     schema=MARKET,
@@ -955,11 +955,34 @@ raw_payloads = Table(
     txt("status"),
     jsonb("body"),
     txt("body_hash"),
+    uuid_col("request_id"),
+    uuid_col("batch_id"),
     Column("pinned", Boolean, nullable=False, server_default=text("false")),
     schema=MARKET,
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
 )
 Index("ix_raw_payloads_endpoint_params", raw_payloads.c.endpoint, raw_payloads.c.params_hash)
+
+# Append-only observed index revisions. daily_bars projects the current OHLC;
+# PIT reads select the latest revision actually observed by their cutoff.
+index_daily_bar_versions = Table(
+    "index_daily_bar_versions",
+    metadata,
+    txt("code", nullable=False),
+    uuid_col("licence_id", nullable=False),
+    day("trade_date", nullable=False),
+    ts("seen_at", nullable=False),
+    num("close", nullable=False),
+    txt("bar_hash", nullable=False),
+    uuid_col("raw_payload_id", nullable=False),
+    PrimaryKeyConstraint("code", "licence_id", "trade_date", "seen_at"),
+    ForeignKeyConstraint(["raw_payload_id"], ["market.raw_payloads.id"]),
+    CheckConstraint(
+        "seen_at >= ((trade_date + time '15:30') AT TIME ZONE 'Asia/Shanghai')",
+        name="final_at",
+    ),
+    schema=MARKET,
+)
 
 # I-B2-5 / M12：按取数许可分隔的板块资金版本行，只追加。同一原回执重放不产生新行；迟到修订另起
 # revision 并保留各自的实际到达时刻，较早截止时点的读取仍得到当时的值。来源没有主力口径、成交额

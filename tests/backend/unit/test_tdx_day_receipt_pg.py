@@ -1,11 +1,37 @@
 """The recovery receipt uses the server outcome, including a lost client acknowledgement."""
 
 import importlib
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from app.marketdata.daily_bars import (
+    DailyBarsResult,
+    IndexDailyProjection,
+    upsert_daily_bars,
+)
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
+
+
+def test_index_projection_cannot_be_mixed_into_tdx_withdrawal(pg_url: str) -> None:
+    engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
+    try:
+        with (
+            engine.begin() as conn,
+            pytest.raises(ValueError, match="local_withdrawal_scope"),
+        ):
+            upsert_daily_bars(
+                conn,
+                DailyBarsResult(),
+                source="tdx_local",
+                licence_id=None,
+                fetched_at=datetime.now(UTC),
+                index_projection=IndexDailyProjection(()),
+                withdraw_local=True,
+            )
+    finally:
+        engine.dispose()
 
 
 def test_xid_status_after_commit_rollback_and_changed_instance(
