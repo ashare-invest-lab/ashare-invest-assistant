@@ -483,8 +483,10 @@ def upsert_daily_bars(
         withdrawn = 0
         for offset in range(0, len(result.bars), UPSERT_BATCH_ROWS):
             group = result.bars[offset:offset + UPSERT_BATCH_ROWS]
-            keys = [(r.code, r.trade_date, r.open, r.high, r.low, r.close, r.volume, r.amount)
-                    for r in group]
+            withdrawal_keys = [
+                (r.code, r.trade_date, r.open, r.high, r.low, r.close, r.volume, r.amount)
+                for r in group
+            ]
             if any(r.adj_type != "none" or r.pre_close is not None
                    or r.is_suspended is not None for r in group):
                 raise ValueError("local_withdrawal_scope")
@@ -492,7 +494,7 @@ def upsert_daily_bars(
                 delete(daily_bars).where(
                     replaceable_local_day(), b.fetched_at == fetched_at,
                     tuple_(b.code, b.trade_date, b.open, b.high, b.low, b.close,
-                           b.volume, b.amount).in_(keys),
+                           b.volume, b.amount).in_(withdrawal_keys),
                 ).returning(b.code)
             ).all())
         return UpsertStats(0, 0, 0, (), withdrawn=withdrawn)

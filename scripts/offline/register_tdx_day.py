@@ -359,7 +359,7 @@ def main():
     modes.add_argument(
         "--recover",
         action="store_true",
-        help="retry only a server-proved aborted registration",
+        help="verify a lost acknowledgement or resume the server-proved aborted registration or withdrawal",
     )
     args = parser.parse_args()
     mode = next(
