@@ -177,6 +177,17 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel).toHaveTextContent(`上涨占比${s.percent}按 ${s.total} 家计算`);
   });
 
+  it.each([
+    { up: 0, flat: 0, down: 0 },
+    { up: 0, flat: -1, down: 4 },
+    { up: 0.5, flat: 0.5, down: 1 },
+    { up: Number.MAX_SAFE_INTEGER, flat: 0, down: 1 },
+  ])('家数 $up / $flat / $down 不合格时保留服务端比例', async (counts) => {
+    mount(path, { ...base, breadth: { ...base.breadth!, ...counts, up_ratio: '0.0000' } });
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent('上涨占比0.0%计算家数未知');
+  });
+
   it('计数部分缺失时仍按完整比例绘制条形', async () => {
     mount(path, { ...base, breadth: { ...base.breadth!, up: null } });
     const panel = await screen.findByTestId('breadth-panel');

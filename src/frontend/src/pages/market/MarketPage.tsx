@@ -105,11 +105,20 @@ function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   );
 }
 
+function breadthSampleCount(breadth: MarketOverview['breadth']): number | null {
+  if (!breadth) return null;
+  let total = 0;
+  for (const count of [breadth.up, breadth.flat, breadth.down]) {
+    if (count == null || !Number.isSafeInteger(count) || count < 0) return null;
+    total += count;
+  }
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
   const hasUpRatio = b?.up_ratio != null;
-  const sampleCount = b?.up != null && b.flat != null && b.down != null
-    ? b.up + b.flat + b.down : null;
+  const sampleCount = breadthSampleCount(b);
   const hasRatios = hasUpRatio
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
