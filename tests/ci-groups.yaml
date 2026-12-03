@@ -187,6 +187,8 @@ tests:
   - {"file": "tests/backend/unit/test_tb143_day_load_cli.py", "group": "parallel", "keywords": ["Mock/monkeypatch/tmp_path", "synthetic CSV and fake transactions", "no real PG/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_multi_source_offline.py", "group": "parallel", "keywords": ["offline DDL compile", "tmp_path ZIP/CSV", "no_socket monkeypatch", "import-only RNG"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_multi_source_pg.py", "group": "serial_pg", "keywords": ["offline_schema->pg_conn->pg_url", "psycopg", "docker"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tb143_register_minutes.py", "group": "parallel", "keywords": ["tmp_path", "optional local PyArrow", "no database"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tb143_register_minutes_pg.py", "group": "serial_pg", "keywords": ["catalog_url->pg_url", "psycopg", "isolated database"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb163r2_bj_gate.py", "group": "parallel", "keywords": ["Mock/monkeypatch", "confirm_bj_offline_volume_units and upsert gate", "no database connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb163r_trade_date_and_decimal.py", "group": "parallel", "keywords": ["pure _trade_date and confirm precision", "synthetic fixtures", "no database connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb195_intraday_field_fixtures.py", "group": "parallel", "keywords": ["read-only synthetic JSON and Pydantic models", "no network, PG, Redis or Docker"], "unverified": false}

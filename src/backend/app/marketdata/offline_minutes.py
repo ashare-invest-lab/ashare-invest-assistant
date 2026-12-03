@@ -139,7 +139,32 @@ def _minute(stamp: dt.datetime, values: list[float]) -> Minute:
     return Minute(stamp, o, h, low, c, int(v), amount)
 
 
-def _decode(data: bytes, entry: CatalogEntry, day: dt.date) -> dict[int, Minute]:
+def verified_catalog(root: Path, relative: str, sha256: str) -> tuple[CatalogEntry, ...]:
+    """Read the exact checked CSV bytes pinned by the operator."""
+    return catalog_entries(_verified_bytes(root, relative, sha256, limit=16 * 1024 * 1024))
+
+
+def file_stamp(path: Path) -> tuple[int, ...]:
+    if path.resolve(strict=True) != path:
+        raise MinuteReadError("file_unsafe")
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verify_reference_file(root: Path, entry: CatalogEntry) -> tuple[int, ...]:
+    """Registration verifies every row, including rows outside the splice."""
+    if (entry.kind != "1m" or not re.fullmatch(r"[0-9]{6}\.(SH|SZ)", entry.code)
+            or entry.code[:3] not in PREFIXES[entry.code[-2:]]):
+        raise MinuteReadError("identity_invalid")
+    _validate(entry)
+    if effective_range(entry) is None:
+        raise MinuteReadError("empty_segment")
+    stamp = file_stamp(root / entry.rel_path)
+    _decode(_verified_bytes(root, entry.rel_path, entry.sha256), entry, None)
+    return stamp
+
+
+def _decode(data: bytes, entry: CatalogEntry, day: dt.date | None) -> dict[int, Minute]:
     try:
         import pyarrow as pa  # type: ignore[import-not-found]
         from pyarrow import compute as pc
@@ -162,7 +187,7 @@ def _decode(data: bytes, entry: CatalogEntry, day: dt.date) -> dict[int, Minute]
                 or any(schema.field(k).type not in allowed for k, allowed in types.items())):
             raise MinuteReadError("schema_invalid")
         symbol, exchange = entry.code.split(".")
-        target = (day - _EPOCH).days
+        target = (day - _EPOCH).days if day is not None else None
         previous = count = 0
         first = last = -1
         for batch in file.iter_batches(batch_size=16384, use_threads=False):
@@ -171,6 +196,21 @@ def _decode(data: bytes, entry: CatalogEntry, day: dt.date) -> dict[int, Minute]
             for col, value in (("symbol", symbol), ("exchange", exchange), ("is_bj", False)):
                 if not pc.all(pc.equal(batch.column(col), value)).as_py():
                     raise MinuteReadError("identity_invalid")
+            if day is None:
+                # Vector equivalent of _minute for a whole file, without materializing bars.
+                o, h, low, c, v, amount = (
+                    batch.column(k) for k in (*_PRICES, "volume", "turnover")
+                )
+                checks = [pc.is_finite(col) for col in (o, h, low, c, v, amount)]
+                checks.extend((
+                    pc.greater(low, 0), pc.less_equal(low, o), pc.less_equal(low, c),
+                    pc.less_equal(o, h), pc.less_equal(c, h), pc.greater_equal(amount, 0),
+                    pc.greater_equal(v, 0), pc.less_equal(v, 2**53),
+                ))
+                if pa.types.is_floating(v.type):
+                    checks.append(pc.equal(v, pc.floor(v)))
+                if not all(pc.all(check).as_py() for check in checks):
+                    raise MinuteReadError("bar_invalid")
             for i, us in enumerate(batch.column("timestamp").cast(pa.int64()).to_pylist()):
                 # All admitted dates are after 2021, when Shanghai is UTC+08 year-round.
                 last, label = divmod(us // 60_000_000 + 480, 1440)
@@ -180,7 +220,7 @@ def _decode(data: bytes, entry: CatalogEntry, day: dt.date) -> dict[int, Minute]
                 if count == 0:
                     first = last
                 count += 1
-                if last == target:
+                if last == target and day is not None:
                     stamp = dt.datetime.combine(day, dt.time(*divmod(label, 60)), _SHANGHAI)
                     bars[label] = _minute(stamp, [
                         batch.column(k)[i].as_py() for k in (*_PRICES, "volume", "turnover")
