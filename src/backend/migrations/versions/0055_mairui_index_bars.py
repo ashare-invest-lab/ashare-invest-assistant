@@ -4,8 +4,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
-revision = "9001"
-down_revision = "0053"
+revision = "0055"
+down_revision = "0054"
 branch_labels = None
 depends_on = None
 
@@ -51,7 +51,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_bind().scalar(sa.text("""
+    bind = op.get_bind()
+    bind.execute(sa.text(
+        "LOCK TABLE market.index_daily_bar_versions, market.daily_bars IN ACCESS EXCLUSIVE MODE"
+    ))
+    if bind.scalar(sa.text("""
         SELECT EXISTS (SELECT 1 FROM market.index_daily_bar_versions)
             OR EXISTS (SELECT 1 FROM market.daily_bars WHERE source = 'mairui_index')
     """)):

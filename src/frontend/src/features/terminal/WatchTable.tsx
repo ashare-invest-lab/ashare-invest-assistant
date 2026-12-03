@@ -143,7 +143,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'actions', header: '各策略候选信号', width: 170, sortable: false,
       render: (r) => r.suggestion && r.suggestion.actions.length ? (
         <div className="badges">{r.suggestion.actions.map((a) => <ActionBadge key={a.strategy_key} action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} />)}</div>
-      ) : <span className="muted small">无启用实例</span>,
+      ) : <span className="muted small">{r.suggestion ? '本卡暂无策略结论' : '暂无候选信号卡'}</span>,
     },
     { key: 'consensus', header: '共识', width: 56, sortable: false, render: (r) => (r.suggestion ? <ConsensusBadge status={r.suggestion.consensus} /> : <ConsensusBadge status="none" />) },
     { key: 'score', header: '满足度', width: 60, numeric: true, value: (r) => r.suggestion?.top_score ?? null, render: (r) => r.suggestion?.top_score ?? '—' },
