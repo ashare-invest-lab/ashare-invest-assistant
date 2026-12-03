@@ -260,6 +260,8 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                     yield_history=True,
                     allow_history=_history_can_start(settings, engine),
                 )
+                # The watchlist trigger is not wired here: it is enabled only through the
+                # queue-isolation pairing, never through this generic (shared-queue) path.
                 if maintenance:
                     wake_delayed(engine, client)
 

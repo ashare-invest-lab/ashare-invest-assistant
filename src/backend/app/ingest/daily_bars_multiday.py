@@ -155,6 +155,7 @@ def schedule(
     now: dt.datetime,
     apply: bool,
     grant_reader: GrantReader | None = None,
+    watchlist_trigger: bool = False,
 ) -> Schedule:
     from app.ingest import daily_bars as fetcher
     from app.ingest.daily_bars_consumer import _authorized
@@ -196,8 +197,8 @@ def schedule(
         conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('multiday'),hashtext(:tag))"),
                      {"tag": batch.tag})
     available = allowance(conn, batch, scope)
-    # One history lookup per session, independent of the number of symbols.
-    excluded = {d: protected(conn, owner, d, grant.licence_id, batch) for d in days}
+    # Only gaps need an attempt lookup. Reuse it across symbols on the same session.
+    excluded: dict[dt.date, set[str] | None] = {}
     cells = pages = enqueued = skipped = 0
     uncertain: set[dt.date] = set()
     for code in ordered:
@@ -205,13 +206,19 @@ def schedule(
         cells += len(missing)
         permitted = set()
         for day in missing:
+            if day not in excluded:
+                excluded[day] = protected(conn, owner, day, grant.licence_id, batch)
             previous = excluded[day]
             if previous is None:
                 uncertain.add(day)
             elif code not in previous:
                 permitted.add(day)
         skipped += len(missing) - len(permitted)
-        for run in missing_runs(days, permitted):
+        runs = missing_runs(days, permitted)
+        if watchlist_trigger:
+            recent = next(missing_runs(days[::-1], permitted), ())
+            runs = iter((recent[:batch.page_days][::-1],))
+        for run in runs:
             for offset in range(0, len(run), batch.page_days):
                 page = run[offset:offset + batch.page_days]
                 pages += 1
@@ -219,6 +226,7 @@ def schedule(
                     enqueued += enqueue(
                         conn, user_id=owner, trade_date=page[-1], batch_kind="backfill",
                         window_trading_days=len(page), codes=[code], call_cap=cap, now=now,
+                        watchlist_trigger=watchlist_trigger,
                         multiday=f"{scope}:{session_digest(page)}:{page[0]}",
                         grant_reader=lambda _: grant,
                     )
@@ -288,8 +296,9 @@ def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) ->
     scope, sessions, first = stats["multiday"].split(":")
     owner, day = item["user_id"], item["trade_date"]
     local = item["created_at"].astimezone(BEIJING)
+    trigger = ":watchlist" if ":watchlist:md=" in item["idempotency_key"] else ""
     expected = (f"{owner}:{day}:{len(days)}:backfill:0{codes_key([code])}"
-                f":universe=multiday_history:d={local:%Y%m%d}:md={scope}:{sessions}:{days[0]}"
+                f":universe=multiday_history:d={local:%Y%m%d}{trigger}:md={scope}:{sessions}:{days[0]}"
                 f":limit={batch.max_calls}:call_cap={batch.tag}")
     if (item["idempotency_key"] != expected or not 1 <= len(days) <= MAX_PAGE_DAYS
             or first != str(days[0]) or session_digest(days) != sessions

@@ -28,7 +28,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_multiday as multi
-from app.ingest import daily_bars_plan, egress, ip_limit, runtime
+from app.ingest import daily_bars_plan, egress, ip_limit, runtime, watchlist_history
 from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_gapfill import (
@@ -640,6 +640,13 @@ def process(
                 raise DailyBarsPlanError("daily_bars_upstream_halted")
             raise UpstreamHaltError()
 
+        def multiday_held(conn: Connection, now: dt.datetime) -> bool:
+            if multi.held(conn, now, halt, paused_check):
+                return True
+            return watchlist_history.is_watchlist(item) and not watchlist_history.allowed(
+                conn, item, read(item["user_id"]), now
+            )
+
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
             cutoff = _cutoff(item)
@@ -666,7 +673,7 @@ def process(
                     if not needed:
                         raise fetcher.PageAlreadyReadyError
                 if multiday:
-                    if multi.held(conn, now, halt, paused_check):
+                    if multiday_held(conn, now):
                         window_deferred = True
                         raise HistoryWindowDeferredError()
                     if mark:
@@ -727,7 +734,7 @@ def process(
                         release_unsent_reservation(conn)
                         raise
                 if (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock))) or (
-                    multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+                    multiday and multiday_held(conn, fetcher._stamp(clock))
                 ):
                     release_unsent_reservation(conn)
                     window_deferred = True
@@ -1666,6 +1673,7 @@ def tick(
     allow_history: bool = True,
     gapfill: GapfillInputs | None = None,
     paused_check: Callable[[], bool] | None = None,
+    scan_watchlist: bool = False,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
@@ -1673,6 +1681,11 @@ def tick(
     try:
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
         _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
+        if (scan_watchlist and allow_history
+                and isinstance(transport, fetcher.MairuiDailyBarsSource)):
+            with engine.begin() as conn:
+                watchlist_history.scan(conn, fetcher._stamp(clock), grant_reader=grant_reader,
+                                       stop=stop, halt=halt, paused=paused_check)
         if gapfill is not None:
             summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
                                    stop=stop, halt=halt)
@@ -1695,6 +1708,8 @@ def tick(
         for item, scope in scoped:
             if not scope and not allow_history:
                 continue
+            if watchlist_history.is_watchlist(item) and not scan_watchlist:
+                continue  # watchlist intents are consumed only by the isolated entry
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
                 continue
             if "multiday" in item["stats"] and (
@@ -1702,6 +1717,14 @@ def tick(
                 or multi.held(conn, fetcher._stamp(clock), halt, paused_check)
             ):
                 continue
+            if watchlist_history.is_watchlist(item) and item["attempted_at"] is None:
+                stamp = fetcher._stamp(clock)
+                if stamp < _cutoff(item):
+                    owner = item["user_id"]
+                    grant = (grant_reader(owner) if grant_reader else
+                             fetcher.read_daily_bars_grant(now=stamp, user_id=owner))
+                    if not watchlist_history.allowed(conn, item, grant, stamp):
+                        continue
             if item["stats"].get("auto_gapfill"):
                 stamp = fetcher._stamp(clock)
                 if (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
