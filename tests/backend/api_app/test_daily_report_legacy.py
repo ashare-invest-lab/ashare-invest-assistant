@@ -88,13 +88,19 @@ def test_frozen_stock_reader_preserves_only_known_fields(wire):
         stocks.validate_python([{**original, "amount": None}])
 
 
-def test_removed_stock_from_forward_archive_keeps_old_writer_shape():
+@pytest.mark.parametrize("bad", [{}, {"future_field": 1}, {"amount": "NaN"}])
+def test_removed_stock_from_forward_archive_keeps_old_writer_shape(bad):
+    from pydantic import ValidationError
+
     from app.reports.comparison import apply
 
     day = dt.date(2026, 10, 30)
     archived = {
         "security_code": "999991.SH", "name": "Synthetic", "amount": "0.0000",
-        "close_trade_date": day.isoformat(), "future_field": "still validated",
+        "close_trade_date": day.isoformat(), "close": "5.00", "change_pct": None,
+        "data_status": "partial", "max_risk_level": None, "suggestion_id": None, "suggestion": None,
+        "change_from_previous": None, "change_fields": [], "highlights": [], "invalidation": [],
+        "next_watch": [], **bad,
     }
     frozen = deepcopy(archived)
     conn = Mock()
@@ -103,9 +109,14 @@ def test_removed_stock_from_forward_archive_keeps_old_writer_shape():
         Mock(scalar_one_or_none=lambda: {"stocks": [archived]}),
     ]
     rows = []
+    if bad:
+        with pytest.raises(ValidationError):
+            apply(conn, UUID(int=1), day + dt.timedelta(days=1), rows)
+        assert rows == []
+        assert archived == frozen
+        return
     assert apply(conn, UUID(int=1), day + dt.timedelta(days=1), rows)
     assert len(rows) == 1
     assert rows[0]["change_from_previous"] == "removed"
     assert "amount" not in rows[0] and "close_trade_date" not in rows[0]
-    assert rows[0]["future_field"] == archived["future_field"]
     assert archived == frozen

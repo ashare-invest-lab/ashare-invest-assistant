@@ -10,6 +10,7 @@ from sqlalchemy import Connection, select
 
 from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import daily_reports, suggestions
+from app.reports.models import ArchivedCloseStock
 
 
 def apply(conn: Connection, owner: uuid.UUID, date: dt.date, stocks: list[dict[str, Any]]) -> bool:
@@ -92,9 +93,11 @@ def apply(conn: Connection, owner: uuid.UUID, date: dt.date, stocks: list[dict[s
     for code in sorted(set(before) - current):
         # A removed card has no current observation. Keep the fallback writer's
         # original shape even if the prior archive was made by the forward writer.
-        old = before[code].copy()
-        old.pop("amount", None)
-        old.pop("close_trade_date", None)
+        old = before[code]
+        if "amount" in old or "close_trade_date" in old:
+            old = ArchivedCloseStock.model_validate(old).model_dump(
+                mode="json", exclude={"amount", "close_trade_date"}
+            )
         stocks.append(
             {
                 **old,
