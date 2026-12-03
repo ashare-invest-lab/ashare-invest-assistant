@@ -11,8 +11,12 @@ from pathlib import Path
 
 import psycopg
 import pytest
+import yaml
 from alembic import command
 from alembic.config import Config
+from app.aggregates.models import MarketClock
+from app.config import Settings
+from app.config_files import IngestConfig
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -21,16 +25,31 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
-from app.marketdata.daily_bars import DailyBar, upsert_index_daily_bars
+from app.ingest import egress
+from app.ingest.core import IngestCore
+from app.ingest.index_bars import IndexCollector, IndexWindow
+from app.marketdata.daily_bars import (
+    DailyBar,
+    DailyBarsResult,
+    upsert_daily_bars,
+    upsert_index_daily_bars,
+)
 from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, final_at
+from app.schemas.enums import MarketSession
 from psycopg import sql
-from sqlalchemy import Connection, Engine, create_engine, func, insert, select
+from sqlalchemy import Connection, Engine, create_engine, delete, func, insert, select
 from sqlalchemy.engine import make_url
+
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
+    read_three_entries,
+    seed_owner,
+    seed_security,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 DAY = dt.date(2026, 11, 30)
 STAMP = final_at(DAY) + dt.timedelta(minutes=15)
-INDEX, MISSING = "999991.SH", "999992.SH"
+INDEX, MISSING, STOCK = "999991.SH", "999992.SH", "999993.SH"
 LICENCE, OTHER = uuid.UUID(int=402), uuid.UUID(int=403)
 BATCH = uuid.UUID(int=404)
 DAYS = [
@@ -229,3 +248,71 @@ def test_empty_migration_downgrade_and_upgrade(db) -> None:
     command.upgrade(config, "head")
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+
+
+def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    previous_day = DAYS[-2]
+    with engine.begin() as conn:
+        seed(conn)
+        conn.execute(delete(securities))
+        seed_security(conn, STOCK, kind="stock")
+        owner, licence = seed_owner(conn)
+        other, _ = seed_owner(conn)
+        price = Decimal(11)
+        stock = DailyBar(STOCK, previous_day, "none", price, price, price, price, Decimal(10), Decimal(100), Decimal(1100), False)
+        assert upsert_daily_bars(
+            conn, DailyBarsResult(bars=[stock]), source="mairui", licence_id=licence,
+            fetched_at=final_at(previous_day) + dt.timedelta(hours=2),
+        ).inserted == 1
+    calls = []
+
+    def wire(path: str, supplied: str, query: str = "", *, decimal: bool = False):
+        assert supplied == "synthetic" and decimal
+        calls.append(path)
+        if path == "/hsindex/list/":
+            return 200, [{"dm": code, "jys": "SH", "mc": "fictional index"} for code in (INDEX, MISSING)]
+        code = path.split("/")[3]
+        days = (previous_day, DAY) if code == INDEX else (DAY,)
+        close = {previous_day: Decimal(10), DAY: Decimal(12)}
+        return 200, [{"t": str(day), **{key: close[day] for key in "ohlc"}} for day in days]
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
+    collector = IndexCollector(
+        engine, core=IngestCore(ingest.licences, engine=engine), owner=owner, licence_id=licence,
+        secret="synthetic", clock=lambda: STAMP, stop=tmp_path / "STOP", halt=tmp_path / "HALT", sender=wire,
+    )
+    window = IndexWindow(previous_day, DAY, "history")
+    outcome = collector.collect(window, authorised_start=previous_day, codes=(INDEX, MISSING))
+    assert (outcome.wire_calls, outcome.projected, outcome.revisions) == (3, 3, 3), outcome
+    assert collector.collect(window, authorised_start=previous_day, codes=(INDEX, MISSING)).wire_calls == 0
+    with engine.connect() as conn:
+        logs = conn.execute(select(ingest_request_log.c.status, ingest_request_log.c.licence_id)).all()
+        assert len(logs) == 3 and all(row.status == "done" and row.licence_id == licence for row in logs)
+        assert conn.scalar(select(func.count()).select_from(raw_payloads).where(raw_payloads.c.request_id.is_not(None))) == 3
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
+    clock = MarketClock(trade_date=DAY, session=MarketSession.CLOSED)
+
+    def get(user=owner, at=STAMP + dt.timedelta(hours=2)):
+        with monkeypatch.context() as mp:
+            return read_three_entries(engine, user, mp, tmp_path, now=at, clock=clock)
+
+    result = get()
+    print("FIRST_GET", result.model_dump(mode="json"))
+    cards = {card.security_code: card for card in result.indices}
+    assert cards[INDEX].price == "12" and Decimal(cards[INDEX].change_pct) == 20
+    assert cards[INDEX].amount is None and cards[INDEX].t == dt.datetime.combine(DAY, dt.time(15), final_at(DAY).tzinfo)
+    assert cards[MISSING].price == "12" and cards[MISSING].change_pct is None
+    messages = {code: [g.message for g in result.gaps if g.key == "market.indices." + code] for code in (INDEX, MISSING)}
+    assert messages[INDEX] == ["指数成交额未验证。"]
+    assert messages[MISSING] == ["指数前收/涨跌幅、成交额未验证。"]
+    assert result.basis and result.basis.observed_date == previous_day and result.basis.observed == 1
+    assert result.breadth and result.breadth.up == 1 and Decimal(result.turnover_total) == 1100
+    early = {card.security_code: card for card in get(at=STAMP - dt.timedelta(microseconds=1)).indices}
+    assert early[INDEX].price is None and early[MISSING].price is None
+    assert all(card.price is None for card in get(user=other).indices)
+    with engine.begin() as conn:
+        assert write(conn, Decimal(20), STAMP + dt.timedelta(days=1), licence_id=licence) == (1, 1)
+    assert {c.security_code: c.price for c in get().indices}[INDEX] == "12"
+    assert {c.security_code: c.price for c in get(at=STAMP + dt.timedelta(days=1, hours=2)).indices}[INDEX] == "20"

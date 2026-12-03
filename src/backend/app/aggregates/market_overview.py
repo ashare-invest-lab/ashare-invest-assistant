@@ -15,9 +15,11 @@ from sqlalchemy import cast as sql_cast
 from app.aggregates import models as m
 from app.db.tables.market import (
     daily_bars,
+    index_daily_bar_versions,
     quotes_snapshot,
     securities,
     security_listing_status_history,
+    trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
@@ -78,6 +80,8 @@ class MarketOverview(m.DataBlock):
 
 
 def _row_value(row: object, name: str) -> object:
+    if isinstance(row, Mapping):
+        return row[name]
     mapping = cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
     return mapping[name]
 
@@ -366,6 +370,51 @@ def _latest_full_market(
         return []
     statement = _batch_quotes(licence, day, as_of, batch, full_market=True)
     return list(conn.execute(statement).all())
+
+
+def _index_daily_rows(
+    conn: Connection,
+    codes: tuple[str, ...],
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> list[dict[str, object]]:
+    if not codes:
+        return []
+    v = index_daily_bar_versions.c
+    visible = (v.code.in_(codes), v.licence_id == licence, v.seen_at <= as_of)
+    selected = conn.scalar(select(func.max(v.trade_date)).where(*visible, v.trade_date <= day))
+    if selected is None:
+        return []
+    rows = conn.execute(
+        select(v.code, v.trade_date, v.close, v.seen_at)
+        .where(*visible, v.trade_date == selected)
+        .distinct(v.code)
+        .order_by(v.code, v.seen_at.desc())
+    ).all()
+    calendar = trading_calendar.c
+    previous_day = conn.scalar(
+        select(func.max(calendar.date)).where(calendar.date < selected, calendar.is_open.is_(True))
+    )
+    previous = {}
+    if previous_day is not None:
+        previous = {
+            row.code: row.close
+            for row in conn.execute(
+                select(v.code, v.close)
+                .where(*visible, v.trade_date == previous_day)
+                .distinct(v.code)
+                .order_by(v.code, v.seen_at.desc())
+            ).all()
+        }
+    return [
+        {
+            "code": row.code, "trade_date": row.trade_date, "close": row.close,
+            "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
+            "amount": None, "volume": None, "is_suspended": False,
+        }
+        for row in rows
+    ]
 
 
 def _daily_rows(
@@ -719,27 +768,42 @@ def _overview(
         close_mode = True
         rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
         used_previous_close = bool(rows)
-    if not rows:
+    index_rows = (
+        _index_daily_rows(conn, index_codes, licence, clock.trade_date, query_as_of)
+        if close_mode else []
+    )
+    index_by_code = {str(_row_value(row, "code")): row for row in index_rows}
+    if not rows and not index_rows:
         gaps.append(_gap("market", "交易日行情全部缺失。"))
     if not rows and not cards and not bj_gate_applied and observation is None:
         gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
         return _empty(clock, cards, gaps)
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values: list[dt.datetime] = []
-    for row in rows:
+    for row in [*rows, *index_rows]:
         stamp = _row_time(row, close_mode)
         if stamp is not None:
             as_of_values.append(stamp)
     for card in cards:
-        row = by_code.get(card.security_code)
+        row = index_by_code.get(card.security_code, by_code.get(card.security_code))
         if row is not None:
             price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
             card.price = _text(price)
             card.change_pct = _change_pct_text(change)
             card.amount = _text(amount)
             card.t = _row_time(row, close_mode)
-        if any(value is None for value in (card.price, card.change_pct, card.amount, card.t)):
+        if card.price is None or card.t is None:
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
+        elif card.change_pct is None or card.amount is None:
+            missing_fields = []
+            if card.change_pct is None:
+                missing_fields.append("前收/涨跌幅")
+            if card.amount is None:
+                missing_fields.append("成交额")
+            gaps.append(_gap(
+                f"market.indices.{card.security_code}",
+                "指数" + "、".join(missing_fields) + "未验证。",
+            ))
     candidate = set(stock_codes)
     covered = candidate & set(by_code)
     tally = _tally(
@@ -775,7 +839,7 @@ def _overview(
         else None
     )
     status = DataStatus.UNAVAILABLE
-    if rows:
+    if rows or index_rows:
         status = DataStatus.PARTIAL if gaps or missing else DataStatus.FRESH
         intraday_times = (
             [stamp for row in rows if (stamp := _row_time(row, False)) is not None]
@@ -801,7 +865,7 @@ def _overview(
             )
             if not component_gap:
                 status = DataStatus.STALE
-    if not rows:
+    if not rows and not index_rows:
         if cards:
             gaps.append(_gap("market.indices", "交易日行情全部缺失。"))
         if not any(
