@@ -5,19 +5,22 @@ import type { BarFreq } from '../../api/enums';
 import { useBarsOf, useBarsWindow } from '../../api/marketQueries';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
 import { IntradayChart } from '../../components/charts/IntradayChart';
+import { IntradayChartCaption } from '../../components/charts/IntradayChartCaption';
+import { getIntradayUnitStatus } from '../../components/charts/intradayUnitStatus';
+import { min1EmptyText } from '../../components/charts/min1EmptyText';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { GAP_REASON } from '../../i18n/labels';
-import { dayMinutes } from '../../lib/market';
+import { intradayMinutes } from '../../lib/market';
 
 const NO_MARKERS: ChartMarker[] = [];
 /** 分时一次取全天；日 K / 周 K 是窗口大小（T-F21：向左拖到边缘再按 before 取更早一页） */
 const LIMIT: Record<BarFreq, number> = { '1m': 240, d: 250, w: 120 };
 const VIEW_TEXT: Record<BarFreq, string> = { '1m': '分时', d: '日K', w: '周K' };
-/** 空态文案按周期区分（评审 T-F22a m11） */
-const EMPTY_TEXT: Record<BarFreq, string> = { '1m': '无分时数据（停牌或尚未开盘）', d: '无日 K 数据', w: '无周 K 数据' };
 type KlFreq = Exclude<BarFreq, '1m'>;
+/** 空态文案按周期区分（评审 T-F22a m11） */
+const EMPTY_TEXT: Record<KlFreq, string> = { d: '无日 K 数据', w: '无周 K 数据' };
 
 /** 深色分时 / 日 K / 周 K（契约 §7.3 /securities/{code}/bars）；个股与指数共用 */
 export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: { code: string; initial?: BarFreq; height?: number; testId?: string }) {
@@ -35,18 +38,21 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
   // 新周期数据到达前，图仍按上一个周期绘制（不闪“加载中”）
   const [shownFreq, setShownFreq] = useState<BarFreq>(freq);
   if (curReady && shownFreq !== freq) setShownFreq(freq);
-  const shownRes = shownFreq === '1m' ? minute.data : kl.first;
+  const minuteBars = shownFreq === '1m' ? minute.data : undefined;
+  const shownRes = shownFreq === '1m' ? minuteBars : kl.first;
   // A-12/F-14：data_as_of 可为 null（无数据时点），取不到就不认交易日，不能直接 slice
-  const minuteStamp = minute.data ? (minute.data.items[0]?.t ?? minute.data.data_as_of) : null;
-  const tradeDate = minute.data && shownFreq === '1m' && minuteStamp ? minuteStamp.slice(0, 10) : null;
-  const minutes = useMemo(() => (tradeDate ? dayMinutes(tradeDate) : []), [tradeDate]);
+  const minutes = useMemo(() => intradayMinutes(minuteBars?.items, minuteBars?.data_as_of?.slice(0, 10)), [minuteBars]);
+  const unitStatus = useMemo(() => getIntradayUnitStatus(minuteBars), [minuteBars]);
   // 评审 M2：空图时说明原因（gaps 的原因码 + message）
-  const empty = shownRes ? (
+  const gapReasons = shownRes?.gaps.map((g) => (labelOf(GAP_REASON, g.reason) ?? '未知')).join('、');
+  const empty = shownFreq === '1m' ? (
     <span>
-      {(labelOf(EMPTY_TEXT, shownFreq) ?? '未知')}
-      {shownRes.gaps.length ? `：${shownRes.gaps.map((g) => (labelOf(GAP_REASON, g.reason) ?? '未知')).join('、')}` : ''}
+      <span>{min1EmptyText(shownRes?.gaps[0])}</span>
+      {gapReasons ? <><br /><small>{gapReasons}</small></> : null}
     </span>
-  ) : (labelOf(EMPTY_TEXT, shownFreq) ?? '未知');
+  ) : (
+    <span>{(labelOf(EMPTY_TEXT, shownFreq) ?? '未知')}{gapReasons ? `：${gapReasons}` : ''}</span>
+  );
   const showWindow = shownFreq !== '1m' && freq !== '1m' && curReady;
   return (
     <section className="panel price-chart" data-testid={testId ?? 'price-chart'}>
@@ -72,6 +78,8 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
         {curRes && curReady ? <DataStatusTag status={curRes.data_status} asOf={curRes.data_as_of} gaps={curRes.gaps} /> : null}
       </div>
       {curRes && curReady ? <GapNote status={curRes.data_status} gaps={curRes.gaps} asOf={curRes.data_as_of} testId="chart-gap-note" /> : null}
+      {!curError && minuteBars && minuteBars.data_status !== 'pending'
+        ? <IntradayChartCaption bars={minuteBars.items} unitStatus={unitStatus} /> : null}
       <div className="chart-wrap" style={{ height, margin: 6 }} aria-busy={(!curReady && !!shownRes) || undefined}>
         {curError ? (
           <ErrorBox error={curError} />
@@ -80,7 +88,7 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
         ) : shownRes.data_status === 'pending' ? (
           <div className="chart-empty">数据准备中，请稍后刷新</div>
         ) : shownFreq === '1m' ? (
-          <IntradayChart bars={minute.data!.items} preClose={minute.data!.pre_close} allMinutes={minutes} markers={NO_MARKERS} empty={empty} />
+          <IntradayChart bars={shownRes.items} preClose={shownRes.pre_close} allMinutes={minutes} unitStatus={unitStatus} markers={NO_MARKERS} empty={empty} />
         ) : (
           <KlineChart bars={kl.bars} markers={NO_MARKERS} empty={empty} viewKey={`${code}:${shownFreq}${shownRes?.adjust === 'none' ? ':none' : ''}`} onReachStart={kl.loadOlderAuto} />
         )}

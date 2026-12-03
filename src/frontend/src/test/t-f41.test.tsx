@@ -357,7 +357,7 @@ describe('T-F41 补充：逐字段 null 与页面错误边界（示例数据）'
     }));
     const router = renderAt(`/stocks/${code}`);
     fireEvent.click(within(await screen.findByTestId('price-chart')).getByText('分时'));
-    expect(await screen.findByTestId('chart-empty')).toHaveTextContent('无分时数据');
+    expect(await screen.findByTestId('chart-empty')).toHaveTextContent('未采集');
     const head = screen.getByTestId('stock-head');
     const row = within(head).getByText('昨收').parentElement!;
     expect(row).toHaveTextContent('—');

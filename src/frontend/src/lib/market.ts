@@ -18,8 +18,14 @@ export function minuteEnds(): string[] {
 /** 某交易日全部分钟（+08:00 时间串） */
 export const dayMinutes = (date: string) => minuteEnds().map((m) => `${date}T${m}:00+08:00`);
 
+export function intradayMinutes(bars: readonly Bar[] | undefined, fallbackDate: string | null = null): string[] {
+  if (!bars?.length) return fallbackDate ? dayMinutes(fallbackDate) : [];
+  const dates = new Set(bars.map(({ t }) => t.slice(0, 10)));
+  return [...dates].sort().flatMap(dayMinutes);
+}
+
 /**
- * 不在 240 个分钟结束时刻里的 bar 个数（评审 T-F22a m18）。口径（分钟结束时刻）待 T003 / T-B05 确认；
+ * 不在交易日分钟结束时刻里的 bar 个数（评审 T-F22a m18）。口径（分钟结束时刻）待 T003 / T-B05 确认；
  * 确认前不静默丢弃：开发模式下告警，并在图上用 data-dropped 标出。
  */
 export function droppedBars(bars: Bar[], allMinutes: string[]): number {

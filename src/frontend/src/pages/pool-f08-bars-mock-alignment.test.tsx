@@ -153,7 +153,7 @@ describe('④ 页面层：空态不编造时间', () => {
     await waitFor(() => expect(head).toHaveTextContent('10.24'));
     const chart = within(page).getByTestId('price-chart');
     fireEvent.click(within(chart).getByText('分时'));
-    expect(await within(chart).findByTestId('chart-empty')).toHaveTextContent('无分时数据');
+    expect(await within(chart).findByTestId('chart-empty')).toHaveTextContent('未采集');
     expect(within(chart).getByTestId('chart-gap-note')).toHaveTextContent('行情读取源尚未接入（示例数据）');
     expect(page).toContainElement(head);
     expect(chart).not.toHaveTextContent(/更新于 20\d\d-/);

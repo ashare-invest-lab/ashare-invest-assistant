@@ -5,7 +5,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
-import type { BarsResponse, DataStatusBlock, Evidence, QuoteItem } from '../api/types';
+import type { Bar, BarsResponse, DataStatusBlock, Evidence, QuoteItem } from '../api/types';
 import type { SecurityProfile } from '../api/marketTypes';
 import type { StreamEventMap } from '../api/streamTypes';
 import { fmtTime } from '../lib/format';
@@ -16,7 +16,8 @@ import { preloadRoutes } from '../test/preloadRoutes';
 // Only canvas renderers are replaced. Keep page, query and null consumers real.
 vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
 vi.mock('../components/charts/IntradayChart', () => ({
-  IntradayChart: ({ empty }: { empty: ReactNode }) => <div data-testid="s1-f18-minute-consumed">{empty}</div>,
+  IntradayChart: ({ bars, empty }: { bars: Bar[]; empty: ReactNode }) =>
+    <div data-testid="s1-f18-minute-consumed">{bars.length ? bars[0].t : empty}</div>,
 }));
 vi.mock('../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div /> }));
 beforeAll(() => preloadRoutes(routes), 30_000);
@@ -135,7 +136,9 @@ for (const mode of ['null', 'fallback', 'item'] as const) {
     try {
       // PriceChartPanel has consumed the exact minute response before rendering the canvas stub.
       fireEvent.click(within(await screen.findByTestId('price-chart')).getByText('分时'));
-      expect(await screen.findByTestId('s1-f18-minute-consumed')).toHaveTextContent('无分时数据');
+      expect(await screen.findByTestId('s1-f18-minute-consumed')).toHaveTextContent(
+        mode === 'item' ? minute.items[0].t : '未采集',
+      );
       const head = await screen.findByTestId('stock-head');
       // Quote presence and non-null minute.pre_close are necessary to reach StockPage's slice branch.
       await waitFor(() => expect(head).toHaveTextContent('10.24'));

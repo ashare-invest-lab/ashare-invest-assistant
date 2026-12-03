@@ -1,7 +1,8 @@
 import { IS_MOCK } from '../lib/env';
 import { fmtTime } from '../lib/format';
 import { dayMinutes } from '../lib/market';
-import { apiGet } from './client';
+import { parseVolumeUnit, type VolumeUnit } from './barsRequest';
+import { request } from './client';
 import { ENUMS } from './enums';
 import type { Bar, BarsResponse, Gap } from './types';
 
@@ -177,9 +178,20 @@ function mockMin1Bars(code: string, tradeDate?: string): BarsResponse {
   };
 }
 
-export async function readMin1Bars(code: string, signal?: AbortSignal, useApi = USE_MIN1_API, tradeDate?: string): Promise<BarsResponse> {
-  const payload = isProduction || useApi
-    ? await apiGet<unknown>(`/securities/${encodeURIComponent(code)}/bars`, params, signal)
-    : mockMin1Bars(code, tradeDate);
-  return adaptMin1Bars(payload);
+export async function readMin1Bars(
+  code: string, signal?: AbortSignal, useApi = USE_MIN1_API, tradeDate?: string,
+): Promise<BarsResponse & { volumeUnit: VolumeUnit }> {
+  if (!isProduction && !useApi) {
+    return { ...adaptMin1Bars(mockMin1Bars(code, tradeDate)), volumeUnit: '股' };
+  }
+
+  let volumeUnit: VolumeUnit = '单位待核';
+  const payload = await request<unknown>('GET', `/securities/${encodeURIComponent(code)}/bars`, {
+    params,
+    signal,
+    onResponse: (res) => {
+      volumeUnit = parseVolumeUnit(res.headers.get('X-Volume-Unit'));
+    },
+  });
+  return { ...adaptMin1Bars(payload), volumeUnit };
 }

@@ -35,7 +35,8 @@ export function TViewCell({ code, t, nonTradingDay = false }: { code: string; t:
     );
   }
   const pending = t.data_status === 'pending';
-  const show = (v: string | null) => (!pending && isDec(v) ? withThousands(v) : '—');
+  const show = (v: string | null, key: 't_view.vwap' | 't_view.volume_ratio') =>
+    gaps.find((gap) => gap.key === key)?.message ?? (!pending && isDec(v) ? withThousands(v) : '—');
   const avail = pending ? null : availableBase(t);
   const asOf = fmtShanghai(t.as_of);
   const hints = tViewHints(t);
@@ -47,11 +48,11 @@ export function TViewCell({ code, t, nonTradingDay = false }: { code: string; t:
           {t.data_status === 'stale' ? `（截至 ${fmtShanghaiHm(t.as_of) ?? '—'}）` : null}{' '}
         </span>
       ) : null}
-      <span>分时均价 <span className="num" data-testid={`${testId}-vwap`}>{show(t.vwap)}</span></span>
+      <span>分时均价 <span className="num" data-testid={`${testId}-vwap`}>{show(t.vwap, 't_view.vwap')}</span></span>
       {' · '}
       <span>偏离 <span className={`num ${!pending && isDec(t.dev_pct) ? devClass(t.dev_pct) : 'flat'}`} data-testid={`${testId}-dev`}>{!pending && isDec(t.dev_pct) ? fmtDevPct(t.dev_pct) : '—'}</span></span>
       {' · '}
-      <span>量比 <span className="num" data-testid={`${testId}-vr`}>{show(t.volume_ratio)}</span></span>
+      <span>量比 <span className="num" data-testid={`${testId}-vr`}>{show(t.volume_ratio, 't_view.volume_ratio')}</span></span>
       {' · '}
       <span data-testid={`${testId}-avail`}>
         今日可用底仓 {avail === null || avail === 'violation' ? '—' : <span className="num">{withThousands(avail)}</span>} 股

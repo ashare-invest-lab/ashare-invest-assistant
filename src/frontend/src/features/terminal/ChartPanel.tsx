@@ -2,31 +2,24 @@ import { labelOf } from '../../lib/explanations';
 import { additionalSignalInstances } from '../../lib/signalEvents';
 import { useMemo } from 'react';
 import type { Time } from 'lightweight-charts';
+import { ApiError } from '../../api/client';
 import { useCandidateSignals, useSecuritySignals, useTerminalMin1Bars } from '../../api/queries';
 import { useBarsWindow } from '../../api/marketQueries';
 import { chartStops, markerSignals } from './chartStops';
-import { securityTypeOf, type Gap, type Suggestion, type TerminalRow } from '../../api/types';
-import { DataStatusTag } from '../../components/common';
+import { securityTypeOf, type Suggestion, type TerminalRow } from '../../api/types';
+import { DataStatusTag, GapNote } from '../../components/common';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import { IntradayChart } from '../../components/charts/IntradayChart';
+import { IntradayChartCaption } from '../../components/charts/IntradayChartCaption';
+import { getIntradayUnitStatus } from '../../components/charts/intradayUnitStatus';
+import { min1EmptyText } from '../../components/charts/min1EmptyText';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtClock, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { dayMinutes } from '../../lib/market';
+import { intradayMinutes } from '../../lib/market';
 import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
-
-function min1EmptyText(gap?: Gap): string {
-  switch (gap?.reason) {
-    case 'not_yet_published': return '未开盘';
-    case 'suspended': return '停牌';
-    case 'data_licence_unavailable': return '无授权';
-    case 'upstream_error': return '采集异常';
-    case 'no_source': return gap.message.includes('非交易日') ? '非交易日' : '未采集';
-    default: return '未采集';
-  }
-}
 
 export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session, staleThresholdS }: {
   row: TerminalRow | undefined;
@@ -40,17 +33,22 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   // T-F21：日 K 按窗口加载（先 120 根，向左拖到边缘再按 before 取更早一页）
   const daily = useBarsWindow(code, 'd', 120);
   const minute = useTerminalMin1Bars(code, session, serverTradeDate);
-  const minuteBars = minute.data;
+  const minuteNotFound = minute.error instanceof ApiError && minute.error.status === 404;
+  const minuteBars = minuteNotFound ? undefined : minute.data;
+  const minuteStatus = minuteBars?.data_status;
+  const showMinuteStatus = minuteStatus === 'stale' || minuteStatus === 'partial' || minuteStatus === 'unavailable';
   const cs = useCandidateSignals(code);
 
   const klineMarkers = useMemo<ChartMarker[]>(
     () => markerSignals(cs.data?.items ?? []).map((c) => ({ time: c.created_at.slice(0, 10) as Time, action: c.proposed_action, label: c.strategy_name.slice(0, 2) })),
     [cs.data],
   );
-  // 默认窗口在开盘前可返回上一交易日。时间轴和盘中标记均跟随分钟线交易日。
-  const tradeDate = minuteBars?.items[0]?.t.slice(0, 10) ?? serverTradeDate;
+  // 默认窗口在开盘前可返回上一交易日，盘中标记跟随分钟线交易日。
+  const minuteTradeDate = minuteBars?.items[0]?.t.slice(0, 10);
+  const tradeDate = minuteTradeDate ?? serverTradeDate;
   const events = useSecuritySignals(code, tradeDate);
-  const minutes = useMemo(() => (tradeDate ? dayMinutes(tradeDate) : []), [tradeDate]);
+  const minutes = useMemo(() => intradayMinutes(minuteBars?.items, tradeDate), [minuteBars?.items, tradeDate]);
+  const unitStatus = useMemo(() => getIntradayUnitStatus(minuteBars), [minuteBars]);
   const intradayMarkers = useMemo<ChartMarker[]>(
     () =>
       (events.data?.items ?? [])
@@ -104,13 +102,19 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
       </div>
       <div className="chart-title">
         分时（不复权 · 黄线 = 均价{pre !== null ? ' · 点线 = 昨收' : ''}）<span className="muted small">　● = 盘中规则事件</span>
-        {minuteBars && (minuteBars.data_status === 'stale' || minuteBars.data_status === 'partial') ? (
-          <span data-testid="min1-status" data-status={minuteBars.data_status}>　<DataStatusTag status={minuteBars.data_status} gaps={minuteBars.gaps} /></span>
+        {showMinuteStatus ? (
+          <span data-testid="min1-status" data-status={minuteStatus}>　<DataStatusTag status={minuteStatus!} asOf={minuteBars?.data_as_of} gaps={minuteBars?.gaps} /></span>
         ) : null}
         {asOf ? <span className="muted small mono" data-testid="min1-as-of" title={`${asOf.title}（北京时间）`}>　{asOf.text}</span> : null}
       </div>
+      {minuteBars ? <IntradayChartCaption bars={minuteBars.items} securityType={securityTypeOf(row)} unitStatus={unitStatus} /> : null}
+      {minuteBars && minuteBars.gaps.length > 0 ? (
+        <div className="chart-title">
+          <GapNote status={minuteBars.data_status} gaps={minuteBars.gaps} asOf={minuteBars.data_as_of} testId="chart-gap-note" />
+        </div>
+      ) : null}
       <div className="chart-wrap intraday">
-        {minute.isError ? (
+        {minute.isError || minuteNotFound ? (
           <div className="chart-empty" data-testid="min1-error">分时加载失败</div>
         ) : !minuteBars ? (
           <div className="chart-empty" data-testid="min1-loading">分时加载中…</div>
@@ -122,7 +126,7 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
             </div>
           </div>
         ) : (
-          <IntradayChart bars={minuteBars.items} preClose={minuteBars.pre_close} allMinutes={minutes} markers={intradayMarkers} />
+          <IntradayChart bars={minuteBars.items} preClose={minuteBars.pre_close} allMinutes={minutes} unitStatus={unitStatus} markers={intradayMarkers} empty={min1EmptyText(minuteGap)} />
         )}
       </div>
       <div style={{ height: 6, flex: 'none' }} />

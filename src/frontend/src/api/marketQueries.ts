@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import { hashKey, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { requestBars } from './barsRequest';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
 import { CODE_RE } from '../lib/securityCode';
@@ -163,7 +164,7 @@ export const useBarsOf = (code: string | undefined, freq: BarFreq, limit: number
   return useQuery({
     queryKey: mk.bars(code ?? '', freq, adjust, limit),
     queryFn: async ({ signal }) => {
-      const res = await apiGet<BarsResponse>(`/securities/${enc(code!)}/bars`, { freq, adjust, limit }, signal);
+      const res = await requestBars(code!, freq, adjust, limit, signal);
       syncAdjustAsOf(qc, code!, adjust, freq, limit, res.adjust_as_of);
       return res;
     },

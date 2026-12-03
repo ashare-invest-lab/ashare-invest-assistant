@@ -107,7 +107,9 @@ describe('M2 缺数 / 过期原因：可见、可键盘查看、证书不可用�
     expect(await screen.findByTestId('kline')).toBeInTheDocument();
     fireEvent.click(screen.getByText('分时'));
     await waitFor(() => expect(screen.getByTestId('chart-gap-note')).toHaveAttribute('data-status', 'unavailable'));
-    expect(await screen.findByTestId('chart-empty')).toHaveTextContent(`无分时数据（停牌或尚未开盘）：${LICENCE_GAP}`);
+    const minuteEmpty = within(await screen.findByTestId('chart-empty'));
+    expect(minuteEmpty.getByText('无授权')).toBeInTheDocument();
+    expect(minuteEmpty.getByText(LICENCE_GAP)).toBeInTheDocument();
     for (const tab of ['financials', 'fund-flow', 'factors', 'announcements']) {
       await act(async () => router.navigate(`/stocks/600000.SH?tab=${tab}`));
       const pane = await screen.findByTestId(`tab-${tab}`);
