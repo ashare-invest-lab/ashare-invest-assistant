@@ -1,0 +1,79 @@
+.local-hist {
+  --lh-bg: #111b2b;
+  --lh-edge: #30435c;
+  --lh-focus: #99d5ff;
+  --lh-muted: #afc1d6;
+  color-scheme: dark;
+  color: #f0f6ff;
+  background: #0a111e;
+  font: 15px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  width: min(100%, 1100px);
+  margin: 0 auto;
+  padding: clamp(14px, 2.4vw, 34px);
+}
+.local-hist, .local-hist * { box-sizing: border-box; }
+.local-hist h1 { margin: 0; color: inherit; font: 650 26px/1.5 "Microsoft YaHei", sans-serif; }
+.local-hist header, .lh-legend, .lh-picked, .lh-summary, .lh-bottom, .lh-dates, .lh-query {
+  display: flex;
+  align-items: center;
+  gap: 8px 20px;
+  flex-wrap: wrap;
+}
+.local-hist header, .lh-legend, .lh-bottom, .lh-dates { justify-content: space-between; }
+.lh-brand { color: var(--lh-focus); font-size: 13px; letter-spacing: .18em; }
+.lh-summary { margin: 12px 0 20px; }
+.lh-summary b { color: #bcdfff; background: #1c3253; padding: 3px 10px; border-radius: 6px; }
+.local-hist p, .lh-summary, .lh-picked, .lh-bottom, .lh-dates, .lh-query label, .lh-file, .local-hist dt {
+  color: var(--lh-muted);
+}
+.local-hist input, .local-hist button, .local-hist select {
+  color: #f0f6ff; background: var(--lh-bg); font: inherit;
+  padding: 7px 12px; min-height: 44px; border: 1px solid #536b88; border-radius: 6px;
+}
+.local-hist :focus-visible { outline: 2px solid var(--lh-focus); outline-offset: 3px; }
+.local-hist button, .local-hist select, .local-hist summary { cursor: pointer; }
+.local-hist button:hover:not(:disabled), .local-hist button[aria-pressed=true] {
+  border-color: var(--lh-focus); background: #24466a;
+}
+.local-hist button:disabled { cursor: default; border-color: var(--lh-edge); color: #8391a5; }
+.lh-query { align-items: flex-end; margin-bottom: 20px; }
+.lh-query input, .lh-query select, .lh-file input { display: block; width: 100%; margin-top: 5px; }
+.lh-file { padding: 18px 0; }
+.lh-key { display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.lh-key span { white-space: nowrap; }
+.lh-legend > div, .lh-query > div { display: flex; gap: 8px; }
+.local-hist article { border-radius: 12px; padding: clamp(12px, 2vw, 22px); background: var(--lh-bg); border: 1px solid var(--lh-edge); }
+.lh-picked strong { font-size: 20px; color: #fff; }
+.lh-picked b, .local-hist [role=alert] { color: #ffcf76; }
+.local-hist dl { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; }
+.local-hist dd { margin: 0; color: #e3efff; font-size: clamp(17px, 2vw, 24px); font-weight: 600; }
+.local-hist dl div:first-child dd { color: var(--lh-focus); }
+.lh-legend { font-size: 14px; color: var(--lh-muted); border-top: 1px solid var(--lh-edge); padding: 12px 0; }
+.lh-chart { height: clamp(210px, 29vh, 360px); position: relative; display: flex; margin: 16px 74px 0 0; }
+.lh-grid { position: absolute; inset-inline: 0; border-top: 1px dashed #33465e; pointer-events: none; }
+.lh-grid span { position: absolute; left: 100%; transform: translateY(-50%); font-size: 13px; color: var(--lh-muted); padding-left: 8px; }
+.lh-candle { color: #c4d0df; position: relative; flex: 1; cursor: crosshair; }
+.lh-candle.up { color: #ff7985; }
+.lh-candle.down { color: #39d095; }
+.lh-candle.active { background: #299bdd25; outline: 1px solid #88c8fb; }
+.lh-candle i, .lh-candle b { position: absolute; left: 50%; transform: translateX(-50%); background: currentColor; width: 1px; min-height: 1px; }
+.lh-candle b { width: 64%; max-width: 19px; min-height: 2px; }
+.lh-candle.up b { background: var(--lh-bg); border: 1px solid currentColor; }
+.lh-dates { margin: 12px 74px 0 0; font-size: 13px; }
+.lh-bottom { font-size: 14px; margin-top: 16px; }
+.local-hist footer { padding-top: 16px; color: var(--lh-muted); }
+.local-hist footer b { color: #f4ca83; }
+.local-hist details { margin-top: 8px; overflow-wrap: anywhere; }
+.local-hist details summary { color: var(--lh-focus); }
+@media (max-width: 620px) {
+  .lh-query { gap: 10px; }
+  .lh-query label { width: calc(50% - 5px); }
+  .lh-query input, .lh-query select { padding-inline: 6px; font-size: 16px; }
+  .lh-query > div, .lh-legend > div { width: 100%; }
+  .lh-key { display: grid; grid-template-columns: repeat(2, auto); }
+  .lh-query button, .lh-legend button { flex: 1; }
+  .local-hist dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .local-hist dd { overflow-wrap: anywhere; }
+  .lh-dates { margin-right: 0; }
+}
