@@ -133,6 +133,13 @@ class Pending(Model):
     active_reasons: int = Field(ge=0)
 
 
+class ArchivedCloseStock(Stock):
+    """The forward writer freezes both keys, including explicit nulls."""
+
+    amount: Money | None
+    close_trade_date: dt.date | None
+
+
 class Explanation(Model):
     source: Literal["template", "llm"]
     text: str
@@ -166,3 +173,9 @@ class DailyReport(Model):
                 ):
                     raise ValueError("daily_dimension_evidence_unresolved")
         return self
+
+
+class DailyReportDetail(DailyReport):
+    """The old writer still emits Stock; GET also accepts the known forward archive."""
+
+    stocks: list[Stock | ArchivedCloseStock]

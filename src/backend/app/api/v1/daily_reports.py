@@ -13,7 +13,7 @@ from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams, build_page, decode_cursor, page_params
 from app.db.tables.realtime import daily_reports
-from app.reports.models import DailyReport
+from app.reports.models import DailyReportDetail
 
 router = APIRouter(tags=["daily-reports"])
 
@@ -74,7 +74,7 @@ def listing(
     }
 
 
-@router.get("/daily-reports/{date}", response_model=DailyReport)
+@router.get("/daily-reports/{date}", response_model=DailyReportDetail)
 def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     from app.reports.service import latest
 

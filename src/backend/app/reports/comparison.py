@@ -90,7 +90,11 @@ def apply(conn: Connection, owner: uuid.UUID, date: dt.date, stocks: list[dict[s
             change_fields=fields,
         )
     for code in sorted(set(before) - current):
-        old = before[code]
+        # A removed card has no current observation. Keep the fallback writer's
+        # original shape even if the prior archive was made by the forward writer.
+        old = before[code].copy()
+        old.pop("amount", None)
+        old.pop("close_trade_date", None)
         stocks.append(
             {
                 **old,

@@ -55,3 +55,57 @@ def test_daily_report_projects_legacy_account_without_cash(backend, make_client,
     assert archived == frozen
     execute.assert_called_once()
     assert execute.call_args.args[0].is_select
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [{}, {"amount": None, "close_trade_date": None},
+     {"amount": "0.0000", "close_trade_date": "2026-10-30"}],
+)
+def test_frozen_stock_reader_preserves_only_known_fields(wire):
+    from pydantic import TypeAdapter, ValidationError
+
+    from app.api.v1.daily_reports import router
+    from app.reports.models import Stock
+
+    base = dict(
+        security_code="999991.SH", name="Synthetic", close=None, change_pct=None,
+        data_status="unavailable", max_risk_level=None, suggestion_id=None, suggestion=None,
+        change_from_previous=None, change_fields=[], highlights=[], invalidation=[], next_watch=[],
+    )
+    detail = next(route for route in router.routes if route.path.endswith("/{date}"))
+    stocks = TypeAdapter(detail.response_model.model_fields["stocks"].annotation)
+    original = Stock.model_validate(base).model_dump(mode="json")
+    row = {**original, **wire}
+    assert stocks.dump_python(stocks.validate_python([row]), mode="json") == [row]
+    if wire:
+        with pytest.raises(ValidationError):
+            Stock.model_validate(row)
+    for bad in ({"future_field": 1}, {"amount": "NaN"}, {"close_trade_date": "not-a-date"}):
+        with pytest.raises(ValidationError):
+            stocks.validate_python([{**row, **bad}])
+    with pytest.raises(ValidationError):
+        stocks.validate_python([{**original, "amount": None}])
+
+
+def test_removed_stock_from_forward_archive_keeps_old_writer_shape():
+    from app.reports.comparison import apply
+
+    day = dt.date(2026, 10, 30)
+    archived = {
+        "security_code": "999991.SH", "name": "Synthetic", "amount": "0.0000",
+        "close_trade_date": day.isoformat(), "future_field": "still validated",
+    }
+    frozen = deepcopy(archived)
+    conn = Mock()
+    conn.execute.side_effect = [
+        Mock(scalar_one_or_none=lambda: day),
+        Mock(scalar_one_or_none=lambda: {"stocks": [archived]}),
+    ]
+    rows = []
+    assert apply(conn, UUID(int=1), day + dt.timedelta(days=1), rows)
+    assert len(rows) == 1
+    assert rows[0]["change_from_previous"] == "removed"
+    assert "amount" not in rows[0] and "close_trade_date" not in rows[0]
+    assert rows[0]["future_field"] == archived["future_field"]
+    assert archived == frozen
