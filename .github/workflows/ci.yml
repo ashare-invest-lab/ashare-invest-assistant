@@ -215,17 +215,8 @@ jobs:
         run: |
           set -euo pipefail
           timeout --kill-after=10s 120s pnpm install --frozen-lockfile
-          for attempt in 1 2; do
-            echo "Installing Chromium system dependencies (attempt $attempt)"
-            if timeout --kill-after=10s 180s pnpm exec playwright install-deps chromium; then
-              break
-            else
-              rc=$?
-            fi
-            # Retry only a normal installer error. A timed-out apt child may still hold locks.
-            if [[ "$rc" != 1 || "$attempt" == 2 ]]; then exit "$rc"; fi
-            sleep 5
-          done
+          echo "Installing Chromium system dependencies"
+          timeout --kill-after=10s 180s pnpm exec playwright install-deps chromium
           echo "Installing Chromium from the locked Playwright package"
           timeout --kill-after=10s 180s pnpm exec playwright install chromium
           # Original tests resolve Vite and Playwright from the repository root.
