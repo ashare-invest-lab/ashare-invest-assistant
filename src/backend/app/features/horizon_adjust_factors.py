@@ -409,6 +409,106 @@ def read_adjustment_factors(conn: Connection, *, user_id: UUID, licence_id: UUID
     return _read(conn, heads, dates, as_of, snapshot_sha256, anchor=anchor)
 
 
+def read_report_factors(
+    conn: Connection, *, user_id: UUID, licence_id: UUID, code: str,
+    dates: Sequence[date], as_of: datetime,
+) -> FactorBundle | None:
+    if not dates:
+        return None
+    anchor = dates[-1]
+    heads = _heads(
+        conn, c.scope == "per_licence", c.available_at <= _aware(as_of),
+        user_id=user_id, licence_id=licence_id, code=code, kind="adjust_factor",
+        source="derived", data_date=anchor,
+    )
+    if len(heads) != 1:
+        return None
+    head, = heads
+    sha = head.payload.get("snapshot_sha256") if isinstance(head.payload, dict) else None
+    if not isinstance(sha, str):
+        return None
+    try:
+        dependencies = _dependencies(conn, head.dependency_ids, user_id, licence_id, code)
+        _require(
+            all(_report_material_ok(row) for row in dependencies), "report_dependency_unverified"
+        )
+        rights, references = _report_materials(
+            conn, user_id=user_id, licence_id=licence_id, code=code, dates=dates, as_of=as_of,
+        )
+    except ValueError:
+        return None
+    if any(row.id not in head.dependency_ids for row in [*rights, *references]):
+        return None
+    # Freeze the observation and gap timestamps to the selected version's evidence.
+    return read_adjustment_factors(
+        conn, user_id=user_id, licence_id=licence_id, code=code, dates=dates,
+        as_of=head.available_at, snapshot_sha256=sha, version_id=head.id, anchor=anchor,
+    )
+
+
+def _report_material_ok(row: RowMapping) -> bool:
+    receipt = row.payload.get("persisted_receipt") if isinstance(row.payload, dict) else None
+    return (
+        row.get("branches", 1) == 1 and row.source != "fake" and _legal_source(row)
+        and isinstance(receipt, str) and bool(receipt.strip())
+    )
+
+
+def _report_materials(
+    conn: Connection, *, user_id: UUID, licence_id: UUID, code: str,
+    dates: Sequence[date], as_of: datetime,
+) -> tuple[list[RowMapping], list[RowMapping]]:
+    rights = _heads(
+        conn, _scope(licence_id), c.available_at <= _aware(as_of),
+        c.data_date.between(dates[0], dates[-1]),
+        user_id=user_id, code=code, kind="ex_rights",
+    )
+    if not rights:
+        return [], []
+    _require(all(_report_material_ok(row) for row in rights), "report_event_unverified")
+    days = [_day(row.payload.get("ex_date")) for row in rights]
+    _require(
+        len(set(days)) == len(days)
+        and all(day == row.data_date for day, row in zip(days, rights, strict=True)),
+        "report_event_conflict",
+    )
+    positions = [bisect_left(dates, day) for day in days]
+    _require(all(positions), "report_reference_day_missing")
+    preceding = {dates[index - 1] for index in positions}
+    references = _heads(
+        conn, c.scope == "per_licence", c.available_at <= as_of, c.data_date.in_(preceding),
+        user_id=user_id, licence_id=licence_id, code=code, kind="daily_bar", source="mairui",
+    )
+    _require(
+        len(references) == len(preceding) and {row.data_date for row in references} == preceding
+        and all(_report_material_ok(row) for row in references),
+        "report_reference_unverified",
+    )
+    return rights, references
+
+
+def produce_report_factors(
+    conn: Connection, *, user_id: UUID, licence_id: UUID, code: str,
+    dates: Sequence[date], as_of: datetime,
+) -> None:
+    """Derive a report-day package from already registered rights and reference prices."""
+    if not dates:
+        return
+    rights, references = _report_materials(
+        conn, user_id=user_id, licence_id=licence_id, code=code, dates=dates, as_of=as_of,
+    )
+    if not rights:
+        return
+    produce_adjust_factors(
+        conn, user_id=user_id, licence_id=licence_id, code=code, trade_dates=dates,
+        ex_rights_version_ids=[row.id for row in rights],
+        daily_bar_version_ids=[row.id for row in references],
+        transform_version="gbbq-cumulative-v1",
+        algo_audit={"implementation": "app.ingest.gbbq.compute_adjust_factors"},
+        integrity_audit={"calendar_source": "market.trading_calendar", "basis": "owned_report"},
+    )
+
+
 def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
                      gap_dates: set[str], cutoff: datetime | None) -> Factor | None:
     d = day.isoformat()
