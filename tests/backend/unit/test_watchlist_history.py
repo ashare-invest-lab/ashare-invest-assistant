@@ -399,7 +399,7 @@ def test_delisting_after_enqueue_and_other_owners_authorization(service):
 
 
 @pytest.mark.parametrize("maintenance", [False, True])
-def test_worker_enables_discovery_on_maintenance_rounds(monkeypatch, maintenance):
+def test_worker_leaves_watchlist_discovery_unwired(monkeypatch, maintenance):
     from unittest.mock import Mock
 
     from app.ingest import daily_lists, runtime, verify_licence
@@ -417,5 +417,6 @@ def test_worker_enables_discovery_on_maintenance_rounds(monkeypatch, maintenance
     monkeypatch.setattr(consumer, "tick", poll)
     worker.write_heartbeat(settings, maintenance=maintenance)
     poll.assert_called_once()
-    assert poll.call_args.kwargs["scan_watchlist"] is maintenance
+    # Alone this draft must not enable watchlist discovery on the shared-queue heartbeat.
+    assert "scan_watchlist" not in poll.call_args.kwargs
     assert isinstance(poll.call_args.kwargs["transport"], fetcher.MairuiDailyBarsSource)
