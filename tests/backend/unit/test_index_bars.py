@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import runpy
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
-from importlib import import_module
 from pathlib import Path
 
 import psycopg
@@ -323,11 +323,23 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
 
 def test_repeatable_read_downgrade_fails_closed(db) -> None:
     engine, _ = db
-    migration = import_module("migrations.versions.0055_mairui_index_bars")
+    migration = runpy.run_path(str(ROOT / "src/backend/migrations/versions/0055_mairui_index_bars.py"))
     with engine.connect() as conn:
         conn = conn.execution_options(isolation_level="REPEATABLE READ")
         with conn.begin():
             context = MigrationContext.configure(conn)
             with Operations.context(context), pytest.raises(RuntimeError, match="unsafe visibility"):
-                migration.downgrade()
+                migration["downgrade"]()
             assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+
+
+def test_revision_does_not_recreate_missing_projection(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        assert write(conn, Decimal(10), STAMP) == (1, 1)
+        conn.execute(delete(daily_bars).where(daily_bars.c.code == INDEX))
+        revised_at = STAMP + dt.timedelta(days=1)
+        assert write(conn, Decimal(50), revised_at) == (1, 0)
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 2
+        assert conn.scalar(select(func.count()).select_from(daily_bars).where(daily_bars.c.code == INDEX)) == 0

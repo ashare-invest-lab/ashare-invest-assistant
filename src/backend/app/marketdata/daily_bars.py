@@ -86,6 +86,11 @@ class DailyBar:
 
 
 @dataclass(frozen=True)
+class IndexDailyProjection:
+    bars: Sequence[DailyBar]
+
+
+@dataclass(frozen=True)
 class BarGap:
     code: str
     trade_date: dt.date | None
@@ -443,10 +448,11 @@ def upsert_daily_bars(
     reconcile_sink: ReconcileSink | None = None,
     source_licence_update: SourceLicenceUpdate | None = None,
     hfq_bar: DailyBar | None = None,
+    index_projection: IndexDailyProjection | None = None,
 ) -> UpsertStats:
     """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
-    source_licence_update 与 hfq_bar 均为独占模式，互不混用；不修改其余模式行为。
+    source_licence_update、hfq_bar 与 index_projection 均为独占模式，互不混用；不修改其余模式行为。
 
     默认不替换并保留原冲突计数。启用替换须由调用方显式提供 sink，
     sink 必须同步持久化，失败须抛异常。
@@ -467,6 +473,7 @@ def upsert_daily_bars(
             or result is not None
             or reconcile_sink is not None
             or source_licence_update is not None
+            or index_projection is not None
         ):
             raise ValueError("hfq_bar requires exclusive mairui HFQ mode")
         if licence_id is None:
@@ -556,7 +563,10 @@ def upsert_daily_bars(
         )
 
     if source_licence_update is not None:
-        if source != "mairui" or result is not None or reconcile_sink is not None:
+        if (
+            source != "mairui" or result is not None or reconcile_sink is not None
+            or index_projection is not None
+        ):
             raise ValueError("source_licence_update requires exclusive mairui metadata mode")
         request = source_licence_update
         if request.match is not None and not isinstance(request.match, uuid.UUID):
@@ -594,6 +604,33 @@ def upsert_daily_bars(
             issues=("blocked_bj_unconfirmed",) if blocked else (),
             blocked_bj_unconfirmed=blocked, licence_rows=count,
         )
+
+    if index_projection is not None:
+        if (
+            source != "mairui_index" or result is not None or reconcile_sink is not None
+            or source_licence_update is not None or hfq_bar is not None
+        ):
+            raise ValueError("index_projection requires exclusive mairui_index mode")
+        if licence_id is None or fetched_at is None or fetched_at.utcoffset() is None:
+            raise ValueError("index projection requires licence and aware fetched_at")
+        b = daily_bars.c
+        replaced = 0
+        for bar in index_projection.bars:
+            if bar.adj_type != "none" or not daily_bar_write_allowed(bar.code):
+                raise ValueError("invalid index projection")
+            replaced += conn.execute(
+                update(daily_bars)
+                .where(
+                    b.code == bar.code, b.trade_date == bar.trade_date,
+                    b.adj_type == "none", b.source == source,
+                    b.source_licence_id == licence_id, b.fetched_at < fetched_at,
+                )
+                .values(
+                    open=bar.open, high=bar.high, low=bar.low,
+                    close=bar.close, fetched_at=fetched_at,
+                )
+            ).rowcount
+        return UpsertStats(inserted=0, unchanged=0, conflicts=0, issues=(), replaced=replaced)
 
     if result is None or fetched_at is None:
         raise ValueError("result and fetched_at are required for daily bars")
@@ -867,32 +904,17 @@ def upsert_index_daily_bars(
         conn.execute(
             update(raw_payloads).where(raw_payloads.c.id == receipt_id).values(pinned=True)
         )
-    # First projection reuses the existing writer. Revisions of this index
-    # licence can update its own projection while retaining all PIT versions.
     initial = [bar for bar in revised if bar.trade_date not in latest]
     new = upsert_daily_bars(
         conn, DailyBarsResult(bars=initial), source=SOURCE, licence_id=licence_id,
         fetched_at=seen_at,
     )
-    changed = new.inserted
-    for bar in revised:
-        if bar.trade_date not in latest:
-            continue
-        changed += conn.execute(update(daily_bars).where(
-            daily_bars.c.code == code,
-            daily_bars.c.trade_date == bar.trade_date,
-            daily_bars.c.adj_type == "none",
-            daily_bars.c.source == SOURCE,
-            daily_bars.c.source_licence_id == licence_id,
-            daily_bars.c.fetched_at < seen_at,
-        ).values(
-            open=bar.open,
-            high=bar.high,
-            low=bar.low,
-            close=bar.close,
-            fetched_at=seen_at,
-        )).rowcount
-    return len(revised), changed
+    revisions = [bar for bar in revised if bar.trade_date in latest]
+    updated = upsert_daily_bars(
+        conn, source=SOURCE, licence_id=licence_id, fetched_at=seen_at,
+        index_projection=IndexDailyProjection(revisions),
+    )
+    return len(revised), new.inserted + updated.replaced
 
 
 def daily_universe(
