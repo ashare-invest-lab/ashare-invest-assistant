@@ -102,13 +102,15 @@ def stored(conn, day, bars):
 
 
 def suspended_outside(conn, day, selected):
-    """Fingerprint only listed, licensed suspensions that supplied no trade or price."""
+    """Preserve explicit suspensions with no trade and either no price or unchanged prior close."""
     placeholders = dict(conn.execute(text("""
         SELECT code,md5(to_jsonb(b)::text) FROM market.daily_bars b
         WHERE trade_date=:day AND adj_type='none' AND source='mairui'
           AND source_licence_id IS NOT NULL AND code <> ALL(:codes)
-          AND is_suspended IS TRUE AND open IS NULL AND high IS NULL
-          AND low IS NULL AND close IS NULL AND coalesce(volume,0)=0 AND coalesce(amount,0)=0
+          AND is_suspended IS TRUE AND coalesce(volume,0)=0 AND coalesce(amount,0)=0
+          AND ((open IS NULL AND high IS NULL AND low IS NULL AND close IS NULL)
+            OR (volume=0 AND amount=0 AND close>0 AND close=pre_close
+                AND open=close AND high=close AND low=close))
     """), {"day": day, "codes": list(selected)}).all())
     if not placeholders:
         return {}
@@ -117,6 +119,27 @@ def suspended_outside(conn, day, selected):
         stable_hash(code): placeholders[code]
         for code, count, status in valid if (count or 0) <= 1 and status == "listed"
     }
+
+
+def other_instruments(conn, day, selected):
+    """Preserve known instruments outside the SH/SZ stock universe; never classify an unknown code."""
+    rows = conn.execute(text("""
+        SELECT b.code,md5(to_jsonb(b)::text) FROM market.daily_bars b
+        JOIN market.securities s ON s.code=b.code AND s.exchange=right(b.code,2)
+        WHERE b.trade_date=:day AND b.adj_type='none' AND b.source='mairui'
+          AND b.source_licence_id IS NOT NULL AND b.code <> ALL(:codes)
+          AND ((s.type='stock' AND s.exchange='BJ')
+            OR (s.type='cdr' AND s.exchange IN ('SH','SZ')))
+    """), {"day": day, "codes": list(selected)})
+    return {stable_hash(code): fingerprint for code, fingerprint in rows}
+
+
+def preserved_proof(saved, current, expected, reason):
+    require(
+        len(saved) == expected and all(current.get(k) == v for k, v in saved.items()),
+        reason,
+    )
+    return saved
 
 
 def check_first_write(conn, day, owned, protected, original, outside):
@@ -217,8 +240,9 @@ def transaction_status(conn, intent):
     )
 
 
-def register(conn, bars, *, day, digest, directory, mode, expected, original, outside=0):
-    require(outside >= 0, "expected_outside_suspensions")
+def register(conn, bars, *, day, digest, directory, mode, expected, original,
+             outside=0, other=0):
+    require(outside >= 0 and other >= 0, "expected_outside_counts")
     opts = {"day": day, "codes": list(bars)}
     q = conn.execute
     conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
@@ -255,16 +279,18 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
     events = journal(directory, day)
     intent = events[-1] if events else None
     protected = suspended_outside(conn, day, selected) if outside else {}
+    unrelated = other_instruments(conn, day, selected) if other else {}
     if intent is None:
         require(mode in ("preview", "apply") and not local, "missing_batch_evidence")
+        require(len(protected) == outside and len(unrelated) == other, "owned_intersection")
     else:
-        preserved = intent.get("outside_suspended", {})
-        require(
-            len(preserved) == outside
-            and all(protected.get(key) == value for key, value in preserved.items()),
+        protected = preserved_proof(
+            intent.get("outside_suspended", {}), protected, outside,
             "original_suspension_changed",
         )
-        protected = preserved
+        unrelated = preserved_proof(
+            intent.get("other_instruments", {}), unrelated, other, "other_instrument_changed",
+        )
         require(all(intent[k] == v for k, v in boundary.items()), "batch_changed")
         require(
             len(intent["owned"]) == original
@@ -287,6 +313,9 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
     if protected:
         boundary["outside_suspended"] = protected
         result["preserved_outside_suspensions"] = len(protected)
+    if unrelated:
+        boundary["other_instruments"] = unrelated
+        result["preserved_other_instruments"] = len(unrelated)
     status = "new"
     if intent is not None:
         status = transaction_status(conn, intent)
@@ -295,7 +324,7 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
     if intent is None or (status == "aborted" and intent["action"] == "apply"):
         # A rolled-back attempt has never registered this batch. Recheck today's
         # complete official inventory before previewing or making its first write.
-        check_first_write(conn, day, owned, protected, original, outside)
+        check_first_write(conn, day, owned, protected | unrelated, original, outside + other)
     if mode == "preview":
         if intent is not None:
             require(status in ("aborted", "committed"), "transaction_unconfirmed")
@@ -377,8 +406,9 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
     after = stored(conn, day, selected)
     after_owned, after_local = classify(after, selected)
     if protected:
-        current = suspended_outside(conn, day, selected)
-        require(all(current.get(k) == v for k, v in protected.items()), "suspension_readback")
+        preserved_proof(protected, suspended_outside(conn, day, selected), outside, "suspension_readback")
+    if unrelated:
+        preserved_proof(unrelated, other_instruments(conn, day, selected), other, "other_instrument_readback")
     require(
         after_owned == owned
         and len(after_local) == (0 if action == "withdraw" else len(inputs))
@@ -399,7 +429,11 @@ def main():
     parser.add_argument("--expect-owned", type=int, required=True)
     parser.add_argument(
         "--expect-suspended-outside", type=int, default=0,
-        help="exact count of independently verified licensed no-price suspensions outside the dated input",
+        help="exact count of licensed no-trade suspensions outside the input, including unchanged prior close",
+    )
+    parser.add_argument(
+        "--expect-other-instruments", type=int, default=0,
+        help="exact count of already licensed BJ stocks and SH/SZ depositary receipts outside the import",
     )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--apply", action="store_true")
@@ -432,6 +466,7 @@ def main():
             "expected": args.expect_listed,
             "original": args.expect_owned,
             "outside": args.expect_suspended_outside,
+            "other": args.expect_other_instruments,
         }
         with engine.begin() as conn:
             if mode == "preview":

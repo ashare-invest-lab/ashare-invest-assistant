@@ -103,6 +103,41 @@ def test_aborted_first_apply_rechecks_new_off_package_licensed_price(
         assert conn.exec_driver_sql("SELECT count(*) FROM market.daily_bars").scalar_one() == 1
 
 
+def test_carried_prices_and_unrelated_instruments_are_preserved_separately(
+    pg_engine, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts/offline"))
+    register = importlib.import_module("register_tdx_day")
+    day = datetime(2025, 8, 7, tzinfo=UTC).date()
+    selected, carried, bj, cdr, missing = (
+        "999991.SH", "999992.SH", "999993.BJ", "999994.SH", "999995.SH"
+    )
+    with pg_engine.begin() as conn:
+        for code, kind in ((selected,"stock"), (carried,"stock"), (bj,"stock"), (cdr,"cdr")):
+            seed_security(conn, code, kind)
+        for code in (carried, bj, cdr, missing):
+            conn.execute(insert(daily_bars).values(
+                code=code, trade_date=day, adj_type="none", source="mairui",
+                source_licence_id=UUID(int=752), open=7, high=7, low=7, close=7,
+                pre_close=7, volume=0, amount=0, is_suspended=code == carried,
+            ))
+        proof = register.suspended_outside(conn, day, [selected])
+        assert set(proof) == {register.stable_hash(carried)}
+        assert set(register.other_instruments(conn, day, [selected])) == {
+            register.stable_hash(bj), register.stable_hash(cdr),
+        }
+        for change in ({"is_suspended": False}, {"pre_close": None}, {"high": 8},
+                       {"close": 6}, {"amount": None}, {"volume": 1}):
+            with conn.begin_nested() as transaction:
+                conn.execute(update(daily_bars).where(daily_bars.c.code == carried).values(**change))
+                assert register.suspended_outside(conn, day, [selected]) == {}
+                transaction.rollback()
+        # The missing master stays in the global official total but in neither allowed group.
+        with pytest.raises(register.ref.Refused, match="owned_intersection"):
+            register.check_first_write(conn, day, {}, proof | register.other_instruments(
+                conn, day, [selected]), 0, 3)
+
+
 def test_index_projection_cannot_be_mixed_into_tdx_withdrawal(pg_url: str) -> None:
     engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
     try:
