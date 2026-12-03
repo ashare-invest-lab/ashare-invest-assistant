@@ -637,7 +637,8 @@ export const TERMINAL_ROWS: TerminalRow[] = (() => {
 /** T-F48：有价格/时点但无前收和成交额的合成终端行情，保留整行。 */
 export const TERMINAL_NULL_QUOTE_EXAMPLE: TerminalRow = {
   ...TERMINAL_ROWS.find((r) => r.security_code === STALE_QUOTE_EXAMPLE.item.security_code)!,
-  quote: { price: STALE_QUOTE_EXAMPLE.item.price, change_pct: null, amount: null, t: STALE_QUOTE_EXAMPLE.item.t },
+  quote: { price: STALE_QUOTE_EXAMPLE.item.price, change_pct: null, amount: null,
+    t: STALE_QUOTE_EXAMPLE.item.t, formal_close_at: STALE_QUOTE_EXAMPLE.item.t },
   data_status: 'stale', data_as_of: STALE_QUOTE_EXAMPLE.item.data_as_of,
 };
 
