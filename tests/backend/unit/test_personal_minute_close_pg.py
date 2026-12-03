@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -39,6 +40,8 @@ from tests.backend.unit.test_minute_bars_today import (
     block_live_io,
 )
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+from .test_daily_bars_grant_and_trade_date_t_t73b import _forge_root_readonly
 
 NOW = dt.datetime.combine(DAY, dt.time(17, 51), BEIJING)
 PUBLIC, OWNED, PENDING = ("600001.SH", "600002.SH", "600003.SH")
@@ -305,3 +308,31 @@ def test_close_grid_quarantines_conflicts_and_preserves_auction() -> None:
     )
     assert [b.ts.time() for b in bars] == [dt.time(9, 30)]
     assert rejected == 2
+
+
+def test_heartbeat_requires_current_quota_receipt(request, monkeypatch, tmp_path) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    receipt = tmp_path / "personal-minute-close.json"
+    grant = {
+        "kind": close.REQUESTER,
+        "endpoint": close.ENDPOINT,
+        "user_id": str(USER),
+        "licence_id": str(LICENCE),
+        "not_before": NOW.isoformat(),
+        "expires_at": NOW.isoformat(),
+        "quota_basis": "rate_only",
+        "quota_reference": "fictional-budget",
+        "max_calls_per_licence_day": 1,
+    }
+
+    def run() -> list[str]:
+        return heartbeat(engine, monkeypatch, tmp_path, receipt_path=receipt)
+
+    receipt.write_text(json.dumps(grant))
+    _forge_root_readonly(monkeypatch, receipt)
+    assert run() == []  # Exclusive expiry is the heartbeat instant.
+    grant["expires_at"] = (NOW + dt.timedelta(minutes=1)).isoformat()
+    receipt.write_text(json.dumps(grant))
+    assert run() == [today.today_path(PUBLIC)]
+    assert run() == []  # The same licence-day budget is spent after restart.
