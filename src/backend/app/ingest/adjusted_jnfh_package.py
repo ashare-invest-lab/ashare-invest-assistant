@@ -392,7 +392,8 @@ def verify_jnfh_dependency_proof(
 
 
 def reconcile_bars(
-    conn: Connection, *, code: str, licence_id: UUID, pkg: VerifiedJnfhPackage | None, seen: datetime
+    conn: Connection, *, code: str, licence_id: UUID,
+    pkg: VerifiedJnfhPackage | None, seen: datetime,
 ) -> ReconciledSpan | None:
     """Pair same-licence final closes visible at seen over a hole-free calendar and check edges."""
     if pkg is None or seen.utcoffset() is None or pkg.code != code or pkg.licence_id != licence_id:
