@@ -119,6 +119,18 @@ def suspended_outside(conn, day, selected):
     }
 
 
+def check_first_write(conn, day, owned, protected, original, outside):
+    total = conn.execute(text("""
+        SELECT count(*) FROM market.daily_bars WHERE trade_date=:day
+          AND adj_type='none' AND source='mairui' AND source_licence_id IS NOT NULL
+    """), {"day": day}).scalar_one()
+    require(
+        total == len(owned) + len(protected)
+        and len(owned) == original and len(protected) == outside,
+        "owned_intersection",
+    )
+
+
 def classify(rows, bars):
     owned, local = {}, []
     for code, r in rows.items():
@@ -245,16 +257,6 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
     protected = suspended_outside(conn, day, selected) if outside else {}
     if intent is None:
         require(mode in ("preview", "apply") and not local, "missing_batch_evidence")
-        count = q(
-            text("""SELECT count(*) FROM market.daily_bars WHERE trade_date=:day
-            AND adj_type='none' AND source='mairui' AND source_licence_id IS NOT NULL"""),
-            opts,
-        ).scalar_one()
-        require(
-            count == len(owned) + len(protected)
-            and len(owned) == original and len(protected) == outside,
-            "owned_intersection",
-        )
     else:
         preserved = intent.get("outside_suspended", {})
         require(
@@ -290,6 +292,10 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original, ou
         status = transaction_status(conn, intent)
         result["transaction"] = status
         result["action"] = intent["action"]
+    if intent is None or (status == "aborted" and intent["action"] == "apply"):
+        # A rolled-back attempt has never registered this batch. Recheck today's
+        # complete official inventory before previewing or making its first write.
+        check_first_write(conn, day, owned, protected, original, outside)
     if mode == "preview":
         if intent is not None:
             require(status in ("aborted", "committed"), "transaction_unconfirmed")

@@ -55,6 +55,54 @@ def test_off_package_proof_requires_eligible_licensed_no_price_suspension(
         assert set(changed) == set(proof) and changed != proof
 
 
+def test_aborted_first_apply_rechecks_new_off_package_licensed_price(
+    pg_engine, monkeypatch, tmp_path
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts/offline"))
+    register = importlib.import_module("register_tdx_day")
+    seen = datetime(2025, 8, 7, 12, tzinfo=UTC)
+    day = seen.date()
+    code = "999991.SH"
+    price = Decimal(5)
+    bar = DailyBar(code, day, "none", price, price, price, price, None, price, price, None)
+    digest = "a" * 64
+    with pg_engine.connect() as aborted:
+        xid = aborted.exec_driver_sql("select pg_current_xact_id()::text").scalar_one()
+        aborted.rollback()
+    with pg_engine.connect() as conn:
+        # The test database is disposable; connection close rolls back all grants and fixtures.
+        conn.exec_driver_sql("""
+            DO $$ BEGIN
+              IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='aia_ingest') THEN
+                CREATE ROLE aia_ingest;
+              END IF;
+            END $$""")
+        conn.exec_driver_sql("GRANT USAGE ON SCHEMA market TO aia_ingest")
+        conn.exec_driver_sql("GRANT SELECT ON ALL TABLES IN SCHEMA market TO aia_ingest")
+        conn.exec_driver_sql("GRANT INSERT,DELETE ON market.daily_bars TO aia_ingest")
+        conn.exec_driver_sql(
+            "INSERT INTO market.trading_calendar(date,is_open) VALUES (%s,true)", (day,)
+        )
+        seed_security(conn, code, "stock")
+        seed_security(conn, "999992.SH", "stock")
+        conn.execute(insert(daily_bars).values(
+            code="999992.SH", trade_date=day, adj_type="none", source="mairui",
+            source_licence_id=UUID(int=752), close=price,
+        ))
+        conn.exec_driver_sql("SET LOCAL ROLE aia_ingest")
+        register.append_event(tmp_path, day, [], {
+            "snapshot": digest, "day": str(day), "listed": register.stable_hash([code]),
+            "owned": {}, "preserved_owned": {}, "first_seen": seen.isoformat(),
+            "action": "apply", "verified": False, "xid": xid, "db": register.tx_scope(conn),
+        })
+        for mode in ("preview", "recover"):
+            with pytest.raises(register.ref.Refused, match="owned_intersection"):
+                register.register(conn, {code: bar}, day=day, digest=digest, directory=tmp_path,
+                                  mode=mode, expected=1, original=0)
+        assert len(register.journal(tmp_path, day)) == 1
+        assert conn.exec_driver_sql("SELECT count(*) FROM market.daily_bars").scalar_one() == 1
+
+
 def test_index_projection_cannot_be_mixed_into_tdx_withdrawal(pg_url: str) -> None:
     engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
     try:
