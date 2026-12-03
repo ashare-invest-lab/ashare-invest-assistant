@@ -290,7 +290,8 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const refresh = vi.spyOn(api, 'refreshCells');
 
     // 逐次让 React 提交缓存更新，保留同一个尚未提交的 AG Grid 异步批次。
-    vi.useFakeTimers();
+    // 只控制批处理的定时器，让 304 请求沿真实的异步调度完成。
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const tick = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(2); }); };
     const latest = '2026-11-02T10:30:55+08:00';
     act(() => watch.quote('2026-11-02T10:30:52+08:00', { id: target, price: '46' }));
