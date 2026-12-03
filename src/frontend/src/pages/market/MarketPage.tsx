@@ -8,7 +8,7 @@ import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
 import type { SectorFlow, SectorKind } from '../../api/marketTypes';
 import type { MarketOverview } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
-import { GAP_REASON, INDUSTRY_TAXONOMY, REGIME, SESSION } from '../../i18n/labels';
+import { GAP_REASON, INDUSTRY_TAXONOMY, PROVIDER, REGIME, SESSION } from '../../i18n/labels';
 import { fmtAmount, fmtClock, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
 import { MarketBasis } from './MarketBasis';
@@ -197,18 +197,27 @@ function RegimePanel({ m }: { m: MarketOverview }) {
   );
 }
 
-/** 契约 v0.2.7 §7.3 /market/sector-flows：行业/概念涨跌与主力资金（盘后数据，上一交易日；不轮询） */
+/** 契约 v0.2.7 §7.3 /market/sector-flows：行业/概念涨跌与板块资金（盘后数据，不轮询） */
 function SectorPanel() {
   const [kind, setKind] = useState<SectorKind>('industry');
   const q = useSectorFlows(kind);
-  const maxAbs = Math.max(1, ...(q.data?.items ?? []).map((x) => Math.abs(Number(x.main_net ?? 0))));
+  const items = q.data?.items ?? [];
+  const usesNetInflow = items.some((x) => x.net_inflow !== undefined) && items.every((x) => x.main_net === null);
+  const flowField: 'net_inflow' | 'main_net' = usesNetInflow ? 'net_inflow' : 'main_net';
+  const hasReceiptTime = items.some((x) => Boolean(x.received_at));
+  const maxAbs = Math.max(1, ...items.map((x) => Math.abs(Number(x[flowField] ?? 0))));
   const cols: ColumnsType<SectorFlow> = [
     { title: '#', key: 'rank', width: 40, render: (_v, _r, i) => <span className="mono muted">{i + 1}</span> },
-    { title: kind === 'industry' ? '行业' : '概念', dataIndex: 'name', width: 170 },
+    {
+      title: kind === 'industry' ? '行业' : '概念', dataIndex: 'name', width: 170,
+      render: (name: string, r) => (kind === 'concept'
+        ? <>{name} <span className="muted small mono">{r.sector_code}</span></>
+        : name),
+    },
     { title: '涨跌幅', dataIndex: 'change_pct', width: 90, align: 'right', render: (v: string | null) => <span className={`mono ${pctClass(v)}`}>{v === null ? '—' : `${signed(v)}%`}</span> },
     {
-      title: '主力净流入', dataIndex: 'main_net', render: (v: string | null) => {
-        if (v === null) return <span className="muted">—</span>;
+      title: usesNetInflow ? '净流入' : '主力净流入', dataIndex: flowField, render: (v: string | null | undefined) => {
+        if (v === null || v === undefined) return <span className="muted">—</span>;
         const n = Number(v);
         return (
           <span className="flow-cell">
@@ -227,14 +236,24 @@ function SectorPanel() {
         </Link>
       ) : <span className="muted">—</span>),
     },
+    ...(hasReceiptTime ? [{
+      title: '实收 / 修订', key: 'received_at', width: 160,
+      render: (_v: unknown, r: SectorFlow) => (r.received_at
+        ? <span className="mono small">{r.is_revision ? '修订' : '实收'} {fmtTime(r.received_at)}</span>
+        : <span className="muted">—</span>),
+    }] : []),
   ];
+  const sourceNote = q.data?.sources.length
+    ? ` · 本人许可（${q.data.sources.map((s) => `${labelOf(PROVIDER, s.provider) ?? s.provider}${s.endpoint ? ` ${s.endpoint}` : ''}`).join('、')}）`
+    : '';
+  const queryNote = q.data?.query_as_of ? ` · 查询截至 ${fmtTime(q.data.query_as_of)}` : '';
   return (
     <section className="panel sector-panel" data-testid="sector-panel">
       <div className="panel-head">
         <span className="panel-title">板块资金</span>
         <Segmented size="small" value={kind} onChange={(v) => setKind(v as SectorKind)} options={[{ value: 'industry', label: '行业' }, { value: 'concept', label: '概念' }]} />
         <span className="muted small" data-testid="sector-meta">
-          按主力净流入排序 · 盘后数据{q.data ? `（${q.data.trade_date ?? '交易日期暂不可用'}${q.data.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, q.data.taxonomy) ?? '未知')}` : ''}）` : ''}
+          {usesNetInflow ? '按流入资金排序' : '按主力净流入排序'} · 盘后数据{q.data ? `（${q.data.trade_date ?? '交易日期暂不可用'}${q.data.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, q.data.taxonomy) ?? '未知')}` : ''}）` : ''}{sourceNote}{queryNote}
         </span>
         <span className="spacer" />
         {q.data ? <DataStatusTag status={q.data.data_status} asOf={q.data.data_as_of} gaps={q.data.gaps} /> : null}
