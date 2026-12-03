@@ -190,7 +190,6 @@ tests:
   - {"file": "tests/backend/unit/test_tb143_multi_source_pg.py", "group": "serial_pg", "keywords": ["offline_schema->pg_conn->pg_url", "psycopg", "docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_register_minutes.py", "group": "parallel", "keywords": ["tmp_path", "optional local PyArrow", "no database"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb143_register_minutes_pg.py", "group": "serial_pg", "keywords": ["catalog_url->pg_url", "psycopg", "isolated database"], "unverified": false}
-    - {"file": "tests/backend/unit/test_tdx_day_receipt_pg.py", "group": "serial_pg", "keywords": ["pg_url", "PostgreSQL transaction outcome"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb163r2_bj_gate.py", "group": "parallel", "keywords": ["Mock/monkeypatch", "confirm_bj_offline_volume_units and upsert gate", "no database connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb163r_trade_date_and_decimal.py", "group": "parallel", "keywords": ["pure _trade_date and confirm precision", "synthetic fixtures", "no database connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb195_intraday_field_fixtures.py", "group": "parallel", "keywords": ["read-only synthetic JSON and Pydantic models", "no network, PG, Redis or Docker"], "unverified": false}
@@ -202,6 +201,7 @@ tests:
   - {"file": "tests/backend/unit/test_tb200c_restrictions_contract.py", "group": "parallel", "keywords": ["synthetic rows and fake connection", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb228_consistency.py", "group": "parallel", "keywords": ["pure functions on synthetic gaps and datetimes", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb207_tracking_available_at.py", "group": "parallel", "keywords": ["synthetic tracking inputs", "no network, PG, Redis or Docker"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tdx_day_receipt_pg.py", "group": "serial_pg", "keywords": ["pg_url", "PostgreSQL transaction outcome"], "unverified": false}
   - {"file": "tests/backend/unit/test_tdx_import_offline.py", "group": "parallel", "keywords": ["DbDeps fake", "deny_network monkeypatch", "tmp_path"], "unverified": false}
   - {"file": "tests/backend/unit/test_tdx_local_offline_s2.py", "group": "parallel", "keywords": ["deny_network monkeypatch", "tmp_path files and audit directories"], "unverified": false}
   - {"file": "tests/backend/unit/test_to63_gate_missing_apply_t_t44.py", "group": "serial_pg", "keywords": ["subprocess psql/apply-roles", "PGHOST", "real PG", "shared template connections"], "unverified": false}
