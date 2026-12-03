@@ -183,7 +183,14 @@ export interface SuggestionSummary {
   top_score: number | null;
 }
 /** 价格/时点存在时保留行情；缺少前收或成交额不应丢弃整条行情。 */
-export interface TerminalQuote { price: Decimal; change_pct: Decimal | null; amount: Decimal | null; t: DateTime }
+export interface TerminalQuote {
+  price: Decimal;
+  change_pct: Decimal | null;
+  amount: Decimal | null;
+  t: DateTime;
+  closing_snapshot_at?: DateTime;
+  formal_close_at?: DateTime;
+}
 export interface TerminalHolding {
   qty: Decimal;
   sellable_qty: Decimal;

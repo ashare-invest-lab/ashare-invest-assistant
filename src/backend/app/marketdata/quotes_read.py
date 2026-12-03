@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from pydantic import Field
 from sqlalchemy import Connection, Row, select
 
 from app.common.errors import AppError, ErrorCode
@@ -29,6 +30,8 @@ class QuoteItem(Shape):
     volume: DecimalText | None = None
     amount: DecimalText | None = None
     t: str | None = None
+    closing_snapshot_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    formal_close_at: dt.datetime | None = Field(default=None, exclude=True)
     data_status: DataStatus
     data_as_of: str | None = None
     gaps: list[Gap]
@@ -182,20 +185,27 @@ def _bulk_receipts(
     return result
 
 
-def _is_post_close_snapshot(
+def _matching_bulk_receipt(
     snapshot: Row[*tuple[Any, ...]], receipts: Sequence[Row[*tuple[Any, ...]]],
+) -> Row[*tuple[Any, ...]] | None:
+    if not _is_bulk_snapshot(snapshot):
+        return None
+    day = snapshot.ts.astimezone(BEIJING).date()
+    # A reservation ID may recur. Match the attempt that actually observed this row.
+    for receipt in receipts:
+        requested = receipt.requested_at.astimezone(BEIJING)
+        if requested.date() == day and requested <= snapshot.fetched_at <= receipt.finished_at:
+            return receipt
+    return None
+
+
+def _is_post_close_snapshot(
+    stamp: dt.datetime, receipt: Row[*tuple[Any, ...]] | None,
 ) -> bool:
-    stamp: dt.datetime = snapshot.ts.astimezone(BEIJING)
-    if _is_bulk_snapshot(snapshot):
-        # A reservation ID may recur. Match the attempt that actually observed this row.
-        for receipt in receipts:
-            requested: dt.datetime = receipt.requested_at.astimezone(BEIJING)
-            if (
-                requested.date() == stamp.date()
-                and requested <= snapshot.fetched_at <= receipt.finished_at
-            ):
-                requester: str = receipt.requester
-                return requester == "market.close" or requested.time() >= MARKET_CLOSE
+    if receipt is not None:
+        requester: str = receipt.requester
+        requested: dt.datetime = receipt.requested_at.astimezone(BEIJING)
+        return requester == "market.close" or requested.time() >= MARKET_CLOSE
     return stamp.time() > MARKET_CLOSE
 
 
@@ -244,14 +254,17 @@ def read_quotes(
     fresh_day = _fresh_close_day(conn, now) if closes else None
     reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
     message = "本人行情缓存尚无可用读取源" if licence is not None else "本人数据证书不可用"
+    local_now = now.astimezone(BEIJING)
     items: list[QuoteItem] = []
     for code in codes:
         realtime_row = realtime.get(code)
         row = closes.get(code)
         post_close = expired = False
+        receipt = None
         if realtime_row is not None:
+            receipt = _matching_bulk_receipt(realtime_row, receipts.get(realtime_row.batch_id, ()))
             post_close = _is_post_close_snapshot(
-                realtime_row, receipts.get(realtime_row.batch_id, ()),
+                realtime_row.ts.astimezone(BEIJING), receipt,
             )
             expired = (now - realtime_row.ts).total_seconds() > stale_threshold_s
             if row is not None and _formal_close_supersedes(
@@ -295,11 +308,17 @@ def read_quotes(
             item.data_status = DataStatus.STALE if expired or post_close else DataStatus.FRESH
             item.gaps = []
             if post_close:
-                observed = realtime_row.ts.astimezone(BEIJING)
+                observed: dt.datetime = realtime_row.ts.astimezone(BEIJING)
+                if receipt is not None and observed.time() >= MARKET_CLOSE:
+                    item.closing_snapshot_at = observed
+                pending = (
+                    item.closing_snapshot_at is not None and observed.date() == local_now.date()
+                )
+                label = "盘后报价／待日线终值" if pending else "盘后快照"
                 item.gaps.append(Gap(
-                    key="quotes.after_hours_snapshot",
+                    key="quotes.close_pending" if pending else "quotes.after_hours_snapshot",
                     reason=GapReason.NOT_YET_PUBLISHED,
-                    message=f"盘后快照 {observed:%Y-%m-%d %H:%M:%S}（北京时间）",
+                    message=f"{label} {observed:%Y-%m-%d %H:%M:%S}（北京时间）",
                 ))
         elif row is not None:
             item.price = format(
@@ -307,7 +326,8 @@ def read_quotes(
             )
             if row.pre_close is not None and row.pre_close > 0:
                 item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
-            item.t = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING).isoformat()
+            item.formal_close_at = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING)
+            item.t = item.formal_close_at.isoformat()
             item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
             item.amount = None if row.amount is None else format(row.amount, "f")
