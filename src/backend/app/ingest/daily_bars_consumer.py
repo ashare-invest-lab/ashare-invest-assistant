@@ -1708,6 +1708,8 @@ def tick(
         for item, scope in scoped:
             if not scope and not allow_history:
                 continue
+            if watchlist_history.is_watchlist(item) and not scan_watchlist:
+                continue  # watchlist intents are consumed only by the isolated entry
             if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
                 continue
             if "multiday" in item["stats"] and (
