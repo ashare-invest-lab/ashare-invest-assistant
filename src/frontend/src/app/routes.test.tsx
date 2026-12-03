@@ -6,6 +6,8 @@ import { PLACEHOLDERS, routes } from './routes';
 import { preloadRoutes } from '../test/preloadRoutes';
 import { DISCLAIMER_TEXT } from '../components/RiskDisclosure';
 import { REPORT_DATE, SUGGESTIONS } from '../mocks/fixtures';
+import { http, HttpResponse } from 'msw';
+import { server } from '../mocks/server';
 
 // 页面模块的冷加载放在等待窗口之外（评审 b23401a N8）
 beforeAll(() => preloadRoutes(routes), 30_000);
@@ -44,6 +46,18 @@ describe('路由与页面（MSW 示例数据）', () => {
     expect(screen.getByRole('button', { name: /恢复默认布局/ })).toBeInTheDocument();
     expect(await screen.findByTestId('quote-head')).toBeInTheDocument();
     expect(await screen.findByTestId('consensus-bar')).toBeInTheDocument();
+  });
+
+  it('空策略矩阵只描述本卡，原有生成说明仍可读', async () => {
+    const sg = SUGGESTIONS.find(s => s.consensus.status === 'none')!;
+    const text = '生成时已核实没有启用的策略实例。';
+    server.use(http.get('/api/v1/suggestions/:id', () => HttpResponse.json({
+      ...sg, explanation: { source: 'template', text, llm_call_id: null },
+    })));
+    renderAt(`/suggestions/${sg.id}`);
+    const page = within(await screen.findByTestId('suggestion-detail'));
+    expect(page.getByText('本卡暂无策略结论')).toBeInTheDocument();
+    expect(page.getByTestId('sg-explanation')).toHaveTextContent(text);
   });
 
   it('候选信号卡详情：分歧提示、并列策略卡、不可执行原因与解除条件', async () => {

@@ -5,7 +5,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router';
 import type { TerminalResponse } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
-import { SIGNAL_EVENTS, TERMINAL_ACCOUNT, TERMINAL_ROWS } from '../../mocks/fixtures';
+import { SIGNAL_EVENTS, SUGGESTIONS, TERMINAL_ACCOUNT, TERMINAL_ROWS } from '../../mocks/fixtures';
 import { errorBody } from '../../mocks/handlerUtils';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
@@ -37,6 +37,24 @@ function renderTerminal() {
 }
 
 describe('T-F51 交易终端', () => {
+  it('按证券区分无卡、卡内无结论和已有策略动作', async () => {
+    const first = rows[0].suggestion!;
+    const summary = { ...first, actions: [], consensus: 'none' };
+    const card = { ...SUGGESTIONS.find(s => s.id === first.id)!, strategies: [],
+      consensus: { status: 'none', actions: {} } };
+    const missing = { ...TERMINAL_ROWS[2], suggestion: null };
+    server.use(
+      http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
+        rows: [{ ...rows[0], suggestion: summary }, rows[1], missing] })),
+      http.get('/api/v1/suggestions/:id', () => HttpResponse.json(card)),
+    );
+    renderTerminal();
+    const watch = within(await screen.findByTestId('watch-table'));
+    expect(await watch.findByText('本卡暂无策略结论')).toBeInTheDocument();
+    expect(watch.getByText('暂无候选信号卡')).toBeInTheDocument();
+    expect(watch.getAllByText(rows[1].suggestion!.actions[0].strategy_name.slice(0, 2)).length).toBeGreaterThan(0);
+    expect(await screen.findByTestId('consensus-bar')).toHaveTextContent('本卡暂无策略结论');
+  });
   it('账户金额未知时保留缺因与行情，券商余额参考明确标示', async () => {
     const reason = '最新成交未提供末余额，较早的现金不能代表成交后资金。';
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
