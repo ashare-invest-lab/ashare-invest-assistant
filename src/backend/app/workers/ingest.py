@@ -272,6 +272,14 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_verify(shared_engine, client)
                     except Exception:  # noqa: BLE001 - keep heartbeat running
                         logging.warning("verify_licence tick failed")
+                    if core is not None:
+                        from app.ingest.personal_minute_close import tick as tick_minutes
+
+                        try:
+                            tick_minutes(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
+                        except Exception as exc:  # noqa: BLE001 - keep other routine work alive
+                            logging.warning("personal close minute tick failed: %s",
+                                            type(exc).__name__)
                 run_daily_bars(shared_engine)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")

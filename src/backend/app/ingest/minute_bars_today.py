@@ -237,6 +237,36 @@ def backfill_today(
 ) -> TodayResult:
     if dry_run:
         return parse_today(code, day, [] if body is None else body)
+    response = fetch_today(code, day, live=live, max_calls=max_calls)
+    if live is None:
+        raise DailyHaltError("minute-bars today requires controlled egress and a source licence ID")
+    if response.signal is not Signal.OK:
+        raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
+    if response.status != 200:
+        raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
+    fetched_at = live.clock()
+    parsed = parse_today(code, day, response.body)
+    if not parsed.bars:
+        return parsed
+    try:
+        with live.engine.begin() as conn:
+            written = _write_bars(
+                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at
+            )
+    except (DailyHaltError, SQLAlchemyError) as exc:
+        received = len(parsed.bars) + parsed.rejected
+        reason = str(exc) if isinstance(exc, DailyHaltError) else type(exc).__name__
+        raise DailyHaltError(
+            f"minute-bars today write failed: received={received} reason={reason}"
+        ) from None
+    return replace(parsed, written=written)
+
+
+def fetch_today(
+    code: str, day: dt.date, *, live: TodayEgress | None, max_calls: int,
+    before_send: Callable[[], None] | None = None,
+) -> egress.EgressResult:
+    """Send at most once through the existing shared egress; a reservation may veto the wire."""
     if type(max_calls) is not int or max_calls not in LIVE_CALL_BUDGETS:
         raise DailyHaltError("minute-bars today requires an explicit max_calls of 1–5")
     path = today_path(code)
@@ -260,6 +290,11 @@ def backfill_today(
         _check_db_egress(live, clock())
         check_today_date(day, clock())
 
+    def at_wire() -> None:
+        check_egress()
+        if before_send is not None:
+            before_send()
+
     check_today_date(day, clock())
     check_egress()
     try:
@@ -268,7 +303,7 @@ def backfill_today(
         raise DailyHaltError("minute-bars today credential unavailable") from None
     try:
         # This single-symbol entry has exactly one send site and no retry.
-        response = egress.mairui_get(
+        return egress.mairui_get(
             lease=live.lease,
             core=live.core,
             engine=live.engine,
@@ -282,27 +317,7 @@ def backfill_today(
             halt=halt,
             decimal=True,
             preflight=check_egress,
-            before_send=check_egress,
+            before_send=at_wire,
         )
     finally:
         secret = ""
-    if response.signal is not Signal.OK:
-        raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
-    if response.status != 200:
-        raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
-    fetched_at = clock()
-    parsed = parse_today(code, day, response.body)
-    if not parsed.bars:
-        return parsed
-    try:
-        with live.engine.begin() as conn:
-            written = _write_bars(
-                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at
-            )
-    except (DailyHaltError, SQLAlchemyError) as exc:
-        received = len(parsed.bars) + parsed.rejected
-        reason = str(exc) if isinstance(exc, DailyHaltError) else type(exc).__name__
-        raise DailyHaltError(
-            f"minute-bars today write failed: received={received} reason={reason}"
-        ) from None
-    return replace(parsed, written=written)

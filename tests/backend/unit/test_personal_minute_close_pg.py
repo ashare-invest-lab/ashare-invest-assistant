@@ -1,0 +1,338 @@
+"""Exercise a regular ingest heartbeat with a disposable database and a fictional wire."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from app.config import Settings
+from app.db.tables.accounts import accounts, holdings, opening_positions
+from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import (
+    minute_bars,
+    minute_opening_auctions,
+    securities,
+    trading_calendar,
+)
+from app.db.tables.ops import ingest_request_log
+from app.db.tables.realtime import pipeline_runs
+from app.db.tables.research import watchlist_items
+from app.db.tables.users import users
+from app.ingest import daily_lists, egress, runtime, verify_licence
+from app.ingest import minute_bars_today as today
+from app.ingest import personal_minute_close as close
+from app.ingest.core import IngestCore
+from app.ingest.daily_bars_plan import BEIJING
+from app.ingest.minute_bars_history import expected_slots
+from app.workers import ingest
+from sqlalchemy import Engine, func, insert, select, update
+
+from tests.backend.unit.test_minute_bars_today import (
+    _MAIRUI_GET,
+    DAY,
+    LICENCE,
+    ROW,
+    USER,
+    block_live_io,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+from .test_daily_bars_grant_and_trade_date_t_t73b import _forge_root_readonly
+
+NOW = dt.datetime.combine(DAY, dt.time(17, 51), BEIJING)
+PUBLIC, OWNED, PENDING = ("600001.SH", "600002.SH", "600003.SH")
+
+
+def seed(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            insert(users).values(
+                id=USER,
+                username="minute_fixture",
+                password_hash="unused",
+                role="user",
+                status="approved",
+            )
+        )
+        conn.execute(
+            insert(user_data_licences).values(
+                id=LICENCE,
+                user_id=USER,
+                status="active",
+                tier="free",
+                seal_key_version=1,
+                ciphertext=b"",
+                licence_hmac=LICENCE.bytes,
+            )
+        )
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        account = conn.scalar(
+            insert(accounts)
+            .values(user_id=USER, name="fixture")
+            .returning(accounts.c.id)
+        )
+        conn.execute(
+            insert(opening_positions).values(
+                account_id=account, security_code=PUBLIC, quantity=1, as_of_date=DAY
+            )
+        )
+        conn.execute(
+            insert(holdings).values(
+                account_id=account, security_code=PUBLIC, quantity=1
+            )
+        )
+        for code in (PUBLIC, OWNED, PENDING):
+            conn.execute(
+                insert(securities).values(
+                    code=code,
+                    type="stock",
+                    name="fixture",
+                    exchange="SH",
+                    listing_status="listed",
+                )
+            )
+            if code != PUBLIC:
+                conn.execute(
+                    insert(watchlist_items).values(user_id=USER, security_code=code)
+                )
+        for code, source, licence in (
+            (PUBLIC, "tdx_local", None),
+            (OWNED, "mairui", LICENCE),
+        ):
+            conn.execute(
+                insert(minute_bars),
+                [
+                    {
+                        "code": code,
+                        "source": source,
+                        "source_licence_id": licence,
+                        "ts": ts,
+                        "fetched_at": NOW,
+                        "is_final": False,
+                        "revision": 0,
+                        "open": 10,
+                        "low": 9,
+                        "high": 11,
+                        "close": 10,
+                        "amount": 100,
+                        "volume": 10,
+                    }
+                    for ts in expected_slots(DAY)
+                ],
+            )
+
+
+def heartbeat(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    *,
+    authorized=True,
+    at=NOW,
+    cap=2,
+    before_wire=None,
+    receipt_path=None,
+) -> list[str]:
+    block_live_io(monkeypatch, tmp_path)
+    grant = close.Grant(USER, LICENCE, cap, "synthetic-proof")
+    if receipt_path is None:
+        monkeypatch.setattr(close, "_grant", lambda now: grant if authorized else None)
+    else:
+        monkeypatch.setattr(close, "RECEIPT", receipt_path)
+    monkeypatch.setattr(close, "verification_is_offline", lambda: False)
+    core = IngestCore(cfg=Settings().business.ingest.licences, engine=engine)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: core)
+    monkeypatch.setattr(runtime, "tick_ingest_core", Mock())
+    monkeypatch.setattr(ingest, "tick_realtime_quotes", Mock())
+    monkeypatch.setattr(verify_licence, "tick", Mock())
+    monkeypatch.setattr(daily_lists, "tick", Mock())
+    monkeypatch.setattr(daily_lists, "credential", lambda *args: "")
+    redis = Mock()
+    redis.exists.return_value = False
+    monkeypatch.setattr(ingest.redis.Redis, "from_url", lambda *a, **kw: redis)
+    monkeypatch.setattr(
+        ingest,
+        "dt",
+        SimpleNamespace(
+            UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: at.astimezone(tz))
+        ),
+    )
+    sends = []
+
+    monkeypatch.setattr(egress, "_operator_redis", lambda *args: redis)
+
+    def fake_wire(path, _secret, _query, *, decimal):
+        assert decimal
+        sends.append(path)
+        if path == today.today_path(PENDING):
+            raise egress.WireNetworkError("simulated_lost_response")
+        rows = [dict(ROW, t=ts.isoformat()) for ts in expected_slots(DAY)]
+        rows.append(
+            dict(ROW, t=dt.datetime.combine(DAY, dt.time(9, 30), BEIJING).isoformat())
+        )
+        return 200, rows
+
+    def send(**kw):
+        assert (
+            kw["priority"].name == "P1"
+            and kw["licence_id"] == LICENCE
+            and kw["user_id"] == USER
+        )
+        assert kw["core"] is core and kw["lease"].held
+        if before_wire:
+            before_wire()
+        return _MAIRUI_GET(**kw, transport=fake_wire)
+
+    monkeypatch.setattr(egress, "mairui_get", send)
+    settings = SimpleNamespace(
+        redis_url="redis://fixture",
+        ingest_heartbeat_key="hb",
+        ingest_paused_key="pause",
+        health_check_timeout_s=1,
+        daily_bars_source="off",
+        business=SimpleNamespace(
+            ingest=SimpleNamespace(heartbeat=SimpleNamespace(ttl_s=60))
+        ),
+    )
+    ingest.write_heartbeat(settings)
+    return sends
+
+
+def verify(engine: Engine) -> None:
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(
+                ingest_request_log.c.status,
+                ingest_request_log.c.http_status,
+                ingest_request_log.c.finished_at,
+            ).where(ingest_request_log.c.requester == close.REQUESTER)
+        ).all()
+        assert sorted(
+            (r.status, r.http_status or 0, bool(r.finished_at)) for r in rows
+        ) == [("done", 200, True), ("queued", 0, False)]
+        for code, expected in ((PUBLIC, 240), (OWNED, 240), (PENDING, 0)):
+            assert (
+                conn.scalar(
+                    select(func.count())
+                    .select_from(minute_bars)
+                    .where(
+                        minute_bars.c.code == code,
+                        minute_bars.c.source == "mairui",
+                        minute_bars.c.source_licence_id == LICENCE,
+                        minute_bars.c.is_final.is_(False),
+                        minute_bars.c.fetched_at == NOW,
+                    )
+                )
+                == expected
+            )
+        assert (
+            conn.scalar(select(func.count()).select_from(minute_opening_auctions)) == 1
+        )
+
+
+def test_natural_and_reentry(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    for params in (
+        {"authorized": False},
+        {"at": NOW.replace(hour=17, minute=30)},
+        {"at": NOW.replace(hour=18, minute=0)},
+    ):
+        assert heartbeat(engine, monkeypatch, tmp_path, **params) == []
+
+    with engine.begin() as conn:
+        run = conn.scalar(insert(pipeline_runs).values(kind="daily_batch", run_date=DAY,
+            status="running", stats={}).returning(pipeline_runs.c.id))
+        item = conn.scalar(insert(outbox).values(pipeline_run_id=run, kind="mairui_daily_bars",
+            user_id=USER, trade_date=DAY, batch_kind="daily", batch_seq=0, created_at=NOW,
+            source_licence_id=LICENCE, receipt_id=LICENCE, receipt_digest="0"*64, status="pending",
+            idempotency_key=f"{USER}:{DAY}:None:daily:0").returning(outbox.c.id))
+    assert heartbeat(engine, monkeypatch, tmp_path) == []
+    with engine.begin() as conn:
+        row = update(outbox).where(outbox.c.id == item)
+        conn.execute(row.values(status="running", attempted_at=NOW))
+        assert close._routine_due(conn, DAY)
+        conn.execute(row.values(status="done", finished_at=NOW))
+        assert not close._routine_due(conn, DAY)
+        req = conn.scalar(insert(ingest_request_log).values(requester="ingest", priority="P1",
+            endpoint_key="daily_bars.history", dedup_key=f"transport:{item}:0:test", licence_id=LICENCE,
+            status="failed", requested_at=NOW, finished_at=NOW).returning(ingest_request_log.c.id))
+        assert close._routine_due(conn, DAY)
+        conn.execute(update(ingest_request_log).where(ingest_request_log.c.id==req)
+                     .values(status="done", http_status=200))
+        assert not close._routine_due(conn, DAY)
+    # The only membership for PUBLIC is its holding. Revoke it after selection
+    # and before the shared sender's final gate, then restore the test fixture.
+    def position(quantity: int) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                update(holdings)
+                .where(holdings.c.security_code == PUBLIC)
+                .values(quantity=quantity)
+            )
+
+    assert (
+        heartbeat(engine, monkeypatch, tmp_path, before_wire=lambda: position(0)) == []
+    )
+    position(1)
+    assert heartbeat(engine, monkeypatch, tmp_path) == [today.today_path(PUBLIC)]
+    assert heartbeat(engine, monkeypatch, tmp_path, cap=1) == []
+    assert heartbeat(engine, monkeypatch, tmp_path) == [today.today_path(PENDING)]
+    for _ in range(2):
+        assert heartbeat(engine, monkeypatch, tmp_path) == []
+    verify(engine)
+
+
+def test_close_grid_quarantines_conflicts_and_preserves_auction() -> None:
+    stamp = expected_slots(DAY)[0]
+    base = dict(ROW, t=stamp.isoformat())
+    auction = dict(ROW, t=stamp.replace(hour=9, minute=30).isoformat())
+    bars, rejected = close._strict(
+        PUBLIC,
+        DAY,
+        [
+            base,
+            base,
+            auction,
+            dict(base, c=11),
+            dict(base, t=stamp.replace(second=1).isoformat()),
+        ],
+    )
+    assert [b.ts.time() for b in bars] == [dt.time(9, 30)]
+    assert rejected == 2
+
+
+def test_heartbeat_requires_current_quota_receipt(request, monkeypatch, tmp_path) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    receipt = tmp_path / "personal-minute-close.json"
+    grant = {
+        "kind": close.REQUESTER,
+        "endpoint": close.ENDPOINT,
+        "user_id": str(USER),
+        "licence_id": str(LICENCE),
+        "not_before": NOW.isoformat(),
+        "expires_at": NOW.isoformat(),
+        "quota_basis": "rate_only",
+        "quota_reference": "fictional-budget",
+        "max_calls_per_licence_day": 1,
+    }
+
+    def run() -> list[str]:
+        return heartbeat(engine, monkeypatch, tmp_path, receipt_path=receipt)
+
+    receipt.write_text(json.dumps(grant))
+    _forge_root_readonly(monkeypatch, receipt)
+    assert run() == []  # Exclusive expiry is the heartbeat instant.
+    grant["expires_at"] = (NOW + dt.timedelta(minutes=1)).isoformat()
+    receipt.write_text(json.dumps(grant))
+    assert run() == [today.today_path(PUBLIC)]
+    assert run() == []  # The same licence-day budget is spent after restart.
