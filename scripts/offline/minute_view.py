@@ -6,6 +6,8 @@ import datetime as dt
 import json
 import re
 import sys
+from functools import cache
+from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -15,8 +17,25 @@ from app.marketdata import offline_minutes as reader  # noqa: E402
 
 HF = "hf-1min/checked-v1/catalog.csv"
 TDX = "tdx-min/checked-v1/batches/2026-08-07_2026-12-02/minute_file_catalog.csv"
-SOURCES = {"hf_1min": "HF", "tdx_local": "通达信"}
+SOURCES = {"hf_1min": "HF", "tdx_local": "通达信", "tdx_5m_reference": "通达信 5 分钟价格参考"}
 LABELS = reader._LABELS
+
+
+@cache
+def _five():
+    """Load only the sibling of this trusted script, including under Python -P."""
+    file = Path(__file__).resolve().with_name("tdx_price_reference.py")
+    try:
+        if file.resolve(strict=True) != file or not file.is_file():
+            raise reader.MinuteReadError("reference_invalid")
+        spec = spec_from_file_location("tdx_price_reference", file)
+        if spec is None or spec.loader is None:
+            raise reader.MinuteReadError("reference_invalid")
+        module = module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except (ImportError, OSError, SyntaxError, RuntimeError):
+        raise reader.MinuteReadError("reference_invalid") from None
 
 
 def load(root, hf_sha, tdx_sha):
@@ -30,7 +49,7 @@ def load(root, hf_sha, tdx_sha):
     return tuple(entries)
 
 
-def query(root, entries, code, day):
+def query(root, entries, code, day, reference=None):
     code = code.strip().upper()
     if re.fullmatch(r"[0-9]{6}", code):
         markets = [m for m, p in reader.PREFIXES.items() if code[:3] in p]
@@ -42,10 +61,19 @@ def query(root, entries, code, day):
         date = dt.date.fromisoformat(day)
     except ValueError:
         raise reader.MinuteReadError("query_invalid") from None
-    return reader._local_day(root, entries, code, date)
+    result = reader._local_day(root, entries, code, date)
+    if reference is not None and (code, date) in reference:
+        if (result.expected_source != "tdx_local" or result.source or result.bars
+                or result.state != "missing"
+                or any(e.source == "tdx_local" and e.code == code for e in entries)):
+            raise reader.MinuteReadError("catalog_overlap")
+        return _five().lookup(reference, code, date)
+    return result
 
 
 def notes(result):
+    if result.source == "tdx_5m_reference":
+        return "1 分钟文件因量额异常隔离。仅供查看 5 分钟原价，已核对同源日线及分钟聚合，不能用于策略。"
     bars = result.bars
     if not bars:
         return "该日未找到分钟记录，无法判断是否开市或停牌。"
@@ -57,11 +85,11 @@ def notes(result):
     return "，".join([*flags, "成交未核实。"]) if flags else ""
 
 
-def segments(points):
+def segments(points, step=1):
     """Minute-end labels keep both the midday and missing-minute gaps."""
     group = []
     for minute in sorted(points):
-        if group and minute != group[-1] + 1:
+        if group and minute != group[-1] + step:
             yield group
             group = []
         group.append(minute)
@@ -75,6 +103,7 @@ def label(minute):
 
 def error_message(exc):
     messages = {
+        "reference_invalid": "5 分钟参考快照校验失败，未加载。",
         "query_invalid": "请输入沪深六位股票代码和有效日期 YYYY-MM-DD。",
         "reader_unavailable": "本机缺少 PyArrow，无法读取分钟文件。",
         "file_unavailable": "未找到或无法读取本机文件，请检查数据目录。",
@@ -126,6 +155,7 @@ def show(args, entries):
     scroll.pack(side="right", fill="y")
     grid.pack(fill="both", expand=True)
     points = {}
+    labels = LABELS
 
     def x(n):
         return 80 + (plot.winfo_width() - 120) * (n - 571) / 329
@@ -150,9 +180,9 @@ def show(args, entries):
             price = lo + i*(hi-lo)/4
             plot.create_line(x(571), y(price), x(900), y(price), fill="#e3e9ef")
             plot.create_text(72, y(price), text=f"{price:.3f}", anchor="e")
-        for n in (571, 690, 781, 900):
+        for n in (labels[0], 690, labels[len(labels)//2], 900):
             plot.create_text(x(n), bottom+14, text=label(n))
-        for group in segments(points):
+        for group in segments(points, labels[1]-labels[0]):
             xy = [(x(n), y(points[n].close)) for n in group]
             if len(group) == 1:
                 a, b = xy[0]
@@ -166,28 +196,30 @@ def show(args, entries):
     def choose(event):
         if not points or x(690) < event.x < x(781):
             return
-        item = str(min(LABELS, key=lambda n: abs(x(n)-event.x)))
+        item = str(min(labels, key=lambda n: abs(x(n)-event.x)))
         grid.selection_set(item)
         grid.see(item)
 
     def view(step=0):
+        nonlocal labels
         points.clear()
         grid.delete(*grid.get_children())
         hint.set("")
         try:
             if step:
                 day.set((dt.date.fromisoformat(day.get()) + dt.timedelta(days=step)).isoformat())
-            result = query(args.root, entries, code.get(), day.get())
+            result = query(args.root, entries, code.get(), day.get(), args.reference)
         except (ValueError, OverflowError) as exc:
             status.set(error_message(exc if isinstance(exc, reader.MinuteReadError) else "query_invalid"))
             draw()
             return
         source = SOURCES[result.source] if result.source else f"{SOURCES[result.expected_source]} 无记录"
+        labels = LABELS[4::5] if result.source == "tdx_5m_reference" else LABELS
         status.set(f"{result.code}     {result.trade_date}     {source}     "
-                   f"分钟标签 {len(result.bars)} / 240     缺 {len(result.missing)} 个")
+                   f"结束标签 {len(result.bars)} / {len(labels)}     缺 {len(result.missing)} 个")
         hint.set(notes(result))
         points.update({b.timestamp.hour*60 + b.timestamp.minute: b for b in result.bars})
-        for n in LABELS:
+        for n in labels:
             b = points.get(n)
             prices = (b.open, b.high, b.low, b.close) if b else ("缺记录", "—", "—", "—")
             grid.insert("", "end", iid=str(n), values=(label(n), *prices), tags=() if b else ("missing",))
@@ -211,16 +243,23 @@ def main(argv=None):
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--hf-sha", required=True)
     parser.add_argument("--tdx-sha", required=True)
+    parser.add_argument("--five-file", type=Path, help="已核准的本地 5 分钟原价快照")
+    parser.add_argument("--five-sha", help="5 分钟快照的独立核准 SHA256")
     parser.add_argument("--code")
     parser.add_argument("--day", "--date")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args(argv)
+    if (args.five_file is None) != (args.five_sha is None):
+        parser.error("--five-file 和 --five-sha 须同时指定")
     if args.check and not (args.code and args.day):
         parser.error("--check 需要 --code 和 --day")
     try:
         entries = load(args.root, args.hf_sha, args.tdx_sha)
+        args.reference = None
+        if args.five_file is not None:
+            args.reference = _five().load(args.five_file, args.five_sha, args.tdx_sha, entries)
         if args.check:
-            result = query(args.root, entries, args.code, args.day)
+            result = query(args.root, entries, args.code, args.day, args.reference)
             print(json.dumps(dict(state=result.state, source=result.source,
                                   count=len(result.bars), missing=len(result.missing),
                                   note=notes(result)), ensure_ascii=False))
