@@ -221,8 +221,10 @@
   - 过去 5 个有成交的交易日分钟数据不足（§3.8），reason 为 no_source，message 为「历史分时不足 5 个交易日」；
   - 过去 5 日总量为 0，reason 为 no_source，message 为「历史 5 日无成交」；
   - 当日成交量为 0（如开盘即停牌），reason 为 no_source，message 为「今日无成交」。
+  - 单位待核（DOC-XVU-1201 r3 补登，G-BE-MIN-UNIT §11）：当日或参与计算的过去 5 个完整日中任一日股数因子核不出（`app.marketdata.minute_units`，口径见 `api-contract.md` §7.3「单位待核」），`t_view.volume_ratio` 缺口的 reason 为 `no_source`、message 为「单位待核」。当日待核时 `t_view.vwap` 也给出相同 reason 和 message。#618@3020edcc `src/backend/app/aggregates/t_view.py` 的 `build()` 在 :235–236 设置当日待核消息，在 :252–253 添加 `t_view.vwap` 缺口，在 :254–256 添加 `t_view.volume_ratio` 缺口。`dev_pct` 无独立 gap key，随 `vwap` 在返回值 :266–267 置空；历史待核见 `volume_ratio()` :77。全零量日不算待核，仍按上两条给「历史 5 日无成交」/「今日无成交」。单位待核的历史结果不缓存。
   - 有其他字段时，data_status 为 partial。
 - 前端：量比显示「—」，原因经 `GapNote` 或 `DataStatusTag` 的说明显示，不另写文案。
+  - message 为「单位待核」时，对应格显示「单位待核」，值为 null 时一律不显示数字（G-BE-MIN-UNIT §11 ②）。偏离格无独立 gap key，值为 null 时显示「—」，不套用均价格的「单位待核」。
 - 依据：§3.3、§3.8「历史不足 5 日时为空，并记 gap」；T-F36 第 7 条「t_view 里没有 gaps 字段」由 ① 补上。
 
 **⑧ 均价的精度**
@@ -299,6 +301,19 @@
   - 认可 T-B134 的现行实现。
   - 单 D 首次实调时核对：麦蕊在停牌日是否返回零量的占位分钟行。如果返回，复牌后量比会偏高，届时另行评审，改为「全日量大于 0 才计入」。
   - 保守默认：在核对之前不改。
+
+**历史分母的选日与缺数：T-A149 原裁定与 240 根完整日算法（DOC-XVU-1201 r3，G-REVIEW-MIN-UNIT r5 t986）**
+- 出处：T-A149 原裁定见本节上文 ①，以及 `/workspace/team/reports/T-A149.md` §二「§3.8 T-B134 待裁定 ①③④⑥（依据 T-A149 §追加 11:50）」与 `/workspace/team/tasks/T-A149.md`（团队工作区，非仓库文件）。T-A149 §追加 11:50 的原始消息本身未在工作区找到【未验证】。
+- **T-A149 原裁定（历史口径，已被下条取代）**
+  - 选日：当日之前、按日期倒序，取最近 5 个「有成交的交易日」，即该开市日在 minute_bars 中有这只代码的 mairui 分钟行（至少一根）；全日量为 0 的日子也计入；停牌日没有分钟行，自然跳过并向前顺延。
+  - 缺数：不检查当日分钟是否齐全，有几根算几根，直接求和；缺分钟不出缺口、不提示，量比照常给出。只有凑不满 5 日时给「历史分时不足 5 个交易日」，5 日总量为 0 时给「历史 5 日无成交」（§3.7 ⑦）。
+- **240 根完整日算法（现行口径，#618 r2 起）**
+  - 选日：仍按 T-A149 ① 认定候选日（有 mairui 分钟行即为有成交日，零量日计入，停牌日跳过），取当日之前最近 5 个候选日。每个候选日须为**完整日**：同一分钟只计最高可见 revision、`fetched_at` 不晚于请求时刻，09:31–11:30、13:01–15:00 共 240 个整分标签每一根都有、且 `volume` 与 `amount` 均非 null。
+  - 缺数：最近 5 个候选日中任一日不完整（哪怕只缺一根），量比为 null，`t_view.volume_ratio` 缺口（reason `no_source`）必须列出缺的是哪一天，message 形如「历史分时缺 {YYYY-MM-DD} 共 {n} 根」；多日不完整时逐日列出（同一条 message 内按日期倒序）。
+  - **不得用替代日计作完整覆盖**：某个最近成交日不完整时，不得跳过它、改取更早的完整日凑满 5 日并把结果当作完整覆盖给出量比。停牌日（无分钟行）不是不完整日，按 T-A149 ① 跳过顺延，不受本条限制。
+  - 其余缺口不变：候选日不足 5 个为「历史分时不足 5 个交易日」；5 个完整日总量为 0 为「历史 5 日无成交」；任一日单位核不出为「单位待核」（§3.7 ⑦）。
+  - 计算类读取约束同 `contracts/intraday-ownership.md` §4：只读本人当前有效证书（`source_licence_id` 精确匹配）且 `is_final=true` 的分钟；⑥ 分母缓存键须含证书（证书、代码、交易日），不得跨证书或跨用户复用。
+  - 落地状态：#618@97fef342 `history_volumes()` 对不完整日静默跳过并改取更早完整日（用例 `test_history_skips_day_missing_last_minute`「顺延更早日」），不列缺日；`_ranked_minutes()` 未按证书与 `is_final` 过滤，`_HISTORY` 键为（代码、交易日）。三处均与本条不符【未落地】，见 `reports/G-REVIEW-MIN-UNIT-R2.md`「r5」。
 - ③ 「不适用」的判定顺序：
   - 顺序为 t_view.security_type 优先，其次 t_view.base_qty，最后 t_view.session，取第一个命中的，gaps 只放这一项（§3.7 ⑤）。理由：不是 A 股股票的，无论有没有底仓、是否在交易时段，都没有做 T 视图。
   - 主数据缺失（查不到 security_type）：按 t_view.security_type 不适用处理，与 `is_strategy_eligible` 对未知品种取「否」一致（保守默认：不对身份不明的品种显示做 T 指标）。
