@@ -159,6 +159,7 @@ tests:
   - {"file": "tests/backend/unit/test_s12_market_public_json.py", "group": "parallel", "keywords": ["pure model serialization", "synthetic JSON", "no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_s3_report_chain_coverage.py", "group": "parallel", "keywords": ["fake RedisQueue", "isolated_jobs autouse monkeypatch", "TASKS restored via setitem"], "unverified": false}
   - {"file": "tests/backend/unit/test_sector_flows_empty_s3.py", "group": "parallel", "keywords": ["fake DB", "ASGI TestClient", "socket monkeypatch"], "unverified": false}
+  - {"file": "tests/backend/unit/test_sector_fund_flows_pg.py", "group": "serial_pg", "keywords": ["isolated loopback PostgreSQL", "synthetic sector flow receipts", "ASGI TestClient"], "unverified": false}
   - {"file": "tests/backend/unit/test_security_search_terms_offline_cov_s6b.py", "group": "parallel", "keywords": ["fake engine/rebuild transaction", "socket connections denied", "read-only config plus tmp_path and restored environment"], "unverified": false}
   - {"file": "tests/backend/unit/test_set_licence_retain_id_t_b141.py", "group": "serial_pg", "keywords": ["world->daily_bars_t70_support._open_temp_db", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_signal_rt_offline_cov_s6b.py", "group": "parallel", "keywords": ["fake Consumer/Redis/engine/runner", "socket connections denied", "runpy and automatically restored monkeypatch"], "unverified": false}

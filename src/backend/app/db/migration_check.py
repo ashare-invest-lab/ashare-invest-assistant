@@ -83,6 +83,32 @@ def _require_empty_auctions(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_sector_flows(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: offline SQL cannot check sector fund flows"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0054: migration transaction required")
+    try:
+        # Take DROP's lock now. A fresh statement snapshot must include any writer
+        # that committed while we waited, and no policy may hide retained rows.
+        conn.execute(text("LOCK TABLE market.sector_fund_flows IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.sector_fund_flows') "
+            "AND NOT EXISTS (SELECT 1 FROM market.sector_fund_flows)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: sector fund flows check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: sector fund flows table is not provably empty; keep 0054"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -90,6 +116,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0054" in removed:
+        _require_empty_sector_flows(conn)
     if "0053" in removed:
         _require_empty_auctions(conn)
     if "0028" not in removed:

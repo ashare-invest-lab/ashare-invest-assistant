@@ -1,7 +1,7 @@
 {
   "baseline": "18e27b3aadc3bd3fb21e829f1a97c25498cbf0d2",
   "main_migration_baseline": "465e02046fa8d971897603742497444f884e89a2",
-  "expected_head": "9001",
+  "expected_head": "0055",
   "previous_baseline": "6190fbb17057094843e22d2e7a7935c9a270c770",
   "purpose": "PR141 be/T-B143 candidate 18e27b3 adds 0036 after the previously pinned 0035 graph. Pin the complete candidate migration graph for T-T81c; this does not assert PR141 is merged. main_migration_baseline retains the historical main reference. Updating requires a new reviewed manifest commit.",
   "migrations": [
@@ -194,8 +194,12 @@
       "sha256_checksum": "b2aca8bc8039899507a90172082ba21bc0f4abf0b7844c1aea7e1c0f807731c4"
     },
     {
-      "migration_file": "9001_mairui_index_bars_local.py",
-      "sha256_checksum": "611050694998cd96668ba90a22c98e67b1dfd30e80f2a13ea03fc4d5ed40e031"
+      "migration_file": "0054_sector_fund_flows.py",
+      "sha256_checksum": "07a2f5751a627b3431b12f27ab41897735f9905a53c563f4926dcfd9ba4a3168"
+    },
+    {
+      "migration_file": "0055_mairui_index_bars.py",
+      "sha256_checksum": "c0fff8cddb07f649e85ccbf04b9cf5c8a3e58ac98a5ee1fca10d997ad7d9988d"
     }
   ]
 }
