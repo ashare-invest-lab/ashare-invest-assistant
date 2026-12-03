@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from decimal import Decimal
+from typing import Any
 
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, select, text
+
+from app.db.tables.accounts import broker_position_snapshot_items as items
+from app.importing.account_evidence import positions_match, read_cash
 
 
 def cash_endpoint(
@@ -91,6 +96,111 @@ def cash_endpoint(
         {"a": account, "u": owner, "cut": generated, "day": day},
     ).one()
     return row[0], row[1]
+
+
+def intraday_receipt(
+    conn: Connection,
+    owner: uuid.UUID,
+    account: uuid.UUID,
+    day: dt.date,
+    generated: dt.datetime,
+    positions: dict[str, Any],
+    licence: uuid.UUID | None,
+    bar_cutoff: dt.datetime,
+) -> tuple[Decimal, dt.datetime] | None:
+    """Prove the transition from an earlier broker statement to a later trade receipt."""
+    # The live ledger is not a historical projection. Check when the source batches
+    # became known as well as when their entries took effect, before using its quantities.
+    endpoints = conn.execute(
+        text("""
+        WITH visible AS (
+          SELECT id,kind,committed_at FROM app.import_batches WHERE user_id=:u AND account_id=:a
+            AND status='committed' AND reverted_at IS NULL AND committed_at<=:cut
+            AND created_at<=committed_at),
+        snapshots AS (
+          SELECT s.id,s.as_of,s.cash_balance,s.cash_available,s.currency,s.created_at,s.version_no,
+                 b.id AS batch,b.snapshot_as_of,b.file_findings,b.committed_at
+          FROM app.broker_position_snapshots s JOIN app.import_batches b ON b.id=s.import_batch_id
+          WHERE s.account_id=:a AND b.status='committed'),
+        s AS (SELECT * FROM snapshots ORDER BY version_no DESC LIMIT 1),
+        t AS (SELECT t.* FROM app.trades t WHERE account_id=:a AND voided_at IS NULL
+              AND trade_date>=:day),
+        last_trade AS (SELECT * FROM t ORDER BY traded_at DESC NULLS FIRST LIMIT 1)
+        SELECT s.id,s.as_of,s.cash_balance,s.cash_available,false AS assumed_time,
+               t.traded_at AS receipt_time,t.cash_balance_after AS receipt_balance,
+               t.security_code,t.side,t.quantity
+          FROM s JOIN visible b ON b.id=s.batch AND b.kind='positions' CROSS JOIN last_trade t
+          JOIN app.import_rows r ON r.committed_trade_id=t.id AND r.batch_id=t.import_batch_id
+            AND r.kind='trade' AND r.row_no=t.import_row_no AND r.status IN ('ok','warning')
+         WHERE EXISTS (SELECT 1 FROM app.accounts WHERE id=:a AND user_id=:u
+              AND base_currency='CNY')
+           AND EXISTS (SELECT 1 FROM app.user_data_licence_status WHERE id=:licence AND user_id=:u
+              AND created_at<=:bars AND status_changed_at<=:bars
+              AND (paused_until IS NULL OR paused_until<=:bars))
+           AND s.currency='CNY' AND s.cash_balance IS NOT NULL AND s.as_of=s.snapshot_as_of
+           AND s.as_of<=s.created_at AND s.created_at<=:cut AND s.as_of<=s.committed_at
+           AND (s.file_findings @> '[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]') IS NOT TRUE
+           AND (s.as_of AT TIME ZONE 'Asia/Shanghai')::date=:day AND s.as_of<t.traded_at
+           AND NOT EXISTS (SELECT 1 FROM snapshots x WHERE x.id<>s.id
+               AND (x.as_of IS NULL OR x.as_of>=s.as_of))
+           AND NOT EXISTS (SELECT 1 FROM t x LEFT JOIN visible b ON b.id=x.import_batch_id
+               AND b.kind='trades' WHERE (b.id IS NOT NULL AND x.user_id=:u AND x.source='import'
+                 AND x.trade_date=:day AND (x.traded_at AT TIME ZONE 'Asia/Shanghai')::date=:day
+                 AND x.created_at<=:cut AND x.traded_at<=b.committed_at AND x.traded_at<>s.as_of)
+                 IS NOT TRUE)
+           AND (SELECT count(*) FROM app.import_rows x WHERE x.committed_trade_id=t.id)=1
+           AND r.normalized->>'security_code'=t.security_code AND r.normalized->>'side'=t.side
+           AND r.normalized->>'trade_date'=to_char(t.trade_date,'YYYY-MM-DD')
+           AND r.normalized->>'trade_time'=to_char(t.traded_at AT TIME ZONE 'Asia/Shanghai',
+               'HH24:MI:SS')
+           AND CASE WHEN r.normalized->>'qty' ~ '^[0-9]{1,16}([.][0-9]{1,4})?$'
+                 THEN (r.normalized->>'qty')::numeric=t.quantity END
+           AND CASE WHEN r.normalized->>'_balance' ~ '^-?[0-9]{1,20}([.][0-9]{1,4})?$'
+                 THEN (r.normalized->>'_balance')::numeric=t.cash_balance_after END
+           AND NOT EXISTS (SELECT 1 FROM app.cash_movements m LEFT JOIN visible b
+               ON b.id=m.import_batch_id AND b.kind='cash_movements' WHERE m.account_id=:a
+               AND (m.occurred_at AT TIME ZONE 'Asia/Shanghai')::date>=:day
+               AND (b.id IS NULL OR m.occurred_at>:cut OR m.occurred_at>t.traded_at))
+           AND NOT EXISTS (SELECT 1 FROM app.account_events e LEFT JOIN visible b
+               ON b.id=e.import_batch_id AND b.kind='trades' WHERE e.account_id=:a
+               AND e.occurred_on>=:day AND (b.id IS NULL OR e.occurred_on>:day))
+        """),
+        {
+            "a": account,
+            "u": owner,
+            "cut": generated,
+            "day": day,
+            "licence": licence,
+            "bars": bar_cutoff,
+        },
+    ).all()
+    if len(endpoints) != 1:
+        return None
+    snap = endpoints[0]
+    balance = read_cash(conn, account, snap, generated).balance
+    if balance is None or balance != snap.receipt_balance:
+        return None
+    rows = conn.execute(
+        select(items.c.security_code, items.c.quantity).where(items.c.snapshot_id == snap.id)
+    ).all()
+    quantities = {row.security_code: row for row in rows}
+    if len(quantities) != len(rows):
+        return None
+    if not positions:
+        # An empty projection alone cannot prove liquidation. Require a sale of
+        # a known holding, then reconcile every security to zero below.
+        held = quantities.get(snap.security_code)
+        if (
+            snap.side != "sell"
+            or snap.quantity <= 0
+            or held is None
+            or held.quantity is None
+            or held.quantity <= 0
+        ):
+            return None
+    if not positions_match(conn, account, snap, quantities, positions, ledger=True):
+        return None
+    return balance, snap.receipt_time
 
 
 def inputs_visible(

@@ -171,6 +171,8 @@ def terminal(
             change_pct=item.change_pct,
             amount=item.amount,
             t=dt.datetime.fromisoformat(item.t),
+            closing_snapshot_at=item.closing_snapshot_at,
+            formal_close_at=item.formal_close_at,
         )
         for code, item in quotes.items()
         if code in master and item.price is not None and item.t is not None

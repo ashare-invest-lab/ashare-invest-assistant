@@ -246,6 +246,7 @@ it('POST /plan-drafts/{id}/confirm：字符串 lot 驱动整手提示，数量�
       fireEvent.click(within(screen.getByTestId(`answer-${c.id}`)).getByText('是'));
     }
     fireEvent.click(screen.getByTestId('risk-ack'));
+    await waitFor(() => expect(screen.getByTestId('confirm-btn')).toBeEnabled());
     fireEvent.click(screen.getByTestId('confirm-btn'));
     fireEvent.click(await screen.findByTestId('review-ok'));
     await screen.findByTestId('confirmed-plan');

@@ -183,7 +183,14 @@ export interface SuggestionSummary {
   top_score: number | null;
 }
 /** 价格/时点存在时保留行情；缺少前收或成交额不应丢弃整条行情。 */
-export interface TerminalQuote { price: Decimal; change_pct: Decimal | null; amount: Decimal | null; t: DateTime }
+export interface TerminalQuote {
+  price: Decimal;
+  change_pct: Decimal | null;
+  amount: Decimal | null;
+  t: DateTime;
+  closing_snapshot_at?: DateTime;
+  formal_close_at?: DateTime;
+}
 export interface TerminalHolding {
   qty: Decimal;
   sellable_qty: Decimal;
@@ -443,18 +450,20 @@ export interface PortfolioPosition {
   qty: Decimal;
   sellable_qty: Decimal;
   cost_price: Decimal;
+  /** 合并行中所有账户均有成本依据。旧响应缺少此字段。 */
+  cost_known?: boolean;
   /** v0.2.9 #1：无行情的行为 null（不是 0） */
   market_value: Decimal | null;
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
-  /** 无行情的行按成本 qty × cost_price 估算 */
-  weight_pct: Decimal;
+  /** 总资产可核实且大于零时才计算占比 */
+  weight_pct: Decimal | null;
   /** v0.2.9 #2：true = 无行情、weight_pct 按成本估算 */
   estimated: boolean;
 }
 export interface Portfolio extends DataStatusBlock {
-  cash: Decimal;
-  total_assets: Decimal;
+  cash: Decimal | null;
+  total_assets: Decimal | null;
   positions: PortfolioPosition[];
   exposure: { sector: { name: string; pct: Decimal }[] };
 }
@@ -657,6 +666,8 @@ export interface ReviewOutcomeMetrics {
   max_drawdown: Stat;
 }
 export interface ReviewVersion extends DataStatusBlock {
+  evidence?: Evidence[];
+  excluded_trade_ids?: Uuid[];
   id: Uuid;
   version_no: number;
   plan_version_ids: Uuid[];

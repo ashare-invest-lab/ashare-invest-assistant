@@ -2,12 +2,13 @@ import { labelOf, tagOf } from '../../lib/explanations';
 import { useMemo } from 'react';
 import { Segmented, Tooltip } from 'antd';
 import { StarFilled } from '@ant-design/icons';
-import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalScope } from '../../api/types';
+import { securityTypeOf, type TerminalAccount, type TerminalQuote, type TerminalRow, type TerminalScope } from '../../api/types';
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { closedSessionQuoteDate, isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
+import { closedSessionQuoteDate, isQuoteStale, quoteClockText, quoteCloseTag, quoteTime } from '../../lib/quoteDisplay';
+import type { QuoteFreshnessOptions } from '../../lib/quoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -54,6 +55,25 @@ const weightOf = (r: TerminalRow) => finiteDecimal(r.holding?.weight_pct);
 const amountOf = (r: TerminalRow) => finiteDecimal(r.quote?.amount);
 const weightFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2, useGrouping: false });
 
+function closingQuoteTime(quote: TerminalQuote | null): number | null {
+  // SSE 可以原位更新报价，只有仍绑定在同一报价时点的证据才有效。
+  return quote && quote.closing_snapshot_at === quote.t ? quoteTime(quote.t) : null;
+}
+
+function quoteDisplayState(row: TerminalRow, freshness: QuoteFreshnessOptions) {
+  const { now, session, tradeDate } = freshness;
+  const t = row.quote?.t;
+  const closingAt = closingQuoteTime(row.quote);
+  const observedAt = typeof now === 'string' ? quoteTime(now) : null;
+  const verifiedClosing = closingAt !== null;
+  const pendingClose = closingAt !== null && observedAt !== null && closingAt <= observedAt
+    && session === 'closed' && tradeDate !== undefined
+    && fmtTime(t).slice(0, 10) === tradeDate && fmtTime(now).slice(0, 10) === tradeDate;
+  const aged = now !== undefined && isQuoteStale(t, freshness);
+  const stale = !pendingClose && (verifiedClosing || row.data_status === 'stale' || (row.data_status === 'fresh' && aged));
+  return { verifiedClosing, pendingClose, aged, stale };
+}
+
 export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate, staleThresholdS }: {
   rows: TerminalRow[];
   loading: boolean;
@@ -84,19 +104,24 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
-        const aged = r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(q.t, freshness);
-        const stale = aged || r.data_status === 'stale';
-        const closeTag = quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness);
-        const quoteTime = stale && !closeTag ? fmtTime(q.t) : '';
-        const clock = quoteTime ? quoteClockText(quoteTime) : null;
-        const date = clock && clock !== '—' ? quoteTime.slice(0, 10) : null;
+        const { verifiedClosing, pendingClose, stale } = quoteDisplayState(r, freshness);
+        const formalClose = q.formal_close_at === q.t;
+        const quoteDate = fmtTime(q.t).slice(0, 10);
+        const priorSession = tradeDate !== undefined && quoteDate < tradeDate;
+        const closeTag = !verifiedClosing && (formalClose || priorSession)
+          ? quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness) : null;
+        const currentCloseDate = closedSessionQuoteDate(q.t, freshness);
+        const showPersonalCloseTime = currentCloseDate !== null && !formalClose;
+        const formattedTime = pendingClose || showPersonalCloseTime || (stale && !closeTag) ? fmtTime(q.t) : '';
+        const clock = formattedTime ? quoteClockText(formattedTime) : null;
+        const date = clock && clock !== '—' ? formattedTime.slice(0, 10) : null;
         const hasPrice = q.price != null && q.price !== '';
-        const freshCloseDate = hasPrice && r.data_status === 'fresh' && !stale ? closedSessionQuoteDate(q.t, freshness) : null;
+        const freshCloseDate = hasPrice && formalClose && r.data_status === 'fresh' && !stale ? currentCloseDate : null;
         return (
           <div className="watch-quote">
             <div className="watch-quote-main">
               <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
-              {clock ? <span className="muted small mono" title={quoteTime}>{clock}</span> : null}
+              {clock ? <span className="muted small mono" title={formattedTime}>{clock}</span> : null}
             </div>
             {stale ? (
               <div className="watch-quote-meta small">
@@ -104,6 +129,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
                 {closeTag ? <span data-testid="quote-stale-tag">{closeTag}</span> : date ? <span>{date}</span> : null}
               </div>
             ) : null}
+            {pendingClose ? <div className="watch-quote-meta small muted">盘后报价／待日线终值</div> : null}
             {freshCloseDate ? <div className="watch-quote-meta small muted">收盘·{freshCloseDate}</div> : null}
           </div>
         );
@@ -162,8 +188,16 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'risk', header: '风控', width: 50, sortable: false,
       render: (r) => (r.max_risk_level ? <span style={{ color: tagOf(RISK_LEVEL, r.max_risk_level).color === 'red' ? '#ff7b72' : tagOf(RISK_LEVEL, r.max_risk_level).color === 'orange' ? '#f0b429' : labelOf(RISK_LEVEL, r.max_risk_level) ? '#58a6ff' : '#7d8794' }}>{tagOf(RISK_LEVEL, r.max_risk_level).text}</span> : <span className="muted">—</span>),
     },
-    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
-  ], [freshness]);
+    {
+      key: 'ds', header: '数据', width: 72, sortable: false,
+      render: (r) => {
+        const { pendingClose, stale } = quoteDisplayState(r, freshness);
+        return pendingClose
+          ? <span className="muted small">盘后报价</span>
+          : <DataStatusTag status={stale ? 'stale' : r.data_status} asOf={r.data_as_of} />;
+      },
+    },
+  ], [freshness, tradeDate]);
 
   return (
     <>
@@ -183,7 +217,10 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         selectedId={selected}
         onRowClick={onSelect}
         onRowDoubleClick={onOpen}
-        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness)) ? 'row-stale' : undefined)}
+        rowClass={(r) => {
+          const { pendingClose, stale, aged } = quoteDisplayState(r, freshness);
+          return !pendingClose && (stale || aged || r.data_status === 'unavailable') ? 'row-stale' : undefined;
+        }}
         emptyText="暂无自选或持仓"
       />
       <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 过期行情在现价列标记「已过期」，不可用见数据列</div>

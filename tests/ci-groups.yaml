@@ -122,6 +122,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_finality.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 只读 SELECT", "未设置或连不上则 skip", "虚构数据", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_snapshot_impl_b.py", "group": "serial_pg", "keywords": ["b_db->daily_bars_t70_support._open_temp_db", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_db_metadata.py", "group": "parallel", "keywords": ["SQLAlchemy metadata read-only", "DDL compile only"], "unverified": false}
+  - {"file": "tests/backend/unit/test_portfolio_cash_scope.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "rollback-only PostgreSQL", "synthetic accounts", "no network"], "unverified": false}
   - {"file": "tests/backend/unit/test_domain_portfolio_cov_t6.py", "group": "parallel", "keywords": ["autouse deny_network rejects socket.connect/create_connection", "app.domain.portfolio only", "synthetic data; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_domain_trades_cov_t6.py", "group": "parallel", "keywords": ["autouse deny_network rejects socket.connect/create_connection", "app.domain.trades only", "synthetic data; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_expected_json.py", "group": "parallel", "keywords": ["read-only synthetic fixtures/expected JSON"], "unverified": false}
@@ -225,7 +226,7 @@ tests:
   - {"file": "tests/backend/unit/test_rt_code_invalid_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "mocked HTTPS", "synthetic Q2 quotes"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb221_ingest_realtime.py", "group": "parallel", "keywords": ["fake realtime task and ingest heartbeat gate", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_s14_m3_realtime_snapshot_offline.py", "group": "parallel", "keywords": ["synthetic replay rows", "quotes_snapshot writer boundary", "socket.connect/create_connection denied", "no real PG/Redis/network"], "unverified": false}
-  - {"file": "tests/backend/unit/test_tb213_realtime_read.py", "group": "parallel", "keywords": ["synthetic owner-scoped snapshot rows", "FRESH/STALE and daily close fallback", "no PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tb213_realtime_read.py", "group": "parallel", "keywords": ["synthetic owner-scoped snapshot rows", "FRESH/STALE and daily close fallback", "isolated loopback PostgreSQL"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata only", "no IO"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1a_horizon_versions_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "CREATE DATABASE per test", "alembic upgrade"], "unverified": false}
   - {"file": "src/backend/tests/test_tb172b1b_completion_evidence_offline.py", "group": "parallel", "keywords": ["migration graph", "metadata and purge wiring", "no IO"], "unverified": false}

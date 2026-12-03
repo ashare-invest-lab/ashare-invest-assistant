@@ -62,6 +62,7 @@ def market(world, monkeypatch):  # noqa: F811
             decimal and path.startswith("/hsstock/history/") and path.endswith("/d/n/")
         )
         code = path.split("/")[3]
+        assert query.startswith("?st=") and "&et=" in query and "lt=" not in query
         start, end = (
             dt.date.fromisoformat(part.split("=")[1]) for part in query[1:].split("&")
         )
@@ -158,6 +159,43 @@ def test_cli_plans_and_enqueues_without_http(market, monkeypatch, tmp_path, caps
     assert not w.calls
 
 
+@pytest.mark.parametrize("size", [9, 10])
+def test_long_page_requires_explicit_cli_size_and_is_one_request(market, monkeypatch, tmp_path, capsys, size):
+    from app.cli import daily_bars_multiday as cli
+    from app.cli.__main__ import main
+
+    w = market
+    days = DAYS[-size:]  # Includes a weekend and holidays between the endpoints.
+    monkeypatch.setattr(cli, "Settings", lambda: SimpleNamespace(daily_bars_source="mairui"))
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: w.grant)
+    monkeypatch.setattr(cli, "_now", lambda: NOW)
+    listed = tmp_path / "fictional-list.txt"
+    listed.write_text(CODES[0], encoding="utf-8")
+    args = ["daily-bars-multiday", "--owner", str(OWNER), "--start", str(days[0]),
+            "--end", str(days[-1]), "--codes-file", str(listed), "--max-calls", "1", "--tag", "EDGE"]
+    assert main(args) == 0 and "estimated_pages=2" in capsys.readouterr().out
+    assert main([*args, "--page-days", "11", "--apply"]) == 1
+    assert "daily_bars_history_page_size_unverified" in capsys.readouterr().out
+    with pytest.raises(ValueError, match="one-day"):
+        fetcher.validate_backfill_universe("listed_sh_sz", "backfill", CODES[:1],
+                                           capped_list=True, window_trading_days=size)
+    args += ["--page-days", str(size)]
+    assert main(args) == 0 and not ledger(w) and not w.calls
+    preview = capsys.readouterr().out
+    assert f"missing={size} estimated_pages=1" in preview
+    assert f"page_days={size} provider_page_limit=未验证" in preview
+    assert main([*args, "--apply"]) == 0 and len(ledger(w)) == 1 and not w.calls
+    (w.root / "STOP").touch()
+    assert tick(w) == 0 and not w.calls
+    (w.root / "STOP").unlink()
+    assert tick(w) == 1 and tick(w) == 0
+    assert w.calls == [(CODES[0], days[0], days[-1])]
+    assert saved(w) == {(CODES[0], d) for d in days}
+    row, = ledger(w)
+    assert row.status == "done" and row.stats["reserved"] == row.stats["settled"] == 1
+
+
 def test_pending_high_priority_yields_with_no_history_request(market):
     from app.ingest import runtime
     from app.ingest.state import Priority
@@ -190,10 +228,11 @@ def test_cap_and_tag_bind_original_list_across_rounds(market):
                for r in ledger(w))
 
 
-def test_short_page_never_refunds_or_replays_missing_day(market):
+@pytest.mark.parametrize("days,omitted", [(DAYS[:3], DAYS[1:2]), (DAYS[-10:], DAYS[-2:])])
+def test_short_page_never_refunds_or_replays_missing_day(market, days, omitted):
     w = market
-    w.omit = {DAYS[1]}
-    assert queue(w, codes=CODES[:2], days=DAYS[:3]) == (6, 2, 2)
+    w.omit = set(omitted)
+    assert queue(w, codes=CODES[:2], days=days, page=len(days)) == (2 * len(days), 2, 2)
     assert tick(w) == 1
     code = w.calls[0][0]
     w.engine.dispose()
@@ -201,12 +240,13 @@ def test_short_page_never_refunds_or_replays_missing_day(market):
     row, unsent = sorted(ledger(w), key=lambda r: -r.stats["reserved"])
     assert unsent.status == "failed" and unsent.error_code == "daily_bars_multiday_tag_stopped"
     assert unsent.stats["reserved"] == unsent.stats["settled"] == 0
-    assert row.status == "failed" and row.stats["missing_dates"] == [str(DAYS[1])]
+    assert row.status == "failed" and row.stats["missing_dates"] == [str(d) for d in omitted]
     assert row.stats["reserved"] == row.stats["settled"] == 1
-    assert saved(w) == {(code, d) for d in (DAYS[0], DAYS[2])}
-    assert queue(w, codes=[code], days=DAYS[:3], tag="NEW") == (1, 0, 0)
+    assert w.calls == [(code, days[0], days[-1])]
+    assert saved(w) == {(code, d) for d in days if d not in omitted}
+    assert queue(w, codes=[code], days=days, tag="NEW") == (len(omitted), 0, 0)
     with w.engine.begin() as conn:
-        assert enqueue(conn, trade_date=DAYS[1], user_id=OWNER, batch_kind="backfill",
+        assert enqueue(conn, trade_date=omitted[0], user_id=OWNER, batch_kind="backfill",
                        window_trading_days=1, codes=[code], universe="listed_sh_sz",
                        call_cap={"tag": "OTHER", "max_calls": 1}, now=NOW,
                        grant_reader=lambda _: w.grant) == 1
@@ -248,7 +288,8 @@ def test_recheck_after_enqueue_before_wire(market, change):
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-def test_old_cleared_single_day_does_not_replay_or_block_other_symbols(market, overlap):
+@pytest.mark.parametrize("size", [3, 10])
+def test_old_cleared_single_day_does_not_replay_or_block_other_symbols(market, overlap, size):
     w = market
     day = DAYS[1]
     old_at = NOW - dt.timedelta(days=int(overlap))
@@ -264,12 +305,14 @@ def test_old_cleared_single_day_does_not_replay_or_block_other_symbols(market, o
                      stats=pipeline_runs.c.stats.concat({"plan": plan, "reserved": 2, "settled": 1})))
     code = CODES[1] if overlap else CODES[2]
     pages = 2 if overlap else 1
-    assert queue(w, codes=[code], days=DAYS[:3]) == (3, pages, pages)
+    assert queue(w, codes=[code], days=DAYS[:size], page=size) == (size, pages, pages)
     for _ in range(pages):
         assert tick(w) == 1
     assert tick(w) == 0
     assert len(w.calls) == pages
-    assert saved(w) == {(code, d) for d in DAYS[:3] if not overlap or d != day}
+    if overlap:
+        assert all(not start <= day <= end for _, start, end in w.calls)
+    assert saved(w) == {(code, d) for d in DAYS[:size] if not overlap or d != day}
 
 
 @pytest.mark.parametrize("pause", [False, True])

@@ -2,13 +2,17 @@
 
 import datetime as dt
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
-from app.config import Settings
+from app.config import Settings, load_yaml_dir
+from app.config_files import BusinessConfig
 from app.db.tables.market import quotes_snapshot
 from app.db.tables.ops import ingest_request_log
 from app.marketdata import realtime_close as bulk
 from app.marketdata import realtime_collect as rt
+from app.marketdata import realtime_publish as publisher
+from app.workers import jobs
 from sqlalchemy import select
 
 from tests.backend.unit.test_daily_bars_gapfill import CODES, LICENCE, NOW, OWNER, world  # noqa: F401
@@ -98,6 +102,74 @@ def test_owned_close_persisted_once(world, monkeypatch, tmp_path):  # noqa: F811
             select(ingest_request_log).where(ingest_request_log.c.requested_at == CLOSE)
         ).one()
         assert result.status == "done" and result.http_status == 200
+
+
+@pytest.mark.parametrize("outcome", ["committed", "empty", "rollback", "redis_error"])
+def test_close_refresh_requires_committed_receipt(world, monkeypatch, tmp_path, outcome, repo_root):  # noqa: F811
+    allow_bulk(world.engine)
+    settings = Settings.model_construct(
+        realtime_quotes_source="mairui", redis_url="redis://synthetic",
+        business=BusinessConfig.model_validate(load_yaml_dir(repo_root / "config")),
+    )
+    redis_client = Mock()
+    monkeypatch.setattr(jobs, "_redis", lambda _: redis_client)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setattr(bulk, "verification_is_offline", lambda: False)
+    monkeypatch.setattr(rt, "_owned_codes", lambda *_: [CODES[0]])
+    monkeypatch.setattr(rt, "_fetch_with_egress", lambda *_a, **_k: (
+        200, [dict(QUOTE, p=0) if outcome == "empty" else QUOTE],
+    ))
+
+    if outcome == "rollback":
+        write = rt._write_rows
+
+        def abort_write(*args, **kwargs):
+            write(*args, **kwargs)
+            raise RuntimeError("synthetic rollback")
+
+        monkeypatch.setattr(rt, "_write_rows", abort_write)
+
+    events = []
+
+    def capture(_redis, owner, event, data, stamp, token):
+        assert owner == OWNER
+        with world.engine.connect() as conn:
+            row = conn.execute(select(quotes_snapshot)).one()
+            receipt = conn.execute(
+                select(ingest_request_log).where(ingest_request_log.c.id == row.batch_id)
+            ).one()
+        assert (receipt.requester, receipt.status, receipt.http_status) == ("market.close", "done", 200)
+        events.append((event, data, stamp, token))
+        if event == "data_status" and outcome == "redis_error":
+            raise RuntimeError("synthetic publisher failure")
+        return "created"
+
+    monkeypatch.setattr(publisher, "publish", capture)
+
+    def take():
+        return bulk.request_market(
+            settings, world.engine, OWNER, clock=lambda: CLOSE,
+            secret_loader=lambda *_: pytest.fail("fixture must never load credentials"),
+        )
+
+    if outcome == "rollback":
+        with pytest.raises(RuntimeError, match="synthetic rollback"):
+            take()
+    else:
+        assert take()["written"] == int(outcome != "empty")
+    assert not take()
+    with world.engine.connect() as conn:
+        batch = conn.scalar(select(quotes_snapshot.c.batch_id))
+    if outcome in {"empty", "rollback"}:
+        assert batch is None and events == []
+    else:
+        assert batch is not None
+        assert [event[0] for event in events] == ["quote", "data_status"]
+        assert events[1][1:] == (
+            {"dataset": "quotes", "data_status": "stale", "data_as_of": QUOTE["t"]},
+            CLOSE, f"close-observation:{batch}",
+        )
 
 
 @pytest.mark.parametrize("price", [10, 0])

@@ -229,11 +229,11 @@ const routeHandlers = [
   // v0.2.4 #14：account_id 可选；示例数据的持仓都在主账户，其他账户为空
   http.get(`${API}/portfolio`, ({ request }) => {
     const id = new URL(request.url).searchParams.get('account_id');
-    if (!id || id === ACCOUNT_ID) return HttpResponse.json(PORTFOLIO);
-    // T-B46 R6 ③：示例的其他账户没有现金记录 → cash="0.00"，gaps 列 cash / user_input_missing；
+    if (id === ACCOUNT_ID) return HttpResponse.json(PORTFOLIO);
+    // 备用账户没有资金凭据；合并时保留主账户已知持仓。
     // v0.2.9 #31 ①：除 exposure.sector 外任一缺口（含 cash）使 data_status=partial（评审 5969886 m1）
     return HttpResponse.json({
-      ...PORTFOLIO, total_assets: '0.00', cash: '0.00', positions: [], exposure: { sector: [] }, data_status: 'partial',
+      ...PORTFOLIO, total_assets: null, cash: null, positions: id ? [] : PORTFOLIO.positions.map(p => ({ ...p, weight_pct: null })), exposure: { sector: [] }, data_status: 'partial',
       gaps: [{ key: 'cash', reason: 'user_input_missing', message: '该账户还没有现金记录（示例）' }],
     });
   }),

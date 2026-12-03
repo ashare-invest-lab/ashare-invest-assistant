@@ -1,4 +1,9 @@
-"""列出硬闩，或通过维护函数清闩、解冻和重挂。"""
+"""列出硬闩，或通过维护函数清闩、解冻和重挂。
+
+清闩只在首次执行时核对冻结数。维护角色无权读审计明细，同一批准重试时，
+即便传入不同的数，也无法确认原数。already_cleared 表示此前已处理，
+不能作为新授权。状态核查只覆盖事务当时可见的日线补采，不能阻止新任务入队。
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,7 @@ import argparse
 import uuid
 from pathlib import Path
 
-from sqlalchemy import ColumnElement, Engine, select, text
+from sqlalchemy import ColumnElement, Connection, Engine, select, text
 from sqlalchemy.exc import DBAPIError
 
 from app.cli.delete_user_data import _maint_url
@@ -14,8 +19,8 @@ from app.db.engine import engine_for
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as bars
+from app.ingest.daily_bars_consumer import HALT_CLEARED, RESUME_PENDING, halt_file, routine
 from app.ingest.daily_bars_consumer import HALTED as _HARD_HALT
-from app.ingest.daily_bars_consumer import halt_file, routine
 from app.ingest.daily_lists import STOP
 from app.ingest.egress import single_egress
 
@@ -35,10 +40,41 @@ _ITEMS = select(
 ).join(pipeline_runs)
 
 
+class _StateMismatchError(Exception):
+    """Raise inside engine.begin() so even a first application rolls back."""
+
+
+def _check_target(conn: Connection, target: uuid.UUID, status: str, error: str) -> None:
+    # The maintenance function holds the target row lock until commit. An
+    # earlier audit for the same approval need not describe its current state.
+    match = conn.scalar(select(outbox.c.id).where(
+        outbox.c.id == target, outbox.c.kind == bars.KIND,
+        outbox.c.status == status, outbox.c.error_code == error,
+    ))
+    if match is None:
+        raise _StateMismatchError("目标行当前状态或原因不符，拒绝确认。")
+
+
+def _check_clear(conn: Connection, target: uuid.UUID, result: str) -> None:
+    if result not in ("cleared", "already_cleared"):
+        raise _StateMismatchError("清闩结果无法确认。")
+    _check_target(conn, target, "failed", HALT_CLEARED)
+    # Match the function's backfill scope across owners. The maintenance
+    # role cannot read attempted_at or the audit. Refuse all visible work,
+    # including terminal rows that can queue a continuation.
+    work = select(outbox.c.id).where(
+        outbox.c.kind == bars.KIND, outbox.c.batch_kind == "backfill",
+        outbox.c.status.in_(("pending", "running"))
+        | (outbox.c.status.in_(("done", "failed")) & (outbox.c.error_code == RESUME_PENDING)),
+    )
+    if conn.scalar(select(work.exists())):
+        raise _StateMismatchError("仍有待发、运行中或待续的日线补采，拒绝确认。")
+
+
 def main(
     argv: list[str], *, engine: Engine | None = None, stop: Path = STOP, halt: Path = bars.HALT
 ) -> int:
-    parser = argparse.ArgumentParser(prog="daily-bars-halt-clear")
+    parser = argparse.ArgumentParser(prog="daily-bars-halt-clear", description=__doc__)
     parser.add_argument("--approval")
     parser.add_argument("--id", type=uuid.UUID, action="append", default=[])
     parser.add_argument("--scope", choices=("listed", "routine"), default="listed")
@@ -47,7 +83,9 @@ def main(
     action.add_argument("--unfreeze", action="store_true", help="恢复一个已冻结的批次")
     action.add_argument("--relatch", action="store_true", help="对一个终态批次重挂库闩")
     parser.add_argument("--reason", choices=("http_429", "mairui_103", "manual_stop"))
-    parser.add_argument("--expect-frozen", type=int, help="--apply 所需的预期冻结行数")
+    parser.add_argument(
+        "--expect-frozen", type=int, help="首次 --apply 的预期冻结行数，重试无法复核原数"
+    )
     args = parser.parse_args(argv)
     if not args.approval or not args.approval.strip():
         return 4
@@ -92,6 +130,11 @@ def main(
                     text("SELECT ops.daily_bars_halt_relatch(:approval, :id, :reason)"),
                     {"approval": args.approval, "id": args.id[0], "reason": args.reason},
                 ).scalar_one()
+                if result not in ("relatched", "already_relatched"):
+                    raise _StateMismatchError("重挂结果无法确认。")
+                _check_target(
+                    conn, args.id[0], "halted", "daily_bars_halt_relatched:" + args.reason
+                )
             print(result)
             return 0
         with single_egress(engine) as lease, engine.begin() as conn:
@@ -131,15 +174,21 @@ def main(
             if ids and selected != ids:
                 return 6
             if target is not None:
-                conn.execute(
+                result = conn.execute(
                     text("SELECT ops.daily_bars_halt_clear(:approval, :id, :expected_frozen)"),
                     {
                         "approval": args.approval,
                         "id": target,
                         "expected_frozen": args.expect_frozen,
                     },
-                )
-            return 0
+                ).scalar_one()
+                _check_clear(conn, target, result)
+        if args.apply and result == "already_cleared":
+            print("already_cleared 此批准已处理。未复核原冻结数，未新增冻结或重新授权。")
+        return 0
+    except _StateMismatchError as exc:
+        print(str(exc))
+        return 8 if args.relatch else 7
     except DBAPIError as exc:
         state = getattr(exc.orig, "sqlstate", None)
         if state == "P0462":

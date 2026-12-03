@@ -543,3 +543,297 @@ def test_gbbq_adjustment_factors(scenario: str) -> None:
         assert "adjust_factor_missing:2026-08-07" in result.issues, (
             "契约 §2.5：无效事件必须记除权日缺口"
         )
+
+
+@pytest.fixture
+def local_minutes(monkeypatch, tmp_path):
+    import uuid
+
+    from app.marketdata import offline_minutes as reader
+
+    monkeypatch.setattr(reader, "PREFIXES", {"SH": {"999"}, "SZ": {"999"}})
+    return reader, reader.LocalMinutes(uuid.uuid4(), tmp_path, ())
+
+
+def _local_file(reader, access, code, raw, days, count, *, hf=True, original=False):
+    import hashlib
+
+    digest = hashlib.sha256(raw).hexdigest()
+    symbol, exchange = code.split(".")
+    root = "hf-1min" if hf else "tdx-min"
+    path = (f"hf-1min/2022plus/{exchange}/{symbol}.parquet" if original
+            else f"{root}/checked-v1/{exchange}/{symbol}.{digest}.parquet")
+    file = access.root / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_bytes(raw)
+    return reader.CatalogEntry(
+        "hf_1min" if hf else "tdx_local", code, "1m", min(days), max(days), path, digest, count,
+        "hf_1m" if hf else "vipdoc_1m", ("hf-checked-v1:" if hf else "tdx-checked-v1:") + digest,
+    )
+
+
+def test_local_minutes_auth_and_catalog(local_minutes, monkeypatch):
+    import csv
+    import uuid
+    from dataclasses import asdict, replace
+
+    r, a = local_minutes
+    code = "999991.SH"
+    day = DAY - dt.timedelta(days=1)
+    e = _local_file(r, a, code, b"synthetic", [day], 1, original=True)
+    with pytest.raises(r.MinuteReadError, match="access_denied"):
+        r.read_day(a.owner_id, code, day)
+    with pytest.raises(r.MinuteReadError, match="access_denied"):
+        r.read_day(uuid.uuid4(), code, day, access=replace(a, entries=(e,)))
+
+    def read(*entries):
+        return r.read_day(a.owner_id, code, day, access=replace(a, entries=entries))
+
+    for bad in ("999991.BJ", "../999991.SH", "999991.SH/../", "099991.SH"):
+        with pytest.raises(r.MinuteReadError, match="query_invalid"):
+            r.read_day(a.owner_id, bad, day, access=a)
+    assert read().source is None and len(read().missing) == 240
+    assert read(replace(e, kind="5m")).state == "missing"
+    out = io.StringIO()
+    table = csv.DictWriter(out, list(asdict(e)))
+    table.writeheader()
+    table.writerow(asdict(e))
+    assert r.catalog_entries(out.getvalue().encode()) == (e,)
+    for bad in (b"", b"code,kind", b"\xff", out.getvalue().encode() + b"partial"):
+        with pytest.raises(r.MinuteReadError, match="catalog_invalid"):
+            r.catalog_entries(bad)
+    for bad in (replace(e, rel_path="../outside"), replace(e, generator="not-checked"),
+                replace(e, splice_segment="vipdoc_1m"), replace(e, row_count=0)):
+        with pytest.raises(r.MinuteReadError, match="catalog_invalid"):
+            read(bad)
+    with pytest.raises(r.MinuteReadError, match="catalog_overlap"):
+        read(e, e)
+
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    with pytest.raises(r.MinuteReadError, match="reader_unavailable"):
+        read(e)
+    file = a.root / e.rel_path
+    file.write_bytes(b"modified")
+    with pytest.raises(r.MinuteReadError, match="file_changed"):
+        read(e)
+    file.unlink()
+    with pytest.raises(r.MinuteReadError, match="file_unavailable"):
+        read(e)
+    with pytest.raises(r.MinuteReadError, match="file_unsafe"):
+        r.read_day(a.owner_id, code, day, access=replace(a, root=Path("."), entries=(e,)))
+    if os.name == "posix":
+        target = a.root / "other"
+        target.write_bytes(b"synthetic")
+        file.symlink_to(target)
+        with pytest.raises(r.MinuteReadError, match="file_unsafe"):
+            read(e)
+
+
+def test_local_minutes_original_values(local_minutes):
+    r, _ = local_minutes
+    stamp = dt.datetime.combine(DAY, dt.time(9, 31), SHANGHAI)
+    valid = [1.001, 2, 1, 1.009, 0, 0]
+    assert r._minute(stamp, valid).close == 1.009
+    for index, n in [(0, 3), (2, 0), (3, float("nan")), (4, -.1), (4, .5),
+                     (4, 2**53+1), (5, float("inf")), (5, -1)]:
+        values = valid.copy()
+        values[index] = n
+        with pytest.raises(r.MinuteReadError, match="bar_invalid"):
+            r._minute(stamp, values)
+
+
+def test_local_minutes_file_limits_and_replacement(local_minutes, monkeypatch):
+    r, a = local_minutes
+    with pytest.raises(r.MinuteReadError, match="catalog_invalid"):
+        r.catalog_entries(b" " * (16 * 1024 * 1024 + 1))
+    e = _local_file(r, a, "999991.SH", b"data", [DAY], 1, hf=False)
+    with pytest.raises(r.MinuteReadError, match="file_unsafe"):
+        r._verified_bytes(a.root, e.rel_path, e.sha256, limit=3)
+
+    # Equal bytes and size do not prove this is the file stat() checked.
+    other = a.root / "replacement"
+    other.write_bytes(b"data")
+    original_open = Path.open
+
+    def replace_before_open(path, *args, **kwargs):
+        if path == a.root / e.rel_path:
+            other.replace(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_before_open)
+    with pytest.raises(r.MinuteReadError, match="file_changed"):
+        r._verified_bytes(a.root, e.rel_path, e.sha256)
+
+
+def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
+    """Exercise the reader's checks on two record batches even without Parquet installed."""
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+
+    r, a = local_minutes
+    e = _local_file(r, a, "999991.SH", b"two batches", [DAY], 2, hf=False)
+    stamp = dt.datetime.combine(DAY, dt.time(11, 30), SHANGHAI)
+    first = {"symbol": "999991", "exchange": "SH", "is_bj": False,
+             "timestamp": int(stamp.timestamp()) * 1_000_000, "volume": 0, "turnover": 0.0,
+             "open": 9.0, "high": 11.0, "low": 8.0, "close": 10.003}
+    last = dict(first, timestamp=first["timestamp"] + 91 * 60_000_000, close=10.007)
+    types = {k: type(v) for k, v in first.items()}
+    types["timestamp"] = ("us", "Asia/Shanghai")
+
+    class Column(list):
+        def __init__(self, value):
+            super().__init__([NS(as_py=lambda: value)])
+            self.null_count = int(value is None)
+
+        def cast(self, kind):
+            assert kind is int
+            return NS(to_pylist=lambda: [self[0].as_py()])
+
+    def batches(**_):
+        for row in (first, last):
+            if row is None:
+                raise OSError("damaged trailing batch")
+            cols = {k: Column(v) for k, v in row.items()}
+            yield NS(columns=cols.values(), column=cols.__getitem__)
+
+    def parquet(data):
+        assert data == b"two batches"
+        schema = NS(names=list(types), field=lambda k: NS(type=types[k]))
+        return nullcontext(NS(schema_arrow=schema, metadata=NS(num_rows=2), iter_batches=batches))
+
+    arrow = NS(
+        BufferReader=bytes, parquet=NS(ParquetFile=parquet),
+        string=lambda: str, large_string=lambda: "large", bool_=lambda: bool,
+        timestamp=lambda unit, tz: (unit, tz), int64=lambda: int, float64=lambda: float,
+        compute=NS(equal=lambda col, v: [x.as_py() == v for x in col],
+                   all=lambda flags: NS(as_py=lambda: all(flags))),
+    )
+    monkeypatch.setitem(sys.modules, "pyarrow", arrow)
+
+    def read(entry=e):
+        return r.read_day(a.owner_id, e.code, DAY, access=replace(a, entries=(entry,)))
+
+    result = read()
+    assert result.source == "tdx_local" and result.state == "partial"
+    assert len(result.missing) == 238 and "13:00" not in result.missing
+    assert [(m.timestamp, m.close, m.volume) for m in result.bars] == [
+        (stamp, 10.003, 0), (stamp + dt.timedelta(minutes=91), 10.007, 0),
+    ]
+    with pytest.raises(r.MinuteReadError, match="schema_invalid"):
+        read(replace(e, row_count=3))
+    with pytest.raises(r.MinuteReadError, match="catalog_mismatch"):
+        read(replace(e, date_to=DAY + dt.timedelta(days=1)))
+    for bad, reason in [
+        (dict(last, timestamp=first["timestamp"]), "timestamp_invalid"),
+        (dict(last, timestamp=first["timestamp"] - 60_000_000), "timestamp_invalid"),
+        (dict(last, symbol="999992"), "identity_invalid"),
+        (dict(last, close=None), "bar_invalid"),
+        (None, "file_invalid"),
+    ]:
+        last = bad
+        with pytest.raises(r.MinuteReadError, match=f"^{reason}$"):
+            read()
+
+
+def test_local_minutes_pyarrow_original_and_checked(local_minutes, capsys, monkeypatch):
+    from dataclasses import replace
+
+    pa = pytest.importorskip("pyarrow", reason="optional local Parquet reader")
+    pq = importlib.import_module("pyarrow.parquet")
+    r, a = local_minutes
+    hf_end = DAY - dt.timedelta(days=1)
+
+    def make(code, stamps, *, hf=True, original=False, change=None):
+        symbol, exchange = code.split(".")
+        n = len(stamps)
+        data = {
+            "symbol": [symbol] * n, "exchange": [exchange] * n, "is_bj": [False] * n,
+            "timestamp": pa.array(stamps, pa.timestamp("us", tz="Asia/Shanghai")),
+            "open": [10.01] * n, "high": [10.03] * n, "low": [10.01] * n,
+            "close": [10.02] * n, "volume": [100 if hf else 100.0] * n,
+            "turnover": [1001.765] * n,
+        }
+        data.update(change or {})
+        buf = pa.BufferOutputStream()
+        pq.write_table(pa.table(data), buf, row_group_size=32)
+        return _local_file(r, a, code, buf.getvalue().to_pybytes(),
+                           [s.date() for s in stamps], n, hf=hf, original=original)
+
+    times = [dt.datetime.combine(hf_end, dt.time(*divmod(n, 60)), SHANGHAI) for n in MINUTES]
+    first = times[0] + dt.timedelta(days=1)
+
+    def read(code, day, *entries):
+        return r.read_day(a.owner_id, code, day, access=replace(a, entries=entries))
+
+    for code in ("999991.SH", "999995.SZ"):
+        hf = make(code, [*times, first], original=True)
+        tdx = make(code, [times[-1], first, first + dt.timedelta(days=3)], hf=False)
+        full = read(code, hf_end, hf, tdx)
+        assert full.state == "full" and full.source == "hf_1min" and not full.missing
+        assert len(full.bars) == 240 and full.bars[-1].timestamp == times[-1]
+        assert read(code, DAY, hf).source is None
+        assert read(code, hf_end, tdx).state == "missing"
+        short = read(code, DAY, hf, tdx)
+        assert short.source == "tdx_local" and short.state == "partial"
+        assert len(short.missing) == 239 and short.missing[-1] == "15:00"
+        assert short.bars[0].volume == 100 and short.bars[0].turnover == 1001.765
+        empty = read(code, DAY + dt.timedelta(days=1), hf, tdx)
+        assert empty.state == "missing" and empty.expected_source == "tdx_local"
+        assert empty.source is None and not empty.bars
+    code = "999991.SH"
+    day = hf_end
+    e = make(code, times[:1])
+    assert read(code, day, e).source == "hf_1min"
+    for bad in [replace(e, row_count=2), replace(e, date_to=DAY)]:
+        with pytest.raises(r.MinuteReadError, match="schema_invalid|catalog_mismatch"):
+            read(code, day, bad)
+    for stamps in ([times[0]]*2, times[1::-1], [times[0].replace(hour=13, minute=0)],
+                   [times[0].replace(second=1)]):
+        with pytest.raises(r.MinuteReadError, match="timestamp_invalid"):
+            read(code, day, make(code, stamps))
+    for change in ({"exchange": ["SZ"]}, {"symbol": ["999992"]}, {"is_bj": [True]},
+                   {"open": [1]}, {"volume": [1.5]}, {"timestamp": [times[0].replace(tzinfo=None)]}):
+        with pytest.raises(r.MinuteReadError, match="identity_invalid|schema_invalid|bar_invalid"):
+            read(code, day, make(code, times[:1], change=change))
+
+    import csv
+    import hashlib
+    from dataclasses import asdict
+
+    path = Path(__file__).resolve().parents[3] / "scripts/offline/minute_view.py"
+    spec = importlib.util.spec_from_file_location("local_view", path)
+    view = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(view)
+    monkeypatch.setattr(r, "PREFIXES", {"SH": {"999"}, "SZ": set()})
+    monkeypatch.setattr(view, "show", lambda *_: pytest.fail("must not open GUI"))
+
+    def catalog(relative, entry):
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, list(asdict(entry)))
+        writer.writeheader()
+        writer.writerow(asdict(entry))
+        raw = buf.getvalue().encode()
+        file = a.root / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(raw)
+        return hashlib.sha256(raw).hexdigest()
+
+    no_trades = {"volume": [0], "turnover": [0.0], "open": [10.02],
+                 "low": [10.02], "high": [10.02]}
+    cli = ["--root", str(a.root), "--code", code[:6], "--check", "--hf-sha",
+           catalog(view.HF, e), "--tdx-sha",
+           catalog(view.TDX, make(code, [first], hf=False, change=no_trades))]
+    assert view.main([*cli, "--day", str(DAY)]) == 0
+    check = json.loads(capsys.readouterr().out)
+    assert check["source"] == "tdx_local" and check["count"] == 1
+    assert check["missing"] == 239 and "成交未核实" in check["note"]
+    assert not {"volume", "turnover", "vwap"} & check.keys()
+    assert list(view.segments([571, 572, 574, 690, 781, 782])) == [
+        [571, 572], [574], [690], [781, 782],
+    ]
+    assert view.main([*cli, "--day", str(hf_end)]) == 0
+    assert json.loads(capsys.readouterr().out)["source"] == "hf_1min"
+    assert view.main([*cli, "--day", "20260807"]) == 1
+    (a.root / view.HF).write_bytes(b"replaced")
+    assert view.main([*cli, "--day", str(DAY)]) == 1
