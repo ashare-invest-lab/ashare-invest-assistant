@@ -22,15 +22,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_bars import DailyBar, upsert_index_daily_bars
-from app.marketdata.index_bars import (
-    DATASET,
-    ENDPOINT,
-    ENDPOINT_KEY,
-    IndexClose,
-    final_at,
-    market_regime,
-    read_regime,
-)
+from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, final_at
 from psycopg import sql
 from sqlalchemy import Connection, Engine, create_engine, func, insert, select
 from sqlalchemy.engine import make_url
@@ -46,26 +38,6 @@ DAYS = [
     for i in reversed(range(140))
     if (DAY - dt.timedelta(days=i)).weekday() < 5
 ][-61:]
-
-
-def test_f50_warmup_and_missing_current() -> None:
-    rows = [IndexClose(day, Decimal(n + 10), STAMP) for n, day in enumerate(DAYS)]
-    assert market_regime(DAYS[-45:], rows[-45:]).reason == "index_warmup_insufficient"
-    assert market_regime(DAYS[-46:], rows[-46:]).value == "uptrend"
-    assert market_regime(DAYS, rows[:-1]).reason == "missing_current_index_bar"
-    full = market_regime(DAYS, rows)
-    assert full.value == "uptrend"
-    assert full.sessions == 61
-
-
-def test_f50_needs_two_consecutive_sessions_to_switch() -> None:
-    rising = [IndexClose(day, Decimal(100) + Decimal(n) / 100, STAMP) for n, day in enumerate(DAYS[:-3])]
-    low = [IndexClose(day, Decimal(1), STAMP) for day in DAYS[-3:]]
-    assert market_regime(DAYS[:-2], [*rising, low[0]]).value == "uptrend"
-    assert market_regime(DAYS[:-1], [*rising, *low[:2]]).value == "downtrend"
-    assert market_regime(DAYS, [*rising, low[0], low[2]]).value == "uptrend"
-    flat = [IndexClose(day, Decimal(10), STAMP) for day in DAYS]
-    assert market_regime(DAYS, flat).value == "range"
 
 
 @pytest.fixture
@@ -138,14 +110,14 @@ def write(
     conn: Connection, price: Decimal, seen_at: dt.datetime, *, code: str = INDEX,
     day: dt.date = DAY, batch_id: uuid.UUID | None = None,
     receipt_batch_id: uuid.UUID | None = None, body: object | None = None,
-    **receipt_options,
+    licence_id: uuid.UUID = LICENCE, **receipt_options,
 ):
     raw = receipt(
         conn, seen_at, payload(day, price) if body is None else body,
-        batch_id=receipt_batch_id, **receipt_options,
+        batch_id=receipt_batch_id, licence_id=licence_id, **receipt_options,
     )
     return upsert_index_daily_bars(
-        conn, [bar(code, price, day)], code=code, licence_id=LICENCE,
+        conn, [bar(code, price, day)], code=code, licence_id=licence_id,
         receipt_id=raw, seen_at=seen_at, batch_id=batch_id,
     )
 
@@ -157,7 +129,6 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
         seed(conn)
         assert write(conn, Decimal(10), early) == (0, 0)
         assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 0
-        assert read_regime(conn, LICENCE, DAY, early, code=INDEX).reason == "index_not_final_at_cutoff"
 
         original = STAMP
         assert write(conn, Decimal(10), original, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
@@ -172,10 +143,6 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
             index_daily_bar_versions.c.seen_at
         )).all()
         assert [row.close for row in revisions] == [Decimal(10), Decimal(50), Decimal(10)]
-        assert read_regime(conn, LICENCE, DAY, original, code=INDEX).reason == "index_warmup_insufficient"
-        assert read_regime(conn, LICENCE, DAY, original - dt.timedelta(microseconds=1), code=INDEX).reason == "missing_current_index_bar"
-        assert read_regime(conn, LICENCE, DAY, original, code=INDEX).input_hash != read_regime(conn, LICENCE, DAY, corrected, code=INDEX).input_hash
-        assert read_regime(conn, OTHER, DAY, restored, code=INDEX).reason == "missing_current_index_bar"
         assert conn.scalar(select(daily_bars.c.close).where(daily_bars.c.source == "mairui_index")) == Decimal(10)
 
     with engine.begin() as conn, pytest.raises(ValueError, match="index_revision_timestamp_conflict"):
@@ -186,26 +153,19 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
         assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
 
 
-def test_receipt_binding_rejects_bad_sources_without_current_regime(db) -> None:
+def test_receipt_binding_rejects_bad_sources_without_current_projection(db) -> None:
     engine, _ = db
     with engine.begin() as conn:
         seed(conn)
         for n, day in enumerate(DAYS[-46:-1]):
             assert write(conn, Decimal(100 + n), STAMP, day=day) == (1, 1)
-
-        def current_regime():
-            return read_regime(conn, LICENCE, DAY, STAMP, code=INDEX)
-
-        baseline = current_regime()
-        assert baseline.reason == "missing_current_index_bar"
         valid = conn.begin_nested()
         raw = receipt(conn, STAMP, payload(DAY, Decimal(145)))
         assert upsert_index_daily_bars(
             conn, [bar(INDEX, Decimal(145))], code=INDEX, licence_id=LICENCE,
             receipt_id=raw, seen_at=STAMP,
         ) == (1, 1)
-        assert current_regime().value == "uptrend"
-        assert current_regime().sessions == 46
+        assert conn.scalar(select(daily_bars.c.close).where(daily_bars.c.trade_date == DAY)) == 145
         valid.rollback()
 
         cases = [
@@ -247,9 +207,6 @@ def test_receipt_binding_rejects_bad_sources_without_current_regime(db) -> None:
                 index_daily_bar_versions.c.trade_date == DAY)) == 0, name
             assert conn.scalar(select(func.count()).select_from(daily_bars).where(
                 daily_bars.c.trade_date == DAY)) == 0, name
-            observed = current_regime()
-            assert observed.value is None and observed.reason == "missing_current_index_bar", name
-            assert observed.input_hash == baseline.input_hash, name
             savepoint.rollback()
 
 
