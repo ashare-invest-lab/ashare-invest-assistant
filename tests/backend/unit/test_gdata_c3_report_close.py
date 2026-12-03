@@ -34,6 +34,43 @@ NO_PRE_CLOSE = "999993.SH"
 ZERO_PRE_CLOSE = "999994.SH"
 
 
+@pytest.mark.parametrize(
+    ("values", "minute"),
+    [((0, True, True), 59), ((21, False, False), 20),
+     ((0, False, False), 20), ((1, True, False), 20)],
+)
+def test_report_rejects_limit_scalars_without_daily_proof(
+    values: tuple[int, bool, bool], minute: int,
+) -> None:
+    keys = dimensions.GROUPS["sentiment"]
+    units = ("count", "bool", "bool")
+    at = dt.datetime.combine(DAY, dt.time(17, minute), BEIJING).isoformat()
+    registry = {k: {"unit": u, "status": "declared"} for k, u in zip(keys, units, strict=True)}
+    scalars = [
+        {"feature_key": k, "unit": u, "value": v, "date": str(DAY), "available_at": at,
+         "basis": {"verified": True, "source": "mairui", "receipt": "unverified"}}
+        for k, u, v in zip(keys, units, values, strict=True)
+    ]
+    instrument = daily_snapshot._instrument(CURRENT, "main", [], [])
+    instrument["scalars"] = scalars
+    body = {"schema_version": daily_snapshot.OWNED_VERSION, "trade_date": str(DAY),
+            "sessions": [str(DAY)], "instruments": [instrument]}
+    conn = Mock()
+    conn.execute.return_value = [
+        SimpleNamespace(_mapping={"items": body}, hash=dimensions.digest(body), id=uuid.uuid4())
+    ]
+    data = dimensions.load_inputs(conn, OWNER, CURRENT, DAY, NOW, registry)
+    group, evidence, basis = dimensions.collect(conn, data, "sentiment")
+    assert group["data_status"] == "unavailable"
+    assert group["facts"] == []
+    assert group["data_as_of"] is None
+    assert basis == {}
+    assert {g["key"] for g in group["gaps"]} == set(keys)
+    assert all(e["value"] is None for e in evidence)
+    assert "20" in group["gaps"][0]["message"]
+    assert all("收盘" in g["message"] for g in group["gaps"][1:])
+
+
 def _stock(code: str, **fields: object) -> dict[str, object]:
     return {
         "security_code": code, "data_status": "unavailable", "close": None,

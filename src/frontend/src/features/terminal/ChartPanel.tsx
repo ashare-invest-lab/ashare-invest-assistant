@@ -13,9 +13,10 @@ import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import { IntradayChart } from '../../components/charts/IntradayChart';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
-import { bjToChartTime, fmtAmount, fmtClock, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
+import { bjToChartTime, fmtAmount, fmtClock, fmtPrice, pctClass, signed } from '../../lib/format';
 import { dayMinutes } from '../../lib/market';
-import { isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
+import { quoteClockText } from '../../lib/quoteDisplay';
+import { AFTER_HOURS_QUOTE, DAILY_CLOSE_PENDING, terminalQuoteDisplay } from './terminalQuoteDisplay';
 
 function min1EmptyText(gap?: Gap): string {
   switch (gap?.reason) {
@@ -66,10 +67,9 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const minuteGap = minuteBars?.gaps[0];
   const asOf = minuteBars?.data_as_of ? fmtClock(minuteBars.data_as_of) : null;
   const changePct = minuteBars?.items.length && pre === null ? null : q?.change_pct;
-  const freshness = { now: serverTime, session, tradeDate: serverTradeDate ?? undefined, staleThresholdS };
-  const displayStatus = q && row.data_status === 'fresh' && serverTime !== undefined && isQuoteStale(q.t, freshness) ? 'stale' : row.data_status;
-  const closeTag = q ? quoteCloseTag(row.data_status, q.t, row.data_as_of, freshness) : null;
-  const quoteTime = !closeTag && q?.t ? fmtTime(q.t) : null;
+  const { asOf: quoteAsOf, status, pendingClose, closeTag, formalLabel, chartTime } = terminalQuoteDisplay(row, {
+    now: serverTime, session, tradeDate: serverTradeDate ?? undefined, staleThresholdS,
+  });
   return (
     <>
       <div className="quote-head" data-testid="quote-head">
@@ -84,10 +84,11 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
               {changePct != null ? `(${signed(changePct)}%)` : '—'}
             </span>
             <span className="muted small mono">成交额 {fmtAmount(q.amount)}</span>
-            {quoteTime ? <span className="muted small mono" title={quoteTime}>{quoteClockText(quoteTime)}</span> : null}
+            {chartTime ? <span className="muted small mono" title={chartTime}>{quoteClockText(chartTime)}</span> : null}
+            {pendingClose || formalLabel ? <span className="muted small">{pendingClose ? DAILY_CLOSE_PENDING : formalLabel}</span> : null}
           </>
         ) : <span className="muted">无实时行情</span>}
-        <DataStatusTag status={displayStatus} asOf={row.data_as_of} />
+        {pendingClose ? <span className="muted small">{AFTER_HOURS_QUOTE}</span> : <DataStatusTag status={status} asOf={quoteAsOf} />}
       </div>
       <div className="chart-title">
         日 K（{daily.first?.adjust === 'none' ? '不复权，前复权数据不可用已回落' : '前复权'}）<span className="muted small">　▲/▼ = 候选信号标记（策略简称 + 动作）</span>

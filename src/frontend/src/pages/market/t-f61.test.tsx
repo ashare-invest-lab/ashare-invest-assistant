@@ -159,6 +159,33 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     mount(path, { ...base, breadth: { ...base.breadth!, up: 9000, down: 500, flat: 500, up_ratio: '0.2500' } });
     const panel = await screen.findByTestId('breadth-panel');
     expect(panel).toHaveTextContent('上涨占比25.0%');
+    expect(panel).toHaveTextContent('按 10000 家计算');
+  });
+
+  it.each([
+    { eligible: 5222, observed: 5, trading: 5, up: 0, flat: 2, down: 3, percent: '0.0%', total: 5 },
+    { eligible: 12, observed: 9, trading: 7, up: 1, flat: 1, down: 2, percent: '25.0%', total: 4 },
+    { eligible: 3, observed: 3, trading: 3, up: 2, flat: 0, down: 1, percent: '66.7%', total: 3 },
+  ])('观察 $observed 家时，在上涨占比旁显示实际计入的 $total 家', async (s) => {
+    mount(path, {
+      ...base,
+      basis: { ...basis, eligible: s.eligible, observed: s.observed, trading: s.trading, missing: s.eligible - s.observed },
+      breadth: { ...base.breadth!, up: s.up, flat: s.flat, down: s.down,
+        up_ratio: (s.up / s.total).toFixed(4), flat_ratio: (s.flat / s.total).toFixed(4), down_ratio: (s.down / s.total).toFixed(4) },
+    });
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent(`上涨占比${s.percent}按 ${s.total} 家计算`);
+  });
+
+  it.each([
+    { up: 0, flat: 0, down: 0 },
+    { up: 0, flat: -1, down: 4 },
+    { up: 0.5, flat: 0.5, down: 1 },
+    { up: Number.MAX_SAFE_INTEGER, flat: 0, down: 1 },
+  ])('家数 $up / $flat / $down 不合格时保留服务端比例', async (counts) => {
+    mount(path, { ...base, breadth: { ...base.breadth!, ...counts, up_ratio: '0.0000' } });
+    const panel = await screen.findByTestId('breadth-panel');
+    expect(panel).toHaveTextContent('上涨占比0.0%计算家数未知');
   });
 
   it('计数部分缺失时仍按完整比例绘制条形', async () => {
@@ -168,6 +195,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(panel).toHaveTextContent('平盘 0');
     expect(panel).toHaveTextContent('下跌 1');
     expect(panel).toHaveTextContent('上涨占比66.7%');
+    expect(panel).toHaveTextContent('计算家数未知');
     expect(panel.querySelector('.breadth-bar')).not.toBeNull();
   });
 
@@ -175,6 +203,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     mount(path, { ...base, breadth: { ...base.breadth!, up_ratio: null } });
     const panel = await screen.findByTestId('breadth-panel');
     expect(panel).toHaveTextContent('上涨占比—');
+    expect(panel).not.toHaveTextContent(/按 \d+ 家计算/);
     expect(panel.querySelector('.breadth-bar')).toBeNull();
   });
 

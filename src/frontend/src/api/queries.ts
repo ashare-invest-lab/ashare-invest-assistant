@@ -196,9 +196,10 @@ export const useDailyReportPages = (limit = 20) =>
     getNextPageParam: (last) => last.next_cursor,
   });
 
-export const useDailyReport = (date: string | undefined) =>
+export const useDailyReport = (date: string | undefined, owner?: string) =>
   useQuery({
-    queryKey: qk.dailyReport(date ?? ''),
+    // Keep the stream's date invalidation prefix. Never reuse another /me's report.
+    queryKey: owner ? [...qk.dailyReport(date ?? ''), owner] : qk.dailyReport(date ?? ''),
     queryFn: ({ signal }) => apiGet<DailyReport>(`/daily-reports/${encodeURIComponent(date!)}`, undefined, signal),
     enabled: !!date,
   });

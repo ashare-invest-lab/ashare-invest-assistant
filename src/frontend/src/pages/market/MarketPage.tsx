@@ -105,9 +105,21 @@ function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   );
 }
 
+function breadthSampleCount(breadth: MarketOverview['breadth']): number | null {
+  if (!breadth) return null;
+  let total = 0;
+  for (const count of [breadth.up, breadth.flat, breadth.down]) {
+    if (count == null || !Number.isSafeInteger(count) || count < 0) return null;
+    total += count;
+  }
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
-  const hasRatios = b?.up_ratio !== null && b?.up_ratio !== undefined
+  const hasUpRatio = b?.up_ratio != null;
+  const sampleCount = breadthSampleCount(b);
+  const hasRatios = hasUpRatio
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
   return (
@@ -129,7 +141,11 @@ function BreadthPanel({ m }: { m: MarketOverview }) {
           <div><label>涨停</label><b className="mono up">{countText(b?.limit_up)}</b></div>
           <div><label>跌停</label><b className="mono down">{countText(b?.limit_down)}</b></div>
           <div><label>两市成交额</label><b className="mono">{fmtAmount(m.turnover_total)}</b></div>
-          <div><label>上涨占比</label><b className="mono">{b?.up_ratio === null || b?.up_ratio === undefined ? '—' : `${fmtNum(Number(b.up_ratio) * 100, 1)}%`}</b></div>
+          <div>
+            <label>上涨占比</label>
+            <b className="mono">{hasUpRatio ? `${fmtNum(Number(b.up_ratio) * 100, 1)}%` : '—'}</b>
+            {hasUpRatio && <div className="muted small">{sampleCount === null ? '计算家数未知' : `按 ${sampleCount} 家计算`}</div>}
+          </div>
         </div>
       </div>
     </section>

@@ -273,6 +273,8 @@ class Connection:
                 field = key[:-2] if key.endswith("_1") else key
                 if selected and hasattr(selected[0], field):
                     selected = [row for row in selected if getattr(row, field) == value]
+            if bucket == "review_versions" and "ORDER BY app.review_versions.version_no DESC" in rendered:
+                selected.sort(key=lambda row: row.version_no, reverse=True)
             return Result(selected)
         if "count(" in rendered:
             return Result([0])
@@ -649,16 +651,16 @@ def test_tt119_reviews_available_at_pit_pending_mainline(
     uuid.UUID(str(review_id))
     assert dt.datetime.fromisoformat(body["created_at"]) == NOW
 
-    monkeypatch.setattr(service, "_now", lambda: late_commit + dt.timedelta(minutes=1))
+    monkeypatch.setattr(service, "_now", lambda: late_commit)
     detail = world.client.get(f"/api/v1/reviews/{review_id}")
     assert detail.status_code == 200, detail.text
 
-    # docs/api-contract.md §7.8.1 defines trade_ids as linked trades.
-    # §7.8.4 (L-042/043) applies the frozen cutoff to evidence and observations.
+    # §7.8.4 freezes both the visible and excluded IDs at save time.
     for review in (body, detail.json()):
         version = review["current_version"]
         assert version["version_no"] == 1
-        assert sorted(version["trade_ids"]) == sorted(payload["trade_ids"])
+        assert version["trade_ids"] == [str(visible_trade_id)]
+        assert version["excluded_trade_ids"] == [str(late_trade_id)]
         assert review["evidence"] == version["evidence"]
         trade_evidence = [item for item in review["evidence"] if item["key"] == "trade"]
         assert [item["value"] for item in trade_evidence] == [str(visible_trade_id)]
@@ -667,6 +669,28 @@ def test_tt119_reviews_available_at_pit_pending_mainline(
         trade_events = [item for item in review["timeline"] if item["kind"] == "trade"]
         assert [item["resource_id"] for item in trade_events] == [str(visible_trade_id)]
         assert trade_events[0]["evidence_ids"] == [trade_evidence[0]["id"]]
+
+    # At the second batch's commit instant, explicitly resubmit both trades.
+    versions = f"/api/v1/reviews/{review_id}/versions"
+    revised = world.client.post(
+        versions, json={**payload, "base_version_no": 1},
+        headers={"X-CSRF-Token": "owner-csrf"},
+    )
+    assert revised.status_code == 201, revised.text
+    current = revised.json()["current_version"]
+    assert current["version_no"] == 2
+    assert current["trade_ids"] == payload["trade_ids"]
+    assert current["excluded_trade_ids"] == []
+    assert {
+        item["value"]: dt.datetime.fromisoformat(item["data_as_of"])
+        for item in current["evidence"] if item["key"] == "trade"
+    } == {
+        str(visible_trade_id): visible_commit, str(late_trade_id): late_commit,
+    }
+    monkeypatch.setattr(service, "_now", lambda: late_commit + dt.timedelta(minutes=1))
+    original = world.client.get(f"{versions}/1")
+    assert original.status_code == 200, original.text
+    assert original.json() == body["current_version"]
 
 
 def test_tt119_reviews_other_user_isolation_pending_route(world: Any) -> None:
