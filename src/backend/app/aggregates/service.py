@@ -178,12 +178,15 @@ def terminal(
         if code in master and item.price is not None and item.t is not None
     }
     priced: set[str] = set()
+    post_close_holdings = 0
     valuations: dict[str, tuple[Decimal, dt.datetime | None]] = {}
     for code, held in positions.items():
         current_quote = row_quotes.get(code)
         at: dt.datetime | None
         if current_quote is not None:
             price, at = Decimal(current_quote.price), current_quote.t
+            if quotes[code].post_close_snapshot:
+                post_close_holdings += 1
         elif code in master and held.price is not None:
             price, at = held.price, held.price_at
         else:
@@ -339,6 +342,7 @@ def terminal(
         account_out = m.Account(
             account_id=account_id,
             total_assets=str(total) if total is not None else None,
+            post_close_snapshot_holdings=post_close_holdings if verified else None,
             cash_available=str(available) if available is not None else None,
             cash_available_basis=getattr(account, "cash_available_basis", None),
             position_pct=str(market_value / total * 100)

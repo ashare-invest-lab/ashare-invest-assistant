@@ -202,6 +202,28 @@ def test_contract_pnl_day(
         assert transfer_close.compare(base_close)
 
 
+def test_post_close_marks_follow_the_valued_holdings(world: World) -> None:
+    world.quotes[WATCHED] = world.quotes[WATCHED].model_copy(update={"post_close_snapshot": True})
+    account = world.terminal().account
+    assert account and account.post_close_snapshot_holdings == 0
+
+    world.quotes[HELD] = world.quotes[HELD].model_copy(update={"post_close_snapshot": True})
+    watched = world.terminal("watchlist")
+    assert [row.security_code for row in watched.rows] == [WATCHED]
+    assert watched.account and watched.account.post_close_snapshot_holdings == 1
+    assert watched.account.total_assets == "2100"
+
+    world.acc.cash = None
+    unknown = world.terminal("holdings").account
+    assert unknown and unknown.total_assets is None and unknown.post_close_snapshot_holdings == 1
+    world.quotes[HELD].price = None  # Falls back to the broker holding's reference.
+    fallback = world.terminal().account
+    assert fallback and fallback.post_close_snapshot_holdings == 0
+    world.acc.positions_verified = False
+    unverified = world.terminal().account
+    assert unverified and unverified.post_close_snapshot_holdings is None
+
+
 def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -> None:
     base_closes = world.closes.pop(BASE_DAY)
     missing = world.terminal("watchlist")

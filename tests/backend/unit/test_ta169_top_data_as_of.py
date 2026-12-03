@@ -49,6 +49,7 @@ class World:
     watched: list[str] = field(default_factory=list)
     focused: list[str] = field(default_factory=list)
     positions: dict[str, Any] = field(default_factory=dict)
+    post_close_codes: set[str] = field(default_factory=set)
     times: dict[str, str | None] = field(default_factory=dict)
     reads: list[str] = field(default_factory=list)
 
@@ -117,6 +118,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
                     t=NOW.isoformat(),
                     data_status=DataStatus.STALE,
                     data_as_of=state.times.get(code),
+                    post_close_snapshot=code in state.post_close_codes,
                     gaps=[],
                 )
                 for code in codes
@@ -246,6 +248,8 @@ def test_terminal_top_data_as_of_null_when_rows_all_null(
 
 
 def test_terminal_top_data_as_of_ignores_truncated_rows(world: World) -> None:
+    world.positions = {code: position() for code in CODES}
+    world.post_close_codes = {CODES[-1]}
     world.watched = CODES[:]
     world.times = {code: LATE for code in CODES}
     world.times[CODES[0]] = EARLY
@@ -253,6 +257,7 @@ def test_terminal_top_data_as_of_ignores_truncated_rows(world: World) -> None:
     response = world.client.get("/api/v1/terminal?scope=watchlist")
     assert response.status_code == 200
     payload = response.json()
+    assert payload["account"]["post_close_snapshot_holdings"] == 1
     assert len(payload["rows"]) == 300
     assert payload["truncated"] is True
     assert CODES[-1] not in {row["security_code"] for row in payload["rows"]}

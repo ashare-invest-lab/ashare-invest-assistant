@@ -13,6 +13,7 @@ import { EvidenceChips } from '../components/EvidenceChips';
 import { CardDisclaimer } from '../components/RiskDisclosure';
 import { DIMENSION, EXECUTABILITY, GAP_REASON, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
 import { fmtNum, fmtTime, pctClass, signed } from '../lib/format';
+import { ArchivedValuation } from '../features/daily/ArchivedValuation';
 import { PENDING_ROUTE, STOCK_FILTERS, type StockFilter } from './dailyReportRoutes';
 
 const CHANGE = { new: { t: '新增', c: 'blue' }, changed: { t: '有变化', c: 'orange' }, unchanged: { t: '无变化', c: 'default' }, removed: { t: '已移出', c: 'default' } } as const;
@@ -185,6 +186,7 @@ function AccountPanel({ r }: { r: DailyReport }) {
             <div><label>总仓位</label><b className="mono">{a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}</b></div>
             <div><label>当日盈亏</label><b className={`mono ${pctClass(a.pnl_day)}`}>{a.pnl_day === null ? '—（缺少计算基准）' : signed(a.pnl_day)}</b></div>
           </div>
+          <ArchivedValuation report={r} />
           <div className="regime">
             <div className="small">
               大盘环境 <Tag color={labelOf(REGIME, r.market.regime) ? 'blue' : undefined}>{r.market.regime ? (labelOf(REGIME, r.market.regime) ?? '未知') : '未知'}</Tag>

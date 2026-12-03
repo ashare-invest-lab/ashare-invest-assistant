@@ -491,6 +491,8 @@ export interface BarsResponse extends DataStatusBlock {
 }
 export interface TerminalAccount {
   account_id: Uuid;
+  /** 账户完整持仓估值中实际采用盘后快照的数量。缺项表示未核实或旧响应。 */
+  post_close_snapshot_holdings?: number | null;
   total_assets: Decimal | null;
   cash_available: Decimal | null;
   cash_available_basis?: 'broker_available' | 'snapshot_balance' | 'trade_balance' | null;

@@ -233,6 +233,9 @@ class Account(Model):
 
     basis: MarketBasis | None = None
     account_id: uuid.UUID
+    post_close_snapshot_holdings: int | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
     total_assets: str | None
     cash_available: str | None
     cash_available_basis: (

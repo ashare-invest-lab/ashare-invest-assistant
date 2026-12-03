@@ -32,6 +32,7 @@ class QuoteItem(Shape):
     t: str | None = None
     closing_snapshot_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
     formal_close_at: dt.datetime | None = Field(default=None, exclude=True)
+    post_close_snapshot: bool = Field(default=False, exclude=True)
     data_status: DataStatus
     data_as_of: str | None = None
     gaps: list[Gap]
@@ -308,6 +309,7 @@ def read_quotes(
             item.data_status = DataStatus.STALE if expired or post_close else DataStatus.FRESH
             item.gaps = []
             if post_close:
+                item.post_close_snapshot = True
                 observed: dt.datetime = realtime_row.ts.astimezone(BEIJING)
                 if receipt is not None and observed.time() >= MARKET_CLOSE:
                     item.closing_snapshot_at = observed

@@ -23,7 +23,11 @@ export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount 
   const messages = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'account.cash_available', 'account.pnl_day'].includes(g.key)).map(g => g.message))];
   return (
     <div className="acct-strip" data-testid="account-strip">
-      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b></div>
+      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b>
+        {account.post_close_snapshot_holdings != null ? (
+          <span className="muted small">{account.post_close_snapshot_holdings} 只持仓按盘后快照估值</span>
+        ) : null}
+      </div>
       <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b>
         {cashBasis === 'trade_balance' || cashBasis === 'snapshot_balance' ? (
           <span className="muted small">{cashBasis === 'trade_balance' ? '按成交末余额参考' : '按快照余额参考'}</span>
