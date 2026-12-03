@@ -9,7 +9,7 @@ import logging
 import uuid
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -169,6 +169,9 @@ class UpsertStats:
     _reconcile_sink: ReconcileSink | None = field(default=None, repr=False, compare=False)
     blocked_bj_unconfirmed: int = 0
     licence_rows: int = 0
+    _hfq_closes: tuple[Decimal | None, Decimal | None] = field(
+        default=(None, None), repr=False, compare=False
+    )
 
     def reconcile_after_transaction(self, *, committed: bool) -> None:
         """事务拥有者在提交成功或回滚后调用；不能把 UPDATE 成功当成提交成功。"""
@@ -417,6 +420,16 @@ def daily_bar_write_allowed(code: str, *, licence_update: bool = False) -> bool:
     )
 
 
+def upsert_mairui_hfq_bar(
+    conn: Connection, bar: DailyBar, *, licence: uuid.UUID, seen: dt.datetime
+) -> tuple[Decimal | None, Decimal | None]:
+    """Thin typed delegator into the sole ``market.daily_bars`` writer."""
+    stats = upsert_daily_bars(
+        conn, source="mairui", licence_id=licence, fetched_at=seen, hfq_bar=bar
+    )
+    return stats._hfq_closes
+
+
 def upsert_daily_bars(
     conn: Connection,
     result: FetchResult | None = None,
@@ -426,10 +439,11 @@ def upsert_daily_bars(
     fetched_at: dt.datetime | None = None,
     reconcile_sink: ReconcileSink | None = None,
     source_licence_update: SourceLicenceUpdate | None = None,
+    hfq_bar: DailyBar | None = None,
 ) -> UpsertStats:
-    """追加日线、对账替换，或仅按 key/match 更新麦蕊 source_licence_id。
+    """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
-    source_licence_update 独占元数据模式，不修改行情字段；dry-run 返回匹配行数。
+    source_licence_update 与 hfq_bar 均为独占模式，互不混用；不修改其余模式行为。
 
     默认不替换并保留原冲突计数。启用替换须由调用方显式提供 sink，
     sink 必须同步持久化，失败须抛异常。
@@ -443,6 +457,100 @@ def upsert_daily_bars(
         raise TypeError("source must be a non-empty str")
     if licence_id is not None and not isinstance(licence_id, uuid.UUID):
         raise TypeError("licence_id must be uuid.UUID or None")
+
+    if hfq_bar is not None:
+        if (
+            source != "mairui"
+            or result is not None
+            or reconcile_sink is not None
+            or source_licence_update is not None
+        ):
+            raise ValueError("hfq_bar requires exclusive mairui HFQ mode")
+        if licence_id is None:
+            raise ValueError("licence_id is required for hfq_bar")
+        if fetched_at is None or fetched_at.utcoffset() is None:
+            raise ValueError("timezone_required")
+        if not daily_bar_write_allowed(hfq_bar.code):
+            return UpsertStats(
+                inserted=0, unchanged=0, conflicts=0,
+                issues=("blocked_bj_unconfirmed",), blocked_bj_unconfirmed=1,
+            )
+        b = daily_bars.c
+        key = (b.code == hfq_bar.code) & (b.trade_date == hfq_bar.trade_date)
+        unadjusted = conn.execute(
+            select(b.close, b.source_licence_id, b.fetched_at)
+            .where(key, b.adj_type == "none", b.source == "mairui")
+            .with_for_update()
+        ).one_or_none()
+        if unadjusted and unadjusted.source_licence_id != licence_id:
+            return UpsertStats(inserted=0, unchanged=0, conflicts=1, issues=())
+        raw = unadjusted.close if unadjusted and unadjusted.fetched_at <= fetched_at else None
+        latest = (
+            conn.execute(select(daily_bars).where(key, b.adj_type == "hfq").with_for_update())
+            .mappings()
+            .one_or_none()
+        )
+        if latest is not None:
+            if (
+                latest["source"] != "mairui"
+                or latest["source_licence_id"] != licence_id
+                or latest["fetched_at"] > fetched_at
+            ):
+                return UpsertStats(inserted=0, unchanged=0, conflicts=1, issues=())
+            if latest["fetched_at"] == fetched_at:
+                if _bar_key(hfq_bar) == _value_key(latest):
+                    return UpsertStats(
+                        inserted=0, unchanged=1, conflicts=0, issues=(),
+                        _hfq_closes=(raw, latest["close"]),
+                    )
+                issue = f"daily_bar_conflict:{hfq_bar.code}:{hfq_bar.trade_date.isoformat()}"
+                return UpsertStats(inserted=0, unchanged=0, conflicts=1, issues=(issue,))
+        fields = dict(
+            asdict(hfq_bar),
+            adj_type="hfq",
+            fetched_at=fetched_at,
+            source="mairui",
+            source_licence_id=licence_id,
+        )
+        hfq_keys = ("code", "trade_date", "adj_type")
+        hfq = conn.execute(
+            pg_insert(daily_bars)
+            .values(fields)
+            .on_conflict_do_update(
+                index_elements=list(hfq_keys),
+                set_={k: v for k, v in fields.items() if k not in hfq_keys},
+                where=(b.source == "mairui")
+                & (b.source_licence_id == licence_id)
+                & (b.fetched_at < fetched_at),
+            )
+            .returning(b.close)
+        ).scalar_one_or_none()
+        if hfq is None:
+            stored = (
+                conn.execute(select(daily_bars).where(key, b.adj_type == "hfq"))
+                .mappings()
+                .one_or_none()
+            )
+            if (
+                stored is not None
+                and stored["source"] == "mairui"
+                and stored["source_licence_id"] == licence_id
+                and stored["fetched_at"] == fetched_at
+                and _bar_key(hfq_bar) == _value_key(stored)
+            ):
+                return UpsertStats(
+                    inserted=0, unchanged=1, conflicts=0, issues=(),
+                    _hfq_closes=(raw, stored["close"]),
+                )
+            return UpsertStats(inserted=0, unchanged=0, conflicts=1, issues=())
+        return UpsertStats(
+            inserted=int(latest is None),
+            unchanged=0,
+            conflicts=0,
+            issues=(),
+            replaced=int(latest is not None),
+            _hfq_closes=(raw, hfq),
+        )
 
     if source_licence_update is not None:
         if source != "mairui" or result is not None or reconcile_sink is not None:
