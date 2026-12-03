@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, select, update
+from sqlalchemy.exc import DBAPIError
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
@@ -19,6 +20,8 @@ from app.marketdata.daily_bars import DailyBarsResult, UpsertStats, upsert_daily
 AUDIT_DIR = Path("/run/aia/state/daily-bars-reconcile")
 UNAVAILABLE = "daily_bars_reconcile_unavailable"
 UNCONFIRMED = "daily_bars_reconcile_unconfirmed"
+PAGE_HELD = "daily_bars_local_reference_page_held"
+COMMIT_REJECTED = "daily_bars_reconcile_commit_rejected"
 
 
 class DailyReferenceAudit:
@@ -99,6 +102,10 @@ class DailyReferenceAudit:
         )
         return self.result
 
+    def rolled_back(self) -> None:
+        for record in list(self.pending.values()):
+            self.write(dict(record, kind="replace_result", value="rolled_back"))
+
     @contextmanager
     def transaction(self, engine: Engine) -> Iterator[Connection]:
         """Publish success only after the committed result is on disk."""
@@ -123,10 +130,21 @@ class DailyReferenceAudit:
                     )
             except BaseException:
                 tx.rollback()
-                for record in list(self.pending.values()):
-                    self.write(dict(record, kind="replace_result", value="rolled_back"))
+                self.rolled_back()
                 raise
-            tx.commit()
+            try:
+                tx.commit()
+            except Exception as exc:
+                if not self.pending:
+                    raise
+                # A server-side rejection of COMMIT rolls back the transaction. A lost
+                # connection/acknowledgement, including SQLSTATE 40003, proves neither outcome.
+                if isinstance(exc, DBAPIError) and not exc.connection_invalidated:
+                    state = getattr(exc.orig, "sqlstate", None) or ""
+                    if state.startswith("23") or state in ("P0001", "40001", "40P01"):
+                        self.rolled_back()
+                        raise DailyBarsPlanError(COMMIT_REJECTED) from exc
+                raise DailyBarsPlanError(UNCONFIRMED) from exc
         if self.pending:
             # A crash or storage failure here leaves a durable failed intent, never a success.
             assert self.result is not None  # noqa: S101 - the writer completed before commit.

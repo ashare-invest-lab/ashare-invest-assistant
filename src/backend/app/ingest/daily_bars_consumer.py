@@ -50,7 +50,12 @@ from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import daily_bars_seam
-from app.ingest.daily_reference_audit import UNAVAILABLE, AuditUnconfirmedError, DailyReferenceAudit
+from app.ingest.daily_reference_audit import (
+    PAGE_HELD,
+    UNAVAILABLE,
+    AuditUnconfirmedError,
+    DailyReferenceAudit,
+)
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
@@ -528,7 +533,7 @@ def process(
             DailyReferenceAudit(item_id, item["pipeline_run_id"], may_replace)
             if is_routine or multiday else None
         )
-        audit_blocked: set[str] = set()
+        audit_blocked: dict[tuple[str, str], str] = {}
         writable = False
 
         def save_plan(plan: list[list[str]]) -> list[list[str]]:
@@ -582,7 +587,7 @@ def process(
         history_window_deferred = False
         unready: set[str] = set()
 
-        def code_ready(conn: Connection, code: str) -> bool:
+        def code_ready(conn: Connection, code: str) -> bool | None:
             nonlocal writable
             if auto_cell is not None and gapfill is not None and (
                 not still_missing or gapfill.outstanding(conn, auto_cell, item_id) is False
@@ -617,8 +622,21 @@ def process(
                         journal.append(None)
                         writable = True
                     except DailyBarsPlanError:
-                        audit_blocked.add(code)
-                        return True
+                        stored: dict[dt.date, bool] = dict(conn.execute(select(
+                            daily_bars.c.trade_date, replaceable_local_day()
+                        ).where(
+                            daily_bars.c.code == code, daily_bars.c.trade_date.in_(days),
+                            daily_bars.c.adj_type == "none",
+                        )).tuples().all())
+                        for day in days:
+                            if stored.get(day):
+                                audit_blocked[code, day.isoformat()] = UNAVAILABLE
+                            elif day not in stored or not ready_for_window(
+                                conn, code, item["source_licence_id"], (day,),
+                                now=clock(), user_id=item["user_id"],
+                            ):
+                                audit_blocked[code, day.isoformat()] = PAGE_HELD
+                        return None
             return ready
 
         def check_recovery_send(
@@ -852,7 +870,18 @@ def process(
             if audit_blocked:
                 status = "partial"
                 stats["issues"] = [*cast(Sequence[str], stats.get("issues", [])), UNAVAILABLE]
-                stats["reconcile_blocked_codes"] = len(audit_blocked)
+                stats["missing"] = cast(int, stats.get("missing", 0)) + len(audit_blocked)
+                stats["reconcile_blocked_codes"] = len({code for code, _ in audit_blocked})
+                stats["target_results"] = [
+                    *cast(list[dict[str, str]], stats.get("target_results", [])),
+                    *({"code": code, "trade_date": date, "missing_reason": reason}
+                      for (code, date), reason in sorted(audit_blocked.items())),
+                ]
+                if multiday:
+                    stats["missing_dates"] = sorted({
+                        *cast(list[str], stats.get("missing_dates", [])),
+                        *(date for _, date in audit_blocked),
+                    })
             has_checkpoint = "history_checkpoint" in stats
             prior_details = audit.get("target_results", [])
             if evidence := stats.get("history_evidence"):

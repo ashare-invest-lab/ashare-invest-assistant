@@ -523,7 +523,7 @@ def fetch_mairui_daily_bars(
     receipt_path: Path | None = None,
     batch_kind: str = "daily",
     run_recorder: Callable[..., None] | None = None,
-    code_ready: Callable[[str], bool] | None = None,
+    code_ready: Callable[[str], bool | None] | None = None,
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
@@ -652,10 +652,22 @@ def fetch_mairui_daily_bars(
     page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
-    ready = {
-        code for code in codes if not yield_after_page and code_ready and code_ready(code)
-    }
-    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
+    ready: set[str] = set()
+    withheld: set[str] = set()
+
+    def skip_code(code: str) -> bool:
+        state = code_ready(code) if code_ready else False
+        if state is None:
+            withheld.add(code)
+        elif state:
+            ready.add(code)
+        return state is not False
+
+    if not yield_after_page:
+        for code in codes:
+            skip_code(code)
+    skipped = ready | withheld
+    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in skipped
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
     planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
@@ -670,7 +682,8 @@ def fetch_mairui_daily_bars(
             user_id,
             window_trading_days,
             status="partial" if issues else "ok",
-            stats=_empty_stats(user_id, window_trading_days, codes=len(ready), issues=issues),
+            stats=_empty_stats(user_id, window_trading_days, codes=len(ready | withheld),
+                               issues=issues),
         )
         return 0
     codes = list(planned)
@@ -709,8 +722,7 @@ def fetch_mairui_daily_bars(
                 yielded = True
                 break
             # Read readiness only for the portion examined on this round.
-            if code_ready and code_ready(code):
-                ready.add(code)
+            if skip_code(code):
                 continue
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))

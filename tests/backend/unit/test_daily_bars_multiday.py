@@ -210,6 +210,81 @@ def test_missing_audit_directory_still_allows_independent_empty_cell(local_cell)
     assert cell_source(w) == ("tdx_local", None, 8)
 
 
+@pytest.mark.parametrize("page_size", [1, 2])
+def test_two_dates_explain_local_and_same_page_gaps(local_cell, page_size):
+    w, folder = local_cell
+    folder.rmdir()
+    assert queue(w, days=DAYS[:2], page=page_size) == (2, 3 - page_size, 3 - page_size)
+    for _ in range(3):
+        tick(w)
+    rows = ledger(w)
+    failed, = [r for r in rows if r.status == "failed"]
+    details = {x["trade_date"]: x["missing_reason"] for x in failed.stats["target_results"]}
+    expected = {DAYS[0].isoformat(): reference.UNAVAILABLE}
+    if page_size == 2:
+        expected[DAYS[1].isoformat()] = reference.PAGE_HELD
+        assert w.calls == []
+        assert failed.stats["reserved"] == failed.stats["settled"] == 0
+    else:
+        assert w.calls == [(CODES[0], DAYS[1], DAYS[1])]
+        assert len([r for r in rows if r.status == "done"]) == 1
+    assert details == expected
+    assert failed.stats["missing"] == len(expected)
+    assert set(failed.stats["missing_dates"]) == set(expected)
+
+
+@pytest.mark.parametrize("commit_outcome", ["server_reject", "lost_before", "lost_after"])
+def test_commit_boundary_only_records_definite_rollback(local_cell, monkeypatch, commit_outcome):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    if commit_outcome == "server_reject":
+        with w.engine.begin() as conn:
+            conn.exec_driver_sql("""CREATE FUNCTION reject_fixture_commit() RETURNS trigger
+                LANGUAGE plpgsql AS $$ BEGIN
+                IF NEW.error_code='daily_bars_reconcile_unconfirmed' THEN
+                    RAISE EXCEPTION 'deferred test constraint'; END IF; RETURN NULL; END $$""")
+            conn.exec_driver_sql("""CREATE CONSTRAINT TRIGGER fixture_reject AFTER UPDATE
+                ON app.daily_bars_outbox DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                EXECUTE FUNCTION reject_fixture_commit()""")
+    else:
+        target = None
+        store = reference.DailyReferenceAudit.store
+        commit = w.engine.dialect.do_commit
+
+        def remember_connection(self, conn, *args):
+            nonlocal target
+            result = store(self, conn, *args)
+            assert result.replaced == 1
+            target = conn.connection
+            return result
+
+        def lose_acknowledgement(connection):
+            nonlocal target
+            if connection is not target:
+                return commit(connection)
+            target = None
+            if commit_outcome == "lost_after":
+                commit(connection)
+            else:
+                connection.rollback()
+            raise ConnectionError("synthetic acknowledgement lost")
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "store", remember_connection)
+        monkeypatch.setattr(w.engine.dialect, "do_commit", lose_acknowledgement)
+    tick(w)
+    events = [json.loads(x) for x in next(folder.glob("*.jsonl")).read_text().splitlines()]
+    assert events[0]["kind"] == "replaced_tdx_local"
+    outcomes = [e["value"] for e in events if e["kind"] == "replace_result"]
+    row, = ledger(w)
+    assert row.status == "failed"
+    if commit_outcome == "server_reject":
+        assert outcomes == ["rolled_back"] and row.error_code == reference.COMMIT_REJECTED
+    else:
+        assert outcomes == [] and row.error_code == reference.UNCONFIRMED
+    assert cell_source(w)[0] == ("mairui" if commit_outcome == "lost_after" else "tdx_local")
+    assert tick(w) == 0 and len(w.calls) == 1
+
+
 @pytest.mark.parametrize("columns", [
     {"source_licence_id": uuid.UUID(int=90)}, {"source": "fake"}, {"low": None},
 ])
