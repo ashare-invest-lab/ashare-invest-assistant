@@ -1,0 +1,41 @@
+"""The recovery receipt uses the server outcome, including a lost client acknowledgement."""
+
+import importlib
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+
+
+def test_xid_status_after_commit_rollback_and_changed_instance(
+    pg_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[3] / "scripts/offline")
+    )
+    register = importlib.import_module("register_tdx_day")
+    engine = create_engine(make_url(pg_url).set(drivername="postgresql+psycopg"))
+    try:
+        with engine.connect() as writer, engine.connect() as reader:
+            for commit, expected in [(False, "aborted"), (True, "committed")]:
+                tx = writer.begin()
+                intent = {
+                    "db": register.tx_scope(writer),
+                    "verified": False,
+                    "xid": writer.exec_driver_sql(
+                        "SELECT pg_current_xact_id()::text"
+                    ).scalar_one(),
+                }
+                assert register.transaction_status(reader, intent) == "in progress"
+                if commit:
+                    tx.commit()
+                else:
+                    tx.rollback()
+                assert register.transaction_status(reader, intent) == expected
+                assert (
+                    register.transaction_status(reader, {**intent, "db": ["other"]})
+                    == "unknown"
+                )
+    finally:
+        engine.dispose()

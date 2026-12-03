@@ -120,6 +120,57 @@ def classify(rows, bars):
     return owned, local
 
 
+def journal(directory, day):
+    """One immutable, contiguous chain per day. A missing predecessor is an unknown outcome."""
+    start = directory / (day.isoformat() + ".json")
+    followers = sorted(directory.glob(day.isoformat() + ".*.json"))
+    events = []
+    for index, path in enumerate(([start] if start.exists() else []) + followers):
+        expected = start if not index else directory / f"{day}.{index:06}.json"
+        require(path == expected, "receipt_sequence")
+        event = json.loads(ref.read(path))
+        require(event.get("version") == 2, "receipt_without_transaction_proof")
+        require(
+            event["previous"] == (stable_hash(events[-1]) if events else None),
+            "receipt_chain",
+        )
+        events.append(event)
+    return events
+
+
+def append_event(directory, day, events, event):
+    path = directory / (f"{day}.{len(events):06}.json" if events else f"{day}.json")
+    entry = {
+        **event,
+        "version": 2,
+        "previous": stable_hash(events[-1]) if events else None,
+    }
+    remember(path, entry)
+    events.append(entry)
+
+
+def tx_scope(conn):
+    # Without special roles, an unacknowledged xid is only interpreted on this DB incarnation.
+    # Verified receipts survive a restart. Unknown evidence after a restart cannot authorize a retry.
+    return conn.exec_driver_sql("""
+        SELECT jsonb_build_array(current_database(),oid::text,pg_postmaster_start_time())
+        FROM pg_database WHERE datname=current_database()
+    """).scalar_one()
+
+
+def transaction_status(conn, intent):
+    if intent["verified"]:
+        return "committed"
+    if intent["db"] != tx_scope(conn):
+        return "unknown"
+    return (
+        conn.execute(
+            text("SELECT pg_xact_status(CAST(:xid AS xid8))"), {"xid": intent["xid"]}
+        ).scalar_one()
+        or "unknown"
+    )
+
+
 def register(conn, bars, *, day, digest, directory, mode, expected, original):
     opts = {"day": day, "codes": list(bars)}
     q = conn.execute
@@ -149,15 +200,15 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
     require(len(selected) == expected > 0, "listed_intersection")
     rows = stored(conn, day, selected)
     owned, local = classify(rows, selected)
-    path = directory / f"{day.isoformat()}.json"
     boundary = {
         "snapshot": digest,
         "day": day.isoformat(),
         "listed": stable_hash(sorted(selected)),
     }
-    intent = json.loads(ref.read(path)) if path.exists() else None
+    events = journal(directory, day)
+    intent = events[-1] if events else None
     if intent is None:
-        require(mode != "withdraw" and not local, "missing_batch_evidence")
+        require(mode in ("preview", "apply") and not local, "missing_batch_evidence")
         count = q(
             text("""SELECT count(*) FROM market.daily_bars WHERE trade_date=:day
             AND adj_type='none' AND source='mairui' AND source_licence_id IS NOT NULL"""),
@@ -184,20 +235,64 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
         "absent": len(absent),
         "affected": 0,
     }
+    status = "new"
+    if intent is not None:
+        status = transaction_status(conn, intent)
+        result["transaction"] = status
+        result["action"] = intent["action"]
     if mode == "preview":
+        if intent is not None:
+            require(status in ("aborted", "committed"), "transaction_unconfirmed")
+            if status == "committed":
+                require(
+                    not (local if intent["action"] == "withdraw" else absent),
+                    "partial_batch",
+                )
+            elif intent["action"] == "apply":
+                require(not local and owned == intent["owned"], "partial_batch")
         return result
-    if mode == "apply" and intent is not None:
-        require(not absent, "unsettled_or_withdrawn")
-        return result
+    if intent is not None:
+        if status == "aborted":
+            require(
+                mode == "recover"
+                and intent["action"] == "apply"
+                and owned == intent["owned"]
+                and not local
+                and len(absent) == expected - original,
+                "aborted_requires_recovery",
+            )
+        else:
+            require(status == "committed", "transaction_unconfirmed")
+            if intent["action"] == "withdraw":
+                require(not local, "partial_batch")
+                require(mode in ("withdraw", "confirm"), "batch_withdrawn")
+            else:
+                require(not absent, "partial_batch")
+            if not intent["verified"]:
+                append_event(directory, day, events, {**intent, "verified": True})
+            if intent["action"] == "withdraw" or mode != "withdraw":
+                return result
     if mode == "withdraw":
-        require(not absent or not local, "partial_batch")
-        if not local:
-            return result
         inputs = [selected[code] for code in local]
     else:
         stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-        remember(path, {**boundary, "owned": owned, "first_seen": stamp.isoformat()})
         inputs = absent
+    append_event(
+        directory,
+        day,
+        events,
+        {
+            **boundary,
+            "owned": events[0]["owned"] if events else owned,
+            "first_seen": stamp.isoformat(),
+            "action": "withdraw" if mode == "withdraw" else "apply",
+            "verified": False,
+            "xid": conn.exec_driver_sql(
+                "SELECT pg_current_xact_id()::text"
+            ).scalar_one(),
+            "db": tx_scope(conn),
+        },
+    )
     stats = upsert_daily_bars(
         conn,
         DailyBarsResult(inputs),
@@ -231,8 +326,15 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--withdraw", action="store_true")
+    modes.add_argument(
+        "--recover",
+        action="store_true",
+        help="retry only a server-proved aborted registration",
+    )
     args = parser.parse_args()
-    mode = "apply" if args.apply else "withdraw" if args.withdraw else "preview"
+    mode = next(
+        (m for m in ("apply", "withdraw", "recover") if getattr(args, m)), "preview"
+    )
     try:
         directory = ref.plain(args.receipt_dir)
         require(
@@ -245,19 +347,25 @@ def main():
         engine = create_engine(
             os.environ["DATABASE_URL"], isolation_level="SERIALIZABLE"
         )
+        options = {
+            "day": args.day,
+            "digest": args.sha256,
+            "directory": directory,
+            "expected": args.expect_listed,
+            "original": args.expect_owned,
+        }
         with engine.begin() as conn:
             if mode == "preview":
                 conn.exec_driver_sql("SET TRANSACTION READ ONLY")
-            result = register(
-                conn,
-                bars,
-                day=args.day,
-                digest=args.sha256,
-                directory=directory,
-                mode=mode,
-                expected=args.expect_listed,
-                original=args.expect_owned,
-            )
+            result = register(conn, bars, mode=mode, **options)
+        if mode != "preview":
+            with engine.begin() as conn:
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                confirmation = register(conn, bars, mode="confirm", **options)
+                require(
+                    confirmation.get("transaction") == "committed", "commit_unconfirmed"
+                )
+                result.update(transaction="committed", action=confirmation["action"])
         print(ref.json_text(result))
     except Exception as exc:  # noqa: BLE001 -- drivers can include a URL or raw row in their errors.
         reason = (
