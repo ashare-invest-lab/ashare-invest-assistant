@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { findCode, readFile, type Bar, type PriceBook } from './localPrices';
+import { findCode, readFile, startDay, type Bar, type PriceBook } from './localPrices';
 import './localHistory.css';
 
 const price = (n?: number) => n === undefined ? '—' : (n / 100).toFixed(2);
@@ -38,17 +38,18 @@ export function LocalHistory({ initialBook, back }: {
     </div>}
     {busy && <p role="status">正在核对文件摘要和逐日价格…</p>}
     {failed && <p role="alert">无法读取价格包。请使用完整原文件和支持本机解压的新版浏览器。</p>}
-    {book && <Explore book={book} />}
+    {book && <Explore book={book} offline={!!initialBook} />}
   </section>;
 }
 
-function Explore({ book }: { book: PriceBook }) {
+function Explore({ book, offline }: { book: PriceBook; offline: boolean }) {
   const { dates, symbols } = book;
   const [input, setInput] = useState(symbols.keys().next().value ?? '');
-  const [day, setDay] = useState(dates.length - 1);
-  const [range, setRange] = useState(false);
+  const [day, setDay] = useState(() => startDay(dates, offline ? window.location : undefined));
+  const [range, setRange] = useState(day < dates.length - 20);
   const [cursor, setCursor] = useState<number | null>(null);
   const code = findCode(book, input);
+  const bjSource = book.bj?.files.get(code ?? '');
   const rows = new Map((symbols.get(code ?? '') ?? []).map(bar => [bar[0], bar]));
   const selected = cursor ?? day;
   const bar = rows.get(selected);
@@ -60,8 +61,8 @@ function Explore({ book }: { book: PriceBook }) {
   }
   return <>
     <div className="lh-summary">
-      <b>通达信 · 沪深日线 · 未复权</b><span>{dates[0]} 至 {dates.at(-1)}</span>
-      <span>文件含 {symbols.size.toLocaleString()} 只证券</span>
+      <b>通达信 · {book.bj ? '沪深京' : '沪深'}日线 · 未复权</b><span>{dates[0]} 至 {dates.at(-1)}</span>
+      <span>{book.bj ? '有价格的证券共' : '文件含'} {symbols.size.toLocaleString()} 只{!book.bj && '证券'}</span>
     </div>
     <div className="lh-query">
       <label>证券代码
@@ -80,11 +81,14 @@ function Explore({ book }: { book: PriceBook }) {
         <button disabled={day === dates.length - 1} type="button" onClick={() => jump(day + 1)}>下一日</button>
       </div>
     </div>
-    {!code ? <p role="status">请核对沪深六位代码，可带 .SH 或 .SZ。北交所暂未收录。</p>
+    {!code ? <p role="status">{book.bj
+      ? '请核对六位代码。同号请加 .SH、.SZ 或 .BJ。北交所仅查名单内的 920 开头代码。'
+      : '请核对沪深六位代码，可带 .SH 或 .SZ。北交所暂未收录。'}</p>
       : <article>
         <div className="lh-picked">
           <strong>{code}</strong><span>{dates[selected]}</span>
-          {!bar && <b>当日缺少有效价格</b>}
+          {!bar && <b>{bjSource && !bjSource.days.has(selected)
+            ? '当日不在北交所本地名单内' : '当日缺少有效价格'}</b>}
         </div>
         <dl aria-live={cursor === null ? 'polite' : 'off'}>
           {['收盘', '开盘', '最高', '最低'].map((title, k) =>
@@ -113,7 +117,13 @@ function Explore({ book }: { book: PriceBook }) {
       <details><summary>数据来源与校验</summary>
         <p>文件共 {book.count.toLocaleString()} 条日线记录，证券数量与当日上市池可能不同。
           价格采用通达信原始日线，不从分钟线推算收盘价。此处不展示未核实的量额。</p>
-        <p>日线快照 SHA-256 <code>{book.digest}</code>。摘要用于核对副本，历史可见时点未知。</p>
+        <p>{book.bj && '沪深'}日线快照 SHA-256 <code>{book.digest}</code>。摘要用于核对副本，历史可见时点未知。</p>
+        {book.bj && <>
+          <p>北交所按本地名单逐日收录，不换算旧代码。量额仅作一致性检查，单位未核实。</p>
+          <p>原沪深价格包 SHA-256 <code>{book.bj.base}</code></p>
+          <p>北交所逐日名单 SHA-256 <code>{book.bj.whitelist}</code></p>
+          {bjSource && <p>{code} 日线文件 SHA-256 <code>{bjSource.digest}</code></p>}
+        </>}
       </details>
     </footer>
   </>;

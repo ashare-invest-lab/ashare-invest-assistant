@@ -6,6 +6,11 @@ export type PriceBook = {
   symbols: Map<string, Bar[]>;
   digest: string;
   count: number;
+  bj?: {
+    base: string;
+    whitelist: string;
+    files: Map<string, { digest: string; days: Set<number> }>;
+  };
 };
 
 function record(obj: unknown): obj is Record<string, unknown> {
@@ -14,7 +19,8 @@ function record(obj: unknown): obj is Record<string, unknown> {
 
 export function parsePrices(data: unknown): PriceBook {
   function bad(): never { throw new Error('invalid_local_prices'); }
-  if (!record(data) || data.schema !== 'tdx-price-v1' || data.usage !== 'historical_reference_only'
+  if (!record(data) || (data.schema !== 'tdx-price-v1' && data.schema !== 'tdx-price-v2')
+    || data.usage !== 'historical_reference_only'
     || data.source !== 'tdx_local' || data.adjustment !== 'raw'
     || typeof data.snapshot_sha256 !== 'string' || !/^[a-f\d]{64}$/.test(data.snapshot_sha256)
     || !Array.isArray(data.dates) || data.dates.length < 1 || data.dates.length > 125
@@ -28,16 +34,42 @@ export function parsePrices(data: unknown): PriceBook {
   }
   const codes = Object.keys(data.symbols);
   if (codes.length < 1 || codes.length > 7000) return bad();
+  let bj: PriceBook['bj'];
+  if (data.schema === 'tdx-price-v2') {
+    const origin = data.bj;
+    function digest(value: unknown): string {
+      if (typeof value !== 'string' || !/^[a-f\d]{64}$/.test(value) || /^0+$/.test(value)) return bad();
+      return value;
+    }
+    if (Object.keys(data).length !== 8 || !record(origin) || Object.keys(origin).length !== 7
+      || !record(origin.files) || Object.keys(origin.files).length > 1000) return bad();
+    digest(data.snapshot_sha256);
+    for (const field of ['calendar', 'generator', 'reference', 'decoder']) digest(origin[field + '_sha256']);
+    bj = { base: digest(origin.base_sha256), whitelist: digest(origin.whitelist_sha256), files: new Map() };
+    for (const [code, source] of Object.entries(origin.files)) {
+      if (!/^920\d{3}\.BJ$/.test(code) || !record(source) || Object.keys(source).length !== 2
+        || !Array.isArray(source.days) || !source.days.length || source.days.length > dates.length) return bad();
+      let prev = -1;
+      for (const i of source.days) {
+        if (!Number.isSafeInteger(i) || i <= prev || i >= dates.length) return bad();
+        prev = i;
+      }
+      bj.files.set(code, { digest: digest(source.sha256), days: new Set(source.days) });
+    }
+    if (!codes.some(code => code.endsWith('.BJ')) || !codes.some(code => !code.endsWith('.BJ'))) return bad();
+  } else if ('bj' in data) return bad();
   const symbols = new Map<string, Bar[]>();
   let count = 0;
   for (const code of codes.sort()) {
     const rows = data.symbols[code];
-    if (!/^\d{6}\.(SH|SZ)$/.test(code) || !Array.isArray(rows)
-      || rows.length > dates.length) return bad();
+    const origin = bj?.files.get(code);
+    if ((!/^\d{6}\.(SH|SZ)$/.test(code) && !origin) || !Array.isArray(rows)
+      || (bj && !rows.length) || rows.length > dates.length) return bad();
     let prev = -1;
     for (const row of rows) {
       if (!Array.isArray(row) || row.length !== 5 || !row.every(Number.isSafeInteger)) return bad();
       const [i, open, high, low, close] = row;
+      if (origin && !origin.days.has(i)) return bad();
       if (i <= prev || i >= dates.length || low <= 0 || high > 4_294_967_295
         || Math.min(open, close) < low || Math.max(open, close) > high) return bad();
       prev = i;
@@ -46,7 +78,7 @@ export function parsePrices(data: unknown): PriceBook {
     count += rows.length;
   }
   if (count === 0) return bad();
-  return { dates, symbols, count, digest: data.snapshot_sha256 };
+  return { dates, symbols, count, digest: data.snapshot_sha256, bj };
 }
 
 const MiB = 1024 ** 2;
@@ -77,10 +109,16 @@ export async function readFile(file: File): Promise<PriceBook> {
   return parsePrices(JSON.parse(chunks.join('')));
 }
 
+export function startDay(dates: string[], location?: Pick<Location, 'protocol' | 'hash'>) {
+  const i = location?.protocol === 'file:' ? dates.findIndex(d => location.hash === '#day=' + d) : -1;
+  return i >= 0 ? i : dates.length - 1;
+}
+
 export function findCode(book: PriceBook, input: string): string | undefined {
   const q = input.trim().toUpperCase();
-  if (book.symbols.has(q)) return q;
+  const known = (code: string) => book.symbols.has(code) || book.bj?.files.has(code);
+  if (known(q)) return q;
   if (!/^\d{6}$/.test(q)) return undefined;
-  const matches = ['.SH', '.SZ'].map(ex => q + ex).filter(code => book.symbols.has(code));
+  const matches = ['.SH', '.SZ', '.BJ'].map(ex => q + ex).filter(known);
   return matches.length === 1 ? matches[0] : undefined;
 }
