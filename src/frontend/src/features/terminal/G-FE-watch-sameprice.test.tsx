@@ -278,8 +278,15 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     const targetNode = api.getRowNode(target)!;
     act(() => api.ensureIndexVisible(targetNode.rowIndex!, 'top'));
     await watch.expectCell(target, { quote: rows[45].quote }, '46.00');
+    const beforeSelection = cell(untouched);
+    expect(beforeSelection).toBeInTheDocument();
     fireEvent.click(cell(target)!);
-    await waitFor(() => expect(cell(target)?.closest('.ag-row')).toHaveClass('row-selected'));
+    // 选中会重绘行；等非目标现价格也完成这次重绘，再记录行情批次的比较基准。
+    await waitFor(() => {
+      expect(cell(target)?.closest('.ag-row')).toHaveClass('row-selected');
+      expect(cell(untouched)?.textContent).toBe('48.00');
+      expect(cell(untouched)).not.toBe(beforeSelection);
+    });
     const scrollTop = api.getVerticalPixelRange().top;
     expect(scrollTop).toBeGreaterThan(0);
     expect(api.getRenderedNodes().length).toBeLessThan(40);
