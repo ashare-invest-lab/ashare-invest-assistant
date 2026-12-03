@@ -3,13 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
-import json
-import os
-import stat
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, String, cast, func, or_, select, text, update
@@ -28,6 +23,7 @@ from app.ingest.daily_bars_routine import ITEMS, routine
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.minute_bars_history import current_history_codes, expected_slots
 from app.ingest.mode import verification_is_offline
+from app.ingest.rate_grant import Grant, read_rate_grant
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_finality import final_daily_bar_clause
@@ -39,70 +35,8 @@ ENDPOINT = "mairui.hsstock.today.1m"
 START, END = dt.time(17, 50), dt.time(17, 58)
 
 
-@dataclass(frozen=True)
-class Grant:
-    owner: uuid.UUID
-    licence: uuid.UUID
-    cap: int
-    digest: str
-
-
 def _grant(now: dt.datetime) -> Grant | None:
-    """Use the protected receipts mount. Absence or an unproved quota disables egress."""
-    if RECEIPT.parent.resolve() != RECEIPT.parent.absolute():
-        return None
-    try:
-        parent = RECEIPT.parent.stat()
-        if parent.st_uid != 0 or parent.st_mode & 0o022:
-            return None
-        fd = os.open(RECEIPT, os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY)
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o444
-                or info.st_uid != 0
-                or info.st_size > 8192
-            ):
-                return None
-            raw = os.read(fd, 8193)
-        finally:
-            os.close(fd)
-        obj = json.loads(raw)
-        if set(obj) != {
-            "kind",
-            "endpoint",
-            "user_id",
-            "licence_id",
-            "not_before",
-            "expires_at",
-            "quota_basis",
-            "quota_reference",
-            "max_calls_per_licence_day",
-        }:
-            return None
-        cap = obj["max_calls_per_licence_day"]
-        if (
-            obj["kind"] != REQUESTER
-            or obj["endpoint"] != ENDPOINT
-            or obj["quota_basis"] != "rate_only"
-            or not isinstance(obj["quota_reference"], str)
-            or not obj["quota_reference"].strip()
-            or type(cap) is not int
-            or cap <= 0
-        ):
-            return None
-        start, end = (dt.datetime.fromisoformat(obj[key]) for key in ("not_before", "expires_at"))
-        if not start <= now < end:
-            return None
-        return Grant(
-            uuid.UUID(obj["user_id"]),
-            uuid.UUID(obj["licence_id"]),
-            cap,
-            hashlib.sha256(raw).hexdigest(),
-        )
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+    return read_rate_grant(now, receipt=RECEIPT, requester=REQUESTER, endpoint=ENDPOINT)
 
 
 def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> tuple[str, ...]:
