@@ -7,6 +7,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from importlib import import_module
 from pathlib import Path
 
 import psycopg
@@ -14,6 +15,8 @@ import pytest
 import yaml
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from app.aggregates.models import MarketClock
 from app.config import Settings
 from app.config_files import IngestConfig
@@ -316,3 +319,15 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
         assert write(conn, Decimal(20), STAMP + dt.timedelta(days=1), licence_id=licence) == (1, 1)
     assert {c.security_code: c.price for c in get().indices}[INDEX] == "12"
     assert {c.security_code: c.price for c in get(at=STAMP + dt.timedelta(days=1, hours=2)).indices}[INDEX] == "20"
+
+
+def test_repeatable_read_downgrade_fails_closed(db) -> None:
+    engine, _ = db
+    migration = import_module("migrations.versions.0055_mairui_index_bars")
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            context = MigrationContext.configure(conn)
+            with Operations.context(context), pytest.raises(RuntimeError, match="unsafe visibility"):
+                migration.downgrade()
+            assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None

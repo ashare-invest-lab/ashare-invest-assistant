@@ -55,11 +55,15 @@ def downgrade() -> None:
     bind.execute(sa.text(
         "LOCK TABLE market.index_daily_bar_versions, market.daily_bars IN ACCESS EXCLUSIVE MODE"
     ))
-    if bind.scalar(sa.text("""
-        SELECT EXISTS (SELECT 1 FROM market.index_daily_bar_versions)
-            OR EXISTS (SELECT 1 FROM market.daily_bars WHERE source = 'mairui_index')
-    """)):
-        raise RuntimeError("refusing downgrade with retained mairui_index history")
+    safe = bind.scalar(sa.text("""
+        SELECT current_setting('transaction_isolation') = 'read committed'
+            AND NOT row_security_active('market.index_daily_bar_versions')
+            AND NOT row_security_active('market.daily_bars')
+            AND NOT EXISTS (SELECT 1 FROM market.index_daily_bar_versions)
+            AND NOT EXISTS (SELECT 1 FROM market.daily_bars WHERE source = 'mairui_index')
+    """))
+    if not safe:
+        raise RuntimeError("refusing downgrade with retained mairui_index history or unsafe visibility")
     op.drop_table(VERSIONS, schema=SCHEMA)
     op.drop_column("raw_payloads", "batch_id", schema=SCHEMA)
     op.drop_column("raw_payloads", "request_id", schema=SCHEMA)
