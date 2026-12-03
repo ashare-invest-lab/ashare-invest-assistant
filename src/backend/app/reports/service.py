@@ -192,6 +192,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             pipeline_runs.c.run_date == date,
             pipeline_runs.c.step == "tb76.daily_analysis",
             pipeline_runs.c.status.in_(["partial", "ok"]),
+            pipeline_runs.c.finished_at <= now,
             func.jsonb_typeof(owner_result) == "object",
         )
         .order_by(pipeline_runs.c.finished_at.desc())
