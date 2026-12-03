@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 from app.config import Settings
 from app.db.tables.accounts import accounts, holdings, opening_positions
+from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import (
     minute_bars,
@@ -17,6 +18,7 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
+from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest import daily_lists, egress, runtime, verify_licence
@@ -243,6 +245,27 @@ def test_natural_and_reentry(
     ):
         assert heartbeat(engine, monkeypatch, tmp_path, **params) == []
 
+    with engine.begin() as conn:
+        run = conn.scalar(insert(pipeline_runs).values(kind="daily_batch", run_date=DAY,
+            status="running", stats={}).returning(pipeline_runs.c.id))
+        item = conn.scalar(insert(outbox).values(pipeline_run_id=run, kind="mairui_daily_bars",
+            user_id=USER, trade_date=DAY, batch_kind="daily", batch_seq=0, created_at=NOW,
+            source_licence_id=LICENCE, receipt_id=LICENCE, receipt_digest="0"*64, status="pending",
+            idempotency_key=f"{USER}:{DAY}:None:daily:0").returning(outbox.c.id))
+    assert heartbeat(engine, monkeypatch, tmp_path) == []
+    with engine.begin() as conn:
+        row = update(outbox).where(outbox.c.id == item)
+        conn.execute(row.values(status="running", attempted_at=NOW))
+        assert close._routine_due(conn, DAY)
+        conn.execute(row.values(status="done", finished_at=NOW))
+        assert not close._routine_due(conn, DAY)
+        req = conn.scalar(insert(ingest_request_log).values(requester="ingest", priority="P1",
+            endpoint_key="daily_bars.history", dedup_key=f"transport:{item}:0:test", licence_id=LICENCE,
+            status="failed", requested_at=NOW, finished_at=NOW).returning(ingest_request_log.c.id))
+        assert close._routine_due(conn, DAY)
+        conn.execute(update(ingest_request_log).where(ingest_request_log.c.id==req)
+                     .values(status="done", http_status=200))
+        assert not close._routine_due(conn, DAY)
     # The only membership for PUBLIC is its holding. Revoke it after selection
     # and before the shared sender's final gate, then restore the test fixture.
     def position(quantity: int) -> None:

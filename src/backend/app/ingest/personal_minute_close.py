@@ -12,15 +12,19 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine, or_, select, text, update
+from sqlalchemy import Connection, Engine, String, cast, func, or_, select, text, update
 
+from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, minute_bars, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log as calls
 from app.db.tables.users import users
 from app.ingest import egress
 from app.ingest import minute_bars_today as today
 from app.ingest.core import IngestCore
+from app.ingest.daily_bars import KIND as DAILY_BARS_KIND
+from app.ingest.daily_bars_consumer import HALTED
 from app.ingest.daily_bars_plan import BEIJING
+from app.ingest.daily_bars_routine import ITEMS, routine
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.minute_bars_history import current_history_codes, expected_slots
 from app.ingest.mode import verification_is_offline
@@ -186,6 +190,23 @@ def _claim_id(owner: uuid.UUID, day: dt.date, code: str) -> uuid.UUID:
     return uuid.uuid5(owner, f"{ENDPOINT}:{day.isoformat()}:{code}")
 
 
+def _routine_due(conn: Connection, day: dt.date) -> bool:
+    # The P1 consumer hydrates its in-memory scheduler only after reading this outbox.
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    log = calls.c
+    unknown = select(log.id).where(
+        log.requested_at >= start, log.requested_at < start + dt.timedelta(days=1),
+        log.requester == "ingest", log.priority == "P1", log.endpoint_key == "daily_bars.history",
+        func.starts_with(log.dedup_key, "transport:" + cast(outbox.c.id, String) + ":"),
+        log.status != "dropped",
+        (log.status == "queued") | log.finished_at.is_(None)
+        | ((log.status == "failed") & (func.coalesce(log.http_status, 0) == 0)),
+    ).exists()
+    outstanding = ITEMS.where(outbox.c.kind == DAILY_BARS_KIND, outbox.c.trade_date == day,
+        outbox.c.status.in_(("pending", "running")) | HALTED | unknown)
+    return any(routine(conn, item) for item in conn.execute(outstanding).mappings())
+
+
 def _spent(conn: Connection, grant: Grant, day: dt.date) -> tuple[set[uuid.UUID], int]:
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     attempts = conn.execute(
@@ -251,7 +272,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
     grid = expected_slots(day)
     with engine.connect() as conn:
         used, spent = _spent(conn, grant, day)
-        if spent >= grant.cap:
+        if spent >= grant.cap or _routine_due(conn, day):
             return
         code = next(
             (
@@ -291,6 +312,11 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
                 or _complete(conn, code, grant.licence, grid, at)
             ):
                 raise DailyHaltError("personal_minute_scope_changed")
+            # Serialize the final priority decision against durable daily enqueue/update.
+            # Never wait on the planner or delay its request while waiting for upstream.
+            conn.exec_driver_sql("LOCK TABLE app.daily_bars_outbox IN SHARE MODE NOWAIT")
+            if _routine_due(conn, day):
+                raise DailyHaltError("personal_minute_yield_daily")
             at = clock().astimezone(BEIJING)
             if at.date() != day or not START <= at.time() < END or _grant(at) != grant:
                 raise DailyHaltError("personal_minute_scope_changed")
