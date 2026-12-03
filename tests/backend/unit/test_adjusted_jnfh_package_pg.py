@@ -26,6 +26,7 @@ from app.ingest.adjusted_jnfh_package import (
     sha256_hex,
     verify_jnfh_dependency_proof,
 )
+from app.marketdata.daily_finality import final_at
 from sqlalchemy import delete, insert, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -70,7 +71,7 @@ def seed_world(conn, *, none_prices=NONE_5, hfq_prices=HFQ_5) -> None:
         for d, price in series:
             conn.execute(insert(daily_bars).values(
                 code=CODE, trade_date=d, adj_type=adj, close=price,
-                source="mairui", source_licence_id=LIC_A, fetched_at=at(d.day, 8),
+                source="mairui", source_licence_id=LIC_A, fetched_at=final_at(d),
             ))
     open_set = {d for d, _ in none_prices}
     cur = min(open_set)
@@ -260,6 +261,14 @@ def test_calendar_unknown_vs_closed_and_edge_reconcile_tolerance(isolated_pg):  
         pkg = latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=at(16, 10))
         assert pkg is not None
 
+        b = daily_bars.c
+        for adj in ("none", "hfq"):
+            tail = update(daily_bars).where(b.trade_date == D16, b.adj_type == adj)
+            conn.execute(tail.values(fetched_at=final_at(D16) - timedelta(microseconds=1)))
+            earlier = reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10))
+            assert earlier is not None and earlier.trade_dates == (D10, D11, D12, D15)
+            conn.execute(tail.values(fetched_at=final_at(D16)))
+
         # Unknown missing calendar day 06-11 refused even when 06-11 bars exist.
         conn.execute(delete(trading_calendar).where(trading_calendar.c.date == D11))
         assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10)) is None
@@ -271,9 +280,11 @@ def test_calendar_unknown_vs_closed_and_edge_reconcile_tolerance(isolated_pg):  
 
         # Restore 06-11 open; verify foreign-licence middle hfq, jump 60, outside tol 0.02 refused, 0.0045 accepted.
         conn.execute(update(trading_calendar).where(trading_calendar.c.date == D11).values(is_open=True))
-        conn.execute(update(daily_bars).where(daily_bars.c.trade_date == D15, daily_bars.c.adj_type == "hfq").values(source_licence_id=LIC_B))
-        assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10)) is None
-        conn.execute(update(daily_bars).where(daily_bars.c.trade_date == D15, daily_bars.c.adj_type == "hfq").values(source_licence_id=LIC_A))
+        middle = update(daily_bars).where(b.trade_date == D15, b.adj_type == "hfq")
+        for unavailable in ({"source_licence_id": LIC_B}, {"fetched_at": at(15, 8)}):
+            conn.execute(middle.values(**unavailable))
+            assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10)) is None
+            conn.execute(middle.values(source_licence_id=LIC_A, fetched_at=final_at(D15)))
 
         conn.execute(update(daily_bars).where(daily_bars.c.trade_date == D11, daily_bars.c.adj_type == "hfq").values(close=Decimal(60)))
         assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg, seen=at(16, 10)) is None

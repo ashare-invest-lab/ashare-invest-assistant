@@ -22,6 +22,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, ex_rights_events, raw_payloads, trading_calendar
 from app.ingest.daily_bars import SH_SZ_CODE
 from app.ingest.gbbq import ref_price
+from app.marketdata.daily_finality import final_daily_bar_clause
 
 JNFH = "/hscp/jnfh/{code}/"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -387,22 +388,18 @@ def verify_jnfh_dependency_proof(
 def reconcile_bars(
     conn: Connection, *, code: str, licence_id: UUID, pkg: VerifiedJnfhPackage, seen: datetime
 ) -> ReconciledSpan | None:
-    """Pair same-licence visible (none, hfq) closes over a hole-free calendar and check edges."""
+    """Pair same-licence final closes visible at seen over a hole-free calendar and check edges."""
     if seen.utcoffset() is None:
         return None
     b = daily_bars.c
-    rows = (
-        conn.execute(
-            select(b.trade_date, b.close, b.adj_type, b.fetched_at)
-            .where(
-                b.code == code, b.source == "mairui",
-                b.source_licence_id == licence_id, b.adj_type.in_(("none", "hfq")),
-            )
-            .order_by(b.trade_date)
+    rows = conn.execute(
+        select(b.trade_date, b.close, b.adj_type, b.fetched_at).where(
+            b.code == code, b.source == "mairui",
+            b.source_licence_id == licence_id, b.adj_type.in_(("none", "hfq")),
+            final_daily_bar_clause(b.trade_date, b.fetched_at),
+            b.fetched_at <= seen,
         )
-        .mappings()
-        .all()
-    )
+    ).mappings()
     none_by_day: dict[date, tuple[Decimal, datetime]] = {}
     hfq_by_day: dict[date, tuple[Decimal, datetime]] = {}
     for row in rows:
@@ -410,7 +407,6 @@ def reconcile_bars(
         if (
             not isinstance(fetched, datetime)
             or fetched.utcoffset() is None
-            or fetched > seen
             or not isinstance(close, Decimal)
             or close <= 0
         ):
