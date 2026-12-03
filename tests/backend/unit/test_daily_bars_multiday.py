@@ -1,7 +1,10 @@
 """Full history runs through the real daily outbox, shared egress and an isolated PG."""
 
 import datetime as dt
+import json
 import socket
+import uuid
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,6 +15,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import egress
+from app.ingest import daily_reference_audit as reference
 from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
 from app.ingest.daily_bars_plan import DailyBarsPlanError
 from app.marketdata.daily_bars_outbox import enqueue
@@ -112,6 +116,109 @@ def ledger(w):
 def saved(w):
     with w.engine.connect() as conn:
         return set(conn.execute(select(daily_bars.c.code, daily_bars.c.trade_date)))
+
+
+@pytest.fixture
+def local_cell(market, monkeypatch):
+    w = market
+    folder = w.root / "audit"
+    folder.mkdir(mode=0o700)
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    with w.engine.begin() as conn:
+        conn.execute(insert(daily_bars).values(code=CODES[0], trade_date=DAYS[0], adj_type="none",
+                     open=8, high=8, low=8, close=8, volume=100, amount=800, source="tdx_local"))
+    return w, folder
+
+
+def cell_source(w):
+    with w.engine.connect() as conn:
+        return conn.execute(select(daily_bars.c.source, daily_bars.c.source_licence_id,
+                                   daily_bars.c.close).where(daily_bars.c.code == CODES[0])).one()
+
+
+def test_local_day_replaced_once_and_audited(local_cell):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    assert tick(w) == 1
+    events = [json.loads(line) for line in next(folder.glob("*.jsonl")).read_text().splitlines()]
+    assert events[0]["kind"] == "replaced_tdx_local"
+    assert events[-1]["kind"] == "replace_result" and events[-1]["value"] == "committed"
+    assert len({event["replacement_id"] for event in events}) == 1
+    assert cell_source(w) == ("mairui", w.grant.licence_id, 10)
+    assert ledger(w)[0].stats["replaced"] == 1 and ledger(w)[0].stats["inserted"] == 0
+    assert queue(w, days=DAYS[:1]) == (0, 0, 0)
+    assert len(w.calls) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_dir", "before_update", "before_commit", "after_commit", "wrong_grant",
+    "changed_after_send",
+])
+def test_local_day_audit_failures_preserve_evidence(local_cell, monkeypatch, fault):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    if fault == "missing_dir":
+        folder.rmdir()
+    elif fault == "wrong_grant":
+        w.grant = replace(w.grant, licence_id=uuid.UUID(int=99))
+    elif fault == "changed_after_send":
+        send = egress.mairui_get
+
+        def change_grant(**options):
+            result = send(**options)
+            w.grant = replace(w.grant, licence_id=uuid.UUID(int=99))
+            return result
+        monkeypatch.setattr(egress, "mairui_get", change_grant)
+    elif fault == "before_commit":
+        store = reference.DailyReferenceAudit.store
+
+        def rollback_after_update(self, *args):
+            assert store(self, *args).replaced == 1
+            raise DailyBarsPlanError("fixture_rollback")
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "store", rollback_after_update)
+    else:
+        original = reference.DailyReferenceAudit.append
+
+        def failing(self, event):
+            if event and (event["kind"] == "replace_result") == (fault == "after_commit"):
+                raise DailyBarsPlanError(reference.UNAVAILABLE)
+            original(self, event)
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "append", failing)
+    tick(w)
+    if fault == "after_commit":
+        assert cell_source(w) == ("mairui", w.grant.licence_id, 10)
+        assert ledger(w)[0].error_code == reference.UNCONFIRMED
+        assert "committed" not in next(folder.glob("*.jsonl")).read_text()
+    else:
+        assert cell_source(w) == ("tdx_local", None, 8)
+    if fault == "before_commit":
+        assert "rolled_back" in next(folder.glob("*.jsonl")).read_text()
+    assert ledger(w)[0].status != "done"
+    assert len(w.calls) == int(fault not in ("missing_dir", "wrong_grant"))
+    assert tick(w) == 0
+
+
+def test_missing_audit_directory_still_allows_independent_empty_cell(local_cell):
+    w, folder = local_cell
+    folder.rmdir()
+    assert queue(w, days=DAYS[:1], codes=CODES[:2]) == (2, 2, 2)
+    tick(w)
+    tick(w)
+    assert [call[0] for call in w.calls] == [CODES[1]]
+    assert cell_source(w) == ("tdx_local", None, 8)
+
+
+@pytest.mark.parametrize("columns", [
+    {"source_licence_id": uuid.UUID(int=90)}, {"source": "fake"}, {"low": None},
+])
+def test_occupied_nonpublic_key_is_preserved(local_cell, columns):
+    w, _ = local_cell
+    with w.engine.begin() as conn:
+        conn.execute(update(daily_bars).values(**columns))
+    assert queue(w, days=DAYS[:1]) == (0, 0, 0)
+    assert tick(w) == 0 and not w.calls
 
 
 def test_protected_window_and_stop_hold_until_normal_send(market):

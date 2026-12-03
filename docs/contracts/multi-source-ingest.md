@@ -170,6 +170,8 @@ BJ 日线映射后的写库确认及入口约束见 [daily-bars-source.md](daily
     2. 执行条件更新：只在该行 source 仍为 tdx_local 时更新整行（含 source 改为 mairui），条件不满足（被并发写入改掉）则影响 0 行、不替换。
     3. 事务结束后再写一行结果（kind 为 replace_result，值为 committed、skipped 或 rolled_back），对账以结果行为准；只有第 1 步、没有 committed 结果行的，视为未替换。
     4. `UpsertStats` 增加 replaced 计数；替换不计入 conflicts，也不产生 conflict issue。
+  - 本人例行与获准名单补缺可替换沪深未复权、本地公开且无许可归属的合格日线。保留原意图、预算和已尝试页保护。ingest 使用已有私有持久卷中的 `/run/aia/state/daily-bars-reconcile/`；运行前按现有服务身份准备属主为 ingest 进程用户、权限 0700 的目录。每份意图独立写入 0600 JSONL。目录不可用时跳过相应本地占格并记录原因，其他物理空格仍可采集。
+  - 数据提交与结果落盘之间，意图及 pipeline 记录标为 `daily_bars_reconcile_unconfirmed`。结果持久化后才发布本次终态；中断留下的失败意图应按原意图、对账文件和库内结果核实，自动消费者不重新发送。纯本机参考文件继续使用离线读口。
   - 不设截止日 D（C1，日契 §3.4 已改）：通达信可导全部历史；快照仍排除 tdx_local（日契 §4），日报只用麦蕊。
 - **1 分钟（文件层）**：hf_1min 与 tdx_local 按 DS 拼接常量分段（`splice` 的 `HF_END`、`SINGLE_DAY`、`MAIN_START`），每个股票-日只取一个来源，不跨源补根（DS `merge_sources`）。麦蕊盘中 1 分钟在 PG，按分契 §1.3。
 - **5 分钟**：只有 tdx_local（.lc5 parquet）。

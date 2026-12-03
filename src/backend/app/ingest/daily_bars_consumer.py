@@ -50,6 +50,7 @@ from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import daily_bars_seam
+from app.ingest.daily_reference_audit import UNAVAILABLE, AuditUnconfirmedError, DailyReferenceAudit
 from app.ingest.egress import EgressDenied, WireNetworkError, single_egress
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
@@ -58,6 +59,7 @@ from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.marketdata.daily_finality import EARLY_FINAL
+from app.marketdata.local_daily_reference import replaceable_local_day
 from app.master.vendor import licence_available
 from app.notify.transport import publish
 
@@ -517,6 +519,17 @@ def process(
         current_page: tuple[str, ...] | None = None
         universe = audit.get("universe")
         manual_history = universe is None and item["window_trading_days"] not in (None, 1)
+        def may_replace(conn: Connection, lid: uuid.UUID) -> bool:
+            return lid == item["source_licence_id"] and _authorized(
+                conn, item, read(item["user_id"]), clock()
+            )
+
+        journal = (
+            DailyReferenceAudit(item_id, item["pipeline_run_id"], may_replace)
+            if is_routine or multiday else None
+        )
+        audit_blocked: set[str] = set()
+        writable = False
 
         def save_plan(plan: list[list[str]]) -> list[list[str]]:
             with engine.connect() as conn:
@@ -570,6 +583,7 @@ def process(
         unready: set[str] = set()
 
         def code_ready(conn: Connection, code: str) -> bool:
+            nonlocal writable
             if auto_cell is not None and gapfill is not None and (
                 not still_missing or gapfill.outstanding(conn, auto_cell, item_id) is False
             ):
@@ -594,6 +608,17 @@ def process(
             )
             if not ready:
                 unready.add(code)
+                local = select(daily_bars.c.code).where(
+                    daily_bars.c.code == code, daily_bars.c.trade_date.in_(days),
+                    replaceable_local_day(),
+                ).limit(1)
+                if journal is not None and not writable and conn.scalar(local) is not None:
+                    try:
+                        journal.append(None)
+                        writable = True
+                    except DailyBarsPlanError:
+                        audit_blocked.add(code)
+                        return True
             return ready
 
         def check_recovery_send(
@@ -824,6 +849,10 @@ def process(
         ) -> None:
             nonlocal resume_pending, outcome, issue, finalizing
             yielded = stats.pop("segment_yielded", False)
+            if audit_blocked:
+                status = "partial"
+                stats["issues"] = [*cast(Sequence[str], stats.get("issues", [])), UNAVAILABLE]
+                stats["reconcile_blocked_codes"] = len(audit_blocked)
             has_checkpoint = "history_checkpoint" in stats
             prior_details = audit.get("target_results", [])
             if evidence := stats.get("history_evidence"):
@@ -921,6 +950,10 @@ def process(
                 outcome = "pending"
             if held is not None:
                 prior = item["stats"]
+                if "replaced" in prior or "replaced" in stats:
+                    stats["replaced"] = prior.get("replaced", 0) + cast(
+                        int, stats.get("replaced", 0)
+                    )
                 for key in ("inserted", "unchanged", "conflicts", "missing"):
                     stats[key] = prior.get(key, 0) + cast(int, stats[key])
                 stats["codes"] = max(prior.get("codes", 0), stats["codes"])
@@ -998,7 +1031,7 @@ def process(
                         else {}
                     ),
                 )
-            with engine.begin() as conn:
+            with (journal.transaction(engine) if journal is not None else engine.begin()) as conn:
                 daily_bars_seam(
                     fetcher.fetch_mairui_daily_bars,
                     conn,
@@ -1022,6 +1055,7 @@ def process(
                     yield_after_page=segmented,
                     prior_calls=charged if segmented else 0,
                     history_checkpoint=audit.get("history_checkpoint") if segmented else None,
+                    **({"reference_audit": journal} if journal is not None else {}),
                 )
                 conn.execute(
                     update(outbox)
@@ -1037,6 +1071,8 @@ def process(
             return "yielded" if issue == SEGMENT_YIELDED else (
                 "delayed" if outcome == "pending" else outcome
             )
+        except AuditUnconfirmedError:
+            return "failed"
         except UpstreamHaltError as exc:
             # Even a failed fsync must leave the independently committed DB stop.
             persisted = fetcher.persist_halt(halt)
@@ -1597,10 +1633,11 @@ def _publish_routine_close(
     stats = pipeline_runs.c.stats
     try:
         with engine.connect() as conn:
-            status, inserted, fetched_at, recovery, approval = conn.execute(
+            status, written, fetched_at, recovery, approval = conn.execute(
                 select(
                     pipeline_runs.c.status,
-                    stats["inserted"].as_integer(),
+                    func.coalesce(stats["inserted"].as_integer(), 0)
+                    + func.coalesce(stats["replaced"].as_integer(), 0),
                     stats["fetched_at"].astext.cast(DateTime(timezone=True)),
                     stats["recovery"].astext,
                     stats["approval"].astext,
@@ -1608,7 +1645,7 @@ def _publish_routine_close(
             ).one()
             if (
                 status not in {"ok", "partial"}
-                or not inserted
+                or not written
                 or fetched_at is None
                 or recovery is not None
                 or approval is not None

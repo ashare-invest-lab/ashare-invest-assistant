@@ -32,6 +32,7 @@ from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, wi
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, response_signal
+from app.ingest.daily_reference_audit import DailyReferenceAudit
 from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
@@ -532,6 +533,7 @@ def fetch_mairui_daily_bars(
     yield_after_page: bool = False,
     prior_calls: int = 0,
     history_checkpoint: HistoryCheckpoint | None = None,
+    reference_audit: DailyReferenceAudit | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -917,14 +919,13 @@ def fetch_mairui_daily_bars(
     fetched_at = last_received if last_received is not None else _stamp(now)
     written = 0
     if bars:
-        upsert = upsert_daily_bars(
-            conn,
-            DailyBarsResult(bars=tuple(bars)),
-            source=MairuiDailyBarsSource.name,
-            licence_id=grant.licence_id,
-            fetched_at=fetched_at,
-        )
-        written = upsert.inserted
+        received_bars = DailyBarsResult(bars=tuple(bars))
+        if reference_audit is None:
+            upsert = upsert_daily_bars(conn, received_bars, source=MairuiDailyBarsSource.name,
+                                       licence_id=grant.licence_id, fetched_at=fetched_at)
+        else:
+            upsert = reference_audit.store(conn, received_bars, grant.licence_id, fetched_at)
+        written = upsert.inserted + upsert.replaced
         if upsert.unchanged:
             issues.append("daily_bars_existing_key")
         issues.extend(upsert.issues)
@@ -943,13 +944,15 @@ def fetch_mairui_daily_bars(
         user_id,
         window_trading_days,
         codes=len(set(codes) | ready),
-        inserted=written,
+        inserted=upsert.inserted if bars else 0,
         unchanged=upsert.unchanged if bars else 0,
         conflicts=upsert.conflicts if bars else 0,
         missing=missing,
         issues=issues,
     )
     record_target_results(stats, details, upsert.issues if bars else ())
+    if bars and upsert.replaced:
+        stats["replaced"] = upsert.replaced
     if universe == "multiday_history":
         observed = {b.trade_date for b in bars}
         stats["missing_dates"] = [str(d) for d in days if d not in observed]
