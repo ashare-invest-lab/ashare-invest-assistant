@@ -33,7 +33,8 @@ from tests.backend.unit.test_minute_bars_today_pg import isolated_pg as isolated
 _RECEIPTS = """
 CREATE TABLE market.reader_ingest_receipts (
     source text, source_licence_id uuid, batch_id uuid, receipt_id uuid, dataset text,
-    received_at timestamptz, committed_at timestamptz
+    received_at timestamptz, committed_at timestamptz, requested_at timestamptz,
+    endpoint_template text, subject text, result text, raw_hash text, window_start date, window_end date
 )
 """
 _VERSIONS = """
@@ -52,6 +53,13 @@ CREATE TABLE market.financial_report_versions (
 def postgres(env: SimpleNamespace, isolated_pg: Engine) -> Engine:
     # Keep the harness's fictional auth/session, while all reads use PostgreSQL.
     with isolated_pg.begin() as conn:
+        conn.execute(
+            text("""
+            CREATE TABLE market.reader_ingest_batches (
+                source text, source_licence_id uuid, batch_id uuid, dataset text,
+                registered_at timestamptz, window_start date, window_end date)
+        """)
+        )
         conn.execute(
             users.insert().values(
                 id=env.owners["a"],
@@ -121,12 +129,24 @@ def insert_financial(
         "committed": evidence_at,
         "value": value,
         "period": PERIOD,
+        "endpoint": "/hsstock/financial/income/{code}",
+        "subject": STOCK,
+        "result": "ok",
+        "hash": "a" * 64,
+        "batch_dataset": "financial_report",
+        "dataset": "financial_report",
         **changes,
     }
     conn.execute(
+        text("""INSERT INTO market.reader_ingest_batches VALUES
+            (:source, :licence, :batch, :batch_dataset, :fetched, :period, :period)"""),
+        row,
+    )
+    conn.execute(
         text(
             """INSERT INTO market.reader_ingest_receipts VALUES
-            (:source, :licence, :batch, :receipt, 'financial_report', :fetched, :committed)"""
+            (:source, :licence, :batch, :receipt, :dataset, :fetched, :committed,
+             :fetched, :endpoint, :subject, :result, :hash, :period, :period)"""
         ),
         row,
     )
@@ -297,4 +317,47 @@ def test_visible_restatement_does_not_fall_back(
     freeze_http(monkeypatch, CUTOFF)
     (item,) = http(env, "financials")["items"]
     assert item["net_profit"] is None
+    assert snapshot(env, CUTOFF)[PROFIT_KEY]["value"] is None
+
+
+@pytest.mark.parametrize(
+    "bad_receipt",
+    [
+        {"result": "failed"},
+        {"subject": "999992.SZ"},
+        {"endpoint": "/hsstock/financial/balance/{code}"},
+        {"hash": None},
+        {"batch_dataset": "fund_flow"},
+        {"dataset": "fund_flow"},
+    ],
+)
+def test_ineligible_correction_hides_period_after_it_becomes_visible(
+    postgres: Engine,
+    env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_receipt: dict,
+) -> None:
+    with postgres.begin() as conn:
+        conn.execute(text(_RECEIPTS))
+        conn.execute(text(_VERSIONS))
+        original = insert_financial(conn, env.licence, value="0")
+        insert_financial(
+            conn,
+            env.licence,
+            value="120",
+            revision=2,
+            restated=True,
+            supersedes=original,
+            fetched=CUTOFF,
+            ingested=CUTOFF,
+            available=CUTOFF,
+            committed=CUTOFF,
+            **bad_receipt,
+        )
+    freeze_http(monkeypatch, CUTOFF - SECOND)
+    assert http(env, "financials")["items"][0]["net_profit"] == "0"
+    freeze_http(monkeypatch, CUTOFF)
+    page = http(env, "financials")
+    assert page["items"] == [] and page["sources"] == []
+    assert page["data_as_of"] is None and page["gaps"][0]["reason"] == "no_source"
     assert snapshot(env, CUTOFF)[PROFIT_KEY]["value"] is None
