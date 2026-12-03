@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine, RowMapping, select
+from sqlalchemy import Connection, Engine, RowMapping, or_, select
 
 from app.db.tables.market import raw_payloads, sector_fund_flows, trading_calendar
 from app.db.tables.ops import ingest_request_log as calls
@@ -34,6 +34,7 @@ from app.schemas.enums import SectorKind
 RECEIPT = Path("/run/aia/receipts/sector-close.json")
 REQUESTER = "sector.close"
 SCOPE = "/hibk/zjhhy,/hibk/gnbk"
+FUND_FIELDS = ("inflow", "outflow", "net_inflow", "net_inflow_pct")
 
 
 def _grant(now: dt.datetime) -> Grant | None:
@@ -96,6 +97,7 @@ def _present(
                     f.source_licence_id == grant.licence,
                     f.trade_date == day,
                     f.fetched_at <= now,
+                    or_(*(f[field].is_not(None) for field in FUND_FIELDS)),
                 )
                 .exists()
             )
@@ -160,11 +162,7 @@ def _project(
     else:
         if not parsed:
             reason = "empty"
-        elif not any(
-            row.values[field] is not None
-            for row in parsed
-            for field in ("inflow", "outflow", "net_inflow", "net_inflow_pct")
-        ):
+        elif not any(row.values[field] is not None for row in parsed for field in FUND_FIELDS):
             reason = "no_fund_fields"
         elif all(
             entry.vendor_updated_at.date() == day

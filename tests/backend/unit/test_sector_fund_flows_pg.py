@@ -296,6 +296,34 @@ def test_existing_projection_and_withdrawal_while_in_flight(world, collector):
     assert get(world, "concept")["items"] == []
 
 
+@pytest.mark.parametrize("funds", [None, {"jlr": 15}, {"lrzj": 0}, {"lczj": 0}, {"jlrl": 0}])
+def test_collection_existing_rows_need_a_fund_value(world, collector, funds):
+    record(world, receipt(row("EMPTY", "仅有涨幅", zdf=1)))
+    if funds is not None:
+        record(world, receipt(row("OBSERVED", "已收资金", **funds)))
+        collector.replies = [CONCEPT_RECEIPT]
+        expected = ["/hibk/gnbk/"]
+    else:
+        expected = ["/hibk/zjhhy/", "/hibk/gnbk/"]
+    for _ in expected:
+        assert collector.tick() == "recorded"
+    assert collector.tick() == "no_work"
+    assert collector.calls == expected
+    industry = by_code(get(world, "industry"))
+    assert industry["EMPTY"]["net_inflow"] is None
+    if funds is None:
+        assert industry["SYN-A"]["net_inflow"] == "20.25"
+
+
+def test_collection_confirmed_no_money_receipt_never_resends(world, collector):
+    collector.replies = [receipt(row("EMPTY", "仅有涨幅", zdf=1)), CONCEPT_RECEIPT]
+    assert [collector.tick(), collector.tick(), collector.tick()] == [
+        "no_fund_fields", "recorded", "already_attempted"
+    ]
+    assert collector.calls == ["/hibk/zjhhy/", "/hibk/gnbk/"]
+    assert get(world, "industry")["items"] == []
+
+
 def test_collection_cli_and_shared_lease(world, collector, monkeypatch):
     from app.cli import sector_close as cli
 
