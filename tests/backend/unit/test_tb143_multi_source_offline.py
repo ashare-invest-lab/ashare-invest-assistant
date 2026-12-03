@@ -722,7 +722,8 @@ def test_hf_checked_catalog_rejects_unknown_and_preserves_originals(
 
     pa = pytest.importorskip("pyarrow")
     pytest.importorskip("numpy")
-    from probes import hf_minute_check as hf
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts/offline"))
+    import hf_minute_check as hf
 
     monkeypatch.setattr(hf, "PREFIXES", {"SH": {"999"}, "SZ": {"999"}})
     start = datetime.fromisoformat("2026-08-04T09:31:00+08:00")
