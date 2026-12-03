@@ -36,6 +36,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.tdx_local import AMOUNT_ABS_TOL, AMOUNT_REL_TOL
 from app.marketdata.daily_finality import EARLY_FINAL, is_final_daily_bar
+from app.marketdata.local_daily_reference import replaceable_local_day
 from app.reports.service import covered
 from app.schemas.enums import GapReason
 
@@ -446,6 +447,7 @@ def upsert_daily_bars(
     licence_id: uuid.UUID | None,
     fetched_at: dt.datetime | None = None,
     reconcile_sink: ReconcileSink | None = None,
+    local_reference_only: bool = False,
     source_licence_update: SourceLicenceUpdate | None = None,
     hfq_bar: DailyBar | None = None,
     index_projection: IndexDailyProjection | None = None,
@@ -682,13 +684,14 @@ def upsert_daily_bars(
         ]
         if leftovers:
             keys = [(bar.code, bar.trade_date, bar.adj_type) for bar in leftovers]
-            existing = conn.execute(
-                select(daily_bars).where(
-                    tuple_(
-                        daily_bars.c.code, daily_bars.c.trade_date, daily_bars.c.adj_type
-                    ).in_(keys)
-                )
-            ).mappings()
+            query = select(daily_bars).where(tuple_(
+                daily_bars.c.code, daily_bars.c.trade_date, daily_bars.c.adj_type
+            ).in_(keys))
+            if local_reference_only:
+                query = query.add_columns(
+                    replaceable_local_day().label("local_reference")
+                ).with_for_update()
+            existing = conn.execute(query).mappings()
             by_pk = {(r["code"], r["trade_date"], r["adj_type"]): r for r in existing}
             for bar in leftovers:
                 row = by_pk.get((bar.code, bar.trade_date, bar.adj_type))
@@ -698,6 +701,7 @@ def upsert_daily_bars(
                     source == "mairui"
                     and row["source"] == TDX_LOCAL_SOURCE
                     and reconcile_sink is not None
+                    and (not local_reference_only or row["local_reference"])
                 ):
                     replacement_id = str(uuid.uuid4())
                     for record in _replacement_audit(bar, row, replacement_id):

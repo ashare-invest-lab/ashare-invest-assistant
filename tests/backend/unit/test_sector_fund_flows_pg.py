@@ -1,4 +1,4 @@
-"""I-B2-5 / M12 sector fund flows (segment 1): synthetic receipts recorded under a licence.
+"""I-B2-5 / M12 sector fund flows: synthetic receipts recorded under a licence, served by the formal GET.
 
 Disposable loopback PostgreSQL migrated by alembic; fictional users, licences, sectors, concepts
 and leader codes (all synthetic). Sockets may only reach loopback and egress is forbidden, so
@@ -12,7 +12,6 @@ import json
 import socket
 import uuid
 from collections.abc import Iterator
-from decimal import Decimal
 from io import StringIO
 from types import SimpleNamespace
 from typing import Any
@@ -21,12 +20,19 @@ from zoneinfo import ZoneInfo
 import pytest
 from alembic import command
 from alembic.runtime.migration import MigrationStep
+from app.api.v1 import router
+from app.api.v1 import sector_flows as endpoint
+from app.auth import deps
+from app.auth.sessions import SESSION_COOKIE, Session
+from app.common.errors import install_exception_handlers
 from app.db.migration_check import MigrationLineageError, require_safe_downgrade, script_directory
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import sector_fund_flows, trading_calendar
 from app.db.tables.users import users
 from app.marketdata import sector_fund_flows as flows
 from app.schemas.enums import SectorKind
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import insert, select, text
 
 from tests.backend.unit.test_minute_bars_today_pg import (
@@ -36,9 +42,19 @@ from tests.backend.unit.test_minute_bars_today_pg import (
 
 OWNER, OTHER, IDLE = (uuid.UUID(int=n) for n in (761, 762, 766))
 LICENCE, OTHERS, IDLE_LICENCE = (uuid.UUID(int=n) for n in (763, 764, 765))
+PATH = "/api/v1/market/sector-flows"
 BEIJING = ZoneInfo("Asia/Shanghai")
 DAY, NEXT, MONDAY = dt.date(2026, 12, 3), dt.date(2026, 12, 4), dt.date(2026, 12, 7)
 INDUSTRY, CONCEPT = SectorKind.INDUSTRY, SectorKind.CONCEPT
+SERVED_KEYS = {
+    "kind", "taxonomy", "trade_date", "items", "sources", "data_status", "data_as_of", "gaps",
+    "query_as_of",
+}
+MAIN_NET_GAP = {
+    "key": "sector_flows.{kind}.main_net",
+    "reason": "no_source",
+    "message": "来源不提供主力净流入口径，改按流入资金排序",
+}
 
 # Raw JSON text on purpose: the long decimals must arrive exactly as written.
 INDUSTRY_RECEIPT = """[
@@ -116,15 +132,34 @@ def world(isolated_pg: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleN
                 ]
             )
         )
+    clock = SimpleNamespace(now=at("2026-12-03T16:00:00"))
+    monkeypatch.setattr(endpoint, "_now", lambda: clock.now)
+    sessions = {
+        key: Session("synthetic", str(uid), "synthetic", dt.datetime.now(dt.UTC).isoformat())
+        for key, uid in (("a", OWNER), ("b", OTHER), ("c", IDLE))
+    }
+    store = SimpleNamespace(
+        get=sessions.get, delete=lambda session: None, revoke_user=lambda user: None
+    )
+    app = FastAPI()
+    install_exception_handlers(app)
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[deps.get_engine] = lambda: engine
+    app.dependency_overrides[deps.get_session_store] = lambda: store
+    monkeypatch.setattr(
+        deps, "load_user", lambda _engine, uid: SimpleNamespace(id=uid, status="approved")
+    )
 
     def forbidden(*args: object, **kwargs: object) -> None:
-        pytest.fail("recording must never send or read credentials")
+        pytest.fail("recording and the sector GET must never send or read credentials")
 
     from app.ingest import daily_lists, egress
 
     monkeypatch.setattr(egress, "mairui_get", forbidden)
     monkeypatch.setattr(daily_lists, "credential", forbidden)
-    yield SimpleNamespace(engine=engine)
+    with TestClient(app) as client:
+        client.cookies.set(SESSION_COOKIE, "a")
+        yield SimpleNamespace(client=client, engine=engine, clock=clock)
 
 
 def record(
@@ -147,28 +182,81 @@ def stored(world: SimpleNamespace) -> list[tuple[Any, ...]]:
         return [tuple(r) for r in conn.execute(select(*columns).order_by(c.kind, c.sector_code, c.revision))]
 
 
-def test_one_industry_and_a_same_named_concept_are_written(world: SimpleNamespace) -> None:
+def get(world: SimpleNamespace, kind: str, **params: object) -> dict[str, Any]:
+    response = world.client.get(PATH, params={"kind": kind, **params})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def by_code(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {item["sector_code"]: item for item in body["items"]}
+
+
+def codes(body: dict[str, Any]) -> list[str]:
+    return [item["sector_code"] for item in body["items"]]
+
+
+def test_one_industry_and_a_same_named_concept_are_written_then_served(
+    world: SimpleNamespace,
+) -> None:
     assert record(world, INDUSTRY_RECEIPT) == flows.Recorded(3, 0, 0, (DAY,))
     assert record(world, CONCEPT_RECEIPT, kind=CONCEPT) == flows.Recorded(1, 0, 0, (DAY,))
-    # Same name, two kinds: kept apart by kind, sector_code and licence; 0 and null stay distinct.
-    rows = stored(world)
-    assert {(r[0], r[1], r[2], r[4]) for r in rows} == {
+    # Same name, two kinds: kept apart by kind and by the sector's own identifier.
+    assert {(r[0], r[1], r[2], r[4]) for r in stored(world)} == {
         ("industry", DAY, "SYN-A", 0), ("industry", DAY, "SYN-B", 0),
         ("industry", DAY, "SYN-C", 0), ("concept", DAY, "SYN-K", 0),
     }
-    assert all(r[3] == LICENCE for r in rows)
-    c = sector_fund_flows.c
-    with world.engine.connect() as conn:
-        by_code = {
-            r.sector_code: r
-            for r in conn.execute(select(sector_fund_flows).where(c.kind == "industry")).all()
-        }
-    assert by_code["SYN-B"].net_inflow == Decimal("0") and by_code["SYN-B"].inflow == Decimal("0")
-    assert by_code["SYN-C"].inflow is None and by_code["SYN-C"].outflow is None
-    assert by_code["SYN-C"].net_inflow == Decimal("123456789.123456789")
-    # Another licence stores its own series for the same sector and trade date without colliding.
-    assert record(world, CONCEPT_RECEIPT, kind=CONCEPT, licence=OTHERS) == flows.Recorded(1, 0, 0, (DAY,))
-    assert len(stored(world)) == 5
+    assert all(r[3] == LICENCE for r in stored(world))
+
+    body = get(world, "industry")
+    assert set(body) == SERVED_KEYS
+    assert (body["kind"], body["taxonomy"], body["trade_date"]) == ("industry", "csrc", "2026-12-03")
+    assert body["data_status"] == "partial"
+    assert body["sources"] == [
+        {"provider": "mairui", "endpoint": "/hibk/zjhhy", "fetched_at": "2026-12-03T15:45:00+08:00"}
+    ]
+    assert body["data_as_of"] == "2026-12-03T15:45:00+08:00"
+    assert body["query_as_of"] == "2026-12-03T16:00:00+08:00"
+    assert [gap | {"key": gap["key"].replace("industry", "{kind}")} for gap in body["gaps"]] == [MAIN_NET_GAP]
+    assert codes(body) == ["SYN-A", "SYN-B", "SYN-C"], "main_net_desc falls back to inflow descending"
+    items = by_code(body)
+    # Reported numbers come back exactly as received; what the source does not carry stays null.
+    assert items["SYN-A"] == {
+        "sector_code": "SYN-A", "name": "合成同名板块", "change_pct": "1.5",
+        "main_net": None, "amount": None, "up_count": None, "down_count": None,
+        "leader": {"security_code": "999991.SH", "name": "合成甲", "change_pct": None},
+        "net_inflow": "20.25", "net_inflow_pct": "40.1", "inflow": "50.5", "outflow": "30.25",
+        "received_at": "2026-12-03T15:45:00+08:00", "is_revision": False,
+    }
+    zero = items["SYN-B"]
+    assert (zero["net_inflow"], zero["inflow"], zero["outflow"], zero["change_pct"]) == (
+        "0", "0", "0", "2.5"
+    )
+    missing = items["SYN-C"]
+    assert (missing["net_inflow"], missing["inflow"], missing["outflow"]) == (
+        "123456789.123456789", None, None
+    )
+    assert (missing["change_pct"], missing["leader"], missing["net_inflow_pct"]) == ("-2.25", None, None)
+
+    concept = get(world, "concept")
+    assert (concept["kind"], concept["taxonomy"], concept["trade_date"]) == ("concept", None, "2026-12-03")
+    assert concept["sources"] == [
+        {"provider": "mairui", "endpoint": "/hibk/gnbk", "fetched_at": "2026-12-03T15:45:00+08:00"}
+    ]
+    assert codes(concept) == ["SYN-K"]
+    assert by_code(concept)["SYN-K"]["name"] == "合成同名板块"
+    assert by_code(concept)["SYN-K"]["net_inflow"] == "400.25"
+    # Serving reads only: the GETs above left the stored rows untouched.
+    assert len(stored(world)) == 4
+
+
+def test_sort_and_limit_keep_the_published_parameters(world: SimpleNamespace) -> None:
+    record(world, INDUSTRY_RECEIPT)
+    assert codes(get(world, "industry", sort="change_pct_desc")) == ["SYN-B", "SYN-A", "SYN-C"]
+    assert codes(get(world, "industry", sort="change_pct_asc")) == ["SYN-C", "SYN-A", "SYN-B"]
+    assert codes(get(world, "industry", sort="main_net_asc")) == ["SYN-B", "SYN-A", "SYN-C"]
+    assert codes(get(world, "industry", sort="change_pct_desc", limit=2)) == ["SYN-B", "SYN-A"]
+    assert codes(get(world, "industry", limit=1)) == ["SYN-A"]
 
 
 def test_replaying_a_received_response_writes_nothing(world: SimpleNamespace) -> None:
@@ -182,23 +270,108 @@ def test_replaying_a_received_response_writes_nothing(world: SimpleNamespace) ->
                         lzgmc="合成甲", lzgdm="999991.SH"))
     assert record(world, stale, when="2026-12-04T15:45:00") == flows.Recorded(0, 0, 1, (DAY,))
     assert stored(world) == before
+    world.clock.now = at("2026-12-04T16:00:00")
+    body = get(world, "industry")
+    assert body["trade_date"] == "2026-12-03"
+    assert [(gap["key"], gap["reason"]) for gap in body["gaps"]] == [
+        ("sector_flows.industry.main_net", "no_source"),
+        ("sector_flows.industry.2026-12-04", "not_yet_published"),
+    ]
+    assert by_code(body)["SYN-A"]["received_at"] == "2026-12-03T15:45:00+08:00"
 
 
-def test_late_and_intraday_revisions_append_next_revision(world: SimpleNamespace) -> None:
+def test_late_revision_keeps_the_value_at_the_earlier_cutoff(world: SimpleNamespace) -> None:
     first = receipt(row("SYN-A", "合成板块", zdf=1.0, lrzj=100, lczj=40, jlr=60, jlrl=60))
-    assert record(world, first) == flows.Recorded(1, 0, 0, (DAY,))
+    record(world, first)
+    world.clock.now = at("2026-12-03T16:00:00")
+    early = get(world, "industry")
+    assert by_code(early)["SYN-A"]["net_inflow"] == "60"
+    assert by_code(early)["SYN-A"]["is_revision"] is False
+
     changed = receipt(row("SYN-A", "合成板块", t="2026-12-0318:00:00", zdf=1.2, lrzj=150, lczj=40,
                           jlr=110, jlrl=73.33))
     assert record(world, changed, when="2026-12-03T18:05:00") == flows.Recorded(0, 1, 0, (DAY,))
-    # Intraday before 15:40 on the next trading day still qualifies for the previous open day.
+    world.clock.now = at("2026-12-03T18:30:00")
+    late = get(world, "industry")
+    item = by_code(late)["SYN-A"]
+    assert (item["net_inflow"], item["is_revision"], item["received_at"]) == (
+        "110", True, "2026-12-03T18:05:00+08:00"
+    )
+    # Reading as of the earlier cutoff again still gives the value it had then.
+    world.clock.now = at("2026-12-03T16:00:00")
+    assert by_code(get(world, "industry"))["SYN-A"] == by_code(early)["SYN-A"]
+    rows = [r for r in stored(world) if r[2] == "SYN-A"]
+    assert [(r[4], r[5], r[6], str(r[7])) for r in rows] == [
+        (0, at("2026-12-03T15:45:00"), at("2026-12-03T15:45:00"), "60"),
+        (1, at("2026-12-03T18:05:00"), at("2026-12-03T15:45:00"), "110"),
+    ]
+
+    # Intraday on the next trading day the previous day's version is what is served.
+    world.clock.now = at("2026-12-04T10:00:00")
+    intraday = get(world, "industry")
+    assert (intraday["trade_date"], by_code(intraday)["SYN-A"]["net_inflow"]) == ("2026-12-03", "110")
+    # A revision received intraday with a server time before 15:40 belongs to the previous open day.
     morning = receipt(row("SYN-A", "合成板块", t="2026-12-0410:00:00", zdf=1.2, lrzj=150, lczj=40,
                           jlr=111, jlrl=74))
     assert record(world, morning, when="2026-12-04T10:05:00") == flows.Recorded(0, 1, 0, (DAY,))
-    rows = [r for r in stored(world) if r[2] == "SYN-A"]
-    assert [(r[1], r[4], r[5], r[6], str(r[7])) for r in rows] == [
-        (DAY, 0, at("2026-12-03T15:45:00"), at("2026-12-03T15:45:00"), "60"),
-        (DAY, 1, at("2026-12-03T18:05:00"), at("2026-12-03T15:45:00"), "110"),
-        (DAY, 2, at("2026-12-04T10:05:00"), at("2026-12-03T15:45:00"), "111"),
+    # Still at 10:00 (before the 10:05 arrival): no lookahead, keeps 110.
+    assert by_code(get(world, "industry"))["SYN-A"]["net_inflow"] == "110"
+    world.clock.now = at("2026-12-04T10:05:00")
+    assert by_code(get(world, "industry"))["SYN-A"]["net_inflow"] == "111"
+    # Over the weekend the same previous trading day is still the one served.
+    world.clock.now = at("2026-12-05T12:00:00")
+    assert get(world, "industry")["trade_date"] == "2026-12-03"
+    assert get(world, "industry")["gaps"][1]["key"] == "sector_flows.industry.2026-12-04"
+
+
+def test_data_of_another_licence_is_invisible(world: SimpleNamespace) -> None:
+    record(world, INDUSTRY_RECEIPT)
+    record(world, CONCEPT_RECEIPT, kind=CONCEPT, licence=OTHERS)
+    # The other user has only concept data: industry stays unavailable and never sees owner's rows.
+    world.client.cookies.set(SESSION_COOKIE, "b")
+    other_industry = get(world, "industry")
+    assert (other_industry["items"], other_industry["sources"], other_industry["trade_date"]) == (
+        [], [], None
+    )
+    assert (other_industry["data_status"], other_industry["data_as_of"]) == ("unavailable", None)
+    assert [(gap["key"], gap["reason"]) for gap in other_industry["gaps"]] == [
+        ("sector_flows.industry", "no_source")
+    ]
+    assert codes(get(world, "concept")) == ["SYN-K"]
+    # Owner has only industry data: concept stays unavailable and never sees the other user's rows.
+    world.client.cookies.set(SESSION_COOKIE, "a")
+    owner_concept = get(world, "concept")
+    assert (owner_concept["items"], owner_concept["sources"], owner_concept["trade_date"]) == (
+        [], [], None
+    )
+    assert (owner_concept["data_status"], owner_concept["data_as_of"]) == ("unavailable", None)
+    assert [(gap["key"], gap["reason"]) for gap in owner_concept["gaps"]] == [
+        ("sector_flows.concept", "no_source")
+    ]
+    assert codes(get(world, "industry")) == ["SYN-A", "SYN-B", "SYN-C"]
+
+
+def test_rows_under_an_unusable_licence_are_not_served(world: SimpleNamespace) -> None:
+    record(world, INDUSTRY_RECEIPT, licence=IDLE_LICENCE)
+    world.client.cookies.set(SESSION_COOKIE, "c")
+    body = get(world, "industry")
+    assert set(body) == SERVED_KEYS - {"query_as_of"}, "the empty state keeps its eight keys"
+    assert (body["items"], body["sources"], body["trade_date"]) == ([], [], None)
+    assert (body["data_status"], body["data_as_of"]) == ("unavailable", None)
+    assert [(gap["key"], gap["reason"], gap["message"]) for gap in body["gaps"]] == [
+        ("sector_flows.industry", "data_licence_unavailable", "本人数据证书不可用")
+    ]
+
+
+def test_a_kind_never_obtained_keeps_the_published_empty_state(world: SimpleNamespace) -> None:
+    record(world, INDUSTRY_RECEIPT)
+    body = get(world, "concept")
+    assert set(body) == SERVED_KEYS - {"query_as_of"}
+    assert (body["kind"], body["taxonomy"], body["trade_date"]) == ("concept", None, None)
+    assert (body["items"], body["sources"]) == ([], [])
+    assert (body["data_status"], body["data_as_of"]) == ("unavailable", None)
+    assert [(gap["key"], gap["reason"], gap["message"]) for gap in body["gaps"]] == [
+        ("sector_flows.concept", "no_source", "本人板块资金缓存尚无可用读取源")
     ]
 
 
@@ -232,6 +405,15 @@ def test_refused_receipts_write_nothing(
                 body=receipt(row("SYN-A", "合成")),
             )
     assert stored(world) == []
+
+
+def test_rows_arriving_after_the_cutoff_are_invisible_until_then(world: SimpleNamespace) -> None:
+    record(world, receipt(row("SYN-A", "合成")), when="2026-12-03T15:45:00")
+    world.clock.now = at("2026-12-03T15:50:00")
+    assert codes(get(world, "industry")) == ["SYN-A"]
+    world.clock.now = at("2026-12-03T15:39:00")
+    body = get(world, "industry")
+    assert (body["items"], body["data_status"]) == ([], "unavailable")
 
 
 def _sector_flows_downgrade_step() -> MigrationStep:

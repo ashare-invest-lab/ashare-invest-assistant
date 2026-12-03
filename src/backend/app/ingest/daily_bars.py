@@ -32,6 +32,7 @@ from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, wi
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, response_signal
+from app.ingest.daily_reference_audit import DailyReferenceAudit
 from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
@@ -522,7 +523,7 @@ def fetch_mairui_daily_bars(
     receipt_path: Path | None = None,
     batch_kind: str = "daily",
     run_recorder: Callable[..., None] | None = None,
-    code_ready: Callable[[str], bool] | None = None,
+    code_ready: Callable[[str], bool | None] | None = None,
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
@@ -532,6 +533,7 @@ def fetch_mairui_daily_bars(
     yield_after_page: bool = False,
     prior_calls: int = 0,
     history_checkpoint: HistoryCheckpoint | None = None,
+    reference_audit: DailyReferenceAudit | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -650,10 +652,22 @@ def fetch_mairui_daily_bars(
     page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
-    ready = {
-        code for code in codes if not yield_after_page and code_ready and code_ready(code)
-    }
-    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
+    ready: set[str] = set()
+    withheld: set[str] = set()
+
+    def skip_code(code: str) -> bool:
+        state = code_ready(code) if code_ready else False
+        if state is None:
+            withheld.add(code)
+        elif state:
+            ready.add(code)
+        return state is not False
+
+    if not yield_after_page:
+        for code in codes:
+            skip_code(code)
+    skipped = ready | withheld
+    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in skipped
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
     planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
@@ -668,7 +682,8 @@ def fetch_mairui_daily_bars(
             user_id,
             window_trading_days,
             status="partial" if issues else "ok",
-            stats=_empty_stats(user_id, window_trading_days, codes=len(ready), issues=issues),
+            stats=_empty_stats(user_id, window_trading_days, codes=len(ready | withheld),
+                               issues=issues),
         )
         return 0
     codes = list(planned)
@@ -707,8 +722,7 @@ def fetch_mairui_daily_bars(
                 yielded = True
                 break
             # Read readiness only for the portion examined on this round.
-            if code_ready and code_ready(code):
-                ready.add(code)
+            if skip_code(code):
                 continue
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
@@ -917,14 +931,13 @@ def fetch_mairui_daily_bars(
     fetched_at = last_received if last_received is not None else _stamp(now)
     written = 0
     if bars:
-        upsert = upsert_daily_bars(
-            conn,
-            DailyBarsResult(bars=tuple(bars)),
-            source=MairuiDailyBarsSource.name,
-            licence_id=grant.licence_id,
-            fetched_at=fetched_at,
-        )
-        written = upsert.inserted
+        received_bars = DailyBarsResult(bars=tuple(bars))
+        if reference_audit is None:
+            upsert = upsert_daily_bars(conn, received_bars, source=MairuiDailyBarsSource.name,
+                                       licence_id=grant.licence_id, fetched_at=fetched_at)
+        else:
+            upsert = reference_audit.store(conn, received_bars, grant.licence_id, fetched_at)
+        written = upsert.inserted + upsert.replaced
         if upsert.unchanged:
             issues.append("daily_bars_existing_key")
         issues.extend(upsert.issues)
@@ -943,13 +956,15 @@ def fetch_mairui_daily_bars(
         user_id,
         window_trading_days,
         codes=len(set(codes) | ready),
-        inserted=written,
+        inserted=upsert.inserted if bars else 0,
         unchanged=upsert.unchanged if bars else 0,
         conflicts=upsert.conflicts if bars else 0,
         missing=missing,
         issues=issues,
     )
     record_target_results(stats, details, upsert.issues if bars else ())
+    if bars and upsert.replaced:
+        stats["replaced"] = upsert.replaced
     if universe == "multiday_history":
         observed = {b.trade_date for b in bars}
         stats["missing_dates"] = [str(d) for d in days if d not in observed]

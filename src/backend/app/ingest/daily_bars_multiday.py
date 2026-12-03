@@ -26,6 +26,7 @@ from app.db.tables.market import (
 from app.db.tables.realtime import pipeline_runs
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, backfill_start_blocked
 from app.marketdata.daily_finality import FINAL_AFTER
+from app.marketdata.local_daily_reference import replaceable_local_day
 
 if TYPE_CHECKING:
     from app.marketdata.daily_bars_outbox import GrantReader
@@ -107,7 +108,9 @@ def open_days(conn: Connection, start: dt.date, end: dt.date) -> tuple[dt.date, 
 def missing_days(conn: Connection, code: str, first: dt.date, last: dt.date) -> set[dt.date]:
     """The listed pool is evaluated on each session. Preserve even early or foreign rows."""
     c, s, h, b = trading_calendar.c, securities.c, security_listing_status_history.c, daily_bars.c
-    existing = select(b.code).where(b.code == code, b.trade_date == c.date, b.adj_type == "none")
+    existing = select(b.code).where(
+        b.code == code, b.trade_date == c.date, b.adj_type == "none", ~replaceable_local_day()
+    )
     dates = (
         select(c.date)
         .select_from(
