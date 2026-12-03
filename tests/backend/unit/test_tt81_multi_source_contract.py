@@ -609,10 +609,7 @@ def test_local_minutes_auth_and_catalog(local_minutes, monkeypatch):
     with pytest.raises(r.MinuteReadError, match="catalog_overlap"):
         read(e, e)
 
-    def unavailable(_):
-        raise ImportError
-
-    monkeypatch.setattr(r, "import_module", unavailable)
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
     with pytest.raises(r.MinuteReadError, match="reader_unavailable"):
         read(e)
     file = a.root / e.rel_path
