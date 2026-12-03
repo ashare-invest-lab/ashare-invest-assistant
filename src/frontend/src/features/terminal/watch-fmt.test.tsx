@@ -166,7 +166,8 @@ describe('WatchTable 行情与持仓格式', () => {
 
   it('当天 fresh 收盘价在现价列显示收盘和交易日，数据列仍为最新', async () => {
     const item = row(0);
-    item.quote = { ...item.quote!, t: '2026-11-02T15:00:00+08:00' };
+    const close = '2026-11-02T15:00:00+08:00';
+    item.quote = { ...item.quote!, t: close, formal_close_at: close };
     const table = renderWatch([item], { serverTime: '2026-11-02T17:15:00+08:00', session: 'closed' });
     const price = await cell(table, item, 'price');
     expect(within(price).getByText('收盘·2026-11-02')).toBeVisible();

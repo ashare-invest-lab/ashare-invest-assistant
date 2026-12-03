@@ -8,7 +8,7 @@ import { makeQueryClient } from '../app/queryClient';
 import { ChartPanel } from '../features/terminal/ChartPanel';
 import { TerminalPage } from '../features/terminal/TerminalPage';
 import { WatchTable } from '../features/terminal/WatchTable';
-import { TERMINAL_LICENCE_UNAVAILABLE_EXAMPLE, TERMINAL_ROWS } from '../mocks/fixtures';
+import { NOW, TERMINAL_LICENCE_UNAVAILABLE_EXAMPLE, TERMINAL_ROWS, TRADE_DATE } from '../mocks/fixtures';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
 import { quoteCloseTagText } from '../lib/quoteDisplay';
@@ -38,6 +38,7 @@ vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div
 beforeEach(() => mockLoginAs('demo_user'));
 
 type QuoteClockProps = { serverTime?: string; session?: string; tradeDate?: string; staleThresholdS?: number | null };
+const demoClock = { serverTime: NOW, tradeDate: TRADE_DATE, session: 'morning', staleThresholdS: 30 };
 
 function renderWatch(rows: TerminalRow[], clock?: QuoteClockProps) {
   render(<WatchTable rows={rows} loading={false} scope="all" onScope={() => undefined} selected={null} onSelect={() => undefined} onOpen={() => undefined} {...clock} />);
@@ -139,12 +140,13 @@ describe('T-F80 终端行情显示', () => {
 
   it('行级数据时间早于收盘行情时，自选表和图表仍显示已可见的收盘标签', () => {
     const fixture = TERMINAL_ROWS.find((row) => row.quote)!;
+    const close = '2026-11-02T15:00:00+08:00';
     const row: TerminalRow = {
       ...fixture, security_code: '999992.SH', name: '虚构证券乙', holding: null, suggestion: null,
       data_status: 'stale', data_as_of: '2026-11-02T14:59:59+08:00',
-      quote: { price: '12.34', change_pct: '0.25', amount: '1234', t: '2026-11-02T15:00:00+08:00' },
+      quote: { price: '12.34', change_pct: '0.25', amount: '1234', t: close, formal_close_at: close },
     };
-    const observation = { serverTime: '2026-11-02T15:01:00+08:00' };
+    const observation = { serverTime: '2026-11-02T17:15:00+08:00', tradeDate: '2026-11-02', session: 'closed', staleThresholdS: 30 };
     for (const component of [renderWatch([row], observation), renderChart(row, observation)]) {
       expect(within(component).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
     }
@@ -166,15 +168,16 @@ describe('T-F80 终端行情显示', () => {
   it('默认终端夹具保留 688001 收盘回退数值，标签与数据时间分别取 t 和 data_as_of', async () => {
     const stale = TERMINAL_ROWS.find((row) => row.security_code === '688001.SH')!;
     expect(stale.quote).toMatchObject({ price: '86.90', change_pct: '-1.81', amount: null, t: '2026-10-30T15:00:00+08:00' });
+    expect(stale.quote?.formal_close_at).toBe(stale.quote?.t);
     expect(stale.data_as_of).toBe('2026-11-02T08:20:00+08:00');
 
-    const table = renderWatch([stale]);
+    const table = renderWatch([stale], demoClock);
     expect(within(table).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
     expect(table).toHaveTextContent('86.90');
     expect(table).toHaveTextContent('—');
     expect(table).toHaveTextContent('数据时间 2026-11-02 08:20');
 
-    const head = renderChart(stale);
+    const head = renderChart(stale, demoClock);
     expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
     expect(head).toHaveTextContent('86.90');
     expect(head).toHaveTextContent('成交额 —');
@@ -224,7 +227,7 @@ describe('T-F80 终端行情显示', () => {
     const stale = TERMINAL_ROWS.find((row) => row.security_code === '688001.SH')!;
     const withBasis = { ...stale } as TerminalRow & Record<string, unknown>;
     Object.defineProperty(withBasis, basis === '__proto__' ? '__proto__' : 'basis', { value: basis, enumerable: true });
-    const table = renderWatch([withBasis]);
+    const table = renderWatch([withBasis], demoClock);
     expect(within(table).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
 
     cleanup();
