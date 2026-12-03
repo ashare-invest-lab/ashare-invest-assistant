@@ -1,11 +1,12 @@
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
+import { LocalCompare } from '../features/daily/LocalCompare';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useDailyReport, useDailyReportPages, useDailyReports } from '../api/queries';
+import { useDailyReport, useDailyReportPages, useDailyReports, useMe } from '../api/queries';
 import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/types';
 import { ActionBadge, ConsensusBadge, DataStatusTag, EmptyState, ErrorBox, Loading } from '../components/common';
 import { EvidenceChips } from '../components/EvidenceChips';
@@ -209,8 +210,18 @@ function AccountPanel({ r }: { r: DailyReport }) {
 
 export function DailyReportPage() {
   const { date } = useParams();
-  const q = useDailyReport(date);
-  const report = q.isError ? undefined : q.data;
+  const me = useMe();
+  const owner = !IS_MOCK && me.isSuccess && me.data?.status === 'approved'
+    && typeof me.data.id === 'string' && me.data.id.trim()
+    ? me.data.id : undefined;
+  const waiting = !IS_MOCK && me.isPending;
+  const q = useDailyReport(waiting ? undefined : date, owner);
+  const wrongDate = q.data && q.data.date !== date;
+  const report = q.isError || wrongDate ? undefined : q.data;
+  const compareKey = owner && report && report.generated_at
+    && (report.account_id === null || (typeof report.account_id === 'string' && report.account_id.trim()))
+    && q.isSuccess && !q.isPlaceholderData && !q.isFetching
+    ? JSON.stringify([owner, date, report.account_id, report.generated_at, q.dataUpdatedAt]) : undefined;
   return (
     <div className="page-scroll report" data-testid={report ? 'daily-report' : undefined}>
       <div className="detail-head">
@@ -221,7 +232,12 @@ export function DailyReportPage() {
           <DataStatusTag status={report.data_status} asOf={report.data_as_of} gaps={report.gaps} />
         </> : null}
       </div>
-      {q.isLoading ? <Loading /> : report ? <DailyReportBody r={report} /> : <>
+      {waiting || q.isLoading ? <Loading /> : wrongDate ? (
+        <Alert type="error" role="alert" aria-label="日报日期不符"
+          title="返回的日报日期与所选日期不符，已隐藏该报告。"
+          action={<Button size="small" aria-label="重试" loading={q.isFetching}
+            onClick={() => void q.refetch()}>重试</Button>} />
+      ) : report ? <DailyReportBody r={report} compareKey={compareKey} /> : <>
         <ErrorBox error={q.error ?? new Error('未找到日报')} />
         <div className="small" style={{ marginTop: 6 }}><Link to="/daily-reports">查看最新一期日报 ›</Link></div>
       </>}
@@ -229,7 +245,7 @@ export function DailyReportPage() {
   );
 }
 
-function DailyReportBody({ r }: { r: DailyReport }) {
+function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: string }) {
   const [sp, setSp] = useSearchParams();
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
   const gapHeading = gapCount ? '数据缺口' : '停牌说明';
@@ -315,6 +331,7 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         />
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
+      {compareKey && <LocalCompare key={compareKey} report={r} />}
       {shown.length ? (
         <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>
       ) : <div data-testid="report-empty"><EmptyState title={r.stocks.length ? '没有符合筛选条件的证券' : '本期没有持仓或自选证券'} description="可调整日期或筛选条件查看已有内容；空列表不代表数据齐全。" /></div>}
