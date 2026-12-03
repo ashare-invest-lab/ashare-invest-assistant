@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { LocalHistory } from './LocalHistory';
-import { findCode, parsePrices, readFile } from './localPrices';
+import { findCode, parsePrices, readFile, startDay } from './localPrices';
 
 const old = [0, 700, 900, 600, 750];
 const last = [1, 701, 910, 610, 780];
@@ -14,6 +14,61 @@ const fixture = {
 afterEach(cleanup);
 
 describe('本机历史行情', () => {
+  it('仅离线页能用完整日期链接选择包内交易日', () => {
+    const date = { protocol: 'file:', hash: '#day=2026-12-01' };
+    expect(startDay(fixture.dates, date)).toBe(0);
+    expect(startDay(fixture.dates, { ...date, protocol: 'https:' })).toBe(1);
+    expect(startDay(fixture.dates)).toBe(1);
+    for (const hash of ['#day=2026-11-30', '#day=2026-12-1', '#day=2026-12-01&x=y']) {
+      expect(startDay(fixture.dates, { ...date, hash })).toBe(1);
+    }
+  });
+  const hash = '2'.repeat(64);
+  const origin = {
+    base_sha256: hash, whitelist_sha256: hash, generator_sha256: hash, calendar_sha256: hash,
+    reference_sha256: hash, decoder_sha256: hash, files: { '920999.BJ': { sha256: hash, days: [1] } },
+  };
+  const v2 = { ...fixture, schema: 'tdx-price-v2', bj: origin,
+    symbols: { ...fixture.symbols, '920999.BJ': [last] } };
+  it('北交所只读名单内原价，同号跨市场要求后缀', () => {
+    const book = parsePrices(v2);
+    expect(findCode(book, '920999')).toBe('920999.BJ');
+    const both = parsePrices({ ...v2, symbols: { ...v2.symbols, '920999.SH': [old] } });
+    expect(findCode(both, '920999')).toBeUndefined();
+    expect(findCode(both, '920999.bj')).toBe('920999.BJ');
+    render(<LocalHistory initialBook={book} />);
+    fireEvent.change(screen.getByLabelText('证券代码'), { target: { value: '920999' } });
+    expect(screen.getByText('7.80')).toBeTruthy();
+    fireEvent.click(screen.getByText('上一日'));
+    expect(screen.getByText('当日不在北交所本地名单内')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+  });
+  it('当天在名单内时区分整段无记录和个别日期缺价', () => {
+    const files = {
+      '920999.BJ': { sha256: hash, days: [0, 1] },
+      '920998.BJ': { sha256: hash, days: [1] },
+    };
+    render(<LocalHistory initialBook={parsePrices({ ...v2, bj: { ...origin, files } })} />);
+    const input = screen.getByLabelText('证券代码');
+    fireEvent.change(input, { target: { value: '920998' } });
+    expect(screen.getByText('该证券在本次价格包中没有通过校验的记录')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+    fireEvent.click(screen.getByText('上一日'));
+    expect(screen.getByText('当日不在北交所本地名单内')).toBeTruthy();
+    fireEvent.change(input, { target: { value: '920999' } });
+    expect(screen.getByText('当日缺少有效价格')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+  });
+  it('北交所拒绝未附来源、跨日、降版、旧代码或夹带量额', () => {
+    for (const change of [
+      { schema: fixture.schema }, { bj: null }, { bj: { ...origin, base_sha256: '' } },
+      { bj: { ...origin, files: {} } }, { symbols: { ...v2.symbols, '999991.BJ': [last] } },
+      ...[[0], [1, 1], [2]].map(days => ({
+        bj: { ...origin, files: { '920999.BJ': { sha256: hash, days } } },
+      })),
+      { symbols: { ...v2.symbols, '920999.BJ': [[...last, 100, 780]] } },
+    ]) expect(() => parsePrices({ ...v2, ...change })).toThrow();
+  });
   it('校验原始来源、日期、整数分和日内价格顺序', () => {
     for (const change of [
       { usage: 'latest' }, { source: 'mairui' }, { adjustment: 'qfq' },
