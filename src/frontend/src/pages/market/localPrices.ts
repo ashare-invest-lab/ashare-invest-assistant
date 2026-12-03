@@ -114,9 +114,9 @@ export function startDay(dates: string[], location?: Pick<Location, 'protocol' |
   return i >= 0 ? i : dates.length - 1;
 }
 
-export function findCode(book: PriceBook, input: string): string | undefined {
+export function findCode(book: PriceBook, input: string, evidenceCodes?: ReadonlySet<string>): string | undefined {
   const q = input.trim().toUpperCase();
-  const known = (code: string) => book.symbols.has(code) || book.bj?.files.has(code);
+  const known = (code: string) => book.symbols.has(code) || book.bj?.files.has(code) || evidenceCodes?.has(code);
   if (known(q)) return q;
   if (!/^\d{6}$/.test(q)) return undefined;
   const matches = ['.SH', '.SZ', '.BJ'].map(ex => q + ex).filter(known);
