@@ -351,6 +351,11 @@ def main() -> int:
     if settings.daily_bars_source != "mairui":
         return run("ingest", tick=write_heartbeat, interval_s=interval)
 
+    from app.ingest.daily_reference_audit import prepare_audit_directory
+
+    if not prepare_audit_directory():
+        logging.getLogger(__name__).warning("daily_bars_reconcile_unavailable")
+
     last_maintenance = float("-inf")
 
     def tick_with_yield(current: Settings) -> None:

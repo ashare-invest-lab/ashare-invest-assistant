@@ -6,7 +6,7 @@ import os
 import stat
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, select, update
@@ -22,6 +22,60 @@ UNAVAILABLE = "daily_bars_reconcile_unavailable"
 UNCONFIRMED = "daily_bars_reconcile_unconfirmed"
 PAGE_HELD = "daily_bars_local_reference_page_held"
 COMMIT_REJECTED = "daily_bars_reconcile_commit_rejected"
+
+
+@contextmanager
+def _audit_directory(*, create: bool = False) -> Iterator[int]:
+    """Pin path components by fd. Only the last component can be created."""
+    if (
+        os.name != "posix"
+        or not AUDIT_DIR.is_absolute()
+        or len(AUDIT_DIR.parts) < 3
+        or ".." in AUDIT_DIR.parts
+    ):
+        raise OSError
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = os.open("/", flags)
+        stack.callback(os.close, directory)
+        names = AUDIT_DIR.parts[1:]
+        opened = []
+        for index, name in enumerate(names):
+            parent = directory
+            last = index == len(names) - 1
+            if last and create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            directory = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, directory)
+            actual = os.fstat(directory)
+            private = index >= len(names) - 2
+            if not os.path.samestat(before, actual) or (
+                private and (actual.st_uid != os.geteuid() or stat.S_IMODE(actual.st_mode) != 0o700)
+            ):
+                raise OSError
+            opened.append((parent, name, actual, private))
+        if create:
+            os.fsync(opened[-1][0])
+        yield directory
+        for parent, name, pinned, private in opened:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(current, pinned) or (
+                private
+                and (current.st_uid != pinned.st_uid or stat.S_IMODE(current.st_mode) != 0o700)
+            ):
+                raise OSError
+
+
+def prepare_audit_directory() -> bool:
+    try:
+        with _audit_directory(create=True):
+            return True
+    except OSError:
+        return False
 
 
 class DailyReferenceAudit:
@@ -41,11 +95,8 @@ class DailyReferenceAudit:
     def append(self, event: dict[str, object] | None) -> None:
         """Create/open only a single-link private regular file in the provisioned directory."""
         try:
-            directory = os.open(AUDIT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
+            with _audit_directory() as directory:
                 info = os.fstat(directory)
-                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                    raise OSError
                 directory_ino = info.st_ino
                 flags = os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_WRONLY
                 fd = os.open(f"{self.item_id}.jsonl", flags, 0o600, dir_fd=directory)
@@ -68,8 +119,6 @@ class DailyReferenceAudit:
                             raise OSError
                     os.fsync(f.fileno())
                 os.fsync(directory)
-            finally:
-                os.close(directory)
         except OSError as exc:
             raise DailyBarsPlanError(UNAVAILABLE) from exc
 

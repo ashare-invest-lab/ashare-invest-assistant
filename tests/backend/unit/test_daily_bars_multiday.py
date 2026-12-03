@@ -2,10 +2,14 @@
 
 import datetime as dt
 import json
+import os
 import socket
+import stat
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -128,6 +132,110 @@ def local_cell(market, monkeypatch):
         conn.execute(insert(daily_bars).values(code=CODES[0], trade_date=DAYS[0], adj_type="none",
                      open=8, high=8, low=8, close=8, volume=100, amount=800, source="tdx_local"))
     return w, folder
+
+
+def test_audit_boot_concurrent_and_restart(tmp_path, monkeypatch):
+    parent = tmp_path / "state"
+    parent.mkdir(mode=0o700)
+    folder = parent / "daily-bars-reconcile"
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    gate = Barrier(2)
+    mkdir = os.mkdir
+
+    def simultaneous(name, mode, *, dir_fd):
+        gate.wait(timeout=5)
+        return mkdir(name, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "mkdir", simultaneous)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(reference.prepare_audit_directory) for _ in range(2)]
+            assert all(f.result() for f in futures)
+    before = folder.stat()
+    assert stat.S_IMODE(before.st_mode) == 0o700 and before.st_uid == os.geteuid()
+    evidence = folder / "existing"
+    evidence.write_bytes(b"prior receipt")
+    assert reference.prepare_audit_directory()
+    assert os.path.samestat(folder.stat(), before) and evidence.read_bytes() == b"prior receipt"
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_parent", "parent_mode", "child_mode", "parent_link", "child_link",
+    "ancestor_link", "other_uid", "file",
+])
+def test_audit_boot_refuses_untrusted_path(tmp_path, monkeypatch, fault):
+    parent = tmp_path / "state"
+    target = tmp_path / "untouched"
+    target.mkdir(mode=0o700)
+    folder = parent / "daily-bars-reconcile"
+    if fault == "parent_link":
+        parent.symlink_to(target, target_is_directory=True)
+    elif fault != "missing_parent":
+        parent.mkdir(mode=0o700)
+    if fault == "parent_mode":
+        parent.chmod(0o750)
+    elif fault == "child_mode":
+        folder.mkdir(mode=0o755)
+    elif fault == "child_link":
+        folder.symlink_to(target, target_is_directory=True)
+    elif fault == "ancestor_link":
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        folder = alias / "state" / folder.name
+    elif fault == "other_uid":
+        different_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: different_uid)
+    elif fault == "file":
+        folder.write_bytes(b"prior")
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    assert not reference.prepare_audit_directory()
+    assert not list(target.iterdir())
+    if fault == "child_mode":
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+    elif fault == "file":
+        assert folder.read_bytes() == b"prior"
+    elif fault != "child_link":
+        assert not folder.exists()
+
+
+def test_audit_boot_rejects_replacement_during_sync(tmp_path, monkeypatch):
+    folder = tmp_path / "daily-bars-reconcile"
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    sync = os.fsync
+
+    def swap(fd):
+        folder.rename(tmp_path / "moved")
+        folder.mkdir(mode=0o700)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", swap)
+    assert not reference.prepare_audit_directory()
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("unsafe_parent", [False, True])
+def test_worker_boot_readies_only_trusted_local_replacements(local_cell, monkeypatch, unsafe_parent):
+    from app import config
+    from app.workers import ingest as worker
+
+    w, folder = local_cell
+    folder.rmdir()
+    if unsafe_parent:
+        w.root.chmod(0o750)
+    # Socket guarding and core bootstrap are exercised separately; keep this process's fixture core.
+    monkeypatch.setattr(worker._netguard, "install", lambda: None)
+    monkeypatch.setattr(worker, "bootstrap_ingest_core", lambda _: w.engine)
+    settings = config.get_settings().model_copy(update={"daily_bars_source": "mairui"})
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    loops = []
+    monkeypatch.setattr(worker, "run", lambda name, **kw: loops.append(name) or 0)
+    assert worker.main() == 0 and loops == ["ingest"]
+    assert folder.is_dir() == (not unsafe_parent)
+    assert queue(w, days=DAYS[:1], codes=CODES[:2]) == (2, 2, 2)
+    tick(w)
+    tick(w)
+    assert sorted(call[0] for call in w.calls) == list(CODES[1:2] if unsafe_parent else CODES[:2])
+    assert cell_source(w)[0] == ("tdx_local" if unsafe_parent else "mairui")
 
 
 def cell_source(w):
