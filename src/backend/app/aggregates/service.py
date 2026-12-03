@@ -410,6 +410,7 @@ def today(
         "all",
         stale_threshold_s=stale_threshold_s,
         _focus_only=True,
+        quote_as_of=now,
     )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(

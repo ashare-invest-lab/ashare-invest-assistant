@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from decimal import Decimal
 
 import pytest
+from app.aggregates import service
+from app.aggregates.calendar import market_clock
 from app.db.tables.accounts import (
     accounts,
     broker_position_snapshot_items,
@@ -246,6 +248,27 @@ def api_get(rows, business_config, path):
             path,
             account_id=str(rows.account),
         )
+
+
+def test_today_quote_uses_the_page_cutoff_when_reader_runs_later(rows, business_config, clock):
+    later = QUERY_AT + dt.timedelta(minutes=1)
+    clock.now = later
+    rows.conn.execute(insert(quotes_snapshot).values(
+        code=CODE, ts=QUERY_AT, fetched_at=later, price=REALTIME_PRICE,
+        source="mairui", source_licence_id=rows.licence, batch_id=uuid.uuid4(),
+    ))
+
+    def read_price(cutoff):
+        market = market_clock(rows.conn, cutoff, business_config.market_rules)
+        data = service.today(
+            rows.conn, rows.owner, rows.account, market, cutoff, interval_s=15, stale_threshold_s=30,
+        )
+        row = next(item for item in data.focus.items if item.security_code == CODE)
+        assert row.quote is not None
+        return Decimal(row.quote.price)
+
+    assert read_price(QUERY_AT) == PRIOR_PRICE
+    assert read_price(later) == REALTIME_PRICE
 
 
 def test_terminal_early_row_falls_back_to_prior_final_stale(rows, business_config):
