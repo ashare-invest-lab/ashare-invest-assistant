@@ -30,7 +30,7 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.ingest import egress
 from app.ingest.core import IngestCore
-from app.ingest.index_bars import IndexCollector, IndexWindow
+from app.ingest.index_bars import IndexCollector, IndexWindow, plan_window
 from app.marketdata.daily_bars import (
     DailyBar,
     DailyBarsResult,
@@ -144,6 +144,14 @@ def write(
     )
 
 
+def make_collector(engine, owner, licence, tmp_path, wire, clock=lambda: STAMP):
+    ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
+    return IndexCollector(
+        engine, core=IngestCore(ingest.licences, engine=engine), owner=owner, licence_id=licence,
+        secret="synthetic", clock=clock, stop=tmp_path / "STOP", halt=tmp_path / "HALT", sender=wire,
+    )
+
+
 def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
     engine, config = db
     early = final_at(DAY) - dt.timedelta(seconds=1)
@@ -251,6 +259,85 @@ def test_empty_migration_downgrade_and_upgrade(db) -> None:
     command.upgrade(config, "head")
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+
+
+def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="history") == IndexWindow(
+        DAYS[0], DAY, "history",
+    )
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="daily") == IndexWindow(
+        DAY, DAY, "daily",
+    )
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="weekly") == IndexWindow(
+        DAYS[-20], DAY, "weekly",
+    )
+    closed = DAY - dt.timedelta(days=1)
+    assert plan_window(engine, authorised_start=DAYS[0], through=closed, kind="daily") is None
+    with pytest.raises(ValueError, match="index_window_invalid"):
+        plan_window(engine, authorised_start=DAY, through=closed, kind="daily")
+    with pytest.raises(ValueError, match="index_window_invalid"):
+        plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="monthly")  # type: ignore[arg-type]
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    now = STAMP
+
+    def unexpected_wire(*_args, **_kwargs):
+        pytest.fail("time guard attempted an upstream request")
+
+    collector = make_collector(engine, owner, licence, tmp_path, unexpected_wire, clock=lambda: now)
+    window = IndexWindow(DAY, DAY, "daily")
+    with pytest.raises(ValueError, match="index_selection_not_authorised"):
+        collector.collect(window, authorised_start=DAY, codes=())
+    now = STAMP.replace(tzinfo=None)
+    with pytest.raises(ValueError, match="index_clock_must_be_aware"):
+        collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    now = final_at(DAY) - dt.timedelta(seconds=1)
+    early = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (early.wire_calls, early.projected, early.revisions) == (0, 0, 0)
+    assert early.issues == ("bj_index_endpoint_unverified", "index_daily_bar_not_yet_final")
+    now = final_at(closed) + dt.timedelta(minutes=15)
+    closed_result = collector.collect(
+        IndexWindow(closed, closed, "daily"), authorised_start=closed, codes=(INDEX,),
+    )
+    assert closed_result.wire_calls == 0
+    assert closed_result.issues == ("bj_index_endpoint_unverified", "index_calendar_uncovered_or_closed")
+    now = STAMP
+    with pytest.raises(ValueError, match="index_weekly_window_exceeds_20_sessions"):
+        collector.collect(IndexWindow(DAYS[0], DAY, "weekly"), authorised_start=DAYS[0], codes=(INDEX,))
+
+
+def test_invalid_directory_is_settled_without_retry(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    calls = []
+
+    def invalid_directory(path: str, supplied: str, query: str = "", *, decimal: bool = False):
+        assert path == "/hsindex/list/" and supplied == "synthetic" and not query and decimal
+        calls.append(path)
+        return 200, {"not": "a directory list"}
+
+    collector = make_collector(engine, owner, licence, tmp_path, invalid_directory)
+    window = IndexWindow(DAY, DAY, "daily")
+    outcome = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (outcome.wire_calls, outcome.projected, outcome.revisions) == (1, 0, 0)
+    assert outcome.issues == ("bj_index_endpoint_unverified", "index_invalid_payload")
+    with engine.connect() as conn:
+        raw = conn.execute(select(raw_payloads.c.status, raw_payloads.c.body)).one()
+        assert raw.status == "invalid_payload" and raw.body is None
+        request = conn.execute(select(ingest_request_log.c.status, ingest_request_log.c.http_status)).one()
+        assert request.status == "failed" and request.http_status == 200
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 0
+    repeated = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert repeated.wire_calls == 0
+    assert repeated.issues == ("bj_index_endpoint_unverified", "index_previous_attempt_unresolved")
+    assert calls == ["/hsindex/list/"]
 
 
 def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path) -> None:
