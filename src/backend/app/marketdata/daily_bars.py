@@ -24,10 +24,13 @@ from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import (
     daily_bars,
+    index_daily_bar_versions,
+    raw_payloads,
     securities,
     security_listing_status_history,
     trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -81,6 +84,11 @@ class DailyBar:
     volume: Decimal | None
     amount: Decimal | None
     is_suspended: bool | None  # 通达信行为空（daily-bars-tdx §2）
+
+
+@dataclass(frozen=True)
+class IndexDailyProjection:
+    bars: Sequence[DailyBar]
 
 
 @dataclass(frozen=True)
@@ -442,10 +450,11 @@ def upsert_daily_bars(
     local_reference_only: bool = False,
     source_licence_update: SourceLicenceUpdate | None = None,
     hfq_bar: DailyBar | None = None,
+    index_projection: IndexDailyProjection | None = None,
 ) -> UpsertStats:
     """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
-    source_licence_update 与 hfq_bar 均为独占模式，互不混用；不修改其余模式行为。
+    source_licence_update、hfq_bar 与 index_projection 均为独占模式，互不混用；不修改其余模式行为。
 
     默认不替换并保留原冲突计数。启用替换须由调用方显式提供 sink，
     sink 必须同步持久化，失败须抛异常。
@@ -466,6 +475,7 @@ def upsert_daily_bars(
             or result is not None
             or reconcile_sink is not None
             or source_licence_update is not None
+            or index_projection is not None
         ):
             raise ValueError("hfq_bar requires exclusive mairui HFQ mode")
         if licence_id is None:
@@ -555,7 +565,10 @@ def upsert_daily_bars(
         )
 
     if source_licence_update is not None:
-        if source != "mairui" or result is not None or reconcile_sink is not None:
+        if (
+            source != "mairui" or result is not None or reconcile_sink is not None
+            or index_projection is not None
+        ):
             raise ValueError("source_licence_update requires exclusive mairui metadata mode")
         request = source_licence_update
         if request.match is not None and not isinstance(request.match, uuid.UUID):
@@ -593,6 +606,33 @@ def upsert_daily_bars(
             issues=("blocked_bj_unconfirmed",) if blocked else (),
             blocked_bj_unconfirmed=blocked, licence_rows=count,
         )
+
+    if index_projection is not None:
+        if (
+            source != "mairui_index" or result is not None or reconcile_sink is not None
+            or source_licence_update is not None or hfq_bar is not None
+        ):
+            raise ValueError("index_projection requires exclusive mairui_index mode")
+        if licence_id is None or fetched_at is None or fetched_at.utcoffset() is None:
+            raise ValueError("index projection requires licence and aware fetched_at")
+        b = daily_bars.c
+        replaced = 0
+        for bar in index_projection.bars:
+            if bar.adj_type != "none" or not daily_bar_write_allowed(bar.code):
+                raise ValueError("invalid index projection")
+            replaced += conn.execute(
+                update(daily_bars)
+                .where(
+                    b.code == bar.code, b.trade_date == bar.trade_date,
+                    b.adj_type == "none", b.source == source,
+                    b.source_licence_id == licence_id, b.fetched_at < fetched_at,
+                )
+                .values(
+                    open=bar.open, high=bar.high, low=bar.low,
+                    close=bar.close, fetched_at=fetched_at,
+                )
+            ).rowcount
+        return UpsertStats(inserted=0, unchanged=0, conflicts=0, issues=(), replaced=replaced)
 
     if result is None or fetched_at is None:
         raise ValueError("result and fetched_at are required for daily bars")
@@ -713,6 +753,172 @@ def upsert_daily_bars(
         _replacement_results=tuple(replacement_results),
         _reconcile_sink=reconcile_sink,
     )
+
+def upsert_index_daily_bars(
+    conn: Connection,
+    bars: Sequence[DailyBar],
+    *,
+    code: str,
+    licence_id: uuid.UUID,
+    receipt_id: uuid.UUID,
+    seen_at: dt.datetime,
+    batch_id: uuid.UUID | None = None,
+) -> tuple[int, int]:
+    """Project accepted index bars and retain observed revisions for PIT readers."""
+    from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, SOURCE, final_at
+
+    if seen_at.tzinfo is None:
+        raise ValueError("index_seen_at_must_be_aware")
+    for item in bars:
+        open_price, high_price = item.open, item.high
+        low_price, close_price = item.low, item.close
+        if (
+            item.code != code or item.adj_type != "none" or open_price is None
+            or high_price is None or low_price is None or close_price is None
+        ):
+            raise ValueError("invalid_index_daily_bar")
+        if (
+            high_price < max(open_price, close_price, low_price)
+            or low_price > min(open_price, close_price, high_price)
+        ):
+            raise ValueError("invalid_index_daily_bar")
+    if conn.scalar(select(securities.c.type).where(securities.c.code == code)) != "index":
+        raise ValueError("index_security_identity_unverified")
+    eligible = [bar for bar in bars if seen_at >= final_at(bar.trade_date)]
+    if not eligible:
+        return 0, 0
+
+    payload = raw_payloads.c
+    request = ingest_request_log.c
+    evidence = conn.execute(
+        select(
+            payload.endpoint,
+            payload.status.label("payload_status"),
+            payload.body,
+            payload.fetched_at,
+            payload.batch_id,
+            payload.params_hash,
+            request.licence_id,
+            request.dataset,
+            request.endpoint_key,
+            request.dedup_key,
+            request.status.label("request_status"),
+            request.http_status,
+            request.finished_at,
+        ).join(ingest_request_log, request.id == payload.request_id).where(payload.id == receipt_id)
+    ).mappings().one_or_none()
+    if (
+        evidence is None or evidence.licence_id != licence_id
+        or evidence.dedup_key != evidence.params_hash
+    ):
+        raise ValueError("index_receipt_request_mismatch")
+    if (
+        evidence.endpoint != ENDPOINT or evidence.dataset != DATASET
+        or evidence.endpoint_key != ENDPOINT_KEY
+    ):
+        raise ValueError("index_receipt_endpoint_mismatch")
+    if (
+        evidence.payload_status != "ok" or evidence.request_status != "done"
+        or evidence.http_status != 200
+    ):
+        raise ValueError("index_receipt_not_successful")
+    if (
+        evidence.fetched_at != seen_at or evidence.finished_at is None
+        or evidence.finished_at > seen_at
+    ):
+        raise ValueError("index_receipt_observation_mismatch")
+    if evidence.batch_id != batch_id:
+        raise ValueError("index_receipt_batch_mismatch")
+    if not isinstance(evidence.body, list):
+        raise ValueError("index_receipt_payload_invalid")
+    payload_rows = {}
+    for row in evidence.body:
+        try:
+            day = dt.date.fromisoformat(str(row["t"])) if isinstance(row, dict) else None
+        except (KeyError, TypeError, ValueError):
+            day = None
+        if day is None or day in payload_rows:
+            raise ValueError("index_receipt_payload_invalid")
+        payload_rows[day] = row
+    for item in eligible:
+        row = payload_rows.get(item.trade_date)
+        if row is None:
+            raise ValueError("index_receipt_payload_invalid")
+        for key in ("dm", "code", "symbol", "secu_code", "security"):
+            if key not in row:
+                continue
+            identity = row[key]
+            if identity is None or str(identity).strip().upper() not in (
+                code, code[:6], code.replace(".", "")
+            ):
+                raise ValueError("index_receipt_payload_invalid")
+        try:
+            matches = all(
+                Decimal(str(row[key])) == actual and Decimal(str(row[key])).is_finite()
+                for key, actual in zip(
+                    ("o", "h", "l", "c"), (item.open, item.high, item.low, item.close), strict=True,
+                )
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            matches = False
+        if not matches:
+            raise ValueError("index_receipt_payload_invalid")
+
+    conn.execute(
+        select(func.pg_advisory_xact_lock(func.hashtextextended(f"index-bars:{code}", 0)))
+    )
+    versions = index_daily_bar_versions.c
+    latest = {
+        row.trade_date: row
+        for row in conn.execute(
+            select(versions.trade_date, versions.seen_at, versions.bar_hash)
+            .where(
+                versions.code == code,
+                versions.licence_id == licence_id,
+                versions.trade_date.in_([bar.trade_date for bar in eligible]),
+            )
+            .distinct(versions.trade_date)
+            .order_by(versions.trade_date, versions.seen_at.desc())
+        )
+    }
+    revised: list[DailyBar] = []
+    version_rows = []
+    for bar in eligible:
+        encoded = ":".join(str(v.normalize()) for v in (
+            bar.open, bar.high, bar.low, bar.close,
+        ) if v is not None)
+        bar_hash = hashlib.sha256(encoded.encode()).hexdigest()
+        previous = latest.get(bar.trade_date)
+        if previous is not None and previous.bar_hash == bar_hash:
+            continue
+        if previous is not None and seen_at <= previous.seen_at:
+            raise ValueError("index_revision_timestamp_conflict")
+        revised.append(bar)
+        version_rows.append({
+            "code": code,
+            "licence_id": licence_id,
+            "trade_date": bar.trade_date,
+            "seen_at": seen_at,
+            "close": bar.close,
+            "bar_hash": bar_hash,
+            "raw_payload_id": receipt_id,
+        })
+    if revised:
+        conn.execute(insert(index_daily_bar_versions), version_rows)
+        conn.execute(
+            update(raw_payloads).where(raw_payloads.c.id == receipt_id).values(pinned=True)
+        )
+    initial = [bar for bar in revised if bar.trade_date not in latest]
+    new = upsert_daily_bars(
+        conn, DailyBarsResult(bars=initial), source=SOURCE, licence_id=licence_id,
+        fetched_at=seen_at,
+    )
+    revisions = [bar for bar in revised if bar.trade_date in latest]
+    updated = upsert_daily_bars(
+        conn, source=SOURCE, licence_id=licence_id, fetched_at=seen_at,
+        index_projection=IndexDailyProjection(revisions),
+    )
+    return len(revised), new.inserted + updated.replaced
 
 
 def daily_universe(
