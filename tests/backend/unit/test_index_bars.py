@@ -7,12 +7,15 @@ import os
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from importlib import import_module
 from pathlib import Path
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -229,3 +232,15 @@ def test_empty_migration_downgrade_and_upgrade(db) -> None:
     command.upgrade(config, "head")
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+
+
+def test_repeatable_read_downgrade_fails_closed(db) -> None:
+    engine, _ = db
+    migration = import_module("migrations.versions.0055_mairui_index_bars")
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            context = MigrationContext.configure(conn)
+            with Operations.context(context), pytest.raises(RuntimeError, match="unsafe visibility"):
+                migration.downgrade()
+            assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None

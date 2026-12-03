@@ -199,7 +199,7 @@
     },
     {
       "migration_file": "0055_mairui_index_bars.py",
-      "sha256_checksum": "c0fff8cddb07f649e85ccbf04b9cf5c8a3e58ac98a5ee1fca10d997ad7d9988d"
+      "sha256_checksum": "3ee9236bea0d39203306999acbe2937ef8ae15ba48a5a0217ae09f7812b93c01"
     }
   ]
 }
