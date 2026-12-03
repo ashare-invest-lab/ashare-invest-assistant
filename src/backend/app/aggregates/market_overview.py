@@ -383,7 +383,9 @@ def _index_daily_rows(
         return []
     v = index_daily_bar_versions.c
     visible = (v.code.in_(codes), v.licence_id == licence, v.seen_at <= as_of)
-    selected = conn.scalar(select(func.max(v.trade_date)).where(*visible, v.trade_date <= day))
+    selected = conn.execute(
+        select(func.max(v.trade_date)).where(*visible, v.trade_date <= day)
+    ).scalar_one_or_none()
     if selected is None:
         return []
     rows = conn.execute(
@@ -393,9 +395,9 @@ def _index_daily_rows(
         .order_by(v.code, v.seen_at.desc())
     ).all()
     calendar = trading_calendar.c
-    previous_day = conn.scalar(
+    previous_day = conn.execute(
         select(func.max(calendar.date)).where(calendar.date < selected, calendar.is_open.is_(True))
-    )
+    ).scalar_one_or_none()
     previous = {}
     if previous_day is not None:
         previous = {

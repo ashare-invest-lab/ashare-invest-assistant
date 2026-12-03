@@ -183,6 +183,8 @@ class Connection:
                 batch = params["batch_id_1"]
                 rows = [row for row in rows if row._mapping["batch_id"] == batch]
             return Result(rows)
+        if "index_daily_bar_versions" in sql:
+            return Result()
         if "daily_bars" in sql:
             params = statement.compile().params  # type: ignore[attr-defined]
             trade_day = next(

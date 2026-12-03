@@ -452,6 +452,8 @@ class FixtureConnection:
     def execute(self, statement: Any) -> FixtureResult:
         if not hasattr(statement, "selected_columns") or not hasattr(statement, "_where_criteria"):
             raise AssertionError(f"fixture only executes SQLAlchemy SELECT statements: {statement!r}")
+        if "index_daily_bar_versions" in str(statement):
+            return FixtureResult([])
         source_rows = self._candidates(statement)
         legacy_head = list(statement.selected_columns) == [quotes_snapshot.c.batch_id]
         criteria = statement._where_criteria
