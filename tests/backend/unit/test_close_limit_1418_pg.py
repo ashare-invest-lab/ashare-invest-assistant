@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -10,13 +11,16 @@ from app.aggregates.models import MarketClock
 from app.cli.market_rule_seed import SOURCE, _rules
 from app.db.tables.market import (
     daily_bars,
+    ex_rights_events,
     master_snapshots,
+    raw_payloads,
     securities,
     security_listing_status_history,
     security_risk_flag_history,
     trading_calendar,
 )
 from app.db.tables.strategy import market_rule_versions
+from app.ingest.adjusted_events import record_jnfh_events
 from app.schemas.enums import MarketSession
 from sqlalchemy import Connection, insert
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
@@ -133,3 +137,75 @@ def test_close_limits_through_market_get(
         assert len(gaps) == 1 and f"已核 {verified}/5 家，缺 1 家" in gaps[0]
     elif expected[0] is not None:
         assert not gaps
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("other_licence", (2, 1)),
+        ("future_announcement", (2, 1)),
+        ("future_registration", (2, 1)),
+        ("different_day", (2, 1)),
+        ("same_licence", (None, None)),
+        ("public", (None, None)),
+    ],
+)
+def test_close_limits_consider_only_visible_ex_rights(
+    pg_engine,  # noqa: F811 - pytest injects the imported fixture.
+    repo_root, monkeypatch, tmp_path, case, expected,
+):
+    before = AS_OF - dt.timedelta(seconds=1)
+    code = POSITIVES[0][0]
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        seed_rule(conn, repo_root, SOURCE, before)
+        seed_calendar(conn)
+        for stock_code, board, flag, price in POSITIVES:
+            stock(conn, licence, stock_code, board, flag, price)
+
+        if case == "public":
+            conn.execute(
+                insert(ex_rights_events).values(
+                    code=code, ex_date=DAY, source="tdx_gbbq", snapshot_sha256="7" * 64,
+                    registered_at=before, cash_per_share=1, bonus_ratio=0, rights_price=0,
+                    rights_ratio=0,
+                )
+            )
+        else:
+            ex_day = DAY + dt.timedelta(days=case == "different_day")
+            announced = DAY - dt.timedelta(days=1)
+            if case == "future_announcement":
+                announced = AS_OF.date() + dt.timedelta(days=1)
+            seen = AS_OF + dt.timedelta(seconds=1) if case == "future_registration" else before
+            rows = [
+                {
+                    "code": code, "line": "实施", "sdate": announced.isoformat(),
+                    "cdate": ex_day.isoformat(), "give": "0", "change": "0", "send": "1",
+                }
+            ]
+            raw = conn.execute(
+                insert(raw_payloads)
+                .values(
+                    endpoint="/hscp/jnfh/{code}/", params_hash=sha256(code.encode()).hexdigest(),
+                    body=rows, body_hash=sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest(),
+                    fetched_at=seen, status="200",
+                )
+                .returning(raw_payloads.c.id)
+            ).scalar_one()
+            event_licence = other_licence if case == "other_licence" else licence
+            assert record_jnfh_events(
+                conn, rows, code=code, licence_id=event_licence, raw_payload_id=raw,
+                registered_at=seen,
+            ) == 1
+
+    out = read_three_entries(
+        pg_engine, owner, monkeypatch, tmp_path, now=AS_OF,
+        clock=MarketClock(trade_date=DAY, session=MarketSession.CLOSED),
+    )
+    assert out.basis is not None and out.basis.observed_date == DAY
+    assert out.basis.eligible == 4
+    assert out.breadth is not None
+    assert (out.breadth.limit_up, out.breadth.limit_down) == expected
+    gaps = [gap.message for gap in out.gaps if gap.key == "market.breadth.limit_counts"]
+    assert gaps == (["沪深收盘涨跌停已核 3/4 家，缺 1 家。"] if expected[0] is None else [])

@@ -828,13 +828,14 @@ def _overview(
     missing = len(candidate) - len(covered)
     breadth = tally.breadth
     limit_gap = "涨跌停来源字段和规则版本未验证。"
-    if close_mode and breadth is not None and not used_previous_close:
+    if close_mode and breadth is not None and breadth.up is not None and not used_previous_close:
         evidence = close_limit_counts(
             conn,
             [_row_mapping(row) for row in stocks if _row_value(row, "code") in candidate],
             {code: _row_mapping(by_code[code]) for code in covered},
             clock.trade_date,
             query_as_of,
+            licence=licence,
         )
         counts = evidence.complete_counts()
         if counts is not None:

@@ -7,10 +7,11 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
-from sqlalchemy import Connection, Table, select
+from sqlalchemy import Connection, RowMapping, Table, and_, or_, select
 
 from app.cli.market_rule_seed import SOURCE, SOURCE_COMMITTED_AT
 from app.config_files import MarketRuleSegment
@@ -70,7 +71,7 @@ def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketR
 
 def _periods(
     conn: Connection, table: Table, codes: list[str], day: dt.date, as_of: dt.datetime
-) -> dict[str, Mapping[str, object]]:
+) -> dict[str, RowMapping]:
     col = table.c
     snap = master_snapshots.c
     rows = conn.execute(
@@ -136,7 +137,7 @@ def _valid_price(value: object) -> Decimal | None:
 
 
 def _risk_flag(
-    stock: Mapping[str, object], period: Mapping[str, object] | None, source: str, day: dt.date
+    stock: Mapping[str, object], period: RowMapping | None, source: str, day: dt.date
 ) -> object:
     if period is not None and period["snapshot_source"] in (source, "mairui_list"):
         return period["risk_flag"]
@@ -160,6 +161,8 @@ def close_limit_counts(
     bars: dict[str, Mapping[str, object]],
     day: dt.date,
     as_of: dt.datetime,
+    *,
+    licence: UUID,
 ) -> CloseLimits:
     """Read rule evidence for the same SH/SZ pool and final daily rows as the overview."""
     counts: Counter[str] = Counter()
@@ -188,7 +191,17 @@ def close_limit_counts(
     events = ex_rights_events.c
     ex_rights = set(conn.scalars(
         select(events.code).where(
-            events.code.in_(codes), events.ex_date == day, events.registered_at <= as_of
+            events.code.in_(codes),
+            events.ex_date == day,
+            events.registered_at <= as_of,
+            or_(
+                and_(events.source == "tdx_gbbq", events.source_licence_id.is_(None)),
+                and_(
+                    events.source == "mairui_jnfh",
+                    events.source_licence_id == licence,
+                    events.announced_on <= as_of.astimezone(BEIJING).date(),
+                ),
+            ),
         )
     ))
     ipo_days = segment.no_limit.registered_ipo_first_days
