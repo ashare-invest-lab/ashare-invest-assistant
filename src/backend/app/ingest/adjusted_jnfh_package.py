@@ -7,7 +7,7 @@ import json
 import re
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import pairwise
@@ -87,6 +87,9 @@ class VerifiedJnfhPackage:
     receipt_id: UUID
     fetched_at: datetime
     events: tuple[VerifiedJnfhEvent, ...]
+    code: str
+    licence_id: UUID
+    verified_as_of: datetime = field(compare=False)
 
 
 @dataclass(frozen=True)
@@ -306,7 +309,10 @@ def latest_verified_jnfh_package(
                 registered_at=registered, available_at=first_seen,
             )
         )
-    return VerifiedJnfhPackage(package_sha256, origin_id, origin_fetched, tuple(verified_events))
+    return VerifiedJnfhPackage(
+        package_sha256, origin_id, origin_fetched, tuple(verified_events),
+        code=code, licence_id=licence_id, verified_as_of=seen,
+    )
 
 
 def verify_jnfh_dependency_proof(
@@ -386,10 +392,15 @@ def verify_jnfh_dependency_proof(
 
 
 def reconcile_bars(
-    conn: Connection, *, code: str, licence_id: UUID, pkg: VerifiedJnfhPackage, seen: datetime
+    conn: Connection, *, code: str, licence_id: UUID, pkg: VerifiedJnfhPackage | None, seen: datetime
 ) -> ReconciledSpan | None:
     """Pair same-licence final closes visible at seen over a hole-free calendar and check edges."""
-    if seen.utcoffset() is None:
+    if pkg is None or seen.utcoffset() is None or pkg.code != code or pkg.licence_id != licence_id:
+        return None
+    # A different cutoff can expose an earlier receipt or a superseding revision.
+    if pkg.verified_as_of != seen and pkg != latest_verified_jnfh_package(
+        conn, code=code, licence_id=licence_id, seen=seen
+    ):
         return None
     b = daily_bars.c
     rows = conn.execute(

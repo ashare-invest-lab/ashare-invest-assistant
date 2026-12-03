@@ -6,14 +6,12 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
-from app.db.tables.licences import user_data_licences
 from app.db.tables.market import (
     daily_bars,
     ex_rights_events,
     raw_payloads,
     trading_calendar,
 )
-from app.db.tables.users import users
 from app.features import horizon_adjust_factors as af
 from app.ingest.adjusted_jnfh_package import (
     JNFH,
@@ -30,14 +28,11 @@ from app.marketdata.daily_finality import final_at
 from sqlalchemy import delete, insert, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from tests.backend.unit.test_minute_bars_today import block_live_io
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+from tests.backend.unit.test_adj_factors_p1_base_pg import (
+    CODE, LIC_A, LIC_B, USER_A, USER_B, _seed_licences,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg, no_upstream  # noqa: F401
 
-CODE = "999991.SH"
-USER_A = UUID("00000000-0000-4000-8000-0000000000c1")
-USER_B = UUID("00000000-0000-4000-8000-0000000000c2")
-LIC_A = UUID("00000000-0000-4000-8000-0000000000d1")
-LIC_B = UUID("00000000-0000-4000-8000-0000000000d2")
 D10, D11, D12, D15, D16 = (date(2026, 6, d) for d in (10, 11, 12, 15, 16))
 NONE_5 = ((D10, Decimal(40)), (D11, Decimal(40)), (D12, Decimal(22)), (D15, Decimal(11)), (D16, Decimal(12)))
 HFQ_5 = ((D10, Decimal(40)), (D11, Decimal(40)), (D12, Decimal(44)), (D15, Decimal(44)), (D16, Decimal(48)))
@@ -45,28 +40,12 @@ EV1 = {"sdate": "2026-06-10", "cdate": "2026-06-12", "give": "10", "change": "0"
 EV2 = {"sdate": "2026-06-12", "cdate": "2026-06-15", "give": "10", "change": "0", "send": "0", "line": "实施"}
 
 
-@pytest.fixture(autouse=True)
-def isolated_io(monkeypatch, tmp_path):
-    block_live_io(monkeypatch, tmp_path)
-
-
 def at(day: int, hour: int = 9) -> datetime:
     return datetime(2026, 6, day, hour, 45, tzinfo=UTC)
 
 
 def seed_world(conn, *, none_prices=NONE_5, hfq_prices=HFQ_5) -> None:
-    for uid, lid, name, hm in ((USER_A, LIC_A, "s2p2_a", b"a"), (USER_B, LIC_B, "s2p2_b", b"b")):
-        conn.execute(
-            pg_insert(users).values(
-                id=uid, username=name, role="user", status="approved", password_hash="x",
-            ).on_conflict_do_nothing(index_elements=[users.c.id])
-        )
-        conn.execute(
-            pg_insert(user_data_licences).values(
-                id=lid, user_id=uid, provider="mairui", ciphertext=b"x",
-                seal_key_version=1, licence_hmac=hm, tier="free", status="active",
-            ).on_conflict_do_nothing(index_elements=[user_data_licences.c.id])
-        )
+    _seed_licences(conn)
     for adj, series in (("none", none_prices), ("hfq", hfq_prices)):
         for d, price in series:
             conn.execute(insert(daily_bars).values(
@@ -156,12 +135,19 @@ def test_same_package_retransmit_reorder_revision_and_dependency_proof(
         assert [e["observed_step"] for e in span.edge_audits] == [
             "1.000000", "2.000000", "2.000000", "1.000000",
         ]
+        for other_code, licence in ((CODE, LIC_B), ("999992.SH", LIC_A)):
+            conn.execute(update(daily_bars).values(code=other_code, source_licence_id=licence))
+            assert reconcile_bars(conn, code=other_code, licence_id=licence, pkg=pkg1, seen=at(16, 10)) is None
+        conn.execute(update(daily_bars).values(code=CODE, source_licence_id=LIC_A))
+        assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=None, seen=at(16, 10)) is None
+        assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg1, seen=at(16, 9)) is None
 
         # Retransmit & reversed order keep origin r1 and identical package_sha256.
         insert_jnfh(conn, [EV2, EV1], fetched_at=at(16, 11))
         pkg_re = latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=at(16, 11))
         assert pkg_re is not None and pkg_re.package_sha256 == pkg1.package_sha256
         assert pkg_re.receipt_id == r1 and pkg_re.fetched_at == at(16, 10)
+        assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg1, seen=at(16, 11)) == span
 
         # Dependency proof passes for matching owner/licence/package/origin; fails on wrong owner/licence/future.
         dep_payload = _dep_payload(pkg1.package_sha256, pkg1.events[0], raw_id=r1, pkg_id=r1)
@@ -186,6 +172,7 @@ def test_same_package_retransmit_reorder_revision_and_dependency_proof(
         pkg_new = latest_verified_jnfh_package(conn, code=CODE, licence_id=LIC_A, seen=at(17, 10))
         assert pkg_old is not None and pkg_old.package_sha256 == pkg1.package_sha256
         assert pkg_new is not None and pkg_new.receipt_id == r3 and pkg_new.package_sha256 != pkg1.package_sha256
+        assert reconcile_bars(conn, code=CODE, licence_id=LIC_A, pkg=pkg1, seen=at(17, 10)) is None
 
 
 def test_origin_membership_cross_package_and_tamper_refused(isolated_pg):  # noqa: F811
