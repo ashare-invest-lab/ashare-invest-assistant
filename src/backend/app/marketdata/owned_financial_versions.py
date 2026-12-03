@@ -67,9 +67,35 @@ _RECEIPTS = table(
     column("batch_id", Uuid()),
     column("receipt_id", Uuid()),
     column("dataset"),
+    column("subject"),
+    column("endpoint_template"),
+    column("result"),
+    column("raw_hash"),
+    column("requested_at", DateTime(timezone=True)),
+    column("window_start", Date()),
+    column("window_end", Date()),
     column("received_at", DateTime(timezone=True)),
     column("committed_at", DateTime(timezone=True)),
     schema="market",
+)
+
+_BATCHES = table(
+    "reader_ingest_batches",
+    column("source"),
+    column("source_licence_id", Uuid()),
+    column("batch_id", Uuid()),
+    column("dataset"),
+    column("window_start", Date()),
+    column("window_end", Date()),
+    column("registered_at", DateTime(timezone=True)),
+    schema="market",
+)
+
+# T-R18 F22 and feature_spec §7A.0 identify the HS income template and field.
+_INCOME_ENDPOINTS = tuple(
+    "/hsstock/financial/income/" + placeholder + suffix
+    for placeholder in ("{code}", "{code.市场}", "{股票代码}")
+    for suffix in ("", "/")
 )
 
 
@@ -99,7 +125,7 @@ def select_financial_versions(
     if scope.licence_id is None or not securities:
         return ()
     schema = inspect(conn)
-    for relation in (_VERSIONS, _RECEIPTS):
+    for relation in (_VERSIONS, _RECEIPTS, _BATCHES):
         try:
             columns = schema.get_columns(relation.name, schema=relation.schema)
         except NoSuchTableError:
@@ -107,7 +133,7 @@ def select_financial_versions(
         if not set(relation.c.keys()).issubset({item["name"] for item in columns}):
             return ()
 
-    version, receipt = _VERSIONS.c, _RECEIPTS.c
+    version, receipt, batch = _VERSIONS.c, _RECEIPTS.c, _BATCHES.c
     prior_table = _VERSIONS.alias("superseded")
     prior = prior_table.c
     local_day = as_of.astimezone(BEIJING).date()
@@ -131,6 +157,20 @@ def select_financial_versions(
             version.currency,
             version.amount_unit,
             version.payload["gsmgsyzzdjlr"].astext.label("net_profit"),
+            and_(
+                receipt.dataset == "financial_report",
+                receipt.result == "ok",
+                receipt.subject == version.code,
+                version.code.op("~")(r"^[0-9]{6}\.(SH|SZ)$"),
+                receipt.endpoint_template.in_(_INCOME_ENDPOINTS),
+                receipt.raw_hash.op("~")("^[0-9A-Fa-f]{64}$"),
+                batch.dataset == receipt.dataset,
+                batch.registered_at <= receipt.requested_at,
+                receipt.requested_at <= receipt.received_at,
+                batch.window_start <= receipt.window_start,
+                receipt.window_start <= receipt.window_end,
+                receipt.window_end <= batch.window_end,
+            ).label("income_receipt"),
             available,
         )
         .select_from(
@@ -142,7 +182,16 @@ def select_financial_versions(
                     receipt.batch_id == version.batch_id,
                     receipt.receipt_id == version.receipt_id,
                 ),
-            ).outerjoin(
+            )
+            .outerjoin(
+                _BATCHES,
+                and_(
+                    batch.source == receipt.source,
+                    batch.source_licence_id == receipt.source_licence_id,
+                    batch.batch_id == receipt.batch_id,
+                ),
+            )
+            .outerjoin(
                 prior_table,
                 and_(
                     prior.id == version.supersedes_id,
@@ -174,7 +223,6 @@ def select_financial_versions(
                 version.source_published_at.is_(None),
                 version.source_published_at <= version.available_from,
             ),
-            receipt.dataset == "financial_report",
             receipt.received_at == version.fetched_at,
             receipt.committed_at >= receipt.received_at,
             receipt.committed_at <= as_of,
@@ -200,6 +248,10 @@ def select_financial_versions(
         if len(versions) != 1:
             continue
         row = next(iter(versions.values()))
+        # Reject after selecting the visible revision, so a bad correction
+        # cannot bring back the superseded amount or disclose its own period.
+        if not row["income_receipt"]:
+            continue
         opening = openings[row["announce_date"]]
         value = _profit(row) if not row["is_restated"] or row["has_predecessor"] else None
         result.append(
