@@ -543,7 +543,7 @@ SPECS.forEach((s, si) => {
       source: 'template',
       text: strategies.length
         ? `${s.name}：${strategies.map((x) => `${x.strategy_name}的规则信号为“${ACTION_CN[x.action]}”，规则满足度 ${x.score}`).join('；')}。各策略结论并列展示，系统不合成单一结论。（示例数据）`
-        : `${s.name}：暂无启用的策略实例，仅展示行情。（示例数据）`,
+        : `${s.name}：无可用策略结论。（示例数据）`,
       llm_call_id: null,
     },
     supersedes_id: s.code === '600000.SH' ? uid(99) : null,
