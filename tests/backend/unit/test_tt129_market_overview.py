@@ -135,6 +135,8 @@ class ReadOnlyConnection:
             return Result(scalar=self.state.quotes[0]._mapping["batch_id"]) if self.state.quotes else Result()
         if "quotes_snapshot" in text:
             return Result(list(self.state.quotes))
+        if "index_daily_bar_versions" in text:
+            return Result()
         if "daily_bars" in text:
             return Result(list(self.state.daily_rows))
         if "securities" in text:
