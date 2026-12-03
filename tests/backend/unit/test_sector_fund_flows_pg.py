@@ -11,6 +11,8 @@ import datetime as dt
 import json
 import socket
 import uuid
+from decimal import Decimal
+from functools import partial
 from collections.abc import Iterator
 from io import StringIO
 from types import SimpleNamespace
@@ -29,6 +31,10 @@ from app.db.migration_check import MigrationLineageError, require_safe_downgrade
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import sector_fund_flows, trading_calendar
 from app.db.tables.users import users
+from app.config import Settings
+from app.ingest import daily_lists, egress, sector_close
+from app.ingest.core import IngestCore
+from app.ingest.rate_grant import Grant
 from app.marketdata import sector_fund_flows as flows
 from app.schemas.enums import SectorKind
 from fastapi import FastAPI
@@ -50,6 +56,7 @@ SERVED_KEYS = {
     "kind", "taxonomy", "trade_date", "items", "sources", "data_status", "data_as_of", "gaps",
     "query_as_of",
 }
+CONTROLLED_GET = egress.mairui_get
 MAIN_NET_GAP = {
     "key": "sector_flows.{kind}.main_net",
     "reason": "no_source",
@@ -190,6 +197,142 @@ def get(world: SimpleNamespace, kind: str, **params: object) -> dict[str, Any]:
 
 def by_code(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {item["sector_code"]: item for item in body["items"]}
+
+
+@pytest.fixture
+def collector(world, monkeypatch, tmp_path):
+    settings = Settings(_env_file=None, app_env="test", redis_url=None)
+    core = IngestCore(settings.business.ingest.licences, engine=world.engine)
+    with world.engine.begin() as conn:
+        conn.execute(user_data_licences.update().values(tier="diamond"))
+    grant = Grant(OWNER, LICENCE, 2, "synthetic-scope")
+    case = SimpleNamespace(
+        grant=grant, calls=[], replies=[INDUSTRY_RECEIPT, CONCEPT_RECEIPT], before_reply=None
+    )
+    def transport(path, _credential, query, *, decimal):
+        assert query == "" and decimal is True
+        case.calls.append(path)
+        if case.before_reply:
+            case.before_reply()
+        raw = case.replies.pop(0)
+        if isinstance(raw, Exception):
+            raise raw
+        return 200, json.loads(raw, parse_float=Decimal)
+
+    monkeypatch.setattr(sector_close, "_grant", lambda _: case.grant)
+    monkeypatch.setenv("MAIRUI_MODE", "live")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    monkeypatch.setattr(egress, "mairui_get", partial(CONTROLLED_GET, transport=transport))
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fixture")
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "stop")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "halt")
+    case.tick = lambda: sector_close.tick(world.engine, core, clock=lambda: world.clock.now)
+    return case
+
+
+def test_collect_both_after_close_with_real_shared_egress_and_owner_get(world, collector):
+    world.clock.now = at("2026-12-03T15:39:59")
+    assert collector.tick() == "inactive"
+    world.clock.now = at("2026-12-03T15:41:00")
+    collector.before_reply = lambda: setattr(world.clock, "now", at("2026-12-03T15:45:00"))
+    assert [collector.tick(), collector.tick(), collector.tick()] == ["recorded", "recorded", "no_work"]
+    assert collector.calls == ["/hibk/zjhhy/", "/hibk/gnbk/"]
+    assert by_code(get(world, "industry"))["SYN-C"]["net_inflow"] == "123456789.123456789"
+    assert codes(get(world, "concept")) == ["SYN-K"]
+    world.clock.now = at("2026-12-03T15:44:59")
+    assert get(world, "industry")["items"] == []
+    world.clock.now = at("2026-12-03T16:00:00")
+    world.client.cookies.set(SESSION_COOKIE, "b")
+    assert get(world, "industry")["items"] == []
+
+
+def test_collection_reprojects_received_body_without_second_wire(world, collector, monkeypatch):
+    original = sector_close.record_sector_fund_flows
+    def fail_after_rows(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("synthetic transaction failure")
+
+    monkeypatch.setattr(sector_close, "record_sector_fund_flows", fail_after_rows)
+    with pytest.raises(RuntimeError, match="synthetic"):
+        collector.tick()
+    assert stored(world) == []
+    monkeypatch.setattr(sector_close, "record_sector_fund_flows", original)
+    assert collector.tick() == "recorded"
+    assert len(stored(world)) == 3 and collector.calls == ["/hibk/zjhhy/"]
+
+
+def test_collection_halt_unknown_wire_scope_and_cap(world, collector):
+    with daily_lists.HALT.open("w"):
+        with pytest.raises(egress.EgressDenied, match="halt_present"):
+            collector.tick()
+    daily_lists.HALT.unlink()
+    collector.grant = Grant(OTHER, LICENCE, 1, "other")
+    assert collector.tick() == "ineligible"
+    collector.grant = Grant(OWNER, LICENCE, 1, "cap")
+    collector.replies = [egress.WireNetworkError("uncertain_network_result")]
+    with pytest.raises(daily_lists.DailyHaltError):
+        collector.tick()
+    assert collector.tick() == "ineligible"  # Shared egress persisted network backoff.
+    world.clock.now += dt.timedelta(hours=2)
+    assert collector.tick() == "budget_used"
+    assert collector.calls == ["/hibk/zjhhy/"] and not stored(world)
+
+
+def test_collection_does_not_promote_empty_or_wrong_date(world, collector):
+    collector.replies = ["[]", CONCEPT_RECEIPT.replace("2026-12-03", "2026-12-02")]
+    assert [collector.tick(), collector.tick(), collector.tick()] == [
+        "empty", "wrong_trade_time", "already_attempted"
+    ]
+    assert not stored(world)
+    assert get(world, "concept")["items"] == []
+
+
+def test_existing_projection_and_withdrawal_while_in_flight(world, collector):
+    record(world, INDUSTRY_RECEIPT)
+    collector.replies = [CONCEPT_RECEIPT]
+    collector.before_reply = lambda: setattr(collector, "grant", None)
+    assert collector.tick() == "scope_changed"
+    assert collector.calls == ["/hibk/gnbk/"]
+    assert get(world, "concept")["items"] == []
+
+
+def test_collection_cli_and_shared_lease(world, collector, monkeypatch):
+    from app.cli import sector_close as cli
+
+    settings = Settings(_env_file=None, app_env="test", database_url=world.engine.url.render_as_string())
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli, "engine_for", lambda *_a, **_k: world.engine)
+    monkeypatch.setattr(cli, "_now", lambda: world.clock.now)
+    monkeypatch.setattr(egress, "install_guard", lambda: None)  # In-process test socket guard already active.
+    assert cli.main([]) == 0
+    assert cli.main(["--replay-day", str(DAY)]) == 1
+    with egress.single_egress(world.engine) as held:
+        assert held is not None
+        assert cli.main(["--run-one"]) == 1
+    assert collector.calls == []
+    assert cli.main(["--run-one"]) == 0
+    assert collector.tick() == "recorded"
+    assert cli.main(["--replay-day", str(DAY)]) == 0
+    assert len(collector.calls) == 2
+
+
+def test_replay_after_midnight_and_foreign_licence(world, collector, monkeypatch):
+    original = sector_close.record_sector_fund_flows
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("stop at projection")
+    monkeypatch.setattr(sector_close, "record_sector_fund_flows", fail)
+    with pytest.raises(RuntimeError, match="stop at projection"):
+        collector.tick()
+    monkeypatch.setattr(sector_close, "record_sector_fund_flows", original)
+    later = at("2026-12-04T09:00:00")
+    other = Grant(OTHER, OTHERS, 2, "other")
+    own = collector.grant
+    collector.grant = other
+    assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "no_receipt"
+    collector.grant = own
+    assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "recorded"
+    assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "done"
+    assert collector.calls == ["/hibk/zjhhy/"]
 
 
 def codes(body: dict[str, Any]) -> list[str]:

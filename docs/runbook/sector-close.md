@@ -1,0 +1,17 @@
+# 行业与概念板块资金收件
+
+已有 ingest 维护在交易日北京时间 15:40 起检查行业和概念，先处理个人例行任务。每个维护轮次最多一次请求。行业取证监会行业，概念板块单列。实际网关使用同一许可、共享单出口及限速器。[行业接口 113](https://www.mairuiapi.com/hanalyse#api-113) · [概念接口 114](https://www.mairuiapi.com/hanalyse#api-114)
+
+沿用 Compose 的只读收据卷。运维如已核准这两个端点、用户和许可，并确认按频率计费及预算，可在该卷提供 `sector-close.json`。与个人分钟收据使用不同文件。父目录归 root 且组和其他人不可写，文件归 root、0444、普通文件。配置中不放证书正文。
+
+| 字段 | 内容 |
+|---|---|
+| `kind`、`endpoint` | `sector.close`、`/hibk/zjhhy,/hibk/gnbk` |
+| `user_id`、`licence_id` | 获准的同一用户及其有效许可 UUID |
+| `not_before`、`expires_at` | 含时区的实际授权起止，截止不含 |
+| `quota_basis`、`quota_reference` | `rate_only` 及已经核对的适用额度依据 |
+| `max_calls_per_licence_day` | 1 或 2；每个上海交易日同许可行业和概念各至多一次 |
+
+可在同配置的 ingest 容器内运行 `python -m app.cli.sector_close` 看预演。显式 `--run-one` 与常驻维护共用同一把锁、许可和已用次数；已核某类则先跳过。无收据、未开市、停采、撤权或额度不足均不会发出新请求。将一个端点的收件移到其他许可或另一类，不会通过核对。
+
+完整响应使用无浮点舍入损失的解码值保存，数值小数可表示为字符串。业务行使用原收件时间。时间不符、空回包、资金指标全缺和非成功响应分别保留结果。已收件但投影事务中断，可以在授权有效且收件仍在库时用 `--replay-day YYYY-MM-DD` 只读原回执、补写业务投影。已占用但未获确定响应，保持未决。重新发命令或重启均不会再次发送该许可、交易日、端点。使用正式 GET `/api/v1/market/sector-flows?kind=industry` 或 `?kind=concept` 核对本人实际可见的行。
