@@ -51,6 +51,7 @@ from app.schemas.enums import (
     BarAdjust,
     Board,
     ListingStatus,
+    SectorKind,
     SecurityReconciliationKind,
     SecurityReconciliationSource,
     SecurityRiskFlag,
@@ -959,3 +960,44 @@ raw_payloads = Table(
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
 )
 Index("ix_raw_payloads_endpoint_params", raw_payloads.c.endpoint, raw_payloads.c.params_hash)
+
+# I-B2-5 / M12：按取数许可分隔的板块资金版本行，只追加。同一原回执重放不产生新行；迟到修订另起
+# revision 并保留各自的实际到达时刻，较早截止时点的读取仍得到当时的值。来源没有主力口径、成交额
+# 和涨跌家数，相应读端字段保持 NULL，不以 0 代替。
+sector_fund_flows = Table(
+    "sector_fund_flows",
+    metadata,
+    txt("kind", nullable=False, comment="industry=证监会行业；concept=概念板块"),
+    day("trade_date", nullable=False),
+    txt("sector_code", nullable=False, comment="来源板块代码 dm"),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id", nullable=False, comment="取数所用数据证书"),
+    ts("fetched_at", nullable=False, comment="本版本实际到达时刻"),
+    ts("first_seen_at", nullable=False, comment="该证书下该板块该交易日首个版本的实际到达时刻"),
+    ts("vendor_updated_at", nullable=False, comment="来源字段 t：服务端更新时间"),
+    Column("revision", BigInteger, nullable=False),
+    txt("content_fingerprint", nullable=False),
+    txt("name", nullable=False, comment="来源字段 mc"),
+    num("change_pct", comment="zdf 涨跌幅（%），原值不换算"),
+    num("inflow", comment="lrzj 流入资金（元），原值不换算"),
+    num("outflow", comment="lczj 流出资金（元），原值不换算"),
+    num("net_inflow", comment="jlr 净流入（元），原值不换算"),
+    num("net_inflow_pct", comment="jlrl 净流入率（%），原值不换算"),
+    txt("leader_code", comment="lzgdm 领涨股代码"),
+    txt("leader_name", comment="lzgmc 领涨股名称"),
+    ForeignKeyConstraint(
+        ["source_licence_id"], ["app.user_data_licences.id"], ondelete="CASCADE",
+    ),
+    PrimaryKeyConstraint(
+        "kind", "trade_date", "sector_code", "source", "source_licence_id", "revision"
+    ),
+    UniqueConstraint(
+        "kind", "trade_date", "sector_code", "source", "source_licence_id", "content_fingerprint",
+        name="uq_sector_fund_flow_fingerprint",
+    ),
+    one_of("kind", SectorKind, name="kind"),
+    one_of("source", ["mairui"], name="source"),
+    CheckConstraint("revision >= 0", name="revision_nonnegative"),
+    CheckConstraint("first_seen_at <= fetched_at", name="first_seen_not_after_receipt"),
+    schema=MARKET,
+)
