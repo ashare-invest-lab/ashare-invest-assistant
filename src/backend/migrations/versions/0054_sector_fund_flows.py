@@ -1,12 +1,12 @@
 """Store per-licence sector fund-flow versions (I-B2-5 / M12).
 
-Local placeholder revision id: the duty lead assigns the working number in merge order after 0053.
+Registered revision 0054 <- 0053 for I-B2-5 / M12 sector fund-flow write segment.
 """
 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "sector_fund_flows_unregistered"
+revision = "0054"
 down_revision = "0053"
 branch_labels = None
 depends_on = None
