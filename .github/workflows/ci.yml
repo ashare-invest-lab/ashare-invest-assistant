@@ -211,10 +211,14 @@ jobs:
           cache-dependency-path: src/frontend/pnpm-lock.yaml
       - name: 准备 P2N10 桌面原例的锁定依赖与 Chromium
         working-directory: src/frontend
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm exec playwright install --with-deps chromium
+          timeout --kill-after=10s 120s pnpm install --frozen-lockfile
+          echo "Installing Chromium system dependencies"
+          timeout --kill-after=10s 180s pnpm exec playwright install-deps chromium
+          echo "Installing Chromium from the locked Playwright package"
+          timeout --kill-after=10s 180s pnpm exec playwright install chromium
           # Original tests resolve Vite and Playwright from the repository root.
           test ! -e ../../node_modules && test ! -L ../../node_modules
           ln -s src/frontend/node_modules ../../node_modules
