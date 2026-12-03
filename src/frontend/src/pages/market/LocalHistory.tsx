@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { findCode, readFile, startDay, type Bar, type PriceBook } from './localPrices';
 import './localHistory.css';
 
@@ -48,6 +48,14 @@ function Explore({ book, offline }: { book: PriceBook; offline: boolean }) {
   const [day, setDay] = useState(() => startDay(dates, offline ? window.location : undefined));
   const [range, setRange] = useState(day < dates.length - 20);
   const [cursor, setCursor] = useState<number | null>(null);
+  const counts = useMemo(() => {
+    const byDay = dates.map(() => ({ SH: 0, SZ: 0, BJ: 0 }));
+    for (const [symbol, bars] of symbols) {
+      const exchange = symbol.endsWith('.SH') ? 'SH' : symbol.endsWith('.SZ') ? 'SZ' : 'BJ';
+      for (const [index] of bars) byDay[index][exchange]++;
+    }
+    return byDay;
+  }, [dates, symbols])[day];
   const code = findCode(book, input);
   const bjSource = book.bj?.files.get(code ?? '');
   const rows = new Map((symbols.get(code ?? '') ?? []).map(bar => [bar[0], bar]));
@@ -62,8 +70,17 @@ function Explore({ book, offline }: { book: PriceBook; offline: boolean }) {
   return <>
     <div className="lh-summary">
       <b>通达信 · {book.bj ? '沪深京' : '沪深'}日线 · 未复权</b><span>{dates[0]} 至 {dates.at(-1)}</span>
-      <span>{book.bj ? '有价格的证券共' : '文件含'} {symbols.size.toLocaleString()} 只{!book.bj && '证券'}</span>
+      <span>{book.bj ? '整包有价证券' : '整包收录证券'} {symbols.size.toLocaleString()} 只</span>
     </div>
+    <section className="lh-coverage" aria-label="所选交易日的本地参考">
+      <h2>{dates[day]} 包内有价 <strong>{(counts.SH + counts.SZ + counts.BJ).toLocaleString()}</strong> 只</h2>
+      <ul>
+        <li>沪市 {counts.SH.toLocaleString()} 只</li>
+        <li>深市 {counts.SZ.toLocaleString()} 只</li>
+        <li>{book.bj ? `北交所 ${counts.BJ.toLocaleString()} 只` : '北交所未收录'}</li>
+      </ul>
+      <p>按所选日期统计包内有通达信原始日线的证券。此包用于本地参考，正式日线另计。缺少完整上市名单，无法计算上市池覆盖率。</p>
+    </section>
     <div className="lh-query">
       <label>证券代码
         <input value={input} placeholder="输入六位代码" autoComplete="off"

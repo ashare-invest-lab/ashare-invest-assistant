@@ -118,6 +118,7 @@ describe('T-F13 盘后日报', () => {
     expect(within(none).getByRole('link').getAttribute('href')).toBe('/portfolio/import');
     expect(screen.getByTestId('report-rec').textContent).toBe('未导入');
     expect(screen.getByTestId('report-no-breadth')).toBeInTheDocument();
+    expect(screen.queryByText(/盘后观察（沪深）/)).toBeNull();
     const removed = screen.getByTestId('stc-000003.SZ');
     expect(removed.getAttribute('role')).toBeNull();
     expect(removed.getAttribute('tabindex')).toBeNull();
@@ -125,6 +126,23 @@ describe('T-F13 盘后日报', () => {
     expect(within(screen.getByTestId('report-pending')).queryAllByRole('link')).toHaveLength(0);
     await waitFor(() => expect(screen.getByRole('button', { name: '下一期' })).toBeEnabled());
     expect(screen.getByRole('button', { name: '上一期' })).toBeDisabled();
+  });
+
+  it('展示归档的盘后观察样本，同时保留正式市场宽度缺口', async () => {
+    const archived = structuredClone(cur);
+    const text = '盘后观察（沪深）：可证成交样本 3 只，上涨 1 只、平盘 1 只、下跌 1 只。另有 2 只已核价股票缺少成交方向佐证。';
+    const id = 'market:post_close_trade_sample';
+    archived.market.breadth = null;
+    archived.market.summary = [{ text, evidence_ids: [id], expr: null }];
+    archived.evidence.push({
+      id, key: 'market.post_close_trade_sample', value: 3, unit: '只', provider: 'mairui',
+      endpoint: 'mairui.ssjy_all', data_as_of: archived.generated_at,
+      fetched_at: archived.generated_at, epistemic_type: 'fact',
+    });
+    server.use(http.get(`${API}/daily-reports/:date`, () => HttpResponse.json(archived)));
+    renderAt(`/daily-reports/${REPORT_DATE}`);
+    const context = (await screen.findByTestId('report-no-breadth')).parentElement!;
+    expect(within(context).getByText(text, { exact: false })).toBeVisible();
   });
 
   it('日期列表按 §1.2 游标分页：最早一期在第二页时，点一次“上一期”就加载更早并跳转（评审 7afbc06 m1）', async () => {
