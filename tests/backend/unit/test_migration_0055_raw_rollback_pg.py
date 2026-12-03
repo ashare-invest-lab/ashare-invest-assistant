@@ -202,6 +202,7 @@ def test_downgrade_0055_tx_lock_isolation_rls_and_offline_fail_closed(isolated_p
     # 4. Active row-level security on market.raw_payloads fails closed even when no rows are visible.
     role = f"rls_0055_{uuid.uuid4().hex[:8]}"
     with isolated_pg.begin() as conn:
+        owner_ident = str(conn.scalar(text("SELECT quote_ident(current_user)")))
         conn.execute(text(f"CREATE ROLE {role} NOBYPASSRLS"))
         conn.execute(text(f"GRANT USAGE ON SCHEMA market TO {role}"))
         conn.execute(text(
@@ -222,9 +223,9 @@ def test_downgrade_0055_tx_lock_isolation_rls_and_offline_fail_closed(isolated_p
         with isolated_pg.begin() as conn:
             conn.execute(text("ALTER TABLE market.raw_payloads NO FORCE ROW LEVEL SECURITY"))
             conn.execute(text("ALTER TABLE market.raw_payloads DISABLE ROW LEVEL SECURITY"))
-            conn.execute(text("ALTER TABLE market.raw_payloads OWNER TO postgres"))
-            conn.execute(text("ALTER TABLE market.index_daily_bar_versions OWNER TO postgres"))
-            conn.execute(text("ALTER TABLE market.daily_bars OWNER TO postgres"))
+            conn.execute(text(f"ALTER TABLE market.raw_payloads OWNER TO {owner_ident}"))
+            conn.execute(text(f"ALTER TABLE market.index_daily_bar_versions OWNER TO {owner_ident}"))
+            conn.execute(text(f"ALTER TABLE market.daily_bars OWNER TO {owner_ident}"))
             conn.execute(text(f"REVOKE ALL ON ALL TABLES IN SCHEMA market FROM {role}"))
             conn.execute(text(f"REVOKE USAGE ON SCHEMA market FROM {role}"))
             conn.execute(text(f"DROP ROLE {role}"))
