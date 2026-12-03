@@ -82,10 +82,13 @@ class World:
         self.previous = Mock(return_value=BASE_DAY)
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
+        self.quote_cutoffs: list[dt.datetime | None] = []
 
     def read_quotes(
-        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *,
+        stale_threshold_s: int, as_of: dt.datetime | None = None,
     ) -> QuotesResponse:
+        self.quote_cutoffs.append(as_of)
         return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
@@ -400,6 +403,7 @@ def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPa
     )
     assert partial.data_status is DataStatus.PARTIAL
     assert [item.key for item in partial.gaps] == ["alerts"]
+    assert world.quote_cutoffs == [None, NOW, NOW]
 
 
 @pytest.mark.parametrize("close", [Decimal(10), None])

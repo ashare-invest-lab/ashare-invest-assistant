@@ -13,7 +13,8 @@ import {
   RISK_CONTROL, RISK_LEVEL, SESSION, severityTag,
 } from '../../i18n/labels';
 import { fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { isQuoteStale, type QuoteFreshnessOptions } from '../../lib/quoteDisplay';
+import type { QuoteFreshnessOptions } from '../../lib/quoteDisplay';
+import { DAILY_CLOSE_PENDING, terminalQuoteDisplay } from '../../features/terminal/terminalQuoteDisplay';
 import { WatchlistToggle } from '../../features/watchlist/WatchlistToggle';
 import { WatchlistSection } from '../../features/watchlist/WatchlistSection';
 import { TViewCell } from './tView';
@@ -69,7 +70,21 @@ const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions):
   { title: '分时（做T视图）', key: 'tv', width: 300, render: (_, r) => (r.holding ? <TViewCell code={r.security_code} t={r.t_view} nonTradingDay={nonTradingDay} /> : <span className="muted">—</span>) },
   { title: '不可执行原因', key: 'rs', width: 96, align: 'right', render: (_, r) => (r.active_reason_count ? <span className="num">{r.active_reason_count}</span> : <span className="muted">0</span>) },
   { title: '风险', key: 'risk', width: 70, render: (_, r) => (r.max_risk_level ? <Tag color={Object.hasOwn(RISK_LEVEL, r.max_risk_level) ? RISK_LEVEL[r.max_risk_level].color : undefined}>{Object.hasOwn(RISK_LEVEL, r.max_risk_level) ? RISK_LEVEL[r.max_risk_level].text : '未知级别'}</Tag> : <span className="muted">—</span>) },
-  { title: '数据', key: 'ds', width: 120, render: (_, r) => <DataStatusTag status={r.data_status === 'fresh' && isQuoteStale(r.quote?.t, freshness) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
+  {
+    title: '数据', key: 'ds', width: 120, render: (_, r) => {
+      const { pendingClose, tableTime, formalLabel, status } = terminalQuoteDisplay(r, freshness);
+      if (pendingClose) {
+        return <>
+          <div>{DAILY_CLOSE_PENDING}</div>
+          <time className="muted small" dateTime={r.quote?.t}>{tableTime}</time>
+        </>;
+      }
+      return <>
+        <DataStatusTag status={status} asOf={r.data_as_of} />
+        {formalLabel && <div className="muted small">{formalLabel}</div>}
+      </>;
+    },
+  },
   // T-F33：自选入口（以 GET /watchlist 为准，不用行上的 in_watchlist，写入后无需等 /today 轮询）
   { title: '自选', key: 'wl', width: 150, render: (_, r) => <WatchlistToggle code={r.security_code} testId={`watchlist-focus-${r.security_code}`} /> },
 ];

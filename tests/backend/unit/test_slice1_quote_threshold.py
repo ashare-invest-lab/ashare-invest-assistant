@@ -202,8 +202,7 @@ def test_aggregate_projects_and_uses_effective_threshold(
     assert threshold == world.intervals.effective_stale_threshold_s == expected
     assert threshold == (configured_threshold or 2 * world.intervals.quote_interval_s)
     world.reader.assert_called_once_with(
-        world.conn, OWNER, CODES, stale_threshold_s=threshold,
-        **({"as_of": NOW} if path == "/terminal" else {}),
+        world.conn, OWNER, CODES, stale_threshold_s=threshold, as_of=NOW,
     )
     rows = payload["rows"] if path == "/terminal" else payload["focus"]["items"]
     assert {row["security_code"]: row["data_status"] for row in rows} == {
