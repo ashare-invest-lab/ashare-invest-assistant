@@ -24,6 +24,10 @@
 .lh-brand { color: var(--lh-focus); font-size: 13px; letter-spacing: .18em; }
 .lh-summary { margin: 12px 0 20px; }
 .lh-summary b { color: #bcdfff; background: #1c3253; padding: 3px 10px; border-radius: 6px; }
+.lh-coverage { margin-bottom: 20px; border-left: 3px solid var(--lh-focus); padding: 6px 14px; background: var(--lh-bg); }
+.lh-coverage h2 { margin: 0; color: inherit; font-size: 18px; }
+.lh-coverage ul { display: flex; flex-wrap: wrap; gap: 0 20px; list-style: none; padding: 0; margin: 4px 0; }
+.lh-coverage p { margin: 0; font-size: 14px; }
 .local-hist p, .lh-summary, .lh-picked, .lh-bottom, .lh-dates, .lh-query label, .lh-file, .local-hist dt {
   color: var(--lh-muted);
 }

@@ -30,6 +30,17 @@ describe('本机历史行情', () => {
   };
   const v2 = { ...fixture, schema: 'tdx-price-v2', bj: origin,
     symbols: { ...fixture.symbols, '920999.BJ': [last] } };
+  it('分交易日统计包内有价证券，名单内缺价不计入北交所', () => {
+    const files = { ...origin.files, '920998.BJ': { sha256: hash, days: [0, 1] } };
+    render(<LocalHistory initialBook={parsePrices({ ...v2, bj: { ...origin, files } })} />);
+    const section = screen.getByRole('region', { name: '所选交易日的本地参考' });
+    expect(section.textContent).toContain('2026-12-02 包内有价 2 只');
+    expect(section.textContent).toContain('沪市 0 只深市 1 只北交所 1 只');
+    fireEvent.click(screen.getByText('上一日'));
+    expect(section.textContent).toContain('2026-12-01 包内有价 2 只');
+    expect(section.textContent).toContain('沪市 1 只深市 1 只北交所 0 只');
+    expect(section.textContent).toContain('无法计算上市池覆盖率');
+  });
   it('北交所只读名单内原价，同号跨市场要求后缀', () => {
     const book = parsePrices(v2);
     expect(findCode(book, '920999')).toBe('920999.BJ');
