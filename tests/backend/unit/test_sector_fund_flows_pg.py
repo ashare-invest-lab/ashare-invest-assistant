@@ -13,19 +13,26 @@ import socket
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from io import StringIO
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from alembic import command
+from alembic.runtime.migration import MigrationStep
+from app.db.migration_check import MigrationLineageError, require_safe_downgrade, script_directory
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import sector_fund_flows, trading_calendar
 from app.db.tables.users import users
 from app.marketdata import sector_fund_flows as flows
 from app.schemas.enums import SectorKind
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, text
 
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+from tests.backend.unit.test_minute_bars_today_pg import (
+    _migration_config,
+    isolated_pg,  # noqa: F401
+)
 
 OWNER, OTHER, IDLE = (uuid.UUID(int=n) for n in (761, 762, 766))
 LICENCE, OTHERS, IDLE_LICENCE = (uuid.UUID(int=n) for n in (763, 764, 765))
@@ -225,3 +232,71 @@ def test_refused_receipts_write_nothing(
                 body=receipt(row("SYN-A", "合成")),
             )
     assert stored(world) == []
+
+
+def _sector_flows_downgrade_step() -> MigrationStep:
+    script = script_directory()
+    revision = script.get_revision("0054")
+    assert revision is not None
+    return MigrationStep.downgrade_from_script(script.revision_map, revision)
+
+
+def test_downgrade_0054_requires_tx_lock_and_read_committed(isolated_pg: Any) -> None:
+    with isolated_pg.connect() as conn:
+        assert not conn.in_transaction()
+        with pytest.raises(MigrationLineageError) as refused:
+            require_safe_downgrade(conn, [_sector_flows_downgrade_step()])
+        assert str(refused.value) == "UNSAFE_DOWNGRADE_0054: migration transaction required"
+        assert not conn.in_transaction()
+
+    with isolated_pg.begin() as reader, isolated_pg.connect() as migration:
+        # Hold ACCESS SHARE until the guard's ACCESS EXCLUSIVE lock request times out.
+        assert reader.execute(select(sector_fund_flows).limit(1)).first() is None
+        with pytest.raises(MigrationLineageError) as refused, migration.begin():
+            migration.execute(text("SET LOCAL lock_timeout = '100ms'"))
+            require_safe_downgrade(migration, [_sector_flows_downgrade_step()])
+        assert str(refused.value) == "UNSAFE_DOWNGRADE_0054: sector fund flows check failed"
+        assert refused.value.__cause__ is None and refused.value.__suppress_context__
+
+    with isolated_pg.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
+        with pytest.raises(MigrationLineageError) as refused, conn.begin():
+            require_safe_downgrade(conn, [_sector_flows_downgrade_step()])
+        assert str(refused.value) == (
+            "UNSAFE_DOWNGRADE_0054: sector fund flows table is not provably empty; keep 0054"
+        )
+
+
+def test_downgrade_0054_preserves_nonempty_rows_and_allows_empty_roundtrip(
+    world: SimpleNamespace,
+) -> None:
+    cfg = _migration_config(world.engine)
+    # Empty table: 0054 -> 0053 -> 0054 succeeds cleanly.
+    command.downgrade(cfg, "0053")
+    with world.engine.connect() as conn:
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0053"
+        assert conn.scalar(text("SELECT to_regclass('market.sector_fund_flows')")) is None
+    command.upgrade(cfg, "0054")
+    with world.engine.connect() as conn:
+        assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0054"
+
+    # Offline SQL cannot prove emptiness and must emit no DROP TABLE.
+    cfg.output_buffer = StringIO()
+    with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0054"):
+        command.downgrade(cfg, "0054:0053", sql=True)
+    assert "DROP TABLE" not in cfg.output_buffer.getvalue()
+
+    # Non-empty table (industry + concept): any downgrade removing 0054 fails closed and keeps rows.
+    assert record(world, receipt(row("SYN-A", "合成同名板块", jlr=0, lrzj=100))) == flows.Recorded(
+        1, 0, 0, (DAY,)
+    )
+    assert record(
+        world, receipt(row("SYN-K", "合成同名板块", jlr=-50, lrzj=100)), kind=CONCEPT
+    ) == flows.Recorded(1, 0, 0, (DAY,))
+    before = stored(world)
+    assert len(before) == 2
+    for target in ("0053", "-1", "0052"):
+        with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0054"):
+            command.downgrade(cfg, target)
+        with world.engine.connect() as conn:
+            assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0054"
+        assert stored(world) == before
