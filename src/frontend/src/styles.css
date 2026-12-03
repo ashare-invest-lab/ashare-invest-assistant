@@ -380,6 +380,7 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
 .index-card.active { border-color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); background: #111a28; }
 .ic-name { color: #c9d1d9; font-weight: 600; }
 .ic-price { font-size: 17px; font-weight: 700; }
+.ic-gap { overflow-wrap: anywhere; }
 .mk-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 6px; }
 .chart-caption { padding: 0 2px 4px; }
 .breadth { padding: 6px 10px 2px; }

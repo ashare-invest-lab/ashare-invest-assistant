@@ -9,7 +9,7 @@ import type { SectorFlow, SectorKind } from '../../api/marketTypes';
 import type { MarketOverview } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
 import { GAP_REASON, INDUSTRY_TAXONOMY, REGIME, SESSION } from '../../i18n/labels';
-import { fmtAmount, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
+import { fmtAmount, fmtClock, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
 import { MarketBasis } from './MarketBasis';
 
@@ -29,8 +29,9 @@ function LiveMarket({ openLocal }: { openLocal: () => void }) {
   if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading />{history}</div>;
   if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} />{history}</div>;
   const m = q.data;
-  const sel = picked ?? m.indices[0]?.security_code ?? null;
-  const selName = m.indices.find((i) => i.security_code === sel)?.name ?? sel;
+  const pickedIndex = m.indices.find((i) => i.security_code === picked);
+  if (picked !== null && !pickedIndex && !q.isPlaceholderData) setPicked(null);
+  const selected = pickedIndex ?? m.indices[0];
   return (
     <div className="page-scroll market-page" data-testid="market-page">
       <div className="mk-head">
@@ -47,27 +48,50 @@ function LiveMarket({ openLocal }: { openLocal: () => void }) {
       </div>
       <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
       <MarketBasis m={m} />
-      <div className="index-strip" role="list" aria-label="主要指数">
-        {m.indices.map((i) => (
-          <button
-            type="button"
-            role="listitem"
-            key={i.security_code}
-            className={`index-card${i.security_code === sel ? ' active' : ''}`}
-            onClick={() => setPicked(i.security_code)}
-            aria-pressed={i.security_code === sel}
-          >
-            <span className="ic-name">{i.name}</span>
-            <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
-            <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
-            <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
-          </button>
-        ))}
-      </div>
+      {selected ? (
+        <div className="index-strip" role="list" aria-label="主要指数">
+          {m.indices.map((i) => {
+            const active = i.security_code === selected.security_code;
+            const clock = fmtClock(i.t);
+            const sourceGaps = m.gaps
+              .filter((gap) => gap.key === `market.indices.${i.security_code}`)
+              .map((gap) => {
+                const reason = labelOf(GAP_REASON, gap.reason) ?? '未知';
+                return gap.message ? `${reason}（${gap.message}）` : reason;
+              });
+            return (
+              <button
+                type="button"
+                role="listitem"
+                key={i.security_code}
+                className={`index-card${active ? ' active' : ''}`}
+                onClick={() => setPicked(i.security_code)}
+                aria-pressed={active}
+              >
+                <span className="ic-name">{i.name}</span>
+                <span className="muted small mono">{i.security_code}</span>
+                <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
+                <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
+                <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
+                {clock.text === '—'
+                  ? <span className="muted small">无行情时点</span>
+                  : <span className="muted small mono" title={clock.title}>行情时点 {clock.text}</span>}
+                {sourceGaps.length > 0 && (
+                  <span className="muted small ic-gap">行情来源缺口：{sourceGaps.join('；')}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      ) : <div className="panel muted small hz-empty" data-testid="index-strip-empty">当前没有指数名单</div>}
       <div className="mk-grid">
         <div>
-          <div className="chart-caption"><b>{selName}</b> <span className="mono muted">{sel}</span></div>
-          {sel ? <PriceChartPanel key={sel} code={sel} initial="1m" height={330} testId="index-chart" /> : null}
+          {selected && (
+            <>
+              <div className="chart-caption"><b>{selected.name}</b> <span className="mono muted">{selected.security_code}</span></div>
+              <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="1m" height={330} testId="index-chart" />
+            </>
+          )}
         </div>
         <div className="mk-side">
           <BreadthPanel m={m} />
