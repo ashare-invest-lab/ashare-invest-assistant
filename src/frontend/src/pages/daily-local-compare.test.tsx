@@ -58,7 +58,7 @@ async function mount(data = {} as Record<string, unknown>, me = user) {
     { initialEntries: ['/daily-reports/' + date] });
   const client = makeQueryClient(true);
   render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
-  await screen.findByRole('region', { name: /^逐股卡片/ });
+  if (snapshot.date === date) await screen.findByRole('region', { name: /^逐股卡片/ });
   return { router, client, serve, snapshot };
 }
 
@@ -119,12 +119,25 @@ it('沪深京包区分名单、整段无记录和可查价，收起清空', asyn
 it.each([
   [{}, { ...user, id: '' }],
   [{}, { ...user, status: 'pending' }],
-  [{ date: '2026-12-01' }, user],
   [{ account_id: undefined }, user],
   [{ stocks: [stock('999991.SH', { close: '8.52' })] }, user],
-] as const)('身份、日期不符或没有缺价卡不提供核对', async (data, me) => {
+] as const)('身份不符或没有缺价卡不提供核对', async (data, me) => {
   await mount(data, me);
   expect(screen.queryByText(open)).toBeNull();
+});
+
+it('返回前一日的日报时隐藏整份快照，重试只展示所选日期', async () => {
+  await mount({ date: '2026-12-01' });
+  const error = await screen.findByRole('alert', { name: '日报日期不符' });
+  expect(error).toHaveTextContent('返回的日报日期与所选日期不符');
+  expect(screen.queryByTestId('daily-report')).toBeNull();
+  expect(screen.queryByText('不可变快照')).toBeNull();
+  expect(screen.queryByTestId('stc-999991.SH')).toBeNull();
+  expect(screen.queryByText(open)).toBeNull();
+  server.use(http.get('/api/v1/daily-reports/' + date, () => HttpResponse.json(report)));
+  fireEvent.click(within(error).getByRole('button', { name: '重试' }));
+  expect(await screen.findByText('日报日期 ' + date)).toBeTruthy();
+  expect(screen.getByText(open)).toBeTruthy();
 });
 
 it('切换本人后同日报告无权限，不能用前一用户迟到的日报开启对照', async () => {

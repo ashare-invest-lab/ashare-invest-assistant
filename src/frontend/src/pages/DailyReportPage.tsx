@@ -216,8 +216,9 @@ export function DailyReportPage() {
     ? me.data.id : undefined;
   const waiting = !IS_MOCK && me.isPending;
   const q = useDailyReport(waiting ? undefined : date, owner);
-  const report = q.isError ? undefined : q.data;
-  const compareKey = owner && report && report.date === date && report.generated_at
+  const wrongDate = q.data && q.data.date !== date;
+  const report = q.isError || wrongDate ? undefined : q.data;
+  const compareKey = owner && report && report.generated_at
     && (report.account_id === null || (typeof report.account_id === 'string' && report.account_id.trim()))
     && q.isSuccess && !q.isPlaceholderData && !q.isFetching
     ? JSON.stringify([owner, date, report.account_id, report.generated_at, q.dataUpdatedAt]) : undefined;
@@ -231,7 +232,12 @@ export function DailyReportPage() {
           <DataStatusTag status={report.data_status} asOf={report.data_as_of} gaps={report.gaps} />
         </> : null}
       </div>
-      {waiting || q.isLoading ? <Loading /> : report ? <DailyReportBody r={report} compareKey={compareKey} /> : <>
+      {waiting || q.isLoading ? <Loading /> : wrongDate ? (
+        <Alert type="error" role="alert" aria-label="日报日期不符"
+          title="返回的日报日期与所选日期不符，已隐藏该报告。"
+          action={<Button size="small" aria-label="重试" loading={q.isFetching}
+            onClick={() => void q.refetch()}>重试</Button>} />
+      ) : report ? <DailyReportBody r={report} compareKey={compareKey} /> : <>
         <ErrorBox error={q.error ?? new Error('未找到日报')} />
         <div className="small" style={{ marginTop: 6 }}><Link to="/daily-reports">查看最新一期日报 ›</Link></div>
       </>}
