@@ -1,0 +1,187 @@
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
+import { createHash, webcrypto } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { createMemoryRouter, RouterProvider } from 'react-router';
+import { afterEach, expect, it, vi } from 'vitest';
+import { qk } from '../api/queries';
+import type { DailyReportStock } from '../api/types';
+import { AppProviders } from '../app/AppProviders';
+import { makeQueryClient } from '../app/queryClient';
+import { server } from '../mocks/server';
+import { DailyReportPage } from './DailyReportPage';
+import * as prices from './market/localPrices';
+
+vi.mock('../lib/env', () => ({ IS_MOCK: false }));
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+const date = '2026-12-02';
+const digest = 'a'.repeat(64);
+const user = { id: 'synthetic-one', status: 'approved', role: 'user' };
+const row = [1, 700, 901, 612, 806];
+const doc = {
+  schema: 'tdx-price-v1', usage: 'historical_reference_only',
+  source: 'tdx_local', adjustment: 'raw', snapshot_sha256: digest,
+  dates: ['2026-12-01', date],
+  symbols: { '999991.SH': [row], '999992.SZ': [[0, 700, 901, 612, 799]], '999993.SH': [row] },
+};
+
+function stock(code: string, extra: Partial<DailyReportStock> = {}): DailyReportStock {
+  return {
+    security_code: code, name: '合成证券', close: null, change_pct: null,
+    data_status: 'unavailable', max_risk_level: null, suggestion_id: null, suggestion: null,
+    change_from_previous: null, change_fields: [], highlights: [], invalidation: [], next_watch: [],
+    analysis_snapshot_id: null, dimensions: null, ...extra,
+  };
+}
+const report = {
+  date, generated_at: date + 'T17:30:00+08:00', data_status: 'partial', data_as_of: null,
+  account_id: null, account: null, market: { regime: null, regime_position_range: null, breadth: null, summary: [] },
+  reconciliation: { status: 'not_imported', as_of: null, diff_count: 0, important_count: 0 },
+  stocks: [stock('999991.SH')], gaps: [], pending: { plan_drafts: 0, active_reasons: 0 },
+  explanation: { source: 'template', text: '合成日报', llm_call_id: null }, evidence: [],
+};
+const open = '核对本机参考价';
+const region = () => screen.getByRole('region', { name: '本机参考价对照' });
+const table = () => screen.findByRole('table', { name: '缺价卡对照' });
+
+async function mount(data = {} as Record<string, unknown>, me = user) {
+  const snapshot = { ...report, ...data };
+  const serve = vi.fn(() => HttpResponse.json(snapshot));
+  server.use(
+    http.get('/api/v1/daily-reports/:date', serve),
+    http.get('/api/v1/daily-reports', () => HttpResponse.json({ items: [], next_cursor: null })),
+    http.get('/api/v1/me', () => HttpResponse.json(me)),
+  );
+  const router = createMemoryRouter([{ path: '/daily-reports/:date', element: <DailyReportPage /> }],
+    { initialEntries: ['/daily-reports/' + date] });
+  const client = makeQueryClient(true);
+  render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
+  await screen.findByRole('region', { name: /^逐股卡片/ });
+  return { router, client, serve, snapshot };
+}
+
+function choose(data: unknown = doc) {
+  vi.stubGlobal('Blob', NodeBlob);
+  vi.stubGlobal('crypto', webcrypto);
+  const raw = gzipSync(JSON.stringify(data));
+  const name = createHash('sha256').update(raw).digest('hex') + '.json.gz';
+  fireEvent.change(screen.getByLabelText('选择本机价格包'), { target: { files: [new NodeFile([raw], name)] } });
+}
+
+it('只对照同证券同日的缺价卡，不改归档、缓存、URL，不借昨日或其他市场价格', async () => {
+  const { client, router, serve, snapshot } = await mount({
+    stocks: [stock('999991.SH'), stock('999991.SZ'), stock('999992.SZ'), stock('999993.SH'),
+      stock('999994.SH', { close: '9.23' }), stock('999995.SH', { change_from_previous: 'removed' })],
+    gaps: [{ reason: 'suspended', key: 'stocks.999993.SH.bars', message: '当日停牌' }],
+  });
+  fireEvent.click(screen.getByText(open));
+  choose();
+  const rows = within(await table()).getAllByRole('row');
+  expect(rows).toHaveLength(5);
+  expect(rows[1]).toHaveTextContent('8.06');
+  expect(rows[2]).toHaveTextContent('未收录该证券代码');
+  expect(rows[3]).toHaveTextContent('当日缺少有效价格');
+  expect(rows[4]).toHaveTextContent('日报已确认当日停牌');
+  expect(screen.getByTestId('stc-999991.SH')).toHaveTextContent('收盘价 —（缺数据）');
+  expect(region()).toHaveTextContent('不补旧档、不计入日报');
+  expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
+  expect(router.state.location.search + router.state.location.hash).toBe('');
+  expect(serve).toHaveBeenCalledOnce();
+  choose({ ...doc, dates: ['2026-11-27', '2026-11-30'] });
+  expect(await table()).toHaveTextContent('没有这个交易日');
+  choose({ ...doc, adjustment: 'qfq' });
+  await within(region()).findByRole('alert');
+  expect(within(region()).queryByRole('table')).toBeNull();
+});
+
+it('沪深京包区分名单、整段无记录和可查价，收起清空', async () => {
+  await mount({ stocks: ['920999.BJ', '920998.BJ', '920997.BJ'].map(code => stock(code)) });
+  fireEvent.click(screen.getByText(open));
+  choose({
+    ...doc, schema: 'tdx-price-v2', symbols: { ...doc.symbols, '920999.BJ': [row] },
+    bj: { base_sha256: digest, whitelist_sha256: digest, generator_sha256: digest, calendar_sha256: digest,
+      reference_sha256: digest, decoder_sha256: digest, files: {
+        '920999.BJ': { sha256: digest, days: [1] }, '920998.BJ': { sha256: digest, days: [1] },
+        '920997.BJ': { sha256: digest, days: [0] },
+      } },
+  });
+  const rows = within(await table()).getAllByRole('row');
+  expect(rows[1]).toHaveTextContent('8.06');
+  expect(rows[2]).toHaveTextContent('没有通过校验的记录');
+  expect(rows[3]).toHaveTextContent('当日不在北交所本地名单内');
+  fireEvent.click(screen.getByText('收起并清空本机参考价'));
+  fireEvent.click(screen.getByText(open));
+  expect(within(region()).queryByRole('table')).toBeNull();
+});
+
+it.each([
+  [{}, { ...user, id: '' }],
+  [{}, { ...user, status: 'pending' }],
+  [{ date: '2026-12-01' }, user],
+  [{ account_id: undefined }, user],
+  [{ stocks: [stock('999991.SH', { close: '8.52' })] }, user],
+] as const)('身份、日期不符或没有缺价卡不提供核对', async (data, me) => {
+  await mount(data, me);
+  expect(screen.queryByText(open)).toBeNull();
+});
+
+it('切换本人后同日报告无权限，不能用前一用户迟到的日报开启对照', async () => {
+  const { client } = await mount();
+  fireEvent.click(screen.getByText(open));
+  choose();
+  await table();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const serve = vi.fn(async () => {
+    await held;
+    return HttpResponse.json(report);
+  });
+  server.use(http.get('/api/v1/daily-reports/:date', serve));
+  const refresh = client.invalidateQueries({ queryKey: qk.dailyReport(date) });
+  await waitFor(() => expect(serve).toHaveBeenCalledOnce());
+  server.use(http.get('/api/v1/daily-reports/:date', () => HttpResponse.json({
+    error: { code: 'NOT_FOUND', message: '未找到本人日报', details: null, request_id: 'synthetic' },
+  }, { status: 404 })));
+  act(() => { client.setQueryData(qk.me, { ...user, id: 'synthetic-other' }); });
+  await screen.findByText('查看最新一期日报 ›');
+  await act(async () => { release(); await refresh; });
+  expect(screen.queryByText(open)).toBeNull();
+  expect(screen.queryByRole('table', { name: '缺价卡对照' })).toBeNull();
+});
+
+it('替换文件、切换用户、账户和同日刷新时，迟到文件都不能污染当前日报', async () => {
+  const { client, serve } = await mount();
+  const reader = vi.spyOn(prices, 'readFile');
+  function delay() {
+    let finish!: (value: prices.PriceBook) => void;
+    reader.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    choose();
+    return () => act(async () => { finish(prices.parsePrices(doc)); });
+  }
+  fireEvent.click(screen.getByText(open));
+  const late = delay();
+  choose({ ...doc, symbols: { '999991.SH': [[1, 700, 901, 612, 722]] } });
+  expect(await table()).toHaveTextContent('7.22');
+  await late();
+  expect(await table()).toHaveTextContent('7.22');
+  const previous = delay();
+  const other = { ...user, id: 'synthetic-two' };
+  act(() => { client.setQueryData(qk.me, other); });
+  await waitFor(() => expect(serve).toHaveBeenCalledTimes(2));
+  fireEvent.click(await screen.findByText(open));
+  await previous();
+  expect(within(region()).queryByRole('table')).toBeNull();
+  choose();
+  await table();
+  act(() => { client.setQueryData([...qk.dailyReport(date), other.id], { ...report, account_id: 'synthetic-acct' }); });
+  fireEvent.click(await screen.findByText(open));
+  expect(within(region()).queryByRole('table')).toBeNull();
+  const old = delay();
+  await act(async () => { await client.invalidateQueries({ queryKey: qk.dailyReport(date) }); });
+  expect(serve).toHaveBeenCalledTimes(3);
+  fireEvent.click(await screen.findByText(open));
+  await old();
+  expect(within(region()).queryByRole('table')).toBeNull();
+});
