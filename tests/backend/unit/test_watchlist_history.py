@@ -158,14 +158,14 @@ def service(world, monkeypatch):  # noqa: F811
         yield w
 
 
-def tick(w):
+def tick(w, scan=True):
     return consumer.tick(
         w.engine,
         clock=lambda: w.stamp,
         stop=w.root / "STOP",
         halt=w.root / "listed-halt",
         paused_check=lambda: bool(w.client.exists(w.key)),
-        scan_watchlist=True,
+        scan_watchlist=scan,
         yield_history=True,
         transport=fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: ""),
     )
@@ -199,6 +199,8 @@ def test_later_post_readd_restart_and_readback(service):
         assert conn.scalar(select(watchlist_items.c.added_at)) == NOW
         assert conn.scalar(select(func.count()).select_from(outbox)) == 0
     assert scan(w) == 1
+    # Without an explicit scan request the shared-queue tick leaves a pending watchlist intent alone.
+    assert tick(w, scan=False) == 0 and w.calls == [] and scan(w) == 0
     w.client.set(w.key, "1")
     assert tick(w) == 0 and w.calls == []
     w.client.delete(w.key)
