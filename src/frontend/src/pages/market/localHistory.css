@@ -81,3 +81,8 @@
   .local-hist dd { overflow-wrap: anywhere; }
   .lh-dates { margin-right: 0; }
 }
+
+.lh-notice { margin: 12px 0; padding-inline-start: 12px; border-inline-start: 3px solid var(--lh-focus); }
+.lh-notice p { margin: 5px 0; }
+.lh-notice a { color: var(--lh-focus); }
+.lh-coverage details button { margin: 4px 6px 4px 0; }
