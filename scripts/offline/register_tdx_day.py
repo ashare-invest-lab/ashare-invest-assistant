@@ -265,17 +265,31 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
                 )
             elif intent["action"] == "apply":
                 require(not local and owned == intent["owned"], "partial_batch")
+            else:
+                require(not absent, "partial_batch")
         return result
+    action = "withdraw" if mode == "withdraw" else "apply"
     if intent is not None:
         if status == "aborted":
-            require(
-                mode == "recover"
-                and intent["action"] == "apply"
-                and owned == intent["owned"]
-                and not local
-                and len(absent) == expected - original,
-                "aborted_requires_recovery",
-            )
+            action = intent["action"]
+            if action == "withdraw":
+                require(
+                    mode in ("withdraw", "recover")
+                    and not absent
+                    and all(
+                        owned.get(k) == v for k, v in intent["preserved_owned"].items()
+                    ),
+                    "aborted_withdrawal_only",
+                )
+            else:
+                require(
+                    mode == "recover"
+                    and action == "apply"
+                    and owned == intent["owned"]
+                    and not local
+                    and len(absent) == expected - original,
+                    "aborted_requires_recovery",
+                )
         else:
             require(status == "committed", "transaction_unconfirmed")
             if intent["action"] == "withdraw":
@@ -287,7 +301,7 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
                 append_event(directory, day, events, {**intent, "verified": True})
             if intent["action"] == "withdraw" or mode != "withdraw":
                 return result
-    if mode == "withdraw":
+    if action == "withdraw":
         inputs = [selected[code] for code in local]
     else:
         stamp = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
@@ -300,7 +314,8 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
             **boundary,
             "owned": events[0]["owned"] if events else owned,
             "first_seen": stamp.isoformat(),
-            "action": "withdraw" if mode == "withdraw" else "apply",
+            "action": action,
+            "preserved_owned": owned if action == "withdraw" else {},
             "verified": False,
             "xid": conn.exec_driver_sql(
                 "SELECT pg_current_xact_id()::text"
@@ -314,15 +329,15 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
         source="tdx_local",
         licence_id=None,
         fetched_at=stamp,
-        withdraw_local=(mode == "withdraw"),
+        withdraw_local=(action == "withdraw"),
     )
-    changed = stats.withdrawn if mode == "withdraw" else stats.inserted
+    changed = stats.withdrawn if action == "withdraw" else stats.inserted
     require(changed == len(inputs) and not stats.conflicts, "changed_during_write")
     after = stored(conn, day, selected)
     after_owned, after_local = classify(after, selected)
     require(
         after_owned == owned
-        and len(after_local) == (0 if mode == "withdraw" else len(inputs))
+        and len(after_local) == (0 if action == "withdraw" else len(inputs))
         and all(after[k].fetched_at == stamp for k in after_local),
         "readback_mismatch",
     )
