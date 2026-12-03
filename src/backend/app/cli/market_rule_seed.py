@@ -9,6 +9,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Never
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -20,6 +21,8 @@ from app.config_files import MarketRulesConfig, MarketRuleSegment
 from app.db.tables.strategy import market_rule_versions as versions
 
 SHA256 = "b380f5bda2814d84cbad7b65d4172c6835a8d521bd98aad3905db64544279c11"
+# f868dbf0 committer time, never a replacement for the database write time.
+SOURCE_COMMITTED_AT = dt.datetime(2026, 12, 3, 1, 7, 27, tzinfo=dt.UTC)
 SOURCE = (
     "项目建模规则 config/market_rules.yaml@f868dbf0418d855612177f53f27d96e9d8f8f972"
     f" SHA256={SHA256} · docs/plan.md §2.13、§6.1"
@@ -76,6 +79,8 @@ def _apply(raw: bytes, dates: list[str], confirmation: str) -> int:
             conn.exec_driver_sql("SET LOCAL lock_timeout = '5s'")
             conn.exec_driver_sql("LOCK TABLE app.market_rule_versions IN SHARE ROW EXCLUSIVE MODE")
             now: dt.datetime = conn.execute(select(func.clock_timestamp())).scalar_one()
+            if now < SOURCE_COMMITTED_AT:
+                raise RegistrationError("数据库时间早于固定规则来源")
             if max(rules) > now.astimezone(SHANGHAI).date():
                 raise RegistrationError("规则文件含尚未生效的段")
             # Compare nested JSONB in PostgreSQL. Decoding an existing decimal
@@ -96,7 +101,7 @@ def _apply(raw: bytes, dates: list[str], confirmation: str) -> int:
                     or day in existing
                     or row.source_note != SOURCE
                     or row.created_at.tzinfo is None
-                    or row.created_at > now
+                    or not SOURCE_COMMITTED_AT <= row.created_at <= now
                 ):
                     raise RegistrationError("库内存在不符的规则、出处或登记时间")
                 existing.add(day)
@@ -107,27 +112,32 @@ def _apply(raw: bytes, dates: list[str], confirmation: str) -> int:
                 raise RegistrationError("缺少后续生效段，旧规则会被错误沿用")
             pending = sorted(chosen - existing)
             if pending:
-                conn.execute(
-                    insert(versions).values(
-                        [
-                            {
-                                "id": uuid4(),
-                                "effective_from": d,
-                                "rules": json.loads(rules[d]),
-                                "source_note": SOURCE,
-                                "created_at": func.statement_timestamp(),
-                            }
-                            for d in pending
-                        ]
-                    )
-                )
+                batch = [
+                    {
+                        "id": uuid4(),
+                        "effective_from": d,
+                        "rules": json.loads(rules[d]),
+                        "source_note": SOURCE,
+                        "created_at": func.statement_timestamp(),
+                    }
+                    for d in pending
+                ]
+                query_insert = insert(versions).values(batch).returning(col.created_at)
+                written = conn.execute(query_insert).scalars().all()
+                if len(written) != len(pending) or any(t < now for t in written):
+                    raise RegistrationError("未完整登记或数据库时间倒退")
             return len(pending)
     finally:
         engine.dispose()
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Never:
+        self.exit(2, "规则登记参数无效，请用 --help 查看用法。\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=NOTICE, allow_abbrev=False)
+    parser = _Parser(description=NOTICE, allow_abbrev=False)
     default = Path(__file__).resolve().parent / "../../../../config"
     parser.add_argument("--config-dir", type=Path, default=os.getenv("CONFIG_DIR") or default)
     parser.add_argument("--apply", action="store_true", help="将所选段共享给所有账户")

@@ -6,6 +6,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -29,6 +30,21 @@ def args(days):
 
 def command(days):
     return seed.main(["--config-dir", str(ROOT), *APPLY, *args(days)])
+
+
+def test_invalid_arguments_do_not_echo_input(monkeypatch, capsys):
+    monkeypatch.setattr(seed, "create_engine", lambda *a, **kw: pytest.fail("must stay offline"))
+    for flags in (
+        ["--created-at", "synthetic-value"],
+        ["--synthetic-flag=synthetic-value"],
+        ["--apply=synthetic-value"],
+        ["--effective-from"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            seed.main(flags)
+        assert exc.value.code == 2
+        out, err = capsys.readouterr()
+        assert not out and err == "规则登记参数无效，请用 --help 查看用法。\n"
 
 
 def test_offline_requires_exact_bytes_and_confirmation(monkeypatch, tmp_path, capsys):
@@ -134,6 +150,41 @@ def test_conflict_anywhere_preserves_registry(db, conflict):
     before = rows(db)
     assert command(DAYS[-1:]) == 1
     assert command(DAYS) == 1 and rows(db) == before
+
+
+def test_matching_but_backdated_version_is_not_a_valid_retry(db):
+    day = dt.date.fromisoformat(DAYS[-1])
+    content = seed._rules((ROOT / "market_rules.yaml").read_bytes())[day]
+    with db.begin() as conn:
+        conn.execute(
+            insert(v).values(
+                id=uuid4(),
+                effective_from=day,
+                rules=json.loads(content),
+                source_note=seed.SOURCE,
+                created_at=dt.datetime(2020, 1, 1, tzinfo=dt.UTC),
+            )
+        )
+    before = rows(db)
+    assert command(DAYS[-1:]) == 1
+    assert command(DAYS) == 1 and rows(db) == before
+
+
+def test_database_before_source_commit_refused(db, monkeypatch):
+    assert seed.SOURCE_COMMITTED_AT.timestamp() == 1796260047
+    with db.connect() as conn:
+        future = conn.scalar(select(func.clock_timestamp())) + dt.timedelta(days=1)
+    monkeypatch.setattr(seed, "SOURCE_COMMITTED_AT", future)
+    assert command(DAYS) == 1 and rows(db) == []
+
+
+def test_write_time_before_source_rolls_back(db, monkeypatch):
+    earlier = seed.SOURCE_COMMITTED_AT - dt.timedelta(microseconds=1)
+    clock = SimpleNamespace(
+        clock_timestamp=func.clock_timestamp, statement_timestamp=lambda: literal(earlier)
+    )
+    monkeypatch.setattr(seed, "func", clock)
+    assert command(DAYS) == 1 and rows(db) == []
 
 
 def test_batch_failure_and_concurrent_retries(db):
