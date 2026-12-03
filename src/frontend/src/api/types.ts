@@ -659,6 +659,8 @@ export interface ReviewOutcomeMetrics {
   max_drawdown: Stat;
 }
 export interface ReviewVersion extends DataStatusBlock {
+  evidence?: Evidence[];
+  excluded_trade_ids?: Uuid[];
   id: Uuid;
   version_no: number;
   plan_version_ids: Uuid[];
