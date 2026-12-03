@@ -40,14 +40,26 @@ describe('T-F51 交易终端', () => {
   it('账户金额未知时保留缺因与行情，券商余额参考明确标示', async () => {
     const reason = '最新成交未提供末余额，较早的现金不能代表成交后资金。';
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
-      account: { ...TERMINAL_ACCOUNT, cash_available: null, total_assets: null, pnl_day: null, position_pct: null, data_status: 'partial' },
+      account: { ...TERMINAL_ACCOUNT, post_close_snapshot_holdings: 1, cash_available: null, total_assets: null, pnl_day: null, position_pct: null, data_status: 'partial' },
       gaps: [{ key: 'cash', reason: 'user_input_missing', message: reason }] })));
     renderTerminal();
     const strip = await screen.findByTestId('account-strip');
     expect(await within(strip).findByText(reason)).toBeInTheDocument();
     expect(within(strip).getByText('可用资金').parentElement).toHaveTextContent('可用资金—');
     expect(within(strip).getByText('总资产').parentElement).toHaveTextContent('总资产—');
+    expect(within(strip).getByText('总资产').parentElement).toHaveTextContent('1 只持仓按盘后快照估值');
     expect(await screen.findByTestId('quote-head')).toHaveTextContent(rows[0].name);
+  });
+
+  it.each([1, 0, null])('总资产采用账户级盘后估值家数 %s', async (count) => {
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
+      account: { ...TERMINAL_ACCOUNT, total_assets: '2100', post_close_snapshot_holdings: count } })));
+    renderTerminal();
+    const strip = await screen.findByTestId('account-strip');
+    const asset = within(strip).getByText('总资产').parentElement;
+    expect(asset).toHaveTextContent('2,100');
+    if (count === null) expect(asset).not.toHaveTextContent('盘后快照');
+    else expect(asset).toHaveTextContent(`${count} 只持仓按盘后快照估值`);
   });
 
   it.each([['trade_balance', '按成交末余额参考'], ['snapshot_balance', '按快照余额参考']])('注明余额来源 %s', async (basis, label) => {

@@ -11,6 +11,7 @@ import { DAILY_REPORT_LIST, DAILY_REPORTS, PREV_REPORT_DATE, REPORT_DATE } from 
 import { server } from '../mocks/server';
 import { PENDING_ROUTE } from './dailyReportRoutes';
 import { settled } from '../test/timing';
+import { fmtTime } from '../lib/format';
 
 // 页面模块的冷加载放在等待窗口之外（评审 b23401a N8）
 beforeAll(() => preloadRoutes(routes), 30_000);
@@ -52,6 +53,7 @@ describe('T-F13 盘后日报', () => {
     renderAt(`/daily-reports/${REPORT_DATE}`);
     const acct = await screen.findByTestId('report-account');
     expect(within(acct).getByTestId('report-rec').textContent).toBe(`存在差异 · ${cur.reconciliation.diff_count} 处差异（重要 ${cur.reconciliation.important_count}）`);
+    expect(acct).toHaveTextContent(`估值取自 ${REPORT_DATE} 日报（${fmtTime(cur.generated_at)} 生成）`);
     expect(acct.textContent).toContain('对账于');
     expect(within(acct).getByRole('link', { name: '查看对账 ›' }).getAttribute('href')).toBe(`/portfolio?tab=reconciliation&account_id=${cur.account_id}`);
     expect(acct.textContent).toContain('（模板参数，不是指令）');

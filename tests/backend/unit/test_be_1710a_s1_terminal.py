@@ -326,11 +326,12 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
         payload={"endpoint": "mairui.ssjy_all"},
     ))
 
-    def quote_row():
+    def quote_row(expected_count):
         body = api_get(rows, business_config, "/terminal")
+        assert body["account"]["post_close_snapshot_holdings"] == expected_count
         return next(row for row in body["rows"] if row["security_code"] == CODE)
 
-    pending = quote_row()
+    pending = quote_row(1)
     assert pending["data_status"] == "stale"
     assert pending["quote"].get("closing_snapshot_at") == pending["quote"]["t"]
     assert dt.datetime.fromisoformat(pending["quote"]["t"]) == stamp
@@ -341,7 +342,7 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
             pg_insert(trading_calendar).values(date=next_day, is_open=True).on_conflict_do_nothing()
         )
         clock.now = slice1.at(next_day, "08:00")
-        expired = quote_row()
+        expired = quote_row(1)
         assert expired["data_status"] == "stale"
         assert expired["quote"]["t"] == pending["quote"]["t"]
         assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]
@@ -350,7 +351,7 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
         rows.conn.execute(update(daily_bars).where(
             daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
         ).values(fetched_at=clock.now))
-        formal = quote_row()
+        formal = quote_row(0)
         assert formal["data_status"] == "fresh"
         assert Decimal(formal["quote"]["price"]) == EARLY_PRICE
         assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
