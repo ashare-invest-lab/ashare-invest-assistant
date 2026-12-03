@@ -43,6 +43,22 @@ describe('本机历史行情', () => {
     expect(screen.getByText('当日不在北交所本地名单内')).toBeTruthy();
     expect(screen.getAllByText('—')).toHaveLength(4);
   });
+  it('当天在名单内时区分整段无记录和个别日期缺价', () => {
+    const files = {
+      '920999.BJ': { sha256: hash, days: [0, 1] },
+      '920998.BJ': { sha256: hash, days: [1] },
+    };
+    render(<LocalHistory initialBook={parsePrices({ ...v2, bj: { ...origin, files } })} />);
+    const input = screen.getByLabelText('证券代码');
+    fireEvent.change(input, { target: { value: '920998' } });
+    expect(screen.getByText('该证券在本次价格包中没有通过校验的记录')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+    fireEvent.click(screen.getByText('上一日'));
+    expect(screen.getByText('当日不在北交所本地名单内')).toBeTruthy();
+    fireEvent.change(input, { target: { value: '920999' } });
+    expect(screen.getByText('当日缺少有效价格')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+  });
   it('北交所拒绝未附来源、跨日、降版、旧代码或夹带量额', () => {
     for (const change of [
       { schema: fixture.schema }, { bj: null }, { bj: { ...origin, base_sha256: '' } },

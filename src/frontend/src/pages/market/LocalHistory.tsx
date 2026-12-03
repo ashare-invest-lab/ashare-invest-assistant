@@ -88,7 +88,8 @@ function Explore({ book, offline }: { book: PriceBook; offline: boolean }) {
         <div className="lh-picked">
           <strong>{code}</strong><span>{dates[selected]}</span>
           {!bar && <b>{bjSource && !bjSource.days.has(selected)
-            ? '当日不在北交所本地名单内' : '当日缺少有效价格'}</b>}
+            ? '当日不在北交所本地名单内'
+            : bjSource && !rows.size ? '该证券在本次价格包中没有通过校验的记录' : '当日缺少有效价格'}</b>}
         </div>
         <dl aria-live={cursor === null ? 'polite' : 'off'}>
           {['收盘', '开盘', '最高', '最低'].map((title, k) =>
