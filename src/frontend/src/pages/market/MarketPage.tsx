@@ -2,6 +2,7 @@ import { labelOf } from '../../lib/explanations';
 import { useState } from 'react';
 import { Button, Segmented, Table, Tag } from 'antd';
 import { LocalHistory } from './LocalHistory';
+import { PublicDailyReference } from './PublicDailyReference';
 import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router';
 import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
@@ -15,17 +16,19 @@ import { MarketBasis } from './MarketBasis';
 
 /** /market 市场概览（plan §2.3 能力 1 / §2.4）：指数、涨跌家数与涨跌停、regime 与参考仓位区间、两市成交额、板块资金 */
 export function MarketPage() {
-  const [local, setLocal] = useState(false);
+  const [local, setLocal] = useState<'file' | 'registered' | null>(null);
   if (local) return <div className="page-scroll">
-    <LocalHistory back={() => setLocal(false)} />
+    {local === 'file' ? <LocalHistory back={() => setLocal(null)} />
+      : <PublicDailyReference back={() => setLocal(null)} />}
   </div>;
-  return <LiveMarket openLocal={() => setLocal(true)} />;
+  return <LiveMarket openLocal={setLocal} />;
 }
 
-function LiveMarket({ openLocal }: { openLocal: () => void }) {
+function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') => void }) {
   const q = useMarketOverview();
   const [picked, setPicked] = useState<string | null>(null);
-  const history = <Button onClick={openLocal}>本机历史行情</Button>;
+  const history = <><Button onClick={() => openLocal('file')}>本机历史行情</Button>
+    <Button onClick={() => openLocal('registered')}>已登记日线</Button></>;
   if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading />{history}</div>;
   if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} />{history}</div>;
   const m = q.data;

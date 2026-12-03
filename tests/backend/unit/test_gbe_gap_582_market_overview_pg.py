@@ -707,3 +707,68 @@ def test_report_and_market_share_one_verified_direction_sample(
     assert sparse.breadth is None and sparse.basis.trading is None
     assert "均缺少可核实的成交方向" in sparse.summary[1].text
     assert "盘后观察" not in sparse.summary[1].text
+
+
+def test_registered_day_reference_requires_current_public_raw_stock_evidence(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.main import create_app
+
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    app = create_app(Settings(app_env="test", database_url=None, redis_url=None, _env_file=None))
+    app.dependency_overrides[deps.get_engine] = lambda: pg_engine.execution_options(
+        postgresql_readonly=True
+    )
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=uuid4())
+    stamp = dt.datetime(2002, 1, 4, 9, tzinfo=dt.UTC)
+    day = dt.date(2002, 1, 3)
+    base = {
+        "code": STOCK, "trade_date": day, "adj_type": "none", "source": "tdx_local",
+        "fetched_at": stamp, "open": "5.0501", "high": "5.1502",
+        "low": "4.9503", "close": "5.1204",
+    }
+    with pg_engine.begin() as conn:
+        seed_security(conn, STOCK, "stock")
+        conn.execute(insert(daily_bars).values(**base))
+    with TestClient(app) as client:
+        path = "/api/v1/market/local-daily-reference"
+        params = {"code": STOCK, "day": day.isoformat()}
+        response = client.get(path, params=params)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        ref = response.json()["reference"]
+        assert (ref["open"], ref["high"], ref["low"], ref["close"]) == (
+            "5.0501",
+            "5.1502",
+            "4.9503",
+            "5.1204",
+        )
+        assert ref["source"] == "tdx_local"
+        assert ref["adj_type"] == "none"
+        assert dt.datetime.fromisoformat(ref["first_registered_at"]) == stamp
+        for change in ({"day": "2002-01-02"}, {"code": "999994.SZ"}):
+            assert client.get(path, params=params | change).json()["reference"] is None
+        for query in (
+            params | {"as_of": "2002-01-03"},
+            params | {"code": "999993.BJ"},
+            [*params.items(), ("code", STOCK)],
+        ):
+            assert client.get(path, params=query).status_code == 400
+        for change in (
+            {"source_licence_id": uuid4()},
+            {"source": "mairui"},
+            {"adj_type": "hfq"},
+            {"fetched_at": dt.datetime(2099, 1, 1, tzinfo=dt.UTC)},
+            {"open": None},
+            {"low": "5.1000"},
+            {"open": "0"},
+        ):
+            with pg_engine.begin() as conn:
+                conn.execute(
+                    daily_bars.update().values(**(base | {"source_licence_id": None} | change))
+                )
+            assert client.get(path, params=params).json() == {
+                "code": STOCK,
+                "trade_date": day.isoformat(),
+                "reference": None,
+            }
