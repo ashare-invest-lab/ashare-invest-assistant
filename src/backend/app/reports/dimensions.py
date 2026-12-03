@@ -273,6 +273,15 @@ def scalar(
     conn: Connection, data: dict[str, Any], key: str
 ) -> tuple[Any, str | None, dt.datetime | None, list[dict[str, str]], dict[str, Any]]:
     cutoff, day, registry = data["cutoff"], data["day"], data["registry"]
+    # Neither accepted snapshot supplies verifiable daily price-limit evidence.
+    # A scalar, its self-declared basis and catalog metadata cannot establish it.
+    if key == "f.limit_up_count_20d":
+        issue = "近20个交易日的有效日线和逐日涨停价尚未核实，无法统计收盘涨停次数"
+        return None, None, None, [missing(key, issue)], {}
+    if key in {"f.is_limit_up_close", "f.is_limit_down_close"}:
+        side = "涨停" if key == "f.is_limit_up_close" else "跌停"
+        issue = f"当日收盘价与适用的{side}价尚未核对，无法确认收盘是否{side}"
+        return None, None, None, [missing(key, issue)], {}
     if key in {"f.main_net_20d", "f.ind_rs20", "f.sw_l1", "f.ann_risk_count_10d"}:
         # These producers/identity/unit/frozen receipts are not supplied by a bare
         # value; do not silently turn a raw scalar into a validated F21/F23 result.
@@ -305,15 +314,10 @@ def scalar(
     if key in {"f.market_regime", "f.market_regime_idx"}:
         if value not in {v.value for v in MarketRegime}:
             raise ValueError("invalid_regime_enum")
-    elif key in {"f.is_limit_up_close", "f.is_limit_down_close"}:
-        if type(value) is not bool:
-            raise ValueError("invalid_boolean_feature")
     else:
         number = Decimal(str(value))
         if not number.is_finite():
             raise ValueError("invalid_numeric_feature")
-        if key == "f.limit_up_count_20d" and (number < 0 or number != number.to_integral_value()):
-            raise ValueError("invalid_count_feature")
     gaps = [missing(key, "source_verification_pending")] if basis.get("verify_pending") else []
     if row.get("data_status") == "stale":
         gaps.append(missing(key, "upstream_marked_stale"))
