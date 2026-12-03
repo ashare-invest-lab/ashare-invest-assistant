@@ -1,8 +1,15 @@
 """Full history runs through the real daily outbox, shared egress and an isolated PG."""
 
 import datetime as dt
+import json
+import os
 import socket
+import stat
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from functools import partial
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +19,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import egress
+from app.ingest import daily_reference_audit as reference
 from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
 from app.ingest.daily_bars_plan import DailyBarsPlanError
 from app.marketdata.daily_bars_outbox import enqueue
@@ -112,6 +120,288 @@ def ledger(w):
 def saved(w):
     with w.engine.connect() as conn:
         return set(conn.execute(select(daily_bars.c.code, daily_bars.c.trade_date)))
+
+
+@pytest.fixture
+def local_cell(market, monkeypatch):
+    w = market
+    folder = w.root / "audit"
+    folder.mkdir(mode=0o700)
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    with w.engine.begin() as conn:
+        conn.execute(insert(daily_bars).values(code=CODES[0], trade_date=DAYS[0], adj_type="none",
+                     open=8, high=8, low=8, close=8, volume=100, amount=800, source="tdx_local"))
+    return w, folder
+
+
+def test_audit_boot_concurrent_and_restart(tmp_path, monkeypatch):
+    parent = tmp_path / "state"
+    parent.mkdir(mode=0o700)
+    folder = parent / "daily-bars-reconcile"
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    gate = Barrier(2)
+    mkdir = os.mkdir
+
+    def simultaneous(name, mode, *, dir_fd):
+        gate.wait(timeout=5)
+        return mkdir(name, mode, dir_fd=dir_fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "mkdir", simultaneous)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(reference.prepare_audit_directory) for _ in range(2)]
+            assert all(f.result() for f in futures)
+    before = folder.stat()
+    assert stat.S_IMODE(before.st_mode) == 0o700 and before.st_uid == os.geteuid()
+    evidence = folder / "existing"
+    evidence.write_bytes(b"prior receipt")
+    assert reference.prepare_audit_directory()
+    assert os.path.samestat(folder.stat(), before) and evidence.read_bytes() == b"prior receipt"
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_parent", "parent_mode", "child_mode", "parent_link", "child_link",
+    "ancestor_link", "other_uid", "file",
+])
+def test_audit_boot_refuses_untrusted_path(tmp_path, monkeypatch, fault):
+    parent = tmp_path / "state"
+    target = tmp_path / "untouched"
+    target.mkdir(mode=0o700)
+    folder = parent / "daily-bars-reconcile"
+    if fault == "parent_link":
+        parent.symlink_to(target, target_is_directory=True)
+    elif fault != "missing_parent":
+        parent.mkdir(mode=0o700)
+    if fault == "parent_mode":
+        parent.chmod(0o750)
+    elif fault == "child_mode":
+        folder.mkdir(mode=0o755)
+    elif fault == "child_link":
+        folder.symlink_to(target, target_is_directory=True)
+    elif fault == "ancestor_link":
+        alias = tmp_path / "alias"
+        alias.symlink_to(tmp_path, target_is_directory=True)
+        folder = alias / "state" / folder.name
+    elif fault == "other_uid":
+        different_uid = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: different_uid)
+    elif fault == "file":
+        folder.write_bytes(b"prior")
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    assert not reference.prepare_audit_directory()
+    assert not list(target.iterdir())
+    if fault == "child_mode":
+        assert stat.S_IMODE(folder.stat().st_mode) == 0o755
+    elif fault == "file":
+        assert folder.read_bytes() == b"prior"
+    elif fault != "child_link":
+        assert not folder.exists()
+
+
+def test_audit_boot_rejects_replacement_during_sync(tmp_path, monkeypatch):
+    folder = tmp_path / "daily-bars-reconcile"
+    monkeypatch.setattr(reference, "AUDIT_DIR", folder)
+    sync = os.fsync
+
+    def swap(fd):
+        folder.rename(tmp_path / "moved")
+        folder.mkdir(mode=0o700)
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", swap)
+    assert not reference.prepare_audit_directory()
+    assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("unsafe_parent", [False, True])
+def test_worker_boot_readies_only_trusted_local_replacements(local_cell, monkeypatch, unsafe_parent):
+    from app import config
+    from app.workers import ingest as worker
+
+    w, folder = local_cell
+    folder.rmdir()
+    if unsafe_parent:
+        w.root.chmod(0o750)
+    # Socket guarding and core bootstrap are exercised separately; keep this process's fixture core.
+    monkeypatch.setattr(worker._netguard, "install", lambda: None)
+    monkeypatch.setattr(worker, "bootstrap_ingest_core", lambda _: w.engine)
+    settings = config.get_settings().model_copy(update={"daily_bars_source": "mairui"})
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    loops = []
+    monkeypatch.setattr(worker, "run", lambda name, **kw: loops.append(name) or 0)
+    assert worker.main() == 0 and loops == ["ingest"]
+    assert folder.is_dir() == (not unsafe_parent)
+    assert queue(w, days=DAYS[:1], codes=CODES[:2]) == (2, 2, 2)
+    tick(w)
+    tick(w)
+    assert sorted(call[0] for call in w.calls) == list(CODES[1:2] if unsafe_parent else CODES[:2])
+    assert cell_source(w)[0] == ("tdx_local" if unsafe_parent else "mairui")
+
+
+def cell_source(w):
+    with w.engine.connect() as conn:
+        return conn.execute(select(daily_bars.c.source, daily_bars.c.source_licence_id,
+                                   daily_bars.c.close).where(daily_bars.c.code == CODES[0])).one()
+
+
+def test_local_day_replaced_once_and_audited(local_cell):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    assert tick(w) == 1
+    events = [json.loads(line) for line in next(folder.glob("*.jsonl")).read_text().splitlines()]
+    assert events[0]["kind"] == "replaced_tdx_local"
+    assert events[-1]["kind"] == "replace_result" and events[-1]["value"] == "committed"
+    assert len({event["replacement_id"] for event in events}) == 1
+    assert cell_source(w) == ("mairui", w.grant.licence_id, 10)
+    assert ledger(w)[0].stats["replaced"] == 1 and ledger(w)[0].stats["inserted"] == 0
+    assert queue(w, days=DAYS[:1]) == (0, 0, 0)
+    assert len(w.calls) == 1
+
+
+@pytest.mark.parametrize("fault", [
+    "missing_dir", "before_update", "before_commit", "after_commit", "wrong_grant",
+    "changed_after_send",
+])
+def test_local_day_audit_failures_preserve_evidence(local_cell, monkeypatch, fault):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    if fault == "missing_dir":
+        folder.rmdir()
+    elif fault == "wrong_grant":
+        w.grant = replace(w.grant, licence_id=uuid.UUID(int=99))
+    elif fault == "changed_after_send":
+        send = egress.mairui_get
+
+        def change_grant(**options):
+            result = send(**options)
+            w.grant = replace(w.grant, licence_id=uuid.UUID(int=99))
+            return result
+        monkeypatch.setattr(egress, "mairui_get", change_grant)
+    elif fault == "before_commit":
+        store = reference.DailyReferenceAudit.store
+
+        def rollback_after_update(self, *args):
+            assert store(self, *args).replaced == 1
+            raise DailyBarsPlanError("fixture_rollback")
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "store", rollback_after_update)
+    else:
+        original = reference.DailyReferenceAudit.append
+
+        def failing(self, event):
+            if event and (event["kind"] == "replace_result") == (fault == "after_commit"):
+                raise DailyBarsPlanError(reference.UNAVAILABLE)
+            original(self, event)
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "append", failing)
+    tick(w)
+    if fault == "after_commit":
+        assert cell_source(w) == ("mairui", w.grant.licence_id, 10)
+        assert ledger(w)[0].error_code == reference.UNCONFIRMED
+        assert "committed" not in next(folder.glob("*.jsonl")).read_text()
+    else:
+        assert cell_source(w) == ("tdx_local", None, 8)
+    if fault == "before_commit":
+        assert "rolled_back" in next(folder.glob("*.jsonl")).read_text()
+    assert ledger(w)[0].status != "done"
+    assert len(w.calls) == int(fault not in ("missing_dir", "wrong_grant"))
+    assert tick(w) == 0
+
+
+def test_missing_audit_directory_still_allows_independent_empty_cell(local_cell):
+    w, folder = local_cell
+    folder.rmdir()
+    assert queue(w, days=DAYS[:1], codes=CODES[:2]) == (2, 2, 2)
+    tick(w)
+    tick(w)
+    assert [call[0] for call in w.calls] == [CODES[1]]
+    assert cell_source(w) == ("tdx_local", None, 8)
+
+
+@pytest.mark.parametrize("page_size", [1, 2])
+def test_two_dates_explain_local_and_same_page_gaps(local_cell, page_size):
+    w, folder = local_cell
+    folder.rmdir()
+    assert queue(w, days=DAYS[:2], page=page_size) == (2, 3 - page_size, 3 - page_size)
+    for _ in range(3):
+        tick(w)
+    rows = ledger(w)
+    failed, = [r for r in rows if r.status == "failed"]
+    details = {x["trade_date"]: x["missing_reason"] for x in failed.stats["target_results"]}
+    expected = {DAYS[0].isoformat(): reference.UNAVAILABLE}
+    if page_size == 2:
+        expected[DAYS[1].isoformat()] = reference.PAGE_HELD
+        assert w.calls == []
+        assert failed.stats["reserved"] == failed.stats["settled"] == 0
+    else:
+        assert w.calls == [(CODES[0], DAYS[1], DAYS[1])]
+        assert len([r for r in rows if r.status == "done"]) == 1
+    assert details == expected
+    assert failed.stats["missing"] == len(expected)
+    assert set(failed.stats["missing_dates"]) == set(expected)
+
+
+@pytest.mark.parametrize("commit_outcome", ["server_reject", "lost_before", "lost_after"])
+def test_commit_boundary_only_records_definite_rollback(local_cell, monkeypatch, commit_outcome):
+    w, folder = local_cell
+    assert queue(w, days=DAYS[:1]) == (1, 1, 1)
+    if commit_outcome == "server_reject":
+        with w.engine.begin() as conn:
+            conn.exec_driver_sql("""CREATE FUNCTION reject_fixture_commit() RETURNS trigger
+                LANGUAGE plpgsql AS $$ BEGIN
+                IF NEW.error_code='daily_bars_reconcile_unconfirmed' THEN
+                    RAISE EXCEPTION 'deferred test constraint'; END IF; RETURN NULL; END $$""")
+            conn.exec_driver_sql("""CREATE CONSTRAINT TRIGGER fixture_reject AFTER UPDATE
+                ON app.daily_bars_outbox DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                EXECUTE FUNCTION reject_fixture_commit()""")
+    else:
+        target = None
+        store = reference.DailyReferenceAudit.store
+        commit = w.engine.dialect.do_commit
+
+        def remember_connection(self, conn, *args):
+            nonlocal target
+            result = store(self, conn, *args)
+            assert result.replaced == 1
+            target = conn.connection
+            return result
+
+        def lose_acknowledgement(connection):
+            nonlocal target
+            if connection is not target:
+                return commit(connection)
+            target = None
+            if commit_outcome == "lost_after":
+                commit(connection)
+            else:
+                connection.rollback()
+            raise ConnectionError("synthetic acknowledgement lost")
+
+        monkeypatch.setattr(reference.DailyReferenceAudit, "store", remember_connection)
+        monkeypatch.setattr(w.engine.dialect, "do_commit", lose_acknowledgement)
+    tick(w)
+    events = [json.loads(x) for x in next(folder.glob("*.jsonl")).read_text().splitlines()]
+    assert events[0]["kind"] == "replaced_tdx_local"
+    outcomes = [e["value"] for e in events if e["kind"] == "replace_result"]
+    row, = ledger(w)
+    assert row.status == "failed"
+    if commit_outcome == "server_reject":
+        assert outcomes == ["rolled_back"] and row.error_code == reference.COMMIT_REJECTED
+    else:
+        assert outcomes == [] and row.error_code == reference.UNCONFIRMED
+    assert cell_source(w)[0] == ("mairui" if commit_outcome == "lost_after" else "tdx_local")
+    assert tick(w) == 0 and len(w.calls) == 1
+
+
+@pytest.mark.parametrize("columns", [
+    {"source_licence_id": uuid.UUID(int=90)}, {"source": "fake"}, {"low": None},
+])
+def test_occupied_nonpublic_key_is_preserved(local_cell, columns):
+    w, _ = local_cell
+    with w.engine.begin() as conn:
+        conn.execute(update(daily_bars).values(**columns))
+    assert queue(w, days=DAYS[:1]) == (0, 0, 0)
+    assert tick(w) == 0 and not w.calls
 
 
 def test_protected_window_and_stop_hold_until_normal_send(market):
