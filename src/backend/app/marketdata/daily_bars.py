@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import TYPE_CHECKING, Final, Protocol
 
-from sqlalchemy import column, func, insert, select, tuple_, update, values
+from sqlalchemy import column, delete, func, insert, select, tuple_, update, values
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection
 
@@ -173,6 +173,7 @@ class UpsertStats:
     _hfq_closes: tuple[Decimal | None, Decimal | None] = field(
         default=(None, None), repr=False, compare=False
     )
+    withdrawn: int = 0
 
     def reconcile_after_transaction(self, *, committed: bool) -> None:
         """事务拥有者在提交成功或回滚后调用；不能把 UPDATE 成功当成提交成功。"""
@@ -442,6 +443,7 @@ def upsert_daily_bars(
     local_reference_only: bool = False,
     source_licence_update: SourceLicenceUpdate | None = None,
     hfq_bar: DailyBar | None = None,
+    withdraw_local: bool = False,
 ) -> UpsertStats:
     """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
@@ -459,6 +461,32 @@ def upsert_daily_bars(
         raise TypeError("source must be a non-empty str")
     if licence_id is not None and not isinstance(licence_id, uuid.UUID):
         raise TypeError("licence_id must be uuid.UUID or None")
+
+    if withdraw_local:
+        if (
+            source != TDX_LOCAL_SOURCE or licence_id is not None or fetched_at is None
+            or fetched_at.utcoffset() is None or result is None or hfq_bar is not None
+            or reconcile_sink is not None or source_licence_update is not None
+            or local_reference_only
+        ):
+            raise ValueError("local_withdrawal_scope")
+        b = daily_bars.c
+        withdrawn = 0
+        for offset in range(0, len(result.bars), UPSERT_BATCH_ROWS):
+            group = result.bars[offset:offset + UPSERT_BATCH_ROWS]
+            keys = [(r.code, r.trade_date, r.open, r.high, r.low, r.close, r.volume, r.amount)
+                    for r in group]
+            if any(r.adj_type != "none" or r.pre_close is not None
+                   or r.is_suspended is not None for r in group):
+                raise ValueError("local_withdrawal_scope")
+            withdrawn += len(conn.execute(
+                delete(daily_bars).where(
+                    replaceable_local_day(), b.fetched_at == fetched_at,
+                    tuple_(b.code, b.trade_date, b.open, b.high, b.low, b.close,
+                           b.volume, b.amount).in_(keys),
+                ).returning(b.code)
+            ).all())
+        return UpsertStats(0, 0, 0, (), withdrawn=withdrawn)
 
     if hfq_bar is not None:
         if (
