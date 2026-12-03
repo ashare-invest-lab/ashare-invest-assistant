@@ -392,12 +392,18 @@ def test_heartbeat_default_false_preserves_generic_policy(wl_service, monkeypatc
     """Control: watchlist_daily_queue_isolation=False keeps original generic heartbeat policy."""
     w = wl_service
     settings, sent = wire_heartbeat(w, monkeypatch, isolated=False)
+    assert add(w) == 201
     with w.engine.begin() as conn:
         expired_id = seed_outbox_row(
             conn, user_id=OWNER, licence_id=LICENCE, trade_date=DAYS[0],
             created_at=NOW - dt.timedelta(days=5),
             idempotency_key=f"{OWNER}:{DAYS[0]}:1:backfill:0:universe=listed_sh_sz",
         )
+        stop, halt = w.root / "STOP", w.root / "listed-halt"
+        assert history.scan(conn, NOW, grant_reader=None, stop=stop, halt=halt, paused=lambda: False) == 1
+    # A second member with no intent yet: a scan on the generic path would add one for it.
+    assert w.api.post("/watchlist", json={"security_code": CODES[1]}).status_code == 201
+    worker.write_heartbeat(settings, maintenance=True)
     worker.write_heartbeat(settings, maintenance=True)
     assert sent == []
     with w.engine.connect() as conn:
@@ -405,6 +411,8 @@ def test_heartbeat_default_false_preserves_generic_policy(wl_service, monkeypatc
             select(outbox.c.status, outbox.c.error_code).where(outbox.c.id == expired_id)
         ).one()
         assert row == ("failed", "daily_bars_batch_expired")
+        # No intent was created for the new member, and the existing one was not consumed.
+        assert sorted(conn.scalars(select(outbox.c.status))) == ["failed", "pending"]
 
 
 def test_direct_authorized_set_isolation_and_fail_closed_edges(
