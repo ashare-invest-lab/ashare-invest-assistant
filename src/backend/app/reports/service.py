@@ -605,6 +605,17 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             "data_as_of": observation.earliest, "fetched_at": observation.fetched,
             "epistemic_type": "fact",
         })
+        sample_ref = "market:post_close_trade_sample"
+        body["market"]["summary"].append({
+            "text": observation.trade_summary(), "expr": None, "evidence_ids": [sample_ref],
+        })
+        body["evidence"].append({
+            "id": sample_ref, "key": "market.post_close_trade_sample",
+            "value": observation.trading, "unit": "只", "provider": "mairui",
+            "endpoint": market_overview.FULL_MARKET_ENDPOINT,
+            "data_as_of": observation.earliest, "fetched_at": observation.fetched,
+            "epistemic_type": "fact",
+        })
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
         "analysis": own_analysis,

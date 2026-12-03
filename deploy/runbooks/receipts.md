@@ -69,3 +69,19 @@ deploy/scripts/compose.sh run --rm --no-deps -T worker sh -c 'python -m app.cli.
 ```
 
 不要把该 profile 写进默认 `up.sh` / `AIA_PROFILE=dev|live`。worker 上的每日交易所同步与 SMTP、api/worker 直调 LLM 均未放开出网。
+
+## 沪深个人盘后 1 分钟例行
+
+`ingest` 使用原只读回执卷的 `/run/aia/receipts/personal-minute-close.json`。缺文件时默认关闭。交易日上海时间 17:50（含）至 17:58（不含）每个维护 tick 最多一次，P1，原共享出口与每证限流继续生效。开市、已上市、获准用户、有效证书、本人未归档账户持仓或有效自选会在发出前再次确认。已证收盘停牌或本人该许可已有 240 个页面可用连续分钟时跳过；公开离线参考和他人许可不抵个人缺口。
+
+回执须由维护方在原受保护目录提供 root 属主的 0444 普通文件。支持字段如下。没有可信的端点权限、总额度规则和预留预算时保持关闭。
+
+| 字段 | 要求 |
+|---|---|
+| `kind`、`endpoint` | 严格等于 `personal.close.minute`、`mairui.hsstock.today.1m` |
+| `user_id`、`licence_id` | 同一获准用户与其有效许可的 UUID |
+| `not_before`、`expires_at` | 含时区的授权起止，右端不含 |
+| `quota_basis`、`quota_reference` | 本阶段只接受已核实的 `rate_only`，并要求维护方填写该许可证对此端点和额度规则的可追溯依据 |
+| `max_calls_per_licence_day` | 正整数，同证当天此例行批准使用的总请求数；更换回执不会清空已耗预算 |
+
+`ops.ingest_request_log` 的 requester 为 `personal.close.minute`。每次行在真正发送之前持久预占，未知回执保持 queued。已知响应先写 HTTP 状态，再将分钟写入与结案放在同一事务。未决、授权/上游失败维持保护；部分有效分钟保留，可以由原页面读取。当日持久例行日线在排队、执行、硬停或存在未决出站结果时，分钟在选中及实际发送前均让行；日线结清后同窗后续维护 tick 可继续。每业务格当天不会自动重发，跨日不会追发前一交易日。此例行去重约束范围是同一自然业务，手动 CLI 仍为单独授权入口，不应在同交易日对同一许可标的重复发起。供应商定稿仍待验证，09:30 竞价单独落表，连续分钟保留真实抓取时间与 `is_final=false`。此例行不构成日线、报告或盘中快照的启动依赖。

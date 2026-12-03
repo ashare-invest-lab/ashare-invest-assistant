@@ -600,3 +600,110 @@ def test_daily_report_freezes_only_owned_after_close_quotes(
             paused_until=cutoff + dt.timedelta(days=1),
         ))
     assert not run(cutoff)["market"]["summary"]
+
+
+def test_report_and_market_share_one_verified_direction_sample(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from sqlalchemy import select
+
+    from app.api.v1.daily_reports import detail
+    from app.db.tables.market import trading_calendar
+    from app.db.tables.reviews import data_snapshots
+    from app.reports.models import DailyReport
+    from app.reports.service import daily_reports, latest
+    from app.workers import daily, jobs
+
+    day = NOW.date()
+    quote_at = NOW.replace(hour=7)
+    request = quote_at + dt.timedelta(minutes=5)
+    finish = request + dt.timedelta(seconds=1)
+    cutoff = NOW.replace(hour=9, minute=30)
+    clock = MarketClock(trade_date=day, session=MarketSession.CLOSED)
+    batch = uuid4()
+    with pg_engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=day, is_open=True))
+        owner, licence = seed_owner(conn)
+        peer, _ = seed_owner(conn)
+        conn.execute(users.update().values(created_at=NOW, reviewed_at=NOW))
+        conn.execute(user_data_licences.update().values(created_at=NOW, status_changed_at=NOW))
+        conn.execute(insert(ingest_request_log).values(
+            id=batch, licence_id=licence, requester="market.close", requested_at=request,
+            priority="P0", endpoint_key="mairui.ssjy_all", status="done",
+            finished_at=finish, http_status=200,
+        ))
+        for code, change, volume in (
+            ("999991.SH", 1, 100), ("999992.SZ", -1, 100), ("999993.SH", 0, 100),
+            ("999994.SZ", 0, 0), ("999995.SH", None, 100), ("920991.BJ", 1, 100),
+        ):
+            seed_security(conn, code, "stock")
+            conn.execute(insert(quotes_snapshot).values(
+                code=code, ts=quote_at, fetched_at=request, batch_id=batch, price=10,
+                pct_change=change, volume=volume, amount=volume * 10,
+                source="mairui", source_licence_id=licence,
+                payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": "1"},
+            ))
+        seed_security(conn, "999996.SZ", "stock")
+        conn.execute(securities.update().values(updated_at=NOW, master_as_of=NOW, list_date=day))
+
+    with monkeypatch.context() as patch:
+        live = read_three_entries(pg_engine, owner, patch, tmp_path, now=finish, clock=clock)
+    assert (live.basis.eligible, live.basis.observed, live.basis.trading) == (6, 5, 3)
+    assert (live.breadth.up, live.breadth.flat, live.breadth.down) == (1, 1, 1)
+    assert live.intraday_observation.trading == 4  # Includes the separately scoped BJ row.
+    monkeypatch.setattr(jobs, "_engine", lambda _: pg_engine)
+
+    def generate(user: UUID, when: dt.datetime) -> DailyReport:
+        monkeypatch.setattr(daily, "_phase_now", lambda: when)
+        assert daily.report_task(SimpleNamespace(), str(day), str(user)) == 1
+        return DailyReport.model_validate(detail(day, SimpleNamespace(user_id=user), pg_engine))
+
+    assert not generate(peer, cutoff).market.summary
+    assert not generate(owner, finish - dt.timedelta(microseconds=1)).market.summary
+    with pg_engine.connect() as conn:
+        original = latest(conn, owner, day)
+    report = generate(owner, cutoff)
+    market = report.market
+    assert market.breadth is market.regime is None and report.stocks == []
+    assert (market.basis.observed, market.basis.trading, market.basis.missing) == (5, 3, 1)
+    note = market.summary[1]
+    assert "盘后观察（沪深）：可证成交样本 3 只，上涨 1 只、平盘 1 只、下跌 1 只" in note.text
+    assert "2 只已核价股票缺少成交方向佐证" in note.text
+    evidence, = [item for item in report.evidence if item.id in note.evidence_ids]
+    assert (evidence.value, evidence.endpoint, evidence.data_as_of, evidence.fetched_at) == (
+        3, "mairui.ssjy_all", quote_at, request,
+    )
+    assert generate(owner, cutoff) == report
+    with pg_engine.begin() as conn:
+        priced_archive = latest(conn, owner, day)
+        snap = conn.execute(
+            select(data_snapshots).where(data_snapshots.c.id == market.basis.snapshot_id)
+        ).one()
+        assert snap.items["batch_id"] == str(batch) and snap.licence_id == licence
+        sample = snap.items["eligibility_evidence"][0]
+        assert sample["trade_sample"] == {
+            "verified": 3, "up": 1, "flat": 1, "down": 1, "quoted_without_direction": 2,
+        }
+        # Same row, price, timestamp and direction. The new amount is still
+        # a different input to the trade proof and must have a distinct identity.
+        selected = quotes_snapshot.update().where(quotes_snapshot.c.code == "999991.SH")
+        conn.execute(selected.values(amount=1100))
+    amended = generate(owner, cutoff).market
+    assert amended.summary == market.summary
+    assert amended.basis.snapshot_id != market.basis.snapshot_id
+    with pg_engine.begin() as conn:
+        conn.execute(selected.values(volume=0))
+    changed = generate(owner, cutoff).market
+    assert changed.basis.snapshot_id != market.basis.snapshot_id
+    assert changed.basis.trading == 2
+    assert "上涨 0 只、平盘 1 只、下跌 1 只" in changed.summary[1].text
+    with pg_engine.begin() as conn:
+        for archived in (original, priced_archive):
+            assert conn.execute(
+                select(daily_reports).where(daily_reports.c.id == archived.id)
+            ).one() == archived
+        conn.execute(quotes_snapshot.update().values(amount=None))
+    sparse = generate(owner, cutoff).market
+    assert sparse.breadth is None and sparse.basis.trading is None
+    assert "均缺少可核实的成交方向" in sparse.summary[1].text
+    assert "盘后观察" not in sparse.summary[1].text
