@@ -1,5 +1,7 @@
 # 麦蕊缺口接口接入方案（A-MAIRUI-GAP-INTEGRATION-PLAN，首交 r1）
 
+市场页和盘后日报按字段、时点与分母验收，见[市场概览六组数据与盘后日报](MARKET-OVERVIEW-SOURCES.md)。
+
 - 角色：架构师；首交 2026-12-01 MST（= 12-02 北京）；单号 A-MAIRUI-GAP-INTEGRATION-PLAN；依据用户 t1151、t1152，总管理员 t1153。
 - 本文只读公开文档和仓库代码：**零次访问 `api.mairuiapi.com` / `pro.mairuiapi.com`**，不带任何证书。文中参数都写了出处；没有出处的一律标「未验证」，由运维席用真实请求核实（第 7 节）。
 - 代码基线：`origin/main@7cc2c1fb`（含 #639 合入 `394f8cda`）。全接口审计报告以 `394f8cda` 为基线，两者之间只多了 #608 合入，不涉及麦蕊端点。
