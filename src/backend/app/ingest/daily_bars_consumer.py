@@ -1200,21 +1200,24 @@ def wake_delayed(
     clock: fetcher.Clock = lambda: dt.datetime.now(dt.UTC),
     stop: Path = LISTS_STOP,
     halt: Path = fetcher.HALT,
+    routine_only: bool = False,
 ) -> None:
     """Rebuild stable Redis wakeups from durable DB intents, without receipt or HTTP."""
     if all(batch_budget(kind).kind == "unset" for kind in ("daily", "backfill")):
         return
     if stop.exists():
         return
+    today = fetcher._stamp(clock).astimezone(BEIJING).date() if routine_only else None
     with engine.connect() as conn:
+        pending_filter = (
+            (outbox.c.status == "pending")
+            & (outbox.c.batch_kind == "daily")
+            & (outbox.c.trade_date == today)
+            if routine_only
+            else (outbox.c.status == "pending") | (outbox.c.error_code == RESUME_PENDING)
+        )
         items = (
-            conn.execute(
-                ITEMS.where(
-                    outbox.c.kind == fetcher.KIND,
-                    (outbox.c.status == "pending")
-                    | (outbox.c.error_code == RESUME_PENDING),
-                )
-            )
+            conn.execute(ITEMS.where(outbox.c.kind == fetcher.KIND, pending_filter))
             .mappings()
             .all()
         )
@@ -1227,6 +1230,8 @@ def wake_delayed(
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
             scope = routine(conn, item)
+            if routine_only and not scope:
+                continue
             if halt_file(halt, scope).exists() or _intent_halted(conn, item, scope):
                 continue
             now = fetcher._stamp(clock)
@@ -1674,39 +1679,51 @@ def tick(
     gapfill: GapfillInputs | None = None,
     paused_check: Callable[[], bool] | None = None,
     scan_watchlist: bool = False,
+    routine_only: bool = False,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
         return 0
-    try:
-        enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
-        _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
-        if (scan_watchlist and allow_history
-                and isinstance(transport, fetcher.MairuiDailyBarsSource)):
-            with engine.begin() as conn:
-                watchlist_history.scan(conn, fetcher._stamp(clock), grant_reader=grant_reader,
-                                       stop=stop, halt=halt, paused=paused_check)
-        if gapfill is not None:
-            summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
-                                   stop=stop, halt=halt)
-            if summary.enqueued or summary.early_not_final or summary.quota_unknown:
-                log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d",
-                         summary.enqueued, summary.early_not_final, summary.quota_unknown)
-    except OSError:
-        return 0
+    if not routine_only:
+        try:
+            enqueue_listed_gaps(
+                engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt
+            )
+            _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
+            if (scan_watchlist and allow_history
+                    and isinstance(transport, fetcher.MairuiDailyBarsSource)):
+                with engine.begin() as conn:
+                    watchlist_history.scan(conn, fetcher._stamp(clock), grant_reader=grant_reader,
+                                           stop=stop, halt=halt, paused=paused_check)
+            if gapfill is not None:
+                summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
+                                       stop=stop, halt=halt)
+                if summary.enqueued or summary.early_not_final or summary.quota_unknown:
+                    log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d",
+                             summary.enqueued, summary.early_not_final, summary.quota_unknown)
+        except OSError:
+            return 0
     if redis_client is not None:
-        wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
+        wake_delayed(
+            engine, redis_client, clock=clock, stop=stop, halt=halt, routine_only=routine_only
+        )
+    today = fetcher._stamp(clock).astimezone(BEIJING).date() if routine_only else None
     with engine.connect() as conn:
         pending = ITEMS.where(
             outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
         ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
+        if routine_only:
+            pending = pending.where(
+                outbox.c.batch_kind == "daily",
+                outbox.c.trade_date == today,
+            )
         scoped: Iterable[tuple[RowMapping, bool]] = (
             (item, routine(conn, item)) for item in conn.execute(pending).mappings()
         )
         if yield_history:
             scoped = sorted(scoped, key=lambda row: not row[1])
         for item, scope in scoped:
-            if not scope and not allow_history:
+            if not scope and (routine_only or not allow_history):
                 continue
             if watchlist_history.is_watchlist(item) and not scan_watchlist:
                 continue  # watchlist intents are consumed only by the isolated entry
@@ -1796,8 +1813,11 @@ def tick(
         if scope and sse_client is not None:
             _publish_routine_close(engine, sse_client, item, clock())
         # An IO failure leaves the durable marker pending, without replaying HTTP.
-        with suppress(OSError):
-            _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
+        if not routine_only:
+            with suppress(OSError):
+                _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
     if result in {"done", "delayed"} and redis_client is not None:
-        wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
+        wake_delayed(
+            engine, redis_client, clock=clock, stop=stop, halt=halt, routine_only=routine_only
+        )
     return int(result in {"done", "failed", "halted"})
