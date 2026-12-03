@@ -15,8 +15,44 @@ from app.marketdata.daily_bars import (
     IndexDailyProjection,
     upsert_daily_bars,
 )
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, insert, select, update
 from sqlalchemy.engine import make_url
+
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
+    pg_engine as pg_engine,  # noqa: PLC0414 -- register the shared isolated PG fixture
+)
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
+    seed_security,
+)
+
+
+def test_off_package_proof_requires_eligible_licensed_no_price_suspension(
+    pg_engine, monkeypatch
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "scripts/offline"))
+    register = importlib.import_module("register_tdx_day")
+    selected, suspended, priced, index, unknown = (f"99999{n}.SH" for n in range(1, 6))
+    day = datetime(2026, 8, 7, tzinfo=UTC).date()
+    with pg_engine.begin() as conn:
+        for code in (selected, suspended, priced, index, unknown):
+            seed_security(conn, code, "index" if code == index else "stock")
+            conn.execute(insert(daily_bars).values(
+                code=code, trade_date=day, adj_type="none", source="mairui",
+                source_licence_id=UUID(int=752), close=10 if code == priced else None,
+                is_suspended=None if code == unknown else True,
+            ))
+        proof = register.suspended_outside(conn, day, [selected])
+        assert set(proof) == {register.stable_hash(suspended)}
+        other_day = day + timedelta(days=3)
+        assert register.suspended_outside(conn, other_day, [selected]) == {}
+        for changes in ({"volume": 1}, {"amount": 1}, {"open": 1}, {"source_licence_id": None}):
+            with conn.begin_nested() as transaction:
+                conn.execute(update(daily_bars).where(daily_bars.c.code == suspended).values(**changes))
+                assert register.suspended_outside(conn, day, [selected]) == {}
+                transaction.rollback()
+        conn.execute(update(daily_bars).where(daily_bars.c.code == suspended).values(pre_close=9))
+        changed = register.suspended_outside(conn, day, [selected])
+        assert set(changed) == set(proof) and changed != proof
 
 
 def test_index_projection_cannot_be_mixed_into_tdx_withdrawal(pg_url: str) -> None:

@@ -37,10 +37,11 @@ def source(root, digest, day):
         local.execute("PRAGMA trusted_schema=OFF")
         local.execute("PRAGMA query_only=ON")
         checked = export.checked(local, digest)
-        require(checked["dates"] == [day.isoformat()], "one_trading_day_required")
+        require(day.isoformat() in checked["dates"], "trading_day_not_in_snapshot")
         result = {}
         for code, op, hi, lo, cl, vol, amount in local.execute(
-            "SELECT code,open_cents,high_cents,low_cents,close_cents,volume_shares,amount_yuan FROM bars"
+            "SELECT code,open_cents,high_cents,low_cents,close_cents,volume_shares,amount_yuan "
+            "FROM bars WHERE trade_date=?", (day.isoformat(),)
         ):
             result[code] = DailyBar(
                 code,
@@ -97,6 +98,24 @@ def remember(path, info):
 def stored(conn, day, bars):
     return {
         r.code: r for r in conn.execute(text(STORED), {"day": day, "codes": list(bars)})
+    }
+
+
+def suspended_outside(conn, day, selected):
+    """Fingerprint only listed, licensed suspensions that supplied no trade or price."""
+    placeholders = dict(conn.execute(text("""
+        SELECT code,md5(to_jsonb(b)::text) FROM market.daily_bars b
+        WHERE trade_date=:day AND adj_type='none' AND source='mairui'
+          AND source_licence_id IS NOT NULL AND code <> ALL(:codes)
+          AND is_suspended IS TRUE AND open IS NULL AND high IS NULL
+          AND low IS NULL AND close IS NULL AND coalesce(volume,0)=0 AND coalesce(amount,0)=0
+    """), {"day": day, "codes": list(selected)}).all())
+    if not placeholders:
+        return {}
+    valid = conn.execute(text(POOL), {"day": day, "codes": list(placeholders)})
+    return {
+        stable_hash(code): placeholders[code]
+        for code, count, status in valid if (count or 0) <= 1 and status == "listed"
     }
 
 
@@ -186,7 +205,8 @@ def transaction_status(conn, intent):
     )
 
 
-def register(conn, bars, *, day, digest, directory, mode, expected, original):
+def register(conn, bars, *, day, digest, directory, mode, expected, original, outside=0):
+    require(outside >= 0, "expected_outside_suspensions")
     opts = {"day": day, "codes": list(bars)}
     q = conn.execute
     conn.exec_driver_sql("SET LOCAL TIME ZONE 'UTC'")
@@ -222,6 +242,7 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
     }
     events = journal(directory, day)
     intent = events[-1] if events else None
+    protected = suspended_outside(conn, day, selected) if outside else {}
     if intent is None:
         require(mode in ("preview", "apply") and not local, "missing_batch_evidence")
         count = q(
@@ -229,8 +250,19 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
             AND adj_type='none' AND source='mairui' AND source_licence_id IS NOT NULL"""),
             opts,
         ).scalar_one()
-        require(count == len(owned) == original, "owned_intersection")
+        require(
+            count == len(owned) + len(protected)
+            and len(owned) == original and len(protected) == outside,
+            "owned_intersection",
+        )
     else:
+        preserved = intent.get("outside_suspended", {})
+        require(
+            len(preserved) == outside
+            and all(protected.get(key) == value for key, value in preserved.items()),
+            "original_suspension_changed",
+        )
+        protected = preserved
         require(all(intent[k] == v for k, v in boundary.items()), "batch_changed")
         require(
             len(intent["owned"]) == original
@@ -250,6 +282,9 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
         "absent": len(absent),
         "affected": 0,
     }
+    if protected:
+        boundary["outside_suspended"] = protected
+        result["preserved_outside_suspensions"] = len(protected)
     status = "new"
     if intent is not None:
         status = transaction_status(conn, intent)
@@ -335,6 +370,9 @@ def register(conn, bars, *, day, digest, directory, mode, expected, original):
     require(changed == len(inputs) and not stats.conflicts, "changed_during_write")
     after = stored(conn, day, selected)
     after_owned, after_local = classify(after, selected)
+    if protected:
+        current = suspended_outside(conn, day, selected)
+        require(all(current.get(k) == v for k, v in protected.items()), "suspension_readback")
     require(
         after_owned == owned
         and len(after_local) == (0 if action == "withdraw" else len(inputs))
@@ -353,6 +391,10 @@ def main():
     parser.add_argument("--day", type=date.fromisoformat, required=True)
     parser.add_argument("--expect-listed", type=int, required=True)
     parser.add_argument("--expect-owned", type=int, required=True)
+    parser.add_argument(
+        "--expect-suspended-outside", type=int, default=0,
+        help="exact count of independently verified licensed no-price suspensions outside the dated input",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--apply", action="store_true")
     modes.add_argument("--withdraw", action="store_true")
@@ -383,6 +425,7 @@ def main():
             "directory": directory,
             "expected": args.expect_listed,
             "original": args.expect_owned,
+            "outside": args.expect_suspended_outside,
         }
         with engine.begin() as conn:
             if mode == "preview":
