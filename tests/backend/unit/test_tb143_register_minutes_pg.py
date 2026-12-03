@@ -1,8 +1,9 @@
 """Exercise the registration transaction after client validation, without requiring PyArrow."""
 
+import csv
 import hashlib
 from collections.abc import Iterator
-from dataclasses import astuple, replace
+from dataclasses import asdict, astuple, replace
 from datetime import date
 from pathlib import Path
 from uuid import uuid4
@@ -14,7 +15,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateTable
 
-from app.cli.tb143_register_minutes import VerifiedBatch, register
+from app.cli.tb143_register_minutes import HF_CATALOG, VerifiedBatch, main, register
 from app.db.tables.market import minute_file_catalog
 from app.ingest.minute_catalog import CatalogEntry
 from app.marketdata.offline_minutes import MinuteReadError, file_stamp
@@ -38,7 +39,10 @@ def catalog_url(pg_url: str) -> Iterator[str]:
             admin.execute(sql.SQL("DROP DATABASE {}").format(ident))
 
 
-def test_commit_replay_conflict_and_late_insert_rollback(catalog_url: str, tmp_path: Path) -> None:
+def test_commit_replay_conflict_and_late_insert_rollback(
+    catalog_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     # File decoding is covered by the Arrow fixtures. Here the real registration
     # rechecks lightweight, stable file stamps and opens its own write transaction.
     day = date(2026, 8, 6)
@@ -59,15 +63,42 @@ def test_commit_replay_conflict_and_late_insert_rollback(catalog_url: str, tmp_p
 
     first = entry("689998")
     batch = checked(first)
+    catalog = tmp_path / HF_CATALOG
+    with catalog.open("w", encoding="utf8", newline="") as out:
+        values = asdict(first)
+        writer = csv.DictWriter(out, fieldnames=list(values))
+        writer.writeheader()
+        writer.writerow(values)
+    argv = ["--source", first.source, "--catalog", HF_CATALOG, "--data-root", str(tmp_path),
+            "--catalog-sha256", hashlib.sha256(catalog.read_bytes()).hexdigest()]
+
+    # Replace only Parquet decoding. Read real pinned bytes and exercise the same
+    # CLI, catalog/stamp checks, transaction, and independent database readback.
+    def decode(raw: bytes, entry: CatalogEntry, day: date | None) -> dict[int, object]:
+        assert raw == data
+        assert entry == first
+        assert day is None
+        return {}
+
+    monkeypatch.setattr("app.marketdata.offline_minutes._decode", decode)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    assert main(argv) == 0
+    assert capsys.readouterr().out.strip() == "PREVIEW candidates=1 database_checked=0"
+    assert main([*argv, "--apply"]) == 1
+    assert capsys.readouterr().err.strip() == "REFUSED RowReject"
+    monkeypatch.setenv("DATABASE_URL", catalog_url)
     with psycopg.connect(catalog_url, autocommit=True) as reader:
         read = """SELECT source,code,kind,date_from,date_to,rel_path,sha256,row_count,
                          splice_segment,generator,registered_at FROM market.minute_file_catalog"""
-        assert register(batch, catalog_url) == 1
+        assert reader.execute(read).fetchall() == []
+        assert main([*argv, "--apply"]) == 0
+        assert capsys.readouterr().out.strip() == "COMMITTED candidates=1 inserted=1 skipped=0"
         saved = reader.execute(read).fetchall()
         assert len(saved) == 1
         assert saved[0][:-1] == astuple(first)
         assert saved[0][-1] is not None
-        assert register(batch, catalog_url) == 0
+        assert main([*argv, "--apply"]) == 0
+        assert capsys.readouterr().out.strip() == "COMMITTED candidates=1 inserted=0 skipped=1"
         with pytest.raises(MinuteReadError, match="key_conflict"):
             register(checked(replace(first, row_count=2)), catalog_url)
         assert reader.execute(read).fetchall() == saved
@@ -78,4 +109,8 @@ def test_commit_replay_conflict_and_late_insert_rollback(catalog_url: str, tmp_p
         second, third = entry("689997"), entry("689996")
         with pytest.raises(psycopg.errors.CheckViolation):
             register(checked(second, third), catalog_url)
+        assert reader.execute(read).fetchall() == saved
+        (tmp_path / first.rel_path).write_bytes(b"changed since verification")
+        with pytest.raises(MinuteReadError, match="file_changed"):
+            register(batch, catalog_url)
         assert reader.execute(read).fetchall() == saved

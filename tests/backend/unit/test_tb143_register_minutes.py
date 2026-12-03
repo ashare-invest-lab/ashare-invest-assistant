@@ -4,6 +4,7 @@ import csv
 import hashlib
 from dataclasses import asdict, replace
 from datetime import date, datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -121,3 +122,44 @@ def test_parquet_symlink_rejected(tmp_path):
         pytest.skip("creating a local symlink requires host support")
     with pytest.raises(MinuteReadError, match="file_unsafe"):
         verified_batch(tmp_path, HF_CATALOG, digest, entry.source)
+
+
+def test_catalog_admission_before_parquet(tmp_path, monkeypatch, capsys):
+    """The lightweight CI image must validate real manifests even without Arrow."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    day = date(2026, 8, 7)
+    raw = b"synthetic reader capability probe"
+    sha = hashlib.sha256(raw).hexdigest()
+    path = f"tdx-min/checked-v1/SH/689998.{sha}.parquet"
+    (tmp_path / path).parent.mkdir(parents=True)
+    (tmp_path / path).write_bytes(raw)
+    item = CatalogEntry("tdx_local", "689998.SH", "1m", day, day, path, sha, 1,
+                        "vipdoc_1m", "tdx-checked-v1:" + "a" * 64)
+    for rows, catalog, source, reason in (
+        ([item], TDX, "tdx_local", "reader_unavailable"),
+        ([item], HF_CATALOG, "hf_1min", "catalog_source"),
+        ([], TDX, "tdx_local", "catalog_source"),
+        ([replace(item, kind="5m")], TDX, "tdx_local", "identity_invalid"),
+        ([replace(item, date_to=date(2026, 8, 11))], TDX, "tdx_local", "catalog_dates"),
+        ([replace(item, date_from=date(2026, 8, 6), date_to=date(2026, 8, 6))],
+         TDX.replace("08-07", "08-06"), "tdx_local", "empty_segment"),
+        ([replace(item, rel_path="../foreign.parquet")], TDX, "tdx_local", "catalog_invalid"),
+    ):
+        if rows:
+            digest = manifest(tmp_path, catalog, rows)
+        else:
+            header = ",".join(asdict(item)) + "\n"
+            (tmp_path / catalog).write_bytes(header.encode())
+            digest = hashlib.sha256(header.encode()).hexdigest()
+        args = ["--data-root", str(tmp_path), "--source", source, "--catalog", catalog,
+                "--catalog-sha256", digest]
+        assert main(args) == 1
+        assert capsys.readouterr().err.strip() == f"REFUSED {reason}"
+
+    for source, catalog in [("tdx_local", "../catalog.csv"), ("hf_1min", TDX)]:
+        with pytest.raises(MinuteReadError, match="^catalog_path$"):
+            verified_batch(tmp_path, catalog, sha, source)
+    with pytest.raises(MinuteReadError, match="^file_unsafe$"):
+        verified_batch(Path("relative"), HF_CATALOG, sha, "hf_1min")

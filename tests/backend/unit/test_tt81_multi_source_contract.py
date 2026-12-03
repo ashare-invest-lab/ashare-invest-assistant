@@ -669,6 +669,8 @@ def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
     """Exercise the reader's checks on two record batches even without Parquet installed."""
     from contextlib import nullcontext
     from dataclasses import replace
+    from math import floor, isfinite
+    from operator import eq, ge, gt, le
     from types import SimpleNamespace as NS
 
     r, a = local_minutes
@@ -685,6 +687,7 @@ def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
         def __init__(self, value):
             super().__init__([NS(as_py=lambda: value)])
             self.null_count = int(value is None)
+            self.type = type(value)
 
         def cast(self, kind):
             assert kind is int
@@ -702,11 +705,20 @@ def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
         schema = NS(names=list(types), field=lambda k: NS(type=types[k]))
         return nullcontext(NS(schema_arrow=schema, metadata=NS(num_rows=2), iter_batches=batches))
 
+    def compare(op):
+        def kernel(col, other):
+            rhs = other[0].as_py() if isinstance(other, Column) else other
+            return [op(item.as_py(), rhs) for item in col]
+        return kernel
+
     arrow = NS(
         BufferReader=bytes, parquet=NS(ParquetFile=parquet),
         string=lambda: str, large_string=lambda: "large", bool_=lambda: bool,
         timestamp=lambda unit, tz: (unit, tz), int64=lambda: int, float64=lambda: float,
-        compute=NS(equal=lambda col, v: [x.as_py() == v for x in col],
+        types=NS(is_floating=lambda kind: kind is float),
+        compute=NS(equal=compare(eq), greater=compare(gt), greater_equal=compare(ge),
+                   less_equal=compare(le), floor=lambda col: Column(floor(col[0].as_py())),
+                   is_finite=lambda col: [isfinite(item.as_py()) for item in col],
                    all=lambda flags: NS(as_py=lambda: all(flags))),
     )
     monkeypatch.setitem(sys.modules, "pyarrow", arrow)
@@ -724,6 +736,17 @@ def test_local_minutes_validate_across_batches(local_minutes, monkeypatch):
         read(replace(e, row_count=3))
     with pytest.raises(r.MinuteReadError, match="catalog_mismatch"):
         read(replace(e, date_to=DAY + dt.timedelta(days=1)))
+    # Registration checks *all* rows, also when the bad value is in a later batch.
+    assert r.verify_reference_file(a.root, e) == r.file_stamp(a.root / e.rel_path)
+    types["volume"] = float
+    first["volume"], last["volume"] = 0., 1.
+    assert r.verify_reference_file(a.root, e) == r.file_stamp(a.root / e.rel_path)
+    valid_last = last
+    for change in ({"volume": .5}, {"close": 12.}, {"low": 0.}, {"turnover": float("inf")}):
+        last = dict(valid_last, **change)
+        with pytest.raises(r.MinuteReadError, match="^bar_invalid$"):
+            r.verify_reference_file(a.root, e)
+    last = valid_last
     for bad, reason in [
         (dict(last, timestamp=first["timestamp"]), "timestamp_invalid"),
         (dict(last, timestamp=first["timestamp"] - 60_000_000), "timestamp_invalid"),
