@@ -141,10 +141,18 @@ export interface SectorFlow {
   up_count: number | null;
   down_count: number | null;
   leader: { security_code: string; name: string; change_pct: Decimal | null } | null;
+  /** I-B2-5 / M12 兼容字段（/hibk/zjhhy、/hibk/gnbk）：jlr 净流入（元）等原值 */
+  net_inflow?: Decimal | null;
+  net_inflow_pct?: Decimal | null;
+  inflow?: Decimal | null;
+  outflow?: Decimal | null;
+  received_at?: DateTime;
+  is_revision?: boolean;
 }
 export interface SectorFlowsResponse extends Sourced {
   kind: SectorKind;
   taxonomy: IndustryTaxonomy | null;
   trade_date: DateStr | null;
   items: SectorFlow[];
+  query_as_of?: DateTime | null;
 }

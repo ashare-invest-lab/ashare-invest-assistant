@@ -1,4 +1,4 @@
-"""Owner-scoped sector fund flows (I-B2-5 / M12): record received receipts by licence.
+"""Owner-scoped sector fund flows (I-B2-5 / M12): record received receipts and serve by licence.
 
 Two vendor endpoints feed ``market.sector_fund_flows``: ``/hibk/zjhhy`` (证监会行业 → ``industry``)
 and ``/hibk/gnbk`` (概念板块 → ``concept``). Official docs list ``jlr`` 净流入（元）, ``lrzj``
@@ -19,16 +19,24 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Row, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.tables.market import sector_fund_flows as flows
 from app.db.tables.market import trading_calendar
 from app.marketdata.daily_finality import BEIJING
-from app.schemas.enums import SectorKind
+from app.schemas.enums import DataStatus, GapReason, IndustryTaxonomy, SectorKind, SectorSort
 
 PROVIDER: Final = "mairui"
 VENDOR_UPDATE_TIME: Final = dt.time(15, 40)
+ENDPOINTS: Final[dict[SectorKind, str]] = {
+    SectorKind.INDUSTRY: "/hibk/zjhhy",
+    SectorKind.CONCEPT: "/hibk/gnbk",
+}
+TAXONOMY: Final[dict[SectorKind, IndustryTaxonomy | None]] = {
+    SectorKind.INDUSTRY: IndustryTaxonomy.CSRC,
+    SectorKind.CONCEPT: None,
+}
 VENDOR_FIELDS: Final[dict[str, str]] = {
     "change_pct": "zdf",
     "inflow": "lrzj",
@@ -152,6 +160,11 @@ def _open_days(conn: Connection, through: dt.date) -> list[dt.date] | None:
     return [row.date for row in rows if row.is_open]
 
 
+def _qualified_day(conn: Connection, anchor: dt.datetime) -> dt.date | None:
+    days = _open_days(conn, anchor.astimezone(BEIJING).date())
+    return None if days is None else next((d for d in days if _published(d) <= anchor), None)
+
+
 def _history(conn: Connection, criteria: list[Any]) -> Sequence[Any]:
     c = flows.c
     return conn.execute(
@@ -233,3 +246,114 @@ def record_sector_fund_flows(
         else:
             raise SectorFlowReceiptError("revision_contended")
     return Recorded(inserted, revised, unchanged, tuple(sorted(trade_dates)))
+
+
+def _text(value: Decimal | None) -> str | None:
+    return None if value is None else format(Decimal(0) if value == 0 else value, "f")
+
+
+def _order(rows: list[Row[Any]], sort: SectorSort) -> list[Row[Any]]:
+    by_inflow = sort in (SectorSort.MAIN_NET_DESC, SectorSort.MAIN_NET_ASC)
+    field = "inflow" if by_inflow else "change_pct"
+    descending = sort in (SectorSort.MAIN_NET_DESC, SectorSort.CHANGE_PCT_DESC)
+
+    def key(row: Row[Any]) -> tuple[int, Decimal, str]:
+        value: Decimal | None = getattr(row, field)
+        if value is None:
+            return (1, Decimal(0), str(row.sector_code))
+        return (0, -value if descending else value, str(row.sector_code))
+
+    return sorted(rows, key=key)
+
+
+def _item(row: Row[Any]) -> dict[str, Any]:
+    leader = (
+        {"security_code": row.leader_code, "name": row.leader_name, "change_pct": None}
+        if row.leader_code and row.leader_name
+        else None
+    )
+    return {
+        "sector_code": row.sector_code,
+        "name": row.name,
+        "change_pct": _text(row.change_pct),
+        "main_net": None,
+        "amount": None,
+        "up_count": None,
+        "down_count": None,
+        "leader": leader,
+        "net_inflow": _text(row.net_inflow),
+        "net_inflow_pct": _text(row.net_inflow_pct),
+        "inflow": _text(row.inflow),
+        "outflow": _text(row.outflow),
+        "received_at": row.fetched_at.astimezone(BEIJING).isoformat(),
+        "is_revision": row.revision > 0,
+    }
+
+
+def read_sector_fund_flows(
+    conn: Connection,
+    *,
+    licence_id: uuid.UUID,
+    kind: SectorKind,
+    sort: SectorSort,
+    limit: int,
+    now: dt.datetime,
+) -> dict[str, Any] | None:
+    """Latest version per sector received by ``licence_id`` up to ``now``, or None."""
+    c = flows.c
+    ranked = (
+        select(
+            c.trade_date, c.sector_code, c.name, c.change_pct, c.inflow, c.outflow,
+            c.net_inflow, c.net_inflow_pct, c.leader_code, c.leader_name, c.revision,
+            c.fetched_at,
+            func.row_number().over(
+                partition_by=(c.trade_date, c.sector_code), order_by=c.revision.desc(),
+            ).label("position"),
+        )
+        .where(
+            c.kind == kind.value, c.source == PROVIDER, c.source_licence_id == licence_id,
+            c.fetched_at <= now,
+        )
+        .subquery()
+    )
+    latest = [
+        row
+        for row in conn.execute(select(ranked).where(ranked.c.position == 1)).all()
+        if _published(row.trade_date) <= now
+    ]
+    if not latest:
+        return None
+    trade_date = max(row.trade_date for row in latest)
+    page = _order([row for row in latest if row.trade_date == trade_date], sort)[:limit]
+    first = min(row.fetched_at for row in page).astimezone(BEIJING).isoformat()
+    gaps: list[dict[str, str]] = [
+        {
+            "key": f"sector_flows.{kind.value}.main_net",
+            "reason": GapReason.NO_SOURCE.value,
+            "message": "来源不提供主力净流入口径，改按流入资金排序",
+        }
+    ]
+    expected = _qualified_day(conn, now)
+    if expected is not None and expected > trade_date:
+        pending = (
+            f"{expected.isoformat()} 的板块资金尚无本人回执，显示 {trade_date.isoformat()}"
+        )
+        gaps.append(
+            {
+                "key": f"sector_flows.{kind.value}.{expected.isoformat()}",
+                "reason": GapReason.NOT_YET_PUBLISHED.value,
+                "message": pending,
+            }
+        )
+    taxonomy = TAXONOMY[kind]
+    return {
+        "kind": kind.value,
+        "taxonomy": taxonomy.value if taxonomy is not None else None,
+        "trade_date": trade_date.isoformat(),
+        "items": [_item(row) for row in page],
+        "sources": [{"provider": PROVIDER, "endpoint": ENDPOINTS[kind], "fetched_at": first}],
+        "data_status": DataStatus.PARTIAL.value,
+        "data_as_of": first,
+        "gaps": gaps,
+        "query_as_of": now.astimezone(BEIJING).isoformat(),
+    }
