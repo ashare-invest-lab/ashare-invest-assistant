@@ -17,7 +17,6 @@ import re
 import stat
 import uuid
 from dataclasses import dataclass, field, fields
-from importlib import import_module
 from pathlib import Path
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -142,9 +141,9 @@ def _minute(stamp: dt.datetime, values: list[float]) -> Minute:
 
 def _decode(data: bytes, entry: CatalogEntry, day: dt.date) -> dict[int, Minute]:
     try:
-        pa = import_module("pyarrow")
-        pq = import_module("pyarrow.parquet")
-        pc = import_module("pyarrow.compute")
+        import pyarrow as pa  # type: ignore[import-not-found]
+        from pyarrow import compute as pc
+        from pyarrow import parquet as pq
     except ImportError:
         raise MinuteReadError("reader_unavailable") from None
 
