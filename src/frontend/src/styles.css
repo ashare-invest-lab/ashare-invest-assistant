@@ -382,6 +382,14 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
 .ic-price { font-size: 17px; font-weight: 700; }
 .ic-gap { overflow-wrap: anywhere; }
 .mk-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 6px; }
+.mk-summary-layout .mk-side {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  align-items: start;
+}
+@media (max-width: 800px) {
+  .mk-grid { grid-template-columns: minmax(0, 1fr); }
+}
 .chart-caption { padding: 0 2px 4px; }
 .breadth { padding: 6px 10px 2px; }
 .breadth-bar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: #1a2230; }

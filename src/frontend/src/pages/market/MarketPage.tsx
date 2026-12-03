@@ -84,15 +84,13 @@ function LiveMarket({ openLocal }: { openLocal: () => void }) {
           })}
         </div>
       ) : <div className="panel muted small hz-empty" data-testid="index-strip-empty">当前没有指数名单</div>}
-      <div className="mk-grid">
-        <div>
-          {selected && (
-            <>
-              <div className="chart-caption"><b>{selected.name}</b> <span className="mono muted">{selected.security_code}</span></div>
-              <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="1m" height={330} testId="index-chart" />
-            </>
-          )}
-        </div>
+      <div className={selected ? 'mk-grid' : 'mk-summary-layout'}>
+        {selected && (
+          <div>
+            <div className="chart-caption"><b>{selected.name}</b> <span className="mono muted">{selected.security_code}</span></div>
+            <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="1m" height={330} testId="index-chart" />
+          </div>
+        )}
         <div className="mk-side">
           <BreadthPanel m={m} />
           <IntradayObservationPanel m={m} />
