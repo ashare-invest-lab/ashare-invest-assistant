@@ -149,7 +149,25 @@ BJ 日线映射后的写库确认及入口约束见 [daily-bars-source.md](daily
 - 目录表不存行情数值；删除或移动 F: 上的文件须另经用户同意（硬红线：不删用户数据）。
 - 本节列名、主键、有效区间规则、`splice_segment` 取值是本契约约定，无外部出处（「未验证」，T-B143 实现时可提修改，经架构评审）。
 
+**已核沪深 1m 清单的客户端登记。** 在配置好后端包和 PyArrow 的本地环境中执行以下命令。
+用已保全的清单 SHA-256 预览，一次选一个来源。HF 路径为
+`hf-1min/checked-v1/catalog.csv`，TDX 路径为
+`tdx-min/checked-v1/batches/YYYY-MM-DD_YYYY-MM-DD/minute_file_catalog.csv`。
+
+```text
+python -m app.cli.tb143_register_minutes --data-root ROOT --source hf_1min --catalog hf-1min/checked-v1/catalog.csv --catalog-sha256 HEX
+```
+
+预览核清单、每一份 Parquet、实际日期与有效区间、批内重叠，全程本地。
+正式登记在同一命令后加 `--apply`，通过已有 `DATABASE_URL` 连接，
+使用 `market` 的 USAGE 与目录表的 SELECT、INSERT，无需服务端读取文件。
+先重新验证全批文件，再于单一事务核库内有效范围与十列元数据；完全相同跳过，
+差异或重叠整批拒绝。失败或客户端错过提交回执时，可用同一根目录、清单及摘要重跑。
+运行中保持已核文件稳定，读取者每次按固定摘要核文件。登记仅建立本机历史参考索引，
+不写分钟数值、权息事件、本人许可或网页行情。
+
 ### 3.4 入库：gbbq（`market.ex_rights_events`，新建）
+
 
 | 源字段 | 库列 | 换算 | 拒绝条件 |
 | --- | --- | --- | --- |
