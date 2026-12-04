@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import stat
 import uuid
 from dataclasses import dataclass
@@ -20,8 +21,16 @@ class Grant:
     digest: str
 
 
+@dataclass(frozen=True)
+class HistoryGrant(Grant):
+    trade_date: dt.date
+    total_cap: int
+    listed_codes_sha256: str
+    manual_attempts: frozenset[str]
+
+
 def read_rate_grant(
-    now: dt.datetime, *, receipt: Path, requester: str, endpoint: str
+    now: dt.datetime, *, receipt: Path, requester: str, endpoint: str, history: bool = False
 ) -> Grant | None:
     """Use the protected receipts mount. Absence or an unproved quota disables egress."""
     if receipt.parent.resolve() != receipt.parent.absolute():
@@ -44,7 +53,7 @@ def read_rate_grant(
         finally:
             os.close(fd)
         obj = json.loads(raw)
-        if set(obj) != {
+        fields = {
             "kind",
             "endpoint",
             "user_id",
@@ -54,7 +63,10 @@ def read_rate_grant(
             "quota_basis",
             "quota_reference",
             "max_calls_per_licence_day",
-        }:
+        }
+        if history:
+            fields |= {"trade_date", "max_calls_total", "listed_codes_sha256", "manual_attempts"}
+        if not isinstance(obj, dict) or set(obj) != fields:
             return None
         cap = obj["max_calls_per_licence_day"]
         if (
@@ -70,11 +82,22 @@ def read_rate_grant(
         start, end = (dt.datetime.fromisoformat(obj[key]) for key in ("not_before", "expires_at"))
         if not start <= now < end:
             return None
-        return Grant(
+        base = (
             uuid.UUID(obj["user_id"]),
             uuid.UUID(obj["licence_id"]),
             cap,
             hashlib.sha256(raw).hexdigest(),
         )
+        if history:
+            total = obj["max_calls_total"]
+            manual = obj["manual_attempts"]
+            if (type(total) is not int or total < 1
+                    or not re.fullmatch(r"[a-f0-9]{64}", obj["listed_codes_sha256"])
+                    or not isinstance(manual, list)
+                    or not all(re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code) for code in manual)):
+                return None
+            return HistoryGrant(*base, dt.date.fromisoformat(obj["trade_date"]), total,
+                                obj["listed_codes_sha256"], frozenset(manual))
+        return Grant(*base)
     except (OSError, ValueError, TypeError, AttributeError):
         return None

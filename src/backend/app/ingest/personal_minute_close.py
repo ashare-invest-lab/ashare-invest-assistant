@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import uuid
 from collections.abc import Callable
 from itertools import batched
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine, String, cast, func, or_, select, text, update
+from sqlalchemy import Connection, Engine, Select, String, cast, func, or_, select, text, update
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, minute_bars, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log as calls
 from app.db.tables.users import users
 from app.ingest import egress
+from app.ingest import minute_bars_history as history
 from app.ingest import minute_bars_today as today
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars import KIND as DAILY_BARS_KIND
@@ -25,7 +28,7 @@ from app.ingest.daily_bars_routine import ITEMS, routine
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.minute_bars_history import current_history_codes, expected_slots
 from app.ingest.mode import verification_is_offline
-from app.ingest.rate_grant import Grant, read_rate_grant
+from app.ingest.rate_grant import Grant, HistoryGrant, read_rate_grant
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_finality import final_daily_bar_clause
@@ -36,6 +39,9 @@ REQUESTER = "personal.close.minute"
 LISTED_REQUESTER = "listed.close.minute"
 LISTED_RECEIPT = RECEIPT.with_name("listed-minute-close.json")
 ENDPOINT = "mairui.hsstock.today.1m"
+HISTORY_REQUESTER = "listed.close.minute.history"
+HISTORY_ENDPOINT = "mairui.hsstock.pro.history.1m"
+LISTED_HISTORY_RECEIPT = RECEIPT.with_name("listed-minute-history.json")
 START, END = dt.time(17, 50), dt.time(17, 58)
 
 
@@ -49,24 +55,54 @@ def _listed_grant(now: dt.datetime) -> Grant | None:
     )
 
 
+def _history_grant(now: dt.datetime) -> Grant | None:
+    return read_rate_grant(now, receipt=LISTED_HISTORY_RECEIPT, requester=HISTORY_REQUESTER,
+                           endpoint=HISTORY_ENDPOINT, history=True)
+
+
+def _history_deadline(conn: Connection, day: dt.date, now: dt.datetime) -> dt.datetime | None:
+    # Claims are retained for 30 days. Require continuous calendar proof through today.
+    local = now.astimezone(BEIJING)
+    elapsed = (local.date() - day).days
+    if not 0 < elapsed < 30:
+        return None
+    cal = trading_calendar.c
+    sessions = conn.scalars(select(cal.is_open).where(cal.date.between(day, local.date()))
+                            .order_by(cal.date)).all()
+    if len(sessions) != elapsed + 1 or not sessions[0] or any(sessions[1:-1]):
+        return None
+    if sessions[-1]:
+        return dt.datetime.combine(local.date(), dt.time(9, 15), BEIJING)
+    return dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(), BEIJING)
+
+
+def _history_target(conn: Connection, day: dt.date, now: dt.datetime) -> bool:
+    until = _history_deadline(conn, day, now)
+    return until is not None and now < until
+
+
+def _owner_allowed(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
+    approved = conn.scalar(select(users.c.id).where(
+        users.c.id == grant.owner, users.c.status == "approved", users.c.deleted_at.is_(None),
+    ))
+    return approved is not None and active_licence_id(conn, grant.owner, now) == grant.licence
+
+
 def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
               *, listed: bool = False) -> tuple[str, ...]:
     if not conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)):
         return ()
-    if (
-        not conn.scalar(
-            select(users.c.id).where(
-                users.c.id == grant.owner,
-                users.c.status == "approved",
-                users.c.deleted_at.is_(None),
-            )
-        )
-        or active_licence_id(conn, grant.owner, now) != grant.licence
-    ):
+    if not _owner_allowed(conn, grant, now):
         return ()
     if listed:
         codes = set(listed_sh_sz_history_codes(conn, day))
-        if now.astimezone(BEIJING).time() < END:
+        if isinstance(grant, HistoryGrant):
+            roster = json.dumps(sorted(codes), separators=(",", ":")).encode()
+            if (not _history_target(conn, day, now)
+                    or hashlib.sha256(roster).hexdigest() != grant.listed_codes_sha256):
+                return ()
+            codes.difference_update(grant.manual_attempts)
+        elif now.astimezone(BEIJING).time() < END:
             # Leave the personal set to its existing P1 maintenance window.
             codes.difference_update(current_history_codes(conn, grant.owner, day))
     else:
@@ -98,10 +134,10 @@ def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
     return tuple(conn.scalars(stmt.order_by(s.code)))
 
 
-def _complete_codes(
-    conn: Connection, codes: tuple[str, ...], licence: uuid.UUID,
-    grid: tuple[dt.datetime, ...], now: dt.datetime,
-) -> set[str]:
+def _visible_valid_slots(
+    codes: tuple[str, ...], licence: uuid.UUID,
+    grid: tuple[dt.datetime, ...], now: dt.datetime, amount_optional: bool = False,
+) -> Select[tuple[str, dt.datetime]]:
     b = minute_bars.c
     ranked = (
         select(b.code, b.ts, b.open, b.high, b.low, b.close, b.amount, b.volume,
@@ -120,7 +156,10 @@ def _complete_codes(
         .subquery()
     )
     v = ranked.c
-    valid = select(v.code).where(
+    valid_amount = (v.amount >= 0) & (v.amount < float("inf"))
+    if amount_optional:
+        valid_amount = valid_amount | v.amount.is_(None)
+    return select(v.code, v.ts).where(
         v.fetched_at >= v.ts,
         v.is_final.is_not(None),
         v.low > 0,
@@ -129,16 +168,24 @@ def _complete_codes(
         v.close.between(v.low, v.high),
         v.volume >= 0,
         v.volume < float("inf"),
-        v.amount >= 0,
-        v.amount < float("inf"),
+        valid_amount,
     )
-    return set(conn.scalars(valid.group_by(v.code).having(func.count() == len(grid))))
+
+
+def _complete_codes(
+    conn: Connection, codes: tuple[str, ...], licence: uuid.UUID,
+    grid: tuple[dt.datetime, ...], now: dt.datetime, amount_optional: bool = False,
+) -> set[str]:
+    valid = _visible_valid_slots(codes, licence, grid, now, amount_optional).subquery().c
+    complete = select(valid.code).group_by(valid.code).having(func.count() == len(grid))
+    return set(conn.scalars(complete))
 
 
 def _complete(
-    conn: Connection, code: str, licence: uuid.UUID, grid: tuple[dt.datetime, ...], now: dt.datetime
+    conn: Connection, code: str, licence: uuid.UUID, grid: tuple[dt.datetime, ...],
+    now: dt.datetime, amount_optional: bool = False,
 ) -> bool:
-    return code in _complete_codes(conn, (code,), licence, grid, now)
+    return code in _complete_codes(conn, (code,), licence, grid, now, amount_optional)
 
 
 def _first_gap(
@@ -147,7 +194,8 @@ def _first_gap(
 ) -> str | None:
     unclaimed = (code for code in codes if _claim_id(grant.owner, day, code) not in used)
     for batch in batched(unclaimed, 128):
-        complete = _complete_codes(conn, batch, grant.licence, grid, now)
+        complete = _complete_codes(conn, batch, grant.licence, grid, now,
+                                   isinstance(grant, HistoryGrant))
         for code in batch:
             if code not in complete:
                 return code
@@ -178,6 +226,7 @@ def _routine_due(conn: Connection, day: dt.date) -> bool:
 
 def _spent(
     conn: Connection, grant: Grant, day: dt.date, requester: str = REQUESTER,
+    *, at: dt.datetime,
 ) -> tuple[set[uuid.UUID], int]:
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     attempts = conn.execute(
@@ -189,6 +238,25 @@ def _spent(
             calls.c.requested_at < start + dt.timedelta(days=1),
         )
     ).all()
+    if isinstance(grant, HistoryGrant):
+        log = calls.c
+        target = day.isoformat()
+        sent = conn.execute(select(log.id, log.licence_id, log.requested_at, log.dedup_key,
+                                   log.status, log.mairui_code).where(
+            log.requester == HISTORY_REQUESTER, log.endpoint_key == HISTORY_ENDPOINT,
+            log.requested_at >= start, log.status != "dropped",
+        )).all()
+        used = {row.id for row in attempts} | {row.id for row in sent}
+        owned = [row for row in sent if row.licence_id == grant.licence]
+        target_rows = [row for row in owned if row.dedup_key == target]
+        local_day = at.astimezone(BEIJING).date()
+        wire_today = sum(row.requested_at.astimezone(BEIJING).date() == local_day for row in owned)
+        if (len(target_rows) >= grant.total_cap or any(
+                row.status == "queued"
+                or (row.status == "failed" and row.mairui_code != "partial_or_invalid")
+                for row in target_rows)):
+            return used, grant.cap
+        return used, wire_today
     same_licence = [
         row for row in attempts if row.licence_id == grant.licence and row.requester == requester
     ]
@@ -242,8 +310,29 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
     priority = Priority.P2 if listed else Priority.P1
     grant_at = _listed_grant if listed else _grant
 
+    now = clock().astimezone(BEIJING)
+    if verification_is_offline():
+        return
+    grant: Grant | None = None
+    historical = _history_grant(now) if listed else None
+    if isinstance(historical, HistoryGrant):
+        with engine.connect() as conn:
+            if _history_target(conn, historical.trade_date, now):
+                grant = historical
+                grant_at = _history_grant
+                requester = HISTORY_REQUESTER
+    if grant is None:
+        grant = grant_at(now)
+    if grant is None:
+        return
+    carry = isinstance(grant, HistoryGrant)
+    day = grant.trade_date if isinstance(grant, HistoryGrant) else now.date()
+    endpoint = HISTORY_ENDPOINT if carry else ENDPOINT
+
     def in_window(at: dt.datetime) -> bool:
         # Preserve the personal close window, including all six original calls.
+        if carry:
+            return at.date() > day
         return at.time() >= dt.time(15) if listed else START <= at.time() < END
 
     def daily_due(conn: Connection, at: dt.datetime) -> bool:
@@ -253,17 +342,12 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
             ) is not None
         return _routine_due(conn, at.date())
 
-    now = clock().astimezone(BEIJING)
-    if not in_window(now) or verification_is_offline():
-        return
-    grant = grant_at(now)
-    if (grant is None or core.scheduler.has_pending_before(priority)
+    if (not in_window(now) or core.scheduler.has_pending_before(priority)
             or (idle is not None and not idle())):
         return
-    day = now.date()
     grid = expected_slots(day)
     with engine.connect() as conn:
-        used, spent = _spent(conn, grant, day, requester)
+        used, spent = _spent(conn, grant, day, requester, at=now)
         if spent >= grant.cap or daily_due(conn, now):
             return
         codes = _matching(conn, grant, day, now, listed=listed)
@@ -277,7 +361,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
         nonlocal claimed
         at = clock().astimezone(BEIJING)
         if (
-            at.date() != day
+            (not carry and at.date() != day)
             or not in_window(at)
             or grant_at(at) != grant
             or core.scheduler.has_pending_before(priority)
@@ -290,12 +374,12 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                 text("SELECT pg_try_advisory_xact_lock(hashtextextended(:k,0))"), {"k": lock}
             ):
                 raise DailyHaltError("personal_minute_busy")
-            previous, consumed = _spent(conn, grant, day, requester)
+            previous, consumed = _spent(conn, grant, day, requester, at=at)
             if (
                 attempt in previous
                 or consumed >= grant.cap
                 or code not in _matching(conn, grant, day, at, listed=listed)
-                or _complete(conn, code, grant.licence, grid, at)
+                or _complete(conn, code, grant.licence, grid, at, amount_optional=carry)
             ):
                 raise DailyHaltError("personal_minute_scope_changed")
             # Serialize the final priority decision against durable daily enqueue/update.
@@ -304,34 +388,59 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
             if daily_due(conn, at):
                 raise DailyHaltError("personal_minute_yield_daily")
             at = clock().astimezone(BEIJING)
-            if at.date() != day or not in_window(at) or grant_at(at) != grant:
+            if at.date() != now.date() or not in_window(at) or grant_at(at) != grant:
                 raise DailyHaltError("personal_minute_scope_changed")
             conn.execute(
                 calls.insert().values(
                     id=attempt,
                     requested_at=at,
                     requester=requester,
-                    endpoint_key=ENDPOINT,
+                    endpoint_key=endpoint,
                     priority=priority.name,
                     dataset="minute_bars",
                     symbols_count=1,
                     licence_id=grant.licence,
-                    dedup_key=str(attempt),
+                    dedup_key=day.isoformat() if carry else str(attempt),
                     status="queued",
                 )
             )
         claimed = at
 
+    def history_wire_allowed() -> bool:
+        at = clock().astimezone(BEIJING)
+        with engine.connect() as conn:
+            if not _owner_allowed(conn, grant, at):
+                return False
+            until = _history_deadline(conn, day, at)
+        # Recheck the actual clock after both the DB read and receipt read.
+        return (until is not None and not verification_is_offline()
+                and grant_at(clock()) == grant and at <= clock() < until)
+
     with egress.single_egress(engine) as lease:
         if lease is None:
             return
-        response = today.fetch_today(
-            code,
-            day,
-            max_calls=1,
-            live=today.TodayEgress(engine, core, lease, grant.owner, grant.licence, clock),
-            before_send=reserve, priority=priority,
-        )
+        live = today.TodayEgress(engine, core, lease, grant.owner, grant.licence, clock)
+        if carry:
+            window = history.HistoryWindow(grid[0] - dt.timedelta(seconds=59), grid[-1],
+                                           grid, grid, len(grid))
+            try:
+                response = history.fetch_history(
+                    history.HistoryItem(code, window), live=live, max_calls=1,
+                    before_send=reserve, wire_allowed=history_wire_allowed,
+                )
+            except egress.EgressDenied as exc:
+                if claimed is None or exc.code != "wire_authorization_denied":
+                    raise
+                # Shared egress proved that transport was never reached. Keep its audit row.
+                with engine.begin() as conn:
+                    conn.execute(update(calls).where(
+                        calls.c.id == attempt, calls.c.requested_at == claimed,
+                        calls.c.status == "queued",
+                    ).values(status="dropped", mairui_code=exc.code, finished_at=clock()))
+                return
+        else:
+            response = today.fetch_today(code, day, max_calls=1, live=live,
+                                         before_send=reserve, priority=priority)
     if claimed is None:
         raise RuntimeError("personal_minute_missing_claim")
     if not response.status:
@@ -346,7 +455,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
         if response.status == 200 and response.signal is Signal.OK:
             if (
                 received < claimed
-                or received.astimezone(BEIJING).date() != day
+                or (not carry and received.astimezone(BEIJING).date() != day)
                 or grant_at(received) != grant
                 or code not in _matching(conn, grant, day, received, listed=listed)
             ):
@@ -355,11 +464,24 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                 note = "invalid_response_shape"
             else:
                 bars, rejected = _strict(code, day, response.body)
+                if carry:
+                    visible = _visible_valid_slots((code,), grant.licence, grid, received,
+                                                   amount_optional=True)
+                    covered = set(conn.execute(visible).scalars(1))
+                    missing = set(grid) - covered
+                    bars = [
+                        bar for bar in bars
+                        if bar.ts in missing and bar.ohlcva["volume"] is not None
+                    ]
                 today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received,
                                   bulk_new=listed)
                 complete = _complete(conn, code, grant.licence, grid, received)
                 state = "done" if complete and not rejected else "failed"
                 note = "complete" if state == "done" else "partial_or_invalid"
+                if carry and not complete and not rejected and _complete(
+                    conn, code, grant.licence, grid, received, amount_optional=True,
+                ):
+                    state, note = "done", "complete_amount_missing"
         conn.execute(
             update(calls).where(key).values(status=state, mairui_code=note, finished_at=clock())
         )

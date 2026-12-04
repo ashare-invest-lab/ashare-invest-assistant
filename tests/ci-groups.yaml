@@ -285,6 +285,7 @@ tests:
   - {"file": "tests/backend/unit/test_market_close_bulk.py", "group": "serial_pg", "keywords": ["isolated PG", "realtime market snapshots", "replay"], "unverified": false}
   - {"file": "tests/backend/unit/test_adj_factors_p1_base_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "HFQ daily_bars writer S2-1"], "unverified": false}
   - {"file": "tests/backend/unit/test_personal_minute_close_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "personal minute close", "fake transport"], "unverified": false}
+  - {"file": "tests/backend/unit/test_listed_minute_history_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "listed minute history", "fake transport"], "unverified": false}
   - {"file": "tests/backend/unit/test_post_close_reference_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "synthetic minute observations", "today reference ratio"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional rows and licence ID", "no upstream calls"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history.py", "group": "parallel", "keywords": ["fictional history rows", "blocked sockets and injected egress", "offline gap planning"], "unverified": false}
