@@ -1,0 +1,66 @@
+# 运维补采：脚本位置、版本摘要、只读核验与交割（安全模板）
+
+> 已入库：只读 SQL（01–04、batch-list.sql、ro-psql 示例）；**含写/发批能力的脚本（batch/rollq/s615/roll 等）已入库为留档，不得作为只读模板运行，只由运维席（唯一发送席）按 [05](../05-ops-handoff.md) 启动条件执行，`--apply` 前须核用户授权范围**。用户机运行原件仍在仓外（见 §1）。分类见入口 README「已入库脚本」。
+> 路径写法：`<团队目录>` = 用户机上团队工作区根（WSL 下挂载的 F 盘 workspace/team）；`<运行目录>` = `<团队目录>/runtime/sync-G-OPS-MAIRUI-FULLMKT-1201`。
+
+## 1. 脚本与状态位置（以运维席本机实测 MANIFEST 为准）
+- 完整位置、sha256、账本、锁清单：[MANIFEST.md](MANIFEST.md)（运维席 2026-12-02 05:06–05:12 北京本机实测，编排者审核后入库）。
+- **恢复来源（t1183 已保全）**：运维 05:15–05:19 北京把 WSL `/tmp/b1`（未改写版）与 `/tmp/load.sh` 只拷不改写入用户机持久目录 `<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`（WSL `<团队目录WSL>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`），共 14 文件；WSL `/tmp/b1` = 持久目录 = Windows `Get-FileHash` 三方 sha256 一致；零外呼演练：`bash -n` 13/13 通过，只读 `cov.sh 2026-11-13`、`days_desc`、`all_gaps` 通过；未跑 batch.sh、未持 roll.lock、未碰在途批。未复制 `s67-clear.sh`（含 outbox 标识，非滚动依赖）。全文、哈希表与恢复命令见 [ops-templates-t1183.md](ops-templates-t1183.md)。
+- **恢复路径**：WSL `/tmp` 丢失时，在**在途批=0 且 roll.lock 无持有者**时从用户机持久目录 `cp -a` 到 `/tmp/b1` 与 `/tmp/load.sh`，核 sha256 后用 `bgrollq.sh` 启动（不要用 `bgroll.sh`，会覆盖 roll-prev）。在跑副本 `/tmp/roll/` 的 rollq.sh、batch.sh 因路径改写哈希不同，**不要用它覆盖持久目录**；编排箱 `reports/…/b1-exec/` 是另一文件系统，**不能**当用户机恢复源。本目录 [scripts/](scripts/) 是脱敏模板，仅供阅读与重建参考。
+
+**rollq.sh 原件与运行版对照（总管理员 t1186 实测）**：用户机 `<团队目录>/reports/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/rollq.sh` sha256 = `4222a9c4361df8546078dc8069ac27231b44702441e92724cba47b64bbbb1d13`；把文件中的 `/tmp/b1` 全部换成 `/tmp/roll` 后（即 `bgrollq.sh` 所做的改写，`sed 's#/tmp/b1#/tmp/roll#g'`），sha256 精确等于运行版 `/tmp/roll/rollq.sh` 的 `69aefbfe35f6fa6ee79e4ad99d5962ff61bb413b8704706d934c4419b3c55618`。还原办法：从 b1-exec 拷回 `/tmp/b1`（及 `/tmp/load.sh`），核 sha256 与表一致，由 `bgrollq.sh` 生成 `/tmp/roll` 改写副本；不要反向用 `/tmp/roll` 覆盖持久目录。
+
+- 单进程锁：`${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/roll.lock`（flock，fd 9）；出口互斥另由 ingest 的 PostgreSQL 顾问锁 `ingest:single-egress` 保证（`src/backend/app/ingest/egress.py` 的 `single_egress`）。
+- 账本：用户机 `${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/ledger.md`（rollq 批末自动追加，**以此为准**）+ 镜像 `${OBS}/ledger-auto.md`；Grok 云端同名文件只是历史副本。
+- 状态：`roll-state.txt`、`roll-prev.txt`、`ALERT.txt`（05:06 不存在＝无告警）在 `${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/`。
+
+## 2. 脚本模板（scripts/，运维席脱敏版）
+- 来源：运维席 HANDOVER-OPS-1202 模板（说明见 [scripts/OPS-README.md](scripts/OPS-README.md)），路径改为环境变量，麦蕊许可只由运行环境注入 `${MAIRUI_LICENCE}`，不含个人路径、许可明文、密钥。编排者审核：逐文件检索个人路径/许可/密钥/长 hex，0 命中；容器名 `aia-local-*` 为项目 compose 默认名。
+- **注意**：`batch.sh`（`--apply` 入队）、`rollq.sh`/`roll.sh`（调 apply）、`s615.sh`（可重启服务）、`load.sh`（删除并重建部署目录）、`bgroll.sh`（覆盖 roll-prev）、`mon.sh`（写 ALERT）均含写或发批能力，已入库为留档，**不得作为只读模板运行**；只由运维席按 05 启动条件执行，`--apply` 前须核用户授权范围。只读可用：01–04 SQL、ro-psql 示例、batch-list.sql、cov.sh、q.sh、post.sh、sqlcheck.sh。
+- 原件 sha256（运维本机实测，原件 = 暂存 = /tmp/b1）：rollq.sh `4222a9c4…bd13`、roll.sh `a622f2c9…a1e2`、mon.sh `a425bbca…5f2d`、batch-list.sql `9b37ee43…efe4`、common.sh `98a011d9…1a1d`，全表见 MANIFEST。模板与原件的差异只在路径/环境变量（common.sh、rollq.sh、bgroll*.sh、load.sh、s615.sh 哈希因此不同；mon.sh、roll.sh、cov.sh、q.sh、batch.sh、post.sh、batch-list.sql、tests/mon-selftest.sh 与原件相同）。
+- 模板 sha256（本目录 scripts/，入库时计算）：见 [scripts/SHA256SUMS](scripts/SHA256SUMS)。
+
+## 运维席原文（05:20，编排者逐行审核、脱敏后入库）
+| 文件 | 内容 |
+|---|---|
+| [runbook.md](runbook.md) | 实发口径、续批 vs 硬停、守卫时段、监控 11–17、唯一发送席交割四步、未验证项 |
+| [queries.md](queries.md) | 三类只读命令（单批逐行、按 tag 聚合、首段各日覆盖）及 05:11 北京实测 |
+| [coverage.md](coverage.md) | 首段 13 个交易日 vs 全历史；05:11:47–05:11:50 北京逐日沪深北实测 |
+| [ops-templates-t1183.md](ops-templates-t1183.md) | 用户机 b1-exec 保全、三方 sha256、恢复步骤、零外呼演练 |
+| [MANIFEST.md](MANIFEST.md) | 位置、sha256、账本、锁清单（05:20 版） |
+
+脱敏：用户机盘符路径统一改写为 `<团队目录>` / `<团队目录WSL>`；其余文字、数字照运维原文，未验证项照标。
+
+## 3. 只读命令模板（本目录）
+| 文件 | 用途 |
+|---|---|
+| [ro-psql.sh.example](ro-psql.sh.example) | 只读 psql 包装（会话级 read_only），容器名由环境变量给 |
+| [01-running-batches.sql](01-running-batches.sql) | ① 核对批次：在途批、tag、预留/结算 |
+| [02-tag-aggregate.sql](02-tag-aggregate.sql) | ② 按 tag 跨多次尝试聚合，含完成判定 |
+| [03-coverage-day.sql](03-coverage-day.sql) | ③ 查覆盖：目标日沪/深/北 收盘/停牌/缺口 |
+| [04-gaps-first-segment.sql](04-gaps-first-segment.sql) | 首段 13 个交易日各日沪深缺口 |
+- 来源：SQL 主体取自 rollq.sh 的 `review()`、`all_gaps()`、`cov_day()` 与 mon.sh 的 `running_n()`/`reserved_now()`，改为 psql 变量（`:'tag'`、`:'day'`），只保留 select。
+- 已有验证：①原 SQL 主体已由运维在真实库只读执行（t1175 报告：FM1127-B1 复核 settled 500 = reserved 500 = inserted 500）；②本模板 2026-12-02 05:12 北京在隔离临时 PostgreSQL 17 上用虚构代码 999991–999994、920991 建最小表跑通四个 SQL，聚合（两次尝试 285+215=500、okfail=1）与覆盖计数符合预期；在 read_only 会话下 INSERT 被拒绝。**未在用户本机真实库重跑本模板**。
+
+## 4. 实发口径
+- **实发以已结算账本为准**：批末按 tag 聚合的 `settled`。批中 `reserved` 只说明批在推进，**不作实发依据**；settled 与日线行只在批末一次落库，批中查 settled=0 属设计。
+- 入库新增以 `inserted`（+`suspended`）与目标日行数核对。
+
+## 5. 网络错误续批 vs 硬停
+| | 网络错误（可续跑） | 硬停 |
+|---|---|---|
+| 触发 | 出口一次 network 错误（无 HTTP/业务码），或 daily_bars_resume_pending | 麦蕊 STOP / 103 / 429；HALT 闩；7 项告警任一；复核不过（settled≠reserved、missing>0、issues>0、其它日期行） |
+| 系统行为 | 该行 outbox 置 failed/network，已结算部分保留；约 60 秒后系统新建续跑行（同 tag、剩余清单、同一出口） | 不发、不续 |
+| 执行器行为 | `await_resume`：最多等 300 秒见续跑行，最多续 3 次；续完按 tag 聚合复核 | 写 ALERT/STOP 并退出，**不自动重跑** |
+| 人工 | 不手工重试，不改上限 | 原运维只读核因后报编排者/总管理员，裁定后才可恢复 |
+
+## 6. 唯一发送席交割步骤
+1. 旧发送席：等当前批批末（不中途杀批）→ 停滚动进程（`kill` rollq 进程，锁随进程释放）→ 用 01 确认在途 = 0 → 用 02 复核最后一批 → 在账本写「停点｜最后批号｜目标日｜时间」。
+2. 交接内容：停点、各日剩余缺口（04）、本机脚本 sha256、ALERT.txt 是否为空。
+3. 新发送席：只读确认无其他滚动进程（锁未被持有）、在途 = 0；核脚本 sha256 与登记一致；总管理员书面指定其为唯一发送席后，以 `bgrollq.sh <首批TAG:日期>` 或 `bgrollq.sh`（自动轮转）启动。
+4. 任何时刻只允许一个发送进程、一个出口。
+
+## 7. 已知局限
+- rollq.sh 的轮转窗口写死 11-13…12-01（`LOW`/`HIGH`）；12-02 及以后的交易日不在首段内，需改参数或另派。
+- 22:45 后执行器写停点退出，次日需人工续派。
+- 告警分支用桩验证，未在真实 ingest 上做故障注入。
