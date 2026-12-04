@@ -7,8 +7,12 @@ from unittest.mock import Mock
 import pytest
 from app.config import Settings, load_yaml_dir
 from app.config_files import BusinessConfig
+from app.db.tables.licences import mairui_egress_limits
 from app.db.tables.market import quotes_snapshot
 from app.db.tables.ops import ingest_request_log
+from app.ingest import egress
+from app.ingest import egress_limiter as pacing
+from app.ingest.core import IngestCore
 from app.ingest.egress import IncompleteResponseError
 from app.marketdata import realtime_close as bulk
 from app.marketdata import realtime_collect as rt
@@ -442,6 +446,106 @@ def test_pre_send_busy_can_yield_and_retry_but_response_error_cannot(world, monk
         assert conn.execute(
             select(c.status, c.http_status).where(c.requested_at >= CLOSE).order_by(c.requested_at)
         ).all() == [("dropped", None), ("failed", 429)]
+
+
+def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, tmp_path, redis_url):  # noqa: F811
+    allow_bulk(world.engine)
+    settings = Settings(
+        _env_file=None, realtime_quotes_source="mairui", redis_url=redis_url,
+        ingest_paused_key=world.key,
+    )
+    monkeypatch.setenv("MAIRUI_MODE", "live")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    core = IngestCore(world.rates, engine=world.engine)
+    monkeypatch.setattr(rt, "get_ingest_core", lambda: core)
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    morning = NOW.replace(hour=10, minute=23, second=5)
+    now = morning
+    pause_until = morning + dt.timedelta(seconds=5)
+    monkeypatch.setattr(rt, "_now", lambda stamp: stamp or now)
+    monkeypatch.setattr(pacing, "_clock", lambda _conn: now)
+    with world.engine.begin() as conn:
+        conn.execute(mairui_egress_limits.insert().values(scope=pacing.PROVIDER, paused_until=pause_until))
+
+    sent = []
+
+    def transport(path, _secret):
+        assert path == bulk.ENDPOINT
+        sent.append(now)
+        return 200, [dict(QUOTE, t=now.isoformat())]
+
+    def take(at):
+        nonlocal now
+        now = at
+        return bulk.request_market(
+            settings, world.engine, OWNER, clock=lambda: at, upstream=transport,
+            secret_loader=lambda *_: "synthetic-placeholder",
+        )
+
+    with pytest.raises(rt.RealtimeCollectionStoppedError, match="egress_shared_pause"):
+        take(morning)
+    assert not take(pause_until - dt.timedelta(seconds=1)) and sent == []
+    with world.engine.connect() as conn:
+        assert conn.scalar(select(mairui_egress_limits.c.http_attempts).where(
+            mairui_egress_limits.c.scope == pacing.PROVIDER
+        )) == 0
+    mark_wire = pacing.mark_wire
+
+    def pause_after_charge(engine, slot):
+        mark_wire(engine, slot)
+        world.client.set(settings.ingest_paused_key, "1")
+
+    later = morning + dt.timedelta(minutes=2)
+    with monkeypatch.context() as patch:
+        patch.setattr(pacing, "mark_wire", pause_after_charge)
+        assert take(later)["written"] == 1
+    assert sent == [later] and not take(later)
+    assert world.client.delete(settings.ingest_paused_key) == 1
+    assert take(CLOSE)["written"] == 1 and not take(CLOSE + dt.timedelta(minutes=2))
+    assert sent == [later, CLOSE]
+    with world.engine.connect() as conn:
+        c = ingest_request_log.c
+        assert conn.execute(select(c.requester, c.status, c.http_status, c.mairui_code).where(
+            c.requested_at >= morning
+        ).order_by(c.requested_at)).all() == [
+            ("market.intraday", "dropped", None, "bulk_pre_send"),
+            ("market.intraday", "done", 200, None),
+            ("market.close", "done", 200, None),
+        ]
+
+
+@pytest.mark.parametrize(("proven_pre_send", "reason"), [
+    (False, "egress_shared_pause"),
+    (True, "egress_halt_present"),
+])
+def test_bulk_presend_requires_proof_and_respects_halt(
+    world, monkeypatch, tmp_path, proven_pre_send, reason,  # noqa: F811
+):
+    allow_bulk(world.engine)
+    settings = Settings(_env_file=None, realtime_quotes_source="mairui")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    attempted = []
+
+    def stop_after_evidence(*_args, on_pre_send_refusal, **_kwargs):
+        attempted.append(1)
+        if proven_pre_send:
+            on_pre_send_refusal()
+        raise rt.RealtimeCollectionStoppedError(reason)
+
+    monkeypatch.setattr(rt, "_fetch_with_egress", stop_after_evidence)
+    morning = NOW.replace(hour=10, minute=23)
+    with pytest.raises(rt.RealtimeCollectionStoppedError, match=reason):
+        bulk.request_market(settings, world.engine, OWNER, clock=lambda: morning, upstream=stop_after_evidence)
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: CLOSE, upstream=stop_after_evidence)
+    assert len(attempted) == 1
+    with world.engine.connect() as conn:
+        c = ingest_request_log.c
+        assert conn.execute(select(c.status, c.http_status, c.mairui_code).where(
+            c.requested_at == morning
+        )).one() == ("failed", None, "bulk_unconfirmed")
 
 
 def test_invalid_numbers_or_unknown_units_do_not_poison_other_symbols():
