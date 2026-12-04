@@ -42,3 +42,6 @@ c57843f1dc14b108a2a638e63504e6b85507f0cf:docs/strategies/T-R86/README.md:S7-stat
 # G-OPS-GITLEAKSIGNORE-633 / #633：docs/strategies/readers4-field-units.md:20 为公开文档链接 https://www.mairuiapi.com/hsdata#api-273 后接仓库路径，无 licence，S1-mairui-licence-url 正则误报。
 # 来源：#637 push history secret-scan run 46690601713；架构裁定 reports/G-REVIEW-633-ARCH.md R3。只豁免引入提交 7340bf2a 的这一指纹；不放宽规则。
 7340bf2a0446ce00dd33cb51c1dd61d4f31b1e1b:docs/strategies/readers4-field-units.md:S1-mairui-licence-url:20
+
+# 历史日报的 missing() 把这一行的固定字符串写入缺口说明。定时扫描 47193310980 误判该业务标识。
+7e8c655cd702806ba922bd3bbc549b0ad73b1c5c:src/backend/app/reports/dimensions.py:generic-api-key:245
