@@ -180,8 +180,20 @@ class DailyReport(_Report[Account]):
 
 class LateClose(Model):
     security_code: str
+    amount: str | None = None
     close: Money
     fetched_at: dt.datetime
+
+
+class VerifiedDailyAmount(Model):
+    security_code: str
+    amount: Money
+    unit: Literal["CNY"] = "CNY"
+    unit_source: Literal["tdx_daily_crosscheck"] = "tdx_daily_crosscheck"
+    source: Literal["mairui"] = "mairui"
+    endpoint: str
+    fetched_at: dt.datetime
+    verified_at: dt.datetime
 
 
 class LateMarketObservation(Model):
@@ -204,6 +216,7 @@ class LateCloses(Model):
     checked_at: dt.datetime
     licence_available: bool
     items: list[LateClose]
+    amount_items: list[VerifiedDailyAmount] = Field(default_factory=list)
 
 
 class ArchivedReport(_Report[Account | _Valuation[None]]):
