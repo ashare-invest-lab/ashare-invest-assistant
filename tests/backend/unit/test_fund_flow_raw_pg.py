@@ -8,6 +8,7 @@ import uuid
 
 from app.cli import __main__ as cli
 from app.config import Settings
+from app.db.tables.licences import mairui_egress_limits
 from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_lists, egress, fund_flow_raw as flow
@@ -102,7 +103,13 @@ def test_fund_flow_capture_and_scoped_replay(pg_engine, monkeypatch, tmp_path):
     target = tmp_path / "raw.json"
     assert run("read", "--code", code, "--output", str(target)) == 0
     assert target.read_bytes() == payload
+    counter = mairui_egress_limits.c
+    shared = select(counter.http_attempts, counter.quota_units).where(counter.scope == "provider")
+    with pg_engine.connect() as conn:
+        charged = conn.execute(shared).one()
     assert run("capture", "--code", doc["codes"][1]) == 1
+    with pg_engine.connect() as conn:
+        assert conn.execute(shared).one() == charged
     install(doc | {"licence_id": str(foreign)})
     assert run("read", "--code", code) == run("capture", "--code", code) == 1
     assert calls == [("/hsstock/history/transaction/600001/", "?st=20261109&et=20261204")]
@@ -122,3 +129,21 @@ def test_fund_flow_capture_and_scoped_replay(pg_engine, monkeypatch, tmp_path):
             conn.scalar(select(func.count()).where(ingest_request_log.c.dataset == flow.DATASET))
             == 1
         )
+    install(doc)
+    for bad, original in [
+        ({"status": "failed", "http_status": 503}, {"status": "done", "http_status": 200}),
+        ({"licence_id": foreign}, {"licence_id": licence}),
+        ({"dedup_key": "another-stock-window"}, {"dedup_key": log.dedup_key}),
+        ({"finished_at": None}, {"finished_at": now}),
+    ]:
+        wire = ingest_request_log.update().where(ingest_request_log.c.id == r.request_id)
+        with pg_engine.begin() as conn:
+            conn.execute(wire.values(**bad))
+        rejected = tmp_path / "unqualified.json"
+        assert run("read", "--code", code, "--output", str(rejected)) == 1
+        assert run("capture", "--code", code) == 1
+        assert not rejected.exists() and len(calls) == 1
+        with pg_engine.begin() as conn:
+            conn.execute(wire.values(**original))
+    row = json.loads(payload)[0] | {"code": code, "symbol": doc["codes"][1]}
+    assert not flow._matches([row], code, tuple(days))

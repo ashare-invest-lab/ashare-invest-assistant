@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine, delete, func, insert, select, update
+from sqlalchemy import Connection, Engine, and_, delete, func, insert, select, update
 
 from app.db.tables.market import raw_payloads, securities
 from app.db.tables.ops import ingest_request_log
@@ -145,26 +145,47 @@ def _key(identity: dict[str, str]) -> str:
 def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> Receipt | None:
     _bound(conn, grant, code, now)
     identity = _identity(grant, code)
-    r = raw_payloads.c
+    r, q = raw_payloads.c, ingest_request_log.c
+    # Keep the raw marker visible if its transport evidence is absent or contradictory.
+    source = raw_payloads.outerjoin(
+        ingest_request_log,
+        and_(
+            q.id == r.request_id,
+            q.dedup_key == r.params_hash,
+            q.licence_id == grant.licence_id,
+            q.dataset == DATASET,
+            q.endpoint_key == KEY,
+            q.requester == KIND,
+            q.priority == "P2",
+            q.symbols_count == 1,
+            q.status == "done",
+            q.http_status == 200,
+            q.requested_at <= r.fetched_at,
+            q.finished_at >= r.fetched_at,
+            q.finished_at <= now,
+        ),
+    )
     row = conn.execute(
-        select(r.id, r.fetched_at, r.status, r.body, r.body_hash).where(
-            r.endpoint == ENDPOINT, r.params_hash == _key(identity)
-        )
+        select(r.id, r.fetched_at, r.status, r.body, r.body_hash, q.requested_at)
+        .select_from(source)
+        .where(r.endpoint == ENDPOINT, r.params_hash == _key(identity))
     ).one_or_none()
     if row is None:
         return None
-    if row.status != "ok" or row.body.get("request") != identity:
+    if (
+        row.status != "ok"
+        or row.body.get("request") != identity
+        or row.requested_at is None
+        or row.requested_at != dt.datetime.fromisoformat(row.body["requested_at"])
+    ):
         raise FundFlowError("fund_flow_existing_attempt_requires_review")
     raw = base64.b64decode(row.body["content_base64"], validate=True)
     if hashlib.sha256(raw).hexdigest() != row.body_hash:
         raise FundFlowError("fund_flow_raw_hash_mismatch")
+    if not _matches(json.loads(raw), code, open_days(conn, grant.start, grant.end)):
+        raise FundFlowError("fund_flow_raw_identity_mismatch")
     return Receipt(
-        row.id,
-        row.body["request"],
-        dt.datetime.fromisoformat(row.body["requested_at"]),
-        row.fetched_at,
-        row.body_hash,
-        raw,
+        row.id, row.body["request"], row.requested_at, row.fetched_at, row.body_hash, raw
     )
 
 
@@ -190,12 +211,20 @@ def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
             return False
         if not row.keys() & {"zmbtdcje", "zmbddcje", "zmstdcje", "zmsddcje"}:
             return False
-        if "jys" in row and str(row["jys"]).upper() != code[-2:]:
+        if any(str(row[k]).upper() != code[-2:] for k in ("jys", "exchange") if k in row):
             return False
         day = t.date() if t.tzinfo is None else t.astimezone(BEIJING).date()
         if day not in days or any(
             str(row[k]).upper() not in (code, code[:6], code[:6] + code[-2:], code[-2:] + code[:6])
-            for k in ("dm", "code", "stock_code")
+            for k in (
+                "dm",
+                "code",
+                "stock_code",
+                "symbol",
+                "secu_code",
+                "security",
+                "security_code",
+            )
             if k in row
         ):
             return False
@@ -295,6 +324,19 @@ def fetch_fund_flow(
             details["requested_at"] = now.isoformat()
             return True
 
+        denied: FundFlowError | None = None
+
+        def allowed() -> bool:
+            # A false verdict triggers the shared limiter's pre-wire charge reversal.
+            nonlocal denied
+            try:
+                return reserve()
+            except FundFlowError as exc:
+                denied = exc
+            except Exception:  # noqa: BLE001 - no HTTP while authority or reservation is uncertain
+                denied = FundFlowError("fund_flow_reservation_unavailable")
+            return False
+
         def received(raw: bytes) -> None:
             nonlocal packet
             packet = raw, clock()
@@ -322,11 +364,15 @@ def fetch_fund_flow(
                 query=daily_bars.history_query(grant.start, grant.end),
                 decimal=True,
                 preflight=ready,
-                wire_allowed=reserve,
+                wire_allowed=allowed,
                 on_raw_response=received,
                 on_transport=activity,
                 persist_network_backoff=True,
             )
+        except egress.EgressDenied as exc:
+            if denied is not None and exc.code == "wire_authorization_denied":
+                raise denied from None
+            raise
         finally:
             if reserved and unsent:
                 with engine.begin() as conn:
@@ -338,22 +384,26 @@ def fetch_fund_flow(
                     )
         if not reserved or unsent:
             raise FundFlowError("fund_flow_not_sent")
-        ok = (
-            reply.signal == Signal.OK
-            and reply.status == 200
-            and packet is not None
-            and _matches(reply.body, code, days)
+        at = clock()
+        ok = False
+        digest = None
+        # Keep source-shaped raw bytes for audit even if transport or identity failed.
+        # Unstructured upstream errors and reflected credentials are never exported.
+        if (
+            packet is not None
+            and isinstance(reply.body, list)
             and secret.encode() not in packet[0]
             and secret not in json.dumps(reply.body, default=str, ensure_ascii=False)
-        )
-        at = clock()
-        status = "failed"
-        digest = None
-        if ok and packet is not None:
+        ):
+            ok = (
+                reply.signal == Signal.OK
+                and reply.status == 200
+                and _matches(reply.body, code, days)
+            )
             raw, at = packet
             digest = hashlib.sha256(raw).hexdigest()
             details["content_base64"] = base64.b64encode(raw).decode("ascii")
-            status = "ok"
+        status = "ok" if ok else "failed"
         with engine.begin() as conn:
             conn.execute(
                 update(raw_payloads)
