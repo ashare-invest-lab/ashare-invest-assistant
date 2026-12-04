@@ -12,6 +12,7 @@ import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, Tod
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
 
@@ -127,6 +128,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
       const heartbeat = e.data as unknown;
       if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
+      refreshDueTerminalSessions(qc, heartbeat.at);
       const freshness = individualQuoteFreshness(qc);
       if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
