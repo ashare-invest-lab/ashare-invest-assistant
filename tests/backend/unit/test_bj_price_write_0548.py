@@ -32,7 +32,7 @@ CODE = "920001.BJ"
 RAW = b'[ { "t" : "2026-11-12", "o":8.00, "h":8.0, "l":8, "c":8.000, "pc":8, "v":1, "a":8, "sf":0 } ]\n'
 
 
-def _capture(world, tmp_path, monkeypatch, *, write_price=False):
+def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False):
     with world.engine.begin() as conn:
         conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS btree_gist")
         conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
@@ -62,7 +62,7 @@ def _capture(world, tmp_path, monkeypatch, *, write_price=False):
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: GRANT)
     monkeypatch.setattr(daily_lists, "credential", lambda *_: "synthetic-placeholder")
     monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 20)
-    settings = Settings(_env_file=None, daily_bars_source="mairui", redis_url="redis://127.0.0.1:56379/0",
+    settings = Settings(_env_file=None, daily_bars_source="mairui", redis_url=redis_url,
                         ingest_paused_key="ingest:paused:synthetic-bj")
     monkeypatch.setattr(egress, "get_settings", lambda: settings)
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: IngestCore(
@@ -80,9 +80,9 @@ def _capture(world, tmp_path, monkeypatch, *, write_price=False):
     return run["id"], tmp_path / "c", run
 
 
-def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp_path, monkeypatch):
+def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp_path, monkeypatch, redis_url):
     world = c2_world
-    run_id, capture_dir, run = _capture(world, tmp_path, monkeypatch)
+    run_id, capture_dir, run = _capture(world, tmp_path, monkeypatch, redis_url)
     with world.engine.begin() as conn:
         evidence, stats = upsert_bj_capture_price(
             conn, run_id, owner=GRANT.user_id, licence_id=GRANT.licence_id,
@@ -157,9 +157,9 @@ def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp
     assert len(BarsResponse.model_validate(content).items) == 1
 
 
-def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch):
+def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch, redis_url):
     world = c2_world
-    _run_id, _capture_dir, _run = _capture(world, tmp_path, monkeypatch, write_price=True)
+    _run_id, _capture_dir, _run = _capture(world, tmp_path, monkeypatch, redis_url, write_price=True)
     with world.engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(daily_bars)) == 1
         assert _bj_price_counts(conn, GRANT.licence_id, DAY, NOW) == (1, 0)
