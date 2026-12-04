@@ -10,13 +10,13 @@ import datetime as dt
 import json
 import re
 import uuid
-from collections.abc import Collection, Iterable, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from itertools import groupby
 from threading import Lock
-from typing import Literal
+from typing import Literal, cast
 from urllib.parse import quote
 
 from sqlalchemy import Connection, select
@@ -571,16 +571,37 @@ def backfill_history(
 ) -> HistoryResult:
     if dry_run:
         return parse_history(item.code, item.window, [] if body is None else body)
+    response = fetch_history(item, live=live, max_calls=max_calls)
+    if response.signal is not Signal.OK:
+        raise DailyHaltError(f"minute-bars history stopped: {response.signal.value}")
+    if response.status != 200:
+        raise DailyHaltError(f"minute-bars history unexpected HTTP status: {response.status}")
+    live = cast(today.TodayEgress, live)  # fetch_history validated the live source.
+    fetched_at = live.clock()
+    parsed = parse_history(item.code, item.window, response.body)
+    if not parsed.bars:
+        return parsed
+    try:
+        with live.engine.begin() as conn:
+            written = today._write_bars(
+                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at,
+            )
+    except (DailyHaltError, SQLAlchemyError):
+        raise DailyHaltError("minute-bars history write failed") from None
+    return replace(parsed, written=written)
+
+
+def fetch_history(
+    item: HistoryItem, *, live: today.TodayEgress | None, max_calls: int,
+    before_send: Callable[[], None] | None = None,
+    wire_allowed: Callable[[], bool] | None = None,
+) -> egress.EgressResult:
     if type(max_calls) is not int or max_calls != 1:
         raise DailyHaltError("minute-bars history requires an explicit max_calls of 1")
     if live is None or not isinstance(live.licence_id, uuid.UUID):
         raise DailyHaltError(
             "minute-bars history requires controlled egress and a source licence ID"
         )
-    return _fetch_history(item, live)
-
-
-def _fetch_history(item: HistoryItem, live: today.TodayEgress) -> HistoryResult:
     if live.core is None:
         raise egress.EgressDenied("core_unavailable")
     path = history_path(item.code)
@@ -602,6 +623,11 @@ def _fetch_history(item: HistoryItem, live: today.TodayEgress) -> HistoryResult:
             raise DailyHaltError("minute-bars history window ends in the future")
         today._check_db_egress(live, now)
 
+    def at_wire() -> None:
+        check_egress()
+        if before_send is not None:
+            before_send()
+
     check_egress()
     try:
         secret = daily_lists.credential(live.engine, live.licence_id)
@@ -609,11 +635,11 @@ def _fetch_history(item: HistoryItem, live: today.TodayEgress) -> HistoryResult:
         raise DailyHaltError("minute-bars history credential unavailable") from None
     try:
         try:
-            response = egress.mairui_get(
+            return egress.mairui_get(
                 lease=live.lease, core=live.core, engine=live.engine, licence_id=live.licence_id,
                 user_id=live.user_id, path=path, secret=secret, query=query, priority=Priority.P2,
                 clock=live.clock, stop=stop, halt=halt, decimal=True,
-                preflight=check_egress, before_send=check_egress,
+                preflight=check_egress, before_send=at_wire, wire_allowed=wire_allowed,
             )
         except DailyHaltError as exc:
             reason = _sensitive_echo(str(exc), secret)
@@ -622,20 +648,3 @@ def _fetch_history(item: HistoryItem, live: today.TodayEgress) -> HistoryResult:
             raise
     finally:
         secret = ""
-
-    if response.signal is not Signal.OK:
-        raise DailyHaltError(f"minute-bars history stopped: {response.signal.value}")
-    if response.status != 200:
-        raise DailyHaltError(f"minute-bars history unexpected HTTP status: {response.status}")
-    fetched_at = live.clock()
-    parsed = parse_history(item.code, item.window, response.body)
-    if not parsed.bars:
-        return parsed
-    try:
-        with live.engine.begin() as conn:
-            written = today._write_bars(
-                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at,
-            )
-    except (DailyHaltError, SQLAlchemyError):
-        raise DailyHaltError("minute-bars history write failed") from None
-    return replace(parsed, written=written)

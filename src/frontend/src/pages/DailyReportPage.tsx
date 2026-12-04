@@ -4,6 +4,7 @@ import { DailyDimensions } from '../features/daily/DailyDimensions';
 import { FundFlowObservation } from '../features/daily/FundFlowObservation';
 import { LocalCompare } from '../features/daily/LocalCompare';
 import { LateCloses } from '../features/daily/LateCloses';
+import { LateMarketObservation } from '../features/daily/LateMarketObservation';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
@@ -311,6 +312,8 @@ function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?
             <div className="small mono">上涨 <b className="up">{r.market.breadth.up}</b> · 下跌 <b className="down">{r.market.breadth.down}</b> · 涨停 {r.market.breadth.limit_up} · 跌停 {r.market.breadth.limit_down}</div>
           ) : <div className="muted small" data-testid="report-no-breadth">市场宽度：缺失</div>}
           <Lines items={r.market.summary} r={r} />
+          {!r.market.breadth && compareKey && owner &&
+            <LateMarketObservation key={compareKey} report={r} owner={owner} />}
         </section>
         <section className="panel acct-risk" data-testid="report-pending">
           <div className="panel-head"><span className="panel-title">待处理</span></div>
