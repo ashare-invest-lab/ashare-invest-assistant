@@ -242,7 +242,9 @@ def test_listed_prices_recheck_grant_before_transport(listed, monkeypatch):
 
 
 def test_355_listed_plan_preview_with_legacy_capture_cap(listed, monkeypatch):
-    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", NATIVE_BACKFILL_LIMIT)
+    monkeypatch.setattr(
+        fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", NATIVE_BACKFILL_LIMIT
+    )
     with listed.engine.begin() as conn:
         conn.execute(
             insert(securities),
@@ -306,3 +308,43 @@ def test_window_ends_after_reserve_but_before_transport(listed, monkeypatch):
     rc, result = listed.run("pilot", listed.digest, "--until", until.isoformat())
     assert rc == 1 and result["stop_reason"] == "price_plan_window_ended"
     assert result["reserved"] == "0" and not listed.calls
+    assert_no_provider_debit(listed.engine)
+
+
+def assert_no_provider_debit(engine):
+    limits = mairui_egress_limits.c
+    with engine.connect() as conn:
+        charges = conn.execute(
+            select(limits.http_attempts, limits.quota_units).where(
+                limits.scope == "provider"
+            )
+        ).one()
+    assert tuple(charges) == (0, 0)
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_grant_and_deadline_after_final_database_check(listed, monkeypatch, revoke):
+    until = listed.current[0] + dt.timedelta(minutes=3)
+    original = bj._authorized
+    mark = egress_limiter.mark_wire
+
+    def change_after_database_check(*args):
+        result = original(*args)
+        if revoke:
+            monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: None)
+        else:
+            listed.current[0] = until
+        return result
+
+    def arm(*args):
+        mark(*args)
+        monkeypatch.setattr(bj, "_authorized", change_after_database_check)
+
+    monkeypatch.setattr(egress_limiter, "mark_wire", arm)
+    rc, result = listed.run("pilot", listed.digest, "--until", until.isoformat())
+    assert rc == 1
+    assert result["stop_reason"] == (
+        "data_licence_unavailable" if revoke else "price_plan_window_ended"
+    )
+    assert result["reserved"] == "0" and not listed.calls
+    assert_no_provider_debit(listed.engine)

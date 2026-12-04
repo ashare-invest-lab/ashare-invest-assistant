@@ -170,9 +170,7 @@ class _Capture:
     price_plan: PricePlan | None = None
     until: dt.datetime | None = None
 
-    def preflight(self, page: Page) -> None:
-        self.stops.check()
-        now = daily_bars._stamp(self.clock)
+    def check_window(self, page: Page, now: dt.datetime) -> None:
         if self.until is not None and now >= self.until:
             raise BjRefusedError("price_plan_window_ended")
         local = now.astimezone(BEIJING)
@@ -180,6 +178,11 @@ class _Capture:
             raise BjRefusedError("backfill_start_blocked")
         if page.end > local.date() or (page.end == local.date() and local.time() < FINAL_CUTOFF):
             raise BjRefusedError("trade_date_not_final")
+
+    def preflight(self, page: Page, *, at_wire: bool = False) -> None:
+        self.stops.check()
+        now = daily_bars._stamp(self.clock)
+        self.check_window(page, now)
         client = jobs._redis(self.cfg)
         try:
             if client.exists(self.cfg.ingest_paused_key):
@@ -196,20 +199,33 @@ class _Capture:
                 raise BjRefusedError("db_halt_present")
             if _pause(conn, scope, now, core=self.core):
                 raise BjRefusedError("licence_cooldown")
-            current = daily_bars.read_daily_bars_grant(now=now, user_id=grant.user_id)
-            if not _authorized(conn, scope, current, now):
-                raise BjRefusedError("data_licence_unavailable")
+            if not at_wire:
+                current = daily_bars.read_daily_bars_grant(now=now, user_id=grant.user_id)
+                if not _authorized(conn, scope, current, now):
+                    raise BjRefusedError("data_licence_unavailable")
             if until := delayed_until(conn, now, "backfill", len(page.days)):
                 raise egress.EgressDenied("higher_priority_pending", until=until)
             pending = ITEMS.where(
-                outbox.c.kind == daily_bars.KIND, outbox.c.trade_date == local.date(),
+                outbox.c.kind == daily_bars.KIND,
+                outbox.c.trade_date == now.astimezone(BEIJING).date(),
                 outbox.c.batch_kind == "daily", outbox.c.status.in_(("pending", "running")),
             )
             if any(routine(conn, row) for row in conn.execute(pending).mappings()):
                 raise egress.EgressDenied(
                     "higher_priority_pending", until=now + dt.timedelta(seconds=1),
                 )
+            if at_wire and not _authorized(conn, scope, grant, daily_bars._stamp(self.clock)):
+                raise BjRefusedError("data_licence_unavailable")
+        if at_wire:
+            current = daily_bars.read_daily_bars_grant(
+                now=daily_bars._stamp(self.clock), user_id=grant.user_id,
+            )
         self.stops.check()
+        if at_wire:
+            final_time = daily_bars._stamp(self.clock)
+            self.check_window(page, final_time)
+            if current != grant or not valid_grant(current, grant.user_id, final_time):
+                raise BjRefusedError("data_licence_unavailable")
 
     def check_budget(self, conn: Connection) -> None:
         if self.price_plan:
@@ -224,7 +240,7 @@ class _Capture:
         run_id: uuid.UUID | None = None
         stats: dict[str, object] = {}
         received_at: dt.datetime | None = None
-        wire_gate_refused = False
+        wire_refusal: Exception | None = None
         try:
             self.preflight(page)
             with egress.single_egress(self.engine) as lease:
@@ -261,9 +277,8 @@ class _Capture:
                     raw_response = raw
 
                 def plan_wire_allowed() -> bool:
-                    nonlocal wire_gate_refused
+                    nonlocal wire_refusal
                     try:
-                        self.preflight(page)
                         with self.engine.connect() as conn:
                             days = bj.open_days(conn, page.start, page.end)
                             current = PricePlan.read(conn, days, grant, self.cap)
@@ -272,10 +287,10 @@ class _Capture:
                             priced = current.priced(grant, daily_bars._stamp(self.clock))
                             if conn.scalar(priced.where(daily_bars_table.c.code == page.code)):
                                 raise BjRefusedError("already_priced_before_wire")
-                        return True
-                    except BjRefusedError:
-                        wire_gate_refused = True
-                        raise
+                        self.preflight(page, at_wire=True)
+                    except (BjRefusedError, daily_lists.DailyHaltError, egress.EgressDenied) as exc:
+                        wire_refusal = exc
+                    return wire_refusal is None
 
                 def observe(body: object) -> None:
                     nonlocal received_at, response_text
@@ -360,22 +375,26 @@ class _Capture:
                 totals.captured += 1
                 return False
         except egress.EgressDenied as exc:
+            # False at the transport boundary refunds the shared pacing debit.
+            declined = exc.code == "wire_authorization_denied" and wire_refusal is not None
+            if run_id is not None and (declined or exc.code in _DEFERRED):
+                with self.engine.begin() as conn:
+                    bj.release_unsent(conn, run_id)
+                totals.reserved -= 1
+                run_id = None
+            if declined:
+                if isinstance(wire_refusal, egress.EgressDenied):
+                    exc = wire_refusal
+                else:
+                    totals.stop_reason = str(wire_refusal)
+                    return True
             if exc.code in _DEFERRED:
-                if run_id is not None:
-                    with self.engine.begin() as conn:
-                        bj.release_unsent(conn, run_id)
-                    totals.reserved -= 1
                 totals.deferred_reason = exc.code
                 totals.retry_at = exc.until
                 return True
             totals.stop_reason = exc.code
         except (BjRefusedError, daily_lists.DailyHaltError) as exc:
             totals.stop_reason = str(exc)
-            if wire_gate_refused and run_id is not None:
-                with self.engine.begin() as conn:
-                    bj.release_unsent(conn, run_id)
-                totals.reserved -= 1
-                return True
         except Exception:  # noqa: BLE001 - never output database or vendor input
             totals.stop_reason = "daily_bars_bj_failed_no_retry"
         if run_id is not None:
