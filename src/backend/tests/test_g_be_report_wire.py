@@ -279,23 +279,31 @@ def test_report_normalized_amount_without_scoped_unit_evidence(
     assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
 
 
-@pytest.mark.parametrize(("verified_minute", "endpoint_key", "should_resolve"), [
-    (24, "daily_bars.history", True),
-    (31, "daily_bars.history", False),
-    (24, "realtime.quotes", False),
+@pytest.mark.parametrize(("verified_minute", "endpoint_key", "parser_marker", "should_resolve"), [
+    (24, "daily_bars.history", None, True),
+    (31, "daily_bars.history", None, False),
+    (24, "realtime.quotes", None, False),
+    (5, "daily_bars.history", None, False),
+    (5, "daily_bars.history", "same", True),
+    (5, "daily_bars.history", "wrong", False),
+    (24, "daily_bars.history", "wrong", False),
 ])
 def test_report_known_unit_is_frozen_only_when_proved_before_cutoff(
     world: Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    verified_minute: int, endpoint_key: str, should_resolve: bool,
+    verified_minute: int, endpoint_key: str, parser_marker: str | None, should_resolve: bool,
 ) -> None:
     from app.ingest import daily_bars as native
 
     received = at(17, 10).astimezone(dt.UTC)
     item, run = uuid.uuid4(), uuid.uuid4()
+    parser_sha = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
+    run_stats: dict[str, Any] = {"fetched_at": received.isoformat(), "inserted": 1}
+    if parser_marker:
+        run_stats["amount_parser_sha256"] = parser_sha if parser_marker == "same" else "0" * 64
     world.execute(insert(pipeline_runs).values(
         id=run, kind="daily_batch", run_date=DAY, step="daily_bars.fetch",
         status="ok", started_at=at(17, 9), finished_at=at(17, 10),
-        stats={"fetched_at": received.isoformat(), "inserted": 1},
+        stats=run_stats,
     ))
     world.execute(insert(outbox).values(
         id=item, pipeline_run_id=run, user_id=OWNER, source_licence_id=LICENCE,
@@ -312,9 +320,9 @@ def test_report_known_unit_is_frozen_only_when_proved_before_cutoff(
     registry.write_text(json.dumps({
         "source": "mairui", "endpoint": "/hsstock/history/{code}/d/n", "field": "a",
         "markets": ["SH", "SZ"], "unit": "CNY", "multiplier": 1,
-        "parser_sha256": hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest(),
+        "parser_sha256": parser_sha,
         "verified_at": at(17, verified_minute).isoformat(),
-        "received_from": received.isoformat(), "evidence_sha256": "1" * 64,
+        "received_from": at(17, 0).isoformat(), "evidence_sha256": "1" * 64,
     }), encoding="utf-8")
     monkeypatch.setenv("DAILY_AMOUNT_UNIT_EVIDENCE", str(registry))
     analyzed_report_source(world)

@@ -38,9 +38,12 @@ class AmountUnit:
 
 
 @lru_cache(maxsize=1)
-def parser_sha256() -> str:
+def parser_sha256() -> str | None:
     source = Path(__file__).resolve().parents[1] / "ingest" / "daily_bars.py"
-    return hashlib.sha256(source.read_bytes()).hexdigest()
+    try:
+        return hashlib.sha256(source.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def load_amount_unit(as_of: dt.datetime) -> AmountUnit | None:
@@ -89,14 +92,17 @@ _NATIVE_RECEIPT = text("""
       AND o.kind='mairui_daily_bars' AND o.status='done'
       AND p.kind='daily_batch' AND p.step='daily_bars.fetch' AND p.status IN ('ok', 'partial')
       AND p.stats->>'fetched_at'=:received_iso
+      AND (
+        p.stats->>'amount_parser_sha256'=:parser_sha
+        OR (p.stats->>'amount_parser_sha256' IS NULL AND :received<=:verified_at)
+      )
       AND r.licence_id=o.source_licence_id AND r.dataset='daily_bars'
       AND r.endpoint_key='daily_bars.history' AND r.requester='ingest'
       AND r.status='done' AND r.http_status=200
       AND split_part(r.dedup_key, ':', 1)='transport'
       AND split_part(r.dedup_key, ':', 4)<=:day_iso
       AND split_part(r.dedup_key, ':', 5)>=:day_iso
-      AND r.requested_at BETWEEN CAST(:received AS timestamptz)-INTERVAL '15 minutes'
-          AND :received
+      AND r.requested_at BETWEEN p.started_at AND :received
       AND r.finished_at BETWEEN r.requested_at AND :received
 """)
 
@@ -115,6 +121,7 @@ def proved_amount_unit(
     if conn.scalar(_NATIVE_RECEIPT, {
         "owner": owner, "licence": licence, "day": day, "code": code, "received": received,
         "day_iso": day.isoformat(), "received_iso": received.astimezone(dt.UTC).isoformat(),
+        "parser_sha": scope.parser_sha256, "verified_at": scope.verified_at,
     }):
         return scope
     return None

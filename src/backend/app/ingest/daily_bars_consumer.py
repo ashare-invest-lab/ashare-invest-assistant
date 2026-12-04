@@ -61,6 +61,7 @@ from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
+from app.marketdata.daily_amount_unit import parser_sha256
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.marketdata.daily_finality import EARLY_FINAL
@@ -895,6 +896,8 @@ def process(
             if prior_details or "target_results" in audit:
                 stats["target_results"] = [*prior_details, *new_details]
             stats = {**audit, **stats}
+            if adapter and stats.get("fetched_at") and (version := parser_sha256()) is not None:
+                stats["amount_parser_sha256"] = version
             issues = cast(Sequence[str], stats.get("issues", []))
             prior_issues = [
                 i for i in item["stats"].get("issues", []) if i != RECOVERY_WINDOW_HELD

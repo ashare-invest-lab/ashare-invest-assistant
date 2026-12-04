@@ -100,7 +100,8 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
             run_id, item_id = uuid4(), uuid4()
             conn.execute(insert(pipeline_runs).values(
                 id=run_id, kind="daily_batch", run_date=DAY, step="daily_bars.fetch", status="ok",
-                stats={"fetched_at": RECEIVED.isoformat(), "inserted": 1}, finished_at=RECEIVED,
+                started_at=RECEIVED - dt.timedelta(seconds=2), finished_at=RECEIVED,
+                stats={"fetched_at": RECEIVED.isoformat(), "inserted": 1},
             ))
             conn.execute(insert(outbox).values(
                 id=item_id, pipeline_run_id=run_id, user_id=owner, source_licence_id=licence,
