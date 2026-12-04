@@ -310,6 +310,13 @@ def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) ->
         raise DailyBarsPlanError("daily_bars_call_cap_reached")
     for target in days:
         excluded = protected(conn, owner, target, item["source_licence_id"], batch)
+        if (
+            excluded is not None and code in excluded
+            and batch.tag.startswith(daily_market_close.PREFIX)
+            and item["attempted_at"] is None
+            and daily_market_close.prior_paid_gap(conn, item, code, target)
+        ):
+            raise DailyBarsPlanError(daily_market_close.OVERLAPPING_GAP)
         if excluded is None or code in excluded:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
 
