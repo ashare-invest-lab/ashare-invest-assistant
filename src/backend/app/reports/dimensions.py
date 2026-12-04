@@ -118,10 +118,12 @@ def _daily_amount_basis(
         "first_seen_at": seen.isoformat(),
     }
     if active is not None and amount.is_finite() and amount >= 0:
-        scope = load_amount_unit(report_bar_cutoff(day, now))
-        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen)
+        cutoff = report_bar_cutoff(day, now)
+        scope = load_amount_unit(cutoff)
+        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen, as_of=cutoff)
         if proof is not None:
-            basis.update(proof.basis())
+            basis.update(proof.unit.basis())
+            basis["receipt_completed_at"] = proof.completed_at.isoformat()
     return True, basis
 
 

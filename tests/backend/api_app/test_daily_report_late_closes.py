@@ -38,6 +38,9 @@ def archive_hash(engine):
 @pytest.mark.parametrize(("amount", "expected", "unit_scope"), [
     (Decimal("1234.5678"), "1234.5678", "verified"), (Decimal("0"), "0.0000", "wrong_parser"),
     (Decimal("1"), "1.0000", "future_proof"), (Decimal("1"), "1.0000", "wrong_market"),
+    (Decimal("1"), "1.0000", "paid_empty"),
+    (Decimal("1"), "1.0000", "other_target_empty"),
+    (Decimal("1"), "1.0000", "no_writes"),
     (None, None, None), (Decimal("-1"), None, None),
 ])
 def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
@@ -98,10 +101,17 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
         conn.execute(insert(daily_bars).values(bar | {"code": codes[0], "amount": amount}))
         if unit_scope:
             run_id, item_id = uuid4(), uuid4()
+            stats = {"fetched_at": RECEIVED.isoformat(), "inserted": int(unit_scope != "no_writes")}
+            if unit_scope in {"paid_empty", "other_target_empty"}:
+                stats["target_results"] = [{
+                    "code": codes[0] if unit_scope == "paid_empty" else codes[1],
+                    "trade_date": DAY.isoformat(), "missing_reason": "empty_response",
+                }]
             conn.execute(insert(pipeline_runs).values(
-                id=run_id, kind="daily_batch", run_date=DAY, step="daily_bars.fetch", status="ok",
+                id=run_id, kind="daily_batch", run_date=DAY, step="daily_bars.fetch",
+                status="partial" if "target_results" in stats else "ok",
                 started_at=RECEIVED - dt.timedelta(seconds=2), finished_at=RECEIVED,
-                stats={"fetched_at": RECEIVED.isoformat(), "inserted": 1},
+                stats=stats,
             ))
             conn.execute(insert(outbox).values(
                 id=item_id, pipeline_run_id=run_id, user_id=owner, source_licence_id=licence,
@@ -139,8 +149,9 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
     assert item["security_code"] == codes[0] and item["close"] == "11.0000"
     assert item["amount"] == expected
     assert dt.datetime.fromisoformat(item["fetched_at"]) == RECEIVED
-    assert len(result.json()["amount_items"]) == int(unit_scope == "verified")
-    if unit_scope == "verified":
+    expected_proof = unit_scope in {"verified", "other_target_empty"}
+    assert len(result.json()["amount_items"]) == int(expected_proof)
+    if expected_proof:
         amount_item, = result.json()["amount_items"]
         assert amount_item["amount"] == expected and amount_item["unit"] == "CNY"
         assert dt.datetime.fromisoformat(amount_item["verified_at"]) == verified_at

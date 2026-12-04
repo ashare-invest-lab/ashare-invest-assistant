@@ -160,15 +160,15 @@ def late_closes(
                     security_code=row.code, close=format(row.close, "f"),
                     fetched_at=row.fetched_at, amount=amount,
                 ))
-            if amount is None or scope is None or max(row.fetched_at, scope.verified_at) <= cutoff:
+            if amount is None or scope is None:
                 continue
             proof = proved_amount_unit(
-                conn, scope, auth.user_id, licence, row.code, date, row.fetched_at
+                conn, scope, auth.user_id, licence, row.code, date, row.fetched_at, as_of=now
             )
-            if proof is not None:
+            if proof is not None and max(proof.completed_at, proof.unit.verified_at) > cutoff:
                 result.amount_items.append(VerifiedDailyAmount(
                     security_code=row.code, amount=amount, endpoint=ENDPOINT,
-                    fetched_at=row.fetched_at, verified_at=proof.verified_at,
+                    fetched_at=row.fetched_at, verified_at=proof.unit.verified_at,
                 ))
         return result
 
