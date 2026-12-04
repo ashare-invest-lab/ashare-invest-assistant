@@ -594,6 +594,7 @@ def backfill_history(
 def fetch_history(
     item: HistoryItem, *, live: today.TodayEgress | None, max_calls: int,
     before_send: Callable[[], None] | None = None,
+    wire_allowed: Callable[[], bool] | None = None,
 ) -> egress.EgressResult:
     if type(max_calls) is not int or max_calls != 1:
         raise DailyHaltError("minute-bars history requires an explicit max_calls of 1")
@@ -638,7 +639,7 @@ def fetch_history(
                 lease=live.lease, core=live.core, engine=live.engine, licence_id=live.licence_id,
                 user_id=live.user_id, path=path, secret=secret, query=query, priority=Priority.P2,
                 clock=live.clock, stop=stop, halt=halt, decimal=True,
-                preflight=check_egress, before_send=at_wire,
+                preflight=check_egress, before_send=at_wire, wire_allowed=wire_allowed,
             )
         except DailyHaltError as exc:
             reason = _sensitive_echo(str(exc), secret)

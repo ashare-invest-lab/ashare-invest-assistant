@@ -73,20 +73,18 @@ def _history_target(conn: Connection, day: dt.date, now: dt.datetime) -> bool:
             and (not sessions[-1] or local.time() < dt.time(9, 15)))
 
 
+def _owner_allowed(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
+    approved = conn.scalar(select(users.c.id).where(
+        users.c.id == grant.owner, users.c.status == "approved", users.c.deleted_at.is_(None),
+    ))
+    return approved is not None and active_licence_id(conn, grant.owner, now) == grant.licence
+
+
 def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
               *, listed: bool = False) -> tuple[str, ...]:
     if not conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)):
         return ()
-    if (
-        not conn.scalar(
-            select(users.c.id).where(
-                users.c.id == grant.owner,
-                users.c.status == "approved",
-                users.c.deleted_at.is_(None),
-            )
-        )
-        or active_licence_id(conn, grant.owner, now) != grant.licence
-    ):
+    if not _owner_allowed(conn, grant, now):
         return ()
     if listed:
         codes = set(listed_sh_sz_history_codes(conn, day))
@@ -234,7 +232,7 @@ def _spent(
         sent = conn.execute(select(log.id, log.licence_id, log.requested_at, log.dedup_key,
                                    log.status, log.mairui_code).where(
             log.requester == HISTORY_REQUESTER, log.endpoint_key == HISTORY_ENDPOINT,
-            log.requested_at >= start,
+            log.requested_at >= start, log.status != "dropped",
         )).all()
         used = {row.id for row in attempts} | {row.id for row in sent}
         owned = [row for row in sent if row.licence_id == grant.licence]
@@ -396,6 +394,14 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
             )
         claimed = at
 
+    def history_wire_allowed() -> bool:
+        at = clock().astimezone(BEIJING)
+        with engine.connect() as conn:
+            if not _owner_allowed(conn, grant, at) or not _history_target(conn, day, at):
+                return False
+        # Last check after shared pacing has marked the slot, before transport.
+        return not verification_is_offline() and grant_at(clock()) == grant
+
     with egress.single_egress(engine) as lease:
         if lease is None:
             return
@@ -403,8 +409,21 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
         if carry:
             window = history.HistoryWindow(grid[0] - dt.timedelta(seconds=59), grid[-1],
                                            grid, grid, len(grid))
-            response = history.fetch_history(history.HistoryItem(code, window), live=live,
-                                             max_calls=1, before_send=reserve)
+            try:
+                response = history.fetch_history(
+                    history.HistoryItem(code, window), live=live, max_calls=1,
+                    before_send=reserve, wire_allowed=history_wire_allowed,
+                )
+            except egress.EgressDenied as exc:
+                if claimed is None or exc.code != "wire_authorization_denied":
+                    raise
+                # Shared egress proved that transport was never reached. Keep its audit row.
+                with engine.begin() as conn:
+                    conn.execute(update(calls).where(
+                        calls.c.id == attempt, calls.c.requested_at == claimed,
+                        calls.c.status == "queued",
+                    ).values(status="dropped", mairui_code=exc.code, finished_at=clock()))
+                return
         else:
             response = today.fetch_today(code, day, max_calls=1, live=live,
                                          before_send=reserve, priority=priority)

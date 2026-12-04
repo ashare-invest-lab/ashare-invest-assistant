@@ -32,7 +32,7 @@ from app.ingest.state import Priority
 from app.marketdata import owned_daily_read
 from app.marketdata.bars_read import BarsQuery
 from app.workers import ingest
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import (
     _forge_root_readonly,
@@ -234,3 +234,41 @@ def test_gates_before_paid_wire(case):
         conn.execute(trading_calendar.delete().where(trading_calendar.c.date == SATURDAY.date()))
     case.run()
     assert case.wires == [] and case.ledger() == []
+
+
+@pytest.mark.parametrize("change", ["remove", "expire", "licence"])
+def test_history_authorization_at_last_wire_boundary(case, monkeypatch, change):
+    original = egress.pacing.mark_wire
+    expiry = SATURDAY + dt.timedelta(seconds=5)
+    case.install(expires_at=expiry.isoformat())
+    reserved = []
+
+    def mark_then_revoke(engine, slot):
+        original(engine, slot)
+        reserved.append((case.ledger()[0].status, len(case.wires)))
+        if change == "remove":
+            case.receipt.unlink()
+        elif change == "expire":
+            case.now = expiry
+        else:
+            with engine.begin() as conn:
+                conn.execute(update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+                             .values(status="paused_by_admin"))
+
+    with monkeypatch.context() as temporary:
+        temporary.setattr(egress.pacing, "mark_wire", mark_then_revoke)
+        case.run()
+    assert reserved == [("queued", 0)] and case.wires == []
+    assert case.ledger() == [
+        (close._claim_id(USER, DAY, GAP), "dropped", "wire_authorization_denied", None, "P2")
+    ]
+    with case.engine.begin() as conn:
+        conn.execute(update(user_data_licences).where(user_data_licences.c.id == LICENCE)
+                     .values(status="active"))
+    case.now = expiry + dt.timedelta(seconds=5)
+    case.install()
+    _forge_root_readonly(monkeypatch, case.receipt)
+    assert len(case.read(USER, GAP)) == 239
+    case.run()
+    assert case.wires == [(history.history_path(GAP), "?st=20261204093001&et=20261204150000")]
+    assert len(case.read(USER, GAP)) == 240
