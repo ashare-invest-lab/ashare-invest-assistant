@@ -41,6 +41,7 @@ def archive_hash(engine):
     (Decimal("1"), "1.0000", "paid_empty"),
     (Decimal("1"), "1.0000", "other_target_empty"),
     (Decimal("1"), "1.0000", "no_writes"),
+    (Decimal("1"), "1.0000", "unavailable_parser"),
     (None, None, None), (Decimal("-1"), None, None),
 ])
 def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
@@ -132,6 +133,10 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
         from pathlib import Path
 
         parser_sha = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
+        if unit_scope == "unavailable_parser":
+            from app.marketdata import daily_amount_unit
+            parser_sha = None
+            monkeypatch.setattr(daily_amount_unit, "parser_sha256", lambda: None)
         catalogue = tmp_path / "daily-amount-unit.json"
         catalogue.write_text(json.dumps({
             "source": "mairui", "endpoint": "/hsstock/history/{code}/d/n", "field": "a",

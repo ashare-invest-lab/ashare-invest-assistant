@@ -77,7 +77,7 @@ def load_amount_unit(as_of: dt.datetime) -> AmountUnit | None:
         version = doc["parser_sha256"]
         if (
             markets and markets <= {"SH", "SZ"} and _DIGEST.fullmatch(evidence)
-            and version == parser_sha256()
+            and _DIGEST.fullmatch(version) and version == parser_sha256()
             and received_from.tzinfo is not None and verified_at.tzinfo is not None
             and received_from <= verified_at <= as_of
         ):
