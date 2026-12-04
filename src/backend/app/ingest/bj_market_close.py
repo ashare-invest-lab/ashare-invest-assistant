@@ -73,18 +73,20 @@ def advance(
 ) -> None:
     now = daily_bars._stamp(clock)
     local = now.astimezone(BEIJING)
-    if settings.daily_bars_source != "mairui" or local.time() < capture.FINAL_CUTOFF:
-        return
     day = local.date()
-    key = uuid.uuid5(uuid.NAMESPACE_OID, f"{STEP}:{day}")
-    if local.time() >= BACKFILL_LATEST_START:
-        with engine.begin() as conn:
-            conn.execute(
-                update(runs)
-                .where(runs.c.id == key, runs.c.status == "running")
-                .values(status="partial", finished_at=now, error="bj_listed_close_window_ended")
-            )
+    cutoff = day if local.time() >= BACKFILL_LATEST_START else day - dt.timedelta(days=1)
+    with engine.begin() as conn:
+        conn.execute(
+            update(runs)
+            .where(runs.c.step == STEP, runs.c.status == "running", runs.c.run_date <= cutoff)
+            .values(status="partial", finished_at=now, error="bj_listed_close_window_ended")
+        )
+    if (
+        settings.daily_bars_source != "mairui"
+        or not capture.FINAL_CUTOFF <= local.time() < BACKFILL_LATEST_START
+    ):
         return
+    key = uuid.uuid5(uuid.NAMESPACE_OID, f"{STEP}:{day}")
     tag = f"BJ-DCLS-{day:%Y%m%d}"
     stop = capture.StopPaths()
     try:
@@ -129,16 +131,10 @@ def advance(
             plan = PricePlan.listed(conn, day, grant, tag)
         except (bj.BjRefusedError, daily_lists.DailyHaltError):
             return
-        if len(plan.codes) > daily_bars.DAILY_BARS_BACKFILL_BATCH_LIMIT:
+        batch_limit = min(daily_market_close.PAGE_LIMIT, daily_bars.DAILY_BARS_BACKFILL_BATCH_LIMIT)
+        if batch_limit < 1:
             return
-        cap: CallCap = {"tag": tag, "max_calls": len(plan.codes)}
         if state is None:
-            # An outage through the deadline may leave a previous day's intent unfinished.
-            conn.execute(
-                update(runs)
-                .where(runs.c.step == STEP, runs.c.status == "running", runs.c.run_date < day)
-                .values(status="partial", finished_at=now, error="bj_listed_close_window_ended")
-            )
             conn.execute(
                 insert(runs)
                 .values(
@@ -153,6 +149,8 @@ def advance(
                         "pool_sha256": plan.pool_digest,
                         "pool_size": len(plan.codes),
                         "cursor": 0,
+                        "batch_limit": batch_limit,
+                        "pilot": None,
                         "protected": 0,
                     },
                 )
@@ -175,6 +173,15 @@ def advance(
             conn.execute(save.values(error="bj_listed_plan_changed"))
             return
         cursor = stats["cursor"]
+        limit = stats.get("batch_limit", batch_limit)
+        offset = (cursor // limit) * limit
+        cap: CallCap = {
+            "tag": tag if len(plan.codes) <= limit else f"{tag}-{offset}",
+            "max_calls": min(limit, len(plan.codes) - offset),
+        }
+        if cap["max_calls"] > batch_limit:
+            conn.execute(save.values(error="bj_listed_batch_limit_changed"))
+            return
         code = plan.codes[cursor]
         page = bj.Page(code, "n", (day,), day)
         folder = capture._private_capture_dir(CAPTURE_ROOT / f"bj-price-{day:%Y%m%d}")
@@ -192,21 +199,26 @@ def advance(
             until=dt.datetime.combine(day, BACKFILL_LATEST_START, BEIJING),
         )
         totals = capture.Totals()
-        priced = plan.priced(grant, now).where(bars.c.fetched_at >= final_at(day))
+        pilot = stats.get("pilot", plan.codes[0] if cursor else None)
+        target = bars.c.code == code
+        suspended = plan.projected(grant, now, suspended=True)
         try:
             collector.preflight(page)
-            if cursor:
-                plan.require_pilot(engine, grant, folder, now)
-            if not conn.scalar(priced.where(bars.c.code == code)):
-                if bj.previously_attempted(conn, page, grant.licence_id):
-                    if _recover(conn, grant, page, folder, now):
-                        if not cursor:
-                            # Make a recovered pilot visible to the independent owned reader.
-                            return
-                    else:
-                        if not cursor:
-                            raise bj.BjRefusedError("price_plan_pilot_not_verified")
-                        stats["protected"] += 1
+            suspension = conn.scalar(suspended.where(target)) is not None
+            if pilot and not suspension:
+                plan.require_pilot(engine, grant, folder, now, pilot=pilot)
+            attempted = recovered = False
+            if not suspension and not conn.scalar(plan.priced(grant, now).where(target)):
+                attempted = bj.previously_attempted(conn, page, grant.licence_id)
+                if attempted:
+                    recovered = _recover(conn, grant, page, folder, now)
+                    if (
+                        recovered
+                        and not pilot
+                        and conn.scalar(plan.priced(grant, now).where(target))
+                    ):
+                        # Commit the recovered pilot for the independent owned reader.
+                        return
                 else:
                     collector.collect(page, totals)
                     if totals.stop_reason or totals.deferred_reason:
@@ -215,11 +227,25 @@ def advance(
                         )
                         return
                     if not totals.settled:
-                        # A manual race won the exit. Reconcile its durable result next tick.
-                        return
+                        return  # A manual request won the exit. Reconcile next tick.
             fresh = daily_bars._stamp(clock)
-            if not cursor:
-                plan.require_pilot(engine, grant, folder, fresh)
+            if not suspension:
+                visible = conn.scalar(plan.priced(grant, fresh).where(target))
+                if not visible:
+                    # The native writer preserves the first same-source projection.
+                    # Keep the paid original and distinguish a missing final revision.
+                    reason = (
+                        "bj_listed_final_projection_missing"
+                        if recovered or not attempted
+                        else "bj_listed_prior_attempt_protected"
+                    )
+                    if not pilot:
+                        raise bj.BjRefusedError(reason)
+                    stats.setdefault("protected_reasons", {})[code] = reason
+                    stats["protected"] += 1
+                elif not pilot:
+                    plan.require_pilot(engine, grant, folder, fresh, pilot=code)
+                    stats["pilot"] = code
         except (bj.BjRefusedError, egress.EgressDenied) as exc:
             reason = exc.code if isinstance(exc, egress.EgressDenied) else str(exc)
             conn.execute(save.values(error=reason))
@@ -228,17 +254,18 @@ def advance(
         if stats["cursor"] < len(plan.codes):
             conn.execute(save.values(stats=stats, error=None))
             return
-        priced_count = conn.scalar(
+        priced_count = conn.execute(
+            select(func.count()).select_from(plan.priced(grant, fresh).subquery())
+        ).scalar_one()
+        suspended_count = conn.execute(
             select(func.count()).select_from(
-                plan.priced(grant, fresh).where(bars.c.fetched_at >= final_at(day)).subquery()
+                plan.projected(grant, fresh, suspended=True).subquery()
             )
-        )
-        stats["priced"] = priced_count
+        ).scalar_one()
+        stats.update(priced=priced_count, suspended=suspended_count)
+        complete = priced_count + suspended_count == len(plan.codes)
         conn.execute(
             save.values(
-                stats=stats,
-                status="ok" if priced_count == len(plan.codes) else "partial",
-                finished_at=fresh,
-                error=None,
+                stats=stats, status="ok" if complete else "partial", finished_at=fresh, error=None
             )
         )

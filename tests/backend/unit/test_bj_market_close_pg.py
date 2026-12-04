@@ -258,3 +258,96 @@ def test_bj_yields_to_pending_regular_close(close_day):
     assert price_status(w).status == "partial"
     assert price_status(w).error == "bj_listed_close_window_ended"
     assert len(w.bj_wires) == before
+
+
+@pytest.mark.parametrize("installed_limit", [500, 2000])
+def test_501_listed_prices_get_two_capped_groups(close_day, monkeypatch, installed_limit):
+    w = close_day
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", installed_limit)
+    codes = tuple(f"920{i:03d}.BJ" for i in range(1, 502))
+    with w.engine.begin() as conn:
+        conn.execute(insert(securities).values(
+            name="synthetic", exchange="BJ", board="main", type="stock",
+            listing_status="listed", list_date=w.day,
+        ), [{"code": code} for code in codes[2:]])
+    queue_daily(w)
+    w.heartbeat()
+    w.stamp = w.stamp.replace(hour=17, minute=45)
+
+    def tick():
+        close.advance(w.engine, w.settings, runtime.get_ingest_core(), clock=lambda: w.stamp)
+        w.stamp += dt.timedelta(seconds=65)
+
+    tick()
+    first = price_status(w)
+    assert first is not None and first.stats["pool_size"] == 501
+    assert w.bj_wires == [fetcher.bj_history_path(codes[0])]
+    with w.engine.begin() as conn:
+        first_cap = conn.scalar(select(pipeline_runs.c.stats["call_cap"]).where(
+            pipeline_runs.c.step == close.BJ_HISTORY_STEP))
+        assert first_cap["max_calls"] == 500
+        # Model a restart immediately before stock 500 with the intervening prices already present.
+        sample = dict(conn.execute(select(daily_bars).where(daily_bars.c.code == codes[0])).mappings().one())
+        conn.execute(insert(daily_bars), [{**sample, "code":code} for code in codes[1:499]])
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.step == close.STEP).values(
+            stats={**first.stats, "cursor":499}))
+    tick()
+    assert price_status(w).stats["cursor"] == 500
+    tick()
+    tick()
+    assert w.bj_wires == [fetcher.bj_history_path(code) for code in (codes[0], *codes[499:])]
+    assert price_status(w).stats["priced"] == 501 and price_status(w).status == "ok"
+    with w.engine.connect() as conn:
+        pages = {s["code"]:s["call_cap"] for s in conn.scalars(select(pipeline_runs.c.stats).where(
+            pipeline_runs.c.step == close.BJ_HISTORY_STEP))}
+        assert pages[codes[499]] == first_cap
+        assert pages[codes[500]]["max_calls"] == 1 and pages[codes[500]]["tag"] != first_cap["tag"]
+
+
+@pytest.mark.parametrize("state", ["preliminary", "suspended", "suspended_first"])
+def test_existing_projection_and_next_stock(close_day, state):
+    w = close_day
+    code = CODES_BJ[0] if state == "suspended_first" else CODES_BJ[1]
+    suspended = state != "preliminary"
+    third = "920003.BJ"
+    with w.engine.begin() as c:
+        c.execute(insert(securities).values(code=third, name="synthetic", exchange="BJ",
+                  board="main", type="stock", listing_status="listed", list_date=w.day))
+        received = w.stamp if suspended else w.stamp.replace(hour=16)
+        prices = {} if suspended else {"open": 8, "high": 9, "low": 7, "close": 8}
+        c.execute(insert(daily_bars).values(code=code, trade_date=w.day, adj_type="none",
+                  source="mairui", source_licence_id=w.grant.licence_id, is_suspended=suspended,
+                  fetched_at=received, **prices))
+    queue_daily(w)
+    w.heartbeat()
+    w.stamp = w.stamp.replace(hour=17, minute=45)
+    for _ in range(5):
+        close.advance(w.engine, w.settings, runtime.get_ingest_core(), clock=lambda: w.stamp)
+        w.stamp += dt.timedelta(seconds=65)
+    row = price_status(w)
+    assert row.stats["cursor"] == 3 and row.stats["priced"] == 2
+    assert row.stats["suspended"] == int(suspended)
+    assert w.bj_wires.count(fetcher.bj_history_path(third)) == 1
+    if suspended:
+        assert row.status == "ok" and len(w.bj_wires) == 2
+        assert fetcher.bj_history_path(code) not in w.bj_wires
+    else:
+        assert row.status == "partial" and len(set(w.bj_wires)) == len(w.bj_wires) == 3
+        assert row.stats["protected_reasons"][code] == "bj_listed_final_projection_missing"
+        body = OwnedDailyBarsReader(w.engine).read(OWNER,code,BarsQuery("d","none",w.day,w.day,None,1))
+        assert not body["items"][0]["is_final"]
+
+
+def test_window_expires_during_downtime_without_new_grant(close_day):
+    w = close_day
+    queue_daily(w)
+    w.heartbeat()
+    w.stamp = w.stamp.replace(hour=17, minute=45)
+    w.heartbeat()
+    assert price_status(w).stats["cursor"] == 1
+    w.active = None
+    w.stamp = (w.stamp + dt.timedelta(days=1)).replace(hour=8)
+    w.heartbeat()
+    assert price_status(w).status == "partial"
+    assert price_status(w).error == "bj_listed_close_window_ended"
+    assert len(w.bj_wires) == 1
