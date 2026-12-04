@@ -205,6 +205,7 @@ def record_sector_fund_flows(
         if anchor_day not in calendar_days:
             calendar_days[anchor_day] = _open_days(conn, anchor_day)
         days = calendar_days[anchor_day]
+        trade_date: dt.date | None
         if close_day is not None:
             if close_day not in (days or ()) or not close_observation(
                 row.vendor_updated_at, close_day, fetched_at
