@@ -55,7 +55,9 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
   const factText = (fact: TextWithEvidence, inCapital: boolean) => {
     if (!inCapital) return fact.text;
     if (fact === amountFact && rawAmount !== null) {
-      return '成交额 ' + rawAmount + (unitPending ? '（单位待核）' : '')
+      const verified = amountEvidence?.provider === 'mairui' && amountEvidence.epistemic_type === 'fact'
+        && amountEvidence.unit === 'CNY' && !unitPending;
+      return '成交额 ' + rawAmount + (unitPending ? '（单位待核）' : verified ? ' 元' : '')
         + (amountEvidence?.epistemic_type === 'estimate' ? ' · 估算' : '');
     }
     return fact.text.startsWith(AMOUNT_FACT_PREFIX) ? fact.text + '（成交额证据归属待核）' : fact.text;
