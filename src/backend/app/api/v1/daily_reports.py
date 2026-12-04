@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
@@ -12,8 +14,11 @@ from app.aggregates.market_projection import project_daily_report_market
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams, build_page, decode_cursor, page_params
+from app.db.read_snapshot import repeatable_read
+from app.db.tables.market import daily_bars
 from app.db.tables.realtime import daily_reports
-from app.reports.models import DailyReport
+from app.marketdata.daily_finality import final_at
+from app.reports.models import DailyReport, LateClose, LateCloses
 
 router = APIRouter(tags=["daily-reports"])
 
@@ -105,6 +110,47 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
         body = project_component_clock(body, row.generated_at)
         body["market"] = project_daily_report_market(body["market"])
         return body
+
+
+@router.get("/daily-reports/{date}/late-closes")
+def late_closes(
+    date: dt.date, viewer_id: uuid.UUID, generated_at: dt.datetime, auth: AuthDep,
+    engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> LateCloses:
+    from app.marketdata.daily_snapshot import active_licence_id
+    from app.reports.service import latest
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        now = dt.datetime.now(dt.UTC)
+        report = latest(conn, auth.user_id, date)
+        if report is None or report.generated_at != generated_at or report.account_id != account_id:
+            raise AppError(ErrorCode.NOT_FOUND)
+        licence = active_licence_id(conn, auth.user_id, now)
+        result = LateCloses(checked_at=now, licence_available=licence is not None, items=[])
+        codes = [
+            stock["security_code"] for stock in report.body["stocks"]
+            if stock.get("close") is None and stock.get("change_from_previous") != "removed"
+        ]
+        if licence is None or not codes:
+            return result
+        b = daily_bars.c
+        rows = conn.execute(
+            select(b.code, b.close, b.fetched_at).where(
+                b.code.in_(codes), b.trade_date == date, b.adj_type == "none",
+                b.source == "mairui", b.source_licence_id == licence,
+                b.is_suspended.is_(False), b.low > 0, b.low <= b.open, b.low <= b.close,
+                b.high >= b.open, b.high >= b.close, b.high < Decimal("Infinity"),
+                b.fetched_at >= final_at(date), b.fetched_at > report.generated_at,
+                b.fetched_at <= now,
+            ).order_by(b.code)
+        )
+        result.items = [
+            LateClose(security_code=r.code, close=format(r.close, "f"), fetched_at=r.fetched_at)
+            for r in rows
+        ]
+        return result
 
 
 def project_component_clock(body: dict[str, Any], generated_at: dt.datetime) -> dict[str, Any]:

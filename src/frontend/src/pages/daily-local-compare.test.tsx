@@ -70,6 +70,56 @@ function choose(data: unknown = doc) {
   fireEvent.change(screen.getByLabelText('选择本机价格包'), { target: { files: [new NodeFile([raw], name)] } });
 }
 
+it('定稿后正式价格单列，原卡及本机入口保留；收起后重新查询', async () => {
+  const value = { security_code: '999991.SH', close: '12.34', fetched_at: date + 'T10:08:12Z' };
+  let items = [value];
+  let available = true;
+  const read = vi.fn(({ request }: { request: Request }) => {
+    const params = new URL(request.url).searchParams;
+    expect(params.get('viewer_id')).toBe(user.id);
+    expect(params.get('generated_at')).toBe(report.generated_at);
+    return HttpResponse.json({ checked_at: date + 'T10:09:00Z', licence_available: available, items });
+  });
+  server.use(http.get('/api/v1/daily-reports/:date/late-closes', read));
+  const { client, snapshot } = await mount({ stocks: [stock('999991.SH'), stock('999992.SZ')] });
+  const toggle = () => fireEvent.click(screen.getByRole('button', { name: /定稿后正式收盘价/ }));
+  expect(read).not.toHaveBeenCalled();
+  toggle();
+  const prices = await screen.findByRole('table', { name: '定稿后正式价格对照' });
+  expect(prices).toHaveTextContent('12.34');
+  expect(prices).toHaveTextContent(date + ' 18:08:12');
+  expect(prices).toHaveTextContent('无定稿后新价');
+  expect(screen.getByTestId('stc-999991.SH')).toHaveTextContent('收盘价 —（缺数据）');
+  expect(screen.getByText(open)).toBeVisible();
+  expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
+  toggle();
+  items = [];
+  toggle();
+  await screen.findByText('尚未查到定稿后首次可见的当日正式收盘价。');
+  toggle();
+  available = false;
+  toggle();
+  await screen.findByText('本人行情许可当前不可用，暂时无法核对。');
+});
+
+it('切换身份时清除迟到的正式对照响应', async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const read = vi.fn(async () => {
+    await held;
+    return HttpResponse.json({ licence_available: true, checked_at: report.generated_at,
+      items: [{ security_code: '999991.SH', close: '77.77', fetched_at: report.generated_at }] });
+  });
+  server.use(http.get('/api/v1/daily-reports/:date/late-closes', read));
+  const { client } = await mount();
+  fireEvent.click(screen.getByRole('button', { name: '查看定稿后正式收盘价' }));
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  act(() => { client.setQueryData(qk.me, { ...user, id: 'synthetic-other' }); });
+  await act(async () => { release(); });
+  expect(screen.queryByText('77.77')).toBeNull();
+  expect(screen.queryByRole('region', { name: '定稿后正式收盘价' })).toBeNull();
+});
+
 it('只对照同证券同日的缺价卡，不改归档、缓存、URL，不借昨日或其他市场价格', async () => {
   const { client, router, serve, snapshot } = await mount({
     stocks: [stock('999991.SH'), stock('999991.SZ'), stock('999992.SZ'), stock('999993.SH'),
