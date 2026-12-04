@@ -171,6 +171,8 @@ class MarketBasis(Model):
     suspended: MarketCount | None = None
     missing: MarketCount | None = None
     source: str | None = None
+    bj_priced: MarketCount | None = None
+    bj_complete: MarketCount | None = None
 
     @model_validator(mode="after")
     def validate_counts(self) -> MarketBasis:

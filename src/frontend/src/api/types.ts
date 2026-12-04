@@ -575,6 +575,8 @@ export interface MarketBasis {
   snapshot_id: Uuid | null; observed_date: DateStr | null; mode: 'intraday' | 'close' | null; scope: string;
   eligible: number | null; observed: number | null; trading: number | null; suspended: number | null; missing: number | null;
   source: string | null;
+  bj_priced?: number | null;
+  bj_complete?: number | null;
 }
 export interface MarketBreadth {
   up: number | null;

@@ -18,7 +18,7 @@ router = APIRouter(tags=["market"])
 
 
 class ReferencePrices(Shape):
-    source: Literal["tdx_local"] = "tdx_local"
+    source: Literal["tdx_local", "mairui"]
     adj_type: Literal["none"] = "none"
     first_registered_at: dt.datetime
     open: DecimalText
@@ -40,14 +40,25 @@ def public_daily_reference(
     params = request.query_params
     if set(params) != {"code", "day"}:
         raise invalid("query", "expected only code and day")
-    if not re.fullmatch(r"[0-9]{6}\.(SH|SZ)", one(params, "code") or ""):
-        raise invalid("code", "expected a Shanghai or Shenzhen stock code")
+    code_value = one(params, "code") or ""
+    if not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", code_value):
+        raise invalid("code", "expected a Shanghai, Shenzhen or Beijing stock code")
     if one(params, "day") != day.isoformat():
         raise invalid("day", "expected YYYY-MM-DD")
 
     response.headers["Cache-Control"] = "no-store"
     bar, stock = daily_bars.c, securities.c
     with engine.connect() as conn:
+        if code.endswith(".BJ"):
+            from app.marketdata.daily_snapshot import active_licence_id
+            licence = active_licence_id(conn, _auth.user_id, dt.datetime.now(dt.UTC))
+            if licence is None:
+                return DayReference(code=code, trade_date=day, reference=None)
+            source: Literal["tdx_local", "mairui"] = "mairui"
+            source_filter = bar.source_licence_id == licence
+        else:
+            source = "tdx_local"
+            source_filter = bar.source_licence_id.is_(None)
         row = conn.execute(
             select(bar.open, bar.high, bar.low, bar.close, bar.fetched_at)
             .join(securities, stock.code == bar.code)
@@ -57,8 +68,8 @@ def public_daily_reference(
                 stock.exchange == code[-2:],
                 bar.trade_date == day,
                 bar.adj_type == "none",
-                bar.source == "tdx_local",
-                bar.source_licence_id.is_(None),
+                bar.source == source,
+                source_filter,
                 bar.fetched_at <= func.now(),
             )
         ).one_or_none()
@@ -71,6 +82,7 @@ def public_daily_reference(
     if not row.low <= min(row.open, row.close) <= max(row.open, row.close) <= row.high:
         return result
     result.reference = ReferencePrices(
+        source=source,
         first_registered_at=row.fetched_at,
         open=format(row.open, "f"),
         high=format(row.high, "f"),

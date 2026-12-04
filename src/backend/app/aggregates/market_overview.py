@@ -24,6 +24,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -688,6 +689,35 @@ def _full_market_observation(
     )
 
 
+def _bj_price_counts(
+    conn: Connection, licence: uuid.UUID | None, day: dt.date, as_of: dt.datetime,
+) -> tuple[int | None, int | None]:
+    if licence is None:
+        return None, None
+    b = daily_bars.c
+    rows = conn.execute(
+        select(b.open, b.high, b.low, b.close, b.volume, b.amount).where(
+            b.code.endswith(".BJ"), b.trade_date == day,
+            b.source == "mairui", b.source_licence_id == licence,
+            b.adj_type == "none", b.fetched_at <= as_of, b.close > 0,
+            final_daily_bar_clause(b.trade_date, b.fetched_at),
+        )
+    ).all()
+    def values(row: object) -> tuple[object, object, object, object, object, object]:
+        return tuple(getattr(row, name, None) for name in (
+            "open", "high", "low", "close", "volume", "amount",
+        ))
+    priced = sum(
+        all(value is not None and value > 0 for value in values(row)[:4]) for row in rows
+    )
+    complete = sum(
+        all(value is not None and value > 0 for value in values(row)[:4])
+        and values(row)[4] is not None and values(row)[5] is not None
+        for row in rows
+    )
+    return priced, complete
+
+
 def _overview(
     conn: Connection,
     user_id: uuid.UUID,
@@ -854,6 +884,9 @@ def _overview(
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
     if tally.turnover is None:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
+    bj_priced, bj_complete = _bj_price_counts(
+        conn, licence, clock.trade_date, query_as_of,
+    ) if any(code.endswith(".BJ") for code in all_stocks) else (None, None)
     basis = (
         m.MarketBasis(
             observed_date=_observed_date(rows, close_mode) or clock.trade_date,
@@ -864,6 +897,8 @@ def _overview(
             suspended=tally.suspended,
             missing=missing,
             source="mairui",
+            bj_priced=bj_priced,
+            bj_complete=bj_complete,
         )
         if rows and candidate
         else None
