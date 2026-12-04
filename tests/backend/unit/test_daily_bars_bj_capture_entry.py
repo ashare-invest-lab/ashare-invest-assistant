@@ -15,7 +15,7 @@ from app.ingest.upstream import Signal
 from sqlalchemy import func, insert, select
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, GRANT, NOW, world as c2_world
 
-CODES = [f"9209{i:02d}.BJ" for i in range(20)]
+CODES = [f"9209{i:02d}.BJ" for i in range(21)]
 
 
 def test_capture_twenty_pages_only_raw_bytes(c2_world, redis_url, tmp_path, monkeypatch):
@@ -40,10 +40,12 @@ def test_capture_twenty_pages_only_raw_bytes(c2_world, redis_url, tmp_path, monk
     calls = []
 
     def send(**kwargs):
-        calls.append(kwargs.get("path"))
         before = kwargs.get("before_send")
         if before is not None:
             before()
+        if raw is None:
+            raise egress.EgressDenied("higher_priority_pending", until=NOW)
+        calls.append(kwargs.get("path"))
         body = json.loads(raw)
         cb = kwargs.get("on_raw_response")
         if cb is not None:
@@ -56,7 +58,7 @@ def test_capture_twenty_pages_only_raw_bytes(c2_world, redis_url, tmp_path, monk
     monkeypatch.setattr(egress, "mairui_get", send)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: GRANT)
     monkeypatch.setattr(daily_lists, "credential", lambda *_: "synthetic-placeholder")
-    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 20)
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 21)
     settings = Settings(_env_file=None, daily_bars_source="mairui", redis_url=redis_url,
                         ingest_paused_key="ingest:paused:synthetic-bj")
     monkeypatch.setattr(egress, "get_settings", lambda: settings)
@@ -64,14 +66,23 @@ def test_capture_twenty_pages_only_raw_bytes(c2_world, redis_url, tmp_path, monk
         cfg=settings.business.ingest.licences, engine=w.engine))
     monkeypatch.setattr(egress_limiter, "_clock", lambda _: NOW)
     stops = bj.StopPaths(*(tmp_path / name for name in ("STOP", "SHARED", "BJ", "D1")))
-    argv = ["--start", DAY.isoformat(), "--end", DAY.isoformat(), "--codes", ",".join(CODES),
+    argv = ["--start", DAY.isoformat(), "--end", DAY.isoformat(), "--codes", ",".join(CODES[:20]),
             "--tag", "BJ-SYNTHETIC", "--max-calls", "20", "--capture-only", str(tmp_path / "c")]
-    rc = bj.main(argv, settings=settings, engine=w.engine, clock=lambda: NOW, stops=stops)
+    def run(*extra):
+        return bj.main(argv + list(extra), settings=settings, engine=w.engine, clock=lambda: NOW, stops=stops)
+
+    rc = run()
     files = list((tmp_path / "c").glob("*.bytes"))
     assert rc == 0 and len(calls) == 20 and len(files) == 20
     assert all(path.read_bytes() == raw for path in files)
     with w.engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(daily_bars)) == 0
-    before = len(calls)
-    assert bj.main(argv, settings=settings, engine=w.engine, clock=lambda: NOW, stops=stops) == 0
-    assert len(calls) == before
+    assert run() == 0 and len(calls) == 20
+    next_page = ("--codes", CODES[-1], "--tag", "BJ-SYNTHETIC-NEXT")
+    raw = None
+    assert run(*next_page) == 0 and len(calls) == 20
+    raw = b'[ { "echo" : "synthetic-placeholder" } ]'
+    assert run(*next_page) == 1 and len(calls) == 21
+    assert len(list((tmp_path / "c").glob("*.bytes"))) == 20
+    for option, value in (("--max-calls", "21"), ("--page-days", "0"), ("--start", "bad"), ("--tag", "")):
+        assert run(option, value) == 1
