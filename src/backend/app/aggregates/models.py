@@ -120,10 +120,19 @@ class TerminalRow(Model):
     data_as_of: dt.datetime | None
 
 
+class PostCloseVolumeRatio(Model):
+    value: str
+    source: Literal["mairui"]
+    as_of: AwareDatetime
+
+
 class TView(Model):
     vwap: str | None
     dev_pct: str | None
     volume_ratio: str | None
+    post_close_reference: PostCloseVolumeRatio | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     base_qty: str | None
     sellable_qty: str | None
     # §3.7③：阈值未验证时缺省（不输出该键），而非 null。
