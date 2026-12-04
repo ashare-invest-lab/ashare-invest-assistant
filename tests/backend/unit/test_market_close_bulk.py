@@ -448,9 +448,12 @@ def test_pre_send_busy_can_yield_and_retry_but_response_error_cannot(world, monk
         ).all() == [("dropped", None), ("failed", 429)]
 
 
-def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, tmp_path):  # noqa: F811
+def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, tmp_path, redis_url):  # noqa: F811
     allow_bulk(world.engine)
-    settings = Settings(_env_file=None, realtime_quotes_source="mairui", redis_url=None)
+    settings = Settings(
+        _env_file=None, realtime_quotes_source="mairui", redis_url=redis_url,
+        ingest_paused_key=world.key,
+    )
     monkeypatch.setenv("MAIRUI_MODE", "live")
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
@@ -487,8 +490,18 @@ def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, 
         assert conn.scalar(select(mairui_egress_limits.c.http_attempts).where(
             mairui_egress_limits.c.scope == pacing.PROVIDER
         )) == 0
+    mark_wire = pacing.mark_wire
+
+    def pause_after_charge(engine, slot):
+        mark_wire(engine, slot)
+        world.client.set(settings.ingest_paused_key, "1")
+
     later = morning + dt.timedelta(minutes=2)
-    assert take(later)["written"] == 1 and not take(later)
+    with monkeypatch.context() as patch:
+        patch.setattr(pacing, "mark_wire", pause_after_charge)
+        assert take(later)["written"] == 1
+    assert sent == [later] and not take(later)
+    assert world.client.delete(settings.ingest_paused_key) == 1
     assert take(CLOSE)["written"] == 1 and not take(CLOSE + dt.timedelta(minutes=2))
     assert sent == [later, CLOSE]
     with world.engine.connect() as conn:
@@ -502,11 +515,13 @@ def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, 
         ]
 
 
-@pytest.mark.parametrize(("phases", "reason"), [
-    (("wire", "pre_send"), "egress_shared_pause"),
-    (("pre_send",), "egress_halt_present"),
+@pytest.mark.parametrize(("proven_pre_send", "reason"), [
+    (False, "egress_shared_pause"),
+    (True, "egress_halt_present"),
 ])
-def test_bulk_presend_notice_cannot_release_wire_or_halt(world, monkeypatch, tmp_path, phases, reason):  # noqa: F811
+def test_bulk_presend_requires_proof_and_respects_halt(
+    world, monkeypatch, tmp_path, proven_pre_send, reason,  # noqa: F811
+):
     allow_bulk(world.engine)
     settings = Settings(_env_file=None, realtime_quotes_source="mairui")
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
@@ -514,10 +529,10 @@ def test_bulk_presend_notice_cannot_release_wire_or_halt(world, monkeypatch, tmp
     monkeypatch.setenv("MAIRUI_MODE", "replay")
     attempted = []
 
-    def stop_after_evidence(*_args, on_transport, **_kwargs):
+    def stop_after_evidence(*_args, on_pre_send_refusal, **_kwargs):
         attempted.append(1)
-        for phase in phases:
-            on_transport(phase, {})
+        if proven_pre_send:
+            on_pre_send_refusal()
         raise rt.RealtimeCollectionStoppedError(reason)
 
     monkeypatch.setattr(rt, "_fetch_with_egress", stop_after_evidence)

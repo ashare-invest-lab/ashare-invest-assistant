@@ -678,6 +678,7 @@ def mairui_get(
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
+    on_pre_send_refusal: Callable[[], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
 ) -> EgressResult:
@@ -692,6 +693,17 @@ def mairui_get(
                 on_transport(phase, data)
             except Exception:  # noqa: BLE001 - evidence failure never changes delivery
                 logging.getLogger(__name__).warning("Mairui transport observer failed")
+
+    # Keep passive evidence separate from the full observer's post-charge gate checks.
+    wire_started = False
+
+    def observe_pre_send() -> None:
+        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        if on_pre_send_refusal is not None and not wire_started:
+            try:
+                on_pre_send_refusal()
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui pre-send observer failed")
 
     def observe_response(body: object) -> None:
         if on_response is not None:
@@ -746,7 +758,7 @@ def mairui_get(
         check_gates()
         check_shared_state()
     except Exception:
-        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        observe_pre_send()
         raise
     if preflight:
         preflight()
@@ -807,7 +819,6 @@ def mairui_get(
         except Exception as exc:
             raise _BeforeRequestError from exc
 
-    wire_started = False
     authorization_refused = False
     wire_started_at: float | None = None
     try:
@@ -870,7 +881,7 @@ def mairui_get(
                         observe_response(body)
             pre_send_failed = status_code == 0 and not wire_started
             if pre_send_failed:
-                observe_transport("pre_send", {"path": path, "reason": "rejected"})
+                observe_pre_send()
             signal, business_code = response_signal(status_code, body)
             if not pre_send_failed:
                 observe_transport("response", {
@@ -890,7 +901,7 @@ def mairui_get(
                     authorization_refused=authorization_refused,
                 )
     except _BeforeRequestError as exc:
-        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        observe_pre_send()
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
     except ng.EgressBlocked:
@@ -899,7 +910,7 @@ def mairui_get(
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
         if not wire_started:
-            observe_transport("pre_send", {"path": path, "reason": "rejected"})
+            observe_pre_send()
         elif wire_started:
             observe_transport("error", {
                 "path": path,

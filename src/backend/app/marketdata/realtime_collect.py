@@ -509,7 +509,7 @@ def _fetch_with_egress(
     halt: Path,
     query: str = "",
     before_send: Callable[[], None] | None = None,
-    on_transport: Callable[[str, dict[str, object]], None] | None = None,
+    on_pre_send_refusal: Callable[[], None] | None = None,
 ) -> tuple[int, object]:
     if stop.is_file():
         _persist_halt(halt, "STOP")
@@ -545,7 +545,10 @@ def _fetch_with_egress(
                 halt=halt,
                 sender=sender,
                 **({"before_send": before_send} if before_send is not None else {}),
-                **({"on_transport": on_transport} if on_transport is not None else {}),
+                **(
+                    {"on_pre_send_refusal": on_pre_send_refusal}
+                    if on_pre_send_refusal is not None else {}
+                ),
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
