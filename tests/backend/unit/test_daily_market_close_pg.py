@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -78,6 +79,7 @@ def market_close(world, redis_url, monkeypatch):  # noqa: F811
         jobs.QUEUE_KEY,
         jobs.DELAYED_KEY,
         f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day:%Y%m%d}:1715",
+        f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day + dt.timedelta(days=1):%Y%m%d}:1715",
     )
     return w
 
@@ -267,6 +269,77 @@ def test_existing_foreign_row_and_confirmed_suspension(market_close):
         )
 
 
+def test_next_calendar_day_resumes_frozen_close_after_expiry(market_close, monkeypatch):
+    w = market_close
+    monkeypatch.setattr(close, "PAGE_LIMIT", 3)
+    natural(w)
+    w.stamp = w.stamp.replace(hour=22, minute=44)
+    w.heartbeat()  # The first three securities include the settled personal security.
+    w.heartbeat()
+    first = plan(w)
+    assert first["stats"]["cursor"] == 3 and len(w.calls) == 2
+    w.stamp = w.stamp.replace(minute=45)
+    for _ in range(3):
+        w.heartbeat()
+    assert len(w.calls) == 2
+    tomorrow = w.day + dt.timedelta(days=1)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=tomorrow, is_open=False))
+    w.stamp = dt.datetime.combine(tomorrow, dt.time(0, 1), w.stamp.tzinfo)
+    w.active = None
+    w.heartbeat()
+    assert len(w.calls) == 2
+    w.active = w.grant
+    for _ in range(9):
+        w.heartbeat()
+    result = plan(w)
+    assert (result["id"], result["status"]) == (first["id"], "ok")
+    assert result["stats"]["markets"]["SH"]["priced"] == 5
+    assert len(w.calls) == len({path for path, _ in w.calls}) == 5
+    with w.engine.connect() as c:
+        expired = c.execute(select(outbox.c.attempted_at, pipeline_runs.c.stats).join(pipeline_runs)
+                            .where(outbox.c.error_code == "daily_bars_batch_expired")).one()
+        assert expired.attempted_at is None and not expired.stats.get("reserved")
+        assert close.status(c, tomorrow, w.stamp)["state"] == "no_plan"
+
+
+def test_expiry_with_transport_evidence_stops_instead_of_replaying(market_close):
+    w = market_close
+    natural(w)
+    w.stamp = w.stamp.replace(hour=22, minute=44)
+    w.heartbeat()
+    w.stamp = w.stamp.replace(minute=46)
+    for _ in range(6):
+        w.heartbeat()
+    with w.engine.begin() as c:
+        key = c.scalars(select(outbox.c.id).where(
+            outbox.c.error_code == "daily_bars_batch_expired")).first()
+        assert key is not None
+        c.execute(insert(ingest_request_log).values(
+            requested_at=w.stamp, requester="ingest", priority="P2", dataset="daily_bars",
+            endpoint_key="daily_bars.history", dedup_key=f"transport:{key}:synthetic",
+            status="queued", licence_id=w.grant.licence_id))
+    w.stamp = dt.datetime.combine(w.day + dt.timedelta(days=1), dt.time(), w.stamp.tzinfo)
+    for _ in range(3):
+        w.heartbeat()
+    assert plan(w)["status"] == "partial" and len(w.calls) == 1
+
+
+def test_new_close_precedes_previous_incomplete_plan(market_close):
+    w = market_close
+    natural(w)
+    pending_day = plan(w)
+    tomorrow = w.day + dt.timedelta(days=1)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=tomorrow, is_open=True))
+    w.stamp += dt.timedelta(days=1)
+    natural(w)
+    assert len(w.calls) == 2
+    with w.engine.connect() as c:
+        assert close.status(c, tomorrow, w.stamp)["examined"] == 0
+        assert close.status(c, w.day, w.stamp)["examined"] == pending_day["stats"]["cursor"] == 0
+
+
 def test_old_unsettled_122_remains_unchanged(market_close):
     w = market_close
     with w.engine.begin() as c:
@@ -366,3 +439,7 @@ def test_restart_after_wire_without_response_never_resends(market_close, monkeyp
         ledger = c.execute(select(outbox.c.status, pipeline_runs.c.stats).join(pipeline_runs)
                            .where(outbox.c.attempted_at.is_not(None), outbox.c.batch_kind == "backfill")).one()
         assert ledger.status == "halted" and ledger.stats["reserved"] == 1 and ledger.stats["settled"] == 0
+    w.stamp = dt.datetime.combine(w.day + dt.timedelta(days=1), dt.time(0, 1), w.stamp.tzinfo)
+    for _ in range(3):
+        w.heartbeat()
+    assert len(wires) == 1

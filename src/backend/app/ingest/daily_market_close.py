@@ -14,6 +14,7 @@ from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs as runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_multiday as multi
@@ -140,15 +141,22 @@ def settled_gap(tag: str, day: dt.date, state: str, error: str | None,
                 for reason in ("empty_response", "target_date_missing")])
 
 
-def _group(conn: Connection, day: dt.date, tag: str) -> dict[str, str]:
+def _group(
+    conn: Connection, day: dt.date, tag: str, *, distinguish_expiry: bool = False
+) -> dict[str, str]:
     o = outbox.c
     rows = conn.execute(select(o.id, o.status, o.error_code, o.attempted_at, runs.c.status,
-                               runs.c.stats).join_from(outbox, runs).where(
+                               runs.c.error, runs.c.stats).join_from(outbox, runs).where(
         o.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag))
     progress = {}
-    for key, state, error, attempted, run_state, ledger in rows:
+    for key, state, error, attempted, run_state, run_error, ledger in rows:
         if attempted is not None and settled_gap(tag, day, state, error, ledger):
             state = "done"  # Transport settled; preserve the original missing data and failed row.
+        elif (distinguish_expiry and attempted is None and state == run_state == "failed"
+              and error == run_error == "daily_bars_batch_expired"
+              and ledger.get("reserved", 0) == ledger.get("settled", 0) == 0
+              and not ledger.get("response")):
+            state = "expired_unsent"
         elif run_state in {"failed", "partial"}:
             state = "failed"
         progress[str(key)] = state
@@ -200,16 +208,26 @@ def advance(
     from app.ingest.daily_bars_schedule import delayed_until
 
     local = now.astimezone(BEIJING)
-    if not START <= local.time() < BACKFILL_LATEST_START:
+    if local.time() >= BACKFILL_LATEST_START:
         return
-    day = local.date()
     with engine.begin() as conn:
-        query = select(runs).where(runs.c.id == _id(day), runs.c.step == STEP)
+        day = local.date()
+        previous = local.time() < START
+        query = select(runs).where(runs.c.step == STEP)
+        if previous:
+            # Only a previously frozen parent may continue. Prefer the most recent close.
+            query = query.where(runs.c.status == "running", runs.c.run_date < day).order_by(
+                runs.c.run_date.desc()).limit(1)
+        else:
+            query = query.where(runs.c.id == _id(day))
         plan = conn.execute(query.with_for_update()).mappings().first()
-        if plan is None:
+        if plan is None and not previous:
             _request(conn, day, now)
             plan = conn.execute(query.with_for_update()).mappings().first()
         if plan is None or plan["status"] != "running":
+            return
+        day = plan["run_date"]
+        if plan["id"] != _id(day):
             return
         stats = dict(plan["stats"])
         owner, licence = uuid.UUID(stats["owner"]), uuid.UUID(stats["licence"])
@@ -242,10 +260,18 @@ def advance(
             hold("daily_bars_upstream_halted")
             return
         tag = stats.get("active_tag")
+        offset = stats["cursor"]
         if tag:
-            group = _group(conn, day, tag)
+            group = _group(conn, day, tag, distinguish_expiry=True)
             blocked = {"failed", "halted"}.intersection(group.values())
-            if set(group) != set(stats["active_ids"]) or blocked:
+            expired = [key for key, state in group.items() if state == "expired_unsent"]
+            log = ingest_request_log.c
+            has_wire = expired and conn.scalar(select(log.id).where(
+                log.requested_at >= dt.datetime.combine(day, START, BEIJING),
+                log.endpoint_key == "daily_bars.history", log.status != "dropped",
+                func.split_part(log.dedup_key, ":", 1) == "transport",
+                func.split_part(log.dedup_key, ":", 2).in_(expired)).limit(1))
+            if set(group) != set(stats["active_ids"]) or blocked or has_wire:
                 _stop_unsent(conn, stats["active_ids"], grant, day, tag, now)
                 stats["markets"] = coverage(conn, pool, day, licence, now)
                 conn.execute(
@@ -257,9 +283,15 @@ def advance(
                     )
                 )
                 return
-            if any(state != "done" for state in group.values()):
+            if any(state not in {"done", "expired_unsent"} for state in group.values()):
                 return
-        offset = stats["cursor"]
+            if expired:
+                if not previous or tag.endswith(f"-R{local:%Y%m%d}"):
+                    hold("daily_bars_batch_expired")
+                    return
+                # Re-plan the same slice. The existing no-replay check excludes every
+                # previous paid attempt, including settled responses with no price.
+                offset = stats["group_start"]
         if offset == len(pool):
             stats["markets"] = coverage(conn, pool, day, licence, now)
             complete = bool(pool) and all(m["missing"] == 0 for m in stats["markets"].values())
@@ -278,7 +310,9 @@ def advance(
         if multi.held(conn, now, halt, paused):
             hold("daily_bars_priority_or_pause")
             return
-        batch = multi.MultidayBatch(f"{PREFIX}{day:%Y%m%d}-{offset}", PAGE_LIMIT, page_days=1)
+        suffix = f"-R{local:%Y%m%d}" if previous else ""
+        batch = multi.MultidayBatch(
+            f"{PREFIX}{day:%Y%m%d}-{offset}{suffix}", PAGE_LIMIT, page_days=1)
         part = pool[offset : offset + PAGE_LIMIT]
         try:
             with conn.begin_nested():
@@ -360,8 +394,9 @@ def status(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, object
     if row is None:
         return {"day": day.isoformat(), "state": "no_plan"}
     stats = row.stats
-    deadline = dt.datetime.combine(day, BACKFILL_LATEST_START, BEIJING)
-    state = "window_ended" if row.status == "running" and now >= deadline else row.status
+    state = row.status
+    if state == "running" and now.astimezone(BEIJING).time() >= BACKFILL_LATEST_START:
+        state = "window_ended"
     return {
         "day": day.isoformat(),
         "state": state,
