@@ -9,6 +9,7 @@ from app.config import Settings, load_yaml_dir
 from app.config_files import BusinessConfig
 from app.db.tables.market import quotes_snapshot
 from app.db.tables.ops import ingest_request_log
+from app.ingest.egress import IncompleteResponseError
 from app.marketdata import realtime_close as bulk
 from app.marketdata import realtime_collect as rt
 from app.marketdata import realtime_publish as publisher
@@ -172,8 +173,8 @@ def test_close_refresh_requires_committed_receipt(world, monkeypatch, tmp_path, 
         )
 
 
-@pytest.mark.parametrize("price", [10, 0])
-def test_close_is_consumed_across_authorized_owners(world, monkeypatch, tmp_path, price):  # noqa: F811
+@pytest.fixture
+def second_bulk_owner(world):  # noqa: F811
     import uuid
 
     from app.db.tables.licences import user_data_licences
@@ -202,8 +203,15 @@ def test_close_is_consumed_across_authorized_owners(world, monkeypatch, tmp_path
                 licence_hmac=licence.bytes,
             )
         )
-    allow_bulk(world.engine)
     allow_bulk(world.engine, licence)
+    return other
+
+
+@pytest.mark.parametrize("price", [10, 0])
+def test_close_is_consumed_across_authorized_owners(
+    world, monkeypatch, tmp_path, price, second_bulk_owner  # noqa: F811
+):
+    allow_bulk(world.engine)
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
     monkeypatch.setenv("MAIRUI_MODE", "replay")
@@ -218,7 +226,7 @@ def test_close_is_consumed_across_authorized_owners(world, monkeypatch, tmp_path
     assert first["responses"] == 1
     later = CLOSE + dt.timedelta(seconds=61)
     assert not bulk.request_market(
-        settings, world.engine, other, clock=lambda: later, upstream=send
+        settings, world.engine, second_bulk_owner, clock=lambda: later, upstream=send
     )
     assert sent == [bulk.ENDPOINT]
     with world.engine.connect() as conn:
@@ -226,29 +234,38 @@ def test_close_is_consumed_across_authorized_owners(world, monkeypatch, tmp_path
         assert owners == ([LICENCE] if price else [])
 
 
-def test_unconfirmed_attempt_is_not_reissued(world, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize(
+    ("failure", "http_status"), [(TimeoutError, None), (IncompleteResponseError, 200)]
+)
+def test_unconfirmed_attempt_is_not_reissued(
+    world, monkeypatch, tmp_path, failure, http_status  # noqa: F811
+):
     allow_bulk(world.engine)
     settings = Settings(realtime_quotes_source="mairui")
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
     monkeypatch.setenv("MAIRUI_MODE", "replay")
 
-    def uncertain(*_):
-        raise TimeoutError
+    attempts = []
 
-    def take():
+    def uncertain(*_):
+        attempts.append(1)
+        raise failure()
+
+    def take(at):
         return bulk.request_market(
-            settings, world.engine, OWNER, clock=lambda: CLOSE, upstream=uncertain
+            settings, world.engine, OWNER, clock=lambda: at, upstream=uncertain
         )
 
-    with pytest.raises(TimeoutError):
-        take()
-    assert not take()
+    with pytest.raises(failure):
+        take(CLOSE)
+    assert not take(CLOSE + dt.timedelta(minutes=2))
+    assert attempts == [1]
     with world.engine.connect() as conn:
         receipt = conn.execute(
             select(ingest_request_log).where(ingest_request_log.c.requested_at == CLOSE)
         ).one()
-        assert receipt.status == "failed" and receipt.http_status is None
+        assert receipt.status == "failed" and receipt.http_status == http_status
         assert not conn.scalar(select(quotes_snapshot.c.code))
 
 
@@ -262,6 +279,79 @@ def test_bulk_insert_with_generic_prepared_plan(world):  # noqa: F811
             r = dict(rows[0], ts=CLOSE + dt.timedelta(seconds=i))
             assert rt._write_rows(conn, [r], uuid.uuid4()) == 1
         assert rt._write_rows(conn, [r], uuid.uuid4()) == 0
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status", "expected_code", "resumes"),
+    [
+        (IncompleteResponseError, 200, "incomplete_response", True),
+        (TimeoutError, None, "bulk_unconfirmed", False),
+    ],
+)
+def test_intraday_bulk_failure_through_the_close(
+    world, monkeypatch, tmp_path, failure, expected_status, expected_code, resumes  # noqa: F811
+):
+    allow_bulk(world.engine)
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    settings = Settings(realtime_quotes_source="mairui")
+    morning = NOW.replace(hour=10, minute=0, second=0, microsecond=0)
+    sent = []
+
+    def tick(at):
+        def reply(path, _secret):
+            if path == bulk.ENDPOINT:
+                sent.append(at)
+                if len(sent) == 1:
+                    raise failure()
+            return 200, [dict(QUOTE, t=at.isoformat())]
+
+        return rt.realtime_quotes_task(
+            settings, engine=world.engine, clock=lambda: at, upstream=reply
+        )
+
+    with pytest.raises(failure):
+        tick(morning)
+    with world.engine.connect() as conn:
+        log = ingest_request_log.c
+        assert conn.execute(
+            select(log.status, log.http_status, log.mairui_code).where(
+                log.requester == "market.intraday", log.requested_at == morning
+            )
+        ).one() == ("failed", expected_status, expected_code)
+        assert not conn.scalar(select(quotes_snapshot.c.code).where(
+            quotes_snapshot.c.payload["endpoint"].astext == bulk.SOURCE_KEY
+        ))
+
+    next_slot = morning + dt.timedelta(seconds=60)
+    for clock in (morning, morning + dt.timedelta(seconds=59), next_slot, CLOSE, CLOSE):
+        tick(clock)
+    assert sent == ([morning, next_slot, CLOSE] if resumes else [morning])
+
+
+def test_incomplete_intraday_allowance_stays_with_original_licence(
+    world, monkeypatch, tmp_path, second_bulk_owner  # noqa: F811
+):
+    allow_bulk(world.engine)
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    settings = Settings(realtime_quotes_source="mairui")
+    morning = NOW.replace(hour=10, minute=0)
+
+    def incomplete(*_):
+        raise IncompleteResponseError()
+
+    with pytest.raises(IncompleteResponseError):
+        bulk.request_market(
+            settings, world.engine, OWNER, clock=lambda: morning, upstream=incomplete
+        )
+    for at in (morning + dt.timedelta(minutes=2), CLOSE):
+        assert not bulk.request_market(
+            settings, world.engine, second_bulk_owner, clock=lambda at=at: at,
+            upstream=lambda *_: pytest.fail("an incomplete observation belongs to its licence"),
+        )
 
 
 def test_normal_scheduler_keeps_personal_first_and_requires_endpoint_access(
