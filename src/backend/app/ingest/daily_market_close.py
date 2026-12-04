@@ -125,10 +125,11 @@ def _request(conn: Connection, day: dt.date, now: dt.datetime) -> None:
 
 
 def settled_gap(tag: str, day: dt.date, state: str, error: str | None,
-                ledger: Mapping[str, object]) -> bool:
-    """Only a settled, single-date DCLS response can release the next independent stock."""
+                ledger: Mapping[str, object], *, recheck_empty: bool = False) -> bool:
+    """A proven, charged gap can release the next independent stock in these two workflows."""
     codes = ledger.get("codes_filter")
-    if (not tag.startswith(PREFIX) or state != "failed" or error != "daily_bars_multiday_incomplete"
+    if (not (tag.startswith(PREFIX) or recheck_empty) or state != "failed"
+            or error != "daily_bars_multiday_incomplete"
             or not isinstance(codes, list) or len(codes) != 1):
         return False
     code, date = codes[0], day.isoformat()
@@ -137,7 +138,8 @@ def settled_gap(tag: str, day: dt.date, state: str, error: str | None,
             and ledger.get("issues") == [f"daily_bars_missing:{code}"]
             and ledger.get("target_results") in [
                 [{"code": code, "trade_date": date, "missing_reason": reason}]
-                for reason in ("empty_response", "target_date_missing")])
+                for reason in (("empty_response",) if recheck_empty else
+                               ("empty_response", "target_date_missing"))])
 
 
 def _group(conn: Connection, day: dt.date, tag: str) -> dict[str, str]:

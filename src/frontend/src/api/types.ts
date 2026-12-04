@@ -617,6 +617,7 @@ export interface TView {
   vwap: Decimal | null;
   dev_pct: Decimal | null;
   volume_ratio: Decimal | null;
+  post_close_reference?: { value: Decimal; source: 'mairui'; as_of: string };
   base_qty: Decimal | null;
   sellable_qty: Decimal | null;
   dev_pct_threshold?: Decimal | null;
