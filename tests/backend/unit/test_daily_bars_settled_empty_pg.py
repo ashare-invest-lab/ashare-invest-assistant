@@ -5,9 +5,10 @@ import uuid
 import pytest
 from app.aggregates.market_overview import _daily_rows
 from app.db.tables.daily_bars import outbox
-from app.db.tables.market import quotes_snapshot, securities
+from app.db.tables.market import daily_bars, quotes_snapshot, securities
 from app.db.tables.ops import ingest_request_log as requests
 from app.db.tables.realtime import pipeline_runs
+from app.ingest import daily_reference_audit
 from app.ingest.daily_bars_multiday import MultidayBatch, schedule
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import insert, select, update
@@ -128,8 +129,19 @@ def evidence(world):  # noqa: F811
     return w
 
 
-def test_only_two_confirmed_empties_reach_formal_reader(evidence):
+@pytest.mark.parametrize("has_local_reference", [False, True])
+def test_only_two_confirmed_empties_reach_formal_reader(evidence, monkeypatch, has_local_reference):
     w = evidence
+    if has_local_reference:
+        audit_dir = w.root / "audit"
+        audit_dir.mkdir(mode=0o700)
+        monkeypatch.setattr(daily_reference_audit, "AUDIT_DIR", audit_dir)
+        with w.engine.begin() as conn:
+            conn.execute(insert(daily_bars).values(
+                code=CODES[0], trade_date=DAY, adj_type="none", open=6, high=6, low=6,
+                close=6, volume=200, amount=1200, source="tdx_local",
+            ))
+            assert not _daily_rows(conn, (CODES[0],), LICENCE, DAY, NOW, exact_day=True)
     # Only the third, previously unattempted code is new under the ordinary policy.
     assert plan(w, opt_in=False).pages == 1
     assert plan(w, apply=True).enqueued == 2

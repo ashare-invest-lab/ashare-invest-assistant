@@ -12,6 +12,7 @@ from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, quotes_snapshot
 from app.db.tables.ops import ingest_request_log
 from app.ingest.daily_bars_routine import BEIJING, ITEMS, routine
+from app.marketdata.local_daily_reference import replaceable_local_day
 from app.marketdata.realtime_close import SOURCE_KEY
 
 
@@ -26,7 +27,9 @@ def _later_close(
     q, r, b = quotes_snapshot.c, ingest_request_log.c, daily_bars.c
     close = dt.datetime.combine(day, dt.time(15), BEIJING)
     midnight = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING)
-    existing = select(b.code).where(b.code == code, b.trade_date == day, b.adj_type == "none")
+    existing = select(b.code).where(
+        b.code == code, b.trade_date == day, b.adj_type == "none", ~replaceable_local_day()
+    )
     return bool(
         conn.scalar(
             select(q.row_id)
