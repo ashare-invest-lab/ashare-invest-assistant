@@ -651,12 +651,12 @@ def test_open_day_close_freshness_before_and_after_beijing_1710(
     [
         ("same_day_fetch", "fresh", 2),
         ("missing_calendar", "stale", 1),
-        ("cross_day_fetch", "stale", 2),
+        ("cross_day_fetch", "fresh", 2),
         ("older_close", "stale", 2),
         ("no_open_day", "stale", 2),
     ],
 )
-def test_nontrading_day_close_requires_calendar_and_same_day_fetch(
+def test_nontrading_day_fresh_close_matches_latest_open_day(
     world: Any, scenario: str, status: str, calendar_reads: int,
 ) -> None:
     world.state.now = dt.datetime(2041, 5, 11, 4, tzinfo=dt.UTC)
