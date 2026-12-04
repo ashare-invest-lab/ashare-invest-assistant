@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from itertools import zip_longest
 from pathlib import Path
 
@@ -33,10 +33,6 @@ def _id(day: dt.date) -> uuid.UUID:
     return uuid.uuid5(uuid.NAMESPACE_OID, f"{STEP}:{day}")
 
 
-def _tag(day: dt.date, offset: int) -> str:
-    return f"{PREFIX}{day:%Y%m%d}-{offset}"
-
-
 def _pool(conn: Connection, day: dt.date) -> list[str]:
     codes = fetcher.listed_sh_sz_history_codes(conn, day)
     sh = (code for code in codes if code.endswith(".SH"))
@@ -49,7 +45,6 @@ def coverage(
 ) -> dict[str, dict[str, int]]:
     """Count only the authorized licence's visible final prices or explicit suspensions."""
     b = daily_bars.c
-    final = final_at(day)
     complete = and_(
         *(b[name].is_not(None) for name in ("open", "high", "low", "close", "volume", "amount"))
     )
@@ -62,7 +57,7 @@ def coverage(
             b.source == "mairui",
             b.source_licence_id == licence,
             b.adj_type == "none",
-            b.fetched_at.between(final, now),
+            b.fetched_at.between(final_at(day), now),
             b.is_suspended.is_(True) | (b.is_suspended.is_(False) & complete),
         )
         .group_by("market", b.is_suspended)
@@ -129,16 +124,35 @@ def _request(conn: Connection, day: dt.date, now: dt.datetime) -> None:
         return
 
 
-def _group(conn: Connection, day: dt.date, tag: str) -> Sequence[RowMapping]:
-    return (
-        conn.execute(
-            select(outbox.c.id, outbox.c.status, runs.c.status.label("run_status"))
-            .join_from(outbox, runs)
-            .where(outbox.c.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag)
-        )
-        .mappings()
-        .all()
-    )
+def settled_gap(tag: str, day: dt.date, state: str, error: str | None,
+                ledger: Mapping[str, object]) -> bool:
+    """Only a settled, single-date DCLS response can release the next independent stock."""
+    codes = ledger.get("codes_filter")
+    if (not tag.startswith(PREFIX) or state != "failed" or error != "daily_bars_multiday_incomplete"
+            or not isinstance(codes, list) or len(codes) != 1):
+        return False
+    code, date = codes[0], day.isoformat()
+    return (ledger.get("reserved") == ledger.get("settled") == ledger.get("missing") == 1
+            and ledger.get("plan") == [[code, date, date]] and not ledger.get("response")
+            and ledger.get("issues") == [f"daily_bars_missing:{code}"]
+            and ledger.get("target_results") in [
+                [{"code": code, "trade_date": date, "missing_reason": reason}]
+                for reason in ("empty_response", "target_date_missing")])
+
+
+def _group(conn: Connection, day: dt.date, tag: str) -> dict[str, str]:
+    o = outbox.c
+    rows = conn.execute(select(o.id, o.status, o.error_code, o.attempted_at, runs.c.status,
+                               runs.c.stats).join_from(outbox, runs).where(
+        o.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag))
+    progress = {}
+    for key, state, error, attempted, run_state, ledger in rows:
+        if attempted is not None and settled_gap(tag, day, state, error, ledger):
+            state = "done"  # Transport settled; preserve the original missing data and failed row.
+        elif run_state in {"failed", "partial"}:
+            state = "failed"
+        progress[str(key)] = state
+    return progress
 
 
 def _stop_unsent(
@@ -230,10 +244,8 @@ def advance(
         tag = stats.get("active_tag")
         if tag:
             group = _group(conn, day, tag)
-            if {str(r["id"]) for r in group} != set(stats["active_ids"]) or any(
-                r["status"] in {"failed", "halted"} or r["run_status"] in {"failed", "partial"}
-                for r in group
-            ):
+            blocked = {"failed", "halted"}.intersection(group.values())
+            if set(group) != set(stats["active_ids"]) or blocked:
                 _stop_unsent(conn, stats["active_ids"], grant, day, tag, now)
                 stats["markets"] = coverage(conn, pool, day, licence, now)
                 conn.execute(
@@ -245,7 +257,7 @@ def advance(
                     )
                 )
                 return
-            if any(r["status"] != "done" for r in group):
+            if any(state != "done" for state in group.values()):
                 return
         offset = stats["cursor"]
         if offset == len(pool):
@@ -266,7 +278,7 @@ def advance(
         if multi.held(conn, now, halt, paused):
             hold("daily_bars_priority_or_pause")
             return
-        batch = multi.MultidayBatch(_tag(day, offset), PAGE_LIMIT, page_days=1)
+        batch = multi.MultidayBatch(f"{PREFIX}{day:%Y%m%d}-{offset}", PAGE_LIMIT, page_days=1)
         part = pool[offset : offset + PAGE_LIMIT]
         try:
             with conn.begin_nested():
@@ -283,7 +295,7 @@ def advance(
                     apply=True,
                     grant_reader=lambda _: grant,
                 )
-                ids = [str(row["id"]) for row in _group(conn, day, batch.tag)]
+                ids = list(_group(conn, day, batch.tag))
                 if (
                     result.uncertain_days
                     or result.enqueued != result.pages
@@ -334,10 +346,7 @@ def check_group(
         or code not in s["pool"][s["group_start"] : s["cursor"]]
     ):
         raise DailyBarsPlanError("daily_bars_listed_scope_changed")
-    if any(
-        row["status"] in {"failed", "halted"} or row["run_status"] in {"failed", "partial"}
-        for row in _group(conn, day, tag)
-    ):
+    if {"failed", "halted"}.intersection(_group(conn, day, tag).values()):
         raise DailyBarsPlanError("daily_bars_listed_group_stopped")
 
 

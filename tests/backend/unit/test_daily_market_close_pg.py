@@ -9,7 +9,7 @@ from app import bj_offline_volume
 from app.config import Settings
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import daily_bars, securities
+from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -174,13 +174,28 @@ def test_natural_full_close_halt_withdrawal_and_short_response(market_close):
     w.heartbeat()
     assert plan(w)["stats"]["cursor"] == 0 and len(w.calls) == 1
     w.active = w.grant
+    w.heartbeat()  # Plan the first group; settle one genuine upstream empty page.
     w.empty_response = True
+    w.heartbeat()
+    assert len(w.calls) == 2
+    w.empty_response = False
     for _ in range(7):
         w.heartbeat()
     result = plan(w)
     assert result["status"] == "partial"
-    assert result["stats"]["markets"]["SH"]["missing"] == 4
-    assert len(w.calls) == 2
+    assert result["stats"]["markets"]["SH"]["missing"] == 1
+    assert len(w.calls) == len({path for path, _ in w.calls}) == 5
+    tomorrow = w.day + dt.timedelta(days=1)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=tomorrow, is_open=True))
+    w.stamp = w.stamp.replace(day=tomorrow.day, minute=15)
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    for _ in range(7):
+        w.heartbeat()
+    with w.engine.connect() as c:
+        assert close.status(c, tomorrow, w.stamp)["state"] == "ok" and len(w.calls) == 10
+        assert close.status(c, w.day, w.stamp)["markets"]["SH"]["missing"] == 1
 
 
 def test_existing_foreign_row_and_confirmed_suspension(market_close):
