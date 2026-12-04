@@ -333,13 +333,8 @@ def read_quotes(
             item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
             item.amount = None if row.amount is None else format(row.amount, "f")
-            # Cross-day backfills do not prove a close fetched on its own session.
-            item.data_status = (
-                DataStatus.FRESH
-                if row.trade_date == fresh_day
-                and row.fetched_at.astimezone(BEIJING).date() == row.trade_date
-                else DataStatus.STALE
-            )
+            # Eligibility already checks fetched_at. Freshness uses the market session.
+            item.data_status = DataStatus.FRESH if row.trade_date == fresh_day else DataStatus.STALE
             item.gaps = []
             if expired and not post_close:
                 item.gaps.append(Gap(
