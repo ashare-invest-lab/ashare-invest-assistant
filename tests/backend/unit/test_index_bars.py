@@ -30,7 +30,7 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.ingest import egress
 from app.ingest.core import IngestCore
-from app.ingest.index_bars import IndexCollector, IndexWindow, plan_window
+from app.ingest.index_bars import IndexCollector, IndexWindow, _directory, plan_window
 from app.marketdata.daily_bars import (
     DailyBar,
     DailyBarsResult,
@@ -310,6 +310,15 @@ def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_p
         collector.collect(IndexWindow(DAYS[0], DAY, "weekly"), authorised_start=DAYS[0], codes=(INDEX,))
 
 
+@pytest.mark.parametrize(("suffix", "exchange"), [("SH", "sh"), ("SZ", "sz"), ("SH", "SH")])
+def test_directory_accepts_vendor_exchange_spelling(suffix, exchange) -> None:
+    record = {"dm": f"999991.{suffix}", "jys": exchange, "mc": "示例指数"}
+    assert _directory([record], "synthetic") == [{**record, "jys": suffix}]
+    wrong = "sz" if suffix == "SH" else "sh"
+    with pytest.raises(ValueError, match="index_directory_entry_invalid"):
+        _directory([{**record, "jys": wrong}], "synthetic")
+
+
 def test_invalid_directory_is_settled_without_retry(db, monkeypatch, tmp_path) -> None:
     engine, _ = db
     with engine.begin() as conn:
@@ -361,7 +370,7 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
         assert supplied == "synthetic" and decimal
         calls.append(path)
         if path == "/hsindex/list/":
-            return 200, [{"dm": code, "jys": "SH", "mc": "fictional index"} for code in (INDEX, MISSING)]
+            return 200, [{"dm": code, "jys": "sh", "mc": "fictional index"} for code in (INDEX, MISSING)]
         code = path.split("/")[3]
         days = (previous_day, DAY) if code == INDEX else (DAY,)
         close = {previous_day: Decimal(10), DAY: Decimal(12)}
