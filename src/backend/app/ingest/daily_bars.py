@@ -66,6 +66,10 @@ KIND = "mairui_daily_bars"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 CALL_CAP_REACHED = "daily_bars_call_cap_reached"
 SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+BJ_ROUTE = "/bj/history/{code}/d/{adjust}/"
+BjAdjustment = Literal["n", "b"]
+BJ_ADJUSTMENTS: tuple[BjAdjustment, ...] = ("n", "b")
+BJ_STORAGE_ADJUSTMENT = {"n": "none", "b": "hfq"}
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -93,6 +97,20 @@ Clock = Callable[[], dt.datetime]
 class DailyBarsBudget:
     kind: Literal["unset", "capped"]
     cap: int | None = None
+
+
+class OldBjCodeError(DailyHaltError):
+    """A historical BJ identity that is deliberately excluded from requests."""
+
+
+def bj_history_path(code: str, adjust: BjAdjustment = "n") -> str:
+    if not re.fullmatch(r"[0-9]{6}\.BJ", code):
+        raise DailyHaltError("bj_code_invalid")
+    if code.startswith(("43", "83", "87")):
+        raise OldBjCodeError("bj_old_code_not_requested")
+    if not code.startswith("920") or adjust not in BJ_ADJUSTMENTS:
+        raise DailyHaltError("bj_code_invalid")
+    return BJ_ROUTE.format(code=code, adjust=adjust)
 
 
 def history_path(code: str) -> str:
