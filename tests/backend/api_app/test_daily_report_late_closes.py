@@ -1,0 +1,107 @@
+"""HTTP reads over fictional rows in a freshly migrated disposable PostgreSQL database."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+from sqlalchemy import insert, select
+
+from app.auth import deps
+from app.db.tables.licences import user_data_licence_holds
+from app.db.tables.market import daily_bars
+from app.db.tables.realtime import daily_reports
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import pg_engine as pg_engine
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
+
+DAY = dt.date(2025, 6, 6)
+FROZEN = dt.datetime.combine(DAY, dt.time(9, 30, 4), dt.UTC)
+RECEIVED = FROZEN + dt.timedelta(hours=1)
+
+
+def archive_hash(engine):
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(daily_reports.c.body, daily_reports.c.gaps, daily_reports.c.summary,
+                   daily_reports.c.revision).order_by(daily_reports.c.revision)
+        ).mappings()
+        return hashlib.sha256(json.dumps([dict(r) for r in rows], sort_keys=True).encode()).digest()
+
+
+def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
+    pg_engine, backend, make_client, make_settings, monkeypatch,
+):
+    codes = [f"99{i:04d}.SH" for i in range(14)]
+    stocks = [
+        dict(security_code=code, name="合成证券", close=None, change_pct=None,
+             data_status="unavailable", max_risk_level=None, suggestion_id=None, suggestion=None,
+             change_from_previous=None, change_fields=[], highlights=[], invalidation=[], next_watch=[])
+        for code in codes[:-1]
+    ]
+    stocks[-1]["change_from_previous"] = "removed"
+    stocks[-2]["close"] = "8.00"
+    gaps = [{"key": "account.pnl_day", "reason": "no_source", "message": "合成归档缺口"}]
+    body = dict(date=DAY.isoformat(), generated_at=FROZEN.isoformat(), account_id=None,
+                account=None, market=dict(regime=None, regime_position_range=None, breadth=None, summary=[]),
+                reconciliation=dict(status="not_imported", as_of=None, diff_count=0, important_count=0),
+                pending=dict(plan_drafts=0, active_reasons=0), stocks=stocks, evidence=[], gaps=gaps,
+                explanation=dict(source="template", text="合成日报", llm_call_id=None),
+                data_as_of=None, data_status="unavailable")
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        other, other_licence = seed_owner(conn)
+        conn.execute(insert(daily_reports).values(
+            user_id=owner, trade_date=DAY, status="partial", summary={"input_hash": "synthetic"},
+            body=body, gaps=gaps, generated_at=FROZEN,
+        ))
+        bar = dict(trade_date=DAY, fetched_at=RECEIVED, adj_type="none", source="mairui",
+                   source_licence_id=licence, is_suspended=False, open=10, high=12, low=8, close=11)
+        invalid = [
+            {"fetched_at": FROZEN}, {"fetched_at": FROZEN - dt.timedelta(seconds=3)},
+            {"source_licence_id": other_licence}, {"adj_type": "qfq"}, {"is_suspended": True},
+            {"source": "tdx_local", "source_licence_id": None},
+            {"trade_date": DAY - dt.timedelta(days=1)}, {"open": None},
+            {"fetched_at": dt.datetime.now(dt.UTC) + dt.timedelta(days=1)}, {"close": 0},
+            {}, {}, {},  # priced card, removed card, stock outside the archive
+        ]
+        # Fictional isolated-DB fixtures only, never an application writer.
+        for code, override in zip(codes[1:], invalid, strict=True):
+            conn.execute(insert(daily_bars).values(bar | {"code": code} | override))
+
+    identity = SimpleNamespace(user_id=owner)
+    app = backend.main.create_app(make_settings())
+    monkeypatch.setitem(app.dependency_overrides, deps.current_auth, lambda: identity)
+    monkeypatch.setitem(app.dependency_overrides, deps.get_engine, lambda: pg_engine)
+    client = make_client(app=app)
+    report_url = f"/api/v1/daily-reports/{DAY}"
+    path = report_url + "/late-closes"
+    query = {"viewer_id": str(owner), "generated_at": FROZEN.isoformat()}
+    frozen_hash = archive_hash(pg_engine)
+    archived = client.get(report_url)
+    assert archived.status_code == 200, archived.text
+    empty = client.get(path, params=query)
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["licence_available"] and empty.json()["items"] == []
+    with pg_engine.begin() as conn:
+        conn.execute(insert(daily_bars).values(bar | {"code": codes[0]}))
+    result = client.get(path, params=query)
+    assert result.status_code == 200, result.text
+    item, = result.json()["items"]
+    assert item["security_code"] == codes[0] and item["close"] == "11.0000"
+    assert dt.datetime.fromisoformat(item["fetched_at"]) == RECEIVED
+    assert client.get(path, params=query | {"account_id": str(uuid4())}).status_code == 404
+    assert client.get(path, params=query | {"generated_at": RECEIVED.isoformat()}).status_code == 404
+    identity.user_id = other
+    assert client.get(path, params=query).status_code == 404
+    assert client.get(path, params=query | {"viewer_id": str(other)}).status_code == 404
+    identity.user_id = owner
+    with pg_engine.begin() as conn:
+        conn.execute(insert(user_data_licence_holds).values(user_id=owner))
+    blocked = client.get(path, params=query)
+    assert blocked.status_code == 200, blocked.text
+    assert not blocked.json()["licence_available"] and blocked.json()["items"] == []
+    assert client.get(report_url).json() == archived.json()
+    assert archive_hash(pg_engine) == frozen_hash
