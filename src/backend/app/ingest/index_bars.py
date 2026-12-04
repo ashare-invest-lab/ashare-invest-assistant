@@ -79,8 +79,9 @@ def _directory(body: object, secret: str) -> ReceiptBody:
         code, exchange, name = (item.get(key) for key in ("dm", "jys", "mc"))
         if not isinstance(code, str) or not _CODE.fullmatch(code):
             continue
+        market = code[-2:]
         if (
-            exchange != code[-2:]
+            exchange not in (market, market.lower())
             or not isinstance(name, str)
             or not 1 <= len(name) <= 120
             or any(not (ch.isalnum() or ch in " -_/．·（）()") for ch in name)
@@ -89,7 +90,7 @@ def _directory(body: object, secret: str) -> ReceiptBody:
         ):
             raise ValueError("index_directory_entry_invalid")
         seen.add(code)
-        rows.append({"dm": code, "jys": exchange, "mc": name})
+        rows.append({"dm": code, "jys": market, "mc": name})
     if not rows:
         raise ValueError("index_directory_empty")
     return rows
