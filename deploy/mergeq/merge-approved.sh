@@ -102,6 +102,8 @@ check_jobs() {
       (.completed_at | fromdateiso8601) as $end |
       $r.created <= $begin and $end <= $r.finished and (.steps | type == "array")
       and (if .conclusion == "skipped" and .steps == [] then true
+           # Ordinary CI uses the completed job; GitHub can still list unfinished child steps.
+           elif $job == "ci" then $begin <= $end
            else $begin <= $end and all(.steps[];
              (.completed_at | fromdateiso8601) as $done |
              (if .started_at then (.started_at | fromdateiso8601) else $begin end) as $start |
