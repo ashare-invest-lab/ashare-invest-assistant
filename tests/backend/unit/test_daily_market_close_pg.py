@@ -1,0 +1,353 @@
+"""Natural beat, worker, shared ingest and fake vendor over isolated PG and Redis."""
+
+import datetime as dt
+import uuid
+from types import SimpleNamespace
+
+import pytest
+from app import bj_offline_volume
+from app.config import Settings
+from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import daily_bars, securities
+from app.db.tables.realtime import pipeline_runs
+from app.db.tables.research import watchlist_items
+from app.db.tables.users import users
+from app.ingest import daily_bars as fetcher
+from app.ingest import daily_bars_consumer as consumer
+from app.ingest import daily_lists
+from app.ingest import daily_market_close as close
+from app.marketdata import daily_bars_outbox
+from app.workers import ingest, jobs
+from sqlalchemy import delete, insert, select, update
+
+from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+
+@pytest.fixture
+def market_close(world, redis_url, monkeypatch):  # noqa: F811
+    w = world
+    w.stamp = NOW.replace(hour=17, minute=15)
+    day = w.stamp.date()
+    w.day = day
+    w.active = w.grant
+    w.stop, w.halt = w.root / "stop", w.root / "halt"
+    w.settings = Settings(
+        _env_file=None, app_env="test", redis_url=redis_url, daily_bars_source="mairui"
+    )
+    with w.engine.begin() as c:
+        c.execute(update(securities).values(list_date=day - dt.timedelta(days=10)))
+        c.execute(update(user_data_licences).values(tier="diamond"))
+        c.execute(
+            delete(watchlist_items).where(watchlist_items.c.security_code != CODES[0])
+        )
+    monkeypatch.setattr(jobs, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(daily_bars_outbox, "utcnow", lambda: w.stamp)
+    monkeypatch.setattr(
+        fetcher,
+        "read_daily_bars_grant",
+        lambda *, now, user_id: w.active if user_id == OWNER else None,
+    )
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "synthetic")
+    monkeypatch.setattr(fetcher, "HALT", w.halt)
+    monkeypatch.setattr(daily_lists, "STOP", w.stop)
+    monkeypatch.setattr(
+        ingest,
+        "dt",
+        SimpleNamespace(
+            UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: w.stamp.astimezone(tz))
+        ),
+    )
+    monkeypatch.setattr(ingest, "tick_realtime_quotes", lambda *a, **k: None)
+    monkeypatch.setattr(daily_lists, "tick", lambda *a, **k: None)
+    monkeypatch.setattr("app.ingest.verify_licence.tick", lambda *a, **k: None)
+    monkeypatch.setattr("app.ingest.personal_minute_close.tick", lambda *a, **k: None)
+    monkeypatch.setattr("app.ingest.sector_close.tick", lambda *a, **k: None)
+    # Give the existing consumer the same deterministic application clock and isolated latch paths.
+    real_tick = consumer.tick
+    monkeypatch.setattr(
+        consumer,
+        "tick",
+        lambda *a, **k: real_tick(
+            *a, **k, clock=lambda: w.stamp, stop=w.stop, halt=w.halt
+        ),
+    )
+    w.heartbeat = lambda: ingest.write_heartbeat(w.settings)
+    w.client.delete(
+        jobs.QUEUE_KEY,
+        jobs.DELAYED_KEY,
+        f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day:%Y%m%d}:1715",
+    )
+    return w
+
+
+def plan(w):
+    with w.engine.connect() as c:
+        return (
+            c.execute(select(pipeline_runs).where(pipeline_runs.c.step == close.STEP))
+            .mappings()
+            .one()
+        )
+
+
+def natural(w):
+    assert jobs.DAILY_BARS_FETCH in jobs.beat_slots(w.settings, w.client, w.stamp)
+    assert jobs.worker_tick(w.settings, w.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+    w.heartbeat()
+
+
+def test_natural_full_close_prioritizes_personal_and_finishes_once(
+    market_close, monkeypatch
+):
+    w = market_close
+    monkeypatch.setattr(
+        close, "PAGE_LIMIT", 2
+    )  # Five targets exercise three real consecutive groups.
+    with w.engine.begin() as c:
+        c.execute(delete(securities).where(securities.c.code == CODES[-1]))
+        c.execute(
+            insert(securities).values(
+                code="999995.SZ",
+                exchange="SZ",
+                type="stock",
+                board="main",
+                name="synthetic SZ",
+                listing_status="listed",
+                list_date=w.day,
+            )
+        )
+        c.execute(
+            insert(securities).values(
+                code="999991.BJ",
+                exchange="BJ",
+                type="stock",
+                board="main",
+                name="synthetic BJ",
+                listing_status="listed",
+                list_date=w.day,
+            )
+        )
+    monkeypatch.setattr(
+        bj_offline_volume,
+        "_SH",
+        tuple(p for p in bj_offline_volume._SH if p != "999995"),
+    )
+    monkeypatch.setattr(bj_offline_volume, "_SZ", (*bj_offline_volume._SZ, "999995"))
+    expected = [CODES[0], "999995.SZ", *CODES[1:-1]]
+    natural(w)
+    first = plan(w)
+    assert first["stats"]["pool"] == expected and first["stats"]["cursor"] == 0
+    assert first["stats"]["bj"] == "route_not_enabled"
+    assert [path for path, _ in w.calls] == [fetcher.history_path(CODES[0])]
+    assert jobs.beat_slots(w.settings, w.client, w.stamp) == []
+    w.stamp = w.stamp.replace(minute=44)
+    w.heartbeat()
+    assert len(w.calls) == 1
+    w.stamp = w.stamp.replace(minute=45)
+    for _ in range(12):
+        w.heartbeat()
+    result = plan(w)
+    assert first["id"] == result["id"] and result["status"] == "ok"
+    assert result["stats"]["markets"] == {
+        "SH": {"pool": 4, "priced": 4, "missing": 0, "suspended": 0},
+        "SZ": {"pool": 1, "priced": 1, "missing": 0, "suspended": 0},
+    }
+    assert sorted(path for path, _ in w.calls) == sorted(
+        map(fetcher.history_path, expected)
+    )
+    with w.engine.connect() as c:
+        assert set(c.scalars(select(daily_bars.c.source_licence_id))) == {
+            w.grant.licence_id
+        }
+
+
+def test_natural_full_close_halt_withdrawal_and_short_response(market_close):
+    w = market_close
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    w.halt.touch()
+    w.heartbeat()
+    assert plan(w)["stats"]["cursor"] == 0 and len(w.calls) == 1
+    w.halt.unlink()
+    w.active = None
+    w.heartbeat()
+    assert plan(w)["stats"]["cursor"] == 0 and len(w.calls) == 1
+    w.active = w.grant
+    w.empty_response = True
+    for _ in range(7):
+        w.heartbeat()
+    result = plan(w)
+    assert result["status"] == "partial"
+    assert result["stats"]["markets"]["SH"]["missing"] == 4
+    assert len(w.calls) == 2
+
+
+def test_existing_foreign_row_and_confirmed_suspension(market_close):
+    w = market_close
+    other, licence = uuid.UUID(int=8120), uuid.UUID(int=8121)
+    with w.engine.begin() as c:
+        c.execute(
+            insert(users).values(
+                id=other,
+                username="synthetic_market_other",
+                role="user",
+                status="approved",
+                password_hash="unused",
+            )
+        )
+        c.execute(
+            insert(user_data_licences).values(
+                id=licence,
+                user_id=other,
+                status="active",
+                tier="free",
+                seal_key_version=1,
+                ciphertext=b"",
+                licence_hmac=licence.bytes,
+            )
+        )
+        for code, lid, suspended in [
+            (CODES[2], licence, False),
+            (CODES[3], w.grant.licence_id, True),
+        ]:
+            c.execute(
+                insert(daily_bars).values(
+                    code=code,
+                    trade_date=w.day,
+                    fetched_at=w.stamp,
+                    adj_type="none",
+                    source="mairui",
+                    source_licence_id=lid,
+                    open=8,
+                    high=8,
+                    low=8,
+                    close=8,
+                    volume=0,
+                    amount=0,
+                    is_suspended=suspended,
+                )
+            )
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    for _ in range(7):
+        w.heartbeat()
+    result = plan(w)
+    assert result["status"] == "partial"
+    assert result["stats"]["markets"]["SH"] == {
+        "pool": 5,
+        "priced": 3,
+        "missing": 1,
+        "suspended": 1,
+    }
+    assert len(w.calls) == 3
+    with w.engine.connect() as c:
+        assert (
+            c.scalar(
+                select(daily_bars.c.source_licence_id).where(
+                    daily_bars.c.code == CODES[2]
+                )
+            )
+            == licence
+        )
+
+
+def test_old_unsettled_122_remains_unchanged(market_close):
+    w = market_close
+    with w.engine.begin() as c:
+        daily_bars_outbox.enqueue(
+            c,
+            trade_date=w.day - dt.timedelta(days=12),
+            user_id=OWNER,
+            window_trading_days=1,
+            batch_kind="backfill",
+            codes=CODES,
+            now=w.stamp,
+            grant_reader=lambda _: w.grant,
+        )
+        old = c.execute(select(outbox)).mappings().one()
+        c.execute(
+            update(outbox)
+            .where(outbox.c.id == old["id"])
+            .values(
+                status="halted",
+                attempted_at=w.stamp,
+                error_code="daily_bars_upstream_halted",
+            )
+        )
+        run = pipeline_runs.c.id == old["pipeline_run_id"]
+        c.execute(
+            update(pipeline_runs)
+            .where(run)
+            .values(stats=pipeline_runs.c.stats.concat({"reserved": 122, "settled": 0}))
+        )
+        original = c.execute(
+            select(outbox, pipeline_runs.c.stats).join(pipeline_runs)
+        ).one()
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    w.heartbeat()
+    assert plan(w)["error"] == "daily_bars_halted_or_unresolved"
+    assert len(w.calls) == 1
+    with w.engine.connect() as c:
+        assert (
+            c.execute(
+                select(outbox, pipeline_runs.c.stats)
+                .join(pipeline_runs)
+                .where(outbox.c.id == old["id"])
+            ).one()
+            == original
+        )
+
+
+def test_frozen_pool_exceeds_one_batch_without_truncation(market_close, monkeypatch, capsys):
+    import json
+
+    from app.cli import daily_market_close as cli
+
+    w = market_close
+    monkeypatch.setattr(bj_offline_volume, "_SH", (*bj_offline_volume._SH, "995"))
+    with w.engine.begin() as c:
+        c.execute(insert(securities).values(exchange="SH", type="stock", board="main",
+                  name="synthetic group", listing_status="listed", list_date=w.day),
+                  [{"code": f"995{i:03d}.SH"} for i in range(497)])
+        assert close.status(c, w.day, w.stamp)["state"] == "no_plan"
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    w.heartbeat()
+    first = plan(w)["stats"]
+    assert len(first["pool"]) == 502 and first["cursor"] == 500 and first["enqueued"] == 499
+    assert len(w.calls) == 1
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    assert cli.main(["--day", str(w.day)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["markets"]["SH"]["missing"] == 501 and report["batch_limit"] == 500
+    assert "pool" not in report and "owner" not in report and "licence" not in report
+
+
+def test_restart_after_wire_without_response_never_resends(market_close, monkeypatch):
+    from functools import partial
+
+    from app.ingest import egress
+
+    w = market_close
+    natural(w)
+    w.stamp = w.stamp.replace(minute=45)
+    w.heartbeat()
+    wires = []
+
+    def interrupt(path, _secret, _query, *, decimal):
+        wires.append(path)
+        raise SystemExit("synthetic loss after transport entry")
+
+    monkeypatch.setattr(egress, "mairui_get", partial(egress.mairui_get.func, transport=interrupt))
+    with pytest.raises(SystemExit):
+        w.heartbeat()
+    w.engine.dispose()
+    for _ in range(4):
+        w.heartbeat()
+    assert len(wires) == 1
+    with w.engine.connect() as c:
+        ledger = c.execute(select(outbox.c.status, pipeline_runs.c.stats).join(pipeline_runs)
+                           .where(outbox.c.attempted_at.is_not(None), outbox.c.batch_kind == "backfill")).one()
+        assert ledger.status == "halted" and ledger.stats["reserved"] == 1 and ledger.stats["settled"] == 0

@@ -262,6 +262,16 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                 )
                 if maintenance:
                     wake_delayed(engine, client)
+                    from app.ingest import daily_bars, daily_lists, daily_market_close
+
+                    try:
+                        daily_market_close.advance(
+                            engine, now=dt.datetime.now(dt.UTC), stop=daily_lists.STOP,
+                            halt=daily_bars.HALT,
+                            paused=lambda: bool(client.exists(settings.ingest_paused_key)),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - personal maintenance stays independent.
+                        logging.warning("listed daily-bar planning failed: %s", type(exc).__name__)
 
         if not client.exists(settings.ingest_paused_key):
             if shared_engine is not None:

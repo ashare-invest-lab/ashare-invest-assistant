@@ -282,6 +282,7 @@ def protected(
 
 
 def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) -> None:
+    from app.ingest import daily_market_close
     from app.marketdata.daily_bars_outbox import codes_key, parse_call_cap
 
     stats = item["stats"]
@@ -290,6 +291,8 @@ def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) ->
     code, = stats["codes_filter"]
     scope, sessions, first = stats["multiday"].split(":")
     owner, day = item["user_id"], item["trade_date"]
+    if batch.tag.startswith(daily_market_close.PREFIX):
+        daily_market_close.check_group(conn, batch.tag, day, item, code)
     local = item["created_at"].astimezone(BEIJING)
     expected = (f"{owner}:{day}:{len(days)}:backfill:0{codes_key([code])}"
                 f":universe=multiday_history:d={local:%Y%m%d}:md={scope}:{sessions}:{days[0]}"
