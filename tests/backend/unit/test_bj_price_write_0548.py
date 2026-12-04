@@ -80,7 +80,7 @@ def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False):
     return run["id"], tmp_path / "c", run
 
 
-def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp_path, monkeypatch):
+def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp_path, monkeypatch, redis_url):
     world = c2_world
     run_id, capture_dir, run = _capture(world, tmp_path, monkeypatch, redis_url)
     with world.engine.begin() as conn:
@@ -157,7 +157,7 @@ def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp
     assert len(BarsResponse.model_validate(content).items) == 1
 
 
-def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch):
+def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch, redis_url):
     world = c2_world
     _run_id, _capture_dir, _run = _capture(world, tmp_path, monkeypatch, redis_url, write_price=True)
     with world.engine.connect() as conn:
