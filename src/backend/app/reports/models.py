@@ -178,5 +178,17 @@ class DailyReport(_Report[Account]):
     pass
 
 
+class LateClose(Model):
+    security_code: str
+    close: Money
+    fetched_at: dt.datetime
+
+
+class LateCloses(Model):
+    checked_at: dt.datetime
+    licence_available: bool
+    items: list[LateClose]
+
+
 class ArchivedReport(_Report[Account | _Valuation[None]]):
     """An unavailable cash basis is stored as null and projected to a null public account."""

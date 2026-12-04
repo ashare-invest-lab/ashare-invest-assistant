@@ -32,9 +32,11 @@ def main(argv: list[str] | None = None) -> int:
              "上游单次行数上限未验证，长页请先单股单页核对。",
     )
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--recheck-settled-empty", action="store_true",
+                        help="仅单日。复查先前已结算为空、后来有同证盘后成交回执的实际缺口。")
     args = parser.parse_args(argv)
     try:
-        batch = MultidayBatch(args.tag, args.max_calls, args.page_days)
+        batch = MultidayBatch(args.tag, args.max_calls, args.page_days, args.recheck_settled_empty)
         codes = [
             line.strip()
             for line in args.codes_file.read_text(encoding="utf-8").splitlines()

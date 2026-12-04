@@ -481,6 +481,10 @@ def today(
                 opening_auction_hint = zero_grid_opening_auction_hint(
                     conn, code, clock.trade_date, now, licence=licence,
                 )
+            history = (
+                t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None else t_view.History(())
+            )
             view = t_view.build(
                 code=code,
                 security_type=row.holding.security_type,
@@ -488,9 +492,7 @@ def today(
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
                 bars=bars,
-                history=t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
-                if licence is not None
-                else (),
+                history=history,
                 now=now,
                 trading_day=trading_day,
                 # 未接调度事实源（T-B185 裁定②）：仓库里没有分时拉取排程（任务注册和 ingest
@@ -507,6 +509,11 @@ def today(
                 licence_available=licence is not None,
                 opening_auction_hint=opening_auction_hint,
             )
+            if (licence is not None and view.vwap is not None and view.volume_ratio is None
+                    and history.reference_days):
+                view.post_close_reference = t_view.post_close_reference(
+                    conn, code, clock.trade_date, now, licence=licence, history=history,
+                )
         focus.append(
             m.TodayRow(**{k: getattr(row, k) for k in m.TerminalRow.model_fields}, t_view=view)
         )

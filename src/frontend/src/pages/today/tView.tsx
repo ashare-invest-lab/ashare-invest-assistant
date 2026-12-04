@@ -52,6 +52,11 @@ export function TViewCell({ code, t, nonTradingDay = false }: { code: string; t:
       <span>偏离 <span className={`num ${!pending && isDec(t.dev_pct) ? devClass(t.dev_pct) : 'flat'}`} data-testid={`${testId}-dev`}>{!pending && isDec(t.dev_pct) ? fmtDevPct(t.dev_pct) : '—'}</span></span>
       {' · '}
       <span>量比 <span className="num" data-testid={`${testId}-vr`}>{show(t.volume_ratio)}</span></span>
+      {!pending && t.volume_ratio === null && t.post_close_reference?.source === 'mairui' && (
+        <span> · 盘后参考量比 <span className="num">{show(t.post_close_reference.value)}</span>
+          <span className="muted">（麦蕊分钟观测，行情截至 {fmtShanghai(t.post_close_reference.as_of)} 北京时间）</span>
+        </span>
+      )}
       {' · '}
       <span data-testid={`${testId}-avail`}>
         今日可用底仓 {avail === null || avail === 'violation' ? '—' : <span className="num">{withThousands(avail)}</span>} 股

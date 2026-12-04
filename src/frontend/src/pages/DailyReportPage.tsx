@@ -2,6 +2,7 @@ import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
 import { LocalCompare } from '../features/daily/LocalCompare';
+import { LateCloses } from '../features/daily/LateCloses';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
@@ -239,7 +240,7 @@ export function DailyReportPage() {
           title="返回的日报日期与所选日期不符，已隐藏该报告。"
           action={<Button size="small" aria-label="重试" loading={q.isFetching}
             onClick={() => void q.refetch()}>重试</Button>} />
-      ) : report ? <DailyReportBody r={report} compareKey={compareKey} /> : <>
+      ) : report ? <DailyReportBody r={report} compareKey={compareKey} owner={owner} /> : <>
         <ErrorBox error={q.error ?? new Error('未找到日报')} />
         <div className="small" style={{ marginTop: 6 }}><Link to="/daily-reports">查看最新一期日报 ›</Link></div>
       </>}
@@ -247,7 +248,7 @@ export function DailyReportPage() {
   );
 }
 
-function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: string }) {
+function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?: string; owner?: string }) {
   const [sp, setSp] = useSearchParams();
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
   const gapHeading = gapCount ? '数据缺口' : '停牌说明';
@@ -333,6 +334,7 @@ function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: strin
         />
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
+      {compareKey && owner && <LateCloses key={'formal' + compareKey} report={r} owner={owner} />}
       {compareKey && <LocalCompare key={compareKey} report={r} />}
       {shown.length ? (
         <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>

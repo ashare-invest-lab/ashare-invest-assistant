@@ -35,6 +35,7 @@ tests:
   - {"file": "tests/backend/api_app/test_contract_v022.py", "group": "parallel", "keywords": ["contract docs read-only", "make_client ASGI in-process", "make_settings"], "unverified": false}
   - {"file": "tests/backend/api_app/test_contract_v028_t_t23.py", "group": "serial_pg", "keywords": ["_t22._auth.authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_contract_v029_t_t25.py", "group": "serial_pg", "keywords": ["_r._t23.authdb->pg_url", "redis_url", "docker"], "unverified": false}
+  - {"file": "tests/backend/api_app/test_daily_report_late_closes.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "authenticated report and post-publication close"], "unverified": false}
   - {"file": "tests/backend/api_app/test_daily_report_legacy.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "synthetic report row", "no real DB"], "unverified": false}
   - {"file": "tests/backend/api_app/test_data_licence_backend_t_t22.py", "group": "parallel", "keywords": ["subprocess config-only isolated environment", "monkeypatch.setenv", "no real DB"], "unverified": false}
   - {"file": "tests/backend/api_app/test_data_licence_t_t22.py", "group": "serial_pg", "keywords": ["_auth.authdb->pg_url", "redis_url", "docker"], "unverified": false}
@@ -92,6 +93,7 @@ tests:
   - {"file": "tests/backend/unit/test_ci_template_worker_wait.py", "group": "parallel", "keywords": ["fake PG metadata", "monkeypatch connects/docker/socket", "tmp_path", "virtual clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_settled_empty_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "settled empty daily-bar receipt and history recheck"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural listed close"], "unverified": false}
   - {"file": "tests/backend/unit/test_benchmark_close.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "benchmark close through worker"], "unverified": false}
@@ -284,6 +286,7 @@ tests:
   - {"file": "tests/backend/unit/test_market_close_bulk.py", "group": "serial_pg", "keywords": ["isolated PG", "realtime market snapshots", "replay"], "unverified": false}
   - {"file": "tests/backend/unit/test_adj_factors_p1_base_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "HFQ daily_bars writer S2-1"], "unverified": false}
   - {"file": "tests/backend/unit/test_personal_minute_close_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "personal minute close", "fake transport"], "unverified": false}
+  - {"file": "tests/backend/unit/test_post_close_reference_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "synthetic minute observations", "today reference ratio"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_today_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional rows and licence ID", "no upstream calls"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history.py", "group": "parallel", "keywords": ["fictional history rows", "blocked sockets and injected egress", "offline gap planning"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional history rows and licence ID", "injected egress"], "unverified": false}

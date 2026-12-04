@@ -713,7 +713,7 @@ def process(
                         window_deferred = True
                         raise HistoryWindowDeferredError()
                     if mark:
-                        multi.check_page(conn, item, days)
+                        multi.check_page(conn, item, days, now)
                 if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
