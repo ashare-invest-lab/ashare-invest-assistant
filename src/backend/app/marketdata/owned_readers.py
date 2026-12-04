@@ -3,6 +3,9 @@
 Financial subset of G-BE-READERS-4 (PR #625, #626, #643), copied statement for statement. Only
 the financial dataset is wired on main, so ``ReadWindow`` is the financial window alone and the
 fund-flow, factor and announcement contracts stay with their own PRs.
+
+``read_financials`` selects an owner's visible income statement versions through
+``select_financial_versions``; the other three datasets are not wired here.
 """
 
 from __future__ import annotations
@@ -16,7 +19,9 @@ from typing import Literal, Never, Protocol
 
 from sqlalchemy import Connection
 
+from app.marketdata.daily_finality import BEIJING
 from app.marketdata.datasets import Dataset, dataset_identities, unavailable_reason
+from app.marketdata.owned_financial_versions import select_financial_versions
 from app.marketdata.security_types import GAP_KEYS, dataset_gap_reason
 from app.marketdata.subresource_read import SecurityIdentity
 from app.schemas.enums import DataProvider, DataStatus, GapReason, ReportPeriod
@@ -332,6 +337,136 @@ def _with_items[T](
     )
 
 
+_financial_source: VersionSource[FinancialWindow, FinancialVersion] = select_financial_versions
+
+
+def _evidence(
+    row: SourceVersion, date: dt.date, available_at: dt.datetime, unit: str | None = None
+) -> ObservationEvidence:
+    return ObservationEvidence(
+        row.first_seen_at, available_at, row.version_id, row.provider, date, unit
+    )
+
+
+_FINANCIAL_UNITS = {
+    "revenue": "yuan",
+    "revenue_yoy_pct": "pct",
+    "net_profit": "yuan",
+    "net_profit_yoy_pct": "pct",
+    "deducted_net_profit": "yuan",
+    "eps": "yuan_per_share",
+    "bvps": "yuan_per_share",
+    "roe_pct": "pct",
+    "gross_margin_pct": "pct",
+    "debt_ratio_pct": "pct",
+    "operating_cash_flow": "yuan",
+}
+
+
+def _financial_openings(
+    conn: Connection, announces: set[dt.date], as_of: dt.datetime
+) -> dict[dt.date, dt.datetime]:
+    from app.marketdata.daily_snapshot import _calendar_dates
+
+    if not announces:
+        return {}
+    day = as_of.astimezone(BEIJING).date()
+    start = min(announces)
+    calendar = _calendar_dates(conn, start, day)
+    openings: dict[dt.date, dt.datetime] = {}
+    next_open = None
+    while day >= start:
+        if day not in calendar:
+            next_open = None
+        else:
+            if day in announces and next_open is not None:
+                openings[day] = dt.datetime.combine(next_open, dt.time(9, 30), BEIJING)
+            if calendar[day]:
+                next_open = day
+        day -= dt.timedelta(days=1)
+    return openings
+
+
+def _financial_period(
+    row: FinancialVersion, opens: dt.datetime, as_of: dt.datetime, gaps: list[ReadGap]
+) -> FinancialPeriod:
+    available = max(opens, row.first_seen_at, row.available_at)
+    evidence: dict[str, ObservationEvidence] = {}
+    values: dict[str, Decimal | None] = {}
+    for name, unit in _FINANCIAL_UNITS.items():
+        raw = row.values.get(name)
+        number = _normalise(raw, unit, as_of, f"financials.{row.period_end}.{name}", gaps)
+        values[name] = number
+        if raw is not None and number is not None:
+            seen = max((available, *raw.dependency_available_at))
+            evidence[name] = _evidence(row, row.period_end, seen, unit)
+    return FinancialPeriod(
+        row.period_end,
+        row.report_period,
+        row.announce_date,
+        opens.date(),
+        is_restated=row.is_restated,
+        revenue=values["revenue"],
+        revenue_yoy_pct=values["revenue_yoy_pct"],
+        net_profit=values["net_profit"],
+        net_profit_yoy_pct=values["net_profit_yoy_pct"],
+        deducted_net_profit=values["deducted_net_profit"],
+        eps=values["eps"],
+        bvps=values["bvps"],
+        roe_pct=values["roe_pct"],
+        gross_margin_pct=values["gross_margin_pct"],
+        debt_ratio_pct=values["debt_ratio_pct"],
+        operating_cash_flow=values["operating_cash_flow"],
+        evidence=_evidence(row, row.period_end, available),
+        value_evidence=evidence,
+    )
+
+
+def _financial_result(
+    base: SecurityRead[Never],
+    scope: ReadScope,
+    rows: Sequence[FinancialVersion],
+    openings: Mapping[dt.date, dt.datetime],
+    window: FinancialWindow,
+    as_of: dt.datetime,
+) -> SecurityRead[FinancialPeriod]:
+    selected, conflicts = _latest(
+        [
+            row
+            for row in rows
+            if row.announce_date is not None
+            and (opens := openings.get(row.announce_date)) is not None
+            and opens <= as_of
+        ],
+        lambda row: row.period_end,
+        lambda row: (row.announce_date or dt.date.min, row.first_seen_at),
+    )
+    # A conflicting latest version consumes its slot, so it cannot expose a stale fallback.
+    keep = set(sorted(selected.keys() | conflicts, reverse=True)[: window.limit])
+    keep.update(window.comparison_periods)
+    gaps: list[ReadGap] = []
+    items: list[FinancialPeriod] = []
+    for period in sorted(keep & (selected.keys() | conflicts), reverse=True):
+        row = selected.get(period)
+        if row is not None and row.announce_date is not None:
+            items.append(_financial_period(row, openings[row.announce_date], as_of, gaps))
+        else:
+            gaps.append(_gap(f"financials.{period}", "财报版本冲突"))
+    if not items and not gaps:
+        return base
+    return _with_items(
+        base,
+        scope,
+        items,
+        gaps,
+        [item for period in items for item in period.value_evidence.values()],
+        max(
+            ((row.fetched_at or row.first_seen_at) for day, row in selected.items() if day in keep),
+            default=as_of,
+        ),
+    )
+
+
 def read_financials(
     conn: Connection,
     scope: ReadScope,
@@ -340,4 +475,30 @@ def read_financials(
     as_of: dt.datetime,
     window: FinancialWindow,
 ) -> Batch[FinancialPeriod]:
-    return _unavailable(conn, scope, securities, "financials", as_of)
+    base, grouped = _owned_versions(
+        conn, scope, securities, "financials", as_of, window, _financial_source
+    )
+    local_day = as_of.astimezone(BEIJING).date()
+    last_period = min(window.period_end or local_day, local_day)
+    eligible = {
+        code: [
+            row
+            for row in rows
+            if row.announce_date is not None
+            and row.period_end <= last_period
+            and row.period_end < row.announce_date < local_day
+            and (not window.periods or row.report_period in window.periods)
+        ]
+        for code, rows in grouped.items()
+    }
+    openings = _financial_openings(
+        conn,
+        {row.announce_date for rows in eligible.values() for row in rows if row.announce_date},
+        as_of,
+    )
+    return {
+        code: _financial_result(item, scope, eligible[code], openings, window, as_of)
+        if code in eligible
+        else item
+        for code, item in base.items()
+    }
