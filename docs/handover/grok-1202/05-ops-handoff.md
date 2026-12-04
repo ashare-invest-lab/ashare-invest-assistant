@@ -1,6 +1,7 @@
 # ⑤ 运维交班（麦蕊全市场日线补采）
 
 > 快照：2026-12-02 约 05:00 北京。数字出处：运维报告 FM1127-B1-health-t1170（云端）与补采账本 ledger（云端 + 用户机），本文为脱敏摘录。
+> **范围（2026-12-03）**：本文随 ops-templates 的 `README.md`、`runbook.md`、`02-tag-aggregate.sql`、`03-coverage-day.sql`、`queries.md`、`coverage.md` 一并入主线。文中提到的 `MANIFEST`、`ops-templates-t1183.md`、`scripts/`、`01-running-batches.sql`、`04-gaps-first-segment.sql` 等是原稿 #656@a00d7604 里**尚未入主线**的附件，见 [ops-templates/README.md §8](ops-templates/README.md)。
 
 ## 1. 唯一发送席
 - **当前唯一真实采集负责人、唯一出口：Grok「运维」席**（t1139）。同一证书全部请求共享滚动 60 秒上限；**禁止第二出口**。
@@ -41,8 +42,8 @@
 > - `settled` 是账本里**已结算的页数**，不等于「供应商实收」。一页只有拿到带业务证据的响应才记结算；请求在发前预留后中断（传输错误、事务未结算）时，`reserved > settled`，这一页**是否被供应商实收未知**，需另取证据，缺证据记「未知」并保留原请求记录。批末 `settled == reserved` 只说明没有悬而未决的预留，不证明每一页都成功。
 > - **未结算预留不是实发**：发前预留、传输中断、事务未结算的页只计入 `reserved`，对账时单列为「未决」，不得并入实发，也不得当作未发而重发。正常演练与旧批账本可保留，注明其证据只支持「账本已结算 N 页」这一范围。
 > - 主线现行为（`ingest/daily_bars_consumer.py`）：每页发送前 `reserved` 加一并即时写库；`settled` 在拿到成功响应时逐页加一，**并非只在批末一次落库**；`inserted`/`missing` 等入库计数与日线行在批末事务一并可见。
-> - **目标日实际新增以去重库行为准**：按目标日、来源麦蕊、不复权，把去重后的行分成「有价」「核实停牌」「需另查」三类。主线 `inserted` 统计的是写入 `market.daily_bars` 的新行数，**已包含停牌行**（`inserted` + `suspended == settled` 的旧校验在带停牌行的批上不成立）。本机历史读口的有价覆盖另用 03-coverage-day.sql 单独报，不从 `inserted` 推算。
-> - 两个合成验收例见 [ops-templates/README.md §4](ops-templates/README.md)。
+> - **目标日实际新增以去重库行为准**：按目标日、来源麦蕊、不复权，把去重后的行分成「有价」「核实停牌」「需另查」三类。主线 `inserted` 统计的是写入 `market.daily_bars` 的新行数，**已包含停牌行**。页与行是两种单位：`settled` 数页、`inserted` 数行，两者相等只是数值碰巧，`inserted + suspended == settled` **不作任何判断**。本机历史读口的有价覆盖另用 03-coverage-day.sql 单独报，不从 `inserted` 推算。
+> - 本文件提到的 `MANIFEST`、`ops-templates-t1183.md`、`01-running-batches.sql`、`04-gaps-first-segment.sql`、`scripts/` 是原稿里尚未入主线的附件，见 [ops-templates/README.md §8](ops-templates/README.md)；两个合成验收例见同页 §4.1。
 1. 账本表 `app.pipeline_runs.stats`：`reserved` 每次发送前写库；`settled` 与日线行**只在批末一次落库**。批中 reserved 只用来判断批是否在推进，**不作实发依据；实发以批末已结算账本 settled 为准**。
 2. 批末核：按 tag 汇总多行（最后一行必须 done，前序行只允许 network/resume_pending 失败）；`settled == reserved`、`inserted + suspended == settled`、`missing = 0`、`issues = 0`、无其它日期行。不满足即 STOP。
 3. 覆盖：`market.daily_bars` 按目标日、来源麦蕊、不复权，分沪/深/北计 收盘/停牌/缺口。
@@ -87,10 +88,10 @@
 - 前序运行树：b556e62c → 8e99f0d6 → 94af77b3（#639，main@394f8cda）→ f26db718。
 
 ## 10. 脚本、账本与锁
-位置、sha256、只读核验、交割步骤、网络错误续批与硬停的区别：见 [ops-templates/README.md](ops-templates/README.md)；运维原文 [runbook.md](ops-templates/runbook.md)、[queries.md](ops-templates/queries.md)、[coverage.md](ops-templates/coverage.md)、[ops-templates-t1183.md](ops-templates/ops-templates-t1183.md)。
+位置、sha256、只读核验、交割步骤、网络错误续批与硬停的区别：见 [ops-templates/README.md](ops-templates/README.md)；运维原文 [runbook.md](ops-templates/runbook.md)、[queries.md](ops-templates/queries.md)、[coverage.md](ops-templates/coverage.md)；`ops-templates-t1183.md` 是原稿附件，本次未入主线。
 
 ## 11. 缺项与未验证（照运维原文标）
-- 用户机运行原件仍在仓外（b1-exec / `/tmp/b1` / `/tmp/roll`）。Git 已入库只读 SQL 与含写/发批能力的脚本留档（部分与原件逐字相同，部分为路径改写），不得当只读模板运行；见入口 README「已入库脚本」与 ops-templates/README。原件 sha256 见 MANIFEST、ops-templates-t1183.md。
-- 用户机脚本已保全（t1183）：用户机持久目录 `<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`，14 文件三方 sha256 一致，恢复步骤见 [ops-templates/ops-templates-t1183.md](ops-templates/ops-templates-t1183.md)。
+- 用户机运行原件仍在仓外（b1-exec / `/tmp/b1` / `/tmp/roll`）。原稿把只读 SQL 与含写/发批能力的脚本留档入库（部分与原件逐字相同，部分为路径改写），其中脚本留档本次**未入主线**；无论在哪，都不得当只读模板运行。原件 sha256 见原稿附件 MANIFEST、ops-templates-t1183.md。
+- 用户机脚本已保全（t1183）：用户机持久目录 `<团队目录>\reports\G-OPS-MAIRUI-FULLMKT-1201-work\b1-exec\`，14 文件三方 sha256 一致，恢复步骤见原稿附件 `ops-templates-t1183.md`（本次未入主线）。
 - 未验证（运维 runbook）：5000 次/60 秒上限是否已装入运行中的 TokenBucket（现网实测约 16 次/分）；例行/实时路径是否也持 `single_egress`；多日请求截断（目前只发单日）；告警 11–17 只做伪造输入验证，「逻辑已验证，实战未验证」；北交所回补路由（无，不发）。
-- 首段覆盖在 FM1130-B2 批末后需重查（`queries.md` 第 3 类或 04-gaps-first-segment.sql）。
+- 首段覆盖在 FM1130-B2 批末后需重查（`queries.md` 第 3 类；`04-gaps-first-segment.sql` 是原稿附件，本次未入主线）。

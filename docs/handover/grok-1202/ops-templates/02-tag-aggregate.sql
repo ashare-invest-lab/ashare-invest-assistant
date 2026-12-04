@@ -7,7 +7,8 @@
 -- 订正（2026-12-03，1750 维护单）：settled 是已结算的页数，不等于供应商实收数。
 --   reserved - settled 是未决预留（发前预留后中断、传输错误或事务未结算），是否实收未知：
 --   缺证据记未知并保留原请求记录，不并入实发，也不据此重发。settled 随每页即时写库，并非只在批末。
---   inserted 已含停牌行；「inserted + suspended = settled」只在无停牌、无重复行时成立，不作完成判断。
+--   inserted 已含停牌行。页与行是两种单位：settled 数页、inserted 数行，数值相等只是碰巧；
+--   「inserted + suspended = settled」不作任何判断（上面通过条件里的这一项按本订正读）。
 --   完成判断用：last_status=done、okfail = nrows-1、settled = reserved、missing = 0、last_issues = 0。
 --   目标日实际新增以去重库行为准（03-coverage-day.sql：有价 / 核实停牌 / 需另查）。详见 README.md §4.1。
 -- 本查询不含「是否写入了其它交易日」的跨日核查；批末通过判断须配合 05-ops-handoff.md 的人工核查。

@@ -2,7 +2,7 @@
 
 ## 实发口径（强制）
 
-> **订正（2026-12-03，1750 维护单，以当前主线代码为准）**：`settled` 是**已结算的页数**，不是供应商实收数。`reserved − settled` 是未决预留（发前预留后中断、传输错误或事务未结算），是否实收**未知**，缺证据记未知并保留原请求记录，不并入实发、不据此重发。`settled` 随每页即时写库，并非只在批末。目标日实际新增**以去重库行为准**，分有价、核实停牌、需另查三类；`inserted` 已含停牌行，`inserted + suspended == settled` 不再作为完成判断。完整对照与两个合成验收例见 [README.md §4.1](README.md)。以下三条是 2026-12-02 的历史版。
+> **订正（2026-12-03，1750 维护单，以当前主线代码为准）**：`settled` 是**已结算的页数**，不是供应商实收数。`reserved − settled` 是未决预留（发前预留后中断、传输错误或事务未结算），是否实收**未知**，缺证据记未知并保留原请求记录，不并入实发、不据此重发。`settled` 随每页即时写库，并非只在批末。目标日实际新增**以去重库行为准**，分有价、核实停牌、需另查三类；`inserted` 已含停牌行；页与行是两种单位，数值相等只是碰巧，`inserted + suspended == settled` 不作任何判断（含下方「复核失败」一条里的这一项）。完整对照与两个合成验收例见 [README.md §4.1](README.md)。以下三条是 2026-12-02 的历史版。
 
 - **实发 = 同一 tag 各行 `stats.settled` 之和**（已结算账本），入库看 `inserted` 之和。
 - **不要用 reserved−1，也不要用在途的 reserved 当实发。** 在途批可见 reserved 递增而 settled=0、inserted=0，属批末落库；预留后、HTTP 前因闩/STOP 释放才会 reserved−1，那是未发出，不是实发。
@@ -75,7 +75,7 @@ lsof "${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/roll.lock"
 - `${SYNC_RUNTIME}/sync-G-OPS-MAIRUI-FULLMKT-1201/` 下：`roll.lock`（应已空闲）、`roll-prev.txt`、`roll-state.txt`、`roll.log`、`list-info.txt`
 - 自动账本：`${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/ledger.md` 及 `${OBS}/ledger-auto.md`
 - `stack-busy-G-OPS-MAIRUI-FULLMKT-1201.txt`：整单未结束不要删
-- 脚本持久副本：`${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（t1183 写入，见 [ops-templates-t1183.md](ops-templates-t1183.md)）
+- 脚本持久副本：`${TEAM_REPORTS}/G-OPS-MAIRUI-FULLMKT-1201-work/b1-exec/`（t1183 写入；`ops-templates-t1183.md` 是原稿附件，本次未入主线）
 
 顾问锁 `ingest:single-egress` 仍由 ingest 持有，不必「移交」；接手方不新开采集进程即可。
 
