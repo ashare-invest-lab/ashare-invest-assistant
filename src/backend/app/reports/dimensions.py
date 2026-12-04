@@ -31,7 +31,13 @@ from app.reports.close_limits import LimitObservation
 from app.reports.index_regime import FEATURE as INDEX_REGIME
 from app.reports.index_regime import IndexRegime
 from app.reports.models import DailyDimensionAnalysis
-from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
+from app.schemas.enums import (
+    DataProvider,
+    EpistemicType,
+    GapReason,
+    MarketRegime,
+    ReportPeriod,
+)
 from app.signals.models import Evidence
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -50,6 +56,15 @@ GROUPS = {
     "sentiment": ("f.limit_up_count_20d", "f.is_limit_up_close", "f.is_limit_down_close"),
     "sector_market": ("f.sw_l1", "f.market_regime_idx", "f.market_regime", "f.ind_rs20"),
     "news": ("f.ann_risk_count_10d",),
+}
+#: 0300 数据口径裁定（0952，2026-12-04 09:54 MST）：基本面位置另列最近两期已公告的归母净利润原值。
+PROFIT_KEY = "financials.net_profit"
+PROFIT_PERIODS = 2
+_REPORT_PERIOD_LABELS = {
+    ReportPeriod.Q1: "一季报",
+    ReportPeriod.H1: "半年报",
+    ReportPeriod.Q3: "三季报",
+    ReportPeriod.FY: "年报",
 }
 
 
@@ -226,6 +241,7 @@ def load_inputs(
         frame_error = True
     return {
         "cutoff": cutoff,
+        "owner": owner,
         "suspended_today": suspended_today,
         "registry": registry,
         "raw": raw,
@@ -345,6 +361,68 @@ def scalar(
     return value, row["unit"], at, gaps, basis
 
 
+def reported_profits(
+    conn: Connection, data: dict[str, Any], code: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dt.datetime], list[dict[str, str]]]:
+    """List the owner's latest announced parent net profits as raw values.
+
+    Each value keeps its own report period, unit, disclosure and availability, and the cutoff
+    shared by the set is named next to them. The source states no issuer, accounting basis or
+    restatement evidence, so the values are listed apart and never compared here; the
+    year-on-year feature keeps its own gap. A failure of this listing leaves the rest of the
+    dimension untouched.
+    """
+    owner = data.get("owner")
+    if owner is None:
+        return [], [], [], []
+    from app.marketdata import owned_readers
+
+    try:
+        with conn.begin_nested():
+            read = owned_readers.read_financials(
+                conn,
+                owned_readers.ReadScope.for_owner(conn, owner, data["now"]),
+                (code,),
+                as_of=data["cutoff"],
+                window=owned_readers.FinancialWindow(limit=PROFIT_PERIODS),
+            )
+    except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError, AppError):
+        return [], [], [], [missing(PROFIT_KEY, "financial_versions_unreadable", "upstream_error")]
+    facts, proof, stamps = [], [], []
+    for item in read[code].items:
+        if item.net_profit is None or item.evidence is None or item.announce_date is None:
+            continue
+        period = item.period_end.isoformat()
+        available = item.evidence.available_at
+        identifier = code + ":financials:" + period
+        proof.append(
+            Evidence(
+                id=identifier,
+                key=f"financials.{period}.net_profit",
+                value=str(item.net_profit),
+                unit="yuan",
+                provider=DataProvider.MAIRUI,
+                endpoint=None,  # the formal GET names no endpoint template either
+                data_as_of=available,
+                fetched_at=item.evidence.first_seen_at,
+                epistemic_type=EpistemicType.FACT,
+            ).model_dump(mode="json")
+        )
+        facts.append(
+            {
+                "text": (
+                    f"归母净利润（年初至报告期末累计）：{_REPORT_PERIOD_LABELS[item.report_period]}"
+                    f" {period} = {item.net_profit} 元；公告 {item.announce_date.isoformat()}"
+                    f"，可用 {available.isoformat()}；集合截点 {data['cutoff'].isoformat()}"
+                ),
+                "expr": None,
+                "evidence_ids": [identifier],
+            }
+        )
+        stamps.append(available)
+    return facts, proof, stamps, []
+
+
 def collect(
     conn: Connection, data: dict[str, Any], dimension: str,
     *, index_signal: IndexRegime | None = None,
@@ -462,6 +540,12 @@ def collect(
                 }
             )
             stamps.append(max(published, first_seen))
+    if dimension == "fundamental":
+        listed, proof, listed_at, local_gaps = reported_profits(conn, data, code)
+        evidence.extend(proof)
+        facts.extend(listed)
+        stamps.extend(listed_at)
+        gaps.extend(local_gaps)
     result = DailyDimensionAnalysis.model_validate(
         {
             "dimension": dimension,
@@ -525,6 +609,7 @@ def build_with_suspension(
             "code": code,
             "day": day,
             "now": now,
+            "owner": owner,
             "cutoff": min(now, dt.datetime.combine(day, dt.time.max, BEIJING)),
             "registry": registry,
             "frame_error": True,
