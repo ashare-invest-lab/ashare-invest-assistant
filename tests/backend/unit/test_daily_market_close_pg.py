@@ -91,10 +91,56 @@ def plan(w):
         )
 
 
-def natural(w):
+def queue_daily(w):
     assert jobs.DAILY_BARS_FETCH in jobs.beat_slots(w.settings, w.client, w.stamp)
     assert jobs.worker_tick(w.settings, w.client) == [(jobs.DAILY_BARS_FETCH, "ok")]
+
+
+def natural(w):
+    queue_daily(w)
     w.heartbeat()
+
+
+@pytest.mark.parametrize("closed_day", [True, False], ids=["closed-day", "window-end"])
+def test_listed_plan_respects_calendar_and_cutoff(market_close, closed_day):
+    w = market_close
+    queue_daily(w)
+    if closed_day:
+        with w.engine.begin() as c:
+            c.execute(
+                update(trading_calendar).where(trading_calendar.c.date == w.day).values(is_open=False)
+            )
+    else:
+        w.stamp = w.stamp.replace(hour=22, minute=45)
+
+    close.advance(w.engine, now=w.stamp, stop=w.stop, halt=w.halt, paused=lambda: False)
+    with w.engine.connect() as c:
+        assert close.status(c, w.day, w.stamp)["state"] == "no_plan"
+        assert c.scalars(select(outbox.c.batch_kind)).all() == ["daily"]
+    assert not w.calls
+
+
+def test_personal_close_survives_listed_planning_failure_and_next_heartbeat_recovers(
+    market_close, monkeypatch, caplog
+):
+    w = market_close
+
+    def unavailable_pool(*args):
+        raise RuntimeError("synthetic pool failure")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(close, "_pool", unavailable_pool)
+        natural(w)
+
+    warnings = [msg for msg in caplog.messages if msg.startswith("listed daily-bar planning failed")]
+    assert warnings == ["listed daily-bar planning failed: RuntimeError"]
+    assert [path for path, _ in w.calls] == [fetcher.history_path(CODES[0])]
+    with w.engine.connect() as c:
+        assert close.status(c, w.day, w.stamp)["state"] == "no_plan"
+        assert c.scalar(select(daily_bars.c.code)) == CODES[0]
+    w.heartbeat()
+    assert plan(w)["status"] == "running"
+    assert len(w.calls) == 1
 
 
 def test_natural_full_close_prioritizes_personal_and_finishes_once(
