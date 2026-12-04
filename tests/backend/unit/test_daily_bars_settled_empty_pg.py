@@ -1,6 +1,9 @@
 """Fictional completed and uncertain observations on a disposable PostgreSQL."""
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from threading import Barrier
 
 import pytest
 from app.aggregates.market_overview import _daily_rows
@@ -10,6 +13,7 @@ from app.db.tables.ops import ingest_request_log as requests
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_reference_audit
 from app.ingest.daily_bars_multiday import MultidayBatch, schedule
+from app.ingest.daily_bars_plan import DailyBarsPlanError
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import insert, select, update
 
@@ -197,3 +201,115 @@ def test_upstream_stop_blocks_the_second_stock(evidence, status):
     tick(w)
     tick(w)
     assert len(w.calls) == 1
+def recover_503(w, *, code=CODES[0], tag="KNOWN-503", apply=False):
+    with w.engine.begin() as conn:
+        return schedule(
+            conn, owner=OWNER, codes=[code], start=DAY, end=DAY,
+            batch=MultidayBatch(tag, 1, 1, recheck_settled_503=True),
+            now=w.stamp, apply=apply, grant_reader=lambda _: w.grant,
+        )
+
+
+@pytest.fixture
+def cleared_503(world):  # noqa: F811
+    w = world
+    # All rows, licences and transport responses in this fixture are fictional.
+    original = [
+        (503, None, 1, "unknown_response"),
+        (None, "uncertain_network_result", 0, "network"),
+        (200, "103", 1, "ip_limited"),
+        (429, None, 1, "ip_limited"),
+        (None, "incomplete_response", 0, "network"),
+    ]
+    with w.engine.begin() as conn:
+        conn.execute(update(securities).values(list_date=DAY))
+        assert schedule(
+            conn, owner=OWNER, codes=CODES, start=DAY, end=DAY,
+            batch=MultidayBatch("ORIGINAL", len(CODES), 1), now=EMPTY,
+            apply=True, grant_reader=lambda _: w.grant,
+        ).enqueued == len(CODES)
+        for (item, stats), code, evidence in zip(
+            conn.execute(select(outbox.c.id, pipeline_runs.c.stats).join_from(outbox, pipeline_runs)
+                         .order_by(pipeline_runs.c.stats["codes_filter"][0].astext)),
+            CODES, original, strict=True,
+        ):
+            http, business, settled, classification = evidence
+            conn.execute(update(outbox).where(outbox.c.id == item).values(
+                status="failed", error_code="daily_bars_halt_cleared",
+                attempted_at=EMPTY, finished_at=EMPTY,
+            ))
+            conn.execute(update(pipeline_runs).where(
+                pipeline_runs.c.id == select(outbox.c.pipeline_run_id).where(outbox.c.id == item).scalar_subquery(),
+            ).values(status="failed", finished_at=EMPTY, stats={
+                **stats, "plan": [[code, str(DAY), str(DAY)]], "reserved": 1, "settled": settled,
+                "response": {"http_status": http, "classification": classification,
+                             "business_code": business if http is not None else None,
+                             "recognized_at": EMPTY.isoformat()},
+            }))
+            key = f"transport:{item}:{code}:{DAY}:{DAY}:{uuid.uuid4()}"
+            conn.execute(insert(requests).values(
+                id=uuid.uuid5(uuid.NAMESPACE_URL, key), dedup_key=key, requester="ingest",
+                priority="P2", dataset="daily_bars", endpoint_key="daily_bars.history",
+                status="failed", http_status=http, mairui_code=business, licence_id=LICENCE,
+                requested_at=EMPTY, finished_at=EMPTY, symbols_count=1,
+            ))
+    return w
+
+
+def test_cleared_503_opens_only_one_new_intent_and_preserves_old_receipt(cleared_503):
+    w = cleared_503
+    w.stamp = NOW + timedelta(hours=7)
+    with w.engine.connect() as conn:
+        old_records = conn.execute(select(requests).order_by(requests.c.id)).all()
+        old_intents = conn.execute(select(outbox).order_by(outbox.c.id)).all()
+    assert recover_503(w).pages == 1
+    barrier = Barrier(2)
+
+    def enqueue_recovery(tag):
+        barrier.wait(timeout=5)
+        return recover_503(w, tag=tag, apply=True).enqueued
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(enqueue_recovery, ("KNOWN-503", "SECOND-TAG"))) == [0, 1]
+    for code in CODES[1:]:
+        assert recover_503(w, code=code, tag="OTHER-STATUS", apply=True).enqueued == 0
+    tick(w)
+    tick(w)
+    assert len(w.calls) == 1 and CODES[0] in w.calls[0][0]
+    with w.engine.connect() as conn:
+        assert conn.execute(select(requests).where(requests.c.id.in_([row.id for row in old_records]))
+                            .order_by(requests.c.id)).all() == old_records
+        assert conn.execute(select(outbox).where(outbox.c.id.in_([row.id for row in old_intents]))
+                            .order_by(outbox.c.id)).all() == old_intents
+        assert [row.code for row in _daily_rows(conn, tuple(CODES), LICENCE, DAY, w.stamp, exact_day=True)] == [CODES[0]]
+    assert recover_503(w, tag="THIRD-TAG").pages == 0
+
+
+@pytest.mark.parametrize("obstacle", ["already_formal", "wrong_receipt_licence", "stop"])
+def test_cleared_503_gate_is_rechecked_before_transport(cleared_503, obstacle):
+    w = cleared_503
+    assert recover_503(w, apply=True).enqueued == 1
+    if obstacle == "stop":
+        (w.root / "STOP").touch()
+    else:
+        with w.engine.begin() as conn:
+            if obstacle == "already_formal":
+                conn.execute(insert(daily_bars).values(
+                    code=CODES[0], trade_date=DAY, adj_type="none", source="mairui",
+                    source_licence_id=LICENCE, fetched_at=OBSERVED, is_suspended=False,
+                    open=8, high=9, low=7, close=8, pre_close=8, volume=100, amount=800,
+                ))
+                assert _daily_rows(conn, (CODES[0],), LICENCE, DAY, NOW, exact_day=True)
+            else:
+                conn.execute(update(requests).where(requests.c.http_status == 503).values(
+                    licence_id=None,
+                ))
+    tick(w)
+    tick(w)
+    assert not w.calls
+
+
+@pytest.mark.parametrize(("cap", "page_days"), [(2, 1), (1, 2)])
+def test_cleared_503_requires_one_call(cap, page_days):
+    with pytest.raises(DailyBarsPlanError, match="daily_bars_503_single_call_only"):
+        MultidayBatch("ONE-503", cap, page_days, recheck_settled_503=True)

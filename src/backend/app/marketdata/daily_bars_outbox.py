@@ -203,7 +203,9 @@ def _enqueue(
     if multiday is not None:
         if (universe is not None or batch_seq != 0 or user_id is None or remaining is not None
                 or call_cap is None or call_cap["max_calls"] > 500
-                or not re.fullmatch(r"(?:empty-)?[0-9a-f]{64}:[0-9a-f]{64}:[0-9-]{10}", multiday)):
+                or not re.fullmatch(
+                    r"(?:(?:empty|503)-)?[0-9a-f]{64}:[0-9a-f]{64}:[0-9-]{10}", multiday,
+                )):
             raise ValueError("invalid multiday scope")
         universe = "multiday_history"
     elif universe == "multiday_history":
