@@ -79,7 +79,7 @@ class PricePlan:
 
     def remaining(self, conn: Connection, grant: DailyBarsGrant, now: dt.datetime) -> list[bj.Page]:
         attempted = bj.attempted_ranges(conn, grant.licence_id)
-        formal = set(conn.scalars(self.priced(grant, now)))
+        formal = {row.code for row in conn.execute(self.priced(grant, now))}
         pages = [
             bj.Page(code, "n", (self.day,), self.day)
             for code in self.codes
