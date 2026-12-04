@@ -49,6 +49,7 @@ tests:
   - {"file": "tests/backend/api_app/test_meta_enums.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "read-only enum snapshots"], "unverified": false}
   - {"file": "tests/backend/api_app/test_migration_0008_to_0011_t_t24.py", "group": "serial_pg", "keywords": ["migdb->pg_url", "psycopg.connect", "docker", "subprocess alembic"], "unverified": false}
   - {"file": "tests/backend/api_app/test_pagination.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "local route list", "cursor calculations"], "unverified": false}
+  - {"file": "tests/backend/api_app/test_report_fund_flow_observation.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "native CLI synthetic capture and authenticated report"], "unverified": false}
   - {"file": "tests/backend/api_app/test_request_id_and_logging.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "ThreadPoolExecutor", "captured logging"], "unverified": false}
   - {"file": "tests/backend/api_app/test_review_116cb7e_t_t24.py", "group": "serial_pg", "keywords": ["_t23.session/sql->authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_rulings_t_b46_47_t_t25d.py", "group": "serial_pg", "keywords": ["pf/hz/grant_roles->authdb->pg_url", "psycopg.connect", "redis_url", "docker"], "unverified": false}

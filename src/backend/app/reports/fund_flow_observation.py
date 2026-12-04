@@ -16,7 +16,12 @@ from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
 
 if TYPE_CHECKING:
+    from sqlalchemy.engine import Row
+
     from app.ingest.fund_flow_raw import Receipt
+
+    BarNumber = Decimal | None
+    BarRow = Row[dt.date, BarNumber, BarNumber, BarNumber, BarNumber, BarNumber, bool | None]
 
 FIELDS = ("zmbtdcje", "zmbddcje", "zmstdcje", "zmsddcje")
 
@@ -62,7 +67,11 @@ def _positive_volume(volume: Decimal | None) -> bool:
 
 
 def _days(
-    receipt: Receipt, sessions: list[dt.date], bars: dict, quoted: set[dt.date], result: Observation
+    receipt: Receipt,
+    sessions: list[dt.date],
+    bars: dict[dt.date, BarRow],
+    quoted: set[dt.date],
+    result: Observation,
 ) -> None:
     values: dict[dt.date, dict[str, str | None]] = {}
     duplicates = set()
@@ -97,7 +106,9 @@ def _days(
         )
 
 
-def _native_trade(code: str, stamp: dt.datetime, payload: dict, fingerprint: str) -> bool:
+def _native_trade(
+    code: str, stamp: dt.datetime, payload: dict[str, object], fingerprint: str
+) -> bool:
     from app.marketdata import realtime_collect as rt
 
     try:
