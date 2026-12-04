@@ -2,6 +2,7 @@
 
 import datetime as dt
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -338,6 +339,47 @@ def test_new_close_precedes_previous_incomplete_plan(market_close):
     with w.engine.connect() as c:
         assert close.status(c, tomorrow, w.stamp)["examined"] == 0
         assert close.status(c, w.day, w.stamp)["examined"] == pending_day["stats"]["cursor"] == 0
+
+
+def next_session(w, day, *, is_open, at):
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=day, is_open=is_open))
+    w.stamp = dt.datetime.combine(day, at, w.stamp.tzinfo)
+    w.client.delete(f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day:%Y%m%d}:1715")
+
+
+def test_saturday_evening_continues_friday_close(market_close):
+    w = market_close
+    friday = w.day + dt.timedelta(days=(4 - w.day.weekday()) % 7)
+    w.active = replace(w.grant, end=w.grant.end + dt.timedelta(days=9))
+    next_session(w, friday, is_open=True, at=dt.time(17, 15))
+    natural(w)
+    assert len(w.calls) == 1
+    next_session(w, friday + dt.timedelta(days=1), is_open=False, at=dt.time(19, 15))
+    for _ in range(9):
+        w.heartbeat()
+    assert plan(w)["status"] == "ok"
+    assert len(w.calls) == len({path for path, _ in w.calls}) == 5
+
+
+def test_newer_unauthorized_parent_yields_to_older_authorized_close(market_close):
+    w = market_close
+    original = replace(w.grant, end=w.grant.end + dt.timedelta(days=5))
+    w.active = original
+    natural(w)
+    newer = w.day + dt.timedelta(days=1)
+    w.active = replace(original, receipt_id=uuid.uuid4(), digest="other-fixture-receipt")
+    next_session(w, newer, is_open=True, at=dt.time(17, 15))
+    natural(w)
+    w.active = original
+    next_session(w, newer + dt.timedelta(days=1), is_open=False, at=dt.time(0, 5))
+    for _ in range(9):
+        w.heartbeat()
+    with w.engine.connect() as c:
+        assert close.status(c, w.day, w.stamp)["state"] == "ok"
+        held = close.status(c, newer, w.stamp)
+        assert held["issue"] == "data_licence_unavailable" and held["examined"] == 0
+    assert len(w.calls) == 6
 
 
 def test_multiday_overlap_needs_settled_wire_for_the_same_missing_cell(market_close):
