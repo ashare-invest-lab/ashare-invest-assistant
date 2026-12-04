@@ -355,7 +355,8 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                 note = "invalid_response_shape"
             else:
                 bars, rejected = _strict(code, day, response.body)
-                today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received)
+                today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received,
+                                  bulk_new=listed)
                 complete = _complete(conn, code, grant.licence, grid, received)
                 state = "done" if complete and not rejected else "failed"
                 note = "complete" if state == "done" else "partial_or_invalid"

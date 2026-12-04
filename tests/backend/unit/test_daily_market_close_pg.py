@@ -2,6 +2,7 @@
 
 import datetime as dt
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ from app.config import Settings
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
@@ -78,6 +80,7 @@ def market_close(world, redis_url, monkeypatch):  # noqa: F811
         jobs.QUEUE_KEY,
         jobs.DELAYED_KEY,
         f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day:%Y%m%d}:1715",
+        f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day + dt.timedelta(days=1):%Y%m%d}:1715",
     )
     return w
 
@@ -313,6 +316,196 @@ def test_existing_foreign_row_and_confirmed_suspension(market_close):
         )
 
 
+def test_next_calendar_day_resumes_frozen_close_after_expiry(market_close, monkeypatch):
+    w = market_close
+    monkeypatch.setattr(close, "PAGE_LIMIT", 3)
+    natural(w)
+    w.stamp = w.stamp.replace(hour=22, minute=44)
+    w.heartbeat()  # The first three securities include the settled personal security.
+    w.heartbeat()
+    first = plan(w)
+    assert first["stats"]["cursor"] == 3 and len(w.calls) == 2
+    w.stamp = w.stamp.replace(minute=45)
+    for _ in range(3):
+        w.heartbeat()
+    assert len(w.calls) == 2
+    tomorrow = w.day + dt.timedelta(days=1)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=tomorrow, is_open=False))
+    w.stamp = dt.datetime.combine(tomorrow, dt.time(0, 1), w.stamp.tzinfo)
+    w.active = None
+    w.heartbeat()
+    assert len(w.calls) == 2
+    w.active = w.grant
+    for _ in range(9):
+        w.heartbeat()
+    result = plan(w)
+    assert (result["id"], result["status"]) == (first["id"], "ok")
+    assert result["stats"]["markets"]["SH"]["priced"] == 5
+    assert len(w.calls) == len({path for path, _ in w.calls}) == 5
+    with w.engine.connect() as c:
+        expired = c.execute(select(outbox.c.attempted_at, pipeline_runs.c.stats).join(pipeline_runs)
+                            .where(outbox.c.error_code == "daily_bars_batch_expired")).one()
+        assert expired.attempted_at is None and not expired.stats.get("reserved")
+        assert close.status(c, tomorrow, w.stamp)["state"] == "no_plan"
+
+
+def test_expiry_with_transport_evidence_stops_instead_of_replaying(market_close):
+    w = market_close
+    natural(w)
+    w.stamp = w.stamp.replace(hour=22, minute=44)
+    w.heartbeat()
+    w.stamp = w.stamp.replace(minute=46)
+    for _ in range(6):
+        w.heartbeat()
+    with w.engine.begin() as c:
+        key = c.scalars(select(outbox.c.id).where(
+            outbox.c.error_code == "daily_bars_batch_expired")).first()
+        assert key is not None
+        c.execute(insert(ingest_request_log).values(
+            requested_at=w.stamp, requester="ingest", priority="P2", dataset="daily_bars",
+            endpoint_key="daily_bars.history", dedup_key=f"transport:{key}:synthetic",
+            status="queued", licence_id=w.grant.licence_id))
+    w.stamp = dt.datetime.combine(w.day + dt.timedelta(days=1), dt.time(), w.stamp.tzinfo)
+    for _ in range(3):
+        w.heartbeat()
+    assert plan(w)["status"] == "partial" and len(w.calls) == 1
+
+
+def test_new_close_precedes_previous_incomplete_plan(market_close):
+    w = market_close
+    natural(w)
+    pending_day = plan(w)
+    tomorrow = w.day + dt.timedelta(days=1)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=tomorrow, is_open=True))
+    w.stamp += dt.timedelta(days=1)
+    natural(w)
+    assert len(w.calls) == 2
+    with w.engine.connect() as c:
+        assert close.status(c, tomorrow, w.stamp)["examined"] == 0
+        assert close.status(c, w.day, w.stamp)["examined"] == pending_day["stats"]["cursor"] == 0
+
+
+def next_session(w, day, *, is_open, at):
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=day, is_open=is_open))
+    w.stamp = dt.datetime.combine(day, at, w.stamp.tzinfo)
+    w.client.delete(f"{jobs.SLOT_PREFIX}{jobs.DAILY_BARS_FETCH}:{day:%Y%m%d}:1715")
+
+
+def test_saturday_evening_continues_friday_close(market_close):
+    w = market_close
+    friday = w.day + dt.timedelta(days=(4 - w.day.weekday()) % 7)
+    w.active = replace(w.grant, end=w.grant.end + dt.timedelta(days=9))
+    next_session(w, friday, is_open=True, at=dt.time(17, 15))
+    natural(w)
+    assert len(w.calls) == 1
+    next_session(w, friday + dt.timedelta(days=1), is_open=False, at=dt.time(19, 15))
+    for _ in range(9):
+        w.heartbeat()
+    assert plan(w)["status"] == "ok"
+    assert len(w.calls) == len({path for path, _ in w.calls}) == 5
+
+
+def test_newer_unauthorized_parent_yields_to_older_authorized_close(market_close):
+    w = market_close
+    original = replace(w.grant, end=w.grant.end + dt.timedelta(days=5))
+    w.active = original
+    natural(w)
+    newer = w.day + dt.timedelta(days=1)
+    w.active = replace(original, receipt_id=uuid.uuid4(), digest="other-fixture-receipt")
+    next_session(w, newer, is_open=True, at=dt.time(17, 15))
+    natural(w)
+    w.active = original
+    next_session(w, newer + dt.timedelta(days=1), is_open=False, at=dt.time(0, 5))
+    for _ in range(9):
+        w.heartbeat()
+    with w.engine.connect() as c:
+        assert close.status(c, w.day, w.stamp)["state"] == "ok"
+        held = close.status(c, newer, w.stamp)
+        assert held["issue"] == "data_licence_unavailable" and held["examined"] == 0
+    assert len(w.calls) == 6
+
+
+def test_multiday_overlap_needs_settled_wire_for_the_same_missing_cell(market_close):
+    from app.ingest import daily_bars_multiday as multi
+    from app.ingest.daily_bars_routine import ITEMS
+
+    w = market_close
+    natural(w)
+    code = CODES[1]
+    first = w.day - dt.timedelta(days=1)
+    w.stamp += dt.timedelta(hours=7)
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar).values(date=first, is_open=True))
+        batch = multi.MultidayBatch("HISTORY-PAIR", 1, 2)
+        result = multi.schedule(
+            c, owner=OWNER, codes=[code], start=first, end=w.day,
+            batch=batch, now=w.stamp, apply=True, grant_reader=lambda _: w.grant)
+        assert result.enqueued == 1
+    close.advance(w.engine, now=w.stamp, stop=w.stop, halt=w.halt, paused=lambda: False)
+    with w.engine.connect() as c:
+        prior_id = c.scalar(select(outbox.c.id).join(pipeline_runs).where(
+            pipeline_runs.c.stats["call_cap"]["tag"].astext == batch.tag))
+    # The fixture returns the earlier price and omits this close.
+    assert consumer.process(
+        w.engine, prior_id, clock=lambda: w.stamp, stop=w.stop, halt=w.halt,
+        grant_reader=lambda _: w.grant, paused_check=lambda: False,
+        transport=fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: ""),
+    ) == "failed"
+    with w.engine.begin() as c:
+        native = c.execute(ITEMS.where(
+            pipeline_runs.c.stats["call_cap"]["tag"].astext.startswith(close.PREFIX),
+            pipeline_runs.c.stats["codes_filter"] == [code])).mappings().one()
+        assert close.prior_paid_gap(c, native, code, w.day)
+        assert not close.prior_paid_gap(c, native, code, first)
+        row = ingest_request_log.c
+        wire = row.dedup_key.startswith(f"transport:{prior_id}:") & (row.status == "done")
+        for mismatch in ({"mairui_code": "103"}, {"http_status": 429}, {"finished_at": None},
+                         {"status": "queued"}, {"licence_id": uuid.UUID(int=123456)}):
+            save = c.begin_nested()
+            c.execute(update(ingest_request_log).where(wire).values(**mismatch))
+            assert not close.prior_paid_gap(c, native, code, w.day)
+            save.rollback()
+    for _ in range(8):
+        w.heartbeat()
+    parent = plan(w)
+    assert parent["status"] == "partial" and parent["error"] is None
+    assert parent["stats"]["markets"]["SH"]["priced"] == 4
+    assert len(w.calls) == len({p for p, _ in w.calls}) == 5
+
+
+@pytest.mark.parametrize("reply", [(200, {"code": "103"}), (429, {}), None])
+def test_hard_stop_on_carry_keeps_the_rest_unsent(market_close, monkeypatch, reply):
+    from functools import partial
+
+    from app.ingest import egress
+
+    w = market_close
+    natural(w)
+    w.stamp += dt.timedelta(hours=7)
+    wires = []
+    original = egress.mairui_get
+
+    def transport(path, secret, query, *, decimal):
+        wires.append(path)
+        if reply is None:
+            raise TimeoutError("fixture response lost")
+        return reply
+
+    monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=transport))
+    for _ in range(8):
+        w.heartbeat()
+    assert len(wires) == 1
+    assert plan(w)["status"] != "ok"
+    with w.engine.connect() as c:
+        attempted = list(c.scalars(select(outbox.c.id).where(
+            outbox.c.batch_kind == "backfill", outbox.c.attempted_at.is_not(None))))
+        assert len(attempted) == 1
+        assert c.execute(select(daily_bars.c.code)).scalars().all() == [CODES[0]]
+
+
 def test_old_unsettled_122_remains_unchanged(market_close):
     w = market_close
     with w.engine.begin() as c:
@@ -412,3 +605,7 @@ def test_restart_after_wire_without_response_never_resends(market_close, monkeyp
         ledger = c.execute(select(outbox.c.status, pipeline_runs.c.stats).join(pipeline_runs)
                            .where(outbox.c.attempted_at.is_not(None), outbox.c.batch_kind == "backfill")).one()
         assert ledger.status == "halted" and ledger.stats["reserved"] == 1 and ledger.stats["settled"] == 0
+    w.stamp = dt.datetime.combine(w.day + dt.timedelta(days=1), dt.time(0, 1), w.stamp.tzinfo)
+    for _ in range(3):
+        w.heartbeat()
+    assert len(wires) == 1
