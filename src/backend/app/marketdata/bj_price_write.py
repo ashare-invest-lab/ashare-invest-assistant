@@ -95,7 +95,7 @@ def _capture_row(conn: Connection, run_id: uuid.UUID) -> tuple[Any, Any, Any]:
     return stats, raw, run
 
 
-def upsert_bj_capture_price(
+def verified_capture_price(
     conn: Connection,
     run_id: uuid.UUID,
     *,
@@ -105,8 +105,8 @@ def upsert_bj_capture_price(
     day: dt.date,
     capture_dir: Path | str,
     now: dt.datetime,
-) -> tuple[dict[str, object], UpsertStats]:
-    """Validate one same-license settled capture and write price-only OHLC."""
+) -> tuple[DailyBar, dt.datetime, dict[str, object]]:
+    """Verify the original bytes and the same-licence, settled database mirror."""
     stats, raw, run = _capture_row(conn, run_id)
     if str(stats.get("licence")) != str(licence_id):
         raise BjPriceRefusedError("licence_mismatch")
@@ -155,10 +155,6 @@ def upsert_bj_capture_price(
         raise BjPriceRefusedError("ohlc_inconsistent")
     bar = DailyBar(code, day, "none", open_, high, low, close, pre_close,
                    None, None, False)
-    written = upsert_daily_bars(
-        conn, DailyBarsResult(bars=(bar,)), source="mairui", licence_id=licence_id,
-        fetched_at=raw["fetched_at"], price_only=True,
-    )
     evidence = {
         "code": code, "trade_date": day.isoformat(), "open": str(open_),
         "high": str(high), "low": str(low), "close": str(close),
@@ -169,4 +165,19 @@ def upsert_bj_capture_price(
         "captured_sha256": file_sha, "params_hash": raw["params_hash"],
         "body_hash": raw["body_hash"], "formal_coverage_increased": False,
     }
+    return bar, raw["fetched_at"], evidence
+
+
+def upsert_bj_capture_price(
+    conn: Connection, run_id: uuid.UUID, *, owner: uuid.UUID, licence_id: uuid.UUID,
+    code: str, day: dt.date, capture_dir: Path | str, now: dt.datetime,
+) -> tuple[dict[str, object], UpsertStats]:
+    bar, received, evidence = verified_capture_price(
+        conn, run_id, owner=owner, licence_id=licence_id, code=code, day=day,
+        capture_dir=capture_dir, now=now,
+    )
+    written = upsert_daily_bars(
+        conn, DailyBarsResult(bars=(bar,)), source="mairui", licence_id=licence_id,
+        fetched_at=received, price_only=True,
+    )
     return evidence, written
