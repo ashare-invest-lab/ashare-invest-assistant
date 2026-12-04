@@ -141,4 +141,4 @@ def test_workflows_keep_full_dev_audit_and_scheduled_secret_scan():
     )
     assert set(secret["on"]) == {"pull_request", "merge_group", "push", "schedule", "workflow_dispatch"}
     assert secret["on"]["schedule"] == [{"cron": "17 19 * * *"}]
-    assert set(secret["jobs"]) == {"scan", "selftest"}
+    assert set(secret["jobs"]) == {"scan", "selftest", "main-pr-scan"}
