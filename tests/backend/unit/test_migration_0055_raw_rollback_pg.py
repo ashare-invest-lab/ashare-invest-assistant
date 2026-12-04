@@ -77,11 +77,28 @@ def _link_columns_count(conn: Connection) -> int:
     )))
 
 
+@pytest.fixture
+def pg_at_0055(isolated_pg: Engine) -> Engine:
+    """The disposable database on 0055 itself.
+
+    Newer steps above 0055 are empty on a fresh database, so stepping down to 0055 passes their
+    guards; it keeps "-1" below meaning the 0055 step.
+    """
+    with isolated_pg.connect() as conn:
+        current = conn.scalar(text("SELECT version_num FROM public.alembic_version"))
+    if current != "0055":
+        command.downgrade(_migration_config(isolated_pg), "0055")
+        with isolated_pg.connect() as conn:
+            assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0055"
+    return isolated_pg
+
+
 @pytest.mark.parametrize(
     ("with_request", "with_batch"),
     [(True, False), (False, True), (True, True)],
     ids=["request_only", "batch_only", "both"],
 )
+@pytest.mark.usefixtures("pg_at_0055")
 def test_downgrade_0055_blocks_retained_raw_payload_links(
     isolated_pg: Engine, with_request: bool, with_batch: bool,
 ) -> None:
@@ -116,6 +133,7 @@ def test_downgrade_0055_blocks_retained_raw_payload_links(
     [(True, False), (False, True)],
     ids=["request_only", "batch_only"],
 )
+@pytest.mark.usefixtures("pg_at_0055")
 def test_downgrade_0055_blocks_concurrent_raw_writer_before_ddl(
     isolated_pg: Engine, with_request: bool, with_batch: bool,
 ) -> None:

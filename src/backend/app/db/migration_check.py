@@ -147,6 +147,41 @@ def _require_empty_index_bars(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_financial_versions(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: offline SQL cannot check financial report versions"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0056: migration transaction required")
+    try:
+        # Take DROP's lock now, in the ledger's write order (batch, receipt, version). A fresh
+        # statement snapshot must include any writer that committed while we waited, no policy
+        # may hide retained rows, and all three tables stay locked through the downgrade.
+        conn.execute(text(
+            "LOCK TABLE market.reader_ingest_batches, market.reader_ingest_receipts, "
+            "market.financial_report_versions IN ACCESS EXCLUSIVE MODE"
+        ))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.reader_ingest_batches') "
+            "AND NOT row_security_active('market.reader_ingest_receipts') "
+            "AND NOT row_security_active('market.financial_report_versions') "
+            "AND NOT EXISTS (SELECT 1 FROM market.reader_ingest_batches) "
+            "AND NOT EXISTS (SELECT 1 FROM market.reader_ingest_receipts) "
+            "AND NOT EXISTS (SELECT 1 FROM market.financial_report_versions)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: financial report versions check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: retained financial report versions or receipts exist; "
+            "keep 0056"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -154,6 +189,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0056" in removed:
+        _require_empty_financial_versions(conn)
     if "0055" in removed:
         _require_empty_index_bars(conn)
     if "0054" in removed:

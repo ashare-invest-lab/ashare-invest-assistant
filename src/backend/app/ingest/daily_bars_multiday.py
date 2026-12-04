@@ -44,6 +44,7 @@ class MultidayBatch:
     tag: str
     max_calls: int
     page_days: int = DEFAULT_PAGE_DAYS
+    recheck_settled_empty: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.tag, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,31}", self.tag):
@@ -171,6 +172,8 @@ def schedule(
     if apply and backfill_start_blocked(now):
         raise DailyBarsPlanError("daily_bars_batch_expired")
     ordered = sorted(set(codes))
+    if batch.recheck_settled_empty and start != end:
+        raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
     if not ordered:
         raise DailyBarsPlanError("daily_bars_multiday_empty_list")
     for code in ordered:
@@ -191,6 +194,8 @@ def schedule(
     scope = hashlib.sha256(
         f"{owner}:{grant.licence_id}:{start}:{end}:{batch.page_days}:{','.join(ordered)}".encode()
     ).hexdigest()
+    if batch.recheck_settled_empty:
+        scope = "empty-" + scope
     if apply:
         from app.marketdata.daily_bars_outbox import batch_budget
 
@@ -200,7 +205,8 @@ def schedule(
                      {"tag": batch.tag})
     available = allowance(conn, batch, scope)
     # One history lookup per session, independent of the number of symbols.
-    excluded = {d: protected(conn, owner, d, grant.licence_id, batch) for d in days}
+    excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now)
+                for d in days}
     cells = pages = enqueued = skipped = 0
     uncertain: set[dt.date] = set()
     for code in ordered:
@@ -254,7 +260,8 @@ def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
         if reserved and (status != "done" or ledger.get("settled") != 1
                          or ledger.get("missing") != 0) and not settled_gap(
-                             batch.tag, day, status, error, ledger):
+                             batch.tag, day, status, error, ledger,
+                             recheck_empty=batch.recheck_settled_empty):
             raise DailyBarsPlanError("daily_bars_multiday_tag_stopped")
         used += reserved
     return max(0, batch.max_calls - used)
@@ -262,11 +269,20 @@ def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
 
 def protected(
     conn: Connection, owner: uuid.UUID, day: dt.date, licence: uuid.UUID, batch: MultidayBatch,
+    *, codes: Sequence[str] = (), now: dt.datetime | None = None,
 ) -> set[str] | None:
     from app.ingest.daily_bars_consumer import HALT_CLEARED, ITEMS, _cleared_listed_prefix
+    from app.ingest.daily_bars_empty import confirmed_empty
     from app.marketdata.daily_bars_recovery import prior_attempts
 
-    result = prior_attempts(conn, owner, day)
+    parents = {}
+    if batch.recheck_settled_empty:
+        if now is None:
+            raise DailyBarsPlanError("daily_bars_empty_recheck_clock_missing")
+        parents = confirmed_empty(conn, owner, day, licence, codes, now)
+    result = prior_attempts(conn, owner, day, confirmed_empty=parents)
+    if result is not None and batch.recheck_settled_empty:
+        result.update(set(codes) - parents.keys())
     if result is None or not result:
         return result
     # A cleared listed continuation must still match its parents and original file.
@@ -285,15 +301,21 @@ def protected(
     return result
 
 
-def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) -> None:
+def check_page(
+    conn: Connection, item: RowMapping, days: tuple[dt.date, ...], now: dt.datetime,
+) -> None:
     from app.ingest import daily_market_close
     from app.marketdata.daily_bars_outbox import codes_key, parse_call_cap
 
     stats = item["stats"]
     cap = parse_call_cap(stats["call_cap"])
-    batch = MultidayBatch(cap["tag"], cap["max_calls"])
     code, = stats["codes_filter"]
     scope, sessions, first = stats["multiday"].split(":")
+    batch = MultidayBatch(
+        cap["tag"], cap["max_calls"], recheck_settled_empty=scope.startswith("empty-"),
+    )
+    if batch.recheck_settled_empty and len(days) != 1:
+        raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
     owner, day = item["user_id"], item["trade_date"]
     if batch.tag.startswith(daily_market_close.PREFIX):
         daily_market_close.check_group(conn, batch.tag, day, item, code)
@@ -309,7 +331,9 @@ def check_page(conn: Connection, item: RowMapping, days: tuple[dt.date, ...]) ->
     if not allowance(conn, batch, scope):
         raise DailyBarsPlanError("daily_bars_call_cap_reached")
     for target in days:
-        excluded = protected(conn, owner, target, item["source_licence_id"], batch)
+        excluded = protected(
+            conn, owner, target, item["source_licence_id"], batch, codes=[code], now=now,
+        )
         if (
             excluded is not None and code in excluded
             and batch.tag.startswith(daily_market_close.PREFIX)
