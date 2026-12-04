@@ -6,9 +6,9 @@ import datetime as dt
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
-from sqlalchemy import Connection, func, null, select
+from sqlalchemy import Connection, Row, func, null, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.aggregates.market_overview import (
@@ -28,6 +28,7 @@ from app.db.tables.users import users
 from app.marketdata import daily_snapshot
 from app.marketdata.daily_snapshot import BEIJING, report_bar_cutoff
 from app.replay.baseline import manifest_hash
+from app.reports.models import LateMarketObservation
 from app.reports.service import canonical, covered
 
 
@@ -125,19 +126,16 @@ def _same_time(raw: str | None, stamp: dt.datetime) -> bool:
         return False
 
 
-def freeze(
-    conn: Connection, owner: uuid.UUID, day: dt.date, now: dt.datetime
-) -> Observation | None:
-    cutoff = report_bar_cutoff(day, now)
+def _receipt(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, day: dt.date, cutoff: dt.datetime,
+    *, for_archive: bool,
+) -> Row[Any, Any, Any, Any] | None:
     close = dt.datetime.combine(day, dt.time(15), BEIJING)
     if cutoff < close:
         return None
-    licence = daily_snapshot.active_licence_id(conn, owner, now)
-    if licence is None:
-        return None
     r, v, u = ingest_request_log.c, user_data_licence_status.c, users.c
-    receipts = conn.execute(
-        select(r.id, r.requested_at, r.finished_at)
+    query = (
+        select(r.id, r.requested_at, r.finished_at, r.symbols_count)
         .join(user_data_licence_status, v.id == r.licence_id)
         .join(users, u.id == v.user_id)
         .where(
@@ -152,19 +150,30 @@ def freeze(
             u.status == "approved",
             u.deleted_at.is_(None),
             u.created_at <= r.requested_at,
-            u.reviewed_at.is_(None) | (u.reviewed_at <= r.requested_at),
             v.provider == "mairui",
             v.created_at <= r.requested_at,
+        )
+        .limit(2)
+    )
+    if for_archive:
+        query = query.where(
+            u.reviewed_at.is_(None) | (u.reviewed_at <= r.requested_at),
             v.status_changed_at <= r.requested_at,
             v.paused_until.is_(None) | (v.paused_until <= r.requested_at),
         )
-        .limit(2)
-    ).all()
+    # On a later read, the collector's successful close receipt proves the
+    # original acquisition. Today's mutable cooldown describes the current read.
+    receipts = conn.execute(query).all()
     # The endpoint admits one close per day. Never combine conflicting completions.
     if len(receipts) != 1 or not covered(conn, day):
         return None
-    batch = receipts[0]
-    pool, complete = _pool(conn, day, cutoff)
+    return receipts[0]
+
+
+def _verified_quotes(
+    conn: Connection, licence: uuid.UUID, day: dt.date, batch: Row[Any, Any, Any, Any],
+) -> dict[str, Row[*tuple[Any, ...]]]:
+    close = dt.datetime.combine(day, dt.time(15), BEIJING)
     q = quotes_snapshot.c
     rows = conn.execute(
         select(
@@ -199,11 +208,10 @@ def freeze(
         )
     ).all()
     frequencies = Counter(row.code for row in rows)
-    used = {
+    return {
         row.code: row
         for row in rows
-        if row.code in pool
-        and frequencies[row.code] == 1
+        if frequencies[row.code] == 1
         and row.is_suspended is not True
         and row.price is not None
         and row.price.is_finite()
@@ -212,6 +220,47 @@ def freeze(
         and (row.quoted is None or _decimal(row.quoted) == row.price)
         and _same_time(row.at, row.ts)
     }
+
+
+def late_observation(
+    conn: Connection, owner: uuid.UUID, day: dt.date, generated_at: dt.datetime, now: dt.datetime,
+) -> LateMarketObservation | None:
+    licence = daily_snapshot.active_licence_id(conn, owner, now)
+    if licence is None:
+        return None
+    batch = _receipt(conn, owner, licence, day, now, for_archive=False)
+    if batch is None or batch.finished_at <= report_bar_cutoff(day, generated_at):
+        return None
+    # The close collector records the number of listed SH/SZ/BJ stocks it
+    # requested, before it sees the reply. Retain that historical denominator.
+    used = _verified_quotes(conn, licence, day, batch)
+    if not used or not batch.symbols_count or len(used) > batch.symbols_count:
+        return None
+    tally = _tally(list(used.values()), close=False, full_market=True, complete=False)
+    breadth = cast(Breadth, tally.breadth)
+    return LateMarketObservation(
+        trade_date=day, source=FULL_MARKET_ENDPOINT, scope="沪深京上市股票",
+        first_quote_at=min(row.ts for row in used.values()),
+        last_quote_at=max(row.ts for row in used.values()),
+        fetched_at=max(row.fetched_at for row in used.values()), finished_at=batch.finished_at,
+        requested=batch.symbols_count, observed=len(used), trading=tally.trading,
+        up=breadth.up, flat=breadth.flat, down=breadth.down,
+    )
+
+
+def freeze(
+    conn: Connection, owner: uuid.UUID, day: dt.date, now: dt.datetime
+) -> Observation | None:
+    cutoff = report_bar_cutoff(day, now)
+    licence = daily_snapshot.active_licence_id(conn, owner, now)
+    if licence is None:
+        return None
+    batch = _receipt(conn, owner, licence, day, cutoff, for_archive=True)
+    if batch is None:
+        return None
+    pool, complete = _pool(conn, day, cutoff)
+    used = {code: row for code, row in _verified_quotes(conn, licence, day, batch).items()
+            if code in pool}
     if not used or daily_snapshot.active_licence_id(conn, owner, now) != licence:
         return None
     earliest = min(row.ts for row in used.values())
@@ -230,7 +279,7 @@ def freeze(
                 owner,
                 licence,
                 day,
-                tuple(batch),
+                (batch.id, batch.requested_at, batch.finished_at),
                 members_hash,
                 complete,
                 quotes_hash,

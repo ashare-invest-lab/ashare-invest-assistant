@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import Connection, Row, func, select
 
 from app.aggregates.market_projection import project_daily_report_market
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
@@ -18,7 +18,7 @@ from app.db.read_snapshot import repeatable_read
 from app.db.tables.market import daily_bars
 from app.db.tables.realtime import daily_reports
 from app.marketdata.daily_finality import final_at
-from app.reports.models import DailyReport, LateClose, LateCloses
+from app.reports.models import DailyReport, LateClose, LateCloses, LateMarketObservation
 
 router = APIRouter(tags=["daily-reports"])
 
@@ -112,21 +112,45 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
         return body
 
 
+def _viewed_report(
+    conn: Connection, owner: uuid.UUID, date: dt.date, generated_at: dt.datetime,
+    account_id: uuid.UUID | None,
+) -> Row[Any]:
+    from app.reports.service import latest
+
+    report: Row[Any] | None = latest(conn, owner, date)
+    if report is None or report.generated_at != generated_at or report.account_id != account_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    return report
+
+
+@router.get("/daily-reports/{date}/late-market-observation")
+def late_market_observation(
+    date: dt.date, viewer_id: uuid.UUID, generated_at: dt.datetime, auth: AuthDep,
+    engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> LateMarketObservation | None:
+    from app.reports.market_close import late_observation
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        report = _viewed_report(conn, auth.user_id, date, generated_at, account_id)
+        now = dt.datetime.now(dt.UTC)
+        return late_observation(conn, auth.user_id, date, report.generated_at, now)
+
+
 @router.get("/daily-reports/{date}/late-closes")
 def late_closes(
     date: dt.date, viewer_id: uuid.UUID, generated_at: dt.datetime, auth: AuthDep,
     engine: EngineDep, account_id: uuid.UUID | None = None,
 ) -> LateCloses:
     from app.marketdata.daily_snapshot import active_licence_id
-    from app.reports.service import latest
 
     if viewer_id != auth.user_id:
         raise AppError(ErrorCode.NOT_FOUND)
     with repeatable_read(engine) as conn:
         now = dt.datetime.now(dt.UTC)
-        report = latest(conn, auth.user_id, date)
-        if report is None or report.generated_at != generated_at or report.account_id != account_id:
-            raise AppError(ErrorCode.NOT_FOUND)
+        report = _viewed_report(conn, auth.user_id, date, generated_at, account_id)
         licence = active_licence_id(conn, auth.user_id, now)
         result = LateCloses(checked_at=now, licence_available=licence is not None, items=[])
         codes = [
