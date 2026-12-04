@@ -1,0 +1,376 @@
+"""One authorised stock/window per invocation. Preserve the HTTP entity without projecting F21."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from sqlalchemy import Connection, Engine, delete, func, insert, select, update
+
+from app.db.tables.market import raw_payloads, securities
+from app.db.tables.ops import ingest_request_log
+from app.ingest import daily_bars, daily_lists, egress
+from app.ingest.core import IngestCore
+from app.ingest.daily_bars_bj import open_days
+from app.ingest.state import Priority
+from app.ingest.upstream import Signal
+from app.marketdata.daily_bars import _approved_owners
+from app.marketdata.daily_snapshot import BEIJING, active_licence_id
+
+ENDPOINT = "/hsstock/history/transaction/{code}/"
+DATASET = "stock_fund_flow"
+KEY = "mairui.stock_fund_flow.history"
+KIND = "mairui_stock_fund_flow"
+AUTHORIZATION = Path("/run/aia/receipts/mairui-stock-fund-flow.json")
+HALT = Path("/run/aia/state/halt/mairui-fund-flow.HALTED")
+CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+
+
+class FundFlowError(ValueError):
+    """Fixed operator-safe reason."""
+
+
+@dataclass(frozen=True)
+class Scope:
+    user_id: uuid.UUID
+    licence_id: uuid.UUID
+    receipt_id: uuid.UUID
+    start: dt.date
+    end: dt.date
+    not_before: dt.datetime
+    expires_at: dt.datetime
+    codes: tuple[str, ...]
+    max_calls: int
+
+
+def scope() -> Scope:
+    path = AUTHORIZATION
+    if not daily_bars._receipt_permission_ok(path):
+        raise FundFlowError("fund_flow_scope_missing")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read(8193)
+        d = json.loads(raw)
+        if (
+            len(raw) > 8192
+            or set(d)
+            != {
+                "kind",
+                "user_id",
+                "licence_id",
+                "receipt_id",
+                "start",
+                "end",
+                "not_before",
+                "expires_at",
+                "codes",
+                "max_calls",
+            }
+            or d["kind"] != KIND
+        ):
+            raise ValueError
+        s = Scope(
+            uuid.UUID(d["user_id"]),
+            uuid.UUID(d["licence_id"]),
+            uuid.UUID(d["receipt_id"]),
+            dt.date.fromisoformat(d["start"]),
+            dt.date.fromisoformat(d["end"]),
+            dt.datetime.fromisoformat(d["not_before"]),
+            dt.datetime.fromisoformat(d["expires_at"]),
+            tuple(d["codes"]),
+            d["max_calls"],
+        )
+        if (
+            not isinstance(d["codes"], list)
+            or not all(CODE.fullmatch(c) for c in s.codes)
+            or len(set(s.codes)) != len(s.codes)
+            or type(s.max_calls) is not int
+            or not 1 <= s.max_calls <= len(s.codes)
+            or not 0 <= (s.end - s.start).days < 365
+            or s.not_before.tzinfo is None
+            or s.expires_at.tzinfo is None
+            or s.not_before >= s.expires_at
+        ):
+            raise ValueError
+        return s
+    except (OSError, ValueError, TypeError, AttributeError):
+        raise FundFlowError("fund_flow_scope_invalid") from None
+
+
+@dataclass(frozen=True)
+class Receipt:
+    id: uuid.UUID
+    request: dict[str, str]
+    requested_at: dt.datetime
+    received_at: dt.datetime
+    sha256: str
+    raw: bytes
+
+
+def _bound(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> None:
+    if (
+        code not in grant.codes
+        or grant.user_id not in _approved_owners(conn)
+        or active_licence_id(conn, grant.user_id, now) != grant.licence_id
+    ):
+        raise FundFlowError("fund_flow_scope_or_licence_mismatch")
+
+
+def _identity(s: Scope, code: str) -> dict[str, str]:
+    return {
+        "source": "mairui",
+        "dataset": DATASET,
+        "endpoint": ENDPOINT,
+        "owner": str(s.user_id),
+        "licence": str(s.licence_id),
+        "code": code,
+        "start": s.start.isoformat(),
+        "end": s.end.isoformat(),
+    }
+
+
+def _key(identity: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> Receipt | None:
+    _bound(conn, grant, code, now)
+    identity = _identity(grant, code)
+    r = raw_payloads.c
+    row = conn.execute(
+        select(r.id, r.fetched_at, r.status, r.body, r.body_hash).where(
+            r.endpoint == ENDPOINT, r.params_hash == _key(identity)
+        )
+    ).one_or_none()
+    if row is None:
+        return None
+    if row.status != "ok" or row.body.get("request") != identity:
+        raise FundFlowError("fund_flow_existing_attempt_requires_review")
+    raw = base64.b64decode(row.body["content_base64"], validate=True)
+    if hashlib.sha256(raw).hexdigest() != row.body_hash:
+        raise FundFlowError("fund_flow_raw_hash_mismatch")
+    return Receipt(
+        row.id,
+        row.body["request"],
+        dt.datetime.fromisoformat(row.body["requested_at"]),
+        row.fetched_at,
+        row.body_hash,
+        raw,
+    )
+
+
+def _check_halt() -> None:
+    # Retain #657's domain STOP/HALT check alongside the shared egress gate.
+    for gate in (daily_lists.STOP, daily_lists.HALT, HALT):
+        try:
+            gate.lstat()
+        except FileNotFoundError:
+            continue
+        raise FundFlowError("fund_flow_halted")
+
+
+def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
+    if not isinstance(body, list):
+        return False
+    for row in body:
+        if not isinstance(row, dict) or not isinstance(row.get("t"), str):
+            return False
+        try:
+            t = dt.datetime.fromisoformat(row["t"])
+        except ValueError:
+            return False
+        if not row.keys() & {"zmbtdcje", "zmbddcje", "zmstdcje", "zmsddcje"}:
+            return False
+        if "jys" in row and str(row["jys"]).upper() != code[-2:]:
+            return False
+        day = t.date() if t.tzinfo is None else t.astimezone(BEIJING).date()
+        if day not in days or any(
+            str(row[k]).upper() not in (code, code[:6], code[:6] + code[-2:], code[-2:] + code[:6])
+            for k in ("dm", "code", "stock_code")
+            if k in row
+        ):
+            return False
+    return True
+
+
+def fetch_fund_flow(
+    engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
+) -> Receipt:
+    """#657's stock range and shared egress, with a durable attempt and exact-byte receipt."""
+    grant = scope()
+    with engine.connect() as conn:
+        old = read_receipt(conn, grant, code, clock())
+    if old is not None:
+        return old
+    _check_halt()
+    with egress.single_egress(engine) as lease:
+        if lease is None:
+            raise FundFlowError("fund_flow_shared_egress_busy")
+        with engine.connect() as conn:
+            old = read_receipt(conn, grant, code, clock())
+            if old is not None:
+                return old
+            # The provider path drops the exchange. Bind that six-digit symbol to one stock.
+            sec = securities.c
+            matching = conn.execute(
+                select(sec.code, sec.exchange).where(
+                    sec.type == "stock", sec.code.in_((code[:6] + ".SH", code[:6] + ".SZ"))
+                )
+            ).all()
+            if matching != [(code, code[-2:])]:
+                raise FundFlowError("fund_flow_stock_identity_unconfirmed")
+            days = open_days(conn, grant.start, grant.end)
+        if len(days) != 20 or (days[0], days[-1]) != (grant.start, grant.end):
+            raise FundFlowError("fund_flow_requires_twenty_open_sessions")
+        identity = _identity(grant, code)
+        key = _key(identity)
+        marker, attempt = uuid.uuid4(), uuid.uuid4()
+        details = {"request": identity, "scope_id": str(grant.receipt_id)}
+        reserved = False
+        unsent = False
+        packet: tuple[bytes, dt.datetime] | None = None
+
+        def ready() -> None:
+            now = clock()
+            _check_halt()
+            if (
+                scope() != grant
+                or not grant.not_before <= now < grant.expires_at
+                or grant.end > now.astimezone(BEIJING).date()
+            ):
+                raise FundFlowError("fund_flow_scope_changed_or_expired")
+
+        def reserve() -> bool:
+            nonlocal reserved
+            ready()
+            now = clock()
+            with engine.begin() as conn:
+                _bound(conn, grant, code, now)
+                r = raw_payloads.c
+                used = conn.scalar(
+                    select(func.count())
+                    .select_from(raw_payloads)
+                    .where(
+                        r.endpoint == ENDPOINT, r.body["scope_id"].astext == str(grant.receipt_id)
+                    )
+                )
+                if used is None or used >= grant.max_calls:
+                    raise FundFlowError("fund_flow_budget_exhausted")
+                conn.execute(
+                    insert(ingest_request_log).values(
+                        id=attempt,
+                        requested_at=now,
+                        requester=KIND,
+                        licence_id=grant.licence_id,
+                        priority="P2",
+                        dataset=DATASET,
+                        endpoint_key=KEY,
+                        symbols_count=1,
+                        dedup_key=key,
+                        status="queued",
+                    )
+                )
+                conn.execute(
+                    insert(raw_payloads).values(
+                        id=marker,
+                        endpoint=ENDPOINT,
+                        params_hash=key,
+                        request_id=attempt,
+                        status="attempted",
+                        body=details | {"requested_at": now.isoformat()},
+                        fetched_at=now,
+                        pinned=True,
+                    )
+                )
+            reserved = True
+            details["requested_at"] = now.isoformat()
+            return True
+
+        def received(raw: bytes) -> None:
+            nonlocal packet
+            packet = raw, clock()
+
+        def activity(phase: str, data: dict[str, object]) -> None:
+            nonlocal unsent
+            if phase == "pre_send":
+                unsent = True
+
+        ready()
+        secret = daily_lists.credential(engine, grant.licence_id)
+        try:
+            reply = egress.mairui_get(
+                lease=lease,
+                core=core,
+                engine=engine,
+                licence_id=grant.licence_id,
+                user_id=grant.user_id,
+                path=ENDPOINT.format(code=code[:6]),
+                secret=secret,
+                priority=Priority.P2,
+                clock=clock,
+                stop=daily_lists.STOP,
+                halt=daily_lists.HALT,
+                query=daily_bars.history_query(grant.start, grant.end),
+                decimal=True,
+                preflight=ready,
+                wire_allowed=reserve,
+                on_raw_response=received,
+                on_transport=activity,
+                persist_network_backoff=True,
+            )
+        finally:
+            if reserved and unsent:
+                with engine.begin() as conn:
+                    conn.execute(delete(raw_payloads).where(raw_payloads.c.id == marker))
+                    conn.execute(
+                        update(ingest_request_log)
+                        .where(ingest_request_log.c.id == attempt)
+                        .values(status="dropped", finished_at=clock())
+                    )
+        if not reserved or unsent:
+            raise FundFlowError("fund_flow_not_sent")
+        ok = (
+            reply.signal == Signal.OK
+            and reply.status == 200
+            and packet is not None
+            and _matches(reply.body, code, days)
+            and secret.encode() not in packet[0]
+            and secret not in json.dumps(reply.body, default=str, ensure_ascii=False)
+        )
+        at = clock()
+        status = "failed"
+        digest = None
+        if ok and packet is not None:
+            raw, at = packet
+            digest = hashlib.sha256(raw).hexdigest()
+            details["content_base64"] = base64.b64encode(raw).decode("ascii")
+            status = "ok"
+        with engine.begin() as conn:
+            conn.execute(
+                update(raw_payloads)
+                .where(raw_payloads.c.id == marker)
+                .values(status=status, fetched_at=at, body=details, body_hash=digest)
+            )
+            conn.execute(
+                update(ingest_request_log)
+                .where(ingest_request_log.c.id == attempt)
+                .values(
+                    status="done" if ok else "failed", http_status=reply.status, finished_at=clock()
+                )
+            )
+        if not ok:
+            raise FundFlowError("fund_flow_response_unusable")
+        with engine.connect() as conn:
+            receipt = read_receipt(conn, grant, code, clock())
+            if receipt is None:
+                raise FundFlowError("fund_flow_receipt_missing")
+            return receipt
