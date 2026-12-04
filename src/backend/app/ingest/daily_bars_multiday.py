@@ -389,6 +389,13 @@ def check_page(
         excluded = protected(
             conn, owner, target, item["source_licence_id"], batch, codes=[code], now=now,
         )
+        if (
+            excluded is not None and code in excluded
+            and batch.tag.startswith(daily_market_close.PREFIX)
+            and item["attempted_at"] is None
+            and daily_market_close.prior_paid_gap(conn, item, code, target)
+        ):
+            raise DailyBarsPlanError(daily_market_close.OVERLAPPING_GAP)
         if excluded is None or code in excluded:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
     if batch.recheck_settled_503:

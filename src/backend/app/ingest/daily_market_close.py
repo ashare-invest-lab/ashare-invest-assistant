@@ -14,6 +14,7 @@ from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs as runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_multiday as multi
@@ -26,6 +27,7 @@ STEP = "daily_bars.listed_close"
 PREFIX = "DCLS-"
 START = dt.time(17, 15)
 PAGE_LIMIT = multi.MAX_CALLS_PER_TAG
+OVERLAPPING_GAP = "daily_bars_listed_prior_settled_gap"
 
 
 def _id(day: dt.date) -> uuid.UUID:
@@ -142,15 +144,79 @@ def settled_gap(tag: str, day: dt.date, state: str, error: str | None,
                                ("empty_response", "target_date_missing"))])
 
 
-def _group(conn: Connection, day: dt.date, tag: str) -> dict[str, str]:
+def prior_paid_gap(conn: Connection, item: RowMapping, code: str, day: dt.date) -> bool:
+    """Recognize a single settled overlapping page before marking a DCLS cell as skipped."""
+    o, r = outbox.c, runs.c
+    date = day.isoformat()
+    previous = conn.execute(select(o.id, o.created_at, o.trade_date, r.stats)
+                            .join_from(outbox, runs).where(
+        o.id != item["id"], o.user_id == item["user_id"],
+        o.source_licence_id == item["source_licence_id"], o.receipt_id == item["receipt_id"],
+        o.receipt_digest == item["receipt_digest"], o.batch_kind == "backfill",
+        o.trade_date >= day, o.attempted_at.is_not(None), o.status == "failed",
+        o.error_code == "daily_bars_multiday_incomplete", r.error == o.error_code,
+        r.stats["universe"].astext == "multiday_history", r.stats["codes_filter"] == [code],
+        r.stats["target_results"].contains([{"code": code, "trade_date": date}]),
+    )).all()
+    if len(previous) != 1:
+        return False
+    key, created, end_day, ledger = previous[0]
+    plan = ledger.get("plan")
+    if (
+        ledger.get("reserved") != 1 or ledger.get("settled") != 1 or ledger.get("response")
+        or ledger.get("issues") != [f"daily_bars_missing:{code}"]
+        or not isinstance(plan, list) or len(plan) != 1 or not isinstance(plan[0], list)
+        or len(plan[0]) != 3 or plan[0][0] != code or not isinstance(plan[0][1], str)
+        or plan[0][2] != end_day.isoformat() or not plan[0][1] <= date <= plan[0][2]
+    ):
+        return False
+    targets = [v for v in ledger["target_results"]
+               if isinstance(v, dict) and v.get("trade_date") == date]
+    if targets not in [[{"code": code, "trade_date": date, "missing_reason": reason}]
+                       for reason in ("empty_response", "target_date_missing")]:
+        return False
+    log = ingest_request_log.c
+    evidence = conn.execute(select(log.dedup_key, log.licence_id, log.status, log.http_status,
+                                   log.mairui_code, log.finished_at, log.requester, log.priority,
+                                   log.dataset).where(
+        log.requested_at >= min(created, item["created_at"]),
+        log.endpoint_key == "daily_bars.history",
+        log.status != "dropped", func.split_part(log.dedup_key, ":", 1) == "transport",
+        func.split_part(log.dedup_key, ":", 2).in_([str(key), str(item["id"])]),
+    )).all()
+    if len(evidence) != 1:
+        return False
+    receipt = evidence[0]
+    prefix = f"transport:{key}:{code}:{plan[0][1]}:{plan[0][2]}:"
+    return bool(
+        receipt.dedup_key.startswith(prefix) and receipt.licence_id == item["source_licence_id"]
+        and receipt.requester == "ingest" and receipt.priority == "P2"
+        and receipt.dataset == "daily_bars"
+        and receipt.status == "done" and receipt.http_status == 200
+        and receipt.mairui_code is None and receipt.finished_at
+    )
+
+
+def _group(
+    conn: Connection, day: dt.date, tag: str, *, distinguish_expiry: bool = False
+) -> dict[str, str]:
     o = outbox.c
     rows = conn.execute(select(o.id, o.status, o.error_code, o.attempted_at, runs.c.status,
-                               runs.c.stats).join_from(outbox, runs).where(
+                               runs.c.error, runs.c.stats).join_from(outbox, runs).where(
         o.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag))
     progress = {}
-    for key, state, error, attempted, run_state, ledger in rows:
+    for key, state, error, attempted, run_state, run_error, ledger in rows:
         if attempted is not None and settled_gap(tag, day, state, error, ledger):
             state = "done"  # Transport settled; preserve the original missing data and failed row.
+        elif (attempted is None and state == run_state == "failed"
+              and error == run_error == OVERLAPPING_GAP
+              and ledger.get("reserved", 0) == ledger.get("settled", 0) == 0):
+            state = "done"  # Original paid gap confirmed before reservation of this child.
+        elif (distinguish_expiry and attempted is None and state == run_state == "failed"
+              and error == run_error == "daily_bars_batch_expired"
+              and ledger.get("reserved", 0) == ledger.get("settled", 0) == 0
+              and not ledger.get("response")):
+            state = "expired_unsent"
         elif run_state in {"failed", "partial"}:
             state = "failed"
         progress[str(key)] = state
@@ -194,25 +260,59 @@ def _stop_unsent(
     )
 
 
+def _eligible_plan(
+    conn: Connection, now: dt.datetime
+) -> tuple[RowMapping, fetcher.DailyBarsGrant] | None:
+    from app.ingest.daily_bars_consumer import _authorized
+
+    local = now.astimezone(BEIJING)
+    today = local.date()
+    query = select(runs).where(runs.c.step == STEP, runs.c.status == "running")
+    if local.time() >= START:
+        if not conn.scalar(select(runs.c.id).where(runs.c.id == _id(today))):
+            _request(conn, today, now)
+        query = query.where(runs.c.run_date <= today)
+    else:
+        query = query.where(runs.c.run_date < today)
+    # Examine one parent at a time under its ordinary planning lock. A rotated
+    # receipt need not stop work already authorized under the installed receipt.
+    query = query.order_by(runs.c.run_date.desc()).limit(1)
+    while (plan := conn.execute(query.with_for_update()).mappings().first()) is not None:
+        day, stats = plan["run_date"], plan["stats"]
+        if plan["id"] == _id(day):
+            owner = uuid.UUID(stats["owner"])
+            grant = fetcher.read_daily_bars_grant(now=now, user_id=owner)
+            if valid_grant(grant, owner, now) and grant.digest == stats["receipt_digest"]:
+                subject = {
+                    "user_id": owner, "source_licence_id": uuid.UUID(stats["licence"]),
+                    "receipt_id": grant.receipt_id, "receipt_digest": stats["receipt_digest"],
+                }
+                if _authorized(conn, subject, grant, now):
+                    return plan, grant
+            if plan["error"] != "data_licence_unavailable":
+                conn.execute(update(runs).where(runs.c.id == plan["id"]).values(
+                    error="data_licence_unavailable"))
+        query = query.where(runs.c.run_date < day)
+    return None
+
+
 def advance(
     engine: Engine, *, now: dt.datetime, stop: Path, halt: Path, paused: Callable[[], bool]
 ) -> None:
     """Called after personal maintenance. Stage at most one bounded group in one transaction."""
-    from app.ingest.daily_bars_consumer import _authorized, _halted
+    from app.ingest.daily_bars_consumer import _halted
     from app.ingest.daily_bars_schedule import delayed_until
 
     local = now.astimezone(BEIJING)
-    if not START <= local.time() < BACKFILL_LATEST_START:
+    if local.time() >= BACKFILL_LATEST_START:
         return
-    day = local.date()
     with engine.begin() as conn:
-        query = select(runs).where(runs.c.id == _id(day), runs.c.step == STEP)
-        plan = conn.execute(query.with_for_update()).mappings().first()
-        if plan is None:
-            _request(conn, day, now)
-            plan = conn.execute(query.with_for_update()).mappings().first()
-        if plan is None or plan["status"] != "running":
+        eligible = _eligible_plan(conn, now)
+        if eligible is None:
             return
+        plan, grant = eligible
+        day = plan["run_date"]
+        previous = day != local.date()
         stats = dict(plan["stats"])
         owner, licence = uuid.UUID(stats["owner"]), uuid.UUID(stats["licence"])
         save = update(runs).where(runs.c.id == plan["id"])
@@ -221,33 +321,23 @@ def advance(
             if plan["error"] != reason:
                 conn.execute(save.values(error=reason))
 
-        grant = fetcher.read_daily_bars_grant(now=now, user_id=owner)
-        if (
-            not valid_grant(grant, owner, now)
-            or grant.digest != stats["receipt_digest"]
-            or not _authorized(
-                conn,
-                {
-                    "user_id": owner,
-                    "source_licence_id": licence,
-                    "receipt_id": grant.receipt_id,
-                    "receipt_digest": stats["receipt_digest"],
-                },
-                grant,
-                now,
-            )
-        ):
-            hold("data_licence_unavailable")
-            return
         pool = stats["pool"]
         if stop.exists() or halt.exists():
             hold("daily_bars_upstream_halted")
             return
         tag = stats.get("active_tag")
+        offset = stats["cursor"]
         if tag:
-            group = _group(conn, day, tag)
+            group = _group(conn, day, tag, distinguish_expiry=True)
             blocked = {"failed", "halted"}.intersection(group.values())
-            if set(group) != set(stats["active_ids"]) or blocked:
+            expired = [key for key, state in group.items() if state == "expired_unsent"]
+            log = ingest_request_log.c
+            has_wire = expired and conn.scalar(select(log.id).where(
+                log.requested_at >= dt.datetime.combine(day, START, BEIJING),
+                log.endpoint_key == "daily_bars.history", log.status != "dropped",
+                func.split_part(log.dedup_key, ":", 1) == "transport",
+                func.split_part(log.dedup_key, ":", 2).in_(expired)).limit(1))
+            if set(group) != set(stats["active_ids"]) or blocked or has_wire:
                 _stop_unsent(conn, stats["active_ids"], grant, day, tag, now)
                 stats["markets"] = coverage(conn, pool, day, licence, now)
                 conn.execute(
@@ -259,9 +349,15 @@ def advance(
                     )
                 )
                 return
-            if any(state != "done" for state in group.values()):
+            if any(state not in {"done", "expired_unsent"} for state in group.values()):
                 return
-        offset = stats["cursor"]
+            if expired:
+                if not previous or tag.endswith(f"-R{local:%Y%m%d}"):
+                    hold("daily_bars_batch_expired")
+                    return
+                # Re-plan the same slice. The existing no-replay check excludes every
+                # previous paid attempt, including settled responses with no price.
+                offset = stats["group_start"]
         if offset == len(pool):
             stats["markets"] = coverage(conn, pool, day, licence, now)
             complete = bool(pool) and all(m["missing"] == 0 for m in stats["markets"].values())
@@ -280,7 +376,9 @@ def advance(
         if multi.held(conn, now, halt, paused):
             hold("daily_bars_priority_or_pause")
             return
-        batch = multi.MultidayBatch(f"{PREFIX}{day:%Y%m%d}-{offset}", PAGE_LIMIT, page_days=1)
+        suffix = f"-R{local:%Y%m%d}" if previous else ""
+        batch = multi.MultidayBatch(
+            f"{PREFIX}{day:%Y%m%d}-{offset}{suffix}", PAGE_LIMIT, page_days=1)
         part = pool[offset : offset + PAGE_LIMIT]
         try:
             with conn.begin_nested():
@@ -362,8 +460,9 @@ def status(conn: Connection, day: dt.date, now: dt.datetime) -> dict[str, object
     if row is None:
         return {"day": day.isoformat(), "state": "no_plan"}
     stats = row.stats
-    deadline = dt.datetime.combine(day, BACKFILL_LATEST_START, BEIJING)
-    state = "window_ended" if row.status == "running" and now >= deadline else row.status
+    state = row.status
+    if state == "running" and now.astimezone(BEIJING).time() >= BACKFILL_LATEST_START:
+        state = "window_ended"
     return {
         "day": day.isoformat(),
         "state": state,
