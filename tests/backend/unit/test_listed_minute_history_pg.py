@@ -272,3 +272,43 @@ def test_history_authorization_at_last_wire_boundary(case, monkeypatch, change):
     case.run()
     assert case.wires == [(history.history_path(GAP), "?st=20261204093001&et=20261204150000")]
     assert len(case.read(USER, GAP)) == 240
+
+
+def test_opening_auction_starts_after_reservation(case, monkeypatch):
+    case.now = MONDAY.replace(hour=9, minute=14, second=59)
+    mark = egress.pacing.mark_wire
+    reserved = []
+
+    def opening(engine, slot):
+        mark(engine, slot)
+        reserved.append(case.ledger()[0].status)
+        case.now = MONDAY.replace(hour=9, minute=15, second=0)
+
+    monkeypatch.setattr(egress.pacing, "mark_wire", opening)
+    case.run()
+    assert reserved == ["queued"] and case.wires == []
+    assert case.ledger()[0].status == "dropped"
+
+
+def test_optional_amount_preserves_observed_price_and_volume(case):
+    case.install(manual_attempts=[MANUAL, GAP])
+    case.reply = lambda: (200, [
+        {"t": ts.isoformat(), "o": 11, "h": 12, "l": 10, "c": 11, "v": 12345} for ts in GRID
+    ])
+    case.run()
+    assert case.ledger() == [
+        (close._claim_id(USER, DAY, NEXT), "done", "complete_amount_missing", 200, "P2")
+    ]
+    rows = case.read(USER, NEXT)
+    assert len(rows) == 240 and all(row["amount"] is None for row in rows)
+    with case.engine.begin() as conn:
+        b = minute_bars.c
+        assert len(conn.scalars(select(b.ts).where(
+            b.code == NEXT, b.source_licence_id == LICENCE, b.volume == 12345, b.amount.is_(None),
+        )).all()) == 240
+        # Independently arrived OHLCV without amounts also consumes no history call.
+        conn.execute(update(minute_bars).where(b.code == FULL, b.source_licence_id == LICENCE)
+                     .values(amount=None))
+    case.install(manual_attempts=[MANUAL, GAP], max_calls_total=2, max_calls_per_licence_day=2)
+    case.run()
+    assert len(case.wires) == 1

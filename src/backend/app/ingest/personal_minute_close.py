@@ -60,17 +60,25 @@ def _history_grant(now: dt.datetime) -> Grant | None:
                            endpoint=HISTORY_ENDPOINT, history=True)
 
 
-def _history_target(conn: Connection, day: dt.date, now: dt.datetime) -> bool:
+def _history_deadline(conn: Connection, day: dt.date, now: dt.datetime) -> dt.datetime | None:
     # Claims are retained for 30 days. Require continuous calendar proof through today.
     local = now.astimezone(BEIJING)
     elapsed = (local.date() - day).days
     if not 0 < elapsed < 30:
-        return False
+        return None
     cal = trading_calendar.c
     sessions = conn.scalars(select(cal.is_open).where(cal.date.between(day, local.date()))
                             .order_by(cal.date)).all()
-    return (len(sessions) == elapsed + 1 and sessions[0] and not any(sessions[1:-1])
-            and (not sessions[-1] or local.time() < dt.time(9, 15)))
+    if len(sessions) != elapsed + 1 or not sessions[0] or any(sessions[1:-1]):
+        return None
+    if sessions[-1]:
+        return dt.datetime.combine(local.date(), dt.time(9, 15), BEIJING)
+    return dt.datetime.combine(local.date() + dt.timedelta(days=1), dt.time(), BEIJING)
+
+
+def _history_target(conn: Connection, day: dt.date, now: dt.datetime) -> bool:
+    until = _history_deadline(conn, day, now)
+    return until is not None and now < until
 
 
 def _owner_allowed(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
@@ -128,7 +136,7 @@ def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
 
 def _visible_valid_slots(
     codes: tuple[str, ...], licence: uuid.UUID,
-    grid: tuple[dt.datetime, ...], now: dt.datetime,
+    grid: tuple[dt.datetime, ...], now: dt.datetime, amount_optional: bool = False,
 ) -> Select[tuple[str, dt.datetime]]:
     b = minute_bars.c
     ranked = (
@@ -148,6 +156,9 @@ def _visible_valid_slots(
         .subquery()
     )
     v = ranked.c
+    valid_amount = (v.amount >= 0) & (v.amount < float("inf"))
+    if amount_optional:
+        valid_amount = valid_amount | v.amount.is_(None)
     return select(v.code, v.ts).where(
         v.fetched_at >= v.ts,
         v.is_final.is_not(None),
@@ -157,24 +168,24 @@ def _visible_valid_slots(
         v.close.between(v.low, v.high),
         v.volume >= 0,
         v.volume < float("inf"),
-        v.amount >= 0,
-        v.amount < float("inf"),
+        valid_amount,
     )
 
 
 def _complete_codes(
     conn: Connection, codes: tuple[str, ...], licence: uuid.UUID,
-    grid: tuple[dt.datetime, ...], now: dt.datetime,
+    grid: tuple[dt.datetime, ...], now: dt.datetime, amount_optional: bool = False,
 ) -> set[str]:
-    valid = _visible_valid_slots(codes, licence, grid, now).subquery().c
+    valid = _visible_valid_slots(codes, licence, grid, now, amount_optional).subquery().c
     complete = select(valid.code).group_by(valid.code).having(func.count() == len(grid))
     return set(conn.scalars(complete))
 
 
 def _complete(
-    conn: Connection, code: str, licence: uuid.UUID, grid: tuple[dt.datetime, ...], now: dt.datetime
+    conn: Connection, code: str, licence: uuid.UUID, grid: tuple[dt.datetime, ...],
+    now: dt.datetime, amount_optional: bool = False,
 ) -> bool:
-    return code in _complete_codes(conn, (code,), licence, grid, now)
+    return code in _complete_codes(conn, (code,), licence, grid, now, amount_optional)
 
 
 def _first_gap(
@@ -183,7 +194,8 @@ def _first_gap(
 ) -> str | None:
     unclaimed = (code for code in codes if _claim_id(grant.owner, day, code) not in used)
     for batch in batched(unclaimed, 128):
-        complete = _complete_codes(conn, batch, grant.licence, grid, now)
+        complete = _complete_codes(conn, batch, grant.licence, grid, now,
+                                   isinstance(grant, HistoryGrant))
         for code in batch:
             if code not in complete:
                 return code
@@ -367,7 +379,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                 attempt in previous
                 or consumed >= grant.cap
                 or code not in _matching(conn, grant, day, at, listed=listed)
-                or _complete(conn, code, grant.licence, grid, at)
+                or _complete(conn, code, grant.licence, grid, at, amount_optional=carry)
             ):
                 raise DailyHaltError("personal_minute_scope_changed")
             # Serialize the final priority decision against durable daily enqueue/update.
@@ -397,10 +409,12 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
     def history_wire_allowed() -> bool:
         at = clock().astimezone(BEIJING)
         with engine.connect() as conn:
-            if not _owner_allowed(conn, grant, at) or not _history_target(conn, day, at):
+            if not _owner_allowed(conn, grant, at):
                 return False
-        # Last check after shared pacing has marked the slot, before transport.
-        return not verification_is_offline() and grant_at(clock()) == grant
+            until = _history_deadline(conn, day, at)
+        # Recheck the actual clock after both the DB read and receipt read.
+        return (until is not None and not verification_is_offline()
+                and grant_at(clock()) == grant and at <= clock() < until)
 
     with egress.single_egress(engine) as lease:
         if lease is None:
@@ -451,17 +465,22 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
             else:
                 bars, rejected = _strict(code, day, response.body)
                 if carry:
-                    visible = _visible_valid_slots((code,), grant.licence, grid, received)
+                    visible = _visible_valid_slots((code,), grant.licence, grid, received,
+                                                   amount_optional=True)
                     covered = set(conn.execute(visible).scalars(1))
                     missing = set(grid) - covered
                     bars = [
-                        bar for bar in bars if bar.ts in missing
-                        and bar.ohlcva["volume"] is not None and bar.ohlcva["amount"] is not None
+                        bar for bar in bars
+                        if bar.ts in missing and bar.ohlcva["volume"] is not None
                     ]
                 today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received)
                 complete = _complete(conn, code, grant.licence, grid, received)
                 state = "done" if complete and not rejected else "failed"
                 note = "complete" if state == "done" else "partial_or_invalid"
+                if carry and not complete and not rejected and _complete(
+                    conn, code, grant.licence, grid, received, amount_optional=True,
+                ):
+                    state, note = "done", "complete_amount_missing"
         conn.execute(
             update(calls).where(key).values(status=state, mairui_code=note, finished_at=clock())
         )
