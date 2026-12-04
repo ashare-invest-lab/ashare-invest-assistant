@@ -411,3 +411,22 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(requested).toEqual(['1m', 'd']);
   });
 });
+
+it('切回市场概览时复核已经过期的交易时段', async () => {
+  const { client } = mount('/market', { ...base, session: 'lunch_break' });
+  await screen.findByText('午间休市');
+  server.use(http.get('/api/v1/market/overview', () => HttpResponse.json({ ...base, session: 'closed' })));
+
+  await client.invalidateQueries({ queryKey: mk.overview, refetchType: 'none' });
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  try {
+    visibility.mockReturnValue('hidden');
+    window.dispatchEvent(new Event('visibilitychange'));
+    expect(screen.getByText('午间休市')).toBeInTheDocument();
+    visibility.mockReturnValue('visible');
+    window.dispatchEvent(new Event('visibilitychange'));
+    expect(await screen.findByText('已收盘')).toBeInTheDocument();
+  } finally {
+    visibility.mockRestore();
+  }
+});
