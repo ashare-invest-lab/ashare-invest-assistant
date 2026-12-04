@@ -74,17 +74,18 @@ function choose(data: unknown = doc) {
 
 it('在旧日报市场栏显示晚到独立报价的原分母和收件时点', async () => {
   const sourceTime = date + 'T15:00:00+08:00';
-  const receipt = date + 'T20:22:46+08:00';
+  const receipt = date + 'T17:29:58+08:00';
   server.use(http.get('/api/v1/daily-reports/:date/late-market-observation', ({ request }) => {
     expect(new URL(request.url).searchParams.get('viewer_id')).toBe(user.id);
     return HttpResponse.json({ trade_date: date, scope: '沪深京上市股票', first_quote_at: sourceTime,
-      last_quote_at: sourceTime, fetched_at: receipt, requested: 3, observed: 2, trading: 2,
+      last_quote_at: sourceTime, fetched_at: receipt, finished_at: date + 'T17:30:01+08:00',
+      requested: 3, observed: 2, trading: 2,
       up: 1, flat: 0, down: 1 });
   }));
   const { client, snapshot } = await mount({ stocks: [] });
-  const panel = await screen.findByRole('region', { name: '定稿后收到的市场观察' });
+  const panel = await screen.findByRole('region', { name: '定稿后核实的市场观察' });
   expect(panel).toHaveTextContent('当批请求 3 只，取得有效报价 2 只');
-  expect(panel).toHaveTextContent(date + ' 20:22:46');
+  expect(panel).toHaveTextContent('收件于 ' + date + ' 17:29:58，确证于 ' + date + ' 17:30:01');
   expect(screen.getByTestId('report-no-breadth')).toBeVisible();
   expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
 });

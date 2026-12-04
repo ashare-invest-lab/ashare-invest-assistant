@@ -133,7 +133,8 @@ def test_late_market_close_uses_the_historical_requested_pool(
             rid = uuid4()
             conn.execute(insert(ingest_request_log).values(
                 id=rid, licence_id=lic, requester=requester, requested_at=request, priority="P0",
-                endpoint_key="mairui.ssjy_all", symbols_count=3, status="done", finished_at=finish,
+                endpoint_key="mairui.ssjy_all", dataset="quotes_snapshot", symbols_count=3,
+                status="done", finished_at=finish,
                 http_status=200,
             ))
             return rid
@@ -167,6 +168,22 @@ def test_late_market_close_uses_the_historical_requested_pool(
     identity.user_id = peer
     assert client.get(url, params=query).status_code == 404
     identity.user_id = owner
+    with pg_engine.begin() as conn:
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
+            dataset="daily_bars"))
+    assert client.get(url, params=query).json() is None
+    midnight = quote_time.replace(hour=16)
+    with pg_engine.begin() as conn:
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
+            dataset="quotes_snapshot", finished_at=midnight + dt.timedelta(seconds=1)))
+        conn.execute(quotes_snapshot.update().where(quotes_snapshot.c.batch_id == rid).values(
+            fetched_at=midnight))
+    assert client.get(url, params=query).json() is None
+    with pg_engine.begin() as conn:
+        conn.execute(quotes_snapshot.update().where(quotes_snapshot.c.batch_id == rid).values(
+            fetched_at=midnight - dt.timedelta(microseconds=1)))
+    confirmed = client.get(url, params=query).json()
+    assert dt.datetime.fromisoformat(confirmed["finished_at"]) == midnight + dt.timedelta(seconds=1)
     with pg_engine.begin() as conn:
         conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
             finished_at=dt.datetime.now(dt.UTC) + dt.timedelta(days=1)))

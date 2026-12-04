@@ -161,6 +161,8 @@ def _receipt(
             v.status_changed_at <= r.requested_at,
             v.paused_until.is_(None) | (v.paused_until <= r.requested_at),
         )
+    else:
+        query = query.where(r.dataset == "quotes_snapshot")
     # On a later read, the collector's successful close receipt proves the
     # original acquisition. Today's mutable cooldown describes the current read.
     receipts = conn.execute(query).all()
@@ -236,13 +238,18 @@ def late_observation(
     used = _verified_quotes(conn, licence, day, batch)
     if not used or not batch.symbols_count or len(used) > batch.symbols_count:
         return None
+    received = max(row.fetched_at for row in used.values())
+    # The original collector timestamps the batch once and rejects a reply
+    # received on another Shanghai date. The commit may finish later.
+    if received.astimezone(BEIJING).date() != day:
+        return None
     tally = _tally(list(used.values()), close=False, full_market=True, complete=False)
     breadth = cast(Breadth, tally.breadth)
     return LateMarketObservation(
         trade_date=day, source=FULL_MARKET_ENDPOINT, scope="沪深京上市股票",
         first_quote_at=min(row.ts for row in used.values()),
         last_quote_at=max(row.ts for row in used.values()),
-        fetched_at=max(row.fetched_at for row in used.values()), finished_at=batch.finished_at,
+        fetched_at=received, finished_at=batch.finished_at,
         requested=batch.symbols_count, observed=len(used), trading=tally.trading,
         up=breadth.up, flat=breadth.flat, down=breadth.down,
     )
