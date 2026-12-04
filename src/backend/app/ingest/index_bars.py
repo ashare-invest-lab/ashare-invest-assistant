@@ -210,6 +210,7 @@ class IndexCollector:
         halt: Path,
         sender: Sender | None = None,
         allow_reservation: Callable[[Connection, dt.datetime, str], bool] | None = None,
+        wire_allowed: Callable[[], bool] | None = None,
         requester: str = "ingest",
     ) -> None:
         if not secret:
@@ -224,6 +225,7 @@ class IndexCollector:
         self.halt = halt
         self.sender = sender
         self.allow_reservation = allow_reservation
+        self.wire_allowed = wire_allowed
         self.requester = requester
 
     def collect(
@@ -430,6 +432,7 @@ class IndexCollector:
                 secret=self.secret, priority=priority, clock=self.clock,
                 stop=self.stop, halt=self.halt, query=query, decimal=True,
                 before_send=reserve, persist_network_backoff=True,
+                wire_allowed=self.wire_allowed,
             )
             try:
                 response = (
@@ -437,7 +440,7 @@ class IndexCollector:
                     else daily_lists.daily_bars_seam(operation, sender=self.sender)
                 )
             except egress.EgressDenied as exc:
-                if reserved and exc.code in _DEFERRED:
+                if reserved and (exc.code in _DEFERRED or exc.code == "wire_authorization_denied"):
                     # The exit confirmed it never reached the wire. Release only
                     # this call's provisional marker so the window remains retryable.
                     with self.engine.begin() as conn:

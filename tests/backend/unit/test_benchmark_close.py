@@ -163,6 +163,26 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
     tick()
     assert not opened and not calls
     issue(a, licence)
+    mark = egress.pacing.mark_wire
+
+    def revoke_after_charge(*args, **kwargs):
+        mark(*args, **kwargs)
+        p.unlink()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(egress.pacing, "mark_wire", revoke_after_charge)
+        tick()
+    assert calls == [] and opened == [licence]
+    with engine.connect() as c:
+        assert c.execute(
+            select(ingest_request_log.c.status, ingest_request_log.c.http_status)
+        ).all() == [("dropped", None)]
+        assert c.scalar(select(raw_payloads.c.id)) is None
+        assert set(c.execute(select(
+            egress.pacing.limits.c.http_attempts, egress.pacing.limits.c.quota_units,
+        ))) == {(0, 0)}
+    opened.clear()
+    issue(a, licence)
     tick()
     assert [row[1] for row in calls] == [LIST_PATH, "/hsindex/history/000300.SH/d/"]
     tick()

@@ -150,6 +150,12 @@ def _collect(
         )
         return len(used) < grant.cap and endpoint not in used
 
+    def wire_allowed() -> bool:
+        with engine.connect() as conn:
+            if not _eligible(conn, grant, day, clock()):
+                return False
+        return not verification_is_offline() and _grant(path, clock()) == grant
+
     batch = IndexCollector(
         engine,
         core=core,
@@ -160,6 +166,7 @@ def _collect(
         stop=daily_lists.STOP,
         halt=daily_lists.HALT,
         allow_reservation=allow,
+        wire_allowed=wire_allowed,
         requester=KIND,
     ).collect(window, authorised_start=start, codes=(BENCHMARK,), reuse_directory=True)
     return bool(batch.wire_calls or batch.deferred_reason)
