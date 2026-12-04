@@ -748,9 +748,9 @@ def test_registered_day_reference_requires_current_public_raw_stock_evidence(
         assert dt.datetime.fromisoformat(ref["first_registered_at"]) == stamp
         for change in ({"day": "2002-01-02"}, {"code": "999994.SZ"}):
             assert client.get(path, params=params | change).json()["reference"] is None
+        assert client.get(path, params=params | {"code": "999993.BJ"}).status_code == 200
         for query in (
             params | {"as_of": "2002-01-03"},
-            params | {"code": "999993.BJ"},
             [*params.items(), ("code", STOCK)],
         ):
             assert client.get(path, params=query).status_code == 400

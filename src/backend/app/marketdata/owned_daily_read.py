@@ -105,7 +105,25 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                     }
                 )
                 continue
-            if any(
+            missing_volume = row.volume is None
+            missing_amount = row.amount is None
+            price_only_bj = (
+                row.code.endswith(".BJ")
+                and all(
+                    getattr(row, field) is not None
+                    for field in ("open", "high", "low", "close")
+                )
+                and (missing_volume or missing_amount)
+            )
+            if price_only_bj:
+                for field, missing in (("volume", missing_volume), ("amount", missing_amount)):
+                    if missing:
+                        gaps.append({
+                            "key": f"bars.{day}.{field}",
+                            "reason": GapReason.NO_SOURCE.value,
+                            "message": f"{field}未核",
+                        })
+            elif any(
                 getattr(row, field) is None
                 for field in ("open", "high", "low", "close", "volume", "amount")
             ):
@@ -124,7 +142,7 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                 {
                     "t": day,
                     **{
-                        key: format(getattr(row, key), "f")
+                        key: None if getattr(row, key) is None else format(getattr(row, key), "f")
                         for key in ("open", "high", "low", "close", "volume", "amount")
                     },
                     "pre_close": None if row.pre_close is None else format(row.pre_close, "f"),

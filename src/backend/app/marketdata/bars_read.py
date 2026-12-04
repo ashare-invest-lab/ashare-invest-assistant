@@ -75,10 +75,14 @@ class BarsResponse(BaseModel):
 
     @model_validator(mode="after")
     def require_daily_volume_and_amount(self) -> BarsResponse:
-        if self.freq != BarFreq.M1 and any(
-            item.volume is None or item.amount is None for item in self.items
+        if (
+            self.freq != BarFreq.M1
+            and not self.security_code.endswith(".BJ")
+            and any(item.volume is None or item.amount is None for item in self.items)
         ):
-            raise ValueError("volume and amount are nullable only for 1m bars")
+            raise ValueError(
+                "volume and amount are nullable only for 1m bars or BJ price-only rows"
+            )
         return self
 
 def _day(value: str, field: str) -> dt.date:
