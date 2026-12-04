@@ -187,7 +187,7 @@ def test_natural_full_close_prioritizes_personal_and_finishes_once(
     natural(w)
     first = plan(w)
     assert first["stats"]["pool"] == expected and first["stats"]["cursor"] == 0
-    assert first["stats"]["bj"] == "route_not_enabled"
+    assert first["stats"]["bj"] == "separate_listed_prices"
     assert [path for path, _ in w.calls] == [fetcher.history_path(CODES[0])]
     assert jobs.beat_slots(w.settings, w.client, w.stamp) == []
     w.stamp = w.stamp.replace(minute=44)

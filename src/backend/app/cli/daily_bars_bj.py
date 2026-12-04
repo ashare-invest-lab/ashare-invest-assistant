@@ -284,6 +284,8 @@ class _Capture:
 
                 def plan_wire_allowed() -> bool:
                     nonlocal wire_refusal
+                    if self.price_plan is None:
+                        return False
                     try:
                         with self.engine.connect() as conn:
                             if isinstance(self.price_plan, HistoryPricePlan):
@@ -291,12 +293,22 @@ class _Capture:
                                                            daily_bars._stamp(self.clock))
                             else:
                                 days = bj.open_days(conn, page.start, page.end)
-                                current = PricePlan.read(conn, days, grant, self.cap)
+                                if days != (page.start,):
+                                    raise BjRefusedError("price_plan_requires_open_day")
+                                if self.cap["tag"] == self.price_plan.tag:
+                                    current = PricePlan.read(conn, days, grant, self.cap)
+                                else:
+                                    current = PricePlan.listed(
+                                        conn, page.start, grant, self.price_plan.tag
+                                    )
                                 if current != self.price_plan:
                                     raise BjRefusedError("price_plan_changed")
-                                priced = current.priced(grant, daily_bars._stamp(self.clock))
-                                if conn.scalar(priced.where(daily_bars_table.c.code == page.code)):
-                                    raise BjRefusedError("already_priced_before_wire")
+                                stamp = daily_bars._stamp(self.clock)
+                                for suspended in (False, True):
+                                    visible = current.projected(grant, stamp, suspended=suspended)
+                                    target = visible.where(daily_bars_table.c.code == page.code)
+                                    if conn.scalar(target):
+                                        raise BjRefusedError("already_priced_before_wire")
                         self.preflight(page, at_wire=True)
                     except (BjRefusedError, daily_lists.DailyHaltError, egress.EgressDenied) as exc:
                         wire_refusal = exc

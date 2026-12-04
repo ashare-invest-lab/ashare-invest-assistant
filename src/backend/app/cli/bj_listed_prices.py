@@ -24,6 +24,7 @@ from app.marketdata.bj_price_write import (
 )
 from app.marketdata.daily_bars_outbox import CallCap
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 
 
@@ -37,8 +38,17 @@ def check_tag(conn: Connection, tag: str, digest: str) -> None:
         raise bj.BjRefusedError("price_plan_tag_already_bound")
 
 
-def formal_prices(grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str, dt.date]]:
-    return owned_bj_prices(grant.licence_id, now)
+def formal_prices(
+    grant: DailyBarsGrant, now: dt.datetime, *, suspended: bool = False,
+) -> Select[tuple[str, dt.date]]:
+    bar = daily_bars.c
+    final = final_daily_bar_clause(bar.trade_date, bar.fetched_at)
+    if not suspended:
+        return owned_bj_prices(grant.licence_id, now).where(final)
+    return select(bar.code, bar.trade_date).where(
+        bar.source == "mairui", bar.source_licence_id == grant.licence_id,
+        bar.adj_type == "none", bar.is_suspended.is_(True), bar.fetched_at <= now, final,
+    )
 
 
 @dataclass(frozen=True)
@@ -47,6 +57,7 @@ class PricePlan:
     codes: tuple[str, ...]
     digest: str
     pool_digest: str
+    tag: str
 
     @classmethod
     def read(
@@ -54,53 +65,71 @@ class PricePlan:
     ) -> PricePlan:
         if len(days) != 1:
             raise bj.BjRefusedError("price_plan_requires_open_day")
-        pool, unknown = bj.listed_bj_plan(conn, days)
-        codes = tuple(sorted(code for code, dates in pool.items() if days[0] in dates))
-        if unknown or not codes or len(codes) != cap["max_calls"]:
+        plan = cls.listed(conn, days[0], grant, cap["tag"])
+        if len(plan.codes) != cap["max_calls"]:
+            raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
+        return plan
+
+    @classmethod
+    def listed(cls, conn: Connection, day: dt.date, grant: DailyBarsGrant, tag: str) -> PricePlan:
+        pool, unknown = bj.listed_bj_plan(conn, (day,))
+        codes = tuple(sorted(code for code, dates in pool.items() if day in dates))
+        if unknown or not codes:
             raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
         for code in codes:
             bj_history_path(code)
         pool_hash = hashlib.sha256(("\n".join(codes) + "\n").encode()).hexdigest()
         binding = (
-            days[0].isoformat(),
+            day.isoformat(),
             pool_hash,
             len(codes),
-            cap["tag"],
+            tag,
             str(grant.user_id),
             str(grant.licence_id),
             str(grant.receipt_id),
             grant.digest,
         )
         digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
-        return cls(days[0], codes, digest, pool_hash)
+        return cls(day, codes, digest, pool_hash, tag)
 
     def check_tag(self, conn: Connection, tag: str) -> None:
         check_tag(conn, tag, self.digest)
 
-    def priced(self, grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str]]:
+    def projected(
+        self, grant: DailyBarsGrant, now: dt.datetime, *, suspended: bool
+    ) -> Select[tuple[str]]:
         bar = daily_bars.c
-        return formal_prices(grant, now).with_only_columns(bar.code).where(
+        terminal = formal_prices(grant, now, suspended=suspended)
+        return terminal.with_only_columns(bar.code).where(
             bar.trade_date == self.day, bar.code.in_(self.codes)
         )
+
+    def priced(self, grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str]]:
+        return self.projected(grant, now, suspended=False)
 
     def remaining(self, conn: Connection, grant: DailyBarsGrant, now: dt.datetime) -> list[bj.Page]:
         attempted = bj.attempted_ranges(conn, grant.licence_id)
         formal = {row.code for row in conn.execute(self.priced(grant, now))}
+        suspended = {row.code for row in conn.execute(self.projected(grant, now, suspended=True))}
         pages = [
             bj.Page(code, "n", (self.day,), self.day)
             for code in self.codes
-            if code not in formal
+            if code not in formal and code not in suspended
             and not any(a.includes(self.day) for a in attempted.get((code, "n"), ()))
         ]
         print(f"formal_prices={len(formal)}\nunattempted={len(pages)}")
-        print(f"protected_without_price={len(self.codes) - len(formal) - len(pages)}")
+        print(f"known_suspended={len(suspended)}")
+        protected = len(self.codes) - len(formal) - len(suspended) - len(pages)
+        print(f"protected_without_price={protected}")
         return pages
 
     def require_pilot(
         self, engine: Engine, grant: DailyBarsGrant, folder: Path, now: dt.datetime,
-        *, retained: Path | None = None,
+        *, pilot: str | None = None, retained: Path | None = None,
     ) -> None:
-        code, day = self.codes[0], self.day
+        code, day = pilot or self.codes[0], self.day
+        if code not in self.codes:
+            raise bj.BjRefusedError("price_plan_pilot_out_of_scope")
         stats = pipeline_runs.c.stats
         with engine.connect() as conn:
             receipts = conn.execute(
@@ -185,9 +214,11 @@ class HistoryPricePlan:
         return cls(start, end, days, listed, page_days, digest.hexdigest())
 
     def remaining(self, conn: Connection, grant: DailyBarsGrant, now: dt.datetime) -> list[bj.Page]:
-        covered = set(conn.execute(formal_prices(grant, now).where(
-            daily_bars.c.code.in_(tuple(self.listed)), daily_bars.c.trade_date.in_(self.days),
-        )))
+        bounds = (daily_bars.c.code.in_(tuple(self.listed)), daily_bars.c.trade_date.in_(self.days))
+        covered = set(conn.execute(formal_prices(grant, now).where(*bounds)))
+        suspended = set(conn.execute(formal_prices(grant, now, suspended=True).where(*bounds)))
+        covered.update(suspended)
+        print(f"known_suspended={len(suspended)}")
         attempted = bj.attempted_ranges(conn, grant.licence_id)
         pages = []
         protected = 0
@@ -207,7 +238,8 @@ class HistoryPricePlan:
                    now: dt.datetime) -> None:
         if self != self.read(conn, self.start, self.end, grant, cap, self.page_days):
             raise bj.BjRefusedError("price_plan_changed")
-        priced = formal_prices(grant, now).where(
-            daily_bars.c.code == page.code, daily_bars.c.trade_date.in_(page.days))
-        if conn.scalar(select(priced.exists())):
-            raise bj.BjRefusedError("already_priced_before_wire")
+        for suspended in (False, True):
+            terminal = formal_prices(grant, now, suspended=suspended).where(
+                daily_bars.c.code == page.code, daily_bars.c.trade_date.in_(page.days))
+            if conn.scalar(select(terminal.exists())):
+                raise bj.BjRefusedError("already_priced_before_wire")

@@ -292,6 +292,14 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                                             type(exc).__name__)
                 run_daily_bars(shared_engine)
                 if maintenance and core is not None:
+                    from app.ingest import bj_market_close
+
+                    try:
+                        bj_market_close.advance(
+                            shared_engine, settings, core, clock=lambda: dt.datetime.now(dt.UTC),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - preserve independent close tasks.
+                        logging.warning("BJ listed price tick failed: %s", type(exc).__name__)
                     from app.ingest.sector_close import tick as tick_sectors
 
                     try:

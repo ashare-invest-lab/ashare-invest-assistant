@@ -7,6 +7,7 @@ import datetime as dt
 import os
 import socket
 from argparse import Namespace
+from functools import partial
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,6 +26,7 @@ from app.aggregates import service
 from app.aggregates.market_overview import MarketOverview, _dedupe_gaps, build_market_overview
 from app.aggregates.models import Gap, MarketClock
 from app.api.v1 import aggregates
+from app.api.v1 import quotes as quote_routes
 from app.auth import deps
 from app.config import Settings
 from app.db.tables.licences import user_data_licences
@@ -132,6 +134,7 @@ def seed_quote(
 def read_three_entries(
     pg_engine: Engine, owner: UUID, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     *, now: dt.datetime = NOW, clock: MarketClock = CLOCK,
+    private_quote_at: dt.datetime | None = None,
 ) -> MarketOverview:
     monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
     from app.main import create_app
@@ -166,10 +169,26 @@ def read_three_entries(
     stale_threshold = settings.business.realtime.intervals.effective_stale_threshold_s
     with TestClient(app) as client:
         response = client.get("/api/v1/market/overview")
+        if private_quote_at is not None:
+            monkeypatch.setattr(quote_routes, "read_quotes", partial(quote_routes.read_quotes, as_of=now))
+            quote = client.get("/api/v1/quotes", params={"codes": STOCK})
+            assert quote.status_code == 200, quote.text
+            item, = quote.json()["items"]
+            assert item["data_status"] == "fresh"
+            assert dt.datetime.fromisoformat(item["data_as_of"]) == private_quote_at
     assert response.status_code == 200, response.text
     with reader.connect() as conn:
-        via_service = service.market(conn, owner, clock, now, stale_threshold)
-        via_builder = build_market_overview(conn, owner, clock, now, stale_threshold)
+        intervals = settings.business.realtime.intervals
+        via_service = service.market(
+            conn, owner, clock, now, stale_threshold,
+            market_rules=settings.business.market_rules,
+            all_market_interval_s=intervals.all_market_interval_s,
+        )
+        via_builder = build_market_overview(
+            conn, owner, clock, now, stale_threshold,
+            market_rules=settings.business.market_rules,
+            all_market_interval_s=intervals.all_market_interval_s,
+        )
 
     assert via_builder.data_status != DataStatus.PENDING
     assert (
@@ -772,3 +791,90 @@ def test_registered_day_reference_requires_current_public_raw_stock_evidence(
                 "trade_date": day.isoformat(),
                 "reference": None,
             }
+
+
+def test_market_overview_reports_bulk_stall_using_received_batch_not_stock_clock(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    afternoon = dt.datetime(2026, 11, 16, 5, tzinfo=dt.UTC)
+    received = afternoon + dt.timedelta(minutes=3)
+    morning = afternoon - dt.timedelta(hours=3)
+    bad = received + dt.timedelta(seconds=130)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        _, foreign = seed_owner(conn)
+        seed_security(conn, STOCK, "stock")
+        close_received = afternoon.replace(hour=9, minute=10)
+        for code, grant, stamp, volume, amount in (
+            (STOCK, licence, close_received, 100, 1000),
+            ("999994.BJ", licence, close_received, None, None),
+            ("999995.BJ", licence, close_received, 100, 1000),
+            ("999996.BJ", licence, morning, 100, 1000),
+            ("999997.BJ", foreign, close_received, 100, 1000),
+        ):
+            if code != STOCK:
+                seed_security(conn, code, "stock")
+            conn.execute(insert(daily_bars).values(
+                code=code, trade_date=afternoon.date(), fetched_at=stamp,
+                source="mairui", source_licence_id=grant, adj_type="none", is_suspended=False,
+                open=10, high=11, low=9, close=10, pre_close=9, volume=volume, amount=amount,
+            ))
+
+        def batch(grant: UUID, stamp: dt.datetime, finished: bool = True) -> None:
+            identifier = uuid4()
+            conn.execute(insert(ingest_request_log).values(
+                id=identifier, licence_id=grant, requester="market.intraday",
+                dataset="quotes_snapshot", requested_at=stamp - dt.timedelta(seconds=1),
+                priority="P0", status="done" if finished else "queued",
+                finished_at=stamp if finished else None, endpoint_key="mairui.ssjy_all",
+                http_status=200 if finished else None,
+            ))
+            conn.execute(insert(quotes_snapshot).values(
+                code=STOCK, ts=morning, fetched_at=stamp, batch_id=identifier, price=10,
+                revision=int((stamp - morning).total_seconds()),
+                pct_change=0, amount=1000, volume=100, source="mairui", source_licence_id=grant,
+                payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": "1"},
+            ))
+
+        batch(licence, morning)
+        batch(licence, received)  # provider batch arrived now, despite one quiet stock's old ts
+        batch(foreign, bad - dt.timedelta(seconds=1))
+        batch(licence, bad - dt.timedelta(seconds=1), finished=False)
+        conn.execute(insert(quotes_snapshot).values(
+            code=STOCK, ts=bad - dt.timedelta(seconds=2), fetched_at=bad - dt.timedelta(seconds=1),
+            source="mairui", source_licence_id=licence, batch_id=uuid4(), price=10,
+            pct_change=0, amount=1000, volume=100,
+        ))
+
+    def market(
+        now: dt.datetime, session: MarketSession, *, private_at: dt.datetime | None = None,
+    ) -> MarketOverview:
+        return read_three_entries(
+            pg_engine, owner, monkeypatch, tmp_path,
+            now=now, clock=MarketClock(trade_date=afternoon.date(), session=session),
+            private_quote_at=private_at,
+        )
+
+    def bulk_gaps(result: MarketOverview) -> list[str]:
+        return [g.message for g in result.gaps if g.key == "market.intraday_observation"]
+
+    def notice(now: dt.datetime, session: MarketSession) -> list[str]:
+        return bulk_gaps(market(now, session))
+
+    assert not notice(afternoon - dt.timedelta(minutes=30), MarketSession.LUNCH_BREAK)
+    assert not notice(afternoon + dt.timedelta(seconds=25), MarketSession.AFTERNOON)
+    assert not notice(received + dt.timedelta(seconds=101), MarketSession.AFTERNOON)
+    assert not notice(received + dt.timedelta(seconds=120), MarketSession.AFTERNOON)
+    stalled = market(bad, MarketSession.AFTERNOON, private_at=bad - dt.timedelta(seconds=2))
+    assert stalled.basis is not None
+    assert (stalled.basis.bj_priced, stalled.basis.bj_complete) == (0, 0)
+    missing = bulk_gaps(stalled)
+    assert len(missing) == 1
+    assert "全市场报价停更" in missing[0] and "最后一批收件" in missing[0]
+    assert "13:03:00" in missing[0] and "个人股票实时报价另计" in missing[0]
+    assert not notice(bad, MarketSession.NON_TRADING_DAY)
+    closed = market(afternoon.replace(hour=10), MarketSession.CLOSED)
+    assert not bulk_gaps(closed)
+    assert closed.basis is not None
+    assert (closed.basis.bj_priced, closed.basis.bj_complete) == (2, 1)
+    assert not notice(afternoon.replace(hour=6, minute=58), MarketSession.CLOSING_AUCTION)
