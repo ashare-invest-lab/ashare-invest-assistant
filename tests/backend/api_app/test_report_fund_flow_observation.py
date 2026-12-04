@@ -105,6 +105,58 @@ def test_owned_report_reads_one_real_cli_capture(
                     payload={"endpoint": "mairui.ssjy_all"},
                 )
             )
+        from app.marketdata import realtime_collect as rt
+
+        def native_quote(index, minute, ledger=None, forgery=None):
+            observed = final_at(sessions[index]) - dt.timedelta(hours=3, minutes=minute)
+            batch = uuid.uuid4()
+            payload = {
+                "dm": code,
+                "t": observed.isoformat(),
+                "cje": "100.25",
+                "p": "10.01",
+            }
+            rows, _ = rt._match_rows([code], [payload])
+            row = rows[0] | {"fetched_at": observed, "source_licence_id": licence}
+            if ledger:
+                conn.execute(
+                    insert(ingest_request_log).values(
+                        id=batch,
+                        licence_id=ledger[0],
+                        endpoint_key=ledger[1],
+                        dataset="quotes_snapshot",
+                        requested_at=observed,
+                        finished_at=observed,
+                        status=ledger[2],
+                        http_status=200 if ledger[2] == "done" else 503,
+                        priority="P0",
+                        requester="market.close",
+                    )
+                )
+            if forgery:
+                conn.execute(
+                    insert(quotes_snapshot).values(
+                        **(
+                            row
+                            | {
+                                "batch_id": batch,
+                                "content_fingerprint": rt._fingerprint(row),
+                            }
+                            | forgery
+                        )
+                    )
+                )
+            else:
+                assert rt._write_rows(conn, [row], batch) == 1
+
+        native_quote(
+            15, 0, (foreign, "mairui.ssjy_all", "done"), {"payload": {}, "volume": 1}
+        )
+        native_quote(15, 1, (licence, "mairui.ssjy_all", "failed"))
+        native_quote(15, 2, (licence, "another.endpoint", "done"))
+        native_quote(17, 0, forgery={"payload": {}, "volume": 1})
+        native_quote(17, 1, forgery={"content_fingerprint": "a" * 64})
+        native_quote(18, 0)
         archive = {
             "date": str(end),
             "generated_at": frozen.isoformat(),
@@ -248,9 +300,14 @@ def test_owned_report_reads_one_real_cli_capture(
     assert (
         result["days"][15]["bar"] == "suspended" and result["days"][15]["values"] == {}
     )
-    assert result["days"][16]["bar"] == "disputed"
+    assert [d["bar"] for d in result["days"][15:19]] == [
+        "suspended",
+        "disputed",
+        "suspended",
+        "disputed",
+    ]
     assert (
-        result["complete_valid_days"] == 15 and result["traded_days_missing_flow"] == 2
+        result["complete_valid_days"] == 15 and result["traded_days_missing_flow"] == 3
     )
     assert client.get(url, params=query | {"code": "000001.SZ"}).status_code == 404
     identity.user_id = other

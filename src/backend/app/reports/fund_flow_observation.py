@@ -9,7 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
-from sqlalchemy import Connection, Date, and_, cast, func, or_, select
+from sqlalchemy import Connection, Date, and_, case, cast, func, or_, select
 
 from app.db.tables.market import daily_bars, quotes_snapshot, trading_calendar
 from app.db.tables.ops import ingest_request_log
@@ -57,6 +57,10 @@ def _number(value: object) -> str | None:
     return str(n) if n.is_finite() else None
 
 
+def _positive_volume(volume: Decimal | None) -> bool:
+    return volume is not None and volume.is_finite() and volume > 0
+
+
 def _days(
     receipt: Receipt, sessions: list[dt.date], bars: dict, quoted: set[dt.date], result: Observation
 ) -> None:
@@ -72,8 +76,7 @@ def _days(
         row = values.get(day, {}) if day not in duplicates else {}
         complete = len(row) == len(FIELDS) and None not in row.values()
         b = bars.get(day)
-        volume = b.volume if b is not None else None
-        traded_daily = volume is not None and volume.is_finite() and volume > 0
+        traded_daily = b is not None and _positive_volume(b.volume)
         status: BarStatus = "unknown"
         if b and b.is_suspended:
             status = "disputed" if traded_daily or day in quoted else "suspended"
@@ -92,6 +95,20 @@ def _days(
         result.days.append(
             Day(market_date=day, bar=status, values=row, duplicate=day in duplicates)
         )
+
+
+def _native_trade(code: str, stamp: dt.datetime, payload: dict, fingerprint: str) -> bool:
+    from app.marketdata import realtime_collect as rt
+
+    try:
+        rows, _ = rt._match_rows([code], [payload])
+    except rt.RealtimeCollectionStoppedError:
+        return False
+    if not rows or rows[0]["ts"] != stamp or rt._fingerprint(rows[0]) != fingerprint:
+        return False
+    # The native personal writer maps amount, while its volume mapping is unverified.
+    amount = _number(rows[0]["amount"])
+    return amount is not None and Decimal(amount) > 0
 
 
 def observe(
@@ -152,14 +169,41 @@ def observe(
     q, r = quotes_snapshot.c, ingest_request_log.c
     start_time = dt.datetime.combine(sessions[0], dt.time.min, BEIJING)
     end_time = dt.datetime.combine(end + dt.timedelta(days=1), dt.time.min, BEIJING)
-    # A settled same-licence trading snapshot can contradict a suspended daily bar.
+    # Positive daily volume already establishes a trade without loading intraday payloads.
+    unresolved = set(sessions).difference(
+        day for day, bar in bars.items() if _positive_volume(bar.volume)
+    )
+    native = and_(
+        r.id.is_(None),
+        q.payload["endpoint"].astext.is_(None),
+        q.content_fingerprint.is_not(None),
+        q.volume.is_(None),
+        q.amount > 0,
+        q.amount < Decimal("Infinity"),
+        q.is_suspended.is_(None),
+    )
+    settled = and_(
+        r.licence_id == licence,
+        r.status == "done",
+        r.http_status == 200,
+        r.dataset == "quotes_snapshot",
+        r.endpoint_key == "mairui.ssjy_all",
+        q.payload["endpoint"].astext == r.endpoint_key,
+        q.fetched_at.between(r.requested_at, r.finished_at),
+        r.finished_at <= now,
+    )
     quotes = (
         select(
             q.ts,
             q.volume,
             q.amount,
             q.is_suspended,
+            native.label("native"),
+            settled.label("settled"),
+            case((native, q.payload)).label("native_payload"),
+            q.content_fingerprint,
             func.dense_rank().over(partition_by=q.ts, order_by=q.revision.desc()).label("rank"),
+            func.count().over(partition_by=(q.ts, q.revision)).label("peers"),
         )
         .outerjoin(ingest_request_log, q.batch_id == r.id)
         .where(
@@ -168,44 +212,34 @@ def observe(
             q.source_licence_id == licence,
             q.batch_id.is_not(None),
             q.fetched_at <= now,
-            or_(
-                and_(q.payload["endpoint"].astext.is_(None), q.content_fingerprint.is_not(None)),
-                and_(
-                    r.licence_id == licence,
-                    r.status == "done",
-                    r.http_status == 200,
-                    r.dataset == "quotes_snapshot",
-                    r.endpoint_key == "mairui.ssjy_all",
-                    q.payload["endpoint"].astext == r.endpoint_key,
-                    q.fetched_at.between(r.requested_at, r.finished_at),
-                    r.finished_at <= now,
-                ),
-            ),
             q.ts >= start_time,
             q.ts < end_time,
             q.ts <= q.fetched_at,
+            cast(func.timezone("Asia/Shanghai", q.ts), Date).in_(unresolved),
         )
         .subquery()
     )
-    # Tied latest revisions are ambiguous. Count positive observations only.
-    current = (
-        select(quotes.c.ts)
-        .where(quotes.c.rank == 1)
-        .group_by(quotes.c.ts)
-        .having(
-            func.count() == 1,
-            func.bool_and(
-                or_(
-                    and_(quotes.c.volume > 0, quotes.c.volume < Decimal("Infinity")),
-                    and_(quotes.c.amount > 0, quotes.c.amount < Decimal("Infinity")),
-                )
-            ),
-            func.bool_and(quotes.c.is_suspended.is_not(True)),
-        )
-        .subquery()
+    c = quotes.c
+    candidates = select(c.ts, c.native_payload, c.content_fingerprint, c.settled).where(
+        c.rank == 1,
+        c.peers == 1,
+        or_(c.native, c.settled),
+        c.is_suspended.is_not(True),
+        or_(
+            and_(c.volume > 0, c.volume < Decimal("Infinity")),
+            and_(c.amount > 0, c.amount < Decimal("Infinity")),
+        ),
     )
-    quoted = set(
-        conn.scalars(select(cast(func.timezone("Asia/Shanghai", current.c.ts), Date)).distinct())
-    )
+    quoted: set[dt.date] = set()
+    for row in conn.execute(candidates):
+        day = row.ts.astimezone(BEIJING).date()
+        if day not in quoted and (
+            row.settled
+            or (
+                isinstance(row.native_payload, dict)
+                and _native_trade(code, row.ts, row.native_payload, row.content_fingerprint)
+            )
+        ):
+            quoted.add(day)
     _days(receipt, sessions, bars, quoted, result)
     return result
