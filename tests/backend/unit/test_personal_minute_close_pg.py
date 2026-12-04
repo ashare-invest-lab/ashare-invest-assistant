@@ -136,13 +136,15 @@ def heartbeat(
     cap=2,
     before_wire=None,
     receipt_path=None,
+    listed=False,
 ) -> list[str]:
     block_live_io(monkeypatch, tmp_path)
     grant = close.Grant(USER, LICENCE, cap, "synthetic-proof")
     if receipt_path is None:
-        monkeypatch.setattr(close, "_grant", lambda now: grant if authorized else None)
+        monkeypatch.setattr(close, "_listed_grant" if listed else "_grant",
+                            lambda now: grant if authorized else None)
     else:
-        monkeypatch.setattr(close, "RECEIPT", receipt_path)
+        monkeypatch.setattr(close, "LISTED_RECEIPT" if listed else "RECEIPT", receipt_path)
     monkeypatch.setattr(close, "verification_is_offline", lambda: False)
     core = IngestCore(cfg=Settings().business.ingest.licences, engine=engine)
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: core)
@@ -151,6 +153,9 @@ def heartbeat(
     monkeypatch.setattr(verify_licence, "tick", Mock())
     monkeypatch.setattr(daily_lists, "tick", Mock())
     monkeypatch.setattr(daily_lists, "credential", lambda *args: "")
+    if listed:
+        # Leave any synthetic daily work for the real pre-wire dispatch check.
+        monkeypatch.setattr(daily_lists, "daily_bars_seam", Mock())
     redis = Mock()
     redis.exists.return_value = False
     monkeypatch.setattr(ingest.redis.Redis, "from_url", lambda *a, **kw: redis)
@@ -178,7 +183,7 @@ def heartbeat(
 
     def send(**kw):
         assert (
-            kw["priority"].name == "P1"
+            kw["priority"].name == ("P2" if listed else "P1")
             and kw["licence_id"] == LICENCE
             and kw["user_id"] == USER
         )
@@ -193,12 +198,12 @@ def heartbeat(
         ingest_heartbeat_key="hb",
         ingest_paused_key="pause",
         health_check_timeout_s=1,
-        daily_bars_source="off",
+        daily_bars_source="mairui" if listed else "off",
         business=SimpleNamespace(
             ingest=SimpleNamespace(heartbeat=SimpleNamespace(ttl_s=60))
         ),
     )
-    ingest.write_heartbeat(settings)
+    ingest.write_heartbeat(settings, maintenance=not listed)
     return sends
 
 
@@ -336,3 +341,79 @@ def test_heartbeat_requires_current_quota_receipt(request, monkeypatch, tmp_path
     receipt.write_text(json.dumps(grant))
     assert run() == [today.today_path(PUBLIC)]
     assert run() == []  # The same licence-day budget is spent after restart.
+
+
+def test_listed_idle_heartbeat_yields_at_wire_and_remembers_attempts(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    at = NOW.replace(hour=19)
+
+    def run(**kwargs):
+        return heartbeat(engine, monkeypatch, tmp_path, listed=True, at=at, **kwargs)
+
+    # This listed symbol is outside the personal pool; retain the original complete symbol.
+    with engine.begin() as conn:
+        conn.execute(holdings.delete())
+        conn.execute(opening_positions.delete())
+        conn.execute(watchlist_items.delete())
+        conn.execute(update(securities).where(securities.c.code == PENDING).values(listing_status="delisted"))
+    assert run(authorized=False) == []
+
+    def queue_daily():
+        with engine.begin() as conn:
+            rid = conn.scalar(insert(pipeline_runs).values(kind="daily_batch", run_date=DAY,
+                status="running", stats={}).returning(pipeline_runs.c.id))
+            conn.execute(insert(outbox).values(pipeline_run_id=rid, kind="mairui_daily_bars",
+                user_id=USER, trade_date=DAY, batch_kind="backfill", batch_seq=0, created_at=at,
+                source_licence_id=LICENCE, receipt_id=LICENCE, receipt_digest="0"*64,
+                status="pending", idempotency_key="fixture-listed-history"))
+
+    assert run(before_wire=queue_daily) == []
+    with engine.begin() as conn:
+        assert conn.scalar(select(func.count()).select_from(ingest_request_log)) == 0
+        conn.execute(update(outbox).values(status="done", finished_at=at))
+    assert run() == [today.today_path(PUBLIC)]
+    assert run() == []
+    with engine.begin() as conn:
+        assert close._complete(conn, PUBLIC, LICENCE, expected_slots(DAY), at)
+        conn.execute(update(securities).where(securities.c.code == PENDING).values(listing_status="listed"))
+    assert run() == [today.today_path(PENDING)]
+    assert run() == []
+    with engine.connect() as conn:
+        assert sorted(conn.execute(select(ingest_request_log.c.status, ingest_request_log.c.priority,
+                    ingest_request_log.c.requester))) == [
+            ("done", "P2", close.LISTED_REQUESTER), ("queued", "P2", close.LISTED_REQUESTER)]
+
+
+def test_listed_rate_receipt_leaves_personal_window_intact(request, monkeypatch, tmp_path) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    at = NOW.replace(hour=16)
+    receipt = tmp_path / "listed-minute-close.json"
+    grant = {
+        "kind": close.LISTED_REQUESTER,
+        "endpoint": close.ENDPOINT,
+        "user_id": str(USER),
+        "licence_id": str(LICENCE),
+        "not_before": at.isoformat(),
+        "expires_at": (NOW + dt.timedelta(hours=4)).isoformat(),
+        "quota_basis": "rate_only",
+        "quota_reference": "synthetic-rate-only",
+        "max_calls_per_licence_day": 1,
+    }
+    receipt.write_text(json.dumps(grant))
+    _forge_root_readonly(monkeypatch, receipt)
+
+    def run():
+        return heartbeat(engine, monkeypatch, tmp_path, listed=True, at=at, receipt_path=receipt)
+
+    assert run() == []  # Each remaining gap belongs to the personal scope.
+    with engine.begin() as conn:
+        conn.execute(holdings.delete())
+        conn.execute(opening_positions.delete())
+    assert run() == [today.today_path(PUBLIC)]
+    assert run() == []
+    # The original P1 budget and window still admit its own pending member.
+    assert heartbeat(engine, monkeypatch, tmp_path) == [today.today_path(PENDING)]

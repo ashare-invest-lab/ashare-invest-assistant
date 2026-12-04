@@ -1717,6 +1717,64 @@ def _publish_routine_close(
         log.warning("daily_bars_close_publish_failed: %s", type(exc).__name__)
 
 
+def next_daily_work(
+    conn: Connection, *, mairui: bool, clock: fetcher.Clock,
+    stop: Path = LISTS_STOP, halt: Path = fetcher.HALT, yield_history: bool = False,
+    allow_history: bool = True, gapfill: GapfillInputs | None = None,
+    paused_check: Callable[[], bool] | None = None,
+) -> tuple[RowMapping, bool] | None:
+    """Read the same dispatchable intent used by the consumer, without claiming it."""
+    pending = ITEMS.where(
+        outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
+    ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
+    scoped: Iterable[tuple[RowMapping, bool]] = (
+        (item, routine(conn, item)) for item in conn.execute(pending).mappings()
+    )
+    if yield_history:
+        scoped = sorted(scoped, key=lambda row: not row[1])
+    for item, scope in scoped:
+        if not scope and not allow_history:
+            continue
+        if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
+            continue
+        if "multiday" in item["stats"] and (
+            not mairui
+            or multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+        ):
+            continue
+        if item["stats"].get("auto_gapfill"):
+            stamp = fetcher._stamp(clock)
+            if (gapfill is None or not mairui
+                    or gapfill.held(halt, stamp)):
+                continue
+            if item["attempted_at"] is None and stamp < _cutoff(item):
+                cell = DailyGap.from_intent(item)
+                if (cell is None or booked_today(conn, cell, stamp) > (
+                        budget(conn, cell, gapfill, stamp) or 0)
+                        or gapfill.needed(conn, cell, item["id"], stamp) is None):
+                    continue
+        unsent = item["attempted_at"] is None
+        held = _held_plan(item)
+        if "recovery" in item["stats"] and halt_file(halt, True).exists():
+            continue
+        if halt_file(halt, scope).exists() or _intent_halted(
+            conn, item, scope, uncertain_blocks=unsent or held is not None
+        ):
+            continue
+        if stop.exists():
+            return None
+        if held is None and (not unsent or _recovery_attempted(item["stats"])):
+            return item, scope
+        now = fetcher._stamp(clock)
+        paused = _pause(conn, item, now)
+        if max(now, paused or now) < _cutoff(item) and (
+            paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
+        ):
+            continue
+        return item, scope
+    return None
+
+
 def tick(
     engine: Engine,
     *,
@@ -1750,56 +1808,13 @@ def tick(
     if redis_client is not None:
         wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
     with engine.connect() as conn:
-        pending = ITEMS.where(
-            outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
-        ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
-        scoped: Iterable[tuple[RowMapping, bool]] = (
-            (item, routine(conn, item)) for item in conn.execute(pending).mappings()
-        )
-        if yield_history:
-            scoped = sorted(scoped, key=lambda row: not row[1])
-        for item, scope in scoped:
-            if not scope and not allow_history:
-                continue
-            if _needs_recovery_reapproval(item) or batch_budget(item["batch_kind"]).kind == "unset":
-                continue
-            if "multiday" in item["stats"] and (
-                not isinstance(transport, fetcher.MairuiDailyBarsSource)
-                or multi.held(conn, fetcher._stamp(clock), halt, paused_check)
-            ):
-                continue
-            if item["stats"].get("auto_gapfill"):
-                stamp = fetcher._stamp(clock)
-                if (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
-                        or gapfill.held(halt, stamp)):
-                    continue
-                if item["attempted_at"] is None and stamp < _cutoff(item):
-                    cell = DailyGap.from_intent(item)
-                    if (cell is None or booked_today(conn, cell, stamp) > (
-                            budget(conn, cell, gapfill, stamp) or 0)
-                            or gapfill.needed(conn, cell, item["id"], stamp) is None):
-                        continue
-            unsent = item["attempted_at"] is None
-            held = _held_plan(item)
-            if "recovery" in item["stats"] and halt_file(halt, True).exists():
-                continue
-            if halt_file(halt, scope).exists() or _intent_halted(
-                conn, item, scope, uncertain_blocks=unsent or held is not None
-            ):
-                continue
-            if stop.exists():
-                return 0
-            if held is None and (not unsent or _recovery_attempted(item["stats"])):
-                break
-            now = fetcher._stamp(clock)
-            paused = _pause(conn, item, now)
-            if max(now, paused or now) < _cutoff(item) and (
-                paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
-            ):
-                continue
-            break
-        else:
+        ready = next_daily_work(conn, mairui=isinstance(transport, fetcher.MairuiDailyBarsSource),
+                                clock=clock, stop=stop, halt=halt,
+                                yield_history=yield_history, allow_history=allow_history,
+                                gapfill=gapfill, paused_check=paused_check)
+        if ready is None:
             return 0
+        item, scope = ready
     result = daily_bars_seam(
         process,
         engine,

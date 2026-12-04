@@ -265,6 +265,7 @@ def backfill_today(
 def fetch_today(
     code: str, day: dt.date, *, live: TodayEgress | None, max_calls: int,
     before_send: Callable[[], None] | None = None,
+    priority: Priority = Priority.P1,
 ) -> egress.EgressResult:
     """Send at most once through the existing shared egress; a reservation may veto the wire."""
     if type(max_calls) is not int or max_calls not in LIVE_CALL_BUDGETS:
@@ -311,7 +312,7 @@ def fetch_today(
             user_id=live.user_id,
             path=path,
             secret=secret,
-            priority=Priority.P1,
+            priority=priority,
             clock=clock,
             stop=stop,
             halt=halt,

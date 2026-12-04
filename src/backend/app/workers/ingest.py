@@ -298,6 +298,17 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_sectors(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                     except Exception as exc:  # noqa: BLE001 - keep other routine work alive
                         logging.warning("sector close tick failed: %s", type(exc).__name__)
+                if core is not None:
+                    from app.ingest.personal_minute_close import tick as tick_minutes
+
+                    try:
+                        tick_minutes(
+                            shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC), listed=True,
+                            idle=lambda: _history_can_start(settings, shared_engine),
+                            daily_enabled=getattr(settings, "daily_bars_source", "off") == "mairui",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - unrelated maintenance must continue.
+                        logging.warning("listed close minute tick failed: %s", type(exc).__name__)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:
