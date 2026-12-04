@@ -63,6 +63,7 @@ EGRESS_DENIED_CODES = frozenset(
         "shared_pause",
         "shared_limiter_unavailable",
         "higher_priority_pending",
+        "wire_authorization_denied",
     }
 )
 ADMIT_BUDGET_S = 2.8
@@ -673,6 +674,7 @@ def mairui_get(
     query: str = "",
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
+    wire_allowed: Callable[[], bool] | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
@@ -806,6 +808,7 @@ def mairui_get(
             raise _BeforeRequestError from exc
 
     wire_started = False
+    authorization_refused = False
     wire_started_at: float | None = None
     try:
         limited = False
@@ -826,8 +829,15 @@ def mairui_get(
                 except Exception as exc:
                     raise _BeforeRequestError from exc
                 def at_wire() -> None:
-                    nonlocal wire_started, wire_started_at
+                    nonlocal wire_started, wire_started_at, authorization_refused
                     final_check()
+                    if wire_allowed is not None:
+                        try:
+                            if not wire_allowed():
+                                authorization_refused = True
+                                raise EgressDenied("wire_authorization_denied")
+                        except Exception as exc:
+                            raise _BeforeRequestError from exc
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
@@ -877,6 +887,7 @@ def mairui_get(
                 pacing.settle(
                     engine, slot,
                     stop_for=dt.timedelta(seconds=core.cfg.ip_limited_pause_s) if limited else None,
+                    authorization_refused=authorization_refused,
                 )
     except _BeforeRequestError as exc:
         observe_transport("pre_send", {"path": path, "reason": "rejected"})
