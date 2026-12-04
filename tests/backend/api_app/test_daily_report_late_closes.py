@@ -5,9 +5,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from sqlalchemy import insert, select
 
 from app.auth import deps
@@ -31,8 +33,11 @@ def archive_hash(engine):
         return hashlib.sha256(json.dumps([dict(r) for r in rows], sort_keys=True).encode()).digest()
 
 
+@pytest.mark.parametrize(("amount", "expected"), [
+    (Decimal("1234.5678"), "1234.5678"), (Decimal("0"), "0.0000"), (None, None), (Decimal("-1"), None),
+])
 def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
-    pg_engine, backend, make_client, make_settings, monkeypatch,
+    pg_engine, backend, make_client, make_settings, monkeypatch, amount, expected,
 ):
     codes = [f"99{i:04d}.SH" for i in range(14)]
     stocks = [
@@ -86,11 +91,12 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
     assert empty.status_code == 200, empty.text
     assert empty.json()["licence_available"] and empty.json()["items"] == []
     with pg_engine.begin() as conn:
-        conn.execute(insert(daily_bars).values(bar | {"code": codes[0]}))
+        conn.execute(insert(daily_bars).values(bar | {"code": codes[0], "amount": amount}))
     result = client.get(path, params=query)
     assert result.status_code == 200, result.text
     item, = result.json()["items"]
     assert item["security_code"] == codes[0] and item["close"] == "11.0000"
+    assert item["amount"] == expected
     assert dt.datetime.fromisoformat(item["fetched_at"]) == RECEIVED
     assert client.get(path, params=query | {"account_id": str(uuid4())}).status_code == 404
     assert client.get(path, params=query | {"generated_at": RECEIVED.isoformat()}).status_code == 404

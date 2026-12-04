@@ -137,7 +137,7 @@ def late_closes(
             return result
         b = daily_bars.c
         rows = conn.execute(
-            select(b.code, b.close, b.fetched_at).where(
+            select(b.code, b.close, b.amount, b.fetched_at).where(
                 b.code.in_(codes), b.trade_date == date, b.adj_type == "none",
                 b.source == "mairui", b.source_licence_id == licence,
                 b.is_suspended.is_(False), b.low > 0, b.low <= b.open, b.low <= b.close,
@@ -147,7 +147,11 @@ def late_closes(
             ).order_by(b.code)
         )
         result.items = [
-            LateClose(security_code=r.code, close=format(r.close, "f"), fetched_at=r.fetched_at)
+            LateClose(
+                security_code=r.code, close=format(r.close, "f"), fetched_at=r.fetched_at,
+                amount=format(r.amount, "f")
+                if r.amount is not None and r.amount.is_finite() and r.amount >= 0 else None,
+            )
             for r in rows
         ]
         return result

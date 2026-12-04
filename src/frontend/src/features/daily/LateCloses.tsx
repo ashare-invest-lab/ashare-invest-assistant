@@ -7,7 +7,7 @@ import { fmtPrice, fmtTime } from '../../lib/format';
 interface Result {
   checked_at: string;
   licence_available: boolean;
-  items: { security_code: string; close: string; fetched_at: string }[];
+  items: { security_code: string; close: string; fetched_at: string; amount?: string | null }[];
 }
 
 export function LateCloses({ report, owner }: { report: DailyReport; owner: string }) {
@@ -44,14 +44,18 @@ function Prices({ report, owner, targets }: {
     <p>截至 {fmtTime(result.checked_at)}（北京时间），核对本期 {targets.length} 张缺价卡。补充价格仅供对照，日报缺口与盈亏沿用定稿值。</p>
     {!result.licence_available ? <p>本人行情许可当前不可用，暂时无法核对。</p> :
       !byCode.size ? <p>尚未查到定稿后首次可见的当日正式收盘价。</p> :
-      <><p>价格取自定稿后首次可见的正式日线，同一批次共用最后一页的收齐时间。</p>
+      <><p>价格与可见成交额取自定稿后首次可见的同一条正式日线，同一批次共用最后一页的收齐时间。</p>
       <table aria-label="定稿后正式价格对照" style={{ width: '100%', tableLayout: 'fixed', textAlign: 'left' }}>
-        <thead><tr><th scope="col">证券</th><th scope="col">收盘价（元）</th><th scope="col">本批收齐时间（北京）</th></tr></thead>
+        <thead><tr>
+          <th scope="col">证券</th><th scope="col">收盘价（元）</th>
+          <th scope="col">成交额（单位待核）</th><th scope="col">本批收齐时间（北京）</th>
+        </tr></thead>
         <tbody>{targets.map(stock => {
           const item = byCode.get(stock.security_code);
           return <tr key={stock.security_code}>
             <th scope="row">{stock.name}<br />{stock.security_code}</th>
             <td>{item ? fmtPrice(item.close) : '无定稿后新价'}</td>
+            <td>{item?.amount ?? '—'}</td>
             <td>{item ? fmtTime(item.fetched_at) : '—'}</td>
           </tr>;
         })}</tbody>

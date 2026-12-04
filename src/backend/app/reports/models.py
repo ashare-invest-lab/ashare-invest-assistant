@@ -180,6 +180,7 @@ class DailyReport(_Report[Account]):
 
 class LateClose(Model):
     security_code: str
+    amount: str | None = None
     close: Money
     fetched_at: dt.datetime
 
