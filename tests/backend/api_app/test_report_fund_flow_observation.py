@@ -39,7 +39,7 @@ def test_owned_report_reads_one_real_cli_capture(
     start, end = dt.date(2025, 6, 2), dt.date(2025, 6, 27)
     interval = [start + dt.timedelta(days=i) for i in range(26)]
     sessions = [d for d in interval if d.weekday() < 5]
-    code = "600001.SH"
+    code = "999991.SH"
     frozen = final_at(end) + dt.timedelta(minutes=20)
     now = frozen + dt.timedelta(hours=1)
     with pg_engine.begin() as conn:
@@ -309,7 +309,7 @@ def test_owned_report_reads_one_real_cli_capture(
     assert (
         result["complete_valid_days"] == 15 and result["traded_days_missing_flow"] == 3
     )
-    assert client.get(url, params=query | {"code": "000001.SZ"}).status_code == 404
+    assert client.get(url, params=query | {"code": "999992.SH"}).status_code == 404
     identity.user_id = other
     assert client.get(url, params=query).status_code == 404
     assert client.get(url, params=query | {"viewer_id": str(other)}).status_code == 404
