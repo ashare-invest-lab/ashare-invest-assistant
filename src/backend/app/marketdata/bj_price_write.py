@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +35,44 @@ def _number(value: object, field: str) -> Decimal:
     if not number.is_finite() or number <= 0:
         raise BjPriceRefusedError(f"price_invalid:{field}")
     return number
+
+
+def _target_row(body: object, code: str, day: dt.date) -> dict[str, Any]:
+    if not isinstance(body, list):
+        raise BjPriceRefusedError("payload_not_list")
+    target: list[dict[str, Any]] = []
+    for row in body:
+        if not isinstance(row, dict):
+            raise BjPriceRefusedError("payload_row_invalid")
+        try:
+            row_day = _trade_date(row.get("t"))
+        except ValueError:
+            raise BjPriceRefusedError("payload_day_invalid") from None
+        if row_day == day:
+            target.append(row)
+    if len(target) != 1:
+        raise BjPriceRefusedError("target_day_missing_or_duplicate")
+    row = target[0]
+    for key in ("code", "dm", "symbol", "secu_code", "security"):
+        identity = str(row.get(key, "")).upper().replace(" ", "")
+        if identity and identity not in (code, code[:6], code.replace(".", "")):
+            raise BjPriceRefusedError("identity_mismatch")
+    return row
+
+
+def _prices(
+    row: dict[str, Any],
+) -> tuple[Decimal | None, Decimal | None, Decimal | None, Decimal | None, Decimal | None, bool]:
+    sf = row.get("sf")
+    if isinstance(sf, bool) or sf not in (0, 1, "0", "1"):
+        raise BjPriceRefusedError("suspension_unknown")
+    suspended = _is_suspended(int(sf))
+    def value(key: str) -> Decimal | None:
+        raw = row.get(key)
+        if raw in (None, "") and (suspended or key == "pc"):
+            return None
+        return _number(raw, key)
+    return value("o"), value("h"), value("l"), value("c"), value("pc"), suspended
 
 
 def _capture_row(conn: Connection, run_id: uuid.UUID) -> tuple[Any, Any, Any]:
@@ -97,41 +136,24 @@ def upsert_bj_capture_price(
         raise BjPriceRefusedError("captured_bytes_unreadable") from None
     if not isinstance(file_sha, str) or hashlib.sha256(original).hexdigest() != file_sha:
         raise BjPriceRefusedError("captured_bytes_hash_mismatch")
-    body = raw["body"]
-    if not isinstance(body, list):
+    try:
+        original_body = json.loads(original, parse_float=Decimal)
+    except (ValueError, UnicodeError, json.JSONDecodeError):
+        raise BjPriceRefusedError("payload_not_list") from None
+    row = _target_row(original_body, code, day)
+    if not isinstance(raw["body"], list):
         raise BjPriceRefusedError("payload_not_list")
-    target: list[dict[str, Any]] = []
-    for row in body:
-        if not isinstance(row, dict):
-            raise BjPriceRefusedError("payload_row_invalid")
-        try:
-            row_day = _trade_date(row.get("t"))
-        except ValueError:
-            raise BjPriceRefusedError("payload_day_invalid") from None
-        if row_day == day:
-            target.append(row)
-    if len(target) != 1:
-        raise BjPriceRefusedError("target_day_missing_or_duplicate")
-    row = target[0]
-    sf = row.get("sf")
-    if isinstance(sf, bool) or sf not in (0, 1, "0", "1"):
-        raise BjPriceRefusedError("suspension_unknown")
-    suspended = _is_suspended(int(sf))
-    prices: dict[str, Decimal | None] = {}
-    for key in ("o", "h", "l", "c", "pc"):
-        value = row.get(key)
-        if value in (None, "") and (suspended or key == "pc"):
-            prices[key] = None
-        else:
-            prices[key] = _number(value, key)
+    mirrored = _target_row(raw["body"], code, day)
+    open_, high, low, close, pre_close, suspended = _prices(row)
+    if _prices(mirrored) != (open_, high, low, close, pre_close, suspended):
+        raise BjPriceRefusedError("body_bytes_mismatch")
     if suspended:
         raise BjPriceRefusedError("suspended_has_no_price_only_bar")
-    open_, high, low, close = (prices[k] for k in ("o", "h", "l", "c"))
     if open_ is None or high is None or low is None or close is None:
         raise BjPriceRefusedError("ohlc_inconsistent")
     if not low <= min(open_, close) <= max(open_, close) <= high:
         raise BjPriceRefusedError("ohlc_inconsistent")
-    bar = DailyBar(code, day, "none", open_, high, low, close, prices["pc"],
+    bar = DailyBar(code, day, "none", open_, high, low, close, pre_close,
                    None, None, False)
     written = upsert_daily_bars(
         conn, DailyBarsResult(bars=(bar,)), source="mairui", licence_id=licence_id,
@@ -140,7 +162,7 @@ def upsert_bj_capture_price(
     evidence = {
         "code": code, "trade_date": day.isoformat(), "open": str(open_),
         "high": str(high), "low": str(low), "close": str(close),
-        "pre_close": None if prices["pc"] is None else str(prices["pc"]),
+        "pre_close": None if pre_close is None else str(pre_close),
         "volume": None, "amount": None,
         "volume_reason": "scale_unverified_null", "amount_reason": "unit_unverified_null",
         "fetched_at": raw["fetched_at"].isoformat(), "raw_payload_id": str(raw["id"]),

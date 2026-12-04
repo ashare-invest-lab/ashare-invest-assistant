@@ -1,9 +1,11 @@
+import hashlib
 import json
 import uuid
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, update
 from starlette.datastructures import QueryParams
 from starlette.responses import Response
 
@@ -30,7 +32,7 @@ CODE = "920001.BJ"
 RAW = b'[ { "t" : "2026-11-12", "o":8.00, "h":8.0, "l":8, "c":8.000, "pc":8, "v":1, "a":8, "sf":0 } ]\n'
 
 
-def _capture(world, tmp_path, monkeypatch):
+def _capture(world, tmp_path, monkeypatch, *, write_price=False):
     with world.engine.begin() as conn:
         conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS btree_gist")
         conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
@@ -67,25 +69,27 @@ def _capture(world, tmp_path, monkeypatch):
         cfg=settings.business.ingest.licences, engine=world.engine))
     monkeypatch.setattr(egress_limiter, "_clock", lambda _: NOW)
     stops = bj.StopPaths(*(tmp_path / name for name in ("STOP", "SHARED", "BJ", "D1")))
+    extra = ["--price-only"] if write_price else []
     assert bj.main(["--start", DAY.isoformat(), "--end", DAY.isoformat(), "--codes", CODE,
-                    "--tag", "BJ-PRICE", "--max-calls", "1", "--capture-only", str(tmp_path / "c")],
+                    "--tag", "BJ-PRICE", "--max-calls", "1", "--capture-only", str(tmp_path / "c"),
+                    *extra],
                    settings=settings, engine=world.engine, clock=lambda: NOW, stops=stops) == 0
     with world.engine.connect() as conn:
         run = conn.execute(select(pipeline_runs).where(
             pipeline_runs.c.step == "daily_bars.bj_history")).mappings().one()
-    return run["id"], tmp_path / "c"
+    return run["id"], tmp_path / "c", run
 
 
 def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp_path, monkeypatch):
     world = c2_world
-    run_id, capture_dir = _capture(world, tmp_path, monkeypatch)
+    run_id, capture_dir, run = _capture(world, tmp_path, monkeypatch)
     with world.engine.begin() as conn:
         evidence, stats = upsert_bj_capture_price(
             conn, run_id, owner=GRANT.user_id, licence_id=GRANT.licence_id,
             code=CODE, day=DAY, capture_dir=capture_dir, now=NOW,
         )
         assert stats.inserted == 1 and stats.blocked_bj_unconfirmed == 0
-        assert evidence["close"] == "8" or evidence["close"] == "8.0"
+        assert Decimal(evidence["close"]) == Decimal("8")
         assert evidence["volume"] is None and evidence["amount"] is None
     reader = OwnedDailyBarsReader(world.engine)
     content = reader.read(GRANT.user_id, CODE, BarsQuery("d", "none", None, None, None, 10))
@@ -110,4 +114,52 @@ def test_bj_capture_price_enters_formal_read_and_keeps_volume_null(c2_world, tmp
                 conn, run_id, owner=uuid.uuid4(), licence_id=GRANT.licence_id,
                 code=CODE, day=DAY, capture_dir=capture_dir, now=NOW,
             )
+    capture_file = next(capture_dir.glob("*.bytes"))
+    original = capture_file.read_bytes()
+    tampered = original.replace(b'"c":8.000', b'"c":9.000')
+    assert tampered != original
+    capture_file.write_bytes(tampered)
+    with world.engine.connect() as conn:
+        with pytest.raises(BjPriceRefusedError, match="captured_bytes_hash_mismatch"):
+            upsert_bj_capture_price(
+                conn, run_id, owner=GRANT.user_id, licence_id=GRANT.licence_id,
+                code=CODE, day=DAY, capture_dir=capture_dir, now=NOW,
+            )
+    price_tamper = original.replace(b'"c":8.000', b'"c":9.000')
+    capture_file.write_bytes(price_tamper)
+    price_sha = hashlib.sha256(price_tamper).hexdigest()
+    with world.engine.begin() as conn:
+        changed = dict(run["stats"])
+        changed["captured_sha256"] = price_sha
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(stats=changed))
+    with world.engine.connect() as conn:
+        with pytest.raises(BjPriceRefusedError, match="body_bytes_mismatch"):
+            upsert_bj_capture_price(
+                conn, run_id, owner=GRANT.user_id, licence_id=GRANT.licence_id,
+                code=CODE, day=DAY, capture_dir=capture_dir, now=NOW,
+            )
+    wrong_security = original.replace(b'"t"', b'"dm":"000001.SZ","t"', 1)
+    capture_file.write_bytes(wrong_security)
+    wrong_sha = hashlib.sha256(wrong_security).hexdigest()
+    with world.engine.begin() as conn:
+        changed = dict(run["stats"])
+        changed["captured_sha256"] = wrong_sha
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(stats=changed))
+    with world.engine.connect() as conn:
+        with pytest.raises(BjPriceRefusedError, match="identity_mismatch"):
+            upsert_bj_capture_price(
+                conn, run_id, owner=GRANT.user_id, licence_id=GRANT.licence_id,
+                code=CODE, day=DAY, capture_dir=capture_dir, now=NOW,
+            )
+    capture_file.write_bytes(original)
+    with world.engine.begin() as conn:
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(stats=run["stats"]))
     assert len(BarsResponse.model_validate(content).items) == 1
+
+
+def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch):
+    world = c2_world
+    _run_id, _capture_dir, _run = _capture(world, tmp_path, monkeypatch, write_price=True)
+    with world.engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(daily_bars)) == 1
+        assert _bj_price_counts(conn, GRANT.licence_id, DAY, NOW) == (1, 0)

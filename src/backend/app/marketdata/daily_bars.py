@@ -476,13 +476,11 @@ def upsert_daily_bars(
         or index_projection is not None or withdraw_local
     ):
         raise ValueError("price_only_is_exclusive")
-    if price_only:
-        assert result is not None  # noqa: S101 - guarded by the exclusive-mode check above
     if price_only and any(
         not bar.code.endswith(".BJ") or bar.adj_type != "none"
         or bar.volume is not None or bar.amount is not None
         or bar.open is None or bar.high is None or bar.low is None or bar.close is None
-        for bar in result.bars
+        for bar in (result.bars if result is not None else ())
     ):
         raise ValueError("price_only_requires_bj_ohlc_without_volume")
     if licence_id is not None and not isinstance(licence_id, uuid.UUID):

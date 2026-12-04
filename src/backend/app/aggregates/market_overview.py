@@ -703,10 +703,11 @@ def _bj_price_counts(
             final_daily_bar_clause(b.trade_date, b.fetched_at),
         )
     ).all()
-    def values(row: object) -> tuple[object, object, object, object, object, object]:
-        return tuple(getattr(row, name, None) for name in (
-            "open", "high", "low", "close", "volume", "amount",
-        ))
+    def values(row: object) -> tuple[Decimal | None, ...]:
+        return tuple(
+            _decimal(getattr(row, name, None))
+            for name in ("open", "high", "low", "close", "volume", "amount")
+        )
     priced = sum(
         all(value is not None and value > 0 for value in values(row)[:4]) for row in rows
     )
