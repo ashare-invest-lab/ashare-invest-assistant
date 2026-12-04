@@ -309,7 +309,7 @@ class _Capture:
                 name = f"{page.code}.{page.adjust}.{page.start}-{page.end}.bytes"
                 target = self.capture_dir / name
                 digest = _write_capture(target, raw_response)
-                stats.update(captured=1, capture_only=True, capture_file=name,
+                stats.update(settled=1, captured=1, capture_only=True, capture_file=name,
                              captured_sha256=digest)
                 with self.engine.begin() as conn:
                     bj.finish(conn, run_id, stats, received_at, status="partial")
@@ -331,6 +331,9 @@ class _Capture:
         except Exception:  # noqa: BLE001 - never output database or vendor input
             totals.stop_reason = "daily_bars_bj_failed_no_retry"
         if run_id is not None:
+            settled = int(received_at is not None)
+            stats["settled"] = settled
+            totals.settled += settled
             with self.engine.begin() as conn:
                 bj.finish(
                     conn, run_id, stats, daily_bars._stamp(self.clock), status="failed",

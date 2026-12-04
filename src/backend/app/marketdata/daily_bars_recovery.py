@@ -9,8 +9,9 @@ import uuid
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from sqlalchemy import Connection, Row, func, or_, select
+from sqlalchemy import Connection, Row, case, func, or_, select
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, trading_calendar
@@ -235,13 +236,20 @@ def cap_available(
         return False
     used = 0
     stats = pipeline_runs.c.stats
-    for attempted, reserved, settled, row_cap in conn.execute(
-        select(
-            outbox.c.attempted_at, stats["reserved"], stats["settled"], stats[scope]["max_calls"]
-        )
-        .join_from(outbox, pipeline_runs)
-        .where(stats[scope]["tag"].astext == tag)
-    ):
+    attempted_at: ColumnElement[dt.datetime | None] = outbox.c.attempted_at
+    ledger = outbox.join(pipeline_runs)
+    if scope == "call_cap":
+        # BJ uses the same tag budget, with independent run rows and no consumer outbox.
+        is_bj_history = pipeline_runs.c.step == BJ_HISTORY_STEP
+        attempted_at = case((is_bj_history, pipeline_runs.c.started_at),
+                            else_=outbox.c.attempted_at)
+        ledger = pipeline_runs.outerjoin(outbox)
+    rows = select(
+        attempted_at, stats["reserved"], stats["settled"], stats[scope]["max_calls"]
+    ).select_from(ledger).where(stats[scope]["tag"].astext == tag)
+    if scope == "call_cap":
+        rows = rows.where(or_(outbox.c.id.is_not(None), is_bj_history))
+    for attempted, reserved, settled, row_cap in conn.execute(rows):
         if reserved is None and attempted is None:
             reserved = 0
         if (
