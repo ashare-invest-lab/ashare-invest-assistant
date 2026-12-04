@@ -1,6 +1,6 @@
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
-import { recordTerminalSessionCheck, refreshDueTerminalSessions } from './terminalSessionCheck';
+import { recordTerminalSessionCheck, refreshDueTerminalSessions, terminalSessionNeedsCheck } from './terminalSessionCheck';
 
 const key = ['terminal', 'all'] as const;
 const before = '2026-12-04T09:29:59+08:00';
@@ -49,9 +49,12 @@ describe('terminal session check on server heartbeats', () => {
     try {
       refreshDueTerminalSessions(client, boundary);
       await vi.waitFor(() => expect(observer.getCurrentResult().isRefetchError).toBe(true));
+      client.setQueryData(key, 'new-quote-on-old-session');
+      expect(terminalSessionNeedsCheck(client, 'all')).toBe(true);
       refreshDueTerminalSessions(client, overlap);
       expect(queryFn).toHaveBeenCalledTimes(1);
-      expect(client.getQueryData(key)).toBe('pre-open');
+      recordTerminalSessionCheck(client, 'all', '2026-12-04T11:30:00+08:00');
+      expect(terminalSessionNeedsCheck(client, 'all')).toBe(false);
     } finally {
       unsubscribe();
       client.clear();
