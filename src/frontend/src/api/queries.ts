@@ -1,6 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
@@ -44,11 +45,15 @@ export const useMe = () =>
 
 async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
   client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
+  terminalScope?: TerminalScope,
 ) {
   let revalidated = false;
   const snapshot = await request<T>('GET', path, {
     params, signal,
     onResponse: (response) => {
+      if (terminalScope !== undefined && (response.ok || response.status === 304)) {
+        recordTerminalSessionCheck(client, terminalScope, response.headers.get('X-Terminal-Session-Until'));
+      }
       if (response.status !== 304) return;
       revalidated = true;
       advanceQuoteObservation(client, response.headers.get('Date'));
@@ -78,7 +83,9 @@ export const useTerminal = (scope: TerminalScope) => {
   return useQuery({
     queryKey: qk.terminal(scope),
     queryFn: async ({ queryKey, signal }) => {
-      const { snapshot, previous, freshness } = await readQuoteSnapshot<TerminalResponse>(client, queryKey, '/terminal', { scope }, signal);
+      const { snapshot, previous, freshness } = await readQuoteSnapshot<TerminalResponse>(
+        client, queryKey, '/terminal', { scope }, signal, scope,
+      );
       return { ...snapshot, rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness) };
     },
     placeholderData: keepPreviousData,

@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Header, Response
 from sqlalchemy import Connection
 
 from app.aggregates import models, service
-from app.aggregates.calendar import market_clock
+from app.aggregates.calendar import market_clock, next_market_session_check
 from app.aggregates.market_overview import MarketOverview
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.db.read_snapshot import repeatable_read
@@ -21,12 +21,20 @@ from app.db.read_snapshot import repeatable_read
 router = APIRouter(tags=["aggregates"])
 
 
-def response(model: models.Model, match: str | None) -> Response:
+def response(
+    model: models.Model, match: str | None, *, terminal_session_until: dt.datetime | None = None
+) -> Response:
     content = model.model_dump(mode="json")
     # server_time is volatile presentation metadata, not business-state identity.
     stable = {key: value for key, value in content.items() if key != "server_time"}
+    headers = {"Cache-Control": "private, no-cache"}
+    if terminal_session_until is not None:
+        until = terminal_session_until.isoformat()
+        # A new calendar day can leave the session label unchanged (e.g. Sunday).
+        stable["terminal_session_until"] = until
+        headers["X-Terminal-Session-Until"] = until
     tag = 'W/"' + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest() + '"'
-    headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+    headers["ETag"] = tag
     if match and any(candidate.strip() in {tag, tag[2:], "*"} for candidate in match.split(",")):
         return Response(status_code=304, headers=headers)
     return Response(
@@ -50,17 +58,21 @@ def terminal(
 ) -> Response:
     now = dt.datetime.now(dt.UTC)
     identifier = service.select_account(conn, auth.user_id, account_id)
+    rules = settings.business.market_rules
+    clock = market_clock(conn, now, rules)
     value = service.terminal(
         conn,
         auth.user_id,
         identifier,
-        market_clock(conn, now, settings.business.market_rules),
+        clock,
         now,
         scope,
         stale_threshold_s=settings.business.realtime.intervals.effective_stale_threshold_s,
         quote_as_of=now,
     )
-    return response(value, if_none_match)
+    return response(
+        value, if_none_match, terminal_session_until=next_market_session_check(now, clock, rules)
+    )
 
 
 @router.get("/today", response_model=models.Today)

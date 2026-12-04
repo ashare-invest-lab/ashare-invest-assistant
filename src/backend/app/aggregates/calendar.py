@@ -12,12 +12,13 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.aggregates.models import MarketClock
 from app.common.errors import AppError, ErrorCode
-from app.config_files import MarketRulesConfig
+from app.config_files import MarketRulesConfig, Sessions
 from app.db.tables.market import trading_calendar
 from app.reference_files import CalendarReference
 from app.schemas.enums import MarketSession
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
+_SESSION_WINDOWS = ("call_auction", "morning", "afternoon", "closing_auction")
 
 
 def seed_calendar(conn: Connection, seed: CalendarReference) -> int:
@@ -70,19 +71,39 @@ def market_clock(conn: Connection, now: dt.datetime, rules: MarketRulesConfig) -
     segment = rules.segment_for(day)
     if segment is None:
         raise AppError(ErrorCode.MAINTENANCE, details={"issue": "market_rule_segment_missing"})
-    periods = segment.sessions
-    time = local.time().replace(tzinfo=None)
-    for name in ("call_auction", "morning", "afternoon", "closing_auction"):
+    return MarketClock(trade_date=day, session=_session_at(local.time(), segment.sessions))
+
+
+def _session_at(time: dt.time, periods: Sessions) -> MarketSession:
+    for name in _SESSION_WINDOWS:
         start, end = getattr(periods, name)
         if start <= time < end:
-            return MarketClock(trade_date=day, session=MarketSession(name))
+            return MarketSession(name)
     if time < periods.morning[0]:
-        state = MarketSession.PRE_OPEN
-    elif periods.morning[1] <= time < periods.afternoon[0]:
-        state = MarketSession.LUNCH_BREAK
-    else:
-        state = MarketSession.CLOSED
-    return MarketClock(trade_date=day, session=state)
+        return MarketSession.PRE_OPEN
+    if periods.morning[1] <= time < periods.afternoon[0]:
+        return MarketSession.LUNCH_BREAK
+    return MarketSession.CLOSED
+
+
+def next_market_session_check(
+    now: dt.datetime, clock: MarketClock, rules: MarketRulesConfig
+) -> dt.datetime:
+    """Re-read at the next configured transition or when the calendar date changes."""
+    local = now.astimezone(BEIJING)
+    day = local.date()
+    midnight = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING)
+    if clock.session == MarketSession.NON_TRADING_DAY:
+        return midnight
+    segment = rules.segment_for(day)
+    if segment is None:
+        raise AppError(ErrorCode.MAINTENANCE, details={"issue": "market_rule_segment_missing"})
+    periods = segment.sessions
+    boundaries = {time for name in _SESSION_WINDOWS for time in getattr(periods, name)}
+    for time in sorted(boundaries):
+        if time > local.time() and _session_at(time, periods) != clock.session:
+            return dt.datetime.combine(day, time, BEIJING)
+    return midnight
 
 
 def _calendar_rows(

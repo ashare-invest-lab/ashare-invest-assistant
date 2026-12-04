@@ -61,9 +61,10 @@ export function TerminalPage() {
         <span className="panel-title">交易终端</span>
         {terminal.data ? (
           <span className="muted small">
+            {terminal.isError ? '交易时段待核 · 上次确认：' : null}
             {(labelOf(SESSION, terminal.data.session) ?? '未知')} · 交易日 {terminal.data.trade_date} · 服务器时间 {fmtTime(terminal.data.server_time)}{terminal.data.truncated ? " · 列表已截断" : ""}
           </span>
-        ) : null}
+        ) : terminal.isError ? <span className="muted small">交易时段待核</span> : null}
         <span className="spacer" />
         <Tooltip title={collapsed.left ? '展开左栏' : '收起左栏'}>
           <Button size="small" type="text" icon={collapsed.left ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => toggle(leftRef)} aria-label="切换左栏" />
