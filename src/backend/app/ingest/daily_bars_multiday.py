@@ -239,9 +239,10 @@ def schedule(
                 {"scope": scope},
             )
     if batch.recheck_settled_503 and _registered_503(conn, owner, grant.licence_id, start, scope):
-        missing = len(missing_days(conn, ordered[0], start, end))
+        missing_count = len(missing_days(conn, ordered[0], start, end))
         return Schedule(
-            missing, 0, 0, 0, "daily_bars_503_already_registered" if missing else None, missing, 0,
+            missing_count, 0, 0, 0,
+            "daily_bars_503_already_registered" if missing_count else None, missing_count, 0,
         )
     available = allowance(conn, batch, scope)
     # One history lookup per session, independent of the number of symbols.

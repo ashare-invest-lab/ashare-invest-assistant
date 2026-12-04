@@ -2,6 +2,7 @@
 
 import datetime as dt
 import uuid
+from typing import cast
 
 from sqlalchemy import Connection, select
 
@@ -75,5 +76,5 @@ def cleared_503_parent(
         and wire.finished_at is not None
         and parent["attempted_at"] <= wire.requested_at <= wire.finished_at <= parent["finished_at"]
     ):
-        return parent["id"]
+        return cast(uuid.UUID, parent["id"])
     return None
