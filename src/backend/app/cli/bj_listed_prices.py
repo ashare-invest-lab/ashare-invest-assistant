@@ -19,6 +19,7 @@ from app.marketdata.bars_read import BarsQuery
 from app.marketdata.bj_price_write import BjPriceRefusedError, verified_capture_price
 from app.marketdata.daily_bars_outbox import CallCap
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP
+from app.marketdata.daily_finality import final_at
 from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 
 
@@ -28,6 +29,7 @@ class PricePlan:
     codes: tuple[str, ...]
     digest: str
     pool_digest: str
+    tag: str
 
     @classmethod
     def read(
@@ -35,25 +37,32 @@ class PricePlan:
     ) -> PricePlan:
         if len(days) != 1:
             raise bj.BjRefusedError("price_plan_requires_open_day")
-        pool, unknown = bj.listed_bj_plan(conn, days)
-        codes = tuple(sorted(code for code, dates in pool.items() if days[0] in dates))
-        if unknown or not codes or len(codes) != cap["max_calls"]:
+        plan = cls.listed(conn, days[0], grant, cap["tag"])
+        if len(plan.codes) != cap["max_calls"]:
+            raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
+        return plan
+
+    @classmethod
+    def listed(cls, conn: Connection, day: dt.date, grant: DailyBarsGrant, tag: str) -> PricePlan:
+        pool, unknown = bj.listed_bj_plan(conn, (day,))
+        codes = tuple(sorted(code for code, dates in pool.items() if day in dates))
+        if unknown or not codes:
             raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
         for code in codes:
             bj_history_path(code)
         pool_hash = hashlib.sha256(("\n".join(codes) + "\n").encode()).hexdigest()
         binding = (
-            days[0].isoformat(),
+            day.isoformat(),
             pool_hash,
             len(codes),
-            cap["tag"],
+            tag,
             str(grant.user_id),
             str(grant.licence_id),
             str(grant.receipt_id),
             grant.digest,
         )
         digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
-        return cls(days[0], codes, digest, pool_hash)
+        return cls(day, codes, digest, pool_hash, tag)
 
     def check_tag(self, conn: Connection, tag: str) -> None:
         stats = pipeline_runs.c.stats
@@ -64,36 +73,49 @@ class PricePlan:
         if conn.scalar(select(wrong.exists())):
             raise bj.BjRefusedError("price_plan_tag_already_bound")
 
-    def priced(self, grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str]]:
+    def projected(
+        self, grant: DailyBarsGrant, now: dt.datetime, *, suspended: bool
+    ) -> Select[tuple[str]]:
         bar = daily_bars.c
-        return select(bar.code).where(
+        query = select(bar.code).where(
             bar.source == "mairui",
             bar.source_licence_id == grant.licence_id,
             bar.trade_date == self.day,
             bar.adj_type == "none",
-            bar.is_suspended.is_(False),
-            bar.fetched_at <= now,
+            bar.is_suspended.is_(suspended),
+            bar.fetched_at.between(final_at(self.day), now),
             bar.code.in_(self.codes),
-            *(bar[field].is_not(None) for field in ("open", "high", "low", "close")),
         )
+        if suspended:
+            return query
+        return query.where(*(bar[k].is_not(None) for k in ("open", "high", "low", "close")))
+
+    def priced(self, grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str]]:
+        return self.projected(grant, now, suspended=False)
 
     def remaining(self, conn: Connection, grant: DailyBarsGrant, now: dt.datetime) -> list[bj.Page]:
         attempted = bj.attempted_ranges(conn, grant.licence_id)
         formal = {row.code for row in conn.execute(self.priced(grant, now))}
+        suspended = {row.code for row in conn.execute(self.projected(grant, now, suspended=True))}
         pages = [
             bj.Page(code, "n", (self.day,), self.day)
             for code in self.codes
-            if code not in formal
+            if code not in formal and code not in suspended
             and not any(a.includes(self.day) for a in attempted.get((code, "n"), ()))
         ]
         print(f"formal_prices={len(formal)}\nunattempted={len(pages)}")
-        print(f"protected_without_price={len(self.codes) - len(formal) - len(pages)}")
+        print(f"known_suspended={len(suspended)}")
+        protected = len(self.codes) - len(formal) - len(suspended) - len(pages)
+        print(f"protected_without_price={protected}")
         return pages
 
     def require_pilot(
-        self, engine: Engine, grant: DailyBarsGrant, folder: Path, now: dt.datetime
+        self, engine: Engine, grant: DailyBarsGrant, folder: Path, now: dt.datetime,
+        *, pilot: str | None = None,
     ) -> None:
-        code, day = self.codes[0], self.day
+        code, day = pilot or self.codes[0], self.day
+        if code not in self.codes:
+            raise bj.BjRefusedError("price_plan_pilot_out_of_scope")
         stats = pipeline_runs.c.stats
         with engine.connect() as conn:
             ids = conn.scalars(
