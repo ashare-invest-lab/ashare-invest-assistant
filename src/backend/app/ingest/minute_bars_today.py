@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
-from sqlalchemy import Connection, Engine, select, text
+from sqlalchemy import Connection, Engine, Table, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -138,23 +138,68 @@ def _fingerprint(values: dict[str, Decimal | None], *, is_final: bool) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _minute_table(bar: MinuteBar) -> Table:
+    if bar.ts.astimezone(BEIJING).time() == dt.time(9, 30):
+        return minute_opening_auctions
+    return minute_bars
+
+
+def _minute_lock(table: Table, bar: MinuteBar, licence_id: uuid.UUID) -> str:
+    timestamp = bar.ts.astimezone(dt.UTC).isoformat()
+    return f"{table.fullname}|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+
+
+def _insert_new_slots(
+    conn: Connection, ordered: list[MinuteBar], licence_id: uuid.UUID, fetched_at: dt.datetime
+) -> set[dt.datetime]:
+    """Insert first versions together. Existing slots still use the usual revision checks."""
+    if not 2 <= len(ordered) <= 241 or ordered[0].code != ordered[-1].code:
+        return set()
+    if len({bar.ts for bar in ordered}) != len(ordered):
+        return set()
+    by_table: dict[Table, list[MinuteBar]] = {}
+    locks = []
+    for bar in ordered:
+        table = _minute_table(bar)
+        locks.append(_minute_lock(table, bar, licence_id))
+        by_table.setdefault(table, []).append(bar)
+    conn.execute(text("""
+        SELECT pg_advisory_xact_lock(hashtextextended(scope, 0))
+        FROM unnest(CAST(:locks AS text[])) WITH ORDINALITY AS keys(scope, position)
+        ORDER BY position
+    """), {"locks": locks})
+    inserted: set[dt.datetime] = set()
+    for table, group in by_table.items():
+        existing = set(conn.scalars(select(table.c.ts).where(
+            table.c.code == group[0].code, table.c.ts.in_([bar.ts for bar in group]),
+            table.c.source == _SOURCE, table.c.source_licence_id == licence_id)))
+        rows = [dict(code=bar.code, ts=bar.ts, source=_SOURCE, source_licence_id=licence_id,
+                     fetched_at=fetched_at, revision=0, is_final=False,
+                     content_fingerprint=_fingerprint(bar.ohlcva, is_final=False), **bar.ohlcva)
+                for bar in group if bar.ts not in existing]
+        if rows:
+            stmt = insert(table).on_conflict_do_nothing().returning(table.c.ts)
+            inserted.update(conn.scalars(stmt, rows))
+    return inserted
+
+
 def _write_bars(
-    conn: Connection, bars: Sequence[MinuteBar], *, licence_id: uuid.UUID, fetched_at: dt.datetime
+    conn: Connection, bars: Sequence[MinuteBar], *, licence_id: uuid.UUID, fetched_at: dt.datetime,
+    bulk_new: bool = False,
 ) -> int:
     if not isinstance(licence_id, uuid.UUID):
         raise ValueError("minute-bars today requires a source licence ID")
-    written = 0
     is_final = False  # Provider completion semantics have yet to be verified.
     # Keep lock ordering stable if responses list bars in different orders.
-    for bar in sorted(bars, key=lambda bar: (bar.code, bar.ts)):
-        # Keep auction evidence out of consumers of the continuous minute grid.
-        table = (
-            minute_opening_auctions
-            if bar.ts.astimezone(BEIJING).time() == dt.time(9, 30) else minute_bars
-        )
+    ordered = sorted(bars, key=lambda bar: (bar.code, bar.ts))
+    inserted = _insert_new_slots(conn, ordered, licence_id, fetched_at) if bulk_new else set()
+    written = len(inserted)
+    for bar in ordered:
+        if bar.ts in inserted:
+            continue
+        table = _minute_table(bar)
         fingerprint = _fingerprint(bar.ohlcva, is_final=is_final)
-        timestamp = bar.ts.astimezone(dt.UTC).isoformat()
-        scope = f"{table.fullname}|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+        scope = _minute_lock(table, bar, licence_id)
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope}
         )

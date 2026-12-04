@@ -473,7 +473,8 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                         bar for bar in bars
                         if bar.ts in missing and bar.ohlcva["volume"] is not None
                     ]
-                today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received)
+                today._write_bars(conn, bars, licence_id=grant.licence, fetched_at=received,
+                                  bulk_new=listed)
                 complete = _complete(conn, code, grant.licence, grid, received)
                 state = "done" if complete and not rejected else "failed"
                 note = "complete" if state == "done" else "partial_or_invalid"
