@@ -104,10 +104,11 @@ def test_cli_uses_pr_three_dot_diff_and_detects_source_moved_into_docs(tmp_path)
     assert result.stdout == "docs_only=false\n"
 
 
-def _condition(expression, event, docs_only):
+def _condition(expression, event, docs_only, base="main"):
     """Evaluate the workflow's small boolean expressions, rejecting other syntax."""
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
-    expression = expression.replace("!cancelled()", "True")
+    expression = expression.replace("!cancelled()", "True").replace("always()", "True")
+    expression = expression.replace("github.base_ref", repr(base))
     expression = expression.replace("github.event_name", repr(event))
     expression = expression.replace("needs.changes.outputs.docs_only", repr(docs_only))
     tree = ast.parse(expression.replace("&&", " and ").replace("||", " or "), mode="eval")
@@ -127,7 +128,7 @@ EMPTY_DOCS_JOBS = {
 
 def test_required_check_routing_and_audited_empty_jobs():
     jobs = WORKFLOW["jobs"]
-    assert set(jobs) == {"changes", "backend-lint", "backend-shard", *CHECKS,
+    assert set(jobs) == {"changes", "backend-lint", "backend-shard", "main-pr-ci", *CHECKS,
                          "contract-docs", *EMPTY_DOCS_JOBS}
     for key, name in CHECKS.items():
         assert jobs[key]["name"] == name
