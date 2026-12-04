@@ -136,7 +136,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         business=SimpleNamespace(
             market_rules=rules,
             realtime=SimpleNamespace(
-                intervals=SimpleNamespace(pro_tier1_interval_s=60, effective_stale_threshold_s=180)
+                intervals=SimpleNamespace(
+                    pro_tier1_interval_s=60,
+                    all_market_interval_s=60,
+                    effective_stale_threshold_s=180,
+                )
             ),
         )
     )
