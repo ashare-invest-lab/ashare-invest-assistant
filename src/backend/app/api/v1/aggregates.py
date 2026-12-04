@@ -33,6 +33,7 @@ def response(
         # A new calendar day can leave the session label unchanged (e.g. Sunday).
         stable["terminal_session_until"] = until
         headers["X-Terminal-Session-Until"] = until
+        headers["X-Terminal-Session-Checked-At"] = content["server_time"]
     tag = 'W/"' + hashlib.sha256(json.dumps(stable, sort_keys=True).encode()).hexdigest() + '"'
     headers["ETag"] = tag
     if match and any(candidate.strip() in {tag, tag[2:], "*"} for candidate in match.split(",")):

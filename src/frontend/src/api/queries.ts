@@ -48,6 +48,7 @@ async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
   terminalScope?: TerminalScope,
 ) {
   let revalidated = false;
+  let sessionCheckedAt: string | null = null;
   const snapshot = await request<T>('GET', path, {
     params, signal,
     onResponse: (response) => {
@@ -56,12 +57,16 @@ async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
       }
       if (response.status !== 304) return;
       revalidated = true;
+      if (terminalScope !== undefined) {
+        const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
+        if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
+      }
       advanceQuoteObservation(client, response.headers.get('Date'));
     },
   });
   const current = revalidated ? client.getQueryData<T>(key) : undefined;
   const previous = current && current.account_id === snapshot.account_id && current.trade_date === snapshot.trade_date ? current : undefined;
-  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot) };
+  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot), sessionCheckedAt };
 }
 
 function mergeQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
@@ -83,10 +88,14 @@ export const useTerminal = (scope: TerminalScope) => {
   return useQuery({
     queryKey: qk.terminal(scope),
     queryFn: async ({ queryKey, signal }) => {
-      const { snapshot, previous, freshness } = await readQuoteSnapshot<TerminalResponse>(
+      const { snapshot, previous, freshness, sessionCheckedAt } = await readQuoteSnapshot<TerminalResponse>(
         client, queryKey, '/terminal', { scope }, signal, scope,
       );
-      return { ...snapshot, rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness) };
+      return {
+        ...snapshot,
+        server_time: sessionCheckedAt ?? snapshot.server_time,
+        rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness),
+      };
     },
     placeholderData: keepPreviousData,
     // 契约 §8：SSE 连上时由 quote / suggestion 等事件更新；断线（或未启用）时退回 ≥ 15 秒带 If-None-Match 轮询（T-F14）

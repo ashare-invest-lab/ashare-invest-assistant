@@ -65,15 +65,27 @@ def test_terminal_session_deadline_follows_market_rules(
 
 
 def test_terminal_etag_keeps_deadline_on_304_and_changes_at_calendar_rollover() -> None:
-    clock = MarketClock(trade_date=dt.date(2026, 11, 13), session=MarketSession.NON_TRADING_DAY)
+    class Snapshot(MarketClock):
+        server_time: dt.datetime
+
+    now = dt.datetime.fromisoformat("2026-11-14T10:00:00+08:00")
+    clock = Snapshot(
+        trade_date=dt.date(2026, 11, 13), session=MarketSession.NON_TRADING_DAY, server_time=now
+    )
     deadline = dt.datetime.fromisoformat("2026-11-15T00:00:00+08:00")
     initial = response(clock, None, terminal_session_until=deadline)
-    conditional = response(clock, initial.headers["etag"], terminal_session_until=deadline)
+    checked_at = now + dt.timedelta(minutes=1)
+    updated = Snapshot(
+        trade_date=clock.trade_date, session=clock.session, server_time=checked_at
+    )
+    conditional = response(updated, initial.headers["etag"], terminal_session_until=deadline)
     rollover = response(
         clock, initial.headers["etag"], terminal_session_until=deadline + dt.timedelta(days=1)
     )
 
     assert conditional.status_code == 304
+    assert initial.headers["x-terminal-session-checked-at"] == now.isoformat()
+    assert conditional.headers["x-terminal-session-checked-at"] == checked_at.isoformat()
     assert conditional.headers["x-terminal-session-until"] == deadline.isoformat()
     assert rollover.status_code == 200
     assert rollover.headers["etag"] != initial.headers["etag"]

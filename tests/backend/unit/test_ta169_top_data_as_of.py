@@ -10,11 +10,13 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from app.aggregates import models as m
 from app.aggregates import products, service
 from app.aggregates.market_projection import (
@@ -24,6 +26,7 @@ from app.aggregates.market_projection import (
 from app.api.v1 import aggregates as routes
 from app.api.v1 import daily_reports as report_routes
 from app.auth import deps
+from app.config_files import MarketRulesConfig
 from app.marketdata import quotes_read
 from app.reports import service as report_service
 from app.schemas.enums import DataStatus, MarketSession
@@ -127,9 +130,11 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     conn.execute.side_effect = execute
     engine = SimpleNamespace(connect=lambda: nullcontext(conn))
+    rules_path = Path(__file__).resolve().parents[3] / "config/market_rules.yaml"
+    rules = MarketRulesConfig.model_validate(yaml.safe_load(rules_path.read_text(encoding="utf-8")))
     settings = SimpleNamespace(
         business=SimpleNamespace(
-            market_rules=None,
+            market_rules=rules,
             realtime=SimpleNamespace(
                 intervals=SimpleNamespace(pro_tier1_interval_s=60, effective_stale_threshold_s=180)
             ),
@@ -206,10 +211,14 @@ def assert_cache(client: TestClient, path: str, response: Response) -> None:
     assert cached.headers["etag"] == tag
     model_type = m.Today if path.startswith("/api/v1/today") else m.Terminal
     model = model_type.model_validate_json(response.content)
+    until = response.headers.get("x-terminal-session-until")
+    session = (
+        {"terminal_session_until": dt.datetime.fromisoformat(until)} if until else {}
+    )
     # Isolate the top-level timestamp: row data and every other field are identical.
     changed = model.model_copy(update={"data_as_of": NOW})
-    assert routes.response(changed, tag).status_code == 200
-    assert routes.response(changed, None).headers["etag"] != tag
+    assert routes.response(changed, tag, **session).status_code == 200
+    assert routes.response(changed, None, **session).headers["etag"] != tag
 
 
 @pytest.mark.parametrize("scope", ["all", "watchlist", "holdings"])
