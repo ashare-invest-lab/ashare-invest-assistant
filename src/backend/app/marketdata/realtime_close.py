@@ -238,6 +238,15 @@ def request_market(
         calls.c.status == "queued",
     )
     status = None
+    pre_send = False
+    transport_seen = False
+
+    def transport_evidence(phase: str, _details: dict[str, object]) -> None:
+        nonlocal pre_send, transport_seen
+        if phase == "pre_send":
+            pre_send = True
+        elif phase in {"wire", "wire_reject", "response", "error", "settled"}:
+            transport_seen = True
 
     def check() -> None:
         current = clock()
@@ -266,6 +275,7 @@ def request_market(
             stop=rt.STOP,
             halt=rt.HALT,
             before_send=check,
+            on_transport=transport_evidence,
         )
         received = clock()
         records = rt._validate_response(status, body, halt=rt.HALT)
@@ -299,16 +309,18 @@ def request_market(
     except Exception as exc:
         # Only a proven pre-wire rejection can release this slot. In particular,
         # never retry a timeout, a lost commit acknowledgement, or an HTTP error.
-        dropped = (
-            status is None
-            and isinstance(exc, rt.RealtimeCollectionStoppedError)
-            and str(exc)
-            in {
-                "egress_lease_unavailable",
-                "ingest_core_unavailable",
-                "realtime_session_closed",
-            }
+        reason = str(exc) if isinstance(exc, rt.RealtimeCollectionStoppedError) else None
+        refused_early = status is None and reason in {
+            "egress_lease_unavailable",
+            "ingest_core_unavailable",
+            "realtime_session_closed",
+        }
+        persistent_halt = reason in {"egress_halt_present", "STOP_or_halt_present"}
+        dropped = not transport_seen and (
+            refused_early or (pre_send and status in (None, 0) and not persistent_halt)
         )
+        if dropped:
+            status = None
         failure_code = "bulk_pre_send" if dropped else "bulk_unconfirmed"
         if isinstance(exc, IncompleteResponseError):
             status, failure_code = exc.http_status, exc.evidence_code
