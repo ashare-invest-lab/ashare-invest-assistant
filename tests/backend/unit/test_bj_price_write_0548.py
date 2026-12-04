@@ -24,7 +24,9 @@ from app.ingest import daily_lists, egress, egress_limiter, runtime
 from app.ingest.core import IngestCore
 from app.ingest.upstream import Signal
 from app.marketdata.bars_read import BarsQuery, BarsResponse
-from app.marketdata.bj_price_write import BjPriceRefusedError, upsert_bj_capture_price
+from app.marketdata.bj_price_write import (
+    BjPriceRefusedError, _number, _prices, _target_row, upsert_bj_capture_price,
+)
 from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 from tests.backend.unit.test_daily_bars_consumer_c2 import DAY, GRANT, NOW, world as c2_world
 
@@ -163,3 +165,45 @@ def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch,
     with world.engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(daily_bars)) == 1
         assert _bj_price_counts(conn, GRANT.licence_id, DAY, NOW) == (1, 0)
+
+
+def test_price_only_private_rejections_cover_fixed_failures():
+    with pytest.raises(BjPriceRefusedError):
+        _number(None, "o")
+    with pytest.raises(BjPriceRefusedError):
+        _number("bad", "o")
+    with pytest.raises(BjPriceRefusedError):
+        _number(0, "o")
+    with pytest.raises(BjPriceRefusedError):
+        _target_row(None, CODE, DAY)
+    with pytest.raises(BjPriceRefusedError):
+        _target_row([1], CODE, DAY)
+    with pytest.raises(BjPriceRefusedError):
+        _target_row([{"t": "bad"}], CODE, DAY)
+    with pytest.raises(BjPriceRefusedError):
+        _target_row([], CODE, DAY)
+    with pytest.raises(BjPriceRefusedError):
+        _prices({"sf": "bad"})
+
+
+def test_price_only_upsert_rejects_non_bj_or_measured_inputs(c2_world):
+    world = c2_world
+    from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
+    from decimal import Decimal
+    with world.engine.connect() as conn:
+        for bar in (
+            DailyBar("600000.SH", DAY, "none", Decimal("1"), Decimal("1"),
+                     Decimal("1"), Decimal("1"), None, None, None, False),
+            DailyBar(CODE, DAY, "none", Decimal("1"), Decimal("1"),
+                     Decimal("1"), Decimal("1"), None, Decimal("1"), None, False),
+        ):
+            with pytest.raises(ValueError):
+                upsert_daily_bars(
+                    conn, DailyBarsResult(bars=(bar,)), source="mairui",
+                    licence_id=GRANT.licence_id, fetched_at=NOW, price_only=True,
+                )
+        with pytest.raises(ValueError):
+            upsert_daily_bars(
+                conn, DailyBarsResult(bars=()), source="fake",
+                licence_id=GRANT.licence_id, fetched_at=NOW, price_only=True,
+            )
