@@ -115,6 +115,8 @@ def overview(
             market_clock(conn, query_as_of, settings.business.market_rules),
             query_as_of,
             settings.business.realtime.intervals.effective_stale_threshold_s,
+            market_rules=settings.business.market_rules,
+            all_market_interval_s=settings.business.realtime.intervals.all_market_interval_s,
         )
     return response(value, if_none_match)
 
