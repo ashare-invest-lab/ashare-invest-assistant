@@ -34,7 +34,7 @@ CODE = "920001.BJ"
 RAW = b'[ { "t" : "2026-11-12", "o":8.00, "h":8.0, "l":8, "c":8.000, "pc":8, "v":1, "a":8, "sf":0 } ]\n'
 
 
-def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False):
+def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False, raw=RAW, expected_exit=0):
     with world.engine.begin() as conn:
         conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS btree_gist")
         conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
@@ -54,11 +54,11 @@ def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False):
             before()
         cb = kwargs.get("on_raw_response")
         if cb is not None:
-            cb(RAW)
+            cb(raw)
         observer = kwargs.get("on_response")
         if observer is not None:
-            observer(json.loads(RAW))
-        return egress.EgressResult(200, json.loads(RAW), Signal.OK, [])
+            observer(json.loads(raw))
+        return egress.EgressResult(200, json.loads(raw), Signal.OK, [])
 
     monkeypatch.setattr(egress, "mairui_get", send)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: GRANT)
@@ -75,7 +75,7 @@ def _capture(world, tmp_path, monkeypatch, redis_url, *, write_price=False):
     assert bj.main(["--start", DAY.isoformat(), "--end", DAY.isoformat(), "--codes", CODE,
                     "--tag", "BJ-PRICE", "--max-calls", "1", "--capture-only", str(tmp_path / "c"),
                     *extra],
-                   settings=settings, engine=world.engine, clock=lambda: NOW, stops=stops) == 0
+                   settings=settings, engine=world.engine, clock=lambda: NOW, stops=stops) == expected_exit
     with world.engine.connect() as conn:
         run = conn.execute(select(pipeline_runs).where(
             pipeline_runs.c.step == "daily_bars.bj_history")).mappings().one()
@@ -165,6 +165,22 @@ def test_cli_price_only_is_the_controlled_entry(c2_world, tmp_path, monkeypatch,
     with world.engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(daily_bars)) == 1
         assert _bj_price_counts(conn, GRANT.licence_id, DAY, NOW) == (1, 0)
+
+
+def test_suspended_capture_keeps_original_without_formal_price(c2_world, tmp_path, monkeypatch, redis_url):
+    # Carried prices and nonzero raw volume/amount still cannot establish a trade.
+    row = {"t": DAY.isoformat(), "sf": 1, "o": 8, "h": 8, "l": 8, "c": 8, "v": 1, "a": 8}
+    raw = json.dumps([row]).encode()
+    _, folder, run = _capture(
+        c2_world, tmp_path, monkeypatch, redis_url, write_price=True, raw=raw, expected_exit=1,
+    )
+    assert (run["status"], run["error"]) == ("failed", "suspended_has_no_price_only_bar")
+    stats = run["stats"]
+    assert stats["settled"] == stats["captured"] == 1
+    assert (folder / stats["capture_file"]).read_bytes() == raw
+    with c2_world.engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(daily_bars)) == 0
+        assert _bj_price_counts(conn, GRANT.licence_id, DAY, NOW) == (0, 0)
 
 
 def test_price_only_private_rejections_cover_fixed_failures():
