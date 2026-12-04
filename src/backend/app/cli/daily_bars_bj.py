@@ -34,6 +34,7 @@ from app.ingest.daily_bars_routine import ITEMS, routine
 from app.ingest.daily_bars_schedule import delayed_until
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
+from app.marketdata.bj_price_write import BjPriceRefusedError, upsert_bj_capture_price
 from app.marketdata.daily_bars import _approved_owners
 from app.marketdata.daily_bars_outbox import CallCap, parse_call_cap, valid_grant
 from app.marketdata.daily_bars_recovery import cap_available
@@ -94,6 +95,7 @@ class Totals:
     reserved: int = 0
     settled: int = 0
     captured: int = 0
+    inserted: int = 0
     stop_reason: str = ""
     deferred_reason: str = ""
     retry_at: dt.datetime | None = None
@@ -162,6 +164,7 @@ class _Capture:
     core: IngestCore
     cap: CallCap
     capture_dir: Path
+    write_price: bool = False
 
     def preflight(self, page: Page) -> None:
         self.stops.check()
@@ -313,6 +316,18 @@ class _Capture:
                              captured_sha256=digest)
                 with self.engine.begin() as conn:
                     bj.finish(conn, run_id, stats, received_at, status="partial")
+                if self.write_price:
+                    try:
+                        with self.engine.begin() as conn:
+                            _evidence, written = upsert_bj_capture_price(
+                                conn, run_id, owner=grant.user_id,
+                                licence_id=grant.licence_id, code=page.code,
+                                day=page.start, capture_dir=self.capture_dir,
+                                now=daily_bars._stamp(self.clock),
+                            )
+                        totals.inserted += written.inserted
+                    except BjPriceRefusedError as exc:
+                        raise BjRefusedError(str(exc)) from None
                 totals.settled += 1
                 totals.captured += 1
                 return False
@@ -355,6 +370,8 @@ def main(
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--tag")
     parser.add_argument("--capture-only", type=Path, metavar="DIR")
+    parser.add_argument("--price-only", action="store_true",
+                        help="after a single-code capture, write its four prices via upsert")
     parser.add_argument("--apply", action="store_true")
     totals = Totals()
     try:
@@ -369,6 +386,8 @@ def main(
         if not codes or len(codes) > 20 or len(set(codes)) != len(codes):
             raise BjRefusedError("capture_requires_explicit_codes")
         args.codes = ",".join(codes)
+        if args.price_only and len(codes) != 1:
+            raise BjRefusedError("price_only_requires_single_code")
         try:
             cap = parse_call_cap({"tag": args.tag, "max_calls": args.max_calls})
         except ValueError:
@@ -421,6 +440,7 @@ def main(
             ingest_worker._probe_halt_directory()
         collector = _Capture(
             engine, cfg, clock, stop_paths, grant, core, cap, capture_dir,
+            write_price=args.price_only,
         )
         for page in pages:
             if collector.collect(page, totals):
@@ -431,7 +451,7 @@ def main(
         totals.stop_reason = str(exc)
     except Exception:  # noqa: BLE001 - never expose DB or vendor details
         totals.stop_reason = "daily_bars_bj_failed_no_retry"
-    for key in ("reserved", "settled", "captured", "stop_reason"):
+    for key in ("reserved", "settled", "captured", "inserted", "stop_reason"):
         print(f"{key}={getattr(totals, key)}")
     if totals.deferred_reason:
         print(f"deferred_reason={totals.deferred_reason}")

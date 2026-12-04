@@ -105,3 +105,87 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
     assert not blocked.json()["licence_available"] and blocked.json()["items"] == []
     assert client.get(report_url).json() == archived.json()
     assert archive_hash(pg_engine) == frozen_hash
+
+
+def test_late_market_close_uses_the_historical_requested_pool(
+    pg_engine, backend, make_client, make_settings, monkeypatch,
+):
+    from app.db.tables.licences import user_data_licences
+    from app.db.tables.market import quotes_snapshot, trading_calendar
+    from app.db.tables.ops import ingest_request_log
+    from app.db.tables.users import users
+
+    quote_time = FROZEN.replace(hour=7, minute=0, second=0)
+    request = RECEIVED - dt.timedelta(seconds=2)
+    finish = RECEIVED + dt.timedelta(seconds=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        peer, other = seed_owner(conn)
+        conn.execute(users.update().values(created_at=quote_time, reviewed_at=quote_time))
+        conn.execute(user_data_licences.update().values(created_at=quote_time, status_changed_at=quote_time))
+        # A cooldown recorded after receipt has already expired at viewing time.
+        conn.execute(user_data_licences.update().where(user_data_licences.c.id == licence).values(
+            paused_until=finish + dt.timedelta(minutes=10)))
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        conn.execute(insert(daily_reports).values(user_id=owner, trade_date=DAY, generated_at=FROZEN,
+                     status="partial", body={}, summary={}, gaps=[]))
+        def batch(lic, requester):
+            rid = uuid4()
+            conn.execute(insert(ingest_request_log).values(
+                id=rid, licence_id=lic, requester=requester, requested_at=request, priority="P0",
+                endpoint_key="mairui.ssjy_all", dataset="quotes_snapshot", symbols_count=3,
+                status="done", finished_at=finish,
+                http_status=200,
+            ))
+            return rid
+
+        def quote(rid, lic, code, **overrides):
+            values=dict(code=code, source="mairui", source_licence_id=lic, batch_id=rid, ts=quote_time,
+                        fetched_at=RECEIVED, price=10, volume=100, amount=1000, pct_change=1,
+                        payload={"endpoint":"mairui.ssjy_all","shares_per_unit":"1"})
+            conn.execute(insert(quotes_snapshot).values(values | overrides))
+
+        rid = batch(licence, "market.close")
+        quote(rid, licence, "999991.SH")
+        quote(rid, licence, "999992.BJ", pct_change=-1)
+        quote(batch(other, "market.close"), other, "999993.SZ")
+        quote(batch(licence, "market.intraday"), licence, "999994.SH")
+    identity = SimpleNamespace(user_id=owner)
+    app = backend.main.create_app(make_settings())
+    monkeypatch.setitem(app.dependency_overrides, deps.current_auth, lambda: identity)
+    monkeypatch.setitem(app.dependency_overrides, deps.get_engine, lambda: pg_engine)
+    client = make_client(app=app)
+    url = f"/api/v1/daily-reports/{DAY}/late-market-observation"
+    query = {"generated_at": FROZEN.isoformat(), "viewer_id": str(owner)}
+    digest = archive_hash(pg_engine)
+    response = client.get(url, params=query)
+    assert response.status_code == 200, response.text
+    obs = response.json()
+    assert [obs[k] for k in ("requested","observed","trading","up","flat","down")] == [3,2,2,1,0,1]
+    assert dt.datetime.fromisoformat(obs["first_quote_at"]) == quote_time
+    assert dt.datetime.fromisoformat(obs["fetched_at"]) == RECEIVED
+    assert dt.datetime.fromisoformat(obs["finished_at"]) == finish
+    identity.user_id = peer
+    assert client.get(url, params=query).status_code == 404
+    identity.user_id = owner
+    with pg_engine.begin() as conn:
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
+            dataset="daily_bars"))
+    assert client.get(url, params=query).json() is None
+    midnight = quote_time.replace(hour=16)
+    with pg_engine.begin() as conn:
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
+            dataset="quotes_snapshot", finished_at=midnight + dt.timedelta(seconds=1)))
+        conn.execute(quotes_snapshot.update().where(quotes_snapshot.c.batch_id == rid).values(
+            fetched_at=midnight))
+    assert client.get(url, params=query).json() is None
+    with pg_engine.begin() as conn:
+        conn.execute(quotes_snapshot.update().where(quotes_snapshot.c.batch_id == rid).values(
+            fetched_at=midnight - dt.timedelta(microseconds=1)))
+    confirmed = client.get(url, params=query).json()
+    assert dt.datetime.fromisoformat(confirmed["finished_at"]) == midnight + dt.timedelta(seconds=1)
+    with pg_engine.begin() as conn:
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == rid).values(
+            finished_at=dt.datetime.now(dt.UTC) + dt.timedelta(days=1)))
+    assert client.get(url, params=query).json() is None
+    assert archive_hash(pg_engine) == digest
