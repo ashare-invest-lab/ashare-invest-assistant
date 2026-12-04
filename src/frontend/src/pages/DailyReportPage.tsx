@@ -1,6 +1,7 @@
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
+import { FundFlowObservation } from '../features/daily/FundFlowObservation';
 import { LocalCompare } from '../features/daily/LocalCompare';
 import { LateCloses } from '../features/daily/LateCloses';
 import { IS_MOCK } from '../lib/env';
@@ -335,6 +336,7 @@ function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
       {compareKey && owner && <LateCloses key={'formal' + compareKey} report={r} owner={owner} />}
+      {compareKey && owner && <FundFlowObservation key={'flow' + compareKey} report={r} owner={owner} />}
       {compareKey && <LocalCompare key={compareKey} report={r} />}
       {shown.length ? (
         <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>
