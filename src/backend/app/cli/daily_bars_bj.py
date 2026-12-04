@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import os
 import re
+import stat
 import time
 import uuid
 from dataclasses import dataclass
@@ -70,6 +73,36 @@ class StopPaths:
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> Never:
         raise BjRefusedError("arguments_invalid")
+
+
+def _private_capture_dir(path: Path) -> Path:
+    """Accept only an existing or creatable owner-private directory, never a symlink."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        owner = getattr(os, "getuid", lambda: info.st_uid)()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner:
+            raise BjRefusedError("capture_dir_not_private")
+        if info.st_mode & 0o077:
+            raise BjRefusedError("capture_dir_not_private")
+    else:
+        path.mkdir(parents=True, mode=0o700)
+    return path.resolve(strict=True)
+
+
+def _write_capture(path: Path, raw: bytes) -> str:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(raw)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+    return hashlib.sha256(raw).hexdigest()
 
 
 @dataclass
@@ -155,6 +188,7 @@ class _Collector:
     core: IngestCore
     cap: CallCap
     unit_evidence: BjVolumeConfirmation | None
+    capture_dir: Path | None = None
 
     def preflight(self, page: Page) -> None:
         self.stops.check()
@@ -194,7 +228,7 @@ class _Collector:
                     "higher_priority_pending", until=now + dt.timedelta(seconds=1),
                 )
         self.stops.check()
-        if not daily_bar_write_allowed(page.code):
+        if self.capture_dir is None and not daily_bar_write_allowed(page.code):
             raise BjRefusedError("bj_write_gate_closed")
 
     def check_budget(self, conn: Connection) -> None:
@@ -238,7 +272,12 @@ class _Collector:
                     self.stops.check()
 
                 response_text: str | None = None
+                raw_response: bytes | None = None
                 licence = grant.licence_id
+
+                def observe_raw(raw: bytes) -> None:
+                    nonlocal raw_response
+                    raw_response = raw
 
                 def observe(body: object) -> None:
                     nonlocal received_at, response_text
@@ -264,7 +303,9 @@ class _Collector:
                         halt=self.stops.shared,
                         query=daily_bars.history_query(page.start, page.end),
                         decimal=True, preflight=lambda: self.preflight(page),
-                        before_send=before_send, on_response=observe, persist_network_backoff=True,
+                        before_send=before_send, on_response=observe,
+                        on_raw_response=observe_raw if self.capture_dir is not None else None,
+                        persist_network_backoff=True,
                     )
                 finally:
                     secret = ""
@@ -291,6 +332,24 @@ class _Collector:
                             ).returning(raw_payloads.c.id)
                         ).scalar_one()
                     stats["raw_payload_id"] = str(raw_id)
+                if self.capture_dir is not None:
+                    if (
+                        raw_response is None or received_at is None
+                        or result.status != 200 or result.signal != Signal.OK
+                        or not isinstance(result.body, list)
+                    ):
+                        raise BjRefusedError("bj_response_evidence_unavailable")
+                    if redaction.search(raw_response.decode("utf-8", errors="replace")):
+                        raise BjRefusedError("bj_capture_echo_rejected")
+                    name = f"{page.code}.{page.adjust}.{page.start}-{page.end}.bytes"
+                    target = self.capture_dir / name
+                    digest = _write_capture(target, raw_response)
+                    stats.update(captured=1, capture_only=True, capture_file=name,
+                                 captured_sha256=digest)
+                    with self.engine.begin() as conn:
+                        bj.finish(conn, run_id, stats, received_at, status="partial")
+                    totals.settled += 1
+                    return False
                 return self.store(page, run_id, stats, result, received_at, totals)
 
         except egress.EgressDenied as exc:
@@ -393,6 +452,8 @@ def main(
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--tag")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--capture-only", type=Path, metavar="DIR",
+                        help="capture raw HTTP response bytes without market/projection writes")
     parser.add_argument("--unit-evidence", type=Path, metavar="DIR",
                         help="directory containing the reviewed JSON and TDX .day files")
     totals = Totals()
@@ -400,13 +461,30 @@ def main(
     try:
         args = parser.parse_args(argv)
         cap = None
-        if args.apply or args.max_calls is not None or args.tag is not None:
+        if args.apply and args.capture_only is not None:
+            raise BjRefusedError("capture_and_apply_are_exclusive")
+        if args.capture_only is not None and args.unit_evidence is not None:
+            raise BjRefusedError("capture_and_unit_evidence_are_exclusive")
+        if args.capture_only is not None:
+            codes = (
+                [] if args.codes is None
+                else [c.strip() for c in args.codes.split(",") if c.strip()]
+            )
+            if not codes or len(codes) > 20 or len(set(codes)) != len(codes):
+                raise BjRefusedError("capture_requires_explicit_codes")
+            args.codes = ",".join(codes)
+        if (
+            args.apply or args.capture_only is not None
+            or args.max_calls is not None or args.tag is not None
+        ):
             try:
                 cap = parse_call_cap({"tag": args.tag, "max_calls": args.max_calls})
             except ValueError:
                 raise BjRefusedError("tag_and_max_calls_required") from None
             if cap["max_calls"] > daily_bars.DAILY_BARS_BACKFILL_BATCH_LIMIT:
                 raise BjRefusedError("max_calls_invalid")
+            if args.capture_only is not None and cap["max_calls"] > 20:
+                raise BjRefusedError("capture_cap_exceeds_twenty")
         if args.page_days < 1:
             raise BjRefusedError("page_days_invalid")
         now = daily_bars._stamp(clock)
@@ -419,6 +497,8 @@ def main(
             raise BjRefusedError("date_range_invalid") from None
         if not start <= end <= local.date():
             raise BjRefusedError("date_range_invalid")
+        if args.capture_only is not None and start != end:
+            raise BjRefusedError("capture_requires_single_date")
         if end == local.date() and local.time() < FINAL_CUTOFF:
             raise BjRefusedError("trade_date_not_final")
         cfg = settings if settings is not None else Settings(_env_file=None)
@@ -434,12 +514,18 @@ def main(
             days = bj.open_days(conn, start, end)
             grant = _grant(conn, now)
             pages = _plan(conn, days, args, grant, now)
+        if args.capture_only is not None:
+            args.capture_only = _private_capture_dir(args.capture_only)
         unit_evidence = None
         if args.apply and args.unit_evidence is not None:
             unit_evidence = confirm_reviewed_bj_volume(args.unit_evidence, REVIEWED_MANIFEST)
+        if args.capture_only is not None:
+            pages = [page for page in pages if page.adjust == "n"]
+            if len(pages) > 20:
+                raise BjRefusedError("capture_too_many_pages")
         gate_closed = {page.code for page in pages if not daily_bar_write_allowed(page.code)}
         print(f"bj_write_gate={'closed' if gate_closed else 'open'}")
-        if not args.apply:
+        if not args.apply and args.capture_only is None:
             print(f"grant={'available' if grant is not None else 'unavailable'}")
             print("dry-run sent=0")
             return 0
@@ -447,7 +533,7 @@ def main(
             raise BjRefusedError("data_licence_unavailable")
         if cfg.daily_bars_source != "mairui":
             raise BjRefusedError("daily_bars_source_off")
-        if gate_closed:
+        if gate_closed and args.capture_only is None:
             totals.blocked = sum(len(page.days) for page in pages if page.code in gate_closed)
             raise BjRefusedError("bj_write_gate_closed")
         stop_paths = stops or StopPaths()
@@ -456,7 +542,9 @@ def main(
         )
         if production:
             ingest_worker._probe_halt_directory()
-        collector = _Collector(engine, cfg, clock, stop_paths, grant, core, cap, unit_evidence)
+        collector = _Collector(
+            engine, cfg, clock, stop_paths, grant, core, cap, unit_evidence, args.capture_only,
+        )
         suppressed: tuple[str, daily_bars.BjAdjustment, dt.date] | None = None
         for page in pages:
             segment = (page.code, page.adjust, page.segment_end)

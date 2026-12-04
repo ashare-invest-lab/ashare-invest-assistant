@@ -92,6 +92,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_auto_backfill.py", "group": "serial_pg", "keywords": ["world->pg_url", "fake transport and clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_first_batch_cap.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fictional watchlist and counted transport"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_bj.py", "group": "serial_pg", "keywords": ["disposable PG", "Redis pause key", "counted fake wire"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_bj_capture_1731.py", "group": "serial_pg", "keywords": ["disposable PG", "Redis pause key", "synthetic fake wire", "capture-only"], "unverified": false}
   - {"file": "tests/backend/unit/test_egress_shared_limiter_pg.py", "group": "serial_pg", "keywords": ["isolated PG and Redis", "multiprocessing spawn", "clock and counted fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_halt_clear_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "halt_clear", "isolated one-shot PG", "禁止容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed.py", "group": "parallel", "keywords": ["argument validation", "Mock Connection"], "unverified": false}
