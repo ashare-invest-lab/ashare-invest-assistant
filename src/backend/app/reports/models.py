@@ -196,6 +196,22 @@ class VerifiedDailyAmount(Model):
     verified_at: dt.datetime
 
 
+class LateMarketObservation(Model):
+    trade_date: dt.date
+    source: str
+    scope: str
+    first_quote_at: dt.datetime
+    last_quote_at: dt.datetime
+    fetched_at: dt.datetime
+    finished_at: dt.datetime
+    requested: int
+    observed: int
+    trading: int
+    up: int | None
+    flat: int | None
+    down: int | None
+
+
 class LateCloses(Model):
     checked_at: dt.datetime
     licence_available: bool
