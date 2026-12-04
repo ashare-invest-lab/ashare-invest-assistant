@@ -177,8 +177,9 @@ def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
 
     with engine.begin() as conn, pytest.raises(ValueError, match="index_revision_timestamp_conflict"):
         write(conn, Decimal(40), restored, batch_id=BATCH, receipt_batch_id=BATCH)
+    # An absolute target: "-1" names whichever step sits on top of the checkout's head.
     with pytest.raises(RuntimeError, match="retained mairui_index history"):
-        command.downgrade(config, "-1")
+        command.downgrade(config, "0054")
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
 
@@ -253,12 +254,13 @@ def test_writer_rejects_naive_time_and_unverified_identity(db) -> None:
 
 def test_empty_migration_downgrade_and_upgrade(db) -> None:
     engine, config = db
-    command.downgrade(config, "-1")
+    command.downgrade(config, "0054")
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is None
-    command.upgrade(config, "head")
+    command.upgrade(config, "0055")
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+    command.upgrade(config, "head")
 
 
 def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_path) -> None:
