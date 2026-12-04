@@ -276,6 +276,7 @@ def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -323,6 +324,8 @@ def _https_get(
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
+        if on_raw_response is not None:
+            on_raw_response(payload)
         try:
             body = json.loads(
                 payload, parse_float=Decimal if decimal else float,
@@ -673,6 +676,7 @@ def mairui_get(
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
@@ -693,6 +697,13 @@ def mairui_get(
                 on_response(body)
             except Exception:  # noqa: BLE001 - observer failures must not change settlement
                 logging.getLogger(__name__).warning("Mairui response observer failed")
+
+    def observe_raw_response(raw: bytes) -> None:
+        if on_raw_response is not None:
+            try:
+                on_raw_response(raw)
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui raw response observer failed")
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
@@ -833,6 +844,9 @@ def mairui_get(
                     status_code, body = transport(
                         path, secret, query, decimal=decimal, at_wire=at_wire,
                         on_response=None if on_response is None else observe_response,
+                        on_raw_response=(
+                            None if on_raw_response is None else observe_raw_response
+                        ),
                     )
                 else:
                     at_wire()

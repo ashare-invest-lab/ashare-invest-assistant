@@ -28,6 +28,7 @@ TAG = "d1-1130"
 APPROVAL_FIELDS = ("approved_scope", "frozen_targets", "approved_on", "max_calls")
 SCOPE_CHANGED = "daily_bars_recovery_scope_changed"
 CAP_EXCEEDED = "daily_bars_recovery_cap_exceeded"
+BJ_HISTORY_STEP = "daily_bars.bj_history"
 UNFILLABLE_REASONS = {
     "suspension_unverified": "suspension_row_exists_unverified",
     "business_row_unreadable": "business_row_unreadable",

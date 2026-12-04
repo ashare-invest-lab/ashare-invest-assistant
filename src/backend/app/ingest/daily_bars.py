@@ -66,6 +66,10 @@ KIND = "mairui_daily_bars"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 CALL_CAP_REACHED = "daily_bars_call_cap_reached"
 SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+BJ_ROUTE = "/bj/history/{code}/d/{adjust}/"
+BjAdjustment = Literal["n", "b"]
+BJ_ADJUSTMENTS: tuple[BjAdjustment, ...] = ("n", "b")
+BJ_STORAGE_ADJUSTMENT = {"n": "none", "b": "hfq"}
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -95,7 +99,23 @@ class DailyBarsBudget:
     cap: int | None = None
 
 
+class OldBjCodeError(DailyHaltError):
+    """A historical BJ identity that is deliberately excluded from requests."""
+
+
+def bj_history_path(code: str, adjust: BjAdjustment = "n") -> str:
+    if not re.fullmatch(r"[0-9]{6}\.BJ", code):
+        raise DailyHaltError("bj_code_invalid")
+    if code.startswith(("43", "83", "87")):
+        raise OldBjCodeError("bj_old_code_not_requested")
+    if not code.startswith("920") or adjust not in BJ_ADJUSTMENTS:
+        raise DailyHaltError("bj_code_invalid")
+    return BJ_ROUTE.format(code=code, adjust=adjust)
+
+
 def history_path(code: str) -> str:
+    if isinstance(code, str) and code.endswith(".BJ"):
+        return bj_history_path(code)
     if isinstance(code, str) and SH_SZ_CODE.fullmatch(code):
         try:
             if market_of(code[:6]) == code[-2:]:
@@ -154,7 +174,9 @@ def history_query(start: dt.date, end: dt.date) -> str:
     return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
 
 
-def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | BarGap:
+def _history_row(
+    code: str, day: dt.date, row: dict[str, object], *, adj_type: str = "none",
+) -> DailyBar | BarGap:
     for key in ("code", "dm", "symbol", "secu_code", "security"):
         identity = str(row.get(key, "")).upper().replace(" ", "")
         if identity and identity not in (code, code[:6], code.replace(".", "")):
@@ -191,10 +213,12 @@ def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | 
         shares = Decimal((sign, digits, exponent + 2))
         if shares < 0 or shares != shares.to_integral_value():
             raise ValueError
-    return DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
+    return DailyBar(code, day, adj_type, open_, high, low, close, pc, shares, amount, suspended)
 
 
-def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
+def parse_history(
+    code: str, start: dt.date, end: dt.date, body: object, *, adj_type: str = "none",
+) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
     seen: set[dt.date] = set()
@@ -211,7 +235,7 @@ def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> Dail
                 if day in seen:
                     raise ValueError
                 seen.add(day)
-                parsed = _history_row(code, day, row)
+                parsed = _history_row(code, day, row, adj_type=adj_type)
             except (ValueError, ArithmeticError):
                 if in_window:
                     raise
