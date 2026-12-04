@@ -740,6 +740,8 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "empty_jobs", "stale", "conditional", "revoked", "changed_during_check", "skipped_step",
     "unrelated", "step_late", "reversed_clock", "docs", "future_sign", "moved",
     "old_scan", "scan_before_move", "move_unlinked", "old_still_running", "ambiguous_move",
+    "ci_partial_steps", "ci_failed_job", "ci_unfinished_job", "ci_missing_core",
+    "ci_wrong_head", "ci_wrong_attempt", "scan_partial_steps",
 ])
 def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
     require_tools()
@@ -824,6 +826,8 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
     ]
     if case == "skipped_step":
         range_jobs["jobs"][0]["steps"][1]["conclusion"] = "skipped"
+    if case == "scan_partial_steps":
+        range_jobs["jobs"][0]["steps"][1]["completed_at"] = None
     if case == "skipped_scan":
         range_jobs["jobs"][0]["conclusion"] = "skipped"
     if case == "no_scan_job":
@@ -838,6 +842,23 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
                 "contract (doc check, code namespaces, schemathesis)",
                 "migrations (alembic up/down/up)")
     checks = [dict(jobs(ci, name)["jobs"][0], id=i + 1) for i, name in enumerate(required)]
+    if case == "ci_partial_steps":
+        checks[1]["steps"] = [
+            {"name": "test", "status": "in_progress", "conclusion": None,
+             "started_at": stamp(4), "completed_at": None},
+            {"name": "cleanup", "status": "pending", "conclusion": None,
+             "started_at": None, "completed_at": None},
+        ]
+    if case == "ci_failed_job":
+        checks[1]["conclusion"] = "failure"
+    if case == "ci_unfinished_job":
+        checks[1].update(status="in_progress", conclusion=None)
+    if case == "ci_missing_core":
+        checks.pop()
+    if case == "ci_wrong_head":
+        checks[1]["head_sha"] = HEAD_13
+    if case == "ci_wrong_attempt":
+        checks[1]["run_attempt"] = 2
     if case == "unrelated":
         checks.append(dict(checks[0], name="unrelated", id=91))
         for job in checks[:-1]:
@@ -891,7 +912,7 @@ esac
            "HEAD": HEAD_12, "CASE": case, "FIXTURE": str(tmp_path),
            "PATH": str(tmp_path) + ":" + os.environ["PATH"]}
     result = run(["bash", str(MERGE_APPROVED), "12"], env)
-    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved"}:
+    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
         assert result.returncode != 0 and not result.stdout
