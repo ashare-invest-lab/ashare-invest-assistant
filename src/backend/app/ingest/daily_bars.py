@@ -114,8 +114,6 @@ def bj_history_path(code: str, adjust: BjAdjustment = "n") -> str:
 
 
 def history_path(code: str) -> str:
-    if isinstance(code, str) and code.endswith(".BJ"):
-        return bj_history_path(code)
     if isinstance(code, str) and SH_SZ_CODE.fullmatch(code):
         try:
             if market_of(code[:6]) == code[-2:]:
@@ -174,9 +172,7 @@ def history_query(start: dt.date, end: dt.date) -> str:
     return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
 
 
-def _history_row(
-    code: str, day: dt.date, row: dict[str, object], *, adj_type: str = "none",
-) -> DailyBar | BarGap:
+def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | BarGap:
     for key in ("code", "dm", "symbol", "secu_code", "security"):
         identity = str(row.get(key, "")).upper().replace(" ", "")
         if identity and identity not in (code, code[:6], code.replace(".", "")):
@@ -213,12 +209,10 @@ def _history_row(
         shares = Decimal((sign, digits, exponent + 2))
         if shares < 0 or shares != shares.to_integral_value():
             raise ValueError
-    return DailyBar(code, day, adj_type, open_, high, low, close, pc, shares, amount, suspended)
+    return DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
 
 
-def parse_history(
-    code: str, start: dt.date, end: dt.date, body: object, *, adj_type: str = "none",
-) -> DailyBarsResult:
+def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
     seen: set[dt.date] = set()
@@ -235,7 +229,7 @@ def parse_history(
                 if day in seen:
                     raise ValueError
                 seen.add(day)
-                parsed = _history_row(code, day, row, adj_type=adj_type)
+                parsed = _history_row(code, day, row)
             except (ValueError, ArithmeticError):
                 if in_window:
                     raise

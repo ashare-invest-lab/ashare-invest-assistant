@@ -11,13 +11,12 @@ from dataclasses import dataclass
 from sqlalchemy import Connection, case, delete, func, insert, select, update
 
 from app.db.tables.market import (
-    daily_bars,
     securities,
     security_listing_status_history,
     trading_calendar,
 )
 from app.db.tables.realtime import pipeline_runs
-from app.ingest.daily_bars import BJ_STORAGE_ADJUSTMENT, BjAdjustment
+from app.ingest.daily_bars import BjAdjustment
 from app.ingest.daily_bars_plan import segments
 from app.marketdata.daily_bars_outbox import CallCap
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP

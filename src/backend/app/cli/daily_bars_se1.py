@@ -455,8 +455,6 @@ def main(
         if len(args.code) != 1:
             raise ValueError
         code = args.code[0]
-        if not daily_bars.SH_SZ_CODE.fullmatch(code):
-            raise ValueError
         daily_bars.history_path(code)
         day = dt.date.fromisoformat(args.trade_date)
         if day.isoformat() != args.trade_date:
