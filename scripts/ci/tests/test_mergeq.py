@@ -53,6 +53,7 @@ case "$*" in
     if [[ " ${{FAKE_MERGE_FAIL_PRS:-}} " == *" $3 "* ]]; then echo boom >&2; exit 7; fi
     printf '{{}}\\n'
     ;;
+  "api repos/"*"/actions/workflows/ci.yml/runs?"*) echo "${{FAKE_PR_CI_HISTORY:-$empty_object}}" ;;
   *"api repos/"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
   "run list "*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed %s\\n' "${{FAKE_MAIN_CI:-success}}" ;;
   "pr list "*)
@@ -564,6 +565,70 @@ def test_cancelled_check_requires_success_with_same_name(tmp_path: Path, has_suc
     else:
         assert "#12 跳过：CI未全绿" in log and "MERGED" not in log
         assert "pr merge " not in (rt / "gh-calls").read_text()
+
+
+@pytest.mark.parametrize("case", [
+    "superseded", "current_failure", "failed_run", "wrong_head", "wrong_pr",
+    "wrong_workflow", "wrong_url", "missing_url", "missing_time", "incomplete_index",
+    "other_failure", "same_cancelled_run", "newest_cancelled", "gate_refuses",
+])
+def test_failed_ci_summary_from_cancelled_run(tmp_path: Path, case: str) -> None:
+    require_tools()
+    run_url = "https://github.com/test/example/actions/runs"
+    old = {
+        "__typename": "CheckRun", "workflowName": "ci", "name": "main-pr-ci-complete",
+        "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": f"{run_url}/11/job/101",
+        "startedAt": "2026-01-01T01:00:00Z", "completedAt": "2026-01-01T01:01:00Z",
+    }
+    current = {
+        **old, "conclusion": "SUCCESS", "detailsUrl": f"{run_url}/12/job/102",
+        "startedAt": "2026-01-01T01:02:00Z", "completedAt": "2026-01-01T01:03:00Z",
+    }
+    cancelled_run = {
+        "id": 11, "event": "pull_request", "status": "completed", "conclusion": "cancelled",
+        "path": ".github/workflows/ci.yml", "head_sha": HEAD_12,
+        "created_at": old["startedAt"], "run_attempt": 1, "updated_at": old["completedAt"],
+        "repository": {"full_name": "test/example"}, "head_repository": {"full_name": "test/example"},
+        "pull_requests": [{"number": 12, "head": {"sha": HEAD_12}, "base": {"ref": "main"}}],
+    }
+    checks = [old, current]
+    latest_run = {**cancelled_run, "id": 12, "conclusion": "success",
+                  "created_at": current["startedAt"], "updated_at": current["completedAt"]}
+    index = {"total_count": 2, "workflow_runs": [latest_run, cancelled_run]}
+    if case == "current_failure":
+        current["startedAt"] = old["startedAt"]
+    elif case == "failed_run":
+        cancelled_run["conclusion"] = "failure"
+    elif case == "wrong_head":
+        cancelled_run["head_sha"] = HEAD_13
+    elif case == "wrong_pr":
+        cancelled_run["pull_requests"][0]["number"] = 13
+    elif case == "wrong_workflow":
+        cancelled_run["path"] = ".github/workflows/other.yml"
+    elif case == "wrong_url":
+        old["detailsUrl"] = "https://github.com/test/other/actions/runs/11/job/101"
+    elif case == "missing_url":
+        old.pop("detailsUrl")
+    elif case == "missing_time":
+        old.pop("completedAt")
+    elif case == "incomplete_index":
+        index["total_count"] += 1
+    elif case == "other_failure":
+        checks.append({**old, "name": "other"})
+    elif case == "same_cancelled_run":
+        current["detailsUrl"] = f"{run_url}/11/job/103"
+    elif case == "newest_cancelled":
+        latest_run["conclusion"] = "cancelled"
+
+    result, rt = run_merge_case(
+        tmp_path, FAKE_STATUS_CHECK_ROLLUP=json.dumps(checks), FAKE_PR_CI_HISTORY=json.dumps(index),
+        FAKE_GATE_REJECT_PR="12" if case == "gate_refuses" else "",
+    )
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert ("pr merge 12 " in calls) == (case == "superseded")
+    if case == "gate_refuses":
+        assert "合并门禁拒绝" in (rt / "mergeq.log").read_text()
 
 
 def test_cancelled_unexpanded_matrix_check_is_ignored(tmp_path: Path) -> None:
