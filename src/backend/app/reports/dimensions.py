@@ -25,6 +25,7 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
+from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.replay.baseline import VERSION
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
@@ -84,7 +85,7 @@ def _daily_amount_basis(
     amount: Decimal,
 ) -> tuple[bool, dict[str, str]]:
     """Bind an owned frame observation to its normalized source row at generation."""
-    from app.marketdata.daily_snapshot import active_licence_id
+    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
 
     bar = daily_bars.c
     active = active_licence_id(conn, owner, now)
@@ -110,12 +111,20 @@ def _daily_amount_basis(
     if source != "mairui":
         return source == "fake", {}
     # This identifies the normalized observation used for display (daily-bars-source §1).
-    return True, {
+    basis = {
         "source": source,
         "field": "market.daily_bars.amount",
         "trade_date": day.isoformat(),
         "first_seen_at": seen.isoformat(),
     }
+    if active is not None and amount.is_finite() and amount >= 0:
+        cutoff = report_bar_cutoff(day, now)
+        scope = load_amount_unit(cutoff)
+        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen, as_of=cutoff)
+        if proof is not None:
+            basis.update(proof.unit.basis())
+            basis["receipt_completed_at"] = proof.completed_at.isoformat()
+    return True, basis
 
 
 def load_inputs(
@@ -334,6 +343,7 @@ def collect(
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
     for key in GROUPS[dimension]:
         basis: dict[str, Any] = {}
+        amount_verified = False
         if key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
             if data["frame_error"]:
                 raise ValueError("daily_frame_invalid")
@@ -352,9 +362,10 @@ def collect(
                 basis = data["amount_basis"]
                 unit = data["raw"]["amount_unit"]
                 at = instant(basis["first_seen_at"])
-            # F19's observation identifies the amount, but carries no endpoint-,
-            # market- and version-scoped verification of the upstream unit.
-            if key != "f.rsi14" and value is not None:
+            amount_verified = key == "f.amount" and "unit_verified_at" in basis
+            if amount_verified:
+                unit = "CNY"
+            if key != "f.rsi14" and value is not None and not amount_verified:
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
@@ -367,13 +378,14 @@ def collect(
                 key=key,
                 value=None if value is None else str(value),
                 unit=unit,
-                provider=DataProvider.SYSTEM,
+                provider=DataProvider.MAIRUI if amount_verified else DataProvider.SYSTEM,
                 endpoint="reports:cached-facts:" + code,
                 data_as_of=at or assessment,
                 fetched_at=at or assessment,
-                epistemic_type=EpistemicType.ESTIMATE
-                if value is not None
-                else EpistemicType.HYPOTHESIS,
+                epistemic_type=(
+                    EpistemicType.FACT if amount_verified else
+                    EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
+                ),
             ).model_dump(mode="json")
         )
         refs.append(

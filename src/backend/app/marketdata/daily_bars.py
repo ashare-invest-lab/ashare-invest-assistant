@@ -453,6 +453,7 @@ def upsert_daily_bars(
     hfq_bar: DailyBar | None = None,
     index_projection: IndexDailyProjection | None = None,
     withdraw_local: bool = False,
+    price_only: bool = False,
 ) -> UpsertStats:
     """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
@@ -468,6 +469,20 @@ def upsert_daily_bars(
         raise ValueError("source is required")
     if not isinstance(source, str):
         raise TypeError("source must be a non-empty str")
+    if price_only and (
+        source != "mairui" or result is None or fetched_at is None
+        or reconcile_sink is not None or local_reference_only
+        or source_licence_update is not None or hfq_bar is not None
+        or index_projection is not None or withdraw_local
+    ):
+        raise ValueError("price_only_is_exclusive")
+    if price_only and any(
+        not bar.code.endswith(".BJ") or bar.adj_type != "none"
+        or bar.volume is not None or bar.amount is not None
+        or bar.open is None or bar.high is None or bar.low is None or bar.close is None
+        for bar in (result.bars if result is not None else ())
+    ):
+        raise ValueError("price_only_requires_bj_ohlc_without_volume")
     if licence_id is not None and not isinstance(licence_id, uuid.UUID):
         raise TypeError("licence_id must be uuid.UUID or None")
 
@@ -673,14 +688,17 @@ def upsert_daily_bars(
     if not result.bars:
         return UpsertStats(inserted=0, unchanged=0, conflicts=0, issues=())
 
-    writable = [bar for bar in result.bars if daily_bar_write_allowed(bar.code)]
-    blocked_bj = len(result.bars) - len(writable)
+    writable = (
+        list(result.bars) if price_only
+        else [bar for bar in result.bars if daily_bar_write_allowed(bar.code)]
+    )
+    blocked_bj = 0 if price_only else len(result.bars) - len(writable)
     if blocked_bj:
         issues.append("blocked_bj_unconfirmed")
     ordered = sorted(writable, key=lambda bar: (bar.code, bar.trade_date, bar.adj_type))
     for offset in range(0, len(ordered), UPSERT_BATCH_ROWS):
         chunk = ordered[offset : offset + UPSERT_BATCH_ROWS]
-        if any(not daily_bar_write_allowed(bar.code) for bar in chunk):
+        if not price_only and any(not daily_bar_write_allowed(bar.code) for bar in chunk):
             raise ValueError("bj_offline_volume_units_unconfirmed")
         payloads = [
             {
@@ -743,7 +761,7 @@ def upsert_daily_bars(
                         "trade_date": bar.trade_date.isoformat(),
                         "adj_type": bar.adj_type,
                     }
-                    if not daily_bar_write_allowed(bar.code):
+                    if not price_only and not daily_bar_write_allowed(bar.code):
                         raise ValueError("bj_offline_volume_units_unconfirmed")
                     changed = conn.execute(
                         update(daily_bars)

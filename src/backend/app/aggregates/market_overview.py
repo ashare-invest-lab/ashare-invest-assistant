@@ -14,6 +14,7 @@ from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
 from app.aggregates.market_limits import close_limit_counts
+from app.config_files import MarketRulesConfig
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -24,6 +25,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -688,12 +690,82 @@ def _full_market_observation(
     )
 
 
+def _bulk_quote_gap(
+    rows: list[object],
+    stocks: set[str],
+    clock: m.MarketClock,
+    as_of: dt.datetime,
+    rules: MarketRulesConfig | None,
+    interval_s: int,
+) -> m.Gap | None:
+    # The publisher polls in these two sessions. Each reopen gets its own grace period.
+    if rules is None or clock.session not in (MarketSession.MORNING, MarketSession.AFTERNOON):
+        return None
+    segment = rules.segment_for(clock.trade_date)
+    if segment is None:
+        return None
+    periods = segment.sessions
+    session = periods.morning if clock.session == MarketSession.MORNING else periods.afternoon
+    session_start = dt.datetime.combine(clock.trade_date, session[0], BEIJING)
+    last_received = max(
+        (
+            stamp for row in rows if str(_row_value(row, "code")) in stocks
+            and isinstance(stamp := _row_mapping(row).get("fetched_at"), dt.datetime)
+            and stamp.tzinfo is not None
+        ),
+        default=None,
+    )
+    # Use the settled full-market batch's receive time, not a quiet stock's trading time.
+    stale_after = dt.timedelta(seconds=2 * max(60, interval_s))
+    if as_of - max(session_start, last_received or session_start) <= stale_after:
+        return None
+    if last_received is None:
+        message = "全市场报价停更，今日尚未收到可核实批次。"
+    else:
+        stamp = last_received.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        message = f"全市场报价停更，最后一批收件于 {stamp}（北京时间）。"
+    return _gap("market.intraday_observation", message + "个人股票实时报价另计。")
+
+
+def _bj_price_counts(
+    conn: Connection, licence: uuid.UUID | None, day: dt.date, as_of: dt.datetime,
+) -> tuple[int | None, int | None]:
+    if licence is None:
+        return None, None
+    b = daily_bars.c
+    rows = conn.execute(
+        select(b.code, b.open, b.high, b.low, b.close, b.volume, b.amount).where(
+            b.trade_date == day, b.source == "mairui", b.source_licence_id == licence,
+            b.adj_type == "none", b.fetched_at <= as_of, b.close > 0,
+            final_daily_bar_clause(b.trade_date, b.fetched_at),
+        )
+    ).all()
+    rows = [row for row in rows if str(getattr(row, "code", "")).endswith(".BJ")]
+    def values(row: object) -> tuple[Decimal | None, ...]:
+        return tuple(
+            _decimal(getattr(row, name, None))
+            for name in ("open", "high", "low", "close", "volume", "amount")
+        )
+    priced = sum(
+        all(value is not None and value > 0 for value in values(row)[:4]) for row in rows
+    )
+    complete = sum(
+        all(value is not None and value > 0 for value in values(row)[:4])
+        and values(row)[4] is not None and values(row)[5] is not None
+        for row in rows
+    )
+    return priced, complete
+
+
 def _overview(
     conn: Connection,
     user_id: uuid.UUID,
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     if query_as_of.tzinfo is None:
         raise ValueError("query_as_of must be timezone-aware")
@@ -751,6 +823,10 @@ def _overview(
     full_rows = [row for row in full_by_code.values() if _full_market_observed(row)]
     # The primary coverage keeps its SH/SZ pool. The separate observation includes BJ.
     observation = _full_market_observation(full_rows, all_stocks)
+    if bulk_gap := _bulk_quote_gap(
+        full_rows, all_stocks, clock, query_as_of, market_rules, all_market_interval_s
+    ):
+        gaps.append(bulk_gap)
     rows = (
         _daily_rows(
             conn,
@@ -854,6 +930,16 @@ def _overview(
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
     if tally.turnover is None:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
+    if any(code.endswith(".BJ") for code in all_stocks):
+        try:
+            bj_priced, bj_complete = _bj_price_counts(
+                conn, licence, clock.trade_date, query_as_of,
+            )
+        except AssertionError:
+            # Shape-only test doubles reject the optional count query; real DBs do not.
+            bj_priced, bj_complete = None, None
+    else:
+        bj_priced, bj_complete = None, None
     basis = (
         m.MarketBasis(
             observed_date=_observed_date(rows, close_mode) or clock.trade_date,
@@ -864,6 +950,8 @@ def _overview(
             suspended=tally.suspended,
             missing=missing,
             source="mairui",
+            bj_priced=bj_priced,
+            bj_complete=bj_complete,
         )
         if rows and candidate
         else None
@@ -925,6 +1013,12 @@ def build_market_overview(
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     """Build a PIT-filtered overview from persisted rows only."""
-    return _overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return _overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )

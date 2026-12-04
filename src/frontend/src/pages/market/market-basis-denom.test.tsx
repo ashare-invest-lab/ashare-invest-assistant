@@ -30,6 +30,11 @@ describe('MarketBasis 覆盖率', () => {
     expect(panel).toHaveTextContent('缺失家数：0');
   });
 
+  it('分列北交所有价与整根齐备家数', () => {
+    const panel = renderPanel({ bj_priced: 3, bj_complete: 1 });
+    expect(panel).toHaveTextContent('北交所有价 3 只 · 整根齐备 1 只');
+  });
+
   it('收盘停牌数缺失时显示占位符', () => {
     const panel = renderPanel({ suspended: null });
     expect(panel).toHaveTextContent('收盘已核实比例（含停牌）：—');

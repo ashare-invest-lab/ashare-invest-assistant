@@ -41,6 +41,7 @@ export function MarketBasis({ m }: { m: MarketOverview }) {
         <div>资格池家数：{b.eligible ?? '—'} · 已观察家数：{b.observed ?? '—'} · 成交家数：{b.trading ?? '—'} · 停牌家数：{b.suspended ?? '—'} · 缺失家数：{b.missing ?? '—'}</div>
         <div>{ownValue(snapshotLabels, b.mode ?? '', '快照覆盖率')}：{snapshotPercentage(b)}</div>
         {b.mode === 'close' && <div className="muted">有效收盘覆盖率：—（缺少分交易所统计）</div>}
+        {b.mode === 'close' && (b.bj_priced != null || b.bj_complete != null) && <div className="muted">北交所有价 {b.bj_priced ?? '—'} 只 · 整根齐备 {b.bj_complete ?? '—'} 只</div>}
       </>}
     </section>
   );

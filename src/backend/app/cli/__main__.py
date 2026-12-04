@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli minute-bars-backfill --code <######.SH|######.SZ> "
             "--date YYYY-MM-DD [--apply --max-calls N [--licence-id UUID]]\n"
             "      python -m app.cli daily-bars-bj --start YYYY-MM-DD --end YYYY-MM-DD "
-            "--codes LIST --tag TAG --max-calls N --capture-only DIR\n"
+            "--codes CODE --tag TAG --max-calls N --capture-only DIR [--price-only]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
             "      python -m app.cli daily-bars-gaps [--days X] [--format json|md|both]\n"

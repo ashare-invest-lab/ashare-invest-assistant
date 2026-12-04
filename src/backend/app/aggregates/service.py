@@ -16,6 +16,7 @@ from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
+from app.config_files import MarketRulesConfig
 from app.db.tables.accounts import accounts
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
@@ -63,6 +64,9 @@ def market(
     clock: m.MarketClock | None = None,
     query_as_of: dt.datetime | None = None,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> m.MarketOverview | MarketOverview:
     if isinstance(conn, m.MarketClock):
         return m.MarketOverview(
@@ -79,7 +83,10 @@ def market(
         )
     if user_id is None or clock is None or query_as_of is None:
         raise TypeError("market requires conn, user_id, clock and query_as_of")
-    return build_market_overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return build_market_overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )
 
 
 def terminal(
