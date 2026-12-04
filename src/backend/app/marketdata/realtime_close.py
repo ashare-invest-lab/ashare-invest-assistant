@@ -192,7 +192,8 @@ def request_market(
         same_day = c.requested_at >= day_start
         # A partial 200 consumes its observation slot. A later snapshot has a new time.
         incomplete_intraday = (
-            c.requester.is_not_distinct_from("market.intraday")
+            c.licence_id.is_not_distinct_from(licence)
+            & c.requester.is_not_distinct_from("market.intraday")
             & c.http_status.is_not_distinct_from(200)
             & c.mairui_code.is_not_distinct_from("incomplete_response")
         )
