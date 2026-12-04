@@ -686,6 +686,7 @@ def process(
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
             cutoff = _cutoff(item)
+            exempt_parent = None
             with engine.begin() as conn:
                 current = conn.execute(select(outbox).where(outbox.c.id == item_id)
                                        .with_for_update()).mappings().one()
@@ -713,7 +714,7 @@ def process(
                         window_deferred = True
                         raise HistoryWindowDeferredError()
                     if mark:
-                        multi.check_page(conn, item, days, now)
+                        exempt_parent = multi.check_page(conn, item, days, now)
                 if _pause(conn, item, now):
                     window_deferred = True
                     raise HistoryWindowDeferredError()
@@ -731,7 +732,9 @@ def process(
                 if not mark:
                     return
                 if item["batch_kind"] == "backfill" and current_page is not None:
-                    multi.guard_previous(conn, item["user_id"], current_page)
+                    multi.guard_previous(
+                        conn, item["user_id"], current_page, exempt_parent=exempt_parent,
+                    )
                 cursor = position[cast(tuple[str, ...], current_page)]
                 if cursor <= last_reserved_position:
                     raise UpstreamHaltError("daily_bars_duplicate_reservation")

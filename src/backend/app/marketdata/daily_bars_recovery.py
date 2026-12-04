@@ -148,7 +148,7 @@ def legacy_attempt_scope(item: RowMapping) -> set[str] | None:
 
 
 def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
-                   confirmed_empty: Mapping[str, uuid.UUID] | None = None) -> set[str] | None:
+                   exempt_settled: Mapping[str, uuid.UUID] | None = None) -> set[str] | None:
     """Exclude attempted pages, or the entire verified scope of an older list."""
     stats = pipeline_runs.c.stats
     later_sessions = (
@@ -225,7 +225,7 @@ def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
             ):
                 return None
             if first <= day <= last:
-                if (confirmed_empty and confirmed_empty.get(code) == item_id
+                if (exempt_settled and exempt_settled.get(code) == item_id
                         and first == last == day and reserved == settled):
                     continue
                 excluded.add(code)

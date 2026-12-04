@@ -24,6 +24,7 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.realtime import pipeline_runs
+from app.ingest.daily_bars_503 import cleared_503_parent
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, backfill_start_blocked
 from app.marketdata.daily_finality import FINAL_AFTER
 from app.marketdata.local_daily_reference import replaceable_local_day
@@ -37,6 +38,7 @@ DEFAULT_PAGE_DAYS = 8
 # Local opt-in limit, not a verified provider capacity.
 MAX_PAGE_DAYS = 10
 MAX_CALLS_PER_TAG = 500
+SETTLED_503_PREFIX = "503-"
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ class MultidayBatch:
     max_calls: int
     page_days: int = DEFAULT_PAGE_DAYS
     recheck_settled_empty: bool = False
+    recheck_settled_503: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.tag, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,31}", self.tag):
@@ -53,6 +56,10 @@ class MultidayBatch:
             raise DailyBarsPlanError("daily_bars_multiday_cap_invalid")
         if type(self.page_days) is not int or not 1 <= self.page_days <= MAX_PAGE_DAYS:
             raise DailyBarsPlanError("daily_bars_history_page_size_unverified")
+        if self.recheck_settled_503 and (
+            self.recheck_settled_empty or self.page_days != 1 or self.max_calls != 1
+        ):
+            raise DailyBarsPlanError("daily_bars_503_single_call_only")
 
 
 def held(conn: Connection, now: dt.datetime, halt: Path, paused: Callable[[], bool] | None) -> bool:
@@ -148,6 +155,31 @@ class Schedule:
     uncertain_days: int
 
 
+def _scope(
+    owner: uuid.UUID, licence: uuid.UUID, start: dt.date, end: dt.date,
+    codes: Sequence[str], batch: MultidayBatch,
+) -> str:
+    digest = hashlib.sha256(
+        f"{owner}:{licence}:{start}:{end}:{batch.page_days}:{','.join(codes)}".encode()
+    ).hexdigest()
+    if batch.recheck_settled_empty:
+        return "empty-" + digest
+    if batch.recheck_settled_503:
+        return SETTLED_503_PREFIX + digest
+    return digest
+
+
+def _registered_503(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, day: dt.date, scope: str,
+) -> bool:
+    return conn.scalar(select(outbox.c.id).where(
+        outbox.c.user_id == owner,
+        outbox.c.source_licence_id == licence,
+        outbox.c.trade_date == day,
+        outbox.c.idempotency_key.contains(f":md={scope}:", autoescape=True),
+    ).limit(1)) is not None
+
+
 def schedule(
     conn: Connection,
     *,
@@ -174,6 +206,8 @@ def schedule(
     ordered = sorted(set(codes))
     if batch.recheck_settled_empty and start != end:
         raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
+    if batch.recheck_settled_503 and (len(ordered) != 1 or start != end):
+        raise DailyBarsPlanError("daily_bars_503_single_call_only")
     if not ordered:
         raise DailyBarsPlanError("daily_bars_multiday_empty_list")
     for code in ordered:
@@ -191,11 +225,7 @@ def schedule(
         "receipt_id": grant.receipt_id, "receipt_digest": grant.digest,
     }, grant, now):
         raise DailyBarsPlanError("data_licence_unavailable")
-    scope = hashlib.sha256(
-        f"{owner}:{grant.licence_id}:{start}:{end}:{batch.page_days}:{','.join(ordered)}".encode()
-    ).hexdigest()
-    if batch.recheck_settled_empty:
-        scope = "empty-" + scope
+    scope = _scope(owner, grant.licence_id, start, end, ordered, batch)
     if apply:
         from app.marketdata.daily_bars_outbox import batch_budget
 
@@ -203,6 +233,17 @@ def schedule(
             raise DailyBarsPlanError("daily_bars_http_budget_unset")
         conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('multiday'),hashtext(:tag))"),
                      {"tag": batch.tag})
+        if batch.recheck_settled_503:
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('daily-bars-503'),hashtext(:scope))"),
+                {"scope": scope},
+            )
+    if batch.recheck_settled_503 and _registered_503(conn, owner, grant.licence_id, start, scope):
+        missing_count = len(missing_days(conn, ordered[0], start, end))
+        return Schedule(
+            missing_count, 0, 0, 0,
+            "daily_bars_503_already_registered" if missing_count else None, missing_count, 0,
+        )
     available = allowance(conn, batch, scope)
     # One history lookup per session, independent of the number of symbols.
     excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now)
@@ -280,8 +321,15 @@ def protected(
         if now is None:
             raise DailyBarsPlanError("daily_bars_empty_recheck_clock_missing")
         parents = confirmed_empty(conn, owner, day, licence, codes, now)
-    result = prior_attempts(conn, owner, day, confirmed_empty=parents)
-    if result is not None and batch.recheck_settled_empty:
+    if batch.recheck_settled_503:
+        if now is None or len(codes) != 1:
+            raise DailyBarsPlanError("daily_bars_503_single_call_only")
+        code, = codes
+        parent = cleared_503_parent(conn, owner, licence, code, day, now)
+        if parent is not None:
+            parents[code] = parent
+    result = prior_attempts(conn, owner, day, exempt_settled=parents)
+    if result is not None and (batch.recheck_settled_empty or batch.recheck_settled_503):
         result.update(set(codes) - parents.keys())
     if result is None or not result:
         return result
@@ -303,7 +351,7 @@ def protected(
 
 def check_page(
     conn: Connection, item: RowMapping, days: tuple[dt.date, ...], now: dt.datetime,
-) -> None:
+) -> uuid.UUID | None:
     from app.ingest import daily_market_close
     from app.marketdata.daily_bars_outbox import codes_key, parse_call_cap
 
@@ -311,12 +359,20 @@ def check_page(
     cap = parse_call_cap(stats["call_cap"])
     code, = stats["codes_filter"]
     scope, sessions, first = stats["multiday"].split(":")
+    recheck_503 = scope.startswith(SETTLED_503_PREFIX)
     batch = MultidayBatch(
         cap["tag"], cap["max_calls"], recheck_settled_empty=scope.startswith("empty-"),
+        page_days=1 if recheck_503 else DEFAULT_PAGE_DAYS,
+        recheck_settled_503=recheck_503,
     )
     if batch.recheck_settled_empty and len(days) != 1:
         raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
     owner, day = item["user_id"], item["trade_date"]
+    licence = item["source_licence_id"]
+    if batch.recheck_settled_503 and (
+        days != (day,) or scope != _scope(owner, licence, day, day, [code], batch)
+    ):
+        raise DailyBarsPlanError("daily_bars_503_single_call_only")
     if batch.tag.startswith(daily_market_close.PREFIX):
         daily_market_close.check_group(conn, batch.tag, day, item, code)
     local = item["created_at"].astimezone(BEIJING)
@@ -343,21 +399,32 @@ def check_page(
             raise DailyBarsPlanError(daily_market_close.OVERLAPPING_GAP)
         if excluded is None or code in excluded:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
+    if batch.recheck_settled_503:
+        parent = cleared_503_parent(conn, owner, licence, code, day, now)
+        if parent is None:
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
+        return parent
+    return None
 
 
-def guard_previous(conn: Connection, owner: uuid.UUID, page: tuple[str, ...]) -> None:
+def guard_previous(
+    conn: Connection, owner: uuid.UUID, page: tuple[str, ...], *,
+    exempt_parent: uuid.UUID | None = None,
+) -> None:
     """An older single-day consumer must not replay a charged multiday gap."""
     from app.marketdata.daily_bars_outbox import codes_key
 
     code, start, end = page
     c = outbox.c
     marker = codes_key([code]) + ":universe=multiday_history:"
-    keys = conn.scalars(select(c.idempotency_key).where(
+    query = select(c.idempotency_key).where(
         c.user_id == owner, c.attempted_at.is_not(None),
         c.trade_date >= dt.date.fromisoformat(start),
         c.idempotency_key.contains(marker, autoescape=True),
-    ))
-    for key in keys:
+    )
+    if exempt_parent is not None:
+        query = query.where(c.id != exempt_parent)
+    for key in conn.scalars(query):
         match = re.search(r":([0-9]{4}-[0-9]{2}-[0-9]{2}):limit=", key)
         if match is None or match[1] <= end:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")

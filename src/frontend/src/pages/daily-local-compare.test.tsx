@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { qk } from '../api/queries';
 import type { DailyReportStock } from '../api/types';
 import { AppProviders } from '../app/AppProviders';
@@ -15,6 +15,8 @@ import * as prices from './market/localPrices';
 
 vi.mock('../lib/env', () => ({ IS_MOCK: false }));
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+beforeEach(() => server.use(http.get('/api/v1/daily-reports/:date/late-market-observation',
+  () => HttpResponse.json(null))));
 
 const date = '2026-12-02';
 const digest = 'a'.repeat(64);
@@ -69,6 +71,24 @@ function choose(data: unknown = doc) {
   const name = createHash('sha256').update(raw).digest('hex') + '.json.gz';
   fireEvent.change(screen.getByLabelText('选择本机价格包'), { target: { files: [new NodeFile([raw], name)] } });
 }
+
+it('在旧日报市场栏显示晚到独立报价的原分母和收件时点', async () => {
+  const sourceTime = date + 'T15:00:00+08:00';
+  const receipt = date + 'T17:29:58+08:00';
+  server.use(http.get('/api/v1/daily-reports/:date/late-market-observation', ({ request }) => {
+    expect(new URL(request.url).searchParams.get('viewer_id')).toBe(user.id);
+    return HttpResponse.json({ trade_date: date, scope: '沪深京上市股票', first_quote_at: sourceTime,
+      last_quote_at: sourceTime, fetched_at: receipt, finished_at: date + 'T17:30:01+08:00',
+      requested: 3, observed: 2, trading: 2,
+      up: 1, flat: 0, down: 1 });
+  }));
+  const { client, snapshot } = await mount({ stocks: [] });
+  const panel = await screen.findByRole('region', { name: '定稿后核实的市场观察' });
+  expect(panel).toHaveTextContent('当批请求 3 只，取得有效报价 2 只');
+  expect(panel).toHaveTextContent('收件于 ' + date + ' 17:29:58，确证于 ' + date + ' 17:30:01');
+  expect(screen.getByTestId('report-no-breadth')).toBeVisible();
+  expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
+});
 
 it('定稿后正式价格单列，原卡及本机入口保留；收起后重新查询', async () => {
   const value = { security_code: '999991.SH', close: '12.34', fetched_at: date + 'T10:08:12Z' };
