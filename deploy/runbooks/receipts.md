@@ -91,3 +91,16 @@ deploy/scripts/compose.sh run --rm --no-deps -T worker sh -c 'python -m app.cli.
 在同一受保护卷放置 `listed-minute-close.json`。其字段沿用上表，`kind` 填 `listed.close.minute`，`endpoint` 填 `mairui.hsstock.today.1m`，并填写该许可分配给上市池的当日请求数和有效时段。个人例行与上市池分别累计已用笔数。回执到期、撤除或预算用尽后停止发送。
 
 交易日上海时间 15:00 起，驻留 ingest 每次空闲轮询最多取一只，P2。个人持仓与自选留给原个人窗口，17:58 起才进入上市池补缺。按当天有效上市状态及证券代码排序，跳过已证停牌、同证 240 格完整和当日已预占的证券。09:30 竞价单列。发送前再次检查日线消费者能否派单、共享出口和预算。两类分钟例行共用同人同证券同日的稳定请求标识。查 `ops.ingest_request_log` 的 `listed.close.minute` 可见上市池记录；未决请求保留占用，同证该例行当天暂停。人工单票仍由原操作方协调。
+
+### 跨日继续补最近收盘日
+
+原当日收据到上海午夜结束当日取数。要继续补旧日，需在同一卷单独提供 `listed-minute-history.json`，沿用上表的用户、许可、生效/到期、速率依据、引用和每证上海自然日额度，指定 `kind=listed.close.minute.history`、`endpoint=mairui.hsstock.pro.history.1m`。引用应对应此证的 Pro 历史原价分钟权限和额度。还需填写以下字段。
+
+| 字段 | 含义 |
+|---|---|
+| `trade_date` | 已收盘的目标日，格式 YYYY-MM-DD |
+| `listed_codes_sha256` | 目标日有效沪深上市代码排序后的紧凑 JSON 数组的 UTF-8 SHA-256，由 `listed_sh_sz_history_codes(conn, trade_date)` 取母池，计算 `hashlib.sha256(json.dumps(sorted(codes), separators=(",", ":")).encode()).hexdigest()` |
+| `max_calls_total` | 同证对此目标日的累计历史笔数上限，跨午夜、修改收据和重启均累计 |
+| `manual_attempts` | 已对账的原人工发出或待决证券代码数组（含相交历史窗），无人工占用时填空数组；人工账未核清时暂缓签发 |
+
+从上海午夜起，休市日及其后首个开市日上海 09:15 前，原空闲 P2 心跳确认从目标日到当前日期日历连续且中间全为休市，再查同证可见的 240 个分钟结束标签、收盘停牌和原个人/上市占用。每轮最多发送一只、一日、一笔 `st/et` 历史请求。历史预留沿用同人的原稳定 ID，`dedup_key` 为目标日。空回包、未决和发送时已跨午夜的原账仍占用证券；新历史结果未知时保留预留并暂停该证该目标日。已齐格保留原观测时间，新增格按历史回包时间可见。

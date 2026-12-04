@@ -1,0 +1,236 @@
+"""One historical wire from the existing heartbeat, using synthetic rows and a local ledger."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import uuid
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from app.config import Settings
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import (
+    daily_bars,
+    master_runs,
+    minute_bars,
+    securities,
+    trading_calendar,
+)
+from app.db.tables.ops import ingest_request_log as calls
+from app.db.tables.users import users
+from app.ingest import daily_lists, egress, runtime
+from app.ingest import minute_bars_history as history
+from app.ingest import minute_bars_today as today
+from app.ingest import personal_minute_close as close
+from app.ingest.core import IngestCore
+from app.ingest.daily_bars_plan import BEIJING
+from app.ingest.state import Priority
+from app.marketdata import owned_daily_read
+from app.marketdata.bars_read import BarsQuery
+from app.workers import ingest
+from sqlalchemy import insert, select
+
+from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import (
+    _forge_root_readonly,
+)
+from tests.backend.unit.test_minute_bars_today import _MAIRUI_GET, LICENCE, ROW, USER
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+DAY = dt.date(2026, 12, 4)
+FRIDAY = dt.datetime.combine(DAY, dt.time(23, 59, 50), BEIJING)
+SATURDAY = FRIDAY + dt.timedelta(seconds=11)
+SUNDAY = SATURDAY + dt.timedelta(days=1)
+MONDAY = SATURDAY + dt.timedelta(days=2)
+GRID = history.expected_slots(DAY)
+CODES = tuple(f"68999{i}.SH" for i in range(7))
+FULL, SUSPENDED, PAID, UNKNOWN, MANUAL, GAP, NEXT = CODES
+OTHER, OTHER_LICENCE = uuid.UUID(int=21), uuid.UUID(int=22)
+
+
+@pytest.fixture
+def case(request, monkeypatch, tmp_path):
+    engine = request.getfixturevalue("isolated_pg")
+    core = IngestCore(cfg=Settings().business.ingest.licences, engine=engine)
+    state = SimpleNamespace(now=SATURDAY, wires=[], before=None, reply=None)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: core)
+    monkeypatch.setattr(ingest, "tick_realtime_quotes", Mock())
+    monkeypatch.setattr(ingest, "dt", SimpleNamespace(
+        UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: state.now.astimezone(tz)),
+    ))
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: state.now)
+    for module, name in ((daily_lists, "STOP"), (daily_lists, "HALT"),
+                         (today.daily_bars, "ROUTINE_HALT")):
+        monkeypatch.setattr(module, name, tmp_path / name)
+    monkeypatch.setattr(daily_lists, "credential", lambda *args: "fixture")
+    monkeypatch.setattr(close, "verification_is_offline", lambda: False)
+    monkeypatch.setattr(close, "LISTED_RECEIPT", tmp_path / "absent-today")
+    receipt = tmp_path / "listed-minute-history.json"
+    monkeypatch.setattr(close, "LISTED_HISTORY_RECEIPT", receipt)
+    state.scope = {
+        "kind": close.HISTORY_REQUESTER, "endpoint": close.HISTORY_ENDPOINT,
+        "user_id": str(USER), "licence_id": str(LICENCE),
+        "not_before": FRIDAY.isoformat(), "expires_at": (MONDAY + dt.timedelta(days=1)).isoformat(),
+        "quota_basis": "rate_only", "quota_reference": "synthetic-pro-history",
+        "max_calls_per_licence_day": 1, "trade_date": DAY.isoformat(), "max_calls_total": 1,
+        "listed_codes_sha256": hashlib.sha256(json.dumps(CODES, separators=(",", ":")).encode()).hexdigest(),
+        "manual_attempts": [MANUAL],
+    }
+    def install(**fields):
+        receipt.write_text(json.dumps({**state.scope, **fields}))
+
+    install()
+    _forge_root_readonly(monkeypatch, receipt)
+    settings = SimpleNamespace(
+        redis_url=os.environ.get("AIA_TEST_REDIS_URL", "redis://fixture"),
+        ingest_heartbeat_key="hb", ingest_paused_key="pause", health_check_timeout_s=2,
+        daily_bars_source="mairui",
+        business=SimpleNamespace(ingest=SimpleNamespace(heartbeat=SimpleNamespace(ttl_s=60))),
+    )
+    if "AIA_TEST_REDIS_URL" not in os.environ:
+        client = Mock()
+        client.exists.return_value = False
+        monkeypatch.setattr(ingest.redis.Redis, "from_url", lambda *args, **kwargs: client)
+        monkeypatch.setattr(egress, "_operator_redis", lambda *args: client)
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    with engine.begin() as conn:
+        for owner, lic in ((USER, LICENCE), (OTHER, OTHER_LICENCE)):
+            conn.execute(insert(users).values(id=owner, username=f"fixture_{owner.int}",
+                                              password_hash="unused", role="user", status="approved"))
+            conn.execute(insert(user_data_licences).values(id=lic, user_id=owner, status="active",
+                         tier="diamond", seal_key_version=1, ciphertext=b"", licence_hmac=lic.bytes))
+        conn.execute(insert(trading_calendar), [
+            {"date": at.date(), "is_open": at in (FRIDAY, MONDAY)}
+            for at in (FRIDAY, SATURDAY, SUNDAY, MONDAY)
+        ])
+        conn.execute(insert(securities).values(type="stock", name="synthetic", exchange="SH",
+                     listing_status="listed", list_date=DAY), [{"code": code} for code in CODES])
+        for code, lic in ((FULL, LICENCE), (GAP, LICENCE), (GAP, OTHER_LICENCE)):
+            grid = GRID[:-1] if (code, lic) == (GAP, LICENCE) else GRID
+            conn.execute(insert(minute_bars).values(code=code, source="mairui", source_licence_id=lic,
+                         fetched_at=FRIDAY, is_final=False, revision=0, open=10, high=11, low=9,
+                         close=10, amount=100, volume=10), [{"ts": ts} for ts in grid])
+        for code, lic in ((SUSPENDED, LICENCE), (GAP, OTHER_LICENCE)):
+            conn.execute(insert(daily_bars).values(code=code, source="mairui", source_licence_id=lic,
+                         trade_date=DAY, fetched_at=FRIDAY, is_suspended=True))
+        for code, status, http, requester in ((PAID, "failed", 200, close.LISTED_REQUESTER),
+                                              (UNKNOWN, "queued", None, close.REQUESTER)):
+            conn.execute(insert(calls).values(id=close._claim_id(USER, DAY, code), status=status,
+                         endpoint_key=close.ENDPOINT, priority="P1", http_status=http,
+                         requester=requester, licence_id=LICENCE, requested_at=FRIDAY,
+                         finished_at=FRIDAY if http else None,
+                         mairui_code="partial_or_invalid" if http else None))
+
+    def wire(path, _secret, query, *, decimal):
+        assert decimal
+        state.wires.append((path, query))
+        if state.reply is not None:
+            return state.reply()
+        return 200, [dict(ROW, t=ts.isoformat()) for ts in GRID]
+
+    def send(**kwargs):
+        assert kwargs["lease"].held and kwargs["priority"] == Priority.P2
+        if state.before:
+            state.before()
+        return _MAIRUI_GET(**kwargs, transport=wire)
+
+    monkeypatch.setattr(egress, "mairui_get", send)
+    reader = owned_daily_read.OwnedDailyBarsReader(engine, market_rules=Settings().business.market_rules)
+    state.read = lambda owner, code: reader.read(owner, code, BarsQuery("1m", "none", DAY, DAY, None, 500))["items"]
+    state.run = lambda: ingest.write_heartbeat(settings, maintenance=False)
+    def ledger():
+        with engine.connect() as conn:
+            return conn.execute(select(calls.c.id, calls.c.status, calls.c.mairui_code, calls.c.http_status,
+                                       calls.c.priority).where(calls.c.requester == close.HISTORY_REQUESTER)).all()
+
+    state.ledger, state.engine, state.core = ledger, engine, core
+    state.install, state.receipt = install, receipt
+    return state
+
+
+def test_weekend_heartbeat_read_and_spend(case):
+    case.now = FRIDAY
+    case.run()
+    assert not case.wires
+    assert len(case.read(USER, GAP)) == 239
+    case.now = SATURDAY
+    for _ in range(2):
+        case.run()
+    assert case.wires == [(history.history_path(GAP), "?st=20261204093001&et=20261204150000")]
+    assert case.ledger() == [(close._claim_id(USER, DAY, GAP), "done", "complete", 200, "P2")]
+    assert len(case.read(USER, GAP)) == len(case.read(USER, FULL)) == 240
+    with case.engine.connect() as conn:
+        assert list(conn.scalars(select(minute_bars.c.ts).where(
+            minute_bars.c.source_licence_id == LICENCE, minute_bars.c.fetched_at == SATURDAY,
+        ))) == [GRID[-1]]
+    case.now = FRIDAY
+    assert len(case.read(USER, GAP)) == 239
+    case.now = SUNDAY
+    case.run()
+    assert len(case.wires) == 1  # Absolute cap survives midnight, unlike the daily cap.
+    case.install(max_calls_total=2)
+    case.run()
+    assert case.wires[-1][0] == history.history_path(NEXT)
+    assert len(case.read(USER, NEXT)) == 240 and case.read(OTHER, NEXT) == []
+
+
+@pytest.mark.parametrize("result", ["empty", "unknown", "revoked"])
+def test_history_spent_outcomes_survive_reentry(case, result):
+    def reply():
+        if result == "unknown":
+            raise egress.WireNetworkError("fixture_lost_response")
+        if result == "revoked":
+            case.receipt.unlink()
+            return 200, [dict(ROW, t=GRID[-1].isoformat())]
+        return 200, []
+
+    case.reply = reply
+    case.run()
+    case.install(max_calls_total=2)
+    case.run()
+    case.now = SUNDAY
+    case.run()
+    assert case.wires.count((history.history_path(GAP), "?st=20261204093001&et=20261204150000")) == 1
+    assert len(case.read(USER, GAP)) == 239
+    expected = {"empty": ("failed", "partial_or_invalid", 200), "unknown": ("queued", None, None),
+                "revoked": ("failed", "scope_changed", 200)}
+    row = next(row for row in case.ledger() if row.id == close._claim_id(USER, DAY, GAP))
+    assert (row.status, row.mairui_code, row.http_status) == expected[result]
+
+
+def test_gates_before_paid_wire(case):
+    for fields in ({"endpoint": close.ENDPOINT}, {"licence_id": str(OTHER_LICENCE)},
+                   {"listed_codes_sha256": "0" * 64}, {"trade_date": SATURDAY.date().isoformat()},
+                   {"manual_attempts": [MANUAL, GAP, NEXT]}, {"expires_at": SATURDAY.isoformat()}):
+        case.install(**fields)
+        case.run()
+    case.install()
+    for priority in (Priority.P0, Priority.P1):
+        case.core.scheduler.submit(LICENCE, priority, object())
+        case.run()
+        case.core.scheduler.drop_licence(LICENCE)
+    for gate in (daily_lists.STOP, today.daily_bars.ROUTINE_HALT):
+        gate.touch()
+        case.run()
+        gate.unlink()
+    with case.engine.begin() as conn:
+        stop = conn.scalar(insert(master_runs).values(
+            trigger="manual", stats={"task": today.daily_delivery.KIND, "upstream_halted": True},
+        ).returning(master_runs.c.id))
+    case.run()
+    with case.engine.begin() as conn:
+        conn.execute(master_runs.delete().where(master_runs.c.id == stop))
+    case.before = case.receipt.unlink
+    case.run()
+    case.before = None
+    case.install()
+    case.now = MONDAY.replace(hour=15)
+    case.run()
+    case.now = SUNDAY
+    with case.engine.begin() as conn:
+        conn.execute(trading_calendar.delete().where(trading_calendar.c.date == SATURDAY.date()))
+    case.run()
+    assert case.wires == [] and case.ledger() == []
