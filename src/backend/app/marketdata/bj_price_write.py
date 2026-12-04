@@ -10,14 +10,15 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Select, select
 
 from app.bj_offline_volume import _is_suspended, _trade_date
-from app.db.tables.market import raw_payloads
+from app.db.tables.market import daily_bars, raw_payloads
 from app.db.tables.realtime import pipeline_runs
 from app.ingest.daily_bars import BJ_ROUTE
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, UpsertStats, upsert_daily_bars
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.marketdata.daily_snapshot import active_licence_id
 
 
@@ -134,6 +135,9 @@ def _verified_payload(
     if raw["params_hash"] != expected:
         raise BjPriceRefusedError("params_hash_mismatch")
     file_name, file_sha = stats.get("capture_file"), stats.get("captured_sha256")
+    if sessions is not None and (file_name != f"{code}.n.{start}-{end}.bytes"
+                                 or stats.get("reserved") != 1):
+        raise BjPriceRefusedError("history_capture_binding_mismatch")
     if not isinstance(file_name, str) or "/" in file_name or "\\" in file_name:
         raise BjPriceRefusedError("capture_evidence_missing")
     try:
@@ -235,10 +239,10 @@ def _history_rows(
     return rows
 
 
-def upsert_bj_history_prices(
+def verified_history_prices(
     conn: Connection, run_id: uuid.UUID, *, owner: uuid.UUID, licence_id: uuid.UUID,
     code: str, days: tuple[dt.date, ...], capture_dir: Path, now: dt.datetime,
-) -> tuple[int, int]:
+) -> tuple[dict[dt.date, DailyBar], dt.datetime]:
     """Use the exact requested sessions and one settled receipt for all returned prices."""
     body, mirror, _, received = _verified_payload(
         conn, run_id, owner=owner, licence_id=licence_id, code=code, start=days[0], end=days[-1],
@@ -248,13 +252,47 @@ def upsert_bj_history_prices(
     mirrored = _history_rows(mirror, code, days)
     if original.keys() != mirrored.keys():
         raise BjPriceRefusedError("body_bytes_mismatch")
-    bars = []
+    bars = {}
     for day, row in original.items():
         bar = _checked_bar(code, day, row, mirrored[day])
         if bar is not None:
-            bars.append(bar)
+            bars[day] = bar
+    return bars, received
+
+
+def owned_bj_prices(licence_id: uuid.UUID, now: dt.datetime) -> Select[tuple[str, dt.date]]:
+    bar = daily_bars.c
+    return select(bar.code, bar.trade_date).where(
+        bar.source == "mairui", bar.source_licence_id == licence_id,
+        bar.adj_type == "none", bar.is_suspended.is_(False), bar.fetched_at <= now,
+        *(bar[field].is_not(None) for field in ("open", "high", "low", "close")),
+    )
+
+
+def upsert_bj_history_prices(
+    conn: Connection, run_id: uuid.UUID, *, owner: uuid.UUID, licence_id: uuid.UUID,
+    code: str, days: tuple[dt.date, ...], capture_dir: Path, now: dt.datetime,
+) -> tuple[int, int]:
+    bars, received = verified_history_prices(
+        conn, run_id, owner=owner, licence_id=licence_id, code=code, days=days,
+        capture_dir=capture_dir, now=now,
+    )
     written = upsert_daily_bars(
-        conn, DailyBarsResult(bars=tuple(bars)), source="mairui", licence_id=licence_id,
+        conn, DailyBarsResult(bars=tuple(bars.values())), source="mairui", licence_id=licence_id,
         fetched_at=received, price_only=True,
     )
-    return written.inserted, len(days) - len(bars)
+    # A shared primary key can be occupied by another source or licence. Re-read the
+    # formal rows in this transaction and compare them to the original settled receipt.
+    bar = daily_bars.c
+    rows = conn.execute(owned_bj_prices(licence_id, now).where(
+        bar.code == code, bar.trade_date.in_(tuple(bars)),
+        final_daily_bar_clause(bar.trade_date, bar.fetched_at),
+    ).add_columns(bar.open, bar.high, bar.low, bar.close))
+    visible = 0
+    for row in rows:
+        expected = bars[row.trade_date]
+        if (row.open, row.high, row.low, row.close) == (
+            expected.open, expected.high, expected.low, expected.close
+        ):
+            visible += 1
+    return written.inserted, len(days) - visible

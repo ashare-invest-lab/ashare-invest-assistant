@@ -16,7 +16,12 @@ from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars_bj as bj
 from app.ingest.daily_bars import DailyBarsGrant, bj_history_path
 from app.marketdata.bars_read import BarsQuery
-from app.marketdata.bj_price_write import BjPriceRefusedError, verified_capture_price
+from app.marketdata.bj_price_write import (
+    BjPriceRefusedError,
+    owned_bj_prices,
+    verified_capture_price,
+    verified_history_prices,
+)
 from app.marketdata.daily_bars_outbox import CallCap
 from app.marketdata.daily_bars_recovery import BJ_HISTORY_STEP
 from app.marketdata.owned_daily_read import OwnedDailyBarsReader
@@ -33,12 +38,7 @@ def check_tag(conn: Connection, tag: str, digest: str) -> None:
 
 
 def formal_prices(grant: DailyBarsGrant, now: dt.datetime) -> Select[tuple[str, dt.date]]:
-    bar = daily_bars.c
-    return select(bar.code, bar.trade_date).where(
-        bar.source == "mairui", bar.source_licence_id == grant.licence_id,
-        bar.adj_type == "none", bar.is_suspended.is_(False), bar.fetched_at <= now,
-        *(bar[field].is_not(None) for field in ("open", "high", "low", "close")),
-    )
+    return owned_bj_prices(grant.licence_id, now)
 
 
 @dataclass(frozen=True)
@@ -97,34 +97,47 @@ class PricePlan:
         return pages
 
     def require_pilot(
-        self, engine: Engine, grant: DailyBarsGrant, folder: Path, now: dt.datetime
+        self, engine: Engine, grant: DailyBarsGrant, folder: Path, now: dt.datetime,
+        *, retained: Path | None = None,
     ) -> None:
         code, day = self.codes[0], self.day
         stats = pipeline_runs.c.stats
         with engine.connect() as conn:
-            ids = conn.scalars(
-                select(pipeline_runs.c.id).where(
+            receipts = conn.execute(
+                select(pipeline_runs.c.id, stats["start"].astext, stats["end"].astext,
+                       stats["price_sessions"]).where(
                     pipeline_runs.c.step == BJ_HISTORY_STEP,
                     stats["licence"].astext == str(grant.licence_id),
                     stats["code"].astext == code,
                     stats["adjust"].astext == "n",
-                    stats["start"].astext == day.isoformat(),
-                    stats["end"].astext == day.isoformat(),
+                    stats["start"].astext <= day.isoformat(),
+                    stats["end"].astext >= day.isoformat(),
                 )
             ).all()
-            if len(ids) != 1:
+            if len(receipts) != 1:
                 raise bj.BjRefusedError("price_plan_pilot_not_settled")
+            run_id, start, end, sessions = receipts[0]
             try:
-                bar, received, _ = verified_capture_price(
-                    conn,
-                    ids[0],
-                    owner=grant.user_id,
-                    licence_id=grant.licence_id,
-                    code=code,
-                    day=day,
-                    capture_dir=folder,
-                    now=now,
-                )
+                first, last = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+                name = f"{code}.n.{first}-{last}.bytes"
+                if retained is not None and not (folder / name).exists():
+                    folder = retained
+                if sessions is None:
+                    bar, received, _ = verified_capture_price(
+                        conn, run_id, owner=grant.user_id, licence_id=grant.licence_id,
+                        code=code, day=day, capture_dir=folder, now=now,
+                    )
+                else:
+                    days = bj.open_days(conn, first, last)
+                    if not 1 <= len(days) <= 20 or day not in days:
+                        raise BjPriceRefusedError("history_sessions_mismatch")
+                    bars, received = verified_history_prices(
+                        conn, run_id, owner=grant.user_id, licence_id=grant.licence_id,
+                        code=code, days=days, capture_dir=folder, now=now,
+                    )
+                    if day not in bars:
+                        raise BjPriceRefusedError("history_pilot_day_missing")
+                    bar = bars[day]
             except BjPriceRefusedError as exc:
                 raise bj.BjRefusedError("price_plan_pilot_not_verified") from exc
         read = OwnedDailyBarsReader(engine).read(

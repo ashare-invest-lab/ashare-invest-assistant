@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -366,6 +367,8 @@ def history(listed, monkeypatch, capsys):
 
     def wire(path, secret, query, decimal, *, at_wire, on_response, on_raw_response):
         at_wire()
+        if "occupy" in configured:
+            configured["occupy"]()
         calls.append((path, query))
         start, end = (dt.datetime.strptime(v.split("=")[1], "%Y%m%d").date()
                       for v in query[1:].split("&"))
@@ -373,7 +376,8 @@ def history(listed, monkeypatch, capsys):
         mode = configured["mode"]
         if mode == "short":
             days = days[:1]
-        rows = [dict(json.loads(RAW)[0], t=d.isoformat(), code=CODE) for d in days]
+        symbol = s.second if path == fetcher.bj_history_path(s.second) else CODE
+        rows = [dict(json.loads(RAW)[0], t=d.isoformat(), code=symbol) for d in days]
         if mode == "duplicate":
             rows.append(rows[-1])
         if mode == "wrong_code":
@@ -490,3 +494,65 @@ def test_history_final_gate_and_bound_plan(history, monkeypatch):
     assert rc == 1 and out["stop_reason"] == "price_plan_changed"
     assert h.calls == [] and out["reserved"] == "0"
     assert_no_provider_debit(h.s.engine)
+
+
+@pytest.mark.parametrize(("owner", "price", "missing"), [
+    ("foreign", 8, 1), ("other_source", 8, 1), ("same", 9, 1), ("same", 8, 0),
+])
+def test_history_counts_only_matching_owned_formal_prices(history, owner, price, missing):
+    h = history
+    digest = h.run("preview")[1]["plan_digest"]
+
+    def occupy_key_after_admission():
+        with h.s.engine.begin() as conn:
+            conn.execute(insert(daily_bars).values(
+                code=CODE, trade_date=h.middle, adj_type="none",
+                source="tdx_local" if owner == "other_source" else "mairui",
+                source_licence_id={"foreign": uuid.UUID(int=999), "same": GRANT.licence_id}.get(owner),
+                fetched_at=h.s.current[0] - dt.timedelta(minutes=1), is_suspended=False,
+                open=8, low=8, high=max(price, 8), close=price,
+            ))
+
+    h.mode["occupy"] = occupy_key_after_admission
+    rc, result = h.run("run", digest)
+    assert rc == 0 and result["inserted"] == result["settled"] == "1"
+    assert int(result.get("received_without_price", 0)) == missing
+    assert h.run("run", digest)[1]["reserved"] == "0" and len(h.calls) == 1
+
+
+@pytest.mark.parametrize("evidence", ["valid", "short", "session_changed", "wrong_licence",
+                                     "changed_price", "changed_stamp", "file_changed"])
+def test_history_receipt_can_verify_single_day_pilot(history, evidence):
+    h = history
+    if evidence == "short":
+        h.mode["mode"] = "short"
+    digest = h.run("preview")[1]["plan_digest"]
+    assert h.run("run", digest)[0] == 0
+    with h.s.engine.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == h.s.second).values(list_date=DAY))
+        receipt = conn.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats)).one()
+        stats = dict(receipt.stats)
+        if evidence == "session_changed":
+            stats["price_sessions"] = [str(DAY)]
+        if evidence == "wrong_licence":
+            stats["licence"] = str(uuid.UUID(int=999))
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == receipt.id).values(stats=stats))
+        if evidence == "changed_price":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == DAY).values(close=7))
+        if evidence == "changed_stamp":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == DAY).values(
+                fetched_at=h.s.current[0] - dt.timedelta(seconds=1)))
+    if evidence == "file_changed":
+        next(h.s.folder.glob("*.bytes")).write_bytes(b"[]")
+    new_dir = h.s.folder.with_name("single-day-captures")
+    args = ("--capture-only", str(new_dir), "--pilot-evidence-dir", str(h.s.folder))
+    plan = h.s.run("preview")[1]["plan_digest"]
+    pilot, result = h.s.run("pilot", plan, *args)
+    if evidence != "valid":
+        assert pilot == 1 and h.s.run("continue", plan, *args)[0] == 1
+        assert len(h.calls) == 1
+    else:
+        assert pilot == 0 and result["pilot_readback"] == "verified"
+        assert h.s.run("continue", plan, *args)[1]["inserted"] == "1"
+        assert [path for path, _ in h.calls] == [
+            fetcher.bj_history_path(CODE), fetcher.bj_history_path(h.s.second)]

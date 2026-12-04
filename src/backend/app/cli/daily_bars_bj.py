@@ -450,6 +450,8 @@ def main(
                         help="preview a listed pool, verify the first bar, or continue the plan")
     parser.add_argument("--history-prices", choices=("preview", "run"),
                         help="group missing listed BJ prices by stock and consecutive open days")
+    parser.add_argument("--pilot-evidence-dir", type=Path, metavar="DIR",
+                        help="read the settled pilot capture from another retained private volume")
     parser.add_argument("--plan-digest")
     parser.add_argument("--until", help="end this listed-price run at an offset-aware timestamp")
     totals = Totals()
@@ -457,6 +459,11 @@ def main(
         args = parser.parse_args(argv)
         if args.page_days is None:
             args.page_days = 20 if args.history_prices else bj.DEFAULT_PAGE_DAYS
+        if args.pilot_evidence_dir is not None:
+            if (args.listed_prices not in ("pilot", "continue")
+                    or not args.pilot_evidence_dir.is_dir()):
+                raise BjRefusedError("pilot_evidence_dir_invalid")
+            args.pilot_evidence_dir = _private_capture_dir(args.pilot_evidence_dir)
         if args.apply:
             raise BjRefusedError("formal_apply_not_in_capture_slice")
         preview = "preview" in (args.listed_prices, args.history_prices)
@@ -572,7 +579,7 @@ def main(
             write_price=args.price_only or plan is not None, price_plan=plan, until=until,
         )
         if isinstance(plan, PricePlan) and args.listed_prices == "continue":
-            plan.require_pilot(engine, grant, capture_dir, now)
+            plan.require_pilot(engine, grant, capture_dir, now, retained=args.pilot_evidence_dir)
         for page in pages:
             if collector.collect(page, totals):
                 break
@@ -580,7 +587,8 @@ def main(
                 break
         if (isinstance(plan, PricePlan) and args.listed_prices == "pilot"
                 and not totals.stop_reason and not totals.deferred_reason):
-            plan.require_pilot(engine, grant, capture_dir, daily_bars._stamp(clock))
+            plan.require_pilot(engine, grant, capture_dir, daily_bars._stamp(clock),
+                               retained=args.pilot_evidence_dir)
             print("pilot_readback=verified")
     except BjRefusedError as exc:
         totals.stop_reason = str(exc)
