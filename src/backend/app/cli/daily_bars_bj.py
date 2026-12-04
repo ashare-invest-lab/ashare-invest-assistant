@@ -19,7 +19,7 @@ from urllib.parse import quote
 from sqlalchemy import Connection, Engine, cast, insert, literal
 from sqlalchemy.dialects.postgresql import JSONB
 
-from app.cli.bj_listed_prices import PricePlan
+from app.cli.bj_listed_prices import HistoryPricePlan, PricePlan, check_tag
 from app.cli.daily_bars_se1 import _receipt_json, _sensitive_text
 from app.config import Settings
 from app.db.engine import engine_for
@@ -36,7 +36,11 @@ from app.ingest.daily_bars_routine import ITEMS, routine
 from app.ingest.daily_bars_schedule import delayed_until
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
-from app.marketdata.bj_price_write import BjPriceRefusedError, upsert_bj_capture_price
+from app.marketdata.bj_price_write import (
+    BjPriceRefusedError,
+    upsert_bj_capture_price,
+    upsert_bj_history_prices,
+)
 from app.marketdata.daily_bars import _approved_owners
 from app.marketdata.daily_bars_outbox import CallCap, parse_call_cap, valid_grant
 from app.marketdata.daily_bars_recovery import cap_available
@@ -98,6 +102,7 @@ class Totals:
     settled: int = 0
     captured: int = 0
     inserted: int = 0
+    missing_days: int = 0
     stop_reason: str = ""
     deferred_reason: str = ""
     retry_at: dt.datetime | None = None
@@ -167,7 +172,7 @@ class _Capture:
     cap: CallCap
     capture_dir: Path
     write_price: bool = False
-    price_plan: PricePlan | None = None
+    price_plan: PricePlan | HistoryPricePlan | None = None
     until: dt.datetime | None = None
 
     def check_window(self, page: Page, now: dt.datetime) -> None:
@@ -229,7 +234,7 @@ class _Capture:
 
     def check_budget(self, conn: Connection) -> None:
         if self.price_plan:
-            self.price_plan.check_tag(conn, self.cap["tag"])
+            check_tag(conn, self.cap["tag"], self.price_plan.digest)
         if not cap_available(
             conn, self.cap["tag"], self.cap["max_calls"], additional=1, scope="call_cap",
         ):
@@ -260,6 +265,7 @@ class _Capture:
                             conn, page, self.cap, grant.licence_id,
                             daily_bars._stamp(self.clock),
                             price_plan=self.price_plan.digest if self.price_plan else None,
+                            history_prices=isinstance(self.price_plan, HistoryPricePlan),
                         )
                     totals.reserved += 1
                     if not egress.lease_is_valid(
@@ -282,17 +288,27 @@ class _Capture:
                         return False
                     try:
                         with self.engine.connect() as conn:
-                            days = bj.open_days(conn, page.start, page.end)
-                            if days != (page.start,):
-                                raise BjRefusedError("price_plan_requires_open_day")
-                            current = PricePlan.listed(conn, page.start, grant, self.price_plan.tag)
-                            if current != self.price_plan:
-                                raise BjRefusedError("price_plan_changed")
-                            stamp = daily_bars._stamp(self.clock)
-                            for suspended in (False, True):
-                                visible = current.projected(grant, stamp, suspended=suspended)
-                                if conn.scalar(visible.where(daily_bars_table.c.code == page.code)):
-                                    raise BjRefusedError("already_priced_before_wire")
+                            if isinstance(self.price_plan, HistoryPricePlan):
+                                self.price_plan.check_wire(conn, page, grant, self.cap,
+                                                           daily_bars._stamp(self.clock))
+                            else:
+                                days = bj.open_days(conn, page.start, page.end)
+                                if days != (page.start,):
+                                    raise BjRefusedError("price_plan_requires_open_day")
+                                if self.cap["tag"] == self.price_plan.tag:
+                                    current = PricePlan.read(conn, days, grant, self.cap)
+                                else:
+                                    current = PricePlan.listed(
+                                        conn, page.start, grant, self.price_plan.tag
+                                    )
+                                if current != self.price_plan:
+                                    raise BjRefusedError("price_plan_changed")
+                                stamp = daily_bars._stamp(self.clock)
+                                for suspended in (False, True):
+                                    visible = current.projected(grant, stamp, suspended=suspended)
+                                    target = visible.where(daily_bars_table.c.code == page.code)
+                                    if conn.scalar(target):
+                                        raise BjRefusedError("already_priced_before_wire")
                         self.preflight(page, at_wire=True)
                     except (BjRefusedError, daily_lists.DailyHaltError, egress.EgressDenied) as exc:
                         wire_refusal = exc
@@ -365,7 +381,18 @@ class _Capture:
                              captured_sha256=digest)
                 with self.engine.begin() as conn:
                     bj.finish(conn, run_id, stats, received_at, status="partial")
-                if self.write_price:
+                    if isinstance(self.price_plan, HistoryPricePlan):
+                        try:
+                            inserted, missing = upsert_bj_history_prices(
+                                conn, run_id, owner=grant.user_id, licence_id=grant.licence_id,
+                                code=page.code, days=page.days, capture_dir=self.capture_dir,
+                                now=daily_bars._stamp(self.clock),
+                            )
+                        except BjPriceRefusedError as exc:
+                            raise BjRefusedError(str(exc)) from None
+                        totals.inserted += inserted
+                        totals.missing_days += missing
+                if self.write_price and not isinstance(self.price_plan, HistoryPricePlan):
                     try:
                         with self.engine.begin() as conn:
                             _evidence, written = upsert_bj_capture_price(
@@ -424,7 +451,7 @@ def main(
     parser.add_argument("--start", required=True, metavar="YYYY-MM-DD")
     parser.add_argument("--end", required=True, metavar="YYYY-MM-DD")
     parser.add_argument("--codes")
-    parser.add_argument("--page-days", type=int, default=bj.DEFAULT_PAGE_DAYS)
+    parser.add_argument("--page-days", type=int)
     parser.add_argument("--max-calls", type=int)
     parser.add_argument("--tag")
     parser.add_argument("--capture-only", type=Path, metavar="DIR")
@@ -433,19 +460,36 @@ def main(
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--listed-prices", choices=("preview", "pilot", "continue"),
                         help="preview a listed pool, verify the first bar, or continue the plan")
+    parser.add_argument("--history-prices", choices=("preview", "run"),
+                        help="group missing listed BJ prices by stock and consecutive open days")
+    parser.add_argument("--pilot-evidence-dir", type=Path, metavar="DIR",
+                        help="read the settled pilot capture from another retained private volume")
     parser.add_argument("--plan-digest")
     parser.add_argument("--until", help="end this listed-price run at an offset-aware timestamp")
     totals = Totals()
     try:
         args = parser.parse_args(argv)
+        if args.page_days is None:
+            args.page_days = 20 if args.history_prices else bj.DEFAULT_PAGE_DAYS
+        if args.pilot_evidence_dir is not None:
+            if (args.listed_prices not in ("pilot", "continue")
+                    or not args.pilot_evidence_dir.is_dir()):
+                raise BjRefusedError("pilot_evidence_dir_invalid")
+            args.pilot_evidence_dir = _private_capture_dir(args.pilot_evidence_dir)
         if args.apply:
             raise BjRefusedError("formal_apply_not_in_capture_slice")
-        if args.capture_only is None and args.listed_prices != "preview":
+        preview = "preview" in (args.listed_prices, args.history_prices)
+        if args.capture_only is None and not preview:
             raise BjRefusedError("capture_only_required")
         codes = [] if args.codes is None else [
             code.strip() for code in args.codes.split(",") if code.strip()
         ]
-        if args.listed_prices:
+        if args.history_prices:
+            if args.listed_prices or args.codes is not None or args.price_only:
+                raise BjRefusedError("history_requires_listed_pool")
+            if args.history_prices == "run" and args.until is None:
+                raise BjRefusedError("price_plan_window_required")
+        elif args.listed_prices:
             if args.codes is not None or args.price_only or args.page_days != bj.DEFAULT_PAGE_DAYS:
                 raise BjRefusedError("price_plan_requires_listed_pool")
         elif args.plan_digest is not None or args.until is not None:
@@ -461,7 +505,7 @@ def main(
             raise BjRefusedError("tag_and_max_calls_required") from None
         if cap["max_calls"] > daily_bars.DAILY_BARS_BACKFILL_BATCH_LIMIT:
             raise BjRefusedError("max_calls_invalid")
-        if not args.listed_prices and cap["max_calls"] > 20:
+        if not (args.listed_prices or args.history_prices) and cap["max_calls"] > 20:
             raise BjRefusedError("capture_cap_exceeds_twenty")
         if args.page_days < 1:
             raise BjRefusedError("page_days_invalid")
@@ -484,7 +528,7 @@ def main(
             raise BjRefusedError("date_range_invalid") from None
         if (start.isoformat(), end.isoformat()) != (args.start, args.end):
             raise BjRefusedError("date_range_invalid")
-        if not start <= end <= local.date() or start != end:
+        if not start <= end <= local.date() or (start != end and not args.history_prices):
             raise BjRefusedError("capture_requires_single_date")
         if end == local.date() and local.time() < FINAL_CUTOFF:
             raise BjRefusedError("trade_date_not_final")
@@ -497,11 +541,22 @@ def main(
                 raise BjRefusedError("database_unavailable")
             egress.install_guard()
             engine = engine_for(cfg.database_url.get_secret_value(), profile="ingest")
-        plan = None
+        plan: PricePlan | HistoryPricePlan | None = None
         with engine.connect() as conn:
-            days = bj.open_days(conn, start, end)
             grant = _grant(conn, now)
-            if args.listed_prices:
+            if args.history_prices:
+                if grant is None:
+                    raise BjRefusedError("data_licence_unavailable")
+                plan = HistoryPricePlan.read(conn, start, end, grant, cap, args.page_days)
+                check_tag(conn, cap["tag"], plan.digest)
+                print(f"listed_bj={len(plan.listed)}\nplan_digest={plan.digest}")
+                pages = plan.remaining(conn, grant, now)
+                if args.history_prices == "preview":
+                    return 0
+                if args.plan_digest != plan.digest:
+                    raise BjRefusedError("price_plan_digest_mismatch")
+            elif args.listed_prices:
+                days = bj.open_days(conn, start, end)
                 if grant is None:
                     raise BjRefusedError("data_licence_unavailable")
                 plan = PricePlan.read(conn, days, grant, cap)
@@ -516,6 +571,7 @@ def main(
                 pilot = args.listed_prices == "pilot"
                 pages = [p for p in pages if (p.code == plan.codes[0]) == pilot]
             else:
+                days = bj.open_days(conn, start, end)
                 pages = [p for p in _plan(conn, days, args, grant, now) if p.adjust == "n"]
                 if len(pages) > 20:
                     raise BjRefusedError("capture_too_many_pages")
@@ -534,16 +590,17 @@ def main(
             engine, cfg, clock, stop_paths, grant, core, cap, capture_dir,
             write_price=args.price_only or plan is not None, price_plan=plan, until=until,
         )
-        if plan and args.listed_prices == "continue":
-            plan.require_pilot(engine, grant, capture_dir, now)
+        if isinstance(plan, PricePlan) and args.listed_prices == "continue":
+            plan.require_pilot(engine, grant, capture_dir, now, retained=args.pilot_evidence_dir)
         for page in pages:
             if collector.collect(page, totals):
                 break
             if totals.stop_reason or totals.deferred_reason:
                 break
-        if (plan and args.listed_prices == "pilot"
+        if (isinstance(plan, PricePlan) and args.listed_prices == "pilot"
                 and not totals.stop_reason and not totals.deferred_reason):
-            plan.require_pilot(engine, grant, capture_dir, daily_bars._stamp(clock))
+            plan.require_pilot(engine, grant, capture_dir, daily_bars._stamp(clock),
+                               retained=args.pilot_evidence_dir)
             print("pilot_readback=verified")
     except BjRefusedError as exc:
         totals.stop_reason = str(exc)
@@ -551,6 +608,8 @@ def main(
         totals.stop_reason = "daily_bars_bj_failed_no_retry"
     for key in ("reserved", "settled", "captured", "inserted", "stop_reason"):
         print(f"{key}={getattr(totals, key)}")
+    if totals.missing_days:
+        print(f"received_without_price={totals.missing_days}")
     if totals.deferred_reason:
         print(f"deferred_reason={totals.deferred_reason}")
         if totals.retry_at is not None:

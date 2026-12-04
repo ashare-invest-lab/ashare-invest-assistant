@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from app.db.tables.market import (
     securities,
     security_code_history,
     security_listing_status_history,
+    trading_calendar,
 )
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
@@ -348,3 +350,209 @@ def test_grant_and_deadline_after_final_database_check(listed, monkeypatch, revo
     )
     assert result["reserved"] == "0" and not listed.calls
     assert_no_provider_debit(listed.engine)
+
+@pytest.fixture
+def history(listed, monkeypatch, capsys):
+    s = listed
+    today = DAY
+    first = today - dt.timedelta(days=2)
+    middle = today - dt.timedelta(days=1)
+    with s.engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [{"date": d, "is_open": True} for d in (first, middle)])
+        conn.execute(update(securities).where(securities.c.code == CODE).values(list_date=first))
+        conn.execute(update(securities).where(securities.c.code == s.second).values(
+            list_date=today + dt.timedelta(days=1)))
+    calls = []
+    configured = {"mode": "full"}
+
+    def wire(path, secret, query, decimal, *, at_wire, on_response, on_raw_response):
+        at_wire()
+        if "occupy" in configured:
+            configured["occupy"]()
+        calls.append((path, query))
+        start, end = (dt.datetime.strptime(v.split("=")[1], "%Y%m%d").date()
+                      for v in query[1:].split("&"))
+        days = [d for d in (first, middle, today) if start <= d <= end]
+        mode = configured["mode"]
+        if mode == "short":
+            days = days[:1]
+        symbol = s.second if path == fetcher.bj_history_path(s.second) else CODE
+        rows = [dict(json.loads(RAW)[0], t=d.isoformat(), code=symbol) for d in days]
+        if mode == "duplicate":
+            rows.append(rows[-1])
+        if mode == "wrong_code":
+            rows[-1]["code"] = s.second
+        if mode == "adjusted":
+            rows[-1]["adjust"] = "h"
+        if mode == "suspended":
+            rows[-1]["sf"] = 1
+        if mode == "timeout":
+            raise TimeoutError("interrupted after wire")
+        on_raw_response(json.dumps(rows).encode())
+        on_response(rows)
+        return 200, rows
+    monkeypatch.setattr(egress, "_https_get", wire)
+    monkeypatch.setattr(egress, "mairui_get", lambda **kw: protected_get(**kw, transport=wire))
+    def run(phase, digest=None, *, start=middle, end=today, page_days=20):
+        s.current[0] += dt.timedelta(seconds=65)
+        cfg = egress.get_settings()
+        argv = ["--start", str(start), "--end", str(end), "--max-calls", "2",
+                "--tag", "BJ-HISTORY", "--history-prices", phase, "--page-days", str(page_days),
+                "--capture-only", str(s.folder), "--until", (s.current[0]+dt.timedelta(hours=1)).isoformat()]
+        if digest:
+            argv.extend(["--plan-digest", digest])
+        rc = bj.main(argv, settings=cfg, engine=s.engine, clock=lambda: s.current[0], stops=s.stops)
+        out = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines() if "=" in line)
+        return rc, out
+    return SimpleNamespace(s=s, run=run, calls=calls, mode=configured, first=first, middle=middle)
+
+
+@pytest.mark.parametrize(("mode", "count"), [("full", 2), ("short", 1), ("suspended", 1)])
+def test_history_one_receipt_and_formal_readback(history, mode, count):
+    h = history
+    h.mode["mode"] = mode
+    rc, preview = h.run("preview")
+    assert rc == 0 and preview["estimated_calls"] == "1" and preview["unattempted_days"] == "2"
+    digest = preview["plan_digest"]
+    rc, result = h.run("run", digest)
+    assert rc == 0, (result["stop_reason"], h.calls)
+    assert result["settled"] == result["reserved"] == "1"
+    assert result["inserted"] == str(count)
+    assert int(result.get("received_without_price", 0)) == 2 - count
+    assert h.calls == [(fetcher.bj_history_path(CODE), fetcher.history_query(h.middle, DAY))]
+    assert h.run("run", digest)[1]["reserved"] == "0" and len(h.calls) == 1
+    with h.s.engine.connect() as conn:
+        stats, received = conn.execute(select(pipeline_runs.c.stats, pipeline_runs.c.finished_at)).one()
+        assert stats["price_sessions"] == [str(h.middle), str(DAY)]
+        assert stats["reserved"] == stats["settled"] == stats["captured"] == 1
+        assert conn.execute(select(raw_payloads.c.fetched_at)).scalar_one() == received
+        assert conn.execute(select(mairui_egress_limits.c.http_attempts, mairui_egress_limits.c.quota_units)
+                            .where(mairui_egress_limits.c.scope == "provider")).one() == (1, 1)
+    reader = OwnedDailyBarsReader(h.s.engine)
+    for day in (h.middle, DAY)[:count]:
+        body = reader.read(GRANT.user_id, CODE, BarsQuery("d", "none", day, day, None, 1))
+        item, = body["items"]
+        assert body["data_as_of"] and dt.datetime.fromisoformat(body["data_as_of"]) == received
+        assert item["t"] == str(day) and item["is_final"]
+        assert [item[k] for k in ("open", "high", "low", "close")] == ["8.0000"] * 4
+        assert item["volume"] is None and item["amount"] is None
+
+
+@pytest.mark.parametrize("mode", ["duplicate", "wrong_code", "adjusted", "timeout"])
+def test_history_unsafe_or_unknown_protects_entire_page(history, mode):
+    h = history
+    h.mode["mode"] = mode
+    digest = h.run("preview")[1]["plan_digest"]
+    assert h.run("run", digest)[0] == 1
+    assert h.run("run", digest)[1]["protected_without_price"] == "2"
+    with h.s.engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(daily_bars)) == 0
+    assert len(h.calls) == 1
+
+
+@pytest.mark.parametrize("paid", [False, True])
+def test_history_existing_attempt_and_stop_split_pages(history, paid):
+    h = history
+    with h.s.engine.begin() as conn:
+        if paid:
+            receipt = {"licence": str(GRANT.licence_id), "code": CODE, "adjust": "n",
+                       "start": str(h.middle), "end": str(h.middle), "segment_end": str(h.middle),
+                       "reserved": 1, "settled": 1, "captured": 1,
+                       "call_cap": {"tag": "BJ-OLDER", "max_calls": 1}}
+            conn.execute(insert(pipeline_runs).values(kind="daily_batch", step=bj.bj.BJ_HISTORY_STEP,
+                         run_date=h.middle, started_at=h.s.current[0], finished_at=h.s.current[0],
+                         status="partial", stats=receipt))
+        else:
+            bj.bj.reserve(conn, bj.Page(CODE, "n", (h.middle,), h.middle),
+                          {"tag": "BJ-OLDER", "max_calls": 1}, GRANT.licence_id, h.s.current[0])
+    rc, info = h.run("preview", start=h.first)
+    assert rc == 0 and info["estimated_calls"] == "2" and info["protected_without_price"] == "1"
+    digest = info["plan_digest"]
+    h.s.stops.stop.touch()
+    assert h.run("run", digest, start=h.first)[1]["stop_reason"] == "halt_present"
+    assert h.calls == []
+    h.s.stops.stop.unlink()
+    rc, result = h.run("run", digest, start=h.first)
+    assert rc == 0 and result["settled"] == "1" and result["deferred_reason"], result
+    assert h.run("run", digest, start=h.first)[1]["settled"] == "1"
+    assert [query for _, query in h.calls] == [fetcher.history_query(d, d) for d in (h.first, DAY)]
+    assert h.run("run", digest, start=h.first)[1]["reserved"] == "0"
+
+def test_history_final_gate_and_bound_plan(history, monkeypatch):
+    h = history
+    digest = h.run("preview")[1]["plan_digest"]
+    assert h.run("run", digest, page_days=1)[1]["stop_reason"] == "price_plan_digest_mismatch"
+    assert h.run("preview", page_days=21)[1]["stop_reason"] == "history_page_days_out_of_range"
+    assert h.calls == []
+    mark = egress_limiter.mark_wire
+    def newly_unlisted(*args, **kwargs):
+        mark(*args, **kwargs)
+        with h.s.engine.begin() as conn:
+            conn.execute(update(securities).where(securities.c.code == CODE).values(list_date=DAY))
+    monkeypatch.setattr(egress_limiter, "mark_wire", newly_unlisted)
+    rc, out = h.run("run", digest)
+    assert rc == 1 and out["stop_reason"] == "price_plan_changed"
+    assert h.calls == [] and out["reserved"] == "0"
+    assert_no_provider_debit(h.s.engine)
+
+
+@pytest.mark.parametrize(("owner", "price", "missing"), [
+    ("foreign", 8, 1), ("other_source", 8, 1), ("same", 9, 1), ("same", 8, 0),
+])
+def test_history_counts_only_matching_owned_formal_prices(history, owner, price, missing):
+    h = history
+    digest = h.run("preview")[1]["plan_digest"]
+
+    def occupy_key_after_admission():
+        with h.s.engine.begin() as conn:
+            conn.execute(insert(daily_bars).values(
+                code=CODE, trade_date=h.middle, adj_type="none",
+                source="tdx_local" if owner == "other_source" else "mairui",
+                source_licence_id={"foreign": uuid.UUID(int=999), "same": GRANT.licence_id}.get(owner),
+                fetched_at=h.s.current[0] - dt.timedelta(minutes=1), is_suspended=False,
+                open=8, low=8, high=max(price, 8), close=price,
+            ))
+
+    h.mode["occupy"] = occupy_key_after_admission
+    rc, result = h.run("run", digest)
+    assert rc == 0 and result["inserted"] == result["settled"] == "1"
+    assert int(result.get("received_without_price", 0)) == missing
+    assert h.run("run", digest)[1]["reserved"] == "0" and len(h.calls) == 1
+
+
+@pytest.mark.parametrize("evidence", ["valid", "short", "session_changed", "wrong_licence",
+                                     "changed_price", "changed_stamp", "file_changed"])
+def test_history_receipt_can_verify_single_day_pilot(history, evidence):
+    h = history
+    if evidence == "short":
+        h.mode["mode"] = "short"
+    digest = h.run("preview")[1]["plan_digest"]
+    assert h.run("run", digest)[0] == 0
+    with h.s.engine.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == h.s.second).values(list_date=DAY))
+        receipt = conn.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats)).one()
+        stats = dict(receipt.stats)
+        if evidence == "session_changed":
+            stats["price_sessions"] = [str(DAY)]
+        if evidence == "wrong_licence":
+            stats["licence"] = str(uuid.UUID(int=999))
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == receipt.id).values(stats=stats))
+        if evidence == "changed_price":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == DAY).values(close=7))
+        if evidence == "changed_stamp":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == DAY).values(
+                fetched_at=h.s.current[0] - dt.timedelta(seconds=1)))
+    if evidence == "file_changed":
+        next(h.s.folder.glob("*.bytes")).write_bytes(b"[]")
+    new_dir = h.s.folder.with_name("single-day-captures")
+    args = ("--capture-only", str(new_dir), "--pilot-evidence-dir", str(h.s.folder))
+    plan = h.s.run("preview")[1]["plan_digest"]
+    pilot, result = h.s.run("pilot", plan, *args)
+    if evidence != "valid":
+        assert pilot == 1 and h.s.run("continue", plan, *args)[0] == 1
+        assert len(h.calls) == 1
+    else:
+        assert pilot == 0 and result["pilot_readback"] == "verified"
+        assert h.s.run("continue", plan, *args)[1]["inserted"] == "1"
+        assert [path for path, _ in h.calls] == [
+            fetcher.bj_history_path(CODE), fetcher.bj_history_path(h.s.second)]
