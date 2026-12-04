@@ -96,6 +96,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_settled_empty_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "settled empty daily-bar receipt and history recheck"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural listed close"], "unverified": false}
+  - {"file": "tests/backend/unit/test_bj_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural BJ prices and manual replay protection"], "unverified": false}
   - {"file": "tests/backend/unit/test_benchmark_close.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "benchmark close through worker"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_gapfill.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic gap scan and HTTP"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_consumer_c2.py", "group": "serial_pg", "keywords": ["world->pg_url", "psycopg.connect", "docker", "tmp_path", "Redis fake"], "unverified": false}

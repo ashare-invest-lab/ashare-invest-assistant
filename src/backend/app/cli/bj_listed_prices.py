@@ -35,25 +35,32 @@ class PricePlan:
     ) -> PricePlan:
         if len(days) != 1:
             raise bj.BjRefusedError("price_plan_requires_open_day")
-        pool, unknown = bj.listed_bj_plan(conn, days)
-        codes = tuple(sorted(code for code, dates in pool.items() if days[0] in dates))
-        if unknown or not codes or len(codes) != cap["max_calls"]:
+        plan = cls.listed(conn, days[0], grant, cap["tag"])
+        if len(plan.codes) != cap["max_calls"]:
+            raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
+        return plan
+
+    @classmethod
+    def listed(cls, conn: Connection, day: dt.date, grant: DailyBarsGrant, tag: str) -> PricePlan:
+        pool, unknown = bj.listed_bj_plan(conn, (day,))
+        codes = tuple(sorted(code for code, dates in pool.items() if day in dates))
+        if unknown or not codes:
             raise bj.BjRefusedError("price_plan_listed_pool_or_budget_differs")
         for code in codes:
             bj_history_path(code)
         pool_hash = hashlib.sha256(("\n".join(codes) + "\n").encode()).hexdigest()
         binding = (
-            days[0].isoformat(),
+            day.isoformat(),
             pool_hash,
             len(codes),
-            cap["tag"],
+            tag,
             str(grant.user_id),
             str(grant.licence_id),
             str(grant.receipt_id),
             grant.digest,
         )
         digest = hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
-        return cls(days[0], codes, digest, pool_hash)
+        return cls(day, codes, digest, pool_hash)
 
     def check_tag(self, conn: Connection, tag: str) -> None:
         stats = pipeline_runs.c.stats

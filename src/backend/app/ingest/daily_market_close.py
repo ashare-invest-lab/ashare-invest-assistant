@@ -24,6 +24,7 @@ from app.marketdata.daily_bars_outbox import valid_grant
 from app.marketdata.daily_finality import final_at
 
 STEP = "daily_bars.listed_close"
+BJ_PRICE_WORKFLOW = "separate_listed_prices"
 PREFIX = "DCLS-"
 START = dt.time(17, 15)
 PAGE_LIMIT = multi.MAX_CALLS_PER_TAG
@@ -107,7 +108,7 @@ def _request(conn: Connection, day: dt.date, now: dt.datetime) -> None:
             "enqueued": 0,
             "protected": 0,
             "batch_limit": PAGE_LIMIT,
-            "bj": "route_not_enabled",
+            "bj": BJ_PRICE_WORKFLOW,
             "markets": coverage(conn, pool, day, grant.licence_id, now),
         }
         conn.execute(
