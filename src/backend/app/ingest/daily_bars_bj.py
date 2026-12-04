@@ -169,7 +169,7 @@ def previously_attempted(conn: Connection, page: Page, licence: uuid.UUID) -> bo
 
 def reserve(
     conn: Connection, page: Page, cap: CallCap, licence: uuid.UUID, now: dt.datetime,
-    *, unit_evidence: dict[str, str] | None = None,
+    *, unit_evidence: dict[str, str] | None = None, price_plan: str | None = None,
 ) -> tuple[uuid.UUID, dict[str, object]]:
     stats: dict[str, object] = {
         "call_cap": cap, "licence": str(licence), "code": page.code, "adjust": page.adjust,
@@ -179,6 +179,8 @@ def reserve(
     }
     if unit_evidence is not None:
         stats["unit_evidence"] = unit_evidence
+    if price_plan is not None:
+        stats["listed_price_plan"] = price_plan
     run_id = conn.execute(
         insert(pipeline_runs).values(
             kind="daily_batch", step=BJ_HISTORY_STEP, run_date=page.end,
