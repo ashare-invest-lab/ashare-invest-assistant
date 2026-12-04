@@ -114,7 +114,7 @@ const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
  * 正文里可见的缺数 / 过期原因（评审 T-F22a M2）：stale / partial / unavailable 或有 gaps 时显示。
  * 原因含 data_licence_unavailable 时附“去设置数据证书”链接。
  */
-export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: unknown; testId?: string }) {
+export function GapNote({ status, gaps, asOf, testId = 'gap-note', inline = false }: { status: DataStatus; gaps: Gap[]; asOf?: unknown; testId?: string; inline?: boolean }) {
   if (!gaps.length && !NOTE_STATUS.includes(status)) return null;
   if (isNotApplicable(gaps)) {
     return (
@@ -130,17 +130,17 @@ export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: D
     : status === 'unavailable' ? '数据暂不可用'
     : status === 'stale' ? `数据已过期${asOf == null ? '' : asOfText === null ? '（截至时间未知）' : `（截至 ${asOfText}）`}`
     : status === 'partial' ? '部分数据缺失' : '数据提示';
+  const Note = inline ? 'span' : 'div';
   return (
-    <div className="gap-note small" role="note" aria-label="数据状态说明" data-testid={testId} data-status={status}>
-      <b>{head}</b>
-      {gaps.length ? '：' : null}
+    <Note className="gap-note small" role="note" aria-label="数据状态说明" data-testid={testId} data-status={status}>
+      {inline ? null : <><b>{head}</b>{gaps.length ? '：' : null}</>}
       {gaps.map((g, i) => (
         <span key={`${g.key}-${i}`} data-reason={g.reason}>
-          {i ? '；' : ''}{ownValue(GAP_REASON, g.reason, '未知')}（{g.message}）
+          {i ? '；' : ''}{inline ? g.message : `${ownValue(GAP_REASON, g.reason, '未知')}（${g.message}）`}
         </span>
       ))}
       {licence ? <> <Link to="/settings/data-licence" data-testid="gap-licence-link">去设置数据证书 ›</Link></> : null}
-    </div>
+    </Note>
   );
 }
 

@@ -3,6 +3,7 @@
  * 后端负责舍入与截断，前端原样显示（只加千分位）；时间一律换算到 Asia/Shanghai（Intl 显式 timeZone）。
  */
 import type { Gap, TView } from '../../api/types';
+import type { VolumeUnit } from '../../lib/min1VolumeUnit';
 
 export const T_VIEW_UNAVAILABLE = '分时数据暂不可用。';
 export const T_VIEW_CHECKING = '数据核对中';
@@ -101,7 +102,8 @@ export function notApplicableText(gaps: readonly Gap[], nonTradingDay: boolean):
  * 达阈值提示位（§3.7 ③）：只认后端阈值字段，缺省或 null 不提示；
  * 只在 fresh 时显示；partial 时只对值与阈值都齐全的那一项显示；stale、pending、unavailable 不显示。
  */
-export function tViewHints(v: TView): string[] {
+export function tViewHints(v: TView, volumeUnit?: VolumeUnit): string[] {
+  if (volumeUnit === 'unverified') return [];
   if (v.data_status !== 'fresh' && v.data_status !== 'partial') return [];
   const out: string[] = [];
   if (isDec(v.dev_pct) && isDec(v.dev_pct_threshold) && absAtLeast(v.dev_pct, v.dev_pct_threshold)) {
