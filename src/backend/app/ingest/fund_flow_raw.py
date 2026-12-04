@@ -125,16 +125,18 @@ def _bound(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> None:
         raise FundFlowError("fund_flow_scope_or_licence_mismatch")
 
 
-def _identity(s: Scope, code: str) -> dict[str, str]:
+def _identity(
+    owner: uuid.UUID, licence: uuid.UUID, code: str, start: dt.date, end: dt.date
+) -> dict[str, str]:
     return {
         "source": "mairui",
         "dataset": DATASET,
         "endpoint": ENDPOINT,
-        "owner": str(s.user_id),
-        "licence": str(s.licence_id),
+        "owner": str(owner),
+        "licence": str(licence),
         "code": code,
-        "start": s.start.isoformat(),
-        "end": s.end.isoformat(),
+        "start": start.isoformat(),
+        "end": end.isoformat(),
     }
 
 
@@ -144,7 +146,15 @@ def _key(identity: dict[str, str]) -> str:
 
 def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> Receipt | None:
     _bound(conn, grant, code, now)
-    identity = _identity(grant, code)
+    return read_window(conn, grant.user_id, grant.licence_id, code, grant.start, grant.end, now)
+
+
+def read_window(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, code: str, start: dt.date,
+    end: dt.date, now: dt.datetime,
+) -> Receipt | None:
+    """Read one owner/licence window. Callers bind the authenticated report or installed scope."""
+    identity = _identity(owner, licence, code, start, end)
     r, q = raw_payloads.c, ingest_request_log.c
     # Keep the raw marker visible if its transport evidence is absent or contradictory.
     source = raw_payloads.outerjoin(
@@ -152,7 +162,7 @@ def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) ->
         and_(
             q.id == r.request_id,
             q.dedup_key == r.params_hash,
-            q.licence_id == grant.licence_id,
+            q.licence_id == licence,
             q.dataset == DATASET,
             q.endpoint_key == KEY,
             q.requester == KIND,
@@ -182,7 +192,7 @@ def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) ->
     raw = base64.b64decode(row.body["content_base64"], validate=True)
     if hashlib.sha256(raw).hexdigest() != row.body_hash:
         raise FundFlowError("fund_flow_raw_hash_mismatch")
-    if not _matches(json.loads(raw), code, open_days(conn, grant.start, grant.end)):
+    if not _matches(json.loads(raw), code, open_days(conn, start, end)):
         raise FundFlowError("fund_flow_raw_identity_mismatch")
     return Receipt(
         row.id, row.body["request"], row.requested_at, row.fetched_at, row.body_hash, raw
@@ -260,7 +270,7 @@ def fetch_fund_flow(
             days = open_days(conn, grant.start, grant.end)
         if len(days) != 20 or (days[0], days[-1]) != (grant.start, grant.end):
             raise FundFlowError("fund_flow_requires_twenty_open_sessions")
-        identity = _identity(grant, code)
+        identity = _identity(grant.user_id, grant.licence_id, code, grant.start, grant.end)
         key = _key(identity)
         marker, attempt = uuid.uuid4(), uuid.uuid4()
         details = {"request": identity, "scope_id": str(grant.receipt_id)}

@@ -19,6 +19,7 @@ from app.db.tables.market import daily_bars
 from app.db.tables.realtime import daily_reports
 from app.marketdata.daily_amount_unit import ENDPOINT, load_amount_unit, proved_amount_unit
 from app.marketdata.daily_finality import final_at
+from app.reports.fund_flow_observation import Observation, observe
 from app.reports.models import (
     DailyReport,
     LateClose,
@@ -201,6 +202,25 @@ def late_closes(
                     fetched_at=row.fetched_at, verified_at=proof.unit.verified_at,
                 ))
         return result
+
+
+@router.get("/daily-reports/{date}/fund-flow-observation")
+def fund_flow_observation(
+    date: dt.date, code: str, viewer_id: uuid.UUID, generated_at: dt.datetime,
+    auth: AuthDep, engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> Observation:
+    from app.reports.service import latest
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        report = latest(conn, auth.user_id, date)
+        if report is None or report.generated_at != generated_at or report.account_id != account_id:
+            raise AppError(ErrorCode.NOT_FOUND)
+        if not any(s["security_code"] == code and s.get("change_from_previous") != "removed"
+                   for s in report.body["stocks"]):
+            raise AppError(ErrorCode.NOT_FOUND)
+        return observe(conn, auth.user_id, code, date, dt.datetime.now(dt.UTC))
 
 
 def project_component_clock(body: dict[str, Any], generated_at: dt.datetime) -> dict[str, Any]:
