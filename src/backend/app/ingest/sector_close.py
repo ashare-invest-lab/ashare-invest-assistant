@@ -25,6 +25,7 @@ from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.sector_fund_flows import (
     ENDPOINTS,
     VENDOR_UPDATE_TIME,
+    close_observation,
     parse_receipt,
     record_sector_fund_flows,
 )
@@ -73,7 +74,7 @@ def _attempts(conn: Connection, grant: Grant, day: dt.date) -> dict[uuid.UUID, R
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     c = calls.c
     rows = conn.execute(
-        select(c.id, c.status, c.requested_at, c.http_status, c.endpoint_key).where(
+        select(c.id, c.status, c.requested_at, c.http_status, c.endpoint_key, c.mairui_code).where(
             c.requester == REQUESTER,
             c.licence_id == grant.licence,
             c.requested_at >= start,
@@ -155,6 +156,13 @@ def _project(
         or not row["requested_at"] <= stored.fetched_at <= now
     ):
         return "unresolved"
+    if row["status"] == "failed":
+        f = sector_fund_flows.c
+        if conn.scalar(select(select(f.sector_code).where(
+            f.kind == kind.value, f.source == "mairui", f.source_licence_id == grant.licence,
+            f.trade_date == day, f.fetched_at > stored.fetched_at,
+        ).exists())):
+            return "newer_projection_exists"
     try:
         parsed = parse_receipt(body)
     except (ValueError, OverflowError):
@@ -164,18 +172,28 @@ def _project(
             reason = "empty"
         elif not any(row.values[field] is not None for row in parsed for field in FUND_FIELDS):
             reason = "no_fund_fields"
-        elif all(
-            entry.vendor_updated_at.date() == day
-            and entry.vendor_updated_at.time() >= VENDOR_UPDATE_TIME
-            and entry.vendor_updated_at <= stored.fetched_at
-            for entry in parsed
+        elif conn.scalar(
+            select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
+        ) and all(
+            close_observation(entry.vendor_updated_at, day, stored.fetched_at) for entry in parsed
         ):
             record_sector_fund_flows(
-                conn, kind=kind, licence_id=grant.licence, fetched_at=stored.fetched_at, body=body
+                conn, kind=kind, licence_id=grant.licence, fetched_at=stored.fetched_at,
+                body=body, close_day=day,
             )
             reason = "recorded"
         else:
             reason = "wrong_trade_time"
+    if row["status"] == "failed":
+        if reason == "recorded":
+            conn.execute(
+                calls.update().where(
+                    calls.c.id == key, calls.c.requested_at == row["requested_at"],
+                    calls.c.status == "failed", calls.c.mairui_code == "wrong_trade_time",
+                    calls.c.http_status == 200,
+                ).values(status="done", mairui_code="recorded_after_wrong_trade_time")
+            )
+        return reason
     _finish(
         conn,
         key,
@@ -354,7 +372,11 @@ def replay_received(engine: Engine, day: dt.date, now: dt.datetime) -> dict[str,
         result = {}
         for kind in ENDPOINTS:
             old = attempts.get(_key(grant, day, kind))
-            if old is not None and old["status"] == "queued":
+            if old is not None and (
+                old["status"] == "queued"
+                or (old["status"] == "failed" and old["http_status"] == 200
+                    and old["mairui_code"] == "wrong_trade_time")
+            ):
                 result[kind.value] = _project(conn, grant, day, kind, old, now)
             else:
                 result[kind.value] = old["status"] if old is not None else "no_receipt"

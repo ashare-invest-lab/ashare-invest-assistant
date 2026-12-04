@@ -287,6 +287,53 @@ def test_collection_does_not_promote_empty_or_wrong_date(world, collector):
     assert get(world, "concept")["items"] == []
 
 
+def test_second_before_publication_uses_observation_and_replays_without_wire(world, collector, monkeypatch):
+    collector.replies = [body.replace("15:40:02", "15:39:57") for body in collector.replies]
+    with monkeypatch.context() as old:
+        old.setattr(sector_close, "close_observation", lambda *_: False, raising=False)
+        assert [collector.tick(), collector.tick()] == ["wrong_trade_time", "wrong_trade_time"]
+    calls = sector_close.calls.c
+    with world.engine.connect() as conn:
+        originals = dict(conn.execute(select(calls.id, calls.finished_at)).all())
+    assert not stored(world)
+    assert sector_close.replay_received(world.engine, DAY, world.clock.now) == {
+        "industry": "recorded", "concept": "recorded",
+    }
+    assert set(sector_close.replay_received(world.engine, DAY, world.clock.now).values()) == {"done"}
+    assert collector.tick() == "no_work" and len(collector.calls) == 2
+    with world.engine.connect() as conn:
+        audits = conn.execute(select(calls.id, calls.finished_at, calls.mairui_code)).all()
+    assert len(audits) == 2
+    assert all(t == originals[i] and reason == "recorded_after_wrong_trade_time" for i, t, reason in audits)
+    for kind in ("industry", "concept"):
+        page = get(world, kind)
+        assert page["trade_date"] == DAY.isoformat()
+        assert page["data_as_of"] == "2026-12-03T15:39:57+08:00"
+        assert page["data_status"] == "partial"
+    world.clock.now = at("2026-12-03T15:39:58")
+    assert not get(world, "industry")["items"]
+
+
+@pytest.mark.parametrize("stamp", ["14:59:59", "23:59:59"])
+def test_close_rejects_intraday_and_future_vendor_time(world, collector, stamp):
+    collector.replies = [INDUSTRY_RECEIPT.replace("15:40:02", stamp)]
+    assert collector.tick() == "wrong_trade_time"
+    assert sector_close.replay_received(world.engine, DAY, world.clock.now)["industry"] == "wrong_trade_time"
+    assert not stored(world) and len(collector.calls) == 1
+
+
+def test_recovering_an_old_failure_preserves_later_projection(world, collector, monkeypatch):
+    collector.replies = [INDUSTRY_RECEIPT.replace("15:40:02", "15:39:57")]
+    with monkeypatch.context() as old:
+        old.setattr(sector_close, "close_observation", lambda *_: False)
+        assert collector.tick() == "wrong_trade_time"
+    record(world, INDUSTRY_RECEIPT, when="2026-12-03T18:00:00")
+    original = stored(world)
+    later = at("2026-12-03T18:01:00")
+    assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "newer_projection_exists"
+    assert stored(world) == original and len(collector.calls) == 1
+
+
 def test_existing_projection_and_withdrawal_while_in_flight(world, collector):
     record(world, INDUSTRY_RECEIPT)
     collector.replies = [CONCEPT_RECEIPT]
@@ -386,7 +433,7 @@ def test_one_industry_and_a_same_named_concept_are_written_then_served(
     assert body["sources"] == [
         {"provider": "mairui", "endpoint": "/hibk/zjhhy", "fetched_at": "2026-12-03T15:45:00+08:00"}
     ]
-    assert body["data_as_of"] == "2026-12-03T15:45:00+08:00"
+    assert body["data_as_of"] == "2026-12-03T15:40:02+08:00"
     assert body["query_as_of"] == "2026-12-03T16:00:00+08:00"
     assert [gap | {"key": gap["key"].replace("industry", "{kind}")} for gap in body["gaps"]] == [MAIN_NET_GAP]
     assert codes(body) == ["SYN-A", "SYN-B", "SYN-C"], "main_net_desc falls back to inflow descending"

@@ -18,7 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import Engine, delete, insert, select, update
+from sqlalchemy import Connection, Engine, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.bj_offline_volume import _trade_date
@@ -50,6 +50,10 @@ ReceiptBody = list[dict[str, str | None]]
 Sender = Callable[..., tuple[int, object]]
 
 
+def request_key(licence: uuid.UUID, cycle: str, path: str, query: str) -> str:
+    return hashlib.sha256(f"{licence}:{cycle}:{path}:{query}".encode()).hexdigest()
+
+
 def _body_hash(body: ReceiptBody) -> str:
     encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
@@ -75,8 +79,9 @@ def _directory(body: object, secret: str) -> ReceiptBody:
         code, exchange, name = (item.get(key) for key in ("dm", "jys", "mc"))
         if not isinstance(code, str) or not _CODE.fullmatch(code):
             continue
+        market = code[-2:]
         if (
-            exchange != code[-2:]
+            exchange not in (market, market.lower())
             or not isinstance(name, str)
             or not 1 <= len(name) <= 120
             or any(not (ch.isalnum() or ch in " -_/．·（）()") for ch in name)
@@ -85,7 +90,7 @@ def _directory(body: object, secret: str) -> ReceiptBody:
         ):
             raise ValueError("index_directory_entry_invalid")
         seen.add(code)
-        rows.append({"dm": code, "jys": exchange, "mc": name})
+        rows.append({"dm": code, "jys": market, "mc": name})
     if not rows:
         raise ValueError("index_directory_empty")
     return rows
@@ -205,6 +210,9 @@ class IndexCollector:
         stop: Path,
         halt: Path,
         sender: Sender | None = None,
+        allow_reservation: Callable[[Connection, dt.datetime, str], bool] | None = None,
+        wire_allowed: Callable[[], bool] | None = None,
+        requester: str = "ingest",
     ) -> None:
         if not secret:
             raise ValueError("index_credential_unavailable")
@@ -217,6 +225,9 @@ class IndexCollector:
         self.stop = stop
         self.halt = halt
         self.sender = sender
+        self.allow_reservation = allow_reservation
+        self.wire_allowed = wire_allowed
+        self.requester = requester
 
     def collect(
         self,
@@ -224,6 +235,7 @@ class IndexCollector:
         *,
         authorised_start: dt.date,
         codes: tuple[str, ...] = APPROVED,
+        reuse_directory: bool = False,
     ) -> IndexBatch:
         if UNVERIFIED_BJ in codes:
             raise ValueError("bj_index_endpoint_unverified")
@@ -270,7 +282,9 @@ class IndexCollector:
 
         priority = Priority.P1 if window.kind == "daily" and window.end == today else Priority.P2
         try:
-            catalog = self._get(today, count_send, priority=priority)
+            catalog = self._directory_receipt(now, codes) if reuse_directory else None
+            if catalog is None:
+                catalog = self._get(today, count_send, priority=priority)
             if catalog is None:
                 raise _BatchStoppedError("index_directory_receipt_unavailable")
             names = {row["dm"]: row for row in catalog.body}
@@ -331,6 +345,27 @@ class IndexCollector:
             issues.append(str(exc))
         return IndexBatch(wire_calls, projected, revisions, tuple(dict.fromkeys(issues)))
 
+    def _directory_receipt(self, now: dt.datetime, codes: tuple[str, ...]) -> _Receipt | None:
+        """Reuse a verified directory, including older receipts from the same licence."""
+        r, log = raw_payloads.c, ingest_request_log.c
+        with self.engine.connect() as conn:
+            link = (r.request_id == log.id) & (r.params_hash == log.dedup_key)
+            found = conn.execute(select(r.id, r.fetched_at, r.body, r.body_hash).select_from(
+                raw_payloads.join(ingest_request_log, link)
+            ).where(
+                r.endpoint == LIST_PATH, r.status == "ok", r.fetched_at <= now,
+                log.licence_id == self.licence_id, log.endpoint_key == "index_bars.list",
+                log.dataset == "index_directory", log.status == "done", log.http_status == 200,
+                log.finished_at == r.fetched_at,
+            ).order_by(r.fetched_at.desc(), r.id.desc()).limit(1)).one_or_none()
+        if found is None:
+            return None
+        if found.body is None or found.body_hash != _body_hash(found.body):
+            raise _BatchStoppedError("index_receipt_hash_conflict")
+        if not set(codes).issubset(item["dm"] for item in found.body):
+            return None
+        return _Receipt(found.id, found.fetched_at, found.body)
+
     def _get(
         self,
         today: dt.date,
@@ -346,7 +381,7 @@ class IndexCollector:
         endpoint = LIST_PATH if code is None else HISTORY_PATH
         path = endpoint if code is None else endpoint.format(code=code)
         cycle = "initial" if one_off else today.isoformat()
-        params = hashlib.sha256(f"{self.licence_id}:{cycle}:{path}:{query}".encode()).hexdigest()
+        params = request_key(self.licence_id, cycle, path, query)
         raw = raw_payloads.c
         with egress.single_egress(self.engine) as lease:
             if lease is None:
@@ -375,14 +410,17 @@ class IndexCollector:
                 if at.tzinfo is None or at.astimezone(BEIJING).date() != today:
                     raise _BatchStoppedError("index_capture_day_changed")
                 with self.engine.begin() as conn:
+                    key = ENDPOINT_KEY if code is not None else "index_bars.list"
+                    if self.allow_reservation and not self.allow_reservation(conn, at, key):
+                        raise _BatchStoppedError("index_reservation_denied")
                     conn.execute(insert(raw_payloads).values(
                         id=receipt_id, endpoint=endpoint, params_hash=params,
                         fetched_at=at, status="attempted", pinned=one_off, request_id=request_id,
                     ))
                     conn.execute(insert(ingest_request_log).values(
-                        id=request_id, requester="ingest", priority=priority.name,
+                        id=request_id, requester=self.requester, priority=priority.name,
                         dataset=DATASET if code is not None else "index_directory",
-                        endpoint_key=ENDPOINT_KEY if code is not None else "index_bars.list",
+                        endpoint_key=key,
                         symbols_count=1, dedup_key=params, status="queued",
                         licence_id=self.licence_id, requested_at=at,
                     ))
@@ -395,6 +433,7 @@ class IndexCollector:
                 secret=self.secret, priority=priority, clock=self.clock,
                 stop=self.stop, halt=self.halt, query=query, decimal=True,
                 before_send=reserve, persist_network_backoff=True,
+                wire_allowed=self.wire_allowed,
             )
             try:
                 response = (
@@ -402,7 +441,7 @@ class IndexCollector:
                     else daily_lists.daily_bars_seam(operation, sender=self.sender)
                 )
             except egress.EgressDenied as exc:
-                if reserved and exc.code in _DEFERRED:
+                if reserved and (exc.code in _DEFERRED or exc.code == "wire_authorization_denied"):
                     # The exit confirmed it never reached the wire. Release only
                     # this call's provisional marker so the window remains retryable.
                     with self.engine.begin() as conn:

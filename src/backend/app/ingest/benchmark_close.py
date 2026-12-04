@@ -1,0 +1,192 @@
+"""Opt-in, licence-owned CSI 300 updates on the existing idle ingest heartbeat."""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Callable
+from pathlib import Path
+
+from sqlalchemy import Connection, Engine, select
+from sqlalchemy.exc import NoResultFound
+
+from app.db.tables.licences import user_data_licence_status
+from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
+from app.db.tables.ops import ingest_request_log
+from app.db.tables.users import users
+from app.ingest import daily_lists
+from app.ingest.core import IngestCore
+from app.ingest.daily_bars import history_query
+from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, IndexCollector, plan_window, request_key
+from app.ingest.mode import verification_is_offline
+from app.ingest.rate_grant import Grant, read_rate_grant
+from app.ingest.vault import VaultError
+from app.marketdata.daily_finality import BEIJING
+from app.marketdata.daily_snapshot import active_licence_id
+from app.master.daily_delivery import upstream_halted
+
+ROOT = Path("/run/aia/receipts")
+KIND = "index.benchmark.close"
+SCOPE = "/hsindex/list/,/hsindex/history/000300.SH/d/"
+PREFIX = "index-benchmark-close-"
+CLOSE = dt.time(17, 10)
+
+
+def _grant(path: Path, now: dt.datetime) -> Grant | None:
+    grant = read_rate_grant(now, receipt=path, requester=KIND, endpoint=SCOPE)
+    if grant and grant.cap == 2 and path.name == f"{PREFIX}{grant.licence}.json":
+        return grant
+    return None
+
+
+def _eligible(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> bool:
+    local = at.astimezone(BEIJING)
+    licence = user_data_licence_status.c
+    return bool(
+        local.date() == day
+        and local.time() >= CLOSE
+        and not upstream_halted(conn)
+        and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
+        and conn.scalar(
+            select(users.c.id).where(
+                users.c.id == grant.owner,
+                users.c.status == "approved",
+                users.c.deleted_at.is_(None),
+            )
+        )
+        and active_licence_id(conn, grant.owner, at) == grant.licence
+        and conn.scalar(select(licence.tier).where(licence.id == grant.licence)) == "diamond"
+    )
+
+
+def _has_bar(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> bool:
+    bar = index_daily_bar_versions.c
+    return bool(
+        conn.scalar(
+            select(
+                select(bar.code)
+                .where(
+                    bar.code == BENCHMARK,
+                    bar.licence_id == grant.licence,
+                    bar.trade_date == day,
+                    bar.seen_at <= now,
+                )
+                .exists()
+            )
+        )
+    )
+
+
+def _collect(
+    engine: Engine,
+    core: IngestCore,
+    path: Path,
+    grant: Grant,
+    now: dt.datetime,
+    clock: Callable[[], dt.datetime],
+) -> bool:
+    day = now.astimezone(BEIJING).date()
+    calendar = trading_calendar.c
+    with engine.connect() as conn:
+        if not _eligible(conn, grant, day, now) or _has_bar(conn, grant, day, now):
+            return False
+        previous = conn.scalar(
+            select(calendar.date)
+            .where(calendar.is_open.is_(True), calendar.date < day)
+            .order_by(calendar.date.desc())
+            .limit(1)
+        )
+        # Do not infer a previous session across missing calendar dates.
+        if previous is not None:
+            covered = list(
+                conn.scalars(select(calendar.date).where(calendar.date.between(previous, day)))
+            )
+            if len(covered) != (day - previous).days + 1:
+                previous = None
+        if previous is not None and _has_bar(conn, grant, previous, now):
+            # An earlier two-session attempt keeps its original key for recovery, even
+            # when another collection has since supplied the previous close.
+            both = request_key(
+                grant.licence,
+                "initial",
+                HISTORY_PATH.format(code=BENCHMARK),
+                history_query(previous, day),
+            )
+            raw = raw_payloads.c
+            if (
+                conn.scalar(
+                    select(raw.id).where(raw.endpoint == HISTORY_PATH, raw.params_hash == both)
+                )
+                is None
+            ):
+                previous = None
+    start = previous or day
+    window = plan_window(engine, authorised_start=start, through=day, kind="history")
+    if window is None:
+        return False
+
+    def allow(conn: Connection, at: dt.datetime, endpoint: str) -> bool:
+        if (
+            verification_is_offline()
+            or _grant(path, at) != grant
+            or not _eligible(conn, grant, day, at)
+        ):
+            return False
+        if _has_bar(conn, grant, day, at):
+            return False
+        # The shared egress lease encloses this check and the committed reservation.
+        # Failed and unknown attempts keep their budget across process restarts.
+        lower = dt.datetime.combine(day, dt.time(), BEIJING)
+        log = ingest_request_log.c
+        used = list(
+            conn.scalars(
+                select(log.endpoint_key).where(
+                    log.requester == KIND,
+                    log.licence_id == grant.licence,
+                    log.status != "dropped",
+                    log.requested_at >= lower,
+                    log.requested_at < lower + dt.timedelta(days=1),
+                )
+            )
+        )
+        return len(used) < grant.cap and endpoint not in used
+
+    def wire_allowed() -> bool:
+        with engine.connect() as conn:
+            if not _eligible(conn, grant, day, clock()):
+                return False
+        return not verification_is_offline() and _grant(path, clock()) == grant
+
+    batch = IndexCollector(
+        engine,
+        core=core,
+        owner=grant.owner,
+        licence_id=grant.licence,
+        secret=daily_lists.credential(engine, grant.licence),
+        clock=clock,
+        stop=daily_lists.STOP,
+        halt=daily_lists.HALT,
+        allow_reservation=allow,
+        wire_allowed=wire_allowed,
+        requester=KIND,
+    ).collect(window, authorised_start=start, codes=(BENCHMARK,), reuse_directory=True)
+    return bool(batch.wire_calls or batch.deferred_reason)
+
+
+def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) -> None:
+    now = clock()
+    if (
+        now.astimezone(BEIJING).time() < CLOSE
+        or verification_is_offline()
+        or daily_lists.STOP.exists()
+        or daily_lists.HALT.exists()
+    ):
+        return
+    for path in sorted(ROOT.glob(f"{PREFIX}*.json")):
+        grant = _grant(path, now)
+        if grant:
+            try:
+                if _collect(engine, core, path, grant, now, clock):
+                    return
+            except (NoResultFound, VaultError):
+                # A removed or unreadable licence must not starve a different owner.
+                continue

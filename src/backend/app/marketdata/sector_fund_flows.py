@@ -25,6 +25,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.db.tables.market import sector_fund_flows as flows
 from app.db.tables.market import trading_calendar
 from app.marketdata.daily_finality import BEIJING
+from app.marketdata.quotes_read import MARKET_CLOSE
 from app.schemas.enums import DataStatus, GapReason, IndustryTaxonomy, SectorKind, SectorSort
 
 PROVIDER: Final = "mairui"
@@ -148,6 +149,15 @@ def _published(day: dt.date) -> dt.datetime:
     return dt.datetime.combine(day, VENDOR_UPDATE_TIME, BEIJING)
 
 
+def close_observation(observed: dt.datetime, day: dt.date, received: dt.datetime) -> bool:
+    """A post-close observation actually received after the scheduled publication."""
+    return (
+        observed.astimezone(BEIJING).date() == day
+        and dt.datetime.combine(day, MARKET_CLOSE, BEIJING) <= observed <= received
+        and _published(day) <= received
+    )
+
+
 def _open_days(conn: Connection, through: dt.date) -> list[dt.date] | None:
     rows = conn.execute(
         select(trading_calendar.c.date, trading_calendar.c.is_open)
@@ -181,6 +191,7 @@ def record_sector_fund_flows(
     licence_id: uuid.UUID,
     fetched_at: dt.datetime,
     body: str | bytes,
+    close_day: dt.date | None = None,
 ) -> Recorded:
     """Append received rows under ``licence_id``; identical replays write nothing."""
     if fetched_at.tzinfo is None:
@@ -194,9 +205,15 @@ def record_sector_fund_flows(
         if anchor_day not in calendar_days:
             calendar_days[anchor_day] = _open_days(conn, anchor_day)
         days = calendar_days[anchor_day]
-        trade_date = (
-            next((d for d in days if _published(d) <= anchor), None) if days is not None else None
-        )
+        trade_date: dt.date | None
+        if close_day is not None:
+            if close_day not in (days or ()) or not close_observation(
+                row.vendor_updated_at, close_day, fetched_at
+            ):
+                raise SectorFlowReceiptError("no_qualified_trade_date")
+            trade_date = close_day
+        else:
+            trade_date = next((d for d in days or () if _published(d) <= anchor), None)
         if trade_date is None:
             raise SectorFlowReceiptError("no_qualified_trade_date")
         placed.append((row, trade_date))
@@ -305,14 +322,14 @@ def read_sector_fund_flows(
         select(
             c.trade_date, c.sector_code, c.name, c.change_pct, c.inflow, c.outflow,
             c.net_inflow, c.net_inflow_pct, c.leader_code, c.leader_name, c.revision,
-            c.fetched_at,
+            c.fetched_at, c.vendor_updated_at,
             func.row_number().over(
                 partition_by=(c.trade_date, c.sector_code), order_by=c.revision.desc(),
             ).label("position"),
         )
         .where(
             c.kind == kind.value, c.source == PROVIDER, c.source_licence_id == licence_id,
-            c.fetched_at <= now,
+            c.fetched_at <= now, c.vendor_updated_at <= c.fetched_at,
         )
         .subquery()
     )
@@ -326,6 +343,7 @@ def read_sector_fund_flows(
     trade_date = max(row.trade_date for row in latest)
     page = _order([row for row in latest if row.trade_date == trade_date], sort)[:limit]
     first = min(row.fetched_at for row in page).astimezone(BEIJING).isoformat()
+    observed = min(row.vendor_updated_at for row in page)
     gaps: list[dict[str, str]] = [
         {
             "key": f"sector_flows.{kind.value}.main_net",
@@ -353,7 +371,7 @@ def read_sector_fund_flows(
         "items": [_item(row) for row in page],
         "sources": [{"provider": PROVIDER, "endpoint": ENDPOINTS[kind], "fetched_at": first}],
         "data_status": DataStatus.PARTIAL.value,
-        "data_as_of": first,
+        "data_as_of": observed.astimezone(BEIJING).isoformat(),
         "gaps": gaps,
         "query_as_of": now.astimezone(BEIJING).isoformat(),
     }
