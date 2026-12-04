@@ -948,3 +948,57 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: exit 0
+
+  main-pr-ci:
+    name: ${{ format('{0}-pr-ci-complete', github.event_name == 'pull_request' && github.base_ref || format('event-{0}', github.event_name)) }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+    needs:
+      - changes
+      - backend-lint
+      - backend-shard
+      - backend
+      - coverage-base
+      - frontend
+      - contract
+      - migrations
+      - image
+      - frontend-image
+      - pip-audit
+      - licenses
+      - fixtures
+      - gateway-limits
+      - secret-boundary
+      - ignored-sources
+      - coverage-base-docs
+      - backend-docs
+      - frontend-docs
+      - contract-docs
+      - migrations-docs
+      - image-docs
+      - frontend-image-docs
+      - pip-audit-docs
+      - licenses-docs
+      - gateway-limits-docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify completed CI route
+        shell: python
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          TARGET_REF: ${{ github.base_ref }}
+        run: |
+          import json
+          import os
+          import sys
+
+          jobs = json.loads(os.environ["NEEDS"])
+          route = jobs["changes"]["outputs"].get("docs_only")
+          if os.environ["TARGET_REF"] != "main" or route not in {"true", "false"}:
+              sys.exit("Missing main PR classification")
+          common = {"changes", "fixtures", "secret-boundary", "ignored-sources"}
+          for name, job in jobs.items():
+              selected = name in common or name.endswith("-docs") == (route == "true")
+              expected = "success" if selected else "skipped"
+              if job["result"] != expected:
+                  sys.exit(f"{name}: expected {expected}, got {job['result']}")
