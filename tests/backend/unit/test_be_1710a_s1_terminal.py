@@ -332,7 +332,7 @@ def test_terminal_snapshot_wins_over_unfinalized_daily_row(
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
 
 
-@pytest.mark.parametrize("transition", ["next_session", "formal_close"])
+@pytest.mark.parametrize("transition", ["next_session", "formal_close", "nontrading_day_close"])
 def test_terminal_carries_verified_closing_observation(rows, business_config, clock, transition):
     stamp = slice1.at(DAY, "15:30") + dt.timedelta(seconds=27)
     batch = uuid.uuid4()
@@ -371,11 +371,26 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
         assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]
     else:
         clock.now = slice1.at(DAY, "17:10")
+        if transition == "nontrading_day_close":
+            next_day = DAY + dt.timedelta(days=1)
+            rows.conn.execute(
+                pg_insert(trading_calendar).values(date=next_day, is_open=False)
+                .on_conflict_do_update(
+                    index_elements=[trading_calendar.c.date], set_={"is_open": False},
+                )
+            )
+            clock.now = slice1.at(next_day, "00:29")
         rows.conn.execute(update(daily_bars).where(
             daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
         ).values(fetched_at=clock.now))
+        if transition == "nontrading_day_close":
+            visible_at = clock.now
+            clock.now -= dt.timedelta(seconds=1)
+            assert quote_row(1)["quote"] == pending["quote"]
+            clock.now = visible_at
         formal = quote_row(0)
         assert formal["data_status"] == "fresh"
         assert Decimal(formal["quote"]["price"]) == EARLY_PRICE
         assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
+        assert formal["quote"]["formal_close_at"] == formal["quote"]["t"]
         assert "closing_snapshot_at" not in formal["quote"]
