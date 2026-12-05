@@ -20,6 +20,7 @@ from alembic.operations import Operations
 from app.aggregates.models import MarketClock
 from app.config import Settings
 from app.config_files import IngestConfig
+from app.db.migration_check import MigrationLineageError
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -40,7 +41,16 @@ from app.marketdata.daily_bars import (
 from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, final_at
 from app.schemas.enums import MarketSession
 from psycopg import sql
-from sqlalchemy import Connection, Engine, create_engine, delete, func, insert, select
+from sqlalchemy import (
+    Connection,
+    Engine,
+    create_engine,
+    delete,
+    func,
+    insert,
+    select,
+    update,
+)
 from sqlalchemy.engine import make_url
 
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
@@ -261,6 +271,75 @@ def test_empty_migration_downgrade_and_upgrade(db) -> None:
     with engine.connect() as conn:
         assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
     command.upgrade(config, "head")
+
+
+def test_projection_visibility_recovers_committed_receipt_without_wire(
+    db, monkeypatch, tmp_path,
+) -> None:
+    engine, config = db
+    command.downgrade(config, "0056")
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        legacy = receipt(conn, STAMP, payload(DAY, Decimal(11)), licence_id=other_licence)
+        assert upsert_index_daily_bars(
+            conn, [bar(INDEX, Decimal(11))], code=INDEX, licence_id=other_licence,
+            receipt_id=legacy, seen_at=STAMP,
+        ) == (1, 1)
+        conn.execute(update(raw_payloads).where(raw_payloads.c.id == legacy).values(
+            status="projected",
+        ))
+    command.upgrade(config, "head")
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    calls = []
+
+    def send(path, supplied, query="", *, decimal):
+        assert supplied == "synthetic" and decimal
+        calls.append(path)
+        if path == index_bars.LIST_PATH:
+            return 200, [{"dm": INDEX, "mc": "合成指数", "jys": "SH"}]
+        assert path == ENDPOINT.format(code=INDEX)
+        return 200, payload(DAY, Decimal(12))
+
+    collector = make_collector(engine, owner, licence, tmp_path, send)
+    window = IndexWindow(DAY, DAY, "daily")
+    stamp = raw_payloads.c.index_projected_at
+    observation = select(stamp).where(raw_payloads.c.id == index_daily_bar_versions.c.raw_payload_id,
+        index_daily_bar_versions.c.licence_id == licence)
+
+    class ObservationInterrupted(Exception):
+        pass
+
+    observe = collector._observe_projection
+
+    def interrupt_after_projection(code, receipt_id=None):
+        if receipt_id is None:
+            observe(code)
+            return
+        with engine.connect() as conn:
+            assert conn.execute(observation).one() == (None,)
+        raise ObservationInterrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collector, "_observe_projection", interrupt_after_projection)
+        with pytest.raises(ObservationInterrupted):
+            collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    with engine.connect() as conn:
+        before_retry = conn.scalar(select(func.clock_timestamp()))
+    retry = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (retry.wire_calls, retry.projected, retry.revisions) == (0, 0, 0)
+    with engine.connect() as conn:
+        first = conn.execute(observation).scalar_one()
+        assert before_retry <= first <= conn.scalar(select(func.clock_timestamp()))
+        assert conn.scalar(select(stamp).where(raw_payloads.c.id == legacy)) is None
+    assert collector.collect(window, authorised_start=DAY, codes=(INDEX,)).wire_calls == 0
+    with engine.connect() as conn:
+        assert conn.execute(observation).scalar_one() == first
+    assert calls == [index_bars.LIST_PATH, ENDPOINT.format(code=INDEX)]
+    with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0057"):
+        command.downgrade(config, "0056")
+    print("committed_projection_recovered=true replay_wire=0 first_stamp_kept=true legacy_other_licence=null")
 
 
 def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_path) -> None:

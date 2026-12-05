@@ -182,6 +182,29 @@ def _require_empty_financial_versions(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_index_projection_visibility(conn: Connection | None) -> None:
+    if conn is None or not conn.in_transaction():
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: online migration transaction required"
+        )
+    try:
+        conn.execute(text("LOCK TABLE market.raw_payloads IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.raw_payloads') "
+            "AND NOT EXISTS (SELECT 1 FROM market.raw_payloads "
+            "WHERE index_projected_at IS NOT NULL)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: index projection visibility check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: retained index projection visibility exists; keep 0057"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -189,6 +212,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0057" in removed:
+        _require_empty_index_projection_visibility(conn)
     if "0056" in removed:
         _require_empty_financial_versions(conn)
     if "0055" in removed:

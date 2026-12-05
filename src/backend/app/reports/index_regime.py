@@ -16,7 +16,7 @@ from typing import Any
 from sqlalchemy import Connection, Row, func, select
 
 from app.config import get_settings
-from app.db.tables.market import index_daily_bar_versions, trading_calendar
+from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
 from app.marketdata.index_bars import ENDPOINT, SOURCE, final_at
 from app.reference_files import CalendarReference, load_reference_file
 from app.schemas.enums import DataProvider, EpistemicType, MarketRegime
@@ -44,6 +44,7 @@ class IndexRegime:
     value: MarketRegime | None = None
     gap: str | None = None
     available_at: dt.datetime | None = None
+    received_at: dt.datetime | None = None
     input_hash: str | None = None
     sessions: int = 0
 
@@ -54,7 +55,10 @@ class IndexRegime:
         return f"沪深300指数趋势（F50）{LABELS[self.value]}"
 
     def evidence(self, namespace: str) -> Evidence:
-        if self.value is None or self.available_at is None or self.input_hash is None:
+        if (
+            self.value is None or self.available_at is None or self.received_at is None
+            or self.input_hash is None
+        ):
             raise ValueError("missing_index_regime_evidence")
         return Evidence(
             id=f"{namespace}:{FEATURE}:{self.input_hash}",
@@ -64,7 +68,7 @@ class IndexRegime:
             provider=DataProvider.MAIRUI,
             endpoint=ENDPOINT.format(code=BENCHMARK),
             data_as_of=self.available_at,
-            fetched_at=self.available_at,
+            fetched_at=self.received_at,
             epistemic_type=EpistemicType.ESTIMATE,
         )
 
@@ -164,19 +168,28 @@ def read(
         return IndexRegime(gap="沪深300指数趋势缺少本人可用的数据许可")
 
     version = index_daily_bar_versions.c
+    projected_at = raw_payloads.c.index_projected_at
+    index_receipts = index_daily_bar_versions.join(
+        raw_payloads, version.raw_payload_id == raw_payloads.c.id,
+    )
     eligible = (
         version.code == BENCHMARK,
         version.licence_id == licence,
         version.trade_date <= day,
         version.seen_at <= cutoff,
+        projected_at <= cutoff,
     )
-    first = select(func.min(version.trade_date)).where(*eligible).scalar_subquery()
+    first = (
+        select(func.min(version.trade_date)).select_from(index_receipts)
+        .where(*eligible).scalar_subquery()
+    )
     ranked = (
         select(
             version.trade_date,
             version.close,
             version.seen_at,
             version.bar_hash,
+            projected_at,
             func.row_number()
             .over(
                 partition_by=version.trade_date,
@@ -184,6 +197,7 @@ def read(
             )
             .label("position"),
         )
+        .select_from(index_receipts)
         .where(*eligible)
         .subquery()
     )
@@ -198,6 +212,7 @@ def read(
             ranked.c.close,
             ranked.c.seen_at,
             ranked.c.bar_hash,
+            ranked.c.index_projected_at,
         )
         .select_from(trading_calendar)
         .outerjoin(ranked, (ranked.c.trade_date == calendar.date) & (ranked.c.position == 1))
@@ -214,7 +229,7 @@ def read(
     confirmed = previous = None
     sessions = 0
     digest = hashlib.sha256()
-    available_at = calendar_day = None
+    available_at = received_at = calendar_day = None
     for row in rows:
         calendar_at = _calendar_available(row, cutoff, audit)
         if calendar_at is None:
@@ -224,7 +239,7 @@ def read(
         if calendar_day is not None and row.date - calendar_day != dt.timedelta(days=1):
             # Unproved calendar dates delimit the reconstructible state, not a closed session.
             prices.clear()
-            confirmed = previous = available_at = None
+            confirmed = previous = available_at = received_at = None
             sessions = 0
             digest = hashlib.sha256()
         calendar_day = row.date
@@ -243,9 +258,11 @@ def read(
             return IndexRegime(gap="沪深300指数趋势缺少45根预热日线或可复算前态")
         sessions += 1
         prices.append(row.close)
-        available_at = max(available_at, row.seen_at)
+        available_at = max(available_at, row.index_projected_at)
+        received_at = row.seen_at if received_at is None else max(received_at, row.seen_at)
         stamp = row.seen_at.astimezone(dt.UTC).isoformat()
-        digest.update(f"index:{row.date}:{row.bar_hash}:{stamp}\n".encode())
+        projected_stamp = row.index_projected_at.astimezone(dt.UTC).isoformat()
+        digest.update(f"index:{row.date}:{row.bar_hash}:{stamp}:{projected_stamp}\n".encode())
         if len(prices) >= MIN_VALID:
             raw = raw_regime(prices)
             # Initialize the observed series at its first valid raw reading.
@@ -256,6 +273,7 @@ def read(
     return IndexRegime(
         confirmed,
         available_at=available_at,
+        received_at=received_at,
         input_hash=digest.hexdigest(),
         sessions=sessions,
     )

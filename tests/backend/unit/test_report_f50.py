@@ -11,7 +11,11 @@ from types import SimpleNamespace
 
 from app.auth import deps
 from app.config import Settings
-from app.db.tables.market import index_daily_bar_versions, trading_calendar
+from app.db.tables.market import (
+    index_daily_bar_versions,
+    raw_payloads,
+    trading_calendar,
+)
 from app.db.tables.realtime import daily_reports
 from app.db.tables.research import watchlist_items
 from app.ingest import egress
@@ -63,6 +67,13 @@ def feature(body):
     )
 
 
+def set_historical_visibility(conn, raw, when):
+    """Assign the fictional fixture's post-commit time to its historical receipt."""
+    conn.execute(update(raw_payloads).where(raw_payloads.c.id == raw).values(
+        status="projected", index_projected_at=when,
+    ))
+
+
 def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     engine, _ = index_db
     days = [
@@ -78,6 +89,16 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     )
     monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
     monkeypatch.setattr(egress, "get_settings", lambda: settings)
+
+    def record_fixture_visibility(collector, code, raw=None):
+        if raw is not None:
+            with collector.engine.begin() as conn:
+                received = conn.scalar(select(raw_payloads.c.fetched_at).where(
+                    raw_payloads.c.id == raw,
+                ))
+                set_historical_visibility(conn, raw, received + dt.timedelta(seconds=1))
+
+    monkeypatch.setattr(index_fixture.IndexCollector, "_observe_projection", record_fixture_visibility)
     reader = engine.execution_options(postgresql_readonly=True)
     with engine.begin() as conn:
         owner, licence = seed_owner(conn)
@@ -164,6 +185,7 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     assert candidate["value"] == "uptrend"
     assert candidate["endpoint"] == "/hsindex/history/000300.SH/d/"
     assert dt.datetime.fromisoformat(candidate["fetched_at"]) == SEEN
+    assert dt.datetime.fromisoformat(candidate["data_as_of"]) == SEEN + dt.timedelta(seconds=1)
     assert [candidate["id"]] in [
         line["evidence_ids"] for line in result["market"]["summary"]
     ]
@@ -231,6 +253,7 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
                 receipt_id=raw,
                 seen_at=received_at,
             )
+            set_historical_visibility(conn, raw, received_at)
             assert revisions == len(sessions)
         for user in (
             stranger,
@@ -245,15 +268,18 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
             confirmed_owner,
         ):
             service.build(conn, user, DAY, GENERATED)
-        # A lawful same-licence late revision must not rewrite either existing archive.
-        assert index_fixture.write(
-            conn,
-            Decimal(1),
-            CUTOFF + dt.timedelta(seconds=1),
-            code=BENCHMARK,
-            day=DAY,
-            licence_id=licence,
+        # Rebuilding must keep the prior eligible edition even when a correction's
+        # raw receipt predates the cutoff and only its projection arrived later.
+        received_at = SEEN + dt.timedelta(minutes=1)
+        correction = index_fixture.receipt(
+            conn, received_at, index_fixture.payload(DAY, Decimal(1)), licence_id=licence,
+        )
+        assert upsert_index_daily_bars(
+            conn, [index_fixture.bar(BENCHMARK, Decimal(1))], code=BENCHMARK,
+            licence_id=licence, receipt_id=correction, seen_at=received_at,
         ) == (1, 1)
+        set_historical_visibility(conn, correction, CUTOFF + dt.timedelta(seconds=1))
+        service.build(conn, owner, DAY, GENERATED)
     for user in (stranger, short_owner, late_owner, no_current_owner):
         view = report(reader, user, settings)
         assert feature(view) is None
@@ -346,3 +372,59 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         service.build(conn, owner, DAY, GENERATED)
     assert feature(report(reader, owner, settings))["value"] == "uptrend"
     print("unproved_older_calendar_date_rewarms_from_known_suffix=true")
+
+
+def test_f50_same_cutoff_excludes_late_projection(index_db, monkeypatch, tmp_path):
+    engine, _ = index_db
+    sessions = [
+        dt.date.fromisoformat(day)
+        for day in json.loads(Path("config/trading_calendar.json").read_text())["open_days"]
+        if day <= str(DAY)
+    ][-61:]
+    settings = Settings(app_env="test", database_url=None, redis_url=None, _env_file=None)
+    monkeypatch.setenv("SECRETS_DIR", str(tmp_path))
+    reader = engine.execution_options(postgresql_readonly=True)
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, BENCHMARK, "index")
+        conn.execute(insert(trading_calendar), [
+            {"date": date, "is_open": date in sessions}
+            for date in (
+                sessions[0] + dt.timedelta(days=n)
+                for n in range((DAY - sessions[0]).days + 1)
+            )
+        ])
+        body = [index_fixture.payload(day, Decimal(100 + n))[0] for n, day in enumerate(sessions)]
+        raw = index_fixture.receipt(conn, SEEN, body, licence_id=licence)
+        old_id = service.build(conn, owner, DAY, GENERATED)
+    first_report = report(reader, owner, settings)
+    assert feature(first_report) is None
+
+    with engine.begin() as conn:
+        assert conn.scalar(select(func.clock_timestamp())) > CUTOFF > SEEN
+        bars = [index_fixture.bar(BENCHMARK, Decimal(100 + n), day) for n, day in enumerate(sessions)]
+        assert upsert_index_daily_bars(
+            conn, bars, code=BENCHMARK, licence_id=licence, receipt_id=raw, seen_at=SEEN,
+        ) == (61, 61)
+        conn.execute(update(raw_payloads).where(raw_payloads.c.id == raw).values(status="projected"))
+
+    def no_wire(*args, **kwargs):
+        raise AssertionError("projection observation attempted upstream")
+
+    collector = index_fixture.make_collector(engine, owner, licence, tmp_path, no_wire)
+    # Keep this regression runnable on the preserved previous candidate to prove the old red.
+    observe = getattr(collector, "_observe_projection", None)
+    if observe is not None:
+        with reader.connect() as conn:
+            stamp = select(raw_payloads.c.index_projected_at).where(raw_payloads.c.id == raw)
+            assert conn.scalar(stamp) is None
+        observe(BENCHMARK, raw)
+        with reader.connect() as conn:
+            assert conn.scalar(stamp) > CUTOFF
+    with engine.begin() as conn:
+        regenerated = service.build(conn, owner, DAY, GENERATED)
+        old_body = conn.scalar(select(daily_reports.c.body).where(daily_reports.c.id == old_id))
+    result = report(reader, owner, settings)
+    assert feature(result) is None, "late committed projection leaked into earlier F50 report cutoff"
+    assert result == first_report == old_body and regenerated == old_id
+    print("raw_before_cutoff=true projection_committed_after_cutoff=true f50=null archive_identical=true")

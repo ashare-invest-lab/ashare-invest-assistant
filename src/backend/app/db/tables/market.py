@@ -958,6 +958,12 @@ raw_payloads = Table(
     uuid_col("request_id"),
     uuid_col("batch_id"),
     Column("pinned", Boolean, nullable=False, server_default=text("false")),
+    ts("index_projected_at", comment="指数正式投影提交后首次观察到的时刻"),
+    CheckConstraint(
+        "index_projected_at IS NULL OR (endpoint = '/hsindex/history/{code}/d/' "
+        "AND status IS NOT DISTINCT FROM 'projected' AND index_projected_at >= fetched_at)",
+        name="index_projection_visibility",
+    ),
     schema=MARKET,
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
 )
