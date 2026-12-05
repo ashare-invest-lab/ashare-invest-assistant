@@ -24,7 +24,7 @@ from app.db.tables.market import (
 from app.db.tables.realtime import daily_reports
 from app.db.tables.research import watchlist_items
 from app.reports import service
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, event, insert, select, update
 
 from tests.backend.unit.test_close_limit_1418_pg import seed_rule
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
@@ -599,3 +599,28 @@ def test_master_after_historical_day_but_visible_at_report_cutoff(index_db):  # 
     assert facts(body) == {COUNT: None, UP: "True", DOWN: "False"}
     assert gap_messages(body, COUNT) == "六维事实缺口：证券主档的观察日期晚于被核交易日"
     assert gap_messages(body, UP) == gap_messages(body, DOWN) == ""
+
+@pytest.mark.parametrize(("master_late", "expected_sql"), [(True, 0), (False, 1)])
+def test_market_count_skips_unneeded_limit_diagnostics(index_db, master_late, expected_sql):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        _, licence = seed(conn, rule_source=None)
+        stock = dict(conn.execute(select(securities).where(securities.c.code == CODE)).mappings().one())
+        bar = dict(conn.execute(select(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
+        )).mappings().one())
+        if master_late:
+            stock["master_as_of"] = at(DAY, 18)
+        # Include an explicit nontrading stock, already verified without price inputs.
+        halted = {**stock, "code": "999992.SH"}
+        bars = {CODE: bar, halted["code"]: {**bar, "is_suspended": True, "volume": 0}}
+        statements = []
+        def count_sql(_conn, _cursor, sql, *_args):
+            statements.append(sql)
+        event.listen(conn, "before_cursor_execute", count_sql)
+        try:
+            counts = close_limit_counts(conn, [stock, halted], bars, DAY, at(DAY, 17, 30), licence=licence)
+        finally:
+            event.remove(conn, "before_cursor_execute", count_sql)
+    assert (counts.eligible, counts.verified, counts.up, counts.down) == (2, 1, 0, 0)
+    assert len(statements) == expected_sql

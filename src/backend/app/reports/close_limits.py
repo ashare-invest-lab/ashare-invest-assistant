@@ -207,7 +207,8 @@ def read(
     observations: dict[str, list[tuple[DayStatus, dict[str, Any]]]] = defaultdict(list)
     for d in dates:  # newest first
         facts = verified_limit_days(
-            conn, stocks, bars[d], d, cutoff, licence=licence, sessions=verified_report_sessions,
+            conn, stocks, bars[d], d, cutoff, licence=licence,
+            explain=True, sessions=verified_report_sessions,
         )
         for code in codes:
             observations[code].append(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
@@ -139,27 +139,29 @@ def verified_sessions(
     return opens if len(days) == (day - opens[-1]).days + 1 else ()
 
 
-def _master_issues(stock: Mapping[str, object], day: dt.date, as_of: dt.datetime) -> list[str]:
+def _master_issues(
+    stock: Mapping[str, object], day: dt.date, as_of: dt.datetime,
+) -> tuple[str, ...]:
     stamp = stock.get("master_as_of")
     if not isinstance(stamp, dt.datetime) or stamp.tzinfo is None:
-        return ["证券主档缺少可核的观察时点"]
+        return ("证券主档缺少可核的观察时点",)
     if stamp > as_of:
-        return ["证券主档的观察时点晚于日报截止"]
+        return ("证券主档的观察时点晚于日报截止",)
     if stamp.astimezone(BEIJING).date() > day:
-        return ["证券主档的观察日期晚于被核交易日"]
+        return ("证券主档的观察日期晚于被核交易日",)
     if stock.get("master_source") != "exchange":
-        return ["证券主档缺少交易所来源依据"]
-    issues = []
+        return ("证券主档缺少交易所来源依据",)
+    issues: tuple[str, ...] = ()
     exchange, listed_on = stock.get("exchange"), stock.get("list_date")
     if not isinstance(exchange, str) or not str(stock["code"]).endswith("." + exchange):
-        issues.append("证券主档的交易所与证券标识未核实")
+        issues += ("证券主档的交易所与证券标识未核实",)
     elif stock.get("board") not in EXCHANGE_BOARDS.get(exchange, set()):
-        issues.append("证券主档的交易板别缺少适用限价依据")
+        issues += ("证券主档的交易板别缺少适用限价依据",)
     if (
         not isinstance(listed_on, dt.date) or listed_on > day
         or stock.get("list_date_basis") != "listing"
     ):
-        issues.append("证券主档缺少当日适用的上市日期依据")
+        issues += ("证券主档缺少当日适用的上市日期依据",)
     return issues
 
 
@@ -190,6 +192,33 @@ def _risk_flag(
     return "unverified"
 
 
+def _eligibility_issues(
+    rule: tuple[MarketRuleSegment, dt.datetime] | str,
+    master: tuple[str, ...],
+    state: RowMapping | None,
+    source: str | None,
+    day: dt.date,
+    listed_on: object,
+    flag: object,
+    missing_ipo_calendar: bool,
+) -> Iterator[str]:
+    if isinstance(rule, str):
+        yield rule
+    yield from master
+    if state is None or state["snapshot_source"] != source or state["reason"] != "exchange_list":
+        yield "截止前未核实当日上市状态期间"
+    elif state["listing_status"] != "listed":
+        yield "当日上市状态期间未确认为在市"
+    elif not master and state["valid_from"] == day and listed_on != day:
+        yield "当日上市状态期间的起点缺少首次或重新上市依据"
+    if flag == "unverified":
+        yield "截止前未核实当日适用的风险警示状态"
+    elif flag not in (None, "st", "star_st"):
+        yield "当日风险警示状态已确认，缺适用的限价处理依据"
+    if missing_ipo_calendar:
+        yield "判断新股免限所需的开市日历未核实"
+
+
 def verified_limit_days(
     conn: Connection,
     stocks: Sequence[Mapping[str, object]],
@@ -198,6 +227,7 @@ def verified_limit_days(
     as_of: dt.datetime,
     *,
     licence: UUID,
+    explain: bool = False,
     sessions: Callable[
         [Connection, dt.date, dt.datetime, int], tuple[dt.date, ...]
     ] = verified_sessions,
@@ -205,6 +235,7 @@ def verified_limit_days(
     """Classify each supplied final bar, retaining independent failures for the report."""
     facts: dict[str, VerifiedLimitDay | ExcludedLimitDay | UnverifiedLimitDay] = {}
     traded: dict[str, Mapping[str, object]] = {}
+    master_gaps: dict[str, tuple[str, ...]] = {}
     for stock in stocks:
         code = str(stock["code"])
         bar = bars.get(code)
@@ -216,13 +247,20 @@ def verified_limit_days(
         elif (
             suspended is False and isinstance(volume, Decimal) and volume.is_finite() and volume > 0
         ):
+            gaps = _master_issues(stock, day, as_of)
+            if gaps:
+                if not explain:
+                    continue
+                master_gaps[code] = gaps
             traded[code] = stock
-        else:
+        elif explain:
             facts[code] = UnverifiedLimitDay(("停牌标记或成交量不足以确认有效日线",))
 
     if not traded:
         return facts
     rule = _rule_segment(conn, day, as_of)
+    if isinstance(rule, str) and not explain:
+        return facts
     codes = list(traded)
     listing = _periods(conn, security_listing_status_history, codes, day, as_of)
     risk = _periods(conn, security_risk_flag_history, codes, day, as_of)
@@ -245,47 +283,39 @@ def verified_limit_days(
     ipo_days = rule[0].no_limit.registered_ipo_first_days if not isinstance(rule, str) else 0
     recent = sessions(conn, day, as_of, ipo_days) if ipo_days else ()
     for code, stock in traded.items():
-        issues = []
-        if isinstance(rule, str):
-            issues.append(rule)
-        master_issues = _master_issues(stock, day, as_of)
-        issues.extend(master_issues)
-
-        # Validate historical periods against the instrument identity, even if the
-        # current master record cannot establish the board at this cutoff.
+        # The history's source is validated against the instrument identity even
+        # if its current master cannot establish the board at this cutoff.
         source = EXCHANGE_LIST.get(code.rpartition(".")[2])
         state = listing.get(code)
         listed_on = stock.get("list_date")
-        if (
-            state is None or state["snapshot_source"] != source
-            or state["reason"] != "exchange_list"
-        ):
-            issues.append("截止前未核实当日上市状态期间")
-        elif state["listing_status"] != "listed":
-            issues.append("当日上市状态期间未确认为在市")
-        elif not master_issues and state["valid_from"] == day and listed_on != day:
-            issues.append("当日上市状态期间的起点缺少首次或重新上市依据")
         flag = _risk_flag(stock, risk.get(code), source, day, as_of)
-        if flag == "unverified":
-            issues.append("截止前未核实当日适用的风险警示状态")
-        elif flag not in (None, "st", "star_st"):
-            issues.append("当日风险警示状态已确认，缺适用的限价处理依据")
-        if ipo_days and not recent:
-            issues.append("判断新股免限所需的开市日历未核实")
+        blockers = _eligibility_issues(
+            rule, master_gaps.get(code, ()), state, source, day, listed_on, flag,
+            bool(ipo_days and not recent),
+        )
+        issues = list(blockers) if explain else None
+        if issues is None and next(blockers, None) is not None:
+            continue
         if not issues and recent and isinstance(listed_on, dt.date) and listed_on >= recent[-1]:
             facts[code] = ExcludedLimitDay.NO_PRICE_LIMIT
             continue
 
         bar = bars[code]
         close, reference = _valid_price(bar["close"]), _valid_price(bar["pre_close"])
-        if close is None:
-            issues.append("正式日线缺少有效的逐分收盘价")
-        if reference is None:
-            issues.append("正式日线缺少有效的逐分前收")
-        if code in ex_rights:
-            issues.append("当日有权息事件，限价参考价未核实")
-        if issues or isinstance(rule, str) or state is None or close is None or reference is None:
-            facts[code] = UnverifiedLimitDay(tuple(issues))
+        if issues is not None:
+            if close is None:
+                issues.append("正式日线缺少有效的逐分收盘价")
+            if reference is None:
+                issues.append("正式日线缺少有效的逐分前收")
+            if code in ex_rights:
+                issues.append("当日有权息事件，限价参考价未核实")
+            if issues:
+                facts[code] = UnverifiedLimitDay(tuple(issues))
+                continue
+        if (
+            isinstance(rule, str) or state is None or close is None or reference is None
+            or code in ex_rights
+        ):
             continue
 
         segment, registered_at = rule
@@ -295,7 +325,8 @@ def verified_limit_days(
         rate = pct.main_board_st if board == "main" and flag else rates[board]
         upper, lower = _limit_prices(reference, rate)
         if not lower <= close <= upper:
-            facts[code] = UnverifiedLimitDay(("正式收盘价超出已核适用限价范围",))
+            if explain:
+                facts[code] = UnverifiedLimitDay(("正式收盘价超出已核适用限价范围",))
             continue
         risk_period = risk.get(code)
         facts[code] = VerifiedLimitDay(
@@ -318,7 +349,7 @@ def close_limit_counts(
     facts = verified_limit_days(conn, stocks, bars, day, as_of, licence=licence)
     limited = [fact for fact in facts.values() if isinstance(fact, VerifiedLimitDay)]
     return CloseLimits(
-        len(stocks), sum(not isinstance(f, UnverifiedLimitDay) for f in facts.values()),
+        len(stocks), len(facts),
         sum(f.close == f.upper for f in limited),
         sum(f.close == f.lower for f in limited),
     )
