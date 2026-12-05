@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from enum import Enum
@@ -184,6 +184,9 @@ def verified_limit_days(
     as_of: dt.datetime,
     *,
     licence: UUID,
+    sessions: Callable[
+        [Connection, dt.date, dt.datetime, int], tuple[dt.date, ...]
+    ] = verified_sessions,
 ) -> dict[str, VerifiedLimitDay | ExcludedLimitDay]:
     """Classify each supplied final bar. An absent code has insufficient proof."""
     facts: dict[str, VerifiedLimitDay | ExcludedLimitDay] = {}
@@ -227,7 +230,7 @@ def verified_limit_days(
         )
     ))
     ipo_days = segment.no_limit.registered_ipo_first_days
-    recent = verified_sessions(conn, day, as_of, ipo_days)
+    recent = sessions(conn, day, as_of, ipo_days)
     pct = segment.price_limit_pct
     rates = {"main": pct.main_board, "star": pct.star, "chinext": pct.chinext}
     for code, stock in traded.items():

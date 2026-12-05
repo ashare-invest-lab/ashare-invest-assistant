@@ -21,13 +21,13 @@ from app.aggregates.market_limits import (
     ExcludedLimitDay,
     VerifiedLimitDay,
     verified_limit_days,
-    verified_sessions,
 )
 from app.cli.market_rule_seed import SOURCE
 from app.db.tables.licences import user_data_licence_status
 from app.db.tables.market import daily_bars, minute_bars, quotes_snapshot, securities
 from app.marketdata.daily_finality import final_daily_bar_clause
 from app.marketdata.opening_auction_read import PRICES, SESSIONS
+from app.reports.index_regime import verified_report_sessions
 
 COUNT, UP, DOWN = "f.limit_up_count_20d", "f.is_limit_up_close", "f.is_limit_down_close"
 
@@ -168,8 +168,8 @@ def read(
     ]
     if not stocks:
         return {}
-    window = verified_sessions(conn, day, cutoff, 20)
-    dates = window or verified_sessions(conn, day, cutoff, 1)
+    window = verified_report_sessions(conn, day, cutoff, 20)
+    dates = window or verified_report_sessions(conn, day, cutoff, 1)
     if not dates:
         missing = LimitObservation(None, "开市日历在截止前未核实", {}, cutoff)
         return {str(s["code"]): dict.fromkeys((COUNT, UP, DOWN), missing) for s in stocks}
@@ -202,7 +202,9 @@ def read(
 
     observations: dict[str, list[tuple[DayStatus, dict[str, Any]]]] = defaultdict(list)
     for d in dates:  # newest first
-        facts = verified_limit_days(conn, stocks, bars[d], d, cutoff, licence=licence)
+        facts = verified_limit_days(
+            conn, stocks, bars[d], d, cutoff, licence=licence, sessions=verified_report_sessions,
+        )
         for code in codes:
             observations[code].append(
                 _day_observation(

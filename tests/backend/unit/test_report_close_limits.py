@@ -1,6 +1,7 @@
 """Synthetic PostgreSQL, normal report generation and the authenticated archived GET."""
 
 import datetime as dt
+import json
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,7 +24,7 @@ from app.db.tables.market import (
 from app.db.tables.realtime import daily_reports
 from app.db.tables.research import watchlist_items
 from app.reports import service
-from sqlalchemy import insert, select, update
+from sqlalchemy import delete, insert, select, update
 
 from tests.backend.unit.test_close_limit_1418_pg import seed_rule
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
@@ -44,7 +45,7 @@ def at(day, hour=17, minute=20):
     return dt.datetime.combine(day, dt.time(hour, minute), BJ)
 
 
-def seed(conn, *, rule_at=None):
+def seed(conn, *, rule_at=None, day=DAY, dates=DAYS, opens=OPENS):
     owner, licence = seed_owner(conn)
     listed = dt.date(2026, 1, 5)
     stamp = at(listed)
@@ -95,18 +96,18 @@ def seed(conn, *, rule_at=None):
     )
     conn.execute(insert(security_risk_flag_history).values(**period, risk_flag=None))
     conn.execute(insert(watchlist_items).values(user_id=owner, security_code=CODE))
-    seed_rule(conn, Path(__file__).resolve().parents[3], SOURCE, rule_at or at(DAYS[0]))
+    seed_rule(conn, Path(__file__).resolve().parents[3], SOURCE, rule_at or at(dates[0]))
     conn.execute(
         insert(trading_calendar),
         [
             {
                 "date": d,
-                "is_open": d in OPENS,
+                "is_open": d in opens,
                 "source": "reference",
                 "fetched_at": stamp,
                 "first_seen_at": stamp,
             }
-            for d in DAYS
+            for d in dates
         ],
     )
     conn.execute(
@@ -122,13 +123,13 @@ def seed(conn, *, rule_at=None):
                 "open": 10,
                 "low": 9,
                 "high": 11,
-                "close": 11 if d == DAY else Decimal("10.99"),
+                "close": 11 if d == day else Decimal("10.99"),
                 "pre_close": 10,
                 "volume": 100,
                 "amount": 1000,
                 "is_suspended": False,
             }
-            for d in OPENS
+            for d in opens
         ],
     )
     return owner, licence
@@ -391,3 +392,56 @@ def test_suspended_day_only_conflicts_with_an_owned_visible_trade(index_db):  # 
             )
         )
     assert facts(generate(engine, owner)) == {COUNT: None, UP: None, DOWN: None}
+
+@pytest.mark.parametrize(
+    "case, expected",
+    [
+        ("legacy", ("1", "True", "False")),
+        ("same_value_refresh", ("1", "True", "False")),
+        ("late_revision", (None, "True", "False")),
+        ("legacy_differs", (None, "True", "False")),
+        ("missing_closed_row", (None, "True", "False")),
+        ("missing_today", (None, None, None)),
+        ("daily_bar_missing", (None, None, None)),
+        ("master_after_history", (None, "True", "False")),
+    ],
+)
+def test_audited_report_calendar(index_db, case, expected):  # noqa: F811
+    engine, _ = index_db
+    day = dt.date(2026, 12, 4)
+    dates = [day - dt.timedelta(days=n) for n in reversed(range(93))]
+    ref = Path(__file__).resolve().parents[3] / "config/trading_calendar.json"
+    reference = set(json.loads(ref.read_text())["open_days"])
+    opens = [d for d in dates if d.isoformat() in reference]
+    assert len(opens) == 61
+    history = opens[-15]
+    with engine.begin() as conn:
+        owner, _ = seed(conn, rule_at=at(day, 9), day=day, dates=dates, opens=opens)
+        legacy = update(trading_calendar).values(source=None, first_seen_at=None, fetched_at=None)
+        conn.execute(legacy)
+        if case == "same_value_refresh":
+            conn.execute(update(trading_calendar).values(
+                source="reference", first_seen_at=at(day, 9), fetched_at=at(day, 18),
+            ))
+        elif case == "late_revision":
+            conn.execute(update(trading_calendar).where(trading_calendar.c.date == history).values(
+                source="reference", first_seen_at=at(day, 18), fetched_at=at(day, 18),
+            ))
+        elif case == "legacy_differs":
+            conn.execute(legacy.where(trading_calendar.c.date == history).values(is_open=False))
+        elif case == "missing_closed_row":
+            closed = next(d for d in dates if history < d < day and d not in opens)
+            conn.execute(delete(trading_calendar).where(trading_calendar.c.date == closed))
+        elif case == "missing_today":
+            conn.execute(delete(trading_calendar).where(trading_calendar.c.date == day))
+        elif case == "daily_bar_missing":
+            conn.execute(delete(daily_bars).where(daily_bars.c.trade_date == day))
+        elif case == "master_after_history":
+            conn.execute(update(securities).where(securities.c.code == CODE).values(
+                master_as_of=at(day, 9),
+            ))
+        service.build(conn, owner, day, at(day, 18))
+    body = report(engine, owner, SETTINGS, day)
+    assert facts(body) == dict(zip((COUNT, UP, DOWN), expected, strict=True))
+    if case == "daily_bar_missing":
+        assert any("收盘日线" in g["message"] for g in body["gaps"] if g["key"].endswith(UP))

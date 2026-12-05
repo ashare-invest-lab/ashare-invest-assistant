@@ -146,6 +146,37 @@ def _calendar_available(
     return None
 
 
+def verified_report_sessions(
+    conn: Connection, day: dt.date, cutoff: dt.datetime, required: int,
+) -> tuple[dt.date, ...]:
+    """Newest-first open dates with continuous report-visible calendar evidence."""
+    if not required:
+        return ()
+    cal = trading_calendar.c
+    earliest = (
+        select(cal.date).where(cal.date <= day, cal.is_open)
+        .order_by(cal.date.desc()).offset(required - 1).limit(1).scalar_subquery()
+    )
+    rows = conn.execute(
+        select(trading_calendar).where(cal.date.between(earliest, day)).order_by(cal.date.desc())
+    ).mappings().all()
+    if not rows or rows[0]["date"] != day or not rows[0]["is_open"]:
+        return ()
+    if len(rows) != (day - rows[-1]["date"]).days + 1:
+        return ()
+    audit = None
+    if any(row["source"] is None for row in rows):
+        audit = _audited_calendar(get_settings().config_dir)
+    for row in rows:
+        if _calendar_available(
+            day=row["date"], is_open=row["is_open"], source=row["source"],
+            first_seen_at=row["first_seen_at"], fetched_at=row["fetched_at"],
+            cutoff=cutoff, audit=audit,
+        ) is None:
+            return ()
+    return tuple(row["date"] for row in rows if row["is_open"])
+
+
 def raw_regime(prices: deque[Decimal]) -> MarketRegime:
     # F50's audited comparisons use the existing MA20/MA60 sample rule.
     closes = list(prices)
