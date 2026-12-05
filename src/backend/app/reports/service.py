@@ -482,10 +482,12 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 }
             )
         report_evidence.extend(dimension_evidence)
+        # The shared index observation has one report-level gap regardless of stock count.
         gaps.extend(
             dict(g, key="stocks." + code + "." + d["dimension"] + "." + g["key"])
             for d in dimensions
             for g in d["gaps"]
+            if g["key"] != index_regime.FEATURE
         )
         used_times.extend(
             dt.datetime.fromisoformat(d["data_as_of"])
@@ -568,7 +570,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 _gap("market.observation", f"沪深有 {missing:,} 只缺少合格的盘后报价")
             )
     if index_signal.gap:
-        market_gaps.append(_gap(index_regime.FEATURE, index_signal.gap))
+        gaps.append(_gap(index_regime.FEATURE, index_signal.gap))
     gaps.insert(0, _gap("market", "；".join(gap["message"] for gap in market_gaps) + "。"))
     market_times = []
     if observation is not None:

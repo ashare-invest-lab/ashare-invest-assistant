@@ -43,6 +43,8 @@ BEFORE = SEEN - dt.timedelta(microseconds=1)
 CUTOFF = report_bar_cutoff(DAY, GENERATED)
 FEATURE = "f.market_regime_idx"
 STOCK = "999991.SH"
+SECOND_STOCK = "999992.SH"
+SNAPSHOT_GAPS = {"market.breadth", "market.regime", "market.turnover_total"}
 
 
 def report(reader, owner, settings, day=DAY):
@@ -65,6 +67,20 @@ def feature(body):
         ),
         None,
     )
+
+
+def assert_missing_f50(body):
+    assert feature(body) is None
+    assert {gap["key"] for gap in body["market"]["gaps"]} == SNAPSHOT_GAPS
+    (gap,) = [gap for gap in body["gaps"] if gap["key"].endswith(FEATURE)]
+    assert gap["key"] == FEATURE and gap["reason"] == "no_source"
+    for stock in body["stocks"]:
+        industry = next(d for d in stock["dimensions"] if d["dimension"] == "sector_market")
+        (local_gap,) = [local for local in industry["gaps"] if local["key"] == FEATURE]
+        assert gap["message"] in local_gap["message"]
+        (ref,) = [ref for ref in industry["feature_refs"] if ref["feature_key"] == FEATURE]
+        (item,) = [row for row in body["evidence"] if row["id"] in ref["evidence_ids"]]
+        assert item["key"] == FEATURE and item["value"] is None
 
 
 def set_historical_visibility(conn, raw, when):
@@ -112,8 +128,9 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         turn_owner, turn_licence = seed_owner(conn)
         no_current_owner, no_current_licence = seed_owner(conn)
         confirmed_owner, confirmed_licence = seed_owner(conn)
-        seed_security(conn, STOCK, "stock")
-        conn.execute(insert(watchlist_items).values(user_id=owner, security_code=STOCK))
+        for code in (STOCK, SECOND_STOCK):
+            seed_security(conn, code, "stock")
+            conn.execute(insert(watchlist_items).values(user_id=owner, security_code=code))
         conn.execute(
             insert(trading_calendar),
             [
@@ -127,7 +144,8 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         archived_early = service.canonical(service.latest(conn, owner, DAY).body)
 
     early = report(reader, owner, settings)
-    assert feature(early) is None
+    assert {stock["security_code"] for stock in early["stocks"]} == {STOCK, SECOND_STOCK}
+    assert_missing_f50(early)
     received = []
 
     def collect(user, permit, sessions, at, price: Callable[[int], int]):
@@ -186,27 +204,28 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     assert candidate["endpoint"] == "/hsindex/history/000300.SH/d/"
     assert dt.datetime.fromisoformat(candidate["fetched_at"]) == SEEN
     assert dt.datetime.fromisoformat(candidate["data_as_of"]) == SEEN + dt.timedelta(seconds=1)
-    assert [candidate["id"]] in [
+    assert [
         line["evidence_ids"] for line in result["market"]["summary"]
-    ]
+    ].count([candidate["id"]]) == 1
     assert (
         result["market"]["regime"] is None
         and result["market"]["regime_position_range"] is None
     )
     assert result["market"]["breadth"] is None
-    (stock,) = result["stocks"]
-    assert stock["security_code"] == STOCK and stock["suggestion_id"] is None
-    industry = next(
-        group for group in stock["dimensions"] if group["dimension"] == "sector_market"
-    )
-    ref = next(ref for ref in industry["feature_refs"] if ref["feature_key"] == FEATURE)
-    (stock_id,) = ref["evidence_ids"]
-    stock_value = next(row for row in result["evidence"] if row["id"] == stock_id)
-    assert {k: v for k, v in stock_value.items() if k != "id"} == {
-        k: v for k, v in candidate.items() if k != "id"
-    }
-    assert stock_id.split(":")[-1] == candidate["id"].split(":")[-1]
-    assert not any(gap["key"] == FEATURE for gap in industry["gaps"])
+    assert {gap["key"] for gap in result["market"]["gaps"]} == SNAPSHOT_GAPS
+    assert not any(gap["key"].endswith(FEATURE) for gap in result["gaps"])
+    assert {stock["security_code"] for stock in result["stocks"]} == {STOCK, SECOND_STOCK}
+    for stock in result["stocks"]:
+        assert stock["suggestion_id"] is None
+        industry = next(d for d in stock["dimensions"] if d["dimension"] == "sector_market")
+        ref = next(ref for ref in industry["feature_refs"] if ref["feature_key"] == FEATURE)
+        (stock_id,) = ref["evidence_ids"]
+        stock_value = next(row for row in result["evidence"] if row["id"] == stock_id)
+        assert {k: v for k, v in stock_value.items() if k != "id"} == {
+            k: v for k, v in candidate.items() if k != "id"
+        }
+        assert stock_id.split(":")[-1] == candidate["id"].split(":")[-1]
+        assert not any(gap["key"] == FEATURE for gap in industry["gaps"])
 
     collect(short_owner, short_licence, days[-45:], SEEN, increasing)
     collect(minimum_owner, minimum_licence, days[-46:], SEEN, increasing)
@@ -282,8 +301,8 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         service.build(conn, owner, DAY, GENERATED)
     for user in (stranger, short_owner, late_owner, no_current_owner):
         view = report(reader, user, settings)
-        assert feature(view) is None
-        assert any(gap["key"] == FEATURE for gap in view["market"]["gaps"])
+        assert view["stocks"] == []
+        assert_missing_f50(view)
     turn = feature(report(reader, turn_owner, settings))
     assert (
         turn["value"] == "uptrend"
@@ -309,6 +328,7 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         "report_f50=uptrend wrong_licence=null 45=null 46_to_61=uptrend "
         "prior_open_unknown_keeps_state=true current_missing=null late_index=null"
     )
+    print("market_snapshot_gaps=3 f50_unknown_top_level=1 for_stocks=0,2 f50_known_top_level=0")
 
     with engine.begin() as conn:
         calendar_day = update(trading_calendar).where(trading_calendar.c.date == DAY)
