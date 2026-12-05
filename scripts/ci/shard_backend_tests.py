@@ -8,12 +8,18 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TEST_ROOTS = ("src/backend/tests", "tests/backend", "tests/replay")
+TEST_ROOTS = ("src/backend/tests", "tests/backend", "tests/replay", "src/backend/selfchecks")
+# 这三份由 ci.yml「后端自检 A1s/A1r/A28–A31」专步在 shard 0 单独跑并由 check_shard_artifacts 核对，不进分片以免重复。
+DEDICATED_SELFCHECKS = frozenset({
+    "src/backend/selfchecks/test_tb116d_a1s_static.py",
+    "src/backend/selfchecks/test_tb116d_a1r_runtime.py",
+    "src/backend/selfchecks/test_tb116d_a28_a32.py",
+})
 DEFAULT_SECONDS = 15.0
 
 
 def load_files(root: Path = ROOT) -> tuple[set[str], dict[str, float]]:
-    """ci-groups.yaml 登记的文件 ∪ 磁盘上的 test_*.py（不含 selfchecks）；登记但缺失则报错。"""
+    """ci-groups.yaml 登记的文件 ∪ 磁盘上的 test_*.py（含 selfchecks，除专步三份）；登记但缺失则报错。"""
     listed = set()
     for line in (root / "tests/ci-groups.yaml").read_text(encoding="utf-8").splitlines():
         if line.strip().startswith("- {"):
@@ -22,7 +28,7 @@ def load_files(root: Path = ROOT) -> tuple[set[str], dict[str, float]]:
     if missing:
         raise FileNotFoundError("ci-groups.yaml lists missing test files: " + ", ".join(missing))
     disk = {p.relative_to(root).as_posix() for d in TEST_ROOTS if (root / d).is_dir()
-            for p in (root / d).rglob("test_*.py") if "selfchecks" not in p.relative_to(root).parts}
+            for p in (root / d).rglob("test_*.py")} - DEDICATED_SELFCHECKS
     seconds = json.loads((root / "scripts/ci/backend-test-durations.json").read_text(encoding="utf-8"))["seconds"]
     return listed | disk, {k: float(v) for k, v in seconds.items()}
 
