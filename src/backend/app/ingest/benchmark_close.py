@@ -9,16 +9,22 @@ from pathlib import Path
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.exc import NoResultFound
 
+from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status
 from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.users import users
 from app.ingest import daily_lists
 from app.ingest.core import IngestCore
+from app.ingest.daily_bars import KIND as DAILY_BARS_KIND
 from app.ingest.daily_bars import history_query
+from app.ingest.daily_bars_consumer import _routine_close_complete
+from app.ingest.daily_bars_routine import ITEMS, routine, routine_close_pending
+from app.ingest.daily_bars_schedule import benchmark_before_report
 from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, IndexCollector, plan_window, request_key
 from app.ingest.mode import verification_is_offline
 from app.ingest.rate_grant import Grant, read_rate_grant
+from app.ingest.state import Priority
 from app.ingest.vault import VaultError
 from app.marketdata.daily_finality import BEIJING
 from app.marketdata.daily_snapshot import active_licence_id
@@ -76,6 +82,27 @@ def _has_bar(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> 
     )
 
 
+def _personal_close_settled(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> bool:
+    rows = conn.execute(ITEMS.where(
+        outbox.c.kind == DAILY_BARS_KIND, outbox.c.user_id == grant.owner,
+        outbox.c.trade_date == day, outbox.c.batch_kind == "daily",
+        outbox.c.window_trading_days.is_(None),
+    ).order_by(outbox.c.batch_seq)).mappings()
+    batches = [row for row in rows if routine(conn, row)]
+    return bool(
+        batches and batches[0]["batch_seq"] == 0
+        and benchmark_before_report(batches[0]["created_at"])
+        and all(
+            row["source_licence_id"] == grant.licence and row["status"] == "done"
+            and row["finished_at"] is not None and row["finished_at"] <= at
+            and row["run_kind"] == "daily_batch"
+            and row["step"] == "daily_bars.fetch" and row["run_date"] == day
+            for row in batches
+        )
+        and _routine_close_complete(conn, batches[0], at)
+    )
+
+
 def _collect(
     engine: Engine,
     core: IngestCore,
@@ -86,8 +113,27 @@ def _collect(
 ) -> bool:
     day = now.astimezone(BEIJING).date()
     calendar = trading_calendar.c
+    early = benchmark_before_report(now)
+
+    def early_ready(conn: Connection, at: dt.datetime) -> bool:
+        return (
+            benchmark_before_report(at)
+            and not core.scheduler.has_pending_before(Priority.P2)
+            and _personal_close_settled(conn, grant, day, at)
+        )
+
+    def authorised(conn: Connection, at: dt.datetime) -> bool:
+        return (
+            not verification_is_offline()
+            and _grant(path, at) == grant
+            and _eligible(conn, grant, day, at)
+            and not core.scheduler.has_pending_before(Priority.P2)
+            and (not early or early_ready(conn, at))
+            and not routine_close_pending(conn, at)
+        )
+
     with engine.connect() as conn:
-        if not _eligible(conn, grant, day, now) or _has_bar(conn, grant, day, now):
+        if not authorised(conn, now) or _has_bar(conn, grant, day, now):
             return False
         previous = conn.scalar(
             select(calendar.date)
@@ -125,11 +171,7 @@ def _collect(
         return False
 
     def allow(conn: Connection, at: dt.datetime, endpoint: str) -> bool:
-        if (
-            verification_is_offline()
-            or _grant(path, at) != grant
-            or not _eligible(conn, grant, day, at)
-        ):
+        if not authorised(conn, at):
             return False
         if _has_bar(conn, grant, day, at):
             return False
@@ -151,10 +193,9 @@ def _collect(
         return len(used) < grant.cap and endpoint not in used
 
     def wire_allowed() -> bool:
+        at = clock()
         with engine.connect() as conn:
-            if not _eligible(conn, grant, day, clock()):
-                return False
-        return not verification_is_offline() and _grant(path, clock()) == grant
+            return authorised(conn, at) and not _has_bar(conn, grant, day, at)
 
     batch = IndexCollector(
         engine,
@@ -167,6 +208,7 @@ def _collect(
         halt=daily_lists.HALT,
         allow_reservation=allow,
         wire_allowed=wire_allowed,
+        benchmark_close_ready=early_ready if early else None,
         requester=KIND,
     ).collect(window, authorised_start=start, codes=(BENCHMARK,), reuse_directory=True)
     return bool(batch.wire_calls or batch.deferred_reason)

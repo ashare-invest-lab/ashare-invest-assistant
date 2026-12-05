@@ -17,6 +17,11 @@ class HistoryWindowDeferredError(RuntimeError):
     """An unsent page reached the protected open-day history window."""
 
 
+def benchmark_before_report(now: dt.datetime) -> bool:
+    """17:15 personal close admission through, but excluding, the 17:30 report slot."""
+    return dt.time(17, 15) <= now.astimezone(BEIJING).time() < dt.time(17, 30)
+
+
 def delayed_until(
     conn: Connection, now: dt.datetime, batch_kind: str, window: int | None
 ) -> dt.datetime | None:

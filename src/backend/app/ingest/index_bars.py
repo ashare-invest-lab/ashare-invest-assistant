@@ -230,6 +230,7 @@ class IndexCollector:
         sender: Sender | None = None,
         allow_reservation: Callable[[Connection, dt.datetime, str], bool] | None = None,
         wire_allowed: Callable[[], bool] | None = None,
+        benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
         requester: str = "ingest",
     ) -> None:
         if not secret:
@@ -245,6 +246,7 @@ class IndexCollector:
         self.sender = sender
         self.allow_reservation = allow_reservation
         self.wire_allowed = wire_allowed
+        self.benchmark_close_ready = benchmark_close_ready
         self.requester = requester
 
     def collect(
@@ -463,6 +465,7 @@ class IndexCollector:
                 stop=self.stop, halt=self.halt, query=query, decimal=True,
                 before_send=reserve, persist_network_backoff=True,
                 wire_allowed=self.wire_allowed,
+                benchmark_close_ready=self.benchmark_close_ready,
             )
             try:
                 response = (
