@@ -54,7 +54,7 @@ export function PublicDailyReference({ back }: { back: () => void }) {
   return <section className="local-hist public-day" aria-labelledby="public-day-title">
     <header><h1 id="public-day-title">已登记日线</h1>
       <button type="button" onClick={back}>返回市场概览</button></header>
-    <p>查询本机已登记的通达信未复权日线。登记前的历史时点未知，价格仅供回顾，不参与本人估值或日报。</p>
+    <p>查询本机已登记的未复权日线。沪深读取公共通达信记录，北交所仅查询当前本人许可下的麦蕊记录。首次登记前的历史可用时点未知。四价仅供回顾，正式估值和日报按各自口径取数。</p>
     <form onSubmit={search} onChange={reset}>
       <label>市场<select value={market} onChange={e => setMarket(e.target.value)}>
         <option value="SH">上海</option><option value="SZ">深圳</option><option value="BJ">北京</option></select></label>
@@ -72,7 +72,7 @@ export function PublicDailyReference({ back }: { back: () => void }) {
         <dl>{([['开盘', prices.open], ['最高', prices.high], ['最低', prices.low], ['收盘', prices.close]]).map(([label, value]) =>
           <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
         <p>首次登记（北京时间） <time dateTime={prices.first_registered_at}>{fmtTime(prices.first_registered_at)}</time></p>
-      </> : <p>该证券在所选交易日没有可核的公共通达信日线。</p>}
+      </> : <p>该证券在所选交易日没有可核的{result.code.endsWith('.BJ') ? '本人许可麦蕊' : '公共通达信'}日线。</p>}
     </div>}
   </section>;
 }
