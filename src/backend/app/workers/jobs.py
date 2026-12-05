@@ -527,7 +527,10 @@ def _roster_slots(
 ) -> list[tuple[str, str, dict[str, Any], bool]]:
     from app.reports.service import covered
 
-    first, retry = settings.business.securities.master.fetch_times
+    business = getattr(settings, "business", None)
+    if business is None:
+        return []
+    first, retry = business.securities.master.fetch_times
     for hhmm, trigger in ((first, "beat_1800"), (retry, "beat_0730")):
         slot = dt.datetime.combine(bj.date(), _hhmm(hhmm), BEIJING)
         if not slot <= bj < slot + dt.timedelta(seconds=SLOT_WINDOW_S):

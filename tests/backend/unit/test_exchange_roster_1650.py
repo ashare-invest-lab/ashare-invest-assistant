@@ -227,6 +227,32 @@ def test_worker_consumes_three_markets_and_beat_needs_no_volume(world, tmp_path,
         assert {r.code for r in _stock_rows(conn, OBS)} == {"609996.SH", "009991.SZ", "309991.SZ", RECENT}
 
 
+def test_exchange_roster_keeps_configured_slots(world):
+    _, settings = world
+    business = settings.business
+    securities_cfg = business.securities
+    master = securities_cfg.master.model_copy(update={"fetch_times": ("18:35", "08:10")})
+    custom = settings.model_copy(update={
+        "business": business.model_copy(update={
+            "securities": securities_cfg.model_copy(update={"master": master}),
+        }),
+    })
+    following = OBS + dt.timedelta(days=1)
+
+    def roster_slots(now):
+        return [(task, slot, args) for task, slot, args in jobs.slot_jobs(custom, now)
+                if task == jobs.SYNC_LISTS]
+
+    assert not roster_slots(at(OBS, 18, 2))
+    assert roster_slots(at(OBS, 18, 35)) == [
+        (jobs.SYNC_LISTS, f"{OBS:%Y%m%d}:1835", {"trigger": "beat_1800", "trade_date": str(OBS)}),
+    ]
+    assert not roster_slots(at(following, 7, 30))
+    assert roster_slots(at(following, 8, 10)) == [
+        (jobs.SYNC_LISTS, f"{following:%Y%m%d}:0810", {"trigger": "beat_0730", "trade_date": str(OBS)}),
+    ]
+
+
 def test_bad_market_isolated_and_dated_delisting_is_effective(world, tmp_path, monkeypatch):
     engine, settings = world
     with engine.begin() as c:
