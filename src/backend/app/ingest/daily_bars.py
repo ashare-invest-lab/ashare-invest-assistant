@@ -341,11 +341,6 @@ class MairuiDailyBarsSource:
 
             loader = self._secret_loader or daily_lists.credential
             secret = loader(engine, licence_id)
-            observer: _TransportObserver = {}
-            if on_transport is not None:
-                observer["on_transport"] = observe
-            if persist_network_backoff:
-                observer["persist_network_backoff"] = True
             try:
                 result = egress.mairui_get(
                     lease=lease,
@@ -361,7 +356,10 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **observer,
+                    **cast(_TransportObserver, {
+                        **({"on_transport": observe} if on_transport is not None else {}),
+                        **({"persist_network_backoff": True} if persist_network_backoff else {}),
+                    }),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
