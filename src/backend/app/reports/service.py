@@ -21,6 +21,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.marketdata.daily_finality import final_daily_bar_clause
+from app.reports import index_regime
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import Account, ArchivedReport
 from app.schemas.enums import GapReason
@@ -456,6 +457,12 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     found[fingerprint] = {**item, "evidence_ids": renamed}
         return list(found.values())[:limit]
 
+    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
+    from app.reports.dimensions import build_with_suspension
+
+    index_signal = index_regime.read(
+        conn, active_licence_id(conn, user_id, now), date, report_bar_cutoff(date, now),
+    )
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -463,10 +470,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             gaps.append(
                 _gap("stocks." + code, "没有可用的本人建议；正式卡运行门禁或结论装配尚待完成。")
             )
-        from app.reports.dimensions import build_with_suspension
-
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
-            conn, user_id, identifier, code, date, now
+            conn, user_id, identifier, code, date, now, index_signal=index_signal,
         )
         if suspended:
             gaps.append(
@@ -562,9 +567,15 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             market_gaps.append(
                 _gap("market.observation", f"沪深有 {missing:,} 只缺少合格的盘后报价")
             )
+    if index_signal.gap:
+        market_gaps.append(_gap(index_regime.FEATURE, index_signal.gap))
     gaps.insert(0, _gap("market", "；".join(gap["message"] for gap in market_gaps) + "。"))
+    market_times = []
     if observation is not None:
-        used_times.append(observation.earliest)
+        market_times.append(observation.earliest)
+    if index_signal.available_at is not None:
+        market_times.append(index_signal.available_at)
+    used_times.extend(market_times)
     body: dict[str, Any] = {
         "date": str(date),
         "generated_at": now.isoformat(),
@@ -574,7 +585,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             "regime_position_range": None,
             "breadth": None,
             "summary": [],
-            "data_status": "unavailable",
+            "data_status": "partial" if market_times else "unavailable",
+            "data_as_of": min(market_times) if market_times else None,
             "gaps": market_gaps,
         },
         "account": report_account,
@@ -596,8 +608,6 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         body["market"].update(
             basis=observation.basis.model_dump(mode="json"),
             summary=[{"text": observation.summary(), "expr": None, "evidence_ids": [ref]}],
-            data_status="partial",
-            data_as_of=observation.earliest,
         )
         body["evidence"].append({
             "id": ref, "key": "market.post_close_quotes", "value": observation.count, "unit": "只",
@@ -616,6 +626,12 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             "data_as_of": observation.earliest, "fetched_at": observation.fetched,
             "epistemic_type": "fact",
         })
+    if index_signal.value is not None:
+        index_proof = index_signal.evidence("market")
+        body["market"]["summary"].append(
+            {"text": index_signal.text, "expr": None, "evidence_ids": [index_proof.id]}
+        )
+        body["evidence"].append(index_proof.model_dump(mode="json"))
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
         "analysis": own_analysis,

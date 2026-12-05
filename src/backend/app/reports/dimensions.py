@@ -27,6 +27,8 @@ from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.replay.baseline import VERSION
+from app.reports.index_regime import FEATURE as INDEX_REGIME
+from app.reports.index_regime import IndexRegime
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
 from app.signals.models import Evidence
@@ -337,14 +339,22 @@ def scalar(
 
 
 def collect(
-    conn: Connection, data: dict[str, Any], dimension: str
+    conn: Connection, data: dict[str, Any], dimension: str,
+    *, index_signal: IndexRegime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     code, day = data["code"], data["day"]
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
     for key in GROUPS[dimension]:
         basis: dict[str, Any] = {}
         amount_verified = False
-        if key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
+        index_proof = None
+        if key == INDEX_REGIME and index_signal is not None:
+            value, unit, at = index_signal.value, "enum", index_signal.available_at
+            basis = index_signal.basis()
+            local_gaps = [missing(key, index_signal.gap)] if index_signal.gap else []
+            if value is not None:
+                index_proof = index_signal.evidence(code + ":dimension")
+        elif key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
             if data["frame_error"]:
                 raise ValueError("daily_frame_invalid")
             frame = data["frame"]
@@ -369,12 +379,11 @@ def collect(
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
-        identifier = code + ":dimension:" + key
-        # Null evidence describes a SYSTEM missing-source assessment, not a fake quote.
-        assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
-        evidence.append(
-            Evidence(
-                id=identifier,
+        if index_proof is None:
+            # Null evidence describes a missing-source assessment.
+            assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
+            proof = Evidence(
+                id=code + ":dimension:" + key,
                 key=key,
                 value=None if value is None else str(value),
                 unit=unit,
@@ -386,8 +395,11 @@ def collect(
                     EpistemicType.FACT if amount_verified else
                     EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
                 ),
-            ).model_dump(mode="json")
-        )
+            )
+        else:
+            proof = index_proof
+        identifier = proof.id
+        evidence.append(proof.model_dump(mode="json"))
         refs.append(
             {
                 "feature_key": key,
@@ -396,9 +408,10 @@ def collect(
             }
         )
         if value is not None:
-            facts.append(
-                {"text": key + " = " + str(value), "expr": None, "evidence_ids": [identifier]}
-            )
+            reading = key + " = " + str(value)
+            if index_proof is not None and index_signal is not None:
+                reading = index_signal.text
+            facts.append({"text": reading, "expr": None, "evidence_ids": [identifier]})
             if at is not None:
                 stamps.append(at)
         gaps.extend(local_gaps)
@@ -477,6 +490,8 @@ def build_with_suspension(
     code: str,
     day: dt.date,
     now: dt.datetime,
+    *,
+    index_signal: IndexRegime | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -510,7 +525,7 @@ def build_with_suspension(
     for dimension in GROUPS:
         try:
             with conn.begin_nested():
-                result, proof, basis = collect(conn, data, dimension)
+                result, proof, basis = collect(conn, data, dimension, index_signal=index_signal)
         except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
             result = {
                 "dimension": dimension,
