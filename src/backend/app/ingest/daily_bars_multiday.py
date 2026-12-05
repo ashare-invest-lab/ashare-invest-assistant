@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
-from sqlalchemy import Connection, func, select, text
+from sqlalchemy import Connection, Text, any_, bindparam, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
@@ -120,6 +121,8 @@ def _missing_days_by_code(
 ) -> dict[str, set[dt.date]]:
     """Resolve the listed pool per session, preserving early and foreign rows."""
     c, s, h, b = trading_calendar.c, securities.c, security_listing_status_history.c, daily_bars.c
+    # The manual codes file can exceed PostgreSQL's scalar bind limit.
+    requested = bindparam("requested_codes", type_=ARRAY(Text()))
     existing = select(b.code).where(
         b.code == s.code, b.trade_date == c.date, b.trade_date.between(first, last),
         b.adj_type == "none", ~replaceable_local_day(),
@@ -127,7 +130,7 @@ def _missing_days_by_code(
     dates = (
         select(s.code, c.date)
         .select_from(
-            trading_calendar.join(securities, s.code.in_(codes)).outerjoin(
+            trading_calendar.join(securities, s.code == any_(requested)).outerjoin(
                 security_listing_status_history,
                 (h.code == s.code)
                 & (h.valid_from <= c.date)
@@ -147,7 +150,7 @@ def _missing_days_by_code(
         )
     )
     missing: dict[str, set[dt.date]] = {}
-    for code, day in conn.execute(dates):
+    for code, day in conn.execute(dates, {"requested_codes": list(codes)}):
         missing.setdefault(code, set()).add(day)
     return missing
 

@@ -488,6 +488,48 @@ def test_cli_plans_and_enqueues_without_http(market, monkeypatch, tmp_path, caps
     assert not w.calls
 
 
+def test_cli_preserves_large_lists_under_server_side_binding(market, monkeypatch, tmp_path, capsys):
+    from app import bj_offline_volume
+    from app.cli import daily_bars_multiday as cli
+    from sqlalchemy import event
+    from sqlalchemy.exc import DBAPIError
+
+    w = market
+    codes = [f"{900000 + i:06d}.SH" for i in range(65536)] + [CODES[0]]
+    prefixes = tuple(str(i) for i in range(900, 966))
+    monkeypatch.setattr(bj_offline_volume, "_SH", (*bj_offline_volume._SH, *prefixes))
+    monkeypatch.setattr(cli, "Settings", lambda: SimpleNamespace(daily_bars_source="mairui"))
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: w.grant)
+    monkeypatch.setattr(cli, "_now", lambda: NOW)
+    listed = tmp_path / "fictional-list.txt"
+    listed.write_text("\n".join(codes), encoding="utf-8")
+    binds = []
+
+    def capture(_conn, _cursor, statement, params, *_):
+        if "market.security_listing_status_history" in statement:
+            arrays = [len(value) for value in params.values() if isinstance(value, list)]
+            binds.append((len(params), arrays))
+
+    event.listen(w.engine, "before_cursor_execute", capture)
+    try:
+        exit_code = cli.main([
+            "--owner", str(OWNER), "--start", str(DAYS[0]), "--end", str(DAYS[0]),
+            "--codes-file", str(listed), "--max-calls", "1", "--tag", "CLI-LARGE",
+        ])
+    except DBAPIError as error:
+        raise AssertionError(
+            f"driver={w.engine.dialect.driver} codes={len(codes)} binds={binds}: {error.orig}",
+        ) from None
+    finally:
+        event.remove(w.engine, "before_cursor_execute", capture)
+    output = capsys.readouterr().out
+    print(f"driver={w.engine.dialect.driver} codes={len(codes)} binds={binds} {output.strip()}")
+    assert exit_code == 0 and "missing=1 estimated_pages=1" in output
+    assert len(binds) == 1 and binds[0][0] < 32 and binds[0][1] == [len(codes)]
+    assert not ledger(w) and not w.calls
+
+
 @pytest.mark.parametrize("size", [9, 10])
 def test_long_page_requires_explicit_cli_size_and_is_one_request(market, monkeypatch, tmp_path, capsys, size):
     from app.cli import daily_bars_multiday as cli
