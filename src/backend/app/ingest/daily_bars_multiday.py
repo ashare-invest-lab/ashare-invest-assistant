@@ -293,14 +293,21 @@ def _page_key(item: RowMapping, code: str, days: Sequence[dt.date], batch: Multi
 
 
 def exact_unknown_wire(conn: Connection, item: RowMapping, page: tuple[str, ...]) -> bool:
-    """Only the single unsuccessful physical request for this ordinary history intent qualifies."""
+    return _failed_wire_matches(conn, item, page, None, "uncertain_network_result")
+
+
+def _failed_wire_matches(
+    conn: Connection, item: RowMapping, page: tuple[str, ...],
+    http_status: int | None, provider_code: str | None,
+) -> bool:
+    """Prove the intent's only wire, including its actual settlement and bounded response."""
     stats = item["stats"]
     if (
         not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}", stats["multiday"])
         or stats.get("codes_filter") != [page[0]] or stats.get("plan") != [list(page)]
         or stats.get("transport_evidence_write_failed") or stats.get("recovery_hard_halt")
         or type(stats.get("reserved")) is not int or stats["reserved"] != 1
-        or type(stats.get("settled")) is not int or stats["settled"] != 0
+        or type(stats.get("settled")) is not int or stats["settled"] != int(http_status is not None)
     ):
         return False
     r = ingest_request_log.c
@@ -322,13 +329,13 @@ def exact_unknown_wire(conn: Connection, item: RowMapping, page: tuple[str, ...]
         and wire.licence_id == item["source_licence_id"] and wire.requester == "ingest"
         and wire.priority == "P2" and wire.symbols_count == 1 and wire.dataset == "daily_bars"
         and wire.endpoint_key == "daily_bars.history" and wire.status == "failed"
-        and wire.http_status is None and wire.mairui_code == "uncertain_network_result"
+        and wire.http_status == http_status and wire.mairui_code == provider_code
         and wire.finished_at is not None
         and item["attempted_at"] <= wire.requested_at <= wire.finished_at
     )
 
 
-def _isolated_unknown(
+def _isolated_failure(
     conn: Connection, row: RowMapping, batch: MultidayBatch,
     binding: tuple[uuid.UUID, uuid.UUID, uuid.UUID, str],
 ) -> bool:
@@ -339,23 +346,38 @@ def _isolated_unknown(
     response = stats.get("response")
     plan = stats.get("plan")
     if (
-        row["status"] != "failed" or row["error_code"] not in ("daily_bars_network", HALT_CLEARED)
+        row["status"] != "failed"
         or row["finished_at"] is None or row["parent_finished"] is None
-        or row["parent_status"] != "failed" or row["parent_error"] != "daily_bars_network"
+        or row["parent_status"] != "failed"
         or row["kind"] != KIND or row["batch_kind"] != "backfill" or row["batch_seq"] != 0
         or (row["run_kind"], row["step"], row["run_date"]) !=
            ("daily_batch", "daily_bars.fetch", row["trade_date"])
         or (row["user_id"], row["source_licence_id"], row["receipt_id"], row["receipt_digest"])
            != binding or stats.get("user_id") != str(row["user_id"])
         or stats.get("universe") != "multiday_history"
-        or not isinstance(response, dict) or response.get("classification") != "network"
-        or response.get("network_result") != "uncertain_network_result"
-        or response.get("http_status", 0) is not None
-        or response.get("business_code", "") is not None
+        or not isinstance(response, dict)
         or not isinstance(response.get("recognized_at"), str)
         or not isinstance(plan, list) or len(plan) != 1 or not isinstance(plan[0], list)
         or len(plan[0]) != 3 or not all(isinstance(x, str) for x in plan[0])
     ):
+        return False
+    http = response.get("http_status", 0)
+    business = response.get("business_code", "")
+    if row["parent_error"] == "daily_bars_network":
+        if (row["error_code"] not in ("daily_bars_network", HALT_CLEARED)
+                or response.get("classification") != "network" or http is not None
+                or business is not None
+                or response.get("network_result") != "uncertain_network_result"):
+            return False
+        wire_code = "uncertain_network_result"
+    elif row["parent_error"] == row["error_code"] == "daily_bars_ip_limited":
+        if (response.get("classification") != "ip_limited" or type(http) is not int
+                or "network_result" in response or "network_result" in stats
+                or not ((http == 429 and business in (None, "103"))
+                        or (http == 200 and business == "103"))):
+            return False
+        wire_code = business
+    else:
         return False
     code, start, end = plan[0]
     if not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", code) or end != str(row["trade_date"]):
@@ -371,7 +393,7 @@ def _isolated_unknown(
         and row["attempted_at"] <= recognized <= row["parent_finished"]
         and str(days[0]) == start and stats["multiday"].endswith(f":{session_digest(days)}:{start}")
         and row["idempotency_key"] == _page_key(row, code, days, batch)
-        and exact_unknown_wire(conn, row, (code, start, end))
+        and _failed_wire_matches(conn, row, (code, start, end), http, wire_code)
     )
 
 
@@ -400,7 +422,7 @@ def allowance(conn: Connection, batch: MultidayBatch, scope: str,
                          or ledger.get("missing") != 0) and not settled_gap(
                              batch.tag, day, status, error, ledger,
                              recheck_empty=batch.recheck_settled_empty
-                         ) and not _isolated_unknown(conn, row, batch, binding):
+                         ) and not _isolated_failure(conn, row, batch, binding):
             raise DailyBarsPlanError("daily_bars_multiday_tag_stopped")
         used += reserved
     return max(0, batch.max_calls - used)
