@@ -273,15 +273,16 @@ def test_history_network_exit_with_failed_backoff_write_keeps_original_stop(case
     def lose_reply():
         raise egress.WireNetworkError("uncertain_network_result")
 
-    set_value = type(case.redis_client).set
-
-    def reject_backoff(client, key, *args, **kwargs):
-        if key.startswith(f"ingest:{close.HISTORY_REQUESTER}:backoff:"):
-            return False
-        return set_value(client, key, *args, **kwargs)
-
     if "AIA_TEST_REDIS_URL" in os.environ:
-        monkeypatch.setattr(type(case.redis_client), "set", reject_backoff)
+        redis_type = type(case.redis_client)
+        set_value = redis_type.set
+
+        def reject_backoff(client, key, *args, **kwargs):
+            if key.startswith(f"ingest:{close.HISTORY_REQUESTER}:backoff:"):
+                return False
+            return set_value(client, key, *args, **kwargs)
+
+        monkeypatch.setattr(redis_type, "set", reject_backoff)
     else:
         case.redis_client.set.side_effect = None
         case.redis_client.set.return_value = False
