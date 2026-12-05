@@ -28,7 +28,7 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
-from app.ingest import egress
+from app.ingest import egress, index_bars
 from app.ingest.core import IngestCore
 from app.ingest.index_bars import IndexCollector, IndexWindow, _directory, plan_window
 from app.marketdata.daily_bars import (
@@ -315,11 +315,67 @@ def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_p
 @pytest.mark.parametrize(("suffix", "exchange"), [("SH", "sh"), ("SZ", "sz"), ("SH", "SH")])
 def test_directory_accepts_vendor_exchange_spelling(suffix, exchange) -> None:
     record = {"dm": f"999991.{suffix}", "jys": exchange, "mc": "示例指数"}
-    assert _directory([record], "synthetic") == [{**record, "jys": suffix}]
+    assert _directory([record], "synthetic", (record["dm"],)) == [{**record, "jys": suffix}]
     wrong = "sz" if suffix == "SH" else "sh"
     with pytest.raises(ValueError, match="index_directory_entry_invalid"):
-        _directory([{**record, "jys": wrong}], "synthetic")
+        _directory([{**record, "jys": wrong}], "synthetic", (record["dm"],))
 
+
+
+def test_directory_discards_all_ambiguous_unrelated_rows() -> None:
+    target = {"dm": INDEX, "jys": "SH", "mc": "合成目标"}
+    noisy = {"dm": MISSING, "jys": "SH", "mc": "合成其他"}
+    clean = {"dm": STOCK, "jys": "sh", "mc": "合成补充"}
+    body = [noisy, target, {**noisy, "jys": "SZ"}, clean, 42]
+    assert _directory(body, "fictional-secret", (INDEX,)) == [target, {**clean, "jys": "SH"}]
+    with pytest.raises(ValueError, match="index_directory_entry_invalid"):
+        _directory([target, {**target, "dm": INDEX.lower()}], "fictional-secret", (INDEX,))
+
+
+@pytest.mark.parametrize(
+    ("target", "name"),
+    [(INDEX, "  "), (index_bars.BENCHMARK, "上证指数"), (index_bars.BENCHMARK, "沪深300全收益")],
+    ids=["blank", "wrong-name", "total-return"],
+)
+def test_legacy_same_intent_directory_with_untrusted_name_is_not_reused_or_resent(
+    db, monkeypatch, tmp_path, target, name,
+) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+        body = [{"dm": target, "jys": "SH", "mc": name}]
+        raw_id = receipt(
+            conn, STAMP, body, endpoint=index_bars.LIST_PATH,
+            endpoint_key="index_bars.list", dataset="index_directory", licence_id=licence,
+        )
+        key = index_bars.request_key(licence, DAY.isoformat(), index_bars.LIST_PATH, "")
+        request_id = conn.scalar(select(raw_payloads.c.request_id).where(raw_payloads.c.id == raw_id))
+        conn.execute(raw_payloads.update().where(raw_payloads.c.id == raw_id).values(
+            params_hash=key, body_hash=index_bars._body_hash(body),
+        ))
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == request_id).values(
+            dedup_key=key,
+        ))
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+
+    def no_wire(*_args, **_kwargs):
+        pytest.fail("a settled same-intent directory must not be resent or read history")
+
+    collector = make_collector(engine, owner, licence, tmp_path, no_wire)
+    outcome = collector.collect(
+        IndexWindow(DAY, DAY, "daily"), authorised_start=DAY, codes=(target,), reuse_directory=True,
+    )
+    assert outcome.wire_calls == outcome.projected == 0
+    assert outcome.issues == ("bj_index_endpoint_unverified", "index_previous_attempt_unresolved")
+    with engine.connect() as conn:
+        stored = conn.execute(select(
+            raw_payloads.c.id, raw_payloads.c.params_hash, raw_payloads.c.status,
+            raw_payloads.c.body, raw_payloads.c.body_hash,
+        )).one()
+        assert stored == (raw_id, key, "ok", body, index_bars._body_hash(body))
+        assert conn.scalar(select(func.count()).select_from(ingest_request_log)) == 1
 
 def test_invalid_directory_is_settled_without_retry(db, monkeypatch, tmp_path) -> None:
     engine, _ = db
