@@ -22,7 +22,7 @@ from app.marketdata.daily_snapshot import report_bar_cutoff
 from app.marketdata.index_bars import final_at
 from app.reports import service
 from fastapi.testclient import TestClient
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, update
 
 from tests.backend.unit import test_index_bars as index_fixture
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
@@ -83,6 +83,8 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         owner, licence = seed_owner(conn)
         stranger, _ = seed_owner(conn)
         short_owner, short_licence = seed_owner(conn)
+        minimum_owner, minimum_licence = seed_owner(conn)
+        partial_owner, partial_licence = seed_owner(conn)
         exact_owner, exact_licence = seed_owner(conn)
         missing_owner, missing_licence = seed_owner(conn)
         late_owner, late_licence = seed_owner(conn)
@@ -184,8 +186,16 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     assert stock_id.split(":")[-1] == candidate["id"].split(":")[-1]
     assert not any(gap["key"] == FEATURE for gap in industry["gaps"])
 
-    collect(short_owner, short_licence, days[-60:], SEEN, increasing)
-    collect(missing_owner, missing_licence, days[:-3] + days[-2:], SEEN, increasing)
+    collect(short_owner, short_licence, days[-45:], SEEN, increasing)
+    collect(minimum_owner, minimum_licence, days[-46:], SEEN, increasing)
+    collect(partial_owner, partial_licence, days[-60:], SEEN, increasing)
+    collect(
+        missing_owner,
+        missing_licence,
+        days[:-2] + days[-1:],
+        SEEN,
+        lambda n: 1 if n == 64 else increasing(n),
+    )
     collect(
         turn_owner, turn_licence, days, SEEN, lambda n: 1 if n == 65 else increasing(n)
     )
@@ -225,6 +235,8 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
         for user in (
             stranger,
             short_owner,
+            minimum_owner,
+            partial_owner,
             exact_owner,
             missing_owner,
             late_owner,
@@ -242,7 +254,7 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
             day=DAY,
             licence_id=licence,
         ) == (1, 1)
-    for user in (stranger, short_owner, missing_owner, late_owner, no_current_owner):
+    for user in (stranger, short_owner, late_owner, no_current_owner):
         view = report(reader, user, settings)
         assert feature(view) is None
         assert any(gap["key"] == FEATURE for gap in view["market"]["gaps"])
@@ -250,7 +262,15 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
     assert (
         turn["value"] == "uptrend"
     )  # One contrary day does not switch the confirmed state.
-    assert feature(report(reader, exact_owner, settings))["value"] == "uptrend"
+    for user, label in (
+        (minimum_owner, "46 valid closes"),
+        (partial_owner, "60 valid closes"),
+        (exact_owner, "61 valid closes"),
+        (missing_owner, "confirmed state before a missing close"),
+    ):
+        reading = feature(report(reader, user, settings))
+        assert reading is not None, f"formal archived report lacks F50 with {label}"
+        assert reading["value"] == "uptrend"
     assert feature(report(reader, confirmed_owner, settings))["value"] == "range"
     assert report(reader, owner, settings) == result
     with reader.connect() as conn:
@@ -258,7 +278,71 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
             select(daily_reports.c.body).where(daily_reports.c.id == old_id)
         )
         assert service.canonical(before) == archived_early
-    assert len(received) == 12
+    assert len(received) == 16
     print(
-        "report_f50=uptrend wrong_licence=null 61_contiguous=uptrend 60=null hole=null late=null one_day_keeps_state=true"
+        "report_f50=uptrend wrong_licence=null 45=null 46_to_61=uptrend "
+        "prior_open_unknown_keeps_state=true current_missing=null late_index=null"
     )
+
+    with engine.begin() as conn:
+        calendar_day = update(trading_calendar).where(trading_calendar.c.date == DAY)
+        first = SEEN - dt.timedelta(days=1)
+        conn.execute(
+            calendar_day.values(source="mairui", first_seen_at=first, fetched_at=SEEN)
+        )
+        service.build(conn, owner, DAY, GENERATED)
+    first_calendar = report(reader, owner, settings)
+    assert feature(first_calendar)["value"] == "uptrend"
+    with engine.begin() as conn:
+        # A same-value calendar refresh keeps the earlier published version.
+        conn.execute(calendar_day.values(fetched_at=CUTOFF + dt.timedelta(seconds=1)))
+        service.build(conn, owner, DAY, GENERATED)
+    assert report(reader, owner, settings) == first_calendar
+    with engine.begin() as conn:
+        # A current row first filled/corrected after the report cutoff cannot prove an open.
+        late_calendar = CUTOFF + dt.timedelta(seconds=1)
+        conn.execute(
+            calendar_day.values(first_seen_at=late_calendar, fetched_at=late_calendar)
+        )
+        service.build(conn, owner, DAY, GENERATED)
+    assert feature(report(reader, owner, settings)) is None
+    with engine.begin() as conn:
+        # An unproved intervening calendar date cannot compress two raw votes.
+        conn.execute(calendar_day.values(first_seen_at=first, fetched_at=SEEN))
+        conn.execute(
+            update(trading_calendar)
+            .where(trading_calendar.c.date == days[-2])
+            .values(
+                source="mairui",
+                first_seen_at=late_calendar,
+                fetched_at=late_calendar,
+            )
+        )
+        service.build(conn, confirmed_owner, DAY, GENERATED)
+    assert feature(report(reader, confirmed_owner, settings)) is None
+    print(
+        "calendar_legacy_audited=true same_value_refresh_keeps_archive=true late_open=null late_previous_day=null"
+    )
+
+    with engine.begin() as conn:
+        # An earlier unproved date cannot hide sufficient evidence in the later suffix.
+        conn.execute(
+            update(trading_calendar)
+            .where(trading_calendar.c.date == days[-2])
+            .values(
+                first_seen_at=first,
+                fetched_at=SEEN,
+            )
+        )
+        conn.execute(
+            update(trading_calendar)
+            .where(trading_calendar.c.date == days[2])
+            .values(
+                source="mairui",
+                first_seen_at=late_calendar,
+                fetched_at=late_calendar,
+            )
+        )
+        service.build(conn, owner, DAY, GENERATED)
+    assert feature(report(reader, owner, settings))["value"] == "uptrend"
+    print("unproved_older_calendar_date_rewarms_from_known_suffix=true")

@@ -4,22 +4,34 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import uuid
 from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import cache
+from pathlib import Path
+from typing import Any
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, Row, func, select
 
+from app.config import get_settings
 from app.db.tables.market import index_daily_bar_versions, trading_calendar
 from app.marketdata.index_bars import ENDPOINT, SOURCE, final_at
+from app.reference_files import CalendarReference, load_reference_file
 from app.schemas.enums import DataProvider, EpistemicType, MarketRegime
 from app.signals.models import Evidence
 
 FEATURE = "f.market_regime_idx"
 BENCHMARK = "000300.SH"
-WARMUP = 61
+FULL_WARMUP = 61
 MIN_VALID = 45
+# This is the semantic digest of the audited exchange reference in e916d0b.
+REFERENCE_REGISTERED_AT = {
+    "8462ce39e17b6bb399f480b35be192f17f8d828537857a37207a6e2ee8e52479": dt.datetime.fromisoformat(
+        "2026-11-07T14:41:27-07:00"
+    ),
+}
 LABELS = {
     MarketRegime.UPTREND: "上行",
     MarketRegime.RANGE: "震荡",
@@ -56,14 +68,75 @@ class IndexRegime:
             epistemic_type=EpistemicType.ESTIMATE,
         )
 
-    def basis(self) -> dict[str, str | int | None]:
+    def basis(self) -> dict[str, str | bool | int | None]:
         return {
             "source": SOURCE,
             "index": BENCHMARK,
             "adjust": "none",
             "input_hash": self.input_hash,
             "valid_sessions": self.sessions,
+            "full_warmup": self.sessions >= FULL_WARMUP,
         }
+
+
+@dataclass(frozen=True)
+class AuditedCalendar:
+    first: dt.date
+    last: dt.date
+    opens: frozenset[str]
+    registered_at: dt.datetime
+
+
+@cache
+def _audited_calendar(config_dir: Path) -> AuditedCalendar | None:
+    try:
+        reference = load_reference_file(config_dir, "trading_calendar.json")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(reference, CalendarReference):
+        return None
+    payload = json.dumps(
+        reference.model_dump(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    registered = REFERENCE_REGISTERED_AT.get(hashlib.sha256(payload.encode()).hexdigest())
+    if registered is None:
+        return None
+    return AuditedCalendar(
+        dt.date.fromisoformat(reference.coverage_start),
+        dt.date.fromisoformat(reference.coverage_end),
+        frozenset(reference.open_days),
+        registered,
+    )
+
+
+def _calendar_available(
+    row: Row[Any],
+    cutoff: dt.datetime,
+    audit: AuditedCalendar | None,
+) -> dt.datetime | None:
+    if row.source in ("mairui", "reference"):
+        # Same-value refreshes only change fetched_at; a correction resets first_seen_at.
+        first = row.first_seen_at
+        if (
+            first is not None
+            and row.fetched_at is not None
+            and first <= min(row.fetched_at, cutoff)
+        ):
+            return first
+    if (
+        row.source is None
+        and row.first_seen_at is None
+        and row.fetched_at is None
+        and audit is not None
+        and audit.registered_at <= cutoff
+        and audit.first <= row.date <= audit.last
+        and row.is_open == (row.date.isoformat() in audit.opens)
+    ):
+        return audit.registered_at
+    return None
 
 
 def raw_regime(prices: deque[Decimal]) -> MarketRegime:
@@ -116,7 +189,16 @@ def read(
     )
     calendar = trading_calendar.c
     rows = conn.execute(
-        select(calendar.date, calendar.is_open, ranked.c.close, ranked.c.seen_at, ranked.c.bar_hash)
+        select(
+            calendar.date,
+            calendar.is_open,
+            calendar.source,
+            calendar.first_seen_at,
+            calendar.fetched_at,
+            ranked.c.close,
+            ranked.c.seen_at,
+            ranked.c.bar_hash,
+        )
         .select_from(trading_calendar)
         .outerjoin(ranked, (ranked.c.trade_date == calendar.date) & (ranked.c.position == 1))
         .where(calendar.date.between(first, day))
@@ -125,35 +207,45 @@ def read(
     if not rows or rows[-1].date != day or not rows[-1].is_open:
         return IndexRegime(gap="沪深300指数趋势缺少当日可核的开市及日线证据")
 
+    audit = None
+    if any(row.source is None for row in rows):
+        audit = _audited_calendar(get_settings().config_dir)
     prices: deque[Decimal] = deque(maxlen=60)
     confirmed = previous = None
-    consecutive = 0
+    sessions = 0
     digest = hashlib.sha256()
-    seen_at = calendar_day = None
+    available_at = calendar_day = None
     for row in rows:
+        calendar_at = _calendar_available(row, cutoff, audit)
+        if calendar_at is None:
+            if row.date == day:
+                return IndexRegime(gap="日报截止前未能核实沪深300当日开市")
+            continue
         if calendar_day is not None and row.date - calendar_day != dt.timedelta(days=1):
-            # A hole in the calendar cannot certify an intervening closed day.
+            # Unproved calendar dates delimit the reconstructible state, not a closed session.
             prices.clear()
-            confirmed = previous = seen_at = None
-            consecutive = 0
+            confirmed = previous = available_at = None
+            sessions = 0
             digest = hashlib.sha256()
         calendar_day = row.date
+        available_at = calendar_at if available_at is None else max(available_at, calendar_at)
+        stamp = calendar_at.astimezone(dt.UTC).isoformat()
+        digest.update(f"calendar:{row.date}:{row.is_open}:{stamp}\n".encode())
         if not row.is_open:
             continue
         if row.close is None or not row.close.is_finite() or row.close <= 0:
             if row.date == day:
                 return IndexRegime(gap="日报截止前缺少本人同许可的当日沪深300指数日线")
-            consecutive = 0
             previous = None
-            digest.update(f"{row.date}:missing\n".encode())
+            digest.update(f"index:{row.date}:missing\n".encode())
             continue
-        consecutive += 1
-        if row.date == day and (consecutive < WARMUP or confirmed is None):
-            return IndexRegime(gap="沪深300指数趋势缺少连续61个开市日或可复算前态")
+        if row.date == day and confirmed is None:
+            return IndexRegime(gap="沪深300指数趋势缺少45根预热日线或可复算前态")
+        sessions += 1
         prices.append(row.close)
-        seen_at = row.seen_at if seen_at is None else max(seen_at, row.seen_at)
+        available_at = max(available_at, row.seen_at)
         stamp = row.seen_at.astimezone(dt.UTC).isoformat()
-        digest.update(f"{row.date}:{row.bar_hash}:{stamp}\n".encode())
+        digest.update(f"index:{row.date}:{row.bar_hash}:{stamp}\n".encode())
         if len(prices) >= MIN_VALID:
             raw = raw_regime(prices)
             # Initialize the observed series at its first valid raw reading.
@@ -163,7 +255,7 @@ def read(
 
     return IndexRegime(
         confirmed,
-        available_at=seen_at,
+        available_at=available_at,
         input_hash=digest.hexdigest(),
-        sessions=consecutive,
+        sessions=sessions,
     )
