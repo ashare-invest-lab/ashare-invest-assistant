@@ -28,6 +28,7 @@ ORDER_FILE = "daily-bars-history-continuation.json"
 STEP = "daily_bars.history_continuation"
 MAX_ORDER_BYTES = 128 * 1024
 PROTECTED_GAPS = "daily_bars_history_protected_gaps"
+REGISTERED_BATCH = "daily_bars_history_batch_registered"
 RECHECK_INTERVAL = dt.timedelta(minutes=5)
 PLANNING_BUDGET_S = 5.0
 
@@ -215,8 +216,10 @@ def advance(
             and row.status != "running"
             and not (
                 row.status == "partial"
-                and row.error == PROTECTED_GAPS
-                and _check_due(progress.get("recheck_at"), now)
+                and (
+                    row.error == REGISTERED_BATCH
+                    or (row.error == PROTECTED_GAPS and _check_due(progress.get("recheck_at"), now))
+                )
             )
         ):
             return
@@ -298,14 +301,15 @@ def advance(
             "protected": plan.protected,
         }
         progress.pop("recheck_at", None)
-        error = None
         if plan.missing == 0:
-            status = "ok"
-        elif plan.enqueued:
-            status = "running"
+            status, error = "ok", None
         else:
             status = "partial"
-            if plan.pages == 0 and remaining:
+            if plan.enqueued:
+                # The real outbox and fetch runs already keep the original busy gate active.
+                # This progress snapshot must never hold the gate after the last page settles.
+                error = REGISTERED_BATCH
+            elif plan.pages == 0 and remaining:
                 error = PROTECTED_GAPS
                 progress["recheck_at"] = (checked_at + RECHECK_INTERVAL).isoformat()
             else:
@@ -313,7 +317,7 @@ def advance(
         result = {
             "status": status,
             "stats": progress,
-            "finished_at": checked_at if status != "running" else None,
+            "finished_at": checked_at,
             "error": error,
         }
         if row is None:

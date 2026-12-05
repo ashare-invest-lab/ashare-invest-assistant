@@ -3,6 +3,7 @@
 import datetime as dt
 import uuid
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -673,6 +674,21 @@ def history_progress(w):
                          .where(pipeline_runs.c.step == "daily_bars.history_continuation")).one()
 
 
+def history_publish_busy(w):
+    original = Path(__file__).parents[1] / "golden/daily_history_publish_busy.sql"
+    # Drop only the psql client directive. The transaction and release query are unchanged.
+    query = original.read_bytes().decode().removeprefix("\\set ON_ERROR_STOP on\n")
+    with (
+        w.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c,
+        c.connection.cursor() as cursor,
+    ):
+        cursor.execute(query)
+        assert cursor.nextset()
+        busy = cursor.fetchone()
+        assert cursor.nextset()  # ROLLBACK from the original release proof.
+        return busy
+
+
 def restart_history_worker(w, monkeypatch):
     from app.ingest import runtime
     from app.ingest.core import IngestCore
@@ -915,7 +931,9 @@ def test_history_protected_gap_waits_without_full_pool_scan(history_window, monk
     w.heartbeat()
     assert len(scans) == before + 2 and old in history_ledger(w)
     if not had_active_batch:
-        assert history_progress(w).status == "running" and len(history_ledger(w)) == 2
+        pending = history_progress(w)
+        assert (pending.status, pending.error) == ("partial", "daily_bars_history_batch_registered")
+        assert len(history_ledger(w)) == 2 and history_publish_busy(w)[0] == 1
         w.heartbeat()
         assert history_progress(w).stats["registered"] == 1
     final = history_progress(w)
@@ -979,13 +997,23 @@ def test_history_withdrawal_stops_next_registration(history_window):
     first = history_ledger(w)
     assert len(first) == 2
     w.order.unlink()
+    w.heartbeat()
+    busy_with_pending_page = history_publish_busy(w)
+    assert busy_with_pending_page[0] == 1
     for _ in range(5):
         w.heartbeat()
     settled = history_ledger(w)
     assert len(settled) == len(w.calls) == 2
     assert {row.idempotency_key for row in settled} == {row.idempotency_key for row in first}
     assert all(row.status == "done" for row in settled)
-    print("withdrawn_new_orders=0 already_registered_settled=2")
+    finished = history_progress(w)
+    assert (finished.status, finished.error) == ("partial", "daily_bars_history_batch_registered")
+    assert (
+        finished.stats["registered"], finished.stats["batches"], finished.stats["max_calls"],
+    ) == (2, 1, 3)
+    settled_busy = history_publish_busy(w)
+    print(f"withdrawn: before={busy_with_pending_page} after={settled_busy} registered=2 settled=2")
+    assert settled_busy == (0, 0, 0, 0, 0, 0)
 
 
 def test_history_holiday_with_complete_coverage_stops_without_registration(history_window):
