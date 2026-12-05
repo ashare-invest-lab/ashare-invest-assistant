@@ -151,6 +151,32 @@ describe('T-F81 复盘指标口径', () => {
     expect(metricValueText({ value: Number.NaN })).toBe('—');
   });
 
+  it('详情指标把数值 0 显示为 0，并与 null 的横线空态区分', async () => {
+    const version = {
+      id: 'review-f81-zero-version', version_no: 1, plan_version_ids: [], trade_ids: [], snapshot_id: null,
+      lessons: '区分零值与空值', tags: [], attribution: { judgement: [], execution: [], market: [] },
+      outcome_metrics: {
+        holding_return: { ...emptyStat(), value: 0, n: 1, small_sample: false },
+        benchmark_return: emptyStat(), excess_return: emptyStat(), max_drawdown: emptyStat(),
+      },
+      created_at: '2026-11-20T10:00:00+08:00', data_status: 'partial', data_as_of: null, gaps: outcomeGaps(),
+    };
+    const body = {
+      id: 'review-f81-zero', plan_id: null, security_code: '600000.SH', name: '示例银行', period_start: '2026-11-01', period_end: '2026-11-20',
+      current_version_no: 1, created_at: version.created_at, data_status: 'partial', data_as_of: null, gaps: version.gaps,
+      current_version: version, timeline: [], evidence: [],
+    };
+    server.use(
+      http.get(`${API}/reviews/review-f81-zero`, () => HttpResponse.json(body)),
+      http.get(`${API}/reviews/review-f81-zero/versions`, () => HttpResponse.json({ items: [version], next_cursor: null })),
+    );
+    renderAt('/reviews/review-f81-zero');
+    expect(await screen.findByTestId('metric-holding_return')).toHaveTextContent(/^0$/);
+    expect(screen.getByTestId('metric-holding_return')).not.toHaveTextContent('—');
+    expect(screen.getByTestId('metric-benchmark_return')).toHaveTextContent(/^—$/);
+    expect(screen.getByTestId('metric-benchmark_return')).not.toHaveTextContent('0');
+  });
+
   it('收到污染的 outcome_metrics 时仍只显示四项空指标和对应缺口', async () => {
     const outcomeMetrics = JSON.parse(JSON.stringify({
       holding_return: emptyStat(), benchmark_return: emptyStat(), excess_return: emptyStat(), max_drawdown: emptyStat(),
