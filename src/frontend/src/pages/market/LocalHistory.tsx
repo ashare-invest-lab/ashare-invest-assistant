@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react';
-import { findCode, readFile, startDay, type Bar, type PriceBook } from './localPrices';
+import { fmtTime } from '../../lib/format';
+import { findCode, readHistoryFile, startDay, type Bar, type HistoryBook } from './localPrices';
 import { chinaDate, readNotices, statusLabel, type Notice, type NoticeBook } from './localNotices';
 import './localHistory.css';
 
 const price = (n?: number) => n === undefined ? '—' : (n / 100).toFixed(2);
 
 export function LocalHistory({ initialBook, back }: {
-  initialBook?: PriceBook; back?: () => void;
+  initialBook?: HistoryBook; back?: () => void;
 }) {
   const [book, setBook] = useState(initialBook);
   const [busy, setBusy] = useState(false);
@@ -23,10 +24,13 @@ export function LocalHistory({ initialBook, back }: {
     if (prices.length) setBook(undefined);
     try {
       if (prices.length > 1 || (initialBook && prices.length)) throw new Error();
-      if (prices.length) setBook(await readFile(prices[0]));
+      const next = prices.length ? await readHistoryFile(prices[0]) : book;
+      if (prices.length) setBook(next);
       if (supplements.length) {
-        if (!prices.length && !book) {
+        if (!next) {
           setError('请先选择本机价格包，或同时选择价格包与公告清单。');
+        } else if (next.index) {
+          setError('公告清单仅适用于股票价格包。');
         } else {
           try {
             if (supplements.length !== 1) throw new Error();
@@ -51,18 +55,18 @@ export function LocalHistory({ initialBook, back }: {
         }} />
       </label>
       <p>{initialBook ? '可选已核 .notices.json 清单，查看价格之外的公告依据。'
-        : '选择 .json.gz 价格包。可同时选择 .notices.json 公告清单，也可随后添加。本版仅识别已核批次，文件仅在本机读取。'}</p>
+        : '选择股票或沪深300的 .json.gz 价格包。股票可另加 .notices.json 公告清单。文件仅在本机读取。'}</p>
     </div>
     {busy && <p role="status">正在核对本机文件…</p>}
     {error && <p role="alert">{error}</p>}
-    {book && <Explore book={book} offline={!!initialBook} notices={notices} />}
+    {book && <Explore key={book.digest + (book.index ? ':index' : '')} book={book} offline={!!initialBook} notices={notices} />}
   </section>;
 }
 
-function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean; notices?: NoticeBook }) {
-  const { dates, symbols } = book;
+function Explore({ book, offline, notices }: { book: HistoryBook; offline: boolean; notices?: NoticeBook }) {
+  const { dates, symbols, index } = book;
   const [input, setInput] = useState(symbols.keys().next().value ?? '');
-  const [day, setDay] = useState(() => startDay(dates, offline ? window.location : undefined));
+  const [day, setDay] = useState(() => startDay(dates, offline ? window.location : undefined, index?.latestDay));
   const [range, setRange] = useState(day < dates.length - 20);
   const [cursor, setCursor] = useState<number | null>(null);
   const counts = useMemo(() => {
@@ -79,19 +83,26 @@ function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean
   }, [dates, book.bj, notices]);
   const evidenceCodes = useMemo(() => new Set(applicable.map(n => n.code)), [applicable]);
   const dayNotices = applicable.filter(n => n.day === dates[day]);
-  const code = findCode(book, input, evidenceCodes);
+  const code = index ? index.code : findCode(book, input, evidenceCodes);
   const bjSource = book.bj?.files.get(code ?? '');
   const rows = new Map((symbols.get(code ?? '') ?? []).map(bar => [bar[0], bar]));
   const selected = cursor ?? day;
   const bar = rows.get(selected);
   const notice = applicable.find(n => n.code === code && n.day === dates[selected]);
   const visible = dates.map((_, i) => i).slice(range ? 0 : -20);
+  const firstTrailingGap = index ? dates[index.latestDay + 1] : undefined;
+  const lastDay = dates[dates.length - 1];
   function jump(i: number) {
     if (!visible.includes(i)) setRange(true);
     setCursor(null);
     setDay(i);
   }
   return <>
+    {index ? <div className="lh-summary">
+      <b>本机通达信 · 沪深300</b><span>点位截至 {dates[index.latestDay]}</span>
+      {firstTrailingGap && <span>{firstTrailingGap === lastDay ? lastDay : `${firstTrailingGap} 至 ${lastDay}`} 缺价</span>}
+      <span>离线登记 <time dateTime={index.registeredAt}>{fmtTime(index.registeredAt)}（北京时间）</time></span>
+    </div> : <>
     <div className="lh-summary">
       <b>通达信 · {book.bj ? '沪深京' : '沪深'}日线 · 未复权</b><span>{dates[0]} 至 {dates.at(-1)}</span>
       <span>{book.bj ? '整包有价证券' : '整包收录证券'} {symbols.size.toLocaleString()} 只</span>
@@ -111,13 +122,14 @@ function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean
         </button>)}
       </details>}
     </section>
+    </>}
     <div className="lh-query">
-      <label>证券代码
+      {!index && <label>证券代码
         <input value={input} placeholder="输入六位代码" autoComplete="off"
           onFocus={e => e.target.select()} onChange={e => {
             setCursor(null); setInput(e.target.value);
           }} />
-      </label>
+      </label>}
       <label>交易日
         <select value={day} onChange={e => jump(Number(e.target.value))}>
           {dates.map((d, i) => <option value={i} key={d}>{d}</option>).reverse()}
@@ -141,7 +153,7 @@ function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean
         {notice && notices && <NoticeEvidence notice={notice} reviewedAt={notices.reviewedAt} hasPrice={!!bar} />}
         <dl aria-live={cursor === null ? 'polite' : 'off'}>
           {['收盘', '开盘', '最高', '最低'].map((title, k) =>
-            <div key={title}><dt>{title}（元）</dt><dd>{price(bar?.[[4, 1, 2, 3][k]])}</dd></div>)}
+            <div key={title}><dt>{title}（{index ? '点' : '元'}）</dt><dd>{price(bar?.[[4, 1, 2, 3][k]])}</dd></div>)}
         </dl>
         <div className="lh-legend">
           <section aria-label="图例" className="lh-key">
@@ -164,6 +176,11 @@ function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean
     <footer>
       <b>仅供历史查询</b>　缺价留空，不推定停牌。本地价格不参与账户估值、已归档日报或策略信号。
       <details><summary>数据来源与校验</summary>
+        {index ? <>
+          <p>来源为通达信沪市指数日档，采用原始四价。离线登记是生成价格包的时间，历史可见时点未知。</p>
+          <p>指数日线原文件 SHA-256 <code>{book.digest}</code></p>
+          <p>交易日历 SHA-256 <code>{index.calendarDigest}</code></p>
+        </> : <>
         <p>文件共 {book.count.toLocaleString()} 条日线记录，证券数量与当日上市池可能不同。
           价格采用通达信原始日线，不从分钟线推算收盘价。此处不展示未核实的量额。</p>
         <p>{book.bj && '沪深'}日线快照 SHA-256 <code>{book.digest}</code>。摘要用于核对副本，历史可见时点未知。</p>
@@ -172,6 +189,7 @@ function Explore({ book, offline, notices }: { book: PriceBook; offline: boolean
           <p>原沪深价格包 SHA-256 <code>{book.bj.base}</code></p>
           <p>北交所逐日名单 SHA-256 <code>{book.bj.whitelist}</code></p>
           {bjSource && <p>{code} 日线文件 SHA-256 <code>{bjSource.digest}</code></p>}
+        </>}
         </>}
       </details>
     </footer>

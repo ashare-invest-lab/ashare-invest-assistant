@@ -13,34 +13,65 @@ export type PriceBook = {
   };
 };
 
+const CSI300 = '000300.SH';
+const HASH = /^[a-f\d]{64}$/;
+
+type IndexPriceBook = PriceBook & {
+  bj?: never;
+  index: { code: typeof CSI300; registeredAt: string; latestDay: number; calendarDigest: string };
+};
+
+export type HistoryBook = (PriceBook & { index?: never }) | IndexPriceBook;
+
 function record(obj: unknown): obj is Record<string, unknown> {
   return typeof obj === 'object' && obj !== null && !Array.isArray(obj);
 }
 
-export function parsePrices(data: unknown): PriceBook {
-  function bad(): never { throw new Error('invalid_local_prices'); }
-  if (!record(data) || (data.schema !== 'tdx-price-v1' && data.schema !== 'tdx-price-v2')
-    || data.usage !== 'historical_reference_only'
-    || data.source !== 'tdx_local' || data.adjustment !== 'raw'
-    || typeof data.snapshot_sha256 !== 'string' || !/^[a-f\d]{64}$/.test(data.snapshot_sha256)
-    || !Array.isArray(data.dates) || data.dates.length < 1 || data.dates.length > 125
-    || !record(data.symbols)) return bad();
+function bad(): never { throw new Error('invalid_local_prices'); }
+
+function readDates(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 125) return bad();
   const dates: string[] = [];
-  for (const date of data.dates) {
+  for (const date of value) {
     if (typeof date !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(date)
       || Number.isNaN(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date
       || (dates.length > 0 && date <= dates[dates.length - 1])) return bad();
     dates.push(date);
   }
+  return dates;
+}
+
+function readSeries(value: unknown, days: number, allowed?: ReadonlySet<number>): Bar[] {
+  if (!Array.isArray(value) || value.length > days) return bad();
+  let prev = -1;
+  for (const row of value) {
+    if (!Array.isArray(row) || row.length !== 5 || !row.every(Number.isSafeInteger)) return bad();
+    const [i, open, high, low, close] = row;
+    if (allowed && !allowed.has(i)) return bad();
+    if (i <= prev || i >= days || low <= 0 || high > 4_294_967_295
+      || Math.min(open, close) < low || Math.max(open, close) > high) return bad();
+    prev = i;
+  }
+  return value as Bar[];
+}
+
+function digest(value: unknown): string {
+  if (typeof value !== 'string' || !HASH.test(value) || /^0+$/.test(value)) return bad();
+  return value;
+}
+
+export function parsePrices(data: unknown): PriceBook {
+  if (!record(data) || (data.schema !== 'tdx-price-v1' && data.schema !== 'tdx-price-v2')
+    || data.usage !== 'historical_reference_only'
+    || data.source !== 'tdx_local' || data.adjustment !== 'raw'
+    || typeof data.snapshot_sha256 !== 'string' || !HASH.test(data.snapshot_sha256)
+    || !record(data.symbols)) return bad();
+  const dates = readDates(data.dates);
   const codes = Object.keys(data.symbols);
   if (codes.length < 1 || codes.length > 7000) return bad();
   let bj: PriceBook['bj'];
   if (data.schema === 'tdx-price-v2') {
     const origin = data.bj;
-    function digest(value: unknown): string {
-      if (typeof value !== 'string' || !/^[a-f\d]{64}$/.test(value) || /^0+$/.test(value)) return bad();
-      return value;
-    }
     if (Object.keys(data).length !== 8 || !record(origin) || Object.keys(origin).length !== 7
       || !record(origin.files) || Object.keys(origin.files).length > 1000) return bad();
     digest(data.snapshot_sha256);
@@ -61,30 +92,39 @@ export function parsePrices(data: unknown): PriceBook {
   const symbols = new Map<string, Bar[]>();
   let count = 0;
   for (const code of codes.sort()) {
-    const rows = data.symbols[code];
     const origin = bj?.files.get(code);
-    if ((!/^\d{6}\.(SH|SZ)$/.test(code) && !origin) || !Array.isArray(rows)
-      || (bj && !rows.length) || rows.length > dates.length) return bad();
-    let prev = -1;
-    for (const row of rows) {
-      if (!Array.isArray(row) || row.length !== 5 || !row.every(Number.isSafeInteger)) return bad();
-      const [i, open, high, low, close] = row;
-      if (origin && !origin.days.has(i)) return bad();
-      if (i <= prev || i >= dates.length || low <= 0 || high > 4_294_967_295
-        || Math.min(open, close) < low || Math.max(open, close) > high) return bad();
-      prev = i;
-    }
-    symbols.set(code, rows as Bar[]);
+    if ((!/^\d{6}\.(SH|SZ)$/.test(code) && !origin) || code === CSI300 || code === '399300.SZ') return bad();
+    const rows = readSeries(data.symbols[code], dates.length, origin?.days);
+    if (bj && !rows.length) return bad();
+    symbols.set(code, rows);
     count += rows.length;
   }
   if (count === 0) return bad();
   return { dates, symbols, count, digest: data.snapshot_sha256, bj };
 }
 
+export function parseHistoryPrices(data: unknown): HistoryBook {
+  if (!record(data) || data.schema !== 'tdx-index-price-v1') return parsePrices(data);
+  if (Object.keys(data).length !== 10 || data.source !== 'tdx_local'
+    || data.usage !== 'historical_reference_only' || data.unit !== 'points' || data.code !== CSI300) return bad();
+  const dates = readDates(data.dates);
+  const rows = readSeries(data.bars, dates.length);
+  const latest = rows.at(-1);
+  const registeredAt = data.registered_at;
+  if (!latest || typeof registeredAt !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(registeredAt)
+    || !Number.isFinite(Date.parse(registeredAt))
+    || new Date(registeredAt).toISOString() !== registeredAt.replace('Z', '.000Z')
+    || registeredAt.slice(0, 10) < dates[latest[0]]) return bad();
+  return {
+    dates, symbols: new Map([[CSI300, rows]]), count: rows.length, digest: digest(data.source_sha256),
+    index: { code: CSI300, registeredAt, latestDay: latest[0], calendarDigest: digest(data.calendar_sha256) },
+  };
+}
+
 const MiB = 1024 ** 2;
 
 /** The digest detects damaged copies. It does not certify authenticity or permission. */
-export async function readFile(file: File): Promise<PriceBook> {
+async function unpackFile(file: File): Promise<unknown> {
   const expected = /^([0-9a-f]{64})\.json\.gz$/.exec(file.name);
   if (!expected || file.size === 0 || file.size > 24 * MiB) throw new Error('file');
   const bytes = await file.arrayBuffer();
@@ -106,12 +146,20 @@ export async function readFile(file: File): Promise<PriceBook> {
     chunks.push(decoder.decode(value, { stream: true }));
   }
   chunks.push(decoder.decode());
-  return parsePrices(JSON.parse(chunks.join('')));
+  return JSON.parse(chunks.join(''));
 }
 
-export function startDay(dates: string[], location?: Pick<Location, 'protocol' | 'hash'>) {
+export async function readFile(file: File): Promise<PriceBook> {
+  return parsePrices(await unpackFile(file));
+}
+
+export async function readHistoryFile(file: File): Promise<HistoryBook> {
+  return parseHistoryPrices(await unpackFile(file));
+}
+
+export function startDay(dates: string[], location?: Pick<Location, 'protocol' | 'hash'>, fallback = dates.length - 1) {
   const i = location?.protocol === 'file:' ? dates.findIndex(d => location.hash === '#day=' + d) : -1;
-  return i >= 0 ? i : dates.length - 1;
+  return i >= 0 ? i : fallback;
 }
 
 export function findCode(book: PriceBook, input: string, evidenceCodes?: ReadonlySet<string>): string | undefined {
