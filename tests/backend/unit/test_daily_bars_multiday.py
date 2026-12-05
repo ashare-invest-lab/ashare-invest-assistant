@@ -14,7 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
@@ -86,11 +88,11 @@ def market(world, monkeypatch):  # noqa: F811
     return w
 
 
-def queue(w, *, codes=None, page=8, cap=10, tag="MULTI", days=DAYS, apply=True):
+def queue(w, *, codes=None, page=8, cap=10, tag="MULTI", days=DAYS, apply=True, now=NOW):
     with w.engine.begin() as conn:
         counts = schedule(
             conn, owner=OWNER, codes=codes or CODES[:1], start=days[0], end=days[-1],
-            batch=MultidayBatch(tag, cap, page), now=NOW, apply=apply,
+            batch=MultidayBatch(tag, cap, page), now=now, apply=apply,
             grant_reader=lambda _: w.grant,
         )
         return counts.missing, counts.pages, counts.enqueued
@@ -630,3 +632,94 @@ def test_only_unsent_reservation_can_resume(market, monkeypatch, redis_url, paus
     w.client.delete(w.key)
     w.engine.dispose()
     assert tick(w) == 1 and tick(w) == 0 and len(w.calls) == 1
+
+
+@pytest.mark.parametrize("legacy_halt", [False, True])
+def test_exact_network_unknown_leaves_other_pages_consumable(market, monkeypatch, legacy_halt):
+    from app.ingest import runtime
+    from app.ingest.core import IngestCore
+    from app.ingest.egress import WireNetworkError
+
+    w = market
+    original = egress.mairui_get
+    transport = original.keywords["transport"]
+
+    def second_unknown(path, secret, query, *, decimal):
+        result = transport(path, secret, query, decimal=decimal)
+        if len(w.calls) == 2:
+            raise WireNetworkError("uncertain_network_result")
+        return result
+
+    monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=second_unknown))
+    days = DAYS[:2]
+    assert queue(w, codes=CODES[:3], days=days, cap=3) == (6, 3, 3)
+    assert tick(w) == 1 and tick(w) == 1
+    assert not (w.root / "listed-halt").exists()
+    failed, = [r for r in ledger(w) if r.status == "failed"]
+    assert (failed.error_code, failed.stats["reserved"], failed.stats["settled"]) == (
+        "daily_bars_network", 1, 0,
+    )
+    assert failed.stats["response"]["network_result"] == "uncertain_network_result"
+    unknown = w.calls[1][0]
+    w.engine.dispose()
+    fresh = IngestCore(w.rates, engine=w.engine)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: fresh)
+    with w.engine.connect() as conn:
+        until = conn.scalar(select(licences.c.paused_until).where(licences.c.id == w.grant.licence_id))
+    assert until >= w.stamp + dt.timedelta(seconds=60)
+    w.stamp = until - dt.timedelta(milliseconds=1)
+    assert tick(w) == 0
+    assert len(w.calls) == 2
+    w.stamp = until + dt.timedelta(milliseconds=1)
+    if legacy_halt:
+        # Model the pre-fix hard stop and the existing maintenance transitions in isolation.
+        halted_file = w.root / "listed-halt"
+        halted_file.touch()
+        with w.engine.begin() as conn:
+            unknown_id = conn.scalar(update(outbox).where(outbox.c.status == "failed")
+                                     .values(status="halted").returning(outbox.c.id))
+        assert tick(w) == 0 and halted_file.exists()
+        halted_file.unlink()
+        assert tick(w) == 0
+        with w.engine.begin() as conn:
+            conn.execute(update(outbox).where(outbox.c.id == unknown_id).values(
+                status="failed", error_code=consumer.HALT_CLEARED))
+    assert queue(w, codes=[unknown], days=days, tag="OVERLAP", now=w.stamp) == (2, 0, 0)
+    assert tick(w) == 1
+    assert tick(w) == 0
+    assert len(w.calls) == len({call[0] for call in w.calls}) == 3
+    assert sorted(r.status for r in ledger(w)) == ["done", "done", "failed"]
+    assert saved(w) == {(code, day) for code in CODES[:3] if code != unknown for day in days}
+    with w.engine.connect() as conn:
+        wires = conn.execute(select(ingest_request_log).where(
+            ingest_request_log.c.endpoint_key == "daily_bars.history"
+        )).mappings().all()
+    assert len(wires) == 3
+    wire, = [r for r in wires if r["status"] == "failed"]
+    assert (wire["http_status"], wire["mairui_code"]) == (None, "uncertain_network_result")
+    assert wire["finished_at"] is not None
+
+
+@pytest.mark.parametrize(("http", "body", "business"), [(429, {}, None), (200, {"code": 103}, "103")])
+def test_confirmed_limit_keeps_its_receipt_and_original_pause(market, monkeypatch, http, body, business):
+    w = market
+    original = egress.mairui_get
+    monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=lambda *a, **k: (http, body)))
+    assert queue(w, codes=CODES[:2], days=DAYS[:2], cap=2) == (4, 2, 2)
+    assert tick(w) == 1
+    failed, = [r for r in ledger(w) if r.status == "failed"]
+    assert failed.error_code == "daily_bars_ip_limited"
+    assert (failed.stats["reserved"], failed.stats["settled"]) == (1, 1)
+    response = failed.stats["response"]
+    assert (response["http_status"], response["business_code"], response["classification"]) == (
+        http, business, "ip_limited",
+    )
+    assert "network_result" not in response
+    assert tick(w) == 0 and not saved(w)
+    with w.engine.connect() as conn:
+        wire, = conn.execute(select(ingest_request_log).where(
+            ingest_request_log.c.endpoint_key == "daily_bars.history"
+        )).mappings().all()
+        assert wire["status"] == "failed" and wire["http_status"] == http
+        assert wire["finished_at"] is not None
+        assert conn.scalar(select(licences.c.paused_until)) > w.stamp

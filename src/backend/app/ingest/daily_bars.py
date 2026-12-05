@@ -291,6 +291,7 @@ class _SendChecks(TypedDict, total=False):
 
 
 class _TransportObserver(TypedDict, total=False):
+    persist_network_backoff: bool
     on_transport: Callable[[str, dict[str, object]], None]
 
 
@@ -319,6 +320,7 @@ class MairuiDailyBarsSource:
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
         on_transport: Callable[[str, dict[str, object]], None] | None = None,
+        persist_network_backoff: bool = False,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
@@ -354,10 +356,10 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **cast(
-                        _TransportObserver,
-                        {"on_transport": observe} if on_transport is not None else {},
-                    ),
+                    **cast(_TransportObserver, {
+                        **({"on_transport": observe} if on_transport is not None else {}),
+                        **({"persist_network_backoff": True} if persist_network_backoff else {}),
+                    }),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))

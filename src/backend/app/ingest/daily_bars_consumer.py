@@ -819,7 +819,15 @@ def process(
                 raise
             except WireNetworkError as exc:
                 if approval is None:
-                    raise
+                    if not (multiday and attempted and str(exc) == "uncertain_network_result"
+                            and not audit.get("transport_evidence_write_failed")
+                            and not stop.exists() and not halt.exists()):
+                        raise
+                    with engine.connect() as conn:
+                        charged = conn.execute(ITEMS.where(outbox.c.id == item_id)).mappings().one()
+                        if (charged["status"] != "running" or charged["attempted_at"] is None
+                                or not multi.exact_unknown_wire(conn, charged, current_page)):
+                            raise
                 # Preserve the uncertain charge and fixed transport token without
                 # installing a durable HALT.
                 raise fetcher.ResponseStopError(
@@ -1056,6 +1064,7 @@ def process(
                     **(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
+                            **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(
                                 engine, item_id, item, audit,
