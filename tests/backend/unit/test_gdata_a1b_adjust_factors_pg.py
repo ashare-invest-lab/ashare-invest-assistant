@@ -5,6 +5,7 @@ import socket
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -83,6 +84,107 @@ def register(conn: Connection, deps: list[UUID], **changes: Any) -> UUID:  # noq
 def read(conn: Connection, **changes: Any) -> af.FactorBundle:  # noqa: ANN401
     args = dict(**IDENTITY, dates=[D1, D2], as_of=NOW, snapshot_sha256=SHA)
     return af.read_adjustment_factors(conn, **(args | changes))
+
+
+@pytest.mark.parametrize("n", [2, 28])
+def test_owned_report_freezes_only_compatible_factors(
+    conn: Connection, monkeypatch: pytest.MonkeyPatch, n: int,
+) -> None:
+    from app.marketdata import daily_snapshot as owned
+    from app.reports import adjustments, dimensions
+
+    code = "999991.SH"
+    monkeypatch.setitem(IDENTITY, "code", code)
+    span = [T - timedelta(days=i) for i in range(50)]
+    calendar = {d: d.weekday() < 5 for d in span}
+    days = sorted(d for d in calendar if calendar[d])[-n:]
+    ref = 0 if n == 2 else 11
+    event = dependency(conn, day=days[ref+1])
+    previous = dependency(conn, "daily_bar", day=days[ref])
+
+    def produce_window(window: list[date]) -> UUID:
+        return af.produce_adjust_factors(
+            conn, user_id=OWNER, licence_id=LICENCE, code=code, trade_dates=window,
+            ex_rights_version_ids=[event], daily_bar_version_ids=[previous],
+            transform_version="v1", algo_audit={"test": True}, integrity_audit={"test": True},
+        )
+
+    bars = [SimpleNamespace(
+        source="mairui", source_licence_id=LICENCE, trade_date=d, is_suspended=False,
+        open=10, high=11, low=8, close=10, amount=None, volume=10, pre_close=None,
+        fetched_at=datetime.combine(d, owned.FINAL_AFTER, owned.BEIJING),
+    ) for d in days]
+    monkeypatch.setattr(owned, "covered", lambda *_: True)
+    monkeypatch.setattr(owned, "daily_universe", lambda *_: [code])
+    monkeypatch.setattr(owned, "_calendar_dates", lambda *_: calendar)
+    monkeypatch.setattr(owned, "_load_boards", lambda *_: {code: "main"})
+    monkeypatch.setattr(owned, "_load_bars", lambda *_: {code: bars})
+    for module in (owned, adjustments):
+        monkeypatch.setattr(module, "active_licence_id", lambda *_: LICENCE)
+    stamp = datetime.combine(T, owned.ANALYZE_AS_OF, owned.BEIJING)
+    empty_id, _ = owned.build_owned_snapshot(conn, OWNER, T, now=stamp)
+    version = produce_window(days)
+    ident, _ = owned.build_owned_snapshot(conn, OWNER, T, now=stamp)
+    assert ident != empty_id
+    now = max(stamp, datetime.now(af.BEIJING))
+    loaded = dimensions.load_inputs(conn, OWNER, code, T, now, {})
+    assert loaded["sources"][0]["id"] == str(ident)
+    raw = loaded["raw"]
+    evidence = raw["report_adjustment"]
+    assert "factors" not in raw
+    assert str(LICENCE) not in str(evidence)
+    assert evidence["version_id"] == str(version)
+    assert evidence["snapshot_sha256"] == SHA != loaded["sources"][0]["hash"]
+    assert set(evidence["dependency_ids"]) == {str(event), str(previous)}
+    features = loaded["frame"]["features"]
+    assert [features[f"f.{p}_qfq"] for p in ("high", "low", "close")] == [11, 8, 10]
+    assert (features["f.rsi14"] is not None) == (n == 28)
+    assert adjustments.frozen_factors(conn, OWNER, code, T, NOW - MICRO, raw) == []
+    assert adjustments.frozen_factors(conn, UUID(int=333), code, T, now, raw) == []
+    for bad in ({"factors": []}, {"version_id": "missing"}, {"version_hash": "changed"},
+                {"snapshot_sha256": "changed"}, {"dependency_ids": []}, {"factors": [{}]}):
+        altered = dict(raw, report_adjustment=evidence | bad)
+        assert adjustments.frozen_factors(conn, OWNER, code, T, now, altered) == []
+    malformed = {"security_code": code, "bars": [{"trade_date": str(days[ref])}]}
+    adjustments.freeze(conn, OWNER, LICENCE, [malformed], list(map(str, days)), stamp)
+    assert "report_adjustment" not in malformed
+    adjustments.freeze(conn, OWNER, LICENCE, [], list(map(str, days)), stamp)
+    if n == 28:
+        with conn.begin_nested() as scenario:
+            monkeypatch.setattr(af, "_persisted_at", lambda _: stamp)
+            assert produce_window(days[:-3]) != version
+            assert owned.build_owned_snapshot(conn, OWNER, T, now=stamp)[0] == empty_id
+            replay = dimensions.load_inputs(conn, OWNER, code, T, now, {})
+            assert replay["sources"][0]["id"] == str(ident)
+            assert replay["raw"]["report_adjustment"] == evidence
+            assert not replay["frame_error"]
+            assert replay["frame"]["features"]["f.rsi14"] is None
+            assert replay["frame"]["features"]["f.close_qfq"] is None
+            assert adjustments.frozen_factors(conn, OWNER, code, T, stamp - MICRO, raw)
+            scenario.rollback()
+    for active in (None, uuid4()):
+        monkeypatch.setattr(adjustments, "active_licence_id", lambda *_, v=active: v)
+        revoked = dimensions.load_inputs(conn, OWNER, code, T, now, {})
+        assert revoked["frame"]["features"]["f.close_qfq"] is None
+    monkeypatch.setattr(adjustments, "active_licence_id", lambda *_: LICENCE)
+    bars[ref].close = 9
+    changed, _ = owned.build_owned_snapshot(conn, OWNER, T, now=stamp)
+    assert changed != ident
+    newest = dimensions.load_inputs(conn, OWNER, code, T, max(now, datetime.now(af.BEIJING)), {})
+    assert "report_adjustment" not in newest["raw"]
+    bars[ref].close = 10
+    # A late dependency revision cannot extend the report's fixed evidence cutoff.
+    dependency(conn, "daily_bar", day=days[ref], supersedes_id=previous,
+               available_at=stamp + MICRO)
+    assert owned.build_owned_snapshot(conn, OWNER, T, now=stamp + MICRO)[0] == ident
+    assert adjustments.frozen_factors(conn, OWNER, code, T, stamp + MICRO, raw)
+    # A visible revision cannot be silently paired with the original factor.
+    dependency(conn, "daily_bar", day=days[ref], supersedes_id=previous, available_at=stamp)
+    assert adjustments.frozen_factors(conn, OWNER, code, T, stamp, raw) == []
+    assert adjustments.frozen_factors(conn, OWNER, code, T, stamp - MICRO, raw)
+    assert owned.build_owned_snapshot(conn, OWNER, T, now=stamp)[0] != ident
+    newest = dimensions.load_inputs(conn, OWNER, code, T, max(now, datetime.now(af.BEIJING)), {})
+    assert "report_adjustment" not in newest["raw"]
 
 
 def test_register_and_revision_visibility(conn: Connection, deps: list[UUID],

@@ -1,0 +1,131 @@
+"""Freeze licensed Horizon evidence for report dimensions only."""
+
+from datetime import date, datetime
+from decimal import Decimal
+from uuid import UUID
+
+from sqlalchemy import Connection, RowMapping, select
+
+from app.db.tables.horizon import horizon_input_versions
+from app.features import horizon_adjust_factors as af
+from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
+
+c = horizon_input_versions.c
+
+
+def _intact(row: RowMapping) -> bool:
+    skip = {"id", "recorded_at", "version_hash", "branches"}
+    content = {k: v for k, v in row.items() if k not in skip}
+    return af.horizon_hash_v1(content) == str(row.version_hash)
+
+
+def _eligible(
+    conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
+    days: list[date], cutoff: datetime,
+) -> RowMapping | None:
+    code = raw["security_code"]
+    heads = [
+        r for r in af._visible(conn, owner, licence, code, cutoff)
+        if r.scope == "per_licence" and af._overlaps(r, str(days[0]), str(days[-1]))
+    ]
+    # Do not splice different cumulative series, even if their coverage is adjacent.
+    if len(heads) != 1:
+        return None
+    row = heads[0]
+    if row.branches != 1 or row.data_date > days[-1] or not _intact(row):
+        return None
+    af.validate_payload(row.payload, row.transform_version)
+    p = row.payload
+    declared = set(p["trade_dates"])
+    if (str(days[-1]) not in declared or af._issue_dates(p, "trade_dates_incomplete")
+            or any(str(d) not in declared for d in days if str(d) >= p["coverage_start"])):
+        return None
+    deps = af._dependencies(conn, row.dependency_ids, owner, licence, code)
+    bars = {b["trade_date"]: b for b in raw["bars"]}
+    for dep in deps:
+        if not _intact(dep) or dep.data_date > days[-1]:
+            return None
+        if dep.kind == "daily_bar" and dep.data_date >= days[0]:
+            bar = bars.get(str(dep.data_date))
+            if (not bar or not bar["is_final"]
+                    or Decimal(bar["close"]) != Decimal(dep.payload["close"])):
+                return None
+    if conn.scalar(select(c.id).where(
+        c.user_id == owner, c.code == code, af._scope(licence),
+        c.supersedes_id.in_(row.dependency_ids), c.available_at <= cutoff,
+    ).limit(1)):
+        return None
+    return row
+
+
+def _capture(
+    conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
+    days: list[date], cutoff: datetime,
+) -> None:
+    row = _eligible(conn, owner, licence, raw, days, cutoff)
+    if row is None:
+        return
+    bundle = af.read_adjustment_factors(
+        conn, user_id=owner, licence_id=licence, code=raw["security_code"], dates=days,
+        anchor=days[-1], as_of=cutoff, snapshot_sha256=row.payload["snapshot_sha256"],
+        version_id=row.id,
+    )
+    if not bundle.factors or bundle.factors[-1]["date"] != str(days[-1]):
+        return
+    raw["report_adjustment"] = {
+        "snapshot_sha256": bundle.snapshot_sha256,
+        "version_id": str(row.id),
+        "version_hash": row.version_hash,
+        "dependency_ids": [str(i) for i in bundle.dependency_ids],
+        "factors": af.to_prepare_factors(bundle),
+    }
+
+
+def freeze(
+    conn: Connection, owner: UUID, licence: UUID, instruments: list[af.Payload],
+    sessions: list[str], cutoff: datetime,
+) -> None:
+    if not instruments or not sessions:
+        return
+    # One indexed probe for the whole pool. No day-by-day SQL.
+    codes = set(conn.scalars(select(c.code).where(
+        c.user_id == owner, c.licence_id == licence, c.kind == "adjust_factor",
+        c.code.in_([i["security_code"] for i in instruments]), c.available_at <= cutoff,
+    ).distinct()))
+    days = [date.fromisoformat(d) for d in sessions]
+    for raw in instruments:
+        if raw["security_code"] not in codes:
+            continue
+        try:
+            _capture(conn, owner, licence, raw, days, cutoff)
+        except (KeyError, ValueError, TypeError, ArithmeticError):
+            # Malformed material must not suppress unadjusted report facts.
+            continue
+
+
+def frozen_factors(
+    conn: Connection, owner: UUID, code: str, day: date, now: datetime, raw: af.Payload,
+) -> list[af.Payload]:
+    proof = raw.get("report_adjustment")
+    if not proof:
+        return []
+    licence = active_licence_id(conn, owner, now)
+    if licence is None:
+        return []
+    # A content-addressed rebuild can reuse an older snapshot without a proof.
+    # The newest creation timestamp alone cannot authorize the intervening proof.
+    # Only veto frozen factors here. Never fill from newly arrived versions.
+    try:
+        factors = list(proof["factors"])
+        days = [date.fromisoformat(f["date"]) for f in factors]
+        if not days or days[-1] != day or raw["security_code"] != code:
+            return []
+        row = _eligible(conn, owner, licence, raw, days, report_bar_cutoff(day, now))
+        if (row is None or str(row.id) != proof["version_id"]
+                or row.version_hash != proof["version_hash"]
+                or row.payload["snapshot_sha256"] != proof["snapshot_sha256"]
+                or sorted(map(str, row.dependency_ids)) != proof["dependency_ids"]):
+            return []
+        return factors
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return []
