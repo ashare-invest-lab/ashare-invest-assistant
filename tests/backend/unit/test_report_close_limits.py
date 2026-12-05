@@ -24,7 +24,7 @@ from app.db.tables.market import (
 from app.db.tables.realtime import daily_reports
 from app.db.tables.research import watchlist_items
 from app.reports import service
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, event, insert, select, update
 
 from tests.backend.unit.test_close_limit_1418_pg import seed_rule
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
@@ -45,7 +45,7 @@ def at(day, hour=17, minute=20):
     return dt.datetime.combine(day, dt.time(hour, minute), BJ)
 
 
-def seed(conn, *, rule_at=None, day=DAY, dates=DAYS, opens=OPENS):
+def seed(conn, *, rule_at=None, rule_source=SOURCE, day=DAY, dates=DAYS, opens=OPENS):
     owner, licence = seed_owner(conn)
     listed = dt.date(2026, 1, 5)
     stamp = at(listed)
@@ -96,7 +96,8 @@ def seed(conn, *, rule_at=None, day=DAY, dates=DAYS, opens=OPENS):
     )
     conn.execute(insert(security_risk_flag_history).values(**period, risk_flag=None))
     conn.execute(insert(watchlist_items).values(user_id=owner, security_code=CODE))
-    seed_rule(conn, Path(__file__).resolve().parents[3], SOURCE, rule_at or at(dates[0]))
+    if rule_source is not None:
+        seed_rule(conn, Path(__file__).resolve().parents[3], rule_source, rule_at or at(dates[0]))
     conn.execute(
         insert(trading_calendar),
         [
@@ -445,3 +446,181 @@ def test_audited_report_calendar(index_db, case, expected):  # noqa: F811
     assert facts(body) == dict(zip((COUNT, UP, DOWN), expected, strict=True))
     if case == "daily_bar_missing":
         assert any("收盘日线" in g["message"] for g in body["gaps"] if g["key"].endswith(UP))
+
+
+def gap_messages(body, key):
+    return "；".join(g["message"] for g in body["gaps"] if g["key"].endswith(key))
+
+
+def test_report_names_concurrent_limit_evidence_gaps(index_db):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        owner, _ = seed(conn, rule_source=None)
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODE)
+            .values(
+                master_as_of=at(DAY, 18),
+            )
+        )
+        conn.execute(delete(security_risk_flag_history))
+        # The original listing period and the owner's final daily bar are both visible.
+        bar = (
+            conn.execute(
+                select(daily_bars).where(
+                    daily_bars.c.code == CODE,
+                    daily_bars.c.trade_date == DAY,
+                )
+            )
+            .mappings()
+            .one()
+        )
+        assert (bar["pre_close"], bar["close"], bar["fetched_at"]) == (10, 11, at(DAY))
+        assert (
+            conn.execute(
+                select(security_listing_status_history.c.listing_status)
+            ).scalar_one()
+            == "listed"
+        )
+    body = generate(engine, owner)
+    assert facts(body) == {COUNT: None, UP: None, DOWN: None}
+    for key in (UP, DOWN, COUNT):
+        message = gap_messages(body, key)
+        assert message == (
+            "六维事实缺口：未登记适用于该交易日的限价规则版本；"
+            "证券主档的观察时点晚于日报截止；截止前未核实当日适用的风险警示状态"
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("no_rule", "未登记适用于该交易日的限价规则版本"),
+        ("late_rule", "适用的限价规则版本登记晚于日报截止"),
+        ("invalid_rule", "已登记规则版本的来源未核实"),
+        ("late_master", "证券主档的观察时点晚于日报截止"),
+        ("undated_master", "证券主档缺少可核的观察时点"),
+        ("late_listing", "截止前未核实当日上市状态期间"),
+        ("late_risk", "截止前未核实当日适用的风险警示状态"),
+        ("unsupported_risk", "当日风险警示状态已确认，缺适用的限价处理依据"),
+        ("calendar", "开市日历在截止前未核实"),
+        ("pre_close", "正式日线缺少有效的逐分前收"),
+        ("close", "正式日线缺少有效的逐分收盘价"),
+        ("no_bar", "本许可截止前缺已确认的收盘日线"),
+        ("late_bar", "本许可截止前缺已确认的收盘日线"),
+        ("other_permit", "本许可截止前缺已确认的收盘日线"),
+    ],
+)
+def test_single_limit_evidence_gap(index_db, case, reason):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        rule_source = {"no_rule": None, "invalid_rule": "unverified-fixture"}.get(case, SOURCE)
+        owner, _ = seed(conn, rule_source=rule_source, rule_at=at(DAY, 18) if case == "late_rule" else None)
+        bar = update(daily_bars).where(daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY)
+        if case in {"late_master", "undated_master"}:
+            conn.execute(
+                update(securities)
+                .where(securities.c.code == CODE)
+                .values(
+                    master_as_of=at(DAY, 18) if case == "late_master" else None,
+                )
+            )
+        elif case in {"late_listing", "late_risk"}:
+            table = (
+                security_listing_status_history
+                if case == "late_listing"
+                else security_risk_flag_history
+            )
+            conn.execute(
+                update(table)
+                .where(table.c.code == CODE)
+                .values(recorded_at=at(DAY, 18))
+            )
+        elif case == "unsupported_risk":
+            conn.execute(update(security_risk_flag_history).values(risk_flag="delisting"))
+        elif case == "calendar":
+            conn.execute(delete(trading_calendar).where(trading_calendar.c.date == DAY))
+        elif case in {"pre_close", "close"}:
+            conn.execute(bar.values({case: None}))
+        elif case == "no_bar":
+            conn.execute(delete(daily_bars).where(daily_bars.c.trade_date == DAY))
+        elif case == "late_bar":
+            conn.execute(bar.values(fetched_at=at(DAY, 18)))
+        elif case == "other_permit":
+            _, other = seed_owner(conn)
+            conn.execute(bar.values(source_licence_id=other))
+    body = generate(engine, owner)
+    assert facts(body) == {COUNT: None, UP: None, DOWN: None}
+    for key in (UP, DOWN, COUNT):
+        assert gap_messages(body, key) == "六维事实缺口：" + reason
+
+
+def test_window_keeps_distinct_daily_causes_and_frozen_archive(index_db):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        owner, _ = seed(conn)
+    archived = generate(engine, owner)
+    assert facts(archived) == {COUNT: "1", UP: "True", DOWN: "False"}
+    change_bars(engine, [OPENS[-2]], pre_close=None)
+    change_bars(engine, [OPENS[-3]], fetched_at=at(DAY, 18))
+    assert report(engine, owner, SETTINGS, DAY) == archived
+    revised = generate(engine, owner)
+    assert facts(revised) == {COUNT: None, UP: "True", DOWN: "False"}
+    assert gap_messages(revised, COUNT) == (
+        "六维事实缺口：正式日线缺少有效的逐分前收；本许可截止前缺已确认的收盘日线"
+    )
+
+
+def test_same_day_visible_master_still_proves_initial_null_risk(index_db):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        owner, _ = seed(conn)
+        conn.execute(delete(security_risk_flag_history))
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODE)
+            .values(
+                master_as_of=at(DAY, 9),
+            )
+        )
+    body = generate(engine, owner)
+    assert facts(body) == {COUNT: None, UP: "True", DOWN: "False"}
+    assert gap_messages(body, UP) == gap_messages(body, DOWN) == ""
+
+
+def test_master_after_historical_day_but_visible_at_report_cutoff(index_db):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        owner, _ = seed(conn)
+        conn.execute(
+            update(securities).where(securities.c.code == CODE).values(master_as_of=at(DAY, 9))
+        )
+    body = generate(engine, owner)
+    assert facts(body) == {COUNT: None, UP: "True", DOWN: "False"}
+    assert gap_messages(body, COUNT) == "六维事实缺口：证券主档的观察日期晚于被核交易日"
+    assert gap_messages(body, UP) == gap_messages(body, DOWN) == ""
+
+@pytest.mark.parametrize(("master_late", "expected_sql"), [(True, 0), (False, 1)])
+def test_market_count_skips_unneeded_limit_diagnostics(index_db, master_late, expected_sql):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        _, licence = seed(conn, rule_source=None)
+        stock = dict(conn.execute(select(securities).where(securities.c.code == CODE)).mappings().one())
+        bar = dict(conn.execute(select(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
+        )).mappings().one())
+        if master_late:
+            stock["master_as_of"] = at(DAY, 18)
+        # Include an explicit nontrading stock, already verified without price inputs.
+        halted = {**stock, "code": "999992.SH"}
+        bars = {CODE: bar, halted["code"]: {**bar, "is_suspended": True, "volume": 0}}
+        statements = []
+        def count_sql(_conn, _cursor, sql, *_args):
+            statements.append(sql)
+        event.listen(conn, "before_cursor_execute", count_sql)
+        try:
+            counts = close_limit_counts(conn, [stock, halted], bars, DAY, at(DAY, 17, 30), licence=licence)
+        finally:
+            event.remove(conn, "before_cursor_execute", count_sql)
+    assert (counts.eligible, counts.verified, counts.up, counts.down) == (2, 1, 0, 0)
+    assert len(statements) == expected_sql

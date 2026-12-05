@@ -19,6 +19,7 @@ from sqlalchemy import Connection, Date, Time, cast, func, or_, select
 from app.aggregates.market_limits import (
     BEIJING,
     ExcludedLimitDay,
+    UnverifiedLimitDay,
     VerifiedLimitDay,
     verified_limit_days,
 )
@@ -39,7 +40,7 @@ class DayStatus(Enum):
     UNLIMITED = "当日无限价"
     BAR_MISSING = "本许可截止前缺已确认的收盘日线"
     CONFLICT = "无成交日线与同日成交证据冲突"
-    RULE_MISSING = "当日适用规则、参考价或上市状态证据不齐"
+    UNVERIFIED = "当日限价证据未核实"
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,7 @@ class LimitObservation:
 def _day_observation(
     day: dt.date,
     bar: dict[str, Any] | None,
-    fact: VerifiedLimitDay | ExcludedLimitDay | None,
+    fact: VerifiedLimitDay | ExcludedLimitDay | UnverifiedLimitDay | None,
     conflict: bool,
 ) -> tuple[DayStatus, dict[str, Any]]:
     basis: dict[str, Any] = {"trade_date": str(day)}
@@ -72,8 +73,11 @@ def _day_observation(
         return status, basis
     if fact is ExcludedLimitDay.NO_PRICE_LIMIT:
         return DayStatus.UNLIMITED, basis
+    if isinstance(fact, UnverifiedLimitDay):
+        basis["missing_reasons"] = fact.reasons
+        return DayStatus.UNVERIFIED, basis
     if fact is None:
-        return DayStatus.RULE_MISSING, basis
+        return DayStatus.UNVERIFIED, basis
     basis.update(
         close=str(fact.close),
         pre_close=str(fact.reference),
@@ -203,7 +207,8 @@ def read(
     observations: dict[str, list[tuple[DayStatus, dict[str, Any]]]] = defaultdict(list)
     for d in dates:  # newest first
         facts = verified_limit_days(
-            conn, stocks, bars[d], d, cutoff, licence=licence, sessions=verified_report_sessions,
+            conn, stocks, bars[d], d, cutoff, licence=licence,
+            explain=True, sessions=verified_report_sessions,
         )
         for code in codes:
             observations[code].append(
@@ -218,24 +223,25 @@ def read(
     readings = {}
     for code, days in observations.items():
         state, current = days[0]
-        message = "" if state is DayStatus.LIMITED else state.value
+        message = "" if state is DayStatus.LIMITED else "；".join(
+            current.get("missing_reasons", (state.value,))
+        )
         readings[code] = {
             key: LimitObservation(current.get(flag), message, current, cutoff)
             for key, flag in ((UP, "is_up"), (DOWN, "is_down"))
         }
         counted = [proof for state, proof in days if state is DayStatus.LIMITED]
-        count_error = next(
-            (
-                state.value
-                for state, _ in days
-                if state not in (DayStatus.LIMITED, DayStatus.SUSPENDED, DayStatus.UNLIMITED)
-            ),
-            "",
+        issues = dict.fromkeys(
+            reason
+            for state, proof in days
+            if state not in (DayStatus.LIMITED, DayStatus.SUSPENDED, DayStatus.UNLIMITED)
+            for reason in proof.get("missing_reasons", (state.value,))
         )
         if not window:
-            count_error = "最近20个开市日的日历未核实"
-        elif not count_error and len(counted) < 15:
-            count_error = "最近20个开市日中有效有限价K线不足15根"
+            issues["最近20个开市日的日历未核实"] = None
+        elif not issues and len(counted) < 15:
+            issues["最近20个开市日中有效有限价K线不足15根"] = None
+        count_error = "；".join(issues)
         basis = {"window": [dict(proof, status=state.value) for state, proof in days]}
         readings[code][COUNT] = LimitObservation(
             None if count_error else sum(p["is_up"] for p in counted),
