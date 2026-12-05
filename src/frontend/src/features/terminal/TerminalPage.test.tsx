@@ -37,6 +37,17 @@ function renderTerminal() {
 }
 
 describe('T-F51 交易终端', () => {
+  it.each([
+    ['0.25', '+0.25'], ['-0.25', '-0.25'], ['0.00', '0.00'], [null, '—（缺少计算基准）'],
+  ])('当日盈亏 %s 在账户栏显示为 %s', async (value, expected) => {
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
+      account: { ...TERMINAL_ACCOUNT, pnl_day: value } })));
+    renderTerminal();
+    const strip = within(await screen.findByTestId('account-strip'));
+    const amount = strip.getByText('当日盈亏').parentElement?.querySelector('b');
+    expect(amount?.textContent).toBe(expected);
+  });
+
   it('按证券区分无卡、卡内无结论和已有策略动作', async () => {
     const first = rows[0].suggestion!;
     const summary = { ...first, actions: [], consensus: 'none' };

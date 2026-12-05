@@ -34,7 +34,7 @@ export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount 
         ) : null}
       </div>
       <div><label>总仓位</label><b className="mono">{account.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(account.position_pct, 1)}%`}</b></div>
-      <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day, 0)}</b></div>
+      <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day)}</b></div>
       <div>
         <label>大盘环境</label>
         <b>{account.regime ? (labelOf(REGIME, account.regime) ?? '未知') : '—'}</b>
