@@ -162,6 +162,7 @@ tests:
   - {"file": "tests/backend/unit/test_mairui_licence_bind_t_b141.py", "group": "serial_pg", "keywords": ["world->daily_bars_t70_support._open_temp_db", "real PG", "monkeypatch.setenv"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_public_sources_s2.py", "group": "parallel", "keywords": ["deny_all_network monkeypatch", "synthetic parser inputs"], "unverified": false}
   - {"file": "tests/backend/unit/test_exchange_roster_1650.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic official roster", "offline worker"], "unverified": false}
+  - {"file": "tests/backend/unit/test_exchange_roster_delivery_1736.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic official delivery", "offline worker"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_sources_offline_s2.py", "group": "parallel", "keywords": ["deny_network monkeypatch", "in-memory ZIP"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_sync_pg_s2.py", "group": "serial_pg", "keywords": ["conn->owned_engine->pg_url", "psycopg.connect", "docker", "tmp_path.parent UUID filename"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_terms_offline.py", "group": "parallel", "keywords": ["fake DB calls", "deny_network monkeypatch"], "unverified": false}
