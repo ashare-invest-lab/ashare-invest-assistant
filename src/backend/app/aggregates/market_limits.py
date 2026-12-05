@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from enum import Enum
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -41,6 +41,25 @@ class CloseLimits:
         return (self.up, self.down) if self.eligible and self.verified == self.eligible else None
 
 
+class ExcludedLimitDay(Enum):
+    NO_TRADING = "no_trading"
+    NO_PRICE_LIMIT = "no_price_limit"
+
+
+@dataclass(frozen=True)
+class VerifiedLimitDay:
+    close: Decimal
+    reference: Decimal
+    upper: Decimal
+    lower: Decimal
+    effective_from: dt.date
+    listing_snapshot: int
+    risk_snapshot: int | None
+    rule_registered_at: dt.datetime
+    board: str
+    rate_pct: Decimal
+
+
 def _limit_prices(reference: Decimal, pct: Decimal) -> tuple[Decimal, Decimal]:
     rate = pct / 100
     upper = (reference * (1 + rate)).quantize(TICK, rounding=ROUND_HALF_UP)
@@ -48,7 +67,9 @@ def _limit_prices(reference: Decimal, pct: Decimal) -> tuple[Decimal, Decimal]:
     return max(upper, reference + TICK), max(TICK, min(lower, reference - TICK))
 
 
-def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketRuleSegment | None:
+def _rule_segment(
+    conn: Connection, day: dt.date, as_of: dt.datetime,
+) -> tuple[MarketRuleSegment, dt.datetime] | None:
     col = market_rule_versions.c
     row = conn.execute(
         select(col.effective_from, col.rules, col.source_note, col.created_at)
@@ -66,7 +87,7 @@ def _rule_segment(conn: Connection, day: dt.date, as_of: dt.datetime) -> MarketR
         segment = MarketRuleSegment.model_validate(row.rules)
     except ValidationError:
         return None
-    return segment if segment.effective_from == row.effective_from else None
+    return (segment, row.created_at) if segment.effective_from == row.effective_from else None
 
 
 def _periods(
@@ -90,7 +111,7 @@ def _periods(
     return {row["code"]: row for row in rows}
 
 
-def _recent_sessions(
+def verified_sessions(
     conn: Connection, day: dt.date, as_of: dt.datetime, required: int
 ) -> tuple[dt.date, ...]:
     if not required:
@@ -155,17 +176,20 @@ def _risk_flag(
     return "unverified"
 
 
-def close_limit_counts(
+def verified_limit_days(
     conn: Connection,
-    stocks: list[Mapping[str, object]],
-    bars: dict[str, Mapping[str, object]],
+    stocks: Sequence[Mapping[str, object]],
+    bars: Mapping[str, Mapping[str, object]],
     day: dt.date,
     as_of: dt.datetime,
     *,
     licence: UUID,
-) -> CloseLimits:
-    """Read rule evidence for the same SH/SZ pool and final daily rows as the overview."""
-    counts: Counter[str] = Counter()
+    sessions: Callable[
+        [Connection, dt.date, dt.datetime, int], tuple[dt.date, ...]
+    ] = verified_sessions,
+) -> dict[str, VerifiedLimitDay | ExcludedLimitDay]:
+    """Classify each supplied final bar. An absent code has insufficient proof."""
+    facts: dict[str, VerifiedLimitDay | ExcludedLimitDay] = {}
     traded: dict[str, Mapping[str, object]] = {}
     for stock in stocks:
         code = str(stock["code"])
@@ -174,16 +198,17 @@ def close_limit_counts(
             continue
         suspended, volume = bar["is_suspended"], bar["volume"]
         if suspended is True or (suspended is False and volume == 0):
-            counts["verified"] += 1
+            facts[code] = ExcludedLimitDay.NO_TRADING
         elif (
             suspended is False and isinstance(volume, Decimal) and volume.is_finite() and volume > 0
             and _stock_has_evidence(stock, day, as_of)
         ):
             traded[code] = stock
 
-    segment = _rule_segment(conn, day, as_of) if traded else None
-    if segment is None:
-        return CloseLimits(len(stocks), counts["verified"], 0, 0)
+    rule = _rule_segment(conn, day, as_of) if traded else None
+    if rule is None:
+        return facts
+    segment, registered_at = rule
 
     codes = list(traded)
     listing = _periods(conn, security_listing_status_history, codes, day, as_of)
@@ -205,7 +230,7 @@ def close_limit_counts(
         )
     ))
     ipo_days = segment.no_limit.registered_ipo_first_days
-    recent = _recent_sessions(conn, day, as_of, ipo_days)
+    recent = sessions(conn, day, as_of, ipo_days)
     pct = segment.price_limit_pct
     rates = {"main": pct.main_board, "star": pct.star, "chinext": pct.chinext}
     for code, stock in traded.items():
@@ -225,7 +250,7 @@ def close_limit_counts(
         ):
             continue
         if recent and listed_on >= recent[-1]:
-            counts["verified"] += 1
+            facts[code] = ExcludedLimitDay.NO_PRICE_LIMIT
             continue
 
         bar = bars[code]
@@ -237,8 +262,27 @@ def close_limit_counts(
         upper, lower = _limit_prices(reference, rate)
         if not lower <= close <= upper:
             continue
-        counts["verified"] += 1
-        counts["up"] += int(close == upper)
-        counts["down"] += int(close == lower)
+        risk_period = risk.get(code)
+        facts[code] = VerifiedLimitDay(
+            close, reference, upper, lower, segment.effective_from, state["snapshot_id"],
+            risk_period["snapshot_id"] if risk_period is not None else None,
+            registered_at, board, rate,
+        )
+    return facts
 
-    return CloseLimits(len(stocks), counts["verified"], counts["up"], counts["down"])
+
+def close_limit_counts(
+    conn: Connection,
+    stocks: list[Mapping[str, object]],
+    bars: dict[str, Mapping[str, object]],
+    day: dt.date,
+    as_of: dt.datetime,
+    *,
+    licence: UUID,
+) -> CloseLimits:
+    facts = verified_limit_days(conn, stocks, bars, day, as_of, licence=licence)
+    limited = [fact for fact in facts.values() if isinstance(fact, VerifiedLimitDay)]
+    return CloseLimits(
+        len(stocks), len(facts), sum(f.close == f.upper for f in limited),
+        sum(f.close == f.lower for f in limited),
+    )

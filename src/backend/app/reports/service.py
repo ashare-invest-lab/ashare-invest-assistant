@@ -21,7 +21,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.marketdata.daily_finality import final_daily_bar_clause
-from app.reports import index_regime
+from app.reports import close_limits, index_regime
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import Account, ArchivedReport
 from app.schemas.enums import GapReason
@@ -460,9 +460,10 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
     from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
     from app.reports.dimensions import build_with_suspension
 
-    index_signal = index_regime.read(
-        conn, active_licence_id(conn, user_id, now), date, report_bar_cutoff(date, now),
-    )
+    licence = active_licence_id(conn, user_id, now)
+    cutoff = report_bar_cutoff(date, now)
+    index_signal = index_regime.read(conn, licence, date, cutoff)
+    limits = close_limits.read(conn, codes, licence, date, cutoff)
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -472,6 +473,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             )
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
             conn, user_id, identifier, code, date, now, index_signal=index_signal,
+            limit_facts=limits.get(code),
         )
         if suspended:
             gaps.append(
