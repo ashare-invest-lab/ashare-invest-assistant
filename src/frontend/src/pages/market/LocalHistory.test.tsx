@@ -1,7 +1,10 @@
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
+import { createHash, webcrypto } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { LocalHistory } from './LocalHistory';
-import { findCode, parsePrices, readFile, startDay } from './localPrices';
+import { findCode, parseHistoryPrices, parsePrices, readFile, startDay } from './localPrices';
 
 const old = [0, 700, 900, 600, 750];
 const last = [1, 701, 910, 610, 780];
@@ -11,7 +14,16 @@ const fixture = {
   dates: ['2026-12-01', '2026-12-02'],
   symbols: { '999991.SH': [old], '999992.SZ': [old, last] },
 };
-afterEach(cleanup);
+const indexFixture = {
+  schema: 'tdx-index-price-v1', usage: 'historical_reference_only',
+  source: 'tdx_local', unit: 'points', code: '000300.SH',
+  source_sha256: '2'.repeat(64), calendar_sha256: '3'.repeat(64),
+  registered_at: '2026-12-05T12:34:56Z',
+  dates: ['2026-12-03', '2026-12-04'],
+  bars: [[0, 123400, 123800, 123300, 123456]],
+};
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('本机历史行情', () => {
   it('仅离线页能用完整日期链接选择包内交易日', () => {
@@ -118,5 +130,43 @@ describe('本机历史行情', () => {
     fireEvent.change(screen.getByLabelText('打开本机价格包'), { target: { files: [file] } });
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('开盘（元）')).toBeNull();
+  });
+  it('指数包只接受独立来源口径和校验值，股票读取器继续拒收指数', () => {
+    expect(() => parsePrices(indexFixture)).toThrow();
+    for (const code of ['000300.SH', '399300.SZ']) {
+      expect(() => parsePrices({ ...fixture, symbols: { [code]: [old] } })).toThrow();
+    }
+    for (const change of [
+      { unit: 'yuan' }, { code: '399300.SZ' }, { source: 'mairui' }, { licence: 'synthetic' },
+      { source_sha256: '0'.repeat(64) }, { calendar_sha256: 'bad' },
+      { registered_at: '2026-11-31T12:34:56Z' }, { registered_at: '2026-12-02T12:34:56Z' },
+      { bars: [] }, { bars: [indexFixture.bars[0], indexFixture.bars[0]] },
+      { bars: [[0, 123400, 123800, 123300, 123456, 1000]] },
+    ]) expect(() => parseHistoryPrices({ ...indexFixture, ...change })).toThrow();
+  });
+  it('通过同一个文件选择器查看指数点位、缺日，再切回股票元价', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    vi.stubGlobal('crypto', webcrypto);
+    render(<LocalHistory />);
+    const pick = (data: unknown) => {
+      const bytes = gzipSync(JSON.stringify(data));
+      const name = createHash('sha256').update(bytes).digest('hex') + '.json.gz';
+      fireEvent.change(screen.getByLabelText('打开本机价格包'), { target: { files: [new NodeFile([bytes], name)] } });
+    };
+    pick(indexFixture);
+    expect(await screen.findByText('本机通达信 · 沪深300')).toBeTruthy();
+    expect(screen.getByText('点位截至 2026-12-03')).toBeTruthy();
+    expect(screen.getByText('2026-12-04 缺价')).toBeTruthy();
+    expect(screen.getByText('2026-12-05 20:34:56（北京时间）')).toHaveAttribute('datetime', indexFixture.registered_at);
+    expect(screen.getByText('收盘（点）')).toBeTruthy();
+    expect(screen.getByText('1234.56')).toBeTruthy();
+    expect(screen.queryByLabelText('证券代码')).toBeNull();
+    fireEvent.click(screen.getByText('下一日'));
+    expect(screen.getByText('当日缺少有效价格')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+    pick(fixture);
+    expect(await screen.findByText('收盘（元）')).toBeTruthy();
+    expect(screen.getByLabelText('证券代码')).toHaveValue('999991.SH');
+    expect(screen.queryByText('收盘（点）')).toBeNull();
   });
 });
