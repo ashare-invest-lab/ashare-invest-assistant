@@ -214,8 +214,9 @@ def test_worker_consumes_three_markets_and_beat_needs_no_volume(world, tmp_path,
         queued = json.loads(c.lindex(jobs.QUEUE_KEY, 0))
         assert queued["args"] == {"trigger": "beat_1800", "trade_date": str(OBS)}
         assert jobs.beat_slots(beat, client=c, now=at(OBS, 18, 3)) == []
-        assert jobs.worker_tick(worker, client=c) == [(jobs.SYNC_LISTS, "ok")]
+        assert jobs.worker_tick(worker, client=c) == [(jobs.SYNC_LISTS, "failed")]
         assert c.llen(jobs.QUEUE_KEY) == 0
+        assert c.zcard(jobs.DELAYED_KEY) == 1  # Three rosters committed; two delist lists are absent.
     finally:
         keys = list(c.scan_iter(match=prefix + "*"))
         if keys:

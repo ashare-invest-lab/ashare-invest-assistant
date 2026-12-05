@@ -11,7 +11,12 @@ from types import SimpleNamespace
 import pytest
 import redis
 from app.cli import official_roster_delivery as cli
-from app.db.tables.market import master_snapshots, securities, trading_calendar
+from app.db.tables.market import (
+    master_runs,
+    master_snapshots,
+    securities,
+    trading_calendar,
+)
 from app.master import daily_delivery, roster_delivery, roster_publish, sources
 from app.workers import jobs
 from sqlalchemy import insert, select
@@ -82,9 +87,11 @@ class Replay:
         return self.raw[key]
 
 
-def test_post_close_scheduled_publish_then_worker_retry(world, tmp_path, redis_url, monkeypatch, capsys):  # noqa: F811
+@pytest.mark.parametrize("slot", ["evening", "morning"])
+def test_all_missing_then_worker_retry(world, tmp_path, redis_url, monkeypatch, capsys, slot):  # noqa: F811
     engine, settings = world
     replay = Replay()
+    start = at(OBS, 18) if slot == "evening" else at(OBS + dt.timedelta(days=1), 7, 30)
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
     monkeypatch.setattr(cli, "_now", replay.now)
     monkeypatch.setattr(sources, "official_getter", replay.factory)
@@ -100,11 +107,11 @@ def test_post_close_scheduled_publish_then_worker_retry(world, tmp_path, redis_u
     beat = settings.model_copy(update={"master_snapshot_path": None})
     try:
         with redis.Redis.from_url(redis_url) as queue:
-            replay.stamp = at(OBS, 18)
+            replay.stamp = start
             assert jobs.SYNC_LISTS in jobs.beat_slots(beat, client=queue, now=replay.now())
             assert jobs.worker_tick(settings, client=queue) == [(jobs.SYNC_LISTS, "failed")]
             assert queue.zcard(jobs.DELAYED_KEY) == 1
-            replay.stamp = at(OBS, 18, 1)
+            replay.stamp = start + dt.timedelta(minutes=1)
             assert cli.main(["--confirm-network-fetch"]) == 0
             report = json.loads(capsys.readouterr().out)
             assert report == {
@@ -119,9 +126,9 @@ def test_post_close_scheduled_publish_then_worker_retry(world, tmp_path, redis_u
                 "bse_list": replay.last_by_url[roster_delivery.bj_stats_url(OBS)],
             }
             assert len(replay.calls) == len(set(replay.calls)) == 12
-            replay.stamp = at(OBS, 18, 9)
+            replay.stamp = start + dt.timedelta(minutes=9)
             assert jobs.SYNC_LISTS not in jobs.beat_slots(beat, client=queue, now=replay.now())
-            replay.stamp = at(OBS, 18, 10)
+            replay.stamp = start + dt.timedelta(minutes=10)
             assert jobs.SYNC_LISTS in jobs.beat_slots(beat, client=queue, now=replay.now())
             assert jobs.worker_tick(settings, client=queue) == [(jobs.SYNC_LISTS, "ok")]
             assert not queue.llen(jobs.QUEUE_KEY)
@@ -250,3 +257,125 @@ def test_missing_calendar_and_confirmation_do_not_open_transport(world, monkeypa
     assert cli.main(["--confirm-network-fetch"]) == 1
     assert "AppError" in capsys.readouterr().out
     assert not replay.calls
+
+
+@pytest.mark.parametrize("slot", ["evening", "morning"])
+@pytest.mark.parametrize("last_arrives", [True, False], ids=["complete", "exhaust"])
+def test_partial_roster_retries_only_missing_sources(
+    world, tmp_path, redis_url, monkeypatch, slot, last_arrives,  # noqa: F811
+):
+    engine, settings = world
+    replay = Replay()
+    bj_key = sources.bse_page_url(1)
+    sh_key = sources.sse_delist_url().replace("10000", "2000")
+    sz_key = sources.SOURCES["szse_delist"].url
+    bj_page = replay.raw.pop(bj_key)
+    sh_document = replay.raw.pop(sh_key)
+    monkeypatch.setattr(sources, "_PAGE_PAUSE_S", 0)
+    monkeypatch.setattr(daily_delivery, "read_grant", lambda: None)
+    monkeypatch.setattr(jobs, "_now", replay.now)
+    monkeypatch.setattr(jobs, "time", SimpleNamespace(time=lambda: replay.now().timestamp()))
+
+    def publish(stamp):
+        replay.stamp = stamp
+        return roster_publish.publish(tmp_path, OBS, now=replay.now, get=replay.factory)
+
+    if slot == "morning":
+        sz_document = replay.raw.pop(sz_key)
+        assert list(publish(at(OBS, 18, 1)).values()).count("published") == 2
+        assert jobs.sync_exchange_lists_task(settings, trade_date=str(OBS)) == 5
+        replay.raw[sz_key] = sz_document
+        start = at(OBS + dt.timedelta(days=1), 7, 31)
+        trigger = "beat_0730"
+        initial_sources = {"sse_delist", "szse_delist", "bse_list"}
+    else:
+        start = at(OBS, 18, 1)
+        trigger = "beat_1800"
+        initial_sources = set(roster_delivery.DAILY)
+    expected_count = 1 if slot == "morning" else 3
+    assert list(publish(start - dt.timedelta(seconds=30)).values()).count("published") == expected_count
+
+    calls = []
+    real_fetcher = jobs._master_fetcher
+
+    def record_sources(root, day, stamp):
+        fetch = real_fetcher(root, day, stamp)
+
+        def read(source):
+            calls.append(source)
+            assert day == OBS
+            return fetch(source)
+
+        return read
+
+    monkeypatch.setattr(jobs, "_master_fetcher", record_sources)
+    prefix = "synthetic-roster-partial:" + uuid.uuid4().hex
+    for attr in ("QUEUE_KEY", "DELAYED_KEY", "LOCK_PREFIX", "SLOT_PREFIX"):
+        monkeypatch.setattr(jobs, attr, f"{prefix}:{attr}")
+
+    def receipts():
+        with engine.connect() as conn:
+            return {r.source: r for r in conn.execute(select(master_snapshots).where(
+                master_snapshots.c.parse_status == "ok",
+            ))}
+
+    with redis.Redis.from_url(redis_url) as queue:
+        def tick(minutes):
+            calls.clear()
+            replay.stamp = start + dt.timedelta(minutes=minutes)
+            jobs.beat_slots(settings, client=queue, now=replay.now())
+            return jobs.worker_tick(settings, client=queue)
+
+        def check_retry(minutes, attempt):
+            (entry,) = queue.zrange(jobs.DELAYED_KEY, 0, -1, withscores=True)
+            body, due = json.loads(entry[0]), entry[1]
+            assert due == (start + dt.timedelta(minutes=minutes)).timestamp()
+            assert body["task"] == jobs.SYNC_LISTS
+            assert body["attempt"] == attempt
+            assert body["args"] == {"trigger": trigger, "trade_date": str(OBS)}
+
+        try:
+            assert tick(0) == [(jobs.SYNC_LISTS, "failed")]
+            assert set(calls) == initial_sources
+            check_retry(10, 2)
+            original = receipts()
+            assert set(original) == {"sse_list", "szse_list", "szse_delist"}
+
+            replay.raw[sh_key] = sh_document
+            assert publish(start + dt.timedelta(minutes=1))["sse_delist"] == "published"
+            assert tick(9) == [] and not calls
+            assert tick(10) == [(jobs.SYNC_LISTS, "failed")]
+            assert calls == ["sse_delist", "bse_list"]
+            check_retry(20, 3)
+
+            if last_arrives:
+                replay.raw[bj_key] = bj_page
+                assert publish(start + dt.timedelta(minutes=11))["bse_list"] == "published"
+            assert tick(20) == [(jobs.SYNC_LISTS, "ok" if last_arrives else "failed")]
+            assert calls == ["bse_list"]
+            assert tick(30) == [] and not calls
+            assert queue.zcard(jobs.DELAYED_KEY) == 0
+            if last_arrives:
+                assert jobs.sync_exchange_lists_task(settings, trigger=trigger, trade_date=str(OBS)) == 0
+                assert not calls
+        finally:
+            keys = list(queue.scan_iter(match=f"{prefix}:*"))
+            if keys:
+                queue.delete(*keys)
+
+    final = receipts()
+    expected = set(roster_delivery.DAILY) - (set() if last_arrives else {"bse_list"})
+    assert set(final) == expected
+    assert {source: final[source] for source in original} == original
+    for source, row in final.items():
+        staged = roster_delivery.fetcher(tmp_path, OBS, replay.now())(source)
+        assert row.fetched_at == staged.observed_at
+        assert row.trade_date == OBS
+    with engine.connect() as conn:
+        runs = conn.execute(select(master_runs).where(
+            master_runs.c.trigger == trigger,
+        ).order_by(master_runs.c.id)).all()
+        assert [row.status for row in runs] == ["partial", "partial", "ok" if last_arrives else "failed"]
+        assert set(runs[1].stats["sources"]) == {"sse_delist", "bse_list"}
+        assert set(runs[2].stats["sources"]) == {"bse_list"}
+        assert all(row.stats["trade_date"] == str(OBS) for row in runs)

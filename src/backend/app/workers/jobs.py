@@ -208,7 +208,7 @@ def close_recon_task(settings: Settings, trade_date: str, slot: str) -> int:
 
 
 class MasterSyncFailedError(RuntimeError):
-    """本次运行所有来源都失败（``master_runs`` 已记 failed）。"""
+    """名录本轮已提交，仍有来源需要重试。"""
 
 
 def _master_fetcher(
@@ -243,7 +243,10 @@ def _master_run(
     td = dt.date.fromisoformat(trade_date) if trade_date else sync.snapshot_trade_date(now)
     eng = _engine(settings)
     eligible = roster_delivery.DAILY if sources is None else tuple(sources)
-    if trigger == "beat_0730":
+    scheduled_roster = (
+        sources is None and trade_date is not None and trigger in {"beat_1800", "beat_0730"}
+    )
+    if scheduled_roster or trigger == "beat_0730":
         with eng.connect() as c:
             pending = set(sync.sources_to_retry(c, td))
         eligible = tuple(s for s in eligible if s in pending)
@@ -258,7 +261,8 @@ def _master_run(
         res = sync.apply_run(
             conn, fetched, cfg, trigger=trigger, trade_date=td, now=now, raw_root=root
         )
-    if res.status == "failed":
+    if res.status == "failed" or (scheduled_roster and res.status == "partial"):
+        # The successful sources are already committed before the existing retry path runs.
         raise MasterSyncFailedError(res.status)
     return MasterCount(len(res.snaps), res.run_id, staged_roster=staged)
 
@@ -332,7 +336,7 @@ def purge_snapshots_task(settings: Settings) -> int:
 
 def _record_master_failure(settings: Settings, args: dict[str, Any], exc: BaseException) -> None:
     if isinstance(exc, MasterSyncFailedError):
-        return  # apply_run 已写 failed
+        return  # apply_run 已提交本轮状态，保留原账
     from app.master.sync import record_failed_run, snapshot_trade_date
 
     arg_day = args.get("trade_date")
