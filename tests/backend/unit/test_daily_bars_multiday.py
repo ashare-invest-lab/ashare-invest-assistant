@@ -700,11 +700,22 @@ def test_exact_network_unknown_leaves_other_pages_consumable(market, monkeypatch
     assert wire["finished_at"] is not None
 
 
+def use_first_responses(w, monkeypatch, responses):
+    original = egress.mairui_get
+    transport = original.keywords["transport"]
+
+    def respond(path, secret, query, *, decimal):
+        result = transport(path, secret, query, decimal=decimal)
+        return responses[len(w.calls) - 1] if len(w.calls) <= len(responses) else result
+
+    monkeypatch.setattr(egress.pacing, "_clock", lambda conn: w.stamp)
+    monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=respond))
+
+
 @pytest.mark.parametrize(("http", "body", "business"), [(429, {}, None), (200, {"code": 103}, "103")])
 def test_confirmed_limit_keeps_its_receipt_and_original_pause(market, monkeypatch, http, body, business):
     w = market
-    original = egress.mairui_get
-    monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=lambda *a, **k: (http, body)))
+    use_first_responses(w, monkeypatch, [(http, body)])
     assert queue(w, codes=CODES[:2], days=DAYS[:2], cap=2) == (4, 2, 2)
     assert tick(w) == 1
     failed, = [r for r in ledger(w) if r.status == "failed"]
@@ -722,4 +733,99 @@ def test_confirmed_limit_keeps_its_receipt_and_original_pause(market, monkeypatc
         )).mappings().all()
         assert wire["status"] == "failed" and wire["http_status"] == http
         assert wire["finished_at"] is not None
-        assert conn.scalar(select(licences.c.paused_until)) > w.stamp
+        until = conn.scalar(select(licences.c.paused_until))
+        assert until == w.stamp + dt.timedelta(seconds=w.rates.ip_limited_pause_s)
+    first_wire, first_stats = dict(wire), dict(failed.stats)
+    w.stamp = until - dt.timedelta(microseconds=1)
+    assert tick(w) == 0 and len(w.calls) == 1
+    w.stamp = until
+    assert tick(w) == 1 and len(w.calls) == 2
+    assert tick(w) == 0
+    limited, succeeded = (call[0] for call in w.calls)
+    assert limited != succeeded
+    assert saved(w) == {(succeeded, day) for day in DAYS[:2]}
+    assert queue(w, codes=[limited], days=DAYS[:2], tag="LIMITOVERLAP", now=w.stamp) == (2, 0, 0)
+    with w.engine.connect() as conn:
+        wire_again = conn.execute(select(ingest_request_log).where(
+            ingest_request_log.c.id == first_wire["id"]
+        )).mappings().one()
+    assert dict(wire_again) == first_wire
+    assert [r.stats for r in ledger(w) if r.status == "failed"] == [first_stats]
+    assert sum(r.stats["reserved"] for r in ledger(w)) == 2
+
+
+@pytest.mark.parametrize(("http", "body", "wrong_http", "wrong_code"), [
+    (429, {}, 200, None), (200, {"code": 103}, 200, None),
+])
+def test_limit_response_without_matching_wire_stops_tag(
+    market, monkeypatch, http, body, wrong_http, wrong_code,
+):
+    w = market
+    use_first_responses(w, monkeypatch, [(http, body)])
+    assert queue(w, codes=CODES[:2], days=DAYS[:2], cap=2) == (4, 2, 2)
+    assert tick(w) == 1
+    with w.engine.begin() as conn:
+        conn.execute(update(ingest_request_log).where(
+            ingest_request_log.c.endpoint_key == "daily_bars.history"
+        ).values(http_status=wrong_http, mairui_code=wrong_code))
+        w.stamp = conn.scalar(select(licences.c.paused_until))
+    assert tick(w) == 1 and tick(w) == 0 and len(w.calls) == 1
+    assert not saved(w)
+    assert any(r.error_code == "daily_bars_multiday_tag_stopped" for r in ledger(w))
+
+
+def test_repeated_confirmed_limits_observe_original_escalation(market, monkeypatch):
+    w = market
+    escalation = w.rates.ip_limited_escalate
+    count = escalation.count
+    limited = [(429, {}) if n % 2 == 0 else (200, {"code": 103}) for n in range(count)]
+    use_first_responses(w, monkeypatch, limited)
+    codes = CODES[:count + 1]
+    assert len(codes) == count + 1
+    assert queue(w, codes=codes, days=DAYS[:1], cap=len(codes)) == (len(codes),) * 3
+    for attempt in range(1, count + 1):
+        assert tick(w) == 1 and len(w.calls) == attempt
+        with w.engine.connect() as conn:
+            until = conn.scalar(select(licences.c.paused_until))
+        pause = escalation.pause_s if attempt == count else w.rates.ip_limited_pause_s
+        assert until == w.stamp + dt.timedelta(seconds=pause)
+        w.stamp = until - dt.timedelta(microseconds=1)
+        assert tick(w) == 0 and len(w.calls) == attempt
+        w.stamp = until
+    assert tick(w) == 1 and tick(w) == 0
+    assert len(w.calls) == len({r[0] for r in w.calls}) == len(codes)
+    assert saved(w) == {(w.calls[-1][0], DAYS[0])}
+
+
+@pytest.mark.parametrize("contradiction", [
+    "unsettled", "mixed_response", "two_wires", "invalid_recognition_time",
+])
+def test_confirmed_limit_requires_consistent_settlement_and_one_wire(
+    market, monkeypatch, contradiction,
+):
+    w = market
+    use_first_responses(w, monkeypatch, [(200, {"code": 103})])
+    assert queue(w, codes=CODES[:2], days=DAYS[:2], cap=2) == (4, 2, 2)
+    assert tick(w) == 1 and len(w.calls) == 1
+    with w.engine.begin() as conn:
+        run_id, stats = conn.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats)
+                                     .where(pipeline_runs.c.error == "daily_bars_ip_limited")).one()
+        if contradiction == "two_wires":
+            wire = dict(conn.execute(select(ingest_request_log).where(
+                ingest_request_log.c.endpoint_key == "daily_bars.history"
+            )).mappings().one())
+            key = wire["dedup_key"].rsplit(":", 1)[0] + ":" + str(uuid.uuid4())
+            wire.update(dedup_key=key, id=uuid.uuid5(uuid.NAMESPACE_URL, key))
+            conn.execute(insert(ingest_request_log).values(**wire))
+        else:
+            if contradiction == "unsettled":
+                stats["settled"] = 0
+            elif contradiction == "mixed_response":
+                stats["response"]["network_result"] = "uncertain_network_result"
+            else:
+                stats["response"]["recognized_at"] = "invalid"
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(stats=stats))
+        w.stamp = conn.scalar(select(licences.c.paused_until))
+    assert tick(w) == 1 and tick(w) == 0
+    assert len(w.calls) == 1 and not saved(w)
+    assert any(r.error_code == "daily_bars_multiday_tag_stopped" for r in ledger(w))
