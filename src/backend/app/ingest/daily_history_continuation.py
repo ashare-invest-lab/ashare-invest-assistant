@@ -11,8 +11,10 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 
-from sqlalchemy import Engine, insert, select, text, update
+from sqlalchemy import Connection, Engine, event, insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs as runs
@@ -25,6 +27,53 @@ from app.marketdata.daily_bars_outbox import valid_grant
 ORDER_FILE = "daily-bars-history-continuation.json"
 STEP = "daily_bars.history_continuation"
 MAX_ORDER_BYTES = 128 * 1024
+PROTECTED_GAPS = "daily_bars_history_protected_gaps"
+RECHECK_INTERVAL = dt.timedelta(minutes=5)
+PLANNING_BUDGET_S = 5.0
+
+
+class _PlanningTimeExceededError(RuntimeError):
+    """Abandon the registration transaction rather than commit part of a slow plan."""
+
+
+def _bounded_plan(conn: Connection, plan: Callable[[], multi.Schedule]) -> multi.Schedule | None:
+    deadline = monotonic() + PLANNING_BUDGET_S
+    # A query already in flight at the deadline can use at most one more statement timeout.
+    conn.execute(
+        text("""
+        SELECT set_config('statement_timeout', LEAST(NULLIF(setting::int, 0), :ms)::text, true)
+        FROM pg_settings WHERE name = 'statement_timeout'
+    """),
+        {"ms": max(1, int(PLANNING_BUDGET_S * 1000))},
+    )
+
+    def check(*_: object) -> None:
+        if monotonic() >= deadline:
+            raise _PlanningTimeExceededError
+
+    event.listen(conn, "before_cursor_execute", check)
+    try:
+        result = plan()
+        check()
+        return result
+    except _PlanningTimeExceededError:
+        return None
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "57014":  # PostgreSQL query canceled.
+            raise
+        return None
+    finally:
+        event.remove(conn, "before_cursor_execute", check)
+
+
+def _check_due(value: object, now: dt.datetime) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        retry = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return retry.utcoffset() is not None and retry <= now
 
 
 @dataclass(frozen=True)
@@ -155,9 +204,21 @@ def advance(
             {"step": STEP, "owner": str(order.owner)},
         ):
             return
-        row = conn.execute(select(runs.c.status, runs.c.stats).where(run)).one_or_none()
+        row = conn.execute(
+            select(runs.c.status, runs.c.error, runs.c.stats).where(run)
+        ).one_or_none()
         progress = row.stats if row else {**limits, "registered": 0, "batches": 0}
-        if not isinstance(progress, dict) or (row and row.status != "running"):
+        if not isinstance(progress, dict):
+            return
+        if (
+            row
+            and row.status != "running"
+            and not (
+                row.status == "partial"
+                and row.error == PROTECTED_GAPS
+                and _check_due(progress.get("recheck_at"), now)
+            )
+        ):
             return
         registered, batches = progress.get("registered"), progress.get("batches")
         if (
@@ -195,17 +256,23 @@ def advance(
             f"HIST-{key[:20].upper()}-{batches:06X}",
             max(1, min(remaining, order.batch_calls)),
         )
-        plan = multi.schedule(
+        plan = _bounded_plan(
             conn,
-            owner=order.owner,
-            codes=order.codes,
-            start=order.start,
-            end=order.end,
-            batch=batch,
-            now=now,
-            apply=remaining > 0,
-            grant_reader=lambda _: grant,
+            lambda: multi.schedule(
+                conn,
+                owner=order.owner,
+                codes=order.codes,
+                start=order.start,
+                end=order.end,
+                batch=batch,
+                now=now,
+                apply=remaining > 0,
+                grant_reader=lambda _: grant,
+            ),
         )
+        if plan is None:
+            conn.rollback()
+            return
         checked_at = clock()
         if (
             not order.effective(checked_at)
@@ -223,8 +290,6 @@ def advance(
             return
         if plan.enqueued != min(remaining, plan.pages, plan.available_calls):
             raise DailyBarsPlanError("daily_bars_history_registration_conflict")
-        if not plan.enqueued and plan.missing and remaining:
-            return  # Protected evidence can be resolved by the existing operator path later.
         progress = {
             **progress,
             "registered": registered + plan.enqueued,
@@ -232,12 +297,24 @@ def advance(
             "missing": plan.missing,
             "protected": plan.protected,
         }
-        status = "ok" if plan.missing == 0 else "running" if remaining else "partial"
+        progress.pop("recheck_at", None)
+        error = None
+        if plan.missing == 0:
+            status = "ok"
+        elif plan.enqueued:
+            status = "running"
+        else:
+            status = "partial"
+            if plan.pages == 0 and remaining:
+                error = PROTECTED_GAPS
+                progress["recheck_at"] = (checked_at + RECHECK_INTERVAL).isoformat()
+            else:
+                error = "daily_bars_history_budget_exhausted"
         result = {
             "status": status,
             "stats": progress,
-            "finished_at": now if status != "running" else None,
-            "error": "daily_bars_history_budget_exhausted" if status == "partial" else None,
+            "finished_at": checked_at if status != "running" else None,
+            "error": error,
         }
         if row is None:
             conn.execute(

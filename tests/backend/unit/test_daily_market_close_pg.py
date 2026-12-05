@@ -21,7 +21,7 @@ from app.ingest import daily_lists
 from app.ingest import daily_market_close as close
 from app.marketdata import daily_bars_outbox
 from app.workers import ingest, jobs
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select, text, update
 
 from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
@@ -816,10 +816,9 @@ def test_history_restart_keeps_inflight_unknown_page_and_original_key(history_wi
     print("restart_unknown: old_page_calls=1 repeated_calls=0 reserved=1 settled=0")
 
 
-def test_history_advances_disjoint_pages_after_a_protected_attempt(history_window):
+def seed_protected_history_attempt(w):
     from app.ingest.daily_bars_multiday import MultidayBatch, schedule
 
-    w = history_window
     with w.engine.begin() as c:
         # Model an old terminal attempt after the existing outbox approved other pages to run.
         approved = schedule(c, owner=OWNER, codes=CODES[:1], start=w.start, end=w.end,
@@ -835,6 +834,12 @@ def test_history_advances_disjoint_pages_after_a_protected_attempt(history_windo
         c.execute(update(outbox).values(status="failed", error_code="daily_bars_network",
                                         attempted_at=w.stamp, finished_at=w.stamp))
     old, = history_ledger(w)
+    return old
+
+
+def test_history_advances_disjoint_pages_after_a_protected_attempt(history_window):
+    w = history_window
+    old = seed_protected_history_attempt(w)
     for _ in range(8):
         w.heartbeat()
     saved = history_ledger(w)
@@ -844,6 +849,108 @@ def test_history_advances_disjoint_pages_after_a_protected_attempt(history_windo
     ]
     assert all(row.status == "done" for row in saved if row != old)
     print("protected_old_unchanged=1 historical_calls_for_old=0 independent_pages_settled=2")
+
+
+@pytest.mark.parametrize("had_active_batch", [False, True])
+def test_history_protected_gap_waits_without_full_pool_scan(history_window, monkeypatch,
+                                                           had_active_batch):
+    import json
+
+    from app.ingest import daily_bars_multiday
+
+    w = history_window
+    if not had_active_batch:
+        w.order.write_text(json.dumps({**w.config, "codes": CODES[:2]}))
+        with w.engine.begin() as c:
+            c.execute(update(securities).where(securities.c.code == CODES[1]).values(list_date=w.day))
+    old = seed_protected_history_attempt(w)
+    schedule = daily_bars_multiday.schedule
+    scans = []
+
+    def observed_schedule(*a, **kw):
+        result = schedule(*a, **kw)
+        scans.append(result)
+        return result
+
+    monkeypatch.setattr(daily_bars_multiday, "schedule", observed_schedule)
+    for _ in range(5):
+        w.heartbeat()
+    before = len(scans)
+    saved = history_ledger(w)
+    restart_history_worker(w, monkeypatch)
+    for _ in range(4):
+        w.heartbeat()
+    with w.engine.connect() as c:
+        busy = c.scalars(select(pipeline_runs.c.id).where(
+            pipeline_runs.c.kind == "daily_batch", pipeline_runs.c.status == "running",
+        )).all()
+    print(f"protected_wait: prior_batch={had_active_batch} repeated_scans={len(scans) - before} "
+          f"active_parents={len(busy)} missing={scans[-1].missing} protected={scans[-1].protected}")
+    assert len(scans) == before and not busy
+    state = history_progress(w)
+    assert (state.status, state.error) == ("partial", "daily_bars_history_protected_gaps")
+    assert (state.stats["missing"], state.stats["protected"]) == (2, 2)
+    assert state.stats["registered"] == (2 if had_active_batch else 0)
+    assert history_ledger(w) == saved and old in saved
+
+    w.stamp = dt.datetime.fromisoformat(state.stats["recheck_at"])
+    w.heartbeat()
+    assert len(scans) == before + 1
+    new_check = dt.datetime.fromisoformat(history_progress(w).stats["recheck_at"])
+    assert w.stamp < new_check and new_check - w.stamp <= dt.timedelta(minutes=30)
+    w.heartbeat()
+    assert len(scans) == before + 1 and history_ledger(w) == saved
+
+    with w.engine.begin() as c:
+        c.execute(insert(daily_bars), [
+            {"code": CODES[0], "trade_date": day, "adj_type": "none", "open": 8, "high": 8, "low": 8,
+             "close": 8, "volume": 100, "amount": 800, "source": "mairui", "fetched_at": w.stamp,
+             "source_licence_id": w.active.licence_id, "is_suspended": False}
+            for day in (w.start, w.end)
+        ])
+        if not had_active_batch:
+            c.execute(update(securities).where(securities.c.code == CODES[1])
+                      .values(list_date=w.start))
+    w.stamp = new_check
+    w.heartbeat()
+    assert len(scans) == before + 2 and old in history_ledger(w)
+    if not had_active_batch:
+        assert history_progress(w).status == "running" and len(history_ledger(w)) == 2
+        w.heartbeat()
+        assert history_progress(w).stats["registered"] == 1
+    final = history_progress(w)
+    assert final.status == "ok" and final.stats["missing"] == final.stats["protected"] == 0
+    assert old in history_ledger(w) and len(w.calls) == (2 if had_active_batch else 1)
+
+
+@pytest.mark.parametrize("slow", ["many_steps", "single_statement"])
+def test_history_slow_planning_rolls_back_and_can_retry(history_window, monkeypatch, slow):
+    from app.ingest import daily_bars_multiday, daily_history_continuation
+
+    w = history_window
+    schedule = daily_bars_multiday.schedule
+    ticks = [0.0]
+    entered = []
+
+    def slow_schedule(conn, *a, **kw):
+        result = schedule(conn, *a, **kw)
+        entered.append(result.enqueued)
+        if slow == "many_steps":
+            ticks[0] = 7.0
+        else:
+            conn.execute(text("SELECT pg_sleep(0.6)"))
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(daily_bars_multiday, "schedule", slow_schedule)
+        fault.setattr(daily_history_continuation, "monotonic", lambda: ticks[0], raising=False)
+        if slow == "single_statement":
+            fault.setattr(daily_history_continuation, "PLANNING_BUDGET_S", 0.5, raising=False)
+        w.heartbeat()
+    print(f"slow_plan: {slow} staged={entered} committed={len(history_ledger(w))}")
+    assert entered == [2] and not history_ledger(w) and not w.calls
+    w.heartbeat()
+    assert len(history_ledger(w)) == 2
 
 
 @pytest.mark.parametrize("time_of_day", [dt.time(14, 58), dt.time(9, 29, 55)])
