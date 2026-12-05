@@ -46,7 +46,7 @@ export function LocalHistory({ initialBook, back }: {
       <div><span className="lh-brand">交易助手</span><h1>本机历史行情</h1></div>
       {back && <button type="button" onClick={back}>返回市场概览</button>}
     </header>
-    <div className="lh-file">
+    {!initialBook?.index && <div className="lh-file">
       <label>{initialBook ? '打开本机公告清单' : '打开本机价格包'}
         <input type="file" accept={initialBook ? '.json' : '.gz,.json'} multiple={!initialBook} disabled={busy} onChange={e => {
           const files = Array.from(e.currentTarget.files ?? []);
@@ -56,7 +56,7 @@ export function LocalHistory({ initialBook, back }: {
       </label>
       <p>{initialBook ? '可选已核 .notices.json 清单，查看价格之外的公告依据。'
         : '选择股票或沪深300的 .json.gz 价格包。股票可另加 .notices.json 公告清单。文件仅在本机读取。'}</p>
-    </div>
+    </div>}
     {busy && <p role="status">正在核对本机文件…</p>}
     {error && <p role="alert">{error}</p>}
     {book && <Explore key={book.digest + (book.index ? ':index' : '')} book={book} offline={!!initialBook} notices={notices} />}
