@@ -182,6 +182,7 @@ async def stream(
     engine: EngineDep,
     rds: RedisDep,
     store: StoreDep,
+    settings: SettingsDep,
     last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
 ) -> StreamingResponse:
     def live() -> bool:
@@ -195,6 +196,8 @@ async def stream(
         )
 
     async def generate() -> AsyncIterator[str]:
+        heartbeat_s = settings.business.realtime.notify.sse_heartbeat_s
+        window_s = settings.business.realtime.notify.sse_replay_window_s
         if not live():
             return
         now = dt.datetime.now(dt.UTC)
@@ -203,7 +206,7 @@ async def stream(
         if not live():
             return
         yield "retry: 3000\n\n"
-        reason = reset_reason(rds, auth.user_id, last_event_id, now, cursor)
+        reason = reset_reason(rds, auth.user_id, last_event_id, now, cursor, window_s=window_s)
         if reason:
             if not live():
                 return
@@ -214,24 +217,26 @@ async def stream(
                 )
                 + "\n\n"
             )
-        initial = [] if reason else replay(rds, auth.user_id, last_event_id, now)
+        initial = [] if reason else replay(rds, auth.user_id, last_event_id, now, window_s=window_s)
         for event in initial:
             if not live():
                 return
             cursor = str(max(int(cursor), int(event["id"])))
             yield sse_message(event["id"], event["event"], event["data"])
-        last_heartbeat = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=15)
+        last_heartbeat = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=heartbeat_s)
         while not await request.is_disconnected():
             if not live():
                 return
             now = dt.datetime.now(dt.UTC)
-            flush(engine, rds, now)
-            for event in replay(rds, auth.user_id, cursor, now, require_anchor=False):
+            flush(engine, rds, now, window_s=window_s)
+            for event in replay(
+                rds, auth.user_id, cursor, now, require_anchor=False, window_s=window_s
+            ):
                 if not live():
                     return
                 cursor = event["id"]
                 yield sse_message(cursor, event["event"], event["data"])
-            if (now - last_heartbeat).total_seconds() >= 15:
+            if (now - last_heartbeat).total_seconds() >= heartbeat_s:
                 if not live():
                     return
                 yield "event: heartbeat\ndata: " + json.dumps({"at": _bj_iso(now)}) + "\n\n"
