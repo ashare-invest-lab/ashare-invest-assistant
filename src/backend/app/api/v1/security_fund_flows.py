@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Request, Response
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Connection, Engine, func, select
 from starlette.datastructures import QueryParams
 
 from app.api.v1.imports import etag_response
 from app.auth.deps import AuthDep, EngineDep
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import trading_calendar
-from app.marketdata.datasets import empty_dataset
+from app.marketdata import owned_readers
 from app.marketdata.subresource_read import (
     DecimalText,
     NamedResponse,
@@ -24,6 +25,7 @@ from app.marketdata.subresource_read import (
     day,
     integer,
     one,
+    project_read,
 )
 from app.master.search import invalid
 
@@ -67,11 +69,11 @@ class FlowsQuery:
         return cls(integer(raw_days if raw_days is not None else "60", "days", 250), None, None)
 
 
-def validate_range(engine: Engine, query: FlowsQuery) -> None:
+def validate_range(engine: Engine | Connection, query: FlowsQuery) -> None:
     """Count actual reviewed open days, requiring coverage of every civil date in range."""
     if query.start is None or query.end is None:
         return
-    with engine.connect() as conn:
+    with engine.connect() if isinstance(engine, Engine) else nullcontext(engine) as conn:
         rows = conn.execute(
             select(trading_calendar.c.date, trading_calendar.c.is_open)
             .where(trading_calendar.c.date.between(query.start, query.end))
@@ -98,19 +100,23 @@ def validate_range(engine: Engine, query: FlowsQuery) -> None:
         raise invalid("to", "range exceeds 250 trading days")
 
 
-class PlaceholderFlowsReader:
+class FlowsReader:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
     def read(self, owner: uuid.UUID, code: str, query: FlowsQuery) -> dict[str, Any]:
+        now = dt.datetime.now(dt.UTC)
+        window = owned_readers.FlowWindow(query.days, query.start, query.end)
         with self.engine.connect() as conn:
-            result = empty_dataset(conn, owner, code, "fund-flows")
-        validate_range(self.engine, query)
-        return result
+            scope = owned_readers.ReadScope.for_owner(conn, owner, now)
+            result = owned_readers.read_fund_flows(conn, scope, (code,), as_of=now, window=window)
+            value = project_read(result[code], FundFlowDay)
+            validate_range(conn, query)
+        return value
 
 
 def get_flows_reader(engine: EngineDep) -> ResourceReader[FlowsQuery]:
-    return PlaceholderFlowsReader(engine)
+    return FlowsReader(engine)
 
 
 ReaderDep = Annotated[ResourceReader[FlowsQuery], Depends(get_flows_reader)]
