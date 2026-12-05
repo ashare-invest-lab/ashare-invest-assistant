@@ -129,13 +129,20 @@ def _same_time(raw: str | None, stamp: dt.datetime) -> bool:
 def _receipt(
     conn: Connection, owner: uuid.UUID, licence: uuid.UUID, day: dt.date, cutoff: dt.datetime,
     *, for_archive: bool,
-) -> Row[Any, Any, Any, Any] | None:
+) -> Row[Any, Any, Any, Any, Any] | None:
     close = dt.datetime.combine(day, dt.time(15), BEIJING)
     if cutoff < close:
         return None
     r, v, u = ingest_request_log.c, user_data_licence_status.c, users.c
     query = (
-        select(r.id, r.requested_at, r.finished_at, r.symbols_count)
+        select(
+            r.id, r.requested_at, r.finished_at, r.symbols_count,
+            (
+                r.dataset.is_not_distinct_from("quotes_snapshot")
+                | v.paused_until.is_(None)
+                | (v.paused_until <= r.requested_at)
+            ).label("request_cooldown_cleared"),
+        )
         .join(user_data_licence_status, v.id == r.licence_id)
         .join(users, u.id == v.user_id)
         .where(
@@ -159,21 +166,24 @@ def _receipt(
         query = query.where(
             u.reviewed_at.is_(None) | (u.reviewed_at <= r.requested_at),
             v.status_changed_at <= r.requested_at,
-            v.paused_until.is_(None) | (v.paused_until <= r.requested_at),
         )
     else:
         query = query.where(r.dataset == "quotes_snapshot")
-    # On a later read, the collector's successful close receipt proves the
-    # original acquisition. Today's mutable cooldown describes the current read.
     receipts = conn.execute(query).all()
     # The endpoint admits one close per day. Never combine conflicting completions.
     if len(receipts) != 1 or not covered(conn, day):
         return None
-    return receipts[0]
+    receipt = receipts[0]
+    # The current collector checks the licence before sending and before
+    # completing the batch. A later pause end cannot date an earlier pause.
+    # Older receipts still need the original request-time check.
+    if for_archive and not receipt.request_cooldown_cleared:
+        return None
+    return receipt
 
 
 def _verified_quotes(
-    conn: Connection, licence: uuid.UUID, day: dt.date, batch: Row[Any, Any, Any, Any],
+    conn: Connection, licence: uuid.UUID, day: dt.date, batch: Row[Any, Any, Any, Any, Any],
 ) -> dict[str, Row[*tuple[Any, ...]]]:
     close = dt.datetime.combine(day, dt.time(15), BEIJING)
     q = quotes_snapshot.c
