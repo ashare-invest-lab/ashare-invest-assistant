@@ -628,30 +628,27 @@ def _check_operator_pause() -> None:
         raise EgressDenied("shared_pause")
 
 
-def _history_yield(engine: Engine, now: dt.datetime) -> dt.datetime | None:
+def _history_yield(
+    engine: Engine, now: dt.datetime, *,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
+) -> dt.datetime | None:
     """Leave active market windows and eligible close intents to higher priorities."""
-    from app.db.tables.daily_bars import outbox
     from app.ingest.daily_bars_plan import BEIJING
-    from app.ingest.daily_bars_routine import ITEMS, routine
-    from app.ingest.daily_bars_schedule import delayed_until
-    from app.master.vendor import licence_available
+    from app.ingest.daily_bars_routine import routine_close_pending
+    from app.ingest.daily_bars_schedule import benchmark_before_report, delayed_until
     from app.reports.service import covered
 
     local = now.astimezone(BEIJING)
     with engine.connect() as conn:
-        if until := delayed_until(conn, now, "backfill", 1):
+        if (until := delayed_until(conn, now, "backfill", 1)) and (
+            benchmark_close_ready is None or not benchmark_before_report(now)
+            or not benchmark_close_ready(conn, now)
+        ):
             return until
         # The history schedule reopens before the realtime afternoon session ends.
         if dt.time(14, 57) <= local.time() < dt.time(15) and covered(conn, local.date()):
             return dt.datetime.combine(local.date(), dt.time(15), BEIJING)
-        rows = conn.execute(ITEMS.where(
-            outbox.c.trade_date == local.date(), outbox.c.batch_kind == "daily",
-            outbox.c.status.in_(("pending", "running")),
-        )).mappings()
-        if any(
-            routine(conn, row) and licence_available(conn, row["source_licence_id"], now)
-            for row in rows
-        ):
+        if routine_close_pending(conn, now):
             return now + dt.timedelta(seconds=1)
     return None
 
@@ -681,12 +678,19 @@ def mairui_get(
     on_pre_send_refusal: Callable[[], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
 
     An observer failure is isolated from settlement. A standalone caller can persist
     transport backoff so it remains visible after its in-memory core exits.
     """
+    if benchmark_close_ready is not None:
+        from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, LIST_PATH
+
+        if path not in {LIST_PATH, HISTORY_PATH.format(code=BENCHMARK)}:
+            benchmark_close_ready = None
+
     def observe_transport(phase: str, data: dict[str, object]) -> None:
         if on_transport is not None:
             try:
@@ -735,8 +739,10 @@ def mairui_get(
             if wait := pacing.pause(engine):
                 raise EgressDenied("shared_pause", until=wait.until)
             _check_operator_pause()
-            if priority == Priority.P2 and (until := _history_yield(engine, clock())):
-                raise EgressDenied("higher_priority_pending", until=until)
+            if priority == Priority.P2:
+                until = _history_yield(engine, clock(), benchmark_close_ready=benchmark_close_ready)
+                if until:
+                    raise EgressDenied("higher_priority_pending", until=until)
         except (SQLAlchemyError, redis.RedisError, ConfigError, AppError):
             raise EgressDenied("shared_limiter_unavailable") from None
 
