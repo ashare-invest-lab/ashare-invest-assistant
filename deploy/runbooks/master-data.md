@@ -12,6 +12,33 @@
 - **幂等**：库里已有 `status='ok'` 的 `market.master_runs` 记录就跳过；脚本用 flock 防同一项目并发。此时若要补写词表，须走第 2 节 rc=0 的离线 CLI，不要再 `--run`。
 - **完成前不开放服务**（plan §4.6.6）：网关对外开放前必须看到“完成”。
 
+## 日常官方名录投递
+
+此入口使用 worker 已挂载的 `MASTER_SNAPSHOT_PATH`。采集席在 worker 外面核实交易所原件和实际
+收件时间。经授权的运维将每个来源的一份已完成投递复制到同一卷的
+`official-inbox/<交易日>/<来源>.json`。先写同目录临时名，再原子改名。只让可信运维投递，
+不将该目录挂给 beat 或 API。beat 按交易日历与 `securities.master.fetch_times` 排队，worker
+本地验收。当日槽按当日处理，次日槽只处理上一开市日尚未成功的来源。重试沿任务的交易日，
+实际收件时间可以晚于交易日。现有盘后任务时点与旧日报冻结口径不变。
+
+每一投递包含 `format: "aia-exchange-roster/1"`、`source`、ISO `trade_date`、带时区的
+ISO `received_at`、`parts` 和 `proof`。两组材料各是若干 `{url, b64, sha256}` 对象，
+正文用原始响应字节的 Base64，摘要用原始字节的 SHA-256。URL 作为固定的原件标识，worker
+不会访问它。投递校验规则与 URL 构造见 `app.master.roster_delivery`。
+
+| 来源 | 原件 `parts` | 佐证 `proof` |
+| --- | --- | --- |
+| `sse_list` | 上交所 `sse_list_url("1")`、`sse_list_url("8")` 的完整 A 股段 | `sse_list_url("2")` 的 B 股段与 `sse_stats_url(交易日)` 的原统计 |
+| `szse_list` | 1110 目录 tab1 与 tab3 原 XLSX | `sz_stats_url(交易日)` 原 JSON，可含附属空页签 |
+| `bse_list` | 按 `bse_page_url(页码)` 标记的全部原 JSONP 页 | `bj_stats_url(交易日)` 的原日报 JSONP |
+| `sse_delist`、`szse_delist` | 对应正式终止上市名册，使用来源登记 URL | 空数组。只处理原件明示的生效事件 |
+
+未到或拒收的来源保留上次成功结果。拒收原因和重复观察记在
+`market.master_runs.stats.sources`，同一原件的 `master_snapshots.fetched_at` 保留首收。
+新上市区间使用有正式上市依据的日期，北交所旧精选层挂牌日只作 `neeq_select` 证据。
+当前没有已验证的北交所批量终止名册，缺行不能作为摘牌日期。保留原件及带日期的佐证供复核。
+此入口不会新增采集请求。已有采集和历史补齐仍走各自原授权与防重入口。
+
 ## 2. 步骤与两种走法
 
 收口部署时的顺序见 `wrapup-deploy.md`（先备份、再启栈，再 `--check`）。日常按本手册则先把栈拉起来：
