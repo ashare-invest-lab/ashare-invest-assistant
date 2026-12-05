@@ -34,7 +34,7 @@
 - T-A22：``master.mairui_risk_snapshot`` 仅交易日北京时间 18:00 排一次；
   T-B90：可信运维授权回执 → DB outbox → ingest 三名单 → apply/PIT；
   缺回执无采集，部署/首次实采仍须核实本人授权。
-  旧交易所直拉/07:30 补拉/月度代码表不再由 beat 排程，手动旧抓取同样安全拒绝。
+  交易所名单只读运维投递的公开原件，由当日与次日两个钟点处理。
 
 
 旧主数据任务带 ``args``（``{"trigger": ...}``）与 ``attempt``；执行时持 Redis 锁；失败
@@ -52,6 +52,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Final, Self
 
 import redis
@@ -135,10 +136,12 @@ def _now() -> dt.datetime:
 
 class MasterCount(int):
     run_id: int
+    staged_roster: bool
 
-    def __new__(cls, count: int, run_id: int) -> Self:
+    def __new__(cls, count: int, run_id: int, *, staged_roster: bool = False) -> Self:
         obj = super().__new__(cls, count)
         obj.run_id = run_id
+        obj.staged_roster = staged_roster
         return obj
 
 
@@ -208,13 +211,18 @@ class MasterSyncFailedError(RuntimeError):
     """本次运行所有来源都失败（``master_runs`` 已记 failed）。"""
 
 
-def _master_fetcher() -> Any:  # noqa: ANN401  selfcheck 替换为假实现
+def _master_fetcher(
+    root: Path | None = None, trade_date: dt.date | None = None, now: dt.datetime | None = None,
+) -> Callable[..., Any]:
     from app.master.public_sources import PublicSourceGapError
+    from app.master.roster_delivery import fetcher
 
-    raise PublicSourceGapError("official_public_download_not_verified")
+    if root is None or trade_date is None or now is None:
+        raise PublicSourceGapError("official_public_download_not_verified")
+    return fetcher(root, trade_date, now)
 
 
-def _master_root(settings: Settings) -> Any:  # noqa: ANN401
+def _master_root(settings: Settings) -> Path:
     from app.master.sync import resolve_master_root
 
     root = resolve_master_root(settings.master_snapshot_path, settings.app_env)
@@ -223,31 +231,36 @@ def _master_root(settings: Settings) -> Any:  # noqa: ANN401
     return root
 
 
-def _master_run(settings: Settings, trigger: str, sources: list[str] | None) -> int:
-    from app.master import sync
-    from app.master.sources import DAILY_SOURCES
+def _master_run(
+    settings: Settings, trigger: str, sources: list[str] | None, trade_date: str | None = None,
+) -> int:
+    from app.master import roster_delivery, sync
+    from app.reports.service import covered
 
     cfg = settings.business.securities.master
     root = _master_root(settings)
     now = _now()
-    td = sync.snapshot_trade_date(now)
+    td = dt.date.fromisoformat(trade_date) if trade_date else sync.snapshot_trade_date(now)
     eng = _engine(settings)
-    if sources is None:
-        sources = list(DAILY_SOURCES)
-        if trigger == "beat_0730":
-            with eng.connect() as c:
-                sources = sync.sources_to_retry(c, td)
-            if not sources:
-                log.info("master 补拉：上一交易日所有来源均已成功")
-                return 0
-    fetched = sync.collect(_master_fetcher(), sources)  # 外网抓取放在事务外
+    eligible = roster_delivery.DAILY if sources is None else tuple(sources)
+    if trigger == "beat_0730":
+        with eng.connect() as c:
+            pending = set(sync.sources_to_retry(c, td))
+        eligible = tuple(s for s in eligible if s in pending)
+        if not eligible:
+            return 0
+
+    fetched = sync.collect(_master_fetcher(root, td, now), eligible)
+    staged = any(f.receipt_sha256 for f in fetched)
     with eng.begin() as conn:
+        if staged and not covered(conn, td):
+            raise ValueError("official_roster_not_trading_day")
         res = sync.apply_run(
             conn, fetched, cfg, trigger=trigger, trade_date=td, now=now, raw_root=root
         )
     if res.status == "failed":
         raise MasterSyncFailedError(res.status)
-    return MasterCount(len(res.snaps), res.run_id)
+    return MasterCount(len(res.snaps), res.run_id, staged_roster=staged)
 
 
 def mairui_snapshot_task(settings: Settings, trade_date: str) -> int:
@@ -298,8 +311,10 @@ def mairui_daily_apply(settings: Settings, batch_id: str) -> int:
         )
 
 
-def sync_exchange_lists_task(settings: Settings, trigger: str = "manual") -> int:
-    return _master_run(settings, trigger, None)
+def sync_exchange_lists_task(
+    settings: Settings, trigger: str = "manual", trade_date: str | None = None,
+) -> int:
+    return _master_run(settings, trigger, None, trade_date)
 
 
 def sync_bse_code_map_task(settings: Settings, trigger: str = "manual") -> int:
@@ -320,7 +335,11 @@ def _record_master_failure(settings: Settings, args: dict[str, Any], exc: BaseEx
         return  # apply_run 已写 failed
     from app.master.sync import record_failed_run, snapshot_trade_date
 
-    td = snapshot_trade_date(dt.datetime.now(dt.UTC))
+    arg_day = args.get("trade_date")
+    td = (
+        dt.date.fromisoformat(arg_day)
+        if isinstance(arg_day, str) else snapshot_trade_date(dt.datetime.now(dt.UTC))
+    )
     with _engine(settings).begin() as conn:
         record_failed_run(conn, str(args.get("trigger", "manual")), td, type(exc).__name__)
 
@@ -503,14 +522,42 @@ def _first_weekday_of_month(d: dt.date) -> bool:
     return d == first
 
 
+def _roster_slots(
+    settings: Settings, bj: dt.datetime,
+) -> list[tuple[str, str, dict[str, Any], bool]]:
+    from app.reports.service import covered
+
+    business = getattr(settings, "business", None)
+    if business is None:
+        return []
+    first, retry = business.securities.master.fetch_times
+    for hhmm, trigger in ((first, "beat_1800"), (retry, "beat_0730")):
+        slot = dt.datetime.combine(bj.date(), _hhmm(hhmm), BEIJING)
+        if not slot <= bj < slot + dt.timedelta(seconds=SLOT_WINDOW_S):
+            continue
+        day = bj.date()
+        with _engine(settings).connect() as conn:
+            if trigger == "beat_0730":
+                for _ in range(31):
+                    day -= dt.timedelta(days=1)
+                    if covered(conn, day):
+                        break
+                else:
+                    return []
+            elif not covered(conn, day):
+                return []
+        return [(SYNC_LISTS, hhmm, {"trigger": trigger, "trade_date": day.isoformat()}, True)]
+    return []
+
+
 def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict[str, Any]]]:
     """当前北京时间落在哪些钟点窗口：``[(任务名, HHMM, args)]``。"""
     from app.master.sync import BEIJING
 
     bj = now.astimezone(BEIJING)
-    # T-A22 supersedes legacy direct official pulls (including 07:30 retry).
     plan: list[tuple[str, str, dict[str, Any], bool]] = [
         (PURGE_SNAPSHOTS, PURGE_SNAPSHOTS_TIME, {}, True),
+        *_roster_slots(settings, bj),
     ]
     start1715 = dt.datetime.combine(bj.date(), _hhmm(DAILY_BARS_FETCH_TIME), BEIJING)
     if start1715 <= bj < start1715 + dt.timedelta(seconds=SLOT_WINDOW_S):
@@ -721,7 +768,12 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             if task == ANALYZE:
                 _push(r, REPORT, {k: args[k] for k in ("trade_date", "user_id") if k in args})
                 _push(r, TRACKING, {"user_id": args.get("user_id")})
-            if task == SYNC_LISTS and RECONCILE_VENDOR in TASKS:
+            if (
+                task == SYNC_LISTS
+                and RECONCILE_VENDOR in TASKS
+                and n
+                and not (isinstance(n, MasterCount) and n.staged_roster)
+            ):
                 # T-B53；首次导入（CLI）从不走这里
                 _push(
                     r,

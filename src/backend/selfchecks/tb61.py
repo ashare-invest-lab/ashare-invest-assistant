@@ -259,7 +259,7 @@ def main() -> int:
             ).encode()
             return [Part(sse_list_url("1"), body)]
 
-        jobs._master_fetcher = lambda: exchange_fixture
+        jobs._master_fetcher = lambda *_: exchange_fixture
         store = SessionStore(rds, idle_ttl_s=3600, absolute_ttl_s=86400)
         app = FastAPI()
         install_exception_handlers(app)

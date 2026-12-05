@@ -227,10 +227,15 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
         )
     ).all()
     status = {str(_row_value(row, "code")): _row_value(row, "listing_status") for row in history}
+    # A former NEEQ selection date cannot prove BJ membership before the roster interval.
     return [
         row
         for row in rows
-        if status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
+        if (
+            _row_mapping(row).get("list_date_basis") != "neeq_select"
+            or str(_row_value(row, "code")) in status
+        )
+        and status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
     ]
 
 
