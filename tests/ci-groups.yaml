@@ -165,6 +165,7 @@ tests:
   - {"file": "tests/backend/unit/test_exchange_roster_delivery_1736.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic official delivery", "offline worker"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_sources_offline_s2.py", "group": "parallel", "keywords": ["deny_network monkeypatch", "in-memory ZIP"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_sync_pg_s2.py", "group": "serial_pg", "keywords": ["conn->owned_engine->pg_url", "psycopg.connect", "docker", "tmp_path.parent UUID filename"], "unverified": false}
+  - {"file": "tests/backend/unit/test_master_listing_pools_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "synthetic listing intervals", "read-only preview"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_terms_offline.py", "group": "parallel", "keywords": ["fake DB calls", "deny_network monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_master_xlsx_offline_r_b3.py", "group": "parallel", "keywords": ["in-memory ZIP/XML", "forbid_network monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/test_pn03_entry_wiring.py", "group": "serial_pg", "keywords": ["pg_url isolated PostgreSQL", "docker", "local HTTP and PS1 docker fake", "socket egress denied"], "unverified": false}

@@ -18,6 +18,7 @@ from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.fund_flow_raw import main as fund_flow_raw_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
+from app.cli.master_listing_preview import main as master_listing_preview_main
 from app.cli.minute_bars_backfill import main as minute_bars_backfill_main
 from app.cli.tdx_import import daily_main as tdx_daily_main
 from app.cli.tdx_import import intraday_main as tdx_intraday_main
@@ -25,6 +26,7 @@ from app.cli.tdx_import import intraday_main as tdx_intraday_main
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "delete-user-data": delete_user_data_main,
     "master-bootstrap": master_bootstrap_main,
+    "master-listing-preview": master_listing_preview_main,
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
@@ -48,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             "用法：python -m app.cli delete-user-data --user-id <uuid> [--execute]\n"
             "      python -m app.cli master-bootstrap [--sources a,b]\n"
+            "      python -m app.cli master-listing-preview --trade-date YYYY-MM-DD\n"
             "      python -m app.cli calendar-seed [--apply]\n"
             "      python -m app.cli mairui-licence-bind --manifest <file> "
             "[--from-licence UUID] [--rollback] [--apply]\n"
