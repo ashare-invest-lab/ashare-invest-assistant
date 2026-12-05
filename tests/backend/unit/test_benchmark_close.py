@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from app.aggregates.models import MarketClock
 from app.config import Settings
 from app.db.tables.licences import user_data_licences
@@ -20,6 +21,7 @@ from app.ingest import benchmark_close as bench
 from app.ingest import (
     daily_lists,
     egress,
+    index_bars,
     personal_minute_close,
     runtime,
     sector_close,
@@ -141,7 +143,7 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
             lid = kwargs["licence_id"]
             calls.append((lid, path, query))
             if path == LIST_PATH:
-                return 200, [dict(dm=BENCHMARK, mc="虚构基准", jys="SH")]
+                return 200, [{"dm": BENCHMARK, "mc": "沪深300指数", "jys": "SH"}]
             assert path == "/hsindex/history/000300.SH/d/"
             day = now.date()
             prev = FIRST if day == NEXT else (day - dt.timedelta(days=1))
@@ -266,3 +268,132 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
     now += dt.timedelta(days=1)
     tick()
     assert len(calls) == 6
+
+
+@pytest.mark.parametrize(
+    ("case", "rows", "directory_status", "projected"),
+    [
+        ("empty", [], "index_directory_empty", False),
+        ("target_code", [{"dm": "999991.sh", "jys": "SH", "mc": "虚构基准"}],
+         "index_directory_entry_invalid", False),
+        ("target_market", [{"dm": "999991.SH", "jys": "SZ", "mc": "虚构基准"}],
+         "index_directory_entry_invalid", False),
+        ("target_name", [{"dm": "999991.SH", "jys": "SH", "mc": "  "}],
+         "index_directory_entry_invalid", False),
+        ("target_duplicate", [{"dm": "999991.SH", "jys": "SH", "mc": "虚构基准"}] * 2,
+         "index_directory_entry_invalid", False),
+        ("target_absent", [{"dm": "999992.SH", "jys": "SH", "mc": "虚构其他"}],
+         "index_directory_target_missing", False),
+        ("official_wrong", [{"dm": BENCHMARK, "jys": "SH", "mc": "上证指数"}],
+         "index_directory_entry_invalid", False),
+        ("official_total", [{"dm": BENCHMARK, "jys": "SH", "mc": "沪深300全收益"}],
+         "index_directory_entry_invalid", False),
+        ("official_short", [{"dm": BENCHMARK, "jys": "sh", "mc": "沪深300"}], "ok", True),
+        ("official_full", [{"dm": BENCHMARK, "jys": "SH", "mc": "沪深300指数"}], "ok", True),
+        ("mixed", [{"dm": "999992.SH", "jys": "SZ", "mc": "fictional"},
+                   {"dm": "999991.SH", "jys": "SH", "mc": "虚构基准", "error": "fictional"},
+                   "fictional"],
+         "ok", True),
+    ],
+)
+def test_directory_outcomes_through_heartbeat(
+    db, tmp_path, monkeypatch, case, rows, directory_status, projected,  # noqa: F811
+):
+    engine, _ = db
+    target = BENCHMARK if case.startswith("official_") else "999991.SH"
+    marker = "fictional"
+    history_path = index_bars.HISTORY_PATH.format(code=target)
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        conn.execute(update(user_data_licences).values(tier="diamond"))
+        conn.execute(insert(trading_calendar).values(date=FIRST, is_open=True))
+
+    now = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    monkeypatch.setattr(bench, "BENCHMARK", target)
+    monkeypatch.setattr(bench, "SCOPE", f"{LIST_PATH},{history_path}")
+    monkeypatch.setattr(index_bars, "APPROVED", (target,))
+    receipt = root / f"{bench.PREFIX}{licence}.json"
+    receipt.write_text(json.dumps({
+        "kind": bench.KIND, "endpoint": bench.SCOPE, "user_id": str(owner), "licence_id": str(licence),
+        "not_before": (now - dt.timedelta(hours=1)).isoformat(),
+        "expires_at": (now + dt.timedelta(hours=1)).isoformat(),
+        "quota_basis": "rate_only", "quota_reference": "fixture", "max_calls_per_licence_day": 2,
+    }))
+    _forge_root_readonly(monkeypatch, receipt)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: marker)
+    for module, name in (
+        (verify_licence, "tick"), (daily_lists, "tick"), (personal_minute_close, "tick"),
+        (sector_close, "tick"), (runtime, "tick_ingest_core"), (ingest, "tick_realtime_quotes"),
+    ):
+        monkeypatch.setattr(module, name, Mock())
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(ingest.redis.Redis, "from_url", lambda *_args, **_kwargs: cache)
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: IngestCore(settings.business.ingest.licences, engine=engine))
+    monkeypatch.setattr(
+        ingest, "dt",
+        SimpleNamespace(UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: now.astimezone(tz))),
+    )
+    worker = SimpleNamespace(
+        redis_url="redis://fixture", ingest_heartbeat_key="hb", ingest_paused_key="pause",
+        health_check_timeout_s=1, daily_bars_source="off", business=settings.business,
+    )
+
+    def no_real_http(*_args, **_kwargs):
+        pytest.fail("test must use the injected sender")
+
+    monkeypatch.setattr(egress, "_https_get", no_real_http)
+    sent = []
+    send = egress.mairui_get
+
+    def wire(path, supplied, query="", *, decimal):
+        assert supplied == marker and decimal
+        sent.append("directory" if path == LIST_PATH else "history")
+        if path == LIST_PATH:
+            assert not query
+            return 200, rows
+        assert path == history_path and query == history_query(FIRST, FIRST)
+        return 200, [{"t": str(FIRST), "dm": target, **dict.fromkeys("ohlc", "12")}]
+
+    def adapter(**kwargs):
+        return daily_lists.daily_bars_seam(send, sender=wire, **kwargs)
+
+    monkeypatch.setattr(egress, "mairui_get", adapter)
+    for _ in range(3):
+        ingest.write_heartbeat(worker)
+    with engine.connect() as conn:
+        log_rows = conn.execute(
+            select(raw_payloads, ingest_request_log.c.endpoint_key, ingest_request_log.c.licence_id,
+                   ingest_request_log.c.http_status, ingest_request_log.c.status.label("request_status"))
+            .join(ingest_request_log, raw_payloads.c.request_id == ingest_request_log.c.id)
+        ).all()
+        catalog = next(row for row in log_rows if row.endpoint == LIST_PATH)
+        bars = conn.execute(select(index_daily_bar_versions)).all()
+
+    print(json.dumps({"case": case, "directory_status": catalog.status, "directory_http": catalog.http_status,
+                      "response_body_saved": catalog.body is not None, "calls": sent, "projected": len(bars)}))
+    assert catalog.status == directory_status
+    assert catalog.http_status == 200 and catalog.licence_id == licence
+    assert sent == (["directory", "history"] if projected else ["directory"])
+    assert marker not in repr(log_rows) and marker not in repr(bars)
+    if projected:
+        name = next(row["mc"] for row in rows if isinstance(row, dict) and row.get("dm") == target)
+        assert catalog.body == [{"dm": target, "jys": "SH", "mc": name}]
+        assert catalog.request_status == "done"
+        (bar,) = bars
+        history = next(row for row in log_rows if row.endpoint != LIST_PATH)
+        assert bar.raw_payload_id == history.id != catalog.id
+        assert bar.licence_id == history.licence_id == licence
+        assert bar.close == 12 and history.status == "projected"
+    else:
+        assert catalog.body is None and catalog.body_hash is None and catalog.request_status == "failed"
+        assert not bars and len(log_rows) == 1

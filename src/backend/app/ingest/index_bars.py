@@ -33,6 +33,7 @@ from app.marketdata.daily_bars import DailyBar, upsert_index_daily_bars
 from app.marketdata.index_bars import BEIJING, DATASET, ENDPOINT_KEY, SOURCE, final_at
 
 BENCHMARK = "000300.SH"
+_BENCHMARK_NAMES = frozenset({"沪深300", "沪深300指数"})
 
 LIST_PATH = "/hsindex/list/"
 HISTORY_PATH = "/hsindex/history/{code}/d/"
@@ -68,32 +69,49 @@ def _number(value: object) -> Decimal:
     return number
 
 
-def _directory(body: object, secret: str) -> ReceiptBody:
+class _DirectoryRejectedError(ValueError):
+    """A fixed local classification safe to keep without an upstream message."""
+
+
+def _directory(body: object, secret: str, codes: tuple[str, ...]) -> ReceiptBody:
     if not isinstance(body, list):
         raise ValueError("index_directory_invalid")
-    rows: ReceiptBody = []
+    if not body:
+        raise _DirectoryRejectedError("index_directory_empty")
+    wanted = set(codes)
+    rows: dict[str, dict[str, str | None]] = {}
     seen: set[str] = set()
     for item in body:
         if not isinstance(item, dict):
-            raise ValueError("index_directory_invalid")
+            continue
         code, exchange, name = (item.get(key) for key in ("dm", "jys", "mc"))
-        if not isinstance(code, str) or not _CODE.fullmatch(code):
+        if not isinstance(code, str):
+            continue
+        if not _CODE.fullmatch(code):
+            if code.strip().upper() in wanted:
+                raise _DirectoryRejectedError("index_directory_entry_invalid")
             continue
         market = code[-2:]
-        if (
-            exchange not in (market, market.lower())
-            or not isinstance(name, str)
-            or not 1 <= len(name) <= 120
-            or any(not (ch.isalnum() or ch in " -_/．·（）()") for ch in name)
-            or any(secret in field for field in (code, exchange, name))
-            or code in seen
-        ):
-            raise ValueError("index_directory_entry_invalid")
+        valid = (
+            exchange in (market, market.lower())
+            and isinstance(name, str)
+            and 1 <= len(name) <= 120
+            and (code != BENCHMARK or name in _BENCHMARK_NAMES)
+            and any(ch.isalnum() for ch in name)
+            and all(ch.isalnum() or ch in " -_/．·（）()" for ch in name)
+            and not any(secret in field for field in (code, exchange, name))
+        )
+        if code in seen or not valid:
+            if code in wanted:
+                raise _DirectoryRejectedError("index_directory_entry_invalid")
+            # An ambiguous unrelated identity must not be recorded or used later.
+            rows.pop(code, None)
+        else:
+            rows[code] = {"dm": code, "jys": market, "mc": name}
         seen.add(code)
-        rows.append({"dm": code, "jys": market, "mc": name})
-    if not rows:
-        raise ValueError("index_directory_empty")
-    return rows
+    if wanted.isdisjoint(rows):
+        raise _DirectoryRejectedError("index_directory_target_missing")
+    return list(rows.values())
 
 
 def _history(code: str, body: object, secret: str) -> ReceiptBody:
@@ -284,7 +302,7 @@ class IndexCollector:
         try:
             catalog = self._directory_receipt(now, codes) if reuse_directory else None
             if catalog is None:
-                catalog = self._get(today, count_send, priority=priority)
+                catalog = self._get(today, count_send, priority=priority, directory_codes=codes)
             if catalog is None:
                 raise _BatchStoppedError("index_directory_receipt_unavailable")
             names = {row["dm"]: row for row in catalog.body}
@@ -362,9 +380,13 @@ class IndexCollector:
             return None
         if found.body is None or found.body_hash != _body_hash(found.body):
             raise _BatchStoppedError("index_receipt_hash_conflict")
-        if not set(codes).issubset(item["dm"] for item in found.body):
+        try:
+            verified = _directory(found.body, self.secret, codes)
+        except ValueError:
             return None
-        return _Receipt(found.id, found.fetched_at, found.body)
+        if not set(codes).issubset(item["dm"] for item in verified):
+            return None
+        return _Receipt(found.id, found.fetched_at, verified)
 
     def _get(
         self,
@@ -372,6 +394,7 @@ class IndexCollector:
         count_send: Callable[[], None],
         *,
         code: str | None = None,
+        directory_codes: tuple[str, ...] = (),
         query: str = "",
         one_off: bool = False,
         priority: Priority = Priority.P1,
@@ -398,7 +421,13 @@ class IndexCollector:
                     raise _BatchStoppedError("index_previous_attempt_unresolved")
                 if existing.body is None or existing.body_hash != _body_hash(existing.body):
                     raise _BatchStoppedError("index_receipt_hash_conflict")
-                return _Receipt(existing.id, existing.fetched_at, existing.body)
+                body = existing.body
+                if code is None:
+                    try:
+                        body = _directory(body, self.secret, directory_codes)
+                    except ValueError as exc:
+                        raise _BatchStoppedError("index_previous_attempt_unresolved") from exc
+                return _Receipt(existing.id, existing.fetched_at, body)
 
             receipt_id = uuid.uuid4()
             request_id = uuid.uuid4()
@@ -468,9 +497,12 @@ class IndexCollector:
                 raise _BatchStoppedError("index_upstream_" + response.signal.value)
             try:
                 body = (
-                    _directory(response.body, self.secret) if code is None
+                    _directory(response.body, self.secret, directory_codes) if code is None
                     else _history(code, response.body, self.secret)
                 )
+            except _DirectoryRejectedError as exc:
+                self._finish(receipt_id, request_id, at, str(exc), response.status)
+                raise _BatchStoppedError(str(exc)) from exc
             except (ValueError, ArithmeticError) as exc:
                 self._finish(receipt_id, request_id, at, "invalid_payload", response.status)
                 raise _BatchStoppedError("index_invalid_payload") from exc
