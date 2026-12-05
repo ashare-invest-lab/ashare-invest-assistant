@@ -320,6 +320,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                             shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC), listed=True,
                             idle=lambda: _history_can_start(settings, shared_engine),
                             daily_enabled=getattr(settings, "daily_bars_source", "off") == "mairui",
+                            redis_client=client,
                         )
                     except Exception as exc:  # noqa: BLE001 - unrelated maintenance must continue.
                         logging.warning("listed close minute tick failed: %s", type(exc).__name__)
