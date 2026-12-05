@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""T-B140 自续接回填：一个进程跑完全部剩余代码并自行写库。
-
-在 aia-local-ingest-1 内启动。证书只在启动时从 --licence-file 读入内存并立即删文件。
-单进程、单条 HTTP 长连接；批与批之间只写库再继续，靠账本 done_history 断点续接。
-不依赖外部逐批启动，也不提供清 STOP / 复位 halted / 从 0 建账本的开关。
-
-默认请求间隔 2 秒；--interval 小于 0.2 拒绝（t1153s3904；T003-mairui-capability）。
-麦蕊连接直接使用 http.client，不读代理变量值、不设置隧道；启动汇总只记录代理变量是否存在。
-数据库连接串只从 --db-url-env 指定名字的环境变量读取（默认 DATABASE_URL），不打印连接串。
-"""
+"""T-B140 history supervision with explicit offline transport and database fixtures."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from ._offline import ProbeOffline, refuse
     from .tb140_history_backfill import (
         BATCH_CAP,
         RATE_FLOOR_SECONDS,
@@ -37,6 +29,7 @@ if __package__:
         run_batch,
     )
 else:
+    from _offline import ProbeOffline, refuse
     from tb140_history_backfill import (
         BATCH_CAP,
         RATE_FLOOR_SECONDS,
@@ -100,20 +93,6 @@ def read_named_dsn(env_name: str, environ: Mapping[str, str]) -> str:
         raise Halt("db_url_invalid") from None
 
 
-def default_psycopg_connect(dsn: str) -> Any:
-    """延迟导入 psycopg，避免自检在无该库时失败。不打印 dsn。"""
-    try:
-        import psycopg  # type: ignore
-    except ImportError as exc:
-        raise Halt("psycopg_missing") from exc
-    try:
-        return psycopg.connect(dsn)
-    except Halt:
-        raise
-    except BaseException:
-        raise Halt("db_connect_failed") from None
-
-
 def run_supervised(
     *,
     codes_file: Path,
@@ -133,7 +112,9 @@ def run_supervised(
     environ: Mapping[str, str] | None = None,
     db_connect: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
-    """跑完账本中尚未完成的全部代码；每批（含熔断已完成部分）单事务写库。"""
+    """Exercise resume and persistence with injected offline doubles."""
+    if connection_factory is None or db_connect is None:
+        raise ProbeOffline()
     try:
         st, et = parse_window(st, et)
     except RowReject as exc:
@@ -173,9 +154,8 @@ def run_supervised(
             raise Halt("licence_file_delete_failed")
         overall["licence_deleted"] = True
         dsn = read_named_dsn(db_url_env, env)
-        connector = db_connect or default_psycopg_connect
         try:
-            db_conn = connector(dsn)
+            db_conn = db_connect(dsn)
         except Halt:
             raise
         except BaseException:
@@ -283,7 +263,14 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    connection_factory: Callable[[], Any] | None = None,
+    db_connect: Callable[[str], Any] | None = None,
+) -> int:
+    if connection_factory is None or db_connect is None:
+        return refuse()
     args = build_parser().parse_args(argv)
     try:
         overall = run_supervised(
@@ -298,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
             et=args.et,
             licence_ids=list(args.licence_id),
             db_url_env=args.db_url_env,
+            connection_factory=connection_factory,
+            db_connect=db_connect,
         )
         return 1 if overall.get("blocked_bj_unconfirmed") else 0
     except Halt:

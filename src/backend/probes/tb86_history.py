@@ -1,9 +1,5 @@
 # ruff: noqa: BLE001
-"""Explicitly authorized T-B86 history only. Never auto-run from workers/tests.
-
-Public-notice evidence is required BEFORE reading the authorized environment.
-No official-source fetches here: an upstream restriction must not cause fallback.
-"""
+"""Offline T-B86 control inspection and simulation with an injected connection."""
 
 from __future__ import annotations
 
@@ -11,32 +7,30 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
-import http.client
 import json
 import logging
 import os
 import re
-import signal
-import socket
 import stat
 import subprocess
 import time
 import unicodedata
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from probes.tb86_offline import (
-    COUNTER,
-    STOP,
-    TEMP_SECRET,
-    HaltError,
-    business_limit,
-    reservation,
-    validate_response,
-    validate_state,
-)
+if __package__:
+    from . import tb86_offline as offline
+    from ._offline import ProbeOffline, refuse
+else:
+    import tb86_offline as offline
+    from _offline import ProbeOffline, refuse
 
+COUNTER = offline.COUNTER
+STOP = offline.STOP
+TEMP_SECRET = offline.TEMP_SECRET
+HaltError = offline.HaltError
 HERE = Path(__file__).resolve().parent
 ROOT = HERE / "results/T-B86"
 NOTICES = {
@@ -101,7 +95,7 @@ def inspect_counter(path: Path) -> dict[str, Any]:
         ):
             raise HaltError("counter_permissions_invalid")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return validate_state(json.loads(os.read(fd, 131073)))
+        return offline.validate_state(json.loads(os.read(fd, 131073)))
     finally:
         os.close(fd)
 
@@ -152,43 +146,17 @@ def validate_notices(root: Path) -> None:
                 raise HaltError("cash_ex_date_not_verified_in_small_window")
 
 
-class SingleConnection(http.client.HTTPSConnection):
-    def __init__(self) -> None:
-        super().__init__("api.mairuiapi.com", timeout=25)
-        self.connect_attempts = 0
-
-    def connect(self) -> None:
-        if self.connect_attempts:
-            raise HaltError("single_connection_no_reconnect")
-        self.connect_attempts += 1
-
-        # One resolved address / socket attempt; no fallback across DNS addresses.
-        def create(address: Any, timeout: Any = None, source_address: Any = None) -> socket.socket:  # noqa: ANN401
-            info = socket.getaddrinfo(address[0], address[1], type=socket.SOCK_STREAM)[0]
-            sock = socket.socket(info[0], info[1], info[2])
-            try:
-                sock.settimeout(timeout)
-                if source_address:
-                    sock.bind(source_address)
-                sock.connect(info[4])
-                return sock
-            except BaseException:
-                sock.close()
-                raise HaltError("connection_failure_no_retry") from None
-
-        self._create_connection = create
-        super().connect()
-
-
 def execute(
     *,
     counter: Path = COUNTER,
     stop: Path = STOP,
     secret_path: Path = TEMP_SECRET,
     root: Path = ROOT,
+    connection_factory: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
+    if connection_factory is None:
+        raise ProbeOffline()
     logging.disable(logging.CRITICAL)
-    http.client.HTTPConnection.debuglevel = 0
     result: dict[str, Any] = {
         "task": "T-B86",
         "outcome": "preflight",
@@ -232,9 +200,9 @@ def execute(
             raise HaltError("temporary_secret_permissions_invalid")
         run = root / ("history-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
         run.mkdir(parents=True, exist_ok=False)
-        connection = SingleConnection()
+        connection = connection_factory()
         for identifier, segment, interface, path, query in PLAN:
-            with reservation(
+            with offline.reservation(
                 counter,
                 stop,
                 segment,
@@ -281,13 +249,13 @@ def execute(
                 result["last_http_status"] = response.status
                 if (
                     response.status in {103, 429}
-                    or business_limit(body)
-                    or business_limit(raw.decode("utf-8", errors="replace"))
+                    or offline.business_limit(body)
+                    or offline.business_limit(raw.decode("utf-8", errors="replace"))
                 ):
                     result["outcome"] = "rate_limit_103_or_429"
                     raise HaltError("rate_limit_103_or_429")
                 try:
-                    validate_response(response.status, body)
+                    offline.validate_response(response.status, body)
                 except HaltError:
                     result["outcome"] = "http_or_business_failure_no_retry"
                     raise
@@ -349,10 +317,10 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="T-B86 explicit history runner / offline control check"
+        description="T-B86 offline control check"
     )
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--execute-authorized-history", action="store_true")
+    modes.add_argument("--execute-authorized-history", action="store_true", help="旧直连已停用")
     modes.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--counter", type=Path, default=COUNTER)
     parser.add_argument("--secret-path", type=Path, default=TEMP_SECRET)
@@ -381,31 +349,7 @@ def main(argv: list[str] | None = None) -> int:
             code = 2
         print(json.dumps(result))
         return code
-    if not args.execute_authorized_history:
-        print(
-            json.dumps(
-                {
-                    "task": "T-B86",
-                    "outcome": "explicit_authorized_history_flag_required",
-                    "new_calls": 0,
-                }
-            )
-        )
-        return 2
-
-    def interrupted(_sig: int, _frame: Any) -> None:  # noqa: ANN401
-        raise KeyboardInterrupt
-
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupted)
-    result = execute(counter=args.counter, secret_path=args.secret_path)
-    print(json.dumps(result))
-    return (
-        0
-        if result["outcome"] == "completed_history_collection_only"
-        and result["temporary_secret_deleted"]
-        else 2
-    )
+    return refuse()
 
 
 if __name__ == "__main__":

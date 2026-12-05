@@ -274,16 +274,6 @@ class MemoryCursor:
         return list(self._result_rows)
 
 
-class NoCredentialFile:
-    """旧 main 的 finally 可以调用清理接口，但没有任何证书文件操作。"""
-
-    def unlink(self, **_kwargs):
-        pass
-
-    def exists(self):
-        return False
-
-
 def run_cli(
     api,
     monkeypatch,
@@ -317,24 +307,18 @@ def run_cli(
         monkeypatch.setattr(module, "DATA", root)
         monkeypatch.setattr(module, "COUNTER", ledger)
         monkeypatch.setattr(module, "STOP", root / "STOP")
-        monkeypatch.setattr(module, "TEMP_SECRET", NoCredentialFile())
-        monkeypatch.setattr(module, "write_secret", read_placeholder)
-        monkeypatch.setattr(module, "session", lambda: wire)
         argv = ["history", "--codes-file", str(codes_file), *options]
         monkeypatch.setattr(sys, "argv", ["tb140_daily_bars", *argv])
-        call = module.main
+        def call():
+            return module.main(argv, session_factory=lambda: wire, fixture_token=read_placeholder)
     else:
         module = getattr(api, kind)
         for target in (api.backfill, api.supervisor):
             monkeypatch.setattr(target, "read_licence_file", read_placeholder)
             monkeypatch.setattr(target, "delete_licence_file", lambda _path: True)
-        monkeypatch.setattr(api.backfill, "open_connection", lambda: wire)
         monkeypatch.setattr(api.backfill.time, "sleep", lambda _seconds: None)
         monkeypatch.setattr(
             api.supervisor, "read_named_dsn", lambda *_args: "fixture-dsn"
-        )
-        monkeypatch.setattr(
-            api.supervisor, "default_psycopg_connect", lambda _dsn: MemoryDB()
         )
         monkeypatch.setattr(api.supervisor, "PROXY_ENV_NAMES", ())
         argv = [
@@ -354,7 +338,9 @@ def run_cli(
         ]
 
         def call():
-            return module.main(argv)
+            if kind == "supervisor":
+                return module.main(argv, connection_factory=lambda: wire, db_connect=lambda _dsn: MemoryDB())
+            return module.main(argv, connection_factory=lambda: wire)
 
     try:
         rc = call()
