@@ -232,7 +232,7 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
         row
         for row in rows
         if (
-            _row_value(row, "list_date_basis") != "neeq_select"
+            _row_mapping(row).get("list_date_basis") != "neeq_select"
             or str(_row_value(row, "code")) in status
         )
         and status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
