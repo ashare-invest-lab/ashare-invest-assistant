@@ -1143,6 +1143,10 @@
       "path": "docs/strategies/T-R105/param_sources.md",
       "scope_role": "research_support_not_strategy",
       "note": "T-R105：S-01/H-01 参数出处汇总；非策略身份"
+    },
+    {
+      "path": "docs/strategies/readers4-field-units.md",
+      "scope_role": "research_support_not_strategy"
     }
   ],
   "records": [
@@ -3201,5 +3205,16 @@
     "identity_records_unchanged": true,
     "runtime_changed": false,
     "change": "scope 243→244；登记 1 个研究支持文档，身份记录51、来源身份文件29、records/stats不变"
+  },
+  "r4_units_refresh": {
+    "basis": "STRAT-R4-UNITS：#622 四表字段单位核对（公开文档+仓库出处），登记 1 个研究支持文档；不新增策略身份、不改运行态",
+    "previous_scope_files": 245,
+    "scope_files": 246,
+    "added_paths": [
+      "docs/strategies/readers4-field-units.md"
+    ],
+    "identity_records_unchanged": true,
+    "runtime_changed": false,
+    "change": "scope 245→246；登记 1 个研究支持文档，身份记录51、来源身份文件29、records/stats不变"
   }
 }
