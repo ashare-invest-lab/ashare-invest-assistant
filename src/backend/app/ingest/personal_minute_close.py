@@ -8,8 +8,10 @@ import json
 import uuid
 from collections.abc import Callable
 from itertools import batched
+from math import ceil
 from pathlib import Path
 
+import redis
 from sqlalchemy import Connection, Engine, Select, String, cast, func, or_, select, text, update
 
 from app.db.tables.daily_bars import outbox
@@ -41,6 +43,7 @@ LISTED_RECEIPT = RECEIPT.with_name("listed-minute-close.json")
 ENDPOINT = "mairui.hsstock.today.1m"
 HISTORY_REQUESTER = "listed.close.minute.history"
 HISTORY_ENDPOINT = "mairui.hsstock.pro.history.1m"
+HISTORY_NETWORK_RESULT_UNCONFIRMED = "network_result_unconfirmed"
 LISTED_HISTORY_RECEIPT = RECEIPT.with_name("listed-minute-history.json")
 START, END = dt.time(17, 50), dt.time(17, 58)
 
@@ -253,7 +256,9 @@ def _spent(
         wire_today = sum(row.requested_at.astimezone(BEIJING).date() == local_day for row in owned)
         if (len(target_rows) >= grant.total_cap or any(
                 row.status == "queued"
-                or (row.status == "failed" and row.mairui_code != "partial_or_invalid")
+                or (row.status == "failed" and row.mairui_code not in {
+                    "partial_or_invalid", HISTORY_NETWORK_RESULT_UNCONFIRMED,
+                })
                 for row in target_rows)):
             return used, grant.cap
         return used, wire_today
@@ -305,7 +310,7 @@ def _strict(code: str, day: dt.date, body: object) -> tuple[list[today.MinuteBar
 
 def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
          listed: bool = False, idle: Callable[[], bool] | None = None,
-         daily_enabled: bool = True) -> None:
+         daily_enabled: bool = True, redis_client: redis.Redis | None = None) -> None:
     requester = LISTED_REQUESTER if listed else REQUESTER
     priority = Priority.P2 if listed else Priority.P1
     grant_at = _listed_grant if listed else _grant
@@ -328,6 +333,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
     carry = isinstance(grant, HistoryGrant)
     day = grant.trade_date if isinstance(grant, HistoryGrant) else now.date()
     endpoint = HISTORY_ENDPOINT if carry else ENDPOINT
+    backoff_key = f"ingest:{HISTORY_REQUESTER}:backoff:{grant.licence}"
 
     def in_window(at: dt.datetime) -> bool:
         # Preserve the personal close window, including all six original calls.
@@ -421,6 +427,14 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
             return
         live = today.TodayEgress(engine, core, lease, grant.owner, grant.licence, clock)
         if carry:
+            if redis_client is None:
+                return
+            backoff = redis_client.get(backoff_key)
+            if backoff is not None:
+                if not isinstance(backoff, bytes):
+                    raise DailyHaltError("listed_history_backoff_unavailable")
+                if clock().timestamp() * 1000 < int(backoff):
+                    return
             window = history.HistoryWindow(grid[0] - dt.timedelta(seconds=59), grid[-1],
                                            grid, grid, len(grid))
             try:
@@ -428,6 +442,25 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
                     history.HistoryItem(code, window), live=live, max_calls=1,
                     before_send=reserve, wire_allowed=history_wire_allowed,
                 )
+            except egress.WireNetworkError as exc:
+                if claimed is None or type(exc) is not egress.WireNetworkError:
+                    raise
+                # This transport call has exited locally. Its provider result is still
+                # unknown, so keep the claim and its debit without blocking other codes.
+                licence_state = core.state(grant.licence)
+                # Reuse the exact core deadline, scoped to listed history on restart.
+                until = max(filter(None, (licence_state.backoff_until, licence_state.paused_until)))
+                remaining_ms = max(1, ceil((until - clock()).total_seconds() * 1000))
+                until_ms = ceil(until.timestamp() * 1000)
+                if not redis_client.set(backoff_key, until_ms, px=remaining_ms):
+                    raise DailyHaltError("listed_history_backoff_persist_failed") from None
+                with engine.begin() as conn:
+                    conn.execute(update(calls).where(
+                        calls.c.id == attempt, calls.c.requested_at == claimed,
+                        calls.c.status == "queued",
+                    ).values(status="failed", mairui_code=HISTORY_NETWORK_RESULT_UNCONFIRMED,
+                             finished_at=clock()))
+                return
             except egress.EgressDenied as exc:
                 if claimed is None or exc.code != "wire_authorization_denied":
                     raise

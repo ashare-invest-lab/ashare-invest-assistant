@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 from app.config import Settings
-from app.db.tables.licences import user_data_licences
+from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import (
     daily_bars,
     master_runs,
@@ -56,7 +56,8 @@ def case(request, monkeypatch, tmp_path):
     engine = request.getfixturevalue("isolated_pg")
     core = IngestCore(cfg=Settings().business.ingest.licences, engine=engine)
     state = SimpleNamespace(now=SATURDAY, wires=[], before=None, reply=None)
-    monkeypatch.setattr(runtime, "get_ingest_core", lambda: core)
+    state.core = core
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: state.core)
     monkeypatch.setattr(ingest, "tick_realtime_quotes", Mock())
     monkeypatch.setattr(ingest, "dt", SimpleNamespace(
         UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: state.now.astimezone(tz)),
@@ -93,6 +94,13 @@ def case(request, monkeypatch, tmp_path):
     if "AIA_TEST_REDIS_URL" not in os.environ:
         client = Mock()
         client.exists.return_value = False
+        backoffs = {}
+        client.get.side_effect = backoffs.get
+        def save_backoff(key, value, **kwargs):
+            backoffs[key] = str(value).encode()
+            return True
+
+        client.set.side_effect = save_backoff
         monkeypatch.setattr(ingest.redis.Redis, "from_url", lambda *args, **kwargs: client)
         monkeypatch.setattr(egress, "_operator_redis", lambda *args: client)
     monkeypatch.setattr(egress, "get_settings", lambda: settings)
@@ -148,6 +156,7 @@ def case(request, monkeypatch, tmp_path):
 
     state.ledger, state.engine, state.core = ledger, engine, core
     state.install, state.receipt = install, receipt
+    state.redis_client = ingest.redis.Redis.from_url(settings.redis_url)
     return state
 
 
@@ -177,11 +186,17 @@ def test_weekend_heartbeat_read_and_spend(case):
     assert len(case.read(USER, NEXT)) == 240 and case.read(OTHER, NEXT) == []
 
 
-@pytest.mark.parametrize("result", ["empty", "unknown", "revoked"])
+@pytest.mark.parametrize("result", ["empty", "unknown", "incomplete", "revoked", "upstream_103", "http_429"])
 def test_history_spent_outcomes_survive_reentry(case, result):
     def reply():
         if result == "unknown":
-            raise egress.WireNetworkError("fixture_lost_response")
+            return 0, None
+        if result == "incomplete":
+            raise egress.IncompleteResponseError()
+        if result == "upstream_103":
+            return 200, {"code": 103}
+        if result == "http_429":
+            return 429, None
         if result == "revoked":
             case.receipt.unlink()
             return 200, [dict(ROW, t=GRID[-1].isoformat())]
@@ -195,10 +210,105 @@ def test_history_spent_outcomes_survive_reentry(case, result):
     case.run()
     assert case.wires.count((history.history_path(GAP), "?st=20261204093001&et=20261204150000")) == 1
     assert len(case.read(USER, GAP)) == 239
-    expected = {"empty": ("failed", "partial_or_invalid", 200), "unknown": ("queued", None, None),
-                "revoked": ("failed", "scope_changed", 200)}
+    expected = {
+        "empty": ("failed", "partial_or_invalid", 200),
+        "unknown": ("queued", None, None),
+        "incomplete": ("queued", None, None),
+        "revoked": ("failed", "scope_changed", 200),
+        "upstream_103": ("failed", "ip_limited", 200),
+        "http_429": ("failed", "ip_limited", 429),
+    }
     row = next(row for row in case.ledger() if row.id == close._claim_id(USER, DAY, GAP))
     assert (row.status, row.mairui_code, row.http_status) == expected[result]
+    if result != "empty":
+        assert len(case.wires) == 1
+
+
+def test_history_network_exit_retains_debit_but_next_code_can_continue(case):
+    case.install(max_calls_per_licence_day=2, max_calls_total=2)
+
+    def lose_reply():
+        raise egress.WireNetworkError("uncertain_network_result")
+
+    case.reply = lose_reply
+    case.run()
+    with case.engine.connect() as conn:
+        failed = conn.execute(select(calls.c.status, calls.c.mairui_code, calls.c.http_status,
+                                     calls.c.finished_at).where(calls.c.id == close._claim_id(USER, DAY, GAP))).one()
+        assert failed[:3] == ("failed", "network_result_unconfirmed", None)
+        assert failed.finished_at == SATURDAY
+        assert conn.scalar(select(user_data_licences.c.paused_until).where(
+            user_data_licences.c.id == LICENCE,
+        )) is None
+        assert conn.scalar(select(mairui_egress_limits.c.paused_until).where(
+            mairui_egress_limits.c.scope == "provider",
+        )) is None
+
+    case.reply = None
+    until = case.core.state(LICENCE).backoff_until
+    assert until is not None
+    case.core = IngestCore(cfg=case.core.cfg, engine=case.engine)
+    case.now = SATURDAY + dt.timedelta(milliseconds=20)
+    case.run()
+    assert len(case.wires) == 1
+    case.now = until
+    case.run()
+    assert len(case.wires) == 2
+    case.now = SUNDAY
+    case.run()
+    case.run()
+    assert [path for path, _ in case.wires] == [
+        history.history_path(GAP), history.history_path(NEXT),
+    ]
+    assert len(case.read(USER, GAP)) == 239
+    assert len(case.read(USER, NEXT)) == 240
+    with case.engine.connect() as conn:
+        assert conn.execute(select(mairui_egress_limits.c.http_attempts, mairui_egress_limits.c.quota_units)
+                            .where(mairui_egress_limits.c.scope == "provider")).one() == (2, 2)
+
+
+def test_history_network_exit_with_failed_backoff_write_keeps_original_stop(case, monkeypatch):
+    case.install(max_calls_per_licence_day=2, max_calls_total=2)
+
+    def lose_reply():
+        raise egress.WireNetworkError("uncertain_network_result")
+
+    if "AIA_TEST_REDIS_URL" in os.environ:
+        redis_type = type(case.redis_client)
+        set_value = redis_type.set
+
+        def reject_backoff(client, key, *args, **kwargs):
+            if key.startswith(f"ingest:{close.HISTORY_REQUESTER}:backoff:"):
+                return False
+            return set_value(client, key, *args, **kwargs)
+
+        monkeypatch.setattr(redis_type, "set", reject_backoff)
+    else:
+        case.redis_client.set.side_effect = None
+        case.redis_client.set.return_value = False
+    case.reply = lose_reply
+    case.run()
+    case.reply = None
+    case.now = SUNDAY
+    case.run()
+    assert case.ledger() == [(close._claim_id(USER, DAY, GAP), "queued", None, None, "P2")]
+    assert len(case.wires) == 1
+
+
+def test_history_network_terminal_from_previous_run_with_expired_backoff(case):
+    case.install(max_calls_per_licence_day=2, max_calls_total=2)
+    with case.engine.begin() as conn:
+        conn.execute(calls.insert().values(
+            id=close._claim_id(USER, DAY, GAP), requested_at=SATURDAY,
+            finished_at=SATURDAY, requester=close.HISTORY_REQUESTER,
+            endpoint_key=close.HISTORY_ENDPOINT, priority="P2", licence_id=LICENCE,
+            dedup_key=DAY.isoformat(), status="failed", mairui_code="network_result_unconfirmed",
+        ))
+    case.now = SUNDAY
+    case.run()
+    case.run()
+    assert [path for path, _ in case.wires] == [history.history_path(NEXT)]
+    assert len(case.read(USER, GAP)) == 239
 
 
 def test_gates_before_paid_wire(case):
