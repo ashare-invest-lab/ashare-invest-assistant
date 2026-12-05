@@ -115,9 +115,10 @@ function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   const basis = m.basis;
   if (basis?.mode === 'intraday' && basis.scope === observation.scope && basis.eligible === observation.eligible) return null;
   const breadth = observation.breadth;
+  const title = '当日全市场批量报价';
   return (
-    <section className="panel side-panel" data-testid="market-intraday-observation" aria-label="当日全市场观察">
-      <div className="panel-head"><span className="panel-title">当日全市场观察</span></div>
+    <section className="panel side-panel" data-testid="market-intraday-observation" aria-label={title}>
+      <div className="panel-head"><span className="panel-title">{title}</span></div>
       <div className="muted small">
         {observation.scope} · 行情时点 <time dateTime={observation.data_as_of}>{fmtTime(observation.data_as_of)}</time>
       </div>
@@ -142,14 +143,16 @@ function breadthSampleCount(breadth: MarketOverview['breadth']): number | null {
 
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
+  const title = m.basis?.mode === 'close' && m.basis.source === 'mairui' ? '正式日线涨跌分布'
+    : m.basis?.mode === 'intraday' ? '盘中涨跌分布' : '涨跌分布';
   const hasUpRatio = b?.up_ratio != null;
   const sampleCount = breadthSampleCount(b);
   const hasRatios = hasUpRatio
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
   return (
-    <section className="panel side-panel" data-testid="breadth-panel">
-      <div className="panel-head"><span className="panel-title">{m.basis?.mode === 'close' ? '正式日线涨跌分布' : '涨跌分布'}</span></div>
+    <section className="panel side-panel" data-testid="breadth-panel" aria-label={title}>
+      <div className="panel-head"><span className="panel-title">{title}</span></div>
       {!b ? <div className="muted small hz-empty">涨跌家数暂不可用</div> : null}
       <div className="breadth">
         {b && hasRatios ? <div className="breadth-bar" aria-label={`上涨 ${countText(b.up)} 家，平盘 ${countText(b.flat)} 家，下跌 ${countText(b.down)} 家`}>

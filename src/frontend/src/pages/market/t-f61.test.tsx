@@ -74,17 +74,21 @@ describe.each(paths)('%s 共用市场展示', (path) => {
   it.each(cases)('%s', async (_name, body, text, partial, old, missingBasis) => {
     const { container } = mount(path, body);
     const panel = await screen.findByTestId('market-basis');
-    expect(within(panel).getByText(missingBasis ? '市场快照依据：—' : '市场快照依据')).toBeInTheDocument();
-    expect(panel).toHaveTextContent(text);
     const responseBasis = 'basis' in body ? body.basis : undefined;
+    const title = responseBasis?.mode === 'close' ? '正式日线依据'
+      : responseBasis?.mode === 'intraday' ? '盘中报价依据' : '市场快照依据';
+    expect(screen.getByRole('region', { name: title })).toBe(panel);
+    expect(within(panel).getByText(missingBasis ? `${title}：—` : title)).toBeInTheDocument();
+    expect(panel).toHaveTextContent(text);
     if (responseBasis?.eligible === null) expect(panel).toHaveTextContent('覆盖率：—');
-    if (responseBasis?.mode === 'intraday') expect(panel).toHaveTextContent('模式：intraday');
-    if (responseBasis?.mode === 'close') expect(panel).toHaveTextContent('模式：close');
+    if (responseBasis?.mode === 'intraday') expect(panel).toHaveTextContent('模式：盘中');
+    if (responseBasis?.mode === 'close') expect(panel).toHaveTextContent('模式：收盘');
     if (responseBasis) expect(panel).toHaveTextContent('统计口径：沪深股票口径');
     if (missingBasis) {
       expect(panel).toHaveTextContent('无市场快照证据');
       expect(panel).toHaveTextContent('市场快照依据：—');
       expect(panel).not.toHaveTextContent('快照编号');
+      expect(screen.queryByRole('region', { name: '当日全市场批量报价' })).not.toBeInTheDocument();
     }
     expect(!!within(panel).queryByText('部分批')).toBe(partial);
     expect(!!within(panel).queryByText('旧批')).toBe(old);
@@ -111,6 +115,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     server.use(http.get('/api/v1/market/sector-flows', () => HttpResponse.json({ kind: 'industry', taxonomy: value, trade_date: null, items: [], sources: [], data_status: value, data_as_of: null, gaps: [{ key: 'sector_flows', reason: value, message: '合成未知板块' }] })));
     mount(path, { ...base, session: value, regime: value, data_status: value, basis: { ...basis, mode: value }, gaps: [{ key: 'market.breadth', reason: value, message: '合成未知原因' }] });
     const panel = await screen.findByTestId('market-basis');
+    expect(screen.getByRole('region', { name: '市场快照依据' })).toBe(panel);
     expect(panel).toHaveTextContent('模式：未知');
     expect(screen.getByTestId('regime-panel')).toHaveTextContent('市场状态 未知');
     expect(screen.getByTestId('market-gap-note')).toHaveTextContent('未知（合成未知原因）');
@@ -146,28 +151,51 @@ describe.each(paths)('%s 共用市场展示', (path) => {
 
   it.each(['intraday', 'close'] as const)('%s 分开展示沪深主口径和沪深京观察', async (mode) => {
     const close = mode === 'close';
+    const observationData = close ? fullObservation : { ...fullObservation, data_as_of: '2026-11-02T14:31:02+08:00' };
     mount(path, {
       ...base,
+      session: close ? 'closed' : 'afternoon',
       basis: close
-        ? { ...basis, mode, eligible: 5, observed: 1, trading: 1, suspended: 1, missing: 3 }
+        ? { ...basis, mode, eligible: 5222, observed: 17, trading: 1, suspended: 1, missing: 5204 }
         : { ...basis, mode, eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 },
-      breadth: { ...base.breadth!, up: 0, down: 1, flat: 0 },
-      intraday_observation: fullObservation,
+      breadth: { ...base.breadth!, up: 0, down: 1, flat: 0, up_ratio: '0.0000', down_ratio: '1.0000' },
+      intraday_observation: observationData,
     });
     const observation = await screen.findByTestId('market-intraday-observation');
+    expect(screen.getByRole('region', { name: '当日全市场批量报价' })).toBe(observation);
+    expect(within(observation).getByText('当日全市场批量报价')).toBeVisible();
     expect(observation).toHaveTextContent('沪深京股票口径');
-    expect(observation.querySelector('time')).toHaveAttribute('datetime', fullObservation.data_as_of);
+    expect(observation.querySelector('time')).toHaveAttribute('datetime', observationData.data_as_of);
     expect(observation).toHaveTextContent('已观察 5575 / 5577 家 · 成交 5567 · 停牌 —');
     expect(observation).toHaveTextContent('上涨 2790 · 平盘 0 · 下跌 2777');
     expect(observation).toHaveTextContent('涨停 — · 跌停 —');
     const main = screen.getByTestId('market-basis');
     expect(main).toHaveTextContent('沪深股票口径');
+    expect(main).toHaveTextContent('资格池家数：5222');
     if (close) {
-      expect(main).toHaveTextContent('收盘已核实比例（含停牌）：40.0%');
-      expect(screen.getByTestId('breadth-panel')).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+      expect(screen.getByRole('region', { name: '正式日线依据' })).toBe(main);
+      expect(main).toHaveTextContent('已观察家数：17');
+      expect(main).toHaveTextContent('收盘已核实比例（含停牌）：0.3%');
+      const breadth = screen.getByRole('region', { name: '正式日线涨跌分布' });
+      expect(breadth).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+      expect(breadth).toHaveTextContent('按 1 家计算');
     } else {
+      expect(screen.getByRole('region', { name: '盘中报价依据' })).toBe(main);
+      expect(screen.getByRole('region', { name: '盘中涨跌分布' })).toBeVisible();
       expect(main).toHaveTextContent('盘中观察覆盖率：99.96%');
     }
+  });
+
+  it('缺来源的旧收盘快照保留日期和计数', async () => {
+    mount(path, { ...base, basis: { ...basis, mode: 'close', observed_date: '2026-10-30', source: null } });
+    const main = await screen.findByRole('region', { name: '市场快照依据' });
+    expect(main).toHaveTextContent('旧批');
+    expect(main).toHaveTextContent('观察日期：2026-10-30');
+    expect(main).toHaveTextContent('已观察家数：3');
+    expect(main).toHaveTextContent('资格池家数：3');
+    expect(main).toHaveTextContent('来源：—');
+    expect(screen.getByRole('region', { name: '涨跌分布' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: /正式日线|全市场批量报价/ })).not.toBeInTheDocument();
   });
 
   it('主盘中口径和观察范围一致时只显示一组', async () => {
