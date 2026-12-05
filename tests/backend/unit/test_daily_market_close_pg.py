@@ -624,6 +624,7 @@ def history_window(market_close, monkeypatch):
     w.stamp = NOW
     w.start = dt.date(2026, 11, 12)
     w.end = dt.date(2026, 11, 13)
+    w.history_days = (w.end, w.start)
     w.active = replace(w.grant, digest="a" * 64)
     w.order = w.root / "daily-bars-history-continuation.json"
     w.config = {"user_id": str(OWNER), "receipt_sha256": w.active.digest,
@@ -651,7 +652,7 @@ def history_window(market_close, monkeypatch):
         return 200, [
             {"t": str(day), "o": 8, "h": 8, "l": 8, "c": 8, "pc": 8,
              "v": 1, "a": 8, "sf": 0}
-            for day in (w.end, w.start) if start <= day <= end
+            for day in w.history_days if start <= day <= end
         ]
 
     monkeypatch.setattr(socket.socket, "connect", loopback)
@@ -728,6 +729,111 @@ def test_historical_batches_advance_without_beat_submission(history_window, monk
         w.heartbeat()
     assert history_ledger(w) == final and len(w.calls) == 3
     print(f"settled_batches={len(tags)} wire={len(w.calls)} projected=6 restart_repeats=0 zero_gap_orders=0")
+
+
+@pytest.mark.parametrize("pool_size", [16, 5224])
+def test_natural_history_plans_five_days_with_the_original_budget(
+    history_window, monkeypatch, pool_size,
+):
+    import json
+    from dataclasses import asdict
+    from time import perf_counter
+
+    from app.db.tables.market import security_listing_status_history
+    from app.ingest import daily_history_continuation as continuation
+    from sqlalchemy import event
+
+    w = history_window
+    start = dt.date(2026, 11, 23)
+    days = tuple(start + dt.timedelta(days=i) for i in range(5))
+    w.history_days = tuple(reversed(days))
+    monkeypatch.setattr("app.ingest.benchmark_close.ROOT", w.root / "index-receipts")
+    monkeypatch.setattr("app.ingest.bj_market_close.advance", lambda *a, **kw: None)
+    codes = [f"{990000 + i:06d}.SH" for i in range(pool_size // 2)]
+    codes += [f"{993000 + i:06d}.SZ" for i in range(pool_size // 2)]
+    monkeypatch.setattr(bj_offline_volume, "_SH", (*bj_offline_volume._SH, "990", "991", "992"))
+    monkeypatch.setattr(bj_offline_volume, "_SZ", (*bj_offline_volume._SZ, "993", "994", "995"))
+    with w.engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [{"date": day, "is_open": True} for day in days])
+        conn.execute(insert(securities), [
+            {"code": code, "type": "stock", "exchange": code[-2:], "name": "fictional",
+             "board": "main", "listing_status": "listed", "list_date": start}
+            for code in codes
+        ])
+        conn.execute(insert(security_listing_status_history), [
+            {"code": code, "listing_status": "listed", "valid_from": start, "reason": "exchange_list"}
+            for code in codes
+        ])
+        if pool_size > 128:
+            conn.execute(insert(daily_bars), [
+                {"code": code, "trade_date": day, "adj_type": "none", "source": "tdx_local",
+                 "open": 8, "high": 8, "low": 8, "close": 8, "volume": 100, "amount": 800}
+                for code in codes[128:] for day in days
+            ])
+    w.order.write_text(json.dumps({
+        **w.config, "start": str(start), "end": str(days[-1]), "codes": codes,
+        "batch_calls": 64, "max_calls": 128,
+    }))
+    observations = []
+    bounded_plan = continuation._bounded_plan
+
+    def observe(conn, plan):
+        sql = 0
+        missing_sql = 0
+
+        def statement(_conn, _cursor, query, *_):
+            nonlocal sql, missing_sql
+            sql += 1
+            missing_sql += "market.security_listing_status_history" in query
+
+        started = perf_counter()
+        event.listen(conn, "after_cursor_execute", statement)
+        try:
+            result = bounded_plan(conn, plan)
+        finally:
+            event.remove(conn, "after_cursor_execute", statement)
+        observations.append({
+            "sql": sql, "missing_sql": missing_sql, "seconds": round(perf_counter() - started, 4),
+            "budget_s": continuation.PLANNING_BUDGET_S, "plan": asdict(result) if result else None,
+        })
+        return result
+
+    monkeypatch.setattr(continuation, "_bounded_plan", observe)
+    w.heartbeat()
+    first = history_ledger(w)
+    print(json.dumps({
+        "pool": pool_size, "days": len(days), **observations[0],
+        "registered": len(first), "distinct": len({row.idempotency_key for row in first}),
+        "wire": len(w.calls),
+    }))
+    assert continuation.PLANNING_BUDGET_S == 5.0
+    assert len(first) == min(64, pool_size)
+    assert observations[0]["plan"]["missing"] == pool_size * len(days)
+    assert all(row.status == "pending" for row in first) and not w.calls
+    assert observations[0]["missing_sql"] == 1
+    if pool_size == 16:
+        return
+
+    first_keys = {row.idempotency_key for row in first}
+    w.heartbeat()
+    assert {row.idempotency_key for row in history_ledger(w)} == first_keys
+    assert len(observations) == 1
+    for _ in range(64):
+        w.heartbeat()
+        if len(observations) > 1:
+            break
+    final = history_ledger(w)
+    new_keys = {row.idempotency_key for row in final} - first_keys
+    print(json.dumps({
+        "second": observations[1:], "same_heartbeat_repeats": 0, "settled_first": len(w.calls),
+        "new_keys": len(new_keys), "total_keys": len({row.idempotency_key for row in final}),
+    }))
+    assert len(observations) == 2 and observations[1]["missing_sql"] == 1
+    assert observations[1]["plan"]["missing"] == (pool_size - 64) * len(days)
+    assert len(final) == 128 and len(new_keys) == 64 and len(w.calls) == 64
+    assert all(
+        row.status == ("done" if row.idempotency_key in first_keys else "pending") for row in final
+    )
 
 
 @pytest.mark.parametrize("gate", [

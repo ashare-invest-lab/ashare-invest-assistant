@@ -406,6 +406,43 @@ def test_occupied_nonpublic_key_is_preserved(local_cell, columns):
     assert tick(w) == 0 and not w.calls
 
 
+def test_schedule_preserves_per_security_listing_and_existing_coverage(market):
+    from app.db.tables.market import security_listing_status_history
+    from app.ingest.daily_bars_multiday import missing_days
+
+    w = market
+    first, last = DAYS[:2]
+    expected = {CODES[0]: {last}, CODES[1]: {first}, CODES[2]: set(),
+                CODES[3]: {first}, CODES[4]: {first}}
+    bar = {"adj_type": "none", "open": 8, "high": 8, "low": 8, "close": 8,
+           "volume": 100, "amount": 800}
+    with w.engine.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == CODES[0]).values(list_date=last))
+        conn.execute(update(securities).where(securities.c.code == CODES[4]).values(delist_date=last))
+        conn.execute(insert(security_listing_status_history).values(
+            code=CODES[1], listing_status="missing_from_list", valid_from=last, reason="missing_from_list",
+        ))
+        conn.execute(insert(daily_bars), [
+            {**bar, "code": CODES[2], "trade_date": first, "source": "mairui",
+             "source_licence_id": uuid.UUID(int=90), "is_suspended": False},
+            {**bar, "code": CODES[2], "trade_date": last, "source": "mairui",
+             "source_licence_id": w.grant.licence_id, "is_suspended": True},
+        ])
+        conn.execute(insert(daily_bars), [
+            {**bar, "code": CODES[3], "trade_date": first, "source": "tdx_local", "pre_close": None},
+            {**bar, "code": CODES[3], "trade_date": last, "source": "tdx_local", "pre_close": 8},
+        ])
+        assert {code: missing_days(conn, code, first, last) for code in CODES} == expected
+    assert queue(w, days=(first, last), codes=[*reversed(CODES), CODES[0]]) == (4, 4, 4)
+    with w.engine.connect() as conn:
+        planned = conn.execute(select(outbox.c.trade_date, pipeline_runs.c.stats)
+                               .join_from(outbox, pipeline_runs)).all()
+    assert {(stats["codes_filter"][0], day) for day, stats in planned} == {
+        (code, day) for code, days in expected.items() for day in days
+    }
+    assert not w.calls
+
+
 def test_protected_window_and_stop_hold_until_normal_send(market):
     w = market
     assert queue(w, days=DAYS[:2], codes=CODES[:2]) == (4, 2, 2)
