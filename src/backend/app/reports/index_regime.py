@@ -11,9 +11,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
-from typing import Any
 
-from sqlalchemy import Connection, Row, func, select
+from sqlalchemy import Connection, func, select
 
 from app.config import get_settings
 from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
@@ -117,27 +116,31 @@ def _audited_calendar(config_dir: Path) -> AuditedCalendar | None:
 
 
 def _calendar_available(
-    row: Row[Any],
+    *,
+    day: dt.date,
+    is_open: bool,
+    source: str | None,
+    first_seen_at: dt.datetime | None,
+    fetched_at: dt.datetime | None,
     cutoff: dt.datetime,
     audit: AuditedCalendar | None,
 ) -> dt.datetime | None:
-    if row.source in ("mairui", "reference"):
-        # Same-value refreshes only change fetched_at; a correction resets first_seen_at.
-        first = row.first_seen_at
-        if (
-            first is not None
-            and row.fetched_at is not None
-            and first <= min(row.fetched_at, cutoff)
-        ):
-            return first
+    # Same-value refreshes only change fetched_at; a correction resets first_seen_at.
     if (
-        row.source is None
-        and row.first_seen_at is None
-        and row.fetched_at is None
+        source in ("mairui", "reference")
+        and first_seen_at is not None
+        and fetched_at is not None
+        and first_seen_at <= min(fetched_at, cutoff)
+    ):
+        return first_seen_at
+    if (
+        source is None
+        and first_seen_at is None
+        and fetched_at is None
         and audit is not None
         and audit.registered_at <= cutoff
-        and audit.first <= row.date <= audit.last
-        and row.is_open == (row.date.isoformat() in audit.opens)
+        and audit.first <= day <= audit.last
+        and is_open == (day.isoformat() in audit.opens)
     ):
         return audit.registered_at
     return None
@@ -231,7 +234,15 @@ def read(
     digest = hashlib.sha256()
     available_at = received_at = calendar_day = None
     for row in rows:
-        calendar_at = _calendar_available(row, cutoff, audit)
+        calendar_at = _calendar_available(
+            day=row.date,
+            is_open=row.is_open,
+            source=row.source,
+            first_seen_at=row.first_seen_at,
+            fetched_at=row.fetched_at,
+            cutoff=cutoff,
+            audit=audit,
+        )
         if calendar_at is None:
             if row.date == day:
                 return IndexRegime(gap="日报截止前未能核实沪深300当日开市")

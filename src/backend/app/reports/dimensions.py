@@ -346,6 +346,7 @@ def collect(
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
     for key in GROUPS[dimension]:
         basis: dict[str, Any] = {}
+        unit: str | None
         amount_verified = False
         index_proof = None
         if key == INDEX_REGIME and index_signal is not None:
