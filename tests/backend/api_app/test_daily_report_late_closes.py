@@ -175,6 +175,90 @@ def test_formal_late_closes_are_an_owner_scoped_read_only_supplement(
     assert archive_hash(pg_engine) == frozen_hash
 
 
+def test_report_freezes_owned_market_close_after_network_pause(
+    pg_engine, backend, make_client, make_settings, monkeypatch,
+):
+    from app.db.tables.licences import user_data_licences
+    from app.db.tables.market import quotes_snapshot, securities, trading_calendar
+    from app.db.tables.users import users
+    from app.ingest.egress import Signal, _persist_pause
+    from app.reports.market_close import freeze
+    from app.reports.service import build
+    from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_security
+
+    close = FROZEN.replace(hour=7, minute=0, second=0)
+    request = close + dt.timedelta(minutes=30)
+    finish = request + dt.timedelta(seconds=2)
+    pause = finish + dt.timedelta(seconds=1)
+    resume = pause + dt.timedelta(minutes=3)
+    code = "999921.SH"
+    batch = uuid4()
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        peer, _ = seed_owner(conn)
+        conn.execute(users.update().values(created_at=close, reviewed_at=close))
+        conn.execute(user_data_licences.update().values(created_at=close, status_changed_at=close))
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        seed_security(conn, code, "stock")
+        conn.execute(securities.update().values(updated_at=close, master_as_of=close, list_date=DAY))
+        receipt = dict(
+            licence_id=licence, requester="market.close", requested_at=request,
+            priority="P0", endpoint_key="mairui.ssjy_all", dataset="quotes_snapshot",
+            status="done", finished_at=finish, http_status=200, symbols_count=1,
+        )
+        conn.execute(insert(ingest_request_log).values(id=batch, **receipt))
+        conn.execute(insert(quotes_snapshot).values(
+            code=code, ts=close, fetched_at=finish, batch_id=batch, price=12,
+            source="mairui", source_licence_id=licence, pct_change=1, volume=100, amount=1200,
+            payload={"endpoint": "mairui.ssjy_all", "shares_per_unit": "1"},
+        ))
+
+    state = SimpleNamespace(paused_until=None, backoff_until=resume)
+    _persist_pause(pg_engine, SimpleNamespace(state=lambda _: state), licence, owner, Signal.NETWORK, pause)
+    with pg_engine.begin() as conn:
+        assert freeze(conn, owner, DAY, resume - dt.timedelta(microseconds=1)) is None
+        assert freeze(conn, peer, DAY, FROZEN) is None
+        update_receipt = ingest_request_log.update().where(ingest_request_log.c.id == batch)
+        for dataset in (None, "daily_bars"):
+            with conn.begin_nested() as scratch:
+                conn.execute(update_receipt.values(dataset=dataset))
+                assert freeze(conn, owner, DAY, FROZEN) is None
+                scratch.rollback()
+        for dataset in ("quotes_snapshot", None):
+            with conn.begin_nested() as scratch:
+                conflict = receipt | {"dataset": dataset}
+                conn.execute(insert(ingest_request_log).values(id=uuid4(), **conflict))
+                assert freeze(conn, owner, DAY, FROZEN) is None
+                scratch.rollback()
+        with conn.begin_nested() as scratch:
+            conn.execute(insert(user_data_licence_holds).values(user_id=owner))
+            assert freeze(conn, owner, DAY, FROZEN) is None
+            scratch.rollback()
+        with conn.begin_nested() as scratch:
+            conn.execute(user_data_licences.update().where(user_data_licences.c.id == licence).values(
+                status_changed_at=pause,
+            ))
+            assert freeze(conn, owner, DAY, FROZEN) is None
+            scratch.rollback()
+        build(conn, owner, DAY, FROZEN)
+
+    digest = archive_hash(pg_engine)
+    identity = SimpleNamespace(user_id=owner)
+    app = backend.main.create_app(make_settings())
+    monkeypatch.setitem(app.dependency_overrides, deps.current_auth, lambda: identity)
+    monkeypatch.setitem(app.dependency_overrides, deps.get_engine, lambda: pg_engine)
+    client = make_client(app=app)
+    url = f"/api/v1/daily-reports/{DAY}"
+    response = client.get(url)
+    assert response.status_code == 200, response.text
+    market = response.json()["market"]
+    assert market["summary"]
+    assert market["basis"]["observed"] == 1
+    identity.user_id = peer
+    assert client.get(url).status_code == 404
+    assert archive_hash(pg_engine) == digest
+
+
 def test_late_market_close_uses_the_historical_requested_pool(
     pg_engine, backend, make_client, make_settings, monkeypatch,
 ):
