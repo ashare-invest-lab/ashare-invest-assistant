@@ -18,11 +18,16 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
-from sqlalchemy import Connection, Engine, delete, insert, select, update
+from sqlalchemy import Connection, Engine, delete, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.bj_offline_volume import _trade_date
-from app.db.tables.market import raw_payloads, securities, trading_calendar
+from app.db.tables.market import (
+    index_daily_bar_versions,
+    raw_payloads,
+    securities,
+    trading_calendar,
+)
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_lists, egress
 from app.ingest.core import IngestCore
@@ -324,6 +329,7 @@ class IndexCollector:
             for code in codes:
                 if code not in names or code not in found:
                     continue
+                self._observe_projection(code)
                 packet = self._get(
                     today, count_send, code=code, query=history_query(window.start, window.end),
                     one_off=window.kind == "history",
@@ -343,15 +349,17 @@ class IndexCollector:
                         .where(raw_payloads.c.id == packet.id)
                         .with_for_update()
                     )
-                    if status == "projected":
-                        continue
-                    new_revisions, new_projected = upsert_index_daily_bars(
-                        conn, bars, code=code, licence_id=self.licence_id,
-                        receipt_id=packet.id, seen_at=packet.at,
-                    )
-                    conn.execute(update(raw_payloads).where(
-                        raw_payloads.c.id == packet.id
-                    ).values(status="projected"))
+                    new_revisions = new_projected = 0
+                    if status != "projected":
+                        new_revisions, new_projected = upsert_index_daily_bars(
+                            conn, bars, code=code, licence_id=self.licence_id,
+                            receipt_id=packet.id, seen_at=packet.at,
+                        )
+                        conn.execute(update(raw_payloads).where(
+                            raw_payloads.c.id == packet.id
+                        ).values(status="projected"))
+                if new_revisions or status == "projected":
+                    self._observe_projection(code, packet.id)
                 projected += new_projected
                 revisions += new_revisions
         except egress.EgressDenied as exc:
@@ -364,6 +372,30 @@ class IndexCollector:
         except _BatchStoppedError as exc:
             issues.append(str(exc))
         return IndexBatch(wire_calls, projected, revisions, tuple(dict.fromkeys(issues)))
+
+    def _observe_projection(self, code: str, receipt_id: uuid.UUID | None = None) -> None:
+        """Record only projections visible in a separate, later database transaction."""
+        raw = raw_payloads.c
+        version = index_daily_bar_versions.c
+        matching_version = select(version.raw_payload_id).where(
+            version.code == code,
+            version.licence_id == self.licence_id,
+            version.raw_payload_id == raw.id,
+            version.seen_at == raw.fetched_at,
+        ).exists()
+        receipt = update(raw_payloads).where(
+            raw.endpoint == HISTORY_PATH,
+            raw.status == "projected",
+            raw.index_projected_at.is_(None),
+            raw.fetched_at <= func.clock_timestamp(),
+            matching_version,
+        )
+        if receipt_id is not None:
+            receipt = receipt.where(raw.id == receipt_id)
+        # The scoped pass on entry also recovers legacy or interrupted projections
+        # from their committed receipts without another upstream request.
+        with self.engine.begin() as conn:
+            conn.execute(receipt.values(index_projected_at=func.clock_timestamp()))
 
     def _directory_receipt(self, now: dt.datetime, codes: tuple[str, ...]) -> _Receipt | None:
         """Reuse a verified directory, including older receipts from the same licence."""
