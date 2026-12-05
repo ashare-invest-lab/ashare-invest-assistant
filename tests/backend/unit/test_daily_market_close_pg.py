@@ -3,6 +3,7 @@
 import datetime as dt
 import uuid
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +22,7 @@ from app.ingest import daily_lists
 from app.ingest import daily_market_close as close
 from app.marketdata import daily_bars_outbox
 from app.workers import ingest, jobs
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select, text, update
 
 from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
@@ -609,3 +610,475 @@ def test_restart_after_wire_without_response_never_resends(market_close, monkeyp
     for _ in range(3):
         w.heartbeat()
     assert len(wires) == 1
+
+
+@pytest.fixture
+def history_window(market_close, monkeypatch):
+    import json
+    import socket
+    from functools import partial
+
+    from app.ingest import egress
+
+    w = market_close
+    w.stamp = NOW
+    w.start = dt.date(2026, 11, 12)
+    w.end = dt.date(2026, 11, 13)
+    w.active = replace(w.grant, digest="a" * 64)
+    w.order = w.root / "daily-bars-history-continuation.json"
+    w.config = {"user_id": str(OWNER), "receipt_sha256": w.active.digest,
+                "start": str(w.start), "end": str(w.end), "codes": CODES[:3],
+                "not_before": NOW.replace(hour=8).isoformat(),
+                "expires_at": NOW.replace(hour=23).isoformat(),
+                "batch_calls": 2, "max_calls": 3}
+    w.order.write_text(json.dumps(w.config), encoding="utf-8")
+    monkeypatch.setattr(fetcher, "AUTHORIZATION", w.root / "daily-bars.json")
+    monkeypatch.setattr(fetcher, "_receipt_permission_ok", lambda path: path == w.order)
+    with w.engine.begin() as c:
+        c.execute(update(securities).values(list_date=w.start))
+        c.execute(insert(trading_calendar).values(date=w.start, is_open=True))
+    connect = socket.socket.connect
+
+    def loopback(sock, address):
+        if isinstance(address, tuple):
+            assert address[0] in ("127.0.0.1", "::1")
+        return connect(sock, address)
+
+    def wire(path, _value, query, *, decimal):
+        assert decimal and path.endswith("/d/n/")
+        start, end = (dt.date.fromisoformat(part.split("=")[1]) for part in query[1:].split("&"))
+        w.calls.append((path, start, end))
+        return 200, [
+            {"t": str(day), "o": 8, "h": 8, "l": 8, "c": 8, "pc": 8,
+             "v": 1, "a": 8, "sf": 0}
+            for day in (w.end, w.start) if start <= day <= end
+        ]
+
+    monkeypatch.setattr(socket.socket, "connect", loopback)
+    monkeypatch.setattr(egress, "mairui_get", partial(egress.mairui_get.func, transport=wire))
+    return w
+
+
+def history_ledger(w):
+    with w.engine.connect() as c:
+        return c.execute(
+            select(outbox.c.idempotency_key, outbox.c.status, pipeline_runs.c.stats)
+            .join_from(outbox, pipeline_runs).where(outbox.c.batch_kind == "backfill")
+            .order_by(outbox.c.idempotency_key)
+        ).all()
+
+
+def history_progress(w):
+    with w.engine.connect() as c:
+        return c.execute(select(pipeline_runs.c.status, pipeline_runs.c.error, pipeline_runs.c.stats)
+                         .where(pipeline_runs.c.step == "daily_bars.history_continuation")).one()
+
+
+def history_publish_busy(w):
+    original = Path(__file__).parents[1] / "golden/daily_history_publish_busy.sql"
+    # Drop only the psql client directive. The transaction and release query are unchanged.
+    query = original.read_bytes().decode().removeprefix("\\set ON_ERROR_STOP on\n")
+    with (
+        w.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as c,
+        c.connection.cursor() as cursor,
+    ):
+        cursor.execute(query)
+        assert cursor.nextset()
+        busy = cursor.fetchone()
+        assert cursor.nextset()  # ROLLBACK from the original release proof.
+        return busy
+
+
+def restart_history_worker(w, monkeypatch):
+    from app.ingest import runtime
+    from app.ingest.core import IngestCore
+
+    w.engine.dispose()
+    new_core = IngestCore(w.rates, engine=w.engine)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: new_core)
+
+
+def test_historical_batches_advance_without_beat_submission(history_window, monkeypatch):
+    w = history_window
+    w.heartbeat()
+    first = history_ledger(w)
+    print(f"initial_heartbeat: registered={len(first)} wire={len(w.calls)}")
+    assert len(first) == 2 and all(row.status == "pending" for row in first)
+    assert not w.calls and w.client.llen(jobs.QUEUE_KEY) == 0
+
+    w.heartbeat()
+    restart_history_worker(w, monkeypatch)
+    for _ in range(8):
+        w.heartbeat()
+    final = history_ledger(w)
+    calls = [(fetcher.history_path(code), w.start, w.end) for code in CODES[:3]]
+    assert sorted(w.calls) == sorted(calls)
+    assert len(final) == 3 and all(row.status == "done" for row in final)
+    progress = history_progress(w)
+    assert (progress.status, progress.stats["batches"], progress.stats["missing"]) == ("ok", 2, 0)
+    assert all((row.stats["reserved"], row.stats["settled"], row.stats["missing"]) == (1, 1, 0)
+               for row in final)
+    tags = {row.stats["call_cap"]["tag"] for row in final}
+    assert sorted(sum(row.stats["call_cap"]["tag"] == tag for row in final) for tag in tags) == [1, 2]
+    with w.engine.connect() as c:
+        assert set(c.execute(select(daily_bars.c.code, daily_bars.c.trade_date))) == {
+            (code, day) for code in CODES[:3] for day in (w.start, w.end)
+        }
+    for _ in range(3):
+        w.heartbeat()
+    assert history_ledger(w) == final and len(w.calls) == 3
+    print(f"settled_batches={len(tags)} wire={len(w.calls)} projected=6 restart_repeats=0 zero_gap_orders=0")
+
+
+@pytest.mark.parametrize("gate", [
+    "no_order", "untrusted_order", "wrong_receipt", "expired_grant", "too_many", "other_market",
+    "same_day", "not_started", "expired_order", "naive_order", "stop", "halt", "paused",
+    "protected_slot", "latest_start",
+])
+def test_history_worker_admission_keeps_existing_gates(history_window, monkeypatch, gate):
+    import json
+
+    w = history_window
+    if gate == "no_order":
+        w.order.unlink()
+    elif gate == "untrusted_order":
+        monkeypatch.setattr(fetcher, "_receipt_permission_ok", lambda _: False)
+    elif gate == "wrong_receipt":
+        w.active = replace(w.active, digest="f" * 64)
+    elif gate == "expired_grant":
+        w.active = replace(w.active, end=w.stamp)
+    elif gate == "too_many":
+        w.order.write_text(json.dumps({**w.config, "batch_calls": 501}))
+    elif gate == "other_market":
+        w.order.write_text(json.dumps({**w.config, "codes": ["999991.BJ"]}))
+    elif gate == "same_day":
+        w.order.write_text(json.dumps({**w.config, "end": str(w.day)}))
+    elif gate == "not_started":
+        future = w.stamp + dt.timedelta(hours=1)
+        w.order.write_text(json.dumps({**w.config, "not_before": future.isoformat()}))
+    elif gate == "expired_order":
+        w.order.write_text(json.dumps({**w.config, "expires_at": w.stamp.isoformat()}))
+    elif gate == "naive_order":
+        naive = w.stamp.replace(tzinfo=None)
+        w.order.write_text(json.dumps({**w.config, "expires_at": naive.isoformat()}))
+    elif gate == "stop":
+        w.stop.touch()
+    elif gate == "halt":
+        w.halt.touch()
+    elif gate == "paused":
+        w.client.set(w.settings.ingest_paused_key, 1)
+    elif gate == "protected_slot":
+        w.stamp = w.stamp.replace(hour=17, minute=20)
+    else:
+        w.stamp = w.stamp.replace(hour=22, minute=45)
+    try:
+        w.heartbeat()
+        assert not history_ledger(w) and not w.calls
+        with w.engine.connect() as c:
+            assert c.scalar(select(pipeline_runs.c.id).where(
+                pipeline_runs.c.step == "daily_bars.history_continuation"
+            )) is None
+    finally:
+        if gate == "paused":
+            w.client.delete(w.settings.ingest_paused_key)
+
+
+def test_history_authorized_budget_stops_with_gaps(history_window, monkeypatch):
+    import json
+
+    w = history_window
+    w.order.write_text(json.dumps({**w.config, "max_calls": 2}))
+    for _ in range(5):
+        w.heartbeat()
+    progress = history_progress(w)
+    assert (progress.status, progress.error) == ("partial", "daily_bars_history_budget_exhausted")
+    assert (progress.stats["registered"], progress.stats["missing"]) == (2, 2)
+    saved = history_ledger(w)
+    assert len(saved) == len(w.calls) == 2
+    restart_history_worker(w, monkeypatch)
+    w.order.write_text(json.dumps(w.config))
+    w.heartbeat()
+    assert history_ledger(w) == saved and len(w.calls) == 2
+
+
+def test_history_restart_keeps_inflight_unknown_page_and_original_key(history_window, monkeypatch):
+    from functools import partial
+
+    from app.ingest import egress
+
+    w = history_window
+    w.heartbeat()
+    wires = []
+
+    def interrupt(path, _value, _query, *, decimal):
+        assert decimal
+        wires.append(path)
+        raise SystemExit("synthetic loss after transport entry")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(egress, "mairui_get", partial(egress.mairui_get.func, transport=interrupt))
+        with pytest.raises(SystemExit):
+            w.heartbeat()
+    before = history_ledger(w)
+    reserved = next(row for row in before if row.stats.get("reserved") == 1)
+    restart_history_worker(w, monkeypatch)
+    for _ in range(4):
+        w.heartbeat()
+    after = history_ledger(w)
+    same = next(row for row in after if row.idempotency_key == reserved.idempotency_key)
+    assert len(wires) == 1 and not w.calls and len(after) == len(before) == 2
+    assert (same.status, same.stats["reserved"], same.stats["settled"]) == ("halted", 1, 0)
+    assert same.stats["plan"] == reserved.stats["plan"]
+    print("restart_unknown: old_page_calls=1 repeated_calls=0 reserved=1 settled=0")
+
+
+def seed_protected_history_attempt(w):
+    from app.ingest.daily_bars_multiday import MultidayBatch, schedule
+
+    with w.engine.begin() as c:
+        # Model an old terminal attempt after the existing outbox approved other pages to run.
+        approved = schedule(c, owner=OWNER, codes=CODES[:1], start=w.start, end=w.end,
+                            batch=MultidayBatch("EARLIER", 1), now=w.stamp, apply=True,
+                            grant_reader=lambda _: w.active)
+        assert approved.enqueued == 1
+        run_id, stats = c.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats)).one()
+        c.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
+            status="failed", error="daily_bars_network", finished_at=w.stamp,
+            stats={**stats, "plan": [[CODES[0], str(w.start), str(w.end)]],
+                   "reserved": 1, "settled": 0},
+        ))
+        c.execute(update(outbox).values(status="failed", error_code="daily_bars_network",
+                                        attempted_at=w.stamp, finished_at=w.stamp))
+    old, = history_ledger(w)
+    return old
+
+
+def test_history_advances_disjoint_pages_after_a_protected_attempt(history_window):
+    w = history_window
+    old = seed_protected_history_attempt(w)
+    for _ in range(8):
+        w.heartbeat()
+    saved = history_ledger(w)
+    assert len(saved) == 3 and old in saved
+    assert sorted(w.calls) == [
+        (fetcher.history_path(code), w.start, w.end) for code in CODES[1:3]
+    ]
+    assert all(row.status == "done" for row in saved if row != old)
+    print("protected_old_unchanged=1 historical_calls_for_old=0 independent_pages_settled=2")
+
+
+@pytest.mark.parametrize("had_active_batch", [False, True])
+def test_history_protected_gap_waits_without_full_pool_scan(history_window, monkeypatch,
+                                                           had_active_batch):
+    import json
+
+    from app.ingest import daily_bars_multiday
+
+    w = history_window
+    if not had_active_batch:
+        w.order.write_text(json.dumps({**w.config, "codes": CODES[:2]}))
+        with w.engine.begin() as c:
+            c.execute(update(securities).where(securities.c.code == CODES[1]).values(list_date=w.day))
+    old = seed_protected_history_attempt(w)
+    schedule = daily_bars_multiday.schedule
+    scans = []
+
+    def observed_schedule(*a, **kw):
+        result = schedule(*a, **kw)
+        scans.append(result)
+        return result
+
+    monkeypatch.setattr(daily_bars_multiday, "schedule", observed_schedule)
+    for _ in range(5):
+        w.heartbeat()
+    before = len(scans)
+    saved = history_ledger(w)
+    restart_history_worker(w, monkeypatch)
+    for _ in range(4):
+        w.heartbeat()
+    with w.engine.connect() as c:
+        busy = c.scalars(select(pipeline_runs.c.id).where(
+            pipeline_runs.c.kind == "daily_batch", pipeline_runs.c.status == "running",
+        )).all()
+    print(f"protected_wait: prior_batch={had_active_batch} repeated_scans={len(scans) - before} "
+          f"active_parents={len(busy)} missing={scans[-1].missing} protected={scans[-1].protected}")
+    assert len(scans) == before and not busy
+    state = history_progress(w)
+    assert (state.status, state.error) == ("partial", "daily_bars_history_protected_gaps")
+    assert (state.stats["missing"], state.stats["protected"]) == (2, 2)
+    assert state.stats["registered"] == (2 if had_active_batch else 0)
+    assert history_ledger(w) == saved and old in saved
+
+    w.stamp = dt.datetime.fromisoformat(state.stats["recheck_at"])
+    w.heartbeat()
+    assert len(scans) == before + 1
+    new_check = dt.datetime.fromisoformat(history_progress(w).stats["recheck_at"])
+    assert w.stamp < new_check and new_check - w.stamp <= dt.timedelta(minutes=30)
+    w.heartbeat()
+    assert len(scans) == before + 1 and history_ledger(w) == saved
+
+    with w.engine.begin() as c:
+        c.execute(insert(daily_bars), [
+            {"code": CODES[0], "trade_date": day, "adj_type": "none", "open": 8, "high": 8, "low": 8,
+             "close": 8, "volume": 100, "amount": 800, "source": "mairui", "fetched_at": w.stamp,
+             "source_licence_id": w.active.licence_id, "is_suspended": False}
+            for day in (w.start, w.end)
+        ])
+        if not had_active_batch:
+            c.execute(update(securities).where(securities.c.code == CODES[1])
+                      .values(list_date=w.start))
+    w.stamp = new_check
+    w.heartbeat()
+    assert len(scans) == before + 2 and old in history_ledger(w)
+    if not had_active_batch:
+        pending = history_progress(w)
+        assert (pending.status, pending.error) == ("partial", "daily_bars_history_batch_registered")
+        assert len(history_ledger(w)) == 2 and history_publish_busy(w)[0] == 1
+        w.heartbeat()
+        assert history_progress(w).stats["registered"] == 1
+    final = history_progress(w)
+    assert final.status == "ok" and final.stats["missing"] == final.stats["protected"] == 0
+    assert old in history_ledger(w) and len(w.calls) == (2 if had_active_batch else 1)
+
+
+@pytest.mark.parametrize("slow", ["many_steps", "single_statement"])
+def test_history_slow_planning_rolls_back_and_can_retry(history_window, monkeypatch, slow):
+    from app.ingest import daily_bars_multiday, daily_history_continuation
+
+    w = history_window
+    schedule = daily_bars_multiday.schedule
+    ticks = [0.0]
+    entered = []
+
+    def slow_schedule(conn, *a, **kw):
+        result = schedule(conn, *a, **kw)
+        entered.append(result.enqueued)
+        if slow == "many_steps":
+            ticks[0] = 7.0
+        else:
+            conn.execute(text("SELECT pg_sleep(0.6)"))
+        return result
+
+    with monkeypatch.context() as fault:
+        fault.setattr(daily_bars_multiday, "schedule", slow_schedule)
+        fault.setattr(daily_history_continuation, "monotonic", lambda: ticks[0], raising=False)
+        if slow == "single_statement":
+            fault.setattr(daily_history_continuation, "PLANNING_BUDGET_S", 0.5, raising=False)
+        w.heartbeat()
+    print(f"slow_plan: {slow} staged={entered} committed={len(history_ledger(w))}")
+    assert entered == [2] and not history_ledger(w) and not w.calls
+    w.heartbeat()
+    assert len(history_ledger(w)) == 2
+
+
+@pytest.mark.parametrize("time_of_day", [dt.time(14, 58), dt.time(9, 29, 55)])
+def test_history_planner_does_not_scan_at_live_slot(history_window, monkeypatch, time_of_day):
+    import time
+
+    from app.ingest import daily_bars_multiday
+
+    w = history_window
+    w.stamp = dt.datetime.combine(w.day, time_of_day, w.stamp.tzinfo)
+    w.settings = w.settings.model_copy(update={"realtime_quotes_source": "mairui"})
+    monkeypatch.setattr(ingest, "time", SimpleNamespace(time=lambda: w.stamp.timestamp(),
+                                                        monotonic=time.monotonic))
+    # The existing resident test clock replaces datetime; keep the real fromtimestamp method.
+    monkeypatch.setattr(ingest.dt.datetime, "fromtimestamp", dt.datetime.fromtimestamp, raising=False)
+    scans = []
+    with monkeypatch.context() as watch:
+        watch.setattr(daily_bars_multiday, "schedule", lambda *a, **kw: scans.append(1))
+        w.heartbeat()
+    assert not scans and not w.calls and not history_ledger(w)
+
+
+def test_history_withdrawal_stops_next_registration(history_window):
+    w = history_window
+    w.heartbeat()
+    first = history_ledger(w)
+    assert len(first) == 2
+    w.order.unlink()
+    w.heartbeat()
+    busy_with_pending_page = history_publish_busy(w)
+    assert busy_with_pending_page[0] == 1
+    for _ in range(5):
+        w.heartbeat()
+    settled = history_ledger(w)
+    assert len(settled) == len(w.calls) == 2
+    assert {row.idempotency_key for row in settled} == {row.idempotency_key for row in first}
+    assert all(row.status == "done" for row in settled)
+    finished = history_progress(w)
+    assert (finished.status, finished.error) == ("partial", "daily_bars_history_batch_registered")
+    assert (
+        finished.stats["registered"], finished.stats["batches"], finished.stats["max_calls"],
+    ) == (2, 1, 3)
+    settled_busy = history_publish_busy(w)
+    print(f"withdrawn: before={busy_with_pending_page} after={settled_busy} registered=2 settled=2")
+    assert settled_busy == (0, 0, 0, 0, 0, 0)
+
+
+def test_history_holiday_with_complete_coverage_stops_without_registration(history_window):
+    import json
+
+    w = history_window
+    holidays = (w.end + dt.timedelta(days=1), w.end + dt.timedelta(days=2))
+    first_open = holidays[-1] + dt.timedelta(days=1)
+    w.stamp = dt.datetime.combine(first_open, NOW.time(), NOW.tzinfo)
+    w.active = replace(w.active, start=w.stamp - dt.timedelta(days=1),
+                       end=w.stamp + dt.timedelta(days=1))
+    w.order.write_text(json.dumps({
+        **w.config, "end": str(holidays[-1]), "not_before": w.active.start.isoformat(),
+        "expires_at": w.active.end.isoformat(),
+    }))
+    with w.engine.begin() as c:
+        c.execute(insert(trading_calendar), [{"date": day, "is_open": False} for day in holidays])
+        c.execute(insert(daily_bars), [
+            {"code": code, "trade_date": day, "adj_type": "none", "open": 8, "high": 8, "low": 8,
+             "close": 8, "volume": 100, "amount": 800, "source": "mairui", "fetched_at": w.stamp,
+             "source_licence_id": w.active.licence_id, "is_suspended": False}
+            for code in CODES[:3] for day in (w.start, w.end)
+        ])
+    for _ in range(4):
+        w.heartbeat()
+    progress = history_progress(w)
+    assert progress.status == "ok"
+    assert progress.stats["missing"] == progress.stats["registered"] == 0
+    assert not history_ledger(w) and not w.calls
+    print("holiday_resume_existing_coverage=6 missing=0 registered=0 wire=0")
+
+
+@pytest.mark.parametrize("change", ["expires", "withdraws", "old_receipt_withdraws"])
+def test_history_authorization_change_during_planning_rolls_back(history_window, monkeypatch, change):
+    import json
+
+    from app.ingest import daily_bars_multiday
+
+    w = history_window
+    deadline = w.stamp + dt.timedelta(seconds=1)
+    w.order.write_text(json.dumps({**w.config, "expires_at": deadline.isoformat()}))
+    schedule = daily_bars_multiday.schedule
+    planned = []
+
+    def plan_then_change(*a, **kw):
+        result = schedule(*a, **kw)
+        planned.append(result.enqueued)
+        if change == "expires":
+            w.stamp = deadline
+        elif change == "withdraws":
+            w.order.unlink()
+        else:
+            w.active = None
+        return result
+
+    monkeypatch.setattr(daily_bars_multiday, "schedule", plan_then_change)
+    w.heartbeat()
+    assert planned == [2] and not history_ledger(w) and not w.calls
+
+
+@pytest.mark.parametrize("raw", [b"[", b" " * 131073, b"[]", b"{}"])
+def test_history_order_rejects_unusable_contents(tmp_path, monkeypatch, raw):
+    from app.ingest.daily_history_continuation import _read_order
+
+    order = tmp_path / "order.json"
+    order.write_bytes(raw)
+    monkeypatch.setattr(fetcher, "_receipt_permission_ok", lambda _: True)
+    assert _read_order(order) is None
