@@ -795,3 +795,37 @@ def test_repeated_confirmed_limits_observe_original_escalation(market, monkeypat
     assert tick(w) == 1 and tick(w) == 0
     assert len(w.calls) == len({r[0] for r in w.calls}) == len(codes)
     assert saved(w) == {(w.calls[-1][0], DAYS[0])}
+
+
+@pytest.mark.parametrize("contradiction", [
+    "unsettled", "mixed_response", "two_wires", "invalid_recognition_time",
+])
+def test_confirmed_limit_requires_consistent_settlement_and_one_wire(
+    market, monkeypatch, contradiction,
+):
+    w = market
+    use_first_responses(w, monkeypatch, [(200, {"code": 103})])
+    assert queue(w, codes=CODES[:2], days=DAYS[:2], cap=2) == (4, 2, 2)
+    assert tick(w) == 1 and len(w.calls) == 1
+    with w.engine.begin() as conn:
+        run_id, stats = conn.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats)
+                                     .where(pipeline_runs.c.error == "daily_bars_ip_limited")).one()
+        if contradiction == "two_wires":
+            wire = dict(conn.execute(select(ingest_request_log).where(
+                ingest_request_log.c.endpoint_key == "daily_bars.history"
+            )).mappings().one())
+            key = wire["dedup_key"].rsplit(":", 1)[0] + ":" + str(uuid.uuid4())
+            wire.update(dedup_key=key, id=uuid.uuid5(uuid.NAMESPACE_URL, key))
+            conn.execute(insert(ingest_request_log).values(**wire))
+        else:
+            if contradiction == "unsettled":
+                stats["settled"] = 0
+            elif contradiction == "mixed_response":
+                stats["response"]["network_result"] = "uncertain_network_result"
+            else:
+                stats["response"]["recognized_at"] = "invalid"
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(stats=stats))
+        w.stamp = conn.scalar(select(licences.c.paused_until))
+    assert tick(w) == 1 and tick(w) == 0
+    assert len(w.calls) == 1 and not saved(w)
+    assert any(r.error_code == "daily_bars_multiday_tag_stopped" for r in ledger(w))
