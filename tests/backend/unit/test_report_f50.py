@@ -275,7 +275,7 @@ def test_f50_in_frozen_report(index_db, monkeypatch, tmp_path):
             conn, received_at, index_fixture.payload(DAY, Decimal(1)), licence_id=licence,
         )
         assert upsert_index_daily_bars(
-            conn, [index_fixture.bar(BENCHMARK, Decimal(1))], code=BENCHMARK,
+            conn, [index_fixture.bar(BENCHMARK, Decimal(1), DAY)], code=BENCHMARK,
             licence_id=licence, receipt_id=correction, seen_at=received_at,
         ) == (1, 1)
         set_historical_visibility(conn, correction, CUTOFF + dt.timedelta(seconds=1))
