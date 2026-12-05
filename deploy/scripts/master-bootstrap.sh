@@ -6,6 +6,7 @@
 #   master-bootstrap.sh --rebuild-search-terms                 # 默认 dry-run：只说明将把该开关传给 CLI，不联网、不写库
 #   master-bootstrap.sh --run --confirm-network-fetch --rebuild-search-terms
 #        在首次导入合并来源后显式重建检索词条（后端 app.cli master-bootstrap --rebuild-search-terms，默认关闭）
+#   master-bootstrap.sh --deliver-rosters --confirm-network-fetch  # 运维时钟触发日常公开原件投递
 # --check 退出码：0 = 不需要（已有 status='ok' 的 master_runs）；10 = 需要；3 = 未就绪（表不存在 / CLI 未交付）；其余 = 出错。
 # --run：先做 --check；不需要就直接成功退出；需要才用 opt-in profile 跑 master-bootstrap 服务
 #        （compose.sh --profile master-bootstrap run --rm --no-deps -T，不启动 ingest、不走 worker），
@@ -24,11 +25,12 @@ log() { echo "master-bootstrap: $*" >&2; }
 mode=""; confirm=0; rebuild_terms=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --check) [ -z "$mode" ] || die "--check 与 --run 只能选一个"; mode=check; shift ;;
-    --run) [ -z "$mode" ] || die "--check 与 --run 只能选一个"; mode=run; shift ;;
+    --check) [ -z "$mode" ] || die "只能选择一个模式"; mode=check; shift ;;
+    --run) [ -z "$mode" ] || die "只能选择一个模式"; mode=run; shift ;;
+    --deliver-rosters) [ -z "$mode" ] || die "只能选择一个模式"; mode=deliver; shift ;;
     --confirm-network-fetch) confirm=1; shift ;;
     --rebuild-search-terms) rebuild_terms=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) die "未知参数：$1" ;;
   esac
 done
@@ -39,7 +41,7 @@ if [ -z "$mode" ]; then
     log "后端入口：python -m app.cli master-bootstrap --rebuild-search-terms（默认关闭；只在显式开关下重建词条，不另启外呼）"
     exit 0
   fi
-  die "用法：master-bootstrap.sh --check | --run --confirm-network-fetch [--rebuild-search-terms] | --rebuild-search-terms"
+  die "用法：master-bootstrap.sh --check | --run --confirm-network-fetch [--rebuild-search-terms] | --deliver-rosters --confirm-network-fetch | --rebuild-search-terms"
 fi
 
 # 统一入口（测试可替换 COMPOSE）
@@ -79,17 +81,26 @@ if [ "$mode" = check ]; then
   rc=0; check || rc=$?; exit "$rc"
 fi
 
-# --run
-if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
-  die "CI 环境下拒绝执行首次导入（要联网拉交易所名单，只能由运维手动执行）" 4
+if [ "$mode" = deliver ] && [ "$rebuild_terms" = 1 ]; then
+  die "--deliver-rosters 不支持重建检索词条"
 fi
-[ "$confirm" = 1 ] || die "首次导入要联网拉交易所公开名单：确认后加 --confirm-network-fetch 再运行" 4
+
+if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
+  die "CI 环境下拒绝联网取交易所名单" 4
+fi
+[ "$confirm" = 1 ] || die "联网拉交易所公开名单：确认后加 --confirm-network-fetch 再运行" 4
 
 lock_dir="${XDG_RUNTIME_DIR:-/tmp}"
 project="$(cmp --get COMPOSE_PROJECT_NAME 2>/dev/null || echo default)"
 [[ "$project" =~ ^[A-Za-z0-9_-]+$ ]] || project=default
 exec 9>"$lock_dir/aia-master-bootstrap-$project.lock"
 flock -n 9 || die "另一个 master-bootstrap 正在运行（项目 $project）" 5
+
+if [ "$mode" = deliver ]; then
+  cmp --profile master-bootstrap run --rm --no-deps -T master-bootstrap \
+    python -m app.cli.official_roster_delivery --confirm-network-fetch
+  exit $?
+fi
 
 rc=0; check || rc=$?
 case "$rc" in
