@@ -23,9 +23,11 @@ from app.db.tables.market import (
     security_listing_status_history,
     trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.ingest.daily_bars_503 import cleared_503_parent
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, backfill_start_blocked
+from app.ingest.daily_bars_routine import ITEMS
 from app.marketdata.daily_finality import FINAL_AFTER
 from app.marketdata.local_daily_reference import replaceable_local_day
 
@@ -244,7 +246,8 @@ def schedule(
             missing_count, 0, 0, 0,
             "daily_bars_503_already_registered" if missing_count else None, missing_count, 0,
         )
-    available = allowance(conn, batch, scope)
+    binding = (owner, grant.licence_id, grant.receipt_id, grant.digest)
+    available = allowance(conn, batch, scope, binding)
     # One history lookup per session, independent of the number of symbols.
     excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now)
                 for d in days}
@@ -280,19 +283,113 @@ def schedule(
     return Schedule(cells, pages, enqueued, available, issue, skipped, len(uncertain))
 
 
-def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
+def _page_key(item: RowMapping, code: str, days: Sequence[dt.date], batch: MultidayBatch) -> str:
+    from app.marketdata.daily_bars_outbox import codes_key
+
+    local = item["created_at"].astimezone(BEIJING)
+    return (f"{item['user_id']}:{item['trade_date']}:{len(days)}:backfill:0{codes_key([code])}"
+            f":universe=multiday_history:d={local:%Y%m%d}:md={item['stats']['multiday']}"
+            f":limit={batch.max_calls}:call_cap={batch.tag}")
+
+
+def exact_unknown_wire(conn: Connection, item: RowMapping, page: tuple[str, ...]) -> bool:
+    """Only the single unsuccessful physical request for this ordinary history intent qualifies."""
+    stats = item["stats"]
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}", stats["multiday"])
+        or stats.get("codes_filter") != [page[0]] or stats.get("plan") != [list(page)]
+        or stats.get("transport_evidence_write_failed") or stats.get("recovery_hard_halt")
+        or type(stats.get("reserved")) is not int or stats["reserved"] != 1
+        or type(stats.get("settled")) is not int or stats["settled"] != 0
+    ):
+        return False
+    r = ingest_request_log.c
+    prefix = f"transport:{item['id']}:"
+    wires = conn.execute(select(r.id, r.dedup_key, r.licence_id, r.requester, r.priority,
+                                r.dataset, r.endpoint_key, r.symbols_count, r.status,
+                                r.http_status, r.mairui_code, r.requested_at, r.finished_at).where(
+        r.requested_at >= item["created_at"], r.dedup_key.startswith(prefix, autoescape=True),
+    ).limit(2)).all()
+    if len(wires) != 1:
+        return False
+    wire, = wires
+    expected = prefix + ":".join(page) + ":"
+    return (
+        wire.dedup_key.startswith(expected)
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                         wire.dedup_key[len(expected):]) is not None
+        and wire.id == uuid.uuid5(uuid.NAMESPACE_URL, wire.dedup_key)
+        and wire.licence_id == item["source_licence_id"] and wire.requester == "ingest"
+        and wire.priority == "P2" and wire.symbols_count == 1 and wire.dataset == "daily_bars"
+        and wire.endpoint_key == "daily_bars.history" and wire.status == "failed"
+        and wire.http_status is None and wire.mairui_code == "uncertain_network_result"
+        and wire.finished_at is not None
+        and item["attempted_at"] <= wire.requested_at <= wire.finished_at
+    )
+
+
+def _isolated_unknown(
+    conn: Connection, row: RowMapping, batch: MultidayBatch,
+    binding: tuple[uuid.UUID, uuid.UUID, uuid.UUID, str],
+) -> bool:
+    from app.ingest.daily_bars import KIND
+    from app.ingest.daily_bars_consumer import HALT_CLEARED
+
+    stats = row["stats"]
+    response = stats.get("response")
+    plan = stats.get("plan")
+    if (
+        row["status"] != "failed" or row["error_code"] not in ("daily_bars_network", HALT_CLEARED)
+        or row["finished_at"] is None or row["parent_finished"] is None
+        or row["parent_status"] != "failed" or row["parent_error"] != "daily_bars_network"
+        or row["kind"] != KIND or row["batch_kind"] != "backfill" or row["batch_seq"] != 0
+        or (row["run_kind"], row["step"], row["run_date"]) !=
+           ("daily_batch", "daily_bars.fetch", row["trade_date"])
+        or (row["user_id"], row["source_licence_id"], row["receipt_id"], row["receipt_digest"])
+           != binding or stats.get("user_id") != str(row["user_id"])
+        or stats.get("universe") != "multiday_history"
+        or not isinstance(response, dict) or response.get("classification") != "network"
+        or response.get("network_result") != "uncertain_network_result"
+        or response.get("http_status", 0) is not None
+        or response.get("business_code", "") is not None
+        or not isinstance(response.get("recognized_at"), str)
+        or not isinstance(plan, list) or len(plan) != 1 or not isinstance(plan[0], list)
+        or len(plan[0]) != 3 or not all(isinstance(x, str) for x in plan[0])
+    ):
+        return False
+    code, start, end = plan[0]
+    if not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", code) or end != str(row["trade_date"]):
+        return False
+    try:
+        days = open_days(conn, dt.date.fromisoformat(start), row["trade_date"])
+        recognized = dt.datetime.fromisoformat(response["recognized_at"])
+    except (DailyBarsPlanError, ValueError):
+        return False
+    return (
+        1 <= len(days) <= MAX_PAGE_DAYS and len(days) == row["window_trading_days"]
+        and recognized.utcoffset() is not None
+        and row["attempted_at"] <= recognized <= row["parent_finished"]
+        and str(days[0]) == start and stats["multiday"].endswith(f":{session_digest(days)}:{start}")
+        and row["idempotency_key"] == _page_key(row, code, days, batch)
+        and exact_unknown_wire(conn, row, (code, start, end))
+    )
+
+
+def allowance(conn: Connection, batch: MultidayBatch, scope: str,
+              binding: tuple[uuid.UUID, uuid.UUID, uuid.UUID, str]) -> int:
     from app.ingest.daily_market_close import settled_gap
 
     stats = pipeline_runs.c.stats
-    rows = conn.execute(select(outbox.c.status, outbox.c.attempted_at, outbox.c.trade_date,
-                               outbox.c.error_code, stats).join(
-        pipeline_runs
-    ).where(
+    rows = conn.execute(ITEMS.add_columns(pipeline_runs.c.status.label("parent_status"),
+                                         pipeline_runs.c.error.label("parent_error"),
+                                         pipeline_runs.c.finished_at.label("parent_finished")).where(
         (stats["call_cap"]["tag"].astext == batch.tag)
         | outbox.c.idempotency_key.endswith(":call_cap=" + batch.tag, autoescape=True)
-    ))
+    )).mappings()
     used = 0
-    for status, attempted, day, error, ledger in rows:
+    for row in rows:
+        status, attempted, day = row["status"], row["attempted_at"], row["trade_date"]
+        error, ledger = row["error_code"], row["stats"]
         if (ledger.get("call_cap") != {"tag": batch.tag, "max_calls": batch.max_calls}
                 or not str(ledger.get("multiday", "")).startswith(scope + ":")):
             raise DailyBarsPlanError("daily_bars_budget_mismatch")
@@ -302,7 +399,8 @@ def allowance(conn: Connection, batch: MultidayBatch, scope: str) -> int:
         if reserved and (status != "done" or ledger.get("settled") != 1
                          or ledger.get("missing") != 0) and not settled_gap(
                              batch.tag, day, status, error, ledger,
-                             recheck_empty=batch.recheck_settled_empty):
+                             recheck_empty=batch.recheck_settled_empty
+                         ) and not _isolated_unknown(conn, row, batch, binding):
             raise DailyBarsPlanError("daily_bars_multiday_tag_stopped")
         used += reserved
     return max(0, batch.max_calls - used)
@@ -353,7 +451,7 @@ def check_page(
     conn: Connection, item: RowMapping, days: tuple[dt.date, ...], now: dt.datetime,
 ) -> uuid.UUID | None:
     from app.ingest import daily_market_close
-    from app.marketdata.daily_bars_outbox import codes_key, parse_call_cap
+    from app.marketdata.daily_bars_outbox import parse_call_cap
 
     stats = item["stats"]
     cap = parse_call_cap(stats["call_cap"])
@@ -375,16 +473,14 @@ def check_page(
         raise DailyBarsPlanError("daily_bars_503_single_call_only")
     if batch.tag.startswith(daily_market_close.PREFIX):
         daily_market_close.check_group(conn, batch.tag, day, item, code)
-    local = item["created_at"].astimezone(BEIJING)
-    expected = (f"{owner}:{day}:{len(days)}:backfill:0{codes_key([code])}"
-                f":universe=multiday_history:d={local:%Y%m%d}:md={scope}:{sessions}:{days[0]}"
-                f":limit={batch.max_calls}:call_cap={batch.tag}")
+    expected = _page_key(item, code, days, batch)
     if (item["idempotency_key"] != expected or not 1 <= len(days) <= MAX_PAGE_DAYS
             or first != str(days[0]) or session_digest(days) != sessions
             or open_days(conn, days[0], day) != days
             or missing_days(conn, code, days[0], day) != set(days)):
         raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
-    if not allowance(conn, batch, scope):
+    binding = (owner, licence, item["receipt_id"], item["receipt_digest"])
+    if not allowance(conn, batch, scope, binding):
         raise DailyBarsPlanError("daily_bars_call_cap_reached")
     for target in days:
         excluded = protected(
