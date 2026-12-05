@@ -27,6 +27,7 @@ from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.replay.baseline import VERSION
+from app.reports.close_limits import LimitObservation
 from app.reports.index_regime import FEATURE as INDEX_REGIME
 from app.reports.index_regime import IndexRegime
 from app.reports.models import DailyDimensionAnalysis
@@ -284,8 +285,14 @@ def scalar(
     conn: Connection, data: dict[str, Any], key: str
 ) -> tuple[Any, str | None, dt.datetime | None, list[dict[str, str]], dict[str, Any]]:
     cutoff, day, registry = data["cutoff"], data["day"], data["registry"]
-    # Neither accepted snapshot supplies verifiable daily price-limit evidence.
-    # A scalar, its self-declared basis and catalog metadata cannot establish it.
+    # Only the archive builder supplies these observations, never a self-declared scalar.
+    observation = data.get("limit_facts", {}).get(key)
+    if observation is not None:
+        gaps = [missing(key, observation.message)] if observation.message else []
+        return (
+            observation.value, "count" if key == "f.limit_up_count_20d" else "bool",
+            observation.cutoff if observation.value is not None else None, gaps, observation.basis,
+        )
     if key == "f.limit_up_count_20d":
         issue = "近20个交易日的有效日线和逐日涨停价尚未核实，无法统计收盘涨停次数"
         return None, None, None, [missing(key, issue)], {}
@@ -380,6 +387,7 @@ def collect(
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
+        limit_verified = value is not None and key in data.get("limit_facts", {})
         if index_proof is None:
             # Null evidence describes a missing-source assessment.
             assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
@@ -389,11 +397,13 @@ def collect(
                 value=None if value is None else str(value),
                 unit=unit,
                 provider=DataProvider.MAIRUI if amount_verified else DataProvider.SYSTEM,
-                endpoint="reports:cached-facts:" + code,
+                endpoint=(
+                    "reports:verified-close-limits:" if limit_verified else "reports:cached-facts:"
+                ) + code,
                 data_as_of=at or assessment,
                 fetched_at=at or assessment,
                 epistemic_type=(
-                    EpistemicType.FACT if amount_verified else
+                    EpistemicType.FACT if amount_verified or limit_verified else
                     EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
                 ),
             )
@@ -493,6 +503,7 @@ def build_with_suspension(
     now: dt.datetime,
     *,
     index_signal: IndexRegime | None = None,
+    limit_facts: dict[str, LimitObservation] | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -522,6 +533,7 @@ def build_with_suspension(
             "cached": None,
             "sources": [],
         }
+    data["limit_facts"] = limit_facts or {}
     dimensions, evidence, bases = [], [], {}
     for dimension in GROUPS:
         try:
