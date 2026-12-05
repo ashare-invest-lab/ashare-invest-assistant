@@ -82,8 +82,10 @@ def _rule_segment(
         .order_by(col.effective_from.desc())
         .limit(1)
     ).one_or_none()
-    if row is None or row.created_at > as_of:
-        return "截止前未见已登记的适用规则版本"
+    if row is None:
+        return "未登记适用于该交易日的限价规则版本"
+    if row.created_at > as_of:
+        return "适用的限价规则版本登记晚于日报截止"
     if row.source_note != SOURCE or row.created_at < SOURCE_COMMITTED_AT:
         return "已登记规则版本的来源未核实"
     try:
@@ -139,11 +141,12 @@ def verified_sessions(
 
 def _master_issues(stock: Mapping[str, object], day: dt.date, as_of: dt.datetime) -> list[str]:
     stamp = stock.get("master_as_of")
-    if (
-        not isinstance(stamp, dt.datetime) or stamp.tzinfo is None or stamp > as_of
-        or stamp.astimezone(BEIJING).date() > day
-    ):
-        return ["缺少交易日适用且在截止前可见的证券主档"]
+    if not isinstance(stamp, dt.datetime) or stamp.tzinfo is None:
+        return ["证券主档缺少可核的观察时点"]
+    if stamp > as_of:
+        return ["证券主档的观察时点晚于日报截止"]
+    if stamp.astimezone(BEIJING).date() > day:
+        return ["证券主档的观察日期晚于被核交易日"]
     if stock.get("master_source") != "exchange":
         return ["证券主档缺少交易所来源依据"]
     issues = []

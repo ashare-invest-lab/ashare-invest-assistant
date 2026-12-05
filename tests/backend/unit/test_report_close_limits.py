@@ -486,22 +486,20 @@ def test_report_names_concurrent_limit_evidence_gaps(index_db):  # noqa: F811
     assert facts(body) == {COUNT: None, UP: None, DOWN: None}
     for key in (UP, DOWN, COUNT):
         message = gap_messages(body, key)
-        assert all(
-            label in message for label in ("规则版本", "证券主档", "风险警示")
-        ), message
-        assert all(
-            label not in message
-            for label in ("前收", "收盘价", "上市状态期间", "日历", "收盘日线")
-        ), message
+        assert message == (
+            "六维事实缺口：未登记适用于该交易日的限价规则版本；"
+            "证券主档的观察时点晚于日报截止；截止前未核实当日适用的风险警示状态"
+        )
 
 
 @pytest.mark.parametrize(
     ("case", "reason"),
     [
-        ("no_rule", "截止前未见已登记的适用规则版本"),
-        ("late_rule", "截止前未见已登记的适用规则版本"),
+        ("no_rule", "未登记适用于该交易日的限价规则版本"),
+        ("late_rule", "适用的限价规则版本登记晚于日报截止"),
         ("invalid_rule", "已登记规则版本的来源未核实"),
-        ("late_master", "缺少交易日适用且在截止前可见的证券主档"),
+        ("late_master", "证券主档的观察时点晚于日报截止"),
+        ("undated_master", "证券主档缺少可核的观察时点"),
         ("late_listing", "截止前未核实当日上市状态期间"),
         ("late_risk", "截止前未核实当日适用的风险警示状态"),
         ("unsupported_risk", "当日风险警示状态已确认，缺适用的限价处理依据"),
@@ -519,12 +517,12 @@ def test_single_limit_evidence_gap(index_db, case, reason):  # noqa: F811
         rule_source = {"no_rule": None, "invalid_rule": "unverified-fixture"}.get(case, SOURCE)
         owner, _ = seed(conn, rule_source=rule_source, rule_at=at(DAY, 18) if case == "late_rule" else None)
         bar = update(daily_bars).where(daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY)
-        if case == "late_master":
+        if case in {"late_master", "undated_master"}:
             conn.execute(
                 update(securities)
                 .where(securities.c.code == CODE)
                 .values(
-                    master_as_of=at(DAY, 18),
+                    master_as_of=at(DAY, 18) if case == "late_master" else None,
                 )
             )
         elif case in {"late_listing", "late_risk"}:
@@ -587,4 +585,17 @@ def test_same_day_visible_master_still_proves_initial_null_risk(index_db):  # no
         )
     body = generate(engine, owner)
     assert facts(body) == {COUNT: None, UP: "True", DOWN: "False"}
+    assert gap_messages(body, UP) == gap_messages(body, DOWN) == ""
+
+
+def test_master_after_historical_day_but_visible_at_report_cutoff(index_db):  # noqa: F811
+    engine, _ = index_db
+    with engine.begin() as conn:
+        owner, _ = seed(conn)
+        conn.execute(
+            update(securities).where(securities.c.code == CODE).values(master_as_of=at(DAY, 9))
+        )
+    body = generate(engine, owner)
+    assert facts(body) == {COUNT: None, UP: "True", DOWN: "False"}
+    assert gap_messages(body, COUNT) == "六维事实缺口：证券主档的观察日期晚于被核交易日"
     assert gap_messages(body, UP) == gap_messages(body, DOWN) == ""
