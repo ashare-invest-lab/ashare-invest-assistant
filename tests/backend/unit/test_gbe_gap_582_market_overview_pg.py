@@ -423,6 +423,32 @@ def test_m1206_mo01_rt03_legacy_batches_switch_at_peer_fetch_cutoff_on_pg(
         assert cards[INCOMPLETE_INDEX].price is cards[INCOMPLETE_INDEX].t is None
 
 
+def test_m1206_mo01_next_day_peer_blocks_legacy_batch_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    new_batch = uuid4()
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(conn, licence, COMPLETE_INDEX, uuid4(), ts=older, fetched_at=older, price=11)
+        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=newer, fetched_at=newer, price=98)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "98.0000", newer)
+
+    with pg_engine.begin() as conn:
+        seed_quote(
+            conn, licence, COMPLETE_INDEX, new_batch, ts=NOW + dt.timedelta(days=1), fetched_at=NOW
+        )
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "11.0000", older)
+
+
 def test_m1206_mo01_future_ts_blocks_legacy_batch_only_for_same_licence_on_pg(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
