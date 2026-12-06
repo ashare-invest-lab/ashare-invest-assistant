@@ -1,8 +1,12 @@
-import { waitFor } from '@testing-library/react';
-import { QueryClient } from '@tanstack/react-query';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { createElement } from 'react';
+import * as api from '../api/client';
+import { mk, useQuote } from '../api/marketQueries';
 import type { StreamQuoteItem } from '../api/streamTypes';
 import type { QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { startEventStream } from '../lib/eventStream';
+import { advance, fakeClock } from '../test/timing';
 import { applyStreamEvent, createStreamConsumer } from './streamEvents';
 
 const earlier: StreamQuoteItem = {
@@ -67,6 +71,50 @@ it('M1206-RT-02 个股使用各自行情时点，聚合保留帧级时点，旧�
   ];
   applyStreamEvent(client, { id: '1', type: 'quote', data: { items: oldFrame, data_as_of: oldFrame[0].t } });
   expectCurrentQuotes();
+});
+
+describe('M1206-RT-02 个股报价轮询', () => {
+  const initial: QuoteItem = {
+    ...earlier, price: '10.00', volume: '100', t: initialTime, data_as_of: initialTime, data_status: 'fresh', gaps: [],
+  };
+  const streamed: QuoteItem = { ...initial, ...earlier, data_as_of: earlier.t };
+  const newer: QuoteItem = { ...streamed, price: '13.00', t: later.t, data_as_of: later.t };
+  const unavailable: QuoteItem = {
+    ...initial, price: null, change_pct: null, volume: null, amount: null, t: null, data_as_of: null,
+    data_status: 'unavailable', gaps: [{ key: 'quotes', reason: 'data_licence_unavailable', message: '本人数据证书不可用' }],
+  };
+  const sameTime: QuoteItem = { ...streamed, price: '12.35' };
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([
+    { scenario: '304 复用旧响应体时保留 SSE 报价', incoming: initial, expected: streamed },
+    { scenario: '200 返回更晚时点时采用 HTTP 报价', incoming: newer, expected: newer },
+    { scenario: '200 返回证书不可用且 t 为 null 时采用 HTTP 项', incoming: unavailable, expected: unavailable },
+    { scenario: '200 返回相同时点时采用 HTTP 报价', incoming: sameTime, expected: sameTime },
+  ])('$scenario', async ({ incoming, expected }) => {
+    fakeClock();
+    const client = new QueryClient();
+    const code = initial.security_code;
+    const key = mk.quote(code);
+    const get = vi.spyOn(api, 'apiGet')
+      .mockResolvedValueOnce({ items: [initial] })
+      .mockResolvedValueOnce({ items: [incoming] });
+
+    renderHook(() => useQuote(code), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    await advance(0);
+    expect(client.getQueryData(key)).toEqual(initial);
+
+    act(() => applyStreamEvent(client, { id: '1', type: 'quote', data: { items: [earlier], data_as_of: earlier.t } }));
+    expect(client.getQueryData(key)).toEqual(streamed);
+
+    await advance(15_000);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
+    expect(client.getQueryData(key)).toEqual(expected);
+  });
 });
 
 it('M1206-RT-02 断线重连后仅收到心跳，报价时间和价格保持原值', async () => {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo } from 'react';
 import { hashKey, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
+import { quoteTime } from '../lib/quoteDisplay';
 import { CODE_RE } from '../lib/securityCode';
 import type { BarAdjust, BarFreq, SectorSort } from './enums';
 import type { Bar, BarsResponse, MarketOverview, QuoteItem } from './types';
@@ -39,11 +40,19 @@ export const useSecurityProfile = (code: string | undefined) =>
 /** 未验证：/quotes 的轮询间隔暂沿用 15 秒，§8 不规定 /quotes 的间隔。 */
 const QUOTE_POLL_INTERVAL_MS_UNVERIFIED = 15_000;
 
-/** 契约 §7.3 /quotes（只读缓存）；单只证券取 items[0] */
+/** 契约 §7.3 /quotes（只读缓存）；按代码取单只证券 */
 export const useQuote = (code: string | undefined) =>
   useQuery({
     queryKey: mk.quote(code ?? ''),
-    queryFn: ({ signal }) => apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal).then((r) => r.items.find((q) => q.security_code === code) ?? null),
+    queryFn: async ({ client, queryKey, signal }) => {
+      const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal);
+      const next = items.find((quote) => quote.security_code === code) ?? null;
+      // 请求期间 SSE 也可能更新缓存，等响应回来再比较两边的项级时点。
+      const cached = client.getQueryData<QuoteItem | null>(queryKey);
+      const cachedAt = quoteTime(cached?.t);
+      const nextAt = quoteTime(next?.t);
+      return cached && cachedAt !== null && nextAt !== null && cachedAt > nextAt ? cached : next;
+    },
     enabled: opt(code),
     refetchInterval: QUOTE_POLL_INTERVAL_MS_UNVERIFIED,
   });
