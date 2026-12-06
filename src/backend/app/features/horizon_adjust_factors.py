@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from operator import itemgetter
-from typing import Any, TypedDict, cast
+from types import SimpleNamespace
+from typing import Any, Final, TypedDict, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, RowMapping, func, or_, select
@@ -17,6 +18,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.horizon import horizon_input_versions as versions
+from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
 from app.features.pipeline import prepare
 from app.ingest.gbbq import AdjustmentEvent, compute_adjust_factors
 
@@ -124,11 +126,84 @@ def _scope(licence_id: UUID | None) -> ColumnElement[bool]:
     return or_(shared, (c.scope == "per_licence") & (c.licence_id == licence_id))
 
 
+#: Sources a kind may name (contract horizon-inputs-base §3.1). ``mairui`` and ``mairui_jnfh``
+#: only go with ``per_licence``, ``fake`` only with the synthetic scope.
+LEGAL_SOURCES: Final = {
+    "daily_bar": ("fake", "mairui"),
+    "ex_rights": ("fake", "tdx_gbbq", "mairui_jnfh"),
+}
+PER_LICENCE_SOURCES: Final = frozenset({"mairui", "mairui_jnfh"})
+
+
 def _legal_source(row: RowMapping) -> bool:
-    legal = {"daily_bar": ("fake", "mairui"), "ex_rights": ("fake", "tdx_gbbq")}
-    return (row.source in legal.get(row.kind, ())
+    return (row.source in LEGAL_SOURCES.get(row.kind, ())
             and (row.source == "fake") == (row.scope == "synthetic")
-            and (row.source != "mairui" or row.scope == "per_licence"))
+            and (row.source not in PER_LICENCE_SOURCES or row.scope == "per_licence"))
+
+
+def _proves_package(conn: Connection, *, user_id: UUID, licence_id: UUID, code: str,
+                    payload: Payload, available_at: datetime) -> bool:
+    """A per-licence Mairui JNFH event: a licence that is still the owner's, and its package.
+
+    A deleted, stopped or admin-held licence proves nothing, so nothing derived under it can be
+    registered or read. A short sending pause is not a revocation and does not count here.
+    """
+    # Imported here: the package proof sits in the ingest stack.
+    from app.ingest.adjusted_jnfh_package import verify_jnfh_dependency_proof
+
+    status, hold = user_data_licence_status.c, user_data_licence_holds.c
+    usable = conn.scalar(select(status.id).where(
+        status.id == licence_id, status.user_id == user_id, status.deleted_at.is_(None),
+        status.status == "active",
+        ~select(hold.user_id).where(hold.user_id == user_id).exists(),
+    ).limit(1))
+    if usable is None:
+        return False
+    return verify_jnfh_dependency_proof(
+        conn, user_id=user_id, licence_id=licence_id, code=code, payload=payload,
+        available_at=available_at,
+    )
+
+
+def register_version_at(conn: Connection, *, user_id: UUID, licence_id: UUID, kind: str,
+                        source: str, code: str, data_date: date, source_key: str,
+                        source_version: str, transform_version: str, payload: Payload,
+                        first_seen_at: datetime, available_at: datetime) -> UUID:
+    """The registration gate for one original per-licence input version.
+
+    The caller states the instant the material actually became visible and the instant it could
+    first be referenced; neither is derived from the event day. A Mairui JNFH event must carry
+    the proof of its package. The same material at the same instants is one version: replaying
+    it returns the stored row and never adds another.
+    """
+    _require(isinstance(user_id, UUID) and isinstance(licence_id, UUID) and isinstance(code, str)
+             and code.strip(), "invalid_version_key")
+    _require(isinstance(payload, dict) and payload.get("code", code) == code, "dependency_code")
+    probe = cast(RowMapping, SimpleNamespace(kind=kind, source=source, scope="per_licence"))
+    _require(_legal_source(probe), "dependency_source")
+    _require(all(isinstance(x, str) and x.strip()
+                 for x in (source_key, source_version, transform_version)), "invalid_version_key")
+    _require(_aware(first_seen_at) <= _aware(available_at), "dependency_visibility_unknown")
+    if source == "mairui_jnfh":
+        _require(_proves_package(conn, user_id=user_id, licence_id=licence_id, code=code,
+                                 payload=payload, available_at=available_at), "dependency_proof")
+    values: Payload = {
+        "user_id": user_id, "licence_id": licence_id, "kind": kind, "source": source, "code": code,
+        "data_date": data_date, "source_key": source_key, "scope": "per_licence",
+        "source_version": source_version, "payload": payload,
+        "transform_version": transform_version, "dependency_ids": [], "supersedes_id": None,
+        "computed_at": None, "first_seen_at": first_seen_at, "available_at": available_at,
+    }
+    stmt = insert(versions).values(
+        **values, id=uuid4(), version_hash=horizon_hash_v1(values),
+    ).on_conflict_do_nothing(index_elements=list(VERSION_KEY))
+    inserted = conn.scalar(stmt.returning(c.id))
+    if inserted is not None:
+        return cast(UUID, inserted)
+    key = {k: values[k] for k in VERSION_KEY if k != "version_hash"}
+    existing = conn.execute(select(versions).filter_by(**key)).one()
+    _require(all(existing._mapping[k] == v for k, v in values.items()), "version_hash_conflict")
+    return cast(UUID, existing.id)
 
 
 def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_id: UUID | None,
@@ -148,6 +223,11 @@ def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_
         _require(isinstance(r.payload, dict) and r.payload.get("code", code) == code,
                  "dependency_code")
         _require(r.available_at is not None, "dependency_visibility_unknown")
+        if r.source == "mairui_jnfh":
+            # Checked on every use, so a package that stops proving itself stops being read.
+            _require(r.licence_id is not None and _proves_package(
+                conn, user_id=r.user_id, licence_id=r.licence_id, code=code, payload=r.payload,
+                available_at=r.available_at), "dependency_proof")
     return rows
 
 
