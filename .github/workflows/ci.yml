@@ -152,11 +152,18 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U aia -d aia" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4.12-alpine3.21@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       # CI 专用口令（与 contract/migrations 一致），不是真实密钥；驱动用 psycopg 与用例注释一致。
       TT41_DATABASE_URL: postgresql+psycopg://aia:ci-only@127.0.0.1:5432/aia
       # 独立 head 测试库；AIA 测试会迁移、清理并写入该库，不能与 TT41 共用 aia。
       AIA_TEST_DATABASE_URL: postgresql://aia:ci-only@127.0.0.1:5432/o67_aia_test
+      # 供 shard 4 的 RT-03 SSE 夹具及其他读取此变量的用例使用，与 contract 的 REDIS_URL 同端口同库。
+      AIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
       DATABASE_URL: postgresql://aia:ci-only@127.0.0.1:5432/aia
       # T-O67：正式 A2–A31 读 PGHOST/PGPORT/PGUSER（缺则 skip）；口令走 PGPASSWORD / libpq，不进测试源码 URL。
       PGHOST: 127.0.0.1
