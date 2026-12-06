@@ -128,7 +128,7 @@ MK-03 验收（按入口）：
 | `missing` | 盘中及已将停牌计入观察的旧档为 `eligible − observed`。新收盘快照为 `eligible − observed − suspended`。 |
 | 宽度 `N` 与涨跌 | `N = up + flat + down = direction_count`。`direction_count` 为内部计数，不进入 HTTP 响应。仅有完整 `pct_change` 或 `close/pre_close` 的成交成员进入方向样本。缺比较值的成交行不计入 N 或平盘，计入 `breadth.missing_change`，并记 `{key:"market.breadth", reason:"no_source"}`，合并文案和去重规则见 §5.1。 |
 | `turnover_total` | `trading` 成员 `amount` 之和。任一 `amount=null` 时为 `null`，并记 `market.turnover_total/no_source`。 |
-| 成交与宽度 | 普通盘中及旧档在停牌计数已知时为 `N ≤ trading ≤ observed − suspended`。新收盘快照为 `N ≤ trading ≤ observed`。全市场观察路径（存在全市场批的盘中主口径与 `intraday_observation`）在停牌未知时返回 `suspended=null`，此时 `observed − suspended` 无值，只保证 `N ≤ trading ≤ observed`。存在缺涨跌幅比较值的成交行时，`N < trading`。 |
+| 成交与宽度 | 在各自对象的资格范围内，普通盘中、采用全市场批的盘中主口径、独立的 `intraday_observation`，以及已把停牌计入 `observed` 的旧档，只要 `suspended` 返回整数，就满足 `N ≤ trading ≤ observed − suspended`。普通盘中停牌状态未知的行被跳过（既不计停牌也不计成交），该上界仍成立，只是可能更松。全市场主口径或独立观察在纳入统计的股票行中有停牌状态未知时返回 `suspended=null`，此时 `observed − suspended` 无值，只保证 `N ≤ trading ≤ observed`。新生成的收盘快照（含回退读历史日线的结果）已从 `observed` 扣除已确认停牌，满足 `N ≤ trading ≤ observed`。某对象有成交行缺涨跌幅比较值时，该对象 `N < trading`。 |
 
 复盘及其快照冻结沿用已核实方向样本口径，由 `app.reports.market_close` 的 `late_observation` 和 `freeze` 取 `direction_count`。
 
