@@ -113,19 +113,23 @@ def _mairui_halt_scope() -> str | None:
 
 
 def heartbeat_payload(now: float | None = None) -> str:
-    payload: dict[str, object] = {
-        "ts": int(time.time() if now is None else now),
-        "instance_id": INSTANCE_ID,
-        "leader": True,
-        "version": APP_VERSION,
-        "budget_used_last_minute": 0,
-        "queue_depth": {"p0": 0, "p1": 0, "p2": 0},
-    }
     # Observation is best effort and must never interrupt heartbeat or collection.
+    halt: dict[str, str] = {}
     with suppress(Exception):
         if scope := _mairui_halt_scope():
-            payload["mairui_halt"] = scope
-    return json.dumps(payload, separators=(",", ":"))
+            halt["mairui_halt"] = scope
+    return json.dumps(
+        {
+            "ts": int(time.time() if now is None else now),
+            "instance_id": INSTANCE_ID,
+            "leader": True,
+            "version": APP_VERSION,
+            "budget_used_last_minute": 0,
+            "queue_depth": {"p0": 0, "p1": 0, "p2": 0},
+            **halt,
+        },
+        separators=(",", ":"),
+    )
 
 
 def tick_realtime_quotes(

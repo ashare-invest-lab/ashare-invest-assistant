@@ -91,6 +91,14 @@ def monitor(request, make_settings, monkeypatch, tmp_path):
 )
 def test_worker_halt_and_clear(monitor, tmp_path, flags, scope, message):
     original = monitor.publish()
+    assert original == {
+        "ts": TS,
+        "instance_id": "synthetic",
+        "leader": True,
+        "version": ingest.APP_VERSION,
+        "budget_used_last_minute": 0,
+        "queue_depth": {"p0": 0, "p1": 0, "p2": 0},
+    }
     for name in flags:
         (tmp_path / name).write_text("synthetic-detail", encoding="utf-8")
     payload = monitor.publish()
