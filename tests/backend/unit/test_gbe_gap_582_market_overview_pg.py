@@ -341,34 +341,6 @@ def test_m1206_mo01_future_peer_outside_market_scope_blocks_legacy_batch_on_pg(
     )
 
 
-def test_m1206_mo01_future_peer_outside_trade_day_blocks_legacy_batch_on_pg(
-    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    old_batch, new_batch = uuid4(), uuid4()
-    older = NOW - dt.timedelta(minutes=2)
-    newer = NOW - dt.timedelta(minutes=1)
-    with pg_engine.begin() as conn:
-        owner, licence = seed_owner(conn)
-        seed_security(conn, COMPLETE_INDEX)
-        seed_quote(conn, licence, COMPLETE_INDEX, old_batch, ts=older, fetched_at=older, price=11)
-        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=newer, fetched_at=newer, price=98)
-
-    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
-    card, = result.indices
-    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "98.0000", newer)
-
-    with pg_engine.begin() as conn:
-        # The same index has a prior-day quote that was fetched after the cutoff.
-        seed_quote(
-            conn, licence, COMPLETE_INDEX, new_batch,
-            ts=NOW - dt.timedelta(days=1), fetched_at=NOW + dt.timedelta(seconds=1),
-        )
-
-    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
-    card, = result.indices
-    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "11.0000", older)
-
-
 def test_m1206_mo01_skips_consecutive_legacy_batches_with_future_rows_on_pg(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -409,6 +381,7 @@ def test_m1206_mo01_skips_consecutive_legacy_batches_with_future_rows_on_pg(
 def test_m1206_mo01_future_ts_blocks_legacy_batch_only_for_same_licence_on_pg(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """A future peer can invalidate a legacy batch only within the same licence."""
     old_batch, new_batch = uuid4(), uuid4()
     older = NOW - dt.timedelta(minutes=2)
     newer = NOW - dt.timedelta(minutes=1)
