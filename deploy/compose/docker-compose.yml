@@ -58,6 +58,8 @@ x-app-env: &app-env
 # 由 deploy/docker/secret-env.sh（只读挂载为入口包装）在容器进程内转成 APP_MASTER_KEY；docker inspect 看不到它。
 x-secret-env-entrypoint: &secret-env-entrypoint ["sh", "/aia/secret-env.sh"]
 x-secret-env-mount: &secret-env-mount ../docker/secret-env.sh:/aia/secret-env.sh:ro
+# Bind the parent so creation and removal of STOP stay visible after startup.
+x-probe-stop-mount: &probe-stop-mount ../../src/backend/probes/results:/app/src/backend/probes/results:ro
 
 # 原始导入文件卷（T-B46 / T-O11，plan §3.5A）：挂载点跟随 IMPORT_STORAGE_PATH；读写挂给写入/读取的 api、
 # 执行 imports.purge_expired_raw_files 到期删文件的 worker（T-A04 ⑪，review-028c077 M2：不挂则根目录不存在、报错保留行），
@@ -163,6 +165,7 @@ services:
     volumes:
       - imports:${IMPORT_STORAGE_PATH:-/var/lib/aia-dev/imports}
       - ../../config:/app/config:ro
+      - *probe-stop-mount
       - *secret-env-mount
     depends_on: *app-depends
     # 存活探针 ${API_PREFIX}/health/live（不依赖 db/redis，T-B02 §8.1）；就绪看 /health/ready 的 HTTP 码
@@ -208,6 +211,7 @@ services:
       # 新卷初始属主由镜像内 /var/lib/aia-dev/master（uid 10001、700）决定；已有卷不在这里改权限。
       - master:${MASTER_SNAPSHOT_PATH:-/var/lib/aia-dev/master}
       - ../../config:/app/config:ro
+      - *probe-stop-mount
       - *secret-env-mount
       # T-O66b：收据卷 root 属主，对 worker 只读（不挂 ingest 状态卷）
       - aia_receipts:/run/aia/receipts:ro
@@ -248,6 +252,7 @@ services:
       - data_licence_seal_public_keys
     volumes:
       - ../../config:/app/config:ro
+      - *probe-stop-mount
       - *secret-env-mount
       # T-O66b：ingest 独占状态卷（10001/700，停机标志）；收据只读；解密临时文件用 tmpfs
       - ingest_state:/run/aia/state
@@ -272,6 +277,7 @@ services:
       SERVICE_NAME: signal-rt
     volumes:
       - ../../config:/app/config:ro
+      - *probe-stop-mount
     depends_on: *app-depends
     healthcheck:
       <<: *worker-healthcheck
@@ -292,6 +298,7 @@ services:
       SERVICE_NAME: beat
     volumes:
       - ../../config:/app/config:ro
+      - *probe-stop-mount
     depends_on: *app-depends
     healthcheck:
       <<: *worker-healthcheck

@@ -253,6 +253,7 @@ def batch_observation(monkeypatch, tmp_path, supervised):
     monkeypatch.setattr(supervisor, "delete_licence_file", lambda _: True)
     options = dict(codes_file=codes, counter_path=counter, stop_path=tmp_path / "STOP",
                    run_dir=tmp_path / "run", max_calls=3, interval=5,
+                   connection_factory=lambda: pytest.fail("fake_history must own transport"),
                    sleeper=lambda _: None, clock=lambda: 1.0)
     stats = {}
     try:
