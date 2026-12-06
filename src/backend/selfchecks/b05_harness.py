@@ -22,7 +22,7 @@ from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.common.errors import AppError, ErrorCode
 from app.config import ConfigError, Settings
-from app.db.tables.licences import user_data_licence_status
+from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
 from app.db.tables.market import securities, security_code_history, security_name_history
 from app.main import create_app
 from selfchecks.b03_shapes import validate
@@ -103,6 +103,8 @@ def environment(
     resource: str,
     dependency: Callable[..., Any],
     transform: Transform,
+    *,
+    install_reader: bool = True,
 ) -> Iterator[Any]:
     owners = {key: uuid.uuid4() for key in ("a", "b", "blocked", "gone")}
     sessions = MemorySessions(owners)
@@ -132,6 +134,7 @@ def environment(
             security_code_history,
             security_name_history,
             user_data_licence_status,
+            user_data_licence_holds,
         ):
             columns = ", ".join(f'"{column.name}" TEXT' for column in table.c)
             conn.execute(text(f"CREATE TABLE {table.schema}.{table.name} ({columns})"))
@@ -155,8 +158,10 @@ def environment(
     app.dependency_overrides[deps.get_engine] = lambda: engine
     app.dependency_overrides[deps.get_session_store] = lambda: sessions
     monkeypatch.setattr(deps, "load_user", lambda _engine, uid: users.get(uid))
-    reader = FixtureReader(resource, owners["a"], transform)
-    install_fixture_reader(app, dependency, reader)
+    reader = None
+    if install_reader:
+        reader = FixtureReader(resource, owners["a"], transform)
+        install_fixture_reader(app, dependency, reader)
     client = TestClient(app, raise_server_exceptions=True)
     client.cookies.set(SESSION_COOKIE, "a")
     try:
@@ -164,6 +169,7 @@ def environment(
             app=app,
             client=client,
             reader=reader,
+            engine=engine,
             owners=owners,
             sessions=sessions,
             settings=settings,
