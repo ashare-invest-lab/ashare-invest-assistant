@@ -222,7 +222,6 @@ export const useSectorFlows = (kind: SectorKind, sort: SectorSort = 'main_net_de
   useQuery({
     queryKey: mk.sectors(kind, sort),
     queryFn: ({ signal }) => apiGet<SectorFlowsResponse>('/market/sector-flows', { kind, sort, limit: 20 }, signal),
-    placeholderData: keepPreviousData,
     staleTime: 10 * 60_000,
   });
 
