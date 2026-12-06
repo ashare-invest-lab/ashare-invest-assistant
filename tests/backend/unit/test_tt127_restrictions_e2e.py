@@ -1,7 +1,8 @@
 """T-T127：禁投冷静期页的真实 HTTP / 隔离 PostgreSQL 验收。
 
-数据库只播种虚构用户和证券。认证依赖在应用边界注入虚构的已批准用户，
-限制项、证券名称、删除重查均经真实 SQLAlchemy PostgreSQL 连接和 HTTP 路由。
+数据库只播种虚构用户和证券。限制项、证券名称、删除重查均经真实
+SQLAlchemy PostgreSQL 连接和 HTTP 路由。换账号用真实会话 Cookie 走认证依赖，
+其余用例在应用边界注入虚构的已批准用户。
 """
 
 from __future__ import annotations
@@ -10,34 +11,41 @@ import datetime as dt
 import os
 import threading
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any
+from unittest.mock import Mock
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from fastapi.testclient import TestClient
-from pydantic import SecretStr
-from psycopg import sql
-from sqlalchemy import create_engine, delete, insert, select, text
-from sqlalchemy.engine import make_url
-
-from app.auth.deps import AuthContext, current_auth, get_redis
+from app.auth.deps import AuthContext, current_auth, get_redis, get_session_store
+from app.auth.sessions import SESSION_COOKIE, SessionStore
 from app.config import Settings
 from app.db.tables.market import securities
-from app.db.tables.signals import candidate_signals, non_executable_reasons, user_restrictions
+from app.db.tables.signals import (
+    candidate_signals,
+    non_executable_reasons,
+    user_restrictions,
+)
 from app.db.tables.strategy import strategies, strategy_versions
 from app.db.tables.users import users
 from app.main import create_app
 from app.signals.execution import condition
 from app.signals.service import release_due_schedule_reasons
-
+from fastapi.testclient import TestClient
+from psycopg import sql
+from pydantic import SecretStr
+from sqlalchemy import create_engine, delete, insert, select, text
+from sqlalchemy.engine import make_url
 
 UTC = dt.UTC
 API = "/api/v1/restrictions"
+REASONS_API = "/api/v1/non-executable-reasons"
+SAME_TEMPLATE = "SAME_TEMPLATE_COOLDOWN"
 
 
 class MemoryRedis:
@@ -97,10 +105,10 @@ def tt127_pg_url() -> str:
 def world(tt127_pg_url: str) -> Iterator[World]:
     base_url = make_url(tt127_pg_url)
     database_name = "tt127_" + uuid.uuid4().hex
-    admin_url = base_url.set(drivername="postgresql", database="postgres")
     source_database = base_url.database
     if not source_database:
         raise RuntimeError("pg_url must include a source database")
+    admin_url = base_url.set(drivername="postgresql")
     admin = psycopg.connect(
         admin_url.render_as_string(hide_password=False),
         autocommit=True,
@@ -120,7 +128,9 @@ def world(tt127_pg_url: str) -> Iterator[World]:
             x=[f"url={isolated_url.render_as_string(hide_password=False)}"]
         )
         command.upgrade(alembic_config, "head")
-        engine = create_engine(isolated_url, hide_parameters=True)
+        engine = create_engine(
+            isolated_url.set(drivername="postgresql+psycopg"), hide_parameters=True
+        )
         user_id = uuid.uuid4()
         named_code = f"600{uuid.uuid4().hex[:3]}.SH"
         missing_code = f"600{uuid.uuid4().hex[:3]}.SH"
@@ -175,6 +185,7 @@ def world(tt127_pg_url: str) -> Iterator[World]:
 def _seed_restriction(
     world: World,
     *,
+    owner: uuid.UUID | None = None,
     kind: str = "blocklist",
     target_id: str | None = None,
     until: dt.datetime | None = None,
@@ -183,7 +194,7 @@ def _seed_restriction(
     identifier = uuid.uuid4()
     values: dict[str, Any] = {
         "id": identifier,
-        "user_id": world.user_id,
+        "user_id": owner or world.user_id,
         "kind": kind,
         "target_type": "security",
         "target_id": target_id or world.named_code,
@@ -201,6 +212,176 @@ def _error(response: Any) -> dict[str, Any]:
     body = response.json()
     assert "error" in body
     return body["error"]
+
+
+def _seed_same_template_reasons(
+    world: World, owner: uuid.UUID, codes: list[str],
+) -> list[tuple[str, str, dt.datetime]]:
+    """在本用例自建的隔离库播种虚构候选及其活跃原因，返回分页顺序。"""
+    detected_at = dt.datetime.now(UTC)
+    expiry = detected_at.replace(hour=7, minute=0, second=0, microsecond=0)
+    template, version = uuid.uuid4(), uuid.uuid4()
+    rule = {
+        "rule_id": "R1", "snippet_id": None, "snippet_version": None, "role": "entry",
+        "dimension": "technical", "passed": True, "value": 1,
+        "threshold": "f.close_qfq > 0", "evidence_ids": ["fictional"],
+    }
+    evidence = {
+        "id": "fictional", "key": "f.close_qfq", "value": 1, "unit": None, "provider": "system",
+        "endpoint": None, "data_as_of": detected_at.isoformat(),
+        "fetched_at": detected_at.isoformat(), "epistemic_type": "hypothesis",
+    }
+    explanation = {"text": "虚构候选", "expr": None, "evidence_ids": ["fictional"]}
+    rows = []
+    with world.engine.begin() as conn:
+        conn.execute(insert(securities), [
+            {
+                "code": code, "type": "stock", "name": f"虚构证券 {code}",
+                "exchange": "SH", "board": "main", "listing_status": "listed",
+            }
+            for code in sorted(set(codes))
+        ])
+        conn.execute(insert(strategies).values(
+            id=template, key=str(template), owner_user_id=owner, name="虚构策略",
+        ))
+        conn.execute(insert(strategy_versions).values(
+            id=version, strategy_id=template, version_no=1, config={}, config_hash=str(version),
+        ))
+        ordered_ids = sorted(uuid.uuid4() for _ in codes)
+        for index, (reason_id, code) in enumerate(zip(ordered_ids, codes, strict=True)):
+            signal_id = uuid.uuid4()
+            at = expiry + dt.timedelta(days=index + 1)
+            conn.execute(insert(candidate_signals).values(
+                id=signal_id, created_at=detected_at, user_id=owner, strategy_version_id=version,
+                security_code=code, state="blocked", proposed_action="buy", horizon="short",
+                rule_refs=[rule], evidence=[evidence], counter_evidence=[explanation],
+                invalidation=[explanation], model_refs=[],
+            ))
+            conn.execute(insert(non_executable_reasons).values(
+                id=reason_id, user_id=owner, signal_id=signal_id, code=SAME_TEMPLATE,
+                detected_at=detected_at, release_condition=condition(SAME_TEMPLATE, at=at),
+                check_on=["schedule"], next_check_at=at,
+            ))
+            rows.append((str(reason_id), code, at))
+    return list(reversed(rows))
+
+
+def test_same_template_reason_http_default_cursor_and_limit(world: World) -> None:
+    expected = _seed_same_template_reasons(
+        world, world.user_id, ["999992.SH"] + ["999991.SH"] * 50,
+    )
+    params = {"status": "active", "code": SAME_TEMPLATE}
+    first = world.client.get(REASONS_API, params=params)
+    assert first.status_code == 200
+    first_page = first.json()
+    assert len(first_page["items"]) == 50
+    cursor = first_page["next_cursor"]
+    assert isinstance(cursor, str) and cursor
+
+    second = world.client.get(REASONS_API, params={**params, "cursor": cursor})
+    assert second.status_code == 200
+    second_page = second.json()
+    assert second_page["next_cursor"] is None
+    second_item, = second_page["items"]
+    assert second_item["security_code"] == "999992.SH"
+    assert second_item["name"] == "虚构证券 999992.SH"
+
+    all_items = first_page["items"] + second_page["items"]
+    assert [
+        (item["id"], item["security_code"], dt.datetime.fromisoformat(item["release_condition"]["at"]))
+        for item in all_items
+    ] == expected
+    for item in all_items:
+        assert item["code"] == SAME_TEMPLATE
+        assert item["status"] == "active"
+        release = item["release_condition"]
+        assert (release["kind"], release["check_on"], release["machine_checkable"]) == (
+            "time", ["schedule"], True,
+        )
+
+    at_limit = world.client.get(REASONS_API, params={**params, "limit": 200})
+    assert at_limit.status_code == 200
+    assert at_limit.json() == {"items": all_items, "next_cursor": None}
+    above_limit = world.client.get(REASONS_API, params={**params, "limit": 201})
+    assert above_limit.status_code == 400
+    assert _error(above_limit)["code"] == "VALIDATION_ERROR"
+
+
+def test_switch_account_isolates_http_restrictions_and_reason_cursors(world: World) -> None:
+    first_owner, second_owner = world.user_id, uuid.uuid4()
+    with world.engine.begin() as conn:
+        conn.execute(insert(users).values(
+            id=second_owner, username=f"tt127_{second_owner.hex[:12]}",
+            password_hash="synthetic-password-hash", display_name="T-T127 虚构用户 B",
+            role="user", status="approved",
+        ))
+
+    # Keep the real SessionStore and current_auth, replacing only Redis storage.
+    memory = MemoryRedis()
+    redis = Mock()
+    redis.get.side_effect = memory.get
+    redis.pipeline.return_value.set.side_effect = memory.set
+    store = SessionStore(redis, idle_ttl_s=60, absolute_ttl_s=120)
+    world.client.app.dependency_overrides.pop(current_auth)
+    world.client.app.dependency_overrides[get_session_store] = lambda: store
+    assert world.client.get(REASONS_API).status_code == 401
+
+    first_codes = ["999991.SH", "999992.SH"]
+    second_codes = ["999993.SH", "999994.SH"]
+    first_reasons = {
+        row[0] for row in _seed_same_template_reasons(world, first_owner, first_codes)
+    }
+    second_reasons = {
+        row[0] for row in _seed_same_template_reasons(world, second_owner, second_codes)
+    }
+    first_restrictions = {
+        str(_seed_restriction(world, target_id=code)) for code in first_codes
+    }
+    second_restrictions = {
+        str(_seed_restriction(world, owner=second_owner, target_id=code)) for code in second_codes
+    }
+    first_token, _ = store.create(str(first_owner))
+    second_token, _ = store.create(str(second_owner))
+    first_detail = f"{REASONS_API}/{min(first_reasons)}"
+    world.client.cookies.set(SESSION_COOKIE, first_token)
+    own_detail = world.client.get(first_detail)
+    assert own_detail.status_code == 200
+    assert own_detail.json()["id"] in first_reasons
+
+    routes = (
+        (API, {}, first_restrictions, second_restrictions),
+        (REASONS_API, {}, first_reasons, second_reasons),
+        (REASONS_API, {"code": SAME_TEMPLATE}, first_reasons, second_reasons),
+    )
+    for path, filters, first_ids, second_ids in routes:
+        params = {**filters, "limit": 1}
+        world.client.cookies.set(SESSION_COOKIE, first_token)
+        first_page = world.client.get(path, params=params)
+        assert first_page.status_code == 200
+        first_item, = first_page.json()["items"]
+        assert first_item["id"] in first_ids
+        first_cursor = first_page.json()["next_cursor"]
+        assert first_cursor
+
+        world.client.cookies.set(SESSION_COOKIE, second_token)
+        foreign_page = world.client.get(path, params={**params, "cursor": first_cursor})
+        assert foreign_page.status_code == 400
+        assert _error(foreign_page)["code"] == "INVALID_CURSOR"
+        own_page = world.client.get(path, params=params)
+        assert own_page.status_code == 200
+        own_item, = own_page.json()["items"]
+        own_cursor = own_page.json()["next_cursor"]
+        assert own_cursor
+        own_next = world.client.get(path, params={**params, "cursor": own_cursor})
+        assert own_next.status_code == 200
+        next_item, = own_next.json()["items"]
+        assert own_next.json()["next_cursor"] is None
+        assert {own_item["id"], next_item["id"]} == second_ids
+
+    different_code = world.client.get(REASONS_API, params={"code": "COOLING_OFF"})
+    assert different_code.status_code == 200
+    assert different_code.json() == {"items": [], "next_cursor": None}
+    assert world.client.get(first_detail).status_code == 404
 
 
 def test_cooling_off_requires_timezone_and_future_until(world: World) -> None:
