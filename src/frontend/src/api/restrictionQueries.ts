@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ApiError, apiDelete, apiPost, newIdempotencyKey } from './client';
 import { useRef } from 'react';
-import type { Restriction, Paged, Gap } from './types';
+import type { Restriction, Paged, Gap, NonExecutableReason } from './types';
 import type { RestrictionKind, RestrictionTargetType } from './enums';
 import { useCursorPages } from '../lib/cursorPaging';
 import { qk } from './queries';
@@ -35,6 +35,7 @@ export interface RestrictionCreate {
 export const rk = {
   all: ['restrictions'] as const,
   list: (filter: RestrictionFilter) => ['restrictions', 'list', filter] as const,
+  cooldownReasons: ['non-executable-reasons', 'restrictions-page', 'SAME_TEMPLATE_COOLDOWN'] as const,
 };
 
 function invalidateRestrictionDependents(qc: ReturnType<typeof useQueryClient>) {
@@ -52,6 +53,15 @@ export function useRestrictions(filter: RestrictionFilter) {
     path: '/restrictions',
     params: { kind: filter.kind, target_type: filter.target_type },
     idOf: (item) => item.id,
+  });
+}
+
+export function useSameTemplateCooldownReasons() {
+  return useCursorPages<NonExecutableReason>({
+    queryKey: rk.cooldownReasons,
+    path: '/non-executable-reasons',
+    params: { status: 'active', code: 'SAME_TEMPLATE_COOLDOWN' },
+    idOf: (reason) => reason.id,
   });
 }
 
