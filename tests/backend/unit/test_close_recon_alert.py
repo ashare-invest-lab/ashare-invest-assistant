@@ -19,6 +19,8 @@ import psycopg
 import pytest
 from app.auth import deps
 from app.auth.service import BEIJING
+from app.db.tables.licences import user_data_licence_holds as holds
+from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import (
     daily_bars,
     master_runs,
@@ -27,11 +29,12 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users
 from app.licences import ingest_status
 from app.marketdata import close_recon
 from app.marketdata.close_recon_alert import close_recon_alerts
 from psycopg import sql
-from sqlalchemy import Connection, Engine, create_engine, insert, select, text
+from sqlalchemy import Connection, Engine, create_engine, insert, select, text, update
 from sqlalchemy.engine import make_url
 
 from tests.backend.api_app.conftest import backend, clean_env, make_settings  # noqa: F401
@@ -59,6 +62,8 @@ def world(pg_url: str) -> Iterator[Engine]:
                 conn.execute(text("CREATE SCHEMA app"))
                 conn.execute(text("CREATE SCHEMA market"))
                 for table in (
+                    users,
+                    holds,
                     pipeline_runs,
                     trading_calendar,
                     daily_bars,
@@ -67,6 +72,13 @@ def world(pg_url: str) -> Iterator[Engine]:
                     security_reconciliation_diffs,
                 ):
                     table.create(conn)
+                # Only the status projection exists here, never a credential table.
+                conn.execute(text("""
+                    CREATE TABLE app.user_data_licence_status (
+                        id uuid PRIMARY KEY, user_id uuid, status text, created_at timestamptz,
+                        paused_until timestamptz, expires_on date, deleted_at timestamptz
+                    )
+                """))
             yield engine
         finally:
             engine.dispose()
@@ -98,8 +110,9 @@ def record(
     bj_gate: tuple[str, ...] = (),
     unavailable: str | None = None,
     started_at: dt.datetime | None = None,
+    checked_at: dt.datetime | None = None,
 ) -> None:
-    instant = clock(slot, day)
+    instant = checked_at or clock(slot, day)
     present = (
         0 if unavailable else expected - len(missing) - len(suspended) - len(bj_gate)
     )
@@ -477,6 +490,111 @@ def assert_status_message(
     for value in forbidden:
         assert value.casefold() not in alert["message"].casefold()
     assert alert["message"] == f"{DAY} {expected}"
+
+
+def _approved(conn: Connection, owner: uuid.UUID) -> uuid.UUID:
+    licence = uuid.uuid4()
+    conn.execute(insert(users).values(
+        id=owner, username="fixture_" + owner.hex[:12], role="user",
+        status="approved", password_hash="unusable",
+    ))
+    conn.execute(insert(licences).values(
+        id=licence, user_id=owner, status="active", created_at=clock("10:00"),
+    ))
+    return licence
+
+
+def _received(conn: Connection, code: str, licence: uuid.UUID, time: str) -> None:
+    # Deliberately fictional data in this module's disposable database.
+    conn.execute(insert(daily_bars).values(
+        code=code, trade_date=DAY, adj_type="none", source="mairui",
+        source_licence_id=licence, fetched_at=clock(time), is_suspended=False,
+        open=10, high=12, low=9, close=11,
+    ))
+
+
+def test_late_receipts_status_route(
+    conn: Connection, route_alerts_at: Callable[[str], list[dict[str, str]]],
+    synthetic_users: tuple[list[uuid.UUID], list[str]],
+) -> None:
+    (owner, other), forbidden = synthetic_users
+    licence, foreign = _approved(conn, owner), _approved(conn, other)
+    forbidden.extend([str(licence), str(foreign), str(licence)[:8], str(foreign)[:8]])
+    first, second, early, unrelated = SYNTHETIC_CODES
+    record(conn, owner=owner.int, missing=(first, second, early))
+    record(conn, owner=other.int, missing=(first,))
+    record(conn, "19:00", owner=owner.int, missing=(first, second),
+           first_missing=(first, second, early), suspended=(unrelated,))
+    _received(conn, first, licence, "19:01")
+    _received(conn, second, licence, "19:10")
+    _received(conn, early, licence, "19:02")
+    _received(conn, unrelated, foreign, "19:02")
+    before = conn.execute(select(pipeline_runs).order_by(pipeline_runs.c.id)).all()
+    suffix = "；复检未完成 1 人，单列 1 项"
+    for time, detail in (
+        ("19:00", "仍缺 2；17:40 缺 4，已补齐 1"),
+        ("19:05", "复检时缺 2，其中 1 项复检后已取得正式收盘价；17:40 缺 4，复检时已补齐 1"),
+        ("19:10", "复检时缺 2，其中 2 项复检后已取得正式收盘价；17:40 缺 4，复检时已补齐 1"),
+    ):
+        assert_status_message(
+            route_alerts_at(time), f"19:00 收盘复检（2 人）：{detail}{suffix}", forbidden,
+        )
+    assert conn.execute(select(pipeline_runs).order_by(pipeline_runs.c.id)).all() == before
+
+
+def test_late_receipts_require_the_original_owner_and_valid_close(conn: Connection) -> None:
+    owner, other = uuid.uuid4(), uuid.uuid4()
+    licence, foreign = _approved(conn, owner), _approved(conn, other)
+    first, second = SYNTHETIC_CODES[:2]
+    for person, code in ((owner, first), (other, second)):
+        record(conn, owner=person.int, missing=(code,))
+        record(conn, "19:00", owner=person.int, missing=(code,), first_missing=(code,))
+    _received(conn, first, licence, "19:01")
+    _received(conn, second, licence, "19:01")  # Valid price, wrong owner.
+    late = f"{DAY} 19:00 收盘复检（2 人）：复检时缺 2，其中 1 项复检后已取得正式收盘价"
+    legacy = f"{DAY} 19:00 收盘复检（2 人）：仍缺 2；17:40 缺 2，已补齐 0"
+    assert message(conn, "19:05") == late + "；17:40 缺 2，复检时已补齐 0"
+    bar = update(daily_bars).where(daily_bars.c.code == first)
+    bound = update(licences).where(licences.c.id == licence)
+    account = update(users).where(users.c.id == owner)
+    for mutation in (
+        account.values(status="disabled"), account.values(deleted_at=clock("19:02")),
+        bound.values(status="invalid"), bound.values(deleted_at=clock("19:03")),
+        bound.values(paused_until=clock("19:10")), bound.values(created_at=clock("19:01")),
+        bound.values(expires_on=DAY - dt.timedelta(days=1)),
+        insert(holds).values(user_id=owner),
+        bar.values(source_licence_id=foreign), bar.values(source_licence_id=None),
+        bar.values(trade_date=DAY - dt.timedelta(days=1)), bar.values(source="tdx_local"),
+        bar.values(adj_type="qfq"), bar.values(fetched_at=clock("19:00")),
+        bar.values(is_suspended=True), bar.values(is_suspended=None), bar.values(high=None),
+        bar.values(low=0), bar.values(high=10), bar.values(open=8), bar.values(close="NaN"),
+    ):
+        savepoint = conn.begin_nested()
+        conn.execute(mutation)
+        assert message(conn, "19:05") == legacy, mutation
+        savepoint.rollback()
+
+
+def test_previous_day_uses_actual_recheck_time_and_current_licence(conn: Connection) -> None:
+    owner = uuid.uuid4()
+    licence = _approved(conn, owner)
+    codes = SYNTHETIC_CODES[:2]
+    record(conn, owner=owner.int, missing=codes)
+    record(conn, "19:00", owner=owner.int, missing=codes, first_missing=codes,
+           checked_at=clock("19:08"))
+    _received(conn, codes[0], licence, "19:07")  # After the slot, before the actual check.
+    _received(conn, codes[1], licence, "19:09")
+    tomorrow = clock("00:01", DAY + dt.timedelta(days=1))
+    (alert,) = close_recon_alerts(conn, tomorrow)
+    assert alert["message"] == (
+        f"{DAY} 19:00 收盘复检（1 人）：复检时缺 2，其中 1 项复检后已取得正式收盘价；"
+        "17:40 缺 2，复检时已补齐 0"
+    )
+    conn.execute(update(licences).values(expires_on=DAY))
+    assert "仍缺 2" in close_recon_alerts(conn, tomorrow)[0]["message"]
+    conn.execute(update(licences).values(expires_on=None))
+    conn.execute(update(pipeline_runs).values(status="failed"))
+    assert "仍缺 2" in close_recon_alerts(conn, tomorrow)[0]["message"]
 
 
 @pytest.mark.parametrize(
