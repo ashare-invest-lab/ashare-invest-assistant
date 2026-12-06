@@ -50,10 +50,10 @@ QUEUE_NAMES: Final = (
 )
 _CALLED: Final = ("done", "failed")
 _HALT_MESSAGES: Final = {
-    "all": "麦蕊全部采集已暂停（含实时行情、历史日线和例行日线）",
+    "all": "麦蕊全部采集已暂停（含实时行情、分时、历史日线和例行日线）",
     "history": "麦蕊历史日线采集已暂停",
-    "routine": "麦蕊例行日线采集已暂停",
-    "history_and_routine": "麦蕊历史日线和例行日线采集已暂停",
+    "routine": "麦蕊例行日线和分时采集已暂停，日线补缺和多日回补也受影响",
+    "history_and_routine": "麦蕊历史日线、例行日线和分时采集已暂停",
 }
 
 

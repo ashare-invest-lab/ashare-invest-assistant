@@ -20,7 +20,7 @@ from tests.backend.api_app.test_admin_users_patch_t_b150 import offline_client  
 pytestmark = pytest.mark.unit
 NOW = dt.datetime(2026, 10, 12, tzinfo=dt.UTC)
 TS = int(NOW.timestamp())
-ALL = "麦蕊全部采集已暂停（含实时行情、历史日线和例行日线）"
+ALL = "麦蕊全部采集已暂停（含实时行情、分时、历史日线和例行日线）"
 OTHER = [
     {"key": "master.snapshot_rejected", "level": "critical", "message": "名单"},
     {"key": "daily_bars.close_recon", "level": "warning", "message": "对账"},
@@ -85,8 +85,8 @@ def monitor(request, make_settings, monkeypatch, tmp_path):
         (["shared"], "all", ALL),
         (["shared", "history", "routine"], "all", ALL),
         (["history"], "history", "麦蕊历史日线采集已暂停"),
-        (["routine"], "routine", "麦蕊例行日线采集已暂停"),
-        (["history", "routine"], "history_and_routine", "麦蕊历史日线和例行日线采集已暂停"),
+        (["routine"], "routine", "麦蕊例行日线和分时采集已暂停，日线补缺和多日回补也受影响"),
+        (["history", "routine"], "history_and_routine", "麦蕊历史日线、例行日线和分时采集已暂停"),
     ],
 )
 def test_worker_halt_and_clear(monitor, tmp_path, flags, scope, message):
