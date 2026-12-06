@@ -46,6 +46,7 @@ from app.db.tables.strategy import (
 from app.db.tables.users import users
 from app.importing.pipeline import live_snapshots
 from app.market_rules.lots import lot_spec
+from app.marketdata.trading_days import trading_day_expiry
 from app.schemas.enums import Action, DataStatus, GapReason
 from app.signals.admission import run_with_master_guard
 from app.signals.execution import assess, condition
@@ -164,30 +165,7 @@ def same_template_expiry(
     cooldown_days: int,
 ) -> dt.datetime | None:
     """Return the Beijing 15:00 expiry using only sourced trading-calendar rows."""
-    if cooldown_days <= 0:
-        return dt.datetime.combine(previous_created_at.astimezone(BJT).date(), dt.time(15), BJT)
-    start = previous_created_at.astimezone(BJT).date()
-    rows = conn.execute(
-        select(trading_calendar.c.date, trading_calendar.c.is_open)
-        .where(trading_calendar.c.date >= start)
-        .order_by(trading_calendar.c.date)
-    ).all()
-    if not rows or rows[0].date != start:
-        return None
-    local_time = previous_created_at.astimezone(BJT).time().replace(tzinfo=None)
-    count_from = (
-        start if rows[0].is_open and local_time < dt.time(15) else start + dt.timedelta(days=1)
-    )
-
-    open_days = 0
-    for row in rows:
-        if row.date < count_from:
-            continue
-        if row.is_open:
-            open_days += 1
-            if open_days == cooldown_days:
-                return dt.datetime.combine(row.date, dt.time(15), BJT)
-    return None
+    return trading_day_expiry(conn, previous_created_at, cooldown_days)
 
 
 def same_template_release(expiry_at: dt.datetime) -> dict[str, Any]:

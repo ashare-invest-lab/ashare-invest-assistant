@@ -288,9 +288,17 @@ user_restrictions = Table(
     txt("target_id", nullable=False, comment="security_code 或实体 uuid（文本）"),
     ts("until"),
     txt("reason"),
+    uuid_col("source_risk_event_id", comment="来源 RiskEvent 剧集的公开 ID"),
     created_at(),
     ts("removed_at"),
     one_of("kind", RestrictionKind),
     one_of("target_type", ["security", "strategy", "instance"]),
     schema=APP,
+)
+Index(
+    "uq_user_restrictions_user_risk_event",
+    user_restrictions.c.user_id,
+    user_restrictions.c.source_risk_event_id,
+    unique=True,
+    postgresql_where=user_restrictions.c.source_risk_event_id.is_not(None),
 )

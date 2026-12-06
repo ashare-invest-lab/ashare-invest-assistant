@@ -118,8 +118,10 @@ def task(settings: Settings) -> int:
                 )
                 if source.rc1.held is not True:
                     continue
+                config = effective_config(conn, instance.user_id, settings.business.risk_controls)
+                cooling = config.executability.cooling_off_after_stop
                 result, controls = assessed(
-                    effective_config(conn, instance.user_id, settings.business.risk_controls),
+                    config,
                     source,
                     action=Action(strategy["action"]),
                     horizon=Horizon(strategy["horizon"]),
@@ -143,6 +145,7 @@ def task(settings: Settings) -> int:
                     evidence=[e.model_dump(mode="json") for e in result.evidence],
                     at=at,
                     suggestion_id=suggestion.id,
+                    cooling_off_days=cooling.days if cooling.enabled else None,
                 )
                 count += 1
     return count
