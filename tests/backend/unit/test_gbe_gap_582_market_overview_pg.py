@@ -339,6 +339,35 @@ def test_m1206_mo01_future_peer_outside_market_scope_blocks_legacy_batch_on_pg(
     )
 
 
+def test_m1206_mo01_future_peer_outside_trade_day_blocks_legacy_batch_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    older_batch, competing_batch = uuid4(), uuid4()
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    next_day = NOW + dt.timedelta(days=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        # Fictional rows in the per-test database. The next-day peer was fetched
+        # by the cutoff, so only its quote timestamp can invalidate the batch.
+        conn.execute(insert(quotes_snapshot), [
+            dict(code=COMPLETE_INDEX, source="mairui", source_licence_id=licence,
+                 batch_id=batch, ts=stamp, fetched_at=fetched, price=price)
+            for batch, stamp, fetched, price in (
+                (older_batch, older, older, 11),
+                (competing_batch, newer, newer, 98),
+                (competing_batch, next_day, NOW, 99),
+            )
+        ])
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (
+        COMPLETE_INDEX, "11.0000", older,
+    )
+
+
 def test_market_overview_licence_unavailable_prefers_data_licence_gap(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
