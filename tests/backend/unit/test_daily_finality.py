@@ -82,17 +82,17 @@ def test_final_clause_has_same_sql_shape_as_daily_closes() -> None:
 def test_final_clause_matches_python_on_real_pg() -> None:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     try:
         url = make_url(dsn).set(drivername="postgresql+psycopg")
     except ArgumentError:
-        pytest.skip("AIA_TEST_DATABASE_URL 格式无效")
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效", pytrace=False)
     engine = create_engine(url, connect_args={"connect_timeout": 3})
     try:
         try:
             conn = engine.connect()
         except OperationalError:
-            pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG")
+            pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG", pytrace=False)
         with conn:
             trade_date = literal(TRADE_DATE, type_=Date())
             for fetched_at in (BEFORE_FINAL, AT_FINAL, NEXT_DAY, AT_FINAL_UTC):

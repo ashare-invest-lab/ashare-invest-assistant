@@ -1,18 +1,30 @@
 # ruff: noqa: S101 -- test assertions
 """Only fictional evidence, in a newly migrated local temporary database per case."""
 
+import os
 import socket
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
-from sqlalchemy import Connection, func, insert, select, update
+from alembic import command
+from alembic.config import Config
+from psycopg import sql
+from sqlalchemy import Connection, Engine, create_engine, func, insert, select, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
-from src.backend.tests.test_tb172b1a_horizon_versions_pg import world as pg_world  # noqa: F401
+
+from app.db.tables.horizon import horizon_input_versions as table
+from app.db.tables.users import users
+from app.features import horizon_adjust_factors as af
+from app.features.pipeline import prepare
+from tests.backend.pg_drop_support import drop_database
 from tests.backend.unit.test_gdata_a1b_adjust_factors import (
     END,
     FIRST,
@@ -25,11 +37,6 @@ from tests.backend.unit.test_gdata_a1b_adjust_factors import (
     payload,
 )
 
-from app.db.tables.horizon import horizon_input_versions as table
-from app.db.tables.users import users
-from app.features import horizon_adjust_factors as af
-from app.features.pipeline import prepare
-
 D1, D2, T = map(date.fromisoformat, (FIRST, SECOND, END))
 EARLY = NOW - timedelta(days=8)
 IDENTITY = {"user_id": OWNER, "licence_id": LICENCE, "code": "600000"}
@@ -37,8 +44,42 @@ MICRO = timedelta(microseconds=1)
 
 
 @pytest.fixture
-def conn(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
-    with request.getfixturevalue("pg_world").engine.begin() as db:
+def pg_world(monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    preset = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not preset:
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
+    url = make_url(preset)
+    name = "tb172b1a_" + uuid4().hex
+    try:
+        admin = psycopg.connect(
+            url.set(drivername="postgresql").render_as_string(hide_password=False),
+            autocommit=True,
+            connect_timeout=3,
+        )
+    except psycopg.OperationalError:
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL", pytrace=False)
+    with admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            engine = create_engine(url.set(drivername="postgresql+psycopg", database=name))
+            try:
+                config = Config()
+                config.set_main_option(
+                    "script_location",
+                    str(Path(__file__).resolve().parents[3] / "src/backend/migrations"),
+                )
+                monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
+                command.upgrade(config, "head")
+                yield engine
+            finally:
+                engine.dispose()
+        finally:
+            drop_database(admin, name)
+
+
+@pytest.fixture
+def conn(pg_world: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
+    with pg_world.begin() as db:
         for owner in (OWNER, UUID(int=333)):
             db.execute(insert(users).values(id=owner, username="fictional_" + str(owner.int),
                        role="user", status="approved", password_hash="unusable"))  # noqa: S106
@@ -593,8 +634,8 @@ def test_incomplete_calendar(conn: Connection) -> None:
         produce(conn, [event, dependency(conn, "daily_bar"), bar], trade_dates=[D1, fourth])
 
 
-def test_db_persistence_clock(request: pytest.FixtureRequest) -> None:
-    with request.getfixturevalue("pg_world").engine.begin() as db:
+def test_db_persistence_clock(pg_world: Engine) -> None:
+    with pg_world.begin() as db:
         before = db.scalar(select(func.clock_timestamp()))
         assert before <= af._persisted_at(db) <= db.scalar(select(func.clock_timestamp()))
 

@@ -89,7 +89,7 @@ def tt127_pg_url() -> str:
     """从 CI 与本地验收共用的环境变量读取隔离 PG 的基准 DSN。"""
     database_url = os.environ.get("AIA_TEST_DATABASE_URL") or os.environ.get("TT41_DATABASE_URL")
     if not database_url:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL，跳过 PostgreSQL 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL", pytrace=False)
     return database_url
 
 

@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import Engine, create_engine, insert, text
 from sqlalchemy.engine import make_url
+from src.backend.tests.pg_fixture_cleanup import retry_drop_database
 
 from app.aggregates.models import Today
 from app.api.v1.aggregates import router
@@ -69,7 +70,8 @@ def database() -> Iterator[Engine]:
     finally:
         engine.dispose()
         with admin.connect() as conn:
-            conn.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+            statement = text(f'DROP DATABASE "{name}" WITH (FORCE)')
+            retry_drop_database(lambda: conn.execute(statement))
         admin.dispose()
 
 
