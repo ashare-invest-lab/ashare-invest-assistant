@@ -34,9 +34,8 @@ describe('T-F85b 同模板同证券冷却', () => {
   it('到期后夹具不返回该原因，页面不再以该原因为阻断', async () => {
     server.use(http.get(`${API}/non-executable-reasons`, () => HttpResponse.json({ items: [], next_cursor: null })));
     renderPage();
-    expect(await screen.findByTestId('restrictions-page')).toBeInTheDocument();
-    expect(screen.queryByTestId('same-template-cooldown-reasons')).not.toBeInTheDocument();
-    expect(screen.queryByText('同模板同证券冷却')).not.toBeInTheDocument();
+    expect(await screen.findByText('当前无同模板冷却原因')).toBeInTheDocument();
+    expect(screen.queryByTestId(`same-template-cooldown-${cooldownReason.id}`)).not.toBeInTheDocument();
   });
 
 });
