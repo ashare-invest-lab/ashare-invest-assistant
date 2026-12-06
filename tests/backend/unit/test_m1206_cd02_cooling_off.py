@@ -553,3 +553,83 @@ def test_manual_cooling_off_unaffected(world: World, enabled: bool) -> None:
         assert response.status_code == 200
         assert response.json()["status"] == "removed"
         assert [item["kind"] for item in client.get(API).json()["items"]] == ["blocklist"]
+
+
+@pytest.fixture
+def overlapping_cooling(world: World) -> tuple[Owner, Row[Any], Row[Any], Row[Any]]:
+    owner = world.owner()
+    stop_at = _bj(1)
+    world.record(owner, stop_at.isoformat(), at=stop_at)
+    event, = world.rows(risk_events)
+
+    with world.engine.begin() as conn:
+        _id(
+            conn, user_restrictions, user_id=owner.user, kind="cooling_off",
+            target_type="security", target_id=CODE, created_at=_bj(1, 10, 1),
+            until=_bj(9, 15), reason="虚构手工冷静期",
+        )
+    automatic, manual = world.rows(user_restrictions)
+    assert str(automatic.source_risk_event_id) == event.detail["payload"]["id"]
+    assert manual.source_risk_event_id is None
+    for restriction in (automatic, manual):
+        assert (restriction.user_id, restriction.kind, restriction.target_type,
+                restriction.target_id) == (owner.user, "cooling_off", "security", CODE)
+        assert restriction.removed_at is None
+
+    candidate_at = _bj(1, 10, 2)
+    assert automatic.created_at < manual.created_at <= candidate_at < automatic.until < manual.until
+    cooling = world.candidate_reasons(owner, candidate_at)["COOLING_OFF"]
+    assert cooling.status == "active"
+    assert cooling.next_check_at == manual.until
+    return owner, automatic, manual, cooling
+
+
+def test_auto_cooling_still_valid_keeps_candidate_reason_on_manual_delete(
+    world: World, overlapping_cooling: tuple[Owner, Row[Any], Row[Any], Row[Any]],
+) -> None:
+    owner, automatic, manual, cooling = overlapping_cooling
+    world.at = _bj(2)
+    assert world.at < automatic.until
+
+    with world.client(owner) as client:
+        response = client.delete(f"{API}/{manual.id}")
+    assert response.status_code == 200
+    assert response.json()["status"] == "removed"
+    assert response.json()["recheck"] == {
+        "remaining_reason_ids": [str(cooling.id)], "released_reason_ids": [],
+    }
+
+    automatic_after, manual_after = world.rows(user_restrictions)
+    assert (automatic_after.id, automatic_after.removed_at) == (automatic.id, None)
+    assert (manual_after.id, manual_after.removed_at) == (manual.id, world.at)
+    with world.engine.connect() as conn:
+        reason = conn.execute(select(non_executable_reasons).where(
+            non_executable_reasons.c.id == cooling.id,
+        )).one()
+    assert reason.status == "active"
+    assert reason.next_check_at == automatic.until
+    assert dt.datetime.fromisoformat(reason.release_condition["at"]) == automatic.until
+
+
+def test_auto_cooling_expired_at_recheck_is_released_on_manual_delete(
+    world: World, overlapping_cooling: tuple[Owner, Row[Any], Row[Any], Row[Any]],
+) -> None:
+    owner, automatic, manual, cooling = overlapping_cooling
+    world.at = _bj(8, 15, 1)
+    assert automatic.until < world.at < manual.until
+
+    with world.client(owner) as client:
+        response = client.delete(f"{API}/{manual.id}")
+    assert response.status_code == 200
+    assert response.json()["status"] == "removed"
+    assert response.json()["recheck"] == {
+        "remaining_reason_ids": [], "released_reason_ids": [str(cooling.id)],
+    }
+
+    with world.engine.connect() as conn:
+        reason = conn.execute(select(non_executable_reasons).where(
+            non_executable_reasons.c.id == cooling.id,
+        )).one()
+    assert reason.status == "released"
+    assert reason.released_at == world.at
+    assert reason.released_by == "system"
