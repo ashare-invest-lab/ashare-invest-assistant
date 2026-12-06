@@ -38,6 +38,7 @@ def pg_engine() -> Iterator[Engine]:
     if not preset:
         pytest.skip("AIA_TEST_DATABASE_URL 未设置")
     url = make_url(preset)
+    # RT-03 在 box 使用 55431，既有 55432 预检入口保持兼容。
     # The hosted CI job provisions its own loopback service on port 5432.
     endpoint = (url.port, url.database)
     ci_service = os.environ.get("GITHUB_ACTIONS") == "true" and endpoint == (5432, "o67_aia_test")
@@ -45,7 +46,7 @@ def pg_engine() -> Iterator[Engine]:
         url.host != "127.0.0.1"
         or url.username != "aia"
         or url.query
-        or (url.port != 55432 and not ci_service)
+        or (url.port not in {55431, 55432} and not ci_service)
     ):
         pytest.fail("G-DATA-C4 需要隔离的回环 PostgreSQL 测试服务")
 
