@@ -877,7 +877,8 @@ def write_candidate(
             )
         cooling_until: list[dt.datetime | None] = []
         for restriction in locked.execute(
-            select(user_restrictions).where(
+            # 只取用到的列：CI 的 0030 模板库没有后续迁移新增的列。
+            select(user_restrictions.c.kind, user_restrictions.c.until).where(
                 user_restrictions.c.user_id == user_id,
                 user_restrictions.c.created_at <= content.created_at,
                 or_(
