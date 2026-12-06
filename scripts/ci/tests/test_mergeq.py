@@ -56,11 +56,20 @@ case "$*" in
   "api repos/"*"/actions/workflows/ci.yml/runs?"*) echo "${{FAKE_PR_CI_HISTORY:-$empty_object}}" ;;
   *"api repos/"*) printf 'abcdef0123456789abcdef0123456789abcdef01\\n' ;;
   "run list "*) printf 'abcdef0123456789abcdef0123456789abcdef01 completed %s\\n' "${{FAKE_MAIN_CI:-success}}" ;;
-  "pr list "*)
-    if [ "${{FAKE_STOP_AFTER_TWO_ROUNDS:-0}}" = 1 ] && [ "$(grep -c '^pr list ' "$MQ_RT/gh-calls")" -eq 3 ]; then
+  "pr list "*) printf '[]\\n' ;;  # mergeq-stall.sh
+  "api graphql "*)
+    if [ "${{FAKE_STOP_AFTER_TWO_ROUNDS:-0}}" = 1 ] && [ "$(grep -c '^api graphql ' "$MQ_RT/gh-calls")" -eq 3 ]; then
       touch "$MQ_RT/mergeq.STOP"
+      unset FAKE_PR_PAGES FAKE_PR_LIST
+    fi
+    if [ -v FAKE_PR_PAGES ]; then
+      printf '%s\\n' "$FAKE_PR_PAGES"
+      exit "${{FAKE_LIST_RC:-0}}"
     else
-      printf '%s\\n' "${{FAKE_PR_LIST:-[]}}"
+      jq -n --arg numbers "${{FAKE_PR_LIST:-}}" '
+        [$numbers | split("\\n")[] | {{number:tonumber, isDraft:false}}] as $nodes
+        | {{data:{{repository:{{pullRequests:{{nodes:$nodes, totalCount:($nodes | length),
+            pageInfo:{{hasNextPage:false, endCursor:null}}}}}}}}}}'
     fi
     ;;
   "pr view 12 "*"mergeCommit"*|"pr view 13 "*"mergeCommit"*|"pr view 14 "*"mergeCommit"*) printf '{MAIN_SHA}\\n' ;;
@@ -80,7 +89,7 @@ case "$*" in
     file="src/a.py"
     if [ "${{FAKE_FILES:-sensitive}}" = sensitive ]; then file="deploy/env/.env"; fi
     statusCheckRollup='[{{"name":"ci","conclusion":"SUCCESS"}}]'
-    round=$(grep -c '^pr list ' "$MQ_RT/gh-calls")
+    round=$(grep -c '^api graphql ' "$MQ_RT/gh-calls")
     jq -n --arg n "$3" --arg round "$round" --arg mergeable "$mergeable" --arg file "$file" \\
       --argjson checks "${{FAKE_STATUS_CHECK_ROLLUP:-$statusCheckRollup}}" \\
       --argjson heads '{json.dumps(PR_HEADS)}' --argjson views "${{FAKE_PR_VIEWS:-$empty_object}}" '
@@ -206,11 +215,70 @@ def test_nonzero_main_failure_is_not_fake_wait(tmp_path: Path) -> None:
 
 
 def test_pr_list_failure_is_logged(tmp_path: Path) -> None:
-    require_tools(); bindir, rt = tmp_path / "bin", tmp_path / "runtime"; bindir.mkdir(); rt.mkdir(); make_gh(bindir / "gh")
-    env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "GH_REPO": "test/example", "MQ_RT": str(rt), "MQ_GH_TIMEOUT": "1", "MQ_SLEEP": "0", "MQ_ONCE": "1", "FAKE_GH_FAIL_ON": "pr list"}
-    result = run(["bash", str(MERGEQ)], env)
+    result, rt = run_merge_case(tmp_path, "api graphql")
     assert result.returncode == 0
     assert "GH-FAIL 列 PR rc=7" in (rt / "mergeq.log").read_text()
+
+
+def pr_page(nodes, total, more=False):
+    connection = {"nodes": nodes, "totalCount": total,
+                  "pageInfo": {"hasNextPage": more, "endCursor": "cursor" if more else None}}
+    return json.dumps({"data": {"repository": {"pullRequests": connection}}})
+
+
+def test_pr_pages_skip_drafts_before_view_and_keep_priority(tmp_path: Path) -> None:
+    first = [{"number": n, "isDraft": True} for n in range(100, 150)]
+    last = [{"number": n, "isDraft": False} for n in (13, 14, 12)]
+    pages = pr_page(first, 53, more=True) + "\n" + pr_page(last, 53)
+    result, rt = run_merge_case(
+        tmp_path, priority="100\n14\n", FAKE_PR_PAGES=pages, FAKE_GATE_REJECT_PR="12",
+        views={"14": {"isDraft": True}},
+    )
+    assert result.returncode == 0
+    calls = (rt / "gh-calls").read_text()
+    assert "api graphql --paginate -f owner=test -f name=example" in calls
+    assert 'pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor)' in calls
+    assert "pageInfo { hasNextPage endCursor } nodes { number isDraft }" in calls
+    assert [c.split()[2] for c in calls.splitlines()
+            if c.startswith("pr view ") and "mergeCommit" not in c] == ["14", "12", "13"]
+    assert [c.split()[2] for c in calls.splitlines() if c.startswith("pr merge ")] == ["13"]
+    log = (rt / "mergeq.log").read_text()
+    assert "#14 跳过：draft" in log and "#12 合并门禁拒绝" in log
+
+
+@pytest.mark.parametrize("pages", [pr_page([], 0), pr_page([{"number": 12, "isDraft": True}], 1)])
+def test_no_ready_pr_is_not_a_list_failure(tmp_path: Path, pages: str) -> None:
+    result, rt = run_merge_case(tmp_path, FAKE_PR_PAGES=pages)
+    assert result.returncode == 0
+    assert "pr view " not in (rt / "gh-calls").read_text()
+    assert "本轮无可合" in (rt / "mergeq.log").read_text()
+
+
+READY = [{"number": 12, "isDraft": False}]
+
+
+@pytest.mark.parametrize(("pages", "rc"), [
+    (pr_page(READY, 2, more=True), 7),
+    (pr_page(READY, 2, more=True), 124),
+    (pr_page(READY, 1), 7),
+    (pr_page(READY, 1, more=True), 0),
+    (pr_page(READY, 2), 0),
+    (pr_page(READY, 3, more=True) + "\n" + pr_page([{"number": 13, "isDraft": False}], 2), 0),
+    (pr_page(READY, 2, more=True) + "\n" + pr_page(READY, 2), 0),
+    (pr_page([{"number": 12}], 1), 0),
+    (pr_page([{"number": "12", "isDraft": False}], 1), 0),
+    (json.dumps({**json.loads(pr_page(READY, 1)), "errors": [{"message": "partial"}]}), 0),
+    (pr_page(READY, 1) + "\n{", 0),
+    ("", 0),
+])
+def test_bad_pr_pages_abort_before_view(tmp_path: Path, pages: str, rc: int) -> None:
+    result, rt = run_merge_case(tmp_path, FAKE_PR_PAGES=pages, FAKE_LIST_RC=str(rc))
+    assert result.returncode == 0
+    kind = "GH-TIMEOUT" if rc == 124 else "GH-FAIL"
+    assert f"{kind} 列 PR rc={rc}" in (rt / "mergeq.log").read_text()
+    assert f"{kind} 列 PR" in (rt / "mergeq.heartbeat").read_text()
+    calls = (rt / "gh-calls").read_text()
+    assert "pr view " not in calls and "pr merge " not in calls
 
 
 def test_pr_view_failure_aborts_before_gate(tmp_path: Path) -> None:
@@ -276,7 +344,7 @@ def test_merge_failure_skips_pr_with_failed_head_as_base(
 
     assert result.returncode == 0
     calls = (rt / "gh-calls").read_text()
-    assert "pr list -R test/example --state open --base main " in calls
+    assert 'pullRequests(states: OPEN, baseRefName: "main",' in calls
     assert "pr merge 13 " not in calls and "/compare/" not in calls
     assert ("pr view 13 " in calls) == listed
     reasons = [
