@@ -27,10 +27,17 @@ def delayed_until(
 ) -> dt.datetime | None:
     if batch_kind != "backfill" and window is None:
         return None
+    until = protected_until(now)
+    return until if until and covered(conn, until.date()) else None
+
+
+def protected_until(now: dt.datetime, *, realtime_tail: bool = False) -> dt.datetime | None:
+    """Pure open-day schedule, also usable after the last blocking authorization check."""
     local = now.astimezone(BEIJING)
-    for start, end in ((dt.time(9, 30), dt.time(11, 30)), (dt.time(13), dt.time(14, 57)),
+    afternoon_end = dt.time(15) if realtime_tail else dt.time(14, 57)
+    for start, end in ((dt.time(9, 30), dt.time(11, 30)), (dt.time(13), afternoon_end),
                        (dt.time(17), dt.time(17, 45))):
-        if start <= local.time() < end and covered(conn, local.date()):
+        if start <= local.time() < end:
             return dt.datetime.combine(local.date(), end, BEIJING)
     return None
 

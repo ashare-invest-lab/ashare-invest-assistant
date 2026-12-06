@@ -74,14 +74,14 @@ class Page:
 def _grant(now: dt.datetime) -> Grant:
     if verification_is_offline():
         raise RefusedError("offline")
+    grant = read_rate_grant(now, receipt=RECEIPT, requester=REQUESTER, endpoint=SCOPE)
     for gate in (daily_lists.STOP, daily_lists.HALT, fetcher.HALT, fetcher.ROUTINE_HALT):
         try:
             gate.lstat()
         except FileNotFoundError:
             continue
         raise RefusedError("halt_present")
-    grant = read_rate_grant(now, receipt=RECEIPT, requester=REQUESTER, endpoint=SCOPE)
-    if grant is None:
+    if grant is None or grant.expires_at is None:
         raise RefusedError("adjusted_scope_unavailable")
     return grant
 
@@ -298,7 +298,8 @@ def capture(
                 user_id=grant.owner, path=page.path, query=page.query, secret=secret,
                 priority=Priority.P2, clock=clock, stop=daily_lists.STOP, halt=fetcher.HALT,
                 decimal=True, preflight=preflight, wire_allowed=reserve, wire_recheck=recheck,
-                on_raw_response=received, on_transport=activity, persist_network_backoff=True,
+                wire_deadline=grant.expires_at, on_raw_response=received, on_transport=activity,
+                persist_network_backoff=True,
             )
         except egress.WireNetworkError:
             raise RefusedError("result_unknown" if sent else "not_sent") from None

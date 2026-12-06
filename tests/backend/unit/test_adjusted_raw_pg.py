@@ -72,7 +72,8 @@ def case(world, monkeypatch, capsys):  # noqa: F811
     if os.getuid() != 0:
         # Only root can own the protected fixture. Keep revocation observable on nonroot CI.
         monkeypatch.setattr(raw, "read_rate_grant", lambda *a, **kw: (
-            Grant(w.owner_id, w.licence, 2, hashlib.sha256(w.path.read_bytes()).hexdigest())
+            Grant(w.owner_id, w.licence, 2, hashlib.sha256(w.path.read_bytes()).hexdigest(),
+                  expires_at=dt.datetime.fromisoformat(json.loads(w.path.read_bytes())["expires_at"]))
             if w.path.exists() and a[0] < dt.datetime.fromisoformat(
                 json.loads(w.path.read_bytes())["expires_at"]
             ) else None
@@ -273,6 +274,9 @@ def test_refund_after_reservation_and_allow_clean_reentry(case, monkeypatch):
     w.reply = lambda n: ("ok", json.dumps(BARS if n == 1 else [EVENT]).encode())
 
     def interrupt_after_insert(_conn, _cur, sql, *_args):
+        if fault == "last_window" and fired == ["insert", "shared"] and "FROM market.daily_bars" in sql:
+            fired.append("last_select")
+            w.now += dt.timedelta(milliseconds=1)
         if "INSERT INTO market.raw_payloads" not in sql or fired:
             return
         fired.append("insert")
@@ -302,18 +306,26 @@ def test_refund_after_reservation_and_allow_clean_reentry(case, monkeypatch):
         return wait
 
     faults = ("revoke", "expire", "routine", "stop", "p2", "last_ms", "last_revoke", "last_removed")
+    faults += ("last_window",)
     with monkeypatch.context() as patch:
         patch.setattr(egress, "_history_yield", final_yield)
         event.listen(w.engine, "after_cursor_execute", interrupt_after_insert)
         try:
             for index, fault in enumerate(faults, start=1):
                 fired.clear()
+                if fault == "last_window":
+                    w.now = START - dt.timedelta(hours=5, milliseconds=1)
+                    with w.engine.begin() as conn:
+                        conn.execute(update(daily_bars).values(fetched_at=w.now - dt.timedelta(seconds=1)))
                 if fault == "last_ms":
                     end = (w.now + dt.timedelta(milliseconds=1)).isoformat()
                     w.raw(json.dumps(json.loads(original) | {"expires_at": end}))
                 assert w.run("jnfh" if fault.startswith("last_") else "hfq") == 1, fault
                 assert fired and not w.calls, fault
-                if fault.startswith("last_"):
+                if fault == "last_window":
+                    assert fired == ["insert", "shared", "last_select"]
+                    assert "higher_priority_pending" in w.output
+                elif fault.startswith("last_"):
                     assert fired == ["insert", "shared"]
                 with w.engine.begin() as conn:
                     assert conn.scalar(select(raw_payloads.c.id)) is None
@@ -322,6 +334,8 @@ def test_refund_after_reservation_and_allow_clean_reentry(case, monkeypatch):
                     assert {r.scope for r in buckets} == {"provider", "history", f"licence:{w.licence}"}
                     assert all(r.http_attempts == r.quota_units == 0 and not r.wire_charged
                                and r.token is None for r in buckets), fault
+                    if fault == "last_window":
+                        conn.execute(update(daily_bars).values(fetched_at=START - dt.timedelta(minutes=1)))
                     if fault == "last_removed":
                         conn.execute(update(watchlist_items).values(removed_at=None))
                 fetcher.ROUTINE_HALT.unlink(missing_ok=True)

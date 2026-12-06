@@ -653,6 +653,36 @@ def _history_yield(
     return None
 
 
+def _recheck_wire(
+    engine: Engine, priority: Priority, clock: Callable[[], dt.datetime],
+    recheck: Callable[[], None], deadline: dt.datetime | None,
+) -> None:
+    from app.db.tables.market import trading_calendar
+    from app.ingest.daily_bars_plan import BEIJING
+    from app.ingest.daily_bars_schedule import protected_until
+
+    started = clock()
+    day = started.astimezone(BEIJING).date()
+    opened = None
+    if priority == Priority.P2:
+        try:
+            with engine.connect() as conn:
+                opened = conn.scalar(
+                    select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
+                )
+        except SQLAlchemyError:
+            raise EgressDenied("shared_limiter_unavailable") from None
+    recheck()
+    # No SQL, Redis, receipt reads or waits after this sample. A new day needs fresh eligibility.
+    now = clock()
+    if now < started or now.astimezone(BEIJING).date() != day or (deadline and now >= deadline):
+        raise EgressDenied("wire_authorization_denied")
+    if priority == Priority.P2 and opened is not False and (
+        until := protected_until(now, realtime_tail=True)
+    ):
+        raise EgressDenied("higher_priority_pending", until=until)
+
+
 def mairui_get(
     *,
     lease: EgressLease | None,
@@ -872,9 +902,8 @@ def mairui_get(
                             check_gates()
                             check_shared_state()
                         if wire_recheck is not None:
-                            wire_recheck()
-                        # The queued receipt and shared gates may have blocked past expiry.
-                        if wire_deadline is not None and clock() >= wire_deadline:
+                            _recheck_wire(engine, priority, clock, wire_recheck, wire_deadline)
+                        elif wire_deadline is not None and clock() >= wire_deadline:
                             raise EgressDenied("wire_authorization_denied")
                     except Exception as exc:
                         observe_transport("wire_reject", {"path": path})
