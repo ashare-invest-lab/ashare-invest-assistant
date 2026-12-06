@@ -241,6 +241,19 @@ def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
     return True
 
 
+def _stock_days(conn: Connection, grant: Scope, code: str) -> tuple[dt.date, ...]:
+    # The provider path drops the exchange. Bind that six-digit symbol to one stock.
+    sec = securities.c
+    matching = conn.execute(
+        select(sec.code, sec.exchange).where(
+            sec.type == "stock", sec.code.in_((code[:6] + ".SH", code[:6] + ".SZ"))
+        )
+    ).all()
+    if matching != [(code, code[-2:])]:
+        raise FundFlowError("fund_flow_stock_identity_unconfirmed")
+    return open_days(conn, grant.start, grant.end)
+
+
 def fetch_fund_flow(
     engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
 ) -> Receipt:
@@ -258,16 +271,7 @@ def fetch_fund_flow(
             old = read_receipt(conn, grant, code, clock())
             if old is not None:
                 return old
-            # The provider path drops the exchange. Bind that six-digit symbol to one stock.
-            sec = securities.c
-            matching = conn.execute(
-                select(sec.code, sec.exchange).where(
-                    sec.type == "stock", sec.code.in_((code[:6] + ".SH", code[:6] + ".SZ"))
-                )
-            ).all()
-            if matching != [(code, code[-2:])]:
-                raise FundFlowError("fund_flow_stock_identity_unconfirmed")
-            days = open_days(conn, grant.start, grant.end)
+            days = _stock_days(conn, grant, code)
         if len(days) != 20 or (days[0], days[-1]) != (grant.start, grant.end):
             raise FundFlowError("fund_flow_requires_twenty_open_sessions")
         identity = _identity(grant.user_id, grant.licence_id, code, grant.start, grant.end)
@@ -279,14 +283,23 @@ def fetch_fund_flow(
         packet: tuple[bytes, dt.datetime] | None = None
 
         def ready() -> None:
-            now = clock()
+            current = scope()
             _check_halt()
+            now = clock()
             if (
-                scope() != grant
+                current != grant
                 or not grant.not_before <= now < grant.expires_at
                 or grant.end > now.astimezone(BEIJING).date()
             ):
                 raise FundFlowError("fund_flow_scope_changed_or_expired")
+
+        def recheck() -> None:
+            # The committed marker already consumes one call. Recheck only eligibility.
+            with engine.connect() as conn:
+                _bound(conn, grant, code, clock())
+                if _stock_days(conn, grant, code) != days:
+                    raise FundFlowError("fund_flow_calendar_changed")
+            ready()
 
         def reserve() -> bool:
             nonlocal reserved
@@ -375,6 +388,8 @@ def fetch_fund_flow(
                 decimal=True,
                 preflight=ready,
                 wire_allowed=allowed,
+                wire_recheck=recheck,
+                wire_deadline=grant.expires_at,
                 on_raw_response=received,
                 on_transport=activity,
                 persist_network_backoff=True,

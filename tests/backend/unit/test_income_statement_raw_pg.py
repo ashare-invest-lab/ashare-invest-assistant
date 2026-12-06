@@ -45,7 +45,7 @@ from app.reports.models import DailyReport
 from app.workers import daily, jobs
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, func, insert, select, text, update
+from sqlalchemy import Engine, event, func, insert, select, text, update
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import pg_engine as pg_engine  # noqa: F401
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
 
@@ -614,3 +614,105 @@ def test_the_command_opens_its_own_engine(world: SimpleNamespace, monkeypatch) -
     assert requested is not None and abs((requested - real).total_seconds()) < 600
     assert probe == []  # the halt directory was probed and left as it was
     assert _values(w.get(user)) == [("2026-09-30", "0"), ("2025-09-30", "-13.25")]
+
+
+@pytest.mark.parametrize("name", ["income-statement-raw", "fund-flow-raw"])
+@pytest.mark.parametrize("outcome", ["ok", "unknown"])
+def test_sibling_wire_reentry(world, monkeypatch, name, outcome):
+    """Commit the marker, veto repeatedly, then send once through the CLI dispatcher."""
+    w = world
+    owner, licence = w.owner()
+    flow = name == "fund-flow-raw"
+    monkeypatch.setenv("DATABASE_URL", w.engine.url.render_as_string(hide_password=False))
+    monkeypatch.delenv("APP_MASTER_KEY", raising=False)
+    monkeypatch.setattr(egress, "install_guard", lambda: None)
+    if flow:
+        monkeypatch.setattr(fund_flow_raw, "AUTHORIZATION", w.path)
+        monkeypatch.setattr(fund_flow_raw, "HALT", w.gates.domain)
+        monkeypatch.setitem(cli.COMMANDS[name].__kwdefaults__, "clock", w.clock)
+        spec = {
+            "kind": fund_flow_raw.KIND, "user_id": str(owner), "licence_id": str(licence),
+            "receipt_id": str(uuid.uuid4()), "codes": [STOCK], "max_calls": 1,
+            "start": str(DAY - dt.timedelta(days=27)), "end": str(DAY),
+            "not_before": (START - dt.timedelta(days=1)).isoformat(),
+            "expires_at": (START + dt.timedelta(days=1)).isoformat(),
+        }
+        payload = json.dumps([{"t": str(DAY), "zmbtdcje": "6"}]).encode()
+    else:
+        monkeypatch.setattr(command, "_clock", w.clock)
+        spec = w.scope(owner, licence)
+        payload = PAYLOAD
+    w.reply = lambda n: (outcome, payload)
+
+    def dispatch():
+        return w.dispatch(name, "capture", "--code", STOCK)
+
+    def after_insert(_conn, _cursor, sql, *_args):
+        nonlocal inserted
+        if inserted or "INSERT INTO market.raw_payloads" not in sql:
+            return
+        inserted = True
+        if fault == "revoke":
+            w.path.unlink()
+        elif fault == "expire":
+            w.now += dt.timedelta(milliseconds=1)
+        elif fault == "halt":
+            w.gates.domain.touch()
+        elif fault == "yield":
+            w.now += dt.timedelta(milliseconds=1)
+        elif fault == "licence":
+            with w.engine.begin() as conn:
+                conn.execute(update(user_data_licences).values(expires_on=DAY - dt.timedelta(days=1)))
+
+    def pause():
+        if inserted and fault == "pause":
+            raise egress.EgressDenied("shared_pause")
+
+    faults = ["revoke", "expire", "halt", "pause", "licence"]
+    if flow:
+        faults.append("yield")
+    with monkeypatch.context() as patch:
+        patch.setattr(egress, "_check_operator_pause", pause)
+        event.listen(Engine, "after_cursor_execute", after_insert)
+        try:
+            for index, fault in enumerate(faults, 1):
+                inserted = False
+                w.now = START - dt.timedelta(hours=5, milliseconds=1) if fault == "yield" else START
+                short = (w.now + dt.timedelta(milliseconds=1)).isoformat()
+                w.raw(json.dumps(spec | {"expires_at": short} if fault == "expire" else spec))
+                rc, out, line = dispatch()
+                assert inserted and rc == 1 and not w.calls, (fault, line, w.calls, w.ledger())
+                if fault in ("yield", "pause"):
+                    assert out["refused"] == ("shared_pause" if fault == "pause" else "higher_priority_pending")
+                with w.engine.begin() as conn:
+                    assert list(conn.scalars(select(ingest_request_log.c.status))) == ["dropped"] * index
+                    assert conn.scalar(select(raw_payloads.c.id)) is None
+                    buckets = conn.execute(select(mairui_egress_limits)).all()
+                    assert {r.scope for r in buckets} == {"provider", f"licence:{licence}"} | (
+                        {"history"} if flow else set()
+                    )
+                    assert all(r.http_attempts == r.quota_units == 0 and not r.wire_charged
+                               and r.token is None for r in buckets)
+                    if fault == "licence":
+                        conn.execute(update(user_data_licences).values(expires_on=None))
+                w.gates.domain.unlink(missing_ok=True)
+        finally:
+            event.remove(Engine, "after_cursor_execute", after_insert)
+
+    w.now = START
+    w.raw(json.dumps(spec))
+    rc, out, line = dispatch()
+    assert rc == int(outcome == "unknown"), line
+    assert w.seen == [(1, 1)] and len(w.calls) == 1 and w.ledger()[-1] == 1
+    if outcome == "ok":
+        assert out["sha256"] == hashlib.sha256(payload).hexdigest()
+    else:
+        with w.engine.connect() as conn:
+            assert conn.execute(select(raw_payloads.c.status, raw_payloads.c.pinned)).one() == (
+                "attempted", True
+            )
+            assert "queued" in conn.scalars(select(ingest_request_log.c.status))
+    w.now += LATER
+    for _ in range(2):
+        assert dispatch()[0] == int(not flow or outcome == "unknown")
+    assert len(w.calls) == 1 and w.ledger()[-1] == 1

@@ -270,11 +270,17 @@ def capture_income_statement(
         packet: tuple[bytes, dt.datetime] | None = None
 
         def ready() -> None:
-            moment = clock()
+            current = scope()
             _check_halt()
-            if scope() != grant:
+            if current != grant:
                 raise IncomeStatementError("income_statement_scope_changed")
-            _window(grant, moment)
+            _window(grant, clock())
+
+        def recheck() -> None:
+            # The committed marker already consumes the budget. Recheck only eligibility.
+            with engine.connect() as conn:
+                _bound(conn, grant, code, clock())
+            ready()
 
         def reserve() -> bool:
             nonlocal reserved, reserved_at
@@ -359,10 +365,14 @@ def capture_income_statement(
                 halt=daily_lists.HALT,
                 preflight=ready,
                 wire_allowed=allowed,
+                wire_recheck=recheck,
+                wire_deadline=grant.expires_at,
                 on_raw_response=received,
                 on_transport=activity,
                 persist_network_backoff=True,
             )
+        except IncomeStatementError:
+            raise
         except egress.EgressDenied as exc:
             if denied is not None and exc.code == "wire_authorization_denied":
                 raise denied from None
