@@ -1484,3 +1484,171 @@ def test_stop_loss_evidence_key_without_value(
         in caplog.text
     )
     assert world.rows(user_restrictions) == []
+
+
+def _remove_calendar_day_three(world: World) -> None:
+    with world.engine.begin() as conn:
+        conn.execute(
+            delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
+        )
+
+
+def _restore_calendar_day_three(world: World) -> None:
+    with world.engine.begin() as conn:
+        _calendar(conn, range(3, 4))
+
+
+@pytest.mark.parametrize(
+    ("retry", "db_now", "expected"),
+    [
+        pytest.param(_bj(8), _bj(12), False, id="late-after-expired-evaluation"),
+        pytest.param(_bj(8), _bj(8, 11), True, id="unexpired-at-db-time"),
+        pytest.param(_bj(8), _bj(1), True, id="future-evaluation"),
+        pytest.param(_bj(8), _bj(8).replace(year=2040), False, id="historical-replay"),
+        pytest.param(_bj(8), _bj(9, 15), False, id="expires-at-db-time"),
+        pytest.param(_bj(9, 15), _bj(1), False, id="expires-at-future-evaluation"),
+        pytest.param(_bj(1, 11), _bj(8), False, id="older-than-stored-evaluation"),
+    ],
+)
+def test_retry_cleared_episode_db_clock(
+    world: World, retry: dt.datetime, db_now: dt.datetime, expected: bool
+) -> None:
+    world.owner()
+    world.switch(True)
+    _remove_calendar_day_three(world)
+    world.run(at=_bj(1))
+    world.run(at=_bj(2), price="10")
+    first, cleared = world.rows(risk_events)
+    assert cleared.detail["payload"]["status"] == "cleared"
+    _restore_calendar_day_three(world)
+    world.patch.setattr(events, "_db_now", lambda _: db_now, raising=False)
+    if db_now == _bj(12):
+        world.run(at=db_now, price="10")
+        assert world.rows(user_restrictions) == []
+    world.run(at=retry, price="10")
+    assert world.rows(risk_events) == [first, cleared]
+    assert [(r.created_at, r.until) for r in world.rows(user_restrictions)] == (
+        [(retry, _bj(9, 15))] if expected else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("retry", "enabled"),
+    [
+        pytest.param(_bj(8), True, id="repair"),
+        pytest.param(_bj(9, 15), True, id="first-expired"),
+        pytest.param(_bj(12, 15), True, id="both-expired"),
+        pytest.param(_bj(8), False, id="disabled"),
+    ],
+)
+def test_retry_across_take_profit_episodes(
+    world: World, retry: dt.datetime, enabled: bool
+) -> None:
+    owner = world.owner()
+    other = world.owner(with_suggestion=False)
+    world.switch(True)
+    _remove_calendar_day_three(world)
+    world.record(other, _bj(1).isoformat(), at=_bj(1))
+    world.run(at=_bj(1))
+    world.run(at=_bj(1, 11), price="10")
+    world.run(at=_bj(2))
+    world.run(at=_bj(2, 11), price="10")
+    world.run(at=_bj(2, 13), price="12")
+    episodes = [
+        r.detail["payload"] for r in world.rows(risk_events) if r.user_id == owner.user
+    ]
+    first, cleared, second, cleared_again, latest = episodes
+    assert first["id"] == cleared["id"] and second["id"] == cleared_again["id"]
+    assert cleared["status"] == cleared_again["status"] == "cleared"
+    assert latest["message"] == "RC1触发：take_profit"
+    assert len({first["id"], second["id"], latest["id"]}) == 3
+    assert world.rows(user_restrictions) == []
+    _restore_calendar_day_three(world)
+    world.switch(enabled)
+    for _ in range(2):
+        world.run(at=retry, price="12")
+    rows = world.rows(user_restrictions)
+    # 第二剧集的截止比第一剧集晚一个开市日。
+    due = [(first["id"], _bj(9, 15)), (second["id"], _bj(12, 15))]
+    assert sorted((str(r.source_risk_event_id), r.until) for r in rows) == sorted(
+        (source, until) for source, until in due if enabled and until > retry
+    )
+    assert all(r.user_id == owner.user and r.created_at == retry for r in rows)
+    if enabled and retry == _bj(8):
+        with world.client(owner) as client:
+            assert client.delete(f"{API}/{rows[0].id}").status_code == 200
+        world.run(at=retry, price="12")
+        removed, kept = world.rows(user_restrictions)
+        assert removed.id == rows[0].id and removed.removed_at == retry
+        assert kept.id == rows[1].id and kept.removed_at is None
+
+
+@pytest.mark.parametrize(
+    ("stored", "fallback", "retry", "expiry", "gap"),
+    [
+        pytest.param(
+            None,
+            _bj(2).isoformat(),
+            _bj(8),
+            _bj(12, 15),
+            False,
+            id="missing-then-valid",
+        ),
+        pytest.param(
+            "malformed", _bj(1).isoformat(), _bj(9, 15), None, False, id="expired"
+        ),
+        pytest.param(
+            _bj(2).isoformat(),
+            _bj(1).isoformat(),
+            _bj(8),
+            _bj(12, 15),
+            False,
+            id="stored-wins",
+        ),
+        pytest.param(None, "2030-10-01T10:00:00", _bj(8), None, True, id="naive"),
+        pytest.param(None, _bj(9).isoformat(), _bj(8), None, True, id="future"),
+    ],
+)
+def test_retry_unchanged_stop_evidence(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+    stored: str | None,
+    fallback: str,
+    retry: dt.datetime,
+    expiry: dt.datetime | None,
+    gap: bool,
+) -> None:
+    owner = world.owner()
+    _remove_calendar_day_three(world)
+    world.record(owner, stored, at=_bj(2))
+    (event,) = world.rows(risk_events)
+    _restore_calendar_day_three(world)
+    caplog.clear()
+    world.record(owner, fallback, at=retry)
+    assert world.rows(risk_events) == [event]
+    source = event.detail["payload"]["id"]
+    assert [
+        (str(r.source_risk_event_id), r.created_at, r.until)
+        for r in world.rows(user_restrictions)
+    ] == ([(source, retry, expiry)] if expiry else [])
+    assert (
+        f"no_source risk_event_id={source} issue=stop_loss_event_at" in caplog.text
+    ) == gap
+
+
+@pytest.mark.parametrize("age", [23, 24], ids=["window-edge", "outside-window"])
+def test_retry_stop_episode_scan_window(world: World, age: int) -> None:
+    owner = world.owner()
+    retry = _bj(8)
+    # 剧集开得早，有效止损证据较晚，故窗口外的反例也尚未到期。
+    world.record(owner, None, at=retry - dt.timedelta(days=age))
+    _remove_calendar_day_three(world)
+    world.record(owner, _bj(1).isoformat(), at=_bj(1), level="critical")
+    world.switch(True)
+    world.run(at=_bj(2), price="10")
+    world.run(at=_bj(2, 11), price="12")
+    _restore_calendar_day_three(world)
+    world.run(at=retry, price="12")
+    assert [r.until for r in world.rows(user_restrictions)] == (
+        [_bj(9, 15)] if age == 23 else []
+    )

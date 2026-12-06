@@ -6,6 +6,9 @@ import datetime as dt
 import json
 import logging
 import uuid
+from collections.abc import Iterable
+from itertools import groupby
+from operator import itemgetter
 from typing import Any
 
 from sqlalchemy import Connection, DateTime, Uuid, cast, func, insert, select, text
@@ -39,6 +42,75 @@ def _parse_stop_loss_time(value: object) -> dt.datetime | None:
     return point if point.tzinfo is not None else None
 
 
+def _db_now(conn: Connection) -> dt.datetime:
+    return conn.execute(select(func.now())).scalar_one()
+
+
+def _earliest_stop_loss_time(
+    evidence_rows: Iterable[object], at: dt.datetime
+) -> dt.datetime | None:
+    return min(
+        (
+            timestamp
+            for evidence in evidence_rows
+            if isinstance(evidence, list)
+            for item in evidence
+            if isinstance(item, dict) and item.get("key") == STOP_LOSS_TIME
+            if (timestamp := _parse_stop_loss_time(item.get("value"))) is not None
+            and timestamp <= at
+        ),
+        default=None,
+    )
+
+
+def _retry_stop_loss_cooling(
+    conn: Connection,
+    *,
+    owner: uuid.UUID,
+    code: str,
+    event_key: str,
+    days: int,
+    at: dt.datetime,
+    fallback_id: str | None = None,
+    fallback_evidence: list[dict[str, Any]] | None = None,
+) -> None:
+    payload = risk_events.c.detail["payload"]
+    episode = payload["id"].astext
+    restrictions = user_restrictions.c
+    # 编排者暂定：软删保留同一剧集的占位。
+    occupied = (
+        select(restrictions.id)
+        .where(
+            restrictions.user_id == owner,
+            restrictions.source_risk_event_id == cast(episode, Uuid),
+        )
+        .exists()
+    )
+    # 同一剧集的止损证据可能散落在多次评估中，包括已解除的投影。
+    query = select(episode, payload["evidence"]).where(
+        risk_events.c.user_id == owner,
+        risk_events.c.control == "stop_take",
+        risk_events.c.detail["schema"].astext == SCHEMA,
+        risk_events.c.detail["event_key"].astext == event_key,
+        func.strpos(func.concat("；", payload["message"].astext, "；"), f"；{STOP_LOSS_FLAG}；")
+        > 0,
+        ~occupied,
+    )
+    # 编排者暂定、未验证：只补查近 days * 3 + 14 个自然日内触发的剧集。
+    window_days = max(days, 0) * 3 + 14
+    if window_days < at.toordinal():
+        since = at - dt.timedelta(days=window_days)
+        query = query.where(cast(payload["triggered_at"].astext, DateTime(timezone=True)) >= since)
+    rows = conn.execute(query.order_by(episode))
+    for event_id, projections in groupby(rows, key=itemgetter(0)):
+        point = _earliest_stop_loss_time((row[1] for row in projections), at)
+        if point is None and event_id == fallback_id:
+            point = _earliest_stop_loss_time([fallback_evidence], at)
+        _record_stop_loss_cooling(
+            conn, owner=owner, code=code, event_id=event_id, days=days, at=at, point=point
+        )
+
+
 def _record_stop_loss_cooling(
     conn: Connection,
     *,
@@ -47,48 +119,10 @@ def _record_stop_loss_cooling(
     event_id: str,
     days: int,
     at: dt.datetime,
+    point: dt.datetime | None,
 ) -> None:
-    restrictions = user_restrictions.c
-    source_id = uuid.UUID(event_id)
-    # 编排者暂定：软删保留同一剧集的占位。
-    if (
-        conn.execute(
-            select(restrictions.id).where(
-                restrictions.user_id == owner,
-                restrictions.source_risk_event_id == source_id,
-            )
-        ).first()
-        is not None
-    ):
-        return
-
-    # 止损证据可能散落在同一剧集的多次评估中，包括已解除的投影。
-    payload = risk_events.c.detail["payload"]
-    evidence_rows = conn.scalars(
-        select(payload["evidence"]).where(
-            risk_events.c.user_id == owner,
-            risk_events.c.control == "stop_take",
-            risk_events.c.detail["schema"].astext == SCHEMA,
-            payload["id"].astext == event_id,
-            func.strpos(func.concat("；", payload["message"].astext, "；"), f"；{STOP_LOSS_FLAG}；")
-            > 0,
-        )
-    ).all()
-    if not evidence_rows:
-        return
-    point = min(
-        (
-            timestamp
-            for evidence in evidence_rows
-            if isinstance(evidence, list)
-            for item in evidence
-            if isinstance(item, dict) and item.get("key") == STOP_LOSS_TIME
-            if (timestamp := _parse_stop_loss_time(item.get("value"))) is not None
-        ),
-        default=None,
-    )
     # 编排者暂定：证据缺口仅记录 warning，同一剧集可重试。
-    if point is None or point > at:
+    if point is None:
         logger.warning("RS-03 no_source risk_event_id=%s issue=stop_loss_event_at", event_id)
         return
     # 编排者暂定：止损日之后的第 N 个开市日收盘到期。
@@ -97,9 +131,10 @@ def _record_stop_loss_cooling(
         issue = "trading_calendar" if days > 0 else "cooling_off_days"
         logger.warning("RS-03 no_source risk_event_id=%s issue=%s", event_id, issue)
         return
-    if expiry <= at:
+    if expiry <= max(at, _db_now(conn)):
         return
 
+    restrictions = user_restrictions.c
     conn.execute(
         pg_insert(user_restrictions)
         .values(
@@ -110,7 +145,7 @@ def _record_stop_loss_cooling(
             target_id=code,
             until=expiry,
             reason=f"止损事件{event_id}",
-            source_risk_event_id=source_id,
+            source_risk_event_id=uuid.UUID(event_id),
             created_at=at,
         )
         .on_conflict_do_nothing(
@@ -168,15 +203,15 @@ def record(
             and any(f["message"] == STOP_LOSS_FLAG for f in flags)
             else None
         )
-        # 当前止损若沿用 active 剧集，等本次证据入库后再查；其余 prior 在早退前补查。
+        # 当前有止损时等本次证据就绪；其余评估在早退前补查历史剧集。
         if (
             prior is not None
             and control["control"] == "stop_take"
             and cooling_off_days is not None
-            and (cooling_days is None or prior["status"] == "cleared")
+            and cooling_days is None
         ):
-            _record_stop_loss_cooling(
-                conn, owner=owner, code=code, event_id=prior["id"], days=cooling_off_days, at=at
+            _retry_stop_loss_cooling(
+                conn, owner=owner, code=code, event_key=key, days=cooling_off_days, at=at
             )
         if not flags:
             if (
@@ -228,11 +263,13 @@ def record(
                 and all(prior[k] == payload[k] for k in semantic)
             ):
                 if cooling_days is not None:
-                    _record_stop_loss_cooling(
+                    _retry_stop_loss_cooling(
                         conn,
                         owner=owner,
                         code=code,
-                        event_id=prior["id"],
+                        event_key=key,
+                        fallback_id=prior["id"],
+                        fallback_evidence=evidence,
                         days=cooling_days,
                         at=at,
                     )
@@ -275,11 +312,11 @@ def record(
             )
         )
         if cooling_days is not None:
-            _record_stop_loss_cooling(
+            _retry_stop_loss_cooling(
                 conn,
                 owner=owner,
                 code=code,
-                event_id=payload["id"],
+                event_key=key,
                 days=cooling_days,
                 at=at,
             )
