@@ -1095,3 +1095,34 @@ def test_market_overview_reports_bulk_stall_using_received_batch_not_stock_clock
     assert closed.basis is not None
     assert (closed.basis.bj_priced, closed.basis.bj_complete) == (2, 1)
     assert not notice(afternoon.replace(hour=6, minute=58), MarketSession.CLOSING_AUCTION)
+
+
+def test_m1206_mo01_future_peer_outside_trade_day_blocks_legacy_batch_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    old_batch, new_batch = uuid4(), uuid4()
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    next_day = NOW + dt.timedelta(days=1)
+
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(conn, licence, COMPLETE_INDEX, old_batch, ts=older, fetched_at=older, price=11)
+        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=newer, fetched_at=newer, price=98)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    (card,) = result.indices
+    assert (card.security_code, card.price, card.t, result.data_as_of) == (
+        COMPLETE_INDEX, "98.0000", newer, newer,
+    )
+
+    with pg_engine.begin() as conn:
+        # This fictional peer is fetched by the cutoff but stamped 10:00 Beijing the next day.
+        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=next_day, fetched_at=NOW, price=99)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    (card,) = result.indices
+    assert (card.security_code, card.price, card.t, result.data_as_of) == (
+        COMPLETE_INDEX, "11.0000", older, older,
+    )
