@@ -62,7 +62,7 @@ RT-03 验收（按入口）：
 - `quote` 帧允许日线回落项，条件是 `t` 为可信行情时点（交易日 15:00+08:00）；允许 stale 项同帧。出处为 A-12「至少一条有可信行情时点的变化项」与 #385 `build_quote_data`（只要求非空 `t`，不过滤来源和 `data_status`）。不改 §8 既有形状 `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of}`。
 - 客户端按 `t`、#387 时段表和 `stale_threshold_s` 自行判断过期，不把旧 `t` 当新行情。帧级 `data_as_of` 仍取 `items[].t` 最早值，旧 stale 项会按既有规则拉低该值。
 - `notify.transport.publish` 去重未出帧返回空串。`marketdata.realtime_publish.publish_quote` 必须仅在实际写入新 quote 事件时返回 `True`。数据为空、发布失败或 transport 返回空标识均返回 `False`。出处为 Lua `SET NX` 去重逻辑、`publish_quote` 现状与 A-12「无 quote 变化不发布」；#385 须跟改。
-- **R1（T-M1206-RT-03-ADJ）**　17:10 是 REST 日线终值的资格门槛（见 §1.1），到达该时点本身不触发 SSE，也无相应定时发布任务。例行日线收盘批写入并提交后，可发 `data_status(dataset=daily_bars)`（`fresh` 或 `partial`，`data_as_of` 为批次采集时点），让 `/terminal`、`/today` 重读。发帧要求采集时点晚于 15:00，可能早于 17:10，重读以当时可见的 REST 行情为准。正常调度下的先后待 ADJ-04 核实。
+- **R1（T-M1206-RT-03-ADJ）**　17:10 是 REST 日线终值的资格门槛（见 §1.1），到达该时点本身不触发自动 `quote` 终值帧（SSE 不负责 17:10 终值帧，终值以 REST 为准），仓库内也未找到专为该时点发布行情终值帧的定时任务（调度全量未验证）。例行日线收盘批写入并提交后，可发 `data_status(dataset=daily_bars)`（`fresh` 或 `partial`，`data_as_of` 为批次采集时点），让 `/terminal`、`/today` 重读。发帧要求采集时点晚于 15:00，可能早于 17:10，重读以当时可见的 REST 行情为准。正常调度下的先后待 ADJ-04 核实。
 - **R2（T-M1206-RT-03-ADJ）**　实时采集实际写入并提交后才尝试发布新 `quote`。午休、闭市、周末及节假日无周期性或补发的新 `quote`，交易日北京时间 15:05（含）至 17:00（不含）的收盘观察批可发布，也可独立去重发送 `data_status(dataset=quotes, data_status=stale)`，无需以 `publish_quote` 返回值为门。客户端沿用本节的过期判定和主契约 §8 的续传与 `reset` 重读规则。
 
 ## 3. 须跟改
