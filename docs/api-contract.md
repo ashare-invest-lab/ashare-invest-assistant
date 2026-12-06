@@ -398,6 +398,35 @@
 - **T-A219 例外（`/market/overview`）**：GET 只读缓存，不入队、不返回 `pending`。本人证书可用但无合格批次时返回 `200`、`data_status=unavailable`，行情与宽度字段为 `null`，`gaps` 含 `{key:"market", reason:"no_source"}`。证书不可用时 `data_licence_unavailable` 优先。**逐码指数缺口（G-ARCH-GAP-582 处 1，编排者 2026-12-01 裁定）**：没有顶层 `market/no_source` 时，名单内的指数卡片只要缺行，或卡片保留但 `price`/`change_pct`/`amount`/`t` 任一为 `null`，就**必须**写一条 `{key:"market.indices.<code>", reason:"no_source"}`。同一个码缺多个字段时合成一条，不按字段拆分；缺行与字段为空共用同一 key，message 保持稳定；不同码之间不串。已有顶层 `market/no_source` 时，逐码 `market.indices.<code>` 仍是推荐并列、不强制。`market.breadth`、`market.turnover_total`、`market.basis` 记 `no_source` 仍为推荐、不强制。`market.breadth` 若写出，文案合并与 `(key, reason)` 去重见 T-A219 §5.1（#841、T-M1206-REV-841）。#841 当前头的 `app/aggregates/market_overview.py:_overview` 在卡片缺行或 `price`、`t` 任一为空时写 `market.indices.<code>`，文案为「指数行情缺失。」。价格与时点齐全但 `change_pct` 或 `amount` 为空时，写同 key 的「指数…未验证。」文案，按缺失字段拼接「前收/涨跌幅」「成交额」，两项同时缺失时用 `、` 连接。同一码由 `if`/`elif` 只写其一，最终按 `(key, reason)` 去重。`tests/backend/unit/test_gbe_gap_582_market_overview_pg.py` 已有 `test_market_overview_index_null_fields_emit_one_gap_per_code`，实跑结果以 #841 同头 CI 为准。T-A219 §6、§8 以此例外为准。
 - **证书范围（v0.2.7）**：除证券公开主数据外，所有字段都只来自本人证书取到的数据；**不会用他人证书的数据补齐**（与 v0.2.6 #1 一致）。公开主数据的确切来源（交易所公开列表，或用管理员本人证书拉取）【待 Q2 / T-A04 补测】；确认前只用交易所公开列表，不得用他人（含管理员）的证书为其他用户取数。
 - **v0.2.x 补充（T-A173）**：`GET /quotes` 在本人证书不可用时，即使存在本人旧日线缓存，也返回 `200`、逐项 `data_status=unavailable`，`price`、`change_pct`、`volume`、`amount`、`t`、`data_as_of` 全部为 `null`，`gaps` 含 `data_licence_unavailable`，不返回 `409 DATA_LICENCE_UNAVAILABLE`；前端价量显示「—」，不显示旧价或 stale 收盘标签。此分支优先于缓存未命中的 `pending` 规则，不投递拉取、不借用他人证书；代码和简称仍返回，不据此将行情项改为混合来源的 `partial`。这是 v0.2.6 #8 与 §9 v0.2.7 验收第 9 条允许范围内的保守选择，避免把证书失效后的旧价当现价；未参与响应的旧缓存不贡献时点，与 A-12 一致。本人证书仍可用时的 stale 收盘回退不变；本裁定仅限 `/quotes`，其他个股/板块读入口不自动套用，差异与待补验收见 `T-A173.md` 的入口矩阵（本次不改，未验证）。
+- **v0.2.x 补充（T-A173/T-A193，F3 裁定，304 与 SSE）**：个股页 `useQuote` 按 §1「条件请求」处理无响应体的 `304`，复用本次 `If-None-Match` 对应的 HTTP 实体。两类空态只以该项缓存实体的 `gaps` 是否含 `reason=data_licence_unavailable` 区分，禁止从 `unavailable`、`t=null` 或六字段为空推断证书状态。
+  - **无证（A）**。同码最新适用 HTTP 项确立无证基线（`gaps` 含 `data_licence_unavailable`）时，价格、涨跌、成交量和成交额均显示「—」，隐藏 stale 收盘标签、行情时间和「行情截至」。SSE 到达后至 `304` 写回前，SSE 价与时点只在缓存内，页面各处（含徽标提示、读屏说明和缺口正文）均隐藏。命中 `304` 后按无证空态清空 SSE 价和时点，保留证书缺口。此基线下，`quote` 帧、心跳和 `data_licence` 事件均保持隐藏。唯一恢复信号是个股 `/quotes` 的新 `200` 且该项无 `data_licence_unavailable`，包括 `['me']` 失效后重取得到的同类响应。
+  - **持证缺行情（B）**。同码最新适用 HTTP 项确立的 T-A193 空态基线要求 `price`、`change_pct`、`volume`、`amount`、`t` 和 `data_as_of` 六字段均为 `null`、`data_status=unavailable`，且行情缺口为 `no_source`（现行）或 `not_yet_published`（L-046 目标，未验证）。在此基线下，同一有效请求命中 `304` 时，保留提交时同码的 SSE 合并缓存，包括价格、`t` 和 `data_as_of`。仅在同码最新适用 HTTP 项确立无证基线（`gaps` 含 `data_licence_unavailable`）或上述 T-A193 空态基线时，`data_status` 与 `gaps` 只由新 `200` 更新，`304`、SSE 帧与心跳均保留两者原值。持证有行情的心跳计龄回归（t-f45）保持不变。持证有价项（含 `quotes.close_pending` 等带价缺口、日线回退和 stale 收盘）沿用既有计龄规则。达到过期条件时，`withQuoteFreshness` 将 `fresh` 计龄为 `stale`，保留原 `t` 和 `data_as_of`。持证缺行情收到新 `200` 空项时，按服务端值清空上述六字段。SSE 合并后的「截至」取合并后的 `data_as_of`。有价时与 `data_status=unavailable` 徽标如何并呈，未验证，待走页确认。
+  - **SSE 发布与续传**。证书条件只用于上述个股展示。发布与续传沿用 §8 的既有规则，失效前已发布的事件仍按原规则续传。个股消费端仅在同码最新适用 HTTP 项确立上述无证或 T-A193 空态基线时，才适用心跳保留 `data_status` 和 `gaps` 的规则。客户端收到新 `200` 无证空态时清空缓存中的六个行情字段。联调无证帧为合成构造，生产是否向无证账号发布 `quote` 未验证。
+
+**304 用例（实现阶段验收，未验证）**
+
+| 用例 | 操作与预期 |
+|---|---|
+| 304-1 | 同码最新适用 HTTP 项为无证 `200`（`gaps` 含 `data_licence_unavailable`）→ 同码 SSE 帧 → 心跳 → 带 `If-None-Match` 命中 `304`。帧到达后页面价、涨跌、量额始终为「—」，无 stale 收盘标签、行情时间或行情截至。此无证基线下，SSE 帧、心跳和 `304` 均保留 `data_status` 和 `gaps`。`304` 写回后缓存 `price`、`t`、`data_as_of` 均为 `null`。 |
+| 304-2 | 同码最新适用 HTTP 项为持证缺行情的 T-A193 `200` 空态（六字段为 `null`、`data_status=unavailable`，缺口为 `no_source` 或 `not_yet_published`）→ 同码 SSE 帧 → 心跳 → 同一有效请求命中 `304`。此空态基线下，SSE 帧、心跳和 `304` 均保留 `data_status` 和 `gaps`。最终缓存保留 SSE 价格、`t` 和 `data_as_of`。 |
+| 304-3 | 分别验证无证 → 新 `200` 恢复持证有价，以及持证有价（含已合并 SSE）→ 新 `200` 无证空态。两次都按新 `200` 整项替换，分别恢复展示和清空六字段。另验持证缺行情的新 `200` 合法空项清空六字段。 |
+| 304-4 | 分别在取消、切码（含切回同码）、换号和登出后交付旧 `304`。废弃请求不得写入新账号、新码或切回后的查询缓存，也不得在登出后恢复旧会话缓存。 |
+| 304-5 | 首次无查询缓存（`undefined`）且有效 `304` 有可复用的 HTTP 实体时，以解析出的同码项填充，找不到同码项则填 `null`。已有整项 `null` 时保留该清空结果。 |
+
+**入口与逐入口验收（待实现验证）**
+
+| 入口 | 是否受影响 | 验收方式 |
+|---|---|---|
+| `GET /quotes`（个股 `useQuote`） | 是，个股缓存和展示按上文处理 | 经条件请求跑 304-1 至 304-5，检查最终缓存与新 `200` 的合法空态清空。 |
+| `GET /terminal` | 不受影响，沿用各自口径（§7.3、§8） | 不改动，回归不变（未验证）。 |
+| `GET /today` | 不受影响，沿用各自口径（§7.3、§8） | 不改动，回归不变（未验证）。 |
+| `GET /securities/{code}` | 不受影响，沿用各自口径（T-A194、§7.3） | 不改动，回归不变（未验证）。 |
+| `GET /securities/{code}/bars` | 不受影响，沿用各自口径（T-A194、§7.3） | 不改动，回归不变（未验证）。 |
+| SSE `quote`（§8） | 仅影响个股消费结果 | 用直播和重放的合成行情帧验证 304-1、304-2。无证基线下展示持续隐藏。仅在同码最新适用 HTTP 项确立上述无证或 T-A193 空态基线时，适用心跳保留 `data_status` 和 `gaps` 的规则。持证有行情的心跳计龄回归（t-f45）保持不变。 |
+| SSE `data_licence`（§8） | 仅影响个股恢复展示的判定 | 验证事件及 `['me']` 失效本身保持无证空态，取得符合条件的 `/quotes` 新 `200` 后才开放展示。 |
+| 个股页 `StockHeader` | 是 | 走页验无证时 SSE 到达前、到达后至 `304` 前及 `304` 后的价、涨跌、量额、收盘标签和行情时间，再验新 `200` 的失效与恢复。 |
+| 个股页 `DataStatusTag` | 是 | 无证时逐阶段检查徽标的悬浮、键盘和读屏说明均隐藏「行情截至」，保留证书原因。持证缺行情的有价与徽标并呈待走页，未验证。 |
+| 个股页 `GapNote` | 是 | 无证时检查缺口正文保留证书原因和现有设置入口、隐藏行情截至。 |
 
 ### 1.2 分页（游标）
 - 请求：`?limit=`（默认 50，最大 200）`&cursor=`（不透明字符串）。
