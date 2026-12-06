@@ -19,21 +19,20 @@ def trading_day_expiry(
     local = started_at.astimezone(BJT)
     start = local.date()
     if days <= 0:
-        return dt.datetime.combine(start, CLOSE, BJT)
+        # RS-02 沿用当日收盘；RS-03 只接受正数个后续开市日。
+        return dt.datetime.combine(start, CLOSE, BJT) if include_start else None
     rows = conn.execute(
         select(trading_calendar.c.date, trading_calendar.c.is_open)
         .where(trading_calendar.c.date >= start)
         .order_by(trading_calendar.c.date)
     ).all()
     count_start = include_start and local.time() < CLOSE
-    expected = start
     open_days = 0
-    for row in rows:
-        if row.date != expected:
+    for offset, row in enumerate(rows):
+        if (row.date - start).days != offset:
             return None
         if row.is_open and (row.date != start or count_start):
             open_days += 1
             if open_days == days:
                 return dt.datetime.combine(row.date, CLOSE, BJT)
-        expected += dt.timedelta(days=1)
     return None

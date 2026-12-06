@@ -364,9 +364,7 @@ def archive_conclusions(
     archived = archive(
         conn, user_id=owner, content=content, carry_from_snapshot_id=carry_from_snapshot_id
     )
-    defaults = (settings or get_settings()).business.risk_controls
-    risk_config = effective_config(conn, owner, defaults)
-    cooling_days = configured_cooling_off_days(risk_config)
+    risk_config = None
     for row in rows:
         if row.instance_id in retained:
             continue
@@ -378,8 +376,12 @@ def archive_conclusions(
         ).one()
         cached = snapshot._mapping["items"]
         # Old immutable snapshots have no new evaluation and remain unchanged.
-        if "risk_control_evaluation" not in cached:
+        controls = cached.get("risk_control_evaluation", [])
+        if controls == []:
             continue
+        if risk_config is None:
+            defaults = (settings or get_settings()).business.risk_controls
+            risk_config = effective_config(conn, owner, defaults)
         account = cached.get("risk_account_id")
         record_risk_events(
             conn,
@@ -388,10 +390,10 @@ def archive_conclusions(
             instance_id=row.instance_id,
             code=code,
             name=archived["suggestion"]["name"],
-            controls=cached["risk_control_evaluation"],
+            controls=controls,
             evidence=[e.model_dump(mode="json") for e in row.signal.evidence],
             at=at,
             suggestion_id=uuid.UUID(archived["suggestion"]["id"]),
-            cooling_off_days=cooling_days,
+            cooling_off_days=configured_cooling_off_days(risk_config),
         )
     return archived

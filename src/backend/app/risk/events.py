@@ -91,7 +91,8 @@ def _record_stop_loss_cooling(
     # 编排者暂定：止损日之后的第 N 个开市日收盘到期。
     expiry = trading_day_expiry(conn, point, days, include_start=False)
     if expiry is None:
-        logger.warning("RS-03 no_source risk_event_id=%s issue=trading_calendar", event_id)
+        issue = "trading_calendar" if days > 0 else "cooling_off_days"
+        logger.warning("RS-03 no_source risk_event_id=%s issue=%s", event_id, issue)
         return
     if expiry <= at:
         return

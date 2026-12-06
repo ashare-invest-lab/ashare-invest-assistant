@@ -7,10 +7,14 @@ import os
 import uuid
 from argparse import Namespace
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
+from itertools import product
 from pathlib import Path
+from threading import Barrier
 from typing import Any, Literal
+from unittest.mock import patch
 
 import psycopg
 import pytest
@@ -19,7 +23,7 @@ from alembic.config import Config
 from app.api.v1 import restrictions
 from app.auth.deps import AuthContext, current_auth, get_engine, get_redis, load_user
 from app.auth.sessions import Session
-from app.config import Settings, load_yaml_dir
+from app.config import Settings, get_settings, load_yaml_dir
 from app.config_files import BusinessConfig
 from app.db.tables.accounts import accounts
 from app.db.tables.market import securities, trading_calendar
@@ -288,7 +292,7 @@ class World:
                     account_id=account,
                     security_code=CODE,
                 )
-                _id(
+                current = _id(
                     conn,
                     suggestions,
                     user_id=user,
@@ -312,6 +316,11 @@ class World:
                             },
                         }
                     ],
+                )
+                conn.execute(
+                    suggestion_threads.update()
+                    .where(suggestion_threads.c.id == thread)
+                    .values(current_suggestion_id=current)
                 )
         return Owner(user, account, instance)
 
@@ -342,7 +351,9 @@ class World:
         )
         assert worker.task(self.settings) == 1
 
-    def record(self, owner: Owner, point: str | None, *, at: dt.datetime) -> None:
+    def record(
+        self, owner: Owner, point: str | None, *, at: dt.datetime, days: int = 3
+    ) -> None:
         evidence = (
             []
             if point is None
@@ -357,7 +368,7 @@ class World:
                 code=CODE,
                 name="虚构证券",
                 at=at,
-                cooling_off_days=3,
+                cooling_off_days=days,
                 controls=[_stop_loss_control([item["id"] for item in evidence])],
                 evidence=evidence,
             )
@@ -568,13 +579,9 @@ def test_switch_on_stop_loss_creates_single_restriction(world: World) -> None:
         assert listed["until"] == "2030-10-09T15:00:00+08:00"
 
 
-@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
-def test_archive_stop_loss_records_configured_cooling_in_same_transaction(
-    world: World, enabled: bool
-) -> None:
-    owner = world.owner(with_suggestion=False)
-    world.switch(enabled, days=2)
-    at = _bj(1)
+def _archive_input(
+    world: World, owner: Owner, at: dt.datetime, *, controls: bool = True
+) -> tuple[Conclusion, Row[Any]]:
     stop = observation("rc1.event_at:stop_loss", at.isoformat(), at, "synthetic")
     signal = world.signal(at, action="hold", extra_evidence=(stop,))
     with world.engine.begin() as conn:
@@ -605,7 +612,9 @@ def test_archive_stop_loss_records_configured_cooling_in_same_transaction(
                     "engine_policy_version_no": policy.version_no,
                     "content_sha256": policy.config["content_sha256"],
                     "risk_account_id": str(owner.account),
-                    "risk_control_evaluation": [_stop_loss_control([stop.id])],
+                    "risk_control_evaluation": [_stop_loss_control([stop.id])]
+                    if controls
+                    else [],
                 },
             )
         )
@@ -633,6 +642,18 @@ def test_archive_stop_loss_records_configured_cooling_in_same_transaction(
                 "reasons": [],
             }
         )
+    return conclusion, policy
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+def test_archive_stop_loss_records_configured_cooling_in_same_transaction(
+    world: World, enabled: bool
+) -> None:
+    owner = world.owner(with_suggestion=False)
+    world.switch(enabled, days=2)
+    at = _bj(1)
+    conclusion, policy = _archive_input(world, owner, at)
+    with world.engine.begin() as conn:
         archived = assembly.archive_conclusions(
             conn, owner.user, CODE, [conclusion], policy, settings=world.settings
         )
@@ -747,7 +768,9 @@ def test_repeat_event_dedupe_and_new_episode(world: World) -> None:
 
 
 @pytest.mark.parametrize(
-    "missing", [(1,), (2,), (8, 9, 12, 13)], ids=["start", "middle", "end"]
+    "missing",
+    [(1,), (2,), (9,), tuple(range(1, 14)), tuple(range(2, 14)), (8, 9, 12, 13)],
+    ids=["start", "middle", "last-required", "empty", "start-only", "end"],
 )
 def test_missing_calendar_gap_no_restriction_then_retry_single(
     world: World,
@@ -814,7 +837,7 @@ def test_take_profit_episode_uses_first_stop_loss_time(world: World) -> None:
     }
 
 
-@pytest.mark.parametrize("point", [None, "2030-10-01T10:00:00"])
+@pytest.mark.parametrize("point", [None, "", "乱码", "2030-10-01T10:00:00"])
 def test_stop_loss_without_usable_timestamp_records_gap(
     world: World,
     caplog: pytest.LogCaptureFixture,
@@ -1026,3 +1049,209 @@ def test_auto_cooling_expired_at_recheck_is_released_on_manual_delete(
     assert reason.status == "released"
     assert reason.released_at == world.at
     assert reason.released_by == "system"
+
+
+@pytest.mark.parametrize("days", [0, -1, 10**15])
+def test_invalid_or_exhausted_rs03_days(
+    world: World, days: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    owner = world.owner()
+    at = _bj(1)
+    world.record(owner, at.isoformat(), at=at, days=days)
+    (event,) = world.rows(risk_events)
+    assert world.rows(user_restrictions) == []
+    issue = "cooling_off_days" if days <= 0 else "trading_calendar"
+    assert (
+        f"no_source risk_event_id={event.detail['payload']['id']} issue={issue}"
+        in caplog.text
+    )
+    with world.engine.connect() as conn:
+        assert trading_day_expiry(conn, at, days, include_start=False) is None
+
+
+def test_exhausted_calendar_at_date_max(engine: Engine) -> None:
+    last = dt.date.max
+    at = dt.datetime.combine(last, dt.time(10), SH)
+    with engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=last, is_open=True))
+        assert service.same_template_expiry(conn, at, 2) is None
+        assert trading_day_expiry(conn, at, 1, include_start=False) is None
+
+
+def _old_rs02_expiry(
+    rows: list[tuple[dt.date, bool]], point: dt.datetime, days: int
+) -> dt.datetime | None:
+    # d3268607 的日历算法，只提供起点及其后的有源行。
+    local = point.astimezone(SH)
+    start = local.date()
+    if days <= 0:
+        return dt.datetime.combine(start, dt.time(15), SH)
+    if not rows or rows[0][0] != start:
+        return None
+    count_from = (
+        start
+        if rows[0][1] and local.time() < dt.time(15)
+        else start + dt.timedelta(days=1)
+    )
+    eligible = [day for day, is_open in rows if day >= count_from and is_open]
+    if len(eligible) < days:
+        return None
+    return dt.datetime.combine(eligible[days - 1], dt.time(15), SH)
+
+
+def test_same_template_expiry_matches_pre_r2(engine: Engine) -> None:
+    with engine.begin() as conn:
+        for states in product((None, False, True), repeat=3):
+            rows = [
+                (_bj(i).date(), state)
+                for i, state in enumerate(states, 1)
+                if state is not None
+            ]
+            conn.execute(delete(trading_calendar))
+            if rows:
+                conn.execute(
+                    insert(trading_calendar),
+                    [{"date": day, "is_open": flag} for day, flag in rows],
+                )
+            for hour, minute in [(0, 0), (14, 59), (15, 0), (15, 1)]:
+                at = _bj(1, hour, minute).astimezone(dt.UTC)
+                for days in (-1, 0, 1, 2, 3, 4):
+                    expected = _old_rs02_expiry(rows, at, days)
+                    if days > 0 and expected and None in states[: expected.day]:
+                        expected = None
+                    assert service.same_template_expiry(conn, at, days) == expected, (
+                        states,
+                        at,
+                        days,
+                    )
+
+
+@pytest.mark.parametrize(
+    ("at", "last_day"),
+    [
+        (_bj(1, 14, 59), 2),
+        (_bj(1, 15), 2),
+        (_bj(1, 15, 1), 2),
+        (_bj(1, 23, 59), 2),
+        (_bj(2, 0), 8),
+        (_bj(5), 8),
+        (_bj(8), 9),
+    ],
+)
+def test_rs03_beijing_day_in_both_offsets(
+    world: World, at: dt.datetime, last_day: int
+) -> None:
+    local_owner, utc_owner = world.owner(), world.owner()
+    world.record(local_owner, at.isoformat(), at=at, days=1)
+    world.record(
+        utc_owner,
+        at.astimezone(dt.UTC).isoformat().replace("+00:00", "Z"),
+        at=at,
+        days=1,
+    )
+    assert {row.user_id: row.until for row in world.rows(user_restrictions)} == {
+        local_owner.user: _bj(last_day, 15),
+        utc_owner.user: _bj(last_day, 15),
+    }
+
+
+def test_empty_archive_rows_rejected_before_writes(world: World) -> None:
+    owner = world.owner(with_suggestion=False)
+    _, policy = _archive_input(world, owner, _bj(1))
+    with world.engine.begin() as conn:
+        with pytest.raises(ValueError, match="empty"):
+            assembly.archive_conclusions(conn, owner.user, CODE, [], policy)
+        assert conn.execute(select(suggestions.c.id)).first() is None
+        assert conn.execute(select(risk_events.c.id)).first() is None
+        assert conn.execute(select(user_restrictions.c.id)).first() is None
+
+
+@pytest.mark.parametrize(
+    "retained", [False, True], ids=["empty-controls", "all-retained"]
+)
+def test_archive_without_new_controls_ignores_runtime_config(
+    world: World, retained: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.owner(with_suggestion=False)
+    conclusion, policy = _archive_input(world, owner, _bj(1), controls=retained)
+    with world.engine.begin() as conn:
+        prior_id = None
+        if retained:
+            world.switch(True)
+            assembly.archive_conclusions(
+                conn, owner.user, CODE, [conclusion], policy, settings=world.settings
+            )
+            prior_id = conn.execute(select(suggestions.c.snapshot_id)).scalar_one()
+        # 无可用全局配置时仍可归档：没有新评估需要读取冷静期配置。
+        monkeypatch.setenv("CONFIG_DIR", str(tmp_path))
+        monkeypatch.setattr(assembly, "get_settings", get_settings.__wrapped__)
+        assembly.archive_conclusions(
+            conn,
+            owner.user,
+            CODE,
+            [conclusion],
+            policy,
+            carry_from_snapshot_id=prior_id,
+        )
+        assert len(conn.execute(select(risk_events.c.id)).all()) == int(retained)
+        assert len(conn.execute(select(user_restrictions.c.id)).all()) == int(retained)
+
+
+def test_archive_omitted_settings_uses_file_default(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.owner(with_suggestion=False)
+    conclusion, policy = _archive_input(world, owner, _bj(1))
+    with (
+        world.engine.begin() as conn,
+        patch.dict(os.environ, {"SECRETS_DIR": str(tmp_path)}, clear=True),
+    ):
+        monkeypatch.setattr(assembly, "get_settings", get_settings.__wrapped__)
+        assembly.archive_conclusions(conn, owner.user, CODE, [conclusion], policy)
+        assert (
+            conn.execute(select(risk_events)).one().detail["payload"]["message"]
+            == events.STOP_LOSS_FLAG
+        )
+        assert conn.execute(select(user_restrictions.c.id)).first() is None
+
+
+@pytest.mark.parametrize("order", ["archive-first", "worker-first", "overlap"])
+def test_archive_and_worker_share_episode(world: World, order: str) -> None:
+    owner = world.owner()
+    world.switch(True, days=2)
+    archive_at, worker_at = _bj(1), _bj(2)
+    conclusion, policy = _archive_input(world, owner, archive_at)
+    barrier = Barrier(2)
+
+    def archive() -> None:
+        with world.engine.begin() as conn:
+            if order == "overlap":
+                barrier.wait(timeout=10)
+            assembly.archive_conclusions(
+                conn, owner.user, CODE, [conclusion], policy, settings=world.settings
+            )
+
+    def run_worker() -> None:
+        if order == "overlap":
+            barrier.wait(timeout=10)
+        world.run(at=worker_at)
+
+    if order == "overlap":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(call) for call in (archive, run_worker)]
+            for future in futures:
+                future.result(timeout=20)
+    elif order == "worker-first":
+        run_worker()
+        archive()
+    else:
+        archive()
+        run_worker()
+    (event,) = world.rows(risk_events)
+    (row,) = world.rows(user_restrictions)
+    assert str(row.source_risk_event_id) == event.detail["payload"]["id"]
+    assert row.created_at == event.created_at
+    expected_days = {archive_at: _bj(8, 15), worker_at: _bj(9, 15)}
+    if order != "overlap":
+        assert row.created_at == (archive_at if order == "archive-first" else worker_at)
+    assert row.until == expected_days[row.created_at]
