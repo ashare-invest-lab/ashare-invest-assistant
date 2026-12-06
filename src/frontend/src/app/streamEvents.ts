@@ -12,7 +12,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { quoteDecimalsEqual } from '../lib/quoteDecimal';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -52,7 +52,8 @@ function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
   if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
   const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  if (!isTrustedEventTime(t, nowMs)) return null;
+  // 空串沿用既有的「空值」语义（G-FE-watch-sameprice），其余必须是严格十进制。
+  if (![price, change_pct, amount].every((value) => value === '' || isQuoteDecimal(value)) || !isTrustedEventTime(t, nowMs)) return null;
   return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
@@ -172,6 +173,10 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
           if (!sameQuote) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
+            const { gaps } = next;
+            if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
+              next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
+            }
           }
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });

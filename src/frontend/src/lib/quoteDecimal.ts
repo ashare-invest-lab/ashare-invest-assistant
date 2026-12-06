@@ -1,8 +1,14 @@
 type QuoteValues = { price: unknown; change_pct?: unknown; amount?: unknown };
 
 // 捕获整数部（含符号）与小数部，只裁掉小数部的尾零。
+const decimalPattern = /^(-?(?:0|[1-9]\d*))(?:\.(\d+))?$/;
+
+export function isQuoteDecimal(value: string): boolean {
+  return decimalPattern.test(value);
+}
+
 function canonicalDecimal(value: string): string | null {
-  const match = /^(-?(?:0|[1-9]\d*))(?:\.(\d+))?$/.exec(value);
+  const match = decimalPattern.exec(value);
   if (!match) return null;
   const [, integer, fraction = ''] = match;
   let end = fraction.length;
