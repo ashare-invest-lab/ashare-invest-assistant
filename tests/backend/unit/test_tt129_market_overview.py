@@ -252,6 +252,7 @@ def test_http_observed_stock_with_missing_amount_keeps_partial_semantics(
             "up": 1,
             "down": 1,
             "flat": 0,
+            "missing_change": 0,
             "up_ratio": "0.5000",
             "down_ratio": "0.5000",
             "flat_ratio": "0.0000",
