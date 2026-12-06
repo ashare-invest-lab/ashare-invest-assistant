@@ -178,11 +178,27 @@ def test_rt01_timezone_and_revision_order_preserve_visible_change_pct(
     execute = Mock(wraps=conn.execute)
     monkeypatch.setattr(conn, "execute", execute)
     assert cards.overview(conn, at).indices[0].change_pct == visible_pcts[-1]
-    # 概览夹具独立过滤未来行，也核对实际发出的查询含有时间上限。
-    queries = [str(call.args[0]) for call in execute.call_args_list]
-    snapshot_queries = [sql for sql in queries if "FROM market.quotes_snapshot" in sql]
-    assert snapshot_queries
-    for sql in snapshot_queries:
+    # 概览夹具自行按 fetched_at 选批，另外核对实际查询的排序、条数和时点上限。
+    snapshot_queries = [
+        call.args[0].compile()
+        for call in execute.call_args_list
+        if "FROM market.quotes_snapshot" in str(call.args[0])
+    ]
+    batch_queries = [
+        query
+        for query in snapshot_queries
+        if str(query).startswith("SELECT market.quotes_snapshot.batch_id")
+    ]
+    assert len(batch_queries) == 1
+    batch_query = batch_queries[0]
+    batch_sql = str(batch_query)
+    order_by = batch_sql.rpartition("ORDER BY ")[2]
+    assert order_by.startswith("market.quotes_snapshot.fetched_at DESC")
+    limit = batch_sql.splitlines()[-1].strip()
+    assert limit.startswith("LIMIT :")
+    assert batch_query.params[limit.removeprefix("LIMIT :")] == 1
+    for query in snapshot_queries:
+        sql = str(query)
         assert "market.quotes_snapshot.ts <= " in sql
         assert "market.quotes_snapshot.fetched_at <= " in sql
 
