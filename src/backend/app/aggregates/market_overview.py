@@ -302,18 +302,21 @@ def _latest_legacy_id(
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     # An unfinished whole-market receipt cannot be read as a legacy batch.
     full_market_ids = select(r.id).where(*_full_market_receipts(licence, day))
-    scoped_peers = (
+    batch_peers = (
         peer.source_licence_id == licence,
         peer.source == "mairui",
         peer.batch_id == c.batch_id,
+    )
+    scoped_peers = (
+        *batch_peers,
         peer.ts >= start,
         peer.ts < start + dt.timedelta(days=1),
         peer.code.in_(codes),
     )
-    # Retain all-or-none visibility and the latest-quote tie break for old batches.
+    # A future row anywhere in the batch makes the entire batch invisible.
     has_future_row = (
         select(peer.row_id)
-        .where(*scoped_peers, or_(peer.fetched_at > as_of, peer.ts > as_of))
+        .where(*batch_peers, or_(peer.fetched_at > as_of, peer.ts > as_of))
         .limit(1)
         .scalar_subquery()
         .is_not(None)
@@ -872,11 +875,7 @@ def _overview(
         gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
         return _empty(clock, cards, gaps)
     by_code = {str(_row_value(row, "code")): row for row in rows}
-    as_of_values: list[dt.datetime] = []
-    for row in [*rows, *index_rows]:
-        stamp = _row_time(row, close_mode)
-        if stamp is not None:
-            as_of_values.append(stamp)
+    as_of_values = [observation.data_as_of] if observation is not None else []
     for card in cards:
         row = index_by_code.get(card.security_code, by_code.get(card.security_code))
         if row is not None:
@@ -885,6 +884,8 @@ def _overview(
             card.change_pct = _change_pct_text(change)
             card.amount = _text(amount)
             card.t = _row_time(row, close_mode)
+            if card.t is not None:
+                as_of_values.append(card.t)
         if card.price is None or card.t is None:
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
         elif card.change_pct is None or card.amount is None:
@@ -899,8 +900,12 @@ def _overview(
             ))
     candidate = set(stock_codes)
     covered = candidate & set(by_code)
+    covered_rows = [by_code[code] for code in sorted(covered)]
+    as_of_values.extend(
+        stamp for row in covered_rows if (stamp := _row_time(row, close_mode)) is not None
+    )
     tally = _tally(
-        [by_code[code] for code in sorted(covered)],
+        covered_rows,
         close=close_mode,
         full_market=not close_mode and bool(full_batch),
         complete=bool(candidate) and covered == candidate,
@@ -1007,7 +1012,7 @@ def _overview(
         regime_position_range=None,
         turnover_total=_text(tally.turnover),
         data_status=status,
-        data_as_of=min(as_of_values) if as_of_values else None,
+        data_as_of=min(as_of_values, default=None),
         gaps=_dedupe_gaps(gaps),
     )
 
