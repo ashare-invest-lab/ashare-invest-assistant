@@ -5,9 +5,9 @@ description: 在本仓库离线复测个人沪深后复权日线与近年分红�
 
 # 离线复测 M2 与 M7
 
-核对 [麦蕊沪深公开定义](https://www.mairuiapi.com/hsdata) 的 api-247、api-38 和仓库
-`docs/plan/MAIRUI-GAP-INTEGRATION-PLAN.md` 的 M2、M7。前者用带市场代码和
-`d/b`、`st`、`et`，后者只用六位代码。不要把正式日线或其他端点的回执当作双端点授权。
+按《麦蕊缺口接口接入方案》（#650）M2、M7 核对 [麦蕊沪深公开定义](https://www.mairuiapi.com/hsdata)。
+后复权日线（api-247）用带市场后缀的代码和 `d/b`、`st`、`et`，分红（api-38）用六位代码。
+两种原料共用的授权须明确覆盖这两个端点。
 
 用后端开发依赖及一次性 TimescaleDB 2.31 / PG16，允许测试夹具建删临时库。Linux 或 WSL
 下可用 `--network none` 启动测试容器，仅共享专用 Unix 套接字目录。确认该目录确属测试容器，
