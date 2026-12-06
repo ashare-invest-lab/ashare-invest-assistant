@@ -96,6 +96,10 @@ def isolated_pg() -> Iterator[Engine]:
         engine = create_engine(test_url)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
         try:
+            # A telemetry worker waiting on DNS can outlive DROP DATABASE's session timeout.
+            admin.execute(
+                sql.SQL("ALTER DATABASE {} SET timescaledb.telemetry_level='off'").format(database)
+            )
             command.upgrade(_migration_config(engine), "head")
             yield engine
         finally:
