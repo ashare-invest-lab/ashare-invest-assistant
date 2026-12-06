@@ -14,6 +14,7 @@ from pathlib import Path
 from time import monotonic
 
 from sqlalchemy import Connection, Engine, event, insert, select, text, update
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import DBAPIError
 
 from app.db.tables.daily_bars import outbox
@@ -161,6 +162,25 @@ def _read_order(path: Path) -> HistoryOrder | None:
         return None
 
 
+def legacy_expiry(conn: Connection, item: RowMapping, tag: str) -> dt.datetime | None:
+    """Old pages carry only a truncated order key. Recover the original parent's limit."""
+    order = _read_order(fetcher.AUTHORIZATION.with_name(ORDER_FILE))
+    if (order is None or order.owner != item["user_id"] or order.receipt != item["receipt_digest"]
+            or not tag.startswith(f"HIST-{order.key()[:20].upper()}-")):
+        return None
+    progress = conn.scalar(select(runs.c.stats).where(
+        runs.c.id == uuid.uuid5(uuid.NAMESPACE_OID, f"{STEP}:{order.key()}"),
+        runs.c.step == STEP, runs.c.kind == "daily_batch", runs.c.run_date == order.end,
+    ))
+    if (not isinstance(progress, dict) or type(progress.get("batches")) is not int
+            or not 0 <= int(tag[-6:], 16) < progress["batches"]):
+        return None
+    try:
+        return dt.datetime.fromisoformat(progress["expires_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def advance(
     engine: Engine,
     *,
@@ -270,6 +290,7 @@ def advance(
                 batch=batch,
                 now=now,
                 apply=remaining > 0,
+                history_expires_at=order.expires_at,
                 grant_reader=lambda _: grant,
             ),
         )
