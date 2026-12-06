@@ -1499,6 +1499,57 @@ def _restore_calendar_day_three(world: World) -> None:
 
 
 @pytest.mark.parametrize(
+    ("stored", "fresh", "expiry"),
+    [
+        pytest.param(_bj(8), None, None, id="future-at-projection"),
+        pytest.param(_bj(2), None, _bj(12, 15), id="equal-at-projection"),
+        pytest.param(_bj(8), _bj(1), _bj(9, 15), id="fresh-valid-evidence"),
+    ],
+)
+def test_retry_respects_projection_time(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+    stored: dt.datetime,
+    fresh: dt.datetime | None,
+    expiry: dt.datetime | None,
+) -> None:
+    owner = world.owner()
+    _remove_calendar_day_three(world)
+    world.record(owner, None, at=_bj(1))
+    world.record(owner, stored.isoformat(), at=_bj(2), level="critical")
+    first, changed = world.rows(risk_events)
+    source = changed.detail["payload"]["id"]
+    assert first.detail["payload"]["id"] == source
+    assert world.rows(user_restrictions) == []
+    _restore_calendar_day_three(world)
+    caplog.clear()
+    world.record(
+        owner, fresh.isoformat() if fresh else None, at=_bj(8), level="critical"
+    )
+    assert [
+        (str(r.source_risk_event_id), r.until) for r in world.rows(user_restrictions)
+    ] == ([(source, expiry)] if expiry else [])
+    assert (
+        f"no_source risk_event_id={source} issue=stop_loss_event_at" in caplog.text
+    ) == (expiry is None)
+    if fresh is not None:
+        _, _, repaired = world.rows(risk_events)
+        assert repaired.detail["payload"]["evidence"][0]["value"] == fresh.isoformat()
+    else:
+        assert world.rows(risk_events) == [first, changed]
+
+
+def test_retry_with_only_unreferenced_stop_time(world: World) -> None:
+    owner = world.owner()
+    world.record(owner, "malformed", at=_bj(2))
+    (original,) = world.rows(risk_events)
+    unused = {"id": "unused", "key": events.STOP_LOSS_TIME, "value": _bj(2).isoformat()}
+    world.record(owner, "malformed", at=_bj(8), unreferenced=(unused,))
+    assert world.rows(user_restrictions) == []
+    assert world.rows(risk_events) == [original]
+
+
+@pytest.mark.parametrize(
     ("retry", "db_now", "expected"),
     [
         pytest.param(_bj(8), _bj(12), False, id="late-after-expired-evaluation"),

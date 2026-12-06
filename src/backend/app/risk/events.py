@@ -47,25 +47,28 @@ def _db_now(conn: Connection) -> dt.datetime:
 
 
 def _earliest_stop_loss_time(
-    evidence_rows: Iterable[object], at: dt.datetime
+    evidence_rows: Iterable[tuple[object, dt.datetime | None]], at: dt.datetime
 ) -> dt.datetime | None:
     return min(
         (
             timestamp
-            for evidence in evidence_rows
-            if isinstance(evidence, list)
+            for evidence, evaluated_at in evidence_rows
+            if evaluated_at is not None and isinstance(evidence, list)
             for item in evidence
             if isinstance(item, dict) and item.get("key") == STOP_LOSS_TIME
             if (timestamp := _parse_stop_loss_time(item.get("value"))) is not None
-            and timestamp <= at
+            and timestamp <= min(at, evaluated_at)
         ),
         default=None,
     )
 
 
-def _stop_loss_projections(owner: uuid.UUID, event_key: str) -> Select[tuple[Any, Any]]:
+def _stop_loss_projections(
+    owner: uuid.UUID, event_key: str
+) -> Select[tuple[Any, Any, dt.datetime]]:
     payload = risk_events.c.detail["payload"]
-    return select(payload["id"].astext, payload["evidence"]).where(
+    evaluated_at = cast(risk_events.c.detail["evaluated_at"].astext, DateTime(timezone=True))
+    return select(payload["id"].astext, payload["evidence"], evaluated_at).where(
         risk_events.c.user_id == owner,
         risk_events.c.control == "stop_take",
         risk_events.c.detail["schema"].astext == SCHEMA,
@@ -107,7 +110,8 @@ def _retry_stop_loss_cooling(
         query = query.where(recent if current_id is None else or_(episode == current_id, recent))
     rows = conn.execute(query.order_by(episode))
     for event_id, projections in groupby(rows, key=itemgetter(0)):
-        point = _earliest_stop_loss_time((row[1] for row in projections), at)
+        evidence_rows = ((evidence, evaluated_at) for _, evidence, evaluated_at in projections)
+        point = _earliest_stop_loss_time(evidence_rows, at)
         _record_stop_loss_cooling(
             conn, owner=owner, code=code, event_id=event_id, days=days, at=at, point=point
         )
@@ -118,19 +122,23 @@ def _adds_stop_loss_time(
     owner: uuid.UUID,
     event_key: str,
     prior: dict[str, Any],
+    prior_at: dt.datetime,
     used: list[dict[str, Any]],
     at: dt.datetime,
 ) -> bool:
     if (
-        _earliest_stop_loss_time([prior["evidence"]], at) is not None
-        or _earliest_stop_loss_time([used], at) is None
+        _earliest_stop_loss_time([(prior["evidence"], prior_at)], at) is not None
+        or _earliest_stop_loss_time([(used, at)], at) is None
     ):
         return False
     # 最新投影缺少时点时，更早的同剧集投影仍可能已保存有效证据。
     history = _stop_loss_projections(owner, event_key).where(
         risk_events.c.detail["payload"]["id"].astext == prior["id"]
     )
-    return _earliest_stop_loss_time((row[1] for row in conn.execute(history)), at) is None
+    evidence_rows = (
+        (evidence, evaluated_at) for _, evidence, evaluated_at in conn.execute(history)
+    )
+    return _earliest_stop_loss_time(evidence_rows, at) is None
 
 
 def _record_stop_loss_cooling(
@@ -213,7 +221,8 @@ def record(
             .limit(1)
         ).first()
         prior = previous.detail["payload"] if previous is not None else None
-        if previous is not None and dt.datetime.fromisoformat(previous.detail["evaluated_at"]) > at:
+        prior_at = dt.datetime.fromisoformat(previous.detail["evaluated_at"]) if previous else at
+        if prior_at > at:
             continue
         stored_at = max(at, previous.created_at + dt.timedelta(microseconds=1)) if previous else at
         # RC1 disabled warning remains active, but never has gated actions.
@@ -285,7 +294,7 @@ def record(
                 and all(prior[k] == payload[k] for k in semantic)
                 and (
                     cooling_days is None
-                    or not _adds_stop_loss_time(conn, owner, key, prior, used, at)
+                    or not _adds_stop_loss_time(conn, owner, key, prior, prior_at, used, at)
                 )
             ):
                 if cooling_days is not None:
