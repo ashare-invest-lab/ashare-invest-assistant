@@ -112,6 +112,9 @@ def _event_version(
         "announced_on": event.announced_on.isoformat(), **terms,
         "snapshot_sha256": package_sha256, "event_snapshot_sha256": event.event_digest,
         "raw_payload_id": str(event.raw_payload_id), "package_receipt_id": str(receipt_id),
+        # The receipt of the persisted material is the verified package's own origin receipt,
+        # the first one from which this event could be referenced.
+        "persisted_receipt": str(receipt_id),
         # The recorder's own instant is evidence only; the first referenceable instant is the
         # version's available_at.
         "registered_at": event.registered_at.isoformat(),

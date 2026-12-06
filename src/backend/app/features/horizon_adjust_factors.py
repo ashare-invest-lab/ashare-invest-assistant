@@ -172,13 +172,16 @@ def register_version_at(conn: Connection, *, user_id: UUID, licence_id: UUID, ki
     """The registration gate for one original per-licence input version.
 
     The caller states the instant the material actually became visible and the instant it could
-    first be referenced; neither is derived from the event day. A Mairui JNFH event must carry
-    the proof of its package. The same material at the same instants is one version: replaying
-    it returns the stored row and never adds another.
+    first be referenced; neither is derived from the event day. The payload carries the receipt
+    of the persisted material (contract §3.4). A Mairui JNFH event must carry the proof of its
+    package. The same material at the same instants is one version: replaying it returns the
+    stored row and never adds another.
     """
     _require(isinstance(user_id, UUID) and isinstance(licence_id, UUID) and isinstance(code, str)
              and code.strip(), "invalid_version_key")
     _require(isinstance(payload, dict) and payload.get("code", code) == code, "dependency_code")
+    receipt = payload.get("persisted_receipt")
+    _require(isinstance(receipt, str) and receipt.strip(), "persisted_receipt_required")
     probe = cast(RowMapping, SimpleNamespace(kind=kind, source=source, scope="per_licence"))
     _require(_legal_source(probe), "dependency_source")
     _require(all(isinstance(x, str) and x.strip()

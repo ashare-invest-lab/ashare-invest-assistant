@@ -136,6 +136,8 @@ def test_same_package_two_events_five_days_one_factor(isolated_pg, clock):  # no
             assert row.first_seen_at == row.available_at == FETCHED
             assert row.payload["snapshot_sha256"] == PACKAGE and row.source_key == PACKAGE
             assert row.payload["ex_date"] == day.isoformat() and row.payload["package_receipt_id"] == str(raw_id)
+            # The receipt of the persisted material: the verified package's origin receipt.
+            assert row.payload["persisted_receipt"] == str(raw_id)
             assert row.recorded_at >= row.available_at
         bars = [r for r in rows if r.kind == "daily_bar"]
         assert [(r.data_date, r.first_seen_at, r.available_at) for r in bars] == [
@@ -283,36 +285,34 @@ def test_gate_scope_and_the_old_legal_comparison(isolated_pg):  # noqa: F811
         conn.execute(insert(user_data_licences).values(
             id=LICENCE, user_id=USER, provider="mairui", ciphertext=b"x", seal_key_version=1,
             licence_hmac=b"a", tier="free", status="active"))
+        def gate(kind: str, source: str, payload: dict[str, object], first_seen=FETCHED,
+                 available=FETCHED) -> UUID:
+            return af.register_version_at(
+                conn, user_id=USER, licence_id=LICENCE, kind=kind, source=source, code=CODE,
+                data_date=D12 if kind == "ex_rights" else D10,
+                source_key=PACKAGE if kind == "ex_rights" else "none",
+                source_version="a" * 64, transform_version="identity-v1", payload=payload,
+                first_seen_at=first_seen, available_at=available)
+
+        event = {"code": CODE, "ex_date": D12.isoformat(), "cash_per_share": "0", "rights_price": "0",
+                 "bonus_ratio": "1", "rights_ratio": "0", "snapshot_sha256": PACKAGE,
+                 "event_snapshot_sha256": "a" * 64, "raw_payload_id": str(USER),
+                 "package_receipt_id": str(USER), "persisted_receipt": str(LICENCE)}
+        bar_payload = {"code": CODE, "adj_type": "none", "trade_date": D10.isoformat(), "close": "40",
+                       "persisted_receipt": "fictional"}
         # The gate refuses an unproved Mairui JNFH event before anything is stored.
         with pytest.raises(ValueError, match="^dependency_proof$"):
-            af.register_version_at(
-                conn, user_id=USER, licence_id=LICENCE, kind="ex_rights", source="mairui_jnfh", code=CODE,
-                data_date=D12, source_key=PACKAGE, source_version="a" * 64, transform_version="identity-v1",
-                payload={"code": CODE, "ex_date": D12.isoformat(), "cash_per_share": "0", "rights_price": "0",
-                         "bonus_ratio": "1", "rights_ratio": "0", "snapshot_sha256": PACKAGE,
-                         "event_snapshot_sha256": "a" * 64, "raw_payload_id": str(USER), "package_receipt_id": str(USER)},
-                first_seen_at=FETCHED, available_at=FETCHED)
+            gate("ex_rights", "mairui_jnfh", event)
         with pytest.raises(ValueError, match="^dependency_source$"):
-            af.register_version_at(
-                conn, user_id=USER, licence_id=LICENCE, kind="ex_rights", source="mairui", code=CODE,
-                data_date=D12, source_key=PACKAGE, source_version="a" * 64, transform_version="identity-v1",
-                payload={"code": CODE}, first_seen_at=FETCHED, available_at=FETCHED)
+            gate("ex_rights", "mairui", {"code": CODE, "persisted_receipt": "fictional"})
+        # A version that can be referenced carries the receipt of its material (contract §3.4).
+        for missing in (None, "", "   "):
+            with pytest.raises(ValueError, match="^persisted_receipt_required$"):
+                gate("daily_bar", "mairui", bar_payload | {"persisted_receipt": missing})
         with pytest.raises(ValueError, match="^dependency_visibility_unknown$"):
-            af.register_version_at(
-                conn, user_id=USER, licence_id=LICENCE, kind="daily_bar", source="mairui", code=CODE,
-                data_date=D10, source_key="none", source_version="a" * 64, transform_version="identity-v1",
-                payload={"code": CODE, "adj_type": "none", "trade_date": D10.isoformat(), "close": "40"},
-                first_seen_at=FETCHED, available_at=FETCHED - MICRO)
-        bar = af.register_version_at(
-            conn, user_id=USER, licence_id=LICENCE, kind="daily_bar", source="mairui", code=CODE,
-            data_date=D10, source_key="none", source_version="a" * 64, transform_version="identity-v1",
-            payload={"code": CODE, "adj_type": "none", "trade_date": D10.isoformat(), "close": "40"},
-            first_seen_at=FETCHED, available_at=FETCHED)
-        assert af.register_version_at(
-            conn, user_id=USER, licence_id=LICENCE, kind="daily_bar", source="mairui", code=CODE,
-            data_date=D10, source_key="none", source_version="a" * 64, transform_version="identity-v1",
-            payload={"code": CODE, "adj_type": "none", "trade_date": D10.isoformat(), "close": "40"},
-            first_seen_at=FETCHED, available_at=FETCHED) == bar
+            gate("daily_bar", "mairui", bar_payload, available=FETCHED - MICRO)
+        bar = gate("daily_bar", "mairui", bar_payload)
+        assert gate("daily_bar", "mairui", bar_payload) == bar
         assert conn.scalar(select(func.count()).select_from(versions)) == 1
 
 
