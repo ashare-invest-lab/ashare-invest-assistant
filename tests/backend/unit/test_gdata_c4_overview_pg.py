@@ -31,7 +31,7 @@ NOV_12 = dt.date(2026, 11, 12)
 DAY = dt.date(2026, 11, 13)
 AS_OF = dt.datetime.combine(DAY, dt.time(10), BEIJING)
 LICENCE_A, LICENCE_B = UUID(int=1), UUID(int=2)
-CODE_A, CODE_B, CODE_C = "TEST-A", "TEST-B", "TEST-C"
+CODE_A, CODE_B, CODE_C = "999991.SH", "999992.SH", "999993.SH"
 
 
 def _c4_database_url() -> URL:
@@ -39,13 +39,18 @@ def _c4_database_url() -> URL:
     if not preset:
         pytest.fail("未设置 AIA_TEST_DATABASE_URL，无法验收 G-DATA-C4 隔离测试库", pytrace=False)
 
-    # Bound the raw length before int() so padding cannot hide an oversized value.
-    port_text = os.environ.get("AIA_TEST_C4_PG_PORT", "55432")
-    if not (port_text.isascii() and port_text.isdecimal() and len(port_text) <= 5):
-        pytest.fail("AIA_TEST_C4_PG_PORT 必须是 1–65535 的 ASCII 端口号，最多 5 位", pytrace=False)
-    port = int(port_text)
-    if not 1 <= port <= 65535:
-        pytest.fail("AIA_TEST_C4_PG_PORT 必须是 1–65535 的 ASCII 端口号，最多 5 位", pytrace=False)
+    port_text = os.environ.get("AIA_TEST_C4_PG_PORT")
+    # RT-03 在 box 使用 55431，既有 55432 预检入口保持兼容。
+    allowed_ports = {55431, 55432}
+    if port_text is not None:
+        # Bound the raw length before int() so padding cannot hide an oversized value.
+        port_error = "AIA_TEST_C4_PG_PORT 必须是 1–65535 的 ASCII 端口号，最多 5 位"
+        if not (port_text.isascii() and port_text.isdecimal() and len(port_text) <= 5):
+            pytest.fail(port_error, pytrace=False)
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            pytest.fail(port_error, pytrace=False)
+        allowed_ports = {port}
 
     try:
         url = make_url(preset)
@@ -53,14 +58,18 @@ def _c4_database_url() -> URL:
         pytest.fail("AIA_TEST_DATABASE_URL 格式无效，须指定隔离 PostgreSQL 测试库", pytrace=False)
     # The hosted CI job provisions its own loopback service on port 5432.
     endpoint = (url.port, url.database)
-    ci_service = os.environ.get("GITHUB_ACTIONS") == "true" and endpoint == (5432, "o67_aia_test")
+    ci_service = (
+        port_text is None
+        and os.environ.get("GITHUB_ACTIONS") == "true"
+        and endpoint == (5432, "o67_aia_test")
+    )
     if (
         url.get_backend_name() not in {"postgres", "postgresql"}
         or not url.database
         or url.host != "127.0.0.1"
         or url.username != "aia"
         or "?" in preset  # SQLAlchemy may discard an empty query string.
-        or (url.port != port and not ci_service)
+        or (url.port not in allowed_ports and not ci_service)
     ):
         pytest.fail("G-DATA-C4 需要隔离的回环 PostgreSQL 测试服务", pytrace=False)
     return url
