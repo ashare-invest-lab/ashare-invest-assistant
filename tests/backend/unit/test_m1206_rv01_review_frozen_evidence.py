@@ -78,6 +78,8 @@ def _assert_empty(subject: dict[str, Any]) -> None:
     metrics = subject["outcome_metrics"]
     assert set(metrics) == METRICS
     for metric in metrics.values():
+        assert set(metric) == {"value", "n", "window", "small_sample"}
+        assert metric["window"] == f"{START.isoformat()}/{END.isoformat()}"
         assert metric["value"] is None
         assert metric["n"] == 0
         assert metric["small_sample"] is True
@@ -157,6 +159,7 @@ def test_rv01_disabled_metrics_never_read_market_rows(
     monkeypatch: pytest.MonkeyPatch, sentinel: str
 ) -> None:
     assert service.OUTCOME_METRICS_ENABLED is False
+    monkeypatch.setattr(service, "period_pending_state", _reject_market)
     if sentinel != "daily_bars":
         monkeypatch.setattr(service, sentinel, _reject_market)
     db = EvidenceConnection()
@@ -302,34 +305,49 @@ def test_rv01_enabled_metrics_gaps_at_shanghai_close(
         assert "label" not in metric
 
 
+def test_rv01_equivalent_timezones_keep_cutoff_and_evidence() -> None:
+    db = EvidenceConnection()
+    for utc, shanghai, visible in (
+        ("2025-01-03T23:59:59Z", "2025-01-04T07:59:59+08:00", db.trades[:1]),
+        ("2025-01-04T00:00:00Z", "2025-01-04T08:00:00+08:00", db.trades),
+    ):
+        from_utc = db.snapshot(dt.datetime.fromisoformat(utc))
+        from_shanghai = db.snapshot(dt.datetime.fromisoformat(shanghai))
+        assert from_utc["outcome_snapshot"] == from_shanghai["outcome_snapshot"]
+        assert from_utc["data_as_of"] == from_shanghai["data_as_of"]
+        assert from_utc["outcome_snapshot"]["trade_ids"] == [
+            str(trade.id) for trade in visible
+        ]
+
+
 def _validated_pg_url() -> URL:
     raw = os.environ.get("AIA_TEST_DATABASE_URL")
     if not raw:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL")
     try:
         parts = urlsplit(raw, allow_fragments=False)
         query_items = parse_qsl(parts.query, keep_blank_values=True)
         url = make_url(raw)
     except (ArgumentError, ValueError):
-        pytest.skip("AIA_TEST_DATABASE_URL 格式无效，跳过隔离 PostgreSQL 验收")
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效")
     if url.get_backend_name() not in {"postgres", "postgresql"}:
-        pytest.skip(
-            "AIA_TEST_DATABASE_URL 不是 PostgreSQL URL，跳过隔离 PostgreSQL 验收"
-        )
+        pytest.fail("AIA_TEST_DATABASE_URL 不是 PostgreSQL URL")
     if url.host != PG_LOOPBACK:
-        pytest.skip("隔离 PostgreSQL 验收仅允许回环地址 127.0.0.1")
+        pytest.fail("隔离 PostgreSQL 验收仅允许回环地址 127.0.0.1")
+    if url.port is not None and not 1 <= url.port <= 65535:
+        pytest.fail("隔离 PostgreSQL URL 的端口必须在 1–65535 范围内")
     query = dict(query_items)
     if PG_CONNECTION_OVERRIDES.intersection(query):
-        pytest.skip(
+        pytest.fail(
             "隔离 PostgreSQL URL 查询参数禁止指定 dbname、host、hostaddr、port 或 service"
         )
     if query.keys() - PG_ALLOWED_QUERY_OPTIONS:
-        pytest.skip("隔离 PostgreSQL URL 含不允许的查询参数")
+        pytest.fail("隔离 PostgreSQL URL 含不允许的查询参数")
     if len(query) != len(query_items):
-        pytest.skip("隔离 PostgreSQL URL 含重复的查询参数，每个键只能指定一次")
+        pytest.fail("隔离 PostgreSQL URL 含重复的查询参数，每个键只能指定一次")
     for name in ("PGHOST", "PGHOSTADDR"):
         if os.environ.get(name) not in (None, "", PG_LOOPBACK):
-            pytest.skip(f"{name} 指向非回环地址，跳过隔离 PostgreSQL 验收")
+            pytest.fail(f"{name} 指向非回环地址")
     # SQLAlchemy versions differ in whether make_url decodes the database path.
     return url.set(database=parts.path.removeprefix("/") or None, query=query)
 
@@ -349,19 +367,17 @@ def _connect_pg_admin(url: URL) -> psycopg.Connection[Any]:
         try:
             dbname = unquote(options["dbname"], errors="strict")
         except UnicodeDecodeError:
-            pytest.skip("PostgreSQL 管理库名不是合法 UTF-8，跳过隔离 PostgreSQL 验收")
+            pytest.fail("PostgreSQL 管理库名不是合法 UTF-8")
         if "\x00" in dbname:
-            pytest.skip("PostgreSQL 管理库名含 NUL，跳过隔离 PostgreSQL 验收")
+            pytest.fail("PostgreSQL 管理库名含 NUL")
         options["dbname"] = dbname
     options.update(url.query, hostaddr=PG_LOOPBACK, connect_timeout=3)
     try:
         return psycopg.connect(autocommit=True, **options)
     except psycopg.ProgrammingError:
-        pytest.skip("PostgreSQL 管理连接的参数无效，跳过隔离 PostgreSQL 验收")
+        pytest.fail("PostgreSQL 管理连接的参数无效")
     except psycopg.OperationalError:
-        pytest.skip(
-            "无法连接 AIA_TEST_DATABASE_URL 指定的实例，跳过隔离 PostgreSQL 验收"
-        )
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的实例")
 
 
 @pytest.fixture
@@ -375,13 +391,36 @@ def pg_url_env(monkeypatch: pytest.MonkeyPatch) -> URL:
     return url
 
 
+def test_rv01_pg_fails_when_dsn_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AIA_TEST_DATABASE_URL", raising=False)
+    with pytest.raises(pytest.fail.Exception, match="未设置 AIA_TEST_DATABASE_URL"):
+        _validated_pg_url()
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", "")
+    with pytest.raises(pytest.fail.Exception, match="未设置 AIA_TEST_DATABASE_URL"):
+        _validated_pg_url()
+
+
+def test_rv01_pg_rejects_malformed_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw, reason in (
+        ("invalid", "格式无效"),
+        ("sqlite:///fixture_admin", "不是 PostgreSQL"),
+        ("postgresql://127.0.0.1:invalid/fixture_admin", "格式无效"),
+        ("postgresql:///fixture_admin", "仅允许回环地址"),
+        ("postgresql://127.0.0.1:0/fixture_admin", "端口必须"),
+        ("postgresql://127.0.0.1:65536/fixture_admin", "端口必须"),
+    ):
+        monkeypatch.setenv("AIA_TEST_DATABASE_URL", raw)
+        with pytest.raises(pytest.fail.Exception, match=reason):
+            _validated_pg_url()
+
+
 @pytest.mark.parametrize("dbname", ["fixture_admin", ""])
 def test_rv01_pg_rejects_dbname_override(
     monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, dbname: str
 ) -> None:
     url = pg_url_env.update_query_dict({"dbname": dbname})
     monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
-    with pytest.raises(pytest.skip.Exception, match="禁止指定 dbname"):
+    with pytest.raises(pytest.fail.Exception, match="禁止指定 dbname"):
         _validated_pg_url()
 
     isolated = _isolated_pg_url(url, "rv01_fixture")
@@ -394,7 +433,7 @@ def test_rv01_pg_rejects_non_loopback_environment(
     monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, name: str
 ) -> None:
     monkeypatch.setenv(name, "192.0.2.1")
-    with pytest.raises(pytest.skip.Exception, match=f"{name} 指向非回环地址"):
+    with pytest.raises(pytest.fail.Exception, match=f"{name} 指向非回环地址"):
         _validated_pg_url()
 
 
@@ -403,7 +442,7 @@ def test_rv01_pg_rejects_unknown_query_option(
 ) -> None:
     url = pg_url_env.update_query_dict({"unknown_option": "synthetic"})
     monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
-    with pytest.raises(pytest.skip.Exception, match="含不允许的查询参数"):
+    with pytest.raises(pytest.fail.Exception, match="含不允许的查询参数"):
         _validated_pg_url()
 
 
@@ -424,7 +463,7 @@ def test_rv01_pg_rejects_duplicate_query_option(
 ) -> None:
     url = pg_url_env.update_query_dict({option: values[::-1] if reverse else values})
     monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
-    with pytest.raises(pytest.skip.Exception, match="含重复的查询参数"):
+    with pytest.raises(pytest.fail.Exception, match="含重复的查询参数"):
         _validated_pg_url()
 
 
@@ -483,14 +522,14 @@ def test_rv01_pg_rejects_invalid_admin_dbname(
     connect = Mock()
     monkeypatch.setattr(psycopg, "connect", connect)
 
-    with pytest.raises(pytest.skip.Exception, match=reason):
+    with pytest.raises(pytest.fail.Exception, match=reason):
         _connect_pg_admin(pg_url_env.set(database=encoded_dbname))
     connect.assert_not_called()
 
     base_url = pg_url_env.set(database="").render_as_string()
     monkeypatch.setenv("AIA_TEST_DATABASE_URL", f"{base_url}{encoded_dbname}")
     url = _validated_pg_url()
-    with pytest.raises(pytest.skip.Exception, match=reason):
+    with pytest.raises(pytest.fail.Exception, match=reason):
         _connect_pg_admin(url)
     connect.assert_not_called()
 
@@ -502,7 +541,7 @@ def test_rv01_pg_rejects_invalid_admin_dbname(
         (psycopg.OperationalError, "无法连接"),
     ],
 )
-def test_rv01_pg_skips_admin_connection_errors(
+def test_rv01_pg_fails_on_admin_connection_errors(
     monkeypatch: pytest.MonkeyPatch,
     pg_url_env: URL,
     error: type[Exception],
@@ -514,7 +553,7 @@ def test_rv01_pg_skips_admin_connection_errors(
         raise error
 
     monkeypatch.setattr(psycopg, "connect", fail_connect)
-    with pytest.raises(pytest.skip.Exception, match=reason):
+    with pytest.raises(pytest.fail.Exception, match=reason):
         _connect_pg_admin(_validated_pg_url())
 
 
@@ -644,7 +683,9 @@ def no_market_reads(pg: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Non
     def reject_sql(
         _conn: object, _cursor: object, statement: str, *_args: object
     ) -> None:
-        assert re.search(r"\bdaily_bars\b", statement, re.IGNORECASE) is None
+        forbidden = re.search(r"\b(daily_bars|trading_calendar)\b", statement, re.IGNORECASE)
+        if forbidden is not None:
+            pytest.fail(f"指标关闭时查询了 {forbidden.group(1)}")
 
     event.listen(pg, "before_cursor_execute", reject_sql)
     try:
@@ -674,8 +715,11 @@ def _save(
 
 
 def test_rv01_save_first_and_next_paired_versions_without_market_reads(
-    http: TestClient, paired_trades: list[uuid.UUID], no_market_reads: None
+    http: TestClient, pg: Engine, paired_trades: list[uuid.UUID], no_market_reads: None
 ) -> None:
+    configured = urlsplit(os.environ["AIA_TEST_DATABASE_URL"], allow_fragments=False)
+    assert pg.url.host == configured.hostname
+    assert pg.url.port == configured.port
     pair = tuple(paired_trades)
     first = _save(http, trade_ids=pair)
     revised = _save(http, f"{REVIEWS}/{first['id']}/versions", pair, base_version_no=1)
