@@ -1419,12 +1419,13 @@ evidence: Evidence[]
 - `GET /reviews?security_code=&plan_id=&limit=&cursor=` 返回 `{items: ReviewSummary[], next_cursor: string \| null}`。`security_code` 为可选字符串筛选，接受 §1 规范代码并将合法六位简写规范化为带市场后缀的代码；`plan_id` 为可选 UUID 筛选，`limit` 和 `cursor` 遵守 §1.2，服务端固定按 `created_at desc, id desc` 排序，游标不透明且绑定筛选条件。
 - `GET /reviews/{id}` 返回 `ReviewDetail`。详情、时间线和证据均按本人隔离，不能通过 ID 探测他人记录。
 - `POST /reviews` 请求体为 `{plan_id: string(uuid) \| null, security_code: string \| null, period_start: string(date), period_end: string(date), plan_version_ids: string(uuid)[], trade_ids: string(uuid)[], lessons: string \| null, tags: string[], judgement: ReviewJudgement[]}`。`plan_id` 与 `security_code` 至少提供一个，所有关联计划版本和成交必须属于本人且与计划、证券一致，`judgement` 只保存用户对计划条件的标注，不接受客户端提交的计算指标。
+- **请求体长度上限（RV-02）**：`POST /reviews` 与 `POST /reviews/{id}/versions` 共用同一套上限（后者请求体为创建体全部字段加 `base_version_no`，见 `ReviewCreate` / `ReviewVersionCreate`）。字符串上限按 Unicode 码点计（Pydantic `Field(max_length)` 取 Python `len()`，不是字节或 UTF-16 码元）；列表上限按元素条数计。超出任一上限，或 `judgement[].condition_text` 不足 1 个码点，返回 `400 VALIDATION_ERROR`，响应体形状见 §4：`{error:{code:"VALIDATION_ERROR", message, details:{fields:[{field, issue}]}, request_id}}`。`field` 由校验错误位置去掉 `body` 前缀后以点号连接；精确 `issue` 文案及 HTTP 实测字段路径未验证（`app.common.errors` 的 `_issue` 对超长没有专用映射，回退为框架 `msg`）。（1）`judgement` ≤100 条，每条 `condition_text` 为 1–500 码点，`note` 可空、有值时 ≤1000 码点（`src/backend/app/api/v1/reviews.py` `Judgement` 与 `ReviewCreate.judgement`）。（2）`lessons` 可空、有值时 ≤5000 码点（`ReviewCreate.lessons`）。（3）`tags` ≤50 条（`ReviewCreate.tags`），单项字符串长度未另设上限。（4）`plan_version_ids` 与 `trade_ids` 各 ≤100 条（`ReviewCreate.plan_version_ids`、`trade_ids`）。
 - 创建支持 §1.3 的 `Idempotency-Key`。键的作用域为“本人 + reviews”操作，24 小时内同键同体重放首次 `201`，同键异体返回 `409 IDEMPOTENCY_CONFLICT`，不得跨用户复用。成功返回 `201 ReviewDetail`，其中 `current_version_no=1` 且 `current_version` 为第 1 版。
 
 #### 7.8.3 版本读取、创建与并发
 
 - `GET /reviews/{id}/versions?limit=&cursor=` 返回 `{items: ReviewVersion[], next_cursor: string \| null}`，遵守 §1.2，固定按 `version_no desc` 排序。`GET /reviews/{id}/versions/{n}` 返回单个 `ReviewVersion`。
-- `POST /reviews/{id}/versions` 请求体为创建体的全部字段加 `base_version_no: int`。这是整体替换式新版本，数组空集可明确清空，不省略字段继承旧值。成功返回 `201 ReviewDetail`，其 `current_version` 为新版本，旧版本仍可读且不可变。该接口同样支持按本人 + reviews 作用域的 `Idempotency-Key`。
+- `POST /reviews/{id}/versions` 请求体为创建体的全部字段加 `base_version_no: int`，长度上限同 §7.8.2。这是整体替换式新版本，数组空集可明确清空，不省略字段继承旧值。成功返回 `201 ReviewDetail`，其 `current_version` 为新版本，旧版本仍可读且不可变。该接口同样支持按本人 + reviews 作用域的 `Idempotency-Key`。
 - `base_version_no` 必须等于当前版本号。锁定复盘后发现不相等，事务不写入新版本，返回 `409 VERSION_CONFLICT`，`details` 为 `{current_version_no: int}`。`PATCH`、`DELETE` 复盘或版本均未开放，返回既有 `405 METHOD_NOT_ALLOWED`。
 
 #### 7.8.4 指标、证据与时点
