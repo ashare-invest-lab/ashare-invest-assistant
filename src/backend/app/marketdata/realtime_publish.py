@@ -21,6 +21,7 @@ from app.db.tables.market import quotes_snapshot, securities
 from app.marketdata.change_pct import change_pct_text
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.security_types import ETF_PRICE_DP
+from app.marketdata.timestamps import parse_zoned_timestamp
 from app.notify.transport import publish
 from app.schemas.enums import SecurityType
 
@@ -35,18 +36,14 @@ def _quote_field(item: object, name: str) -> object:
 
 def _quote_time(value: object) -> tuple[dt.datetime, str] | None:
     if isinstance(value, str):
-        try:
-            stamp = dt.datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    elif isinstance(value, dt.datetime):
-        stamp = value
-    else:
+        stamp = parse_zoned_timestamp(value)
+        return (stamp, value) if stamp is not None else None
+    if not isinstance(value, dt.datetime) or value.utcoffset() is None:
         return None
-    if stamp.utcoffset() is None:
+    try:
+        return value.astimezone(dt.UTC), value.astimezone(BEIJING).isoformat()
+    except OverflowError:
         return None
-    text = value if isinstance(value, str) else stamp.astimezone(BEIJING).isoformat()
-    return stamp.astimezone(dt.UTC), text
 
 
 def _finite_decimal(value: object) -> Decimal | None:

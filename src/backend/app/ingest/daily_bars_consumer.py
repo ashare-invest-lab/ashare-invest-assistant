@@ -67,6 +67,7 @@ from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.marketdata.daily_finality import EARLY_FINAL
 from app.marketdata.local_daily_reference import replaceable_local_day
+from app.marketdata.timestamps import parse_zoned_timestamp
 from app.master.vendor import licence_available
 from app.notify.transport import publish
 
@@ -1711,12 +1712,12 @@ def _publish_routine_close(
     stats = pipeline_runs.c.stats
     try:
         with engine.connect() as conn:
-            status, written, fetched_at, recovery, approval = conn.execute(
+            status, written, raw_fetched_at, recovery, approval = conn.execute(
                 select(
                     pipeline_runs.c.status,
                     func.coalesce(stats["inserted"].as_integer(), 0)
                     + func.coalesce(stats["replaced"].as_integer(), 0),
-                    stats["fetched_at"].astext.cast(DateTime(timezone=True)),
+                    stats["fetched_at"],
                     stats["recovery"].astext,
                     stats["approval"].astext,
                 ).where(pipeline_runs.c.id == item["pipeline_run_id"])
@@ -1724,12 +1725,18 @@ def _publish_routine_close(
             if (
                 status not in {"ok", "partial"}
                 or not written
-                or fetched_at is None
+                or not isinstance(raw_fetched_at, str)
                 or recovery is not None
                 or approval is not None
             ):
                 return
-            received = fetched_at.astimezone(BEIJING)
+            fetched_at = parse_zoned_timestamp(raw_fetched_at)
+            if fetched_at is None or fetched_at > now:
+                return
+            try:
+                received = fetched_at.astimezone(BEIJING)
+            except OverflowError:
+                return
             if received.date() != item["trade_date"] or received.time() <= dt.time(15):
                 return
             fresh = status == "ok" and _routine_close_complete(conn, item, now)
