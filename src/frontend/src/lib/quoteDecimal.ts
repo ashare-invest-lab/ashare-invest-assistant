@@ -14,7 +14,7 @@ function canonicalDecimal(value: string): string | null {
   let end = fraction.length;
   while (end > 0 && fraction[end - 1] === '0') end--;
   if (end > 0) return integer + '.' + fraction.slice(0, end);
-  return integer === '-0' ? null : integer;
+  return integer === '-0' ? '0' : integer;
 }
 
 function equalDecimal(left: unknown, right: unknown): boolean {
