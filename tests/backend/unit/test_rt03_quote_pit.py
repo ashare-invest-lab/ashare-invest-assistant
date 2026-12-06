@@ -127,7 +127,7 @@ def world(business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch) -> I
     ci = os.environ.get("GITHUB_ACTIONS") == "true" and url.database == "o67_aia_test"
     assert url.host in {"127.0.0.1", "localhost"}
     assert not url.query
-    assert (url.port, url.database) == (55432, "aia") or (ci and url.port == 5432), (
+    assert (url.port == 55432 and url.database in {"aia", "aia_0057"}) or (ci and url.port == 5432), (
         "RT-03 需要已迁移的隔离测试库"
     )
     engine = create_engine(url.set(drivername="postgresql+psycopg"),
