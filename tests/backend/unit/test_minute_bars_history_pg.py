@@ -37,6 +37,7 @@ from app.db.tables.users import users
 from app.ingest import egress
 from app.ingest import minute_bars_history as history
 from app.ingest import minute_bars_today as today
+from tests.backend.pg_drop_support import drop_database
 from tests.backend.unit.test_minute_bars_history import (
     CALENDAR,
     CODE,
@@ -112,7 +113,7 @@ def isolated_pg() -> Iterator[Engine]:
             finally:
                 engine.dispose()
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            drop_database(admin, name)
 
 
 @pytest.mark.parametrize(

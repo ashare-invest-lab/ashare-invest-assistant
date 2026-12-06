@@ -34,6 +34,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.sql import Select
+from tests.backend.pg_drop_support import drop_database
 
 CODE = "999991.SH"
 START = dt.date(2025, 1, 2)
@@ -594,7 +595,7 @@ def pg() -> Iterator[Engine]:
             finally:
                 engine.dispose()
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(db_name))
+            drop_database(admin, db_label)
 
 
 @pytest.fixture

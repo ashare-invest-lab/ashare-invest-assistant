@@ -17,10 +17,12 @@ from alembic import command
 from alembic.config import Config
 from psycopg import sql
 from sqlalchemy import Connection, Engine, create_engine, event, insert, text
-from sqlalchemy.engine import ExecutionContext, Row, RowMapping, make_url
+from sqlalchemy.engine import URL, ExecutionContext, Row, RowMapping, make_url
+from sqlalchemy.exc import ArgumentError, OperationalError
 
 from app.aggregates.market_overview import _daily_rows
 from app.db.tables.market import daily_bars
+from tests.backend.pg_drop_support import drop_database
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 NOV_10 = dt.date(2026, 11, 10)
@@ -32,30 +34,54 @@ LICENCE_A, LICENCE_B = UUID(int=1), UUID(int=2)
 CODE_A, CODE_B, CODE_C = "TEST-A", "TEST-B", "TEST-C"
 
 
-@pytest.fixture
-def pg_engine() -> Iterator[Engine]:
+def _c4_database_url() -> URL:
     preset = os.environ.get("AIA_TEST_DATABASE_URL")
     if not preset:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
-    url = make_url(preset)
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL，无法验收 G-DATA-C4 隔离测试库", pytrace=False)
+
+    # Bound the raw length before int() so padding cannot hide an oversized value.
+    port_text = os.environ.get("AIA_TEST_C4_PG_PORT", "55432")
+    if not (port_text.isascii() and port_text.isdecimal() and len(port_text) <= 5):
+        pytest.fail("AIA_TEST_C4_PG_PORT 必须是 1–65535 的 ASCII 端口号，最多 5 位", pytrace=False)
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        pytest.fail("AIA_TEST_C4_PG_PORT 必须是 1–65535 的 ASCII 端口号，最多 5 位", pytrace=False)
+
+    try:
+        url = make_url(preset)
+    except (ArgumentError, ValueError):
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效，须指定隔离 PostgreSQL 测试库", pytrace=False)
     # The hosted CI job provisions its own loopback service on port 5432.
     endpoint = (url.port, url.database)
     ci_service = os.environ.get("GITHUB_ACTIONS") == "true" and endpoint == (5432, "o67_aia_test")
     if (
-        url.host != "127.0.0.1"
+        url.get_backend_name() not in {"postgres", "postgresql"}
+        or not url.database
+        or url.host != "127.0.0.1"
         or url.username != "aia"
-        or url.query
-        or (url.port != 55432 and not ci_service)
+        or "?" in preset  # SQLAlchemy may discard an empty query string.
+        or (url.port != port and not ci_service)
     ):
-        pytest.fail("G-DATA-C4 需要隔离的回环 PostgreSQL 测试服务")
+        pytest.fail("G-DATA-C4 需要隔离的回环 PostgreSQL 测试服务", pytrace=False)
+    return url
 
+
+@pytest.fixture
+def pg_engine() -> Iterator[Engine]:
+    url = _c4_database_url()
     name = "gdata_c4_" + uuid4().hex
     admin_url = url.set(drivername="postgresql").render_as_string(hide_password=False)
     test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
-        {"hostaddr": "127.0.0.1"}
+        {"hostaddr": "127.0.0.1", "connect_timeout": "3"}
     )
-    engine = create_engine(test_url)
-    with psycopg.connect(admin_url, hostaddr="127.0.0.1", autocommit=True) as admin:
+    try:
+        admin = psycopg.connect(
+            admin_url, hostaddr="127.0.0.1", connect_timeout=3, autocommit=True
+        )
+    except (psycopg.OperationalError, psycopg.ProgrammingError):
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的 C4 测试 PostgreSQL", pytrace=False)
+
+    with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         try:
             migration_url = test_url.render_as_string(hide_password=False)
@@ -64,16 +90,26 @@ def pg_engine() -> Iterator[Engine]:
                 "script_location",
                 str(Path(__file__).resolve().parents[3] / "src" / "backend" / "migrations"),
             )
-            command.upgrade(config, "head")
-            yield engine
+            try:
+                command.upgrade(config, "head")
+            except OperationalError:
+                pytest.fail("C4 临时 PostgreSQL 测试库连接或迁移失败", pytrace=False)
+            engine = create_engine(test_url)
+            try:
+                yield engine
+            finally:
+                engine.dispose()
         finally:
-            engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+            drop_database(admin, name)
 
 
 @pytest.fixture
 def pg(pg_engine: Engine) -> Iterator[Connection]:
-    with pg_engine.begin() as conn:
+    try:
+        conn = pg_engine.connect()
+    except OperationalError:
+        pytest.fail("无法连接 C4 临时 PostgreSQL 测试库", pytrace=False)
+    with conn, conn.begin():
         yield conn
 
 

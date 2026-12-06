@@ -137,7 +137,7 @@ def add_user(conn: Connection) -> uuid.UUID:
 def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL", pytrace=False)
     url = make_url(dsn).set(drivername="postgresql+psycopg")
 
     def deny_network(*args: object, **kwargs: object) -> None:
@@ -182,7 +182,7 @@ def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
         try:
             conn = engine.connect()
         except OperationalError:
-            pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL")
+            pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL", pytrace=False)
         with conn:
             transaction = conn.begin()
             try:
