@@ -267,4 +267,97 @@ describe('复盘判断标注', () => {
     expect(await within(screen.getByTestId('review-judgement')).findByText(newCondition)).toBeVisible();
     expect(screen.getByTestId('review-judgement')).toHaveTextContent(`${newCondition} · 未知`);
   });
+
+  it('M1206-RV-02 r2 移除唯一一条纯空白判断后可提交空数组', async () => {
+    const user = userEvent.setup();
+    const { revisions } = mockReviews(version(1, [{ condition_text: '   ', fulfilled: null, note: null }]));
+    renderAt(DETAIL_PATH);
+    const form = await openDraft(user);
+    const submit = form.getByTestId('review-version-submit');
+    expect(form.getByTestId('review-draft-judgement-condition')).toHaveValue('   ');
+    expect(submit).toBeDisabled();
+
+    await user.click(form.getByRole('button', { name: '移除第 1 条判断' }));
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    await waitFor(() => expect(revisions).toEqual([expect.objectContaining({ base_version_no: 1, judgement: [] })]));
+  });
+
+  it('M1206-RV-02 r2 仅修改判断状态时逐字段保留原文和未编辑的纯空白条目', async () => {
+    const user = userEvent.setup();
+    const first = { condition_text: '  带空白的条件  ', fulfilled: true, note: '  原备注  ' };
+    const whitespace = { condition_text: '   ', fulfilled: null, note: '  ' };
+    const { revisions } = mockReviews(version(1, [first, whitespace]));
+    renderAt(DETAIL_PATH);
+    const form = await openDraft(user);
+    expect(form.getByTestId('review-draft-judgement-condition-2')).toHaveValue(whitespace.condition_text);
+
+    await user.selectOptions(form.getByTestId('review-draft-judgement-fulfilled'), '未满足');
+    await user.click(form.getByTestId('review-version-submit'));
+
+    await waitFor(() => expect(revisions).toEqual([expect.objectContaining({
+      base_version_no: 1, judgement: [{ ...first, fulfilled: false }, whitespace],
+    })]));
+  });
+
+  it('M1206-RV-02 r2 修订保留输入空白，未填写条件的新增占位行不提交', async () => {
+    const user = userEvent.setup();
+    const { revisions } = mockReviews(version(1, [v1Judgement]));
+    renderAt(DETAIL_PATH);
+    const form = await openDraft(user);
+    const submit = form.getByTestId('review-version-submit');
+    await user.click(form.getByRole('button', { name: '添加判断' }));
+    await user.type(form.getByTestId('review-draft-judgement-note-2'), '占位行备注');
+    expect(form.getByTestId('review-draft-judgement-condition-2')).toHaveValue('');
+    expect(submit).toBeDisabled();
+
+    const annotation = { ...v1Judgement, condition_text: '  修订条件  ', note: '  修订备注  ' };
+    const condition = form.getByTestId('review-draft-judgement-condition');
+    const note = form.getByTestId('review-draft-judgement-note');
+    await user.clear(condition);
+    await user.type(condition, annotation.condition_text);
+    await user.clear(note);
+    await user.type(note, annotation.note);
+    await user.click(submit);
+
+    await waitFor(() => expect(revisions).toEqual([expect.objectContaining({
+      base_version_no: 1, judgement: [annotation],
+    })]));
+  });
+
+  it('M1206-RV-02 r2 改底时保留移除纯空白判断的草稿并展示并发版原文', async () => {
+    const user = userEvent.setup();
+    const base = { condition_text: '   ', fulfilled: null, note: '  并发备注  ' };
+    const latest = { ...base, condition_text: '    ' };
+    const latestText = `${latest.condition_text} · 未知 · ${latest.note}`;
+    const { revisions } = mockReviews(version(1, [base]), version(2, [latest]));
+    renderAt(DETAIL_PATH);
+    const form = await openDraft(user);
+    const submit = form.getByTestId('review-version-submit');
+    await user.click(form.getByRole('button', { name: '移除第 1 条判断' }));
+    await user.type(form.getByLabelText('复盘笔记'), '核对并发判断');
+    await user.click(submit);
+
+    expect(await form.findByTestId('review-version-save-error')).toHaveTextContent('当前已是第 2 版');
+    const conflict = await form.findByTestId('review-version-conflict-latest');
+    expect(conflict.textContent).toContain(latestText);
+    expect(form.queryByTestId('review-draft-judgement-condition')).not.toBeInTheDocument();
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(revisions).toEqual([expect.objectContaining({ base_version_no: 1, judgement: [] })]);
+
+    await user.click(form.getByRole('button', { name: '改以第 2 版为底' }));
+    const rebaseNote = form.getByTestId('review-version-rebase-note');
+    expect(rebaseNote).toHaveTextContent('请核对第 2 版的判断后再提交');
+    expect(rebaseNote.textContent).toContain(latestText);
+    expect(form.queryByTestId('review-draft-judgement-condition')).not.toBeInTheDocument();
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    await waitFor(() => expect(revisions).toEqual([
+      expect.objectContaining({ base_version_no: 1, judgement: [] }),
+      expect.objectContaining({ base_version_no: 2, judgement: [] }),
+    ]));
+  });
 });

@@ -16,7 +16,7 @@ import { labelOf } from '../../lib/explanations';
 import { fmtTime } from '../../lib/format';
 import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_NOTE, REVIEW_METRIC_KEYS } from '../../lib/reviewMetrics';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, judgementStatus, normalizeJudgements, sameJudgements } from './reviewJudgement';
+import { emptyJudgement, judgementsForRevision, judgementStatus, sameJudgements } from './reviewJudgement';
 
 const TIMELINE_LABELS = { review_version: '复盘版本', plan_version: '计划版本', trade: '成交' } as const;
 const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
@@ -137,17 +137,14 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const currentTags = current?.tags ?? draft.baseTags;
   const currentLessons = normalizeLessons(current?.lessons ?? null);
   const currentJudgement = current?.attribution.judgement ?? draft.baseJudgement;
-  const normalizedBaseJudgement = normalizeJudgements(draft.baseJudgement);
-  const normalizedDraftJudgement = normalizeJudgements(draft.judgement);
-  const normalizedCurrentJudgement = normalizeJudgements(currentJudgement);
-  const draftJudgementChanged = !sameJudgements(normalizedDraftJudgement, normalizedBaseJudgement);
-  const latestJudgementChanged = !sameJudgements(normalizedCurrentJudgement, normalizedBaseJudgement);
-  const judgement = draftJudgementChanged ? normalizedDraftJudgement : draft.baseJudgement;
+  const judgement = judgementsForRevision(draft.judgement);
+  const draftJudgementChanged = !sameJudgements(judgement, draft.baseJudgement);
+  const latestJudgementChanged = !sameJudgements(currentJudgement, draft.baseJudgement);
   const tags = editedTags ?? currentTags;
   const latestIds = current?.trade_ids ?? draft.baseTradeIds;
   const tradesChanged = !sameTags(trades.ids, draft.baseTradeIds);
   const changed = tradesChanged || lessons !== currentLessons || !sameTags(tags, currentTags)
-    || !sameJudgements(normalizedDraftJudgement, normalizedCurrentJudgement);
+    || !sameJudgements(judgement, currentJudgement);
   const draftLessonsChanged = lessons !== draft.baseLessons;
   const draftTagsChanged = editedTags !== undefined && !sameTags(editedTags, draft.baseTags);
   const latestLessonsChanged = currentLessons !== draft.baseLessons;

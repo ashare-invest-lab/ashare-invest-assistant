@@ -36,7 +36,7 @@ export function ReviewJudgementFields({ value, onChange, disabled, testIdPrefix,
         备注
         <Input.TextArea value={value.note ?? ''} rows={2} maxLength={1000} disabled={disabled}
           data-testid={`${testIdPrefix}-note${testIdSuffix}`}
-          onChange={(event) => onChange({ ...value, note: event.target.value })} />
+          onChange={(event) => onChange({ ...value, note: event.target.value || null })} />
       </label>
     </div>
   );

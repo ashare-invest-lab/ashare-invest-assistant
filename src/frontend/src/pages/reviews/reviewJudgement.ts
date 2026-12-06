@@ -10,6 +10,11 @@ export function normalizeJudgements(items: ReviewJudgement[]) {
   })).filter((item) => item.condition_text !== '');
 }
 
+export function judgementsForRevision(items: ReviewJudgement[]) {
+  // The API accepts whitespace in a condition, but requires at least one character.
+  return items.filter((item) => item.condition_text !== '');
+}
+
 export function sameJudgements(left: ReviewJudgement[], right: ReviewJudgement[]) {
   return left.length === right.length && left.every((item, i) => (
     item.condition_text === right[i].condition_text
