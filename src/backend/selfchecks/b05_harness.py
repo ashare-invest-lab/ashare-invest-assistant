@@ -22,7 +22,7 @@ from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.common.errors import AppError, ErrorCode
 from app.config import ConfigError, Settings
-from app.db.tables.licences import user_data_licence_status
+from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
 from app.db.tables.market import securities, security_code_history, security_name_history
 from app.main import create_app
 from selfchecks.b03_shapes import validate
@@ -131,6 +131,7 @@ def environment(
             securities,
             security_code_history,
             security_name_history,
+            user_data_licence_holds,
             user_data_licence_status,
         ):
             columns = ", ".join(f'"{column.name}" TEXT' for column in table.c)
