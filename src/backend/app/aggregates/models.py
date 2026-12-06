@@ -66,7 +66,7 @@ class TerminalHolding(Model):
     qty: str
     sellable_qty: str
     cost_price: str
-    weight_pct: str
+    weight_pct: str | None
     pnl: str | None
     pnl_pct: str | None
     security_type: SecurityType | None
@@ -78,6 +78,8 @@ class TerminalQuote(Model):
     change_pct: str | None
     amount: str | None
     t: dt.datetime
+    closing_snapshot_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    formal_close_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class SummaryAction(Model):
@@ -118,10 +120,19 @@ class TerminalRow(Model):
     data_as_of: dt.datetime | None
 
 
+class PostCloseVolumeRatio(Model):
+    value: str
+    source: Literal["mairui"]
+    as_of: AwareDatetime
+
+
 class TView(Model):
     vwap: str | None
     dev_pct: str | None
     volume_ratio: str | None
+    post_close_reference: PostCloseVolumeRatio | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     base_qty: str | None
     sellable_qty: str | None
     # §3.7③：阈值未验证时缺省（不输出该键），而非 null。
@@ -169,6 +180,8 @@ class MarketBasis(Model):
     suspended: MarketCount | None = None
     missing: MarketCount | None = None
     source: str | None = None
+    bj_priced: MarketCount | None = Field(default=None, exclude_if=lambda v: v is None)
+    bj_complete: MarketCount | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_counts(self) -> MarketBasis:
@@ -177,18 +190,24 @@ class MarketBasis(Model):
             if any(count is not None for count in counts):
                 raise ValueError("market_counts_without_eligibility")
             return self
-        if (
-            self.observed is not None
-            and self.missing is not None
-            and self.missing != self.eligible - self.observed
-        ):
-            raise ValueError("market_missing_count_mismatch")
         if any(count is not None and count > self.eligible for count in counts):
             raise ValueError("market_count_exceeds_eligibility")
-        if self.observed is not None:
-            explained = (self.trading or 0) + (self.suspended or 0)
-            if explained > self.observed:
-                raise ValueError("market_count_exceeds_observed")
+        if self.observed is None:
+            return self
+        suspended = self.suspended or 0
+        trading = self.trading or 0
+        if self.mode == "close":
+            # New closes first count price observations, then confirmed suspensions.
+            covered = self.observed + suspended
+            if trading <= self.observed and covered <= self.eligible and (
+                self.missing is None or covered + self.missing == self.eligible
+            ):
+                return self
+        # Intraday and older frozen closes include suspensions in observed.
+        if self.missing is not None and self.observed + self.missing != self.eligible:
+            raise ValueError("market_missing_count_mismatch")
+        if trading + suspended > self.observed:
+            raise ValueError("market_count_exceeds_observed")
         return self
 
 
@@ -225,8 +244,14 @@ class Account(Model):
 
     basis: MarketBasis | None = None
     account_id: uuid.UUID
-    total_assets: str
-    cash_available: str
+    post_close_snapshot_holdings: int | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
+    total_assets: str | None
+    cash_available: str | None
+    cash_available_basis: (
+        Literal["broker_available", "snapshot_balance", "trade_balance"] | None
+    ) = None
     position_pct: str | None
     pnl_day: str | None
     regime: MarketRegime | None

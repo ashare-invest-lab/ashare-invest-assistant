@@ -217,6 +217,41 @@ def _batch(
     )
 
 
+def test_review_freezes_ordered_exclusions_and_exact_void_cutoff() -> None:
+    cutoff = dt.datetime(2026, 1, 5, 9, tzinfo=dt.UTC)
+    after = cutoff + dt.timedelta(microseconds=1)
+    batch = uuid.UUID(int=9191)
+    rows = [
+        _trade(n, side="buy", quantity="10", net_amount="-50", traded_at=cutoff)
+        for n in range(9401, 9406)
+    ]
+    for row in rows:
+        row.security_code = "999991.SH"
+    visible, simulated, late, void, wrong_account = rows
+    visible.voided_at = after
+    simulated.epistemic_type = "simulation"
+    simulated.created_at = late.created_at = after
+    simulated.voided_at = late.voided_at = void.voided_at = cutoff
+    wrong_account.import_batch_id = batch
+    conn = BatchTradeConnection(
+        rows, [_batch(batch, account_id=uuid.uuid4(), committed_at=cutoff)]
+    )
+    ids = [r.id for r in [void, visible, late, wrong_account, simulated, late, visible]]
+    snap = service._snapshot_items(
+        cutoff.date(), cutoff.date(), None, [], [], True,
+        conn=conn, owner=OWNER, trade_ids=ids, calculation_as_of=cutoff,
+    )
+    assert conn.batch_calls == 1
+    assert snap["outcome_snapshot"]["trade_ids"] == [str(visible.id)]
+    assert [e["value"] for e in snap["evidence"]] == [str(visible.id)]
+    assert snap["excluded_trades"] == [
+        {"trade_id": str(void.id), "reason": "voided_by_cutoff"},
+        {"trade_id": str(late.id), "reason": "not_yet_available"},
+        {"trade_id": str(wrong_account.id), "reason": "not_yet_available"},
+        {"trade_id": str(simulated.id), "reason": "not_execution"},
+    ]
+
+
 def test_tb216_committed_at_after_snapshot_is_not_visible_without_gap() -> None:
     batch_id = uuid.UUID(int=700)
     row = _trade(

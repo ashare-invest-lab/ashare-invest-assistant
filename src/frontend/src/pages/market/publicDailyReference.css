@@ -1,0 +1,7 @@
+.public-day form, .public-day dl { display: flex; flex-wrap: wrap; align-items: end; gap: 12px 20px; }
+.public-day label { display: grid; gap: 4px; max-width: 100%; }
+.public-day input, .public-day select { min-width: 0; max-width: 100%; font: inherit; }
+.public-day h2 { font-size: 1.1rem; margin-top: 1.5rem; }
+.public-day dl { margin: .5rem 0; }
+.public-day dt { color: var(--lh-muted); }
+.public-day dd { margin: 0; font-size: 1.2rem; }

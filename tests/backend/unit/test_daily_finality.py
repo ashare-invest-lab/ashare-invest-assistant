@@ -72,8 +72,11 @@ def test_final_clause_has_same_sql_shape_as_daily_closes() -> None:
         cols.trade_date, cols.fetched_at
     ).compile(dialect=dialect)
     assert str(final_sql) == str(close_sql)
-    assert close_sql.params == {"trade_date_1": dt.time(15), "param_1": "Asia/Shanghai"}
-    assert final_sql.params == {**close_sql.params, "trade_date_1": dt.time(17, 10)}
+    assert close_sql.params == {
+        "trade_date_1": dt.time(17, 10),
+        "param_1": "Asia/Shanghai",
+    }
+    assert final_sql.params == close_sql.params
 
 
 def test_final_clause_matches_python_on_real_pg() -> None:

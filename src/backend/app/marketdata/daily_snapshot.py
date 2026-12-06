@@ -36,6 +36,11 @@ def _at(day: dt.date, clock: dt.time) -> dt.datetime:
     return dt.datetime.combine(day, clock, BEIJING)
 
 
+def report_bar_cutoff(day: dt.date, generated_at: dt.datetime) -> dt.datetime:
+    """A delayed report cannot extend the trading day's analysis window."""
+    return min(generated_at, _at(day, ANALYZE_AS_OF))
+
+
 def _as_str(value: object) -> str | None:
     if value is None:
         return None
@@ -344,6 +349,19 @@ def build_owned_snapshot(
             return None, ("calendar_not_covered",)
     else:
         sessions = []
+
+    if active and sessions:
+        from app.reports.adjustments import freeze
+
+        cutoff = report_bar_cutoff(trade_date, now)
+        licensed = [
+            i for i in instruments
+            if i["bars"] and all(
+                r.source == "mairui" and r.source_licence_id == active and r.fetched_at <= cutoff
+                for r in grouped[i["security_code"]] if _include_historical(r, as_of)
+            )
+        ]
+        freeze(conn, owner, active, licensed, sessions, cutoff)
 
     items = {
         "schema_version": OWNED_VERSION,

@@ -69,8 +69,8 @@ S6_REGISTRY = frozenset(
         ("selfchecks/tb49b.py", 95),
         ("selfchecks/tb49b.py", 103),
         ("selfchecks/tb49c.py", 14),
-        ("selfchecks/tb49c.py", 155),
-        ("selfchecks/tb49c.py", 162),
+        ("selfchecks/tb49c.py", 180),
+        ("selfchecks/tb49c.py", 187),
         ("selfchecks/test_tb81_safety.py", 4),
         ("selfchecks/test_tb81_safety.py", 9),
         ("selfchecks/test_tb81_safety.py", 14),
@@ -168,6 +168,35 @@ def _registered_seam_call(tree: ast.Module, node: ast.Call, name: str) -> bool:
             last = function.body[-1]
             return isinstance(last, ast.Return) and last.value is node and ast.dump(node) == ast.dump(expected)
     return False
+
+
+def _registered_daily_lists_transport(tree: ast.Module) -> frozenset[ast.AST]:
+    processes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "process"]
+    if len(processes) != 1:
+        return frozenset()
+
+    # Register the single reviewed injection and immediately following call as a pair.
+    expected = ast.parse('if upstream is not None:\n    get_kwargs["transport"] = upstream\nresult = mairui_get(**get_kwargs)\n')
+    expected_guard, expected_call = (ast.dump(stmt) for stmt in expected.body)
+    matches = []
+    pending: list[ast.AST] = list(processes[0].body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(node, ast.Try):
+            matches.extend(
+                (guard, call) for guard, call in zip(node.body, node.body[1:], strict=False)
+                if isinstance(guard, ast.If) and isinstance(call, ast.Assign)
+                and ast.dump(guard) == expected_guard and ast.dump(call) == expected_call
+            )
+        pending.extend(ast.iter_child_nodes(node))
+    if len(matches) != 1:
+        return frozenset()
+    return frozenset(
+        node for stmt in matches[0] for node in ast.walk(stmt)
+        if isinstance(node, (ast.Subscript, ast.Call))
+    )
 
 
 def scan_tree(root: Path | None = None) -> list[tuple[str, str, int, str]]:
@@ -321,6 +350,7 @@ def scan_tree(root: Path | None = None) -> list[tuple[str, str, int, str]]:
 
         # S5
         if rel.startswith("app/") and not is_egress:
+            registered = _registered_daily_lists_transport(tree) if is_daily else frozenset()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
                     func_name = ""
@@ -338,15 +368,11 @@ def scan_tree(root: Path | None = None) -> list[tuple[str, str, int, str]]:
                             violations.append(("S5", rel, node.lineno, "process_upstream"))
                     if func_name == "mairui_get":
                         for kw in node.keywords:
-                            if kw.arg is None and isinstance(kw.value, ast.Name):
-                                # **get_kwargs — allowed only at daily_lists test seam
-                                if not (is_daily and 273 <= node.lineno <= 290):
-                                    violations.append(("S5", rel, node.lineno, "mairui_get_kwargs"))
+                            if kw.arg is None and isinstance(kw.value, ast.Name) and node not in registered:
+                                violations.append(("S5", rel, node.lineno, "mairui_get_kwargs"))
                 if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                     sl = node.slice
-                    if isinstance(sl, ast.Constant) and sl.value == "transport":
-                        if is_daily and 273 <= node.lineno <= 290:
-                            continue
+                    if isinstance(sl, ast.Constant) and sl.value == "transport" and node not in registered:
                         violations.append(("S5", rel, node.lineno, "transport_key"))
 
         # S6
@@ -448,8 +474,11 @@ def test_tb116d_a1s_s3_s5_s6_registered_exceptions() -> None:
         if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "socket"
     }
     assert attrs <= {"gethostname"}
-    daily = (BACKEND / "app/ingest/daily_lists.py").read_text(encoding="utf-8").splitlines()
-    assert any('get_kwargs["transport"] = upstream' in line for line in daily[272:290])
+    daily = ast.parse((BACKEND / "app/ingest/daily_lists.py").read_text(encoding="utf-8"))
+    registered = _registered_daily_lists_transport(daily)
+    assert {ast.unparse(node) for node in registered} == {
+        "get_kwargs['transport']", "mairui_get(**get_kwargs)",
+    }
     assert ("probes/p11_replay.py", 49) in S6_REGISTRY
 
 
@@ -466,6 +495,23 @@ def test_tb116d_daily_bars_seam_exact_registration(tmp_path: Path, relative: str
     target.write_text(f"def {function}(operation, *args, sender, **options):\n    return {call}\n{extra}\n", encoding="utf-8")
     hits = [item for item in scan_tree(tmp_path) if item[0] == "S5"]
     assert bool(hits) is not allowed
+
+
+@pytest.mark.parametrize(("extra", "detail"), [
+    ("second = mairui_get(**get_kwargs)", "mairui_get_kwargs"),
+    ('get_kwargs["transport"] = upstream', "transport_key"),
+])
+def test_tb116d_daily_lists_process_rejects_extra_seam(tmp_path: Path, extra: str, detail: str) -> None:
+    target = tmp_path / "app/ingest/daily_lists.py"
+    target.parent.mkdir(parents=True)
+    source = (BACKEND / "app/ingest/daily_lists.py").read_text(encoding="utf-8")
+    call = "                    result = mairui_get(**get_kwargs)  # type: ignore[arg-type]"
+    assert source.count(call) == 1
+    prefix, suffix = source.split(call)
+    target.write_text(prefix + call + "\n                    " + extra + suffix, encoding="utf-8")
+
+    hits = [(line, reason) for rule, _, line, reason in scan_tree(tmp_path) if rule == "S5"]
+    assert hits == [(prefix.count("\n") + 2, detail)]
 
 
 def test_tb116d_a1s_frozen_probe_count() -> None:

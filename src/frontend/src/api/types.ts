@@ -119,10 +119,10 @@ export interface Bar {
   low: Decimal;
   close: Decimal;
   pre_close: Decimal | null;
-  /** 股 */
-  volume: Decimal;
-  /** 元 */
-  amount: Decimal;
+  /** 股；1m 可为 null（O-2），日/周仍应非空。 */
+  volume: Decimal | null;
+  /** 元；1m 可为 null（O-2），日/周仍应非空。 */
+  amount: Decimal | null;
   /** 仅 1m */
   avg_price: Decimal | null;
   /** v0.2.7：日 K 当日收盘入库后为 true；周 K 见 §6.2；1m 正在形成的一分钟为 false */
@@ -183,13 +183,20 @@ export interface SuggestionSummary {
   top_score: number | null;
 }
 /** 价格/时点存在时保留行情；缺少前收或成交额不应丢弃整条行情。 */
-export interface TerminalQuote { price: Decimal; change_pct: Decimal | null; amount: Decimal | null; t: DateTime }
+export interface TerminalQuote {
+  price: Decimal;
+  change_pct: Decimal | null;
+  amount: Decimal | null;
+  t: DateTime;
+  closing_snapshot_at?: DateTime;
+  formal_close_at?: DateTime;
+}
 export interface TerminalHolding {
   qty: Decimal;
   sellable_qty: Decimal;
   /** 摊薄成本 */
   cost_price: Decimal;
-  weight_pct: Decimal;
+  weight_pct: Decimal | null;
   /** v0.2.9 #3：无行情时为 null */
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
@@ -443,18 +450,20 @@ export interface PortfolioPosition {
   qty: Decimal;
   sellable_qty: Decimal;
   cost_price: Decimal;
+  /** 合并行中所有账户均有成本依据。旧响应缺少此字段。 */
+  cost_known?: boolean;
   /** v0.2.9 #1：无行情的行为 null（不是 0） */
   market_value: Decimal | null;
   pnl: Decimal | null;
   pnl_pct: Decimal | null;
-  /** 无行情的行按成本 qty × cost_price 估算 */
-  weight_pct: Decimal;
+  /** 总资产可核实且大于零时才计算占比 */
+  weight_pct: Decimal | null;
   /** v0.2.9 #2：true = 无行情、weight_pct 按成本估算 */
   estimated: boolean;
 }
 export interface Portfolio extends DataStatusBlock {
-  cash: Decimal;
-  total_assets: Decimal;
+  cash: Decimal | null;
+  total_assets: Decimal | null;
   positions: PortfolioPosition[];
   exposure: { sector: { name: string; pct: Decimal }[] };
 }
@@ -482,8 +491,11 @@ export interface BarsResponse extends DataStatusBlock {
 }
 export interface TerminalAccount {
   account_id: Uuid;
-  total_assets: Decimal;
-  cash_available: Decimal;
+  /** 账户完整持仓估值中实际采用盘后快照的数量。缺项表示未核实或旧响应。 */
+  post_close_snapshot_holdings?: number | null;
+  total_assets: Decimal | null;
+  cash_available: Decimal | null;
+  cash_available_basis?: 'broker_available' | 'snapshot_balance' | 'trade_balance' | null;
   position_pct: Decimal | null;
   pnl_day: Decimal | null;
   regime: MarketRegime | null;
@@ -491,6 +503,7 @@ export interface TerminalAccount {
   data_status: DataStatus;
 }
 export interface TerminalResponse {
+  gaps?: Gap[];
   /** T-A12：实际选中的本人账户；没有账户时为 null。 */
   account_id: Uuid | null;
   server_time: DateTime;
@@ -562,22 +575,35 @@ export interface MarketBasis {
   snapshot_id: Uuid | null; observed_date: DateStr | null; mode: 'intraday' | 'close' | null; scope: string;
   eligible: number | null; observed: number | null; trading: number | null; suspended: number | null; missing: number | null;
   source: string | null;
+  bj_priced?: number | null;
+  bj_complete?: number | null;
+}
+export interface MarketBreadth {
+  up: number | null;
+  down: number | null;
+  flat: number | null;
+  limit_up: number | null;
+  limit_down: number | null;
+  up_ratio: Decimal | null;
+  down_ratio: Decimal | null;
+  flat_ratio: Decimal | null;
+}
+export interface MarketIntradayObservation {
+  scope: '沪深京股票口径';
+  eligible: number;
+  data_as_of: DateTime;
+  observed: number;
+  trading: number;
+  suspended: number | null;
+  breadth: MarketBreadth | null;
 }
 export interface MarketOverview extends DataStatusBlock {
   basis: MarketBasis | null;
+  intraday_observation?: MarketIntradayObservation | null;
   trade_date: DateStr;
   session: MarketSession;
   indices: MarketIndexQuote[];
-  breadth: {
-    up: number | null;
-    down: number | null;
-    flat: number | null;
-    limit_up: number | null;
-    limit_down: number | null;
-    up_ratio: Decimal | null;
-    down_ratio: Decimal | null;
-    flat_ratio: Decimal | null;
-  } | null;
+  breadth: MarketBreadth | null;
   regime: MarketRegime | null;
   regime_position_range: RegimePositionRange | null;
   turnover_total: Decimal | null;
@@ -593,6 +619,7 @@ export interface TView {
   vwap: Decimal | null;
   dev_pct: Decimal | null;
   volume_ratio: Decimal | null;
+  post_close_reference?: { value: Decimal; source: 'mairui'; as_of: string };
   base_qty: Decimal | null;
   sellable_qty: Decimal | null;
   dev_pct_threshold?: Decimal | null;
@@ -644,6 +671,8 @@ export interface ReviewOutcomeMetrics {
   max_drawdown: Stat;
 }
 export interface ReviewVersion extends DataStatusBlock {
+  evidence?: Evidence[];
+  excluded_trade_ids?: Uuid[];
   id: Uuid;
   version_no: number;
   plan_version_ids: Uuid[];

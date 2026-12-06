@@ -192,6 +192,8 @@ def http(pg: Engine, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReq
         ],
         "test_timeline_separates_simulated_tracking_from_actual_trade_evidence": ["/api/v1/reviews/{identifier}"],
         "test_import_commit_visibility_and_pit_do_not_make_zero_samples": ["/api/v1/reviews"],
+        "test_excluded_trades_are_frozen_per_version": ["/api/v1/reviews"],
+        "test_review_trade_and_account_must_both_be_owned": ["/api/v1/reviews"],
     }[request.node.name]
     missing = next((path for path in required if not any(route.path == path for route in app.routes)), None)
     if missing:
@@ -266,13 +268,14 @@ def _insert_trade(
     *,
     batch_id: uuid.UUID | None = None,
     traded_at: dt.datetime | None = None,
+    code: str = CODE,
 ) -> None:
     conn.execute(
         insert(trades).values(
             id=trade_id,
             account_id=account_id,
             user_id=OWNER,
-            security_code=CODE,
+            security_code=code,
             side="buy",
             quantity=Decimal("10"),
             price=Decimal("10"),
@@ -468,3 +471,111 @@ def test_import_commit_visibility_and_pit_do_not_make_zero_samples(http: TestCli
     assert payload["evidence"] == []
     assert not any(item["kind"] == "trade" for item in payload["timeline"])
     assert any(item["key"] == "trades.import_commit_unproven" and item["reason"] == "no_source" for item in payload["gaps"])
+
+
+def test_excluded_trades_are_frozen_per_version(
+    http: TestClient, pg: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.reviews import service
+
+    code = "999991.SH"
+    account, batch, first, second = (uuid.uuid4() for _ in range(4))
+    cutoff = dt.datetime.now(UTC) + dt.timedelta(days=1)
+    later = cutoff + dt.timedelta(seconds=1)
+    with pg.begin() as conn:
+        conn.execute(insert(securities).values(
+            code=code, type="stock", name="虚构复盘", exchange="SH", listing_status="listed"
+        ))
+        _insert_account(conn, account)
+        conn.execute(insert(import_batches).values(
+            id=batch, user_id=OWNER, account_id=account, status="committed",
+            kind="trades", committed_at=later,
+        ))
+        _insert_trade(conn, first, account, code=code)
+        _insert_trade(conn, second, account, code=code, batch_id=batch)
+    monkeypatch.setattr(service, "_now", lambda: cutoff)
+    body = _body(security_code=code, trade_ids=[str(second), str(first), str(second)])
+    created = http.post("/api/v1/reviews", json=body)
+    assert created.status_code == 201, created.text
+    path = "/api/v1/reviews/" + created.json()["id"]
+    v1 = created.json()["current_version"]
+    assert v1["trade_ids"] == [str(first)]
+    assert v1["excluded_trade_ids"] == [str(second)]
+    assert "excluded_trades" not in v1 and "calculation_as_of" not in v1
+    # A pre-fix version stored all requested IDs but only one trade's evidence.
+    # Project that version without consulting a live ledger or changing its data.
+    with pg.connect() as conn, monkeypatch.context() as patch:
+        stored = conn.execute(select(review_versions).where(
+            review_versions.c.id == uuid.UUID(v1["id"])
+        )).one()
+        legacy_row = SimpleNamespace(**{**stored._mapping, "trade_ids": [second, first, second]})
+        legacy = service._snapshot(conn, OWNER, stored.snapshot_id)
+        assert legacy.pop("excluded_trades") == [{"trade_id": str(second), "reason": "not_yet_available"}]
+        legacy["outcome_snapshot"]["trade_ids"] = list(body["trade_ids"])
+        patch.setattr(service, "_snapshot", lambda *_args: legacy)
+        assert service.version_body(conn, OWNER, legacy_row) == v1
+        assert legacy["outcome_snapshot"]["trade_ids"] == body["trade_ids"]
+    # A concurrent rebind/void cannot slip between validation and freezing.
+    with pg.begin() as saved, pg.begin() as other:
+        service._validate_links(saved, OWNER, plan_id=None, security_code=code,
+                                plan_version_ids=[], trade_ids=[first])
+        assert other.execute(
+            select(trades.c.id).where(trades.c.id == first).with_for_update(skip_locked=True)
+        ).first() is None
+        assert other.execute(
+            select(accounts.c.id).where(accounts.c.id == account).with_for_update(skip_locked=True)
+        ).first() is None
+    with pg.begin() as conn:
+        conn.execute(trades.update().where(trades.c.id == first).values(
+            voided_at=later, void_reason="synthetic",
+        ))
+    monkeypatch.setattr(service, "_now", lambda: later)
+    assert http.get(path).json()["current_version"] == v1
+    revised = http.post(path + "/versions", json={**body, "base_version_no": 1})
+    assert revised.status_code == 201, revised.text
+    v2 = revised.json()["current_version"]
+    assert v2["trade_ids"] == [str(second)]
+    assert v2["excluded_trade_ids"] == [str(first)]
+    assert http.get(path + "/versions/1").json() == v1
+    assert http.get(path + "/versions/2").json() == v2
+    assert sorted(http.get(path + "/versions").json()["items"], key=lambda v: v["version_no"]) == [v1, v2]
+    assert all("excluded_trade_ids" not in r for r in http.get("/api/v1/reviews").json()["items"])
+    monkeypatch.setitem(http.app.dependency_overrides, deps.current_auth, lambda: SimpleNamespace(user_id=uuid.uuid4()))
+    assert http.get(path).status_code == 404
+    denied = http.post("/api/v1/reviews", json=body)
+    assert denied.status_code == 400 and "not_owned" in denied.text
+    assert str(first) not in denied.text and str(second) not in denied.text
+
+
+def test_review_trade_and_account_must_both_be_owned(http: TestClient, pg: Engine) -> None:
+    code = "999992.SH"
+    foreign, other = uuid.uuid4(), uuid.uuid4()
+    first, second, bad = (uuid.uuid4() for _ in range(3))
+    with pg.begin() as conn:
+        conn.execute(insert(securities).values(
+            code=code, type="stock", name="虚构复盘", exchange="SH", listing_status="listed",
+        ))
+        conn.execute(insert(users).values(
+            id=foreign, username="synthetic_review", password_hash="unused", role="user", status="approved",
+        ))
+        conn.execute(insert(accounts).values(id=other, user_id=foreign, name="虚构乙"))
+        _insert_trade(conn, bad, other, code=code)  # Trade claims OWNER, account belongs to foreign.
+        for trade_id in (first, second):
+            own = uuid.uuid4()
+            _insert_account(conn, own)
+            _insert_trade(conn, trade_id, own, code=code)
+    url = "/api/v1/reviews"
+    body = _body(security_code=code, trade_ids=[str(first), str(second)])
+    ok = http.post(url, json=body)
+    assert ok.status_code == 201
+    path = url + "/" + ok.json()["id"]
+    original = ok.json()["current_version"]
+    assert original["trade_ids"] == body["trade_ids"]
+    for target, args in [(url, body), (path + "/versions", {**body, "base_version_no": 1})]:
+        denied = http.post(target, json={**args, "trade_ids": [str(first), str(bad)]})
+        assert denied.status_code == 400
+        assert denied.json()["error"]["details"]["fields"] == [{"field": "trade_ids", "issue": "not_owned"}]
+        assert str(bad) not in denied.text
+        assert str(other) not in denied.text
+    assert http.get(path).json()["current_version"] == original
+    assert len(http.get(path + "/versions").json()["items"]) == 1

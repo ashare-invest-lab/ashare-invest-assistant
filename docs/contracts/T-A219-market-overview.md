@@ -13,6 +13,15 @@ MarketOverview {
   session: market_session
   indices: MarketIndexQuote[]
   breadth: Breadth | null
+  intraday_observation?: {
+    scope: "沪深京股票口径"
+    eligible: number
+    data_as_of: string(datetime)
+    observed: number
+    trading: number
+    suspended: number | null
+    breadth: Breadth | null
+  }
   regime: market_regime | null
   regime_position_range: RegimePositionRange | null
   turnover_total: string(decimal) | null
@@ -96,7 +105,7 @@ MK-03 验收（按入口）：
 
 保守默认如下。
 
-- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。
+- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。沪深资格池为空时，响应返回 `basis=null`。北交所门闩筛空资格池时列出 `market.breadth/no_source`。完全没有股票、指数或报价材料时沿用 `market/no_source`。有行情证据的指数卡独立展示。
 - 北交所股票默认拦截，不进入沪深合计、宽度分母、涨跌停计数或成交额。只有独立来源、规则版本和同日对账门闩全部具备时，另行启用 BJ 口径。当前 `MarketBasis.scope` 仍为既有的「沪深股票口径」。
 - `type='etf'`、`type='index'`、基金、债券和其他非股票证券不计入宽度和成交额资格池。指数只出现在 `indices` 卡片。
 - `listing_status='listed'` 才进入。`delisting_period`、`delisted`、`missing_from_list` 和无法在观察日确定上市状态的行排除，并给资格缺口。
@@ -110,15 +119,23 @@ MK-03 验收（按入口）：
 | 字段 | 冻结映射 |
 |---|---|
 | `eligible` | 资格池 P 的成员数。无资格池证据时 `eligible`、`observed`、`suspended`、`trading`、`missing` 五项均为 `null`。 |
-| `observed` | P 中在所选批次有行的成员数，含停牌、零量和缺比较字段行。盘中 `batch_id` 为 `NULL` 的旧行不计入。 |
-| `suspended` | `observed` 中 `is_suspended=true` 的成员数，状态未知不计入。 |
+| `observed` | 盘中为 P 中有同批次观察的成员数，含停牌，要求 `batch_id` 非空。新生成的收盘快照统计 P 中取得合格非停牌日线的成员，零成交量仍可计入。 |
+| `suspended` | 有本批停牌证据的成员数。当日收盘允许使用同证书、同日、满足终值与读取时点的无价停牌行。 |
 | `trading` | `observed` 中非停牌且 `volume>0` 的成员数。零量非停牌行计入 `observed`，不计入 `trading`。 |
-| `missing` | `eligible - observed`。 |
+| `missing` | 盘中及已将停牌计入观察的旧档为 `eligible − observed`。新收盘快照为 `eligible − observed − suspended`。 |
 | 宽度 `N` 与涨跌 | `trading` 中有完整 `pct_change` 或 `close/pre_close` 的成员才计入 N，按上涨、下跌、平盘分别计数；缺比较字段不计 N、不记平盘，并记 `{key:"market.breadth", reason:"no_source"}`。 |
 | `turnover_total` | `trading` 成员 `amount` 之和。任一 `amount=null` 时为 `null`，并记 `market.turnover_total/no_source`。 |
-| 恒等式 | `missing=eligible-observed`，`N<=trading<=observed-suspended`。 |
+| 成交与宽度 | 盘中及旧档为 `N ≤ trading ≤ observed − suspended`。新收盘快照为 `N ≤ trading ≤ observed`。 |
+
+收盘快照的已核实比例包含已核实停牌。资格池大于零、来源可识别且原计数唯一确定分子时显示百分比。若缺失数已知，分子等于 `eligible − missing`。若缺失数未报且停牌数为零，两种口径的分子均为 `observed`。分交易所的有效收盘覆盖率使用 `有效收盘 / (当日池 − 核实停牌)`，独立统计有效收盘和实际可见收盘。详见[全市场接入方案 §6.1](../plan/MAIRUI-GAP-INTEGRATION-PLAN.md)。
 
 盘中 `batch_id` 为 `NULL` 的行不得参与宽度、成交额和 basis 计数，指数卡片可显示但不给 `fresh`，并记 `market.basis/no_source`。收盘计数只使用 §4 选定的单一 T* 日线。
+
+### 当日全市场观察
+
+`intraday_observation` 单列本人许可下当日沪深京已上市股票的全市场报价观察。选取北京时间当日已完成且 HTTP 200、完成时点不晚于读取截止的 `mairui.ssjy_all` 回执，读取其批次中同日可见的报价行。盘中优先使用该批的沪深分量，保留无回执报价的原有回退读法。`eligible` 是同一观察日已上市的沪深京股票数。盘中主口径为沪深时也单列该观察和分母。收盘后该字段与正式日线、停牌凭据覆盖分别呈现；主口径的资格池、行情时点与缺口仍由原先读法提供。
+
+全市场批以有效正价或已确认停牌计观察。已核实当日正量、正额、有效正价及涨跌幅，且单位证据 `shares_per_unit` 为字串 `"1"` 或 `"100"` 时计实际成交，已确认停牌除外。缺失的涨跌幅、停牌、涨跌停不补零。观察时点取参与统计股票中最早的实际行情时点，同日无可见全市场观察时省略此字段。
 
 ### 3.2 BJ 门闩
 

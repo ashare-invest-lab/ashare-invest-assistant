@@ -1,4 +1,8 @@
-"""Authenticated sector-flow empty view; no owner-scoped source is wired yet."""
+"""Authenticated sector-flow view: what the caller's licence received, or the empty state.
+
+The GET only reads. Rows are recorded per fetching licence by
+:mod:`app.marketdata.sector_fund_flows`; nothing is fetched or scheduled here.
+"""
 
 from __future__ import annotations
 
@@ -12,38 +16,67 @@ from app.api.v1.imports import etag_response
 from app.auth.deps import AuthDep, EngineDep
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.licences import user_data_licence_status as licences
-from app.marketdata.subresource_read import Gap, SourcedResponse, integer, one
+from app.marketdata.sector_fund_flows import read_sector_fund_flows
+from app.marketdata.subresource_read import DecimalText, Gap, Shape, SourcedResponse, integer, one
 from app.master.search import invalid
 from app.schemas.enums import DataStatus, GapReason, IndustryTaxonomy, SectorKind, SectorSort
 
 router = APIRouter(tags=["market"])
 
 
+class SectorLeader(Shape):
+    security_code: str
+    name: str
+    change_pct: DecimalText | None
+
+
+class SectorFlow(Shape):
+    sector_code: str
+    name: str
+    change_pct: DecimalText | None
+    #: 来源没有主力口径、成交额和涨跌家数：保持 null，不以 0 代替。
+    main_net: DecimalText | None
+    amount: DecimalText | None
+    up_count: int | None
+    down_count: int | None
+    leader: SectorLeader | None
+    #: 兼容新增字段，原值不换算：jlr 净流入（元）、jlrl 净流入率（%）、
+    #: lrzj 流入（元）、lczj 流出（元）。
+    net_inflow: DecimalText | None
+    net_inflow_pct: DecimalText | None
+    inflow: DecimalText | None
+    outflow: DecimalText | None
+    #: 本版本实际到达时刻；``is_revision`` 表示它晚于首个版本。
+    received_at: str
+    is_revision: bool
+
+
 class SectorFlowsResponse(SourcedResponse):
     kind: SectorKind
     taxonomy: IndustryTaxonomy | None
     trade_date: dt.date | None
-    items: list[dict[str, object]]
+    items: list[SectorFlow]
+    #: 查询截至时点；本人从未取到时为 null，且该键不出现在响应里（空态保持原有八个键）。
+    query_as_of: str | None = None
 
 
-def parse_query(request: Request) -> SectorKind:
+def parse_query(request: Request) -> tuple[SectorKind, SectorSort, int]:
     params = request.query_params
     try:
         kind = SectorKind(one(params, "kind") or "")
     except ValueError as exc:
         raise invalid("kind", "must be industry or concept") from exc
     try:
-        SectorSort(one(params, "sort", SectorSort.MAIN_NET_DESC) or "")
+        sort = SectorSort(one(params, "sort", SectorSort.MAIN_NET_DESC) or "")
     except ValueError as exc:
         raise invalid("sort", "must be a sector_sort value") from exc
-    integer(one(params, "limit", "20") or "", "limit", 100)
-    return kind
+    limit = integer(one(params, "limit", "20") or "", "limit", 100)
+    return kind, sort, limit
 
 
-def empty_sector_flows(conn: Connection, owner: uuid.UUID, kind: SectorKind) -> SectorFlowsResponse:
-    now = dt.datetime.now(dt.UTC)
+def active_licence(conn: Connection, owner: uuid.UUID, now: dt.datetime) -> uuid.UUID | None:
     v = licences.c
-    licence = conn.execute(
+    return conn.execute(
         select(v.id)
         .select_from(licences.outerjoin(holds, holds.c.user_id == v.user_id))
         .where(
@@ -55,7 +88,9 @@ def empty_sector_flows(conn: Connection, owner: uuid.UUID, kind: SectorKind) -> 
             or_(v.expires_on.is_(None), v.expires_on >= (now + dt.timedelta(hours=8)).date()),
         )
     ).scalar_one_or_none()
-    reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
+
+
+def empty_sector_flows(kind: SectorKind, reason: GapReason) -> SectorFlowsResponse:
     return SectorFlowsResponse(
         kind=kind,
         taxonomy=None,
@@ -69,11 +104,15 @@ def empty_sector_flows(conn: Connection, owner: uuid.UUID, kind: SectorKind) -> 
                 key=f"sector_flows.{kind.value}",
                 reason=reason,
                 message="本人板块资金缓存尚无可用读取源"
-                if licence is not None
+                if reason is GapReason.NO_SOURCE
                 else "本人数据证书不可用",
             )
         ],
     )
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
 
 
 @router.get("/market/sector-flows", response_model=SectorFlowsResponse)
@@ -83,7 +122,28 @@ def sector_flows(
     engine: EngineDep,
     if_none_match: str | None = Header(default=None),
 ) -> Response:
-    kind = parse_query(request)
+    kind, sort, limit = parse_query(request)
+    now = _now()
     with engine.connect() as conn:
-        content = empty_sector_flows(conn, auth.user_id, kind)
-    return etag_response(content.model_dump(mode="json"), if_none_match)
+        licence = active_licence(conn, auth.user_id, now)
+        served = (
+            read_sector_fund_flows(
+                conn, licence_id=licence, kind=kind, sort=sort, limit=limit, now=now
+            )
+            if licence is not None
+            else None
+        )
+        content = (
+            SectorFlowsResponse.model_validate(served)
+            if served is not None
+            else empty_sector_flows(
+                kind,
+                GapReason.NO_SOURCE
+                if licence is not None
+                else GapReason.DATA_LICENCE_UNAVAILABLE,
+            )
+        )
+    empty = content.query_as_of is None
+    return etag_response(
+        content.model_dump(mode="json", exclude={"query_as_of"} if empty else set()), if_none_match
+    )

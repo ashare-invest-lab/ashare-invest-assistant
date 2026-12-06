@@ -121,6 +121,7 @@ def publish_committed_batch(
     batch_id: uuid.UUID,
     codes: tuple[str, ...],
     clock: Callable[[], dt.datetime],
+    closing_observation: bool = False,
 ) -> None:
     """Read the committed batch under the owner's currently active licence."""
     if not getattr(settings, "redis_url", None):
@@ -160,6 +161,13 @@ def publish_committed_batch(
             rds = _redis(settings)
             try:
                 publish_quote(rds, owner, SimpleNamespace(items=rows), at)
+                if closing_observation:
+                    # The terminal reads the receipt proof through its normal GET.
+                    observed = min(row._mapping["t"] for row in rows).astimezone(BEIJING)
+                    publish(rds, owner, "data_status", {
+                        "dataset": "quotes", "data_status": "stale",
+                        "data_as_of": observed.isoformat(),
+                    }, at, f"close-observation:{batch_id}")
             finally:
                 rds.close()
     except Exception as exc:  # noqa: BLE001 - the collection write has already committed

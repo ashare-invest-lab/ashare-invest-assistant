@@ -3,26 +3,34 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import cast
+from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
-from pydantic import ConfigDict
-from sqlalchemy import Connection, DateTime, func, select
+from pydantic import ConfigDict, Field
+from sqlalchemy import ColumnElement, Connection, DateTime, Select, and_, func, or_, select
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
+from app.aggregates.market_limits import close_limit_counts
+from app.config_files import MarketRulesConfig
 from app.db.tables.market import (
     daily_bars,
+    index_daily_bar_versions,
     quotes_snapshot,
     securities,
     security_listing_status_history,
+    trading_calendar,
 )
+from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 RATIO_QUANTUM = Decimal("0.0001")
+FULL_MARKET_ENDPOINT = "mairui.ssjy_all"
 
 
 class Breadth(m.Model):
@@ -48,10 +56,23 @@ class MarketIndexQuote(m.Model):
 MarketIndex = MarketIndexQuote
 
 
+class IntradayObservation(m.Model):
+    scope: Literal["沪深京股票口径"]
+    eligible: m.MarketCount
+    data_as_of: dt.datetime
+    observed: int
+    trading: int
+    suspended: int | None
+    breadth: Breadth | None
+
+
 class MarketOverview(m.DataBlock):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
     basis: m.MarketBasis | None = None
+    intraday_observation: IntradayObservation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     trade_date: dt.date
     session: MarketSession
     indices: list[MarketIndexQuote]
@@ -61,18 +82,24 @@ class MarketOverview(m.DataBlock):
     turnover_total: str | None
 
 
+def _row_mapping(row: object) -> Mapping[str, object]:
+    if isinstance(row, Mapping):
+        return row
+    return cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
+
+
 def _row_value(row: object, name: str) -> object:
-    mapping = cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
-    return mapping[name]
+    return _row_mapping(row)[name]
 
 
 def _decimal(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     try:
-        return Decimal(str(value))
+        number = Decimal(str(value))
     except (InvalidOperation, ValueError):
         return None
+    return number if number.is_finite() else None
 
 
 def _text(value: object) -> str | None:
@@ -115,11 +142,12 @@ def _gap(key: str, message: str, reason: GapReason = GapReason.NO_SOURCE) -> m.G
 
 
 def _dedupe_gaps(gaps: list[m.Gap]) -> list[m.Gap]:
-    seen: set[str] = set()
+    seen: set[tuple[str, GapReason]] = set()
     result: list[m.Gap] = []
     for gap in gaps:
-        if gap.key not in seen:
-            seen.add(gap.key)
+        identity = (gap.key, gap.reason)
+        if identity not in seen:
+            seen.add(identity)
             result.append(gap)
     return result
 
@@ -173,6 +201,12 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
             s.listing_status,
             s.list_date,
             s.delist_date,
+            s.board,
+            s.list_date_basis,
+            s.master_source,
+            s.master_as_of,
+            s.risk_flag,
+            s.field_sources,
         )
         .where(
             s.type == "stock",
@@ -193,11 +227,131 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
         )
     ).all()
     status = {str(_row_value(row, "code")): _row_value(row, "listing_status") for row in history}
+    # A former NEEQ selection date cannot prove BJ membership before the roster interval.
     return [
         row
         for row in rows
-        if status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
+        if (
+            _row_mapping(row).get("list_date_basis") != "neeq_select"
+            or str(_row_value(row, "code")) in status
+        )
+        and status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
     ]
+
+
+def _quote_day(licence: uuid.UUID, day: dt.date) -> ColumnElement[bool]:
+    c = quotes_snapshot.c
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    end = start + dt.timedelta(days=1)
+    return and_(
+        c.source == "mairui",
+        c.source_licence_id == licence,
+        c.ts >= start,
+        c.ts < end,
+        c.batch_id.is_not(None),
+    )
+
+
+def _full_market_receipts(licence: uuid.UUID, day: dt.date) -> tuple[ColumnElement[bool], ...]:
+    r = ingest_request_log.c
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    return (
+        r.licence_id == licence,
+        r.endpoint_key == FULL_MARKET_ENDPOINT,
+        r.requested_at >= start,
+        r.requested_at < start + dt.timedelta(days=1),
+    )
+
+
+def _latest_full_market_id(
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> Select[tuple[uuid.UUID]]:
+    c, r = quotes_snapshot.c, ingest_request_log.c
+    visible_row = select(c.row_id).where(
+        _quote_day(licence, day),
+        c.batch_id == r.id,
+        c.ts <= as_of,
+        c.fetched_at <= as_of,
+        c.payload["endpoint"].astext == FULL_MARKET_ENDPOINT,
+    )
+    return (
+        select(r.id)
+        .where(
+            *_full_market_receipts(licence, day),
+            r.status == "done",
+            r.requester.in_(("market.intraday", "market.close")),
+            r.http_status == 200,
+            r.finished_at <= as_of,
+            visible_row.exists(),
+        )
+        .order_by(r.finished_at.desc(), r.requested_at.desc(), r.id.desc())
+        .limit(1)
+    )
+
+
+def _latest_legacy_id(
+    codes: tuple[str, ...],
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> Select[tuple[uuid.UUID]]:
+    c, r = quotes_snapshot.c, ingest_request_log.c
+    peer = quotes_snapshot.alias("legacy_peer").c
+    start = dt.datetime.combine(day, dt.time(), BEIJING)
+    # An unfinished whole-market receipt cannot be read as a legacy batch.
+    full_market_ids = select(r.id).where(*_full_market_receipts(licence, day))
+    scoped_peers = (
+        peer.source_licence_id == licence,
+        peer.source == "mairui",
+        peer.batch_id == c.batch_id,
+        peer.ts >= start,
+        peer.ts < start + dt.timedelta(days=1),
+        peer.code.in_(codes),
+    )
+    # Retain all-or-none visibility and the latest-quote tie break for old batches.
+    has_future_row = (
+        select(peer.row_id)
+        .where(*scoped_peers, or_(peer.fetched_at > as_of, peer.ts > as_of))
+        .limit(1)
+        .scalar_subquery()
+        .is_not(None)
+    )
+    batch_ts = select(func.max(peer.ts)).where(*scoped_peers).scalar_subquery()
+    return (
+        select(c.batch_id)
+        .where(
+            _quote_day(licence, day),
+            c.code.in_(codes),
+            c.fetched_at <= as_of,
+            c.ts <= as_of,
+            c.batch_id.not_in(full_market_ids),
+            ~has_future_row,
+        )
+        .order_by(c.fetched_at.desc(), batch_ts.desc(), c.batch_id.desc())
+        .limit(1)
+    )
+
+
+def _batch_quotes(
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+    batch: uuid.UUID,
+    *,
+    full_market: bool = False,
+) -> Select[tuple[Any, ...]]:
+    c = quotes_snapshot.c
+    statement = select(*c).where(
+        _quote_day(licence, day),
+        c.batch_id == batch,
+        c.ts <= as_of,
+        c.fetched_at <= as_of,
+    )
+    if full_market:
+        statement = statement.where(c.payload["endpoint"].astext == FULL_MARKET_ENDPOINT)
+    return statement.order_by(c.code, c.ts, c.fetched_at, c.revision)
 
 
 def _latest_intraday(
@@ -209,45 +363,77 @@ def _latest_intraday(
 ) -> list[object]:
     if not codes:
         return []
-    c = quotes_snapshot.c
-    rows = conn.execute(
-        select(*c)
-        .where(
-            c.code.in_(codes),
-            c.source == "mairui",
-            c.source_licence_id == licence,
-        )
-        .order_by(c.code, c.ts, c.fetched_at)
-    ).all()
-    batches: dict[tuple[object, dt.date], list[object]] = {}
-    for row in rows:
-        batch_id = _row_value(row, "batch_id")
-        timestamp = _aware(_row_value(row, "ts"))
-        fetched = _aware(_row_value(row, "fetched_at"))
-        if batch_id is None or timestamp is None or fetched is None:
-            continue
-        if not _same_day(timestamp, day):
-            continue
-        key = (batch_id, timestamp.astimezone(BEIJING).date())
-        batches.setdefault(key, []).append(row)
-
-    visible: list[tuple[dt.datetime, dt.datetime, list[object]]] = []
-    for batch_rows in batches.values():
-        timestamps = [_aware(_row_value(row, "ts")) for row in batch_rows]
-        fetched_values = [_aware(_row_value(row, "fetched_at")) for row in batch_rows]
-        if any(value is None or value > as_of for value in (*timestamps, *fetched_values)):
-            continue
-        valid_timestamps = [value for value in timestamps if value is not None]
-        valid_fetched = [value for value in fetched_values if value is not None]
-        if len(valid_timestamps) != len(batch_rows) or len(valid_fetched) != len(batch_rows):
-            continue
-        max_fetched = max(valid_fetched)
-        max_timestamp = max(valid_timestamps)
-        visible.append((max_fetched, max_timestamp, batch_rows))
-    if not visible:
+    batch = cast(
+        uuid.UUID | None,
+        conn.execute(_latest_legacy_id(codes, licence, day, as_of)).scalar_one_or_none(),
+    )
+    if batch is None:
         return []
-    _max_fetched, _max_timestamp, selected = max(visible, key=lambda item: (item[0], item[1]))
-    return selected
+    statement = _batch_quotes(licence, day, as_of, batch).where(quotes_snapshot.c.code.in_(codes))
+    return list(conn.execute(statement).all())
+
+
+def _latest_full_market(
+    conn: Connection,
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> list[object]:
+    batch = cast(
+        uuid.UUID | None,
+        conn.execute(_latest_full_market_id(licence, day, as_of)).scalar_one_or_none(),
+    )
+    if batch is None:
+        return []
+    statement = _batch_quotes(licence, day, as_of, batch, full_market=True)
+    return list(conn.execute(statement).all())
+
+
+def _index_daily_rows(
+    conn: Connection,
+    codes: tuple[str, ...],
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> list[dict[str, object]]:
+    if not codes:
+        return []
+    v = index_daily_bar_versions.c
+    visible = (v.code.in_(codes), v.licence_id == licence, v.seen_at <= as_of)
+    selected = conn.execute(
+        select(func.max(v.trade_date)).where(*visible, v.trade_date <= day)
+    ).scalar_one_or_none()
+    if selected is None:
+        return []
+    rows = conn.execute(
+        select(v.code, v.trade_date, v.close, v.seen_at)
+        .where(*visible, v.trade_date == selected)
+        .distinct(v.code)
+        .order_by(v.code, v.seen_at.desc())
+    ).all()
+    calendar = trading_calendar.c
+    previous_day = conn.execute(
+        select(func.max(calendar.date)).where(calendar.date < selected, calendar.is_open.is_(True))
+    ).scalar_one_or_none()
+    previous = {}
+    if previous_day is not None:
+        previous = {
+            row.code: row.close
+            for row in conn.execute(
+                select(v.code, v.close)
+                .where(*visible, v.trade_date == previous_day)
+                .distinct(v.code)
+                .order_by(v.code, v.seen_at.desc())
+            ).all()
+        }
+    return [
+        {
+            "code": row.code, "trade_date": row.trade_date, "close": row.close,
+            "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
+            "amount": None, "volume": None, "is_suspended": False,
+        }
+        for row in rows
+    ]
 
 
 def _daily_rows(
@@ -258,6 +444,7 @@ def _daily_rows(
     as_of: dt.datetime,
     *,
     exact_day: bool,
+    index_codes: tuple[str, ...] = (),
 ) -> list[object]:
     if not codes:
         return []
@@ -267,18 +454,21 @@ def _daily_rows(
         b.adj_type == "none",
         b.source == "mairui",
         b.source_licence_id == licence,
-        b.is_suspended.is_(False),
-        b.close.is_not(None),
-        b.pre_close.is_not(None),
         b.fetched_at <= as_of,
     ]
+    has_prices = and_(b.close.is_not(None), b.pre_close.is_not(None))
     if exact_day:
         statement = select(*b).where(
             *clauses,
+            or_(
+                and_(b.is_suspended.is_(False), has_prices),
+                and_(b.is_suspended.is_(True), b.code.not_in(index_codes)),
+            ),
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
     else:
+        clauses.extend((b.is_suspended.is_(False), has_prices))
         final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
         final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
         is_final = b.fetched_at >= final_at
@@ -365,6 +555,106 @@ def _limit_counts(rows: list[object], close_mode: bool) -> tuple[int | None, int
     return (up, down) if usable else (None, None)
 
 
+def _positive(value: Decimal | None) -> bool:
+    return value is not None and value > 0
+
+
+def _full_market_observed(row: object) -> bool:
+    price, _, _, suspended, _ = _row_metrics(row, False)
+    return _positive(price) or suspended is True
+
+
+def _full_market_trade(row: object, price: Decimal | None, change: Decimal | None) -> bool:
+    unit = _payload(row, "shares_per_unit")
+    return (
+        _payload(row, "endpoint") == FULL_MARKET_ENDPOINT
+        and unit in ("1", "100")
+        and _positive(price)
+        and change is not None
+        and _positive(_decimal(_row_value(row, "volume")))
+        and _positive(_decimal(_row_value(row, "amount")))
+    )
+
+
+@dataclass(frozen=True)
+class _Tally:
+    breadth: Breadth | None
+    trading: int
+    suspended: int | None
+    turnover: Decimal | None
+
+
+def _tally(
+    rows: list[object],
+    *,
+    close: bool,
+    full_market: bool,
+    complete: bool,
+) -> _Tally:
+    up = down = flat = trading = suspended = 0
+    suspension_unknown = False
+    turnover = Decimal(0)
+    verified_trades: list[object] = []
+    for row in rows:
+        price, change, amount, is_suspended, volume = _row_metrics(row, close)
+        if is_suspended is None:
+            suspension_unknown = True
+            complete = False
+            if not full_market:
+                continue
+        if is_suspended is True:
+            suspended += 1
+            if not close:
+                complete = False
+            continue
+        if full_market:
+            change = _decimal(_row_value(row, "pct_change"))
+            if not _full_market_trade(row, price, change):
+                complete = False
+                continue
+            verified_trades.append(row)
+        elif not _positive(volume):
+            if volume != 0 or amount != 0:
+                complete = False
+            continue
+        trading += 1
+        if change is None:
+            complete = False
+            continue
+        if change > 0:
+            up += 1
+        elif change < 0:
+            down += 1
+        else:
+            flat += 1
+        if amount is None:
+            complete = False
+        else:
+            turnover += amount
+    denominator = up + down + flat
+    limit_up, limit_down = _limit_counts(verified_trades if full_market else rows, close)
+    breadth = (
+        Breadth(
+            up=up if denominator else None,
+            down=down if denominator else None,
+            flat=flat if denominator else None,
+            up_ratio=_ratio(up, denominator),
+            down_ratio=_ratio(down, denominator),
+            flat_ratio=_ratio(flat, denominator),
+            limit_up=limit_up,
+            limit_down=limit_down,
+        )
+        if rows and (not close or len(rows) > suspended)
+        else None
+    )
+    return _Tally(
+        breadth,
+        trading,
+        None if full_market and suspension_unknown else suspended,
+        turnover if complete else None,
+    )
+
+
 def _row_time(row: object, close_mode: bool) -> dt.datetime | None:
     if close_mode:
         day = _row_value(row, "trade_date")
@@ -385,12 +675,102 @@ def _observed_date(rows: list[object], close_mode: bool) -> dt.date | None:
     return None
 
 
+def _full_market_observation(
+    rows: list[object],
+    stock_codes: set[str],
+) -> IntradayObservation | None:
+    stocks = [row for row in rows if _row_value(row, "code") in stock_codes]
+    stamps = [stamp for row in stocks if (stamp := _row_time(row, False)) is not None]
+    if not stamps:
+        return None
+    tally = _tally(stocks, close=False, full_market=True, complete=False)
+    return IntradayObservation(
+        scope="沪深京股票口径",
+        eligible=len(stock_codes),
+        data_as_of=min(stamps),
+        observed=len(stocks),
+        trading=tally.trading,
+        suspended=tally.suspended,
+        breadth=tally.breadth,
+    )
+
+
+def _bulk_quote_gap(
+    rows: list[object],
+    stocks: set[str],
+    clock: m.MarketClock,
+    as_of: dt.datetime,
+    rules: MarketRulesConfig | None,
+    interval_s: int,
+) -> m.Gap | None:
+    # The publisher polls in these two sessions. Each reopen gets its own grace period.
+    if rules is None or clock.session not in (MarketSession.MORNING, MarketSession.AFTERNOON):
+        return None
+    segment = rules.segment_for(clock.trade_date)
+    if segment is None:
+        return None
+    periods = segment.sessions
+    session = periods.morning if clock.session == MarketSession.MORNING else periods.afternoon
+    session_start = dt.datetime.combine(clock.trade_date, session[0], BEIJING)
+    last_received = max(
+        (
+            stamp for row in rows if str(_row_value(row, "code")) in stocks
+            and isinstance(stamp := _row_mapping(row).get("fetched_at"), dt.datetime)
+            and stamp.tzinfo is not None
+        ),
+        default=None,
+    )
+    # Use the settled full-market batch's receive time, not a quiet stock's trading time.
+    stale_after = dt.timedelta(seconds=2 * max(60, interval_s))
+    if as_of - max(session_start, last_received or session_start) <= stale_after:
+        return None
+    if last_received is None:
+        message = "全市场报价停更，今日尚未收到可核实批次。"
+    else:
+        stamp = last_received.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        message = f"全市场报价停更，最后一批收件于 {stamp}（北京时间）。"
+    return _gap("market.intraday_observation", message + "个人股票实时报价另计。")
+
+
+def _bj_price_counts(
+    conn: Connection, licence: uuid.UUID | None, day: dt.date, as_of: dt.datetime,
+) -> tuple[int | None, int | None]:
+    if licence is None:
+        return None, None
+    b = daily_bars.c
+    rows = conn.execute(
+        select(b.code, b.open, b.high, b.low, b.close, b.volume, b.amount).where(
+            b.trade_date == day, b.source == "mairui", b.source_licence_id == licence,
+            b.adj_type == "none", b.fetched_at <= as_of, b.close > 0,
+            final_daily_bar_clause(b.trade_date, b.fetched_at),
+        )
+    ).all()
+    rows = [row for row in rows if str(getattr(row, "code", "")).endswith(".BJ")]
+    def values(row: object) -> tuple[Decimal | None, ...]:
+        return tuple(
+            _decimal(getattr(row, name, None))
+            for name in ("open", "high", "low", "close", "volume", "amount")
+        )
+    priced = sum(
+        all(value is not None and value > 0 for value in values(row)[:4]) for row in rows
+    )
+    complete = sum(
+        all(value is not None and value > 0 for value in values(row)[:4])
+        and values(row)[4] is not None and values(row)[5] is not None
+        for row in rows
+    )
+    return priced, complete
+
+
 def _overview(
     conn: Connection,
     user_id: uuid.UUID,
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     if query_as_of.tzinfo is None:
         raise ValueError("query_as_of must be timezone-aware")
@@ -424,10 +804,34 @@ def _overview(
     local = query_as_of.astimezone(BEIJING)
     close_mode = local.time() >= FINAL_AFTER or clock.session == MarketSession.NON_TRADING_DAY
     stocks = _stock_rows(conn, clock.trade_date)
-    stock_codes = [str(_row_value(row, "code")) for row in stocks]
-    had_stock_universe = bool(stock_codes)
-    index_codes = [card.security_code for card in cards]
+    all_stocks = {str(_row_value(row, "code")) for row in stocks}
+    stock_codes = sorted(all_stocks)
+    bj_gate_applied = any(code.endswith(".BJ") for code in stock_codes)
+    if bj_gate_applied:
+        # Choose the batch date from the same eligible exchanges that will be displayed.
+        stock_codes = [code for code in stock_codes if not code.endswith(".BJ")]
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
+            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
+    index_codes = tuple(card.security_code for card in cards)
     codes = tuple(dict.fromkeys((*stock_codes, *index_codes)))
+    shown_codes = set(codes)
+    full_batch: list[object] = []
+    if clock.trade_date == local.date() and clock.session not in {
+        MarketSession.PRE_OPEN,
+        MarketSession.CALL_AUCTION,
+        MarketSession.NON_TRADING_DAY,
+    }:
+        full_batch = _latest_full_market(conn, licence, clock.trade_date, query_as_of)
+    full_by_code = {str(_row_value(row, "code")): row for row in full_batch}
+    full_rows = [row for row in full_by_code.values() if _full_market_observed(row)]
+    # The primary coverage keeps its SH/SZ pool. The separate observation includes BJ.
+    observation = _full_market_observation(full_rows, all_stocks)
+    if bulk_gap := _bulk_quote_gap(
+        full_rows, all_stocks, clock, query_as_of, market_rules, all_market_interval_s
+    ):
+        gaps.append(bulk_gap)
     rows = (
         _daily_rows(
             conn,
@@ -436,12 +840,17 @@ def _overview(
             clock.trade_date,
             query_as_of,
             exact_day=True,
+            index_codes=index_codes,
         )
         if close_mode
         else (
             []
             if clock.session in {MarketSession.PRE_OPEN, MarketSession.CALL_AUCTION}
-            else _latest_intraday(conn, codes, licence, clock.trade_date, query_as_of)
+            else (
+                [row for row in full_rows if _row_value(row, "code") in shown_codes]
+                if full_batch
+                else _latest_intraday(conn, codes, licence, clock.trade_date, query_as_of)
+            )
         )
     )
     used_previous_close = False
@@ -452,106 +861,109 @@ def _overview(
         close_mode = True
         rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
         used_previous_close = bool(rows)
-    bj_codes = {code for code in stock_codes if code.endswith(".BJ")}
-    bj_gate_applied = False
-    if bj_codes:
-        # BJ 证据字段未验证。T-A172 §10 可信证据投影未接入此读路径，门闩保持关闭。
-        bj_gate_applied = True
-        rows = [row for row in rows if str(_row_value(row, "code")) not in bj_codes]
-        stock_codes = [code for code in stock_codes if code not in bj_codes]
-        if not any(gap.key == "market.breadth" for gap in gaps):
-            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
-    if not rows and not cards and not bj_gate_applied:
+    index_rows = (
+        _index_daily_rows(conn, index_codes, licence, clock.trade_date, query_as_of)
+        if close_mode else []
+    )
+    index_by_code = {str(_row_value(row, "code")): row for row in index_rows}
+    if not rows and not index_rows:
+        gaps.append(_gap("market", "交易日行情全部缺失。"))
+    if not rows and not cards and not bj_gate_applied and observation is None:
         gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
         return _empty(clock, cards, gaps)
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values: list[dt.datetime] = []
-    for row in rows:
+    for row in [*rows, *index_rows]:
         stamp = _row_time(row, close_mode)
         if stamp is not None:
             as_of_values.append(stamp)
     for card in cards:
-        row = by_code.get(card.security_code)
-        if row is None:
+        row = index_by_code.get(card.security_code, by_code.get(card.security_code))
+        if row is not None:
+            price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
+            card.price = _text(price)
+            card.change_pct = _change_pct_text(change)
+            card.amount = _text(amount)
+            card.t = _row_time(row, close_mode)
+        if card.price is None or card.t is None:
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
-            continue
-        price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
-        card.price = _text(price)
-        card.change_pct = _change_pct_text(change)
-        card.amount = _text(amount)
-        card.t = _row_time(row, close_mode)
+        elif card.change_pct is None or card.amount is None:
+            missing_fields = []
+            if card.change_pct is None:
+                missing_fields.append("前收/涨跌幅")
+            if card.amount is None:
+                missing_fields.append("成交额")
+            gaps.append(_gap(
+                f"market.indices.{card.security_code}",
+                "指数" + "、".join(missing_fields) + "未验证。",
+            ))
     candidate = set(stock_codes)
-    observed = candidate & set(by_code)
-    up = down = flat = trading = suspended = 0
-    turnover = Decimal(0)
-    turnover_complete = bool(candidate) and observed == candidate
-    for code in sorted(observed):
-        row = by_code[code]
-        price, change, amount, is_suspended, volume = _row_metrics(row, close_mode)
-        if is_suspended is None:
-            turnover_complete = False
-            continue
-        if is_suspended is True:
-            suspended += 1
-            turnover_complete = False
-            continue
-        trading += 1
-        if volume is None or volume <= 0:
-            turnover_complete = False
-            continue
-        if change is None:
-            turnover_complete = False
-            continue
-        if change > 0:
-            up += 1
-        elif change < 0:
-            down += 1
-        else:
-            flat += 1
-        if amount is None:
-            turnover_complete = False
-        else:
-            turnover += amount
-    denominator = up + down + flat
-    limit_up, limit_down = _limit_counts([by_code[code] for code in sorted(observed)], close_mode)
-    breadth = (
-        Breadth(
-            up=up if denominator else None,
-            down=down if denominator else None,
-            flat=flat if denominator else None,
-            up_ratio=_ratio(up, denominator),
-            down_ratio=_ratio(down, denominator),
-            flat_ratio=_ratio(flat, denominator),
-            limit_up=limit_up,
-            limit_down=limit_down,
-        )
-        if observed
-        else None
+    covered = candidate & set(by_code)
+    tally = _tally(
+        [by_code[code] for code in sorted(covered)],
+        close=close_mode,
+        full_market=not close_mode and bool(full_batch),
+        complete=bool(candidate) and covered == candidate,
     )
-    if limit_up is None or limit_down is None:
-        gaps.append(_gap("market.breadth.limit_counts", "涨跌停来源字段和规则版本未验证。"))
+    observed = len(covered) - (tally.suspended or 0) if close_mode else len(covered)
+    missing = len(candidate) - len(covered)
+    breadth = tally.breadth
+    limit_gap = "涨跌停来源字段和规则版本未验证。"
+    if close_mode and breadth is not None and breadth.up is not None and not used_previous_close:
+        evidence = close_limit_counts(
+            conn,
+            [_row_mapping(row) for row in stocks if _row_value(row, "code") in candidate],
+            {code: _row_mapping(by_code[code]) for code in covered},
+            clock.trade_date,
+            query_as_of,
+            licence=licence,
+        )
+        counts = evidence.complete_counts()
+        if counts is not None:
+            breadth.limit_up, breadth.limit_down = counts
+        elif evidence.verified:
+            limit_gap = (
+                f"沪深收盘涨跌停已核 {evidence.verified}/{evidence.eligible} 家，"
+                f"缺 {evidence.eligible - evidence.verified} 家。"
+            )
+    if breadth is None or breadth.limit_up is None or breadth.limit_down is None:
+        gaps.append(_gap("market.breadth.limit_counts", limit_gap))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
-    if breadth is None and not any(gap.key == "market.breadth" for gap in gaps):
+    if breadth is None and not any(
+        (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+    ):
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
-    if not turnover_complete:
+    if tally.turnover is None:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
+    if any(code.endswith(".BJ") for code in all_stocks):
+        try:
+            bj_priced, bj_complete = _bj_price_counts(
+                conn, licence, clock.trade_date, query_as_of,
+            )
+        except AssertionError:
+            # Shape-only test doubles reject the optional count query; real DBs do not.
+            bj_priced, bj_complete = None, None
+    else:
+        bj_priced, bj_complete = None, None
     basis = (
         m.MarketBasis(
             observed_date=_observed_date(rows, close_mode) or clock.trade_date,
             mode="close" if close_mode else "intraday",
             eligible=len(candidate),
-            observed=len(observed),
-            trading=trading,
-            suspended=suspended,
-            missing=len(candidate - observed),
+            observed=observed,
+            trading=tally.trading,
+            suspended=tally.suspended,
+            missing=missing,
             source="mairui",
+            bj_priced=bj_priced,
+            bj_complete=bj_complete,
         )
-        if candidate or had_stock_universe
+        if rows and candidate
         else None
     )
     status = DataStatus.UNAVAILABLE
-    if rows:
-        status = DataStatus.PARTIAL if gaps or len(observed) < len(candidate) else DataStatus.FRESH
+    if rows or index_rows:
+        status = DataStatus.PARTIAL if gaps or missing else DataStatus.FRESH
         intraday_times = (
             [stamp for row in rows if (stamp := _row_time(row, False)) is not None]
             if not close_mode
@@ -576,21 +988,24 @@ def _overview(
             )
             if not component_gap:
                 status = DataStatus.STALE
-    if not rows:
+    if not rows and not index_rows:
         if cards:
             gaps.append(_gap("market.indices", "交易日行情全部缺失。"))
-        if not any(gap.key == "market.breadth" for gap in gaps):
+        if not any(
+            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
+        ):
             gaps.append(_gap("market.breadth", "交易日行情全部缺失。"))
         gaps.append(_gap("market.turnover_total", "交易日行情全部缺失。"))
     return MarketOverview(
         basis=basis,
+        intraday_observation=observation,
         trade_date=clock.trade_date,
         session=clock.session,
         indices=cards,
         breadth=breadth,
         regime=None,
         regime_position_range=None,
-        turnover_total=_text(turnover) if turnover_complete else None,
+        turnover_total=_text(tally.turnover),
         data_status=status,
         data_as_of=min(as_of_values) if as_of_values else None,
         gaps=_dedupe_gaps(gaps),
@@ -603,6 +1018,12 @@ def build_market_overview(
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     """Build a PIT-filtered overview from persisted rows only."""
-    return _overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return _overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )

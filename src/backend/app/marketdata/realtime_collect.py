@@ -21,7 +21,7 @@ from typing import Final
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, Engine, select, text
+from sqlalchemy import Connection, Engine, literal, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.aggregates.calendar import market_clock
@@ -34,7 +34,8 @@ from app.db.tables.market import quotes_snapshot, securities
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.daily_lists import HALT as DAILY_HALT
-from app.ingest.daily_lists import STOP, credential, response_signal
+from app.ingest.daily_lists import STOP as STOP
+from app.ingest.daily_lists import credential, response_signal
 from app.ingest.egress import EgressDenied, mairui_get, single_egress
 from app.ingest.mode import verification_is_offline
 from app.ingest.runtime import get_ingest_core
@@ -340,11 +341,12 @@ def _revision_key(row: Mapping[str, object]) -> str:
 
 def _lock_revision_keys(conn: Connection, rows: Sequence[Mapping[str, object]]) -> None:
     """Serialize revision allocation for each ownership key in this transaction."""
-    for key in sorted({_revision_key(row) for row in rows}):
-        conn.execute(
-            text("SELECT pg_advisory_xact_lock(hashtextextended(:revision_key, 0))"),
-            {"revision_key": key},
-        )
+    keys = sorted({_revision_key(row) for row in rows})
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(k, 0)) "
+             "FROM unnest(CAST(:keys AS text[])) WITH ORDINALITY AS keys(k, n) ORDER BY n"),
+        {"keys": keys},
+    )
 
 
 def _write_rows(conn: Connection, rows: Sequence[dict[str, object]], batch_id: uuid.UUID) -> int:
@@ -402,8 +404,9 @@ def _write_rows(conn: Connection, rows: Sequence[dict[str, object]], batch_id: u
             quotes_snapshot.c.source_licence_id,
             quotes_snapshot.c.revision,
         ],
+        # PostgreSQL must see the partial index's fixed source even in a generic plan.
         index_where=quotes_snapshot.c.source_licence_id.is_not(None)
-        & quotes_snapshot.c.source.in_([SOURCE]),
+        & (quotes_snapshot.c.source == literal(SOURCE, literal_execute=True)),
     )
     # psycopg 在 INSERT 结果关闭后可能不再提供 rowcount。
     result = conn.execute(stmt.execution_options(preserve_rowcount=True))
@@ -506,6 +509,7 @@ def _fetch_with_egress(
     halt: Path,
     query: str = "",
     before_send: Callable[[], None] | None = None,
+    on_pre_send_refusal: Callable[[], None] | None = None,
 ) -> tuple[int, object]:
     if stop.is_file():
         _persist_halt(halt, "STOP")
@@ -541,6 +545,10 @@ def _fetch_with_egress(
                 halt=halt,
                 sender=sender,
                 **({"before_send": before_send} if before_send is not None else {}),
+                **(
+                    {"on_pre_send_refusal": on_pre_send_refusal}
+                    if on_pre_send_refusal is not None else {}
+                ),
             )
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
@@ -700,4 +708,15 @@ def realtime_quotes_task(
                 stop=STOP,
                 halt=HALT,
             )
+    # Complete the high-frequency personal rounds first. Explicit owner requests
+    # remain scoped to those securities. Automatic bulk requires licensed evidence.
+    if selected_owner is None and getattr(settings, "business", None) is not None:
+        from app.marketdata.realtime_close import request_market
+
+        for current_owner in owners:
+            result = request_market(
+                settings, engine, current_owner, clock=read_clock, upstream=hook,
+                secret_loader=secret_loader,
+            )
+            total += result["written"]
     return total

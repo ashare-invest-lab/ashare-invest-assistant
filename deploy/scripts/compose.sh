@@ -6,6 +6,9 @@
 # AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（只用基础文件；生产/live 要求 SESSION_COOKIE_SECURE=true）
 #   deploy/scripts/compose.sh --resolve   # 只打印解析出的 项目名 / 卷前缀 / 后端镜像 / 密钥目录 及来源，不调用 docker
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
+#   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
+#   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
+#   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
 #
 # 项目名与卷名的优先级（T-O03；多个工作树共用一个 compose 项目“aia”就是因为 shell 里导出的
 # COMPOSE_PROJECT_NAME 盖过了 .env）：
@@ -23,9 +26,50 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+tool_root="$ROOT"
+PROFILE="${AIA_PROFILE:-dev}"
+env_src=deploy/env/.env
+existing=0
+phase=
+deny_existing() { echo "拒绝维护现有栈：$1" >&2; exit 2; }
+check_age() {
+  local now
+  printf -v now '%(%s)T' -1
+  (( epoch <= now && now - epoch < 30 )) || deny_existing "摘要超时或时钟不符"
+}
+if [ "${1-}" = --existing-only ]; then
+  existing=1
+  shift
+  case "${1-}" in
+    --forward-existing) phase=forward ;;
+    --restore-existing) phase=restore ;;
+    *) deny_existing "须指定维护方向并提供原卡摘要" ;;
+  esac
+  [[ ${2-} =~ ^[1-9][0-9]{9}$ && ${3-} =~ ^[0-9a-f]{64}$ ]] || deny_existing "缺少原卡摘要"
+  epoch=$2
+  expected_hash=$3
+  check_age
+  shift 3
+  if [ "${1-}" = --stack-cwd ]; then
+    ROOT="$(pwd -P)"
+    shift
+  fi
+fi
+for arg in "$@"; do
+  case "$arg" in --existing-only*|--restore-existing*|--forward-existing*|--stack-cwd*) deny_existing "维护标志位置错误" ;; esac
+done
 ENV_FILE="$ROOT/deploy/env/.env"
 ENV_EXAMPLE="$ROOT/deploy/env/.env.example"
-PROFILE="${AIA_PROFILE:-dev}"
+
+# 只取元数据。realpath 要求路径各级均存在且没有符号链接。
+file_stamp() {
+  local file
+  for file in "$@"; do
+    [[ -f "$file" && -s "$file" && ! -L "$file" ]] || return 1
+    [[ "$(realpath -e -- "$file" 2>/dev/null)" = "$file" ]] || return 1
+    stat -c '%d:%i:%s:%f:%u:%g:%z' -- "$file" 2>/dev/null || return 1
+  done
+}
 
 # T-O40 运行环境守卫：本机运行栈在 Docker Desktop + WSL 内，密钥目录由 $HOME 派生
 # （通常 /root/.config/aia/secrets/<前缀>）。从 Windows Git Bash/MSYS/Cygwin 调用时
@@ -41,7 +85,16 @@ case "$(uname -s 2>/dev/null)" in
     ;;
 esac
 
-if [ ! -f "$ENV_FILE" ]; then
+if [ "$existing" = 1 ]; then
+  case "${1-}" in --get|--resolve) deny_existing "查询请单独调用" ;; esac
+  env_stamp="$(file_stamp "$ENV_FILE")" || deny_existing "缺少原配置或无法核实文件"
+elif [[ "${1-}" = --get || "${1-}" = --resolve ]]; then
+  if [[ ! -e "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    ENV_FILE="$ENV_EXAMPLE"
+    env_src=deploy/env/.env.example
+  fi
+  [[ -f "$ENV_FILE" && -r "$ENV_FILE" ]] || { echo "无法读取查询配置" >&2; exit 2; }
+elif [ ! -f "$ENV_FILE" ]; then
   echo "未找到 deploy/env/.env，从 .env.example 生成（仅占位值，请按需修改）。" >&2
   cp "$ENV_EXAMPLE" "$ENV_FILE"
   chmod 600 "$ENV_FILE"
@@ -50,7 +103,7 @@ fi
 # 读 .env 里某个键的最后一个赋值（不 source，不展开；去掉首尾空白和成对引号）
 env_get() {
   local v
-  v="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$ENV_FILE" | tail -n 1)"
+  v="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$ENV_FILE" | tail -n 1)" || return 2
   v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
   case "$v" in \"*\") v="${v:1:${#v}-2}" ;; \'*\') v="${v:1:${#v}-2}" ;; esac
   printf '%s' "$v"
@@ -59,13 +112,13 @@ valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }
 
 shell_project="${COMPOSE_PROJECT_NAME-}"
 shell_prefix="${AIA_VOLUME_PREFIX-}"
-project="$(env_get COMPOSE_PROJECT_NAME)"; project_src="deploy/env/.env"
+project="$(env_get COMPOSE_PROJECT_NAME)"; project_src="$env_src"
 if [ -z "$project" ]; then
   base="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
   project="aia-${base%-}"; project_src="工作树目录名派生"
 fi
 valid_name "$project" || { echo "COMPOSE_PROJECT_NAME=$project 不合法（只能小写字母/数字/-/_，字母或数字开头）" >&2; exit 2; }
-prefix="$(env_get AIA_VOLUME_PREFIX)"; prefix_src="deploy/env/.env"
+prefix="$(env_get AIA_VOLUME_PREFIX)"; prefix_src="$env_src"
 [ -n "$prefix" ] || { prefix="$project"; prefix_src="= 项目名"; }
 valid_name "$prefix" || { echo "AIA_VOLUME_PREFIX=$prefix 不合法" >&2; exit 2; }
 if [ -n "$shell_project" ] && [ "$shell_project" != "$project" ]; then
@@ -76,7 +129,7 @@ if [ -n "$shell_prefix" ] && [ "$shell_prefix" != "$prefix" ]; then
 fi
 export COMPOSE_PROJECT_NAME="$project" AIA_VOLUME_PREFIX="$prefix"
 shell_secrets="${AIA_SECRETS_DIR-}"
-secrets_dir="$(env_get AIA_SECRETS_DIR)"; secrets_src="deploy/env/.env"
+secrets_dir="$(env_get AIA_SECRETS_DIR)"; secrets_src="$env_src"
 if [ -z "$secrets_dir" ]; then
   secrets_dir="${XDG_CONFIG_HOME:-$HOME/.config}/aia/secrets/$prefix"; secrets_src="按卷前缀派生"
 fi
@@ -88,13 +141,15 @@ fi
 export AIA_SECRETS_DIR="$secrets_dir"
 image_src="shell"
 if [ -z "${AIA_BACKEND_IMAGE-}" ]; then
-  if [ -n "$(env_get AIA_BACKEND_IMAGE)" ]; then image_src="deploy/env/.env"; AIA_BACKEND_IMAGE="$(env_get AIA_BACKEND_IMAGE)"
+  AIA_BACKEND_IMAGE="$(env_get AIA_BACKEND_IMAGE)"
+  if [ -n "$AIA_BACKEND_IMAGE" ]; then image_src="$env_src"
   else image_src="项目名派生"; AIA_BACKEND_IMAGE="aia-backend:$project"; fi
   export AIA_BACKEND_IMAGE
 fi
 fe_src="shell"
 if [ -z "${AIA_FRONTEND_IMAGE-}" ]; then
-  if [ -n "$(env_get AIA_FRONTEND_IMAGE)" ]; then fe_src="deploy/env/.env"; AIA_FRONTEND_IMAGE="$(env_get AIA_FRONTEND_IMAGE)"
+  AIA_FRONTEND_IMAGE="$(env_get AIA_FRONTEND_IMAGE)"
+  if [ -n "$AIA_FRONTEND_IMAGE" ]; then fe_src="$env_src"
   else fe_src="项目名派生"; AIA_FRONTEND_IMAGE="aia-frontend:$project"; fi
   export AIA_FRONTEND_IMAGE
 fi
@@ -114,7 +169,120 @@ fi
 # T-O40：运行栈一致性守卫。若已有运行中的 api 容器，且它挂载的 app_master_key 不在
 # 本次解析的密钥目录下，说明 $HOME 与运行栈来源不一致；此时继续会在错误目录生成与
 # 运行栈不匹配的分角色口令文件。直接报错，不创建/覆盖/删除任何文件（只读检查）。
-if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+if [ "$existing" = 1 ]; then
+  # 限定参数形状，避免 -p / --env-file / -f 或任意 Compose 子命令改变对象。
+  extra=()
+  if [ "${1-}" = -f ]; then
+    [[ ${2-} = /* ]] || deny_existing "叠加文件须为绝对路径"
+    extra=("$2")
+    shift 2
+  fi
+  for arg in "$@"; do
+    [[ -n "$arg" && "$arg" != *[[:space:]]* ]] || deny_existing "参数无效"
+  done
+  case "$*" in
+    'config --images ingest'|'restart -t 30 api worker beat signal-rt ingest') target=backend ;;
+    'config --images nginx'|'up -d --no-deps --pull never --no-build --force-recreate nginx')
+      [[ ${#extra[@]} = 0 ]] || deny_existing "网页维护不叠加额外配置"
+      target=frontend ;;
+    *) deny_existing "不支持的维护命令" ;;
+  esac
+  [[ "$project" = aia-local && "$PROFILE" = dev ]] || deny_existing "仅支持本机 dev 栈"
+  [[ "$AIA_BACKEND_IMAGE" = "aia-backend:$project" && "$AIA_FRONTEND_IMAGE" = "aia-frontend:$project" ]] || deny_existing "镜像标签不符"
+  action=$target
+  if [[ "$1" = config ]]; then
+    [[ "$phase" = forward ]] || deny_existing "复原仅限重启或恢复网页"
+    action="query-$target"
+  fi
+  wd="$ROOT/deploy/compose"
+  base="$wd/docker-compose.yml"
+  dev="$wd/docker-compose.dev.yml"
+  key="$secrets_dir/app_master_key"
+  required=("$ENV_FILE" "$base" "$dev" "${extra[@]}" "$key"
+    "$secrets_dir"/db_password_{aia_api,aia_ingest,aia_maint})
+  for file in "${required[@]}"; do
+    [[ "$file" != *[[:cntrl:]\|,]* ]] || deny_existing "路径含分隔符"
+  done
+  original_files="$(file_stamp "${required[@]}")" || deny_existing "必需文件缺失或不可核实"
+  [[ "${original_files%%$'\n'*}" = "$env_stamp" ]] || deny_existing "配置发生变化"
+  if (( ${#extra[@]} )); then set -- -f "${extra[0]}" "$@"; fi
+
+  # 比对项目的全部运行 ID 和按名称取得的元数据，转发前再重复一次。
+  # Redis 可以保留自另一工作树，只验证数据服务的原项目、实例和卷，绝不重建它。
+  stack_stamp() {
+    local services=(api worker beat signal-rt ingest postgres redis nginx)
+    local ids id svc row head layers app_layers mount tpl observed all_ids
+    local status image started tag=- digest records=()
+    local names=() rows=() count=0
+    for svc in "${services[@]}"; do names+=("$project-$svc-1"); done
+    # restart 也可能命中同名服务已停止的副本。只排除其他服务已退出的一次性作业。
+    tpl='{{if or (ne .State "exited") (eq (.Label "com.docker.compose.service") "api" "ingest" "worker" "beat" "signal-rt" "nginx" "postgres" "redis")}}{{.ID}}{{end}}'
+    ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" --format "$tpl" | sed '/^$/d' | sort)" || return 1
+    tpl='{{.Id}}|{{.Image}}|{{.State.StartedAt}}|{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|'
+    tpl+='{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.environment_file"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|'
+    tpl+='{{range .Mounts}}{{if eq .Destination "/run/secrets/app_master_key"}}{{.Type}}:{{.RW}}:{{.Source}}|{{else if or (eq .Destination "/var/lib/postgresql/data") (eq .Destination "/data")}}{{.Type}}:{{.RW}}:{{.Destination}}:{{.Name}}|{{end}}{{end}}'
+    observed="$(docker container inspect --format "$tpl" "${names[@]}")" || return 1
+    mapfile -t rows <<< "$observed"
+    [[ ${#rows[@]} = ${#services[@]} ]] || return 1
+    for svc in "${services[@]}"; do
+      row=${rows[count++]}
+      IFS='|' read -r id image started status _ <<< "$row"
+      [[ "$id" =~ ^[0-9a-f]{64}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+      [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(\.[0-9]+)?Z$ ]] || return 1
+      head="$id|$image|$started|$status|$project|$svc|"
+      if [[ "$svc" = postgres || "$svc" = redis ]]; then
+        [[ "$status" = running ]] || return 1
+      else
+        [[ "$status" = running || ( "$phase" = restore && "$status" = exited ) ]] || return 1
+        started=-
+      fi
+      records+=("$svc|$id|$image|$started")
+      [[ "$row" = "$head"* ]] || return 1
+      row=${row#"$head"}
+      if [[ "$svc" = redis ]]; then
+        row=${row#*|}; row=${row#*|}; row=${row#*|}
+        [[ "$row" = "volume:true:/data:${prefix}_redisdata|" ]] || return 1
+        continue
+      fi
+      head="$wd|$ENV_FILE|"
+      [[ "$row" = "$head"* ]] || return 1
+      row=${row#"$head"}
+      layers=${row%%|*}
+      if [[ "$svc" = api ]]; then
+        app_layers="$base,$dev"
+        if [[ "$target" = frontend && "$layers" = "$app_layers,/"* ]]; then
+          app_layers="$layers"
+        elif (( ${#extra[@]} )); then
+          app_layers+=",${extra[0]}"
+        fi
+      fi
+      case "$svc" in
+        api|ingest) [[ "$layers" = "$app_layers" ]] || return 1 ;;
+        *) [[ "$layers" = "$base,$dev" ]] || return 1 ;;
+      esac
+      case "$svc" in
+        api|worker) mount="bind:false:$key|" ;;
+        postgres) mount="volume:true:/var/lib/postgresql/data:${prefix}_pgdata|" ;;
+        *) mount="" ;;
+      esac
+      [[ "$row" = "$layers|$mount" ]] || return 1
+    done
+    all_ids="$(cut -d '|' -f 1 <<< "$observed" | sort)" || return 1
+    [[ "$ids" = "$all_ids" && "$ids" = "$(uniq <<< "$all_ids")" ]] || return 1
+    if [[ "$phase" = forward || "$target" = frontend ]]; then
+      tag="$(docker image inspect -f '{{.Id}}' "$AIA_FRONTEND_IMAGE")" || return 1
+      [[ "$tag" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    fi
+    # 卡按上述固定顺序取 apps.before、db.before、nginx.before 或已核定的 forward_front。
+    # 首行绑定方向、时间、动作、项目及卡定的前端标签镜像 ID（复原后端为 -）。逐行 LF，含末尾。
+    # 本入口只比较，不得以现场采样充当原值。示例见 test_compose_existing.py。
+    digest="$(printf '%s\n' "$phase-v1|$epoch|$action|$project|$tag" "${records[@]}" | sha256sum)" || return 1
+    [[ "${digest%% *}" = "$expected_hash" ]] || return 1
+    printf '%s' "$observed"
+  }
+  original_stack="$(stack_stamp 2>/dev/null)" || deny_existing "无法确认原栈、配置来源或只读挂载"
+  export COMPOSE_REMOVE_ORPHANS=false
+elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   running_key="$(docker inspect "${project}-api-1" --format '{{range .Mounts}}{{if eq .Destination "/run/secrets/app_master_key"}}{{.Source}}{{end}}{{end}}' 2>/dev/null || true)"
   if [ -n "$running_key" ] && [ "$(dirname "$running_key")" != "$secrets_dir" ]; then
     echo "错误：本次解析的密钥目录与运行中栈的来源不一致，已停止（未写任何文件）。" >&2
@@ -128,10 +296,12 @@ fi
 # 分库角色口令（T-O10）：api/ingest 的 DATABASE_URL 用 aia_api/aia_ingest，口令只存在 $AIA_SECRETS_DIR（600），
 # 缺失时生成（从不覆盖），读出后导出给 compose 插值；不写 .env、不打印。
 # aia_maint（T-O11）只挂给 db-roles 与 maint-cli，不导出给插值；新生成时属主改成容器用户（maint-cli 以它运行）。
-for role in aia_api aia_ingest aia_maint; do
-  [ -e "$secrets_dir/db_password_$role" ] \
-    || AIA_MAINT_PW_OWNER="${AIA_APP_UID:-10001}" "$ROOT/deploy/scripts/db-role-passwords.sh" "$secrets_dir" >&2
-done
+if [ "$existing" = 0 ]; then
+  for role in aia_api aia_ingest aia_maint; do
+    [ -e "$secrets_dir/db_password_$role" ] \
+      || AIA_MAINT_PW_OWNER="${AIA_APP_UID:-10001}" "$ROOT/deploy/scripts/db-role-passwords.sh" "$secrets_dir" >&2
+  done
+fi
 AIA_DB_API_PASSWORD="$(tr -d '\n' < "$secrets_dir/db_password_aia_api")"
 AIA_DB_INGEST_PASSWORD="$(tr -d '\n' < "$secrets_dir/db_password_aia_ingest")"
 [[ "$AIA_DB_API_PASSWORD" =~ ^[0-9a-f]{16,}$ && "$AIA_DB_INGEST_PASSWORD" =~ ^[0-9a-f]{16,}$ ]] \
@@ -139,14 +309,14 @@ AIA_DB_INGEST_PASSWORD="$(tr -d '\n' < "$secrets_dir/db_password_aia_ingest")"
 export AIA_DB_API_PASSWORD AIA_DB_INGEST_PASSWORD
 
 # daemon 没起来（机器重启后）或 docker.sock ACL 丢失（dockerd 被别处重启）时，自动修复一次（T-O08）。
-if ! docker info >/dev/null 2>&1 && [ "$(cat /proc/1/comm 2>/dev/null)" != "systemd" ] \
+if [ "$existing" = 0 ] && ! docker info >/dev/null 2>&1 && [ "$(cat /proc/1/comm 2>/dev/null)" != "systemd" ] \
    && command -v dockerd >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
   "$ROOT/deploy/scripts/start-dockerd.sh" >&2 || true
 fi
 
 if docker info >/dev/null 2>&1; then
   DOCKER=(docker)
-elif sudo -n docker info >/dev/null 2>&1; then
+elif [ "$existing" = 0 ] && sudo -n docker info >/dev/null 2>&1; then
   DOCKER=(sudo -n docker)
 else
   echo "无法访问 Docker daemon：请先运行 deploy/scripts/start-dockerd.sh，或把当前用户加入 docker 组。" >&2
@@ -173,14 +343,24 @@ compose_subcmd() {
   done
 }
 sub="$(compose_subcmd "$@")"
-case "$sub" in
-  down|ps|logs|stop|kill|rm|exec|config|images|top|port|events|pause|unpause|ls|version|cp|wait|stats|attach)
-    rc=0
-    AIA_KEYCHECK_ONLY=1 AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || rc=$?
-    [ "$rc" = 0 ] || echo "警告：app_master_key 检查未通过（退出码 $rc，原因见上）；“$sub” 不启动容器，继续执行；up/run/create/start/restart 等会被拒绝。" >&2 ;;
-  *)
-    AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || exit $? ;;
-esac
+if [ "${existing:-0}" = 1 ]; then
+  # 额外参数可让不支持维护模式的旧版校验器在解析参数时就拒绝。
+  "$tool_root/deploy/scripts/app-master-key-ensure.sh" --existing-only "$secrets_dir" "$ENV_FILE" "$prefix" 2>/dev/null \
+    || deny_existing "已有主文件验证失败"
+  now="$(stack_stamp 2>/dev/null)" || deny_existing "无法复核原栈"
+  [[ "$now" = "$original_stack" ]] || deny_existing "服务或挂载发生变化"
+  now="$(file_stamp "${required[@]}")" || deny_existing "必需文件已不可核实"
+  [[ "$now" = "$original_files" ]] || deny_existing "必需文件发生变化"
+else
+  case "$sub" in
+    down|ps|logs|stop|kill|rm|exec|config|images|top|port|events|pause|unpause|ls|version|cp|wait|stats|attach)
+      rc=0
+      AIA_KEYCHECK_ONLY=1 AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || rc=$?
+      [ "$rc" = 0 ] || echo "警告：app_master_key 检查未通过（退出码 $rc，原因见上）；“$sub” 不启动容器，继续执行；up/run/create/start/restart 等会被拒绝。" >&2 ;;
+    *)
+      AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || exit $? ;;
+  esac
+fi
 
 FILES=(-f "$ROOT/deploy/compose/docker-compose.yml")
 case "$PROFILE" in
@@ -189,4 +369,5 @@ case "$PROFILE" in
   *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
 esac
 
+if [[ "$existing" = 1 ]]; then check_age; fi
 exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "$@"

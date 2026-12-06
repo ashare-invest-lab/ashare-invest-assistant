@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal
+from uuid import UUID
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, String, cast, func, or_, select
 
 from app.auth.service import BEIJING
-from app.db.tables.market import trading_calendar
+from app.db.tables.licences import user_data_licence_holds as holds
+from app.db.tables.licences import user_data_licence_status as licences
+from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users as user_table
 
 #: 收盘对账 pipeline_runs.step；close_recon 从这里引用（本模块被 ingest_status 引入，须保持轻依赖）
 STEP = "daily_bars.close_recon"
@@ -19,6 +24,45 @@ def _warning(message: str) -> list[dict[str, str]]:
     return [{"level": "warning", "key": STEP, "message": message}]
 
 
+def _late_closes(conn: Connection, ids: list[UUID], day: dt.date, now: dt.datetime) -> int:
+    """Count only original user/code gaps. A replaced licence has a new ID and creation time."""
+    if not ids:
+        return 0
+    r, u, v, h, b = pipeline_runs.c, user_table.c, licences.c, holds.c, daily_bars.c
+    gaps = select(
+        r.stats["user_id"].astext.label("owner"),
+        func.jsonb_array_elements_text(r.stats["missing"]).label("code"),
+        r.started_at, r.finished_at,
+    ).where(
+        r.id.in_(ids), r.status == "partial", r.error.is_(None),
+        r.started_at <= r.finished_at,
+        r.finished_at >= dt.datetime.combine(day, dt.time(19), BEIJING),
+        func.jsonb_typeof(r.stats["missing"]) == "array",
+    ).subquery()
+    # Match daily_snapshot.active_licence_id and the late-closes formal price checks.
+    received = (
+        select(u.id, b.code)
+        .select_from(
+            gaps.join(user_table, gaps.c.owner == cast(u.id, String))
+            .join(licences, v.user_id == u.id)
+            .outerjoin(holds, h.user_id == u.id)
+            .join(daily_bars, (b.code == gaps.c.code) & (b.source_licence_id == v.id))
+        )
+        .where(
+            u.status == "approved", u.deleted_at.is_(None),
+            v.created_at <= gaps.c.started_at, v.status == "active", v.deleted_at.is_(None),
+            h.user_id.is_(None), or_(v.paused_until.is_(None), v.paused_until <= now),
+            or_(v.expires_on.is_(None), v.expires_on >= now.astimezone(BEIJING).date()),
+            b.trade_date == day, b.adj_type == "none", b.source == "mairui",
+            b.fetched_at > gaps.c.finished_at, b.fetched_at <= now,
+            b.is_suspended.is_(False), b.low > 0, b.low <= b.open, b.low <= b.close,
+            b.high >= b.open, b.high >= b.close, b.high < Decimal("Infinity"),
+        )
+        .distinct().subquery()
+    )
+    return int(conn.execute(select(func.count()).select_from(received)).scalar_one())
+
+
 def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str]]:
     local = now.astimezone(BEIJING)
     today, clock = local.date(), local.time()
@@ -26,7 +70,10 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
     slot = runs.stats["slot"].astext
     rows = list(
         conn.execute(
-            select(runs.run_date, slot.label("slot"), runs.stats)
+            select(
+                runs.run_date, slot.label("slot"), runs.stats, runs.id,
+                (runs.finished_at < now).label("elapsed"),
+            )
             .where(
                 runs.kind == "daily_batch",
                 runs.step == STEP,
@@ -50,8 +97,9 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
 
     if not rows:
         return []
-    day, latest_slot, _ = rows[0]
-    stats = [row.stats for row in rows if row.run_date == day and row.slot == latest_slot]
+    day, latest_slot = rows[0].run_date, rows[0].slot
+    latest = [row for row in rows if row.run_date == day and row.slot == latest_slot]
+    stats = [row.stats for row in latest]
     users = {item["user_id"] for item in stats}
     missing = sum(len(item["missing"]) for item in stats)
     first_missing = sum(len(item["first_missing"] or []) for item in stats)
@@ -88,7 +136,18 @@ def close_recon_alerts(conn: Connection, now: dt.datetime) -> list[dict[str, str
         filled = sum(len(item["filled"]) for item in stats)
         comparison = f"17:40 缺 {first_missing}，已补齐 {filled}"
         if missing:
-            message += f"仍缺 {missing}；{comparison}"
+            ids = [
+                row.id for row in latest
+                if row.elapsed and row.stats["missing"] and not row.stats["unavailable"]
+            ]
+            late = _late_closes(conn, ids, day, now)
+            if late:
+                message += (
+                    f"复检时缺 {missing}，其中 {late} 项复检后已取得正式收盘价；"
+                    f"17:40 缺 {first_missing}，复检时已补齐 {filled}"
+                )
+            else:
+                message += f"仍缺 {missing}；{comparison}"
             if incomplete:
                 message += f"；复检未完成 {incomplete} 人"
         else:

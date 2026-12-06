@@ -301,7 +301,7 @@ export function SuggestionDetailPage() {
                 rowHeight={44}
               />
             </div>
-          ) : <Alert type="info" title="暂无启用的策略实例，仅展示行情与数据状态" />}
+          ) : <Alert type="info" title="本卡暂无策略结论" />}
         </section>
         <section className="panel side-panel">
           <div className="panel-head"><span className="panel-title">风控标记</span></div>

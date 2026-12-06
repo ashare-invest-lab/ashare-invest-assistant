@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, select
@@ -28,4 +29,18 @@ def routine(conn: Connection, item: RowMapping) -> bool:
         and item["created_at"].astimezone(BEIJING).date() == day
         and item["idempotency_key"] == f"{item['user_id']}:{day}:None:daily:{item['batch_seq']}"
         and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
+    )
+
+
+def routine_close_pending(conn: Connection, now: dt.datetime) -> bool:
+    """Check the durable personal queue across licences at the same business time."""
+    from app.master.vendor import licence_available
+
+    rows = conn.execute(ITEMS.where(
+        outbox.c.trade_date == now.astimezone(BEIJING).date(), outbox.c.batch_kind == "daily",
+        outbox.c.status.in_(("pending", "running")),
+    )).mappings()
+    return any(
+        routine(conn, row) and licence_available(conn, row["source_licence_id"], now)
+        for row in rows
     )

@@ -111,9 +111,9 @@ export function useCreateAccount() {
 }
 export interface TradeFilter { security_code?: string; from?: string; to?: string; include_voided?: boolean }
 const tradeId = (t: Trade) => t.id;
-export const useTrades = (accountId: string | undefined, f: TradeFilter = {}) =>
+export const useTrades = (accountId: string | undefined, f: TradeFilter = {}, owner?: string) =>
   useCursorPages<Trade>({
-    queryKey: [...ak.trades(accountId ?? ''), f],
+    queryKey: [...ak.trades(accountId ?? ''), f, ...(owner ? [owner] : [])],
     path: '/trades',
     params: { account_id: accountId, ...f },
     limit: 200,
