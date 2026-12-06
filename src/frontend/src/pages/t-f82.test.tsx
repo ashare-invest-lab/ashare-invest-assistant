@@ -28,7 +28,7 @@ afterEach(() => Object.assign(streamConfig, { enabled: false, retryMs: undefined
 
 const quoteEvent = (code: string) => ({
   id: '1', type: 'quote' as const,
-  data: { items: [{ security_code: code, name: '演示证券', price: '12.34', change_pct: '1.20', amount: '5678', t: '2026-11-02T10:41:00+08:00' }], data_as_of: '2026-11-02T10:41:01+08:00' },
+  data: { items: [{ security_code: code, name: '演示证券', price: '12.34', change_pct: '1.20', amount: '5678', t: '2026-11-02T10:41:00+08:00' }], data_as_of: '2026-11-02T10:41:00+08:00' },
 });
 
 describe('T-F82 stream consumption', () => {
@@ -58,10 +58,22 @@ describe('T-F82 stream consumption', () => {
 
   it('ignores inherited and unknown quote fields', () => {
     const qc = new QueryClient();
-    const row = TERMINAL_ROWS.find((item) => item.quote)!;
-    const invalid = Object.create({ security_code: row.security_code, price: '99.99' });
-    applyStreamEvent(qc, { id: '2', type: 'quote', data: { items: [invalid], data_as_of: 'ignored' } } as never);
-    expect(qc.getQueryData(['terminal'])).toBeUndefined();
+    const row = { ...TERMINAL_ROWS.find(item => item.quote)!, security_code: '999991.SH' };
+    const key = qk.terminal('all');
+    qc.setQueryData(key, { rows: [row] });
+    const before = qc.getQueryData(key);
+    const event = quoteEvent(row.security_code);
+    const item = event.data.items[0];
+    const { price, ...ownFields } = item;
+    const inheritedPrice = Object.assign(Object.create({ price }), ownFields);
+    applyStreamEvent(qc, { ...event, data: { ...event.data, items: [inheritedPrice] } });
+    expect(qc.getQueryData(key)).toBe(before);
+
+    const extra = { ...item, source: 'unknown' };
+    applyStreamEvent(qc, { ...event, data: { ...event.data, items: [extra] } });
+    const quote = qc.getQueryData<TerminalResponse>(key)!.rows[0].quote;
+    expect(quote).toMatchObject({ price, t: item.t });
+    expect(quote).not.toHaveProperty('source');
   });
 
   it('按项 t 判断过期、同步 /today，并拒绝倒退行情', () => {
@@ -140,6 +152,7 @@ describe('T-F82 stream consumption', () => {
     { snapshotDate: '2026-11-01', session: 'closed', tradeDate: '2026-11-01' },
     { snapshotDate: '2026-11-01', session: 'non_trading_day', tradeDate: '2026-10-30' },
   ] as const)('闭市快照 $snapshotDate（$session）跨日按周末或周一时段计龄', ({ snapshotDate, session, tradeDate }) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-11-02T12:00:00+08:00') });
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((item) => item.quote)!;
     const close = snapshotDate === '2026-10-31' ? '2026-10-30T15:00:00+08:00' : null;
@@ -218,7 +231,7 @@ describe('T-F82 stream consumption', () => {
     qc.setQueryData<QuoteItem>(quoteKey, { ...STALE_QUOTE_EXAMPLE.item, security_code: row.security_code, t, data_status: 'fresh' });
 
     for (const [at, data_status] of [[`${snapshotDate}T18:00:30+08:00`, 'fresh'], ...observations] as const) {
-      applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at } });
+      applyStreamEvent(qc, { id: null, type: 'heartbeat', data: { at } }, Date.parse(at));
       expect(qc.getQueryData<TerminalResponse>(terminalKey)!.rows[0]).toMatchObject({ quote: { t }, data_status });
       expect(qc.getQueryData<TodayResponse>(qk.today)!.focus.items[0]).toMatchObject({ quote: { t }, data_status });
       expect(qc.getQueryData<QuoteItem>(quoteKey)).toMatchObject({ t, data_status });

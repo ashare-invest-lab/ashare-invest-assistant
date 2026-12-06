@@ -190,3 +190,38 @@ describe('WatchTable 行情与持仓格式', () => {
     expect(await cell(table, item, 'ds')).toHaveTextContent('最新');
   });
 });
+
+describe('M1206-RT-02 r4 F1', () => {
+  it('两行数据徽标取共同截至，现价保留各自的报价时点', async () => {
+    const a = row(0, { status: 'stale' });
+    const b = row(1, { status: 'stale' });
+    b.quote = { ...b.quote!, t: freshTime };
+    const table = renderWatch([a, b]);
+    for (const item of [a, b]) expect(await cell(table, item, 'ds')).toHaveTextContent('数据时间 2026-10-30 15:12');
+    expect(await cell(table, a, 'price')).toHaveTextContent('15:12:05');
+    expect(await cell(table, b, 'price')).toHaveTextContent('10:30:45');
+  });
+
+  it('只有建议时点、null 和垃圾串分别显示在真实数据单元格', async () => {
+    const suggestion: TerminalRow['suggestion'] = {
+      id: 'synthetic', created_at: freshTime, status: 'active', consensus: 'none', actions: [],
+      executability_status: 'not_applicable', divergent_dimensions: [], top_score: null,
+    };
+    const only = { ...row(0), quote: null, suggestion, data_as_of: freshTime };
+    const absent = { ...row(1), data_as_of: null };
+    const invalid = { ...row(2), data_as_of: 'invalid' };
+    const table = renderWatch([only, absent, invalid]);
+    expect(await cell(table, only, 'ds')).toHaveTextContent('数据时间 2026-11-02 10:30');
+    expect(await cell(table, absent, 'ds')).not.toHaveTextContent('数据时间');
+    expect(await cell(table, invalid, 'ds')).toHaveTextContent('数据时间未知');
+  });
+
+  it('待日线终值的价格与数据单元格保留盘后文案', async () => {
+    const close = '2026-11-02T15:00:00+08:00';
+    const item = row(0);
+    item.quote = { ...item.quote!, t: close, closing_snapshot_at: close };
+    const table = renderWatch([item], { serverTime: '2026-11-02T16:10:00+08:00', session: 'closed' });
+    expect(await cell(table, item, 'price')).toHaveTextContent('盘后报价／待日线终值');
+    expect(await cell(table, item, 'ds')).toHaveTextContent(/^盘后报价$/);
+  });
+});
