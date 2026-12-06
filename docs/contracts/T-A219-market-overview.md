@@ -41,6 +41,7 @@ Breadth {
   up: int | null
   down: int | null
   flat: int | null
+  missing_change: int | null
   up_ratio: string(decimal) | null
   down_ratio: string(decimal) | null
   flat_ratio: string(decimal) | null
@@ -50,7 +51,9 @@ Breadth {
 RegimePositionRange { min_pct: string(decimal), max_pct: string(decimal) }
 ```
 
-`up_ratio`、`down_ratio`、`flat_ratio` 是 0 到 1 的比例，使用 Decimal 计算并序列化为字符串，例如 `"0.2500"`。它们不是百分数字符串。宽度分母为同一观察批次中合格、非停牌、成交量大于零且有完整比较字段的股票数。分母为零时宽度字段和比例均为 `null`。
+宽度分母 N 为同一观察批次中合格、非停牌、成交量大于零且有完整比较字段的股票数，即方向样本数 `up + flat + down`。成交家数 `basis.trading` 和 `intraday_observation.trading` 还包含缺涨跌幅比较值的成交行。`up_ratio`、`down_ratio`、`flat_ratio` 是 0 到 1 的比例，不是百分数字符串，用 Decimal 计算并序列化为字符串，例如 `"0.2500"`。有 `breadth` 且 N 为零时，`up`、`flat`、`down` 和三个比例均为 `null`，`missing_change` 仍返回计数。
+
+成交与宽度口径依据 #841@`96bb3e693aa8ed7b5bc830c7a3369d152cc67a3d` 与 T-M1206-REV-841，由编排者批准在 T-M1206-DOC-841 中对齐。
 
 主线现状是 `service.py:market(clock)` 固定返回空指数、空宽度、空 regime、空成交额和 `unavailable/no_source`。下文是目标契约，不把该函数现状写成已实现。
 
@@ -67,14 +70,14 @@ RegimePositionRange { min_pct: string(decimal), max_pct: string(decimal) }
 | 指数 `change_pct` | `market.quotes_snapshot.pct_change` | 由 `daily_bars.close` 和 `daily_bars.pre_close` 以 Decimal 计算，或使用来源已给的同日涨跌幅 | 不用浮点容差。日线 `pre_close` 已有列，但旧行可能为空。 |
 | 指数 `amount` | `market.quotes_snapshot.payload` 中的来源成交额字段 | `market.daily_bars.amount` | `quotes_snapshot` 没有独立 `volume/amount` 列，payload 字段映射和单位均为须迁移，未验证。未知时为 null。 |
 | 指数 `t` | `market.quotes_snapshot.ts` | 交易日 15:00（北京时间）的收盘行情时点 | `fetched_at` 只用于 PIT 可见性，不替代行情时点。 |
-| 宽度上涨/下跌 | `quotes_snapshot.pct_change` 或 payload 中经证据核实的前收比较字段 | `daily_bars.close/pre_close` | 盘中只用同一批次、同一知识时点的行。缺少可比较字段的行进 `missing`，不记平盘。 |
+| 宽度上涨/下跌 | `quotes_snapshot.pct_change` 或 payload 中经证据核实的前收比较字段 | `daily_bars.close/pre_close` | 盘中只用同一批次、同一知识时点的行。缺比较值的成交行在有 `breadth` 时计入 `breadth.missing_change`，不计入 `basis.missing`、平盘或比例分母。 |
 | 宽度平盘 | 同上 | `daily_bars.close = pre_close` | 仅 Decimal 精确相等。缺失不是平盘。 |
-| 宽度比例 | 上述计数和同一批次分母 | 同左 | 只在分母大于零且批次资格证据可解释时计算。 |
+| 宽度比例 | 上述计数及同批次的方向样本数 `up + flat + down` | 同左 | 只在方向样本数大于零且批次资格证据可解释时计算。 |
 | `limit_up/limit_down` | 来源明确给出的封板字段；当前表中不存在，须迁移，未验证 | 来源字段，或 `app.market_rule_versions.effective_from/rules` 与当日股票状态逐行匹配后按交易所规则计算 | 不得按 ±10% 猜。规则版本、最小价位单位、无涨跌幅日任一缺失时为 null 并给 `no_source`。 |
 | `turnover_total` | 同一合格成交批次的来源成交额字段之和 | 同一交易日合格 `daily_bars.amount` 之和 | 单位元，Decimal 字符串。不能把样本和写成全市场合计。 |
 | `basis.snapshot_id` | `app.data_snapshots.id` | 同左 | 只引用已存在的主键。快照 purpose、批次、证书、来源时点没有独立市场列，必须由后端迁移或在 `items` 中形成可审计约定，未验证。 |
 | `basis.observed_date/mode/scope` | 现有表无对应列，须迁移，未验证 | 同左 | `mode` 只能是既有字面量 `intraday` 或 `close`。 |
-| `basis.eligible/observed/trading/suspended/missing` | 由资格池和同批行计算 | 同左 | 这些是证据计数，不是覆盖率阈值。没有资格池证据时全部为 null。 |
+| `basis.eligible/observed/trading/suspended/missing` | 由资格池和同批行计算 | 同左 | 这些是证据计数，不是覆盖率阈值。没有资格池证据时全部为 null。`trading` 含缺比较值的成交行，`missing` 统计资格池未观察或未覆盖的成员。 |
 | `basis.source` | 现有 `quotes_snapshot` 无来源列，须迁移，未验证 | `daily_bars.source` 可读，但只有 `mairui` 可进入生产市场概览 | 不扩展 `data_provider` 枚举，不写证书值。 |
 | `regime` | 不由盘中临时推导 | 候选存储为 `market.feature_bars_daily.values` 中的 `f.market_regime` 或 `f.market_regime_idx`，其 `computed_at` 受 PIT 过滤，且 `app.feature_catalog.status='verified_live'` | T-R107 未批准 F25/G-02 参数，当前 `enabled=false`，故固定 null+gap。 |
 | `regime_position_range` | 不单独计算 | 候选配置为 `config/risk_controls.yaml` 的 RC3 `regime_ranges` | 只有 regime 已启用且同一版本给出区间时返回。RC3 默认值不是 regime 证据。 |
@@ -89,7 +92,7 @@ RegimePositionRange { min_pct: string(decimal), max_pct: string(decimal) }
 
 `basis.source` 记录本次市场快照实际采用的来源标签，`basis.snapshot_id` 只引用该响应可见的 `data_snapshots.id`。来源或快照证据缺失时二者为 `null`，并给既有 `no_source`，不以零或应用版本填充。盘中批次的知识截止为同一 `batch_id` 的 `max(fetched_at)`，收盘知识截止为所选 T* 日线批次的可见 `fetched_at`。查询只接受不晚于 `query_as_of` 的证据。
 
-逐组件来源固定如下：指数卡的价格、涨跌幅和成交额来自同一可见批次的 `quotes_snapshot`，或收盘模式的同一 T* `daily_bars`。breadth 只用同一批次资格池成员的比较字段。`turnover_total` 只累加该批次合格成员的 `amount`。任一组件缺少来源、批次、知识截止或单位证据时，该组件字段为 `null` 并给 `market.<component>/no_source`，不得补零、跨批次拼接或从其他组件反推。
+逐组件来源固定如下：指数卡的价格、涨跌幅和成交额来自同一可见批次的 `quotes_snapshot`，或收盘模式的同一 T* `daily_bars`。宽度方向计数只用同一批次资格池合格成交成员的比较字段。`turnover_total` 只累加该批次合格成员的 `amount`。任一组件缺少来源、批次、知识截止或单位证据时，该组件字段为 `null` 并给 `market.<component>/no_source`，不得补零、跨批次拼接或从其他组件反推。
 
 MK-03 验收（按入口）：
 
@@ -121,11 +124,13 @@ MK-03 验收（按入口）：
 | `eligible` | 资格池 P 的成员数。无资格池证据时 `eligible`、`observed`、`suspended`、`trading`、`missing` 五项均为 `null`。 |
 | `observed` | 盘中为 P 中有同批次观察的成员数，含停牌，要求 `batch_id` 非空。新生成的收盘快照统计 P 中取得合格非停牌日线的成员，零成交量仍可计入。 |
 | `suspended` | 有本批停牌证据的成员数。当日收盘允许使用同证书、同日、满足终值与读取时点的无价停牌行。 |
-| `trading` | `observed` 中非停牌且 `volume>0` 的成员数。零量非停牌行计入 `observed`，不计入 `trading`。 |
+| `trading` | 确认有成交的成员数，含缺涨跌幅比较值的成交行。收盘与普通盘中路径统计 `observed` 中非停牌且 `volume>0` 的成员。零量非停牌行计入 `observed`，不计入 `trading`。全市场路径见下文。 |
 | `missing` | 盘中及已将停牌计入观察的旧档为 `eligible − observed`。新收盘快照为 `eligible − observed − suspended`。 |
-| 宽度 `N` 与涨跌 | `trading` 中有完整 `pct_change` 或 `close/pre_close` 的成员才计入 N，按上涨、下跌、平盘分别计数；缺比较字段不计 N、不记平盘，并记 `{key:"market.breadth", reason:"no_source"}`。 |
+| 宽度 `N` 与涨跌 | `N = up + flat + down = direction_count`。`direction_count` 为内部计数，不进入 HTTP 响应。仅有完整 `pct_change` 或 `close/pre_close` 的成交成员进入方向样本。缺比较值的成交行不计入 N 或平盘，计入 `breadth.missing_change`，并记 `{key:"market.breadth", reason:"no_source"}`，合并文案和去重规则见 §5.1。 |
 | `turnover_total` | `trading` 成员 `amount` 之和。任一 `amount=null` 时为 `null`，并记 `market.turnover_total/no_source`。 |
-| 成交与宽度 | 盘中及旧档为 `N ≤ trading ≤ observed − suspended`。新收盘快照为 `N ≤ trading ≤ observed`。 |
+| 成交与宽度 | 盘中及旧档为 `N ≤ trading ≤ observed − suspended`。新收盘快照为 `N ≤ trading ≤ observed`。存在缺涨跌幅比较值的成交行时，`N < trading`。 |
+
+复盘及其快照冻结沿用已核实方向样本口径，由 `app.reports.market_close` 的 `late_observation` 和 `freeze` 取 `direction_count`。
 
 收盘快照的已核实比例包含已核实停牌。资格池大于零、来源可识别且原计数唯一确定分子时显示百分比。若缺失数已知，分子等于 `eligible − missing`。若缺失数未报且停牌数为零，两种口径的分子均为 `observed`。分交易所的有效收盘覆盖率使用 `有效收盘 / (当日池 − 核实停牌)`，独立统计有效收盘和实际可见收盘。详见[全市场接入方案 §6.1](../plan/MAIRUI-GAP-INTEGRATION-PLAN.md)。
 
@@ -135,7 +140,7 @@ MK-03 验收（按入口）：
 
 `intraday_observation` 单列本人许可下当日沪深京已上市股票的全市场报价观察。选取北京时间当日已完成且 HTTP 200、完成时点不晚于读取截止的 `mairui.ssjy_all` 回执，读取其批次中同日可见的报价行。盘中优先使用该批的沪深分量，保留无回执报价的原有回退读法。`eligible` 是同一观察日已上市的沪深京股票数。盘中主口径为沪深时也单列该观察和分母。收盘后该字段与正式日线、停牌凭据覆盖分别呈现；主口径的资格池、行情时点与缺口仍由原先读法提供。
 
-全市场批以有效正价或已确认停牌计观察。已核实当日正量、正额、有效正价及涨跌幅，且单位证据 `shares_per_unit` 为字串 `"1"` 或 `"100"` 时计实际成交，已确认停牌除外。缺失的涨跌幅、停牌、涨跌停不补零。观察时点取参与统计股票中最早的实际行情时点，同日无可见全市场观察时省略此字段。
+全市场批以有效正价或已确认停牌计观察。已确认停牌的行排除后，`endpoint` 为 `mairui.ssjy_all`、单位证据 `shares_per_unit` 为字串 `"1"` 或 `"100"`，且有当日正量、正额和有效正价的行计入实际成交。缺涨跌幅比较值的成交行仍计入该观察的 `trading` 和 `breadth.missing_change`，不计入方向样本。缺失的涨跌幅、停牌、涨跌停不补零。观察时点取参与统计股票中最早的实际行情时点，同日无可见全市场观察时省略此字段。
 
 ### 3.2 BJ 门闩
 
@@ -174,9 +179,21 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 
 按 §3.1A 的冻结映射，对同一 T、同一来源批次、同一知识截止的有效集合 E：
 
-`up`、`down`、`flat` 分别按完整 `pct_change` 或 `close/pre_close` 的 Decimal 比较计数，`N = up + down + flat`。
+`up`、`down`、`flat` 分别按完整 `pct_change` 或 `close/pre_close` 的 Decimal 比较计数。方向分母为 `N = up + down + flat`，成交家数 `trading` 还包含缺比较值的成交成员。
 
-`up_ratio = up/N`、`down_ratio = down/N`、`flat_ratio = flat/N`，用 Decimal 保留至少 4 位有效小数后序列化。N=0、成员跨批次、前收或收盘缺失时，比例为 null。缺比较字段的 trading 成员不记平盘，并给 `{key:"market.breadth", reason:"no_source"}`。宽度字段不得由持仓、自选、策略实例或指数成分替代。
+`up_ratio = up/N`、`down_ratio = down/N`、`flat_ratio = flat/N`，用 Decimal 保留至少 4 位有效小数后序列化。宽度只使用同批次成员；成员跨批次时比例为 null，不补 0。个别成交成员缺比较值（例如前收缺失、为零或为负）时，从方向样本中排除，不记平盘，其余方向样本仍用于计算比例。宽度字段不得由持仓、自选、策略实例或指数成分替代。
+
+有 `breadth` 对象时必有 `missing_change`，无缺比较值的成交行时为整数 `0`。已确认停牌的行不计入 `missing_change`。主口径与盘中观察的计数分别放在 `breadth.missing_change` 和 `intraday_observation.breadth.missing_change`。`basis.missing` 仍按 §3.1A 统计资格池未观察或未覆盖的成员。
+
+有 `breadth` 且 N=0 时，`up`、`down`、`flat` 和三个 `*_ratio` 均为 `null`，`missing_change` 仍返回计数。没有股票行进入 `_tally`，或进入收盘统计的股票行全部为已确认停牌时，返回 `breadth=null`，没有 `missing_change` 键。
+
+宽度缺口沿用 `{key:"market.breadth", reason:"no_source"}`。`_overview` 按以下顺序收集适用文案，再用中文分号 `；` 合成一条 gap 的 `message`。
+
+- BJ 门闩分支使用 `BJ 门闩待 T-A172 §10 可信证据`。其余分支在无 `breadth` 时使用 `没有具备完整比较字段的同批次股票。`。提前返回的全空态见 §8，不走本段的 `market.breadth` 合并。
+- 主口径的 `breadth.missing_change` 大于零时使用 `{n} 行缺涨跌幅比较值，未计入涨跌家数`。
+- 盘中观察的 `breadth.missing_change` 大于零时使用 `盘中观察有 {n} 行缺涨跌幅比较值，未计入涨跌家数`。
+
+`{n}` 取各自对象的 `missing_change`。`_dedupe_gaps` 在同一响应内按 `(key, reason)` 去重，同键同原因保留先出现的一条。
 
 ### 5.2 涨跌停
 
@@ -215,6 +232,8 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 本节为 MK-01 目标契约，空态、部分态、跨日和重复 gap 的实现验收仍未完成。
 
 同一响应内的 gap 以 `(key, reason)` 去重，同键同原因只保留一条，`message` 使用稳定文案【未验证】。不同原因仍可并列。`trade_date` 是按北京时间交易日历确定的日期，`session` 按北京时间时段计算，所有相关时点字段（包括 `data_as_of`）使用带 `+08:00` 的 ISO 8601 表示，不能用服务器本地时区或当前时钟替代。
+
+`market.breadth` 的 `message` 按 §5.1 可含 `missing_change` 计数，并用 `；` 合并适用文案。
 
 MK-01 验收（按入口）：
 
