@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
+from inspect import unwrap
 from ipaddress import ip_address
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,6 +19,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import Connection, Select, create_engine, event, func, insert, select, update
+from sqlalchemy.dialects.postgresql import dialect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import ExecutionContext, make_url
 from sqlalchemy.exc import ArgumentError, OperationalError
@@ -157,7 +159,10 @@ def world(business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch) -> I
         try:
             connection = engine.connect()
         except OperationalError:
-            pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的测试库")
+            message = "无法连接 AIA_TEST_DATABASE_URL 指定的测试库"
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                pytest.fail(message, pytrace=False)
+            pytest.skip(message)
         with connection as conn, conn.begin() as transaction:
             # 共享测试库中的虚构夹具。整笔回滚，已有证券/日历行不覆盖。
             conn.execute(insert(users).values(
@@ -206,6 +211,27 @@ def world(business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch) -> I
                 transaction.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("github_actions", "outcome"),
+    [("true", pytest.fail.Exception), ("false", pytest.skip.Exception)],
+    ids=["ci-fails", "local-skips"],
+)
+def test_rt03_adj01_pg_connection_refused(
+    business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch,
+    github_actions: str, outcome: type[BaseException],
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", github_actions)
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", "postgresql://localhost/fixture")
+    engine = Mock()
+    engine.connect.side_effect = OperationalError(None, None, OSError("connection refused"))
+    monkeypatch.setattr(f"{__name__}.create_engine", Mock(return_value=engine))
+
+    with pytest.raises(outcome, match="无法连接 AIA_TEST_DATABASE_URL"):
+        next(unwrap(world)(business_config, monkeypatch))
+    engine.connect.assert_called_once_with()
+    engine.dispose.assert_called_once_with()
 
 
 def quote_view(world: World, path: str) -> dict[str, Any]:
@@ -314,6 +340,46 @@ def test_rt03_quotes_1500(world: World) -> None:
 
 def test_rt03_quotes_1710(world: World) -> None:
     finality(world, "/quotes")
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [("/quotes", {"codes": WATCH}), ("/terminal", {"scope": "watchlist"}), ("/today", {})],
+    ids=["quotes", "terminal", "today"],
+)
+def test_rt03_adj01_formal_close_supersedes_late_realtime(
+    world: World, business_config: BusinessConfig, path: str, params: dict[str, str],
+) -> None:
+    assert business_config.realtime.intervals.effective_stale_threshold_s == 30
+    realtime = at(DAY, "14:59:45")
+    cutoff = at(DAY, "17:10")
+    world.snapshot(WATCH, realtime, realtime, 14)
+    world.daily(WATCH, DAY, cutoff, 21)
+
+    def view(body: dict[str, Any]) -> tuple[Decimal, dt.datetime | None, str]:
+        if path == "/quotes":
+            (quote,) = body["items"]
+            status = quote["data_status"]
+        else:
+            (row,) = body["rows"] if path == "/terminal" else body["focus"]["items"]
+            quote, status = row["quote"], row["data_status"]
+        return Decimal(quote["price"]), instant(quote["t"]), status
+
+    with TestClient(world.app) as client:
+        world.now = at(DAY, "17:09:59")
+        before = client.get(path, params=params)
+        assert before.status_code == 200
+        assert view(before.json()) == (Decimal(14), realtime, "fresh")
+
+        world.now = cutoff
+        after = client.get(path, params=params)
+        conditional = client.get(
+            path, params=params, headers={"If-None-Match": before.headers["ETag"]},
+        )
+        formal = (Decimal(21), at(DAY, "15:00"), "fresh")
+        assert after.status_code == 200
+        assert (view(after.json()), conditional.status_code) == (formal, 200)
+        assert view(conditional.json()) == formal
 
 
 def test_rt03_quotes_lunch(world: World) -> None:
@@ -568,6 +634,39 @@ def test_rt03_adj01_closed_day_uses_previous_close(world: World, day: dt.date) -
     item = world.quote()
     assert instant(item["t"]) == stamp
     assert item["data_status"] == "fresh"
+
+    world.daily(WATCH, DAY, at(DAY, "17:10"), 21)
+    item = world.quote()
+    assert Decimal(item["price"]) == 21
+    assert instant(item["t"]) == at(DAY, "15:00")
+    assert item["data_status"] == "fresh"
+
+
+def test_rt03_adj01_nan_close_falls_back_to_previous_session(world: World) -> None:
+    world.now = at(DAY, "17:10")
+    world.daily(WATCH, PREVIOUS, at(PREVIOUS, "17:10"), 13)
+    world.daily(WATCH, DAY, world.now, "NaN")
+
+    item = world.quote()
+    assert item["price"] == "13.0000"
+    assert instant(item["t"]) == instant(item["data_as_of"]) == at(PREVIOUS, "15:00")
+    assert item["data_status"] == "stale"
+
+
+@pytest.mark.parametrize(
+    "comparison", ["< CAST('Infinity' AS NUMERIC)", "> CAST('-Infinity' AS NUMERIC)"],
+    ids=["positive-infinity", "negative-infinity"],
+)
+def test_rt03_adj01_daily_close_sql_excludes_infinity(comparison: str) -> None:
+    # daily_bars.close 的定精度 numeric 不允许存储 ±Infinity。
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = []
+    quotes_read._daily_closes(conn, (WATCH,), uuid.uuid4(), at(DAY, "17:10"))
+
+    statement = conn.execute.call_args.args[0]
+    pg_dialect = dialect()  # type: ignore[no-untyped-call]
+    sql = str(statement.compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True}))
+    assert f"market.daily_bars.close {comparison}" in sql
 
 
 @pytest.mark.parametrize("pre_close", [None, 0, -3, "NaN"], ids=["null", "zero", "negative", "nan"])

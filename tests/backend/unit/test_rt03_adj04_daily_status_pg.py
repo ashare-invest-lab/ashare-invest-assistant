@@ -9,6 +9,7 @@ import os
 import uuid
 from dataclasses import replace
 from decimal import Decimal
+from inspect import unwrap
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock, Mock
@@ -68,8 +69,29 @@ def pg_url() -> str:
         with psycopg.connect(dsn, connect_timeout=3):
             pass
     except psycopg.OperationalError:
-        pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的回环测试库")
+        message = "无法连接 AIA_TEST_DATABASE_URL 指定的回环测试库"
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail(message, pytrace=False)
+        pytest.skip(message)
     return dsn
+
+
+@pytest.mark.parametrize(
+    ("github_actions", "outcome"),
+    [("true", pytest.fail.Exception), ("false", pytest.skip.Exception)],
+    ids=["ci-fails", "local-skips"],
+)
+def test_rt03_adj04_pg_connection_refused(
+    monkeypatch: pytest.MonkeyPatch, github_actions: str, outcome: type[BaseException],
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", github_actions)
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", "postgresql://localhost/fixture")
+    connect = Mock(side_effect=psycopg.OperationalError("connection refused"))
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    with pytest.raises(outcome, match="无法连接 AIA_TEST_DATABASE_URL"):
+        unwrap(pg_url)()
+    connect.assert_called_once_with("postgresql://localhost/fixture", connect_timeout=3)
 
 
 @pytest.fixture

@@ -9,7 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
-from sqlalchemy import Connection, Row, select
+from sqlalchemy import Connection, Numeric, Row, cast, literal, select
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
@@ -69,6 +69,9 @@ def _daily_closes(
             # Compare instants: a later day's intraday backfill is still eligible.
             final_daily_bar_clause(v.trade_date, v.fetched_at),
             v.fetched_at <= now,
+            # PostgreSQL orders numeric NaN above Infinity.
+            v.close > cast(literal("-Infinity"), Numeric),
+            v.close < cast(literal("Infinity"), Numeric),
         )
         .order_by(v.code, v.trade_date.desc())
         .distinct(v.code)
@@ -300,16 +303,17 @@ def read_quotes(
         row = closes.get(code)
         if row is not None and not row.close.is_finite():
             row = None
-        post_close = expired = False
+        post_close = session_expired = wall_clock_expired = False
         receipt = None
         if realtime_row is not None:
             receipt = _matching_bulk_receipt(realtime_row, receipts.get(realtime_row.batch_id, ()))
             post_close = _is_post_close_snapshot(
                 realtime_row.ts.astimezone(BEIJING), receipt,
             )
-            expired = (age_at - realtime_row.ts).total_seconds() > stale_threshold_s
+            session_expired = (age_at - realtime_row.ts).total_seconds() > stale_threshold_s
+            wall_clock_expired = (now - realtime_row.ts).total_seconds() > stale_threshold_s
             if row is not None and _formal_close_supersedes(
-                row, realtime_row, post_close=post_close, expired=expired,
+                row, realtime_row, post_close=post_close, expired=wall_clock_expired,
             ):
                 realtime_row = None
         item = QuoteItem(
@@ -346,7 +350,9 @@ def read_quotes(
             item.data_as_of = item.t
             item.volume = None if realtime_row.volume is None else format(realtime_row.volume, "f")
             item.amount = None if realtime_row.amount is None else format(realtime_row.amount, "f")
-            item.data_status = DataStatus.STALE if expired or post_close else DataStatus.FRESH
+            item.data_status = (
+                DataStatus.STALE if session_expired or post_close else DataStatus.FRESH
+            )
             item.gaps = []
             if post_close:
                 item.post_close_snapshot = True
@@ -377,7 +383,7 @@ def read_quotes(
             # Eligibility already checks fetched_at. Freshness uses the market session.
             item.data_status = DataStatus.FRESH if row.trade_date == fresh_day else DataStatus.STALE
             item.gaps = []
-            if expired and not post_close:
+            if wall_clock_expired and not post_close:
                 item.gaps.append(Gap(
                     key="quotes.realtime", reason=GapReason.NO_SOURCE,
                     message="盘中行情已过期，已采用可见日线",
