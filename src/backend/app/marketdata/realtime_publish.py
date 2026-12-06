@@ -8,16 +8,17 @@ import json
 import logging
 import uuid
 from collections.abc import Callable
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
 import redis
 from sqlalchemy import Engine, Row, select
 
-from app.aggregates.market_overview import BEIJING, _change_pct_text, _decimal
+from app.aggregates.market_overview import BEIJING, _decimal
 from app.config import Settings
 from app.db.tables.market import quotes_snapshot, securities
+from app.marketdata.change_pct import change_pct_text
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.security_types import ETF_PRICE_DP
 from app.notify.transport import publish
@@ -58,13 +59,6 @@ def _number_text(value: object, spec: str = "f") -> str | None:
     return format(number, spec) if number is not None else None
 
 
-def _quote_change_pct(value: object) -> str | None:
-    try:
-        return _change_pct_text(_finite_decimal(value))
-    except InvalidOperation:
-        return None
-
-
 def build_quote_data(
     response: object, *, as_of: dt.datetime | None = None
 ) -> dict[str, Any] | None:
@@ -81,7 +75,7 @@ def build_quote_data(
                 "security_code": _quote_field(item, "security_code"),
                 "name": _quote_field(item, "name"),
                 "price": _number_text(_quote_field(item, "price"), price_spec),
-                "change_pct": _quote_change_pct(_quote_field(item, "change_pct")),
+                "change_pct": change_pct_text(_finite_decimal(_quote_field(item, "change_pct"))),
                 "amount": _number_text(_quote_field(item, "amount")),
                 "t": quote_time[1],
             }
