@@ -49,6 +49,12 @@ QUEUE_NAMES: Final = (
     ("P2", "p2", "p2_backfill"),
 )
 _CALLED: Final = ("done", "failed")
+_HALT_MESSAGES: Final = {
+    "all": "麦蕊全部采集已暂停（含实时行情、历史日线和例行日线）",
+    "history": "麦蕊历史日线采集已暂停",
+    "routine": "麦蕊例行日线采集已暂停",
+    "history_and_routine": "麦蕊历史日线和例行日线采集已暂停",
+}
 
 
 def mask_ip(raw: str | None) -> str | None:
@@ -88,6 +94,18 @@ def _heartbeat(
     except (UnicodeDecodeError, ValueError):
         data = {}
     return (data if isinstance(data, dict) else {}), state
+
+
+def _halt_alerts(
+    hb: dict[str, Any], state: IngestHealth, now: dt.datetime
+) -> list[dict[str, str]]:
+    # §7.10 OK already validates integer ts and age, but allows future timestamps.
+    if state is not IngestHealth.OK or hb.get("leader") is not True or hb["ts"] > now.timestamp():
+        return []
+    scope = hb.get("mairui_halt")
+    if not isinstance(scope, str) or scope not in _HALT_MESSAGES:
+        return []
+    return [{"level": "critical", "key": "mairui.halted", "message": _HALT_MESSAGES[scope]}]
 
 
 def _leader(conn: Connection, settings: Settings, hb: dict[str, Any]) -> dict[str, Any]:
@@ -188,7 +206,8 @@ def build(conn: Connection, rds: redis.Redis, settings: Settings) -> dict[str, A
         "licences_truncated": truncated,
         # §7.9 ④⑧：critical 在前；同级 #31 ② 的键（含 close_recon）排在 master.* 之前
         "alerts": sorted(
-            close_recon_alerts(conn, now)
+            _halt_alerts(hb, heartbeat, now)
+            + close_recon_alerts(conn, now)
             + master_alerts(conn, settings.business.securities.master),
             key=lambda a: a["level"] != "critical",
         ),

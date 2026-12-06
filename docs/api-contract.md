@@ -1486,6 +1486,8 @@ RV-06 验收（按入口）：
 | GET/POST | `/admin/evaluation/runs` 🛡 · GET `/admin/evaluation/runs/{id}` 🛡 | 第三阶段启用（plan 第 9 节问题 26 已定），启用前返回 `404`。用户侧只通过模板版本的 `internal_check` 看到元信息（方案 A）。POST `{kind: "factor_ic"\|"event_study"\|"param_robustness"\|"daily_revalidation", target: {strategy_version_id? , feature_key?}, data_range: {from, to}, params: object}` → `202 {run_id}`；结果中 `metrics` 的每一项都是 `Stat` |
 | GET | `/admin/audit-logs` 🛡 | 审计 |
 
+**§7.9 采集停发告警补充**：`/admin/ingest/status` 仅在心跳为 `ok`、时间不在未来且主实例明确报告停发范围时，新增一条 `mairui.halted`（`critical`，排在同级 `master.*` 之前）。共享停发优先，固定文案为“麦蕊全部采集已暂停（含实时行情、历史日线和例行日线）”。否则按范围显示“麦蕊历史日线采集已暂停”“麦蕊例行日线采集已暂停”或“麦蕊历史日线和例行日线采集已暂停”。解除后的下一次心跳、旧心跳或范围无法确认时不出此告警。该告警不判断原因，不改变 `heartbeat` 或 `/health/ready`。
+
 ### 7.10 元数据与健康
 | 方法 | 路径 | 说明 |
 |---|---|---|

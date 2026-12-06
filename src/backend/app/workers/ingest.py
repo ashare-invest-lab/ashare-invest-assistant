@@ -1,9 +1,9 @@
-"""行情采集 ingest 入口（占位）：``python -m app.workers.ingest``。
+"""行情采集 ingest 入口：``python -m app.workers.ingest``。
 
-占位实现**不发任何外部请求**（不调用麦蕊，不读取 licence），只按契约 v0.2 §7.10 每
-``ingest.yaml`` 的 ``heartbeat.interval_s``（默认 15 秒）写一次 Redis 心跳：
+按契约 §7.10 和 ``ingest.yaml`` 的 ``heartbeat.interval_s``（默认 15 秒）写 Redis 心跳：
 ``SET <heartbeat.key> <json> EX <heartbeat.ttl_s>``，JSON 为
 ``{"ts", "instance_id", "leader", "version", "budget_used_last_minute", "queue_depth"}``。
+可选的 ``mairui_halt`` 只报告当前停发范围（§7.9），不改变心跳健康判定。
 键名可由环境变量 ``INGEST_HEARTBEAT_KEY`` 覆盖（与 /health/ready 读取同一个设置）。
 
 T-A07（plan §2.1B 第 7 点、契约 v0.2.6）：生产与预发**不再使用**全站 ``MAIRUI_LICENCE``，
@@ -97,18 +97,35 @@ def legacy_licence_present(environ: Mapping[str, str] | None = None) -> bool:
     return bool(env.get(LEGACY_LICENCE_ENV, "").strip())
 
 
+def _mairui_halt_scope() -> str | None:
+    """Mirror the shared egress gate first. Never open the markers or infer a cause."""
+    from app.ingest import daily_bars, daily_lists
+
+    if daily_lists.HALT.exists():
+        return "all"
+    history = daily_bars.HALT.exists()
+    routine = daily_bars.ROUTINE_HALT.exists()
+    if history and routine:
+        return "history_and_routine"
+    if history:
+        return "history"
+    return "routine" if routine else None
+
+
 def heartbeat_payload(now: float | None = None) -> str:
-    return json.dumps(
-        {
-            "ts": int(time.time() if now is None else now),
-            "instance_id": INSTANCE_ID,
-            "leader": True,
-            "version": APP_VERSION,
-            "budget_used_last_minute": 0,
-            "queue_depth": {"p0": 0, "p1": 0, "p2": 0},
-        },
-        separators=(",", ":"),
-    )
+    payload: dict[str, object] = {
+        "ts": int(time.time() if now is None else now),
+        "instance_id": INSTANCE_ID,
+        "leader": True,
+        "version": APP_VERSION,
+        "budget_used_last_minute": 0,
+        "queue_depth": {"p0": 0, "p1": 0, "p2": 0},
+    }
+    # Observation is best effort and must never interrupt heartbeat or collection.
+    with suppress(Exception):
+        if scope := _mairui_halt_scope():
+            payload["mairui_halt"] = scope
+    return json.dumps(payload, separators=(",", ":"))
 
 
 def tick_realtime_quotes(
