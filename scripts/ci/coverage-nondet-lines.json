@@ -42,6 +42,17 @@
       },
       "reason": "test_a11_04_concurrent_posts_only_one_201 只在发请求前同步，查重与插入的交错决定 409 来自预查还是 PostgreSQL 部分唯一索引冲突，造成异常处理语句覆盖波动。run 46232088201 执行了这五行，run 46230033835 与 46234745696 均未执行。",
       "review_by": "2026-12-15"
+    },
+    {
+      "path": "src/backend/app/ingest/daily_market_close.py",
+      "lines": [
+        466
+      ],
+      "anchors": {
+        "466": "state = \"window_ended\""
+      },
+      "reason": "tests/backend/unit/test_daily_market_close_pg.py::test_frozen_pool_exceeds_one_batch_without_truncation 在计划仍为 running 时调用 cli.main，CLI 使用 dt.datetime.now(dt.UTC)，用例未断言 report[\"state\"]。北京 22:45（BACKFILL_LATEST_START）至午夜前跑到该用例会执行此行，过午夜则不执行。绿 run 47667073743（8566b0d4，#840）分片约在北京 23:27 至次日 00:02，执行了此行。main f50f251b 相对 8566b0d4 仅修改 docs/api-contract.md，本文件 blob 同为 d17ea9c3。失败 run 47670917065 分片均在北京 00:05 之后，attempt 1 与复用分片 artifact 的 attempt 2 的 executed/missing 集合相同，均未执行此行。三份 coverage.json 的唯一逐行差异是此行，棘轮比较为 35820/41908，基线为 35821/41908。三份 JUnit 中该测试文件的 74 例均通过。",
+      "review_by": "2026-12-21"
     }
   ]
 }
