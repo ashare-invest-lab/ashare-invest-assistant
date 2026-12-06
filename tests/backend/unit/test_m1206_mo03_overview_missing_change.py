@@ -1,4 +1,7 @@
-"""Fictional market overview rows for breadth and turnover regression tests."""
+"""用虚构行情行验证涨跌家数与成交额。
+
+_tally 的行已在内存，时区在读库边界覆盖。日线版本排序也由真 PG 读库用例覆盖。
+"""
 
 # ruff: noqa: S101
 import datetime as dt
@@ -15,6 +18,7 @@ from app.marketdata import daily_snapshot
 from app.schemas.enums import GapReason, MarketSession
 
 AS_OF = dt.datetime(2026, 11, 13, 2, tzinfo=dt.UTC)
+BEIJING = dt.timezone(dt.timedelta(hours=8))
 
 
 def daily_row(
@@ -131,3 +135,66 @@ def test_intraday_turnover_stays_null_without_amount_or_suspension_status(
     tally = market._tally([row], close=False, full_market=full_market, complete=True)
 
     assert tally.turnover is None
+
+
+@pytest.mark.parametrize("close", [False, True], ids=["intraday", "close"])
+@pytest.mark.parametrize("full_market", [False, True], ids=["legacy", "full-market"])
+@pytest.mark.parametrize(
+    ("complete", "expected_turnover"), [(False, None), (True, Decimal(0))],
+    ids=["incomplete", "complete"],
+)
+def test_empty_tally_preserves_breadth_and_turnover(
+    close: bool, full_market: bool, complete: bool, expected_turnover: Decimal | None,
+) -> None:
+    tally = market._tally([], close=close, full_market=full_market, complete=complete)
+
+    assert tally.breadth is None
+    assert tally.turnover == expected_turnover
+    assert (tally.trading, tally.direction_count, tally.suspended) == (0, 0, 0)
+
+
+def test_overview_with_no_daily_rows_reports_no_turnover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    day = AS_OF.date()
+    as_of = dt.datetime.combine(day, dt.time(17, 20), BEIJING)
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = []
+    conn.execute.return_value.scalar_one_or_none.return_value = None
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_: UUID(int=2))
+    monkeypatch.setattr(market, "_stock_rows", lambda *_: [{"code": "999991.SH"}])
+    clock = MarketClock(trade_date=day, session=MarketSession.CLOSED)
+
+    result = market.build_market_overview(conn, UUID(int=1), clock, as_of)
+
+    assert result.breadth is None
+    assert result.turnover_total is None
+
+
+@pytest.mark.parametrize("zone", [dt.UTC, BEIJING], ids=["UTC", "UTC+08"])
+def test_overview_uses_close_at_same_instant_in_both_timezones(
+    monkeypatch: pytest.MonkeyPatch, zone: dt.tzinfo,
+) -> None:
+    day = AS_OF.date()
+    as_of = dt.datetime.combine(day, dt.time(17, 10), BEIJING).astimezone(zone)
+    code = "999991.SH"
+    licence = UUID(int=2)
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = []
+    conn.execute.return_value.scalar_one_or_none.return_value = None
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_: licence)
+    monkeypatch.setattr(market, "_stock_rows", lambda *_: [{"code": code}])
+    read_daily = Mock(return_value=[{**daily_row(code, None, "100"), "trade_date": day}])
+    monkeypatch.setattr(market, "_daily_rows", read_daily)
+    clock = MarketClock(trade_date=day, session=MarketSession.CLOSED)
+
+    result = market.build_market_overview(conn, UUID(int=1), clock, as_of)
+
+    read_daily.assert_called_once_with(
+        conn, (code,), licence, day, as_of, exact_day=True, index_codes=(),
+    )
+    assert result.basis is not None
+    assert result.basis.mode == "close"
+    assert result.turnover_total == "100"
+    assert result.breadth is not None
+    assert result.breadth.missing_change == 1
