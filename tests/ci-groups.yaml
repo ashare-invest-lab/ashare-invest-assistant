@@ -312,3 +312,4 @@ tests:
   - {"file": "tests/backend/unit/test_minute_bars_history_matrix.py", "group": "parallel", "keywords": ["fictional stub upstream", "blocked sockets and injected egress", "offline request estimates"], "unverified": false}
   - {"file": "tests/backend/unit/test_i_b1_1_calendar.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL", "fake egress transport", "fictional calendar years", "no real Mairui"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1206_rt01_change_pct.py", "group": "parallel", "keywords": ["offline TestClient", "synthetic quote fixtures", "no real PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_m1206_mo03_overview_missing_change.py", "group": "parallel", "keywords": ["synthetic market rows", "Mock Connection", "no real PG/Redis/network"], "unverified": false}
