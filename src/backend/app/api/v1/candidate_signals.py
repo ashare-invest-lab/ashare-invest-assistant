@@ -198,7 +198,6 @@ def reason_out(row: Any) -> dict[str, Any]:
         "description",
         "evidence",
         "release_condition",
-        "machine_checkable",
         "status",
         "detected_at",
         "released_at",

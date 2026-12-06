@@ -545,7 +545,7 @@ def test_rv04_rc6_gaps_and_candidate_reasons(
     assert all(gate["gate"] != "gate_risk_plan_violation" for gate in candidate["gate_results"])
     assert candidate["reason_ids"] == [reason["id"]]
     assert reason["code"] == "KEY_DATA_MISSING" and reason["status"] == "active"
-    assert reason["machine_checkable"] is True
+    assert reason["release_condition"]["machine_checkable"] is True
     assert reason["release_condition"]["expr"] == "required_fields_non_null"
     assert reason["evidence"] == candidate["evidence"]
 
