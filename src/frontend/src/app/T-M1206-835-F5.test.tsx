@@ -291,3 +291,122 @@ it('F5 实际心跳计龄延续清证，销毁查询后同码首填从新实体�
   expect(read(client)).toStrictEqual(initial);
   expect(marked(client)).toBe(false);
 });
+
+it.each([
+  ['空集合', []], ['只有别码', [{ ...quote, security_code: other }]],
+] as const)('F5 fix1 缺码 304（%s）保留提交窗口内写入的同码整项，新 200 可清空', async (_label, items) => {
+  const api = serveQuotes([...items]);
+  const { client } = await open();
+  expect(read(client)).toBeNull();
+  await refetch(client, () => { client.setQueryData(key, evidenced); });
+  expect(api.requests.at(-1)).toEqual({ validator: '"f5-1"', status: 304 });
+  expect(read(client)).toStrictEqual(evidenced);
+  api.publish([...items]);
+  await refetch(client);
+  expect(api.requests.at(-1)?.status).toBe(200);
+  expect(read(client)).toBeNull();
+});
+
+it('F5 fix1 另一客户端取得空集合 200 后，甲的缺码 304 保留 SSE 价和缺口', async () => {
+  const api = serveQuotes([empty('no_source')]);
+  const first = await open();
+  act(() => { frame(first.client); });
+  const streamed = read(first.client);
+  expect(streamed?.price).toBe('11.00');
+  api.publish([]);
+  const second = await open();
+  expect(read(second.client)).toBeNull();
+  await refetch(first.client);
+  expect(api.requests.map(r => r.status)).toEqual([200, 200, 304]);
+  expect(read(first.client)).toStrictEqual(streamed);
+});
+
+it.each(['请求前', '提交窗口内'] as const)('F5 fix1 %s清空后，同次 304 的 fetchQuery 和缓存均为 null', async timing => {
+  const api = serveQuotes([evidenced]);
+  const { client } = await open();
+  const query = client.getQueryCache().find<QuoteItem | null>({ queryKey: key, exact: true })!;
+  const fetchQuote = query.options.queryFn;
+  if (typeof fetchQuote !== 'function') throw new Error('缺少个股查询');
+  if (timing === '请求前') act(() => { client.setQueryData(key, null); });
+  const pending = client.fetchQuery({
+    ...query.options, queryKey: key, staleTime: 0,
+    queryFn: async context => {
+      const candidate = await fetchQuote(context);
+      if (timing === '请求前') expect(candidate).toBeNull();
+      else client.setQueryData(key, null);
+      return candidate;
+    },
+  });
+  const joined = client.fetchQuery({ ...query.options, queryKey: key, staleTime: 0 });
+  expect(await Promise.all([pending, joined])).toStrictEqual([null, null]);
+  expect(api.requests.map(r => r.status)).toEqual([200, 304]);
+  expect(read(client)).toBeNull();
+});
+
+it('F5 fix1 原地换客户端后，旧 304 完成时钩子继续订阅新客户端', async () => {
+  const api = serveQuotes([evidenced]);
+  const first = new QueryClient();
+  const second = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
+  const next = { ...quote, price: '22.00' };
+  second.setQueryData(key, next);
+  let active = first;
+  const view = renderHook(() => useQuote(code), {
+    wrapper: ({ children }) => <QueryClientProvider client={active}>{children}</QueryClientProvider>,
+  });
+  await waitFor(() => expect(view.result.current.data).toStrictEqual(evidenced));
+  act(() => { frame(first); });
+  await waitFor(() => expect(view.result.current.data?.price).toBe('11.00'));
+  const streamed = read(first);
+  const query = first.getQueryCache().find({ queryKey: key, exact: true })!;
+  const fetchQuote = query.options.queryFn;
+  if (typeof fetchQuote !== 'function') throw new Error('缺少个股查询');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const received = vi.fn();
+  const delivered = vi.fn();
+  query.setOptions({ ...query.options, queryFn: async context => {
+    const candidate = await fetchQuote(context);
+    received();
+    await gate;
+    delivered();
+    return candidate;
+  } });
+  const pending = first.refetchQueries({ queryKey: key, exact: true });
+  try {
+    await waitFor(() => expect(received).toHaveBeenCalledOnce());
+    expect(api.requests.at(-1)?.status).toBe(304);
+    active = second;
+    view.rerender();
+    expect(view.result.current.data).toStrictEqual(next);
+  } finally {
+    await act(async () => { release(); await pending; });
+  }
+  expect(delivered).toHaveBeenCalledOnce();
+  expect(read(first)).toStrictEqual(streamed);
+  expect(read(second)).toStrictEqual(next);
+  expect(view.result.current.data).toStrictEqual(next);
+  act(() => { frame(second, { price: '23.00' }); });
+  await waitFor(() => expect(view.result.current.data?.price).toBe('23.00'));
+  expect(read(first)).toStrictEqual(streamed);
+});
+
+it('F5 fix1 查询销毁后直接 fetchQuery 首填，保留缺码 304 提交窗口内的同码报价', async () => {
+  const api = serveQuotes([]);
+  const view = await open();
+  const { client } = view;
+  const options = client.getQueryCache().find<QuoteItem | null>({ queryKey: key, exact: true })!.options;
+  const fetchQuote = options.queryFn;
+  if (typeof fetchQuote !== 'function') throw new Error('缺少个股查询');
+  view.unmount();
+  client.removeQueries({ queryKey: key, exact: true });
+  expect(read(client)).toBeUndefined();
+  const result = await client.fetchQuery({ ...options, queryKey: key, queryFn: async context => {
+    const candidate = await fetchQuote(context);
+    expect(candidate).toBeNull();
+    client.setQueryData(key, evidenced);
+    return candidate;
+  } });
+  expect(api.requests.at(-1)).toEqual({ validator: '"f5-1"', status: 304 });
+  expect(read(client)).toStrictEqual(evidenced);
+  expect(result).toStrictEqual(evidenced);
+});

@@ -31,13 +31,14 @@ async function openStock(initial: QuoteItem) {
   server.use(http.get('/api/v1/securities/' + code, () => HttpResponse.json(profile)));
   const api = serveQuotes([initial]);
   const client = makeQueryClient(true);
-  render(<AppProviders client={client}><MemoryRouter initialEntries={['/stocks/' + code]}>
+  const tree = (active: typeof client) => <AppProviders client={active}><MemoryRouter initialEntries={['/stocks/' + code]}>
     <Routes><Route path="/stocks/:code" element={<StockPage />} /></Routes>
-  </MemoryRouter></AppProviders>);
+  </MemoryRouter></AppProviders>;
+  const view = render(tree(client));
   await waitForQueryCommit(client, mk.profile(code));
   await waitForQueryCommit(client, key);
   const head = screen.getByTestId('stock-head');
-  return { client, api, head, read: () => client.getQueryData<QuoteItem>(key)!,
+  return { client, api, head, rerender: (active: typeof client) => view.rerender(tree(active)), read: () => client.getQueryData<QuoteItem>(key)!,
     refetch: () => actOnQueryUpdate(() => client.refetchQueries({ queryKey: key, exact: true }, { throwOnError: true })) };
 }
 
@@ -142,4 +143,70 @@ it('F5 304-2 持证缺行情后页面并呈 SSE 价格、合并截至和 unavail
   expect(h.getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'unavailable');
   expect(h.getByTestId('quote-gap-note')).toHaveTextContent('虚构行情缺口');
   expect(read().gaps).toStrictEqual(baseline.gaps);
+});
+
+it('F5 fix1 较旧报价败选后，页面重渲染仍抑制已清证价格的收盘标签', async () => {
+  const initial = { ...quote, formal_close_at: t };
+  const { client, head, read, rerender } = await openStock(initial);
+  await actOnQueryUpdate(() => frame(client));
+  const streamed = read();
+  expect(within(head).queryByTestId('quote-stale-tag')).toBeNull();
+  await actOnQueryUpdate(() => { client.setQueryData(key, { ...quote, t: '2026-11-02T14:59:59+08:00' }); });
+  expect(read()).toBe(streamed);
+  rerender(client);
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^11\.00$/);
+  expect(within(head).queryByTestId('quote-stale-tag')).toBeNull();
+});
+
+it('F5 fix1 原地更换 Provider 并交付甲的旧 304 后，页面只展示乙的报价和标签', async () => {
+  const initial = { ...quote, formal_close_at: t };
+  const { client, head, read, rerender } = await openStock(initial);
+  await actOnQueryUpdate(() => frame(client));
+  const streamed = read();
+  expect(within(head).queryByTestId('quote-stale-tag')).toBeNull();
+  const second = makeQueryClient(true);
+  const next = { ...quote, price: '22.00' };
+  second.setQueryData(key, next);
+  second.setQueryData(mk.profile(code), client.getQueryData(mk.profile(code)));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = vi.fn();
+  server.use(http.get('/api/v1/quotes', async ({ request }) => {
+    entered(request.headers.get('If-None-Match'));
+    await gate;
+    return new HttpResponse(null, { status: 304 });
+  }));
+  const pending = client.refetchQueries({ queryKey: key, exact: true });
+  const checkSecond = () => {
+    const currentHead = screen.getByTestId('stock-head');
+    expect(currentHead.querySelector('.q-price')).toHaveTextContent(/^22\.00$/);
+    expect(within(currentHead).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
+    expect(second.getQueryData(key)).toStrictEqual(next);
+    expect(read()).toStrictEqual(streamed);
+  };
+  try {
+    await waitFor(() => expect(entered).toHaveBeenCalledWith('"f5-1"'));
+    rerender(second);
+    checkSecond();
+  } finally {
+    release();
+    await actOnQueryUpdate(() => pending);
+  }
+  checkSecond();
+});
+
+it('F5 fix1 原本无证据键的收盘价经次日上午心跳计龄后仍显示收盘标签', async () => {
+  const { client, head, read } = await openStock({ ...quote, data_status: 'fresh' });
+  expect(read().data_status).toBe('fresh');
+  const next = '2026-11-03T10:00:00+08:00';
+  vi.setSystemTime(new Date(next));
+  client.setQueryData(['terminal', 'all'], {
+    server_time: next, session: 'morning', trade_date: '2026-11-03', stale_threshold_s: 30, rows: [],
+  });
+  await actOnQueryUpdate(() => applyStreamEvent(client, {
+    type: 'heartbeat', id: null, data: { at: next },
+  }, Date.parse(next)));
+  expect(read().data_status).toBe('stale');
+  expect(read().t).toBe(t);
+  expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
 });

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo } from 'react';
-import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { hashKey, keepPreviousData, notifyManager, QueryObserver, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryCache, type QueryClient, type QueryKey, type QueryObserverOptions } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
 import { closeEvidenceCleared, forgetClearedEvidence, hasLicenceGap, markNextQuoteWrite } from '../lib/individualQuote';
@@ -58,6 +58,8 @@ function isEmptyMarketQuote(item: QuoteItem) {
 }
 
 function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null, revalidated: boolean) {
+  // F3 §9.2 / 304-5：复用实体缺码时保留提交时的同码缓存；首填缺码才落空。
+  if (revalidated && !incoming) return current ?? null;
   if (revalidated && current === null) return null;
   if (!current || !incoming) return incoming;
   if (hasLicenceGap(current)) {
@@ -84,39 +86,90 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
 }
 
 // 候选自身仍是普通报价。原始 HTTP 实体及响应身份只用于同一查询的最终提交。
-const quoteRequests = new WeakMap<QuoteItem, {
-  client: QueryClient; query: Query; signal: AbortSignal; item: QuoteItem; revalidated: boolean;
-}>();
+interface QuoteRequest {
+  client: QueryClient;
+  query: Query;
+  signal: AbortSignal;
+  item: QuoteItem | null;
+  revalidated: boolean;
+  committed?: QuoteItem | null;
+}
 
-/** 契约 §7.3 /quotes（只读缓存）；按代码取单只证券 */
-export const useQuote = (code: string | undefined) => {
-  const client = useQueryClient();
+const quoteRequests = new WeakMap<QuoteItem, QuoteRequest>();
+
+function quoteCandidate(winner: QuoteItem | null, request: QuoteRequest) {
+  if (!winner) return null;
+  const candidate = { ...winner };
+  quoteRequests.set(candidate, request);
+  return candidate;
+}
+
+// 同一次 HTTP 读取（包括 fetchQuery 去重）共享 Query.promise。用它关联原项，
+// 即使预选结果为 null，也能在正式提交时重比；手动清空及 SSE 写入不会消费请求。
+const quoteFetches = new WeakMap<Promise<unknown>, QuoteRequest>();
+
+function bindQuoteCommit(entry: Query) {
+  if (entry.queryKey.length !== 2 || entry.queryKey[0] !== 'quotes' || typeof entry.queryKey[1] !== 'string') return;
+  const query = entry as Query<QuoteItem | null>;
+  const setData = query.setData.bind(query);
+  query.setData = (data, options) => {
+    const pending = !options?.manual && query.promise && quoteFetches.get(query.promise);
+    if (!pending) return setData(data, options);
+    if (data === null && !pending.signal.aborted) {
+      data = quoteCandidate(mergeQuote(query.state.data, pending.item, pending.revalidated), pending);
+    }
+    const committed = setData(data, options);
+    pending.committed = committed;
+    return committed;
+  };
+  // Query.fetch 默认返回 queryFn 的预选值。直接读取应交付本次提交结果，
+  // 即使成功通知的订阅者紧接着再次修改了缓存。
+  const fetch = query.fetch.bind(query);
+  query.fetch = async (...args) => {
+    const result = fetch(...args);
+    const request = query.promise;
+    const value = await result;
+    const committed = request && quoteFetches.get(request)?.committed;
+    return committed === undefined ? value : committed;
+  };
+}
+
+const observedQuoteCaches = new WeakSet<QueryCache>();
+
+function observeQuoteCommits(cache: QueryCache) {
+  if (observedQuoteCaches.has(cache)) return;
+  observedQuoteCaches.add(cache);
+  cache.findAll({ queryKey: ['quotes'] }).forEach(bindQuoteCommit);
+  // 查询销毁后，直接 fetchQuery 也能先于页面重挂创建同码查询。
+  cache.subscribe(event => {
+    if (event.type === 'added') bindQuoteCommit(event.query);
+  });
+}
+
+function quoteOptions(client: QueryClient, code: string | undefined): QueryObserverOptions<QuoteItem | null> {
   const key = mk.quote(code ?? '');
-  return useQuery<QuoteItem | null>({
+  return {
     queryKey: key,
     queryFn: async ({ client, queryKey, signal }) => {
       const query = client.getQueryCache().find({ queryKey, exact: true });
+      const fetchPromise = query?.promise;
       let revalidated = false;
       const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
         res => { revalidated = res.status === 304; });
       signal.throwIfAborted();
       const item = items.find(row => row.security_code === code) ?? null;
       const current = client.getQueryData<QuoteItem | null>(queryKey);
-      function candidateFor(winner: QuoteItem | null) {
-        if (!item || !query) return null;
-        // 即使暂存 null，最终提交前也可能发生手动写入，仍保留请求原项供仲裁。
-        const candidate = { ...(winner ?? item) };
-        quoteRequests.set(candidate, { client, query, signal, item, revalidated });
-        return candidate;
-      }
+      if (!query) return mergeQuote(current, item, revalidated);
+      const request = { client, query, signal, item, revalidated };
       // 新 200 沿用原有 updater。304 只在最终提交时发布，以免暂时覆盖 SSE。
       if (!revalidated && current !== undefined) {
         client.setQueryData<QuoteItem | null>(queryKey, latest => {
           const winner = mergeQuote(latest, item, false);
-          return winner === latest ? undefined : candidateFor(winner);
+          return winner === latest ? undefined : quoteCandidate(winner, request);
         });
       }
-      return candidateFor(mergeQuote(current, item, revalidated));
+      if (fetchPromise) quoteFetches.set(fetchPromise, request);
+      return quoteCandidate(mergeQuote(current, item, revalidated), request);
     },
     structuralSharing: (previous, incoming) => {
       const current = previous as QuoteItem | null | undefined;
@@ -128,7 +181,9 @@ export const useQuote = (code: string | undefined) => {
       }
       const pending = quoteRequests.get(candidate);
       if (!pending || pending.client !== client || pending.query !== query) {
-        return replaceEqualDeep(current, mergeQuote(current, candidate, false));
+        const winner = mergeQuote(current, candidate, false);
+        if (query && winner === current && closeEvidenceCleared(client, query)) markNextQuoteWrite(client, query);
+        return replaceEqualDeep(current, winner);
       }
       quoteRequests.delete(candidate);
       const winner = pending.signal.aborted ? current : mergeQuote(current, pending.item, pending.revalidated);
@@ -143,8 +198,21 @@ export const useQuote = (code: string | undefined) => {
     },
     enabled: opt(code),
     refetchInterval: QUOTE_POLL_INTERVAL_MS_UNVERIFIED,
-  });
-};
+  };
+}
+
+/** 契约 §7.3 /quotes（只读缓存）；观察者跟随当前客户端及同码查询实例。 */
+export function useQuote(code: string | undefined) {
+  const client = useQueryClient();
+  const options = useMemo(() => client.defaultQueryOptions(quoteOptions(client, code)), [client, code]);
+  const cache = client.getQueryCache();
+  observeQuoteCommits(cache);
+  const query = cache.build(client, options);
+  const observer = useMemo(() => new QueryObserver(client, { ...options, queryKey: query.queryKey }), [client, options, query]);
+  const subscribe = useCallback((notify: () => void) => observer.subscribe(notifyManager.batchCalls(notify)), [observer]);
+  const snapshot = () => observer.getCurrentResult();
+  return observer.trackResult(useSyncExternalStore(subscribe, snapshot, snapshot));
+}
 
 /**
  * v0.2.7 §5.1 adjust_as_of：同一证券、同一复权方式的基准日变了（除权除息后重算），之前缓存的日/周 K 价格口径已不一致，
