@@ -10,7 +10,7 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, and_, func, insert, or_, select, text, update
+from sqlalchemy import Connection, String, and_, cast, func, insert, or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
@@ -110,7 +110,9 @@ def calendar_state(
 ) -> tuple[bool, dt.datetime | None]:
     day = at.astimezone(BJT).date()
     current = conn.execute(
-        select(trading_calendar).where(trading_calendar.c.date == day)
+        select(trading_calendar.c.date, trading_calendar.c.is_open).where(
+            trading_calendar.c.date == day
+        )
     ).one_or_none()
     if current is None:
         lo, hi = conn.execute(
@@ -280,21 +282,75 @@ def add_reason(
     return identifier
 
 
+def _last_until(deadlines: list[dt.datetime | None]) -> dt.datetime | None:
+    """Aggregate a non-empty group. An indefinite blocker has no automatic release."""
+    return None if None in deadlines else max(d for d in deadlines if d is not None)
+
+
+def cooling_matches(user_id: uuid.UUID, at: dt.datetime) -> Any:
+    """Only the owner's restrictions in force at admission AND still in force now."""
+    s, r = signals.c, user_restrictions.c
+    return (
+        select(s.id, r.until)
+        .select_from(signals)
+        .outerjoin(versions, versions.c.id == s.strategy_version_id)
+        .join(user_restrictions, r.user_id == s.user_id)
+        .where(
+            s.user_id == user_id, r.kind == "cooling_off",
+            r.created_at <= s.created_at,
+            or_(r.removed_at.is_(None), and_(r.removed_at > s.created_at, r.removed_at > at)),
+            or_(r.until.is_(None), and_(r.until > s.created_at, r.until > at)),
+            or_(
+                and_(r.target_type == "security", r.target_id == s.security_code),
+                and_(r.target_type == "instance", r.target_id == cast(s.instance_id, String)),
+                and_(r.target_type == "strategy",
+                     r.target_id == cast(versions.c.strategy_id, String)),
+            ),
+        )
+    )
+
+
+def active_cooling(
+    conn: Connection, user_id: uuid.UUID, signal_ids: set[uuid.UUID], at: dt.datetime,
+) -> dict[uuid.UUID, dt.datetime | None]:
+    if not signal_ids:
+        return {}
+    rows = conn.execute(cooling_matches(user_id, at).where(signals.c.id.in_(signal_ids))).all()
+    deadlines: dict[uuid.UUID, list[dt.datetime | None]] = {}
+    for row in rows:
+        deadlines.setdefault(row.id, []).append(row.until)
+    return {sid: _last_until(items) for sid, items in deadlines.items()}
+
+
+def _refresh_cooling_deadline(conn: Connection, reason: Any, until: dt.datetime | None) -> None:
+    release = reason.release_condition or {}
+    stamp = until.isoformat() if until is not None else None
+    if release.get("at") != stamp:
+        conn.execute(update(reasons).where(
+            reasons.c.id == reason.id, reasons.c.user_id == reason.user_id,
+            reasons.c.status == "active",
+        ).values(release_condition={**release, "at": stamp}, next_check_at=until))
+
+
 def release_due_schedule_reasons(
     conn: Connection,
     *,
     user_id: uuid.UUID,
     at: dt.datetime,
+    cooling_ids: list[uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
     """Apply the existing schedule check to due time-based reasons."""
+    active = (reasons.c.user_id == user_id) & (reasons.c.status == "active")
+    if cooling_ids is not None:
+        active &= reasons.c.signal_id.in_(cooling_ids) & (reasons.c.code == "COOLING_OFF")
     candidate_signal_ids = {
         row.signal_id
         for row in conn.execute(
-            select(reasons.c.signal_id).where(
-                reasons.c.user_id == user_id, reasons.c.status == "active"
-            )
+            select(reasons.c.signal_id).where(active)
         ).all()
     }
+    if not candidate_signal_ids:
+        return []
     candidate_rows = (
         conn.execute(
             select(signals)
@@ -308,14 +364,21 @@ def release_due_schedule_reasons(
     candidate_by_id = {row.id: row for row in candidate_rows}
     rows = conn.execute(
         select(reasons)
-        .where(reasons.c.user_id == user_id, reasons.c.status == "active")
+        .where(active, reasons.c.signal_id.in_(candidate_signal_ids))
         .order_by(reasons.c.id)
         .with_for_update()
     ).all()
+    cooling = active_cooling(conn, user_id, {
+        row.signal_id for row in rows if getattr(row, "code", None) == "COOLING_OFF"
+    }, at)
     released: list[uuid.UUID] = []
     for reason in rows:
         release = reason.release_condition or {}
         if release.get("kind") != "time" or "schedule" not in (release.get("check_on") or []):
+            continue
+        if reason.signal_id in cooling and reason.code == "COOLING_OFF":
+            # Older active reasons may have saved only the first matching deadline.
+            _refresh_cooling_deadline(conn, reason, cooling[reason.signal_id])
             continue
         due = release.get("at")
         if not due:
@@ -356,7 +419,7 @@ def release_due_schedule_reasons(
             )
         ).first():
             signal = candidate_by_id.get(reason.signal_id)
-            if signal is not None:
+            if signal is not None and signal.state == "blocked":
                 transition(conn, signal, "released", "reason_released", at)
     return released
 
@@ -496,6 +559,7 @@ def recheck_restriction(
     remaining: list[uuid.UUID] = []
     gaps: list[dict[str, Any]] = []
     released_signal_ids: set[uuid.UUID] = set()
+    cooling = active_cooling(conn, user_id, candidate_ids, at) if code == "COOLING_OFF" else {}
     for reason in reason_rows:
         reason_id = reason.id
         candidate = candidate_by_id.get(reason.signal_id)
@@ -522,7 +586,11 @@ def recheck_restriction(
             continue
         if not matches_target(candidate):
             continue
-        if covered_by_other_restriction(candidate):
+        if candidate.id in cooling:
+            _refresh_cooling_deadline(conn, reason, cooling[candidate.id])
+            remaining.append(reason_id)
+            continue
+        if code != "COOLING_OFF" and covered_by_other_restriction(candidate):
             remaining.append(reason_id)
             continue
         evidence = {
@@ -829,6 +897,7 @@ def write_candidate(
                     "risk_details": [d.model_dump(mode="json") for d in details],
                 }
             )
+        cooling_until: list[dt.datetime | None] = []
         for restriction in locked.execute(
             select(user_restrictions).where(
                 user_restrictions.c.user_id == user_id,
@@ -855,12 +924,18 @@ def write_candidate(
         ):
             if restriction.until is not None and restriction.until <= content.created_at:
                 continue
-            code = {"blocklist": "BLOCKLISTED", "mute": "USER_MUTED", "cooling_off": "COOLING_OFF"}[
-                restriction.kind
-            ]
+            code = RESTRICTION_REASON_CODES[restriction.kind]
+            if code == "COOLING_OFF":
+                cooling_until.append(restriction.until)
+                continue
             blockers.append(
                 {"code": code, "release_condition": condition(code, at=restriction.until)}
             )
+        if cooling_until:
+            blockers.append({
+                "code": "COOLING_OFF",
+                "release_condition": condition("COOLING_OFF", at=_last_until(cooling_until)),
+            })
         plans = (
             locked.execute(
                 select(plan_versions.c.action)

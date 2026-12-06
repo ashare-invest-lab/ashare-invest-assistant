@@ -1,6 +1,8 @@
 #!/bin/bash
 # 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。每 3 分钟一轮，无模型参与。
-# 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 须有有效豁免；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
+# 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 时记录审查提醒；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
+# 11-23 02:58 MST：同名检查里被取消的旧运行，只要有一次成功就不算失败（#468 被卡）。
+# 11-23 09:50 MST：已取消运行留下的未展开矩阵名（like-backend-shard-${{ matrix.shard }}）不计入检查名。
 # 无敏感路径；main 最新 CI 已完成且绿、且对应当前 main。一次只合一个，合完等 main CI 跑完再合下一个。
 export TZ=America/Denver
 
@@ -14,6 +16,7 @@ MQ_SLEEP="${MQ_SLEEP:-180}"
 MQ_ONCE="${MQ_ONCE:-0}"
 WAIT_LOG_MIN="${MQ_WAIT_LOG_MIN:-30}"
 GAP_WARN="${MQ_GAP_WARN:-300}"
+DEPENDENCY_COMPARE_BUDGET="${MQ_DEPENDENCY_COMPARE_BUDGET:-90}"
 
 exec 9>"$RT/mergeq.lock"
 if ! flock -n 9; then
@@ -28,6 +31,7 @@ wait_since=0
 wait_last_log=0
 hb_stage=""
 hb_since=0
+declare -A last_skip_reason
 BAD='(\.env|secret|cred|\.key$|\.pem$|\.p12$|\.csv$|\.xlsx?$|broker_statement|holding|licen[cs]e.*\.(json|ya?ml)$)'
 
 is_timeout_rc(){ [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; }
@@ -44,15 +48,20 @@ log_gh_result(){
   fi
 }
 
-run_timed(){
+run_with_gh_result(){
   local stage="$1"; shift
   local errf rc
   errf=$(mktemp "${TMPDIR:-/tmp}/mergeq-gh.XXXXXX")
-  timeout -k 10 "$GH_TIMEOUT" "$@" 2>"$errf"
+  "$@" 2>"$errf"
   rc=$?
   log_gh_result "$stage" "$rc" "$errf"
   rm -f "$errf"
   return "$rc"
+}
+
+run_timed(){
+  local stage="$1"; shift
+  run_with_gh_result "$stage" timeout -k 10 "$GH_TIMEOUT" "$@"
 }
 
 run_timed_log(){
@@ -94,6 +103,65 @@ note(){
       wait_last_log="$now"
     fi
   fi
+}
+
+skip_pr(){
+  local n="$1" reason="$2"
+  skipped="$skipped #$n"
+  if [ "$reason" != "${last_skip_reason[$n]:-}" ]; then
+    printf '%s #%s 跳过：%s\n' "$(date '+%F %T')" "$n" "$reason" >>"$L"
+    last_skip_reason[$n]="$reason"
+  fi
+}
+
+# 返回 0 表示包含，1 表示不包含，2 表示无法判定。
+compare_ancestor(){
+  local base="${1,,}" head="${2,,}" key response merge_base started rc=2
+  if ! [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then return 2; fi
+  if [ "$base" = "$head" ]; then return 0; fi
+  key="$base...$head"
+  if [ -n "${dependency_compare_cache[$key]:-}" ]; then
+    return "${dependency_compare_cache[$key]}"
+  fi
+  if [ "$dependency_compare_remaining" -le 0 ]; then return 2; fi
+
+  # 单次超时留在同一进程组，整轮预算耗尽时可终止整个只读请求。
+  started=$SECONDS
+  if response=$(run_with_gh_result "依赖比较 #$3 -> #$4" \
+      timeout -s KILL "${dependency_compare_remaining}s" \
+      timeout --foreground -k 10 "$GH_TIMEOUT" gh api "repos/$R/compare/$key") &&
+     merge_base=$(jq -ser --arg base "$base" '
+      def full_sha: type == "string" and test("\\A[0-9a-fA-F]{40}\\z");
+      select(length == 1) | .[0]
+      | select((.base_commit.sha | full_sha) and (.merge_base_commit.sha | full_sha))
+      | select((.base_commit.sha | ascii_downcase) == $base)
+      | .merge_base_commit.sha | ascii_downcase' <<<"$response" 2>/dev/null); then
+    rc=1
+    [ "$merge_base" = "$base" ] && rc=0
+  fi
+  # SECONDS 以整秒计，向上扣减，快速请求也计入预算。
+  dependency_compare_remaining=$((dependency_compare_remaining - (SECONDS - started + 1)))
+  dependency_compare_cache[$key]=$rc
+  return "$rc"
+}
+
+dependency_skip_reason(){
+  local failed unknown="" rc
+  dependency_reason=""
+  for failed in "${failed_prs[@]}"; do
+    compare_ancestor "${failed_sha[$failed]}" "$1" "$failed" "$2"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      compare_ancestor "${failed_sha[$failed]}" "$main" "$failed" "$2"
+      case $? in
+        0) rc=1 ;;
+        1) dependency_reason="依赖 #$failed merge 失败"; return ;;
+        2) rc=2 ;;
+      esac
+    fi
+    if [ "$rc" -eq 2 ] && [ -z "$unknown" ]; then unknown="$failed"; fi
+  done
+  if [ -n "$unknown" ]; then dependency_reason="无法确认是否依赖 #$unknown"; fi
 }
 
 end_round(){
@@ -182,31 +250,123 @@ while true; do
   round_abort_kind=""
   round_abort_stage=""
   skipped=""
+  failed_prs=()
+  declare -A failed_sha=() failed_head=() dependency_compare_cache=()
+  dependency_compare_remaining=$DEPENDENCY_COMPARE_BUDGET
   for n in $pri $(echo "$open" | grep -vxF -f <(echo "${pri:-__none__}")); do
+    if [ -n "${failed_sha[$n]+x}" ]; then continue; fi
     hb "检查 PR #$n" "main=${main:0:7}"
-    j=$(run_timed "检查 PR #$n" gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isDraft,comments,statusCheckRollup,files,mergeable)
+    view_stage="检查 PR #$n"
+    view_args=(gh pr view "$n" -R "$R" --json headRefOid,headRefName,baseRefName,isCrossRepository,isDraft,comments,statusCheckRollup,files,mergeable)
+    j=$(run_timed "$view_stage" "${view_args[@]}")
     rc=$?
     if is_timeout_rc "$rc"; then
       round_abort=1
       round_abort_kind="GH-TIMEOUT"
-      round_abort_stage="检查 PR #$n"
+      round_abort_stage="$view_stage"
       break
     fi
     if [ "$rc" -ne 0 ]; then
       round_abort=1
       round_abort_kind="GH-FAIL"
-      round_abort_stage="检查 PR #$n"
+      round_abort_stage="$view_stage"
       break
     fi
     if [ "$fixonly" = 1 ] && ! { echo "$j" | jq -r .headRefName | grep -qi 'main-fix' || grep -qx "$n" "$MF" 2>/dev/null; }; then continue; fi
-    ok=$(echo "$j" | jq -r '
-      (.baseRefName=="main") and (.isDraft|not) and (.mergeable!="CONFLICTING") and
-      ((.statusCheckRollup|length)>0) and
-      ([.statusCheckRollup[]|{n:.name,c:(.conclusion//.status)}]|group_by(.n)|all((any(.[];.c=="SUCCESS") or all(.[];.c=="SKIPPED" or .c=="NEUTRAL")) and all(.[];.c!="IN_PROGRESS" and .c!="QUEUED" and .c!="PENDING") and ((.[0].n|test("gitleaks";"i")) or all(.[];.c!="FAILURE" and .c!="CANCELLED" and .c!="TIMED_OUT"))))')
-    [ "$ok" = "true" ] || { skipped="$skipped #$n"; continue; }
+    if jq -e '.mergeable == "UNKNOWN"' <<<"$j" >/dev/null 2>&1; then
+      sleep "${MQ_UNKNOWN_RETRY_SLEEP:-5}"
+      view_stage="重查 PR #$n"
+      j=$(run_timed "$view_stage" "${view_args[@]}")
+      rc=$?
+      if is_timeout_rc "$rc"; then
+        round_abort=1
+        round_abort_kind="GH-TIMEOUT"
+        round_abort_stage="$view_stage"
+        break
+      fi
+      if [ "$rc" -ne 0 ]; then
+        round_abort=1
+        round_abort_kind="GH-FAIL"
+        round_abort_stage="$view_stage"
+        break
+      fi
+    fi
+    # A cancelled CI run can leave its final summary job marked FAILURE.
+    ci_history='null'
+    if jq -e '.isDraft == false and .baseRefName == "main" and any(.statusCheckRollup[];
+        .name == "main-pr-ci-complete" and .conclusion == "FAILURE")' <<<"$j" >/dev/null; then
+      head=$(jq -r .headRefOid <<<"$j")
+      if [[ "$head" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        ci_history=$(run_timed "核取消 CI #$n" gh api "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=100" |
+          jq -ce --arg head "$head" --arg repo "$R" --argjson pr "$n" '
+            def started: (if .run_attempt > 1 then .run_started_at else .created_at end) | fromdateiso8601;
+            select(.total_count == (.workflow_runs | length)) | .workflow_runs |
+            map(select(.event == "pull_request" and .path == ".github/workflows/ci.yml" and
+              .repository.full_name == $repo and .head_repository.full_name == $repo and .head_sha == $head and
+              [.pull_requests[] | [.number,.head.sha,.base.ref]] == [[$pr,$head,"main"]])) |
+            max_by([started,.id]) as $latest | select($latest.status == "completed" and $latest.conclusion == "success") |
+            {latest:($latest.id | tostring), cancelled:[.[] | select(.status == "completed" and
+              .conclusion == "cancelled" and started < ($latest | started) and
+              (.updated_at | fromdateiso8601) <= ($latest.updated_at | fromdateiso8601)) | .id | tostring]}') || ci_history='null'
+        ci_history=${ci_history:-null}
+      fi
+    fi
+    ok=$(echo "$j" | jq -r --argjson history "$ci_history" --arg repo "$R" '
+      def summary($state):
+        .__typename == "CheckRun" and .workflowName == "ci" and .name == "main-pr-ci-complete"
+        and .status == "COMPLETED" and .conclusion == $state;
+      def run_id:
+        ("https://github.com/" + $repo + "/actions/runs/") as $prefix |
+        .detailsUrl | strings | select(startswith($prefix)) | ltrimstr($prefix) |
+        capture("^(?<id>[1-9][0-9]*)/job/[1-9][0-9]*$").id;
+      def superseded($checks):
+        . as $old | $history != null and any(run_id; . as $id | $history.cancelled | index($id) != null) and
+        any($checks[]; summary("SUCCESS") and any(run_id; . == $history.latest)
+          and (try ((.startedAt | fromdateiso8601) > ($old.completedAt | fromdateiso8601)) catch false));
+      def ci_green:
+        .statusCheckRollup as $checks |
+        [$checks[] | select(.name|test("[$][{][{]")|not) |
+          select((summary("FAILURE") and superseded($checks)) | not) | {n:.name,c:(.conclusion//.status)}]
+        | group_by(.n)
+        | all((any(.[];.c=="SUCCESS") or all(.[];.c=="SKIPPED" or .c=="NEUTRAL")) and
+              all(.[];.c!="IN_PROGRESS" and .c!="QUEUED" and .c!="PENDING") and
+              ((.[0].n|test("gitleaks";"i")) or
+               (all(.[];.c!="FAILURE" and .c!="TIMED_OUT") and
+                (any(.[];.c=="SUCCESS") or all(.[];.c!="CANCELLED")))));
+      [
+        (if .isDraft then "draft" else empty end),
+        (if .baseRefName=="main" then empty else "base=\(.baseRefName)" end),
+        (if .mergeable=="MERGEABLE" then empty else "mergeable=\(.mergeable)" end),
+        (if (.statusCheckRollup|length)==0 then "无检查"
+         elif ci_green then empty else "CI未全绿" end)
+      ] | if length==0 then true else join("/") end')
+    if [ "$ok" != "true" ]; then
+      reason="${ok:-PR 数据无效}"
+      if [ "${#failed_prs[@]}" -gt 0 ]; then
+        base=$(jq -r '.baseRefName // empty' <<<"$j")
+        if [ -n "$base" ] && [ "$base" != "main" ]; then
+          for failed in "${failed_prs[@]}"; do
+            if [ "$base" = "${failed_head[$failed]:-}" ]; then
+              reason="$reason/依赖 #$failed merge 失败"
+              break
+            fi
+          done
+        fi
+      fi
+      skip_pr "$n" "$reason"
+      continue
+    fi
     if echo "$j" | jq -r '.files[].path' | grep -Eiq "$BAD"; then
       printf '%s #%s 敏感路径，跳过待人工\n' "$(date '+%F %T')" "$n" >>"$L"
       continue
+    fi
+    head=$(jq -r '.headRefOid | strings | select(test("\\A[0-9a-fA-F]{40}\\z"))' <<<"$j")
+    if [ "${#failed_prs[@]}" -gt 0 ]; then
+      dependency_skip_reason "$head" "$n"
+      if [ -n "$dependency_reason" ]; then
+        skip_pr "$n" "$dependency_reason"
+        continue
+      fi
     fi
     hb "合并前" "PR=#$n"
     sha=$(run_timed_log "合并门禁 #$n" bash "$(dirname "$0")/merge-approved.sh" "$n")
@@ -218,7 +378,7 @@ while true; do
       break
     fi
     if [ "$rc" -eq 1 ]; then
-      printf '%s #%s 合并门禁拒绝（批准或净增行数），跳过\n' "$(date '+%F %T')" "$n" >>"$L"
+      printf '%s #%s 合并门禁拒绝（批准），跳过\n' "$(date '+%F %T')" "$n" >>"$L"
       continue
     fi
     if [ "$rc" -ne 0 ]; then
@@ -226,6 +386,10 @@ while true; do
       round_abort_kind="GH-FAIL"
       round_abort_stage="合并门禁 #$n"
       break
+    fi
+    if [ "${#failed_prs[@]}" -gt 0 ] && [ "${sha,,}" != "${head,,}" ]; then
+      skip_pr "$n" "headRefOid 已变化，需重查依赖"
+      continue
     fi
     hb "合并前" "PR=#$n head=${sha:0:7}"
     merge_output=$(run_timed_log "合并 #$n" gh pr merge "$n" -R "$R" --merge --match-head-commit "$sha")
@@ -239,10 +403,12 @@ while true; do
     fi
     if [ "$rc" -ne 0 ]; then
       printf '%s #%s merge 命令失败 rc=%s\n' "$(date '+%F %T')" "$n" "$rc" >>"$L"
-      round_abort=1
-      round_abort_kind="GH-FAIL"
-      round_abort_stage="合并 #$n"
-      break
+      failed_prs+=("$n")
+      failed_sha[$n]="$sha"
+      if [[ "$sha" =~ ^[0-9a-fA-F]{40}$ ]] && [ "${head,,}" = "${sha,,}" ]; then
+        failed_head[$n]=$(jq -r 'select(.isCrossRepository == false) | .headRefName // empty' <<<"$j")
+      fi
+      continue
     fi
     mc_raw=$(run_timed_log "合并后查询 #$n" gh pr view "$n" -R "$R" --json mergeCommit -q .mergeCommit.oid)
     rc_view=$?

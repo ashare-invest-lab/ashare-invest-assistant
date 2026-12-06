@@ -67,7 +67,6 @@ def analyze(
     issues: list[str] = []
     evaluations: list[dict[str, Any]] = []
     bindings: list[dict[str, Any]] = []
-    owned_state: tuple[str, uuid.UUID | None] | None = None
     instances = conn.execute(
         select(strategy_instances)
         .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
@@ -75,6 +74,16 @@ def analyze(
     ).all()
     if not instances:
         issues.append("active_instances_missing")
+    owned_ready = False
+    owned_snapshot_id = None
+    if settings.daily_bars_source != "off":
+        owned_ready, ready_issues = daily_bars_ready(conn, owner, date)
+        if owned_ready:
+            owned_snapshot_id, build_issues = build_owned_snapshot(conn, owner, date)
+            issues.extend(ready_issues)
+            issues.extend(build_issues)
+        elif not instances:
+            issues.append("daily_bars_not_ready")
     for instance in instances:
         if instance.account_id != account_id:
             continue
@@ -122,24 +131,14 @@ def analyze(
                 (s for s in sources if (s.items or {}).get("schema_version") == VERSION), None
             )
         else:
-            if owned_state is None:
-                ready, ready_issues = daily_bars_ready(conn, owner, date)
-                if not ready:
-                    owned_state = ("not_ready", None)
-                else:
-                    snap_id, build_issues = build_owned_snapshot(conn, owner, date)
-                    issues.extend(ready_issues)
-                    issues.extend(build_issues)
-                    owned_state = ("ready", snap_id)
-            if owned_state[0] == "not_ready":
+            if not owned_ready:
                 issues.append("daily_bars_not_ready")
                 continue
-            snap_id = owned_state[1]
-            if snap_id is None:
+            if owned_snapshot_id is None:
                 issues.append("owned_source_or_card_missing")
                 continue
             source = conn.execute(
-                select(data_snapshots).where(data_snapshots.c.id == snap_id)
+                select(data_snapshots).where(data_snapshots.c.id == owned_snapshot_id)
             ).one()
         card = conn.execute(
             select(strategy_card_versions.c.fields).where(
@@ -266,7 +265,16 @@ def analyze(
         "bindings": bindings,
         "suggestion_ids": [entry["suggestion"]["id"] for entry in archives],
         "engine_policy_id": str(policy.id) if policy else None,
+        "owned_snapshot_id": str(owned_snapshot_id) if owned_snapshot_id is not None else None,
     }
+
+
+def _phase_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _session_date(instant: dt.datetime) -> dt.date:
+    return instant.astimezone(BEIJING).date()
 
 
 def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None = None) -> int:
@@ -275,10 +283,12 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
     from app.workers.jobs import _engine
 
     date = dt.date.fromisoformat(trade_date)
+    if phase not in (ANALYZE, REPORT):
+        raise ValueError("unknown_daily_phase")
     engine = _engine(settings)
     # Session lock survives per-user commits; duplicate consumers never overlap.
     with engine.connect() as conn:
-        lock = "tb76:" + phase + ":" + trade_date
+        lock = "tb76:" + phase + ":" + date.isoformat()
         locked = conn.execute(
             text("SELECT pg_try_advisory_lock(hashtextextended(:key,76))"), {"key": lock}
         ).scalar_one()
@@ -287,6 +297,26 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             return 0
         run_id = uuid.uuid4()
         try:
+            # Membership, positions and strategy configuration are live views.
+            # A delayed delivery must never reconstruct yesterday from today's views.
+            start = _phase_now()
+            today = _session_date(start)
+            if date > today:
+                return 0
+            if date < today:
+                # Retire only running jobs in this date, phase and owner scope.
+                conn.execute(
+                    update(pipeline_runs)
+                    .where(
+                        pipeline_runs.c.step.in_(("tb76." + phase, "tb76.intent." + phase)),
+                        pipeline_runs.c.run_date == date,
+                        pipeline_runs.c.status == "running",
+                        pipeline_runs.c.stats["user_id"].astext == user_id,
+                    )
+                    .values(status="skipped", finished_at=start, error="daily_date_expired")
+                )
+                conn.commit()
+                return 0
             if not covered(conn, date):
                 conn.commit()
                 return 0
@@ -298,7 +328,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     pipeline_runs.c.status == "running",
                     pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
                 )
-                .values(status="skipped", finished_at=dt.datetime.now(dt.UTC))
+                .values(status="skipped", finished_at=start)
             )
             conn.execute(
                 insert(pipeline_runs).values(
@@ -307,6 +337,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     run_date=date,
                     step="tb76." + phase,
                     status="running",
+                    started_at=start,
                     stats={"user_id": user_id},
                 )
             )
@@ -324,24 +355,36 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             policy = latest_policy(conn)
             conn.commit()
             outcomes: dict[str, Any] = {}
+            expired = False
             for owner in owners:
-                with conn.begin():
+                now = _phase_now()
+                if _session_date(now) != date:
+                    expired = True
+                    break
+                with conn.begin() as tx:
                     if phase == ANALYZE:
-                        outcomes[str(owner.id)] = analyze(
-                            conn, settings, owner.id, date, owner.role, policy
-                        )
-                    elif phase == REPORT:
-                        outcomes[str(owner.id)] = {
-                            "report_id": str(build(conn, owner.id, date, dt.datetime.now(dt.UTC)))
-                        }
+                        outcome = analyze(conn, settings, owner.id, date, owner.role, policy)
                     else:
-                        raise ValueError("unknown_daily_phase")
+                        report_id = build(
+                            conn, owner.id, date, now,
+                            roster_root=getattr(settings, "master_snapshot_path", None),
+                        )
+                        outcome = {"report_id": str(report_id)}
+                    # Waiting for the owner's lock can carry a query past midnight.
+                    if _session_date(_phase_now()) != date:
+                        tx.rollback()
+                        expired = True
+                        break
+                outcomes[str(owner.id)] = outcome
+            status = "skipped" if expired and not outcomes else "partial"
+            reason = "daily_date_expired" if expired else None
             conn.execute(
                 update(pipeline_runs)
                 .where(pipeline_runs.c.id == run_id)
                 .values(
-                    status="partial",
-                    finished_at=dt.datetime.now(dt.UTC),
+                    status=status,
+                    finished_at=_phase_now(),
+                    error=reason,
                     stats=json.loads(canonical({"users": outcomes, "user_id": user_id})),
                 )
             )
@@ -353,7 +396,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     pipeline_runs.c.status == "running",
                     pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
                 )
-                .values(status="partial", finished_at=dt.datetime.now(dt.UTC))
+                .values(status=status, finished_at=_phase_now(), error=reason)
             )
             conn.commit()
             return len(outcomes)
@@ -362,9 +405,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             conn.execute(
                 update(pipeline_runs)
                 .where(pipeline_runs.c.id == run_id)
-                .values(
-                    status="failed", finished_at=dt.datetime.now(dt.UTC), error=type(exc).__name__
-                )
+                .values(status="failed", finished_at=_phase_now(), error=type(exc).__name__)
             )
             conn.commit()
             raise
@@ -386,7 +427,7 @@ def report_task(settings: Settings, trade_date: str, user_id: str | None = None)
 def recover_task(settings: Settings, user_id: str | None = None) -> int:
     from app.workers.jobs import _engine, _push, _redis
 
-    cutoff = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+    cutoff = _phase_now() - dt.timedelta(hours=1)
     with _engine(settings).connect() as conn:
         rows = conn.execute(
             select(
@@ -406,6 +447,7 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
                 ),
                 pipeline_runs.c.status == "running",
                 pipeline_runs.c.started_at < cutoff,
+                pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
             )
             .distinct()
         ).all()
@@ -413,18 +455,22 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
     try:
         count = 0
         for row in rows:
+            task = row.step.removeprefix("tb76.").removeprefix("intent.")
+            owner = (row.stats or {}).get("user_id")
+            today = _session_date(_phase_now())
+            if row.run_date != today:
+                if row.run_date < today:
+                    # Retire under the same phase lock without publishing a recovery job.
+                    phase(settings, task, str(row.run_date), owner)
+                continue
             key = "tb76:recover:" + str(row.id)
             if redis.set(key, 1, nx=True, ex=3600):
                 _push(
                     redis,
-                    row.step.removeprefix("tb76.").removeprefix("intent."),
+                    task,
                     {
                         "trade_date": str(row.run_date),
-                        **(
-                            {"user_id": row.stats["user_id"]}
-                            if (row.stats or {}).get("user_id")
-                            else {}
-                        ),
+                        **({"user_id": owner} if owner else {}),
                     },
                 )
                 count += 1

@@ -82,10 +82,13 @@ class World:
         self.previous = Mock(return_value=BASE_DAY)
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
+        self.quote_cutoffs: list[dt.datetime | None] = []
 
     def read_quotes(
-        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *,
+        stale_threshold_s: int, as_of: dt.datetime | None = None,
     ) -> QuotesResponse:
+        self.quote_cutoffs.append(as_of)
         return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
@@ -202,6 +205,28 @@ def test_contract_pnl_day(
         assert transfer_close.compare(base_close)
 
 
+def test_post_close_marks_follow_the_valued_holdings(world: World) -> None:
+    world.quotes[WATCHED] = world.quotes[WATCHED].model_copy(update={"post_close_snapshot": True})
+    account = world.terminal().account
+    assert account and account.post_close_snapshot_holdings == 0
+
+    world.quotes[HELD] = world.quotes[HELD].model_copy(update={"post_close_snapshot": True})
+    watched = world.terminal("watchlist")
+    assert [row.security_code for row in watched.rows] == [WATCHED]
+    assert watched.account and watched.account.post_close_snapshot_holdings == 1
+    assert watched.account.total_assets == "2100"
+
+    world.acc.cash = None
+    unknown = world.terminal("holdings").account
+    assert unknown and unknown.total_assets is None and unknown.post_close_snapshot_holdings == 1
+    world.quotes[HELD].price = None  # Falls back to the broker holding's reference.
+    fallback = world.terminal().account
+    assert fallback and fallback.post_close_snapshot_holdings == 0
+    world.acc.positions_verified = False
+    unverified = world.terminal().account
+    assert unverified and unverified.post_close_snapshot_holdings is None
+
+
 def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -> None:
     base_closes = world.closes.pop(BASE_DAY)
     missing = world.terminal("watchlist")
@@ -275,7 +300,7 @@ def test_missing_input_short_circuits(
         assert world.conn.begin_nested.return_value.__exit__.call_args.args[0] is ProgrammingError
     assert world.previous.call_count == int(queries >= 1)
     assert world.licence.call_count == int(queries >= 2)
-    assert len(world.selects["app.broker_position_snapshots"]) == 1 + int(queries >= 3)
+    assert len(world.selects.get("app.broker_position_snapshots", [])) == int(queries >= 3)
     assert len(world.selects.get("app.account_events", [])) == int(queries >= 4)
 
 
@@ -378,6 +403,7 @@ def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPa
     )
     assert partial.data_status is DataStatus.PARTIAL
     assert [item.key for item in partial.gaps] == ["alerts"]
+    assert world.quote_cutoffs == [None, NOW, NOW]
 
 
 @pytest.mark.parametrize("close", [Decimal(10), None])
@@ -388,9 +414,9 @@ def test_base_total_queries_owner_visible_close(world: World, close: Decimal | N
     assert result == (Decimal(2000) if close else None)
     snapshot = world.sql("app.broker_position_snapshots")
     assert f"account_id = '{ACCOUNT.hex}' AND app.import_batches.status = 'committed'" in snapshot
-    snapshot_day = "CAST(timezone('Asia/Shanghai', coalesce(as_of, created_at)) AS DATE)"
+    snapshot_day = "CAST(timezone('Asia/Shanghai', as_of) AS DATE)"
     assert f"{snapshot_day} = '{BASE_DAY}'" in snapshot
-    assert "ORDER BY version_no DESC\n LIMIT 1" in snapshot
+    assert "ORDER BY as_of DESC, version_no DESC\n LIMIT 1" in snapshot
     assert f"snapshot_id = '{SNAPSHOT.hex}'" in world.sql("app.broker_position_snapshot_items")
     where = world.sql("market.daily_bars").split("WHERE ", 1)[1]
     assert set(where.split(" AND ")) == {
@@ -400,7 +426,9 @@ def test_base_total_queries_owner_visible_close(world: World, close: Decimal | N
         "source = 'mairui'",
         f"source_licence_id = '{LICENCE.hex}'",
         "is_suspended IS false",
-        f"fetched_at >= '{BASE_DAY} 15:00:00+08:00'",
+        "close > 0",
+        "close < Infinity",
+        "fetched_at >= ((trade_date + '17:10:00') AT TIME ZONE 'Asia/Shanghai')",
         f"fetched_at <= '{NOW}'",
         *(f"{field} IS NOT NULL" for field in ("open", "high", "low", "close")),
     }

@@ -211,10 +211,14 @@ jobs:
           cache-dependency-path: src/frontend/pnpm-lock.yaml
       - name: 准备 P2N10 桌面原例的锁定依赖与 Chromium
         working-directory: src/frontend
+        timeout-minutes: 10
         run: |
           set -euo pipefail
-          pnpm install --frozen-lockfile
-          pnpm exec playwright install --with-deps chromium
+          timeout --kill-after=10s 120s pnpm install --frozen-lockfile
+          echo "Installing Chromium system dependencies"
+          bash ../../scripts/ci/install_chromium_deps.sh
+          echo "Installing Chromium from the locked Playwright package"
+          timeout --kill-after=10s 180s pnpm exec playwright install chromium
           # Original tests resolve Vite and Playwright from the repository root.
           test ! -e ../../node_modules && test ! -L ../../node_modules
           ln -s src/frontend/node_modules ../../node_modules
@@ -703,6 +707,18 @@ jobs:
           load: true
           tags: aia-frontend:ci
           provenance: false
+      # G-OPS-CHECKDIST-CI：取镜像里实际要发布的 dist，用 check-dist.mjs 查示例/MSW/分钟线夹具标记，命中即失败。
+      # 只用 node 内置模块，不重新构建、不装依赖，不新增 job。
+      - name: check:dist（镜像内生产包）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cid=""
+          trap 'if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null || true; fi' EXIT
+          cid=$(docker create aia-frontend:ci)
+          test -n "$cid"
+          docker cp "$cid":/usr/share/nginx/html "$RUNNER_TEMP/frontend-dist"
+          node src/frontend/scripts/check-dist.mjs "$RUNNER_TEMP/frontend-dist"
       - name: SPA / 深链 / 静态资源 / /api 未登录
         shell: bash
         run: AIA_FRONTEND_IMAGE=aia-frontend:ci bash scripts/ci/frontend_gateway_smoke.sh image
@@ -932,3 +948,57 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: exit 0
+
+  main-pr-ci:
+    name: ${{ format('{0}-pr-ci-complete', github.event_name == 'pull_request' && github.base_ref || format('event-{0}', github.event_name)) }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'main' }}
+    needs:
+      - changes
+      - backend-lint
+      - backend-shard
+      - backend
+      - coverage-base
+      - frontend
+      - contract
+      - migrations
+      - image
+      - frontend-image
+      - pip-audit
+      - licenses
+      - fixtures
+      - gateway-limits
+      - secret-boundary
+      - ignored-sources
+      - coverage-base-docs
+      - backend-docs
+      - frontend-docs
+      - contract-docs
+      - migrations-docs
+      - image-docs
+      - frontend-image-docs
+      - pip-audit-docs
+      - licenses-docs
+      - gateway-limits-docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify completed CI route
+        shell: python
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          TARGET_REF: ${{ github.base_ref }}
+        run: |
+          import json
+          import os
+          import sys
+
+          jobs = json.loads(os.environ["NEEDS"])
+          route = jobs["changes"]["outputs"].get("docs_only")
+          if os.environ["TARGET_REF"] != "main" or route not in {"true", "false"}:
+              sys.exit("Missing main PR classification")
+          common = {"changes", "fixtures", "secret-boundary", "ignored-sources"}
+          for name, job in jobs.items():
+              selected = name in common or name.endswith("-docs") == (route == "true")
+              expected = "success" if selected else "skipped"
+              if job["result"] != expected:
+                  sys.exit(f"{name}: expected {expected}, got {job['result']}")

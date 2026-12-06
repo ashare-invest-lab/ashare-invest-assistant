@@ -3,20 +3,45 @@ import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useState, type FormEvent } from 'react';
 import { useCreateReview, useReviews } from '../../api/reviewQueries';
 import type { ReviewCreate, ReviewSummary } from '../../api/types';
-import { DataStatusTag, EmptyState, ErrorBox } from '../../components/common';
+import { DataStatusTag, EmptyState, ErrorBox, Loading } from '../../components/common';
 import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
+import { useMe } from '../../api/queries';
+import { useReviewTrades, type TradePick } from './ReviewTrades';
 
+const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
 const trim = (value: string) => value.trim();
 
 export function ReviewsPage() {
+  const me = useMe();
+  if (me.isPending) return <Loading />;
+  if (!me.isSuccess || !me.data.id) return <ErrorBox error={me.error} />;
+  return <Reviews key={me.data.id} owner={me.data.id} />;
+}
+
+function Reviews({ owner }: { owner: string }) {
   const [params, setParams] = useSearchParams();
   const navigate = useNavigate();
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState('');
   const filter = { security_code: params.get('security_code') ?? '', plan_id: params.get('plan_id') ?? '' };
-  const list = useReviews(filter);
+  const list = useReviews(filter, owner);
   const create = useCreateReview();
+  const [subject, setSubject] = useState(emptySubject);
+  const [picks, setPicks] = useState<TradePick[]>([]);
+  const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
+  const input = (name: keyof typeof subject) => ({
+    name, value: subject[name], disabled: create.isPending,
+    onChange: (event: React.ChangeEvent<HTMLInputElement>) => setSubject({ ...subject, [name]: event.target.value }),
+  });
+  const toggle = () => {
+    setCreating(!creating);
+    setSubject(emptySubject);
+    setPicks([]);
+    trades.reset();
+    setFormError('');
+    create.reset();
+  };
   const setFilter = (key: 'security_code' | 'plan_id', value: string) => {
     const next = new URLSearchParams(params);
     const v = trim(value);
@@ -25,24 +50,25 @@ export function ReviewsPage() {
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (trades.blocked || create.isPending) return;
     const form = new FormData(event.currentTarget);
-    const planId = trim(String(form.get('plan_id') ?? ''));
-    const code = trim(String(form.get('security_code') ?? '')).toUpperCase();
-    const start = String(form.get('period_start') ?? '');
-    const end = String(form.get('period_end') ?? '');
+    const planId = trim(subject.plan_id);
+    const code = trim(subject.security_code).toUpperCase();
+    const start = subject.period_start;
+    const end = subject.period_end;
     if (!planId && !code) { setFormError('计划或证券至少填写一项。'); return; }
     if (!start || !end || start > end) { setFormError('起止日期必须有序。'); return; }
     setFormError('');
     const body: ReviewCreate = {
       plan_id: planId || null, security_code: code || null, period_start: start, period_end: end,
-      plan_version_ids: [], trade_ids: [], lessons: trim(String(form.get('lessons') ?? '')) || null,
+      plan_version_ids: [], trade_ids: trades.ids, lessons: trim(String(form.get('lessons') ?? '')) || null,
       tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: [],
     };
     create.mutate(body, { onSuccess: (review) => navigate(`/reviews/${review.id}`) });
   };
   return (
     <div className="page-scroll page" data-testid="reviews-page">
-      <div className="detail-head"><h2 className="page-title" style={{ margin: 0 }}>复盘</h2><Button onClick={() => setCreating((v) => !v)} data-testid="new-review">新建复盘</Button></div>
+      <div className="detail-head"><h2 className="page-title" style={{ margin: 0 }}>复盘</h2><Button disabled={!trades.owner || create.isPending} onClick={toggle} data-testid="new-review">{creating ? '取消新建' : '新建复盘'}</Button></div>
       <div className="muted small" style={{ marginBottom: 10 }}>记录计划与证券的复盘笔记。指标缺口和数据截至时间以接口返回为准，缺失时显示“未知”。<span data-testid="review-benchmark"> · {REVIEW_BENCHMARK_NOTE}</span></div>
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
         <Input.Search aria-label="证券代码筛选" placeholder="证券代码" value={filter.security_code} onChange={(e) => setFilter('security_code', e.target.value)} onSearch={(v) => setFilter('security_code', v)} style={{ width: 190 }} data-testid="review-filter-security" />
@@ -52,14 +78,15 @@ export function ReviewsPage() {
         <form className="panel" onSubmit={submit} data-testid="review-create-form" style={{ marginBottom: 12 }}>
           <div className="panel-head"><span className="panel-title">新建复盘</span></div>
           <div style={{ display: 'grid', gap: 8, maxWidth: 620 }}>
-            <label>计划 ID<input name="plan_id" placeholder="可选，至少填写计划或证券" /></label>
-            <label>证券代码<input name="security_code" placeholder="如 600000.SH" /></label>
-            <div style={{ display: 'flex', gap: 8 }}><label style={{ flex: 1 }}>起始日期<input type="date" name="period_start" /></label><label style={{ flex: 1 }}>结束日期<input type="date" name="period_end" /></label></div>
+            <label>计划 ID<input {...input('plan_id')} placeholder="可选，至少填写计划或证券" /></label>
+            <label>证券代码<input {...input('security_code')} placeholder="六位代码，后缀 .SH、.SZ 或 .BJ" /></label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}><label style={{ flex: 1 }}>起始日期<input type="date" {...input('period_start')} /></label><label style={{ flex: 1 }}>结束日期<input type="date" {...input('period_end')} /></label></div>
+            {trades.field}
             <label>复盘笔记<textarea name="lessons" rows={3} /></label>
             <label>标签<input name="tags" placeholder="用逗号分隔，如 执行纪律,仓位" /></label>
             {!create.isError ? null : <ErrorBox error={create.error} prefix="保存复盘失败" />}
             {formError ? <div className="small error-box" role="alert" data-testid="review-form-error">{formError}</div> : null}
-            <div><Button type="primary" htmlType="submit" loading={create.isPending} data-testid="submit-review">保存复盘</Button></div>
+            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked} data-testid="submit-review">保存复盘</Button></div>
           </div>
         </form>
       ) : null}

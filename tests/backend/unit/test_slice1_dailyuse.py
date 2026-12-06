@@ -34,6 +34,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Connection, Engine, create_engine, insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.date(2041, 5, 9)
@@ -158,7 +159,11 @@ class Rows:
 @pytest.fixture
 def rows(db_engine: Engine) -> Iterator[Rows]:
     owner, licence, account = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    with db_engine.connect() as conn:
+    try:
+        connection = db_engine.connect()
+    except OperationalError:
+        pytest.skip("无法连接 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
+    with connection as conn:
         transaction = conn.begin()
         try:
             # All user, licence metadata, holdings and market rows are fictional.
@@ -263,6 +268,8 @@ def route_app(rows: Rows, settings: Settings) -> FastAPI:
     for router in (aggregates.router, quotes.router):
         app.include_router(router)
     app.dependency_overrides[deps.get_engine] = lambda: rows.engine
+    # The synthetic setup and GET intentionally share uncommitted rollback-only fixtures.
+    app.dependency_overrides[aggregates.terminal_connection] = lambda: rows.conn
     app.dependency_overrides[deps.get_settings] = lambda: settings
     return app
 
@@ -401,6 +408,7 @@ def test_be2_quotes_item_data_as_of_matches_t(rows, clock, business_config, kind
         pytest.param("17:10", "17:10", False, True, id="at-1710-fetched-equals-query"),
         pytest.param("17:10:01", "17:10", False, True, id="after-1710"),
         pytest.param("17:10:01", "14:59:59", False, False, id="old-intraday-at-final"),
+        pytest.param("17:10:01", "17:09:59", False, False, id="early-close-at-final"),
         pytest.param("17:10:01", "17:10:02", False, False, id="future-fetch"),
         pytest.param("10:00", "17:10", True, True, id="closed-day"),
     ],

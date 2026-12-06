@@ -5,7 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from dataclasses import dataclass
-from typing import Annotated, Any, Protocol
+from decimal import Decimal
+from typing import TYPE_CHECKING, Annotated, Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Engine, select
@@ -16,7 +17,59 @@ from app.db.tables.market import securities, security_code_history
 from app.master.search import invalid
 from app.schemas.enums import DataProvider, DataStatus, GapReason
 
+if TYPE_CHECKING:
+    from app.marketdata.owned_readers import SecurityRead
+
 DecimalText = Annotated[str, StringConstraints(pattern=r"^-?\d+(?:\.\d+)?$")]
+
+
+def _api_value(value: object) -> object:
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    return value
+
+
+def project_read[T](
+    result: SecurityRead[T], item_model: type[Shape], **derived_fields: object
+) -> dict[str, Any]:
+    """Expose only the HTTP fields, leaving internal ownership and PIT evidence private."""
+    if result.security is None:
+        details = {"superseded_by": result.superseded_by} if result.superseded_by else None
+        raise AppError(ErrorCode.NOT_FOUND, details=details)
+    if result.coverage == "unavailable" and (result.items or result.data_as_of is not None):
+        raise AppError(ErrorCode.INTERNAL_ERROR)
+    status = {
+        "unavailable": DataStatus.UNAVAILABLE,
+        "partial": DataStatus.PARTIAL,
+    }.get(result.coverage, result.status)
+    return {
+        "security_code": result.security.code,
+        "name": result.security.name,
+        "items": [
+            {
+                field: derived_fields[field]
+                if field in derived_fields
+                else _api_value(getattr(item, field))
+                for field in item_model.model_fields
+            }
+            for item in result.items
+        ],
+        "data_status": status,
+        "data_as_of": result.data_as_of.isoformat() if result.data_as_of is not None else None,
+        "sources": [
+            {
+                "provider": source.provider,
+                "endpoint": source.endpoint,
+                "fetched_at": source.fetched_at.isoformat(),
+            }
+            for source in result.provenance
+        ],
+        "gaps": [
+            {"key": gap.key, "reason": gap.reason, "message": gap.message} for gap in result.gaps
+        ],
+    }
 
 
 class Shape(BaseModel):

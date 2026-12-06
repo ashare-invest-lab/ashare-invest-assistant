@@ -219,3 +219,26 @@ def test_no_automatic_trigger() -> None:
         doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         ov = (doc.get("services") or {}).get("master-bootstrap") or {}
         assert "command" not in ov, path
+
+
+def test_daily_delivery_reuses_profile_without_first_import_check(fake: Path) -> None:
+    result = _run(fake, "--deliver-rosters", "--confirm-network-fetch", FAKE_STATE="done")
+    assert result.returncode == 0, result.stderr
+    assert _calls(fake).splitlines() == [
+        "ARGS --get COMPOSE_PROJECT_NAME MAIRUI=set",
+        "ARGS --profile master-bootstrap run --rm --no-deps -T master-bootstrap"
+        " python -m app.cli.official_roster_delivery --confirm-network-fetch MAIRUI=set",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "env", "code"),
+    [
+        ([], {}, 4),
+        (["--confirm-network-fetch"], {"CI": "true"}, 4),
+        (["--confirm-network-fetch", "--rebuild-search-terms"], {}, 2),
+    ],
+)
+def test_daily_delivery_refuses_unapproved_modes(fake: Path, args: list[str], env: dict[str, str], code: int) -> None:
+    assert _run(fake, "--deliver-rosters", *args, **env).returncode == code
+    assert _calls(fake) == ""

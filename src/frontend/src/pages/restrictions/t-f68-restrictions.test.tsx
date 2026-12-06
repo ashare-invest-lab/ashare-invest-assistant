@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { http, HttpResponse } from 'msw';
 import type { ComponentType } from 'react';
@@ -70,14 +71,6 @@ function renderRestrictions(search = '') {
   return router;
 }
 
-function formInput(pattern: RegExp): HTMLInputElement {
-  const labelled = screen.queryByLabelText(pattern);
-  if (labelled instanceof HTMLInputElement) return labelled;
-  const input = Array.from(document.querySelectorAll('input')).find((candidate) => pattern.test(candidate.getAttribute('placeholder') ?? '') || pattern.test(candidate.getAttribute('name') ?? ''));
-  if (!(input instanceof HTMLInputElement)) throw new Error(`未找到表单输入 ${pattern}`);
-  return input;
-}
-
 function submitButton() {
   const byId = document.querySelector('[data-testid="restriction-create"]');
   if (byId instanceof HTMLButtonElement) return byId;
@@ -108,14 +101,15 @@ restrictionsSuite('T-F68 /restrictions 契约回归', () => {
   });
 
   it('创建限制使用官方字段且不带 user_id', async () => {
+    server.use(http.get('/api/v1/securities/search', () => HttpResponse.json({
+      items: [{ security_code: '999993.SH', name: '虚构证券甲' }], master_as_of: '2026-11-21',
+    })));
     renderRestrictions();
     await screen.findByText('SYN001.SH');
-    const add = screen.queryByRole('button', { name: /新增|添加|创建/ });
-    if (add) fireEvent.click(add);
-    const target = formInput(/目标.*(ID|标识)|target/i);
-    fireEvent.change(target, { target: { value: 'SYN003.SH' } });
-    const submit = submitButton();
-    fireEvent.click(submit);
+    const user = userEvent.setup();
+    await user.type(screen.getByRole('combobox', { name: '目标' }), '虚构证券甲');
+    await user.click(await screen.findByText('虚构证券甲 · 999993.SH'));
+    await user.click(submitButton());
     await waitFor(() => expect(postBodies).toHaveLength(1));
     expect(Object.keys(postBodies[0]).sort()).toEqual(['kind', 'reason', 'target_id', 'target_type', 'until']);
     expect(postBodies[0]).not.toHaveProperty('user_id');

@@ -22,15 +22,18 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from psycopg import sql
-from sqlalchemy import create_engine, delete, insert, text
+from sqlalchemy import create_engine, delete, insert, select, text
 from sqlalchemy.engine import make_url
 
 from app.auth.deps import AuthContext, current_auth, get_redis
 from app.config import Settings
 from app.db.tables.market import securities
-from app.db.tables.signals import user_restrictions
+from app.db.tables.signals import candidate_signals, non_executable_reasons, user_restrictions
+from app.db.tables.strategy import strategies, strategy_versions
 from app.db.tables.users import users
 from app.main import create_app
+from app.signals.execution import condition
+from app.signals.service import release_due_schedule_reasons
 
 
 UTC = dt.UTC
@@ -225,6 +228,84 @@ def test_cooling_off_requires_timezone_and_future_until(world: World) -> None:
     past_error = _error(past)
     assert past_error["code"] == "VALIDATION_ERROR"
     assert past_error["details"] == {"fields": [{"field": "until", "issue": "must_be_future"}]}
+
+
+@pytest.mark.parametrize("first_long,premature", [(False, False), (True, False), (False, True)])
+def test_overlapping_legacy_cooling_reasons_use_admission_time(
+    world: World, first_long: bool, premature: bool,
+) -> None:
+    """Legacy admission saved just the first deadline, in unspecified row order."""
+    code = "999991.SH"
+    start = dt.datetime.now(UTC) - dt.timedelta(minutes=3)
+    short, long = start + dt.timedelta(minutes=1), start + dt.timedelta(hours=1)
+    template, version, sid, rid = (uuid.uuid4() for _ in range(4))
+    with world.engine.begin() as conn:
+        conn.execute(insert(securities).values(
+            code=code, type="stock", name="fictional", exchange="SH", board="main",
+            listing_status="listed",
+        ))
+        conn.execute(insert(strategies).values(
+            id=template, key=str(template), owner_user_id=world.user_id, name="fictional",
+        ))
+        conn.execute(insert(strategy_versions).values(
+            id=version, strategy_id=template, version_no=1, config={}, config_hash=str(version),
+        ))
+        refs = ["fictional-evidence"]
+        explanation = [{"text": "fixture", "expr": None, "evidence_ids": refs}]
+        conn.execute(insert(candidate_signals).values(
+            id=sid, created_at=start, user_id=world.user_id, strategy_version_id=version,
+            security_code=code, state="released" if premature else "blocked",
+            proposed_action="buy", horizon="short",
+            rule_refs=[{"rule_id": "R1", "snippet_id": None, "snippet_version": None,
+                        "role": "entry", "dimension": "technical", "passed": True, "value": 5,
+                        "threshold": "f.close_qfq > 0", "evidence_ids": refs}],
+            evidence=[{"id": refs[0], "key": "f.close_qfq", "value": 5, "unit": None,
+                       "provider": "system", "endpoint": None, "data_as_of": start.isoformat(),
+                       "fetched_at": start.isoformat(), "epistemic_type": "hypothesis"}],
+            counter_evidence=explanation, invalidation=explanation, model_refs=[],
+        ))
+        first = long if first_long else short
+        conn.execute(insert(non_executable_reasons).values(
+            id=rid, user_id=world.user_id, signal_id=sid, code="COOLING_OFF",
+            detected_at=start, release_condition=condition("COOLING_OFF", at=first),
+            status="released" if premature else "active",
+            released_at=short if premature else None, next_check_at=None if premature else first,
+        ))
+    for end in ([long, short] if first_long else [short, long]):
+        item = _seed_restriction(world, kind="cooling_off", target_id=code, created_at=start, until=end)
+        if end == long:
+            longest = item
+    _seed_restriction(world, kind="cooling_off", target_id=code,
+                      created_at=short, until=long + dt.timedelta(days=1))
+    if premature:
+        path = "/api/v1/non-executable-reasons"
+
+        def listed(status: str) -> list[dict[str, Any]]:
+            r = world.client.get(path, params={"signal_id": str(sid), "status": status})
+            assert r.status_code == 200
+            return r.json()["items"]
+
+        active, = listed("active")
+        assert active["id"] == str(rid) and active["released_at"] is None
+        assert dt.datetime.fromisoformat(active["release_condition"]["at"]) == long
+        assert listed("all") == [active] and not listed("released")
+        assert world.client.get(f"{path}/{rid}").json() == active
+        assert world.client.delete(f"{API}/{longest}").status_code == 200
+        assert not listed("active")
+        historical, = listed("released")
+        assert dt.datetime.fromisoformat(historical["released_at"]) == short
+        return
+    with world.engine.begin() as conn:
+        state = select(candidate_signals.c.state).where(candidate_signals.c.id == sid)
+        assert release_due_schedule_reasons(conn, user_id=world.user_id, at=short) == []
+        assert conn.scalar(state) == "blocked"
+        row = conn.execute(select(non_executable_reasons).where(
+            non_executable_reasons.c.id == rid
+        )).one()
+        assert dt.datetime.fromisoformat(row.release_condition["at"]) == row.next_check_at == long
+        assert release_due_schedule_reasons(conn, user_id=world.user_id, at=long) == [rid]
+        assert conn.scalar(state) == "released"
+        assert release_due_schedule_reasons(conn, user_id=world.user_id, at=long) == []
 
 
 def test_cooling_off_future_value_is_visible_over_http(world: World) -> None:

@@ -3,6 +3,7 @@ import { labelOf } from '../../lib/explanations';
 import { Link } from 'react-router';
 import type { DailyReport, TodayResponse } from '../../api/types';
 import { fmtNum, pctClass, signed } from '../../lib/format';
+import { ArchivedValuation } from '../../features/daily/ArchivedValuation';
 import { safeInternalRoute } from './todayRoutes';
 import { A1_TEXT, R2_TEXT, S4_SIGNALS_UPDATED, STATE_TEXT, hasSuggestion, type GlobalState, type ReportGapView } from './todayView';
 
@@ -28,7 +29,10 @@ export function TodayAccount({ report, today }: { report: DailyReport; today: To
   const fix = today.data_gaps.items.some((g) => safeInternalRoute(g.route)?.startsWith('/portfolio/import'));
   return (
     <section className="today-card" data-testid="today-account" data-state={a ? 'A2' : 'A1'} aria-label="账户总览">
-      <div className="today-card-head"><span className="today-card-title">账户总览</span><span className="muted small">{report.date} 日报</span></div>
+      <div className="today-card-head">
+        <span className="today-card-title">账户总览</span>
+        {a ? <ArchivedValuation report={report} /> : <span className="muted small">{report.date} 日报</span>}
+      </div>
       {a ? (
         <span className="small">
           总资产 <span className="num" data-testid="today-account-total">{fmtNum(a.total_assets)}</span>

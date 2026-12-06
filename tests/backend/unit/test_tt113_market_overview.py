@@ -11,20 +11,24 @@ from __future__ import annotations
 import datetime as dt
 import inspect
 import operator
+import re
 import socket
 import uuid
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
+from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import DateTime
+from sqlalchemy import Connection, DateTime
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.elements import (
     BinaryExpression,
@@ -41,10 +45,12 @@ from sqlalchemy.sql.functions import Function
 from sqlalchemy.sql.selectable import ScalarSelect, Select
 
 from app.aggregates import models as aggregate_models
+from app.aggregates.market_overview import MarketOverview, _daily_rows, build_market_overview
 from app.api.v1 import aggregates as routes
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE
 from app.common.errors import install_exception_handlers
+from app.config import Settings
 from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
 from app.db.tables.market import (
     daily_bars,
@@ -52,6 +58,7 @@ from app.db.tables.market import (
     securities,
     security_listing_status_history,
 )
+from app.db.tables.ops import ingest_request_log
 from app.schemas.enums import MarketSession
 
 
@@ -66,17 +73,8 @@ INTRADAY_BATCH = uuid.UUID("00000000-0000-0000-0000-00000000b371")
 PIT_FUTURE_BATCH = uuid.UUID("00000000-0000-0000-0000-00000000b372")
 
 
-def fixture_settings() -> SimpleNamespace:
-    # config/realtime.yaml sets quote_interval_s=15 and stale_threshold_s=null.
-    # RealtimeIntervals.effective_stale_threshold_s therefore evaluates to 30.
-    return SimpleNamespace(
-        business=SimpleNamespace(
-            market_rules={},
-            realtime=SimpleNamespace(
-                intervals=SimpleNamespace(effective_stale_threshold_s=30)
-            ),
-        )
-    )
+def fixture_settings() -> Settings:
+    return Settings(app_env="test", database_url=None, redis_url=None, _env_file=None)
 
 
 @pytest.fixture(autouse=True)
@@ -106,9 +104,10 @@ class MarketFact:
     kind: str = "stock"
     pre_close: Decimal | None = None
     close: Decimal | None = None
-    is_suspended: bool = False
+    is_suspended: bool | None = False
     listing_status: str = "listed"
     risk_flag: str | None = None
+    is_daily_bar: bool = False
 
 
 @dataclass
@@ -196,6 +195,8 @@ def _expression_value(
                 return timestamp.replace(tzinfo=ZoneInfo(zone)).astimezone(dt.timezone.utc)
     if isinstance(expression, ScalarSelect):
         statement = expression.element
+        if statement.get_final_froms() == [ingest_request_log]:
+            return ()  # The legacy fixture has no request receipts.
         selected = list(statement.selected_columns)
         if (
             source_rows is not None
@@ -254,6 +255,8 @@ def _matches(
         if operation is operators.in_op:
             # max() returns a single NULL when there are no matching dates.
             return right is not None and left == right
+        if operation is operators.not_in_op and right == ():
+            return True
         raise AssertionError(f"unsupported fixture subquery operator: {operation!r}")
     if operation in {operator.eq, operators.eq}:
         return left == right
@@ -334,7 +337,7 @@ class FixtureConnection:
     def _quotes(self) -> list[dict[tuple[tuple[object, object], str], object]]:
         rows = []
         for fact in self.state.facts:
-            if fact.close is not None:
+            if fact.is_daily_bar:
                 continue
             payload = {
                 key: value
@@ -394,7 +397,7 @@ class FixtureConnection:
                 },
             )
             for fact in self.state.facts
-            if fact.close is not None
+            if fact.is_daily_bar
         ]
 
     def _licences(self) -> list[dict[tuple[tuple[object, object], str], object]]:
@@ -430,6 +433,8 @@ class FixtureConnection:
             return self._listing_history()
         if name == quotes_snapshot.name:
             return self._quotes()
+        if name == ingest_request_log.name:
+            return []
         if name == daily_bars.name:
             return self._daily_bars()
         if name == user_data_licence_status.name:
@@ -439,12 +444,30 @@ class FixtureConnection:
     def execute(self, statement: Any) -> FixtureResult:
         if not hasattr(statement, "selected_columns") or not hasattr(statement, "_where_criteria"):
             raise AssertionError(f"fixture only executes SQLAlchemy SELECT statements: {statement!r}")
+        if "index_daily_bar_versions" in str(statement):
+            return FixtureResult([])
         source_rows = self._candidates(statement)
+        legacy_head = list(statement.selected_columns) == [quotes_snapshot.c.batch_id]
+        criteria = statement._where_criteria
+        # Emulate the old unreceipted data here; the isolated PG test runs the real SQL.
+        candidate_filters = criteria[:2] if legacy_head else criteria
         candidates = [
             values
             for values in source_rows
-            if all(_matches(clause, values, source_rows) for clause in statement._where_criteria)
+            if all(_matches(clause, values, source_rows) for clause in candidate_filters)
         ]
+        if legacy_head:
+            batches = defaultdict(list)
+            for row in candidates:
+                batches[_expression_value(quotes_snapshot.c.batch_id, row)].append(row)
+            cutoff = criteria[2].right.value
+            visible = []
+            for batch, rows in batches.items():
+                stamp = max(_expression_value(quotes_snapshot.c.ts, row) for row in rows)
+                fetched = max(_expression_value(quotes_snapshot.c.fetched_at, row) for row in rows)
+                if stamp <= cutoff and fetched <= cutoff:
+                    visible.append((fetched, stamp, batch))
+            return FixtureResult([FixtureRow({"batch_id": max(visible)[2]})] if visible else [])
         for ordering in reversed(list(statement._order_by_clauses)):
             descending = isinstance(ordering, UnaryExpression) and ordering.modifier is operators.desc_op
             expression = ordering.element if isinstance(ordering, UnaryExpression) else ordering
@@ -539,6 +562,7 @@ def close_fact(
         volume=Decimal(volume),
         amount=Decimal(amount),
         kind=kind,
+        is_daily_bar=True,
         **extra,
     )
 
@@ -863,6 +887,7 @@ def test_market_overview_excludes_suspended_zero_delisted_but_keeps_st(world: Ov
         and any(g["key"] == "market.breadth.limit_counts" for g in payload["gaps"]),
         "停牌/零量/退市资格排除与 ST 基础宽度，契约 §3.1/§5.2/§9",
     )
+    assert payload["basis"]["trading"] == 1
     assert breadth["up"] + breadth["down"] + breadth["flat"] == 1
     assert breadth["limit_up"] is None and breadth["limit_down"] is None
 
@@ -1120,8 +1145,7 @@ def test_market_overview_bj_gate_stays_closed_below_twenty_clean_rows(world: Ove
         close_fact("830021.BJ", "10.1", "10.0", is_suspended=True, source="mairui"),
     ]
     payload = get_overview(world)
-    assert payload["basis"] is not None
-    assert payload["basis"]["scope"] == "沪深股票口径"
+    assert payload["basis"] is None
     assert payload["breadth"] is None or (
         payload["breadth"]["up"]
         + payload["breadth"]["down"]
@@ -1272,3 +1296,213 @@ def test_market_overview_pit_cross_licence_does_not_borrow_rows(world: OverviewS
     assert not unowned or (
         unowned[0]["price"] is None and unowned[0]["change_pct"] is None
     )
+
+
+SUSPENSION_AS_OF = dt.datetime.combine(TRADE_DATE, dt.time(17, 15), SHANGHAI)
+SUSPENSION_FINAL_AT = dt.datetime.combine(TRADE_DATE, dt.time(17, 10), SHANGHAI)
+SUSPENSION_PREVIOUS_DAY = TRADE_DATE - dt.timedelta(days=1)
+TRADING_STOCK, SUSPENDED_STOCK, MISSING_STOCK = "999991.SH", "999992.SH", "999993.SH"
+
+
+def _suspended_bar(
+    code: str = SUSPENDED_STOCK,
+    *,
+    trade_date: dt.date = TRADE_DATE,
+    **changes: object,
+) -> MarketFact:
+    bar = close_fact(
+        code, "10", "10", trade_date=trade_date, volume="0", amount="0", is_suspended=True
+    )
+    return replace(bar, **changes)
+
+
+def _suspended_placeholder(
+    code: str = SUSPENDED_STOCK,
+    *,
+    trade_date: dt.date = TRADE_DATE,
+    **changes: object,
+) -> MarketFact:
+    # Contract §7④: OHLC, pre_close, volume, and amount are all NULL.
+    bar = MarketFact(
+        code=code,
+        query_as_of=SUSPENSION_AS_OF,
+        ts=dt.datetime.combine(trade_date, dt.time(15), SHANGHAI),
+        fetched_at=SUSPENSION_FINAL_AT,
+        source="mairui",
+        source_licence_id=LICENCE_A,
+        is_suspended=True,
+        is_daily_bar=True,
+    )
+    return replace(bar, **changes)
+
+
+def _suspension_overview(facts: list[MarketFact]) -> MarketOverview:
+    conn = cast(Connection, FixtureConnection(OverviewState(facts=facts, licence=LICENCE_A)))
+    clock = aggregate_models.MarketClock(trade_date=TRADE_DATE, session=MarketSession.CLOSED)
+    return build_market_overview(conn, OWNER, clock, SUSPENSION_AS_OF)
+
+
+@pytest.mark.parametrize("has_missing", [True, False], ids=["missing-bar", "complete-coverage"])
+def test_close_suspension_counts_separately_from_observed_and_trading(has_missing: bool) -> None:
+    facts = [close_fact(TRADING_STOCK, "11", "10", amount="12.50"), _suspended_bar()]
+    if has_missing:
+        facts.append(intraday_fact(MISSING_STOCK, "0"))  # Listed stock with no daily bar.
+
+    result = _suspension_overview(facts)
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.mode == "close"
+    assert basis.suspended == 1
+    assert basis.eligible == (3 if has_missing else 2)
+    assert basis.observed == basis.trading == 1
+    assert basis.missing == int(has_missing)
+    assert result.breadth is not None
+    assert (result.breadth.up, result.breadth.down, result.breadth.flat) == (1, 0, 0)
+    assert result.turnover_total == (None if has_missing else "12.50")
+
+
+def test_close_suspension_counts_unpriced_placeholder() -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10", amount="12.50"),
+        _suspended_placeholder(),
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.mode == "close"
+    assert basis.eligible == 2
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 1, 0)
+    assert result.breadth is not None
+    assert (result.breadth.up, result.breadth.down, result.breadth.flat) == (1, 0, 0)
+    assert result.turnover_total == "12.50"
+    assert all(gap.key != "market.turnover_total" for gap in result.gaps)
+
+
+@pytest.mark.parametrize(
+    "invalid_bar",
+    [
+        pytest.param(
+            _suspended_placeholder(MISSING_STOCK, source_licence_id=LICENCE_B), id="other-licence"
+        ),
+        pytest.param(
+            _suspended_placeholder(MISSING_STOCK, trade_date=SUSPENSION_PREVIOUS_DAY),
+            id="other-day",
+        ),
+        pytest.param(_suspended_placeholder(MISSING_STOCK, source="tdx_local"), id="other-source"),
+        pytest.param(
+            _suspended_placeholder(
+                MISSING_STOCK, fetched_at=SUSPENSION_FINAL_AT - dt.timedelta(seconds=1)
+            ),
+            id="before-final",
+        ),
+        pytest.param(
+            _suspended_placeholder(
+                MISSING_STOCK, fetched_at=SUSPENSION_AS_OF + dt.timedelta(seconds=1)
+            ),
+            id="after-as-of",
+        ),
+    ],
+)
+def test_close_suspension_rejects_untrusted_bar(invalid_bar: MarketFact) -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10"),
+        _suspended_bar(),
+        invalid_bar,
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert (basis.suspended, basis.missing) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"close": None}, id="missing-close"),
+        pytest.param({"pre_close": None}, id="missing-pre-close"),
+        pytest.param({"is_suspended": None}, id="unknown-suspension"),
+    ],
+)
+def test_close_requires_prices_and_known_suspension_status(changes: dict[str, object]) -> None:
+    incomplete_bar = replace(close_fact(MISSING_STOCK, "10", "10"), **changes)
+    result = _suspension_overview([close_fact(TRADING_STOCK, "11", "10"), incomplete_bar])
+
+    basis = result.basis
+    assert basis is not None
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 0, 1)
+
+
+def test_close_suspension_alone_keeps_current_trade_date() -> None:
+    result = _suspension_overview([
+        _suspended_bar(),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    basis = result.basis
+    assert basis is not None
+    assert basis.observed_date == TRADE_DATE
+    assert (basis.observed, basis.trading, basis.suspended, basis.missing) == (0, 0, 1, 1)
+
+
+def test_suspension_outside_market_scope_preserves_prior_close() -> None:
+    result = _suspension_overview([
+        _suspended_placeholder("999994.BJ"),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    basis = result.basis
+    assert basis is not None and basis.observed_date == SUSPENSION_PREVIOUS_DAY
+    assert (basis.eligible, basis.observed, basis.trading, basis.suspended, basis.missing) == (1, 1, 1, 0, 0)
+    assert result.turnover_total == "1000"
+    assert any("BJ" in gap.message for gap in result.gaps)
+
+
+def test_zero_eligible_stocks_preserves_independent_index_quote() -> None:
+    result = _suspension_overview([
+        close_fact("999994.BJ", "12", "11"),
+        close_fact("999995.SH", "11", "10", kind="index"),
+    ])
+
+    assert result.basis is None and result.breadth is None
+    assert any(gap.key == "market.breadth" and gap.reason.value == "no_source" for gap in result.gaps)
+    assert [(card.security_code, card.price) for card in result.indices] == [("999995.SH", "11")]
+
+
+@pytest.mark.parametrize("with_prices", [False, True])
+def test_suspended_index_cannot_select_a_close_batch(with_prices: bool) -> None:
+    index_fact = _suspended_bar if with_prices else _suspended_placeholder
+    result = _suspension_overview([
+        index_fact("999995.SH", kind="index"),
+        close_fact(TRADING_STOCK, "11", "10", trade_date=SUSPENSION_PREVIOUS_DAY),
+    ])
+
+    assert result.basis is not None and result.basis.observed_date == SUSPENSION_PREVIOUS_DAY
+    assert result.basis.trading == 1 and result.turnover_total == "1000"
+    assert len(result.indices) == 1 and result.indices[0].price is None
+
+
+def test_zero_volume_zero_amount_preserves_proven_total() -> None:
+    result = _suspension_overview([
+        close_fact(TRADING_STOCK, "11", "10", amount="15"),
+        close_fact(MISSING_STOCK, "10", "10", volume="0", amount="0"),
+    ])
+    assert result.basis is not None and result.basis.trading == 1
+    assert result.turnover_total == "15"
+
+
+@pytest.mark.parametrize("exact_day", [True, False], ids=["exact-day", "fallback"])
+def test_close_suspension_daily_rows_sql_predicate(exact_day: bool) -> None:
+    conn = Mock(spec=Connection)
+    conn.execute.return_value.all.return_value = []
+
+    _daily_rows(conn, (SUSPENDED_STOCK,), LICENCE_A, TRADE_DATE, SUSPENSION_AS_OF, exact_day=exact_day)
+
+    conn.execute.assert_called_once()
+    statement = conn.execute.call_args.args[0]
+    where = str(statement.compile(dialect=postgresql.dialect())).split("WHERE", 1)[1]
+    exclusions = re.findall(r"\bis_suspended\s*(?:IS\s+|=\s*)FALSE\b", where, re.IGNORECASE)
+    # Exact-day prices still require an unsuspended row. Fallback applies it in both selects.
+    assert len(exclusions) == (1 if exact_day else 2)
+    for price in ("close", "pre_close"):
+        assert where.count(f"market.daily_bars.{price} IS NOT NULL") == (1 if exact_day else 2)

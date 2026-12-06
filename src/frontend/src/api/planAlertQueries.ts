@@ -42,8 +42,8 @@ export const usePlans = (f: PlanFilter) =>
     idOf: (p) => p.id,
   });
 
-export const usePlan = (id: string) =>
-  useQuery({ queryKey: pak.plan(id), queryFn: ({ signal }) => apiGet<Plan>(`/plans/${encodeURIComponent(id)}`, undefined, signal), enabled: !!id });
+export const usePlan = (id: string, owner?: string) =>
+  useQuery({ queryKey: owner ? [...pak.plan(id), owner] : pak.plan(id), queryFn: ({ signal }) => apiGet<Plan>(`/plans/${encodeURIComponent(id)}`, undefined, signal), enabled: !!id });
 
 export const usePlanVersions = (id: string) =>
   useCursorPages<PlanVersion>({ queryKey: pak.versions(id), path: `/plans/${encodeURIComponent(id)}/versions`, idOf: (v) => String(v.version_no), enabled: !!id });

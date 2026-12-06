@@ -47,6 +47,7 @@ from selfchecks import test_p2n02_risk_controls as shared
 from selfchecks import test_p2n03_tracking as tracking
 from selfchecks import test_p2n04_daily_dimensions as daily
 from selfchecks import test_tb78_acceptance as core
+from selfchecks.test_tb76_daily import synthetic_exchange_day
 from selfchecks.test_tb89_full_migrations import deploy_grants
 from sqlalchemy import create_engine, func, insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -216,7 +217,13 @@ def enqueue(settings, owner, task, **payload):
 
 
 @pytest.fixture(scope="module")
-def loop(synthetic_users):
+def synthetic_session():
+    with synthetic_exchange_day(daily.DATE):
+        yield
+
+
+@pytest.fixture(scope="module")
+def loop(synthetic_users, synthetic_session):
     env = synthetic_users
     engine, _client, _stranger, owner, _other, settings = env
     chain = core.chain.__wrapped__(

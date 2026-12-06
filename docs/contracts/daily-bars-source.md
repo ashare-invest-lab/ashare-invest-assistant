@@ -423,6 +423,8 @@
 
 ### 8.1 Q1：不设每日上限
 
+> 2026-12-01 补注（§ADMIN-t777③）：本文各处「`daily_delivery.DAILY_HTTP_LIMIT=1`、`live_budget_issue()` 原样保留」只对日线各单成立。名单链路的每日上限改按 `docs/contracts/daily-lists-batch.md` 执行；各 `test_daily_http_limit_unchanged` 对 `DAILY_HTTP_LIMIT` 的期望，在名单实现的同一提交里按该文 §4 更新，对日线常量的断言不动。
+
 > **T-A142 修订：** 本节的哨兵 `DAILY_BARS_HTTP_UNLIMITED`、`DAILY_BARS_HTTP_LIMIT` 与 `daily_bars_http_budget` 由 §9.3 的两个每批上限常量取代（单 C2）。「不设每日上限」本身不变：每日总量仍不封顶，靠每批上限加自动续接完成。回执校验（下文 ②）不变。
 
 - 用户原话：不设置上限。表达方式：**一个显式的「不限」取值，而不是把默认值改成不限**。
@@ -1106,3 +1108,71 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | `test_ta171_evidence_dates_and_import_limits`（待新增） | 分别记交易日和取得／审定／确认时间；导入日期、owned 范围与取证日分离，不能默改窗口或宣称已覆盖 355 只。步骤 7、前视边界 |
 
 沿用 §10.11–§10.12 全部逐入口验收；上述清单不替代 SQL staging、整批回滚及平台验收。结案记录须列实现 SHA、测试名、平台、通过／失败／跳过及未验证项；真实原始材料齐备、R1 落地、PID 隔离与逐入口验收是独立条件，缺一 BJ 继续阻断；TDX 写库授权沿用 t1110u，不另设条件。
+
+## 11. 终值取数证据：早到行与 17:10 后重收并存（§ADMIN-t796，架构师 2026-12-01）
+
+### 11.1 出处与问题
+- 本节四项收口口径按编排者 2026-12-01 20:10 裁定（`tasks/G-DATA-AUTO-GAPFILL.md`「## 20:10 t796 方案（#606@012aed84）编排者裁定」）。
+- `app/marketdata/daily_bars.py:upsert_daily_bars` 对 `(code, trade_date, adj_type)` 只插入不覆盖（§7 ⑤；「同键、不同值：不覆盖」）；终值判定 `app/marketdata/daily_finality.py:final_daily_bar_clause` 只看该行 `fetched_at ≥ 交易日北京 17:10`（#577 起各读端统一为 17:10）。
+- 因此 17:10 前写入的早到行永远不是终值，17:10 后原路重收同值只记 unchanged。出箱和 `pipeline_runs.stats` 只有批次级时间，证明不了某码某日何时、以何值被重新收到。
+- 本节规则：**不改旧行，不伪造采集时间**；另记一份只追加的终值取数证据。
+
+### 11.2 表 `market.daily_bar_final_evidence`（新迁移，编号取合入时最大号 +1）
+- 键：`code`、`trade_date`、`adj_type`（指向 daily_bars 的同键行；hypertable 能否加外键【未验证】，不加外键）。
+- 归属：`source` 非空；`source_licence_id` 与 source 的关系同 `market.minute_bars` 的 `source_licence_relation`。
+- 值：daily_bars 的全部行情列（open、high、low、close、pre_close、volume、amount、is_suspended），量化到列精度；`content_fingerprint` 按 §7 ⑤ 的同值比较列计算。
+- `relation`：`confirms`（与原行同值）或 `revises`（与原行异值，即修订）。
+- `fetched_at`：**该次响应的实收时刻**，不得早于收到该页的时刻，不得用批次开始时刻，且必须 ≥ 行交易日北京 17:10。`base_fetched_at`：写入时原行 fetched_at 的拷贝。`recorded_at`：落库时刻。
+- 出处：可空的 `pipeline_run_id`、`outbox_id`、`receipt_id`。
+- 唯一：每个 (code, trade_date, adj_type, source, source_licence_id) 最多一条（证书为空时用部分唯一索引，写法同 `uq_minute_bars_ownership_licence_revision`）。第一份终值生效。
+
+### 11.3 写入分支（`upsert_daily_bars` 内，同一事务）
+| 情形 | 行为 | 统计 |
+| --- | --- | --- |
+| 无原行 | 照旧插入；本身 ≥17:10 即终值，不写证据 | inserted |
+| 本次实收 < 17:10 | 照旧，不写证据 | unchanged / conflicts |
+| 原行已是终值 | 已裁定维持此口径：之后收到异值只记 conflict，留人工（Q8；20:10 出处见 §11.1） | unchanged / conflicts |
+| 原行早到、本次 ≥17:10、归属相同、同值 | 写 confirms 证据，原行不动 | `final_confirmed` |
+| 原行早到、本次 ≥17:10、归属相同、异值 | 写 revises 证据，原行不动 | `final_revised`，issue `daily_bar_final_revised:<code>:<date>` |
+| 该归属已有证据 | do nothing；同指纹 unchanged，异指纹 conflict | 幂等 |
+| 原行归属不同 | 已裁定：别的证书重收到同一早到行，首版不写证据，照旧 unchanged / conflict（20:10 出处见 §11.1） | unchanged / conflicts |
+| 原行为 `tdx_local` 且调用方提供 `reconcile_sink` | 走 `upsert_daily_bars` 的既有替换路径，含更新 `fetched_at`；不适用「归属不同则不写证据、只记 unchanged / conflict」 | replaced |
+- 终值证据路径（N11a 写、N11b 读）和麦蕊重收路径不得 UPDATE `daily_bars.fetched_at`，也不得把证据时刻写回原行。上表中 `upsert_daily_bars` 对 `tdx_local` 原行且提供 `reconcile_sink` 的既有替换是唯一例外，优先于此 UPDATE 禁令。
+- 真源整批共用「最后一个响应之后」的 fetched_at（T-A135 §8.4）只用于原行；证据必须用逐页实收时刻，由 `app/ingest/daily_bars_consumer.py:process` 的发送路径在每个响应返回后取时钟传入（取点【未验证】）。
+
+### 11.4 读取「最终可用」
+- 新增共用函数（`app/marketdata/daily_finality.py`，建议名 `final_owned_daily_bars`），入参为键或日期范围、本人证书、as_of：
+  1. 原行属本人且已是终值、fetched_at ≤ as_of → 用原行；
+  2. 否则本人归属的证据 fetched_at ≤ as_of → 用证据的值，`final_fetched_at` 取证据时刻，`first_seen_at` 仍取原行 fetched_at，标 `final_via`；
+  3. 都没有 → 非终值，各读端按现有口径回退或记缺。
+- 读端以 `final_fetched_at` 作为「以终值可见」的门槛；快照 bar 的 `first_seen_at` 仍是原行时刻（PIT 不变），`is_final` 按本函数。
+- 行访问一律用 `row._mapping[...]`，不用 `getattr(row, col)`。
+
+### 11.5 受影响入口与逐入口验收
+用例跑隔离真实 PG：夹具读 `AIA_TEST_DATABASE_URL`（`tests/backend/conftest.py:pg_url`），JUnit 0 skip，假 transport，真外呼 0。
+| 入口 | 改动 | 验收 |
+| --- | --- | --- |
+| `app/marketdata/daily_bars.py:upsert_daily_bars` | 11.3 | `test_final_evidence_confirms_early_row`、`test_final_evidence_revises_early_row`、`test_final_evidence_idempotent_and_concurrent`、`test_final_evidence_boundary_1710`、`test_final_row_conflict_unchanged`（均新增）；回归 `test_daily_bars_source_impl_a_t_t70.py:test_upsert_conflict_never_overwrites`、`test_same_values_different_source_is_unchanged`、`test_fake_source_deterministic_and_idempotent` |
+| `app/ingest/daily_bars.py:fetch_mairui_daily_bars`、`app/ingest/daily_bars_consumer.py:process` | 传逐页实收时刻与出处 | `test_final_evidence_uses_page_receipt_time`（新增）；静态断言终值证据路径（N11a 写、N11b 读）和麦蕊重收路径内无 UPDATE `daily_bars.fetched_at`，白名单仅豁免 §11.3 中 `upsert_daily_bars` 对 `tdx_local` 原行且提供 `reconcile_sink` 的既有替换路径 |
+| `app/marketdata/daily_finality.py` 新函数 | 11.4 | `test_final_owned_daily_bars_as_of_gate`、`test_final_owned_daily_bars_owner_isolation`（新增）；回归 `tests/backend/unit/test_daily_finality.py` |
+| `app/marketdata/quotes_read.py:_daily_closes`；`app/aggregates/service.py:terminal`、`today` | 改用新函数 | 有证据 → 当日收盘可用；回归 `test_quotes_empty_s3.py:test_quotes_early_row_falls_back_to_older_final`、`test_be_1710a_s1_terminal.py:test_terminal_early_row_falls_back_to_prior_final_stale`（无证据时） |
+| `app/aggregates/market_overview.py:_daily_rows` | 改用新函数 | 回归 `test_gdata_c4_overview_pg.py:test_fallback_includes_171000_and_excludes_170959_beijing` |
+| `app/ingest/daily_bars_plan.py:ready_for_window` | 改用新函数 | 回归 `test_daily_bars_plan_c2.py:test_ready_only_complete_final_owned_mairui_rows`；早到 + 证据 → 就绪 |
+| `app/marketdata/daily_snapshot.py:_load_bars`、`_bar_item`、`build_owned_snapshot` | is_final 按 11.4 | 回归 `selfchecks/test_tb128_daily_snapshot.py:test_snapshot_today_bar_outside_final_window_omitted`、`test_snapshot_conflict_keeps_first_row`；证据时刻晚于快照 as_of → 仍记 `daily_bars_not_final` |
+| `app/reports/service.py:_fill_close` | 改用新函数 | 回归 `test_gdata_c3_report_close_pg.py:test_fetch_time_visibility` |
+| `app/tracking/service.py:instrument`、`app/marketdata/owned_daily_read.py:OwnedDailyBarsReader.read` | is_final 按 11.4 | 回归 `test_be_rd1_tracking.py:test_tracking_instrument_marks_early_bar_not_final`（无证据时） |
+| `app/marketdata/daily_bars_recovery.py:bar_status`、`app/marketdata/close_recon.py:_coverage` | 新增状态 `early_not_final`（15:00 ≤ fetched_at < 17:10 且无证据） | 早到无证据 → `early_not_final`；有证据 → readable |
+| 迁移 | 只加表 | `test_final_evidence_migration_round_trip`（新增）：upgrade → downgrade → upgrade，daily_bars 不变 |
+
+### 11.6 迁移与回退
+- 只加表和索引，不回填、不改 daily_bars。
+- 分两步实现、各自可回退：① 表 + 写入 + 新函数（读端不切换，行为与现状相同）；② 读端切换。回退先撤②，再撤①（downgrade 删表），两步都不动 daily_bars。
+- 11-13 的五份早到行最多重收 5 次；须待 N11a、N11b 合入并经测试独立验证后执行，走现有 outbox 出口；执行前报总管理员审过再放行（20:10 出处见 §11.1）。
+
+### 11.7 已裁定与未验证
+- 以下四项均据 `tasks/G-DATA-AUTO-GAPFILL.md`「## 20:10 t796 方案（#606@012aed84）编排者裁定」（编排者 2026-12-01 20:10）：
+  1. 归属不同的重收，首版不写证据，维持 §11.3 的 unchanged / conflict 口径。
+  2. 原行已是终值后收到异值，只记 conflict，留人工处理，维持 §11.3 口径。
+  3. 11-13 的五份早到行最多重收 5 次；待 N11a、N11b 合入并经测试独立验证后执行，走现有 outbox 出口，执行前报总管理员审过再放行。
+  4. `pnl_day._read_base_closes` 使用 15:00 口径的差异另开 G-BE-PNLDAY-1710 交后端处理，在 N1 首版之后做。
+- 【未验证】hypertable 外键；逐页实收时刻在 `daily_bars_consumer.process` 中的取点；迁移编号。

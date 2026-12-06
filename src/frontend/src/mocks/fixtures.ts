@@ -229,11 +229,13 @@ export const PORTFOLIO: Portfolio = {
   total_assets: f2(TOTAL),
   positions: positionsRaw
     .map(({ s, h, mv, pnl }): PortfolioPosition => ({
+      cost_known: true,
       security_code: s.code, name: s.name, security_type: 'stock', qty: String(h.qty), sellable_qty: String(h.sellable), cost_price: f2(h.cost),
       market_value: f2(mv), pnl: f2(pnl), pnl_pct: f2(((s.price - h.cost) / h.cost) * 100),
       weight_pct: f2((mv / TOTAL) * 100), estimated: false,
     }))
     .concat([{
+      cost_known: true,
       security_code: CB.code, name: CB.name, security_type: null, qty: String(CB.qty), sellable_qty: String(CB.sellable), cost_price: CB.cost.toFixed(3),
       market_value: null, pnl: null, pnl_pct: null, weight_pct: f2((CB_MV / TOTAL) * 100), estimated: true,
     }])
@@ -541,7 +543,7 @@ SPECS.forEach((s, si) => {
       source: 'template',
       text: strategies.length
         ? `${s.name}：${strategies.map((x) => `${x.strategy_name}的规则信号为“${ACTION_CN[x.action]}”，规则满足度 ${x.score}`).join('；')}。各策略结论并列展示，系统不合成单一结论。（示例数据）`
-        : `${s.name}：暂无启用的策略实例，仅展示行情。（示例数据）`,
+        : `${s.name}：无可用策略结论。（示例数据）`,
       llm_call_id: null,
     },
     supersedes_id: s.code === '600000.SH' ? uid(99) : null,
@@ -597,10 +599,16 @@ export const TERMINAL_ROWS: TerminalRow[] = (() => {
     const sg = suggestionOf(s.code)!;
     const q = QUOTES.find((x) => x.security_code === s.code)!;
     const pos = PORTFOLIO.positions.find((p) => p.security_code === s.code);
+    // 仅已知的收盘回退样本代表正式日线，其余报价保留原来源。
+    const formalClose = q.security_code === STALE_QUOTE_EXAMPLE.item.security_code
+      ? { formal_close_at: STALE_QUOTE_EXAMPLE.item.t }
+      : {};
     const maxLevel = sg.risk_flags.reduce<RiskLevel | null>((m, f) => (m === null || LEVEL_RANK[f.level] > LEVEL_RANK[m] ? f.level : m), null);
     return {
       security_code: s.code, name: s.name, in_watchlist: s.in_watchlist, focus: s.focus, security_type: s.code === '830001.BJ' ? null : 'stock',
-      quote: s.data_status === 'unavailable' || q.price == null || q.t == null ? null : { price: q.price, change_pct: q.change_pct, amount: q.amount, t: q.t },
+      quote: s.data_status === 'unavailable' || q.price == null || q.t == null
+        ? null
+        : { price: q.price, change_pct: q.change_pct, amount: q.amount, t: q.t, ...formalClose },
       holding: pos ? { qty: pos.qty, sellable_qty: pos.sellable_qty, cost_price: pos.cost_price, weight_pct: pos.weight_pct, pnl: pos.pnl, pnl_pct: pos.pnl_pct, security_type: pos.security_type, estimated: pos.estimated } : null,
       suggestion: summarize(sg),
       active_reason_count: REASONS.filter((r) => r.status === 'active' && sg.candidate_signal_ids.includes(r.signal_id)).length,
@@ -629,7 +637,8 @@ export const TERMINAL_ROWS: TerminalRow[] = (() => {
 /** T-F48：有价格/时点但无前收和成交额的合成终端行情，保留整行。 */
 export const TERMINAL_NULL_QUOTE_EXAMPLE: TerminalRow = {
   ...TERMINAL_ROWS.find((r) => r.security_code === STALE_QUOTE_EXAMPLE.item.security_code)!,
-  quote: { price: STALE_QUOTE_EXAMPLE.item.price, change_pct: null, amount: null, t: STALE_QUOTE_EXAMPLE.item.t },
+  quote: { price: STALE_QUOTE_EXAMPLE.item.price, change_pct: null, amount: null,
+    t: STALE_QUOTE_EXAMPLE.item.t, formal_close_at: STALE_QUOTE_EXAMPLE.item.t },
   data_status: 'stale', data_as_of: STALE_QUOTE_EXAMPLE.item.data_as_of,
 };
 
