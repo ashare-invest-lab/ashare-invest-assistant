@@ -588,19 +588,26 @@ def test_the_command_opens_its_own_engine(world: SimpleNamespace, monkeypatch) -
     real = dt.datetime.now(UTC)
     w.scope(user, licence, not_before=(real - dt.timedelta(hours=1)).isoformat(),
             expires_at=(real + dt.timedelta(hours=1)).isoformat())
+    # A runner may already carry a database address, and the command must not see it here. The
+    # stubs are in place before the first dispatch: the real network guard is an audit hook that
+    # never leaves a process, so it is never installed in the test worker.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("APP_MASTER_KEY", raising=False)
+    guards: list[str] = []
+    built: list[str] = []
+    monkeypatch.setattr(egress, "install_guard", lambda: guards.append("guard"))
+    monkeypatch.setattr(command, "engine_for", lambda url, profile: built.append(url) or w.engine)
     assert w.dispatch("income-statement-raw", "capture", "--code", STOCK)[2] == (
         "refused=ingest_environment_unavailable"
     )
-    monkeypatch.setenv("DATABASE_URL", w.engine.url.render_as_string(hide_password=False))
-    monkeypatch.delenv("APP_MASTER_KEY", raising=False)
-    # The network guard belongs to a process that really sends; it is not installed in the
-    # test worker, and the engine is the disposable one.
-    guards: list[str] = []
-    monkeypatch.setattr(egress, "install_guard", lambda: guards.append("guard"))
-    monkeypatch.setattr(command, "engine_for", lambda url, profile: w.engine)
+    # Refused before any guard, engine or request.
+    assert guards == [] and built == [] and w.calls == [] and w.ledger() == (0, 0, 0, 0, 0)
+    # Only the isolated address is injected now: one guard, one engine, one request.
+    isolated = w.engine.url.render_as_string(hide_password=False)
+    monkeypatch.setenv("DATABASE_URL", isolated)
     rc, out, line = w.dispatch("income-statement-raw", "capture", "--code", STOCK)
     assert rc == 0 and out["code"] == STOCK and out["sha256"] == SHA256, line
-    assert guards == ["guard"] and w.calls == [(PATH, "")]
+    assert guards == ["guard"] and built == [isolated] and w.calls == [(PATH, "")]
     with w.engine.connect() as conn:
         requested = conn.scalar(select(ingest_request_log.c.requested_at))
         probe = list((w.gates.domain.parent.iterdir()))
