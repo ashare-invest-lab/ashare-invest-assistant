@@ -404,9 +404,10 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     assert live.basis is not None and live.basis.mode == "intraday"
     assert live.basis.scope == "沪深股票口径" and live.data_as_of == observation_at
     assert (live.basis.eligible, live.basis.observed, live.basis.missing) == (5, 3, 2)
-    assert (live.basis.trading, live.basis.suspended) == (2, None)
+    assert (live.basis.trading, live.basis.suspended) == (3, None)
     assert live.breadth is not None
     assert (live.breadth.up, live.breadth.down, live.breadth.flat) == (1, 1, 0)
+    assert live.breadth.missing_change == 1
     assert pending_close.intraday_observation == live.intraday_observation
 
     with pg_engine.begin() as conn:
@@ -427,9 +428,12 @@ def test_full_market_receipt_and_observation_stay_separate_from_close(
     observation = result.intraday_observation
     assert observation is not None and observation == live.intraday_observation
     assert observation.scope == "沪深京股票口径" and observation.eligible == 10
-    assert (observation.data_as_of, observation.observed, observation.trading) == (observation_at, 8, 3)
+    assert (observation.data_as_of, observation.observed, observation.trading) == (
+        observation_at, 8, 4,
+    )
     assert observation.suspended is None and observation.breadth is not None
     assert (observation.breadth.up, observation.breadth.down, observation.breadth.flat) == (2, 1, 0)
+    assert observation.breadth.missing_change == 1
     assert observation.breadth.limit_up is observation.breadth.limit_down is None
 
 
@@ -667,9 +671,11 @@ def test_report_and_market_share_one_verified_direction_sample(
 
     with monkeypatch.context() as patch:
         live = read_three_entries(pg_engine, owner, patch, tmp_path, now=finish, clock=clock)
-    assert (live.basis.eligible, live.basis.observed, live.basis.trading) == (6, 5, 3)
+    assert (live.basis.eligible, live.basis.observed, live.basis.trading) == (6, 5, 4)
+    assert live.breadth is not None
     assert (live.breadth.up, live.breadth.flat, live.breadth.down) == (1, 1, 1)
-    assert live.intraday_observation.trading == 4  # Includes the separately scoped BJ row.
+    assert live.breadth.missing_change == 1
+    assert live.intraday_observation.trading == 5  # Includes the separately scoped BJ row.
     monkeypatch.setattr(jobs, "_engine", lambda _: pg_engine)
 
     def generate(user: UUID, when: dt.datetime) -> DailyReport:

@@ -237,6 +237,8 @@ def _expression_value(
 def _matches(
     expression: object, values: FixtureValues, source_rows: Sequence[FixtureValues] | None = None
 ) -> bool:
+    if isinstance(expression, Grouping):
+        return _matches(expression.element, values, source_rows)
     if isinstance(expression, BooleanClauseList):
         parts = [_matches(part, values, source_rows) for part in expression.clauses]
         if expression.operator is operators.and_:
@@ -950,6 +952,35 @@ def test_market_overview_coverage_threshold_stays_disabled(world: OverviewState)
     assert all(gap["reason"] != "coverage_unknown" for gap in payload["gaps"])
 
 
+@pytest.mark.parametrize("previous_day", [False, True], ids=["same-day", "fallback"])
+def test_market_overview_close_keeps_turnover_for_missing_previous_close(
+    world: OverviewState, previous_day: bool,
+) -> None:
+    world.licence = LICENCE_A
+    day = TRADE_DATE - dt.timedelta(days=1) if previous_day else TRADE_DATE
+    world.facts = [
+        replace(close_fact("999991.SH", "10", "10", amount="100", trade_date=day), pre_close=None),
+        close_fact("999992.SZ", "10", "0", amount="200", trade_date=day),
+        close_fact("999993.SH", "10", "-1", amount="300", trade_date=day),
+    ]
+    if not previous_day:
+        world.facts.append(close_fact("999994.SZ", "10", "0", is_suspended=True))
+
+    payload = get_overview(world)
+
+    assert payload["basis"]["mode"] == "close"
+    assert payload["basis"]["observed_date"] == day.isoformat()
+    assert payload["basis"]["trading"] == 3
+    assert Decimal(payload["turnover_total"]) == Decimal("600")
+    breadth = payload["breadth"]
+    assert breadth["missing_change"] == 3
+    assert (breadth["up"], breadth["down"], breadth["flat"]) == (None, None, None)
+    assert {
+        (gap["key"], gap["reason"], gap["message"]) for gap in payload["gaps"]
+        if gap["key"] == "market.breadth"
+    } == {("market.breadth", "no_source", "3 行缺涨跌幅比较值，未计入涨跌家数")}
+
+
 def test_market_overview_zero_denominator_keeps_width_null(world: OverviewState) -> None:
     world.licence = LICENCE_A
     world.facts = [
@@ -1420,7 +1451,6 @@ def test_close_suspension_rejects_untrusted_bar(invalid_bar: MarketFact) -> None
     "changes",
     [
         pytest.param({"close": None}, id="missing-close"),
-        pytest.param({"pre_close": None}, id="missing-pre-close"),
         pytest.param({"is_suspended": None}, id="unknown-suspension"),
     ],
 )
