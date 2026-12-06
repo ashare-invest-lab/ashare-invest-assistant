@@ -946,7 +946,6 @@ def test_rt03_stream_malformed_missing_naive_and_mixed_offsets(stream: Stream) -
     assert (actual, frames[0]["data_as_of"]) == (expected, "2041-06-07T09:59:50+08:00")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_daily_change_pct_rounds(world: World) -> None:
     world.now = at(DAY, "17:10")
     world.daily(WATCH, DAY, world.now, 4, pre_close=3)
