@@ -207,6 +207,7 @@ def schedule(
     now: dt.datetime,
     apply: bool,
     grant_reader: GrantReader | None = None,
+    history_expires_at: dt.datetime | None = None,
 ) -> Schedule:
     from app.ingest import daily_bars as fetcher
     from app.ingest.daily_bars_consumer import _authorized
@@ -289,6 +290,7 @@ def schedule(
                         conn, user_id=owner, trade_date=page[-1], batch_kind="backfill",
                         window_trading_days=len(page), codes=[code], call_cap=cap, now=now,
                         multiday=f"{scope}:{session_digest(page)}:{page[0]}",
+                        history_expires_at=history_expires_at,
                         grant_reader=lambda _: grant,
                     )
     issue = None

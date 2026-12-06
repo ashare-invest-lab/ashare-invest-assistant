@@ -699,6 +699,124 @@ def restart_history_worker(w, monkeypatch):
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: new_core)
 
 
+@pytest.mark.parametrize("boundary", ["restart", "wait", "wire", "day"])
+def test_registered_history_page_expires_before_send(history_window, monkeypatch, boundary):
+    import json
+    import time
+
+    from app.ingest import daily_bars_plan, egress
+
+    w = history_window
+    deadline = NOW + dt.timedelta(minutes=1)
+    if boundary == "day":
+        deadline = NOW + dt.timedelta(days=1)
+    w.config.update(expires_at=deadline.isoformat(), batch_calls=1, max_calls=1)
+    w.order.write_text(json.dumps(w.config))
+    w.heartbeat()
+    assert [row.status for row in history_ledger(w)] == ["pending"] and not w.calls
+    parent = history_progress(w)
+    assert parent.stats["registered"] == 1 and parent.stats["batches"] == 1
+    restart_history_worker(w, monkeypatch)
+    # A replacement with the same scope must not extend the already registered page.
+    w.order.write_text(json.dumps({
+        **w.config, "expires_at": (deadline + dt.timedelta(days=1)).isoformat()
+    }))
+    crossed = []
+    if boundary == "wait":
+        w.stamp = deadline - dt.timedelta(microseconds=1)
+        with w.engine.begin() as conn:
+            conn.execute(insert(egress.pacing.limits).values(scope="provider", finished_at=w.stamp))
+
+        def wait(seconds):
+            crossed.append("wait")
+            w.stamp += dt.timedelta(seconds=seconds)
+
+        monkeypatch.setattr(egress.pacing, "_clock", lambda _: w.stamp)
+        monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=time.monotonic, sleep=wait))
+    elif boundary == "wire":
+        mark = egress.pacing.mark_wire
+
+        def mark_then_expire(engine, slot):
+            mark(engine, slot)
+            assert history_ledger(w)[0].stats["reserved"] == 1
+            crossed.append("wire")
+            w.stamp = deadline
+
+        monkeypatch.setattr(egress.pacing, "mark_wire", mark_then_expire)
+    elif boundary == "day":
+        w.stamp = dt.datetime.combine(NOW.date(), daily_bars_plan.BACKFILL_LATEST_START, NOW.tzinfo)
+    else:
+        w.stamp = deadline
+    w.heartbeat()
+    assert not w.calls and not w.halt.exists()
+    row, = history_ledger(w)
+    assert row.status == "failed" and "daily_bars_batch_expired" in row.stats["issues"]
+    assert row.stats["history_expires_at"] == parent.stats["expires_at"]
+    assert row.stats.get("reserved", 0) == row.stats.get("settled", 0) == 0
+    assert history_progress(w) == parent
+    with w.engine.connect() as conn:
+        assert conn.execute(
+            select(outbox.c.attempted_at, outbox.c.error_code, pipeline_runs.c.status)
+            .join_from(outbox, pipeline_runs)
+        ).one() == (None, "daily_bars_batch_expired", "failed")
+        assert not conn.scalar(select(daily_bars.c.code))
+        if boundary in ("wait", "wire"):
+            assert crossed == [boundary]
+            limits = conn.execute(select(egress.pacing.limits)).all()
+            assert {r.scope for r in limits} == {"provider", "history", f"licence:{w.active.licence_id}"}
+            assert all(r.http_attempts == r.quota_units == 0 and not r.wire_charged
+                       and r.token is None for r in limits)
+            assert conn.scalars(select(ingest_request_log.c.status).where(
+                ingest_request_log.c.endpoint_key == "daily_bars.history"
+            )).all() == ["dropped"]
+    restart_history_worker(w, monkeypatch)
+    w.heartbeat()
+    assert not w.calls and history_ledger(w) == [row] and history_progress(w) == parent
+
+
+@pytest.mark.parametrize("case", ["valid", "expired", "missing", "malformed", "manual"])
+def test_history_page_uses_original_registration_proof(history_window, monkeypatch, case):
+    import json
+
+    from app.ingest.daily_bars_multiday import MultidayBatch, schedule
+
+    w = history_window
+    if case == "manual":
+        w.order.unlink()
+        with w.engine.begin() as conn:
+            plan = schedule(conn, owner=OWNER, codes=CODES[:1], start=w.start, end=w.end,
+                            batch=MultidayBatch("HIST-MANUAL", 1), now=w.stamp, apply=True)
+            assert plan.enqueued == 1
+    else:
+        deadline = NOW + dt.timedelta(minutes=1)
+        w.config.update(expires_at=deadline.isoformat(), batch_calls=1, max_calls=1)
+        w.order.write_text(json.dumps(w.config))
+        w.heartbeat()
+        with w.engine.begin() as conn:
+            # The old fetch ledger has no copy of the range deadline.
+            stats = dict(history_ledger(w)[0].stats)
+            del stats["history_expires_at"]
+            if case == "malformed":
+                stats["history_expires_at"] = deadline.replace(tzinfo=None).isoformat()
+            conn.execute(update(pipeline_runs).where(
+                pipeline_runs.c.step == "daily_bars.fetch"
+            ).values(stats=stats))
+        if case == "missing":
+            w.order.unlink()
+        elif case == "expired":
+            w.order.write_text(json.dumps({**w.config, "expires_at": NOW.replace(hour=23).isoformat()}))
+            w.stamp = deadline
+    restart_history_worker(w, monkeypatch)
+    w.heartbeat()
+    row, = history_ledger(w)
+    if case in ("valid", "manual"):
+        assert row.status == "done" and len(w.calls) == 1
+        assert row.stats["reserved"] == row.stats["settled"] == 1
+    else:
+        assert not w.calls and row.status == "failed" and not w.halt.exists()
+        assert "daily_bars_batch_expired" in row.stats["issues"]
+
+
 def test_historical_batches_advance_without_beat_submission(history_window, monkeypatch):
     w = history_window
     w.heartbeat()
@@ -907,7 +1025,8 @@ def test_history_authorized_budget_stops_with_gaps(history_window, monkeypatch):
     assert history_ledger(w) == saved and len(w.calls) == 2
 
 
-def test_history_restart_keeps_inflight_unknown_page_and_original_key(history_window, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_history_restart_keeps_inflight_unknown_page_and_original_key(history_window, monkeypatch, expired):
     from functools import partial
 
     from app.ingest import egress
@@ -928,6 +1047,8 @@ def test_history_restart_keeps_inflight_unknown_page_and_original_key(history_wi
     before = history_ledger(w)
     reserved = next(row for row in before if row.stats.get("reserved") == 1)
     restart_history_worker(w, monkeypatch)
+    if expired:
+        w.stamp = dt.datetime.fromisoformat(w.config["expires_at"])
     for _ in range(4):
         w.heartbeat()
     after = history_ledger(w)

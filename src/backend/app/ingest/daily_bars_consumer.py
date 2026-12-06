@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -123,10 +124,34 @@ def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
     )
 
 
-def _cutoff(item: RowMapping) -> dt.datetime:
+def _continuation_tag(item: RowMapping) -> str | None:
+    key = item.get("idempotency_key", "")
+    if ":universe=multiday_history:" in key:
+        match = re.search(r":call_cap=(HIST-[A-F0-9]{20}-[A-F0-9]{6})\Z", key)
+        if match:
+            return match[1]
+    return None
+
+
+def _cutoff(item: RowMapping, conn: Connection | None = None) -> dt.datetime:
     day = item["created_at"].astimezone(BEIJING).date()
     if item["batch_kind"] == "backfill":
-        return dt.datetime.combine(day, daily_bars_plan.BACKFILL_LATEST_START, BEIJING)
+        daily = dt.datetime.combine(day, daily_bars_plan.BACKFILL_LATEST_START, BEIJING)
+        if tag := _continuation_tag(item):
+            from app.ingest.daily_history_continuation import legacy_expiry
+
+            stats = item["stats"]
+            expiry = None
+            if "history_expires_at" in stats:
+                with suppress(TypeError, ValueError):
+                    expiry = dt.datetime.fromisoformat(stats["history_expires_at"])
+            elif conn is not None:
+                expiry = legacy_expiry(conn, item, tag)
+            if expiry is None or expiry.utcoffset() is None:
+                # No verifiable range deadline. Never fall back to a longer day window.
+                return dt.datetime.min.replace(tzinfo=dt.UTC)
+            return min(daily, expiry)
+        return daily
     return dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING)
 
 
@@ -477,7 +502,8 @@ def process(
                 _finish_with_issue(conn, item, "daily_bars_upstream_halted", now, halted=True)
                 return "halted"
             paused = _pause(conn, item, now)
-            if max(now, paused or now) >= _cutoff(item):
+            cutoff = _cutoff(item, conn)
+            if max(now, paused or now) >= cutoff:
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
             if paused or (multiday and multi.held(conn, now, halt, paused_check)):
                 return "delayed"
@@ -686,7 +712,6 @@ def process(
 
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
-            cutoff = _cutoff(item)
             exempt_parent = None
             with engine.begin() as conn:
                 current = conn.execute(select(outbox).where(outbox.c.id == item_id)
@@ -838,7 +863,8 @@ def process(
                     raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
-                if exc.code in {
+                expired = exc.code == "wire_authorization_denied" and _continuation_tag(item)
+                if expired or exc.code in {
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
                 }:
@@ -851,6 +877,8 @@ def process(
                                     status="pending", error_code=SEGMENT_YIELDED,
                                 ))
                             release_unsent_reservation(conn)
+                    if expired:
+                        raise DailyBarsPlanError("daily_bars_batch_expired") from None
                     window_deferred = history_window_deferred = True
                     raise HistoryWindowDeferredError() from None
                 if approval is not None:
@@ -972,7 +1000,6 @@ def process(
                     retry = dt.datetime.combine(recognized.astimezone(BEIJING).date() +
                                                 dt.timedelta(days=1), dt.time(), BEIJING)
                 retry = max(retry, _pause(conn, item, recognized) or retry)
-                cutoff = _cutoff(item)
                 stats["cutoff"] = cutoff.isoformat()
                 outcome, issue = ("failed" if attempted else "pending"), error
                 if response["classification"] != "data_missing":
@@ -1064,6 +1091,8 @@ def process(
                     **(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
+                            **({"wire_allowed": lambda: fetcher._stamp(clock) < cutoff}
+                               if _continuation_tag(item) else {}),
                             **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(
@@ -1782,7 +1811,7 @@ def next_daily_work(
             return item, scope
         now = fetcher._stamp(clock)
         paused = _pause(conn, item, now)
-        if max(now, paused or now) < _cutoff(item) and (
+        if max(now, paused or now) < _cutoff(item, conn) and (
             paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
         ):
             continue
