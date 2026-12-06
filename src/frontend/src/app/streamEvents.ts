@@ -154,7 +154,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          const next = { ...old, ...patch, data_as_of: patch.t };
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }

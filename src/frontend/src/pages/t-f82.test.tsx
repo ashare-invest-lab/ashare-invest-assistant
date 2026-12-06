@@ -50,7 +50,7 @@ describe('T-F82 stream consumption', () => {
     const quote = qc.getQueryData<Record<string, unknown>>(['quotes', row.security_code])!;
     expect(terminal.quote).toMatchObject({ price: '12.34', change_pct: '1.20', amount: '5678', t: '2026-11-02T10:41:00+08:00' });
     expect(terminal.data_status).toBe(before.data_status);
-    expect(quote).toMatchObject({ price: '12.34', change_pct: '1.20', amount: '5678', t: '2026-11-02T10:41:00+08:00', data_as_of: '2026-11-02T10:41:01+08:00', data_status: 'stale' });
+    expect(quote).toMatchObject({ price: '12.34', change_pct: '1.20', amount: '5678', t: '2026-11-02T10:41:00+08:00', data_as_of: '2026-11-02T10:41:00+08:00', data_status: 'stale' });
     expect(quote).not.toHaveProperty('source');
     expect(quote).not.toHaveProperty('basis');
     expect(qc.getQueryData(['quotes', '999999.SZ'])).toBeUndefined();
