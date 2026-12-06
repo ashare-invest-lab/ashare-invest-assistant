@@ -47,7 +47,7 @@ def _base_url() -> str:
     configured = os.environ.get("AIA_TEST_DATABASE_URL") or os.environ.get("TT41_DATABASE_URL")
     if configured:
         return configured
-    pytest.skip("AIA_TEST_DATABASE_URL 与 TT41_DATABASE_URL 均未设置，跳过隔离 PostgreSQL 测试")
+    pytest.fail("AIA_TEST_DATABASE_URL 与 TT41_DATABASE_URL 均未设置", pytrace=False)
 
 
 def _psycopg_url(url: str) -> str:

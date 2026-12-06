@@ -10,7 +10,7 @@ import os
 import re
 import uuid
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +31,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
+from src.backend.tests.pg_fixture_cleanup import retry_drop_database
 
 from app.aggregates import pnl_day
 from app.aggregates.market_projection import project_daily_report_market
@@ -91,11 +92,20 @@ def _create_database() -> Iterator[Engine]:
     name = prefix[: 63 - len(suffix)] + suffix
     connect_args = {"connect_timeout": 3}
     admin = create_engine(base, isolation_level="AUTOCOMMIT", connect_args=connect_args)
-    try:
-        with admin.connect() as connection:
-            connection.execute(text(f'CREATE DATABASE "{name}"'))
-        engine = create_engine(base.set(database=name), connect_args=connect_args)
+
+    def drop_isolated_database() -> None:
+        with admin.connect() as conn:
+            statement = text(f'DROP DATABASE "{name}" WITH (FORCE)')
+            retry_drop_database(lambda: conn.execute(statement))
+
+    with ExitStack() as cleanup:
+        cleanup.callback(admin.dispose)
         try:
+            with admin.connect() as connection:
+                connection.execute(text(f'CREATE DATABASE "{name}"'))
+            cleanup.callback(drop_isolated_database)
+            engine = create_engine(base.set(database=name), connect_args=connect_args)
+            cleanup.callback(engine.dispose)
             with engine.begin() as conn:
                 conn.execute(text("CREATE EXTENSION btree_gist"))
                 conn.execute(text("CREATE EXTENSION pg_trgm"))
@@ -110,16 +120,10 @@ def _create_database() -> Iterator[Engine]:
                     )
                 )
             yield engine
-        finally:
-            engine.dispose()
-            with admin.connect() as conn:
-                conn.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
-    except OperationalError:
-        raise pytest.fail.Exception(
-            "Cannot connect to PostgreSQL via AIA_TEST_DATABASE_URL", pytrace=False
-        ) from None
-    finally:
-        admin.dispose()
+        except OperationalError:
+            raise pytest.fail.Exception(
+                "Cannot connect to PostgreSQL via AIA_TEST_DATABASE_URL", pytrace=False
+            ) from None
 
 
 def test_database_requires_explicit_test_url(monkeypatch: pytest.MonkeyPatch) -> None:
