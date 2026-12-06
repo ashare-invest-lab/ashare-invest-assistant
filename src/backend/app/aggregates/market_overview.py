@@ -4,7 +4,7 @@ import datetime as dt
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
@@ -24,12 +24,13 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
+from app.marketdata.change_pct import RATIO_QUANTUM, change_pct_text, daily_change_pct
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
-RATIO_QUANTUM = Decimal("0.0001")
+_change_pct_text = change_pct_text
 FULL_MARKET_ENDPOINT = "mairui.ssjy_all"
 
 
@@ -105,17 +106,6 @@ def _decimal(value: object) -> Decimal | None:
 def _text(value: object) -> str | None:
     number = _decimal(value)
     return format(number, "f") if number is not None else None
-
-
-def _change_pct_text(value: Decimal | None) -> str | None:
-    if value is None:
-        return None
-    quantized = value.quantize(RATIO_QUANTUM, rounding=ROUND_HALF_UP)
-    formatted = format(value, "f")
-    fractional_digits = len(formatted.partition(".")[2])
-    if value == quantized and fractional_digits <= 4:
-        return formatted
-    return format(quantized, "f")
 
 
 def _aware(value: object) -> dt.datetime | None:
@@ -513,11 +503,7 @@ def _row_metrics(
     price = _decimal(_row_value(row, "close")) if close_mode else _decimal(_row_value(row, "price"))
     if close_mode:
         previous = _decimal(_row_value(row, "pre_close"))
-        change = (
-            None
-            if price is None or previous in (None, Decimal(0))
-            else (price - previous) / previous * 100
-        )
+        change = daily_change_pct(price, previous)
         volume = _decimal(_row_value(row, "volume"))
         amount = _decimal(_row_value(row, "amount"))
         suspended = _row_value(row, "is_suspended")
@@ -881,7 +867,7 @@ def _overview(
         if row is not None:
             price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
             card.price = _text(price)
-            card.change_pct = _change_pct_text(change)
+            card.change_pct = change_pct_text(change)
             card.amount = _text(amount)
             card.t = _row_time(row, close_mode)
             if card.t is not None:
