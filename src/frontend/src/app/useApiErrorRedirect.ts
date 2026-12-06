@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
 import { onGlobalApiError } from '../api/errorPolicy';
-import { clearEtagCache } from '../api/client';
+import { clearSessionQueries } from './queryClient';
 
 /**
  * 订阅全局 API 错误：401 AUTH_REQUIRED → /login?next=（评审 M2；v0.2.5 删除了同意门槛与开通引导页）；
@@ -27,8 +27,7 @@ export function useApiErrorRedirect(): { csrfExpired: boolean; dismissCsrf: () =
         }
         if (action === 'login') {
           if (here.current.startsWith('/login')) return;
-          clearEtagCache();
-          qc.clear();
+          clearSessionQueries(qc);
           navigate(`/login?next=${next}`, { replace: true });
         }
       }),

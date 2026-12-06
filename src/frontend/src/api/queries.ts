@@ -1,13 +1,14 @@
-import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
-import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { compareNotificationTime } from '../lib/notifications';
+import { advanceQuoteObservation, closedSessionQuoteDate, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
 import type {
   BarsResponse, CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
-  SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
+  SignalEvent, Suggestion, SuggestionListItem, TerminalQuote, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
 } from './types';
 import type { BarAdjust, BarFreq } from './enums';
 
@@ -43,43 +44,109 @@ export const ME_POLL_MS = 60_000;
 export const useMe = () =>
   useQuery({ queryKey: qk.me, queryFn: ({ signal }) => apiGet<Me>('/me', undefined, signal), refetchInterval: ME_POLL_MS });
 
-async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
+type QuoteSnapshot = TerminalResponse | TodayResponse;
+type QuoteRead = {
+  client: QueryClient;
+  before: QuoteSnapshot | undefined;
+  revalidated: boolean;
+  signal: AbortSignal;
+  terminalScope?: TerminalScope;
+  sessionUntil: string | null;
+  date: string | null;
+};
+// 关联单次 HTTP 结果，在 TanStack 提交缓存时读取最新 SSE 行。
+const quoteReads = new WeakMap<QuoteSnapshot, QuoteRead>();
+
+async function readQuoteSnapshot<T extends QuoteSnapshot>(
   client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
   terminalScope?: TerminalScope,
 ) {
-  let revalidated = false;
+  const read: QuoteRead = {
+    client, before: client.getQueryData<T>(key), revalidated: false, signal, terminalScope,
+    sessionUntil: null, date: null,
+  };
   let sessionCheckedAt: string | null = null;
   const snapshot = await request<T>('GET', path, {
-    params, signal,
+    // 条件读取只用本客户端的 ETag。reset 清掉它后，浏览器也须读取完整响应。
+    params, signal, cache: 'no-store',
     onResponse: (response) => {
-      if (terminalScope !== undefined && (response.ok || response.status === 304)) {
-        recordTerminalSessionCheck(client, terminalScope, response.headers.get('X-Terminal-Session-Until'));
-      }
+      read.sessionUntil = response.headers.get('X-Terminal-Session-Until');
       if (response.status !== 304) return;
-      revalidated = true;
+      read.revalidated = true;
       if (terminalScope !== undefined) {
         const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
         if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
       }
-      advanceQuoteObservation(client, response.headers.get('Date'));
+      read.date = response.headers.get('Date');
     },
   });
-  const current = revalidated ? client.getQueryData<T>(key) : undefined;
-  const previous = current && current.account_id === snapshot.account_id && current.trade_date === snapshot.trade_date ? current : undefined;
-  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot), sessionCheckedAt };
+  const result = { ...snapshot, server_time: sessionCheckedAt ?? snapshot.server_time };
+  quoteReads.set(result, read);
+  return result;
 }
 
-function mergeQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
-  rows: T[], previous: T[] | undefined, freshness: QuoteFreshnessOptions,
+function hasCloseEvidence(quote: TerminalQuote) {
+  return quote.price != null && quote.price !== ''
+    && (quote.formal_close_at === quote.t || quote.closing_snapshot_at === quote.t);
+}
+
+function cachedQuoteWins(cached: TerminalQuote, incoming: TerminalQuote | null) {
+  if (zonedQuoteTime(cached.t) === null) return false;
+  if (!incoming || zonedQuoteTime(incoming.t) === null) return true;
+  const delta = compareNotificationTime(cached.t, incoming.t);
+  if (delta !== 0) return delta > 0;
+  const sameValues = cached.price === incoming.price && cached.change_pct === incoming.change_pct && cached.amount === incoming.amount;
+  return !sameValues || hasCloseEvidence(cached) || !hasCloseEvidence(incoming);
+}
+
+type SnapshotRow = Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>;
+
+function mergeQuoteRows<T extends SnapshotRow>(
+  rows: T[], current: SnapshotRow[] | undefined, before: SnapshotRow[] | undefined, freshness: QuoteFreshnessOptions,
+  restWins: (quote: TerminalQuote | null) => boolean,
 ): T[] {
-  const byCode = new Map(previous?.map((row) => [row.security_code, row.quote]));
+  const currentByCode = new Map(current?.map(row => [row.security_code, row]));
+  const beforeByCode = new Map(before?.map(row => [row.security_code, row]));
   return rows.map((row) => {
-    const cachedQuote = byCode.get(row.security_code);
-    const cachedAt = quoteTime(cachedQuote?.t);
-    // 304 复用 HTTP 快照及其服务端状态，仅以较新的缓存行情覆盖同一证券的报价。
-    const next = cachedQuote && cachedAt !== null && cachedAt > (quoteTime(row.quote?.t) ?? -Infinity) ? { ...row, quote: cachedQuote } : row;
+    const cached = currentByCode.get(row.security_code);
+    const prior = beforeByCode.get(row.security_code);
+    const next = cached?.quote && (cached.quote !== prior?.quote || cached.data_as_of !== prior?.data_as_of)
+      && !restWins(row.quote) && cachedQuoteWins(cached.quote, row.quote)
+      ? { ...row, quote: cached.quote, data_as_of: cached.data_as_of } : row;
     return withQuoteFreshness(next, next.quote?.t, freshness);
   });
+}
+
+function sameSnapshotContext(current: QuoteSnapshot | undefined, incoming: QuoteSnapshot) {
+  return current?.account_id === incoming.account_id && current?.trade_date === incoming.trade_date;
+}
+
+function shareQuoteSnapshot(client: QueryClient, current: unknown, incoming: unknown, scope?: TerminalScope) {
+  const snapshot = incoming as QuoteSnapshot;
+  const read = quoteReads.get(snapshot);
+  if (read?.client !== client || read.terminalScope !== scope) return replaceEqualDeep(current, incoming);
+  quoteReads.delete(snapshot);
+  if (read.signal.aborted) return current;
+
+  const latest = current as QuoteSnapshot | undefined;
+  if (latest && latest !== read.before && !sameSnapshotContext(read.before, latest) && !sameSnapshotContext(latest, snapshot)) return latest;
+  if (scope !== undefined) recordTerminalSessionCheck(client, scope, read.sessionUntil);
+  if (read.revalidated) advanceQuoteObservation(client, read.date);
+  const cached = sameSnapshotContext(latest, snapshot) ? latest : undefined;
+  // 200 只保护在途更新。304 则要保留请求开始前已缓存的 SSE 行。
+  const before = !read.revalidated && sameSnapshotContext(read.before, snapshot) ? read.before : undefined;
+  const freshness = quoteFreshnessAt(client, snapshot);
+  // REST 200 可以确认行情已不可用，或确认当日正式收盘。盘后 SSE 时间可能更晚。
+  const restWins = (quote: TerminalQuote | null) => !read.revalidated && (quote === null || (
+    quote.formal_close_at === quote.t
+    && closedSessionQuoteDate(quote.t, { now: snapshot.server_time, session: snapshot.session, tradeDate: snapshot.trade_date }) !== null
+  ));
+  const rows = (value: QuoteSnapshot | undefined) => value && ('rows' in value ? value.rows : value.focus.items);
+  const merge = <T extends SnapshotRow>(items: T[]) => mergeQuoteRows(items, rows(cached), rows(before), freshness, restWins);
+  const merged = 'rows' in snapshot
+    ? { ...snapshot, rows: merge(snapshot.rows) }
+    : { ...snapshot, focus: { ...snapshot.focus, items: merge(snapshot.focus.items) } };
+  return replaceEqualDeep(current, merged);
 }
 
 export const useTerminal = (scope: TerminalScope) => {
@@ -87,19 +154,11 @@ export const useTerminal = (scope: TerminalScope) => {
   const polling = useStreamPolling();
   return useQuery({
     queryKey: qk.terminal(scope),
-    queryFn: async ({ queryKey, signal }) => {
-      const { snapshot, previous, freshness, sessionCheckedAt } = await readQuoteSnapshot<TerminalResponse>(
-        client, queryKey, '/terminal', { scope }, signal, scope,
-      );
-      return {
-        ...snapshot,
-        server_time: sessionCheckedAt ?? snapshot.server_time,
-        rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness),
-      };
-    },
+    queryFn: ({ queryKey, signal }) => readQuoteSnapshot<TerminalResponse>(client, queryKey, '/terminal', { scope }, signal, scope),
+    structuralSharing: (current, incoming) => shareQuoteSnapshot(client, current, incoming, scope),
     placeholderData: keepPreviousData,
     // 契约 §8：SSE 连上时由 quote / suggestion 等事件更新；断线（或未启用）时退回 ≥ 15 秒带 If-None-Match 轮询（T-F14）
-    refetchInterval: polling ? 15_000 : false,
+    refetchInterval: (query) => polling && todayPollMs(query.state.data?.session),
   });
 };
 
@@ -112,11 +171,8 @@ export const useToday = () => {
   const polling = useStreamPolling();
   return useQuery({
     queryKey: qk.today,
-    queryFn: async ({ queryKey, signal }) => {
-      const { snapshot, previous, freshness } = await readQuoteSnapshot<TodayResponse>(client, queryKey, '/today', undefined, signal);
-      const items = mergeQuoteRows(snapshot.focus.items, previous?.focus.items, freshness);
-      return { ...snapshot, focus: { ...snapshot.focus, items } };
-    },
+    queryFn: ({ queryKey, signal }) => readQuoteSnapshot<TodayResponse>(client, queryKey, '/today', undefined, signal),
+    structuralSharing: (current, incoming) => shareQuoteSnapshot(client, current, incoming),
     placeholderData: keepPreviousData,
     // T-F14：SSE 连上时不轮询（事件触发失效重拉），断线时按 §8 退回轮询
     refetchInterval: (query) => (!polling ? false : todayPollMs(query.state.data?.session)),

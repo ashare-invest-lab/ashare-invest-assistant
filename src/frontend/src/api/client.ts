@@ -37,9 +37,19 @@ export class ApiError extends Error {
  * 304 时返回上一次 200 的响应体，而不是 undefined（评审 M1：否则 TanStack Query 会把空值写进缓存，表格瞬间变空）。
  * 键为完整 URL（含查询参数）；登出时调用 clearEtagCache()。
  */
-const etagCache = new Map<string, { etag: string; data: unknown }>();
-export function clearEtagCache() {
-  etagCache.clear();
+let etagCache = new Map<string, { etag: string; data: unknown }>();
+const etagGenerations = new Map<string, symbol>();
+export function clearEtagCache(paths?: readonly string[]) {
+  if (!paths) {
+    etagCache = new Map();
+    etagGenerations.clear();
+    return;
+  }
+  const urls = new Set(paths.map(path => buildUrl(path)));
+  for (const url of urls) etagGenerations.set(url, Symbol());
+  for (const key of etagCache.keys()) {
+    if (urls.has(key.split('?')[0])) etagCache.delete(key);
+  }
 }
 
 function isErrorBody(x: unknown): x is ApiErrorBody {
@@ -74,6 +84,7 @@ export interface RequestOptions {
   /** JSON 请求体；传 FormData 时按 multipart 发送（不手写 Content-Type，交给浏览器带 boundary） */
   body?: unknown;
   signal?: AbortSignal;
+  cache?: RequestCache;
   /** 契约 §1：写操作可带 Idempotency-Key，重试时复用同一个值 */
   idempotencyKey?: string;
   /** 拿到响应后（解析响应体之前）回调，用于读取响应头，例如注册页按 Date 校正时钟 */
@@ -87,7 +98,17 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
   const rel = buildUrl(path, opts.params);
   const url = fetchUrl(rel);
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const cached = method === 'GET' ? etagCache.get(rel) : undefined;
+  const sessionCache = etagCache;
+  const resource = rel.split('?')[0];
+  const generation = etagGenerations.get(resource);
+  const cached = method === 'GET' ? sessionCache.get(rel) : undefined;
+  const checkRead = () => {
+    if (method !== 'GET') return;
+    opts.signal?.throwIfAborted();
+    if (sessionCache !== etagCache || generation !== etagGenerations.get(resource)) {
+      throw new DOMException('Request cache invalidated', 'AbortError');
+    }
+  };
   if (cached) headers['If-None-Match'] = cached.etag;
   const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData;
   if (opts.body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
@@ -104,18 +125,25 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
       body: opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
       credentials: 'same-origin',
       signal: opts.signal,
+      cache: opts.cache,
     });
   } catch (e) {
+    checkRead();
     if ((e as Error)?.name === 'AbortError') throw e;
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
+  checkRead();
   opts.onResponse?.(res);
   if (res.status === 304) {
     if (cached) return cached.data as T;
     throw new ApiError(304, 'NOT_MODIFIED', '服务端返回 304，但本地没有可复用的数据', null, res.headers.get('X-Request-Id'));
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) {
+    if (method === 'GET') sessionCache.delete(rel);
+    return undefined as T;
+  }
   const text = await res.text();
+  checkRead();
   let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
@@ -130,7 +158,8 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     throw new ApiError(res.status, 'HTTP_ERROR', `HTTP ${res.status}`, null, res.headers.get('X-Request-Id'), rel);
   }
   const etag = method === 'GET' ? res.headers.get('ETag') : null;
-  if (etag) etagCache.set(rel, { etag, data });
+  if (etag) sessionCache.set(rel, { etag, data });
+  else if (method === 'GET') sessionCache.delete(rel);
   return data as T;
 }
 

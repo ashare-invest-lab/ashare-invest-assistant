@@ -309,14 +309,17 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     await tick();
     expect(watch.cache().rows[45]).toMatchObject({ quote: { t: latest }, data_status: 'stale' });
     expect(watch.cache().rows[46].data_status).toBe('fresh');
+    const before304 = watch.cache().rows[45];
     await act(() => watch.read());
     await tick();
     expect(watch.reads).toEqual([null, 'W/"synthetic-watch"']);
     expect(quoteFreshnessAt(watch.client, watch.cache()).now).toEqual(new Date('2026-11-02T10:31:30+08:00'));
     expect(watch.cache().rows[46].data_status).toBe('stale');
-    // 304 重建保留更新行情的目标行，AG Grid 最终仍只对每个已提交节点刷新一次。
+    expect(watch.cache().rows[45]).toBe(before304);
+    expect(before304.data_as_of).toBe(latest);
+    // 304 保留目标行报价和截至，只有邻行因计龄变化进入事务。
     expect(enqueue.mock.calls.map(([transaction]) => transaction.update?.map((item) => item.security_code)))
-      .toEqual([[target], [target], [target], [target, neighbor]]);
+      .toEqual([[target], [target], [target], [neighbor]]);
     expect(targetNode.data?.quote?.t).toBe(firstT);
     expect(api.getRowNode(neighbor)?.data?.data_status).toBe('fresh');
     expect(cell(target)?.textContent).toBe('46.00');

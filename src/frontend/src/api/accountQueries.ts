@@ -1,8 +1,9 @@
+import { clearSessionQueries } from '../app/queryClient';
 /**
  * T-F02 / T-F02a / T-F04 的查询与变更（TanStack Query）。路径与请求体对齐契约 v0.2.5 §7.1 / §7.2 / §7.9。
  */
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, apiGet, clearEtagCache, apiPatch, apiPost, apiPut, apiUpload, buildUrl, fetchUrl, request, setCsrfToken } from './client';
+import { ApiError, apiGet, apiPatch, apiPost, apiPut, apiUpload, buildUrl, fetchUrl, request, setCsrfToken } from './client';
 import { noteServerDate } from '../lib/serverClock';
 import { useCursorPages } from '../lib/cursorPaging';
 import type {
@@ -42,8 +43,7 @@ export function useLogin() {
     onSuccess: (r) => {
       setCsrfToken(r.csrf_token);
       // 登录后整体刷新：其他用户的缓存（含 ETag 条件请求缓存）不能沿用
-      clearEtagCache();
-      qc.clear();
+      clearSessionQueries(qc);
       qc.setQueryData(qk.me, r.user);
     },
   });
@@ -55,8 +55,7 @@ export function useLogout() {
     // 无论服务端是否成功，本地都清掉 CSRF、ETag 与查询缓存
     onSettled: () => {
       setCsrfToken(null);
-      clearEtagCache();
-      qc.clear();
+      clearSessionQueries(qc);
     },
   });
 }

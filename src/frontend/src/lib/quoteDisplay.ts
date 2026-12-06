@@ -4,6 +4,7 @@ import { QUOTE_CLOSE_PRICE } from '../i18n/labels';
 import { fmtTime } from './format';
 
 export { quoteClockText } from './format';
+export { parseCloseTime as zonedQuoteTime };
 
 export interface QuoteFreshnessOptions {
   /** 聚合行情用服务端时钟计龄，测试可传固定观察时点。 */
@@ -23,6 +24,10 @@ const shanghaiClock = new Intl.DateTimeFormat('en-CA', {
 export function quoteTime(value: unknown): number | null {
   const parsed = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function clearQuoteObservation(client: QueryClient) {
+  quoteObservations.delete(client);
 }
 
 export function advanceQuoteObservation(client: QueryClient, at: unknown): boolean {
