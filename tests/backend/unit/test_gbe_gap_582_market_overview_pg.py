@@ -113,20 +113,22 @@ def seed_quote(
     code: str,
     batch: UUID,
     *,
+    ts: dt.datetime = NOW,
     fetched_at: dt.datetime = NOW,
     complete: bool = True,
+    price: int = 120,
 ) -> None:
     conn.execute(
         insert(quotes_snapshot).values(
             code=code,
-            ts=NOW,
+            ts=ts,
             fetched_at=fetched_at,
             source="mairui",
             source_licence_id=licence,
             batch_id=batch,
-            price=120 if complete else None,
+            price=price if complete else None,
             pct_change=1 if complete else None,
-            amount=12000 if complete else None,
+            amount=price * 100 if complete else None,
         )
     )
 
@@ -337,6 +339,99 @@ def test_m1206_mo01_future_peer_outside_market_scope_blocks_legacy_batch_on_pg(
     assert (card.security_code, card.price, result.data_as_of) == (
         COMPLETE_INDEX, "11.0000", older,
     )
+
+
+def test_m1206_mo01_future_peer_outside_trade_day_blocks_legacy_batch_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    old_batch, new_batch = uuid4(), uuid4()
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(conn, licence, COMPLETE_INDEX, old_batch, ts=older, fetched_at=older, price=11)
+        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=newer, fetched_at=newer, price=98)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "98.0000", newer)
+
+    with pg_engine.begin() as conn:
+        # The same index has a prior-day quote that was fetched after the cutoff.
+        seed_quote(
+            conn, licence, COMPLETE_INDEX, new_batch,
+            ts=NOW - dt.timedelta(days=1), fetched_at=NOW + dt.timedelta(seconds=1),
+        )
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "11.0000", older)
+
+
+def test_m1206_mo01_skips_consecutive_legacy_batches_with_future_rows_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    oldest_batch, middle_batch, newest_batch = uuid4(), uuid4(), uuid4()
+    oldest, middle, newest = (NOW - dt.timedelta(minutes=n) for n in (3, 2, 1))
+    future_fetch = NOW + dt.timedelta(seconds=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_quote(
+            conn, licence, COMPLETE_INDEX, oldest_batch, ts=oldest, fetched_at=oldest, price=11,
+        )
+        for batch, stamp, price in ((middle_batch, middle, 97), (newest_batch, newest, 98)):
+            seed_quote(
+                conn, licence, COMPLETE_INDEX, batch, ts=stamp, fetched_at=stamp, price=price
+            )
+            seed_quote(
+                conn, licence, COMPLETE_INDEX, batch,
+                ts=stamp - dt.timedelta(seconds=1), fetched_at=future_fetch,
+            )
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price) == (COMPLETE_INDEX, "11.0000")
+    assert result.data_as_of == oldest
+
+    with pg_engine.begin() as conn:
+        seed_quote(
+            conn, licence, COMPLETE_INDEX, oldest_batch,
+            ts=oldest - dt.timedelta(seconds=1), fetched_at=future_fetch,
+        )
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    assert_unavailable(result, [COMPLETE_INDEX])
+    assert ("market", GapReason.NO_SOURCE) in [(gap.key, gap.reason) for gap in result.gaps]
+
+
+def test_m1206_mo01_future_ts_blocks_legacy_batch_only_for_same_licence_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    old_batch, new_batch = uuid4(), uuid4()
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    future_ts = NOW + dt.timedelta(seconds=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_security(conn, INCOMPLETE_INDEX, kind="etf")
+        seed_quote(conn, licence, COMPLETE_INDEX, old_batch, ts=older, fetched_at=older, price=11)
+        seed_quote(conn, licence, COMPLETE_INDEX, new_batch, ts=newer, fetched_at=newer, price=98)
+        seed_quote(conn, other_licence, INCOMPLETE_INDEX, new_batch, ts=future_ts, fetched_at=NOW)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "98.0000", newer)
+
+    with pg_engine.begin() as conn:
+        seed_quote(conn, licence, INCOMPLETE_INDEX, new_batch, ts=future_ts, fetched_at=NOW)
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (COMPLETE_INDEX, "11.0000", older)
 
 
 def test_market_overview_licence_unavailable_prefers_data_licence_gap(
