@@ -47,13 +47,16 @@ def _materials_current(
 ) -> bool:
     p = row.payload
     events = af._check_materials(deps, p)
-    if len(events) != sum(d.kind == "ex_rights" for d in deps):
+    rights_deps = [d for d in deps if d.kind == "ex_rights"]
+    sources = {d.source for d in rights_deps}
+    if len(events) != len(rights_deps) or len(sources) != 1:
         return False
+    source, = sources
     ids = set(row.dependency_ids)
     rights = af._heads(
         conn, af._scope(row.licence_id), c.scope != "synthetic", c.available_at <= cutoff,
         c.data_date.between(af._day(p["coverage_start"]), min(af._day(p["coverage_end"]), anchor)),
-        user_id=row.user_id, code=row.code, kind="ex_rights", source="tdx_gbbq",
+        user_id=row.user_id, code=row.code, kind="ex_rights", source=source,
     )
     # A later independent head is not covered by an earlier explicit replacement.
     extra = {(r.id, r.source_key) for r in rights if r.id not in ids}
@@ -103,7 +106,12 @@ def _eligible(
         if (not _intact(dep) or dep.data_date > days[-1] or dep.available_at > row.available_at
                 or not isinstance(receipt, str) or not receipt.strip()):
             return None
-        if dep.kind == "ex_rights" and dep.payload.get("ex_date") != str(dep.data_date):
+        if dep.kind == "ex_rights" and (
+            dep.source_key != dep.payload.get("snapshot_sha256")
+            or dep.payload.get("ex_date") != str(dep.data_date)
+        ):
+            return None
+        if dep.kind == "daily_bar" and dep.source_key != "none":
             return None
         if dep.kind == "daily_bar" and dep.data_date >= days[0]:
             bar = bars.get(str(dep.data_date))

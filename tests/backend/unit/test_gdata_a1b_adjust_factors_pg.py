@@ -259,7 +259,7 @@ def test_report_rechecks_visible_material_heads(
     assert adjustments.frozen_factors(conn, OWNER, code, T, stamp, revised) == []
 
 
-def test_report_requires_receipts_and_consistent_dates(
+def test_report_requires_receipts_and_consistent_keys_and_dates(
     conn: Connection, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.reports import adjustments
@@ -268,17 +268,21 @@ def test_report_requires_receipts_and_consistent_dates(
     monkeypatch.setitem(IDENTITY, "code", code)
     monkeypatch.setattr(adjustments, "active_licence_id", lambda *_: LICENCE)
     receipt = {"persisted_receipt": "fictional"}
-    for event_fields, bar_fields in [
-        (receipt, receipt), ({}, receipt), ({"persisted_receipt": " "}, receipt),
-        ({"persisted_receipt": 1}, receipt), (receipt | {"ex_date": END}, receipt),
-        (receipt, {"persisted_receipt": "\t"}), (receipt, {"persisted_receipt": None}),
+    valid_case = (receipt, receipt, SHA, "none")
+    for event_fields, bar_fields, event_key, bar_key in [
+        valid_case, (receipt, receipt, "b" * 64, "none"), (receipt, receipt, SHA, "qfq"),
+        ({}, receipt, SHA, "none"), ({"persisted_receipt": " "}, receipt, SHA, "none"),
+        ({"persisted_receipt": 1}, receipt, SHA, "none"),
+        (receipt | {"ex_date": END}, receipt, SHA, "none"),
+        (receipt, {"persisted_receipt": "\t"}, SHA, "none"),
+        (receipt, {"persisted_receipt": None}, SHA, "none"),
     ]:
         with conn.begin_nested() as scenario:
-            event = dependency(conn, day=D2, payload={
+            event = dependency(conn, day=D2, source_key=event_key, payload={
                 "snapshot_sha256": SHA, "ex_date": SECOND, "cash_per_share": "1",
                 **event_fields,
             })
-            previous = dependency(conn, "daily_bar", day=D1, payload={
+            previous = dependency(conn, "daily_bar", day=D1, source_key=bar_key, payload={
                 "trade_date": FIRST, "adj_type": "none", "close": "10",
                 **bar_fields,
             })
@@ -289,7 +293,7 @@ def test_report_requires_receipts_and_consistent_dates(
                 {"trade_date": d, "is_final": True, "close": "10"} for d in (FIRST, SECOND)
             ]}
             adjustments.freeze(conn, OWNER, LICENCE, [raw], [FIRST, SECOND, END], NOW)
-            valid = event_fields == bar_fields == receipt
+            valid = (event_fields, bar_fields, event_key, bar_key) == valid_case
             assert ("report_adjustment" in raw) == valid
             # Recheck a proof frozen by the old reader, with a correct content hash.
             bundle = read(conn, dates=[D1, D2, T], anchor=T)
