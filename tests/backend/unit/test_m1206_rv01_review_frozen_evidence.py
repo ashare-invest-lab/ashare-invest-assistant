@@ -1,5 +1,4 @@
 """RV-01：离线与隔离 PostgreSQL 验收，所有证据均为虚构夹具。"""
-# ruff: noqa: S101
 
 from __future__ import annotations
 
@@ -12,20 +11,13 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from fastapi.testclient import TestClient
-from psycopg import sql
-from pydantic import SecretStr
-from sqlalchemy import Connection, create_engine, event, insert, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import Engine, make_url
-from sqlalchemy.exc import ArgumentError
-from sqlalchemy.sql import Select
-
 from app.auth import deps
 from app.config import Settings, load_yaml_dir
 from app.db.tables.accounts import accounts, import_batches, trades
@@ -34,6 +26,14 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.main import create_app
 from app.reviews import service
+from fastapi.testclient import TestClient
+from psycopg import sql
+from pydantic import SecretStr
+from sqlalchemy import Connection, create_engine, event, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import URL, Engine, make_url
+from sqlalchemy.exc import ArgumentError
+from sqlalchemy.sql import Select
 
 CODE = "999991.SH"
 START = dt.date(2025, 1, 2)
@@ -42,6 +42,9 @@ COMMITTED = dt.datetime(2025, 1, 4, tzinfo=dt.UTC)
 CUTOFF = dt.datetime(2025, 1, 10, tzinfo=dt.UTC)
 METRICS = {"holding_return", "benchmark_return", "excess_return", "max_drawdown"}
 REVIEWS = "/api/v1/reviews"
+PG_LOOPBACK = "127.0.0.1"
+PG_CONNECTION_OVERRIDES = {"dbname", "host", "hostaddr", "port", "service"}
+PG_ALLOWED_QUERY_OPTIONS = {"application_name", "connect_timeout", "sslmode"}
 
 
 def _trade(
@@ -128,7 +131,7 @@ class EvidenceConnection:
             pytest.fail(f"未预期的查询表 {table}")
         return SimpleNamespace(all=lambda: rows, first=lambda: next(iter(rows), None))
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, calculation_as_of: dt.datetime = CUTOFF) -> dict[str, Any]:
         return service._snapshot_items(
             START,
             END,
@@ -139,7 +142,7 @@ class EvidenceConnection:
             conn=cast(Connection, self),
             owner=self.owner,
             trade_ids=[row.id for row in self.trades],
-            calculation_as_of=CUTOFF,
+            calculation_as_of=calculation_as_of,
         )
 
 
@@ -147,7 +150,9 @@ def _reject_market(*_args: object, **_kwargs: object) -> None:
     pytest.fail("指标关闭时调用了行情入口")
 
 
-@pytest.mark.parametrize("sentinel", ["_benchmark_and_drawdowns", "_market_rows", "daily_bars"])
+@pytest.mark.parametrize(
+    "sentinel", ["_benchmark_and_drawdowns", "_market_rows", "daily_bars"]
+)
 def test_rv01_disabled_metrics_never_read_market_rows(
     monkeypatch: pytest.MonkeyPatch, sentinel: str
 ) -> None:
@@ -156,7 +161,9 @@ def test_rv01_disabled_metrics_never_read_market_rows(
         monkeypatch.setattr(service, sentinel, _reject_market)
     db = EvidenceConnection()
     snapshot = db.snapshot()
-    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(row.id) for row in db.trades]
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [
+        str(row.id) for row in db.trades
+    ]
     assert snapshot["data_as_of"] == COMMITTED.isoformat()
     _assert_empty(snapshot)
 
@@ -196,44 +203,338 @@ def test_rv01_metrics_are_empty_and_simulated_trade_is_excluded() -> None:
     ]
 
 
-@pytest.fixture(scope="module")
-def pg() -> Iterator[Engine]:
+@pytest.mark.parametrize("count", [1, 2, 3, 4, 5])
+def test_rv01_enabled_metrics_freeze_excess_and_market_time(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    monkeypatch.setattr(service, "OUTCOME_METRICS_ENABLED", True)
+    db = EvidenceConnection()
+    first_buy = db.trades[0]
+    first_buy.traded_at -= dt.timedelta(seconds=1)
+    first_buy.quantity *= 2
+    first_buy.net_amount *= 2
+    db.trades.extend(
+        SimpleNamespace(**_trade(db.owner, db.batch.account_id, side))
+        for _ in range(count - 1)
+        for side in ("buy", "sell")
+    )
+    fetched_at = COMMITTED + dt.timedelta(days=1)
+    db.public_fetched_at = fetched_at
+    read_market_rows = service._market_rows
+
+    def market_rows(
+        conn: Connection,
+        code: str,
+        start: dt.date,
+        end: dt.date,
+        adj_type: str,
+        calculation_as_of: dt.datetime,
+    ) -> list[Any]:
+        if adj_type == "none":
+            # 基准用虚构点位，个股继续走实际行情查询与收盘校验。
+            return [
+                SimpleNamespace(
+                    trade_date=day, close=Decimal(close), fetched_at=COMMITTED
+                )
+                for day, close in [(START, 100), (END, 105)]
+            ]
+        return read_market_rows(conn, code, start, end, adj_type, calculation_as_of)
+
+    monkeypatch.setattr(service, "_market_rows", market_rows)
+    snapshot = db.snapshot()
+    assert snapshot["data_as_of"] == fetched_at.isoformat()
+    metrics = snapshot["outcome_metrics"]
+    assert set(metrics) == METRICS
+    for name, value in [
+        ("holding_return", 10),
+        ("benchmark_return", 5),
+        ("excess_return", 5),
+    ]:
+        metric = metrics[name]
+        assert metric["n"] == count
+        if count < 5:
+            assert metric["value"] is None
+            assert metric["label"] == "未验证"
+        else:
+            assert Decimal(metric["value"]) == value
+            assert "label" not in metric
+    assert metrics["max_drawdown"]["n"] == 0
+    assert "label" not in metrics["max_drawdown"]
+    assert [(gap["key"], gap["reason"]) for gap in snapshot["gaps"]] == [
+        ("outcome_metrics.holding_return", "user_input_missing"),
+        ("outcome_metrics.max_drawdown", "no_source"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("utc_time", "holding_gap"),
+    [
+        (dt.time(6, 59), "no_source"),
+        (dt.time(7), "user_input_missing"),
+    ],
+    ids=["before-close", "at-close"],
+)
+def test_rv01_enabled_metrics_gaps_at_shanghai_close(
+    monkeypatch: pytest.MonkeyPatch, utc_time: dt.time, holding_gap: str
+) -> None:
+    monkeypatch.setattr(service, "OUTCOME_METRICS_ENABLED", True)
+    db = EvidenceConnection()
+    db.batch.committed_at = None
+    buy, unproven_sell = db.trades
+    snapshot = db.snapshot(
+        calculation_as_of=dt.datetime.combine(END, utc_time, tzinfo=dt.UTC)
+    )
+
+    assert snapshot["outcome_snapshot"]["trade_ids"] == [str(buy.id)]
+    assert snapshot["excluded_trades"] == [
+        {"trade_id": str(unproven_sell.id), "reason": "not_yet_available"}
+    ]
+    assert {gap["key"]: gap["reason"] for gap in snapshot["gaps"]} == {
+        "outcome_metrics.holding_return": holding_gap,
+        "outcome_metrics.benchmark_return": "no_source",
+        "outcome_metrics.excess_return": "no_source",
+        "outcome_metrics.max_drawdown": "no_source",
+        "trades.import_commit_unproven": "no_source",
+    }
+    for metric in snapshot["outcome_metrics"].values():
+        assert metric["n"] == 0
+        assert metric["value"] is None
+        assert "label" not in metric
+
+
+def _validated_pg_url() -> URL:
     raw = os.environ.get("AIA_TEST_DATABASE_URL")
     if not raw:
         pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
     try:
+        parts = urlsplit(raw, allow_fragments=False)
+        query_items = parse_qsl(parts.query, keep_blank_values=True)
         url = make_url(raw)
     except (ArgumentError, ValueError):
         pytest.skip("AIA_TEST_DATABASE_URL 格式无效，跳过隔离 PostgreSQL 验收")
     if url.get_backend_name() not in {"postgres", "postgresql"}:
-        pytest.skip("AIA_TEST_DATABASE_URL 不是 PostgreSQL URL，跳过隔离 PostgreSQL 验收")
-    if url.host != "127.0.0.1" or {"host", "hostaddr", "port", "service"}.intersection(url.query):
-        pytest.skip("隔离 PostgreSQL 验收仅使用 URL 指定的回环地址和端口")
-    admin_url = url.set(drivername="postgresql")
-    try:
-        admin = psycopg.connect(
-            admin_url.render_as_string(hide_password=False), autocommit=True, connect_timeout=3
+        pytest.skip(
+            "AIA_TEST_DATABASE_URL 不是 PostgreSQL URL，跳过隔离 PostgreSQL 验收"
         )
-    except psycopg.OperationalError:
-        pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的实例，跳过隔离 PostgreSQL 验收")
+    if url.host != PG_LOOPBACK:
+        pytest.skip("隔离 PostgreSQL 验收仅允许回环地址 127.0.0.1")
+    query = dict(query_items)
+    if PG_CONNECTION_OVERRIDES.intersection(query):
+        pytest.skip(
+            "隔离 PostgreSQL URL 查询参数禁止指定 dbname、host、hostaddr、port 或 service"
+        )
+    if query.keys() - PG_ALLOWED_QUERY_OPTIONS:
+        pytest.skip("隔离 PostgreSQL URL 含不允许的查询参数")
+    if len(query) != len(query_items):
+        pytest.skip("隔离 PostgreSQL URL 含重复的查询参数，每个键只能指定一次")
+    for name in ("PGHOST", "PGHOSTADDR"):
+        if os.environ.get(name) not in (None, "", PG_LOOPBACK):
+            pytest.skip(f"{name} 指向非回环地址，跳过隔离 PostgreSQL 验收")
+    # SQLAlchemy versions differ in whether make_url decodes the database path.
+    return url.set(database=parts.path.removeprefix("/") or None, query=query)
 
+
+def _isolated_pg_url(url: URL, database: str) -> URL:
+    # Alembic 自行建连，固定的 hostaddr 也须随隔离 URL 传入。
+    return (
+        url.difference_update_query(["dbname"])
+        .set(drivername="postgresql+psycopg", host=PG_LOOPBACK, database=database)
+        .update_query_dict({"hostaddr": PG_LOOPBACK})
+    )
+
+
+def _connect_pg_admin(url: URL) -> psycopg.Connection[Any]:
+    options = url.translate_connect_args(username="user", database="dbname")
+    if "dbname" in options:
+        try:
+            dbname = unquote(options["dbname"], errors="strict")
+        except UnicodeDecodeError:
+            pytest.skip("PostgreSQL 管理库名不是合法 UTF-8，跳过隔离 PostgreSQL 验收")
+        if "\x00" in dbname:
+            pytest.skip("PostgreSQL 管理库名含 NUL，跳过隔离 PostgreSQL 验收")
+        options["dbname"] = dbname
+    options.update(url.query, hostaddr=PG_LOOPBACK, connect_timeout=3)
+    try:
+        return psycopg.connect(autocommit=True, **options)
+    except psycopg.ProgrammingError:
+        pytest.skip("PostgreSQL 管理连接的参数无效，跳过隔离 PostgreSQL 验收")
+    except psycopg.OperationalError:
+        pytest.skip(
+            "无法连接 AIA_TEST_DATABASE_URL 指定的实例，跳过隔离 PostgreSQL 验收"
+        )
+
+
+@pytest.fixture
+def pg_url_env(monkeypatch: pytest.MonkeyPatch) -> URL:
+    monkeypatch.delenv("PGHOST", raising=False)
+    monkeypatch.delenv("PGHOSTADDR", raising=False)
+    url = URL.create(
+        "postgresql", host=PG_LOOPBACK, port=54321, database="fixture_admin"
+    )
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
+    return url
+
+
+@pytest.mark.parametrize("dbname", ["fixture_admin", ""])
+def test_rv01_pg_rejects_dbname_override(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, dbname: str
+) -> None:
+    url = pg_url_env.update_query_dict({"dbname": dbname})
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
+    with pytest.raises(pytest.skip.Exception, match="禁止指定 dbname"):
+        _validated_pg_url()
+
+    isolated = _isolated_pg_url(url, "rv01_fixture")
+    assert isolated.database == "rv01_fixture"
+    assert "dbname" not in isolated.query
+
+
+@pytest.mark.parametrize("name", ["PGHOST", "PGHOSTADDR"])
+def test_rv01_pg_rejects_non_loopback_environment(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, name: str
+) -> None:
+    monkeypatch.setenv(name, "192.0.2.1")
+    with pytest.raises(pytest.skip.Exception, match=f"{name} 指向非回环地址"):
+        _validated_pg_url()
+
+
+def test_rv01_pg_rejects_unknown_query_option(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL
+) -> None:
+    url = pg_url_env.update_query_dict({"unknown_option": "synthetic"})
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
+    with pytest.raises(pytest.skip.Exception, match="含不允许的查询参数"):
+        _validated_pg_url()
+
+
+@pytest.mark.parametrize(
+    ("option", "values"),
+    [
+        ("sslmode", ("require", "disable")),
+        ("connect_timeout", ("2", "5")),
+    ],
+)
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_rv01_pg_rejects_duplicate_query_option(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_url_env: URL,
+    option: str,
+    values: tuple[str, str],
+    reverse: bool,
+) -> None:
+    url = pg_url_env.update_query_dict({option: values[::-1] if reverse else values})
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", url.render_as_string())
+    with pytest.raises(pytest.skip.Exception, match="含重复的查询参数"):
+        _validated_pg_url()
+
+
+@pytest.mark.parametrize("explicit_loopback_env", [False, True])
+def test_rv01_pg_accepts_loopback_url(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, explicit_loopback_env: bool
+) -> None:
+    if explicit_loopback_env:
+        monkeypatch.setenv("PGHOST", PG_LOOPBACK)
+        monkeypatch.setenv("PGHOSTADDR", PG_LOOPBACK)
+    url = _validated_pg_url()
+    assert url == pg_url_env
+
+    isolated = _isolated_pg_url(url, "rv01_fixture")
+    assert isolated.host == PG_LOOPBACK
+    assert isolated.port == url.port
+    assert isolated.query["hostaddr"] == PG_LOOPBACK
+
+
+@pytest.mark.parametrize(
+    ("encoded_dbname", "dbname"),
+    [
+        ("fixture%20admin", "fixture admin"),
+        ("fixture%2520admin", "fixture%20admin"),
+        ("fixture_admin", "fixture_admin"),
+    ],
+)
+def test_rv01_pg_decodes_admin_dbname_once(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, encoded_dbname: str, dbname: str
+) -> None:
+    connection = object()
+
+    def connect(**options: object) -> object:
+        assert options["dbname"] == dbname
+        return connection
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    # SQLAlchemy 2.0.30 can leave the database name encoded in the URL object.
+    assert _connect_pg_admin(pg_url_env.set(database=encoded_dbname)) is connection
+
+    base_url = pg_url_env.set(database="").render_as_string()
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", f"{base_url}{encoded_dbname}")
+    assert _connect_pg_admin(_validated_pg_url()) is connection
+
+
+@pytest.mark.parametrize(
+    ("encoded_dbname", "reason"),
+    [
+        ("fixture%00admin", "管理库名含 NUL"),
+        ("fixture%FF", "管理库名不是合法 UTF-8"),
+    ],
+)
+def test_rv01_pg_rejects_invalid_admin_dbname(
+    monkeypatch: pytest.MonkeyPatch, pg_url_env: URL, encoded_dbname: str, reason: str
+) -> None:
+    connect = Mock()
+    monkeypatch.setattr(psycopg, "connect", connect)
+
+    with pytest.raises(pytest.skip.Exception, match=reason):
+        _connect_pg_admin(pg_url_env.set(database=encoded_dbname))
+    connect.assert_not_called()
+
+    base_url = pg_url_env.set(database="").render_as_string()
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", f"{base_url}{encoded_dbname}")
+    url = _validated_pg_url()
+    with pytest.raises(pytest.skip.Exception, match=reason):
+        _connect_pg_admin(url)
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (psycopg.ProgrammingError, "管理连接的参数无效"),
+        (psycopg.OperationalError, "无法连接"),
+    ],
+)
+def test_rv01_pg_skips_admin_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_url_env: URL,
+    error: type[Exception],
+    reason: str,
+) -> None:
+    def fail_connect(**options: object) -> None:
+        assert options["host"] == options["hostaddr"] == PG_LOOPBACK
+        assert options["port"] == pg_url_env.port
+        raise error
+
+    monkeypatch.setattr(psycopg, "connect", fail_connect)
+    with pytest.raises(pytest.skip.Exception, match=reason):
+        _connect_pg_admin(_validated_pg_url())
+
+
+@pytest.fixture(scope="module")
+def pg() -> Iterator[Engine]:
+    url = _validated_pg_url()
+    admin = _connect_pg_admin(url)
     db_label = f"rv01_{uuid.uuid4().hex}"
     db_name = sql.Identifier(db_label)
     with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(db_name))
         try:
-            isolated = url.set(database=db_label)
+            isolated = _isolated_pg_url(url, db_label)
             backend = Path(__file__).resolve().parents[3] / "src" / "backend"
             config = Config(str(backend / "alembic.ini"))
             config.cmd_opts = SimpleNamespace(
-                x=[
-                    f"url={isolated.set(drivername='postgresql').render_as_string(hide_password=False)}"
-                ]
+                x=[f"url={isolated.render_as_string(hide_password=False)}"]
             )
             command.upgrade(config, "head")
-            engine = create_engine(
-                isolated.set(drivername="postgresql+psycopg"), hide_parameters=True
-            )
+            engine = create_engine(isolated, hide_parameters=True)
             try:
                 with engine.begin() as conn:
                     conn.execute(
@@ -265,7 +566,7 @@ def owner(pg: Engine) -> uuid.UUID:
             insert(users).values(
                 id=identifier,
                 username=f"rv01_{identifier.hex[:8]}",
-                password_hash="synthetic-password-hash",  # noqa: S106
+                password_hash="synthetic-password-hash",
                 role="user",
                 status="approved",
             )
@@ -274,13 +575,17 @@ def owner(pg: Engine) -> uuid.UUID:
 
 
 @pytest.fixture
-def http(pg: Engine, owner: uuid.UUID, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
+def http(
+    pg: Engine, owner: uuid.UUID, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[TestClient]:
     monkeypatch.setattr(service, "_now", lambda: CUTOFF)
     config_dir = Path(__file__).resolve().parents[3] / "config"
     monkeypatch.setattr(
         Settings,
         "settings_customise_sources",
-        classmethod(lambda cls, settings_cls, init_settings, **kwargs: (init_settings,)),
+        classmethod(
+            lambda cls, settings_cls, init_settings, **kwargs: (init_settings,)
+        ),
     )
     settings = Settings(
         _env_file=None,
@@ -315,7 +620,9 @@ def paired_trades(pg: Engine, owner: uuid.UUID) -> list[uuid.UUID]:
     account, batch = uuid.uuid4(), uuid.uuid4()
     pair = [_trade(owner, account, "buy"), _trade(owner, account, "sell", batch)]
     with pg.begin() as conn:
-        conn.execute(insert(accounts).values(id=account, user_id=owner, name="虚构账户"))
+        conn.execute(
+            insert(accounts).values(id=account, user_id=owner, name="虚构账户")
+        )
         conn.execute(
             insert(import_batches).values(
                 id=batch,
@@ -334,7 +641,9 @@ def no_market_reads(pg: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Non
     monkeypatch.setattr(service, "_benchmark_and_drawdowns", _reject_market)
     monkeypatch.setattr(service, "_market_rows", _reject_market)
 
-    def reject_sql(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+    def reject_sql(
+        _conn: object, _cursor: object, statement: str, *_args: object
+    ) -> None:
         assert re.search(r"\bdaily_bars\b", statement, re.IGNORECASE) is None
 
     event.listen(pg, "before_cursor_execute", reject_sql)
@@ -345,7 +654,10 @@ def no_market_reads(pg: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Non
 
 
 def _save(
-    http: TestClient, path: str = REVIEWS, trade_ids: tuple[uuid.UUID, ...] = (), **extra: object
+    http: TestClient,
+    path: str = REVIEWS,
+    trade_ids: tuple[uuid.UUID, ...] = (),
+    **extra: object,
 ) -> dict[str, Any]:
     response = http.post(
         path,
@@ -451,7 +763,9 @@ def test_rv01_excluded_refs_and_old_version_stay_frozen(
                     data_snapshots.c.id == uuid.UUID(version["snapshot_id"])
                 )
             ).scalar_one()
-            assert stored["excluded_trades"] == [{"trade_id": str(identifier), "reason": reason}]
+            assert stored["excluded_trades"] == [
+                {"trade_id": str(identifier), "reason": reason}
+            ]
     old = http.get(f"{path}/1")
     assert old.status_code == 200, old.text
     assert old.json() == v1
