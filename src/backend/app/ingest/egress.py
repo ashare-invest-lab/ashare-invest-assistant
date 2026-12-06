@@ -672,6 +672,7 @@ def mairui_get(
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
     wire_allowed: Callable[[], bool] | None = None,
+    wire_deadline: dt.datetime | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
@@ -809,7 +810,10 @@ def mairui_get(
             raise EgressDenied(VERIFY_OFFLINE_REASON)
         check_shared_state()
 
+    charged_before_request = False
+
     def final_check() -> None:
+        nonlocal charged_before_request
         try:
             check_wire()
             if before_send is not None:
@@ -819,6 +823,7 @@ def mairui_get(
             if slot is None:
                 raise EgressDenied("shared_limiter_unavailable")
             pacing.mark_wire(engine, slot)
+            charged_before_request = True
             check_gates()
         except (SQLAlchemyError, redis.RedisError, ConfigError):
             raise _BeforeRequestError from EgressDenied("shared_limiter_unavailable")
@@ -847,6 +852,7 @@ def mairui_get(
                     raise _BeforeRequestError from exc
                 def at_wire() -> None:
                     nonlocal wire_started, wire_started_at, authorization_refused
+                    nonlocal charged_before_request
                     final_check()
                     if wire_allowed is not None:
                         try:
@@ -858,14 +864,17 @@ def mairui_get(
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
-                    if on_transport is None:
-                        return
                     try:
-                        check_gates()
-                        check_shared_state()
+                        if on_transport is not None:
+                            check_gates()
+                            check_shared_state()
+                        # The queued receipt and shared gates may have blocked past expiry.
+                        if wire_deadline is not None and clock() >= wire_deadline:
+                            raise EgressDenied("wire_authorization_denied")
                     except Exception as exc:
                         observe_transport("wire_reject", {"path": path})
                         raise _BeforeRequestError from exc
+                    charged_before_request = False
 
                 if transport is _https_get:
                     status_code, body = transport(
@@ -899,6 +908,13 @@ def mairui_get(
                     ),
                 })
             limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
+        except _BeforeRequestError:
+            # A continuation's shared gate may refuse before the deadline check runs.
+            # Refund only a committed charge that never left the final send gate.
+            if wire_deadline is not None and charged_before_request:
+                wire_started = False
+                authorization_refused = True
+            raise
         finally:
             if slot is not None:
                 pacing.settle(

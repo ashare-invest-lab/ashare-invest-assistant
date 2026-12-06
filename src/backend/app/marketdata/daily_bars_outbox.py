@@ -140,6 +140,7 @@ def enqueue(
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
     multiday: str | None = None,
+    history_expires_at: dt.datetime | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -151,7 +152,7 @@ def enqueue(
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
-            multiday=multiday,
+            multiday=multiday, history_expires_at=history_expires_at,
         )
 
 
@@ -170,6 +171,7 @@ def _enqueue(
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
     multiday: str | None = None,
+    history_expires_at: dt.datetime | None = None,
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
@@ -337,6 +339,8 @@ def _enqueue(
                          auto_scope=cell.scope_digest(auto_cap))
         if multiday is not None:
             stats["multiday"] = multiday
+            if history_expires_at is not None:
+                stats["history_expires_at"] = history_expires_at.isoformat()
         if call_cap is not None:
             stats["call_cap"] = call_cap
         if codes is not None:
