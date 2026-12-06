@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable
 
+from app.cli.adjusted_raw import main as adjusted_raw_main
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
@@ -24,6 +25,7 @@ from app.cli.tdx_import import daily_main as tdx_daily_main
 from app.cli.tdx_import import intraday_main as tdx_intraday_main
 
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
+    "adjusted-raw": adjusted_raw_main,
     "delete-user-data": delete_user_data_main,
     "master-bootstrap": master_bootstrap_main,
     "calendar-seed": calendar_seed_main,
@@ -54,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli mairui-licence-bind --manifest <file> "
             "[--from-licence UUID] [--rollback] [--apply]\n"
             "      python -m app.cli fund-flow-raw {capture,read} --code CODE [--output FILE]\n"
+            "      python -m app.cli adjusted-raw {hfq,jnfh} --code CODE [--start DAY --end DAY]\n"
             "      python -m app.cli income-statement-raw capture --code CODE\n"
             "      python -m app.cli daily-bars-backfill --years 3 "
             "[--trade-date YYYY-MM-DD] [--apply]\n"

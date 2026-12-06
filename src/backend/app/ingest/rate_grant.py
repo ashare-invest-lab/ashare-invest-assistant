@@ -9,7 +9,7 @@ import os
 import re
 import stat
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -19,6 +19,7 @@ class Grant:
     licence: uuid.UUID
     cap: int
     digest: str
+    expires_at: dt.datetime | None = field(default=None, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ def read_rate_grant(
                     or not all(re.fullmatch(r"[0-9]{6}\.(SH|SZ)", code) for code in manual)):
                 return None
             return HistoryGrant(*base, dt.date.fromisoformat(obj["trade_date"]), total,
-                                obj["listed_codes_sha256"], frozenset(manual))
-        return Grant(*base)
+                                obj["listed_codes_sha256"], frozenset(manual), expires_at=end)
+        return Grant(*base, expires_at=end)
     except (OSError, ValueError, TypeError, AttributeError):
         return None
