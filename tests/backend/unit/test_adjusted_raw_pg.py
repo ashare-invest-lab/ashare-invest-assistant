@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from app.cli import __main__ as cli
 from app.config import Settings
-from app.db.tables.licences import user_data_licences
+from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import daily_bars, ex_rights_events, raw_payloads
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.research import watchlist_items
@@ -22,7 +22,7 @@ from app.ingest.adjusted_jnfh_package import (
     reconcile_bars,
 )
 from app.ingest.rate_grant import Grant
-from sqlalchemy import insert, select, update
+from sqlalchemy import event, insert, select, update
 
 from tests.backend.unit.test_income_statement_raw_pg import (
     DAY,
@@ -72,7 +72,10 @@ def case(world, monkeypatch, capsys):  # noqa: F811
     if os.getuid() != 0:
         # Only root can own the protected fixture. Keep revocation observable on nonroot CI.
         monkeypatch.setattr(raw, "read_rate_grant", lambda *a, **kw: (
-            Grant(w.owner_id, w.licence, 2, "fixture") if w.path.exists() else None
+            Grant(w.owner_id, w.licence, 2, hashlib.sha256(w.path.read_bytes()).hexdigest())
+            if w.path.exists() and a[0] < dt.datetime.fromisoformat(
+                json.loads(w.path.read_bytes())["expires_at"]
+            ) else None
         ))
 
     def run(kind, code=STOCK, window=None):
@@ -174,6 +177,9 @@ def test_unknown_and_reflected_credential_stay_sealed(case):
     w = case
     w.reply = lambda n: ("unknown", b"")
     assert w.run("hfq") == 1
+    with w.engine.connect() as conn:
+        buckets = conn.execute(select(mairui_egress_limits)).all()
+        assert len(buckets) == 3 and all(r.http_attempts == r.quota_units == 1 for r in buckets)
     w.now += dt.timedelta(minutes=10)
     assert w.run("hfq") == 1 and "already_attempted" in w.output
     assert w.run("hfq", window=["--start", str(DAY), "--end", str(DAY)]) == 1
@@ -254,3 +260,76 @@ def test_revoke_after_send_blocks_projection(case):
         assert conn.scalar(select(ex_rights_events.c.code)) is None
         assert conn.execute(select(raw_payloads.c.status)).all() == [("failed",)]
         assert conn.scalar(select(ingest_request_log.c.status)) == "failed"
+
+
+def test_refund_after_reservation_and_allow_clean_reentry(case, monkeypatch):
+    """All reservations commit. None of the vetoes may spend a call or block re-entry."""
+    from app.ingest import egress
+
+    w = case
+    original = w.path.read_text()
+    shared = egress._history_yield
+    fired = []
+    w.reply = lambda n: ("ok", json.dumps(BARS if n == 1 else [EVENT]).encode())
+
+    def interrupt_after_insert(_conn, _cur, sql, *_args):
+        if "INSERT INTO market.raw_payloads" not in sql or fired:
+            return
+        fired.append("insert")
+        if fault == "revoke":
+            w.path.unlink()
+        if fault == "expire":
+            w.now += dt.timedelta(days=3)
+        if fault == "routine":
+            fetcher.ROUTINE_HALT.touch()
+        if fault == "stop":
+            w.gates.stop.touch()
+
+    def final_yield(*args, **kwargs):
+        wait = shared(*args, **kwargs)
+        if fired == ["insert"]:
+            fired.append("shared")
+            assert w.ledger()[1] == 1  # A separate connection sees the committed marker.
+            if fault == "p2":
+                return w.now + dt.timedelta(seconds=1)
+            if fault == "last_ms":
+                w.now += dt.timedelta(milliseconds=1)
+            if fault == "last_revoke":
+                w.path.unlink()
+            if fault == "last_removed":
+                with w.engine.begin() as conn:
+                    conn.execute(update(watchlist_items).values(removed_at=w.now))
+        return wait
+
+    faults = ("revoke", "expire", "routine", "stop", "p2", "last_ms", "last_revoke", "last_removed")
+    with monkeypatch.context() as patch:
+        patch.setattr(egress, "_history_yield", final_yield)
+        event.listen(w.engine, "after_cursor_execute", interrupt_after_insert)
+        try:
+            for index, fault in enumerate(faults, start=1):
+                fired.clear()
+                if fault == "last_ms":
+                    end = (w.now + dt.timedelta(milliseconds=1)).isoformat()
+                    w.raw(json.dumps(json.loads(original) | {"expires_at": end}))
+                assert w.run("jnfh" if fault.startswith("last_") else "hfq") == 1, fault
+                assert fired and not w.calls, fault
+                if fault.startswith("last_"):
+                    assert fired == ["insert", "shared"]
+                with w.engine.begin() as conn:
+                    assert conn.scalar(select(raw_payloads.c.id)) is None
+                    assert list(conn.scalars(select(ingest_request_log.c.status))) == ["dropped"] * index
+                    buckets = conn.execute(select(mairui_egress_limits)).all()
+                    assert {r.scope for r in buckets} == {"provider", "history", f"licence:{w.licence}"}
+                    assert all(r.http_attempts == r.quota_units == 0 and not r.wire_charged
+                               and r.token is None for r in buckets), fault
+                    if fault == "last_removed":
+                        conn.execute(update(watchlist_items).values(removed_at=None))
+                fetcher.ROUTINE_HALT.unlink(missing_ok=True)
+                w.gates.stop.unlink(missing_ok=True)
+                w.raw(original)
+                w.now = START
+        finally:
+            event.remove(w.engine, "after_cursor_execute", interrupt_after_insert)
+    for kind in ("hfq", "jnfh"):
+        assert w.run(kind) == 0, w.output
+    assert len(w.calls) == 2 and w.ledger()[-1] == 2

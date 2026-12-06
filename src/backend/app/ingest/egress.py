@@ -673,6 +673,7 @@ def mairui_get(
     before_send: Callable[[], None] | None = None,
     wire_allowed: Callable[[], bool] | None = None,
     wire_deadline: dt.datetime | None = None,
+    wire_recheck: Callable[[], None] | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
@@ -685,6 +686,8 @@ def mairui_get(
 
     An observer failure is isolated from settlement. A standalone caller can persist
     transport backoff so it remains visible after its in-memory core exits.
+    A wire_recheck may veto after durable reservations and shared gates, before HTTP.
+    Unlike an observer, any exception from this check must prevent transmission.
     """
     if benchmark_close_ready is not None:
         from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, LIST_PATH
@@ -865,9 +868,11 @@ def mairui_get(
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
                     try:
-                        if on_transport is not None:
+                        if on_transport is not None or wire_recheck is not None:
                             check_gates()
                             check_shared_state()
+                        if wire_recheck is not None:
+                            wire_recheck()
                         # The queued receipt and shared gates may have blocked past expiry.
                         if wire_deadline is not None and clock() >= wire_deadline:
                             raise EgressDenied("wire_authorization_denied")
@@ -909,9 +914,9 @@ def mairui_get(
                 })
             limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
         except _BeforeRequestError:
-            # A continuation's shared gate may refuse before the deadline check runs.
+            # Shared gates can refuse before an opted-in final authorization check runs.
             # Refund only a committed charge that never left the final send gate.
-            if wire_deadline is not None and charged_before_request:
+            if charged_before_request and (wire_deadline is not None or wire_recheck is not None):
                 wire_started = False
                 authorization_refused = True
             raise

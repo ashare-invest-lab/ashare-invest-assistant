@@ -272,6 +272,19 @@ def capture(
         with engine.connect() as conn:
             _available(conn, grant, page, clock())
 
+    def recheck() -> None:
+        # The current reservation already counts against the cap and overlaps this page.
+        # Recheck eligibility after the last shared wait without reserving a second time.
+        with engine.connect() as conn:
+            _bound(conn, grant, page, clock())
+        at = clock()
+        if (
+            sent is None or at < sent
+            or at.astimezone(BEIJING).date() != sent.astimezone(BEIJING).date()
+            or _grant(at) != grant
+        ):
+            raise RefusedError("adjusted_scope_changed")
+
     with egress.single_egress(engine) as lease:
         if lease is None:
             raise RefusedError("shared_egress_busy")
@@ -284,7 +297,7 @@ def capture(
                 lease=lease, core=core, engine=engine, licence_id=grant.licence,
                 user_id=grant.owner, path=page.path, query=page.query, secret=secret,
                 priority=Priority.P2, clock=clock, stop=daily_lists.STOP, halt=fetcher.HALT,
-                decimal=True, preflight=preflight, wire_allowed=reserve,
+                decimal=True, preflight=preflight, wire_allowed=reserve, wire_recheck=recheck,
                 on_raw_response=received, on_transport=activity, persist_network_backoff=True,
             )
         except egress.WireNetworkError:
