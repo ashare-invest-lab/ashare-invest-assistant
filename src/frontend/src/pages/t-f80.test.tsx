@@ -165,7 +165,7 @@ describe('T-F80 终端行情显示', () => {
     }
   });
 
-  it('默认终端夹具保留 688001 收盘回退数值，标签和数据时间均取报价 t', async () => {
+  it('默认终端夹具保留 688001 收盘回退数值，表格数据时间取行截至，图头取报价 t', async () => {
     const stale = TERMINAL_ROWS.find((row) => row.security_code === '688001.SH')!;
     expect(stale.quote).toMatchObject({ price: '86.90', change_pct: '-1.81', amount: null, t: '2026-10-30T15:00:00+08:00' });
     expect(stale.quote?.formal_close_at).toBe(stale.quote?.t);
@@ -175,7 +175,7 @@ describe('T-F80 终端行情显示', () => {
     expect(within(table).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
     expect(table).toHaveTextContent('86.90');
     expect(table).toHaveTextContent('—');
-    expect(table).toHaveTextContent('数据时间 2026-10-30 15:00');
+    expect(table).toHaveTextContent('数据时间 2026-11-02 08:20');
 
     const head = renderChart(stale, demoClock);
     expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
