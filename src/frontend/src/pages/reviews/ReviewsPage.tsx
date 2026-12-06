@@ -8,7 +8,7 @@ import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, normalizeJudgements } from './reviewJudgement';
+import { emptyJudgement, judgementLimitError, normalizeJudgements } from './reviewJudgement';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 
 const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
@@ -32,6 +32,7 @@ function Reviews({ owner }: { owner: string }) {
   const [subject, setSubject] = useState(emptySubject);
   const [picks, setPicks] = useState<TradePick[]>([]);
   const [judgement, setJudgement] = useState(emptyJudgement);
+  const judgementError = judgementLimitError([judgement]);
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,
@@ -54,7 +55,7 @@ function Reviews({ owner }: { owner: string }) {
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (trades.blocked || create.isPending) return;
+    if (trades.blocked || create.isPending || judgementError) return;
     const form = new FormData(event.currentTarget);
     const planId = trim(subject.plan_id);
     const code = trim(subject.security_code).toUpperCase();
@@ -92,10 +93,11 @@ function Reviews({ owner }: { owner: string }) {
               <legend>判断标注（可选）</legend>
               <ReviewJudgementFields value={judgement} onChange={setJudgement} disabled={create.isPending}
                 testIdPrefix="review-create-judgement" />
+              {judgementError ? <div className="small error-box" role="alert">{judgementError}</div> : null}
             </fieldset>
             {!create.isError ? null : <ErrorBox error={create.error} prefix="保存复盘失败" />}
             {formError ? <div className="small error-box" role="alert" data-testid="review-form-error">{formError}</div> : null}
-            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked} data-testid="submit-review">保存复盘</Button></div>
+            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked || !!judgementError} data-testid="submit-review">保存复盘</Button></div>
           </div>
         </form>
       ) : null}

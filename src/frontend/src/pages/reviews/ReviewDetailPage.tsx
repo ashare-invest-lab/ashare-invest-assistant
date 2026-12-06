@@ -16,10 +16,14 @@ import { labelOf } from '../../lib/explanations';
 import { fmtTime } from '../../lib/format';
 import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_NOTE, REVIEW_METRIC_KEYS } from '../../lib/reviewMetrics';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, judgementsForRevision, judgementStatus, sameJudgements } from './reviewJudgement';
+import {
+  emptyJudgement, judgementCountHint, judgementDraft, judgementLimitError, judgementsForRevision,
+  judgementStatus, maxJudgements, readJudgementRows, sameJudgements,
+} from './reviewJudgement';
 
 const TIMELINE_LABELS = { review_version: '复盘版本', plan_version: '计划版本', trade: '成交' } as const;
 const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
+const UNKNOWN_JUDGEMENTS = '判断标注未知（响应缺失或格式异常）。';
 
 function ReviewGapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: string | null; testId?: string }) {
   if (!gaps.length && !NOTE_STATUS.includes(status)) return null;
@@ -73,6 +77,20 @@ function EvidenceBlock({ evidence }: { evidence: Evidence[] }) {
   );
 }
 
+function JudgementBlock({ version }: { version: ReviewVersion }) {
+  const rows = readJudgementRows(version.attribution?.judgement);
+  return (
+    <section className="panel" data-testid="review-judgement">
+      <div className="panel-head"><span className="panel-title">判断标注</span></div>
+      {rows?.length ? rows.map(({ condition_text, fulfilled, note }, index) => (
+        <div key={index} className="small" style={{ marginBottom: 4 }}>
+          <b>{condition_text ?? '未知'}</b> · {judgementStatus(fulfilled)}{note === undefined ? ' · 未知' : note ? ` · ${note}` : ''}
+        </div>
+      )) : <span className="muted small">{rows === null ? UNKNOWN_JUDGEMENTS : '暂无判断标注。'}</span>}
+    </section>
+  );
+}
+
 const normalizeLessons = (value: string | null) => value?.trim() ? value : null;
 const parseTags = (value: string) => [...new Set(value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean))];
 const sameTags = (left: string[], right: string[]) => left.length === right.length && left.every((tag, i) => tag === right[i]);
@@ -90,6 +108,8 @@ type ReviewVersionDraft = {
   lessons: string;
   tags: string;
   judgement: ReviewJudgement[];
+  judgementNeedsConfirmation: boolean;
+  confirmedJudgementReplacement: boolean;
   retainedTags?: string[];
   rebaseNotes: string[];
 };
@@ -105,6 +125,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const queryClient = useQueryClient();
   const saveVersion = useCreateReviewVersion(review.id);
   const { current_version: current, current_version_no: currentNo } = review;
+  const currentRows = readJudgementRows(current?.attribution?.judgement);
+  const { items: latestJudgement, hasMalformed } = judgementDraft(currentRows);
   const trades = useReviewTrades(draft ? review : null, draft?.picks ?? [], (picks) => {
     if (draft) setDraft({ ...draft, picks });
   }, saveVersion.isPending);
@@ -113,7 +135,6 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
     if (!current || currentNo === null) return;
     saveVersion.reset();
     const tagsText = current.tags.join(', ');
-    const judgement = current.attribution.judgement;
     setDraft({
       baseVersionNo: currentNo,
       baseTradeIds: current.trade_ids,
@@ -121,10 +142,12 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       baseLessons: normalizeLessons(current.lessons),
       baseTags: current.tags,
       baseTagsText: tagsText,
-      baseJudgement: judgement,
+      baseJudgement: latestJudgement,
       lessons: current.lessons ?? '',
       tags: tagsText,
-      judgement: judgement.length ? judgement : [emptyJudgement],
+      judgement: latestJudgement.length ? latestJudgement : [emptyJudgement],
+      judgementNeedsConfirmation: hasMalformed,
+      confirmedJudgementReplacement: false,
       rebaseNotes: [],
     });
   };
@@ -136,15 +159,20 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const editedTags = draft.tags === draft.baseTagsText ? draft.retainedTags : parseTags(draft.tags);
   const currentTags = current?.tags ?? draft.baseTags;
   const currentLessons = normalizeLessons(current?.lessons ?? null);
-  const currentJudgement = current?.attribution.judgement ?? draft.baseJudgement;
+  const currentJudgement = current ? latestJudgement : draft.baseJudgement;
   const judgement = judgementsForRevision(draft.judgement);
-  const draftJudgementChanged = !sameJudgements(judgement, draft.baseJudgement);
+  const judgementError = judgementLimitError(draft.judgement);
+  const judgementNeedsConfirmation = draft.judgementNeedsConfirmation || (current !== null && hasMalformed);
+  const baseJudgementFields = draft.baseJudgement.length ? draft.baseJudgement : [emptyJudgement];
+  // An overlong remark in a row with no condition still belongs to the draft during a rebase.
+  const draftJudgementChanged = !sameJudgements(judgement, judgementsForRevision(draft.baseJudgement))
+    || (judgementError !== null && !sameJudgements(draft.judgement, baseJudgementFields));
   const latestJudgementChanged = !sameJudgements(currentJudgement, draft.baseJudgement);
   const tags = editedTags ?? currentTags;
   const latestIds = current?.trade_ids ?? draft.baseTradeIds;
   const tradesChanged = !sameTags(trades.ids, draft.baseTradeIds);
   const changed = tradesChanged || lessons !== currentLessons || !sameTags(tags, currentTags)
-    || !sameJudgements(judgement, currentJudgement);
+    || !sameJudgements(judgement, currentJudgement) || (hasMalformed && draft.confirmedJudgementReplacement);
   const draftLessonsChanged = lessons !== draft.baseLessons;
   const draftTagsChanged = editedTags !== undefined && !sameTags(editedTags, draft.baseTags);
   const latestLessonsChanged = currentLessons !== draft.baseLessons;
@@ -159,12 +187,14 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const conflictVersion = typeof reportedVersion === 'number' ? (currentNo !== null && currentNo > reportedVersion ? currentNo : reportedVersion)
     : baseChanged && !saveVersion.isPending ? currentNo : null;
   const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
-  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !trades.blocked && !tooManyTags && !saveVersion.isPending;
+  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed
+    && !trades.blocked && !tooManyTags && !judgementError && !saveVersion.isPending
+    && (!judgementNeedsConfirmation || draft.confirmedJudgementReplacement);
   const latestLessonsText = currentLessons ?? '暂无笔记';
   const latestTagsText = currentTags.length ? currentTags.join('、') : '（无）';
-  const latestJudgementText = currentJudgement.map(({ condition_text, fulfilled, note }) => (
-    `${condition_text} · ${judgementStatus(fulfilled)}${note ? ` · ${note}` : ''}`
-  )).join('\n') || '暂无判断标注';
+  const latestJudgementText = currentRows?.map(({ condition_text, fulfilled, note }) => (
+    `${condition_text ?? '未知'} · ${judgementStatus(fulfilled)}${note === undefined ? ' · 未知' : note ? ` · ${note}` : ''}`
+  )).join('\n') || (currentRows === null ? UNKNOWN_JUDGEMENTS : '暂无判断标注');
   const rebase = () => {
     if (!canRebase) return;
     const tagsText = draftTagsChanged ? draft.tags : current.tags.join(', ');
@@ -197,6 +227,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       lessons: draftLessonsChanged ? draft.lessons : current.lessons ?? '',
       tags: tagsText,
       judgement: draftJudgementChanged ? draft.judgement : currentJudgement,
+      judgementNeedsConfirmation: hasMalformed || (draftJudgementChanged && draft.judgementNeedsConfirmation),
+      confirmedJudgementReplacement: false,
       retainedTags: draftTagsChanged && !sameTags(tags, currentTags) ? tags : undefined,
       rebaseNotes,
     });
@@ -263,9 +295,21 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
           </div>
         ))}
         <div>
-          <Button size="small" disabled={saveVersion.isPending || draft.judgement.length >= 100}
+          <Button size="small" disabled={saveVersion.isPending || draft.judgement.length >= maxJudgements}
             onClick={() => setDraft({ ...draft, judgement: [...draft.judgement, emptyJudgement] })}>添加判断</Button>
+          {draft.judgement.length === maxJudgements ? <span className="small muted"> {judgementCountHint}</span> : null}
         </div>
+        {judgementError ? <div className="small error-box" role="alert">{judgementError}</div> : null}
+        {judgementNeedsConfirmation ? (
+          <div className="small error-box">
+            <p>响应中的判断标注缺失或格式异常。请核对草稿。异常状态和备注已留空，空条件的条目会在保存时省略。</p>
+            <label>
+              <input type="checkbox" checked={draft.confirmedJudgementReplacement} disabled={saveVersion.isPending}
+                onChange={(event) => setDraft({ ...draft, confirmedJudgementReplacement: event.target.checked })} />{' '}
+              我已核对异常判断并确认替换
+            </label>
+          </div>
+        ) : null}
       </fieldset>
       {trades.field}
       {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
@@ -350,7 +394,7 @@ function OwnedDetail({ owner }: { owner: string }) {
           {version.excluded_trade_ids?.length ? <div className="small gap-note">有 {version.excluded_trade_ids.length} 笔成交未计入本版。</div> : null}
           {version.trade_ids.length ? <div className="small" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>成交引用：{version.trade_ids.map((tradeId) => <Link key={tradeId} to={`/portfolio?tab=trades&trade_id=${encodeURIComponent(tradeId)}`} data-testid={`review-trade-link-${tradeId}`}>{tradeId}{version.evidence?.some((e) => e.key === 'trade' && e.value === tradeId) ? '（本版有证据）' : '（本版未见成交证据）'} </Link>)}</div> : null}
         </section>
-        <section className="panel" data-testid="review-judgement"><div className="panel-head"><span className="panel-title">判断标注</span></div>{version.attribution.judgement.length ? version.attribution.judgement.map((j, i) => <div key={`${j.condition_text}-${i}`} className="small" style={{ marginBottom: 4 }}><b>{j.condition_text}</b> · {judgementStatus(j.fulfilled)}{j.note ? ` · ${j.note}` : ''}</div>) : <span className="muted small">暂无判断标注。</span>}</section>
+        <JudgementBlock version={version} />
         <MetricBlock version={version} />
       </> : <div className="panel">暂无版本内容。</div>}
       <EvidenceBlock evidence={evidence} />
