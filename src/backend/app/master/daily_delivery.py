@@ -107,18 +107,21 @@ def read_grant(path: Path = AUTHORIZATION) -> Grant | None:
         os.close(fd)
 
 
+def upstream_halted(conn: Connection) -> bool:
+    return conn.execute(
+        select(master_runs.c.id)
+        .where(
+            master_runs.c.stats["task"].astext == KIND,
+            master_runs.c.stats["upstream_halted"].astext == "true",
+        )
+        .limit(1)
+    ).first() is not None
+
+
 def eligible(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
     return (
         grant.start <= now < grant.end
-        and conn.execute(
-            select(master_runs.c.id)
-            .where(
-                master_runs.c.stats["task"].astext == KIND,
-                master_runs.c.stats["upstream_halted"].astext == "true",
-            )
-            .limit(1)
-        ).first()
-        is None
+        and not upstream_halted(conn)
         and licence_available(conn, grant.licence_id, now)
         and conn.execute(
             select(user_data_licence_status.c.id).where(

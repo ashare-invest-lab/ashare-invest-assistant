@@ -67,6 +67,7 @@ BREADTH = {"up": 2, "down": 1, "limit_up": 0, "limit_down": 0}
                 "account_id": "00000000-0000-4000-8000-000000000201",
                 "total_assets": "100.50",
                 "cash_available": "40.00",
+                "cash_available_basis": "broker_available",
                 "position_pct": "60.20",
                 "pnl_day": None,
             },
@@ -90,3 +91,7 @@ def test_public_market_model_preserves_every_json_field(
     parsed = model.model_validate_json(json.dumps(payload), strict=True)
 
     assert json.loads(parsed.model_dump_json()) == payload
+    if model is Account:
+        legacy = {key: value for key, value in payload.items() if key != "cash_available_basis"}
+        old = Account.model_validate_json(json.dumps(legacy), strict=True)
+        assert json.loads(old.model_dump_json()) == {**legacy, "cash_available_basis": None}

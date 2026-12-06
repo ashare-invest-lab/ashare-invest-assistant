@@ -1267,13 +1267,17 @@ def test_run_row_stats_shape(temp_db: SimpleNamespace) -> None:
     before = len(_pipeline_rows(temp_db.engine))
     with temp_db.engine.begin() as conn:
         m.fetch_and_record(
-            conn, source, trade_date=OPEN_10, user_id=temp_db.u1, window_trading_days=None
+            conn, source, trade_date=OPEN_10, user_id=temp_db.u1, window_trading_days=None,
+            fetched_at=dt.datetime.combine(OPEN_10, dt.time(19), dt.UTC),
         )
     assert len(_pipeline_rows(temp_db.engine)) == before + 1
     run = _latest_run(temp_db.engine)
     assert run.step == "daily_bars.fetch"
     assert run.status == "partial"
-    assert set((run.stats or {}).keys()) == STATS_KEYS
+    assert set((run.stats or {}).keys()) == STATS_KEYS | {"target_results"}
+    assert run.stats["target_results"] == [
+        {"code": CODE_B, "trade_date": OPEN_10.isoformat(), "missing_reason": "unknown"}
+    ]
     assert f"daily_bars_missing:{CODE_B}" in ((run.stats or {}).get("issues") or [])
 
 

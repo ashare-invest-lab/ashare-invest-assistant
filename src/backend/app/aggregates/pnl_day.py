@@ -16,13 +16,18 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.aggregates.models import Gap
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
     import_batches,
+    trades,
 )
+from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars
+from app.importing.account_evidence import unverified_same_time_cash
 from app.importing.pipeline import live_snapshots
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -59,7 +64,9 @@ def _read_base_closes(
         v.source_licence_id == licence_id,
         v.is_suspended.is_(False),
         *(v[field].is_not(None) for field in ("open", "high", "low", "close")),
-        v.fetched_at >= dt.datetime.combine(base_day, dt.time(15), BEIJING),
+        v.close > 0,
+        v.close < Decimal("Infinity"),
+        final_daily_bar_clause(v.trade_date, v.fetched_at),
         v.fetched_at <= now,
     )
     return dict(conn.execute(query).all())
@@ -77,11 +84,90 @@ def read_base_total(
     if licence_id is None:
         return _missing(gaps, _gap("本人数据证书不可用，无法读取上一交易日收盘价。"))
     s = broker_position_snapshots.c
-    local_at = func.timezone("Asia/Shanghai", func.coalesce(s.as_of, s.created_at))
+    b = import_batches.c
+    a, lic = accounts.c, licence_status.c
+    # The caller resolved the active licence. Bind the snapshot and its import
+    # to that same owner, including for cash-only accounts with no market rows.
+    owner = (
+        select(a.user_id)
+        .select_from(accounts.join(licence_status, lic.user_id == a.user_id))
+        .where(a.id == account_id, lic.id == licence_id, lic.created_at <= now)
+        .scalar_subquery()
+    )
+    close = dt.datetime.combine(base_day, dt.time(15), BEIJING)
+    end = dt.datetime.combine(base_day + dt.timedelta(days=1), dt.time.min, BEIJING)
+    t, m, e = trades.c, cash_movements.c, account_events.c
+    later_trade = (
+        select(t.id)
+        .where(
+            t.account_id == account_id,
+            t.trade_date == base_day,
+            t.created_at <= now,
+            (t.voided_at.is_(None) | (t.voided_at > now)),
+            t.traded_at.is_(None) | (t.traded_at >= s.as_of),
+        )
+        .exists()
+    )
+    # Manual cash movements have no separate creation instant. A conflicting
+    # later business movement makes this snapshot insufficient as proof.
+    mb = import_batches.alias("movement_batch")
+    visible_batch = select(mb.c.id).where(
+        mb.c.account_id == account_id,
+        mb.c.user_id == owner,
+        mb.c.status == "committed",
+        mb.c.committed_at <= now,
+        mb.c.reverted_at.is_(None),
+    )
+    later_cash = (
+        select(m.id)
+        .where(
+            m.account_id == account_id,
+            m.occurred_at > s.as_of,
+            m.occurred_at < end,
+            m.import_batch_id.is_(None) | m.import_batch_id.in_(visible_batch),
+        )
+        .exists()
+    )
+    # An event with a date but no intraday business time cannot be reliably
+    # ordered against a same-day snapshot; there is no ledger replay here.
+    unordered_event = (
+        select(e.id)
+        .where(
+            e.account_id == account_id,
+            e.occurred_on == base_day,
+            e.import_batch_id.is_(None) | e.import_batch_id.in_(visible_batch),
+        )
+        .exists()
+    )
+    assumed: ColumnElement[object] = literal_column(
+        """'[{"code":"IMPORT_SNAPSHOT_AS_OF_ASSUMED"}]'::jsonb"""
+    )
+    local_at = func.timezone("Asia/Shanghai", s.as_of)
     snap = conn.execute(
         live_snapshots(account_id)
-        .where(cast(local_at, Date) == base_day)
-        .order_by(s.version_no.desc())
+        .where(
+            cast(local_at, Date) == base_day,
+            s.as_of >= close,
+            # The importer substitutes batch.created_at for undeclared snapshot
+            # times and records the assumption. Upload time cannot prove a close.
+            b.file_findings.contains(assumed).is_not(True),
+            (b.snapshot_as_of == s.as_of) | (b.snapshot_as_of.is_(None) & (s.as_of < b.created_at)),
+            ~later_trade,
+            ~later_cash,
+            ~unverified_same_time_cash(account_id, s.as_of, s.cash_balance, now),
+            ~unordered_event,
+            s.as_of <= s.created_at,
+            s.as_of <= b.committed_at,
+            s.created_at <= now,
+            s.as_of <= now,
+            b.account_id == account_id,
+            b.user_id == owner,
+            b.kind == "positions",
+            b.created_at <= now,
+            b.committed_at <= now,
+            b.reverted_at.is_(None),
+        )
+        .order_by(s.as_of.desc(), s.version_no.desc())
         .limit(1)
     ).first()
     if snap is None or snap.cash_balance is None:

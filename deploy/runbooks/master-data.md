@@ -12,6 +12,54 @@
 - **幂等**：库里已有 `status='ok'` 的 `market.master_runs` 记录就跳过；脚本用 flock 防同一项目并发。此时若要补写词表，须走第 2 节 rc=0 的离线 CLI，不要再 `--run`。
 - **完成前不开放服务**（plan §4.6.6）：网关对外开放前必须看到“完成”。
 
+## 日常官方名录投递
+
+此入口使用 worker 已挂载的 `MASTER_SNAPSHOT_PATH`。采集席在 worker 外面核实交易所原件和实际
+收件时间。经授权的运维将每个来源的一份已完成投递复制到同一卷的
+`official-inbox/<交易日>/<来源>.json`。先写同目录临时名，再原子改名。只让可信运维投递，
+不将该目录挂给 beat 或 API。beat 按交易日历与 `securities.master.fetch_times` 排队，worker
+本地验收。当日槽按当日处理，次日槽只处理上一开市日尚未成功的来源。重试沿任务的交易日，
+实际收件时间可以晚于交易日。现有盘后任务时点与旧日报冻结口径不变。
+
+每一投递包含 `format: "aia-exchange-roster/1"`、`source`、ISO `trade_date`、带时区的
+ISO `received_at`、`parts` 和 `proof`。两组材料各是若干 `{url, b64, sha256}` 对象，
+正文用原始响应字节的 Base64，摘要用原始字节的 SHA-256。URL 作为固定的原件标识，worker
+不会访问它。投递校验规则与 URL 构造见 `app.master.roster_delivery`。
+
+| 来源 | 原件 `parts` | 佐证 `proof` |
+| --- | --- | --- |
+| `sse_list` | 上交所 `sse_list_url("1")`、`sse_list_url("8")` 的完整 A 股段 | `sse_list_url("2")` 的 B 股段与 `sse_stats_url(交易日)` 的原统计 |
+| `szse_list` | 1110 目录 tab1 与 tab3 原 XLSX | `sz_stats_url(交易日)` 原 JSON，可含附属空页签 |
+| `bse_list` | 按 `bse_page_url(页码)` 标记的全部原 JSONP 页 | `bj_stats_url(交易日)` 的原日报 JSONP |
+| `sse_delist`、`szse_delist` | 对应正式终止上市名册，使用来源登记 URL | 空数组。只处理原件明示的生效事件 |
+
+未到或拒收的来源保留上次成功结果。拒收原因和重复观察记在
+`market.master_runs.stats.sources`，同一原件的 `master_snapshots.fetched_at` 保留首收。
+新上市区间使用有正式上市依据的日期，北交所旧精选层挂牌日只作 `neeq_select` 证据。
+当前没有已验证的北交所批量终止名册，缺行不能作为摘牌日期。保留原件及带日期的佐证供复核。
+### 日常投递生产者
+
+由桌面批准并配置部署主机的受管时钟，按同一份 `config/securities.yaml` 的
+`fetch_times` 调用下列命令。默认按 `Asia/Shanghai` 的 18:00 和 07:30 触发；改配置时
+同时更新主机时钟。程序复用 beat 的 15 分钟窗口和交易日历，次日槽取上个开市日。
+首次槽早于当天 18:00 时不会取件，以保持消费者的截点规则。
+
+```bash
+deploy/scripts/master-bootstrap.sh --deliver-rosters --confirm-network-fetch
+```
+
+命令复用现有 `master-bootstrap` profile、项目锁及 CI 拒绝规则，只运行一次，不走首次导入
+的“已有记录则跳过”分支。容器只读交易日历，按已核公开端点取件。每个来源在其所有响应收齐
+后记录真实时刻，与当日统计和页数一起校验，再写同目录临时件并原子改名。完整来源独立到件，
+缺失或拒收留到下次；已存在的文件保留原字节和首收。若遗留投递校验未过，此命令报
+`existing_unverified`，交桌面核原件。同一交易日人工投件与本命令须错开。
+
+两个消费槽均保留首次已入库的结果。尚有来源未成功时，worker 沿原交易日只读余源，在约
+10 和 20 分钟后各补读一次；三次用尽仍缺的留给后续补槽或指定原交易日重放。
+部署主机已有定时设施的安装和启用由桌面负责，代码合入
+不会启动新服务或自动登记主机时钟。命令返回 0 表示时段外无任务或目标日来源齐备，
+1 表示有来源未到或校验失败；某一来源失败时已封包的其余来源仍可消费。
+
 ## 2. 步骤与两种走法
 
 收口部署时的顺序见 `wrapup-deploy.md`（先备份、再启栈，再 `--check`）。日常按本手册则先把栈拉起来：

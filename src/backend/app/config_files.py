@@ -252,17 +252,23 @@ class IngestLiveProfile(_Strict):
     focus_interval_s: PosInt
 
 
+DEFAULT_HISTORY_PER_MINUTE = 3000
+
+
 class IngestLicences(_Strict):
     """``licences``（plan §2.1B / §6.1，T-A07）：每用户证书的限额、调度与状态机参数。"""
 
     tier_per_minute: IngestTierPerMinute
+    shared_per_minute: Annotated[int, Field(gt=0, le=6000)] = 5000
+    history_per_minute: Annotated[int, Field(gt=0, le=6000)] = DEFAULT_HISTORY_PER_MINUTE
+    history_full_per_minute: Annotated[int, Field(gt=0, le=60)] = 60
     diamond_after_expiry_per_day: PosInt
     per_licence_max_concurrency: PosInt
     global_max_concurrency: PosInt
     cross_licence_scheduling: Literal["drr"]
     drr_quantum: PosInt
     breaker: IngestLicenceBreaker
-    ip_limited_pause_s: PosInt
+    ip_limited_pause_s: PosInt = 120
     ip_limited_escalate: IngestIpLimitedEscalate
     quota_resume_at: Annotated[str, Field(pattern=r"^([01][0-9]|2[0-3]):[0-5][0-9]$")]
     expiry_reminder_days: Annotated[list[PosInt], Field(min_length=1)]

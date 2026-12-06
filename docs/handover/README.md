@@ -1,5 +1,7 @@
 新账号建队先看 [NEW-ACCOUNT-SETUP.md](NEW-ACCOUNT-SETUP.md)
 
+> **2026-12-02 运维交接与计数订正**：见 [grok-1202/05-ops-handoff.md](grok-1202/05-ops-handoff.md)（本段承接并替代 #656 的日线补采计数口径，原 #656 保留可读；完整原始归档见 [`a00d7604`](https://github.com/ashare-invest-lab/ashare-invest-assistant/tree/a00d7604a0100293c06970139a8d5dd15de44127/docs/handover/grok-1202)）；文中 Grok 负责人、在途与下一批状态均为 2026-12-02 当时的历史快照，不代表现行分工或批次。
+
 # 脱敏收尾交接手册（草案）
 
 > T-A46 收口：2026-11-08 MST。当时已合并/推送并部署基线为 7e167f7（历史，T-O35），迁移 head=0027；该次仅补文档与脱敏归档，未执行推送、部署或测试。

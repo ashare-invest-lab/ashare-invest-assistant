@@ -1,6 +1,7 @@
 /** T-F18 计划草案（契约 v0.2.8 §7.7） */
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { createMemoryRouter } from 'react-router';
+import { http, HttpResponse } from 'msw';
 import { TestRouterProvider as RouterProvider } from '../test/TestRouterProvider';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
@@ -162,6 +163,21 @@ describe('页面', () => {
     // T-F23 裁定跟进起 /plans/{id} 为真实计划详情页，确认生成的计划可打开
     expect(await screen.findByTestId('plan-current')).toBeInTheDocument();
     expect(draftOf(PENDING).status).toBe('confirmed');
+  });
+
+  it('旧草案清单填完仍须等原冷静期结束，重新核对不丢失填写内容', async () => {
+    let active = true;
+    server.use(http.get('/api/v1/non-executable-reasons', () => HttpResponse.json({
+      items: active ? [{ code: 'COOLING_OFF', status: 'active' }] : [],
+    })));
+    renderAt(`/plan-drafts/${PENDING}`);
+    await screen.findByText(/原候选仍在冷静期内/);
+    for (const id of ['q_counter', 'q_fit', 'q_broker']) fireEvent.click(within(screen.getByTestId(`check-${id}`)).getByText('是'));
+    fireEvent.click(screen.getByText(/我已了解：草案由规则自动生成/));
+    expect(screen.getByTestId('confirm-btn')).toBeDisabled();
+    active = false;
+    fireEvent.click(screen.getByText('重新核对'));
+    await waitFor(() => expect(screen.getByTestId('confirm-btn')).toBeEnabled());
   });
 
   it('“否 / 不确定”给出提示但不拦截', async () => {

@@ -85,7 +85,7 @@ raise INTRADAY_REVISION_RETRY_EXHAUSTED              # 零部分提交
 
 `K` 中 NULL 证书按来源类别分开使用上述部分索引，不能用普通含 NULL 的复合唯一键代替。唯一键冲突后必须重读指纹和 `MAX(revision)`，最多 3 次；第三次仍冲突返回内部错误码 `INTRADAY_REVISION_RETRY_EXHAUSTED`，调用方保持闸关闭并记录冲突审计。指纹命中即使 `fetched_at` 不同也不增 revision；只有内容字段变化才生成更高 revision。
 
-迟到修订写入新版本并保留旧版本。分钟表的 `is_final` 是新增的可空兼容列，旧行 NULL 永不进入本人读侧，新行必须显式给出布尔值。1m 或 5m 行只有 `is_final=true` 才可见。已经完成的行收到更正时新增更高 `revision`，不原地改写旧版本。读侧在 `fetched_at <= as_of` 的可见版本中选最高 `revision`，再按 `is_final` 和字段完整性作公共投影。`is_final` 的供应商语义未验证，系统只把它当作本地完成判据。
+迟到修订写入新版本并保留旧版本。分钟表的 `is_final` 是新增的可空兼容列，旧行 NULL 永不进入本人读侧，新行必须显式给出布尔值。1m 或 5m 行对计算类读取方只有 `is_final=true` 才可见；展示类读取方另见 §4 第 6 条（可见 `is_final=false`，NULL 仍不可见）。已经完成的行收到更正时新增更高 `revision`，不原地改写旧版本。读侧在 `fetched_at <= as_of` 的可见版本中选最高 `revision`，再按 `is_final` 和字段完整性作公共投影。`is_final` 的供应商语义未验证，系统只把它当作本地完成判据。
 
 ## 3. 旧无归属行
 
@@ -102,9 +102,14 @@ raise INTRADAY_REVISION_RETRY_EXHAUSTED              # 零部分提交
 
 1. 证书必须是该 owner 当前可用的 active 证书，精确匹配 `source_licence_id`。不允许跨证书 fallback。
 2. `fetched_at <= as_of`，并且 `ts <= as_of`。比较带时区的实际时刻，不用“现在已经收盘”放行未来采集行。
-3. 同一归属键选最高可见 `revision`。分钟表还要求 `is_final=true`，未完成 1m 不可见。
+3. 同一归属键选最高可见 `revision`。分钟表的计算类读取方还要求 `is_final=true`，未完成 1m 不可见；展示类读取方例外见第 6 条。
 4. `volume` 或 `amount` 缺失时返回 NULL 或公共层的缺数状态。不得转成零、拼接旧日线、插值或计算 VWAP。
 5. `tdx_local`、`offline_unowned` 和 `legacy_unowned` 不进入本人盘中数据、today 或日报。研究复测可在明确隔离的文件层读取 `tdx_local`，并保留原始 `source`，不改变 owner 读规则。
+6. **展示类读取方例外（G-FE-MIN1-READ O-1，编排者 2026-12-01 裁定）**：只把分钟数据原样显示给本人、不据此产出任何结论或数值的读取方，第 3 条改为“同一归属键取最高可见 `revision`，**含 `is_final=false` 行**”，`is_final` 原样透传给调用方。`is_final IS NULL` 的旧行仍不可见。第 1、2、4、5 条照常适用。§2.3、§6 的相应条款已同步。
+   - 展示类：`GET /securities/{code}/bars?freq=1m`（终端分时；口径见 `docs/api-contract.md` §7.3「`freq=1m` 读取口径」）。默认读端只展示本人可见的已存分钟；无可用记录时返回对应缺口。
+   - 计算类（仍只读 `is_final=true`）：跟踪、回测、指标，以及其他据分钟数据产出数值或结论的读取方。当前 main 上有 `src/backend/app/tracking/service.py:minutes`（跟踪）、`src/backend/app/aggregates/t_view.py:today_bars` 与 `history_volumes`（做 T 视图的量比等指标）。这三处目前都未按本节过滤 `is_final`；`tracking.minutes` 还未过滤 source/证书；`t_view` 两处未过滤证书和 `fetched_at`，并把空量额转零。现状不构成已实现证据，收口由后续 BE 单承接【未验证】。
+   - 今日页的盘后参考量比单列为观测参考，详见 `intraday-bars.md` §3.8。本项仅用于收盘后展示，不进入正式指标、阈值、信号、跟踪、报告或回测。
+   - 新增分钟读取方须在 PR 中声明自己属于展示类还是计算类；无法归类的按计算类处理。
 
 `src/backend/app/marketdata/quotes_read.py:read_quotes` 目前只有日 K 回退，`src/backend/app/aggregates/t_view.py:today_bars` 目前把空量额转零，这两处均不构成契约已实现证据。日 K 回退仍须遵守 `src/backend/app/marketdata/quotes_read.py:_daily_closes` 的本人证书、北京时间收盘时点和 `fetched_at <= now` 规则。1m 的完成和缺字段边界沿 `docs/contracts/T-B195-intraday-field-evidence.md:U8 逐项清单`，未验证字段保持 NULL。
 
@@ -136,7 +141,7 @@ TimescaleDB 约束来自 `src/backend/migrations/versions/0001_baseline.py:upgra
 - **来源证书关系**。虚构 `mairui` 行缺证书必须拒绝；虚构 `tdx_local` 行证书必须为 NULL、隔离复测可读且 owner 读不可见；旧 `source IS NULL` 行仍不可见，且不与 tdx_local 冲突。
 - **旧行隔离**。四表各有 `source IS NULL AND source_licence_id IS NULL` 的旧行。任一 owner 读取均不可见，迁移和回放后仍保留。
 - **未来采集时点**。行的 `ts` 不晚于 `as_of`，但 `fetched_at` 晚于 `as_of`。读取排除该行。反向组合也必须排除未来 `ts`。
-- **未完成 1m**。`is_final=false` 或 NULL 的分钟行不可见，完成版以更高 `revision` 到达后才可见。
+- **未完成 1m**。对计算类读取方，`is_final=false` 或 NULL 的分钟行不可见，完成版以更高 `revision` 到达后才可见；对展示类读取方（§4 第 6 条），`is_final=false` 行按最高可见 `revision` 返回并透传 `is_final`，NULL 行仍不可见。
 - **未知量额**。`volume` 或 `amount` 为 NULL 时读侧保持 NULL，指标进入缺数状态，不变成零。
 - **迁移失败回滚**。在加列、换键、建索引和核验阶段分别注入失败，断言闸关闭、原数据仍在、失败阶段不留下可读的半成品归属行。
 - **重复回放与并发**。同一规范化负载、同一证书或 `tdx_local`、同一 `code/ts` 重放多次，行数不增加，版本不跳号。不同负载生成新 `revision`，旧版本保留；并发写入遇唯一冲突时重读，三次内成功或返回 `INTRADAY_REVISION_RETRY_EXHAUSTED`。

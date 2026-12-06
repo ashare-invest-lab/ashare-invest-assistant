@@ -86,9 +86,10 @@ describe('R6 持仓：证券类型只看 security_type，估算只看行上的 e
     expect(screen.queryByTestId(`est-label-${stock.security_code}`)).toBeNull();
   });
 
-  it('R6 ③④：没有现金记录 → cash="0.00" + gaps cash/user_input_missing（#31 ①：为 partial）；行业未接入 → sector=[] + gaps，不单独降为 partial', async () => {
+  it('R6 ③④：没有现金记录 → cash=null + gaps cash/user_input_missing（#31 ①：为 partial）；行业未接入 → sector=[] + gaps，不单独降为 partial', async () => {
     const other = await getJson<Portfolio>('/portfolio?account_id=other-account');
-    expect(other.cash).toBe('0.00');
+    expect(other.cash).toBeNull();
+    expect(other.total_assets).toBeNull();
     expect(other.gaps).toContainEqual(expect.objectContaining({ key: 'cash', reason: 'user_input_missing' }));
     expect(other.data_status).toBe('partial');
     const body: Portfolio = {

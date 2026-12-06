@@ -185,7 +185,7 @@ def test_ta173_quotes_active_licence_keeps_stale_close(
     assert item["data_as_of"] == item["t"]
     for field in ("t", "data_as_of"):
         assert dt.datetime.fromisoformat(item[field]) < NOW
-    assert sum("market.daily_bars" in sql for sql in owned_world.state.reads) == 1
+    assert sum("market.daily_bars" in sql for sql in owned_world.state.reads) == 2
 
 
 def test_ta173_quotes_cannot_borrow_other_users_cached_close(owned_world: Any) -> None:

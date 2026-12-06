@@ -22,6 +22,7 @@ from app.api.v1 import (
     notifications,
     portfolio,
     promotions,
+    public_daily_reference,
     quotes,
     restrictions,
     reviews,
@@ -65,6 +66,7 @@ router.include_router(instances.router)
 router.include_router(aggregates.router)
 router.include_router(quotes.router)
 router.include_router(sector_flows.router)
+router.include_router(public_daily_reference.router)
 router.include_router(securities.router)
 router.include_router(security_financials.router)
 router.include_router(security_fund_flows.router)

@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import Connection, and_, insert, or_, select, text, update
+from sqlalchemy import Connection, and_, case, func, insert, or_, select, text, update
 
 from app.api.v1.trades import normalize_code
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
@@ -39,6 +39,7 @@ from app.schemas.enums import CandidateSignalState, Horizon, ReasonCode
 from app.signals.models import SignalInput
 from app.signals.service import (
     TERMINAL,
+    cooling_matches,
     owned_signal,
     release_due_schedule_reasons,
     transition,
@@ -129,6 +130,8 @@ def signal_out(conn: Connection, row: Any) -> dict[str, Any]:
         "created_at",
     ]
     body = {key: getattr(row, key) for key in fields}
+    if getattr(row, "cooling_reason_id", None) is not None:
+        body["state"] = "blocked"
     if any(not body[key] for key in ["rule_refs", "evidence", "counter_evidence", "invalidation"]):
         raise AppError(ErrorCode.SIGNAL_NOT_EXPLAINABLE)
     # RiskGateDetail is deliberately not a candidate table column. Recover it
@@ -201,22 +204,58 @@ def reason_out(row: Any) -> dict[str, Any]:
         "released_at",
         "release_evidence",
     ]
+    body = {key: getattr(row, key) for key in keys}
+    if getattr(row, "cooling_reason_id", None) is not None:
+        body.update(
+            status="active", released_at=None, release_evidence=None,
+            description="历史曾记录解除，但生成信号时命中的另一条冷静期仍有效。",
+            release_condition={
+                **row.release_condition,
+                "at": row.cooling_until.isoformat() if row.cooling_until else None,
+            },
+        )
     return {
-        **{key: getattr(row, key) for key in keys},
+        **body,
         "security_code": row.security_code,
         "name": row.name or row.security_code,
         "released_by": "system" if row.released_by in {None, "system"} else "user",
     }
 
 
-def reason_query(user_id: uuid.UUID) -> Any:
+def _current_cooling(user_id: uuid.UUID, at: dt.datetime) -> Any:
+    """Project premature releases on live reads only, before filtering and pagination."""
+    matches = cooling_matches(user_id, at).where(signals.c.state.not_in(TERMINAL)).subquery()
+    # A reason ID is unique per signal and code. NULL means no automatic expiry.
+    deadline = case((func.count() == func.count(matches.c.until), func.max(matches.c.until)))
     return (
-        select(reasons, securities.c.name, signals.c.security_code)
+        select(matches.c.id, reasons.c.id.label("cooling_reason_id"),
+               deadline.label("cooling_until"))
+        .join(reasons, reasons.c.signal_id == matches.c.id)
+        .where(reasons.c.user_id == user_id, reasons.c.code == "COOLING_OFF",
+               reasons.c.status == "released")
+        .group_by(matches.c.id, reasons.c.id)
+        .subquery()
+    )
+
+
+def _signal_query(user_id: uuid.UUID, cooling: Any) -> Any:
+    return (
+        select(signals, cooling.c.cooling_reason_id)
+        .outerjoin(cooling, cooling.c.id == signals.c.id)
+        .where(signals.c.user_id == user_id)
+    )
+
+
+def reason_query(user_id: uuid.UUID, cooling: Any) -> Any:
+    return (
+        select(reasons, securities.c.name, signals.c.security_code,
+               cooling.c.cooling_reason_id, cooling.c.cooling_until)
         .select_from(
             reasons.join(
                 signals,
                 and_(signals.c.id == reasons.c.signal_id, signals.c.user_id == reasons.c.user_id),
             ).outerjoin(securities, securities.c.code == signals.c.security_code)
+            .outerjoin(cooling, cooling.c.cooling_reason_id == reasons.c.id)
         )
         .where(reasons.c.user_id == user_id, signals.c.user_id == user_id)
     )
@@ -247,12 +286,15 @@ def list_signals(
         + ":"
         + hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
     )
-    query = select(signals).where(signals.c.user_id == auth.user_id)
+    now = dt.datetime.now(dt.UTC)
+    cooling = _current_cooling(auth.user_id, now)
+    query = _signal_query(auth.user_id, cooling)
+    current = case((cooling.c.id.is_not(None), "blocked"), else_=signals.c.state)
     for key, value in filters.items():
         if value is not None:
-            query = query.where(signals.c[key] == value)
+            query = query.where((current if key == "state" else signals.c[key]) == value)
     with engine.begin() as conn:
-        release_due_schedule_reasons(conn, user_id=auth.user_id, at=dt.datetime.now(dt.UTC))
+        release_due_schedule_reasons(conn, user_id=auth.user_id, at=now)
         rows, cursor = scoped_page(
             query,
             table=signals,
@@ -268,8 +310,13 @@ def list_signals(
 @router.get("/candidate-signals/{signal_id}")
 def get_signal(signal_id: uuid.UUID, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     with engine.begin() as conn:
-        release_due_schedule_reasons(conn, user_id=auth.user_id, at=dt.datetime.now(dt.UTC))
-        return signal_out(conn, owned_signal(conn, auth.user_id, signal_id))
+        now = dt.datetime.now(dt.UTC)
+        release_due_schedule_reasons(conn, user_id=auth.user_id, at=now)
+        query = _signal_query(auth.user_id, _current_cooling(auth.user_id, now))
+        row = conn.execute(query.where(signals.c.id == signal_id)).one_or_none()
+        if row is None:
+            raise AppError(ErrorCode.NOT_FOUND)
+        return signal_out(conn, row)
 
 
 @router.get("/candidate-signals/{signal_id}/events")
@@ -348,7 +395,8 @@ def list_reasons(
         except ValueError:
             raise AppError(ErrorCode.VALIDATION_ERROR, details={"field": "signal_ids"}) from None
     with engine.begin() as conn:
-        release_due_schedule_reasons(conn, user_id=auth.user_id, at=dt.datetime.now(dt.UTC))
+        now = dt.datetime.now(dt.UTC)
+        release_due_schedule_reasons(conn, user_id=auth.user_id, at=now)
         if suggestion_id is not None:
             suggestion = conn.execute(
                 select(suggestions.c.candidate_signal_ids).where(
@@ -362,9 +410,11 @@ def list_reasons(
                 if ids is None
                 else list(set(ids) & set(suggestion.candidate_signal_ids or []))
             )
-        query = reason_query(auth.user_id)
+        cooling = _current_cooling(auth.user_id, now)
+        query = reason_query(auth.user_id, cooling)
         if status != "all":
-            query = query.where(reasons.c.status == status)
+            current = case((cooling.c.id.is_not(None), "active"), else_=reasons.c.status)
+            query = query.where(current == status)
         if signal_id:
             query = query.where(reasons.c.signal_id == signal_id)
         if code:
@@ -372,7 +422,7 @@ def list_reasons(
         if ids is not None:
             query = query.where(reasons.c.signal_id.in_(ids))
         if released_since:
-            query = query.where(reasons.c.released_at >= released_since)
+            query = query.where(cooling.c.id.is_(None), reasons.c.released_at >= released_since)
         if signal_ids is not None or suggestion_id is not None:
             return {
                 "items": [
@@ -400,9 +450,11 @@ def list_reasons(
 @router.get("/non-executable-reasons/{reason_id}")
 def get_reason(reason_id: uuid.UUID, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     with engine.begin() as conn:
-        release_due_schedule_reasons(conn, user_id=auth.user_id, at=dt.datetime.now(dt.UTC))
+        now = dt.datetime.now(dt.UTC)
+        release_due_schedule_reasons(conn, user_id=auth.user_id, at=now)
         row = conn.execute(
-            reason_query(auth.user_id).where(reasons.c.id == reason_id)
+            reason_query(auth.user_id, _current_cooling(auth.user_id, now))
+            .where(reasons.c.id == reason_id)
         ).one_or_none()
         if row is None:
             raise AppError(ErrorCode.NOT_FOUND)
@@ -464,5 +516,8 @@ def release_reason(
                 )
             ).first():
                 transition(conn, signal, "released", "reason_released", now)
-        result = conn.execute(reason_query(auth.user_id).where(reasons.c.id == reason_id)).one()
+        cooling = _current_cooling(auth.user_id, dt.datetime.now(dt.UTC))
+        result = conn.execute(
+            reason_query(auth.user_id, cooling).where(reasons.c.id == reason_id)
+        ).one()
         return reason_out(result)

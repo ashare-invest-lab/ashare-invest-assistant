@@ -24,17 +24,25 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, cast
 from urllib.parse import quote
 
+import redis
 from sqlalchemy import Engine, func, insert, select, text, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.common.errors import AppError
+from app.config import ConfigError, get_settings
+from app.config_files import DEFAULT_HISTORY_PER_MINUTE
 from app.db.tables.licences import data_licence_events, user_data_licence_status, user_data_licences
+from app.ingest import egress_limiter as pacing
 from app.ingest import ip_limit as ipl
 from app.ingest import netguard as ng
 from app.ingest.core import Call, IngestCore
+from app.ingest.daily_lists import HALT as SHARED_HALT
 from app.ingest.daily_lists import DailyHaltError, response_signal
 from app.ingest.mode import VERIFY_OFFLINE_REASON, verification_is_offline
 from app.ingest.scheduler import Dispatch
@@ -51,9 +59,15 @@ EGRESS_DENIED_CODES = frozenset(
         "licence_unavailable",
         "core_denied",
         VERIFY_OFFLINE_REASON,
+        "shared_rate_limited",
+        "shared_pause",
+        "shared_limiter_unavailable",
+        "higher_priority_pending",
+        "wire_authorization_denied",
     }
 )
 ADMIT_BUDGET_S = 2.8
+MAX_SLOT_WAIT_S = 1.0
 WINDOW_RECHECK_BUDGET_S = 0.5  # T-A93: ⑦ lease re-check, independent of admit deadline
 HALT_PERSIST_FAILED = b"licence_status_persist_failed"
 HALT_HARD = b"upstream_hard_stop"
@@ -69,6 +83,11 @@ class EgressDenied(Exception):  # noqa: N818
             raise ValueError("invalid EgressDenied code")
         self.code = code
         super().__init__(code)
+
+
+def install_guard() -> None:
+    """Install the network guard for a standalone process using this egress."""
+    ng.install()
 
 
 # Release records only (T-A91: not the admit criterion). Issued nonces live in the
@@ -237,13 +256,28 @@ class WireNetworkError(DailyHaltError):
     """Transport failed with unknown delivery after admission to the shared exit."""
 
 
+class IncompleteResponseError(WireNetworkError):
+    """The 200 header arrived, but its body could not be read completely."""
+
+    def __init__(self) -> None:
+        super().__init__("transport_or_response_failed_no_retry")
+        self.http_status = 200
+        self.evidence_code = "incomplete_response"
+
+
 class _BeforeRequestError(Exception):
     """Carry a pre-send gate refusal across the sanitizing transport boundary."""
+
+
+def _reject_json_constant(_value: str) -> NoReturn:
+    raise ValueError("non_finite_json_number")
 
 
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -276,23 +310,46 @@ def _https_get(
         sending = True
         conn.request("GET", path + quote(secret, safe="") + query)
         response = conn.getresponse()
+        max_payload = 16 * 1024 * 1024
         try:
-            payload = response.read(16 * 1024 * 1024 + 1)
+            payload = response.read(max_payload + 1)
+            # A bounded HTTPResponse.read can return a short Content-Length body silently.
+            remaining = getattr(response, "length", None)
+            if len(payload) <= max_payload and isinstance(remaining, int) and remaining > 0:
+                raise http.client.HTTPException("incomplete_response")
         except (OSError, http.client.HTTPException):
             if response.status != 200:
                 return response.status, None
-            raise
-        if len(payload) > 16 * 1024 * 1024:
+            raise IncompleteResponseError() from None
+        if len(payload) > max_payload:
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
+        if on_raw_response is not None:
+            on_raw_response(payload)
         try:
-            body = json.loads(payload, parse_float=Decimal) if decimal else json.loads(payload)
+            body = json.loads(
+                payload, parse_float=Decimal if decimal else float,
+                parse_constant=_reject_json_constant,
+            )
+        except (RecursionError, ValueError) as exc:
+            message = payload.decode("utf-8", errors="replace")
+            if on_response is not None:
+                on_response(message)
+            # An unreadable JSON container cannot supply a business code. Preserve its text
+            # for the observer and use HTTP status for settlement.
+            body = None
+            if (
+                isinstance(exc, ValueError)
+                and not message.lstrip("\ufeff \t\r\n").startswith(("[", "{"))
+                and response_signal(response.status, message)[0] != Signal.OK
+            ):
+                body = message
+        else:
+            if on_response is not None:
+                on_response(body)
             if decimal and isinstance(body, dict):
                 body = json.loads(payload)
-        except (ValueError, UnicodeError):
-            message = payload.decode("utf-8", errors="replace")
-            body = message if response_signal(response.status, message)[0] != Signal.OK else None
         return response.status, body
     except (DailyHaltError, _BeforeRequestError, ng.EgressBlocked):
         raise
@@ -391,10 +448,11 @@ def _row_active_licence(
     user_id: uuid.UUID,
     now: dt.datetime,
     verify: bool = False,
-) -> tuple[DataLicenceTier, DataLicenceStatus, dt.date | None]:
+) -> tuple[DataLicenceTier, DataLicenceStatus, dt.date | None, int | None]:
     row = conn.execute(
         select(
             user_data_licence_status.c.tier,
+            user_data_licence_status.c.per_minute_limit_override,
             user_data_licence_status.c.status,
             user_data_licence_status.c.expires_on,
             user_data_licence_status.c.paused_until,
@@ -415,7 +473,10 @@ def _row_active_licence(
         raise EgressDenied("licence_unavailable")
     if row.paused_until is not None and row.paused_until > now:
         raise EgressDenied("core_denied", until=row.paused_until)
-    return DataLicenceTier(row.tier), DataLicenceStatus(row.status), row.expires_on
+    return (
+        DataLicenceTier(row.tier), DataLicenceStatus(row.status), row.expires_on,
+        row.per_minute_limit_override,
+    )
 
 
 def _load_active_licence(
@@ -423,7 +484,10 @@ def _load_active_licence(
 ) -> tuple[DataLicenceTier, DataLicenceStatus, dt.date | None]:
     """Legacy helper (non-admit paths). Admit uses ``_row_active_licence`` on its txn."""
     with engine.connect() as conn:
-        return _row_active_licence(conn, licence_id=licence_id, user_id=user_id, now=now)
+        tier, status, expires_on, _ = _row_active_licence(
+            conn, licence_id=licence_id, user_id=user_id, now=now,
+        )
+        return tier, status, expires_on
 
 
 def _mark_fail_closed(core: IngestCore, user_id: uuid.UUID, now: dt.datetime) -> None:
@@ -462,7 +526,7 @@ def _admit(
             conn.execute(text(f"SET LOCAL lock_timeout = '{lock_ms}ms'"))
             conn.execute(text(f"SET LOCAL statement_timeout = '{remain_ms}ms'"))
             ipl.acquire_ip_limit_lock(conn, user_id)
-            tier, status, expires_on = _row_active_licence(
+            tier, status, expires_on, override = _row_active_licence(
                 conn, licence_id=licence_id, user_id=user_id, now=now, verify=verify
             )
             core.upsert(
@@ -471,6 +535,7 @@ def _admit(
                 tier=tier,
                 status=status,
                 expires_on=expires_on,
+                per_minute_override=override,
                 now=now,
                 hydrate=False,
             )
@@ -501,6 +566,93 @@ def _settle_failed_call(
         core.complete(dispatched, Signal.NETWORK, clock())
 
 
+def _persist_pause(
+    engine: Engine, core: IngestCore, licence_id: uuid.UUID, user_id: uuid.UUID,
+    signal: Signal, recognized: dt.datetime,
+) -> None:
+    state = core.state(licence_id)
+    until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
+                              state.backoff_until)))
+    if signal == Signal.QUOTA:
+        from app.ingest.state import next_quota_resume
+
+        until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(user_data_licences).where(
+                user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
+            ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
+                         .returning(user_data_licences.c.id)).scalar_one()
+    except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
+        raise DailyHaltError("backoff_persist_failed") from None
+
+
+def _wait_for_slot(
+    engine: Engine, licence_id: uuid.UUID, per_minute: int, path: str,
+    check: Callable[[], None], *, shared_per_minute: int, history_full_per_minute: int,
+    history_per_minute: int | None,
+) -> pacing.Slot:
+    deadline = time.monotonic() + MAX_SLOT_WAIT_S
+    while True:
+        check()
+        try:
+            slot = pacing.reserve(
+                engine, licence_id, per_minute, path, shared_per_minute=shared_per_minute,
+                history_full_per_minute=history_full_per_minute,
+                history_per_minute=history_per_minute,
+            )
+        except SQLAlchemyError:
+            raise EgressDenied("shared_limiter_unavailable") from None
+        if isinstance(slot, pacing.Slot):
+            return slot
+        if slot.paused:
+            raise EgressDenied("shared_pause", until=slot.until)
+        seconds = (slot.until - slot.now).total_seconds()
+        if seconds > deadline - time.monotonic():
+            raise EgressDenied("shared_rate_limited", until=slot.until)
+        time.sleep(seconds)
+
+
+@lru_cache(maxsize=4)
+def _operator_redis(url: str, timeout: float) -> redis.Redis:
+    return redis.Redis.from_url(url, socket_connect_timeout=timeout, socket_timeout=timeout)
+
+
+def _check_operator_pause() -> None:
+    settings = get_settings()
+    if settings.redis_url is None:
+        # PostgreSQL remains the shared limiter for callers without a Redis configuration.
+        return
+    client = _operator_redis(settings.redis_url, settings.health_check_timeout_s)
+    if client.exists(settings.ingest_paused_key):
+        raise EgressDenied("shared_pause")
+
+
+def _history_yield(
+    engine: Engine, now: dt.datetime, *,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
+) -> dt.datetime | None:
+    """Leave active market windows and eligible close intents to higher priorities."""
+    from app.ingest.daily_bars_plan import BEIJING
+    from app.ingest.daily_bars_routine import routine_close_pending
+    from app.ingest.daily_bars_schedule import benchmark_before_report, delayed_until
+    from app.reports.service import covered
+
+    local = now.astimezone(BEIJING)
+    with engine.connect() as conn:
+        if (until := delayed_until(conn, now, "backfill", 1)) and (
+            benchmark_close_ready is None or not benchmark_before_report(now)
+            or not benchmark_close_ready(conn, now)
+        ):
+            return until
+        # The history schedule reopens before the realtime afternoon session ends.
+        if dt.time(14, 57) <= local.time() < dt.time(15) and covered(conn, local.date()):
+            return dt.datetime.combine(local.date(), dt.time(15), BEIJING)
+        if routine_close_pending(conn, now):
+            return now + dt.timedelta(seconds=1)
+    return None
+
+
 def mairui_get(
     *,
     lease: EgressLease | None,
@@ -519,21 +671,81 @@ def mairui_get(
     query: str = "",
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
+    wire_allowed: Callable[[], bool] | None = None,
+    wire_deadline: dt.datetime | None = None,
     preflight: Callable[[], None] | None = None,
+    on_response: Callable[[object], None] | None = None,
+    on_transport: Callable[[str, dict[str, object]], None] | None = None,
+    on_pre_send_refusal: Callable[[], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
+    persist_network_backoff: bool = False,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
 ) -> EgressResult:
-    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement."""
-    earliest = time.monotonic() + 2
+    """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
+
+    An observer failure is isolated from settlement. A standalone caller can persist
+    transport backoff so it remains visible after its in-memory core exits.
+    """
+    if benchmark_close_ready is not None:
+        from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, LIST_PATH
+
+        if path not in {LIST_PATH, HISTORY_PATH.format(code=BENCHMARK)}:
+            benchmark_close_ready = None
+
+    def observe_transport(phase: str, data: dict[str, object]) -> None:
+        if on_transport is not None:
+            try:
+                on_transport(phase, data)
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui transport observer failed")
+
+    # Keep passive evidence separate from the full observer's post-charge gate checks.
+    wire_started = False
+
+    def observe_pre_send() -> None:
+        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        if on_pre_send_refusal is not None and not wire_started:
+            try:
+                on_pre_send_refusal()
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui pre-send observer failed")
+
+    def observe_response(body: object) -> None:
+        if on_response is not None:
+            try:
+                on_response(body)
+            except Exception:  # noqa: BLE001 - observer failures must not change settlement
+                logging.getLogger(__name__).warning("Mairui response observer failed")
+
+    def observe_raw_response(raw: bytes) -> None:
+        if on_raw_response is not None:
+            try:
+                on_raw_response(raw)
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui raw response observer failed")
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
 
     def check_gates() -> None:
-        if stop.exists() or halt.exists():
+        if stop.exists() or halt.exists() or halt.with_name(SHARED_HALT.name).exists():
             raise EgressDenied("halt_present")
         if not _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S):
             raise EgressDenied("single_egress_not_held")
         if core is None:
             raise EgressDenied("core_unavailable")
+
+    def check_shared_state() -> None:
+        try:
+            if wait := pacing.pause(engine):
+                raise EgressDenied("shared_pause", until=wait.until)
+            _check_operator_pause()
+            if priority == Priority.P2:
+                until = _history_yield(engine, clock(), benchmark_close_ready=benchmark_close_ready)
+                if until:
+                    raise EgressDenied("higher_priority_pending", until=until)
+        except (SQLAlchemyError, redis.RedisError, ConfigError, AppError):
+            raise EgressDenied("shared_limiter_unavailable") from None
 
     check_gates()
     if preflight:
@@ -549,14 +761,19 @@ def mairui_get(
         verify=verify,
     )
     now = clock()
-    check_gates()
+    try:
+        check_gates()
+        check_shared_state()
+    except Exception:
+        observe_pre_send()
+        raise
     if preflight:
         preflight()
     mem_status = core.state(licence_id).status
     if mem_status in _STRICT_STATUSES:
         raise EgressDenied("licence_unavailable")
 
-    call = Call(endpoint=path, verify=verify)
+    call = Call(endpoint=path, verify=verify, shared_pacing=True)
     core.submit(licence_id, priority, call)
     dispatched = core.next_call(now)
     if (
@@ -585,37 +802,128 @@ def mairui_get(
         core.scheduler.drop_licence(licence_id)
         raise EgressDenied("halt_present")
 
-    def final_check(*, at_wire: bool = True) -> None:
+    slot: pacing.Slot | None = None
+
+    def check_wire() -> None:
+        check_gates()
+        if verify and verification_is_offline():
+            raise EgressDenied(VERIFY_OFFLINE_REASON)
+        check_shared_state()
+
+    charged_before_request = False
+
+    def final_check() -> None:
+        nonlocal charged_before_request
         try:
-            check_gates()
-            if verify and verification_is_offline():
-                raise EgressDenied(VERIFY_OFFLINE_REASON)
-            if at_wire and before_send is not None:
+            check_wire()
+            if before_send is not None:
                 before_send()
+            check_gates()
+            _check_operator_pause()
+            if slot is None:
+                raise EgressDenied("shared_limiter_unavailable")
+            pacing.mark_wire(engine, slot)
+            charged_before_request = True
+            check_gates()
+        except (SQLAlchemyError, redis.RedisError, ConfigError):
+            raise _BeforeRequestError from EgressDenied("shared_limiter_unavailable")
         except Exception as exc:
             raise _BeforeRequestError from exc
 
+    authorization_refused = False
+    wire_started_at: float | None = None
     try:
-        with ng.egress_window(
-            lease, lambda: _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S)
-        ):
-            # Admission and dispatch count toward the exclusive send interval.
-            while (remaining := earliest - time.monotonic()) > 0:
-                time.sleep(remaining)
-            if transport is _https_get:
-                final_check(at_wire=False)
-                status_code, body = transport(
-                    path, secret, query, decimal=decimal, at_wire=final_check
-                )
-            else:
-                final_check()
-                if decimal:
-                    status_code, body = transport(path, secret, query, decimal=True)
-                elif query:
-                    status_code, body = transport(path, secret, query)
+        limited = False
+        try:
+            with ng.egress_window(
+                lease, lambda: _lease_is_valid(lease, time.monotonic() + WINDOW_RECHECK_BUDGET_S)
+            ):
+                try:
+                    slot = _wait_for_slot(
+                        engine, licence_id, core.licences[licence_id].bucket.per_minute,
+                        path, check_wire, shared_per_minute=core.cfg.shared_per_minute,
+                        history_full_per_minute=core.cfg.history_full_per_minute,
+                        history_per_minute=(
+                            getattr(core.cfg, "history_per_minute", DEFAULT_HISTORY_PER_MINUTE)
+                            if priority == Priority.P2 else None
+                        ),
+                    )
+                except Exception as exc:
+                    raise _BeforeRequestError from exc
+                def at_wire() -> None:
+                    nonlocal wire_started, wire_started_at, authorization_refused
+                    nonlocal charged_before_request
+                    final_check()
+                    if wire_allowed is not None:
+                        try:
+                            if not wire_allowed():
+                                authorization_refused = True
+                                raise EgressDenied("wire_authorization_denied")
+                        except Exception as exc:
+                            raise _BeforeRequestError from exc
+                    wire_started = True
+                    wire_started_at = time.monotonic()
+                    observe_transport("wire", {"path": path, "http_status": None})
+                    try:
+                        if on_transport is not None:
+                            check_gates()
+                            check_shared_state()
+                        # The queued receipt and shared gates may have blocked past expiry.
+                        if wire_deadline is not None and clock() >= wire_deadline:
+                            raise EgressDenied("wire_authorization_denied")
+                    except Exception as exc:
+                        observe_transport("wire_reject", {"path": path})
+                        raise _BeforeRequestError from exc
+                    charged_before_request = False
+
+                if transport is _https_get:
+                    status_code, body = transport(
+                        path, secret, query, decimal=decimal, at_wire=at_wire,
+                        on_response=None if on_response is None else observe_response,
+                        on_raw_response=(
+                            None if on_raw_response is None else observe_raw_response
+                        ),
+                    )
                 else:
-                    status_code, body = transport(path, secret)
+                    at_wire()
+                    if decimal:
+                        status_code, body = transport(path, secret, query, decimal=True)
+                    elif query:
+                        status_code, body = transport(path, secret, query)
+                    else:
+                        status_code, body = transport(path, secret)
+                    if on_response is not None and status_code:
+                        observe_response(body)
+            pre_send_failed = status_code == 0 and not wire_started
+            if pre_send_failed:
+                observe_pre_send()
+            signal, business_code = response_signal(status_code, body)
+            if not pre_send_failed:
+                observe_transport("response", {
+                "path": path, "http_status": status_code or None,
+                "mairui_code": business_code, "classification": signal.value,
+                    "latency_ms": (
+                        int((time.monotonic() - wire_started_at) * 1000)
+                        if wire_started_at is not None else None
+                    ),
+                })
+            limited = status_code in (103, 429) or signal == Signal.IP_LIMITED
+        except _BeforeRequestError:
+            # A continuation's shared gate may refuse before the deadline check runs.
+            # Refund only a committed charge that never left the final send gate.
+            if wire_deadline is not None and charged_before_request:
+                wire_started = False
+                authorization_refused = True
+            raise
+        finally:
+            if slot is not None:
+                pacing.settle(
+                    engine, slot,
+                    stop_for=dt.timedelta(seconds=core.cfg.ip_limited_pause_s) if limited else None,
+                    authorization_refused=authorization_refused,
+                )
     except _BeforeRequestError as exc:
+        observe_pre_send()
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
     except ng.EgressBlocked:
@@ -623,7 +931,23 @@ def mairui_get(
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
+        if not wire_started:
+            observe_pre_send()
+        elif wire_started:
+            observe_transport("error", {
+                "path": path,
+                "http_status": getattr(exc, "http_status", None),
+                "token": getattr(
+                    exc, "evidence_code",
+                    str(exc) if isinstance(exc, WireNetworkError)
+                    else "transport_or_egress_failed_no_retry",
+                ),
+            })
         _settle_failed_call(core, dispatched, clock, verify=verify)
+        if persist_network_backoff and not verify and isinstance(
+            exc, (WireNetworkError, OSError, http.client.HTTPException)
+        ):
+            _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock())
         if isinstance(exc, DailyHaltError):
             raise
         if isinstance(exc, (OSError, http.client.HTTPException)):
@@ -632,7 +956,8 @@ def mairui_get(
             raise DailyHaltError("transport_or_response_failed_no_retry") from None
         raise
 
-    signal, business_code = response_signal(status_code, body)
+    if status_code == 503 and signal == Signal.UNKNOWN_RESPONSE:
+        signal = Signal.SERVER_ERROR
     recognized = clock()
     if signal != Signal.OK:
         logging.getLogger(__name__).info(
@@ -656,8 +981,6 @@ def mairui_get(
             core.complete(dispatched, Signal.INVALID, clock())
             raise EgressDenied("core_denied") from None
 
-    if signal == Signal.UNKNOWN_RESPONSE:
-        _write_halt(halt, HALT_HARD)
     if verify and signal != Signal.IP_LIMITED:
         core.scheduler.release(licence_id)
         transitions: list[Transition] = []
@@ -666,19 +989,7 @@ def mairui_get(
                           upstream_code=business_code or str(status_code))
     if signal in {Signal.IP_LIMITED, Signal.RATE_LIMITED, Signal.SUSPECTED_LIMIT,
                   Signal.SERVER_ERROR, Signal.NETWORK, Signal.QUOTA}:
-        state = core.state(licence_id)
-        until = max(filter(None, (recognized + dt.timedelta(seconds=60), state.paused_until,
-                                  state.backoff_until)))
-        if signal == Signal.QUOTA:
-            from app.ingest.state import next_quota_resume
-            until = max(until, next_quota_resume(recognized, core.cfg.quota_resume_at))
-        try:
-            with engine.begin() as conn:
-                conn.execute(update(user_data_licences).where(
-                    user_data_licences.c.id == licence_id, user_data_licences.c.user_id == user_id,
-                ).values(paused_until=func.greatest(user_data_licences.c.paused_until, until))
-                             .returning(user_data_licences.c.id)).scalar_one()
-        except Exception:  # noqa: BLE001 - a lost durable pause must fail closed
-            _halt_or_die(halt)
-            raise DailyHaltError("backoff_persist_failed") from None
+        _persist_pause(engine, core, licence_id, user_id, signal, recognized)
+    if not pre_send_failed:
+        observe_transport("settled", {"path": path})
     return EgressResult(status=status_code, body=body, signal=signal, transitions=transitions)

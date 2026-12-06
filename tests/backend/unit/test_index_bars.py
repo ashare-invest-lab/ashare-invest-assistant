@@ -1,0 +1,578 @@
+"""M4 index PIT storage and formal reads, using only fictional identities."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import runpy
+import uuid
+from collections.abc import Iterator
+from decimal import Decimal
+from pathlib import Path
+
+import psycopg
+import pytest
+import yaml
+from alembic import command
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from app.aggregates.models import MarketClock
+from app.config import Settings
+from app.config_files import IngestConfig
+from app.db.migration_check import MigrationLineageError
+from app.db.tables.market import (
+    daily_bars,
+    index_daily_bar_versions,
+    raw_payloads,
+    securities,
+    trading_calendar,
+)
+from app.db.tables.ops import ingest_request_log
+from app.ingest import egress, index_bars
+from app.ingest.core import IngestCore
+from app.ingest.index_bars import IndexCollector, IndexWindow, _directory, plan_window
+from app.marketdata.daily_bars import (
+    DailyBar,
+    DailyBarsResult,
+    upsert_daily_bars,
+    upsert_index_daily_bars,
+)
+from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, final_at
+from app.schemas.enums import MarketSession
+from psycopg import sql
+from sqlalchemy import (
+    Connection,
+    Engine,
+    create_engine,
+    delete,
+    func,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.engine import make_url
+
+from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
+    read_three_entries,
+    seed_owner,
+    seed_security,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+DAY = dt.date(2026, 11, 30)
+STAMP = final_at(DAY) + dt.timedelta(minutes=15)
+INDEX, MISSING, STOCK = "999991.SH", "999992.SH", "999993.SH"
+LICENCE, OTHER = uuid.UUID(int=402), uuid.UUID(int=403)
+BATCH = uuid.UUID(int=404)
+DAYS = [
+    DAY - dt.timedelta(days=i)
+    for i in reversed(range(140))
+    if (DAY - dt.timedelta(days=i)).weekday() < 5
+][-61:]
+
+
+@pytest.fixture
+def db(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[Engine, Config]]:
+    setting = os.getenv("AIA_TEST_DATABASE_URL")
+    if not setting:
+        pytest.fail("AIA_TEST_DATABASE_URL must point to isolated PostgreSQL")
+    url = make_url(setting)
+    if url.host not in {"127.0.0.1", "::1", "localhost"} or url.port == 55432:
+        pytest.fail("use a disposable loopback PostgreSQL port")
+    name = "m4_" + uuid.uuid4().hex
+    ident = sql.Identifier(name)
+    with psycopg.connect(
+        url.set(drivername="postgresql").render_as_string(hide_password=False), autocommit=True,
+    ) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(ident))
+        engine = create_engine(url.set(drivername="postgresql+psycopg", database=name))
+        config = Config(str(ROOT / "src/backend/alembic.ini"))
+        monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
+        try:
+            command.upgrade(config, "head")
+            yield engine, config
+        finally:
+            engine.dispose()
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(ident))
+
+
+def seed(conn: Connection) -> None:
+    conn.execute(insert(securities).values(
+        code=INDEX, type="index", name="fictional index", exchange="SH",
+    ))
+    conn.execute(insert(trading_calendar), [
+        {"date": day, "is_open": day in DAYS}
+        for day in (DAYS[0] + dt.timedelta(days=n) for n in range((DAY - DAYS[0]).days + 1))
+    ])
+
+
+def bar(code: str, price: Decimal, day: dt.date = DAY) -> DailyBar:
+    return DailyBar(code, day, "none", price, price, price, price, None, None, None, False)
+
+
+def payload(day: dt.date, price: Decimal) -> list[dict[str, str]]:
+    return [{"t": str(day), **{key: str(price) for key in "ohlc"}}]
+
+
+def receipt(
+    conn: Connection, seen_at: dt.datetime, body: object, *,
+    endpoint: str = ENDPOINT, status: str = "ok", licence_id: uuid.UUID = LICENCE,
+    request_status: str = "done", http_status: int = 200, dataset: str = DATASET,
+    endpoint_key: str = ENDPOINT_KEY, batch_id: uuid.UUID | None = None,
+    linked: bool = True, matching_params: bool = True,
+) -> uuid.UUID:
+    marker = uuid.uuid4().hex
+    request_id = uuid.uuid4() if linked else None
+    if request_id is not None:
+        conn.execute(insert(ingest_request_log).values(
+            id=request_id, requested_at=seen_at, requester="ingest", priority="P2",
+            dataset=dataset, endpoint_key=endpoint_key, symbols_count=1,
+            dedup_key=marker if matching_params else uuid.uuid4().hex,
+            status=request_status, http_status=http_status, licence_id=licence_id,
+            finished_at=seen_at,
+        ))
+    return conn.scalar(insert(raw_payloads).values(
+        endpoint=endpoint, params_hash=marker, body_hash=marker, fetched_at=seen_at,
+        status=status, body=body, request_id=request_id, batch_id=batch_id,
+    ).returning(raw_payloads.c.id))
+
+
+def write(
+    conn: Connection, price: Decimal, seen_at: dt.datetime, *, code: str = INDEX,
+    day: dt.date = DAY, batch_id: uuid.UUID | None = None,
+    receipt_batch_id: uuid.UUID | None = None, body: object | None = None,
+    licence_id: uuid.UUID = LICENCE, **receipt_options,
+):
+    raw = receipt(
+        conn, seen_at, payload(day, price) if body is None else body,
+        batch_id=receipt_batch_id, licence_id=licence_id, **receipt_options,
+    )
+    return upsert_index_daily_bars(
+        conn, [bar(code, price, day)], code=code, licence_id=licence_id,
+        receipt_id=raw, seen_at=seen_at, batch_id=batch_id,
+    )
+
+
+def make_collector(engine, owner, licence, tmp_path, wire, clock=lambda: STAMP):
+    ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
+    return IndexCollector(
+        engine, core=IngestCore(ingest.licences, engine=engine), owner=owner, licence_id=licence,
+        secret="synthetic", clock=clock, stop=tmp_path / "STOP", halt=tmp_path / "HALT", sender=wire,
+    )
+
+
+def test_observed_revisions_survive_a_b_a_and_cutoffs(db) -> None:
+    engine, config = db
+    early = final_at(DAY) - dt.timedelta(seconds=1)
+    with engine.begin() as conn:
+        seed(conn)
+        assert write(conn, Decimal(10), early) == (0, 0)
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 0
+
+        original = STAMP
+        assert write(conn, Decimal(10), original, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
+        assert write(conn, Decimal(10), original, batch_id=BATCH, receipt_batch_id=BATCH) == (0, 0)
+        corrected = original + dt.timedelta(days=1)
+        assert write(conn, Decimal(50), corrected, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
+        restored = corrected + dt.timedelta(days=1)
+        assert write(conn, Decimal(10), restored, batch_id=BATCH, receipt_batch_id=BATCH) == (1, 1)
+
+    with engine.connect() as conn:
+        revisions = conn.execute(select(index_daily_bar_versions).order_by(
+            index_daily_bar_versions.c.seen_at
+        )).all()
+        assert [row.close for row in revisions] == [Decimal(10), Decimal(50), Decimal(10)]
+        assert conn.scalar(select(daily_bars.c.close).where(daily_bars.c.source == "mairui_index")) == Decimal(10)
+
+    with engine.begin() as conn, pytest.raises(ValueError, match="index_revision_timestamp_conflict"):
+        write(conn, Decimal(40), restored, batch_id=BATCH, receipt_batch_id=BATCH)
+    # An absolute target: "-1" names whichever step sits on top of the checkout's head.
+    with pytest.raises(RuntimeError, match="retained mairui_index history"):
+        command.downgrade(config, "0054")
+    with engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
+
+
+def test_receipt_binding_rejects_bad_sources_without_current_projection(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        for n, day in enumerate(DAYS[-46:-1]):
+            assert write(conn, Decimal(100 + n), STAMP, day=day) == (1, 1)
+        valid = conn.begin_nested()
+        raw = receipt(conn, STAMP, payload(DAY, Decimal(145)))
+        assert upsert_index_daily_bars(
+            conn, [bar(INDEX, Decimal(145))], code=INDEX, licence_id=LICENCE,
+            receipt_id=raw, seen_at=STAMP,
+        ) == (1, 1)
+        assert conn.scalar(select(daily_bars.c.close).where(daily_bars.c.trade_date == DAY)) == 145
+        valid.rollback()
+
+        cases = [
+            ("wrong_endpoint", "index_receipt_endpoint_mismatch", {"endpoint": "/synthetic/non-index/"}),
+            ("failed_payload", "index_receipt_not_successful", {"status": "invalid_payload"}),
+            ("failed_request", "index_receipt_not_successful", {"request_status": "failed", "http_status": 500}),
+            ("foreign_licence", "index_receipt_request_mismatch", {"licence_id": OTHER}),
+            ("wrong_dataset", "index_receipt_endpoint_mismatch", {"dataset": "daily_bars"}),
+            ("wrong_endpoint_key", "index_receipt_endpoint_mismatch", {"endpoint_key": "daily_bars.history"}),
+            ("request_params", "index_receipt_request_mismatch", {"matching_params": False}),
+            ("orphan_payload", "index_receipt_request_mismatch", {"linked": False}),
+            ("payload_price", "index_receipt_payload_invalid", {"body": payload(DAY, Decimal(999))}),
+            ("payload_day", "index_receipt_payload_invalid", {"body": payload(DAY - dt.timedelta(days=1), Decimal(145))}),
+            ("code_alias", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "code": MISSING}],
+            }),
+            ("conflicting_aliases", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "dm": INDEX, "code": MISSING}],
+            }),
+            ("explicit_null", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "code": None}],
+            }),
+            ("explicit_null_matching_dm", "index_receipt_payload_invalid", {
+                "body": [{**payload(DAY, Decimal(145))[0], "dm": INDEX, "code": None}],
+            }),
+            ("batch", "index_receipt_batch_mismatch", {"batch_id": BATCH}),
+        ]
+        for name, message, options in cases:
+            savepoint = conn.begin_nested()
+            body = options.pop("body", payload(DAY, Decimal(145)))
+            raw = receipt(conn, STAMP, body, **options)
+            with pytest.raises(ValueError, match=message):
+                upsert_index_daily_bars(
+                    conn, [bar(INDEX, Decimal(145))], code=INDEX, licence_id=LICENCE,
+                    receipt_id=raw, seen_at=STAMP,
+                )
+            assert not conn.scalar(select(raw_payloads.c.pinned).where(raw_payloads.c.id == raw)), name
+            assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions).where(
+                index_daily_bar_versions.c.trade_date == DAY)) == 0, name
+            assert conn.scalar(select(func.count()).select_from(daily_bars).where(
+                daily_bars.c.trade_date == DAY)) == 0, name
+            savepoint.rollback()
+
+
+def test_writer_rejects_naive_time_and_unverified_identity(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        with pytest.raises(ValueError, match="index_seen_at_must_be_aware"):
+            write(conn, Decimal(10), STAMP.replace(tzinfo=None))
+        with pytest.raises(ValueError, match="index_security_identity_unverified"):
+            write(conn, Decimal(10), STAMP, code=MISSING)
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 0
+
+
+def test_empty_migration_downgrade_and_upgrade(db) -> None:
+    engine, config = db
+    command.downgrade(config, "0054")
+    with engine.connect() as conn:
+        assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is None
+    command.upgrade(config, "0055")
+    with engine.connect() as conn:
+        assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+    command.upgrade(config, "head")
+
+
+def test_projection_visibility_recovers_committed_receipt_without_wire(
+    db, monkeypatch, tmp_path,
+) -> None:
+    engine, config = db
+    command.downgrade(config, "0056")
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        legacy = receipt(conn, STAMP, payload(DAY, Decimal(11)), licence_id=other_licence)
+        assert upsert_index_daily_bars(
+            conn, [bar(INDEX, Decimal(11))], code=INDEX, licence_id=other_licence,
+            receipt_id=legacy, seen_at=STAMP,
+        ) == (1, 1)
+        conn.execute(update(raw_payloads).where(raw_payloads.c.id == legacy).values(
+            status="projected",
+        ))
+    command.upgrade(config, "head")
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    calls = []
+
+    def send(path, supplied, query="", *, decimal):
+        assert supplied == "synthetic" and decimal
+        calls.append(path)
+        if path == index_bars.LIST_PATH:
+            return 200, [{"dm": INDEX, "mc": "合成指数", "jys": "SH"}]
+        assert path == ENDPOINT.format(code=INDEX)
+        return 200, payload(DAY, Decimal(12))
+
+    collector = make_collector(engine, owner, licence, tmp_path, send)
+    window = IndexWindow(DAY, DAY, "daily")
+    stamp = raw_payloads.c.index_projected_at
+    observation = select(stamp).where(raw_payloads.c.id == index_daily_bar_versions.c.raw_payload_id,
+        index_daily_bar_versions.c.licence_id == licence)
+
+    class ObservationInterrupted(Exception):
+        pass
+
+    observe = collector._observe_projection
+
+    def interrupt_after_projection(code, receipt_id=None):
+        if receipt_id is None:
+            observe(code)
+            return
+        with engine.connect() as conn:
+            assert conn.execute(observation).one() == (None,)
+        raise ObservationInterrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collector, "_observe_projection", interrupt_after_projection)
+        with pytest.raises(ObservationInterrupted):
+            collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    with engine.connect() as conn:
+        before_retry = conn.scalar(select(func.clock_timestamp()))
+    retry = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (retry.wire_calls, retry.projected, retry.revisions) == (0, 0, 0)
+    with engine.connect() as conn:
+        first = conn.execute(observation).scalar_one()
+        assert before_retry <= first <= conn.scalar(select(func.clock_timestamp()))
+        assert conn.scalar(select(stamp).where(raw_payloads.c.id == legacy)) is None
+    assert collector.collect(window, authorised_start=DAY, codes=(INDEX,)).wire_calls == 0
+    with engine.connect() as conn:
+        assert conn.execute(observation).scalar_one() == first
+    assert calls == [index_bars.LIST_PATH, ENDPOINT.format(code=INDEX)]
+    with pytest.raises(MigrationLineageError, match="UNSAFE_DOWNGRADE_0057"):
+        command.downgrade(config, "0056")
+    print("committed_projection_recovered=true replay_wire=0 first_stamp_kept=true legacy_other_licence=null")
+
+
+def test_index_window_planning_and_collection_time_guards(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="history") == IndexWindow(
+        DAYS[0], DAY, "history",
+    )
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="daily") == IndexWindow(
+        DAY, DAY, "daily",
+    )
+    assert plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="weekly") == IndexWindow(
+        DAYS[-20], DAY, "weekly",
+    )
+    closed = DAY - dt.timedelta(days=1)
+    assert plan_window(engine, authorised_start=DAYS[0], through=closed, kind="daily") is None
+    with pytest.raises(ValueError, match="index_window_invalid"):
+        plan_window(engine, authorised_start=DAY, through=closed, kind="daily")
+    with pytest.raises(ValueError, match="index_window_invalid"):
+        plan_window(engine, authorised_start=DAYS[0], through=DAY, kind="monthly")  # type: ignore[arg-type]
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    now = STAMP
+
+    def unexpected_wire(*_args, **_kwargs):
+        pytest.fail("time guard attempted an upstream request")
+
+    collector = make_collector(engine, owner, licence, tmp_path, unexpected_wire, clock=lambda: now)
+    window = IndexWindow(DAY, DAY, "daily")
+    with pytest.raises(ValueError, match="index_selection_not_authorised"):
+        collector.collect(window, authorised_start=DAY, codes=())
+    now = STAMP.replace(tzinfo=None)
+    with pytest.raises(ValueError, match="index_clock_must_be_aware"):
+        collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    now = final_at(DAY) - dt.timedelta(seconds=1)
+    early = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (early.wire_calls, early.projected, early.revisions) == (0, 0, 0)
+    assert early.issues == ("bj_index_endpoint_unverified", "index_daily_bar_not_yet_final")
+    now = final_at(closed) + dt.timedelta(minutes=15)
+    closed_result = collector.collect(
+        IndexWindow(closed, closed, "daily"), authorised_start=closed, codes=(INDEX,),
+    )
+    assert closed_result.wire_calls == 0
+    assert closed_result.issues == ("bj_index_endpoint_unverified", "index_calendar_uncovered_or_closed")
+    now = STAMP
+    with pytest.raises(ValueError, match="index_weekly_window_exceeds_20_sessions"):
+        collector.collect(IndexWindow(DAYS[0], DAY, "weekly"), authorised_start=DAYS[0], codes=(INDEX,))
+
+
+@pytest.mark.parametrize(("suffix", "exchange"), [("SH", "sh"), ("SZ", "sz"), ("SH", "SH")])
+def test_directory_accepts_vendor_exchange_spelling(suffix, exchange) -> None:
+    record = {"dm": f"999991.{suffix}", "jys": exchange, "mc": "示例指数"}
+    assert _directory([record], "synthetic", (record["dm"],)) == [{**record, "jys": suffix}]
+    wrong = "sz" if suffix == "SH" else "sh"
+    with pytest.raises(ValueError, match="index_directory_entry_invalid"):
+        _directory([{**record, "jys": wrong}], "synthetic", (record["dm"],))
+
+
+
+def test_directory_discards_all_ambiguous_unrelated_rows() -> None:
+    target = {"dm": INDEX, "jys": "SH", "mc": "合成目标"}
+    noisy = {"dm": MISSING, "jys": "SH", "mc": "合成其他"}
+    clean = {"dm": STOCK, "jys": "sh", "mc": "合成补充"}
+    body = [noisy, target, {**noisy, "jys": "SZ"}, clean, 42]
+    assert _directory(body, "fictional-secret", (INDEX,)) == [target, {**clean, "jys": "SH"}]
+    with pytest.raises(ValueError, match="index_directory_entry_invalid"):
+        _directory([target, {**target, "dm": INDEX.lower()}], "fictional-secret", (INDEX,))
+
+
+@pytest.mark.parametrize(
+    ("target", "name"),
+    [(INDEX, "  "), (index_bars.BENCHMARK, "上证指数"), (index_bars.BENCHMARK, "沪深300全收益")],
+    ids=["blank", "wrong-name", "total-return"],
+)
+def test_legacy_same_intent_directory_with_untrusted_name_is_not_reused_or_resent(
+    db, monkeypatch, tmp_path, target, name,
+) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+        body = [{"dm": target, "jys": "SH", "mc": name}]
+        raw_id = receipt(
+            conn, STAMP, body, endpoint=index_bars.LIST_PATH,
+            endpoint_key="index_bars.list", dataset="index_directory", licence_id=licence,
+        )
+        key = index_bars.request_key(licence, DAY.isoformat(), index_bars.LIST_PATH, "")
+        request_id = conn.scalar(select(raw_payloads.c.request_id).where(raw_payloads.c.id == raw_id))
+        conn.execute(raw_payloads.update().where(raw_payloads.c.id == raw_id).values(
+            params_hash=key, body_hash=index_bars._body_hash(body),
+        ))
+        conn.execute(ingest_request_log.update().where(ingest_request_log.c.id == request_id).values(
+            dedup_key=key,
+        ))
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+
+    def no_wire(*_args, **_kwargs):
+        pytest.fail("a settled same-intent directory must not be resent or read history")
+
+    collector = make_collector(engine, owner, licence, tmp_path, no_wire)
+    outcome = collector.collect(
+        IndexWindow(DAY, DAY, "daily"), authorised_start=DAY, codes=(target,), reuse_directory=True,
+    )
+    assert outcome.wire_calls == outcome.projected == 0
+    assert outcome.issues == ("bj_index_endpoint_unverified", "index_previous_attempt_unresolved")
+    with engine.connect() as conn:
+        stored = conn.execute(select(
+            raw_payloads.c.id, raw_payloads.c.params_hash, raw_payloads.c.status,
+            raw_payloads.c.body, raw_payloads.c.body_hash,
+        )).one()
+        assert stored == (raw_id, key, "ok", body, index_bars._body_hash(body))
+        assert conn.scalar(select(func.count()).select_from(ingest_request_log)) == 1
+
+def test_invalid_directory_is_settled_without_retry(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        owner, licence = seed_owner(conn)
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    calls = []
+
+    def invalid_directory(path: str, supplied: str, query: str = "", *, decimal: bool = False):
+        assert path == "/hsindex/list/" and supplied == "synthetic" and not query and decimal
+        calls.append(path)
+        return 200, {"not": "a directory list"}
+
+    collector = make_collector(engine, owner, licence, tmp_path, invalid_directory)
+    window = IndexWindow(DAY, DAY, "daily")
+    outcome = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert (outcome.wire_calls, outcome.projected, outcome.revisions) == (1, 0, 0)
+    assert outcome.issues == ("bj_index_endpoint_unverified", "index_invalid_payload")
+    with engine.connect() as conn:
+        raw = conn.execute(select(raw_payloads.c.status, raw_payloads.c.body)).one()
+        assert raw.status == "invalid_payload" and raw.body is None
+        request = conn.execute(select(ingest_request_log.c.status, ingest_request_log.c.http_status)).one()
+        assert request.status == "failed" and request.http_status == 200
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 0
+    repeated = collector.collect(window, authorised_start=DAY, codes=(INDEX,))
+    assert repeated.wire_calls == 0
+    assert repeated.issues == ("bj_index_endpoint_unverified", "index_previous_attempt_unresolved")
+    assert calls == ["/hsindex/list/"]
+
+
+def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path) -> None:
+    engine, _ = db
+    previous_day = DAYS[-2]
+    with engine.begin() as conn:
+        seed(conn)
+        conn.execute(delete(securities))
+        seed_security(conn, STOCK, kind="stock")
+        owner, licence = seed_owner(conn)
+        other, _ = seed_owner(conn)
+        price = Decimal(11)
+        stock = DailyBar(STOCK, previous_day, "none", price, price, price, price, Decimal(10), Decimal(100), Decimal(1100), False)
+        assert upsert_daily_bars(
+            conn, DailyBarsResult(bars=[stock]), source="mairui", licence_id=licence,
+            fetched_at=final_at(previous_day) + dt.timedelta(hours=2),
+        ).inserted == 1
+    calls = []
+
+    def wire(path: str, supplied: str, query: str = "", *, decimal: bool = False):
+        assert supplied == "synthetic" and decimal
+        calls.append(path)
+        if path == "/hsindex/list/":
+            return 200, [{"dm": code, "jys": "sh", "mc": "fictional index"} for code in (INDEX, MISSING)]
+        code = path.split("/")[3]
+        days = (previous_day, DAY) if code == INDEX else (DAY,)
+        close = {previous_day: Decimal(10), DAY: Decimal(12)}
+        return 200, [{"t": str(day), **{key: close[day] for key in "ohlc"}} for day in days]
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
+    collector = IndexCollector(
+        engine, core=IngestCore(ingest.licences, engine=engine), owner=owner, licence_id=licence,
+        secret="synthetic", clock=lambda: STAMP, stop=tmp_path / "STOP", halt=tmp_path / "HALT", sender=wire,
+    )
+    window = IndexWindow(previous_day, DAY, "history")
+    outcome = collector.collect(window, authorised_start=previous_day, codes=(INDEX, MISSING))
+    assert (outcome.wire_calls, outcome.projected, outcome.revisions) == (3, 3, 3), outcome
+    assert collector.collect(window, authorised_start=previous_day, codes=(INDEX, MISSING)).wire_calls == 0
+    with engine.connect() as conn:
+        logs = conn.execute(select(ingest_request_log.c.status, ingest_request_log.c.licence_id)).all()
+        assert len(logs) == 3 and all(row.status == "done" and row.licence_id == licence for row in logs)
+        assert conn.scalar(select(func.count()).select_from(raw_payloads).where(raw_payloads.c.request_id.is_not(None))) == 3
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 3
+    clock = MarketClock(trade_date=DAY, session=MarketSession.CLOSED)
+
+    def get(user=owner, at=STAMP + dt.timedelta(hours=2)):
+        with monkeypatch.context() as mp:
+            return read_three_entries(engine, user, mp, tmp_path, now=at, clock=clock)
+
+    result = get()
+    print("FIRST_GET", result.model_dump(mode="json"))
+    cards = {card.security_code: card for card in result.indices}
+    assert cards[INDEX].price == "12" and Decimal(cards[INDEX].change_pct) == 20
+    assert cards[INDEX].amount is None and cards[INDEX].t == dt.datetime.combine(DAY, dt.time(15), final_at(DAY).tzinfo)
+    assert cards[MISSING].price == "12" and cards[MISSING].change_pct is None
+    messages = {code: [g.message for g in result.gaps if g.key == "market.indices." + code] for code in (INDEX, MISSING)}
+    assert messages[INDEX] == ["指数成交额未验证。"]
+    assert messages[MISSING] == ["指数前收/涨跌幅、成交额未验证。"]
+    assert result.basis and result.basis.observed_date == previous_day and result.basis.observed == 1
+    assert result.breadth and result.breadth.up == 1 and Decimal(result.turnover_total) == 1100
+    early = {card.security_code: card for card in get(at=STAMP - dt.timedelta(microseconds=1)).indices}
+    assert early[INDEX].price is None and early[MISSING].price is None
+    assert all(card.price is None for card in get(user=other).indices)
+    with engine.begin() as conn:
+        assert write(conn, Decimal(20), STAMP + dt.timedelta(days=1), licence_id=licence) == (1, 1)
+    assert {c.security_code: c.price for c in get().indices}[INDEX] == "12"
+    assert {c.security_code: c.price for c in get(at=STAMP + dt.timedelta(days=1, hours=2)).indices}[INDEX] == "20"
+
+
+def test_repeatable_read_downgrade_fails_closed(db) -> None:
+    engine, _ = db
+    migration = runpy.run_path(str(ROOT / "src/backend/migrations/versions/0055_mairui_index_bars.py"))
+    with engine.connect() as conn:
+        conn = conn.execution_options(isolation_level="REPEATABLE READ")
+        with conn.begin():
+            context = MigrationContext.configure(conn)
+            with Operations.context(context), pytest.raises(RuntimeError, match="unsafe visibility"):
+                migration["downgrade"]()
+            assert conn.scalar(select(func.to_regclass("market.index_daily_bar_versions"))) is not None
+
+
+def test_revision_does_not_recreate_missing_projection(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        assert write(conn, Decimal(10), STAMP) == (1, 1)
+        conn.execute(delete(daily_bars).where(daily_bars.c.code == INDEX))
+        revised_at = STAMP + dt.timedelta(days=1)
+        assert write(conn, Decimal(50), revised_at) == (1, 0)
+        assert conn.scalar(select(func.count()).select_from(index_daily_bar_versions)) == 2
+        assert conn.scalar(select(func.count()).select_from(daily_bars).where(daily_bars.c.code == INDEX)) == 0

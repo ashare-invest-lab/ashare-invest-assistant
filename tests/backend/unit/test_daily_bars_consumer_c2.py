@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import psycopg
 import pytest
-from redis import ConnectionError as RedisConnectionError
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.market import daily_bars, trading_calendar
@@ -24,6 +25,7 @@ from app.ingest.egress import single_egress
 from app.marketdata.daily_bars import DailyBar
 from app.marketdata.daily_bars_outbox import enqueue
 from psycopg import sql
+from redis import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine, event, func, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -46,6 +48,37 @@ def implementation():
     name = "app.ingest.daily_bars_consumer"
     assert importlib.util.find_spec(name), "C2 ingest consumer missing"
     return importlib.import_module(name)
+
+
+def install_halt_clear(engine):
+    """Install the production function in the disposable synthetic C2 database."""
+    migration = importlib.import_module("migrations.versions.0046_halt_clear_maint_entry")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        conn.execute(text("""
+            DO $guards$
+            BEGIN
+              IF pg_catalog.to_regprocedure('app.reject_mutation()') IS NULL THEN
+                CREATE FUNCTION app.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $guard$
+                BEGIN
+                  RAISE EXCEPTION '%.% 只追加/不可变：禁止 %', TG_TABLE_SCHEMA, TG_TABLE_NAME, TG_OP
+                    USING ERRCODE = 'restrict_violation';
+                END;
+                $guard$;
+              END IF;
+              IF pg_catalog.to_regprocedure('app.reject_truncate()') IS NULL THEN
+                CREATE FUNCTION app.reject_truncate() RETURNS trigger LANGUAGE plpgsql AS $guard$
+                BEGIN
+                  RAISE EXCEPTION '%.% 只追加/不可变：禁止 TRUNCATE', TG_TABLE_SCHEMA, TG_TABLE_NAME
+                    USING ERRCODE = 'restrict_violation';
+                END;
+                $guard$;
+              END IF;
+            END
+            $guards$;
+        """))
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
 
 
 @pytest.fixture
@@ -680,3 +713,346 @@ def test_daily_fresh_across_two_successful_batches(
         assert ("daily_bars_close_release_failed: ConnectionError" in caplog.text) == (
             case == "delete-failure"
         )
+
+
+@pytest.mark.parametrize("scenario", ["realtime", "routine", "restart",
+                                      "realtime_500", "routine_500"])
+def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypatch, scenario):
+    import json
+    from itertools import pairwise
+    from pathlib import Path
+
+    import redis
+    from app.config import Settings
+    from app.db import engine as engine_module
+    from app.db import migration_check
+    from app.ingest import daily_lists, runtime, verify_licence
+    from app.marketdata import realtime_collect
+    from app.workers import ingest as worker
+    from app.workers import runner
+
+    consumer = implementation()
+    historical_day = DAY - dt.timedelta(days=1)
+    history_pages = 100 if scenario.endswith("_500") else 1
+    realtime_case = scenario.startswith("realtime")
+    single_page_s = 3.8 if history_pages == 100 else 10.0
+    close_offset_s = 10.0
+    poll_s = 1.0
+    codes = [f"99999{number}.SH" for number in range(1, 6)]
+    origin = dt.datetime.combine(
+        DAY, dt.time(6, 57) if realtime_case else dt.time(8, 59, 50), dt.UTC,
+    )
+    owner, licence = uuid.uuid4(), uuid.uuid4()
+    grant = replace(GRANT, user_id=owner, licence_id=licence,
+                    start=origin - dt.timedelta(hours=1), end=origin + dt.timedelta(hours=1))
+    elapsed = 0.0
+    until = 0.0
+    routine_queued = False
+    requests = []
+    realtime = []
+    heartbeats = []
+    alive = []
+    day_close_events = []
+    rds = redis.Redis.from_url(redis_url)
+
+    def clock():
+        return origin + dt.timedelta(seconds=elapsed)
+
+    def enqueue_for(day, now):
+        listed = day == historical_day
+        with world.engine.begin() as conn:
+            assert enqueue(
+                conn, user_id=owner, trade_date=day, now=now, grant_reader=lambda _: grant,
+                batch_kind="daily" if day == DAY else "backfill",
+                window_trading_days=history_pages if listed else None,
+                universe="listed_sh_sz" if listed else None,
+                codes=codes if listed and history_pages == 1 else None,
+                call_cap={"tag": str(owner), "max_calls": 5}
+                if listed and history_pages == 1 else None,
+            ) == 1
+
+    def advance(seconds):
+        nonlocal elapsed, routine_queued
+        elapsed = round(elapsed + seconds, 6)
+        if not realtime_case and elapsed >= close_offset_s and not routine_queued:
+            routine_queued = True
+            enqueue_for(DAY, origin + dt.timedelta(seconds=close_offset_s))
+
+    class Stop:
+        def is_set(self):
+            return elapsed >= until
+
+        def wait(self, seconds):
+            advance(seconds)
+
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", history_pages * len(codes))
+    with world.engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [
+            {"date": DAY - dt.timedelta(days=index), "is_open": True}
+            for index in range(1, history_pages + 1)
+        ])
+        conn.execute(insert(users).values(
+            id=owner, username="synthetic_yield", display_name="synthetic", role="user",
+            status="approved", password_hash="unusable",
+        ))
+        conn.execute(
+            text("INSERT INTO app.user_data_licence_status(id,user_id,status) "
+                 "VALUES (:lid,:owner,'active')"), {"lid": licence, "owner": owner},
+        )
+    enqueue_for(historical_day, origin)
+    monkeypatch.setattr(fetcher, "daily_universe", lambda *_: codes)
+    monkeypatch.setattr(fetcher, "listed_sh_sz_history_codes", lambda *_: codes)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: None)
+    monkeypatch.setattr(runtime, "tick_ingest_core", lambda: None)
+    monkeypatch.setattr(daily_lists, "tick", lambda *a, **k: None)
+    monkeypatch.setattr(verify_licence, "tick", lambda *a, **k: None)
+    monkeypatch.setattr(engine_module, "engine_for", lambda *a, **k: create_engine(world.engine.url))
+    monkeypatch.setattr(migration_check, "check_startup", lambda _: None)
+    monkeypatch.setattr(worker, "bootstrap_ingest_core", lambda _: None)
+    monkeypatch.setattr(worker._netguard, "install", lambda: None)
+    monkeypatch.setattr(worker, "_last_realtime_quotes_tick", None)
+    monkeypatch.setattr(runner.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(runner.threading, "Event", Stop)
+    monkeypatch.setenv("AIA_ALIVE_DIR", str(world.root))
+
+    settings = SimpleNamespace(
+        redis_url=redis_url, health_check_timeout_s=1, daily_bars_source="mairui",
+        realtime_quotes_source="mairui", database_url=SimpleNamespace(get_secret_value=lambda: ""),
+        ingest_heartbeat_key=f"test:yield:{uuid.uuid4()}", ingest_paused_key="test:yield:paused",
+        log_level="WARNING", app_env="test",
+        business=SimpleNamespace(
+            ingest=SimpleNamespace(heartbeat=SimpleNamespace(interval_s=15, ttl_s=45)),
+            realtime=SimpleNamespace(intervals=SimpleNamespace(quote_interval_s=15)),
+            market_rules=None,
+        ),
+    )
+    monkeypatch.setattr("app.config.get_settings", lambda: settings)
+    monkeypatch.setattr(runner, "get_settings", lambda: settings)
+    fake_time = SimpleNamespace(monotonic=lambda: elapsed, time=lambda: clock().timestamp())
+    monkeypatch.setattr(worker, "time", fake_time)
+    monkeypatch.setattr(runner, "time", fake_time)
+    original_heartbeat = worker.heartbeat_payload
+
+    def heartbeat():
+        heartbeats.append(elapsed)
+        return original_heartbeat()
+
+    original_write = Path.write_text
+
+    def write(path, data, **kwargs):
+        if path.name == "aia-ingest.alive":
+            alive.append(elapsed)
+        return original_write(path, data, **kwargs)
+
+    def transport(code, start, end):
+        assert start == end
+        with single_egress(world.engine) as other:
+            assert other is None, "daily fake upstream must run under the shared egress lease"
+        requests.append((start, elapsed, code))
+        advance(single_page_s if start != DAY else 1)
+        price = Decimal(1)
+        return 200, DailyBar(
+            code, start, "none", price, price, price, price, price, price, price, False,
+        )
+
+    def realtime_task(_settings: Settings, *, engine):
+        with single_egress(engine) as lease:
+            assert lease is not None
+            realtime.append(elapsed)
+
+    def session(_conn, _settings, _now):
+        state = "afternoon" if realtime_case else "closed"
+        return SimpleNamespace(session=SimpleNamespace(value=state))
+
+    original_tick = consumer.tick
+    original_publish = consumer.publish
+
+    def isolated_tick(engine, **kwargs):
+        return original_tick(
+            engine, **{**kwargs, "transport": transport}, grant_reader=lambda _: grant,
+            clock=clock, stop=world.root / "STOP", halt=world.root / fetcher.HALT.name, page_days=1,
+        )
+
+    def publish(*args):
+        day_close_events.append(args[3]["data_status"])
+        return original_publish(*args)
+
+    monkeypatch.setattr(worker, "heartbeat_payload", heartbeat)
+    monkeypatch.setattr(Path, "write_text", write)
+    monkeypatch.setattr(realtime_collect, "realtime_quotes_task", realtime_task)
+    monkeypatch.setattr(realtime_collect, "_open_clock", session)
+    monkeypatch.setattr(consumer, "tick", isolated_tick)
+    monkeypatch.setattr(consumer, "publish", publish)
+
+    def drive(end):
+        nonlocal until
+        until = end
+        assert worker.main() == 0
+
+    try:
+        if history_pages == 100:
+            drive(65 if realtime_case else 32)
+            assert json.loads(rds.get(settings.ingest_heartbeat_key))["ts"] > 0
+            heartbeat_gap = max(b - a for a, b in pairwise([0, *heartbeats, elapsed]))
+            alive_gap = max(b - a for a, b in pairwise([0, *alive, elapsed]))
+            history_requests = [(code, day) for day, _, code in requests if day != DAY]
+            outboxes, runs, _ = facts(world)
+            history = runs[0].stats
+            print(f"{scenario}: realtime={realtime}, heartbeats max={heartbeat_gap}, "
+                  f"alive max={alive_gap}, history pages sent={len(history_requests)}/500")
+            if realtime_case:
+                assert len(realtime) >= 4
+                assert max(b - a for a, b in pairwise(realtime)) <= 15
+            else:
+                first = min(offset for day, offset, _ in requests if day == DAY)
+                print(f"{scenario}: close lag={first - close_offset_s}s, "
+                      f"bound={single_page_s + poll_s}s")
+                assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
+                assert day_close_events == ["fresh"]
+            assert heartbeat_gap < 45 and alive_gap < 45
+            assert outboxes[0].status == "pending" and len(history["plan"]) == 500
+            assert 1 < history["reserved"] == history["settled"] == history["inserted"] < 500
+            assert len(history_requests) == len(set(history_requests)) == history["reserved"]
+            return
+
+        if scenario == "realtime":
+            drive(45)
+        elif scenario == "routine":
+            drive(30)
+        else:
+            drive(10)
+            outboxes, runs, count = facts(world)
+            assert (outboxes[0].status, runs[0].stats["settled"], count) == ("pending", 1, 1)
+            # Fresh engine in the next product loop. Start with the durable checkpoint only.
+            monkeypatch.setattr(worker, "_last_realtime_quotes_tick", None)
+            drive(30)
+
+        assert json.loads(rds.get(settings.ingest_heartbeat_key))["ts"] > 0
+        print(f"{scenario}: requests={requests}, realtime={realtime}, hb={heartbeats}, alive={alive}")
+        if scenario == "realtime":
+            assert realtime[:3] == [0, 15, 30]
+            outboxes, runs, count = facts(world)
+            assert outboxes[0].status == "pending" and runs[0].stats["settled"] == count == 3
+            drive(95)
+        else:
+            first = min(offset for day, offset, _ in requests if day == DAY)
+            assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
+            assert day_close_events == ["fresh"]
+            close_gaps = [max((b - a for a, b in pairwise(timeline)), default=0)
+                          for timeline in (heartbeats, alive)]
+            assert max(close_gaps) < 45
+            print(f"{scenario}: close lag={first - close_offset_s}s, max hb/alive gaps={close_gaps}")
+            # Resume outside the existing 17:00–17:45 protected window.
+            advance(2700 - elapsed + 10)
+            heartbeats.clear()
+            alive.clear()
+            drive(elapsed + 65)
+
+        history_requests = [code for day, _, code in requests if day == historical_day]
+        assert history_requests == codes
+        outboxes, runs, _ = facts(world)
+        assert outboxes[0].status == "done"
+        assert runs[0].stats["reserved"] == runs[0].stats["settled"] == runs[0].stats["inserted"] == 5
+        assert len(runs[0].stats["plan"]) == 5
+        assert not (world.root / fetcher.HALT.name).exists()
+        gaps = [max(b - a for a, b in pairwise(timeline)) for timeline in (heartbeats, alive)]
+        assert max(gaps) < 45
+        print(f"{scenario}: final sends={len(history_requests)}, balance=5/5, "
+              f"events={day_close_events}, max hb/alive gaps={gaps}")
+    finally:
+        rds.delete(settings.ingest_heartbeat_key)
+        rds.close()
+
+
+@pytest.mark.parametrize("failure", ["uncertain", "ip_limited"])
+def test_history_yield_preserves_settlement_and_stop(world, monkeypatch, failure):
+    consumer = implementation()
+    codes = [f"99999{number}.SH" for number in range(1, 4)]
+    monkeypatch.setattr(fetcher, "daily_universe", lambda *_: codes)
+    bid = queue(world, window=1, kind="backfill")
+    options = {
+        "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW,
+        "stop": world.root / "STOP",
+        "halt": world.root / fetcher.HALT.name,
+        "yield_history": True,
+    }
+    assert consumer.process(world.engine, bid, transport=world.transport, **options) == "yielded"
+    outboxes, runs, count = facts(world)
+    assert outboxes[0].status == "pending" and count == runs[0].stats["settled"] == 1
+
+    class Crash(BaseException):
+        pass
+
+    def upstream(code, _start, _end):
+        world.calls.append(code)
+        if failure == "uncertain":
+            raise Crash()
+        return 429, None
+
+    if failure == "uncertain":
+        with pytest.raises(Crash):
+            consumer.process(world.engine, bid, transport=upstream, **options)
+    else:
+        assert consumer.process(world.engine, bid, transport=upstream, **options) == "failed"
+
+    outboxes, runs, count = facts(world)
+    assert count == runs[0].stats["inserted"] == 1
+    assert runs[0].stats["reserved"] == 2
+    assert runs[0].stats["settled"] == (1 if failure == "uncertain" else 2)
+    consumer.tick(world.engine, transport=world.transport, **options)
+    assert world.calls == codes[:2]
+    outboxes, runs, count = facts(world)
+    assert count == 1
+    if failure == "uncertain":
+        assert outboxes[0].status == "halted"
+        assert outboxes[0].error_code == "daily_bars_uncertain_attempt_no_retry"
+        assert options["halt"].exists()
+    else:
+        assert outboxes[0].status == "failed"
+        assert runs[0].stats["response"]["classification"] == "ip_limited"
+
+
+@pytest.mark.parametrize("denial", [
+    "higher_priority_pending", "shared_pause", "shared_rate_limited", "shared_limiter_unavailable",
+])
+def test_yield_after_provisional_reservation_keeps_the_settled_prefix(world, monkeypatch, denial):
+    from app.ingest.egress import EgressDenied
+
+    consumer = implementation()
+    bid = queue(world, window=1, kind="backfill")
+    deferred = False
+
+    def bind(_source, *, preflight, before_send, **_):
+        def fixture_sender(code, start, end):
+            preflight()
+            before_send()
+            if deferred:
+                raise EgressDenied(denial)
+            return world.transport(code, start, end)
+
+        return fixture_sender
+
+    monkeypatch.setattr(fetcher.MairuiDailyBarsSource, "bind", bind)
+    options = {
+        "transport": fetcher.MairuiDailyBarsSource(),
+        "grant_reader": lambda _: GRANT,
+        "clock": lambda: NOW,
+        "stop": world.root / "STOP",
+        "halt": world.root / fetcher.HALT.name,
+        "yield_history": True,
+    }
+    assert consumer.process(world.engine, bid, **options) == "yielded"
+    deferred = True
+    assert consumer.process(world.engine, bid, **options) == "yielded"
+    items, runs, rows = facts(world)
+    assert items[0].status == "pending" and items[0].error_code == consumer.SEGMENT_YIELDED
+    assert runs[0].stats["reserved"] == runs[0].stats["settled"] == rows == 1
+    assert len(runs[0].stats["plan"]) == 2
+    assert "response" not in runs[0].stats and not options["halt"].exists()
+    assert world.calls == CODES[:1]
+    deferred = False
+    assert consumer.process(world.engine, bid, **options) == "done"
+    _, runs, rows = facts(world)
+    assert runs[0].stats["reserved"] == runs[0].stats["settled"] == rows == 2
+    assert world.calls == CODES

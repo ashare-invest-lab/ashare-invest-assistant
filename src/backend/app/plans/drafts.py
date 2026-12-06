@@ -29,6 +29,7 @@ from app.market_rules.lots import check_qty
 from app.plans import service as s
 from app.plans.api import Paging, page, statuses
 from app.plans.models import Confirm, Confirmed, DraftInput, PlanDraft, PlanInput
+from app.signals.service import active_cooling, release_due_schedule_reasons
 from app.signals.service import transition as signal_transition
 
 router = APIRouter(tags=["plan-drafts"])
@@ -71,7 +72,9 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
             raise AppError(E.STRATEGY_VERSION_NOT_RUNNABLE, details={"lifecycle": life or stored})
     from app.plans.budgets import refresh_reasons
 
-    refresh_reasons(conn, owner, list(rows), dt.datetime.now(dt.UTC))
+    now = dt.datetime.now(dt.UTC)
+    refresh_reasons(conn, owner, list(rows), now)
+    release_due_schedule_reasons(conn, user_id=owner, at=now, cooling_ids=ids)
     rows = conn.execute(
         select(candidate_signals)
         .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(ids))
@@ -97,6 +100,20 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
     )
     if reasons or any(r.state == "blocked" for r in rows):
         raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={"reason_ids": [str(x) for x in reasons]})
+    # Older releases may have expired the first of several overlapping restrictions.
+    # Protect generation and confirmation without rewriting those historical events.
+    released = conn.execute(select(
+        non_executable_reasons.c.id, non_executable_reasons.c.signal_id,
+    ).where(
+        non_executable_reasons.c.user_id == owner, non_executable_reasons.c.signal_id.in_(ids),
+        non_executable_reasons.c.code == "COOLING_OFF",
+        non_executable_reasons.c.status == "released",
+    )).all()
+    cooling = active_cooling(conn, owner, {r.signal_id for r in released}, now)
+    if cooling:
+        raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={
+            "reason_ids": [str(r.id) for r in released if r.signal_id in cooling],
+        })
     if any(
         not any(
             ref.get("role") in {"entry", "exit", "weakening"} and ref.get("passed") is True

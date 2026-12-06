@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from enum import StrEnum
 
 
@@ -35,6 +36,15 @@ _CODE_SIGNAL = {"101": Signal.QUOTA, "102": Signal.INVALID, "103": Signal.IP_LIM
 _RATE_HINTS = ("频繁", "频率", "线程", "too many", "rate")
 
 
+def scalar_business_code(body: object) -> str | None:
+    """Recognize a decoded top-level numeric business code without coercing containers."""
+    if isinstance(body, Decimal) and not body.is_finite():
+        return None
+    if isinstance(body, (int, Decimal)) and body in (101, 102, 103):
+        return str(int(body))
+    return None
+
+
 def _error_text(body: object) -> str | None:
     if isinstance(body, Mapping):
         err = body.get("error")
@@ -59,13 +69,13 @@ def classify(
     """
     if http_status is None:
         return Signal.NETWORK
+    if http_status == 200 and (code := scalar_business_code(body)) is not None:
+        return _CODE_SIGNAL[code]
     text = _error_text(body) if (http_status != 200 or isinstance(body, Mapping)) else None
     if text is not None:
         m = _CODE_RE.search(text)
         if m:
-            return {"101": Signal.QUOTA, "102": Signal.INVALID, "103": Signal.IP_LIMITED}[
-                m.group(1)
-            ]
+            return _CODE_SIGNAL[m.group(1)]
     if http_status == 102:
         return Signal.INVALID
     if http_status == 429:

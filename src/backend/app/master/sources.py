@@ -19,7 +19,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Literal
+from typing import IO, Any, Final, Literal, Protocol
 
 from app.master.xlsx import XlsxError, read_rows
 
@@ -515,64 +515,94 @@ _PAGE_PAUSE_S: Final = 0.5
 _MAX_BYTES: Final = 32 * 1024 * 1024
 
 
-def http_fetcher() -> Fetcher:  # pragma: no cover - 需要外网
-    """标准库 urllib 实现（后端运行时依赖里没有 httpx）。
+class PublicGet(Protocol):
+    def __call__(
+        self, url: str, *, data: dict[str, str] | None = None, referer: str = "",
+    ) -> bytes: ...
 
-    北交所首个 POST 返回 307 并下发 cookie：urllib 不跟随 POST 的 307，这里带着 cookie jar
-    手动重发一次。错误消息只含状态码 / 异常类型，不含响应正文。
-    """
+
+def official_getter(
+    *, same_origin: bool = True, timeout_s: float = 8.0,
+) -> PublicGet:  # pragma: no cover - needs exchange network
+    """Share the anonymous session and bounded HTTP reader with the legacy bootstrap."""
     import http.cookiejar
     import urllib.error
     import urllib.parse
     import urllib.request
 
+    def https_origin(url: str) -> str:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.netloc if parsed.scheme == "https" else ""
+
+    class Redirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(
+            self, req: urllib.request.Request, fp: IO[bytes], code: int, msg: str,
+            headers: Any, newurl: str,  # noqa: ANN401  urllib native response headers
+        ) -> urllib.request.Request | None:
+            if same_origin and https_origin(newurl) != https_origin(req.full_url):
+                raise FetchError("非同源 HTTPS 跳转")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(Redirect(), urllib.request.HTTPCookieProcessor(jar))
+
+    def get(url: str, *, data: dict[str, str] | None = None, referer: str = "") -> bytes:
+        if not https_origin(url):
+            raise FetchError("非 HTTPS 地址")
+        body = urllib.parse.urlencode(data).encode() if data is not None else None
+        url = urllib.parse.quote(url, safe=":/?&=%,;+@!$'()*[]")
+        for attempt in range(2):
+            req = urllib.request.Request(url, data=body)  # noqa: S310  固定 https 地址
+            req.add_header("User-Agent", _UA)
+            if referer:
+                req.add_header("Referer", referer)
+            try:
+                with opener.open(req, timeout=timeout_s) as resp:
+                    content: bytes = resp.read(_MAX_BYTES + 1)
+            except urllib.error.HTTPError as exc:
+                # urllib leaves POST 307/308 to the caller. Preserve the body and session.
+                if exc.code in {307, 308} and attempt == 0:
+                    target = urllib.parse.urljoin(url, exc.headers.get("Location") or url)
+                    origin = https_origin(target)
+                    if not origin or (same_origin and origin != https_origin(url)):
+                        raise FetchError("非同源 HTTPS 跳转") from None
+                    url = target
+                    continue
+                raise FetchError(f"HTTP {exc.code}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                raise FetchError(f"请求失败：{type(exc).__name__}") from None
+            if len(content) > _MAX_BYTES:
+                raise FetchError("响应过大")
+            return content
+        raise FetchError("重定向次数过多")
+
+    return get
+
+
+def source_parts(source: str, get: PublicGet) -> list[Part]:
+    if source == "sse_list":
+        urls = [sse_list_url(t) for t in SSE_BOARDS]
+        return [Part(u, get(u, referer=SSE_REFERER)) for u in urls]
+    if source == "sse_delist":
+        u = sse_delist_url()
+        return [Part(u, get(u, referer=SSE_REFERER))]
+    if source == "szse_list":
+        return [Part(u, get(u)) for u in (szse_url("1110", t) for t in SZSE_LIST_TABS)]
+    if source in {"szse_delist", "szse_rename", "bse_code_map"}:
+        u = SOURCES[source].url
+        return [Part(u, get(u))]
+    if source == "bse_list":
+        first = get(BSE_LIST_URL, data=bse_list_form(0))
+        parts = [Part(bse_page_url(0), first)]
+        for page in range(1, bse_total_pages(first)):
+            time.sleep(_PAGE_PAUSE_S)
+            parts.append(Part(bse_page_url(page), get(BSE_LIST_URL, data=bse_list_form(page))))
+        return parts
+    raise FetchError("未知来源")
+
+
+def http_fetcher() -> Fetcher:  # pragma: no cover - needs exchange network
     def fetch(source: str) -> list[Part]:
-        jar = http.cookiejar.CookieJar()
-        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-
-        def get(url: str, *, data: dict[str, str] | None = None, referer: str = "") -> bytes:
-            body = urllib.parse.urlencode(data).encode() if data is not None else None
-            for attempt in range(2):
-                req = urllib.request.Request(url, data=body)  # noqa: S310  固定 https 地址
-                req.add_header("User-Agent", _UA)
-                if referer:
-                    req.add_header("Referer", referer)
-                try:
-                    with opener.open(req, timeout=_TIMEOUT_S) as resp:
-                        content: bytes = resp.read(_MAX_BYTES + 1)
-                except urllib.error.HTTPError as exc:
-                    if exc.code in {307, 308} and attempt == 0:
-                        loc = exc.headers.get("Location") or url
-                        url = urllib.parse.urljoin(url, loc)
-                        if not url.startswith("https://"):
-                            raise FetchError("跳转到非 https 地址") from None
-                        continue
-                    raise FetchError(f"HTTP {exc.code}") from None
-                except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                    raise FetchError(f"请求失败：{type(exc).__name__}") from None
-                if len(content) > _MAX_BYTES:
-                    raise FetchError("响应过大")
-                return content
-            raise FetchError("重定向次数过多")
-
-        if source == "sse_list":
-            urls = [sse_list_url(t) for t in SSE_BOARDS]
-            return [Part(u, get(u, referer=SSE_REFERER)) for u in urls]
-        if source == "sse_delist":
-            u = sse_delist_url()
-            return [Part(u, get(u, referer=SSE_REFERER))]
-        if source == "szse_list":
-            return [Part(u, get(u)) for u in (szse_url("1110", t) for t in SZSE_LIST_TABS)]
-        if source in {"szse_delist", "szse_rename", "bse_code_map"}:
-            u = SOURCES[source].url
-            return [Part(u, get(u))]
-        if source == "bse_list":
-            first = get(BSE_LIST_URL, data=bse_list_form(0))
-            parts = [Part(bse_page_url(0), first)]
-            for page in range(1, bse_total_pages(first)):
-                time.sleep(_PAGE_PAUSE_S)
-                parts.append(Part(bse_page_url(page), get(BSE_LIST_URL, data=bse_list_form(page))))
-            return parts
-        raise FetchError("未知来源")
+        return source_parts(source, official_getter(same_origin=False, timeout_s=_TIMEOUT_S))
 
     return fetch
