@@ -1,4 +1,4 @@
-"""S2-1 HFQ writer (upsert_mairui_hfq_bar) and Horizon mairui_jnfh disabled boundary on isolated PG."""
+"""S2-1 HFQ writer (upsert_mairui_hfq_bar) and the Horizon source boundary on isolated PG."""
 
 import ast
 import datetime as dt
@@ -220,7 +220,7 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
 
 
 def test_sole_daily_bars_writer_boundary_and_horizon_disabled() -> None:
-    """1614/1433: all daily_bars DML lives inside upsert_daily_bars; Horizon keeps mairui_jnfh disabled."""
+    """1614/1433: all daily_bars DML lives inside upsert_daily_bars; the Horizon sources stay as declared."""
     module = ast.parse(Path(writer.__file__).read_text(encoding="utf-8"))
     fns = {n.name: n for n in module.body if isinstance(n, ast.FunctionDef)}
     assert any(
@@ -245,6 +245,8 @@ def test_sole_daily_bars_writer_boundary_and_horizon_disabled() -> None:
     assert af._legal_source(_Row("ex_rights", "tdx_gbbq", "public")) is True
     assert af._legal_source(_Row("ex_rights", "fake", "synthetic")) is True
     assert af._legal_source(_Row("ex_rights", "tdx_gbbq", "synthetic")) is False
-    assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "per_licence")) is False
+    # 2058 (S2-3): a per-licence Mairui JNFH event is a legal source; the registration gate
+    # and every later use still require its package proof.
+    assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "per_licence")) is True
     assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "public")) is False
     assert not hasattr(af, "_register_version_at")

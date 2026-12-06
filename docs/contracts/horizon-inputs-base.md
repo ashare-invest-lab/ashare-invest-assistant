@@ -117,12 +117,12 @@ kind 与 source 出处（T-A192 补，编排者 11-15 裁定单 T-B172b1a 第 4�
 | --- | --- | --- |
 | calendar（原始） | `merged_calendar`（DS `sessions.merged_calendar` 合并结果）；合成夹具 `fake` | trading-calendar-exrights.md §2 主源行、Q4（合成沿用 fake）；源名作为 source 值为本契约约定，未验证 |
 | daily_bar（原始） | `mairui`；合成夹具 `fake`；`tdx_local` 不得登记 | `marketdata/daily_bars._ALLOWED_SOURCES`；multi-source-ingest.md §1 源清单；本契约 §2 A0-1 第 3 条（tdx_local 不进 horizon） |
-| ex_rights（原始） | `tdx_gbbq`；合成夹具 `fake` | multi-source-ingest.md §1 源清单、§3.4 |
+| ex_rights（原始） | `tdx_gbbq`；合成夹具 `fake`；`mairui_jnfh`（只配 per_licence，登记与每次读取都须过 §3.5 的登记门；2058 候选） | multi-source-ingest.md §1 源清单、§3.4；MAIRUI-GAP-INTEGRATION-PLAN §4 I-B1-2；本契约 §3.5 |
 | vendor_factor（原始） | 未验证：`market.factor_values` 无 source 列，只有 calc_version；源名待 S §3.10/T-R78 horizon_vendor 定稿 | reports/T-R78.md horizon_vendor 节；在出处前 b2a 拒绝登记该 kind |
 | adjust_factor（派生） | 派生不取外部源名，固定为算法标识 `derived`，来源由 dependency_ids 指向 ex_rights 与参考价版本 | 本契约 §3.1 payload 表 adjust_factor 行、§A1-3；`derived` 取值为本契约约定，未验证 |
 | feature（派生） | 同上 `derived`；仅唯一 features pipeline 产出 | 本契约 §3.1 payload 表 feature 行；`derived` 取值同上未验证 |
 
-派生 kind 清单＝adjust_factor、feature（computed_at 必填、available_at 按依赖取 max）；六类划分本身来自 A188 Q12/A1 的输入清单与本契约 §3.1，不另有外部出处。scope 与 source 搭配：`fake` 只配 synthetic，`mairui` 只配 per_licence，`merged_calendar`/`tdx_gbbq`/`derived` 配 public 或 per_licence（随依赖），未验证。
+派生 kind 清单＝adjust_factor、feature（computed_at 必填、available_at 按依赖取 max）；六类划分本身来自 A188 Q12/A1 的输入清单与本契约 §3.1，不另有外部出处。scope 与 source 搭配：`fake` 只配 synthetic，`mairui` 与 `mairui_jnfh` 只配 per_licence，`merged_calendar`/`tdx_gbbq`/`derived` 配 public 或 per_licence（随依赖），未验证。
 
 服务验证 dependency_ids 全部存在、无环、同本人/合法来源范围；supersedes 仅同逻辑键，不跨证书。派生 available_at=max(必要依赖可见时刻、实际 computed_at)，任一依赖未知则整体未知，不跳过 null 取 max。
 
@@ -131,7 +131,7 @@ kind 与 source 出处（T-A192 补，编排者 11-15 裁定单 T-B172b1a 第 4�
 | calendar / merged_calendar | data_date 的 is_open（bool 非空）、覆盖范围、主源版本/sha、重叠核对证据；缺自然日不能形成完整窗口 |
 | daily_bar / none | open/high/low/close/pre_close/volume/amount（十进制字符串或 null）、is_suspended（bool 或 null）、原始字段/单位、标准单位、fetched_at（可空）、原表键/摘要、持久化回执；单位未知则原值留存但不可作为已归一输入 |
 | vendor_factor / factor_id | factor_id、raw_value/value（十进制字符串或 null）、raw_unit/unit（可空）、窗口与披露/修订证据、原 calc_version；缺单位/PIT/窗口任一项即不输出主值 |
-| ex_rights / snapshot_sha256 | code/ex_date、cash_per_share/rights_price/bonus_ratio/rights_ratio（十进制字符串）、snapshot_sha256、事件版本与首次可引用回执；旧 registered_at 只作旁证，未知时点保持 null |
+| ex_rights / snapshot_sha256 | code/ex_date、cash_per_share/rights_price/bonus_ratio/rights_ratio（十进制字符串）、snapshot_sha256、事件版本与首次可引用回执；旧 registered_at 只作旁证，未知时点保持 null。`mairui_jnfh` 另带包证明四键：`event_snapshot_sha256`、`raw_payload_id`、`package_receipt_id`、`announced_on`（§3.5） |
 | adjust_factor / 累计因子系列标识 | date/value（正十进制字符串）、snapshot_sha256、事件及参考价 dependency_ids、已验证算法版本、覆盖/完整性证据；纯合成明确 synthetic，不把空事件集合自动解释为因子 1 |
 | feature / feature_set_version | values（缺值为 null）、units/raw_values/transforms、window、qfq_anchor=T、全部依赖与完成证据 ID、日历/因子/截面版本、评估 as_of/d；仅唯一 features pipeline 产出，不复制另一套算法 |
 
@@ -281,6 +281,21 @@ C2 的新 items 包须含 schema_version、as_of、T、d（可空）、来源/�
 - horizon-hash-v1 校验上述固定向量、键顺序稳定、同一瞬时不同时区输入同摘要、无时区时间拒绝及 §3.1/§3.2 任一受覆盖成分变化会改变摘要；完整 version_hash/proof_hash 登记包向量由 b2a 实施补齐，未验证。
 - 原材料 hash 的字段清单、序列化与固定向量及逐字段变更/缺失/摘要不符拒绝验收由 T-B179 承接（tasks/T-B179.md）；正式建单和实现完成前仍标未验证，不以本节序列化示例冒充材料 hash 验收。
 - 不新增 kind/source CHECK；覆盖 vendor_factor 拒绝登记、b2a/b2b 职责边界，真实同源完成声明仍标未验证。
+
+### 3.5 同证麦蕊权息事件的登记门（I-B1-2，2058 候选）
+
+`ex_rights` 的 `mairui_jnfh` 只配 per_licence，并且只在下列条件全部成立时可以登记和读取。条件由代码核对；任何一条不成立即拒，且不写任何行。出处：MAIRUI-GAP-INTEGRATION-PLAN §4 I-B1-2、本契约 §3.1、#712（后复权日线唯一写口）、#730（同包证明）。本节是 2058 后段候选，合入之前不是已验收条款。
+
+- **入口**：`app/ingest/adjusted_jnfh_supply.register_jnfh_supply` 只读已经入库的材料：权息原包回执及其事件、同许可的原价日线与后复权日线。它不取数，也不手填 `app.horizon_input_versions`；每个版本都经 `app/features/horizon_adjust_factors.register_version_at` 这个登记门。
+- **许可**：读取时刻该许可须是本人当前可用的许可。已删除、已停用或被管理员暂停的许可证明不了任何事件：既不能登记，已登记的事件也不再可读，由它派生的因子随之不可读。短暂的发送暂停不算撤权。
+- **原包与成员**：原包须能整包解码并与回执哈希一致，每个事件须能在原回执里找到并逐项等于已录入的事件；错绑到别的回执即整包拒。同一最新时刻出现两个不同的包即拒，不按行序取其一。
+- **证券与原价前收**：证券须是主档里的股票。逐日核对须通过：同许可、各自已见的终值原价与后复权成对，首尾两个配对日之间日历无缺日且每个开市日都有配对，每个生效事件的前一交易日有原价，逐日隐含参考价与事件推算相差不超过 0.01 元。
+- **单快照**：一个包的全部事件共用同一个 `snapshot_sha256`（包摘要），`source_key` 同为包摘要，`source_version` 为事件摘要；派生的因子版本引用同一快照。
+- **可见与登记时点**：事件的 `first_seen_at` 与 `available_at` 取其首次可引用时刻，即公告日 09:30（上海）、录入时刻、原回执取得时刻三者中最晚者。原价日线的两者都取该行的 `fetched_at`。`recorded_at` 只是登记时刻。派生因子的 `available_at` 取依赖可见时刻与实际产出时刻的较大者，不由事件日推算。
+- **持久化回执**：登记门按 §3.4 要求每个可引用版本的 payload 带非空字符串 `persisted_receipt`，缺失、空串或纯空白都拒绝登记。事件版本的 `persisted_receipt` 是已验证原包的来源回执标识，与 `package_receipt_id` 相同；原价日线的是该行内容的摘要，与 `source_version` 相同。
+- **生效**：已公告但除权日在配对区间之后的事件可以登记，但在除权日进入区间之前不进入因子。
+- **重放**：同一材料在同一时点重复读取返回已存的版本，不新增版本；同包重传以原回执为来源。
+- **读取**：每次登记、派生和读取都重新核对包证明。`read_adjustment_factors` 不带锚时，对早于首个事件的交易日不给出该版本的因子而留缺口；带锚的读取覆盖整个窗口。
 
 ## 4. A0 协议与 A1b 提供者（内部接口草案）
 
