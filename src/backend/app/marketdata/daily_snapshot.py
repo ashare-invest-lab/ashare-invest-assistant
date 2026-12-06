@@ -350,6 +350,19 @@ def build_owned_snapshot(
     else:
         sessions = []
 
+    if active and sessions:
+        from app.reports.adjustments import freeze
+
+        cutoff = report_bar_cutoff(trade_date, now)
+        licensed = [
+            i for i in instruments
+            if i["bars"] and all(
+                r.source == "mairui" and r.source_licence_id == active and r.fetched_at <= cutoff
+                for r in grouped[i["security_code"]] if _include_historical(r, as_of)
+            )
+        ]
+        freeze(conn, owner, active, licensed, sessions, cutoff)
+
     items = {
         "schema_version": OWNED_VERSION,
         "trade_date": trade_date.isoformat(),

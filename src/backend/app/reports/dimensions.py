@@ -192,6 +192,10 @@ def load_inputs(
                 raw.get("scalars", []),
                 body["sessions"],
             )
+            if schema == OWNED_VERSION:
+                from app.reports.adjustments import frozen_factors
+
+                factors = frozen_factors(conn, owner, code, day, now, raw)
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
     no_owned_source = raw is None
