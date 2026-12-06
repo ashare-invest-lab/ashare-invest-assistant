@@ -734,4 +734,3 @@ def test_rt03_adj01_non_finite_daily_decimals(
     (item,) = result.model_dump(mode="json")["items"]
     assert item["change_pct"] is None
     assert item["price"] == expected_price
-
