@@ -1691,8 +1691,6 @@ RV-04 验收（按入口）：
 
 **RS-03 止损后冷静期（T-A26 RC1 事件链）**：仅当 `cooling_off_after_stop.enabled=true` 时，`risk.rc1` 产生的止损事件才由 `risk.events/worker` 创建限制。`days=3` 按交易日计算，原因码为 `COOLING_OFF`。限制原因携带来源 `risk_event_id` 与到期交易日 15:00（北京时间）的 `release_condition`【未验证】。自动到期解除，不改变候选动作。开关关闭时只保留 RC1 事件，不创建限制、不阻断候选。默认 `enabled=false`、`days=3` 沿 `config/risk_controls.yaml`。
 
-以剧集首次止损证据 `rc1.event_at:stop_loss` 的北京时间按 RS-02 起算【未验证】，交易日 15:00 前计当日，15:00 起或非交易日计下一开市日，日历缺失或覆盖不足记 `no_source`，本人限制通过 `source_risk_event_id` 记录公开剧集 ID，软删后同剧集仍不重复创建【未验证】。
-
 RS-03 验收（按入口）：
 
 - `risk.rc1`：开关开时止损事件进入冷静期链，按交易日和北京时间 15:00 计算解除。开关关时只写事件。
