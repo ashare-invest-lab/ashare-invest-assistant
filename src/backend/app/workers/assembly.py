@@ -20,12 +20,7 @@ from app.risk.events import configured_cooling_off_days
 from app.risk.events import record as record_risk_events
 from app.schemas.enums import Action, Dimension, GapReason, Horizon
 from app.signals.models import Gap, MarketFacts, SignalInput, Stops
-from app.signals.service import (
-    add_same_template_gap,
-    attach_cooling_to_candidates,
-    same_template_cooldown,
-    write_candidate,
-)
+from app.signals.service import add_same_template_gap, same_template_cooldown, write_candidate
 from app.signals.service import snapshot_items as signal_items
 from app.strategy.cards.dsl import Interpreter, parse
 from app.suggestions.confidence import components, numeric
@@ -370,12 +365,9 @@ def archive_conclusions(
         conn, user_id=owner, content=content, carry_from_snapshot_id=carry_from_snapshot_id
     )
     risk_config = None
-    candidate_ids: set[uuid.UUID] = set()
     for row in rows:
         if row.instance_id in retained:
             continue
-        if row.candidate_signal_id is not None:
-            candidate_ids.add(row.candidate_signal_id)
         snapshot = conn.execute(
             select(data_snapshots).where(
                 data_snapshots.c.id == row.signal.snapshot_id,
@@ -404,5 +396,4 @@ def archive_conclusions(
             suggestion_id=uuid.UUID(archived["suggestion"]["id"]),
             cooling_off_days=configured_cooling_off_days(risk_config),
         )
-    attach_cooling_to_candidates(conn, owner, candidate_ids, at)
     return archived

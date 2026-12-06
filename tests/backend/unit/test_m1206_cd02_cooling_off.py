@@ -31,8 +31,6 @@ from app.db.tables.realtime import suggestion_threads, suggestions
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import (
-    candidate_signal_events,
-    candidate_signals,
     non_executable_reasons,
     user_restrictions,
 )
@@ -1424,151 +1422,10 @@ def test_retry_missing_evidence_is_owner_scoped(
     ) in [(r.levelname, r.getMessage()) for r in caplog.records]
 
 
-@pytest.mark.parametrize(
-    "case", ["same-time", "disabled", "calendar-gap", "already-blocked"]
-)
-def test_archive_candidate_cooling(world: World, case: str) -> None:
-    at = _bj(1)
-    owner = world.owner(with_suggestion=False)
-    other = world.owner(with_suggestion=False)
-    world.switch(case != "disabled")
-    candidate, policy = _archive_input(
-        world, owner, at, action="buy", suspended=case == "already-blocked"
-    )
-    peer, _ = _archive_input(world, other, at, action="buy", policy=policy)
-    # 他人的候选也有同刻可见限制，但不属于本批。
-    world.record(other, at.isoformat(), at=at)
-    with world.engine.begin() as conn:
-        if case == "calendar-gap":
-            conn.execute(
-                delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
-            )
-        assembly.archive_conclusions(
-            conn, owner.user, CODE, [candidate], policy, settings=world.settings
-        )
-        cooling_query = select(non_executable_reasons.c.id).where(
-            non_executable_reasons.c.signal_id == candidate.candidate_signal_id,
-            non_executable_reasons.c.code == "COOLING_OFF",
-        )
-        first_reason = conn.execute(cooling_query).scalar_one_or_none()
-        assert (first_reason is not None) == (case in {"same-time", "already-blocked"})
-        assembly.archive_conclusions(
-            conn, owner.user, CODE, [candidate], policy, settings=world.settings
-        )
-        states = dict(
-            conn.execute(select(candidate_signals.c.id, candidate_signals.c.state))
-            .tuples()
-            .all()
-        )
-        assert states[peer.candidate_signal_id] == "open"
-        assert (
-            conn.execute(
-                select(non_executable_reasons).where(
-                    non_executable_reasons.c.user_id == other.user
-                )
-            ).first()
-            is None
-        )
-        reasons = conn.execute(
-            select(non_executable_reasons).where(
-                non_executable_reasons.c.signal_id == candidate.candidate_signal_id
-            )
-        ).all()
-        restrictions_found = conn.execute(
-            select(user_restrictions).where(user_restrictions.c.user_id == owner.user)
-        ).all()
-        if case in {"disabled", "calendar-gap"}:
-            assert restrictions_found == reasons == []
-            assert states[candidate.candidate_signal_id] == "open"
-            return
-        (restriction,) = restrictions_found
-        (cooling,) = [reason for reason in reasons if reason.code == "COOLING_OFF"]
-        assert cooling.id == first_reason
-        assert states[candidate.candidate_signal_id] == "blocked"
-        assert cooling.status == "active"
-        assert cooling.release_condition["kind"] == "time"
-        assert (
-            dt.datetime.fromisoformat(cooling.release_condition["at"])
-            == restriction.until
-        )
-        assert cooling.release_condition["check_on"] == ["schedule"]
-        assert cooling.release_condition["machine_checkable"] is True
-        assert {r.code for r in reasons if r.id != cooling.id} == (
-            {"SUSPENDED"} if case == "already-blocked" else set()
-        )
-        transitions = conn.execute(
-            select(candidate_signal_events).where(
-                candidate_signal_events.c.signal_id == candidate.candidate_signal_id,
-                candidate_signal_events.c.to_state == "blocked",
-            )
-        ).all()
-        (blocked,) = transitions
-        assert blocked.cause == "executability_check"
 
 
-def test_archive_retained_candidate_skipped(world: World) -> None:
-    at = _bj(1)
-    owner = world.owner(with_suggestion=False)
-    candidate, policy = _archive_input(world, owner, at, action="buy", controls=False)
-    with world.engine.begin() as conn:
-        assembly.archive_conclusions(
-            conn, owner.user, CODE, [candidate], policy, settings=world.settings
-        )
-        prior = conn.execute(select(suggestions.c.snapshot_id)).scalar_one()
-    world.record(owner, at.isoformat(), at=at)
-    with world.engine.begin() as conn:
-        assert service.active_cooling(
-            conn, owner.user, {candidate.candidate_signal_id}, at
-        )
-        assembly.archive_conclusions(
-            conn,
-            owner.user,
-            CODE,
-            [candidate],
-            policy,
-            settings=world.settings,
-            carry_from_snapshot_id=prior,
-        )
-        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == "open"
-        assert conn.execute(select(non_executable_reasons.c.id)).first() is None
 
 
-@pytest.mark.parametrize("same_time", [False, True], ids=["earlier", "same-time"])
-def test_archive_candidate_before_last_control(world: World, same_time: bool) -> None:
-    owner = world.owner(with_suggestion=False)
-    world.switch(True)
-    at = _bj(2)
-    earlier = at if same_time else _bj(1)
-    candidate, policy = _archive_input(
-        world, owner, earlier, action="buy", controls=False
-    )
-    with world.engine.begin() as conn:
-        second = _id(
-            conn,
-            strategy_instances,
-            user_id=owner.user,
-            account_id=owner.account,
-            strategy_version_id=candidate.strategy_version_id,
-            scope="account",
-            horizon="short",
-            status="active",
-            origin="user",
-            created_at=_bj(1, 9),
-        )
-    stop, _ = _archive_input(
-        world, Owner(owner.user, owner.account, second), at, policy=policy
-    )
-    with world.engine.begin() as conn:
-        assembly.archive_conclusions(
-            conn, owner.user, CODE, [candidate, stop], policy, settings=world.settings
-        )
-        assert conn.execute(select(user_restrictions.c.created_at)).scalar_one() == at
-        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == (
-            "blocked" if same_time else "open"
-        )
-        assert conn.execute(select(non_executable_reasons.c.code)).scalars().all() == (
-            ["COOLING_OFF"] if same_time else []
-        )
 
 
 def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> None:
@@ -1610,53 +1467,6 @@ def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> Non
     )
 
 
-@pytest.mark.parametrize("drafted", [False, True], ids=["released", "drafted"])
-def test_archive_candidate_with_released_reason(world: World, drafted: bool) -> None:
-    at = _bj(2)
-    owner = world.owner(with_suggestion=False)
-    candidate, policy = _archive_input(world, owner, at, action="buy")
-    world.switch(True)
-    with world.engine.begin() as conn:
-        signal = conn.execute(select(candidate_signals)).one()
-        # 模拟已有到期历史，再沿既有调度入口解除。
-        old = service.add_reason(
-            conn,
-            signal_id=signal.id,
-            user_id=owner.user,
-            snapshot_id=signal.snapshot_id,
-            code="COOLING_OFF",
-            release=service.condition("COOLING_OFF", at=at),
-            evidence=signal.evidence,
-            at=at,
-        )
-        service.transition(conn, signal, "blocked", "executability_check", at)
-        assert service.release_due_schedule_reasons(
-            conn, user_id=owner.user, at=at
-        ) == [old]
-        released = conn.execute(select(candidate_signals)).one()
-        assert released.state == "released"
-        if drafted:
-            service.transition(conn, released, "drafted", "user", at)
-        # 手工限制更晚到期，两条限制只产生一个新的 active 原因。
-        _id(
-            conn,
-            user_restrictions,
-            user_id=owner.user,
-            target_id=CODE,
-            target_type="security",
-            kind="cooling_off",
-            created_at=at,
-            until=_bj(13, 15),
-        )
-        assembly.archive_conclusions(
-            conn, owner.user, CODE, [candidate], policy, settings=world.settings
-        )
-        reasons = conn.execute(select(non_executable_reasons)).all()
-        assert len(reasons) == 2
-        (active,) = [row for row in reasons if row.status == "active"]
-        assert active.id != old and active.code == "COOLING_OFF"
-        assert dt.datetime.fromisoformat(active.release_condition["at"]) == _bj(13, 15)
-        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == "blocked"
 
 
 def test_stop_loss_evidence_key_without_value(
