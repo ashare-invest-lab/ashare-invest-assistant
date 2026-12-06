@@ -1,4 +1,4 @@
-"""B-05 financials: real authenticated HTTP path, explicit empty default data source."""
+"""Authenticated, point-in-time financials read path."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from starlette.datastructures import QueryParams
 
 from app.api.v1.imports import etag_response
 from app.auth.deps import AuthDep, EngineDep
-from app.marketdata.datasets import empty_dataset
+from app.marketdata import owned_readers
+from app.marketdata.daily_finality import BEIJING
 from app.marketdata.subresource_read import (
     DecimalText,
     NamedResponse,
@@ -23,6 +24,7 @@ from app.marketdata.subresource_read import (
     day,
     integer,
     one,
+    project_read,
 )
 from app.schemas.enums import ReportPeriod
 
@@ -69,17 +71,24 @@ class FinancialsQuery:
         )
 
 
-class PlaceholderFinancialsReader:
+class FinancialsReader:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
     def read(self, owner: uuid.UUID, code: str, query: FinancialsQuery) -> dict[str, Any]:
+        now = dt.datetime.now(dt.UTC)
+        as_of = now
+        if query.as_of is not None:
+            as_of = min(now, dt.datetime.combine(query.as_of, dt.time.max, BEIJING))
+        window = owned_readers.FinancialWindow(periods=query.periods, limit=query.limit)
         with self.engine.connect() as conn:
-            return empty_dataset(conn, owner, code, "financials")
+            scope = owned_readers.ReadScope.for_owner(conn, owner, now)
+            result = owned_readers.read_financials(conn, scope, (code,), as_of=as_of, window=window)
+        return project_read(result[code], FinancialPeriod)
 
 
 def get_financials_reader(engine: EngineDep) -> ResourceReader[FinancialsQuery]:
-    return PlaceholderFinancialsReader(engine)
+    return FinancialsReader(engine)
 
 
 ReaderDep = Annotated[ResourceReader[FinancialsQuery], Depends(get_financials_reader)]

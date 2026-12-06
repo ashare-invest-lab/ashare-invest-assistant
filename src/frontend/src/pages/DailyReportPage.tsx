@@ -1,7 +1,11 @@
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
+import { ReportGapDetails } from '../features/daily/ReportGapDetails';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
+import { FundFlowObservation } from '../features/daily/FundFlowObservation';
 import { LocalCompare } from '../features/daily/LocalCompare';
+import { LateCloses } from '../features/daily/LateCloses';
+import { LateMarketObservation } from '../features/daily/LateMarketObservation';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
@@ -11,8 +15,9 @@ import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/typ
 import { ActionBadge, ConsensusBadge, DataStatusTag, EmptyState, ErrorBox, Loading } from '../components/common';
 import { EvidenceChips } from '../components/EvidenceChips';
 import { CardDisclaimer } from '../components/RiskDisclosure';
-import { DIMENSION, EXECUTABILITY, GAP_REASON, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
+import { DIMENSION, EXECUTABILITY, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
 import { fmtNum, fmtTime, pctClass, signed } from '../lib/format';
+import { ArchivedValuation } from '../features/daily/ArchivedValuation';
 import { PENDING_ROUTE, STOCK_FILTERS, type StockFilter } from './dailyReportRoutes';
 
 const CHANGE = { new: { t: '新增', c: 'blue' }, changed: { t: '有变化', c: 'orange' }, unchanged: { t: '无变化', c: 'default' }, removed: { t: '已移出', c: 'default' } } as const;
@@ -185,6 +190,7 @@ function AccountPanel({ r }: { r: DailyReport }) {
             <div><label>总仓位</label><b className="mono">{a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}</b></div>
             <div><label>当日盈亏</label><b className={`mono ${pctClass(a.pnl_day)}`}>{a.pnl_day === null ? '—（缺少计算基准）' : signed(a.pnl_day)}</b></div>
           </div>
+          <ArchivedValuation report={r} />
           <div className="regime">
             <div className="small">
               大盘环境 <Tag color={labelOf(REGIME, r.market.regime) ? 'blue' : undefined}>{r.market.regime ? (labelOf(REGIME, r.market.regime) ?? '未知') : '未知'}</Tag>
@@ -237,7 +243,7 @@ export function DailyReportPage() {
           title="返回的日报日期与所选日期不符，已隐藏该报告。"
           action={<Button size="small" aria-label="重试" loading={q.isFetching}
             onClick={() => void q.refetch()}>重试</Button>} />
-      ) : report ? <DailyReportBody r={report} compareKey={compareKey} /> : <>
+      ) : report ? <DailyReportBody r={report} compareKey={compareKey} owner={owner} /> : <>
         <ErrorBox error={q.error ?? new Error('未找到日报')} />
         <div className="small" style={{ marginTop: 6 }}><Link to="/daily-reports">查看最新一期日报 ›</Link></div>
       </>}
@@ -245,8 +251,17 @@ export function DailyReportPage() {
   );
 }
 
-function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: string }) {
+function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?: string; owner?: string }) {
   const [sp, setSp] = useSearchParams();
+  const { hash } = useLocation();
+  const contextSection = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const section = contextSection.current;
+    if (hash === '#report-context' && section) {
+      section.focus({ preventScroll: true });
+      section.scrollIntoView?.({ block: 'start' });
+    }
+  }, [hash, r.date]);
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
   const gapHeading = gapCount ? '数据缺口' : '停牌说明';
   const raw = sp.get('filter');
@@ -285,19 +300,12 @@ function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: strin
           <Alert
             className="gap-alert" type={gapCount ? 'warning' : 'info'} showIcon data-testid="report-gaps"
             title={gapCount ? `数据缺口 ${gapCount} 项（缺失不臆测；相关维度标为“未知”）` : '已确认停牌'}
-            description={
-              <details className="report-gap-details" data-testid="report-gap-details">
-                <summary>查看全部 {r.gaps.length} 项{gapCount === r.gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
-                <ul className="gap-grid report-gap-list">
-                  {r.gaps.map((g, i) => <li key={`${g.key}-${i}`}><Tag>{labelOf(GAP_REASON, g.reason) ?? '未知'}</Tag><span className="mono muted small">{g.key}</span><p>{g.message}</p></li>)}
-                </ul>
-              </details>
-            }
+            description={<ReportGapDetails gaps={r.gaps} gapCount={gapCount} />}
           />
         </section>
       ) : null}
 
-      <section id="report-context" className="report-section" aria-labelledby="report-context-title">
+      <section id="report-context" ref={contextSection} tabIndex={-1} className="report-section" aria-labelledby="report-context-title">
         <h2 id="report-context-title">账户与市场</h2>
         <div className="report-top">
         <AccountPanel r={r} />
@@ -307,6 +315,8 @@ function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: strin
             <div className="small mono">上涨 <b className="up">{r.market.breadth.up}</b> · 下跌 <b className="down">{r.market.breadth.down}</b> · 涨停 {r.market.breadth.limit_up} · 跌停 {r.market.breadth.limit_down}</div>
           ) : <div className="muted small" data-testid="report-no-breadth">市场宽度：缺失</div>}
           <Lines items={r.market.summary} r={r} />
+          {!r.market.breadth && compareKey && owner &&
+            <LateMarketObservation key={compareKey} report={r} owner={owner} />}
         </section>
         <section className="panel acct-risk" data-testid="report-pending">
           <div className="panel-head"><span className="panel-title">待处理</span></div>
@@ -331,6 +341,8 @@ function DailyReportBody({ r, compareKey }: { r: DailyReport; compareKey?: strin
         />
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
+      {compareKey && owner && <LateCloses key={'formal' + compareKey} report={r} owner={owner} />}
+      {compareKey && owner && <FundFlowObservation key={'flow' + compareKey} report={r} owner={owner} />}
       {compareKey && <LocalCompare key={compareKey} report={r} />}
       {shown.length ? (
         <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>

@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { LocalHistory } from '../src/pages/market/LocalHistory';
-import { readFile } from '../src/pages/market/localPrices';
+import { readHistoryFile } from '../src/pages/market/localPrices';
 
 const root = document.getElementById('root')!;
 async function openPack() {
@@ -8,7 +8,7 @@ async function openPack() {
   const raw = atob(pack.content.textContent ?? '');
   const bytes = new Uint8Array(raw.length);
   for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-  const book = await readFile(new File([bytes], pack.dataset.sha + '.json.gz'));
+  const book = await readHistoryFile(new File([bytes], pack.dataset.sha + '.json.gz'));
   pack.remove();
   createRoot(root).render(<LocalHistory initialBook={book} />);
 }

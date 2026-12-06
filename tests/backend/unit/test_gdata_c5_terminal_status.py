@@ -82,10 +82,13 @@ class World:
         self.previous = Mock(return_value=BASE_DAY)
         self.latest_close = Mock(return_value=PRICE_AT)
         self.licence = Mock(return_value=LICENCE)
+        self.quote_cutoffs: list[dt.datetime | None] = []
 
     def read_quotes(
-        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+        self, _conn: Connection, _user: uuid.UUID, codes: tuple[str, ...], *,
+        stale_threshold_s: int, as_of: dt.datetime | None = None,
     ) -> QuotesResponse:
+        self.quote_cutoffs.append(as_of)
         return QuotesResponse(items=[self.quotes[code] for code in codes if code in self.quotes])
 
     def execute(self, statement: Select[tuple[object, ...]]) -> MagicMock:
@@ -200,6 +203,28 @@ def test_contract_pnl_day(
     if kind == "transfer_in" and day == SUNDAY:
         base_close, transfer_close = world.selects["market.daily_bars"]
         assert transfer_close.compare(base_close)
+
+
+def test_post_close_marks_follow_the_valued_holdings(world: World) -> None:
+    world.quotes[WATCHED] = world.quotes[WATCHED].model_copy(update={"post_close_snapshot": True})
+    account = world.terminal().account
+    assert account and account.post_close_snapshot_holdings == 0
+
+    world.quotes[HELD] = world.quotes[HELD].model_copy(update={"post_close_snapshot": True})
+    watched = world.terminal("watchlist")
+    assert [row.security_code for row in watched.rows] == [WATCHED]
+    assert watched.account and watched.account.post_close_snapshot_holdings == 1
+    assert watched.account.total_assets == "2100"
+
+    world.acc.cash = None
+    unknown = world.terminal("holdings").account
+    assert unknown and unknown.total_assets is None and unknown.post_close_snapshot_holdings == 1
+    world.quotes[HELD].price = None  # Falls back to the broker holding's reference.
+    fallback = world.terminal().account
+    assert fallback and fallback.post_close_snapshot_holdings == 0
+    world.acc.positions_verified = False
+    unverified = world.terminal().account
+    assert unverified and unverified.post_close_snapshot_holdings is None
 
 
 def test_scope_filters_rows_not_valuation_and_inputs_restore_pnl(world: World) -> None:
@@ -378,6 +403,7 @@ def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPa
     )
     assert partial.data_status is DataStatus.PARTIAL
     assert [item.key for item in partial.gaps] == ["alerts"]
+    assert world.quote_cutoffs == [None, NOW, NOW]
 
 
 @pytest.mark.parametrize("close", [Decimal(10), None])

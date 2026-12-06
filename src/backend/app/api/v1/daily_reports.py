@@ -3,17 +3,30 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
+from decimal import Decimal
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func, select
+from sqlalchemy import Connection, Row, func, select
 
 from app.aggregates.market_projection import project_daily_report_market
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams, build_page, decode_cursor, page_params
+from app.db.read_snapshot import repeatable_read
+from app.db.tables.market import daily_bars
 from app.db.tables.realtime import daily_reports
-from app.reports.models import DailyReport
+from app.marketdata.daily_amount_unit import ENDPOINT, load_amount_unit, proved_amount_unit
+from app.marketdata.daily_finality import final_at
+from app.reports.fund_flow_observation import Observation, observe
+from app.reports.models import (
+    DailyReport,
+    LateClose,
+    LateCloses,
+    LateMarketObservation,
+    VerifiedDailyAmount,
+)
 
 router = APIRouter(tags=["daily-reports"])
 
@@ -105,6 +118,109 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
         body = project_component_clock(body, row.generated_at)
         body["market"] = project_daily_report_market(body["market"])
         return body
+
+
+def _viewed_report(
+    conn: Connection, owner: uuid.UUID, date: dt.date, generated_at: dt.datetime,
+    account_id: uuid.UUID | None,
+) -> Row[Any]:
+    from app.reports.service import latest
+
+    report: Row[Any] | None = latest(conn, owner, date)
+    if report is None or report.generated_at != generated_at or report.account_id != account_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    return report
+
+
+@router.get("/daily-reports/{date}/late-market-observation")
+def late_market_observation(
+    date: dt.date, viewer_id: uuid.UUID, generated_at: dt.datetime, auth: AuthDep,
+    engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> LateMarketObservation | None:
+    from app.reports.market_close import late_observation
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        report = _viewed_report(conn, auth.user_id, date, generated_at, account_id)
+        now = dt.datetime.now(dt.UTC)
+        return late_observation(conn, auth.user_id, date, report.generated_at, now)
+
+
+@router.get("/daily-reports/{date}/late-closes")
+def late_closes(
+    date: dt.date, viewer_id: uuid.UUID, generated_at: dt.datetime, auth: AuthDep,
+    engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> LateCloses:
+    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        now = dt.datetime.now(dt.UTC)
+        report = _viewed_report(conn, auth.user_id, date, generated_at, account_id)
+        licence = active_licence_id(conn, auth.user_id, now)
+        result = LateCloses(checked_at=now, licence_available=licence is not None, items=[])
+        stocks = {
+            stock["security_code"]: stock.get("close")
+            for stock in report.body["stocks"] if stock.get("change_from_previous") != "removed"
+        }
+        scope = load_amount_unit(now)
+        codes = [code for code, close in stocks.items() if scope is not None or close is None]
+        if licence is None or not codes:
+            return result
+        b = daily_bars.c
+        cutoff = report_bar_cutoff(date, report.generated_at)
+        rows = conn.execute(
+            select(b.code, b.close, b.amount, b.fetched_at).where(
+                b.code.in_(codes), b.trade_date == date, b.adj_type == "none",
+                b.source == "mairui", b.source_licence_id == licence,
+                b.is_suspended.is_(False), b.low > 0, b.low <= b.open, b.low <= b.close,
+                b.high >= b.open, b.high >= b.close, b.high < Decimal("Infinity"),
+                b.fetched_at >= final_at(date), b.fetched_at <= now,
+            ).order_by(b.code)
+        ).all()
+        for row in rows:
+            value = row.amount
+            amount = (
+                format(value, "f")
+                if value is not None and value.is_finite() and value >= 0 else None
+            )
+            if stocks[row.code] is None and row.fetched_at > report.generated_at:
+                result.items.append(LateClose(
+                    security_code=row.code, close=format(row.close, "f"),
+                    fetched_at=row.fetched_at, amount=amount,
+                ))
+            if amount is None or scope is None:
+                continue
+            proof = proved_amount_unit(
+                conn, scope, auth.user_id, licence, row.code, date, row.fetched_at, as_of=now
+            )
+            if proof is not None and max(proof.completed_at, proof.unit.verified_at) > cutoff:
+                result.amount_items.append(VerifiedDailyAmount(
+                    security_code=row.code, amount=amount, endpoint=ENDPOINT,
+                    fetched_at=row.fetched_at, verified_at=proof.unit.verified_at,
+                ))
+        return result
+
+
+@router.get("/daily-reports/{date}/fund-flow-observation")
+def fund_flow_observation(
+    date: dt.date, code: str, viewer_id: uuid.UUID, generated_at: dt.datetime,
+    auth: AuthDep, engine: EngineDep, account_id: uuid.UUID | None = None,
+) -> Observation:
+    from app.reports.service import latest
+
+    if viewer_id != auth.user_id:
+        raise AppError(ErrorCode.NOT_FOUND)
+    with repeatable_read(engine) as conn:
+        report = latest(conn, auth.user_id, date)
+        if report is None or report.generated_at != generated_at or report.account_id != account_id:
+            raise AppError(ErrorCode.NOT_FOUND)
+        if not any(s["security_code"] == code and s.get("change_from_previous") != "removed"
+                   for s in report.body["stocks"]):
+            raise AppError(ErrorCode.NOT_FOUND)
+        return observe(conn, auth.user_id, code, date, dt.datetime.now(dt.UTC))
 
 
 def project_component_clock(body: dict[str, Any], generated_at: dt.datetime) -> dict[str, Any]:

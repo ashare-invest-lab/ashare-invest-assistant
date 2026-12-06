@@ -152,7 +152,10 @@ def mark_wire(engine: Engine, slot: Slot) -> None:
         ))
 
 
-def settle(engine: Engine, slot: Slot, *, stop_for: dt.timedelta | None = None) -> None:
+def settle(
+    engine: Engine, slot: Slot, *, stop_for: dt.timedelta | None = None,
+    authorization_refused: bool = False,
+) -> None:
     """Persist the next safe send time, or retain the unresolved marker on failure."""
     c = limits.c
     with engine.begin() as conn:
@@ -161,6 +164,11 @@ def settle(engine: Engine, slot: Slot, *, stop_for: dt.timedelta | None = None) 
             raise RuntimeError("egress_slot_ownership_lost")
         now = max(slot.admitted_at, _clock(conn))
         values: dict[str, object] = {"finished_at": now, "token": None, "wire_charged": False}
+        if authorization_refused:
+            # mark_wire committed under this slot, but transport was never entered.
+            values.update(
+                http_attempts=c.http_attempts - 1, quota_units=c.quota_units - slot.quota_units
+            )
         if stop_for is not None:
             values["paused_until"] = case((c.scope == PROVIDER, now + stop_for))
         conn.execute(update(limits).where(c.scope.in_(slot.scopes)).values(**values))

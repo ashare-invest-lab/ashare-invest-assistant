@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { qk } from '../api/queries';
 import type { DailyReportStock } from '../api/types';
 import { AppProviders } from '../app/AppProviders';
@@ -15,6 +15,8 @@ import * as prices from './market/localPrices';
 
 vi.mock('../lib/env', () => ({ IS_MOCK: false }));
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+beforeEach(() => server.use(http.get('/api/v1/daily-reports/:date/late-market-observation',
+  () => HttpResponse.json(null))));
 
 const date = '2026-12-02';
 const digest = 'a'.repeat(64);
@@ -46,7 +48,7 @@ const open = '核对本机参考价';
 const region = () => screen.getByRole('region', { name: '本机参考价对照' });
 const table = () => screen.findByRole('table', { name: '缺价卡对照' });
 
-async function mount(data = {} as Record<string, unknown>, me = user) {
+async function mount(data = {} as Record<string, unknown>, me = user, hash = '') {
   const snapshot = { ...report, ...data };
   const serve = vi.fn(() => HttpResponse.json(snapshot));
   server.use(
@@ -55,12 +57,17 @@ async function mount(data = {} as Record<string, unknown>, me = user) {
     http.get('/api/v1/me', () => HttpResponse.json(me)),
   );
   const router = createMemoryRouter([{ path: '/daily-reports/:date', element: <DailyReportPage /> }],
-    { initialEntries: ['/daily-reports/' + date] });
+    { initialEntries: ['/daily-reports/' + date + hash] });
   const client = makeQueryClient(true);
   render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
   if (snapshot.date === date) await screen.findByRole('region', { name: /^逐股卡片/ });
   return { router, client, serve, snapshot };
 }
+
+it('从市场进入日报后在归档返回时定位到账户与市场', async () => {
+  await mount({}, user, '#report-context');
+  expect(screen.getByRole('region', { name: '账户与市场' })).toHaveFocus();
+});
 
 function choose(data: unknown = doc) {
   vi.stubGlobal('Blob', NodeBlob);
@@ -69,6 +76,74 @@ function choose(data: unknown = doc) {
   const name = createHash('sha256').update(raw).digest('hex') + '.json.gz';
   fireEvent.change(screen.getByLabelText('选择本机价格包'), { target: { files: [new NodeFile([raw], name)] } });
 }
+
+it('在旧日报市场栏显示晚到独立报价的原分母和收件时点', async () => {
+  const sourceTime = date + 'T15:00:00+08:00';
+  const receipt = date + 'T17:29:58+08:00';
+  server.use(http.get('/api/v1/daily-reports/:date/late-market-observation', ({ request }) => {
+    expect(new URL(request.url).searchParams.get('viewer_id')).toBe(user.id);
+    return HttpResponse.json({ trade_date: date, scope: '沪深京上市股票', first_quote_at: sourceTime,
+      last_quote_at: sourceTime, fetched_at: receipt, finished_at: date + 'T17:30:01+08:00',
+      requested: 3, observed: 2, trading: 2,
+      up: 1, flat: 0, down: 1 });
+  }));
+  const { client, snapshot } = await mount({ stocks: [] });
+  const panel = await screen.findByRole('region', { name: '定稿后核实的市场观察' });
+  expect(panel).toHaveTextContent('当批请求 3 只，取得有效报价 2 只');
+  expect(panel).toHaveTextContent('收件于 ' + date + ' 17:29:58，确证于 ' + date + ' 17:30:01');
+  expect(screen.getByTestId('report-no-breadth')).toBeVisible();
+  expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
+});
+
+it('定稿后正式价格单列，原卡及本机入口保留；收起后重新查询', async () => {
+  const value = { security_code: '999991.SH', close: '12.34', fetched_at: date + 'T10:08:12Z' };
+  let items = [value];
+  let available = true;
+  const read = vi.fn(({ request }: { request: Request }) => {
+    const params = new URL(request.url).searchParams;
+    expect(params.get('viewer_id')).toBe(user.id);
+    expect(params.get('generated_at')).toBe(report.generated_at);
+    return HttpResponse.json({ checked_at: date + 'T10:09:00Z', licence_available: available, items });
+  });
+  server.use(http.get('/api/v1/daily-reports/:date/late-closes', read));
+  const { client, snapshot } = await mount({ stocks: [stock('999991.SH'), stock('999992.SZ')] });
+  const toggle = () => fireEvent.click(screen.getByRole('button', { name: /定稿后正式收盘价/ }));
+  expect(read).not.toHaveBeenCalled();
+  toggle();
+  const prices = await screen.findByRole('table', { name: '定稿后正式价格对照' });
+  expect(prices).toHaveTextContent('12.34');
+  expect(prices).toHaveTextContent(date + ' 18:08:12');
+  expect(prices).toHaveTextContent('无定稿后新价');
+  expect(screen.getByTestId('stc-999991.SH')).toHaveTextContent('收盘价 —（缺数据）');
+  expect(screen.getByText(open)).toBeVisible();
+  expect(client.getQueryData([...qk.dailyReport(date), user.id])).toEqual(snapshot);
+  toggle();
+  items = [];
+  toggle();
+  await screen.findByText('尚未查到定稿后首次可见的当日正式收盘价。');
+  toggle();
+  available = false;
+  toggle();
+  await screen.findByText('本人行情许可当前不可用，暂时无法核对。');
+});
+
+it('切换身份时清除迟到的正式对照响应', async () => {
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const read = vi.fn(async () => {
+    await held;
+    return HttpResponse.json({ licence_available: true, checked_at: report.generated_at,
+      items: [{ security_code: '999991.SH', close: '77.77', fetched_at: report.generated_at }] });
+  });
+  server.use(http.get('/api/v1/daily-reports/:date/late-closes', read));
+  const { client } = await mount();
+  fireEvent.click(screen.getByRole('button', { name: '查看定稿后正式收盘价' }));
+  await waitFor(() => expect(read).toHaveBeenCalledOnce());
+  act(() => { client.setQueryData(qk.me, { ...user, id: 'synthetic-other' }); });
+  await act(async () => { release(); });
+  expect(screen.queryByText('77.77')).toBeNull();
+  expect(screen.queryByRole('region', { name: '定稿后正式收盘价' })).toBeNull();
+});
 
 it('只对照同证券同日的缺价卡，不改归档、缓存、URL，不借昨日或其他市场价格', async () => {
   const { client, router, serve, snapshot } = await mount({

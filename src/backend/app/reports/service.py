@@ -21,6 +21,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.marketdata.daily_finality import final_daily_bar_clause
+from app.reports import close_limits, index_regime
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import Account, ArchivedReport
 from app.schemas.enums import GapReason
@@ -192,6 +193,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             pipeline_runs.c.run_date == date,
             pipeline_runs.c.step == "tb76.daily_analysis",
             pipeline_runs.c.status.in_(["partial", "ok"]),
+            pipeline_runs.c.finished_at <= now,
             func.jsonb_typeof(owner_result) == "object",
         )
         .order_by(pipeline_runs.c.finished_at.desc())
@@ -455,6 +457,13 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                     found[fingerprint] = {**item, "evidence_ids": renamed}
         return list(found.values())[:limit]
 
+    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
+    from app.reports.dimensions import build_with_suspension
+
+    licence = active_licence_id(conn, user_id, now)
+    cutoff = report_bar_cutoff(date, now)
+    index_signal = index_regime.read(conn, licence, date, cutoff)
+    limits = close_limits.read(conn, codes, licence, date, cutoff)
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -462,10 +471,9 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             gaps.append(
                 _gap("stocks." + code, "没有可用的本人建议；正式卡运行门禁或结论装配尚待完成。")
             )
-        from app.reports.dimensions import build_with_suspension
-
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
-            conn, user_id, identifier, code, date, now
+            conn, user_id, identifier, code, date, now, index_signal=index_signal,
+            limit_facts=limits.get(code),
         )
         if suspended:
             gaps.append(
@@ -476,10 +484,12 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
                 }
             )
         report_evidence.extend(dimension_evidence)
+        # The shared index observation has one report-level gap regardless of stock count.
         gaps.extend(
             dict(g, key="stocks." + code + "." + d["dimension"] + "." + g["key"])
             for d in dimensions
             for g in d["gaps"]
+            if g["key"] != index_regime.FEATURE
         )
         used_times.extend(
             dt.datetime.fromisoformat(d["data_as_of"])
@@ -561,9 +571,15 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             market_gaps.append(
                 _gap("market.observation", f"沪深有 {missing:,} 只缺少合格的盘后报价")
             )
+    if index_signal.gap:
+        gaps.append(_gap(index_regime.FEATURE, index_signal.gap))
     gaps.insert(0, _gap("market", "；".join(gap["message"] for gap in market_gaps) + "。"))
+    market_times = []
     if observation is not None:
-        used_times.append(observation.earliest)
+        market_times.append(observation.earliest)
+    if index_signal.available_at is not None:
+        market_times.append(index_signal.available_at)
+    used_times.extend(market_times)
     body: dict[str, Any] = {
         "date": str(date),
         "generated_at": now.isoformat(),
@@ -573,7 +589,8 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             "regime_position_range": None,
             "breadth": None,
             "summary": [],
-            "data_status": "unavailable",
+            "data_status": "partial" if market_times else "unavailable",
+            "data_as_of": min(market_times) if market_times else None,
             "gaps": market_gaps,
         },
         "account": report_account,
@@ -595,8 +612,6 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
         body["market"].update(
             basis=observation.basis.model_dump(mode="json"),
             summary=[{"text": observation.summary(), "expr": None, "evidence_ids": [ref]}],
-            data_status="partial",
-            data_as_of=observation.earliest,
         )
         body["evidence"].append({
             "id": ref, "key": "market.post_close_quotes", "value": observation.count, "unit": "只",
@@ -604,6 +619,23 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
             "data_as_of": observation.earliest, "fetched_at": observation.fetched,
             "epistemic_type": "fact",
         })
+        sample_ref = "market:post_close_trade_sample"
+        body["market"]["summary"].append({
+            "text": observation.trade_summary(), "expr": None, "evidence_ids": [sample_ref],
+        })
+        body["evidence"].append({
+            "id": sample_ref, "key": "market.post_close_trade_sample",
+            "value": observation.trading, "unit": "只", "provider": "mairui",
+            "endpoint": market_overview.FULL_MARKET_ENDPOINT,
+            "data_as_of": observation.earliest, "fetched_at": observation.fetched,
+            "epistemic_type": "fact",
+        })
+    if index_signal.value is not None:
+        index_proof = index_signal.evidence("market")
+        body["market"]["summary"].append(
+            {"text": index_signal.text, "expr": None, "evidence_ids": [index_proof.id]}
+        )
+        body["evidence"].append(index_proof.model_dump(mode="json"))
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
         "analysis": own_analysis,

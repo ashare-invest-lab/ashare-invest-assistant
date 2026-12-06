@@ -27,7 +27,7 @@ import hashlib
 import logging
 import os
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -50,7 +50,6 @@ from app.master.sources import (
     SOURCES,
     CodeMapRow,
     DelistRow,
-    Fetcher,
     ListRow,
     ParseError,
     Part,
@@ -138,13 +137,18 @@ class Fetched:
     source: str
     parts: list[Part] | None
     error: str | None = None  # 异常类型名
+    observed_at: dt.datetime | None = None
+    receipt_sha256: str | None = None
 
 
-def collect(fetcher: Fetcher, sources: Iterable[str]) -> list[Fetched]:
+def collect(
+    fetcher: Callable[[str], list[Part] | Fetched], sources: Iterable[str],
+) -> list[Fetched]:
     out: list[Fetched] = []
     for s in sources:
         try:
-            out.append(Fetched(s, fetcher(s)))
+            result = fetcher(s)
+            out.append(result if isinstance(result, Fetched) else Fetched(s, result))
         except Exception as exc:  # noqa: BLE001  只记类型
             log.warning("master 抓取失败 url=%s err=%s", SOURCES[s].url, type(exc).__name__)
             out.append(Fetched(s, None, type(exc).__name__))
@@ -167,6 +171,9 @@ class Snap:
     row_count: int | None = None
     is_new: bool = False  # 本次内容（sha）此前没有成功快照
     fetched_at: dt.datetime | None = None
+    first_received_at: dt.datetime | None = None
+    receipt_sha256: str | None = None
+    repeat: bool = False
 
 
 def _prev_ok_count(conn: Connection, source: str, exclude_id: int | None) -> int | None:
@@ -180,6 +187,21 @@ def _prev_ok_count(conn: Connection, source: str, exclude_id: int | None) -> int
         q = q.where(master_snapshots.c.id != exclude_id)
     v = conn.execute(q).scalar()
     return int(v) if v is not None else None
+
+
+def _last_official(conn: Connection, source: str) -> tuple[dt.date, dt.datetime, str] | None:
+    row = conn.execute(
+        text(
+            "SELECT (stats->>'trade_date')::date AS day, "
+            "(stats->'sources'->:source->>'observed_at')::timestamptz AS observed, "
+            "stats->'sources'->:source->>'sha256' AS sha "
+            "FROM market.master_runs WHERE stats->'sources'->:source->>'status' = 'ok' "
+            "AND stats->'sources'->:source->>'receipt_sha256' IS NOT NULL "
+            "ORDER BY day DESC, observed DESC LIMIT 1"
+        ),
+        {"source": source},
+    ).first()
+    return (row.day, row.observed, row.sha) if row else None
 
 
 def take_snapshot(
@@ -197,8 +219,17 @@ def take_snapshot(
         return Snap(f.source, "fetch_failed", reason=f.error)
     raw = pack_parts(f.parts)
     sha = hashlib.sha256(raw).hexdigest()
+    observed = f.observed_at or now
+    last = _last_official(conn, f.source) if f.receipt_sha256 else None
+    if last and (
+        trade_date < last[0] or (trade_date == last[0] and observed <= last[1] and sha != last[2])
+    ):
+        return Snap(f.source, "fetch_failed", reason="official_roster_stale")
+    repeat = bool(last and trade_date == last[0] and sha == last[2])
     existing = conn.execute(
-        select(master_snapshots.c.id, master_snapshots.c.parse_status).where(
+        select(
+            master_snapshots.c.id, master_snapshots.c.parse_status, master_snapshots.c.fetched_at,
+        ).where(
             master_snapshots.c.source == f.source, master_snapshots.c.sha256 == sha
         )
     ).first()
@@ -214,28 +245,30 @@ def take_snapshot(
     status = "ok" if reason is None else "rejected"
     count = len(rows) if reason != "parse_error" else None
     values: dict[str, Any] = {
-        "fetched_at": now,
-        "trade_date": trade_date,
         "row_count": count,
         "parse_status": status,
         "reject_reason": reason,
     }
     if existing is not None:
         snap_id = int(existing.id)
-        conn.execute(
-            update(master_snapshots).where(master_snapshots.c.id == snap_id).values(**values)
-        )
+        first_received = existing.fetched_at
         is_new = existing.parse_status != "ok"
+        if is_new:
+            conn.execute(
+                update(master_snapshots).where(master_snapshots.c.id == snap_id).values(**values)
+            )
     else:
         raw_path = _write_raw(raw_root, f.source, trade_date, sha, raw) if raw_root else None
         snap_id = int(
             conn.execute(
                 insert(master_snapshots)
-                .values(source=f.source, url=src.url, sha256=sha, raw_path=raw_path, **values)
+                .values(source=f.source, url=src.url, sha256=sha, raw_path=raw_path,
+                        fetched_at=observed, trade_date=trade_date, **values)
                 .returning(master_snapshots.c.id)
             ).scalar_one()
         )
         is_new = True
+        first_received = observed
     log.info("master 快照 url=%s rows=%s sha256=%s", src.url, count, sha)
     if status != "ok":
         log.warning("master 快照拒收 url=%s rows=%s sha256=%s", src.url, count, sha)
@@ -248,7 +281,10 @@ def take_snapshot(
         sha,
         count,
         is_new and status == "ok",
-        now,
+        observed,
+        first_received,
+        f.receipt_sha256,
+        repeat,
     )
 
 
@@ -374,7 +410,7 @@ def merge_lists(
     stats.exchange_conflicts.extend(dup)
 
     for s in lists.values():
-        if s.status != "ok":
+        if s.status != "ok" or s.repeat:
             continue
         ex = SOURCES[s.source].exchange
         current = {
@@ -412,6 +448,11 @@ def merge_lists(
                 continue
             if not _prefix_ok(r):
                 stats.prefix_mismatch.append(code)
+            if (
+                s.receipt_sha256 and old is not None and old.last_seen_on
+                and old.last_seen_on > trade_date
+            ):
+                continue
             status = listing_status_for(r.name)
             flag = risk_flag(r.name)
             vals: dict[str, Any] = {
@@ -447,7 +488,9 @@ def merge_lists(
                     stats.renamed += 1
                 if old.listing_status != status:
                     stats.status_changed += 1
-            sid = {"snapshot_id": s.snapshot_id}
+            sid: dict[str, Any] = {"snapshot_id": s.snapshot_id}
+            if s.receipt_sha256:
+                sid["recorded_at"] = func.now()
             set_period(
                 conn,
                 security_name_history,
@@ -471,11 +514,17 @@ def merge_lists(
                 and old is not None
             ):
                 stats.risk_changed += 1
+            effective = trade_date
+            if (
+                s.receipt_sha256 and old is None and status == "listed"
+                and r.list_date and vals["list_date_basis"] == "listing"
+            ):
+                effective = r.list_date
             set_period(
                 conn,
                 security_listing_status_history,
                 code,
-                trade_date,
+                effective,
                 "listing_status",
                 status,
                 {"reason": "exchange_list", **sid},
@@ -488,6 +537,7 @@ def merge_lists(
                 old.exchange != ex
                 or code in current
                 or code in delisted_codes
+                or (old.last_seen_on is not None and old.last_seen_on > trade_date)
                 or old.type not in {"stock", "cdr"}  # ETF / 指数不在这三份名单里
                 or old.listing_status not in {"listed", "delisting_period"}
             ):
@@ -533,7 +583,7 @@ def merge_delists(
             ex_l = SOURCES[s.source].exchange
             on_list |= {sec_code(r.code, ex_l) for r in s.rows if isinstance(r, ListRow)}
     for s in snaps.values():
-        if SOURCES[s.source].kind != "delist" or s.status != "ok":
+        if SOURCES[s.source].kind != "delist" or s.status != "ok" or s.repeat:
             continue
         ex = SOURCES[s.source].exchange
         rows = {
@@ -549,6 +599,7 @@ def merge_delists(
                     securities.c.exchange,
                     securities.c.listing_status,
                     securities.c.delist_date,
+                    securities.c.list_date,
                 ).where(securities.c.code.in_(list(rows)))
             )
         }
@@ -556,7 +607,9 @@ def merge_delists(
             if r.delist_date is None or code in on_list or r.delist_date > trade_date:
                 continue  # 当前名单优先；未来日期不提前生效
             old = existing.get(code)
-            sid = {"reason": "exchange_delist_list", "snapshot_id": s.snapshot_id}
+            sid: dict[str, Any] = {"reason": "exchange_delist_list", "snapshot_id": s.snapshot_id}
+            if s.receipt_sha256:
+                sid["recorded_at"] = func.now()
             if old is None:
                 vals: dict[str, Any] = {
                     "code": code,
@@ -590,6 +643,8 @@ def merge_delists(
             if old.exchange != ex:
                 stats.exchange_conflicts.append(code)
                 continue
+            if s.receipt_sha256 and old.list_date and old.list_date > r.delist_date:
+                continue  # an older termination is not a termination of a subsequent listing
             if old.listing_status == "delisted" and old.delist_date == r.delist_date:
                 continue
             conn.execute(
@@ -608,7 +663,7 @@ def merge_delists(
                     conn,
                     security_listing_status_history,
                     code,
-                    trade_date,
+                    r.delist_date if s.receipt_sha256 else trade_date,
                     "listing_status",
                     "delisted",
                     sid,
@@ -767,6 +822,8 @@ def apply_run(
 ) -> RunResult:
     """写一次 ``master_runs`` 并合并；不 commit。``bootstrap`` 不查行数下降。"""
     now = now or dt.datetime.now(dt.UTC)
+    if any(f.receipt_sha256 for f in fetched):
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('market:official-roster'))"))
     run_id = int(
         conn.execute(
             insert(master_runs).values(trigger=trigger, started_at=now).returning(master_runs.c.id)
@@ -811,6 +868,18 @@ def apply_run(
                 "reason": s.reason,
                 "rows": s.row_count,
                 "snapshot_id": s.snapshot_id,
+                **(
+                    {
+                        "receipt_sha256": s.receipt_sha256,
+                        "sha256": s.sha256,
+                        "observed_at": s.fetched_at.isoformat() if s.fetched_at else None,
+                        "first_received_at": (
+                            s.first_received_at.isoformat() if s.first_received_at else None
+                        ),
+                        "repeat": s.repeat,
+                    }
+                    if s.receipt_sha256 else {}
+                ),
             }
             for s in snaps.values()
         },

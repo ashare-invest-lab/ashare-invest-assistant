@@ -197,20 +197,29 @@ def bootstrap_ingest_core(settings: Settings) -> Engine:
     return engine
 
 
-def _history_can_start(settings: Settings, engine: Engine) -> bool:
+def _history_can_start(settings: Settings, engine: Engine, *, idle_only: bool = False) -> bool:
     """Leave the next live slot room; a request already on the wire is not cancelled."""
     if getattr(settings, "realtime_quotes_source", "off") != "mairui":
         return True
     last = _last_realtime_quotes_tick
     interval = settings.business.realtime.intervals.quote_interval_s
-    if last is None or last + interval - time.monotonic() >= min(HISTORY_START_SLACK_S, interval):
+    if not idle_only and (
+        last is None or last + interval - time.monotonic() >= min(HISTORY_START_SLACK_S, interval)
+    ):
         return True
 
+    from app.aggregates.calendar import next_market_session_check
     from app.marketdata.realtime_collect import OPEN_SESSIONS, _open_clock
 
+    now = dt.datetime.fromtimestamp(time.time(), dt.UTC)
     with engine.connect() as conn:
-        clock = _open_clock(conn, settings, dt.datetime.fromtimestamp(time.time(), dt.UTC))
-    return clock is not None and clock.session.value not in OPEN_SESSIONS | {"closing_auction"}
+        clock = _open_clock(conn, settings, now)
+    if clock is None or clock.session.value in OPEN_SESSIONS | {"closing_auction"}:
+        return False
+    if idle_only:
+        boundary = next_market_session_check(now, clock, settings.business.market_rules)
+        return (boundary - now).total_seconds() >= HISTORY_START_SLACK_S
+    return True
 
 
 def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
@@ -262,6 +271,32 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                 )
                 if maintenance:
                     wake_delayed(engine, client)
+                    from app.ingest import (
+                        daily_bars,
+                        daily_history_continuation,
+                        daily_lists,
+                        daily_market_close,
+                    )
+
+                    try:
+                        daily_market_close.advance(
+                            engine, now=dt.datetime.now(dt.UTC), stop=daily_lists.STOP,
+                            halt=daily_bars.HALT,
+                            paused=lambda: bool(client.exists(settings.ingest_paused_key)),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - personal maintenance stays independent.
+                        logging.warning("listed daily-bar planning failed: %s", type(exc).__name__)
+                    try:
+                        daily_history_continuation.advance(
+                            engine, clock=lambda: dt.datetime.now(dt.UTC), stop=daily_lists.STOP,
+                            halt=daily_bars.HALT,
+                            paused=lambda: bool(client.exists(settings.ingest_paused_key)),
+                            idle=lambda: _history_can_start(settings, engine, idle_only=True),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - planning must not stop other ingest tasks.
+                        logging.warning(
+                            "historical daily-bar planning failed: %s", type(exc).__name__
+                        )
 
         if not client.exists(settings.ingest_paused_key):
             if shared_engine is not None:
@@ -272,7 +307,48 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_verify(shared_engine, client)
                     except Exception:  # noqa: BLE001 - keep heartbeat running
                         logging.warning("verify_licence tick failed")
+                    if core is not None:
+                        from app.ingest.personal_minute_close import tick as tick_minutes
+
+                        try:
+                            tick_minutes(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
+                        except Exception as exc:  # noqa: BLE001 - keep other routine work alive
+                            logging.warning("personal close minute tick failed: %s",
+                                            type(exc).__name__)
                 run_daily_bars(shared_engine)
+                if maintenance and core is not None:
+                    from app.ingest import bj_market_close
+
+                    try:
+                        bj_market_close.advance(
+                            shared_engine, settings, core, clock=lambda: dt.datetime.now(dt.UTC),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - preserve independent close tasks.
+                        logging.warning("BJ listed price tick failed: %s", type(exc).__name__)
+                    from app.ingest.sector_close import tick as tick_sectors
+
+                    try:
+                        tick_sectors(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
+                    except Exception as exc:  # noqa: BLE001 - keep other routine work alive
+                        logging.warning("sector close tick failed: %s", type(exc).__name__)
+                    from app.ingest.benchmark_close import tick as tick_benchmark
+
+                    try:
+                        tick_benchmark(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
+                    except Exception as exc:  # noqa: BLE001 - preserve worker heartbeat
+                        logging.warning("benchmark close tick failed: %s", type(exc).__name__)
+                if core is not None:
+                    from app.ingest.personal_minute_close import tick as tick_minutes
+
+                    try:
+                        tick_minutes(
+                            shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC), listed=True,
+                            idle=lambda: _history_can_start(settings, shared_engine),
+                            daily_enabled=getattr(settings, "daily_bars_source", "off") == "mairui",
+                            redis_client=client,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - unrelated maintenance must continue.
+                        logging.warning("listed close minute tick failed: %s", type(exc).__name__)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:
@@ -342,6 +418,11 @@ def main() -> int:
     interval = settings.business.ingest.heartbeat.interval_s
     if settings.daily_bars_source != "mairui":
         return run("ingest", tick=write_heartbeat, interval_s=interval)
+
+    from app.ingest.daily_reference_audit import prepare_audit_directory
+
+    if not prepare_audit_directory():
+        logging.getLogger(__name__).warning("daily_bars_reconcile_unavailable")
 
     last_maintenance = float("-inf")
 

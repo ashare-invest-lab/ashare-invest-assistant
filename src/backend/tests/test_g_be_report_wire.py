@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import nullcontext
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock
@@ -45,8 +47,10 @@ from app.db.tables.accounts import (
     holdings,
     import_batches,
 )
+from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import VIEW_COLUMNS, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import daily_reports, pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
@@ -273,6 +277,62 @@ def test_report_normalized_amount_without_scoped_unit_evidence(
     assert Decimal(value) == Decimal("1234.56")
     assert len(gaps) == 1
     assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
+
+
+@pytest.mark.parametrize(("verified_minute", "endpoint_key", "parser_marker", "should_resolve"), [
+    (24, "daily_bars.history", None, True),
+    (31, "daily_bars.history", None, False),
+    (24, "realtime.quotes", None, False),
+    (5, "daily_bars.history", None, False),
+    (5, "daily_bars.history", "same", True),
+    (5, "daily_bars.history", "wrong", False),
+    (24, "daily_bars.history", "wrong", False),
+])
+def test_report_known_unit_is_frozen_only_when_proved_before_cutoff(
+    world: Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    verified_minute: int, endpoint_key: str, parser_marker: str | None, should_resolve: bool,
+) -> None:
+    from app.ingest import daily_bars as native
+
+    received = at(17, 10).astimezone(dt.UTC)
+    item, run = uuid.uuid4(), uuid.uuid4()
+    parser_sha = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
+    run_stats: dict[str, Any] = {"fetched_at": received.isoformat(), "inserted": 1}
+    if parser_marker:
+        run_stats["amount_parser_sha256"] = parser_sha if parser_marker == "same" else "0" * 64
+    world.execute(insert(pipeline_runs).values(
+        id=run, kind="daily_batch", run_date=DAY, step="daily_bars.fetch",
+        status="ok", started_at=at(17, 9), finished_at=at(17, 10),
+        stats=run_stats,
+    ))
+    world.execute(insert(outbox).values(
+        id=item, pipeline_run_id=run, user_id=OWNER, source_licence_id=LICENCE,
+        receipt_id=uuid.uuid4(), receipt_digest="0" * 64, kind="mairui_daily_bars",
+        idempotency_key=str(item), trade_date=DAY, batch_kind="daily", batch_seq=0, status="done",
+    ))
+    world.execute(insert(ingest_request_log).values(
+        id=uuid.uuid4(), priority="P0", requester="ingest", licence_id=LICENCE,
+        dataset="daily_bars", endpoint_key=endpoint_key, symbols_count=1,
+        dedup_key=f"transport:{item}:{CODES[0]}:{DAY}:{DAY}:{uuid.uuid4()}",
+        status="done", http_status=200, requested_at=at(17, 9), finished_at=received,
+    ))
+    registry = tmp_path / "daily-amount-unit.json"
+    registry.write_text(json.dumps({
+        "source": "mairui", "endpoint": "/hsstock/history/{code}/d/n", "field": "a",
+        "markets": ["SH", "SZ"], "unit": "CNY", "multiplier": 1,
+        "parser_sha256": parser_sha,
+        "verified_at": at(17, verified_minute).isoformat(),
+        "received_from": at(17, 0).isoformat(), "evidence_sha256": "1" * 64,
+    }), encoding="utf-8")
+    monkeypatch.setenv("DAILY_AMOUNT_UNIT_EVIDENCE", str(registry))
+    analyzed_report_source(world)
+    body = report_body(world)
+    _, value, gaps = report_amount(body, CODES[0])
+    assert value == "1234.5600"
+    proof = next(e for e in body["evidence"] if e["id"] == CODES[0] + ":dimension:f.amount")
+    assert (gaps == []) == should_resolve
+    assert (proof["provider"] == "mairui" and proof["epistemic_type"] == "fact") == should_resolve
+    assert any(g["key"].endswith("capital.f.main_net_20d") for g in body["gaps"])
 
 
 def test_report_does_not_borrow_another_observations_amount_basis(world: Connection) -> None:

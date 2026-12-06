@@ -83,6 +83,128 @@ def _require_empty_auctions(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_sector_flows(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: offline SQL cannot check sector fund flows"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0054: migration transaction required")
+    try:
+        # Take DROP's lock now. A fresh statement snapshot must include any writer
+        # that committed while we waited, and no policy may hide retained rows.
+        conn.execute(text("LOCK TABLE market.sector_fund_flows IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.sector_fund_flows') "
+            "AND NOT EXISTS (SELECT 1 FROM market.sector_fund_flows)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: sector fund flows check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0054: sector fund flows table is not provably empty; keep 0054"
+        )
+
+
+def _require_empty_index_bars(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: offline SQL cannot check index history or raw payloads"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0055: migration transaction required")
+    try:
+        # Lock raw_payloads first (matching writers) together with the index tables before any DDL,
+        # so a fresh read-committed snapshot after the lock sees every committed writer and holds
+        # all three tables through the downgrade transaction.
+        conn.execute(text(
+            "LOCK TABLE market.raw_payloads, market.index_daily_bar_versions, "
+            "market.daily_bars IN ACCESS EXCLUSIVE MODE"
+        ))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.raw_payloads') "
+            "AND NOT row_security_active('market.index_daily_bar_versions') "
+            "AND NOT row_security_active('market.daily_bars') "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM market.raw_payloads "
+            "  WHERE request_id IS NOT NULL OR batch_id IS NOT NULL"
+            ") "
+            "AND NOT EXISTS (SELECT 1 FROM market.index_daily_bar_versions) "
+            "AND NOT EXISTS (SELECT 1 FROM market.daily_bars WHERE source = 'mairui_index')"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: index raw-payload check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0055: retained mairui_index history or raw payload links exist; "
+            "keep 0055"
+        )
+
+
+def _require_empty_financial_versions(conn: Connection | None) -> None:
+    if conn is None:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: offline SQL cannot check financial report versions"
+        )
+    if not conn.in_transaction():
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0056: migration transaction required")
+    try:
+        # Take DROP's lock now, in the ledger's write order (batch, receipt, version). A fresh
+        # statement snapshot must include any writer that committed while we waited, no policy
+        # may hide retained rows, and all three tables stay locked through the downgrade.
+        conn.execute(text(
+            "LOCK TABLE market.reader_ingest_batches, market.reader_ingest_receipts, "
+            "market.financial_report_versions IN ACCESS EXCLUSIVE MODE"
+        ))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.reader_ingest_batches') "
+            "AND NOT row_security_active('market.reader_ingest_receipts') "
+            "AND NOT row_security_active('market.financial_report_versions') "
+            "AND NOT EXISTS (SELECT 1 FROM market.reader_ingest_batches) "
+            "AND NOT EXISTS (SELECT 1 FROM market.reader_ingest_receipts) "
+            "AND NOT EXISTS (SELECT 1 FROM market.financial_report_versions)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: financial report versions check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0056: retained financial report versions or receipts exist; "
+            "keep 0056"
+        )
+
+
+def _require_empty_index_projection_visibility(conn: Connection | None) -> None:
+    if conn is None or not conn.in_transaction():
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: online migration transaction required"
+        )
+    try:
+        conn.execute(text("LOCK TABLE market.raw_payloads IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.raw_payloads') "
+            "AND NOT EXISTS (SELECT 1 FROM market.raw_payloads "
+            "WHERE index_projected_at IS NOT NULL)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: index projection visibility check failed"
+        ) from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0057: retained index projection visibility exists; keep 0057"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -90,6 +212,14 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0057" in removed:
+        _require_empty_index_projection_visibility(conn)
+    if "0056" in removed:
+        _require_empty_financial_versions(conn)
+    if "0055" in removed:
+        _require_empty_index_bars(conn)
+    if "0054" in removed:
+        _require_empty_sector_flows(conn)
     if "0053" in removed:
         _require_empty_auctions(conn)
     if "0028" not in removed:

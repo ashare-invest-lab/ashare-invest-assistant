@@ -212,6 +212,7 @@ export const useMarketOverview = () =>
   useQuery({
     queryKey: mk.overview,
     queryFn: ({ signal }) => apiGet<MarketOverview>('/market/overview', undefined, signal),
+    refetchOnWindowFocus: true,
     refetchInterval: 15_000,
     placeholderData: keepPreviousData,
   });

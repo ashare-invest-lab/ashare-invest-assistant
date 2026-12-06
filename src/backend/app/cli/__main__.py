@@ -8,12 +8,15 @@ from collections.abc import Callable
 from app.cli.calendar_seed import main as calendar_seed_main
 from app.cli.cards_import import main as cards_import_main
 from app.cli.daily_bars_backfill import main as daily_bars_backfill_main
+from app.cli.daily_bars_bj import main as daily_bars_bj_main
 from app.cli.daily_bars_gaps import main as daily_bars_gaps_main
 from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.daily_bars_multiday import main as daily_bars_multiday_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
 from app.cli.daily_bars_se1 import main as daily_bars_se1_main
 from app.cli.delete_user_data import main as delete_user_data_main
+from app.cli.fund_flow_raw import main as fund_flow_raw_main
+from app.cli.income_statement_raw import main as income_statement_raw_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
 from app.cli.minute_bars_backfill import main as minute_bars_backfill_main
@@ -26,6 +29,9 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
     "daily-bars-backfill": daily_bars_backfill_main,
+    "daily-bars-bj": daily_bars_bj_main,
+    "fund-flow-raw": fund_flow_raw_main,
+    "income-statement-raw": income_statement_raw_main,
     "daily-bars-multiday": daily_bars_multiday_main,
     "minute-bars-backfill": minute_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
@@ -47,10 +53,14 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli calendar-seed [--apply]\n"
             "      python -m app.cli mairui-licence-bind --manifest <file> "
             "[--from-licence UUID] [--rollback] [--apply]\n"
+            "      python -m app.cli fund-flow-raw {capture,read} --code CODE [--output FILE]\n"
+            "      python -m app.cli income-statement-raw capture --code CODE\n"
             "      python -m app.cli daily-bars-backfill --years 3 "
             "[--trade-date YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli minute-bars-backfill --code <######.SH|######.SZ> "
             "--date YYYY-MM-DD [--apply --max-calls N [--licence-id UUID]]\n"
+            "      python -m app.cli daily-bars-bj --start YYYY-MM-DD --end YYYY-MM-DD "
+            "--codes CODE --tag TAG --max-calls N --capture-only DIR [--price-only]\n"
             "      python -m app.cli daily-bars-recover --trade-date YYYY-MM-DD "
             "[--apply --approved-scope SHA256 --max-calls N]\n"
             "      python -m app.cli daily-bars-gaps [--days X] [--format json|md|both]\n"

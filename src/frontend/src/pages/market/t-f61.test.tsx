@@ -2,7 +2,8 @@ import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import type { Bar, MarketBasis, MarketIntradayObservation, MarketOverview } from '../../api/types';
+import { mk } from '../../api/marketQueries';
+import type { Bar, Gap, MarketBasis, MarketIndexQuote, MarketIntradayObservation, MarketOverview } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { routes } from '../../app/routes';
@@ -20,6 +21,17 @@ const paths = ['/market', '/market/overview'];
 const basis: MarketBasis = { ...MARKET_OVERVIEW.basis!, eligible: 3, observed: 3, trading: 3, suspended: 0, missing: 0 };
 const base: MarketOverview = { ...MARKET_OVERVIEW, basis, indices: [], trade_date: '2026-11-02', data_status: 'fresh', gaps: [] };
 const chartIndex = MARKET_OVERVIEW.indices[0];
+const indexAlpha: MarketIndexQuote = {
+  security_code: '999993.SH', name: '虚构指数甲', price: '110', change_pct: '0.5', amount: '10000',
+  t: '2026-11-02T09:42:00+08:00',
+};
+const indexBeta: MarketIndexQuote = {
+  security_code: '999994.SH', name: '虚构指数乙', price: null, change_pct: null, amount: null, t: null,
+};
+const indexGamma: MarketIndexQuote = { ...indexAlpha, security_code: '999995.SH', name: '虚构指数丙' };
+const betaSourceGap: Gap = {
+  key: `market.indices.${indexBeta.security_code}`, reason: 'data_licence_unavailable', message: '合成：虚构指数乙缺少本人来源',
+};
 type MarketCaseBody = MarketOverview | Omit<MarketOverview, 'basis'>;
 function withoutBasis(body: MarketOverview): Omit<MarketOverview, 'basis'> {
   const copy = { ...body } as Partial<MarketOverview>;
@@ -28,8 +40,35 @@ function withoutBasis(body: MarketOverview): Omit<MarketOverview, 'basis'> {
 }
 function mount(path: string, body: unknown) {
   server.use(http.get('/api/v1/market/overview', () => HttpResponse.json(body as MarketOverview)));
-  return render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={createMemoryRouter(marketRoutes, { initialEntries: [path] })} /></AppProviders>);
+  const client = makeQueryClient(true);
+  return { ...render(<AppProviders client={client}><RouterProvider router={createMemoryRouter(marketRoutes, { initialEntries: [path] })} /></AppProviders>), client };
 }
+function trackIndexBars() {
+  const requested: string[] = [];
+  server.use(http.get('/api/v1/securities/:code/bars', ({ params }) => {
+    const code = String(params.code);
+    requested.push(code);
+    const index = [indexAlpha, indexBeta, indexGamma].find((item) => item.security_code === code);
+    return HttpResponse.json({
+      security_code: code, name: index?.name ?? code, freq: '1m', adjust: 'none', items: [],
+      pre_close: null, next_before: null, adjust_as_of: null, data_status: 'unavailable', data_as_of: null, gaps: [],
+    });
+  }));
+  return requested;
+}
+
+it.each(['non_trading_day', 'afternoon', 'closed'] as const)('按市场交易日给休市页面提供盘后日报入口（%s）', async (session) => {
+  const tradeDate = '2026-11-02';
+  mount('/market', { ...base, trade_date: tradeDate, session });
+  await screen.findByTestId('market-basis');
+  const link = screen.queryByRole('link', { name: `查看 ${tradeDate} 盘后日报` });
+  if (session === 'non_trading_day') {
+    expect(link).toHaveAttribute('href', `/daily-reports/${tradeDate}#report-context`);
+  } else {
+    expect(link).not.toBeInTheDocument();
+  }
+});
+
 const cases: [string, MarketCaseBody, string, boolean, boolean, boolean][] = [
   ['同批', base, '覆盖率：100.0%', false, false, false],
   ['只差两家', { ...base, basis: { ...basis, mode: 'intraday', eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 } }, '覆盖率：99.96%', true, false, false],
@@ -48,17 +87,21 @@ describe.each(paths)('%s 共用市场展示', (path) => {
   it.each(cases)('%s', async (_name, body, text, partial, old, missingBasis) => {
     const { container } = mount(path, body);
     const panel = await screen.findByTestId('market-basis');
-    expect(within(panel).getByText(missingBasis ? '市场快照依据：—' : '市场快照依据')).toBeInTheDocument();
-    expect(panel).toHaveTextContent(text);
     const responseBasis = 'basis' in body ? body.basis : undefined;
+    const title = responseBasis?.mode === 'close' ? '正式日线依据'
+      : responseBasis?.mode === 'intraday' ? '盘中报价依据' : '市场快照依据';
+    expect(screen.getByRole('region', { name: title })).toBe(panel);
+    expect(within(panel).getByText(missingBasis ? `${title}：—` : title)).toBeInTheDocument();
+    expect(panel).toHaveTextContent(text);
     if (responseBasis?.eligible === null) expect(panel).toHaveTextContent('覆盖率：—');
-    if (responseBasis?.mode === 'intraday') expect(panel).toHaveTextContent('模式：intraday');
-    if (responseBasis?.mode === 'close') expect(panel).toHaveTextContent('模式：close');
+    if (responseBasis?.mode === 'intraday') expect(panel).toHaveTextContent('模式：盘中');
+    if (responseBasis?.mode === 'close') expect(panel).toHaveTextContent('模式：收盘');
     if (responseBasis) expect(panel).toHaveTextContent('统计口径：沪深股票口径');
     if (missingBasis) {
       expect(panel).toHaveTextContent('无市场快照证据');
       expect(panel).toHaveTextContent('市场快照依据：—');
       expect(panel).not.toHaveTextContent('快照编号');
+      expect(screen.queryByRole('region', { name: '当日全市场批量报价' })).not.toBeInTheDocument();
     }
     expect(!!within(panel).queryByText('部分批')).toBe(partial);
     expect(!!within(panel).queryByText('旧批')).toBe(old);
@@ -85,6 +128,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     server.use(http.get('/api/v1/market/sector-flows', () => HttpResponse.json({ kind: 'industry', taxonomy: value, trade_date: null, items: [], sources: [], data_status: value, data_as_of: null, gaps: [{ key: 'sector_flows', reason: value, message: '合成未知板块' }] })));
     mount(path, { ...base, session: value, regime: value, data_status: value, basis: { ...basis, mode: value }, gaps: [{ key: 'market.breadth', reason: value, message: '合成未知原因' }] });
     const panel = await screen.findByTestId('market-basis');
+    expect(screen.getByRole('region', { name: '市场快照依据' })).toBe(panel);
     expect(panel).toHaveTextContent('模式：未知');
     expect(screen.getByTestId('regime-panel')).toHaveTextContent('市场状态 未知');
     expect(screen.getByTestId('market-gap-note')).toHaveTextContent('未知（合成未知原因）');
@@ -120,28 +164,51 @@ describe.each(paths)('%s 共用市场展示', (path) => {
 
   it.each(['intraday', 'close'] as const)('%s 分开展示沪深主口径和沪深京观察', async (mode) => {
     const close = mode === 'close';
+    const observationData = close ? fullObservation : { ...fullObservation, data_as_of: '2026-11-02T14:31:02+08:00' };
     mount(path, {
       ...base,
+      session: close ? 'closed' : 'afternoon',
       basis: close
-        ? { ...basis, mode, eligible: 5, observed: 1, trading: 1, suspended: 1, missing: 3 }
+        ? { ...basis, mode, eligible: 5222, observed: 17, trading: 1, suspended: 1, missing: 5204 }
         : { ...basis, mode, eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 },
-      breadth: { ...base.breadth!, up: 0, down: 1, flat: 0 },
-      intraday_observation: fullObservation,
+      breadth: { ...base.breadth!, up: 0, down: 1, flat: 0, up_ratio: '0.0000', down_ratio: '1.0000' },
+      intraday_observation: observationData,
     });
     const observation = await screen.findByTestId('market-intraday-observation');
+    expect(screen.getByRole('region', { name: '当日全市场批量报价' })).toBe(observation);
+    expect(within(observation).getByText('当日全市场批量报价')).toBeVisible();
     expect(observation).toHaveTextContent('沪深京股票口径');
-    expect(observation.querySelector('time')).toHaveAttribute('datetime', fullObservation.data_as_of);
+    expect(observation.querySelector('time')).toHaveAttribute('datetime', observationData.data_as_of);
     expect(observation).toHaveTextContent('已观察 5575 / 5577 家 · 成交 5567 · 停牌 —');
     expect(observation).toHaveTextContent('上涨 2790 · 平盘 0 · 下跌 2777');
     expect(observation).toHaveTextContent('涨停 — · 跌停 —');
     const main = screen.getByTestId('market-basis');
     expect(main).toHaveTextContent('沪深股票口径');
+    expect(main).toHaveTextContent('资格池家数：5222');
     if (close) {
-      expect(main).toHaveTextContent('收盘已核实比例（含停牌）：40.0%');
-      expect(screen.getByTestId('breadth-panel')).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+      expect(screen.getByRole('region', { name: '正式日线依据' })).toBe(main);
+      expect(main).toHaveTextContent('已观察家数：17');
+      expect(main).toHaveTextContent('收盘已核实比例（含停牌）：0.3%');
+      const breadth = screen.getByRole('region', { name: '正式日线涨跌分布' });
+      expect(breadth).toHaveTextContent(/正式日线涨跌分布.*上涨\s*0/);
+      expect(breadth).toHaveTextContent('按 1 家计算');
     } else {
+      expect(screen.getByRole('region', { name: '盘中报价依据' })).toBe(main);
+      expect(screen.getByRole('region', { name: '盘中涨跌分布' })).toBeVisible();
       expect(main).toHaveTextContent('盘中观察覆盖率：99.96%');
     }
+  });
+
+  it('缺来源的旧收盘快照保留日期和计数', async () => {
+    mount(path, { ...base, basis: { ...basis, mode: 'close', observed_date: '2026-10-30', source: null } });
+    const main = await screen.findByRole('region', { name: '市场快照依据' });
+    expect(main).toHaveTextContent('旧批');
+    expect(main).toHaveTextContent('观察日期：2026-10-30');
+    expect(main).toHaveTextContent('已观察家数：3');
+    expect(main).toHaveTextContent('资格池家数：3');
+    expect(main).toHaveTextContent('来源：—');
+    expect(screen.getByRole('region', { name: '涨跌分布' })).toBeVisible();
+    expect(screen.queryByRole('region', { name: /正式日线|全市场批量报价/ })).not.toBeInTheDocument();
   });
 
   it('主盘中口径和观察范围一致时只显示一组', async () => {
@@ -245,6 +312,117 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(gap.querySelector('[data-reason="no_source"]')).not.toBeNull();
   });
 
+  it('初始指数名单为空时显示独立空态，且不请求指数图', async () => {
+    const requested = trackIndexBars();
+    const { client, container } = mount(path, base);
+
+    expect(await screen.findByTestId('index-strip-empty')).toHaveTextContent('当前没有指数名单');
+    expect(screen.queryByRole('list', { name: '主要指数' })).not.toBeInTheDocument();
+    expect(container.querySelector('.chart-caption')).toBeNull();
+    expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
+    await client.refetchQueries({ queryKey: ['bars'], type: 'active' });
+    expect(requested).toEqual([]);
+  });
+
+  it.each([
+    { label: '改选新名单第一项', nextIndices: [indexGamma, indexAlpha] },
+    { label: '新名单为空时卸掉旧图', nextIndices: [] },
+  ])('所选指数被移除后$label', async ({ nextIndices }) => {
+    const requested = trackIndexBars();
+    const { client, container } = mount(path, { ...base, indices: [indexAlpha, indexBeta] });
+    await screen.findByTestId('minute-bars');
+    await userEvent.click(within(screen.getByRole('list', { name: '主要指数' })).getByText(indexBeta.name));
+    await screen.findByTestId('minute-bars');
+    expect(requested).toEqual([indexAlpha.security_code, indexBeta.security_code]);
+    expect(container.querySelector('.chart-caption')).toHaveTextContent(indexBeta.name);
+    const requestCountBeforeRefresh = requested.length;
+
+    let finishResponse!: () => void;
+    const pendingResponse = new Promise<void>((resolve) => { finishResponse = resolve; });
+    server.use(http.get('/api/v1/market/overview', async () => {
+      await pendingResponse;
+      return HttpResponse.json({ ...base, indices: nextIndices });
+    }));
+    const refreshed = client.invalidateQueries({ queryKey: mk.overview });
+    try {
+      await waitFor(() => expect(client.getQueryState(mk.overview)?.fetchStatus).toBe('fetching'));
+      expect(container.querySelector('.chart-caption')).toHaveTextContent(indexBeta.name);
+      expect(screen.getByTestId('index-chart')).toBeInTheDocument();
+    } finally {
+      finishResponse();
+      await refreshed;
+    }
+
+    if (nextIndices.length) {
+      const strip = await screen.findByRole('list', { name: '主要指数' });
+      const remainingName = await within(strip).findByText(indexGamma.name);
+      expect(remainingName.closest('[role="listitem"]')).toHaveAttribute('aria-pressed', 'true');
+      expect(container.querySelector('.chart-caption')).toHaveTextContent(indexGamma.name);
+      await screen.findByTestId('minute-bars');
+      expect(requested.slice(requestCountBeforeRefresh)).toEqual([indexGamma.security_code]);
+    } else {
+      expect(await screen.findByTestId('index-strip-empty')).toHaveTextContent('当前没有指数名单');
+      expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
+      expect(container.querySelector('.chart-caption')).toBeNull();
+      expect(requested.slice(requestCountBeforeRefresh)).toEqual([]);
+    }
+    expect(screen.queryByText(indexBeta.security_code)).not.toBeInTheDocument();
+    await client.refetchQueries({ queryKey: ['bars', indexBeta.security_code], type: 'active' });
+    expect(requested.slice(requestCountBeforeRefresh)).not.toContain(indexBeta.security_code);
+  });
+
+  it('有名单但报价为空时保留卡片和占位，只按对应代码展示来源缺口', async () => {
+    trackIndexBars();
+    mount(path, {
+      ...base,
+      indices: [indexBeta],
+      data_status: 'unavailable',
+      data_as_of: null,
+      gaps: [{ ...betaSourceGap, key: 'market.indices' }],
+    });
+    const card = await screen.findByRole('listitem');
+    expect(within(card).getByText(indexBeta.name)).toBeInTheDocument();
+    expect(within(card).getByText(indexBeta.security_code)).toBeInTheDocument();
+    expect(within(card).getAllByText('—')).toHaveLength(2);
+    expect(within(card).getByText('成交 —')).toBeInTheDocument();
+    expect(within(card).getByText('无行情时点')).toBeInTheDocument();
+    expect(card).not.toHaveTextContent(/\d{2}:\d{2}|行情来源缺口/);
+  });
+
+  it('旧批仍显示指数上一收盘时点，按北京时间换算', async () => {
+    trackIndexBars();
+    const t = '2026-10-30T07:00:00Z';
+    mount(path, {
+      ...base, indices: [{ ...indexAlpha, t }], data_status: 'stale', data_as_of: t,
+      basis: { ...basis, observed_date: '2026-10-30', mode: 'close' },
+    });
+    const card = await screen.findByRole('listitem');
+    expect(within(card).getByTitle('2026-10-30 15:00')).toHaveTextContent('行情时点 15:00');
+    expect(card).not.toHaveTextContent('无行情时点');
+  });
+
+  it('部分缺失时按卡独立显示时点和来源缺口', async () => {
+    trackIndexBars();
+    mount(path, {
+      ...base, indices: [{ ...indexAlpha, amount: null }, indexBeta], data_status: 'partial',
+      gaps: [
+        { key: `market.indices.${indexAlpha.security_code}`, reason: 'no_source', message: '合成：缺少虚构成交额来源' },
+        betaSourceGap,
+      ],
+    });
+    const strip = await screen.findByRole('list', { name: '主要指数' });
+    const [alpha, beta] = within(strip).getAllByRole('listitem');
+    expect(alpha).toHaveTextContent(indexAlpha.name);
+    expect(beta).toHaveTextContent(indexBeta.name);
+    expect(within(alpha).getByTitle('2026-11-02 09:42')).toHaveTextContent('行情时点 09:42');
+    expect(alpha).toHaveTextContent('行情来源缺口：无数据源（合成：缺少虚构成交额来源）');
+    expect(alpha).not.toHaveTextContent('无行情时点');
+    expect(alpha).not.toHaveTextContent(betaSourceGap.message);
+    expect(within(beta).getByText('无行情时点')).toBeInTheDocument();
+    expect(beta).toHaveTextContent(`行情来源缺口：你的数据证书不可用（${betaSourceGap.message}）`);
+    expect(beta).not.toHaveTextContent(/09:42|缺少虚构成交额来源/);
+  });
+
   it('稀疏 1m 原样传图，不插值或补零', async () => {
     const bars: Bar[] = ['09:31', '09:33'].map((t) => ({ t: `2026-11-02T${t}:00+08:00`, open: '10', high: '11', low: '9', close: '10', pre_close: null, volume: '1', amount: '10', avg_price: null, is_final: true }));
     server.use(http.get('/api/v1/securities/:code/bars', () => HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq: '1m', adjust: 'none', items: bars, pre_close: null, next_before: null, adjust_as_of: null, data_status: 'partial', data_as_of: bars[0].t, gaps: [{ key: 'bars', reason: '__proto__', message: '合成：缺 09:32' }] })));
@@ -273,4 +451,23 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(screen.getByTestId('chart-gap-note')).toHaveTextContent('合成：缺少 1m');
     expect(requested).toEqual(['1m', 'd']);
   });
+});
+
+it('切回市场概览时复核已经过期的交易时段', async () => {
+  const { client } = mount('/market', { ...base, session: 'lunch_break' });
+  await screen.findByText('午间休市');
+  server.use(http.get('/api/v1/market/overview', () => HttpResponse.json({ ...base, session: 'closed' })));
+
+  await client.invalidateQueries({ queryKey: mk.overview, refetchType: 'none' });
+  const visibility = vi.spyOn(document, 'visibilityState', 'get');
+  try {
+    visibility.mockReturnValue('hidden');
+    window.dispatchEvent(new Event('visibilitychange'));
+    expect(screen.getByText('午间休市')).toBeInTheDocument();
+    visibility.mockReturnValue('visible');
+    window.dispatchEvent(new Event('visibilitychange'));
+    expect(await screen.findByText('已收盘')).toBeInTheDocument();
+  } finally {
+    visibility.mockRestore();
+  }
 });

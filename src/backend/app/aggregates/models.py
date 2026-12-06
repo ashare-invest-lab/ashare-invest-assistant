@@ -120,10 +120,19 @@ class TerminalRow(Model):
     data_as_of: dt.datetime | None
 
 
+class PostCloseVolumeRatio(Model):
+    value: str
+    source: Literal["mairui"]
+    as_of: AwareDatetime
+
+
 class TView(Model):
     vwap: str | None
     dev_pct: str | None
     volume_ratio: str | None
+    post_close_reference: PostCloseVolumeRatio | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     base_qty: str | None
     sellable_qty: str | None
     # §3.7③：阈值未验证时缺省（不输出该键），而非 null。
@@ -171,6 +180,8 @@ class MarketBasis(Model):
     suspended: MarketCount | None = None
     missing: MarketCount | None = None
     source: str | None = None
+    bj_priced: MarketCount | None = Field(default=None, exclude_if=lambda v: v is None)
+    bj_complete: MarketCount | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def validate_counts(self) -> MarketBasis:
@@ -233,6 +244,9 @@ class Account(Model):
 
     basis: MarketBasis | None = None
     account_id: uuid.UUID
+    post_close_snapshot_holdings: int | None = Field(
+        default=None, ge=0, exclude_if=lambda v: v is None
+    )
     total_assets: str | None
     cash_available: str | None
     cash_available_basis: (

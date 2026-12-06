@@ -32,9 +32,18 @@ def main(argv: list[str] | None = None) -> int:
              "上游单次行数上限未验证，长页请先单股单页核对。",
     )
     parser.add_argument("--apply", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--recheck-settled-empty", action="store_true",
+                      help="仅单日。复查先前已结算为空、后来有同证盘后成交回执的实际缺口。")
+    mode.add_argument("--recheck-settled-503", action="store_true",
+                      help="仅单股单日、单笔。为已结算且完成停闩维护的 HTTP 503 登记一次新意图。")
     args = parser.parse_args(argv)
     try:
-        batch = MultidayBatch(args.tag, args.max_calls, args.page_days)
+        batch = MultidayBatch(
+            args.tag, args.max_calls, args.page_days,
+            recheck_settled_empty=args.recheck_settled_empty,
+            recheck_settled_503=args.recheck_settled_503,
+        )
         codes = [
             line.strip()
             for line in args.codes_file.read_text(encoding="utf-8").splitlines()

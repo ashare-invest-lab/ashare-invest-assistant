@@ -1,7 +1,10 @@
+import { Blob as NodeBlob, File as NodeFile } from 'node:buffer';
+import { createHash, webcrypto } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { LocalHistory } from './LocalHistory';
-import { findCode, parsePrices, readFile, startDay } from './localPrices';
+import { findCode, parseHistoryPrices, parsePrices, readFile, startDay } from './localPrices';
 
 const old = [0, 700, 900, 600, 750];
 const last = [1, 701, 910, 610, 780];
@@ -11,7 +14,16 @@ const fixture = {
   dates: ['2026-12-01', '2026-12-02'],
   symbols: { '999991.SH': [old], '999992.SZ': [old, last] },
 };
-afterEach(cleanup);
+const indexFixture = {
+  schema: 'tdx-index-price-v1', usage: 'historical_reference_only',
+  source: 'tdx_local', unit: 'points', code: '000300.SH',
+  source_sha256: '2'.repeat(64), calendar_sha256: '3'.repeat(64),
+  registered_at: '2026-12-05T12:34:56Z',
+  dates: ['2026-12-03', '2026-12-04'],
+  bars: [[0, 123400, 123800, 123300, 123456]],
+};
+
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe('本机历史行情', () => {
   it('仅离线页能用完整日期链接选择包内交易日', () => {
@@ -30,6 +42,17 @@ describe('本机历史行情', () => {
   };
   const v2 = { ...fixture, schema: 'tdx-price-v2', bj: origin,
     symbols: { ...fixture.symbols, '920999.BJ': [last] } };
+  it('分交易日统计包内有价证券，名单内缺价不计入北交所', () => {
+    const files = { ...origin.files, '920998.BJ': { sha256: hash, days: [0, 1] } };
+    render(<LocalHistory initialBook={parsePrices({ ...v2, bj: { ...origin, files } })} />);
+    const section = screen.getByRole('region', { name: '所选交易日的本地参考' });
+    expect(section.textContent).toContain('2026-12-02 包内有价 2 只');
+    expect(section.textContent).toContain('沪市 0 只深市 1 只北交所 1 只');
+    fireEvent.click(screen.getByText('上一日'));
+    expect(section.textContent).toContain('2026-12-01 包内有价 2 只');
+    expect(section.textContent).toContain('沪市 1 只深市 1 只北交所 0 只');
+    expect(section.textContent).toContain('无法计算上市池覆盖率');
+  });
   it('北交所只读名单内原价，同号跨市场要求后缀', () => {
     const book = parsePrices(v2);
     expect(findCode(book, '920999')).toBe('920999.BJ');
@@ -107,5 +130,43 @@ describe('本机历史行情', () => {
     fireEvent.change(screen.getByLabelText('打开本机价格包'), { target: { files: [file] } });
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.queryByText('开盘（元）')).toBeNull();
+  });
+  it('指数包只接受独立来源口径和校验值，股票读取器继续拒收指数', () => {
+    expect(() => parsePrices(indexFixture)).toThrow();
+    for (const code of ['000300.SH', '399300.SZ']) {
+      expect(() => parsePrices({ ...fixture, symbols: { [code]: [old] } })).toThrow();
+    }
+    for (const change of [
+      { unit: 'yuan' }, { code: '399300.SZ' }, { source: 'mairui' }, { licence: 'synthetic' },
+      { source_sha256: '0'.repeat(64) }, { calendar_sha256: 'bad' },
+      { registered_at: '2026-11-31T12:34:56Z' }, { registered_at: '2026-12-02T12:34:56Z' },
+      { bars: [] }, { bars: [indexFixture.bars[0], indexFixture.bars[0]] },
+      { bars: [[0, 123400, 123800, 123300, 123456, 1000]] },
+    ]) expect(() => parseHistoryPrices({ ...indexFixture, ...change })).toThrow();
+  });
+  it('通过同一个文件选择器查看指数点位、缺日，再切回股票元价', async () => {
+    vi.stubGlobal('Blob', NodeBlob);
+    vi.stubGlobal('crypto', webcrypto);
+    render(<LocalHistory />);
+    const pick = (data: unknown) => {
+      const bytes = gzipSync(JSON.stringify(data));
+      const name = createHash('sha256').update(bytes).digest('hex') + '.json.gz';
+      fireEvent.change(screen.getByLabelText('打开本机价格包'), { target: { files: [new NodeFile([bytes], name)] } });
+    };
+    pick(indexFixture);
+    expect(await screen.findByText('本机通达信 · 沪深300')).toBeTruthy();
+    expect(screen.getByText('点位截至 2026-12-03')).toBeTruthy();
+    expect(screen.getByText('2026-12-04 缺价')).toBeTruthy();
+    expect(screen.getByText('2026-12-05 20:34:56（北京时间）')).toHaveAttribute('datetime', indexFixture.registered_at);
+    expect(screen.getByText('收盘（点）')).toBeTruthy();
+    expect(screen.getByText('1234.56')).toBeTruthy();
+    expect(screen.queryByLabelText('证券代码')).toBeNull();
+    fireEvent.click(screen.getByText('下一日'));
+    expect(screen.getByText('当日缺少有效价格')).toBeTruthy();
+    expect(screen.getAllByText('—')).toHaveLength(4);
+    pick(fixture);
+    expect(await screen.findByText('收盘（元）')).toBeTruthy();
+    expect(screen.getByLabelText('证券代码')).toHaveValue('999991.SH');
+    expect(screen.queryByText('收盘（点）')).toBeNull();
   });
 });

@@ -420,6 +420,7 @@ services:
   # 仅当需要联网拉上交所/深交所/北交所官网公开 HTTPS 名单时，用显式 profile 一次性接入 aia_egress。
   # 默认 up 与 AIA_PROFILE=dev|live 都不会启动本服务；跑完容器即删（--rm）。
   #   只经 deploy/scripts/master-bootstrap.sh --run --confirm-network-fetch 启动（保留 --check / flock / CI 拒绝）。
+  #   日常官方名录沿同脚本的 --deliver-rosters --confirm-network-fetch，默认不启动。
   #   重建检索词条时由脚本把 --rebuild-search-terms 附在本 command 之后；默认 command 不含该开关。
   # CI 出网白名单（scripts/ci/check_compose_networks.py）仅 ingest 与本 opt-in 服务。
   master-bootstrap:

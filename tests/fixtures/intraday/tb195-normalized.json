@@ -62,12 +62,12 @@
       "confirmed_zero": {"overrides": {"volume": "0", "amount": "0"}, "emit": true, "gaps": []},
       "volume_unverified": {
         "overrides": {"volume": null},
-        "emit": false,
+        "emit": true,
         "gaps": [{"key": "bars.volume", "reason": "no_source", "message": "合成样例缺少可验证的分钟成交量。"}]
       },
       "amount_unverified": {
         "overrides": {"amount": null},
-        "emit": false,
+        "emit": true,
         "gaps": [{"key": "bars.amount", "reason": "no_source", "message": "合成样例缺少可验证的分钟成交额。"}]
       }
     }

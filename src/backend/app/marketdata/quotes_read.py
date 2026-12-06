@@ -32,6 +32,7 @@ class QuoteItem(Shape):
     t: str | None = None
     closing_snapshot_at: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
     formal_close_at: dt.datetime | None = Field(default=None, exclude=True)
+    post_close_snapshot: bool = Field(default=False, exclude=True)
     data_status: DataStatus
     data_as_of: str | None = None
     gaps: list[Gap]
@@ -308,6 +309,7 @@ def read_quotes(
             item.data_status = DataStatus.STALE if expired or post_close else DataStatus.FRESH
             item.gaps = []
             if post_close:
+                item.post_close_snapshot = True
                 observed: dt.datetime = realtime_row.ts.astimezone(BEIJING)
                 if receipt is not None and observed.time() >= MARKET_CLOSE:
                     item.closing_snapshot_at = observed
@@ -331,13 +333,8 @@ def read_quotes(
             item.data_as_of = item.t
             item.volume = None if row.volume is None else format(row.volume, "f")
             item.amount = None if row.amount is None else format(row.amount, "f")
-            # Cross-day backfills do not prove a close fetched on its own session.
-            item.data_status = (
-                DataStatus.FRESH
-                if row.trade_date == fresh_day
-                and row.fetched_at.astimezone(BEIJING).date() == row.trade_date
-                else DataStatus.STALE
-            )
+            # Eligibility already checks fetched_at. Freshness uses the market session.
+            item.data_status = DataStatus.FRESH if row.trade_date == fresh_day else DataStatus.STALE
             item.gaps = []
             if expired and not post_close:
                 item.gaps.append(Gap(

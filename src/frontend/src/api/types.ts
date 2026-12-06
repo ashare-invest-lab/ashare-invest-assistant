@@ -491,6 +491,8 @@ export interface BarsResponse extends DataStatusBlock {
 }
 export interface TerminalAccount {
   account_id: Uuid;
+  /** 账户完整持仓估值中实际采用盘后快照的数量。缺项表示未核实或旧响应。 */
+  post_close_snapshot_holdings?: number | null;
   total_assets: Decimal | null;
   cash_available: Decimal | null;
   cash_available_basis?: 'broker_available' | 'snapshot_balance' | 'trade_balance' | null;
@@ -573,6 +575,8 @@ export interface MarketBasis {
   snapshot_id: Uuid | null; observed_date: DateStr | null; mode: 'intraday' | 'close' | null; scope: string;
   eligible: number | null; observed: number | null; trading: number | null; suspended: number | null; missing: number | null;
   source: string | null;
+  bj_priced?: number | null;
+  bj_complete?: number | null;
 }
 export interface MarketBreadth {
   up: number | null;
@@ -615,6 +619,7 @@ export interface TView {
   vwap: Decimal | null;
   dev_pct: Decimal | null;
   volume_ratio: Decimal | null;
+  post_close_reference?: { value: Decimal; source: 'mairui'; as_of: string };
   base_qty: Decimal | null;
   sellable_qty: Decimal | null;
   dev_pct_threshold?: Decimal | null;

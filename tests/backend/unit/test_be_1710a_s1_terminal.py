@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from decimal import Decimal
 
 import pytest
+from app.aggregates import service
+from app.aggregates.calendar import market_clock
 from app.db.tables.accounts import (
     accounts,
     broker_position_snapshot_items,
@@ -248,6 +250,27 @@ def api_get(rows, business_config, path):
         )
 
 
+def test_today_quote_uses_the_page_cutoff_when_reader_runs_later(rows, business_config, clock):
+    later = QUERY_AT + dt.timedelta(minutes=1)
+    clock.now = later
+    rows.conn.execute(insert(quotes_snapshot).values(
+        code=CODE, ts=QUERY_AT, fetched_at=later, price=REALTIME_PRICE,
+        source="mairui", source_licence_id=rows.licence, batch_id=uuid.uuid4(),
+    ))
+
+    def read_price(cutoff):
+        market = market_clock(rows.conn, cutoff, business_config.market_rules)
+        data = service.today(
+            rows.conn, rows.owner, rows.account, market, cutoff, interval_s=15, stale_threshold_s=30,
+        )
+        row = next(item for item in data.focus.items if item.security_code == CODE)
+        assert row.quote is not None
+        return Decimal(row.quote.price)
+
+    assert read_price(QUERY_AT) == PRIOR_PRICE
+    assert read_price(later) == REALTIME_PRICE
+
+
 def test_terminal_early_row_falls_back_to_prior_final_stale(rows, business_config):
     body = api_get(rows, business_config, "/terminal")
     row = next(row for row in body["rows"] if row["security_code"] == CODE)
@@ -309,7 +332,7 @@ def test_terminal_snapshot_wins_over_unfinalized_daily_row(
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
 
 
-@pytest.mark.parametrize("transition", ["next_session", "formal_close"])
+@pytest.mark.parametrize("transition", ["next_session", "formal_close", "nontrading_day_close"])
 def test_terminal_carries_verified_closing_observation(rows, business_config, clock, transition):
     stamp = slice1.at(DAY, "15:30") + dt.timedelta(seconds=27)
     batch = uuid.uuid4()
@@ -326,11 +349,12 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
         payload={"endpoint": "mairui.ssjy_all"},
     ))
 
-    def quote_row():
+    def quote_row(expected_count):
         body = api_get(rows, business_config, "/terminal")
+        assert body["account"]["post_close_snapshot_holdings"] == expected_count
         return next(row for row in body["rows"] if row["security_code"] == CODE)
 
-    pending = quote_row()
+    pending = quote_row(1)
     assert pending["data_status"] == "stale"
     assert pending["quote"].get("closing_snapshot_at") == pending["quote"]["t"]
     assert dt.datetime.fromisoformat(pending["quote"]["t"]) == stamp
@@ -341,17 +365,32 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
             pg_insert(trading_calendar).values(date=next_day, is_open=True).on_conflict_do_nothing()
         )
         clock.now = slice1.at(next_day, "08:00")
-        expired = quote_row()
+        expired = quote_row(1)
         assert expired["data_status"] == "stale"
         assert expired["quote"]["t"] == pending["quote"]["t"]
         assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]
     else:
         clock.now = slice1.at(DAY, "17:10")
+        if transition == "nontrading_day_close":
+            next_day = DAY + dt.timedelta(days=1)
+            rows.conn.execute(
+                pg_insert(trading_calendar).values(date=next_day, is_open=False)
+                .on_conflict_do_update(
+                    index_elements=[trading_calendar.c.date], set_={"is_open": False},
+                )
+            )
+            clock.now = slice1.at(next_day, "00:29")
         rows.conn.execute(update(daily_bars).where(
             daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
         ).values(fetched_at=clock.now))
-        formal = quote_row()
+        if transition == "nontrading_day_close":
+            visible_at = clock.now
+            clock.now -= dt.timedelta(seconds=1)
+            assert quote_row(1)["quote"] == pending["quote"]
+            clock.now = visible_at
+        formal = quote_row(0)
         assert formal["data_status"] == "fresh"
         assert Decimal(formal["quote"]["price"]) == EARLY_PRICE
         assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
+        assert formal["quote"]["formal_close_at"] == formal["quote"]["t"]
         assert "closing_snapshot_at" not in formal["quote"]

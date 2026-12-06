@@ -96,6 +96,10 @@ def isolated_pg() -> Iterator[Engine]:
         engine = create_engine(test_url)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
         try:
+            # A telemetry worker waiting on DNS can outlive DROP DATABASE's session timeout.
+            admin.execute(
+                sql.SQL("ALTER DATABASE {} SET timescaledb.telemetry_level='off'").format(database)
+            )
             command.upgrade(_migration_config(engine), "head")
             yield engine
         finally:
@@ -163,6 +167,44 @@ def test_downgrade_preserves_auction_evidence(isolated_pg: Engine) -> None:
         with isolated_pg.connect() as conn:
             assert conn.scalar(text("SELECT version_num FROM public.alembic_version")) == "0053"
             assert conn.execute(select(minute_opening_auctions)).one() == original
+
+
+def test_listed_packet_and_existing_writer_share_versions(isolated_pg: Engine) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    day = dt.date(2026, 12, 1)
+    observed = dt.datetime(2026, 12, 1, 8, tzinfo=dt.UTC)
+    raw = {"o": 11, "h": 12, "l": 10, "c": "11.5", "v": 37, "a": 426}
+    rows = [raw | {"t": "2026120109" + slot} for slot in ("30", "31", "32")]
+    packet = parse_today(CODE, day, rows).bars
+    barrier = Barrier(2)
+    other = uuid.UUID(int=7)
+    with isolated_pg.begin() as conn:
+        for owner, licence in ((USER, LICENCE), (uuid.UUID(int=8), other)):
+            conn.execute(insert(users).values(id=owner, username=f"packet_{owner.int}",
+                         password_hash="unused", role="user", status="approved"))
+            conn.execute(insert(user_data_licences).values(
+                id=licence, user_id=owner, status="active", tier="free", seal_key_version=1,
+                ciphertext=b"", licence_hmac=licence.bytes))
+
+    def write(bulk: bool) -> int:
+        with isolated_pg.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL lock_timeout='5s'")
+            barrier.wait(timeout=5)
+            return _write_bars(conn, packet if bulk else list(reversed(packet)),
+                               licence_id=LICENCE, fetched_at=observed, bulk_new=bulk)
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(write, (True, False))) == [0, 3]
+    changed = parse_today(CODE, day, [rows[2] | {"c": "11.75"}, raw | {"t": "202612010933"}]).bars
+    with isolated_pg.begin() as conn:
+        assert _write_bars(conn, changed, licence_id=LICENCE, fetched_at=observed, bulk_new=True) == 2
+        assert _write_bars(conn, packet, licence_id=LICENCE, fetched_at=observed, bulk_new=True) == 0
+        assert sorted(conn.scalars(select(minute_bars.c.revision))) == [0, 0, 0, 1]
+        assert list(conn.scalars(select(minute_opening_auctions.c.revision))) == [0]
+        assert _write_bars(conn, packet, licence_id=other, fetched_at=observed,
+                           bulk_new=True) == 3
 
 
 def test_writes_owned_minute_bars_and_preserves_revisions(isolated_pg: Engine) -> None:

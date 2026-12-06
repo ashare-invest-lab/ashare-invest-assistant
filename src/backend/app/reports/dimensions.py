@@ -25,9 +25,19 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
+from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.replay.baseline import VERSION
+from app.reports.close_limits import LimitObservation
+from app.reports.index_regime import FEATURE as INDEX_REGIME
+from app.reports.index_regime import IndexRegime
 from app.reports.models import DailyDimensionAnalysis
-from app.schemas.enums import DataProvider, EpistemicType, GapReason, MarketRegime
+from app.schemas.enums import (
+    DataProvider,
+    EpistemicType,
+    GapReason,
+    MarketRegime,
+    ReportPeriod,
+)
 from app.signals.models import Evidence
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -46,6 +56,15 @@ GROUPS = {
     "sentiment": ("f.limit_up_count_20d", "f.is_limit_up_close", "f.is_limit_down_close"),
     "sector_market": ("f.sw_l1", "f.market_regime_idx", "f.market_regime", "f.ind_rs20"),
     "news": ("f.ann_risk_count_10d",),
+}
+#: 0300 数据口径裁定（0952，2026-12-04 09:54 MST）：基本面位置另列最近两期已公告的归母净利润原值。
+PROFIT_KEY = "financials.net_profit"
+PROFIT_PERIODS = 2
+_REPORT_PERIOD_LABELS = {
+    ReportPeriod.Q1: "一季报",
+    ReportPeriod.H1: "半年报",
+    ReportPeriod.Q3: "三季报",
+    ReportPeriod.FY: "年报",
 }
 
 
@@ -84,7 +103,7 @@ def _daily_amount_basis(
     amount: Decimal,
 ) -> tuple[bool, dict[str, str]]:
     """Bind an owned frame observation to its normalized source row at generation."""
-    from app.marketdata.daily_snapshot import active_licence_id
+    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
 
     bar = daily_bars.c
     active = active_licence_id(conn, owner, now)
@@ -110,12 +129,20 @@ def _daily_amount_basis(
     if source != "mairui":
         return source == "fake", {}
     # This identifies the normalized observation used for display (daily-bars-source §1).
-    return True, {
+    basis = {
         "source": source,
         "field": "market.daily_bars.amount",
         "trade_date": day.isoformat(),
         "first_seen_at": seen.isoformat(),
     }
+    if active is not None and amount.is_finite() and amount >= 0:
+        cutoff = report_bar_cutoff(day, now)
+        scope = load_amount_unit(cutoff)
+        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen, as_of=cutoff)
+        if proof is not None:
+            basis.update(proof.unit.basis())
+            basis["receipt_completed_at"] = proof.completed_at.isoformat()
+    return True, basis
 
 
 def load_inputs(
@@ -214,6 +241,7 @@ def load_inputs(
         frame_error = True
     return {
         "cutoff": cutoff,
+        "owner": owner,
         "suspended_today": suspended_today,
         "registry": registry,
         "raw": raw,
@@ -273,8 +301,14 @@ def scalar(
     conn: Connection, data: dict[str, Any], key: str
 ) -> tuple[Any, str | None, dt.datetime | None, list[dict[str, str]], dict[str, Any]]:
     cutoff, day, registry = data["cutoff"], data["day"], data["registry"]
-    # Neither accepted snapshot supplies verifiable daily price-limit evidence.
-    # A scalar, its self-declared basis and catalog metadata cannot establish it.
+    # Only the archive builder supplies these observations, never a self-declared scalar.
+    observation = data.get("limit_facts", {}).get(key)
+    if observation is not None:
+        gaps = [missing(key, observation.message)] if observation.message else []
+        return (
+            observation.value, "count" if key == "f.limit_up_count_20d" else "bool",
+            observation.cutoff if observation.value is not None else None, gaps, observation.basis,
+        )
     if key == "f.limit_up_count_20d":
         issue = "近20个交易日的有效日线和逐日涨停价尚未核实，无法统计收盘涨停次数"
         return None, None, None, [missing(key, issue)], {}
@@ -327,14 +361,86 @@ def scalar(
     return value, row["unit"], at, gaps, basis
 
 
+def reported_profits(
+    conn: Connection, data: dict[str, Any], code: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dt.datetime], list[dict[str, str]]]:
+    """List the owner's latest announced parent net profits as raw values.
+
+    Each value keeps its own report period, unit, disclosure and availability, and the cutoff
+    shared by the set is named next to them. The source states no issuer, accounting basis or
+    restatement evidence, so the values are listed apart and never compared here; the
+    year-on-year feature keeps its own gap. A failure of this listing leaves the rest of the
+    dimension untouched.
+    """
+    owner = data.get("owner")
+    if owner is None:
+        return [], [], [], []
+    from app.marketdata import owned_readers
+
+    try:
+        with conn.begin_nested():
+            read = owned_readers.read_financials(
+                conn,
+                owned_readers.ReadScope.for_owner(conn, owner, data["now"]),
+                (code,),
+                as_of=data["cutoff"],
+                window=owned_readers.FinancialWindow(limit=PROFIT_PERIODS),
+            )
+    except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError, AppError):
+        return [], [], [], [missing(PROFIT_KEY, "financial_versions_unreadable", "upstream_error")]
+    facts, proof, stamps = [], [], []
+    for item in read[code].items:
+        if item.net_profit is None or item.evidence is None or item.announce_date is None:
+            continue
+        period = item.period_end.isoformat()
+        available = item.evidence.available_at
+        identifier = code + ":financials:" + period
+        proof.append(
+            Evidence(
+                id=identifier,
+                key=f"financials.{period}.net_profit",
+                value=str(item.net_profit),
+                unit="yuan",
+                provider=DataProvider.MAIRUI,
+                endpoint=None,  # the formal GET names no endpoint template either
+                data_as_of=available,
+                fetched_at=item.evidence.first_seen_at,
+                epistemic_type=EpistemicType.FACT,
+            ).model_dump(mode="json")
+        )
+        facts.append(
+            {
+                "text": (
+                    f"归母净利润（年初至报告期末累计）：{_REPORT_PERIOD_LABELS[item.report_period]}"
+                    f" {period} = {item.net_profit} 元；公告 {item.announce_date.isoformat()}"
+                    f"，可用 {available.isoformat()}；集合截点 {data['cutoff'].isoformat()}"
+                ),
+                "expr": None,
+                "evidence_ids": [identifier],
+            }
+        )
+        stamps.append(available)
+    return facts, proof, stamps, []
+
+
 def collect(
-    conn: Connection, data: dict[str, Any], dimension: str
+    conn: Connection, data: dict[str, Any], dimension: str,
+    *, index_signal: IndexRegime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     code, day = data["code"], data["day"]
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
     for key in GROUPS[dimension]:
         basis: dict[str, Any] = {}
-        if key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
+        unit: str | None
+        amount_verified = False
+        index_proof = None
+        if key == INDEX_REGIME and index_signal is not None:
+            value, unit, at = index_signal.value, "enum", index_signal.available_at
+            basis = index_signal.basis()
+            local_gaps = [missing(key, index_signal.gap)] if index_signal.gap else []
+            if value is not None:
+                index_proof = index_signal.evidence(code + ":dimension")
+        elif key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
             if data["frame_error"]:
                 raise ValueError("daily_frame_invalid")
             frame = data["frame"]
@@ -352,30 +458,37 @@ def collect(
                 basis = data["amount_basis"]
                 unit = data["raw"]["amount_unit"]
                 at = instant(basis["first_seen_at"])
-            # F19's observation identifies the amount, but carries no endpoint-,
-            # market- and version-scoped verification of the upstream unit.
-            if key != "f.rsi14" and value is not None:
+            amount_verified = key == "f.amount" and "unit_verified_at" in basis
+            if amount_verified:
+                unit = "CNY"
+            if key != "f.rsi14" and value is not None and not amount_verified:
                 local_gaps.append(missing(key, "documented_unit_scope_pending_live_verification"))
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
-        identifier = code + ":dimension:" + key
-        # Null evidence describes a SYSTEM missing-source assessment, not a fake quote.
-        assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
-        evidence.append(
-            Evidence(
-                id=identifier,
+        limit_verified = value is not None and key in data.get("limit_facts", {})
+        if index_proof is None:
+            # Null evidence describes a missing-source assessment.
+            assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
+            proof = Evidence(
+                id=code + ":dimension:" + key,
                 key=key,
                 value=None if value is None else str(value),
                 unit=unit,
-                provider=DataProvider.SYSTEM,
-                endpoint="reports:cached-facts:" + code,
+                provider=DataProvider.MAIRUI if amount_verified else DataProvider.SYSTEM,
+                endpoint=(
+                    "reports:verified-close-limits:" if limit_verified else "reports:cached-facts:"
+                ) + code,
                 data_as_of=at or assessment,
                 fetched_at=at or assessment,
-                epistemic_type=EpistemicType.ESTIMATE
-                if value is not None
-                else EpistemicType.HYPOTHESIS,
-            ).model_dump(mode="json")
-        )
+                epistemic_type=(
+                    EpistemicType.FACT if amount_verified or limit_verified else
+                    EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
+                ),
+            )
+        else:
+            proof = index_proof
+        identifier = proof.id
+        evidence.append(proof.model_dump(mode="json"))
         refs.append(
             {
                 "feature_key": key,
@@ -384,9 +497,10 @@ def collect(
             }
         )
         if value is not None:
-            facts.append(
-                {"text": key + " = " + str(value), "expr": None, "evidence_ids": [identifier]}
-            )
+            reading = key + " = " + str(value)
+            if index_proof is not None and index_signal is not None:
+                reading = index_signal.text
+            facts.append({"text": reading, "expr": None, "evidence_ids": [identifier]})
             if at is not None:
                 stamps.append(at)
         gaps.extend(local_gaps)
@@ -426,6 +540,12 @@ def collect(
                 }
             )
             stamps.append(max(published, first_seen))
+    if dimension == "fundamental":
+        listed, listed_proof, listed_at, local_gaps = reported_profits(conn, data, code)
+        evidence.extend(listed_proof)
+        facts.extend(listed)
+        stamps.extend(listed_at)
+        gaps.extend(local_gaps)
     result = DailyDimensionAnalysis.model_validate(
         {
             "dimension": dimension,
@@ -465,6 +585,9 @@ def build_with_suspension(
     code: str,
     day: dt.date,
     now: dt.datetime,
+    *,
+    index_signal: IndexRegime | None = None,
+    limit_facts: dict[str, LimitObservation] | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -486,6 +609,7 @@ def build_with_suspension(
             "code": code,
             "day": day,
             "now": now,
+            "owner": owner,
             "cutoff": min(now, dt.datetime.combine(day, dt.time.max, BEIJING)),
             "registry": registry,
             "frame_error": True,
@@ -494,11 +618,12 @@ def build_with_suspension(
             "cached": None,
             "sources": [],
         }
+    data["limit_facts"] = limit_facts or {}
     dimensions, evidence, bases = [], [], {}
     for dimension in GROUPS:
         try:
             with conn.begin_nested():
-                result, proof, basis = collect(conn, data, dimension)
+                result, proof, basis = collect(conn, data, dimension, index_signal=index_signal)
         except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
             result = {
                 "dimension": dimension,

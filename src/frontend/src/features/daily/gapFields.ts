@@ -1,0 +1,55 @@
+import { DIMENSION } from '../../i18n/labels';
+import { labelOf } from '../../lib/explanations';
+
+export const UNIT_PENDING = 'documented_unit_scope_pending_live_verification';
+export const AMOUNT = 'f.amount';
+
+// Match archived keys from reports/dimensions.py, independently of which values were available.
+export const GAP_FIELD = {
+  'f.close_qfq': '前复权收盘价',
+  'f.high_qfq': '前复权最高价',
+  'f.low_qfq': '前复权最低价',
+  'f.rsi14': '14日相对强弱指标（RSI）',
+  [AMOUNT]: '成交额',
+  'f.main_net_20d': '近20个交易日主力资金净流入额',
+  'f.np_yoy_latest': '最新一期归母净利润同比',
+  'f.pe_ttm_pit': '市盈率（近12个月）',
+  'f.roe_ttm_pit': '净资产收益率（近12个月）',
+  'f.ocf_to_np_ttm_pit': '经营现金流净额与归母净利润之比（近12个月）',
+  'f.debt_ratio_pit': '资产负债率',
+  'f.pb_pit': '市净率',
+  'financials.net_profit': '归母净利润（年初至报告期末累计）',
+  'f.limit_up_count_20d': '近20个交易日收盘涨停次数',
+  'f.is_limit_up_close': '当日收盘是否涨停',
+  'f.is_limit_down_close': '当日收盘是否跌停',
+  'f.sw_l1': '申万一级行业',
+  'f.market_regime_idx': '大盘状态（沪深300指数）',
+  'f.market_regime': '大盘状态（指数与市场宽度）',
+  'f.ind_rs20': '所属行业近20个交易日相对强度',
+  'f.ann_risk_count_10d': '近10个交易日命中风险关键词的公告数',
+  source_snapshot: '来源快照',
+};
+const GAP_ISSUE = {
+  source_unavailable: '未取得可用数据',
+  missing_input_or_warmup: '缺少输入数据或历史数据不足',
+  unit_identity_or_frozen_producer_unverified: '单位、数据对应关系或计算规则尚未核实',
+  financial_pit_receipt_unavailable: '无法核实财务数据在当时是否可用',
+  financial_versions_unreadable: '无法读取财报版本',
+  no_current_session_value: '缺少当日数据',
+  upstream_null_reason: '上游标明该值为空',
+  source_verification_pending: '数据来源待核实',
+  upstream_marked_stale: '上游已标记数据过期',
+};
+
+export function dimensionGap(key: string, message: string, dimension?: string) {
+  const field = labelOf(GAP_FIELD, key) ?? labelOf(DIMENSION, key);
+  if (!field) return {};
+  const issue = message.replace(/^六维事实缺口：/, '');
+  let detail = labelOf(GAP_ISSUE, issue);
+  if (key === 'f.np_yoy_latest' && issue === 'source_unavailable') detail = '缺数据，暂不可比较';
+  if (dimension === 'capital' && key === AMOUNT && issue === UNIT_PENDING) detail = '归档时成交额单位待核';
+  if (issue === UNIT_PENDING && ['f.close_qfq', 'f.high_qfq', 'f.low_qfq'].includes(key)) {
+    detail = '价格单位待实测确认';
+  }
+  return { field, detail };
+}

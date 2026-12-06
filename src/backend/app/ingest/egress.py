@@ -63,6 +63,7 @@ EGRESS_DENIED_CODES = frozenset(
         "shared_pause",
         "shared_limiter_unavailable",
         "higher_priority_pending",
+        "wire_authorization_denied",
     }
 )
 ADMIT_BUDGET_S = 2.8
@@ -276,6 +277,7 @@ def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, at_wire: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -323,6 +325,8 @@ def _https_get(
             if response.status != 200:
                 return response.status, None
             raise DailyHaltError("response_too_large")
+        if on_raw_response is not None:
+            on_raw_response(payload)
         try:
             body = json.loads(
                 payload, parse_float=Decimal if decimal else float,
@@ -624,30 +628,27 @@ def _check_operator_pause() -> None:
         raise EgressDenied("shared_pause")
 
 
-def _history_yield(engine: Engine, now: dt.datetime) -> dt.datetime | None:
+def _history_yield(
+    engine: Engine, now: dt.datetime, *,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
+) -> dt.datetime | None:
     """Leave active market windows and eligible close intents to higher priorities."""
-    from app.db.tables.daily_bars import outbox
     from app.ingest.daily_bars_plan import BEIJING
-    from app.ingest.daily_bars_routine import ITEMS, routine
-    from app.ingest.daily_bars_schedule import delayed_until
-    from app.master.vendor import licence_available
+    from app.ingest.daily_bars_routine import routine_close_pending
+    from app.ingest.daily_bars_schedule import benchmark_before_report, delayed_until
     from app.reports.service import covered
 
     local = now.astimezone(BEIJING)
     with engine.connect() as conn:
-        if until := delayed_until(conn, now, "backfill", 1):
+        if (until := delayed_until(conn, now, "backfill", 1)) and (
+            benchmark_close_ready is None or not benchmark_before_report(now)
+            or not benchmark_close_ready(conn, now)
+        ):
             return until
         # The history schedule reopens before the realtime afternoon session ends.
         if dt.time(14, 57) <= local.time() < dt.time(15) and covered(conn, local.date()):
             return dt.datetime.combine(local.date(), dt.time(15), BEIJING)
-        rows = conn.execute(ITEMS.where(
-            outbox.c.trade_date == local.date(), outbox.c.batch_kind == "daily",
-            outbox.c.status.in_(("pending", "running")),
-        )).mappings()
-        if any(
-            routine(conn, row) and licence_available(conn, row["source_licence_id"], now)
-            for row in rows
-        ):
+        if routine_close_pending(conn, now):
             return now + dt.timedelta(seconds=1)
     return None
 
@@ -670,16 +671,26 @@ def mairui_get(
     query: str = "",
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
+    wire_allowed: Callable[[], bool] | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
+    on_pre_send_refusal: Callable[[], None] | None = None,
+    on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
+    benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
 
     An observer failure is isolated from settlement. A standalone caller can persist
     transport backoff so it remains visible after its in-memory core exits.
     """
+    if benchmark_close_ready is not None:
+        from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, LIST_PATH
+
+        if path not in {LIST_PATH, HISTORY_PATH.format(code=BENCHMARK)}:
+            benchmark_close_ready = None
+
     def observe_transport(phase: str, data: dict[str, object]) -> None:
         if on_transport is not None:
             try:
@@ -687,12 +698,30 @@ def mairui_get(
             except Exception:  # noqa: BLE001 - evidence failure never changes delivery
                 logging.getLogger(__name__).warning("Mairui transport observer failed")
 
+    # Keep passive evidence separate from the full observer's post-charge gate checks.
+    wire_started = False
+
+    def observe_pre_send() -> None:
+        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        if on_pre_send_refusal is not None and not wire_started:
+            try:
+                on_pre_send_refusal()
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui pre-send observer failed")
+
     def observe_response(body: object) -> None:
         if on_response is not None:
             try:
                 on_response(body)
             except Exception:  # noqa: BLE001 - observer failures must not change settlement
                 logging.getLogger(__name__).warning("Mairui response observer failed")
+
+    def observe_raw_response(raw: bytes) -> None:
+        if on_raw_response is not None:
+            try:
+                on_raw_response(raw)
+            except Exception:  # noqa: BLE001 - evidence failure never changes delivery
+                logging.getLogger(__name__).warning("Mairui raw response observer failed")
 
     if verify and verification_is_offline():
         raise EgressDenied(VERIFY_OFFLINE_REASON)
@@ -710,8 +739,10 @@ def mairui_get(
             if wait := pacing.pause(engine):
                 raise EgressDenied("shared_pause", until=wait.until)
             _check_operator_pause()
-            if priority == Priority.P2 and (until := _history_yield(engine, clock())):
-                raise EgressDenied("higher_priority_pending", until=until)
+            if priority == Priority.P2:
+                until = _history_yield(engine, clock(), benchmark_close_ready=benchmark_close_ready)
+                if until:
+                    raise EgressDenied("higher_priority_pending", until=until)
         except (SQLAlchemyError, redis.RedisError, ConfigError, AppError):
             raise EgressDenied("shared_limiter_unavailable") from None
 
@@ -733,7 +764,7 @@ def mairui_get(
         check_gates()
         check_shared_state()
     except Exception:
-        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        observe_pre_send()
         raise
     if preflight:
         preflight()
@@ -794,7 +825,7 @@ def mairui_get(
         except Exception as exc:
             raise _BeforeRequestError from exc
 
-    wire_started = False
+    authorization_refused = False
     wire_started_at: float | None = None
     try:
         limited = False
@@ -815,8 +846,15 @@ def mairui_get(
                 except Exception as exc:
                     raise _BeforeRequestError from exc
                 def at_wire() -> None:
-                    nonlocal wire_started, wire_started_at
+                    nonlocal wire_started, wire_started_at, authorization_refused
                     final_check()
+                    if wire_allowed is not None:
+                        try:
+                            if not wire_allowed():
+                                authorization_refused = True
+                                raise EgressDenied("wire_authorization_denied")
+                        except Exception as exc:
+                            raise _BeforeRequestError from exc
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
@@ -833,6 +871,9 @@ def mairui_get(
                     status_code, body = transport(
                         path, secret, query, decimal=decimal, at_wire=at_wire,
                         on_response=None if on_response is None else observe_response,
+                        on_raw_response=(
+                            None if on_raw_response is None else observe_raw_response
+                        ),
                     )
                 else:
                     at_wire()
@@ -846,7 +887,7 @@ def mairui_get(
                         observe_response(body)
             pre_send_failed = status_code == 0 and not wire_started
             if pre_send_failed:
-                observe_transport("pre_send", {"path": path, "reason": "rejected"})
+                observe_pre_send()
             signal, business_code = response_signal(status_code, body)
             if not pre_send_failed:
                 observe_transport("response", {
@@ -863,9 +904,10 @@ def mairui_get(
                 pacing.settle(
                     engine, slot,
                     stop_for=dt.timedelta(seconds=core.cfg.ip_limited_pause_s) if limited else None,
+                    authorization_refused=authorization_refused,
                 )
     except _BeforeRequestError as exc:
-        observe_transport("pre_send", {"path": path, "reason": "rejected"})
+        observe_pre_send()
         core.scheduler.release(licence_id)
         raise cast(BaseException, exc.__cause__) from None
     except ng.EgressBlocked:
@@ -874,7 +916,7 @@ def mairui_get(
     except BaseException as exc:
         # L-c: BaseException (KeyboardInterrupt / CancelledError) must complete too.
         if not wire_started:
-            observe_transport("pre_send", {"path": path, "reason": "rejected"})
+            observe_pre_send()
         elif wire_started:
             observe_transport("error", {
                 "path": path,

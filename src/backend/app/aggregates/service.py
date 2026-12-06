@@ -16,6 +16,7 @@ from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
+from app.config_files import MarketRulesConfig
 from app.db.tables.accounts import accounts
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
@@ -63,6 +64,9 @@ def market(
     clock: m.MarketClock | None = None,
     query_as_of: dt.datetime | None = None,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> m.MarketOverview | MarketOverview:
     if isinstance(conn, m.MarketClock):
         return m.MarketOverview(
@@ -79,7 +83,10 @@ def market(
         )
     if user_id is None or clock is None or query_as_of is None:
         raise TypeError("market requires conn, user_id, clock and query_as_of")
-    return build_market_overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return build_market_overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )
 
 
 def terminal(
@@ -178,12 +185,15 @@ def terminal(
         if code in master and item.price is not None and item.t is not None
     }
     priced: set[str] = set()
+    post_close_holdings = 0
     valuations: dict[str, tuple[Decimal, dt.datetime | None]] = {}
     for code, held in positions.items():
         current_quote = row_quotes.get(code)
         at: dt.datetime | None
         if current_quote is not None:
             price, at = Decimal(current_quote.price), current_quote.t
+            if quotes[code].post_close_snapshot:
+                post_close_holdings += 1
         elif code in master and held.price is not None:
             price, at = held.price, held.price_at
         else:
@@ -339,6 +349,7 @@ def terminal(
         account_out = m.Account(
             account_id=account_id,
             total_assets=str(total) if total is not None else None,
+            post_close_snapshot_holdings=post_close_holdings if verified else None,
             cash_available=str(available) if available is not None else None,
             cash_available_basis=getattr(account, "cash_available_basis", None),
             position_pct=str(market_value / total * 100)
@@ -406,6 +417,7 @@ def today(
         "all",
         stale_threshold_s=stale_threshold_s,
         _focus_only=True,
+        quote_as_of=now,
     )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
@@ -476,6 +488,10 @@ def today(
                 opening_auction_hint = zero_grid_opening_auction_hint(
                     conn, code, clock.trade_date, now, licence=licence,
                 )
+            history = (
+                t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None else t_view.History(())
+            )
             view = t_view.build(
                 code=code,
                 security_type=row.holding.security_type,
@@ -483,9 +499,7 @@ def today(
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
                 bars=bars,
-                history=t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
-                if licence is not None
-                else (),
+                history=history,
                 now=now,
                 trading_day=trading_day,
                 # 未接调度事实源（T-B185 裁定②）：仓库里没有分时拉取排程（任务注册和 ingest
@@ -502,6 +516,11 @@ def today(
                 licence_available=licence is not None,
                 opening_auction_hint=opening_auction_hint,
             )
+            if (licence is not None and view.vwap is not None and view.volume_ratio is None
+                    and history.reference_days):
+                view.post_close_reference = t_view.post_close_reference(
+                    conn, code, clock.trade_date, now, licence=licence, history=history,
+                )
         focus.append(
             m.TodayRow(**{k: getattr(row, k) for k in m.TerminalRow.model_fields}, t_view=view)
         )

@@ -638,6 +638,40 @@ def test_report_build_uses_latest_analysis_for_requesting_owner(conn, own_issues
     assert pipeline_keys == expected
 
 
+@pytest.mark.parametrize(
+    ("finish_offset", "expected"),
+    [
+        pytest.param(-1, "pipeline.active_instances_missing", id="already-complete"),
+        pytest.param(0, "pipeline.active_instances_missing", id="at-cutoff"),
+        pytest.param(1, "pipeline.analysis", id="finished-later"),
+        pytest.param(None, "pipeline.analysis", id="no-completion-time"),
+    ],
+)
+def test_report_build_uses_only_analysis_complete_at_cutoff(conn, finish_offset, expected):
+    owner, _ = _base(conn)
+    cutoff = _at(D2, 18)
+    finished = (
+        None if finish_offset is None else cutoff + dt.timedelta(seconds=finish_offset)
+    )
+    conn.execute(
+        insert(pipeline_runs).values(
+            kind="daily_batch",
+            step="tb76.daily_analysis",
+            run_date=D2,
+            started_at=cutoff - dt.timedelta(minutes=1),
+            finished_at=finished,
+            status="partial",
+            stats={"users": {str(owner): {"issues": ["active_instances_missing"]}}},
+        )
+    )
+
+    report_id = build(conn, owner, D2, cutoff)
+    report = _scalar(conn, daily_reports.c.body, id=report_id, user_id=owner)
+    assert [gap["key"] for gap in report["gaps"] if gap["key"].startswith("pipeline.")] == [
+        expected
+    ]
+
+
 def test_pn06_entry_today_service(conn):
     owner = _base(conn)[0]
     account_id = uuid.uuid5(owner, "account")

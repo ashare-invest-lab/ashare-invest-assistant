@@ -5,7 +5,10 @@ import { closedSessionQuoteDate, isQuoteStale, quoteCloseTag, quoteTime, type Qu
 export const AFTER_HOURS_QUOTE = '盘后报价';
 export const DAILY_CLOSE_PENDING = '盘后报价／待日线终值';
 
-export function terminalQuoteDisplay({ quote, data_status }: TerminalRow, freshness: QuoteFreshnessOptions) {
+export function terminalQuoteDisplay(
+  { quote, data_status }: Pick<TerminalRow, 'quote' | 'data_status'>,
+  freshness: QuoteFreshnessOptions,
+) {
   const { now, session, tradeDate } = freshness;
   const t = quote?.t;
   const at = quoteTime(t);

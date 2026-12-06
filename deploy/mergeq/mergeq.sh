@@ -291,9 +291,42 @@ while true; do
         break
       fi
     fi
-    ok=$(echo "$j" | jq -r '
+    # A cancelled CI run can leave its final summary job marked FAILURE.
+    ci_history='null'
+    if jq -e '.isDraft == false and .baseRefName == "main" and any(.statusCheckRollup[];
+        .name == "main-pr-ci-complete" and .conclusion == "FAILURE")' <<<"$j" >/dev/null; then
+      head=$(jq -r .headRefOid <<<"$j")
+      if [[ "$head" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        ci_history=$(run_timed "核取消 CI #$n" gh api "repos/$R/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$head&per_page=100" |
+          jq -ce --arg head "$head" --arg repo "$R" --argjson pr "$n" '
+            def started: (if .run_attempt > 1 then .run_started_at else .created_at end) | fromdateiso8601;
+            select(.total_count == (.workflow_runs | length)) | .workflow_runs |
+            map(select(.event == "pull_request" and .path == ".github/workflows/ci.yml" and
+              .repository.full_name == $repo and .head_repository.full_name == $repo and .head_sha == $head and
+              [.pull_requests[] | [.number,.head.sha,.base.ref]] == [[$pr,$head,"main"]])) |
+            max_by([started,.id]) as $latest | select($latest.status == "completed" and $latest.conclusion == "success") |
+            {latest:($latest.id | tostring), cancelled:[.[] | select(.status == "completed" and
+              .conclusion == "cancelled" and started < ($latest | started) and
+              (.updated_at | fromdateiso8601) <= ($latest.updated_at | fromdateiso8601)) | .id | tostring]}') || ci_history='null'
+        ci_history=${ci_history:-null}
+      fi
+    fi
+    ok=$(echo "$j" | jq -r --argjson history "$ci_history" --arg repo "$R" '
+      def summary($state):
+        .__typename == "CheckRun" and .workflowName == "ci" and .name == "main-pr-ci-complete"
+        and .status == "COMPLETED" and .conclusion == $state;
+      def run_id:
+        ("https://github.com/" + $repo + "/actions/runs/") as $prefix |
+        .detailsUrl | strings | select(startswith($prefix)) | ltrimstr($prefix) |
+        capture("^(?<id>[1-9][0-9]*)/job/[1-9][0-9]*$").id;
+      def superseded($checks):
+        . as $old | $history != null and any(run_id; . as $id | $history.cancelled | index($id) != null) and
+        any($checks[]; summary("SUCCESS") and any(run_id; . == $history.latest)
+          and (try ((.startedAt | fromdateiso8601) > ($old.completedAt | fromdateiso8601)) catch false));
       def ci_green:
-        [.statusCheckRollup[]|select(.name|test("[$][{][{]")|not)|{n:.name,c:(.conclusion//.status)}]
+        .statusCheckRollup as $checks |
+        [$checks[] | select(.name|test("[$][{][{]")|not) |
+          select((summary("FAILURE") and superseded($checks)) | not) | {n:.name,c:(.conclusion//.status)}]
         | group_by(.n)
         | all((any(.[];.c=="SUCCESS") or all(.[];.c=="SKIPPED" or .c=="NEUTRAL")) and
               all(.[];.c!="IN_PROGRESS" and .c!="QUEUED" and .c!="PENDING") and
