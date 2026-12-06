@@ -1,0 +1,282 @@
+"""Portfolio account evidence against synthetic rows in a rollback-only PostgreSQL transaction."""
+
+from decimal import Decimal
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from app.api.v1 import portfolio
+from app.db.tables.accounts import (
+    accounts,
+    broker_position_snapshot_items,
+    broker_position_snapshots,
+    holdings,
+    import_batches,
+    trades,
+)
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import daily_bars
+from sqlalchemy import insert
+
+from tests.backend.unit import test_be_1710a_s1_terminal as fixture
+
+rows = fixture.rows
+db_engine = fixture.db_engine
+clock = fixture.clock
+block_upstream = fixture.block_upstream
+CODE = "689901.SH"
+
+
+@pytest.fixture(autouse=True)
+def synthetic_clock(monkeypatch, clock):
+    monkeypatch.setattr(fixture, "CODE", CODE)
+    monkeypatch.setattr(
+        fixture, "PRIOR_CLOSE_AT", fixture.slice1.at(fixture.DAY, "10:00")
+    )
+    monkeypatch.setattr(portfolio, "dt", fixture.slice1.aggregates.dt)
+
+
+def read(rows, *ids):
+    return portfolio.build_portfolio(rows.conn, list(ids), owner=rows.owner)
+
+
+@pytest.mark.parametrize(
+    "side,remaining,qty,expected_assets,weight",
+    [
+        ("buy", 8900, 200, "11100.00", "19.82"),
+        ("sell", 10550, 50, "11100.00", "4.95"),
+        ("buy", None, 200, None, None),
+    ],
+)
+def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight):
+    rows.conn.execute(
+        insert(trades).values(
+            account_id=rows.account,
+            user_id=rows.owner,
+            security_code=CODE,
+            side=side,
+            quantity=100 if side == "buy" else 50,
+            price=11,
+            source="manual",
+            trade_date=fixture.DAY,
+            traded_at=fixture.slice1.at(fixture.DAY, "14:40"),
+            cash_balance_after=remaining,
+        )
+    )
+    rows.conn.execute(
+        holdings.update()
+        .where(holdings.c.account_id == rows.account)
+        .values(quantity=qty)
+    )
+    value = read(rows, rows.account)
+    assert (value["cash"], value["total_assets"]) == (
+        None if remaining is None else f"{remaining}.00",
+        expected_assets,
+    )
+    row = value["positions"][0]
+    # Today's 16:00 bar is preliminary. Only the prior 17:10 close qualifies.
+    assert (row["market_value"], row["weight_pct"]) == (f"{qty * 11}.00", weight)
+    assert (value["data_status"] == "partial") == (remaining is None)
+    second = uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副账户")
+    )
+    mixed = read(rows, rows.account, second)
+    assert mixed["cash"] is None and mixed["total_assets"] is None
+    assert mixed["positions"][0]["weight_pct"] is None
+    assert mixed["positions"][0]["market_value"] == row["market_value"]
+    assert any(g["key"] == "cash" and g["message"] for g in mixed["gaps"])
+
+
+@pytest.mark.parametrize("reason", ["licence", "future_fetch", "suspended"])
+def test_ineligible_daily_prices_fall_back_to_labelled_cost(rows, reason):
+    if reason == "licence":
+        rows.conn.execute(
+            user_data_licences.update()
+            .where(user_data_licences.c.id == rows.licence)
+            .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+        )
+    else:
+        update = (
+            {"fetched_at": fixture.slice1.at(fixture.DAY, "18:00")}
+            if reason == "future_fetch"
+            else {"is_suspended": True}
+        )
+        rows.conn.execute(
+            daily_bars.update()
+            .where(
+                daily_bars.c.code == CODE, daily_bars.c.trade_date == fixture.PRIOR_DAY
+            )
+            .values(**update)
+        )
+    value = read(rows, rows.account)
+    row = value["positions"][0]
+    assert row["estimated"] and row["market_value"] is None and row["pnl"] is None
+    assert value["total_assets"] == "10900.00" and value["data_status"] == "partial"
+    gap = next(g for g in value["gaps"] if g["key"] == "positions.price")
+    assert gap["reason"] == (
+        "data_licence_unavailable" if reason == "licence" else "no_source"
+    )
+
+
+@pytest.mark.parametrize(
+    "licenced,second_reference,total,mv,weight",
+    [
+        (False, None, "3700.00", None, "45.95"),
+        (False, 8, "4300.00", "2300.00", "53.49"),
+        (True, None, "5300.00", "3300.00", "62.26"),
+    ],
+)
+def test_broker_references_stay_with_their_own_quantities(
+    rows, licenced, second_reference, total, mv, weight
+):
+    second = uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副户")
+    )
+    if not licenced:
+        rows.conn.execute(
+            user_data_licences.update()
+            .where(user_data_licences.c.id == rows.licence)
+            .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+        )
+    for aid, qty, ref, stamp in [
+        (rows.account, 100, 7, "15:00"),
+        (second, 200, second_reference, "16:00"),
+    ]:
+        batch, sid = uuid4(), uuid4()
+        rows.conn.execute(
+            insert(import_batches).values(
+                id=batch,
+                user_id=rows.owner,
+                account_id=aid,
+                status="committed",
+                kind="positions",
+            )
+        )
+        rows.conn.execute(
+            insert(broker_position_snapshots).values(
+                id=sid,
+                import_batch_id=batch,
+                account_id=aid,
+                version_no=2,
+                as_of=fixture.slice1.at(fixture.DAY, stamp),
+                cash_balance=1000,
+            )
+        )
+        rows.conn.execute(
+            insert(broker_position_snapshot_items).values(
+                snapshot_id=sid,
+                security_code=CODE,
+                quantity=qty,
+                sellable_quantity=qty,
+                broker_cost_price=5,
+                last_price_ref=ref,
+            )
+        )
+    value = read(rows, rows.account, second)
+    a, b = (read(rows, aid) for aid in (rows.account, second))
+    assert Decimal(value["total_assets"]) == Decimal(a["total_assets"]) + Decimal(
+        b["total_assets"]
+    )
+    row = value["positions"][0]
+    assert value["total_assets"] == total and row["qty"] == "300"
+    assert row["market_value"] == mv and row["weight_pct"] == weight
+    assert row["estimated"] == (mv is None) and (row["pnl"] is None) == (mv is None)
+    assert (value["data_status"] == "partial") == (mv is None)
+
+
+def test_route_pins_read_only_snapshot_before_owner_selection(db_engine, monkeypatch):
+    observed = []
+
+    def scope(conn, _auth):
+        observed.append(
+            conn.exec_driver_sql(
+                "select current_setting('transaction_isolation'), current_setting('transaction_read_only'), "
+                "pg_current_snapshot()::text"
+            ).one()
+        )
+        return []
+
+    original = portfolio.build_portfolio
+
+    def build(conn, ids, *, owner):
+        scope(conn, owner)
+        return original(conn, ids, owner=owner)
+
+    monkeypatch.setattr(portfolio, "user_account_ids", scope)
+    monkeypatch.setattr(portfolio, "build_portfolio", build)
+    response = portfolio.get_portfolio(SimpleNamespace(user_id=uuid4()), db_engine)
+    assert response.status_code == 200 and len(observed) == 2
+    assert observed[0] == observed[1] and observed[0][:2] == ("repeatable read", "on")
+
+
+def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_price(rows):
+    second = uuid4()
+    batch, sid = uuid4(), uuid4()
+    rows.conn.execute(
+        insert(accounts).values(id=second, user_id=rows.owner, name="合成副户")
+    )
+    rows.conn.execute(
+        insert(import_batches).values(
+            id=batch, account_id=second, user_id=rows.owner, status="committed", kind="positions"
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshots).values(
+            id=sid, account_id=second, import_batch_id=batch, version_no=1,
+            as_of=fixture.slice1.at(fixture.DAY, "15:00"), cash_balance=10000,
+        )
+    )
+    rows.conn.execute(
+        insert(broker_position_snapshot_items).values(
+            snapshot_id=sid, security_code=CODE, quantity=100, sellable_quantity=100,
+            broker_cost_price=5, last_price_ref=7,
+        )
+    )
+    rows.conn.execute(
+        holdings.update().where(holdings.c.account_id == rows.account).values(avg_cost=None)
+    )
+    confirmed = read(rows, rows.account, second)
+    (row,) = confirmed["positions"]
+    assert (confirmed["cash"], confirmed["total_assets"]) == ("20000.00", "22200.00")
+    assert (row["market_value"], row["weight_pct"]) == ("2200.00", "9.91")
+    assert row["cost_price"] == "0.0000" and row["cost_known"] is False
+    (known,) = read(rows, second)["positions"]
+    assert known["cost_price"] == "5.0000" and known["cost_known"] is True
+    assert row["pnl"] is None and row["pnl_pct"] is None and not row["estimated"]
+    assert confirmed["data_status"] == "partial"
+    assert "positions.cost" in {gap["key"] for gap in confirmed["gaps"]}
+
+    rows.conn.execute(
+        user_data_licences.update()
+        .where(user_data_licences.c.id == rows.licence)
+        .values(paused_until=fixture.slice1.at(fixture.DAY, "18:00"))
+    )
+    assert read(rows, second)["total_assets"] == "10700.00"
+    mixed = read(rows, rows.account, second)
+    (row,) = mixed["positions"]
+    assert mixed["cash"] == "20000.00" and mixed["total_assets"] is None
+    assert row["qty"] == "200" and row["estimated"]
+    assert row["cost_price"] == "0.0000" and row["cost_known"] is False
+    assert row["market_value"] is None and row["weight_pct"] is None
+    assert {"positions.cost", "positions.price"} <= {gap["key"] for gap in mixed["gaps"]}
+
+
+def test_unknown_security_with_zero_cost_and_cash_has_no_weight(rows, monkeypatch):
+    # The account is consistent but its security has no master record.
+    account = uuid4()
+    monkeypatch.setattr(fixture, "CODE", "999991.SH")
+    monkeypatch.setattr(fixture, "CASH", Decimal(0))
+    monkeypatch.setattr(fixture, "COST", Decimal(0))
+    fixture.seed_account(rows.conn, rows.owner, account)
+    value = read(rows, account)
+    (row,) = value["positions"]
+    assert value["cash"] == value["total_assets"] == "0.00"
+    assert row["estimated"] and row["security_type"] is None
+    assert row["cost_price"] == "0.0000" and row["cost_known"] is True
+    assert row["market_value"] is None and row["weight_pct"] is None
+    assert value["data_status"] == "partial"
+    gaps = {g["key"] for g in value["gaps"]}
+    assert {"positions.unknown_security", "positions.weight_pct"} <= gaps
+    assert "positions.cost" not in gaps

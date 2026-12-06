@@ -135,6 +135,8 @@ class ReadOnlyConnection:
             return Result(scalar=self.state.quotes[0]._mapping["batch_id"]) if self.state.quotes else Result()
         if "quotes_snapshot" in text:
             return Result(list(self.state.quotes))
+        if "index_daily_bar_versions" in text:
+            return Result()
         if "daily_bars" in text:
             return Result(list(self.state.daily_rows))
         if "securities" in text:
@@ -202,6 +204,7 @@ def test_http_basis_partial_batch_keeps_null_components(monkeypatch: pytest.Monk
     assert body["turnover_total"] is None
     assert body["data_status"] == "partial"
     assert {gap["key"] for gap in body["gaps"]} == {
+        "market.intraday_observation",
         "market.regime",
         "market.turnover_total",
     }
@@ -261,6 +264,11 @@ def test_http_observed_stock_with_missing_amount_keeps_partial_semantics(
         "data_status": "partial",
         "data_as_of": "2026-11-13T02:00:00Z",
         "gaps": [
+            {
+                "key": "market.intraday_observation",
+                "reason": "no_source",
+                "message": "全市场报价停更，今日尚未收到可核实批次。个人股票实时报价另计。",
+            },
             {
                 "key": "market.regime",
                 "reason": "no_source",

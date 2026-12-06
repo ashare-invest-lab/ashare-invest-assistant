@@ -156,7 +156,7 @@ describe('WatchTable 行情与持仓格式', () => {
 
   it('收盘回落保留收盘日期并在现价列标记已过期，表脚说明标记位置', async () => {
     const old = row(1, { status: 'stale' });
-    old.quote = { ...old.quote!, t: '2026-10-30T15:00:00+08:00' };
+    old.quote = { ...old.quote!, t: '2026-10-30T15:00:00+08:00', formal_close_at: '2026-10-30T15:00:00+08:00' };
     const price = await cell(renderWatch([old]), old, 'price');
     expect(within(price).getByText('12.34')).toBeVisible();
     expect(within(price).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·10-30');
@@ -166,7 +166,8 @@ describe('WatchTable 行情与持仓格式', () => {
 
   it('当天 fresh 收盘价在现价列显示收盘和交易日，数据列仍为最新', async () => {
     const item = row(0);
-    item.quote = { ...item.quote!, t: '2026-11-02T15:00:00+08:00' };
+    const close = '2026-11-02T15:00:00+08:00';
+    item.quote = { ...item.quote!, t: close, formal_close_at: close };
     const table = renderWatch([item], { serverTime: '2026-11-02T17:15:00+08:00', session: 'closed' });
     const price = await cell(table, item, 'price');
     expect(within(price).getByText('收盘·2026-11-02')).toBeVisible();

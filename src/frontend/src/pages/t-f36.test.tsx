@@ -85,6 +85,21 @@ describe('T-F36 做 T 视图（契约 §5.2 四条）', () => {
     expect(screen.queryByTestId('t-view-000003.SZ')).toBeNull();
   });
 
+  it('盘后参考独立显示来源和截止，正式量比继续显示缺口', async () => {
+    const observed = {
+      ...TV, volume_ratio: null, data_status: 'partial' as const,
+      post_close_reference: { value: '2.00', source: 'mairui' as const, as_of: '2026-12-04T07:00:00Z' },
+      gaps: [{ key: 't_view.volume_ratio', reason: 'not_yet_published' as const, message: '量比待定稿' }],
+    };
+    await setup([row(observed)]);
+    const cell = await screen.findByTestId('t-view-000001.SZ');
+    expect(within(cell).getByTestId('t-view-000001.SZ-vr')).toHaveTextContent(/^—$/);
+    expect(cell).toHaveTextContent('盘后参考量比 2.00');
+    expect(cell).toHaveTextContent('麦蕊分钟观测，行情截至 2026-12-04 15:00 北京时间');
+    expect(cell).toHaveTextContent('量比待定稿');
+    expect(tViewHints(observed)).toEqual([]);
+  });
+
   it('t-f36 t_view partial：缺的指标为「—」', async () => {
     await setup([row({ ...TV, volume_ratio: null, dev_pct: null, data_status: 'partial', gaps: [{ key: 't_view.volume_ratio', reason: 'no_source', message: '历史分时不足 5 个交易日' }] })]);
     const cell = await screen.findByTestId('t-view-000001.SZ');

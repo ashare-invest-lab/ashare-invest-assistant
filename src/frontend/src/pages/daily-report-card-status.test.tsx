@@ -87,10 +87,47 @@ it.each([
     expect(section.getByText('不可用', { exact: true })).toBeVisible();
     expect(section.getByText(/暂无已知事实/)).toBeVisible();
   }
+  expect(dimensions.getByText('缺口 · 前复权收盘价：缺少输入数据或历史数据不足（无数据源）')).toBeVisible();
   const qfq = dimensions.getByTestId(`dimension-evidence-${QFQ_ID}`);
   expect(qfq).toBeVisible();
   expect(qfq).toHaveTextContent('f.close_qfq = —（缺数据）');
   expect(quote.parentElement).toHaveTextContent(`本卡归档状态 ${label}`);
+});
+
+it('基本面同因缺项逐一说明，归档原值、证据及不识别的提示原样保留', async () => {
+  const keys = ['f.np_yoy_latest', 'f.pe_ttm_pit', 'f.roe_ttm_pit', 'f.ocf_to_np_ttm_pit', 'f.debt_ratio_pit', 'f.pb_pit'];
+  const id = `${CODE}:dimension:f.np_yoy_latest`;
+  const fact = '归母净利润（年初至报告期末累计）：三季报 2025-09-30 = -13.25 元';
+  const cards = await mount(report([stock({
+    dimensions: ENUMS.dimension.map((dimension) => dimension === 'fundamental' ? {
+      dimension, data_status: 'partial', data_as_of: CLOSE_TIME,
+      facts: [{ text: fact, expr: null, evidence_ids: [] }],
+      feature_refs: [{ feature_key: keys[0], status: null, evidence_ids: [id] }],
+      gaps: [
+        ...keys.map((key) => ({ key, reason: 'no_source' as const, message: '六维事实缺口：source_unavailable' })),
+        { key: 'financials.net_profit', reason: 'upstream_error', message: 'financial_versions_unreadable' },
+        { key: 'f.future', reason: 'not_applicable', message: '六维事实缺口：source_unavailable' },
+        { key: 'f.pb_pit', reason: 'quota_deferred', message: '归档提示：稍后再查' },
+      ],
+    } : { dimension, data_status: 'unavailable', data_as_of: null, facts: [], feature_refs: [], gaps: [] }),
+  })], {
+    evidence: [{ id, key: keys[0], value: null, unit: null, provider: 'system', endpoint: null,
+      data_as_of: CLOSE_TIME, fetched_at: GENERATED, epistemic_type: 'hypothesis' }],
+  }));
+  const dimensions = within(cards.getByTestId(`dimensions-${CODE}`));
+  await userEvent.click(dimensions.getByText(/六维事实与缺口/));
+  const section = within(dimensions.getByTestId(`dimension-${CODE}-fundamental`));
+  expect(section.getByText(fact)).toBeVisible();
+  expect(section.getByText('缺口 · 最新一期归母净利润同比：缺数据，暂不可比较（无数据源）')).toBeVisible();
+  for (const label of ['市盈率（近12个月）', '净资产收益率（近12个月）', '经营现金流净额与归母净利润之比（近12个月）', '资产负债率', '市净率']) {
+    expect(section.getByText(`缺口 · ${label}：未取得可用数据（无数据源）`)).toBeVisible();
+  }
+  expect(section.getByText('缺口 · 归母净利润（年初至报告期末累计）：无法读取财报版本（上游错误）')).toBeVisible();
+  expect(section.getByText('缺口 · 不适用：六维事实缺口：source_unavailable')).toBeVisible();
+  expect(section.getByText(/市净率.*配额顺延.*归档提示：稍后再查/)).toBeVisible();
+  const evidence = dimensions.getByTestId(`dimension-evidence-${id}`);
+  expect(section.getByRole('link', { name: `证据 ${id}` })).toHaveAttribute('href', '#' + evidence.id);
+  expect(evidence).toHaveTextContent('f.np_yoy_latest = —（缺数据）');
 });
 
 it('只有盘后装配缺口时，缺少建议保持未知的实例状态', async () => {
@@ -136,4 +173,106 @@ it('已移出行仍显示移出状态及允许保留的当日归档行情', asyn
   expect(card.getByText('已移出持仓与自选，本期不再生成策略结论')).toBeVisible();
   expect(card.getByTestId('stc-close')).toHaveTextContent('收盘价 12.3400 · 涨跌幅 0.00%');
   expect(card.queryByText(/启用的策略实例|未归档策略建议/)).not.toBeInTheDocument();
+});
+
+it('顶部按归档条目解释缺口，六维、本人建议、账户和策略按完整证券代码去重', async () => {
+  const fields = [
+    ['technical.f.close_qfq', '技术', '前复权收盘价'],
+    ['capital.f.amount', '资金', '成交额'],
+    ['fundamental.financials.net_profit', '基本面', '归母净利润（年初至报告期末累计）'],
+    ['sentiment.f.is_limit_up_close', '情绪', '当日收盘是否涨停'],
+    ['sector_market.f.ind_rs20', '板块与大盘', '所属行业近20个交易日相对强度'],
+    ['news.f.ann_risk_count_10d', '消息', '近10个交易日命中风险关键词的公告数'],
+  ];
+  const gaps = [
+    ...fields.map(([suffix]) => `stocks.${CODE}.${suffix}`),
+    `stocks.${CODE}.capital.f.amount`, 'stocks.999992.SH.capital.f.amount',
+    `stocks.${CODE}`, 'account.999992.SH.price', 'pipeline.daily_bar_conflict:999993.SH:2026-11-30',
+    'market', 'f.market_regime_idx', 'stocks.change_from_previous',
+  ].map((key, i) => ({ key, reason: 'no_source' as const, message: `合成归档说明 ${i}` }));
+  await mount(report([stock()], { gaps }));
+  const alert = within(screen.getByTestId('report-gaps'));
+  const details = alert.getByTestId('report-gap-details');
+  expect(details).not.toHaveAttribute('open');
+  expect(alert.getByText(/数据缺口 14 项/)).toBeVisible();
+  expect(alert.getByText(/涉及 3 只股票/)).toBeVisible();
+  for (const part of ['六维事实 8 项', '本人建议 1 项', '账户 1 项', '策略装配 1 项', '市场 2 项', '前期对比 1 项']) {
+    expect(alert.getByText(new RegExp(part))).toBeVisible();
+  }
+  await userEvent.click(within(details).getByText('查看全部 14 项缺口与来源说明'));
+  for (const [, group, field] of fields) {
+    const section = within(details).getByRole('region', { name: group });
+    expect(within(section).getAllByText(field)[0]).toBeVisible();
+  }
+  const capital = within(within(details).getByRole('region', { name: '资金' }));
+  expect(capital.getByRole('heading')).toHaveTextContent('资金 · 3 项 · 2 只股票');
+  expect(capital.getAllByText(`stocks.${CODE}.capital.f.amount`)).toHaveLength(2);
+  expect(within(details).getByText('大盘状态（沪深300指数）')).toBeVisible();
+  expect(within(details).getAllByRole('listitem')).toHaveLength(gaps.length);
+  for (const gap of gaps) expect(within(details).getByText(gap.message)).toBeVisible();
+});
+
+it('旧稿未知条目保留原键与原因，停牌单列且不增加缺口涉及的股票数', async () => {
+  await mount(report([stock()], { gaps: [
+    { ...QFQ_GAP, key: `stocks.${CODE}.technical.f.close_qfq` },
+    { key: 'legacy.field', reason: 'upstream_error', message: '旧稿原文' },
+    { key: 'stocks.999992.SH.bars', reason: 'suspended', message: '合成停牌' },
+  ] }));
+  const alert = within(screen.getByTestId('report-gaps'));
+  expect(alert.getByText(/数据缺口 2 项/)).toBeVisible();
+  expect(alert.getByText(/涉及 1 只股票/)).toBeVisible();
+  expect(alert.getByText(/停牌说明 1 项（不计入缺口）/)).toBeVisible();
+  await userEvent.click(alert.getByText('查看全部 3 项数据与来源说明'));
+  const technical = within(alert.getByRole('region', { name: '技术' }));
+  expect(technical.getByText('缺少输入数据或历史数据不足')).toBeVisible();
+  expect(technical.getByText(QFQ_GAP.message)).toBeVisible();
+  const other = within(alert.getByRole('region', { name: '其他（未识别）' }));
+  for (const text of ['legacy.field', '上游错误', '旧稿原文']) expect(other.getByText(text)).toBeVisible();
+  expect(within(alert.getByRole('region', { name: '停牌说明' })).getByText('合成停牌')).toBeVisible();
+});
+
+it('只有停牌说明时不显示缺口数量或缺口涉及股票数', async () => {
+  await mount(report([stock()], { gaps: [
+    { key: `stocks.${CODE}.bars`, reason: 'suspended', message: '合成停牌' },
+  ] }));
+  const alert = within(screen.getByTestId('report-gaps'));
+  expect(alert.getByText('已确认停牌')).toBeVisible();
+  expect(alert.queryByText(/数据缺口|涉及/)).toBeNull();
+  await userEvent.click(alert.getByText('查看全部 1 项数据与来源说明'));
+  expect(alert.getByRole('region', { name: '停牌说明' })).toHaveTextContent('合成停牌');
+});
+
+it('顶层没有缺口时不从逐股维度重建缺口', async () => {
+  await mount(report([stock({
+    dimensions: ENUMS.dimension.map((dimension) => ({
+      dimension, data_status: 'unavailable', data_as_of: null, facts: [], feature_refs: [], gaps: [QFQ_GAP],
+    })),
+  })]));
+  expect(screen.queryByTestId('report-gaps')).toBeNull();
+});
+
+it('归档时缺少日线单列，策略装配与日线缺口保留各自的原文', async () => {
+  const keys = ['pipeline.daily_bars_missing:999991.SH', 'pipeline.daily_bars_missing:999992.SH'];
+  await mount(report([stock()], { gaps: [
+    ...keys.map((key) => ({ ...ACTIVE_GAP, key })), ACTIVE_GAP,
+  ] }));
+  const alert = within(screen.getByTestId('report-gaps'));
+  expect(alert.getByText(/涉及 2 只股票 · 日线 2 项 · 策略装配 1 项/)).toBeVisible();
+  await userEvent.click(alert.getByText('查看全部 3 项缺口与来源说明'));
+  const bars = within(alert.getByRole('region', { name: '日线' }));
+  expect(bars.getAllByText('归档时缺少当日日线')).toHaveLength(2);
+  for (const key of keys) expect(bars.getByText(key)).toBeVisible();
+  expect(bars.getAllByText(ACTIVE_GAP.message)).toHaveLength(2);
+  const pipeline = within(alert.getByRole('region', { name: '策略装配' }));
+  expect(pipeline.getByText(ACTIVE_GAP.key)).toBeVisible();
+  expect(pipeline.getByText('启用中的策略实例')).toBeVisible();
+});
+
+it('顶部成交额单位待核同时显示中文与归档原文', async () => {
+  const key = `stocks.${CODE}.capital.f.amount`;
+  const message = '六维事实缺口：documented_unit_scope_pending_live_verification';
+  await mount(report([stock()], { gaps: [{ key, message, reason: 'no_source' }] }));
+  const details = within(screen.getByTestId('report-gap-details'));
+  await userEvent.click(details.getByText('查看全部 1 项缺口与来源说明'));
+  for (const text of ['归档时成交额单位待核', key, message]) expect(details.getByText(text)).toBeVisible();
 });

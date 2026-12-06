@@ -31,14 +31,13 @@ from app.db.tables.users import users
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import listed_sh_sz_codes
 from app.marketdata.daily_finality import BEIJING, FINAL_AFTER, final_at, final_daily_bar_clause
+from app.marketdata.daily_finality import EARLY_FINAL as EARLY_FINAL
 from app.marketdata.daily_snapshot import ANALYZE_AS_OF, OWNED_VERSION
 
 CLOSE = dt.time(15)
 MINUTE_SESSIONS = ((dt.time(9, 31), dt.time(11, 30)), (dt.time(13, 1), CLOSE))
 MINUTE_SLOTS = 240
 ONE_DAY = dt.timedelta(days=1)
-# The plan's early_not_final means 15:00 <= fetched_at < 17:10 on the Beijing trade date.
-EARLY_FINAL = "daily_early_final_unverified"
 
 
 def _at(day: dt.date, clock: dt.time) -> dt.datetime:

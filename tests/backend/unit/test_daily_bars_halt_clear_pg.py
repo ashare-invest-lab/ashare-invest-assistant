@@ -537,6 +537,59 @@ def _audit_rows(conn: Connection) -> tuple[list, list]:
     )
 
 
+@pytest.mark.parametrize(("status", "error"), [
+    ("pending", None), ("running", None), ("done", RESUME_PENDING),
+])
+def test_cli_clear_retry_checks_current_work_without_refreezing(
+    roundtrip_db: HaltClearDB, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    status: str, error: str | None,
+) -> None:
+    db = roundtrip_db.engine
+    with db.begin() as conn:
+        owner, target, _ = _seed_november_backfills(conn)
+        _seed_intent(conn, owner, 10, batch_kind="daily")
+    with _maint_engine(roundtrip_db) as maint:
+        def clear(expected: int) -> int:
+            return halt_clear(
+                ["--apply", "--approval", APPROVAL, "--id", str(target),
+                 "--expect-frozen", str(expected)],
+                engine=maint, stop=tmp_path / "STOP", halt=tmp_path / "HALT",
+            )
+        assert clear(8) == 7
+        assert clear(9) == 0
+        with db.connect() as conn:
+            original = _facts(conn), _audit_rows(conn)
+        for count in (9, 0):
+            assert clear(count) == 0
+            notice = capsys.readouterr().out
+            assert "already_cleared" in notice and "未复核原冻结数" in notice
+        with db.begin() as conn:
+            assert (_facts(conn), _audit_rows(conn)) == original
+            _seed_intent(conn, owner, 11, status=status, error=error)
+            before = _facts(conn), _audit_rows(conn)
+        assert clear(9) == 7
+        assert clear(0) == 7
+        with db.connect() as conn:
+            assert (_facts(conn), _audit_rows(conn)) == before
+
+
+def test_cli_clear_postcondition_failure_rolls_back_nine_and_audit(
+    roundtrip_db: HaltClearDB, tmp_path: Path,
+) -> None:
+    db = roundtrip_db.engine
+    with db.begin() as conn:
+        owner, target, _ = _seed_november_backfills(conn)
+        _seed_intent(conn, owner, 10, status="running", attempted_at=STAMP)
+        before = _facts(conn), _audit_rows(conn)
+    with _maint_engine(roundtrip_db) as maint:
+        assert halt_clear(
+            ["--apply", "--approval", APPROVAL, "--id", str(target), "--expect-frozen", "9"],
+            engine=maint, stop=tmp_path / "STOP", halt=tmp_path / "HALT",
+        ) == 7
+    with db.connect() as conn:
+        assert (_facts(conn), _audit_rows(conn)) == before
+
+
 def test_old_backfills_are_frozen_and_new_pending_is_picked_up(halt_clear_db: HaltClearDB) -> None:
     with halt_clear_db.engine.connect() as conn:
         owner, target, pending = _seed_november_backfills(conn)
@@ -845,6 +898,9 @@ def test_relatch_is_idempotent_and_clear_requires_new_approval(
         ]
         assert halt_clear(cli_args, engine=maint, stop=stop, halt=halt) == 0
         assert capsys.readouterr().out.strip() == "relatched"
+        assert halt_clear(cli_args, engine=maint, stop=stop, halt=halt) == 0
+        assert capsys.readouterr().out.strip() == "already_relatched"
+        assert halt_clear([*cli_args[:-1], "manual_stop"], engine=maint, stop=stop, halt=halt) == 8
         with db.begin() as conn:
             after, after_runs = _facts(conn)
             audit = conn.execute(
@@ -880,6 +936,13 @@ def test_relatch_is_idempotent_and_clear_requires_new_approval(
             ).all() == [audit]
         with maint.begin() as conn:
             assert conn.scalar(CALL, {**clear_args, "approval": "fictional-new-clear"}) == "cleared"
+        with db.connect() as conn:
+            current = _facts(conn), _audit_rows(conn)
+        assert halt_clear(cli_args, engine=maint, stop=stop, halt=halt) == 8
+        with db.connect() as conn:
+            assert (_facts(conn), _audit_rows(conn)) == current
+            assert conn.execute(select(halt_relatch_audit)).all() == [audit]
+        assert halt_clear(new_args, engine=maint, stop=stop, halt=halt) == 0
 
 
 def test_relatch_rejects_nonterminal_missing_and_recovery_hard_halted_rows(

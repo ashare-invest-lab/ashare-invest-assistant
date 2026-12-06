@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from decimal import Decimal
 
 import pytest
+from app.aggregates import service
+from app.aggregates.calendar import market_clock
 from app.db.tables.accounts import (
     accounts,
     broker_position_snapshot_items,
@@ -20,13 +22,14 @@ from app.db.tables.accounts import (
     opening_positions,
 )
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import quotes_snapshot, securities, trading_calendar
+from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from psycopg.errors import UndefinedTable
-from sqlalchemy import Connection, Engine, create_engine, insert, select
+from sqlalchemy import Connection, Engine, create_engine, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError, OperationalError, ProgrammingError
@@ -247,6 +250,27 @@ def api_get(rows, business_config, path):
         )
 
 
+def test_today_quote_uses_the_page_cutoff_when_reader_runs_later(rows, business_config, clock):
+    later = QUERY_AT + dt.timedelta(minutes=1)
+    clock.now = later
+    rows.conn.execute(insert(quotes_snapshot).values(
+        code=CODE, ts=QUERY_AT, fetched_at=later, price=REALTIME_PRICE,
+        source="mairui", source_licence_id=rows.licence, batch_id=uuid.uuid4(),
+    ))
+
+    def read_price(cutoff):
+        market = market_clock(rows.conn, cutoff, business_config.market_rules)
+        data = service.today(
+            rows.conn, rows.owner, rows.account, market, cutoff, interval_s=15, stale_threshold_s=30,
+        )
+        row = next(item for item in data.focus.items if item.security_code == CODE)
+        assert row.quote is not None
+        return Decimal(row.quote.price)
+
+    assert read_price(QUERY_AT) == PRIOR_PRICE
+    assert read_price(later) == REALTIME_PRICE
+
+
 def test_terminal_early_row_falls_back_to_prior_final_stale(rows, business_config):
     body = api_get(rows, business_config, "/terminal")
     row = next(row for row in body["rows"] if row["security_code"] == CODE)
@@ -280,14 +304,18 @@ def test_today_focus_early_row_matches_terminal(rows, business_config):
     assert today_gap == terminal_gap
 
 
-def test_terminal_realtime_wins_over_early_daily_row(rows, business_config):
-    tick = QUERY_AT - dt.timedelta(seconds=2)
+@pytest.mark.parametrize(("query_time", "status"), [("14:00", "fresh"), ("17:30", "stale")])
+def test_terminal_snapshot_wins_over_unfinalized_daily_row(
+    rows, business_config, clock, query_time, status,
+):
+    clock.now = slice1.at(DAY, query_time)
+    tick = clock.now - dt.timedelta(seconds=2)
     with skip_missing_tables():
         rows.conn.execute(
             insert(quotes_snapshot).values(
                 code=CODE,
                 ts=tick,
-                fetched_at=QUERY_AT,
+                fetched_at=clock.now,
                 price=REALTIME_PRICE,
                 source="mairui",
                 source_licence_id=rows.licence,
@@ -298,7 +326,71 @@ def test_terminal_realtime_wins_over_early_daily_row(rows, business_config):
     row = next(row for row in body["rows"] if row["security_code"] == CODE)
     assert Decimal(row["quote"]["price"]) == REALTIME_PRICE, row
     assert dt.datetime.fromisoformat(row["quote"]["t"]) == tick, row
-    assert row["data_status"] == "fresh", row
+    assert row["data_status"] == status, row
     # The same account can calculate P&L once a quote has today's trade date.
     assert body["account"]["pnl_day"] == "300.00", body["gaps"]
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
+
+
+@pytest.mark.parametrize("transition", ["next_session", "formal_close", "nontrading_day_close"])
+def test_terminal_carries_verified_closing_observation(rows, business_config, clock, transition):
+    stamp = slice1.at(DAY, "15:30") + dt.timedelta(seconds=27)
+    batch = uuid.uuid4()
+    received = stamp + dt.timedelta(seconds=1)
+    clock.now = received + dt.timedelta(seconds=1)
+    rows.conn.execute(insert(ingest_request_log).values(
+        id=batch, requested_at=stamp, finished_at=clock.now, requester="market.close",
+        licence_id=rows.licence, endpoint_key="mairui.ssjy_all", dataset="quotes_snapshot",
+        priority="P0", status="done", http_status=200,
+    ))
+    rows.conn.execute(insert(quotes_snapshot).values(
+        code=CODE, ts=stamp, fetched_at=received, price=REALTIME_PRICE,
+        source="mairui", source_licence_id=rows.licence, batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
+    ))
+
+    def quote_row(expected_count):
+        body = api_get(rows, business_config, "/terminal")
+        assert body["account"]["post_close_snapshot_holdings"] == expected_count
+        return next(row for row in body["rows"] if row["security_code"] == CODE)
+
+    pending = quote_row(1)
+    assert pending["data_status"] == "stale"
+    assert pending["quote"].get("closing_snapshot_at") == pending["quote"]["t"]
+    assert dt.datetime.fromisoformat(pending["quote"]["t"]) == stamp
+
+    if transition == "next_session":
+        next_day = DAY + dt.timedelta(days=1)
+        rows.conn.execute(
+            pg_insert(trading_calendar).values(date=next_day, is_open=True).on_conflict_do_nothing()
+        )
+        clock.now = slice1.at(next_day, "08:00")
+        expired = quote_row(1)
+        assert expired["data_status"] == "stale"
+        assert expired["quote"]["t"] == pending["quote"]["t"]
+        assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]
+    else:
+        clock.now = slice1.at(DAY, "17:10")
+        if transition == "nontrading_day_close":
+            next_day = DAY + dt.timedelta(days=1)
+            rows.conn.execute(
+                pg_insert(trading_calendar).values(date=next_day, is_open=False)
+                .on_conflict_do_update(
+                    index_elements=[trading_calendar.c.date], set_={"is_open": False},
+                )
+            )
+            clock.now = slice1.at(next_day, "00:29")
+        rows.conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == DAY,
+        ).values(fetched_at=clock.now))
+        if transition == "nontrading_day_close":
+            visible_at = clock.now
+            clock.now -= dt.timedelta(seconds=1)
+            assert quote_row(1)["quote"] == pending["quote"]
+            clock.now = visible_at
+        formal = quote_row(0)
+        assert formal["data_status"] == "fresh"
+        assert Decimal(formal["quote"]["price"]) == EARLY_PRICE
+        assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
+        assert formal["quote"]["formal_close_at"] == formal["quote"]["t"]
+        assert "closing_snapshot_at" not in formal["quote"]

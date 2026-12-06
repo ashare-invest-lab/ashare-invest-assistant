@@ -1,26 +1,40 @@
 import { labelOf } from '../../lib/explanations';
 import { useState } from 'react';
-import { Segmented, Table, Tag } from 'antd';
+import { Button, Segmented, Table, Tag } from 'antd';
+import { LocalHistory } from './LocalHistory';
+import { PublicDailyReference } from './PublicDailyReference';
 import type { ColumnsType } from 'antd/es/table';
 import { Link } from 'react-router';
 import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
 import type { SectorFlow, SectorKind } from '../../api/marketTypes';
 import type { MarketOverview } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
-import { GAP_REASON, INDUSTRY_TAXONOMY, REGIME, SESSION } from '../../i18n/labels';
-import { fmtAmount, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
+import { GAP_REASON, INDUSTRY_TAXONOMY, PROVIDER, REGIME, SESSION } from '../../i18n/labels';
+import { fmtAmount, fmtClock, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
 import { MarketBasis } from './MarketBasis';
 
 /** /market 市场概览（plan §2.3 能力 1 / §2.4）：指数、涨跌家数与涨跌停、regime 与参考仓位区间、两市成交额、板块资金 */
 export function MarketPage() {
+  const [local, setLocal] = useState<'file' | 'registered' | null>(null);
+  if (local) return <div className="page-scroll">
+    {local === 'file' ? <LocalHistory back={() => setLocal(null)} />
+      : <PublicDailyReference back={() => setLocal(null)} />}
+  </div>;
+  return <LiveMarket openLocal={setLocal} />;
+}
+
+function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') => void }) {
   const q = useMarketOverview();
   const [picked, setPicked] = useState<string | null>(null);
-  if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading /></div>;
-  if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} /></div>;
+  const history = <><Button onClick={() => openLocal('file')}>本机历史行情</Button>
+    <Button onClick={() => openLocal('registered')}>已登记日线</Button></>;
+  if (q.isPending) return <div className="page-scroll" data-testid="market-page"><Loading />{history}</div>;
+  if (q.isError) return <div className="page-scroll" data-testid="market-page"><ErrorBox error={q.error} />{history}</div>;
   const m = q.data;
-  const sel = picked ?? m.indices[0]?.security_code ?? null;
-  const selName = m.indices.find((i) => i.security_code === sel)?.name ?? sel;
+  const pickedIndex = m.indices.find((i) => i.security_code === picked);
+  if (picked !== null && !pickedIndex && !q.isPlaceholderData) setPicked(null);
+  const selected = pickedIndex ?? m.indices[0];
   return (
     <div className="page-scroll market-page" data-testid="market-page">
       <div className="mk-head">
@@ -33,31 +47,56 @@ export function MarketPage() {
         {m.data_as_of
           ? <span className="muted small mono">更新于 {fmtTime(m.data_as_of)}</span>
           : <span className="muted small mono">数据不可用（无数据时点）</span>}
+        {history}
+        {m.session === 'non_trading_day' && !q.isPlaceholderData && (
+          <Link to={`/daily-reports/${m.trade_date}#report-context`}>查看 {m.trade_date} 盘后日报</Link>
+        )}
       </div>
       <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
       <MarketBasis m={m} />
-      <div className="index-strip" role="list" aria-label="主要指数">
-        {m.indices.map((i) => (
-          <button
-            type="button"
-            role="listitem"
-            key={i.security_code}
-            className={`index-card${i.security_code === sel ? ' active' : ''}`}
-            onClick={() => setPicked(i.security_code)}
-            aria-pressed={i.security_code === sel}
-          >
-            <span className="ic-name">{i.name}</span>
-            <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
-            <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
-            <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
-          </button>
-        ))}
-      </div>
-      <div className="mk-grid">
-        <div>
-          <div className="chart-caption"><b>{selName}</b> <span className="mono muted">{sel}</span></div>
-          {sel ? <PriceChartPanel key={sel} code={sel} initial="1m" height={330} testId="index-chart" /> : null}
+      {selected ? (
+        <div className="index-strip" role="list" aria-label="主要指数">
+          {m.indices.map((i) => {
+            const active = i.security_code === selected.security_code;
+            const clock = fmtClock(i.t);
+            const sourceGaps = m.gaps
+              .filter((gap) => gap.key === `market.indices.${i.security_code}`)
+              .map((gap) => {
+                const reason = labelOf(GAP_REASON, gap.reason) ?? '未知';
+                return gap.message ? `${reason}（${gap.message}）` : reason;
+              });
+            return (
+              <button
+                type="button"
+                role="listitem"
+                key={i.security_code}
+                className={`index-card${active ? ' active' : ''}`}
+                onClick={() => setPicked(i.security_code)}
+                aria-pressed={active}
+              >
+                <span className="ic-name">{i.name}</span>
+                <span className="muted small mono">{i.security_code}</span>
+                <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
+                <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
+                <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
+                {clock.text === '—'
+                  ? <span className="muted small">无行情时点</span>
+                  : <span className="muted small mono" title={clock.title}>行情时点 {clock.text}</span>}
+                {sourceGaps.length > 0 && (
+                  <span className="muted small ic-gap">行情来源缺口：{sourceGaps.join('；')}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
+      ) : <div className="panel muted small hz-empty" data-testid="index-strip-empty">当前没有指数名单</div>}
+      <div className={selected ? 'mk-grid' : 'mk-summary-layout'}>
+        {selected && (
+          <div>
+            <div className="chart-caption"><b>{selected.name}</b> <span className="mono muted">{selected.security_code}</span></div>
+            <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="1m" height={330} testId="index-chart" />
+          </div>
+        )}
         <div className="mk-side">
           <BreadthPanel m={m} />
           <IntradayObservationPanel m={m} />
@@ -79,9 +118,10 @@ function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   const basis = m.basis;
   if (basis?.mode === 'intraday' && basis.scope === observation.scope && basis.eligible === observation.eligible) return null;
   const breadth = observation.breadth;
+  const title = '当日全市场批量报价';
   return (
-    <section className="panel side-panel" data-testid="market-intraday-observation" aria-label="当日全市场观察">
-      <div className="panel-head"><span className="panel-title">当日全市场观察</span></div>
+    <section className="panel side-panel" data-testid="market-intraday-observation" aria-label={title}>
+      <div className="panel-head"><span className="panel-title">{title}</span></div>
       <div className="muted small">
         {observation.scope} · 行情时点 <time dateTime={observation.data_as_of}>{fmtTime(observation.data_as_of)}</time>
       </div>
@@ -94,14 +134,28 @@ function IntradayObservationPanel({ m }: { m: MarketOverview }) {
   );
 }
 
+function breadthSampleCount(breadth: MarketOverview['breadth']): number | null {
+  if (!breadth) return null;
+  let total = 0;
+  for (const count of [breadth.up, breadth.flat, breadth.down]) {
+    if (count == null || !Number.isSafeInteger(count) || count < 0) return null;
+    total += count;
+  }
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
+}
+
 function BreadthPanel({ m }: { m: MarketOverview }) {
   const b = m.breadth;
-  const hasRatios = b?.up_ratio !== null && b?.up_ratio !== undefined
+  const title = m.basis?.mode === 'close' && m.basis.source === 'mairui' ? '正式日线涨跌分布'
+    : m.basis?.mode === 'intraday' ? '盘中涨跌分布' : '涨跌分布';
+  const hasUpRatio = b?.up_ratio != null;
+  const sampleCount = breadthSampleCount(b);
+  const hasRatios = hasUpRatio
     && b.down_ratio !== null && b.down_ratio !== undefined
     && b.flat_ratio !== null && b.flat_ratio !== undefined;
   return (
-    <section className="panel side-panel" data-testid="breadth-panel">
-      <div className="panel-head"><span className="panel-title">{m.basis?.mode === 'close' ? '正式日线涨跌分布' : '涨跌分布'}</span></div>
+    <section className="panel side-panel" data-testid="breadth-panel" aria-label={title}>
+      <div className="panel-head"><span className="panel-title">{title}</span></div>
       {!b ? <div className="muted small hz-empty">涨跌家数暂不可用</div> : null}
       <div className="breadth">
         {b && hasRatios ? <div className="breadth-bar" aria-label={`上涨 ${countText(b.up)} 家，平盘 ${countText(b.flat)} 家，下跌 ${countText(b.down)} 家`}>
@@ -118,7 +172,11 @@ function BreadthPanel({ m }: { m: MarketOverview }) {
           <div><label>涨停</label><b className="mono up">{countText(b?.limit_up)}</b></div>
           <div><label>跌停</label><b className="mono down">{countText(b?.limit_down)}</b></div>
           <div><label>两市成交额</label><b className="mono">{fmtAmount(m.turnover_total)}</b></div>
-          <div><label>上涨占比</label><b className="mono">{b?.up_ratio === null || b?.up_ratio === undefined ? '—' : `${fmtNum(Number(b.up_ratio) * 100, 1)}%`}</b></div>
+          <div>
+            <label>上涨占比</label>
+            <b className="mono">{hasUpRatio ? `${fmtNum(Number(b.up_ratio) * 100, 1)}%` : '—'}</b>
+            {hasUpRatio && <div className="muted small">{sampleCount === null ? '计算家数未知' : `按 ${sampleCount} 家计算`}</div>}
+          </div>
         </div>
       </div>
     </section>
@@ -148,18 +206,27 @@ function RegimePanel({ m }: { m: MarketOverview }) {
   );
 }
 
-/** 契约 v0.2.7 §7.3 /market/sector-flows：行业/概念涨跌与主力资金（盘后数据，上一交易日；不轮询） */
+/** 契约 v0.2.7 §7.3 /market/sector-flows：行业/概念涨跌与板块资金（盘后数据，不轮询） */
 function SectorPanel() {
   const [kind, setKind] = useState<SectorKind>('industry');
   const q = useSectorFlows(kind);
-  const maxAbs = Math.max(1, ...(q.data?.items ?? []).map((x) => Math.abs(Number(x.main_net ?? 0))));
+  const items = q.data?.items ?? [];
+  const usesNetInflow = items.some((x) => x.net_inflow !== undefined) && items.every((x) => x.main_net === null);
+  const flowField: 'net_inflow' | 'main_net' = usesNetInflow ? 'net_inflow' : 'main_net';
+  const hasReceiptTime = items.some((x) => Boolean(x.received_at));
+  const maxAbs = Math.max(1, ...items.map((x) => Math.abs(Number(x[flowField] ?? 0))));
   const cols: ColumnsType<SectorFlow> = [
     { title: '#', key: 'rank', width: 40, render: (_v, _r, i) => <span className="mono muted">{i + 1}</span> },
-    { title: kind === 'industry' ? '行业' : '概念', dataIndex: 'name', width: 170 },
+    {
+      title: kind === 'industry' ? '行业' : '概念', dataIndex: 'name', width: 170,
+      render: (name: string, r) => (kind === 'concept'
+        ? <>{name} <span className="muted small mono">{r.sector_code}</span></>
+        : name),
+    },
     { title: '涨跌幅', dataIndex: 'change_pct', width: 90, align: 'right', render: (v: string | null) => <span className={`mono ${pctClass(v)}`}>{v === null ? '—' : `${signed(v)}%`}</span> },
     {
-      title: '主力净流入', dataIndex: 'main_net', render: (v: string | null) => {
-        if (v === null) return <span className="muted">—</span>;
+      title: usesNetInflow ? '净流入' : '主力净流入', dataIndex: flowField, render: (v: string | null | undefined) => {
+        if (v === null || v === undefined) return <span className="muted">—</span>;
         const n = Number(v);
         return (
           <span className="flow-cell">
@@ -178,14 +245,24 @@ function SectorPanel() {
         </Link>
       ) : <span className="muted">—</span>),
     },
+    ...(hasReceiptTime ? [{
+      title: '实收 / 修订', key: 'received_at', width: 160,
+      render: (_v: unknown, r: SectorFlow) => (r.received_at
+        ? <span className="mono small">{r.is_revision ? '修订' : '实收'} {fmtTime(r.received_at)}</span>
+        : <span className="muted">—</span>),
+    }] : []),
   ];
+  const sourceNote = q.data?.sources.length
+    ? ` · 本人许可（${q.data.sources.map((s) => `${labelOf(PROVIDER, s.provider) ?? s.provider}${s.endpoint ? ` ${s.endpoint}` : ''}`).join('、')}）`
+    : '';
+  const queryNote = q.data?.query_as_of ? ` · 查询截至 ${fmtTime(q.data.query_as_of)}` : '';
   return (
     <section className="panel sector-panel" data-testid="sector-panel">
       <div className="panel-head">
         <span className="panel-title">板块资金</span>
         <Segmented size="small" value={kind} onChange={(v) => setKind(v as SectorKind)} options={[{ value: 'industry', label: '行业' }, { value: 'concept', label: '概念' }]} />
         <span className="muted small" data-testid="sector-meta">
-          按主力净流入排序 · 盘后数据{q.data ? `（${q.data.trade_date ?? '交易日期暂不可用'}${q.data.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, q.data.taxonomy) ?? '未知')}` : ''}）` : ''}
+          {usesNetInflow ? '按流入资金排序' : '按主力净流入排序'} · 盘后数据{q.data ? `（${q.data.trade_date ?? '交易日期暂不可用'}${q.data.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, q.data.taxonomy) ?? '未知')}` : ''}）` : ''}{sourceNote}{queryNote}
         </span>
         <span className="spacer" />
         {q.data ? <DataStatusTag status={q.data.data_status} asOf={q.data.data_as_of} gaps={q.data.gaps} /> : null}

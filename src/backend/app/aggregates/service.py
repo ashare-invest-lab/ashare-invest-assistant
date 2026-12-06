@@ -16,16 +16,13 @@ from app.aggregates.market_overview import MarketOverview, build_market_overview
 from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.accounts import (
-    accounts,
-    broker_position_snapshots,
-)
+from app.config_files import MarketRulesConfig
+from app.db.tables.accounts import accounts
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
 from app.db.tables.realtime import daily_reports, user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.domain.portfolio import instrument_kind
-from app.importing.pipeline import live_snapshots
 from app.schemas.enums import (
     DataGapScope,
     DataStatus,
@@ -67,6 +64,9 @@ def market(
     clock: m.MarketClock | None = None,
     query_as_of: dt.datetime | None = None,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> m.MarketOverview | MarketOverview:
     if isinstance(conn, m.MarketClock):
         return m.MarketOverview(
@@ -83,7 +83,10 @@ def market(
         )
     if user_id is None or clock is None or query_as_of is None:
         raise TypeError("market requires conn, user_id, clock and query_as_of")
-    return build_market_overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return build_market_overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )
 
 
 def terminal(
@@ -96,6 +99,7 @@ def terminal(
     *,
     stale_threshold_s: int,
     _focus_only: bool = False,
+    quote_as_of: dt.datetime | None = None,
 ) -> m.Terminal:
     # Keep the daily_snapshot -> daily_bars -> aggregates.service import path acyclic.
     from app.marketdata.quotes_read import read_quotes
@@ -118,7 +122,7 @@ def terminal(
     # Existing own-account reader reuses real imports/holdings/T+1; unlike build_portfolio,
     # it never reads unscoped market.daily_bars or another certificate's cache.
     account = (
-        _account(conn, account_id, now.astimezone(dt.timezone(dt.timedelta(hours=8))).date())
+        _account(conn, account_id, now.astimezone(dt.timezone(dt.timedelta(hours=8))).date(), now)
         if account_id
         else None
     )
@@ -143,7 +147,11 @@ def terminal(
         {
             item.security_code: item
             for item in read_quotes(
-                conn, user_id, tuple(sorted(master)), stale_threshold_s=stale_threshold_s
+                conn,
+                user_id,
+                tuple(sorted(master)),
+                stale_threshold_s=stale_threshold_s,
+                **({"as_of": quote_as_of} if quote_as_of is not None else {}),
             ).items
         }
         if master
@@ -170,17 +178,22 @@ def terminal(
             change_pct=item.change_pct,
             amount=item.amount,
             t=dt.datetime.fromisoformat(item.t),
+            closing_snapshot_at=item.closing_snapshot_at,
+            formal_close_at=item.formal_close_at,
         )
         for code, item in quotes.items()
         if code in master and item.price is not None and item.t is not None
     }
     priced: set[str] = set()
+    post_close_holdings = 0
     valuations: dict[str, tuple[Decimal, dt.datetime | None]] = {}
     for code, held in positions.items():
         current_quote = row_quotes.get(code)
         at: dt.datetime | None
         if current_quote is not None:
             price, at = Decimal(current_quote.price), current_quote.t
+            if quotes[code].post_close_snapshot:
+                post_close_holdings += 1
         elif code in master and held.price is not None:
             price, at = held.price, held.price_at
         else:
@@ -206,10 +219,11 @@ def terminal(
             priced.add(code)
             valuations[code] = held.qty * price, at
     cash_known = account is not None and account.cash is not None
-    cash = account.cash if account and account.cash is not None else Decimal(0)
+    cash = account.cash if account else None
+    verified = getattr(account, "positions_verified", True)
     market_value = sum((value for value, _ in valuations.values()), Decimal(0))
-    total = market_value + cash
-    if account is not None and not cash_known:
+    total = market_value + cash if cash is not None and verified else None
+    if account is not None and not cash_known and "cash" not in gaps:
         gaps["cash"] = gap(
             "cash", "未录入可核实的现金余额，仓位比例不可计算。", GapReason.USER_INPUT_MISSING
         )
@@ -244,14 +258,16 @@ def terminal(
             holding_value = valuations[code][0]
             pnl = (
                 holding_value - position.cost_total
-                if code in priced and position.cost_known
+                if verified and code in priced and position.cost_known
                 else None
             )
             holding = m.TerminalHolding(
                 qty=str(position.qty),
                 sellable_qty=str(position.sellable),
                 cost_price=str(cost),
-                weight_pct=str(holding_value / total * 100) if total > 0 else "0",
+                weight_pct=str(holding_value / total * 100)
+                if total is not None and total > 0
+                else None,
                 pnl=str(pnl) if pnl is not None else None,
                 pnl_pct=str(pnl / position.cost_total * 100)
                 if pnl is not None and position.cost_total > 0
@@ -291,7 +307,7 @@ def terminal(
     result_rows.sort(
         key=lambda row: (
             0 if row.holding else 1 if row.focus else 2,
-            -Decimal(row.holding.weight_pct)
+            -valuations[row.security_code][0]
             if row.holding
             else Decimal(watch_order.get(row.security_code, 0)),
             row.security_code,
@@ -300,7 +316,10 @@ def terminal(
     account_out = None
     if account_id is not None and account is not None:
         day_gap: m.Gap | None
-        if account_gaps is None:
+        if not verified:
+            day_pnl = None
+            day_gap = gap("account.pnl_day", "当前持仓数量无法核对。", GapReason.USER_INPUT_MISSING)
+        elif account_gaps is None:
             # Account readers without gap facts cannot prove the P&L inputs (e.g. test doubles).
             day_pnl = None
             day_gap = gap("account.pnl_day", "缺少账户输入的核验信息，日盈亏不可计算。")
@@ -317,24 +336,25 @@ def terminal(
             )
         if day_gap is not None:
             gaps.setdefault(day_gap.key, day_gap)
-        status = pnl_day.account_status(bool(positions), cash_known, gaps.values())
+        available = getattr(account, "cash_available", None)
+        status = pnl_day.account_status(
+            bool(positions), cash_known or available is not None, gaps.values()
+        )
         if status is DataStatus.FRESH and valuations:
             oldest = min((at for _, at in valuations.values() if at is not None), default=None)
             status = pnl_day.account_status(
                 bool(positions), cash_known, gaps.values(), oldest, latest_close_at(conn, now)
             )
         rounded_pnl = day_pnl.quantize(Decimal("0.01")) if day_pnl is not None else None
-        snap = conn.execute(
-            live_snapshots(account_id)
-            .order_by(broker_position_snapshots.c.version_no.desc())
-            .limit(1)
-        ).first()
-        available = snap.cash_available if snap and snap.cash_available is not None else cash
         account_out = m.Account(
             account_id=account_id,
-            total_assets=str(total),
-            cash_available=str(available),
-            position_pct=str(market_value / total * 100) if cash_known and total > 0 else None,
+            total_assets=str(total) if total is not None else None,
+            post_close_snapshot_holdings=post_close_holdings if verified else None,
+            cash_available=str(available) if available is not None else None,
+            cash_available_basis=getattr(account, "cash_available_basis", None),
+            position_pct=str(market_value / total * 100)
+            if total is not None and total > 0
+            else None,
             pnl_day=format(abs(rounded_pnl) if rounded_pnl == 0 else rounded_pnl, "f")
             if rounded_pnl is not None
             else None,
@@ -386,6 +406,7 @@ def today(
     stale_threshold_s: int,
 ) -> m.Today:
     from app.marketdata.daily_snapshot import active_licence_id
+    from app.marketdata.opening_auction_read import zero_grid_opening_auction_hint
 
     base = terminal(
         conn,
@@ -396,6 +417,7 @@ def today(
         "all",
         stale_threshold_s=stale_threshold_s,
         _focus_only=True,
+        quote_as_of=now,
     )
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
@@ -440,6 +462,10 @@ def today(
         if any(row.holding is not None for row in base.rows)
         else None
     )
+    trading_day = (
+        clock.session is not MarketSession.NON_TRADING_DAY
+        and clock.trade_date == now.astimezone(t_view.BEIJING).date()
+    )
     focus = []
     for row in base.rows:
         view = None
@@ -447,21 +473,35 @@ def today(
             code = row.security_code
             qty = Decimal(row.holding.qty)
             bought, sold = trades.get(code, (Decimal(0), Decimal(0)))
+            bars = (
+                t_view.today_bars(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None else ()
+            )
+            opening_auction_hint = None
+            if (
+                trading_day and licence is not None and bars
+                and all(
+                    not bar.incomplete and not bar.unit_pending and bar.volume == bar.amount == 0
+                    for bar in bars
+                )
+            ):
+                opening_auction_hint = zero_grid_opening_auction_hint(
+                    conn, code, clock.trade_date, now, licence=licence,
+                )
+            history = (
+                t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
+                if licence is not None else t_view.History(())
+            )
             view = t_view.build(
                 code=code,
                 security_type=row.holding.security_type,
                 base_qty=qty - bought + sold,
                 sold_today=sold,
                 holding_sellable=Decimal(row.holding.sellable_qty),
-                bars=t_view.today_bars(conn, code, clock.trade_date, now, licence=licence)
-                if licence is not None
-                else (),
-                history=t_view.history_volumes(conn, code, clock.trade_date, now, licence=licence)
-                if licence is not None
-                else (),
+                bars=bars,
+                history=history,
                 now=now,
-                trading_day=clock.session is not MarketSession.NON_TRADING_DAY
-                and clock.trade_date == now.astimezone(t_view.BEIJING).date(),
+                trading_day=trading_day,
                 # 未接调度事实源（T-B185 裁定②）：仓库里没有分时拉取排程（任务注册和 ingest
                 # 入口都没有），无法得出真值，先保留 False，按 §3.7⑥ 没数据即 unavailable。
                 # 事实源随 T-A209 M0（真实盘中采集器）立项后再接。
@@ -474,7 +514,13 @@ def today(
                 snapshot_at=basis.snapshot_at if basis is not None else None,
                 previous_open=previous_open,
                 licence_available=licence is not None,
+                opening_auction_hint=opening_auction_hint,
             )
+            if (licence is not None and view.vwap is not None and view.volume_ratio is None
+                    and history.reference_days):
+                view.post_close_reference = t_view.post_close_reference(
+                    conn, code, clock.trade_date, now, licence=licence, history=history,
+                )
         focus.append(
             m.TodayRow(**{k: getattr(row, k) for k in m.TerminalRow.model_fields}, t_view=view)
         )

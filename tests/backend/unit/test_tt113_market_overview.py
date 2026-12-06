@@ -50,6 +50,7 @@ from app.api.v1 import aggregates as routes
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE
 from app.common.errors import install_exception_handlers
+from app.config import Settings
 from app.db.tables.licences import user_data_licence_holds, user_data_licence_status
 from app.db.tables.market import (
     daily_bars,
@@ -72,17 +73,8 @@ INTRADAY_BATCH = uuid.UUID("00000000-0000-0000-0000-00000000b371")
 PIT_FUTURE_BATCH = uuid.UUID("00000000-0000-0000-0000-00000000b372")
 
 
-def fixture_settings() -> SimpleNamespace:
-    # config/realtime.yaml sets quote_interval_s=15 and stale_threshold_s=null.
-    # RealtimeIntervals.effective_stale_threshold_s therefore evaluates to 30.
-    return SimpleNamespace(
-        business=SimpleNamespace(
-            market_rules={},
-            realtime=SimpleNamespace(
-                intervals=SimpleNamespace(effective_stale_threshold_s=30)
-            ),
-        )
-    )
+def fixture_settings() -> Settings:
+    return Settings(app_env="test", database_url=None, redis_url=None, _env_file=None)
 
 
 @pytest.fixture(autouse=True)
@@ -452,6 +444,8 @@ class FixtureConnection:
     def execute(self, statement: Any) -> FixtureResult:
         if not hasattr(statement, "selected_columns") or not hasattr(statement, "_where_criteria"):
             raise AssertionError(f"fixture only executes SQLAlchemy SELECT statements: {statement!r}")
+        if "index_daily_bar_versions" in str(statement):
+            return FixtureResult([])
         source_rows = self._candidates(statement)
         legacy_head = list(statement.selected_columns) == [quotes_snapshot.c.batch_id]
         criteria = statement._where_criteria

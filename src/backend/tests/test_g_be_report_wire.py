@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import nullcontext
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, Mock
@@ -45,8 +47,10 @@ from app.db.tables.accounts import (
     holdings,
     import_batches,
 )
+from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import VIEW_COLUMNS, user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import daily_reports, pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
@@ -273,6 +277,62 @@ def test_report_normalized_amount_without_scoped_unit_evidence(
     assert Decimal(value) == Decimal("1234.56")
     assert len(gaps) == 1
     assert gaps[0].endswith("documented_unit_scope_pending_live_verification")
+
+
+@pytest.mark.parametrize(("verified_minute", "endpoint_key", "parser_marker", "should_resolve"), [
+    (24, "daily_bars.history", None, True),
+    (31, "daily_bars.history", None, False),
+    (24, "realtime.quotes", None, False),
+    (5, "daily_bars.history", None, False),
+    (5, "daily_bars.history", "same", True),
+    (5, "daily_bars.history", "wrong", False),
+    (24, "daily_bars.history", "wrong", False),
+])
+def test_report_known_unit_is_frozen_only_when_proved_before_cutoff(
+    world: Connection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    verified_minute: int, endpoint_key: str, parser_marker: str | None, should_resolve: bool,
+) -> None:
+    from app.ingest import daily_bars as native
+
+    received = at(17, 10).astimezone(dt.UTC)
+    item, run = uuid.uuid4(), uuid.uuid4()
+    parser_sha = hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest()
+    run_stats: dict[str, Any] = {"fetched_at": received.isoformat(), "inserted": 1}
+    if parser_marker:
+        run_stats["amount_parser_sha256"] = parser_sha if parser_marker == "same" else "0" * 64
+    world.execute(insert(pipeline_runs).values(
+        id=run, kind="daily_batch", run_date=DAY, step="daily_bars.fetch",
+        status="ok", started_at=at(17, 9), finished_at=at(17, 10),
+        stats=run_stats,
+    ))
+    world.execute(insert(outbox).values(
+        id=item, pipeline_run_id=run, user_id=OWNER, source_licence_id=LICENCE,
+        receipt_id=uuid.uuid4(), receipt_digest="0" * 64, kind="mairui_daily_bars",
+        idempotency_key=str(item), trade_date=DAY, batch_kind="daily", batch_seq=0, status="done",
+    ))
+    world.execute(insert(ingest_request_log).values(
+        id=uuid.uuid4(), priority="P0", requester="ingest", licence_id=LICENCE,
+        dataset="daily_bars", endpoint_key=endpoint_key, symbols_count=1,
+        dedup_key=f"transport:{item}:{CODES[0]}:{DAY}:{DAY}:{uuid.uuid4()}",
+        status="done", http_status=200, requested_at=at(17, 9), finished_at=received,
+    ))
+    registry = tmp_path / "daily-amount-unit.json"
+    registry.write_text(json.dumps({
+        "source": "mairui", "endpoint": "/hsstock/history/{code}/d/n", "field": "a",
+        "markets": ["SH", "SZ"], "unit": "CNY", "multiplier": 1,
+        "parser_sha256": parser_sha,
+        "verified_at": at(17, verified_minute).isoformat(),
+        "received_from": at(17, 0).isoformat(), "evidence_sha256": "1" * 64,
+    }), encoding="utf-8")
+    monkeypatch.setenv("DAILY_AMOUNT_UNIT_EVIDENCE", str(registry))
+    analyzed_report_source(world)
+    body = report_body(world)
+    _, value, gaps = report_amount(body, CODES[0])
+    assert value == "1234.5600"
+    proof = next(e for e in body["evidence"] if e["id"] == CODES[0] + ":dimension:f.amount")
+    assert (gaps == []) == should_resolve
+    assert (proof["provider"] == "mairui" and proof["epistemic_type"] == "fact") == should_resolve
+    assert any(g["key"].endswith("capital.f.main_net_20d") for g in body["gaps"])
 
 
 def test_report_does_not_borrow_another_observations_amount_basis(world: Connection) -> None:
@@ -1257,3 +1317,177 @@ def test_report_freezes_cash_inputs(
     body = report_body(world)
     assert body["account"]["pnl_day"] == expected
     assert any(g["key"] == "account.pnl_day" for g in body["gaps"]) == (expected is None)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "confirmed",
+        "missing-balance",
+        "late-trade-commit",
+        "late-trade-row",
+        "wrong-owner",
+        "wrong-stock",
+        "wrong-currency",
+        "wrong-quantity",
+        "same-second",
+        "ambiguous-trades",
+        "late-source-flow",
+        "later-flow",
+        "same-second-flow",
+        "wrong-close",
+        "late-close",
+        "sold",
+        "sold-missing-balance",
+        "sold-unknown-quantity",
+        "sold-incomplete",
+        "sold-no-licence",
+    ],
+)
+def test_report_uses_only_corroborated_intraday_receipt(
+    world: Connection, broker_pnl_world: tuple[uuid.UUID, uuid.UUID], case: str
+) -> None:
+    a, flow_batch = broker_pnl_world
+    code = CODES[0]
+    sale = case.startswith("sold")
+    starting_cash = 1000 if sale else 2000
+    starting_qty = 200 if sale else 0
+    record_broker_snapshot(world, a, 1, BROKER_BASE_AT, starting_cash, {code: 200} if sale else {})
+    morning: dict[str, int | None] = {code: 1 if case == "wrong-quantity" else starting_qty}
+    if case == "sold-unknown-quantity":
+        morning[code] = None
+    if case == "sold-incomplete":
+        morning[CODES[1]] = 100  # The empty ledger cannot explain this other holding.
+    record_broker_snapshot(world, a, 2, at(10, 0), starting_cash, morning)
+    if sale:
+        world.execute(
+            text("""INSERT INTO app.opening_positions
+                (account_id,security_code,quantity,cost_price,as_of_date)
+                VALUES (:a,:code,200,5,:day)"""),
+            {"a": a, "code": code, "day": BROKER_BASE_DAY},
+        )
+        world.execute(
+            update(daily_bars)
+            .where(daily_bars.c.code == code, daily_bars.c.trade_date == BROKER_BASE_DAY)
+            .values(open=5, high=5, low=5, close=5)
+        )
+    if case == "sold-no-licence":
+        world.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == LICENCE)
+            .values(paused_until=at(19, 0))
+        )
+    world.execute(
+        update(broker_position_snapshots)
+        .where(broker_position_snapshots.c.account_id == a)
+        .values(currency="USD" if case == "wrong-currency" else "CNY")
+    )
+    market = update(daily_bars).where(daily_bars.c.code == code, daily_bars.c.trade_date == DAY)
+    world.execute(market.values(open=5, high=5, low=5, close=5))
+    if case == "wrong-close":
+        world.execute(market.values(source_licence_id=uuid.UUID(int=106)))
+    if case == "late-close":
+        world.execute(market.values(fetched_at=at(18, 1)))
+    owner = OWNER
+    if case == "wrong-owner":
+        owner = uuid.uuid4()
+        world.execute(
+            insert(users).values(
+                id=owner,
+                username="synthetic_receipt",
+                password_hash=uuid.uuid4().hex,
+                role="user",
+                status="approved",
+            )
+        )
+    stamp = at(10, 0) if case == "same-second" else at(14, 40)
+    batch_id = world.execute(
+        insert(import_batches)
+        .values(
+            user_id=owner,
+            account_id=a,
+            kind="trades",
+            status="committed",
+            created_at=at(15, 0),
+            committed_at=at(18, 1) if case == "late-trade-commit" else at(15, 1),
+        )
+        .returning(import_batches.c.id)
+    ).scalar_one()
+    for n in range(2 if case == "ambiguous-trades" else 1):
+        tid = uuid.uuid4()
+        row = {
+            "security_code": CODES[1] if case == "wrong-stock" else code,
+            "side": "sell" if sale else "buy",
+            "qty": "200",
+            "_balance": None if case.endswith("missing-balance") else ("2000" if sale else "1000"),
+            "trade_date": DAY.isoformat(),
+            "trade_time": stamp.strftime("%H:%M:%S"),
+        }
+        world.execute(
+            text("""INSERT INTO app.trades (id,user_id,account_id,security_code,side,quantity,price,
+              cash_balance_after,trade_date,traded_at,created_at,source,import_batch_id,import_row_no)
+              VALUES (:id,:u,:a,:code,:side,200,5,:cash,:day,:stamp,:created,'import',:b,:n)"""),
+            {
+                "id": tid,
+                "u": OWNER,
+                "a": a,
+                "code": code,
+                "side": row["side"],
+                "cash": row["_balance"],
+                "day": DAY,
+                "stamp": stamp,
+                "created": at(18, 1) if case == "late-trade-row" else at(15, 1),
+                "b": batch_id,
+                "n": n + 1,
+            },
+        )
+        world.execute(
+            text("""INSERT INTO app.import_rows
+               (batch_id,row_no,kind,status,normalized,committed_trade_id)
+               VALUES (:b,:n,'trade','ok',CAST(:data AS jsonb),:id)"""),
+            {"b": batch_id, "n": n + 1, "data": json.dumps(row), "id": tid},
+        )
+    rebuild_holdings(world, a)
+    world.execute(update(holdings).where(holdings.c.account_id == a).values(rebuilt_at=at(15, 1)))
+    if case in {"late-source-flow", "later-flow", "same-second-flow"}:
+        if case == "late-source-flow":
+            world.execute(
+                update(import_batches)
+                .where(import_batches.c.id == flow_batch)
+                .values(committed_at=at(18, 1))
+            )
+        world.execute(
+            insert(cash_movements).values(
+                account_id=a,
+                import_batch_id=flow_batch,
+                amount=400,
+                kind="deposit",
+                occurred_at={
+                    "late-source-flow": at(11, 0),
+                    "later-flow": at(15, 0),
+                    "same-second-flow": stamp,
+                }[case],
+            )
+        )
+    body = report_body(world)
+    if case == "sold":
+        summary = body["account"]
+        assert summary["total_assets"] == summary["cash"] == "2000.00"
+        assert Decimal(summary["position_pct"]) == 0
+        assert summary["pnl_day"] == "0.00"
+        assert not any(g["key"] == "account.pnl_day" for g in body["gaps"])
+    elif case == "confirmed":
+        summary = body["account"]
+        assert [
+            Decimal(summary[k]) for k in ("total_assets", "cash", "position_pct", "pnl_day")
+        ] == [2000, 1000, 50, 0]
+        assert not any(g["key"] == "account.pnl_day" for g in body["gaps"])
+    else:
+        assert body["account"] is None
+        assert any(g["key"] == "account" for g in body["gaps"])
+        if (
+            case != "late-trade-row"
+        ):  # A future ledger row blocks the entire account earlier in build.
+            assert any(
+                g["key"] == "account.pnl_day" and "时序不一致" in g["message"] for g in body["gaps"]
+            )

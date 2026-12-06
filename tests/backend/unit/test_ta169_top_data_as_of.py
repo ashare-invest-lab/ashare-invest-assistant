@@ -10,11 +10,13 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from app.aggregates import models as m
 from app.aggregates import products, service
 from app.aggregates.market_projection import (
@@ -24,6 +26,7 @@ from app.aggregates.market_projection import (
 from app.api.v1 import aggregates as routes
 from app.api.v1 import daily_reports as report_routes
 from app.auth import deps
+from app.config_files import MarketRulesConfig
 from app.marketdata import quotes_read
 from app.reports import service as report_service
 from app.schemas.enums import DataStatus, MarketSession
@@ -49,6 +52,7 @@ class World:
     watched: list[str] = field(default_factory=list)
     focused: list[str] = field(default_factory=list)
     positions: dict[str, Any] = field(default_factory=dict)
+    post_close_codes: set[str] = field(default_factory=set)
     times: dict[str, str | None] = field(default_factory=dict)
     reads: list[str] = field(default_factory=list)
 
@@ -101,7 +105,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
         return result
 
     def read_quotes(
-        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int
+        connection: Connection, owner: uuid.UUID, codes: tuple[str, ...], *, stale_threshold_s: int,
+        as_of: dt.datetime | None = None,
     ) -> Any:
         assert connection is conn and owner == OWNER
         assert (  # noqa: S101
@@ -116,6 +121,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
                     t=NOW.isoformat(),
                     data_status=DataStatus.STALE,
                     data_as_of=state.times.get(code),
+                    post_close_snapshot=code in state.post_close_codes,
                     gaps=[],
                 )
                 for code in codes
@@ -124,11 +130,17 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     conn.execute.side_effect = execute
     engine = SimpleNamespace(connect=lambda: nullcontext(conn))
+    rules_path = Path(__file__).resolve().parents[3] / "config/market_rules.yaml"
+    rules = MarketRulesConfig.model_validate(yaml.safe_load(rules_path.read_text(encoding="utf-8")))
     settings = SimpleNamespace(
         business=SimpleNamespace(
-            market_rules=None,
+            market_rules=rules,
             realtime=SimpleNamespace(
-                intervals=SimpleNamespace(pro_tier1_interval_s=60, effective_stale_threshold_s=180)
+                intervals=SimpleNamespace(
+                    pro_tier1_interval_s=60,
+                    all_market_interval_s=60,
+                    effective_stale_threshold_s=180,
+                )
             ),
         )
     )
@@ -203,10 +215,14 @@ def assert_cache(client: TestClient, path: str, response: Response) -> None:
     assert cached.headers["etag"] == tag
     model_type = m.Today if path.startswith("/api/v1/today") else m.Terminal
     model = model_type.model_validate_json(response.content)
+    until = response.headers.get("x-terminal-session-until")
+    session = (
+        {"terminal_session_until": dt.datetime.fromisoformat(until)} if until else {}
+    )
     # Isolate the top-level timestamp: row data and every other field are identical.
     changed = model.model_copy(update={"data_as_of": NOW})
-    assert routes.response(changed, tag).status_code == 200
-    assert routes.response(changed, None).headers["etag"] != tag
+    assert routes.response(changed, tag, **session).status_code == 200
+    assert routes.response(changed, None, **session).headers["etag"] != tag
 
 
 @pytest.mark.parametrize("scope", ["all", "watchlist", "holdings"])
@@ -245,6 +261,8 @@ def test_terminal_top_data_as_of_null_when_rows_all_null(
 
 
 def test_terminal_top_data_as_of_ignores_truncated_rows(world: World) -> None:
+    world.positions = {code: position() for code in CODES}
+    world.post_close_codes = {CODES[-1]}
     world.watched = CODES[:]
     world.times = {code: LATE for code in CODES}
     world.times[CODES[0]] = EARLY
@@ -252,6 +270,7 @@ def test_terminal_top_data_as_of_ignores_truncated_rows(world: World) -> None:
     response = world.client.get("/api/v1/terminal?scope=watchlist")
     assert response.status_code == 200
     payload = response.json()
+    assert payload["account"]["post_close_snapshot_holdings"] == 1
     assert len(payload["rows"]) == 300
     assert payload["truncated"] is True
     assert CODES[-1] not in {row["security_code"] for row in payload["rows"]}

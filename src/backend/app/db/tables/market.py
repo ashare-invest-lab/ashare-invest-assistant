@@ -51,6 +51,7 @@ from app.schemas.enums import (
     BarAdjust,
     Board,
     ListingStatus,
+    SectorKind,
     SecurityReconciliationKind,
     SecurityReconciliationSource,
     SecurityRiskFlag,
@@ -382,7 +383,7 @@ daily_bars = Table(
     PrimaryKeyConstraint("code", "trade_date", "adj_type"),
     one_of("adj_type", BarAdjust),
     CheckConstraint(
-        "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local')",
+        "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local', 'mairui_index')",
         name="source_allowed",
     ),
     schema=MARKET,
@@ -813,6 +814,41 @@ Index(
 )
 
 # T-B133 / 0034：只存通达信 .lc5 历史；以后的 5 分钟线读取时由 1 分钟聚合（intraday-bars §2.2）。
+minute_opening_auctions = Table(
+    "minute_opening_auctions",
+    metadata,
+    txt("code", nullable=False),
+    ts("ts", nullable=False),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id", nullable=False),
+    ts("fetched_at", nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    txt("content_fingerprint", nullable=False),
+    boolean("is_final", nullable=False),
+    money("open", nullable=False),
+    money("high", nullable=False),
+    money("low", nullable=False),
+    money("close", nullable=False),
+    money("volume"),
+    money("amount"),
+    ForeignKeyConstraint(
+        ["source_licence_id"], ["app.user_data_licences.id"], ondelete="CASCADE",
+    ),
+    PrimaryKeyConstraint("code", "ts", "source", "source_licence_id", "revision"),
+    UniqueConstraint(
+        "code", "ts", "source", "source_licence_id", "content_fingerprint",
+        name="uq_minute_opening_auction_fingerprint",
+    ),
+    one_of("source", ["mairui"]),
+    CheckConstraint("revision >= 0", name="revision_nonnegative"),
+    CheckConstraint("NOT is_final", name="finality_unverified"),
+    CheckConstraint(
+        "CAST(ts AT TIME ZONE 'Asia/Shanghai' AS time) = TIME '09:30:00'",
+        name="opening_timestamp",
+    ),
+    schema=MARKET,
+)
+
 minute5_bars = Table(
     "minute5_bars",
     metadata,
@@ -919,8 +955,264 @@ raw_payloads = Table(
     txt("status"),
     jsonb("body"),
     txt("body_hash"),
+    uuid_col("request_id"),
+    uuid_col("batch_id"),
     Column("pinned", Boolean, nullable=False, server_default=text("false")),
+    ts("index_projected_at", comment="指数正式投影提交后首次观察到的时刻"),
+    CheckConstraint(
+        "index_projected_at IS NULL OR (endpoint = '/hsindex/history/{code}/d/' "
+        "AND status IS NOT DISTINCT FROM 'projected' AND index_projected_at >= fetched_at)",
+        name="index_projection_visibility",
+    ),
     schema=MARKET,
     comment="保留 90 天（被快照引用的 pinned=true 永久保留）",
 )
 Index("ix_raw_payloads_endpoint_params", raw_payloads.c.endpoint, raw_payloads.c.params_hash)
+
+# Append-only observed index revisions. daily_bars projects the current OHLC;
+# PIT reads select the latest revision actually observed by their cutoff.
+index_daily_bar_versions = Table(
+    "index_daily_bar_versions",
+    metadata,
+    txt("code", nullable=False),
+    uuid_col("licence_id", nullable=False),
+    day("trade_date", nullable=False),
+    ts("seen_at", nullable=False),
+    num("close", nullable=False),
+    txt("bar_hash", nullable=False),
+    uuid_col("raw_payload_id", nullable=False),
+    PrimaryKeyConstraint("code", "licence_id", "trade_date", "seen_at"),
+    ForeignKeyConstraint(["raw_payload_id"], ["market.raw_payloads.id"]),
+    CheckConstraint(
+        "seen_at >= ((trade_date + time '15:30') AT TIME ZONE 'Asia/Shanghai')",
+        name="final_at",
+    ),
+    schema=MARKET,
+)
+
+# I-B2-5 / M12：按取数许可分隔的板块资金版本行，只追加。同一原回执重放不产生新行；迟到修订另起
+# revision 并保留各自的实际到达时刻，较早截止时点的读取仍得到当时的值。来源没有主力口径、成交额
+# 和涨跌家数，相应读端字段保持 NULL，不以 0 代替。
+sector_fund_flows = Table(
+    "sector_fund_flows",
+    metadata,
+    txt("kind", nullable=False, comment="industry=证监会行业；concept=概念板块"),
+    day("trade_date", nullable=False),
+    txt("sector_code", nullable=False, comment="来源板块代码 dm"),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id", nullable=False, comment="取数所用数据证书"),
+    ts("fetched_at", nullable=False, comment="本版本实际到达时刻"),
+    ts("first_seen_at", nullable=False, comment="该证书下该板块该交易日首个版本的实际到达时刻"),
+    ts("vendor_updated_at", nullable=False, comment="来源字段 t：服务端更新时间"),
+    Column("revision", BigInteger, nullable=False),
+    txt("content_fingerprint", nullable=False),
+    txt("name", nullable=False, comment="来源字段 mc"),
+    num("change_pct", comment="zdf 涨跌幅（%），原值不换算"),
+    num("inflow", comment="lrzj 流入资金（元），原值不换算"),
+    num("outflow", comment="lczj 流出资金（元），原值不换算"),
+    num("net_inflow", comment="jlr 净流入（元），原值不换算"),
+    num("net_inflow_pct", comment="jlrl 净流入率（%），原值不换算"),
+    txt("leader_code", comment="lzgdm 领涨股代码"),
+    txt("leader_name", comment="lzgmc 领涨股名称"),
+    ForeignKeyConstraint(
+        ["source_licence_id"], ["app.user_data_licences.id"], ondelete="CASCADE",
+    ),
+    PrimaryKeyConstraint(
+        "kind", "trade_date", "sector_code", "source", "source_licence_id", "revision"
+    ),
+    UniqueConstraint(
+        "kind", "trade_date", "sector_code", "source", "source_licence_id", "content_fingerprint",
+        name="uq_sector_fund_flow_fingerprint",
+    ),
+    one_of("kind", SectorKind, name="kind"),
+    one_of("source", ["mairui"], name="source"),
+    CheckConstraint("revision >= 0", name="revision_nonnegative"),
+    CheckConstraint("first_seen_at <= fetched_at", name="first_seen_not_after_receipt"),
+    schema=MARKET,
+)
+
+# 0300 第一段：按取数许可分隔的财报版本行及其取数回执账本，只追加。结构沿用已受审的
+# G-BE-READERS-4 P1 迁移 0047（#630 Grok／#670 ai.3），只带正式财报读口所需的三张表；
+# 资金流版本表与观测表仍由原席掌握。每个版本行记下取得、入库、可读时刻与所属回执，
+# 「截至某一截点本人是否已取得」由行内事实判定；修订链只能指向同一证书下同一业务键的版本。
+_READER_VERSION_OWNER = ("source", "source_licence_id")
+_READER_BATCH_KEY = (*_READER_VERSION_OWNER, "batch_id")
+_READER_RECEIPT_KEY = (*_READER_BATCH_KEY, "receipt_id")
+_READER_RECEIPT_OWNER_KEY = (*_READER_VERSION_OWNER, "receipt_id")
+_READER_REQUEST_KEY = (
+    *_READER_VERSION_OWNER,
+    "dataset",
+    "endpoint_template",
+    "subject",
+    "window_start",
+    "window_end",
+)
+_FINANCIAL_VERSION_KEY = (
+    *_READER_VERSION_OWNER,
+    "issuer_id",
+    "security_class",
+    "report_type",
+    "period_end",
+)
+
+
+def _reader_licence_fk(table: str) -> ForeignKeyConstraint:
+    return ForeignKeyConstraint(
+        ["source_licence_id"],
+        ["app.user_data_licences.id"],
+        ondelete="RESTRICT",
+        name=f"fk_{table}_licence",
+    )
+
+
+def _reader_shared_key_fk(
+    table: str, name: str, target: str, key: tuple[str, ...]
+) -> ForeignKeyConstraint:
+    return ForeignKeyConstraint(
+        key,
+        [f"market.{target}.{column}" for column in key],
+        name=f"fk_{table}_{name}",
+        deferrable=True,
+        initially="DEFERRED",
+    )
+
+
+def _reader_owner_columns() -> tuple[Column[Any], ...]:
+    return (txt("source", nullable=False), uuid_col("source_licence_id", nullable=False))
+
+
+def _reader_ledger_columns() -> tuple[Column[Any], ...]:
+    return (
+        *_reader_owner_columns(),
+        uuid_col("batch_id", nullable=False),
+        txt("dataset", nullable=False),
+        day("window_start", nullable=False),
+        day("window_end", nullable=False),
+    )
+
+
+reader_ingest_batches = Table(
+    "reader_ingest_batches",
+    metadata,
+    *_reader_ledger_columns(),
+    ts("registered_at", nullable=False),
+    PrimaryKeyConstraint(*_READER_BATCH_KEY),
+    _reader_licence_fk("reader_ingest_batches"),
+    CheckConstraint("source = 'mairui'", name="source"),
+    one_of("dataset", ["fund_flow", "financial_report"]),
+    CheckConstraint("window_start <= window_end", name="window_order"),
+    schema=MARKET,
+)
+
+reader_ingest_receipts = Table(
+    "reader_ingest_receipts",
+    metadata,
+    *_reader_ledger_columns(),
+    uuid_col("receipt_id", nullable=False),
+    txt("endpoint_template", nullable=False),
+    txt("subject", nullable=False),
+    ts("requested_at", nullable=False),
+    ts("received_at"),
+    txt("result"),
+    txt("raw_hash"),
+    txt("normalization_version"),
+    ts("paused_at"),
+    ts("committed_at"),
+    PrimaryKeyConstraint(*_READER_RECEIPT_KEY),
+    UniqueConstraint(*_READER_RECEIPT_OWNER_KEY, name="uq_reader_ingest_receipts_owner_receipt"),
+    UniqueConstraint(*_READER_REQUEST_KEY, name="uq_reader_ingest_receipts_request"),
+    _reader_shared_key_fk(
+        "reader_ingest_receipts", "batch", "reader_ingest_batches", _READER_BATCH_KEY
+    ),
+    CheckConstraint("received_at >= requested_at", name="received_at"),
+    CheckConstraint("raw_hash IS NULL OR raw_hash ~ '^[0-9A-Fa-f]{64}$'", name="raw_hash"),
+    CheckConstraint("committed_at IS NULL OR received_at IS NOT NULL", name="committed_at"),
+    schema=MARKET,
+)
+
+
+def _reader_version_evidence(
+    table: str, available: str
+) -> tuple[Column[Any] | CheckConstraint | ForeignKeyConstraint, ...]:
+    return (
+        *_reader_owner_columns(),
+        integer("revision", nullable=False),
+        jsonb("payload", nullable=False),
+        txt("payload_hash", nullable=False),
+        ts("first_seen_at", nullable=False),
+        ts("fetched_at", nullable=False),
+        ts("ingested_at", nullable=False),
+        ts(available, nullable=False),
+        ts("source_published_at"),
+        uuid_col("batch_id", nullable=False),
+        uuid_col("receipt_id", nullable=False),
+        txt("observation_key", nullable=False),
+        _reader_licence_fk(table),
+        _reader_shared_key_fk(table, "receipt", "reader_ingest_receipts", _READER_RECEIPT_KEY),
+        CheckConstraint("source = 'mairui'", name="source"),
+        CheckConstraint("revision > 0", name="revision_positive"),
+        CheckConstraint("payload_hash ~ '^[0-9a-f]{64}$'", name="payload_hash"),
+        CheckConstraint(
+            "first_seen_at <= fetched_at AND fetched_at <= ingested_at "
+            f"AND ingested_at <= {available}",
+            name="time_order",
+        ),
+        CheckConstraint(
+            f"source_published_at IS NULL OR {available} >= source_published_at",
+            name="source_published_at",
+        ),
+    )
+
+
+financial_report_versions = Table(
+    "financial_report_versions",
+    metadata,
+    *_reader_version_evidence("financial_report_versions", "available_from"),
+    uuid_col("id", nullable=False),
+    txt("code", nullable=False),
+    txt("issuer_id", nullable=False),
+    txt("security_class", nullable=False),
+    txt("report_type", nullable=False),
+    day("period_end", nullable=False),
+    txt("report_period", nullable=False),
+    day("announce_date", nullable=False),
+    boolean("is_restated", nullable=False),
+    uuid_col("supersedes_id"),
+    txt("currency"),
+    txt("amount_unit"),
+    txt("accounting_basis_id"),
+    txt("consolidation_scope_basis"),
+    txt("restatement_chain_id"),
+    PrimaryKeyConstraint(*_FINANCIAL_VERSION_KEY, "revision"),
+    UniqueConstraint("id"),
+    UniqueConstraint(
+        *_FINANCIAL_VERSION_KEY, "id", name="uq_financial_report_versions_business_id"
+    ),
+    ForeignKeyConstraint(
+        [*_FINANCIAL_VERSION_KEY, "supersedes_id"],
+        [
+            f"market.financial_report_versions.{column}"
+            for column in (*_FINANCIAL_VERSION_KEY, "id")
+        ],
+        name="fk_financial_report_versions_supersedes",
+    ),
+    one_of("report_type", ["balance", "income", "cashflow", "pershareindex"]),
+    one_of("report_period", ["q1", "h1", "q3", "fy"]),
+    CheckConstraint("announce_date > period_end", name="announce_date"),
+    CheckConstraint("jsonb_typeof(payload) = 'object'", name="payload_object"),
+    CheckConstraint("NOT is_restated OR supersedes_id IS NOT NULL", name="restatement_supersedes"),
+    CheckConstraint("supersedes_id IS NULL OR supersedes_id <> id", name="supersedes_not_self"),
+    CheckConstraint("issuer_id <> ''", name="issuer_id_nonempty"),
+    CheckConstraint("security_class <> ''", name="security_class_nonempty"),
+    schema=MARKET,
+)
+Index(
+    "ix_financial_report_versions_read",
+    financial_report_versions.c.source,
+    financial_report_versions.c.source_licence_id,
+    financial_report_versions.c.code,
+    financial_report_versions.c.report_type,
+    financial_report_versions.c.period_end.desc(),
+    financial_report_versions.c.available_from.desc(),
+    financial_report_versions.c.revision.desc(),
+)

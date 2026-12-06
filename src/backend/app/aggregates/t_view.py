@@ -51,6 +51,7 @@ CLOSE = dt.time(15, 0)
 # §3.8：过去 5 个有成交交易日、每日 240 分钟（T-R58 惯例口径，未经检验）
 HISTORY_DAYS = 5
 DAY_MINUTES = 240
+NO_TRADES = "今日无成交"
 
 
 class MinuteShortfall(NamedTuple):
@@ -64,6 +65,7 @@ class History(NamedTuple):
     volumes: tuple[Decimal | None, ...]
     missing: tuple[tuple[dt.date, int], ...] = ()
     details: tuple[MinuteShortfall, ...] = ()
+    reference_days: tuple[dt.date, ...] = ()
 
 
 def _history_gap(details: tuple[MinuteShortfall, ...]) -> models.Gap:
@@ -131,7 +133,7 @@ def volume_ratio(
     if v5 == 0:
         return None, "历史 5 日无成交"
     if today_volume == 0 or n <= 0:
-        return None, "今日无成交"
+        return None, NO_TRADES
     # 等价于 (V今 ÷ N) ÷ (V5 ÷ 1200)；合成一次除法，避免中间结果先被截到 28 位影响 HALF_UP 边界
     with localcontext() as ctx:
         ctx.prec = 50
@@ -190,6 +192,7 @@ def build(
     previous_open: dt.date | None = None,
     snapshot_at: dt.datetime | None = None,
     licence_available: bool = True,
+    opening_auction_hint: str | None = None,
 ) -> models.TView:
     local_time = now.astimezone(BEIJING).time()
     if security_type is not SecurityType.STOCK:
@@ -323,12 +326,14 @@ def build(
                 "f",
             )
         else:
-            vwap_msg = "今日无成交"
+            vwap_msg = opening_auction_hint or NO_TRADES
     volumes = history.volumes if isinstance(history, History) else history
     missing = history.missing if isinstance(history, History) else ()
     ratio, ratio_msg = volume_ratio(vol, minutes_elapsed(as_of), volumes, missing=missing)
     if ratio_msg == UNIT_PENDING and vol is None:
         ratio_msg = vwap_msg
+    elif ratio_msg == NO_TRADES and opening_auction_hint is not None:
+        ratio_msg = opening_auction_hint
     if vwap_msg:
         gaps.append(models.Gap(key="t_view.vwap", reason=GapReason.NO_SOURCE, message=vwap_msg))
     if isinstance(history, History) and history.details:
@@ -381,6 +386,7 @@ def _ranked_minutes(
     return (
         select(
             bars.ts,
+            bars.open,
             bars.close,
             bars.volume,
             bars.amount,
@@ -540,11 +546,13 @@ def history_volumes(
     volumes: list[Decimal | None] = []
     missing: list[tuple[dt.date, int]] = []
     details = []
+    selected_days = []
     for row in rows:
         (
             date_key, size, seen, pending, day_volume, checked_n, positive_n,
             low, high, amount, *matches,
         ) = row
+        selected_days.append(date_key)
         if size < DAY_MINUTES:
             volumes.append(None)
             missing.append((date_key, DAY_MINUTES - size))
@@ -557,7 +565,11 @@ def history_volumes(
         )
         factor = checked_turnover(factor, low or Decimal(0), high or Decimal(0), amount)
         volumes.append(Decimal(day_volume) * factor if factor is not None else None)
-    result = History(tuple(volumes), tuple(missing), tuple(details))
+    reference_days: tuple[dt.date, ...] = ()
+    if (len(selected_days) == HISTORY_DAYS and details
+            and all(not d.absent and not d.invalid for d in details)):
+        reference_days = tuple(selected_days)
+    result = History(tuple(volumes), tuple(missing), tuple(details), reference_days)
     known_volumes = [volume for volume in volumes if volume is not None]
     # 较早时点的查询单独计算，保留当天已缓存的快照。
     if (
@@ -567,6 +579,52 @@ def history_volumes(
     ):
         _HISTORY.setdefault(key, (now, result))
     return result
+
+
+def post_close_reference(
+    conn: Connection, code: str, day: dt.date, now: dt.datetime,
+    *, licence: uuid.UUID, history: History,
+) -> models.PostCloseVolumeRatio | None:
+    """Recalculate six complete observation grids at one cutoff, solely for /today display."""
+    from app.ingest.minute_bars_history import expected_slots
+
+    local = now.astimezone(BEIJING)
+    if local.date() != day or local.time() < CLOSE or not history.reference_days:
+        return None
+    days = (day, *history.reference_days)
+    grids = [expected_slots(d) for d in days]
+    sessions = or_(*(minute_bars.c.ts.between(grid[0], grid[-1]) for grid in grids))
+    ranked = _ranked_minutes(code, licence, now, sessions)
+    r = ranked.c
+    valid = select(ranked).where(
+        r.position == 1, r.fetched_at >= r.ts, r.is_final.is_not(None),
+        r.close > 0, r.close < float("inf"),
+        or_(
+            and_(r.volume == 0, r.amount == 0),
+            and_(r.low > 0, r.high < float("inf"), r.open.between(r.low, r.high),
+                 r.close.between(r.low, r.high)),
+        ),
+        r.amount >= 0, r.amount < MINUTE_FIELD_MAX,
+        r.volume >= 0, r.volume < MINUTE_FIELD_MAX,
+    )
+    by_time = {row.ts: row for row in conn.execute(valid)}
+    volumes = []
+    for grid in grids:
+        if any(ts not in by_time for ts in grid):
+            return None
+        rows = [by_time[ts] for ts in grid]
+        factor = share_factor((r.low, r.high, r.volume, r.amount) for r in rows)
+        raw = sum(r.volume for r in rows)
+        if factor is None or raw <= 0:
+            return None
+        volumes.append(raw * factor)
+    value, _ = volume_ratio(volumes[0], DAY_MINUTES, volumes[1:])
+    if value is None:
+        return None
+    last_bar = by_time[grids[0][-1]]
+    return models.PostCloseVolumeRatio(
+        value=value, source="mairui", as_of=last_bar.ts.astimezone(BEIJING)
+    )
 
 
 class SnapshotBasis(NamedTuple):

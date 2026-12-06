@@ -52,6 +52,24 @@ def test_daily_report_projects_legacy_account_without_cash(backend, make_client,
     assert report["account"] is None
     assert report["gaps"][:1] == frozen["gaps"]
     assert [(gap["key"], gap["reason"]) for gap in report["gaps"][1:]] == [("account", "no_source")]
+    assert report["gaps"][-1]["message"] == "缺少可核的账户估值依据。"
     assert archived == frozen
     execute.assert_called_once()
     assert execute.call_args.args[0].is_select
+
+    # A specific account valuation reason survives. A day-P&L-only gap still needs a
+    # neutral explanation for withholding cash and NAV. Never infer the archive's age.
+    for key in ("account", "account.cash", "account.total_assets", "account.pnl_day"):
+        specific = {"key": key, "reason": "user_input_missing", "message": "合成缺因"}
+        archived["gaps"] = [existing_gap, specific]
+        before = deepcopy(archived)
+        result = make_client(app=app).get(f"/api/v1/daily-reports/{day.isoformat()}")
+        assert result.status_code == 200
+        assert result.json()["account"] is None
+        expected = before["gaps"].copy()
+        if key == "account.pnl_day":
+            expected.append(
+                {"key": "account", "reason": "no_source", "message": "缺少可核的账户估值依据。"}
+            )
+        assert result.json()["gaps"] == expected
+        assert archived == before

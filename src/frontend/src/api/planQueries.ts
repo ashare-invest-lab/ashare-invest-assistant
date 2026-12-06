@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, apiGet, apiPost, newIdempotencyKey } from './client';
 import type { PlanDraftStatus } from './enums';
 import type { PlanDraft, PlanDraftConfirm, PlanDraftConfirmResult } from './planTypes';
+import type { NonExecutableReason } from './types';
 import { qk } from './queries';
 import { useCursorPages } from '../lib/cursorPaging';
 
@@ -26,6 +27,22 @@ export const usePlanDraft = (id: string) =>
     queryKey: pdk.one(id),
     queryFn: ({ signal }) => apiGet<PlanDraft>(`/plan-drafts/${encodeURIComponent(id)}`, undefined, signal),
     enabled: !!id,
+  });
+
+/** Current restrictions are separate from the frozen draft and its checklist. */
+export const useDraftCooling = (ids: string[], enabled: boolean) =>
+  useQuery({
+    queryKey: ['non-executable-reasons', 'draft-cooling', ids],
+    enabled,
+    staleTime: 0,
+    queryFn: async ({ signal }) => {
+      for (let i = 0; i < ids.length; i += 100) {
+        const { items } = await apiGet<{ items: NonExecutableReason[] }>('/non-executable-reasons',
+          { signal_ids: ids.slice(i, i + 100).join(','), status: 'active', code: 'COOLING_OFF' }, signal);
+        if (items.some((r) => r.code === 'COOLING_OFF' && r.status === 'active')) return true;
+      }
+      return false;
+    },
   });
 
 function useInvalidateDrafts() {

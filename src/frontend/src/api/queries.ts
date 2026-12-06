@@ -1,6 +1,7 @@
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
@@ -44,19 +45,28 @@ export const useMe = () =>
 
 async function readQuoteSnapshot<T extends TerminalResponse | TodayResponse>(
   client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
+  terminalScope?: TerminalScope,
 ) {
   let revalidated = false;
+  let sessionCheckedAt: string | null = null;
   const snapshot = await request<T>('GET', path, {
     params, signal,
     onResponse: (response) => {
+      if (terminalScope !== undefined && (response.ok || response.status === 304)) {
+        recordTerminalSessionCheck(client, terminalScope, response.headers.get('X-Terminal-Session-Until'));
+      }
       if (response.status !== 304) return;
       revalidated = true;
+      if (terminalScope !== undefined) {
+        const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
+        if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
+      }
       advanceQuoteObservation(client, response.headers.get('Date'));
     },
   });
   const current = revalidated ? client.getQueryData<T>(key) : undefined;
   const previous = current && current.account_id === snapshot.account_id && current.trade_date === snapshot.trade_date ? current : undefined;
-  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot) };
+  return { snapshot, previous, freshness: quoteFreshnessAt(client, snapshot), sessionCheckedAt };
 }
 
 function mergeQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status'>>(
@@ -78,8 +88,14 @@ export const useTerminal = (scope: TerminalScope) => {
   return useQuery({
     queryKey: qk.terminal(scope),
     queryFn: async ({ queryKey, signal }) => {
-      const { snapshot, previous, freshness } = await readQuoteSnapshot<TerminalResponse>(client, queryKey, '/terminal', { scope }, signal);
-      return { ...snapshot, rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness) };
+      const { snapshot, previous, freshness, sessionCheckedAt } = await readQuoteSnapshot<TerminalResponse>(
+        client, queryKey, '/terminal', { scope }, signal, scope,
+      );
+      return {
+        ...snapshot,
+        server_time: sessionCheckedAt ?? snapshot.server_time,
+        rows: mergeQuoteRows(snapshot.rows, previous?.rows, freshness),
+      };
     },
     placeholderData: keepPreviousData,
     // 契约 §8：SSE 连上时由 quote / suggestion 等事件更新；断线（或未启用）时退回 ≥ 15 秒带 If-None-Match 轮询（T-F14）
@@ -196,9 +212,10 @@ export const useDailyReportPages = (limit = 20) =>
     getNextPageParam: (last) => last.next_cursor,
   });
 
-export const useDailyReport = (date: string | undefined) =>
+export const useDailyReport = (date: string | undefined, owner?: string) =>
   useQuery({
-    queryKey: qk.dailyReport(date ?? ''),
+    // Keep the stream's date invalidation prefix. Never reuse another /me's report.
+    queryKey: owner ? [...qk.dailyReport(date ?? ''), owner] : qk.dailyReport(date ?? ''),
     queryFn: ({ signal }) => apiGet<DailyReport>(`/daily-reports/${encodeURIComponent(date!)}`, undefined, signal),
     enabled: !!date,
   });

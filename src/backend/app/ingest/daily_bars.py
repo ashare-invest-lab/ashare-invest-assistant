@@ -27,14 +27,17 @@ from sqlalchemy.engine import Connection, Engine
 from app.bj_offline_volume import CodeReject, _decimal, _is_suspended, _trade_date, market_of
 from app.common.errors import AppError
 from app.ingest import daily_lists, egress, runtime
+from app.ingest.daily_bars_multiday import MAX_PAGE_DAYS
 from app.ingest.daily_bars_plan import BEIJING, DailyBarsPlanError, segments, window_days
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError
 from app.ingest.daily_lists import STOP as LISTS_STOP
 from app.ingest.daily_lists import DailyHaltError, response_signal
+from app.ingest.daily_reference_audit import DailyReferenceAudit
 from app.ingest.egress import HALT_HARD, EgressDenied, WireNetworkError
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import (
+    SF_UNKNOWN,
     BarGap,
     DailyBar,
     DailyBarsResult,
@@ -43,6 +46,8 @@ from app.marketdata.daily_bars import (
     _record_run,
     daily_universe,
     listed_sh_sz_codes,
+    record_target_results,
+    target_results,
     upsert_daily_bars,
 )
 from app.marketdata.daily_snapshot import FINAL_AFTER
@@ -61,6 +66,10 @@ KIND = "mairui_daily_bars"
 RECOVERY_STOPPED = "daily_bars_recovery_stopped"
 CALL_CAP_REACHED = "daily_bars_call_cap_reached"
 SH_SZ_CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+BJ_ROUTE = "/bj/history/{code}/d/{adjust}/"
+BjAdjustment = Literal["n", "b"]
+BJ_ADJUSTMENTS: tuple[BjAdjustment, ...] = ("n", "b")
+BJ_STORAGE_ADJUSTMENT = {"n": "none", "b": "hfq"}
 
 
 def persist_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -88,6 +97,20 @@ Clock = Callable[[], dt.datetime]
 class DailyBarsBudget:
     kind: Literal["unset", "capped"]
     cap: int | None = None
+
+
+class OldBjCodeError(DailyHaltError):
+    """A historical BJ identity that is deliberately excluded from requests."""
+
+
+def bj_history_path(code: str, adjust: BjAdjustment = "n") -> str:
+    if not re.fullmatch(r"[0-9]{6}\.BJ", code):
+        raise DailyHaltError("bj_code_invalid")
+    if code.startswith(("43", "83", "87")):
+        raise OldBjCodeError("bj_old_code_not_requested")
+    if not code.startswith("920") or adjust not in BJ_ADJUSTMENTS:
+        raise DailyHaltError("bj_code_invalid")
+    return BJ_ROUTE.format(code=code, adjust=adjust)
 
 
 def history_path(code: str) -> str:
@@ -122,7 +145,7 @@ def validate_backfill_universe(
 ) -> None:
     if universe == "multiday_history":
         if (not capped_list or batch_kind != "backfill" or type(window_trading_days) is not int
-                or not 1 <= window_trading_days <= 8 or not codes or len(codes) != 1):
+                or not 1 <= window_trading_days <= MAX_PAGE_DAYS or not codes or len(codes) != 1):
             raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
         history_path(codes[0])
         return
@@ -149,65 +172,82 @@ def history_query(start: dt.date, end: dt.date) -> str:
     return f"?st={start.isoformat().replace('-', '')}&et={end.isoformat().replace('-', '')}"
 
 
+def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | BarGap:
+    for key in ("code", "dm", "symbol", "secu_code", "security"):
+        identity = str(row.get(key, "")).upper().replace(" ", "")
+        if identity and identity not in (code, code[:6], code.replace(".", "")):
+            raise ValueError
+    sf: object = row.get("sf")
+    if not (
+        (type(sf) is int and sf in (0, 1))
+        or (isinstance(sf, str) and sf in ("0", "1"))
+        or (isinstance(sf, float) and sf in (0, 1))
+        or (isinstance(sf, Decimal) and sf.is_finite() and sf in (0, 1))
+    ):
+        return BarGap(code, day, "no_source", SF_UNKNOWN)
+    suspended = _is_suspended(int(sf))
+    open_, high, low, close, pc, lots, amount = (
+        None if (suspended or k == "pc") and row.get(k) in (None, "")
+        else _decimal(row.get(k), k)
+        for k in ("o", "h", "l", "c", "pc", "v", "a")
+    )
+    if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
+        raise ValueError
+    if (
+        not suspended
+        and open_ is not None and high is not None and low is not None and close is not None
+        and not low <= min(open_, close) <= max(open_, close) <= high
+    ):
+        raise ValueError
+    if amount is not None and amount < 0:
+        raise ValueError
+    shares = None
+    if lots is not None:
+        sign, digits, exponent = lots.as_tuple()
+        if not isinstance(exponent, int):
+            raise ValueError
+        shares = Decimal((sign, digits, exponent + 2))
+        if shares < 0 or shares != shares.to_integral_value():
+            raise ValueError
+    return DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
+
+
 def parse_history(code: str, start: dt.date, end: dt.date, body: object) -> DailyBarsResult:
     if not isinstance(body, list):
         raise DailyHaltError("daily_bars_payload_invalid")
     seen: set[dt.date] = set()
     bars: list[DailyBar] = []
     gaps: list[BarGap] = []
+    complete = True
     try:
         for row in body:
             if not isinstance(row, dict):
                 raise ValueError
             day = _trade_date(row.get("t"))
-            if not start <= day <= end:
+            in_window = start <= day <= end
+            try:
+                if day in seen:
+                    raise ValueError
+                seen.add(day)
+                parsed = _history_row(code, day, row)
+            except (ValueError, ArithmeticError):
+                if in_window:
+                    raise
+                # Keep ignoring off-window rows for writes. A malformed one
+                # cannot support a conclusion that the target was absent.
+                complete = False
                 continue
-            if day in seen:
-                raise ValueError
-            seen.add(day)
-            for key in ("code", "dm", "symbol", "secu_code", "security"):
-                identity = str(row.get(key, "")).upper().replace(" ", "")
-                if identity and identity not in (code, code[:6], code.replace(".", "")):
-                    raise ValueError
-            sf: object = row.get("sf")
-            if not (
-                (type(sf) is int and sf in (0, 1))
-                or (isinstance(sf, str) and sf in ("0", "1"))
-                or (isinstance(sf, float) and sf in (0, 1))
-                or (isinstance(sf, Decimal) and sf.is_finite() and sf in (0, 1))
-            ):
-                gaps.append(BarGap(code, day, "no_source", "daily_bars_sf_unknown"))
+            if not in_window:
                 continue
-            suspended = _is_suspended(int(sf))
-            open_, high, low, close, pc, lots, amount = (
-                None if (suspended or k == "pc") and row.get(k) in (None, "")
-                else _decimal(row.get(k), k)
-                for k in ("o", "h", "l", "c", "pc", "v", "a")
-            )
-            if any(p is not None and p <= 0 for p in (open_, high, low, close, pc)):
-                raise ValueError
-            if (
-                not suspended
-                and open_ is not None and high is not None and low is not None and close is not None
-                and not low <= min(open_, close) <= max(open_, close) <= high
-            ):
-                raise ValueError
-            if amount is not None and amount < 0:
-                raise ValueError
-            shares = None
-            if lots is not None:
-                sign, digits, exponent = lots.as_tuple()
-                if not isinstance(exponent, int):
-                    raise ValueError
-                shares = Decimal((sign, digits, exponent + 2))
-                if shares < 0 or shares != shares.to_integral_value():
-                    raise ValueError
-            bars.append(
-                DailyBar(code, day, "none", open_, high, low, close, pc, shares, amount, suspended)
-            )
+            if isinstance(parsed, BarGap):
+                gaps.append(parsed)
+            else:
+                bars.append(parsed)
     except (ValueError, ArithmeticError):
         raise DailyHaltError("daily_bars_payload_invalid") from None
-    return DailyBarsResult(bars=tuple(bars), gaps=tuple(gaps))
+    return DailyBarsResult(
+        bars=tuple(bars), gaps=tuple(gaps), source_rows=len(body) if complete else None,
+    )
 
 
 _WIRE_NETWORK_TOKENS = frozenset({
@@ -251,6 +291,7 @@ class _SendChecks(TypedDict, total=False):
 
 
 class _TransportObserver(TypedDict, total=False):
+    persist_network_backoff: bool
     on_transport: Callable[[str, dict[str, object]], None]
 
 
@@ -279,6 +320,7 @@ class MairuiDailyBarsSource:
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
         on_transport: Callable[[str, dict[str, object]], None] | None = None,
+        persist_network_backoff: bool = False,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
@@ -314,10 +356,10 @@ class MairuiDailyBarsSource:
                     halt=halt,
                     query=history_query(start, end),
                     decimal=True,
-                    **cast(
-                        _TransportObserver,
-                        {"on_transport": observe} if on_transport is not None else {},
-                    ),
+                    **cast(_TransportObserver, {
+                        **({"on_transport": observe} if on_transport is not None else {}),
+                        **({"persist_network_backoff": True} if persist_network_backoff else {}),
+                    }),
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send))
@@ -501,7 +543,7 @@ def fetch_mairui_daily_bars(
     receipt_path: Path | None = None,
     batch_kind: str = "daily",
     run_recorder: Callable[..., None] | None = None,
-    code_ready: Callable[[str], bool] | None = None,
+    code_ready: Callable[[str], bool | None] | None = None,
     page_days: int | None = None,
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
@@ -511,6 +553,7 @@ def fetch_mairui_daily_bars(
     yield_after_page: bool = False,
     prior_calls: int = 0,
     history_checkpoint: HistoryCheckpoint | None = None,
+    reference_audit: DailyReferenceAudit | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -629,10 +672,22 @@ def fetch_mairui_daily_bars(
     page_keys = {(x.isoformat(), y.isoformat()) for x, y in pages}
     if allowed and any((a, b) not in page_keys for _, a, b in allowed):
         raise DailyBarsPlanError("daily_bars_page_plan_changed")
-    ready = {
-        code for code in codes if not yield_after_page and code_ready and code_ready(code)
-    }
-    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in ready
+    ready: set[str] = set()
+    withheld: set[str] = set()
+
+    def skip_code(code: str) -> bool:
+        state = code_ready(code) if code_ready else False
+        if state is None:
+            withheld.add(code)
+        elif state:
+            ready.add(code)
+        return state is not False
+
+    if not yield_after_page:
+        for code in codes:
+            skip_code(code)
+    skipped = ready | withheld
+    plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in skipped
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
     saved = save_plan(plan) if save_plan else plan
     planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
@@ -647,7 +702,8 @@ def fetch_mairui_daily_bars(
             user_id,
             window_trading_days,
             status="partial" if issues else "ok",
-            stats=_empty_stats(user_id, window_trading_days, codes=len(ready), issues=issues),
+            stats=_empty_stats(user_id, window_trading_days, codes=len(ready | withheld),
+                               issues=issues),
         )
         return 0
     codes = list(planned)
@@ -659,6 +715,7 @@ def fetch_mairui_daily_bars(
     yielded = False
     missing = 0
     history_evidence: dict[str, dict[str, object]] = {}
+    details: list[dict[str, str]] = []
     next_checkpoint: HistoryCheckpoint | None = None
 
     if halt.is_file() or stop.is_file():
@@ -685,8 +742,7 @@ def fetch_mairui_daily_bars(
                 yielded = True
                 break
             # Read readiness only for the portion examined on this round.
-            if code_ready and code_ready(code):
-                ready.add(code)
+            if skip_code(code):
                 continue
         if cap - calls < len(planned[code]):
             issues.extend(["daily_bars_quota_deferred"] * (len(codes) - index))
@@ -696,6 +752,7 @@ def fetch_mairui_daily_bars(
             else None
         )
         code_missing = previous["missing"] if previous else 0
+        detail_start = len(details)
         code_start = len(bars)
         first_text = previous["first"] if previous else None
         first = dt.date.fromisoformat(first_text) if first_text else None
@@ -708,6 +765,7 @@ def fetch_mairui_daily_bars(
             if halt.exists() or stop.exists():
                 batch_halted = True
                 break
+            expected_days = {day for day in days if start <= day <= end}
             try:
                 http_status, payload = send(code, start, end)
                 signal, business_code = response_signal(http_status, payload)
@@ -720,10 +778,22 @@ def fetch_mairui_daily_bars(
                 batch_halted = exc.hard
                 last_received = _stamp(now)
                 if exc.signal == Signal.IP_LIMITED:
+                    details.extend(
+                        {"code": bar.code, "trade_date": bar.trade_date.isoformat(),
+                         "missing_reason": "daily_bars_ip_limited"}
+                        for bar in bars[code_start:]
+                    )
                     del bars[code_start:]
                     history_evidence.pop(code, None)
                 if exc.signal == Signal.DATA_MISSING:
-                    code_missing += sum(start <= day <= end for day in days)
+                    code_missing += len(expected_days)
+                if exc.evidence["http_status"]:
+                    reason = (Signal.DATA_MISSING.value if exc.signal == Signal.DATA_MISSING
+                              else f"daily_bars_{exc.signal.value}")
+                    details.extend(
+                        {"code": code, "trade_date": day.isoformat(), "missing_reason": reason}
+                        for day in sorted(expected_days)
+                    )
                 break
             except PageAlreadyReadyError:
                 ready.add(code)
@@ -766,9 +836,13 @@ def fetch_mairui_daily_bars(
                 if isinstance(payload, DailyBarsResult)
                 else ()
             )
-            expected_days = {day for day in days if start <= day <= end}
+            page = (
+                payload if isinstance(payload, DailyBarsResult) else DailyBarsResult(bars=received)
+            )
             if http_status != 200:
                 all_pages_ok = False
+                page = DailyBarsResult()  # No complete successful history response.
+            details.extend(target_results(page, [code], expected_days, last_received))
             if http_status == 200 and isinstance(payload, DailyBarsResult) and window_trading_days:
                 candidate = _history_first(payload.history_confirmation, code, days)
                 if payload.history_confirmation is not None and candidate is None:
@@ -842,6 +916,7 @@ def fetch_mairui_daily_bars(
             and earliest == first
             and seen_count == sum(day >= first for day in days)
         ):
+            del details[detail_start:]  # Confirmed pre-listing dates are outside the target.
             code_missing = 0
             history_evidence[code] = {
                 "status": "ok",
@@ -876,14 +951,13 @@ def fetch_mairui_daily_bars(
     fetched_at = last_received if last_received is not None else _stamp(now)
     written = 0
     if bars:
-        upsert = upsert_daily_bars(
-            conn,
-            DailyBarsResult(bars=tuple(bars)),
-            source=MairuiDailyBarsSource.name,
-            licence_id=grant.licence_id,
-            fetched_at=fetched_at,
-        )
-        written = upsert.inserted
+        received_bars = DailyBarsResult(bars=tuple(bars))
+        if reference_audit is None:
+            upsert = upsert_daily_bars(conn, received_bars, source=MairuiDailyBarsSource.name,
+                                       licence_id=grant.licence_id, fetched_at=fetched_at)
+        else:
+            upsert = reference_audit.store(conn, received_bars, grant.licence_id, fetched_at)
+        written = upsert.inserted + upsert.replaced
         if upsert.unchanged:
             issues.append("daily_bars_existing_key")
         issues.extend(upsert.issues)
@@ -902,12 +976,15 @@ def fetch_mairui_daily_bars(
         user_id,
         window_trading_days,
         codes=len(set(codes) | ready),
-        inserted=written,
+        inserted=upsert.inserted if bars else 0,
         unchanged=upsert.unchanged if bars else 0,
         conflicts=upsert.conflicts if bars else 0,
         missing=missing,
         issues=issues,
     )
+    record_target_results(stats, details, upsert.issues if bars else ())
+    if bars and upsert.replaced:
+        stats["replaced"] = upsert.replaced
     if universe == "multiday_history":
         observed = {b.trade_date for b in bars}
         stats["missing_dates"] = [str(d) for d in days if d not in observed]

@@ -5,10 +5,17 @@ import type { DailyReportStock, Evidence, Gap, TextWithEvidence } from '../../ap
 import { DataStatusTag } from '../../components/common';
 import { DIMENSION, GAP_REASON } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
+import { AMOUNT, dimensionGap, UNIT_PENDING } from './gapFields';
+
 const STATUS = { declared: '已声明', verified_doc: '文档核实', verified_live: '实测核实', gap: '有缺口', deprecated: '已废弃' };
-const AMOUNT = 'f.amount';
 const AMOUNT_FACT_PREFIX = AMOUNT + ' = ';
-const UNIT_PENDING = 'documented_unit_scope_pending_live_verification';
+
+function gapText({ key, reason, message }: Gap): string {
+  const { field, detail } = dimensionGap(key, message);
+  const cause = labelOf(GAP_REASON, reason) ?? '未知';
+  if (!field) return `${cause}：${message}`;
+  return detail ? `${field}：${detail}（${cause}）` : `${field} · ${cause}：${message}`;
+}
 
 function isAmountIssue(gap: Gap, issue: string): boolean {
   return gap.key === AMOUNT && (gap.message === issue || gap.message === '六维事实缺口：' + issue);
@@ -55,7 +62,9 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
   const factText = (fact: TextWithEvidence, inCapital: boolean) => {
     if (!inCapital) return fact.text;
     if (fact === amountFact && rawAmount !== null) {
-      return '成交额 ' + rawAmount + (unitPending ? '（单位待核）' : '')
+      const verified = amountEvidence?.provider === 'mairui' && amountEvidence.epistemic_type === 'fact'
+        && amountEvidence.unit === 'CNY' && !unitPending;
+      return '成交额 ' + rawAmount + (unitPending ? '（单位待核）' : verified ? ' 元' : '')
         + (amountEvidence?.epistemic_type === 'estimate' ? ' · 估算' : '');
     }
     return fact.text.startsWith(AMOUNT_FACT_PREFIX) ? fact.text + '（成交额证据归属待核）' : fact.text;
@@ -77,7 +86,7 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
             if (d === capital && isAmountIssue(g, UNIT_PENDING)) {
               return amountFact ? null : <p key={key} className="small">缺口 · 成交额单位待核</p>;
             }
-            return <p key={key} className="small">缺口 · {(labelOf(GAP_REASON, g.reason) ?? '未知')}：{g.message}</p>;
+            return <p key={key} className="small">缺口 · {gapText(g)}</p>;
           })}
         </section>)}
         <h4>六维证据（本份日报）</h4>

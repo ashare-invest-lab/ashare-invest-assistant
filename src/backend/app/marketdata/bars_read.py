@@ -1,4 +1,4 @@
-"""Bars read port: owned unadjusted daily cache; other modes remain unconnected.
+"""Bars read port for the owned daily and minute caches.
 
 No adjustment, aggregation, backfill or upstream IO is enabled here.
 Synthetic readers are installed explicitly by local/test selfchecks only.
@@ -12,11 +12,11 @@ from dataclasses import dataclass
 from typing import Annotated, Any, Protocol
 
 from fastapi import Depends
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator, model_validator
 from sqlalchemy import Engine, select
 from starlette.datastructures import QueryParams
 
-from app.auth.deps import EngineDep
+from app.auth.deps import EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import securities, security_code_history
 from app.master.search import invalid
@@ -34,8 +34,8 @@ class Bar(BaseModel):
     low: DecimalText
     close: DecimalText
     pre_close: DecimalText | None
-    volume: DecimalText
-    amount: DecimalText
+    volume: DecimalText | None
+    amount: DecimalText | None
     avg_price: DecimalText | None
     is_final: bool
 
@@ -73,6 +73,17 @@ class BarsResponse(BaseModel):
     data_as_of: str | None
     gaps: list[BarsGap]
 
+    @model_validator(mode="after")
+    def require_daily_volume_and_amount(self) -> BarsResponse:
+        if (
+            self.freq != BarFreq.M1
+            and not self.security_code.endswith(".BJ")
+            and any(item.volume is None or item.amount is None for item in self.items)
+        ):
+            raise ValueError(
+                "volume and amount are nullable only for 1m bars or BJ price-only rows"
+            )
+        return self
 
 def _day(value: str, field: str) -> dt.date:
     try:
@@ -173,10 +184,10 @@ class PlaceholderBarsReader:
         return empty_bars(row.code, row.name, query)
 
 
-def get_bars_reader(engine: EngineDep) -> BarsReader:
+def get_bars_reader(engine: EngineDep, settings: SettingsDep) -> BarsReader:
     from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 
-    return OwnedDailyBarsReader(engine)
+    return OwnedDailyBarsReader(engine, market_rules=settings.business.market_rules)
 
 
 BarsReaderDep = Annotated[BarsReader, Depends(get_bars_reader)]

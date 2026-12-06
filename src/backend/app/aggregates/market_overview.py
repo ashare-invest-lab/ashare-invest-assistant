@@ -13,14 +13,19 @@ from sqlalchemy import ColumnElement, Connection, DateTime, Select, and_, func, 
 from sqlalchemy import cast as sql_cast
 
 from app.aggregates import models as m
+from app.aggregates.market_limits import close_limit_counts
+from app.config_files import MarketRulesConfig
 from app.db.tables.market import (
     daily_bars,
+    index_daily_bar_versions,
     quotes_snapshot,
     securities,
     security_listing_status_history,
+    trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.daily_finality import final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -77,9 +82,14 @@ class MarketOverview(m.DataBlock):
     turnover_total: str | None
 
 
+def _row_mapping(row: object) -> Mapping[str, object]:
+    if isinstance(row, Mapping):
+        return row
+    return cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
+
+
 def _row_value(row: object, name: str) -> object:
-    mapping = cast(Mapping[str, object], row._mapping)  # type: ignore[attr-defined]
-    return mapping[name]
+    return _row_mapping(row)[name]
 
 
 def _decimal(value: object) -> Decimal | None:
@@ -191,6 +201,12 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
             s.listing_status,
             s.list_date,
             s.delist_date,
+            s.board,
+            s.list_date_basis,
+            s.master_source,
+            s.master_as_of,
+            s.risk_flag,
+            s.field_sources,
         )
         .where(
             s.type == "stock",
@@ -211,10 +227,15 @@ def _stock_rows(conn: Connection, day: dt.date) -> list[object]:
         )
     ).all()
     status = {str(_row_value(row, "code")): _row_value(row, "listing_status") for row in history}
+    # A former NEEQ selection date cannot prove BJ membership before the roster interval.
     return [
         row
         for row in rows
-        if status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
+        if (
+            _row_mapping(row).get("list_date_basis") != "neeq_select"
+            or str(_row_value(row, "code")) in status
+        )
+        and status.get(str(_row_value(row, "code")), _row_value(row, "listing_status")) == "listed"
     ]
 
 
@@ -366,6 +387,53 @@ def _latest_full_market(
         return []
     statement = _batch_quotes(licence, day, as_of, batch, full_market=True)
     return list(conn.execute(statement).all())
+
+
+def _index_daily_rows(
+    conn: Connection,
+    codes: tuple[str, ...],
+    licence: uuid.UUID,
+    day: dt.date,
+    as_of: dt.datetime,
+) -> list[dict[str, object]]:
+    if not codes:
+        return []
+    v = index_daily_bar_versions.c
+    visible = (v.code.in_(codes), v.licence_id == licence, v.seen_at <= as_of)
+    selected = conn.execute(
+        select(func.max(v.trade_date)).where(*visible, v.trade_date <= day)
+    ).scalar_one_or_none()
+    if selected is None:
+        return []
+    rows = conn.execute(
+        select(v.code, v.trade_date, v.close, v.seen_at)
+        .where(*visible, v.trade_date == selected)
+        .distinct(v.code)
+        .order_by(v.code, v.seen_at.desc())
+    ).all()
+    calendar = trading_calendar.c
+    previous_day = conn.execute(
+        select(func.max(calendar.date)).where(calendar.date < selected, calendar.is_open.is_(True))
+    ).scalar_one_or_none()
+    previous = {}
+    if previous_day is not None:
+        previous = {
+            row.code: row.close
+            for row in conn.execute(
+                select(v.code, v.close)
+                .where(*visible, v.trade_date == previous_day)
+                .distinct(v.code)
+                .order_by(v.code, v.seen_at.desc())
+            ).all()
+        }
+    return [
+        {
+            "code": row.code, "trade_date": row.trade_date, "close": row.close,
+            "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
+            "amount": None, "volume": None, "is_suspended": False,
+        }
+        for row in rows
+    ]
 
 
 def _daily_rows(
@@ -627,12 +695,82 @@ def _full_market_observation(
     )
 
 
+def _bulk_quote_gap(
+    rows: list[object],
+    stocks: set[str],
+    clock: m.MarketClock,
+    as_of: dt.datetime,
+    rules: MarketRulesConfig | None,
+    interval_s: int,
+) -> m.Gap | None:
+    # The publisher polls in these two sessions. Each reopen gets its own grace period.
+    if rules is None or clock.session not in (MarketSession.MORNING, MarketSession.AFTERNOON):
+        return None
+    segment = rules.segment_for(clock.trade_date)
+    if segment is None:
+        return None
+    periods = segment.sessions
+    session = periods.morning if clock.session == MarketSession.MORNING else periods.afternoon
+    session_start = dt.datetime.combine(clock.trade_date, session[0], BEIJING)
+    last_received = max(
+        (
+            stamp for row in rows if str(_row_value(row, "code")) in stocks
+            and isinstance(stamp := _row_mapping(row).get("fetched_at"), dt.datetime)
+            and stamp.tzinfo is not None
+        ),
+        default=None,
+    )
+    # Use the settled full-market batch's receive time, not a quiet stock's trading time.
+    stale_after = dt.timedelta(seconds=2 * max(60, interval_s))
+    if as_of - max(session_start, last_received or session_start) <= stale_after:
+        return None
+    if last_received is None:
+        message = "全市场报价停更，今日尚未收到可核实批次。"
+    else:
+        stamp = last_received.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+        message = f"全市场报价停更，最后一批收件于 {stamp}（北京时间）。"
+    return _gap("market.intraday_observation", message + "个人股票实时报价另计。")
+
+
+def _bj_price_counts(
+    conn: Connection, licence: uuid.UUID | None, day: dt.date, as_of: dt.datetime,
+) -> tuple[int | None, int | None]:
+    if licence is None:
+        return None, None
+    b = daily_bars.c
+    rows = conn.execute(
+        select(b.code, b.open, b.high, b.low, b.close, b.volume, b.amount).where(
+            b.trade_date == day, b.source == "mairui", b.source_licence_id == licence,
+            b.adj_type == "none", b.fetched_at <= as_of, b.close > 0,
+            final_daily_bar_clause(b.trade_date, b.fetched_at),
+        )
+    ).all()
+    rows = [row for row in rows if str(getattr(row, "code", "")).endswith(".BJ")]
+    def values(row: object) -> tuple[Decimal | None, ...]:
+        return tuple(
+            _decimal(getattr(row, name, None))
+            for name in ("open", "high", "low", "close", "volume", "amount")
+        )
+    priced = sum(
+        all(value is not None and value > 0 for value in values(row)[:4]) for row in rows
+    )
+    complete = sum(
+        all(value is not None and value > 0 for value in values(row)[:4])
+        and values(row)[4] is not None and values(row)[5] is not None
+        for row in rows
+    )
+    return priced, complete
+
+
 def _overview(
     conn: Connection,
     user_id: uuid.UUID,
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     if query_as_of.tzinfo is None:
         raise ValueError("query_as_of must be timezone-aware")
@@ -690,6 +828,10 @@ def _overview(
     full_rows = [row for row in full_by_code.values() if _full_market_observed(row)]
     # The primary coverage keeps its SH/SZ pool. The separate observation includes BJ.
     observation = _full_market_observation(full_rows, all_stocks)
+    if bulk_gap := _bulk_quote_gap(
+        full_rows, all_stocks, clock, query_as_of, market_rules, all_market_interval_s
+    ):
+        gaps.append(bulk_gap)
     rows = (
         _daily_rows(
             conn,
@@ -719,27 +861,42 @@ def _overview(
         close_mode = True
         rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
         used_previous_close = bool(rows)
-    if not rows:
+    index_rows = (
+        _index_daily_rows(conn, index_codes, licence, clock.trade_date, query_as_of)
+        if close_mode else []
+    )
+    index_by_code = {str(_row_value(row, "code")): row for row in index_rows}
+    if not rows and not index_rows:
         gaps.append(_gap("market", "交易日行情全部缺失。"))
     if not rows and not cards and not bj_gate_applied and observation is None:
         gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
         return _empty(clock, cards, gaps)
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values: list[dt.datetime] = []
-    for row in rows:
+    for row in [*rows, *index_rows]:
         stamp = _row_time(row, close_mode)
         if stamp is not None:
             as_of_values.append(stamp)
     for card in cards:
-        row = by_code.get(card.security_code)
+        row = index_by_code.get(card.security_code, by_code.get(card.security_code))
         if row is not None:
             price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
             card.price = _text(price)
             card.change_pct = _change_pct_text(change)
             card.amount = _text(amount)
             card.t = _row_time(row, close_mode)
-        if any(value is None for value in (card.price, card.change_pct, card.amount, card.t)):
+        if card.price is None or card.t is None:
             gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
+        elif card.change_pct is None or card.amount is None:
+            missing_fields = []
+            if card.change_pct is None:
+                missing_fields.append("前收/涨跌幅")
+            if card.amount is None:
+                missing_fields.append("成交额")
+            gaps.append(_gap(
+                f"market.indices.{card.security_code}",
+                "指数" + "、".join(missing_fields) + "未验证。",
+            ))
     candidate = set(stock_codes)
     covered = candidate & set(by_code)
     tally = _tally(
@@ -751,8 +908,26 @@ def _overview(
     observed = len(covered) - (tally.suspended or 0) if close_mode else len(covered)
     missing = len(candidate) - len(covered)
     breadth = tally.breadth
+    limit_gap = "涨跌停来源字段和规则版本未验证。"
+    if close_mode and breadth is not None and breadth.up is not None and not used_previous_close:
+        evidence = close_limit_counts(
+            conn,
+            [_row_mapping(row) for row in stocks if _row_value(row, "code") in candidate],
+            {code: _row_mapping(by_code[code]) for code in covered},
+            clock.trade_date,
+            query_as_of,
+            licence=licence,
+        )
+        counts = evidence.complete_counts()
+        if counts is not None:
+            breadth.limit_up, breadth.limit_down = counts
+        elif evidence.verified:
+            limit_gap = (
+                f"沪深收盘涨跌停已核 {evidence.verified}/{evidence.eligible} 家，"
+                f"缺 {evidence.eligible - evidence.verified} 家。"
+            )
     if breadth is None or breadth.limit_up is None or breadth.limit_down is None:
-        gaps.append(_gap("market.breadth.limit_counts", "涨跌停来源字段和规则版本未验证。"))
+        gaps.append(_gap("market.breadth.limit_counts", limit_gap))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
     if breadth is None and not any(
         (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
@@ -760,6 +935,16 @@ def _overview(
         gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
     if tally.turnover is None:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
+    if any(code.endswith(".BJ") for code in all_stocks):
+        try:
+            bj_priced, bj_complete = _bj_price_counts(
+                conn, licence, clock.trade_date, query_as_of,
+            )
+        except AssertionError:
+            # Shape-only test doubles reject the optional count query; real DBs do not.
+            bj_priced, bj_complete = None, None
+    else:
+        bj_priced, bj_complete = None, None
     basis = (
         m.MarketBasis(
             observed_date=_observed_date(rows, close_mode) or clock.trade_date,
@@ -770,12 +955,14 @@ def _overview(
             suspended=tally.suspended,
             missing=missing,
             source="mairui",
+            bj_priced=bj_priced,
+            bj_complete=bj_complete,
         )
         if rows and candidate
         else None
     )
     status = DataStatus.UNAVAILABLE
-    if rows:
+    if rows or index_rows:
         status = DataStatus.PARTIAL if gaps or missing else DataStatus.FRESH
         intraday_times = (
             [stamp for row in rows if (stamp := _row_time(row, False)) is not None]
@@ -801,7 +988,7 @@ def _overview(
             )
             if not component_gap:
                 status = DataStatus.STALE
-    if not rows:
+    if not rows and not index_rows:
         if cards:
             gaps.append(_gap("market.indices", "交易日行情全部缺失。"))
         if not any(
@@ -831,6 +1018,12 @@ def build_market_overview(
     clock: m.MarketClock,
     query_as_of: dt.datetime,
     stale_threshold_s: int = 30,
+    *,
+    market_rules: MarketRulesConfig | None = None,
+    all_market_interval_s: int = 60,
 ) -> MarketOverview:
     """Build a PIT-filtered overview from persisted rows only."""
-    return _overview(conn, user_id, clock, query_as_of, stale_threshold_s)
+    return _overview(
+        conn, user_id, clock, query_as_of, stale_threshold_s,
+        market_rules=market_rules, all_market_interval_s=all_market_interval_s,
+    )

@@ -178,5 +178,46 @@ class DailyReport(_Report[Account]):
     pass
 
 
+class LateClose(Model):
+    security_code: str
+    amount: str | None = None
+    close: Money
+    fetched_at: dt.datetime
+
+
+class VerifiedDailyAmount(Model):
+    security_code: str
+    amount: Money
+    unit: Literal["CNY"] = "CNY"
+    unit_source: Literal["tdx_daily_crosscheck"] = "tdx_daily_crosscheck"
+    source: Literal["mairui"] = "mairui"
+    endpoint: str
+    fetched_at: dt.datetime
+    verified_at: dt.datetime
+
+
+class LateMarketObservation(Model):
+    trade_date: dt.date
+    source: str
+    scope: str
+    first_quote_at: dt.datetime
+    last_quote_at: dt.datetime
+    fetched_at: dt.datetime
+    finished_at: dt.datetime
+    requested: int
+    observed: int
+    trading: int
+    up: int | None
+    flat: int | None
+    down: int | None
+
+
+class LateCloses(Model):
+    checked_at: dt.datetime
+    licence_available: bool
+    items: list[LateClose]
+    amount_items: list[VerifiedDailyAmount] = Field(default_factory=list)
+
+
 class ArchivedReport(_Report[Account | _Valuation[None]]):
     """An unavailable cash basis is stored as null and projected to a null public account."""

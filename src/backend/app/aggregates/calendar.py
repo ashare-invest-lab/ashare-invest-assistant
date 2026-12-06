@@ -105,3 +105,24 @@ def _calendar_rows(
     if conflicts:
         raise ValueError(f"calendar_conflict:{conflicts[0].isoformat()}")
     return [{"date": day, "is_open": expected[day]} for day in dates]
+
+
+def next_market_session_check(
+    now: dt.datetime, clock: MarketClock, rules: MarketRulesConfig
+) -> dt.datetime:
+    """Re-read at the next configured transition or when the calendar date changes."""
+    local = now.astimezone(BEIJING)
+    day = local.date()
+    midnight = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING)
+    if clock.session == MarketSession.NON_TRADING_DAY:
+        return midnight
+    segment = rules.segment_for(day)
+    if segment is None:
+        raise AppError(ErrorCode.MAINTENANCE, details={"issue": "market_rule_segment_missing"})
+    periods = segment.sessions
+    windows = (periods.call_auction, periods.morning, periods.afternoon, periods.closing_auction)
+    # The validated windows are ordered and non-overlapping. Each boundary changes
+    # the session, including a shared endpoint between two adjacent windows.
+    boundaries = {time for window in windows for time in window}
+    next_boundary = min((time for time in boundaries if time > local.time()), default=None)
+    return midnight if next_boundary is None else dt.datetime.combine(day, next_boundary, BEIJING)

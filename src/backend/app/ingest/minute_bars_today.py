@@ -12,13 +12,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
-from sqlalchemy import Connection, Engine, select, text
+from sqlalchemy import Connection, Engine, Table, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.bj_offline_volume import CodeReject, market_of
 from app.db.base import MONEY_MAX as _MAX_VALUE
-from app.db.tables.market import minute_bars
+from app.db.tables.market import minute_bars, minute_opening_auctions
 from app.ingest import daily_bars, daily_bars_consumer, daily_lists, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
@@ -95,8 +95,8 @@ def _value(value: object, *, nullable: bool) -> Decimal | None:
 
 
 def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
-    # T-B195 U8：v/a 单位、首根时刻、竞价量归属及原始 t 格式仍未验证。
-    # 沿用当前时间解析和时段过滤，保留 v/a 原值，不换算、不补零。
+    # Preserve the provider's 09:30 observation separately from the minute grid.
+    # Raw v/a are kept for unit and opening-auction reconciliation at read time.
     today_path(code)
     if not isinstance(body, list):
         raise ValueError("minute-bars today response must be a list")
@@ -110,7 +110,8 @@ def parse_today(code: str, day: dt.date, body: object) -> TodayResult:
             ts = _bar_end(row.get("t"))
             end = ts.time()
             if ts.date() != day or not (
-                dt.time(9, 31) <= end <= dt.time(11, 30)
+                end == dt.time(9, 30)
+                or dt.time(9, 31) <= end <= dt.time(11, 30)
                 or dt.time(13, 1) <= end <= dt.time(15)
             ):
                 raise ValueError("bar outside requested session")
@@ -137,37 +138,87 @@ def _fingerprint(values: dict[str, Decimal | None], *, is_final: bool) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _minute_table(bar: MinuteBar) -> Table:
+    if bar.ts.astimezone(BEIJING).time() == dt.time(9, 30):
+        return minute_opening_auctions
+    return minute_bars
+
+
+def _minute_lock(table: Table, bar: MinuteBar, licence_id: uuid.UUID) -> str:
+    timestamp = bar.ts.astimezone(dt.UTC).isoformat()
+    return f"{table.fullname}|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+
+
+def _insert_new_slots(
+    conn: Connection, ordered: list[MinuteBar], licence_id: uuid.UUID, fetched_at: dt.datetime
+) -> set[dt.datetime]:
+    """Insert first versions together. Existing slots still use the usual revision checks."""
+    if not 2 <= len(ordered) <= 241 or ordered[0].code != ordered[-1].code:
+        return set()
+    if len({bar.ts for bar in ordered}) != len(ordered):
+        return set()
+    by_table: dict[Table, list[MinuteBar]] = {}
+    locks = []
+    for bar in ordered:
+        table = _minute_table(bar)
+        locks.append(_minute_lock(table, bar, licence_id))
+        by_table.setdefault(table, []).append(bar)
+    conn.execute(text("""
+        SELECT pg_advisory_xact_lock(hashtextextended(scope, 0))
+        FROM unnest(CAST(:locks AS text[])) WITH ORDINALITY AS keys(scope, position)
+        ORDER BY position
+    """), {"locks": locks})
+    inserted: set[dt.datetime] = set()
+    for table, group in by_table.items():
+        existing = set(conn.scalars(select(table.c.ts).where(
+            table.c.code == group[0].code, table.c.ts.in_([bar.ts for bar in group]),
+            table.c.source == _SOURCE, table.c.source_licence_id == licence_id)))
+        rows = [dict(code=bar.code, ts=bar.ts, source=_SOURCE, source_licence_id=licence_id,
+                     fetched_at=fetched_at, revision=0, is_final=False,
+                     content_fingerprint=_fingerprint(bar.ohlcva, is_final=False), **bar.ohlcva)
+                for bar in group if bar.ts not in existing]
+        if rows:
+            stmt = insert(table).on_conflict_do_nothing().returning(table.c.ts)
+            inserted.update(conn.scalars(stmt, rows))
+    return inserted
+
+
 def _write_bars(
-    conn: Connection, bars: Sequence[MinuteBar], *, licence_id: uuid.UUID, fetched_at: dt.datetime
+    conn: Connection, bars: Sequence[MinuteBar], *, licence_id: uuid.UUID, fetched_at: dt.datetime,
+    bulk_new: bool = False,
 ) -> int:
     if not isinstance(licence_id, uuid.UUID):
         raise ValueError("minute-bars today requires a source licence ID")
-    written = 0
     is_final = False  # Provider completion semantics have yet to be verified.
     # Keep lock ordering stable if responses list bars in different orders.
-    for bar in sorted(bars, key=lambda bar: (bar.code, bar.ts)):
+    ordered = sorted(bars, key=lambda bar: (bar.code, bar.ts))
+    inserted = _insert_new_slots(conn, ordered, licence_id, fetched_at) if bulk_new else set()
+    written = len(inserted)
+    for bar in ordered:
+        if bar.ts in inserted:
+            continue
+        table = _minute_table(bar)
         fingerprint = _fingerprint(bar.ohlcva, is_final=is_final)
-        timestamp = bar.ts.astimezone(dt.UTC).isoformat()
-        scope = f"market.minute_bars|{bar.code}|{timestamp}|{_SOURCE}|{licence_id}"
+        scope = _minute_lock(table, bar, licence_id)
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"), {"scope": scope}
         )
         versions = (
-            select(minute_bars.c.revision, minute_bars.c.content_fingerprint)
+            select(table.c.revision, table.c.content_fingerprint)
             .where(
-                minute_bars.c.code == bar.code,
-                minute_bars.c.ts == bar.ts,
-                minute_bars.c.source == _SOURCE,
-                minute_bars.c.source_licence_id == licence_id,
+                table.c.code == bar.code,
+                table.c.ts == bar.ts,
+                table.c.source == _SOURCE,
+                table.c.source_licence_id == licence_id,
             )
-            .order_by(minute_bars.c.revision.desc())
+            .order_by(table.c.revision.desc())
         )
         for _ in range(3):
             known = conn.execute(versions).all()
             if any(row.content_fingerprint == fingerprint for row in known):
                 break
             latest = known[0] if known else None
-            stmt = insert(minute_bars).values(
+            stmt = insert(table).values(
                 code=bar.code,
                 ts=bar.ts,
                 source=_SOURCE,
@@ -179,7 +230,7 @@ def _write_bars(
                 **bar.ohlcva,
             )
             if conn.execute(
-                stmt.on_conflict_do_nothing().returning(minute_bars.c.revision)
+                stmt.on_conflict_do_nothing().returning(table.c.revision)
             ).scalar_one_or_none() is not None:
                 written += 1
                 if latest is not None:
@@ -231,6 +282,37 @@ def backfill_today(
 ) -> TodayResult:
     if dry_run:
         return parse_today(code, day, [] if body is None else body)
+    response = fetch_today(code, day, live=live, max_calls=max_calls)
+    if live is None:
+        raise DailyHaltError("minute-bars today requires controlled egress and a source licence ID")
+    if response.signal is not Signal.OK:
+        raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
+    if response.status != 200:
+        raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
+    fetched_at = live.clock()
+    parsed = parse_today(code, day, response.body)
+    if not parsed.bars:
+        return parsed
+    try:
+        with live.engine.begin() as conn:
+            written = _write_bars(
+                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at
+            )
+    except (DailyHaltError, SQLAlchemyError) as exc:
+        received = len(parsed.bars) + parsed.rejected
+        reason = str(exc) if isinstance(exc, DailyHaltError) else type(exc).__name__
+        raise DailyHaltError(
+            f"minute-bars today write failed: received={received} reason={reason}"
+        ) from None
+    return replace(parsed, written=written)
+
+
+def fetch_today(
+    code: str, day: dt.date, *, live: TodayEgress | None, max_calls: int,
+    before_send: Callable[[], None] | None = None,
+    priority: Priority = Priority.P1,
+) -> egress.EgressResult:
+    """Send at most once through the existing shared egress; a reservation may veto the wire."""
     if type(max_calls) is not int or max_calls not in LIVE_CALL_BUDGETS:
         raise DailyHaltError("minute-bars today requires an explicit max_calls of 1–5")
     path = today_path(code)
@@ -254,6 +336,11 @@ def backfill_today(
         _check_db_egress(live, clock())
         check_today_date(day, clock())
 
+    def at_wire() -> None:
+        check_egress()
+        if before_send is not None:
+            before_send()
+
     check_today_date(day, clock())
     check_egress()
     try:
@@ -262,7 +349,7 @@ def backfill_today(
         raise DailyHaltError("minute-bars today credential unavailable") from None
     try:
         # This single-symbol entry has exactly one send site and no retry.
-        response = egress.mairui_get(
+        return egress.mairui_get(
             lease=live.lease,
             core=live.core,
             engine=live.engine,
@@ -270,33 +357,13 @@ def backfill_today(
             user_id=live.user_id,
             path=path,
             secret=secret,
-            priority=Priority.P1,
+            priority=priority,
             clock=clock,
             stop=stop,
             halt=halt,
             decimal=True,
             preflight=check_egress,
-            before_send=check_egress,
+            before_send=at_wire,
         )
     finally:
         secret = ""
-    if response.signal is not Signal.OK:
-        raise DailyHaltError(f"minute-bars today stopped: {response.signal.value}")
-    if response.status != 200:
-        raise DailyHaltError(f"minute-bars today unexpected HTTP status: {response.status}")
-    fetched_at = clock()
-    parsed = parse_today(code, day, response.body)
-    if not parsed.bars:
-        return parsed
-    try:
-        with live.engine.begin() as conn:
-            written = _write_bars(
-                conn, parsed.bars, licence_id=live.licence_id, fetched_at=fetched_at
-            )
-    except (DailyHaltError, SQLAlchemyError) as exc:
-        received = len(parsed.bars) + parsed.rejected
-        reason = str(exc) if isinstance(exc, DailyHaltError) else type(exc).__name__
-        raise DailyHaltError(
-            f"minute-bars today write failed: received={received} reason={reason}"
-        ) from None
-    return replace(parsed, written=written)

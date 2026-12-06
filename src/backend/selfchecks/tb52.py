@@ -697,7 +697,7 @@ with engine().connect() as c:
         )
         orig_engine, orig_fetcher = jobs._engine, jobs._master_fetcher
         jobs._engine = lambda s: FakeEng(c)  # type: ignore[assignment,return-value]
-        jobs._master_fetcher = lambda: fetcher_of(world())  # type: ignore[assignment]
+        jobs._master_fetcher = lambda *_: fetcher_of(world())  # type: ignore[assignment]
         try:
             CALLS.clear()
             n = jobs.sync_exchange_lists_task(settings, trigger="beat_0730")
@@ -707,7 +707,7 @@ with engine().connect() as c:
                 jobs.sync_exchange_lists_task(settings, trigger="beat_0730") == 0 and CALLS == [],
                 "全部成功后 07:30 不再抓取",
             )
-            jobs._master_fetcher = lambda: fetcher_of(dict.fromkeys(world(), FetchError("x")))  # type: ignore[assignment]
+            jobs._master_fetcher = lambda *_: fetcher_of(dict.fromkeys(world(), FetchError("x")))  # type: ignore[assignment]
             try:
                 jobs.sync_exchange_lists_task(settings, trigger="manual")
                 raised = False

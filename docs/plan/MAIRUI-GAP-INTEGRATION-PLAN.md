@@ -1,12 +1,16 @@
 # 麦蕊缺口接口接入方案（A-MAIRUI-GAP-INTEGRATION-PLAN，首交 r1）
 
+市场页和盘后日报按字段、时点与分母验收，见[市场概览六组数据与盘后日报](MARKET-OVERVIEW-SOURCES.md)。
+
 - 角色：架构师；首交 2026-12-01 MST（= 12-02 北京）；单号 A-MAIRUI-GAP-INTEGRATION-PLAN；依据用户 t1151、t1152，总管理员 t1153。
 - 本文只读公开文档和仓库代码：**零次访问 `api.mairuiapi.com` / `pro.mairuiapi.com`**，不带任何证书。文中参数都写了出处；没有出处的一律标「未验证」，由运维席用真实请求核实（第 7 节）。
 - 代码基线：`origin/main@7cc2c1fb`（含 #639 合入 `394f8cda`）。全接口审计报告以 `394f8cda` 为基线，两者之间只多了 #608 合入，不涉及麦蕊端点。
 - 输入：
   - 官网 8 份文档页的服务端渲染 HTML：`/workspace/mairui-audit/chk_{hsdata,hszsdata,hanalyse,bjdata,kcdata,jjhqdata,jjdata,factordata}.html`，下文写作 `chk_<页>#api-N`。
   - 解析结果：`/workspace/mairui-audit/apis.json`，共 246 个接口块。
-  - 全接口审计：`/workspace/team/reports/MAIRUI-API-FULL-AUDIT-1201.md`。
+  - [麦蕊全接口审计（公开脱敏归档）](https://github.com/ashare-invest-lab/ashare-invest-assistant/blob/a00d7604a0100293c06970139a8d5dd15de44127/docs/handover/grok-1202/mairui-api-audit-1201.md)。以下两条按 t1153 更正稿核对。
+    - 2026-12-01 MST 核对限频时，钻石版的每日请求量和总请求量不限，各端点仍有各自的频率上限。标准档端点示例为每分钟 6,000 次。专属服务器不限频属于企业专属档。
+    - 2026-12-01 MST 核对采集时，7 个接口有代码入口，5 个有自动调度。这 5 项中，日线有近期数据，三份名单的调度受预算限制，实时快照表为空。其余两个分钟入口均无自动调度，历史分钟无生产调用方，当日分钟仅可手动运行。
   - 日报 108 项：`/workspace/team/reports/G-DAILYREPORT-108-PLAN-ops-work/table108.md`。
   - 策略卡：`docs/strategies/cards/*.md`。
 

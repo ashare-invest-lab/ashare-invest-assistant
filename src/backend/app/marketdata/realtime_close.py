@@ -14,6 +14,7 @@ from app.aggregates.market_overview import _row_value, _stock_rows
 from app.config import Settings
 from app.db.tables.ops import ingest_request_log as calls
 from app.ingest.daily_lists import credential
+from app.ingest.egress import IncompleteResponseError
 from app.ingest.mode import verification_is_offline
 from app.marketdata import realtime_collect as rt
 from app.marketdata.daily_finality import BEIJING
@@ -189,7 +190,18 @@ def request_market(
         if not acquired:
             return totals
         same_day = c.requested_at >= day_start
-        failed = (c.status == "failed") & c.mairui_code.is_distinct_from("no_eligible_quote")
+        # A partial 200 consumes its observation slot. A later snapshot has a new time.
+        incomplete_intraday = (
+            c.licence_id.is_not_distinct_from(licence)
+            & c.requester.is_not_distinct_from("market.intraday")
+            & c.http_status.is_not_distinct_from(200)
+            & c.mairui_code.is_not_distinct_from("incomplete_response")
+        )
+        failed = (
+            (c.status == "failed")
+            & c.mairui_code.is_distinct_from("no_eligible_quote")
+            & ~incomplete_intraday
+        )
         consumed = (c.status != "dropped") & ((c.id == attempt) | (c.requester == "market.close"))
         unresolved = (c.status == "queued") | c.finished_at.is_(None)
         cooling = c.finished_at > now - dt.timedelta(seconds=interval)
@@ -226,6 +238,11 @@ def request_market(
         calls.c.status == "queued",
     )
     status = None
+    pre_send = False
+
+    def record_pre_send_refusal() -> None:
+        nonlocal pre_send
+        pre_send = True
 
     def check() -> None:
         current = clock()
@@ -254,6 +271,7 @@ def request_market(
             stop=rt.STOP,
             halt=rt.HALT,
             before_send=check,
+            on_pre_send_refusal=record_pre_send_refusal,
         )
         received = clock()
         records = rt._validate_response(status, body, halt=rt.HALT)
@@ -287,28 +305,32 @@ def request_market(
     except Exception as exc:
         # Only a proven pre-wire rejection can release this slot. In particular,
         # never retry a timeout, a lost commit acknowledgement, or an HTTP error.
-        dropped = (
-            status is None
-            and isinstance(exc, rt.RealtimeCollectionStoppedError)
-            and str(exc)
-            in {
-                "egress_lease_unavailable",
-                "ingest_core_unavailable",
-                "realtime_session_closed",
-            }
-        )
+        reason = str(exc) if isinstance(exc, rt.RealtimeCollectionStoppedError) else None
+        refused_early = status is None and reason in {
+            "egress_lease_unavailable",
+            "ingest_core_unavailable",
+            "realtime_session_closed",
+        }
+        persistent_halt = reason in {"egress_halt_present", "STOP_or_halt_present"}
+        dropped = refused_early or (pre_send and status in (None, 0) and not persistent_halt)
+        if dropped:
+            status = None
+        failure_code = "bulk_pre_send" if dropped else "bulk_unconfirmed"
+        if isinstance(exc, IncompleteResponseError):
+            status, failure_code = exc.http_status, exc.evidence_code
         with engine.begin() as conn:
             conn.execute(
                 finish.values(
                     status="dropped" if dropped else "failed",
                     http_status=status,
                     finished_at=clock(),
-                    mairui_code="bulk_pre_send" if dropped else "bulk_unconfirmed",
+                    mairui_code=failure_code,
                 )
             )
         raise
     if totals["written"] and personal and upstream is None:
         publish_committed_batch(
-            engine, settings, owner=owner, batch_id=attempt, codes=tuple(personal), clock=clock
+            engine, settings, owner=owner, batch_id=attempt, codes=tuple(personal), clock=clock,
+            closing_observation=True,
         )
     return totals

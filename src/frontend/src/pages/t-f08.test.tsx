@@ -8,7 +8,7 @@ import { routes } from '../app/routes';
 import { preloadRoutes } from '../test/preloadRoutes';
 import { renderTestRoute } from '../test/renderTestRoute';
 import { settled } from '../test/timing';
-import type { TodayAlert, TodayDataGap, TodayPlanTrigger, TodayResponse } from '../api/types';
+import type { TerminalQuote, TodayAlert, TodayDataGap, TodayPlanTrigger, TodayResponse } from '../api/types';
 import { todayPollMs } from '../api/queries';
 import { MORE_ROUTE, safeInternalRoute } from './today/todayRoutes';
 import { setMockLicence } from '../mocks/licenceStore';
@@ -114,6 +114,40 @@ const FULL: TodayResponse = {
 };
 
 describe('T-F08 今日关注', () => {
+  it.each([
+    ['当日有证', '15:08:12', 'observed', 'stale', '盘后报价／待日线终值'],
+    ['有价无证', '15:08:12', 'none', 'stale', '已过期'],
+    ['证明错时', '15:08:12', 'mismatch', 'stale', '已过期'],
+    ['隔日观察', '15:08:12', 'previous', 'stale', '已过期'],
+    ['未来观察', '19:00:00', 'observed', 'stale', '已过期'],
+    ['数据未知', '15:08:12', 'absent', 'unavailable', '不可用'],
+    ['正式终值', '15:00:00', 'formal', 'fresh', '收盘·2026-11-02'],
+  ] as const)('重点关注的报价依据：%s', async (_, time, proof, status, expected) => {
+    const date = proof === 'previous' ? '2026-11-01' : '2026-11-02';
+    const t = `${date}T${time}+08:00`;
+    const quote: TerminalQuote | null = proof === 'absent' ? null : {
+      price: '12.34', t, amount: null, change_pct: null,
+    };
+    if (quote) {
+      if (proof === 'observed' || proof === 'previous') quote.closing_snapshot_at = t;
+      if (proof === 'mismatch') quote.closing_snapshot_at = '2026-11-02T15:08:13+08:00';
+      if (proof === 'formal') quote.formal_close_at = t;
+    }
+    server.use(http.get('/api/v1/today', () => HttpResponse.json({
+      ...FULL, server_time: '2026-11-02T18:38:45+08:00', stale_threshold_s: 30,
+      focus: { items: [{ ...row, security_code: '999991.SH', quote, data_status: status, data_as_of: t }], more: false },
+    } satisfies TodayResponse)));
+    await renderTestRoute('/today');
+    const focus = await screen.findByTestId('today-focus');
+    expect(within(focus).getByText(expected)).toBeVisible();
+    if (expected === '盘后报价／待日线终值') {
+      expect(within(focus).getByText('2026-11-02 15:08:12')).toBeVisible();
+      expect(within(focus).queryByText('已过期')).toBeNull();
+    } else {
+      expect(within(focus).queryByText('盘后报价／待日线终值')).toBeNull();
+    }
+  });
+
   it.skipIf(!HAS_DOCS)('列表元素字段与契约 §7.3 一致（mock 与测试示例都检查）', async () => {
     const t = (await (await fetch('/api/v1/today')).json()) as TodayResponse;
     for (const k of ['pending_plan_drafts', 'released_reasons', 'invalidations_today'] as const) {

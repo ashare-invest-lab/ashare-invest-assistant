@@ -6,8 +6,9 @@ import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalSc
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
-import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { closedSessionQuoteDate, isQuoteStale, quoteClockText, quoteCloseTag } from '../../lib/quoteDisplay';
+import { fmtAmount, fmtNum, fmtPrice, pctClass, signed } from '../../lib/format';
+import { quoteClockText } from '../../lib/quoteDisplay';
+import { AFTER_HOURS_QUOTE, DAILY_CLOSE_PENDING, terminalQuoteDisplay } from './terminalQuoteDisplay';
 
 const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '全部', value: 'all' },
@@ -15,21 +16,32 @@ const SCOPES: { label: string; value: TerminalScope }[] = [
   { label: '自选', value: 'watchlist' },
 ];
 
-export function AccountStrip({ account }: { account: TerminalAccount | null | undefined }) {
+export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount | null | undefined; gaps?: { key: string; message: string }[] }) {
   if (!account) return <div className="acct-strip muted small">未选择账户</div>;
   const r = account.regime_position_range;
+  const cashBasis = account.cash_available_basis;
+  const messages = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'account.cash_available', 'account.pnl_day'].includes(g.key)).map(g => g.message))];
   return (
     <div className="acct-strip" data-testid="account-strip">
-      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b></div>
-      <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b></div>
+      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b>
+        {account.post_close_snapshot_holdings != null ? (
+          <span className="muted small">{account.post_close_snapshot_holdings} 只持仓按盘后快照估值</span>
+        ) : null}
+      </div>
+      <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b>
+        {cashBasis === 'trade_balance' || cashBasis === 'snapshot_balance' ? (
+          <span className="muted small">{cashBasis === 'trade_balance' ? '按成交末余额参考' : '按快照余额参考'}</span>
+        ) : null}
+      </div>
       <div><label>总仓位</label><b className="mono">{account.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(account.position_pct, 1)}%`}</b></div>
-      <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day, 0)}</b></div>
+      <div><label>当日盈亏</label><b className={`mono ${pctClass(account.pnl_day)}`}>{account.pnl_day === null ? '—（缺少计算基准）' : signed(account.pnl_day)}</b></div>
       <div>
         <label>大盘环境</label>
         <b>{account.regime ? (labelOf(REGIME, account.regime) ?? '未知') : '—'}</b>
         {r ? <span className="muted small"> 参考区间 {fmtNum(r.min_pct, 0)}–{fmtNum(r.max_pct, 0)}%</span> : null}
       </div>
       <div><label>数据</label><DataStatusTag status={account.data_status} /></div>
+      {messages.map(message => <span className="muted small" key={message}>{message}</span>)}
     </div>
   );
 }
@@ -74,22 +86,19 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
     },
     {
       key: 'price', header: '现价', width: 132, numeric: true, value: (r) => (r.quote?.price != null && r.quote.price !== '' ? Number(r.quote.price) : null),
+      refreshOnRowUpdate: true,
       render: (r) => {
         const q = r.quote;
         if (!q) return <span className="muted">—</span>;
-        const aged = r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(q.t, freshness);
-        const stale = aged || r.data_status === 'stale';
-        const closeTag = quoteCloseTag(r.data_status, q.t, r.data_as_of, freshness);
-        const quoteTime = stale && !closeTag ? fmtTime(q.t) : '';
-        const clock = quoteTime ? quoteClockText(quoteTime) : null;
-        const date = clock && clock !== '—' ? quoteTime.slice(0, 10) : null;
+        const { pendingClose, stale, closeTag, formalLabel, tableTime } = terminalQuoteDisplay(r, freshness);
+        const clock = tableTime ? quoteClockText(tableTime) : null;
+        const date = clock && clock !== '—' ? tableTime?.slice(0, 10) : null;
         const hasPrice = q.price != null && q.price !== '';
-        const freshCloseDate = hasPrice && r.data_status === 'fresh' && !stale ? closedSessionQuoteDate(q.t, freshness) : null;
         return (
           <div className="watch-quote">
             <div className="watch-quote-main">
               <span className={hasPrice ? pctClass(q.change_pct) : 'muted'}>{fmtPrice(q.price, securityTypeOf(r))}</span>
-              {clock ? <span className="muted small mono" title={quoteTime}>{clock}</span> : null}
+              {clock ? <span className="muted small mono" title={tableTime ?? undefined}>{clock}</span> : null}
             </div>
             {stale ? (
               <div className="watch-quote-meta small">
@@ -97,7 +106,8 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
                 {closeTag ? <span data-testid="quote-stale-tag">{closeTag}</span> : date ? <span>{date}</span> : null}
               </div>
             ) : null}
-            {freshCloseDate ? <div className="watch-quote-meta small muted">收盘·{freshCloseDate}</div> : null}
+            {pendingClose ? <div className="watch-quote-meta small muted">{DAILY_CLOSE_PENDING}</div> : null}
+            {formalLabel ? <div className="watch-quote-meta small muted">{formalLabel}</div> : null}
           </div>
         );
       },
@@ -133,7 +143,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'actions', header: '各策略候选信号', width: 170, sortable: false,
       render: (r) => r.suggestion && r.suggestion.actions.length ? (
         <div className="badges">{r.suggestion.actions.map((a) => <ActionBadge key={a.strategy_key} action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} />)}</div>
-      ) : <span className="muted small">无启用实例</span>,
+      ) : <span className="muted small">{r.suggestion ? '本卡暂无策略结论' : '暂无候选信号卡'}</span>,
     },
     { key: 'consensus', header: '共识', width: 56, sortable: false, render: (r) => (r.suggestion ? <ConsensusBadge status={r.suggestion.consensus} /> : <ConsensusBadge status="none" />) },
     { key: 'score', header: '满足度', width: 60, numeric: true, value: (r) => r.suggestion?.top_score ?? null, render: (r) => r.suggestion?.top_score ?? '—' },
@@ -155,7 +165,15 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
       key: 'risk', header: '风控', width: 50, sortable: false,
       render: (r) => (r.max_risk_level ? <span style={{ color: tagOf(RISK_LEVEL, r.max_risk_level).color === 'red' ? '#ff7b72' : tagOf(RISK_LEVEL, r.max_risk_level).color === 'orange' ? '#f0b429' : labelOf(RISK_LEVEL, r.max_risk_level) ? '#58a6ff' : '#7d8794' }}>{tagOf(RISK_LEVEL, r.max_risk_level).text}</span> : <span className="muted">—</span>),
     },
-    { key: 'ds', header: '数据', width: 72, sortable: false, render: (r) => <DataStatusTag status={r.data_status === 'fresh' && freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness) ? 'stale' : r.data_status} asOf={r.data_as_of} /> },
+    {
+      key: 'ds', header: '数据', width: 72, sortable: false,
+      render: (r) => {
+        const { pendingClose, status, asOf } = terminalQuoteDisplay(r, freshness);
+        return pendingClose
+          ? <span className="muted small">{AFTER_HOURS_QUOTE}</span>
+          : <DataStatusTag status={status} asOf={asOf} />;
+      },
+    },
   ], [freshness]);
 
   return (
@@ -176,7 +194,10 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         selectedId={selected}
         onRowClick={onSelect}
         onRowDoubleClick={onOpen}
-        rowClass={(r) => (r.data_status === 'stale' || r.data_status === 'unavailable' || (freshness.now !== undefined && isQuoteStale(r.quote?.t, freshness)) ? 'row-stale' : undefined)}
+        rowClass={(r) => {
+          const { pendingClose, aged, stale, status } = terminalQuoteDisplay(r, freshness);
+          return !pendingClose && (stale || aged || status === 'unavailable') ? 'row-stale' : undefined;
+        }}
         emptyText="暂无自选或持仓"
       />
       <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 过期行情在现价列标记「已过期」，不可用见数据列</div>
