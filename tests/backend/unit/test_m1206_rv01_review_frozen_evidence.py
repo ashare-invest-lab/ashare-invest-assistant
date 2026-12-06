@@ -23,6 +23,7 @@ from pydantic import SecretStr
 from sqlalchemy import Connection, create_engine, event, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.sql import Select
 
 from app.auth import deps
@@ -200,21 +201,21 @@ def pg() -> Iterator[Engine]:
     raw = os.environ.get("AIA_TEST_DATABASE_URL")
     if not raw:
         pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
-    url = make_url(raw)
-    if (url.host, url.port) != ("127.0.0.1", 55432) or {
-        "host",
-        "hostaddr",
-        "port",
-        "service",
-    }.intersection(url.query):
-        pytest.skip("RV-01 隔离 PostgreSQL 验收仅使用 127.0.0.1:55432")
-    admin_url = url.set(drivername="postgresql", database="postgres")
+    try:
+        url = make_url(raw)
+    except (ArgumentError, ValueError):
+        pytest.skip("AIA_TEST_DATABASE_URL 格式无效，跳过隔离 PostgreSQL 验收")
+    if url.get_backend_name() not in {"postgres", "postgresql"}:
+        pytest.skip("AIA_TEST_DATABASE_URL 不是 PostgreSQL URL，跳过隔离 PostgreSQL 验收")
+    if url.host != "127.0.0.1" or {"host", "hostaddr", "port", "service"}.intersection(url.query):
+        pytest.skip("隔离 PostgreSQL 验收仅使用 URL 指定的回环地址和端口")
+    admin_url = url.set(drivername="postgresql")
     try:
         admin = psycopg.connect(
             admin_url.render_as_string(hide_password=False), autocommit=True, connect_timeout=3
         )
     except psycopg.OperationalError:
-        pytest.skip("无法连接 127.0.0.1:55432，跳过隔离 PostgreSQL 验收")
+        pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的实例，跳过隔离 PostgreSQL 验收")
 
     db_label = f"rv01_{uuid.uuid4().hex}"
     db_name = sql.Identifier(db_label)
