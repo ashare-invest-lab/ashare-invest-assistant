@@ -11,6 +11,7 @@ import datetime as dt
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from app.db.tables.market import daily_bars, minute_bars, quotes_snapshot, secur
 from app.marketdata.daily_finality import final_daily_bar_clause
 from app.marketdata.opening_auction_read import PRICES, SESSIONS
 from app.reports.index_regime import verified_report_sessions
+from app.reports.prior_roster import initial_ordinary
 
 COUNT, UP, DOWN = "f.limit_up_count_20d", "f.is_limit_up_close", "f.is_limit_down_close"
 
@@ -153,6 +155,8 @@ def read(
     licence: UUID | None,
     day: dt.date,
     cutoff: dt.datetime,
+    *,
+    roster_root: Path | None = None,
 ) -> dict[str, dict[str, LimitObservation]]:
     """Batch all report instruments. Only an evidenced exclusion may be skipped in F11."""
     if not codes or licence is None:
@@ -204,21 +208,31 @@ def read(
         _intraday_trades(conn, no_trading, licence, dates[-1], cutoff) if no_trading else set()
     )
 
+    prior: dict[str, dict[str, Any]] = {}
+    if roster_root is not None and bars[day]:
+        pair = window or verified_report_sessions(conn, day, cutoff, 2)
+        if pair:
+            prior = initial_ordinary(
+                conn, roster_root, stocks, set(bars[day]), day, pair[1], cutoff,
+            )
+
     observations: dict[str, list[tuple[DayStatus, dict[str, Any]]]] = defaultdict(list)
     for d in dates:  # newest first
         facts = verified_limit_days(
             conn, stocks, bars[d], d, cutoff, licence=licence,
             explain=True, sessions=verified_report_sessions,
+            prior_ordinary=frozenset(prior) if d == day else frozenset(),
         )
         for code in codes:
-            observations[code].append(
-                _day_observation(
-                    d,
-                    bars[d].get(code),
-                    facts.get(code),
-                    (code, d) in conflicts,
-                )
+            fact = facts.get(code)
+            status, basis = _day_observation(
+                d, bars[d].get(code), fact, (code, d) in conflicts,
             )
+            if d == day and code in prior and status in (
+                DayStatus.LIMITED, DayStatus.UNLIMITED, DayStatus.UNVERIFIED,
+            ):
+                basis["prior_roster"] = prior[code]
+            observations[code].append((status, basis))
 
     readings = {}
     for code, days in observations.items():

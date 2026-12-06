@@ -173,7 +173,7 @@ def _valid_price(value: object) -> Decimal | None:
 
 def _risk_flag(
     stock: Mapping[str, object], period: RowMapping | None, source: str | None, day: dt.date,
-    as_of: dt.datetime,
+    as_of: dt.datetime, *, prior_ordinary: bool = False,
 ) -> object:
     if period is not None and period["snapshot_source"] in (source, "mairui_list"):
         return period["risk_flag"]
@@ -182,7 +182,7 @@ def _risk_flag(
         period is None
         and isinstance(stamp, dt.datetime)
         and stamp.tzinfo is not None and stamp <= as_of
-        and stamp.astimezone(BEIJING).date() == day
+        and (stamp.astimezone(BEIJING).date() == day or prior_ordinary)
         and isinstance(fields, dict) and fields.get("risk_flag") in (None, "exchange")
         and stock.get("risk_flag") is None
         and stock.get("master_source") == "exchange"
@@ -228,6 +228,7 @@ def verified_limit_days(
     *,
     licence: UUID,
     explain: bool = False,
+    prior_ordinary: frozenset[str] = frozenset(),
     sessions: Callable[
         [Connection, dt.date, dt.datetime, int], tuple[dt.date, ...]
     ] = verified_sessions,
@@ -288,7 +289,9 @@ def verified_limit_days(
         source = EXCHANGE_LIST.get(code.rpartition(".")[2])
         state = listing.get(code)
         listed_on = stock.get("list_date")
-        flag = _risk_flag(stock, risk.get(code), source, day, as_of)
+        flag = _risk_flag(
+            stock, risk.get(code), source, day, as_of, prior_ordinary=code in prior_ordinary,
+        )
         blockers = _eligibility_issues(
             rule, master_gaps.get(code, ()), state, source, day, listed_on, flag,
             bool(ipo_days and not recent),

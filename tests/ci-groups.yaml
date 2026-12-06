@@ -287,6 +287,7 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c3_report_close_pg.py", "group": "serial_pg", "keywords": ["loopback test PostgreSQL", "CREATE DATABASE per case", "synthetic daily bars"], "unverified": false}
   - {"file": "tests/backend/unit/test_report_f50.py", "group": "serial_pg", "keywords": ["loopback test PostgreSQL", "synthetic CSI 300 PIT versions", "archived report GET"], "unverified": false}
   - {"file": "tests/backend/unit/test_report_close_limits.py", "group": "serial_pg", "keywords": ["synthetic closing limits", "owner frozen report GET"], "unverified": false}
+  - {"file": "tests/backend/unit/test_report_prior_roster.py", "group": "serial_pg", "keywords": ["synthetic exchange roster", "worker report archive"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_routine_1130_rec.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_routine_miss_alert.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_halt.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "isolated HALT"], "unverified": false}

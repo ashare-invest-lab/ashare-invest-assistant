@@ -7,6 +7,7 @@ import hashlib
 import json
 import uuid
 from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection, func, insert, or_, select, text, update
@@ -144,7 +145,10 @@ def _fill_close(
     return [close_at] if bars and close_at <= now else []
 
 
-def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime) -> uuid.UUID:
+def build(
+    conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime, *,
+    roster_root: Path | None = None,
+) -> uuid.UUID:
     # Same owner lock as candidates/suggestions: no torn report vs concurrent archive.
     conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(user_id)}
@@ -463,7 +467,7 @@ def build(conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime)
     licence = active_licence_id(conn, user_id, now)
     cutoff = report_bar_cutoff(date, now)
     index_signal = index_regime.read(conn, licence, date, cutoff)
-    limits = close_limits.read(conn, codes, licence, date, cutoff)
+    limits = close_limits.read(conn, codes, licence, date, cutoff, roster_root=roster_root)
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
