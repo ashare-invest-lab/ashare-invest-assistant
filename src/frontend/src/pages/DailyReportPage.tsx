@@ -1,5 +1,6 @@
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
+import { ReportGapDetails } from '../features/daily/ReportGapDetails';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
 import { FundFlowObservation } from '../features/daily/FundFlowObservation';
 import { LocalCompare } from '../features/daily/LocalCompare';
@@ -14,7 +15,7 @@ import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/typ
 import { ActionBadge, ConsensusBadge, DataStatusTag, EmptyState, ErrorBox, Loading } from '../components/common';
 import { EvidenceChips } from '../components/EvidenceChips';
 import { CardDisclaimer } from '../components/RiskDisclosure';
-import { DIMENSION, EXECUTABILITY, GAP_REASON, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
+import { DIMENSION, EXECUTABILITY, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
 import { fmtNum, fmtTime, pctClass, signed } from '../lib/format';
 import { ArchivedValuation } from '../features/daily/ArchivedValuation';
 import { PENDING_ROUTE, STOCK_FILTERS, type StockFilter } from './dailyReportRoutes';
@@ -299,14 +300,7 @@ function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?
           <Alert
             className="gap-alert" type={gapCount ? 'warning' : 'info'} showIcon data-testid="report-gaps"
             title={gapCount ? `数据缺口 ${gapCount} 项（缺失不臆测；相关维度标为“未知”）` : '已确认停牌'}
-            description={
-              <details className="report-gap-details" data-testid="report-gap-details">
-                <summary>查看全部 {r.gaps.length} 项{gapCount === r.gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
-                <ul className="gap-grid report-gap-list">
-                  {r.gaps.map((g, i) => <li key={`${g.key}-${i}`}><Tag>{labelOf(GAP_REASON, g.reason) ?? '未知'}</Tag><span className="mono muted small">{g.key}</span><p>{g.message}</p></li>)}
-                </ul>
-              </details>
-            }
+            description={<ReportGapDetails gaps={r.gaps} gapCount={gapCount} />}
           />
         </section>
       ) : null}
