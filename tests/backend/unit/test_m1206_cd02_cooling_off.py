@@ -1422,7 +1422,9 @@ def test_retry_missing_evidence_is_owner_scoped(
     ) in [(r.levelname, r.getMessage()) for r in caplog.records]
 
 
-def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> None:
+def test_retry_ignores_timestamp_only_on_cleared_row(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
     owner = world.owner()
     world.record(owner, None, at=_bj(1))
     (event,) = world.rows(risk_events)
@@ -1453,11 +1455,38 @@ def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> Non
             },
         )
     world.switch(True)
+    caplog.clear()
     world.run(at=_bj(8), price="10")
-    (restriction,) = world.rows(user_restrictions)
-    assert (str(restriction.source_risk_event_id), restriction.until) == (
-        payload["id"],
-        _bj(9, 15),
+    assert world.rows(user_restrictions) == []
+    assert (
+        f"no_source risk_event_id={payload['id']} issue=stop_loss_event_at"
+        in caplog.text
+    )
+
+
+def test_retry_after_clear_rejects_future_stop_time(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    owner = world.owner()
+    world.switch(True)
+    world.record(owner, None, at=_bj(1))
+    world.record(owner, _bj(8).isoformat(), at=_bj(2), level="critical")
+    world.run(at=_bj(8), price="10")
+    _, active, cleared = [row.detail["payload"] for row in world.rows(risk_events)]
+    assert active["id"] == cleared["id"]
+    assert cleared["status"] == "cleared"
+    assert any(
+        e["key"] == events.STOP_LOSS_TIME and e["value"] == _bj(8).isoformat()
+        for e in cleared["evidence"]
+    )
+    assert world.rows(user_restrictions) == []
+
+    caplog.clear()
+    world.run(at=_bj(9), price="10")
+    assert world.rows(user_restrictions) == []
+    assert (
+        f"no_source risk_event_id={active['id']} issue=stop_loss_event_at"
+        in caplog.text
     )
 
 

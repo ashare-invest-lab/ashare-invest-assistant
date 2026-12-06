@@ -73,6 +73,8 @@ def _stop_loss_projections(
         risk_events.c.control == "stop_take",
         risk_events.c.detail["schema"].astext == SCHEMA,
         risk_events.c.detail["event_key"].astext == event_key,
+        # 解除投影复制旧止损证据，不能用解除时刻重新判断其有效性。
+        payload["status"].astext == "active",
         func.strpos(func.concat("；", payload["message"].astext, "；"), f"；{STOP_LOSS_FLAG}；")
         > 0,
     )
@@ -100,7 +102,6 @@ def _retry_stop_loss_cooling(
         )
         .exists()
     )
-    # 同一剧集的止损证据可能散落在多次评估中，包括已解除的投影。
     query = _stop_loss_projections(owner, event_key).where(~occupied)
     # 窗口只限制其他历史剧集；本次止损可能沿用很早就打开的剧集。
     window_days = max(days, 0) * 3 + 14
