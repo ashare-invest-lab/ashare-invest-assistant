@@ -1,5 +1,6 @@
 """Freeze licensed Horizon evidence for report dimensions only."""
 
+from bisect import bisect_left
 from datetime import date, datetime
 from decimal import Decimal
 from uuid import UUID
@@ -17,6 +18,59 @@ def _intact(row: RowMapping) -> bool:
     skip = {"id", "recorded_at", "version_hash", "branches"}
     content = {k: v for k, v in row.items() if k not in skip}
     return af.horizon_hash_v1(content) == str(row.version_hash)
+
+
+def _retired_events(conn: Connection, row: RowMapping) -> set[tuple[UUID, str]]:
+    """A snapshot change leaves the old event heads in their own source keys."""
+    if row.supersedes_id is None:
+        return set()
+    series = conn.execute(select(*c).where(
+        c.user_id == row.user_id, c.licence_id == row.licence_id, c.code == row.code,
+        c.kind == row.kind, c.source == row.source, c.source_key == row.source_key,
+        c.data_date == row.data_date, c.available_at <= row.available_at,
+    )).mappings()
+    history = {v.id: v for v in series}
+    retired: set[tuple[UUID, str]] = set()
+    current = row
+    while (prior := history.pop(current.supersedes_id, None)) is not None:
+        if prior.available_at > current.available_at or not _intact(prior):
+            break
+        sha = prior.payload["snapshot_sha256"]
+        if sha != row.payload["snapshot_sha256"]:
+            retired.update((i, sha) for i in prior.dependency_ids)
+        current = prior
+    return retired
+
+
+def _materials_current(
+    conn: Connection, row: RowMapping, deps: list[RowMapping], anchor: date, cutoff: datetime,
+) -> bool:
+    p = row.payload
+    events = af._check_materials(deps, p)
+    if len(events) != sum(d.kind == "ex_rights" for d in deps):
+        return False
+    ids = set(row.dependency_ids)
+    rights = af._heads(
+        conn, af._scope(row.licence_id), c.scope != "synthetic", c.available_at <= cutoff,
+        c.data_date.between(af._day(p["coverage_start"]), min(af._day(p["coverage_end"]), anchor)),
+        user_id=row.user_id, code=row.code, kind="ex_rights", source="tdx_gbbq",
+    )
+    # A later independent head is not covered by an earlier explicit replacement.
+    extra = {(r.id, r.source_key) for r in rights if r.id not in ids}
+    if extra and not extra <= _retired_events(conn, row):
+        return False
+
+    # Only the preceding session of each event is a required reference close.
+    days = [af._day(d) for d in p["trade_dates"]]
+    positions = {bisect_left(days, day) for day in events}
+    preceding = {days[i - 1] for i in positions if i}
+    references = af._heads(
+        conn, c.data_date.in_(preceding), c.available_at <= cutoff,
+        user_id=row.user_id, licence_id=row.licence_id, code=row.code,
+        kind="daily_bar", source="mairui", scope="per_licence",
+    )
+    return all(r.id in ids for r in references
+               if isinstance(r.payload, dict) and r.payload.get("adj_type") == "none")
 
 
 def _eligible(
@@ -41,9 +95,15 @@ def _eligible(
             or any(str(d) not in declared for d in days if str(d) >= p["coverage_start"])):
         return None
     deps = af._dependencies(conn, row.dependency_ids, owner, licence, code)
+    if af._dependency_scope(deps) != row.scope:
+        return None
     bars = {b["trade_date"]: b for b in raw["bars"]}
     for dep in deps:
-        if not _intact(dep) or dep.data_date > days[-1]:
+        receipt = dep.payload.get("persisted_receipt")
+        if (not _intact(dep) or dep.data_date > days[-1] or dep.available_at > row.available_at
+                or not isinstance(receipt, str) or not receipt.strip()):
+            return None
+        if dep.kind == "ex_rights" and dep.payload.get("ex_date") != str(dep.data_date):
             return None
         if dep.kind == "daily_bar" and dep.data_date >= days[0]:
             bar = bars.get(str(dep.data_date))
@@ -55,7 +115,7 @@ def _eligible(
         c.supersedes_id.in_(row.dependency_ids), c.available_at <= cutoff,
     ).limit(1)):
         return None
-    return row
+    return row if _materials_current(conn, row, deps, days[-1], cutoff) else None
 
 
 def _capture(
