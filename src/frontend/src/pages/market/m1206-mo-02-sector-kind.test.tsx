@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
+import { mk } from '../../api/marketQueries';
 import type { SectorFlowsResponse } from '../../api/marketTypes';
 import type { MarketOverview } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
@@ -24,7 +25,7 @@ const overview: MarketOverview = {
   session: 'closed',
   basis: null,
   indices: [{
-    security_code: '999991.SH', name: '合成指数甲', price: null, change_pct: null, amount: null, t: null,
+    security_code: '999991.SH', name: '合成指数甲', price: '987.65', change_pct: '1.23', amount: null, t: null,
   }],
   breadth: {
     up: 317, down: 154, flat: 29, limit_up: null, limit_down: null,
@@ -80,15 +81,16 @@ async function mountWithIndustry(respondConcept: () => Response | Promise<Respon
     }),
   );
   const router = createMemoryRouter(marketRoutes, { initialEntries: ['/market'] });
+  const client = makeQueryClient(true);
   render(
-    <AppProviders client={makeQueryClient(true)}>
+    <AppProviders client={client}>
       <RouterProvider router={router} />
     </AppProviders>,
   );
   const panel = await screen.findByTestId('sector-panel');
   await within(panel).findByText('合成板块甲');
   expectIndustryReceipt(panel);
-  return { panel, respondIndustry };
+  return { panel, client, respondIndustry };
 }
 
 function holdConceptResponse() {
@@ -124,11 +126,15 @@ it('M1206-MO-02 概念延迟时不显示行业回执，指数和主宽度仍可�
 
     const indices = screen.getByRole('list', { name: '主要指数' });
     expect(within(indices).getByText('合成指数甲')).toBeVisible();
+    expect(within(indices).getByText('987.65')).toBeVisible();
+    expect(within(indices).getByText('+1.23%')).toBeVisible();
     const breadth = screen.getByTestId('breadth-panel');
     expect(breadth).toBeVisible();
-    expect(breadth).toHaveTextContent(/上涨\s*317.*下跌\s*154/);
+    expect(breadth).toHaveTextContent(/上涨\s*317.*平盘\s*29.*下跌\s*154/);
     expectNoIndustryReceipt(panel);
-    expect(within(panel).getByText(/加载/)).toBeVisible();
+    expect(within(panel).getByText('正在加载概念…')).toBeVisible();
+    expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(panel).queryByText(/暂无概念资金/)).not.toBeInTheDocument();
     expect(within(panel).queryByText('合成板块甲')).not.toBeInTheDocument();
 
     delayed.release();
@@ -152,14 +158,51 @@ it('M1206-MO-02 概念无记录时显示概念空态', async () => {
 
   expect(await within(panel).findByText('暂无概念资金')).toBeVisible();
   expect(within(panel).getByTestId('sector-meta')).toHaveTextContent('concept-source-mo02');
+  expect(within(panel).queryByText('正在加载概念…')).not.toBeInTheDocument();
+  expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
   expectNoIndustryReceipt(panel);
 });
 
-it('M1206-MO-02 概念请求失败时在板块内显示错误', async () => {
-  const { panel } = await mountWithIndustry(() => new HttpResponse(null, { status: 500 }));
+it('M1206-MO-02 后端无可读概念缓存时显示概念空态和缺源说明', async () => {
+  const emptyConcept: SectorFlowsResponse = {
+    kind: 'concept', taxonomy: null, items: [], sources: [],
+    trade_date: null, data_as_of: null, data_status: 'unavailable',
+    gaps: [{ key: 'sector_flows.concept', reason: 'no_source', message: '本人板块资金缓存尚无可用读取源' }],
+  };
+  const { panel } = await mountWithIndustry(() => HttpResponse.json(emptyConcept));
   fireEvent.click(within(panel).getByRole('radio', { name: '概念' }));
 
-  expect(await within(panel).findByRole('alert')).toHaveTextContent('加载失败');
+  expect(await within(panel).findByText('暂无概念资金：无数据源')).toBeVisible();
+  expect(within(panel).getByTestId('sector-gap-note')).toHaveTextContent('本人板块资金缓存尚无可用读取源');
+  expect(within(panel).getByTestId('sector-meta')).toHaveTextContent('交易日期暂不可用');
+  expect(within(panel).queryByText('正在加载概念…')).not.toBeInTheDocument();
+  expect(within(panel).queryByRole('alert')).not.toBeInTheDocument();
+  expectNoIndustryReceipt(panel);
+});
+
+it.each([
+  {
+    status: 500, code: 'INTERNAL_ERROR', message: '服务器内部错误', details: null,
+    display: '服务内部错误，请稍后重试',
+  },
+  {
+    status: 400, code: 'VALIDATION_ERROR', message: '参数校验失败',
+    details: { fields: [{ field: 'limit', issue: 'must be an integer between 1 and 100' }] },
+    display: '请求参数有误',
+  },
+])('M1206-MO-02 概念请求失败时在板块内显示 $status $code', async ({ status, code, message, details, display }) => {
+  const requestId = 'req-mo02-concept';
+  const { panel } = await mountWithIndustry(() => HttpResponse.json(
+    { error: { code, message, details, request_id: requestId } },
+    { status, headers: { 'X-Request-Id': requestId } },
+  ));
+  fireEvent.click(within(panel).getByRole('radio', { name: '概念' }));
+
+  const alert = await within(panel).findByRole('alert');
+  expect(alert).toBeVisible();
+  expect(alert).toHaveTextContent(`加载失败：${display}（${code} · ${requestId}）`);
+  expect(within(panel).queryByText('正在加载概念…')).not.toBeInTheDocument();
+  expect(within(panel).queryByText(/暂无概念资金/)).not.toBeInTheDocument();
   expectNoIndustryReceipt(panel);
   expect(screen.getByRole('list', { name: '主要指数' })).toBeVisible();
   expect(screen.getByTestId('breadth-panel')).toBeVisible();
@@ -168,12 +211,13 @@ it('M1206-MO-02 概念请求失败时在板块内显示错误', async () => {
 it('M1206-MO-02 从未完成的概念请求切回时立即复用行业缓存', async () => {
   const delayed = holdConceptResponse();
   try {
-    const { panel, respondIndustry } = await mountWithIndustry(delayed.respond);
+    const { panel, client, respondIndustry } = await mountWithIndustry(delayed.respond);
     fireEvent.click(within(panel).getByRole('radio', { name: '概念' }));
     await waitFor(() => expect(delayed.respond).toHaveBeenCalledTimes(1));
 
     fireEvent.click(within(panel).getByRole('radio', { name: '行业' }));
     expectIndustryReceipt(panel);
+    expect(client.isFetching({ queryKey: mk.sectors('industry', 'main_net_desc') })).toBe(0);
     expect(respondIndustry).toHaveBeenCalledTimes(1);
   } finally {
     delayed.release();
