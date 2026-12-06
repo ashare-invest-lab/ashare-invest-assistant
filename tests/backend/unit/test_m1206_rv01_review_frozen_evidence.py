@@ -216,11 +216,12 @@ def pg() -> Iterator[Engine]:
     except psycopg.OperationalError:
         pytest.skip("无法连接 127.0.0.1:55432，跳过隔离 PostgreSQL 验收")
 
-    db_name = sql.Identifier(f"rv01_{uuid.uuid4().hex}")
+    db_label = f"rv01_{uuid.uuid4().hex}"
+    db_name = sql.Identifier(db_label)
     with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(db_name))
         try:
-            isolated = url.set(database=db_name.string)
+            isolated = url.set(database=db_label)
             backend = Path(__file__).resolve().parents[3] / "src" / "backend"
             config = Config(str(backend / "alembic.ini"))
             config.cmd_opts = SimpleNamespace(
