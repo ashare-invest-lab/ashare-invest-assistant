@@ -541,8 +541,8 @@ def collect(
             )
             stamps.append(max(published, first_seen))
     if dimension == "fundamental":
-        listed, proof, listed_at, local_gaps = reported_profits(conn, data, code)
-        evidence.extend(proof)
+        listed, listed_proof, listed_at, local_gaps = reported_profits(conn, data, code)
+        evidence.extend(listed_proof)
         facts.extend(listed)
         stamps.extend(listed_at)
         gaps.extend(local_gaps)
