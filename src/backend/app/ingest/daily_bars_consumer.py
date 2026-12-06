@@ -1091,8 +1091,7 @@ def process(
                     **(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
-                            **({"wire_allowed": lambda: fetcher._stamp(clock) < cutoff}
-                               if _continuation_tag(item) else {}),
+                            **({"wire_deadline": cutoff} if _continuation_tag(item) else {}),
                             **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(

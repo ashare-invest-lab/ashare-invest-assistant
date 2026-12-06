@@ -288,7 +288,7 @@ class PageAlreadyReadyError(Exception):
 class _SendChecks(TypedDict, total=False):
     preflight: Callable[[], None]
     before_send: Callable[[], None]
-    wire_allowed: Callable[[], bool]
+    wire_deadline: dt.datetime
 
 
 class _TransportObserver(TypedDict, total=False):
@@ -320,7 +320,7 @@ class MairuiDailyBarsSource:
         priority: Priority = Priority.P1,
         before_send: Callable[[], None] | None = None,
         preflight: Callable[[], None] | None = None,
-        wire_allowed: Callable[[], bool] | None = None,
+        wire_deadline: dt.datetime | None = None,
         on_transport: Callable[[str, dict[str, object]], None] | None = None,
         persist_network_backoff: bool = False,
     ) -> Transport:
@@ -365,7 +365,7 @@ class MairuiDailyBarsSource:
                     **cast(_SendChecks, {
                         key: check for key, check in
                         (("preflight", preflight), ("before_send", before_send),
-                         ("wire_allowed", wire_allowed))
+                         ("wire_deadline", wire_deadline))
                         if check is not None
                     }),
                 )

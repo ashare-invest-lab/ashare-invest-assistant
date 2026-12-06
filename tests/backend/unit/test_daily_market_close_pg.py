@@ -699,12 +699,13 @@ def restart_history_worker(w, monkeypatch):
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: new_core)
 
 
-@pytest.mark.parametrize("boundary", ["restart", "wait", "wire", "day"])
+@pytest.mark.parametrize("boundary", ["restart", "wait", "wire", "queued", "day"])
 def test_registered_history_page_expires_before_send(history_window, monkeypatch, boundary):
     import json
     import time
 
     from app.ingest import daily_bars_plan, egress
+    from sqlalchemy import event
 
     w = history_window
     deadline = NOW + dt.timedelta(minutes=1)
@@ -743,11 +744,24 @@ def test_registered_history_page_expires_before_send(history_window, monkeypatch
             w.stamp = deadline
 
         monkeypatch.setattr(egress.pacing, "mark_wire", mark_then_expire)
+    elif boundary == "queued":
+        w.stamp = deadline - dt.timedelta(milliseconds=1)
+
+        def after_insert(_conn, _cursor, statement, params, *_):
+            if "INSERT INTO ops.ingest_request_log" in statement and params["status"] == "queued":
+                crossed.append("queued")
+                w.stamp += dt.timedelta(milliseconds=21)
+
+        event.listen(w.engine, "after_cursor_execute", after_insert)
     elif boundary == "day":
         w.stamp = dt.datetime.combine(NOW.date(), daily_bars_plan.BACKFILL_LATEST_START, NOW.tzinfo)
     else:
         w.stamp = deadline
-    w.heartbeat()
+    try:
+        w.heartbeat()
+    finally:
+        if boundary == "queued":
+            event.remove(w.engine, "after_cursor_execute", after_insert)
     assert not w.calls and not w.halt.exists()
     row, = history_ledger(w)
     assert row.status == "failed" and "daily_bars_batch_expired" in row.stats["issues"]
@@ -760,7 +774,7 @@ def test_registered_history_page_expires_before_send(history_window, monkeypatch
             .join_from(outbox, pipeline_runs)
         ).one() == (None, "daily_bars_batch_expired", "failed")
         assert not conn.scalar(select(daily_bars.c.code))
-        if boundary in ("wait", "wire"):
+        if boundary in ("wait", "wire", "queued"):
             assert crossed == [boundary]
             limits = conn.execute(select(egress.pacing.limits)).all()
             assert {r.scope for r in limits} == {"provider", "history", f"licence:{w.active.licence_id}"}

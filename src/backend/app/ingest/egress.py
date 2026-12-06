@@ -672,6 +672,7 @@ def mairui_get(
     decimal: bool = False,
     before_send: Callable[[], None] | None = None,
     wire_allowed: Callable[[], bool] | None = None,
+    wire_deadline: dt.datetime | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
@@ -858,11 +859,15 @@ def mairui_get(
                     wire_started = True
                     wire_started_at = time.monotonic()
                     observe_transport("wire", {"path": path, "http_status": None})
-                    if on_transport is None:
-                        return
                     try:
-                        check_gates()
-                        check_shared_state()
+                        if on_transport is not None:
+                            check_gates()
+                            check_shared_state()
+                        # The queued receipt and shared gates may have blocked past expiry.
+                        if wire_deadline is not None and clock() >= wire_deadline:
+                            wire_started = False
+                            authorization_refused = True
+                            raise EgressDenied("wire_authorization_denied")
                     except Exception as exc:
                         observe_transport("wire_reject", {"path": path})
                         raise _BeforeRequestError from exc
