@@ -261,6 +261,84 @@ def test_market_overview_no_eligible_batch_emits_market_gap(
     assert_unavailable(result, [COMPLETE_INDEX] if with_card else [])
 
 
+def test_m1206_mo01_legacy_batch_visibility_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    old, middle, latest = (NOW - dt.timedelta(minutes=n) for n in (3, 2, 1))
+    competing = NOW - dt.timedelta(seconds=30)
+    future = NOW + dt.timedelta(minutes=1)
+    visible_batch, future_batch = uuid4(), uuid4()
+
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_security(conn, STOCK, kind="stock")
+        # Fictional quotes in the per-test PostgreSQL database.
+        conn.execute(insert(quotes_snapshot), [
+            dict(code=code, source="mairui", source_licence_id=grant, batch_id=batch,
+                 ts=stamp, fetched_at=fetched, revision=revision, price=price,
+                 pct_change=change, amount=price * 100, volume=100, is_suspended=False)
+            for code, grant, batch, stamp, fetched, revision, price, change in (
+                (COMPLETE_INDEX, licence, visible_batch, old, old, 0, 9, -1),
+                (STOCK, licence, visible_batch, middle, middle, 0, 20, 2),
+                (COMPLETE_INDEX, licence, visible_batch, latest, latest, 0, 11, 1),
+                (COMPLETE_INDEX, other_licence, visible_batch, latest, NOW, 0, 97, -3),
+                (COMPLETE_INDEX, licence, future_batch, competing, competing, 0, 98, -2),
+                (COMPLETE_INDEX, licence, future_batch, competing, future, 1, 99, -1),
+            )
+        ])
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, card.t) == (COMPLETE_INDEX, "11.0000", latest)
+    assert result.data_as_of == middle
+    assert result.basis is not None
+    assert (result.basis.mode, result.basis.source, result.basis.snapshot_id) == (
+        "intraday", "mairui", None,
+    )
+    assert (result.basis.eligible, result.basis.observed) == (1, 1)
+    assert result.breadth is not None
+    assert (result.breadth.up, result.breadth.down) == (1, 0)
+    assert result.turnover_total == "2000.0000"
+    assert read_three_entries(pg_engine, owner, monkeypatch, tmp_path) == result
+
+    # The competing batch, including its higher revision, becomes visible at the cutoff.
+    later = read_three_entries(pg_engine, owner, monkeypatch, tmp_path, now=future)
+    later_card, = later.indices
+    assert (later_card.price, later_card.t, later.data_as_of) == ("99.0000", competing, competing)
+
+
+def test_m1206_mo01_future_peer_outside_market_scope_blocks_legacy_batch_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    older_batch, competing_batch = uuid4(), uuid4()
+    older = NOW - dt.timedelta(minutes=2)
+    newer = NOW - dt.timedelta(minutes=1)
+    future = NOW + dt.timedelta(minutes=1)
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_security(conn, INCOMPLETE_INDEX, kind="etf")
+        # Fictional quotes in the per-test PostgreSQL database. The ETF is a peer
+        # in the same batch but is outside the overview's index and breadth pools.
+        conn.execute(insert(quotes_snapshot), [
+            dict(code=code, source="mairui", source_licence_id=licence, batch_id=batch,
+                 ts=stamp, fetched_at=fetched, price=price)
+            for code, batch, stamp, fetched, price in (
+                (COMPLETE_INDEX, older_batch, older, older, 11),
+                (COMPLETE_INDEX, competing_batch, newer, newer, 98),
+                (INCOMPLETE_INDEX, competing_batch, newer, future, 99),
+            )
+        ])
+
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path)
+    card, = result.indices
+    assert (card.security_code, card.price, result.data_as_of) == (
+        COMPLETE_INDEX, "11.0000", older,
+    )
+
+
 def test_market_overview_licence_unavailable_prefers_data_licence_gap(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
