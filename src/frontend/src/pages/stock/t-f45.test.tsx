@@ -1,42 +1,79 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { http, HttpResponse } from 'msw';
-import type { QuoteItem } from '../../api/types';
+import type { FinancialsResponse, SecurityProfile } from '../../api/marketTypes';
+import type { BarsResponse, QuoteItem } from '../../api/types';
 import { mk } from '../../api/marketQueries';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { applyStreamEvent } from '../../app/streamEvents';
-import { STALE_QUOTE_EXAMPLE } from '../../mocks/fixtures';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
+import { actOnQueryUpdate, waitForQueryCommit } from '../../test/timing';
 import { StockPage } from './StockPage';
 
 vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
 vi.mock('../../components/charts/IntradayChart', () => ({ IntradayChart: () => <div /> }));
 vi.mock('../../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div /> }));
 
+const securityCode = '999991.SH';
+const name = '虚构芯片';
+const staleQuote = {
+  security_code: securityCode, name, price: '86.90', change_pct: '-1.81',
+  volume: null, amount: null, t: '2026-10-30T15:00:00+08:00',
+  data_status: 'stale', data_as_of: '2026-11-02T08:20:00+08:00', gaps: [],
+} satisfies QuoteItem;
+const profile: SecurityProfile = {
+  security_code: securityCode, name, type: 'stock', exchange: 'SH', board: null,
+  list_date: null, list_date_basis: null, delist_date: null, listing_status: 'listed',
+  risk_flag: null, former_names: [], code_history: [], master_as_of: '2026-11-02',
+  attribution: '虚构证券主数据', industry: null, concepts: [], total_shares: null,
+  float_shares: null, suspended: false, sources: [], data_status: 'fresh', data_as_of: null, gaps: [],
+};
+const emptyData = {
+  security_code: securityCode, name, data_status: 'unavailable', data_as_of: null,
+} as const;
+
+beforeEach(() => {
+  // 个股收盘标签按观察时点判断是否可见，默认用夹具时点冻结观察时钟。
+  vi.setSystemTime(new Date(staleQuote.data_as_of));
+  mockLoginAs('demo_user');
+  server.use(
+    http.get(`/api/v1/securities/${securityCode}`, () => HttpResponse.json(profile)),
+    http.get(`/api/v1/securities/${securityCode}/bars`, ({ request }) => {
+      const intraday = new URL(request.url).searchParams.get('freq') === '1m';
+      return HttpResponse.json({
+        ...emptyData, items: [], gaps: [], freq: intraday ? '1m' : 'd',
+        adjust: intraday ? 'none' : 'qfq', pre_close: null, adjust_as_of: null, next_before: null,
+      } satisfies BarsResponse);
+    }),
+    http.get(`/api/v1/securities/${securityCode}/financials`, () => HttpResponse.json({
+      ...emptyData, items: [], gaps: [], sources: [],
+    } satisfies FinancialsResponse)),
+  );
+});
+
 function renderQuote(overrides?: Partial<QuoteItem>, client = makeQueryClient(true)) {
-  // 仅在本测试覆盖 /quotes，不改默认夹具里的 688001.SH。
-  server.use(http.get('/api/v1/quotes', () => HttpResponse.json({
-    items: [{ ...STALE_QUOTE_EXAMPLE.item, ...overrides } satisfies QuoteItem],
-  })));
-  renderStockPage(client);
+  return renderStockPage({ ...staleQuote, ...overrides }, client);
 }
 
-function renderStockPage(client = makeQueryClient(true)) {
-  mockLoginAs('demo_user');
-  render(<AppProviders client={client}><MemoryRouter initialEntries={['/stocks/688001.SH']}>
+async function renderStockPage(quote: QuoteItem, client = makeQueryClient(true)) {
+  server.use(http.get('/api/v1/quotes', () => HttpResponse.json({ items: [quote] })));
+  render(<AppProviders client={client}><MemoryRouter initialEntries={[`/stocks/${securityCode}`]}>
     <Routes><Route path="/stocks/:code" element={<StockPage />} /></Routes>
   </MemoryRouter></AppProviders>);
+  // 先等档案加载并挂载行情头，再等行情响应渲染到页面。
+  await waitForQueryCommit(client, mk.profile(securityCode));
+  await waitForQueryCommit(client, mk.quote(securityCode));
 }
 
 it('MSW 收盘回退（K5）：价格和涨跌幅照常显示，标明收盘日，空 gaps 仍显示采集时点，价量不补零', async () => {
-  renderQuote();
-  const tag = await screen.findByTestId('quote-stale-tag');
+  await renderQuote();
+  const tag = screen.getByTestId('quote-stale-tag');
   expect(tag).toHaveTextContent(/^收盘价·10-30$/);
   expect(tag.previousElementSibling).toHaveTextContent('86.90');
   const head = screen.getByTestId('stock-head');
-  // 只约束 change_pct；前面可能还有依赖昨收夹具的涨跌额。
+  // 这里断言服务端给出的 change_pct。
   expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
   expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期（截至 2026-11-02 08:20）');
   expect(head.querySelector('.sh-quote > .muted.small.mono')).not.toBeInTheDocument();
@@ -49,23 +86,13 @@ it('MSW 收盘回退（K5）：价格和涨跌幅照常显示，标明收盘日�
 it('K5 data_licence_unavailable 完整响应：价格和涨跌幅为 —，显示原因及证书设置链接，无报错框', async () => {
   // fake：与 quotes_read.py 无可用证书时的完整 QuoteItem 一致，不从 stale 夹具补字段。
   // 未验证：证书不可用但有本人旧缓存时是否返回 stale 并保留数值。
-  server.use(http.get('/api/v1/quotes', () => HttpResponse.json({
-    items: [{
-      security_code: '688001.SH',
-      name: '虚构芯片',
-      price: null,
-      change_pct: null,
-      volume: null,
-      amount: null,
-      t: null,
-      data_status: 'unavailable',
-      data_as_of: null,
-      gaps: [{ key: 'quotes', reason: 'data_licence_unavailable', message: '本人数据证书不可用' }],
-    } satisfies QuoteItem],
-  })));
-  renderStockPage();
+  await renderStockPage({
+    security_code: securityCode, name, price: null, change_pct: null, volume: null, amount: null,
+    t: null, data_status: 'unavailable', data_as_of: null,
+    gaps: [{ key: 'quotes', reason: 'data_licence_unavailable', message: '本人数据证书不可用' }],
+  });
 
-  const note = await screen.findByTestId('quote-gap-note');
+  const note = screen.getByTestId('quote-gap-note');
   const head = screen.getByTestId('stock-head');
   expect(head.querySelector('.sh-quote > .q-price')).toHaveTextContent(/^—$/);
   expect(head.querySelector('.sh-quote > .q-price + span')).toHaveTextContent(/^—$/);
@@ -81,30 +108,26 @@ it('K5 data_licence_unavailable 完整响应：价格和涨跌幅为 —，显�
 
 it('test_ta173_quotes_unavailable_hides_old_price_and_stale_tag', async () => {
   const client = makeQueryClient(true);
-  renderQuote(undefined, client);
-  const head = await screen.findByTestId('stock-head');
-  expect(await within(head).findByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
+  await renderQuote(undefined, client);
+  const head = screen.getByTestId('stock-head');
+  expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
   expect(head.querySelector('.q-price')).toHaveTextContent(/^86\.90$/);
   expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
   expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('截至 2026-11-02 08:20');
-  expect(client.getQueryData(mk.quote('688001.SH'))).toEqual(STALE_QUOTE_EXAMPLE.item);
+  expect(client.getQueryData(mk.quote(securityCode))).toEqual(staleQuote);
 
   const unavailable: QuoteItem = {
-    security_code: '688001.SH', name: '演示芯片',
+    security_code: securityCode, name,
     price: null, change_pct: null, volume: null, amount: null, t: null, data_as_of: null,
     data_status: 'unavailable',
     gaps: [{ key: 'quotes', reason: 'data_licence_unavailable', message: '本人数据证书不可用' }],
   };
   const unavailableRequest = vi.fn(() => HttpResponse.json({ items: [unavailable] }));
   server.use(http.get('/api/v1/quotes', unavailableRequest));
-  await act(async () => {
-    await client.refetchQueries({ queryKey: mk.quote('688001.SH'), exact: true });
-  });
-  await waitFor(() => {
-    expect(unavailableRequest).toHaveBeenCalledTimes(1);
-    expect(client.getQueryData(mk.quote('688001.SH'))).toEqual(unavailable);
-    expect(within(head).getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'unavailable');
-  });
+  await actOnQueryUpdate(() => client.refetchQueries({ queryKey: mk.quote(securityCode), exact: true }));
+  expect(unavailableRequest).toHaveBeenCalledTimes(1);
+  expect(client.getQueryData(mk.quote(securityCode))).toEqual(unavailable);
+  expect(within(head).getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'unavailable');
   expect(head).not.toHaveTextContent('86.90');
   expect(head).not.toHaveTextContent('-1.81%');
   expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
@@ -121,8 +144,8 @@ it('test_ta173_quotes_unavailable_hides_old_price_and_stale_tag', async () => {
 });
 
 it('test_ta173_quotes_stale_keeps_price_change_and_close_date', async () => {
-  renderQuote();
-  const tag = await screen.findByTestId('quote-stale-tag');
+  await renderQuote();
+  const tag = screen.getByTestId('quote-stale-tag');
   const head = screen.getByTestId('stock-head');
   expect(head.querySelector('.q-price')).toHaveTextContent(/^86\.90$/);
   expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
@@ -133,33 +156,35 @@ it('test_ta173_quotes_stale_keeps_price_change_and_close_date', async () => {
 
 it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00', '2026-10-30T16:30:00.000000+09:30'])(
   '收盘标签按北京时间取日期，独立于进程 TZ：%s', async (t) => {
-    renderQuote({ t });
-    expect(await screen.findByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
+    await renderQuote({ t });
+    expect(screen.getByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
   },
 );
 
 it('服务端过期行情的北京时间 07:30 保留行情时点，无收盘标签', async () => {
-  renderQuote({ t: '2026-10-29T23:30:00Z' });
-  const head = await screen.findByTestId('stock-head');
-  expect(await within(head).findByText('2026-10-30 07:30')).toBeInTheDocument();
+  await renderQuote({ t: '2026-10-29T23:30:00Z' });
+  const head = screen.getByTestId('stock-head');
+  expect(within(head).getByText('2026-10-30 07:30')).toBeInTheDocument();
   expect(within(head).getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'stale');
   expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
 });
 
 it('心跳使 useQuote 盘中行情过期后保留过期标记和原时点，无收盘标签', async () => {
   const client = makeQueryClient(true);
-  const key = mk.quote(STALE_QUOTE_EXAMPLE.item.security_code);
+  const key = mk.quote(securityCode);
   const t = '2026-11-02T10:30:10+08:00';
+  const heartbeatAt = '2026-11-02T10:31:00+08:00';
+  vi.setSystemTime(new Date(heartbeatAt));
   // FE-1：/quotes 不带阈值，个股缓存借聚合快照的 stale_threshold_s 计龄（缺聚合阈值时不做前端计龄，待裁）。
-  client.setQueryData(['terminal', 'all'], { server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 30, rows: [] });
-  renderQuote({ data_status: 'fresh', t, data_as_of: '2026-11-02T10:30:11+08:00' }, client);
-  const head = await screen.findByTestId('stock-head');
-  expect(await within(head).findByText('2026-11-02 10:30:10')).toBeInTheDocument();
+  client.setQueryData(['terminal', 'all'], { server_time: heartbeatAt, trade_date: '2026-11-02', session: 'morning', stale_threshold_s: 30, rows: [] });
+  await renderQuote({ data_status: 'fresh', t, data_as_of: '2026-11-02T10:30:11+08:00' }, client);
+  const head = screen.getByTestId('stock-head');
+  expect(within(head).getByText('2026-11-02 10:30:10')).toBeInTheDocument();
   expect(client.getQueryData(key)).toMatchObject({ t, data_status: 'fresh' });
 
-  act(() => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at: '2026-11-02T10:31:00+08:00' } }));
+  await actOnQueryUpdate(() => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at: heartbeatAt } }));
   expect(client.getQueryData(key)).toMatchObject({ t, data_status: 'stale', quoteStaleByAge: true });
-  expect(await within(head).findByTestId('quote-gap-note')).toHaveTextContent('数据已过期');
+  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期');
   expect(within(head).getByTestId('data-status-tag')).toHaveTextContent(/^已过期$/);
   expect(within(head).getByText('2026-11-02 10:30:10')).toBeInTheDocument();
   expect(head).not.toHaveTextContent('收盘价');
@@ -178,9 +203,9 @@ it.each([
 ])('服务端过期行情的原时点、收盘标签和量额提示：%s', async (_scenario, snapshotAt, t, displayedTime, collectedAt = t) => {
   // /quotes 没有 session 或 server_time，固定收到快照的时间，按接口提供 stale 状态。
   vi.setSystemTime(new Date(snapshotAt));
-  renderQuote({ t, data_as_of: collectedAt, data_status: 'stale' });
-  const head = await screen.findByTestId('stock-head');
-  expect(await within(head).findByText('已过期', { exact: true })).toBeInTheDocument();
+  await renderQuote({ t, data_as_of: collectedAt, data_status: 'stale' });
+  const head = screen.getByTestId('stock-head');
+  expect(within(head).getByText('已过期', { exact: true })).toBeInTheDocument();
   const quote = head.querySelector<HTMLElement>('.sh-quote')!;
   if (displayedTime === null) {
     expect(within(quote).getByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·11-02$/);
@@ -201,8 +226,9 @@ it.each([
   { data_status: 'fresh' },
   { t: null },
 ] satisfies Partial<QuoteItem>[])('非 stale 或无收盘日时不显示标签：%j', async (overrides) => {
-  renderQuote(overrides);
-  const head = await screen.findByTestId('stock-head');
-  await waitFor(() => expect(within(head).queryByText('行情加载中…')).not.toBeInTheDocument());
+  await renderQuote(overrides);
+  const head = screen.getByTestId('stock-head');
+  expect(within(head).queryByText('行情加载中…')).not.toBeInTheDocument();
+  expect(head.querySelector('.sh-quote .q-price')).toBeInTheDocument();
   expect(within(head).queryByTestId('quote-stale-tag')).not.toBeInTheDocument();
 });
