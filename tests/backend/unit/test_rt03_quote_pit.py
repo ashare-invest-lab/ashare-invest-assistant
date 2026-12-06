@@ -10,16 +10,29 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal
+from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self, cast
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
 import redis
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Connection, Select, create_engine, event, insert
+from sqlalchemy import (
+    Connection,
+    Engine,
+    Select,
+    column,
+    create_engine,
+    event,
+    insert,
+    literal,
+    select,
+    table,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import ExecutionContext, make_url
 
@@ -27,14 +40,24 @@ from app.api.v1 import aggregates, notifications, quotes
 from app.auth import deps
 from app.auth.sessions import SessionStore
 from app.common.errors import install_exception_handlers
-from app.config import Settings
+from app.config import Settings, get_settings
 from app.config_files import BusinessConfig
-from app.db.tables.licences import user_data_licences
+from app.db.tables.licences import user_data_licence_status, user_data_licences
 from app.db.tables.market import quotes_snapshot, securities, trading_calendar
+from app.db.tables.ops import ingest_request_log
+from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
-from app.marketdata import quotes_read, realtime_publish
+from app.ingest import daily_bars_consumer
+from app.marketdata import (
+    daily_snapshot,
+    quotes_read,
+    realtime_close,
+    realtime_collect,
+    realtime_publish,
+)
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
+from app.notify import transport
 from tests.backend.unit import test_slice1_dailyuse
 from tests.backend.unit.test_slice1_be3_sse import read_stream
 from tests.backend.unit.test_slice1_dailyuse import FixtureEngine, at
@@ -116,7 +139,9 @@ class World:
         with TestClient(self.app) as client:
             response = client.get(path, params=params)
         assert response.status_code == 200, (path, response.status_code, response.text)
-        return response.json()
+        body = response.json()
+        assert isinstance(body, dict)
+        return body
 
 
 @pytest.fixture
@@ -127,9 +152,8 @@ def world(business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch) -> I
     ci = os.environ.get("GITHUB_ACTIONS") == "true" and url.database == "o67_aia_test"
     assert url.host in {"127.0.0.1", "localhost"}
     assert not url.query
-    assert (url.port == 55432 and url.database in {"aia", "aia_0057"}) or (ci and url.port == 5432), (
-        "RT-03 需要已迁移的隔离测试库"
-    )
+    local = url.port == 55432 and url.database in {"aia", "aia_0057"}
+    assert local or (ci and url.port == 5432), "RT-03 需要已迁移的隔离测试库"
     engine = create_engine(url.set(drivername="postgresql+psycopg"),
                            connect_args={"connect_timeout": 3})
     owner, licence = uuid.uuid4(), uuid.uuid4()
@@ -167,17 +191,16 @@ def world(business_config: BusinessConfig, monkeypatch: pytest.MonkeyPatch) -> I
             conn.execute(insert(watchlist_items).values(user_id=owner, security_code=WATCH))
             fixture_engine = FixtureEngine(conn)
             app.dependency_overrides[deps.get_engine] = lambda: fixture_engine
-            app.dependency_overrides[deps.get_settings] = lambda: settings
+            app.dependency_overrides[get_settings] = lambda: settings
             app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=owner)
             app.dependency_overrides[aggregates.terminal_connection] = lambda: conn
             state = World(conn, owner, licence, at(DAY, "10:00"), app, settings)
 
             class FrozenDateTime(dt.datetime):
                 @classmethod
-                def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
-                    if tz is None:
-                        return state.now.replace(tzinfo=None)
-                    return state.now.astimezone(tz)
+                def now(cls, tz: dt.tzinfo | None = None) -> Self:
+                    local = cls.fromisoformat(state.now.isoformat())
+                    return local.replace(tzinfo=None) if tz is None else local.astimezone(tz)
 
             for module in (quotes_read, aggregates, notifications):
                 monkeypatch.setattr(
@@ -232,7 +255,6 @@ def check_quotes(
         world.now = query
         actual.append(quote_view(world, path))
         expected.append({"price": price, "t": stamp, "data_as_of": stamp, "status": status})
-    print(path, "实际", actual, "期望", expected)
     assert actual == expected
 
 
@@ -357,7 +379,6 @@ def test_rt03_terminal_query_clock_stays_fixed_during_read(world: World) -> None
     second = quote_view(world, "/terminal")
     actual = [(item["price"], item["t"]) for item in (first, second)]
     expected = [(11, stamp), (12, at(DAY, "09:59:55"))]
-    print("/terminal 请求内时钟跨截止", "实际", actual, "期望", expected)
     assert actual == expected
 
 
@@ -383,7 +404,6 @@ def overview_view(
         "observed_date": observed_day.isoformat(), "trade_date": DAY.isoformat(),
         "price": price, "t": stamp, "data_as_of": stamp, "other_index_price": None,
     }
-    print("/market/overview", query, "实际", actual, "期望", expected, "状态", body["data_status"])
     assert actual == expected
     return body
 
@@ -468,8 +488,7 @@ def test_rt03_overview_future(world: World) -> None:
             Decimal(cards[INDEX]["price"]), instant(body["data_as_of"]),
             cards[OTHER_INDEX]["price"],
         ))
-    expected = [(11, old, None), (12, new, None)]
-    print("/market/overview 未来采集", "实际", actual, "期望", expected)
+    expected = [(Decimal(11), old, None), (Decimal(12), new, None)]
     assert actual == expected
 
 
@@ -490,23 +509,59 @@ class Stream:
         world = self.world
         # 共享连接内同步调用真实发布器，让它读取本例未提交的虚构批次。
         realtime_publish.publish_committed_batch(
-            FixtureEngine(world.conn), world.settings, owner=world.owner, batch_id=batch,
-            codes=codes, clock=lambda: world.now,
+            cast(Engine, FixtureEngine(world.conn)), world.settings, owner=world.owner,
+            batch_id=batch, codes=codes, clock=lambda: world.now,
         )
 
 
+def allowed_redis_url(raw: str, *, ci: bool) -> bool:
+    # 拒绝空 query/fragment 分隔符。redis-py 会优先使用 query 中的 db。
+    if "?" in raw or "#" in raw or any(ord(char) <= 32 for char in raw):
+        return False
+    try:
+        address = urlsplit(raw)
+        return (
+            address.scheme == "redis"
+            and address.hostname in {"127.0.0.1", "localhost"}
+            and address.username is None
+            and address.password is None
+            and address.path == "/0"
+            and address.port is not None
+            and 0 < address.port <= 65535
+            and (ci or address.port == 56379)
+        )
+    except ValueError:
+        return False
+
+
+def test_rt03_redis_url_boundaries() -> None:
+    prefix = "redis" + "://"
+    endpoint = "127.0.0.1:56379/0"
+    local = prefix + endpoint
+    dynamic = prefix + "localhost:49152/0"
+    for ci in (False, True):
+        assert allowed_redis_url(local, ci=ci)
+        assert allowed_redis_url(dynamic, ci=ci) is ci
+        for bad in (
+            "", local + "?db=2", local + "#frag", local + "?", local + "#",
+            prefix + "user@" + endpoint, prefix + ":dummy@" + endpoint,
+            prefix + "@" + endpoint, local[:-1] + "2", local.replace("redis", "http"),
+            prefix + "example.invalid:56379/0", prefix + "localhost/0",
+            prefix + "localhost:x/0", prefix + "localhost:65536/0",
+        ):
+            assert not allowed_redis_url(bad, ci=ci)
+
+
 @pytest.fixture
-def stream(world: World, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stream]:
+def stream(
+    world: World, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> Iterator[Stream]:
+    ci = os.environ.get("GITHUB_ACTIONS") == "true"
     raw = os.environ.get("AIA_TEST_REDIS_URL")
-    assert raw, "缺少隔离测试环境 AIA_TEST_REDIS_URL"
-    address = urlsplit(raw)
-    assert address.scheme == "redis"
-    assert address.hostname in {"127.0.0.1", "localhost"}
-    assert address.username is None
-    assert address.password is None
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        assert address.port == 56379
-        assert address.path == "/2"
+    if ci and raw is None:
+        raw = request.getfixturevalue("redis_url")
+    if not raw or not allowed_redis_url(raw, ci=ci):
+        pytest.fail("RT-03 需要指定的隔离 Redis 测试端点")
     world.settings = world.settings.model_copy(update={"redis_url": raw})
     world.conn.execute(insert(watchlist_items).values(
         user_id=world.owner, security_code=SECOND,
@@ -531,6 +586,7 @@ def stream(world: World, monkeypatch: pytest.MonkeyPatch) -> Iterator[Stream]:
 def check_frame(
     frames: list[dict[str, Any]], expected: dict[str, tuple[int, dt.datetime]],
 ) -> None:
+    # 未验证（待 ADJ-03）：此处逐键验现行 §8 的 quote 帧形状。
     (frame,) = frames
     assert set(frame) == {"items", "data_as_of"}
     actual = {}
@@ -538,9 +594,8 @@ def check_frame(
         assert set(item) == SSE_FIELDS
         assert item["security_code"] not in actual
         actual[item["security_code"]] = (Decimal(item["price"]), instant(item["t"]))
-    oldest = min(stamp for _, stamp in expected.values())
-    print("/stream", "实际", actual, instant(frame["data_as_of"]), "期望", expected, oldest)
-    assert (actual, instant(frame["data_as_of"])) == (expected, oldest)
+    assert actual == {code: (Decimal(price), stamp) for code, (price, stamp) in expected.items()}
+    assert instant(frame["data_as_of"]) == min(stamp for _, stamp in expected.values())
 
 
 def test_rt03_stream_1500(stream: Stream) -> None:
@@ -553,22 +608,61 @@ def test_rt03_stream_1500(stream: Stream) -> None:
     check_frame(stream.events(lambda: stream.batch(batch)), {WATCH: (14, visible)})
 
 
+def check_explicit_quote(stream: Stream, price: int, stamp: dt.datetime) -> None:
+    """未验证（待 ADJ-03）：只验立即重复，精确去重时长待定。"""
+    world = stream.world
+    result = quotes_read.read_quotes(world.conn, world.owner, (WATCH,), as_of=world.now)
+    outcomes: list[bool] = []
+
+    def publish() -> None:
+        created = realtime_publish.publish_quote(stream.redis, world.owner, result, world.now)
+        outcomes.append(created)
+
+    check_frame(stream.events(publish), {WATCH: (price, stamp)})
+    assert stream.events(publish) == []
+    assert outcomes == [True, False]
+
+
 def test_rt03_stream_1710(stream: Stream) -> None:
-    """契约未定：是否自动发布终值及由哪个作业触发。已定义部分是帧时点和形状。"""
+    """R1：门槛两侧无自动 quote，由 REST 读取当时可见的正式终值。"""
     world = stream.world
     stamp = at(DAY, "14:55")
     world.snapshot(WATCH, stamp, stamp, 14)
     world.daily(WATCH, DAY, at(DAY, "17:10"), 21)
+    for boundary, price, tick in (
+        ("17:09:59", 14, stamp), ("17:10", 21, at(DAY, "15:00")),
+    ):
+        world.now = at(DAY, boundary)
+        assert len(stream.events()) == 0
+        item = quote_view(world, "/quotes")
+        assert (item["price"], item["t"], item["data_as_of"]) == (price, tick, tick)
+        check_explicit_quote(stream, price, tick)
 
-    def publish_daily_fallback() -> None:
-        result = quotes_read.read_quotes(world.conn, world.owner, (WATCH,), as_of=world.now)
-        assert realtime_publish.publish_quote(stream.redis, world.owner, result, world.now)
 
-    world.now = at(DAY, "17:09:59")
-    check_frame(stream.events(publish_daily_fallback), {WATCH: (14, stamp)})
+def test_rt03_stream_daily_bars_status(stream: Stream) -> None:
+    """R1：只验日线收盘发布入口的状态通知。具体字段未验证（待 ADJ-03）。"""
+    world = stream.world
     world.now = at(DAY, "17:10")
-    print("自动终值发布次数（仅连接 HTTP）", len(stream.events()), "期望未定")
-    check_frame(stream.events(publish_daily_fallback), {WATCH: (21, at(DAY, "15:00"))})
+    world.daily(WATCH, DAY, world.now, 21)
+    run = world.conn.execute(insert(pipeline_runs).values(
+        kind="daily_batch", run_date=DAY, status="partial",
+        stats={"inserted": 1, "fetched_at": world.now.isoformat()},
+    ).returning(pipeline_runs.c.id)).scalar_one()
+    item = world.conn.execute(select(
+        literal(run).label("pipeline_run_id"), literal(uuid.uuid4()).label("id"),
+        literal(world.owner).label("user_id"), literal(DAY).label("trade_date"),
+    )).mappings().one()
+
+    def finish_daily_batch() -> None:
+        daily_bars_consumer._publish_routine_close(
+            cast(Engine, FixtureEngine(world.conn)), stream.redis, item, world.now,
+        )
+
+    events = read_stream(world.app, stream.session_id, after_connect=finish_daily_batch)
+    assert not any(kind == "quote" for kind, _ in events)
+    assert any(kind == "data_status" and data == {
+        "dataset": "daily_bars", "data_status": "partial", "data_as_of": world.now.isoformat(),
+    } for kind, data in events)
 
 
 def test_rt03_stream_lunch(stream: Stream) -> None:
@@ -584,19 +678,19 @@ def test_rt03_stream_lunch(stream: Stream) -> None:
 
 
 def test_rt03_stream_closed(stream: Stream) -> None:
-    """契约未定：闭市主动发帧策略。已定义部分是旧 t 保留与相同内容去重。"""
+    """R2：四个闭市时段各自验无自动帧、首发成功、紧接着的重复被去重。"""
     world = stream.world
-    batch = uuid.uuid4()
-    stamp = at(DAY, "14:59:45")
-    world.snapshot(WATCH, stamp, stamp, 14, batch=batch)
-    world.now = at(DAY, "21:00")
-    print("夜间自动 quote 帧数（仅连接 HTTP）", len(stream.events()), "期望未定")
-    check_frame(stream.events(lambda: stream.batch(batch)), {WATCH: (14, stamp)})
-    for day in (WEEKEND, HOLIDAY):
-        world.now = at(day, "10:00")
-        actual = stream.events(lambda: stream.batch(batch))
-        print(day, "重复行情帧", actual, "期望", [])
-        assert actual == []
+    for query, stamp, price in (
+        (at(DAY, "12:00"), at(DAY, "11:29:30"), 11),
+        (at(DAY, "21:00"), at(DAY, "14:59:45"), 14),
+        (at(WEEKEND, "10:00"), at(DAY, "14:59:46"), 15),
+        (at(HOLIDAY, "10:00"), at(DAY, "14:59:47"), 16),
+    ):
+        # 每段给出不同的虚构历史行情，避免前一段的内容认领吞掉本段首发。
+        world.now = query
+        world.snapshot(WATCH, stamp, stamp, price)
+        assert len(stream.events()) == 0
+        check_explicit_quote(stream, price, stamp)
 
 
 def test_rt03_stream_future(stream: Stream) -> None:
@@ -613,16 +707,142 @@ def test_rt03_stream_future(stream: Stream) -> None:
     })
 
 
+@pytest.fixture
+def close_engine(world: World, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engine]:
+    """会话级临时表容许采集器真实 COMMIT；断开物理连接即全部清理。"""
+    engine = create_engine(
+        world.conn.engine.url, pool_size=1, max_overflow=0, pool_timeout=2,
+        execution_options={
+            "schema_translate_map": dict.fromkeys(("market", "ops", "app"), "pg_temp"),
+        },
+    )
+    try:
+        with engine.begin() as conn:
+            for relation in (
+                "app.accounts", "app.users", "app.watchlist_items", "app.user_data_licence_status",
+                "app.user_data_licence_holds", "market.securities", "market.trading_calendar",
+                "market.security_listing_status_history", "market.quotes_snapshot",
+                "ops.ingest_request_log",
+            ):
+                name = relation.split(".")[1]
+                conn.exec_driver_sql(f"CREATE TEMP TABLE {name} (LIKE {relation} INCLUDING ALL)")
+            conn.execute(insert(users).values(id=world.owner, username="rt03_observer",
+                         password_hash="unused", role="user", status="approved"))  # noqa: S106
+            conn.exec_driver_sql(
+                "INSERT INTO pg_temp.user_data_licence_status (id, user_id, status)"
+                " VALUES (%s, %s, 'active')", (world.licence, world.owner),
+            )
+            conn.execute(insert(securities).values(code=WATCH, type="stock", name="虚构",
+                         exchange="SH", listing_status="listed"))
+            conn.execute(insert(watchlist_items).values(user_id=world.owner, security_code=WATCH))
+            conn.execute(insert(trading_calendar), [
+                {"date": day, "is_open": True} for day in (PREVIOUS, DAY)
+            ])
+            proof = at(OLDER, "15:05")
+            conn.execute(insert(ingest_request_log).values(
+                licence_id=world.licence, requester="market.close", priority="P0",
+                endpoint_key=realtime_close.SOURCE_KEY, requested_at=proof, finished_at=proof,
+                status="done", http_status=200,
+            ))
+        # 许可状态是轻量 SQL 视图引用，须显式指向本会话的虚构元数据。
+        view = user_data_licence_status
+        monkeypatch.setattr(daily_snapshot, "licence_status", table(
+            view.name, *(column(c.name, c.type) for c in view.c), schema="pg_temp",
+        ))
+        yield engine
+    finally:
+        engine.dispose()
+
+
+def test_rt03_stream_close_observation(
+    stream: Stream, close_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """未验证（待 ADJ-03）：[15:05, 17:00) 的归属、帧集合和 quotes/stale 是否必发。"""
+    world = stream.world
+    settings = world.settings.model_copy(update={"realtime_quotes_source": "mairui"})
+    fetch = Mock()
+    monkeypatch.setattr(realtime_close, "verification_is_offline", lambda: False)
+    monkeypatch.setattr(realtime_collect, "_fetch_with_egress", fetch)
+    monkeypatch.setattr(realtime_collect, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(realtime_collect, "HALT", tmp_path / "HALT")
+    # 两个反例都先于任何成功回执，避免当日批次去重掩盖窗口误放。
+    for day, boundary, allowed in (
+        (PREVIOUS, "15:04:59", False), (PREVIOUS, "17:00", False),
+        (PREVIOUS, "15:05", True), (DAY, "16:59:59", True),
+    ):
+        world.now = at(day, boundary)
+        stamp = at(day, "15:00")
+        fetch.reset_mock()
+        fetch.return_value = (200, [
+            {"dm": WATCH, "p": "14", "t": stamp.isoformat()},
+            {"dm": "999992.WRONG", "p": "90", "t": stamp.isoformat()},
+        ])
+
+        def collect(expected_count: int = int(allowed)) -> None:
+            result = realtime_close.request_market(
+                settings, close_engine, world.owner, clock=lambda: world.now,
+                secret_loader=Mock(side_effect=AssertionError("不得读取凭证")),
+            )
+            assert result["written"] == expected_count, (world.now, result, fetch.call_count)
+
+        events = read_stream(world.app, stream.session_id, after_connect=collect)
+        frames = [data for kind, data in events if kind == "quote"]
+        with close_engine.connect() as conn:
+            q, log = quotes_snapshot.c, ingest_request_log.c
+            saved = conn.execute(select(q.ts, log.status).join_from(
+                quotes_snapshot, ingest_request_log, q.batch_id == log.id,
+            ).where(q.source_licence_id == world.licence, q.fetched_at == world.now)).all()
+        if allowed:
+            fetch.assert_called_once()
+            assert saved == [(stamp, "done")]
+            check_frame(frames, {WATCH: (14, stamp)})
+            for kind, data in events:
+                if kind == "data_status" and data.get("dataset") == "quotes":
+                    assert data["data_status"] == "stale"
+                    assert instant(data["data_as_of"]) == stamp
+        else:
+            fetch.assert_not_called()
+            assert frames == []
+            assert saved == []
+
+
+def test_rt03_stream_empty_subscription(stream: Stream) -> None:
+    world = stream.world
+    batch = uuid.uuid4()
+    world.snapshot(WATCH, world.now, world.now, 14, batch=batch)
+    assert stream.events(lambda: stream.batch(batch, codes=())) == []
+    frames = stream.events(lambda: stream.batch(batch, codes=(WATCH,)))
+    check_frame(frames, {WATCH: (14, world.now)})
+
+
+def test_rt03_stream_historical_offsets(stream: Stream) -> None:
+    """重放缓冲区的历史帧保留原偏移，无须经新帧生成器再编码。"""
+    world = stream.world
+    anchor = transport.publish(stream.redis, world.owner, "data_status", {
+        "dataset": "quotes", "data_status": "stale", "data_as_of": world.now.isoformat(),
+    }, world.now)
+    oldest = "2041-06-07T01:59:50Z"
+    payload = {"data_as_of": oldest, "items": [
+        {"security_code": code, "name": code, "price": "14", "amount": "200",
+         "change_pct": "1", "t": stamp}
+        for code, stamp in ((WATCH, oldest), (SECOND, "2041-06-07T09:59:50+08:00"))
+    ]}
+    assert transport.publish(stream.redis, world.owner, "quote", payload, world.now)
+    events = read_stream(world.app, stream.session_id, last_event_id=anchor)
+    assert [data for kind, data in events if kind == "quote"] == [payload]
+
+
 def test_rt03_stream_concurrent_duplicate_publishes_once(stream: Stream) -> None:
     world = stream.world
     stamp = at(DAY, "09:59:45")
     world.snapshot(WATCH, stamp, stamp, 14)
     result = quotes_read.read_quotes(world.conn, world.owner, (WATCH,), as_of=world.now)
+    # 未验证（待 ADJ-03）：精确窗口时长待定，此处两次发布同时发生。
     barrier = Barrier(2)
     results: list[bool] = []
 
     def publish() -> bool:
-        barrier.wait(timeout=3)
+        barrier.wait(timeout=30)
         return realtime_publish.publish_quote(stream.redis, world.owner, result, world.now)
 
     def race() -> None:
@@ -631,7 +851,6 @@ def test_rt03_stream_concurrent_duplicate_publishes_once(stream: Stream) -> None
             results.extend([first.result(), second.result()])
 
     check_frame(stream.events(race), {WATCH: (14, stamp)})
-    print("/stream 并发重复发布", "实际", sorted(results), "期望", [False, True])
     assert sorted(results) == [False, True]
 
 
@@ -641,11 +860,14 @@ def test_rt03_quotes_empty_and_malformed_codes(world: World) -> None:
             client.get("/quotes").status_code,
             client.get("/quotes", params={"codes": ""}).status_code,
             client.get("/quotes", params={"codes": "999991.WRONG"}).status_code,
+            client.get("/quotes", params={"codes": f"{WATCH},999992.WRONG"}).status_code,
         ]
+    (item,) = world.get("/quotes", codes=WATCH)["items"]
+    for field in ("price", "change_pct", "volume", "amount", "t", "data_as_of"):
+        assert item[field] is None
     empty = quote_view(world, "/quotes")
     expected = {"price": None, "t": None, "data_as_of": None, "status": "unavailable"}
-    print("/quotes", "查询校验", malformed, "期望", [400, 400, 400], "空态", empty, expected)
-    assert malformed == [400, 400, 400]
+    assert malformed == [400, 400, 400, 400]
     assert empty == expected
 
 
@@ -654,7 +876,6 @@ def test_rt03_quotes_empty_cache_uses_not_yet_published_gap(world: World) -> Non
     (item,) = world.get("/quotes", codes=WATCH)["items"]
     actual = [(gap["key"], gap["reason"]) for gap in item["gaps"]]
     expected = [("quotes", "not_yet_published")]
-    print("/quotes 本人空缓存缺口", "实际", actual, "期望", expected)
     assert actual == expected
 
 
@@ -665,16 +886,13 @@ def test_rt03_terminal_empty_and_conditional_get(world: World) -> None:
                             headers={"If-None-Match": first.headers["ETag"]})
     body = first.json()
     actual = (first.status_code, body["rows"], body["data_as_of"], second.status_code)
-    expected = (200, [], None, 304)
-    print("/terminal", "实际", actual, "期望", expected)
-    assert actual == expected
+    assert actual == (200, [], None, 304)
 
 
 def test_rt03_overview_empty(world: World) -> None:
     body = world.get("/market/overview")
     actual = {key: body[key] for key in ("basis", "breadth", "turnover_total", "data_as_of")}
     expected = dict.fromkeys(actual)
-    print("/market/overview", "实际", body["data_status"], actual, "期望 unavailable", expected)
     assert (body["data_status"], actual) == ("unavailable", expected)
 
 
@@ -686,13 +904,20 @@ def test_rt03_stream_malformed_missing_naive_and_mixed_offsets(stream: Stream) -
         (OUTSIDE, "2041-06-07T09:59:49", 90),
         (INDEX, "malformed", 91),
         (OTHER_INDEX, None, 92),
+        (INDEX, "2041-06-07T09:59:50+08:00", 12),
     )
     rows = [SimpleNamespace(
         security_code=code, name=f"虚构 {code}", t=stamp, price=price, change_pct=1, amount=20,
     ) for code, stamp, price in stamps]
 
+    # 较晚的 Z 字符串按字面排序在前；按瞬时排序应取 +08:00 的前一秒。
+    earlier = SimpleNamespace(**(vars(rows[0]) | {"t": "2041-06-07T09:59:49+08:00"}))
+    projected = realtime_publish.build_quote_data(SimpleNamespace(items=[rows[1], earlier]))
+    assert projected is not None
+    assert instant(projected["data_as_of"]) == at(DAY, "09:59:49")
+
     def publish() -> None:
-        for empty in ([], rows[2:]):
+        for empty in ([], rows[2:5]):
             assert not realtime_publish.publish_quote(
                 stream.redis, world.owner, SimpleNamespace(items=empty), world.now,
             )
@@ -701,10 +926,13 @@ def test_rt03_stream_malformed_missing_naive_and_mixed_offsets(stream: Stream) -
         )
 
     frames = stream.events(publish)
-    check_frame(frames, {WATCH: (14, at(DAY, "09:59:55")), SECOND: (11, at(DAY, "09:59:50"))})
+    check_frame(frames, {
+        WATCH: (14, at(DAY, "09:59:55")), SECOND: (11, at(DAY, "09:59:50")),
+        INDEX: (12, at(DAY, "09:59:50")),
+    })
     actual = {(item["security_code"], item["t"]) for item in frames[0]["items"]}
     expected = {(WATCH, "2041-06-07T09:59:55+08:00"), (SECOND, "2041-06-07T09:59:50+08:00")}
-    print("/stream 新帧时间字符串", "实际", actual, frames[0]["data_as_of"], "期望", expected)
+    expected.add((INDEX, "2041-06-07T09:59:50+08:00"))
     assert (actual, frames[0]["data_as_of"]) == (expected, "2041-06-07T09:59:50+08:00")
 
 
@@ -715,7 +943,6 @@ def test_rt03_daily_change_pct_rounds(world: World) -> None:
     (row,) = world.get("/terminal", scope="watchlist")["rows"]
     actual = (item["change_pct"], row["quote"]["change_pct"])
     expected = ("33.3333", "33.3333")
-    print("/quotes 与 /terminal 日线涨跌幅", "实际", actual, "期望", expected)
     assert actual == expected
 
 
@@ -725,7 +952,6 @@ def test_rt03_terminal_timestamps_use_beijing_offset(world: World) -> None:
     actual = (body["server_time"], body["data_as_of"], body["rows"][0]["quote"]["t"])
     stamp = at(DAY, "09:59:45").isoformat()
     expected = (world.now.isoformat(), stamp, stamp)
-    print("/terminal 时间字符串", "实际", actual, "期望", expected)
     assert actual == expected
 
 
@@ -736,5 +962,4 @@ def test_rt03_overview_timestamps_use_beijing_offset(world: World) -> None:
     card = next(row for row in body["indices"] if row["security_code"] == INDEX)
     actual = (card["t"], body["data_as_of"])
     expected = (stamp.isoformat(), stamp.isoformat())
-    print("/market/overview 时间字符串", "实际", actual, "期望", expected)
     assert actual == expected
