@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
-from sqlalchemy import Connection, func, select, text
+from sqlalchemy import Connection, Text, any_, bindparam, func, select, text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
@@ -115,16 +116,21 @@ def open_days(conn: Connection, start: dt.date, end: dt.date) -> tuple[dt.date, 
     return tuple(day for day, opened in rows if opened)
 
 
-def missing_days(conn: Connection, code: str, first: dt.date, last: dt.date) -> set[dt.date]:
-    """The listed pool is evaluated on each session. Preserve even early or foreign rows."""
+def _missing_days_by_code(
+    conn: Connection, codes: Sequence[str], first: dt.date, last: dt.date,
+) -> dict[str, set[dt.date]]:
+    """Resolve the listed pool per session, preserving early and foreign rows."""
     c, s, h, b = trading_calendar.c, securities.c, security_listing_status_history.c, daily_bars.c
+    # The manual codes file can exceed PostgreSQL's scalar bind limit.
+    requested = bindparam("requested_codes", type_=ARRAY(Text()))
     existing = select(b.code).where(
-        b.code == code, b.trade_date == c.date, b.adj_type == "none", ~replaceable_local_day()
+        b.code == s.code, b.trade_date == c.date, b.trade_date.between(first, last),
+        b.adj_type == "none", ~replaceable_local_day(),
     )
     dates = (
-        select(c.date)
+        select(s.code, c.date)
         .select_from(
-            trading_calendar.join(securities, s.code == code).outerjoin(
+            trading_calendar.join(securities, s.code == any_(requested)).outerjoin(
                 security_listing_status_history,
                 (h.code == s.code)
                 & (h.valid_from <= c.date)
@@ -136,14 +142,22 @@ def missing_days(conn: Connection, code: str, first: dt.date, last: dt.date) -> 
             c.is_open.is_(True),
             s.type == "stock",
             s.list_date.is_not(None) | h.code.is_not(None),
-            s.exchange == code[-2:],
+            s.exchange == func.right(s.code, 2),
             s.list_date.is_(None) | (s.list_date <= c.date),
             s.delist_date.is_(None) | (s.delist_date > c.date),
             func.coalesce(h.listing_status, s.listing_status) == "listed",
             ~existing.exists(),
         )
     )
-    return set(conn.scalars(dates))
+    missing: dict[str, set[dt.date]] = {}
+    for code, day in conn.execute(dates, {"requested_codes": list(codes)}):
+        missing.setdefault(code, set()).add(day)
+    return missing
+
+
+def missing_days(conn: Connection, code: str, first: dt.date, last: dt.date) -> set[dt.date]:
+    """Check a single security, including when the consumer revalidates a queued page."""
+    return _missing_days_by_code(conn, (code,), first, last).get(code, set())
 
 
 @dataclass(frozen=True)
@@ -251,10 +265,12 @@ def schedule(
     # One history lookup per session, independent of the number of symbols.
     excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now)
                 for d in days}
+    missing_by_code = _missing_days_by_code(conn, ordered, start, end)
     cells = pages = enqueued = skipped = 0
     uncertain: set[dt.date] = set()
     for code in ordered:
-        missing = missing_days(conn, code, start, end)
+        if not (missing := missing_by_code.get(code)):
+            continue
         cells += len(missing)
         permitted = set()
         for day in missing:

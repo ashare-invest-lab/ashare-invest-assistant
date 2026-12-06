@@ -406,6 +406,43 @@ def test_occupied_nonpublic_key_is_preserved(local_cell, columns):
     assert tick(w) == 0 and not w.calls
 
 
+def test_schedule_preserves_per_security_listing_and_existing_coverage(market):
+    from app.db.tables.market import security_listing_status_history
+    from app.ingest.daily_bars_multiday import missing_days
+
+    w = market
+    first, last = DAYS[:2]
+    expected = {CODES[0]: {last}, CODES[1]: {first}, CODES[2]: set(),
+                CODES[3]: {first}, CODES[4]: {first}}
+    bar = {"adj_type": "none", "open": 8, "high": 8, "low": 8, "close": 8,
+           "volume": 100, "amount": 800}
+    with w.engine.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == CODES[0]).values(list_date=last))
+        conn.execute(update(securities).where(securities.c.code == CODES[4]).values(delist_date=last))
+        conn.execute(insert(security_listing_status_history).values(
+            code=CODES[1], listing_status="missing_from_list", valid_from=last, reason="missing_from_list",
+        ))
+        conn.execute(insert(daily_bars), [
+            {**bar, "code": CODES[2], "trade_date": first, "source": "mairui",
+             "source_licence_id": uuid.UUID(int=90), "is_suspended": False},
+            {**bar, "code": CODES[2], "trade_date": last, "source": "mairui",
+             "source_licence_id": w.grant.licence_id, "is_suspended": True},
+        ])
+        conn.execute(insert(daily_bars), [
+            {**bar, "code": CODES[3], "trade_date": first, "source": "tdx_local", "pre_close": None},
+            {**bar, "code": CODES[3], "trade_date": last, "source": "tdx_local", "pre_close": 8},
+        ])
+        assert {code: missing_days(conn, code, first, last) for code in CODES} == expected
+    assert queue(w, days=(first, last), codes=[*reversed(CODES), CODES[0]]) == (4, 4, 4)
+    with w.engine.connect() as conn:
+        planned = conn.execute(select(outbox.c.trade_date, pipeline_runs.c.stats)
+                               .join_from(outbox, pipeline_runs)).all()
+    assert {(stats["codes_filter"][0], day) for day, stats in planned} == {
+        (code, day) for code, days in expected.items() for day in days
+    }
+    assert not w.calls
+
+
 def test_protected_window_and_stop_hold_until_normal_send(market):
     w = market
     assert queue(w, days=DAYS[:2], codes=CODES[:2]) == (4, 2, 2)
@@ -449,6 +486,48 @@ def test_cli_plans_and_enqueues_without_http(market, monkeypatch, tmp_path, caps
     assert "estimated_pages=2" in capsys.readouterr().out
     assert main([*args, "--page-days", "6", "--apply"]) == 0 and len(ledger(w)) == 2
     assert not w.calls
+
+
+def test_cli_preserves_large_lists_under_server_side_binding(market, monkeypatch, tmp_path, capsys):
+    from app import bj_offline_volume
+    from app.cli import daily_bars_multiday as cli
+    from sqlalchemy import event
+    from sqlalchemy.exc import DBAPIError
+
+    w = market
+    codes = [f"{900000 + i:06d}.SH" for i in range(65536)] + [CODES[0]]
+    prefixes = tuple(str(i) for i in range(900, 966))
+    monkeypatch.setattr(bj_offline_volume, "_SH", (*bj_offline_volume._SH, *prefixes))
+    monkeypatch.setattr(cli, "Settings", lambda: SimpleNamespace(daily_bars_source="mairui"))
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: w.grant)
+    monkeypatch.setattr(cli, "_now", lambda: NOW)
+    listed = tmp_path / "fictional-list.txt"
+    listed.write_text("\n".join(codes), encoding="utf-8")
+    binds = []
+
+    def capture(_conn, _cursor, statement, params, *_):
+        if "market.security_listing_status_history" in statement:
+            arrays = [len(value) for value in params.values() if isinstance(value, list)]
+            binds.append((len(params), arrays))
+
+    event.listen(w.engine, "before_cursor_execute", capture)
+    try:
+        exit_code = cli.main([
+            "--owner", str(OWNER), "--start", str(DAYS[0]), "--end", str(DAYS[0]),
+            "--codes-file", str(listed), "--max-calls", "1", "--tag", "CLI-LARGE",
+        ])
+    except DBAPIError as error:
+        raise AssertionError(
+            f"driver={w.engine.dialect.driver} codes={len(codes)} binds={binds}: {error.orig}",
+        ) from None
+    finally:
+        event.remove(w.engine, "before_cursor_execute", capture)
+    output = capsys.readouterr().out
+    print(f"driver={w.engine.dialect.driver} codes={len(codes)} binds={binds} {output.strip()}")
+    assert exit_code == 0 and "missing=1 estimated_pages=1" in output
+    assert len(binds) == 1 and binds[0][0] < 32 and binds[0][1] == [len(codes)]
+    assert not ledger(w) and not w.calls
 
 
 @pytest.mark.parametrize("size", [9, 10])
