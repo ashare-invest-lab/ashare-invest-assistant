@@ -302,18 +302,21 @@ def _latest_legacy_id(
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     # An unfinished whole-market receipt cannot be read as a legacy batch.
     full_market_ids = select(r.id).where(*_full_market_receipts(licence, day))
-    scoped_peers = (
+    batch_peers = (
         peer.source_licence_id == licence,
         peer.source == "mairui",
         peer.batch_id == c.batch_id,
+    )
+    scoped_peers = (
+        *batch_peers,
         peer.ts >= start,
         peer.ts < start + dt.timedelta(days=1),
         peer.code.in_(codes),
     )
-    # Retain all-or-none visibility and the latest-quote tie break for old batches.
+    # A future row anywhere in the batch makes the entire batch invisible.
     has_future_row = (
         select(peer.row_id)
-        .where(*scoped_peers, or_(peer.fetched_at > as_of, peer.ts > as_of))
+        .where(*batch_peers, or_(peer.fetched_at > as_of, peer.ts > as_of))
         .limit(1)
         .scalar_subquery()
         .is_not(None)
