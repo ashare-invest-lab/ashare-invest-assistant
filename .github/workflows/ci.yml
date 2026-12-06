@@ -179,6 +179,29 @@ jobs:
           printf 'PLAYWRIGHT_BROWSERS_PATH=%s/o-ci1-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           printf 'AIA_CI_FAILURE_TRACE=%s/o-ci1-res/failures.jsonl\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           printf 'AIA_CI_TEMPLATE_RECEIPT=%s/o-ci1-templates/resources.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: 关闭 TimescaleDB 遥测（避免 DROP DATABASE FORCE 间歇 ObjectInUse）
+        env:
+          AIA_CI_PG_SERVICE_ID: ${{ job.services.db.id }}
+        run: |
+          set -euo pipefail
+          # PG16 的 DROP DATABASE FORCE 最多等 5 秒让其余会话退出。
+          # 出处：PostgreSQL REL_16_STABLE 的 src/backend/storage/ipc/procarray.c，CountOtherDBBackends。
+          docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET timescaledb.telemetry_level = 'off'"
+          docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+            -c "SELECT pg_reload_conf()"
+          # pg_reload_conf 只发 SIGHUP，新会话生效有毫秒级延迟，故最多重试 10 次
+          telemetry_level=
+          for _ in $(seq 10); do
+            telemetry_level=$(docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+              -tAc "SHOW timescaledb.telemetry_level")
+            [[ "$telemetry_level" == off ]] && break
+            sleep 0.5
+          done
+          if [[ "$telemetry_level" != off ]]; then
+            printf 'timescaledb.telemetry_level 应为 off，实际为 %s\n' "$telemetry_level" >&2
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
