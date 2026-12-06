@@ -365,7 +365,11 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     if phase == ANALYZE:
                         outcome = analyze(conn, settings, owner.id, date, owner.role, policy)
                     else:
-                        outcome = {"report_id": str(build(conn, owner.id, date, now))}
+                        report_id = build(
+                            conn, owner.id, date, now,
+                            roster_root=getattr(settings, "master_snapshot_path", None),
+                        )
+                        outcome = {"report_id": str(report_id)}
                     # Waiting for the owner's lock can carry a query past midnight.
                     if _session_date(_phase_now()) != date:
                         tx.rollback()

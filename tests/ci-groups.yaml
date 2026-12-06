@@ -44,6 +44,7 @@ tests:
   - {"file": "tests/backend/api_app/test_health.py", "group": "serial_pg", "keywords": ["psycopg AsyncConnection actual negative probe on closed port", "Redis actual negative probe", "other cases monkeypatch"], "unverified": false}
   - {"file": "tests/backend/api_app/test_horizon_t_b30a_acceptance.py", "group": "serial_pg", "keywords": ["hz->_t25d.session/sql->authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_http_diagnostics.py", "group": "parallel", "keywords": ["fake HTTP responses", "monkeypatch", "subprocess child under tmp_path"], "unverified": false}
+  - {"file": "tests/backend/api_app/test_ingest_halt_alert.py", "group": "parallel", "keywords": ["offline_client in-process", "mock Redis", "tmp_path halt markers"], "unverified": false}
   - {"file": "tests/backend/api_app/test_integration_t_t25c.py", "group": "serial_pg", "keywords": ["_t24.roles/cli/session->authdb->pg_url", "redis_url", "docker"], "unverified": false}
   - {"file": "tests/backend/api_app/test_market_rules_lots_t_t19.py", "group": "parallel", "keywords": ["read-only config_dir", "pure lot calculations"], "unverified": false}
   - {"file": "tests/backend/api_app/test_meta_enums.py", "group": "parallel", "keywords": ["make_client ASGI in-process", "read-only enum snapshots"], "unverified": false}
@@ -286,6 +287,7 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c3_report_close_pg.py", "group": "serial_pg", "keywords": ["loopback test PostgreSQL", "CREATE DATABASE per case", "synthetic daily bars"], "unverified": false}
   - {"file": "tests/backend/unit/test_report_f50.py", "group": "serial_pg", "keywords": ["loopback test PostgreSQL", "synthetic CSI 300 PIT versions", "archived report GET"], "unverified": false}
   - {"file": "tests/backend/unit/test_report_close_limits.py", "group": "serial_pg", "keywords": ["synthetic closing limits", "owner frozen report GET"], "unverified": false}
+  - {"file": "tests/backend/unit/test_report_prior_roster.py", "group": "serial_pg", "keywords": ["synthetic exchange roster", "worker report archive"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_routine_1130_rec.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_routine_miss_alert.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "fixed Beijing clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_recover_552_halt.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake HTTP", "isolated HALT"], "unverified": false}
