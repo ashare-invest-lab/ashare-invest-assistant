@@ -472,6 +472,7 @@ describe('M1206-RV-02 r4 冲突改底', () => {
     expect(form.getByLabelText('判断文字')).toHaveValue('');
     expect(noteInput).toHaveValue(note);
     expect(status).toHaveValue(fulfilled === null ? '' : String(fulfilled));
+    await user.click(form.getByRole('checkbox', { name: '提交将清空第 2 版已有的 1 条判断，我已核对并确认' }));
     await user.click(submit);
     await screen.findByText('第 3 版笔记');
     expect(revisions).toEqual([1, 2].map(base_version_no => expect.objectContaining({
@@ -530,6 +531,9 @@ describe('M1206-RV-02 r4 冲突改底', () => {
 
     for (const [i, remote] of [validJudgement, thirdJudgement].entries()) {
       const base = i + 1;
+      if (base === 2) {
+        await user.click(form.getByRole('checkbox', { name: '提交将清空第 2 版已有的 1 条判断，我已核对并确认' }));
+      }
       await user.click(submit);
       const conflict = await form.findByTestId('review-version-conflict-latest');
       expect(conflict).toHaveTextContent(remote.condition_text);
@@ -561,8 +565,9 @@ describe('M1206-RV-02 r4 冲突改底', () => {
     expect(revisions).toHaveLength(2);
     changeInput(note, exact);
     expect(condition).toHaveValue('');
-    expect(submit).toBeEnabled();
+    expect(submit).toBeDisabled();
     changeInput(condition, '补全本地判断');
+    expect(submit).toBeEnabled();
     await user.click(submit);
     await screen.findByText('第 4 版笔记');
     expect(revisions).toHaveLength(3);

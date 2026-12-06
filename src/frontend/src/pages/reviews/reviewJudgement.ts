@@ -11,6 +11,10 @@ function exceedsCharacterLimit(value: string, limit: number) {
   return value.length > limit && (value.length > limit * 2 || [...value].length > limit);
 }
 
+export function lessonsLimitError(lessons: string | null) {
+  return lessons !== null && exceedsCharacterLimit(lessons, 5000) ? '复盘笔记最多 5000 个字符。' : null;
+}
+
 export function judgementNoteLimitError(items: ReviewJudgement[]) {
   return items.some(({ note }) => note !== null && exceedsCharacterLimit(note, 1000))
     ? '备注最多 1000 个字符。' : null;

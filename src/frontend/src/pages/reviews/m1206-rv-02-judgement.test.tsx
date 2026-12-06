@@ -352,6 +352,7 @@ describe('复盘判断标注', () => {
     expect(rebaseNote).toHaveTextContent('请核对第 2 版的判断后再提交');
     expect(rebaseNote.textContent).toContain(latestText);
     expect(form.queryByTestId('review-draft-judgement-condition')).not.toBeInTheDocument();
+    await user.click(form.getByRole('checkbox', { name: '提交将清空第 2 版已有的 1 条判断，我已核对并确认' }));
     expect(submit).toBeEnabled();
     await user.click(submit);
 
