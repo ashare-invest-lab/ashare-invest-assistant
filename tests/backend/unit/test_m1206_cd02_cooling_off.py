@@ -1422,12 +1422,6 @@ def test_retry_missing_evidence_is_owner_scoped(
     ) in [(r.levelname, r.getMessage()) for r in caplog.records]
 
 
-
-
-
-
-
-
 def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> None:
     owner = world.owner()
     world.record(owner, None, at=_bj(1))
@@ -1465,8 +1459,6 @@ def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> Non
         payload["id"],
         _bj(9, 15),
     )
-
-
 
 
 def test_stop_loss_evidence_key_without_value(
