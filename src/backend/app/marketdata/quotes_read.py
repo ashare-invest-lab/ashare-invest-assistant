@@ -18,6 +18,9 @@ from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
 BEIJING = ZoneInfo("Asia/Shanghai")
+MARKET_OPEN = dt.time(9, 30)
+LUNCH_START = dt.time(11, 30)
+AFTERNOON_OPEN = dt.time(13)
 MARKET_CLOSE = dt.time(15)
 BULK_QUOTES = "mairui.ssjy_all"
 
@@ -156,6 +159,36 @@ def _fresh_close_day(conn: Connection, now: dt.datetime) -> dt.date | None:
     ).scalar_one_or_none()
 
 
+def _reference_time(conn: Connection, now: dt.datetime) -> dt.datetime | None:
+    """Return the Beijing market time used to age a visible realtime quote."""
+    local = now.astimezone(BEIJING)
+    day = local.date()
+    calendar = trading_calendar.c
+    is_open = conn.execute(
+        select(calendar.is_open).where(calendar.date == day)
+    ).scalar_one_or_none()
+    if not isinstance(is_open, bool):
+        return None
+
+    clock = local.time()
+    if is_open and clock >= MARKET_OPEN:
+        if clock >= MARKET_CLOSE:
+            return dt.datetime.combine(day, MARKET_CLOSE, BEIJING)
+        if LUNCH_START <= clock < AFTERNOON_OPEN:
+            return dt.datetime.combine(day, LUNCH_START, BEIJING)
+        return local
+
+    previous = conn.execute(
+        select(calendar.date)
+        .where(calendar.is_open.is_(True), calendar.date < day)
+        .order_by(calendar.date.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if previous is None:
+        return None
+    return dt.datetime.combine(previous, MARKET_CLOSE, BEIJING)
+
+
 def _is_bulk_snapshot(snapshot: Row[*tuple[Any, ...]]) -> bool:
     payload = getattr(snapshot, "payload", None)
     return isinstance(payload, dict) and payload.get("endpoint") == BULK_QUOTES
@@ -228,6 +261,7 @@ def read_quotes(
     as_of: dt.datetime | None = None,
 ) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
+    from app.aggregates.market_overview import _change_pct_text
     from app.marketdata.daily_snapshot import active_licence_id
 
     rows = conn.execute(
@@ -253,13 +287,19 @@ def read_quotes(
     )
     receipts = _bulk_receipts(conn, realtime, licence, now) if licence is not None else {}
     fresh_day = _fresh_close_day(conn, now) if closes else None
-    reason = GapReason.NO_SOURCE if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
+    reference = _reference_time(conn, now) if realtime else None
+    age_at = reference if reference is not None else now
+    reason = (
+        GapReason.NOT_YET_PUBLISHED if licence is not None else GapReason.DATA_LICENCE_UNAVAILABLE
+    )
     message = "本人行情缓存尚无可用读取源" if licence is not None else "本人数据证书不可用"
     local_now = now.astimezone(BEIJING)
     items: list[QuoteItem] = []
     for code in codes:
         realtime_row = realtime.get(code)
         row = closes.get(code)
+        if row is not None and not row.close.is_finite():
+            row = None
         post_close = expired = False
         receipt = None
         if realtime_row is not None:
@@ -267,7 +307,7 @@ def read_quotes(
             post_close = _is_post_close_snapshot(
                 realtime_row.ts.astimezone(BEIJING), receipt,
             )
-            expired = (now - realtime_row.ts).total_seconds() > stale_threshold_s
+            expired = (age_at - realtime_row.ts).total_seconds() > stale_threshold_s
             if row is not None and _formal_close_supersedes(
                 row, realtime_row, post_close=post_close, expired=expired,
             ):
@@ -326,8 +366,9 @@ def read_quotes(
             item.price = format(
                 row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
             )
-            if row.pre_close is not None and row.pre_close > 0:
-                item.change_pct = format((row.close - row.pre_close) / row.pre_close * 100, "f")
+            pre_close = row.pre_close
+            if pre_close is not None and pre_close.is_finite() and pre_close > 0:
+                item.change_pct = _change_pct_text((row.close - pre_close) / pre_close * 100)
             item.formal_close_at = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING)
             item.t = item.formal_close_at.isoformat()
             item.data_as_of = item.t

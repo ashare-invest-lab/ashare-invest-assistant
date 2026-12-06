@@ -102,6 +102,13 @@ def world(
             ]
         elif table == "market.daily_bars":
             result.all.return_value = []
+        elif table == "market.trading_calendar":
+            day = NOW.astimezone(quotes_read.BEIJING).date()
+            assert statement.compile().params["date_1"] == day  # noqa: S101
+            if list(statement.selected_columns.keys()) == ["is_open"]:
+                result.scalar_one_or_none.return_value = True
+            else:
+                result.scalar_one_or_none.return_value = day - dt.timedelta(days=1)
         elif table == "app.notifications":
             result.scalar_one.return_value = 0
         elif table == "app.broker_position_snapshots":
