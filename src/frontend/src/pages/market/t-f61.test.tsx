@@ -56,6 +56,19 @@ function trackIndexBars() {
   }));
   return requested;
 }
+
+it.each(['non_trading_day', 'afternoon', 'closed'] as const)('按市场交易日给休市页面提供盘后日报入口（%s）', async (session) => {
+  const tradeDate = '2026-11-02';
+  mount('/market', { ...base, trade_date: tradeDate, session });
+  await screen.findByTestId('market-basis');
+  const link = screen.queryByRole('link', { name: `查看 ${tradeDate} 盘后日报` });
+  if (session === 'non_trading_day') {
+    expect(link).toHaveAttribute('href', `/daily-reports/${tradeDate}#report-context`);
+  } else {
+    expect(link).not.toBeInTheDocument();
+  }
+});
+
 const cases: [string, MarketCaseBody, string, boolean, boolean, boolean][] = [
   ['同批', base, '覆盖率：100.0%', false, false, false],
   ['只差两家', { ...base, basis: { ...basis, mode: 'intraday', eligible: 5222, observed: 5220, trading: 5212, suspended: null, missing: 2 } }, '覆盖率：99.96%', true, false, false],
