@@ -66,9 +66,11 @@ class MemoryRedis:
 def isolated_pg(repo_root: Path) -> Iterator[Engine]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL") or os.environ.get("TT41_DATABASE_URL")
     if not dsn:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL")
+        pytest.fail("未设置隔离 PostgreSQL 测试入口")
 
     base_url = make_url(dsn)
+    if base_url.port == 55432:
+        pytest.fail("隔离 PostgreSQL 用例需要可自建库的入口，不能使用共享 55432")
     admin_url = base_url.set(
         drivername="postgresql", database=base_url.database or "postgres"
     )
@@ -79,9 +81,9 @@ def isolated_pg(repo_root: Path) -> Iterator[Engine]:
             connect_timeout=5,
         )
     except psycopg.OperationalError:
-        pytest.skip("测试 DSN 无法连接 PostgreSQL")
+        pytest.fail("隔离 PostgreSQL 测试入口无法连接", pytrace=False)
 
-    database_name = "tt127delete_" + uuid.uuid4().hex
+    database_name = "t_m1206_test_584_" + uuid.uuid4().hex
     database = sql.Identifier(database_name)
     isolated_url = base_url.set(drivername="postgresql+psycopg", database=database_name)
     with admin:
@@ -106,13 +108,17 @@ def isolated_pg(repo_root: Path) -> Iterator[Engine]:
                     candidate_signal_events,
                     reason_status_events,
                 ):
-                    if not inspector.has_table(table.name, schema=table.schema):
-                        pytest.skip(f"隔离 PostgreSQL 缺表 {table.fullname}")
+                    assert inspector.has_table(table.name, schema=table.schema), (
+                        f"隔离 PostgreSQL 缺表 {table.fullname}"
+                    )
                 yield engine
             finally:
                 engine.dispose()
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            assert admin.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (database_name,)
+            ).fetchone() is None
 
 
 @dataclass(frozen=True)
@@ -266,6 +272,12 @@ def test_tt127_delete_releases_reason_and_signal_on_real_pg(world: World) -> Non
     assert str(reason_id) in recheck["released_reason_ids"]
     assert str(reason_id) not in recheck["remaining_reason_ids"]
     with world.engine.connect() as conn:
+        removed_at = conn.execute(
+            select(user_restrictions.c.removed_at).where(
+                user_restrictions.c.id == restriction_id
+            )
+        ).scalar_one()
+        assert removed_at is not None
         reason = conn.execute(
             select(non_executable_reasons).where(
                 non_executable_reasons.c.id == reason_id
