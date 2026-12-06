@@ -210,7 +210,10 @@ function RegimePanel({ m }: { m: MarketOverview }) {
 function SectorPanel() {
   const [kind, setKind] = useState<SectorKind>('industry');
   const q = useSectorFlows(kind);
-  const items = q.data?.items ?? [];
+  const receipt = q.data?.kind === kind ? q.data : undefined;
+  const kindLabel = kind === 'industry' ? '行业' : '概念';
+  const emptyText = kind === 'concept' ? '暂无概念资金' : '暂无板块资金';
+  const items = receipt?.items ?? [];
   const usesNetInflow = items.some((x) => x.net_inflow !== undefined) && items.every((x) => x.main_net === null);
   const flowField: 'net_inflow' | 'main_net' = usesNetInflow ? 'net_inflow' : 'main_net';
   const hasReceiptTime = items.some((x) => Boolean(x.received_at));
@@ -218,7 +221,7 @@ function SectorPanel() {
   const cols: ColumnsType<SectorFlow> = [
     { title: '#', key: 'rank', width: 40, render: (_v, _r, i) => <span className="mono muted">{i + 1}</span> },
     {
-      title: kind === 'industry' ? '行业' : '概念', dataIndex: 'name', width: 170,
+      title: kindLabel, dataIndex: 'name', width: 170,
       render: (name: string, r) => (kind === 'concept'
         ? <>{name} <span className="muted small mono">{r.sector_code}</span></>
         : name),
@@ -252,26 +255,26 @@ function SectorPanel() {
         : <span className="muted">—</span>),
     }] : []),
   ];
-  const sourceNote = q.data?.sources.length
-    ? ` · 本人许可（${q.data.sources.map((s) => `${labelOf(PROVIDER, s.provider) ?? s.provider}${s.endpoint ? ` ${s.endpoint}` : ''}`).join('、')}）`
+  const sourceNote = receipt?.sources.length
+    ? ` · 本人许可（${receipt.sources.map((s) => `${labelOf(PROVIDER, s.provider) ?? s.provider}${s.endpoint ? ` ${s.endpoint}` : ''}`).join('、')}）`
     : '';
-  const queryNote = q.data?.query_as_of ? ` · 查询截至 ${fmtTime(q.data.query_as_of)}` : '';
+  const queryNote = receipt?.query_as_of ? ` · 查询截至 ${fmtTime(receipt.query_as_of)}` : '';
   return (
     <section className="panel sector-panel" data-testid="sector-panel">
       <div className="panel-head">
         <span className="panel-title">板块资金</span>
         <Segmented size="small" value={kind} onChange={(v) => setKind(v as SectorKind)} options={[{ value: 'industry', label: '行业' }, { value: 'concept', label: '概念' }]} />
         <span className="muted small" data-testid="sector-meta">
-          {usesNetInflow ? '按流入资金排序' : '按主力净流入排序'} · 盘后数据{q.data ? `（${q.data.trade_date ?? '交易日期暂不可用'}${q.data.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, q.data.taxonomy) ?? '未知')}` : ''}）` : ''}{sourceNote}{queryNote}
+          {usesNetInflow ? '按流入资金排序' : '按主力净流入排序'} · 盘后数据{receipt ? `（${receipt.trade_date ?? '交易日期暂不可用'}${receipt.taxonomy ? ` · ${(labelOf(INDUSTRY_TAXONOMY, receipt.taxonomy) ?? '未知')}` : ''}）` : ''}{sourceNote}{queryNote}
         </span>
         <span className="spacer" />
-        {q.data ? <DataStatusTag status={q.data.data_status} asOf={q.data.data_as_of} gaps={q.data.gaps} /> : null}
+        {receipt ? <DataStatusTag status={receipt.data_status} asOf={receipt.data_as_of} gaps={receipt.gaps} /> : null}
       </div>
-      {q.isPending ? <Loading /> : q.isError ? <ErrorBox error={q.error} /> : (
+      {q.isError ? <ErrorBox error={q.error} /> : !receipt ? <Loading text={`正在加载${kindLabel}…`} /> : (
         <>
-          <GapNote status={q.data.data_status} gaps={q.data.gaps} asOf={q.data.data_as_of} testId="sector-gap-note" />
-          <Table className="dense-table static" size="small" rowKey="sector_code" pagination={false} columns={cols} dataSource={q.data.items}
-            locale={{ emptyText: q.data.gaps.length ? `暂无板块资金：${q.data.gaps.map((g) => (labelOf(GAP_REASON, g.reason) ?? '未知')).join('、')}` : '暂无板块资金' }} />
+          <GapNote status={receipt.data_status} gaps={receipt.gaps} asOf={receipt.data_as_of} testId="sector-gap-note" />
+          <Table className="dense-table static" size="small" rowKey="sector_code" pagination={false} columns={cols} dataSource={receipt.items}
+            locale={{ emptyText: receipt.gaps.length ? `${emptyText}：${receipt.gaps.map((g) => (labelOf(GAP_REASON, g.reason) ?? '未知')).join('、')}` : emptyText }} />
         </>
       )}
     </section>
