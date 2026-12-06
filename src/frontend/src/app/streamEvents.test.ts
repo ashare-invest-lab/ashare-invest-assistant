@@ -1,11 +1,13 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { http, HttpResponse } from 'msw';
 import { createElement } from 'react';
 import * as api from '../api/client';
 import { mk, useQuote } from '../api/marketQueries';
 import type { StreamQuoteItem } from '../api/streamTypes';
 import type { QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { startEventStream } from '../lib/eventStream';
+import { server } from '../mocks/server';
 import { advance, fakeClock } from '../test/timing';
 import { applyStreamEvent, createStreamConsumer } from './streamEvents';
 
@@ -114,6 +116,49 @@ describe('M1206-RT-02 个股报价轮询', () => {
     expect(get).toHaveBeenCalledTimes(2);
     expect(client.getQueryState(key)?.fetchStatus).toBe('idle');
     expect(client.getQueryData(key)).toEqual(expected);
+  });
+
+  it.each([304, 200])('HTTP %i 旧响应在 SSE 到达后完成，保留项级时点和价格', async (status) => {
+    const client = new QueryClient();
+    const code = initial.security_code;
+    const key = mk.quote(code);
+    const etag = 'W/"initial"';
+    const seen: (string | null)[] = [];
+    let releaseResponse!: () => void;
+    const responseReady = new Promise<void>((resolve) => {
+      releaseResponse = resolve;
+    });
+    server.use(http.get('/api/v1/quotes', async ({ request }) => {
+      expect(new URL(request.url).searchParams.get('codes')).toBe(code);
+      seen.push(request.headers.get('If-None-Match'));
+      if (seen.length === 1) return HttpResponse.json({ items: [initial] }, { headers: { ETag: etag } });
+      await responseReady;
+      return status === 304 ? new HttpResponse(null, { status }) : HttpResponse.json({ items: [initial] });
+    }));
+
+    const { result } = renderHook(() => useQuote(code), {
+      wrapper: ({ children }) => createElement(QueryClientProvider, { client }, children),
+    });
+    await waitFor(() => expect(result.current.data).toEqual(initial));
+
+    const refresh = result.current.refetch();
+    try {
+      await waitFor(() => expect(seen).toEqual([null, etag]));
+      expect(client.getQueryState(key)?.fetchStatus).toBe('fetching');
+      act(() => applyStreamEvent(client, { id: '1', type: 'quote', data: { items: [earlier], data_as_of: earlier.t } }));
+      expect(client.getQueryData(key)).toEqual(streamed);
+    } finally {
+      await act(async () => {
+        releaseResponse();
+        await refresh;
+      });
+    }
+    expect(client.getQueryData(key)).toEqual(streamed);
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+      expect(result.current.isFetching).toBe(false);
+      expect(result.current.data).toEqual(streamed);
+    });
   });
 });
 
