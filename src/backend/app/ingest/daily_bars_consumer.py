@@ -125,11 +125,14 @@ def _intent_halted(conn: Connection, item: RowMapping, is_routine: bool,
 
 
 def _continuation_tag(item: RowMapping) -> str | None:
-    key = item.get("idempotency_key", "")
-    if ":universe=multiday_history:" in key:
-        match = re.search(r":call_cap=(HIST-[A-F0-9]{20}-[A-F0-9]{6})\Z", key)
-        if match:
-            return match[1]
+    key: str = item.get("idempotency_key", "")
+    if item["batch_kind"] == "backfill" and ":universe=multiday_history:" in key:
+        # Explicit deadlines also bind a custom tag and its same-tag narrowed pages.
+        # Only legacy resident tags can recover a missing deadline from a parent.
+        tag = key.rpartition(":call_cap=")[2]
+        if ("history_expires_at" in item["stats"]
+                or re.fullmatch(r"HIST-[A-F0-9]{20}-[A-F0-9]{6}", tag)):
+            return tag
     return None
 
 
@@ -137,7 +140,7 @@ def _cutoff(item: RowMapping, conn: Connection | None = None) -> dt.datetime:
     day = item["created_at"].astimezone(BEIJING).date()
     if item["batch_kind"] == "backfill":
         daily = dt.datetime.combine(day, daily_bars_plan.BACKFILL_LATEST_START, BEIJING)
-        if tag := _continuation_tag(item):
+        if (tag := _continuation_tag(item)) is not None:
             from app.ingest.daily_history_continuation import legacy_expiry
 
             stats = item["stats"]
@@ -1093,7 +1096,8 @@ def process(
                     **(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
-                            **({"wire_deadline": cutoff} if _continuation_tag(item) else {}),
+                            **({"wire_deadline": cutoff}
+                               if _continuation_tag(item) is not None else {}),
                             **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(

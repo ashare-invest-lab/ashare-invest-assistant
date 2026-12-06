@@ -844,6 +844,79 @@ def test_history_page_uses_original_registration_proof(history_window, monkeypat
         assert "daily_bars_batch_expired" in row.stats["issues"]
 
 
+@pytest.mark.parametrize("narrow", [False, True])
+@pytest.mark.parametrize("boundary", ["early", "exact", "queued", "malformed"])
+def test_explicit_multiday_deadline_with_custom_tag(history_window, monkeypatch, narrow, boundary):
+    from app.ingest import daily_bars_multiday as multi
+    from app.ingest import egress
+    from sqlalchemy import event
+
+    w = history_window
+    w.order.unlink()
+    deadline = NOW + dt.timedelta(minutes=1)
+    batch = multi.MultidayBatch("D06-NX-FICTIONAL-000", 1)
+    with w.engine.begin() as conn:
+        plan = multi.schedule(conn, owner=OWNER, codes=CODES[:1], start=w.start, end=w.end,
+                              batch=batch, now=w.stamp, apply=True, history_expires_at=deadline)
+        assert plan.enqueued == 1
+        if narrow:
+            conn.execute(insert(daily_bars).values(
+                code=CODES[0], trade_date=w.start, adj_type="none", open=8, high=8, low=8, close=8,
+                volume=100, amount=800, source="mairui", fetched_at=w.stamp,
+                source_licence_id=w.active.licence_id, is_suspended=False,
+            ))
+    if narrow:
+        w.heartbeat()
+        old, = history_ledger(w)
+        assert not w.calls and old.status == "failed"
+        assert old.stats["issues"] == ["daily_bars_multiday_scope_changed"]
+        scope = old.stats["multiday"].split(":")[0]
+        with w.engine.begin() as conn:
+            assert daily_bars_outbox.enqueue(
+                conn, user_id=OWNER, trade_date=w.end, batch_kind="backfill", window_trading_days=1,
+                codes=CODES[:1], call_cap=old.stats["call_cap"], now=w.stamp,
+                multiday=f"{scope}:{multi.session_digest((w.end,))}:{w.end}",
+                history_expires_at=deadline,
+            ) == 1
+    restart_history_worker(w, monkeypatch)
+    w.stamp = deadline - dt.timedelta(milliseconds=1)
+    if boundary == "exact":
+        w.stamp = deadline
+    elif boundary == "malformed":
+        with w.engine.begin() as conn:
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id.in_(
+                select(outbox.c.pipeline_run_id).where(outbox.c.status == "pending")
+            )).values(stats=pipeline_runs.c.stats.concat({"history_expires_at": None})))
+
+    def after_insert(_conn, _cursor, statement, params, *_):
+        if "INSERT INTO ops.ingest_request_log" in statement and params["status"] == "queued":
+            w.stamp = deadline
+
+    if boundary == "queued":
+        event.listen(w.engine, "after_cursor_execute", after_insert)
+    try:
+        w.heartbeat()
+    finally:
+        if boundary == "queued":
+            event.remove(w.engine, "after_cursor_execute", after_insert)
+    allowed = boundary == "early"
+    assert len(w.calls) == int(allowed) and not w.halt.exists()
+    ledger = history_ledger(w)
+    if narrow:
+        assert old in ledger
+    row, = [r for r in ledger if not narrow or r != old]
+    assert row.status == ("done" if allowed else "failed")
+    if not allowed:
+        assert "daily_bars_batch_expired" in row.stats["issues"]
+    assert row.stats.get("reserved", 0) == row.stats.get("settled", 0) == int(allowed)
+    if boundary == "queued":
+        assert w.stamp == deadline
+        with w.engine.connect() as conn:
+            limits = conn.execute(select(egress.pacing.limits)).all()
+            assert len(limits) == 3 and all(r.http_attempts == r.quota_units == 0 for r in limits)
+            assert not conn.scalar(select(outbox.c.attempted_at).where(outbox.c.attempted_at.is_not(None)))
+
+
 def test_historical_batches_advance_without_beat_submission(history_window, monkeypatch):
     w = history_window
     w.heartbeat()
