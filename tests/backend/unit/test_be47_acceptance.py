@@ -1,4 +1,6 @@
-"""BE-4 契约验收。只在指定隔离库的回滚事务中使用虚构夹具。"""
+"""BE-4 契约验收。每例在独立的一次性 PostgreSQL 库中使用虚构夹具。"""
+
+# ruff: noqa: S101, PT018 -- 保留既有契约断言的写法
 
 from __future__ import annotations
 
@@ -6,9 +8,12 @@ import datetime as dt
 import http.client
 import os
 import socket
+import subprocess
+import sys
 import uuid
+from argparse import Namespace
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -17,7 +22,18 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+import psycopg
 import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from psycopg import sql
+from sqlalchemy import Connection, create_engine, insert, select, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError, OperationalError
+
 from app.api.v1 import aggregates
 from app.auth import deps
 from app.common.errors import install_exception_handlers
@@ -28,12 +44,7 @@ from app.db.tables.realtime import user_realtime_prefs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.marketdata import quotes_read
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from sqlalchemy import Connection, create_engine, insert, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
+from tests.backend.pg_drop_support import drop_database
 
 API = "/api/v1"
 STOCK, ETF, UNKNOWN, HELD = ("999991.SH", "999992.SH", "999993.SH", "999994.SH")
@@ -124,7 +135,7 @@ def add_user(conn: Connection) -> uuid.UUID:
         insert(users).values(
             id=owner,
             username=f"be4_{owner.hex[:16]}",
-            password_hash="synthetic",
+            password_hash="synthetic",  # noqa: S106 -- 虚构用户的占位值
             role="user",
             status="approved",
             created_at=KNOWN,
@@ -133,13 +144,64 @@ def add_user(conn: Connection) -> uuid.UUID:
     return owner
 
 
-@pytest.fixture
-def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
+def _database_url() -> URL:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
         pytest.fail("未设置 AIA_TEST_DATABASE_URL", pytrace=False)
-    url = make_url(dsn).set(drivername="postgresql+psycopg")
+    try:
+        url = make_url(dsn)
+    except (ArgumentError, ValueError):
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效", pytrace=False)
+    if url.get_backend_name() not in {"postgres", "postgresql"} or not url.database:
+        pytest.fail("AIA_TEST_DATABASE_URL 须指定 PostgreSQL 测试库", pytrace=False)
+    # 防止 libpq 查询参数覆盖一次性库名。
+    if "dbname" in url.query:
+        pytest.fail("请在 AIA_TEST_DATABASE_URL 的路径中指定库名", pytrace=False)
+    return url.set(drivername="postgresql")
 
+
+@contextmanager
+def _isolated_connection(repo_root: Path) -> Iterator[Connection]:
+    url = _database_url()
+    name = f"be47_{uuid.uuid4().hex}"
+    try:
+        admin = psycopg.connect(
+            url.render_as_string(hide_password=False), autocommit=True, connect_timeout=5
+        )
+    except (psycopg.OperationalError, psycopg.ProgrammingError):
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL", pytrace=False)
+
+    with admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        try:
+            test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
+                {"connect_timeout": "5"}
+            )
+            migration_url = test_url.render_as_string(hide_password=False)
+            config = Config(cmd_opts=Namespace(x=[f"url={migration_url}"]))
+            config.set_main_option("script_location", str(repo_root / "src/backend/migrations"))
+            try:
+                command.upgrade(config, "head")
+            except OperationalError:
+                pytest.fail("无法连接或迁移 BE-4 一次性 PostgreSQL 测试库", pytrace=False)
+            engine = create_engine(test_url, hide_parameters=True)
+            try:
+                try:
+                    conn = engine.connect()
+                except OperationalError:
+                    pytest.fail("无法连接 BE-4 一次性 PostgreSQL 测试库", pytrace=False)
+                with conn:
+                    yield conn
+            finally:
+                engine.dispose()
+        finally:
+            drop_database(admin, name)
+
+
+@contextmanager
+def _open_world(
+    conn: Connection, monkeypatch: pytest.MonkeyPatch, repo_root: Path
+) -> Iterator[World]:
     def deny_network(*args: object, **kwargs: object) -> None:
         raise AssertionError("BE-4 使用本地 ASGI 与隔离 PostgreSQL，外部网络请求禁止")
 
@@ -175,45 +237,43 @@ def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
         monkeypatch.setattr(
             module, "dt", SimpleNamespace(**(vars(dt) | {"datetime": FixedDateTime}))
         )
-    engine = create_engine(
-        url, hide_parameters=True, connect_args={"connect_timeout": 5}
-    )
+    transaction = conn.begin()
     try:
-        try:
-            conn = engine.connect()
-        except OperationalError:
-            pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL", pytrace=False)
-        with conn:
-            transaction = conn.begin()
-            try:
-                owner = add_user(conn)
-                account = uuid.uuid4()
-                conn.execute(
-                    insert(accounts).values(
-                        id=account,
-                        user_id=owner,
-                        name="虚构 BE-4 账户",
-                        created_at=KNOWN,
-                    )
-                )
-                application = FastAPI()
-                install_exception_handlers(application)
-                application.include_router(aggregates.router, prefix=API)
-                application.dependency_overrides.update(
-                    {
-                        deps.current_auth: lambda: SimpleNamespace(user_id=owner),
-                        deps.get_engine: lambda: TransactionEngine(conn),
-                        # Securities are seeded in this rollback-only transaction.
-                        aggregates.terminal_connection: lambda: conn,
-                        deps.get_settings: lambda: settings,
-                    }
-                )
-                with TestClient(application) as client:
-                    yield World(conn, client, owner, account)
-            finally:
-                transaction.rollback()
+        owner = add_user(conn)
+        account = uuid.uuid4()
+        conn.execute(
+            insert(accounts).values(
+                id=account,
+                user_id=owner,
+                name="虚构 BE-4 账户",
+                created_at=KNOWN,
+            )
+        )
+        application = FastAPI()
+        install_exception_handlers(application)
+        application.include_router(aggregates.router, prefix=API)
+        application.dependency_overrides.update(
+            {
+                deps.current_auth: lambda: SimpleNamespace(user_id=owner),
+                deps.get_engine: lambda: TransactionEngine(conn),
+                # 进程内 HTTP 读取一次性库中同一事务的未提交种子。
+                aggregates.terminal_connection: lambda: conn,
+                deps.get_settings: lambda: settings,
+            }
+        )
+        with TestClient(application) as client:
+            yield World(conn, client, owner, account)
     finally:
-        engine.dispose()
+        transaction.rollback()
+
+
+@pytest.fixture
+def world(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> Iterator[World]:
+    with (
+        _isolated_connection(repo_root) as conn,
+        _open_world(conn, monkeypatch, repo_root) as active,
+    ):
+        yield active
 
 
 def calendar(world: World, *days: dt.date) -> None:
@@ -303,3 +363,71 @@ def test_be4_today_focus_projects_etf_and_missing_master_security_type(world: Wo
     assert missing["in_watchlist"] and missing["holding"] is None, missing
     assert "security_type" in missing, missing
     assert missing["security_type"] is None
+
+
+def test_world_keeps_base_securities_counts(
+    monkeypatch: pytest.MonkeyPatch, repo_root: Path,
+) -> None:
+    url = _database_url().render_as_string(hide_password=False)
+    with psycopg.connect(
+        url, autocommit=True, connect_timeout=5, options="-c default_transaction_read_only=on"
+    ) as base:
+        def counts() -> dict[str, int]:
+            rows = base.execute(
+                "SELECT code, count(*) FROM market.securities "
+                "WHERE code IN (%s, %s) GROUP BY code",
+                (STOCK, ETF),
+            ).fetchall()
+            return dict(rows)
+
+        before = counts()
+        with (
+            _isolated_connection(repo_root) as conn,
+            _open_world(conn, monkeypatch, repo_root) as active,
+        ):
+            active.security(STOCK, "stock")
+            active.security(ETF, "etf")
+            assert counts() == before
+        assert counts() == before
+
+
+def test_worlds_can_seed_the_same_security_in_overlapping_transactions(
+    monkeypatch: pytest.MonkeyPatch, repo_root: Path,
+) -> None:
+    with (
+        _isolated_connection(repo_root) as first_conn,
+        _isolated_connection(repo_root) as second_conn,
+        _open_world(first_conn, monkeypatch, repo_root) as first,
+        _open_world(second_conn, monkeypatch, repo_root) as second,
+    ):
+        first.security(STOCK, "stock")
+        # 若两次插入落在同一个库，给唯一约束等待设上限。
+        second.conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+        second.security(STOCK, "etf")
+
+        security_type = select(securities.c.type).where(securities.c.code == STOCK)
+        assert first.conn.scalar(security_type) == "stock"
+        assert second.conn.scalar(security_type) == "etf"
+
+
+def test_world_fails_without_dsn(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> None:
+    monkeypatch.delenv("AIA_TEST_DATABASE_URL", raising=False)
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+    node = (
+        "tests/backend/unit/test_be47_acceptance.py::"
+        "test_be4_watchlist_only_stock_and_etf_have_row_security_type"
+    )
+    result = subprocess.run(  # noqa: S603 -- 当前解释器及固定测试节点
+        [sys.executable, "-m", "pytest", "-c", "tests/pytest.ini", "-q", "--tb=short", node],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
+    assert "1 error" in output, output
+    assert "未设置 AIA_TEST_DATABASE_URL" in output, output
