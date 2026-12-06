@@ -14,7 +14,7 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategy_instances
 from app.db.tables.users import users
 from app.risk.evaluation import assessed, inputs
-from app.risk.events import record
+from app.risk.events import configured_cooling_off_days, record
 from app.risk.rc1 import SH, load
 from app.schemas.enums import Action, Horizon
 from app.signals.models import Stops
@@ -119,7 +119,6 @@ def task(settings: Settings) -> int:
                 if source.rc1.held is not True:
                     continue
                 config = effective_config(conn, instance.user_id, settings.business.risk_controls)
-                cooling = config.executability.cooling_off_after_stop
                 result, controls = assessed(
                     config,
                     source,
@@ -145,7 +144,7 @@ def task(settings: Settings) -> int:
                     evidence=[e.model_dump(mode="json") for e in result.evidence],
                     at=at,
                     suggestion_id=suggestion.id,
-                    cooling_off_days=cooling.days if cooling.enabled else None,
+                    cooling_off_days=configured_cooling_off_days(config),
                 )
                 count += 1
     return count

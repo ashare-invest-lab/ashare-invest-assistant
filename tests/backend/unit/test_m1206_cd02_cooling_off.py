@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 import pytest
@@ -28,6 +28,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import non_executable_reasons, user_restrictions
 from app.db.tables.strategy import (
+    engine_policies,
     risk_events,
     strategies,
     strategy_instances,
@@ -35,13 +36,15 @@ from app.db.tables.strategy import (
 )
 from app.db.tables.users import users
 from app.main import create_app
+from app.marketdata.trading_days import trading_day_expiry
 from app.risk import events, worker
 from app.risk.evaluation import Inputs, observation
 from app.risk.rc1 import SH, Facts
 from app.signals import service
-from app.signals.models import MarketFacts, SignalInput
+from app.signals.models import Evidence, MarketFacts, SignalInput
+from app.suggestions.models import Conclusion
 from app.suggestions.risk import RiskContext
-from app.workers import jobs
+from app.workers import assembly, jobs
 from fastapi.testclient import TestClient
 from psycopg import sql
 from sqlalchemy import (
@@ -55,8 +58,8 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError, IntegrityError
 
 CODE = "999991.SH"
 API = "/api/v1/restrictions"
@@ -74,18 +77,27 @@ def _bj(day: int, hour: int = 10, minute: int = 0) -> dt.datetime:
     return dt.datetime(2030, 10, day, hour, minute, tzinfo=SH)
 
 
-@pytest.fixture
-def engine() -> Iterator[Engine]:
-    raw = os.environ.get("AIA_TEST_DATABASE_URL")
+def _loopback_pg_url(raw: str | None) -> URL:
     if not raw:
         pytest.skip("未设置 AIA_TEST_DATABASE_URL")
-    base = make_url(raw)
-    if base.get_backend_name() not in {"postgres", "postgresql"} or base.query:
+    try:
+        base = make_url(raw)
+    except (ArgumentError, ValueError):
         pytest.skip("只使用独立 PostgreSQL 测试库")
-    # CI 提供自己的隔离服务，本地验收只连接指定的回环端口。
-    port = 5432 if os.environ.get("GITHUB_ACTIONS") == "true" else 55432
-    if (base.host, base.port) != ("127.0.0.1", port):
-        pytest.skip("只连接当前环境指定的回环测试 PG")
+    if (
+        base.get_backend_name() not in {"postgres", "postgresql"}
+        or base.query
+        or base.host not in {"127.0.0.1", "localhost", "::1"}
+        or base.port is None
+        or not 1 <= base.port <= 65535
+    ):
+        pytest.skip("测试库须指定回环 PostgreSQL 地址与端口，且不带查询参数")
+    return base
+
+
+@pytest.fixture
+def engine() -> Iterator[Engine]:
+    base = _loopback_pg_url(os.environ.get("AIA_TEST_DATABASE_URL"))
     admin_url = base.set(drivername="postgresql", database="postgres")
     try:
         admin = psycopg.connect(
@@ -130,6 +142,21 @@ def _id(conn: Connection, table: Table, **values: object) -> uuid.UUID:
     identifier = uuid.uuid4()
     conn.execute(insert(table).values(id=identifier, **values))
     return identifier
+
+
+def _stop_loss_control(evidence_ids: list[str]) -> dict[str, Any]:
+    return {
+        "control": "stop_take",
+        "flags": [
+            {
+                "message": "RC1触发：stop_loss",
+                "level": "warning",
+                "gated_actions": [],
+                "quantity_cap": None,
+                "evidence_ids": evidence_ids,
+            }
+        ],
+    }
 
 
 @dataclass(frozen=True)
@@ -331,20 +358,7 @@ class World:
                 name="虚构证券",
                 at=at,
                 cooling_off_days=3,
-                controls=[
-                    {
-                        "control": "stop_take",
-                        "flags": [
-                            {
-                                "message": "RC1触发：stop_loss",
-                                "level": "warning",
-                                "gated_actions": [],
-                                "quantity_cap": None,
-                                "evidence_ids": [item["id"] for item in evidence],
-                            }
-                        ],
-                    }
-                ],
+                controls=[_stop_loss_control([item["id"] for item in evidence])],
                 evidence=evidence,
             )
 
@@ -376,14 +390,19 @@ class World:
                 conn.execute(select(table).order_by(table.c.created_at, table.c.id))
             )
 
-    def candidate_reasons(self, owner: Owner, at: dt.datetime) -> dict[str, Row[Any]]:
+    @staticmethod
+    def signal(
+        at: dt.datetime,
+        *,
+        action: Literal["buy", "hold"] = "buy",
+        extra_evidence: tuple[Evidence, ...] = (),
+    ) -> SignalInput:
         ev = observation("f.close_qfq", 12, at, "synthetic")
-        snapshot = uuid.uuid4()
         explained = {"text": "虚构解释", "expr": None, "evidence_ids": [ev.id]}
-        content = SignalInput.model_validate(
+        return SignalInput.model_validate(
             {
                 "security_code": CODE,
-                "proposed_action": "buy",
+                "proposed_action": action,
                 "t_leg": None,
                 "score": 85,
                 "confidence": {"level": "high", "value": 0.9},
@@ -405,13 +424,13 @@ class World:
                         "evidence_ids": [ev.id],
                     }
                 ],
-                "evidence": [ev],
+                "evidence": [ev, *extra_evidence],
                 "counter_evidence": [explained],
                 "invalidation": [explained],
                 "model_refs": [],
                 "risk_flags": [],
                 "valid_until": None,
-                "snapshot_id": snapshot,
+                "snapshot_id": uuid.uuid4(),
                 "feature_set_version": "synthetic",
                 "created_at": at,
                 "data_as_of": at,
@@ -419,6 +438,10 @@ class World:
                 "gaps": [],
             }
         )
+
+    def candidate_reasons(self, owner: Owner, at: dt.datetime) -> dict[str, Row[Any]]:
+        content = self.signal(at)
+        snapshot = content.snapshot_id
         facts = MarketFacts(
             price=Decimal(12),
             required_cash=Decimal(1200),
@@ -480,10 +503,34 @@ def world(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> World:
     return World(engine, monkeypatch)
 
 
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_pg_url_accepts_explicit_loopback_port(host: str) -> None:
+    url = _loopback_pg_url(f"postgresql+psycopg://{host}:62417/test")
+    assert (url.host, url.port, url.database) == (host.strip("[]"), 62417, "test")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        None,
+        "not-a-url",
+        "postgresql://localhost:invalid/test",
+        "postgresql://localhost/test",
+        "postgresql://192.0.2.1:62417/test",
+        "postgresql://localhost:62417/test?host=192.0.2.1",
+        "sqlite://localhost:62417/test",
+    ],
+)
+def test_pg_url_rejects_unapproved_addresses(url: str | None) -> None:
+    with pytest.raises(pytest.skip.Exception):
+        _loopback_pg_url(url)
+
+
 def test_switch_off_keeps_only_risk_event(world: World) -> None:
     owner = world.owner()
     cooling = world.settings.business.risk_controls.executability.cooling_off_after_stop
     assert cooling.enabled is False
+    assert cooling.days == 3
     world.run(at=_bj(1))
     (event,) = world.rows(risk_events)
     assert event.detail["payload"]["message"] == "RC1触发：stop_loss"
@@ -506,12 +553,101 @@ def test_switch_on_stop_loss_creates_single_restriction(world: World) -> None:
     )
     assert str(row.source_risk_event_id) == event.detail["payload"]["id"]
     assert row.reason == f"止损事件{row.source_risk_event_id}"
-    assert row.until.astimezone(SH).isoformat() == "2030-10-08T15:00:00+08:00"
+    assert row.until == _bj(9, 15)
     cooling = world.candidate_reasons(owner, _bj(2, 10, 1))["COOLING_OFF"]
-    assert dt.datetime.fromisoformat(cooling.release_condition["at"]) == row.until
+    # 编排者暂定：候选沿用 COOLING_OFF 的解除条件。
+    release = cooling.release_condition
+    assert release["kind"] == "time"
+    assert dt.datetime.fromisoformat(release["at"]) == row.until
+    assert release["check_on"] == ["schedule"]
+    assert release["human_text"] == "冷静期结束"
+    assert release["machine_checkable"] is True
+    assert cooling.next_check_at == row.until
     with world.client(owner) as client:
         (listed,) = client.get(API).json()["items"]
-        assert listed["until"] == "2030-10-08T15:00:00+08:00"
+        assert listed["until"] == "2030-10-09T15:00:00+08:00"
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+def test_archive_stop_loss_records_configured_cooling_in_same_transaction(
+    world: World, enabled: bool
+) -> None:
+    owner = world.owner(with_suggestion=False)
+    world.switch(enabled, days=2)
+    at = _bj(1)
+    stop = observation("rc1.event_at:stop_loss", at.isoformat(), at, "synthetic")
+    signal = world.signal(at, action="hold", extra_evidence=(stop,))
+    with world.engine.begin() as conn:
+        version = conn.execute(
+            select(
+                strategy_versions.c.id,
+                strategy_versions.c.version_no,
+                strategies.c.key,
+                strategies.c.name,
+            )
+            .join(strategies, strategy_versions.c.strategy_id == strategies.c.id)
+            .where(strategies.c.owner_user_id == owner.user)
+        ).one()
+        policy = conn.execute(
+            insert(engine_policies)
+            .values(version_no=1, config={"content_sha256": "synthetic"})
+            .returning(*engine_policies.c)
+        ).one()
+        conn.execute(
+            insert(data_snapshots).values(
+                id=signal.snapshot_id,
+                user_id=owner.user,
+                created_at=at,
+                purpose="signal",
+                hash=signal.snapshot_id.hex,
+                items={
+                    "signal_input": signal.model_dump(mode="json"),
+                    "engine_policy_version_no": policy.version_no,
+                    "content_sha256": policy.config["content_sha256"],
+                    "risk_account_id": str(owner.account),
+                    "risk_control_evaluation": [_stop_loss_control([stop.id])],
+                },
+            )
+        )
+        conclusion = Conclusion.model_validate(
+            {
+                "strategy_version_id": version.id,
+                "strategy_key": version.key,
+                "strategy_name": version.name,
+                "version_no": version.version_no,
+                "instance_id": owner.instance,
+                "horizon": "short",
+                "lifecycle": "published",
+                "state": "hold_ok",
+                "signal": signal,
+                "candidate_signal_id": None,
+                "priority_weight": "1",
+                "priority_downweighted": False,
+                "dimension_views": [],
+                "confidence_components": {
+                    "data_completeness": 1,
+                    "dimension_agreement": None,
+                    "condition_margin": None,
+                    "margin_rules": [],
+                },
+                "reasons": [],
+            }
+        )
+        archived = assembly.archive_conclusions(
+            conn, owner.user, CODE, [conclusion], policy, settings=world.settings
+        )
+        event = conn.execute(select(risk_events)).one().detail["payload"]
+        assert event["message"] == "RC1触发：stop_loss"
+        assert event["suggestion_id"] == archived["suggestion"]["id"]
+        rows = conn.execute(select(user_restrictions)).all()
+        if enabled:
+            (row,) = rows
+            assert row.user_id == owner.user
+            assert str(row.source_risk_event_id) == event["id"]
+            assert row.created_at == at
+            assert row.until == _bj(8, 15)
+        else:
+            assert rows == []
 
 
 @pytest.mark.parametrize("kind", ["take_profit", "time_stop"])
@@ -542,7 +678,7 @@ def test_calendar_boundary_before_1500(world: World) -> None:
     owner = world.owner()
     world.record(owner, _bj(1, 14, 59).astimezone(dt.UTC).isoformat(), at=_bj(1, 15, 5))
     (row,) = world.rows(user_restrictions)
-    assert row.until == _bj(8, 15)
+    assert row.until == _bj(9, 15)
 
 
 @pytest.mark.parametrize("minute", [0, 1])
@@ -580,6 +716,8 @@ def test_repeat_event_dedupe_and_new_episode(world: World) -> None:
     (removed,) = world.rows(user_restrictions)
     assert removed.id == old.id
     assert removed.removed_at == _bj(1, 10, 1)
+    assert removed.source_risk_event_id == old.source_risk_event_id
+    assert len(world.rows(risk_events)) == 1
     with (
         pytest.raises(IntegrityError, match="uq_user_restrictions_user_risk_event"),
         world.engine.begin() as conn,
@@ -601,35 +739,37 @@ def test_repeat_event_dedupe_and_new_episode(world: World) -> None:
     assert cleared["id"] == first["id"]
     assert new["status"] == "active"
     assert new["id"] != first["id"]
-    assert {str(row.source_risk_event_id) for row in world.rows(user_restrictions)} == {
-        first["id"],
-        new["id"],
-    }
+    original, replacement = world.rows(user_restrictions)
+    assert original.removed_at == removed.removed_at
+    assert str(original.source_risk_event_id) == first["id"]
+    assert replacement.removed_at is None
+    assert str(replacement.source_risk_event_id) == new["id"]
 
 
-@pytest.mark.parametrize("missing_start", [False, True])
+@pytest.mark.parametrize(
+    "missing", [(1,), (2,), (8, 9, 12, 13)], ids=["start", "middle", "end"]
+)
 def test_missing_calendar_gap_no_restriction_then_retry_single(
     world: World,
     caplog: pytest.LogCaptureFixture,
-    missing_start: bool,
+    missing: tuple[int, ...],
 ) -> None:
     owner = world.owner()
+    started_at = _bj(1)
     with world.engine.begin() as conn:
-        missing = [1] if missing_start else [8, 9, 12, 13]
         conn.execute(
             delete(trading_calendar).where(
                 trading_calendar.c.date.in_([_bj(day).date() for day in missing])
             )
         )
-    if missing_start:
-        world.record(owner, _bj(1).isoformat(), at=_bj(2))
-    else:
-        world.switch(True)
-        world.run(at=_bj(1))
+        assert trading_day_expiry(conn, started_at, 3, include_start=False) is None
+    world.record(owner, started_at.isoformat(), at=_bj(2))
     (event,) = world.rows(risk_events)
     assert world.rows(user_restrictions) == []
-    assert "no_source" in caplog.text
-    assert event.detail["payload"]["id"] in caplog.text
+    assert (
+        "WARNING",
+        f"RS-03 no_source risk_event_id={event.detail['payload']['id']} issue=trading_calendar",
+    ) in [(record.levelname, record.getMessage()) for record in caplog.records]
     with world.engine.begin() as conn:
         for day in missing:
             _calendar(conn, range(day, day + 1))
@@ -639,8 +779,18 @@ def test_missing_calendar_gap_no_restriction_then_retry_single(
     assert len(world.rows(risk_events)) == 1
     (row,) = world.rows(user_restrictions)
     assert str(row.source_risk_event_id) == event.detail["payload"]["id"]
-    assert row.until == _bj(8, 15)
+    assert row.until == _bj(9, 15)
     assert row.created_at == _bj(2, 10, 1)
+
+
+def test_same_template_expiry_returns_none_for_missing_closed_day(world: World) -> None:
+    with world.engine.begin() as conn:
+        conn.execute(
+            delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
+        )
+        assert service.same_template_expiry(conn, _bj(1), 3) is None
+        _calendar(conn, range(3, 4))
+        assert service.same_template_expiry(conn, _bj(1), 3) == _bj(8, 15)
 
 
 def test_take_profit_episode_uses_first_stop_loss_time(world: World) -> None:
@@ -658,7 +808,7 @@ def test_take_profit_episode_uses_first_stop_loss_time(world: World) -> None:
         _calendar(conn, range(8, 14))
     world.run(at=_bj(8))
     (row,) = world.rows(user_restrictions)
-    assert row.until == _bj(9, 15)
+    assert row.until == _bj(12, 15)
     assert {r.detail["payload"]["id"] for r in world.rows(risk_events)} == {
         str(row.source_risk_event_id),
     }
@@ -673,8 +823,10 @@ def test_stop_loss_without_usable_timestamp_records_gap(
     owner = world.owner()
     world.record(owner, point, at=_bj(1))
     (event,) = world.rows(risk_events)
-    assert "no_source" in caplog.text
-    assert event.detail["payload"]["id"] in caplog.text
+    assert (
+        "WARNING",
+        f"RS-03 no_source risk_event_id={event.detail['payload']['id']} issue=stop_loss_event_at",
+    ) in [(record.levelname, record.getMessage()) for record in caplog.records]
     assert world.rows(user_restrictions) == []
 
 
@@ -682,7 +834,7 @@ def test_expired_cooling_off_is_not_created(
     world: World, caplog: pytest.LogCaptureFixture
 ) -> None:
     owner = world.owner()
-    world.record(owner, _bj(1).isoformat(), at=_bj(8, 15))
+    world.record(owner, _bj(1).isoformat(), at=_bj(9, 15))
     assert len(world.rows(risk_events)) == 1
     assert world.rows(user_restrictions) == []
     assert "no_source" not in caplog.text
@@ -788,7 +940,7 @@ def overlapping_cooling(world: World) -> tuple[Owner, Row[Any], Row[Any], Row[An
             target_type="security",
             target_id=CODE,
             created_at=_bj(1, 10, 1),
-            until=_bj(9, 15),
+            until=_bj(12, 15),
             reason="虚构手工冷静期",
         )
     automatic, manual = world.rows(user_restrictions)
@@ -853,7 +1005,7 @@ def test_auto_cooling_expired_at_recheck_is_released_on_manual_delete(
     overlapping_cooling: tuple[Owner, Row[Any], Row[Any], Row[Any]],
 ) -> None:
     owner, automatic, manual, cooling = overlapping_cooling
-    world.at = _bj(8, 15, 1)
+    world.at = _bj(9, 15, 1)
     assert automatic.until < world.at < manual.until
 
     with world.client(owner) as client:

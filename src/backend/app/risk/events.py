@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import Connection, DateTime, Uuid, cast, func, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.config_files import RiskControlsConfig
 from app.db.tables.signals import user_restrictions
 from app.db.tables.strategy import risk_events
 from app.marketdata.trading_days import trading_day_expiry
@@ -20,6 +21,12 @@ SCHEMA = "p2n02-risk-event-v1"
 STOP_LOSS_FLAG = "RC1触发：stop_loss"
 STOP_LOSS_TIME = "rc1.event_at:stop_loss"
 logger = logging.getLogger(__name__)
+
+
+def configured_cooling_off_days(config: RiskControlsConfig) -> int | None:
+    # 编排者暂定：沿用文件开关与天数。
+    cooling = config.executability.cooling_off_after_stop
+    return cooling.days if cooling.enabled else None
 
 
 def _parse_stop_loss_time(value: str) -> dt.datetime | None:
@@ -41,6 +48,7 @@ def _record_stop_loss_cooling(
 ) -> None:
     restrictions = user_restrictions.c
     source_id = uuid.UUID(event_id)
+    # 编排者暂定：软删保留同一剧集的占位。
     if (
         conn.execute(
             select(restrictions.id).where(
@@ -76,10 +84,12 @@ def _record_stop_loss_cooling(
         ),
         None,
     )
+    # 编排者暂定：证据缺口仅记录 warning，同一剧集可重试。
     if point is None or point > at:
         logger.warning("RS-03 no_source risk_event_id=%s issue=stop_loss_event_at", event_id)
         return
-    expiry = trading_day_expiry(conn, point, days)
+    # 编排者暂定：止损日之后的第 N 个开市日收盘到期。
+    expiry = trading_day_expiry(conn, point, days, include_start=False)
     if expiry is None:
         logger.warning("RS-03 no_source risk_event_id=%s issue=trading_calendar", event_id)
         return
