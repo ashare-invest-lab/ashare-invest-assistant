@@ -30,7 +30,7 @@ from app.db.tables.users import users
 from app.marketdata import financial_report_receipts as receipts
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, delete
 
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -213,8 +213,14 @@ def test_another_user_reads_only_that_user_s_own_rows(world: SimpleNamespace) ->
 def test_securities_without_this_dataset_are_refused_not_served(world: SimpleNamespace) -> None:
     assert _get(world, A, f"/api/v1/securities/{ETF}/financials", as_of=READY)["gaps"][0]["reason"] == "not_applicable"
     assert _get(world, A, f"/api/v1/securities/{INDEX}/financials", as_of=READY)["gaps"][0]["reason"] == "no_source"
-    for code in (OLD, "999996.SH"):
-        world.client.cookies.set(world.cookie, str(A))
-        response = world.client.get(f"/api/v1/securities/{code}/financials", params={"as_of": READY})
-        assert response.status_code == 404
-        assert (RENAMED in response.text) == (code == OLD)
+    # An old code that is not a security of its own is refused, naming the code it became.
+    world.client.cookies.set(world.cookie, str(A))
+    response = world.client.get(f"/api/v1/securities/{OLD}/financials", params={"as_of": READY})
+    assert response.status_code == 404
+    assert RENAMED in response.text
+    # Without that record the same code is simply unknown.
+    with world.engine.begin() as conn:
+        conn.execute(delete(security_code_history).where(security_code_history.c.code == RENAMED))
+    response = world.client.get(f"/api/v1/securities/{OLD}/financials", params={"as_of": READY})
+    assert response.status_code == 404
+    assert RENAMED not in response.text
