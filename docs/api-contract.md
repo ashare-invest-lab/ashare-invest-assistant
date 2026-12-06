@@ -1666,6 +1666,41 @@ RS-03 验收（按入口）：
 - `risk.events/worker`：断言事件到限制的幂等创建、来源 `risk_event_id`【未验证】和 `COOLING_OFF` 原因，不重复阻断。
 - `GET /restrictions`、`GET /candidate-signals`、`GET /non-executable-reasons`：断言限制、候选原因和自动解除状态一致，关闭开关时无新增限制。
 
+**RS-03 补充（T-M1206-CD-02 / CD-03，以 #842@0e7360f0 实现为准）**
+
+本节取代 #842 随 PR 带入的「按 RS-02 起算、15:00 前计当日」一句（若存在）。下文「已生效」指该 PR 固定头的源码行为。
+
+- 已生效（#842@0e7360f0）｜开关与传参。`risk.worker.task` 和 `assembly.archive_conclusions` 都从有效配置传 `cooling_off_days`。开关关闭时传 `None`，照常记录 RC1 事件，无新增自动限制，手工限制沿原逻辑生效。文件默认 `enabled=false`、`days=3`。现有个人风控覆盖仅适用 RC1–RC6，是否开放 RS-03 本人覆盖未验证。
+- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，策略取值出处未验证，由策略研究员确认。
+- 已生效（#842@0e7360f0）｜证据与评估时点。归档取批内最晚的候选创建时点，worker 取本次检查时钟。止损证据须由该项风控 flag 引用、带时区，且不晚于来源投影及本次评估时点。止损时点缺失、畸形或无时区且无其他有效证据时保留事件，记 `no_source`。新剧集的 `triggered_at` 候选时点晚于评估时会触发 `risk_event_time_invalid`。补查跳过缺 `evaluated_at` 的来源投影，畸形值可使 SQL 时间戳转换失败。`record` 直接读取、解析并比较最新历史投影的 `evaluated_at`，缺值或坏值可报错，早于最新已存评估的调用被跳过。
+- 已生效（#842@0e7360f0）｜日历与补算。从止损日逐自然日核对日历行至到期日，缺起点、缺中段（含休市日）或开市日不足均记 `no_source`，不建限制。配置只接受正整数天数，直接向记录入口传非正数亦记 `no_source`。后续评估可重试未占位剧集，其他历史剧集按 `max(days, 0) × 3 + 14` 个自然日回看，参数依据未验证，当前止损剧集不受此窗口限制。到期不晚于本次评估时刻和数据库实时时钟两者中的较晚者时不补建，无缺口告警。
+- 已生效（#842@0e7360f0）｜缺口由 `logger.warning` 记 `no_source`、公开剧集 ID 和缺因。worker 只返回处理计数。缺口无持久化记录，长期审计是否满足要求未验证。
+- 已生效（#842@0e7360f0）｜来源与幂等。0058 新增可空 `source_risk_event_id`，引用公开 RiskEvent 剧集 ID，部分唯一索引为 `(user_id, source_risk_event_id) WHERE source_risk_event_id IS NOT NULL`。软删行仍占位，同剧集不重建，新剧集可建，手工限制该列为空。软删占位的独立业务定稿未验证。
+- 已生效（#842@0e7360f0）｜解除条件。`COOLING_OFF` 的 `release_condition` 为 `kind="time"`、`at` 为汇总截止的 ISO 时点或 `null`、`check_on=["schedule"]`、`machine_checkable=true`，`expr`、`event`、`action` 均为 `null`。`human_text` 当前为「冷静期结束」，专用文案定稿未验证。
+- 已生效（#842@0e7360f0）｜裁定②的既有路径。候选写入按创建时命中的手工和自动冷静期取最晚 `until`，任一无限期则为 `null`。到期或删除重查再取创建时命中且重查时仍有效的集合，由 `_refresh_cooling_deadline` 同步更新已有 active 原因的 `release_condition.at` 和 `next_check_at`。较长限制被删除后允许提前截止。`risk.events/worker` 负责建限制，截止刷新由候选原因重查路径执行。
+- CD-03 待实现，未生效｜裁定②的归档路径。全批限制就绪后按 §7.5 的同一规则聚合，对本批同刻命中的候选补 `COOLING_OFF` 或刷新已有 active 原因的截止，首次建议须反映阻断结果。
+- CD-03 待实现，未生效｜裁定①。曾为 `drafted` 的候选在最后原因解除且原草案仍有效时恢复 `drafted`，恢复边与 `cause=reason_released` 随实现 PR 同版本写入状态图和 §7.7（见 T-M1206-CD-03-PLAN 架构师裁定①）。
+- CD-03 待实现，未生效｜裁定④。看门狗超时和预锁批量由 CD-03 实现方取值并在 PRECHECK 报实测值，吞吐影响未验证且不作阻断。
+- 已生效（#842@0e7360f0）｜裁定⑤。到期检查维持 API 与草案惰性触发，独立 Celery 到期 worker 不在 CD-03 范围。
+
+五项 `strict xfail`（`test_m1206_cd02_cooling_off.py`）：
+
+- CD-03 待实现，未生效｜`test_archive_candidate_cooling[same-time]` 在同一归档事务内给同刻命中的候选挂一个 active `COOLING_OFF` 并置 `blocked`，重放时原因与阻断事件均只保留一份。
+- CD-03 待实现，未生效｜`test_archive_candidate_cooling[already-blocked]` 为已有 `SUSPENDED` 的 `blocked` 候选补 `COOLING_OFF`，保留 `SUSPENDED` 和原阻断事件。
+- CD-03 待实现，未生效｜`test_archive_candidate_before_last_control[same-time]` 在批末止损限制就绪后，为同一归档事务中同刻先处理的候选补 `COOLING_OFF` 并置 `blocked`。
+- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[released]` 保留原 released 原因，为 `released` 候选按更长有效限制新建一个 active 原因并重新阻断。
+- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[drafted]` 保留原 released 原因，为 `drafted` 候选按更长有效限制新建一个 active 原因并重新阻断。
+
+补充验收（按入口）：
+
+- `risk.rc1`｜已生效（#842@0e7360f0），专项用例覆盖止损证据触发及仅止盈、仅时间止损不建冷静期。
+- `risk.events/worker`｜已生效（#842@0e7360f0），专项用例覆盖开关、剧集去重、日历缺口补算及事件与限制同事务回滚。
+- `assembly.archive_conclusions`｜已生效（#842@0e7360f0），专项用例覆盖传配置及同事务建限制。CD-03 待实现，未生效，验收同刻多候选、已有原因刷新及首次建议一致。
+- `GET /restrictions`｜已生效（#842@0e7360f0），专项用例覆盖本人限制及北京时间 `until`，列表排除软删行并按查询时点显示到期状态。来源 ID 经自动限制的 `reason` 文本体现。
+- `GET /candidate-signals`｜已生效（#842@0e7360f0），入口触发惰性重查，最后原因解除时将 `blocked` 候选转为 `released`。CD-03 待实现，未生效，验收同刻归档候选的 `blocked` 状态及草案恢复后的 `drafted` 状态。
+- `GET /non-executable-reasons`｜已生效（#842@0e7360f0），入口惰性重查，既有用例覆盖重叠限制下的截止和原因状态。CD-03 待实现，未生效，验收新归档的 active 原因、更新后的截止及保留的 released 历史。
+- `POST /plan-drafts/{id}/confirm`｜已生效（#842@0e7360f0），首次确认惰性复查，仍被阻断时返回 `409 SIGNAL_NOT_EXECUTABLE`。CD-03 待实现，未生效，验收末因解除后用原有效草案 ID 确认及重试只生成一个计划。
+
 **RS-04 RC5/RC6 现值**：`loss_streak_drawdown`（RC5）和 `plan_violation`（RC6）在 `GET/PUT /risk-controls` 与 `RiskEvaluation` 中均保持 `enabled=true`。RC5 的 `pause_on_trigger=true` 也保持现值。RC5/RC6 阈值沿 `config/risk_controls.yaml` 现值【未验证】，不得因止损后冷静期或同模板冷却仍未接入而改成默认关闭。仅止损后冷静期与同模板冷却两项未实现能力可以写默认关闭。参数类型或范围错误继续返回 `422 RISK_CONTROL_INVALID_PARAMS`。
 
 RS-04 验收（按入口）：
