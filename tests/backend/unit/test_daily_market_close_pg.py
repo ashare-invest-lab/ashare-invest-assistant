@@ -124,6 +124,19 @@ def test_listed_plan_respects_calendar_and_cutoff(market_close, closed_day):
     assert not w.calls
 
 
+def test_listed_close_status_reports_window_ended_at_cutoff(market_close):
+    w = market_close
+    natural(w)
+    assert plan(w)["status"] == "running"
+
+    with w.engine.connect() as c:
+        w.stamp = w.stamp.replace(hour=22, minute=44)
+        assert close.status(c, w.day, w.stamp)["state"] == "running"
+
+        w.stamp = w.stamp.replace(minute=45)
+        assert close.status(c, w.day, w.stamp)["state"] == "window_ended"
+
+
 def test_personal_close_survives_listed_planning_failure_and_next_heartbeat_recovers(
     market_close, monkeypatch, caplog
 ):
