@@ -30,20 +30,24 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
     def execute(statement: Any) -> Any:
         rendered = str(statement)
         assert rendered.lstrip().upper().startswith("SELECT "), "GET must never write"
-        assert "app.user_data_licence_status" in rendered
-        assert "app.user_data_licence_holds" in rendered
-        assert "deleted_at IS NULL" in rendered and "paused_until" in rendered
-        assert "expires_on" in rendered
-        assert "market." not in rendered, "no global unowned sector data"
         params = statement.compile().params
         state.reads.append((rendered, params))
         if state.fail:
             raise RuntimeError("synthetic sector database failure")
-        return SimpleNamespace(
-            scalar_one_or_none=lambda: (
-                uuid.UUID(int=723) if params["user_id_1"] in state.active else None
+        if "app.user_data_licence_status" in rendered:
+            assert "app.user_data_licence_holds" in rendered
+            assert "deleted_at IS NULL" in rendered and "paused_until" in rendered
+            assert "expires_on" in rendered
+            assert "market." not in rendered, "licence lookup must stay in app schema"
+            return SimpleNamespace(
+                scalar_one_or_none=lambda: (
+                    uuid.UUID(int=723) if params["user_id_1"] in state.active else None
+                )
             )
-        )
+        assert "market.sector_fund_flows" in rendered, "only owner-scoped sector flows may be read"
+        assert "source_licence_id" in rendered, "sector read must filter by source_licence_id"
+        assert uuid.UUID(int=723) in params.values()
+        return SimpleNamespace(all=lambda: [])
 
     engine = SimpleNamespace(
         connect=lambda: nullcontext(SimpleNamespace(execute=execute))
@@ -108,7 +112,7 @@ def test_sector_never_obtained_has_all_six_explicit_empty_fields(
     assert body["trade_date"] is None and body["taxonomy"] is None
     assert body["data_status"] == "unavailable" and body["data_as_of"] is None
     assert body["gaps"][0]["reason"] == "no_source"
-    assert len(world.state.reads) == 1
+    assert len(world.state.reads) == 2
 
 
 def test_sector_client_owner_cannot_borrow_another_users_licence(world: Any) -> None:

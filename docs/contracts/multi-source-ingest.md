@@ -149,7 +149,25 @@ BJ 日线映射后的写库确认及入口约束见 [daily-bars-source.md](daily
 - 目录表不存行情数值；删除或移动 F: 上的文件须另经用户同意（硬红线：不删用户数据）。
 - 本节列名、主键、有效区间规则、`splice_segment` 取值是本契约约定，无外部出处（「未验证」，T-B143 实现时可提修改，经架构评审）。
 
+**已核沪深 1m 清单的客户端登记。** 在配置好后端包和 PyArrow 的本地环境中执行以下命令。
+用已保全的清单 SHA-256 预览，一次选一个来源。HF 路径为
+`hf-1min/checked-v1/catalog.csv`，TDX 路径为
+`tdx-min/checked-v1/batches/YYYY-MM-DD_YYYY-MM-DD/minute_file_catalog.csv`。
+
+```text
+python -m app.cli.tb143_register_minutes --data-root ROOT --source hf_1min --catalog hf-1min/checked-v1/catalog.csv --catalog-sha256 HEX
+```
+
+预览核清单、每一份 Parquet、实际日期与有效区间、批内重叠，全程本地。
+正式登记在同一命令后加 `--apply`，通过已有 `DATABASE_URL` 连接，
+使用 `market` 的 USAGE 与目录表的 SELECT、INSERT，无需服务端读取文件。
+先重新验证全批文件，再于单一事务核库内有效范围与十列元数据；完全相同跳过，
+差异或重叠整批拒绝。失败或客户端错过提交回执时，可用同一根目录、清单及摘要重跑。
+运行中保持已核文件稳定，读取者每次按固定摘要核文件。登记仅建立本机历史参考索引，
+不写分钟数值、权息事件、本人许可或网页行情。
+
 ### 3.4 入库：gbbq（`market.ex_rights_events`，新建）
+
 
 | 源字段 | 库列 | 换算 | 拒绝条件 |
 | --- | --- | --- | --- |
@@ -170,6 +188,9 @@ BJ 日线映射后的写库确认及入口约束见 [daily-bars-source.md](daily
     2. 执行条件更新：只在该行 source 仍为 tdx_local 时更新整行（含 source 改为 mairui），条件不满足（被并发写入改掉）则影响 0 行、不替换。
     3. 事务结束后再写一行结果（kind 为 replace_result，值为 committed、skipped 或 rolled_back），对账以结果行为准；只有第 1 步、没有 committed 结果行的，视为未替换。
     4. `UpsertStats` 增加 replaced 计数；替换不计入 conflicts，也不产生 conflict issue。
+  - 本人例行与获准名单补缺可替换沪深未复权、本地公开且无许可归属的合格日线。保留原意图、预算和已尝试页保护。ingest 使用已有私有持久卷中的 `/run/aia/state/daily-bars-reconcile/`；启用麦蕊时 ingest 启动会在已有的同属主 0700 私有父卷内创建或复核同属主 0700 专用目录。路径逐级拒绝符号链接，现有目录权限不合格时保留原状。每份意图独立写入 0600 JSONL。目录不可用时跳过相应本地占格并记录原因，其他物理空格仍可采集。
+  - 数据提交与结果落盘之间，意图及 pipeline 记录标为 `daily_bars_reconcile_unconfirmed`。结果持久化后才发布本次终态；中断留下的失败意图应按原意图、对账文件和库内结果核实，自动消费者不重新发送。纯本机参考文件继续使用离线读口。
+  - 目录不可用时，已批准同一页里的本地占格逐日记 `daily_bars_reconcile_unavailable`，同页其余未满足日记 `daily_bars_local_reference_page_held`。整页零预留、零发送。已拆为独立请求的空白页可沿原预算发送；消费端不自行改页、拆分授权或追加请求。COMMIT 收到明确的服务器约束拒绝或序列化回滚时记录 rolled_back；发送 COMMIT 后丢失回执时只记未确定，不重发。
   - 不设截止日 D（C1，日契 §3.4 已改）：通达信可导全部历史；快照仍排除 tdx_local（日契 §4），日报只用麦蕊。
 - **1 分钟（文件层）**：hf_1min 与 tdx_local 按 DS 拼接常量分段（`splice` 的 `HF_END`、`SINGLE_DAY`、`MAIN_START`），每个股票-日只取一个来源，不跨源补根（DS `merge_sources`）。麦蕊盘中 1 分钟在 PG，按分契 §1.3。
 - **5 分钟**：只有 tdx_local（.lc5 parquet）。
@@ -242,3 +263,15 @@ BJ 小样本单位证据与批次写库确认的边界、逐入口未验证状�
 - .lc5 是否也有 13:00 类异常；北交所 .lc5 质量。
 - HF 上游数据权利（仓库声明 Apache-2.0，上游不明，T-DATA-SRC）。
 - `retest_plan.md` §2.7 的 98% 重叠一致率。
+
+### 单日沪深本机参考登记
+
+`scripts/offline/register_tdx_day.py` 默认只读预览。提供已核 checked-v1 SQLite 摘要、交易日、上市交集数、原有本人许可行数与私有回执目录；原年度装载仍沿用其原截止保护。SQLite 生成器保存逐股 .day 文件摘要、分价、整股成交量及成交额原始 float32 位。登记前重新核对文件、单位、日历与当日上市身份。北交所继续按 §3.1 的单独确认规则执行。
+
+`--apply` 仅在空键新增无许可的 `tdx_local/none`，用本次数据库时钟记录首次可见，前收和停牌均为空。已占键的本人麦蕊行保持原值。私有批次回执绑定当日、输入摘要、上市交集、原有行指纹及本次时点；相同重传不更新时间，矛盾或未决批次须核实。`--withdraw` 仅撤回该批来源、时点、OHLC 和量额均仍吻合的本地行，之后已由麦蕊替换的行继续保留。价格浏览包不含原量额，不能作为登记输入。
+
+回执依次固定数据库事务 ID、动作和同库确认。丢失提交应答时，按 PostgreSQL 事务状态与原始行证据核对。仅当同一数据库实例证明写事务已中止、拟增键仍全部为空、原有行完全相同，才允许显式 `--recover` 按新时点重新登记；已提交的批次仅补核。主动撤回之后拒绝重新登记。实例重启后若仍无持久提交确认、事务状态已无法判断或证据混合，应保留回执待核。
+
+已确认回执也绑定原数据库名、OID 与集群。角色可读集群标识时，正常重启保留已确认回执；角色读不到该标识时，按服务启动时刻保守绑定，不申请新权限。
+
+若 PostgreSQL 明确证明上一次撤回事务已中止，`--withdraw` 或 `--recover` 只继续撤回：重新核原行、首次时点及须保留的本人行。已提交的撤回可用 `--withdraw` 复核。

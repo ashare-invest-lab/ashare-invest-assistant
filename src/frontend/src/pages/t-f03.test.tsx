@@ -182,7 +182,8 @@ describe('市场概览 /market', () => {
     const card = within(strip).getByText('深证成指（示例）').closest('button')!;
     fireEvent.click(card);
     expect(card.getAttribute('aria-pressed')).toBe('true');
-    expect(screen.getByText('399001.SZ')).toBeInTheDocument();
+    expect(within(card).getByText('399001.SZ')).toBeInTheDocument();
+    expect(document.querySelector('.chart-caption')).toHaveTextContent('399001.SZ');
   });
 
   it('领涨股链接到个股档案', async () => {

@@ -5,17 +5,17 @@ from unittest.mock import Mock
 
 import pytest
 import yaml
-from app.cli import daily_bars_halt_clear as halt_clear
 from app.config_files import IngestConfig
 from app.db.tables.daily_bars import outbox
-from app.db.tables.licences import data_licence_events
+from app.db.tables.licences import data_licence_events, mairui_egress_limits
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.egress import mairui_get as isolated_egress
 from app.ingest.state import Priority
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
 
 from tests.backend.unit import test_daily_bars_consumer_c2 as c2
 from tests.backend.unit import test_daily_bars_routine_1130_rec as routine
@@ -78,6 +78,7 @@ def test_halt_clear_excludes_already_cleared_rows(halt_world, capsys):
 
 def test_hard_halt_update_joins_each_row_to_its_own_run(halt_world):
     world = halt_world
+    c2.install_halt_clear(world.engine)
     legacy, hard, soft, other = (_enqueue(world, seq, listed=True) for seq in range(4))
     with world.engine.begin() as conn:
         conn.execute(
@@ -100,20 +101,15 @@ def test_hard_halt_update_joins_each_row_to_its_own_run(halt_world):
     for target in (legacy, hard):
         expected[target].update(status="failed", error_code=CLEARED_ERROR)
 
-    # Execute UPDATE … FROM only against synthetic outbox rows, then roll it back.
+    # Exercise the production function against the isolated synthetic rows, then roll back.
     # The unmarked candidate has the same status and error as the marked runs.
     with world.engine.connect() as conn, conn.begin() as tx:
-        changed = conn.scalars(
-            update(outbox)
-            .where(
-                outbox.c.id.in_([legacy, hard, soft]),
-                outbox.c.pipeline_run_id == pipeline_runs.c.id,
-                halt_clear._HARD_HALT,
-            )
-            .values(status="failed", error_code=CLEARED_ERROR)
-            .returning(outbox.c.id)
-        )
-        assert set(changed) == {legacy, hard}
+        clear = text("SELECT ops.daily_bars_halt_clear('synthetic-approval', :id, 0)")
+        for target in (legacy, hard):
+            assert conn.scalar(clear, {"id": target}) == "cleared"
+        with pytest.raises(DBAPIError) as denied, conn.begin_nested():
+            conn.scalar(clear, {"id": soft})
+        assert denied.value.orig.sqlstate == "P0460"
         assert {row["id"]: dict(row) for row in conn.execute(select(outbox)).mappings()} == expected
         tx.rollback()
     assert c2.facts(world) == before
@@ -143,8 +139,9 @@ def test_https_get_preserves_daily_halt_catch(monkeypatch, error, code):
 
 
 @pytest.fixture
-def wire_world(c2_world, repo_root):
+def wire_world(c2_world, repo_root, monkeypatch):
     world = c2_world
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(exists=lambda _: False))
     with world.engine.begin() as conn:
         # Synthetic licence state in the disposable database, without credential columns.
         conn.exec_driver_sql(
@@ -152,13 +149,15 @@ def wire_world(c2_world, repo_root):
         )
         conn.exec_driver_sql(
             "ALTER TABLE app.user_data_licences ADD PRIMARY KEY (id), "
-            "ADD COLUMN tier text NOT NULL DEFAULT 'trial'"
+            "ADD COLUMN tier text NOT NULL DEFAULT 'trial', "
+            "ADD COLUMN per_minute_limit_override integer"
         )
         conn.exec_driver_sql(
             "CREATE VIEW app.user_data_licence_status AS SELECT * FROM app.user_data_licences"
         )
         conn.exec_driver_sql("CREATE SCHEMA ops")
         data_licence_events.create(conn)
+        mairui_egress_limits.create(conn)
     config = yaml.safe_load((repo_root / "config/ingest.yaml").read_text(encoding="utf-8"))
     world.core = IngestCore(IngestConfig.model_validate(config).licences, engine=world.engine)
     return world

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from pydantic import ConfigDict, Field, JsonValue, model_validator
 
@@ -67,13 +67,17 @@ class Market(Model):
         return self
 
 
-class Account(Model):
+class _Valuation[T](Model):
     data_as_of: dt.datetime | None = None
-    total_assets: Money
-    cash: Money
+    total_assets: T
+    cash: T
     position_pct: Money | None
     pnl_day: Money | None
     position_vs_regime: Literal["below", "within", "above"] | None
+
+
+class Account(_Valuation[Money]):
+    pass
 
 
 class Reconciliation(Model):
@@ -103,6 +107,8 @@ class Stock(Model):
     name: str
     close: Money | None
     change_pct: Money | None
+    amount: Money | None = None
+    close_trade_date: dt.date | None = None
     data_status: DataStatus
     max_risk_level: RiskLevel | None
     suggestion_id: uuid.UUID | None
@@ -139,12 +145,12 @@ class Explanation(Model):
     llm_call_id: uuid.UUID | None
 
 
-class DailyReport(Model):
+class _Report[T](Model):
     date: dt.date
     generated_at: dt.datetime
     account_id: uuid.UUID | None
     market: Market
-    account: Account | None
+    account: T | None
     reconciliation: Reconciliation
     stocks: list[Stock]
     pending: Pending
@@ -155,7 +161,7 @@ class DailyReport(Model):
     gaps: list[Gap]
 
     @model_validator(mode="after")
-    def dimension_evidence_resolves(self) -> DailyReport:
+    def dimension_evidence_resolves(self) -> Self:
         ids = {e.id for e in self.evidence}
         for stock in self.stocks:
             for dimension in stock.dimensions or []:
@@ -166,3 +172,52 @@ class DailyReport(Model):
                 ):
                     raise ValueError("daily_dimension_evidence_unresolved")
         return self
+
+
+class DailyReport(_Report[Account]):
+    pass
+
+
+class LateClose(Model):
+    security_code: str
+    amount: str | None = None
+    close: Money
+    fetched_at: dt.datetime
+
+
+class VerifiedDailyAmount(Model):
+    security_code: str
+    amount: Money
+    unit: Literal["CNY"] = "CNY"
+    unit_source: Literal["tdx_daily_crosscheck"] = "tdx_daily_crosscheck"
+    source: Literal["mairui"] = "mairui"
+    endpoint: str
+    fetched_at: dt.datetime
+    verified_at: dt.datetime
+
+
+class LateMarketObservation(Model):
+    trade_date: dt.date
+    source: str
+    scope: str
+    first_quote_at: dt.datetime
+    last_quote_at: dt.datetime
+    fetched_at: dt.datetime
+    finished_at: dt.datetime
+    requested: int
+    observed: int
+    trading: int
+    up: int | None
+    flat: int | None
+    down: int | None
+
+
+class LateCloses(Model):
+    checked_at: dt.datetime
+    licence_available: bool
+    items: list[LateClose]
+    amount_items: list[VerifiedDailyAmount] = Field(default_factory=list)
+
+
+class ArchivedReport(_Report[Account | _Valuation[None]]):
+    """An unavailable cash basis is stored as null and projected to a null public account."""

@@ -35,7 +35,7 @@ export function SuggestionPanel({ row, suggestion, loading, error }: { row: Term
           ? `存在分歧（${sg.strategies.length} 个策略：${sg.strategies.map((s) => (labelOf(ACTION_SHORT, s.action) ?? '未知')).join(' / ')}）· 并列展示，不合并`
           : sg.consensus.status === 'unanimous'
             ? (sg.strategies[0] ? `各策略一致：${shortAction(sg.strategies[0].action)}` : "各策略一致")
-            : sg.consensus.status === 'single' ? '仅 1 个策略实例' : '暂无启用的策略实例'}
+            : sg.consensus.status === 'single' ? '本卡有 1 项策略结论' : '本卡暂无策略结论'}
       </div>
       <div className="right-scroll">
         {sg.strategies.map((s) => {

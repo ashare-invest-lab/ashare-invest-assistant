@@ -21,19 +21,27 @@
 # AIA_KEYCHECK_ONLY=1：检查模式（compose.sh 对 down/ps/logs 等不启动容器的子命令使用），只判定、不迁移不生成。
 # ③ 的查库会话强制只读；“有数据”还包括 app.llm_providers 里的 api_key_ciphertext（评审 75c233b n1/n2）。
 # 退出码：0 可以继续（已有 / 已迁移 / 已生成）；2 配置错误；3 拒绝启动。
-# 用法：app-master-key-ensure.sh <密钥目录> <env 文件> <卷前缀>
+# 用法：app-master-key-ensure.sh [--existing-only] <密钥目录> <env 文件> <卷前缀>
 #   AIA_DOCKER   docker 命令（默认 docker；compose.sh 传 "sudo -n docker" 等）
 #   AIA_KEYCHECK_IMAGE  检查导入卷用的镜像（默认取基础 compose 里 postgres 的镜像，部署机上一定有）
 # 评审 8cf9771 m3：继承来的 xtrace（bash -x 排错、SHELLOPTS=xtrace 导出）会把 raw / file_val 等值打到 stderr，先关掉。
 { set +x; } 2>/dev/null
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+existing=0
+if [ "${1-}" = --existing-only ]; then existing=1; shift; fi
 [ $# -eq 3 ] || { echo "用法：$0 <密钥目录> <env 文件> <卷前缀>" >&2; exit 2; }
 dir="$1"; env_file="$2"; prefix="$3"
 case "$dir" in /*) ;; *) echo "密钥目录必须是绝对路径：$dir" >&2; exit 2 ;; esac
 read -r -a DOCKER <<< "${AIA_DOCKER:-docker}"
 f="$dir/app_master_key"
 tag="app_master_key"
+# 维护模式只验证已有文件。预检之后对象仍可能消失，下面每个回退点也必须拒绝。
+if [ "$existing" = 1 ]; then
+  for required in "$env_file" "$f"; do
+    [[ -f "$required" && ! -L "$required" && -s "$required" ]] || exit 3
+  done
+fi
 
 refuse() {
   {
@@ -120,6 +128,7 @@ if [ -e "$f" ] || [ -L "$f" ]; then
   [ -s "$f" ] || { echo "$f 存在但为空：拒绝启动，也不覆盖（请人工处理）" >&2; exit 3; }
   [ -n "$legacy" ] || exit 0
   if [ -r "$f" ]; then cur="$(tr -d '\r\n' < "$f")"
+  elif [ "$existing" = 1 ]; then exit 3
   else cur="$(sudo -n cat "$f" 2>/dev/null | tr -d '\r\n')" || cur=""
   fi
   if [ -z "$cur" ]; then
@@ -141,7 +150,9 @@ if [ -e "$f" ] || [ -L "$f" ]; then
 fi
 # 检查模式（评审 75c233b m2）：compose.sh 对不启动容器的子命令（down/ps/logs/stop…）传 AIA_KEYCHECK_ONLY=1：
 # 上面的拒绝照常判定（由 compose.sh 降为告警），但不迁移、不生成，也不为 ③ 起容器查库——这些只在 up/run/create/start/restart 时做。
-if [ "${AIA_KEYCHECK_ONLY:-0}" = 1 ]; then
+if [ "$existing" = 1 ]; then
+  exit 3
+elif [ "${AIA_KEYCHECK_ONLY:-0}" = 1 ]; then
   unset legacy env_val file_val
   echo "$tag：$f 不存在（检查模式，不迁移、不生成；下次 up/run/create/start/restart 时按升级约束②/③/①处理）。" >&2
   exit 0

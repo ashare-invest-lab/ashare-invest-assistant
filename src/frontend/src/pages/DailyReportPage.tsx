@@ -1,17 +1,23 @@
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
+import { ReportGapDetails } from '../features/daily/ReportGapDetails';
 import { DailyDimensions } from '../features/daily/DailyDimensions';
+import { FundFlowObservation } from '../features/daily/FundFlowObservation';
+import { LocalCompare } from '../features/daily/LocalCompare';
+import { LateCloses } from '../features/daily/LateCloses';
+import { LateMarketObservation } from '../features/daily/LateMarketObservation';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
 import { useEffect, useId, useRef } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
-import { useDailyReport, useDailyReportPages, useDailyReports } from '../api/queries';
+import { useDailyReport, useDailyReportPages, useDailyReports, useMe } from '../api/queries';
 import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/types';
 import { ActionBadge, ConsensusBadge, DataStatusTag, EmptyState, ErrorBox, Loading } from '../components/common';
 import { EvidenceChips } from '../components/EvidenceChips';
 import { CardDisclaimer } from '../components/RiskDisclosure';
-import { DIMENSION, EXECUTABILITY, GAP_REASON, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
+import { DIMENSION, EXECUTABILITY, RECONCILIATION, REGIME, RISK_LEVEL } from '../i18n/labels';
 import { fmtNum, fmtTime, pctClass, signed } from '../lib/format';
+import { ArchivedValuation } from '../features/daily/ArchivedValuation';
 import { PENDING_ROUTE, STOCK_FILTERS, type StockFilter } from './dailyReportRoutes';
 
 const CHANGE = { new: { t: '新增', c: 'blue' }, changed: { t: '有变化', c: 'orange' }, unchanged: { t: '无变化', c: 'default' }, removed: { t: '已移出', c: 'default' } } as const;
@@ -95,16 +101,18 @@ function DateSwitcher({ date }: { date: string }) {
   );
 }
 
-function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
+function StockCard({ s, r, noActiveInstances }: { s: DailyReportStock; r: DailyReport; noActiveInstances: boolean }) {
   const navigate = useNavigate();
   const to = s.suggestion_id ? `/suggestions/${s.suggestion_id}` : null;
   const open = () => to && navigate(to);
   const titleId = useId();
+  const removed = s.change_from_previous === 'removed';
+  const hasArchivedSuggestion = s.suggestion != null || s.suggestion_id != null;
   return (
     // 评审 b23401a N4/N5：卡片本身不再是 role="link"（避免证据标签这类可聚焦元素嵌套在链接里）；
     // 键盘和读屏用标题上的真实链接，链接名带“查看候选信号卡”的去向说明；鼠标点卡片空白处仍可进入
     <section
-      className={`panel stock-card ${s.change_from_previous === 'removed' ? 'dim' : ''} ${to ? 'clickable' : 'static'}`}
+      className={`panel stock-card ${removed ? 'dim' : ''} ${to ? 'clickable' : 'static'}`}
       data-testid={`stc-${s.security_code}`}
       aria-labelledby={titleId}
       {...(to ? { onClick: open } : {})}
@@ -120,17 +128,24 @@ function StockCard({ s, r }: { s: DailyReportStock; r: DailyReport }) {
         {s.change_from_previous === null ? <Tag>无比较基准 · 见数据缺口</Tag> : <Tag color={(labelOf(CHANGE, s.change_from_previous) ?? { t: '未知', c: undefined }).c}>{(labelOf(CHANGE, s.change_from_previous) ?? { t: '未知', c: undefined }).t}</Tag>}
         {s.change_fields?.length ? <span className="muted small">变化：{s.change_fields.map((field) => (labelOf(CHANGE_FIELD, field) ?? '未知')).join('、')}</span> : null}
         <span className="spacer" />
-        {/* v0.2.3 #3：收盘价、涨跌幅、数据状态、最高风险级别 */}
-        <span className={`mono small ${pctClass(s.change_pct)}`} data-testid="stc-close">
-          收盘价 {s.close ?? '—（缺数据）'} · 涨跌幅 {s.change_pct == null ? '—（缺数据）' : `${signed(s.change_pct)}%`}
+        <span className="small" data-testid="stc-close">
+          归档行情（未复权） · <span className={`mono ${pctClass(s.change_pct)}`}>
+            收盘价 {s.close ?? '—（缺数据）'} · 涨跌幅 {s.change_pct == null ? '—（缺数据）' : `${signed(s.change_pct)}%`}
+          </span>
         </span>
-        <DataStatusTag status={s.data_status} />
+        <span className="small">本卡归档状态 <DataStatusTag status={s.data_status} /></span>
         {s.max_risk_level ? <Tag color={tagOf(RISK_LEVEL, s.max_risk_level).color}>风险 {tagOf(RISK_LEVEL, s.max_risk_level).text}</Tag> : null}
         {s.suggestion ? <ConsensusBadge status={s.suggestion.consensus} /> : null}
       </div>
       {s.suggestion?.actions.length ? (
         <div className="badges">{s.suggestion.actions.map((x) => <ActionBadge key={x.strategy_key} action={x.action} strategyName={x.strategy_name} tLeg={x.t_leg} lifecycle={x.lifecycle} />)}</div>
-      ) : <div className="small muted">{s.change_from_previous === 'removed' ? '已移出持仓与自选，本期不再生成策略结论' : '暂无启用的策略实例'}</div>}
+      ) : (
+        <div className="small muted">
+          {removed ? '已移出持仓与自选，本期不再生成策略结论'
+            : hasArchivedSuggestion ? '本期未归档策略动作'
+            : <>本期未归档策略建议{noActiveInstances ? ' · 盘后装配未找到启用的策略实例' : null}</>}
+        </div>
+      )}
       {s.suggestion ? (
         <div className="small muted">
           {tagOf(EXECUTABILITY, s.suggestion.executability_status).text}
@@ -175,6 +190,7 @@ function AccountPanel({ r }: { r: DailyReport }) {
             <div><label>总仓位</label><b className="mono">{a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}</b></div>
             <div><label>当日盈亏</label><b className={`mono ${pctClass(a.pnl_day)}`}>{a.pnl_day === null ? '—（缺少计算基准）' : signed(a.pnl_day)}</b></div>
           </div>
+          <ArchivedValuation report={r} />
           <div className="regime">
             <div className="small">
               大盘环境 <Tag color={labelOf(REGIME, r.market.regime) ? 'blue' : undefined}>{r.market.regime ? (labelOf(REGIME, r.market.regime) ?? '未知') : '未知'}</Tag>
@@ -200,8 +216,18 @@ function AccountPanel({ r }: { r: DailyReport }) {
 
 export function DailyReportPage() {
   const { date } = useParams();
-  const q = useDailyReport(date);
-  const report = q.isError ? undefined : q.data;
+  const me = useMe();
+  const owner = !IS_MOCK && me.isSuccess && me.data?.status === 'approved'
+    && typeof me.data.id === 'string' && me.data.id.trim()
+    ? me.data.id : undefined;
+  const waiting = !IS_MOCK && me.isPending;
+  const q = useDailyReport(waiting ? undefined : date, owner);
+  const wrongDate = q.data && q.data.date !== date;
+  const report = q.isError || wrongDate ? undefined : q.data;
+  const compareKey = owner && report && report.generated_at
+    && (report.account_id === null || (typeof report.account_id === 'string' && report.account_id.trim()))
+    && q.isSuccess && !q.isPlaceholderData && !q.isFetching
+    ? JSON.stringify([owner, date, report.account_id, report.generated_at, q.dataUpdatedAt]) : undefined;
   return (
     <div className="page-scroll report" data-testid={report ? 'daily-report' : undefined}>
       <div className="detail-head">
@@ -212,7 +238,12 @@ export function DailyReportPage() {
           <DataStatusTag status={report.data_status} asOf={report.data_as_of} gaps={report.gaps} />
         </> : null}
       </div>
-      {q.isLoading ? <Loading /> : report ? <DailyReportBody r={report} /> : <>
+      {waiting || q.isLoading ? <Loading /> : wrongDate ? (
+        <Alert type="error" role="alert" aria-label="日报日期不符"
+          title="返回的日报日期与所选日期不符，已隐藏该报告。"
+          action={<Button size="small" aria-label="重试" loading={q.isFetching}
+            onClick={() => void q.refetch()}>重试</Button>} />
+      ) : report ? <DailyReportBody r={report} compareKey={compareKey} owner={owner} /> : <>
         <ErrorBox error={q.error ?? new Error('未找到日报')} />
         <div className="small" style={{ marginTop: 6 }}><Link to="/daily-reports">查看最新一期日报 ›</Link></div>
       </>}
@@ -220,14 +251,24 @@ export function DailyReportPage() {
   );
 }
 
-function DailyReportBody({ r }: { r: DailyReport }) {
+function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?: string; owner?: string }) {
   const [sp, setSp] = useSearchParams();
+  const { hash } = useLocation();
+  const contextSection = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const section = contextSection.current;
+    if (hash === '#report-context' && section) {
+      section.focus({ preventScroll: true });
+      section.scrollIntoView?.({ block: 'start' });
+    }
+  }, [hash, r.date]);
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
   const gapHeading = gapCount ? '数据缺口' : '停牌说明';
   const raw = sp.get('filter');
   const filter: StockFilter = (STOCK_FILTERS as readonly string[]).includes(raw ?? '') ? (raw as StockFilter) : 'all';
   const count = (f: StockFilter) => r.stocks.filter((s) => matchFilter(s, f)).length;
   const shown = r.stocks.filter((s) => matchFilter(s, filter));
+  const noActiveInstances = r.gaps.some((gap) => gap.key === 'pipeline.active_instances_missing' && gap.reason === 'no_source');
   const setFilter = (f: StockFilter) => {
     const next = new URLSearchParams(sp);
     if (f === 'all') next.delete('filter'); else next.set('filter', f);
@@ -259,19 +300,12 @@ function DailyReportBody({ r }: { r: DailyReport }) {
           <Alert
             className="gap-alert" type={gapCount ? 'warning' : 'info'} showIcon data-testid="report-gaps"
             title={gapCount ? `数据缺口 ${gapCount} 项（缺失不臆测；相关维度标为“未知”）` : '已确认停牌'}
-            description={
-              <details className="report-gap-details" data-testid="report-gap-details">
-                <summary>查看全部 {r.gaps.length} 项{gapCount === r.gaps.length ? '缺口与来源说明' : '数据与来源说明'}</summary>
-                <ul className="gap-grid report-gap-list">
-                  {r.gaps.map((g, i) => <li key={`${g.key}-${i}`}><Tag>{labelOf(GAP_REASON, g.reason) ?? '未知'}</Tag><span className="mono muted small">{g.key}</span><p>{g.message}</p></li>)}
-                </ul>
-              </details>
-            }
+            description={<ReportGapDetails gaps={r.gaps} gapCount={gapCount} />}
           />
         </section>
       ) : null}
 
-      <section id="report-context" className="report-section" aria-labelledby="report-context-title">
+      <section id="report-context" ref={contextSection} tabIndex={-1} className="report-section" aria-labelledby="report-context-title">
         <h2 id="report-context-title">账户与市场</h2>
         <div className="report-top">
         <AccountPanel r={r} />
@@ -281,6 +315,8 @@ function DailyReportBody({ r }: { r: DailyReport }) {
             <div className="small mono">上涨 <b className="up">{r.market.breadth.up}</b> · 下跌 <b className="down">{r.market.breadth.down}</b> · 涨停 {r.market.breadth.limit_up} · 跌停 {r.market.breadth.limit_down}</div>
           ) : <div className="muted small" data-testid="report-no-breadth">市场宽度：缺失</div>}
           <Lines items={r.market.summary} r={r} />
+          {!r.market.breadth && compareKey && owner &&
+            <LateMarketObservation key={compareKey} report={r} owner={owner} />}
         </section>
         <section className="panel acct-risk" data-testid="report-pending">
           <div className="panel-head"><span className="panel-title">待处理</span></div>
@@ -305,8 +341,11 @@ function DailyReportBody({ r }: { r: DailyReport }) {
         />
         <span className="muted small">各策略结论并列；点击卡片进入候选信号卡</span>
       </div>
+      {compareKey && owner && <LateCloses key={'formal' + compareKey} report={r} owner={owner} />}
+      {compareKey && owner && <FundFlowObservation key={'flow' + compareKey} report={r} owner={owner} />}
+      {compareKey && <LocalCompare key={compareKey} report={r} />}
       {shown.length ? (
-        <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} />)}</div>
+        <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>
       ) : <div data-testid="report-empty"><EmptyState title={r.stocks.length ? '没有符合筛选条件的证券' : '本期没有持仓或自选证券'} description="可调整日期或筛选条件查看已有内容；空列表不代表数据齐全。" /></div>}
       </section>
     </>

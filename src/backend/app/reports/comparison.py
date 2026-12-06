@@ -96,6 +96,8 @@ def apply(conn: Connection, owner: uuid.UUID, date: dt.date, stocks: list[dict[s
                 **old,
                 "close": None,
                 "change_pct": None,
+                "amount": None,
+                "close_trade_date": None,
                 "suggestion_id": None,
                 "suggestion": None,
                 "max_risk_level": None,

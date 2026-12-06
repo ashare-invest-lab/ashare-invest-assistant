@@ -160,6 +160,8 @@ class Connection:
             return Result(scalar=self.licence)
         if "security_listing_status_history" in sql:
             return Result(self.history)
+        if sql.startswith("SELECT ops.ingest_request_log.id"):
+            return Result()
         if "quotes_snapshot" in sql:
             rows = [
                 item
@@ -172,7 +174,17 @@ class Connection:
                     and item._mapping["source_licence_id"] == self.licence
                 )
             ]
+            if sql.startswith("SELECT market.quotes_snapshot.batch_id"):
+                batches = [row for row in rows if row._mapping["batch_id"] is not None]
+                latest = max(batches, key=lambda row: row._mapping["fetched_at"], default=None)
+                return Result(scalar=latest._mapping["batch_id"] if latest else None)
+            if self.as_of is not None:
+                params = statement.compile().params  # type: ignore[attr-defined]
+                batch = params["batch_id_1"]
+                rows = [row for row in rows if row._mapping["batch_id"] == batch]
             return Result(rows)
+        if "index_daily_bar_versions" in sql:
+            return Result()
         if "daily_bars" in sql:
             params = statement.compile().params  # type: ignore[attr-defined]
             trade_day = next(
@@ -584,7 +596,7 @@ def test_bj_gate_needs_twenty_clean_codes_and_both_sources() -> None:
         dt.datetime(2031, 2, 3, 17, 30, tzinfo=BEIJING),
     )
     assert result.breadth is None
-    assert result.basis is not None and result.basis.eligible == 0
+    assert result.basis is None
     assert any(
         gap.key == "market.breadth"
         and gap.reason is GapReason.NO_SOURCE

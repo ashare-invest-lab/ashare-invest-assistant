@@ -8,15 +8,17 @@ import uuid
 from collections.abc import Iterator
 from contextlib import nullcontext
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
+import yaml
 from app.aggregates import models, products, service
 from app.api.v1 import aggregates, quotes
 from app.auth import deps
-from app.config_files import RealtimeIntervals
+from app.config_files import MarketRulesConfig, RealtimeIntervals
 from app.marketdata import daily_snapshot, quotes_read
 from app.schemas.enums import MarketSession
 from fastapi import FastAPI
@@ -48,9 +50,11 @@ def world(
         pro_tier2_interval_s=120,
         stale_threshold_s=configured_threshold,
     )
+    rules_path = Path(__file__).resolve().parents[3] / "config/market_rules.yaml"
+    rules = MarketRulesConfig.model_validate(yaml.safe_load(rules_path.read_text(encoding="utf-8")))
     settings = SimpleNamespace(
         business=SimpleNamespace(
-            market_rules=None, realtime=SimpleNamespace(intervals=intervals)
+            market_rules=rules, realtime=SimpleNamespace(intervals=intervals)
         )
     )
     conn = MagicMock(spec=Connection)
@@ -202,7 +206,7 @@ def test_aggregate_projects_and_uses_effective_threshold(
     assert threshold == world.intervals.effective_stale_threshold_s == expected
     assert threshold == (configured_threshold or 2 * world.intervals.quote_interval_s)
     world.reader.assert_called_once_with(
-        world.conn, OWNER, CODES, stale_threshold_s=threshold
+        world.conn, OWNER, CODES, stale_threshold_s=threshold, as_of=NOW,
     )
     rows = payload["rows"] if path == "/terminal" else payload["focus"]["items"]
     assert {row["security_code"]: row["data_status"] for row in rows} == {

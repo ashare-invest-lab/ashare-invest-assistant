@@ -1,5 +1,6 @@
 import { labelOf } from '../../lib/explanations';
 import { useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { Button, Tooltip } from 'antd';
 import { BorderOuterOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, VerticalAlignBottomOutlined } from '@ant-design/icons';
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef, usePanelRef } from 'react-resizable-panels';
@@ -9,6 +10,7 @@ import type { TerminalRow, TerminalScope } from '../../api/types';
 import { ErrorBox } from '../../components/common';
 import { SESSION } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
+import { terminalSessionNeedsCheck } from '../../lib/terminalSessionCheck';
 import { AccountStrip, WatchTable } from './WatchTable';
 import { ChartPanel } from './ChartPanel';
 import { SuggestionPanel } from './SuggestionPanel';
@@ -20,6 +22,8 @@ export function TerminalPage() {
   const [scope, setScope] = useState<TerminalScope>('all');
   const [selected, setSelected] = useState<string | null>(null);
   const terminal = useTerminal(scope);
+  const queryClient = useQueryClient();
+  const sessionUnconfirmed = terminal.isError || terminalSessionNeedsCheck(queryClient, scope);
   const rows = useMemo(() => terminal.data?.rows ?? [], [terminal.data]);
   const current: TerminalRow | undefined = rows.find((r) => r.security_code === selected) ?? rows[0];
   const sug = useSuggestion(current?.suggestion?.id);
@@ -61,9 +65,10 @@ export function TerminalPage() {
         <span className="panel-title">交易终端</span>
         {terminal.data ? (
           <span className="muted small">
+            {sessionUnconfirmed ? '交易时段待核 · 上次确认：' : null}
             {(labelOf(SESSION, terminal.data.session) ?? '未知')} · 交易日 {terminal.data.trade_date} · 服务器时间 {fmtTime(terminal.data.server_time)}{terminal.data.truncated ? " · 列表已截断" : ""}
           </span>
-        ) : null}
+        ) : terminal.isError ? <span className="muted small">交易时段待核</span> : null}
         <span className="spacer" />
         <Tooltip title={collapsed.left ? '展开左栏' : '收起左栏'}>
           <Button size="small" type="text" icon={collapsed.left ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => toggle(leftRef)} aria-label="切换左栏" />
@@ -101,7 +106,7 @@ export function TerminalPage() {
             >
               <Panel id="left" panelRef={leftRef} minSize="22" collapsible collapsedSize="0">
                 <section className="panel left">
-                  <AccountStrip account={terminal.data?.account} />
+                  <AccountStrip account={terminal.data?.account} gaps={terminal.data?.gaps} />
                   <WatchTable
                     rows={rows}
                     loading={terminal.isLoading}

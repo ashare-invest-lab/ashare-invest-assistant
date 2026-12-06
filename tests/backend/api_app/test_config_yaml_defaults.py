@@ -504,7 +504,14 @@ def _repo_file(name: str) -> Path:
 @pytest.mark.parametrize("name", NAMES)
 def test_repo_yaml_equals_plan_defaults(name):
     got = load12(_repo_file(name).read_text(encoding="utf-8"))
-    diffs = diff_paths(got, snap(name))
+    expected = snap(name)
+    if name == "ingest":
+        # 0435 and 0450 update runtime limits; the plan snapshot remains historical.
+        expected["licences"].update(
+            shared_per_minute=5000, history_per_minute=3000, history_full_per_minute=60,
+        )
+        expected["licences"]["tier_per_minute"]["diamond"] = 5000
+    diffs = diff_paths(got, expected)
     if _only_v029_keys(name, diffs):
         pytest.xfail(V029_BACKEND_PENDING_BY.get(name, V029_BACKEND_PENDING))
     if diffs and name in OWNER:
@@ -519,3 +526,41 @@ def test_repo_yaml_loads_in_settings(backend, cfgtools, clean_env, monkeypatch):
     monkeypatch.setenv("CONFIG_DIR", str(CONFIG_DIR))
     business = cfgtools.business_dict(backend.config.Settings())
     assert set(cfgtools.business_files() or present) <= set(business)
+
+
+@pytest.fixture
+def load_egress_settings(clean_env, request):
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    request.addfinalizer(get_settings.cache_clear)
+    path = clean_env / "ingest.yaml"
+    ingest = load12(path.read_text(encoding="utf-8"))
+    licences = ingest["licences"]
+    for key in ("shared_per_minute", "history_per_minute", "history_full_per_minute", "ip_limited_pause_s"):
+        licences.pop(key, None)
+
+    def load(**overrides):
+        licences.update(overrides)
+        path.write_text(yaml.safe_dump(ingest), encoding="utf-8")
+        return get_settings().business.ingest.licences
+
+    return load
+
+
+def test_shared_egress_limits_default_together(load_egress_settings):
+    limits = load_egress_settings()
+    assert (limits.shared_per_minute, limits.history_per_minute, limits.history_full_per_minute,
+            limits.ip_limited_pause_s) == (5000, 3000, 60, 120)
+
+
+def test_shared_egress_pause_explicit_override(load_egress_settings):
+    assert load_egress_settings(ip_limited_pause_s=37).ip_limited_pause_s == 37
+
+
+@pytest.mark.parametrize("seconds", [0, -1])
+def test_shared_egress_pause_rejects_nonpositive(load_egress_settings, seconds):
+    from app.config import ConfigError
+
+    with pytest.raises(ConfigError, match=r"business\.ingest\.licences\.ip_limited_pause_s: .*greater than 0"):
+        load_egress_settings(ip_limited_pause_s=seconds)

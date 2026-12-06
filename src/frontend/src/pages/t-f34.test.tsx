@@ -12,6 +12,7 @@ import { DISCLAIMER_TEXT } from '../components/RiskDisclosure';
 import { server } from '../mocks/server';
 import { TERMINAL_ROWS } from '../mocks/fixtures';
 import { todayViewReport } from '../mocks/todayFixtures';
+import { fmtTime } from '../lib/format';
 import {
   A1_TEXT, GAP_CODES, R2_TEXT, REPORT_EXPECTED_AT, REPORT_OVERDUE_AT, STATE_TEXT, UNKNOWN_GAP_TEXT, USER_INPUT_GAP_TEXT, buildReportGaps, overdueAt, parsePipelineKey, preReportState, s4Text, shanghaiMinutes,
 } from './today/todayView';
@@ -313,10 +314,12 @@ describe('T-F34 账户与候选信号（A1/A2、R1/R2）', () => {
     expect(screen.queryByTestId('today-account-fix')).toBeNull();
   });
   it('用例15 A2：pnl_day 为 null → 「—」不显示 0；其余字段照常', async () => {
-    await setup(today(), todayViewReport(DATE, ['account.pnl_day'], { ...ACCOUNT, pnl_day: null }));
+    const archive = todayViewReport(DATE, ['account.pnl_day'], { ...ACCOUNT, pnl_day: null });
+    await setup(today(), archive);
     await settled(true);
     expect(screen.getByTestId('today-account')).toHaveAttribute('data-state', 'A2');
     expect(screen.getByTestId('today-account-pnl')).toHaveTextContent(/^—$/);
+    expect(screen.getByTestId('today-account')).toHaveTextContent(`估值取自 ${DATE} 日报（${fmtTime(archive.generated_at)} 生成）`);
     expect(screen.getByTestId('today-account-total')).toHaveTextContent('100,000.00');
     expect(screen.getByTestId('today-account-cash')).toHaveTextContent('20,000.00');
     expect(screen.getByTestId('today-account-position')).toHaveTextContent('80.00%');

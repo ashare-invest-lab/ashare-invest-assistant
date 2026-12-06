@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, Row, insert, select, update
 
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.accounts import import_batches, trades
+from app.db.tables.accounts import accounts, import_batches, trades
 from app.db.tables.market import daily_bars, securities
 from app.db.tables.research import action_plans, plan_versions
 from app.db.tables.reviews import data_snapshots, review_versions, reviews
@@ -99,7 +99,15 @@ def _validate_links(
         # source is deliberately not filtered here. The table's source enum has
         # only real-import values. Simulated rows are excluded in the metric
         # projection, where their epistemic type is visible.
-        rows = conn.execute(select(trades.c.id, trades.c.security_code, trades.c.plan_version_id).where(trades.c.id.in_(trade_ids), trades.c.user_id == owner, trades.c.voided_at.is_(None))).all()
+        # Keep both owners, plan bindings and voids stable until the snapshot is saved.
+        # A void is a cutoff decision, never a substitute for ownership checks.
+        rows = conn.execute(
+            select(trades.c.id, trades.c.security_code, trades.c.plan_version_id)
+            .join(accounts, (accounts.c.id == trades.c.account_id) & (accounts.c.user_id == trades.c.user_id))
+            .where(trades.c.id.in_(trade_ids), trades.c.user_id == owner)
+            .order_by(trades.c.id)
+            .with_for_update(read=True, of=[trades, accounts])
+        ).all()
         if len(rows) != len(set(trade_ids)):
             raise _bad("trade_ids", "not_owned")
         if code is not None and any(r.security_code != code for r in rows):
@@ -209,6 +217,7 @@ def _visible_trade_rows(
     period_end: dt.date,
     knowledge: object | None = None,
     batch_committed_at: Mapping[uuid.UUID, dt.datetime] | None = None,
+    exclusions: dict[uuid.UUID, str] | None = None,
 ) -> tuple[list[Any], dt.datetime | None]:
     visible: list[Any] = []
     data_as_of: dt.datetime | None = None
@@ -218,20 +227,24 @@ def _visible_trade_rows(
         else calculation_as_of.replace(tzinfo=dt.UTC)
     )
     for row in rows:
-        traded_at = _executed_at(row)
-        if row.voided_at is not None or row.epistemic_type != "execution":
-            continue
         row_date = _trade_date(row)
-        if traded_at is None or row_date is None:
-            continue
         committed_at = batch_committed_at.get(row.id) if batch_committed_at is not None else None
         available_at = _available_at(row, committed_at=committed_at)
-        if available_at is None or available_at > calculation_as_of_normalized:
+        voided_at = _as_datetime(row.voided_at)
+        # #442 / T-B246: one reason per ID, in §7.8.4 priority order.
+        if row.epistemic_type != "execution":
+            reason = "not_execution"
+        elif row_date is None or available_at is None or available_at > calculation_as_of_normalized:
+            reason = "not_yet_available"
+        elif voided_at is not None and voided_at <= calculation_as_of_normalized:
+            reason = "voided_by_cutoff"
+        else:
+            if period_start <= row_date <= period_end:
+                visible.append(row)
+                data_as_of = max(data_as_of, available_at) if data_as_of else available_at
             continue
-        if row_date < period_start or row_date > period_end:
-            continue
-        visible.append(row)
-        data_as_of = max(data_as_of, available_at) if data_as_of else available_at
+        if exclusions is not None:
+            exclusions[row.id] = reason
     return visible, data_as_of
 
 
@@ -516,6 +529,8 @@ def _compute_outcome_metrics(
     end: dt.date,
     trade_ids: Sequence[uuid.UUID],
     calculation_as_of: dt.datetime,
+    *,
+    exclusions: dict[uuid.UUID, str] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dt.datetime | None, dict[str, list[str]]]:
     window = f"{start.isoformat()}/{end.isoformat()}"
     rows = _trade_rows(conn, owner, trade_ids)
@@ -534,6 +549,7 @@ def _compute_outcome_metrics(
         start,
         end,
         batch_committed_at=batch_committed_at,
+        exclusions=exclusions,
     )
     pairs = _closed_trade_observations(visible_rows)
     benchmark, drawdowns, excess, market_as_of = _benchmark_and_drawdowns(
@@ -596,9 +612,11 @@ def _snapshot_items(
     calculation_as_of: dt.datetime | None = None,
 ) -> dict[str, Any]:
     calculation_as_of = calculation_as_of or _now()
+    trade_ids = list(dict.fromkeys(trade_ids))
+    exclusions: dict[uuid.UUID, str] = {}
     if conn is not None and owner is not None:
         metrics, trade_evidence, data_as_of, metric_reasons = _compute_outcome_metrics(
-            conn, owner, start, end, trade_ids, calculation_as_of
+            conn, owner, start, end, trade_ids, calculation_as_of, exclusions=exclusions
         )
     else:
         metrics, trade_evidence, data_as_of = empty_metrics(start, end), [], None
@@ -637,7 +655,7 @@ def _snapshot_items(
         "tags": tags,
     }
     outcome_snapshot = {
-        "trade_ids": [str(identifier) for identifier in trade_ids],
+        "trade_ids": [str(identifier) for identifier in trade_ids if identifier not in exclusions],
         "metrics": metrics,
         "evidence": evidence,
     }
@@ -666,6 +684,10 @@ def _snapshot_items(
         "plan": plan_snapshot,
         "outcome": outcome_snapshot,
         "calculation_as_of": calculation_as_of.isoformat(),
+        "excluded_trades": [
+            {"trade_id": str(identifier), "reason": exclusions[identifier]}
+            for identifier in trade_ids if identifier in exclusions
+        ],
         **block,
         "data_as_of": data_as_of.isoformat() if data_as_of else None,
         "evidence": evidence,
@@ -690,6 +712,7 @@ def _new_version(
     calculation_as_of = _now()
     items = _snapshot_items(start, end, lessons, tags, judgement, bool(trade_ids), conn=conn, owner=owner, trade_ids=trade_ids, plan_version_ids=plan_version_ids, calculation_as_of=calculation_as_of)
     raw = json.dumps(items, sort_keys=True, default=str, ensure_ascii=False).encode()
+    trade_ids = [uuid.UUID(value) for value in items["outcome_snapshot"]["trade_ids"]]
     conn.execute(insert(data_snapshots).values(id=snapshot_id, user_id=owner, purpose="review", items=items, hash=hashlib.sha256(raw).hexdigest()))
     conn.execute(insert(review_versions).values(id=version_id, review_id=review_id, version_no=version_no, plan_version_ids=plan_version_ids, trade_ids=trade_ids, outcome_metrics=items["outcome_metrics"], attribution=items["attribution"], lessons=lessons, tags=tags, snapshot_id=snapshot_id))
     return conn.execute(select(review_versions).where(review_versions.c.id == version_id)).one()
@@ -782,11 +805,21 @@ def version_body(conn: Connection, owner: uuid.UUID, row: Row[Any], *, period_en
         outcome_metrics_enabled=OUTCOME_METRICS_ENABLED,
     )
     status = _status_for(snap, frozen_end, conn)
+    linked = list(dict.fromkeys(str(x) for x in row.trade_ids or []))
+    if "excluded_trades" in snap:
+        excluded = [item["trade_id"] for item in snap["excluded_trades"]]
+    else:
+        # Legacy versions kept all input IDs. Use only that version's evidence,
+        # never today's ledger or the evidence union across versions.
+        proven = {e.get("value") for e in snap.get("evidence", []) if e.get("key") == "trade"}
+        excluded = [identifier for identifier in linked if identifier not in proven]
+        linked = [identifier for identifier in linked if identifier in proven]
     return {
         "id": str(row.id),
         "version_no": row.version_no,
         "plan_version_ids": [str(x) for x in row.plan_version_ids or []],
-        "trade_ids": [str(x) for x in row.trade_ids or []],
+        "trade_ids": linked,
+        "excluded_trade_ids": excluded,
         "snapshot_id": str(row.snapshot_id) if row.snapshot_id else None,
         "lessons": row.lessons,
         "tags": list(row.tags or []),
@@ -818,7 +851,6 @@ def _timeline_data(
         plan_evidence = {str(item.get("value")): str(item.get("id")) for item in _snapshot(conn, owner, current.snapshot_id).get("evidence", []) if item.get("key") == "plan_version"}
         result.extend({"kind": "plan_version", "at": _bj_iso(r.created_at), "resource_id": str(r.id), "version_no": r.version_no, "evidence_ids": [plan_evidence[str(r.id)]] if str(r.id) in plan_evidence else []} for r in plan_rows)
     if current is not None and current.trade_ids:
-        trade_rows = conn.execute(select(trades).where(trades.c.id.in_(current.trade_ids), trades.c.user_id == owner)).all()
         current_snapshot = _snapshot(conn, owner, current.snapshot_id)
         raw_calculation_as_of = current_snapshot.get("calculation_as_of")
         calculation_as_of: dt.datetime | None = None
@@ -831,8 +863,8 @@ def _timeline_data(
             for item in current_snapshot.get("evidence", [])
             if item.get("key") == "trade"
         }
-        for row in trade_rows:
-            evidence = trade_evidence.get(str(row.id))
+        for trade_id in dict.fromkeys(current.trade_ids):
+            evidence = trade_evidence.get(str(trade_id))
             if evidence is None:
                 continue
             raw_at = evidence.get("data_as_of") or evidence.get("fetched_at")
@@ -847,7 +879,7 @@ def _timeline_data(
                 {
                     "kind": "trade",
                     "at": _bj_iso(available_at),
-                    "resource_id": str(row.id),
+                    "resource_id": str(trade_id),
                     "version_no": None,
                     "evidence_ids": [str(evidence.get("id"))],
                 }

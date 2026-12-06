@@ -212,6 +212,7 @@ export const useMarketOverview = () =>
   useQuery({
     queryKey: mk.overview,
     queryFn: ({ signal }) => apiGet<MarketOverview>('/market/overview', undefined, signal),
+    refetchOnWindowFocus: true,
     refetchInterval: 15_000,
     placeholderData: keepPreviousData,
   });
@@ -221,7 +222,6 @@ export const useSectorFlows = (kind: SectorKind, sort: SectorSort = 'main_net_de
   useQuery({
     queryKey: mk.sectors(kind, sort),
     queryFn: ({ signal }) => apiGet<SectorFlowsResponse>('/market/sector-flows', { kind, sort, limit: 20 }, signal),
-    placeholderData: keepPreviousData,
     staleTime: 10 * 60_000,
   });
 

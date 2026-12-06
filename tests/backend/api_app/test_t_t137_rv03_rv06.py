@@ -45,7 +45,7 @@ from app.suggestions.risk import RiskContext, apply_risk
 from app.tracking import engine as tracking_engine
 from app.tracking import service as tracking_service
 from fastapi.testclient import TestClient
-from sqlalchemy import Insert, Select, Update
+from sqlalchemy import Insert, Select, Update, and_, case, select
 from sqlalchemy.sql.elements import TextClause
 
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
@@ -399,6 +399,34 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
             if columns == ("date",):
                 return _Result(BUY_DAY + dt.timedelta(days=1))
             return _Result(SimpleNamespace(date=BUY_DAY, is_open=True))
+        # 本夹具无冷静期。只匹配本人列表查询的完整投影、连接和筛选。
+        cooling = getattr(table, "right", None)
+        if cooling is not None and tuple(cooling.c.keys()) == (
+            "id", "cooling_reason_id", "cooling_until"
+        ):
+            from app.api.v1.candidate_signals import _current_cooling
+
+            params = cooling.element.compile().params.values()
+            at = next((v for v in params if isinstance(v, dt.datetime)), None)
+            if at is None or not cooling.compare(_current_cooling(OWNER, at)):
+                return None
+            query = statement.order_by(None).limit(None)
+            s, r = candidate_signals, non_executable_reasons
+            owned = select(s, cooling.c.cooling_reason_id).outerjoin(
+                cooling, cooling.c.id == s.c.id
+            ).where(s.c.user_id == OWNER)
+            if query.compare(owned):
+                return _Result(rows.candidate) if rows.candidate else _Result()
+            current = case((cooling.c.id.is_not(None), "active"), else_=r.c.status)
+            active = select(r, securities.c.name, s.c.security_code,
+                            cooling.c.cooling_reason_id, cooling.c.cooling_until).select_from(
+                r.join(s, and_(s.c.id == r.c.signal_id, s.c.user_id == r.c.user_id))
+                .outerjoin(securities, securities.c.code == s.c.security_code)
+                .outerjoin(cooling, cooling.c.cooling_reason_id == r.c.id)
+            ).where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
+            if query.compare(active):
+                return _Result(*(row for row in rows.reasons if row.status == "active"))
+            return None
         if table is candidate_signals:
             return _Result(rows.candidate) if rows.candidate and columns != ("id",) else _Result()
         if table is non_executable_reasons or getattr(table, "right", None) is securities:

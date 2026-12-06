@@ -27,7 +27,7 @@ from starlette.datastructures import QueryParams
 from app.auth import deps
 from app.auth.sessions import SESSION_COOKIE, Session
 from app.config import Settings
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import daily_bars, minute_bars, minute_opening_auctions, trading_calendar
 from app.ingest import daily_bars as ingest
 from app.main import create_app
 from app.marketdata import owned_daily_read
@@ -90,13 +90,18 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
                 {"lid": LID, "uid": OWNER},
             )
             daily_bars.create(conn)
+            conn.execute(text("CREATE TABLE app.user_data_licences (id UUID PRIMARY KEY)"))
+            conn.execute(text("INSERT INTO app.user_data_licences VALUES (:lid)"), {"lid": LID})
+            minute_opening_auctions.create(conn)
+            minute_bars.create(conn)
             trading_calendar.create(conn)
             conn.execute(
                 insert(trading_calendar),
                 [{"date": DAY - dt.timedelta(days=n), "is_open": True} for n in range(5)],
             )
         monkeypatch.setattr(owned_daily_read, "_now", lambda: NOW)
-        yield SimpleNamespace(engine=engine, reader=get_bars_reader(engine))
+        settings = Settings(_env_file=None, app_env="test", database_url=None, redis_url=None)
+        yield SimpleNamespace(engine=engine, reader=get_bars_reader(engine, settings))
     finally:
         if engine is not None:
             engine.dispose()

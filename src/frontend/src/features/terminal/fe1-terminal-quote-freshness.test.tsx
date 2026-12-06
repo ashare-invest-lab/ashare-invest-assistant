@@ -1,8 +1,9 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TerminalResponse, TerminalRow } from '../../api/types';
+import { qk } from '../../api/queries';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { server } from '../../mocks/server';
@@ -51,6 +52,48 @@ function terminalResponse(ageMs: number, threshold: unknown) {
   };
 }
 
+function closingResponse({ t, observedAt, tradeDate = '2026-11-02', session = 'closed', marker, closePrice }: {
+  t: string;
+  observedAt: string;
+  tradeDate?: string;
+  session?: 'closed' | 'pre_open';
+  marker?: string;
+  closePrice?: string;
+}) {
+  const snapshot = terminalResponse(0, 60);
+  const row = snapshot.rows[0]!;
+  const status = closePrice ? 'fresh' : 'stale';
+  return {
+    ...snapshot,
+    trade_date: tradeDate,
+    server_time: observedAt,
+    session,
+    data_status: status,
+    data_as_of: t,
+    rows: [{
+      ...row,
+      data_status: status,
+      data_as_of: t,
+      quote: {
+        ...row.quote!, t, price: closePrice ?? price, closing_snapshot_at: marker,
+        ...(closePrice ? { formal_close_at: t } : {}),
+      },
+    }],
+  };
+}
+
+function renderTerminal() {
+  const client = makeQueryClient(true);
+  render(
+    <AppProviders client={client}>
+      <MemoryRouter initialEntries={['/terminal']}>
+        <TerminalPage />
+      </MemoryRouter>
+    </AppProviders>,
+  );
+  return client;
+}
+
 describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => {
   beforeEach(() => {
     vi.setSystemTime(new Date(serverTime));
@@ -94,13 +137,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
     { label: '裁定3：阈值 1 是有效下限，恰好 1 秒不过期', threshold: 1, ageMs: 1_000, stale: false },
   ])('FE-1 $label', async ({ threshold, ageMs, stale }) => {
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(terminalResponse(ageMs, threshold))));
-    render(
-      <AppProviders client={makeQueryClient(true)}>
-        <MemoryRouter initialEntries={['/terminal']}>
-          <TerminalPage />
-        </MemoryRouter>
-      </AppProviders>,
-    );
+    renderTerminal();
 
     const head = await screen.findByTestId('quote-head');
     expect(within(head).getByText(securityCode)).toBeInTheDocument();
@@ -121,5 +158,88 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
       watchTableDataStatus: expectedStatus,
       chartPanelQuoteHeadDataStatus: expectedStatus,
     });
+  });
+
+  it.each([
+    ['15:05:00', '15:05'], ['15:30:27', '15:30:27'], ['15:59:00', '15:59'], ['21:14:07', '21:14:07'],
+  ])('显示有证盘后报价的真实时间 %s', async (time, clock) => {
+    const t = `2026-11-02T${time}+08:00`;
+    const observedAt = '2026-11-02T21:15:00+08:00';
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker: t, observedAt }))));
+    renderTerminal();
+
+    const table = within(await screen.findByTestId('watch-table'));
+    expect(await table.findByText('盘后报价／待日线终值')).toBeInTheDocument();
+    expect(table.getByText(clock)).toHaveAttribute('title', `2026-11-02 ${clock}`);
+    expect(table.getByText('盘后报价')).toBeInTheDocument();
+    expect(table.getByText(price).closest('.ag-row')).not.toHaveClass('row-stale');
+    expect(table.queryByText('已过期')).not.toBeInTheDocument();
+    expect(table.queryByText('最新')).not.toBeInTheDocument();
+  });
+
+  it('个人 15:00 报价没有日线证明时保留真实时点', async () => {
+    const t = '2026-11-02T15:00:00+08:00';
+    const snapshot = closingResponse({ t, observedAt: '2026-11-02T15:00:05+08:00' });
+    snapshot.rows[0]!.data_status = 'fresh';
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json(snapshot)));
+    renderTerminal();
+    const table = within(await screen.findByTestId('watch-table'));
+    expect(await table.findByText('15:00')).toHaveAttribute('title', '2026-11-02 15:00');
+    expect(table.queryByText(/收盘·|收盘价·/)).not.toBeInTheDocument();
+  });
+
+  it.each(['next_day', 'formal_close'] as const)('常开终端原位重读报价：%s', async (scenario) => {
+    const t = '2026-11-02T15:30:27+08:00';
+    let snapshot = closingResponse({ t, marker: t, observedAt: '2026-11-02T15:31:00+08:00' });
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json(snapshot)));
+    const client = renderTerminal();
+    const page = await screen.findByTestId('terminal');
+    const table = within(await screen.findByTestId('watch-table'));
+    expect(await table.findByText('盘后报价／待日线终值')).toBeInTheDocument();
+    expect(table.getByText('15:30:27')).toBeInTheDocument();
+
+    if (scenario === 'next_day') {
+      snapshot = closingResponse({ t, marker: t, observedAt: '2026-11-03T09:00:00+08:00', tradeDate: '2026-11-03', session: 'pre_open' });
+    } else {
+      snapshot = closingResponse({ t: '2026-11-02T15:00:00+08:00', observedAt: '2026-11-02T17:10:00+08:00', closePrice: '13.87' });
+    }
+    await act(async () => { await client.refetchQueries({ queryKey: qk.terminal('all') }); });
+
+    if (scenario === 'next_day') {
+      expect(await within(page).findByText(/交易日 2026-11-03/)).toBeInTheDocument();
+      expect(table.getByTestId('data-status-tag')).toHaveTextContent('已过期');
+      expect(table.getByText('15:30:27')).toHaveAttribute('title', '2026-11-02 15:30:27');
+      expect(table.getByText(price).closest('.ag-row')).toHaveClass('row-stale');
+    } else {
+      expect(await table.findByText('收盘·2026-11-02')).toBeInTheDocument();
+      expect(table.getByText('13.87')).toBeInTheDocument();
+      expect(table.queryByText('15:30:27')).not.toBeInTheDocument();
+    }
+    expect(table.queryByText('盘后报价／待日线终值')).not.toBeInTheDocument();
+  });
+
+  it.each([undefined, '2026-11-02T15:29:00+08:00'])('缺证或旧标记与当前报价不匹配：%s', async (marker) => {
+    const t = '2026-11-02T15:30:27+08:00';
+    const observedAt = '2026-11-02T15:31:00+08:00';
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker, observedAt }))));
+    renderTerminal();
+
+    const table = within(await screen.findByTestId('watch-table'));
+    expect(await table.findByTestId('data-status-tag')).toHaveTextContent('已过期');
+    expect(table.queryByText('盘后报价／待日线终值')).not.toBeInTheDocument();
+    expect(table.getByText('15:30:27')).toBeInTheDocument();
+  });
+
+  it('带有效证据的非当日整点盘后观察仍过期，不能冒充正式收盘', async () => {
+    const t = '2026-11-02T15:00:00+08:00';
+    const observedAt = '2026-11-03T15:31:00+08:00';
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker: t, observedAt, tradeDate: '2026-11-03' }))));
+    renderTerminal();
+
+    const table = within(await screen.findByTestId('watch-table'));
+    expect(await table.findByTestId('data-status-tag')).toHaveTextContent('已过期');
+    expect(table.getByText('15:00')).toHaveAttribute('title', '2026-11-02 15:00');
+    expect(table.queryByText('盘后报价／待日线终值')).not.toBeInTheDocument();
+    expect(table.queryByText(/收盘价·/)).not.toBeInTheDocument();
   });
 });

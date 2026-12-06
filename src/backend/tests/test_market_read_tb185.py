@@ -50,7 +50,14 @@ CODE = "999991.SH"
         ),
         ("2026-11-15T12:00:00+08:00", None, DAY, "2026-11-13T17:00:00+08:00", "stale"),
         ("2026-11-15T12:00:00+08:00", False, None, "2026-11-13T17:00:00+08:00", "stale"),
-        ("2026-11-15T12:00:00+08:00", False, DAY, "2026-11-14T10:00:00+08:00", "stale"),
+        ("2026-11-15T12:00:00+08:00", False, DAY, "2026-11-14T10:00:00+08:00", "fresh"),
+        (
+            "2026-11-21T12:00:00+08:00",
+            False,
+            dt.date(2026, 11, 20),
+            "2026-11-21T10:00:00+08:00",
+            "stale",
+        ),
     ],
 )
 def test_quote_close_freshness(
@@ -88,6 +95,8 @@ def test_quote_close_freshness(
 
     conn.execute.side_effect = execute
     monkeypatch.setattr(daily_snapshot, "active_licence_id", Mock(return_value=OWNER))
+    # Only the calendar queries should consume the ordered calendar fixture.
+    monkeypatch.setattr(quotes_read, "_suspended_today", Mock(return_value=set()))
     monkeypatch.setattr(
         quotes_read,
         "_daily_closes",

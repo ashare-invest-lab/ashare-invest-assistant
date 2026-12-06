@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 from app.cli.daily_bars_halt_clear import main as clear
 from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import mairui_egress_limits
 from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as bars
@@ -20,20 +21,32 @@ from app.ingest.egress import mairui_get
 from app.ingest.state import Priority
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import create_engine, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from tests.backend.unit.test_daily_bars_consumer_c2 import (
-    CODES, DAY, GRANT, NOW, facts, process, queue, world,  # noqa: F401
+    CODES, DAY, GRANT, NOW, facts, install_halt_clear, process, queue, world,  # noqa: F401
 )
 
 
 def dispatch_core():
     core = Mock()
+    core.cfg = SimpleNamespace(
+        shared_per_minute=5000, history_per_minute=3000, history_full_per_minute=60,
+    )
+    core.licences = {GRANT.licence_id: SimpleNamespace(bucket=SimpleNamespace(per_minute=5000))}
     core.next_call.side_effect = lambda _: SimpleNamespace(
         licence_id=GRANT.licence_id, item=core.submit.call_args.args[-1])
     return core
 
 
+def _create_pacing_table(engine):
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE SCHEMA IF NOT EXISTS ops")
+        mairui_egress_limits.create(conn, checkfirst=True)
+
+
 def paced_batch(url, root, origin, paths, cross_gate=False):
     engine = create_engine(url)
+    _create_pacing_table(engine)
     elapsed, starts = [origin], []
     def sleep(seconds):
         elapsed[0] += seconds
@@ -43,6 +56,7 @@ def paced_batch(url, root, origin, paths, cross_gate=False):
     with pytest.MonkeyPatch.context() as patch, egress.single_egress(engine) as lease:
         patch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=sleep))
         patch.setattr(egress, "_admit", lambda **_: (None, None, None))
+        patch.setattr(egress.pacing, "_clock", lambda _: NOW + dt.timedelta(seconds=elapsed[0]))
         for path in paths:
             try:
                 mairui_get(engine=engine, lease=lease, core=core, licence_id=GRANT.licence_id,
@@ -55,13 +69,14 @@ def paced_batch(url, root, origin, paths, cross_gate=False):
     return starts
 
 
-def test_adapter_min_interval_2s(world):
+def test_adapter_shared_interval_survives_restart(world):
     args = world.engine.url, world.root
-    assert paced_batch(*args, 100, ["/history", "/list"]) == [102, 104]
+    assert paced_batch(*args, 100, ["/history", "/list"]) == pytest.approx([100, 100.012])
     from tests.backend.unit.test_daily_bars_auto_backfill import paced_batch as after_restart
     with ProcessPoolExecutor(1, mp_context=get_context("spawn")) as pool:
-        assert pool.submit(after_restart, *args, 0, ["/realtime", "/history"]).result() == [2, 4]
-        assert pool.submit(after_restart, *args, 4, ["/list"], True).result() == []
+        sends = pool.submit(after_restart, *args, 100.012, ["/realtime", "/history"]).result()
+        assert sends == pytest.approx([100.024, 100.036])
+        assert pool.submit(after_restart, *args, 100.036, ["/list"], True).result() == []
 
 
 @pytest.mark.parametrize(("status", "body", "category", "code"), [
@@ -132,6 +147,7 @@ def test_routine_passes_listed_double_gate(world, monkeypatch, file_gate, db_gat
     ("plan", {"reserved": 1}, False), ("plan", {"reserved": 1, "settled": 0}, False),
     ("plan", {"reserved": 1, "settled": True}, False), ("plan", {"reserved": 1, "settled": 1}, True)])
 def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkeypatch, field, proof, with_proof):
+    install_halt_clear(world.engine)
     day = dt.date(2026, 11, 18)
     created = dt.datetime.combine(day, dt.time(19), BEIJING)
     tomorrow = created + dt.timedelta(days=1)
@@ -158,35 +174,45 @@ def test_nov18_clear_then_new_listed_intent_only_for_proven_unsent(world, monkey
     def cli(*argv):
         return clear(list(argv), engine=world.engine, stop=stop, halt=halt)
     ids = ("--approval", "test-card", "--id", str(old.id))
+    apply = ("--apply", "--expect-frozen", "0")
     before = facts(world)
-    assert cli("--apply", "--id", str(old.id)) == 4 and facts(world) == before
+    assert cli(*apply, "--id", str(old.id)) == 4 and facts(world) == before
     assert cli() == 4 and cli(*ids) == 0 and facts(world)[0][0] == old
     stop.touch()
-    assert cli(*ids, "--apply") == 2
+    assert cli(*ids, *apply) == 2
     stop.unlink()
     halt.touch()
-    assert cli(*ids, "--apply") == 3
+    assert cli(*ids, *apply) == 3
     halt.unlink()
-    assert cli(*ids, "--apply", "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
-    from sqlalchemy import event
-    def fail_audit(_conn, _cursor, stmt, *_):
-        if stmt.startswith("INSERT INTO app.pipeline_runs"):
-            raise RuntimeError("synthetic audit failure")
-    event.listen(world.engine, "before_cursor_execute", fail_audit)
+    assert cli(*ids, *apply, "--id", str(GRANT.receipt_id)) == 6 and facts(world)[0][0] == old
+    with world.engine.begin() as conn:
+        conn.exec_driver_sql("""
+            ALTER TABLE app.daily_bars_halt_clear_audit ADD CONSTRAINT synthetic_audit_failure
+              CHECK (approval IS DISTINCT FROM 'test-card') NOT VALID
+        """)
     try:
-        with pytest.raises(RuntimeError, match="synthetic audit failure"):
-            cli(*ids, "--apply")
+        with pytest.raises(IntegrityError, match="synthetic_audit_failure"):
+            cli(*ids, *apply)
     finally:
-        event.remove(world.engine, "before_cursor_execute", fail_audit)
-    assert facts(world)[0][0] == old
-    assert cli(*ids, "--apply") == cli(*ids, "--apply") == 0
+        with world.engine.begin() as conn:
+            conn.exec_driver_sql(
+                "ALTER TABLE app.daily_bars_halt_clear_audit DROP CONSTRAINT synthetic_audit_failure"
+            )
+    assert facts(world) == before
+    with world.engine.connect() as conn:
+        audit_count = conn.exec_driver_sql(
+            "SELECT count(*) FROM app.daily_bars_halt_clear_audit"
+        ).scalar_one()
+        assert audit_count == 0
+    assert cli(*ids, *apply) == cli(*ids, *apply) == 0
     cleared = facts(world)[0][0]
     assert dict(cleared._mapping) == {**old._mapping, "status": "failed", "error_code": "daily_bars_halt_cleared"}
     with world.engine.connect() as conn:
-        audit = conn.execute(select(pipeline_runs.c.stats).where(
-            pipeline_runs.c.step == "daily_bars.halt_clear")).scalar_one()
-        assert audit == {"approval_id": "test-card", "ids": [str(old.id)], "scope": "listed",
-                         "halt_reasons": {str(old.id): old.error_code}}
+        audit = conn.exec_driver_sql("""
+            SELECT approval, outbox_id, reason, old_status, old_error_code
+            FROM app.daily_bars_halt_clear_audit
+        """).one()
+        assert audit == ("test-card", old.id, "daily_bars_halt_cleared", old.status, old.error_code)
     assert cli("--approval", "unused-card") == 5
     if field == "remaining":  # A newer verified plan cannot repair an older ambiguous subset.
         with world.engine.begin() as conn:
@@ -279,6 +305,11 @@ def test_next_open_day_concurrent_ticks_skip_sent_and_ready(world, monkeypatch, 
 def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, hour, boundary):
     stamp = dt.datetime.combine(DAY, dt.time(hour, minute, 59), BEIJING)
     elapsed = [0]
+    _create_pacing_table(world.engine)
+    if boundary == "pacing":
+        stamp += dt.timedelta(milliseconds=994)
+        with world.engine.begin() as conn:
+            conn.execute(insert(mairui_egress_limits).values(scope="provider", finished_at=stamp))
     def clock():
         if boundary != "pacing":
             with world.engine.connect() as conn:
@@ -290,6 +321,7 @@ def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, ho
     grant = replace(GRANT, end=stamp + dt.timedelta(hours=1))
     item = queue(world, kind=kind)
     monkeypatch.setattr(egress, "time", SimpleNamespace(monotonic=lambda: elapsed[0], sleep=sleep))
+    monkeypatch.setattr(egress.pacing, "_clock", lambda _: clock())
     from functools import partial
     from app.ingest import runtime
     monkeypatch.setattr(runtime, "get_ingest_core", dispatch_core)
@@ -304,7 +336,7 @@ def test_pacing_across_cutoff_sends_nothing(world, monkeypatch, kind, minute, ho
     (row,), _, _ = facts(world)
     assert row.error_code == "daily_bars_batch_expired" and not world.calls
     assert row.attempted_at == (None if boundary == "pacing" else stamp)
-    assert elapsed == ([0] if boundary == "direct_commit" else [2])
+    assert elapsed == pytest.approx([0.012 if boundary == "pacing" else 0])
 
 
 def test_presend_network_pause_keeps_original_unattempted_intent(world, monkeypatch):

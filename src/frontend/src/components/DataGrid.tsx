@@ -47,6 +47,8 @@ export interface DataColumn<T> {
   pinned?: 'left' | 'right';
   /** 排序/默认展示用的原始值 */
   value?: (row: T) => string | number | null;
+  /** 渲染依赖原始值以外的数据时，异步更新提交后强制刷新该列的已更新单元格 */
+  refreshOnRowUpdate?: boolean;
   render?: (row: T) => ReactNode;
   tooltip?: (row: T) => string | undefined;
 }
@@ -129,6 +131,13 @@ export function DataGrid<T>({ rows, columns, getRowId, selectedId, onRowClick, o
         rowData={batchUpdates ? initialRows : rows}
         rowBuffer={ROW_BUFFER}
         asyncTransactionWaitMillis={ASYNC_TX_WAIT_MS}
+        onAsyncTransactionsFlushed={({ api, results }) => {
+          const columnIds = columns.filter((column) => column.refreshOnRowUpdate).map((column) => column.key);
+          if (!columnIds.length) return;
+          const rowNodes = [...new Set(results.flatMap((result) => result.update ?? []))]
+            .filter((node) => node.id !== undefined && api.getRowNode(node.id) === node);
+          if (rowNodes.length) api.refreshCells({ rowNodes, columns: columnIds, force: true });
+        }}
         columnDefs={colDefs}
         getRowId={(p: GetRowIdParams<T>) => getRowId(p.data)}
         getRowClass={(p: RowClassParams<T>) => {
