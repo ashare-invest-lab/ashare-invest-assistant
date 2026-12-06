@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
 import { apiGet } from '../../api/client';
 import type { DailyReport } from '../../api/types';
+import { instantKey } from '../../lib/instant';
 import { fmtTime } from '../../lib/format';
 
 interface Observation {
@@ -11,7 +12,7 @@ interface Observation {
 
 export function LateMarketObservation({ report, owner }: { report: DailyReport; owner: string }) {
   const query = useQuery({
-    queryKey: ['late-market-observation', owner, report.date, report.account_id, report.generated_at],
+    queryKey: ['late-market-observation', owner, report.date, report.account_id, instantKey(report.generated_at)],
     queryFn: ({ signal }) => apiGet<Observation | null>(`/daily-reports/${report.date}/late-market-observation`, {
       viewer_id: owner, generated_at: report.generated_at, account_id: report.account_id,
     }, signal),

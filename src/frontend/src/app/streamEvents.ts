@@ -1,7 +1,7 @@
 import { apiGet, clearEtagCache } from '../api/client';
 import { ENUMS } from '../api/enums';
 import { nk, readUnreadNotifications } from '../api/notificationQueries';
-import { compareNotificationTime, isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
+import { isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
 /**
  * 把 §8 SSE 事件落到 TanStack Query 缓存（T-F14）。原则：
  * - 能直接就地更新的（quote 的行情、suggestion 的摘要）先就地改，避免整页重拉；
@@ -13,6 +13,7 @@ import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, Tod
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { compareInstants, instantKey, parseInstant } from '../lib/instant';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
@@ -85,12 +86,26 @@ function quotePatch(value: unknown): QuoteUpdate | null {
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
 function isAtLeastAsNew(incoming: string, current: string | null | undefined): boolean {
-  return !current || zonedQuoteTime(current) === null || compareNotificationTime(incoming, current) >= 0;
+  // quotePatch 已校验传入的 t；合法报价可修复缺失或畸形的缓存时点。
+  if (!current || incoming === current || zonedQuoteTime(current) === null) return true;
+  const nextInstant = parseInstant(incoming);
+  const currentInstant = parseInstant(current);
+  if (nextInstant && currentInstant) return compareInstants(nextInstant, currentInstant) >= 0;
+  const nextAt = quoteTime(incoming);
+  const currentAt = quoteTime(current);
+  return nextAt !== null && currentAt !== null && nextAt >= currentAt;
+}
+
+function sameQuoteTime(current: string | null | undefined, incoming: string): boolean {
+  if (current === incoming) return true;
+  const time = instantKey(incoming);
+  return time !== null && zonedQuoteTime(current) !== null && instantKey(current) === time;
 }
 
 function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
   rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
 ): T[] {
+  const blockTime = instantKey(dataAsOf);
   let changed = false;
   const nextRows = rows.map((row) => {
     const patch = patches?.get(row.security_code);
@@ -99,15 +114,14 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
     if (patch) {
       const { price, change_pct, amount, t } = patch;
       const quote = row.quote;
-      const sameQuote = quote != null && zonedQuoteTime(quote.t) !== null && compareNotificationTime(quote.t, t) === 0
+      const sameQuote = quote != null && sameQuoteTime(quote.t, t)
         && quote.price === price && quote.change_pct === change_pct && quote.amount === amount;
-      const sameAsOf = dataAsOf === undefined || (row.data_as_of != null && zonedQuoteTime(row.data_as_of) !== null
-        && compareNotificationTime(row.data_as_of, dataAsOf) === 0);
-      if (!sameQuote || !sameAsOf) {
+      const timeChanged = blockTime !== null && blockTime !== instantKey(row.data_as_of);
+      if (!sameQuote || timeChanged) {
         next = {
           ...row,
           quote: sameQuote ? quote : { price, change_pct, amount, t },
-          ...(sameAsOf ? {} : { data_as_of: dataAsOf }),
+          ...(timeChanged ? { data_as_of: dataAsOf } : {}),
         };
       }
     }
@@ -170,8 +184,9 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
     }
     case 'quote': {
       const d = e.data as unknown;
-      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of')
-          || typeof d.data_as_of !== 'string' || zonedQuoteTime(d.data_as_of) === null) return;
+      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || typeof d.data_as_of !== 'string') return;
+      const dataAsOf = d.data_as_of;
+      const blockTime = zonedQuoteTime(dataAsOf) === null ? null : instantKey(dataAsOf);
       const updates = d.items.map(quotePatch).filter((q): q is QuoteUpdate => q !== null);
       const byCode = new Map<string, QuotePatch>();
       for (const update of updates) {
@@ -179,15 +194,20 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
       if (!byCode.size) return;
-      updateAggregateQuotes(qc, byCode, d.data_as_of);
+      // 块时点无效时只接收合格的项，不改缓存截至。
+      updateAggregateQuotes(qc, byCode, blockTime === null ? undefined : dataAsOf);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
-          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          const sameTime = blockTime === null || dataAsOf === old.data_as_of || blockTime === instantKey(old.data_as_of);
+          const unchanged = sameTime && sameQuoteTime(old.t, patch.t) && old.name === patch.name
+            && old.price === patch.price && old.change_pct === patch.change_pct && old.amount === patch.amount;
+          const next = unchanged ? old : { ...old, ...patch, data_as_of: sameTime ? old.data_as_of : dataAsOf };
+          const result = freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          return result === old ? undefined : result;
         });
       }
       return;

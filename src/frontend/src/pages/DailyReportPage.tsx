@@ -6,9 +6,10 @@ import { FundFlowObservation } from '../features/daily/FundFlowObservation';
 import { LocalCompare } from '../features/daily/LocalCompare';
 import { LateCloses } from '../features/daily/LateCloses';
 import { LateMarketObservation } from '../features/daily/LateMarketObservation';
+import { instantKey } from '../lib/instant';
 import { IS_MOCK } from '../lib/env';
 import { Alert, Button, Segmented, Select, Tag } from 'antd';
-import { useEffect, useId, useRef } from 'react';
+import { memo, useEffect, useId, useRef } from 'react';
 import { Link, Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useDailyReport, useDailyReportPages, useDailyReports, useMe } from '../api/queries';
 import type { DailyReport, DailyReportStock, TextWithEvidence } from '../api/types';
@@ -224,10 +225,11 @@ export function DailyReportPage() {
   const q = useDailyReport(waiting ? undefined : date, owner);
   const wrongDate = q.data && q.data.date !== date;
   const report = q.isError || wrongDate ? undefined : q.data;
-  const compareKey = owner && report && report.generated_at
+  const version = instantKey(report?.generated_at);
+  const compareKey = owner && report && version
     && (report.account_id === null || (typeof report.account_id === 'string' && report.account_id.trim()))
     && q.isSuccess && !q.isPlaceholderData && !q.isFetching
-    ? JSON.stringify([owner, date, report.account_id, report.generated_at, q.dataUpdatedAt]) : undefined;
+    ? JSON.stringify([owner, date, report.account_id, version, q.dataUpdatedAt]) : undefined;
   return (
     <div className="page-scroll report" data-testid={report ? 'daily-report' : undefined}>
       <div className="detail-head">
@@ -250,6 +252,12 @@ export function DailyReportPage() {
     </div>
   );
 }
+
+// LocalCompare 以 report 引用保存已展开的文件对照。外层 key 隔离归档与刷新，
+// 同一版本内仅在其实际读取的日期、逐股卡片或缺口变化时交付新引用。
+const ArchiveLocalCompare = memo(LocalCompare, (prev, next) =>
+  prev.report.date === next.report.date && prev.report.stocks === next.report.stocks
+  && prev.report.gaps === next.report.gaps);
 
 function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?: string; owner?: string }) {
   const [sp, setSp] = useSearchParams();
@@ -343,7 +351,7 @@ function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?
       </div>
       {compareKey && owner && <LateCloses key={'formal' + compareKey} report={r} owner={owner} />}
       {compareKey && owner && <FundFlowObservation key={'flow' + compareKey} report={r} owner={owner} />}
-      {compareKey && <LocalCompare key={compareKey} report={r} />}
+      {compareKey && <ArchiveLocalCompare key={compareKey} report={r} />}
       {shown.length ? (
         <div className="stock-grid">{shown.map((s) => <StockCard key={s.security_code} s={s} r={r} noActiveInstances={noActiveInstances} />)}</div>
       ) : <div data-testid="report-empty"><EmptyState title={r.stocks.length ? '没有符合筛选条件的证券' : '本期没有持仓或自选证券'} description="可调整日期或筛选条件查看已有内容；空列表不代表数据齐全。" /></div>}

@@ -11,7 +11,8 @@ import { advance, fakeClock } from '../test/timing';
 import { streamRetryDelay, startEventStream } from '../lib/eventStream';
 import { createStreamConsumer, parseStreamMessage } from '../app/streamEvents';
 import { StreamPollingContext, streamConfig } from '../app/streamContext';
-import { useUnreadCount, UNREAD_POLL_MS } from '../api/queries';
+import { useTerminal, useUnreadCount, UNREAD_POLL_MS } from '../api/queries';
+import { useBarsOf } from '../api/marketQueries';
 import { ENUMS } from '../api/enums';
 import { latestNotifications, notificationRefRoute, notificationVersion, projectNotification } from '../lib/notifications';
 import { exampleNotificationVersion, exampleOfflineNotification } from '../mocks/notificationStreamFixtures';
@@ -161,4 +162,151 @@ it('T-A32 signal/null引用只显示类型与at，不显示id/不拼按时点定
   const router = createMemoryRouter(routes, { initialEntries: ['/notifications'] }); render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={router} /></AppProviders>);
   const refs = await screen.findByTestId(`nc-refs-${n.id}`); expect(refs).toHaveTextContent('signal'); expect(refs).toHaveTextContent('10:50'); expect(refs).not.toHaveTextContent(ref.id);
   const links = within(refs).getAllByRole('link'); expect(links).toHaveLength(1); expect(links[0]).toHaveAttribute('href', '/signals'); expect(refs.innerHTML).not.toContain('since=');
+});
+
+const quoteUtc = '2026-11-06T18:04:05.123456Z';
+const quoteOffset = '2026-11-07T02:04:05.123456+08:00';
+const quoteRevision = '2026-11-06T18:04:05.123457Z';
+function quoteCaches(initialTime = quoteUtc) {
+  const qc = makeQueryClient(true);
+  const code = '999991.SH';
+  const quote = { price: '10.00', change_pct: '0', amount: '100', t: initialTime };
+  const item = { ...quote, security_code: code, name: '合成行情' };
+  const row = { security_code: code, quote, data_status: 'fresh', data_as_of: quoteUtc };
+  const terminal = ['terminal', 'all'];
+  const today = ['today'];
+  const stock = ['quotes', code];
+  qc.setQueryData(terminal, { rows: [row] });
+  qc.setQueryData(today, { focus: { items: [row] } });
+  qc.setQueryData(stock, { ...item, data_status: 'fresh', data_as_of: quoteUtc });
+  const consume = createStreamConsumer(qc, () => undefined);
+  const send = (data_as_of: string | null | undefined, items: unknown[] = [item]) => consume({
+    event: 'quote', id: null, data: JSON.stringify({ items, data_as_of }),
+  });
+  const current = () => [
+    qc.getQueryData<{ rows: typeof row[] }>(terminal)!.rows[0],
+    qc.getQueryData<{ focus: { items: typeof row[] } }>(today)!.focus.items[0],
+    qc.getQueryData<typeof item & { data_as_of: string }>(stock)!,
+  ] as const;
+  return { qc, current, send, item };
+}
+
+it('T-M1206-TZ-01 FE4 等价块时点保留终端、今日与个股缓存对象', () => {
+  const { qc, send, current, item } = quoteCaches();
+  const before = current();
+  const notify = vi.fn();
+  const unsubscribe = qc.getQueryCache().subscribe(notify);
+  try {
+    send(quoteOffset);
+    send(quoteOffset, [{ ...item, t: quoteOffset }]);
+    current().forEach((entry, i) => expect(entry).toBe(before[i]));
+    expect(notify).not.toHaveBeenCalled();
+  } finally { unsubscribe(); }
+});
+
+it('T-M1206-TZ-01 FE4 微秒修订被识别，旧项晚到和空集合保留缓存', () => {
+  const { send, current, item } = quoteCaches();
+  send(quoteRevision);
+  const after = current();
+  after.forEach(row => expect(row.data_as_of).toBe(quoteRevision));
+  send(quoteRevision, [{ ...item, price: '11.11', t: '2026-11-07T02:04:05.123455+08:00' }]);
+  send(quoteUtc, []);
+  send(quoteRevision, [{}, null]);
+  current().forEach((entry, i) => expect(entry).toBe(after[i]));
+  send(quoteOffset, [{ ...item, price: '11.12' }]);
+  expect(current()[0].quote.price).toBe('11.12');
+});
+
+it.each(['bad-time', '2026-11-06T18:04:05.123456', '2026-11-06T18:04:06z'])(
+  'T-M1206-TZ-01 FE4 畸形块时点 %s 保留原时点，价格继续更新', value => {
+    const { send, current, item } = quoteCaches();
+    send(value, [{ ...item, price: '77.77' }]);
+    const [terminal, today, stock] = current();
+    expect([terminal.quote.price, today.quote.price, stock.price]).toEqual(Array(3).fill('77.77'));
+    current().forEach(row => expect(row.data_as_of).toBe(quoteUtc));
+  },
+);
+
+it('T-M1206-TZ-01 FE4 缺块时间、非字符串块时间和缺项级 t 仍按原有入口拒收', () => {
+  const { send, current, item } = quoteCaches();
+  const before = current();
+  send(null, [{ ...item, price: '11.00' }]);
+  send(undefined, [{ ...item, price: '11.00' }]);
+  send(quoteRevision, [{ ...item, price: '12.00', t: undefined }]);
+  current().forEach((row, i) => expect(row).toBe(before[i]));
+});
+
+it.each([
+  [quoteUtc, quoteOffset, true],
+  [quoteOffset, '2026-11-06T18:04:05.123455Z', false],
+  [quoteUtc, '2026-11-04T18:04:05', false],
+  ['2026-11-04T18:04:05', quoteUtc, true],
+  [quoteUtc, '!bad-time', false],
+  ['bad-time', quoteUtc, true],
+  [quoteUtc, 'bad-time', false],
+] as const)('T-M1206-TZ-01 FE4 缓存 %s 遇到项级 %s 时价格更新为 %s', (cached, incoming, accepted) => {
+  const { send, current, item } = quoteCaches(cached);
+  send(quoteRevision, [{ ...item, t: incoming, price: '11.00' }]);
+  const [terminal, today, stock] = current();
+  for (const row of [terminal.quote, today.quote, stock]) {
+    expect(row.price).toBe(accepted ? '11.00' : item.price);
+    expect(row.t).toBe(accepted ? incoming : cached);
+  }
+});
+
+it('T-M1206-TZ-01 FE4 即使块时点等价，个股仍可从本地计龄过期恢复', () => {
+  const { qc, send, current, item } = quoteCaches();
+  const key = ['quotes', item.security_code];
+  qc.setQueryData(['terminal', 'all'], { rows: [], server_time: quoteUtc, stale_threshold_s: 30,
+    session: 'morning', trade_date: '2026-11-07' });
+  qc.setQueryData(key, { ...current()[2], data_status: 'stale', quoteStaleByAge: true });
+  send(quoteOffset);
+  expect(current()[2]).toMatchObject({ data_as_of: quoteUtc, data_status: 'fresh' });
+  expect(current()[2]).not.toHaveProperty('quoteStaleByAge');
+});
+
+it('T-M1206-TZ-01 FE4 混合偏移的 200/304 会话头、断流轮询与个股分时刷新', async () => {
+  fakeClock();
+  const qc = makeQueryClient(true);
+  const code = '999991.SH';
+  const deadline = '2026-11-07T02:05:00+08:00';
+  const checked = '2026-11-06T18:05:01Z';
+  const headers = { ETag: 'W/"synthetic"', 'X-Terminal-Session-Until': deadline };
+  const terminal = vi.fn(({ request }: { request: Request }) => {
+    if (request.headers.get('If-None-Match') === headers.ETag) {
+      return new HttpResponse(null, { status: 304, headers: { ...headers,
+        'X-Terminal-Session-Until': '2026-11-06T18:06:00Z', 'X-Terminal-Session-Checked-At': checked } });
+    }
+    return HttpResponse.json({ account_id: null, trade_date: '2026-11-06',
+      session: 'closed', server_time: quoteOffset, rows: [] }, { headers });
+  });
+  let version = 1;
+  const bars = vi.fn(() => HttpResponse.json({ items: [], freq: '1m', adjust: 'none',
+    adjust_as_of: null, security_code: code, data_as_of: version === 1 ? quoteUtc : quoteRevision }));
+  server.use(http.get('/api/v1/terminal', terminal), http.get(`/api/v1/securities/${code}/bars`, bars));
+  let polling = false;
+  const view = renderHook(() => ({ terminal: useTerminal('all'), minute: useBarsOf(code, '1m', 240) }), {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>
+      <StreamPollingContext.Provider value={polling}>{children}</StreamPollingContext.Provider>
+    </QueryClientProvider>,
+  });
+  await waitFor(() => expect(view.result.current.minute.data?.data_as_of).toBe(quoteUtc));
+  expect(view.result.current.terminal.data?.server_time).toBe(quoteOffset);
+  const consume = createStreamConsumer(qc);
+  act(() => consume({ event: 'heartbeat', id: null, data: JSON.stringify({ at: '2026-11-06T18:05:00Z' }) }));
+  await waitFor(() => expect(view.result.current.terminal.data?.server_time).toBe(checked));
+  expect(terminal).toHaveBeenCalledTimes(2);
+  act(() => consume({ event: 'heartbeat', id: null, data: JSON.stringify({ at: '2026-11-07T02:06:00+08:00' }) }));
+  await waitFor(() => expect(terminal).toHaveBeenCalledTimes(3));
+  polling = true;
+  view.rerender();
+  version++;
+  await advance(15_000);
+  expect(terminal).toHaveBeenCalledTimes(3);
+  expect(bars).toHaveBeenCalledOnce();
+  await advance(45_000);
+  expect(terminal).toHaveBeenCalledTimes(4);
+  await waitFor(() => expect(view.result.current.minute.data?.data_as_of).toBe(quoteRevision));
+  view.unmount();
+  qc.clear();
 });

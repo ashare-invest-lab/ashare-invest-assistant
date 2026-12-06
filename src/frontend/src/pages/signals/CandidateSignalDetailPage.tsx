@@ -19,6 +19,7 @@ import { StrategyTrackingStats } from '../../components/TrackingStats';
 import { CursorPager } from '../../components/CursorPager';
 import { DIMENSION, HORIZON, REASON_CODE, RULE_ROLE, SIGNAL_STATE } from '../../i18n/labels';
 import { causeText } from '../../i18n/signalLabels';
+import { compareInstants, parseInstant } from '../../lib/instant';
 import { fmtTime } from '../../lib/format';
 import { canDraft, isTerminal } from '../../lib/signals';
 import { LifecycleBadge } from './LifecycleBadge';
@@ -155,7 +156,9 @@ function Reasons({ cs }: { cs: CandidateSignal }) {
   const [note, setNote] = useState('');
   const items = q.data?.items ?? [];
   const order = { active: 0, released: 1, obsolete: 2 } as const;
-  const sorted = [...items].sort((a, b) => (labelOf(order, a.status) ?? 3) - (labelOf(order, b.status) ?? 3) || b.detected_at.localeCompare(a.detected_at));
+  const sorted = [...items].sort((a, b) =>
+    (labelOf(order, a.status) ?? 3) - (labelOf(order, b.status) ?? 3)
+    || compareInstants(parseInstant(b.detected_at), parseInstant(a.detected_at)));
   const open = (r: NonExecutableReason) => {
     release.reset();
     setNote('');

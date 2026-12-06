@@ -1,5 +1,6 @@
 import { Button } from 'antd';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useEffectEvent, useId, useState } from 'react';
+import { instantKey } from '../../lib/instant';
 import { apiGet } from '../../api/client';
 import type { DailyReport } from '../../api/types';
 import { fmtPrice, fmtTime } from '../../lib/format';
@@ -42,15 +43,18 @@ function Prices({ report, owner, targets }: {
   report: DailyReport; owner: string; targets: DailyReport['stocks'];
 }) {
   const [result, setResult] = useState<Result | 'error'>();
+  const { date: reportDate, account_id } = report;
+  const version = instantKey(report.generated_at);
+  const generatedAt = useEffectEvent(() => report.generated_at);
   useEffect(() => {
     const controller = new AbortController();
-    apiGet<Result>(`/daily-reports/${report.date}/late-closes`, {
-      viewer_id: owner, generated_at: report.generated_at, account_id: report.account_id,
+    apiGet<Result>(`/daily-reports/${reportDate}/late-closes`, {
+      viewer_id: owner, generated_at: generatedAt(), account_id,
     }, controller.signal).then(data => {
       if (!controller.signal.aborted) setResult(data);
     }).catch(() => { if (!controller.signal.aborted) setResult('error'); });
     return () => controller.abort();
-  }, [report, owner]);
+  }, [owner, reportDate, account_id, report.stocks, version]);
   if (!result) return <p role="status">正在核对定稿后收到的正式日线…</p>;
   if (result === 'error') return <p role="alert">无法核对本期日报，请刷新页面后重试。</p>;
   const byCode = new Map(result.items.map(item => [item.security_code, item]));

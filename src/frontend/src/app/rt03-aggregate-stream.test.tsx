@@ -159,7 +159,6 @@ it('rt03 坏、缺、无时区 t 及空帧保留聚合与个股原缓存', () =>
   const before = [...aggregateKeys, quoteKey].map(key => qc.getQueryState(key));
   const valid = item(codes[0], '8.00', tradeDate + 'T11:29:45+08:00');
   const frames = [
-    [valid, '坏帧时间'],
     [{ ...valid, t: 'invalid' }, valid.t],
     [{ ...valid, t: '2026-11-02T11:29:61+08:00' }, valid.t],
     [{ ...valid, t: '2026-11-02T11:29:45' }, valid.t],
@@ -174,6 +173,12 @@ it('rt03 坏、缺、无时区 t 及空帧保留聚合与个股原缓存', () =>
   }
   consume(message('heartbeat', { at: '2026-11-02T23:00:00' }));
   expect([...aggregateKeys, quoteKey].map(key => qc.getQueryState(key))).toEqual(before);
+
+  consume(message('quote', { items: [valid], data_as_of: '坏帧时间' }, '7'));
+  for (const rows of rowsIn(qc)) {
+    expect(rows![0]).toMatchObject({ quote: freshQuote(valid), data_as_of: baseTime });
+  }
+  expect(qc.getQueryData(quoteKey)).toMatchObject({ ...freshQuote(valid), data_as_of: baseTime });
 });
 
 it.each(['closing_snapshot_at', 'formal_close_at'] as const)('rt03 等瞬时保留 %s，同 t 改价不借证', evidence => {
