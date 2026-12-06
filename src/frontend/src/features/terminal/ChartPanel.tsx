@@ -14,9 +14,14 @@ import { IntradayChart } from '../../components/charts/IntradayChart';
 import type { ChartMarker } from '../../components/charts/chartBase';
 import { SIGNAL_KIND } from '../../i18n/labels';
 import { bjToChartTime, fmtAmount, fmtClock, fmtPrice, pctClass, signed } from '../../lib/format';
+import { parseInstant } from '../../lib/instant';
 import { dayMinutes } from '../../lib/market';
 import { quoteClockText } from '../../lib/quoteDisplay';
 import { AFTER_HOURS_QUOTE, DAILY_CLOSE_PENDING, terminalQuoteDisplay } from './terminalQuoteDisplay';
+
+const beijingDate = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
 
 function min1EmptyText(gap?: Gap): string {
   switch (gap?.reason) {
@@ -45,7 +50,10 @@ export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null,
   const cs = useCandidateSignals(code);
 
   const klineMarkers = useMemo<ChartMarker[]>(
-    () => markerSignals(cs.data?.items ?? []).map((c) => ({ time: c.created_at.slice(0, 10) as Time, action: c.proposed_action, label: c.strategy_name.slice(0, 2) })),
+    () => markerSignals(cs.data?.items ?? []).flatMap(c => {
+      const at = parseInstant(c.created_at);
+      return at ? [{ time: beijingDate.format(at.milliseconds) as Time, action: c.proposed_action, label: c.strategy_name.slice(0, 2) }] : [];
+    }),
     [cs.data],
   );
   // 默认窗口在开盘前可返回上一交易日。时间轴和盘中标记均跟随分钟线交易日。

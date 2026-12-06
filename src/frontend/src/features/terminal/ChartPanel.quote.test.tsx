@@ -6,9 +6,12 @@ import type { TerminalResponse, TerminalRow } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { server } from '../../mocks/server';
+import { qk } from '../../api/queries';
+import type { ChartMarker } from '../../components/charts/chartBase';
 import { ChartPanel } from './ChartPanel';
 
-vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div>日 K 图</div> }));
+vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: ({ markers }: { markers: ChartMarker[] }) =>
+  <div data-testid="日线标记" data-days={JSON.stringify(markers.map(m => m.time))}>日 K 图</div> }));
 vi.mock('../../components/charts/IntradayChart', () => ({ IntradayChart: () => <div>分时图</div> }));
 
 const code = '999991.SH';
@@ -91,4 +94,48 @@ it.each(cases)('图表价头独立验证：$title', async ({ t, clock, session, 
   } else {
     expect(head.getByTitle(businessTime)).toBeInTheDocument();
   }
+});
+
+async function markerDays(times: (string | undefined)[]) {
+  const client = makeQueryClient(true);
+  client.setQueryData(qk.candidateSignals(code), { items: times.map(created_at => ({
+    state: 'open', strategy_name: '合成', proposed_action: 'buy', created_at,
+  })) });
+  server.use(http.get(`/api/v1/securities/${code}/bars`, ({ request }) => HttpResponse.json({
+    security_code: code, items: [], gaps: [], data_status: 'fresh', adjust: 'qfq',
+    freq: new URL(request.url).searchParams.get('freq'), data_as_of: null,
+  })));
+  const row: TerminalRow = {
+    security_code: code, name: '合成标记', security_type: 'stock', in_watchlist: true, focus: false, quote: null,
+    holding: null, suggestion: null, active_reason_count: 0, max_risk_level: null,
+    data_status: 'unavailable', data_as_of: null,
+  };
+  render(<AppProviders client={client}><MemoryRouter>
+    <ChartPanel row={row} suggestion={undefined} />
+  </MemoryRouter></AppProviders>);
+  const chart = await screen.findByTestId('日线标记');
+  return JSON.parse(chart.getAttribute('data-days')!);
+}
+
+it.each([
+  ['America/Denver', 11], ['Asia/Shanghai', 2],
+] as const)('T-M1206-TZ-01 FE1 %s 浏览器按北京自然日标记', async (zone, localHour) => {
+  vi.stubEnv('TZ', zone);
+  try {
+    const utc = '2026-11-06T18:04:05.123456Z';
+    expect(new Date(utc).getHours()).toBe(localHour);
+    expect(await markerDays([utc, '2026-11-07T02:04:05.123456+08:00',
+      '2026-11-06T15:59:59.999999Z', '2026-11-06T16:00:00Z',
+      '2026-12-31T23:59:59.999999+08:00', '2026-12-31T16:00:00Z',
+      'bad-time', '2026-11-06T18:04:05.123456',
+    ])).toEqual(['2026-11-07', '2026-11-07', '2026-11-06', '2026-11-07', '2026-12-31', '2027-01-01']);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('T-M1206-TZ-01 FE1 缺 created_at 时跳过标记', async () => {
+  expect(await markerDays([undefined])).toEqual([]);
+});
+
+it('T-M1206-TZ-01 FE1 空候选集没有标记', async () => {
+  expect(await markerDays([])).toEqual([]);
 });

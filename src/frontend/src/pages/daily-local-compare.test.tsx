@@ -273,3 +273,94 @@ it('替换文件、切换用户、账户和同日刷新时，迟到文件都不�
   await old();
   expect(within(region()).queryByRole('table')).toBeNull();
 });
+
+it('T-M1206-TZ-01 FE3 等价归档保持四处挂载与请求，微秒修订、账户、查看者各自隔离', async () => {
+  const utc = '2026-11-06T18:04:05.123456Z';
+  const offset = '2026-11-07T02:04:05.123456+08:00';
+  const revised = '2026-11-07T02:04:05.123457+08:00';
+  const endpoints = ['late-market-observation', 'late-closes', 'fund-flow-observation'] as const;
+  const requests = endpoints.map(() => vi.fn());
+  const code = '999991.SH';
+  server.use(...endpoints.map((path, i) => http.get('/api/v1/daily-reports/:date/' + path, ({ request }) => {
+    const params = new URL(request.url).searchParams;
+    requests[i](params.get('generated_at'), params.get('account_id'), params.get('viewer_id'));
+    if (path === 'late-market-observation') return HttpResponse.json(null);
+    if (path === 'late-closes') return HttpResponse.json({ licence_available: true, checked_at: utc, items: [] });
+    return HttpResponse.json({ security_code: code, status: 'no_receipt' });
+  })));
+  const { client, snapshot } = await mount({ generated_at: utc });
+  const key = [...qk.dailyReport(date), user.id];
+  // 独立控制真实刷新时钟，避免更新发生在同一毫秒掩盖挂载错误。
+  const updatedAt = client.getQueryState(key)!.dataUpdatedAt;
+  const update = async (generated_at: string, account_id: string | null) => {
+    // 等 React Query 排定的通知提交到组件。
+    await act(async () => {
+      client.setQueryData(key, { ...snapshot, account_id, generated_at }, { updatedAt });
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+  };
+  const expand = async () => {
+    fireEvent.click(await screen.findByText(open));
+    fireEvent.click(screen.getByRole('button', { name: '查看定稿后正式收盘价' }));
+    fireEvent.click(screen.getByRole('button', { name: '查看个股资金流原件' }));
+    await screen.findByText('本股本期尚无同许可的资金流原件。');
+    await screen.findByText('尚未查到定稿后首次可见的当日正式收盘价。');
+  };
+  await expand();
+  const local = region();
+  const marketQuery = () => client.getQueryCache().find({ queryKey: ['late-market-observation'], exact: false, type: 'active' });
+  const market = marketQuery();
+  expect(market).toBeDefined();
+  const closeButton = screen.getByRole('button', { name: '收起定稿后正式收盘价' });
+  const flow = screen.getByRole('region', { name: '个股资金流原件' });
+  await update(offset, null);
+  expect(region()).toBe(local);
+  expect(screen.getByRole('button', { name: '收起定稿后正式收盘价' })).toBe(closeButton);
+  expect(screen.getByRole('region', { name: '个股资金流原件' })).toBe(flow);
+  expect(marketQuery()).toBe(market);
+  requests.forEach(read => expect(read.mock.calls).toEqual([[utc, null, user.id]]));
+
+  // 同归档只改目标证券，固定缓存更新时间，使刷新只能来自组件的证券依赖。
+  act(() => {
+    client.setQueryData(key, { ...snapshot, generated_at: offset,
+      stocks: [...snapshot.stocks, stock('999992.SH')] }, { updatedAt });
+  });
+  await screen.findByText(open);
+  await waitFor(() => requests.slice(1).forEach(read =>
+    expect(read.mock.calls).toEqual([[utc, null, user.id], [offset, null, user.id]])));
+  expect(requests[0]).toHaveBeenCalledOnce();
+  expect(marketQuery()).toBe(market);
+
+  await update(revised, null);
+  await expand();
+  await update(revised, 'synthetic-account');
+  await expand();
+  const other = 'synthetic-viewer';
+  act(() => {
+    client.setQueryData([...qk.dailyReport(date), other], { ...snapshot, generated_at: revised, account_id: 'synthetic-account' });
+    client.setQueryData(qk.me, { ...user, id: other });
+  });
+  await expand();
+  requests.forEach((read, i) => expect(read.mock.calls).toEqual([
+    [utc, null, user.id], ...(i === 0 ? [] : [[offset, null, user.id]]), [revised, null, user.id], [revised, 'synthetic-account', user.id],
+    [revised, 'synthetic-account', other],
+  ]));
+
+  const otherKey = [...qk.dailyReport(date), other];
+  act(() => { client.setQueryData(otherKey, client.getQueryData(otherKey), {
+    updatedAt: client.getQueryState(otherKey)!.dataUpdatedAt + 1,
+  }); });
+  await screen.findByText(open);
+  expect(screen.queryByRole('region', { name: '本机参考价对照' })).toBeNull();
+});
+
+it.each(['bad-time', '2026-11-06T18:04:05.123456', null])(
+  'T-M1206-TZ-01 FE3 无法识别的归档时间 %s 不开启对照或附属请求', async generated_at => {
+    const read = vi.fn(() => HttpResponse.json(null));
+    server.use(http.get('/api/v1/daily-reports/:date/late-market-observation', read));
+    await mount({ generated_at });
+    expect(screen.queryByText(open)).toBeNull();
+    expect(screen.queryByRole('button', { name: /查看定稿后正式收盘价|查看个股资金流原件/ })).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  },
+);

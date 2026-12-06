@@ -1,5 +1,6 @@
 import { Button } from 'antd';
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useEffectEvent, useId, useState } from 'react';
+import { instantKey } from '../../lib/instant';
 import { apiGet } from '../../api/client';
 import type { DailyReport } from '../../api/types';
 import { fmtTime } from '../../lib/format';
@@ -41,14 +42,17 @@ export function FundFlowObservation({ report, owner }: { report: DailyReport; ow
 function Window({ report, owner, code }: { report: DailyReport; owner: string; code: string }) {
   const [result, setResult] = useState<Result | 'error'>();
   const [date, setDate] = useState(report.date);
+  const { date: reportDate, account_id } = report;
+  const version = instantKey(report.generated_at);
+  const generatedAt = useEffectEvent(() => report.generated_at);
   useEffect(() => {
     const ctrl = new AbortController();
-    apiGet<Result>(`/daily-reports/${report.date}/fund-flow-observation`, {
-      code, viewer_id: owner, generated_at: report.generated_at, account_id: report.account_id,
+    apiGet<Result>(`/daily-reports/${reportDate}/fund-flow-observation`, {
+      code, viewer_id: owner, generated_at: generatedAt(), account_id,
     }, ctrl.signal).then(r => { if (!ctrl.signal.aborted) setResult(r); })
       .catch(() => { if (!ctrl.signal.aborted) setResult('error'); });
     return () => ctrl.abort();
-  }, [owner, report, code]);
+  }, [owner, reportDate, account_id, report.stocks, version, code]);
   if (!result) return <p role="status">正在读取已收原件…</p>;
   if (result === 'error' || result.security_code !== code) return <p role="alert">无法核对本期资金流原件，请刷新重试。</p>;
   if (result.status !== 'received') return <p>{empty[result.status]}</p>;
