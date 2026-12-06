@@ -7,8 +7,8 @@ import datetime as dt
 import os
 import socket
 from argparse import Namespace
-from functools import partial
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -34,6 +34,7 @@ from app.db.tables.market import daily_bars, quotes_snapshot, securities
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.users import users
 from app.schemas.enums import DataStatus, GapReason, MarketSession
+from tests.backend.pg_drop_support import drop_database
 
 NOW = dt.datetime(2026, 11, 13, 2, tzinfo=dt.UTC)  # 10:00 Beijing
 CLOCK = MarketClock(trade_date=NOW.date(), session=MarketSession.MORNING)
@@ -46,14 +47,14 @@ STOCK = "999993.SH"
 def pg_engine(repo_root: Path) -> Iterator[Engine]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     url = make_url(dsn)
     name = f"gbe_gap_582_{uuid4().hex}"
     admin_dsn = url.set(drivername="postgresql").render_as_string(hide_password=False)
     try:
         admin = psycopg.connect(admin_dsn, autocommit=True, connect_timeout=5)
     except psycopg.OperationalError:
-        pytest.skip("AIA_TEST_DATABASE_URL 指向的隔离 PG 连不上")
+        pytest.fail("AIA_TEST_DATABASE_URL 指向的隔离 PG 连不上", pytrace=False)
 
     test_url = url.set(drivername="postgresql+psycopg", database=name)
     engine = create_engine(test_url, connect_args={"connect_timeout": 5})
@@ -69,7 +70,7 @@ def pg_engine(repo_root: Path) -> Iterator[Engine]:
             yield engine
         finally:
             engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            drop_database(admin, name)
 
 
 def seed_owner(conn: Connection, *, expires_on: dt.date | None = None) -> tuple[UUID, UUID]:

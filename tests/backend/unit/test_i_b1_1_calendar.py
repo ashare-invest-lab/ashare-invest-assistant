@@ -45,7 +45,7 @@ NOW2 = dt.datetime(2026, 12, 2, 19, 0, tzinfo=dt.UTC)
 def engine():
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     url = make_url(dsn).set(drivername="postgresql+psycopg")
     eng = create_engine(url, hide_parameters=True, connect_args={"connect_timeout": 3})
     try:
@@ -53,7 +53,7 @@ def engine():
             with eng.connect():
                 pass
         except OperationalError:
-            pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL")
+            pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL", pytrace=False)
         yield eng
     finally:
         with eng.begin() as conn:

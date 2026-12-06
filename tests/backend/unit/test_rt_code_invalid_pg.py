@@ -44,7 +44,7 @@ NOW = QUOTE_TS + dt.timedelta(minutes=1)
 def pg_engine(repo_root: Path) -> Iterator[Engine]:
     pg_url = os.environ.get("AIA_TEST_DATABASE_URL")
     if not pg_url:
-        pytest.skip("需要 AIA_TEST_DATABASE_URL 指向隔离 PostgreSQL")
+        pytest.fail("需要 AIA_TEST_DATABASE_URL 指向隔离 PostgreSQL", pytrace=False)
 
     alembic = Config(cmd_opts=SimpleNamespace(x=[f"url={pg_url}"]))
     alembic.set_main_option("script_location", str(repo_root / "src" / "backend" / "migrations"))
