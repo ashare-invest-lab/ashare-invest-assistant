@@ -2,11 +2,18 @@
 
 import datetime as dt
 from decimal import Decimal
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+from app.api.v1 import quotes as quote_routes
+from app.auth import deps
+from app.marketdata import realtime_publish
+from app.marketdata.quotes_read import read_quotes
 from app.marketdata.realtime_publish import build_quote_data
+from app.workers import jobs
 
 from tests.backend.unit import test_tb210_market_overview as cards
 from tests.backend.unit import test_tt114_realtime_read_chain as realtime
@@ -114,3 +121,126 @@ def test_rt01_revision_after_query_time_invisible(quotes: Any) -> None:
     assert get_item(quotes)["change_pct"] == "1.386"
     quotes.state.now += dt.timedelta(seconds=1)
     assert get_item(quotes)["change_pct"] == "2.50"
+
+
+@pytest.mark.parametrize("query_tz", [dt.UTC, cards.BEIJING], ids=["query-z", "query-plus08"])
+@pytest.mark.parametrize("snapshot_tz", [dt.UTC, cards.BEIJING], ids=["rows-z", "rows-plus08"])
+@pytest.mark.parametrize(
+    ("seconds_after", "visible_pcts"),
+    [(0, ["1.386"]), (1, ["1.386", "2.50"])],
+    ids=["before-revision", "at-revision"],
+)
+def test_rt01_timezone_and_revision_order_preserve_visible_change_pct(
+    quotes: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    query_tz: dt.tzinfo,
+    snapshot_tz: dt.tzinfo,
+    seconds_after: int,
+    visible_pcts: list[str],
+) -> None:
+    observed_utc = dt.datetime.combine(cards.DAY, dt.time(2), dt.UTC)
+    at = (observed_utc + dt.timedelta(seconds=seconds_after)).astimezone(query_tz)
+    observed = observed_utc.astimezone(snapshot_tz)
+    original = realtime.snapshot(
+        ts=observed, fetched_at=observed, revision=1, pct_change=Decimal("1.386")
+    )
+    revised = realtime.snapshot(
+        ts=observed,
+        fetched_at=observed + dt.timedelta(seconds=1),
+        revision=2,
+        pct_change=Decimal("2.50"),
+        batch_id=cards.BATCH_ID,
+    )
+    quotes.state.now = at
+    quotes.state.latest_close_date = cards.DAY - dt.timedelta(days=1)
+    # HTTP 默认时钟返回 UTC，显式注入读取时点以覆盖 +08:00 入参。
+    monkeypatch.setattr(quote_routes, "read_quotes", partial(read_quotes, as_of=at))
+    for rows in ([original, revised], [revised, original]):
+        quotes.state.snapshots = rows
+        assert get_item(quotes)["change_pct"] == visible_pcts[-1]
+
+    conn = cards.Connection(
+        licence=realtime.LICENCE,
+        stocks=[cards.security("999992.SZ", "SZ")],
+        indices=[cards.row(code=CODE, name="虚构指数")],
+        quotes=[
+            cards.quote(
+                row.code,
+                row.source_licence_id,
+                pct=str(row.pct_change),
+                ts=row.ts,
+                fetched_at=row.fetched_at,
+                batch_id=row.batch_id,
+            )
+            for row in (revised, original)
+        ],
+    )
+    execute = Mock(wraps=conn.execute)
+    monkeypatch.setattr(conn, "execute", execute)
+    assert cards.overview(conn, at).indices[0].change_pct == visible_pcts[-1]
+    # 概览夹具自行按 fetched_at 选批，另外核对实际查询的排序、条数和时点上限。
+    snapshot_queries = [
+        call.args[0].compile()
+        for call in execute.call_args_list
+        if "FROM market.quotes_snapshot" in str(call.args[0])
+    ]
+    batch_queries = [
+        query
+        for query in snapshot_queries
+        if str(query).startswith("SELECT market.quotes_snapshot.batch_id")
+    ]
+    assert len(batch_queries) == 1
+    batch_query = batch_queries[0]
+    batch_sql = str(batch_query)
+    order_by = batch_sql.rpartition("ORDER BY ")[2]
+    assert order_by.startswith("market.quotes_snapshot.fetched_at DESC")
+    limit = batch_sql.splitlines()[-1].strip()
+    assert limit.startswith("LIMIT :")
+    assert batch_query.params[limit.removeprefix("LIMIT :")] == 1
+    for query in snapshot_queries:
+        sql = str(query)
+        assert "market.quotes_snapshot.ts <= " in sql
+        assert "market.quotes_snapshot.fetched_at <= " in sql
+
+    publish = Mock(return_value=True)
+    monkeypatch.setattr(realtime_publish, "publish", publish)
+    monkeypatch.setattr(jobs, "_redis", Mock(return_value=Mock(spec=["close"])))
+    engine = quotes.client.app.dependency_overrides[deps.get_engine]()
+    for row in (original, revised):
+        # 每次提供一个提交批次和推送查询的列别名，沿用夹具执行 SQL 时点过滤。
+        quotes.state.snapshots = [
+            SimpleNamespace(
+                **vars(row), security_code=row.code, t=row.ts, change_pct=row.pct_change,
+            )
+        ]
+        realtime_publish.publish_committed_batch(
+            engine,
+            SimpleNamespace(redis_url=True),
+            owner=realtime.OWNER,
+            batch_id=row.batch_id,
+            codes=(CODE,),
+            clock=lambda: at,
+        )
+    assert [
+        item["change_pct"]
+        for call in publish.call_args_list
+        for item in call.args[3]["items"]
+    ] == visible_pcts
+
+
+def test_rt01_empty_quotes_are_unavailable_and_not_publishable(quotes: SimpleNamespace) -> None:
+    quotes.state.bars = []
+    quotes.state.snapshots = []
+
+    item = get_item(quotes)
+
+    assert item["data_status"] == "unavailable"
+    assert item["price"] is None
+    assert item["change_pct"] is None
+    assert item["t"] is None
+    assert [gap["reason"] for gap in item["gaps"]] == ["no_source"]
+    assert build_quote_data(SimpleNamespace(items=[SimpleNamespace(**item)])) is None
+
+
+def test_rt01_build_quote_data_returns_none_for_empty_items() -> None:
+    assert build_quote_data(SimpleNamespace(items=[])) is None
