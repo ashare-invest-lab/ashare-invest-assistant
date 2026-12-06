@@ -7,6 +7,8 @@ import { DataStatusTag, EmptyState, ErrorBox, Loading } from '../../components/c
 import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
+import { ReviewJudgementFields } from './ReviewJudgementFields';
+import { emptyJudgement, normalizeJudgements } from './reviewJudgement';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 
 const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
@@ -29,6 +31,7 @@ function Reviews({ owner }: { owner: string }) {
   const create = useCreateReview();
   const [subject, setSubject] = useState(emptySubject);
   const [picks, setPicks] = useState<TradePick[]>([]);
+  const [judgement, setJudgement] = useState(emptyJudgement);
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,
@@ -38,6 +41,7 @@ function Reviews({ owner }: { owner: string }) {
     setCreating(!creating);
     setSubject(emptySubject);
     setPicks([]);
+    setJudgement(emptyJudgement);
     trades.reset();
     setFormError('');
     create.reset();
@@ -62,7 +66,7 @@ function Reviews({ owner }: { owner: string }) {
     const body: ReviewCreate = {
       plan_id: planId || null, security_code: code || null, period_start: start, period_end: end,
       plan_version_ids: [], trade_ids: trades.ids, lessons: trim(String(form.get('lessons') ?? '')) || null,
-      tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: [],
+      tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: normalizeJudgements([judgement]),
     };
     create.mutate(body, { onSuccess: (review) => navigate(`/reviews/${review.id}`) });
   };
@@ -84,6 +88,11 @@ function Reviews({ owner }: { owner: string }) {
             {trades.field}
             <label>复盘笔记<textarea name="lessons" rows={3} /></label>
             <label>标签<input name="tags" placeholder="用逗号分隔，如 执行纪律,仓位" /></label>
+            <fieldset style={{ minWidth: 0, margin: 0, padding: 10 }}>
+              <legend>判断标注（可选）</legend>
+              <ReviewJudgementFields value={judgement} onChange={setJudgement} disabled={create.isPending}
+                testIdPrefix="review-create-judgement" />
+            </fieldset>
             {!create.isError ? null : <ErrorBox error={create.error} prefix="保存复盘失败" />}
             {formError ? <div className="small error-box" role="alert" data-testid="review-form-error">{formError}</div> : null}
             <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked} data-testid="submit-review">保存复盘</Button></div>
