@@ -362,12 +362,12 @@ class World:
         at: dt.datetime,
         days: int = 3,
         level: str = "warning",
+        unreferenced: tuple[dict[str, Any], ...] = (),
     ) -> None:
-        evidence = (
-            []
-            if point is None
-            else [{"id": "stop", "key": "rc1.event_at:stop_loss", "value": point}]
-        )
+        evidence = []
+        if point is not None:
+            stop = observation(events.STOP_LOSS_TIME, point, at, "synthetic")
+            evidence.append(stop.model_dump(mode="json"))
         control = _stop_loss_control([item["id"] for item in evidence])
         control["flags"][0]["level"] = level
         with self.engine.begin() as conn:
@@ -381,7 +381,7 @@ class World:
                 at=at,
                 cooling_off_days=days,
                 controls=[control],
-                evidence=evidence,
+                evidence=[*evidence, *unreferenced],
             )
 
     def client(self, owner: Owner) -> TestClient:
@@ -1625,8 +1625,17 @@ def test_retry_unchanged_stop_evidence(
     _restore_calendar_day_three(world)
     caplog.clear()
     world.record(owner, fallback, at=retry)
-    assert world.rows(risk_events) == [event]
     source = event.detail["payload"]["id"]
+    rows = world.rows(risk_events)
+    if stored in (None, "malformed") and not gap:
+        first, repaired = rows
+        assert first == event
+        payload = repaired.detail["payload"]
+        assert payload["id"] == source
+        assert payload["triggered_at"] == event.detail["payload"]["triggered_at"]
+        assert [item["value"] for item in payload["evidence"]] == [fallback]
+    else:
+        assert rows == [event]
     assert [
         (str(r.source_risk_event_id), r.created_at, r.until)
         for r in world.rows(user_restrictions)
@@ -1652,3 +1661,119 @@ def test_retry_stop_episode_scan_window(world: World, age: int) -> None:
     assert [r.until for r in world.rows(user_restrictions)] == (
         [_bj(9, 15)] if age == 23 else []
     )
+
+
+@pytest.mark.parametrize("repair", [False, True], ids=["first-stop", "unchanged-retry"])
+def test_current_stop_outside_window(world: World, repair: bool) -> None:
+    owner = world.owner()
+    old = _bj(2) - dt.timedelta(days=24)
+    take = _stop_loss_control([])
+    take["flags"][0]["message"] = "RC1触发：take_profit"
+    with world.engine.begin() as conn:
+        events.record(
+            conn,
+            owner=owner.user,
+            account_id=owner.account,
+            instance_id=owner.instance,
+            code=CODE,
+            name="虚构证券",
+            at=old,
+            controls=[take],
+            evidence=[],
+            cooling_off_days=3,
+        )
+    if repair:
+        _remove_calendar_day_three(world)
+    world.record(owner, _bj(2).isoformat(), at=_bj(2))
+    if repair:
+        assert world.rows(user_restrictions) == []
+        _restore_calendar_day_three(world)
+        world.record(owner, None, at=_bj(8))
+    first, stop = [row.detail["payload"] for row in world.rows(risk_events)]
+    assert first["id"] == stop["id"] and stop["triggered_at"] == old.isoformat()
+    assert [
+        (str(r.source_risk_event_id), r.until) for r in world.rows(user_restrictions)
+    ] == [(first["id"], _bj(12, 15))]
+
+
+@pytest.mark.parametrize(
+    "extra", [False, True], ids=["referenced-only", "unused-earlier"]
+)
+def test_unreferenced_stop_time_ignored(world: World, extra: bool) -> None:
+    owner = world.owner()
+    world.record(owner, "malformed", at=_bj(2))
+    unused = {"id": "unused", "key": events.STOP_LOSS_TIME, "value": _bj(1).isoformat()}
+    world.record(
+        owner,
+        _bj(2).isoformat(),
+        at=_bj(9, 15),
+        unreferenced=(unused,) if extra else (),
+    )
+    assert [row.until for row in world.rows(user_restrictions)] == [_bj(12, 15)]
+    assert unused not in world.rows(risk_events)[-1].detail["payload"]["evidence"]
+
+
+def test_repaired_stop_time_survives_calendar_gap(world: World) -> None:
+    owner = world.owner()
+    _remove_calendar_day_three(world)
+    world.record(owner, None, at=_bj(1))
+    for _ in range(2):
+        world.record(owner, _bj(2).isoformat(), at=_bj(2))
+    assert world.rows(user_restrictions) == []
+    _restore_calendar_day_three(world)
+    world.record(owner, None, at=_bj(8))
+    assert [row.until for row in world.rows(user_restrictions)] == [_bj(12, 15)]
+    first, latest = [row.detail["payload"] for row in world.rows(risk_events)]
+    assert latest["id"] == first["id"]
+    assert latest["triggered_at"] == first["triggered_at"] == _bj(1).isoformat()
+    with world.client(owner) as client:
+        response = client.get("/api/v1/risk-controls/events")
+        assert response.status_code == 200
+        (item,) = response.json()["items"]
+    assert item["id"] == first["id"] and item["status"] == "active"
+    assert item["triggered_at"] == first["triggered_at"]
+    assert item["evidence_ids"] == latest["evidence_ids"]
+    assert [e["value"] for e in item["evidence"]] == [_bj(2).isoformat()]
+
+
+def test_earlier_projection_already_has_stop_time(world: World) -> None:
+    owner = world.owner()
+    _remove_calendar_day_three(world)
+    world.record(owner, _bj(2).isoformat(), at=_bj(2))
+    world.record(owner, None, at=_bj(2, 11), level="critical")
+    first, latest = world.rows(risk_events)
+    _restore_calendar_day_three(world)
+    world.record(owner, _bj(1).isoformat(), at=_bj(8), level="critical")
+    assert world.rows(risk_events) == [first, latest]
+    assert [r.until for r in world.rows(user_restrictions)] == [_bj(12, 15)]
+
+
+def test_expiry_during_transaction(world: World) -> None:
+    owner = world.owner()
+    with world.engine.begin() as conn:
+        started = conn.scalar(text("SELECT transaction_timestamp()"))
+        deadline = conn.scalar(text("SELECT clock_timestamp()"))
+        assert started < deadline
+        world.patch.setattr(
+            events, "trading_day_expiry", lambda *args, **kwargs: deadline
+        )
+        events.record(
+            conn,
+            owner=owner.user,
+            account_id=owner.account,
+            instance_id=owner.instance,
+            code=CODE,
+            name="虚构证券",
+            controls=[_stop_loss_control(["stop"])],
+            evidence=[
+                {
+                    "id": "stop",
+                    "key": events.STOP_LOSS_TIME,
+                    "value": started.isoformat(),
+                }
+            ],
+            at=started,
+            cooling_off_days=3,
+        )
+    assert len(world.rows(risk_events)) == 1
+    assert world.rows(user_restrictions) == []
