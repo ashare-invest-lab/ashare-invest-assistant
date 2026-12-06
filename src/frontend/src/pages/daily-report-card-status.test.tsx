@@ -267,3 +267,12 @@ it('归档时缺少日线单列，策略装配与日线缺口保留各自的原�
   expect(pipeline.getByText(ACTIVE_GAP.key)).toBeVisible();
   expect(pipeline.getByText('启用中的策略实例')).toBeVisible();
 });
+
+it('顶部成交额单位待核同时显示中文与归档原文', async () => {
+  const key = `stocks.${CODE}.capital.f.amount`;
+  const message = '六维事实缺口：documented_unit_scope_pending_live_verification';
+  await mount(report([stock()], { gaps: [{ key, message, reason: 'no_source' }] }));
+  const details = within(screen.getByTestId('report-gap-details'));
+  await userEvent.click(details.getByText('查看全部 1 项缺口与来源说明'));
+  for (const text of ['归档时成交额单位待核', key, message]) expect(details.getByText(text)).toBeVisible();
+});

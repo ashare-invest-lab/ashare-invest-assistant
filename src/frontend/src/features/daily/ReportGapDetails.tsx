@@ -20,7 +20,7 @@ function reportGapGroup({ key, message }: Gap): GapLabel {
     const match = /^([^.]+)\.(.+)$/.exec(suffix);
     const group = match && labelOf(DIMENSION, match[1]);
     if (match && group) {
-      const { field, detail } = dimensionGap(match[2], message);
+      const { field, detail } = dimensionGap(match[2], message, match[1]);
       return { group, code, field: field ?? '未识别字段', detail, dimension: true };
     }
     return { group: OTHER, code };

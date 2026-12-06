@@ -41,12 +41,13 @@ const GAP_ISSUE = {
   upstream_marked_stale: '上游已标记数据过期',
 };
 
-export function dimensionGap(key: string, message: string) {
+export function dimensionGap(key: string, message: string, dimension?: string) {
   const field = labelOf(GAP_FIELD, key) ?? labelOf(DIMENSION, key);
   if (!field) return {};
   const issue = message.replace(/^六维事实缺口：/, '');
   let detail = labelOf(GAP_ISSUE, issue);
   if (key === 'f.np_yoy_latest' && issue === 'source_unavailable') detail = '缺数据，暂不可比较';
+  if (dimension === 'capital' && key === AMOUNT && issue === UNIT_PENDING) detail = '归档时成交额单位待核';
   if (issue === UNIT_PENDING && ['f.close_qfq', 'f.high_qfq', 'f.low_qfq'].includes(key)) {
     detail = '价格单位待实测确认';
   }
