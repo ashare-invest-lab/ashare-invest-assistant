@@ -1,5 +1,6 @@
 import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
+import { quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
@@ -88,9 +89,7 @@ function cachedQuoteWins(cached: TerminalQuote, incoming: TerminalQuote | null) 
   const incomingAt = quoteTime(incoming?.t);
   if (!incoming || incomingAt !== cachedAt) return cachedAt > (incomingAt ?? -Infinity);
 
-  const samePrice = cached.price === incoming.price
-    && (cached.change_pct ?? null) === (incoming.change_pct ?? null)
-    && (cached.amount ?? null) === (incoming.amount ?? null);
+  const samePrice = quoteDecimalsEqual(cached, incoming);
   return !samePrice || hasCloseEvidence(cached) || !hasCloseEvidence(incoming);
 }
 

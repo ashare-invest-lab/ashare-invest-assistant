@@ -2,13 +2,14 @@ import { act, render, renderHook, screen, waitFor } from '@testing-library/react
 import { QueryClient, QueryClientProvider, type QueryKey } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
-import { applyStreamEvent } from '../app/streamEvents';
+import { applyStreamEvent, createStreamConsumer } from '../app/streamEvents';
 import { terminalQuoteDisplay } from '../features/terminal/terminalQuoteDisplay';
 import { quoteFreshnessAt } from '../lib/quoteDisplay';
 import { server } from '../mocks/server';
 import { CandidateSignalsPage } from '../pages/signals/CandidateSignalsPage';
-import { qk, useTerminal } from './queries';
-import type { TerminalResponse, TerminalRow, TodayResponse } from './types';
+import { mk } from './marketQueries';
+import { qk, useTerminal, useToday } from './queries';
+import type { QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from './types';
 
 const start = '2026-11-02T10:30:00+08:00';
 const t = '2026-11-02T10:30:10+08:00';
@@ -327,5 +328,118 @@ describe('M1206-RT-02 r4', () => {
     await refetch(s.client, key);
     expect(s.data()).toEqual(next);
     expect(s.requests).toEqual([null, etag, etag]);
+  });
+});
+
+describe('M1206-RT-02 r5', () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(close) }));
+
+  describe.each(['terminal', 'today'] as const)('%s 真实 304', path => {
+    it.each(['closing_snapshot_at', 'formal_close_at'] as const)('%s 同值异写按本侧证据选整组', async field => {
+      const fields = ['price', 'change_pct', 'amount'] as const;
+      const codes = ['999991.SH', '999992.SH', '999993.SH', '999994.SH', '999995.SH'];
+      const httpRows = codes.map((code, i) => {
+        const r = row(code, close);
+        // 末两行的 HTTP 证据只在毫秒上匹配，自身 t 原串不同。
+        return { ...r, quote: { ...r.quote!, [field]: i < 3 ? close : utc } };
+      });
+      const cachedRows = httpRows.map((r, i) => {
+        const decimal = fields[i % fields.length];
+        const quote = { ...row(r.security_code, utc).quote!, [decimal]: r.quote[decimal] + '.0000' };
+        if (i === 3) quote[field] = utc;
+        return { ...r, quote, data_as_of: later };
+      });
+      const initial = { ...snapshot(httpRows), session: 'closed', server_time: close } as const;
+      const today = {
+        account_id: initial.account_id, server_time: close, trade_date: initial.trade_date,
+        session: initial.session, stale_threshold_s: initial.stale_threshold_s, focus: { items: httpRows, more: false },
+      };
+      const client = new QueryClient();
+      const queryKey = path === 'terminal' ? key : qk.today;
+      const response = serve(path, path === 'terminal' ? initial : today);
+      const wrapper = ({ children }: React.PropsWithChildren) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+      if (path === 'terminal') renderHook(() => useTerminal('all'), { wrapper });
+      else renderHook(() => useToday(), { wrapper });
+      await waitFor(() => expect(client.getQueryState(queryKey)?.status).toBe('success'));
+      await refetch(client, queryKey, () => {
+        if (path === 'terminal') client.setQueryData(key, { ...initial, rows: cachedRows });
+        else client.setQueryData(qk.today, { ...today, focus: { ...today.focus, items: cachedRows } });
+      });
+
+      expect(response.requests).toEqual([null, etag]);
+      const result = client.getQueryData<TerminalResponse | TodayResponse>(queryKey)!;
+      const winners = 'rows' in result ? result.rows : result.focus.items;
+      expect(winners).toStrictEqual([...httpRows.slice(0, 3), ...cachedRows.slice(3)]);
+      winners.forEach((winner, i) => {
+        const display = terminalQuoteDisplay(winner, quoteFreshnessAt(client, result));
+        expect(display.pendingClose).toBe(i < 4 && field === 'closing_snapshot_at');
+        expect(display.formalLabel).toBe(i < 4 && field === 'formal_close_at' ? '收盘·2026-11-02' : null);
+      });
+    });
+  });
+
+  function openStream() {
+    const r = row('999991.SH', close);
+    const quote = { ...r.quote!, closing_snapshot_at: close, formal_close_at: close };
+    const rows = [{ ...r, quote }];
+    const initial = { ...snapshot(rows), server_time: close, session: 'closed' } as const;
+    const stock = {
+      ...quote, name: r.name, security_code: r.security_code, data_as_of: start, data_status: 'fresh',
+      volume: '300', gaps: [{ key: 'volume', reason: 'upstream_error', message: '虚构缺口' }],
+    } satisfies QuoteItem;
+    const client = new QueryClient();
+    client.setQueryData(key, initial);
+    client.setQueryData(qk.today, {
+      account_id: initial.account_id, server_time: close, session: initial.session, trade_date: initial.trade_date,
+      stale_threshold_s: initial.stale_threshold_s, focus: { items: rows, more: false },
+    });
+    client.setQueryData(mk.quote(r.security_code), stock);
+    const consume = createStreamConsumer(client);
+    const item = { name: r.name, security_code: r.security_code, price: '10', change_pct: '1', amount: '100', t: close };
+    return {
+      quote, stock, item,
+      frame(id: string, items: typeof item[], data_as_of: string) {
+        consume({ event: 'quote', id, data: JSON.stringify({ items, data_as_of }) });
+      },
+      aggregates: () => [
+        client.getQueryData<TerminalResponse>(key)!.rows[0],
+        client.getQueryData<TodayResponse>(qk.today)!.focus.items[0],
+      ],
+      individual: () => client.getQueryData<QuoteItem>(mk.quote(r.security_code))!,
+    };
+  }
+
+  it('新事件重放同值异写和仅行截至变化，两聚合与个股保留原串和证据', () => {
+    const s = openStream();
+    const originalQuotes = s.aggregates().map(r => r.quote);
+    const replay = { ...s.item, price: '10.000', change_pct: '1.0', amount: '100.00' };
+    expect(s.individual().data_as_of).toBe(start);
+    s.frame('1', [replay], close);
+    expect(s.individual()).toStrictEqual({ ...s.stock, data_as_of: close });
+    for (const [id, item, at] of [['2', replay, t], ['3', s.item, later]] as const) {
+      s.frame(id, [item, { ...item, security_code: '999992.SH', t: at }], at);
+      s.aggregates().forEach((r, i) => {
+        expect(r.data_as_of).toBe(at);
+        expect(r.quote).toBe(originalQuotes[i]);
+        expect(r.quote).toStrictEqual(s.quote);
+      });
+      expect(s.individual()).toStrictEqual({ ...s.stock, data_as_of: close });
+    }
+  });
+
+  it.each([
+    ['价', { price: '11' }], ['幅', { change_pct: '2' }], ['额', { amount: '101' }], ['t 原串换偏移', { t: utc }],
+  ] as const)('SSE 只变%s，两聚合与个股写入本帧并删除两个证据键', (_label, delta) => {
+    const s = openStream();
+    const changed = { ...s.item, ...delta };
+    s.frame('1', [changed], changed.t);
+    const { price, change_pct, amount, t } = changed;
+    for (const r of s.aggregates()) {
+      expect(r.quote).toStrictEqual({ price, change_pct, amount, t });
+      expect(r.data_as_of).toBe(t);
+    }
+    expect(s.individual()).toStrictEqual({
+      ...changed, data_as_of: t, volume: s.stock.volume, gaps: s.stock.gaps, data_status: 'fresh',
+    });
   });
 });

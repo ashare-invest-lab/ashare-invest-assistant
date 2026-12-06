@@ -9,9 +9,10 @@ import { isNotificationInput, latestNotifications, projectNotification, notifica
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -43,6 +44,7 @@ const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
+type CachedQuoteItem = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
@@ -77,7 +79,7 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
       if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
           || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
         // 仅截至变化时保留整组报价；时间或价量变化的 SSE 项没有收盘证据。
-        const sameQuote = quote?.t === t && quote.price === price && quote.change_pct === change_pct && quote.amount === amount;
+        const sameQuote = quote?.t === t && quoteDecimalsEqual(quote, patch);
         next = {
           ...row,
           quote: sameQuote ? quote : { price, change_pct, amount, t },
@@ -163,9 +165,14 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
-        qc.setQueryData<QuoteItem>(key, (old) => {
+        qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: patch.t };
+          const sameQuote = old.t === patch.t && quoteDecimalsEqual(old, patch);
+          const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
+          if (!sameQuote) {
+            delete next.closing_snapshot_at;
+            delete next.formal_close_at;
+          }
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
