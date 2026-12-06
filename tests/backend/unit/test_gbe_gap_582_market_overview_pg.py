@@ -378,6 +378,51 @@ def test_m1206_mo01_skips_consecutive_legacy_batches_with_future_rows_on_pg(
     assert ("market", GapReason.NO_SOURCE) in [(gap.key, gap.reason) for gap in result.gaps]
 
 
+def test_m1206_mo01_rt03_legacy_batches_switch_at_peer_fetch_cutoff_on_pg(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    oldest = NOW - dt.timedelta(seconds=20)
+    middle = NOW - dt.timedelta(seconds=5)
+    newest = NOW - dt.timedelta(seconds=3)
+    middle_cutoff = NOW + dt.timedelta(seconds=1)
+    newest_cutoff = NOW + dt.timedelta(seconds=2)
+    oldest_batch, middle_batch, newest_batch = uuid4(), uuid4(), uuid4()
+    outside = "999994.SH"
+
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+        seed_security(conn, COMPLETE_INDEX)
+        seed_security(conn, INCOMPLETE_INDEX)
+        seed_security(conn, outside, kind="etf")
+        for batch, stamp, price in (
+            (oldest_batch, oldest, 11), (middle_batch, middle, 12), (newest_batch, newest, 13),
+        ):
+            seed_quote(
+                conn, licence, COMPLETE_INDEX, batch, ts=stamp, fetched_at=stamp, price=price,
+            )
+        seed_quote(
+            conn, licence, outside, middle_batch, ts=middle, fetched_at=middle_cutoff,
+        )
+        seed_quote(
+            conn, licence, INCOMPLETE_INDEX, newest_batch,
+            ts=newest + dt.timedelta(seconds=1), fetched_at=newest_cutoff,
+        )
+        # A future row with the same code and batch under another licence cannot veto the batch.
+        seed_quote(
+            conn, other_licence, COMPLETE_INDEX, middle_batch,
+            ts=middle, fetched_at=newest_cutoff, price=99,
+        )
+
+    for cutoff, price, stamp in ((NOW, "11.0000", oldest), (middle_cutoff, "12.0000", middle)):
+        result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path, now=cutoff)
+        cards = {card.security_code: card for card in result.indices}
+        assert (cards[COMPLETE_INDEX].price, cards[COMPLETE_INDEX].t, result.data_as_of) == (
+            price, stamp, stamp,
+        )
+        assert cards[INCOMPLETE_INDEX].price is cards[INCOMPLETE_INDEX].t is None
+
+
 def test_m1206_mo01_future_ts_blocks_legacy_batch_only_for_same_licence_on_pg(
     pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
