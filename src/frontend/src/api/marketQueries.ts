@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo } from 'react';
-import { hashKey, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
+import { quoteTime } from '../lib/quoteDisplay';
 import { CODE_RE } from '../lib/securityCode';
 import type { BarAdjust, BarFreq, SectorSort } from './enums';
 import type { Bar, BarsResponse, MarketOverview, QuoteItem } from './types';
@@ -39,11 +40,32 @@ export const useSecurityProfile = (code: string | undefined) =>
 /** 未验证：/quotes 的轮询间隔暂沿用 15 秒，§8 不规定 /quotes 的间隔。 */
 const QUOTE_POLL_INTERVAL_MS_UNVERIFIED = 15_000;
 
-/** 契约 §7.3 /quotes（只读缓存）；单只证券取 items[0] */
+function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null): QuoteItem | null {
+  const currentAt = quoteTime(current?.t);
+  const incomingAt = quoteTime(incoming?.t);
+  if (current && currentAt !== null && incomingAt !== null && currentAt > incomingAt) return current;
+  return replaceEqualDeep(current, incoming);
+}
+
+/** 契约 §7.3 /quotes（只读缓存）；按代码取单只证券 */
 export const useQuote = (code: string | undefined) =>
   useQuery({
     queryKey: mk.quote(code ?? ''),
-    queryFn: ({ signal }) => apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal).then((r) => r.items.find((q) => q.security_code === code) ?? null),
+    queryFn: async ({ client, queryKey, signal }) => {
+      const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal);
+      const next = items.find((quote) => quote.security_code === code) ?? null;
+      // 首次填充交给 Query，已有缓存则在 updater 内比较项级时点。
+      if (!signal.aborted && client.getQueryData(queryKey) !== undefined) {
+        client.setQueryData<QuoteItem | null>(queryKey, (current) => {
+          const merged = mergeQuote(current, next);
+          return merged === current ? undefined : merged;
+        });
+      }
+      return next;
+    },
+    // SSE 可能在 queryFn 返回后写入，Query 提交 HTTP 项时再用当时的缓存比较。
+    structuralSharing: (current, incoming) =>
+      mergeQuote(current as QuoteItem | null | undefined, incoming as QuoteItem | null),
     enabled: opt(code),
     refetchInterval: QUOTE_POLL_INTERVAL_MS_UNVERIFIED,
   });

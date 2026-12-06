@@ -86,7 +86,7 @@ async function openWatch(initial: TerminalResponse, revalidatedAt?: string) {
     const items: StreamEventMap['quote']['items'] = [{ security_code: id, name: '虚构证券', t, price, change_pct, amount: '100' }];
     applyStreamEvent(client, { id: t, type: 'quote', data: { items, data_as_of: t } });
   };
-  const heartbeat = (at: string) => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at } });
+  const heartbeat = (at: string) => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at } }, Date.parse(at));
   const read = async (next?: TerminalResponse) => {
     if (next) response = next;
     await client.refetchQueries({ queryKey: key }, { throwOnError: true });
@@ -317,7 +317,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     expect(watch.cache().rows[46].data_status).toBe('stale');
     expect(watch.cache().rows[45]).toBe(before304);
     expect(before304.data_as_of).toBe(latest);
-    // 304 保留目标行报价和截至，只有邻行因计龄变化进入事务。
+    // 304 保留目标行报价及截至，第四次事务仅邻行因计龄更新。
     expect(enqueue.mock.calls.map(([transaction]) => transaction.update?.map((item) => item.security_code)))
       .toEqual([[target], [target], [target], [neighbor]]);
     expect(targetNode.data?.quote?.t).toBe(firstT);

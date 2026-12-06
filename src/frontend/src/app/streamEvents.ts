@@ -1,6 +1,7 @@
 import { apiGet, clearEtagCache } from '../api/client';
 import { ENUMS } from '../api/enums';
 import { nk, readUnreadNotifications } from '../api/notificationQueries';
+import { isTrustedEventTime } from './streamEventTime';
 import { compareNotificationTime, isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
 /**
  * 把 §8 SSE 事件落到 TanStack Query 缓存（T-F14）。原则：
@@ -75,17 +76,20 @@ const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
-function quotePatch(value: unknown): QuoteUpdate | null {
+function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
   if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
   const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  if (zonedQuoteTime(t) === null) return null;
+  if (!isTrustedEventTime(t, nowMs)) return null;
   return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
 function isAtLeastAsNew(incoming: string, current: string | null | undefined): boolean {
-  return !current || zonedQuoteTime(current) === null || compareNotificationTime(incoming, current) >= 0;
+  if (!current) return true;
+  // 旧缓存可能含不可解析的时点，沿用原有的字符串顺序。
+  if (quoteTime(current) === null) return incoming >= current;
+  return compareNotificationTime(incoming, current) >= 0;
 }
 
 function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
@@ -152,11 +156,12 @@ function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | unde
   return quoteFreshnessAt(qc, snapshot);
 }
 
-export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
+export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = Date.now()) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
-      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || zonedQuoteTime(heartbeat.at) === null || !advanceQuoteObservation(qc, heartbeat.at)) return;
+      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !isTrustedEventTime(heartbeat.at, nowMs)) return;
+      if (!advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
       refreshDueTerminalSessions(qc, heartbeat.at);
       const freshness = individualQuoteFreshness(qc);
@@ -170,23 +175,27 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
     }
     case 'quote': {
       const d = e.data as unknown;
-      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of')
-          || typeof d.data_as_of !== 'string' || zonedQuoteTime(d.data_as_of) === null) return;
-      const updates = d.items.map(quotePatch).filter((q): q is QuoteUpdate => q !== null);
+      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || !isTrustedEventTime(d.data_as_of, nowMs)) return;
+      let earliest: string | undefined;
       const byCode = new Map<string, QuotePatch>();
-      for (const update of updates) {
+      for (const item of d.items) {
+        const update = quotePatch(item, nowMs);
+        if (!update) continue;
+        if (earliest === undefined || compareNotificationTime(update.patch.t, earliest) < 0) earliest = update.patch.t;
         const previous = byCode.get(update.code);
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
-      if (!byCode.size) return;
-      updateAggregateQuotes(qc, byCode, d.data_as_of);
+      if (earliest === undefined) return;
+      // 截至与可信项的最早时点矛盾时，仍更新报价，保留各行原截至。
+      const dataAsOf = compareNotificationTime(d.data_as_of, earliest) === 0 ? d.data_as_of : undefined;
+      updateAggregateQuotes(qc, byCode, dataAsOf);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          const next = { ...old, ...patch, data_as_of: patch.t };
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
