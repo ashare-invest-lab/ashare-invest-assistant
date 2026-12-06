@@ -1857,7 +1857,7 @@ RV-05 验收（按入口）：
 | event | data | 说明 |
 |---|---|---|
 | `heartbeat` | `{at}` | `at` 现行经 `_bj_iso()` 输出 `+08:00`，保留已有小数秒。心跳无事件 ID。 |
-| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件；发布时 `items` 必须含至少一条有可信行情时点的变化项，`data_as_of` 必须出现且非空，取本块实际行情时点最早值；不得用发布/心跳时刻填充。生产发布方须落实此前提，通用 transport 当前不代做 quote 校验；合法历史事件仍按原续传规则重放。原生 datetime 和现行 `/quotes` 行情时点已是 `+08:00`，其他合法的时点字符串沿用原偏移。`data_as_of` 取最早变化项的时点字符串，尚未统一的公开时点归 TZ-09 目标口径。 |
+| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件；发布时 `items` 必须含至少一条有可信行情时点的变化项；现行按整组已纳入 `items` 的内容在 transport 去重（键 600 秒过期），不是逐项差分，同帧可含未变的旧项。已纳入指 `t` 可解析、带时区偏移且不晚于发布截止时点的项，无项则不发布。`data_as_of` 必须出现且非空，在本帧所有已纳入的 `items[].t` 中按瞬时取最早（含未变的旧 stale 项），沿用对应项的时点字符串，并列取输入顺序中的第一项；不得用发布/心跳时刻填充。生产发布方须落实此前提，通用 transport 当前不代做 quote 校验；合法历史事件仍按原续传规则重放。原生 datetime 和现行 `/quotes` 行情时点已是 `+08:00`，其他合法的时点字符串沿用原偏移。尚未统一的公开时点归 TZ-09 目标口径。 |
 | `signal` | `SignalEvent`（§5.1，`kind: signal_kind`） | 盘中规则事件。`at` 现行经 `intraday/events.py` 的 `project()` 直接调用 `isoformat()`，UTC 会话下为 `+00:00`。 |
 | `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化。无 datetime 字段。 |
 | `reason_released` | `{reason_id, signal_id, code, released_at}` | ⚖ 原因已解除，系统正在重新检查。主线独立发布者未验证。 |
