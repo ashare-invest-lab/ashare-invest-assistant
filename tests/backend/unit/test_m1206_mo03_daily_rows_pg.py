@@ -9,11 +9,16 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import Connection, Engine, insert, text
 from sqlalchemy.engine import Row
+from tests.backend.unit import test_gdata_c4_overview_pg as c4_overview_pg
 
+from app.aggregates import market_overview as market
 from app.aggregates.market_overview import _daily_rows, _tally
+from app.aggregates.models import MarketClock
 from app.db.tables.market import daily_bars
-from tests.backend.unit.test_gdata_c4_overview_pg import pg_engine as pg_engine
+from app.marketdata import daily_snapshot
+from app.schemas.enums import GapReason, MarketSession
 
+pg_engine = c4_overview_pg.pg_engine
 BEIJING = ZoneInfo("Asia/Shanghai")
 DAY = dt.date(2026, 11, 13)
 PREVIOUS_DAY = dt.date(2026, 11, 12)
@@ -41,6 +46,40 @@ def _seed_daily_rows(
         ),
         rows,
     )
+
+
+def test_negative_amount_is_selected_and_reported_in_close_overview(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    negative_code = "999994.SZ"
+    as_of = dt.datetime.combine(DAY, dt.time(17, 20), BEIJING)
+    codes = (STOCK_CODE, negative_code)
+    monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_: LICENCE)
+    monkeypatch.setattr(market, "_stock_rows", lambda *_: [{"code": code} for code in codes])
+    clock = MarketClock(trade_date=DAY, session=MarketSession.CLOSED)
+    with pg_engine.begin() as pg:
+        _seed_daily_rows(pg, DAY, [
+            {"code": STOCK_CODE, "fetched_at": as_of, "pre_close": 10, "amount": 100},
+            {"code": negative_code, "fetched_at": as_of, "pre_close": None, "amount": -10},
+        ])
+        rows = _daily_rows(pg, codes, LICENCE, DAY, as_of, exact_day=True)
+        assert len(rows) == 2
+        assert {row.code: row.amount for row in rows if isinstance(row, Row)} == {
+            STOCK_CODE: Decimal(100), negative_code: Decimal(-10),
+        }
+        tally = _tally(rows, close=True, full_market=False, complete=True)
+        assert tally.turnover is None
+
+        overview = market.build_market_overview(pg, UUID(int=2), clock, as_of)
+
+    assert overview.turnover_total is None
+    assert overview.basis is not None
+    assert overview.basis.trading == 2
+    assert overview.breadth is not None
+    assert overview.breadth.missing_change == 1
+    assert {"market.turnover_total", "market.breadth"} <= {
+        gap.key for gap in overview.gaps if gap.reason is GapReason.NO_SOURCE
+    }
 
 
 @pytest.mark.parametrize(

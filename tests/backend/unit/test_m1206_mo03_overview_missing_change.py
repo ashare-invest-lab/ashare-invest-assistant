@@ -53,6 +53,69 @@ def quote(code: str, change: str | None, amount: str) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("negative_first", [False, True], ids=["positive-first", "negative-first"])
+def test_negative_amount_without_previous_close_invalidates_turnover(negative_first: bool) -> None:
+    rows: list[object] = [
+        daily_row("999991.SH", "9", "100"),
+        daily_row("999992.SZ", None, "-10"),
+    ]
+    if negative_first:
+        rows.reverse()
+
+    tally = market._tally(rows, close=True, full_market=False, complete=True)
+
+    assert tally.turnover is None
+    assert (tally.trading, tally.direction_count) == (2, 1)
+    assert tally.breadth is not None
+    assert (tally.breadth.up, tally.breadth.missing_change) == (1, 1)
+
+
+def test_negative_amount_with_previous_close_keeps_direction() -> None:
+    row = daily_row("999991.SH", "11", "-10")
+
+    tally = market._tally([row], close=True, full_market=False, complete=True)
+
+    assert tally.turnover is None
+    assert (tally.trading, tally.direction_count) == (1, 1)
+    assert tally.breadth is not None
+    assert (tally.breadth.down, tally.breadth.missing_change) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    ("amounts", "expected"),
+    [
+        (("0",), Decimal(0)),
+        (("100", "0"), Decimal(100)),
+        (("100", None), None),
+    ],
+    ids=["zero", "positive-and-zero", "positive-and-null"],
+)
+def test_positive_volume_close_amounts(
+    amounts: tuple[str | None, ...], expected: Decimal | None,
+) -> None:
+    rows: list[object] = [
+        daily_row(f"99999{i}.SH", "9", amount) for i, amount in enumerate(amounts, start=1)
+    ]
+
+    tally = market._tally(rows, close=True, full_market=False, complete=True)
+
+    assert tally.turnover == expected
+    if expected == 0:
+        assert market._text(tally.turnover) == "0"
+    assert tally.trading == tally.direction_count == len(amounts)
+
+
+def test_ordinary_intraday_negative_amount_keeps_direction_and_invalidates_turnover() -> None:
+    row = quote("999991.SH", "-1", "-10")
+
+    tally = market._tally([row], close=False, full_market=False, complete=True)
+
+    assert tally.turnover is None
+    assert (tally.trading, tally.direction_count) == (1, 1)
+    assert tally.breadth is not None
+    assert (tally.breadth.down, tally.breadth.missing_change) == (1, 0)
+
+
 def test_all_changes_missing_keeps_turnover_and_excludes_suspended_row() -> None:
     rows: list[object] = [
         daily_row("999991.SH", None, "100"),

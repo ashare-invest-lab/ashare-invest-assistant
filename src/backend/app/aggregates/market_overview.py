@@ -612,7 +612,7 @@ def _tally(
                 complete = False
             continue
         trading += 1
-        if amount is None:
+        if amount is None or amount < 0:
             complete = False
         else:
             turnover += amount
