@@ -1273,6 +1273,24 @@ def test_archive_omitted_settings_uses_file_default(
         assert conn.execute(select(user_restrictions.c.id)).first() is None
 
 
+def test_archive_omitted_settings_uses_enabled_cooling_off(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = world.owner(with_suggestion=False)
+    conclusion, policy = _archive_input(world, owner, _bj(1))
+    world.switch(True, days=2)
+    monkeypatch.setattr(assembly, "get_settings", lambda: world.settings)
+
+    with world.engine.begin() as conn:
+        assembly.archive_conclusions(conn, owner.user, CODE, [conclusion], policy)
+
+    (event,) = world.rows(risk_events)
+    (restriction,) = world.rows(user_restrictions)
+    assert str(restriction.source_risk_event_id) == event.detail["payload"]["id"]
+    # 1 日止损，之后两个开市日为 2 日和 8 日。
+    assert restriction.until == _bj(8, 15)
+
+
 @pytest.mark.parametrize("order", ["archive-first", "worker-first", "overlap"])
 def test_archive_and_worker_share_episode(world: World, order: str) -> None:
     owner = world.owner()
