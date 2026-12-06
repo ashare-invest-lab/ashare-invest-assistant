@@ -1,4 +1,4 @@
-"""600s owned SSE buffer and disposable cadence queue; no external channels."""
+"""Owned SSE buffer (default 600s) and disposable cadence queue; no external channels."""
 
 from __future__ import annotations
 
@@ -15,14 +15,15 @@ from app.db.tables.realtime import user_realtime_prefs
 from app.notify.service import TZ, project
 
 PUBLISH = """
-if ARGV[5] ~= '' and redis.call('SET', KEYS[4], '1', 'NX', 'EX', 600) == false then return '' end
+if ARGV[5] ~= ''
+and redis.call('SET', KEYS[4], '1', 'NX', 'EX', ARGV[4]) == false then return '' end
 local id=tostring(redis.call('INCR',KEYS[1]))
 redis.call('ZADD',KEYS[2],ARGV[1],id)
 redis.call('HSET',KEYS[3],id,ARGV[2])
 local old=redis.call('ZRANGEBYSCORE',KEYS[2],'-inf','('..ARGV[3])
 for _,k in ipairs(old) do redis.call('HDEL',KEYS[3],k) end
 redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf','('..ARGV[3])
-redis.call('EXPIRE',KEYS[2],600);redis.call('EXPIRE',KEYS[3],600)
+redis.call('EXPIRE',KEYS[2],ARGV[4]);redis.call('EXPIRE',KEYS[3],ARGV[4])
 return id
 """
 CLAIM = """
@@ -39,6 +40,8 @@ def publish(
     data: dict[str, Any],
     at: dt.datetime,
     token: str = "",
+    *,
+    window_s: int = 600,
 ) -> str:
     prefix = "p2n06:sse:" + str(owner)
     body = json.dumps({"event": kind, "data": data}, ensure_ascii=False, separators=(",", ":"))
@@ -51,8 +54,8 @@ def publish(
         prefix + ":dedup:" + token,
         at.timestamp(),
         body,
-        at.timestamp() - 600,
-        600,
+        at.timestamp() - window_s,
+        window_s,
         token,
     )
     return identifier.decode() if isinstance(identifier, bytes) else str(identifier)
@@ -65,15 +68,16 @@ def replay(
     at: dt.datetime,
     *,
     require_anchor: bool = True,
+    window_s: int = 600,
 ) -> list[dict[str, Any]]:
     if last is None or not last.isdecimal():
         return []
     p = "p2n06:sse:" + str(owner)
     score = r.zscore(p + ":order", last)
-    if require_anchor and (score is None or score < at.timestamp() - 600):
+    if require_anchor and (score is None or score < at.timestamp() - window_s):
         return []
     result = []
-    for raw in r.zrangebyscore(p + ":order", at.timestamp() - 600, at.timestamp()):
+    for raw in r.zrangebyscore(p + ":order", at.timestamp() - window_s, at.timestamp()):
         identifier = raw.decode() if isinstance(raw, bytes) else str(raw)
         if int(identifier) <= int(last):
             continue
@@ -115,7 +119,7 @@ def enqueue(
     r.zadd("p2n06:notify:pending", {member: end.timestamp()}, nx=True)
 
 
-def flush(engine: Engine, r: redis.Redis, at: dt.datetime) -> int:
+def flush(engine: Engine, r: redis.Redis, at: dt.datetime, *, window_s: int = 600) -> int:
     members = r.eval(CLAIM, 1, "p2n06:notify:pending", at.timestamp())
     for raw in members:
         owner, identifier, bucket = raw.decode().split("|")
@@ -129,12 +133,26 @@ def flush(engine: Engine, r: redis.Redis, at: dt.datetime) -> int:
             if row is None:
                 continue
             data = project(conn, row)
-        publish(r, uuid.UUID(owner), "notification", data, at, f"{identifier}:{bucket}")
+        publish(
+            r,
+            uuid.UUID(owner),
+            "notification",
+            data,
+            at,
+            f"{identifier}:{bucket}",
+            window_s=window_s,
+        )
     return len(members)
 
 
 def reset_reason(
-    r: redis.Redis, owner: uuid.UUID, last: str | None, at: dt.datetime, latest: str
+    r: redis.Redis,
+    owner: uuid.UUID,
+    last: str | None,
+    at: dt.datetime,
+    latest: str,
+    *,
+    window_s: int = 600,
 ) -> str | None:
     if last is None:
         return None
@@ -143,4 +161,4 @@ def reset_reason(
     if str(int(last)) != last or int(last) <= 0 or int(last) > int(latest):
         return "unknown"
     score = r.zscore("p2n06:sse:" + str(owner) + ":order", last)
-    return "expired" if score is None or score < at.timestamp() - 600 else None
+    return "expired" if score is None or score < at.timestamp() - window_s else None
