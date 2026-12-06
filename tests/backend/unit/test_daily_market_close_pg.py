@@ -699,7 +699,7 @@ def restart_history_worker(w, monkeypatch):
     monkeypatch.setattr(runtime, "get_ingest_core", lambda: new_core)
 
 
-@pytest.mark.parametrize("boundary", ["restart", "wait", "wire", "queued", "day"])
+@pytest.mark.parametrize("boundary", ["restart", "wait", "wire", "queued", "paused", "day"])
 def test_registered_history_page_expires_before_send(history_window, monkeypatch, boundary):
     import json
     import time
@@ -744,13 +744,18 @@ def test_registered_history_page_expires_before_send(history_window, monkeypatch
             w.stamp = deadline
 
         monkeypatch.setattr(egress.pacing, "mark_wire", mark_then_expire)
-    elif boundary == "queued":
+    elif boundary in ("queued", "paused"):
         w.stamp = deadline - dt.timedelta(milliseconds=1)
+        monkeypatch.setattr(egress, "get_settings", lambda: w.settings)
 
         def after_insert(_conn, _cursor, statement, params, *_):
             if "INSERT INTO ops.ingest_request_log" in statement and params["status"] == "queued":
-                crossed.append("queued")
-                w.stamp += dt.timedelta(milliseconds=21)
+                crossed.append(boundary)
+                if boundary == "paused":
+                    w.client.set(w.settings.ingest_paused_key, 1, ex=60)
+                    w.stamp = deadline
+                else:
+                    w.stamp += dt.timedelta(milliseconds=21)
 
         event.listen(w.engine, "after_cursor_execute", after_insert)
     elif boundary == "day":
@@ -759,9 +764,17 @@ def test_registered_history_page_expires_before_send(history_window, monkeypatch
         w.stamp = deadline
     try:
         w.heartbeat()
+        if boundary == "paused":
+            assert w.client.exists(w.settings.ingest_paused_key)
+            assert history_ledger(w)[0].status == "pending"
     finally:
-        if boundary == "queued":
+        if boundary in ("queued", "paused"):
             event.remove(w.engine, "after_cursor_execute", after_insert)
+        if boundary == "paused":
+            w.client.delete(w.settings.ingest_paused_key)
+    if boundary == "paused":
+        restart_history_worker(w, monkeypatch)
+        w.heartbeat()
     assert not w.calls and not w.halt.exists()
     row, = history_ledger(w)
     assert row.status == "failed" and "daily_bars_batch_expired" in row.stats["issues"]
@@ -774,7 +787,7 @@ def test_registered_history_page_expires_before_send(history_window, monkeypatch
             .join_from(outbox, pipeline_runs)
         ).one() == (None, "daily_bars_batch_expired", "failed")
         assert not conn.scalar(select(daily_bars.c.code))
-        if boundary in ("wait", "wire", "queued"):
+        if boundary in ("wait", "wire", "queued", "paused"):
             assert crossed == [boundary]
             limits = conn.execute(select(egress.pacing.limits)).all()
             assert {r.scope for r in limits} == {"provider", "history", f"licence:{w.active.licence_id}"}

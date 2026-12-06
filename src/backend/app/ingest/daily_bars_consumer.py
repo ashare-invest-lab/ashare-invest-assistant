@@ -863,12 +863,13 @@ def process(
                     raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
-                expired = exc.code == "wire_authorization_denied" and _continuation_tag(item)
-                if expired or exc.code in {
+                continuation = _continuation_tag(item) is not None
+                deferred = exc.code in {
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
-                }:
-                    # A shared denial may refund only the active page's reservation.
+                }
+                if continuation or deferred:
+                    # A pre-send denial may refund only the active page's reservation.
                     if (previous_position < last_reserved_position == position[current_page]
                             and audit["reserved"] > audit["settled"]):
                         with engine.connect() as conn:
@@ -877,8 +878,9 @@ def process(
                                     status="pending", error_code=SEGMENT_YIELDED,
                                 ))
                             release_unsent_reservation(conn)
-                    if expired:
+                    if continuation and exc.code == "wire_authorization_denied":
                         raise DailyBarsPlanError("daily_bars_batch_expired") from None
+                if deferred:
                     window_deferred = history_window_deferred = True
                     raise HistoryWindowDeferredError() from None
                 if approval is not None:
