@@ -1,0 +1,145 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { MemoryRouter, Route, Routes } from 'react-router';
+import { mk } from '../api/marketQueries';
+import type { SecurityProfile } from '../api/marketTypes';
+import type { QuoteItem } from '../api/types';
+import { AppProviders } from '../app/AppProviders';
+import { makeQueryClient } from '../app/queryClient';
+import { applyStreamEvent } from '../app/streamEvents';
+import { mockLoginAs } from '../mocks/session';
+import { server } from '../mocks/server';
+import { clock, code, empty, frame, heartbeat, quote, serveQuotes, t } from '../test/f5Quote';
+import { actOnQueryUpdate, waitForQueryCommit } from '../test/timing';
+import { StockPage } from './stock/StockPage';
+
+vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div /> }));
+vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div /> }));
+vi.mock('../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div /> }));
+
+const key = mk.quote(code);
+async function openStock(initial: QuoteItem) {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(clock) });
+  mockLoginAs('demo_user');
+  const profile: SecurityProfile = {
+    security_code: code, name: quote.name, type: 'stock', exchange: 'SH',
+    board: null, list_date: null, list_date_basis: null, delist_date: null, listing_status: 'listed',
+    risk_flag: null, former_names: [], code_history: [], master_as_of: t, attribution: '虚构主数据',
+    industry: null, concepts: [], total_shares: null, float_shares: null, suspended: false, sources: [],
+    data_status: 'fresh', data_as_of: null, gaps: [],
+  };
+  server.use(http.get('/api/v1/securities/' + code, () => HttpResponse.json(profile)));
+  const api = serveQuotes([initial]);
+  const client = makeQueryClient(true);
+  render(<AppProviders client={client}><MemoryRouter initialEntries={['/stocks/' + code]}>
+    <Routes><Route path="/stocks/:code" element={<StockPage />} /></Routes>
+  </MemoryRouter></AppProviders>);
+  await waitForQueryCommit(client, mk.profile(code));
+  await waitForQueryCommit(client, key);
+  const head = screen.getByTestId('stock-head');
+  return { client, api, head, read: () => client.getQueryData<QuoteItem>(key)!,
+    refetch: () => actOnQueryUpdate(() => client.refetchQueries({ queryKey: key, exact: true }, { throwOnError: true })) };
+}
+
+function expectHidden(head: HTMLElement) {
+  const h = within(head);
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^—$/);
+  expect(head.querySelector('.sh-quote > span.mono')).toHaveTextContent(/^—$/);
+  for (const label of ['成交量', '成交额']) {
+    expect(h.getByText(label, { selector: 'label' }).parentElement!.querySelector('b')).toHaveTextContent(/^—$/);
+  }
+  expect(h.queryByTestId('quote-stale-tag')).toBeNull();
+  expect(head.querySelector('.sh-quote > .muted.small.mono')).toBeNull();
+  const badge = h.getByTestId('data-status-tag');
+  expect(badge).toHaveAccessibleDescription(/虚构行情缺口/);
+  expect(badge).not.toHaveAccessibleDescription(/数据时间|截至|15:00/);
+  expect(h.getByTestId('quote-gap-note')).not.toHaveTextContent(/数据时间|截至|15:00/);
+  expect(h.getByTestId('gap-licence-link')).toHaveAttribute('href', '/settings/data-licence');
+}
+
+it('F5 304-1 无证帧、心跳、许可通知至 304 始终隐藏行情，304-3 新 200 双向整项替换', async () => {
+  const baseline = empty('data_licence_unavailable');
+  const { client, api, head, read, refetch } = await openStock(baseline);
+  expectHidden(head);
+  await actOnQueryUpdate(() => frame(client));
+  const streamed = { ...baseline, name: '虚构证券新名', price: '11.00', change_pct: '1.0', amount: '100', t, data_as_of: t };
+  expect(read()).toStrictEqual(streamed);
+  expectHidden(head);
+  const badge = within(head).getByTestId('data-status-tag');
+  fireEvent.mouseEnter(badge);
+  const hoverTip = await screen.findByRole('tooltip');
+  expect(hoverTip).toHaveTextContent('虚构行情缺口');
+  expect(hoverTip).not.toHaveTextContent(/数据时间|截至|15:00/);
+  fireEvent.mouseLeave(badge);
+  await waitFor(() => expect(badge).toHaveAttribute('aria-expanded', 'false'));
+  fireEvent.keyDown(badge, { key: 'Enter' });
+  expect(badge).toHaveAttribute('aria-expanded', 'true');
+  const tip = await screen.findByRole('tooltip');
+  expect(tip).toHaveTextContent('虚构行情缺口');
+  expect(tip).not.toHaveTextContent(/数据时间|截至|15:00/);
+  fireEvent.keyDown(badge, { key: 'Escape' });
+  await actOnQueryUpdate(() => heartbeat(client));
+  expect(read()).toStrictEqual(streamed);
+  expectHidden(head);
+  client.setQueryData(['me'], { data_licence_status: 'active' });
+  await actOnQueryUpdate(() => applyStreamEvent(client, {
+    type: 'data_licence', id: null, data: { at: clock, status: 'active', verification_id: null, last_error_code: null },
+  }));
+  expect(client.getQueryState(['me'])?.isInvalidated).toBe(true);
+  expect(read()).toStrictEqual(streamed);
+  expectHidden(head);
+  await refetch();
+  expect(read()).toStrictEqual(baseline);
+  expectHidden(head);
+  // 恢复前再插入较新 SSE，许可转换仍由新 200 整项接管。
+  await actOnQueryUpdate(() => frame(client, { t: '2026-11-02T15:00:01+08:00' }));
+  api.publish([quote]);
+  await refetch();
+  expect(read()).toStrictEqual(quote);
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^10\.00$/);
+  expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
+  await actOnQueryUpdate(() => frame(client));
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^11\.00$/);
+  api.publish([baseline]);
+  await refetch();
+  expect(read()).toStrictEqual(baseline);
+  expectHidden(head);
+  expect(api.requests.map(r => r.status)).toEqual([200, 304, 200, 200]);
+});
+
+it('F5 Y2 清证后重放、心跳和留缓存 304 延续隐藏；等值新 200 恢复 K5 标签', async () => {
+  const initial = { ...quote, formal_close_at: t };
+  const { client, api, head, read, refetch } = await openStock(initial);
+  const tag = () => within(head).queryByTestId('quote-stale-tag');
+  expect(tag()).toHaveTextContent('收盘价·11-02');
+  await actOnQueryUpdate(() => frame(client));
+  expect(tag()).toBeNull();
+  await actOnQueryUpdate(() => frame(client, { price: '11' }));
+  expect(tag()).toBeNull();
+  await actOnQueryUpdate(() => heartbeat(client));
+  await refetch();
+  expect(tag()).toBeNull();
+  expect(read()).not.toHaveProperty('formal_close_at');
+  expect(head).not.toHaveTextContent('收盘价回退，无成交量/额');
+  api.publish([{ ...read() }]);
+  await refetch();
+  expect(tag()).toHaveTextContent('收盘价·11-02');
+  // 新实体本来没有证据键，此次变价没有删键，继续走 K5 的正常判定。
+  await actOnQueryUpdate(() => frame(client, { price: '12.34' }));
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^12\.34$/);
+  expect(tag()).toHaveTextContent('收盘价·11-02');
+});
+
+it('F5 304-2 持证缺行情后页面并呈 SSE 价格、合并截至和 unavailable 缺口', async () => {
+  const baseline = empty('no_source');
+  const { client, head, read, refetch } = await openStock(baseline);
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^—$/);
+  await actOnQueryUpdate(() => frame(client));
+  await refetch();
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^11\.00$/);
+  const h = within(head);
+  expect(h.getByTestId('data-status-tag')).toHaveAccessibleDescription(/数据时间 2026-11-02 15:00/);
+  expect(h.getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'unavailable');
+  expect(h.getByTestId('quote-gap-note')).toHaveTextContent('虚构行情缺口');
+  expect(read().gaps).toStrictEqual(baseline.gaps);
+});

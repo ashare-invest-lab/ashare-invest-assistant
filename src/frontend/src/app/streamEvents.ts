@@ -12,6 +12,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { carryStreamEvidence, hasLicenceGap } from '../lib/individualQuote';
 import { quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
@@ -139,8 +140,9 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
       const freshness = individualQuoteFreshness(qc);
       if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
-        if (!old) return undefined;
+        if (!old || hasLicenceGap(old)) return undefined;
         const next = withQuoteFreshness(old, old.t, freshness);
+        if (next !== old) carryStreamEvidence(qc, old.security_code, false);
         return next === old ? undefined : next;
       });
       return;
@@ -169,11 +171,13 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
           const sameQuote = old.t === patch.t && quoteDecimalsEqual(old, patch);
           const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
-          if (!sameQuote) {
+          const removed = !sameQuote && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
+          if (removed) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
           }
-          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          carryStreamEvidence(qc, code, removed);
+          return freshness && !hasLicenceGap(old) ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
       return;

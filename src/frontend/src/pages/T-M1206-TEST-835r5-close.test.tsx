@@ -112,8 +112,7 @@ describe.each([
     expect(head.getByTestId('quote-gap-note')).not.toHaveTextContent('待日线终值');
   });
 
-  // reason: T-M1206-835-F5
-  it.fails('个股同一收盘整点原串变价后不能标记无证的新价格为收盘价', async () => {
+  it('个股同一收盘整点原串变价后不能标记无证的新价格为收盘价', async () => {
     const { head, change } = await openStock(close, wallClock, false);
     expect(head.getByTestId('quote-stale-tag')).toHaveTextContent('收盘价');
     const cached = await change(close);
