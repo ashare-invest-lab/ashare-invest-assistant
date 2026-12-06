@@ -12,9 +12,7 @@ BJT = dt.timezone(dt.timedelta(hours=8))
 CLOSE = dt.time(15)
 
 
-def trading_day_expiry(
-    conn: Connection, started_at: dt.datetime, days: int
-) -> dt.datetime | None:
+def trading_day_expiry(conn: Connection, started_at: dt.datetime, days: int) -> dt.datetime | None:
     """起点在开市日且早于收盘时，从当天开始计数。"""
     local = started_at.astimezone(BJT)
     start = local.date()

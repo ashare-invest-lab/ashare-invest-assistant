@@ -41,11 +41,15 @@ def _record_stop_loss_cooling(
 ) -> None:
     restrictions = user_restrictions.c
     source_id = uuid.UUID(event_id)
-    if conn.execute(
-        select(restrictions.id).where(
-            restrictions.user_id == owner, restrictions.source_risk_event_id == source_id,
-        )
-    ).first() is not None:
+    if (
+        conn.execute(
+            select(restrictions.id).where(
+                restrictions.user_id == owner,
+                restrictions.source_risk_event_id == source_id,
+            )
+        ).first()
+        is not None
+    ):
         return
 
     # 同一剧集可能在止盈和止损之间切换，重试仍以首次保存的止损证据起算。
@@ -85,9 +89,15 @@ def _record_stop_loss_cooling(
     conn.execute(
         pg_insert(user_restrictions)
         .values(
-            id=uuid.uuid4(), user_id=owner, kind="cooling_off",
-            target_type="security", target_id=code, until=expiry,
-            reason=f"止损事件{event_id}", source_risk_event_id=source_id, created_at=at,
+            id=uuid.uuid4(),
+            user_id=owner,
+            kind="cooling_off",
+            target_type="security",
+            target_id=code,
+            until=expiry,
+            reason=f"止损事件{event_id}",
+            source_risk_event_id=source_id,
+            created_at=at,
         )
         .on_conflict_do_nothing(
             index_elements=[restrictions.user_id, restrictions.source_risk_event_id],
@@ -195,8 +205,12 @@ def record(
             ):
                 if cooling_days is not None:
                     _record_stop_loss_cooling(
-                        conn, owner=owner, code=code, event_id=prior["id"],
-                        days=cooling_days, at=at,
+                        conn,
+                        owner=owner,
+                        code=code,
+                        event_id=prior["id"],
+                        days=cooling_days,
+                        at=at,
                     )
                 continue
             if prior is not None and prior["status"] == "active":
@@ -239,7 +253,12 @@ def record(
         )
         if cooling_days is not None:
             _record_stop_loss_cooling(
-                conn, owner=owner, code=code, event_id=payload["id"], days=cooling_days, at=at,
+                conn,
+                owner=owner,
+                code=code,
+                event_id=payload["id"],
+                days=cooling_days,
+                at=at,
             )
 
 

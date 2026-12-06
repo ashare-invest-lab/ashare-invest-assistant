@@ -21,8 +21,12 @@ def upgrade() -> None:
         schema=SCHEMA,
     )
     op.create_index(
-        INDEX, TABLE, ["user_id", COLUMN],
-        schema=SCHEMA, unique=True, postgresql_where=sa.text("source_risk_event_id IS NOT NULL"),
+        INDEX,
+        TABLE,
+        ["user_id", COLUMN],
+        schema=SCHEMA,
+        unique=True,
+        postgresql_where=sa.text("source_risk_event_id IS NOT NULL"),
     )
 
 
