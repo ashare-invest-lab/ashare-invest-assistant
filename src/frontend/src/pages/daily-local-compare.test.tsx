@@ -48,7 +48,7 @@ const open = '核对本机参考价';
 const region = () => screen.getByRole('region', { name: '本机参考价对照' });
 const table = () => screen.findByRole('table', { name: '缺价卡对照' });
 
-async function mount(data = {} as Record<string, unknown>, me = user) {
+async function mount(data = {} as Record<string, unknown>, me = user, hash = '') {
   const snapshot = { ...report, ...data };
   const serve = vi.fn(() => HttpResponse.json(snapshot));
   server.use(
@@ -57,12 +57,17 @@ async function mount(data = {} as Record<string, unknown>, me = user) {
     http.get('/api/v1/me', () => HttpResponse.json(me)),
   );
   const router = createMemoryRouter([{ path: '/daily-reports/:date', element: <DailyReportPage /> }],
-    { initialEntries: ['/daily-reports/' + date] });
+    { initialEntries: ['/daily-reports/' + date + hash] });
   const client = makeQueryClient(true);
   render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
   if (snapshot.date === date) await screen.findByRole('region', { name: /^逐股卡片/ });
   return { router, client, serve, snapshot };
 }
+
+it('从市场进入日报后在归档返回时定位到账户与市场', async () => {
+  await mount({}, user, '#report-context');
+  expect(screen.getByRole('region', { name: '账户与市场' })).toHaveFocus();
+});
 
 function choose(data: unknown = doc) {
   vi.stubGlobal('Blob', NodeBlob);

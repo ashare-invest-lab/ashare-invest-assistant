@@ -252,6 +252,15 @@ export function DailyReportPage() {
 
 function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?: string; owner?: string }) {
   const [sp, setSp] = useSearchParams();
+  const { hash } = useLocation();
+  const contextSection = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const section = contextSection.current;
+    if (hash === '#report-context' && section) {
+      section.focus({ preventScroll: true });
+      section.scrollIntoView?.({ block: 'start' });
+    }
+  }, [hash, r.date]);
   const gapCount = r.gaps.filter((g) => g.reason !== 'suspended').length;
   const gapHeading = gapCount ? '数据缺口' : '停牌说明';
   const raw = sp.get('filter');
@@ -302,7 +311,7 @@ function DailyReportBody({ r, compareKey, owner }: { r: DailyReport; compareKey?
         </section>
       ) : null}
 
-      <section id="report-context" className="report-section" aria-labelledby="report-context-title">
+      <section id="report-context" ref={contextSection} tabIndex={-1} className="report-section" aria-labelledby="report-context-title">
         <h2 id="report-context-title">账户与市场</h2>
         <div className="report-top">
         <AccountPanel r={r} />
