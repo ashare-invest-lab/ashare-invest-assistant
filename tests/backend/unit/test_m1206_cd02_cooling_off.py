@@ -25,12 +25,17 @@ from app.auth.deps import AuthContext, current_auth, get_engine, get_redis, load
 from app.auth.sessions import Session
 from app.config import Settings, get_settings, load_yaml_dir
 from app.config_files import BusinessConfig
-from app.db.tables.accounts import accounts
+from app.db.tables.accounts import accounts, broker_position_snapshots, import_batches
 from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import suggestion_threads, suggestions
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
-from app.db.tables.signals import non_executable_reasons, user_restrictions
+from app.db.tables.signals import (
+    candidate_signal_events,
+    candidate_signals,
+    non_executable_reasons,
+    user_restrictions,
+)
 from app.db.tables.strategy import (
     engine_policies,
     risk_events,
@@ -352,13 +357,21 @@ class World:
         assert worker.task(self.settings) == 1
 
     def record(
-        self, owner: Owner, point: str | None, *, at: dt.datetime, days: int = 3
+        self,
+        owner: Owner,
+        point: str | None,
+        *,
+        at: dt.datetime,
+        days: int = 3,
+        level: str = "warning",
     ) -> None:
         evidence = (
             []
             if point is None
             else [{"id": "stop", "key": "rc1.event_at:stop_loss", "value": point}]
         )
+        control = _stop_loss_control([item["id"] for item in evidence])
+        control["flags"][0]["level"] = level
         with self.engine.begin() as conn:
             events.record(
                 conn,
@@ -369,7 +382,7 @@ class World:
                 name="虚构证券",
                 at=at,
                 cooling_off_days=days,
-                controls=[_stop_loss_control([item["id"] for item in evidence])],
+                controls=[control],
                 evidence=evidence,
             )
 
@@ -580,10 +593,25 @@ def test_switch_on_stop_loss_creates_single_restriction(world: World) -> None:
 
 
 def _archive_input(
-    world: World, owner: Owner, at: dt.datetime, *, controls: bool = True
+    world: World,
+    owner: Owner,
+    at: dt.datetime,
+    *,
+    controls: bool = True,
+    action: Literal["buy", "hold"] = "hold",
+    suspended: bool = False,
+    policy: Row[Any] | None = None,
 ) -> tuple[Conclusion, Row[Any]]:
     stop = observation("rc1.event_at:stop_loss", at.isoformat(), at, "synthetic")
-    signal = world.signal(at, action="hold", extra_evidence=(stop,))
+    signal = world.signal(at, action=action, extra_evidence=(stop,))
+    facts = MarketFacts(
+        price=Decimal(12),
+        required_cash=Decimal(1200),
+        is_suspended=suspended,
+        list_days=100,
+        limit_locked_up=False,
+        limit_locked_down=False,
+    )
     with world.engine.begin() as conn:
         version = conn.execute(
             select(
@@ -595,11 +623,12 @@ def _archive_input(
             .join(strategies, strategy_versions.c.strategy_id == strategies.c.id)
             .where(strategies.c.owner_user_id == owner.user)
         ).one()
-        policy = conn.execute(
-            insert(engine_policies)
-            .values(version_no=1, config={"content_sha256": "synthetic"})
-            .returning(*engine_policies.c)
-        ).one()
+        if policy is None:
+            policy = conn.execute(
+                insert(engine_policies)
+                .values(version_no=1, config={"content_sha256": "synthetic"})
+                .returning(*engine_policies.c)
+            ).one()
         conn.execute(
             insert(data_snapshots).values(
                 id=signal.snapshot_id,
@@ -608,7 +637,7 @@ def _archive_input(
                 purpose="signal",
                 hash=signal.snapshot_id.hex,
                 items={
-                    "signal_input": signal.model_dump(mode="json"),
+                    **service.snapshot_items(signal, facts),
                     "engine_policy_version_no": policy.version_no,
                     "content_sha256": policy.config["content_sha256"],
                     "risk_account_id": str(owner.account),
@@ -618,6 +647,37 @@ def _archive_input(
                 },
             )
         )
+        candidate_id = None
+        if action == "buy":
+            batch = _id(
+                conn,
+                import_batches,
+                account_id=owner.account,
+                user_id=owner.user,
+                status="committed",
+                kind="positions",
+            )
+            _id(
+                conn,
+                broker_position_snapshots,
+                account_id=owner.account,
+                import_batch_id=batch,
+                as_of=at,
+                cash_balance=5000,
+                cash_available=5000,
+                version_no=1,
+                created_at=at,
+            )
+            candidate_id = service.write_candidate(
+                conn,
+                user_id=owner.user,
+                instance_id=owner.instance,
+                content=signal,
+                facts=facts,
+                market_rules=world.settings.business.market_rules,
+                same_template_cooldown_days=0,
+            )["id"]
+            assert candidate_id is not None
         conclusion = Conclusion.model_validate(
             {
                 "strategy_version_id": version.id,
@@ -627,9 +687,9 @@ def _archive_input(
                 "instance_id": owner.instance,
                 "horizon": "short",
                 "lifecycle": "published",
-                "state": "hold_ok",
+                "state": "entry_ok" if action == "buy" else "hold_ok",
                 "signal": signal,
-                "candidate_signal_id": None,
+                "candidate_signal_id": candidate_id,
                 "priority_weight": "1",
                 "priority_downweighted": False,
                 "dimension_views": [],
@@ -1255,3 +1315,370 @@ def test_archive_and_worker_share_episode(world: World, order: str) -> None:
     if order != "overlap":
         assert row.created_at == (archive_at if order == "archive-first" else worker_at)
     assert row.until == expected_days[row.created_at]
+
+
+@pytest.mark.parametrize(
+    ("price", "retry", "enabled", "expected"),
+    [
+        pytest.param("10", _bj(8), True, True, id="cleared"),
+        pytest.param("12", _bj(8), True, True, id="take-profit"),
+        pytest.param("10", _bj(9, 15), True, False, id="expired"),
+        pytest.param("10", _bj(8), False, False, id="disabled"),
+        pytest.param("10", _bj(1, 11), True, False, id="out-of-order"),
+    ],
+)
+def test_retry_prior_episode_after_calendar_repair(
+    world: World,
+    price: str,
+    retry: dt.datetime,
+    enabled: bool,
+    expected: bool,
+) -> None:
+    owner = world.owner()
+    world.switch(True)
+    with world.engine.begin() as conn:
+        conn.execute(
+            delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
+        )
+    world.run(at=_bj(1))
+    world.run(at=_bj(2), price=price)
+    first, prior = [row.detail["payload"] for row in world.rows(risk_events)]
+    assert prior["id"] == first["id"]
+    assert prior["status"] == ("cleared" if price == "10" else "active")
+    if price == "12":
+        assert prior["message"] == "RC1触发：take_profit"
+    assert world.rows(user_restrictions) == []
+    with world.engine.begin() as conn:
+        _calendar(conn, range(3, 4))
+    world.switch(enabled)
+    for _ in range(2):
+        world.run(at=retry, price=price)
+    rows = world.rows(user_restrictions)
+    if expected:
+        (row,) = rows
+        assert (
+            row.user_id,
+            str(row.source_risk_event_id),
+            row.created_at,
+            row.until,
+        ) == (
+            owner.user,
+            first["id"],
+            retry,
+            _bj(9, 15),
+        )
+    else:
+        assert rows == []
+
+
+def test_retry_uses_earliest_valid_stop_evidence(world: World) -> None:
+    owner = world.owner()
+    with world.engine.begin() as conn:
+        conn.execute(
+            delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
+        )
+    world.record(owner, None, at=_bj(1))
+    world.record(owner, _bj(2).isoformat(), at=_bj(2), level="critical")
+    world.record(owner, _bj(1).isoformat(), at=_bj(2, 11))
+    assert len(world.rows(risk_events)) == 3
+    assert world.rows(user_restrictions) == []
+    with world.engine.begin() as conn:
+        _calendar(conn, range(3, 4))
+    world.record(owner, None, at=_bj(8))
+    (row,) = world.rows(user_restrictions)
+    assert row.until == _bj(9, 15)
+
+
+def test_retry_missing_evidence_is_owner_scoped(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    owner, other = world.owner(), world.owner()
+    world.record(owner, "malformed", at=_bj(1))
+    world.record(owner, "2030-10-01T10:00:00", at=_bj(2), level="critical")
+    event = world.rows(risk_events)[0]
+    # 同证券、同剧集标识的虚构旧数据，仅他人的行有有效证据。
+    with world.engine.begin() as conn:
+        payload = event.detail["payload"]
+        foreign = {
+            **payload,
+            "evidence": [{"key": events.STOP_LOSS_TIME, "value": _bj(1).isoformat()}],
+        }
+        _id(
+            conn,
+            risk_events,
+            user_id=other.user,
+            control=event.control,
+            level=event.level,
+            subject=event.subject,
+            security_code=CODE,
+            created_at=event.created_at,
+            detail={**event.detail, "payload": foreign},
+        )
+    caplog.clear()
+    world.record(owner, None, at=_bj(8), level="critical")
+    assert world.rows(user_restrictions) == []
+    assert (
+        "WARNING",
+        f"RS-03 no_source risk_event_id={payload['id']} issue=stop_loss_event_at",
+    ) in [(r.levelname, r.getMessage()) for r in caplog.records]
+
+
+@pytest.mark.parametrize(
+    "case", ["same-time", "disabled", "calendar-gap", "already-blocked"]
+)
+def test_archive_candidate_cooling(world: World, case: str) -> None:
+    at = _bj(1)
+    owner = world.owner(with_suggestion=False)
+    other = world.owner(with_suggestion=False)
+    world.switch(case != "disabled")
+    candidate, policy = _archive_input(
+        world, owner, at, action="buy", suspended=case == "already-blocked"
+    )
+    peer, _ = _archive_input(world, other, at, action="buy", policy=policy)
+    # 他人的候选也有同刻可见限制，但不属于本批。
+    world.record(other, at.isoformat(), at=at)
+    with world.engine.begin() as conn:
+        if case == "calendar-gap":
+            conn.execute(
+                delete(trading_calendar).where(trading_calendar.c.date == _bj(3).date())
+            )
+        assembly.archive_conclusions(
+            conn, owner.user, CODE, [candidate], policy, settings=world.settings
+        )
+        cooling_query = select(non_executable_reasons.c.id).where(
+            non_executable_reasons.c.signal_id == candidate.candidate_signal_id,
+            non_executable_reasons.c.code == "COOLING_OFF",
+        )
+        first_reason = conn.execute(cooling_query).scalar_one_or_none()
+        assert (first_reason is not None) == (case in {"same-time", "already-blocked"})
+        assembly.archive_conclusions(
+            conn, owner.user, CODE, [candidate], policy, settings=world.settings
+        )
+        states = dict(
+            conn.execute(select(candidate_signals.c.id, candidate_signals.c.state))
+            .tuples()
+            .all()
+        )
+        assert states[peer.candidate_signal_id] == "open"
+        assert (
+            conn.execute(
+                select(non_executable_reasons).where(
+                    non_executable_reasons.c.user_id == other.user
+                )
+            ).first()
+            is None
+        )
+        reasons = conn.execute(
+            select(non_executable_reasons).where(
+                non_executable_reasons.c.signal_id == candidate.candidate_signal_id
+            )
+        ).all()
+        restrictions_found = conn.execute(
+            select(user_restrictions).where(user_restrictions.c.user_id == owner.user)
+        ).all()
+        if case in {"disabled", "calendar-gap"}:
+            assert restrictions_found == reasons == []
+            assert states[candidate.candidate_signal_id] == "open"
+            return
+        (restriction,) = restrictions_found
+        (cooling,) = [reason for reason in reasons if reason.code == "COOLING_OFF"]
+        assert cooling.id == first_reason
+        assert states[candidate.candidate_signal_id] == "blocked"
+        assert cooling.status == "active"
+        assert cooling.release_condition["kind"] == "time"
+        assert (
+            dt.datetime.fromisoformat(cooling.release_condition["at"])
+            == restriction.until
+        )
+        assert cooling.release_condition["check_on"] == ["schedule"]
+        assert cooling.release_condition["machine_checkable"] is True
+        assert {r.code for r in reasons if r.id != cooling.id} == (
+            {"SUSPENDED"} if case == "already-blocked" else set()
+        )
+        transitions = conn.execute(
+            select(candidate_signal_events).where(
+                candidate_signal_events.c.signal_id == candidate.candidate_signal_id,
+                candidate_signal_events.c.to_state == "blocked",
+            )
+        ).all()
+        (blocked,) = transitions
+        assert blocked.cause == "executability_check"
+
+
+def test_archive_retained_candidate_skipped(world: World) -> None:
+    at = _bj(1)
+    owner = world.owner(with_suggestion=False)
+    candidate, policy = _archive_input(world, owner, at, action="buy", controls=False)
+    with world.engine.begin() as conn:
+        assembly.archive_conclusions(
+            conn, owner.user, CODE, [candidate], policy, settings=world.settings
+        )
+        prior = conn.execute(select(suggestions.c.snapshot_id)).scalar_one()
+    world.record(owner, at.isoformat(), at=at)
+    with world.engine.begin() as conn:
+        assert service.active_cooling(
+            conn, owner.user, {candidate.candidate_signal_id}, at
+        )
+        assembly.archive_conclusions(
+            conn,
+            owner.user,
+            CODE,
+            [candidate],
+            policy,
+            settings=world.settings,
+            carry_from_snapshot_id=prior,
+        )
+        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == "open"
+        assert conn.execute(select(non_executable_reasons.c.id)).first() is None
+
+
+@pytest.mark.parametrize("same_time", [False, True], ids=["earlier", "same-time"])
+def test_archive_candidate_before_last_control(world: World, same_time: bool) -> None:
+    owner = world.owner(with_suggestion=False)
+    world.switch(True)
+    at = _bj(2)
+    earlier = at if same_time else _bj(1)
+    candidate, policy = _archive_input(
+        world, owner, earlier, action="buy", controls=False
+    )
+    with world.engine.begin() as conn:
+        second = _id(
+            conn,
+            strategy_instances,
+            user_id=owner.user,
+            account_id=owner.account,
+            strategy_version_id=candidate.strategy_version_id,
+            scope="account",
+            horizon="short",
+            status="active",
+            origin="user",
+            created_at=_bj(1, 9),
+        )
+    stop, _ = _archive_input(
+        world, Owner(owner.user, owner.account, second), at, policy=policy
+    )
+    with world.engine.begin() as conn:
+        assembly.archive_conclusions(
+            conn, owner.user, CODE, [candidate, stop], policy, settings=world.settings
+        )
+        assert conn.execute(select(user_restrictions.c.created_at)).scalar_one() == at
+        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == (
+            "blocked" if same_time else "open"
+        )
+        assert conn.execute(select(non_executable_reasons.c.code)).scalars().all() == (
+            ["COOLING_OFF"] if same_time else []
+        )
+
+
+def test_retry_uses_timestamp_preserved_only_on_cleared_row(world: World) -> None:
+    owner = world.owner()
+    world.record(owner, None, at=_bj(1))
+    (event,) = world.rows(risk_events)
+    payload = event.detail["payload"]
+    checked = {
+        **payload,
+        "status": "cleared",
+        "cleared_at": _bj(2).isoformat(),
+        "evidence": [
+            {"id": "stop", "key": events.STOP_LOSS_TIME, "value": _bj(1).isoformat()}
+        ],
+        "evidence_ids": ["stop"],
+    }
+    with world.engine.begin() as conn:
+        _id(
+            conn,
+            risk_events,
+            user_id=owner.user,
+            control=event.control,
+            level=event.level,
+            subject=event.subject,
+            security_code=CODE,
+            created_at=_bj(2),
+            detail={
+                **event.detail,
+                "evaluated_at": _bj(2).isoformat(),
+                "payload": checked,
+            },
+        )
+    world.switch(True)
+    world.run(at=_bj(8), price="10")
+    (restriction,) = world.rows(user_restrictions)
+    assert (str(restriction.source_risk_event_id), restriction.until) == (
+        payload["id"],
+        _bj(9, 15),
+    )
+
+
+@pytest.mark.parametrize("drafted", [False, True], ids=["released", "drafted"])
+def test_archive_candidate_with_released_reason(world: World, drafted: bool) -> None:
+    at = _bj(2)
+    owner = world.owner(with_suggestion=False)
+    candidate, policy = _archive_input(world, owner, at, action="buy")
+    world.switch(True)
+    with world.engine.begin() as conn:
+        signal = conn.execute(select(candidate_signals)).one()
+        # 模拟已有到期历史，再沿既有调度入口解除。
+        old = service.add_reason(
+            conn,
+            signal_id=signal.id,
+            user_id=owner.user,
+            snapshot_id=signal.snapshot_id,
+            code="COOLING_OFF",
+            release=service.condition("COOLING_OFF", at=at),
+            evidence=signal.evidence,
+            at=at,
+        )
+        service.transition(conn, signal, "blocked", "executability_check", at)
+        assert service.release_due_schedule_reasons(
+            conn, user_id=owner.user, at=at
+        ) == [old]
+        released = conn.execute(select(candidate_signals)).one()
+        assert released.state == "released"
+        if drafted:
+            service.transition(conn, released, "drafted", "user", at)
+        # 手工限制更晚到期，两条限制只产生一个新的 active 原因。
+        _id(
+            conn,
+            user_restrictions,
+            user_id=owner.user,
+            target_id=CODE,
+            target_type="security",
+            kind="cooling_off",
+            created_at=at,
+            until=_bj(13, 15),
+        )
+        assembly.archive_conclusions(
+            conn, owner.user, CODE, [candidate], policy, settings=world.settings
+        )
+        reasons = conn.execute(select(non_executable_reasons)).all()
+        assert len(reasons) == 2
+        (active,) = [row for row in reasons if row.status == "active"]
+        assert active.id != old and active.code == "COOLING_OFF"
+        assert dt.datetime.fromisoformat(active.release_condition["at"]) == _bj(13, 15)
+        assert conn.execute(select(candidate_signals.c.state)).scalar_one() == "blocked"
+
+
+def test_stop_loss_evidence_key_without_value(
+    world: World, caplog: pytest.LogCaptureFixture
+) -> None:
+    owner = world.owner()
+    with world.engine.begin() as conn:
+        events.record(
+            conn,
+            owner=owner.user,
+            account_id=owner.account,
+            instance_id=owner.instance,
+            code=CODE,
+            name="虚构证券",
+            controls=[_stop_loss_control(["stop"])],
+            evidence=[{"id": "stop", "key": events.STOP_LOSS_TIME}],
+            at=_bj(1),
+            cooling_off_days=3,
+        )
+    (event,) = world.rows(risk_events)
+    assert (
+        f"no_source risk_event_id={event.detail['payload']['id']} issue=stop_loss_event_at"
+        in caplog.text
+    )
+    assert world.rows(user_restrictions) == []

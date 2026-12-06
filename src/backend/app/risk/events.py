@@ -29,7 +29,9 @@ def configured_cooling_off_days(config: RiskControlsConfig) -> int | None:
     return cooling.days if cooling.enabled else None
 
 
-def _parse_stop_loss_time(value: str) -> dt.datetime | None:
+def _parse_stop_loss_time(value: object) -> dt.datetime | None:
+    if not isinstance(value, str):
+        return None
     try:
         point = dt.datetime.fromisoformat(value)
     except ValueError:
@@ -60,29 +62,30 @@ def _record_stop_loss_cooling(
     ):
         return
 
-    # 同一剧集可能在止盈和止损之间切换，重试仍以首次保存的止损证据起算。
+    # 止损证据可能散落在同一剧集的多次评估中，包括已解除的投影。
     payload = risk_events.c.detail["payload"]
-    first_evidence = conn.execute(
-        select(payload["evidence"])
-        .where(
+    evidence_rows = conn.scalars(
+        select(payload["evidence"]).where(
             risk_events.c.user_id == owner,
             risk_events.c.control == "stop_take",
             risk_events.c.detail["schema"].astext == SCHEMA,
             payload["id"].astext == event_id,
-            payload["status"].astext == "active",
             func.strpos(func.concat("；", payload["message"].astext, "；"), f"；{STOP_LOSS_FLAG}；")
             > 0,
         )
-        .order_by(risk_events.c.created_at, risk_events.c.id)
-        .limit(1)
-    ).scalar_one_or_none()
-    point = next(
+    ).all()
+    if not evidence_rows:
+        return
+    point = min(
         (
-            _parse_stop_loss_time(str(item["value"]))
-            for item in first_evidence or []
-            if item["key"] == STOP_LOSS_TIME
+            timestamp
+            for evidence in evidence_rows
+            if isinstance(evidence, list)
+            for item in evidence
+            if isinstance(item, dict) and item.get("key") == STOP_LOSS_TIME
+            if (timestamp := _parse_stop_loss_time(item.get("value"))) is not None
         ),
-        None,
+        default=None,
     )
     # 编排者暂定：证据缺口仅记录 warning，同一剧集可重试。
     if point is None or point > at:
@@ -165,6 +168,16 @@ def record(
             and any(f["message"] == STOP_LOSS_FLAG for f in flags)
             else None
         )
+        # 当前止损若沿用 active 剧集，等本次证据入库后再查；其余 prior 在早退前补查。
+        if (
+            prior is not None
+            and control["control"] == "stop_take"
+            and cooling_off_days is not None
+            and (cooling_days is None or prior["status"] == "cleared")
+        ):
+            _record_stop_loss_cooling(
+                conn, owner=owner, code=code, event_id=prior["id"], days=cooling_off_days, at=at
+            )
         if not flags:
             if (
                 control["state"] not in {"ok", "disabled"}
@@ -231,12 +244,11 @@ def record(
                 for e in used:
                     if not e["key"].startswith("rc1.event_at:"):
                         continue
-                    value = str(e["value"])
                     # 冷静期会单独记录时点缺口，风险事件保留原始证据。
                     event_time = (
-                        _parse_stop_loss_time(value)
+                        _parse_stop_loss_time(e.get("value"))
                         if cooling_days is not None and e["key"] == STOP_LOSS_TIME
-                        else dt.datetime.fromisoformat(value)
+                        else dt.datetime.fromisoformat(str(e["value"]))
                     )
                     if event_time is not None:
                         times.append(event_time)

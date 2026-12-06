@@ -300,6 +300,49 @@ def active_cooling(
     return {sid: _last_until(items) for sid, items in deadlines.items()}
 
 
+def attach_cooling_to_candidates(
+    conn: Connection, user_id: uuid.UUID, signal_ids: set[uuid.UUID], at: dt.datetime
+) -> None:
+    if not signal_ids:
+        return
+    candidates = conn.execute(
+        select(signals)
+        .where(signals.c.user_id == user_id, signals.c.id.in_(signal_ids))
+        .order_by(signals.c.id)
+        .with_for_update()
+    ).all()
+    cooling = active_cooling(conn, user_id, {row.id for row in candidates}, at)
+    if not cooling:
+        return
+    active = set(
+        conn.scalars(
+            select(reasons.c.signal_id).where(
+                reasons.c.user_id == user_id,
+                reasons.c.signal_id.in_(cooling),
+                reasons.c.code == "COOLING_OFF",
+                reasons.c.status == "active",
+            )
+        )
+    )
+    for row in candidates:
+        if row.id not in cooling:
+            continue
+        if row.id not in active:
+            add_reason(
+                conn,
+                signal_id=row.id,
+                user_id=user_id,
+                snapshot_id=row.snapshot_id,
+                code="COOLING_OFF",
+                release=condition("COOLING_OFF", at=cooling[row.id]),
+                at=at,
+                evidence=row.evidence,
+                # 旧原因可能已经解除；在候选锁内为此次阻断保留独立的原因历史。
+                salt=str(uuid.uuid4()),
+            )
+        transition(conn, row, "blocked", "executability_check", at)
+
+
 def _refresh_cooling_deadline(conn: Connection, reason: Any, until: dt.datetime | None) -> None:
     release = reason.release_condition or {}
     stamp = until.isoformat() if until is not None else None
