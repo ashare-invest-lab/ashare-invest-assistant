@@ -9,6 +9,7 @@ import json
 import uuid
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -46,6 +47,7 @@ from app.signals.service import (
 )
 
 router = APIRouter(tags=["candidate-signals"])
+BEIJING = ZoneInfo("Asia/Shanghai")
 
 
 class Note(BaseModel):
@@ -214,6 +216,9 @@ def reason_out(row: Any) -> dict[str, Any]:
                 "at": row.cooling_until.isoformat() if row.cooling_until else None,
             },
         )
+    for key in ("detected_at", "released_at"):
+        if body[key] is not None:
+            body[key] = body[key].astimezone(BEIJING)
     return {
         **body,
         "security_code": row.security_code,
