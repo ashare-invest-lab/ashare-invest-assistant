@@ -168,10 +168,10 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
     {
       key: 'ds', header: '数据', width: 72, sortable: false,
       render: (r) => {
-        const { pendingClose, status, asOf } = terminalQuoteDisplay(r, freshness);
+        const { pendingClose, status } = terminalQuoteDisplay(r, freshness);
         return pendingClose
           ? <span className="muted small">{AFTER_HOURS_QUOTE}</span>
-          : <DataStatusTag status={status} asOf={asOf} />;
+          : <DataStatusTag status={status} asOf={r.data_as_of} />;
       },
     },
   ], [freshness]);
