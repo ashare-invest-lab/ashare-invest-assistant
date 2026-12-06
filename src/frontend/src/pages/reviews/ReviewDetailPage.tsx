@@ -17,7 +17,8 @@ import { fmtTime } from '../../lib/format';
 import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_NOTE, REVIEW_METRIC_KEYS } from '../../lib/reviewMetrics';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
 import {
-  emptyJudgement, judgementCountHint, judgementDraft, judgementLimitError, judgementsForRevision,
+  emptyJudgement, incompleteJudgements, judgementCountHint, judgementDraft, judgementLimitError,
+  judgementNoteLimitError, judgementsForRevision,
   judgementStatus, maxJudgements, readJudgementRows, sameJudgements,
 } from './reviewJudgement';
 
@@ -161,12 +162,11 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const currentLessons = normalizeLessons(current?.lessons ?? null);
   const currentJudgement = current ? latestJudgement : draft.baseJudgement;
   const judgement = judgementsForRevision(draft.judgement);
-  const judgementError = judgementLimitError(draft.judgement);
+  const incomplete = incompleteJudgements(draft.judgement);
+  const judgementError = judgementLimitError(judgement) ?? judgementNoteLimitError(incomplete);
   const judgementNeedsConfirmation = draft.judgementNeedsConfirmation || (current !== null && hasMalformed);
-  const baseJudgementFields = draft.baseJudgement.length ? draft.baseJudgement : [emptyJudgement];
-  // An overlong remark in a row with no condition still belongs to the draft during a rebase.
   const draftJudgementChanged = !sameJudgements(judgement, judgementsForRevision(draft.baseJudgement))
-    || (judgementError !== null && !sameJudgements(draft.judgement, baseJudgementFields));
+    || !sameJudgements(incomplete, incompleteJudgements(draft.baseJudgement));
   const latestJudgementChanged = !sameJudgements(currentJudgement, draft.baseJudgement);
   const tags = editedTags ?? currentTags;
   const latestIds = current?.trade_ids ?? draft.baseTradeIds;

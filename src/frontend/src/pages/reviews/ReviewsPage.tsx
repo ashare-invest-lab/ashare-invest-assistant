@@ -32,7 +32,8 @@ function Reviews({ owner }: { owner: string }) {
   const [subject, setSubject] = useState(emptySubject);
   const [picks, setPicks] = useState<TradePick[]>([]);
   const [judgement, setJudgement] = useState(emptyJudgement);
-  const judgementError = judgementLimitError([judgement]);
+  const normalizedJudgements = normalizeJudgements([judgement]);
+  const judgementError = judgementLimitError(normalizedJudgements);
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,
@@ -67,7 +68,7 @@ function Reviews({ owner }: { owner: string }) {
     const body: ReviewCreate = {
       plan_id: planId || null, security_code: code || null, period_start: start, period_end: end,
       plan_version_ids: [], trade_ids: trades.ids, lessons: trim(String(form.get('lessons') ?? '')) || null,
-      tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: normalizeJudgements([judgement]),
+      tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: normalizedJudgements,
     };
     create.mutate(body, { onSuccess: (review) => navigate(`/reviews/${review.id}`) });
   };

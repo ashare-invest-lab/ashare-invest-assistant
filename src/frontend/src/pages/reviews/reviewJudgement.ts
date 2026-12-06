@@ -11,11 +11,15 @@ function exceedsCharacterLimit(value: string, limit: number) {
   return value.length > limit && (value.length > limit * 2 || [...value].length > limit);
 }
 
+export function judgementNoteLimitError(items: ReviewJudgement[]) {
+  return items.some(({ note }) => note !== null && exceedsCharacterLimit(note, 1000))
+    ? '备注最多 1000 个字符。' : null;
+}
+
 export function judgementLimitError(items: ReviewJudgement[]) {
   if (items.length > maxJudgements) return judgementCountHint;
   if (items.some(({ condition_text }) => exceedsCharacterLimit(condition_text, 500))) return '判断文字最多 500 个字符。';
-  if (items.some(({ note }) => note !== null && exceedsCharacterLimit(note, 1000))) return '备注最多 1000 个字符。';
-  return null;
+  return judgementNoteLimitError(items);
 }
 
 export function readJudgementRows(value: unknown) {
@@ -52,6 +56,11 @@ export function normalizeJudgements(items: ReviewJudgement[]) {
 export function judgementsForRevision(items: ReviewJudgement[]) {
   // The API accepts whitespace in a condition, but requires at least one character.
   return items.filter((item) => item.condition_text !== '');
+}
+
+export function incompleteJudgements(items: ReviewJudgement[]) {
+  return items.filter(({ condition_text, note, fulfilled }) =>
+    condition_text === '' && (Boolean(note) || fulfilled !== null));
 }
 
 export function sameJudgements(left: ReviewJudgement[], right: ReviewJudgement[]) {

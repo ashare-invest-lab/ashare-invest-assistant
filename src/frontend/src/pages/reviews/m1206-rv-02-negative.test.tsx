@@ -38,7 +38,7 @@ function detail(current: WireVersion): Omit<ReviewDetail, 'current_version'> & {
   };
 }
 
-function mockReviews(initial?: WireVersion, history: WireVersion[] = [], concurrent?: WireVersion) {
+function mockReviews(initial?: WireVersion, history: WireVersion[] = [], ...concurrent: WireVersion[]) {
   let current = initial;
   let past = history;
   const creations: ReviewCreate[] = [];
@@ -58,15 +58,19 @@ function mockReviews(initial?: WireVersion, history: WireVersion[] = [], concurr
     http.post(`${API}${DETAIL}/versions`, async ({ request }) => {
       const body = await request.json() as ReviewVersionCreate;
       revisions.push(body);
-      if (concurrent && revisions.length === 1) {
-        past = [...past, current!];
-        current = concurrent;
+      if (!current) return HttpResponse.json(null, { status: 404 });
+      const nextVersion = concurrent.shift();
+      if (nextVersion) {
+        past = [...past, current];
+        current = nextVersion;
+      }
+      if (body.base_version_no !== current.version_no) {
         return HttpResponse.json({ error: {
           code: 'VERSION_CONFLICT', message: '版本号已变化', details: { current_version_no: current.version_no },
           request_id: 'm1206-rv-02-r3-fictional-conflict',
         } }, { status: 409 });
       }
-      past = [...past, current!];
+      past = [...past, current];
       current = version(body.base_version_no + 1, attribution(body.judgement), body.lessons);
       return HttpResponse.json(detail(current), { status: 201 });
     }),
@@ -338,5 +342,235 @@ describe('M1206-RV-02 r3 判断标注反例', () => {
     await user.click(submit);
     await screen.findByText('第 3 版笔记');
     expect(revisions).toEqual([expect.objectContaining({ base_version_no: 2, judgement: [{ ...newJudgement, note: '修正备注' }] })]);
+  });
+});
+
+function changeInput(element: HTMLElement, value: string) {
+  fireEvent.change(element, { target: { value } });
+}
+
+describe('M1206-RV-02 r4 判断标注提交边界', () => {
+  it.each([
+    { revision: false, field: '判断文字', key: 'condition_text', max: 500 },
+    { revision: false, field: '备注', key: 'note', max: 1000 },
+    { revision: true, field: '判断文字', key: 'condition_text', max: 500 },
+    { revision: true, field: '备注', key: 'note', max: 1000 },
+  ])('$field 按提交的 $max 个码点校验并保留 Unicode 原文（修订 $revision）', async ({ revision, field, key, max }) => {
+    const user = userEvent.setup();
+    const { creations, revisions } = mockReviews(revision ? version(1, attribution([validJudgement])) : undefined);
+    renderAt(revision ? DETAIL : '/reviews');
+    const form = revision ? await openDraft(user) : await openCreate(user);
+    const requests = revision ? revisions : creations;
+    const submit = form.getByTestId(revision ? 'review-version-submit' : 'submit-review');
+    const formNode = screen.getByTestId(revision ? 'review-version-draft' : 'review-create-form');
+    const expected = revision ? validJudgement : newJudgement;
+    changeInput(form.getByLabelText('判断文字'), expected.condition_text);
+    const input = form.getByLabelText(field);
+
+    // Five code points, including both precomposed and decomposed é.
+    const mixed = '汉😀ée\u0301'.repeat(max / 5);
+    const exact = revision ? ' ' + mixed.slice(1) : mixed;
+    const wrap = (text: string) => field === '判断文字' ? ' ' + text : text + ' \uFEFF';
+    const overflow = revision ? exact + ' ' : wrap(exact + '字');
+    changeInput(input, overflow);
+    expect(input).toHaveValue(overflow);
+    expect(form.getByText(`${field}最多 ${max} 个字符。`)).toBeVisible();
+    expect(submit).toBeDisabled();
+    fireEvent.submit(formNode);
+    expect(requests).toHaveLength(0);
+
+    const raw = revision ? exact : wrap(exact);
+    changeInput(input, raw);
+    expect(input).toHaveValue(raw);
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await screen.findByText(revision ? '第 2 版笔记' : '第 1 版笔记');
+    expect([...exact]).toHaveLength(max);
+    expect(requests).toEqual([expect.objectContaining({ judgement: [{ ...expected, [key]: exact }] })]);
+  });
+
+  it.each([
+    { condition: '虚构条件', note: '', expected: [{ ...newJudgement, condition_text: '虚构条件' }] },
+    { condition: '虚构条件', note: ' \t　', expected: [{ ...newJudgement, condition_text: '虚构条件' }] },
+    { condition: '', note: '字'.repeat(1001), expected: [] },
+    { condition: ' \t　', note: '字'.repeat(1001), expected: [] },
+  ])('新建按裁剪后的条件和备注提交（样例 $#）', async ({ condition, note, expected }) => {
+    const user = userEvent.setup();
+    const { creations } = mockReviews();
+    renderAt('/reviews');
+    const form = await openCreate(user);
+    changeInput(form.getByLabelText('判断文字'), condition);
+    changeInput(form.getByLabelText('备注'), note);
+    await user.click(form.getByTestId('submit-review'));
+    await screen.findByText('第 1 版笔记');
+    expect(creations).toEqual([expect.objectContaining({ judgement: expected })]);
+  });
+
+  it('修订保留空串、空格与 null 原值，主动清空备注发 null，严格空条件省略', async () => {
+    const user = userEvent.setup();
+    const entries = [
+      { ...validJudgement, condition_text: '　 ', note: '' },
+      { ...validJudgement, note: '  ' },
+      { ...validJudgement, note: null },
+      validJudgement,
+    ];
+    const { revisions } = mockReviews(version(1, attribution(entries)));
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    changeInput(form.getByTestId('review-draft-judgement-note-4'), '');
+    await user.click(form.getByRole('button', { name: '添加判断' }));
+    changeInput(form.getByTestId('review-draft-judgement-note-5'), '省略的备注');
+    await user.click(form.getByTestId('review-version-submit'));
+    await screen.findByText('第 2 版笔记');
+    expect(revisions).toEqual([expect.objectContaining({
+      base_version_no: 1, judgement: [...entries.slice(0, 3), { ...validJudgement, note: null }],
+    })]);
+  });
+
+  it('101 条判断清空一个条件后可提交其余 100 条', async () => {
+    const user = userEvent.setup();
+    const entries = Array.from({ length: 101 }, (_, i) => ({ ...validJudgement, condition_text: `虚构条件 ${i + 1}` }));
+    const { revisions } = mockReviews(version(1, attribution(entries)));
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    const submit = form.getByTestId('review-version-submit');
+    changeInput(form.getByLabelText('复盘笔记'), '核对条数');
+    expect(form.getByText('判断最多 100 条。')).toBeVisible();
+    expect(submit).toBeDisabled();
+    fireEvent.submit(screen.getByTestId('review-version-draft'));
+    expect(revisions).toHaveLength(0);
+    changeInput(form.getByTestId('review-draft-judgement-condition-101'), '');
+    expect(form.getByTestId('review-draft-judgement-note-101')).toHaveValue(validJudgement.note);
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await screen.findByText('第 2 版笔记');
+    expect(revisions).toEqual([expect.objectContaining({ base_version_no: 1, judgement: entries.slice(0, 100) })]);
+  });
+});
+
+describe('M1206-RV-02 r4 冲突改底', () => {
+  it.each([
+    { scenario: '仅短备注', note: '本地短备注', fulfilled: null },
+    { scenario: '纯空格备注', note: '   ', fulfilled: null },
+    { scenario: '仅状态为已满足', note: '', fulfilled: true },
+    { scenario: '仅状态为未满足', note: '', fulfilled: false },
+  ])('空条件上的$scenario 在改底后保留，提交时仍省略空条件', async ({ note, fulfilled }) => {
+    const user = userEvent.setup();
+    const { revisions } = mockReviews(version(1, attribution([])), [], version(2, attribution([validJudgement])));
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    const noteInput = form.getByLabelText('备注');
+    const status = form.getByLabelText('判断状态');
+    changeInput(noteInput, note);
+    if (fulfilled !== null) await user.selectOptions(status, String(fulfilled));
+    changeInput(form.getByLabelText('复盘笔记'), '虚构本地笔记');
+    const submit = form.getByTestId('review-version-submit');
+    await user.click(submit);
+    await user.click(await form.findByRole('button', { name: '改以第 2 版为底' }));
+    expect(revisions).toHaveLength(1);
+    expect(form.getByTestId('review-version-rebase-note')).toHaveTextContent('虚构条件 · 已满足 · 虚构备注');
+    expect(form.getByLabelText('判断文字')).toHaveValue('');
+    expect(noteInput).toHaveValue(note);
+    expect(status).toHaveValue(fulfilled === null ? '' : String(fulfilled));
+    await user.click(submit);
+    await screen.findByText('第 3 版笔记');
+    expect(revisions).toEqual([1, 2].map(base_version_no => expect.objectContaining({
+      base_version_no, lessons: '虚构本地笔记', judgement: [],
+    })));
+  });
+
+  it.each(['默认占位', '仅添加', '添加后移除', '填后清回默认'])('%s 在改底时采用他端新增判断', async (scenario) => {
+    const user = userEvent.setup();
+    const { revisions } = mockReviews(version(1, attribution([])), [], version(2, attribution([validJudgement])));
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    if (scenario === '仅添加' || scenario === '添加后移除') {
+      await user.click(form.getByRole('button', { name: '添加判断' }));
+      if (scenario === '添加后移除') await user.click(form.getByRole('button', { name: '移除第 2 条判断' }));
+    }
+    if (scenario === '填后清回默认') {
+      changeInput(form.getByLabelText('备注'), '临时备注');
+      await user.selectOptions(form.getByLabelText('判断状态'), 'false');
+      changeInput(form.getByLabelText('备注'), '');
+      await user.selectOptions(form.getByLabelText('判断状态'), '');
+    }
+    changeInput(form.getByLabelText('复盘笔记'), '虚构本地笔记');
+    const submit = form.getByTestId('review-version-submit');
+    await user.click(submit);
+    await user.click(await form.findByRole('button', { name: '改以第 2 版为底' }));
+    expect(revisions).toHaveLength(1);
+    expect(form.getByLabelText('判断文字')).toHaveValue(validJudgement.condition_text);
+    expect(form.getByLabelText('备注')).toHaveValue(validJudgement.note);
+    await user.click(submit);
+    await screen.findByText('第 3 版笔记');
+    expect(revisions).toEqual([
+      expect.objectContaining({ base_version_no: 1, judgement: [] }),
+      expect.objectContaining({ base_version_no: 2, lessons: '虚构本地笔记', judgement: [validJudgement] }),
+    ]);
+  });
+
+  it.each([
+    { scenario: '再次修改判断', thirdJudgement: { ...validJudgement, condition_text: '第三版条件' } },
+    { scenario: '仅修改笔记', thirdJudgement: validJudgement },
+  ])('连续两次 409，他端$scenario 后仍保留空条件草稿，补全后基于第三版提交', async ({ thirdJudgement }) => {
+    const user = userEvent.setup();
+    const second = version(2, attribution([validJudgement]));
+    const third = version(3, attribution([thirdJudgement]), '他端第三版笔记');
+    const { revisions } = mockReviews(version(1, attribution([])), [], second, third);
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    const lessons = form.getByLabelText('复盘笔记');
+    const condition = form.getByLabelText('判断文字');
+    const note = form.getByLabelText('备注');
+    const status = form.getByLabelText('判断状态');
+    const submit = form.getByTestId('review-version-submit');
+    changeInput(lessons, '虚构本地笔记');
+    changeInput(note, '本地短备注');
+    await user.selectOptions(status, 'false');
+
+    for (const [i, remote] of [validJudgement, thirdJudgement].entries()) {
+      const base = i + 1;
+      await user.click(submit);
+      const conflict = await form.findByTestId('review-version-conflict-latest');
+      expect(conflict).toHaveTextContent(remote.condition_text);
+      expect(revisions).toHaveLength(base);
+      expect(revisions[i]).toMatchObject({ base_version_no: base, judgement: [], lessons: '虚构本地笔记' });
+      await user.click(form.getByRole('button', { name: `改以第 ${base + 1} 版为底` }));
+      expect(revisions).toHaveLength(base);
+      expect(form.getByTestId('review-version-draft-base')).toHaveTextContent(`第 ${base + 1} 版`);
+      const summary = form.getByTestId('review-version-rebase-note');
+      if (base === 1 || thirdJudgement.condition_text !== validJudgement.condition_text) {
+        expect(summary).toHaveTextContent(`${remote.condition_text} · 已满足 · 虚构备注`);
+      } else {
+        expect(summary).toHaveTextContent('他端第三版笔记');
+        expect(summary).not.toHaveTextContent('判断标注');
+      }
+      expect(form.getAllByLabelText('判断文字')).toHaveLength(1);
+      expect(condition).toHaveValue('');
+      expect(note).toHaveValue('本地短备注');
+      expect(status).toHaveValue('false');
+      expect(lessons).toHaveValue('虚构本地笔记');
+    }
+
+    const exact = '😀'.repeat(999) + ' ';
+    changeInput(note, exact + ' ');
+    expect(note).toHaveValue(exact + ' ');
+    expect(form.getByText('备注最多 1000 个字符。')).toBeVisible();
+    expect(submit).toBeDisabled();
+    fireEvent.submit(screen.getByTestId('review-version-draft'));
+    expect(revisions).toHaveLength(2);
+    changeInput(note, exact);
+    expect(condition).toHaveValue('');
+    expect(submit).toBeEnabled();
+    changeInput(condition, '补全本地判断');
+    await user.click(submit);
+    await screen.findByText('第 4 版笔记');
+    expect(revisions).toHaveLength(3);
+    expect(revisions[2]).toMatchObject({
+      base_version_no: 3, lessons: '虚构本地笔记',
+      judgement: [{ condition_text: '补全本地判断', fulfilled: false, note: exact }],
+    });
+    await user.click(await screen.findByTestId('review-version-2'));
+    expect(screen.getByTestId('review-judgement')).toHaveTextContent(validJudgement.condition_text);
   });
 });
