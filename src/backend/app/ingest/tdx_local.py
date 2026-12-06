@@ -215,8 +215,10 @@ def parse_day_bytes(code: str, data: bytes) -> ParseResult:
     return out
 
 
-def parse_lc_bytes(code: str, data: bytes, kind: Kind) -> ParseResult:
-    """分钟结束标签；非法标签整文件拒绝，lc1 按 DS relabel_1300 修复完整日。"""
+def parse_lc_bytes(
+    code: str, data: bytes, kind: Kind, *, quantize_amount: bool = True
+) -> ParseResult:
+    """分钟结束标签；文件层可保留成交额原值，入库默认仍量化到 MONEY。"""
     if kind not in LC_BAR_MINUTES:
         raise ValueError("kind must be lc1 or lc5")
     out = ParseResult()
@@ -267,7 +269,8 @@ def parse_lc_bytes(code: str, data: bytes, kind: Kind) -> ParseResult:
             return out
         day_labels.add(minute)
         end = dt.datetime.combine(day, dt.time(0), BEIJING) + dt.timedelta(minutes=minute)
-        out.bars.append(_bar(code, day, end, prices, volume, quantized_amount))
+        parsed_amount = quantized_amount if quantize_amount else Decimal(repr(float(amount)))
+        out.bars.append(_bar(code, day, end, prices, volume, parsed_amount))
     if kind == "lc1":
         wanted = set(range(571, 690)) | set(range(781, 901))
         repaired: list[TdxBar] = []
