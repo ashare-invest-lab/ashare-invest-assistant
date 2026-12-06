@@ -68,10 +68,16 @@ case "$*" in
     mergeable="${{FAKE_MERGEABLE:-MERGEABLE}}"
     if [ "$3" = 12 ]; then
       if [ -f "$MQ_RT/pr-view-12" ]; then
-        case "${{FAKE_PR_VIEW_RETRY:-$mergeable}}" in
+        retry_index=$(($(grep -c '^pr view 12 ' "$MQ_RT/gh-calls") - 1))
+        retry="${{FAKE_PR_VIEW_RETRY:-$mergeable}}"
+        retry_sequence="${{FAKE_PR_VIEW_SEQUENCE:-}}"
+        if [ -n "$retry_sequence" ]; then
+          retry=$(printf '%s\\n' "$retry_sequence" | cut -d, -f"$retry_index")
+        fi
+        case "$retry" in
           fail) echo boom >&2; exit 7 ;;
           timeout) sleep 2; exit 0 ;;
-          *) mergeable="${{FAKE_PR_VIEW_RETRY:-$mergeable}}" ;;
+          *) mergeable="$retry" ;;
         esac
       else
         touch "$MQ_RT/pr-view-12"
@@ -661,7 +667,7 @@ def test_non_mergeable_pr_is_logged_and_skipped(tmp_path: Path, mergeable: str) 
     [
         ("BLOCKED", "BLOCKED", ["BLOCKED"], 2),
         ("BLOCKED", "BEHIND", ["BLOCKED", "BEHIND"], 2),
-        ("UNKNOWN", "UNKNOWN", ["UNKNOWN"], 4),
+        ("UNKNOWN", "UNKNOWN", ["UNKNOWN"], 8),
     ],
 )
 def test_skip_reason_logged_only_when_it_changes(
@@ -705,17 +711,19 @@ def test_missing_merge_approved_aborts_without_rejection(tmp_path: Path) -> None
     assert "pr merge " not in (rt / "gh-calls").read_text()
 
 
-def test_unknown_retried_as_mergeable_is_merged(tmp_path: Path) -> None:
+def test_unknown_retried_twice_as_mergeable_is_merged(tmp_path: Path) -> None:
     require_tools()
-    result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="MERGEABLE")
+    result, rt = run_merge_case(
+        tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_SEQUENCE="UNKNOWN,UNKNOWN,MERGEABLE"
+    )
     assert result.returncode == 0
     assert "MERGED #12 -> abcdef0" in (rt / "mergeq.log").read_text()
     views = pr_view_calls((rt / "gh-calls").read_text().splitlines())
-    assert len(views) == 2
-    assert views[0] == views[1]
+    assert len(views) == 4
+    assert len(set(views)) == 1
 
 
-def test_unknown_after_retry_is_logged_and_skipped(tmp_path: Path) -> None:
+def test_unknown_after_three_retries_is_logged_and_skipped(tmp_path: Path) -> None:
     require_tools()
     result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY="UNKNOWN")
     assert result.returncode == 0
@@ -723,7 +731,8 @@ def test_unknown_after_retry_is_logged_and_skipped(tmp_path: Path) -> None:
     assert "#12 跳过：mergeable=UNKNOWN" in log and "MERGED" not in log
     assert "检查未过 1 个" in log
     calls = (rt / "gh-calls").read_text().splitlines()
-    assert len(pr_view_calls(calls)) == 2
+    assert len(pr_view_calls(calls)) == 4
+    assert "mergeable UNKNOWN 重查 3 次，仍 UNKNOWN" in log
     assert not any(call.startswith("pr merge ") for call in calls)
 
 
@@ -767,8 +776,9 @@ def test_unknown_retry_error_aborts_round(tmp_path: Path, retry: str, kind: str,
     require_tools()
     result, rt = run_merge_case(tmp_path, FAKE_MERGEABLE="UNKNOWN", FAKE_PR_VIEW_RETRY=retry, FAKE_PR_LIST="12\n13")
     assert result.returncode == 0
-    assert f"{kind} 重查 PR #12 rc={rc}" in (rt / "mergeq.log").read_text()
-    assert f"说明=本轮因 {kind} 放弃（重查 PR #12）" in (rt / "mergeq.heartbeat").read_text()
+    stage = "重查 PR #12（第1次）"
+    assert f"{kind} {stage} rc={rc}" in (rt / "mergeq.log").read_text()
+    assert f"说明=本轮因 {kind} 放弃（{stage}）" in (rt / "mergeq.heartbeat").read_text()
     calls = (rt / "gh-calls").read_text().splitlines()
     assert len(pr_view_calls(calls)) == 2
     assert not any(call.startswith(("pr merge ", "pr view 13 ")) for call in calls)
