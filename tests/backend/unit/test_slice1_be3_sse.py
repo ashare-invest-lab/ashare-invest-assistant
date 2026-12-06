@@ -304,7 +304,7 @@ def read_stream(
             "query_string": b"",
             "headers": headers,
         }
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(5):
             await app(request, receive, send)
 
     asyncio.run(read())
