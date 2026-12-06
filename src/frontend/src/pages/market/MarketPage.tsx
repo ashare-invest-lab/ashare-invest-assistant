@@ -48,6 +48,9 @@ function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') =>
           ? <span className="muted small mono">更新于 {fmtTime(m.data_as_of)}</span>
           : <span className="muted small mono">数据不可用（无数据时点）</span>}
         {history}
+        {m.session === 'non_trading_day' && !q.isPlaceholderData && (
+          <Link to={`/daily-reports/${m.trade_date}#report-context`}>查看 {m.trade_date} 盘后日报</Link>
+        )}
       </div>
       <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
       <MarketBasis m={m} />
