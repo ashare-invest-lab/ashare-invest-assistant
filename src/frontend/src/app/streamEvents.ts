@@ -12,6 +12,7 @@ import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, Tod
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { compareInstants, instantKey, parseInstant } from '../lib/instant';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
@@ -54,7 +55,10 @@ function quotePatch(value: unknown): QuoteUpdate | null {
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
 function isAtLeastAsNew(incoming: string | undefined, current: string | null | undefined): boolean {
-  if (!current) return true;
+  if (!current || incoming === current) return true;
+  const nextInstant = parseInstant(incoming);
+  const currentInstant = parseInstant(current);
+  if (nextInstant && currentInstant) return compareInstants(nextInstant, currentInstant) >= 0;
   const nextAt = quoteTime(incoming);
   const currentAt = quoteTime(current);
   if (nextAt !== null && currentAt !== null) return nextAt >= currentAt;
@@ -64,6 +68,7 @@ function isAtLeastAsNew(incoming: string | undefined, current: string | null | u
 function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
   rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
 ): T[] {
+  const blockTime = instantKey(dataAsOf);
   let changed = false;
   const nextRows = rows.map((row) => {
     const patch = patches?.get(row.security_code);
@@ -72,12 +77,13 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
     if (patch) {
       const { price, change_pct, amount, t } = patch;
       const quote = row.quote;
+      const timeChanged = dataAsOf !== undefined && dataAsOf !== row.data_as_of && blockTime !== instantKey(row.data_as_of);
       if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
-          || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
+          || timeChanged) {
         next = {
           ...row,
           quote: { ...quote, price, change_pct, amount, t },
-          ...(dataAsOf === undefined ? {} : { data_as_of: dataAsOf }),
+          ...(timeChanged ? { data_as_of: dataAsOf } : {}),
         };
       }
     }
@@ -141,21 +147,28 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
     case 'quote': {
       const d = e.data as unknown;
       if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || typeof d.data_as_of !== 'string') return;
+      const dataAsOf = d.data_as_of;
+      const blockTime = instantKey(dataAsOf);
       const updates = d.items.map(quotePatch).filter((q): q is QuoteUpdate => q !== null);
       const byCode = new Map<string, QuotePatch>();
       for (const update of updates) {
         const previous = byCode.get(update.code);
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
-      updateAggregateQuotes(qc, byCode, d.data_as_of);
+      // 保留主线的项级接收条件。无效的块时点不能覆盖缓存时点。
+      updateAggregateQuotes(qc, byCode, blockTime === null ? undefined : dataAsOf);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<QuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
-          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          const sameTime = blockTime === null || dataAsOf === old.data_as_of || blockTime === instantKey(old.data_as_of);
+          const unchanged = sameTime && old.t === patch.t && old.name === patch.name
+            && old.price === patch.price && old.change_pct === patch.change_pct && old.amount === patch.amount;
+          const next = unchanged ? old : { ...old, ...patch, data_as_of: sameTime ? old.data_as_of : dataAsOf };
+          const result = freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          return result === old ? undefined : result;
         });
       }
       return;
