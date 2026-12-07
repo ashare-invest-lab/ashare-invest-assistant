@@ -187,6 +187,7 @@ export function globalErrorAction(e: unknown): GlobalErrorAction {
  * FRESH_DATA_REQUIRED 只出现在写操作（如 manual_refresh），不做自动重试，提示用户按 retry_after_s 再试（裁定 T-F01 #2，评审 m6）。
  */
 export function shouldRetry(failureCount: number, e: unknown): boolean {
+  if (typeof e === 'object' && e !== null && 'name' in e && e.name === 'AbortError') return false;
   if (!(e instanceof ApiError)) return failureCount < 1;
   if (e.code === 'FRESH_DATA_REQUIRED') return false;
   if (e.status === 0 || e.status >= 500) return failureCount < 1;

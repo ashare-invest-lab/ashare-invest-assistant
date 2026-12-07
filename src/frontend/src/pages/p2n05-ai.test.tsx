@@ -206,11 +206,34 @@ it('MSW本项解释只引证券前缀/关联维度，含null/缺键；新记录�
   const legacy = await apiGet<DailyReport>(`/daily-reports/${PREV_REPORT_DATE}`); expect(legacy.stocks.every((s) => !Object.hasOwn(s, 'explanation'))).toBe(true);
 });
 
-it.each([{ name: '缺角色', body: { status: 'approved', username: 'example-unknown-role' } }, { name: '空用户', body: null }])('角色响应成功但$name时仍不渲染调用id', async ({ body }) => {
-  server.use(http.get('*/api/v1/me', () => HttpResponse.json(body)));
-  const explanation = exampleFallbackExplanation('timeout'); const { client } = renderExplanation(<ExplanationView explanation={explanation} evidence={evidence} testId="missing-role" />);
-  await waitFor(() => expect(client.getQueryState(qk.me)?.status).toBe('success')); expect(document.body.textContent).not.toContain(explanation.llm_call_id!);
+it.each([
+  ['缺 ID 与角色', { status: 'approved', username: 'example-unknown-role' }],
+  ['正文为 JSON null', null],
+])('/me 返回 200 但%s，身份确认失败时仍展示解释并隐藏调用 ID', async (_scenario, body) => {
+  server.use(http.get('*/api/v1/me', () => HttpResponse.json(body, { status: 200 })));
+  const explanation = exampleFallbackExplanation('timeout');
+  const { client } = renderExplanation(
+    <ExplanationView explanation={explanation} evidence={evidence} testId="unverified-user" />,
+  );
+  await waitFor(() => expect(client.getQueryState(qk.me)?.status).toBe('error'));
+  expect(client.getQueryState(qk.me)?.error).not.toMatchObject({ status: 401 });
+  expect(screen.getByText(explanation.text)).toBeVisible();
+  expect(document.body.textContent).not.toContain(explanation.llm_call_id!);
 });
+
+it('/me 带合法 ID 但缺角色，确认身份后仍隐藏调用 ID', async () => {
+  server.use(http.get('*/api/v1/me', () => HttpResponse.json({
+    id: 'synthetic-one', status: 'approved', username: 'example-unknown-role',
+  })));
+  const explanation = exampleFallbackExplanation('timeout');
+  const { client } = renderExplanation(
+    <ExplanationView explanation={explanation} evidence={evidence} testId="missing-role" />,
+  );
+  await waitFor(() => expect(client.getQueryState(qk.me)?.status).toBe('success'));
+  expect(screen.getByText(explanation.text)).toBeVisible();
+  expect(document.body.textContent).not.toContain(explanation.llm_call_id!);
+});
+
 it('手动刷新新快照带not_enabled及空调用id，旧卡解释不被异步改写', async () => {
   const sg = await apiGet<Suggestion>(`/suggestions/${suggestionOf('600000.SH')!.id}`); const original = structuredClone(sg.explanation);
   const next = await apiPost<RefreshSuggestionResponse>('/suggestions/refresh', { security_code: sg.security_code });
