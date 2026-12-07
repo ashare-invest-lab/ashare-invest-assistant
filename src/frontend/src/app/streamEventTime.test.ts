@@ -70,14 +70,14 @@ describe('M1206-RT-02 r4', () => {
     expect(s.individual().t).toBe(limit);
   });
 
-  it('B2 合法但矛盾的帧截至隔离，最早值取去重前全部可信项', () => {
+  it('B2 合法但矛盾的帧截至不影响各行使用胜出项的时点', () => {
     const s = setup();
     s.send([first, second], '2026-11-02T10:30:19+08:00');
-    for (const rows of s.rows()) expect(rows.map(r => [r.quote?.t, r.data_as_of])).toEqual([[t, start], [later, start]]);
+    for (const rows of s.rows()) expect(rows.map(r => [r.quote?.t, r.data_as_of])).toEqual([[t, t], [later, later]]);
     expect(s.individual().data_as_of).toBe(t);
     expect(s.individual(second).data_as_of).toBe(later);
     s.send([first, { ...first, t: later }], t, '2');
-    // A3：去重前最小值用于核验帧，本行取胜出项。
+    // A3：同码较早项仍出现在帧中，本行只取胜出项。
     for (const rows of s.rows()) expect(rows[0]).toMatchObject({ quote: { t: later }, data_as_of: later });
   });
 

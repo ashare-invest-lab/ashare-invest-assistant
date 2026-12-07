@@ -4,13 +4,13 @@ import type { ReactNode } from 'react';
 import { clearEtagCache, request } from '../api/client';
 import { qk, useTerminal, useToday } from '../api/queries';
 import type { StreamEventMap } from '../api/streamTypes';
-import type { TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import type { Me, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { terminalQuoteDisplay } from '../features/terminal/terminalQuoteDisplay';
 import { advance } from '../test/timing';
 import { advanceQuoteObservation, quoteFreshnessAt } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck, refreshDueTerminalSessions, terminalSessionNeedsCheck } from '../lib/terminalSessionCheck';
 import { shouldRetry } from '../api/errorPolicy';
-import { clearSessionQueries, makeQueryClient } from './queryClient';
+import { clearSessionQueries, confirmSessionUser, confirmedSessionUser, makeQueryClient } from './queryClient';
 import { streamConfig } from './streamContext';
 import { createStreamConsumer, resyncAfterReconnect } from './streamEvents';
 import { AppProviders } from './AppProviders';
@@ -63,7 +63,7 @@ function expectPrices(qc: ReturnType<typeof makeQueryClient>, price: string) {
   expect(rowsIn(qc).map(rows => rows?.[0].quote?.price)).toEqual([price, price]);
 }
 
-function mockConnection(session: TodayResponse['session'] = 'morning') {
+function mockConnection(session: TodayResponse['session'] = 'morning', firstResponse?: (path: string) => Response) {
   const qc = makeQueryClient(true);
   const reads: { path: string; at: number; etag: string | null; signal?: AbortSignal | null; cache?: RequestCache }[] = [];
   let send: ((event: string, data: unknown, id?: string) => void) | undefined;
@@ -72,7 +72,7 @@ function mockConnection(session: TodayResponse['session'] = 'morning') {
   let streamAttempts = 0;
   let online = true;
   let serve = (path: string, etag: string | null): Response | Promise<Response> =>
-    etag ? new Response(null, { status: 304 }) : response(path);
+    etag ? new Response(null, { status: 304 }) : firstResponse?.(path) ?? response(path);
   const response = (path: string, price = '10.00', account?: string, t?: string) =>
     Response.json(snapshot(path, [row(codes[0], price, t)], session, account), { headers: { ETag: `W/"${price}"` } });
 
@@ -737,14 +737,36 @@ describe('补充审查反例', () => {
     expectPrices(qc, '22.00');
   });
 
-  it('可信新盘中报价能解除服务端旧价的 stale', () => {
+  it('午休原 200 证明旧价超龄时，新盘中报价可解除服务端 stale', async () => {
+    const old = tradeDate + 'T11:29:50+08:00';
+    const initial = [row(codes[0], '10.00', old), row(codes[1])]
+      .map(r => ({ ...r, data_status: 'stale' as const }));
+    const h = mockConnection('lunch_break', path => Response.json(snapshot(path, initial)));
+    vi.setSystemTime(new Date(lunch));
+    try {
+      await advance(0);
+      expect(h.reads.map(read => read.path)).toEqual(['terminal', 'today']);
+      for (const rows of rowsIn(h.qc)) expect(rows?.map(r => r.data_status)).toEqual(['stale', 'stale']);
+      const fresh = item(codes[0], '22.00', tradeDate + 'T11:29:59+08:00');
+      const stale = item(codes[1], '11.00', tradeDate + 'T11:20:00+08:00');
+      h.send('quote', { items: [fresh, stale], data_as_of: stale.t });
+      await advance(0);
+      expectPrices(h.qc, '22.00');
+      for (const rows of rowsIn(h.qc)) {
+        expect(rows?.map(r => r.quote?.t)).toEqual([fresh.t, stale.t]);
+        expect(rows?.map(r => r.data_status)).toEqual(['fresh', 'stale']);
+      }
+    } finally { h.close(); }
+  });
+
+  it('缺少原 200 时，新盘中报价仍保留未知原因的服务端 stale', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(lunch) });
     const initial = { ...row(codes[0]), data_status: 'stale' as const };
-    const qc = seed([initial, { ...initial, security_code: codes[1] }]);
-    const fresh = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
-    const stale = item(codes[1], '11.00', tradeDate + 'T11:20:00+08:00');
-    createStreamConsumer(qc)(message('quote', { items: [fresh, stale], data_as_of: stale.t }));
+    const qc = seed([initial]);
+    const fresh = item(codes[0], '22.00', tradeDate + 'T11:29:59+08:00');
+    createStreamConsumer(qc)(message('quote', { items: [fresh], data_as_of: fresh.t }));
     expectPrices(qc, '22.00');
-    for (const rows of rowsIn(qc)) expect(rows?.map(r => r.data_status)).toEqual(['fresh', 'stale']);
+    for (const rows of rowsIn(qc)) expect(rows?.map(r => r.data_status)).toEqual(['stale']);
   });
 
   it('明确空态提交后旧重放不恢复已撤下的行情', async () => {
@@ -986,23 +1008,105 @@ it('项、帧、心跳分别应用微秒上界和公历校验，保留合法原�
   }
 });
 
-it('前一会话的登出完成时不能清除已认证的新主体', async () => {
+const nextUser: Me = {
+  id: 'fixture-b', username: 'fixture-b', display_name: '虚构用户乙', role: 'user',
+  status: 'approved', entitlements: {}, data_licence_status: 'not_set',
+};
+
+it.each([
+  { outcome: '删除 Cookie 最后生效', subject: undefined, navigations: 1 },
+  { outcome: '后到登录 Cookie 仍有效', subject: nextUser, navigations: 0 },
+])('前一会话的登出 204 正常结算并复核 /me：$outcome', async ({ subject, navigations }) => {
   const { useLogout } = await import('../api/accountQueries');
   const qc = makeQueryClient(true);
   const pending = deferred<Response>();
-  const fetch = vi.spyOn(globalThis, 'fetch').mockReturnValue(pending.promise);
-  const view = renderHook(useLogout, {
+  const verification = deferred<Response>();
+  const onLoggedOut = vi.fn();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/v1/auth/logout' && init?.method === 'POST') return pending.promise;
+    if (path === '/api/v1/me' && init?.method === 'GET') return verification.promise;
+    throw new Error('意外的会话请求');
+  });
+  const view = renderHook(() => useLogout(onLoggedOut), {
     wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
   });
   try {
     const finished = view.result.current.mutateAsync().catch(error => error.name);
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     clearSessionQueries(qc);
-    qc.setQueryData(qk.me, { id: 'fixture-b' });
-    pending.resolve(new Response(null, { status: 204 }));
-    await act(async () => { expect(await finished).toBe('AbortError'); });
-    expect(qc.getQueryData(qk.me)).toEqual({ id: 'fixture-b' });
+    qc.setQueryData(qk.me, nextUser);
+    confirmSessionUser(qc, nextUser.id);
+    qc.setQueryData(aggregateKeys[0], snapshot('terminal', [row(codes[0])], 'morning', nextUser.id));
+    await act(async () => {
+      pending.resolve(new Response(null, { status: 204 }));
+      expect(await finished).toBeUndefined();
+    });
+    expect(qc.getQueryData(qk.me)).toBeUndefined();
+    expect(qc.getQueryData(aggregateKeys[0])).toBeUndefined();
+    expect(onLoggedOut).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const [url, init] = fetch.mock.calls[1];
+    expect(url).toBe(new URL('/api/v1/me', window.location.origin).href);
+    expect([init?.method, init?.credentials, init?.cache, new Headers(init?.headers).get('If-None-Match')])
+      .toEqual(['GET', 'same-origin', 'no-store', null]);
+
+    await act(async () => {
+      verification.resolve(subject ? Response.json(subject) : Response.json({
+        error: { code: 'AUTH_REQUIRED', message: '请登录', details: null },
+      }, { status: 401 }));
+    });
+    await waitFor(() => expect(qc.isFetching({ queryKey: qk.me })).toBe(0));
+    expect(qc.getQueryData(qk.me)).toEqual(subject);
+    expect(confirmedSessionUser(qc)).toBe(subject?.id);
+    expect(onLoggedOut).toHaveBeenCalledTimes(navigations);
   } finally { view.unmount(); qc.clear(); }
+});
+
+it('旧会话的登出失败不清除已认证的新主体', async () => {
+  const { useLogout } = await import('../api/accountQueries');
+  const qc = makeQueryClient(true);
+  const pending = deferred<Response>();
+  const onLoggedOut = vi.fn();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockReturnValue(pending.promise);
+  const view = renderHook(() => useLogout(onLoggedOut), {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+  try {
+    const finished = view.result.current.mutateAsync().catch(error => error.name);
+    await waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+    clearSessionQueries(qc);
+    qc.setQueryData(qk.me, nextUser);
+    confirmSessionUser(qc, nextUser.id);
+    await act(async () => {
+      pending.resolve(new Response(null, { status: 500 }));
+      expect(await finished).toBe('AbortError');
+    });
+    expect(qc.getQueryData(qk.me)).toEqual(nextUser);
+    expect(confirmedSessionUser(qc)).toBe(nextUser.id);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(onLoggedOut).not.toHaveBeenCalled();
+  } finally { view.unmount(); qc.clear(); }
+});
+
+it('显式取消的旧会话登出即使收到 204 也仍然取消', async () => {
+  const qc = makeQueryClient(true);
+  const pending = deferred<Response>();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockReturnValue(pending.promise);
+  const controller = new AbortController();
+  try {
+    const finished = request('POST', '/auth/logout', { signal: controller.signal }).catch(error => error.name);
+    expect(fetch).toHaveBeenCalledOnce();
+    clearSessionQueries(qc);
+    qc.setQueryData(qk.me, nextUser);
+    confirmSessionUser(qc, nextUser.id);
+    controller.abort();
+    pending.resolve(new Response(null, { status: 204 }));
+    expect(await finished).toBe('AbortError');
+    expect(qc.getQueryData(qk.me)).toEqual(nextUser);
+    expect(confirmedSessionUser(qc)).toBe(nextUser.id);
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally { qc.clear(); }
 });
 
 it.each([200, 304])('旧归属的迟到 %i 被拒后，下次两页复核也不能复用旧实体', async status => {
@@ -1128,14 +1232,24 @@ it.each([true, false])('建议摘要换卡时立即按新卡和本行行情重�
   expect(rowsIn(qc)[0]?.[0]).toMatchObject({ suggestion: summary, data_as_of: nextAsOf });
 });
 
-it('REST 时尚未超龄的服务端 stale 不因后来心跳使旧价超龄而解除', () => {
-  const current = tradeDate + 'T11:29:50+08:00';
+it('REST 时尚未超龄的服务端 stale 不因后来心跳使旧价超龄而解除', async () => {
+  const current = tradeDate + 'T11:29:40+08:00';
+  const checked = tradeDate + 'T11:29:50+08:00';
   const later = tradeDate + 'T13:30:00+08:00';
-  const qc = seed([{ ...row(codes[0], '20', current), data_status: 'stale' }]);
-  const consume = createStreamConsumer(qc);
-  consume(message('heartbeat', { at: later }));
-  consume(message('quote', { items: [item(codes[0], '21', later)], data_as_of: later }, '2'));
-  for (const rows of rowsIn(qc)) expect(rows?.[0]).toMatchObject({ quote: { t: later, price: '21' }, data_status: 'stale' });
+  const initial = { ...row(codes[0], '20', current), data_status: 'stale' as const };
+  const h = mockConnection('morning', path => Response.json({
+    ...snapshot(path, [initial], 'morning'), server_time: checked,
+  }, { headers: { ETag: 'W/"unknown-stale"' } }));
+  vi.setSystemTime(new Date(later));
+  try {
+    await advance(0);
+    expect(h.reads.map(read => read.path)).toEqual(['terminal', 'today']);
+    for (const rows of rowsIn(h.qc)) expect(rows?.[0]).toMatchObject({ quote: { t: current, price: '20' }, data_status: 'stale' });
+    h.send('heartbeat', { at: later });
+    h.send('quote', { items: [item(codes[0], '21', later)], data_as_of: later }, '2');
+    await advance(0);
+    for (const rows of rowsIn(h.qc)) expect(rows?.[0]).toMatchObject({ quote: { t: later, price: '21' }, data_status: 'stale' });
+  } finally { h.close(); }
 });
 
 it('个股普通 200 提交前只有计龄心跳时仍接受同瞬时的 REST 更正', async () => {

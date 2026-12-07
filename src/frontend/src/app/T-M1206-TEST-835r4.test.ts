@@ -108,7 +108,7 @@ describe('T-M1206-TEST-835r4 独立复验', () => {
     }
   });
 
-  it('拒绝畸形帧截至，跟随合法项更新但隔离不匹配的聚合截至', () => {
+  it('拒绝畸形帧截至，合法但不匹配时聚合截至随胜出项更新', () => {
     const s = scenario();
     const initial = s.aggregate();
     s.send([item], '2026-11-31T10:30:10+08:00');
@@ -117,7 +117,7 @@ describe('T-M1206-TEST-835r4 独立复验', () => {
     expect(s.aggregate()).toEqual(initial);
     expect(s.individual().t).toBe(prior);
     s.send([item, { ...peer, t: '2026-12-06T10:30:11+08:00' }], '2026-12-06T10:30:11+08:00');
-    for (const rows of s.aggregate()) expect(rows[0]).toMatchObject({ quote: { t: now }, data_as_of: prior });
+    for (const rows of s.aggregate()) expect(rows[0]).toMatchObject({ quote: { t: now }, data_as_of: now });
     expect(s.individual().data_as_of).toBe(now);
   });
 
