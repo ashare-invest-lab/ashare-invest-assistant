@@ -38,6 +38,68 @@ from app.signals.service import transition as signal_transition
 router = APIRouter(tags=["plan-drafts"])
 
 
+def _draft_input_scope(
+    conn: Connection,
+    scope: LockScope,
+    owner: uuid.UUID,
+    ids: list[uuid.UUID],
+    *,
+    draft_ids: tuple[uuid.UUID, ...] = (),
+) -> list[Row[Any]]:
+    selected = ids
+    snapshot_accounts: set[uuid.UUID] = set()
+    codes: set[str] = set()
+    for identifier in draft_ids:
+        draft = own(conn, owner, identifier)
+        selected = draft.signal_ids
+        codes.add(draft.security_code)
+        scope.bindings.append((draft.signal_ids, draft.status, draft.snapshot_id))
+        snap = conn.execute(
+            select(data_snapshots.c["items"], data_snapshots.c.hash).where(
+                data_snapshots.c.user_id == owner, data_snapshots.c.id == draft.snapshot_id
+            )
+        ).first()
+        if snap:
+            scope.snapshots(conn, owner, [draft.snapshot_id])
+            items = snap._mapping["items"]
+            ctx = items.get("plan_draft_context") if isinstance(items, dict) else None
+            account = ctx.get("account_id") if isinstance(ctx, dict) else None
+            scope.bindings.append((snap._mapping["hash"], account))
+            # confirm applies its original replay/stale error precedence.
+            with suppress(ValueError):
+                snapshot_accounts.add(uuid.UUID(str(account)))
+    signals = conn.execute(
+        select(candidate_signals)
+        .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(selected))
+        .order_by(candidate_signals.c.id, candidate_signals.c.created_at)
+    ).all()
+    scope.parents(
+        conn,
+        owner,
+        codes | {r.security_code for r in signals},
+        {r.instance_id for r in signals},
+        versions={r.strategy_version_id for r in signals},
+        account_ids=snapshot_accounts,
+    )
+    scope.include(
+        conn,
+        user_restrictions,
+        select(user_restrictions).where(
+            user_restrictions.c.user_id == owner, user_restrictions.c.removed_at.is_(None)
+        ),
+    )
+    scope.candidates(conn, owner, selected, drafts=selected)
+    scope.reason_snapshots(conn, owner, selected)
+    scope.include(
+        conn,
+        plan_drafts,
+        select(plan_drafts).where(
+            plan_drafts.c.user_id == owner, plan_drafts.c.id.in_(draft_ids)
+        ),
+    )
+    return list(signals)
+
+
 def lock_draft_inputs(
     conn: Connection,
     owner: uuid.UUID,
@@ -46,57 +108,7 @@ def lock_draft_inputs(
     draft_ids: tuple[uuid.UUID, ...] = (),
 ) -> LockScope:
     def discover(scope: LockScope) -> LockScope:
-        selected = ids
-        snapshot_accounts: set[uuid.UUID] = set()
-        codes: set[str] = set()
-        for identifier in draft_ids:
-            draft = own(conn, owner, identifier)
-            selected = draft.signal_ids
-            codes.add(draft.security_code)
-            scope.bindings.append((draft.signal_ids, draft.status, draft.snapshot_id))
-            snap = conn.execute(
-                select(data_snapshots.c["items"], data_snapshots.c.hash).where(
-                    data_snapshots.c.user_id == owner, data_snapshots.c.id == draft.snapshot_id
-                )
-            ).first()
-            if snap:
-                scope.snapshots(conn, owner, [draft.snapshot_id])
-                ctx = snap._mapping["items"].get("plan_draft_context")
-                account = ctx.get("account_id") if isinstance(ctx, dict) else None
-                scope.bindings.append((snap._mapping["hash"], account))
-                # confirm applies its original replay/stale error precedence.
-                with suppress(ValueError):
-                    snapshot_accounts.add(uuid.UUID(str(account)))
-        signals = conn.execute(
-            select(candidate_signals)
-            .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(selected))
-            .order_by(candidate_signals.c.id, candidate_signals.c.created_at)
-        ).all()
-        scope.parents(
-            conn,
-            owner,
-            codes | {r.security_code for r in signals},
-            {r.instance_id for r in signals},
-            versions={r.strategy_version_id for r in signals},
-            account_ids=snapshot_accounts,
-        )
-        scope.include(
-            conn,
-            user_restrictions,
-            select(user_restrictions).where(
-                user_restrictions.c.user_id == owner, user_restrictions.c.removed_at.is_(None)
-            ),
-        )
-        scope.candidates(conn, owner, selected, drafts=selected)
-        scope.reason_snapshots(conn, owner, selected)
-        scope.include(
-            conn,
-            plan_drafts,
-            select(plan_drafts).where(
-                plan_drafts.c.user_id == owner, plan_drafts.c.id.in_(draft_ids)
-            ),
-        )
-
+        _draft_input_scope(conn, scope, owner, ids, draft_ids=draft_ids)
         return scope
 
     return verified(conn, discover)
@@ -202,15 +214,26 @@ def generate(
 ) -> dict[str, Any]:
     with engine.begin() as conn:
         s.owner_lock(conn, auth.user_id)
+        from app.plans.generation import GenerationSources, generation_sources
         from app.plans.generation import generate as assemble
 
-        locked = lock_draft_inputs(conn, auth.user_id, body.signal_ids)
+        def discover(scope: LockScope) -> tuple[LockScope, GenerationSources]:
+            rows = _draft_input_scope(conn, scope, auth.user_id, body.signal_ids)
+            codes = {r._mapping["security_code"] for r in rows}
+            sources: GenerationSources = (None, None)
+            if len(codes) == 1:
+                sources = generation_sources(
+                    conn, scope, auth.user_id, codes.pop(), dt.datetime.now(dt.UTC)
+                )
+            return scope, sources
+
+        locked, sources = verified(conn, discover)
         signals = candidates(conn, auth.user_id, body.signal_ids, locked=locked)
         from app.plans.budgets import BudgetExhaustedError, block
 
         now = dt.datetime.now(dt.UTC)
         try:
-            identifier = assemble(conn, auth.user_id, signals, cfg, now)
+            identifier = assemble(conn, auth.user_id, signals, cfg, now, sources)
         except BudgetExhaustedError as exc:
             reasons = block(conn, auth.user_id, signals, exc.allocations, now)
         else:
@@ -355,7 +378,7 @@ def confirm(
                 market_rule_versions.c.id == d.market_rule_version_id
             )
         ).scalar_one_or_none()
-        if source is None or rules is None:
+        if source is None or rules is None or not isinstance(source._mapping["items"], dict):
             raise AppError(E.PLAN_DRAFT_STALE, details={"status": "stale"})
         ctx = source.items.get("plan_draft_context")
         if not ctx or source.items.get("schema_version") != "p2n07-draft-input-v1":

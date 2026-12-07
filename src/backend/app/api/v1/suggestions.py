@@ -113,11 +113,11 @@ def refresh_interval(conn: Connection, user_id: uuid.UUID, now: dt.datetime) -> 
 def refresh(
     body: Refresh, auth: AuthDep, engine: EngineDep, settings: SettingsDep, redis: RedisDep
 ) -> dict[str, Any]:
-    now = dt.datetime.now(dt.UTC)
     with engine.begin() as conn:
         owner_lock(conn, auth.user_id)
 
-        def discover(scope: LockScope) -> SuggestionInput:
+        def discover(scope: LockScope) -> tuple[SuggestionInput, LockScope]:
+            now = dt.datetime.now(dt.UTC)
             code = normalize_code(conn, body.security_code)
             status = live_status(conn, auth.user_id)
             if status != "active":
@@ -141,21 +141,22 @@ def refresh(
                 raise AppError(
                     ErrorCode.MAINTENANCE, details={"issue": "refresh_snapshot_id_mismatch"}
                 )
-            threshold = settings.business.realtime.intervals.effective_stale_threshold_s
-            if (
-                content.data_status != "fresh"
-                or content.gaps
-                or (now - content.data_as_of).total_seconds() > threshold
-            ):
-                raise AppError(
-                    ErrorCode.FRESH_DATA_REQUIRED,
-                    details={"data_as_of": content.data_as_of.isoformat()},
-                )
             scope.bindings.append((code, snapshot._mapping["id"], snapshot._mapping["hash"]))
             archive_scope(conn, scope, auth.user_id, content)
-            return content
+            return content, scope
 
-        content = verified(conn, discover)
+        content, locked = verified(conn, discover)
+        now = dt.datetime.now(dt.UTC)
+        threshold = settings.business.realtime.intervals.effective_stale_threshold_s
+        if (
+            content.data_status != "fresh"
+            or content.gaps
+            or (now - content.data_as_of).total_seconds() > threshold
+        ):
+            raise AppError(
+                ErrorCode.FRESH_DATA_REQUIRED,
+                details={"data_as_of": content.data_as_of.isoformat()},
+            )
         code = content.security_code
         interval = refresh_interval(conn, auth.user_id, now)
         key = "suggestion-refresh:" + str(auth.user_id) + ":" + code
@@ -164,7 +165,9 @@ def refresh(
                 ErrorCode.SUGGESTION_REFRESH_TOO_FREQUENT,
                 details={"retry_after_s": max(1, redis.ttl(key))},
             )
-        return archive_locked(conn, user_id=auth.user_id, content=content, origin="manual_refresh")
+        return archive_locked(
+            conn, locked=locked, user_id=auth.user_id, content=content, origin="manual_refresh"
+        )
 
 
 @router.get("/suggestions/{identifier}")

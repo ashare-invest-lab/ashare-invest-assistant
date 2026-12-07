@@ -4110,6 +4110,8 @@ def _first_keys(
         "engine_policies",
         "signal_events",
         "notifications",
+        "user_data_licences",
+        "market_rule_versions",
     ]
     keys: dict[str, list[tuple[Any, ...]]] = {}
     writes = []
@@ -4131,6 +4133,8 @@ def _first_keys(
                 "data_snapshots",
                 "engine_policies",
                 "signal_events",
+                "user_data_licences",
+                "market_rule_versions",
             }
             else "SHARE"
             if table in {"users", "securities", "strategy_versions", "strategies"}
@@ -4332,7 +4336,9 @@ def test_scope_budget_transaction_owner(
             assert observer.execute(select(signal_event_projections)).all() == []
 
 
-@pytest.mark.parametrize("case", ["unstable", "limited_and_invalid", "invalid"])
+@pytest.mark.parametrize(
+    "case", ["unstable", "limited_and_invalid", "invalid", "stale_wait", "stale_scope"]
+)
 def test_refresh_validates_scope_before_rate_charge(
     batch: Batch, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
@@ -4344,16 +4350,18 @@ def test_refresh_validates_scope_before_rate_charge(
 
     at = BASE
 
+    clock = BASE + dt.timedelta(seconds=2)
+
     class RefreshClock:
         @classmethod
         def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
-            return (BASE + dt.timedelta(seconds=2)).astimezone(tz)
+            return clock.astimezone(tz)
 
     monkeypatch.setattr(api, "dt", SimpleNamespace(datetime=RefreshClock, UTC=dt.UTC))
     contents_by_id = []
     for j in range(4 if case == "unstable" else 1):
         row = batch.add(at=at + dt.timedelta(microseconds=j))
-        if case != "unstable":
+        if case in {"invalid", "limited_and_invalid"}:
             row = row.model_copy(update={"instance_id": uuid.uuid4()})
         content = SuggestionInput(
             security_code=CODE,
@@ -4380,23 +4388,48 @@ def test_refresh_validates_scope_before_rate_charge(
     acquire = LockScope.acquire
 
     def advance(scope: LockScope, conn: Connection) -> None:
+        nonlocal clock
         acquire(scope, conn)
         attempts.append(_backend_pid(conn))
         if case == "unstable":
             add_snapshot(len(attempts))
+        elif case == "stale_scope":
+            clock += dt.timedelta(seconds=2)
 
     monkeypatch.setattr(LockScope, "acquire", advance)
     monkeypatch.setattr(api, "live_status", lambda *_: "active")
     monkeypatch.setattr(api, "refresh_interval", lambda *_: 60)
     redis = Mock()
-    redis.set.return_value = case == "invalid"
+    redis.set.return_value = case in {"invalid", "stale_wait", "stale_scope"}
     redis.ttl.return_value = 30
     client = batch.world.client(batch.owner)
     assert isinstance(client.app, FastAPI)
     client.app.dependency_overrides[get_redis] = lambda: redis
     with _business_sql(batch.world.engine) as log:
-        reply = client.post("/api/v1/suggestions/refresh", json={"security_code": CODE})
-    if case == "unstable":
+        if case in {"stale_wait", "stale_scope"}:
+            threshold = batch.world.settings.business.realtime.intervals.effective_stale_threshold_s
+            clock = at + dt.timedelta(seconds=threshold - 1)
+        if case == "stale_wait":
+            from app.signals.locks import owner_lock
+
+            with ThreadPoolExecutor(1) as pool:
+                with batch.world.engine.begin() as holder:
+                    owner_lock(holder, batch.user)
+                    future = pool.submit(
+                        client.post, "/api/v1/suggestions/refresh", json={"security_code": CODE}
+                    )
+                    _wait_for(lambda: _has_waiter(holder))
+                    clock += dt.timedelta(seconds=2)
+                reply = future.result(WATCHDOG)
+        else:
+            reply = client.post("/api/v1/suggestions/refresh", json={"security_code": CODE})
+    if case in {"stale_wait", "stale_scope"}:
+        assert len(attempts) == 1
+        assert reply.status_code == 503, reply.text
+        assert reply.json()["error"]["code"] == "FRESH_DATA_REQUIRED"
+        redis.set.assert_not_called()
+        assert contents(batch.world, suggestions, suggestion_threads) == [[], []]
+    elif case == "unstable":
         assert len(attempts) == 3
         assert reply.status_code == 503
         error = reply.json()["error"]
@@ -4818,6 +4851,7 @@ def test_plan_worker_close_revise_first_locks(
         "archive_terminal",
         "write_hold",
         "post_close_mixed",
+        "post_close_no_result",
     ],
 )
 def test_archive_candidate_first_locks_by_entry(batch: Batch, case: str) -> None:
@@ -4926,6 +4960,8 @@ def test_archive_candidate_first_locks_by_entry(batch: Batch, case: str) -> None
 
             def produce(instance: Row[Any]) -> list[tuple[Any, MarketFacts]]:
                 if instance._mapping["id"] == other.instance_id:
+                    if case == "post_close_no_result":
+                        conn.execute(select(strategy_instances.c.id).where(False)).one()
                     raise ValueError("invalid_fictional_input")
                 if instance._mapping["id"] == row.instance_id:
                     return [(row.signal, facts)]
@@ -4941,6 +4977,16 @@ def test_archive_candidate_first_locks_by_entry(batch: Batch, case: str) -> None
                 "instance_failed",
                 "snapshot_already_evaluated",
             ]
+            if case == "post_close_no_result":
+                failed = next(r for r in result_rows if r["diagnostic"] == "instance_failed")
+                assert (failed["instance_id"], failed["error_type"]) == (
+                    str(other.instance_id),
+                    "NoResultFound",
+                )
+                healthy = next(
+                    r for r in result_rows if r["diagnostic"] == "snapshot_already_evaluated"
+                )
+                assert healthy["id"] == str(signal_id)
             expected.pop("candidate_signals")
             expected["user_restrictions"] = [(restriction,)]
     keys, writes = _first_keys(log)
@@ -4958,7 +5004,7 @@ def test_archive_candidate_first_locks_by_entry(batch: Batch, case: str) -> None
         ]
 
 
-@pytest.mark.parametrize("source", ["owned", "offline"])
+@pytest.mark.parametrize("source", ["owned", "offline", "wrong_purpose"])
 def test_daily_scope_expands_before_first_dml(
     batch: Batch, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
@@ -4983,7 +5029,7 @@ def test_daily_scope_expands_before_first_dml(
             )
         )
         _id(conn, watchlist_items, user_id=batch.user, security_code=codes[1])
-        if source == "owned":
+        if source != "offline":
             ten = Decimal(10)
             bars = [
                 DailyBar(code, BASE.date(), "none", ten, ten, ten, ten, None, ten, ten, None)
@@ -5042,6 +5088,30 @@ def test_daily_scope_expands_before_first_dml(
     cfg = batch.world.settings.model_copy(
         update={"daily_bars_source": "off" if source == "offline" else "fake"}
     )
+    if source == "wrong_purpose":
+        from app.common.errors import AppError, ErrorCode
+
+        with batch.world.engine.begin() as conn:
+            prepared, _ = daily.prepare_owned_snapshot(conn, batch.user, BASE.date())
+            assert prepared is not None
+            conn.execute(
+                insert(data_snapshots).values(
+                    id=prepared.id,
+                    user_id=batch.user,
+                    purpose="alert",
+                    items=prepared.items,
+                    hash=prepared.hash,
+                    created_at=BASE,
+                )
+            )
+        evaluate = Mock(wraps=daily.evaluate_payload)
+        monkeypatch.setattr(daily, "evaluate_payload", evaluate)
+        with pytest.raises(AppError) as exc, batch.world.engine.begin() as conn:
+            daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
+        assert exc.value.code == ErrorCode.NOT_FOUND
+        evaluate.assert_not_called()
+        assert contents(batch.world, suggestions, suggestion_threads) == [[], []]
+        return
     rounds = _resume_between_reads(batch, monkeypatch, 1)
     with _business_sql(batch.world.engine) as log, batch.world.engine.begin() as conn:
         result = daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
@@ -5760,3 +5830,125 @@ def test_standalone_recheck_first_locks(batch: Batch, covered: bool) -> None:
         assert service.owned_signal(observer, batch.user, sid)._mapping["state"] == (
             "blocked" if covered else "drafted"
         )
+
+
+def test_archive_rejects_instance_committed_after_verification(batch: Batch) -> None:
+    from app.common.errors import AppError, ErrorCode
+    from app.suggestions import service as archive_service
+    from app.suggestions.models import SuggestionInput
+
+    engine = batch.world.engine
+    with engine.connect() as creator, engine.connect() as writer:
+        assert _backend_pid(creator) != _backend_pid(writer)
+        row = batch.add("hold", connection=creator)
+        content = SuggestionInput(
+            security_code=CODE,
+            snapshot_id=uuid.uuid4(),
+            feature_set_version=row.signal.feature_set_version,
+            conclusions=[row],
+            data_status=DataStatus.FRESH,
+            data_as_of=BASE,
+            created_at=BASE,
+            suitable=[],
+            gaps=[],
+            user_overridden=False,
+        )
+        with writer.begin():
+            assembly.persist(
+                writer,
+                batch.user,
+                content.snapshot_id,
+                archive_service.snapshot_items(content),
+                BASE,
+            )
+
+        def publish(conn, cursor, sql, params, ctx, many):
+            if sql == "RELEASE SAVEPOINT scope_discovery":
+                creator.commit()
+
+        with _listen(writer, "after_cursor_execute", publish):
+            with pytest.raises(AppError) as exc, writer.begin():
+                archive_service.archive(writer, user_id=batch.user, content=content)
+        assert exc.value.code == ErrorCode.NOT_FOUND
+    with engine.connect() as observer:
+        assert (
+            observer.scalar(
+                select(strategy_instances.c.id).where(strategy_instances.c.id == row.instance_id)
+            )
+            == row.instance_id
+        )
+    assert contents(batch.world, suggestions, suggestion_threads) == [[], []]
+
+
+def test_generate_locks_actual_fk_parents_before_first_write(batch: Batch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    first, _, client = _draft(batch, count=1)
+    checked = []
+    with batch.world.engine.connect() as observer:
+        rule = uuid.UUID(first["market_rule_version_id"])
+        licence = observer.execute(
+            select(data_snapshots.c.licence_id).where(
+                data_snapshots.c.user_id == batch.user, data_snapshots.c.purpose == "plan"
+            )
+        ).scalar_one()
+
+        def probe(conn, cursor, sql, params, ctx, many):
+            if checked or not re.search(
+                r"\b(?:INSERT INTO|UPDATE|DELETE FROM) (?:app|market)\.", sql
+            ):
+                return
+            assert _backend_pid(conn) != _backend_pid(observer)
+            for table, identifier in ((user_data_licences, licence), (market_rule_versions, rule)):
+                query = select(table.c.id).where(table.c.id == identifier)
+                try:
+                    with observer.begin_nested():
+                        assert observer.scalar(query.with_for_update(nowait=True)) == identifier
+                except OperationalError as error:
+                    checked.append(error.orig.sqlstate)
+                else:
+                    checked.append("unlocked")
+                    observer.rollback()
+
+        with _listen(batch.world.engine, "before_cursor_execute", probe):
+            response = client.post("/api/v1/plan-drafts", json={"signal_ids": first["signal_ids"]})
+        assert response.status_code == 201, response.text
+        assert checked == ["55P03", "55P03"]
+        stored = observer.execute(
+            select(data_snapshots.c.licence_id, plan_drafts.c.market_rule_version_id)
+            .join(plan_drafts, plan_drafts.c.snapshot_id == data_snapshots.c.id)
+            .where(plan_drafts.c.id == uuid.UUID(response.json()["id"]))
+        ).one()
+        assert (stored._mapping["licence_id"], stored._mapping["market_rule_version_id"]) == (
+            licence,
+            rule,
+        )
+
+
+def test_stale_draft_with_list_snapshot(batch: Batch) -> None:
+    draft, body, client = _draft(batch, count=1)
+    with batch.world.engine.begin() as conn:
+        snapshot = _id(
+            conn,
+            data_snapshots,
+            user_id=batch.user,
+            purpose="plan",
+            items=[],
+            hash=hashlib.sha256(b"[]").hexdigest(),
+            created_at=BASE,
+        )
+        stale = _id(
+            conn,
+            plan_drafts,
+            user_id=batch.user,
+            security_code=draft["security_code"],
+            signal_ids=[uuid.UUID(i) for i in draft["signal_ids"]],
+            action="buy",
+            status="stale",
+            snapshot_id=snapshot,
+            created_at=BASE,
+            expires_at=_bj(13),
+        )
+    reply = client.post(f"/api/v1/plan-drafts/{stale}/confirm", json=body)
+    assert reply.status_code == 409, reply.text
+    assert reply.json()["error"]["code"] == "PLAN_DRAFT_STALE"

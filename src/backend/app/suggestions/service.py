@@ -210,7 +210,7 @@ def carried_candidate(
 
 def archive_scope(
     conn: Connection, scope: LockScope, owner: uuid.UUID, content: SuggestionInput
-) -> None:
+) -> LockScope:
     rows = content.conclusions
     scope.parents(
         conn,
@@ -227,6 +227,7 @@ def archive_scope(
         engine_policies,
         select(engine_policies).where(engine_policies.c.id == content.engine_policy_id),
     )
+    return scope
 
 
 def archive(
@@ -238,12 +239,13 @@ def archive(
     carry_from_snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     owner_lock(conn, user_id)
-    verified(conn, lambda scope: archive_scope(conn, scope, user_id, content))
+    locked = verified(conn, lambda scope: archive_scope(conn, scope, user_id, content))
     return archive_locked(
         conn,
         user_id=user_id,
         content=content,
         origin=origin,
+        locked=locked,
         carry_from_snapshot_id=carry_from_snapshot_id,
     )
 
@@ -251,6 +253,7 @@ def archive(
 def archive_locked(
     conn: Connection,
     *,
+    locked: LockScope,
     user_id: uuid.UUID,
     content: SuggestionInput,
     origin: str = "daily_batch",
@@ -280,6 +283,8 @@ def archive_locked(
     for conclusion in sorted(
         content.conclusions, key=lambda c: (str(c.strategy_version_id), str(c.instance_id))
     ):
+        if (conclusion.instance_id,) not in locked.keys.get(strategy_instances, set()):
+            raise AppError(ErrorCode.NOT_FOUND)
         instance = conn.execute(
             select(strategy_instances).where(
                 strategy_instances.c.id == conclusion.instance_id,

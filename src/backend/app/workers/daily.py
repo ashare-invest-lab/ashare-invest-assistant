@@ -30,6 +30,7 @@ from app.features.evaluation import evaluate_payload
 from app.marketdata.daily_snapshot import (
     ANALYZE_AS_OF,
     DailySource,
+    build_owned_snapshot,
     daily_bars_ready,
     prepare_owned_snapshot,
     store_owned_snapshot,
@@ -110,6 +111,14 @@ def analyze(
     batch, locked = discover_before_write(conn, attempt)
     if batch.source:
         store_owned_snapshot(conn, owner, batch.source)
+    elif not batch.instances and settings.daily_bars_source != "off":
+        ready, ready_issues = daily_bars_ready(conn, owner, date)
+        if ready:
+            snapshot, build_issues = build_owned_snapshot(conn, owner, date)
+            batch.output["owned_snapshot_id"] = str(snapshot) if snapshot else None
+            batch.output["issues"].extend((*ready_issues, *build_issues))
+        else:
+            batch.output["issues"].append("daily_bars_not_ready")
     for signal in batch.signals:
         signal.write(conn, owner, settings, locked)
     for archive in batch.archives:
@@ -164,14 +173,12 @@ def _prepare_analysis(
         issues.append("active_instances_missing")
     owned_ready = False
     owned_source = None
-    if settings.daily_bars_source != "off":
+    if instances and settings.daily_bars_source != "off":
         owned_ready, ready_issues = daily_bars_ready(conn, owner, date)
         if owned_ready:
             owned_source, build_issues = prepare_owned_snapshot(conn, owner, date, now=now)
             issues.extend(ready_issues)
             issues.extend(build_issues)
-        elif not instances:
-            issues.append("daily_bars_not_ready")
     for instance in instances:
         if instance.account_id != account_id:
             continue

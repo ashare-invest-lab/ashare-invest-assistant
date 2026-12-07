@@ -25,6 +25,7 @@ from sqlalchemy import (
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
+from app.db.tables.licences import user_data_licences
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
 from app.db.tables.realtime import signal_events, suggestion_threads, suggestions
@@ -38,6 +39,7 @@ from app.db.tables.signals import (
 )
 from app.db.tables.strategy import (
     engine_policies,
+    market_rule_versions,
     strategies,
     strategy_instances,
     strategy_versions,
@@ -67,8 +69,13 @@ STAGES = (
     engine_policies,
     signal_events,
     notifications,
+    user_data_licences,
+    market_rule_versions,
 )
-KEY_SHARE = (plan_conditions, alert_rules, data_snapshots, engine_policies, signal_events)
+KEY_SHARE = (
+    plan_conditions, alert_rules, data_snapshots, engine_policies, signal_events,
+    user_data_licences, market_rule_versions,
+)
 SHARED = (users, securities, strategy_versions, strategies)
 
 

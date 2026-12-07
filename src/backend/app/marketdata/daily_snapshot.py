@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.common.errors import AppError, ErrorCode
 from app.db.tables.licences import user_data_licence_holds as licence_holds
 from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars, securities, trading_calendar
@@ -381,17 +382,28 @@ def prepare_owned_snapshot(
     }
     digest = manifest_hash(items)
     ident = _snapshot_id(owner, trade_date, digest)
-    return DailySource(ident, digest, items), issues
+    source = DailySource(ident, digest, items)
+    _existing_owned_snapshot(conn, owner, source)
+    return source, issues
+
+
+def _existing_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource) -> bool:
+    prior = conn.execute(select(data_snapshots).where(data_snapshots.c.id == source.id)).first()
+    if prior is None:
+        return False
+    row = prior._mapping
+    if row["user_id"] != owner or row["hash"] != source.hash:
+        raise ValueError("owned_snapshot_hash_conflict")
+    if row["purpose"] != "report" or row["licence_id"] is not None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if row["items"] != source.items or manifest_hash(row["items"]) != source.hash:
+        raise ValueError("owned_snapshot_hash_conflict")
+    return True
 
 
 def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource) -> None:
     ident, digest, items = source.id, source.hash, source.items
-    prior = conn.execute(
-        select(data_snapshots.c.user_id, data_snapshots.c.hash).where(data_snapshots.c.id == ident)
-    ).first()
-    if prior is not None:
-        if prior._mapping["user_id"] != owner or prior._mapping["hash"] != digest:
-            raise ValueError("owned_snapshot_hash_conflict")
+    if _existing_owned_snapshot(conn, owner, source):
         return
     conn.execute(
         pg_insert(data_snapshots)
@@ -406,8 +418,7 @@ def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource
         )
         .on_conflict_do_nothing(index_elements=[data_snapshots.c.id])
     )
-    existing = conn.execute(select(data_snapshots).where(data_snapshots.c.id == ident)).one()
-    if existing.user_id != owner or existing.hash != digest:
+    if not _existing_owned_snapshot(conn, owner, source):
         raise ValueError("owned_snapshot_hash_conflict")
 
 

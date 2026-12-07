@@ -436,6 +436,7 @@ class PreparedArchive:
     content: SuggestionInput
     risk: events.PreparedRisk
     fresh_ids: set[uuid.UUID]
+    scope: LockScope
 
 
 def prepare_archive(
@@ -516,7 +517,7 @@ def prepare_archive(
             cooling_off_days=configured_cooling_off_days(config),
         )
     scope.bindings.append((identifier, prepared))
-    return PreparedArchive(content, prepared, ids)
+    return PreparedArchive(content, prepared, ids, scope)
 
 
 def archive_conclusions(
@@ -575,6 +576,7 @@ def write_archive(
         content=content,
         carry_from_snapshot_id=carry_from_snapshot_id,
         prepare_gates=prepare_gates,
+        locked=prepared.scope,
     )
     events.append_projections(
         conn, prepared.risk.projections, uuid.UUID(archived["suggestion"]["id"])

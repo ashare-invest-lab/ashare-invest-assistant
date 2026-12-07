@@ -32,7 +32,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, NoResultFound, SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
 from app.config import get_settings
@@ -1721,7 +1721,7 @@ def post_close_for_user(
                 rows = produce(instance)
             except ScopeUnstableError:
                 raise
-            except (AppError, ValueError) as exc:
+            except (AppError, ValueError, NoResultFound) as exc:
                 batch.append((instance.id, exc))
                 scope.bindings.append((type(exc), str(exc)))
                 continue
