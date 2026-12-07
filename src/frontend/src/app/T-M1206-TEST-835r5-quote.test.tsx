@@ -247,7 +247,8 @@ describe('r5 个股条件 304', () => {
     expect(client.getQueryData(quoteKey)).toEqual(afterSse);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(replace ? initial : afterSse);
+    if (replace) expect(client.getQueryData(quoteKey)).toEqual(initial);
+    else expect(client.getQueryData(quoteKey)).toStrictEqual(afterSse);
   };
 
   it.each([
@@ -270,6 +271,6 @@ describe('r5 个股条件 304', () => {
     expect.soft(client.getQueryData(quoteKey)).toEqual(expected);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(expected);
+    expect(client.getQueryData(quoteKey)).toStrictEqual(expected);
   });
 });

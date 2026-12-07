@@ -16,7 +16,8 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { isQuoteDecimal } from '../lib/quoteDecimal';
+import { carryStreamEvidence } from '../lib/individualQuote';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -91,6 +92,12 @@ const inv = (qc: QueryClient, ...keys: QueryKey[]) => {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
+function hasCachedLicenceGap(item: QuoteItem): boolean {
+  return Array.isArray(item.gaps) && item.gaps.some((gap) =>
+    isRecord(gap) && own(gap, 'reason') && gap.reason === 'data_licence_unavailable');
+}
+
+type CachedQuoteItem = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
@@ -190,8 +197,9 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
       const freshness = individualQuoteFreshness(qc);
       if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
-        if (!old) return undefined;
+        if (!old || hasCachedLicenceGap(old)) return undefined;
         const next = withQuoteFreshness(old, old.t, freshness);
+        if (next !== old) carryStreamEvidence(qc, old.security_code, false);
         return next === old ? undefined : next;
       });
       return;
@@ -221,12 +229,15 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
-        qc.setQueryData<QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>>(key, (old) => {
+        qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const replay = sameQuote(old, patch);
-          if (e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
+          // 个股证据绑定时点原串，聚合同瞬时等值的报价组由 updateQuoteRows 保留。
+          const replay = old.t === patch.t && quoteDecimalsEqual(old, patch);
+          // 只有传输入口持有续传序列，无号帧不能作为同刻更正。
+          if (revisions && e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
           accepted.add(code);
-          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: replay ? old.t : patch.t };
+          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: patch.t };
+          const removed = !replay && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
           if (!replay) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
@@ -235,7 +246,8 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
               next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
             }
           }
-          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          carryStreamEvidence(qc, code, removed);
+          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
       if (id !== null && revisions) {
