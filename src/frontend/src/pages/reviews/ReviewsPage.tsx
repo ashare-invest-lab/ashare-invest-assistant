@@ -8,7 +8,7 @@ import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, judgementLimitError, lessonsLimitError, normalizeJudgements } from './reviewJudgement';
+import { emptyJudgement, judgementLimitError, judgementNoteLimitError, lessonsLimitError, normalizeJudgements } from './reviewJudgement';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 
 const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
@@ -36,7 +36,9 @@ function Reviews({ owner }: { owner: string }) {
   const lessons = trim(lessonsText) || null;
   const lessonsError = lessonsLimitError(lessons);
   const normalizedJudgements = normalizeJudgements([judgement]);
-  const judgementError = judgementLimitError(normalizedJudgements);
+  const judgementError = normalizedJudgements.length
+    ? judgementLimitError(normalizedJudgements)
+    : judgementNoteLimitError([judgement], { checkLength: false });
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,

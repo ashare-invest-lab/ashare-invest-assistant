@@ -565,7 +565,13 @@ describe('M1206-RV-02 r4 冲突改底', () => {
     expect(revisions).toHaveLength(2);
     changeInput(note, exact);
     expect(condition).toHaveValue('');
+    const confirmation = form.getByRole('checkbox', { name: '提交将清空第 3 版已有的 1 条判断，我已核对并确认' });
+    expect(confirmation).not.toBeChecked();
     expect(submit).toBeDisabled();
+    await user.click(confirmation);
+    expect(condition).toHaveValue('');
+    expect(note).toHaveValue(exact);
+    expect(submit).toBeEnabled();
     changeInput(condition, '补全本地判断');
     expect(submit).toBeEnabled();
     await user.click(submit);

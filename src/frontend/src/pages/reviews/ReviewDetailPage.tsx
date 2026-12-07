@@ -18,8 +18,7 @@ import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_
 import { ReviewJudgementFields } from './ReviewJudgementFields';
 import {
   emptyJudgement, incompleteJudgements, judgementCountHint, judgementDraft, judgementLimitError,
-  judgementNoteLimitError, judgementsForRevision,
-  judgementStatus, lessonsLimitError, maxJudgements, readJudgementRows, sameJudgements,
+  judgementStatus, judgementsForRevision, lessonsLimitError, maxJudgements, readJudgementRows, sameJudgements,
 } from './reviewJudgement';
 
 const TIMELINE_LABELS = { review_version: '复盘版本', plan_version: '计划版本', trade: '成交' } as const;
@@ -166,7 +165,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const currentJudgement = current ? latestJudgement : draft.baseJudgement;
   const judgement = judgementsForRevision(draft.judgement);
   const incomplete = incompleteJudgements(draft.judgement);
-  const judgementError = judgementLimitError(judgement) ?? judgementNoteLimitError(incomplete);
+  const judgementError = judgementLimitError(judgement, incomplete);
   const judgementNeedsConfirmation = draft.judgementNeedsConfirmation || (current !== null && hasMalformed);
   const draftJudgementChanged = !sameJudgements(judgement, judgementsForRevision(draft.baseJudgement))
     || !sameJudgements(incomplete, incompleteJudgements(draft.baseJudgement));

@@ -173,6 +173,12 @@ const han = '复'.repeat(5000);
 const emoji = '😀'.repeat(5000);
 const combining = 'e\u0301'.repeat(2500);
 const loneSurrogate = '\ud800';
+const invalidUnicodeMessage = '文本含无法发送的字符，请删除后重试。';
+const loneSurrogateCases = [
+  { name: '单独孤立高位', input: loneSurrogate },
+  { name: '单独孤立低位', input: '\udc00' },
+  { name: 'emoji 后接孤立低位', input: '😀\udc00' },
+];
 const whitespace = '　'.repeat(5001) + '  ';
 const padded = `　${han} `;
 const lengthCases = [
@@ -182,8 +188,9 @@ const lengthCases = [
   { name: '5001 个 emoji', input: emoji + '😀', points: 5001 },
   { name: '2500 个组合字符恰好 5000 码点', input: combining, points: 5000 },
   { name: '2501 个组合字符超限', input: combining + 'e\u0301', points: 5002 },
-  { name: '孤立代理项按 1 码点可到上限', input: '复'.repeat(4999) + loneSurrogate, points: 5000 },
-  { name: '孤立代理项计入长度后超限', input: han + loneSurrogate, points: 5001 },
+  ...loneSurrogateCases.map(({ name, input }) => ({ name: `${name}时拦截`, input, points: null, invalidUnicode: true })),
+  { name: '4999 个汉字后接孤立高位时拦截', input: '复'.repeat(4999) + loneSurrogate, points: 5000, invalidUnicode: true },
+  { name: '5000 个汉字后接孤立高位时优先提示无效字符', input: han + loneSurrogate, points: 5001, invalidUnicode: true },
   { name: '全角和半角空白输入发 null', input: whitespace, points: null },
   { name: '已有输入清空后发 null', input: '', points: null },
   { name: '未填写的笔记发 null', input: null, points: null },
@@ -195,7 +202,7 @@ describe.each([
   { mode: '新建', revision: false },
   { mode: '修订', revision: true },
 ])('$mode 复盘笔记码点', ({ revision }) => {
-  it.each(lengthCases)('$name', async ({ input, points }) => {
+  it.each(lengthCases)('$name', async ({ input, points, invalidUnicode }) => {
     const user = userEvent.setup();
     const { creations, revisions } = mockReviews(revision ? version(1) : null);
     renderAt(revision ? DETAIL : '/reviews');
@@ -207,12 +214,12 @@ describe.each([
     const expectedPoints = typeof points === 'object' && points !== null ? (revision ? points.revision : points.creation) : points;
     if (input === '') changeInput(textarea, '随后清空');
     if (input !== null) changeInput(textarea, input);
-    if (revision && expectedPoints === null) changeInput(form.getByLabelText('标签'), '附加标签');
+    if (revision && expectedPoints === null && !invalidUnicode) changeInput(form.getByLabelText('标签'), '附加标签');
     expect.soft(textarea).not.toHaveAttribute('maxlength');
     expect.soft(textarea).toHaveValue(input ?? '');
 
-    if (expectedPoints !== null && expectedPoints > 5000) {
-      expect.soft(form.queryByRole('alert')).toHaveTextContent('复盘笔记最多 5000 个字符。');
+    if (invalidUnicode || (expectedPoints !== null && expectedPoints > 5000)) {
+      expect.soft(form.queryByRole('alert')).toHaveTextContent(invalidUnicode ? invalidUnicodeMessage : '复盘笔记最多 5000 个字符。');
       expect.soft(submit).toBeDisabled();
       await user.click(submit);
       await act(async () => { fireEvent.submit(editor); });
@@ -229,6 +236,64 @@ describe.each([
     const { lessons } = requests[0];
     expect(lessons).toBe(expectedPoints === null ? null : revision ? input : input?.trim());
     expect(lessons === null ? null : [...lessons].length).toBe(expectedPoints);
+  });
+});
+
+const judgementFields = [
+  { label: '判断文字', key: 'condition_text', limit: 500, placeholder: false },
+  { label: '备注', key: 'note', limit: 1000, placeholder: false },
+  { label: '备注', key: 'note', limit: 1000, placeholder: true },
+] as const;
+
+describe.each([
+  { mode: '新建', revision: false },
+  { mode: '修订', revision: true },
+])('$mode 判断标注 Unicode', ({ revision }) => {
+  describe.each(judgementFields)('$label（空条件占位行 $placeholder）', ({ label, key, limit, placeholder }) => {
+    async function openForm(user: User) {
+      const { creations, revisions } = mockReviews(revision ? version(1) : null);
+      renderAt(revision ? DETAIL : '/reviews');
+      const form = await (revision ? openDraft(user) : openCreate(user));
+      const editor = screen.getByTestId(revision ? 'review-version-draft' : 'review-create-form');
+      const submit = form.getByTestId(revision ? 'review-version-submit' : 'submit-review');
+      changeInput(form.getByLabelText('复盘笔记'), '虚构笔记');
+      if (key === 'note' && !placeholder) changeInput(form.getByLabelText('判断文字'), '虚构条件');
+      return { editor, form, input: form.getByLabelText(label), requests: revision ? revisions : creations, submit };
+    }
+
+    it.each([
+      ...loneSurrogateCases,
+      { name: '距上限差一个的合法字符后接孤立高位', input: '😀'.repeat(limit - 1) + loneSurrogate },
+      { name: '达到上限的合法字符后接孤立高位', input: '😀'.repeat(limit) + loneSurrogate },
+    ])('$name → 提示无效字符、保留草稿且不提交', async ({ input: value }) => {
+      const user = userEvent.setup();
+      const { editor, form, input, requests, submit } = await openForm(user);
+      changeInput(input, value);
+      expect.soft(form.queryByRole('alert')).toHaveTextContent(invalidUnicodeMessage);
+      expect.soft(submit).toBeDisabled();
+      await user.click(submit);
+      await act(async () => { fireEvent.submit(editor); });
+      expect(input).toHaveValue(value);
+      expect(requests).toHaveLength(0);
+    });
+
+    it.each([
+      { name: '完整 emoji', value: '😀', points: 1 },
+      { name: `恰 ${limit} 个合法码点`, value: '😀𠀀'.repeat(limit / 2), points: limit },
+    ])('$name → 仍可提交', async ({ value, points }) => {
+      const user = userEvent.setup();
+      const { form, input, requests, submit } = await openForm(user);
+      changeInput(input, value);
+      expect([...value]).toHaveLength(points);
+      expect(input).toHaveValue(value);
+      expect(form.queryByRole('alert')).toBeNull();
+      expect(submit).toBeEnabled();
+      await user.click(submit);
+      await screen.findByText(`第 ${revision ? 2 : 1} 版笔记`);
+      expect(requests).toEqual([expect.objectContaining({
+        judgement: placeholder ? [] : [{ condition_text: '虚构条件', fulfilled: null, note: null, [key]: value }],
+      })]);
+    });
   });
 });
 
