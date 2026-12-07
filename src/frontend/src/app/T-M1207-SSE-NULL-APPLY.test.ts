@@ -182,9 +182,10 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expectQuoteCaches(client, first.security_code, { price, change_pct, t }, ['amount']);
     expectQuoteCaches(client, second.security_code, secondUpdate);
     expect.soft(cachedEntries(client, third.security_code)).toStrictEqual(before);
-    for (const security of [first, second]) {
+    // 裁定② A3 取 main：聚合行截至按本行该项时点，帧级 data_as_of 只校验不写行。
+    for (const [security, rowTime] of [[first, t], [second, secondUpdate.t]] as const) {
       for (const row of Object.values(aggregateRows(client, security.security_code))) {
-        expect.soft(row?.data_as_of, security.security_code).toBe(t);
+        expect.soft(row?.data_as_of, security.security_code).toBe(rowTime);
       }
     }
     expect.soft(client.getQueryData<QuoteItem>(mk.quote(second.security_code))?.data_as_of).toBe(secondUpdate.t);

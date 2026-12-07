@@ -69,9 +69,9 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   if (revalidated && isEmptyMarketQuote(incoming)) return current;
   const streamChanged = read && streamRevisions.get(read.query) !== read.streamRevision;
   if (read && !revalidated && current.data_status === 'unavailable') {
-    // SSE 补入有效行情后仍沿用 REST 空态。请求期间变过的报价须继续择侧。
-    if (!streamChanged || typeof current.price !== 'string' || !isQuoteDecimal(current.price)
-      || zonedQuoteTime(current.t) === null) return incoming;
+    // 请求期间经传输更新的报价继续择侧，含可信时点的显式空价。
+    if (!streamChanged || zonedQuoteTime(current.t) === null
+      || (current.price !== null && (typeof current.price !== 'string' || !isQuoteDecimal(current.price)))) return incoming;
   }
   if (revalidated && current.t !== null && incoming.t !== null) {
     // 自动进位或不可解析的时点无法凭 304 恢复收盘证据。

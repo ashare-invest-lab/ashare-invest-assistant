@@ -11,8 +11,16 @@ export function sameQuoteTime(left: string | null | undefined, right: string | n
     && compareNotificationTime(left, right) === 0;
 }
 
+function sameQuoteValues(left: Values, right: Values) {
+  if (left.price === null && right.price === null) {
+    // 双方显式空价时，幅额仍沿用共享库的十进制比较。
+    return quoteDecimalsEqual({ ...left, price: '0' }, { ...right, price: '0' });
+  }
+  return quoteDecimalsEqual(left, right);
+}
+
 export function sameQuote(left: Values, right: Values) {
-  return sameQuoteTime(left.t, right.t) && quoteDecimalsEqual(left, right);
+  return sameQuoteTime(left.t, right.t) && sameQuoteValues(left, right);
 }
 
 export function hasCloseEvidence(quote: Values & Evidence) {
@@ -23,7 +31,7 @@ export function cachedQuoteWins(cached: Values & Evidence, incoming: (Values & E
   if (!cached.t || zonedQuoteTime(cached.t) === null) return false;
   if (!incoming?.t || zonedQuoteTime(incoming.t) === null) return true;
   const delta = compareNotificationTime(cached.t, incoming.t);
-  return delta === 0 ? !quoteDecimalsEqual(cached, incoming) || hasCloseEvidence(cached) || !hasCloseEvidence(incoming) : delta > 0;
+  return delta === 0 ? !sameQuoteValues(cached, incoming) || hasCloseEvidence(cached) || !hasCloseEvidence(incoming) : delta > 0;
 }
 
 export type QuoteRow = {
