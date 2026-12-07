@@ -193,10 +193,10 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
           {!closeTag && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
-          <DataStatusTag status={q.data_status} asOf={displayQuote?.data_as_of} gaps={q.gaps} />
+          <DataStatusTag status={q.data_status} asOf={displayQuote?.data_as_of ?? null} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}
-      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={displayQuote?.data_as_of} testId="quote-gap-note" /> : null}
+      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={displayQuote?.data_as_of ?? null} testId="quote-gap-note" /> : null}
       <div className="sh-stats">
         {stats.map(([k, v, hint]) => (
           <div key={k}>

@@ -1,7 +1,11 @@
 import { isTrustedEventTime } from './streamEventTime';
-import { apiGet } from '../api/client';
+import { aggregateSource, clearAggregateProjections, rememberAggregateQuote, recordAggregateSource, projectedAsOf, projectWinningQuote, hasLicenceGap, restBlocksQuote, type Aggregate } from '../api/aggregateQuoteSource';
+import { sameQuote, sameQuoteTime } from '../lib/quoteIdentity';
+import { sessionGeneration } from './queryClient';
+import { apiGet, clearEtagCache } from '../api/client';
+import { ENUMS } from '../api/enums';
 import { nk, readUnreadNotifications } from '../api/notificationQueries';
-import { isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
+import { compareNotificationTime, isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
 /**
  * 把 §8 SSE 事件落到 TanStack Query 缓存（T-F14）。原则：
  * - 能直接就地更新的（quote 的行情、suggestion 的摘要）先就地改，避免整页重拉；
@@ -9,12 +13,16 @@ import { isNotificationInput, latestNotifications, projectNotification, notifica
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { CachedTerminalQuote, CachedTerminalResponse, CachedTerminalRow, CachedTodayResponse, Decimal, Notification, Paged, QuoteItem } from '../api/types';
-import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
+import type {
+  CachedTerminalQuote, CachedTerminalResponse, CachedTerminalRow, CachedTodayResponse, Decimal,
+  Notification, Paged, QuoteItem, TerminalResponse, TerminalRow,
+} from '../api/types';
+import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { recordStreamQuoteChange } from '../api/marketQueries';
 import { carryStreamEvidence } from '../lib/individualQuote';
 import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
-import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
+import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
 export interface ParsedStreamEvent<K extends StreamEventType = StreamEventType> { id: string | null; type: K; data: StreamEventMap[K] }
@@ -23,10 +31,22 @@ export function parseStreamMessage(m: SseMessage): ParsedStreamEvent | null {
   if (!isStreamEventType(m.event)) return null;
   try {
     const raw: unknown = JSON.parse(m.data);
-    if (m.event === 'reset') {
-      if (!raw || typeof raw !== 'object') return null; const reset = raw as Record<string, unknown>;
-      if (!['expired', 'unknown'].includes(String(reset.reason)) || !(reset.latest_event_id === null || typeof reset.latest_event_id === 'string' && /^\d+$/.test(reset.latest_event_id))) return null;
+    if (!isRecord(raw) || (m.id !== null && !isResumeId(m.id))) return null;
+    if (m.event === 'data_status' && (!isRecord(raw) || typeof raw.dataset !== 'string' || !raw.dataset
+      || !ENUMS.data_status.some(status => status === raw.data_status)
+      || (raw.data_as_of !== null && zonedQuoteTime(raw.data_as_of) === null))) return null;
+    // 以下载荷至少要包含用于投影或选择失效查询的业务字段。
+    if (m.event === 'report' && (typeof raw.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)
+      || zonedQuoteTime(raw.date + 'T00:00:00Z') === null)) return null;
+    if (m.event === 'suggestion' && (typeof raw.security_code !== 'string' || !isRecord(raw.summary)
+      || typeof raw.summary.id !== 'string' || !Array.isArray(raw.summary.actions))) return null;
+    const identifier = { candidate_signal: 'id', reason_released: 'signal_id', plan_draft_ready: 'plan_draft_id',
+      plan_triggered: 'plan_id', signal: 'signal_event_id', data_licence: 'status' } as const;
+    if (Object.hasOwn(identifier, m.event)) {
+      const value = raw[identifier[m.event as keyof typeof identifier]];
+      if (typeof value !== 'string' || !value) return null;
     }
+    if (m.event === 'reset' && !isStreamReset(raw)) return null;
     if (m.event === 'notification' && !isNotificationInput(raw)) return null;
     const data = m.event === 'notification' && isNotificationInput(raw) ? projectNotification(raw) : raw;
     return { id: m.id, type: m.event, data: data as StreamEventMap[StreamEventType] };
@@ -35,12 +55,43 @@ export function parseStreamMessage(m: SseMessage): ParsedStreamEvent | null {
   }
 }
 
-const inv = (qc: QueryClient, ...keys: QueryKey[]) => {
-  for (const queryKey of keys) void qc.invalidateQueries({ queryKey });
-};
-
 /** 首页与终端都是聚合视图：多数业务事件都会让它们变化（ETag 未变时服务端回 304，代价很小） */
 const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
+const pendingAggregateResets = new WeakMap<QueryClient, { generation: number; done: Promise<void> }>();
+
+function pendingAggregateReset(qc: QueryClient) {
+  const reset = pendingAggregateResets.get(qc);
+  return reset?.generation === sessionGeneration(qc) ? reset.done : undefined;
+}
+
+function restartAggregateReads(qc: QueryClient, reset = false) {
+  const full = reset || pendingAggregateReset(qc) !== undefined;
+  if (full) {
+    clearEtagCache(['/terminal', '/today']);
+  }
+  const reads = AGGREGATES.map(queryKey => {
+    // 普通失效会复用尚未得到首份数据的请求。
+    void qc.cancelQueries({ queryKey });
+    return qc.invalidateQueries({ queryKey });
+  });
+  if (full) {
+    const run = Promise.all(reads).then(() => {
+      if (pendingAggregateResets.get(qc)?.done === run) pendingAggregateResets.delete(qc);
+    });
+    pendingAggregateResets.set(qc, { generation: sessionGeneration(qc), done: run });
+  }
+}
+
+const inv = (qc: QueryClient, ...keys: QueryKey[]) => {
+  // reset 尚未收齐两页时，业务通知触发的聚合读也要接续该次全量恢复。
+  const pending = pendingAggregateReset(qc) !== undefined;
+  let restart = false;
+  for (const queryKey of keys) {
+    if (pending && AGGREGATES.some(([name]) => queryKey[0] === name)) restart = true;
+    else void qc.invalidateQueries({ queryKey });
+  }
+  if (restart) restartAggregateReads(qc);
+};
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
@@ -54,6 +105,8 @@ type CloseEvidence = Pick<CachedTerminalQuote, 'closing_snapshot_at' | 'formal_c
 type CachedQuoteItem = QuoteItem & CloseEvidence;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
+type QuoteValues = Pick<QuoteItem, 'price' | 'change_pct' | 'amount' | 't'>;
+type CachedAggregate = CachedTerminalResponse | CachedTodayResponse;
 
 function isNullableQuoteDecimal(value: unknown): value is Decimal | null {
   return value === null || (typeof value === 'string' && isQuoteDecimal(value));
@@ -63,63 +116,66 @@ function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !['security_code', 'name', 'price', 'change_pct', 'amount', 't'].every((key) => own(value, key))) return null;
   const { security_code, name, price, change_pct, amount, t } = value;
   if (typeof security_code !== 'string' || !security_code.trim() || typeof name !== 'string' || !name.trim()) return null;
-  if (!isNullableQuoteDecimal(price) || !isNullableQuoteDecimal(change_pct) || !isNullableQuoteDecimal(amount) || !isTrustedEventTime(t, nowMs)) return null;
+  if (!isNullableQuoteDecimal(price)) return null;
+  if (!isNullableQuoteDecimal(change_pct) || !isNullableQuoteDecimal(amount) || !isTrustedEventTime(t, nowMs)) return null;
   return { code: security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
-function isAtLeastAsNew(incoming: string | undefined, current: string | null | undefined): boolean {
-  if (!current) return true;
-  const nextAt = quoteTime(incoming);
-  const currentAt = quoteTime(current);
-  if (nextAt !== null && currentAt !== null) return nextAt >= currentAt;
-  return typeof incoming === 'string' && incoming >= current;
+function isAtLeastAsNew(incoming: string, current: string | null | undefined): boolean {
+  return !current || (zonedQuoteTime(current) === null ? incoming >= current : compareNotificationTime(incoming, current) >= 0);
 }
 
-function canKeepQuote(quote: QuoteItem | CachedTerminalQuote, patch: QuotePatch): boolean {
-  // 空价必须清理收盘证据。旧缓存缺键时也要写入显式 null。
-  return patch.price !== null && quote.t === patch.t
-    && (patch.change_pct !== null || quote.change_pct === null)
-    && (patch.amount !== null || quote.amount === null)
-    && quoteDecimalsEqual(quote, patch);
+function isQuoteReplay(current: QuoteValues, patch: QuotePatch): boolean {
+  // 旧缓存缺键仍须写入显式 null；重复的空价按瞬时及幅额判定。
+  if ((patch.change_pct === null && current.change_pct === undefined)
+    || (patch.amount === null && current.amount === undefined)) return false;
+  if (patch.price === null && current.price === null) {
+    return sameQuote({ ...current, price: '0' }, { ...patch, price: '0' });
+  }
+  return sameQuote(current, patch);
 }
 
-function clearInvalidCloseEvidence(next: CloseEvidence, previous: CachedQuoteItem | CachedTerminalQuote | null, patch: QuotePatch) {
-  // 单独清空幅或额不撤销同价、同 t 的证据。有效数值修订或 t 原串变更仍使旧证据失效。
-  if (previous && patch.price !== null && previous.t === patch.t && quoteDecimalsEqual(previous, {
+function keepsCloseEvidence(current: QuoteValues, patch: QuotePatch): boolean {
+  // 仅清空幅额时，沿用同一瞬时的原 t，使收盘证据仍能按原串核对。
+  return patch.price !== null && sameQuoteTime(current.t, patch.t) && quoteDecimalsEqual(current, {
     price: patch.price,
-    change_pct: patch.change_pct ?? previous.change_pct,
-    amount: patch.amount ?? previous.amount,
-  })) return false;
-  delete next.closing_snapshot_at;
-  delete next.formal_close_at;
-  return true;
+    change_pct: patch.change_pct ?? current.change_pct,
+    amount: patch.amount ?? current.amount,
+  });
 }
 
-function updateQuoteRows<T extends Pick<CachedTerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
-  rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
+function hasCloseEvidenceFields(quote: CloseEvidence): boolean {
+  return Object.hasOwn(quote, 'closing_snapshot_at') || Object.hasOwn(quote, 'formal_close_at');
+}
+
+type CachedQuoteRow = Pick<CachedTerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of' | 'suggestion'>;
+type HttpQuoteRow = Pick<TerminalRow, keyof CachedQuoteRow>;
+
+function updateQuoteRows<T extends CachedQuoteRow>(
+  qc: QueryClient, key: QueryKey, rows: T[], freshness: QuoteFreshnessOptions, snapshot: Aggregate, source: ReturnType<typeof aggregateSource>,
+  patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>,
 ): T[] {
   let changed = false;
   const nextRows = rows.map((row) => {
     const patch = patches?.get(row.security_code);
-    if (patches && (!patch || !isAtLeastAsNew(patch.t, row.quote?.t))) return row;
+    if (patches && (!patch || hasLicenceGap(snapshot) || restBlocksQuote(source, row.security_code, patch.t) || !isAtLeastAsNew(patch.t, row.quote?.t))) return row;
     let next = row;
     if (patch) {
       const { price, change_pct, amount, t } = patch;
-      const quote = row.quote;
-      const clearEmptyPriceEvidence = price === null && quote != null
-        && (Object.hasOwn(quote, 'closing_snapshot_at') || Object.hasOwn(quote, 'formal_close_at'));
-      if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
-          || clearEmptyPriceEvidence || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
-        const sameQuote = quote != null && canKeepQuote(quote, patch);
-        const nextQuote = sameQuote ? quote : { ...quote, price, change_pct, amount, t };
-        if (!sameQuote) clearInvalidCloseEvidence(nextQuote, quote, patch);
-        next = {
-          ...row,
-          quote: nextQuote,
-          ...(dataAsOf === undefined ? {} : { data_as_of: dataAsOf }),
-        };
-      }
+      const replay = row.quote && isQuoteReplay(row.quote, patch);
+      if (!canCorrect && !replay && sameQuoteTime(row.quote?.t, t)) return row;
+      accepted?.add(row.security_code);
+      const previous = row.quote;
+      const quote = replay && previous && (price !== null || !hasCloseEvidenceFields(previous))
+        ? previous
+        : previous && keepsCloseEvidence(previous, patch)
+          ? { ...previous, price, change_pct, amount }
+          : { price, change_pct, amount, t };
+      // ADJ-06 投影只用时点、数值等值比较与来源，候选记录原样保存报价字段。
+      const projectedQuote = quote as NonNullable<TerminalRow['quote']>;
+      next = projectWinningQuote(qc, key, snapshot, source, row as T & HttpQuoteRow, projectedQuote);
+      rememberAggregateQuote(qc, key, source, row.security_code, projectedQuote, canCorrect);
     }
     if (freshness.now !== undefined) next = withQuoteFreshness(next, next.quote?.t, freshness);
     changed ||= next !== row;
@@ -128,17 +184,23 @@ function updateQuoteRows<T extends Pick<CachedTerminalRow, 'security_code' | 'qu
   return changed ? nextRows : rows;
 }
 
-function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string) {
-  qc.setQueriesData<CachedTerminalResponse>({ queryKey: ['terminal'] }, (old) => {
-    if (!old) return undefined;
-    const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches, dataAsOf);
-    return rows === old.rows ? undefined : { ...old, rows };
-  });
-  qc.setQueryData<CachedTodayResponse>(['today'], (old) => {
-    if (!old) return undefined;
-    const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches, dataAsOf);
-    return items === old.focus.items ? undefined : { ...old, focus: { ...old.focus, items } };
-  });
+function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>) {
+  for (const [key, snapshot] of qc.getQueriesData<CachedAggregate>({
+    predicate: query => AGGREGATES.some(([name]) => query.queryKey[0] === name),
+  })) {
+    if (!snapshot) continue;
+    const options = quoteFreshnessAt(qc, snapshot);
+    // 查询缓存可含空价。来源查找只看账户和交易日，未确认来源不建立正式终值。
+    const sourceSnapshot = snapshot as Aggregate;
+    const source = aggregateSource(qc, key, sourceSnapshot) ?? recordAggregateSource(qc, key, sourceSnapshot, false);
+    if ('rows' in snapshot) {
+      const rows = updateQuoteRows(qc, key, snapshot.rows, options, sourceSnapshot, source, patches, canCorrect, accepted);
+      if (rows !== snapshot.rows) qc.setQueryData(key, { ...snapshot, rows });
+    } else {
+      const items = updateQuoteRows(qc, key, snapshot.focus.items, options, sourceSnapshot, source, patches, canCorrect, accepted);
+      if (items !== snapshot.focus.items) qc.setQueryData(key, { ...snapshot, focus: { ...snapshot.focus, items } });
+    }
+  }
 }
 
 function latestAggregateSnapshot(qc: QueryClient): CachedTerminalResponse | CachedTodayResponse | undefined {
@@ -162,12 +224,17 @@ function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | unde
   return quoteFreshnessAt(qc, snapshot);
 }
 
-export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = Date.now()) {
+/** 将已经解析的事件直接投影。传输的 ID 校验统一在 parseStreamMessage。 */
+export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = Date.now()): void {
+  projectStreamEvent(qc, e, nowMs);
+}
+
+function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number,
+  revisions?: Map<string, { t: string; id: bigint }>) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
-      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !isTrustedEventTime(heartbeat.at, nowMs)) return;
-      if (!advanceQuoteObservation(qc, heartbeat.at)) return;
+      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !isTrustedEventTime(heartbeat.at, nowMs) || !advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
       refreshDueTerminalSessions(qc, heartbeat.at);
       const freshness = individualQuoteFreshness(qc);
@@ -182,49 +249,76 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
     }
     case 'quote': {
       const d = e.data as unknown;
-      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || !isTrustedEventTime(d.data_as_of, nowMs)) return;
-      let earliest = Infinity;
+      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of')
+          || !isTrustedEventTime(d.data_as_of, nowMs)) return false;
       const byCode = new Map<string, QuotePatch>();
+      // 帧截至仅做入站校验。每行只采纳本项和同码建议的时点。
       for (const item of d.items) {
         const update = quotePatch(item, nowMs);
         if (!update) continue;
-        earliest = Math.min(earliest, quoteTime(update.patch.t)!);
-        const previous = byCode.get(update.code);
-        if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
+        const { code, patch } = update;
+        if (isAtLeastAsNew(patch.t, byCode.get(code)?.t)) byCode.set(code, patch);
       }
-      if (!byCode.size) return;
-      // 截至与可信项的最早时点矛盾时，仍更新报价，保留各行原截至。
-      const dataAsOf = quoteTime(d.data_as_of) === earliest ? d.data_as_of : undefined;
-      updateAggregateQuotes(qc, byCode, dataAsOf);
+      const id = revisions && e.id !== null ? BigInt(e.id) : null;
+      for (const [code, patch] of byCode) {
+        const prior = revisions?.get(code);
+        if (prior && (compareNotificationTime(patch.t, prior.t) < 0
+          || (sameQuoteTime(patch.t, prior.t) && (id === null || id <= prior.id)))) byCode.delete(code);
+      }
+      if (!byCode.size) return false;
+      const accepted = new Set<string>();
+      updateAggregateQuotes(qc, byCode, e.id !== null, accepted);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
-        if (!qc.getQueryData(key)) continue;
+        const query = qc.getQueryCache().find({ queryKey: key, exact: true });
+        if (!query?.state.data) continue;
         qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const sameQuote = canKeepQuote(old, patch);
-          const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
-          const evidenceInvalidated = !sameQuote && clearInvalidCloseEvidence(next, old, patch);
-          const removed = evidenceInvalidated && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
-          if (evidenceInvalidated) {
+          const replay = isQuoteReplay(old, patch);
+          // 只有传输入口持有续传序列，无号帧不能作为同刻更正。
+          if (revisions && e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
+          accepted.add(code);
+          if (!replay && (revisions || e.id !== null)) recordStreamQuoteChange(query);
+          // 无号直接投影遇到时点原串变更时，换整组并清证。传输重发沿用原组。
+          const replaceOriginalTime = !revisions && e.id === null && old.t !== patch.t;
+          const clearEvidence = replaceOriginalTime || !keepsCloseEvidence(old, patch);
+          const next = { ...old, ...(!replay || replaceOriginalTime ? patch : { name: patch.name }) };
+          if (!clearEvidence) next.t = old.t;
+          next.data_as_of = next.t;
+          const removed = clearEvidence && hasCloseEvidenceFields(old);
+          if (clearEvidence) {
+            delete next.closing_snapshot_at;
+            delete next.formal_close_at;
             const { gaps } = next;
             if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
               next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
             }
           }
           carryStreamEvidence(qc, code, removed);
-          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, patch.t, freshness) : next;
+          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, next.t, freshness) : next;
         });
       }
-      return;
+      if (id !== null && revisions) {
+        for (const code of accepted) revisions.set(code, { t: byCode.get(code)!.t, id });
+      }
+      return accepted.size > 0;
     }
     case 'suggestion': {
       const d = e.data as StreamEventMap['suggestion'];
-      qc.setQueriesData<CachedTerminalResponse>({ queryKey: ['terminal'] }, (old) => {
-        if (!old) return old;
-        if (!old.rows.some((r) => r.security_code === d.security_code)) return old;
-        return { ...old, rows: old.rows.map((r) => (r.security_code === d.security_code ? { ...r, suggestion: d.summary } : r)) };
-      });
+      for (const [key, snapshot] of qc.getQueriesData<TerminalResponse>({ queryKey: ['terminal'] })) {
+        if (!snapshot?.rows.some(row => row.security_code === d.security_code)) continue;
+        const source = aggregateSource(qc, key, snapshot) ?? recordAggregateSource(qc, key, snapshot, false);
+        const rows = snapshot.rows.map(row => {
+          if (row.security_code !== d.security_code) return row;
+          const next = { ...row, suggestion: d.summary };
+          const baseline = source?.rows.get(row.security_code);
+          const fallback = row.suggestion?.id === d.summary.id ? row.data_as_of
+            : baseline?.suggestion?.id === d.summary.id ? baseline.data_as_of : null;
+          return { ...next, data_as_of: projectedAsOf(qc, key, snapshot, source, next, next.quote?.t ?? null, fallback) };
+        });
+        qc.setQueryData(key, { ...snapshot, rows });
+      }
       // 被取代的旧卡状态变了（status / superseded_by_id）
       inv(qc, ['suggestions'], ['today'], ...(d.supersedes_id ? [['suggestion', d.supersedes_id]] : []));
       return;
@@ -248,7 +342,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
       return;
     case 'notification': {
       const n = projectNotification(e.data as Notification);
-      if (n.version <= notificationVersion(qc, n.id)) return;
+      if (n.version <= notificationVersion(qc, n.id)) return false;
       updateNotificationPages(qc, [n]);
       // 不按merged_count或事件数自增未读：只重读服务端行计数。
       inv(qc, ['notifications']);
@@ -258,7 +352,8 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
       inv(qc, ['daily-reports'], ['daily-report', (e.data as StreamEventMap['report']).date], ['today']);
       return;
     case 'data_status':
-      inv(qc, ...AGGREGATES);
+      if ((e.data as StreamEventMap['data_status'] | null)?.dataset === 'daily_bars') restartAggregateReads(qc);
+      else inv(qc, ...AGGREGATES);
       return;
     case 'data_licence':
       // Me.data_licence_status 驱动全站证书横幅；['me'] 前缀同时覆盖 /me/data-licence
@@ -269,14 +364,40 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
   }
 }
 
+export function cancelNotificationRecovery(qc: QueryClient) {
+  for (const queryKey of [nk.reset, nk.catchup, nk.catchupCount]) void qc.cancelQueries({ queryKey, exact: true });
+}
+
+async function revalidateAfterPendingReset(qc: QueryClient, isCurrent: () => boolean, reconnect: boolean) {
+  let pending;
+  while ((pending = pendingAggregateReset(qc))) {
+    await pending;
+    if (!isCurrent()) return;
+  }
+  if (reconnect) restartAggregateReads(qc);
+  else inv(qc, ...AGGREGATES);
+}
+
 /** 断线重连成功后：可能错过了超出服务端 10 分钟保留期的事件，未读数与聚合视图各补拉一次 */
-export async function resyncAfterReconnect(qc: QueryClient, full = false) {
-  inv(qc, ['notifications'], ...AGGREGATES);
+export async function resyncAfterReconnect(qc: QueryClient, full = false, active = () => true, reconnect = true) {
+  const session = sessionGeneration(qc);
+  const isCurrent = () => active() && sessionGeneration(qc) === session;
+  if (full) {
+    restartAggregateReads(qc, true);
+  } else {
+    void revalidateAfterPendingReset(qc, isCurrent, reconnect);
+  }
+  const listKey = full ? nk.reset : nk.catchup;
+  void qc.cancelQueries({ queryKey: listKey, exact: true });
+  void qc.cancelQueries({ queryKey: nk.catchupCount, exact: true });
+  const activeLists = qc.invalidateQueries({ queryKey: nk.all });
   const [rows, count] = await Promise.all([
-    qc.fetchQuery({ queryKey: full ? nk.reset : nk.catchup, queryFn: ({ signal }) => readUnreadNotifications(signal, full), staleTime: 0, retry: false }),
+    qc.fetchQuery({ queryKey: listKey, queryFn: ({ signal }) => readUnreadNotifications(signal, full), staleTime: 0, retry: false }),
     // 独立于活动计数查询：实时事件会取消/替代其refetch，不应误把正常取消当补读失败。
     qc.fetchQuery({ queryKey: nk.catchupCount, queryFn: ({ signal }) => apiGet<{ count: number }>('/notifications/unread-count', undefined, signal), staleTime: 0, retry: false }),
+    activeLists,
   ]);
+  if (!isCurrent()) return;
   qc.setQueryData(['notifications', 'unread-count'], count);
   updateNotificationPages(qc, rows);
 }
@@ -305,13 +426,23 @@ export function updateNotificationPages(qc: QueryClient, rows: Notification[]) {
 export const STREAM_EVENT_DEDUP_LIMIT = 1024;
 export function createStreamConsumer(qc: QueryClient, onReset?: (reset: StreamEventMap['reset']) => void) {
   const seen = new Set<string>();
+  const revisions = new Map<string, { t: string; id: bigint }>();
+  const generation = sessionGeneration(qc);
   return (message: SseMessage) => {
-    const e = parseStreamMessage(message); if (!e) return;
-    // 无 id 的 heartbeat 会继承上一业务帧的 id，须在业务事件去重之前处理。
+    if (sessionGeneration(qc) !== generation) return false;
+    const e = parseStreamMessage(message); if (!e) return false;
+    // 控制帧独立于业务事件号的去重。
     if (e.type === 'heartbeat') { applyStreamEvent(qc, e); return; }
-    if (e.type === 'reset') { seen.clear(); onReset?.(e.data as StreamEventMap['reset']); return; }
-    if (e.id && seen.has(e.id)) return;
+    if (e.type === 'reset') {
+      seen.clear();
+      revisions.clear();
+      clearAggregateProjections(qc);
+      onReset?.(e.data as StreamEventMap['reset']);
+      return;
+    }
+    if (e.id && seen.has(e.id)) return false;
+    if (projectStreamEvent(qc, e, Date.now(), revisions) === false) return false;
     if (e.id) { seen.add(e.id); if (seen.size > STREAM_EVENT_DEDUP_LIMIT) { const first = seen.values().next().value; if (first) seen.delete(first); } }
-    applyStreamEvent(qc, e);
+    return true;
   };
 }

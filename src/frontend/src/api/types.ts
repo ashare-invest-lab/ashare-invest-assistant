@@ -645,6 +645,7 @@ export type CachedTodayFocusRow = TodayFocusRow<CachedTerminalQuote>;
 // ---------- §7.3 /today 首页聚合（ETag） ----------
 export interface MoreList<T> { items: T[]; more: boolean }
 export interface TodayResponse<Q extends CachedTerminalQuote = TerminalQuote> {
+  gaps?: Gap[];
   account_id: Uuid | null;
   server_time: DateTime;
   trade_date: DateStr;
