@@ -27,6 +27,7 @@ from app.db.tables.users import users
 from app.marketdata import daily_snapshot
 from app.reports import dimensions, service
 from app.schemas.enums import Dimension
+from tests.backend.pg_drop_support import drop_database
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 DAY = dt.date(2026, 11, 18)
@@ -47,7 +48,7 @@ REMOVED = "999992.SH"
 def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     configured_url = os.environ.get("AIA_TEST_DATABASE_URL")
     if not configured_url:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     url = make_url(configured_url)
     # GitHub Actions uses 5432. A disposable local service can publish a random port.
     endpoint = (url.port, url.database)
@@ -66,9 +67,14 @@ def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     test_url = url.set(drivername="postgresql+psycopg", database=name).update_query_dict(
         {"hostaddr": "127.0.0.1"}
     )
-    with psycopg.connect(
-        admin_url.render_as_string(hide_password=False), hostaddr="127.0.0.1", autocommit=True
-    ) as admin:
+    try:
+        admin = psycopg.connect(
+            admin_url.render_as_string(hide_password=False), hostaddr="127.0.0.1",
+            connect_timeout=3, autocommit=True,
+        )
+    except psycopg.OperationalError:
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PostgreSQL", pytrace=False)
+    with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
         engine = create_engine(test_url)
         try:
@@ -84,7 +90,7 @@ def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
                 yield db
         finally:
             engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            drop_database(admin, name)
 
 
 def seed_bar(conn: Connection, code: str, **overrides: object) -> None:

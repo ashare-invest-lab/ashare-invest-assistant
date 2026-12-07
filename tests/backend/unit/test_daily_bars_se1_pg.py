@@ -77,14 +77,14 @@ def _connect_db(url: URL, name: str) -> Engine:
 def pg_engine() -> Iterator[Engine]:
     url = _isolated_url()
     if url is None:
-        pytest.skip("AIA_TEST_DATABASE_URL 缺失或不是 PostgreSQL 测试库")
+        pytest.fail("AIA_TEST_DATABASE_URL 缺失或不是 PostgreSQL 测试库", pytrace=False)
     try:
         admin = psycopg.connect(
             url.set(drivername="postgresql").render_as_string(hide_password=False),
             connect_timeout=3, autocommit=True,
         )
     except psycopg.OperationalError:
-        pytest.skip("隔离测试 PG 无法连接（未起容器）")
+        pytest.fail("隔离测试 PG 无法连接", pytrace=False)
     name = "se1_test_" + uuid.uuid4().hex
     with admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
