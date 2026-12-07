@@ -265,7 +265,7 @@ def test_registered_quotes_has_explicit_empty_fields_and_no_made_up_time(
             for key in ("price", "change_pct", "volume", "amount", "t", "data_as_of")
         )
         assert item["data_status"] == "unavailable"
-        assert item["gaps"][0]["reason"] == "no_source"
+        assert item["gaps"][0]["reason"] == "not_yet_published"
     assert len(world.state.reads) == 5
     assert sum("market.quotes_snapshot" in sql for sql in world.state.reads) == 1
 
@@ -443,7 +443,7 @@ def test_incomplete_latest_bar_falls_back_or_reports_no_source(world: Any, inval
     world.state.bars.pop()
     item = world.client.get("/api/v1/quotes", params={"codes": CODE}).json()["items"][0]
     assert item["data_status"] == "unavailable"
-    assert item["gaps"][0]["reason"] == "no_source"
+    assert item["gaps"][0]["reason"] == "not_yet_published"
     assert item["gaps"][0]["message"] == "本人行情缓存尚无可用读取源"
     assert all(
         item[key] is None
@@ -479,7 +479,7 @@ def test_mixed_codes_keep_deduplicated_request_order_with_one_daily_select(
         "stale" if with_etf_bar else "unavailable", "stale"
     ]
     if not with_etf_bar:
-        assert items[0]["gaps"][0]["reason"] == "no_source"
+        assert items[0]["gaps"][0]["reason"] == "not_yet_published"
     else:
         assert items[0]["price"] == "7.875"
         assert Decimal(items[0]["change_pct"]) == Decimal(5)
@@ -527,7 +527,7 @@ def test_intraday_complete_bar_falls_back_to_closed_day(
     world.state.bars.remove(historical)
     item = world.client.get("/api/v1/quotes", params={"codes": CODE}).json()["items"][0]
     assert item["data_status"] == "unavailable"
-    assert item["gaps"][0]["reason"] == "no_source"
+    assert item["gaps"][0]["reason"] == "not_yet_published"
     assert item["price"] is None and item["t"] is None
     assert all(item[key] is None for key in ("change_pct", "volume", "amount", "data_as_of"))
     assert len(world.state.reads) == 5
@@ -562,7 +562,7 @@ def test_intraday_fetch_is_not_a_close_even_after_beijing_1500(
     world.state.bars.remove(previous)
     item = world.client.get("/api/v1/quotes", params={"codes": CODE}).json()["items"][0]
     assert item["data_status"] == "unavailable"
-    assert item["gaps"][0]["reason"] == "no_source"
+    assert item["gaps"][0]["reason"] == "not_yet_published"
     assert all(item[key] is None for key in ("price", "t", "data_as_of"))
     assert all(item[key] is None for key in ("change_pct", "volume", "amount"))
     assert len(world.state.reads) == 5
@@ -775,7 +775,7 @@ def test_quotes_daily_close_excludes_future_fetch(world: SimpleNamespace) -> Non
 
     assert response.status_code == 200
     (item,) = response.json()["items"]
-    assert item["data_status"] == "unavailable" and item["gaps"][0]["reason"] == "no_source"
+    assert item["data_status"] == "unavailable" and item["gaps"][0]["reason"] == "not_yet_published"
     assert item["price"] is item["t"] is item["data_as_of"] is None
 
 
@@ -833,7 +833,7 @@ def test_quotes_early_row_falls_back_to_older_final(
     assert item["data_status"] == status and item["price"] == price
     assert item["data_as_of"] == item["t"] == timestamp
     if timestamp is None:
-        assert item["gaps"][0]["reason"] == "no_source"
+        assert item["gaps"][0]["reason"] == "not_yet_published"
     else:
         assert item["gaps"] == []
 
