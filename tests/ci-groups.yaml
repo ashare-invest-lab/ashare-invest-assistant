@@ -237,6 +237,8 @@ tests:
   - {"file": "tests/backend/unit/test_tt81_multi_source_contract.py", "group": "parallel", "keywords": ["offline_only autouse monkeypatch", "tmp_path", "mock SQL", "localcontext"], "unverified": false}
   - {"file": "tests/backend/unit/test_pg_drop_support.py", "group": "parallel", "keywords": ["pg_drop_support.py", "fake admin connection and sleep", "no real PostgreSQL"], "unverified": false}
   - {"file": "tests/backend/unit/test_pg_fixture_configuration.py", "group": "parallel", "keywords": ["synthetic DSNs and ports", "mocked psycopg connection", "pytest subprocess without DSN", "no real PostgreSQL"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t850_adj04_early_frame.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL child database", "fictional daily status", "Redis command double and REST"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t850_quotes_read_edge.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "rollback-only fictional quotes", "ASGI and concurrent reads"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt93_ci_groups.py", "group": "parallel", "keywords": ["read-only YAML and tree inventory", "no resource fixture"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb201_reviews.py", "group": "parallel", "keywords": ["pure metrics", "synthetic request validation", "no real DB/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1207_surrogate_400.py", "group": "parallel", "keywords": ["纯 TestClient", "假 Engine / Redis", "无真库"], "unverified": false}
