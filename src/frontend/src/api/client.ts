@@ -134,7 +134,8 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
   return data as T;
 }
 
-export const apiGet = <T>(path: string, params?: QueryParams, signal?: AbortSignal) => request<T>('GET', path, { params, signal });
+export const apiGet = <T>(path: string, params?: QueryParams, signal?: AbortSignal, onResponse?: RequestOptions['onResponse']) =>
+  request<T>('GET', path, { params, signal, onResponse });
 export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions, 'body'> = {}) => request<T>('POST', path, { ...opts, body });
 export const apiPut = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body });
 export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });
