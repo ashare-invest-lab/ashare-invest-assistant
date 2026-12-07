@@ -42,7 +42,7 @@
 
 ## 行情时点截止
 
-- **服务端零容差，含等号。** 当前日线批 A1 的 `fetched_at ≤ 发布钟` 由 `src/backend/app/ingest/daily_bars_consumer.py:_publish_routine_close` 核验。SSE 项级 `t` 由 `marketdata/realtime_publish.py:build_quote_data` 按发布截止筛选，`publish_committed_batch` 的 SQL 取行要求 `ts <= at`、`fetched_at <= at`。HTTP 读口的实时 `ts`、`fetched_at` 及日线 `fetched_at` 均须不晚于查询 `as_of`，见 `marketdata/quotes_read.py:_realtime_snapshots`、`_daily_closes`。
+- **服务端零容差，含等号。** 当前日线批 A1 的 `fetched_at ≤ 发布钟` 由 `src/backend/app/ingest/daily_bars_consumer.py:_publish_routine_close` 核验。SSE 项级 `t` 由 `marketdata/realtime_publish.py:build_quote_data` 按发布截止筛选，`publish_committed_batch` 的 SQL 取行要求 `ts <= at`、`fetched_at <= at`。HTTP 读口的实时 `ts`、`fetched_at` 及日线 `fetched_at` 均须不晚于查询 `as_of`，见 `marketdata/quotes_read.py:_realtime_snapshots`、`_daily_closes`。正式日线的 `_daily_closes` 另用 `daily_finality.py:final_daily_bar_clause` 要求 `fetched_at` 不早于行自身交易日北京时间 17:10。
 - **客户端 SSE 接收钟加 5 分钟，含等号。** #835 合入的 `src/frontend/src/app/streamEventTime.ts:isTrustedEventTime` 固定使用 `maxFutureMs = 5 * 60 * 1000`，`streamEvents.ts:applyStreamEvent` 默认以 `Date.now()` 取接收钟。前端正则接收不限位数的小数秒，7 位小数可通过，与服务端严格的 1–6 位不对称，收紧待前端另单。5 分钟的取值依据与部署时钟差均未验证。HTTP 前端尚未实现等价的入站校验。
 
 ## 配置已建模但运行时尚未读取

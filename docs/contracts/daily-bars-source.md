@@ -572,9 +572,11 @@
 
 - 当前批 A1 由 `app/ingest/daily_bars_consumer.py:_publish_routine_close` 在提交后检查。有写入、状态为 `ok` 或 `partial` 的例行批须提供字符串 `stats.fetched_at`，按 API 契约 §1 严格解析为 UTC 瞬时且不晚于发布钟（含等号）。该时点须能转北京，归日等于批次交易日且钟面严格晚于 15:00，否则零发布、零认领。帧的 `data_as_of` 为该采集时点转北京后的 `isoformat()`（`+08:00`）。
 - 整日完成由同文件 `_routine_close_complete` 核验。对参与批，除 `inserted`、`replaced` 均为整数 0（`replaced` 缺省按 0）外，均须提供可严格解析且不晚于发布钟的字符串 `fetched_at`。未来或无效证据阻断整日完成，合格当前批至多发 `partial` 且不占当日 `fresh` 认领键。参与批的该项检查只核格式与上界。
-- H1 现行例外（待加固）。完成检查中的零写入 `ok` 批（`inserted` 为整数 0，`replaced` 缺省或为整数 0）免核 `fetched_at`。采集路径仅在有日线写入时记录该字段，出处为 `app/ingest/daily_bars.py:fetch_mairui_daily_bars`。
+- H1 现行例外（待加固）。`inserted` 为整数 0 且 `replaced` 缺省或为整数 0 时，先免核 `fetched_at`，再检查批次状态，覆盖零写入的 `ok` 批和通过后续检查的限额续批 `partial` 批。采集路径仅在有日线写入且 `last_received` 非 `None` 时记录该字段，出处为 `app/ingest/daily_bars.py:fetch_mairui_daily_bars`。
+  - 限额续批的 `issues` 集合须恰为 `{"daily_bars_quota_deferred"}`。`_settled_plan` 要求 `plan` 为每页含三个字符串的列表，`reserved` 与 `settled` 为整数，且 `0 < reserved <= len(plan)`、`settled == reserved`。尾部 `plan[reserved:]` 须非空，并与序号紧接、同一证书的下一批 `remaining` 一致。下一批 `plan` 也须符合页列表形状，未纳入其计划的尾部页须通过 `ready_for_window` 核验。整日完成仍要求最后一批为 `ok`，完成检查通过后，合格的当前 `ok` 批可认领 `fresh`。
 - H2 现行去重处理。每用户、每交易日的 `fresh` 键用 `SET NX` 认领，TTL 为 24 小时。仅当本次自己取得认领且 `publish(..., daily-close:<id>)` 返回空串（批次去重、未写新帧）时，去重分支释放该键。NX 失败直接返回并保留已有键，写出新 `fresh` 帧后保留该键至过期。Redis 异常分支仍尝试释放本次取得的键。当前用普通 `DEL`，认领 token 与 Lua 比对删除待加固。出处为 `_publish_routine_close` 与 `app/notify/transport.py:publish`。
-- 正式日线 HTTP 与当日日线快照的可见条件是该行 `fetched_at` 自本交易日北京 17:10 起且不晚于 `as_of`。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:final_daily_bar_clause` 与 `daily_snapshot.py:build_owned_snapshot`。发布器现行按当前批钟面严格晚于 15:00 检查，人工构造的 17:10 前批仍可能发出状态帧。该差异是基线 ADJ-04（#850 暂缓）。
+- HTTP 正式日线要求 `fetched_at` 不早于行自身交易日北京时间 17:10，且不晚于查询 `as_of`。出处为 `quotes_read.py:_daily_closes` 与 `daily_finality.py:final_daily_bar_clause`。发布器现行按当前批钟面严格晚于 15:00 检查，人工构造的 17:10 前批仍可能发出状态帧。该差异是基线 ADJ-04（#850 暂缓）。
+- 本人日线快照由 `daily_snapshot.py:build_owned_snapshot` 构建，仅对快照日当日行要求 `fetched_at` 落在快照日北京时间 [17:10, 17:30]。历史行的入选时点条件由 `_include_historical` 检查，要求 `fetched_at` 不晚于快照日 `as_of`（17:30）。`_bar_item` 仍按行自身交易日北京时间 17:10 标记 `is_final`。见 [日线快照契约 §10 J14](daily-snapshot-from-bars.md)。
 
 ### 8.5 改动清单与迁移
 

@@ -29,7 +29,8 @@ RT-03 验收（按入口）：
 ### 2.1 市场收盘与日线终值
 
 - 北京时间 15:00 是市场收盘时点，用于日线回落的项级 `t` 与收盘后展示计龄。出处为 `src/backend/app/marketdata/quotes_read.py:read_quotes` 与前端 `lib/quoteDisplay.ts:referenceTime`。
-- 正式日线 HTTP 与当日快照要求 `fetched_at` 自该行交易日北京 17:10 起且不晚于各自的 `as_of`。`quotes_read.py:_fresh_close_day` 在开市日 17:10 前不认定当日 fresh 收盘日。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:FINAL_AFTER`、`daily_snapshot.py:build_owned_snapshot` 及 `aggregates/market_overview.py`。
+- HTTP 正式日线要求 `fetched_at` 不早于行自身交易日北京时间 17:10，且不晚于查询 `as_of`。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:final_daily_bar_clause` 及 `aggregates/market_overview.py`。`quotes_read.py:_fresh_close_day` 在开市日 17:10 前不认定当日 fresh 收盘日。
+- 本人日线快照由 `daily_snapshot.py:build_owned_snapshot` 构建，仅对快照日当日行要求 `fetched_at` 落在快照日北京时间 [17:10, 17:30]。历史行的入选时点条件是 `fetched_at` 不晚于快照日 `as_of`（17:30），`is_final` 仍按行自身交易日北京时间 17:10 判定。见 [日线快照契约 §10 J14](daily-snapshot-from-bars.md)。
 - 厂商仅称预计 17:10 完成，实际每日完成时刻未实测，门槛仍按本仓契约执行。见 [麦蕊沪深历史分时交易](https://www.mairuiapi.com/hsdata)与[麦蕊指数历史分时交易](https://www.mairuiapi.com/hszsdata)。
 
 ### 2.2 `change_pct` 与价格小数位
