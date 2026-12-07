@@ -114,7 +114,8 @@ describe.each([
 
   it('个股同一收盘整点原串变价后不能标记无证的新价格为收盘价', async () => {
     const { head, change } = await openStock(close, wallClock, false);
-    expect(head.getByTestId('quote-stale-tag')).toHaveTextContent('收盘价');
+    expect(head.queryByTestId('quote-stale-tag')).toBeNull();
+    expect(head.getByText('2026-11-02 15:00', { exact: true })).toBeVisible();
     const cached = await change(close);
     expect.soft(Object.hasOwn(cached, 'closing_snapshot_at')).toBe(false);
     expect(head.queryByTestId('quote-stale-tag')).toBeNull();
