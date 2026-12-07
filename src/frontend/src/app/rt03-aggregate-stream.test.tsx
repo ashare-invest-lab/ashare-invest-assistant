@@ -832,7 +832,7 @@ it('混合帧按项及同码建议截至取最早瞬时，忽略邻码的最小�
 });
 
 it.each(['price', 'amount', 'change_pct'])('%s 坏值只隔离当项，另一项的 null 幅额保留', field => {
-  for (const invalid of ['', '  ', 'NaN', 'Infinity', '1x', undefined, ...(field === 'price' ? [null] : [])]) {
+  for (const invalid of ['', '  ', 'NaN', 'Infinity', '1x', undefined]) {
     const qc = seed();
     const valid = { ...item(codes[1], '12', baseTime), amount: null, change_pct: null };
     const bad = { ...item(codes[0], '99', baseTime), [field]: invalid };
@@ -843,6 +843,33 @@ it.each(['price', 'amount', 'change_pct'])('%s 坏值只隔离当项，另一项
     }
     qc.clear();
   }
+});
+
+it('SSE price:null 清空两聚合当项价格与收盘证据，另一项的 null 幅额保留', () => {
+  const close = tradeDate + 'T15:00:00+08:00';
+  const initial = row(codes[0], '10.00', close);
+  const qc = seed([
+    { ...initial, quote: { ...initial.quote!, closing_snapshot_at: close, formal_close_at: close } },
+    row(codes[1], '10.00', close),
+  ], 'closed');
+  const first = { price: null, change_pct: '-1.25', amount: '6789.50', t: tradeDate + 'T15:01:00+08:00' };
+  const second = { price: '12', change_pct: null, amount: null, t: tradeDate + 'T15:02:00+08:00' };
+
+  createStreamConsumer(qc)(message('quote', {
+    items: [{ ...item(codes[0], '10.00', first.t), ...first }, { ...item(codes[1], '12', second.t), ...second }],
+    data_as_of: first.t,
+  }));
+
+  for (const rows of rowsIn(qc)) {
+    const quote = rows?.[0].quote;
+    expect.soft(quote).toHaveProperty('price', null);
+    expect.soft(quote).toMatchObject(first);
+    expect.soft(quote).not.toHaveProperty('closing_snapshot_at');
+    expect.soft(quote).not.toHaveProperty('formal_close_at');
+    expect.soft(rows?.[1].quote).toMatchObject(second);
+    expect.soft(rows?.map(row => row.data_as_of)).toEqual([first.t, second.t]);
+  }
+  qc.clear();
 });
 
 it('同瞬时按完整十进制事件序号接管，畸形 reset 不清空去重', () => {
