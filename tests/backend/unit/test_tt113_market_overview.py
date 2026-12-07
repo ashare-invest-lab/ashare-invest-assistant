@@ -44,6 +44,7 @@ from sqlalchemy.sql.elements import (
 from sqlalchemy.sql.functions import Function
 from sqlalchemy.sql.selectable import ScalarSelect, Select
 
+from app.aggregates import market_overview
 from app.aggregates import models as aggregate_models
 from app.aggregates.market_overview import MarketOverview, _daily_rows, build_market_overview
 from app.api.v1 import aggregates as routes
@@ -1327,6 +1328,120 @@ def test_market_overview_pit_cross_licence_does_not_borrow_rows(world: OverviewS
     assert not unowned or (
         unowned[0]["price"] is None and unowned[0]["change_pct"] is None
     )
+
+
+def test_m1206_mo01_legacy_as_of_follows_selected_rows(world: OverviewState) -> None:
+    world.licence = LICENCE_A
+    world.query_as_of = dt.datetime.combine(TRADE_DATE, dt.time(6), dt.UTC)
+    old, middle, latest, competing, future = (
+        world.query_as_of + dt.timedelta(seconds=offset) for offset in (-40, -30, -20, -10, 10)
+    )
+    old_index = intraday_fact("999991.SH", "-1", kind="index", ts=old, batch_id=INTRADAY_BATCH)
+    world.facts = [
+        replace(old_index, ts=latest, fetched_at=latest, price=Decimal("11.00")),
+        intraday_fact("999992.SZ", "2", ts=middle, batch_id=INTRADAY_BATCH),
+        old_index,
+    ]
+
+    selected = get_overview(world)
+    assert dt.datetime.fromisoformat(selected["indices"][0]["t"]) == latest
+    assert selected["indices"][0]["price"] == "11.00"
+    assert dt.datetime.fromisoformat(selected["data_as_of"]) == middle
+
+    # A visible quote in either competing batch cannot rescue its future peer.
+    future_fetch_batch = uuid.UUID(int=PIT_FUTURE_BATCH.int + 1)
+    competing_index = replace(old_index, ts=competing, fetched_at=competing)
+    world.facts.extend([
+        replace(competing_index, source_licence_id=LICENCE_B),
+        intraday_fact("999993.BJ", "-2", ts=old, batch_id=INTRADAY_BATCH),
+        replace(competing_index, batch_id=PIT_FUTURE_BATCH),
+        replace(competing_index, batch_id=PIT_FUTURE_BATCH, ts=future, price=Decimal("98.00")),
+        replace(competing_index, batch_id=future_fetch_batch),
+        replace(
+            competing_index, batch_id=future_fetch_batch, fetched_at=future, price=Decimal("99.00")
+        ),
+    ])
+
+    filtered = get_overview(world)
+    assert filtered["indices"] == selected["indices"]
+    assert filtered["data_as_of"] == selected["data_as_of"]
+    assert "intraday_observation" not in filtered
+    assert filtered["basis"]["snapshot_id"] is None
+    assert (filtered["basis"]["eligible"], filtered["basis"]["observed"]) == (1, 1)
+    assert (filtered["breadth"]["up"], filtered["breadth"]["down"]) == (1, 0)
+    assert get_overview(world) == filtered  # The fake connection allows only reads.
+
+    world.facts.clear()
+    empty = get_overview(world)
+    assert empty["data_as_of"] is None
+    assert empty["data_status"] == "unavailable"
+    assert any(gap["key"] == "market" and gap["reason"] == "no_source" for gap in empty["gaps"])
+
+
+def test_m1206_mo01_as_of_includes_separate_intraday_observation(
+    world: OverviewState,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world.licence = LICENCE_A
+    world.query_as_of = dt.datetime.combine(TRADE_DATE, dt.time(6), dt.UTC)
+    world.facts = [
+        intraday_fact(code, "1", ts=world.query_as_of - dt.timedelta(seconds=age))
+        for code, age in (("999992.SZ", 20), ("999993.BJ", 40), ("999993.BJ", 30))
+    ]
+    settled_quotes = [
+        {
+            "code": fact.code,
+            "ts": fact.ts,
+            "fetched_at": fact.fetched_at,
+            "price": fact.price,
+            "pct_change": fact.pct_change,
+            "volume": fact.volume,
+            "amount": fact.amount,
+            "is_suspended": False,
+            "limit_up": False,
+            "limit_down": False,
+            "payload": {"endpoint": market_overview.FULL_MARKET_ENDPOINT, "shares_per_unit": "1"},
+        }
+        for fact in world.facts
+    ]
+    monkeypatch.setattr(market_overview, "_latest_full_market", lambda *_args: settled_quotes)
+
+    payload = get_overview(world)
+
+    assert payload["breadth"]["up"] == 1
+    observation = payload["intraday_observation"]
+    assert observation["observed"] == observation["breadth"]["up"] == 2
+    assert dt.datetime.fromisoformat(observation["data_as_of"]) == world.facts[-1].ts
+    assert payload["data_as_of"] == observation["data_as_of"]
+
+
+def test_m1206_mo01_as_of_ignores_superseded_index_close(
+    world: OverviewState,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    world.licence = LICENCE_A
+    world.query_as_of = dt.datetime.combine(TRADE_DATE, dt.time(10), dt.UTC)
+    world.clock.session = MarketSession.CLOSED
+    previous = TRADE_DATE - dt.timedelta(days=1)
+    index = "999991.SH"
+    world.facts = [close_fact(index, "9", "8", trade_date=previous, kind="index")]
+    version = close_fact(index, "11", "9", kind="index")
+    version_row = {
+        "code": index,
+        "trade_date": TRADE_DATE,
+        "close": version.close,
+        "pre_close": version.pre_close,
+        "fetched_at": version.fetched_at,
+        "amount": None,
+        "volume": None,
+        "is_suspended": False,
+    }
+    monkeypatch.setattr(market_overview, "_index_daily_rows", lambda *_args: [version_row])
+
+    payload = get_overview(world)
+
+    assert payload["indices"][0]["price"] == "11"
+    assert dt.datetime.fromisoformat(payload["data_as_of"]) == version.ts
 
 
 SUSPENSION_AS_OF = dt.datetime.combine(TRADE_DATE, dt.time(17, 15), SHANGHAI)
