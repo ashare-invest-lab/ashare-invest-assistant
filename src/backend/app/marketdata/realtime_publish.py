@@ -8,18 +8,20 @@ import json
 import logging
 import uuid
 from collections.abc import Callable
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
 import redis
 from sqlalchemy import Engine, Row, select
 
-from app.aggregates.market_overview import BEIJING, _change_pct_text, _decimal
+from app.aggregates.market_overview import BEIJING, _decimal
 from app.config import Settings
 from app.db.tables.market import quotes_snapshot, securities
+from app.marketdata.change_pct import change_pct_text
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.security_types import ETF_PRICE_DP
+from app.marketdata.timestamps import parse_zoned_timestamp
 from app.notify.transport import publish
 from app.schemas.enums import SecurityType
 
@@ -34,18 +36,14 @@ def _quote_field(item: object, name: str) -> object:
 
 def _quote_time(value: object) -> tuple[dt.datetime, str] | None:
     if isinstance(value, str):
-        try:
-            stamp = dt.datetime.fromisoformat(value)
-        except ValueError:
-            return None
-    elif isinstance(value, dt.datetime):
-        stamp = value
-    else:
+        stamp = parse_zoned_timestamp(value)
+        return (stamp, value) if stamp is not None else None
+    if not isinstance(value, dt.datetime) or value.utcoffset() is None:
         return None
-    if stamp.utcoffset() is None:
+    try:
+        return value.astimezone(dt.UTC), value.astimezone(BEIJING).isoformat()
+    except OverflowError:
         return None
-    text = value if isinstance(value, str) else stamp.astimezone(BEIJING).isoformat()
-    return stamp.astimezone(dt.UTC), text
 
 
 def _finite_decimal(value: object) -> Decimal | None:
@@ -56,13 +54,6 @@ def _finite_decimal(value: object) -> Decimal | None:
 def _number_text(value: object, spec: str = "f") -> str | None:
     number = _finite_decimal(value)
     return format(number, spec) if number is not None else None
-
-
-def _quote_change_pct(value: object) -> str | None:
-    try:
-        return _change_pct_text(_finite_decimal(value))
-    except InvalidOperation:
-        return None
 
 
 def build_quote_data(
@@ -81,7 +72,7 @@ def build_quote_data(
                 "security_code": _quote_field(item, "security_code"),
                 "name": _quote_field(item, "name"),
                 "price": _number_text(_quote_field(item, "price"), price_spec),
-                "change_pct": _quote_change_pct(_quote_field(item, "change_pct")),
+                "change_pct": change_pct_text(_finite_decimal(_quote_field(item, "change_pct"))),
                 "amount": _number_text(_quote_field(item, "amount")),
                 "t": quote_time[1],
             }

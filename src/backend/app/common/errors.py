@@ -353,6 +353,8 @@ def _issue(err: dict[str, Any]) -> str:
         return "must be an integer"
     if kind == "extra_forbidden":
         return "unknown field"
+    if kind == "string_unicode":
+        return "string_unicode"
     return str(err.get("msg", "invalid"))
 
 

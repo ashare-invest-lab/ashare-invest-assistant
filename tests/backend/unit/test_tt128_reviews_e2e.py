@@ -66,7 +66,7 @@ class RouteUnavailable(RuntimeError):
 def _database_url() -> str:
     raw = os.environ.get("AIA_TEST_DATABASE_URL") or os.environ.get("TT41_DATABASE_URL")
     if not raw:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL，跳过 PostgreSQL 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL", pytrace=False)
     return raw
 
 

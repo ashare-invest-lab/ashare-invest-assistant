@@ -10,7 +10,8 @@ from typing import Annotated, Any, cast
 
 import redis
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic_core import PydanticCustomError
 from sqlalchemy import Connection, Row, select, tuple_
 
 from app.auth.deps import AuthDep, EngineDep, RedisDep, SettingsDep
@@ -20,6 +21,17 @@ from app.common.pagination import Page, PageParams, build_page, decode_cursor, p
 from app.config import Settings
 from app.db.tables.reviews import review_versions, reviews
 from app.reviews import service
+
+
+def _require_utf8(value: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise PydanticCustomError("string_unicode", "String must be valid UTF-8") from None
+    return value
+
+
+Utf8String = Annotated[str, AfterValidator(_require_utf8)]
 
 # fmt: off
 
@@ -31,9 +43,9 @@ class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 class Judgement(_Body):
-    condition_text: str = Field(min_length=1, max_length=500)
+    condition_text: Utf8String = Field(min_length=1, max_length=500)
     fulfilled: bool | None = None
-    note: str | None = Field(default=None, max_length=1000)
+    note: Utf8String | None = Field(default=None, max_length=1000)
 
 class ReviewCreate(_Body):
     plan_id: uuid.UUID | None = None
@@ -42,8 +54,8 @@ class ReviewCreate(_Body):
     period_end: dt.date
     plan_version_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
     trade_ids: list[uuid.UUID] = Field(default_factory=list, max_length=100)
-    lessons: str | None = Field(default=None, max_length=5000)
-    tags: list[str] = Field(default_factory=list, max_length=50)
+    lessons: Utf8String | None = Field(default=None, max_length=5000)
+    tags: list[Utf8String] = Field(default_factory=list, max_length=50)
     judgement: list[Judgement] = Field(default_factory=list, max_length=100)
 
 class ReviewVersionCreate(ReviewCreate):

@@ -58,13 +58,13 @@ class Rows:
 def db_engine() -> Iterator[Engine]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PG 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL", pytrace=False)
     try:
         url = make_url(dsn)
     except (ArgumentError, ValueError):
-        pytest.skip("AIA_TEST_DATABASE_URL 格式无效，跳过隔离 PG 验收")
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效", pytrace=False)
     if url.get_backend_name() not in {"postgres", "postgresql"}:
-        pytest.skip("AIA_TEST_DATABASE_URL 不是 PostgreSQL URL，跳过隔离 PG 验收")
+        pytest.fail("AIA_TEST_DATABASE_URL 不是 PostgreSQL URL", pytrace=False)
     engine = create_engine(
         url.set(drivername="postgresql+psycopg"), connect_args={"connect_timeout": 2}
     )
@@ -79,7 +79,7 @@ def rows(db_engine: Engine) -> Iterator[Rows]:
     try:
         connection = db_engine.connect()
     except OperationalError:
-        pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG")
+        pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG", pytrace=False)
     with connection as conn:
         transaction = conn.begin()
         try:

@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Numeric, Row, cast, literal, select
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
+from app.marketdata.change_pct import change_pct_text, daily_change_pct
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
@@ -264,7 +265,6 @@ def read_quotes(
     as_of: dt.datetime | None = None,
 ) -> QuotesResponse:
     # daily_snapshot -> daily_bars -> aggregates.service also imports this reader.
-    from app.aggregates.market_overview import _change_pct_text
     from app.marketdata.daily_snapshot import active_licence_id
 
     rows = conn.execute(
@@ -341,11 +341,7 @@ def read_quotes(
                     ".3f" if identities[code].type == SecurityType.ETF else "f",
                 )
             )
-            item.change_pct = (
-                None
-                if realtime_row.pct_change is None
-                else format(realtime_row.pct_change, "f")
-            )
+            item.change_pct = change_pct_text(realtime_row.pct_change)
             item.t = realtime_row.ts.astimezone(BEIJING).isoformat()
             item.data_as_of = item.t
             item.volume = None if realtime_row.volume is None else format(realtime_row.volume, "f")
@@ -372,9 +368,7 @@ def read_quotes(
             item.price = format(
                 row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
             )
-            pre_close = row.pre_close
-            if pre_close is not None and pre_close.is_finite() and pre_close > 0:
-                item.change_pct = _change_pct_text((row.close - pre_close) / pre_close * 100)
+            item.change_pct = change_pct_text(daily_change_pct(row.close, row.pre_close))
             item.formal_close_at = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING)
             item.t = item.formal_close_at.isoformat()
             item.data_as_of = item.t

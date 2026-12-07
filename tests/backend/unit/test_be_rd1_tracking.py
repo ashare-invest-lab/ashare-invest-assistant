@@ -39,13 +39,13 @@ def at(day: dt.date, clock: str) -> dt.datetime:
 def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     try:
         url = make_url(dsn)
     except ArgumentError:
-        pytest.skip("AIA_TEST_DATABASE_URL 格式无效")
+        pytest.fail("AIA_TEST_DATABASE_URL 格式无效", pytrace=False)
     if url.get_backend_name() != "postgresql":
-        pytest.skip("AIA_TEST_DATABASE_URL 须指向隔离 PG")
+        pytest.fail("AIA_TEST_DATABASE_URL 须指向隔离 PG", pytrace=False)
     engine = create_engine(
         url.set(drivername="postgresql+psycopg"),
         connect_args={"connect_timeout": 3},
@@ -55,7 +55,7 @@ def conn(monkeypatch: pytest.MonkeyPatch) -> Iterator[Connection]:
         try:
             connection = engine.connect()
         except OperationalError:
-            pytest.skip("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG")
+            pytest.fail("无法连接 AIA_TEST_DATABASE_URL 指定的隔离 PG", pytrace=False)
         with connection, connection.begin() as transaction:
             inspector = inspect(connection)
             for table in (

@@ -491,17 +491,16 @@ def test_mixed_codes_keep_deduplicated_request_order_with_one_daily_select(
 
 
 @pytest.mark.parametrize(
-    "close,price", [("7.8750", "7.875"), ("7.8", "7.800"), ("7.8754", "7.875")]
+    "close,price,change_pct",
+    [("7.8750", "7.875", "5.000"), ("7.8", "7.800", "4.00"), ("7.8754", "7.875", "5.0053")],
 )
 def test_etf_price_has_three_decimals_but_change_uses_original_close(
-    world: Any, close: str, price: str
+    world: Any, close: str, price: str, change_pct: str
 ) -> None:
     world.state.bars = [bar(code=ETF, close=Decimal(close))]
     item = world.client.get("/api/v1/quotes", params={"codes": ETF}).json()["items"][0]
     assert item["price"] == price
-    assert Decimal(item["change_pct"]) == {
-        "7.8750": Decimal("5"), "7.8": Decimal("4"), "7.8754": Decimal("5.0053"),
-    }[close]
+    assert item["change_pct"] == change_pct
 
 
 @pytest.mark.parametrize("hour,minute,second", [(1, 31, 0), (4, 0, 0), (6, 59, 59)])

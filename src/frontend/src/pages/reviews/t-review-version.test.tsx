@@ -47,7 +47,7 @@ describe('复盘笔记和标签修订', () => {
     await openDraft(user);
     expect(screen.getByTestId('review-version-draft-base')).toHaveTextContent(/^将以当前第 1 版为底修订$/);
     expect(screen.getByLabelText('复盘笔记')).toHaveValue(exampleLessons);
-    expect(screen.getByLabelText('复盘笔记')).toHaveAttribute('maxlength', '5000');
+    expect(screen.getByLabelText('复盘笔记')).not.toHaveAttribute('maxlength');
     const tags = screen.getByLabelText('标签');
     expect(tags).toHaveValue('执行纪律');
     expect(tags).toHaveAttribute('placeholder', '用逗号分隔');
