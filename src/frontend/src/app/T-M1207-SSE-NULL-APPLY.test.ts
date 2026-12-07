@@ -264,7 +264,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     } else {
       const row = aggregateRows(client, first.security_code)[newerCache]!;
       const next = { ...row, quote: { ...row.quote!, t: newer.t }, data_as_of: newer.data_as_of };
-      if (newerCache === '终端') client.setQueryData<TerminalRows>(terminalKey, { rows: [next] });
+      if (newerCache === '终端') client.setQueryData<TerminalRows>(terminalKey, { rows: [{ ...next, security_type: 'stock' }] });
       else client.setQueryData<TodayFocus>(todayKey, { focus: { items: [next], more: false } });
     }
     const before = structuredClone(cachedEntries(client, first.security_code)[newerCache]);
