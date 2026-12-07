@@ -475,7 +475,6 @@ def test_rt03_overview_closed(world: World) -> None:
             assert body["data_status"] in {"stale", "partial"}
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03 并入 #836（未验证映射）")
 def test_rt03_overview_future(world: World) -> None:
     """#836 所涉旧式批次：范围外的未来行同样推迟整批可见性。"""
     old = dt.datetime.fromisoformat("2041-06-07T01:59:40Z")
