@@ -299,7 +299,7 @@ def test_pg_timestamp_without_offset_has_no_preserved_provenance(world: World) -
     assert observed.utcoffset() is not None
 
 
-def test_large_threshold_holds_intraday_tick_at_finality(world: World) -> None:
+def test_large_threshold_lets_formal_close_take_over_at_finality(world: World) -> None:
     tick = at(DAY, "14:59:45")
     final = at(DAY, "17:10:00")
     world.snapshot(WATCH, tick, tick, 14)
@@ -307,7 +307,10 @@ def test_large_threshold_holds_intraday_tick_at_finality(world: World) -> None:
     result = quotes_read.read_quotes(
         world.conn, world.owner, (WATCH,), stale_threshold_s=8000, as_of=final,
     ).items[0]
-    assert (result.price, result.t, result.data_status) == ("14.0000", tick.isoformat(), "fresh")
+    # F1：当日正式行可见后，墙钟龄阈值不再阻碍接管。
+    assert (result.price, result.data_status, instant(result.t)) == (
+        "21.0000", "fresh", at(DAY, "15:00:00"),
+    )
 
 
 def test_preopen_daily_fallback_is_stale(world: World) -> None:
