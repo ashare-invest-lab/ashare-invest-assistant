@@ -196,20 +196,30 @@ def test_wall_clock_expires_snapshot_for_formal_takeover(world: World) -> None:
     assert instant(item["t"]) == at(DAY, "15:00:00")
 
 
-def test_etf_pct_preserves_tick_then_rounds_from_raw_close(world: World) -> None:
+@pytest.mark.parametrize(
+    ("tick_pct", "expected_tick_pct"),
+    [
+        ("5.1234567", "5.1235"),
+        # 先舍入到五位再舍入到四位会误得 5.1235。
+        ("5.1234499", "5.1234"),
+    ],
+)
+def test_etf_pct_preserves_tick_then_rounds_from_raw_close(
+    world: World, tick_pct: str, expected_tick_pct: str,
+) -> None:
     world.conn.execute(pg_insert(securities).values(
         code=ETF, type="etf", name="虚构 ETF", exchange="SH",
     ).on_conflict_do_nothing())
     tick = at(DAY, "14:59:45")
     world.conn.execute(insert(quotes_snapshot).values(
         code=ETF, ts=tick, fetched_at=tick, price=Decimal("7.8754"),
-        pct_change=Decimal("5.1234567"), source="mairui", source_licence_id=world.licence,
+        pct_change=Decimal(tick_pct), source="mairui", source_licence_id=world.licence,
         batch_id=uuid.uuid4(),
     ))
     world.daily(ETF, DAY, at(DAY, "17:10:00"), "7.8754", pre_close="7.5")
     world.now = tick
     realtime = world.quote(ETF)
-    assert (realtime["price"], realtime["change_pct"]) == ("7.875", "5.1234567")
+    assert (realtime["price"], realtime["change_pct"]) == ("7.875", expected_tick_pct)
     world.now = at(DAY, "17:10:00")
     formal = world.quote(ETF)
     assert (formal["price"], formal["change_pct"]) == ("7.875", "5.0053")
