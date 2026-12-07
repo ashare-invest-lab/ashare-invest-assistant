@@ -14,10 +14,13 @@ from typing import Any
 import pytest
 from app.api.v1 import candidate_signals
 from app.common.errors import AppError, ErrorCode
+from app.db.tables.signals import candidate_signals as signals
+from app.db.tables.signals import non_executable_reasons as reasons
 from app.schemas.enums import REASON_CODE_TABLE, Action, DataStatus
 from app.signals import service
 from app.signals.models import MarketFacts, SignalInput
 from app.workers import assembly
+from sqlalchemy import select
 from sqlalchemy.sql.selectable import Select
 
 from tests.backend.restriction_fakes import (
@@ -25,6 +28,7 @@ from tests.backend.restriction_fakes import (
     EmptyDrafts,
     QueryResult,
     Row,
+    last_reason_query,
     scope_keys,
 )
 
@@ -75,7 +79,7 @@ def _decision(
     return service.same_template_cooldown(
         _CooldownConnection(previous, calendar),
         user_id=USER,
-        security_code="600000.SH",
+        security_code="999991.SH",
         strategy_version_id=VERSION,
         created_at=candidate,
         cooldown_days=3,
@@ -195,7 +199,7 @@ def test_pre_open_starts_on_the_same_open_day() -> None:
 
 def test_no_source_gap_is_in_snapshot_projection_once() -> None:
     content = SignalInput.model_construct(
-        security_code="600000.SH",
+        security_code="999991.SH",
         proposed_action=Action.BUY,
         snapshot_id=uuid.uuid4(),
         created_at=BASE,
@@ -222,9 +226,10 @@ def test_no_source_gap_is_in_snapshot_projection_once() -> None:
 class _ScheduleConnection(EmptyDrafts):
     invalidated = False
 
-    def __init__(self, reason: Any, signal: Any) -> None:
+    def __init__(self, reason: Row, signal: Row, *, extra_reason_id: uuid.UUID | None = None) -> None:
         self.reason = reason
         self.signal = signal
+        self.extra_reason_id = extra_reason_id
         self.statements: list[Any] = []
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> _Result:
@@ -233,15 +238,30 @@ class _ScheduleConnection(EmptyDrafts):
         if keys is not None:
             return _Result(keys)
         if isinstance(statement, Select):
-            sql = str(statement)
-            if "UNION ALL" in sql:
-                return _Result([self.reason] if self.reason.status == "active" else [])
-            if tuple(statement.selected_columns.keys()) == ("signal_id",):
-                return _Result([SimpleNamespace(signal_id=self.reason.signal_id)])
-            if "candidate_signals" in sql:
+            r, s = reasons.c, signals.c
+            scope = (r.user_id == USER) & (r.status == "active")
+            if self.extra_reason_id is not None:
+                scope |= (r.user_id == USER) & (r.id == self.extra_reason_id)
+            ids = {self.signal.id}
+            if statement.compare(select(r.signal_id).where(scope)):
+                return _Result([Row(signal_id=self.reason.signal_id)])
+            if statement.compare(last_reason_query(USER, self.signal.id)):
+                rows = [Row(signal_id=self.reason.signal_id)] if self.reason.status == "active" else []
+                return _Result(rows)
+            if statement.compare(
+                select(signals).where(s.user_id == USER, s.id.in_(ids))
+                .order_by(s.id, s.created_at).with_for_update()
+            ):
                 return _Result([self.signal])
-            if "non_executable_reasons" in sql:
+            if statement.compare(
+                select(reasons).where(scope, r.signal_id.in_(ids)).order_by(r.id).with_for_update()
+            ):
                 return _Result([self.reason])
+            for table, row in ((signals, self.signal), (reasons, self.reason)):
+                if statement.compare(
+                    select(table).where(table.c.id == row.id, table.c.user_id == USER).with_for_update()
+                ):
+                    return _Result([row])
             raise AssertionError(f"unexpected synthetic SQL: {statement}")
         if getattr(statement, "is_update", False) and statement.table.name == "non_executable_reasons":
             self.reason.status = statement.compile().params["status"]
@@ -250,7 +270,8 @@ class _ScheduleConnection(EmptyDrafts):
 
 def test_schedule_release_locks_candidate_before_reason() -> None:
     signal = Row(id=uuid.uuid4(), created_at=BASE, user_id=USER, state="blocked")
-    reason = SimpleNamespace(
+    reason = Row(
+        code="SAME_TEMPLATE_COOLDOWN",
         status="active",
         id=uuid.uuid4(),
         signal_id=signal.id,
@@ -287,7 +308,8 @@ def test_reason_is_machine_checkable_and_not_manually_releasable() -> None:
     spec = next(item for item in REASON_CODE_TABLE if item.code.value == "SAME_TEMPLATE_COOLDOWN")
     assert spec.manually_releasable is False
     assert service.same_template_release(BASE + dt.timedelta(days=1))["machine_checkable"] is True
-    reason = SimpleNamespace(
+    reason = Row(
+        code="SAME_TEMPLATE_COOLDOWN",
         id=uuid.uuid4(),
         signal_id=uuid.uuid4(),
         user_id=USER,
@@ -299,7 +321,7 @@ def test_reason_is_machine_checkable_and_not_manually_releasable() -> None:
 
     class _Engine:
         def begin(self) -> Any:
-            connection = _ScheduleConnection(reason, signal)
+            connection = _ScheduleConnection(reason, signal, extra_reason_id=reason.id)
 
             class _Context:
                 def __enter__(self) -> _ScheduleConnection:
@@ -328,7 +350,7 @@ def test_write_candidate_persists_same_template_reason(monkeypatch: Any) -> None
     snapshot_id, account_id, instance_id, version_id, strategy_id = (uuid.uuid4() for _ in range(5))
     content = SignalInput.model_validate(
         {
-            "security_code": "600000.SH",
+            "security_code": "999991.SH",
             "proposed_action": "buy",
             "t_leg": None,
             "score": 80,

@@ -7,6 +7,7 @@ from app.db.tables.accounts import accounts
 from app.db.tables.market import securities
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import (
+    candidate_signal_events,
     candidate_signals,
     non_executable_reasons,
     plan_drafts,
@@ -14,7 +15,7 @@ from app.db.tables.signals import (
 )
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.db.tables.users import users
-from sqlalchemy import Select, and_, or_, select, tuple_
+from sqlalchemy import Select, and_, null, or_, select, tuple_, union_all
 from sqlalchemy.sql.dml import Insert, Update
 from sqlalchemy.sql.elements import TextClause
 
@@ -132,6 +133,21 @@ class EmptyDrafts:
             .order_by(d.id)
         )
         return []
+
+
+def last_reason_query(owner, signal_id):
+    r, e = non_executable_reasons.c, candidate_signal_events.c
+    active = select(r.signal_id).where(
+        r.user_id == owner, r.signal_id == signal_id, r.status == "active"
+    )
+    marked = select(e.id).where(
+        e.signal_id == signal_id,
+        e.from_state == "drafted",
+        e.to_state == "blocked",
+        e.detail["pending_draft_ids"].is_not(None),
+    ).exists()
+    checks = union_all(active, select(null().label("signal_id")).where(marked)).subquery()
+    return select(checks.c.signal_id)
 
 
 class RecheckConnection(EmptyDrafts):
@@ -267,9 +283,10 @@ class RecheckConnection(EmptyDrafts):
         if tuple(statement.selected_columns.keys()) == (
             "signal_id",
         ) and "UNION ALL" in str(statement):
+            assert statement.compare(last_reason_query(self.owner, params["signal_id_1"]))
             return QueryResult(
                 [
-                    r
+                    Row(signal_id=r.signal_id)
                     for r in self.reasons
                     if r.status == "active"
                     and r.signal_id == params["signal_id_1"]
