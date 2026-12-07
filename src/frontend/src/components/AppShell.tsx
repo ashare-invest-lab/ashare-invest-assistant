@@ -66,15 +66,9 @@ export function AppShell() {
 }
 
 function AuthenticatedShell() {
-  const me = useMe();
-  const { csrfExpired, dismissCsrf } = useApiErrorRedirect();
-  if (!me.data?.id) return <DesktopGuard><div className="shell">
-    <header className="topbar"><MainNavigation /></header>
-    {me.error ? <ErrorBox error={me.error} /> : <Loading />}
-  </div></DesktopGuard>;
   return (
     <StreamProvider>
-      <Shell me={me.data} csrfExpired={csrfExpired} dismissCsrf={dismissCsrf} />
+      <Shell />
     </StreamProvider>
   );
 }
@@ -96,19 +90,21 @@ function MainNavigation({ role }: { role?: Me['role'] }) {
   );
 }
 
-function Shell({ me, csrfExpired, dismissCsrf }: { me: Me; csrfExpired: boolean; dismissCsrf: () => void }) {
+function Shell() {
   const navigate = useNavigate();
+  const { data: me, error } = useMe();
+  const { csrfExpired, dismissCsrf } = useApiErrorRedirect();
   const unread = useUnreadCount();
-  const logout = useLogout();
+  const logout = useLogout(() => navigate('/login', { replace: true }));
   const userMenu = [
     { key: '/settings/profile', label: '投资画像' },
     { key: '/settings/data-licence', label: '数据证书' },
-    ...(me.role === 'admin' ? [{ key: '/admin/users', label: '用户审核（管理）' }, { key: '/admin/ingest', label: '采集状态（管理）' }, { key: '/admin/data-licences', label: '数据证书（管理）' }, { key: '/admin/securities/reconciliation', label: '主数据对账（管理）' }] : []),
+    ...(me?.role === 'admin' ? [{ key: '/admin/users', label: '用户审核（管理）' }, { key: '/admin/ingest', label: '采集状态（管理）' }, { key: '/admin/data-licences', label: '数据证书（管理）' }, { key: '/admin/securities/reconciliation', label: '主数据对账（管理）' }] : []),
     { type: 'divider' as const },
     { key: 'logout', label: '退出登录', danger: true },
   ];
   const onUserMenu = ({ key }: { key: string }) => {
-    if (key === 'logout') logout.mutate(undefined, { onSettled: () => navigate('/login', { replace: true }) });
+    if (key === 'logout') logout.mutate();
     else navigate(key);
   };
   return (
@@ -120,7 +116,7 @@ function Shell({ me, csrfExpired, dismissCsrf }: { me: Me; csrfExpired: boolean;
             <span>投资研究与决策助手</span>
             {IS_MOCK ? <Tag color="gold" style={{ marginLeft: 8 }}>示例数据</Tag> : null}
           </div>
-          <MainNavigation role={me.role} />
+          <MainNavigation role={me?.role} />
           <div className="topbar-right">
             <SecuritySearch />
             <Popover content={<NotificationPanel onNavigate={(r) => navigate(r)} />} title="通知" trigger="click" placement="bottomRight">
@@ -131,7 +127,7 @@ function Shell({ me, csrfExpired, dismissCsrf }: { me: Me; csrfExpired: boolean;
               </span>
             </Popover>
             <Dropdown menu={{ items: userMenu, onClick: onUserMenu }} trigger={['click']}>
-              <a className="user" data-testid="user-menu">{me.display_name ?? '—'} <DownOutlined style={{ fontSize: 10 }} /></a>
+              <a className="user" data-testid="user-menu">{me?.display_name ?? '—'} <DownOutlined style={{ fontSize: 10 }} /></a>
             </Dropdown>
           </div>
         </header>
@@ -140,7 +136,7 @@ function Shell({ me, csrfExpired, dismissCsrf }: { me: Me; csrfExpired: boolean;
             <b>示例数据</b>：当前由 MSW 返回虚构的证券、行情、持仓、策略与候选信号（按契约 {CONTRACT_VERSION} 结构），仅用于开发联调；不连接真实后端、不联网取数。
           </div>
         ) : null}
-        <LicenceBanner status={me.data_licence_status} onOpen={() => navigate('/settings/data-licence')} />
+        <LicenceBanner status={me?.data_licence_status} onOpen={() => navigate('/settings/data-licence')} />
         {csrfExpired ? (
           <Alert
             type="warning" banner closable={{ onClose: dismissCsrf }} data-testid="csrf-refresh"
@@ -149,6 +145,7 @@ function Shell({ me, csrfExpired, dismissCsrf }: { me: Me; csrfExpired: boolean;
           />
         ) : null}
         <main className="content">
+          {!me?.id && error ? <ErrorBox error={error} /> : null}
           <Suspense fallback={<Loading />}>
             <Outlet />
           </Suspense>

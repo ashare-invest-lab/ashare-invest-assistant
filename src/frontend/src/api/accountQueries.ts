@@ -51,7 +51,7 @@ export function useLogin() {
     },
   });
 }
-export function useLogout() {
+export function useLogout(onLoggedOut?: () => void) {
   const qc = useQueryClient();
   return useMutation({
     onMutate: () => sessionGeneration(qc),
@@ -61,6 +61,7 @@ export function useLogout() {
       if (generation !== sessionGeneration(qc)) return;
       clearSessionQueries(qc);
       signalSessionChange();
+      onLoggedOut?.();
     },
   });
 }
