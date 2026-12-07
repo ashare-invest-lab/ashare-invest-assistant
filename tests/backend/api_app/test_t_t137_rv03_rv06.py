@@ -49,6 +49,8 @@ from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, or_, 
 from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import TextClause
 
+from tests.backend.restriction_fakes import Row
+
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
     uuid.UUID(int=i) for i in range(1371, 1380)
 )
@@ -355,8 +357,8 @@ def test_rv03_reviews_freeze_actual_metrics_and_tracking_is_separate(
 def _rv04_schedule_read(
     statement: Select[Any],
     at: dt.datetime,
-    candidate: SimpleNamespace | None,
-    reasons: list[SimpleNamespace],
+    candidate: Row | None,
+    reasons: list[Row],
     *,
     extra: uuid.UUID | None = None,
 ) -> _Result | None:
@@ -412,7 +414,7 @@ def _rv04_schedule_read(
         ):
             return _Result(*sorted(keys))
     if statement.compare(select(r.signal_id).where(scope)):
-        return _Result(*(SimpleNamespace(signal_id=row.signal_id) for row in selected))
+        return _Result(*(Row(signal_id=row.signal_id) for row in selected))
     if statement.compare(
         select(candidate_signals)
         .where(s.user_id == OWNER, s.id.in_(ids))
@@ -465,11 +467,10 @@ def candidate_rows(
         strategy_id=VERSION, lifecycle="published", card_version_id=None,
         config={"rules": [rule], "universe": {"boards": {"main_board": True}, "pool": "持仓 ∪ 自选", "security_types": ["stock"]}},
     )
-    instance = SimpleNamespace(
+    instance = Row(
         id=INSTANCE, user_id=OWNER, status="active", derived_strategy_version_id=None, strategy_version_id=VERSION,
         account_id=ACCOUNT, scope="security", security_code=CODE, horizon="short",
     )
-    instance._mapping = vars(instance).copy()
     security = {
         "type": "stock", "board": "main_board", "listing_status": "listed",
         "delist_date": None, "risk_flag": None, "name": "虚构证券",
@@ -482,10 +483,10 @@ def candidate_rows(
         if isinstance(statement, Insert):
             params = statement.compile().params
             if statement.table is candidate_signals:
-                rows.candidate = SimpleNamespace(**params)
+                rows.candidate = Row(**params)
                 return _Result()
             if statement.table is non_executable_reasons:
-                rows.reasons.append(SimpleNamespace(
+                rows.reasons.append(Row(
                     **params, security_code=CODE, name=security["name"], released_at=None, release_evidence=None,
                 ))
                 return _Result()
@@ -635,8 +636,8 @@ def candidate_rows(
                     and row.valid_until <= at
                 )
                 return _Result(
-                    SimpleNamespace(
-                        **vars(row), effective_state="expired" if expired else row.state
+                    Row(
+                        **row._mapping, effective_state="expired" if expired else row.state
                     )
                 )
             current = case((cooling.c.id.is_not(None), "active"), else_=r.c.status)
@@ -870,7 +871,7 @@ def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn
         if isinstance(statement, TextClause) and "pg_advisory_xact_lock" in statement.text:
             return _Result()
         if isinstance(statement, Select):
-            reason = SimpleNamespace(
+            reason = Row(
                 id=REASON,
                 user_id=OWNER,
                 machine_checkable=True,
@@ -879,7 +880,7 @@ def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn
                 code="KEY_DATA_MISSING",
                 release_condition={"kind": "user_action"},
             )
-            signal = SimpleNamespace(user_id=OWNER, state="open", id=SIGNAL, created_at=CUTOFF)
+            signal = Row(user_id=OWNER, state="open", id=SIGNAL, created_at=CUTOFF)
             for table, identifier, row in (
                 (non_executable_reasons, REASON, reason),
                 (candidate_signals, SIGNAL, signal),
