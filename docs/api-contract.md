@@ -10,6 +10,7 @@
 
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
+- T-M1207-SSE-NULLABLE-DOC（2026-12-07，不升版本）。明确 §8 `quote` 逐字段可空性、空串拒收与同项有效字段保留规则。
 - T-M1206-DOC-841（2026-12-06，不升版本，编排者已批，来源 #841、T-M1206-REV-841）。市场概览的 `Breadth` 增加 `missing_change`。`MarketBasis.trading` 与 `intraday_observation.trading` 统计成交家数，含缺涨跌幅比较值的成交行。比例分母与复盘冻结使用方向样本 `up + flat + down`，即内部 `direction_count`。`market.breadth` 的适用文案合并为一条，同一响应的 gap 按 `(key, reason)` 去重。详细映射见 [T-A219](contracts/T-A219-market-overview.md)。r2 依据 #841@`f3465564` 与 T-M1206-REV-843（治理员退回，评论 7457853352），对齐 B1 涨跌幅来源、B2 成交与宽度界限、B3 收盘行准入、B5 顶层行情时点、B7 逐码指数缺口和 B8 全市场涨跌停，恢复 B9 前端契约断言使用的端点锚点和键清单。
 - G-DOC-RECON-DIFF-TYPES（2026-12-01，不升版本）：在账户对账相关响应登记脱敏字段 `diff_types`（元素为 `kind`/`count`/`important`，kind 沿用既有 `reconciliation_item_kind`，important 沿用 T-A16）。按 §5.3，HTTP 投影中该键必须出现。旧存档缺该字段时 HTTP 投影为 `[]`，不得当成「当时无差异」。本字段属于账户对账（`/reconciliation` 与日报/`/today` 的 `reconciliation` 块），不属于 §7.9 `daily_bars.close_recon`。r2 明确 `GET /daily-reports` 的 `items[].reconciliation` 键必须存在，没有对账时为 `null`（§7.8）。
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
@@ -1946,6 +1947,23 @@ RV-05 验收（按入口）：
 | `data_status` | `{dataset, data_status, data_as_of}` | 数据变旧或恢复（例如采集暂停）。当前行情 `stale` 分支（`marketdata/realtime_publish.py` 的 `publish_committed_batch()`）和日线收盘 `fresh`、`partial` 分支（`ingest/daily_bars_consumer.py` 的 `_publish_routine_close()`）均先转北京时间再调用 `isoformat()`，这些分支的 `data_as_of` 现行已是 `+08:00`。 |
 | `reset` | `{reason: "expired" \| "unknown", latest_event_id: string \| null}` | 续传点超窗或无法识别，客户端须全量重读（T-A31，§7.11.4） |
 | `data_licence` | `{status: data_licence_status, verification_id: uuid \| null, last_error_code: string \| null, at: datetime}` | 本人证书状态变化或验证完成（v0.2.6；不含证书值）。主线独立发布者未验证。 |
+
+**`quote` 字段与收包规则**（独立于 HTTP，HTTP 可空性不外推，见 §9.1）。`items[]` 的六个键均须出现，帧级 `data_as_of` 也须出现。
+
+| 字段 | 类型与可空性 | 现行发布出处 |
+|---|---|---|
+| `items[].security_code` | 非空 `string`，格式沿用 §1 | `publish_committed_batch` 读取非空列 `quotes_snapshot.code` |
+| `items[].name` | 非空 `string`，证券简称沿用 §1 | `publish_committed_batch` 读取非空列 `securities.name` |
+| `items[].price` | `string(decimal) \| null` | `quotes_snapshot.price` 可空，经 `_number_text` 投影 |
+| `items[].change_pct` | `string(decimal) \| null` | `quotes_snapshot.pct_change` 可空，经 `change_pct_text` 投影 |
+| `items[].amount` | `string(decimal) \| null` | `quotes_snapshot.amount` 可空，经 `_number_text` 投影 |
+| `items[].t` | 非空 `string(datetime)` | 非空列 `quotes_snapshot.ts` 经 `_quote_time` 校验后取其时点字符串 |
+| `data_as_of` | 非空 `string(datetime)` | `build_quote_data` 按瞬时取已纳入项中最早的 `t`，沿用该项的时点字符串 |
+
+- 实时采集 `collect_realtime_quotes` 与收盘观测 `request_market` 均调用 `marketdata/realtime_publish.py` 的 `publish_committed_batch`，再经 `publish_quote` 进入唯一生产投影 `build_quote_data`。投影仅按 `_quote_time` 是否成功及 `t` 是否晚于所给发布截止时点（`as_of`）筛项，`t` 合格的缺价项仍纳入，无合格项则不发布。`security_code` 和 `name` 经 `_quote_field` 原样取值，投影层缺少额外的非空校验。
+- 价、幅、额的十进制字符串沿用 §1，例如 `"10.25"`、`"0.1530"`。项内空值只用显式 JSON `null`，仅上述可空字段允许。`_number_text` 与 `change_pct_text` 只生成十进制字符串或 `null`，没有生成空串的分支。Redis 历史帧是否含空串未验证。
+- 项内任一字段为空串 `""`、价幅额的字符串不符合十进制口径、缺必填键或类型不符时，客户端须拒收该项并继续处理同帧其他合格项。不得用空串覆盖缓存中的价、幅、额，也不得将空串显示为 0。
+- 价、幅、额任一为 JSON `null` 且其余字段合格时，客户端须保留该项并按既有时点规则应用其他有效字段，例如将有效价格写入缓存。`null` 表示该字段当前未知，不得当作 0 或 `""`。该字段的 `null` 如何影响旧缓存值未验证。现行前端 `streamEvents.ts` 的 `quotePatch` 用字符串类型校验价、幅、额，遇到 `null` 会丢弃整项，待另单对齐。
 
 研究候选（v0.2.9 T-A11，§7.7A）没有 SSE 事件。
 
