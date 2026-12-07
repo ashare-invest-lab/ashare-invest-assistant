@@ -57,9 +57,9 @@ git diff 2dbfdee origin/main -- deploy/compose/
 | `INTRADAY_HEALTH_LOG` | `/tmp/intraday-health.log` | 检查日志路径。 |
 | `INTRADAY_HEALTH_STATE` | `/tmp/intraday-health.state` | 检查状态路径。 |
 
-会触发真实外部调用的开关必须保持安全默认值。现有 Compose 默认 `MAIRUI_MODE=replay`，开发叠加层也强制 replay。后端 `DAILY_BARS_SOURCE` 默认 `off`，本次重建前应显式核对为 `off`。`INTRADAY_ENABLED` 保持 `false`。SMTP 主机、用户、口令和发件人默认空值。若发现 `MAIRUI_MODE=live`、`DAILY_BARS_SOURCE=mairui` 或盘中开关被打开，停止本次同步并由用户本人另行批准。
+会触发真实外部调用的开关必须保持安全默认值。现有 Compose 默认 `MAIRUI_MODE=replay`，开发叠加层也强制 replay。后端 `DAILY_BARS_SOURCE` 默认 `off`，本次重建前应显式核对为 `off`。`INTRADAY_ENABLED` 保持 `false`。SMTP 主机、用户、口令和发件人默认空值。若发现 `MAIRUI_MODE=live`、`DAILY_BARS_SOURCE=mairui` 或盘中开关被打开，停止本次同步；是否继续按授权口径批准（生产操作的授权口径以团队工作区 `/workspace/team/rules/TEAM-RULES.md` 第 14 行、第 996-998 行为准）：t1119/t1120 核定范围内的真调麦蕊可由编排者代批，超出本人已批范围或条件的扩权，属须用户本人批准的事项。
 
-主线已包含 `REALTIME_QUOTES_SOURCE`，默认 `off`。本次同步保持 `off`。启用实时外呼须另行审批，真实调用麦蕊须由用户本人批准。
+主线已包含 `REALTIME_QUOTES_SOURCE`，默认 `off`。本次同步保持 `off`。启用实时外呼须另行审批；真实调用麦蕊按授权口径（生产操作的授权口径以团队工作区 `/workspace/team/rules/TEAM-RULES.md` 第 14 行、第 996-998 行为准）：t1119/t1120 核定范围内的真调麦蕊可由编排者代批，超出本人已批范围或条件的扩权，属须用户本人批准的事项。
 
 ## 4. 执行步骤
 
