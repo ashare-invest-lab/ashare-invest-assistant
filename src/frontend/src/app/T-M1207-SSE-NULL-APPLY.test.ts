@@ -118,7 +118,7 @@ function expectNoCloseEvidence(client: QueryClient) {
 }
 
 describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
-  it.fails.each(quoteFields)('验收1 仅 %s 为 JSON null 时清空该字段并更新其余字段和时点', (field) => {
+  it.each(quoteFields)('验收1 仅 %s 为 JSON null 时清空该字段并更新其余字段和时点', (field) => {
     const client = seedQuoteCaches(initial);
     const expected: { t: string } & Partial<Record<QuoteField, string>> = { ...firstUpdate };
     delete expected[field];
@@ -138,7 +138,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expectQuoteCaches(client, first.security_code, update);
   });
 
-  it.fails('验收2 较新的显式 null 项被接纳', () => {
+  it('验收2 较新的显式 null 项被接纳', () => {
     const client = seedQuoteCaches(initial);
     const { price, change_pct, t } = firstUpdate;
 
@@ -157,7 +157,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expect(cachedEntries(client, first.security_code)).toStrictEqual(before);
   });
 
-  it.fails('验收3 价格清空后恢复新价且不恢复已清收盘证据', () => {
+  it('验收3 价格清空后恢复新价且不恢复已清收盘证据', () => {
     const client = seedQuoteCaches(initial);
     const { change_pct, amount, t } = firstUpdate;
 
@@ -171,7 +171,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expectNoCloseEvidence(client);
   });
 
-  it.fails('验收4 同帧部分 null 项更新、完整项更新、缺键项保留且截至按层级更新', () => {
+  it('验收4 同帧部分 null 项更新、完整项更新、缺键项保留且截至按层级更新', () => {
     const client = seedQuoteCaches(initial, secondInitial, thirdInitial);
     const before = structuredClone(cachedEntries(client, third.security_code));
     const { price, change_pct, t } = firstUpdate;
@@ -190,7 +190,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expect.soft(client.getQueryData<QuoteItem>(mk.quote(second.security_code))?.data_as_of).toBe(secondUpdate.t);
   });
 
-  it.fails('验收5 价幅额全 null 的报价保留对象并阻止较早有效值回放', () => {
+  it('验收5 价幅额全 null 的报价保留对象并阻止较早有效值回放', () => {
     const client = seedQuoteCaches(initial);
     const { t } = secondUpdate;
 
@@ -235,7 +235,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     return client;
   }
 
-  it.fails.each([
+  it.each([
     { scenario: '同瞬时异时区', t: '2026-11-02T07:00:00Z' },
     { scenario: '较新时点', t: secondUpdate.t },
   ])('验收6 HTTP 填入后，$scenario 的 null 帧清空三处金额', async ({ t }) => {
@@ -256,7 +256,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expect(cachedEntries(client, first.security_code)).toStrictEqual(before);
   });
 
-  it.fails.each(['个股', '终端', '今日焦点'] as const)('验收6 同一 null 帧只在项级 t 较新的%s缓存保留旧项', (newerCache) => {
+  it.each(['个股', '终端', '今日焦点'] as const)('验收6 同一 null 帧只在项级 t 较新的%s缓存保留旧项', (newerCache) => {
     const newer = { ...initial, t: secondUpdate.t, data_as_of: secondUpdate.t };
     const client = seedQuoteCaches(initial);
     if (newerCache === '个股') {
@@ -281,7 +281,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     }
   });
 
-  it.fails('验收7 price:null 清三处收盘证据和个股待终值，保留量与观察钟', () => {
+  it('验收7 price:null 清三处收盘证据和个股待终值，保留量与观察钟', () => {
     const client = seedQuoteCaches(initial);
     expect(advanceQuoteObservation(client, initialTime)).toBe(true);
     const observed = quoteFreshnessAt(client).now;
@@ -294,6 +294,19 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
     expectNoCloseEvidence(client);
     expect.soft(client.getQueryData<QuoteItem>(firstKey)?.volume).toBe(initial.volume);
     expect.soft(quoteFreshnessAt(client).now).toEqual(observed);
+  });
+
+  it.each(['change_pct', 'amount'] as const)('验收7 同价同一 t 原串仅清 %s 时保留收盘证据和个股待终值', (field) => {
+    const client = seedQuoteCaches(initial);
+    const { price, change_pct, amount, t, closing_snapshot_at, formal_close_at } = initial;
+    const update = { price, change_pct, amount, t, [field]: null };
+
+    applyQuoteFrame(client, t, { ...first, ...update });
+
+    for (const [cache, quote] of Object.entries(cachedQuotes(client, first.security_code))) {
+      expect.soft(quote, cache).toMatchObject({ ...update, closing_snapshot_at, formal_close_at });
+    }
+    expect.soft(client.getQueryData<QuoteItem>(firstKey)?.gaps).toStrictEqual([remainingGaps[0], pending, remainingGaps[1]]);
   });
 
   const invalidTimes = [
@@ -363,7 +376,7 @@ describe('个股页的缺失报价展示', () => {
     return { head, stat, showQuote };
   }
 
-  it.fails('验收7 stale 且北京时间 15:00 的空价不显示个股收盘标签', async () => {
+  it('验收7 stale 且北京时间 15:00 的空价不显示个股收盘标签', async () => {
     const { head, showQuote } = await openStockAtClose();
     expect(head.getByTestId('quote-stale-tag')).toHaveTextContent('收盘价');
 
