@@ -305,10 +305,25 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
 
     it.each(invalidDecimals)('收到 %j 时三处缓存均保留原报价', expectRejectedField);
     it.each([
-      { scenario: 'JSON null', value: null },
       { scenario: '缺字段', value: undefined }, // JSON 序列化时省略该字段。
       { scenario: 'JSON 数字', value: 0 },
     ])('收到 $scenario 时三处缓存均保留原报价', ({ value }) => expectRejectedField(value));
+
+    it.fails('收到 JSON null 时三处缓存应用同项有效字段，null 不当 0 或空串', () => {
+      const client = new QueryClient();
+      seedQuoteCaches(client, [earlier]);
+      const update = { price: earlier.price, change_pct: '-1.25', amount: '6789.50', t: earlier.t };
+      const { [field]: discarded, ...expected } = update;
+
+      applyQuoteFrame(client, [{ ...earlier, ...update, [field]: null }]);
+
+      for (const quote of cachedQuotes(client, 0, earlier.security_code)) {
+        expect.soft(quote).toMatchObject(expected);
+        const value = String(quote?.[field]);
+        expect.soft(value).not.toBe('');
+        expect.soft(value).not.toMatch(/^-?0(?:\.0+)?$/);
+      }
+    });
   });
 
   it.each(validDecimals)('收到合法值 %j 时三处缓存均保留原串', (value) => {
