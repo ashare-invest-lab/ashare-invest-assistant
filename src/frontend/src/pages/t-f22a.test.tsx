@@ -99,6 +99,7 @@ describe('M2 缺数 / 过期原因：可见、可键盘查看、证书不可用�
     expect(qn).toHaveAttribute('data-status', 'unavailable');
     expect(qn).toHaveTextContent(LICENCE_GAP);
     expect(qn).toHaveTextContent('示例');
+    expect(qn.querySelector('[data-reason="data_licence_unavailable"]')).toHaveTextContent(LICENCE_GAP);
     expect(within(qn).getByTestId('gap-licence-link')).toHaveAttribute('href', '/settings/data-licence');
     expect(screen.getByTestId('stock-head').querySelector('.q-price')).toHaveTextContent(/^—$/);
     // 默认日K保留过期缓存；手动切分时后无可用缓存，空图写明原因

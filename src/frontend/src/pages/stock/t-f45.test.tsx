@@ -18,10 +18,12 @@ vi.mock('../../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <
 
 const securityCode = '999991.SH';
 const name = '虚构芯片';
+const closeAt = '2026-10-30T15:00:00+08:00';
+const observedAt = '2026-11-02T08:20:00+08:00';
 const staleQuote = {
   security_code: securityCode, name, price: '86.90', change_pct: '-1.81',
-  volume: null, amount: null, t: '2026-10-30T15:00:00+08:00',
-  data_status: 'stale', data_as_of: '2026-11-02T08:20:00+08:00', gaps: [],
+  volume: null, amount: null, t: closeAt,
+  data_status: 'stale', data_as_of: closeAt, gaps: [],
 } satisfies QuoteItem;
 const profile: SecurityProfile = {
   security_code: securityCode, name, type: 'stock', exchange: 'SH', board: null,
@@ -35,8 +37,8 @@ const emptyData = {
 } as const;
 
 beforeEach(() => {
-  // 个股收盘标签按观察时点判断是否可见，默认用夹具时点冻结观察时钟。
-  vi.setSystemTime(new Date(staleQuote.data_as_of));
+  // 周一早晨观察上个交易日的收盘回退。
+  vi.setSystemTime(new Date(observedAt));
   mockLoginAs('demo_user');
   server.use(
     http.get(`/api/v1/securities/${securityCode}`, () => HttpResponse.json(profile)),
@@ -67,17 +69,22 @@ async function renderStockPage(quote: QuoteItem, client = makeQueryClient(true))
   await waitForQueryCommit(client, mk.quote(securityCode));
 }
 
-it('MSW 收盘回退（K5）：价格和涨跌幅照常显示，标明收盘日，空 gaps 仍显示采集时点，价量不补零', async () => {
+it('MSW 收盘回退（K5）：价格和涨跌幅照常显示，标明收盘日，空 gaps 仍显示行情截至，价量不补零', async () => {
   await renderQuote();
   const tag = screen.getByTestId('quote-stale-tag');
   expect(tag).toHaveTextContent(/^收盘价·10-30$/);
   expect(tag.previousElementSibling).toHaveTextContent('86.90');
   const head = screen.getByTestId('stock-head');
+  const quote = head.querySelector<HTMLElement>('.sh-quote')!;
   // 这里断言服务端给出的 change_pct。
-  expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
-  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期（截至 2026-11-02 08:20）');
-  expect(head.querySelector('.sh-quote > .muted.small.mono')).not.toBeInTheDocument();
-  expect(head.querySelector('.sh-quote')).not.toHaveTextContent('15:00');
+  expect(quote).toHaveTextContent('(-1.81%)');
+  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期（截至 2026-10-30 15:00）');
+  expect(quote.querySelector(':scope > .muted.small.mono')).not.toBeInTheDocument();
+  const status = within(quote).getByTestId('data-status-tag');
+  expect(status).toHaveAccessibleDescription('数据时间 2026-10-30 15:00');
+  const description = document.getElementById(status.getAttribute('aria-describedby')!);
+  const visibleQuote = [...quote.childNodes].filter((node) => node !== description).map((node) => node.textContent).join('');
+  expect(visibleQuote).not.toContain('15:00');
   for (const label of ['成交量', '成交额']) {
     expect(within(head).getByText(label, { selector: 'label' }).parentElement!.querySelector('b')).toHaveTextContent(/^—$/);
   }
@@ -113,7 +120,7 @@ it('test_ta173_quotes_unavailable_hides_old_price_and_stale_tag', async () => {
   expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent(/^收盘价·10-30$/);
   expect(head.querySelector('.q-price')).toHaveTextContent(/^86\.90$/);
   expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
-  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('截至 2026-11-02 08:20');
+  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('截至 2026-10-30 15:00');
   expect(client.getQueryData(mk.quote(securityCode))).toEqual(staleQuote);
 
   const unavailable: QuoteItem = {
@@ -150,7 +157,7 @@ it('test_ta173_quotes_stale_keeps_price_change_and_close_date', async () => {
   expect(head.querySelector('.q-price')).toHaveTextContent(/^86\.90$/);
   expect(head.querySelector('.sh-quote')).toHaveTextContent('(-1.81%)');
   expect(tag).toHaveTextContent(/^收盘价·10-30$/);
-  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期（截至 2026-11-02 08:20）');
+  expect(within(head).getByTestId('quote-gap-note')).toHaveTextContent('数据已过期（截至 2026-10-30 15:00）');
   expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 });
 
@@ -162,7 +169,8 @@ it.each(['2026-10-30T07:00:00Z', '2026-10-29T23:00:00-08:00', '2026-10-30T16:30:
 );
 
 it('服务端过期行情的北京时间 07:30 保留行情时点，无收盘标签', async () => {
-  await renderQuote({ t: '2026-10-29T23:30:00Z' });
+  const t = '2026-10-29T23:30:00Z';
+  await renderQuote({ t, data_as_of: t });
   const head = screen.getByTestId('stock-head');
   expect(within(head).getByText('2026-10-30 07:30')).toBeInTheDocument();
   expect(within(head).getByTestId('quote-gap-note')).toHaveAttribute('data-status', 'stale');
