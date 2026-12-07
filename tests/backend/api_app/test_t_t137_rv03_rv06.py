@@ -45,7 +45,7 @@ from app.suggestions.risk import RiskContext, apply_risk
 from app.tracking import engine as tracking_engine
 from app.tracking import service as tracking_service
 from fastapi.testclient import TestClient
-from sqlalchemy import Insert, Select, Update, and_, case, select
+from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, select
 from sqlalchemy.sql.elements import TextClause
 
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
@@ -373,6 +373,8 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                 return _Result()
         if not isinstance(statement, Select):
             return None
+        if statement.compare(select(func.clock_timestamp(type_=DateTime(timezone=True)))):
+            return _Result(CUTOFF)
         (table,) = statement.get_final_froms()
         columns = tuple(statement.selected_columns.keys())
         if table is securities:
@@ -404,19 +406,32 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
         if cooling is not None and tuple(cooling.c.keys()) == (
             "id", "cooling_reason_id", "cooling_until"
         ):
-            from app.api.v1.candidate_signals import _current_cooling
-
             params = cooling.element.compile().params.values()
             at = next((v for v in params if isinstance(v, dt.datetime)), None)
-            if at is None or not cooling.compare(_current_cooling(OWNER, at)):
+            if at is None or not cooling.compare(signal_service.legacy_cooling(OWNER, at)):
                 return None
             query = statement.order_by(None).limit(None)
             s, r = candidate_signals, non_executable_reasons
-            owned = select(s, cooling.c.cooling_reason_id).outerjoin(
+            state = case(
+                (
+                    and_(
+                        s.c.state.not_in(signal_service.TERMINAL),
+                        s.c.valid_until <= func.statement_timestamp(),
+                    ),
+                    "expired",
+                ),
+                (cooling.c.id.is_not(None), "blocked"),
+                else_=s.c.state,
+            )
+            owned = select(s, state.label("effective_state")).outerjoin(
                 cooling, cooling.c.id == s.c.id
             ).where(s.c.user_id == OWNER)
             if query.compare(owned):
-                return _Result(rows.candidate) if rows.candidate else _Result()
+                if rows.candidate is None:
+                    return _Result()
+                return _Result(
+                    SimpleNamespace(**vars(rows.candidate), effective_state=rows.candidate.state)
+                )
             current = case((cooling.c.id.is_not(None), "active"), else_=r.c.status)
             active = select(r, securities.c.name, s.c.security_code,
                             cooling.c.cooling_reason_id, cooling.c.cooling_until).select_from(
@@ -551,13 +566,23 @@ def test_rv04_rc6_gaps_and_candidate_reasons(
 
 
 def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn) -> None:
+    row = SimpleNamespace(
+        id=REASON, code="KEY_DATA_MISSING", status="active", machine_checkable=True,
+        signal_id=SIGNAL, release_condition={"kind": "user_action"},
+    )
+    restrictions = select(user_restrictions.c.id).where(
+        user_restrictions.c.user_id == OWNER, user_restrictions.c.removed_at.is_(None)
+    ).order_by(user_restrictions.c.id)
+
     def execute(statement: Any) -> _Result | None:
         if isinstance(statement, TextClause) and "pg_advisory_xact_lock" in statement.text:
             return _Result()
         if isinstance(statement, Select):
+            if statement.compare(restrictions):
+                return _Result()
             (table,) = statement.get_final_froms()
             if table is non_executable_reasons:
-                return _Result(SimpleNamespace(machine_checkable=True, signal_id=SIGNAL, release_condition={"kind": "user_action"}))
+                return _Result(row)
             if table is candidate_signals:
                 return _Result(SimpleNamespace(state="open", id=SIGNAL))
         return None
