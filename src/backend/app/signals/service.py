@@ -11,6 +11,8 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
+    Column,
+    ColumnCollection,
     ColumnElement,
     Connection,
     DateTime,
@@ -98,7 +100,18 @@ def owned_signal(
 
 
 def database_now(conn: Connection) -> dt.datetime:
-    return conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True)))).scalar_one()
+    sample = select(func.clock_timestamp(type_=DateTime(timezone=True)))
+    return conn.execute(sample.execution_options(signal_clock_sample=True)).scalar_one()
+
+
+def expired_at(
+    signal_columns: ColumnCollection[str, Column[Any]], checked_at_expr: ColumnElement[dt.datetime]
+) -> ColumnElement[bool]:
+    # A NULL deadline never matches CASE WHEN. Scalar callers use IS TRUE.
+    return and_(
+        signal_columns.state.not_in(TERMINAL),
+        signal_columns.valid_until <= checked_at_expr,
+    )
 
 
 def _live_drafts(row: Any, at: dt.datetime) -> Any:

@@ -5,19 +5,23 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 import time
 import uuid
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from threading import Event
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock, patch
 
 import pytest
 from app.db.tables.accounts import broker_position_snapshots, import_batches
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import suggestion_threads, suggestions
-from app.db.tables.research import action_plans, watchlist_items
+from app.db.tables.research import action_plans, plan_versions, watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import (
     candidate_signal_events,
@@ -41,10 +45,28 @@ from app.plans import drafts, generation
 from app.risk import events
 from app.risk.evaluation import observation
 from app.signals import service
+from app.signals.execution import condition as release_condition
 from app.signals.models import MarketFacts
 from app.suggestions.models import Conclusion
 from app.workers import assembly
-from sqlalchemy import delete, event, insert, select, text, update
+from fastapi.testclient import TestClient
+from httpx import Response
+from sqlalchemy import (
+    Connection,
+    CursorResult,
+    Engine,
+    Executable,
+    Row,
+    RowMapping,
+    Table,
+    bindparam,
+    delete,
+    event,
+    insert,
+    select,
+    text,
+    update,
+)
 
 from tests.backend.unit import test_m1206_cd02_cooling_off as cd02
 from tests.backend.unit.test_m1206_cd02_cooling_off import (
@@ -73,7 +95,7 @@ TABLES = (
 )
 
 
-def contents(world, *tables):
+def contents(world: cd02.World, *tables: Table) -> list[Sequence[Row[Any]]]:
     with world.engine.connect() as conn:
         return [
             conn.execute(select(table).order_by(*table.primary_key)).all()
@@ -530,10 +552,14 @@ def test_delete_recomputes_finite_and_indefinite_deadlines(batch):
             ] == str(short)
 
 
-def _draft(batch, at=BASE, generated_at=None):
+def _draft(
+    batch: Batch, at: dt.datetime = BASE, generated_at: dt.datetime | None = None,
+    *, count: int = 2, valid_until: dt.datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], TestClient]:
     """Seed fictional market inputs. Both generation and confirmation use the HTTP routes."""
     code = "999992.SH"
-    rows = [batch.add(at=at, code=code, valid_until=_bj(13, 15)) for _ in range(2)]
+    deadline = valid_until or _bj(13, 15)
+    rows = [batch.add(at=at, code=code, valid_until=deadline) for _ in range(count)]
     world = batch.world
     world.at = generated_at or at + dt.timedelta(minutes=2)
 
@@ -1422,7 +1448,7 @@ def test_clear_copies_original_episode_binding(batch, stored):
     )
 
 
-def recent_session(batch):
+def recent_session(batch: Batch) -> dt.datetime:
     """Give the fictional account cash and an open session before the actual PG clock."""
     with batch.world.engine.begin() as conn:
         now = conn.scalar(text("SELECT clock_timestamp()"))
@@ -1977,7 +2003,8 @@ def _seed_prior(conn, batch, items, **references):
 
 
 def _zero_match_event(
-    batch, monkeypatch, conclusions, *, items=None, source=None, trigger="flip", seed_prior=True
+    batch, monkeypatch, conclusions, *, items=None, source=None, trigger="flip",
+    seed_prior=True, at=BASE,
 ):
     from app.intraday import engine as intraday
     from app.strategy.instances.service import operate
@@ -2010,7 +2037,7 @@ def _zero_match_event(
             purpose="signal",
             items={"account_id": str(batch.account)} if source is None else source,
             hash="synthetic-tick",
-            created_at=BASE,
+            created_at=at,
         )
         eid = _id(
             conn,
@@ -2028,8 +2055,8 @@ def _zero_match_event(
             tick_id="synthetic-flip",
             from_state="false",
             to_state="true",
-            quote_ts=BASE,
-            created_at=BASE,
+            quote_ts=at,
+            created_at=at,
         )
         # The event still has a valid source and version; its instance paused before handoff.
         operate(conn, batch.user, batch.owner.instance, InstanceOp.PAUSE)
@@ -2294,10 +2321,13 @@ def test_daily_locks_security_inserted_after_prelock(batch, monkeypatch):
         assert observer.scalar(lock) == code
 
 
-def _interrupted_candidate(batch, driver, *, prior_cycle=False):
+def _interrupted_candidate(
+    batch: Batch, driver: str, *, prior_cycle: bool = False, at: dt.datetime = BASE,
+    valid_until: dt.datetime | None = None,
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID | None]:
     from app.plans import budgets
 
-    row = batch.add()
+    row = batch.add(at=at, valid_until=valid_until)
     sid = row.candidate_signal_id
     with batch.world.engine.begin() as conn:
         draft = _id(
@@ -2307,23 +2337,23 @@ def _interrupted_candidate(batch, driver, *, prior_cycle=False):
             security_code=CODE,
             action="buy",
             signal_ids=[sid],
-            created_at=BASE,
+            created_at=at,
             expires_at=_bj(9),
         )
 
         def state():
             return service.owned_signal(conn, batch.user, sid, lock=True)
 
-        service.transition(conn, state(), "drafted", "user", BASE)
+        service.transition(conn, state(), "drafted", "user", at)
         old = None
         if prior_cycle:
-            service.transition(conn, state(), "blocked", "executability_check", BASE)
+            service.transition(conn, state(), "blocked", "executability_check", at)
             old = conn.scalar(select(candidate_signal_events.c.id).where(
                 candidate_signal_events.c.signal_id == sid, candidate_signal_events.c.to_state == "blocked"))
-            service.release_last_reason(conn, state(), BASE)
+            service.release_last_reason(conn, state(), at)
             assert state().state == "drafted"
         if driver == "budget":
-            budgets.block(conn, batch.user, [state()], [], BASE)
+            budgets.block(conn, batch.user, [state()], [], at)
         elif driver in {"manual", "plan"}:
             code = "LOSS_STREAK_PAUSE" if driver == "manual" else "SAME_DIRECTION_PLAN_EXISTS"
             condition = service.condition("LOSS_STREAK_PAUSE")
@@ -2336,10 +2366,10 @@ def _interrupted_candidate(batch, driver, *, prior_cycle=False):
                 snapshot_id=row.signal.snapshot_id,
                 code=code,
                 release=condition,
-                at=BASE,
+                at=at,
                 evidence=[],
             )
-            service.transition(conn, state(), "blocked", "executability_check", BASE)
+            service.transition(conn, state(), "blocked", "executability_check", at)
     restriction = None
     if driver in {"delete", "schedule"}:
         restriction = batch.restrict(_bj(8))
@@ -2618,7 +2648,7 @@ def test_prior_key_discovery_retains_usable_uuid_fields():
     assert intraday._prior_ids(items, "strategy_version_id") == {version}
 
 
-def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prior=True):
+def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prior=True, at=BASE):
     from app.db.tables.strategy import (
         feature_catalog,
         strategy_card_versions,
@@ -2688,7 +2718,8 @@ def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prio
             )
             .on_conflict_do_nothing()
         )
-        day, stamp = _bj(1).date().isoformat(), _bj(1, 16).isoformat()
+        previous = (at - dt.timedelta(days=1)).replace(hour=16)
+        day, stamp = previous.date().isoformat(), previous.isoformat()
         bar = {
             "trade_date": day,
             "first_seen_at": stamp,
@@ -2717,10 +2748,11 @@ def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prio
             "instrument": instrument,
             "sessions": [day],
             "factors": [{"date": day, "available_at": stamp, "value": "1"}],
-            "quote": {"price": "10", "t": BASE.isoformat(), "is_suspended": False},
+            "quote": {"price": "10", "t": at.isoformat(), "is_suspended": False},
         }
     eid = _zero_match_event(
-        batch, monkeypatch, [], items=prior, source=raw, trigger=trigger, seed_prior=seed_prior
+        batch, monkeypatch, [], items=prior, source=raw, trigger=trigger,
+        seed_prior=seed_prior, at=at,
     )
     with batch.world.engine.begin() as conn:
         operate(conn, batch.user, batch.owner.instance, InstanceOp.RESUME)
@@ -3020,3 +3052,898 @@ def test_intraday_freezes_rechecked_instances(batch, monkeypatch, caplog, change
     assert view["instance_ids"] == list(map(str, ordered))
     assert contents(batch.world, intraday.signal_event_projections) == [[projection]]
     assert _intraday_products(batch) == before and "intraday_handoff_failed" not in caplog.text
+
+
+SIGNALS_PATH = "/api/v1/candidate-signals"
+DISMISS_TABLES = (*TABLES, plan_drafts, plan_draft_confirmations, action_plans, plan_versions)
+
+
+def _post_dismiss(client: TestClient, sid: uuid.UUID) -> Response:
+    response: Response = client.post(f"{SIGNALS_PATH}/{sid}/dismiss", json={"note": "虚构备注"})
+    return response
+
+
+def _assert_transition_error(
+    response: Response, source: str = "expired", target: str = "dismissed"
+) -> None:
+    assert response.status_code == 409, response.text
+    error = response.json()["error"]
+    assert error["code"] == "INVALID_STATE_TRANSITION"
+    assert error["details"] == {"from": source, "to": target, "allowed": []}
+
+
+def _backend_pid(conn: Connection) -> int:
+    driver = conn.connection.driver_connection
+    assert driver is not None
+    return int(driver.info.backend_pid)
+
+
+@contextmanager
+def _sql_trace(engine: Engine) -> Iterator[dict[int, list[tuple[str, Any]]]]:
+    """Record attempted writes (including CTEs), clock queries and transaction outcomes by PID."""
+    trace: dict[int, list[tuple[str, Any]]] = {}
+
+    def entries(conn: Connection) -> list[tuple[str, Any]]:
+        return trace.setdefault(_backend_pid(conn), [])
+
+    def before(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        parameters: Mapping[str, Any],
+        context: object,
+        many: bool,
+    ) -> None:
+        log = entries(conn)
+        if re.search(r"\b(?:INSERT INTO|UPDATE [\w.]+ SET|DELETE FROM)\b", statement, re.I):
+            log.append(("write", statement))
+        if "pg_advisory_xact_lock" in statement and ",74)" in statement:
+            log.append(("owner", parameters["owner"]))
+        if "clock_timestamp()" in statement:
+            log.append(("clock_sql", statement))
+        if "checked_at" in parameters:
+            log.append(("predicate", parameters["checked_at"]))
+
+    def commit(conn: Connection) -> None:
+        entries(conn).append(("commit", None))
+
+    def rollback(conn: Connection) -> None:
+        entries(conn).append(("rollback", None))
+
+    with (
+        _listen(engine, "before_cursor_execute", before),
+        _listen(engine, "commit", commit),
+        _listen(engine, "rollback", rollback),
+    ):
+        yield trace
+
+
+@contextmanager
+def _listen(
+    target: Connection | Engine, name: str, callback: Callable[..., object], **options: bool
+) -> Iterator[None]:
+    event.listen(target, name, callback, **options)
+    try:
+        yield
+    finally:
+        event.remove(target, name, callback)
+
+
+def _trace_values(log: list[tuple[str, Any]], kind: str) -> list[Any]:
+    return [value for name, value in log if name == kind]
+
+
+def _dismiss_history(batch: Batch, sid: uuid.UUID) -> list[RowMapping]:
+    with batch.world.engine.connect() as conn:
+        return [
+            row._mapping
+            for row in conn.execute(
+                select(candidate_signal_events).where(candidate_signal_events.c.signal_id == sid)
+            )
+        ]
+
+
+@pytest.mark.parametrize("offset", ["Z", "+08:00"])
+@pytest.mark.parametrize("delta", [-1, 0, 1, None], ids=["minus1us", "equal", "plus1us", "null"])
+def test_dismiss_production_expiry_predicate(
+    batch: Batch, offset: str, delta: int | None, record_property: Callable[[str, object], None]
+) -> None:
+    sample = BASE + dt.timedelta(hours=2)
+    tz = dt.UTC if offset == "Z" else BASE.tzinfo
+    until = None if delta is None else sample.astimezone(tz) + dt.timedelta(microseconds=delta)
+    sid = batch.add(valid_until=until).candidate_signal_id
+    db = batch.world.engine
+    c = candidate_signals.c
+    predicate = select(service.expired_at(c, bindparam("checked_at", sample)).is_(True)).where(
+        c.id == sid, c.user_id == batch.user, c.created_at == BASE
+    )
+    executed: list[tuple[str, dict[str, Any]]] = []
+
+    def capture(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        params: dict[str, Any],
+        context: object,
+        many: bool,
+    ) -> None:
+        executed.append((statement, params.copy()))
+
+    with db.connect() as conn, _listen(conn, "after_cursor_execute", capture):
+        rejected = delta is not None and delta <= 0
+        assert conn.execute(predicate).scalar_one() is rejected
+    ((sql, params),) = executed
+    assert params["checked_at"] == sample
+    record_property("expiry_select", f"{sql} {params}")
+
+    client = batch.world.client(batch.owner)
+    before = contents(batch.world, *DISMISS_TABLES)
+    hits: list[Connection] = []
+
+    def fixed_sample(
+        conn: Connection,
+        clause: Executable,
+        multi: list[dict[str, Any]],
+        params: dict[str, Any],
+        options: Mapping[str, object],
+    ) -> tuple[Executable, list[dict[str, Any]], dict[str, Any]]:
+        if options.get("signal_clock_sample"):
+            assert "clock_timestamp()" in str(clause)
+            hits.append(conn)
+            return text("SELECT CAST(:sample AS timestamptz)"), [], {"sample": sample}
+        return clause, multi, params
+
+    # Only the HTTP transaction gets the fixed SQL scalar. Never change database_now itself.
+    with ExitStack() as listeners, _sql_trace(db) as trace:
+
+        def attach(conn: Connection) -> None:
+            listeners.enter_context(_listen(conn, "before_execute", fixed_sample, retval=True))
+
+        listeners.enter_context(_listen(db, "engine_connect", attach))
+        response = _post_dismiss(client, sid)
+    assert len(hits) == 1
+    (log,) = trace.values()
+    assert _trace_values(log, "predicate") == [sample]
+    if rejected:
+        _assert_transition_error(response)
+        assert not _trace_values(log, "write")
+        assert contents(batch.world, *DISMISS_TABLES) == before
+    else:
+        assert response.status_code == 200
+        assert response.json() == {"state": "dismissed"}
+        (stored,) = contents(batch.world, candidate_signals)[0]
+        assert stored._mapping["state"] == "dismissed"
+        assert stored._mapping["state_changed_at"] == sample
+        assert len(_trace_values(log, "write")) == 2
+        (change,) = [e for e in _dismiss_history(batch, sid) if e["to_state"] == "dismissed"]
+        assert change["at"] == sample
+        assert change["from_state"] == "open"
+        saved = contents(batch.world, *DISMISS_TABLES)
+        with _sql_trace(db) as retry:
+            again = _post_dismiss(client, sid)
+        assert again.status_code == 200
+        assert again.json() == response.json()
+        (second,) = retry.values()
+        assert not _trace_values(second, "clock_sql")
+        assert not _trace_values(second, "write")
+        assert contents(batch.world, *DISMISS_TABLES) == saved
+
+
+def _enabled_candidate_trigger(conn: Connection, sid: uuid.UUID) -> bool:
+    return (
+        conn.scalar(
+            text("""
+        SELECT t.tgenabled IN ('O', 'A') AND current_setting('session_replication_role') = 'origin'
+        FROM pg_trigger t
+        WHERE t.tgrelid = (SELECT tableoid FROM app.candidate_signals WHERE id = :id)
+          AND t.tgname = 'trg_candidate_signals_restrict_update'
+    """),
+            {"id": sid},
+        )
+        is True
+    )
+
+
+def _dismiss_wait(
+    batch: Batch, variant: str, record_property: Callable[[str, object], None]
+) -> None:
+    db = batch.world.engine
+    client = batch.world.client(batch.owner)
+    at = recent_session(batch)
+    with db.connect() as conn:
+        start = service.database_now(conn)
+    until = start + dt.timedelta(seconds=2 if variant == "cross" else 120)
+    sid = batch.add(at=at, valid_until=until).candidate_signal_id
+    initial = at if variant != "future-row" else until - dt.timedelta(seconds=10)
+    where = candidate_signals.c.id == sid
+    if initial != at:
+        with db.begin() as conn:
+            conn.execute(update(candidate_signals).where(where).values(state_changed_at=initial))
+    before = contents(batch.world, *DISMISS_TABLES)
+    consumed: list[tuple[str, dt.datetime]] = []
+    pids: list[int] = []
+    arrived = Event()
+
+    def observe_result(
+        conn: Connection,
+        clause: Executable,
+        multi: object,
+        params: object,
+        options: object,
+        result: CursorResult[Any],
+    ) -> None:
+        sql = result.context.statement
+        pid = _backend_pid(conn)
+        if "pg_advisory_xact_lock" in sql and ",74)" in sql:
+            pids.append(pid)
+            arrived.set()
+        if not pids or pid != pids[0]:
+            return
+        # Observe the caller's actual fetch, without fetching a second value/row.
+        if "FROM app.candidate_signals" in sql and sql.endswith("FOR UPDATE"):
+            one_or_none = result.one_or_none
+
+            def locked() -> Row[Any]:
+                row = one_or_none()
+                assert row is not None
+                consumed.append(("locked", row._mapping["state_changed_at"]))
+                return row
+
+            fetches.enter_context(patch.object(result, "one_or_none", locked))
+        if "clock_timestamp()" in sql:
+            scalar_one = result.scalar_one
+
+            def sampled() -> dt.datetime:
+                value: dt.datetime = scalar_one()
+                consumed.append(("sampled", value))
+                return value
+
+            fetches.enter_context(patch.object(result, "scalar_one", sampled))
+        if "checked_at" in result.context.compiled_parameters[0]:
+            consumed.append(("predicate", result.context.compiled_parameters[0]["checked_at"]))
+
+    with (
+        ThreadPoolExecutor(1) as pool,
+        _watch_engine(db, lambda *_: None),
+        _sql_trace(db) as trace,
+        ExitStack() as fetches,
+        _listen(db, "after_execute", observe_result),
+    ):
+        with db.begin() as holder, db.connect() as observer:
+            assert _enabled_candidate_trigger(holder, sid)
+            service.owned_signal(holder, batch.user, sid, lock=True)
+            holder_pid = holder.scalar(text("SELECT pg_backend_pid()"))
+            pending = pool.submit(_post_dismiss, client, sid)
+            assert arrived.wait(WATCHDOG)
+            (waiter,) = pids
+            assert waiter != holder_pid
+            _wait_for(
+                lambda: observer.scalar(
+                    text("SELECT :holder = ANY(pg_blocking_pids(:waiter))"),
+                    {"holder": holder_pid, "waiter": waiter},
+                )
+            )
+            assert service.database_now(observer) < until
+            if variant == "cross":
+                _wait_for(lambda: service.database_now(observer) >= until)
+            if variant == "reread":
+                holder.execute(
+                    update(candidate_signals).where(where).values(state_changed_at=until)
+                )
+        result = pending.result(WATCHDOG)
+    holder_writes = _trace_values(trace[holder_pid], "write")
+    if variant == "reread":
+        (only_update,) = holder_writes
+        assert re.search(r"SET state_changed_at=[^,]+ WHERE ", only_update)
+    else:
+        assert not holder_writes
+    expected_row = until if variant == "reread" else initial
+    assert consumed[0] == ("locked", expected_row)
+    assert consumed[1][0] == "sampled"
+    t = consumed[1][1]
+    checked = max(t, expected_row)
+    assert consumed[2] == ("predicate", checked)
+    log = trace[waiter]
+    record_property("row_lock_pids", (holder_pid, waiter))
+    record_property("dismiss_clock", (t.isoformat(), expected_row.isoformat(), until.isoformat()))
+    (sql,) = _trace_values(log, "clock_sql")
+    assert sql.lower().startswith("select clock_timestamp()")
+    assert _trace_values(log, "predicate") == [checked]
+    if variant == "cross":
+        assert initial <= start < until <= t
+    elif variant == "future-row":
+        assert t < initial < until
+    else:
+        assert initial <= t < until
+
+    with db.connect() as conn:
+        assert _enabled_candidate_trigger(conn, sid)
+    after = contents(batch.world, *DISMISS_TABLES)
+    if variant in {"cross", "reread"}:
+        _assert_transition_error(result)
+        assert len(consumed) == 3
+        assert log[-1][0] == "rollback"
+        assert not _trace_values(log, "write")
+        (original,), (stored,) = before[0], after[0]
+        assert dict(stored._mapping) == {**original._mapping, "state_changed_at": expected_row}
+        assert after[1:] == before[1:]
+    else:
+        assert result.status_code == 200
+        (stored,) = after[0]
+        assert stored._mapping["state"] == "dismissed"
+        assert stored._mapping["state_changed_at"] == checked
+        (change,) = [e for e in _dismiss_history(batch, sid) if e["to_state"] == "dismissed"]
+        assert change["at"] == checked
+        assert change["from_state"] == "open"
+        kinds = [kind for kind, _ in log]
+        assert kinds.index("predicate") < kinds.index("write")
+        assert kinds[-1] == "commit"
+
+
+@pytest.mark.parametrize("variant", ["wall-clock", "future-row"])
+def test_dismiss_samples_database_clock_after_row_lock(
+    batch: Batch, variant: str, record_property: Callable[[str, object], None]
+) -> None:
+    _dismiss_wait(batch, variant, record_property)
+
+
+@pytest.mark.parametrize("variant", ["cross", "reread"])
+def test_dismiss_wait_crosses_valid_until(
+    batch: Batch, variant: str, record_property: Callable[[str, object], None]
+) -> None:
+    _dismiss_wait(batch, variant, record_property)
+
+
+def test_dismiss_expired_replays_without_writes(batch: Batch) -> None:
+    at = recent_session(batch)
+    sid, draft, mark, _, _ = _interrupted_candidate(
+        batch, "manual", at=at, valid_until=at + dt.timedelta(hours=1)
+    )
+    history = _dismiss_history(batch, sid)
+    assert any(
+        e["id"] == mark and e["detail"]["pending_draft_ids"] == [str(draft)] for e in history
+    )
+    assert all(e["to_state"] not in {"expired", "dismissed"} for e in history)
+    before = contents(batch.world, *DISMISS_TABLES)
+    client = batch.world.client(batch.owner)
+    for _ in range(3):
+        with _sql_trace(batch.world.engine) as trace:
+            _assert_transition_error(_post_dismiss(client, sid))
+        (log,) = trace.values()
+        assert log[-1][0] == "rollback"
+        assert not _trace_values(log, "write")
+        assert contents(batch.world, *DISMISS_TABLES) == before
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["dismissed", "confirmed", "expired", "invalidated", "superseded", "foreign", "missing"],
+)
+def test_dismiss_terminal_and_ownership_before_clock(batch: Batch, state: str) -> None:
+    at = recent_session(batch)
+    sid = batch.add(at=at, valid_until=at + dt.timedelta(hours=1)).candidate_signal_id
+    user = batch.owner
+    if state == "missing":
+        sid = uuid.uuid4()
+    elif state == "foreign":
+        user = batch.world.owner(with_suggestion=False)
+    else:
+        with batch.world.engine.begin() as conn:
+            service.transition(conn, service.owned_signal(conn, batch.user, sid), state, "user", at)
+    client = batch.world.client(user)
+    before = contents(batch.world, *DISMISS_TABLES)
+    with _sql_trace(batch.world.engine) as trace:
+        response = _post_dismiss(client, sid)
+    (log,) = trace.values()
+    assert not _trace_values(log, "write")
+    assert not _trace_values(log, "clock_sql")
+    if state == "dismissed":
+        assert response.status_code == 200
+        assert response.json() == {"state": state}
+    elif state in {"foreign", "missing"}:
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NOT_FOUND"
+    else:
+        _assert_transition_error(response, state)
+    assert contents(batch.world, *DISMISS_TABLES) == before
+
+
+@pytest.mark.parametrize("delta", [0, 1], ids=["equal", "after"])
+def test_dismiss_future_row_get_still_open(batch: Batch, delta: int) -> None:
+    at = recent_session(batch)
+    with batch.world.engine.connect() as conn:
+        until = service.database_now(conn) + dt.timedelta(days=1)
+    sid = batch.add(at=at, valid_until=until).candidate_signal_id
+    with batch.world.engine.begin() as conn:
+        conn.execute(
+            update(candidate_signals)
+            .where(candidate_signals.c.id == sid)
+            .values(state_changed_at=until + dt.timedelta(microseconds=delta))
+        )
+    client = batch.world.client(batch.owner)
+    before = contents(batch.world, *DISMISS_TABLES)
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "open"
+    _assert_transition_error(_post_dismiss(client, sid))
+    with batch.world.engine.connect() as conn:
+        assert service.database_now(conn) < until
+    assert contents(batch.world, *DISMISS_TABLES) == before
+
+
+@pytest.mark.parametrize("peer", ["archive", "schedule", "confirm", "dismiss", "list", "detail"])
+@pytest.mark.parametrize("dismiss_first", [True, False], ids=["dismiss-first", "peer-first"])
+def test_dismiss_concurrent_entry_points(
+    batch: Batch, record_property: Callable[[str, object], None], peer: str, dismiss_first: bool
+) -> None:
+    if peer == "confirm":
+        draft, body, client = _draft(batch, count=1)
+        sid = uuid.UUID(draft["signal_ids"][0])
+    else:
+        client = batch.world.client(batch.owner)
+        sid = batch.add().candidate_signal_id
+    if peer in {"archive", "schedule"}:
+        batch.restrict(_bj(8))
+    if peer == "schedule":
+        batch.archive()
+        (reason,) = contents(batch.world, non_executable_reasons)[0]
+        reason_id = reason._mapping["id"]
+    before = dict(zip(DISMISS_TABLES, contents(batch.world, *DISMISS_TABLES), strict=True))
+    prior = {e["id"] for e in _dismiss_history(batch, sid)}
+
+    def dismiss() -> Response:
+        return _post_dismiss(client, sid)
+
+    def other() -> object:
+        if peer == "archive":
+            if dismiss_first:
+                with pytest.raises(
+                    ValueError, match=r"^suggestion_candidate_mismatch_or_terminal$"
+                ):
+                    batch.archive()
+                return None
+            return batch.archive()
+        if peer == "schedule":
+            return batch.schedule(_bj(8))
+        if peer == "confirm":
+            return client.post(f"/api/v1/plan-drafts/{draft['id']}/confirm", json=body)
+        if peer == "dismiss":
+            return dismiss()
+        if peer == "detail":
+            return client.get(f"{SIGNALS_PATH}/{sid}")
+        return client.get(SIGNALS_PATH)
+
+    calls = (dismiss, other) if dismiss_first else (other, dismiss)
+    with _sql_trace(batch.world.engine) as trace:
+        first, second = serialize(batch, record_property, *calls)
+    actors = [log for log in trace.values() if _trace_values(log, "owner")]
+    assert len(actors) == 2
+    (response, result), (own_log, peer_log) = (
+        ((first, second), actors) if dismiss_first else ((second, first), actors[::-1])
+    )
+    confirmed = peer == "confirm" and not dismiss_first
+    if confirmed:
+        _assert_transition_error(response, "confirmed")
+    else:
+        assert response.status_code == 200
+        assert response.json() == {"state": "dismissed"}
+    writes = _trace_values(own_log, "write")
+    if confirmed or (peer == "dismiss" and not dismiss_first):
+        assert not writes
+        assert not _trace_values(own_log, "clock_sql")
+    else:
+        assert len(writes) == 2
+        assert len(_trace_values(own_log, "clock_sql")) == 1
+    assert own_log[-1][0] == ("rollback" if confirmed else "commit")
+    assert peer_log[-1][0] == (
+        "rollback" if dismiss_first and peer in {"archive", "confirm"} else "commit"
+    )
+
+    after = dict(zip(DISMISS_TABLES, contents(batch.world, *DISMISS_TABLES), strict=True))
+    (stored,) = after[candidate_signals]
+    changed_tables = {table for table in DISMISS_TABLES if before[table] != after[table]}
+    expected_tables = {candidate_signals, candidate_signal_events}
+    terminal = "confirmed" if confirmed else "dismissed"
+    assert stored._mapping["state"] == terminal
+    changes = [e for e in _dismiss_history(batch, sid) if e["id"] not in prior]
+    assert all("interruption_ids" not in (e["detail"] or {}) for e in changes)
+    expected = [("open", "dismissed")]
+    if peer == "archive":
+        if dismiss_first:
+            assert result is None
+        else:
+            expected_tables.update(
+                {
+                    non_executable_reasons,
+                    reason_status_events,
+                    data_snapshots,
+                    suggestions,
+                    suggestion_threads,
+                }
+            )
+            (reason,) = after[non_executable_reasons]
+            (version,) = after[suggestions]
+            (thread,) = after[suggestion_threads]
+            assert reason._mapping["status"] == "active"
+            assert reason._mapping["code"] == "COOLING_OFF"
+            assert thread._mapping["current_suggestion_id"] == version._mapping["id"]
+            execution = version._mapping["executability"]
+            assert execution["status"] == "blocked"
+            assert result["suggestion"]["executability"] == execution
+            assert execution["blocked_signal_ids"] == [str(sid)]
+            assert execution["reason_ids"] == [str(reason._mapping["id"])]
+            assert len(after[data_snapshots]) == len(before[data_snapshots]) + 1
+            expected = [("open", "blocked"), ("blocked", "dismissed")]
+    elif peer == "schedule":
+        expected_tables.update({non_executable_reasons, reason_status_events})
+        (reason,) = after[non_executable_reasons]
+        statuses = after[reason_status_events]
+        assert result == [reason_id]
+        assert reason._mapping["status"] == "released"
+        assert [
+            r._mapping["reason_id"] for r in statuses if r._mapping["to_status"] == "released"
+        ] == [reason_id]
+        expected = (
+            [("blocked", "dismissed")]
+            if dismiss_first
+            else [("blocked", "released"), ("released", "dismissed")]
+        )
+    elif peer == "confirm":
+        expected = [("drafted", terminal)]
+        (original,) = after[plan_drafts]
+        if dismiss_first:
+            _assert_transition_error(result, "dismissed", "drafted")
+            assert not _trace_values(peer_log, "write")
+            assert original._mapping["status"] == "pending"
+        else:
+            assert result.status_code == 201, result.text
+            expected_tables.update(
+                {plan_drafts, plan_draft_confirmations, action_plans, plan_versions}
+            )
+            (confirmation,) = after[plan_draft_confirmations]
+            (plan,) = after[action_plans]
+            assert str(plan._mapping["id"]) == result.json()["plan_id"]
+            assert confirmation._mapping["plan_id"] == plan._mapping["id"]
+            assert confirmation._mapping["draft_id"] == original._mapping["id"]
+            (version,) = after[plan_versions]
+            assert version._mapping["plan_id"] == plan._mapping["id"]
+            assert version._mapping["version_no"] == result.json()["plan_version_no"] == 1
+            assert original._mapping["status"] == "confirmed"
+    elif peer == "dismiss":
+        assert result.status_code == 200
+        assert result.json() == response.json()
+        assert len(_trace_values(peer_log, "write")) == (0 if dismiss_first else 2)
+        assert len(_trace_values(peer_log, "clock_sql")) == int(not dismiss_first)
+    else:
+        assert result.status_code == 200
+        view = result.json() if peer == "detail" else result.json()["items"][0]
+        assert view["id"] == str(sid)
+        assert view["state"] == ("dismissed" if dismiss_first else "open")
+        assert not _trace_values(peer_log, "write")
+        assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "dismissed"
+    assert sorted((e["from_state"], e["to_state"]) for e in changes) == sorted(expected)
+    assert changed_tables == expected_tables
+
+
+def test_expired_candidate_pagination_and_legacy_cooling(batch: Batch) -> None:
+    at = recent_session(batch)
+    until = at + dt.timedelta(hours=1)
+    first = batch.add(at=at, valid_until=until)
+    second = batch.add(at=at, valid_until=until)
+    live = batch.add(at=at, code="999993.SH")
+    terminal = batch.add(at=at, valid_until=until)
+    sid = first.candidate_signal_id
+    with batch.world.engine.begin() as conn:
+        service.transition(
+            conn,
+            service.owned_signal(conn, batch.user, terminal.candidate_signal_id),
+            "dismissed",
+            "user",
+            at,
+        )
+        rid = service.add_reason(
+            conn,
+            user_id=batch.user,
+            signal_id=sid,
+            snapshot_id=first.signal.snapshot_id,
+            code="COOLING_OFF",
+            release=release_condition("COOLING_OFF", at=until),
+            at=at,
+            evidence=[],
+        )
+        assert service.release_due_schedule_reasons(conn, user_id=batch.user, at=until) == [rid]
+    batch.restrict(None, at=at)
+    with batch.world.engine.connect() as conn:
+        legacy = service.legacy_cooling(batch.user, service.database_now(conn))
+        assert conn.scalar(select(legacy.c.cooling_reason_id).where(legacy.c.id == sid)) == rid
+
+    client = batch.world.client(batch.owner)
+    params = {"state": "expired", "limit": 1}
+    page = client.get(SIGNALS_PATH, params=params).json()
+    (one,) = page["items"]
+    assert page["next_cursor"]
+    last = client.get(SIGNALS_PATH, params={**params, "cursor": page["next_cursor"]}).json()
+    (two,) = last["items"]
+    assert last["next_cursor"] is None
+    assert {one["id"], two["id"]} == {str(sid), str(second.candidate_signal_id)}
+    assert one["state"] == two["state"] == "expired"
+    (only_open,) = client.get(SIGNALS_PATH, params={"state": "open"}).json()["items"]
+    assert only_open["id"] == str(live.candidate_signal_id)
+    assert (
+        client.get(f"{SIGNALS_PATH}/{terminal.candidate_signal_id}").json()["state"] == "dismissed"
+    )
+    _assert_transition_error(_post_dismiss(client, sid))
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"
+    history = client.get(f"{SIGNALS_PATH}/{sid}/events").json()["items"]
+    assert {e["to"] for e in history} == {"open"}
+
+
+@pytest.mark.parametrize(
+    "case", ["single", "mixed", "expired-terminal", "version", "foreign", "missing"]
+)
+def test_expired_candidate_generate_precedence(batch: Batch, case: str) -> None:
+    at = recent_session(batch)
+    row = batch.add(at=at, valid_until=at + dt.timedelta(hours=1))
+    sid = row.candidate_signal_id
+    ids = [sid]
+    if case == "foreign":
+        foreign = batch.world.owner(with_suggestion=False)
+        batch.world.candidate_reasons(foreign, at)
+        with batch.world.engine.connect() as conn:
+            ids.append(
+                conn.execute(
+                    select(candidate_signals.c.id).where(
+                        candidate_signals.c.user_id == foreign.user
+                    )
+                ).scalar_one()
+            )
+    elif case == "missing":
+        ids.append(uuid.uuid4())
+    elif case == "mixed":
+        ids.append(batch.add(at=at).candidate_signal_id)
+    elif case in {"expired-terminal", "version"}:
+        with batch.world.engine.begin() as conn:
+            if case == "version":
+                conn.execute(
+                    update(strategy_versions)
+                    .where(strategy_versions.c.id == row.strategy_version_id)
+                    .values(lifecycle="retired")
+                )
+            else:
+                service.transition(
+                    conn, service.owned_signal(conn, batch.user, sid), "dismissed", "user", at
+                )
+    before = contents(batch.world, *DISMISS_TABLES)
+    response = batch.world.client(batch.owner).post(
+        "/api/v1/plan-drafts", json={"signal_ids": list(map(str, ids))}
+    )
+    if case in {"foreign", "missing"}:
+        assert response.status_code == 400
+        assert response.json()["error"]["details"]["fields"] == [
+            {"field": "signal_ids", "issue": "not_found"}
+        ]
+    elif case == "version":
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "STRATEGY_VERSION_NOT_RUNNABLE"
+    else:
+        _assert_transition_error(response, target="drafted")
+    assert contents(batch.world, *DISMISS_TABLES) == before
+
+
+@pytest.mark.parametrize("case", ["candidate", "draft", "confirmed"])
+def test_expired_candidate_confirm_precedence(batch: Batch, case: str) -> None:
+    # The candidate expires before the draft; the real confirm route observes each instant.
+    draft, body, client = _draft(batch, count=1, valid_until=BASE + dt.timedelta(minutes=3))
+    url = f"/api/v1/plan-drafts/{draft['id']}/confirm"
+    if case == "confirmed":
+        original = client.post(url, json=body)
+        assert original.status_code == 201, original.text
+    batch.world.at = BASE + dt.timedelta(minutes=3)
+    if case in {"draft", "confirmed"}:
+        batch.world.at = dt.datetime.fromisoformat(draft["valid_until"])
+    else:
+        # Current generation aligns these deadlines. Model a stored pending draft with
+        # a later deadline at INSERT so confirm reaches its candidate recheck.
+        with batch.world.engine.begin() as conn:
+            legacy_id = _id(
+                conn,
+                plan_drafts,
+                user_id=batch.user,
+                security_code=draft["security_code"],
+                signal_ids=[uuid.UUID(i) for i in draft["signal_ids"]],
+                action="buy",
+                created_at=BASE,
+                expires_at=batch.world.at + dt.timedelta(hours=1),
+            )
+        url = f"/api/v1/plan-drafts/{legacy_id}/confirm"
+    before = contents(batch.world, *DISMISS_TABLES)
+    response = client.post(url, json=body)
+    if case == "candidate":
+        _assert_transition_error(response, target="drafted")
+    elif case == "draft":
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "PLAN_DRAFT_STALE"
+    else:
+        assert response.status_code == 201
+        assert response.json() == original.json()
+        changed = client.post(url, json={**body, "deviation_ack": not body["deviation_ack"]})
+        assert changed.status_code == 409
+        assert changed.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+    assert contents(batch.world, *DISMISS_TABLES) == before
+
+
+@pytest.mark.parametrize("driver", ["manual", "schedule", "delete", "budget", "plan"])
+def test_expired_candidate_reason_release(batch: Batch, driver: str) -> None:
+    from app.plans import budgets
+    from app.plans.service import release_closed_plan_reasons
+
+    at = recent_session(batch)
+    until = at + dt.timedelta(hours=1)
+    client = batch.world.client(batch.owner)
+    db = batch.world.engine
+    if driver in {"schedule", "delete"}:
+        restriction = batch.restrict(_bj(8), at=at)
+        sid = batch.add(at=at, valid_until=until).candidate_signal_id
+        (reason,) = contents(batch.world, non_executable_reasons)[0]
+        reason_id = reason._mapping["id"]
+    else:
+        sid, draft_id, _, reason_id, _ = _interrupted_candidate(
+            batch, driver, at=at, valid_until=until
+        )
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"
+    listed = client.get("/api/v1/non-executable-reasons", params={"signal_ids": str(sid)})
+    assert [r["id"] for r in listed.json()["items"]] == [str(reason_id)]
+    if driver == "schedule":
+        assert batch.schedule(_bj(8)) == [reason_id]
+    elif driver == "delete":
+        response = client.delete(f"{API}/{restriction}")
+        assert response.status_code == 200
+        assert response.json()["recheck"]["released_reason_ids"] == [str(reason_id)]
+    elif driver == "manual":
+        response = client.post(
+            f"/api/v1/non-executable-reasons/{reason_id}/release",
+            json={"confirm": True, "note": None},
+        )
+        assert response.status_code == 200
+        assert response.json()["status"] == "released"
+    else:
+        with db.begin() as conn:
+            if driver == "budget":
+                budgets.refresh_reasons(
+                    conn,
+                    batch.user,
+                    [service.owned_signal(conn, batch.user, sid)],
+                    service.database_now(conn),
+                )
+            else:
+                assert release_closed_plan_reasons(conn, batch.user, CODE, uuid.uuid4()) == [
+                    str(reason_id)
+                ]
+    (stored,), (reason,), drafts_ = contents(
+        batch.world, candidate_signals, non_executable_reasons, plan_drafts
+    )
+    assert stored._mapping["state"] == ("blocked" if driver == "plan" else "released")
+    assert reason._mapping["status"] == "released"
+    if driver not in {"schedule", "delete"}:
+        assert [(r._mapping["id"], r._mapping["status"]) for r in drafts_] == [
+            (draft_id, "pending")
+        ]
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"
+
+
+def test_expired_candidate_opposite_and_frozen_products(batch: Batch) -> None:
+    from app.aggregates import products
+    from app.suggestions.service import carried_candidate
+
+    at = recent_session(batch)
+    until = at + dt.timedelta(minutes=10)
+    row = batch.add(at=at, valid_until=until)
+    sid = row.candidate_signal_id
+    client = batch.world.client(batch.owner)
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"
+    archived = batch.archive()["suggestion"]
+    path = f"/api/v1/suggestions/{archived['id']}"
+    frozen = client.get(path).json()
+    assert str(sid) in frozen["candidate_signal_ids"]
+    with batch.world.engine.connect() as conn:
+        inst = conn.execute(
+            select(strategy_instances).where(strategy_instances.c.id == row.instance_id)
+        ).one()
+        assert carried_candidate(conn, batch.user, row, inst, service.database_now(conn)) == {
+            "blocked": True,
+            "reason_ids": [],
+        }
+        assert CODE in products.owned_suggestions(conn, batch.user, batch.account, at)
+        assert CODE not in products.owned_suggestions(conn, batch.user, batch.account, until)
+    opposite = batch.add("sell", at=until + dt.timedelta(minutes=1))
+    history = _dismiss_history(batch, sid)
+    assert any(e["from_state"] == "open" and e["to_state"] == "blocked" for e in history)
+    assert not any(e["to_state"] == "expired" for e in history)
+    params = {
+        "signal_ids": f"{sid},{opposite.candidate_signal_id}",
+        "suggestion_id": archived["id"],
+    }
+    listed = client.get("/api/v1/non-executable-reasons", params=params)
+    (reason,) = listed.json()["items"]
+    assert reason["signal_id"] == str(sid)
+    assert reason["code"] == "STRATEGY_CONFLICT"
+    assert client.get(path).json() == frozen
+    assert client.get(path + "/chain").json() == [frozen]
+    (item,) = client.get("/api/v1/suggestions").json()["items"]
+    assert item["id"] == archived["id"]
+    assert item["executability_status"] == frozen["executability"]["status"]
+
+
+def test_expired_candidate_intraday_publishes_stored_state(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.intraday import engine as intraday
+
+    at = recent_session(batch) - dt.timedelta(days=1)
+    with batch.world.engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=at.date(), is_open=True))
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False, at=at)
+    pushes: list[tuple[str, uuid.UUID, dict[str, Any], dt.datetime]] = []
+    monkeypatch.setattr(
+        intraday,
+        "publish",
+        lambda _, user, kind, body, at, key: pushes.append((kind, user, body, at)),
+    )
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    assert intraday.handoff(batch.world.settings, eid, Mock()) == 1
+    (signal,) = contents(batch.world, candidate_signals)[0]
+    sid = signal._mapping["id"]
+    ((_, owner, data, stamp),) = [message for message in pushes if message[0] == "candidate_signal"]
+    assert (owner, data["id"], data["state"], stamp) == (
+        batch.user,
+        str(sid),
+        signal._mapping["state"],
+        at,
+    )
+    assert data["state"] not in service.TERMINAL
+    view = batch.world.client(batch.owner).get(f"{SIGNALS_PATH}/{sid}").json()
+    assert view["id"] == data["id"]
+    assert view["state"] == "expired"
+    assert all(e["to_state"] != "expired" for e in _dismiss_history(batch, sid))
+
+
+def test_expired_candidate_aggregate_draft_and_release_visibility(batch: Batch) -> None:
+    from app.aggregates import products
+
+    at = recent_session(batch)
+    sid, draft_id, _, reason_id, _ = _interrupted_candidate(
+        batch, "manual", at=at, valid_until=at + dt.timedelta(hours=1)
+    )
+    client = batch.world.client(batch.owner)
+    reason_path = "/api/v1/non-executable-reasons"
+    release = client.post(
+        f"{reason_path}/{reason_id}/release", json={"confirm": True, "note": None}
+    )
+    assert release.status_code == 200
+    stamp = dt.datetime.fromisoformat(release.json()["released_at"])
+    params = {"signal_ids": str(sid)}
+    assert client.get(reason_path, params=params).json()["items"] == []
+    (released,) = client.get(reason_path, params={**params, "status": "all"}).json()["items"]
+    assert released["id"] == str(reason_id)
+    assert released["status"] == "released"
+    with batch.world.engine.connect() as conn:
+        assert (
+            products.reasons(conn, batch.user, batch.account, at - dt.timedelta(microseconds=1))
+            == []
+        )
+        for check in (stamp - dt.timedelta(microseconds=1), stamp):
+            reasons = products.reasons(conn, batch.user, batch.account, check)
+            assert [r._mapping["id"] for r in reasons] == [reason_id]
+            blocks = products.blocks(
+                conn,
+                batch.user,
+                batch.account,
+                check,
+                stamp.astimezone(BASE.tzinfo).date(),
+                {},
+                {},
+                reasons,
+            )
+            assert [d.id for d in blocks["pending_plan_drafts"].items] == [draft_id]
+            assert [r.reason_id for r in blocks["released_reasons"].items] == (
+                [reason_id] if check == stamp else []
+            )
+    assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"

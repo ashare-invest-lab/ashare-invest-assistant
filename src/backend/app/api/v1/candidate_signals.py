@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import Connection, and_, case, func, insert, or_, select, text, update
+from sqlalchemy import Connection, and_, bindparam, case, func, insert, or_, select, text, update
 
 from app.api.v1.trades import normalize_code
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
@@ -40,6 +40,7 @@ from app.signals.models import SignalInput
 from app.signals.service import (
     TERMINAL,
     database_now,
+    expired_at,
     legacy_cooling,
     owned_signal,
     release_due_schedule_reasons,
@@ -230,13 +231,7 @@ def _read_cooling(conn: Connection, owner: uuid.UUID) -> Any:
 
 def _signal_query(user_id: uuid.UUID, cooling: Any) -> Any:
     effective_state = case(
-        (
-            and_(
-                signals.c.state.not_in(TERMINAL),
-                signals.c.valid_until <= func.statement_timestamp(),
-            ),
-            "expired",
-        ),
+        (expired_at(signals.c, func.statement_timestamp()), "expired"),
         (cooling.c.id.is_not(None), "blocked"),
         else_=signals.c.state,
     )
@@ -359,12 +354,27 @@ def dismiss(signal_id: uuid.UUID, body: Note, auth: AuthDep, engine: EngineDep) 
             {"owner": str(auth.user_id)},
         )
         row = owned_signal(conn, auth.user_id, signal_id, lock=True)
-        if row.state in TERMINAL and row.state != "dismissed":
+        state = row._mapping["state"]
+        if state == "dismissed":
+            return {"state": "dismissed"}
+        if state in TERMINAL:
             raise AppError(
                 ErrorCode.INVALID_STATE_TRANSITION,
-                details={"from": row.state, "to": "dismissed", "allowed": []},
+                details={"from": state, "to": "dismissed", "allowed": []},
             )
-        transition(conn, row, "dismissed", "user", dt.datetime.now(dt.UTC), {"note": body.note})
+        checked_at = max(database_now(conn), row._mapping["state_changed_at"])
+        if conn.execute(
+            select(expired_at(signals.c, bindparam("checked_at", checked_at)).is_(True)).where(
+                signals.c.user_id == auth.user_id,
+                signals.c.id == signal_id,
+                signals.c.created_at == row._mapping["created_at"],
+            )
+        ).scalar_one():
+            raise AppError(
+                ErrorCode.INVALID_STATE_TRANSITION,
+                details={"from": "expired", "to": "dismissed", "allowed": []},
+            )
+        transition(conn, row, "dismissed", "user", checked_at, {"note": body.note})
     return {"state": "dismissed"}
 
 
