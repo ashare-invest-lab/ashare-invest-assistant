@@ -33,6 +33,7 @@ from psycopg import sql
 from pydantic import SecretStr
 from sqlalchemy import Engine, create_engine, insert, inspect, select
 from sqlalchemy.engine import make_url
+from tests.backend.pg_drop_support import drop_database
 
 API = "/api/v1/restrictions"
 SECURITY_CODE = "999991.SH"
@@ -66,7 +67,7 @@ class MemoryRedis:
 def isolated_pg(repo_root: Path) -> Iterator[Engine]:
     dsn = os.environ.get("AIA_TEST_DATABASE_URL") or os.environ.get("TT41_DATABASE_URL")
     if not dsn:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL 或 TT41_DATABASE_URL", pytrace=False)
 
     base_url = make_url(dsn)
     admin_url = base_url.set(
@@ -79,7 +80,7 @@ def isolated_pg(repo_root: Path) -> Iterator[Engine]:
             connect_timeout=5,
         )
     except psycopg.OperationalError:
-        pytest.skip("测试 DSN 无法连接 PostgreSQL")
+        pytest.fail("测试 DSN 无法连接 PostgreSQL", pytrace=False)
 
     database_name = "tt127delete_" + uuid.uuid4().hex
     database = sql.Identifier(database_name)
@@ -107,12 +108,12 @@ def isolated_pg(repo_root: Path) -> Iterator[Engine]:
                     reason_status_events,
                 ):
                     if not inspector.has_table(table.name, schema=table.schema):
-                        pytest.skip(f"隔离 PostgreSQL 缺表 {table.fullname}")
+                        pytest.fail(f"隔离 PostgreSQL 缺表 {table.fullname}", pytrace=False)
                 yield engine
             finally:
                 engine.dispose()
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            drop_database(admin, database_name)
 
 
 @dataclass(frozen=True)

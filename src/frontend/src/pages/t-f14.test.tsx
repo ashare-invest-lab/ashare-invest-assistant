@@ -378,6 +378,7 @@ describe('SSE 事件写入查询缓存', () => {
     { source: '不可用', status: 'unavailable', aged: false, expected: 'unavailable' },
   ])('次日首笔同步行情与 data_as_of，但保留 $source 的服务端判断', ({ status, aged, expected }) => {
     const qc = new QueryClient();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-02T09:30:24+08:00') });
     const previous = '2026-12-01T15:00:00+08:00';
     const first = '2026-12-02T09:30:23+08:00';
     const original = TERMINAL_ROWS.find((r) => r.quote)!;

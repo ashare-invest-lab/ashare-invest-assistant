@@ -28,6 +28,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import NullPool
 
+from tests.backend.pg_drop_support import drop_database
+
 ROOT = Path(__file__).resolve().parents[3]
 CFG_PATH = ROOT / "config/ingest.yaml"
 NOW0 = dt.datetime(2026, 11, 13, 2, 0, tzinfo=dt.UTC)
@@ -77,9 +79,7 @@ def _temp_pg(prefix: str) -> Iterator[Engine]:
             yield engine
         finally:
             engine.dispose()
-            admin.execute(
-                sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
-            )
+            drop_database(admin, name)
 
 
 class FakeTransport:

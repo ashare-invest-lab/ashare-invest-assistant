@@ -1,12 +1,60 @@
-"""T-A192 §3.1：纯合成结构验收，不连接数据库。"""
+"""T-A192 §3.1 合成结构验收与夹具清理单测，不连接数据库。"""
 
 # ruff: noqa: S101
 from pathlib import Path
+from unittest.mock import Mock, call
 
+import psycopg
+import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import ARRAY, CheckConstraint, Date, DateTime, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.exc import OperationalError, ProgrammingError
+from src.backend.tests import pg_fixture_cleanup
+
+
+def test_drop_database_succeeds_after_three_busy_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    admin = Mock(spec=psycopg.Connection)
+    sleep = Mock()
+    monkeypatch.setattr(pg_fixture_cleanup.time, "sleep", sleep)
+    admin.execute.side_effect = [psycopg.errors.ObjectInUse() for _ in range(3)] + [None]
+
+    pg_fixture_cleanup.retry_drop_database(admin.execute)
+
+    assert admin.execute.call_count == 4
+    assert sleep.call_args_list == [call(1.0)] * 3
+
+
+def test_drop_database_reraises_the_fourth_busy_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    admin = Mock()
+    sleep = Mock()
+    monkeypatch.setattr(pg_fixture_cleanup.time, "sleep", sleep)
+    errors = [OperationalError(None, None, psycopg.errors.ObjectInUse()) for _ in range(4)]
+    admin.execute.side_effect = errors
+
+    with pytest.raises(OperationalError) as caught:
+        pg_fixture_cleanup.retry_drop_database(admin.execute)
+
+    assert caught.value is errors[-1]
+    assert admin.execute.call_count == 4
+    assert sleep.call_args_list == [call(1.0)] * 3
+
+
+def test_drop_database_does_not_retry_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    sleep = Mock()
+    monkeypatch.setattr(pg_fixture_cleanup.time, "sleep", sleep)
+    denied = psycopg.errors.InsufficientPrivilege()
+    for error in (denied, ProgrammingError(None, None, denied)):
+        admin = Mock()
+        admin.execute.side_effect = error
+
+        with pytest.raises(type(error)) as caught:
+            pg_fixture_cleanup.retry_drop_database(admin.execute)
+
+        assert caught.value is error
+        admin.execute.assert_called_once()
+    sleep.assert_not_called()
 
 
 def test_migration_single_head_and_parent() -> None:

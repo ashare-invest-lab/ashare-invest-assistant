@@ -38,6 +38,7 @@ class Breadth(m.Model):
     up: int | None
     down: int | None
     flat: int | None
+    missing_change: int | None
     up_ratio: str | None
     down_ratio: str | None
     flat_ratio: str | None
@@ -449,19 +450,25 @@ def _daily_rows(
         b.source_licence_id == licence,
         b.fetched_at <= as_of,
     ]
-    has_prices = and_(b.close.is_not(None), b.pre_close.is_not(None))
+    has_close_evidence = and_(
+        b.close.is_not(None),
+        or_(
+            b.pre_close.is_not(None),
+            and_(b.code.not_in(index_codes), b.volume > 0),
+        ),
+    )
     if exact_day:
         statement = select(*b).where(
             *clauses,
             or_(
-                and_(b.is_suspended.is_(False), has_prices),
+                and_(b.is_suspended.is_(False), has_close_evidence),
                 and_(b.is_suspended.is_(True), b.code.not_in(index_codes)),
             ),
             b.trade_date == day,
             b.fetched_at >= dt.datetime.combine(day, FINAL_AFTER, BEIJING),
         )
     else:
-        clauses.extend((b.is_suspended.is_(False), has_prices))
+        clauses.extend((b.is_suspended.is_(False), has_close_evidence))
         final_offset = dt.timedelta(hours=FINAL_AFTER.hour, minutes=FINAL_AFTER.minute)
         final_at = func.timezone(BEIJING.key, sql_cast(b.trade_date, DateTime) + final_offset)
         is_final = b.fetched_at >= final_at
@@ -553,13 +560,12 @@ def _full_market_observed(row: object) -> bool:
     return _positive(price) or suspended is True
 
 
-def _full_market_trade(row: object, price: Decimal | None, change: Decimal | None) -> bool:
+def _full_market_trade(row: object, price: Decimal | None) -> bool:
     unit = _payload(row, "shares_per_unit")
     return (
         _payload(row, "endpoint") == FULL_MARKET_ENDPOINT
         and unit in ("1", "100")
         and _positive(price)
-        and change is not None
         and _positive(_decimal(_row_value(row, "volume")))
         and _positive(_decimal(_row_value(row, "amount")))
     )
@@ -569,6 +575,7 @@ def _full_market_trade(row: object, price: Decimal | None, change: Decimal | Non
 class _Tally:
     breadth: Breadth | None
     trading: int
+    direction_count: int
     suspended: int | None
     turnover: Decimal | None
 
@@ -580,7 +587,7 @@ def _tally(
     full_market: bool,
     complete: bool,
 ) -> _Tally:
-    up = down = flat = trading = suspended = 0
+    up = down = flat = missing_change = trading = suspended = 0
     suspension_unknown = False
     turnover = Decimal(0)
     verified_trades: list[object] = []
@@ -598,28 +605,28 @@ def _tally(
             continue
         if full_market:
             change = _decimal(_row_value(row, "pct_change"))
-            if not _full_market_trade(row, price, change):
+            if not _full_market_trade(row, price):
                 complete = False
                 continue
-            verified_trades.append(row)
+            if change is not None:
+                verified_trades.append(row)
         elif not _positive(volume):
             if volume != 0 or amount != 0:
                 complete = False
             continue
         trading += 1
-        if change is None:
+        if amount is None or amount < 0:
             complete = False
-            continue
-        if change > 0:
+        else:
+            turnover += amount
+        if change is None:
+            missing_change += 1
+        elif change > 0:
             up += 1
         elif change < 0:
             down += 1
         else:
             flat += 1
-        if amount is None:
-            complete = False
-        else:
-            turnover += amount
     denominator = up + down + flat
     limit_up, limit_down = _limit_counts(verified_trades if full_market else rows, close)
     breadth = (
@@ -627,6 +634,7 @@ def _tally(
             up=up if denominator else None,
             down=down if denominator else None,
             flat=flat if denominator else None,
+            missing_change=missing_change,
             up_ratio=_ratio(up, denominator),
             down_ratio=_ratio(down, denominator),
             flat_ratio=_ratio(flat, denominator),
@@ -639,6 +647,7 @@ def _tally(
     return _Tally(
         breadth,
         trading,
+        denominator,
         None if full_market and suspension_unknown else suspended,
         turnover if complete else None,
     )
@@ -799,10 +808,6 @@ def _overview(
     if bj_gate_applied:
         # Choose the batch date from the same eligible exchanges that will be displayed.
         stock_codes = [code for code in stock_codes if not code.endswith(".BJ")]
-        if not any(
-            (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
-        ):
-            gaps.append(_gap("market.breadth", "BJ 门闩待 T-A172 §10 可信证据"))
     index_codes = tuple(card.security_code for card in cards)
     codes = tuple(dict.fromkeys((*stock_codes, *index_codes)))
     shown_codes = set(codes)
@@ -844,11 +849,17 @@ def _overview(
     )
     used_previous_close = False
     if close_mode and not rows:
-        rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
+        rows = _daily_rows(
+            conn, codes, licence, clock.trade_date, query_as_of,
+            exact_day=False, index_codes=index_codes,
+        )
         used_previous_close = bool(rows)
     if not rows and not close_mode:
         close_mode = True
-        rows = _daily_rows(conn, codes, licence, clock.trade_date, query_as_of, exact_day=False)
+        rows = _daily_rows(
+            conn, codes, licence, clock.trade_date, query_as_of,
+            exact_day=False, index_codes=index_codes,
+        )
         used_previous_close = bool(rows)
     index_rows = (
         _index_daily_rows(conn, index_codes, licence, clock.trade_date, query_as_of)
@@ -920,10 +931,20 @@ def _overview(
     if breadth is None or breadth.limit_up is None or breadth.limit_down is None:
         gaps.append(_gap("market.breadth.limit_counts", limit_gap))
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
-    if breadth is None and not any(
-        (gap.key, gap.reason) == ("market.breadth", GapReason.NO_SOURCE) for gap in gaps
-    ):
-        gaps.append(_gap("market.breadth", "没有具备完整比较字段的同批次股票。"))
+    breadth_messages = []
+    if bj_gate_applied:
+        breadth_messages.append("BJ 门闩待 T-A172 §10 可信证据")
+    elif breadth is None:
+        breadth_messages.append("没有具备完整比较字段的同批次股票。")
+    if breadth is not None and breadth.missing_change:
+        breadth_messages.append(f"{breadth.missing_change} 行缺涨跌幅比较值，未计入涨跌家数")
+    observed_breadth = observation.breadth if observation is not None else None
+    if observed_breadth is not None and observed_breadth.missing_change:
+        breadth_messages.append(
+            f"盘中观察有 {observed_breadth.missing_change} 行缺涨跌幅比较值，未计入涨跌家数"
+        )
+    if breadth_messages:
+        gaps.append(_gap("market.breadth", "；".join(breadth_messages)))
     if tally.turnover is None:
         gaps.append(_gap("market.turnover_total", "成交额批次覆盖或单位未验证。"))
     if any(code.endswith(".BJ") for code in all_stocks):

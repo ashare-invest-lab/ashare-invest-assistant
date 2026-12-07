@@ -252,7 +252,10 @@ def analyze(
             )
             assembled.setdefault(code, []).append(produced)
     archives = (
-        [archive_conclusions(conn, owner, code, rows, policy) for code, rows in assembled.items()]
+        [
+            archive_conclusions(conn, owner, code, rows, policy, settings=settings)
+            for code, rows in assembled.items()
+        ]
         if policy is not None
         else []
     )
