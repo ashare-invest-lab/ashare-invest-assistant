@@ -222,6 +222,7 @@ def test_routine_naive_time_is_rejected_in_each_pg_timezone(
 MALFORMED_TIMES = [
     pytest.param(None, id="null"),
     pytest.param(20410507, id="number"),
+    pytest.param(10**100, id="oversized-integer"),
     pytest.param(True, id="boolean"),
     pytest.param({"time": "2041-05-07T17:30:00+08:00"}, id="object"),
     pytest.param(["2041-05-07T17:30:00+08:00"], id="array"),
@@ -240,6 +241,7 @@ MALFORMED_TIMES = [
     pytest.param("2041-05-07T24:00:00+08:00", id="invalid-hour"),
     pytest.param("0001-01-01T00:00:00+08:00", id="utc-underflow"),
     pytest.param("9999-12-31T23:59:59-08:00", id="utc-overflow"),
+    pytest.param("10000-01-01T17:30:00+08:00", id="five-digit-year"),
 ]
 
 
@@ -256,12 +258,16 @@ def test_routine_malformed_fetched_at_returns_silently(
     "2041-05-07T09:30Z",
     "2041-05-07T09:30:00.000000+00:00",
     "2041-05-07T05:30:00-04:00",
+    "2041-05-07T04:30:00-05:00",
 ])
 def test_routine_accepts_cutoff_with_another_offset(
     world: World, stream: Stream, fetched_at: str,
 ) -> None:
     publish_close(world, stream, routine_batch(world, fetched_at=fetched_at))
     assert stream.frames == [close_frame("fresh", NOW.isoformat())]
+    stream.client.set.assert_called_once_with(
+        f"p2n06:sse:{world.owner}:daily-close-fresh:{DAY}", "1", nx=True, ex=86400,
+    )
 
 
 def test_routine_beijing_conversion_overflow_is_ineligible(
@@ -338,6 +344,51 @@ def test_routine_partial_replay_leaves_fresh_claim_for_visible_sibling(
     publish_close(world, stream, first)
     assert stream.frames == [close_frame("partial", NOW.isoformat()),
                              close_frame("fresh", later.isoformat())]
+
+
+def test_routine_fresh_claim_and_daily_close_lua_replay(
+    world: World, redis_url: str,
+) -> None:
+    later = NOW + MICROSECOND
+    future = routine_batch(world, fetched_at=later.isoformat())
+    visible = routine_batch(world, sequence=1, fetched_at=NOW.isoformat())
+    prefix = f"p2n06:sse:{world.owner}"
+    fresh_key = f"{prefix}:daily-close-fresh:{DAY}"
+    seq_key = f"{prefix}:seq"
+    order_key = f"{prefix}:order"
+    body_key = f"{prefix}:body"
+    future_dedup = f"{prefix}:dedup:daily-close:{future['id']}"
+    visible_dedup = f"{prefix}:dedup:daily-close:{visible['id']}"
+    engine = cast(Engine, FixtureEngine(world.conn))
+
+    with redis.Redis.from_url(redis_url, socket_timeout=3, socket_connect_timeout=3) as client:
+        assert client.ping()
+        try:
+            consumer._publish_routine_close(engine, client, future, world.now)
+            assert client.zcard(order_key) == 0
+            assert client.exists(fresh_key, future_dedup, seq_key) == 0
+
+            consumer._publish_routine_close(engine, client, visible, world.now)
+            assert client.get(seq_key) == b"1"
+            assert client.get(visible_dedup) == b"1"
+            assert client.exists(fresh_key) == 0
+
+            world.now = later
+            consumer._publish_routine_close(engine, client, visible, world.now)
+            assert client.get(seq_key) == b"1"
+            assert client.exists(fresh_key) == 0
+
+            consumer._publish_routine_close(engine, client, future, world.now)
+            consumer._publish_routine_close(engine, client, future, world.now)
+            assert client.get(fresh_key) == b"1"
+            assert client.get(future_dedup) == b"1"
+            assert client.get(seq_key) == b"2"
+            assert transport.replay(client, world.owner, "0", world.now, require_anchor=False) == [
+                {"id": "1", **close_frame("partial", NOW.isoformat())},
+                {"id": "2", **close_frame("fresh", later.isoformat())},
+            ]
+        finally:
+            client.delete(fresh_key, seq_key, future_dedup, visible_dedup, order_key, body_key)
 
 
 @pytest.mark.parametrize("first_stats", [
