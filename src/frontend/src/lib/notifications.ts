@@ -9,12 +9,14 @@ export type NotificationInput = Omit<Notification, 'version' | 'merged_count' | 
 export function projectNotification(n: NotificationInput): Notification {
   return { ...n, version: n.version ?? 1, merged_count: n.merged_count ?? 1, updated_at: n.updated_at ?? n.created_at, refs: n.refs ?? [] };
 }
-/** 保留created_at排序的亚毫秒精度；此函数绝不用于通知版本比较。 */
-export function compareNotificationTime(a: string, b: string): number {
-  const delta = Date.parse(a) - Date.parse(b);
+/** 比较瞬时差与整毫秒阈值。只有主差相等时才比较原串的亚毫秒尾数。 */
+export function compareNotificationTime(a: string, b: string, offsetMs = 0): number {
+  const delta = Date.parse(a) - Date.parse(b) - offsetMs;
   if (delta !== 0) return delta;
   const tail = (s: string) => (s.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? '').slice(3).replace(/0+$/, '');
-  return tail(a).localeCompare(tail(b));
+  const left = tail(a);
+  const right = tail(b);
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 export function latestNotifications(rows: readonly NotificationInput[]): Notification[] {
   const byId = new Map<string, Notification>();

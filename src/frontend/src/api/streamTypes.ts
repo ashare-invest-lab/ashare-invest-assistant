@@ -32,7 +32,7 @@ export const STREAM_EVENT_TYPES: readonly StreamEventType[] = [
 export const isStreamEventType = (x: string): x is StreamEventType => (STREAM_EVENT_TYPES as readonly string[]).includes(x);
 
 export function isResumeId(value: unknown): value is string {
-  return typeof value === 'string' && /^\d+$/.test(value);
+  return typeof value === 'string' && value.length <= 20 && /^[1-9]\d*$/.test(value);
 }
 
 export function isStreamReset(value: unknown): value is StreamEventMap['reset'] {

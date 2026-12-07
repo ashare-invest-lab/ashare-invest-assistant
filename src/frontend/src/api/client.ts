@@ -105,8 +105,14 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
   const generation = etagGenerations.get(resource);
   const previous = method === 'GET' ? sessionCache.get(rel) : undefined;
   const cached = previous && opts.canRevalidate?.(previous.data as T) !== false ? previous : undefined;
-  const checkGeneration = () => {
+  const target = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.origin);
+  const sameOrigin = typeof window === 'undefined' || target.origin === window.location.origin;
+  const checkGeneration = (status?: number) => {
     opts.signal?.throwIfAborted();
+    if (method === 'POST' && sameOrigin && (
+      (target.pathname === '/api/v1/auth/login' && status === 200)
+      || (target.pathname === '/api/v1/auth/logout' && status === 204)
+    )) return;
     if (sessionCache !== etagCache || (method === 'GET' && generation !== etagGenerations.get(resource))) {
       throw new DOMException('Request cache invalidated', 'AbortError');
     }
@@ -134,7 +140,7 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     if ((e as Error)?.name === 'AbortError') throw e;
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
-  checkGeneration();
+  checkGeneration(res.status);
   opts.onResponse?.(res);
   if (res.status === 304) {
     if (cached) return cached.data as T;
@@ -145,7 +151,7 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     return undefined as T;
   }
   const text = await res.text();
-  checkGeneration();
+  checkGeneration(res.status);
   let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
@@ -159,7 +165,7 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     }
     throw new ApiError(res.status, 'HTTP_ERROR', `HTTP ${res.status}`, null, res.headers.get('X-Request-Id'), rel);
   }
-  const etag = method === 'GET' ? res.headers.get('ETag') : null;
+  const etag = method === 'GET' && res.status === 200 ? res.headers.get('ETag') : null;
   if (etag) sessionCache.set(rel, { etag, data });
   else if (method === 'GET') sessionCache.delete(rel);
   return data as T;

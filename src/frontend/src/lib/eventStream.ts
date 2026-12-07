@@ -45,7 +45,7 @@ export function startEventStream(opts: EventStreamOptions): EventStreamHandle {
     const headers: Record<string, string> = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' }; if (lastId) headers['Last-Event-ID'] = lastId;
     const parser = new SseParser((m) => {
       if (stopped || (m.id !== null && !isResumeId(m.id))) {
-        parser.lastEventId = lastId;
+        parser.lastEventId = null;
         return;
       }
       const accepted = opts.onMessage(m) !== false;
@@ -55,8 +55,9 @@ export function startEventStream(opts: EventStreamOptions): EventStreamHandle {
         } catch { /* 畸形 reset 保留续传游标。 */ }
       } else if (accepted && m.event !== 'heartbeat' && isResumeId(m.id)
         && (lastId === null || BigInt(m.id) > BigInt(lastId))) lastId = m.id;
-      parser.lastEventId = lastId;
-    }); parser.lastEventId = lastId;
+      // 续传头由 lastId 保存。下一无号业务帧不能借用前帧的更正资格。
+      parser.lastEventId = null;
+    });
     try {
       armIdle();
       const res = await (opts.fetchImpl ?? fetch)(url, { headers, credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal });

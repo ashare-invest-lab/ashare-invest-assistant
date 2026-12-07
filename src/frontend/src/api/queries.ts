@@ -1,7 +1,8 @@
-import { clearSessionQueries, sessionGeneration } from '../app/queryClient';
-import { aggregateRows, aggregateSource, formalClose, hasLicenceGap, projectedAsOf, replacementStatus, recordAggregateSource, restBlocksQuote, sameAggregateContext } from './aggregateQuoteSource';
-import { cachedQuoteWins, sameQuote } from '../lib/quoteIdentity';
-import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { clearSessionQueries, confirmedSessionUser, confirmSessionUser, sessionGeneration } from '../app/queryClient';
+import { aggregateRows, aggregateSource, formalClose, hasLicenceGap, projectWinningQuote, snapshotCandidates, recordAggregateSource, restBlocksQuote, sameAggregateContext } from './aggregateQuoteSource';
+import { fmtTime } from '../lib/format';
+import { cachedQuoteWins, sameQuote, sameQuoteTime } from '../lib/quoteIdentity';
+import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
 import { compareNotificationTime } from '../lib/notifications';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness } from '../lib/quoteDisplay';
@@ -39,6 +40,26 @@ export const qk = {
   horizon: (code: string) => ['horizon-assessments', code] as const,
 };
 
+export async function readVerifiedMe(client: QueryClient, signal: AbortSignal, remount = false) {
+  const generation = sessionGeneration(client);
+  const me = await request<Me>('GET', '/me', { signal, cache: 'no-store', canRevalidate: () => false });
+  signal.throwIfAborted();
+  if (generation !== sessionGeneration(client)) throw new DOMException('Session changed', 'AbortError');
+  if (typeof me?.id !== 'string' || !me.id) throw new Error('无法确认当前用户');
+  const previous = client.getQueryData<Me>(qk.me);
+  // 页面失效重读可能接替结算中的 /me。它也必须核对暂种用户的角色及权益。
+  const seedChanged = previous && !confirmedSessionUser(client) && replaceEqualDeep(previous, me) !== previous;
+  if (remount || seedChanged || (previous && previous.id !== me.id)) {
+    clearSessionQueries(client, () => {
+      confirmSessionUser(client, me.id);
+      client.setQueryData(qk.me, me);
+    });
+  } else {
+    confirmSessionUser(client, me.id);
+  }
+  return me;
+}
+
 /**
  * Me.data_licence_status 驱动全站证书横幅（契约 v0.2.6 #8）。SSE data_licence 事件接入前，
  * 用 60 秒低频轮询兜底，会话中途证书被判为额度用完/暂停时横幅也能出现（评审 T-F22a M1）。
@@ -47,16 +68,7 @@ export const ME_POLL_MS = 60_000;
 export const useMe = () =>
   useQuery({
     queryKey: qk.me,
-    queryFn: async ({ client, signal }) => {
-      const me = await apiGet<Me>('/me', undefined, signal);
-      const previous = client.getQueryData<Me>(qk.me);
-      signal.throwIfAborted();
-      if (previous && previous.id !== me.id) {
-        clearSessionQueries(client);
-        client.setQueryData(qk.me, me);
-      }
-      return me;
-    },
+    queryFn: ({ client, signal }) => readVerifiedMe(client, signal),
     refetchInterval: ME_POLL_MS,
   });
 
@@ -64,9 +76,12 @@ type QuoteSnapshot = TerminalResponse | TodayResponse;
 type QuoteRead = {
   client: QueryClient;
   keyHash: string;
+  query: Query | undefined;
   generation: number;
+  owner?: string;
   source: ReturnType<typeof aggregateSource>;
   before: QuoteSnapshot | undefined;
+  entity: QuoteSnapshot;
   revalidated: boolean;
   signal: AbortSignal;
   terminalScope?: TerminalScope;
@@ -75,14 +90,17 @@ type QuoteRead = {
 };
 // 关联单次 HTTP 结果，在 TanStack 提交缓存时读取最新 SSE 行。
 const quoteReads = new WeakMap<QuoteSnapshot, QuoteRead>();
+// 查询对象可先于 URL 的 ETag 实体退役。304 不能为此前未确认归属的 200 补签本人。
+const entityOwners = new WeakMap<QuoteSnapshot, Pick<QuoteRead, 'client' | 'generation' | 'owner'>>();
 
 async function readQuoteSnapshot<T extends QuoteSnapshot>(
   client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
   terminalScope?: TerminalScope,
 ) {
   const before = client.getQueryData<T>(key);
-  const read: QuoteRead = {
-    client, keyHash: hashKey(key), generation: sessionGeneration(client), before,
+  const read: Omit<QuoteRead, 'entity'> = {
+    query: client.getQueryCache().find({ queryKey: key, exact: true }),
+    client, keyHash: hashKey(key), generation: sessionGeneration(client), owner: confirmedSessionUser(client), before,
     source: before && aggregateSource(client, key, before), revalidated: false, signal, terminalScope,
     sessionUntil: null, date: null,
   };
@@ -92,6 +110,7 @@ async function readQuoteSnapshot<T extends QuoteSnapshot>(
     params, signal, cache: 'no-store',
     canRevalidate: entity => !before || sameAggregateContext(before, entity),
     onResponse: (response) => {
+      if (response.ok && response.status !== 200) throw new Error('聚合行情响应状态异常');
       read.sessionUntil = response.headers.get('X-Terminal-Session-Until');
       if (response.status !== 304) return;
       read.revalidated = true;
@@ -102,8 +121,16 @@ async function readQuoteSnapshot<T extends QuoteSnapshot>(
       read.date = response.headers.get('Date');
     },
   });
+  if (read.revalidated) {
+    const original = entityOwners.get(snapshot);
+    if (original?.client !== client || original.generation !== read.generation || original.owner !== read.owner) {
+      read.owner = undefined;
+    }
+  } else if (read.owner) {
+    entityOwners.set(snapshot, { client, generation: read.generation, owner: read.owner });
+  }
   const result = { ...snapshot, server_time: sessionCheckedAt ?? snapshot.server_time };
-  quoteReads.set(result, read);
+  quoteReads.set(result, { ...read, entity: snapshot });
   return result;
 }
 
@@ -115,6 +142,8 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
   if (read?.client !== client || read.keyHash !== hashKey(key)) return replaceEqualDeep(current, incoming);
   quoteReads.delete(snapshot);
   if (read.generation !== sessionGeneration(client)) return current;
+  const query = client.getQueryCache().find({ queryKey: key, exact: true });
+  if (!query || query !== read.query) return current;
   if (read.signal.aborted) return replaceEqualDeep(current, incoming);
 
   const latest = current as QuoteSnapshot | undefined;
@@ -129,32 +158,37 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
   const freshness = quoteFreshnessAt(client, snapshot);
   const currentRows = new Map(cached && aggregateRows(cached).map(row => [row.security_code, row]));
   const beforeRows = new Map(before && aggregateRows(before).map(row => [row.security_code, row]));
-  const nextSource = !read.revalidated || !source?.confirmed ? recordAggregateSource(client, key, snapshot) : source;
+  const newEntity = !source?.confirmed || source.snapshot !== read.entity;
+  const nextSource = newEntity ? recordAggregateSource(client, key, read.entity, true, read.owner) : source;
+  const candidates = nextSource && snapshotCandidates(query, nextSource);
   const merge = <T extends SnapshotRow>(items: T[]) => items.map(row => {
     const old = currentRows.get(row.security_code);
     const prior = beforeRows.get(row.security_code);
     const http = source?.rows.get(row.security_code)?.quote;
-    const quote = old?.quote;
+    const candidate = candidates?.get(row.security_code);
+    const quote = old?.quote ?? candidate?.quote;
     const changed = quote !== prior?.quote;
     const streamed = quote && http !== undefined && (!http || !sameQuote(quote, http));
     const final = source?.finalQuotes.get(row.security_code);
     const retainedFinal = quote && final && quote.formal_close_at === quote.t && sameQuote(quote, final);
-    const protect = read.revalidated || changed || streamed || retainedFinal
+    const protect = (!old && candidate) || read.revalidated || changed || streamed || retainedFinal
       || (quote && row.quote && compareNotificationTime(quote.t, row.quote.t) > 0);
-    const authoritative = hasLicenceGap(snapshot) || (!read.revalidated && formalClose(snapshot, row.quote))
+    const authoritative = hasLicenceGap(snapshot) || ((newEntity || candidate) && formalClose(read.entity, row.quote))
       || (row.quote === null && row.data_status === 'unavailable'
-        && (!read.revalidated || !quote || restBlocksQuote(source, row.security_code, quote.t)));
-    const useCached = quote && protect && !authoritative && cachedQuoteWins(quote, row.quote);
+        && (newEntity || !quote || restBlocksQuote(nextSource, row.security_code, quote.t)));
+    const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
+    const unnumberedCorrection = candidate && !candidate.canCorrect && row.quote
+      && sameQuoteTime(candidate.quote.t, row.quote.t) && !sameQuote(candidate.quote, row.quote);
+    const useCached = quote && sameDay && protect && !authoritative && !unnumberedCorrection && cachedQuoteWins(quote, row.quote);
+    if (!useCached || (candidate && !sameQuote(quote, candidate.quote))) candidates?.delete(row.security_code);
     if (!useCached) return withQuoteFreshness(row, row.quote?.t, freshness);
     if (retainedFinal && nextSource) nextSource.finalQuotes.set(row.security_code, quote);
-    const sameSuggestion = old.suggestion?.id === row.suggestion?.id;
-    const next = {
-      ...row, quote,
-      data_status: row.quote && sameQuote(quote, row.quote) ? row.data_status : replacementStatus(snapshot, row, row.data_status),
-      data_as_of: sameSuggestion && (read.revalidated || !row.suggestion) ? old.data_as_of
-        : projectedAsOf(client, key, row, quote.t, sameSuggestion ? old.data_as_of : row.data_as_of),
-    };
-    return withQuoteFreshness(next, next.quote?.t, freshness);
+    const fallback = old && old.suggestion?.id === row.suggestion?.id ? old.data_as_of : row.data_as_of;
+    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, fallback);
+    // 304 也可复用同一外壳内已有的 HTTP 报价组，包括它的可空截至。
+    const keepAsOf = read.revalidated && !candidate && old && !old.suggestion && !row.suggestion;
+    const result = keepAsOf && next.data_as_of !== old.data_as_of ? { ...next, data_as_of: old.data_as_of } : next;
+    return withQuoteFreshness(result, quote.t, freshness);
   });
   const merged = 'rows' in snapshot
     ? { ...snapshot, rows: merge(snapshot.rows) }
