@@ -1,6 +1,5 @@
 """ADJ-04：隔离临时 PG、虚构行情、假 Redis，记录现有日线通知与 REST 读链。"""
 
-# ruff: noqa: S101
 from __future__ import annotations
 
 import datetime as dt
@@ -17,11 +16,6 @@ from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
-from redis import Redis
-from sqlalchemy import Engine, insert, select, update
-from sqlalchemy.engine import RowMapping, make_url
-from sqlalchemy.exc import ArgumentError
-
 from app.config import Settings
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, quotes_snapshot, securities
@@ -32,6 +26,11 @@ from app.marketdata import daily_bars_outbox
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from app.marketdata.quotes_read import read_quotes
 from app.workers import jobs
+from redis import Redis
+from sqlalchemy import Engine, insert, select, update
+from sqlalchemy.engine import RowMapping, make_url
+from sqlalchemy.exc import ArgumentError
+
 from tests.backend.unit import test_daily_bars_consumer_c2 as c2
 
 world = c2.world
@@ -82,7 +81,9 @@ def pg_url() -> str:
     ids=["ci-fails", "local-skips"],
 )
 def test_rt03_adj04_pg_connection_refused(
-    monkeypatch: pytest.MonkeyPatch, github_actions: str, outcome: type[BaseException],
+    monkeypatch: pytest.MonkeyPatch,
+    github_actions: str,
+    outcome: type[BaseException],
 ) -> None:
     monkeypatch.setenv("GITHUB_ACTIONS", github_actions)
     monkeypatch.setenv("AIA_TEST_DATABASE_URL", "postgresql://localhost/fixture")
@@ -112,31 +113,52 @@ def status_frame(status: str, received: dt.datetime) -> dict[str, object]:
     return {
         "event": "data_status",
         "data": {
-            "dataset": "daily_bars", "data_status": status, "data_as_of": received.isoformat(),
+            "dataset": "daily_bars",
+            "data_status": status,
+            "data_as_of": received.isoformat(),
         },
     }
 
 
 def enqueue_at(engine: Engine, stamp: dt.datetime, *, seq: int = 0) -> uuid.UUID:
     with engine.begin() as conn:
-        assert daily_bars_outbox.enqueue(
-            conn, trade_date=DAY, user_id=OWNER, batch_seq=seq,
-            grant_reader=lambda _: GRANT, now=stamp,
-        ) == 1
-        return cast(uuid.UUID, conn.execute(
-            select(outbox.c.id).where(outbox.c.batch_seq == seq),
-        ).scalar_one())
+        assert (
+            daily_bars_outbox.enqueue(
+                conn,
+                trade_date=DAY,
+                user_id=OWNER,
+                batch_seq=seq,
+                grant_reader=lambda _: GRANT,
+                now=stamp,
+            )
+            == 1
+        )
+        return cast(
+            uuid.UUID,
+            conn.execute(
+                select(outbox.c.id).where(outbox.c.batch_seq == seq),
+            ).scalar_one(),
+        )
 
 
 def consume(
-    world: SimpleNamespace, sse: Mock, stamp: dt.datetime,
+    world: SimpleNamespace,
+    sse: Mock,
+    stamp: dt.datetime,
     codes: tuple[str, ...] = (FIRST, SECOND),
 ) -> None:
-    assert consumer.tick(
-        world.engine, sse_client=cast(Redis, sse), transport=world.transport,
-        grant_reader=lambda _: GRANT, clock=lambda: stamp,
-        stop=world.root / "STOP", halt=world.root / "HALTED",
-    ) == 1
+    assert (
+        consumer.tick(
+            world.engine,
+            sse_client=cast(Redis, sse),
+            transport=world.transport,
+            grant_reader=lambda _: GRANT,
+            clock=lambda: stamp,
+            stop=world.root / "STOP",
+            halt=world.root / "HALTED",
+        )
+        == 1
+    )
     assert tuple(world.calls) == codes
     with world.engine.connect() as conn:
         assert conn.execute(select(outbox.c.status)).scalar_one() == "done"
@@ -147,28 +169,43 @@ def consume(
 @pytest.mark.parametrize(
     ("time", "is_open", "expected"),
     [
-        ("15:00:00", True, False), ("17:09:59", True, False), ("17:10:00", True, False),
-        ("17:14:59", True, False), ("17:15:00", True, True), ("17:29:59", True, True),
-        ("17:30:00", True, False), ("17:15:00", False, False),
+        ("15:00:00", True, False),
+        ("17:09:59", True, False),
+        ("17:10:00", True, False),
+        ("17:14:59", True, False),
+        ("17:15:00", True, True),
+        ("17:29:59", True, True),
+        ("17:30:00", True, False),
+        ("17:15:00", False, False),
     ],
 )
 def test_rt03_daily_bars_schedule_window(
-    monkeypatch: pytest.MonkeyPatch, time: str, is_open: bool, expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    time: str,
+    is_open: bool,
+    expected: bool,
 ) -> None:
     engine = MagicMock(spec=Engine)
     conn = engine.connect.return_value.__enter__.return_value
     conn.execute.return_value.scalar_one_or_none.return_value = is_open
     monkeypatch.setattr(jobs, "_engine", lambda _: engine)
     settings = Settings.model_construct(daily_bars_source="mairui")
-    found = [job for job in jobs.slot_jobs(settings, at(time)) if job[0] == "daily_bars_fetch"]
+    found = [
+        job
+        for job in jobs.slot_jobs(settings, at(time))
+        if job[0] == "daily_bars_fetch"
+    ]
     assert found == (
         [("daily_bars_fetch", f"{DAY:%Y%m%d}:1715", {"trade_date": DAY.isoformat()})]
-        if expected else []
+        if expected
+        else []
     )
 
 
 def test_rt03_daily_bars_scheduled_task_enqueues_then_ingest_publishes(
-    world: SimpleNamespace, sse: Mock, monkeypatch: pytest.MonkeyPatch,
+    world: SimpleNamespace,
+    sse: Mock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stamp = at("17:15:00")
     settings = Settings.model_construct(daily_bars_source="mairui")
@@ -176,7 +213,9 @@ def test_rt03_daily_bars_scheduled_task_enqueues_then_ingest_publishes(
     monkeypatch.setattr(daily_bars_outbox, "utcnow", lambda: stamp)
     grant_reader = Mock(return_value=GRANT)
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", grant_reader)
-    (task,) = [job for job in jobs.slot_jobs(settings, stamp) if job[0] == "daily_bars_fetch"]
+    (task,) = [
+        job for job in jobs.slot_jobs(settings, stamp) if job[0] == "daily_bars_fetch"
+    ]
     assert jobs.TASKS[task[0]](settings, **task[2]) == 0
     grant_reader.assert_called_once_with(now=stamp, user_id=OWNER)
     with world.engine.connect() as conn:
@@ -192,12 +231,17 @@ def test_rt03_daily_bars_scheduled_task_enqueues_then_ingest_publishes(
 @pytest.mark.parametrize(
     ("time", "expected"),
     [
-        ("15:00:00", []), ("15:00:01", ["fresh"]), ("17:09:59", ["fresh"]),
+        ("15:00:00", []),
+        ("15:00:01", ["fresh"]),
+        ("17:09:59", ["fresh"]),
         ("17:10:00", ["fresh"]),
     ],
 )
 def test_rt03_daily_bars_status_before_final_cutoff(
-    world: SimpleNamespace, sse: Mock, time: str, expected: list[str],
+    world: SimpleNamespace,
+    sse: Mock,
+    time: str,
+    expected: list[str],
 ) -> None:
     stamp = at(time)
     enqueue_at(world.engine, stamp)
@@ -207,17 +251,24 @@ def test_rt03_daily_bars_status_before_final_cutoff(
 
 def write_close(engine: Engine, code: str, stamp: dt.datetime, price: int) -> None:
     value = Decimal(price)
-    bar = DailyBar(code, DAY, "none", value, value, value, value, value, value, value, False)
+    bar = DailyBar(
+        code, DAY, "none", value, value, value, value, value, value, value, False
+    )
     with engine.begin() as conn:
         result = upsert_daily_bars(
-            conn, DailyBarsResult(bars=[bar]), source="mairui", licence_id=LICENCE,
+            conn,
+            DailyBarsResult(bars=[bar]),
+            source="mairui",
+            licence_id=LICENCE,
             fetched_at=stamp,
         )
         assert result.inserted == 1
 
 
 def test_rt03_daily_bars_early_status_rest_reread(
-    world: SimpleNamespace, sse: Mock, monkeypatch: pytest.MonkeyPatch,
+    world: SimpleNamespace,
+    sse: Mock,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     codes = (FIRST, SECOND, THIRD)
     realtime = at("14:55:00")
@@ -225,15 +276,33 @@ def test_rt03_daily_bars_early_status_rest_reread(
     with engine.begin() as conn:
         securities.create(conn)
         quotes_snapshot.create(conn)
-        conn.execute(insert(securities), [
-            {"code": code, "name": f"虚构 {code}", "type": "stock", "exchange": "SH"}
-            for code in codes
-        ])
-        conn.execute(insert(quotes_snapshot), [
-            {"code": code, "ts": realtime, "fetched_at": realtime, "price": 14,
-             "source": "mairui", "source_licence_id": LICENCE, "batch_id": uuid.uuid4()}
-            for code in codes
-        ])
+        conn.execute(
+            insert(securities),
+            [
+                {
+                    "code": code,
+                    "name": f"虚构 {code}",
+                    "type": "stock",
+                    "exchange": "SH",
+                }
+                for code in codes
+            ],
+        )
+        conn.execute(
+            insert(quotes_snapshot),
+            [
+                {
+                    "code": code,
+                    "ts": realtime,
+                    "fetched_at": realtime,
+                    "price": 14,
+                    "source": "mairui",
+                    "source_licence_id": LICENCE,
+                    "batch_id": uuid.uuid4(),
+                }
+                for code in codes
+            ],
+        )
     monkeypatch.setattr(fetcher, "daily_universe", lambda *_: [FIRST])
     enqueue_at(engine, EARLY)
     consume(world, sse, EARLY, (FIRST,))
@@ -246,8 +315,12 @@ def test_rt03_daily_bars_early_status_rest_reread(
             rows = read_quotes(conn, OWNER, codes, as_of=now).items
         assert tuple(row.security_code for row in rows) == codes
         return [
-            (Decimal(row.price) if row.price is not None else None,
-             row.t, row.formal_close_at, row.data_status)
+            (
+                Decimal(row.price) if row.price is not None else None,
+                row.t,
+                row.formal_close_at,
+                row.data_status,
+            )
             for row in rows
         ]
 
@@ -268,64 +341,115 @@ def test_rt03_daily_bars_early_status_rest_reread(
 
 
 def record_settlement(
-    engine: Engine, bid: uuid.UUID, *, status: str, stats: dict[str, object],
+    engine: Engine,
+    bid: uuid.UUID,
+    *,
+    status: str,
+    stats: dict[str, object],
     settled_at: dt.datetime = FINAL,
 ) -> RowMapping:
     """只在隔离测试库中注入虚构结算元数据。"""
     with engine.begin() as conn:
         run_id = conn.execute(
-            update(outbox).where(outbox.c.id == bid).values(status="done", finished_at=settled_at)
+            update(outbox)
+            .where(outbox.c.id == bid)
+            .values(status="done", finished_at=settled_at)
             .returning(outbox.c.pipeline_run_id),
         ).scalar_one()
-        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run_id).values(
-            status=status, finished_at=settled_at, stats=stats,
-        ))
+        conn.execute(
+            update(pipeline_runs)
+            .where(pipeline_runs.c.id == run_id)
+            .values(
+                status=status,
+                finished_at=settled_at,
+                stats=stats,
+            )
+        )
         return conn.execute(consumer.ITEMS.where(outbox.c.id == bid)).mappings().one()
 
 
 @pytest.mark.parametrize(
     ("stamp", "written", "published_at", "expected"),
     [
-        (None, 1, FINAL, None),
-        ("invalid", 1, FINAL, None),
-        (FINAL.isoformat(), 0, FINAL, None),
-        ((FINAL - dt.timedelta(days=1)).isoformat(), 1, FINAL, None),
-        (f"{DAY}T09:10:00Z", 1, FINAL, FINAL),
-        (FINAL.isoformat(), 1, FINAL, FINAL),
-        # 当前发布器会接受同日的未来时间；REST 的时间可见性另行断言。
-        (FINAL.isoformat(), 1, EARLY, FINAL),
+        pytest.param(None, 1, FINAL, None, id="missing"),
+        pytest.param("invalid", 1, FINAL, None, id="malformed"),
+        pytest.param(FINAL.isoformat(), 0, FINAL, None, id="zero-written"),
+        pytest.param(
+            (FINAL - dt.timedelta(days=1)).isoformat(), 1, FINAL, None, id="cross-day"
+        ),
+        pytest.param(f"{DAY}T09:10:00Z", 1, FINAL, FINAL, id="utc-z"),
+        pytest.param(FINAL.isoformat(), 1, FINAL, FINAL, id="beijing"),
+        # 同一交易日内，采集时间晚于发布时点的结算元数据也不具备 fresh 资格。
+        pytest.param(
+            FINAL.isoformat(),
+            1,
+            EARLY,
+            None,
+            marks=pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-F1"),
+            id="future-sent",
+        ),
     ],
-    ids=["missing", "malformed", "zero-written", "cross-day", "utc-z", "beijing", "future-sent"],
 )
 def test_rt03_daily_bars_injected_metadata(
-    world: SimpleNamespace, sse: Mock, stamp: str | None, written: int,
-    published_at: dt.datetime, expected: dt.datetime | None,
+    world: SimpleNamespace,
+    sse: Mock,
+    stamp: str | None,
+    written: int,
+    published_at: dt.datetime,
+    expected: dt.datetime | None,
 ) -> None:
     engine: Engine = world.engine
     stats: dict[str, object] = {"inserted": written}
     if stamp is not None:
         stats["fetched_at"] = stamp
     item = record_settlement(
-        engine, enqueue_at(engine, published_at), status="ok", stats=stats, settled_at=published_at,
+        engine,
+        enqueue_at(engine, published_at),
+        status="ok",
+        stats=stats,
+        settled_at=published_at,
     )
     consumer._publish_routine_close(engine, cast(Redis, sse), item, published_at)
-    assert frames(sse) == ([] if expected is None else [status_frame("fresh", expected)])
+    assert frames(sse) == (
+        [] if expected is None else [status_frame("fresh", expected)]
+    )
 
 
-@pytest.mark.parametrize("missing_tail", [True, False], ids=["missing-row", "ready-row"])
+@pytest.mark.parametrize(
+    "missing_tail", [True, False], ids=["missing-row", "ready-row"]
+)
 def test_rt03_daily_bars_quota_tail_requires_visible_rows(
-    world: SimpleNamespace, sse: Mock, missing_tail: bool,
+    world: SimpleNamespace,
+    sse: Mock,
+    missing_tail: bool,
 ) -> None:
     engine: Engine = world.engine
     day = DAY.isoformat()
     plan = [[code, day, day] for code in (FIRST, SECOND, THIRD)]
-    record_settlement(engine, enqueue_at(engine, FINAL), status="partial", stats={
-        "inserted": 1, "fetched_at": FINAL.isoformat(), "plan": plan, "reserved": 1, "settled": 1,
-        "issues": ["daily_bars_quota_deferred"],
-    })
-    successor = record_settlement(engine, enqueue_at(engine, FINAL, seq=1), status="ok", stats={
-        "inserted": 1, "fetched_at": FINAL.isoformat(), "remaining": plan[1:], "plan": plan[1:2],
-    })
+    record_settlement(
+        engine,
+        enqueue_at(engine, FINAL),
+        status="partial",
+        stats={
+            "inserted": 1,
+            "fetched_at": FINAL.isoformat(),
+            "plan": plan,
+            "reserved": 1,
+            "settled": 1,
+            "issues": ["daily_bars_quota_deferred"],
+        },
+    )
+    successor = record_settlement(
+        engine,
+        enqueue_at(engine, FINAL, seq=1),
+        status="ok",
+        stats={
+            "inserted": 1,
+            "fetched_at": FINAL.isoformat(),
+            "remaining": plan[1:],
+            "plan": plan[1:2],
+        },
+    )
     write_close(engine, FIRST, FINAL, 11)
     write_close(engine, SECOND, FINAL, 12)
     if not missing_tail:

@@ -33,7 +33,11 @@ def fixed_quote_clock(monkeypatch: pytest.MonkeyPatch) -> None:
         quotes_read,
         "dt",
         SimpleNamespace(
-            datetime=Clock, date=dt.date, time=dt.time, timedelta=dt.timedelta, UTC=dt.UTC
+            datetime=Clock,
+            date=dt.date,
+            time=dt.time,
+            timedelta=dt.timedelta,
+            UTC=dt.UTC,
         ),
     )
 
@@ -47,7 +51,7 @@ class _IdentityConnection:
         params = statement.compile().params
         if table is trading_calendar:
             day = NOW.astimezone(BEIJING).date()
-            assert params["date_1"] == day  # noqa: S101
+            assert params["date_1"] == day
             columns = list(statement.selected_columns.keys())
             value = True if columns == ["is_open"] else day - dt.timedelta(days=1)
             return SimpleNamespace(scalar_one_or_none=lambda: value)
@@ -66,7 +70,9 @@ class _IdentityConnection:
         return SimpleNamespace(all=lambda: rows)
 
 
-def _snapshot(*, ts: dt.datetime, fetched_at: dt.datetime, **overrides: object) -> SimpleNamespace:
+def _snapshot(
+    *, ts: dt.datetime, fetched_at: dt.datetime, **overrides: object
+) -> SimpleNamespace:
     row = SimpleNamespace(
         code=CODE,
         batch_id=uuid.UUID("cccccccc-cccc-cccc-cccc-ccccccccccc1"),
@@ -155,7 +161,9 @@ def test_missing_realtime_snapshot_falls_back_to_daily_close(
     _patch_owner_licence(monkeypatch)
     monkeypatch.setattr(quotes_read, "_realtime_snapshots", lambda *_args: {})
     monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_args: {CODE: _daily()})
-    monkeypatch.setattr(quotes_read, "_fresh_close_day", lambda *_args: dt.date(2030, 6, 10))
+    monkeypatch.setattr(
+        quotes_read, "_fresh_close_day", lambda *_args: dt.date(2030, 6, 10)
+    )
 
     result = quotes_read.read_quotes(_IdentityConnection(), OWNER, (CODE,))
 
@@ -170,7 +178,9 @@ def test_realtime_keeps_visible_snapshot_per_code(
     monkeypatch: pytest.MonkeyPatch, codes: tuple[str, ...]
 ) -> None:
     _patch_owner_licence(monkeypatch)
-    a = _snapshot(ts=NOW - dt.timedelta(seconds=6), fetched_at=NOW - dt.timedelta(seconds=3))
+    a = _snapshot(
+        ts=NOW - dt.timedelta(seconds=6), fetched_at=NOW - dt.timedelta(seconds=3)
+    )
     b = _snapshot(
         code=CODE_B,
         batch_id=uuid.UUID(int=2),
@@ -194,10 +204,16 @@ def test_late_arriving_older_tick_does_not_replace_newer_tick(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_owner_licence(monkeypatch)
-    newer = _snapshot(ts=NOW - dt.timedelta(seconds=1), fetched_at=NOW - dt.timedelta(seconds=3))
-    older = _snapshot(ts=NOW - dt.timedelta(seconds=5), fetched_at=NOW, price=Decimal("11.00"))
+    newer = _snapshot(
+        ts=NOW - dt.timedelta(seconds=1), fetched_at=NOW - dt.timedelta(seconds=3)
+    )
+    older = _snapshot(
+        ts=NOW - dt.timedelta(seconds=5), fetched_at=NOW, price=Decimal("11.00")
+    )
 
-    (item,) = quotes_read.read_quotes(_IdentityConnection(newer, older), OWNER, (CODE,)).items
+    (item,) = quotes_read.read_quotes(
+        _IdentityConnection(newer, older), OWNER, (CODE,)
+    ).items
 
     assert item.price == str(newer.price)
     assert item.t == item.data_as_of == newer.ts.astimezone(BEIJING).isoformat()
@@ -227,7 +243,9 @@ def test_realtime_uses_one_complete_visible_revision() -> None:
 
 
 @pytest.mark.usefixtures("fixed_quote_clock")
-def test_future_fetch_is_hidden_only_for_its_code(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_future_fetch_is_hidden_only_for_its_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _patch_owner_licence(monkeypatch)
     a = _snapshot(ts=NOW, fetched_at=NOW + dt.timedelta(seconds=1))
     b = _snapshot(code=CODE_B, ts=NOW, fetched_at=NOW)
@@ -241,14 +259,16 @@ def test_future_fetch_is_hidden_only_for_its_code(monkeypatch: pytest.MonkeyPatc
     assert visible.price == str(b.price)
 
 
-# PostgreSQL checks exercise the same SELECTs as the public GET without external IO.
+# An isolated PostgreSQL database holds synthetic fixtures for the public GET's SELECTs.
 PIT_CODE = "999991.SH"
 PIT_DAY = dt.date(2041, 5, 6)
 
 
 def _at(hour, minute, second=0, *, offset=0):
     return dt.datetime.combine(
-        PIT_DAY + dt.timedelta(days=offset), dt.time(hour, minute, second), BEIJING,
+        PIT_DAY + dt.timedelta(days=offset),
+        dt.time(hour, minute, second),
+        BEIJING,
     )
 
 
@@ -258,35 +278,72 @@ class _QuoteCache:
         self.now = _at(17, 11)
 
     def quote(self, stamp, *, observed=None, **overrides):
-        self.conn.execute(quotes_read.quotes_snapshot.insert().values({
-            "code": PIT_CODE, "ts": stamp, "fetched_at": observed or stamp,
-            "price": Decimal("11"), "pct_change": Decimal("1"), "volume": Decimal(20),
-            "amount": Decimal(220), "source": "mairui", "source_licence_id": LICENCE,
-            "batch_id": uuid.uuid4(), **overrides,
-        }))
+        self.conn.execute(
+            quotes_read.quotes_snapshot.insert().values(
+                {
+                    "code": PIT_CODE,
+                    "ts": stamp,
+                    "fetched_at": observed or stamp,
+                    "price": Decimal(11),
+                    "pct_change": Decimal(1),
+                    "volume": Decimal(20),
+                    "amount": Decimal(220),
+                    "source": "mairui",
+                    "source_licence_id": LICENCE,
+                    "batch_id": uuid.uuid4(),
+                    **overrides,
+                }
+            )
+        )
 
     def close(self, observed, *, offset=0, **overrides):
-        self.conn.execute(quotes_read.daily_bars.insert().values({
-            "code": PIT_CODE, "trade_date": PIT_DAY + dt.timedelta(days=offset),
-            "adj_type": "none", "source": "mairui", "source_licence_id": LICENCE,
-            "is_suspended": False, "fetched_at": observed, "open": Decimal("13"),
-            "high": Decimal("13"), "low": Decimal("13"), "close": Decimal("13"),
-            "pre_close": Decimal("12"), "volume": Decimal(30), "amount": Decimal(390),
-            **overrides,
-        }))
+        self.conn.execute(
+            quotes_read.daily_bars.insert().values(
+                {
+                    "code": PIT_CODE,
+                    "trade_date": PIT_DAY + dt.timedelta(days=offset),
+                    "adj_type": "none",
+                    "source": "mairui",
+                    "source_licence_id": LICENCE,
+                    "is_suspended": False,
+                    "fetched_at": observed,
+                    "open": Decimal(13),
+                    "high": Decimal(13),
+                    "low": Decimal(13),
+                    "close": Decimal(13),
+                    "pre_close": Decimal(12),
+                    "volume": Decimal(30),
+                    "amount": Decimal(390),
+                    **overrides,
+                }
+            )
+        )
 
     def receipt(self, batch, requested, finished, **overrides):
-        self.conn.execute(ingest_request_log.insert().values({
-            "id": batch, "requested_at": requested, "finished_at": finished,
-            "licence_id": LICENCE, "priority": "P0", "requester": "market.intraday",
-            "endpoint_key": "mairui.ssjy_all", "dataset": "quotes_snapshot",
-            "status": "done", "http_status": 200, **overrides,
-        }))
+        self.conn.execute(
+            ingest_request_log.insert().values(
+                {
+                    "id": batch,
+                    "requested_at": requested,
+                    "finished_at": finished,
+                    "licence_id": LICENCE,
+                    "priority": "P0",
+                    "requester": "market.intraday",
+                    "endpoint_key": "mairui.ssjy_all",
+                    "dataset": "quotes_snapshot",
+                    "status": "done",
+                    "http_status": 200,
+                    **overrides,
+                }
+            )
+        )
 
-    def read(self, now=None, *, owner=OWNER):
+    def read(self, now=None, *, owner=OWNER, stale_threshold_s=30):
         if now is not None:
             self.now = now
-        (item,) = quotes_read.read_quotes(self.conn, owner, (PIT_CODE,)).items
+        (item,) = quotes_read.read_quotes(
+            self.conn, owner, (PIT_CODE,), stale_threshold_s=stale_threshold_s
+        ).items
         return item
 
 
@@ -303,7 +360,9 @@ def quote_cache(pg_url, monkeypatch):
     admin_url = url.set(drivername="postgresql")
     test_url = url.set(drivername="postgresql+psycopg", database=database)
 
-    with connect(admin_url.render_as_string(hide_password=False), autocommit=True) as admin:
+    with connect(
+        admin_url.render_as_string(hide_password=False), autocommit=True
+    ) as admin:
         admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
         engine = create_engine(test_url)
         try:
@@ -312,26 +371,44 @@ def quote_cache(pg_url, monkeypatch):
                 conn.execute(text("CREATE SCHEMA app"))
                 conn.execute(text("CREATE SCHEMA ops"))
                 for table in (
-                    quotes_read.securities, quotes_read.trading_calendar,
-                    quotes_read.daily_bars, quotes_read.quotes_snapshot, ingest_request_log,
+                    quotes_read.securities,
+                    quotes_read.trading_calendar,
+                    quotes_read.daily_bars,
+                    quotes_read.quotes_snapshot,
+                    ingest_request_log,
                 ):
                     table.create(conn)
-                conn.execute(text(
-                    "CREATE TABLE app.user_data_licence_status (id UUID, user_id UUID, "
-                    "status TEXT, deleted_at TIMESTAMPTZ, paused_until TIMESTAMPTZ, expires_on DATE)"
-                ))
-                conn.execute(text("CREATE TABLE app.user_data_licence_holds (user_id UUID)"))
-                conn.execute(text(
-                    "INSERT INTO app.user_data_licence_status (id,user_id,status) "
-                    "VALUES (:licence,:owner,'active')"
-                ), {"licence": LICENCE, "owner": OWNER})
-                conn.execute(quotes_read.trading_calendar.insert(), [
-                    {"date": PIT_DAY + dt.timedelta(days=n), "is_open": True}
-                    for n in (-1, 0, 1)
-                ])
-                conn.execute(quotes_read.securities.insert().values(
-                    code=PIT_CODE, type="stock", name="合成证券", exchange="SH",
-                ))
+                conn.execute(
+                    text(
+                        "CREATE TABLE app.user_data_licence_status (id UUID, user_id UUID, "
+                        "status TEXT, deleted_at TIMESTAMPTZ, paused_until TIMESTAMPTZ, expires_on DATE)"
+                    )
+                )
+                conn.execute(
+                    text("CREATE TABLE app.user_data_licence_holds (user_id UUID)")
+                )
+                conn.execute(
+                    text(
+                        "INSERT INTO app.user_data_licence_status (id,user_id,status) "
+                        "VALUES (:licence,:owner,'active')"
+                    ),
+                    {"licence": LICENCE, "owner": OWNER},
+                )
+                conn.execute(
+                    quotes_read.trading_calendar.insert(),
+                    [
+                        {"date": PIT_DAY + dt.timedelta(days=n), "is_open": True}
+                        for n in (-1, 0, 1)
+                    ],
+                )
+                conn.execute(
+                    quotes_read.securities.insert().values(
+                        code=PIT_CODE,
+                        type="stock",
+                        name="合成证券",
+                        exchange="SH",
+                    )
+                )
                 cache = _QuoteCache(conn)
 
                 class Clock(dt.datetime):
@@ -340,8 +417,11 @@ def quote_cache(pg_url, monkeypatch):
                         return cache.now.astimezone(tz)
 
                 monkeypatch.setattr(
-                    quotes_read, "dt",
-                    SimpleNamespace(datetime=Clock, time=dt.time, timedelta=dt.timedelta, UTC=dt.UTC),
+                    quotes_read,
+                    "dt",
+                    SimpleNamespace(
+                        datetime=Clock, time=dt.time, timedelta=dt.timedelta, UTC=dt.UTC
+                    ),
                 )
                 yield cache
         finally:
@@ -349,7 +429,27 @@ def quote_cache(pg_url, monkeypatch):
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
 
 
-def test_confirmed_same_day_close_replaces_expired_intraday_quote(quote_cache):
+@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-F1")
+@pytest.mark.parametrize("stale_threshold_s", [8000, 10**9])
+def test_confirmed_same_day_close_replaces_expired_intraday_quote(
+    quote_cache, stale_threshold_s
+):
+    tick = _at(14, 59, 45)
+    quote_cache.quote(tick)
+    quote_cache.close(_at(17, 10))
+
+    before = quote_cache.read(_at(17, 9, 59), stale_threshold_s=stale_threshold_s)
+    assert before.price == "11.0000" and before.data_status == DataStatus.FRESH
+    assert before.t == tick.isoformat() and before.formal_close_at is None
+
+    # At 17:10 the tick is only 7815 seconds old by wall clock.
+    after = quote_cache.read(_at(17, 10), stale_threshold_s=stale_threshold_s)
+    assert after.price == "13.0000" and after.data_status == DataStatus.FRESH
+    assert after.formal_close_at == _at(15, 0)
+    assert after.t == after.data_as_of == _at(15, 0).isoformat()
+
+
+def test_expired_intraday_quote_reports_daily_fallback(quote_cache):
     quote_cache.quote(_at(9, 15))
     quote_cache.close(_at(17, 10))
     before = quote_cache.read(_at(17, 9))
@@ -360,7 +460,9 @@ def test_confirmed_same_day_close_replaces_expired_intraday_quote(quote_cache):
     assert any("盘中行情已过期" in gap.message for gap in after.gaps if gap.message)
 
 
-def test_formal_same_day_close_skips_redundant_suspension_read(quote_cache, monkeypatch):
+def test_formal_same_day_close_skips_redundant_suspension_read(
+    quote_cache, monkeypatch
+):
     from unittest.mock import Mock
 
     quote_cache.close(_at(17, 10))
@@ -380,7 +482,9 @@ def test_revision_visibility_and_latest_empty_price(quote_cache):
     assert latest.price is None and latest.t == tick.isoformat()
 
 
-@pytest.mark.parametrize(("hour", "minute"), [(9, 15), (15, 5)], ids=["intraday", "after_close"])
+@pytest.mark.parametrize(
+    ("hour", "minute"), [(9, 15), (15, 5)], ids=["intraday", "after_close"]
+)
 def test_empty_daily_close_does_not_replace_valid_snapshot(quote_cache, hour, minute):
     tick = _at(hour, minute)
     quote_cache.quote(tick)
@@ -399,6 +503,11 @@ def test_late_previous_day_close_does_not_replace_a_stale_intraday_quote(quote_c
     late = quote_cache.read(_at(10, 0))
     assert late.price == "11.0000" and late.data_status == DataStatus.STALE
     assert late.t == late.data_as_of == tick.isoformat()
+    for threshold, status in ((8000, DataStatus.STALE), (10**9, DataStatus.FRESH)):
+        after = quote_cache.read(_at(17, 10), stale_threshold_s=threshold)
+        assert after.price == "11.0000" and after.data_status == status
+        assert after.t == after.data_as_of == tick.isoformat()
+        assert after.formal_close_at is None
 
 
 def test_later_trading_day_close_replaces_older_intraday_quote(quote_cache):
@@ -424,6 +533,11 @@ def test_existing_prior_close_does_not_override_later_stale_quote(quote_cache):
     stale = quote_cache.read(_at(10, 1))
     assert stale.price == "11.0000" and stale.t == tick.isoformat()
     assert stale.data_status == DataStatus.STALE and stale.gaps == []
+    for threshold, status in ((8000, DataStatus.STALE), (10**9, DataStatus.FRESH)):
+        after = quote_cache.read(_at(17, 10), stale_threshold_s=threshold)
+        assert after.price == "11.0000" and after.data_status == status
+        assert after.t == after.data_as_of == tick.isoformat()
+        assert after.formal_close_at is None
 
 
 @pytest.mark.parametrize("field", ["volume", "amount"])
@@ -447,18 +561,22 @@ def test_formal_close_does_not_backfill_null_measures_from_quote(quote_cache, fi
 def test_visible_candidates_remain_bound_to_owners_licence(quote_cache):
     foreign = uuid.UUID(int=9)
     quote_cache.quote(_at(9, 15))
-    quote_cache.quote(_at(9, 16), source_licence_id=foreign, price=Decimal("99"))
-    quote_cache.close(_at(17, 10), close=Decimal("99"), source_licence_id=foreign)
+    quote_cache.quote(_at(9, 16), source_licence_id=foreign, price=Decimal(99))
+    quote_cache.close(_at(17, 10), close=Decimal(99), source_licence_id=foreign)
     quote_cache.close(_at(17, 15), offset=-1)
     assert quote_cache.read(_at(17, 14)).price == "11.0000"
     assert quote_cache.read(_at(17, 15)).price == "11.0000"
-    assert quote_cache.read(owner=uuid.UUID(int=8)).data_status == DataStatus.UNAVAILABLE
+    assert (
+        quote_cache.read(owner=uuid.UUID(int=8)).data_status == DataStatus.UNAVAILABLE
+    )
 
 
 def test_same_bulk_endpoint_with_intraday_receipt_is_fresh(quote_cache):
     batch = uuid.uuid4()
     quote_cache.quote(
-        _at(10, 0), observed=_at(10, 0, 1), batch_id=batch,
+        _at(10, 0),
+        observed=_at(10, 0, 1),
+        batch_id=batch,
         payload={"endpoint": "mairui.ssjy_all"},
     )
     quote_cache.receipt(batch, _at(10, 0), _at(10, 0, 2))
@@ -467,11 +585,16 @@ def test_same_bulk_endpoint_with_intraday_receipt_is_fresh(quote_cache):
     assert item.gaps == [] and item.t == _at(10, 0).isoformat()
 
 
-def test_bulk_snapshot_uses_receipt_start_even_if_intraday_call_finishes_after_close(quote_cache):
+def test_bulk_snapshot_uses_receipt_start_even_if_intraday_call_finishes_after_close(
+    quote_cache,
+):
     batch = uuid.uuid4()
     mark = _at(15, 0)
     quote_cache.quote(
-        mark, observed=_at(15, 0, 1), batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+        mark,
+        observed=_at(15, 0, 1),
+        batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
     )
     quote_cache.receipt(batch, _at(14, 59, 59), _at(15, 0, 2))
     item = quote_cache.read(_at(15, 0, 3))
@@ -479,12 +602,17 @@ def test_bulk_snapshot_uses_receipt_start_even_if_intraday_call_finishes_after_c
 
 
 @pytest.mark.parametrize(
-    "invalid_receipt", ["other_batch", "other_licence", "future", "failed", "different_attempt"],
+    "invalid_receipt",
+    ["other_batch", "other_licence", "future", "failed", "different_attempt"],
 )
-def test_bulk_snapshot_ignores_receipts_without_same_batch_evidence(quote_cache, invalid_receipt):
+def test_bulk_snapshot_ignores_receipts_without_same_batch_evidence(
+    quote_cache, invalid_receipt
+):
     batch = uuid.uuid4()
     quote_cache.quote(
-        _at(10, 0), observed=_at(10, 0, 1), batch_id=batch,
+        _at(10, 0),
+        observed=_at(10, 0, 1),
+        batch_id=batch,
         payload={"endpoint": "mairui.ssjy_all"},
     )
     quote_cache.receipt(
@@ -504,10 +632,12 @@ def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, end
     mark = _at(15, 0) if endpoint == "mairui.ssjy_all" else _at(15, 1)
     receipt = mark + dt.timedelta(seconds=1)
     batch = uuid.uuid4()
-    quote_cache.quote(mark, observed=receipt, batch_id=batch, payload={"endpoint": endpoint})
+    quote_cache.quote(
+        mark, observed=receipt, batch_id=batch, payload={"endpoint": endpoint}
+    )
     if endpoint == "mairui.ssjy_all":
         quote_cache.receipt(batch, mark, receipt, requester="market.close")
-    quote_cache.close(receipt + dt.timedelta(seconds=1), offset=-1, close=Decimal("10"))
+    quote_cache.close(receipt + dt.timedelta(seconds=1), offset=-1, close=Decimal(10))
     quote_cache.close(_at(17, 10))
     snapshot = quote_cache.read(receipt + dt.timedelta(seconds=2))
     assert snapshot.price == "11.0000" and snapshot.data_status == DataStatus.STALE
@@ -515,7 +645,8 @@ def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, end
     label = "盘后报价／待日线终值" if endpoint == "mairui.ssjy_all" else "盘后快照"
     assert any(
         label in gap.message and mark.strftime("%Y-%m-%d %H:%M:%S") in gap.message
-        for gap in snapshot.gaps if gap.message
+        for gap in snapshot.gaps
+        if gap.message
     )
     official = quote_cache.read(_at(17, 10))
     assert official.price == "13.0000" and official.data_status == DataStatus.FRESH
@@ -541,7 +672,8 @@ def test_unconfirmed_suspension_does_not_hide_visible_snapshot(quote_cache, owne
     quote_cache.quote(_at(9, 45))
     quote_cache.close(
         _at(10, 2) if ownership == "future_fetch" else _at(10, 0),
-        close=None, is_suspended=True,
+        close=None,
+        is_suspended=True,
         source_licence_id=uuid.uuid4() if ownership == "foreign_licence" else LICENCE,
     )
     item = quote_cache.read(_at(10, 1))
@@ -562,26 +694,46 @@ def _write_verified_close(quote_cache, stamp):
     observed = stamp + dt.timedelta(seconds=1)
     finished = observed + dt.timedelta(seconds=1)
     quote_cache.quote(
-        stamp, observed=observed, batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+        stamp,
+        observed=observed,
+        batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
     )
     quote_cache.receipt(batch, stamp, finished, requester="market.close")
     return finished
 
 
-@pytest.mark.parametrize(("hour", "minute", "second"), [
-    (15, 5, 0), (15, 30, 27), (15, 59, 0), (21, 14, 7),
-])
+@pytest.mark.parametrize(
+    ("hour", "minute", "second"),
+    [
+        (15, 5, 0),
+        (15, 30, 27),
+        (15, 59, 0),
+        (21, 14, 7),
+    ],
+)
 def test_verified_closing_observation_has_distinct_same_day_semantics(
-    quote_cache, hour, minute, second,
+    quote_cache,
+    hour,
+    minute,
+    second,
 ):
     stamp = _at(hour, minute, second)
     done = _write_verified_close(quote_cache, stamp)
     item = quote_cache.read(done).model_dump(mode="json")
-    assert item.get("closing_snapshot_at") == item["t"] == item["data_as_of"] == stamp.isoformat()
+    assert (
+        item.get("closing_snapshot_at")
+        == item["t"]
+        == item["data_as_of"]
+        == stamp.isoformat()
+    )
     assert item["data_status"] == "stale"
     assert [gap["key"] for gap in item["gaps"]] == ["quotes.close_pending"]
     message = item["gaps"][0]["message"]
-    assert "盘后报价／待日线终值" in message and stamp.strftime("%Y-%m-%d %H:%M:%S") in message
+    assert (
+        "盘后报价／待日线终值" in message
+        and stamp.strftime("%Y-%m-%d %H:%M:%S") in message
+    )
 
 
 def test_formal_daily_close_replaces_verified_closing_observation(quote_cache):
@@ -597,9 +749,14 @@ def test_formal_daily_close_replaces_verified_closing_observation(quote_cache):
     assert official["gaps"] == []
 
 
-@pytest.mark.parametrize(("stamp_minute", "end_hour", "day_offset"), [(30, 8, 1), (0, 12, 2)])
+@pytest.mark.parametrize(
+    ("stamp_minute", "end_hour", "day_offset"), [(30, 8, 1), (0, 12, 2)]
+)
 def test_old_verified_closing_observation_is_stale_without_pending_semantics(
-    quote_cache, stamp_minute, end_hour, day_offset,
+    quote_cache,
+    stamp_minute,
+    end_hour,
+    day_offset,
 ):
     stamp = _at(15, stamp_minute, 27 if stamp_minute else 0)
     _write_verified_close(quote_cache, stamp)
@@ -609,14 +766,21 @@ def test_old_verified_closing_observation_is_stale_without_pending_semantics(
     assert all(gap["key"] != "quotes.close_pending" for gap in item["gaps"])
 
 
-@pytest.mark.parametrize("missing_evidence", ["unfinished", "failed", "http_error", "other_licence"])
-def test_unverified_bulk_receipt_retains_ordinary_stale_semantics(quote_cache, missing_evidence):
+@pytest.mark.parametrize(
+    "missing_evidence", ["unfinished", "failed", "http_error", "other_licence"]
+)
+def test_unverified_bulk_receipt_retains_ordinary_stale_semantics(
+    quote_cache, missing_evidence
+):
     stamp = _at(15, 30, 27)
     observed = stamp + dt.timedelta(seconds=1)
     finished = observed + dt.timedelta(seconds=1)
     batch = uuid.uuid4()
     quote_cache.quote(
-        stamp, observed=observed, batch_id=batch, payload={"endpoint": "mairui.ssjy_all"},
+        stamp,
+        observed=observed,
+        batch_id=batch,
+        payload={"endpoint": "mairui.ssjy_all"},
     )
     receipt = {
         "unfinished": {"status": "queued"},
@@ -625,8 +789,11 @@ def test_unverified_bulk_receipt_retains_ordinary_stale_semantics(quote_cache, m
         "other_licence": {"licence_id": uuid.uuid4()},
     }[missing_evidence]
     quote_cache.receipt(
-        batch, stamp, None if missing_evidence == "unfinished" else finished,
-        requester="market.close", **receipt,
+        batch,
+        stamp,
+        None if missing_evidence == "unfinished" else finished,
+        requester="market.close",
+        **receipt,
     )
     item = quote_cache.read(finished).model_dump(mode="json")
     assert item["price"] == "11.0000" and item["data_status"] == "stale"
@@ -635,4 +802,7 @@ def test_unverified_bulk_receipt_retains_ordinary_stale_semantics(quote_cache, m
 
     valid_stamp = stamp + dt.timedelta(minutes=1)
     verified = quote_cache.read(_write_verified_close(quote_cache, valid_stamp))
-    assert verified.model_dump(mode="json").get("closing_snapshot_at") == valid_stamp.isoformat()
+    assert (
+        verified.model_dump(mode="json").get("closing_snapshot_at")
+        == valid_stamp.isoformat()
+    )
