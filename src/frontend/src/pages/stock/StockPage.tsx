@@ -145,7 +145,10 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const client = useQueryClient();
   const query = client.getQueryCache().find({ queryKey: mk.quote(code), exact: true });
   const cleared = closeEvidenceCleared(client, query);
-  const closeTag = cleared ? null : quoteCloseTag(displayQuote?.data_status, displayQuote?.t, displayQuote?.data_as_of);
+  // 个股 HTTP 仅公开盘后快照证据。未匹配时保留 K5 的 15:00 回退规则。
+  const canLabelClose = !cleared && displayQuote?.price != null && displayQuote.price !== ''
+    && displayQuote.closing_snapshot_at !== displayQuote.t;
+  const closeTag = canLabelClose ? quoteCloseTag(displayQuote.data_status, displayQuote.t, displayQuote.data_as_of) : null;
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
   // v0.2.7：停牌不是上市状态，用 suspended 表示
   const suspended = profile.suspended === true;
@@ -155,8 +158,8 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const pd = profile.type === 'etf' ? 3 : 2;
   // 沿用服务端过期行情的量额说明。前端计龄过期时，仅有收盘标签才提示收盘回退。
   const staleByAge = displayQuote && 'quoteStaleByAge' in displayQuote && displayQuote.quoteStaleByAge === true;
-  const turnoverHint = !cleared && displayQuote?.data_status === 'stale' && (!staleByAge || closeTag !== null)
-    && displayQuote.price != null && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
+  const turnoverHint = canLabelClose && displayQuote.data_status === 'stale' && (!staleByAge || closeTag !== null)
+    && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
     ? '收盘价回退，无成交量/额' : '暂无数据';
   const stats: [string, React.ReactNode, string?][] = [
     ['今开', tb ? <span className={pctClass(preClose ? Number(tb.open) - Number(preClose) : 0)}>{fmtPrice(tb.open, profile.type)}</span> : '—'],

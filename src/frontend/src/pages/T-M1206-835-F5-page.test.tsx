@@ -7,9 +7,10 @@ import type { QuoteItem } from '../api/types';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { applyStreamEvent } from '../app/streamEvents';
+import { terminalQuoteDisplay } from '../features/terminal/terminalQuoteDisplay';
 import { mockLoginAs } from '../mocks/session';
 import { server } from '../mocks/server';
-import { clock, code, empty, frame, heartbeat, quote, serveQuotes, t } from '../test/f5Quote';
+import { clock, code, empty, frame, heartbeat, quote, serveQuotes, t, utc } from '../test/f5Quote';
 import { actOnQueryUpdate, waitForQueryCommit } from '../test/timing';
 import { StockPage } from './stock/StockPage';
 
@@ -18,8 +19,8 @@ vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div
 vi.mock('../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div /> }));
 
 const key = mk.quote(code);
-async function openStock(initial: QuoteItem) {
-  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(clock) });
+async function openStock(initial: QuoteItem, wallClock = clock) {
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(wallClock) });
   mockLoginAs('demo_user');
   const profile: SecurityProfile = {
     security_code: code, name: quote.name, type: 'stock', exchange: 'SH',
@@ -209,4 +210,76 @@ it('F5 fix1 原本无证据键的收盘价经次日上午心跳计龄后仍显�
   expect(read().data_status).toBe('stale');
   expect(read().t).toBe(t);
   expect(within(head).getByTestId('quote-stale-tag')).toHaveTextContent('收盘价·11-02');
+});
+
+it.each([
+  ['当日盘后', clock, 'closed', t, true],
+  ['次日盘前', '2026-11-03T08:20:00+08:00', 'pre_open', utc, false],
+] as const)('F5 条二 %s，个股与聚合均不为同原串快照贴收盘签', async (_, now, session, stamp, pending) => {
+  const item = { ...quote, price: '10.00', t: stamp, data_as_of: stamp, closing_snapshot_at: stamp, volume: null, amount: null };
+  const { head } = await openStock(item, now);
+  const aggregate = terminalQuoteDisplay({ quote: item, data_status: item.data_status }, { now, session, tradeDate: now.slice(0, 10) });
+  expect(aggregate.pendingClose).toBe(pending);
+  expect(aggregate.closeTag).toBeNull();
+  expect(within(head).queryByTestId('quote-stale-tag')?.textContent ?? null).toBe(aggregate.closeTag);
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^10\.00$/);
+  expect(head.querySelector('.sh-quote > .muted.small.mono')).toHaveTextContent('2026-11-02 15:00');
+  for (const label of ['成交量', '成交额']) {
+    const stat = within(head).getByText(label, { selector: 'label' }).parentElement!;
+    expect(within(stat).getByRole('button')).toHaveAccessibleDescription('暂无数据');
+  }
+});
+
+it.each([
+  ['坏串', t, { closing_snapshot_at: '坏时点' }, '11-02'],
+  ['东八区报价、UTC 证据', t, { closing_snapshot_at: utc }, '11-02'],
+  ['UTC 报价、东八区证据', utc, { closing_snapshot_at: t }, '11-02'],
+  ['K5 无证据键', '2026-10-30T15:00:00+08:00', {}, '10-30'],
+] as const)('F5 条二 %s，证据未匹配时保留个股 K5 回退', async (_, stamp, evidence, date) => {
+  const item = { ...quote, price: '10.00', t: stamp, data_as_of: stamp, ...evidence };
+  const { head } = await openStock(item);
+  const freshness = { now: clock, session: 'closed', tradeDate: '2026-11-02' };
+  const row = { quote: item, data_status: item.data_status };
+  expect(terminalQuoteDisplay(row, freshness).pendingClose).toBe(false);
+  expect(terminalQuoteDisplay(row, freshness).closeTag).toBeNull();
+  // 同一输入缺正式行证据时两端有已知差异。正式日线在聚合中另带 formal_close_at。
+  const formal = terminalQuoteDisplay({ ...row, quote: { ...item, formal_close_at: stamp } }, freshness);
+  expect(formal.closeTag).toBe(`收盘价·${date}`);
+  expect(within(head).getByTestId('quote-stale-tag').textContent).toBe(formal.closeTag);
+});
+
+it('F5 条二 15:00 空价、空 gaps 时个股与聚合空行情均无收盘签', async () => {
+  const item = { ...quote, price: null };
+  const { head } = await openStock(item);
+  const aggregate = terminalQuoteDisplay({ quote: null, data_status: item.data_status }, { now: clock });
+  expect(aggregate.closeTag).toBeNull();
+  expect(head.querySelector('.q-price')).toHaveTextContent(/^—$/);
+  expect(within(head).queryByTestId('quote-stale-tag')?.textContent ?? null).toBe(aggregate.closeTag);
+});
+
+it('F5 条二 15:00 快照经同 t 等值 SSE 重放和迟到 304 后仍无收盘签', async () => {
+  const initial = { ...quote, closing_snapshot_at: t };
+  const { head, client, read } = await openStock(initial);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = vi.fn();
+  server.use(http.get('/api/v1/quotes', async ({ request }) => {
+    entered(request.headers.get('If-None-Match'));
+    await gate;
+    return new HttpResponse(null, { status: 304 });
+  }));
+  const pending = client.refetchQueries({ queryKey: key, exact: true }, { throwOnError: true });
+  const expectReplay = () => {
+    expect(read()).toStrictEqual({ ...initial, name: '虚构证券新名' });
+    expect(within(head).queryByTestId('quote-stale-tag')).toBeNull();
+  };
+  try {
+    await waitFor(() => expect(entered).toHaveBeenCalledWith('"f5-1"'));
+    await actOnQueryUpdate(() => frame(client, { price: '10' }));
+    expectReplay();
+  } finally {
+    release();
+    await actOnQueryUpdate(() => pending);
+  }
+  expectReplay();
 });
