@@ -32,7 +32,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
-from sqlalchemy.exc import DBAPIError, NoResultFound, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, NoResultFound, SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
 from app.config import get_settings
@@ -816,7 +816,7 @@ def release_due_schedule_reasons(
     ).all()
     if at is None:
         at = database_now(conn)
-    cooling_signals = {r.signal_id for r in rows if getattr(r, "code", None) == "COOLING_OFF"}
+    cooling_signals = {r.signal_id for r in rows if r._mapping["code"] == "COOLING_OFF"}
     cooling_at = (
         max(
             at,
@@ -837,7 +837,7 @@ def release_due_schedule_reasons(
             # Older active reasons may have saved only the first matching deadline.
             _refresh_cooling_deadline(conn, reason, cooling[reason.signal_id])
             continue
-        checked_at = cooling_at if getattr(reason, "code", None) == "COOLING_OFF" else at
+        checked_at = cooling_at if reason._mapping["code"] == "COOLING_OFF" else at
         if _release_due_reason(conn, reason, candidate_by_id.get(reason.signal_id), checked_at):
             released.append(reason.id)
     return released
@@ -1721,7 +1721,7 @@ def post_close_for_user(
                 rows = produce(instance)
             except ScopeUnstableError:
                 raise
-            except (AppError, ValueError, NoResultFound) as exc:
+            except (AppError, ValueError, NoResultFound, MultipleResultsFound) as exc:
                 batch.append((instance.id, exc))
                 scope.bindings.append((type(exc), str(exc)))
                 continue

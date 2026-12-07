@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Row, insert, select
 
 from app.config import Settings, get_settings
 from app.db.tables.market import securities, trading_calendar
+from app.db.tables.realtime import signal_events
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import candidate_signals
 from app.marketdata.daily_snapshot import DailySource
@@ -422,6 +423,12 @@ def conclusion(
             settings=settings,
             origin_signal_event_id=origin_signal_event_id,
         )
+        if origin_signal_event_id is not None:
+            scope.include(
+                conn,
+                signal_events,
+                select(signal_events).where(signal_events.c.id == origin_signal_event_id),
+            )
         candidate_inputs_scope(conn, scope, owner, [(instance.id, prepared.row.signal)])
         scope.bindings.append(prepared)
         return prepared, scope

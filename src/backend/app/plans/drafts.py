@@ -53,6 +53,8 @@ def _draft_input_scope(
         draft = own(conn, owner, identifier)
         selected = draft.signal_ids
         codes.add(draft.security_code)
+        if draft.market_rule_version_id is not None:
+            scope.keys.setdefault(market_rule_versions, set()).add((draft.market_rule_version_id,))
         scope.bindings.append((draft.signal_ids, draft.status, draft.snapshot_id))
         snap = conn.execute(
             select(data_snapshots.c["items"], data_snapshots.c.hash).where(
