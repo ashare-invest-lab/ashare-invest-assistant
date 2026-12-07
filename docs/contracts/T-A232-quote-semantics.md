@@ -33,6 +33,16 @@ RT-03 验收（按入口）：
 - 本人日线快照由 `daily_snapshot.py:build_owned_snapshot` 构建，仅对快照日当日行要求 `fetched_at` 落在快照日北京时间 [17:10, 17:30]。历史行的入选时点条件是 `fetched_at` 不晚于快照日 `as_of`（17:30），`is_final` 仍按行自身交易日北京时间 17:10 判定。见 [日线快照契约 §10 J14](daily-snapshot-from-bars.md)。
 - 厂商仅称预计 17:10 完成，实际每日完成时刻未实测，门槛仍按本仓契约执行。见 [麦蕊沪深历史分时交易](https://www.mairuiapi.com/hsdata)与[麦蕊指数历史分时交易](https://www.mairuiapi.com/hszsdata)。
 
+#### `formal_close_at` 逐入口验收（T-M1206-RT-03-ADJ）
+
+下表为待验收预期。时点均为北京时间，17:10 边界场景沿用 RT-03，当日正式日线自 17:10:00 可见，门槛前选中实时行。回落场景须选中较早交易日可见的正式日线。正式收盘键须按主契约 §1 以 `+08:00` 格式输出，并与同一行情的 `t` 相等；无更早建议时三者（键、`t`、行级 `data_as_of`）相同，有更早建议时行级 `data_as_of` 取较早者，该场景须单独验收。
+
+| 入口 | 17:09:59 | 17:10:00 与 17:10:01 | 闭市与周末回落 | 盘中实时行 | 无合格行情 | 用例 |
+|---|---|---|---|---|---|---|
+| `GET /terminal` 的 `rows[].quote` | 无键 | 有键且等于 `quote.t` | 有键且等于回落行的 `quote.t`，新鲜度看行级 `data_status` | 无键 | `quote=null`，无键 | 17:10 边界沿用 RT-03 的 `test_rt03_terminal_1710`（工作树中未找到定义，未验证）。其他场景新增，待测试席 |
+| `GET /today` 的 `focus.items[].quote` | 无键 | 有键且等于 `quote.t` | 有键且等于回落行的 `quote.t`，新鲜度看行级 `data_status` | 无键 | `quote=null`，无键 | 新增，待测试席 |
+| `GET /quotes` 的 `items[]` | 无键 | 即使采用正式收盘且 `t` 为 15:00，仍无键 | 无键 | 无键 | 行情字段可为 `null`，项级无 `quote` 容器且无该键 | 新增，待测试席 |
+
 ### 2.2 `change_pct` 与价格小数位
 
 - 类型仍为 `string(decimal)`。`quotes_read.py:read_quotes` 的实时分支使用 `change_pct_text`，日线分支先用 `daily_change_pct` 计算 `(close - pre_close) / pre_close * 100`，再调用相同的格式化函数。两函数见 `marketdata/change_pct.py`，有效百分数用 `ROUND_HALF_UP` 保留最多四位小数，短小数可保留原精度，例如 `"1.386"`。前收缺失或非正时日线涨跌幅为 `null`。
@@ -52,13 +62,17 @@ RT-03 验收（按入口）：
 - `marketdata/realtime_publish.py:build_quote_data` 按 API 契约 §8 逐项检查 `t` 格式及发布截止。投影允许时点合格的回落项和旧 stale 项同帧，生产路径 `publish_committed_batch` 的输入来自已提交的实时快照。帧形状沿用 §8。
 - 帧级 `data_as_of` 按 UTC 瞬时取已纳入项中最早的 `t` 字符串，同瞬时取输入第一项。客户端按项级 `t`、#387 时段表和 `stale_threshold_s` 计龄，见 `streamEvents.ts:updateQuoteRows` 与 `quoteDisplay.ts:withQuoteFreshness`。
 - `marketdata/realtime_publish.py:publish_quote` 现行仅在 transport 写出新帧时返回 `True`。无合格项、发布失败或 `notify/transport.py:publish` 去重返回空串时，均返回 `False`。
+- **R1（T-M1206-RT-03-ADJ）**　17:10 是 REST 日线终值的资格门槛（见 §1.1），到达该时点本身不触发自动 `quote` 终值帧（SSE 不负责 17:10 终值帧，终值以 REST 为准），仓库内也未找到专为该时点发布行情终值帧的定时任务（调度全量未验证）。例行日线收盘批写入并提交后，可发 `data_status(dataset=daily_bars)`（`fresh` 或 `partial`，`data_as_of` 为批次采集时点），让 `/terminal`、`/today` 重读。发帧要求采集时点晚于 15:00，可能早于 17:10，重读以当时可见的 REST 行情为准。正常调度下的先后待 ADJ-04 核实。
+- **R2（T-M1206-RT-03-ADJ）**　实时采集实际写入并提交后才尝试发布新 `quote`。午休、闭市、周末及节假日无周期性或补发的新 `quote`，交易日北京时间 15:05（含）至 17:00（不含）的收盘观察批可发布，也可独立去重发送 `data_status(dataset=quotes, data_status=stale)`，无需以 `publish_quote` 返回值为门。客户端沿用本节的过期判定和主契约 §8 的续传与 `reset` 重读规则。
 
 ## 3. 实现与后续
 
 - 后端已按 §2.2、§2.3、§2.5 实现日线涨跌幅四舍五入、项级 `data_as_of=t` 和新帧发布返回值。正式日线可见门槛见 §2.1。
 - 前端已按 SSE 项级 `t` 计龄，展示位数由前端自定。SSE 接收的小数秒精度仍待另单收紧，见 API 契约 §8。
+- T-M1206-RT-03-ADJ／ADJ-04（后端）：核实正常调度下 `data_status(daily_bars)` 与 17:10 的先后（未验证）。R1 兜底（后端补发或前端过 17:10 只读一次）暂缓，待取得证据。
 
 ## 4. 未验证清单
 
 - 厂商所称 17:10 为预计完成时刻，本仓未实测实际每日完成时刻。
 - 上游量额单位待 T003 核实，本文件不据此关闭 §5.1 `Bar` 的待办。
+- T-M1206-RT-03-ADJ／ADJ-04：正常调度的 `data_status(daily_bars)` 能否早于 17:10、页面重读时终值是否可见，均未验证。R1 兜底（后端补发或前端过 17:10 只读一次）暂缓待证据。
