@@ -309,19 +309,17 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
       { scenario: 'JSON 数字', value: 0 },
     ])('收到 $scenario 时三处缓存均保留原报价', ({ value }) => expectRejectedField(value));
 
-    it.fails('收到 JSON null 时三处缓存应用同项有效字段，null 不当 0 或空串', () => {
+    it.fails('收到 JSON null 时三处缓存清空该字段并更新其余字段和时点', () => {
       const client = new QueryClient();
       seedQuoteCaches(client, [earlier]);
-      const update = { price: earlier.price, change_pct: '-1.25', amount: '6789.50', t: earlier.t };
-      const { [field]: discarded, ...expected } = update;
+      const expected = { price: earlier.price, change_pct: '-1.25', amount: '6789.50', t: earlier.t, [field]: null };
 
-      applyQuoteFrame(client, [{ ...earlier, ...update, [field]: null }]);
+      applyQuoteFrame(client, [{ ...earlier, ...expected }]);
 
       for (const quote of cachedQuotes(client, 0, earlier.security_code)) {
         expect.soft(quote).toMatchObject(expected);
-        const value = String(quote?.[field]);
-        expect.soft(value).not.toBe('');
-        expect.soft(value).not.toMatch(/^-?0(?:\.0+)?$/);
+        expect.soft(quote).toHaveProperty(field);
+        expect.soft(quote?.[field]).toBeNull();
       }
     });
   });
