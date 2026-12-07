@@ -207,7 +207,9 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 
 ### 5.3 成交额
 
-`turnover_total` 只累加同一观察批次中 trading 成员的 `amount`，单位元，Decimal 字符串。任一 trading 成员 `amount=null` 时返回 `null` 并记 `market.turnover_total/no_source`，不把已观测样本外推为全市场合计。盘中 `batch_id=NULL` 的行不参与聚合，真实合计为 `"0"` 时保留字符串零。
+`turnover_total` 只累加同一观察批次中 trading 成员的 `amount`，单位元，Decimal 字符串。任一 trading 成员 `amount=null` 时返回 `null` 并记 `market.turnover_total/no_source`，不把已观测样本外推为全市场合计。盘中 `batch_id=NULL` 的行不参与聚合。真实合计为零时返回非 null 的 Decimal 固定点字符串，与 `_text` 一致，按 `format(value, "f")` 保留累加结果的 scale，不统一补零或去尾零；字面可为 `"0"`、`"0.0000"` 等形式。消费方按 decimal 数值解析，不依赖某一零字符串字面量；零与缺失仍分别以非 null 字符串和 `null` 区分。
+
+2026-12-07 在已有 `aia-test-pg`（`127.0.0.1:55432`）上只读字面量 `SELECT`，未读表、未读 `.env`；psycopg 3.3.6 与 SQLAlchemy 2.1.10+psycopg 结果一致：`0::numeric(20,4)` 读回 `Decimal('0.0000')`（exponent=-4），经 `_text` 得 `"0.0000"`；`1.5::numeric(20,4)` 得 `"1.5000"`；无精度的 `0::numeric` 读回 `Decimal('0')`，经 `_text` 得 `"0"`。盘中 payload、夹具及 `_tally` 累加路径的 scale 分布仍未逐入口穷举，因此不据此声称生产金额一定为四位。
 
 ## 6. data_status、data_as_of 和 gaps
 

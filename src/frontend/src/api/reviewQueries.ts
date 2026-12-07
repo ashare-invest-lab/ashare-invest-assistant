@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import { useCallback, useRef } from 'react';
 import { ApiError, apiGet, apiPost, newIdempotencyKey } from './client';
 import type { ReviewCreate, ReviewDetail, ReviewSummary, ReviewVersion, ReviewVersionCreate } from './types';
 import { useCursorPages } from '../lib/cursorPaging';
@@ -38,7 +38,8 @@ function useReviewIdemMutation<B, R>(post: (body: B, idempotencyKey: string) => 
   const client = useQueryClient();
   const key = useRef(newIdempotencyKey());
   const lastBody = useRef<string | null>(null);
-  return useMutation({
+  const inFlight = useRef<Promise<R> | null>(null);
+  const mutation = useMutation({
     mutationFn: (body: B) => {
       const text = JSON.stringify(body);
       if (lastBody.current !== null && lastBody.current !== text) key.current = newIdempotencyKey();
@@ -56,7 +57,20 @@ function useReviewIdemMutation<B, R>(post: (body: B, idempotencyKey: string) => 
         lastBody.current = null;
       }
     },
+    // Hook-level callbacks still run when reset or unmount detaches the observer.
+    onSettled: () => { inFlight.current = null; },
   });
+  const { mutateAsync: start } = mutation;
+  const mutateAsync = useCallback<typeof start>((...args) => {
+    if (!inFlight.current) inFlight.current = start(...args);
+    return inFlight.current;
+  }, [start]);
+  const mutate = useCallback<typeof mutation.mutate>((...args) => {
+    if (inFlight.current) return;
+    // Match TanStack's void mutate API: errors reach mutation state and callbacks.
+    void mutateAsync(...args).catch(() => undefined);
+  }, [mutateAsync]);
+  return { ...mutation, mutate, mutateAsync };
 }
 
 export const useCreateReview = () => useReviewIdemMutation<ReviewCreate, ReviewDetail>((body, idempotencyKey) =>
