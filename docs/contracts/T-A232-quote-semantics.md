@@ -14,14 +14,16 @@ RT-04：见 PR #405 docs/contracts/T-A233-*（合入后生效）。
 
 - 北京时间 15:00 是市场收盘、收盘后展示计龄及日线回落项级 `t` 的参照。正式日线须满足 `fetched_at` 不早于该行交易日北京 17:10 且 `fetched_at <= as_of`。当前交易日的正式日线自 17:10 起才有资格读出。出处为 `marketdata/quotes_read.py:_daily_closes` 与 `marketdata/daily_finality.py:final_daily_bar_clause`。
 - `stale_threshold_s` 由 `config/realtime.yaml` 配置，当前默认取两倍报价间隔（2 × 15 秒），见 T-A230。该值用于行情计龄。§7.3、§8 的降级轮询下限仍为每次至少 15 秒并带 `If-None-Match`，适用于 `/terminal`、`/today`。
-- `GET /quotes` 的 `read_quotes` 用同一查询时点读取实时与日线。`GET /terminal` 的聚合报价调用该读口，`GET /market/overview` 的正式收盘也受 17:10 与查询时点约束。SSE 新发布使用发布钟筛选已提交实时批及项级 `t`，`GET /stream` 续传库存原值，见 API 契约 §8。
+- **共用读口**。`GET /quotes` 的 `read_quotes` 用同一查询时点读取实时与日线。`GET /terminal` 的聚合行情调用该读口，`GET /today` 的关注行情沿用终端聚合结果。
+- **独立选批**。`GET /market/overview` 独立选择市场行情批次，其正式收盘数据同样受 17:10 门槛与查询时点约束。
+- **独立发布**。`GET /stream` 的新 SSE 行情由发布方按发布钟筛选已提交实时批及项级 `t`，续传库存原值，见 API 契约 §8。
 - 实时快照合查（`quotes_read._realtime_snapshots`，多证券一次读取）每代码取最新行：同一 `(code, ts)` 先取最高 `revision`，再按 `(ts, revision, fetched_at)` 降序取一整行，价量时点同行，不按整次请求只选一个批次；后到的旧 `ts` 不覆盖新 `ts`，不以 `fetched_at` 优先。PIT 双截止（`ts`/`fetched_at`）及未来 `fetched_at` 不可见维持既有。出处：`reports/G-FIX-1128d-后端.md` §r3（裁定（G-FIX-1128d-r3））。
 
 RT-03 验收（按入口）：
 
 - `GET /quotes`：覆盖 15:00 前后、17:10 前后、午休、闭市和未来 `fetched_at`，断言盘中回退、stale 判定、`t`/`data_as_of` 及无新增错误码。
 - `GET /terminal`：断言行级行情沿用同一 `query_as_of`，SSE 断线后按至少 15 秒并带 `If-None-Match` 轮询，不能把旧盘中行当收盘。
-- `GET /market/overview`：断言 17:10 前不读正式日线收口，17:10 后只读单一可见交易日批次，跨日不拼接。
+- `GET /market/overview`：断言 17:10 前不读当日正式日线批次。选取正式日线批次时只读单一可见交易日批次，跨日不拼接。
 - `GET /stream`：断言 `quote` 帧按项级 `t` 判 stale，帧级 `data_as_of` 取最早可信 `t`，断线降级不改变帧字段或错误码。
 
 ## 2. 五项裁定
@@ -29,7 +31,8 @@ RT-03 验收（按入口）：
 ### 2.1 市场收盘与日线终值
 
 - 北京时间 15:00 是市场收盘时点，用于日线回落的项级 `t` 与收盘后展示计龄。出处为 `src/backend/app/marketdata/quotes_read.py:read_quotes` 与前端 `lib/quoteDisplay.ts:referenceTime`。
-- HTTP 正式日线要求 `fetched_at` 不早于行自身交易日北京时间 17:10，且不晚于查询 `as_of`。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:final_daily_bar_clause` 及 `aggregates/market_overview.py`。`quotes_read.py:_fresh_close_day` 在开市日 17:10 前不认定当日 fresh 收盘日。
+- HTTP 正式日线以北京时间 17:10 为资格门槛。`fetched_at` 须不早于该行交易日 17:10，且不晚于查询 `as_of`。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:final_daily_bar_clause` 及 `aggregates/market_overview.py`。
+- 共用个股读口当前在每码选取最近合格正式行前要求 OHLC 非空。`pre_close` 缺失、非有限或小于等于零时，`change_pct=null`，正式行仍可采用。选中行的 `close` 非有限时，涨跌幅也为 `null`。出处为 `quotes_read.py:_daily_closes`、`read_quotes` 与 `change_pct.py:daily_change_pct`。REV-850 A4 所述「每码选行前排除非有限 `close`，因而可回落到较早的合格正式行」尚未在本基线实现，选行查询没有 A4 所述的 `close < Infinity` 比较。
 - 本人日线快照由 `daily_snapshot.py:build_owned_snapshot` 构建，仅对快照日当日行要求 `fetched_at` 落在快照日北京时间 [17:10, 17:30]。历史行的入选时点条件是 `fetched_at` 不晚于快照日 `as_of`（17:30），`is_final` 仍按行自身交易日北京时间 17:10 判定。见 [日线快照契约 §10 J14](daily-snapshot-from-bars.md)。
 - 厂商仅称预计 17:10 完成，实际每日完成时刻未实测，门槛仍按本仓契约执行。见 [麦蕊沪深历史分时交易](https://www.mairuiapi.com/hsdata)与[麦蕊指数历史分时交易](https://www.mairuiapi.com/hszsdata)。
 
@@ -42,6 +45,23 @@ RT-03 验收（按入口）：
 | `GET /terminal` 的 `rows[].quote` | 无键 | 有键且等于 `quote.t` | 有键且等于回落行的 `quote.t`，新鲜度看行级 `data_status` | 无键 | `quote=null`，无键 | 17:10 边界沿用 RT-03 的 `test_rt03_terminal_1710`（工作树中未找到定义，未验证）。其他场景新增，待测试席 |
 | `GET /today` 的 `focus.items[].quote` | 无键 | 有键且等于 `quote.t` | 有键且等于回落行的 `quote.t`，新鲜度看行级 `data_status` | 无键 | `quote=null`，无键 | 新增，待测试席 |
 | `GET /quotes` 的 `items[]` | 无键 | 即使采用正式收盘且 `t` 为 15:00，仍无键 | 无键 | 无键 | 行情字段可为 `null`，项级无 `quote` 容器且无该键 | 新增，待测试席 |
+
+**`closing_snapshot_at` 逐入口验收**
+
+对实际采用的实时行，快照的 `ts` 和 `fetched_at` 均须在查询时点可见。证据要求快照来自批量取价端点，有本人同许可、同批次的成功批量回执，且回执在查询时点已完成。回执请求与快照观察时点须属同一北京时间日期，快照取回时点须落在请求至完成的区间，含两端。匹配回执的请求方为 `market.close`，或请求时点达到北京时间 15:00，即归为盘后快照。证据键还要求实际观察时点达到该日北京时间 15:00，值取该快照的实际观察时点。无匹配回执时，观察晚于 15:00 的快照可产生盘后 gap，证据键仍省略。当前时钟过 15:00 不会给旧盘中行情补签。
+
+`closing_snapshot_at` 证明对应的盘后观察。`formal_close_at` 由可见且满足其交易日北京时间 17:10 终值门槛的正式日线给出。消费端须检查本项价格可用、`t` 可解析，并对照同项原串。禁止跨项、跨响应或跨入口借证，也不得仅凭 gap、等值异写的时点或北京时间 15:00 推定任一证明。下表为待验收断言。
+
+| 入口 | 采用匹配回执的盘后快照（观察时点为北京时间 15:00 或 15:12） | 无匹配回执、观察早于 15:00 或无合格行情 | 采用正式日线 |
+|---|---|---|---|
+| `GET /quotes` 的 `items[]` | 有 `closing_snapshot_at`，与同项 `t` 原串相等，值为实际观察时点（15:00 或更晚，如 15:12）。省略 `formal_close_at` | 省略两证据键，无匹配回执时可有盘后 gap | 省略两证据键，`t` 取日线交易日北京时间 15:00 |
+| `GET /terminal` 的 `rows[].quote` | 非空行情有 `closing_snapshot_at`，与 `quote.t` 原串相等，值为实际观察时点（15:00 或更晚，如 15:12）。省略 `formal_close_at` | 省略两证据键，无行情时 `quote=null` | 省略 `closing_snapshot_at`，`formal_close_at` 为日线交易日北京时间 15:00 |
+| `GET /today` 的 `focus.items[].quote` | 同终端行 | 同终端行 | 同终端行 |
+| `GET /stream` 的 `quote` 帧 | 出帧时省略两证据键 | 出帧时省略两证据键 | 出帧时省略两证据键 |
+
+REST 的省略场景须断言键缺席。消费端分别覆盖同项原串相同、同一瞬时但原串不同、证据缺席三种情况。只有同项原串相同才可用相应证据。可见性另覆盖快照 `ts`、`fetched_at` 或回执完成时点晚于查询时点的场景。
+
+`/quotes` 的 `t` 由 `.isoformat()` 生成，证据键由模型序列化 datetime。聚合将 `t` 解析为 datetime 后随模型重新序列化。所有子秒及偏移写法下证据键与 `t` 是否逐字相等，以及上表逐入口的运行验收，均未验证。
 
 ### 2.2 `change_pct` 与价格小数位
 
