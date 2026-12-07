@@ -73,17 +73,23 @@ describe('T-M1206-TEST-835r4 独立复验', () => {
     for (const rows of s.aggregate()) expect(rows[0].quote?.price).toBe('13.00');
   });
 
-  it('五分钟边界等号可写，原串保留并按毫秒进行既有比较', () => {
+  it('五分钟边界等号可写，保留原串并拒绝同毫秒内更早的报价', () => {
     const s = scenario();
-    const subMs = '2026-12-06T10:35:09.999999+08:00';
-    const sameMs = '2026-12-06T10:35:09.999001+08:00';
-    s.send([{ ...item, t: subMs }], subMs);
-    expect(s.individual().t).toBe(subMs);
-    expect(quoteTime(subMs)).toBe(quoteTime(sameMs));
-    s.send([{ ...item, t: sameMs, price: '13.00' }], sameMs);
-    expect(s.individual()).toMatchObject({ t: sameMs, price: '13.00' });
-    s.send([{ ...item, t: limit }], limit);
-    expect(s.individual()).toMatchObject({ t: limit, data_as_of: limit });
+    const newer = '2026-12-06T10:35:09.999999+08:00';
+    const older = '2026-12-06T10:35:09.999001+08:00';
+    s.send([{ ...item, t: newer }], newer);
+    expect(s.individual()).toMatchObject({ t: newer, price: '12.34', data_as_of: newer });
+    expect(quoteTime(newer)).toBe(quoteTime(older));
+    s.send([{ ...item, t: older, price: '13.00' }], older);
+    expect(s.individual()).toMatchObject({ t: newer, price: '12.34', data_as_of: newer });
+    for (const rows of s.aggregate()) {
+      expect(rows[0]).toMatchObject({ quote: { t: newer, price: '12.34' }, data_as_of: newer });
+    }
+    s.send([{ ...item, t: limit, price: '14.00' }], limit);
+    expect(s.individual()).toMatchObject({ t: limit, price: '14.00', data_as_of: limit });
+    for (const rows of s.aggregate()) {
+      expect(rows[0]).toMatchObject({ quote: { t: limit, price: '14.00' }, data_as_of: limit });
+    }
   });
 
   it('同一接收事件只取一次时钟，项与帧使用同一个未来边界', () => {
@@ -158,12 +164,14 @@ describe('T-M1206-TEST-835r4 独立复验', () => {
     expect(carried).toEqual([[undefined, undefined], [undefined, undefined], [undefined, undefined]]);
   });
 
-  it('时点与价量完全相同，只更新聚合截至时保留原收盘证据', () => {
+  it('本码时点与价量相同，邻码拉早帧截至时保留本行截至和原收盘证据', () => {
     const s = scenario(now, true);
+    const quote = { t: now, price: '10.00', change_pct: '1.25', amount: '6789', closing_snapshot_at: now, formal_close_at: now };
     s.send([{ ...item, price: '10.00' }, { ...peer, t: prior }], prior);
-    for (const rows of s.aggregate()) expect(rows[0]).toMatchObject({
-      data_as_of: prior, quote: { t: now, closing_snapshot_at: now, formal_close_at: now },
-    });
-    expect(s.individual()).toMatchObject({ t: now, closing_snapshot_at: now, formal_close_at: now });
+    for (const rows of s.aggregate()) {
+      expect(rows[0].data_as_of).toBe(now);
+      expect(rows[0].quote).toEqual(quote);
+    }
+    expect(s.individual()).toMatchObject({ ...quote, data_as_of: now });
   });
 });
