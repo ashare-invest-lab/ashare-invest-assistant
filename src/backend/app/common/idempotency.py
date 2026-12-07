@@ -42,7 +42,14 @@ def _k(user_id: object, scope: str, key: str) -> str:
 
 def body_hash(payload: object) -> str:
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    try:
+        encoded = raw.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AppError(
+            ErrorCode.VALIDATION_ERROR,
+            details={"fields": [{"field": "body", "issue": "string_unicode"}]},
+        ) from None
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def run(
