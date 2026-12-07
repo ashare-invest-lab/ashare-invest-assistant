@@ -16,6 +16,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { recordStreamQuoteChange } from '../api/marketQueries';
 import { carryStreamEvidence } from '../lib/individualQuote';
 import { isQuoteDecimal } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
@@ -228,17 +229,20 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
-        if (!qc.getQueryData(key)) continue;
+        const query = qc.getQueryCache().find({ queryKey: key, exact: true });
+        if (!query?.state.data) continue;
         qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          // 有编号的等值重放沿用原报价组；无编号投影仍按时点原串匹配证据。
-          const replay = (e.id !== null || old.t === patch.t) && sameQuote(old, patch);
+          const replay = sameQuote(old, patch);
           // 只有传输入口持有续传序列，无号帧不能作为同刻更正。
           if (revisions && e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
           accepted.add(code);
-          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: replay ? old.t : patch.t };
-          const removed = !replay && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
-          if (!replay) {
+          if (!replay && (revisions || e.id !== null)) recordStreamQuoteChange(query);
+          // 无号直接投影遇到时点原串变更时，换整组并清证。传输重发沿用原组。
+          const clearEvidence = !replay || (!revisions && e.id === null && old.t !== patch.t);
+          const next = { ...old, ...(clearEvidence ? patch : { name: patch.name }), data_as_of: clearEvidence ? patch.t : old.t };
+          const removed = clearEvidence && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
+          if (clearEvidence) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
             const { gaps } = next;

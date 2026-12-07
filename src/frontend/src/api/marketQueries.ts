@@ -5,7 +5,7 @@ import { useCursorPages } from '../lib/cursorPaging';
 import { isTrustedEventTime } from '../app/streamEventTime';
 import { closeEvidenceCleared, forgetClearedEvidence, hasLicenceGap, markNextQuoteWrite } from '../lib/individualQuote';
 import { compareNotificationTime } from '../lib/notifications';
-import { quoteDecimalsEqual } from '../lib/quoteDecimal';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { zonedQuoteTime } from '../lib/quoteDisplay';
 import { cachedQuoteWins, hasCloseEvidence, sameQuote, sameQuoteTime } from '../lib/quoteIdentity';
 import { CODE_RE } from '../lib/securityCode';
@@ -52,7 +52,7 @@ function isEmptyMarketQuote(item: QuoteItem) {
 }
 
 function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null,
-  read?: Pick<QuoteRequest, 'revalidated' | 'before'>, cleared = false,
+  read?: QuoteRequest, cleared = false,
 ) {
   const revalidated = read?.revalidated === true;
   if (current && hasLicenceGap(current)) {
@@ -67,7 +67,12 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   if (!current || !incoming) return incoming;
   if (hasLicenceGap(incoming)) return incoming;
   if (revalidated && isEmptyMarketQuote(incoming)) return current;
-  if (read && !revalidated && current.data_status === 'unavailable') return incoming;
+  const streamChanged = read && streamRevisions.get(read.query) !== read.streamRevision;
+  if (read && !revalidated && current.data_status === 'unavailable') {
+    // SSE 补入有效行情后仍沿用 REST 空态。请求期间变过的报价须继续择侧。
+    if (!streamChanged || typeof current.price !== 'string' || !isQuoteDecimal(current.price)
+      || zonedQuoteTime(current.t) === null) return incoming;
+  }
   if (revalidated && current.t !== null && incoming.t !== null) {
     // 自动进位或不可解析的时点无法凭 304 恢复收盘证据。
     if (!isTrustedEventTime(incoming.t, Infinity)) return current;
@@ -77,10 +82,10 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
         ? incoming : current;
     }
   }
-  // 新 200 的同刻收盘证据可以解除 SSE 清签。时点回退仍须保留当前项。
-  const restoresClose = cleared && hasCloseEvidence(incoming) && sameQuoteTime(current.t, incoming.t);
-  if (read && !revalidated && incoming.t && current !== read.before
-    && (!read.before || !sameQuote(current, read.before)) && !restoresClose
+  // 请求开始后的传输更正优先于同刻旧快照。直接投影的无号变价仍可由带证 200 确认。
+  const restoresClose = !streamChanged && cleared && hasCloseEvidence(incoming) && sameQuoteTime(current.t, incoming.t);
+  if (read && !revalidated && incoming.t && !restoresClose
+    && (streamChanged || (current !== read.before && (!read.before || !sameQuote(current, read.before))))
     && cachedQuoteWins(current, incoming)) return current;
   return current.t && incoming.t && zonedQuoteTime(current.t) !== null && zonedQuoteTime(incoming.t) !== null
     && compareNotificationTime(current.t, incoming.t) > 0 ? current : incoming;
@@ -91,10 +96,17 @@ type QuoteCandidate = QuoteItem | { quote: null };
 interface QuoteRequest {
   client: QueryClient;
   query: Query;
+  streamRevision: symbol | undefined;
   signal: AbortSignal;
   item: QuoteItem | null;
   before: QuoteItem | null | undefined;
   revalidated: boolean;
+}
+
+const streamRevisions = new WeakMap<Query, symbol>();
+
+export function recordStreamQuoteChange(query: Query) {
+  streamRevisions.set(query, Symbol());
 }
 
 const quoteRequests = new WeakMap<QuoteCandidate, QuoteRequest>();
@@ -108,13 +120,14 @@ export function useQuote(code: string | undefined) {
     queryFn: async ({ client, queryKey, signal }) => {
       const query = client.getQueryCache().find({ queryKey, exact: true })!;
       const before = query.state.data as QuoteItem | null | undefined;
+      const streamRevision = streamRevisions.get(query);
       let revalidated = false;
       const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
         res => { revalidated = res.status === 304; });
       signal.throwIfAborted();
       const item = items.find(row => row.security_code === code) ?? null;
       const current = client.getQueryData<QuoteItem | null>(queryKey);
-      const request = { client, query, signal, item, before, revalidated };
+      const request = { client, query, signal, item, before, streamRevision, revalidated };
       const preview = mergeQuote(current, item, request, closeEvidenceCleared(client, query));
       const candidate = preview ? { ...preview } : { quote: null };
       quoteRequests.set(candidate, request);
