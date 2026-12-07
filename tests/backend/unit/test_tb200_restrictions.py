@@ -126,7 +126,7 @@ class RecheckConnection(RestrictionRecheck):
             for item in candidates
         ]
         signal_rows = [
-            SimpleNamespace(
+            Row(
                 id=item.signal_row_id,
                 user_id=USER_ID,
                 state=signal.state,

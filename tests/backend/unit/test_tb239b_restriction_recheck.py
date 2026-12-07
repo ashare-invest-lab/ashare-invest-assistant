@@ -8,8 +8,10 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
+from app.db.tables.signals import candidate_signals
 from app.signals import service
 from app.signals.models import MarketFacts, SignalInput
+from sqlalchemy import select, tuple_
 
 from tests.backend.restriction_fakes import (
     CandidateWriteConnection,
@@ -32,7 +34,7 @@ def _restriction(*, target_type: str = "security", target_id: str = "600000.SH",
 
 def _candidate(*, candidate_at: dt.datetime = BASE, instance_id: uuid.UUID | None = None,
                strategy_version_id: uuid.UUID | None = None) -> Any:
-    return SimpleNamespace(id=uuid.uuid4(), user_id=USER_ID, security_code="600000.SH",
+    return Row(id=uuid.uuid4(), user_id=USER_ID, security_code="600000.SH",
                            instance_id=instance_id, strategy_version_id=strategy_version_id,
                            created_at=candidate_at)
 
@@ -81,6 +83,42 @@ def test_recheck_unknown_target_type_returns_gap_without_query() -> None:
     assert released == []
     assert remaining == []
     assert gaps[0]["reason"] == "no_source"
+
+
+def test_restriction_fakes_read_columns_from_row_mapping() -> None:
+    signal_id = uuid.uuid4()
+    code = "999991.SH"
+    signal = SimpleNamespace(
+        id=signal_id,
+        user_id=USER_ID,
+        created_at=BASE - dt.timedelta(minutes=1),
+        security_code="999992.SH",
+        _mapping={"id": signal_id, "created_at": BASE, "security_code": code},
+    )
+    connection = RecheckConnection(USER_ID, [], [signal], [])
+    s = candidate_signals.c
+    projection = select(s.id, s.created_at).order_by(s.id, s.created_at)
+    keys = [(signal_id, BASE)]
+
+    discovery = projection.where(s.user_id == USER_ID, s.id.in_([signal_id]))
+    assert connection.execute(discovery).all() == keys
+
+    lock = projection.where(tuple_(s.id, s.created_at).in_(keys)).with_for_update(
+        of=candidate_signals
+    )
+    assert connection.execute(lock).all() == keys
+
+    candidates = (
+        select(candidate_signals)
+        .where(
+            s.user_id == USER_ID,
+            s.created_at < BASE + dt.timedelta(hours=1),
+            s.created_at >= BASE - dt.timedelta(hours=1),
+            s.security_code == code,
+        )
+        .order_by(s.id, s.created_at)
+    )
+    assert connection.execute(candidates).all() == [signal]
 
 
 def _write_content(snapshot_id: uuid.UUID) -> tuple[SignalInput, MarketFacts]:

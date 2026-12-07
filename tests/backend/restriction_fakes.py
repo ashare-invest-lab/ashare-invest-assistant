@@ -78,7 +78,7 @@ def scope_keys(statement, *, owner, restrictions=(), signals=(), reasons=()):
             continue
         params = statement.compile().params
         query = select(*pk).order_by(*pk)
-        keys = sorted(tuple(getattr(row, col.key) for col in pk) for row in rows)
+        keys = sorted(tuple(row._mapping[col.key] for col in pk) for row in rows)
         if statement._for_update_arg is not None:
             batch = params["param_1"]
             assert statement.compare(
@@ -114,7 +114,7 @@ def scope_keys(statement, *, owner, restrictions=(), signals=(), reasons=()):
                 and (r.id in extras or (r.signal_id in ids and r.status == "active"))
             ]
         assert statement.compare(expected)
-        return sorted(tuple(getattr(row, col.key) for col in pk) for row in selected)
+        return sorted(tuple(row._mapping[col.key] for col in pk) for row in selected)
     return None
 
 
@@ -254,7 +254,7 @@ class RecheckConnection(EmptyDrafts):
                     if r.user_id == self.owner
                     and lower <= r.created_at < upper
                     and (until is None or r.created_at < until)
-                    and str(getattr(r, field)) == str(target)
+                    and str(r._mapping[field]) == str(target)
                 ]
             )
         if table is non_executable_reasons:

@@ -193,7 +193,7 @@ def _recheck_fixture(
     restriction_a: Any,
     signal_id: uuid.UUID,
 ) -> tuple[Any, Any]:
-    candidate = SimpleNamespace(
+    candidate = Row(
         id=signal_id,
         user_id=USER_ID,
         security_code=restriction_a.target_id,
