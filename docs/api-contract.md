@@ -11,6 +11,7 @@
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
 - T-M1206-DOC-841（2026-12-06，不升版本，编排者已批，来源 #841、T-M1206-REV-841）。市场概览的 `Breadth` 增加 `missing_change`。`MarketBasis.trading` 与 `intraday_observation.trading` 统计成交家数，含缺涨跌幅比较值的成交行。比例分母与复盘冻结使用方向样本 `up + flat + down`，即内部 `direction_count`。`market.breadth` 的适用文案合并为一条，同一响应的 gap 按 `(key, reason)` 去重。详细映射见 [T-A219](contracts/T-A219-market-overview.md)。r2 依据 #841@`f3465564` 与 T-M1206-REV-843（治理员退回，评论 7457853352），对齐 B1 涨跌幅来源、B2 成交与宽度界限、B3 收盘行准入、B5 顶层行情时点、B7 逐码指数缺口和 B8 全市场涨跌停，恢复 B9 前端契约断言使用的端点锚点和键清单。
+- T-M1206-HTTP-MALFORMED-DOC（2026-12-07，不升版本）。对齐行情严格 ISO 接收格式、服务端零容差、客户端 SSE 接收钟加 5 分钟（取值依据与部署时钟差未验证）及日线整日完成所用的采集证据。
 - G-DOC-RECON-DIFF-TYPES（2026-12-01，不升版本）：在账户对账相关响应登记脱敏字段 `diff_types`（元素为 `kind`/`count`/`important`，kind 沿用既有 `reconciliation_item_kind`，important 沿用 T-A16）。按 §5.3，HTTP 投影中该键必须出现。旧存档缺该字段时 HTTP 投影为 `[]`，不得当成「当时无差异」。本字段属于账户对账（`/reconciliation` 与日报/`/today` 的 `reconciliation` 块），不属于 §7.9 `daily_bars.close_recon`。r2 明确 `GET /daily-reports` 的 `items[].reconciliation` 键必须存在，没有对账时为 `null`（§7.8）。
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
 - G-DOC-1129a r2（2026-11-28）：将 #510 的 cash_flow 与 security_transfer_value 取数窗口由 occurred 日等于 trade_date 改为基准日之后至 trade_date 的各自然日；窗口内每个自然日均须已覆盖，否则 pnl_day 为 null（user_input_missing）。
@@ -354,7 +355,7 @@
 | 基础路径 | `/api/v1`；JSON，`Content-Type: application/json; charset=utf-8`（文件上传为 `multipart/form-data`；SSE 为 `text/event-stream`） |
 | 命名与大小写 | **JSON 键**一律 `snake_case`。**枚举取值**分两类：① 普通枚举值小写 `snake_case`（如 `entry_ok`、`uptrend`），少数取值本身是固定记号的除外（`bar_freq` 的 `1m`/`d`/`w`）；② **码类取值**用大写 `UPPER_SNAKE`：`error.code`（§4）、`reason_code`（§6.1）、导入提示码 `IMPORT_*`（§4.1）、晋级门禁 `gate`（`G1`–`G7`），以及仅用于展示的风控编号 `RC1`–`RC6`。判断方法：取值是“码”（会出现在日志、文档、CI 检查里被检索）则大写，是“状态/类别”则小写。错误码、原因码、导入提示码三个命名空间**不得重名**（CI 检查，§9） |
 | ID | UUID v4 字符串（`string(uuid)`） |
-| 时间 | **目标口径（按下方各入口所列 TZ 单落地后生效）**。对外 `string(datetime)` 使用带偏移的 ISO 8601，统一为 `+08:00`。保留已有小数秒（最多 6 位），无小数部分无需补 `.000000`。目标输出禁止使用 `Z`、`+00:00` 或无偏移（naive）的时间。现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。日期 `string(date)` 仍为 `YYYY-MM-DD`（交易日按北京时间）。 |
+| 时间 | **目标口径（按下方各入口所列 TZ 单落地后生效）**。对外 `string(datetime)` 使用带偏移的 ISO 8601，统一为 `+08:00`。保留已有小数秒（最多 6 位），无小数部分无需补 `.000000`。目标输出禁止使用 `Z`、`+00:00` 或无偏移（naive）的时间。现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。日期 `string(date)` 仍为 `YYYY-MM-DD`（交易日按北京时间）。 **现行服务端行情接收**。SSE `quote` 字符串入项及日线例行发布所核验的采集时点按下方严格格式解析。 |
 | 金额/价格/数量/比例 | **十进制字符串** `string(decimal)`，如 `"10.25"`、`"0.1530"`；不用 JSON number，避免浮点误差。百分比字段名以 `_pct` 结尾，值为百分数（`"3.20"` = 3.20%） |
 | 分数/置信度数值 | `number`。**所有名为 `score` 的字段都是 0–100 整数**（四舍五入；观点未知时为 `null`）；引擎内部的 0–1 小数不对外。`confidence.value` 为 0–1、两位小数。这些是规则计算结果，不是金额 |
 | 证券代码 | `string`：`{6位代码}.{SH\|SZ\|BJ}`；指数、ETF 同格式（如 `000300.SH`、`510300.SH`；ETF 为 v0.2.8） |
@@ -376,7 +377,8 @@
   - 市场和证券读口按目标口径（TZ-07 落地后生效）。
   - 终端和今日按目标口径（TZ-08 落地后生效）。
   - 通知列表与 SSE 新帧按目标口径（TZ-09 落地后生效），逐事件见 §8。
-- `string(date)` 仍为 `YYYY-MM-DD`，交易日按北京时间。HTTP `Date` 头遵循 RFC 7231（通常为 GMT）。ingest 心跳 JSON 的 `ts` 为 Unix 秒整数（§7.10）。
+- 服务端现行行情接收由 `marketdata/timestamps.py:parse_zoned_timestamp` 用 `re.ASCII` 和 `fullmatch` 校验整串。只收 ASCII 的 `YYYY-MM-DDTHH:MM[:SS[.1–6 位]]` 后接大写 `Z` 或 `±HH:MM`，偏移时为 00–23、分为 00–59。公历日期与钟面均须有效，换算后的 UTC 年须在 0001–9999。比较用 UTC 瞬时，SSE 字符串入项保留原串。该限制用于新发布的字符串入项和所核验的日线采集证据。历史重放按 §8 保留库存原值。
+- 日期型 `Bar` 沿用原口径。`string(date)` 仍为 `YYYY-MM-DD`，交易日按北京时间。HTTP `Date` 头遵循 RFC 7231（通常为 GMT）。ingest 心跳 JSON 的 `ts` 为 Unix 秒整数（§7.10）。
 - 冻结库存禁止回写，包括 `app.data_snapshots.items` 及其 `hash`、日报冻结 `body`、风险事件 `detail.payload`、计划和提醒已存证据、Redis SSE 库存事件。各入口按对应 TZ 单落地后，HTTP 读投影仅在响应副本中转换声明为公开 datetime 的字段，沿用原字段名并保留同一瞬时。库存原文、作为 hash 成分的原文、未声明时点的开放 JSON、`Evidence.value` 及已有逐字节保真承诺的对象保留原写法。SSE 历史重放保留 `data` 原值及其中的时间偏移字符串，重组帧的规则见 §8。
 - 现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。客户端现行须兼容 `Z`、`+00:00` 和 `+08:00`，用 `Date.parse` 或等价方法将 `string(datetime)` 解析为瞬时，按瞬时排序、比较，并按北京时间确定所属日期。不得按字符串切日（例如截取前 10 字符）、排序或比较，也不得用原串作缓存键。前端落地单为 TZ-01。
 - 终端与今日的 ETag 过渡为目标口径（TZ-08 落地后生效）。仅当计入稳定哈希的字段因格式切换而改变时，带旧 ETag 的首次请求须返回 `200`、新响应体和新 ETag。此后稳定内容未变且新 ETag 匹配时返回 `304`。仅 `server_time` 或 `X-Terminal-Session-Checked-At` 的格式改变时，旧标签仍可匹配并直接返回 `304`，见 §7.2。
@@ -1934,7 +1936,7 @@ RV-05 验收（按入口）：
 | event | data | 说明 |
 |---|---|---|
 | `heartbeat` | `{at}` | `at` 现行经 `_bj_iso()` 输出 `+08:00`，保留已有小数秒。心跳无事件 ID。 |
-| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件；发布时 `items` 必须含至少一条有可信行情时点的变化项；现行按整组已纳入 `items` 的内容在 transport 去重（键 600 秒过期），不是逐项差分，同帧可含未变的旧项。已纳入指 `t` 可解析、带时区偏移且不晚于发布截止时点的项，无项则不发布。`data_as_of` 必须出现且非空，在本帧所有已纳入的 `items[].t` 中按瞬时取最早（含未变的旧 stale 项），沿用对应项的时点字符串，并列取输入顺序中的第一项；不得用发布/心跳时刻填充。生产发布方须落实此前提，通用 transport 当前不代做 quote 校验；合法历史事件仍按原续传规则重放。原生 datetime 和现行 `/quotes` 行情时点已是 `+08:00`，其他合法的时点字符串沿用原偏移。尚未统一的公开时点归 TZ-09 目标口径。 |
+| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件。现行按整组已纳入的 `items` 在 transport 去重（键 600 秒过期），同帧可含未变的旧项。`marketdata/realtime_publish.py:_quote_time` 对字符串入项按 §1 严格解析并保留原串，对原生 aware datetime 转北京时间后调用 `isoformat()`（现行行情日期使用 `T`、秒、可选最多 6 位微秒及 `+08:00`），极值转换溢出时丢该项。`build_quote_data` 逐项丢弃无可信时点或晚于发布截止的项，`t` 等于截止时可纳入。无合格项返回 `None`。帧级 `data_as_of` 非空，按 UTC 瞬时从已纳入项（含旧 stale 项）取最早的 `t` 字符串，同瞬时取输入第一项。`publish_quote` 仅在 transport 写出新帧时返回 `True`，去重返回空串、发布失败或无合格项时返回 `False`。通用 transport 不代做 quote 校验。历史重放绕过新发布器，保留库存 `data` 原值及原时点字符串。尚未统一的公开时点归 TZ-09 目标口径。 |
 | `signal` | `SignalEvent`（§5.1，`kind: signal_kind`） | 盘中规则事件。`at` 现行经 `intraday/events.py` 的 `project()` 直接调用 `isoformat()`，UTC 会话下为 `+00:00`。 |
 | `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化。无 datetime 字段。 |
 | `reason_released` | `{reason_id, signal_id, code, released_at}` | ⚖ 原因已解除，系统正在重新检查。主线独立发布者未验证。 |
@@ -1943,11 +1945,16 @@ RV-05 验收（按入口）：
 | `suggestion` | `{id, security_code, name, supersedes_id, summary: SuggestionSummary}` | ⚖ 终端用 `summary` 直接更新行。`summary.created_at` 沿用 §5.2 建议投影的时点字符串，UTC 会话下为 `+00:00`。 |
 | `notification` | `Notification`（§5.1） | `created_at`、`updated_at`、非空 `read_at` 与 `refs[].at` 现行使用 `notify/service.py` 的 `project()` 直接生成的 ISO 字符串，UTC 行值为 `+00:00`。 |
 | `report` | `{date}` | 日报已生成。主线独立发布者未验证。 |
-| `data_status` | `{dataset, data_status, data_as_of}` | 数据变旧或恢复（例如采集暂停）。当前行情 `stale` 分支（`marketdata/realtime_publish.py` 的 `publish_committed_batch()`）和日线收盘 `fresh`、`partial` 分支（`ingest/daily_bars_consumer.py` 的 `_publish_routine_close()`）均先转北京时间再调用 `isoformat()`，这些分支的 `data_as_of` 现行已是 `+08:00`。 |
+| `data_status` | `{dataset, data_status, data_as_of}` | 数据变旧或恢复（例如采集暂停）。实时行情 `stale` 见 `marketdata/realtime_publish.py:publish_committed_batch`。日线例行收盘发布见 `ingest/daily_bars_consumer.py:_publish_routine_close`。当前有写入批的 `stats.fetched_at` 须为按 §1 严格解析的字符串，不晚于发布钟（含等号），可转北京且归于该交易日，钟面严格晚于 15:00，否则零发布、零认领。上述分支的 `data_as_of` 由对应行情观测或日线采集时点转北京后调用 `isoformat()`（`+08:00`）。整日 `fresh` 由 `_routine_close_complete` 核验参与批的采集证据可严格解析且不晚于发布钟，未来或无效证据使合格当前批至多发 `partial`、不占当日 `fresh` 键。H1 现行例外（待加固）对 `inserted` 为整数 0 且 `replaced` 缺省或为整数 0 的零写入 `ok` 批免核 `fetched_at`，采集路径只在有写入时记录该字段。H2 批次去重时，仅在本次 `SET NX` 成功认领且 `publish(..., daily-close:<id>)` 返回空串时释放。未取得认领则保留已有键，写出新 `fresh` 帧则保留每日键，TTL 24 小时。正式日线 HTTP 与当日快照仍要求 `fetched_at` 自该交易日北京 17:10 起且不晚于 `as_of`。17:10 前人工构造的批仍可能发状态帧（基线 ADJ-04，#850 暂缓）。详见 `contracts/daily-bars-source.md` §8.4。 |
 | `reset` | `{reason: "expired" \| "unknown", latest_event_id: string \| null}` | 续传点超窗或无法识别，客户端须全量重读（T-A31，§7.11.4） |
 | `data_licence` | `{status: data_licence_status, verification_id: uuid \| null, last_error_code: string \| null, at: datetime}` | 本人证书状态变化或验证完成（v0.2.6；不含证书值）。主线独立发布者未验证。 |
 
 研究候选（v0.2.9 T-A11，§7.7A）没有 SSE 事件。
+
+### 行情时点的发布与接收截止
+
+- 服务端发布和读口采用零容差，含截止等号。日线当前批 A1 要求 `fetched_at ≤ 发布钟`（`daily_bars_consumer.py:_publish_routine_close`），SSE 新发布的项级 `t` 不晚于发布钟（`realtime_publish.py:build_quote_data`），已提交实时批的 SQL 取行同时要求 `ts <= at` 和 `fetched_at <= at`（同文件 `publish_committed_batch`）。HTTP 实时读取要求 `ts`、`fetched_at` 均不晚于 `as_of`，日线读取要求 `fetched_at` 不晚于 `as_of`（`quotes_read.py:_realtime_snapshots`、`_daily_closes`）。
+- 客户端 SSE 按接收钟加 5 分钟校验时点，含等号。出处为 `src/frontend/src/app/streamEventTime.ts:isTrustedEventTime`（`maxFutureMs = 5 * 60 * 1000`）与 `streamEvents.ts:applyStreamEvent`（默认接收钟为 `Date.now()`），随 #835 合入。5 分钟的取值依据及部署时钟差均未验证。前端正则的小数位数不限，7 位小数可通过，与服务端字符串入项的 1–6 位上限不对称，收紧待前端另单。HTTP 前端目前尚无等价入站校验。
 
 ---
 

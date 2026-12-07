@@ -40,6 +40,11 @@
 | `signal-rt` 调度粒度 | 1 秒 | `workers/signal_rt.py` 的 `run("signal-rt", tick, interval_s=1)` | worker 循环调度粒度 | 正数秒 | 改后端硬编码 |
 | `aggregates.t_view` 过期倍数 | `2×interval_s`（当前传入 `pro_tier1_interval_s`，即 120 秒） | `aggregates/t_view.build`；`api/v1/aggregates.py` | 与有效行情过期共用「错过一轮再判」的 2× 关系，但乘数作用在分钟线间隔上，结果是 120 秒，不是 `effective_stale_threshold_s` 的 30 秒 | 随传入的 `interval_s` 变化 | 改调用方传入的间隔或 `t_view.build` 倍数，并与契约口径对齐 |
 
+## 行情时点截止
+
+- **服务端零容差，含等号。** 当前日线批 A1 的 `fetched_at ≤ 发布钟` 由 `src/backend/app/ingest/daily_bars_consumer.py:_publish_routine_close` 核验。SSE 项级 `t` 由 `marketdata/realtime_publish.py:build_quote_data` 按发布截止筛选，`publish_committed_batch` 的 SQL 取行要求 `ts <= at`、`fetched_at <= at`。HTTP 读口的实时 `ts`、`fetched_at` 及日线 `fetched_at` 均须不晚于查询 `as_of`，见 `marketdata/quotes_read.py:_realtime_snapshots`、`_daily_closes`。
+- **客户端 SSE 接收钟加 5 分钟，含等号。** #835 合入的 `src/frontend/src/app/streamEventTime.ts:isTrustedEventTime` 固定使用 `maxFutureMs = 5 * 60 * 1000`，`streamEvents.ts:applyStreamEvent` 默认以 `Date.now()` 取接收钟。前端正则接收不限位数的小数秒，7 位小数可通过，与服务端严格的 1–6 位不对称，收紧待前端另单。5 分钟的取值依据与部署时钟差均未验证。HTTP 前端尚未实现等价的入站校验。
+
 ## 配置已建模但运行时尚未读取
 
 本轮在 `src/backend`（除 `config_files.py` 与默认值测试 `test_config_yaml_defaults.py`）未找到读取方的键：`intervals.all_market_interval_s`、`intervals.pro_tier2_interval_s`、`universe.tier1_alert_ratio`、`universe.tier1_priority`、`watchlist.holdings_import_warn`、`adaptive.*`、`notify.cadence_default`、`notify.sse_heartbeat_s`、`notify.sse_replay_window_s`、`notify.poll_fallback_s`、`degraded_profile.quote_interval_s`。这只说明配置模型已存在，不表示热加载已生效。

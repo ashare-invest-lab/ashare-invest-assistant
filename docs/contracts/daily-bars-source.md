@@ -568,6 +568,14 @@
   - `test_mairui_fetched_at_not_before_last_response`（单 C，新）：Given 假 transport 的最后一个响应在 t / Then 写入行的 fetched_at 不早于 t。
   - 快照侧用例见 `daily-snapshot-from-bars.md` §11。
 
+**例行收盘状态发布现行规则（#861）**
+
+- 当前批 A1 由 `app/ingest/daily_bars_consumer.py:_publish_routine_close` 在提交后检查。有写入、状态为 `ok` 或 `partial` 的例行批须提供字符串 `stats.fetched_at`，按 API 契约 §1 严格解析为 UTC 瞬时且不晚于发布钟（含等号）。该时点须能转北京，归日等于批次交易日且钟面严格晚于 15:00，否则零发布、零认领。帧的 `data_as_of` 为该采集时点转北京后的 `isoformat()`（`+08:00`）。
+- 整日完成由同文件 `_routine_close_complete` 核验。对参与批，除 `inserted`、`replaced` 均为整数 0（`replaced` 缺省按 0）外，均须提供可严格解析且不晚于发布钟的字符串 `fetched_at`。未来或无效证据阻断整日完成，合格当前批至多发 `partial` 且不占当日 `fresh` 认领键。参与批的该项检查只核格式与上界。
+- H1 现行例外（待加固）。完成检查中的零写入 `ok` 批（`inserted` 为整数 0，`replaced` 缺省或为整数 0）免核 `fetched_at`。采集路径仅在有日线写入时记录该字段，出处为 `app/ingest/daily_bars.py:fetch_mairui_daily_bars`。
+- H2 现行去重处理。每用户、每交易日的 `fresh` 键用 `SET NX` 认领，TTL 为 24 小时。仅当本次自己取得认领且 `publish(..., daily-close:<id>)` 返回空串（批次去重、未写新帧）时，去重分支释放该键。NX 失败直接返回并保留已有键，写出新 `fresh` 帧后保留该键至过期。Redis 异常分支仍尝试释放本次取得的键。当前用普通 `DEL`，认领 token 与 Lua 比对删除待加固。出处为 `_publish_routine_close` 与 `app/notify/transport.py:publish`。
+- 正式日线 HTTP 与当日日线快照的可见条件是该行 `fetched_at` 自本交易日北京 17:10 起且不晚于 `as_of`。出处为 `quotes_read.py:_daily_closes`、`daily_finality.py:final_daily_bar_clause` 与 `daily_snapshot.py:build_owned_snapshot`。发布器现行按当前批钟面严格晚于 15:00 检查，人工构造的 17:10 前批仍可能发出状态帧。该差异是基线 ADJ-04（#850 暂缓）。
+
 ### 8.5 改动清单与迁移
 
 - 无新迁移（分批、范围、排程、常量都只改代码）。
