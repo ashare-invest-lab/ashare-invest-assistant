@@ -10,14 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-
 from app.api.v1 import reviews as api
 from app.auth import body_order, deps
 from app.common import idempotency
 from app.common.errors import AppError, ErrorCode, install_exception_handlers
 from app.reviews import service
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 REVIEWS = "/api/v1/reviews"
 REVIEW_ID = uuid.UUID(int=1207)

@@ -14,6 +14,12 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from app.api.v1 import reviews as api
+from app.auth import body_order, deps
+from app.common.errors import install_exception_handlers
+from app.db.tables.market import securities
+from app.db.tables.reviews import review_versions, reviews
+from app.db.tables.users import users
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg import sql
@@ -21,12 +27,6 @@ from sqlalchemy import create_engine, func, insert, select
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import ArgumentError
 
-from app.api.v1 import reviews as api
-from app.auth import body_order, deps
-from app.common.errors import install_exception_handlers
-from app.db.tables.market import securities
-from app.db.tables.reviews import review_versions, reviews
-from app.db.tables.users import users
 from tests.backend.pg_drop_support import drop_database
 
 CODE = "999991.SH"
@@ -89,7 +89,7 @@ def isolated_pg() -> Iterator[Engine]:
                         insert(users).values(
                             id=OWNER,
                             username="m1207_fixture",
-                            password_hash="synthetic-password-hash",  # noqa: S106 - 虚构夹具
+                            password_hash="synthetic-password-hash",
                             role="user",
                             status="approved",
                         )
