@@ -31,14 +31,14 @@ const profile: SecurityProfile = {
   data_status: 'fresh', data_as_of: t, gaps: [],
 };
 
-async function openStock(at: string, wallClock: string, withGap: boolean) {
+async function openStock(at: string, wallClock: string, withGap: boolean, closingSnapshotAt = at) {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date(wallClock));
   mockLoginAs('demo_user');
   const queryClient = makeQueryClient(true);
   const initial = {
     security_code: code, name: profile.name, price: '10.10', change_pct: '0.1', amount: '150', volume: '500',
-    t: at, data_as_of: at, data_status: 'stale', closing_snapshot_at: at,
+    t: at, data_as_of: at, data_status: 'stale', closing_snapshot_at: closingSnapshotAt,
     gaps: withGap ? [{
       key: 'quotes.close_pending', reason: 'not_yet_published',
       message: '盘后报价／待日线终值 2026-11-02 15:00:10（北京时间）',
@@ -111,9 +111,8 @@ describe.each([
     expect(head.getByTestId('quote-gap-note')).not.toHaveTextContent('待日线终值');
   });
 
-  // reason: T-M1206-835-F5
-  it.fails('个股同一收盘整点原串变价后不能标记无证的新价格为收盘价', async () => {
-    const { head, change } = await openStock(close, wallClock, false);
+  it('个股同一收盘整点原串变价后不能标记无证的新价格为收盘价', async () => {
+    const { head, change } = await openStock(close, wallClock, false, t);
     expect(head.getByTestId('quote-stale-tag')).toHaveTextContent('收盘价');
     const cached = await change(close);
     expect.soft(Object.hasOwn(cached, 'closing_snapshot_at')).toBe(false);
