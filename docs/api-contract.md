@@ -628,7 +628,7 @@
 | 503 | `UPSTREAM_UNAVAILABLE` | 上游不可用或证书过期，降级中 | — |
 | 429 | `RATE_LIMITED` | 本站限速 | `{retry_after_s}` |
 | 500 | `INTERNAL_ERROR` | 未预期错误 | — |
-| 503 | `MAINTENANCE` | 维护模式；v0.2.8 补充：证书设置开关关闭（`DATA_LICENCE_SETTINGS_ENABLED=false`，生产默认）时 `PUT`/`PATCH /me/data-licence` 与 `POST /me/data-licence/test` 也返回此码（§7.1；`PUT`/`PATCH` 的请求体格式校验 `400` 先于此码，v0.2.9）。事务范围耗尽见下文 | `{issue:"scope_unstable"}`（范围耗尽时），证书设置关闭时为 `null` |
+| 503 | `MAINTENANCE` | 维护模式；v0.2.8 补充：证书设置开关关闭（`DATA_LICENCE_SETTINGS_ENABLED=false`，生产默认）时 `PUT`/`PATCH /me/data-licence` 与 `POST /me/data-licence/test` 也返回此码（§7.1；`PUT`/`PATCH` 的请求体格式校验 `400` 先于此码，v0.2.9）。事务范围耗尽见下文 | `{issue:"scope_unstable"}`（范围耗尽时）；证书设置关闭时无 `details` |
 
 **事务范围耗尽（待 #865 合入后生效）**。§7 标明的读写入口在同一外层事务内对已有行进行范围发现 → 预锁 → 锁后复核，共享 3 次发现预算（含首轮）。若连续 3 次均因范围变化而失效，事务整笔回滚，零业务写入，HTTP 返回 `503 MAINTENANCE` 且 `details.issue="scope_unstable"`。该 `issue` 仅表示本次事务的范围未稳定。仅范围变化触发重做，`40P01` 和锁超时均直接失败，不走此出口，也不消耗这 3 次发现预算。
 
