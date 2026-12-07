@@ -1,6 +1,9 @@
+import { useQueryClient } from '@tanstack/react-query';
+import { sessionGeneration, subscribeSession } from '../app/queryClient';
 import { Alert, Badge, Button, Dropdown, List, Popover, Tag } from 'antd';
 import { BellOutlined, DownOutlined } from '@ant-design/icons';
-import { Suspense } from 'react';
+import { Suspense, useCallback, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { useMe, useMarkNotificationRead, useNotifications, useUnreadCount } from '../api/queries';
 import { NOTIFY_KIND, severityTag } from '../i18n/labels';
@@ -13,7 +16,8 @@ import { SecuritySearch } from './SecuritySearch';
 import { navMoreFor, NAV_MAIN } from '../app/nav';
 import { useApiErrorRedirect } from '../app/useApiErrorRedirect';
 import { useLogout } from '../api/accountQueries';
-import { Loading } from './common';
+import type { Me } from '../api/types';
+import { ErrorBox, Loading } from './common';
 import { LicenceBanner } from './LicenceBanner';
 import { StreamProvider } from '../app/StreamProvider';
 import { notificationRoute } from '../lib/notificationTarget';
@@ -56,33 +60,54 @@ function NotificationPanel({ onNavigate }: { onNavigate: (route: string) => void
 
 /** 登录后的外壳：挂 SSE 连接（契约 §8，T-F14），连接状态决定未读数 / 终端 / 首页是否轮询 */
 export function AppShell() {
+  const client = useQueryClient();
+  const subscribe = useCallback((listener: () => void) => subscribeSession(client, listener), [client]);
+  const generation = useSyncExternalStore(subscribe, () => sessionGeneration(client));
+  // 401 清缓存会更新 generation。离开当前路由时不能再挂回会发请求的子树。
+  const [redirectingToLogin, setRedirectingToLogin] = useState(false);
+  const onAuthRequired = useCallback(() => flushSync(() => setRedirectingToLogin(true)), []);
+  if (redirectingToLogin) return <Loading />;
   return (
-    <StreamProvider>
-      <Shell />
+    <StreamProvider key={generation}>
+      <Shell onAuthRequired={onAuthRequired} />
     </StreamProvider>
   );
 }
 
-function Shell() {
+function MainNavigation({ role }: { role?: Me['role'] }) {
   const navigate = useNavigate();
   const { pathname } = useLocation();
+  const navMore = navMoreFor(role);
+  const moreActive = navMore.some((n) => pathname === n.path || pathname.startsWith(n.path + '/'));
+  return (
+    <nav className="nav" aria-label="主导航">
+      {NAV_MAIN.map((n) => (
+        <NavLink key={n.path} to={n.path} className={({ isActive }) => (isActive ? 'active' : '')}>{n.label}</NavLink>
+      ))}
+      <Dropdown menu={{ items: navMore.map((n) => ({ key: n.path, label: n.label })), onClick: ({ key }) => navigate(key) }}>
+        <a className={moreActive ? 'active' : ''}>更多 ▾</a>
+      </Dropdown>
+    </nav>
+  );
+}
+
+function Shell({ onAuthRequired }: { onAuthRequired: () => void }) {
+  const navigate = useNavigate();
+  const { data: me, error } = useMe();
+  const { csrfExpired, dismissCsrf } = useApiErrorRedirect(onAuthRequired);
   const unread = useUnreadCount();
-  const me = useMe();
-  const logout = useLogout();
-  const { csrfExpired, dismissCsrf } = useApiErrorRedirect();
+  const logout = useLogout(() => navigate('/login', { replace: true }));
   const userMenu = [
     { key: '/settings/profile', label: '投资画像' },
     { key: '/settings/data-licence', label: '数据证书' },
-    ...(me.data?.role === 'admin' ? [{ key: '/admin/users', label: '用户审核（管理）' }, { key: '/admin/ingest', label: '采集状态（管理）' }, { key: '/admin/data-licences', label: '数据证书（管理）' }, { key: '/admin/securities/reconciliation', label: '主数据对账（管理）' }] : []),
+    ...(me?.role === 'admin' ? [{ key: '/admin/users', label: '用户审核（管理）' }, { key: '/admin/ingest', label: '采集状态（管理）' }, { key: '/admin/data-licences', label: '数据证书（管理）' }, { key: '/admin/securities/reconciliation', label: '主数据对账（管理）' }] : []),
     { type: 'divider' as const },
     { key: 'logout', label: '退出登录', danger: true },
   ];
   const onUserMenu = ({ key }: { key: string }) => {
-    if (key === 'logout') logout.mutate(undefined, { onSettled: () => navigate('/login', { replace: true }) });
+    if (key === 'logout') logout.mutate();
     else navigate(key);
   };
-  const navMore = navMoreFor(me.data?.role);
-  const moreActive = navMore.some((n) => pathname === n.path || pathname.startsWith(n.path + '/'));
   return (
     <DesktopGuard>
       <div className="shell">
@@ -92,14 +117,7 @@ function Shell() {
             <span>投资研究与决策助手</span>
             {IS_MOCK ? <Tag color="gold" style={{ marginLeft: 8 }}>示例数据</Tag> : null}
           </div>
-          <nav className="nav" aria-label="主导航">
-            {NAV_MAIN.map((n) => (
-              <NavLink key={n.path} to={n.path} className={({ isActive }) => (isActive ? 'active' : '')}>{n.label}</NavLink>
-            ))}
-            <Dropdown menu={{ items: navMore.map((n) => ({ key: n.path, label: n.label })), onClick: ({ key }) => navigate(key) }}>
-              <a className={moreActive ? 'active' : ''}>更多 ▾</a>
-            </Dropdown>
-          </nav>
+          <MainNavigation role={me?.role} />
           <div className="topbar-right">
             <SecuritySearch />
             <Popover content={<NotificationPanel onNavigate={(r) => navigate(r)} />} title="通知" trigger="click" placement="bottomRight">
@@ -110,7 +128,7 @@ function Shell() {
               </span>
             </Popover>
             <Dropdown menu={{ items: userMenu, onClick: onUserMenu }} trigger={['click']}>
-              <a className="user" data-testid="user-menu">{me.data?.display_name ?? '—'} <DownOutlined style={{ fontSize: 10 }} /></a>
+              <a className="user" data-testid="user-menu">{me?.display_name ?? '—'} <DownOutlined style={{ fontSize: 10 }} /></a>
             </Dropdown>
           </div>
         </header>
@@ -119,7 +137,7 @@ function Shell() {
             <b>示例数据</b>：当前由 MSW 返回虚构的证券、行情、持仓、策略与候选信号（按契约 {CONTRACT_VERSION} 结构），仅用于开发联调；不连接真实后端、不联网取数。
           </div>
         ) : null}
-        <LicenceBanner status={me.data?.data_licence_status} onOpen={() => navigate('/settings/data-licence')} />
+        <LicenceBanner status={me?.data_licence_status} onOpen={() => navigate('/settings/data-licence')} />
         {csrfExpired ? (
           <Alert
             type="warning" banner closable={{ onClose: dismissCsrf }} data-testid="csrf-refresh"
@@ -128,6 +146,7 @@ function Shell() {
           />
         ) : null}
         <main className="content">
+          {!me?.id && error ? <ErrorBox error={error} /> : null}
           <Suspense fallback={<Loading />}>
             <Outlet />
           </Suspense>

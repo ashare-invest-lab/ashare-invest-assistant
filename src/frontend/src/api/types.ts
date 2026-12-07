@@ -477,6 +477,8 @@ export interface QuoteItem extends DataStatusBlock {
   amount: Decimal | null;
   /** 日线回退时为收盘日 15:00+08:00；data_as_of 为采集时点。 */
   t: DateTime | null;
+  /** 已核实的盘后快照时点，按原串与本项 t 对照。 */
+  closing_snapshot_at?: DateTime;
 }
 export interface BarsResponse extends DataStatusBlock {
   security_code: string;
@@ -634,6 +636,7 @@ export type TodayFocusRow = Omit<TerminalRow, 'security_type'> & { security_type
 // ---------- §7.3 /today 首页聚合（ETag） ----------
 export interface MoreList<T> { items: T[]; more: boolean }
 export interface TodayResponse {
+  gaps?: Gap[];
   account_id: Uuid | null;
   server_time: DateTime;
   trade_date: DateStr;

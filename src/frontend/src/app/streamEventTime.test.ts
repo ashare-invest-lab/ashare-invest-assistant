@@ -70,14 +70,15 @@ describe('M1206-RT-02 r4', () => {
     expect(s.individual().t).toBe(limit);
   });
 
-  it('B2 合法但矛盾的帧截至隔离，最早值取去重前全部可信项', () => {
+  it('B2 合法但矛盾的帧截至不影响各行使用胜出项的时点', () => {
     const s = setup();
     s.send([first, second], '2026-11-02T10:30:19+08:00');
-    for (const rows of s.rows()) expect(rows.map(r => [r.quote?.t, r.data_as_of])).toEqual([[t, start], [later, start]]);
+    for (const rows of s.rows()) expect(rows.map(r => [r.quote?.t, r.data_as_of])).toEqual([[t, t], [later, later]]);
     expect(s.individual().data_as_of).toBe(t);
     expect(s.individual(second).data_as_of).toBe(later);
     s.send([first, { ...first, t: later }], t, '2');
-    for (const rows of s.rows()) expect(rows[0]).toMatchObject({ quote: { t: later }, data_as_of: t });
+    // A3：同码较早项仍出现在帧中，本行只取胜出项。
+    for (const rows of s.rows()) expect(rows[0]).toMatchObject({ quote: { t: later }, data_as_of: later });
   });
 
   it('B2 未打开代码的可信项也参与帧最早值', () => {
@@ -86,7 +87,8 @@ describe('M1206-RT-02 r4', () => {
     s.send([second, unopened], t);
     expect(s.qc.getQueryData(['quotes', unopened.security_code])).toBeUndefined();
     expect(s.individual(second)).toMatchObject({ t: later, data_as_of: later });
-    for (const rows of s.rows()) expect(rows[1]).toMatchObject({ quote: { t: later }, data_as_of: t });
+    // A3：未打开的邻码只参与核验帧。
+    for (const rows of s.rows()) expect(rows[1]).toMatchObject({ quote: { t: later }, data_as_of: later });
   });
 
   it('B3 坏帧连合法个股一起拒，空帧及零可信项不调用 updater', () => {
@@ -124,7 +126,8 @@ describe('M1206-RT-02 r4', () => {
       s.send([{ ...first, t: item }], frame);
       s.heartbeat(item);
       expect(s.individual().data_as_of).toBe(item);
-      for (const rows of s.rows()) expect(rows[0]).toMatchObject({ quote: { t: item }, data_as_of: frame });
+      // A3：本行保留项级时点的原始偏移。
+      for (const rows of s.rows()) expect(rows[0]).toMatchObject({ quote: { t: item }, data_as_of: item });
       expect(quoteFreshnessAt(s.qc).now).toEqual(new Date(t));
     }
   });
