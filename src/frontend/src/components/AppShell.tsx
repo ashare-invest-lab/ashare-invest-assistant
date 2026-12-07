@@ -2,7 +2,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import { sessionGeneration, subscribeSession } from '../app/queryClient';
 import { Alert, Badge, Button, Dropdown, List, Popover, Tag } from 'antd';
 import { BellOutlined, DownOutlined } from '@ant-design/icons';
-import { Suspense, useCallback, useSyncExternalStore } from 'react';
+import { Suspense, useCallback, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { useMe, useMarkNotificationRead, useNotifications, useUnreadCount } from '../api/queries';
 import { NOTIFY_KIND, severityTag } from '../i18n/labels';
@@ -62,13 +63,13 @@ export function AppShell() {
   const client = useQueryClient();
   const subscribe = useCallback((listener: () => void) => subscribeSession(client, listener), [client]);
   const generation = useSyncExternalStore(subscribe, () => sessionGeneration(client));
-  return <AuthenticatedShell key={generation} />;
-}
-
-function AuthenticatedShell() {
+  // 401 清缓存会更新 generation。离开当前路由时不能再挂回会发请求的子树。
+  const [redirectingToLogin, setRedirectingToLogin] = useState(false);
+  const onAuthRequired = useCallback(() => flushSync(() => setRedirectingToLogin(true)), []);
+  if (redirectingToLogin) return <Loading />;
   return (
-    <StreamProvider>
-      <Shell />
+    <StreamProvider key={generation}>
+      <Shell onAuthRequired={onAuthRequired} />
     </StreamProvider>
   );
 }
@@ -90,10 +91,10 @@ function MainNavigation({ role }: { role?: Me['role'] }) {
   );
 }
 
-function Shell() {
+function Shell({ onAuthRequired }: { onAuthRequired: () => void }) {
   const navigate = useNavigate();
   const { data: me, error } = useMe();
-  const { csrfExpired, dismissCsrf } = useApiErrorRedirect();
+  const { csrfExpired, dismissCsrf } = useApiErrorRedirect(onAuthRequired);
   const unread = useUnreadCount();
   const logout = useLogout(() => navigate('/login', { replace: true }));
   const userMenu = [
