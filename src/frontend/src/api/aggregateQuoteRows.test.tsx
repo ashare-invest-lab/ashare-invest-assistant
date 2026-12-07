@@ -109,9 +109,10 @@ describe('M1206-RT-02 r4', () => {
     };
     const items = rows.map(({ security_code }, i) => ({ security_code, t: i ? later : t, price: '20' }));
     act(() => send(client, items));
-    expect(projected()).toEqual(items.map(item => [item.price, item.t, t]));
+    // A3：无建议的两行分别取各自项级截至。
+    expect(projected()).toEqual(items.map(item => [item.price, item.t, item.t]));
     const winners = items.map((item, i) => ({ ...item, price: '30', t: i ? '2026-11-02T10:30:30+08:00' : later }));
-    const expected = winners.map(item => [item.price, item.t, later]);
+    const expected = winners.map(item => [item.price, item.t, item.t]);
     await refetch(client, queryKey, () => {
       send(client, winners);
       expect(projected()).toEqual(expected);
@@ -139,12 +140,14 @@ describe('M1206-RT-02 r4', () => {
     expect(s.data().rows[0].quote?.price).toBe('10');
   });
 
-  it.each(['account_id', 'trade_date'] as const)('F2a 提交时 %s 已切换，重新采用 HTTP 整行', async field => {
+  it.each(['account_id', 'trade_date'] as const)('F2a 提交时 %s 已切换，保留新归属的整行', async field => {
     const initial = snapshot();
     const s = await openTerminal(initial);
     act(() => send(s.client, [{ security_code: row().security_code, t, price: '20' }]));
-    await refetch(s.client, key, () => s.client.setQueryData(key, { ...s.data(), [field]: 'changed' }));
-    expect(s.data()).toEqual(initial);
+    const current = { ...s.data(), [field]: field === 'trade_date' ? '2026-11-03' : 'changed' };
+    await refetch(s.client, key, () => s.client.setQueryData(key, current));
+    // M5：旧请求失去对新归属整行的提交资格。
+    expect(s.data()).toEqual(current);
   });
 
   it('F2a 已取消请求的返回对象不能再触发 304 仲裁', async () => {
@@ -219,7 +222,8 @@ describe('M1206-RT-02 r4', () => {
     const s = await openTerminal(initial);
     act(() => send(s.client, [{ security_code: a.security_code, price: '10', t: utc }, { security_code: b.security_code, price: '20', t: utc }]));
     const cached = s.data().rows;
-    expect(cached[0].quote).toEqual({ t: utc, price: '10', change_pct: '1', amount: '100' });
+    // A5：等瞬时且同价量的重发保留报价原串及其证据。
+    expect(cached[0].quote).toEqual(a.quote);
     await refetch(s.client, key);
     const [same, different] = s.data().rows;
     expect(same).toEqual(a);
@@ -227,7 +231,14 @@ describe('M1206-RT-02 r4', () => {
     expect(field === 'formal_close_at' ? display(same).formalLabel : display(same).pendingClose)
       .toBe(field === 'formal_close_at' ? '收盘·2026-11-02' : true);
     expect(different).toEqual(cached[1]);
-    expect(display(different)).toMatchObject({ pendingClose: false, formalLabel: null, closeTag: null });
+    // A2 保护已提交的正式终值，A5 要求真正替代待收盘快照的报价清证。
+    if (field === 'formal_close_at') {
+      expect(different).toEqual(b);
+      expect(display(different).formalLabel).toBe('收盘·2026-11-02');
+    } else {
+      expect(different.quote).toEqual({ price: '20', change_pct: '1', amount: '100', t: utc });
+      expect(display(different)).toMatchObject({ pendingClose: false, formalLabel: null, closeTag: null });
+    }
   });
 
   it.each(['change_pct', 'amount'] as const)('F2c 仅 %s 缺失也属不同价，保留无证缓存报价', async field => {
@@ -240,7 +251,7 @@ describe('M1206-RT-02 r4', () => {
     expect(s.data().rows[0]).toEqual(cached);
   });
 
-  it.each(['formal_close_at', 'closing_snapshot_at'] as const)('F2c 同一 t 原串变价量时，SSE 与 304 都不得继承 %s', async field => {
+  it.each(['formal_close_at', 'closing_snapshot_at'] as const)('F2c 同一 t 原串变价量时，SSE 与 304 按 %s 的来源仲裁', async field => {
     const rows = [row('999991.SH', close), row('999992.SH', close), row('999993.SH', close)];
     for (const r of rows) r.quote![field] = close;
     const initial = { ...snapshot(rows), session: 'closed', server_time: '2026-11-02T16:00:00+08:00' } as const;
@@ -250,16 +261,22 @@ describe('M1206-RT-02 r4', () => {
       price: i === 0 ? '11' : '10', change_pct: i === 1 ? '2' : '1', amount: i === 2 ? '200' : '100',
     }));
     act(() => applyStreamEvent(s.client, { id: '1', type: 'quote', data: { items, data_as_of: close } }));
-    const expectUnverified = () => s.data().rows.forEach((r, i) => {
+    const expectWinner = () => s.data().rows.forEach((r, i) => {
+      // A2：REST 正式收盘继续显示，A5 对待收盘快照的变价量逐字段清证。
+      if (field === 'formal_close_at') {
+        expect(r).toEqual(rows[i]);
+        expect(terminalQuoteDisplay(r, quoteFreshnessAt(s.client, s.data())).formalLabel).toBe('收盘·2026-11-02');
+        return;
+      }
       const { price, change_pct, amount } = items[i];
       expect(r.quote).toEqual({ t: close, price, change_pct, amount });
       expect(terminalQuoteDisplay(r, quoteFreshnessAt(s.client, s.data())))
         .toMatchObject({ pendingClose: false, formalLabel: null, closeTag: null });
     });
-    expectUnverified();
+    expectWinner();
     await refetch(s.client, key);
     expect(s.requests).toEqual([null, etag]);
-    expectUnverified();
+    expectWinner();
   });
 
   it('F2c 只有帧截至变化时保留已证实的缓存报价整组', async () => {
@@ -272,10 +289,12 @@ describe('M1206-RT-02 r4', () => {
       { security_code: a.security_code, t: close, price: '10' },
     ]));
     expect(s.data().rows[0].quote).toBe(quote);
-    expect(s.data().rows[0].data_as_of).toBe(t);
+    // A3：本行可信截至随收盘报价保留。
+    expect(s.data().rows[0].data_as_of).toBe(close);
     await refetch(s.client, key);
     expect(s.data().rows[0].quote).toBe(quote);
-    expect(s.data().rows[0].data_as_of).toBe(t);
+    // A3：本行可信截至随收盘报价保留。
+    expect(s.data().rows[0].data_as_of).toBe(close);
   });
 
   it('F2c 证据均一致或均缺的等时点保留缓存整组及原偏移', async () => {
@@ -419,7 +438,8 @@ describe('M1206-RT-02 r5', () => {
     for (const [id, item, at] of [['2', replay, t], ['3', s.item, later]] as const) {
       s.frame(id, [item, { ...item, security_code: '999992.SH', t: at }], at);
       s.aggregates().forEach((r, i) => {
-        expect(r.data_as_of).toBe(at);
+        // A3：邻码仅影响帧截至。
+        expect(r.data_as_of).toBe(close);
         expect(r.quote).toBe(originalQuotes[i]);
         expect(r.quote).toStrictEqual(s.quote);
       });
@@ -428,7 +448,7 @@ describe('M1206-RT-02 r5', () => {
   });
 
   it.each([
-    ['价', { price: '11' }], ['幅', { change_pct: '2' }], ['额', { amount: '101' }], ['t 原串换偏移', { t: utc }],
+    ['价', { price: '11' }], ['幅', { change_pct: '2' }], ['额', { amount: '101' }],
   ] as const)('SSE 只变%s，两聚合与个股写入本帧并删除两个证据键', (_label, delta) => {
     const s = openStream();
     const changed = { ...s.item, ...delta };
@@ -441,5 +461,16 @@ describe('M1206-RT-02 r5', () => {
     expect(s.individual()).toStrictEqual({
       ...changed, data_as_of: t, volume: s.stock.volume, gaps: s.stock.gaps, data_status: 'fresh',
     });
+  });
+
+  it('SSE 只变 t 原串换偏移时两聚合与个股保留证据', () => {
+    const s = openStream();
+    s.frame('1', [{ ...s.item, t: utc }], utc);
+    // A5：只换时区写法时整组沿用原值，包括两种证据。
+    for (const r of s.aggregates()) {
+      expect(r.quote).toStrictEqual(s.quote);
+      expect(r.data_as_of).toBe(close);
+    }
+    expect(s.individual()).toStrictEqual({ ...s.stock, data_as_of: close });
   });
 });
