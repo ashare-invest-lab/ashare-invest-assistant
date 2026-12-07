@@ -8,7 +8,7 @@ import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, judgementLimitError, judgementNoteLimitError, lessonsLimitError, normalizeJudgements } from './reviewJudgement';
+import { emptyJudgement, judgementLimitError, judgementNoteLimitError, lessonsLimitError, loneSurrogateError, normalizeJudgements } from './reviewJudgement';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 
 const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
@@ -33,6 +33,9 @@ function Reviews({ owner }: { owner: string }) {
   const [picks, setPicks] = useState<TradePick[]>([]);
   const [judgement, setJudgement] = useState(emptyJudgement);
   const [lessonsText, setLessonsText] = useState('');
+  const planId = trim(subject.plan_id);
+  const code = trim(subject.security_code).toUpperCase();
+  const subjectError = loneSurrogateError(planId) ?? loneSurrogateError(code);
   const lessons = trim(lessonsText) || null;
   const lessonsError = lessonsLimitError(lessons);
   const normalizedJudgements = normalizeJudgements([judgement]);
@@ -40,6 +43,8 @@ function Reviews({ owner }: { owner: string }) {
     ? judgementLimitError(normalizedJudgements)
     : judgementNoteLimitError([judgement], { checkLength: false });
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
+  const submitBlocked = trades.blocked || Boolean(subjectError || judgementError || lessonsError);
+  const visibleFormError = subjectError ?? formError;
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,
     onChange: (event: React.ChangeEvent<HTMLInputElement>) => setSubject({ ...subject, [name]: event.target.value }),
@@ -62,10 +67,8 @@ function Reviews({ owner }: { owner: string }) {
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (trades.blocked || create.isPending || judgementError || lessonsError) return;
+    if (submitBlocked || create.isPending) return;
     const form = new FormData(event.currentTarget);
-    const planId = trim(subject.plan_id);
-    const code = trim(subject.security_code).toUpperCase();
     const start = subject.period_start;
     const end = subject.period_end;
     if (!planId && !code) { setFormError('计划或证券至少填写一项。'); return; }
@@ -106,8 +109,8 @@ function Reviews({ owner }: { owner: string }) {
               {judgementError ? <div className="small error-box" role="alert">{judgementError}</div> : null}
             </fieldset>
             {!create.isError ? null : <ErrorBox error={create.error} prefix="保存复盘失败" />}
-            {formError ? <div className="small error-box" role="alert" data-testid="review-form-error">{formError}</div> : null}
-            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked || !!judgementError || !!lessonsError} data-testid="submit-review">保存复盘</Button></div>
+            {visibleFormError ? <div className="small error-box" role="alert" data-testid="review-form-error">{visibleFormError}</div> : null}
+            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={submitBlocked} data-testid="submit-review">保存复盘</Button></div>
           </div>
         </form>
       ) : null}

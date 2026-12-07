@@ -179,6 +179,101 @@ const loneSurrogateCases = [
   { name: '单独孤立低位', input: '\udc00' },
   { name: 'emoji 后接孤立低位', input: '😀\udc00' },
 ];
+
+describe('新建复盘主题 Unicode', () => {
+  const planId = '00000000-0000-4000-8000-000000000838';
+  describe.each([
+    { label: '计划 ID', field: 'plan_id', valid: planId },
+    { label: '证券代码', field: 'security_code', valid: subject.security_code },
+  ])('$label', ({ label, field, valid }) => {
+    it.each(loneSurrogateCases)('$name → 提示并拦截直接提交，修正后发送合法值', async ({ input }) => {
+      const user = userEvent.setup();
+      const { creations } = mockReviews();
+      server.use(http.get(`${API}/plans/${planId}`, () => HttpResponse.json({ id: planId, security_code: subject.security_code })));
+      renderAt('/reviews');
+      const form = await openCreate(user);
+      const editor = screen.getByTestId('review-create-form');
+      const subjectInput = form.getByLabelText(label);
+      const submit = form.getByTestId('submit-review');
+      const invalid = ` ${valid}${input} `;
+
+      changeInput(subjectInput, invalid);
+      expect.soft(form.queryByRole('alert')).toHaveTextContent(invalidUnicodeMessage);
+      expect.soft(submit).toBeDisabled();
+      await act(async () => { fireEvent.submit(editor); });
+      expect.soft(subjectInput).toHaveValue(invalid);
+      expect(creations).toHaveLength(0);
+
+      changeInput(subjectInput, ` ${valid} `);
+      expect(form.queryByRole('alert')).toBeNull();
+      expect(submit).toBeEnabled();
+      await user.click(submit);
+      await screen.findByText('第 1 版笔记');
+      expect(creations).toEqual([expect.objectContaining({ [field]: valid })]);
+    });
+  });
+});
+
+describe('修订复盘标签 Unicode', () => {
+  it.each([
+    { name: '孤立高位', tags: ['标签'], separator: ',', invalidSuffix: loneSurrogate },
+    { name: '孤立低位', tags: ['标签'], separator: ',', invalidSuffix: '\udc00' },
+    { name: 'emoji 后接孤立低位', tags: ['标签😀'], separator: ',', invalidSuffix: '\udc00' },
+    { name: '逗号分隔的第二项含孤立高位', tags: ['标签😀', '罕𠀀'], separator: ',', invalidSuffix: loneSurrogate },
+    { name: '顿号分隔的第二项含孤立低位', tags: ['标签😀', '罕𠀀'], separator: '、', invalidSuffix: '\udc00' },
+  ])('$name → 保留草稿并拦截直接提交，删除孤立项后发送标签', async ({ tags, separator, invalidSuffix }) => {
+    const user = userEvent.setup();
+    const { revisions } = mockReviews(version(1));
+    renderAt(DETAIL);
+    const form = await openDraft(user);
+    const editor = screen.getByTestId('review-version-draft');
+    const input = form.getByLabelText('标签');
+    const submit = form.getByTestId('review-version-submit');
+    const valid = tags.join(separator);
+    const invalid = valid + invalidSuffix;
+
+    changeInput(input, invalid);
+    const alert = form.queryByRole('alert');
+    expect.soft(alert).toHaveTextContent(invalidUnicodeMessage);
+    expect.soft(alert?.id).toBeTruthy();
+    expect.soft(input).toHaveAccessibleDescription(invalidUnicodeMessage);
+    expect.soft(submit).toBeDisabled();
+    await act(async () => { fireEvent.submit(editor); });
+    expect.soft(input).toHaveValue(invalid);
+    expect(revisions).toHaveLength(0);
+
+    changeInput(input, valid);
+    expect(form.queryByRole('alert')).toBeNull();
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    await screen.findByText('第 2 版笔记');
+    expect(revisions).toEqual([expect.objectContaining({ tags })]);
+  });
+
+  it('孤立代理项与标签数量超限提示同时可见，修复字符后仍提示数量超限', async () => {
+    mockReviews(version(1));
+    renderAt(DETAIL);
+    const form = await openDraft(userEvent.setup());
+    const input = form.getByLabelText('标签');
+    const submit = form.getByTestId('review-version-submit');
+    const valid = Array.from({ length: 51 }, (_, i) => `标签${i}`).join(',');
+    const tagLimitMessage = '标签最多 50 个。';
+
+    changeInput(input, valid + loneSurrogate);
+    expect.soft(form.getAllByRole('alert').map((alert) => alert.textContent)).toEqual(
+      expect.arrayContaining([invalidUnicodeMessage, tagLimitMessage]),
+    );
+    expect.soft(input).toHaveAccessibleDescription(expect.stringContaining(invalidUnicodeMessage));
+    expect.soft(input).toHaveAccessibleDescription(expect.stringContaining(tagLimitMessage));
+    expect(submit).toBeDisabled();
+
+    changeInput(input, valid);
+    expect(form.getByRole('alert')).toHaveTextContent(tagLimitMessage);
+    expect(input).toHaveAccessibleDescription(tagLimitMessage);
+    expect(submit).toBeDisabled();
+  });
+});
+
 const whitespace = '　'.repeat(5001) + '  ';
 const padded = `　${han} `;
 const lengthCases = [

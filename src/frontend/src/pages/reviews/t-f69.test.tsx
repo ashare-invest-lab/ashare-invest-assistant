@@ -129,7 +129,7 @@ describe('T-F69 复盘页面', () => {
     await user.type(screen.getByLabelText('结束日期'), '2026-11-30');
     await user.type(screen.getByLabelText('复盘笔记'), '新建笔记');
     await user.click(screen.getByTestId('submit-review'));
-    await waitFor(() => expect(screen.getByTestId('review-detail')).toHaveTextContent('新建笔记'));
+    await waitFor(() => expect(within(screen.getByTestId('review-notes')).getByText('新建笔记')).toBeInTheDocument());
     const createdId = router.state.location.pathname.split('/').pop();
     const created = await fetch(`${API}/reviews/${createdId}`).then((response) => response.json()) as { current_version: { outcome_metrics: { holding_return: { window: string } } } };
     expect(created.current_version.outcome_metrics.holding_return.window).toBe('2026-11-20/2026-11-30');

@@ -18,7 +18,7 @@ import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_
 import { ReviewJudgementFields } from './ReviewJudgementFields';
 import {
   emptyJudgement, incompleteJudgements, judgementCountHint, judgementDraft, judgementLimitError,
-  judgementStatus, judgementsForRevision, lessonsLimitError, maxJudgements, readJudgementRows, sameJudgements,
+  judgementStatus, judgementsForRevision, lessonsLimitError, loneSurrogateError, maxJudgements, readJudgementRows, sameJudgements,
 } from './reviewJudgement';
 
 const TIMELINE_LABELS = { review_version: '复盘版本', plan_version: '计划版本', trade: '成交' } as const;
@@ -178,6 +178,9 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const latestLessonsChanged = currentLessons !== draft.baseLessons;
   const latestTagsChanged = !sameTags(currentTags, draft.baseTags);
   const tooManyTags = tags.length > 50;
+  const tagsUnicodeError = loneSurrogateError(tags.join(','));
+  const tagsDescription = [tagsUnicodeError && 'review-version-tags-unicode', tooManyTags && 'review-version-tags-limit']
+    .filter(Boolean).join(' ') || undefined;
   // A background refetch can advance the current version while the draft is open.
   const baseChanged = draft.baseVersionNo !== currentNo;
   const judgementClearNeedsConfirmation = draft.hasRebased && !baseChanged && !judgementNeedsConfirmation
@@ -201,7 +204,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
     : baseChanged && !saveVersion.isPending ? currentNo : null;
   const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
   const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed
-    && !trades.blocked && !tooManyTags && !judgementError && !lessonsError && !saveVersion.isPending
+    && !trades.blocked && !tooManyTags && !tagsUnicodeError && !judgementError && !lessonsError && !saveVersion.isPending
     && (confirmationSnapshot === null || judgementConfirmed);
   const latestLessonsText = currentLessons ?? '暂无笔记';
   const latestTagsText = currentTags.length ? currentTags.join('、') : '（无）';
@@ -295,8 +298,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       {lessonsError ? <div id="review-version-lessons-limit" className="small error-box" role="alert">{lessonsError}</div> : null}
       <label>
         标签
-        <Input aria-label="标签" placeholder="用逗号分隔" value={draft.tags} status={tooManyTags ? 'error' : undefined}
-          aria-describedby={tooManyTags ? 'review-version-tags-limit' : undefined} disabled={saveVersion.isPending}
+        <Input aria-label="标签" placeholder="用逗号分隔" value={draft.tags} status={tagsDescription ? 'error' : undefined}
+          aria-invalid={!!tagsDescription} aria-describedby={tagsDescription} disabled={saveVersion.isPending}
           onChange={(event) => setDraft({ ...draft, tags: event.target.value })} />
       </label>
       <fieldset style={{ minWidth: 0, margin: 0, padding: 10, display: 'grid', gap: 10 }}>
@@ -339,6 +342,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
         ) : null}
       </fieldset>
       {trades.field}
+      {tagsUnicodeError ? <div id="review-version-tags-unicode" className="small error-box" role="alert">{tagsUnicodeError}</div> : null}
       {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
       {conflictVersion !== null ? (
         <div className="small error-box" role="alert" data-testid="review-version-save-error">
