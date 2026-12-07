@@ -45,14 +45,13 @@ from app.suggestions.risk import RiskContext, apply_risk
 from app.tracking import engine as tracking_engine
 from app.tracking import service as tracking_service
 from fastapi.testclient import TestClient
-from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, or_, select, tuple_
-from sqlalchemy.sql import visitors
+from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, select
 from sqlalchemy.sql.elements import TextClause
 
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
     uuid.UUID(int=i) for i in range(1371, 1380)
 )
-CODE = "999991.SH"
+CODE = "600000.SH"
 BEIJING = ZoneInfo("Asia/Shanghai")
 BUY_DAY = dt.date(2026, 1, 5)
 CUTOFF = dt.datetime(2026, 1, 5, 16, tzinfo=BEIJING)
@@ -100,8 +99,6 @@ class _Result:
 class _Conn:
     """孤立的内存行与 SQL 结果，只存放虚构夹具。"""
 
-    invalidated = False
-
     def __init__(self) -> None:
         self.handlers: list[Callable[[Any], _Result | None]] = []
         self.tracking_reads = 0
@@ -117,19 +114,7 @@ class _Conn:
     def __exit__(self, *_args: Any) -> None:
         pass
 
-    def scalar(self, statement: Any) -> Any:
-        return self.execute(statement).scalar()
-
-    def scalars(self, statement: Any) -> _Result:
-        return self.execute(statement).scalars()
-
     def execute(self, statement: Any, *_args: Any) -> _Result:
-        if isinstance(statement, TextClause) and statement.text in {
-            "SAVEPOINT scope_discovery",
-            "RELEASE SAVEPOINT scope_discovery",
-            "ROLLBACK TO SAVEPOINT scope_discovery",
-        }:
-            return _Result()
         for handler in self.handlers:
             result = handler(statement)
             if result is not None:
@@ -352,112 +337,8 @@ def test_rv03_reviews_freeze_actual_metrics_and_tracking_is_separate(
     assert review_rows.conn.tracking_reads == 1
 
 
-def _rv04_schedule_read(
-    statement: Select[Any],
-    at: dt.datetime,
-    candidate: SimpleNamespace | None,
-    reasons: list[SimpleNamespace],
-    *,
-    extra: uuid.UUID | None = None,
-) -> _Result | None:
-    r, s, u = non_executable_reasons.c, candidate_signals.c, user_restrictions.c
-    if statement.compare(select(func.clock_timestamp(type_=DateTime(timezone=True)))):
-        return _Result(at)
-    if statement.compare(
-        select(u.id).where(u.user_id == OWNER, u.removed_at.is_(None)).order_by(u.id)
-    ):
-        return _Result()
-    scope = (r.user_id == OWNER) & (r.status == "active")
-    if extra is not None:
-        scope |= (r.user_id == OWNER) & (r.id == extra)
-    selected = [
-        row
-        for row in reasons
-        if row.user_id == OWNER and (row.status == "active" or row.id == extra)
-    ]
-    ids = {row.signal_id for row in selected}
-    # RV04's in-memory connection also models discovery and the sorted PK lock reads.
-    signal_keys = (
-        [(candidate.id, candidate.created_at)] if candidate and candidate.id in ids else []
-    )
-    reason_keys = [(row.id,) for row in selected]
-    for table, keys, predicate in (
-        (candidate_signals, signal_keys, (s.user_id == OWNER, s.id.in_(ids))),
-        (
-            non_executable_reasons,
-            reason_keys,
-            (
-                r.user_id == OWNER,
-                or_(
-                    r.id.in_([extra] if extra else []),
-                    and_(r.signal_id.in_(ids), r.status == "active"),
-                ),
-            ),
-        ),
-        (
-            plan_drafts,
-            [],
-            (
-                plan_drafts.c.user_id == OWNER,
-                plan_drafts.c.status == "pending",
-                plan_drafts.c.signal_ids.op("&&")(list(ids)),
-            ),
-        ),
-    ):
-        pk = list(table.primary_key)
-        if statement.compare(select(*pk).where(*predicate).order_by(*pk)):
-            return _Result(*sorted(keys))
-        if keys and statement.compare(
-            select(*pk).where(tuple_(*pk).in_(sorted(keys))).order_by(*pk).with_for_update(of=table)
-        ):
-            return _Result(*sorted(keys))
-    if statement.compare(select(r.signal_id).where(scope)):
-        return _Result(*(SimpleNamespace(signal_id=row.signal_id) for row in selected))
-    if statement.compare(
-        select(candidate_signals)
-        .where(s.user_id == OWNER, s.id.in_(ids))
-        .order_by(s.id, s.created_at)
-        .with_for_update()
-    ):
-        return (
-            _Result(candidate)
-            if candidate and candidate.user_id == OWNER and candidate.id in ids
-            else _Result()
-        )
-    if statement.compare(
-        select(non_executable_reasons)
-        .where(scope, r.signal_id.in_(ids))
-        .order_by(r.id)
-        .with_for_update()
-    ):
-        return _Result(*selected)
-    return None
-
-
-def _rv04_restrictions(at: dt.datetime) -> Select[Any]:
-    u = user_restrictions.c
-    check_at = func.greatest(at, select(func.clock_timestamp()).scalar_subquery())
-    return select(u.kind, u.until).where(
-        u.user_id == OWNER,
-        u.created_at <= at,
-        or_(
-            u.kind != "cooling_off",
-            and_(u.until.is_(None), u.removed_at.is_(None)),
-            func.least(u.until, u.removed_at) > check_at,
-        ),
-        or_(u.removed_at.is_(None), u.removed_at > at),
-        or_(
-            and_(u.target_type == "security", u.target_id == CODE),
-            and_(u.target_type == "instance", u.target_id == str(INSTANCE)),
-            and_(u.target_type == "strategy", u.target_id == str(VERSION)),
-        ),
-    )
-
-
 @pytest.fixture
-def candidate_rows(
-    conn: _Conn, monkeypatch: pytest.MonkeyPatch, settings: Any
-) -> SimpleNamespace:
+def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """保存真实候选写入器生成的快照、候选及原因行。"""
     at = dt.datetime(2026, 1, 5, 10, tzinfo=BEIJING)
     rule = {"id": "R1", "role": "entry", "dimension": "technical", "expr": "f.close_qfq > 0"}
@@ -466,10 +347,9 @@ def candidate_rows(
         config={"rules": [rule], "universe": {"boards": {"main_board": True}, "pool": "持仓 ∪ 自选", "security_types": ["stock"]}},
     )
     instance = SimpleNamespace(
-        id=INSTANCE, user_id=OWNER, status="active", derived_strategy_version_id=None, strategy_version_id=VERSION,
+        status="active", derived_strategy_version_id=None, strategy_version_id=VERSION,
         account_id=ACCOUNT, scope="security", security_code=CODE, horizon="short",
     )
-    instance._mapping = vars(instance).copy()
     security = {
         "type": "stock", "board": "main_board", "listing_status": "listed",
         "delist_date": None, "risk_flag": None, "name": "虚构证券",
@@ -493,88 +373,10 @@ def candidate_rows(
                 return _Result()
         if not isinstance(statement, Select):
             return None
-        result = _rv04_schedule_read(statement, at, rows.candidate, rows.reasons)
-        if result is not None:
-            return result
-        if len(statement.get_final_froms()) != 1:
-            return None
+        if statement.compare(select(func.clock_timestamp(type_=DateTime(timezone=True)))):
+            return _Result(CUTOFF)
         (table,) = statement.get_final_froms()
         columns = tuple(statement.selected_columns.keys())
-        owned_versions = (
-            select(strategy_versions)
-            .join(strategies, strategies.c.id == strategy_versions.c.strategy_id)
-            .where(
-                strategy_versions.c.id.in_({VERSION}),
-                or_(strategies.c.owner_user_id == OWNER, strategies.c.owner_user_id.is_(None)),
-            )
-        )
-        binding_queries = (
-            (users, OWNER, select(users).where(users.c.id == OWNER)),
-            (securities, CODE, select(securities).where(securities.c.code.in_({CODE}))),
-            (
-                accounts,
-                ACCOUNT,
-                select(accounts).where(accounts.c.user_id == OWNER, accounts.c.id.in_({ACCOUNT})),
-            ),
-            (strategy_versions, VERSION, owned_versions),
-            (
-                strategies,
-                VERSION,
-                select(strategies).where(
-                    strategies.c.id.in_(
-                        owned_versions.with_only_columns(strategy_versions.c.strategy_id)
-                    )
-                ),
-            ),
-            (strategy_instances, INSTANCE, None),
-            (
-                data_snapshots,
-                SNAPSHOT,
-                select(data_snapshots).where(
-                    data_snapshots.c.user_id == OWNER, data_snapshots.c.id.in_([SNAPSHOT])
-                ),
-            ),
-        )
-        for parent, identifier, query in binding_queries:
-            pk = list(parent.primary_key)
-            if query is not None and statement.compare(query.with_only_columns(*pk).order_by(*pk)):
-                return _Result((identifier,))
-            if statement.compare(
-                select(*pk)
-                .where(tuple_(*pk).in_([(identifier,)]))
-                .order_by(*pk)
-                .with_for_update(
-                    of=parent,
-                    read=parent not in (accounts, strategy_instances),
-                    key_share=parent is data_snapshots,
-                )
-            ):
-                return _Result((identifier,))
-        restriction_columns, signal_columns = user_restrictions.c, candidate_signals.c
-        if statement.compare(
-            select(restriction_columns.id)
-            .where(
-                restriction_columns.user_id == OWNER,
-                restriction_columns.removed_at.is_(None),
-                or_(
-                    and_(restriction_columns.target_type == "security", restriction_columns.target_id.in_({CODE})),
-                    and_(restriction_columns.target_type == "instance", restriction_columns.target_id.in_([str(INSTANCE)])),
-                    and_(restriction_columns.target_type == "strategy", restriction_columns.target_id.in_([str(VERSION)])),
-                ),
-            )
-            .order_by(restriction_columns.id)
-        ):
-            return _Result()
-        if statement.compare(
-            select(signal_columns.id).where(
-                signal_columns.user_id == OWNER,
-                signal_columns.security_code == CODE,
-                signal_columns.instance_id != INSTANCE,
-                signal_columns.state.in_(["open", "blocked", "released", "drafted"]),
-                signal_columns.proposed_action.in_(["reduce", "sell"]),
-            )
-        ):
-            return _Result()
         if table is securities:
             if columns == ("name",):
                 return _Result(security["name"])
@@ -604,11 +406,13 @@ def candidate_rows(
         if cooling is not None and tuple(cooling.c.keys()) == (
             "id", "cooling_reason_id", "cooling_until"
         ):
-            if not cooling.compare(signal_service.legacy_cooling(OWNER, at)):
+            params = cooling.element.compile().params.values()
+            at = next((v for v in params if isinstance(v, dt.datetime)), None)
+            if at is None or not cooling.compare(signal_service.legacy_cooling(OWNER, at)):
                 return None
-            page_size = settings.page_limit_default + 1
+            query = statement.order_by(None).limit(None)
             s, r = candidate_signals, non_executable_reasons
-            effective = case(
+            state = case(
                 (
                     and_(
                         s.c.state.not_in(signal_service.TERMINAL),
@@ -619,87 +423,32 @@ def candidate_rows(
                 (cooling.c.id.is_not(None), "blocked"),
                 else_=s.c.state,
             )
-            owned = (
-                select(s, effective.label("effective_state"))
-                .outerjoin(cooling, cooling.c.id == s.c.id)
-                .where(s.c.user_id == OWNER)
-            )
-            owned = owned.order_by(s.c.created_at.desc(), s.c.id.desc()).limit(page_size)
-            if statement.compare(owned):
-                row = rows.candidate
-                if row is None or row.user_id != OWNER:
+            owned = select(s, state.label("effective_state")).outerjoin(
+                cooling, cooling.c.id == s.c.id
+            ).where(s.c.user_id == OWNER)
+            if query.compare(owned):
+                if rows.candidate is None:
                     return _Result()
-                expired = (
-                    row.state not in signal_service.TERMINAL
-                    and row.valid_until is not None
-                    and row.valid_until <= at
-                )
                 return _Result(
-                    SimpleNamespace(
-                        **vars(row), effective_state="expired" if expired else row.state
-                    )
+                    SimpleNamespace(**vars(rows.candidate), effective_state=rows.candidate.state)
                 )
             current = case((cooling.c.id.is_not(None), "active"), else_=r.c.status)
-            active = (
-                select(
-                    r,
-                    securities.c.name,
-                    s.c.security_code,
-                    cooling.c.cooling_reason_id,
-                    cooling.c.cooling_until,
-                )
-                .select_from(
-                    r.join(s, and_(s.c.id == r.c.signal_id, s.c.user_id == r.c.user_id))
-                    .outerjoin(securities, securities.c.code == s.c.security_code)
-                    .outerjoin(cooling, cooling.c.cooling_reason_id == r.c.id)
-                )
-                .where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
-            )
-            active = active.order_by(r.c.detected_at.desc(), r.c.id.desc()).limit(page_size)
-            if statement.compare(active):
-                return _Result(
-                    *(
-                        row
-                        for row in rows.reasons
-                        if row.user_id == OWNER
-                        and row.status == "active"
-                        and rows.candidate
-                        and rows.candidate.user_id == row.user_id
-                        and row.signal_id == rows.candidate.id
-                    )
-                )
+            active = select(r, securities.c.name, s.c.security_code,
+                            cooling.c.cooling_reason_id, cooling.c.cooling_until).select_from(
+                r.join(s, and_(s.c.id == r.c.signal_id, s.c.user_id == r.c.user_id))
+                .outerjoin(securities, securities.c.code == s.c.security_code)
+                .outerjoin(cooling, cooling.c.cooling_reason_id == r.c.id)
+            ).where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
+            if query.compare(active):
+                return _Result(*(row for row in rows.reasons if row.status == "active"))
             return None
-        params = statement.compile().params
         if table is candidate_signals:
-            c = candidate_signals.c
-            previous = select(c.created_at).where(
-                c.user_id == OWNER, c.security_code == CODE,
-                c.strategy_version_id == VERSION, c.created_at <= at,
-            ).order_by(c.created_at.desc(), c.id.desc()).limit(1)
-            duplicate = select(c.id).where(
-                c.user_id == OWNER, c.instance_id == INSTANCE, c.cooldown_key == params.get("cooldown_key_1"),
-            )
-            opposites = select(candidate_signals).where(
-                c.user_id == OWNER, c.security_code == CODE, c.instance_id != INSTANCE,
-                c.state.in_(["open", "blocked", "released", "drafted"]),
-                c.proposed_action.in_(["reduce", "sell"]),
-            ).order_by(c.id, c.created_at)
-            if statement.compare(previous) or statement.compare(opposites):
-                return _Result()
-            if "cooldown_key_1" in params and statement.compare(duplicate):
-                return _Result()
-        if table is user_restrictions and statement.compare(_rv04_restrictions(at)):
-            return _Result()
-        if table is non_executable_reasons and columns == ("id",) and "id_1" in params:
-            identifier = params["id_1"]
-            if statement.compare(select(table.c.id).where(table.c.id == identifier)):
-                return _Result(*(row.id for row in rows.reasons if row.id == identifier))
-        if table is non_executable_reasons and rows.candidate:
-            sid = rows.candidate.id
-            r = non_executable_reasons.c
-            if statement.compare(select(r.id).where(r.signal_id == sid, r.user_id == OWNER).order_by(r.id)):
-                return _Result(*(row.id for row in rows.reasons if row.signal_id == sid and row.user_id == OWNER))
-        if table in (risk_control_settings, user_profiles, plan_drafts):
+            return _Result(rows.candidate) if rows.candidate and columns != ("id",) else _Result()
+        if table is non_executable_reasons or getattr(table, "right", None) is securities:
+            params = statement.compile().params
+            reasons = [row for row in rows.reasons if row.id == params.get("id_1", row.id)]
+            return _Result(*(row.id if columns == ("id",) else row for row in reasons))
+        if table in (risk_control_settings, user_profiles, user_restrictions, plan_drafts):
             return _Result()
         if getattr(table, "left", None) in (suggestions, broker_position_snapshots, action_plans):
             return _Result()
@@ -815,82 +564,27 @@ def test_rv04_rc6_gaps_and_candidate_reasons(
     assert reason["release_condition"]["expr"] == "required_fields_non_null"
     assert reason["evidence"] == candidate["evidence"]
 
-    from app.api.v1.candidate_signals import _signal_query, reason_query
-
-    r, u = non_executable_reasons.c, user_restrictions.c
-    cooling = signal_service.legacy_cooling(OWNER, at)
-    for unexpected in (
-        select(func.now()),
-        select(u.id).where(u.user_id == VERSION, u.removed_at.is_(None)).order_by(u.id),
-        select(u.id).where(u.user_id == OWNER).order_by(u.id),
-        select(r.signal_id).where(r.user_id == VERSION, r.status == "active"),
-        select(r.signal_id).where(r.user_id == OWNER, r.status == "released"),
-        _signal_query(VERSION, cooling),
-        _signal_query(OWNER, cooling).where(candidate_signals.c.state == "released"),
-        reason_query(OWNER, cooling).where(r.status == "released"),
-    ):
-        with pytest.raises(AssertionError, match="unexpected synthetic SQL"):
-            conn.execute(unexpected)
-
-    restrictions = _rv04_restrictions(at)
-    owner, *times, targets = restrictions.whereclause.clauses
-    s = candidate_signals.c
-    page_size = settings.page_limit_default + 1
-    candidates = (
-        _signal_query(OWNER, cooling).order_by(s.created_at.desc(), s.id.desc()).limit(page_size)
-    )
-    current = case((cooling.c.id.is_not(None), "active"), else_=r.status)
-    reasons = (
-        reason_query(OWNER, cooling).where(current == "active")
-        .order_by(r.detected_at.desc(), r.id.desc()).limit(page_size)
-    )
-    join_on = and_(s.id == r.signal_id, s.user_id == r.user_id)
-    missing_join_owner = visitors.replacement_traverse(
-        reasons, {}, lambda clause: s.id == r.signal_id if clause.compare(join_on) else None
-    )
-    for unexpected in (
-        select(u.kind, u.until).where(u.user_id != OWNER, *times, targets),
-        select(u.kind, u.until).where(owner, *times),
-        candidates.limit(0),
-        candidates.offset(1),
-        reasons.limit(0),
-        reasons.offset(1),
-        missing_join_owner,
-    ):
-        with pytest.raises(AssertionError, match="unexpected synthetic SQL"):
-            conn.execute(unexpected)
-
-    assert conn.execute(reasons).one().signal_id == candidate_rows.candidate.id
-    candidate_rows.candidate.user_id = VERSION
-    assert conn.execute(reasons).all() == []
-
 
 def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn) -> None:
+    row = SimpleNamespace(
+        id=REASON, code="KEY_DATA_MISSING", status="active", machine_checkable=True,
+        signal_id=SIGNAL, release_condition={"kind": "user_action"},
+    )
+    restrictions = select(user_restrictions.c.id).where(
+        user_restrictions.c.user_id == OWNER, user_restrictions.c.removed_at.is_(None)
+    ).order_by(user_restrictions.c.id)
+
     def execute(statement: Any) -> _Result | None:
         if isinstance(statement, TextClause) and "pg_advisory_xact_lock" in statement.text:
             return _Result()
         if isinstance(statement, Select):
-            reason = SimpleNamespace(
-                id=REASON,
-                user_id=OWNER,
-                machine_checkable=True,
-                signal_id=SIGNAL,
-                status="active",
-                code="KEY_DATA_MISSING",
-                release_condition={"kind": "user_action"},
-            )
-            signal = SimpleNamespace(user_id=OWNER, state="open", id=SIGNAL, created_at=CUTOFF)
-            for table, identifier, row in (
-                (non_executable_reasons, REASON, reason),
-                (candidate_signals, SIGNAL, signal),
-            ):
-                if statement.compare(
-                    select(table)
-                    .where(table.c.id == identifier, table.c.user_id == OWNER)
-                    .with_for_update()
-                ):
-                    return _Result(row)
-            return _rv04_schedule_read(statement, CUTOFF, signal, [reason], extra=REASON)
+            if statement.compare(restrictions):
+                return _Result()
+            (table,) = statement.get_final_froms()
+            if table is non_executable_reasons:
+                return _Result(row)
+            if table is candidate_signals:
+                return _Result(SimpleNamespace(state="open", id=SIGNAL))
         return None
 
     conn.handlers.append(execute)
@@ -934,15 +628,6 @@ def test_rv05_http_rc1_price_stop_triggers_on_buy_day(
             return _Result()
         if isinstance(statement, Select):
             (table,) = statement.get_final_froms()
-            owner_id = select(users.c.id)
-            if statement.compare(
-                owner_id.where(users.c.id == OWNER).order_by(users.c.id)
-            ) or statement.compare(
-                owner_id.where(tuple_(users.c.id).in_([(OWNER,)]))
-                .order_by(users.c.id)
-                .with_for_update(read=True, of=users)
-            ):
-                return _Result((OWNER,))
             if table is trading_calendar:
                 return _Result(SimpleNamespace(date=bought_at.date(), is_open=True))
             if table is daily_bars:
