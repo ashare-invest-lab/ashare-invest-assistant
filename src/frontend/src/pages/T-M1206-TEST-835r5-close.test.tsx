@@ -101,8 +101,7 @@ describe.each([
     }
   });
 
-  // reason: T-M1206-835-F4
-  it.fails('个股变价变时点后不能把旧待终值说明显示在新报价旁', async () => {
+  it('个股变价变时点后不能把旧待终值说明显示在新报价旁', async () => {
     const { head, change } = await openStock(t, wallClock, true);
     expect(head.getByTestId('quote-gap-note')).toHaveTextContent('待日线终值');
     const cached = await change('2026-11-02T15:00:11+08:00');

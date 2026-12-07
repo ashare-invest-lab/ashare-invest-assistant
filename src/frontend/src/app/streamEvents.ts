@@ -16,6 +16,7 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { isQuoteDecimal } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -93,18 +94,16 @@ const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
-function isDecimal(value: unknown): value is string {
-  return typeof value === 'string' && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/.test(value)
-    && Number.isFinite(Number(value));
-}
-
 function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
-  if (!isRecord(value) || !['security_code', 'name', 'price', 'change_pct', 'amount', 't'].every(key => own(value, key))) return null;
-  const { security_code, name, price, change_pct, amount, t } = value;
-  if (typeof security_code !== 'string' || !security_code || typeof name !== 'string' || !isDecimal(price)
-    || !(change_pct === null || isDecimal(change_pct)) || !(amount === null || isDecimal(amount))
-    || !isTrustedEventTime(t, nowMs)) return null;
-  return { code: security_code, patch: { name, price, change_pct, amount, t } };
+  if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
+  if (!own(value, 'name') || typeof value.name !== 'string') return null;
+  if (!own(value, 'price') || typeof value.price !== 'string' || !isQuoteDecimal(value.price)) return null;
+  if (!own(value, 'change_pct') || !own(value, 'amount') || !own(value, 't')) return null;
+  const { name, price, change_pct, amount, t } = value;
+  if (!(change_pct === null || (typeof change_pct === 'string' && isQuoteDecimal(change_pct)))) return null;
+  if (!(amount === null || (typeof amount === 'string' && isQuoteDecimal(amount)))) return null;
+  if (!isTrustedEventTime(t, nowMs)) return null;
+  return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
@@ -238,6 +237,10 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
           if (!replay) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
+            const { gaps } = next;
+            if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
+              next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
+            }
           }
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });

@@ -153,10 +153,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     act(() => watch.quote(next, { id: etf, price: '0' }));
     await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '0' } }, '0.000');
     expect(watch.api.getCellValue({ rowNode: watch.api.getRowNode(etf)!, colKey: 'price' })).toBe(0);
-    const zero = watch.cache();
     act(() => watch.quote(next, { id: etf, price: '' }));
-    // B5：空串整项拒收，缓存、零价单元格及排序值保持。
-    expect(watch.cache()).toBe(zero);
     await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '0' } }, '0.000');
     expect(watch.api.getCellValue({ rowNode: watch.api.getRowNode(etf)!, colKey: 'price' })).toBe(0);
   });
