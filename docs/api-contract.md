@@ -10,7 +10,7 @@
 
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
-- T-M1207-DOC-A2-862（2026-12-07，不升版本）。§7.9 登记补采缺口只读告警：独立开关 `daily_bars_gapfill_alerts_enabled` 默认关闭；开启时 `GET /admin/ingest/status` 增加 `daily_bars_gapfill` 与八个固定文案告警键。§8 在 `quote` 字段与收包规则中写入收盘证据保留口径：同价、同一 `t` 原串且其余传入非空数值等值时，`change_pct` 或 `amount` 的显式 `null` 仅清对应字段并保留已有收盘证据及待终值缺口；`price` 为 `null`，或 `t` 原串改变、任一传入的非空价幅额数值变化时，清除原报价的 `closing_snapshot_at`、`formal_close_at` 及个股 `quotes.close_pending`。同条并记 §7.1，`GET /me` 的 HTTP 200 仅在正文带非空字符串 `id` 时可确认当前用户。空 `id`、缺 `id` 或正文为 `null`/空/非对象时拒绝确认且不映射为 `401`，未登录只由 `401 AUTH_REQUIRED` 判定。
+- T-M1207-DOC-A2-862（2026-12-07，不升版本）。§7.9 登记补采缺口只读告警：独立开关 `daily_bars_gapfill_alerts_enabled` 默认关闭；开启时 `GET /admin/ingest/status` 增加 `daily_bars_gapfill` 与八个固定文案告警键。§8 在 `quote` 字段与收包规则中写入收盘证据保留口径：同价、同一 `t` 原串且其余传入非空数值等值时，`change_pct` 或 `amount` 的显式 `null` 仅清对应字段并保留已有收盘证据及待终值缺口；`price` 为 `null`，或 `t` 原串改变、任一传入的非空价幅额数值变化时，清除原报价的 `closing_snapshot_at`、`formal_close_at` 及个股 `quotes.close_pending`。同条并记 §7.1，`GET /me` 的 HTTP 200 仅在正文带非空字符串 `id` 时可确认当前用户。空 `id`、缺 `id` 或正文为 `null`/空/非对象时拒绝确认且不映射为 `401`，未登录只由 `401 AUTH_REQUIRED` 判定。本轮标明 §7.9 待 T-M1207-MR-AB-A2 落地，终值可见性按 `daily-bars-source.md` §11.4 判定。§8 价幅额可空、收盘证据保留和空简称拒收待 SSE-NULL 合入。可信的帧级 `data_as_of` 与最早合格项时点矛盾时，仍更新报价并保留各行原有聚合截至。§7.1 的当前用户确认规则待 #853 合入后生效。
 - T-M1206-DOC-841（2026-12-06，不升版本，编排者已批，来源 #841、T-M1206-REV-841）。市场概览的 `Breadth` 增加 `missing_change`。`MarketBasis.trading` 与 `intraday_observation.trading` 统计成交家数，含缺涨跌幅比较值的成交行。比例分母与复盘冻结使用方向样本 `up + flat + down`，即内部 `direction_count`。`market.breadth` 的适用文案合并为一条，同一响应的 gap 按 `(key, reason)` 去重。详细映射见 [T-A219](contracts/T-A219-market-overview.md)。r2 依据 #841@`f3465564` 与 T-M1206-REV-843（治理员退回，评论 7457853352），对齐 B1 涨跌幅来源、B2 成交与宽度界限、B3 收盘行准入、B5 顶层行情时点、B7 逐码指数缺口和 B8 全市场涨跌停，恢复 B9 前端契约断言使用的端点锚点和键清单。
 - T-M1206-HTTP-MALFORMED-DOC（2026-12-07，不升版本）。对齐行情严格 ISO 接收格式、服务端零容差、客户端 SSE 接收钟加 5 分钟（取值依据与部署时钟差未验证）及日线整日完成所用的采集证据。r2 明确 H1 按写入计数豁免采集时点核验，快照 17:10 的入选下界仅适用于快照日当日行。
 - T-M1206-RT-03-F1（2026-12-07，不升版本）。区分 15:00 市场时点与 17:10 正式日线资格，列明行情读口、独立选批与发布路径，并核对现行项级 `data_as_of=t` 和 `publish_quote` 返回值。§5.1、§7.3 登记既有 `closing_snapshot_at`，§8 补充 SSE 证据键省略规则。T-A232 §2.1 记录非有限日线 `close` 与前收的现行处理及 A4 差异。
@@ -962,7 +962,7 @@ RS-02 受影响入口与验收（按入口）：
 | POST | `/me/data-licence/test` 🔒 | 让 `ingest` 用本人证书调用一次轻量接口 | → `202 {verification_id: uuid}`，结果经 SSE `data_licence` 与 `GET /me/data-licence` 获取；未设置 → `409 DATA_LICENCE_NOT_SET`；5 次/小时 → `429 RATE_LIMITED`；采集暂停 → `503 INGEST_PAUSED`；管理员暂停期间 → `409 DATA_LICENCE_UNAVAILABLE{status:"paused_by_admin"}`（v0.2.8）；证书设置开关关闭时 → `503 MAINTENANCE`，先于上述各项判断（v0.2.8 补充；本接口无请求体，所以 503 最先，v0.2.9 写明） |
 | GET/PATCH | `/admin/users` 🛡 · `/admin/users/{id}` 🛡 | 审核和停用账号 | GET 列表分页（§1.2）`?status=&q=`，元素 `AdminUser {id, username, display_name, status: account_status, role, apply_note: string \| null, created_at, register_ip_region: string \| null（粗粒度）, same_ip_registrations: int, same_ip_flag: boolean（超过 plan 6.1 `admin.same_ip_highlight_threshold`，只作提示）, review_reason: string \| null, reviewed_at: string(datetime) \| null, last_login_at: string(datetime) \| null}`；PATCH `{status: "approved"\|"rejected"\|"disabled", reason: string(≤200) \| null}`：`rejected`、`disabled`，以及从 `disabled` 恢复为 `approved` 时 `reason` 必填，否则 `400 VALIDATION_ERROR`（v0.2.4 #12） |
 
-`GET /me` 返回 HTTP 200 时，只有正文带非空字符串 `id` 才能确认当前用户。`id` 为空串、缺 `id`、或响应体为 `null`/空/非对象时，拒绝确认（查询为失败，不把该正文写成成功 `Me`），不视为未登录，也不映射为 `401`。未登录只由服务端 `401 AUTH_REQUIRED` 判定。仅缺 `role` 且 `id` 为合法非空字符串时可以确认成功，但不授予管理权限。客户端确认当前用户时不强制 `id` 为 UUID 格式。
+以下当前用户确认规则**待 #853 合入后生效**（头 `f772ce21` 已有 `readVerifiedMe`）。现行 `main` 的 `useMe` 仍直接调用 `apiGet('/me')`，损坏的 HTTP 200 响应可能被当成查询成功。`GET /me` 返回 HTTP 200 时，只有正文带非空字符串 `id` 才能确认当前用户。`id` 为空串、缺 `id`、或响应体为 `null`/空/非对象时，拒绝确认（查询为失败，不把该正文写成成功 `Me`），不视为未登录，也不映射为 `401`。未登录只由服务端 `401 AUTH_REQUIRED` 判定。仅缺 `role` 且 `id` 为合法非空字符串时可以确认成功，但不授予管理权限。客户端确认当前用户时不强制 `id` 为 UUID 格式。
 
 #### 管理端用户 PATCH 的状态迁移与判定顺序（v0.2.9 #42，T-B150 评审）
 
@@ -1584,7 +1584,7 @@ RV-06 验收（按入口）：
 
 **§7.9 补采缺口只读告警**
 
-`GET /admin/ingest/status` 沿用 §1.3 的管理员访问规则。补采告警由服务端生成，管理页沿用现有轮询并按响应顺序原样显示 `message`。独立开关 `daily_bars_gapfill_alerts_enabled` 默认 `false`。关闭时省略顶层 `daily_bars_gapfill`，撤去下表的新增告警及其汇总，已有响应字段及告警继续按各自口径输出。开启时返回 `daily_bars_gapfill`，仅在有触发条件时追加相应告警。整个响应无告警时沿用 `alerts: []`。
+本节**尚未落地，待 T-M1207-MR-AB-A2**。现行 `GET /admin/ingest/status` 服务端尚无独立开关 `daily_bars_gapfill_alerts_enabled` 与下表八键投影。独立开关默认关闭（`false`），开启路径与投影待 A2 实施后生效。`GET /admin/ingest/status` 沿用 §1.3 的管理员访问规则。补采告警由服务端生成，管理页沿用现有轮询并按响应顺序原样显示 `message`。关闭时省略顶层 `daily_bars_gapfill` 及下表的新增告警和汇总，已有响应字段及告警继续按各自口径输出。A2 实施后，开启时返回 `daily_bars_gapfill`，仅在有触发条件时追加相应告警。整个响应无告警时沿用 `alerts: []`。
 
 #### 告警键
 
@@ -1601,7 +1601,7 @@ RV-06 验收（按入口）：
 | `daily_bars.gapfill.send_uncertain` | `critical` | 原任务范围、预约、实发或回执证据不全，无法排除相关页已经发出或无法核清发送结果（`send_uncertain`） | 日线补采发送证据不明，相关页需核对。 |
 | `daily_bars.gapfill.pending` | `warning` | N1 日线扫描失败（`scan_failed`）、已授权数据源读取失败（`projection_read_failed`）、状态失鲜或快照无法验证（`snapshot_unverified`），或日历、终值、停牌与归属证据不足以判缺（`coverage_unverified`） | 日线补采状态待核。 |
 
-判缺限获批范围内的沪深不复权日线。A 段采用当前用户名单、本人有效许可和本次授权日期的交集，按查询时点可见的 N1 日线证据判定。该交易日北京时间 15:00 是收盘候选边界，17:10（`FINAL_AFTER`）是日线终值门槛。收盘候选以该行 `fetched_at` 核验，终值同时要求该行 `fetched_at` 达到终值门槛且不晚于查询时点。已齐、已证停牌、早到待验证及同键不可读均从已确认缺口中排除；不能确认覆盖度的部分标待核。N1 混合缺数汇总须先按上述口径核对。
+判缺限获批范围内的沪深不复权日线。A 段采用当前用户名单、本人有效许可和本次授权日期的交集，按查询时点可见的 N1 日线证据判定。该交易日北京时间 15:00 是收盘候选边界，17:10（`FINAL_AFTER`）是日线终值门槛。收盘候选以该行 `fetched_at` 核验。终值可见性按 [日线来源契约](contracts/daily-bars-source.md) §11.4 判定。原行属本人、已达终值门槛且 `fetched_at` 不晚于查询时点时，使用原行。否则，若有归属本人且 `fetched_at` 不晚于查询时点的有效重收证据，使用证据值，以证据时刻作为 `final_fetched_at` 和终值可见门槛。两者皆无则判为非终值。原行 `fetched_at` 不得被证据时刻写回。已齐、已证停牌、早到待验证及同键不可读均从已确认缺口中排除；不能确认覆盖度的部分标待核。N1 混合缺数汇总须先按上述口径核对。
 
 停批、额度及闩各按独立证据判断。只凭影响域或计时暂停不能判定硬停。能确认停批但截止缺证时，保留停批告警，省略截止并同时标待核；存在硬停或不明已发的证据时给出相应 `critical`。103/429 立即停批，触发请求不重试。103/429/101 计时暂停的截止仅在可证时展示。到期后只许 B2 在复核通过时续跑可证未发出的页。截止展示、届满和告警消失均不构成放行。
 
@@ -2024,20 +2024,20 @@ RV-05 验收（按入口）：
 
 `quote` 帧项内省略 `closing_snapshot_at` 与 `formal_close_at`。帧的 `t` 只描述该项行情时点，客户端不得根据帧时点、同码同一时点或既有证明为一条变化后的行情补签。需要证明时读取对应 REST 响应。此条登记既有出线范围，SSE 线协议保持原样。
 
-**`quote` 字段与收包规则**。本节独立定义 SSE `quote`。HTTP 快照的可空口径见 §9.1，HTTP 可空性不外推到 SSE，SSE 字段可空性也不改变 HTTP 返回形状。`items[]` 的六个键与帧级 `data_as_of` 均须出现。
+**`quote` 字段与收包规则**。下述价幅额 JSON `null` 接纳、收盘证据保留和空 `name` 拒收规则**待 SSE-NULL（T-M1207-SSE-NULL-APPLY，头 `3e2ccf55`）合入后生效**。现行 `main` 客户端仍拒收价幅额含 `null` 的项。本节独立定义 SSE `quote`。HTTP 快照的可空口径见 §9.1，HTTP 可空性不外推到 SSE，SSE 字段可空性也不改变 HTTP 返回形状。`items[]` 的六个键与帧级 `data_as_of` 均须出现。
 
-| 字段 | 类型 | JSON `null` 的处理 |
+| 字段 | 类型 | JSON `null` 的处理及其他收包规则 |
 | --- | --- | --- |
 | `items[].security_code` | 非空 `string`，证券代码见 §1 | 拒收该项。 |
-| `items[].name` | 非空 `string`，证券简称见 §1 | 拒收该项。 |
+| `items[].name` | 非空 `string`，证券简称见 §1 | 为 `null` 或去首尾空白后为空串时，拒收该项。 |
 | `items[].price` | `string(decimal) \| null` | 该时点价格缺失，清空缓存旧价。 |
 | `items[].change_pct` | `string(decimal) \| null` | 该时点涨跌幅缺失，清空缓存旧幅。 |
 | `items[].amount` | `string(decimal) \| null`，单位元 | 该时点成交额缺失，清空缓存旧额。 |
 | `items[].t` | 非空 `string(datetime)` | 拒收该项。 |
-| `data_as_of` | 非空 `string(datetime)`，取帧内已纳入项中最早瞬时对应的 `t` 原串 | 拒收整帧。 |
+| `data_as_of` | 非空 `string(datetime)`，取帧内已纳入项中最早瞬时对应的 `t` 原串 | 缺失或未通过接收钟可信校验时不处理该帧。通过校验但与合格项最早 `t` 原串所表示的时点不一致时，仍更新合格项报价，保留各行原有聚合截至。 |
 
 - 发布投影由 `realtime_publish.py:build_quote_data` 检查项级时点及发布截止。价幅额部分或全部为 `null` 的项在时点合格时仍可纳入。`price`、`amount` 由 `_number_text` 投影，`change_pct` 由 `change_pct_text` 投影，`volume` 不在本帧中。
-- 价幅额的非空值使用 §1 的十进制字符串。空值仅用显式 JSON `null`。任一项级必填键缺失、为空串、类型不符，或价幅额字符串不符合十进制格式、项级 `t` 无效时，拒收该项，同帧其他合格项继续处理。缺键没有“沿用旧值”的语义。帧级 `data_as_of` 缺失或不合格时拒收整帧。
+- 价幅额的非空值使用 §1 的十进制字符串。空值仅用显式 JSON `null`。任一项级必填键缺失、为空串、类型不符，或价幅额字符串不符合十进制格式、项级 `t` 无效时，拒收该项，同帧其他合格项继续处理。缺键没有“沿用旧值”的语义。帧级 `data_as_of` 缺失、格式无效或时点不可信时不处理该帧。通过接收钟可信校验后，若 `data_as_of` 与合格项最早 `t` 原串解析出的时点不一致，仍更新合格项报价，保留各行原有聚合截至。
 - 项级 `t` 早于已有同码报价时拒绝该项的缓存更新。合格项写入时，显式 `null` 覆盖对应字段的旧值，缓存写为 `null`、展示为缺失，同项其他有效字段及 `t` 照常更新。价幅额全部为 `null` 时仍保留项级 `t`。不得将空值转换为零或空串，也不得将旧值与新时点拼接。
 - 合格项的 `price` 为 `null`，或与旧报价相比 `t` 原串改变、任一传入的非空价幅额数值发生变化时，清除原报价的 `closing_snapshot_at`、`formal_close_at` 及个股 `quotes.close_pending`，其余缺口保序保留。旧报价存在、价格非空且数值等值、`t` 原串相同、其余传入的非空数值也等值时，`change_pct` 或 `amount` 的显式 `null` 仅清对应字段，并保留已有的收盘证据及待终值缺口。价格缺失时不展示收盘价、待日线终值提示或依赖现价的衍生值。SSE `quote` 本身不提供收盘证据。
 
