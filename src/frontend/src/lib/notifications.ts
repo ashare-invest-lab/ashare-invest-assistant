@@ -13,7 +13,7 @@ export function projectNotification(n: NotificationInput): Notification {
 export function compareNotificationTime(a: string, b: string): number {
   const delta = Date.parse(a) - Date.parse(b);
   if (delta !== 0) return delta;
-  const tail = (s: string) => (s.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? '').padEnd(9, '0').slice(3);
+  const tail = (s: string) => (s.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/)?.[1] ?? '').slice(3).replace(/0+$/, '');
   return tail(a).localeCompare(tail(b));
 }
 export function latestNotifications(rows: readonly NotificationInput[]): Notification[] {
@@ -53,6 +53,9 @@ export function notificationRefRoute(ref: NotificationRef): string | null {
 }
 /** 每个QueryClient内保存通知最新version，不写浏览器持久化；退出清空查询时一并清空。 */
 const remembered = new WeakMap<QueryClient, Map<string, Notification>>();
+export function clearNotificationVersions(client: QueryClient) {
+  remembered.get(client)?.clear();
+}
 function versions(qc: QueryClient) {
   let rows = remembered.get(qc);
   if (!rows) {

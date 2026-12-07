@@ -152,11 +152,18 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd "pg_isready -U aia -d aia" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7.4.12-alpine3.21@sha256:8da19c7399dca900c6822a1cf30f9d2285585e2c4b457ff4095b0f4500054d3f
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       # CI 专用口令（与 contract/migrations 一致），不是真实密钥；驱动用 psycopg 与用例注释一致。
       TT41_DATABASE_URL: postgresql+psycopg://aia:ci-only@127.0.0.1:5432/aia
       # 独立 head 测试库；AIA 测试会迁移、清理并写入该库，不能与 TT41 共用 aia。
       AIA_TEST_DATABASE_URL: postgresql://aia:ci-only@127.0.0.1:5432/o67_aia_test
+      # 供 shard 4 的 RT-03 SSE 夹具及其他读取此变量的用例使用，与 contract 的 REDIS_URL 同端口同库。
+      AIA_TEST_REDIS_URL: redis://127.0.0.1:6379/0
       DATABASE_URL: postgresql://aia:ci-only@127.0.0.1:5432/aia
       # T-O67：正式 A2–A31 读 PGHOST/PGPORT/PGUSER（缺则 skip）；口令走 PGPASSWORD / libpq，不进测试源码 URL。
       PGHOST: 127.0.0.1
@@ -179,6 +186,29 @@ jobs:
           printf 'PLAYWRIGHT_BROWSERS_PATH=%s/o-ci1-browsers\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           printf 'AIA_CI_FAILURE_TRACE=%s/o-ci1-res/failures.jsonl\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           printf 'AIA_CI_TEMPLATE_RECEIPT=%s/o-ci1-templates/resources.json\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: 关闭 TimescaleDB 遥测（避免 DROP DATABASE FORCE 间歇 ObjectInUse）
+        env:
+          AIA_CI_PG_SERVICE_ID: ${{ job.services.db.id }}
+        run: |
+          set -euo pipefail
+          # PG16 的 DROP DATABASE FORCE 最多等 5 秒让其余会话退出。
+          # 出处：PostgreSQL REL_16_STABLE 的 src/backend/storage/ipc/procarray.c，CountOtherDBBackends。
+          docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+            -c "ALTER SYSTEM SET timescaledb.telemetry_level = 'off'"
+          docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+            -c "SELECT pg_reload_conf()"
+          # pg_reload_conf 只发 SIGHUP，新会话生效有毫秒级延迟，故最多重试 10 次
+          telemetry_level=
+          for _ in $(seq 10); do
+            telemetry_level=$(docker exec "$AIA_CI_PG_SERVICE_ID" psql -U aia -d aia -v ON_ERROR_STOP=1 \
+              -tAc "SHOW timescaledb.telemetry_level")
+            [[ "$telemetry_level" == off ]] && break
+            sleep 0.5
+          done
+          if [[ "$telemetry_level" != off ]]; then
+            printf 'timescaledb.telemetry_level 应为 off，实际为 %s\n' "$telemetry_level" >&2
+            exit 1
+          fi
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}

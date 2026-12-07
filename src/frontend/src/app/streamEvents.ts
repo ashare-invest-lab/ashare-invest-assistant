@@ -1,3 +1,7 @@
+import { isTrustedEventTime } from './streamEventTime';
+import { aggregateSource, recordAggregateSource, projectedAsOf, replacementStatus, hasLicenceGap, restBlocksQuote, type Aggregate } from '../api/aggregateQuoteSource';
+import { sameQuote, sameQuoteTime } from '../lib/quoteIdentity';
+import { sessionGeneration } from './queryClient';
 import { apiGet, clearEtagCache } from '../api/client';
 import { ENUMS } from '../api/enums';
 import { nk, readUnreadNotifications } from '../api/notificationQueries';
@@ -9,8 +13,8 @@ import { compareNotificationTime, isNotificationInput, latestNotifications, proj
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
-import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
+import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
@@ -21,13 +25,22 @@ export function parseStreamMessage(m: SseMessage): ParsedStreamEvent | null {
   if (!isStreamEventType(m.event)) return null;
   try {
     const raw: unknown = JSON.parse(m.data);
-    if (m.event === 'reset') {
-      if (!raw || typeof raw !== 'object') return null; const reset = raw as Record<string, unknown>;
-      if (!['expired', 'unknown'].includes(String(reset.reason)) || !(reset.latest_event_id === null || typeof reset.latest_event_id === 'string' && /^\d+$/.test(reset.latest_event_id))) return null;
-    }
+    if (!isRecord(raw) || (m.id !== null && !isResumeId(m.id))) return null;
     if (m.event === 'data_status' && (!isRecord(raw) || typeof raw.dataset !== 'string' || !raw.dataset
       || !ENUMS.data_status.some(status => status === raw.data_status)
       || (raw.data_as_of !== null && zonedQuoteTime(raw.data_as_of) === null))) return null;
+    // 以下载荷至少要包含用于投影或选择失效查询的业务字段。
+    if (m.event === 'report' && (typeof raw.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw.date)
+      || zonedQuoteTime(raw.date + 'T00:00:00Z') === null)) return null;
+    if (m.event === 'suggestion' && (typeof raw.security_code !== 'string' || !isRecord(raw.summary)
+      || typeof raw.summary.id !== 'string' || !Array.isArray(raw.summary.actions))) return null;
+    const identifier = { candidate_signal: 'id', reason_released: 'signal_id', plan_draft_ready: 'plan_draft_id',
+      plan_triggered: 'plan_id', signal: 'signal_event_id', data_licence: 'status' } as const;
+    if (Object.hasOwn(identifier, m.event)) {
+      const value = raw[identifier[m.event as keyof typeof identifier]];
+      if (typeof value !== 'string' || !value) return null;
+    }
+    if (m.event === 'reset' && !isStreamReset(raw)) return null;
     if (m.event === 'notification' && !isNotificationInput(raw)) return null;
     const data = m.event === 'notification' && isNotificationInput(raw) ? projectNotification(raw) : raw;
     return { id: m.id, type: m.event, data: data as StreamEventMap[StreamEventType] };
@@ -38,10 +51,15 @@ export function parseStreamMessage(m: SseMessage): ParsedStreamEvent | null {
 
 /** 首页与终端都是聚合视图：多数业务事件都会让它们变化（ETag 未变时服务端回 304，代价很小） */
 const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
-const pendingAggregateResets = new WeakMap<QueryClient, Promise<void>>();
+const pendingAggregateResets = new WeakMap<QueryClient, { generation: number; done: Promise<void> }>();
+
+function pendingAggregateReset(qc: QueryClient) {
+  const reset = pendingAggregateResets.get(qc);
+  return reset?.generation === sessionGeneration(qc) ? reset.done : undefined;
+}
 
 function restartAggregateReads(qc: QueryClient, reset = false) {
-  const full = reset || pendingAggregateResets.has(qc);
+  const full = reset || pendingAggregateReset(qc) !== undefined;
   if (full) {
     clearEtagCache(['/terminal', '/today']);
   }
@@ -52,15 +70,15 @@ function restartAggregateReads(qc: QueryClient, reset = false) {
   });
   if (full) {
     const run = Promise.all(reads).then(() => {
-      if (pendingAggregateResets.get(qc) === run) pendingAggregateResets.delete(qc);
+      if (pendingAggregateResets.get(qc)?.done === run) pendingAggregateResets.delete(qc);
     });
-    pendingAggregateResets.set(qc, run);
+    pendingAggregateResets.set(qc, { generation: sessionGeneration(qc), done: run });
   }
 }
 
 const inv = (qc: QueryClient, ...keys: QueryKey[]) => {
   // reset 尚未收齐两页时，业务通知触发的聚合读也要接续该次全量恢复。
-  const pending = pendingAggregateResets.has(qc);
+  const pending = pendingAggregateReset(qc) !== undefined;
   let restart = false;
   for (const queryKey of keys) {
     if (pending && AGGREGATES.some(([name]) => queryKey[0] === name)) restart = true;
@@ -75,39 +93,47 @@ const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
-function quotePatch(value: unknown): QuoteUpdate | null {
-  if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
-  if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
-  const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  if (zonedQuoteTime(t) === null) return null;
-  return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
+function isDecimal(value: unknown): value is string {
+  return typeof value === 'string' && /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?$/.test(value)
+    && Number.isFinite(Number(value));
+}
+
+function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
+  if (!isRecord(value) || !['security_code', 'name', 'price', 'change_pct', 'amount', 't'].every(key => own(value, key))) return null;
+  const { security_code, name, price, change_pct, amount, t } = value;
+  if (typeof security_code !== 'string' || !security_code || typeof name !== 'string' || !isDecimal(price)
+    || !(change_pct === null || isDecimal(change_pct)) || !(amount === null || isDecimal(amount))
+    || !isTrustedEventTime(t, nowMs)) return null;
+  return { code: security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
 function isAtLeastAsNew(incoming: string, current: string | null | undefined): boolean {
-  return !current || zonedQuoteTime(current) === null || compareNotificationTime(incoming, current) >= 0;
+  return !current || (zonedQuoteTime(current) === null ? incoming >= current : compareNotificationTime(incoming, current) >= 0);
 }
 
-function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
-  rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
+function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of' | 'suggestion'>>(
+  qc: QueryClient, key: QueryKey, rows: T[], freshness: QuoteFreshnessOptions, snapshot: Aggregate, source: ReturnType<typeof aggregateSource>,
+  patches?: ReadonlyMap<string, QuotePatch>, consistent = false, accepted?: Set<string>,
 ): T[] {
   let changed = false;
   const nextRows = rows.map((row) => {
     const patch = patches?.get(row.security_code);
-    if (patches && (!patch || !isAtLeastAsNew(patch.t, row.quote?.t))) return row;
+    if (patches && (!patch || hasLicenceGap(snapshot) || restBlocksQuote(source, row.security_code, patch.t) || !isAtLeastAsNew(patch.t, row.quote?.t))) return row;
     let next = row;
     if (patch) {
+      accepted?.add(row.security_code);
       const { price, change_pct, amount, t } = patch;
       const quote = row.quote;
-      const sameQuote = quote != null && zonedQuoteTime(quote.t) !== null && compareNotificationTime(quote.t, t) === 0
-        && quote.price === price && quote.change_pct === change_pct && quote.amount === amount;
-      const sameAsOf = dataAsOf === undefined || (row.data_as_of != null && zonedQuoteTime(row.data_as_of) !== null
-        && compareNotificationTime(row.data_as_of, dataAsOf) === 0);
-      if (!sameQuote || !sameAsOf) {
+      const replay = quote != null && sameQuote(quote, patch);
+      const asOf = consistent ? projectedAsOf(qc, key, row, replay ? quote.t : t) : row.data_as_of;
+      if (!replay || !sameQuoteTime(asOf, row.data_as_of) && asOf !== row.data_as_of) {
+        // 只有新项替代了已计龄的旧价、且无行情缺口时才能恢复服务端 stale。
+        const baseline = source?.rows.get(row.security_code);
         next = {
-          ...row,
-          quote: sameQuote ? quote : { price, change_pct, amount, t },
-          ...(sameAsOf ? {} : { data_as_of: dataAsOf }),
+          ...row, quote: replay ? quote : { price, change_pct, amount, t },
+          data_as_of: sameQuoteTime(asOf, row.data_as_of) ? row.data_as_of : asOf,
+          data_status: replay ? row.data_status : replacementStatus(source?.snapshot ?? snapshot, baseline, row.data_status),
         };
       }
     }
@@ -118,17 +144,22 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
   return changed ? nextRows : rows;
 }
 
-function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string) {
-  qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
-    if (!old) return undefined;
-    const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches, dataAsOf);
-    return rows === old.rows ? undefined : { ...old, rows };
-  });
-  qc.setQueryData<TodayResponse>(['today'], (old) => {
-    if (!old) return undefined;
-    const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches, dataAsOf);
-    return items === old.focus.items ? undefined : { ...old, focus: { ...old.focus, items } };
-  });
+function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, consistent = false, accepted?: Set<string>) {
+  for (const [key, snapshot] of qc.getQueriesData<Aggregate>({
+    predicate: query => AGGREGATES.some(([name]) => query.queryKey[0] === name),
+  })) {
+    if (!snapshot) continue;
+    const options = quoteFreshnessAt(qc, snapshot);
+    if (!aggregateSource(qc, key, snapshot)) recordAggregateSource(qc, key, snapshot, false);
+    const source = aggregateSource(qc, key, snapshot);
+    if ('rows' in snapshot) {
+      const rows = updateQuoteRows(qc, key, snapshot.rows, options, snapshot, source, patches, consistent, accepted);
+      if (rows !== snapshot.rows) qc.setQueryData(key, { ...snapshot, rows });
+    } else {
+      const items = updateQuoteRows(qc, key, snapshot.focus.items, options, snapshot, source, patches, consistent, accepted);
+      if (items !== snapshot.focus.items) qc.setQueryData(key, { ...snapshot, focus: { ...snapshot.focus, items } });
+    }
+  }
 }
 
 function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayResponse | undefined {
@@ -152,11 +183,16 @@ function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | unde
   return quoteFreshnessAt(qc, snapshot);
 }
 
-export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
+export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = Date.now()): void {
+  projectStreamEvent(qc, e, nowMs);
+}
+
+function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number,
+  revisions?: Map<string, { t: string; id: bigint }>) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
-      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || zonedQuoteTime(heartbeat.at) === null || !advanceQuoteObservation(qc, heartbeat.at)) return;
+      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !isTrustedEventTime(heartbeat.at, nowMs) || !advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
       refreshDueTerminalSessions(qc, heartbeat.at);
       const freshness = individualQuoteFreshness(qc);
@@ -171,34 +207,58 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
     case 'quote': {
       const d = e.data as unknown;
       if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of')
-          || typeof d.data_as_of !== 'string' || zonedQuoteTime(d.data_as_of) === null) return;
-      const updates = d.items.map(quotePatch).filter((q): q is QuoteUpdate => q !== null);
+          || !isTrustedEventTime(d.data_as_of, nowMs)) return false;
       const byCode = new Map<string, QuotePatch>();
-      for (const update of updates) {
-        const previous = byCode.get(update.code);
-        if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
+      let earliest: string | undefined;
+      for (const item of d.items) {
+        const update = quotePatch(item, nowMs);
+        if (!update) continue;
+        const { code, patch } = update;
+        if (!earliest || compareNotificationTime(patch.t, earliest) < 0) earliest = patch.t;
+        if (isAtLeastAsNew(patch.t, byCode.get(code)?.t)) byCode.set(code, patch);
       }
-      if (!byCode.size) return;
-      updateAggregateQuotes(qc, byCode, d.data_as_of);
+      const id = isResumeId(e.id) ? BigInt(e.id) : null;
+      for (const [code, patch] of byCode) {
+        const prior = revisions?.get(code);
+        if (prior && (compareNotificationTime(patch.t, prior.t) < 0
+          || (sameQuoteTime(patch.t, prior.t) && (id === null || id <= prior.id)))) byCode.delete(code);
+      }
+      if (!byCode.size) return false;
+      const accepted = new Set<string>();
+      updateAggregateQuotes(qc, byCode, sameQuoteTime(earliest, d.data_as_of), accepted);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
-        qc.setQueryData<QuoteItem>(key, (old) => {
+        qc.setQueryData<QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          accepted.add(code);
+          const replay = sameQuote(old, patch);
+          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: replay ? old.t : patch.t };
+          if (!replay) {
+            delete next.closing_snapshot_at;
+            delete next.formal_close_at;
+          }
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
-      return;
+      if (id !== null && revisions) {
+        for (const code of accepted) revisions.set(code, { t: byCode.get(code)!.t, id });
+      }
+      return accepted.size > 0;
     }
     case 'suggestion': {
       const d = e.data as StreamEventMap['suggestion'];
-      qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
-        if (!old) return old;
-        if (!old.rows.some((r) => r.security_code === d.security_code)) return old;
-        return { ...old, rows: old.rows.map((r) => (r.security_code === d.security_code ? { ...r, suggestion: d.summary } : r)) };
-      });
+      for (const [key, snapshot] of qc.getQueriesData<TerminalResponse>({ queryKey: ['terminal'] })) {
+        if (!snapshot?.rows.some(row => row.security_code === d.security_code)) continue;
+        if (!aggregateSource(qc, key, snapshot)) recordAggregateSource(qc, key, snapshot, false);
+        const rows = snapshot.rows.map(row => {
+          if (row.security_code !== d.security_code) return row;
+          const next = { ...row, suggestion: d.summary };
+          return { ...next, data_as_of: projectedAsOf(qc, key, next, next.quote?.t ?? null) };
+        });
+        qc.setQueryData(key, { ...snapshot, rows });
+      }
       // 被取代的旧卡状态变了（status / superseded_by_id）
       inv(qc, ['suggestions'], ['today'], ...(d.supersedes_id ? [['suggestion', d.supersedes_id]] : []));
       return;
@@ -222,7 +282,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
       return;
     case 'notification': {
       const n = projectNotification(e.data as Notification);
-      if (n.version <= notificationVersion(qc, n.id)) return;
+      if (n.version <= notificationVersion(qc, n.id)) return false;
       updateNotificationPages(qc, [n]);
       // 不按merged_count或事件数自增未读：只重读服务端行计数。
       inv(qc, ['notifications']);
@@ -248,30 +308,34 @@ export function cancelNotificationRecovery(qc: QueryClient) {
   for (const queryKey of [nk.reset, nk.catchup, nk.catchupCount]) void qc.cancelQueries({ queryKey, exact: true });
 }
 
-async function revalidateAfterPendingReset(qc: QueryClient, isCurrent: () => boolean) {
+async function revalidateAfterPendingReset(qc: QueryClient, isCurrent: () => boolean, reconnect: boolean) {
   let pending;
-  while ((pending = pendingAggregateResets.get(qc))) {
+  while ((pending = pendingAggregateReset(qc))) {
     await pending;
     if (!isCurrent()) return;
   }
-  inv(qc, ...AGGREGATES);
+  if (reconnect) restartAggregateReads(qc);
+  else inv(qc, ...AGGREGATES);
 }
 
 /** 断线重连成功后：可能错过了超出服务端 10 分钟保留期的事件，未读数与聚合视图各补拉一次 */
-export async function resyncAfterReconnect(qc: QueryClient, full = false, isCurrent = () => true) {
+export async function resyncAfterReconnect(qc: QueryClient, full = false, active = () => true, reconnect = true) {
+  const session = sessionGeneration(qc);
+  const isCurrent = () => active() && sessionGeneration(qc) === session;
   if (full) {
     restartAggregateReads(qc, true);
   } else {
-    void revalidateAfterPendingReset(qc, isCurrent);
+    void revalidateAfterPendingReset(qc, isCurrent, reconnect);
   }
   const listKey = full ? nk.reset : nk.catchup;
   void qc.cancelQueries({ queryKey: listKey, exact: true });
   void qc.cancelQueries({ queryKey: nk.catchupCount, exact: true });
-  inv(qc, nk.all);
+  const activeLists = qc.invalidateQueries({ queryKey: nk.all });
   const [rows, count] = await Promise.all([
     qc.fetchQuery({ queryKey: listKey, queryFn: ({ signal }) => readUnreadNotifications(signal, full), staleTime: 0, retry: false }),
     // 独立于活动计数查询：实时事件会取消/替代其refetch，不应误把正常取消当补读失败。
     qc.fetchQuery({ queryKey: nk.catchupCount, queryFn: ({ signal }) => apiGet<{ count: number }>('/notifications/unread-count', undefined, signal), staleTime: 0, retry: false }),
+    activeLists,
   ]);
   if (!isCurrent()) return;
   qc.setQueryData(['notifications', 'unread-count'], count);
@@ -302,13 +366,17 @@ export function updateNotificationPages(qc: QueryClient, rows: Notification[]) {
 export const STREAM_EVENT_DEDUP_LIMIT = 1024;
 export function createStreamConsumer(qc: QueryClient, onReset?: (reset: StreamEventMap['reset']) => void) {
   const seen = new Set<string>();
+  const revisions = new Map<string, { t: string; id: bigint }>();
+  const generation = sessionGeneration(qc);
   return (message: SseMessage) => {
-    const e = parseStreamMessage(message); if (!e) return;
+    if (sessionGeneration(qc) !== generation) return false;
+    const e = parseStreamMessage(message); if (!e) return false;
     // 无 id 的 heartbeat 会继承上一业务帧的 id，须在业务事件去重之前处理。
     if (e.type === 'heartbeat') { applyStreamEvent(qc, e); return; }
-    if (e.type === 'reset') { seen.clear(); onReset?.(e.data as StreamEventMap['reset']); return; }
-    if (e.id && seen.has(e.id)) return;
+    if (e.type === 'reset') { seen.clear(); revisions.clear(); onReset?.(e.data as StreamEventMap['reset']); return; }
+    if (e.id && seen.has(e.id)) return false;
+    if (projectStreamEvent(qc, e, Date.now(), revisions) === false) return false;
     if (e.id) { seen.add(e.id); if (seen.size > STREAM_EVENT_DEDUP_LIMIT) { const first = seen.values().next().value; if (first) seen.delete(first); } }
-    applyStreamEvent(qc, e);
+    return true;
   };
 }

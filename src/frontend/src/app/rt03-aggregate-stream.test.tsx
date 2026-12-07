@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { clearEtagCache, request } from '../api/client';
@@ -12,7 +12,8 @@ import { recordTerminalSessionCheck, refreshDueTerminalSessions, terminalSession
 import { shouldRetry } from '../api/errorPolicy';
 import { clearSessionQueries, makeQueryClient } from './queryClient';
 import { streamConfig } from './streamContext';
-import { createStreamConsumer } from './streamEvents';
+import { createStreamConsumer, resyncAfterReconnect } from './streamEvents';
+import { AppProviders } from './AppProviders';
 import { StreamProvider } from './StreamProvider';
 
 const tradeDate = '2026-11-02';
@@ -457,7 +458,7 @@ it('reset 的完整 200 只覆盖请求前旧行，保留同账户在途新报�
   } finally { h.close(); }
 });
 
-it('条件 200 期间同报价只改帧截至，保留新截至', async () => {
+it('条件 200 期间同报价不借用邻行的截至', async () => {
   const h = mockConnection();
   try {
     await advance(0);
@@ -470,7 +471,7 @@ it('条件 200 期间同报价只改帧截至，保留新截至', async () => {
     await advance(0);
     pending.resolve();
     await advance(0);
-    expect(rowsIn(h.qc).map(rows => rows?.[0].data_as_of)).toEqual([frameAt, frameAt]);
+    expect(rowsIn(h.qc).map(rows => rows?.[0].data_as_of)).toEqual([baseTime, baseTime]);
   } finally { h.close(); }
 });
 
@@ -592,4 +593,584 @@ it('reset 仅一页完成时，quotes 状态帧及随后的日线帧继续全量
     await advance(0);
     expectPrices(h.qc, '22.00');
   } finally { h.close(); }
+});
+
+it.each([
+  { status: 200, via: 'storage' }, { status: 304, via: 'storage' }, { status: 200, via: 'me' },
+])('换用户经 $via 停止旧流，丢弃迟到 $status 并清除条件头', async ({ status, via }) => {
+  const { AppShell } = await import('../components/AppShell');
+  const { MemoryRouter } = await import('react-router');
+  const qc = makeQueryClient(true);
+  let subject = 'fixture-a';
+  const pending = deferred<Response>();
+  let hold = false;
+  const validators: (string | null)[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/me')) return Response.json({ id: subject, role: 'user', display_name: subject });
+    if (path.endsWith('/today')) {
+      validators.push(new Headers(init?.headers).get('If-None-Match'));
+      return hold ? pending.promise : Response.json({ subject }, { headers: { ETag: subject } });
+    }
+    return Response.json({ count: 0, items: [] });
+  });
+  const view = render(<AppProviders client={qc}><MemoryRouter><AppShell /></MemoryRouter></AppProviders>);
+  try {
+    await waitFor(() => expect(qc.getQueryData(qk.me)).toMatchObject({ id: subject }));
+    const consume = createStreamConsumer(qc);
+    await request('GET', '/today');
+    hold = true;
+    const delayed = request('GET', '/today').then(() => 'committed', e => e.name);
+    subject = 'fixture-b';
+    if (via === 'me') await act(() => qc.refetchQueries({ queryKey: qk.me, exact: true }));
+    else act(() => window.dispatchEvent(new StorageEvent('storage', { key: 'ashare-session-invalidation', newValue: '1' })));
+    await waitFor(() => expect(qc.getQueryData(qk.me)).toMatchObject({ id: subject }));
+    consume(message('heartbeat', { at: lunch }));
+    expect(quoteFreshnessAt(qc).now).toBeUndefined();
+    hold = false;
+    expect(await request('GET', '/today')).toEqual({ subject });
+    pending.resolve(status === 304 ? new Response(null, { status }) : Response.json({ subject: 'fixture-a' }));
+    expect(await delayed).toBe('AbortError');
+    expect(validators).toEqual([null, 'fixture-a', null]);
+  } finally { view.unmount(); qc.clear(); }
+});
+
+describe('审查反例', () => {
+  it('普通条件 200 收到旧项时保留请求开始前已展示的较新报价', async () => {
+    const h = mockConnection();
+    try {
+      await advance(0);
+      const update = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
+      h.send('quote', { items: [update], data_as_of: update.t }, '8');
+      await advance(0);
+      expectPrices(h.qc, '22.00');
+      h.serve(path => h.response(path, '11.00'));
+      await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+      expect(h.reads.slice(-2).every(read => read.etag !== null)).toBe(true);
+      expectPrices(h.qc, '22.00');
+    } finally { h.close(); }
+  });
+
+  it('盘中 SSE 保留合法可空价量字段', () => {
+    const qc = seed();
+    const update = { ...item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00'), change_pct: null };
+    createStreamConsumer(qc)(message('quote', { items: [update], data_as_of: update.t }));
+    expectPrices(qc, '22.00');
+  });
+
+  it('畸形十进制报价不能写进两页缓存', () => {
+    const qc = seed();
+    const invalid = item(codes[0], 'not-a-decimal', tradeDate + 'T11:29:45+08:00');
+    createStreamConsumer(qc)(message('quote', { items: [invalid], data_as_of: invalid.t }));
+    expectPrices(qc, '10.00');
+  });
+
+  it('块截至异常仍应用可信项，且不采信异常截至', () => {
+    const qc = seed();
+    const update = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
+    const badBlock = tradeDate + 'T10:00:00+08:00';
+    createStreamConsumer(qc)(message('quote', { items: [update], data_as_of: badBlock }));
+    expectPrices(qc, '22.00');
+    for (const rows of rowsIn(qc)) expect(rows?.[0].data_as_of).not.toBe(badBlock);
+  });
+
+  it('未来心跳与未来项不写入计龄或行情', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(lunch));
+    const qc = seed();
+    const consume = createStreamConsumer(qc);
+    const nextDay = '2026-11-03T12:00:00+08:00';
+    consume(message('heartbeat', { at: nextDay }));
+    const update = item(codes[0], '22.00', nextDay);
+    consume(message('quote', { items: [update], data_as_of: nextDay }, '2'));
+    expect({ now: quoteFreshnessAt(qc).now, prices: rowsIn(qc).map(rows => rows?.[0].quote?.price) })
+      .toEqual({ now: undefined, prices: ['10.00', '10.00'] });
+  });
+
+  it('同瞬时同价量不同十进制写法保留收盘证据', () => {
+    const time = tradeDate + 'T15:00:00+08:00';
+    const original = row(codes[0], '10.00', time);
+    const qc = seed([{ ...original, quote: { ...original.quote!, formal_close_at: time } }], 'closed');
+    const update = item(codes[0], '10.0', new Date(time).toISOString());
+    createStreamConsumer(qc)(message('quote', { items: [update], data_as_of: update.t }));
+    for (const rows of rowsIn(qc)) expect(rows?.[0].quote).toHaveProperty('formal_close_at', time);
+  });
+
+  it('坏项帧不会占用后来合法重发的 id', () => {
+    const qc = seed();
+    const consume = createStreamConsumer(qc);
+    consume(message('quote', { items: [], data_as_of: lunch }, '8'));
+    const update = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
+    consume(message('quote', { items: [update], data_as_of: update.t }, '8'));
+    expectPrices(qc, '22.00');
+  });
+
+  it('正式收盘提交后的旧盘后重放不能清除正式证明', async () => {
+    const h = mockConnection('closed');
+    try {
+      await advance(0);
+      const close = tradeDate + 'T15:00:00+08:00';
+      const final = row(codes[0], '21.00', close);
+      h.serve(path => Response.json(snapshot(path, [{ ...final, quote: { ...final.quote!, formal_close_at: close } }], 'closed'), { headers: { ETag: 'W/"final"' } }));
+      h.send('data_status', { dataset: 'daily_bars', data_status: 'fresh', data_as_of: close }, '1');
+      await advance(0);
+      expectPrices(h.qc, '21.00');
+      const replay = item(codes[0], '15.00', tradeDate + 'T15:10:00+08:00');
+      h.send('quote', { items: [replay], data_as_of: replay.t }, '2');
+      await advance(0);
+      expectPrices(h.qc, '21.00');
+      h.serve(() => new Response(null, { status: 304 }));
+      await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+      expectPrices(h.qc, '21.00');
+      for (const rows of rowsIn(h.qc)) expect(rows?.[0].quote?.formal_close_at).toBe(close);
+    } finally { h.close(); }
+  });
+});
+
+describe('补充审查反例', () => {
+  it('后到的较低事件号不能覆盖同瞬时较新的更正价', () => {
+    const qc = seed();
+    const consume = createStreamConsumer(qc);
+    const newer = item(codes[0], '22.00', baseTime);
+    consume(message('quote', { items: [newer], data_as_of: newer.t }, '9'));
+    consume(message('quote', { items: [{ ...newer, price: '11.00' }], data_as_of: newer.t }, '8'));
+    expectPrices(qc, '22.00');
+  });
+
+  it('可信新盘中报价能解除服务端旧价的 stale', () => {
+    const initial = { ...row(codes[0]), data_status: 'stale' as const };
+    const qc = seed([initial, { ...initial, security_code: codes[1] }]);
+    const fresh = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
+    const stale = item(codes[1], '11.00', tradeDate + 'T11:20:00+08:00');
+    createStreamConsumer(qc)(message('quote', { items: [fresh, stale], data_as_of: stale.t }));
+    expectPrices(qc, '22.00');
+    for (const rows of rowsIn(qc)) expect(rows?.map(r => r.data_status)).toEqual(['fresh', 'stale']);
+  });
+
+  it('明确空态提交后旧重放不恢复已撤下的行情', async () => {
+    const h = mockConnection();
+    try {
+      await advance(0);
+      const old = item(codes[0], '22.00', tradeDate + 'T11:29:45+08:00');
+      const empty = { ...row(codes[0]), quote: null, data_as_of: null, data_status: 'unavailable' as const };
+      h.serve(path => Response.json(snapshot(path, [empty]), { headers: { ETag: 'empty' } }));
+      h.send('data_status', { dataset: 'daily_bars', data_status: 'stale', data_as_of: null }, '1');
+      await advance(0);
+      for (const rows of rowsIn(h.qc)) expect(rows?.[0].quote).toBeNull();
+      h.send('quote', { items: [old], data_as_of: old.t }, '2');
+      await advance(0);
+      for (const rows of rowsIn(h.qc)) expect(rows?.[0].quote).toBeNull();
+      h.serve(() => new Response(null, { status: 304 }));
+      await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+      for (const rows of rowsIn(h.qc)) expect(rows?.[0]).toMatchObject({ quote: null, data_status: 'unavailable' });
+    } finally { h.close(); }
+  });
+});
+
+it('审查反例：正常重连替换重连前尚无快照的旧读', async () => {
+  vi.useFakeTimers();
+  const qc = makeQueryClient(true);
+  const initial = deferred<Response>();
+  const reads: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+    const path = new URL(String(url)).pathname.split('/').at(-1)!;
+    if (path === 'unread-count') return Response.json({ count: 0 });
+    if (path === 'notifications') return Response.json({ items: [], next_cursor: null });
+    reads.push(path);
+    if (reads.filter(x => x === path).length === 1) return (await initial.promise).clone();
+    return Response.json(snapshot(path, [row(codes[0], '22.00')]), { headers: { ETag: 'new' } });
+  });
+  const view = renderHook(() => [useTerminal('all'), useToday()], {
+    wrapper: ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+  try {
+    await advance(0);
+    expect(reads).toEqual(['terminal', 'today']);
+    await act(async () => { await resyncAfterReconnect(qc); });
+    await advance(0);
+    initial.resolve(Response.json(snapshot('terminal', [row(codes[0], '11.00')])));
+    await advance(0);
+    expect(qc.getQueryData<TerminalResponse>(aggregateKeys[0])?.rows[0].quote?.price).toBe('22.00');
+    expect(reads).toEqual(['terminal', 'today', 'terminal', 'today']);
+  } finally { view.unmount(); qc.clear(); }
+});
+
+it('混合帧按项及同码建议截至取最早瞬时，忽略邻码的最小值', () => {
+  const suggested = tradeDate + 'T03:24:00Z';
+  const suggestion: TerminalRow['suggestion'] = {
+    id: 'fictional-suggestion', created_at: lunch, status: 'active', consensus: 'single',
+    actions: [], executability_status: 'executable', divergent_dimensions: [], top_score: null,
+  };
+  const qc = seed([{ ...row(codes[0]), suggestion }, row(codes[1])]);
+  qc.setQueryData(qk.suggestion(suggestion.id), { id: suggestion.id, security_code: codes[0], data_as_of: suggested });
+  const newer = item(codes[0], '22', tradeDate + 'T11:29:45+08:00');
+  const older = item(codes[1], '11', tradeDate + 'T11:20:00+08:00');
+  createStreamConsumer(qc)(message('quote', { items: [newer, older], data_as_of: new Date(older.t).toISOString() }));
+  for (const rows of rowsIn(qc)) expect(rows?.map(r => r.data_as_of)).toEqual([suggested, older.t]);
+});
+
+it.each(['price', 'amount', 'change_pct'])('%s 坏值只隔离当项，另一项的 null 幅额保留', field => {
+  for (const invalid of ['', '  ', 'NaN', 'Infinity', '1x', undefined, ...(field === 'price' ? [null] : [])]) {
+    const qc = seed();
+    const valid = { ...item(codes[1], '12', baseTime), amount: null, change_pct: null };
+    const bad = { ...item(codes[0], '99', baseTime), [field]: invalid };
+    createStreamConsumer(qc)(message('quote', { items: [bad, valid], data_as_of: baseTime }));
+    for (const rows of rowsIn(qc)) {
+      expect(rows?.[0].quote?.price).toBe('10.00');
+      expect(rows?.[1].quote).toMatchObject({ price: '12', amount: null, change_pct: null });
+    }
+    qc.clear();
+  }
+});
+
+it('同瞬时按完整十进制事件序号接管，畸形 reset 不清空去重', () => {
+  const qc = seed();
+  const reset = vi.fn();
+  const consume = createStreamConsumer(qc, reset);
+  const send = (id: string, price: string) => consume(message('quote', { items: [item(codes[0], price, baseTime)], data_as_of: baseTime }, id));
+  send('9007199254740993', '22');
+  consume(message('reset', { reason: ['expired'], latest_event_id: '8' }));
+  send('9007199254740992', '11');
+  expectPrices(qc, '22');
+  send('9007199254740994', '23');
+  expectPrices(qc, '23');
+  expect(reset).not.toHaveBeenCalled();
+});
+
+it.each(['no_source', 'not_yet_published', 'data_licence_unavailable'] as const)(
+  '个股 %s 的 304 依最新 HTTP 缺口选择空态或同码 SSE', async reason => {
+    const { mk, useQuote } = await import('../api/marketQueries');
+    const qc = makeQueryClient(true);
+    const key = mk.quote(codes[0]);
+    const empty = { ...item(codes[0], '10', baseTime), price: null, change_pct: null, volume: null,
+      amount: null, t: null, data_as_of: null, data_status: 'unavailable', gaps: [{ key: 'quotes', reason, message: '虚构缺口' }] };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => new Headers(init?.headers).has('If-None-Match')
+      ? new Response(null, { status: 304 }) : Response.json({ items: [empty] }, { headers: { ETag: 'fixture' } }));
+    const view = renderHook(() => useQuote(codes[0]), {
+      wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+    });
+    try {
+      await waitFor(() => expect(qc.getQueryData(key)).toEqual(empty));
+      const update = item(codes[0], '22', lunch);
+      const consume = createStreamConsumer(qc);
+      consume(message('quote', { items: [update], data_as_of: lunch }));
+      consume(message('heartbeat', { at: lunch }));
+      expect(qc.getQueryData(key)).toMatchObject({ price: '22', t: lunch, gaps: empty.gaps, data_status: 'unavailable' });
+      await act(async () => { await view.result.current.refetch(); });
+      expect(qc.getQueryData(key)).toMatchObject(reason === 'data_licence_unavailable' ? empty
+        : { price: '22', t: lunch, data_as_of: lunch, gaps: empty.gaps, data_status: 'unavailable' });
+    } finally { view.unmount(); qc.clear(); }
+  });
+
+it('游标只跟随可投影帧，过期、未知 reset 均清零', async () => {
+  const { startEventStream } = await import('../lib/eventStream');
+  const qc = seed();
+  let writer!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = startEventStream({
+    fetchImpl: async () => new Response(new ReadableStream({ start(c) { writer = c; } }), {
+      headers: { 'Content-Type': 'text/event-stream' },
+    }),
+    onMessage: createStreamConsumer(qc),
+  });
+  const send = async (id: string, event: string, data: unknown) => {
+    writer.enqueue(new TextEncoder().encode(`id: ${id}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  const high = '9007199254740993';
+  const low = '9007199254740992';
+  const frame = (code: string) => ({ items: [item(code, '12', baseTime)], data_as_of: baseTime });
+  try {
+    await send(high, 'quote', { items: [], data_as_of: baseTime });
+    expect(stream.lastEventId()).toBeNull();
+    await send(high, 'quote', frame('999995.SH'));
+    expect(stream.lastEventId()).toBeNull();
+    await send(high, 'quote', frame(codes[0]));
+    await send(low, 'quote', frame(codes[1]));
+    expectPrices(qc, '12');
+    expect(stream.lastEventId()).toBe(high);
+    await send('bad', 'quote', frame(codes[0]));
+    await send(low, 'reset', { reason: ['expired'], latest_event_id: null });
+    expect(stream.lastEventId()).toBe(high);
+    for (const reason of ['expired', 'unknown']) {
+      await send(high, 'reset', { reason, latest_event_id: null });
+      expect(stream.lastEventId()).toBeNull();
+      await send(low, 'quote', frame(codes[1]));
+      expect(stream.lastEventId()).toBe(low);
+    }
+  } finally { stream.stop(); writer.close(); qc.clear(); }
+});
+
+it('连续两次真实重连替换前代请求，卸载取消最后一代', async () => {
+  const h = mockConnection();
+  const pending = deferred<void>();
+  try {
+    await advance(0);
+    h.serve(async path => { await pending.promise; return h.response(path, '11'); });
+    act(h.disconnect);
+    h.online();
+    await advance(1);
+    const first = h.reads.slice(-2);
+    act(h.disconnect);
+    h.online();
+    await advance(2);
+    const second = h.reads.slice(-2);
+    expect(h.attempts()).toBe(3);
+    expect(first.every(read => read.signal?.aborted)).toBe(true);
+    expect(second.every(read => !read.signal?.aborted)).toBe(true);
+    h.unmount();
+    expect(second.every(read => read.signal?.aborted)).toBe(true);
+    pending.resolve();
+    await advance(0);
+    expectPrices(h.qc, '10.00');
+  } finally { pending.resolve(); h.close(); }
+});
+
+it('首次 HTTP 明确空态后只有晚于水位且获许可的项可以恢复', async () => {
+  const h = mockConnection();
+  try {
+    await advance(0);
+    const empty = { ...row(codes[0]), quote: null, data_as_of: null, data_status: 'unavailable' as const };
+    for (const licensed of [false, true]) {
+      h.serve(path => Response.json({ ...snapshot(path, [empty]), gaps: licensed ? [] : [
+        { key: 'quotes', reason: 'data_licence_unavailable', message: '虚构授权缺口' },
+      ] }, { headers: { ETag: 'empty' } }));
+      await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+      const time = tradeDate + 'T12:00:01+08:00';
+      const patch = item(codes[0], '13', time);
+      h.send('quote', { items: [patch], data_as_of: time }, licensed ? '3' : '2');
+      await advance(0);
+      h.serve(() => new Response(null, { status: 304 }));
+      await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+      for (const rows of rowsIn(h.qc)) {
+        if (licensed) expect(rows?.[0]).toMatchObject({ quote: { price: '13' }, data_as_of: time, data_status: 'fresh' });
+        else expect(rows?.[0]).toMatchObject({ quote: null, data_status: 'unavailable' });
+      }
+    }
+  } finally { h.close(); }
+});
+
+it('reset 重建成员集合，同时保留请求前已展示的同码新报价', async () => {
+  const h = mockConnection();
+  try {
+    await advance(0);
+    const update = item(codes[0], '22', tradeDate + 'T11:29:45+08:00');
+    h.send('quote', { items: [update], data_as_of: update.t });
+    await advance(0);
+    h.serve(path => Response.json(snapshot(path, [row(codes[1]), row(codes[0], '11')])));
+    h.send('reset', { reason: 'unknown', latest_event_id: null }, '2');
+    await advance(0);
+    for (const rows of rowsIn(h.qc)) {
+      expect(rows?.map(r => [r.security_code, r.quote?.price])).toEqual([[codes[1], '10.00'], [codes[0], '22']]);
+    }
+    expect(h.reads.slice(-2).map(r => r.etag)).toEqual([null, null]);
+  } finally { h.close(); }
+});
+
+it('项、帧、心跳分别应用微秒上界和公历校验，保留合法原串', () => {
+  vi.useFakeTimers({ now: Date.parse(lunch) });
+  const limit = tradeDate + 'T04:05:00.000000Z';
+  const good = item(codes[0], '22', limit);
+  for (const bad of [tradeDate + 'T12:05:00.000001+08:00', '2026-02-30T12:05:00+08:00', tradeDate + 'T12:04:00', null]) {
+    const qc = seed();
+    const consume = createStreamConsumer(qc);
+    consume(message('heartbeat', { at: bad }));
+    consume(message('quote', { items: [good], data_as_of: bad }));
+    consume(message('quote', { items: [{ ...good, t: bad }], data_as_of: limit }));
+    expectPrices(qc, '10.00');
+    expect(quoteFreshnessAt(qc).now).toBeUndefined();
+    consume(message('heartbeat', { at: limit }));
+    consume(message('quote', { items: [good], data_as_of: limit }));
+    expect(quoteFreshnessAt(qc).now).toEqual(new Date(limit));
+    for (const rows of rowsIn(qc)) expect(rows?.[0]).toMatchObject({ quote: { t: limit, price: '22' }, data_as_of: limit });
+    qc.clear();
+  }
+});
+
+it('前一会话的登出完成时不能清除已认证的新主体', async () => {
+  const { useLogout } = await import('../api/accountQueries');
+  const qc = makeQueryClient(true);
+  const pending = deferred<Response>();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockReturnValue(pending.promise);
+  const view = renderHook(useLogout, {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+  try {
+    const finished = view.result.current.mutateAsync().catch(error => error.name);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+    clearSessionQueries(qc);
+    qc.setQueryData(qk.me, { id: 'fixture-b' });
+    pending.resolve(new Response(null, { status: 204 }));
+    await act(async () => { expect(await finished).toBe('AbortError'); });
+    expect(qc.getQueryData(qk.me)).toEqual({ id: 'fixture-b' });
+  } finally { view.unmount(); qc.clear(); }
+});
+
+it.each([200, 304])('旧归属的迟到 %i 被拒后，下次两页复核也不能复用旧实体', async status => {
+  const h = mockConnection();
+  const gate = deferred<void>();
+  try {
+    await advance(0);
+    h.serve(async path => {
+      await gate.promise;
+      return status === 304 ? new Response(null, { status }) : h.response(path, '11');
+    });
+    const old = h.qc.refetchQueries({ type: 'active' });
+    await advance(0);
+    act(() => {
+      for (const key of aggregateKeys) {
+        h.qc.setQueryData(key, snapshot(key[0], [row(codes[0], '20')], 'morning', 'fixture-b'));
+      }
+    });
+    gate.resolve();
+    await act(async () => { await old; });
+    expectPrices(h.qc, '20');
+    h.serve((path, etag) => etag ? new Response(null, { status: 304 }) : h.response(path, '21', 'fixture-b'));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    expect(h.reads.slice(-2).map(read => read.etag)).toEqual([null, null]);
+    expectPrices(h.qc, '21');
+  } finally { gate.resolve(); h.close(); }
+});
+
+it('较旧普通 200 保留已展示的 REST 正式报价时也保留其来源保护', async () => {
+  const h = mockConnection('closed');
+  try {
+    await advance(0);
+    const close = tradeDate + 'T15:00:00+08:00';
+    const final = row(codes[0], '21.00', close);
+    final.quote!.formal_close_at = close;
+    h.serve(path => Response.json(snapshot(path, [final], 'closed')));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    h.serve(path => h.response(path, '11.00'));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    expectPrices(h.qc, '21.00');
+    const late = item(codes[0], '15.00', tradeDate + 'T15:10:00+08:00');
+    h.send('quote', { items: [late], data_as_of: late.t });
+    await advance(0);
+    h.serve(() => new Response(null, { status: 304 }));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    for (const rows of rowsIn(h.qc)) expect(rows?.[0].quote).toEqual(final.quote);
+  } finally { h.close(); }
+});
+
+const sameSuggestion: NonNullable<TerminalRow['suggestion']> = {
+  id: 'fixture-suggestion', created_at: baseTime, status: 'active', consensus: 'single',
+  actions: [], executability_status: 'executable', divergent_dimensions: [], top_score: null,
+};
+
+it('普通 200 虽沿用同一码的新报价，也须采用同一建议最新的已知截至', async () => {
+  const h = mockConnection();
+  try {
+    await advance(0);
+    const older = tradeDate + 'T11:10:00+08:00';
+    const updated = tradeDate + 'T11:15:00+08:00';
+    const serve = (at: string) => h.serve(path => Response.json(snapshot(path, [
+      { ...row(codes[0]), suggestion: sameSuggestion, data_as_of: at },
+    ]), { headers: { ETag: at } }));
+    serve(older);
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    const fresh = item(codes[0], '23', lunch);
+    h.send('quote', { items: [fresh], data_as_of: lunch });
+    await advance(0);
+    serve(updated);
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    h.serve(() => new Response(null, { status: 304 }));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    for (const rows of rowsIn(h.qc)) expect(rows?.[0]).toMatchObject({ quote: { t: lunch, price: '23' }, data_as_of: updated });
+  } finally { h.close(); }
+});
+
+it('聚合页卸载后，迟到的建议补读不能修改行截至或填充私有详情', async () => {
+  const h = mockConnection();
+  const detail = deferred<Response>();
+  try {
+    await advance(0);
+    h.serve(path => path === sameSuggestion.id ? detail.promise : Response.json(snapshot(path, [
+      { ...row(codes[0]), suggestion: sameSuggestion },
+    ])));
+    await act(async () => { await h.qc.refetchQueries({ type: 'active' }); });
+    h.send('quote', { items: [item(codes[0], '24', lunch)], data_as_of: lunch });
+    await advance(0);
+    const requests = h.reads.filter(read => read.path === sameSuggestion.id);
+    expect(requests).toHaveLength(1);
+    const before = rowsIn(h.qc);
+    h.unmount();
+    detail.resolve(Response.json({ id: sameSuggestion.id, security_code: codes[0], data_as_of: lunch }));
+    await advance(0);
+    expect(requests[0].signal?.aborted).toBe(true);
+    expect(rowsIn(h.qc)).toEqual(before);
+    expect(h.qc.getQueryData(qk.suggestion(sameSuggestion.id))).toBeUndefined();
+  } finally { h.close(); }
+});
+
+it('本标签已发更新信号时忽略排队的旧广播，存储拒写也不打断本地会话', async () => {
+  const { listenForSessionChanges, sessionGeneration, signalSessionChange } = await import('./queryClient');
+  const qc = makeQueryClient(true);
+  const stop = listenForSessionChanges(qc);
+  const key = 'ashare-session-invalidation';
+  try {
+    signalSessionChange();
+    expect(sessionGeneration(qc)).toBe(0);
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'earlier', storageArea: localStorage }));
+    expect(sessionGeneration(qc)).toBe(0);
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new DOMException('unavailable', 'QuotaExceededError'); });
+    expect(signalSessionChange).not.toThrow();
+  } finally { stop(); localStorage.removeItem(key); qc.clear(); }
+});
+
+it.each([true, false])('建议摘要换卡时立即按新卡和本行行情重算截至（有行情 %s）', hasQuote => {
+  const older = tradeDate + 'T11:00:00+08:00';
+  const nextAsOf = tradeDate + 'T11:15:00+08:00';
+  const initial = row(codes[0]);
+  const qc = seed([{ ...initial, quote: hasQuote ? initial.quote : null, suggestion: sameSuggestion, data_as_of: older }]);
+  const summary = { ...sameSuggestion, id: 'fixture-next' };
+  qc.setQueryData(qk.suggestion(summary.id), { id: summary.id, security_code: codes[0], data_as_of: nextAsOf });
+  createStreamConsumer(qc)(message('suggestion', { security_code: codes[0], summary }));
+  expect(rowsIn(qc)[0]?.[0]).toMatchObject({ suggestion: summary, data_as_of: nextAsOf });
+});
+
+it('REST 时尚未超龄的服务端 stale 不因后来心跳使旧价超龄而解除', () => {
+  const current = tradeDate + 'T11:29:50+08:00';
+  const later = tradeDate + 'T13:30:00+08:00';
+  const qc = seed([{ ...row(codes[0], '20', current), data_status: 'stale' }]);
+  const consume = createStreamConsumer(qc);
+  consume(message('heartbeat', { at: later }));
+  consume(message('quote', { items: [item(codes[0], '21', later)], data_as_of: later }, '2'));
+  for (const rows of rowsIn(qc)) expect(rows?.[0]).toMatchObject({ quote: { t: later, price: '21' }, data_status: 'stale' });
+});
+
+it('个股普通 200 提交前只有计龄心跳时仍接受同瞬时的 REST 更正', async () => {
+  const { useQuote, mk } = await import('../api/marketQueries');
+  const at = tradeDate + 'T11:29:50+08:00';
+  const initial = { ...item(codes[0], '20', at), volume: '100', data_status: 'fresh', data_as_of: at, gaps: [] };
+  const qc = seed();
+  const pending = deferred<Response>();
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ items: [initial] })).mockReturnValueOnce(pending.promise);
+  const view = renderHook(() => useQuote(codes[0]), {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+  try {
+    const key = mk.quote(codes[0]);
+    await waitFor(() => expect(qc.getQueryData(key)).toMatchObject({ price: '20' }));
+    const next = qc.refetchQueries({ queryKey: key, exact: true });
+    createStreamConsumer(qc)(message('heartbeat', { at: tradeDate + 'T13:30:00+08:00' }));
+    expect(qc.getQueryData(key)).toMatchObject({ data_status: 'stale' });
+    pending.resolve(Response.json({ items: [{ ...initial, price: '21', data_status: 'stale' }] }));
+    await act(async () => { await next; });
+    expect(qc.getQueryData(key)).toMatchObject({ price: '21', t: at, data_status: 'stale' });
+  } finally { view.unmount(); qc.clear(); }
+});
+
+it('清会话后新一代普通重连不等待旧代际的 reset 收尾', async () => {
+  const qc = makeQueryClient(true);
+  const pending = deferred<void>();
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async url => new URL(String(url)).pathname.endsWith('/unread-count')
+    ? Response.json({ count: 0 }) : Response.json({ items: [], next_cursor: null }));
+  const invalidate = vi.spyOn(qc, 'invalidateQueries').mockImplementationOnce(() => pending.promise);
+  try {
+    await resyncAfterReconnect(qc, true);
+    clearSessionQueries(qc);
+    invalidate.mockClear();
+    await resyncAfterReconnect(qc);
+    expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([['terminal'], ['today'], ['notifications']]);
+  } finally { pending.resolve(); qc.clear(); }
 });

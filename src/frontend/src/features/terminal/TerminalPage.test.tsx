@@ -2,20 +2,28 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
-import type { TerminalResponse } from '../../api/types';
+import { qk } from '../../api/queries';
+import type { BarsResponse, TerminalResponse } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
 import { SIGNAL_EVENTS, SUGGESTIONS, TERMINAL_ACCOUNT, TERMINAL_ROWS } from '../../mocks/fixtures';
 import { errorBody } from '../../mocks/handlerUtils';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
+import { waitForQueryCommit } from '../../test/timing';
 import { TerminalPage } from './TerminalPage';
 
 // 与现有终端测试一致，仅替换依赖真实 canvas 的图表。
 vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div>日 K 图</div> }));
 vi.mock('../../components/charts/IntradayChart', () => ({ IntradayChart: () => <div>分时图</div> }));
 
-const rows = TERMINAL_ROWS.slice(0, 2);
+const securities = [
+  { security_code: '999992.SH', name: '虚构证券甲' },
+  { security_code: '999993.SH', name: '虚构证券乙' },
+  { security_code: '999994.SH', name: '虚构证券丙' },
+];
+const terminalRows = securities.map((security, index) => ({ ...TERMINAL_ROWS[index], ...security }));
+const rows = terminalRows.slice(0, 2);
 const body: TerminalResponse = {
   account_id: TERMINAL_ACCOUNT.account_id,
   server_time: '2026-11-02T02:31:00Z', trade_date: '2026-11-02', session: 'morning',
@@ -23,16 +31,34 @@ const body: TerminalResponse = {
 };
 beforeEach(() => {
   mockLoginAs('demo_user');
-  server.use(http.get('/api/v1/terminal', () => HttpResponse.json(body)));
+  server.use(
+    http.get('/api/v1/terminal', () => HttpResponse.json(body)),
+    http.get('/api/v1/suggestions/:id', ({ params }) => {
+      const row = rows.find((item) => item.suggestion?.id === params.id);
+      const card = SUGGESTIONS.find((item) => item.id === params.id);
+      if (!row || !card) return HttpResponse.json(errorBody('NOT_FOUND', '找不到候选信号卡'), { status: 404 });
+      return HttpResponse.json({ ...card, security_code: row.security_code, name: row.name });
+    }),
+    http.get('/api/v1/securities/:code/bars', ({ params, request }) => {
+      const row = rows.find((item) => item.security_code === params.code);
+      if (!row) return HttpResponse.json(errorBody('NOT_FOUND', '找不到证券'), { status: 404 });
+      const intraday = new URL(request.url).searchParams.get('freq') === '1m';
+      return HttpResponse.json({
+        security_code: row.security_code, name: row.name, freq: intraday ? '1m' : 'd',
+        adjust: intraday ? 'none' : 'qfq', pre_close: null, adjust_as_of: null, next_before: null,
+        items: [], data_status: 'unavailable', data_as_of: null, gaps: [],
+      } satisfies BarsResponse);
+    }),
+  );
 });
 afterEach(() => vi.restoreAllMocks());
 
-function renderTerminal() {
+function renderTerminal(client = makeQueryClient(true)) {
   const router = createMemoryRouter([
     { path: '/terminal', element: <TerminalPage /> },
     { path: '/suggestions/:id', element: <h1>候选信号详情</h1> },
   ], { initialEntries: ['/terminal'] });
-  render(<AppProviders client={makeQueryClient(true)}><RouterProvider router={router} /></AppProviders>);
+  render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
   return router;
 }
 
@@ -42,8 +68,10 @@ describe('T-F51 交易终端', () => {
   ])('当日盈亏 %s 在账户栏显示为 %s', async (value, expected) => {
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
       account: { ...TERMINAL_ACCOUNT, pnl_day: value } })));
-    renderTerminal();
-    const strip = within(await screen.findByTestId('account-strip'));
+    const client = makeQueryClient(true);
+    renderTerminal(client);
+    await waitForQueryCommit(client, qk.terminal('all'));
+    const strip = within(screen.getByTestId('account-strip'));
     const amount = strip.getByText('当日盈亏').parentElement?.querySelector('b');
     expect(amount?.textContent).toBe(expected);
   });
@@ -51,9 +79,10 @@ describe('T-F51 交易终端', () => {
   it('按证券区分无卡、卡内无结论和已有策略动作', async () => {
     const first = rows[0].suggestion!;
     const summary = { ...first, actions: [], consensus: 'none' };
-    const card = { ...SUGGESTIONS.find(s => s.id === first.id)!, strategies: [],
+    const card = { ...SUGGESTIONS.find(s => s.id === first.id)!,
+      security_code: rows[0].security_code, name: rows[0].name, strategies: [],
       consensus: { status: 'none', actions: {} } };
-    const missing = { ...TERMINAL_ROWS[2], suggestion: null };
+    const missing = { ...terminalRows[2], suggestion: null };
     server.use(
       http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
         rows: [{ ...rows[0], suggestion: summary }, rows[1], missing] })),

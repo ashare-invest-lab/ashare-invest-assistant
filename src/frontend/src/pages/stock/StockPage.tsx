@@ -140,8 +140,7 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   // 评审 T-F22a m12：日 K 还没有当日 bar 时，用 1m 响应的 pre_close 作昨收（与分时图共用缓存）
   const intraday = useBarsOf(code, '1m', 240);
   const q = quote.data;
-  const licenceUnavailable = q?.data_status === 'unavailable'
-    && (q.gaps ?? []).some((gap) => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable');
+  const licenceUnavailable = (q?.gaps ?? []).some((gap) => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable');
   const displayQuote = licenceUnavailable ? null : q;
   const closeTag = quoteCloseTag(displayQuote?.data_status, displayQuote?.t, displayQuote?.data_as_of);
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
@@ -189,10 +188,10 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
           {!closeTag && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
-          <DataStatusTag status={q.data_status} asOf={q.data_as_of} gaps={q.gaps} />
+          <DataStatusTag status={q.data_status} asOf={displayQuote?.data_as_of ?? null} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}
-      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={q.data_as_of} testId="quote-gap-note" /> : null}
+      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={displayQuote?.data_as_of ?? null} testId="quote-gap-note" /> : null}
       <div className="sh-stats">
         {stats.map(([k, v, hint]) => (
           <div key={k}>

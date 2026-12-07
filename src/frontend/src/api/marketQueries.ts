@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo } from 'react';
-import { hashKey, keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
+import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
+import { cachedQuoteWins, sameQuote } from '../lib/quoteIdentity';
+import { compareNotificationTime } from '../lib/notifications';
+import { zonedQuoteTime } from '../lib/quoteDisplay';
 import { CODE_RE } from '../lib/securityCode';
 import type { BarAdjust, BarFreq, SectorSort } from './enums';
 import type { Bar, BarsResponse, MarketOverview, QuoteItem } from './types';
@@ -39,14 +42,54 @@ export const useSecurityProfile = (code: string | undefined) =>
 /** 未验证：/quotes 的轮询间隔暂沿用 15 秒，§8 不规定 /quotes 的间隔。 */
 const QUOTE_POLL_INTERVAL_MS_UNVERIFIED = 15_000;
 
-/** 契约 §7.3 /quotes（只读缓存）；单只证券取 items[0] */
-export const useQuote = (code: string | undefined) =>
-  useQuery({
+type IndividualRead = { client: QueryClient; code: string; signal: AbortSignal; revalidated: boolean; before?: QuoteItem | null };
+const individualReads = new WeakMap<QuoteItem, IndividualRead>();
+
+function shareIndividualQuote(client: QueryClient, code: string | undefined, current: unknown, result: unknown) {
+  const incoming = result as QuoteItem | null;
+  const old = current as QuoteItem | null | undefined;
+  const read = incoming && individualReads.get(incoming);
+  if (!incoming || !read || read.client !== client || code !== read.code) return replaceEqualDeep(current, result);
+  individualReads.delete(incoming);
+  if (read.signal.aborted || (read.revalidated && old === null)) return current;
+  if (!old || old.security_code !== code) return replaceEqualDeep(current, result);
+  const licensed = !incoming.gaps?.some(gap => gap.reason === 'data_licence_unavailable');
+  // 一份新持证实体解除之前的无证/缺行情基线，即使缓存里有水位较晚的 SSE。
+  if (!read.revalidated && (old.data_status === 'unavailable' || old.gaps?.some(gap => gap.reason === 'data_licence_unavailable'))) {
+    return replaceEqualDeep(current, result);
+  }
+  const empty = incoming.data_status === 'unavailable' && [incoming.price, incoming.change_pct, incoming.volume,
+    incoming.amount, incoming.t, incoming.data_as_of].every(value => value === null)
+    && incoming.gaps?.some(gap => gap.reason === 'no_source' || gap.reason === 'not_yet_published');
+  if (read.revalidated && licensed && (empty || incoming.t) && cachedQuoteWins(old, incoming)) return old;
+  const quoteChanged = old !== read.before && (!read.before || !sameQuote(old, read.before));
+  if (!read.revalidated && licensed && incoming.t && quoteChanged && cachedQuoteWins(old, incoming)) return old;
+  if (licensed && old.t && incoming.t && zonedQuoteTime(old.t) !== null && zonedQuoteTime(incoming.t) !== null
+    && compareNotificationTime(old.t, incoming.t) > 0) return old;
+  return replaceEqualDeep(current, result);
+}
+
+/** 契约 §7.3 /quotes（只读缓存）；按代码取单只证券 */
+export const useQuote = (code: string | undefined) => {
+  const client = useQueryClient();
+  return useQuery({
     queryKey: mk.quote(code ?? ''),
-    queryFn: ({ signal }) => apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal).then((r) => r.items.find((q) => q.security_code === code) ?? null),
+    queryFn: async ({ queryKey, signal }) => {
+      const read: IndividualRead = { client, code: code!, signal, revalidated: false, before: client.getQueryData(queryKey) };
+      const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal, response => {
+        read.revalidated = response.status === 304;
+      });
+      const next = items.find(quote => quote.security_code === code);
+      if (!next) return null;
+      const result = { ...next };
+      individualReads.set(result, read);
+      return result;
+    },
+    structuralSharing: (current, result) => shareIndividualQuote(client, code, current, result),
     enabled: opt(code),
     refetchInterval: QUOTE_POLL_INTERVAL_MS_UNVERIFIED,
   });
+};
 
 /**
  * v0.2.7 §5.1 adjust_as_of：同一证券、同一复权方式的基准日变了（除权除息后重算），之前缓存的日/周 K 价格口径已不一致，

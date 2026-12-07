@@ -13,7 +13,7 @@ import type { Notification, NotificationTarget, Paged, TerminalResponse, Termina
 import { startEventStream, type StreamState } from '../lib/eventStream';
 import { notificationRoute } from '../lib/notificationTarget';
 import { SseParser, type SseMessage } from '../lib/sseParser';
-import { NOTIFICATIONS, STRATEGIES, TERMINAL_ROWS, uid } from '../mocks/fixtures';
+import { NOTIFICATIONS, STRATEGIES, TERMINAL_ROWS, suggestionOf, uid } from '../mocks/fixtures';
 import { markNotificationRead, findNotification } from '../mocks/notificationStore';
 import { server } from '../mocks/server';
 import { dropStreamConnections, pushStreamEvent, streamConnectionCount, streamRequests } from '../mocks/streamHandlers';
@@ -361,26 +361,35 @@ describe('SSE 事件写入查询缓存', () => {
   it('quote 就地更新终端行情；notification 让通知相关查询失效', () => {
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((r) => r.quote)!;
+    const detail = suggestionOf(row.security_code)!;
+    expect(row.suggestion?.id).toBe(detail.id);
+    qc.setQueryData(['suggestion', detail.id], detail);
     const term = { rows: TERMINAL_ROWS } as unknown as TerminalResponse;
     qc.setQueryData(['terminal', 'all'], term);
     applyStreamEvent(qc, { id: '1', type: 'quote', data: { items: [{ security_code: row.security_code, name: row.name, price: '9.99', change_pct: '1.23', amount: '100', t: '2026-11-02T10:41:00+08:00' }], data_as_of: '2026-11-02T10:41:00+08:00' } });
     const after = qc.getQueryData<TerminalResponse>(['terminal', 'all'])!;
     expect(after.rows.find((r) => r.security_code === row.security_code)!.quote!.price).toBe('9.99');
-    expect(after.rows.find((r) => r.security_code === row.security_code)!.data_as_of).toBe('2026-11-02T10:41:00+08:00');
+    // A3：同码建议的截至早于本次 10:41 的报价。
+    expect(after.rows.find((r) => r.security_code === row.security_code)!.data_as_of).toBe(detail.data_as_of);
     qc.setQueryData(['notifications', 'unread-count'], { count: 1 });
     applyStreamEvent(qc, { id: '2', type: 'notification', data: sampleNotification(980) });
     expect(qc.getQueryState(['notifications', 'unread-count'])!.isInvalidated).toBe(true);
   });
 
   it.each([
-    { source: '服务端 stale', status: 'stale', aged: false, expected: 'stale' },
+    // B8：旧价已超阈值且没有行情缺口，新鲜次日首笔解除计龄过期。
+    { source: '服务端 stale', status: 'stale', aged: false, expected: 'fresh' },
     { source: '前端计龄 stale', status: 'stale', aged: true, expected: 'fresh' },
     { source: '不可用', status: 'unavailable', aged: false, expected: 'unavailable' },
-  ])('次日首笔同步行情与 data_as_of，但保留 $source 的服务端判断', ({ status, aged, expected }) => {
+  ])('次日首笔同步行情与 data_as_of，按 $source 重算行情状态', ({ status, aged, expected }) => {
     const qc = new QueryClient();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-02T09:30:24+08:00') });
     const previous = '2026-12-01T15:00:00+08:00';
     const first = '2026-12-02T09:30:23+08:00';
     const original = TERMINAL_ROWS.find((r) => r.quote)!;
+    const detail = suggestionOf(original.security_code)!;
+    expect(original.suggestion?.id).toBe(detail.id);
+    qc.setQueryData(['suggestion', detail.id], detail);
     const row = {
       ...original, data_status: status, data_as_of: previous,
       ...(aged ? { quoteStaleByAge: true } : {}),
@@ -396,7 +405,8 @@ describe('SSE 事件写入查询缓存', () => {
     } });
     const updated = qc.getQueryData<TerminalResponse>(['terminal', 'all'])!.rows[0];
     expect(updated.quote?.t).toBe(first);
-    expect(updated.data_as_of).toBe(first);
+    // A3：此行仍含原建议，次日首笔只推进行情时点。
+    expect(updated.data_as_of).toBe(detail.data_as_of);
     expect(updated.data_status).toBe(expected);
   });
 });

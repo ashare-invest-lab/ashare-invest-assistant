@@ -24,6 +24,7 @@ from psycopg import sql
 from sqlalchemy import Engine, create_engine, insert, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
+from tests.backend.pg_drop_support import drop_database
 from tests.backend.unit.test_minute_bars_today import (
     APPLY,
     CODE,
@@ -66,7 +67,7 @@ def _migration_config(engine: Engine) -> Config:
 def isolated_pg() -> Iterator[Engine]:
     configured = os.environ.get("AIA_TEST_DATABASE_URL")
     if not configured:
-        pytest.skip("AIA_TEST_DATABASE_URL 未设置")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
     try:
         url = make_url(configured)
         host = (url.host or "").lower()
@@ -91,7 +92,7 @@ def isolated_pg() -> Iterator[Engine]:
             connect_timeout=2, autocommit=True,
         )
     except psycopg.OperationalError:
-        pytest.skip("AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL 无法连接")
+        pytest.fail("AIA_TEST_DATABASE_URL 指定的测试 PostgreSQL 无法连接", pytrace=False)
     with admin:
         engine = create_engine(test_url)
         admin.execute(sql.SQL("CREATE DATABASE {}").format(database))
@@ -104,7 +105,7 @@ def isolated_pg() -> Iterator[Engine]:
             yield engine
         finally:
             engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(database))
+            drop_database(admin, name)
 
 
 def _auction_downgrade_step() -> MigrationStep:

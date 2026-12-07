@@ -86,11 +86,11 @@ tests:
   - {"file": "tests/backend/unit/b05_routes/test_b05_fund_flows.py", "group": "parallel", "keywords": ["b05_harness.environment", "SQLite memory", "ASGI TestClient", "monkeypatch"], "unverified": false}
   - {"file": "tests/backend/unit/b05_routes/test_s2_owned_daily_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "psycopg.connect", "PGHOST", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/b05_routes/test_owned_minute_bars.py", "group": "serial_pg", "keywords": ["selfchecks.test_s2_owned_daily_bars.world", "PGHOST", "minute_bars", "ASGI TestClient"], "unverified": false}
-  - {"file": "tests/backend/unit/test_be_1710a_s1_terminal.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "未设置或连不上则 skip", "虚构数据", "ASGI TestClient", "无外网"], "unverified": false}
-  - {"file": "tests/backend/unit/test_be_pnlday_1710.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置、连不上或缺表则 skip", "虚构数据", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_1710a_s1_terminal.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "缺 DSN 或连接失败时报错", "虚构数据", "ASGI TestClient", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_pnlday_1710.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "缺 DSN 或连接失败时报错，缺表则 skip", "虚构数据", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_today_opening_auction_hint.py", "group": "serial_pg", "keywords": ["loopback PostgreSQL", "synthetic auction and minute ownership", "GET /today"], "unverified": false}
   - {"file": "tests/backend/unit/test_terminal_cash_clock.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "并发事务与终端 HTTP", "虚构账户"], "unverified": false}
-  - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "未设置或连不上则 skip", "虚构数据", "走 run_one", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "缺 DSN 或连接失败时报错", "虚构数据", "走 run_one", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_ci_template_worker_wait.py", "group": "parallel", "keywords": ["fake PG metadata", "monkeypatch connects/docker/socket", "tmp_path", "virtual clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
@@ -141,7 +141,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_time_gate_c2.py", "group": "serial_pg", "keywords": ["gated->history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_window_consumer_c2.py", "group": "serial_pg", "keywords": ["history->consumer.world->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_window_fetch_c2.py", "group": "parallel", "keywords": ["window->batch_fetch.world", "tmp_path", "fake transport", "monkeypatch"], "unverified": false}
-  - {"file": "tests/backend/unit/test_daily_finality.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 只读 SELECT", "未设置或连不上则 skip", "虚构数据", "无外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_finality.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 只读 SELECT", "缺 DSN 或连接失败时报错", "虚构数据", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_snapshot_impl_b.py", "group": "serial_pg", "keywords": ["b_db->daily_bars_t70_support._open_temp_db", "real PG"], "unverified": false}
   - {"file": "tests/backend/unit/test_db_metadata.py", "group": "parallel", "keywords": ["SQLAlchemy metadata read-only", "DDL compile only"], "unverified": false}
   - {"file": "tests/backend/unit/test_portfolio_cash_scope.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "rollback-only PostgreSQL", "synthetic accounts", "no network"], "unverified": false}
@@ -188,6 +188,7 @@ tests:
   - {"file": "tests/backend/unit/test_ta169_top_data_as_of.py", "group": "parallel", "keywords": ["synthetic read-only connection and quote batch", "ASGI TestClient without network", "socket connections denied and monkeypatch restored"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_quote_threshold.py", "group": "parallel", "keywords": ["offline ASGI TestClient", "synthetic realtime quotes", "no PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_dailyuse.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "fictional 999991.SH/999992.SH", "ASGI TestClient", "no network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_rt03_quote_pit.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "回滚隔离 PostgreSQL", "真实 Redis SSE", "虚构 999991.SH 至 999995.SH"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb210_market_overview.py", "group": "parallel", "keywords": ["synthetic market rows", "offline migration structure", "no real database/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_ta172_confirmation_material.py", "group": "parallel", "keywords": ["synthetic raw bytes", "isolated hash list", "MagicMock or monkeypatch，不连真实 PG/Redis/docker/网络"], "unverified": false}
   - {"file": "tests/backend/unit/test_ta172_entry_bj_gates.py", "group": "parallel", "keywords": ["read-only source/static scan", "monkeypatch", "tmp_path", "no real PG/Redis or docker"], "unverified": false}
@@ -231,6 +232,8 @@ tests:
   - {"file": "tests/backend/unit/test_tt107_i3_p0_plan.py", "group": "parallel", "keywords": ["只读/纯内存计划器", "socket 拒绝出网", "无 PG/Redis/Docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt62_o61_pg_guard_t_t62.py", "group": "parallel", "keywords": ["lookup_tcp_owner monkeypatched", "synthetic port numbers", "no actual PG/docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt81_multi_source_contract.py", "group": "parallel", "keywords": ["offline_only autouse monkeypatch", "tmp_path", "mock SQL", "localcontext"], "unverified": false}
+  - {"file": "tests/backend/unit/test_pg_drop_support.py", "group": "parallel", "keywords": ["pg_drop_support.py", "fake admin connection and sleep", "no real PostgreSQL"], "unverified": false}
+  - {"file": "tests/backend/unit/test_pg_fixture_configuration.py", "group": "parallel", "keywords": ["synthetic DSNs and ports", "mocked psycopg connection", "pytest subprocess without DSN", "no real PostgreSQL"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt93_ci_groups.py", "group": "parallel", "keywords": ["read-only YAML and tree inventory", "no resource fixture"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb201_reviews.py", "group": "parallel", "keywords": ["pure metrics", "synthetic request validation", "no real DB/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb204_reviews_followup.py", "group": "parallel", "keywords": ["synthetic rows and fake connection", "no real DB/Redis/network"], "unverified": false}
@@ -271,17 +274,18 @@ tests:
   - {"file": "tests/backend/unit/test_tt118_ingest_collection.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / 真 PG", "denied sockets", "synthetic transport", "UUID batch idempotence"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt130_same_template_cooldown.py", "group": "serial_pg", "keywords": ["isolated temporary PostgreSQL", "real signals.service.write_candidate", "build_enums reason-code entry point", "synthetic rows; no external services"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt127_restrictions_e2e.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / 真 PG", "create_app + TestClient HTTP", "虚构用户和证券", "env -u MAIRUI_LICENCE", "不连外网/麦蕊", "并发删除"], "unverified": false}
+  - {"file": "tests/backend/unit/test_m1206_cd02_cooling_off.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / 隔离临时 PG", "RC1 worker 与限制 HTTP", "虚构证券和交易日历", "不启动容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt127_delete_recheck_real_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / TT41_DATABASE_URL", "隔离临时库", "HTTP DELETE 重查释放", "虚构数据"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt128_reviews_e2e.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / 真 PG", "虚构用户/计划/成交/快照夹具", "create_app + TestClient + 真实 SQL", "env -u MAIRUI_LICENCE", "不连外网/麦蕊"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1206_rv01_review_frozen_evidence.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL / 真 PG", "隔离临时库 / Alembic", "虚构复盘证据", "create_app + TestClient + 真实 SQL"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c5_terminal_status.py", "group": "parallel", "keywords": ["fake Connection and monkeypatch", "synthetic fixtures", "no PG/Redis/network"], "unverified": false}
-  - {"file": "tests/backend/unit/test_be47_acceptance.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "未设置则 skip", "虚构数据", "进程内 TestClient", "禁外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be47_acceptance.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "缺 DSN 或连接失败时报错", "虚构数据", "进程内 TestClient", "禁外网"], "unverified": false}
   - {"file": "tests/backend/api_app/test_t_t137_rv03_rv06.py", "group": "parallel", "keywords": ["create_app + TestClient HTTP", "虚构复盘/跟踪/风控夹具", "fake Engine/Redis", "不连 PG/Redis/外网/麦蕊"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c4_overview_two_step.py", "group": "parallel", "keywords": ["fake Connection", "PostgreSQL SQL compilation", "synthetic rows; no DB/network"], "unverified": false}
-  - {"file": "tests/backend/unit/test_gbe_gap_582_market_overview_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时 PG", "未设置或连不上则 skip", "虚构数据", "无外网", "无容器"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gbe_gap_582_market_overview_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时 PG", "缺 DSN 或连接失败时报错", "虚构数据", "无外网", "无容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_close_limit_1418_pg.py", "group": "serial_pg", "keywords": ["合成 PostgreSQL", "正式市场 GET", "收盘涨跌停", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_market_rule_seed_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时 PG", "未设置或连不上则 skip", "虚构数据", "无外网", "无容器"], "unverified": false}
-  - {"file": "tests/backend/unit/test_gdata_c4_overview_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "per-test temporary PostgreSQL", "Alembic upgrade head", "fictional daily bars"], "unverified": false}
+  - {"file": "tests/backend/unit/test_gdata_c4_overview_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "disposable PostgreSQL 55431 (CI 5432)", "Alembic upgrade head", "fictional daily bars"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdoc_546_align_ip_limited_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "per-test temporary PostgreSQL", "Alembic upgrade head", "fictional 999991-999994", "mairui_get IP_LIMITED pause"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors.py", "group": "parallel", "keywords": ["synthetic payloads", "metadata and OpenAPI only"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors_pg.py", "group": "serial_pg", "keywords": ["local isolated PostgreSQL", "CREATE DATABASE per case", "synthetic versions"], "unverified": false}
@@ -313,3 +317,6 @@ tests:
   - {"file": "tests/backend/unit/test_minute_bars_history_pg.py", "group": "serial_pg", "keywords": ["disposable loopback PostgreSQL on 55432", "fictional history rows and licence ID", "injected egress"], "unverified": false}
   - {"file": "tests/backend/unit/test_minute_bars_history_matrix.py", "group": "parallel", "keywords": ["fictional stub upstream", "blocked sockets and injected egress", "offline request estimates"], "unverified": false}
   - {"file": "tests/backend/unit/test_i_b1_1_calendar.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL", "fake egress transport", "fictional calendar years", "no real Mairui"], "unverified": false}
+  - {"file": "tests/backend/unit/test_m1206_rt01_change_pct.py", "group": "parallel", "keywords": ["offline TestClient", "synthetic quote fixtures", "no real PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_m1206_mo03_overview_missing_change.py", "group": "parallel", "keywords": ["synthetic market rows", "Mock Connection", "no real PG/Redis/network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_m1206_mo03_daily_rows_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "Alembic", "虚构日线"], "unverified": false}

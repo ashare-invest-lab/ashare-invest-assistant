@@ -20,6 +20,7 @@ from psycopg import sql
 from sqlalchemy import Connection, create_engine, func, insert, inspect, select, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from src.backend.tests.pg_fixture_cleanup import retry_drop_database
 
 from app.db.base import metadata
 from app.db.tables.users import users
@@ -50,7 +51,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             yield SimpleNamespace(engine=engine, config=config)
         finally:
             engine.dispose()
-            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+            statement = sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name))
+            retry_drop_database(lambda: admin.execute(statement))
 
 
 @pytest.fixture

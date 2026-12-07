@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+import { sessionGeneration } from './queryClient';
 import { startEventStream } from '../lib/eventStream';
 import { cancelNotificationRecovery, createStreamConsumer, resyncAfterReconnect } from './streamEvents';
 import { StreamPollingContext, NotificationSyncContext, StreamStatusContext, streamConfig, type NotificationSyncState, type StreamStatus } from './streamContext';
@@ -12,12 +13,14 @@ export function StreamProvider({ children }: { children: ReactNode }) {
   const [sync, setSync] = useState<NotificationSyncState>('idle');
   useEffect(() => {
     if (!streamConfig.enabled) return undefined;
+    const session = sessionGeneration(qc);
     let active = true;
+    const live = () => active && sessionGeneration(qc) === session;
     let generation = 0;
     let fullSync = false;
     let reconnectPending = false;
-    const resync = (full = false) => {
-      if (!active) return;
+    const resync = (full = false, reconnect = true) => {
+      if (!live()) return;
       if (fullSync && !full) {
         reconnectPending = true;
         return;
@@ -26,14 +29,14 @@ export function StreamProvider({ children }: { children: ReactNode }) {
       fullSync = full;
       const current = ++generation;
       setSync('loading');
-      const isCurrent = () => active && current === generation;
+      const isCurrent = () => live() && current === generation;
       const finish = (result: NotificationSyncState) => {
         if (!isCurrent()) return;
         fullSync = false;
         if (reconnectPending) resync(result === 'error');
         else setSync(result);
       };
-      void resyncAfterReconnect(qc, full, isCurrent).then(
+      void resyncAfterReconnect(qc, full, isCurrent, reconnect).then(
         () => finish('ready'),
         () => finish('error'),
       );
@@ -43,10 +46,10 @@ export function StreamProvider({ children }: { children: ReactNode }) {
       retryMs: streamConfig.retryMs,
       maxRetryMs: streamConfig.maxRetryMs,
       idleTimeoutMs: streamConfig.idleTimeoutMs,
-      onState: (value) => { if (active) setStatus(value); },
-      onOpen: () => resync(),
-      onPolling: (value) => { if (active) setPolling(value); },
-      onMessage: (message) => { if (active) consume(message); },
+      onState: (value) => { if (live()) setStatus(value); },
+      onOpen: ({ reconnect }) => resync(false, reconnect),
+      onPolling: (value) => { if (live()) setPolling(value); },
+      onMessage: (message) => live() && consume(message),
     });
     return () => { active = false; h.stop(); cancelNotificationRecovery(qc); };
   }, [qc]);

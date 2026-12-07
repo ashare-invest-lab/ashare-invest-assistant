@@ -1,4 +1,4 @@
-import { clearSessionQueries } from '../app/queryClient';
+import { clearSessionQueries, sessionGeneration, signalSessionChange } from '../app/queryClient';
 /**
  * T-F02 / T-F02a / T-F04 的查询与变更（TanStack Query）。路径与请求体对齐契约 v0.2.5 §7.1 / §7.2 / §7.9。
  */
@@ -39,11 +39,14 @@ export const useRegistrationMode = () =>
 export function useLogin() {
   const qc = useQueryClient();
   return useMutation({
+    onMutate: () => sessionGeneration(qc),
     mutationFn: (b: LoginRequest) => apiPost<LoginResponse>('/auth/login', b),
-    onSuccess: (r) => {
-      setCsrfToken(r.csrf_token);
+    onSuccess: (r, _input, generation) => {
+      if (generation !== sessionGeneration(qc)) return;
       // 登录后整体刷新：其他用户的缓存（含 ETag 条件请求缓存）不能沿用
       clearSessionQueries(qc);
+      setCsrfToken(r.csrf_token);
+      signalSessionChange();
       qc.setQueryData(qk.me, r.user);
     },
   });
@@ -51,11 +54,13 @@ export function useLogin() {
 export function useLogout() {
   const qc = useQueryClient();
   return useMutation({
+    onMutate: () => sessionGeneration(qc),
     mutationFn: () => apiPost<void>('/auth/logout'),
     // 无论服务端是否成功，本地都清掉 CSRF、ETag 与查询缓存
-    onSettled: () => {
-      setCsrfToken(null);
+    onSettled: (_data, _error, _input, generation) => {
+      if (generation !== sessionGeneration(qc)) return;
       clearSessionQueries(qc);
+      signalSessionChange();
     },
   });
 }

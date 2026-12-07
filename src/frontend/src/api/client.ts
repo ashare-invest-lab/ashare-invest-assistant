@@ -79,12 +79,14 @@ function csrfToken(): string | null {
   return m ? decodeURIComponent(m[1]) : memoryCsrf;
 }
 
-export interface RequestOptions {
+export interface RequestOptions<T = unknown> {
   params?: QueryParams;
   /** JSON 请求体；传 FormData 时按 multipart 发送（不手写 Content-Type，交给浏览器带 boundary） */
   body?: unknown;
   signal?: AbortSignal;
   cache?: RequestCache;
+  /** 查询归属切换后，旧实体及其条件头一起失效。 */
+  canRevalidate?: (entity: T) => boolean;
   /** 契约 §1：写操作可带 Idempotency-Key，重试时复用同一个值 */
   idempotencyKey?: string;
   /** 拿到响应后（解析响应体之前）回调，用于读取响应头，例如注册页按 Date 校正时钟 */
@@ -94,18 +96,18 @@ export interface RequestOptions {
 /** 相对地址转成可 fetch 的地址（jsdom/Node 需要绝对 URL，取当前页面同源） */
 export const fetchUrl = (rel: string) => (typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel);
 
-export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, opts: RequestOptions = {}): Promise<T> {
+export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, opts: RequestOptions<T> = {}): Promise<T> {
   const rel = buildUrl(path, opts.params);
   const url = fetchUrl(rel);
   const headers: Record<string, string> = { Accept: 'application/json' };
   const sessionCache = etagCache;
   const resource = rel.split('?')[0];
   const generation = etagGenerations.get(resource);
-  const cached = method === 'GET' ? sessionCache.get(rel) : undefined;
-  const checkRead = () => {
-    if (method !== 'GET') return;
+  const previous = method === 'GET' ? sessionCache.get(rel) : undefined;
+  const cached = previous && opts.canRevalidate?.(previous.data as T) !== false ? previous : undefined;
+  const checkGeneration = () => {
     opts.signal?.throwIfAborted();
-    if (sessionCache !== etagCache || generation !== etagGenerations.get(resource)) {
+    if (sessionCache !== etagCache || (method === 'GET' && generation !== etagGenerations.get(resource))) {
       throw new DOMException('Request cache invalidated', 'AbortError');
     }
   };
@@ -128,11 +130,11 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
       cache: opts.cache,
     });
   } catch (e) {
-    checkRead();
+    checkGeneration();
     if ((e as Error)?.name === 'AbortError') throw e;
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
-  checkRead();
+  checkGeneration();
   opts.onResponse?.(res);
   if (res.status === 304) {
     if (cached) return cached.data as T;
@@ -143,7 +145,7 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     return undefined as T;
   }
   const text = await res.text();
-  checkRead();
+  checkGeneration();
   let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
@@ -163,7 +165,8 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
   return data as T;
 }
 
-export const apiGet = <T>(path: string, params?: QueryParams, signal?: AbortSignal) => request<T>('GET', path, { params, signal });
+export const apiGet = <T>(path: string, params?: QueryParams, signal?: AbortSignal, onResponse?: RequestOptions['onResponse']) =>
+  request<T>('GET', path, { params, signal, onResponse });
 export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions, 'body'> = {}) => request<T>('POST', path, { ...opts, body });
 export const apiPut = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body });
 export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });
