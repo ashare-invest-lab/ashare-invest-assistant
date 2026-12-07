@@ -650,6 +650,7 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 event.security_code,
                 rows + carried,
                 policy,
+                settings=settings,
                 carry_from_snapshot_id=prior.id if prior and carried else None,
             )
             sid = archived["suggestion"]["id"]

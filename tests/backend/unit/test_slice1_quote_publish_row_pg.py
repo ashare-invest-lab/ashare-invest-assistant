@@ -17,7 +17,7 @@ from sqlalchemy.exc import OperationalError, SADeprecationWarning
 def test_quote_frame_reads_timestamp_from_labeled_row() -> None:
     database_url = os.environ.get("AIA_TEST_DATABASE_URL")
     if not database_url:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL Row 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL", pytrace=False)
 
     stamp = dt.datetime.fromisoformat("2041-05-09T10:00:11+08:00")
     timestamp_label = "t"
@@ -36,7 +36,7 @@ def test_quote_frame_reads_timestamp_from_labeled_row() -> None:
         try:
             conn = engine.connect()
         except OperationalError:
-            pytest.skip("隔离 PostgreSQL 无法连接，跳过 Row 验收")
+            pytest.fail("隔离 PostgreSQL 无法连接", pytrace=False)
         with conn:
             row = conn.execute(statement).one()
     finally:

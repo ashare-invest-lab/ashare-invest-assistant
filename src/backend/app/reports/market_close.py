@@ -260,7 +260,7 @@ def late_observation(
         first_quote_at=min(row.ts for row in used.values()),
         last_quote_at=max(row.ts for row in used.values()),
         fetched_at=received, finished_at=batch.finished_at,
-        requested=batch.symbols_count, observed=len(used), trading=tally.trading,
+        requested=batch.symbols_count, observed=len(used), trading=tally.direction_count,
         up=breadth.up, flat=breadth.flat, down=breadth.down,
     )
 
@@ -286,6 +286,7 @@ def freeze(
     # With positive quote rows the market reader always returns a Breadth, even
     # when every direction is unknown. Freeze only the verified sample counts.
     breadth = cast(Breadth, tally.breadth)
+    verified_trading = tally.direction_count
     members_hash = manifest_hash(pool)
     quotes_hash = manifest_hash({code: canonical(tuple(row)) for code, row in used.items()})
     sid = uuid.uuid5(
@@ -310,7 +311,7 @@ def freeze(
         # Neither an intraday batch nor the official close. These are quote counts.
         eligible=len(pool) if complete else None,
         observed=len(used) if complete else None,
-        trading=tally.trading if complete and tally.trading else None,
+        trading=verified_trading if complete and verified_trading else None,
         missing=len(pool) - len(used) if complete else None,
     )
     items = MarketSnapshotRecord(
@@ -328,11 +329,11 @@ def freeze(
                 "quotes_sha256": quotes_hash,
                 "positive_quotes": len(used),
                 "trade_sample": {
-                    "verified": tally.trading,
+                    "verified": verified_trading,
                     "up": breadth.up,
                     "flat": breadth.flat,
                     "down": breadth.down,
-                    "quoted_without_direction": len(used) - tally.trading,
+                    "quoted_without_direction": len(used) - verified_trading,
                 },
                 "requested_at": batch.requested_at.isoformat(),
                 "finished_at": batch.finished_at.isoformat(),
@@ -366,5 +367,6 @@ def freeze(
     if stored is None or stored.hash != digest or stored.items != items:
         raise ValueError("report_market_snapshot_conflict")
     return Observation(
-        basis, len(used), earliest, fetched, tally.trading, breadth.up, breadth.flat, breadth.down
+        basis, len(used), earliest, fetched,
+        verified_trading, breadth.up, breadth.flat, breadth.down,
     )

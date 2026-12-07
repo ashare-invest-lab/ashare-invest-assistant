@@ -1,13 +1,13 @@
 import { Button, Input, Select, Tag } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
-import { useQueryClient } from '@tanstack/react-query';
+import { hashKey, useQueryClient } from '@tanstack/react-query';
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useMe } from '../../api/queries';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 import { reviewKeys, useCreateReviewVersion, useReview, useReviewVersions } from '../../api/reviewQueries';
 import type { DataStatus } from '../../api/enums';
-import type { Evidence, Gap, ReviewDetail, ReviewVersion } from '../../api/types';
+import type { Evidence, Gap, ReviewDetail, ReviewJudgement, ReviewVersion } from '../../api/types';
 import { ApiError } from '../../api/client';
 import { DataStatusTag, ErrorBox, Loading } from '../../components/common';
 import { EvidenceChips } from '../../components/EvidenceChips';
@@ -15,9 +15,15 @@ import { isNotApplicable } from '../../lib/dataGaps';
 import { labelOf } from '../../lib/explanations';
 import { fmtTime } from '../../lib/format';
 import { formatReviewGapClauses, metricLabel, metricValueText, REVIEW_BENCHMARK_NOTE, REVIEW_METRIC_KEYS } from '../../lib/reviewMetrics';
+import { ReviewJudgementFields } from './ReviewJudgementFields';
+import {
+  emptyJudgement, incompleteJudgements, judgementCountHint, judgementDraft, judgementLimitError,
+  judgementStatus, judgementsForRevision, lessonsLimitError, loneSurrogateError, maxJudgements, readJudgementRows, sameJudgements,
+} from './reviewJudgement';
 
 const TIMELINE_LABELS = { review_version: '复盘版本', plan_version: '计划版本', trade: '成交' } as const;
 const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
+const UNKNOWN_JUDGEMENTS = '判断标注未知（响应缺失或格式异常）。';
 
 function ReviewGapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: string | null; testId?: string }) {
   if (!gaps.length && !NOTE_STATUS.includes(status)) return null;
@@ -71,6 +77,20 @@ function EvidenceBlock({ evidence }: { evidence: Evidence[] }) {
   );
 }
 
+function JudgementBlock({ version }: { version: ReviewVersion }) {
+  const rows = readJudgementRows(version.attribution?.judgement);
+  return (
+    <section className="panel" data-testid="review-judgement">
+      <div className="panel-head"><span className="panel-title">判断标注</span></div>
+      {rows?.length ? rows.map(({ condition_text, fulfilled, note }, index) => (
+        <div key={index} className="small" style={{ marginBottom: 4 }}>
+          <b>{condition_text ?? '未知'}</b> · {judgementStatus(fulfilled)}{note === undefined ? ' · 未知' : note ? ` · ${note}` : ''}
+        </div>
+      )) : <span className="muted small">{rows === null ? UNKNOWN_JUDGEMENTS : '暂无判断标注。'}</span>}
+    </section>
+  );
+}
+
 const normalizeLessons = (value: string | null) => value?.trim() ? value : null;
 const parseTags = (value: string) => [...new Set(value.split(/[,，、]/).map((tag) => tag.trim()).filter(Boolean))];
 const sameTags = (left: string[], right: string[]) => left.length === right.length && left.every((tag, i) => tag === right[i]);
@@ -84,8 +104,13 @@ type ReviewVersionDraft = {
   picks: TradePick[];
   baseTags: string[];
   baseTagsText: string;
+  baseJudgement: ReviewJudgement[];
   lessons: string;
   tags: string;
+  judgement: ReviewJudgement[];
+  judgementNeedsConfirmation: boolean;
+  hasRebased: boolean;
+  confirmedJudgementSnapshot: string | null;
   retainedTags?: string[];
   rebaseNotes: string[];
 };
@@ -101,6 +126,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const queryClient = useQueryClient();
   const saveVersion = useCreateReviewVersion(review.id);
   const { current_version: current, current_version_no: currentNo } = review;
+  const currentRows = readJudgementRows(current?.attribution?.judgement);
+  const { items: latestJudgement, hasMalformed } = judgementDraft(currentRows);
   const trades = useReviewTrades(draft ? review : null, draft?.picks ?? [], (picks) => {
     if (draft) setDraft({ ...draft, picks });
   }, saveVersion.isPending);
@@ -116,8 +143,13 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       baseLessons: normalizeLessons(current.lessons),
       baseTags: current.tags,
       baseTagsText: tagsText,
+      baseJudgement: latestJudgement,
       lessons: current.lessons ?? '',
       tags: tagsText,
+      judgement: latestJudgement.length ? latestJudgement : [emptyJudgement],
+      judgementNeedsConfirmation: hasMalformed,
+      hasRebased: false,
+      confirmedJudgementSnapshot: null,
       rebaseNotes: [],
     });
   };
@@ -125,21 +157,45 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   if (!draft) return <Button size="small" onClick={openDraft} disabled={!trades.owner || !current || currentNo === null} data-testid="review-edit-version">修订当前版</Button>;
 
   const lessons = normalizeLessons(draft.lessons);
+  const lessonsError = lessonsLimitError(lessons);
   // A rebase resets the text baseline while keeping any outstanding draft tag edits.
   const editedTags = draft.tags === draft.baseTagsText ? draft.retainedTags : parseTags(draft.tags);
   const currentTags = current?.tags ?? draft.baseTags;
   const currentLessons = normalizeLessons(current?.lessons ?? null);
+  const currentJudgement = current ? latestJudgement : draft.baseJudgement;
+  const judgement = judgementsForRevision(draft.judgement);
+  const incomplete = incompleteJudgements(draft.judgement);
+  const judgementError = judgementLimitError(judgement, incomplete);
+  const judgementNeedsConfirmation = draft.judgementNeedsConfirmation || (current !== null && hasMalformed);
+  const draftJudgementChanged = !sameJudgements(judgement, judgementsForRevision(draft.baseJudgement))
+    || !sameJudgements(incomplete, incompleteJudgements(draft.baseJudgement));
+  const latestJudgementChanged = !sameJudgements(currentJudgement, draft.baseJudgement);
   const tags = editedTags ?? currentTags;
   const latestIds = current?.trade_ids ?? draft.baseTradeIds;
   const tradesChanged = !sameTags(trades.ids, draft.baseTradeIds);
-  const changed = tradesChanged || lessons !== currentLessons || !sameTags(tags, currentTags);
   const draftLessonsChanged = lessons !== draft.baseLessons;
   const draftTagsChanged = editedTags !== undefined && !sameTags(editedTags, draft.baseTags);
   const latestLessonsChanged = currentLessons !== draft.baseLessons;
   const latestTagsChanged = !sameTags(currentTags, draft.baseTags);
   const tooManyTags = tags.length > 50;
+  const tagsUnicodeError = loneSurrogateError(tags.join(','));
+  const tagsDescription = [tagsUnicodeError && 'review-version-tags-unicode', tooManyTags && 'review-version-tags-limit']
+    .filter(Boolean).join(' ') || undefined;
   // A background refetch can advance the current version while the draft is open.
   const baseChanged = draft.baseVersionNo !== currentNo;
+  const judgementClearNeedsConfirmation = draft.hasRebased && !baseChanged && !judgementNeedsConfirmation
+    && judgement.length === 0 && currentJudgement.length > 0;
+  // Preserve raw malformed values and row order while ignoring JSON object key order.
+  const confirmationSnapshot = judgementNeedsConfirmation
+    ? hashKey(['replace', currentNo, { judgement: current?.attribution?.judgement }])
+    : judgementClearNeedsConfirmation ? hashKey(['clear', currentNo, currentJudgement]) : null;
+  const judgementConfirmed = confirmationSnapshot !== null && draft.confirmedJudgementSnapshot === confirmationSnapshot;
+  if (draft.confirmedJudgementSnapshot !== null && !judgementConfirmed) {
+    setDraft({ ...draft, confirmedJudgementSnapshot: null });
+  }
+  const confirmJudgement = (checked: boolean) => setDraft({ ...draft, confirmedJudgementSnapshot: checked ? confirmationSnapshot : null });
+  const changed = tradesChanged || lessons !== currentLessons || !sameTags(tags, currentTags)
+    || !sameJudgements(judgement, currentJudgement) || (hasMalformed && judgementConfirmed);
   const saveError = saveVersion.error;
   const versionConflict = isVersionConflict(saveError);
   const reportedVersion = versionConflict ? saveError.details?.current_version_no : null;
@@ -147,18 +203,27 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
   const conflictVersion = typeof reportedVersion === 'number' ? (currentNo !== null && currentNo > reportedVersion ? currentNo : reportedVersion)
     : baseChanged && !saveVersion.isPending ? currentNo : null;
   const canRebase = conflictVersion !== null && current?.version_no === conflictVersion && currentNo === conflictVersion;
-  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed && !trades.blocked && !tooManyTags && !saveVersion.isPending;
+  const canSubmit = current && currentNo !== null && !baseChanged && !versionConflict && changed
+    && !trades.blocked && !tooManyTags && !tagsUnicodeError && !judgementError && !lessonsError && !saveVersion.isPending
+    && (confirmationSnapshot === null || judgementConfirmed);
   const latestLessonsText = currentLessons ?? '暂无笔记';
   const latestTagsText = currentTags.length ? currentTags.join('、') : '（无）';
+  const latestJudgementText = currentRows?.map(({ condition_text, fulfilled, note }) => (
+    `${condition_text ?? '未知'} · ${judgementStatus(fulfilled)}${note === undefined ? ' · 未知' : note ? ` · ${note}` : ''}`
+  )).join('\n') || (currentRows === null ? UNKNOWN_JUDGEMENTS : '暂无判断标注');
   const rebase = () => {
     if (!canRebase) return;
     const tagsText = draftTagsChanged ? draft.tags : current.tags.join(', ');
+    const rebasedJudgement = draftJudgementChanged ? draft.judgement : currentJudgement;
     const rebaseNotes: string[] = [];
     if (draftLessonsChanged && latestLessonsChanged) {
       rebaseNotes.push(`笔记：你和第 ${conflictVersion} 版都改了，已保留你的草稿；第 ${conflictVersion} 版的笔记是「${latestLessonsText}」，提交将覆盖它，请核对。`);
     }
     if (draftTagsChanged && latestTagsChanged) {
       rebaseNotes.push(`标签：你和第 ${conflictVersion} 版都改了，已保留你的草稿；第 ${conflictVersion} 版的标签是「${latestTagsText}」，提交将覆盖它，请核对。`);
+    }
+    if (draftJudgementChanged && latestJudgementChanged) {
+      rebaseNotes.push(`判断标注：你和第 ${conflictVersion} 版都改了，已保留你的草稿。请核对第 ${conflictVersion} 版的判断后再提交。\n${latestJudgementText}`);
     }
     // Reapply only explicit additions/removals. Preserve concurrent additions
     // and don't resurrect a reference the newer version removed.
@@ -175,8 +240,13 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       baseLessons: currentLessons,
       baseTags: current.tags,
       baseTagsText: tagsText,
+      baseJudgement: currentJudgement,
       lessons: draftLessonsChanged ? draft.lessons : current.lessons ?? '',
       tags: tagsText,
+      judgement: rebasedJudgement,
+      judgementNeedsConfirmation: hasMalformed || (draftJudgementChanged && draft.judgementNeedsConfirmation),
+      hasRebased: true,
+      confirmedJudgementSnapshot: null,
       retainedTags: draftTagsChanged && !sameTags(tags, currentTags) ? tags : undefined,
       rebaseNotes,
     });
@@ -195,7 +265,7 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       period_end: review.period_end,
       plan_version_ids: current.plan_version_ids,
       trade_ids: trades.ids,
-      judgement: current.attribution.judgement,
+      judgement,
       lessons,
       tags,
     }, {
@@ -220,16 +290,59 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
       </div>
       <label>
         复盘笔记
-        <Input.TextArea aria-label="复盘笔记" rows={4} maxLength={5000} value={draft.lessons} disabled={saveVersion.isPending}
+        <Input.TextArea aria-label="复盘笔记" rows={4} value={draft.lessons} disabled={saveVersion.isPending}
+          status={lessonsError ? 'error' : undefined} aria-invalid={!!lessonsError}
+          aria-describedby={lessonsError ? 'review-version-lessons-limit' : undefined}
           onChange={(event) => setDraft({ ...draft, lessons: event.target.value })} />
       </label>
+      {lessonsError ? <div id="review-version-lessons-limit" className="small error-box" role="alert">{lessonsError}</div> : null}
       <label>
         标签
-        <Input aria-label="标签" placeholder="用逗号分隔" value={draft.tags} status={tooManyTags ? 'error' : undefined}
-          aria-describedby={tooManyTags ? 'review-version-tags-limit' : undefined} disabled={saveVersion.isPending}
+        <Input aria-label="标签" placeholder="用逗号分隔" value={draft.tags} status={tagsDescription ? 'error' : undefined}
+          aria-invalid={!!tagsDescription} aria-describedby={tagsDescription} disabled={saveVersion.isPending}
           onChange={(event) => setDraft({ ...draft, tags: event.target.value })} />
       </label>
+      <fieldset style={{ minWidth: 0, margin: 0, padding: 10, display: 'grid', gap: 10 }}>
+        <legend>判断标注</legend>
+        {draft.judgement.map((item, index) => (
+          <div key={index} style={{ display: 'grid', gap: 6 }}>
+            <ReviewJudgementFields value={item} disabled={saveVersion.isPending} testIdPrefix="review-draft-judgement"
+              testIdSuffix={index === 0 ? '' : `-${index + 1}`}
+              onChange={(value) => setDraft({ ...draft, judgement: draft.judgement.map((entry, i) => i === index ? value : entry) })} />
+            <div>
+              <Button size="small" disabled={saveVersion.isPending} aria-label={`移除第 ${index + 1} 条判断`}
+                onClick={() => setDraft({ ...draft, judgement: draft.judgement.filter((_, i) => i !== index) })}>移除判断</Button>
+            </div>
+          </div>
+        ))}
+        <div>
+          <Button size="small" disabled={saveVersion.isPending || draft.judgement.length >= maxJudgements}
+            onClick={() => setDraft({ ...draft, judgement: [...draft.judgement, emptyJudgement] })}>添加判断</Button>
+          {draft.judgement.length === maxJudgements ? <span className="small muted"> {judgementCountHint}</span> : null}
+        </div>
+        {judgementError ? <div className="small error-box" role="alert">{judgementError}</div> : null}
+        {judgementNeedsConfirmation ? (
+          <div className="small error-box">
+            <p>响应中的判断标注缺失或格式异常。请核对草稿。异常状态和备注已留空，空条件的条目会在保存时省略。</p>
+            <label>
+              <input type="checkbox" checked={judgementConfirmed} disabled={saveVersion.isPending}
+                onChange={(event) => confirmJudgement(event.target.checked)} />{' '}
+              我已核对异常判断并确认替换
+            </label>
+          </div>
+        ) : null}
+        {judgementClearNeedsConfirmation ? (
+          <div className="small error-box">
+            <label>
+              <input type="checkbox" checked={judgementConfirmed} disabled={saveVersion.isPending}
+                onChange={(event) => confirmJudgement(event.target.checked)} />{' '}
+              提交将清空第 {draft.baseVersionNo} 版已有的 {currentJudgement.length} 条判断，我已核对并确认
+            </label>
+          </div>
+        ) : null}
+      </fieldset>
       {trades.field}
+      {tagsUnicodeError ? <div id="review-version-tags-unicode" className="small error-box" role="alert">{tagsUnicodeError}</div> : null}
       {tooManyTags ? <div id="review-version-tags-limit" className="small error-box" role="alert">标签最多 50 个。</div> : null}
       {conflictVersion !== null ? (
         <div className="small error-box" role="alert" data-testid="review-version-save-error">
@@ -239,6 +352,8 @@ function ReviewVersionEditor({ review, shownVersionNo, selectVersion }: { review
               <div>第 {conflictVersion} 版笔记：{latestLessonsText}（{rebaseFieldHint(conflictVersion, draftLessonsChanged, latestLessonsChanged)}）</div>
               <div>第 {conflictVersion} 版关联 {latestIds.length} 笔成交，改底后保留你的增删。</div>
               <div>第 {conflictVersion} 版标签：{latestTagsText}（{rebaseFieldHint(conflictVersion, draftTagsChanged, latestTagsChanged)}）</div>
+              <div>第 {conflictVersion} 版判断标注（{rebaseFieldHint(conflictVersion, draftJudgementChanged, latestJudgementChanged)}）</div>
+              <div>{latestJudgementText}</div>
             </div>
           ) : null}
           <Button size="small" data-testid="review-version-rebase" disabled={!canRebase} onClick={rebase}>
@@ -266,6 +381,10 @@ export function ReviewDetailPage() {
   return <OwnedDetail key={me.data.id} owner={me.data.id} />;
 }
 
+function versionSortRank(versionNo: number) {
+  return Number.isInteger(versionNo) && versionNo > 0 ? versionNo : 0;
+}
+
 function OwnedDetail({ owner }: { owner: string }) {
   const { id = '' } = useParams();
   const navigate = useNavigate();
@@ -281,8 +400,9 @@ function OwnedDetail({ owner }: { owner: string }) {
   const r = review.data;
   const evidence = r.evidence ?? [];
   const currentVersion = r.current_version;
-  const allVersions = currentVersion && !versions.items.some((v) => v.version_no === currentVersion.version_no)
-    ? [currentVersion, ...versions.items] : versions.items;
+  const versionsByNo = new Map(versions.items.map((item) => [item.version_no, item]));
+  if (currentVersion) versionsByNo.set(currentVersion.version_no, currentVersion);
+  const allVersions = [...versionsByNo.values()].sort((left, right) => versionSortRank(right.version_no) - versionSortRank(left.version_no));
   const defaultNo = currentVersion?.version_no ?? allVersions[0]?.version_no ?? null;
   const requestedNo = Number(searchParams.get('version'));
   const queryNo = Number.isInteger(requestedNo) && requestedNo > 0 ? requestedNo : null;
@@ -310,13 +430,13 @@ function OwnedDetail({ owner }: { owner: string }) {
           {version.excluded_trade_ids?.length ? <div className="small gap-note">有 {version.excluded_trade_ids.length} 笔成交未计入本版。</div> : null}
           {version.trade_ids.length ? <div className="small" style={{ marginTop: 6, overflowWrap: 'anywhere' }}>成交引用：{version.trade_ids.map((tradeId) => <Link key={tradeId} to={`/portfolio?tab=trades&trade_id=${encodeURIComponent(tradeId)}`} data-testid={`review-trade-link-${tradeId}`}>{tradeId}{version.evidence?.some((e) => e.key === 'trade' && e.value === tradeId) ? '（本版有证据）' : '（本版未见成交证据）'} </Link>)}</div> : null}
         </section>
-        <section className="panel" data-testid="review-judgement"><div className="panel-head"><span className="panel-title">判断标注</span></div>{version.attribution.judgement.length ? version.attribution.judgement.map((j, i) => <div key={`${j.condition_text}-${i}`} className="small" style={{ marginBottom: 4 }}><b>{j.condition_text}</b> · {j.fulfilled === null ? '未知' : j.fulfilled ? '已满足' : '未满足'}{j.note ? ` · ${j.note}` : ''}</div>) : <span className="muted small">暂无判断标注。</span>}</section>
+        <JudgementBlock version={version} />
         <MetricBlock version={version} />
       </> : <div className="panel">暂无版本内容。</div>}
       <EvidenceBlock evidence={evidence} />
       <section className="panel" data-testid="review-versions">
         <div className="panel-head"><span className="panel-title">版本</span><Select aria-label="复盘版本" value={shownNo ?? undefined} placeholder="选择版本" loading={versions.isPending} style={{ width: 140 }} options={allVersions.map((v) => ({ value: v.version_no, label: `第 ${v.version_no} 版` }))} onChange={(v: number) => selectVersion(v)} /></div>
-        {allVersions.map((v) => <Button key={v.version_no} size="small" type={v.version_no === shownNo ? 'primary' : 'default'} onClick={() => selectVersion(v.version_no)} data-testid={`review-version-${v.version_no}`}>第 {v.version_no} 版 · {fmtTime(v.created_at)}</Button>)}
+        {allVersions.map((v) => <Button key={v.id} size="small" type={v.version_no === shownNo ? 'primary' : 'default'} onClick={() => selectVersion(v.version_no)} data-testid={`review-version-${v.version_no}`}>第 {v.version_no} 版 · {fmtTime(v.created_at)}</Button>)}
         <ReviewVersionEditor key={r.id} review={r} shownVersionNo={shownNo} selectVersion={selectVersion} />
       </section>
       <section className="panel" data-testid="review-timeline"><div className="panel-head"><span className="panel-title">时间线</span></div>{r.timeline.length ? r.timeline.map((item, i) => { const label = labelOf(TIMELINE_LABELS, item.kind); return <div key={`${item.at}-${i}`} className="small"><span className={label ? undefined : 'muted'}>{label ?? '未知'}</span> · {fmtTime(item.at)}{item.version_no ? ` · 第 ${item.version_no} 版` : ''}{item.evidence_ids.length ? <> · <EvidenceChips ids={item.evidence_ids} evidence={evidence} /></> : null}</div>; }) : <span className="muted small">暂无时间线。</span>}</section>

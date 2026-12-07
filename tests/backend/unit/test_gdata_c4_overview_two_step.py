@@ -31,7 +31,7 @@ def bar(code: str, trade_day: dt.date, fetched: dt.datetime) -> SimpleNamespace:
 def test_fallback_selects_and_reads_latest_final_day_in_one_statement() -> None:
     conn = Mock(spec=Connection)
     conn.execute.return_value.all.return_value = []
-    _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False)
+    _daily_rows(conn, CODES, LICENCE_ID, DAY, AS_OF, exact_day=False, index_codes=(CODES[-1],))
     conn.execute.assert_called_once()
 
     sql = pg_sql(conn.execute.call_args.args[0])
@@ -52,7 +52,7 @@ def test_fallback_selects_and_reads_latest_final_day_in_one_statement() -> None:
         assert f"source_licence_id = '{LICENCE_ID}'" in query
         assert "is_suspended IS false" in query
         assert "close IS NOT NULL" in query.split(" AND ")
-        assert "pre_close IS NOT NULL" in query.split(" AND ")
+        assert "(pre_close IS NOT NULL OR (code NOT IN ('TEST-C')) AND volume > 0)" in query
         assert f"fetched_at <= '{AS_OF}'" in query
         assert (
             "fetched_at >= timezone('Asia/Shanghai', "

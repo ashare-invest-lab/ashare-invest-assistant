@@ -1,3 +1,4 @@
+import { isTrustedEventTime } from './streamEventTime';
 import { apiGet } from '../api/client';
 import { nk, readUnreadNotifications } from '../api/notificationQueries';
 import { isNotificationInput, latestNotifications, projectNotification, notificationVersion, rememberNotificationVersions } from '../lib/notifications';
@@ -8,9 +9,10 @@ import { isNotificationInput, latestNotifications, projectNotification, notifica
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { Notification, Paged, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -42,13 +44,15 @@ const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
+type CachedQuoteItem = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
-function quotePatch(value: unknown): QuoteUpdate | null {
+function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
   if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
   const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
+  if (![price, change_pct, amount].every(isQuoteDecimal) || !isTrustedEventTime(t, nowMs)) return null;
   return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
@@ -74,9 +78,11 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
       const quote = row.quote;
       if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
           || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
+        // 仅截至变化时保留整组报价；时间或价量变化的 SSE 项没有收盘证据。
+        const sameQuote = quote?.t === t && quoteDecimalsEqual(quote, patch);
         next = {
           ...row,
-          quote: { ...quote, price, change_pct, amount, t },
+          quote: sameQuote ? quote : { price, change_pct, amount, t },
           ...(dataAsOf === undefined ? {} : { data_as_of: dataAsOf }),
         };
       }
@@ -122,11 +128,12 @@ function individualQuoteFreshness(qc: QueryClient): QuoteFreshnessOptions | unde
   return quoteFreshnessAt(qc, snapshot);
 }
 
-export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
+export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = Date.now()) {
   switch (e.type) {
     case 'heartbeat': {
       const heartbeat = e.data as unknown;
-      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !advanceQuoteObservation(qc, heartbeat.at)) return;
+      if (!isRecord(heartbeat) || !own(heartbeat, 'at') || !isTrustedEventTime(heartbeat.at, nowMs)) return;
+      if (!advanceQuoteObservation(qc, heartbeat.at)) return;
       updateAggregateQuotes(qc);
       refreshDueTerminalSessions(qc, heartbeat.at);
       const freshness = individualQuoteFreshness(qc);
@@ -140,21 +147,36 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent) {
     }
     case 'quote': {
       const d = e.data as unknown;
-      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || typeof d.data_as_of !== 'string') return;
-      const updates = d.items.map(quotePatch).filter((q): q is QuoteUpdate => q !== null);
+      if (!isRecord(d) || !own(d, 'items') || !Array.isArray(d.items) || !own(d, 'data_as_of') || !isTrustedEventTime(d.data_as_of, nowMs)) return;
+      let earliest = Infinity;
       const byCode = new Map<string, QuotePatch>();
-      for (const update of updates) {
+      for (const item of d.items) {
+        const update = quotePatch(item, nowMs);
+        if (!update) continue;
+        earliest = Math.min(earliest, quoteTime(update.patch.t)!);
         const previous = byCode.get(update.code);
         if (!previous || isAtLeastAsNew(update.patch.t, previous.t)) byCode.set(update.code, update.patch);
       }
-      updateAggregateQuotes(qc, byCode, d.data_as_of);
+      if (!byCode.size) return;
+      // 截至与可信项的最早时点矛盾时，仍更新报价，保留各行原截至。
+      const dataAsOf = quoteTime(d.data_as_of) === earliest ? d.data_as_of : undefined;
+      updateAggregateQuotes(qc, byCode, dataAsOf);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
         if (!qc.getQueryData(key)) continue;
-        qc.setQueryData<QuoteItem>(key, (old) => {
+        qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const next = { ...old, ...patch, data_as_of: d.data_as_of as string };
+          const sameQuote = old.t === patch.t && quoteDecimalsEqual(old, patch);
+          const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
+          if (!sameQuote) {
+            delete next.closing_snapshot_at;
+            delete next.formal_close_at;
+            const { gaps } = next;
+            if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
+              next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
+            }
+          }
           return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }

@@ -124,6 +124,24 @@ def test_listed_plan_respects_calendar_and_cutoff(market_close, closed_day):
     assert not w.calls
 
 
+def test_listed_close_status_reports_window_ended_at_cutoff(market_close):
+    w = market_close
+    natural(w)
+    assert plan(w)["status"] == "running"
+
+    with w.engine.connect() as c:
+        w.stamp = dt.datetime.combine(w.day, dt.time(22, 44, 59), w.stamp.tzinfo)
+        assert close.status(c, w.day, w.stamp)["state"] == "running"
+
+        w.stamp = dt.datetime.combine(w.day, dt.time(22, 45, 0), w.stamp.tzinfo)
+        assert close.status(c, w.day, w.stamp)["state"] == "window_ended"
+
+        w.stamp = dt.datetime.combine(
+            w.day + dt.timedelta(days=1), dt.time(0, 0, 0), w.stamp.tzinfo
+        )
+        assert close.status(c, w.day, w.stamp)["state"] == "running"
+
+
 def test_personal_close_survives_listed_planning_failure_and_next_heartbeat_recovers(
     market_close, monkeypatch, caplog
 ):
@@ -573,9 +591,19 @@ def test_frozen_pool_exceeds_one_batch_without_truncation(market_close, monkeypa
     first = plan(w)["stats"]
     assert len(first["pool"]) == 502 and first["cursor"] == 500 and first["enqueued"] == 499
     assert len(w.calls) == 1
+
+    class FrozenDateTime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return w.stamp.astimezone(tz) if tz else w.stamp.replace(tzinfo=None)
+
+    monkeypatch.setattr(
+        cli, "dt", SimpleNamespace(**(vars(dt) | {"datetime": FrozenDateTime}))
+    )
     monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
     assert cli.main(["--day", str(w.day)]) == 0
     report = json.loads(capsys.readouterr().out)
+    assert report["state"] == "running"
     assert report["markets"]["SH"]["missing"] == 501 and report["batch_limit"] == 500
     assert "pool" not in report and "owner" not in report and "licence" not in report
 

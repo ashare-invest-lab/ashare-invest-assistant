@@ -85,7 +85,7 @@ def block_upstream(monkeypatch: pytest.MonkeyPatch) -> None:
 def db_engine() -> Iterator[Engine]:
     database_url = os.environ.get("AIA_TEST_DATABASE_URL")
     if not database_url:
-        pytest.skip("未设置 AIA_TEST_DATABASE_URL，跳过隔离 PostgreSQL 验收")
+        pytest.fail("未设置 AIA_TEST_DATABASE_URL", pytrace=False)
     url = make_url(database_url).set(drivername="postgresql+psycopg")
     engine = create_engine(url, connect_args={"connect_timeout": 2})
     try:
@@ -268,6 +268,7 @@ def read_stream(
     sid: str,
     *,
     after_connect: Callable[[], None] = lambda: None,
+    last_event_id: str | None = None,
 ) -> list[tuple[str, dict]]:
     """Read the authenticated HTTP stream through its first heartbeat, then disconnect."""
     chunks: list[str] = []
@@ -292,13 +293,16 @@ def read_stream(
             if chunk.startswith("event: heartbeat\n"):
                 disconnected = True
 
+        headers = [(b"cookie", f"{SESSION_COOKIE}={sid}".encode())]
+        if last_event_id is not None:
+            headers.append((b"last-event-id", last_event_id.encode()))
         request = {
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
             "method": "GET",
             "path": "/stream",
             "query_string": b"",
-            "headers": [(b"cookie", f"{SESSION_COOKIE}={sid}".encode())],
+            "headers": headers,
         }
         async with asyncio.timeout(5):
             await app(request, receive, send)

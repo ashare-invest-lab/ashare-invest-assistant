@@ -10,6 +10,8 @@
 
 ### v0.2.11（2026-11-20，T-B187：市场快照契约）
 
+- T-M1206-DOC-841（2026-12-06，不升版本，编排者已批，来源 #841、T-M1206-REV-841）。市场概览的 `Breadth` 增加 `missing_change`。`MarketBasis.trading` 与 `intraday_observation.trading` 统计成交家数，含缺涨跌幅比较值的成交行。比例分母与复盘冻结使用方向样本 `up + flat + down`，即内部 `direction_count`。`market.breadth` 的适用文案合并为一条，同一响应的 gap 按 `(key, reason)` 去重。详细映射见 [T-A219](contracts/T-A219-market-overview.md)。r2 依据 #841@`f3465564` 与 T-M1206-REV-843（治理员退回，评论 7457853352），对齐 B1 涨跌幅来源、B2 成交与宽度界限、B3 收盘行准入、B5 顶层行情时点、B7 逐码指数缺口和 B8 全市场涨跌停，恢复 B9 前端契约断言使用的端点锚点和键清单。
+- T-M1206-HTTP-MALFORMED-DOC（2026-12-07，不升版本）。对齐行情严格 ISO 接收格式、服务端零容差、客户端 SSE 接收钟加 5 分钟（取值依据与部署时钟差未验证）及日线整日完成所用的采集证据。r2 明确 H1 按写入计数豁免采集时点核验，快照 17:10 的入选下界仅适用于快照日当日行。
 - G-DOC-RECON-DIFF-TYPES（2026-12-01，不升版本）：在账户对账相关响应登记脱敏字段 `diff_types`（元素为 `kind`/`count`/`important`，kind 沿用既有 `reconciliation_item_kind`，important 沿用 T-A16）。按 §5.3，HTTP 投影中该键必须出现。旧存档缺该字段时 HTTP 投影为 `[]`，不得当成「当时无差异」。本字段属于账户对账（`/reconciliation` 与日报/`/today` 的 `reconciliation` 块），不属于 §7.9 `daily_bars.close_recon`。r2 明确 `GET /daily-reports` 的 `items[].reconciliation` 键必须存在，没有对账时为 `null`（§7.8）。
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
 - G-DOC-1129a r2（2026-11-28）：将 #510 的 cash_flow 与 security_transfer_value 取数窗口由 occurred 日等于 trade_date 改为基准日之后至 trade_date 的各自然日；窗口内每个自然日均须已覆盖，否则 pnl_day 为 null（user_input_missing）。
@@ -30,6 +32,7 @@
 - T-A233（2026-11-21，不升版本）：登记实时行情 `realtime_quotes_source=fake` 只限 test、只开读路径、不采集，`quotes_snapshot.source` 固定 `mairui`。当前主线 `GET /quotes` 仍走日线缓存，`fake` 实时读路径待接入。
 - T-A238（2026-11-22）：补齐 RT-03/RT-04、MK-01/MK-03/MK-04、RS-02/RS-03/RS-04、RV-03/RV-04/RV-06 的时点、来源、冷却、风控与复盘口径，并为每个受影响入口列验收。RS-02 新增公共原因码 `SAME_TEMPLATE_COOLDOWN`（公共枚举变更），以专用码表达同模板冷却窗口。RT-04 仅引用 PR #405 的待合入语义。以上为契约要求，逐入口实现和测试仍按验收清单核实，未宣称主线已实现。
 - T-A245/G-DOC-1128c（2026-11-28）：为 `/terminal`、`/today` 增加生效行情阈值，明确账户与顶层状态上卷及日盈亏口径。§7.2 列出两聚合、SSE、`/quotes`、`/portfolio` 和复盘/评估入口的逐项验收，并补记 #442 的成交可见性规则。第2次修订（#510 退回 B1）：复盘不可见成交剔除移到 §7.8.4，补 pnl_day 公式与 `excluded_trade_ids`。第3次修订：本公式基准收盘与当日价时点以 15:00 / 北京日期为准，不设额外时点门槛；补当日价判定与有出处的缺口 reason。第3次修订补：净转入拆出现金与证券转托管分项，不以 transfer_in/out 的 amount 当银证现金流。第4次修订：cash_flow 取 cash_movements 当日 deposit−withdraw；无覆盖则 null（user_input_missing），有覆盖无流水记 0。第5次修订见 G-DOC-1129a r2（#516）。
+- T-M1206-TZ-CONTRACT（2026-12-06，不升版本，来源 T-M1206-TZ-SCOPE，编排者已批）。对外 `string(datetime)` 分批统一为 `+08:00` 并保留小数秒是目标口径，各入口按 §1 所列任务落地后生效。现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。冻结原文与 hash 不回写。终端与今日的 ETag 过渡为目标口径（TZ-08 落地后生效），仅计入稳定哈希的字段因格式切换而改变时，旧 ETag 首次请求返回 `200`、新响应体与新 ETag。仅 `server_time` 或 `X-Terminal-Session-Checked-At` 的格式变化不单独触发换签。详见 §1、§7.2 与 §8。
 
 - T-M1206-580 / PR #580（2026-12-06，不升版本）：§7.5 补充 DELETE 重查中其他冷静期须在重查时仍有效的规则，以及证据不足各分支的返回方式。
 - T-M1206-RT-03-ADJ-02/03（2026-12-06，不升版本，编排者已批，来源 reports/T-M1206-RT-03-ADJ.md）：§5.1 TerminalRow.quote 登记可选键 formal_close_at；§8 增「行情类发帧口径」段，明确到达交易日北京时间 17:10 不触发自动 quote 终值帧、闭市无新采集批时不产生新 quote、data_status(daily_bars) 触发 REST 重读。详见 T-A232 §2.1、§2.5。
@@ -353,16 +356,34 @@
 | 基础路径 | `/api/v1`；JSON，`Content-Type: application/json; charset=utf-8`（文件上传为 `multipart/form-data`；SSE 为 `text/event-stream`） |
 | 命名与大小写 | **JSON 键**一律 `snake_case`。**枚举取值**分两类：① 普通枚举值小写 `snake_case`（如 `entry_ok`、`uptrend`），少数取值本身是固定记号的除外（`bar_freq` 的 `1m`/`d`/`w`）；② **码类取值**用大写 `UPPER_SNAKE`：`error.code`（§4）、`reason_code`（§6.1）、导入提示码 `IMPORT_*`（§4.1）、晋级门禁 `gate`（`G1`–`G7`），以及仅用于展示的风控编号 `RC1`–`RC6`。判断方法：取值是“码”（会出现在日志、文档、CI 检查里被检索）则大写，是“状态/类别”则小写。错误码、原因码、导入提示码三个命名空间**不得重名**（CI 检查，§9） |
 | ID | UUID v4 字符串（`string(uuid)`） |
-| 时间 | `string(datetime)`：ISO 8601 含时区，服务端统一输出 `+08:00`；日期 `string(date)` = `YYYY-MM-DD`（交易日按北京时间） |
+| 时间 | **目标口径（按下方各入口所列 TZ 单落地后生效）**。对外 `string(datetime)` 使用带偏移的 ISO 8601，统一为 `+08:00`。保留已有小数秒（最多 6 位），无小数部分无需补 `.000000`。目标输出禁止使用 `Z`、`+00:00` 或无偏移（naive）的时间。现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。日期 `string(date)` 仍为 `YYYY-MM-DD`（交易日按北京时间）。 **现行服务端行情接收**。SSE `quote` 字符串入项及日线例行发布所核验的采集时点按下方严格格式解析。 |
 | 金额/价格/数量/比例 | **十进制字符串** `string(decimal)`，如 `"10.25"`、`"0.1530"`；不用 JSON number，避免浮点误差。百分比字段名以 `_pct` 结尾，值为百分数（`"3.20"` = 3.20%） |
 | 分数/置信度数值 | `number`。**所有名为 `score` 的字段都是 0–100 整数**（四舍五入；观点未知时为 `null`）；引擎内部的 0–1 小数不对外。`confidence.value` 为 0–1、两位小数。这些是规则计算结果，不是金额 |
 | 证券代码 | `string`：`{6位代码}.{SH\|SZ\|BJ}`；指数、ETF 同格式（如 `000300.SH`、`510300.SH`；ETF 为 v0.2.8） |
 | 证券简称 | **凡含 `security_code` 的对象都同时带 `name: string`**（证券简称）。不可变对象（建议、日报、信号）里的 `name` 是生成当时的简称，可能与当前简称不同；代码查不到简称时为代码本身，不为 `null`。**例外（v0.2.7 写明）**：`security_code` 本身允许为 `null` 的对象（`StrategyInstance`、`TodayAlert`、`RiskEvent`、`/today.risk_flags` 元素等），`security_code` 为 `null` 时 `name` 也为 `null` |
-| 条件请求 | 标注“ETag”的 `GET` 返回弱 ETag（`W/"…"`）；客户端带 `If-None-Match` 且内容未变 → `304`（无响应体）。头 `Cache-Control: private, no-cache`（例外：`/securities/*` 一律 `private, no-store`，v0.2.9 #41） |
+| 条件请求 | 标注“ETag”的 `GET` 返回弱 ETag（`W/"…"`）；客户端带 `If-None-Match` 且内容未变 → `304`（无响应体）。头 `Cache-Control: private, no-cache`（例外：`/securities/*` 一律 `private, no-store`，v0.2.9 #41）。终端与今日的 ETag 过渡见下方及 §7.2。 |
 | 可空 | 标记为 `T \| null` 的字段总是出现，值可为 `null`；未标记的字段必有值 |
 | 版本 | 破坏性变更走 `/api/v2`；新增字段不算破坏性，客户端须忽略未知字段 |
 | 请求追踪 | 响应头 `X-Request-Id`；客户端可传入同名头 |
 | 幂等 | 创建类 `POST` 支持 `Idempotency-Key` 头（24 小时内同键同体返回首次结果，同键异体 → `409 IDEMPOTENCY_CONFLICT`） |
+
+**时间格式的适用范围与迁移（来源 T-M1206-TZ-SCOPE）**
+
+- 目标范围为契约声明的公开时点，包括 `Evidence.data_as_of`、`Evidence.fetched_at`、`valid_until`，以及各入口的 `created_at`、`updated_at`、`data_as_of`、`generated_at`、`checked_at`、`released_at`、`detected_at` 和 `server_time` 等。
+  - 账户、交易、导入、管理和健康按目标口径（TZ-02 落地后生效），健康检查的现行字段见 §7.10。
+  - 候选、原因、建议和研究按目标口径（TZ-03 落地后生效），共享出参类型亦归 TZ-03。
+  - 计划、提醒和风控按目标口径（TZ-04 落地后生效）。
+  - 策略、复盘和跟踪按目标口径（TZ-05 落地后生效）。
+  - 日报及晚到观察按目标口径（TZ-06 落地后生效）。
+  - 市场和证券读口按目标口径（TZ-07 落地后生效）。
+  - 终端和今日按目标口径（TZ-08 落地后生效）。
+  - 通知列表与 SSE 新帧按目标口径（TZ-09 落地后生效），逐事件见 §8。
+- 服务端现行行情接收由 `marketdata/timestamps.py:parse_zoned_timestamp` 用 `re.ASCII` 和 `fullmatch` 校验整串。只收 ASCII 的 `YYYY-MM-DDTHH:MM[:SS[.1–6 位]]` 后接大写 `Z` 或 `±HH:MM`，偏移时为 00–23、分为 00–59。公历日期与钟面均须有效，换算后的 UTC 年须在 0001–9999。比较用 UTC 瞬时，SSE 字符串入项保留原串。该限制用于新发布的字符串入项和所核验的日线采集证据。历史重放按 §8 保留库存原值。
+- 日期型 `Bar` 沿用原口径。`string(date)` 仍为 `YYYY-MM-DD`，交易日按北京时间。HTTP `Date` 头遵循 RFC 7231（通常为 GMT）。ingest 心跳 JSON 的 `ts` 为 Unix 秒整数（§7.10）。
+- 冻结库存禁止回写，包括 `app.data_snapshots.items` 及其 `hash`、日报冻结 `body`、风险事件 `detail.payload`、计划和提醒已存证据、Redis SSE 库存事件。各入口按对应 TZ 单落地后，HTTP 读投影仅在响应副本中转换声明为公开 datetime 的字段，沿用原字段名并保留同一瞬时。库存原文、作为 hash 成分的原文、未声明时点的开放 JSON、`Evidence.value` 及已有逐字节保真承诺的对象保留原写法。SSE 历史重放保留 `data` 原值及其中的时间偏移字符串，重组帧的规则见 §8。
+- 现行部分入口仍输出 `Z` 或 `+00:00`，见各节标注。客户端现行须兼容 `Z`、`+00:00` 和 `+08:00`，用 `Date.parse` 或等价方法将 `string(datetime)` 解析为瞬时，按瞬时排序、比较，并按北京时间确定所属日期。不得按字符串切日（例如截取前 10 字符）、排序或比较，也不得用原串作缓存键。前端落地单为 TZ-01。
+- 终端与今日的 ETag 过渡为目标口径（TZ-08 落地后生效）。仅当计入稳定哈希的字段因格式切换而改变时，带旧 ETag 的首次请求须返回 `200`、新响应体和新 ETag。此后稳定内容未变且新 ETag 匹配时返回 `304`。仅 `server_time` 或 `X-Terminal-Session-Checked-At` 的格式改变时，旧标签仍可匹配并直接返回 `304`，见 §7.2。
+- 瞬时等价验收（虚构日期）中，`2026-11-06T18:04:05.123456Z` 与 `2026-11-07T02:04:05.123456+08:00` 表示同一瞬时，UTC 日期与北京日期不同，小数秒的 6 位数字完全相同。
 
 ### 1.1 数据状态（凡含行情/因子/建议的响应都带）
 ```json
@@ -377,9 +398,38 @@
     **已知缺口（L-046）**：`read_quotes()` 在本人证书可用但无合格日线缓存时**当前 `no_source`；目标 `not_yet_published` 未落地，由 T-B170 承接**，须将该分支 `items[].gaps` 的 reason 改为 `not_yet_published`（表示本人可返回的缓存尚未产生，不承诺到达时间）；聚合顶层当前未透传此行情缺口，不据此新增行字段或宣称聚合已返回该 reason。该范围的数据由每日批与回补覆盖（持仓与自选）。证书不可用时 T-A173 的 `data_licence_unavailable` 分支优先。`pending` 只用于确有已投递按需任务的入口；本例外不改其他个股读接口。
     **T-B170 验收待新增、未验证（L-046）**：① `GET /quotes`：`test_quotes_active_cache_miss_unavailable_not_yet_published_no_enqueue` 断言 HTTP `200`、逐项 `unavailable`、上述六字段 `null`、代码简称保留、`items[].gaps[].reason=not_yet_published` 且不入队；`test_quotes_unusable_licence_overrides_old_cache_all_null` 断言证书不可用时旧缓存的上述六字段也全空且 reason 仍为 `data_licence_unavailable`；② `GET /terminal`：`test_terminal_quote_cache_miss_unavailable_without_enqueue`（scope 参数化 `all`/`watchlist`/`holdings`）；③ `GET /today`：`test_today_focus_quote_cache_miss_unavailable_without_enqueue`；②③断言 HTTP `200`、无行情的行 `quote=null`、行 `unavailable`、建议时点保留及全无时点为 `null`、聚合顶层 `partial` 和现有 `gaps` 位置与证书分支，不把六字段或 `gaps` 加到聚合行；共同 `test_quotes_repeated_conditional_reads_never_schedule` 断言三入口重复及条件读取均不投递按需任务。
   - **T-A194 例外（`/securities/{code}/bars`、`/securities/{code}`，与 T-A193 一致）**：两入口均**不入队、不返回 `pending`**。① bars `freq=d&adjust=none`：本人证书可用、该证券在本人证书下没有任何合格日线缓存时，目标为 `200`、`items=[]`、`next_before=null`、`data_status=unavailable`、`data_as_of=null`，`gaps` 给 `{key:"bars", reason:"not_yet_published"}`。**已知缺口（L-046）：目标 `not_yet_published` 未落地，由 T-B170（DS）承接，验收未验证**；`empty_bars()` 当前给 `no_source`，`OwnedDailyBarsReader.read()` 查询无行时原样返回；仅有停牌或字段不完整行时保留逐日缺口，尚未统一为上述目标空态。已有缓存但经 `from`/`to`/`before` 过滤后查询无行时，当前同样返回 `items=[]`、`next_before=null`、`unavailable`、`data_as_of=null`、`no_source`；该空窗口的现行分页行为不在本裁定改值范围内，与无任何合格缓存的区分及断言由 T-B170 覆盖。其他 `freq`/`adjust` 组合（含 `qfq`、`w`、`1m`）尚无读取实现，当前在证书判断前提前返回 `unavailable`、`no_source`，同样不入队；读取缺口由 **T-B170 范围内承接，目标未落地、未验证**。证书不可用时 `data_licence_unavailable` 优先限 `d/none` 与 `1m`（G-FE-MIN1-READ：`1m` 目标改为**先判证书**，不可用即 `data_licence_unavailable`，可用再按 §7.3「`freq=1m` 读取口径」读取；未实现、未验证），不扩大到 `qfq`、`w`。② `SecurityProfile`：按混合来源规则，证书部分从未取到时 `partial`、公开主数据照常返回、本人字段按形状返回（标量 `null`、`concepts=[]`），保留 §5.1 的 ETF/指数不适用字段规则；证书可用给 `not_yet_published`，不可用给 `data_licence_unavailable`；不入队。文首 v0.2.7 #15「缓存未命中返回 pending 并入队」对以上入口及 T-A193 入口不再适用；`pending` 只用于确有已投递按需任务的入口。受影响入口与验收（待新增、未验证；bars 由 T-B170 承接）：① `GET /securities/{code}/bars`：`test_bars_daily_none_cache_miss_unavailable_not_yet_published_no_enqueue`、`test_bars_unusable_licence_gap_precedes_cache_miss`（仅 `d/none`）、`test_bars_other_freq_adjust_never_enqueue`、`test_bars_1m_unusable_licence_precedes_no_source`；② `GET /securities/{code}`：`test_profile_active_licence_cache_miss_partial_not_yet_published_no_enqueue`、`test_profile_unusable_licence_partial_licence_gap`。
-- **T-A219 例外（`/market/overview`）**：GET 只读缓存，不入队、不返回 `pending`。本人证书可用但无合格批次时返回 `200`、`data_status=unavailable`，行情与宽度字段为 `null`，`gaps` 含 `{key:"market", reason:"no_source"}`。证书不可用时 `data_licence_unavailable` 优先。**逐码指数缺口（G-ARCH-GAP-582 处 1，编排者 2026-12-01 裁定）**：没有顶层 `market/no_source` 时，名单内的指数卡片只要缺行，或卡片保留但 `price`/`change_pct`/`amount`/`t` 任一为 `null`，就**必须**写一条 `{key:"market.indices.<code>", reason:"no_source"}`。同一个码缺多个字段时合成一条，不按字段拆分；缺行与字段为空共用同一 key，message 保持稳定；不同码之间不串。已有顶层 `market/no_source` 时，逐码 `market.indices.<code>` 仍是推荐并列、不强制。`market.breadth`、`market.turnover_total`、`market.basis` 记 `no_source` 仍为推荐、不强制。现行 `app/aggregates/market_overview.py:_overview` 只在缺行时写逐码 gap，字段为空时不写，由后端承接（验收 `test_market_overview_index_null_fields_emit_one_gap_per_code`，未验证）。T-A219 §6、§8 以此例外为准。
+- **T-A219 例外（`/market/overview`）**：GET 只读缓存，不入队、不返回 `pending`。本人证书可用但无合格批次时返回 `200`、`data_status=unavailable`，行情与宽度字段为 `null`，`gaps` 含 `{key:"market", reason:"no_source"}`。证书不可用时 `data_licence_unavailable` 优先。**逐码指数缺口（G-ARCH-GAP-582 处 1，编排者 2026-12-01 裁定）**：没有顶层 `market/no_source` 时，名单内的指数卡片只要缺行，或卡片保留但 `price`/`change_pct`/`amount`/`t` 任一为 `null`，就**必须**写一条 `{key:"market.indices.<code>", reason:"no_source"}`。同一个码缺多个字段时合成一条，不按字段拆分；缺行与字段为空共用同一 key，message 保持稳定；不同码之间不串。已有顶层 `market/no_source` 时，逐码 `market.indices.<code>` 仍是推荐并列、不强制。`market.breadth`、`market.turnover_total`、`market.basis` 记 `no_source` 仍为推荐、不强制。`market.breadth` 若写出，文案合并与 `(key, reason)` 去重见 T-A219 §5.1（#841、T-M1206-REV-841）。#841 当前头的 `app/aggregates/market_overview.py:_overview` 在卡片缺行或 `price`、`t` 任一为空时写 `market.indices.<code>`，文案为「指数行情缺失。」。价格与时点齐全但 `change_pct` 或 `amount` 为空时，写同 key 的「指数…未验证。」文案，按缺失字段拼接「前收/涨跌幅」「成交额」，两项同时缺失时用 `、` 连接。同一码由 `if`/`elif` 只写其一，最终按 `(key, reason)` 去重。`tests/backend/unit/test_gbe_gap_582_market_overview_pg.py` 已有 `test_market_overview_index_null_fields_emit_one_gap_per_code`，实跑结果以 #841 同头 CI 为准。T-A219 §6、§8 以此例外为准。
 - **证书范围（v0.2.7）**：除证券公开主数据外，所有字段都只来自本人证书取到的数据；**不会用他人证书的数据补齐**（与 v0.2.6 #1 一致）。公开主数据的确切来源（交易所公开列表，或用管理员本人证书拉取）【待 Q2 / T-A04 补测】；确认前只用交易所公开列表，不得用他人（含管理员）的证书为其他用户取数。
 - **v0.2.x 补充（T-A173）**：`GET /quotes` 在本人证书不可用时，即使存在本人旧日线缓存，也返回 `200`、逐项 `data_status=unavailable`，`price`、`change_pct`、`volume`、`amount`、`t`、`data_as_of` 全部为 `null`，`gaps` 含 `data_licence_unavailable`，不返回 `409 DATA_LICENCE_UNAVAILABLE`；前端价量显示「—」，不显示旧价或 stale 收盘标签。此分支优先于缓存未命中的 `pending` 规则，不投递拉取、不借用他人证书；代码和简称仍返回，不据此将行情项改为混合来源的 `partial`。这是 v0.2.6 #8 与 §9 v0.2.7 验收第 9 条允许范围内的保守选择，避免把证书失效后的旧价当现价；未参与响应的旧缓存不贡献时点，与 A-12 一致。本人证书仍可用时的 stale 收盘回退不变；本裁定仅限 `/quotes`，其他个股/板块读入口不自动套用，差异与待补验收见 `T-A173.md` 的入口矩阵（本次不改，未验证）。
+- **v0.2.x 补充（T-A173/T-A193，F3 裁定，304 与 SSE）**：个股页 `useQuote` 按 §1「条件请求」处理无响应体的 `304`，复用本次 `If-None-Match` 对应的 HTTP 实体。两类空态只以该项缓存实体的 `gaps` 是否含 `reason=data_licence_unavailable` 区分，禁止从 `unavailable`、`t=null` 或六字段为空推断证书状态。
+  - **无证（A）**。同码最新适用 HTTP 项确立无证基线（`gaps` 含 `data_licence_unavailable`）时，价格、涨跌、成交量和成交额均显示「—」，隐藏 stale 收盘标签、行情时间和「行情截至」。SSE 到达后至 `304` 写回前，SSE 价与时点只在缓存内，页面各处（含徽标提示、读屏说明和缺口正文）均隐藏。命中 `304` 后按无证空态清空 SSE 价和时点，保留证书缺口。此基线下，`quote` 帧、心跳和 `data_licence` 事件均保持隐藏。唯一恢复信号是个股 `/quotes` 的新 `200` 且该项无 `data_licence_unavailable`，包括 `['me']` 失效后重取得到的同类响应。
+  - **持证缺行情（B）**。同码最新适用 HTTP 项确立的 T-A193 空态基线要求 `price`、`change_pct`、`volume`、`amount`、`t` 和 `data_as_of` 六字段均为 `null`、`data_status=unavailable`，且行情缺口为 `no_source`（现行）或 `not_yet_published`（L-046 目标，未验证）。在此基线下，同一有效请求命中 `304` 时，保留提交时同码的 SSE 合并缓存，包括价格、`t` 和 `data_as_of`。仅在同码最新适用 HTTP 项确立无证基线（`gaps` 含 `data_licence_unavailable`）或上述 T-A193 空态基线时，`data_status` 与 `gaps` 只由新 `200` 更新，`304`、SSE 帧与心跳均保留两者原值。持证有行情的心跳计龄回归（t-f45）保持不变。持证有价项（含 `quotes.close_pending` 等带价缺口、日线回退和 stale 收盘）沿用既有计龄规则。达到过期条件时，`withQuoteFreshness` 将 `fresh` 计龄为 `stale`，保留原 `t` 和 `data_as_of`。持证缺行情收到新 `200` 空项时，按服务端值清空上述六字段。SSE 合并后的「截至」取合并后的 `data_as_of`。有价时与 `data_status=unavailable` 徽标如何并呈，未验证，待走页确认。
+  - **SSE 发布与续传**。证书条件只用于上述个股展示。发布与续传沿用 §8 的既有规则，失效前已发布的事件仍按原规则续传。个股消费端仅在同码最新适用 HTTP 项确立上述无证或 T-A193 空态基线时，才适用心跳保留 `data_status` 和 `gaps` 的规则。客户端收到新 `200` 无证空态时清空缓存中的六个行情字段。联调无证帧为合成构造，生产是否向无证账号发布 `quote` 未验证。
+
+**304 用例（实现阶段验收，未验证）**
+
+| 用例 | 操作与预期 |
+|---|---|
+| 304-1 | 同码最新适用 HTTP 项为无证 `200`（`gaps` 含 `data_licence_unavailable`）→ 同码 SSE 帧 → 心跳 → 带 `If-None-Match` 命中 `304`。帧到达后页面价、涨跌、量额始终为「—」，无 stale 收盘标签、行情时间或行情截至。此无证基线下，SSE 帧、心跳和 `304` 均保留 `data_status` 和 `gaps`。`304` 写回后缓存 `price`、`t`、`data_as_of` 均为 `null`。 |
+| 304-2 | 同码最新适用 HTTP 项为持证缺行情的 T-A193 `200` 空态（六字段为 `null`、`data_status=unavailable`，缺口为 `no_source` 或 `not_yet_published`）→ 同码 SSE 帧 → 心跳 → 同一有效请求命中 `304`。此空态基线下，SSE 帧、心跳和 `304` 均保留 `data_status` 和 `gaps`。最终缓存保留 SSE 价格、`t` 和 `data_as_of`。 |
+| 304-3 | 分别验证无证 → 新 `200` 恢复持证有价，以及持证有价（含已合并 SSE）→ 新 `200` 无证空态。两次都按新 `200` 整项替换，分别恢复展示和清空六字段。另验持证缺行情的新 `200` 合法空项清空六字段。 |
+| 304-4 | 分别在取消、切码（含切回同码）、换号和登出后交付旧 `304`。废弃请求不得写入新账号、新码或切回后的查询缓存，也不得在登出后恢复旧会话缓存。 |
+| 304-5 | 首次无查询缓存（`undefined`）且有效 `304` 有可复用的 HTTP 实体时，以解析出的同码项填充，找不到同码项则填 `null`。已有整项 `null` 时保留该清空结果。 |
+
+**入口与逐入口验收（待实现验证）**
+
+| 入口 | 是否受影响 | 验收方式 |
+|---|---|---|
+| `GET /quotes`（个股 `useQuote`） | 是，个股缓存和展示按上文处理 | 经条件请求跑 304-1 至 304-5，检查最终缓存与新 `200` 的合法空态清空。 |
+| `GET /terminal` | 不受影响，沿用各自口径（§7.3、§8） | 不改动，回归不变（未验证）。 |
+| `GET /today` | 不受影响，沿用各自口径（§7.3、§8） | 不改动，回归不变（未验证）。 |
+| `GET /securities/{code}` | 不受影响，沿用各自口径（T-A194、§7.3） | 不改动，回归不变（未验证）。 |
+| `GET /securities/{code}/bars` | 不受影响，沿用各自口径（T-A194、§7.3） | 不改动，回归不变（未验证）。 |
+| SSE `quote`（§8） | 仅影响个股消费结果 | 用直播和重放的合成行情帧验证 304-1、304-2。无证基线下展示持续隐藏。仅在同码最新适用 HTTP 项确立上述无证或 T-A193 空态基线时，适用心跳保留 `data_status` 和 `gaps` 的规则。持证有行情的心跳计龄回归（t-f45）保持不变。 |
+| SSE `data_licence`（§8） | 仅影响个股恢复展示的判定 | 验证事件及 `['me']` 失效本身保持无证空态，取得符合条件的 `/quotes` 新 `200` 后才开放展示。 |
+| 个股页 `StockHeader` | 是 | 走页验无证时 SSE 到达前、到达后至 `304` 前及 `304` 后的价、涨跌、量额、收盘标签和行情时间，再验新 `200` 的失效与恢复。 |
+| 个股页 `DataStatusTag` | 是 | 无证时逐阶段检查徽标的悬浮、键盘和读屏说明均隐藏「行情截至」，保留证书原因。持证缺行情的有价与徽标并呈待走页，未验证。 |
+| 个股页 `GapNote` | 是 | 无证时检查缺口正文保留证书原因和现有设置入口、隐藏行情截至。 |
 
 ### 1.2 分页（游标）
 - 请求：`?limit=`（默认 50，最大 200）`&cursor=`（不透明字符串）。
@@ -658,11 +708,12 @@
 | `ReleaseCondition` | `{kind: "expr" \| "time" \| "event" \| "user_action", expr: string \| null, at: string(datetime) \| null, event: string \| null, action: string \| null, check_on: check_on[], human_text: string, machine_checkable: boolean}` |
 | `RiskFlag` | `{control: risk_control, level: risk_level, message: string, gated_actions: action[], quantity_cap: string(decimal) \| null, evidence_ids: string[]}`；T-A15：`total_exposure`(RC3) 与 `sector_concentration`(RC4) 超出上限时 `gated_actions=["buy","add"]`，否则为 `[]`（只做提示），`sell`/`reduce`/`hold`/`wait` 永远不会被这两项门控（plan 2.5.6 T-A15） |
 | `DataStatusBlock` | 1.1 节的 `{data_status, data_as_of: string(datetime) \| null, gaps[]}`。**A-12 终裁（收敛 T-A160/#72）**：取本响应实际使用数据时点中最早的非空值；全空为 `null`，不得取生成/评估/当前时刻替代。该语义全站适用于 DataStatusBlock，Evidence 及 §8 SSE `quote` 为独立结构，维持非空 |
-| `MarketBasis` | `{snapshot_id: string(uuid) \| null, observed_date: string(date) \| null, mode: "intraday" \| "close" \| null, scope: string, eligible: int \| null, observed: int \| null, trading: int \| null, suspended: int \| null, missing: int \| null, source: string \| null, bj_priced?: int \| null, bj_complete?: int \| null}`（v0.2.11，T-B187）。`eligible` 为该观察日资格池，`trading` 为确认有成交的成员，`suspended` 为确认停牌的成员。盘中及旧收盘快照的 `observed` 包含停牌，`missing=eligible−observed`。新生成的收盘快照单列停牌，`missing=eligible−observed−suspended`。旧档返回原计数。缺资格池证据时五个计数均为 `null`，不计算覆盖率。证实为零才用整数 `0`，无成交但停牌状态未知者不计入平盘。`scope` 固定为 `沪深股票口径`（F24），不是请求参数。`source` 保留真实来源标签，不扩充 `data_provider` 枚举。四处引用在没有市场快照证据时均返回 `basis=null`。 |
+| `MarketBasis` | `{snapshot_id: string(uuid) \| null, observed_date: string(date) \| null, mode: "intraday" \| "close" \| null, scope: string, eligible: int \| null, observed: int \| null, trading: int \| null, suspended: int \| null, missing: int \| null, source: string \| null, bj_priced?: int \| null, bj_complete?: int \| null}`（v0.2.11，T-B187）。`eligible` 为该观察日资格池，`trading` 为确认有成交的成员，`suspended` 为确认停牌的成员。市场概览的 `trading` 包含缺涨跌幅比较值的成交行，宽度比例分母取 `Breadth` 的方向样本数 `up + flat + down`。盘中及旧收盘快照的 `observed` 包含停牌，`missing=eligible−observed`。新生成的收盘快照单列停牌，`missing=eligible−observed−suspended`。旧档返回原计数。缺资格池证据时五个计数均为 `null`，不计算覆盖率。证实为零才用整数 `0`，无成交但停牌状态未知者不计入平盘。`scope` 固定为 `沪深股票口径`（F24），不是请求参数。`source` 保留真实来源标签，不扩充 `data_provider` 枚举。四处引用在没有市场快照证据时均返回 `basis=null`。 |
 | `MarketIndexQuote` | `{security_code: string, name: string, price: string(decimal) \| null, change_pct: string(decimal) \| null, amount: string(decimal) \| null, t: string(datetime) \| null}`。指数卡清单由后端配置决定，配置不等于数据来源；代码和名称来自 `market.securities.code/name`，行情值按 `docs/contracts/T-A219-market-overview.md` 的盘中或收盘来源选择。 |
-| `Breadth` | `{up: int \| null, down: int \| null, flat: int \| null, up_ratio: string(decimal) \| null, down_ratio: string(decimal) \| null, flat_ratio: string(decimal) \| null, limit_up: int \| null, limit_down: int \| null}`。三个 `*_ratio` 是 0–1 比例而非百分数，分母是同一观察批次中合格且有成交的成员数；分母为 0 或来源不完整时不补 0。涨跌停字段只接受来源字段或有时点的交易规则计算，缺证为 null 并给 gap。 |
+| `Breadth` | `{up: int \| null, down: int \| null, flat: int \| null, missing_change: int \| null, up_ratio: string(decimal) \| null, down_ratio: string(decimal) \| null, flat_ratio: string(decimal) \| null, limit_up: int \| null, limit_down: int \| null}`。三个 `*_ratio` 是 0–1 比例，分母 N 为同批次有完整比较值的方向样本数 `up + flat + down`。内部计数 `direction_count` 不进入 HTTP 响应。缺比较值的成交行不计入方向样本、平盘或 `basis.missing`。结构化计数在对应对象的 `missing_change`，满足条件时 `market.breadth` gap 文案也可带计数。真实 `GET /market/overview` 的 `breadth` 与 `intraday_observation.breadth` 才使用 `missing_change`，日报 `DailyReport.market.breadth` 沿用 `app.reports.models.Breadth` 的四键形状，不含该键。有 `breadth` 时必有该键，无缺比较值的成交行时为整数 `0`。`breadth=null` 时无该键。有 `breadth` 且 N 为零时，三项方向计数和三个比例均为 `null`。涨跌停字段只接受来源字段或有时点的交易规则计算。主 `breadth` 涨跌停缺证时字段为 `null`，并给 `market.breadth.limit_counts` gap。`intraday_observation.breadth` 涨跌停缺证时字段也为 `null`，当前不单独产生该 gap，该 gap 只按主 `breadth` 判定。全市场路径的涨跌停只在有方向的合格成交子集上计算，`_tally` 传入的 `verified_trades` 仅含成交且涨跌幅非空的行。来源为 #841、T-M1206-REV-841 与 T-M1206-REV-843（T-M1206-DOC-841，编排者已批）。 |
 | `RegimePositionRange` | `{min_pct: string(decimal), max_pct: string(decimal)}`。区间只在 `regime` 已由获批准的 F25/G-02 产物给出时出现；未批准或输入不可见时二者均为 `null`，不沿用上一状态，也不把 RC3 默认值当作市场结论。 |
-| `MarketOverview` | `{basis: MarketBasis \| null, trade_date: string(date), session: market_session, indices: MarketIndexQuote[], breadth: Breadth \| null, regime: market_regime \| null, regime_position_range: RegimePositionRange \| null, turnover_total: string(decimal) \| null, DataStatusBlock}`。字段来源、状态、错误和空态见 T-A219 契约。GET 只读缓存，不因缺缓存入队或外呼。 |
+| `IntradayObservation` | `{scope: "沪深京股票口径", eligible: int, data_as_of: string(datetime), observed: int, trading: int, suspended: int \| null, breadth: Breadth \| null}`。`trading` 为全市场观察确认有成交的成员数，含缺涨跌幅比较值的成交行。来源和成交条件见 T-A219 §3.1A「当日全市场观察」。 |
+| `MarketOverview` | `{basis: MarketBasis \| null, trade_date: string(date), session: market_session, indices: MarketIndexQuote[], breadth: Breadth \| null, intraday_observation?: IntradayObservation, regime: market_regime \| null, regime_position_range: RegimePositionRange \| null, turnover_total: string(decimal) \| null, DataStatusBlock}`。同日无可见全市场观察时省略 `intraday_observation`。字段来源、状态、错误和空态见 T-A219 契约。GET 只读缓存，不因缺缓存入队或外呼。 |
 | `Stops` | `{stop_loss: string(decimal) \| null, take_profit: string(decimal) \| null, time_stop_days: int \| null}`。所有止损、止盈、时间止损一律嵌套在 `stops` 中（`CandidateSignal`、`StrategyConclusion`、`PlanDraft`），不平铺 |
 | `ImportFinding` | `{id: string, code: string(IMPORT_*，§4.1), severity: import_severity, scope: import_scope, row_no: int \| null, field: string \| null, message: string, params: object, needs_action: boolean, resolution_choices: string[]（按 §4.1“处理选项”表，v0.2.4）, default_resolution: string \| null（= `resolution_choices[0]`，为空时 null）, resolution: {choice: string, reason: string \| null, by: string(uuid), at: string(datetime)} \| null}`。`row_no` 为文件物理行号（从 1 起），文件级为 `null`；`params`/`message` 中的股东代码、资金账号先掩码 |
 | `Bar` | `{t: string(date) \| string(datetime), open, high, low, close: string(decimal), pre_close: string(decimal) \| null, volume: string(decimal) \| null, amount: string(decimal) \| null, avg_price: string(decimal) \| null}`（`volume`/`amount` 仅 `1m` 或北交所价格证据行（同许可单票、四价有据但量/额未核）可为 `null`；沪深日/周线不变；G-FE-MIN1-READ O-2）。`t`：日/周线为交易日（周线取该周最后一个**有成交**的交易日，口径见 §6.2，v0.2.7）；`1m` 为该分钟 bar 的**结束**时刻，北京时间带 `+08:00` 的 ISO 8601（例 `2041-05-07T09:31:00+08:00`，覆盖 `(t−60s, t]`；落库列 `market.minute_bars.ts` 注释同此）；边界成交的归属与上游原始标签【未验证】。`volume` 单位为**股**、`amount` 单位为**元**（上游若以“手”返回，由 ingest 换算）。`1m` 上游单位按 G-FE-MIN1-READ O-8：#581 首笔实取（1 只 1 次）即算 T-B195 U8 实测，原始数据先保全，以同日 1m 量合计对照日线量定单位；**单位证实前 volume 不换算入库或入 `null`（二选一由后端 PR 写明），不得猜测**；`1m` 的 `volume`/`amount` 为 `null` 时原样返回，不补零。`avg_price` 只在 `1m` 给出（分时均价 = 当日从首根起的累计成交额 / 累计成交量；当日此前任一根缺失或量额为 `null` 时，该根及其后均为 `null`），日/周线为 `null`。`1m` 的 bar 级 `pre_close` 恒为 `null`，分时基准用响应顶层 `pre_close`。v0.2.7 加 `is_final: boolean`：日 K 当日收盘并入库后为 `true`，盘中返回的当日 bar 为 `false`；周 K 见 §6.2；`1m`：展示类读取（本端点）每分钟取最高可见 revision，**含 `is_final=false` 行**，`is_final` 按库值原样透传；计算类读取只用 `is_final=true`（G-FE-MIN1-READ O-1，见 `contracts/intraday-ownership.md` §4）；麦蕊分钟线是否返回未完成的那一分钟【未验证】 |
@@ -760,6 +811,8 @@
 | `engine_policy` | `{version_no: int, content_sha256: string} \| null` | T-A16：生成时所用的 engine_policy 版本；只有非引擎产物（如手工合成建议）为 `null` |
 | `data_status`, `data_as_of`, `gaps` | DataStatusBlock | |
 
+建议卡及其证据快照的库存原文与 hash 不回写。`suggestions/service.py` 的 `view()` 现行直接调用 `row.created_at.isoformat()`，UTC 会话下为 `+00:00`，其余冻结时点可保留存档偏移。HTTP 读投影的目标口径（TZ-03 落地后生效）按 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
+
 `StrategyConclusion`（`strategies[]` 的元素）：`{strategy_version_id, strategy_key, strategy_name: string, version_no: int, instance_id: uuid \| null, horizon, lifecycle, state: strategy_eval_state, action, t_leg: t_leg \| null, candidate_signal_id: uuid \| null（hold/wait 时为 null）, score: int(0–100) \| null, confidence: {level: confidence_level, value: number(0–1), components: ConfidenceComponents（T-A16）}, rule_refs: RuleRef[], model_refs: ModelRef[], priority_weight: string(decimal), priority_downweighted: boolean, dimension_views: [{dimension, view: dimension_view, score: int(0–100) \| null, rules: RuleRef[]}], stops: Stops, reasons: TextWithEvidence[], counter_evidence: TextWithEvidence[], invalidation: TextWithEvidence[], valid_until: string(datetime) \| null}`
 
 `DimensionCell`：`{strategy_key, strategy_version_id, view: dimension_view, score: int(0–100) \| null, key_evidence_ids: string[]（≤ 3，取该维度 role ∈ {entry, filter, hold} 且 passed = true 的规则引用的前 3 个证据）, rules_passed: int, rules_total: int, exit_hits: int, exit_total: int}`（`rules_passed/rules_total` 只统计 role ∈ {entry, filter, hold}，v0.2.2；`exit_*` v0.2.3；v0.2.4 修正括号笔误）（v0.2.3：`exit_total` = 该维度 role ∈ {weakening, exit} 且已求值（`passed` 非 null）的规则数，`exit_hits` = 其中 `passed = true` 的条数；没有这类规则时均为 0）。行级 `divergent=true` 当且仅当该维度单元格中**同时存在** `bullish` 与 `bearish`（`neutral`、`unknown` 不参与，v0.2.3）。
@@ -771,6 +824,9 @@
 `ConfidenceComponents`（T-A16，公式见 plan 2.5.4 后的 T-A16 第 2 条）：`{data_completeness: number(0–1), dimension_agreement: number(0–1) \| null, condition_margin: number(0–1) \| null, margin_rules: [{rule_id: string, value: string(decimal), threshold: string(decimal), scale: string(decimal), scale_kind: "declared" \| "atr14" \| "abs_threshold", margin: number(0–1), weight: string(decimal)}]}`。`value` = 0.5×D + 0.3×A + 0.2×M，A 或 M 为 `null` 时按 0 计入、不重新归一化；两位小数；high ≥ 0.70、medium ≥ 0.40、其余 low。`margin_rules` 只列计入余量的规则，可为 `[]`。`CandidateSignal.confidence` 结构不变。
 
 ### 5.3 日报（`DailyReport`，不可变）
+
+日报冻结 `body` 与相关快照的 hash 不回写。`daily_reports.py` 的 `listing()` 现行直接返回 `row.generated_at`，UTC 值经 JSON 序列化可为 `Z`。详情从冻结 `body` 生成读投影，时点可沿用存档偏移。日报主体及晚到观察的 HTTP 读投影按目标口径（TZ-06 落地后生效）依 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
+
 `{date: string(date), generated_at, account_id: uuid \| null, market: {regime: market_regime \| null, regime_position_range: {min_pct: string(decimal), max_pct: string(decimal)} \| null, breadth: {up: int, down: int, limit_up: int, limit_down: int} \| null, summary: TextWithEvidence[], basis: MarketBasis \| null, DataStatusBlock}, account: {total_assets, cash, position_pct: string(decimal) | null, pnl_day: string(decimal) | null, position_vs_regime: "below" \| "within" \| "above" \| null} \| null, reconciliation: {status: reconciliation_status, as_of: string(datetime) \| null, diff_count: int, important_count: int, diff_types: [{kind: reconciliation_item_kind, count: int（>0）, important: boolean}]}, stocks: [{security_code, name, close: string(decimal) \| null, change_pct: string(decimal) \| null, data_status: data_status, max_risk_level: risk_level \| null, suggestion_id: uuid \| null, suggestion: SuggestionSummary \| null, change_from_previous: "new" \| "changed" \| "unchanged" \| "removed" \| null（T-A16）, change_fields: ("actions" \| "confidence_level" \| "executability" \| "max_risk_level")[]（T-A16）, highlights: TextWithEvidence[], invalidation: TextWithEvidence[], next_watch: TextWithEvidence[]}], pending: {plan_drafts: int, active_reasons: int}, explanation: {source: "template" \| "llm", text: string, llm_call_id: string \| null}, evidence: Evidence[], DataStatusBlock}`。
 - **`diff_types`**（G-DOC-RECON-DIFF-TYPES）：按 T-A16 口径只汇总未被忽略（`resolution` 为空）的条目；只输出正计数，按 `kind` 名字升序；`important` 与该项 kind 的 T-A16 规则相同（`quantity_mismatch`、`missing_in_broker`、`missing_in_ours` 为 true，其余为 false）；各元素 `count` 合计等于同一对象的 `diff_count`。元素不得含证券代码、名称、账户、股东、金额、数量原值或原因文本。HTTP 投影中该键必须出现。旧存档缺此字段时投影为 `[]`；此空数组只表示字段缺失，不得解读为「当时无差异」；判断当时是否有差异仍看 `status`/`diff_count`；也不得用当前 live run 回填冻结块。无未决议项的合法汇总（如无 run、matched、或 diff 但已全部决议）也可以是 `[]`，须与 `status`/`diff_count` 一起读。首份 `ready`/`partial` 完成版冻结整块 `reconciliation`（含 `diff_types`）；同日后续 revision 原样复制，不按后来的对账 run 重算。本字段不属于 §7.9 `daily_bars.close_recon`（管理端采集告警，只许交易日、检查时点与计数）；不要把 `diff_types` 写进 `close_recon` 或 `/admin/ingest/status`。
 - `regime_position_range` 是该 regime 下的**参考仓位区间**（模板参数，取自风控 RC3 的 `regime_ranges`（plan 2.5.6、6.1 `config/risk_controls.yaml`：上行 60–90%、震荡 40–60%、下行 0–30%，用户可调）），不是指令；`position_vs_regime` 由当前仓位与区间比较得出。
@@ -992,6 +1048,12 @@ RS-02 受影响入口与验收（按入口）：
 
 #### 聚合状态受影响入口与逐项验收（G-DOC-1128c，L-042/043）
 
+**聚合时间与会话响应头（来源 T-M1206-TZ-SCOPE）**
+
+- 现行 `terminal()`、`today()` 使用 UTC aware 的 `now` 作为 `server_time`，经 `model_dump(mode="json")` 序列化为 `Z`。`GET /terminal` 的 `200` 和 `304` 均带 `X-Terminal-Session-Checked-At`，直接取上述 JSON 字符串，现行为 `Z`。同一响应的 `X-Terminal-Session-Until` 取下一次北京会话检查边界，经 `isoformat()` 后现行已是 `+08:00`。`GET /today` 调用 `response()` 时未传 `terminal_session_until`，现行两种状态均不带这两个头。
+- 现行 `api/v1/aggregates.py` 的 `response()` 将 `server_time` 排除在稳定哈希之外。检查头也不计入哈希。其余序列化正文内容计入哈希，终端还将会话截止时点以 `terminal_session_until` 计入。
+- **目标口径（TZ-08 落地后生效）**。两路的 `server_time` 和终端的 `X-Terminal-Session-Checked-At` 按 §1 输出 `+08:00`，保留已有小数秒。嵌套的公开时点也按 §1 投影。终端 `rows[].data_as_of`、今日 `focus.items[].data_as_of` 等计入稳定哈希的值随迁移改变时，两路各按 §1 验收旧 ETag 首次返回 `200` 并换签、新 ETag 匹配且稳定内容未变时返回 `304`。仅时钟或检查头的格式变化不单独触发换签，旧标签仍可匹配并直接返回 `304`。
+
 **C5 上卷规则**（`/terminal`、`/today` 共用聚合逻辑，沿用 v0.2.9 #31/R6 与 U3）
 
 1. **账户块**按选中账户全量持仓计算，`scope` 只筛展示行。有可计算账户时，估算行、实质账户缺口或应算 `pnl_day` 缺当日价、上日基准或必要资金流，均判 `partial`。输入齐全则按时效判 `stale` 或 `fresh`。应有账户但整块无可用输入时判 `unavailable`。账户缺口按原因去重并汇入顶层 `gaps`。确无账户、资产为零使仓位比例不适用、仅缺行业暴露，均不单独降级。
@@ -1065,7 +1127,7 @@ RS-02 受影响入口与验收（按入口）：
 | GET | `/quotes?codes=600000.SH,000001.SZ` 🔒 | 只读缓存，**从不触发上游调用**（含异步入队；T-A193 例外见 §1.1「缓存未命中」；已知缺口 L-046：本人证书可用但无合格日线缓存时，**当前 `no_source`；目标 `not_yet_published` 未落地，由 T-B170 承接** `read_quotes()` 的改值及该节三入口断言，验收待新增、未验证）：`{items: [{security_code, name, price, change_pct, volume, amount, t, DataStatusBlock}]}`；`codes` 最多 200 个；ETF 与股票同口径（v0.2.8；价格保留 3 位小数）【待 T003 补测：麦蕊 ETF 实时行情是否可用】。`data_status` 时段口径由 `marketdata.quotes_read._reference_time` 判定（北京时间；#390）：`[09:30,11:30)`、`[13:00,15:00)` 为盘中，超过 `stale_threshold_s` 才 `stale`；午休参照当日 11:30；收盘后（含 15:00 整点）参照当日 15:00；盘前与闭市日参照上一开市日 15:00 收盘。依据 §1.1（`stale`=超过刷新间隔×2 未更新；非交易时段无应发布的盘中刷新）、§7.9 `GET /admin/ingest/status` 的 freshness（`quotes` 盘中超过 `stale_threshold_s` 才 `stale`；非交易时段按上一交易时段收盘判断）及 plan 0A.3（午间休市与收盘后不刷新，15:00 后取收盘快照定版）。交易日历缺失、`is_open` 非布尔或找不到上一开市日时，参考时刻为空，收盘回落不判 `fresh`，实时项按 `now` 计龄（保守处理）。开盘集合竞价 09:15–09:25 按盘前、收盘集合竞价（至 15:00）算盘中，此不对称未验证 |
 | GET | `/securities/{code}/bars` 🔒 | 参数 `freq: bar_freq`（必填）、`adjust: bar_adjust`（日/周默认 `qfq`，`1m` 只能 `none`）、`from`/`to`（`string(date)`）或 `before` + `limit`（向前翻页，`limit` 默认 500、最大 2,000）。响应 `{security_code, name, freq, adjust, pre_close: string(decimal) \| null（1m 时为所请求首个交易日的前收，作分时基准）, items: Bar[]（按 t 升序）, next_before: string \| null, DataStatusBlock}`。缓存里没有时**不入队、不返回 `pending`**，按 §1.1「缓存未命中」T-A194 例外处理（原「pending 并加入回补队列」作废）。v0.2.7：增加 `freq=w` 的口径（§6.2）；`Bar` 加 `is_final`；响应顶层加 `adjust_as_of: string(date) \| null`（前复权的基准日；`adjust=none` 时为 `null`），客户端发现 `adjust_as_of` 变化时，必须丢弃已缓存的同证券、同复权方式的 bar 并重新加载。ETF（v0.2.8）照常提供，价格保留 3 位小数；ETF 的复权口径【待 T003 补测】。`freq=1m` 的默认窗口、分页、前收、新鲜度与空态见下文「`freq=1m` 读取口径（G-FE-MIN1-READ）」 |
 | GET | `/market/local-daily-reference` 🔒 | 本机公共日线参考，必填单只沪深京股票 `code` 和交易日 `day=YYYY-MM-DD`，返回 `{code,trade_date,reference}`。沪深仍只取无许可归属的 `tdx_local/none` 行；北交所取当前登录用户正式 `active_licence_id` 下的 `mairui/none` 价格证据行，量/额可为 `null`。四价为精确十进制字符串，`first_registered_at` 为本行首次登记时点。许可不可用、异许可/异归属或正式来源不匹配时 `reference=null`；只供事后回顾，不参与本人估值。 |
-| GET | `/market/overview` 🔒 | 市场概览只读缓存：`{basis: MarketBasis \| null, trade_date: string(date), session: market_session, indices: MarketIndexQuote[], breadth: Breadth \| null, regime: market_regime \| null, regime_position_range: RegimePositionRange \| null, turnover_total: string(decimal) \| null, DataStatusBlock}`（即 §5.1 `MarketOverview`）。`indices` 清单由后端配置，不在契约中写死；指数卡、宽度、比例、涨跌停、成交额、PIT、`data_status`、空态和现有错误码沿 [`docs/contracts/T-A219-market-overview.md`](contracts/T-A219-market-overview.md)。`data_as_of` 取实际参与响应的最早非空行情时点，全部输入为空时为 `null`；GET 不入队、不外呼。**v0.2.11**：响应增 `basis: MarketBasis \| null`，既有字段（含 `breadth`）形状与取值不变 |
+| GET | `/market/overview` 🔒 | 市场概览只读缓存，响应的基础结构为 `{basis: MarketBasis \| null, trade_date: string(date), session: market_session, indices: MarketIndexQuote[], breadth: Breadth \| null, regime: market_regime \| null, regime_position_range: RegimePositionRange \| null, turnover_total: string(decimal) \| null, DataStatusBlock}`（完整形状见 §5.1 `MarketOverview`）。**v0.2.11**：响应增 `basis: MarketBasis \| null`。#841 起 `breadth` 增 `missing_change`（§5.1 `Breadth`），响应可另含 `intraday_observation`（可选键，形状见 §5.1 `IntradayObservation`，同日无可见全市场观察时省略，不在上列花括号内）。`indices` 清单由后端配置，不在契约中写死。顶层 `data_as_of` 取主行情行与指数行的最早非空行情时点，二者均无时为 `null`。`intraday_observation.data_as_of` 为独立字段，不并入顶层。该口径与全站 A-12「实际参与响应的最早时点」存在差异，待对齐，修法未验证。GET 不入队、不外呼。指数卡、宽度、涨跌停、成交额、PIT、状态、空态和错误码见 T-A219。`market.breadth/no_source` 将适用文案用 `；` 合并为一条，同一响应的 gap 按 `(key, reason)` 去重并保留首条。宽度缺口触发条件和文案见 [T-A219 §5.1](contracts/T-A219-market-overview.md)。 |
 | GET | `/terminal` 🔒 ⚖ | **终端一屏聚合**（ETag）：`?scope=all\|watchlist\|holdings`（默认 `all`）`&account_id=`（默认用户的默认账户）。→ `{account_id: string(uuid) \| null, server_time, trade_date: string(date), session: market_session, account: {account_id, total_assets, cash_available, position_pct, pnl_day, regime: market_regime \| null, regime_position_range: {min_pct, max_pct} \| null, data_status} \| null, DataStatusBlock, stale_threshold_s: int, rows: TerminalRow[], truncated: boolean, unread_notifications: int}`。不分页，`rows` 最多 300 行（持仓在前按 `weight_pct` 降序，其次重点关注、其余自选按加入时间），超出时 `truncated=true`。`trade_date` 为行情所属交易日（非交易日为最近一个交易日）；`account.cash_available` = 可用资金：最近一次券商资金快照的“可用”，没有快照时等于重建的现金余额 `cash`（v0.2.3 定义）。服务端**固定次数查询**完成（无 N+1，T-B44 测试查询数）；只读缓存，不触发上游。客户端以 SSE `quote`/`suggestion`/`candidate_signal` 增量更新；SSE 断开时才轮询，间隔 ≥ 15 秒并带 `If-None-Match`。ETF 行（v0.2.8）照常显示行情，不显示策略建议和候选信号。**v0.2.11**：`account` 保留原字段，非空时增 `basis: MarketBasis \| null` 用于市场来源说明；既有市场缺口仅在对应输入已补齐时移除，其余缺口保留。`stale_threshold_s` 为必填非 `null` 的整数秒（≥1），取服务端本次判 `stale` 所用的生效阈值，配置项 `stale_threshold_s` 为 `null` 时取 `2 × quote_interval_s`。前端按该值计龄，旧后端响应缺字段时按 `stale` 显示，不回退常数。状态上卷见 §7.2 |
 | GET | `/today` 🔒 ⚖ | 首页聚合（ETag；前端首页为 `/today`，`/` 重定向到 `/today`，v0.2.8）：`{account_id: string(uuid) \| null, server_time, trade_date, session: market_session, DataStatusBlock, stale_threshold_s: int, market: {regime, regime_position_range, data_status}, focus: {items: TerminalRow[], more: boolean}, pending_plan_drafts: {items: [{id, security_code, name, action, valid_until, status: plan_draft_status}], more}, released_reasons: {items: [{reason_id, signal_id, code: reason_code, security_code, name, released_at}], more}, risk_flags: {items: [RiskFlag & {security_code: string \| null, name: string \| null, risk_event_id: uuid \| null（v0.2.7）}], more}, invalidations_today: {items: [{suggestion_id, security_code, name, strategy_key, text, at}], more}, daily_report: {date, status: "ready" \| "generating" \| "not_yet"}, reconciliation: {status: reconciliation_status, as_of, diff_count, important_count, diff_types: [{kind: reconciliation_item_kind, count: int（>0）, important: boolean}]}, unread_notifications: int}`；v0.2.7 新增 `alerts`、`plan_triggers`、`data_gaps`、`evidence` 四个顶层字段，见下方 `/today` 补充。每个列表最多 50 条，`more=true` 时的去向见下方“查看全部”去向表（v0.2.7）。`reconciliation.diff_types` 按 §5.3；`/today` 使用当前 `app.aggregates.reconciliation.read` 的 live 结果，随新 run 变化，不是日报冻结块。`GET /terminal` 响应形状不变、不含 `diff_types`。**v0.2.11**：`market` 保留原字段，增 `basis: MarketBasis \| null` 用于市场来源说明；既有市场缺口仅在对应输入已补齐时移除，其余缺口保留。`stale_threshold_s` 为顶层必填非 `null` 的整数秒（≥1），生效值和前端计龄规则同 `/terminal`。两入口复用同一聚合逻辑，状态上卷见 §7.2 |
 
@@ -1246,6 +1308,9 @@ evidence: Evidence[]
   - 无命中候选或无待判断原因时，两数组均为空，且无重查 gap。无命中候选见 `test_tb202_restrictions_pit.py:test_no_matching_candidate_leaves_other_reasons_untouched`，无待判断原因的独立响应断言未验证。
 
 ### 7.6 候选信号、不可执行原因（没有"转计划"接口）
+
+候选信号和不可执行原因的冻结证据原文与相关快照 hash 不回写。`candidate_signals.py` 的 `signal_out()`、`reason_out()` 现行直接取行值，`created_at`、`valid_until`、`detected_at`、`released_at` 等 UTC 值经 JSON 序列化可为 `Z`。HTTP 读投影的目标口径（TZ-03 落地后生效）按 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/candidate-signals` 🔒 ⚖ | `?state=&security_code=&instance_id=&horizon=`，排序为 `created_at desc`。列表元素即完整的 `CandidateSignal`（与详情相同，P1 校验同样适用），§1.2 分页；“自动重评状态”由该信号 `reason_ids` 对应的 `/non-executable-reasons` 的 `status`、`released_at`、`released_by` 表示，信号本身的 `state` 随之在 `blocked`/`released` 之间变化（v0.2.7） |
@@ -1277,6 +1342,8 @@ evidence: Evidence[]
 ```
 
 ### 7.7 计划草案与计划（确认草案是生成计划的唯一入口）
+
+计划草案、计划和提醒的已存证据原文与相关快照 hash 不回写。`plans/drafts.py` 现行将草案的 `created_at` 和 `expires_at`（对外为 `valid_until`）交给 JSON 序列化。`plans/service.py` 同样直接返回计划的 `created_at` 和提醒的 `triggered_at` 等行值，UTC 值可序列化为 `Z`。HTTP 读投影的目标口径（TZ-04 落地后生效）按 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
 
 **T-A198：PlanDraft 字段口径**（沿用 §7.11.4 T-A40）：`max_loss_amount`、`max_loss_pct` 都必填可空；无止损且 RC1 关闭时两值为 null 并警示，总资产未知时 `max_loss_pct=null` 并保留 gap；RC1 关闭但有有效止损时继续计算。`user_context_snapshot.sector_pct` 必填可空，行业数据未接入或无法计算时为 null，零占比必须返回 `"0"`。新增快照的缺失原因放在 `user_context_snapshot.gaps`（非 null 的数组，可为 `[]`；旧快照可缺键，不能以 null 代替数组）；`reason` 为原因字符串，允许已有 `rc1_disabled`、`no_source`，不新增公共 `gap_reason` 枚举。`qty_range.lot` 沿用 §1 数量字符串规则。**当前未落地/未验证**：后端 `QuantityRange.lot` 仍为 int，类型与生成/读取投影修正归 DS-B-1115b；上述可空字段、gaps 与生成链的逐入口核验也归 DS-B-1115b，当前未验证。前端 PlanDraft 的 `max_loss_amount/max_loss_pct/sector_pct` 可空类型已由 #215（T-F48）合入；空值展示、mock 与逐入口断言的本轮验收仍未验证，后续核验归 T-F48（正式任务出处见 §9.1）。上述规则覆盖创建、列表、详情和放弃响应，逐入口验收见 §9.1。
 
@@ -1354,6 +1421,14 @@ evidence: Evidence[]
 - **`PATCH /alerts/{id}`** `{status: "read"|"checked"|"acted"|"dismissed"}` → `200 Alert`。允许的转换：`new` → `read`/`checked`/`acted`/`dismissed`；`read` → `checked`/`acted`/`dismissed`；`checked` → `acted`/`dismissed`；`acted`、`dismissed` 为终态（问题 82）。目标与当前状态相同 → `200`，不变（幂等）；其余（含回到 `new`）→ `409 INVALID_STATE_TRANSITION{from, to, allowed}`。把提醒标为 `acted` 不会生成交易或改计划。
 
 ### 7.8 建议卡、日报、提醒、复盘、通知
+
+本节不可变对象的库存原文与快照 hash 不回写，复盘版本读取只验冻结值，不按读取时点重算，证据与数据时点取对应版本的冻结快照。下列 HTTP 读投影按各自任务落地进度，将 §1 声明的公开 datetime 转为同一瞬时的 `+08:00`。
+
+- 建议和盘中信号的 HTTP 读投影按目标口径（TZ-03 落地后生效）转换 §1 所述公开 datetime。建议现状见 §5.2。`intraday/events.py` 的 `project()` 现行对信号的 `at` 直接调用 `isoformat()`。HTTP 响应模型对 UTC 时点可再编码为 `Z`。
+- 日报按目标口径（TZ-06 落地后生效），现状见 §5.3。提醒按目标口径（TZ-04 落地后生效），现状见 §7.7。
+- 复盘、策略与跟踪按目标口径（TZ-05 落地后生效）。复盘外层和版本的 `created_at` 及 `timeline[].at` 现行经 `reviews/service.py` 的 `_bj_iso()` 输出 `+08:00`，版本 `data_as_of` 与证据时点仍可沿用冻结快照中的 UTC 偏移。策略实例的 `instance_out()` 直接取 `created_at` 等行值，UTC 值经 JSON 序列化可为 `Z`。
+- 通知列表按目标口径（TZ-09 落地后生效）转换声明的公开 datetime。`notify/service.py` 的 `project()` 现行对 `created_at`、`updated_at`、非空 `read_at` 和 `refs[].at` 直接调用 `isoformat()`，UTC 行值可在投影中为 `+00:00`，经 HTTP 响应模型再编码时可为 `Z`。SSE 通知见 §8。
+
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/suggestions` 🔒 ⚖ · `/suggestions/{id}` 🔒 ⚖ | 列表 `?security_code=&status=`（`status=active` 即当前卡，同一用户同一证券至多 1 张；没有 `current`，v0.2.3）元素为 `SuggestionSummary` 加 `security_code`、`name`；详情为 `Suggestion`（§5.2，内容不可变）；`/suggestions/{id}/chain` 返回取代链 |
@@ -1510,6 +1585,7 @@ RV-06 验收（按入口）：
 | GET | `/health` | `/health/ready` 的别名（兼容） |
 
 - `/health*` 的响应体**不用** §2 错误外壳（503 时也返回上面的健康结构）。
+- `/health/ready` 与其别名 `/health` 的 `checked_at` 为 `string(datetime)`，现行已是 `+08:00`，秒精度。`health.py` 的 `_ready()` 在生成检查时点时选择秒精度，输出无需补小数秒。此字段随 TZ-02 做回归。
 - **ingest 心跳**（ingest 写、api 读）：leader 每 15 秒 `SET ingest:heartbeat <json> EX 600`，JSON 为 `{"ts": int(Unix 秒), "instance_id": string, "leader": true, "version": string, "budget_used_last_minute": int, "queue_depth": {"p0": int, "p1": int, "p2": int}}`；api 只依赖 `ts`，其余字段供 `/admin/ingest/status` 展示。判定顺序：Redis 不可用 → `unknown`；`ingest:paused` 存在（值为 JSON `{"by", "at", "reason"}`，管理员暂停时写入）→ `paused`；心跳缺失、无法解析或 `now - ts > 120` → `stale`；否则 `ok`。键名与阈值可配置（plan 6.1 `config/ingest.yaml`，环境变量 `INGEST_HEARTBEAT_KEY`、`INGEST_PAUSED_KEY`、`INGEST_STALE_AFTER_S`）。
 - **`/meta/enums` 结构**（取值全部来自后端的集中定义，路由里不写死）：
 ```json
@@ -1624,6 +1700,41 @@ RS-03 验收（按入口）：
 - `risk.rc1`：开关开时止损事件进入冷静期链，按交易日和北京时间 15:00 计算解除。开关关时只写事件。
 - `risk.events/worker`：断言事件到限制的幂等创建、来源 `risk_event_id`【未验证】和 `COOLING_OFF` 原因，不重复阻断。
 - `GET /restrictions`、`GET /candidate-signals`、`GET /non-executable-reasons`：断言限制、候选原因和自动解除状态一致，关闭开关时无新增限制。
+
+**RS-03 补充（T-M1206-CD-02 / CD-03，以 #842@0e7360f0 实现为准）**
+
+本节取代 #842 随 PR 带入的「按 RS-02 起算、15:00 前计当日」一句（若存在）。下文「已生效」指该 PR 固定头的源码行为。
+
+- 已生效（#842@0e7360f0）｜开关与传参。`risk.worker.task` 和 `assembly.archive_conclusions` 都从有效配置传 `cooling_off_days`。开关关闭时传 `None`，照常记录 RC1 事件，无新增自动限制，手工限制沿原逻辑生效。文件默认 `enabled=false`、`days=3`。现有个人风控覆盖仅适用 RC1–RC6，是否开放 RS-03 本人覆盖未验证。
+- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，策略取值出处未验证，由策略研究员确认。
+- 已生效（#842@0e7360f0）｜证据与评估时点。归档取批内最晚的候选创建时点，worker 取本次检查时钟。止损证据须由该项风控 flag 引用、带时区，且不晚于来源投影及本次评估时点。止损时点缺失、畸形或无时区且无其他有效证据时保留事件，记 `no_source`。新剧集的 `triggered_at` 候选时点晚于评估时会触发 `risk_event_time_invalid`。补查跳过缺 `evaluated_at` 的来源投影，畸形值可使 SQL 时间戳转换失败。`record` 直接读取、解析并比较最新历史投影的 `evaluated_at`，缺值或坏值可报错，早于最新已存评估的调用被跳过。
+- 已生效（#842@0e7360f0）｜日历与补算。从止损日逐自然日核对日历行至到期日，缺起点、缺中段（含休市日）或开市日不足均记 `no_source`，不建限制。配置只接受正整数天数，直接向记录入口传非正数亦记 `no_source`。后续评估可重试未占位剧集，其他历史剧集按 `max(days, 0) × 3 + 14` 个自然日回看，参数依据未验证，当前止损剧集不受此窗口限制。到期不晚于本次评估时刻和数据库实时时钟两者中的较晚者时不补建，无缺口告警。
+- 已生效（#842@0e7360f0）｜缺口由 `logger.warning` 记 `no_source`、公开剧集 ID 和缺因。worker 只返回处理计数。缺口无持久化记录，长期审计是否满足要求未验证。
+- 已生效（#842@0e7360f0）｜来源与幂等。0058 新增可空 `source_risk_event_id`，引用公开 RiskEvent 剧集 ID，部分唯一索引为 `(user_id, source_risk_event_id) WHERE source_risk_event_id IS NOT NULL`。软删行仍占位，同剧集不重建，新剧集可建，手工限制该列为空。软删占位的独立业务定稿未验证。
+- 已生效（#842@0e7360f0）｜解除条件。`COOLING_OFF` 的 `release_condition` 为 `kind="time"`、`at` 为汇总截止的 ISO 时点或 `null`、`check_on=["schedule"]`、`machine_checkable=true`，`expr`、`event`、`action` 均为 `null`。`human_text` 当前为「冷静期结束」，专用文案定稿未验证。
+- 已生效（#842@0e7360f0）｜裁定②的既有路径。候选写入按创建时命中的手工和自动冷静期取最晚 `until`，任一无限期则为 `null`。到期或删除重查再取创建时命中且重查时仍有效的集合，由 `_refresh_cooling_deadline` 同步更新已有 active 原因的 `release_condition.at` 和 `next_check_at`。较长限制被删除后允许提前截止。`risk.events/worker` 负责建限制，截止刷新由候选原因重查路径执行。
+- CD-03 待实现，未生效｜裁定②的归档路径。全批限制就绪后按 §7.5 的同一规则聚合，对本批同刻命中的候选补 `COOLING_OFF` 或刷新已有 active 原因的截止，首次建议须反映阻断结果。
+- CD-03 待实现，未生效｜裁定①。曾为 `drafted` 的候选在最后原因解除且原草案仍有效时恢复 `drafted`，恢复边与 `cause=reason_released` 随实现 PR 同版本写入状态图和 §7.7（见 T-M1206-CD-03-PLAN 架构师裁定①）。
+- CD-03 待实现，未生效｜裁定④。看门狗超时和预锁批量由 CD-03 实现方取值并在 PRECHECK 报实测值，吞吐影响未验证且不作阻断。
+- 已生效（#842@0e7360f0）｜裁定⑤。到期检查维持 API 与草案惰性触发，独立 Celery 到期 worker 不在 CD-03 范围。
+
+五项 `strict xfail`（`test_m1206_cd02_cooling_off.py`）：
+
+- CD-03 待实现，未生效｜`test_archive_candidate_cooling[same-time]` 在同一归档事务内给同刻命中的候选挂一个 active `COOLING_OFF` 并置 `blocked`，重放时原因与阻断事件均只保留一份。
+- CD-03 待实现，未生效｜`test_archive_candidate_cooling[already-blocked]` 为已有 `SUSPENDED` 的 `blocked` 候选补 `COOLING_OFF`，保留 `SUSPENDED` 和原阻断事件。
+- CD-03 待实现，未生效｜`test_archive_candidate_before_last_control[same-time]` 在批末止损限制就绪后，为同一归档事务中同刻先处理的候选补 `COOLING_OFF` 并置 `blocked`。
+- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[released]` 保留原 released 原因，为 `released` 候选按更长有效限制新建一个 active 原因并重新阻断。
+- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[drafted]` 保留原 released 原因，为 `drafted` 候选按更长有效限制新建一个 active 原因并重新阻断。
+
+补充验收（按入口）：
+
+- `risk.rc1`｜已生效（#842@0e7360f0），专项用例覆盖止损证据触发及仅止盈、仅时间止损不建冷静期。
+- `risk.events/worker`｜已生效（#842@0e7360f0），专项用例覆盖开关、剧集去重、日历缺口补算及事件与限制同事务回滚。
+- `assembly.archive_conclusions`｜已生效（#842@0e7360f0），专项用例覆盖传配置及同事务建限制。CD-03 待实现，未生效，验收同刻多候选、已有原因刷新及首次建议一致。
+- `GET /restrictions`｜已生效（#842@0e7360f0），专项用例覆盖本人限制及北京时间 `until`，列表排除软删行并按查询时点显示到期状态。来源 ID 经自动限制的 `reason` 文本体现。
+- `GET /candidate-signals`｜已生效（#842@0e7360f0），入口触发惰性重查，最后原因解除时将 `blocked` 候选转为 `released`。CD-03 待实现，未生效，验收同刻归档候选的 `blocked` 状态及草案恢复后的 `drafted` 状态。
+- `GET /non-executable-reasons`｜已生效（#842@0e7360f0），入口惰性重查，既有用例覆盖重叠限制下的截止和原因状态。CD-03 待实现，未生效，验收新归档的 active 原因、更新后的截止及保留的 released 历史。
+- `POST /plan-drafts/{id}/confirm`｜已生效（#842@0e7360f0），首次确认惰性复查，仍被阻断时返回 `409 SIGNAL_NOT_EXECUTABLE`。CD-03 待实现，未生效，验收末因解除后用原有效草案 ID 确认及重试只生成一个计划。
 
 **RS-04 RC5/RC6 现值**：`loss_streak_drawdown`（RC5）和 `plan_violation`（RC6）在 `GET/PUT /risk-controls` 与 `RiskEvaluation` 中均保持 `enabled=true`。RC5 的 `pause_on_trigger=true` 也保持现值。RC5/RC6 阈值沿 `config/risk_controls.yaml` 现值【未验证】，不得因止损后冷静期或同模板冷却仍未接入而改成默认关闭。仅止损后冷静期与同模板冷却两项未实现能力可以写默认关闭。参数类型或范围错误继续返回 `422 RISK_CONTROL_INVALID_PARAMS`。
 
@@ -1820,27 +1931,34 @@ RV-05 验收（按入口）：
 ## 8. SSE `GET /stream` 🔒
 实时类工程参数的取值、理由、可调范围与修改责任见 [`docs/contracts/T-A230-realtime-params.md`](contracts/T-A230-realtime-params.md)，本节既有端点与事件定义不变。
 - `text/event-stream`；每 15 秒发一次 `heartbeat`；支持 `Last-Event-ID` 续传，服务端保留最近 10 分钟的事件；断线时客户端退回到轮询 `/notifications/unread-count`，终端与首页改为每 ≥ 15 秒带 `If-None-Match` 轮询 `/terminal`、`/today`。
-- 每个事件：`id: <单调递增字符串>`，`event: <type>`，`data: <JSON>`。
+- 可续传事件包含 `id: <单调递增字符串>`、`event: <type>` 和 `data: <JSON>`。
+- **直播帧的目标口径（TZ-09 落地后生效）**。已定位发布者的新事件帧按 §1 将声明的公开 datetime 输出为同一瞬时的 `+08:00`，保留已有小数秒。各事件现状见下表。`plan_triggered` 另涉 TZ-04 的发布者 `plans/worker.py`。
+- **历史重放帧**。携带 `Last-Event-ID` 续传时，从最近 10 分钟的保留窗口补发事件。`notify/transport.py` 在 Redis 按事件 ID 存储 `{event, data}`，`replay()` 读取后用 `json.loads()` 解码。`notifications.py` 的 `sse_message()` 保留事件 ID、事件类型与 `data` 字段原值，重新组装 `id/event/data` 行。续传不回写 Redis，`data` 内的 `Z`、`+00:00` 等偏移字符串在保留期内保持原写法。完整 SSE 线帧任意库存逐字节保真不承诺。若裁定要求，另单处理（待实现）。客户端须按 §1 将直播和重放中的公开时点解析为瞬时。
 
 | event | data | 说明 |
 |---|---|---|
-| `heartbeat` | `{at}` | |
-| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件；发布时 `items` 必须含至少一条有可信行情时点的变化项，`data_as_of` 必须出现且非空，取本块实际行情时点最早值；不得用发布/心跳时刻填充。生产发布方须落实此前提，通用 transport 当前不代做 quote 校验；合法历史事件仍按原续传规则重放 |
-| `signal` | `SignalEvent`（§5.1，`kind: signal_kind`） | 盘中规则事件 |
-| `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化 |
-| `reason_released` | `{reason_id, signal_id, code, released_at}` | ⚖ 原因已解除，系统正在重新检查 |
-| `plan_draft_ready` | `{plan_draft_id, signal_ids, security_code, name, valid_until}` | ⚖ 生成了新的草案，等待确认 |
-| `plan_triggered` | `{plan_id, condition, at}` | 提示"您的计划条件已满足"，**不下单** |
-| `suggestion` | `{id, security_code, name, supersedes_id, summary: SuggestionSummary}` | ⚖ 终端用 `summary` 直接更新行 |
-| `notification` | `Notification`（§5.1） | |
-| `report` | `{date}` | 日报已生成 |
-| `data_status` | `{dataset, data_status, data_as_of}` | 数据变旧或恢复（例如采集暂停） |
+| `heartbeat` | `{at}` | `at` 现行经 `_bj_iso()` 输出 `+08:00`，保留已有小数秒。心跳无事件 ID。 |
+| `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件。现行按整组已纳入的 `items` 在 transport 去重（键 600 秒过期），同帧可含未变的旧项。`marketdata/realtime_publish.py:_quote_time` 对字符串入项按 §1 严格解析并保留原串，对原生 aware datetime 转北京时间后调用 `isoformat()`（现行行情日期使用 `T`、秒、可选最多 6 位微秒及 `+08:00`），极值转换溢出时丢该项。`build_quote_data` 逐项丢弃无可信时点或晚于发布截止的项，`t` 等于截止时可纳入。无合格项返回 `None`。帧级 `data_as_of` 非空，按 UTC 瞬时从已纳入项（含旧 stale 项）取最早的 `t` 字符串，同瞬时取输入第一项。`publish_quote` 仅在 transport 写出新帧时返回 `True`，去重返回空串、发布失败或无合格项时返回 `False`。通用 transport 不代做 quote 校验。历史重放绕过新发布器，保留库存 `data` 原值及原时点字符串。尚未统一的公开时点归 TZ-09 目标口径。 |
+| `signal` | `SignalEvent`（§5.1，`kind: signal_kind`） | 盘中规则事件。`at` 现行经 `intraday/events.py` 的 `project()` 直接调用 `isoformat()`，UTC 会话下为 `+00:00`。 |
+| `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化。无 datetime 字段。 |
+| `reason_released` | `{reason_id, signal_id, code, released_at}` | ⚖ 原因已解除，系统正在重新检查。主线独立发布者未验证。 |
+| `plan_draft_ready` | `{plan_draft_id, signal_ids, security_code, name, valid_until}` | ⚖ 生成了新的草案，等待确认。主线独立发布者未验证。 |
+| `plan_triggered` | `{plan_id, condition, at}` | 提示"您的计划条件已满足"，**不下单**。`at` 现行由 `plans/worker.py` 取 `row.triggered_at.isoformat()`，UTC 会话下为 `+00:00`。 |
+| `suggestion` | `{id, security_code, name, supersedes_id, summary: SuggestionSummary}` | ⚖ 终端用 `summary` 直接更新行。`summary.created_at` 沿用 §5.2 建议投影的时点字符串，UTC 会话下为 `+00:00`。 |
+| `notification` | `Notification`（§5.1） | `created_at`、`updated_at`、非空 `read_at` 与 `refs[].at` 现行使用 `notify/service.py` 的 `project()` 直接生成的 ISO 字符串，UTC 行值为 `+00:00`。 |
+| `report` | `{date}` | 日报已生成。主线独立发布者未验证。 |
+| `data_status` | `{dataset, data_status, data_as_of}` | 数据变旧或恢复（例如采集暂停）。实时行情 `stale` 见 `marketdata/realtime_publish.py:publish_committed_batch`。日线例行收盘发布见 `ingest/daily_bars_consumer.py:_publish_routine_close`。当前有写入批的 `stats.fetched_at` 须为按 §1 严格解析的字符串，不晚于发布钟（含等号），可转北京且归于该交易日，钟面严格晚于 15:00，否则零发布、零认领。上述分支的 `data_as_of` 由对应行情观测或日线采集时点转北京后调用 `isoformat()`（`+08:00`）。整日 `fresh` 由 `_routine_close_complete` 核验参与批的采集证据可严格解析且不晚于发布钟，未来或无效的必需证据使合格当前批至多发 `partial`、不占当日 `fresh` 键。H1 现行例外（待加固）按计数免核 `fetched_at`，条件是 `inserted` 为整数 0 且 `replaced` 缺省或为整数 0。该豁免先于批次状态检查，覆盖零写入的 `ok` 批和通过后续检查的限额续批 `partial` 批。后者的 `issues` 集合须恰为 `{"daily_bars_quota_deferred"}`，且须通过 `plan` 形状和尾部续批核验。采集路径仅在有写入且取得最后响应时点时记录该字段。H2 批次去重时，仅在本次 `SET NX` 成功认领且 `publish(..., daily-close:<id>)` 返回空串时释放。未取得认领则保留已有键，写出新 `fresh` 帧则保留每日键，TTL 24 小时。HTTP 正式日线要求 `fetched_at` 不早于行自身交易日北京时间 17:10，且不晚于查询 `as_of`。本人日线快照仅对快照日当日行要求 `fetched_at` 落在快照日北京时间 [17:10, 17:30]。历史行的入选时点上界是快照日 `as_of`（17:30），`is_final` 仍按行自身交易日北京时间 17:10 判定，见 [日线快照契约 §10 J14](contracts/daily-snapshot-from-bars.md)。17:10 前人工构造的批仍可能发状态帧（基线 ADJ-04，#850 暂缓）。详见 `contracts/daily-bars-source.md` §8.4。 |
 | `reset` | `{reason: "expired" \| "unknown", latest_event_id: string \| null}` | 续传点超窗或无法识别，客户端须全量重读（T-A31，§7.11.4） |
-| `data_licence` | `{status: data_licence_status, verification_id: uuid \| null, last_error_code: string \| null, at: datetime}` | 本人证书状态变化或验证完成（v0.2.6；不含证书值） |
+| `data_licence` | `{status: data_licence_status, verification_id: uuid \| null, last_error_code: string \| null, at: datetime}` | 本人证书状态变化或验证完成（v0.2.6；不含证书值）。主线独立发布者未验证。 |
 
 **行情类发帧口径（T-M1206-RT-03-ADJ，R1/R2）** ① `data_status`：例行日线收盘批有写入并提交后，可发布 `dataset=daily_bars`、`data_status=fresh` 或 `partial`，`data_as_of` 为对应批次的采集时点。终端与今日页收到后重读各自的 REST 聚合。该帧供刷新，正式收盘行情以 REST 的 17:10 终值门槛及查询时点可见性为准。发帧要求采集时点严格晚于交易日北京时间 15:00，但可早于 17:10，收到帧后重读仍可能取到盘中值。正常调度下早帧能否抵达待 ADJ-04 核实，兜底暂缓，两者均未验证。② `quote`：实时采集批实际写入并提交后，发布方才尝试写入新事件（A-12 终裁，见上表 `quote` 行）。午休、闭市、周末及节假日无周期性或补发的新 `quote`。交易日北京时间 15:05（含）至 17:00（不含）的收盘观察批允许发布，也可发 `dataset=quotes`、`data_status=stale` 的状态通知，该通知独立去重，不以 `publish_quote` 的返回值为门。合法历史事件沿原规则续传，续传点超出 10 分钟窗口或未知时，客户端收到 `reset` 后经 REST 全量重读。③ 到达交易日北京时间 17:10 本身不触发自动 `quote` 终值帧（SSE 不负责 17:10 终值帧，终值以 REST 为准）；仓库内未找到专为该时点发布行情终值帧的定时任务（调度全量未验证）。
 
 研究候选（v0.2.9 T-A11，§7.7A）没有 SSE 事件。
+
+### 行情时点的发布与接收截止
+
+- 服务端发布和读口采用零容差，含截止等号。日线当前批 A1 要求 `fetched_at ≤ 发布钟`（`daily_bars_consumer.py:_publish_routine_close`），SSE 新发布的项级 `t` 不晚于发布钟（`realtime_publish.py:build_quote_data`），已提交实时批的 SQL 取行同时要求 `ts <= at` 和 `fetched_at <= at`（同文件 `publish_committed_batch`）。HTTP 实时读口 `quotes_read.py:_realtime_snapshots` 要求 `ts`、`fetched_at` 均不晚于查询 `as_of`。HTTP 正式日线读口 `quotes_read.py:_daily_closes` 要求 `fetched_at` 不晚于查询 `as_of`，并用 `daily_finality.py:final_daily_bar_clause` 要求其不早于行自身交易日北京时间 17:10。
+- 客户端 SSE 按接收钟加 5 分钟校验时点，含等号。出处为 `src/frontend/src/app/streamEventTime.ts:isTrustedEventTime`（`maxFutureMs = 5 * 60 * 1000`）与 `streamEvents.ts:applyStreamEvent`（默认接收钟为 `Date.now()`），随 #835 合入。5 分钟的取值依据及部署时钟差均未验证。前端正则的小数位数不限，7 位小数可通过，与服务端字符串入项的 1–6 位上限不对称，收紧待前端另单。HTTP 前端目前尚无等价入站校验。
 
 ---
 
