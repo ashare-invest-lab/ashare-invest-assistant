@@ -17,7 +17,7 @@ import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, T
 import { isResumeId, isStreamReset, isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { carryStreamEvidence } from '../lib/individualQuote';
-import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
+import { isQuoteDecimal } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -231,12 +231,12 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          // 个股证据绑定时点原串，聚合同瞬时等值的报价组由 updateQuoteRows 保留。
-          const replay = old.t === patch.t && quoteDecimalsEqual(old, patch);
+          // 有编号的等值重放沿用原报价组；无编号投影仍按时点原串匹配证据。
+          const replay = (e.id !== null || old.t === patch.t) && sameQuote(old, patch);
           // 只有传输入口持有续传序列，无号帧不能作为同刻更正。
           if (revisions && e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
           accepted.add(code);
-          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: patch.t };
+          const next = { ...old, ...(replay ? { name: patch.name } : patch), data_as_of: replay ? old.t : patch.t };
           const removed = !replay && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
           if (!replay) {
             delete next.closing_snapshot_at;
@@ -247,7 +247,7 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
             }
           }
           carryStreamEvidence(qc, code, removed);
-          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, patch.t, freshness) : next;
+          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, next.t, freshness) : next;
         });
       }
       if (id !== null && revisions) {
