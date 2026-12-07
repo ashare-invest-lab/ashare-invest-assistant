@@ -429,7 +429,6 @@ def quote_cache(pg_url, monkeypatch):
             admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-F1")
 @pytest.mark.parametrize("stale_threshold_s", [8000, 10**9])
 def test_confirmed_same_day_close_replaces_expired_intraday_quote(
     quote_cache, stale_threshold_s
