@@ -4,7 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from 'react-router';
 import { ApiError } from '../../api/client';
 import { ENUMS } from '../../api/enums';
-import { CODE_RE, useBarsOf, useBarsWindow, useQuote, useSecurityProfile } from '../../api/marketQueries';
+import { CODE_RE, mk, useBarsOf, useBarsWindow, useQuote, useSecurityProfile } from '../../api/marketQueries';
 import type { SecurityProfile } from '../../api/marketTypes';
 import { useHorizonAssessment } from '../../api/queries';
 import type { Bar, BarsResponse, QuoteItem } from '../../api/types';
@@ -13,6 +13,7 @@ import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { CAP_KIND_TEXT, HORIZON_DATA_MISSING, capExplanation, horizonDataMissing, noSuitableForLackOfData } from '../../i18n/horizonCaps';
 import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, SECURITY_RISK_FLAG, SECURITY_RISK_FLAG_TIP, SECURITY_TYPE } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
+import { closeEvidenceCleared, hasLicenceGap, stockClientKey } from '../../lib/individualQuote';
 import { quoteCloseTag } from '../../lib/quoteDisplay';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { PriceChartPanel } from './PriceChartPanel';
@@ -32,7 +33,7 @@ export function StockPage() {
       // 连同档案缓存标为过期，重挂载后重新读取本证券的数据。
       void client.invalidateQueries({ predicate: (q) => q.queryKey[1] === code.trim().toUpperCase() });
     }}>
-      <StockPageContent />
+      <StockPageContent key={stockClientKey(client)} />
     </StockErrorBoundary>
   );
 }
@@ -140,10 +141,14 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   // 评审 T-F22a m12：日 K 还没有当日 bar 时，用 1m 响应的 pre_close 作昨收（与分时图共用缓存）
   const intraday = useBarsOf(code, '1m', 240);
   const q = quote.data;
-  const licenceUnavailable = q?.data_status === 'unavailable'
-    && (q.gaps ?? []).some((gap) => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable');
-  const displayQuote = licenceUnavailable ? null : q;
-  const closeTag = quoteCloseTag(displayQuote?.data_status, displayQuote?.t, displayQuote?.data_as_of);
+  const displayQuote = hasLicenceGap(q) ? null : q;
+  const client = useQueryClient();
+  const query = client.getQueryCache().find({ queryKey: mk.quote(code), exact: true });
+  const cleared = closeEvidenceCleared(client, query);
+  // 个股 HTTP 仅公开盘后快照证据。未匹配时保留 K5 的 15:00 回退规则。
+  const canLabelClose = !cleared && displayQuote?.price != null && displayQuote.price !== ''
+    && displayQuote.closing_snapshot_at !== displayQuote.t;
+  const closeTag = canLabelClose ? quoteCloseTag(displayQuote.data_status, displayQuote.t, displayQuote.data_as_of) : null;
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
   // v0.2.7：停牌不是上市状态，用 suspended 表示
   const suspended = profile.suspended === true;
@@ -153,8 +158,8 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const pd = profile.type === 'etf' ? 3 : 2;
   // 沿用服务端过期行情的量额说明。前端计龄过期时，仅有收盘标签才提示收盘回退。
   const staleByAge = displayQuote && 'quoteStaleByAge' in displayQuote && displayQuote.quoteStaleByAge === true;
-  const turnoverHint = displayQuote?.data_status === 'stale' && (!staleByAge || closeTag !== null)
-    && displayQuote.price != null && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
+  const turnoverHint = canLabelClose && displayQuote.data_status === 'stale' && (!staleByAge || closeTag !== null)
+    && displayQuote.t && displayQuote.volume == null && displayQuote.amount == null
     ? '收盘价回退，无成交量/额' : '暂无数据';
   const stats: [string, React.ReactNode, string?][] = [
     ['今开', tb ? <span className={pctClass(preClose ? Number(tb.open) - Number(preClose) : 0)}>{fmtPrice(tb.open, profile.type)}</span> : '—'],
@@ -189,10 +194,10 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
           {!closeTag && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
-          <DataStatusTag status={q.data_status} asOf={q.data_as_of} gaps={q.gaps} />
+          <DataStatusTag status={q.data_status} asOf={displayQuote?.data_as_of} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}
-      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={q.data_as_of} testId="quote-gap-note" /> : null}
+      {q ? <GapNote status={q.data_status} gaps={q.gaps} asOf={displayQuote?.data_as_of} testId="quote-gap-note" /> : null}
       <div className="sh-stats">
         {stats.map(([k, v, hint]) => (
           <div key={k}>
