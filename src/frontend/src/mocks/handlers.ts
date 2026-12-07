@@ -246,7 +246,21 @@ const routeHandlers = [
     if (codes.length > 200) return validation('codes', 'codes 最多 200 个');
     // ETF 只在明确请求时返回（示例自选里没有 ETF）
     const items = codes.length ? [...QUOTES, ...ETF_QUOTES].filter((q) => codes.includes(q.security_code)) : QUOTES;
-    return jsonWithEtag(request, { items: items.map((q) => degrade(q, `quote.${q.security_code}`)) });
+    const quotes: typeof QUOTES = licenceOut()
+      ? items.map(({ security_code, name }) => ({
+        security_code,
+        name,
+        price: null,
+        change_pct: null,
+        volume: null,
+        amount: null,
+        t: null,
+        data_as_of: null,
+        data_status: 'unavailable',
+        gaps: [{ key: 'quotes', reason: 'data_licence_unavailable', message: '你的数据证书不可用（示例）' }],
+      }))
+      : items.map((q) => degrade(q, `quote.${q.security_code}`));
+    return jsonWithEtag(request, { items: quotes });
   }),
   http.get(`${API}/securities/:code/bars`, async ({ params, request }) => {
     await lag();
