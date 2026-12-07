@@ -239,6 +239,8 @@ tests:
   - {"file": "tests/backend/unit/test_tb201_reviews.py", "group": "parallel", "keywords": ["pure metrics", "synthetic request validation", "no real DB/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1207_surrogate_400.py", "group": "parallel", "keywords": ["纯 TestClient", "假 Engine / Redis", "无真库"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1207_surrogate_400_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "未设置或连不上则 skip", "不起容器"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t_m1207_idem_input_all.py", "group": "parallel", "keywords": ["纯 TestClient", "假 Engine / Redis", "无真库"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t_m1207_idem_input_all_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "未设置或连不上则 skip", "不起容器"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb204_reviews_followup.py", "group": "parallel", "keywords": ["synthetic rows and fake connection", "no real DB/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt99_market_clock_fixed.py", "group": "serial_pg", "keywords": ["conn->pg_url", "market.trading_calendar on isolated PG; per-case truncate and rollback", "fixed aware instants and repository market_rules"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt99b_rc1_load_clock_fixed.py", "group": "serial_pg", "keywords": ["pg_url 隔离 PG / 每例事务回滚", "固定时刻 rc1.load / 冻结墙钟", "合成行情 / 无外网"], "unverified": false}
