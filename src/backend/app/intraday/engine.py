@@ -9,6 +9,7 @@ import copy
 import datetime as dt
 import hashlib
 import uuid
+from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -466,7 +467,9 @@ def compute(settings: Settings, message: Updated) -> list[uuid.UUID]:
     return events
 
 
-def matching(conn: Connection, event: Row[Any], holder: Row[Any, Any, Any]) -> list[Row[Any]]:
+def matching(
+    conn: Connection, event: Row[Any], holder: Row[Any, Any, Any], active: Sequence[Row[Any]]
+) -> list[Row[Any]]:
     src = conn.execute(
         select(data_snapshots).where(
             data_snapshots.c.id == event.input_snapshot_id,
@@ -480,14 +483,7 @@ def matching(conn: Connection, event: Row[Any], holder: Row[Any, Any, Any]) -> l
     if src is None or ver is None or not runnable(ver.lifecycle, holder.role):
         return []
     result = []
-    for inst in conn.execute(
-        select(strategy_instances)
-        .where(
-            strategy_instances.c.user_id == holder.user_id, strategy_instances.c.status == "active"
-        )
-        .order_by(strategy_instances.c.created_at, strategy_instances.c.id)
-        .with_for_update()
-    ):
+    for inst in active:
         if (
             inst.derived_strategy_version_id or inst.strategy_version_id
         ) != event.strategy_version_id:
@@ -496,7 +492,9 @@ def matching(conn: Connection, event: Row[Any], holder: Row[Any, Any, Any]) -> l
             continue
         if inst.scope == "security" and inst.security_code != event.security_code:
             continue
-        if src.items.get("account_id") != (str(inst.account_id) if inst.account_id else None):
+        if src._mapping["items"].get("account_id") != (
+            str(inst.account_id) if inst.account_id else None
+        ):
             continue
         if (
             inst.account_id
@@ -526,13 +524,29 @@ def primary_instance(
     return next((i for i in instances if i.id in candidates), instances[0] if instances else None)
 
 
-def _prior_ids(rows: list[Any] | None, field: str) -> set[uuid.UUID]:
+def _bindings(rows: Sequence[Row[Any]]) -> dict[uuid.UUID, tuple[Any, ...]]:
+    return {
+        row.id: (
+            row.account_id,
+            row.derived_strategy_version_id or row.strategy_version_id,
+            row.scope,
+            row.security_code,
+        )
+        for row in rows
+    }
+
+
+def _prior_ids(items: object, field: str) -> set[uuid.UUID]:
     # Discovery only. Validate carried conclusions when the event actually produces rows.
-    result = set()
-    for raw in rows or []:
-        if isinstance(raw, dict) and raw.get(field) is not None:
+    payload = items.get("input") if isinstance(items, dict) else None
+    rows = payload.get("conclusions") if isinstance(payload, dict) else None
+    result: set[uuid.UUID] = set()
+    if not isinstance(rows, list):
+        return result
+    for raw in rows:
+        if isinstance(raw, dict) and isinstance(raw.get(field), str):
             try:
-                result.add(uuid.UUID(str(raw[field])))
+                result.add(uuid.UUID(raw[field]))
             except ValueError:
                 continue
     return result
@@ -567,7 +581,7 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 )
             ).first():
                 return 0
-            prior = conn.execute(
+            prior_query = (
                 select(data_snapshots.c.id, data_snapshots.c["items"])
                 .join(suggestions, suggestions.c.snapshot_id == data_snapshots.c.id)
                 .join(
@@ -583,32 +597,39 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 )
                 .order_by(suggestions.c.created_at.desc(), suggestions.c.id.desc())
                 .limit(1)
-            ).first()
-            prior_rows = (
-                (prior._mapping["items"] if prior else {}).get("input", {}).get("conclusions", [])
             )
-            scoped = (
-                conn.execute(
-                    select(strategy_instances.c.id).where(
-                        strategy_instances.c.user_id == holder.user_id,
-                        strategy_instances.c.status == "active",
-                    )
+            active_query = (
+                select(strategy_instances)
+                .where(
+                    strategy_instances.c.user_id == holder.user_id,
+                    strategy_instances.c.status == "active",
                 )
-                .scalars()
-                .all()
+                .order_by(strategy_instances.c.created_at, strategy_instances.c.id)
             )
-            prelock(
-                conn,
-                holder.user_id,
-                [event.security_code],
-                {*scoped, *_prior_ids(prior_rows, "instance_id")},
-                versions=[
-                    event.strategy_version_id,
-                    *_prior_ids(prior_rows, "strategy_version_id"),
-                ],
-                archive=True,
-            )
-            instances = matching(conn, event, holder)
+            while True:
+                with conn.begin_nested() as attempt:
+                    prior = conn.execute(prior_query).first()
+                    prior_items = prior._mapping["items"] if prior else {}
+                    discovered = _bindings(conn.execute(active_query).all())
+                    locked: set[uuid.UUID] = set()
+                    prelock(
+                        conn,
+                        holder.user_id,
+                        [event.security_code],
+                        discovered.keys() | _prior_ids(prior_items, "instance_id"),
+                        versions={
+                            event.strategy_version_id,
+                            *_prior_ids(prior_items, "strategy_version_id"),
+                        },
+                        archive=True,
+                        locked_instance_ids=locked,
+                    )
+                    active = conn.execute(active_query).all()
+                    if _bindings(active) == discovered and discovered.keys() <= locked:
+                        break
+                    attempt.rollback()
+            # These rows were active at recheck and remain locked until the outer commit.
+            instances = matching(conn, event, holder, active)
             rows = []
             policy = conn.execute(
                 select(engine_policies).where(engine_policies.c.id == event.engine_policy_id)
@@ -670,6 +691,9 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             if not rows:
                 return 0
             # Preserve frozen unaffected conclusions, not a current-state recomputation.
+            prior_rows = prior_items.get("input", {}).get("conclusions", [])
+            if not isinstance(prior_rows, list):
+                raise ValueError("invalid_carried_conclusions")
             affected = {row.instance_id for row in rows}
             carried = [
                 Conclusion.model_validate(raw)

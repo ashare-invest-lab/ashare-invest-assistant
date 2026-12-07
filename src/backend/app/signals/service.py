@@ -127,7 +127,9 @@ def _draft_ids(raw: object) -> list[uuid.UUID]:
 
 def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
     history = conn.execute(
-        select(events.c.id, events.c.at, events.c.detail).where(
+        select(
+            events.c.id, events.c.at, events.c.detail, events.c.from_state, events.c.to_state
+        ).where(
             events.c.signal_id == row.id,
             or_(
                 and_(
@@ -139,8 +141,21 @@ def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
             ),
         )
     ).all()
-    consumed = {key for e in history for key in e.detail.get("interruption_ids", [])}
-    return [e for e in history if "pending_draft_ids" in e.detail and str(e.id) not in consumed]
+    consumed = {
+        key
+        for e in history
+        if isinstance(e.detail, dict)
+        for key in _draft_ids(e.detail.get("interruption_ids"))
+    }
+    return [
+        e
+        for e in history
+        if e.from_state == "drafted"
+        and e.to_state == "blocked"
+        and isinstance(e.detail, dict)
+        and "pending_draft_ids" in e.detail
+        and e.id not in consumed
+    ]
 
 
 def transition(

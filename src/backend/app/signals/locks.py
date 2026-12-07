@@ -103,8 +103,9 @@ def prelock(
     versions: Iterable[uuid.UUID] = (),
     archive: bool = False,
     draft_ids: Collection[uuid.UUID] = (),
+    locked_instance_ids: set[uuid.UUID] | None = None,
 ) -> set[str]:
-    """Lock the owner scope and report the security rows actually held."""
+    """Return locked security codes and optionally collect the instance PKs locked here."""
     lock_rows(conn, users, select(users).where(users.c.id == owner))
     locked_securities = lock_rows(
         conn, securities, select(securities).where(securities.c.code.in_(codes))
@@ -112,7 +113,11 @@ def prelock(
     instance_query = select(strategy_instances).where(
         strategy_instances.c.user_id == owner, strategy_instances.c.id.in_(set(instances))
     )
-    lock_rows(conn, strategy_instances, instance_query)
+    locked = lock_rows(conn, strategy_instances, instance_query)
+    if locked_instance_ids is not None:
+        actual_ids = {row.id for row in locked}
+        locked_instance_ids.update(actual_ids)
+        instance_query = instance_query.where(strategy_instances.c.id.in_(actual_ids))
     bindings = conn.execute(instance_query).all()
     lock_rows(
         conn,

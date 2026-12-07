@@ -45,7 +45,7 @@ from app.suggestions.risk import RiskContext, apply_risk
 from app.tracking import engine as tracking_engine
 from app.tracking import service as tracking_service
 from fastapi.testclient import TestClient
-from sqlalchemy import Insert, Select, Update, and_, case, select
+from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, select
 from sqlalchemy.sql.elements import TextClause
 
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
@@ -337,6 +337,53 @@ def test_rv03_reviews_freeze_actual_metrics_and_tracking_is_separate(
     assert review_rows.conn.tracking_reads == 1
 
 
+def _rv04_schedule_read(
+    statement: Select[Any],
+    at: dt.datetime,
+    candidate: SimpleNamespace | None,
+    reasons: list[SimpleNamespace],
+    *,
+    extra: uuid.UUID | None = None,
+) -> _Result | None:
+    r, s, u = non_executable_reasons.c, candidate_signals.c, user_restrictions.c
+    if statement.compare(select(func.clock_timestamp(type_=DateTime(timezone=True)))):
+        return _Result(at)
+    if statement.compare(
+        select(u.id).where(u.user_id == OWNER, u.removed_at.is_(None)).order_by(u.id)
+    ):
+        return _Result()
+    scope = (r.user_id == OWNER) & (r.status == "active")
+    if extra is not None:
+        scope |= (r.user_id == OWNER) & (r.id == extra)
+    selected = [
+        row
+        for row in reasons
+        if row.user_id == OWNER and (row.status == "active" or row.id == extra)
+    ]
+    ids = {row.signal_id for row in selected}
+    if statement.compare(select(r.signal_id).where(scope)):
+        return _Result(*(SimpleNamespace(signal_id=row.signal_id) for row in selected))
+    if statement.compare(
+        select(candidate_signals)
+        .where(s.user_id == OWNER, s.id.in_(ids))
+        .order_by(s.id, s.created_at)
+        .with_for_update()
+    ):
+        return (
+            _Result(candidate)
+            if candidate and candidate.user_id == OWNER and candidate.id in ids
+            else _Result()
+        )
+    if statement.compare(
+        select(non_executable_reasons)
+        .where(scope, r.signal_id.in_(ids))
+        .order_by(r.id)
+        .with_for_update()
+    ):
+        return _Result(*selected)
+    return None
+
+
 @pytest.fixture
 def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """保存真实候选写入器生成的快照、候选及原因行。"""
@@ -373,6 +420,11 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                 return _Result()
         if not isinstance(statement, Select):
             return None
+        result = _rv04_schedule_read(statement, at, rows.candidate, rows.reasons)
+        if result is not None:
+            return result
+        if len(statement.get_final_froms()) != 1:
+            return None
         (table,) = statement.get_final_froms()
         columns = tuple(statement.selected_columns.keys())
         if table is securities:
@@ -404,36 +456,103 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
         if cooling is not None and tuple(cooling.c.keys()) == (
             "id", "cooling_reason_id", "cooling_until"
         ):
-            from app.api.v1.candidate_signals import _current_cooling
-
-            params = cooling.element.compile().params.values()
-            at = next((v for v in params if isinstance(v, dt.datetime)), None)
-            if at is None or not cooling.compare(_current_cooling(OWNER, at)):
+            if not cooling.compare(signal_service.legacy_cooling(OWNER, at)):
                 return None
             query = statement.order_by(None).limit(None)
             s, r = candidate_signals, non_executable_reasons
-            owned = select(s, cooling.c.cooling_reason_id).outerjoin(
-                cooling, cooling.c.id == s.c.id
-            ).where(s.c.user_id == OWNER)
+            effective = case(
+                (
+                    and_(
+                        s.c.state.not_in(signal_service.TERMINAL),
+                        s.c.valid_until <= func.statement_timestamp(),
+                    ),
+                    "expired",
+                ),
+                (cooling.c.id.is_not(None), "blocked"),
+                else_=s.c.state,
+            )
+            owned = (
+                select(s, effective.label("effective_state"))
+                .outerjoin(cooling, cooling.c.id == s.c.id)
+                .where(s.c.user_id == OWNER)
+            )
             if query.compare(owned):
-                return _Result(rows.candidate) if rows.candidate else _Result()
+                row = rows.candidate
+                if row is None or row.user_id != OWNER:
+                    return _Result()
+                expired = (
+                    row.state not in signal_service.TERMINAL
+                    and row.valid_until is not None
+                    and row.valid_until <= at
+                )
+                return _Result(
+                    SimpleNamespace(
+                        **vars(row), effective_state="expired" if expired else row.state
+                    )
+                )
             current = case((cooling.c.id.is_not(None), "active"), else_=r.c.status)
-            active = select(r, securities.c.name, s.c.security_code,
-                            cooling.c.cooling_reason_id, cooling.c.cooling_until).select_from(
-                r.join(s, and_(s.c.id == r.c.signal_id, s.c.user_id == r.c.user_id))
-                .outerjoin(securities, securities.c.code == s.c.security_code)
-                .outerjoin(cooling, cooling.c.cooling_reason_id == r.c.id)
-            ).where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
+            active = (
+                select(
+                    r,
+                    securities.c.name,
+                    s.c.security_code,
+                    cooling.c.cooling_reason_id,
+                    cooling.c.cooling_until,
+                )
+                .select_from(
+                    r.join(s, and_(s.c.id == r.c.signal_id, s.c.user_id == r.c.user_id))
+                    .outerjoin(securities, securities.c.code == s.c.security_code)
+                    .outerjoin(cooling, cooling.c.cooling_reason_id == r.c.id)
+                )
+                .where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
+            )
             if query.compare(active):
-                return _Result(*(row for row in rows.reasons if row.status == "active"))
+                return _Result(
+                    *(
+                        row
+                        for row in rows.reasons
+                        if row.user_id == OWNER
+                        and row.status == "active"
+                        and rows.candidate
+                        and row.signal_id == rows.candidate.id
+                    )
+                )
             return None
+        params = statement.compile().params
         if table is candidate_signals:
-            return _Result(rows.candidate) if rows.candidate and columns != ("id",) else _Result()
-        if table is non_executable_reasons or getattr(table, "right", None) is securities:
-            params = statement.compile().params
-            reasons = [row for row in rows.reasons if row.id == params.get("id_1", row.id)]
-            return _Result(*(row.id if columns == ("id",) else row for row in reasons))
-        if table in (risk_control_settings, user_profiles, user_restrictions, plan_drafts):
+            c = candidate_signals.c
+            previous = select(c.created_at).where(
+                c.user_id == OWNER, c.security_code == CODE,
+                c.strategy_version_id == VERSION, c.created_at <= at,
+            ).order_by(c.created_at.desc(), c.id.desc()).limit(1)
+            duplicate = select(c.id).where(
+                c.user_id == OWNER, c.instance_id == INSTANCE, c.cooldown_key == params.get("cooldown_key_1"),
+            )
+            opposites = select(candidate_signals).where(
+                c.user_id == OWNER, c.security_code == CODE, c.instance_id != INSTANCE,
+                c.state.in_(["open", "blocked", "released", "drafted"]),
+                c.proposed_action.in_(["reduce", "sell"]),
+            ).order_by(c.id, c.created_at).with_for_update()
+            if statement.compare(previous) or statement.compare(opposites):
+                return _Result()
+            if "cooldown_key_1" in params and statement.compare(duplicate):
+                return _Result()
+        if (
+            table is user_restrictions
+            and columns == ("kind", "until")
+            and params.get("user_id_1") == OWNER
+        ):
+            return _Result()
+        if table is non_executable_reasons and columns == ("id",) and "id_1" in params:
+            identifier = params["id_1"]
+            if statement.compare(select(table.c.id).where(table.c.id == identifier)):
+                return _Result(*(row.id for row in rows.reasons if row.id == identifier))
+        if table is non_executable_reasons and rows.candidate:
+            sid = rows.candidate.id
+            r = non_executable_reasons.c
+            if statement.compare(select(r.id).where(r.signal_id == sid, r.user_id == OWNER).order_by(r.id)):
+                return _Result(*(row.id for row in rows.reasons if row.signal_id == sid and row.user_id == OWNER))
+        if table in (risk_control_settings, user_profiles, plan_drafts):
             return _Result()
         if getattr(table, "left", None) in (suggestions, broker_position_snapshots, action_plans):
             return _Result()
@@ -549,17 +668,50 @@ def test_rv04_rc6_gaps_and_candidate_reasons(
     assert reason["release_condition"]["expr"] == "required_fields_non_null"
     assert reason["evidence"] == candidate["evidence"]
 
+    from app.api.v1.candidate_signals import _signal_query, reason_query
+
+    r, u = non_executable_reasons.c, user_restrictions.c
+    cooling = signal_service.legacy_cooling(OWNER, at)
+    for unexpected in (
+        select(func.now()),
+        select(u.id).where(u.user_id == VERSION, u.removed_at.is_(None)).order_by(u.id),
+        select(u.id).where(u.user_id == OWNER).order_by(u.id),
+        select(r.signal_id).where(r.user_id == VERSION, r.status == "active"),
+        select(r.signal_id).where(r.user_id == OWNER, r.status == "released"),
+        _signal_query(VERSION, cooling),
+        _signal_query(OWNER, cooling).where(candidate_signals.c.state == "released"),
+        reason_query(OWNER, cooling).where(r.status == "released"),
+    ):
+        with pytest.raises(AssertionError, match="unexpected synthetic SQL"):
+            conn.execute(unexpected)
+
 
 def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn) -> None:
     def execute(statement: Any) -> _Result | None:
         if isinstance(statement, TextClause) and "pg_advisory_xact_lock" in statement.text:
             return _Result()
         if isinstance(statement, Select):
-            (table,) = statement.get_final_froms()
-            if table is non_executable_reasons:
-                return _Result(SimpleNamespace(machine_checkable=True, signal_id=SIGNAL, release_condition={"kind": "user_action"}))
-            if table is candidate_signals:
-                return _Result(SimpleNamespace(state="open", id=SIGNAL))
+            reason = SimpleNamespace(
+                id=REASON,
+                user_id=OWNER,
+                machine_checkable=True,
+                signal_id=SIGNAL,
+                status="active",
+                code="KEY_DATA_MISSING",
+                release_condition={"kind": "user_action"},
+            )
+            signal = SimpleNamespace(user_id=OWNER, state="open", id=SIGNAL)
+            for table, identifier, row in (
+                (non_executable_reasons, REASON, reason),
+                (candidate_signals, SIGNAL, signal),
+            ):
+                if statement.compare(
+                    select(table)
+                    .where(table.c.id == identifier, table.c.user_id == OWNER)
+                    .with_for_update()
+                ):
+                    return _Result(row)
+            return _rv04_schedule_read(statement, CUTOFF, signal, [reason], extra=REASON)
         return None
 
     conn.handlers.append(execute)
