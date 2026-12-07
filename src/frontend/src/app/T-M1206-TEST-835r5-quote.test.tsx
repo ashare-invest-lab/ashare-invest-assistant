@@ -106,20 +106,28 @@ describe('r5 SSE 个股分支与聚合 sameQuote', () => {
     ['成交额', { amount: '200.01' }],
     ['时点', { t: newer }],
     ['同毫秒的 Z 时点原串', { t: utc }],
-    ['等值但拒配的科学计数串', { price: '1.01e1' }],
-    ['入帧守卫接受的 1e0', { price: '1e0' }],
-  ] as const)('只变%s时两个证据键均删除，volume 与 gaps 留存', (_label, patch) => {
+  ] as const)('只变%s时两个证据键均删除，volume 留存，仅旧待终值缺口被清（F4）', (_label, patch) => {
     const client = new QueryClient();
     const original = individual();
     client.setQueryData(quoteKey, original);
     stream(client)(patch);
     expect(client.getQueryData(quoteKey)).toEqual({
-      ...individual({ ...sameValue, ...patch }), name: '虚构证券新名', data_as_of: 't' in patch ? patch.t : t,
+      ...individual({ ...sameValue, ...patch }), gaps: [], name: '虚构证券新名', data_as_of: 't' in patch ? patch.t : t,
     });
     const result = client.getQueryData<EvidencedItem>(quoteKey)!;
     expect(Object.hasOwn(result, 'closing_snapshot_at')).toBe(false);
     expect(Object.hasOwn(result, 'formal_close_at')).toBe(false);
-    expect(result.gaps).toBe(original.gaps);
+  });
+
+  it.each([
+    ['等值但拒配的科学计数串', { price: '1.01e1' }],
+    ['入帧守卫原先接受的 1e0', { price: '1e0' }],
+  ] as const)('%s：F4 起整项丢弃，缓存原样不变', (_label, patch) => {
+    const client = new QueryClient();
+    const original = individual();
+    client.setQueryData(quoteKey, original);
+    stream(client)(patch);
+    expect(client.getQueryData(quoteKey)).toBe(original);
   });
 
   it('未开缓存、个股 null、空聚合和未命中行均不建新项', () => {
@@ -219,11 +227,11 @@ describe('r5 个股条件 304', () => {
     expect(client.getQueryData(quoteKey)).toEqual(afterSse);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(replace ? initial : afterSse);
+    if (replace) expect(client.getQueryData(quoteKey)).toEqual(initial);
+    else expect(client.getQueryData(quoteKey)).toStrictEqual(afterSse);
   };
 
-  // reason: T-M1206-835-F5
-  it.fails.each([
+  it.each([
     { cache: true, http: false, replace: false },
     { cache: true, http: true, replace: false },
     { cache: false, http: false, replace: false },
@@ -232,18 +240,17 @@ describe('r5 个股条件 304', () => {
     { cache: false, http: true, replace: true },
   ])(title, checkConditionalQuote);
 
-  // reason: T-M1206-835-F5
-  it.fails('同 t 真变价已实际清证，迟到 304 不得恢复旧价及收盘证据', async () => {
+  it('同 t 真变价已实际清证，迟到 304 不得恢复旧价及收盘证据', async () => {
     const client = new QueryClient();
     const initial = individual();
     const checkRequests = conditional('quotes', { items: [initial] });
     const view = renderHook(() => useQuote(code), { wrapper: wrapper(client) });
     await waitFor(() => expect(view.result.current.isSuccess).toBe(true));
     act(() => stream(client)({ price: '10.11' }));
-    const expected = { ...individual({ ...sameValue, price: '10.11' }), name: '虚构证券新名', data_as_of: t };
+    const expected = { ...individual({ ...sameValue, price: '10.11' }), gaps: [], name: '虚构证券新名', data_as_of: t };
     expect.soft(client.getQueryData(quoteKey)).toEqual(expected);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(expected);
+    expect(client.getQueryData(quoteKey)).toStrictEqual(expected);
   });
 });

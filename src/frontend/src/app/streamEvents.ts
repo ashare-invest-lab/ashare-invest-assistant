@@ -12,7 +12,8 @@ import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query'
 import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
-import { quoteDecimalsEqual } from '../lib/quoteDecimal';
+import { carryStreamEvidence } from '../lib/individualQuote';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, isValidStaleThreshold, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { refreshDueTerminalSessions } from '../lib/terminalSessionCheck';
 
@@ -44,6 +45,11 @@ const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
+function hasCachedLicenceGap(item: QuoteItem): boolean {
+  return Array.isArray(item.gaps) && item.gaps.some((gap) =>
+    isRecord(gap) && own(gap, 'reason') && gap.reason === 'data_licence_unavailable');
+}
+
 type CachedQuoteItem = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
@@ -52,7 +58,7 @@ function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
   if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
   const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  if (!isTrustedEventTime(t, nowMs)) return null;
+  if (![price, change_pct, amount].every(isQuoteDecimal) || !isTrustedEventTime(t, nowMs)) return null;
   return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 
@@ -139,8 +145,9 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
       const freshness = individualQuoteFreshness(qc);
       if (!freshness) return;
       qc.setQueriesData<QuoteItem | null>({ queryKey: ['quotes'] }, (old) => {
-        if (!old) return undefined;
+        if (!old || hasCachedLicenceGap(old)) return undefined;
         const next = withQuoteFreshness(old, old.t, freshness);
+        if (next !== old) carryStreamEvidence(qc, old.security_code, false);
         return next === old ? undefined : next;
       });
       return;
@@ -169,11 +176,17 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
           const sameQuote = old.t === patch.t && quoteDecimalsEqual(old, patch);
           const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
+          const removed = !sameQuote && (Object.hasOwn(old, 'closing_snapshot_at') || Object.hasOwn(old, 'formal_close_at'));
           if (!sameQuote) {
             delete next.closing_snapshot_at;
             delete next.formal_close_at;
+            const { gaps } = next;
+            if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
+              next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
+            }
           }
-          return freshness ? withQuoteFreshness(next, patch.t, freshness) : next;
+          carryStreamEvidence(qc, code, removed);
+          return freshness && !hasCachedLicenceGap(old) ? withQuoteFreshness(next, patch.t, freshness) : next;
         });
       }
       return;
