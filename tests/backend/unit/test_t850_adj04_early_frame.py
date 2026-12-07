@@ -194,7 +194,8 @@ def test_early_notification_reread_stays_intraday_then_final(
 
     early = settled(world, EARLY.isoformat(), settled_at=EARLY)
     consumer._publish_routine_close(engine, cast(Redis, sse), early, EARLY)
-    assert frames(sse) == [status_frame("fresh", EARLY)]
+    assert frames(sse) == [status_frame("partial", EARLY)]
+    sse.set.assert_not_called()
     write_close(engine, FIRST, FINAL, 21)
     app = FastAPI()
     app.include_router(quotes.router)
