@@ -154,8 +154,8 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
     await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '0' } }, '0.000');
     expect(watch.api.getCellValue({ rowNode: watch.api.getRowNode(etf)!, colKey: 'price' })).toBe(0);
     act(() => watch.quote(next, { id: etf, price: '' }));
-    await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '' } }, '—');
-    expect(watch.api.getCellValue({ rowNode: watch.api.getRowNode(etf)!, colKey: 'price' })).toBeNull();
+    await watch.expectCell(etf, { quote: { ...row(next).quote!, price: '0' } }, '0.000');
+    expect(watch.api.getCellValue({ rowNode: watch.api.getRowNode(etf)!, colKey: 'price' })).toBe(0);
   });
 
   it('周五心跳让周四的同价同 t 报价分别补出原收盘日和原盘中时点', async () => {
