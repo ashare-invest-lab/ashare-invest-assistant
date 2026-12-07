@@ -227,11 +227,11 @@ describe('r5 个股条件 304', () => {
     expect(client.getQueryData(quoteKey)).toEqual(afterSse);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(replace ? initial : afterSse);
+    if (replace) expect(client.getQueryData(quoteKey)).toEqual(initial);
+    else expect(client.getQueryData(quoteKey)).toStrictEqual(afterSse);
   };
 
-  // reason: T-M1206-835-F5
-  it.fails.each([
+  it.each([
     { cache: true, http: false, replace: false },
     { cache: true, http: true, replace: false },
     { cache: false, http: false, replace: false },
@@ -240,8 +240,7 @@ describe('r5 个股条件 304', () => {
     { cache: false, http: true, replace: true },
   ])(title, checkConditionalQuote);
 
-  // reason: T-M1206-835-F5
-  it.fails('同 t 真变价已实际清证，迟到 304 不得恢复旧价及收盘证据', async () => {
+  it('同 t 真变价已实际清证，迟到 304 不得恢复旧价及收盘证据', async () => {
     const client = new QueryClient();
     const initial = individual();
     const checkRequests = conditional('quotes', { items: [initial] });
@@ -252,6 +251,6 @@ describe('r5 个股条件 304', () => {
     expect.soft(client.getQueryData(quoteKey)).toEqual(expected);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
-    expect(client.getQueryData(quoteKey)).toEqual(expected);
+    expect(client.getQueryData(quoteKey)).toStrictEqual(expected);
   });
 });

@@ -481,6 +481,8 @@ export interface QuoteItem extends DataStatusBlock {
   amount: Decimal | null;
   /** 日线回退时为收盘日 15:00+08:00；data_as_of 为采集时点。 */
   t: DateTime | null;
+  /** 已核实的盘后快照时点，按原串与本项 t 对照。 */
+  closing_snapshot_at?: DateTime;
 }
 export interface BarsResponse extends DataStatusBlock {
   security_code: string;
