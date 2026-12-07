@@ -220,12 +220,18 @@ it.each([
   }
 });
 
+const quoteWithoutSource = {
+  data_status: 'unavailable', price: null, change_pct: null, volume: null, amount: null,
+  t: null, data_as_of: null,
+  gaps: [{ key: 'quotes', reason: 'no_source', message: '本人行情缓存尚无可用读取源' }],
+} satisfies Partial<QuoteItem>;
+
 it.each([
-  { data_status: 'unavailable', price: null, change_pct: null, t: null, data_as_of: null },
-  { data_status: 'unavailable' },
-  { data_status: 'fresh' },
-  { t: null },
-] satisfies Partial<QuoteItem>[])('非 stale 或无收盘日时不显示标签：%j', async (overrides) => {
+  ['F1 持证缺行情', quoteWithoutSource],
+  ['unavailable', { data_status: 'unavailable' }],
+  ['fresh', { data_status: 'fresh' }],
+  ['F2 无行情时点的完整空态', quoteWithoutSource],
+] satisfies [string, Partial<QuoteItem>][])('非 stale 或无收盘日时不显示标签：%s', async (_case, overrides) => {
   await renderQuote(overrides);
   const head = screen.getByTestId('stock-head');
   expect(within(head).queryByText('行情加载中…')).not.toBeInTheDocument();

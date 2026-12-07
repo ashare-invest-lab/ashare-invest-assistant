@@ -96,10 +96,11 @@ describe('M2 缺数 / 过期原因：可见、可键盘查看、证书不可用�
   it('个股档案：行情、默认日K与分时、各页签都说明 data_licence_unavailable，并给设置链接', async () => {
     const router = renderAt('/stocks/600000.SH');
     const qn = await screen.findByTestId('quote-gap-note');
-    expect(qn).toHaveAttribute('data-status', 'stale');
+    expect(qn).toHaveAttribute('data-status', 'unavailable');
     expect(qn).toHaveTextContent(LICENCE_GAP);
     expect(qn).toHaveTextContent('示例');
     expect(within(qn).getByTestId('gap-licence-link')).toHaveAttribute('href', '/settings/data-licence');
+    expect(screen.getByTestId('stock-head').querySelector('.q-price')).toHaveTextContent(/^—$/);
     // 默认日K保留过期缓存；手动切分时后无可用缓存，空图写明原因
     const cn = await screen.findByTestId('chart-gap-note');
     expect(cn).toHaveAttribute('data-status', 'stale');

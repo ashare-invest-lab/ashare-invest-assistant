@@ -89,13 +89,17 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
 
   it('quotes：data_as_of=null → 行情头不崩，DataStatusTag 只显示状态', async () => {
     server.use(http.get(`${API}/quotes`, () => HttpResponse.json({
-      items: [{ security_code: code, name: '示例银行', price: '10.24', change_pct: '2.20', volume: '41230000', amount: '420000000.00',
-        t: '2026-11-02T15:00:00+08:00', data_status: 'unavailable', data_as_of: null,
-        gaps: [{ key: 'quote', reason: 'no_source', message: '从未取得数据（示例）' }] }],
+      items: [{ security_code: code, name: '示例银行', price: null, change_pct: null, volume: null, amount: null,
+        t: null, data_status: 'unavailable', data_as_of: null,
+        gaps: [{ key: 'quotes', reason: 'no_source', message: '从未取得数据（示例）' }] }],
     })));
     renderAt(`/stocks/${code}`);
     const head = await screen.findByTestId('stock-head', {}, { timeout: 10_000 });
-    await waitFor(() => expect(within(head).getByText('10.24')).toBeInTheDocument(), { timeout: 8000 });
+    await waitFor(() => expect(head.querySelector('.q-price')).toHaveTextContent(/^—$/), { timeout: 8000 });
+    const status = within(head).getByRole('button', { name: /^不可用$/ });
+    expect(status).toBeVisible();
+    expect(status).toHaveAccessibleDescription('quotes：无数据源 — 从未取得数据（示例）');
+    expect(head).not.toHaveTextContent('截至');
     expectNoBadTime(head);
   });
 });
