@@ -10,6 +10,11 @@ function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasInternalQuoteFields(value: JsonObject): boolean {
+  // 仅由前端计龄写入，HTTP 正文中的同名字段会干扰服务端状态的投影。
+  return Object.hasOwn(value, 'quoteStaleByAge');
+}
+
 function isDecimal(value: unknown): value is string {
   return typeof value === 'string' && value.trim() === value && isQuoteDecimal(value);
 }
@@ -58,7 +63,7 @@ function isGap(value: unknown): value is Gap {
 }
 
 function isIndividualQuote(value: unknown, nowMs: number): value is QuoteItem {
-  if (!isObject(value) || !hasQuoteIdentity(value) || !hasValidCloseTimes(value, nowMs)) return false;
+  if (!isObject(value) || hasInternalQuoteFields(value) || !hasQuoteIdentity(value) || !hasValidCloseTimes(value, nowMs)) return false;
   const { price, change_pct, amount, volume, t, data_as_of, gaps, data_status } = value;
   if (![price, change_pct, amount, volume].every(isNullableDecimal)) return false;
   if (!Array.isArray(gaps) || !gaps.every(isGap)) return false;
@@ -80,11 +85,11 @@ export function selectHttpQuote(body: unknown, code: string | undefined, nowMs: 
   const trusted = items.filter(item => isIndividualQuote(item, nowMs));
   const matches = trusted.filter(item => item.security_code === code);
   if (matches.length !== 1) return null;
-  return { data: { items: matches }, cacheable: trusted.length === items.length };
+  return { data: { items: matches }, cacheable: matches.length === items.length };
 }
 
 function isAggregateQuote(value: unknown, nowMs: number): boolean {
-  return isObject(value) && isDecimal(value.price) && isNullableDecimal(value.change_pct)
+  return isObject(value) && !hasInternalQuoteFields(value) && isDecimal(value.price) && isNullableDecimal(value.change_pct)
     && isNullableDecimal(value.amount) && isHttpTime(value.t, nowMs) && hasValidCloseTimes(value, nowMs);
 }
 
@@ -92,6 +97,8 @@ export function validateQuoteSnapshot<T extends TerminalResponse | TodayResponse
   body: unknown, path: '/terminal' | '/today', nowMs: number,
 ) {
   if (!isObject(body)) return null;
+  // 投影以顶层 rows 区分 terminal 和 today，拒绝携带冲突结构的 today 响应。
+  if (path === '/today' && 'rows' in body) return null;
   const asOf = body.data_as_of;
   if (asOf !== null && !isHttpTime(asOf, nowMs)) return null;
   const rows = path === '/terminal' ? body.rows : isObject(body.focus) ? body.focus.items : undefined;
@@ -99,9 +106,9 @@ export function validateQuoteSnapshot<T extends TerminalResponse | TodayResponse
 
   let earliest: string | null = null;
   for (const row of rows as unknown[]) {
-    if (!isObject(row) || !hasQuoteIdentity(row)) return null;
-    if (row.quote !== null && !isAggregateQuote(row.quote, nowMs)) return null;
+    if (!isObject(row) || hasInternalQuoteFields(row) || !hasQuoteIdentity(row)) return null;
     const rowAsOf = row.data_as_of;
+    if (row.quote !== null && (rowAsOf === null || !isAggregateQuote(row.quote, nowMs))) return null;
     if (rowAsOf === null) continue;
     if (!isHttpTime(rowAsOf, nowMs)) return null;
     if (earliest === null || compareQuoteInstants(rowAsOf, earliest) < 0) earliest = rowAsOf;

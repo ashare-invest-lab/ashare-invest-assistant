@@ -149,7 +149,7 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
   opts.onResponse?.(res);
   if (res.status === 304) {
     if (cached && (!validation || etagCache.get(rel) === cached)) {
-      return validation ? acceptValidated(cached.data, nowMs, validation, rel, res, cached) : cached.data as T;
+      return validation ? acceptValidated(cached.data, nowMs, validation, rel, res) : cached.data as T;
     }
     throw new ApiError(304, 'NOT_MODIFIED', '服务端返回 304，但本地没有可复用的数据', null, res.headers.get('X-Request-Id'));
   }
@@ -169,24 +169,26 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
     }
     throw new ApiError(res.status, 'HTTP_ERROR', `HTTP ${res.status}`, null, res.headers.get('X-Request-Id'), rel);
   }
-  if (validation) return acceptValidated(data, nowMs, validation, rel, res, cached);
+  if (validation) return acceptValidated(data, nowMs, validation, rel, res);
   const etag = method === 'GET' ? res.headers.get('ETag') : null;
   if (etag) etagCache.set(rel, { etag, data });
   return data as T;
 }
 
 function acceptValidated<T>(
-  body: unknown, nowMs: number, validation: ResponseValidation<T>, rel: string, res: Response, cached: ConditionalEntity | undefined,
+  body: unknown, nowMs: number, validation: ResponseValidation<T>, rel: string, res: Response,
 ): T {
   validation.checkActive();
   const result = validation.validate(body, nowMs);
-  if (!result?.cacheable) {
-    // 畸形原体可以作废本次所引用的实体，后续请求登记的新实体不受影响。
-    if (validation.ownsEtag() || etagCache.get(rel) === cached) etagCache.delete(rel);
-  } else if (res.status !== 304 && validation.ownsEtag()) {
-    const etag = res.headers.get('ETag');
-    if (etag) etagCache.set(rel, { etag, data: body });
-    else etagCache.delete(rel);
+  if (validation.ownsEtag()) {
+    // 登记和失效都归同一请求所有，旧请求可能与较新的 304 共享条件实体。
+    if (!result?.cacheable) {
+      etagCache.delete(rel);
+    } else if (res.status !== 304) {
+      const etag = res.headers.get('ETag');
+      if (etag) etagCache.set(rel, { etag, data: body });
+      else etagCache.delete(rel);
+    }
   }
   if (!result || (res.status === 304 && !result.cacheable)) {
     throw new ApiError(res.status, 'INVALID_RESPONSE', '行情响应格式无效', null, res.headers.get('X-Request-Id'), rel);

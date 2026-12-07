@@ -8,6 +8,7 @@ import { resetReviews, reviewHandlers } from './reviewHandlers';
  */
 import { http, HttpResponse, delay, matchRequestUrl } from 'msw';
 import { resetIngestAlertsMock } from './ingestAlerts';
+import { compareQuoteInstants } from '../api/httpQuoteValidation';
 import type { DataStatusBlock, Gap, TerminalScope, TodayResponse } from '../api/types';
 import type { SectorKind } from '../api/marketTypes';
 import { accountHandlers } from './accountHandlers';
@@ -144,7 +145,7 @@ function todayBody(): TodayResponse & DataStatusBlock & { stale_threshold_s: num
   const used = new Set([...alerts, ...triggers].flatMap((x) => x.evidence_ids));
   return {
     account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning',
-    data_as_of: dataTimes.sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null,
+    data_as_of: dataTimes.sort(compareQuoteInstants)[0] ?? null,
     data_status: hasMissingData ? 'partial' : statuses.includes('stale') ? 'stale' : 'fresh',
     gaps,
     stale_threshold_s: 2 * 15, // config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
@@ -194,7 +195,7 @@ const routeHandlers = [
     // v0.2.3 #16：trade_date 由服务端给出；弱 ETag，If-None-Match 未变时 304
     const shown = rows.slice(0, 300);
     // 契约 T-A169：顶层 data_as_of 取实际返回行中最早的非空时点，全空为 null
-    const asOf = shown.flatMap(({ data_as_of }) => data_as_of === null ? [] : [data_as_of]).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
+    const asOf = shown.flatMap(({ data_as_of }) => data_as_of === null ? [] : [data_as_of]).sort(compareQuoteInstants)[0] ?? null;
     return jsonWithEtag(request, {
       account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', data_as_of: asOf, account: TERMINAL_ACCOUNT, rows: shown, truncated: rows.length > 300,
       stale_threshold_s: 2 * 15, // 同 todayBody，config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
