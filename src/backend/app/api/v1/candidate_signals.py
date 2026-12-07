@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import Connection, and_, case, insert, or_, select, text, update
+from sqlalchemy import Connection, and_, case, func, insert, or_, select, text, update
 
 from app.api.v1.trades import normalize_code
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
@@ -132,8 +132,7 @@ def signal_out(conn: Connection, row: Any) -> dict[str, Any]:
         "created_at",
     ]
     body = {key: getattr(row, key) for key in fields}
-    if getattr(row, "cooling_reason_id", None) is not None:
-        body["state"] = "blocked"
+    body["state"] = row.effective_state
     if any(not body[key] for key in ["rule_refs", "evidence", "counter_evidence", "invalidation"]):
         raise AppError(ErrorCode.SIGNAL_NOT_EXPLAINABLE)
     # RiskGateDetail is deliberately not a candidate table column. Recover it
@@ -230,8 +229,19 @@ def _read_cooling(conn: Connection, owner: uuid.UUID) -> Any:
 
 
 def _signal_query(user_id: uuid.UUID, cooling: Any) -> Any:
+    effective_state = case(
+        (
+            and_(
+                signals.c.state.not_in(TERMINAL),
+                signals.c.valid_until <= func.statement_timestamp(),
+            ),
+            "expired",
+        ),
+        (cooling.c.id.is_not(None), "blocked"),
+        else_=signals.c.state,
+    )
     return (
-        select(signals, cooling.c.cooling_reason_id)
+        select(signals, effective_state.label("effective_state"))
         .outerjoin(cooling, cooling.c.id == signals.c.id)
         .where(signals.c.user_id == user_id)
     )
@@ -280,7 +290,7 @@ def list_signals(
     with engine.begin() as conn:
         cooling = _read_cooling(conn, auth.user_id)
         query = _signal_query(auth.user_id, cooling)
-        current = case((cooling.c.id.is_not(None), "blocked"), else_=signals.c.state)
+        current = query.selected_columns.effective_state
         for key, value in filters.items():
             if value is not None:
                 query = query.where((current if key == "state" else signals.c[key]) == value)

@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import (
     Connection,
+    Row,
     Select,
     String,
     Table,
@@ -41,20 +42,23 @@ def owner_lock(conn: Connection, owner: uuid.UUID) -> None:
     )
 
 
-def lock_rows(conn: Connection, table: Table, query: Select[Any]) -> None:
+def lock_rows(conn: Connection, table: Table, query: Select[Any]) -> list[Row[Any]]:
     """Discover primary keys, then lock bounded groups in database PK order."""
     pk = list(table.primary_key)
     keys = conn.execute(query.with_only_columns(*pk).order_by(*pk)).all()
 
+    locked: list[Row[Any]] = []
     shared = table in (users, securities, strategies, strategy_versions)
     for start in range(0, len(keys), LOCK_BATCH):
         group = keys[start : start + LOCK_BATCH]
-        conn.execute(
+        group_query = (
             query.with_only_columns(*pk)
             .where(tuple_(*pk).in_([tuple(key) for key in group]))
             .order_by(*pk)
             .with_for_update(of=table, read=shared)
-        ).all()
+        )
+        locked.extend(conn.execute(group_query))
+    return locked
 
 
 def lock_restrictions(conn: Connection, owner: uuid.UUID) -> None:
@@ -99,10 +103,12 @@ def prelock(
     versions: Iterable[uuid.UUID] = (),
     archive: bool = False,
     draft_ids: Collection[uuid.UUID] = (),
-) -> None:
-    """Caller holds the owner advisory lock. Include opposite peers for admission."""
+) -> set[str]:
+    """Lock the owner scope and report the security rows actually held."""
     lock_rows(conn, users, select(users).where(users.c.id == owner))
-    lock_rows(conn, securities, select(securities).where(securities.c.code.in_(codes)))
+    locked_securities = lock_rows(
+        conn, securities, select(securities).where(securities.c.code.in_(codes))
+    )
     instance_query = select(strategy_instances).where(
         strategy_instances.c.user_id == owner, strategy_instances.c.id.in_(set(instances))
     )
@@ -192,3 +198,4 @@ def prelock(
             ),
         ),
     )
+    return {row.code for row in locked_securities}

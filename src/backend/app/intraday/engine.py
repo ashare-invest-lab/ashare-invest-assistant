@@ -526,10 +526,10 @@ def primary_instance(
     return next((i for i in instances if i.id in candidates), instances[0] if instances else None)
 
 
-def _prior_ids(rows: list[Any], field: str) -> set[uuid.UUID]:
+def _prior_ids(rows: list[Any] | None, field: str) -> set[uuid.UUID]:
     # Discovery only. Validate carried conclusions when the event actually produces rows.
     result = set()
-    for raw in rows:
+    for raw in rows or []:
         if isinstance(raw, dict) and raw.get(field) is not None:
             try:
                 result.add(uuid.UUID(str(raw[field])))

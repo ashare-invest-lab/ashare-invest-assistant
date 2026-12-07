@@ -1858,7 +1858,7 @@ def test_daily_excludes_pause_committed_before_prelock(batch, monkeypatch):
             instance_service.operate(
                 writer, batch.user, row.instance_id, InstanceOp.PAUSE
             )
-        original(conn, *args, **kwargs)
+        return original(conn, *args, **kwargs)
 
     monkeypatch.setattr(daily, "prelock", concurrent_pause)
     monkeypatch.setattr(daily, "daily_bars_ready", lambda *_: (False, []))
@@ -1908,8 +1908,10 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
     assert release.detail["interruption_ids"] == [str(mark)]
 
 
-def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch):
+def _zero_match_event(batch, monkeypatch, conclusions):
     from app.intraday import engine as intraday
+    from app.strategy.instances.service import operate
+    from app.strategy.instances.state import InstanceOp
 
     with batch.world.engine.begin() as conn:
         licence = _id(
@@ -1927,9 +1929,7 @@ def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch
             data_snapshots,
             user_id=batch.user,
             purpose="suggestion",
-            items={
-                "input": {"conclusions": [{"instance_id": str(batch.owner.instance)}]}
-            },
+            items={"input": {"conclusions": conclusions}},
             hash="legacy",
             created_at=BASE,
         )
@@ -1950,6 +1950,21 @@ def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch
             .where(suggestion_threads.c.id == thread)
             .values(current_suggestion_id=current)
         )
+        version = conn.scalar(
+            select(strategy_instances.c.strategy_version_id).where(
+                strategy_instances.c.id == batch.owner.instance
+            )
+        )
+        event_snapshot = _id(
+            conn,
+            data_snapshots,
+            user_id=batch.user,
+            licence_id=licence,
+            purpose="signal",
+            items={"account_id": str(batch.account)},
+            hash="synthetic-tick",
+            created_at=BASE,
+        )
         eid = _id(
             conn,
             intraday.signal_events,
@@ -1958,15 +1973,33 @@ def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch
             security_code=CODE,
             trigger_kind="flip",
             engine_policy_id=batch.policy.id,
-            input_snapshot_id=src,
-            strategy_version_id=uuid.uuid4(),
+            input_snapshot_id=event_snapshot,
+            strategy_version_id=version,
+            params_hash=hashlib.sha256(b"{}").hexdigest(),
+            rule_id="R1",
+            tick_id="synthetic-flip",
+            from_state="false",
+            to_state="true",
+            quote_ts=BASE,
+            created_at=BASE,
         )
+        # The event still has a valid source and version; its instance paused before handoff.
+        operate(conn, batch.user, batch.owner.instance, InstanceOp.PAUSE)
 
     def check_fixture(conn, *, app_env):
         assert app_env == "test" and conn.engine is batch.world.engine
         assert conn.scalar(text("select current_database()")).startswith("m1206_cd02_")
 
     monkeypatch.setattr(intraday, "require_isolated", check_fixture)
+    return eid
+
+
+def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch):
+    from app.intraday import engine as intraday
+
+    eid = _zero_match_event(
+        batch, monkeypatch, [{"instance_id": str(batch.owner.instance)}]
+    )
     assert intraday.handoff(batch.world.settings, eid, None) == 0
     ((projection,),) = contents(batch.world, intraday.signal_event_projections)
     assert (projection.event_id, projection.user_id, projection.instance_ids) == (
@@ -1974,3 +2007,240 @@ def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch
         batch.user,
         [],
     )
+
+
+def test_zero_match_null_conclusions_replay(batch, monkeypatch):
+    from app.intraday import engine as intraday
+
+    eid = _zero_match_event(batch, monkeypatch, None)
+    for _ in range(2):
+        assert intraday.handoff(batch.world.settings, eid, None) == 0
+        ((projection,),) = contents(batch.world, intraday.signal_event_projections)
+        assert (projection.event_id, projection.user_id) == (eid, batch.user)
+        assert projection.instance_ids == []
+        assert projection.instance_id is None and projection.candidate_signal_id is None
+
+
+def _daily_without_market_data(batch, conn):
+    from app.workers import daily
+
+    cfg = batch.world.settings.model_copy(update={"daily_bars_source": "fake"})
+    return daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
+
+
+def _overlap_daily_with_writer(batch, table, writer):
+    """Pause after the first head update until PG observes the daily reader waiting."""
+    engine = batch.world.engine
+    held, resume = Event(), Event()
+    holder_pid = None
+
+    def observe(conn, cursor, statement, parameters, context, many):
+        nonlocal holder_pid
+        if statement.startswith(f"UPDATE {table.fullname} SET") and not held.is_set():
+            holder_pid = conn.connection.driver_connection.info.backend_pid
+            held.set()
+            assert resume.wait(WATCHDOG)
+
+    def analyze():
+        with engine.begin() as conn:
+            return _daily_without_market_data(batch, conn)
+
+    with _watch_engine(engine, observe), ThreadPoolExecutor(2) as pool:
+        updating = pool.submit(writer)
+        try:
+            _wait_for(lambda: held.is_set() or updating.done())
+            if updating.done():
+                updating.result()
+            assert held.is_set()
+            reading = pool.submit(analyze)
+            with engine.connect() as conn:
+                wait = text(
+                    "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+                    "AND :holder = ANY(pg_blocking_pids(pid)))"
+                )
+                _wait_for(lambda: conn.scalar(wait, {"holder": holder_pid}))
+        finally:
+            resume.set()
+        return updating.result(WATCHDOG), reading.result(WATCHDOG)
+
+
+def test_daily_and_sync_reverse_securities(batch, tmp_path):
+    from app.master import sync
+    from tests.backend.unit import test_master_sync_pg_s2 as master
+
+    high = "999992.SH"
+    batch.add("hold", code=high)
+    delists = {
+        "result": [
+            {
+                "A_STOCK_CODE": CODE[:6],
+                "COMPANY_ABBR": "合成退市",
+                "DELIST_DATE": "2024-01-05",
+            }
+        ]
+    }
+    items = [
+        master.fetched([(high[:6], "合成在市")]),
+        sync.Fetched(
+            "sse_delist",
+            [
+                sync.Part(
+                    "https://example.invalid/synthetic", json.dumps(delists).encode()
+                )
+            ],
+        ),
+    ]
+
+    def synchronize():
+        with batch.world.engine.begin() as conn:
+            return master.run(conn, tmp_path, items)
+
+    result, daily = _overlap_daily_with_writer(batch, securities, synchronize)
+    assert result.status == "ok" and result.stats["delisted"] == 1
+    assert daily["bindings"]
+    with batch.world.engine.connect() as conn:
+        assert master.security(conn, CODE).listing_status == "delisted"
+        assert master.security(conn, high).name == "合成在市"
+
+
+def test_daily_and_import_reverse_strategies(batch):
+    from app.strategy.cards.persistence import import_batch
+    from tests.backend.milestone.tt21_synthetic import document, registry
+
+    docs = {key: document(key) for key in ("fictional_alpha", "fictional_beta")}
+    with batch.world.engine.begin() as conn:
+        v1 = import_batch(conn, list(docs.values()), registry())
+        for version in v1:
+            _id(
+                conn,
+                strategy_instances,
+                user_id=batch.user,
+                account_id=batch.account,
+                strategy_version_id=uuid.UUID(version["version_id"]),
+                scope="account",
+                horizon="swing",
+                origin="user",
+                status="active",
+            )
+    reverse = [
+        row["key"] for row in sorted(v1, key=lambda v: v["strategy_id"], reverse=True)
+    ]
+    v2 = [docs[key].replace("version_no: 1", "version_no: 2") for key in reverse]
+
+    def import_versions():
+        with batch.world.engine.begin() as conn:
+            return import_batch(conn, v2, registry())
+
+    result, daily = _overlap_daily_with_writer(batch, strategies, import_versions)
+    assert [r["key"] for r in result] == reverse
+    assert {r["version_id"] for r in v1} <= {r["version_id"] for r in daily["bindings"]}
+    with batch.world.engine.connect() as conn:
+        heads = conn.execute(
+            select(strategies.c.key, strategies.c.current_version_id).where(
+                strategies.c.key.in_(reverse)
+            )
+        )
+        assert dict(heads.all()) == {
+            r["key"]: uuid.UUID(r["version_id"]) for r in result
+        }
+
+
+def test_archive_equal_candidate_and_cooling_deadlines(batch):
+    at = recent_session(batch)
+    engine = batch.world.engine
+    with engine.begin() as conn:
+        until = conn.scalar(text("SELECT clock_timestamp() + interval '1 second'"))
+        _id(
+            conn,
+            user_restrictions,
+            user_id=batch.user,
+            kind="cooling_off",
+            target_type="security",
+            target_id=CODE,
+            created_at=at,
+            until=until,
+        )
+        row = batch.add(at=at, valid_until=until, connection=conn)
+        sid = row.candidate_signal_id
+        assert service.owned_signal(conn, batch.user, sid).state == "blocked"
+        _wait_for(
+            lambda: conn.scalar(text("SELECT clock_timestamp() >= :t"), {"t": until})
+        )
+        first = assembly.archive_conclusions(
+            conn, batch.user, CODE, [row], batch.policy, settings=batch.world.settings
+        )
+    client = batch.world.client(batch.owner)
+    get = client.get(f"/api/v1/candidate-signals/{sid}")
+    draft = client.post("/api/v1/plan-drafts", json={"signal_ids": [str(sid)]})
+    assert (
+        draft.status_code == 409
+        and draft.json()["error"]["code"] == "INVALID_STATE_TRANSITION"
+    )
+    assert first["suggestion"]["executability"] == {
+        "status": "blocked",
+        "reason_ids": [],
+        "executable_signal_ids": [],
+        "blocked_signal_ids": [str(sid)],
+    }
+    assert get.status_code == 200 and get.json()["state"] == "expired"
+    (saved,), (reason,) = contents(batch.world, suggestions, non_executable_reasons)
+    assert reason.status == "released"
+    assert (
+        saved.seq_no == 1
+        and saved.executability == first["suggestion"]["executability"]
+    )
+    view = dict(saved.holding_context["suggestion_view"])
+    assert view["executability"] == saved.executability
+    view.pop("snapshot_id")
+    assert (
+        saved.holding_context["input_hash"]
+        == hashlib.sha256(
+            json.dumps(view, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+    )
+    assert not batch.archive()["changed"]
+
+
+def test_daily_locks_security_inserted_after_prelock(batch, monkeypatch):
+    from app.workers import daily
+    from sqlalchemy.exc import OperationalError
+
+    code = "999995.SH"
+    with batch.world.engine.begin() as conn:
+        _id(conn, watchlist_items, user_id=batch.user, security_code=code)
+    original = daily.prelock
+    inserted = False
+
+    def insert_after_prelock(*args, **kwargs):
+        nonlocal inserted
+        result = original(*args, **kwargs)
+        if not inserted:
+            with batch.world.engine.begin() as writer:
+                writer.execute(
+                    insert(securities).values(
+                        code=code,
+                        name="合成补录",
+                        exchange="SH",
+                        type="stock",
+                        listing_status="listed",
+                    )
+                )
+            inserted = True
+        return result
+
+    monkeypatch.setattr(daily, "prelock", insert_after_prelock)
+    lock = (
+        select(securities.c.code)
+        .where(securities.c.code == code)
+        .with_for_update(nowait=True)
+    )
+    with batch.world.engine.begin() as conn:
+        _daily_without_market_data(batch, conn)
+        with (
+            pytest.raises(OperationalError) as caught,
+            batch.world.engine.begin() as observer,
+        ):
+            observer.execute(lock)
+        assert caught.value.orig.sqlstate == "55P03"
+    with batch.world.engine.begin() as observer:
+        assert observer.scalar(lock) == code

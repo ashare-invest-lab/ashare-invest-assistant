@@ -79,9 +79,22 @@ def analyze(
     while True:
         instance_ids = {i.id for i in instances}
         with conn.begin_nested() as attempt:
-            prelock(conn, owner, codes, instance_ids, archive=True)
+            locked_codes = prelock(conn, owner, codes, instance_ids, archive=True)
             account_id, positions, current_codes, instances = _analysis_scope(conn, owner, date)
-            if current_codes <= codes and all(i.id in instance_ids for i in instances):
+            # Evaluate this locked view even if a missing master row appears later.
+            market = {
+                row.code: row
+                for row in conn.execute(
+                    select(securities.c.code, securities.c.type, securities.c.listing_status).where(
+                        securities.c.code.in_(current_codes)
+                    )
+                )
+            }
+            if (
+                current_codes <= codes
+                and market.keys() <= locked_codes
+                and all(i.id in instance_ids for i in instances)
+            ):
                 codes = current_codes
                 break
             # New keys need earlier locks. Drop this attempt's locks and rediscover in order.
@@ -195,11 +208,7 @@ def analyze(
             else []
         )
         for code in instance_codes:
-            security = conn.execute(
-                select(securities.c.type, securities.c.listing_status).where(
-                    securities.c.code == code
-                )
-            ).first()
+            security = market.get(code)
             if security is None or security.type != "stock" or security.listing_status != "listed":
                 issues.append("security_not_eligible:" + code)
                 continue

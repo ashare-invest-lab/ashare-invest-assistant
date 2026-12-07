@@ -23,7 +23,7 @@ from app.db.tables.signals import candidate_signals, non_executable_reasons
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.db.tables.users import users
 from app.signals.locks import owner_lock, prelock
-from app.signals.service import TERMINAL
+from app.signals.service import TERMINAL, database_now
 from app.suggestions.aggregate import assemble
 from app.suggestions.models import Conclusion, SuggestionInput
 
@@ -168,7 +168,7 @@ def _bound_carried_candidate(conn: Connection, owner: uuid.UUID, item: Conclusio
 
 
 def carried_candidate(
-    conn: Connection, owner: uuid.UUID, item: Conclusion, instance: Any
+    conn: Connection, owner: uuid.UUID, item: Conclusion, instance: Any, checked_at: dt.datetime
 ) -> dict[str, Any] | None:
     row = _bound_carried_candidate(conn, owner, item)
     if row is None:
@@ -192,6 +192,7 @@ def carried_candidate(
     role = conn.execute(select(users.c.role).where(users.c.id == owner)).scalar_one()
     return {
         "blocked": bool(reasons)
+        or (row.valid_until is not None and row.valid_until <= checked_at)
         or row.state in TERMINAL
         or row.state == "blocked"
         or instance.status != "active"
@@ -416,9 +417,10 @@ def archive_locked(
         prepare_gates(
             [c for c in content.conclusions if c.instance_id not in retained], market.name
         )
+    checked_at = max(content.created_at, database_now(conn))
     candidates = {}
     for item in content.conclusions:
-        state = carried_candidate(conn, user_id, item, instances[item.instance_id])
+        state = carried_candidate(conn, user_id, item, instances[item.instance_id], checked_at)
         if state is not None:
             candidates[str(item.candidate_signal_id)] = state
     body = assemble(content, candidates)
