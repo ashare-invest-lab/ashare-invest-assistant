@@ -59,6 +59,20 @@ def project(conn: Connection, row: Row[Any]) -> dict[str, Any]:
     }
 
 
+def bucket_key(kind: str, code: str | None, ref_type: str, ref_id: str, at: dt.datetime) -> str:
+    local = at.astimezone(TZ)
+    bucket = local.replace(minute=local.minute // 10 * 10, second=0, microsecond=0)
+    return f"{code}|{kind}|{bucket.isoformat()}" if code else f"{kind}|{ref_type}|{ref_id}"
+
+
+def lock_bucket(conn: Connection, owner: uuid.UUID, key: str) -> None:
+    # A DB advisory lock serializes cross-process upsert + unique ref + read reset.
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 706))"),
+        {"key": str(owner) + "|" + key},
+    )
+
+
 def append(
     conn: Connection,
     *,
@@ -80,14 +94,8 @@ def append(
         raise ValueError("invalid_owned_plan_condition_ref")
     if at.tzinfo is None or severity not in LEVELS:
         raise ValueError("invalid_notification_clock_or_severity")
-    local = at.astimezone(TZ)
-    bucket = local.replace(minute=local.minute // 10 * 10, second=0, microsecond=0)
-    key = f"{code}|{kind}|{bucket.isoformat()}" if code else f"{kind}|{ref_type}|{ref_id}"
-    # A DB advisory lock serializes cross-process upsert + unique ref + read reset.
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 706))"),
-        {"key": str(owner) + "|" + key},
-    )
+    key = bucket_key(kind, code, ref_type, ref_id, at)
+    lock_bucket(conn, owner, key)
     identifier = conn.execute(
         select(notifications.c.id).where(
             notifications.c.user_id == owner, notifications.c.dedup_key == key

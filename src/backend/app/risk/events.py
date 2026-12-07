@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import groupby
 from operator import itemgetter
 from typing import Any
@@ -29,11 +29,15 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.common.errors import AppError, ErrorCode
 from app.config_files import RiskControlsConfig
+from app.db.tables.realtime import suggestions
 from app.db.tables.signals import user_restrictions
 from app.db.tables.strategy import risk_events
+from app.db.tables.users import users
 from app.marketdata.trading_days import trading_day_expiry
 from app.schemas.enums import RiskControl
+from app.signals.locks import LockScope, owner_lock, verified
 
 SCHEMA = "p2n02-risk-event-v1"
 STOP_LOSS_FLAG = "RC1触发：stop_loss"
@@ -89,10 +93,11 @@ class Projection:
 
 
 def lock_risk(conn: Connection, owner: uuid.UUID) -> None:
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
-        {"owner": str(owner)},
-    )
+    owner_lock(conn, owner)
+    risk_advisory(conn, owner)
+
+
+def risk_advisory(conn: Connection, owner: uuid.UUID) -> None:
     conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
         {"key": "risk-events:" + str(owner)},
@@ -151,6 +156,20 @@ def _stop_loss_projections(
     )
 
 
+@dataclass
+class PreparedRisk:
+    projections: list[Projection] = field(default_factory=list)
+    cooling: dict[tuple[uuid.UUID, str], tuple[str, int, dt.datetime, dt.datetime | None]] = field(
+        default_factory=dict
+    )
+
+    def apply_cooling(self, conn: Connection) -> None:
+        for (owner, episode), (code, days, at, point) in self.cooling.items():
+            _record_stop_loss_cooling(
+                conn, owner=owner, code=code, event_id=episode, days=days, at=at, point=point
+            )
+
+
 def _retry_stop_loss_cooling(
     conn: Connection,
     *,
@@ -160,6 +179,8 @@ def _retry_stop_loss_cooling(
     days: int,
     at: dt.datetime,
     pending: list[Projection],
+    scope: LockScope,
+    prepared: PreparedRisk,
     current_id: str | None = None,
 ) -> None:
     history = _stop_loss_projections(owner, event_key, pending).subquery()
@@ -174,20 +195,28 @@ def _retry_stop_loss_cooling(
         )
         .exists()
     )
-    query = select(episode, history.c.evidence, history.c.evaluated_at).where(~occupied)
+    query = select(episode, history.c.evidence, history.c.evaluated_at)
     # 窗口只限制其他历史剧集；本次止损可能沿用很早就打开的剧集。
     window_days = max(days, 0) * 3 + 14
     if window_days < at.toordinal():
         since = at - dt.timedelta(days=window_days)
         recent = history.c.triggered_at >= since
         query = query.where(recent if current_id is None else or_(episode == current_id, recent))
-    rows = conn.execute(query.order_by(episode))
+    scope.include(
+        conn,
+        user_restrictions,
+        select(user_restrictions).where(
+            restrictions.user_id == owner,
+            restrictions.source_risk_event_id.in_(query.with_only_columns(cast(episode, Uuid))),
+        ),
+    )
+    rows = conn.execute(query.where(~occupied).order_by(episode))
     for event_id, projections in groupby(rows, key=itemgetter(0)):
         evidence_rows = ((evidence, evaluated_at) for _, evidence, evaluated_at in projections)
         point = _earliest_stop_loss_time(evidence_rows, at)
-        _record_stop_loss_cooling(
-            conn, owner=owner, code=code, event_id=event_id, days=days, at=at, point=point
-        )
+        key = (owner, event_id)
+        if key not in prepared.cooling or prepared.cooling[key][3] is None:
+            prepared.cooling[key] = (code, days, at, point)
 
 
 def _adds_stop_loss_time(
@@ -272,21 +301,41 @@ def record(
     suggestion_id: uuid.UUID | None = None,
     cooling_off_days: int | None = None,
 ) -> None:
-    pending: list[Projection] = []
-    prepare(
-        conn,
-        pending,
-        owner=owner,
-        account_id=account_id,
-        instance_id=instance_id,
-        code=code,
-        name=name,
-        controls=controls,
-        evidence=evidence,
-        at=at,
-        cooling_off_days=cooling_off_days,
-    )
-    append_projections(conn, pending, suggestion_id)
+    lock_risk(conn, owner)
+    nonce = uuid.uuid4()
+
+    def discover(scope: LockScope) -> tuple[PreparedRisk, bool]:
+        prepared = PreparedRisk()
+        plan_risk(
+            conn,
+            scope,
+            prepared,
+            nonce=nonce,
+            owner=owner,
+            account_id=account_id,
+            instance_id=instance_id,
+            code=code,
+            name=name,
+            controls=controls,
+            evidence=evidence,
+            at=at,
+            cooling_off_days=cooling_off_days,
+        )
+        if suggestion_id is not None:
+            scope.include(
+                conn,
+                suggestions,
+                select(suggestions).where(
+                    suggestions.c.id == suggestion_id, suggestions.c.user_id == owner
+                ),
+            )
+        return prepared, suggestion_id is None or bool(scope.keys.get(suggestions))
+
+    prepared, owned_suggestion = verified(conn, discover)
+    if prepared.projections and not owned_suggestion:
+        raise AppError(ErrorCode.NOT_FOUND)
+    prepared.apply_cooling(conn)
+    append_projections(conn, prepared.projections, suggestion_id)
 
 
 def prepare(
@@ -304,13 +353,59 @@ def prepare(
     cooling_off_days: int | None = None,
     evaluated_at: dt.datetime | None = None,
 ) -> None:
+    lock_risk(conn, owner)
+    nonce = uuid.uuid4()
+
+    def discover(scope: LockScope) -> PreparedRisk:
+        prepared = PreparedRisk(list(pending))
+        plan_risk(
+            conn,
+            scope,
+            prepared,
+            nonce=nonce,
+            owner=owner,
+            account_id=account_id,
+            instance_id=instance_id,
+            code=code,
+            name=name,
+            controls=controls,
+            evidence=evidence,
+            at=at,
+            cooling_off_days=cooling_off_days,
+            evaluated_at=evaluated_at,
+        )
+        return prepared
+
+    prepared = verified(conn, discover)
+    prepared.apply_cooling(conn)
+    pending[:] = prepared.projections
+
+
+def plan_risk(
+    conn: Connection,
+    scope: LockScope,
+    prepared: PreparedRisk,
+    *,
+    nonce: uuid.UUID,
+    owner: uuid.UUID,
+    account_id: uuid.UUID | None,
+    instance_id: uuid.UUID,
+    code: str,
+    name: str,
+    controls: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
+    at: dt.datetime,
+    cooling_off_days: int | None = None,
+    evaluated_at: dt.datetime | None = None,
+) -> None:
     """Business transaction only. Unknown inputs never clear a prior known violation.
 
     One append-only episode has active/cleared projections, the existing public
     RiskEvent states. Repeating identical facts adds no event, even on a new day.
     """
     evaluated_at = evaluated_at or at
-    lock_risk(conn, owner)
+    pending = prepared.projections
+    scope.include(conn, users, select(users).where(users.c.id == owner))
     for control in controls:
         key = ":".join([str(owner), str(account_id), str(instance_id), code, control["control"]])
         last_pending = next(
@@ -329,6 +424,7 @@ def prepare(
                 .limit(1)
             ).first()
         )
+        scope.bindings.append(previous.detail if previous else None)
         prior = previous.detail["payload"] if previous is not None else None
         prior_at = (
             dt.datetime.fromisoformat(previous.detail["evaluated_at"]) if previous else evaluated_at
@@ -358,6 +454,8 @@ def prepare(
                 code=code,
                 event_key=key,
                 pending=pending,
+                scope=scope,
+                prepared=prepared,
                 days=cooling_off_days,
                 at=at,
             )
@@ -423,6 +521,8 @@ def prepare(
                         code=code,
                         event_key=key,
                         pending=pending,
+                        scope=scope,
+                        prepared=prepared,
                         current_id=prior["id"],
                         days=cooling_days,
                         at=at,
@@ -446,10 +546,13 @@ def prepare(
                 point = min(times) if times else evaluated_at
                 if point.tzinfo is None or point > evaluated_at:
                     raise ValueError("risk_event_time_invalid")
-                payload.update(id=str(uuid.uuid4()), triggered_at=point.isoformat())
+                payload.update(
+                    id=str(uuid.uuid5(nonce, f"{key}:{len(pending)}")),
+                    triggered_at=point.isoformat(),
+                )
         pending.append(
             Projection(
-                uuid.uuid4(),
+                uuid.uuid5(nonce, f"projection:{key}:{len(pending)}"),
                 owner,
                 code,
                 stored_at,
@@ -469,6 +572,8 @@ def prepare(
                 code=code,
                 event_key=key,
                 pending=pending,
+                scope=scope,
+                prepared=prepared,
                 current_id=payload["id"],
                 days=cooling_days,
                 at=at,

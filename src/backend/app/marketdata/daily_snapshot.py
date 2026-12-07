@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -271,9 +272,16 @@ def _mairui_unbound(row: object, active: uuid.UUID | None) -> bool:
     return active is None or _col(row, "source_licence_id") != active
 
 
-def build_owned_snapshot(
+@dataclass
+class DailySource:
+    id: uuid.UUID
+    hash: str
+    items: dict[str, Any]
+
+
+def prepare_owned_snapshot(
     conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
-) -> tuple[uuid.UUID | None, tuple[str, ...]]:
+) -> tuple[DailySource | None, tuple[str, ...]]:
     is_open = covered(conn, trade_date)
     if not is_open:
         return None, ()
@@ -373,6 +381,18 @@ def build_owned_snapshot(
     }
     digest = manifest_hash(items)
     ident = _snapshot_id(owner, trade_date, digest)
+    return DailySource(ident, digest, items), issues
+
+
+def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource) -> None:
+    ident, digest, items = source.id, source.hash, source.items
+    prior = conn.execute(
+        select(data_snapshots.c.user_id, data_snapshots.c.hash).where(data_snapshots.c.id == ident)
+    ).first()
+    if prior is not None:
+        if prior._mapping["user_id"] != owner or prior._mapping["hash"] != digest:
+            raise ValueError("owned_snapshot_hash_conflict")
+        return
     conn.execute(
         pg_insert(data_snapshots)
         .values(
@@ -389,4 +409,13 @@ def build_owned_snapshot(
     existing = conn.execute(select(data_snapshots).where(data_snapshots.c.id == ident)).one()
     if existing.user_id != owner or existing.hash != digest:
         raise ValueError("owned_snapshot_hash_conflict")
-    return ident, issues
+
+
+def build_owned_snapshot(
+    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
+) -> tuple[uuid.UUID | None, tuple[str, ...]]:
+    source, issues = prepare_owned_snapshot(conn, owner, trade_date, now=now)
+    if source is None:
+        return None, issues
+    store_owned_snapshot(conn, owner, source)
+    return source.id, issues

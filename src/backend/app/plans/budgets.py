@@ -118,7 +118,12 @@ def remaining(items: list[dict[str, Any]]) -> Decimal | None:
 
 
 def refresh_reasons(
-    conn: Connection, owner: uuid.UUID, signals: list[Any], at: dt.datetime
+    conn: Connection,
+    owner: uuid.UUID,
+    signals: list[Any],
+    at: dt.datetime,
+    *,
+    planned: bool = False,
 ) -> None:
     """Only POST draft writes transitions; close/revision may release this estimate."""
     from sqlalchemy import insert, update
@@ -127,6 +132,35 @@ def refresh_reasons(
     from app.db.tables.strategy import strategy_instances
     from app.signals.service import release_last_reason
 
+    if not planned:
+        from app.signals.locks import LockScope, owner_lock, verified
+
+        owner_lock(conn, owner)
+        buys = [r for r in signals if r.proposed_action in {"buy", "add"}]
+        ids = [r.id for r in buys]
+
+        def discover(scope: LockScope) -> None:
+            from app.db.tables.accounts import accounts
+
+            i = strategy_instances.c
+            bindings = conn.execute(
+                select(i.id, i.account_id)
+                .where(i.user_id == owner, i.id.in_({r.instance_id for r in buys}))
+                .order_by(i.id)
+            ).all()
+            scope.bindings.append(bindings)
+            scope.keys[strategy_instances] = {(row._mapping["id"],) for row in bindings}
+            scope.include(
+                conn,
+                accounts,
+                select(accounts).where(
+                    accounts.c.user_id == owner,
+                    accounts.c.id.in_({row._mapping["account_id"] for row in bindings}),
+                ),
+            )
+            scope.candidates(conn, owner, ids, drafts=ids)
+
+        verified(conn, discover)
     for signal in signals:
         if signal.proposed_action not in {"buy", "add"}:
             continue
@@ -167,7 +201,12 @@ def refresh_reasons(
                 )
             )
         release_last_reason(
-            conn, signal, at, cause="executability_check", detail={"budget": "rechecked"}
+            conn,
+            signal,
+            at,
+            cause="executability_check",
+            detail={"budget": "rechecked"},
+            planned=True,
         )
 
 

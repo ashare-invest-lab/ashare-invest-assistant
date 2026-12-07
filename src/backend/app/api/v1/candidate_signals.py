@@ -515,7 +515,7 @@ def release_reason(
                     evaluated_value={"actor_id": str(auth.user_id)},
                 )
             )
-            release_last_reason(conn, signal, now)
+            release_last_reason(conn, signal, now, planned=True)
         cooling = legacy_cooling(auth.user_id, database_now(conn))
         result = conn.execute(
             reason_query(auth.user_id, cooling).where(reasons.c.id == reason_id)

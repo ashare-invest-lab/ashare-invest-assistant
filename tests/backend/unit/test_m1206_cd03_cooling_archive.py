@@ -5,22 +5,51 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx import Response
+from sqlalchemy import (
+    Connection,
+    CursorResult,
+    Engine,
+    Executable,
+    Row,
+    RowMapping,
+    Table,
+    bindparam,
+    delete,
+    event,
+    insert,
+    select,
+    text,
+    update,
+)
+from sqlalchemy.engine.interfaces import DBAPICursor
+
 from app.db.tables.accounts import broker_position_snapshots, import_batches
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import securities, trading_calendar
-from app.db.tables.realtime import suggestion_threads, suggestions
+from app.db.tables.realtime import (
+    intraday_candidate_refs,
+    signal_event_projections,
+    signal_events,
+    suggestion_threads,
+    suggestions,
+)
 from app.db.tables.research import action_plans, plan_versions, watchlist_items
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import (
@@ -44,30 +73,12 @@ from app.ingest.owned_quotes import SCHEMA as QUOTE_SCHEMA
 from app.plans import drafts, generation
 from app.risk import events
 from app.risk.evaluation import observation
+from app.schemas.enums import Action, DataStatus
 from app.signals import service
 from app.signals.execution import condition as release_condition
 from app.signals.models import MarketFacts
 from app.suggestions.models import Conclusion
 from app.workers import assembly
-from fastapi.testclient import TestClient
-from httpx import Response
-from sqlalchemy import (
-    Connection,
-    CursorResult,
-    Engine,
-    Executable,
-    Row,
-    RowMapping,
-    Table,
-    bindparam,
-    delete,
-    event,
-    insert,
-    select,
-    text,
-    update,
-)
-
 from tests.backend.unit import test_m1206_cd02_cooling_off as cd02
 from tests.backend.unit.test_m1206_cd02_cooling_off import (
     API,
@@ -95,6 +106,14 @@ TABLES = (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_pg_port(request: pytest.FixtureRequest) -> None:
+    if "engine" in request.fixturenames:
+        url = cd02._loopback_pg_url(os.environ.get("AIA_TEST_DATABASE_URL"))
+        if url.port not in {55431, 55432}:
+            pytest.skip("未执行，隔离 PG 仅允许回环地址的 55431 或 55432 端口")
+
+
 def contents(world: cd02.World, *tables: Table) -> list[Sequence[Row[Any]]]:
     with world.engine.connect() as conn:
         return [
@@ -104,12 +123,12 @@ def contents(world: cd02.World, *tables: Table) -> list[Sequence[Row[Any]]]:
 
 
 class Batch:
-    def __init__(self, world):
+    def __init__(self, world: cd02.World) -> None:
         self.world = world
         self.owner = world.owner(with_suggestion=False)
         self.account = self.owner.account
         self.user = self.owner.user
-        self.rows = []
+        self.rows: list[Conclusion] = []
         world.switch(True)
         with world.engine.begin() as conn:
             self.policy = conn.execute(
@@ -148,17 +167,17 @@ class Batch:
 
     def add(
         self,
-        action="buy",
+        action: str = "buy",
         *,
-        at=BASE,
-        stop=False,
-        code=CODE,
-        connection=None,
-        high_id=None,
-        valid_until=None,
-        feature_set_version=None,
-    ):
-        signal = self.world.signal(at, action=action)
+        at: dt.datetime = BASE,
+        stop: bool = False,
+        code: str = CODE,
+        connection: Connection | None = None,
+        high_id: bool | None = None,
+        valid_until: dt.datetime | None = None,
+        feature_set_version: str | None = None,
+    ) -> Conclusion:
+        signal = self.world.signal(at).model_copy(update={"proposed_action": Action(action)})
         evidence = observation(
             "rc1.event_at:stop_loss", at.isoformat(), at, "synthetic"
         )
@@ -171,8 +190,8 @@ class Batch:
             }
         )
         facts = MarketFacts(
-            price=12,
-            required_cash=1200,
+            price=Decimal(12),
+            required_cash=Decimal(1200),
             is_suspended=False,
             list_days=100,
             limit_locked_up=False,
@@ -191,7 +210,7 @@ class Batch:
                         code=code,
                         type="stock",
                         name="虚构证券",
-                        exchange="SH",
+                        exchange=code.rsplit(".", 1)[1],
                         board="main",
                         listing_status="listed",
                     )
@@ -289,7 +308,7 @@ class Batch:
         self.rows.append(row)
         return row
 
-    def archive(self, rows=None, **kwargs):
+    def archive(self, rows: list[Conclusion] | None = None, **kwargs: Any) -> dict[str, Any]:
         rows = self.rows if rows is None else rows
         with self.world.engine.begin() as conn:
             return assembly.archive_conclusions(
@@ -302,7 +321,14 @@ class Batch:
                 **kwargs,
             )
 
-    def restrict(self, until, *, code=CODE, at=BASE, owner=None):
+    def restrict(
+        self,
+        until: dt.datetime | None,
+        *,
+        code: str = CODE,
+        at: dt.datetime = BASE,
+        owner: uuid.UUID | None = None,
+    ) -> uuid.UUID:
         with self.world.engine.begin() as conn:
             return _id(
                 conn,
@@ -315,7 +341,7 @@ class Batch:
                 until=until,
             )
 
-    def schedule(self, at):
+    def schedule(self, at: dt.datetime) -> list[uuid.UUID]:
         with self.world.engine.begin() as conn:
             return service.release_due_schedule_reasons(conn, user_id=self.user, at=at)
 
@@ -901,7 +927,7 @@ def test_draft_resume_requires_same_live_binding_and_no_active_reason(batch, cas
     assert plans == [] and len(saved) == 1 + (case == "multiple")
 
 
-def _wait_for(check):
+def _wait_for(check: Callable[[], object]) -> None:
     end = time.monotonic() + WATCHDOG
     while not check():
         if time.monotonic() >= end:
@@ -923,7 +949,12 @@ def _watch_engine(engine, listener):
         event.remove(engine, "begin", timeout)
 
 
-def serialize(batch, record_property, first, second):
+def serialize[A, B](
+    batch: Batch,
+    record_property: Callable[[str, object], None],
+    first: Callable[[], A],
+    second: Callable[[], B],
+) -> tuple[A, B]:
     """Observe both real backend PIDs and their one-way owner lock dependency."""
     engine = batch.world.engine
     held, waiting, resume = Event(), Event(), Event()
@@ -1057,7 +1088,19 @@ def test_archive_vs_schedule_inverse_candidate_order(batch, order, record_proper
         return batch.schedule(_bj(3))
 
     calls = (archive, schedule) if order == "archive-first" else (schedule, archive)
-    serialize(batch, record_property, *calls)
+    with _business_sql(batch.world.engine) as log:
+        serialize(batch, record_property, *calls)
+    pids = list(dict.fromkeys(pid for pid, sql, _, _ in log if ",74)" in sql))
+    assert len(pids) == 2
+    archive_pid, schedule_pid = pids if order == "archive-first" else pids[::-1]
+    archive_keys, _ = _first_keys([row for row in log if row[0] == archive_pid])
+    schedule_keys, _ = _first_keys([row for row in log if row[0] == schedule_pid])
+    assert archive_keys["candidate_signals"] == sorted((r.candidate_signal_id, BASE) for r in pair)
+    scheduled = other + (pair if order == "archive-first" else [])
+    assert schedule_keys["candidate_signals"] == sorted(
+        (r.candidate_signal_id, BASE) for r in scheduled
+    )
+    assert "suggestions" not in schedule_keys and "suggestion_threads" not in schedule_keys
     states, reasons, history, threads, saved = contents(
         batch.world,
         candidate_signals,
@@ -1122,7 +1165,18 @@ def test_restriction_record_delete_and_archive_serialize(
             batch.world.run(at=BASE)
 
     calls = (batch.archive, writer) if first else (writer, batch.archive)
-    serialize(batch, record_property, *calls)
+    with _business_sql(batch.world.engine) as log:
+        serialize(batch, record_property, *calls)
+    pids = list(dict.fromkeys(pid for pid, sql, _, _ in log if ",74)" in sql))
+    assert len(pids) == 2
+    writer_pid = pids[int(first)]
+    writer_keys, _ = _first_keys([entry for entry in log if entry[0] == writer_pid])
+    if operation != "delete":
+        assert "candidate_signals" not in writer_keys and "plan_drafts" not in writer_keys
+    else:
+        assert writer_keys.get("candidate_signals", []) == (
+            [(row.candidate_signal_id, BASE)] if first else []
+        )
     reasons, restrictions = contents(
         batch.world, non_executable_reasons, user_restrictions
     )
@@ -1972,7 +2026,7 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
     assert release.detail["interruption_ids"] == [str(mark)]
 
 
-def _seed_prior(conn, batch, items, **references):
+def _seed_prior(conn: Connection, batch: Batch, items: object, **references: object) -> None:
     src = _id(
         conn,
         data_snapshots,
@@ -2003,9 +2057,9 @@ def _seed_prior(conn, batch, items, **references):
 
 
 def _zero_match_event(
-    batch, monkeypatch, conclusions, *, items=None, source=None, trigger="flip",
-    seed_prior=True, at=BASE,
-):
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, conclusions: object, *, items: object = None,
+    source: object = None, trigger: str = "flip", seed_prior: bool = True, at: dt.datetime = BASE,
+) -> uuid.UUID:
     from app.intraday import engine as intraday
     from app.strategy.instances.service import operate
     from app.strategy.instances.state import InstanceOp
@@ -2041,7 +2095,7 @@ def _zero_match_event(
         )
         eid = _id(
             conn,
-            intraday.signal_events,
+            signal_events,
             source_licence_id=licence,
             scope="shared",
             security_code=CODE,
@@ -2061,9 +2115,9 @@ def _zero_match_event(
         # The event still has a valid source and version; its instance paused before handoff.
         operate(conn, batch.user, batch.owner.instance, InstanceOp.PAUSE)
 
-    def check_fixture(conn, *, app_env):
+    def check_fixture(conn: Connection, *, app_env: str) -> None:
         assert app_env == "test" and conn.engine is batch.world.engine
-        assert conn.scalar(text("select current_database()")).startswith("m1206_cd02_")
+        assert str(conn.scalar(text("select current_database()"))).startswith("m1206_cd02_")
 
     monkeypatch.setattr(intraday, "require_isolated", check_fixture)
     return eid
@@ -2096,7 +2150,7 @@ def test_zero_match_null_conclusions_replay(batch, monkeypatch):
         assert projection.instance_id is None and projection.candidate_signal_id is None
 
 
-def _daily_without_market_data(batch, conn):
+def _daily_without_market_data(batch: Batch, conn: Connection) -> dict[str, Any]:
     from app.workers import daily
 
     cfg = batch.world.settings.model_copy(update={"daily_bars_source": "fake"})
@@ -2111,7 +2165,14 @@ def _overlap_daily_with_writer(batch, table, writer):
 
     def observe(conn, cursor, statement, parameters, context, many):
         nonlocal holder_pid
-        if statement.startswith(f"UPDATE {table.fullname} SET") and not held.is_set():
+        if (
+            statement.startswith(f"UPDATE {table.fullname} SET")
+            or (
+                table is securities
+                and "SELECT market.securities.code, market.securities.name" in statement
+                and "ORDER BY market.securities.code FOR UPDATE" in statement
+            )
+        ) and not held.is_set():
             holder_pid = conn.connection.driver_connection.info.backend_pid
             held.set()
             assert resume.wait(WATCHDOG)
@@ -2139,7 +2200,8 @@ def _overlap_daily_with_writer(batch, table, writer):
         return updating.result(WATCHDOG), reading.result(WATCHDOG)
 
 
-def test_daily_and_sync_reverse_securities(batch, tmp_path):
+@pytest.mark.parametrize("terms", ["sync", "combined", "terms"])
+def test_daily_and_sync_reverse_securities(batch, tmp_path, terms):
     from app.master import sync
     from tests.backend.unit import test_master_sync_pg_s2 as master
 
@@ -2168,11 +2230,27 @@ def test_daily_and_sync_reverse_securities(batch, tmp_path):
 
     def synchronize():
         with batch.world.engine.begin() as conn:
-            return master.run(conn, tmp_path, items)
+            if terms == "terms":
+                from app.master.terms import rebuild
+
+                return rebuild(conn, [high, CODE])
+            return sync.apply_run(
+                conn,
+                items,
+                master.CFG,
+                trigger="manual",
+                trade_date=master.DAY,
+                now=dt.datetime.combine(master.DAY, dt.time(12), dt.UTC),
+                raw_root=tmp_path,
+                rebuild_search_terms=terms == "combined",
+            )
 
     result, daily = _overlap_daily_with_writer(batch, securities, synchronize)
-    assert result.status == "ok" and result.stats["delisted"] == 1
     assert daily["bindings"]
+    if terms == "terms":
+        assert result["changed_securities"] == 2
+        return
+    assert result.status == "ok" and result.stats["delisted"] == 1
     with batch.world.engine.connect() as conn:
         assert master.security(conn, CODE).listing_status == "delisted"
         assert master.security(conn, high).name == "合成在市"
@@ -2543,9 +2621,8 @@ def test_wrong_direction_consumption_matches_legacy_spelling(batch, uppercase, e
     assert (exit_event.detail or {}).get("interruption_ids") == ([str(key)] if uppercase else None)
 
 
-def _intraday_products(batch):
+def _intraday_products(batch: Batch) -> list[Sequence[Row[Any]]]:
     from app.db.tables.notify import notifications
-    from app.intraday import engine as intraday
 
     return contents(
         batch.world,
@@ -2554,16 +2631,18 @@ def _intraday_products(batch):
         suggestion_threads,
         suggestions,
         notifications,
-        intraday.intraday_candidate_refs,
+        intraday_candidate_refs,
     )
 
 
-def _task_replay(batch, monkeypatch, eid):
+def _task_replay(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, eid: uuid.UUID
+) -> list[dict[str, Any]]:
     from app.intraday import engine as intraday
     from app.workers import jobs
 
-    ((source,),) = contents(batch.world, intraday.signal_events)
-    assert source.id == eid
+    ((source,),) = contents(batch.world, signal_events)
+    assert source._mapping["id"] == eid
     monkeypatch.setattr(intraday, "compute", lambda *_: [eid])
     monkeypatch.setattr(jobs, "_redis", lambda _: SimpleNamespace(close=lambda: None))
     published = []
@@ -2648,7 +2727,15 @@ def test_prior_key_discovery_retains_usable_uuid_fields():
     assert intraday._prior_ids(items, "strategy_version_id") == {version}
 
 
-def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prior=True, at=BASE):
+def _runnable_event(
+    batch: Batch,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    prior: object = None,
+    trigger: str = "flip",
+    seed_prior: bool = True,
+    at: dt.datetime = BASE,
+) -> uuid.UUID:
     from app.db.tables.strategy import (
         feature_catalog,
         strategy_card_versions,
@@ -2777,24 +2864,43 @@ def test_intraday_match_without_conclusion_keeps_instance(batch, monkeypatch, ca
     assert "intraday_handoff_failed" not in caplog.text
 
 
-def test_intraday_invalid_carried_row_rolls_back_projection(batch, monkeypatch, caplog):
+@pytest.mark.parametrize("stage", ["discovery", "write"])
+def test_intraday_invalid_carried_row_rolls_back_projection(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, stage: str
+) -> None:
     from app.intraday import engine as intraday
 
+    invalid = {"instance_id": str(uuid.uuid4())}
     eid = _runnable_event(
-        batch, monkeypatch, prior={"input": {"conclusions": [{"instance_id": str(uuid.uuid4())}]}}
+        batch,
+        monkeypatch,
+        prior={"input": {"conclusions": [invalid]}},
+        seed_prior=stage == "discovery",
     )
+    if stage == "write":
+        # A downstream validation failure must still roll back already-issued projection writes.
+        def reject_archive(*_args: object) -> None:
+            Conclusion.model_validate(invalid)
+
+        monkeypatch.setattr(intraday, "write_archive", reject_archive)
     before = _intraday_products(batch)
-    writes = []
-
-    def trace(conn, cursor, sql, params, context, many):
-        if sql.startswith("INSERT"):
-            writes.append(sql.split()[2])
-
-    with _watch_engine(batch.world.engine, trace):
-        assert intraday.handoff(batch.world.settings, eid, None) == 0
-    assert "app.signal_event_projections" in writes and "app.candidate_signals" in writes
+    with _business_sql(batch.world.engine) as log:
+        assert intraday.handoff(batch.world.settings, eid, Mock()) == 0
+    writes = [
+        match[1]
+        for _, sql, _, _ in log
+        if (
+            match := re.search(
+                r"\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+((?:app|market)\.\w+)", sql, re.I
+            )
+        )
+    ]
+    if stage == "discovery":
+        assert not writes
+    else:
+        assert "app.signal_event_projections" in writes and "app.candidate_signals" in writes
     assert "intraday_handoff_failed:ValidationError" in caplog.text
-    assert contents(batch.world, intraday.signal_event_projections) == [[]]
+    assert contents(batch.world, signal_event_projections) == [[]]
     assert _intraday_products(batch) == before
 
 
@@ -2882,7 +2988,7 @@ def test_intraday_freezes_rechecked_instances(batch, monkeypatch, caplog, change
     eid = _runnable_event(batch, monkeypatch)
     engine = batch.world.engine
     a, b = batch.owner.instance, uuid.UUID(int=1)
-    peer = batch.add()
+    peer = batch.add("sell")
     with engine.begin() as conn:
         version = conn.scalar(
             select(strategy_instances.c.strategy_version_id).where(strategy_instances.c.id == a)
@@ -2897,6 +3003,13 @@ def test_intraday_freezes_rechecked_instances(batch, monkeypatch, caplog, change
             signal_ids=[peer.candidate_signal_id],
             created_at=BASE,
             expires_at=_bj(9),
+        )
+        service.transition(
+            conn,
+            service.owned_signal(conn, batch.user, peer.candidate_signal_id),
+            "drafted",
+            "user",
+            BASE,
         )
         service.add_reason(
             conn,
@@ -3947,3 +4060,1703 @@ def test_expired_candidate_aggregate_draft_and_release_visibility(batch: Batch) 
                 [reason_id] if check == stamp else []
             )
     assert client.get(f"{SIGNALS_PATH}/{sid}").json()["state"] == "expired"
+
+
+@contextmanager
+def _business_sql(engine: Engine) -> Iterator[list[tuple[int, str, dict[str, Any], int]]]:
+    rows: list[tuple[int, str, dict[str, Any], int]] = []
+
+    def record(
+        conn: Connection,
+        cursor: DBAPICursor,
+        statement: str,
+        params: object,
+        context: object,
+        many: bool,
+    ) -> None:
+        rows.append(
+            (
+                _backend_pid(conn),
+                statement,
+                dict(params) if isinstance(params, dict) else {},
+                cursor.rowcount,
+            )
+        )
+
+    with _listen(engine, "after_cursor_execute", record):
+        yield rows
+
+
+def _first_keys(
+    log: list[tuple[int, str, dict[str, Any], int]],
+) -> tuple[dict[str, list[tuple[Any, ...]]], list[str]]:
+    stages = [
+        "users",
+        "securities",
+        "strategy_instances",
+        "accounts",
+        "strategy_versions",
+        "strategies",
+        "action_plans",
+        "user_restrictions",
+        "candidate_signals",
+        "non_executable_reasons",
+        "suggestion_threads",
+        "suggestions",
+        "plan_drafts",
+        "plan_conditions",
+        "alert_rules",
+        "data_snapshots",
+        "engine_policies",
+        "signal_events",
+        "notifications",
+    ]
+    keys: dict[str, list[tuple[Any, ...]]] = {}
+    writes = []
+    last = -1
+    for _, sql, params, count in log:
+        dml = re.search(r"\b(?:INSERT INTO|UPDATE|DELETE FROM)\s+(?:app|market)\.(\w+)", sql, re.I)
+        if dml:
+            writes.append(dml[1])
+        lock = re.search(r"FOR (UPDATE|SHARE|KEY SHARE) OF (\w+)", sql)
+        if not lock or not any(k.startswith("param_") for k in params):
+            continue
+        mode, table = lock.groups()
+        assert mode == (
+            "KEY SHARE"
+            if table
+            in {
+                "plan_conditions",
+                "alert_rules",
+                "data_snapshots",
+                "engine_policies",
+                "signal_events",
+            }
+            else "SHARE"
+            if table in {"users", "securities", "strategy_versions", "strategies"}
+            else "UPDATE"
+        )
+        width = 2 if table == "candidate_signals" else 1
+        bound = [v for k, v in params.items() if k.startswith("param_")]
+        group = [tuple(bound[i : i + width]) for i in range(0, len(bound), width)]
+        assert len(group) == count
+        assert count <= 128
+        assert "ORDER BY" in sql
+        assert group == sorted(set(group))
+        assert stages.index(table) >= last
+        assert not writes
+        last = stages.index(table)
+        keys.setdefault(table, []).extend(group)
+    for group in keys.values():
+        assert group == sorted(set(group))
+    return {
+        t: k
+        for t, k in keys.items()
+        if t
+        not in {
+            "plan_conditions",
+            "alert_rules",
+            "data_snapshots",
+            "engine_policies",
+            "signal_events",
+        }
+    }, writes
+
+
+@pytest.mark.parametrize(
+    ("action", "status", "account"),
+    [
+        ("buy", 409, True),
+        ("add", 201, True),
+        ("add", 201, False),
+    ],
+)
+def test_manual_plan_first_keys_and_write(
+    batch: Batch, action: str, status: int, account: bool
+) -> None:
+    client = batch.world.client(batch.owner)
+    path = "/api/v1/plans"
+    body = {"security_code": CODE, "action": "buy", "rationale": "虚构计划"}
+    with _business_sql(batch.world.engine) as initial:
+        assert client.post(path, json=body).status_code == 201
+    initial_keys, initial_writes = _first_keys(initial)
+    assert initial_keys == {"users": [(batch.user,)], "securities": [(CODE,)]}
+    assert initial_writes[0] == "action_plans"
+    with _business_sql(batch.world.engine) as log:
+        reply = client.post(
+            path,
+            json={**body, "action": action, "account_id": str(batch.account) if account else None},
+        )
+    assert reply.status_code == status, reply.text
+    keys, writes = _first_keys(log)
+    expected = {"users": [(batch.user,)], "securities": [(CODE,)]}
+    if account:
+        expected["accounts"] = [(batch.account,)]
+    assert keys == expected
+    heads, versions = contents(batch.world, action_plans, plan_versions)
+    assert len(heads) == len(versions) == (2 if status == 201 else 1)
+    if status == 409:
+        assert writes == []
+    else:
+        assert writes[0] == "action_plans"
+        head = next(h for h in heads if str(h._mapping["id"]) == reply.json()["id"])
+        assert head._mapping["origin"] == "manual"
+        assert head._mapping["user_id"] == batch.user
+        version = next(
+            v for v in versions if v._mapping["id"] == head._mapping["current_version_id"]
+        )
+        assert version._mapping["action"] == action
+        assert version._mapping["version_no"] == 1
+
+
+def _resume_between_reads(batch: Batch, monkeypatch: pytest.MonkeyPatch, count: int) -> list[int]:
+    from app.signals.locks import LockScope
+    from app.strategy.instances.service import operate
+    from app.strategy.instances.state import InstanceOp
+
+    with batch.world.engine.begin() as conn:
+        v = conn.scalar(
+            select(strategy_instances.c.strategy_version_id).where(
+                strategy_instances.c.id == batch.owner.instance
+            )
+        )
+        pending = []
+        for _ in range(count):
+            i = _id(
+                conn,
+                strategy_instances,
+                user_id=batch.user,
+                account_id=batch.account,
+                scope="account",
+                horizon="short",
+                strategy_version_id=v,
+                origin="user",
+                status="active",
+                created_at=BASE,
+            )
+            operate(conn, batch.user, i, InstanceOp.PAUSE)
+            pending.append(i)
+
+    rounds: list[int] = []
+    acquire = LockScope.acquire
+
+    def change(scope: LockScope, conn: Connection) -> None:
+        acquire(scope, conn)
+        rounds.append(_backend_pid(conn))
+        if pending:
+            with batch.world.engine.begin() as writer:
+                assert _backend_pid(writer) != rounds[-1]
+                writer.exec_driver_sql("SET LOCAL lock_timeout = '1s'")
+                operate(writer, batch.user, pending.pop(), InstanceOp.RESUME)
+
+    monkeypatch.setattr(LockScope, "acquire", change)
+    return rounds
+
+
+@pytest.mark.parametrize("entry", ["analysis_task", "task", "recover", "post_close_for_user"])
+def test_scope_budget_transaction_owner(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    from app.db.tables.realtime import pipeline_runs
+    from app.intraday import engine as intraday
+    from app.signals.locks import ScopeUnstableError
+    from app.workers import daily
+
+    cfg = batch.world.settings.model_copy(update={"daily_bars_source": "fake"})
+    if entry in {"task", "recover"}:
+        eid = _runnable_event(batch, monkeypatch, seed_prior=False)
+        with batch.world.engine.connect() as conn:
+            licence = conn.execute(
+                select(signal_events.c.source_licence_id).where(signal_events.c.id == eid)
+            ).scalar_one()
+    if entry == "analysis_task":
+        from app.engine_policies import load, seed
+
+        reference = load(cd02.ROOT / "config").model_copy(update={"version_no": 2})
+        with batch.world.engine.begin() as conn:
+            seed(conn, reference)
+    monkeypatch.setattr(daily, "_phase_now", lambda: BASE)
+    monkeypatch.setattr(daily, "daily_bars_ready", lambda *_: (False, []))
+    rounds = _resume_between_reads(batch, monkeypatch, 3)
+    before = contents(batch.world, *TABLES)
+    with _business_sql(batch.world.engine) as log, pytest.raises(ScopeUnstableError) as exc:
+        if entry == "analysis_task":
+            daily.analysis_task(cfg, BASE.date().isoformat(), str(batch.user))
+        elif entry == "task":
+            _task_replay(batch, monkeypatch, eid)
+        elif entry == "recover":
+            intraday.recover(cfg, licence, Mock(), BASE)
+        else:
+            with batch.world.engine.begin() as conn:
+                service.post_close_for_user(
+                    conn,
+                    user_id=batch.user,
+                    produce=lambda _: [],
+                    market_rules=cfg.business.market_rules,
+                )
+    assert exc.value.details == {"issue": "scope_unstable"}
+    assert len(rounds) == 3
+    assert len(set(rounds)) == 1
+    sql = [s for pid, s, _, _ in log if pid == rounds[0]]
+    assert sum(s.startswith("SAVEPOINT") for s in sql) == 3
+    assert sum(s.startswith("ROLLBACK TO SAVEPOINT") for s in sql) == 3
+    attempts = sql[
+        sql.index(next(s for s in sql if s.startswith("SAVEPOINT"))) : max(
+            i for i, s in enumerate(sql) if s.startswith("ROLLBACK TO")
+        )
+        + 1
+    ]
+    assert not any(
+        re.search(r"\b(?:INSERT INTO|UPDATE \w+\.\w+ SET|DELETE FROM)\b", s) for s in attempts
+    )
+    assert contents(batch.world, *TABLES) == before
+    with batch.world.engine.begin() as observer:
+        if entry == "analysis_task":
+            run = observer.execute(
+                select(pipeline_runs).where(pipeline_runs.c.step == "tb76.daily_analysis")
+            ).one()
+            assert (run._mapping["status"], run._mapping["error"]) == (
+                "failed",
+                "ScopeUnstableError",
+            )
+            # Use a different session; advisory locks are re-entrant on their owner PID.
+            with batch.world.engine.connect() as other:
+                probe = observer if _backend_pid(observer) != rounds[0] else other
+                assert _backend_pid(probe) != rounds[0]
+                assert probe.scalar(
+                    text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,76))"),
+                    {"key": f"tb76:daily_analysis:{BASE.date()}"},
+                )
+        if entry in {"task", "recover"}:
+            assert observer.scalar(select(signal_events.c.id)) == eid
+            assert observer.execute(select(signal_event_projections)).all() == []
+
+
+@pytest.mark.parametrize("case", ["unstable", "limited_and_invalid", "invalid"])
+def test_refresh_validates_scope_before_rate_charge(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from app.api.v1 import suggestions as api
+    from app.auth.deps import get_redis
+    from app.signals.locks import LockScope
+    from app.suggestions.models import SuggestionInput
+    from app.suggestions.service import snapshot_items
+
+    at = BASE
+
+    class RefreshClock:
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return (BASE + dt.timedelta(seconds=2)).astimezone(tz)
+
+    monkeypatch.setattr(api, "dt", SimpleNamespace(datetime=RefreshClock, UTC=dt.UTC))
+    contents_by_id = []
+    for j in range(4 if case == "unstable" else 1):
+        row = batch.add(at=at + dt.timedelta(microseconds=j))
+        if case != "unstable":
+            row = row.model_copy(update={"instance_id": uuid.uuid4()})
+        content = SuggestionInput(
+            security_code=CODE,
+            snapshot_id=uuid.uuid4(),
+            feature_set_version=row.signal.feature_set_version,
+            conclusions=[row],
+            data_status=DataStatus.FRESH,
+            data_as_of=row.signal.created_at,
+            gaps=[],
+            suitable=[],
+            user_overridden=False,
+            created_at=row.signal.created_at,
+        )
+        contents_by_id.append(content)
+
+    def add_snapshot(index: int) -> None:
+        item = contents_by_id[index]
+        payload = snapshot_items(item)
+        with batch.world.engine.begin() as writer:
+            assembly.persist(writer, batch.user, item.snapshot_id, payload, item.created_at)
+
+    add_snapshot(0)
+    attempts = []
+    acquire = LockScope.acquire
+
+    def advance(scope: LockScope, conn: Connection) -> None:
+        acquire(scope, conn)
+        attempts.append(_backend_pid(conn))
+        if case == "unstable":
+            add_snapshot(len(attempts))
+
+    monkeypatch.setattr(LockScope, "acquire", advance)
+    monkeypatch.setattr(api, "live_status", lambda *_: "active")
+    monkeypatch.setattr(api, "refresh_interval", lambda *_: 60)
+    redis = Mock()
+    redis.set.return_value = case == "invalid"
+    redis.ttl.return_value = 30
+    client = batch.world.client(batch.owner)
+    assert isinstance(client.app, FastAPI)
+    client.app.dependency_overrides[get_redis] = lambda: redis
+    with _business_sql(batch.world.engine) as log:
+        reply = client.post("/api/v1/suggestions/refresh", json={"security_code": CODE})
+    if case == "unstable":
+        assert len(attempts) == 3
+        assert reply.status_code == 503
+        error = reply.json()["error"]
+        assert error["code"] == "MAINTENANCE"
+        assert error["details"] == {"issue": "scope_unstable"}
+        redis.set.assert_not_called()
+    else:
+        assert len(attempts) == 1
+        redis.set.assert_called_once()
+        if case == "limited_and_invalid":
+            assert reply.status_code == 409
+            assert reply.json()["error"]["code"] == "SUGGESTION_REFRESH_TOO_FREQUENT"
+        else:
+            assert reply.status_code == 404
+            assert reply.json()["error"]["code"] == "NOT_FOUND"
+    assert not any(
+        re.search(r"\b(?:INSERT INTO|UPDATE \w+\.\w+ SET|DELETE FROM)\b", s)
+        for pid, s, _, _ in log
+        if pid == attempts[0]
+    )
+
+
+@pytest.mark.parametrize("legacy", ["null_snapshot", "foreign_snapshot", "contradictory_instance"])
+def test_legacy_handoff_first_lock_order(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, legacy: str
+) -> None:
+    from app.features.pipeline import FEATURE_SET_VERSION
+    from app.intraday import engine as intraday
+
+    peer = batch.add(feature_set_version=FEATURE_SET_VERSION)
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False)
+    with batch.world.engine.begin() as conn:
+        raw = peer.model_copy(update={"instance_id": batch.owner.instance}).model_dump(mode="json")
+        if legacy == "contradictory_instance":
+            _seed_prior(
+                conn,
+                batch,
+                {"input": {"conclusions": [raw]}},
+                candidate_signal_ids=[peer.candidate_signal_id],
+                strategy_version_ids=[peer.strategy_version_id],
+            )
+        else:
+            snapshot = None
+            if legacy == "foreign_snapshot":
+                foreign = batch.world.owner(with_suggestion=False)
+                snapshot = _id(
+                    conn,
+                    data_snapshots,
+                    user_id=foreign.user,
+                    purpose="suggestion",
+                    items={},
+                    hash="fictional",
+                )
+            thread = _id(conn, suggestion_threads, user_id=batch.user, security_code=CODE)
+            current = _id(
+                conn,
+                suggestions,
+                user_id=batch.user,
+                thread_id=thread,
+                security_code=CODE,
+                snapshot_id=snapshot,
+                origin="daily_batch",
+                seq_no=1,
+                data_status=DataStatus.FRESH,
+            )
+            conn.execute(
+                update(suggestion_threads)
+                .where(suggestion_threads.c.id == thread)
+                .values(current_suggestion_id=current)
+            )
+    monkeypatch.setattr(intraday, "publish", lambda *_: None)
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    with _business_sql(batch.world.engine) as log:
+        intraday.handoff(batch.world.settings, eid, Mock())
+    assert "intraday_handoff_failed" not in caplog.text
+    _first_keys(log)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "candidate_list",
+        "candidate_detail",
+        "reason_list",
+        "reason_detail",
+        "schedule",
+        "manual",
+        "delete",
+        "budget",
+        "close",
+        "keep_add",
+        "release_closed",
+    ],
+)
+def test_release_first_locks_by_entry(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    from app.plans import budgets
+    from app.plans.service import release_closed_plan_reasons
+
+    driver = (
+        entry
+        if entry in {"manual", "delete", "budget"}
+        else ("plan" if entry in {"close", "keep_add", "release_closed"} else "schedule")
+    )
+    sid, draft, _, rid, restriction = _interrupted_candidate(batch, driver)
+    client = batch.world.client(batch.owner)
+    ids = {
+        "candidate_signals": [(sid, BASE)],
+        "non_executable_reasons": [(rid,)],
+        "plan_drafts": [(draft,)],
+    }
+    if restriction:
+        ids["user_restrictions"] = [(restriction,)]
+    if entry in {"close", "keep_add"}:
+        body = {"security_code": CODE, "action": "buy", "rationale": "虚构计划"}
+        reply = client.post("/api/v1/plans", json=body)
+        assert reply.status_code == 201
+        head = reply.json()["id"]
+        ids["action_plans"] = [(uuid.UUID(head),)]
+        if entry == "keep_add":
+            assert client.post("/api/v1/plans", json={**body, "action": "add"}).status_code == 201
+            del ids["plan_drafts"]
+    batch.world.at = _bj(8)
+    if entry in {"candidate_list", "candidate_detail", "reason_list", "reason_detail"}:
+        monkeypatch.setattr(service, "database_now", lambda _: _bj(8))
+    with batch.world.engine.connect() as conn:
+        other = batch.world.owner(with_suggestion=False)
+        batch.restrict(None, owner=other.user)
+        signal = service.owned_signal(conn, batch.user, sid)
+        instance = conn.execute(
+            select(strategy_instances).where(
+                strategy_instances.c.id == signal._mapping["instance_id"]
+            )
+        ).one()
+        if entry == "budget":
+            ids["strategy_instances"] = [(instance._mapping["id"],)]
+            ids["accounts"] = [(batch.account,)]
+    expected_write = "non_executable_reasons"
+    with _business_sql(batch.world.engine) as log:
+        if entry in {"close", "keep_add"}:
+            expected_write = "action_plans"
+            reply = client.post(f"/api/v1/plans/{head}/close", json={"status": "done"})
+        elif entry == "manual":
+            reply = client.post(
+                f"/api/v1/non-executable-reasons/{rid}/release",
+                json={"confirm": True, "note": None},
+            )
+        elif entry == "delete":
+            expected_write = "user_restrictions"
+            reply = client.delete(f"{API}/{restriction}")
+        elif entry in {"budget", "schedule", "release_closed"}:
+            with batch.world.engine.begin() as conn:
+                if entry == "budget":
+                    budgets.refresh_reasons(conn, batch.user, [signal], _bj(8))
+                elif entry == "schedule":
+                    assert service.release_due_schedule_reasons(
+                        conn, user_id=batch.user, at=_bj(8)
+                    ) == [rid]
+                else:
+                    assert release_closed_plan_reasons(conn, batch.user, CODE, uuid.uuid4()) == [
+                        str(rid)
+                    ]
+        else:
+            path = "/api/v1/" + (
+                "candidate-signals" if entry.startswith("candidate") else "non-executable-reasons"
+            )
+            if entry.endswith("detail"):
+                path += "/" + str(sid if entry.startswith("candidate") else rid)
+            reply = client.get(path)
+        if entry not in {"budget", "schedule", "release_closed"}:
+            assert reply.status_code == 200, reply.text
+    keys, writes = _first_keys(log)
+    assert writes[0] == expected_write
+    assert keys == ids
+    with batch.world.engine.connect() as observer:
+        reason = observer.execute(
+            select(non_executable_reasons).where(non_executable_reasons.c.id == rid)
+        ).one()
+        assert reason._mapping["status"] == ("active" if entry == "keep_add" else "released")
+        assert (
+            observer.scalar(select(plan_drafts.c.status).where(plan_drafts.c.id == draft))
+            == "pending"
+        )
+        assert observer.scalar(
+            select(candidate_signals.c.state).where(candidate_signals.c.id == sid)
+        ) == ("blocked" if entry == "keep_add" else "drafted")
+
+
+@pytest.mark.parametrize("entry", ["generate", "confirm"])
+def test_draft_first_locks_by_entry(batch: Batch, entry: str) -> None:
+    from app.db.tables.accounts import accounts
+
+    other = batch.world.owner(with_suggestion=False)
+    decoy = batch.restrict(None, owner=other.user)
+    unrelated = batch.restrict(None, code="999995.SH")
+    if entry == "generate":
+        with _business_sql(batch.world.engine) as all_sql:
+            draft, _, _ = _draft(batch, count=1)
+        # The fixture prepares candidate/quote inputs in earlier, committed transactions.
+        start = max(idx for idx, (_, sql, _, _) in enumerate(all_sql) if "7707" in sql)
+        log = all_sql[start:]
+    else:
+        draft, body, client = _draft(batch, count=1)
+        with batch.world.engine.begin() as conn:
+            current = _id(conn, accounts, user_id=batch.user, name="虚构当前账户")
+            conn.execute(
+                update(strategy_instances)
+                .where(strategy_instances.c.id == batch.rows[0].instance_id)
+                .values(account_id=current)
+            )
+        with _business_sql(batch.world.engine) as log:
+            reply = client.post(f"/api/v1/plan-drafts/{draft['id']}/confirm", json=body)
+        assert reply.status_code == 201, reply.text
+    keys, writes = _first_keys(log)
+    expected_accounts = [batch.account] if entry == "generate" else [batch.account, current]
+    assert keys["accounts"] == sorted((a,) for a in expected_accounts)
+    assert keys["candidate_signals"] == [(batch.rows[0].candidate_signal_id, BASE)]
+    assert keys["user_restrictions"] == [(unrelated,)]
+    assert (decoy,) not in keys["user_restrictions"]
+    if entry == "confirm":
+        assert keys["plan_drafts"] == [(uuid.UUID(draft["id"]),)]
+        assert writes[0] == "action_plans"
+    else:
+        assert "plan_drafts" not in keys
+        assert writes[0] == "data_snapshots"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "date",
+        "quote_existing_rule",
+        "merged_notice",
+        "deduplicated",
+        "empty_check",
+        "empty_task",
+        "replayed_task",
+        "unapproved",
+        "revise",
+        "version_conflict",
+    ],
+)
+def test_plan_worker_close_revise_first_locks(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from app.db.tables.notify import notification_refs, notifications
+    from app.db.tables.research import alert_rules, alerts, plan_conditions
+    from app.db.tables.users import audit_logs, users
+    from app.notify import transport
+    from app.notify.service import bucket_key
+    from app.plans import worker
+    from app.workers import jobs
+
+    client = batch.world.client(batch.owner)
+    engine = batch.world.engine
+    expected: dict[str, list[tuple[Any, ...]]] = {"users": [(batch.user,)]}
+    task = case in {"empty_task", "replayed_task", "unapproved", "merged_notice"}
+    pushed = []
+    monkeypatch.setattr(jobs, "_redis", lambda *_: Mock())
+    monkeypatch.setattr(transport, "publish", lambda *args: pushed.append(args))
+    monkeypatch.setattr(transport, "enqueue", lambda *args: pushed.append(args))
+    monkeypatch.setattr(transport, "flush", lambda *_: None)
+
+    def isolated(conn: Connection, *, app_env: str) -> None:
+        assert app_env == "test"
+        assert conn.scalar(text("select current_database()")).startswith("m1206_cd02_")
+
+    monkeypatch.setattr(worker, "require_isolated", isolated)
+    head = None
+    snapshot = None
+    if case not in {"empty_check", "empty_task", "replayed_task", "unapproved"}:
+        cond = {
+            "kind": "trigger",
+            "description": "虚构条件",
+            "type": "date",
+            "params": {"on": BASE.date().isoformat()},
+        }
+        if case == "quote_existing_rule":
+            cond.update(type="price_above", params={"price": "1"})
+        body = {
+            "security_code": CODE,
+            "action": "buy",
+            "rationale": "虚构计划",
+            "conditions": [cond],
+        }
+        response = client.post("/api/v1/plans", json=body)
+        assert response.status_code == 201
+        head = uuid.UUID(response.json()["id"])
+        expected["action_plans"] = [(head,)]
+        if case in {"revise", "version_conflict"}:
+            del expected["users"]
+        with engine.begin() as conn:
+            condition_id = conn.execute(select(plan_conditions.c.id)).scalar_one()
+            if case == "quote_existing_rule":
+                conn.execute(
+                    insert(alert_rules).values(
+                        id=uuid.uuid5(condition_id, "alert_rule"),
+                        user_id=batch.user,
+                        origin="plan_condition",
+                        plan_condition_id=condition_id,
+                        security_code=CODE,
+                        type="price_above",
+                        params={"price": "1"},
+                    )
+                )
+                snapshot = uuid.uuid4()
+                stamp = BASE.isoformat()
+                assembly.persist(
+                    conn,
+                    batch.user,
+                    snapshot,
+                    {
+                        "schema_version": worker.SCHEMA,
+                        "synthetic": True,
+                        "security_code": CODE,
+                        "account_id": None,
+                        "data_as_of": stamp,
+                        "available_at": stamp,
+                        "expires_at": (BASE + dt.timedelta(minutes=1)).isoformat(),
+                        "price": "10",
+                        "data_status": "fresh",
+                        "is_suspended": False,
+                    },
+                    BASE,
+                )
+            if case == "merged_notice":
+                key = bucket_key("plan_triggered", CODE, "plan_condition", str(condition_id), BASE)
+                notice = _id(
+                    conn,
+                    notifications,
+                    user_id=batch.user,
+                    kind="plan_triggered",
+                    severity="attention",
+                    dedup_key=key,
+                    title="虚构提醒",
+                    security_code=CODE,
+                    created_at=BASE,
+                    updated_at=BASE,
+                    merged_count=1,
+                )
+                expected["notifications"] = [(notice,)]
+            if case == "deduplicated":
+                assert len(worker.check(conn, batch.user, BASE, app_env="test")["triggered"]) == 1
+    elif case == "unapproved":
+        with engine.begin() as conn:
+            conn.execute(update(users).where(users.c.id == batch.user).values(status="pending"))
+    elif case == "replayed_task":
+        assert worker.task(batch.world.settings, str(batch.user), BASE.isoformat()) == 0
+
+    with _business_sql(engine) as log:
+        if case in {"revise", "version_conflict"}:
+            reply = client.post(
+                f"/api/v1/plans/{head}/versions",
+                json={
+                    **body,
+                    "change_reason": "虚构修订",
+                    "base_version_no": 1 if case == "revise" else 2,
+                },
+            )
+            assert reply.status_code == (201 if case == "revise" else 409), reply.text
+        elif task:
+            count = worker.task(batch.world.settings, str(batch.user), BASE.isoformat())
+            assert count == int(case == "merged_notice")
+        else:
+            with engine.begin() as conn:
+                result = worker.check(conn, batch.user, BASE, app_env="test")
+            assert len(result["triggered"]) == int(case in {"date", "quote_existing_rule"})
+    keys, writes = _first_keys(log)
+    assert keys == expected
+    foreign_keys = [
+        (sql.split("FOR KEY SHARE OF ")[1].split()[0], value)
+        for _, sql, params, _ in log
+        if "FOR KEY SHARE OF" in sql
+        for key, value in params.items()
+        if key.startswith("param_")
+    ]
+    if case in {"date", "merged_notice"}:
+        assert foreign_keys == [("plan_conditions", condition_id)]
+    elif case == "quote_existing_rule":
+        assert foreign_keys == [
+            ("alert_rules", uuid.uuid5(condition_id, "alert_rule")),
+            ("data_snapshots", snapshot),
+        ]
+    else:
+        assert not foreign_keys
+    first = {
+        "revise": "plan_versions",
+        "date": "alert_rules",
+        "quote_existing_rule": "alerts",
+        "merged_notice": "alert_rules",
+        "empty_task": "data_snapshots",
+    }.get(case)
+    assert writes[:1] == ([first] if first else [])
+    alert_rows, refs, audits = contents(batch.world, alerts, notification_refs, audit_logs)
+    if case in {"date", "quote_existing_rule", "merged_notice", "deduplicated"}:
+        assert len(alert_rows) == len(refs) == 1
+        assert alert_rows[0]._mapping["snapshot_id"] == snapshot
+        assert sum(row._mapping["action"] == "plan.condition_triggered" for row in audits) == 1
+    if case == "merged_notice":
+        assert pushed
+        (notices,) = contents(batch.world, notifications)
+        assert [row._mapping["merged_count"] for row in notices] == [2]
+    if case in {"empty_task", "replayed_task", "unapproved"}:
+        (receipts,) = contents(batch.world, data_snapshots)
+        assert len(receipts) == int(case != "unapproved")
+        if receipts:
+            assert receipts[0]._mapping["items"]["observations"] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "attach",
+        "attach_empty",
+        "archive",
+        "archive_replay",
+        "archive_gates",
+        "archive_terminal",
+        "write_hold",
+        "post_close_mixed",
+    ],
+)
+def test_archive_candidate_first_locks_by_entry(batch: Batch, case: str) -> None:
+    from app.suggestions import service as suggestions_service
+    from app.suggestions.models import SuggestionInput
+
+    engine = batch.world.engine
+    row = batch.add()
+    signal_id = row.candidate_signal_id
+    assert signal_id is not None
+    restriction = batch.restrict(_bj(8))
+    other = batch.add(code="999995.SH")
+    with engine.connect() as conn:
+        strategy = conn.scalar(
+            select(strategy_versions.c.strategy_id).where(
+                strategy_versions.c.id == row.strategy_version_id
+            )
+        )
+    expected: dict[str, list[tuple[Any, ...]]] = {
+        "users": [(batch.user,)],
+        "securities": [(CODE,)],
+        "strategy_instances": [(row.instance_id,)],
+        "accounts": [(batch.account,)],
+        "strategy_versions": [(row.strategy_version_id,)],
+        "strategies": [(strategy,)],
+        "candidate_signals": [(signal_id, BASE)],
+    }
+    content = SuggestionInput(
+        engine_policy_id=batch.policy._mapping["id"],
+        security_code=CODE,
+        snapshot_id=uuid.uuid4(),
+        feature_set_version=row.signal.feature_set_version,
+        conclusions=[row],
+        data_status=DataStatus.FRESH,
+        data_as_of=BASE,
+        gaps=[],
+        suitable=[],
+        user_overridden=False,
+        created_at=BASE,
+    )
+    if case in {"archive", "archive_replay", "archive_terminal"}:
+        with engine.begin() as conn:
+            assembly.persist(
+                conn,
+                batch.user,
+                content.snapshot_id,
+                suggestions_service.snapshot_items(content),
+                BASE,
+            )
+            if case == "archive_replay":
+                suggestions_service.archive(conn, user_id=batch.user, content=content)
+                expected["suggestion_threads"] = [(conn.scalar(select(suggestion_threads.c.id)),)]
+                expected["suggestions"] = [(conn.scalar(select(suggestions.c.id)),)]
+            elif case == "archive_terminal":
+                service.transition(
+                    conn,
+                    service.owned_signal(conn, batch.user, signal_id),
+                    "dismissed",
+                    "user",
+                    BASE,
+                )
+    if case == "attach":
+        expected = {
+            "users": [(batch.user,)],
+            "user_restrictions": [(restriction,)],
+            "candidate_signals": [(signal_id, BASE)],
+        }
+    if case == "archive_gates":
+        expected["user_restrictions"] = [(restriction,)]
+    if case == "write_hold":
+        expected = {"users": [(batch.user,)]}
+    facts = MarketFacts(
+        price=Decimal("12"),
+        required_cash=Decimal("1200"),
+        is_suspended=False,
+        list_days=100,
+        limit_locked_up=False,
+        limit_locked_down=False,
+    )
+    with _business_sql(engine) as log, engine.begin() as conn:
+        if case.startswith("attach"):
+            service.attach_cooling_to_candidates(
+                conn, batch.user, {signal_id} if case == "attach" else set(), BASE
+            )
+        elif case == "archive_gates":
+            assert assembly.archive_conclusions(
+                conn, batch.user, CODE, [row], batch.policy, settings=batch.world.settings
+            )["changed"]
+        elif case == "archive_terminal":
+            with pytest.raises(ValueError, match="suggestion_candidate_mismatch_or_terminal"):
+                suggestions_service.archive(conn, user_id=batch.user, content=content)
+        elif case in {"archive", "archive_replay"}:
+            result = suggestions_service.archive(conn, user_id=batch.user, content=content)
+            assert result["changed"] is (case == "archive")
+        elif case == "write_hold":
+            result = service.write_candidate(
+                conn,
+                user_id=batch.user,
+                instance_id=row.instance_id,
+                content=row.signal.model_copy(update={"proposed_action": "hold"}),
+                facts=facts,
+                market_rules=batch.world.settings.business.market_rules,
+            )
+            assert result["diagnostic"] == "no_candidate_action"
+        else:
+
+            def produce(instance: Row[Any]) -> list[tuple[Any, MarketFacts]]:
+                if instance._mapping["id"] == other.instance_id:
+                    raise ValueError("invalid_fictional_input")
+                if instance._mapping["id"] == row.instance_id:
+                    return [(row.signal, facts)]
+                return []
+
+            result_rows = service.post_close_for_user(
+                conn,
+                user_id=batch.user,
+                produce=produce,
+                market_rules=batch.world.settings.business.market_rules,
+            )
+            assert sorted(r["diagnostic"] for r in result_rows) == [
+                "instance_failed",
+                "snapshot_already_evaluated",
+            ]
+            expected.pop("candidate_signals")
+            expected["user_restrictions"] = [(restriction,)]
+    keys, writes = _first_keys(log)
+    assert keys == ({} if case == "attach_empty" else expected)
+    first = {
+        "archive": "suggestion_threads",
+        "archive_gates": "data_snapshots",
+        "attach": "non_executable_reasons",
+    }
+    assert writes[:1] == ([first[case]] if case in first else [])
+    if case in {"archive_gates", "attach"}:
+        (reason_rows,) = contents(batch.world, non_executable_reasons)
+        assert [(r._mapping["signal_id"], r._mapping["code"]) for r in reason_rows] == [
+            (signal_id, "COOLING_OFF")
+        ]
+
+
+@pytest.mark.parametrize("source", ["owned", "offline"])
+def test_daily_scope_expands_before_first_dml(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from decimal import Decimal
+
+    from app.db.tables.realtime import pipeline_runs
+    from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
+    from app.replay.baseline import VERSION, manifest_hash
+    from app.workers import daily
+
+    _runnable_event(batch, monkeypatch, seed_prior=False)
+    with batch.world.engine.begin() as conn:
+        codes = [CODE, "999992.SZ"]
+        conn.execute(
+            insert(securities).values(
+                code=codes[1],
+                type="stock",
+                name="虚构证券",
+                exchange="SZ",
+                board="main",
+                listing_status="listed",
+            )
+        )
+        _id(conn, watchlist_items, user_id=batch.user, security_code=codes[1])
+        if source == "owned":
+            ten = Decimal(10)
+            bars = [
+                DailyBar(code, BASE.date(), "none", ten, ten, ten, ten, None, ten, ten, None)
+                for code in codes
+            ]
+            # Fictional OHLCV, disposable fixture DB, same daily-bar writer as the reader's source.
+            licence = conn.scalar(
+                select(user_data_licences.c.id).where(user_data_licences.c.user_id == batch.user)
+            )
+            upsert_daily_bars(
+                conn,
+                DailyBarsResult(bars),
+                source="mairui",
+                licence_id=licence,
+                fetched_at=_bj(2, 17, 11),
+            )
+            _id(
+                conn,
+                pipeline_runs,
+                kind="daily_batch",
+                step="daily_bars.fetch",
+                run_date=BASE.date(),
+                status="ok",
+                stats={"user_id": str(batch.user)},
+                started_at=BASE,
+            )
+        else:
+            raw = conn.scalar(
+                select(data_snapshots.c["items"]).where(data_snapshots.c.licence_id.is_not(None))
+            )
+            assert isinstance(raw, dict)
+            instruments = [
+                {**raw["instrument"], "security_code": code, "factors": raw["factors"]}
+                for code in codes
+            ]
+            payload = {
+                "schema_version": VERSION,
+                "sessions": raw["sessions"],
+                "instruments": instruments,
+            }
+            _id(
+                conn,
+                data_snapshots,
+                user_id=batch.user,
+                purpose="report",
+                items=payload,
+                hash=manifest_hash(payload),
+                created_at=BASE,
+            )
+
+    def isolated(conn: Connection, *, app_env: str) -> None:
+        assert app_env == "test"
+        assert conn.scalar(text("select current_database()")).startswith("m1206_cd02_")
+
+    monkeypatch.setattr(daily, "require_isolated", isolated)
+    cfg = batch.world.settings.model_copy(
+        update={"daily_bars_source": "off" if source == "offline" else "fake"}
+    )
+    rounds = _resume_between_reads(batch, monkeypatch, 1)
+    with _business_sql(batch.world.engine) as log, batch.world.engine.begin() as conn:
+        result = daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
+    assert len(rounds) == 2
+    assert rounds[0] == rounds[1]
+    own = [entry for entry in log if entry[0] == rounds[0]]
+    rollback = next(i for i, (_, sql, _, _) in enumerate(own) if sql.startswith("ROLLBACK TO"))
+    _, first_writes = _first_keys(own[:rollback])
+    keys, writes = _first_keys(own[rollback + 1 :])
+    assert first_writes == []
+    assert writes[0] == "data_snapshots"
+    assert keys["securities"] == [(code,) for code in codes]
+    assert len(keys["strategy_instances"]) == 2
+    assert len(result["suggestion_ids"]) == 2
+    with batch.world.engine.connect() as conn:
+        heads = conn.execute(
+            select(suggestion_threads).where(suggestion_threads.c.user_id == batch.user)
+        ).all()
+        assert {str(h._mapping["current_suggestion_id"]) for h in heads} == set(
+            result["suggestion_ids"]
+        )
+        assert {h._mapping["security_code"] for h in heads} == set(codes)
+        if source == "owned":
+            stored = conn.execute(
+                select(data_snapshots).where(
+                    data_snapshots.c.id == uuid.UUID(result["owned_snapshot_id"])
+                )
+            ).one()
+            assert stored._mapping["hash"] == manifest_hash(stored._mapping["items"])
+
+
+def test_handoff_scope_expands_before_first_dml(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.features.pipeline import FEATURE_SET_VERSION
+    from app.intraday import engine as intraday
+    from app.strategy.instances.service import operate
+    from app.strategy.instances.state import InstanceOp
+
+    retained = batch.add(feature_set_version=FEATURE_SET_VERSION)
+    batch.archive()
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False)
+    with batch.world.engine.begin() as conn:
+        operate(conn, batch.user, retained.instance_id, InstanceOp.PAUSE)
+    rounds = _resume_between_reads(batch, monkeypatch, 1)
+    deliveries = []
+    monkeypatch.setattr(intraday, "publish", lambda *args: deliveries.append(args[2]))
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    with _business_sql(batch.world.engine) as log:
+        assert intraday.handoff(batch.world.settings, eid, Mock()) == 1
+    assert len(rounds) == 2
+    assert rounds[0] == rounds[1]
+    own = [entry for entry in log if entry[0] == rounds[0]]
+    rollback = next(i for i, (_, sql, _, _) in enumerate(own) if sql.startswith("ROLLBACK TO"))
+    assert _first_keys(own[:rollback])[1] == []
+    keys, writes = _first_keys(own[rollback + 1 :])
+    assert writes[0] == "data_snapshots"
+    assert (retained.instance_id,) in keys["strategy_instances"]
+    assert "suggestion" in deliveries
+    with batch.world.engine.begin() as conn:
+        projection = conn.execute(select(signal_event_projections)).one()
+        assert len(projection._mapping["instance_ids"]) == 2
+        assert retained.instance_id not in projection._mapping["instance_ids"]
+        refs = conn.scalars(select(intraday_candidate_refs.c.candidate_id)).all()
+        latest = conn.execute(select(suggestions).where(suggestions.c.status == "active")).one()
+        assert set(latest._mapping["candidate_signal_ids"]) == {*refs, retained.candidate_signal_id}
+    assert intraday.handoff(batch.world.settings, eid, Mock()) == 0
+
+
+def test_scope_rollback_releases_rows_before_advisories(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.db.tables.users import users
+
+    rounds = _resume_between_reads(batch, monkeypatch, 1)
+    checked = []
+    rolled_back = False
+
+    def probe(
+        conn: Connection,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        many: bool,
+    ) -> None:
+        nonlocal rolled_back
+        if statement.startswith("ROLLBACK TO SAVEPOINT scope_discovery"):
+            rolled_back = True
+        if not rolled_back or not statement.startswith("RELEASE SAVEPOINT scope_discovery"):
+            return
+        rolled_back = False
+        with batch.world.engine.begin() as other:
+            pid = _backend_pid(other)
+            assert pid != _backend_pid(conn)
+            assert (
+                other.scalar(
+                    select(users.c.id).where(users.c.id == batch.user).with_for_update(nowait=True)
+                )
+                == batch.user
+            )
+            assert not other.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,74))"),
+                {"key": str(batch.user)},
+            )
+            assert not other.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": "risk-events:" + str(batch.user)},
+            )
+            checked.append(pid)
+
+    with (
+        _listen(batch.world.engine, "after_cursor_execute", probe),
+        batch.world.engine.begin() as conn,
+    ):
+        _daily_without_market_data(batch, conn)
+    assert len(checked) == 1
+    assert len(rounds) == 2
+
+
+@pytest.mark.parametrize("error", ["lock_timeout", "validation"])
+def test_discovery_does_not_retry_other_failures(batch: Batch, error: str) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from app.db.tables.users import users
+    from app.signals.locks import LockScope, verified
+
+    with batch.world.engine.begin() as blocker:
+        blocker.execute(select(users.c.id).where(users.c.id == batch.user).with_for_update())
+        calls = []
+
+        def discover(scope: LockScope) -> None:
+            calls.append(1)
+            if error == "validation":
+                raise ValueError("invalid_fixture_input")
+            scope.include(conn, users, select(users).where(users.c.id == batch.user))
+
+        with (
+            pytest.raises((ValueError, OperationalError)) as exc,
+            batch.world.engine.begin() as conn,
+        ):
+            conn.exec_driver_sql("SET LOCAL lock_timeout = '100ms'")
+            verified(conn, discover)
+        if error == "lock_timeout":
+            assert isinstance(exc.value, OperationalError)
+            assert getattr(exc.value.orig, "sqlstate", None) == "55P03"
+        else:
+            assert str(exc.value) == "invalid_fixture_input"
+        assert calls == [1]
+
+
+def test_archive_conclusions_freezes_gate_inputs(batch: Batch) -> None:
+    from app.features.pipeline import FEATURE_SET_VERSION
+    from app.strategy.instances.service import operate
+    from app.strategy.instances.state import InstanceOp
+
+    retained = batch.add(stop=True, feature_set_version=FEATURE_SET_VERSION)
+    saved = batch.archive([retained])
+    carry = uuid.UUID(saved["suggestion"]["snapshot_id"])
+    with batch.world.engine.begin() as conn:
+        operate(conn, batch.user, retained.instance_id, InstanceOp.PAUSE)
+        conn.execute(
+            update(user_restrictions)
+            .where(user_restrictions.c.user_id == batch.user)
+            .values(removed_at=BASE)
+        )
+    fresh = batch.add(stop=True, feature_set_version=FEATURE_SET_VERSION)
+    assert fresh.candidate_signal_id is not None
+    history_owner = cd02.Owner(batch.user, batch.account, fresh.instance_id)
+    batch.world.record(history_owner, BASE.isoformat(), at=BASE)
+    with batch.world.engine.begin() as conn:
+        draft = _id(
+            conn,
+            plan_drafts,
+            user_id=batch.user,
+            security_code=CODE,
+            action="buy",
+            signal_ids=[fresh.candidate_signal_id],
+            created_at=BASE,
+            expires_at=_bj(9),
+        )
+        service.transition(
+            conn,
+            service.owned_signal(conn, batch.user, fresh.candidate_signal_id),
+            "drafted",
+            "user",
+            BASE,
+        )
+        stored = conn.execute(select(user_restrictions)).all()
+        assert len(stored) == 2
+        conn.execute(
+            update(user_restrictions)
+            .where(user_restrictions.c.user_id == batch.user)
+            .values(removed_at=BASE)
+        )
+        by_instance = {
+            r._mapping["detail"]["event_key"].split(":")[2]: uuid.UUID(
+                r._mapping["detail"]["payload"]["id"]
+            )
+            for r in conn.execute(select(risk_events))
+        }
+        placeholder = next(
+            r._mapping["id"]
+            for r in stored
+            if r._mapping["source_risk_event_id"] == by_instance[str(fresh.instance_id)]
+        )
+    extra = batch.add("hold", stop=True, feature_set_version=FEATURE_SET_VERSION)
+    before = contents(batch.world, risk_events, non_executable_reasons)
+    with _business_sql(batch.world.engine) as log:
+        result = batch.archive([fresh, extra, retained], carry_from_snapshot_id=carry)
+    keys, writes = _first_keys(log)
+    assert keys["user_restrictions"] == [(placeholder,)]
+    assert writes[0] == "data_snapshots"
+    assert keys["plan_drafts"] == [(draft,)]
+    assert result["changed"]
+    with batch.world.engine.connect() as observer:
+        for prior in stored:
+            assert (
+                observer.scalar(
+                    select(user_restrictions.c.removed_at).where(
+                        user_restrictions.c.id == prior._mapping["id"]
+                    )
+                )
+                == BASE
+            )
+        prior_ids = {r._mapping["id"] for r in before[0]}
+        changed = observer.execute(
+            select(risk_events).where(risk_events.c.id.not_in(prior_ids))
+        ).all()
+        assert changed
+        assert all(str(r._mapping["suggestion_id"]) == result["suggestion"]["id"] for r in changed)
+        old_reasons = {r._mapping["id"] for r in before[1]}
+        assert set(
+            observer.scalars(
+                select(non_executable_reasons.c.signal_id).where(
+                    non_executable_reasons.c.id.not_in(old_reasons)
+                )
+            )
+        ) == {fresh.candidate_signal_id}
+
+
+@pytest.mark.parametrize("entry", ["prepare", "record", "risk_worker"])
+def test_risk_first_locks_by_entry(batch: Batch, entry: str) -> None:
+    from app.risk import worker
+
+    row = batch.add(stop=True)
+    batch.archive()
+    owner = cd02.Owner(batch.user, batch.account, row.instance_id)
+    with batch.world.engine.begin() as conn:
+        head = conn.execute(select(suggestions)).one()
+        suggestion_id = head._mapping["id"]
+        placeholder = conn.scalar(select(user_restrictions.c.id))
+        conn.execute(
+            update(user_restrictions)
+            .where(user_restrictions.c.id == placeholder)
+            .values(removed_at=BASE)
+        )
+    expected = {"users": [(batch.user,)], "user_restrictions": [(placeholder,)]}
+    if entry != "prepare":
+        expected["suggestions"] = [(suggestion_id,)]
+    if entry == "risk_worker":
+        batch.world.run(at=BASE)
+        other = batch.world.owner()
+        with batch.world.engine.connect() as conn:
+            second = conn.scalar(
+                select(suggestions.c.id).where(suggestions.c.user_id == other.user)
+            )
+        expected["users"] = sorted([(batch.user,), (other.user,)])
+        expected["suggestions"] = sorted([(suggestion_id,), (second,)])
+    with _business_sql(batch.world.engine) as log:
+        if entry == "risk_worker":
+            assert worker.task(batch.world.settings) == 2
+        else:
+            point = observation("rc1.event_at:stop_loss", BASE.isoformat(), BASE, "synthetic")
+            args: dict[str, Any] = {
+                "owner": owner.user,
+                "account_id": owner.account,
+                "instance_id": owner.instance,
+                "code": CODE,
+                "name": "虚构证券",
+                "controls": [_stop_loss_control([point.id])],
+                "evidence": [point.model_dump(mode="json")],
+                "at": BASE,
+                "cooling_off_days": 3,
+            }
+            with batch.world.engine.begin() as conn:
+                if entry == "prepare":
+                    events.prepare(conn, [], **args)
+                else:
+                    events.record(conn, suggestion_id=suggestion_id, **args)
+    keys, _ = _first_keys(log)
+    assert keys == expected
+    if entry == "risk_worker":
+        owners = sorted([batch.user, other.user])
+        advisory = [(sql, params) for _, sql, params, _ in log if "pg_advisory_xact_lock" in sql]
+        assert [params["owner"] for _, params in advisory[:2]] == list(map(str, owners))
+        assert [params["key"] for _, params in advisory[2:]] == [
+            "risk-events:" + str(u) for u in owners
+        ]
+    with batch.world.engine.connect() as conn:
+        assert (
+            conn.scalar(
+                select(user_restrictions.c.removed_at).where(user_restrictions.c.id == placeholder)
+            )
+            == BASE
+        )
+
+
+def test_plan_fk_locks_use_referenced_parents(batch: Batch) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from app.db.tables.research import alert_rules, alerts, plan_conditions
+    from app.plans import worker
+
+    client = batch.world.client(batch.owner)
+    body = {
+        "security_code": CODE,
+        "action": "buy",
+        "rationale": "虚构计划",
+        "conditions": [
+            {
+                "kind": "trigger",
+                "description": "虚构日期",
+                "type": "date",
+                "params": {"on": BASE.date().isoformat()},
+            }
+        ],
+    }
+    assert client.post("/api/v1/plans", json=body).status_code == 201
+    with batch.world.engine.begin() as conn:
+        cid = conn.execute(select(plan_conditions.c.id)).scalar_one()
+        rule = uuid.uuid5(cid, "alert_rule")
+        conn.execute(
+            insert(alert_rules).values(
+                id=rule,
+                user_id=batch.user,
+                origin="plan_condition",
+                plan_condition_id=cid,
+                security_code=CODE,
+                type="date",
+                params={"on": BASE.date().isoformat()},
+            )
+        )
+    with batch.world.engine.begin() as writer, batch.world.engine.begin() as observer:
+        assert _backend_pid(writer) != _backend_pid(observer)
+        parents = set(
+            observer.scalars(
+                text("""
+            SELECT confrelid::regclass::text FROM pg_constraint
+             WHERE conrelid='app.alerts'::regclass AND contype='f'
+        """)
+            )
+        )
+        assert {"app.alert_rules", "app.users", "app.data_snapshots"} <= parents
+        assert len(worker.check(writer, batch.user, BASE)["triggered"]) == 1
+        query = select(alert_rules.c.id).where(alert_rules.c.id == rule)
+        assert observer.scalar(query.with_for_update(key_share=True, nowait=True)) == rule
+        with pytest.raises(OperationalError) as exc, observer.begin_nested():
+            observer.execute(query.with_for_update(nowait=True))
+        assert getattr(exc.value.orig, "sqlstate", None) == "55P03"
+    with batch.world.engine.connect() as conn:
+        alert = conn.execute(select(alerts)).one()
+        assert alert._mapping["rule_id"] == rule
+        assert alert._mapping["snapshot_id"] is None
+
+
+@pytest.mark.parametrize("operation", ["close", "revise"])
+@pytest.mark.parametrize("worker_first", [True, False], ids=["worker_first", "user_first"])
+def test_plan_worker_serializes_first_locks(
+    batch: Batch, record_property: Callable[[str, Any], None], operation: str, worker_first: bool
+) -> None:
+    from app.db.tables.research import alerts
+    from app.plans import worker
+
+    client = batch.world.client(batch.owner)
+    body = {
+        "security_code": CODE,
+        "action": "buy",
+        "rationale": "虚构计划",
+        "conditions": [
+            {
+                "kind": "trigger",
+                "description": "虚构日期",
+                "type": "date",
+                "params": {"on": BASE.date().isoformat()},
+            }
+        ],
+    }
+    reply = client.post("/api/v1/plans", json=body)
+    assert reply.status_code == 201
+    head = uuid.UUID(reply.json()["id"])
+
+    def check() -> dict[str, Any]:
+        with batch.world.engine.begin() as conn:
+            return worker.check(conn, batch.user, BASE)
+
+    def change() -> None:
+        path = f"/api/v1/plans/{head}"
+        if operation == "close":
+            assert client.post(path + "/close", json={"status": "done"}).status_code == 200
+        else:
+            revised = {**body, "conditions": [], "base_version_no": 1, "change_reason": "虚构修订"}
+            assert client.post(path + "/versions", json=revised).status_code == 201
+
+    with _business_sql(batch.world.engine) as log:
+        if worker_first:
+            result, _ = serialize(batch, record_property, check, change)
+        else:
+            _, result = serialize(batch, record_property, change, check)
+    assert len(result["triggered"]) == int(worker_first)
+    pids = list(
+        dict.fromkeys(pid for pid, sql, _, _ in log if "hashtextextended" in sql and ",74)" in sql)
+    )
+    assert len(pids) == 2
+    for i, pid in enumerate(pids):
+        keys, _ = _first_keys([entry for entry in log if entry[0] == pid])
+        is_worker = (i == 0) == worker_first
+        expected = {"users": [(batch.user,)]} if is_worker else {}
+        if not (is_worker and not worker_first and operation == "close"):
+            expected["action_plans"] = [(head,)]
+        assert keys == expected
+    (saved,), versions, hits = contents(batch.world, action_plans, plan_versions, alerts)
+    assert saved._mapping["status"] == ("done" if operation == "close" else "active")
+    current = next(v for v in versions if v._mapping["id"] == saved._mapping["current_version_id"])
+    assert current._mapping["version_no"] == (2 if operation == "revise" else 1)
+    assert len(hits) == int(worker_first)
+
+
+@pytest.mark.parametrize("entry", ["direct", "post_close"])
+def test_new_candidates_lock_all_reverse_drafts(batch: Batch, entry: str) -> None:
+    from app.signals.models import SignalInput
+
+    codes = [CODE, "999992.SZ"] if entry == "post_close" else [CODE]
+    facts = MarketFacts(
+        price=Decimal("12"),
+        required_cash=Decimal("1200"),
+        is_suspended=False,
+        list_days=100,
+        limit_locked_up=False,
+        limit_locked_down=False,
+    )
+    inputs: dict[uuid.UUID, SignalInput] = {}
+    peers: dict[uuid.UUID, uuid.UUID] = {}
+    snapshots: set[uuid.UUID] = set()
+    rules = batch.world.settings.business.market_rules
+    for code in codes:
+        seller = batch.add("sell", code=code)
+        buyer = batch.add("hold", code=code)
+        signal = buyer.signal.model_copy(
+            update={"proposed_action": Action.BUY, "snapshot_id": uuid.uuid4()}
+        )
+        inputs[buyer.instance_id] = signal
+        snapshots.update([signal.snapshot_id, seller.signal.snapshot_id])
+        peer = seller.candidate_signal_id
+        assert peer is not None
+        with batch.world.engine.begin() as conn:
+            assembly.persist(
+                conn, batch.user, signal.snapshot_id, service.snapshot_items(signal, facts), BASE
+            )
+            peers[peer] = _id(
+                conn,
+                plan_drafts,
+                user_id=batch.user,
+                security_code=code,
+                action="sell",
+                signal_ids=[peer],
+                created_at=BASE,
+                expires_at=_bj(9),
+            )
+            service.transition(
+                conn, service.owned_signal(conn, batch.user, peer), "drafted", "user", BASE
+            )
+
+    with _business_sql(batch.world.engine) as log, batch.world.engine.begin() as conn:
+        if entry == "direct":
+            ((instance, signal),) = inputs.items()
+            outcomes = [
+                service.write_candidate(
+                    conn,
+                    user_id=batch.user,
+                    instance_id=instance,
+                    content=signal,
+                    facts=facts,
+                    market_rules=rules,
+                )
+            ]
+        else:
+
+            def produce(instance: Row[Any]) -> list[tuple[SignalInput, MarketFacts]]:
+                identifier = instance._mapping["id"]
+                return [(inputs[identifier], facts)] if identifier in inputs else []
+
+            outcomes = service.post_close_for_user(
+                conn, user_id=batch.user, produce=produce, market_rules=rules
+            )
+    keys, writes = _first_keys(log)
+    assert keys["plan_drafts"] == sorted((draft,) for draft in peers.values())
+    assert keys["candidate_signals"] == sorted((sid, BASE) for sid in peers)
+    assert keys["strategy_instances"] == sorted((identifier,) for identifier in inputs)
+    assert keys["securities"] == sorted((code,) for code in codes)
+    assert writes[0] == "candidate_signals"
+    assert {
+        v
+        for _, sql, params, _ in log
+        if "FOR KEY SHARE OF data_snapshots" in sql
+        for k, v in params.items()
+        if k.startswith("param_")
+    } == snapshots
+    new = {uuid.UUID(str(result["id"])) for result in outcomes}
+    reasons, history = contents(batch.world, non_executable_reasons, candidate_signal_events)
+    assert {
+        r._mapping["signal_id"] for r in reasons if r._mapping["code"] == "STRATEGY_CONFLICT"
+    } == new | peers.keys()
+    for sid, draft in peers.items():
+        marks = [
+            e._mapping["detail"]
+            for e in history
+            if e._mapping["signal_id"] == sid and e._mapping["from_state"] == "drafted"
+        ]
+        assert [m["pending_draft_ids"] for m in marks] == [[str(draft)]]
+
+
+@pytest.mark.parametrize("entry", ["schedule", "manual", "budget", "plan", "delete"])
+def test_release_scope_keeps_original_draft_at_deadline(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    from app.plans import budgets
+    from app.plans.service import release_closed_plan_reasons
+
+    sid, draft, _, rid, restriction = _interrupted_candidate(batch, entry)
+    with batch.world.engine.begin() as conn:
+        decoy = _id(
+            conn,
+            plan_drafts,
+            user_id=batch.user,
+            security_code=CODE,
+            action="buy",
+            signal_ids=[sid],
+            created_at=BASE,
+            expires_at=_bj(12),
+        )
+    at = batch.world.at = _bj(9)
+    monkeypatch.setattr(service, "database_now", lambda _: at)
+    client = batch.world.client(batch.owner)
+    with _business_sql(batch.world.engine) as log:
+        if entry == "delete":
+            assert client.delete(f"{API}/{restriction}").status_code == 200
+        elif entry == "manual":
+            assert (
+                client.post(
+                    f"/api/v1/non-executable-reasons/{rid}/release",
+                    json={"confirm": True, "note": None},
+                ).status_code
+                == 200
+            )
+        else:
+            with batch.world.engine.begin() as conn:
+                if entry == "schedule":
+                    assert service.release_due_schedule_reasons(
+                        conn, user_id=batch.user, at=at
+                    ) == [rid]
+                elif entry == "budget":
+                    budgets.refresh_reasons(
+                        conn, batch.user, [service.owned_signal(conn, batch.user, sid)], at
+                    )
+                else:
+                    assert release_closed_plan_reasons(conn, batch.user, CODE, uuid.uuid4()) == [
+                        str(rid)
+                    ]
+    keys, _ = _first_keys(log)
+    assert keys["plan_drafts"] == [(draft,)]
+    assert (decoy,) not in keys["plan_drafts"]
+    signals, reasons = contents(batch.world, candidate_signals, non_executable_reasons)
+    assert signals[0]._mapping["state"] == reasons[0]._mapping["status"] == "released"
+
+
+def test_nested_scope_budget_and_waiter(batch: Batch, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.risk.events import lock_risk
+    from app.signals.locks import LockScope, ScopeUnstableError, discover_before_write, verified
+
+    engine = batch.world.engine
+    rounds = _resume_between_reads(batch, monkeypatch, 3)
+    ready = Event()
+    waiting_pid = []
+    attempts = []
+
+    def waiting_writer() -> None:
+        assert ready.wait(WATCHDOG)
+        with engine.begin() as conn:
+            waiting_pid.append(_backend_pid(conn))
+            lock_risk(conn, batch.user)
+            service.post_close_for_user(
+                conn,
+                user_id=batch.user,
+                produce=lambda _: [],
+                market_rules=batch.world.settings.business.market_rules,
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(waiting_writer)
+        with pytest.raises(ScopeUnstableError), engine.begin() as conn:
+            lock_risk(conn, batch.user)
+
+            def attempt() -> None:
+                attempts.append(_backend_pid(conn))
+                if len(attempts) == 3:
+                    ready.set()
+                    with engine.connect() as probe:
+                        _wait_for(
+                            lambda: (
+                                waiting_pid
+                                and probe.scalar(
+                                    text("SELECT :pid=ANY(pg_blocking_pids(:waiter))"),
+                                    {"pid": attempts[0], "waiter": waiting_pid[0]},
+                                )
+                            )
+                        )
+
+                def discover(scope: LockScope) -> None:
+                    scope.include(
+                        conn,
+                        strategy_instances,
+                        select(strategy_instances).where(
+                            strategy_instances.c.user_id == batch.user,
+                            strategy_instances.c.status == "active",
+                        ),
+                    )
+
+                verified(conn, discover)
+
+            discover_before_write(conn, attempt)
+        future.result(WATCHDOG)
+    assert attempts == [attempts[0]] * 3
+    assert rounds == [*attempts, *waiting_pid]
+    assert attempts[0] != waiting_pid[0]
+
+
+@pytest.mark.parametrize("entry", ["scoped_schedule", "replay", "standalone_last_reason", "empty"])
+def test_schedule_orphan_and_explicit_reason_scope(batch: Batch, entry: str) -> None:
+    owner, engine = batch.user, batch.world.engine
+    if entry == "standalone_last_reason":
+        sid, draft, _, active_id, _ = _interrupted_candidate(batch, "manual")
+        with engine.begin() as conn:
+            conn.execute(
+                update(non_executable_reasons)
+                .where(non_executable_reasons.c.id == active_id)
+                .values(status="released", released_by="system", released_at=BASE)
+            )
+        with _business_sql(engine) as log, engine.begin() as conn:
+            service.release_last_reason(conn, service.owned_signal(conn, owner, sid), BASE)
+        keys, writes = _first_keys(log)
+        assert keys == {"candidate_signals": [(sid, BASE)], "plan_drafts": [(draft,)]}
+        assert writes[0] == "candidate_signals"
+        with engine.connect() as conn:
+            assert service.owned_signal(conn, owner, sid)._mapping["state"] == "drafted"
+        return
+
+    orphan = uuid.uuid4()
+    rid = None
+    if entry != "empty":
+        row = batch.add("hold")
+        with engine.begin() as conn:
+            rid = service.add_reason(
+                conn,
+                signal_id=orphan,
+                snapshot_id=row.signal.snapshot_id,
+                user_id=owner,
+                code="COOLING_OFF",
+                release=release_condition("COOLING_OFF", at=_bj(8)),
+                at=BASE,
+                evidence=[],
+            )
+            if entry == "replay":
+                assert service.release_due_schedule_reasons(conn, user_id=owner, at=_bj(8)) == [rid]
+    with _business_sql(engine) as log, engine.begin() as conn:
+        released = service.release_due_schedule_reasons(
+            conn,
+            user_id=owner,
+            at=_bj(8),
+            cooling_ids=[orphan],
+            extra_reason_id=rid if entry == "replay" else None,
+        )
+    keys, writes = _first_keys(log)
+    assert keys == ({"non_executable_reasons": [(rid,)]} if rid else {})
+    assert released == ([rid] if entry == "scoped_schedule" else [])
+    assert writes == (["non_executable_reasons", "reason_status_events"] if released else [])
+
+
+@pytest.mark.parametrize("covered", [True, False], ids=["covered", "last"])
+def test_standalone_recheck_first_locks(batch: Batch, covered: bool) -> None:
+    sid, draft, _, rid, target = _interrupted_candidate(batch, "delete")
+    other = batch.restrict(_bj(12)) if covered else None
+    with batch.world.engine.begin() as conn:
+        restriction = conn.execute(
+            update(user_restrictions)
+            .where(user_restrictions.c.id == target)
+            .values(removed_at=_bj(7))
+            .returning(*user_restrictions.c)
+        ).one()
+    with _business_sql(batch.world.engine) as log, batch.world.engine.begin() as conn:
+        released, remaining, gaps = service.recheck_restriction(
+            conn, user_id=batch.user, restriction=restriction, at=_bj(7)
+        )
+    keys, writes = _first_keys(log)
+    expected = {
+        "user_restrictions": sorted((k,) for k in [target, other] if k is not None),
+        "candidate_signals": [(sid, BASE)],
+        "non_executable_reasons": [(rid,)],
+    }
+    if not covered:
+        expected["plan_drafts"] = [(draft,)]
+    assert keys == expected
+    assert writes[0] == "non_executable_reasons"
+    assert (released, remaining, gaps) == (([], [rid], []) if covered else ([rid], [], []))
+    with batch.world.engine.connect() as observer:
+        assert service.owned_signal(observer, batch.user, sid)._mapping["state"] == (
+            "blocked" if covered else "drafted"
+        )

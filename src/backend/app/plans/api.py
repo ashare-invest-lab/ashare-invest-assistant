@@ -28,6 +28,7 @@ from app.plans.models import (
     PlanVersion,
     VersionInput,
 )
+from app.signals.locks import LockScope, verified
 
 router = APIRouter(tags=["plans"])
 Paging = Annotated[PageParams, Depends(page_params)]
@@ -204,7 +205,22 @@ def version_detail(
 def close(identifier: uuid.UUID, body: Close, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     with engine.begin() as conn:
         s.owner_lock(conn, auth.user_id)
-        row = s.owned(conn, auth.user_id, identifier, True)
+
+        def discover(scope: LockScope) -> None:
+            head = s.owned(conn, auth.user_id, identifier)
+            scope.include(
+                conn,
+                action_plans,
+                select(action_plans).where(
+                    action_plans.c.user_id == auth.user_id, action_plans.c.id == identifier
+                ),
+            )
+            scope.bindings.append((head.status, head.security_code, head.current_version_id))
+            if head.status in s.OPEN:
+                s.closed_plan_scope(conn, scope, auth.user_id, head.security_code, identifier)
+
+        verified(conn, discover)
+        row = s.owned(conn, auth.user_id, identifier)
         if row.status not in s.OPEN:
             s.transition(row.status, body.status, [])
         conn.execute(
@@ -212,7 +228,9 @@ def close(identifier: uuid.UUID, body: Close, auth: AuthDep, engine: EngineDep) 
             .where(action_plans.c.id == identifier)
             .values(status=body.status, updated_at=func.now(), triggered_at=None)
         )
-        released = s.release_closed_plan_reasons(conn, auth.user_id, row.security_code, identifier)
+        released = s.release_closed_plan_reasons(
+            conn, auth.user_id, row.security_code, identifier, planned=True
+        )
         s.audit(
             conn,
             auth.user_id,

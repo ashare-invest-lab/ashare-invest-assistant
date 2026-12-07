@@ -125,6 +125,39 @@ def evaluate_snapshot(
     payload = read(
         conn, user_id, snapshot_id
     )  # identical foreign/missing 404, no global data fallback
+    return evaluate_payload(
+        payload,
+        snapshot_id=snapshot_id,
+        security_code=security_code,
+        as_of=as_of,
+        card=card,
+        spec=spec,
+        registry=registry,
+        market_rules=market_rules,
+        factors=factors,
+        scalars=scalars,
+        holding=holding,
+        lots=lots,
+        entry=entry,
+    )
+
+
+def evaluate_payload(
+    payload: dict[str, Any],
+    *,
+    snapshot_id: uuid.UUID,
+    security_code: str,
+    as_of: dt.datetime,
+    card: dict[str, Any],
+    spec: dict[str, Any],
+    registry: dict[str, dict[str, Any]],
+    market_rules: MarketRulesConfig,
+    factors: list[dict[str, Any]],
+    scalars: list[dict[str, Any]] | None = None,
+    holding: dict[str, Any] | None = None,
+    lots: list[dict[str, Any]] | None = None,
+    entry: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     instrument = next(
         (row for row in payload["instruments"] if row["security_code"] == security_code), None
     )

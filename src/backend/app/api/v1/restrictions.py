@@ -22,6 +22,7 @@ from app.db.tables.signals import user_restrictions
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.schemas.enums import RestrictionKind
 from app.signals import service as signal_service
+from app.signals.locks import LockScope, verified
 
 router = APIRouter(tags=["restrictions"])
 
@@ -356,11 +357,15 @@ def create_restriction(
                 WITH guard AS MATERIALIZED (
                     SELECT CAST(CAST(:owner AS text) AS uuid) AS owner,
                            pg_advisory_xact_lock(hashtextextended(:owner,74))
+                ), locked_owner AS MATERIALIZED (
+                    SELECT u.id FROM app.users u JOIN guard ON u.id=guard.owner
+                    ORDER BY u.id FOR SHARE OF u
                 )
-                SELECT existing.id FROM guard LEFT JOIN LATERAL (
-                    SELECT id FROM app.user_restrictions WHERE user_id=guard.owner
+                SELECT existing.id FROM locked_owner LEFT JOIN LATERAL (
+                    SELECT id FROM app.user_restrictions WHERE user_id=locked_owner.id
                         AND target_type=:target AND target_id=:identifier
-                        AND kind=:kind AND removed_at IS NULL ORDER BY id FOR UPDATE
+                        AND kind=:kind AND removed_at IS NULL
+                    ORDER BY id FOR UPDATE OF user_restrictions
                 ) AS existing ON true
             """),
                 {
@@ -419,24 +424,24 @@ def delete_restriction(
             {"owner": str(auth.user_id)},
         )
         removed_at = _now()
-        # Materialize the ordered row locks before selecting the requested projection.
-        locked = (
-            select(user_restrictions)
-            .where(
-                user_restrictions.c.user_id == auth.user_id,
-                or_(
+
+        def discover(scope: LockScope) -> Any:
+            row = conn.execute(
+                select(user_restrictions).where(
+                    user_restrictions.c.user_id == auth.user_id,
                     user_restrictions.c.id == restriction_id,
-                    user_restrictions.c.removed_at.is_(None),
-                ),
-            )
-            .order_by(user_restrictions.c.id)
-            .with_for_update()
-            .cte("locked_restrictions")
-            .prefix_with("MATERIALIZED")
-        )
-        row = conn.execute(select(locked).where(locked.c.id == restriction_id)).first()
-        if row is None:
-            raise AppError(ErrorCode.NOT_FOUND)
+                )
+            ).first()
+            if row is None:
+                raise AppError(ErrorCode.NOT_FOUND)
+            if row.removed_at is None:
+                return row, signal_service.restriction_scope(
+                    conn, scope, auth.user_id, row, removed_at
+                )
+            scope.keys[user_restrictions] = {(restriction_id,)}
+            return row, None
+
+        row, prepared = verified(conn, discover)
         if row.removed_at is not None:
             item, gaps = _project_row(conn, row, auth.user_id, row.removed_at)
             return RestrictionDelete(
@@ -461,6 +466,7 @@ def delete_restriction(
             user_id=auth.user_id,
             restriction=row,
             at=removed_at,
+            prepared=prepared,
         )
         item, name_gaps = _project_row(
             conn,

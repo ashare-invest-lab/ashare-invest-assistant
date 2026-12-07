@@ -20,9 +20,14 @@ from app.db.tables.realtime import suggestion_threads as threads
 from app.db.tables.realtime import suggestions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import candidate_signals, non_executable_reasons
-from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
+from app.db.tables.strategy import (
+    engine_policies,
+    strategies,
+    strategy_instances,
+    strategy_versions,
+)
 from app.db.tables.users import users
-from app.signals.locks import owner_lock, prelock
+from app.signals.locks import LockScope, owner_lock, verified
 from app.signals.service import TERMINAL, database_now
 from app.suggestions.aggregate import assemble
 from app.suggestions.models import Conclusion, SuggestionInput
@@ -203,15 +208,24 @@ def carried_candidate(
     }
 
 
-def lock_archive(conn: Connection, user_id: uuid.UUID, content: SuggestionInput) -> None:
-    owner_lock(conn, user_id)
-    prelock(
+def archive_scope(
+    conn: Connection, scope: LockScope, owner: uuid.UUID, content: SuggestionInput
+) -> None:
+    rows = content.conclusions
+    scope.parents(
         conn,
-        user_id,
+        owner,
         [content.security_code],
-        (c.instance_id for c in content.conclusions),
-        versions=(c.strategy_version_id for c in content.conclusions),
-        archive=True,
+        {r.instance_id for r in rows},
+        versions={r.strategy_version_id for r in rows},
+    )
+    scope.candidates(conn, owner, {r.candidate_signal_id for r in rows if r.candidate_signal_id})
+    scope.archive_heads(conn, owner, [content.security_code])
+    scope.snapshots(conn, owner, [content.snapshot_id])
+    scope.include(
+        conn,
+        engine_policies,
+        select(engine_policies).where(engine_policies.c.id == content.engine_policy_id),
     )
 
 
@@ -223,7 +237,8 @@ def archive(
     origin: str = "daily_batch",
     carry_from_snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    lock_archive(conn, user_id, content)
+    owner_lock(conn, user_id)
+    verified(conn, lambda scope: archive_scope(conn, scope, user_id, content))
     return archive_locked(
         conn,
         user_id=user_id,
@@ -389,7 +404,7 @@ def archive_locked(
                 "risk_flags",
             ]:
                 expected = conclusion.signal.model_dump(mode="json")[field]
-                if getattr(candidate, field) != expected:
+                if candidate._mapping[field] != expected:
                     raise ValueError("suggestion_candidate_body_mismatch")
     policy_view = None
     if content.engine_policy_id is not None:

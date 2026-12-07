@@ -28,6 +28,7 @@ from app.config_files import MarketRulesConfig
 from app.db.tables.accounts import accounts
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import securities
+from app.db.tables.notify import notifications
 from app.db.tables.realtime import (
     intraday_candidate_refs,
     intraday_universe,
@@ -52,13 +53,27 @@ from app.features.evaluation import RuleEvaluator
 from app.features.pipeline import instant, prepare
 from app.intraday.events import project as event_view
 from app.intraday.state import advance
-from app.notify.service import append
+from app.notify.service import append, bucket_key, lock_bucket
 from app.notify.transport import enqueue, flush, publish
 from app.replay.baseline import require_isolated
 from app.schemas.enums import MarketSession
+from app.signals.locks import (
+    LockScope,
+    ScopeChangedError,
+    ScopeUnstableError,
+    discover_before_write,
+)
+from app.signals.service import candidate_inputs_scope
 from app.strategy.runtime import runnable
 from app.suggestions.models import Conclusion
-from app.workers.assembly import archive_conclusions, canonical, conclusion
+from app.workers.assembly import (
+    PreparedArchive,
+    PreparedConclusion,
+    canonical,
+    prepare_archive,
+    prepare_conclusion,
+    write_archive,
+)
 
 TZ = ZoneInfo("Asia/Shanghai")
 SCHEMA = "p2n06-owned-input-v1"
@@ -472,6 +487,12 @@ def compute(settings: Settings, message: Updated) -> list[uuid.UUID]:
 def matching(
     conn: Connection, event: Row[Any], holder: Row[Any, Any, Any], active: Sequence[Row[Any]]
 ) -> list[Row[Any]]:
+    return _matching(conn, event, holder, active)
+
+
+def _matching(
+    conn: Connection, event: Row[Any], holder: Row[Any, Any, Any], active: Sequence[Row[Any]]
+) -> list[Row[Any]]:
     src = conn.execute(
         select(data_snapshots).where(
             data_snapshots.c.id == event.input_snapshot_id,
@@ -634,73 +655,160 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 )
                 .order_by(strategy_instances.c.created_at, strategy_instances.c.id)
             )
-            while True:
-                with conn.begin_nested() as attempt:
-                    prior = conn.execute(prior_query).mappings().first()
-                    prior_items = prior["items"] if prior else {}
-                    discovered = _bindings(conn.execute(active_query).all())
-                    locked: set[uuid.UUID] = set()
-                    prelock(
-                        conn,
-                        holder.user_id,
-                        [event.security_code],
-                        discovered.keys() | _prior_ids(prior_items, "instance_id"),
-                        versions={
-                            event.strategy_version_id,
-                            *_prior_ids(prior_items, "strategy_version_id"),
-                        },
-                        archive=True,
-                        locked_instance_ids=locked,
+            nonce = uuid.uuid4()
+            kind = "invalidation" if event.trigger_kind == "invalidation" else "suggestion_change"
+            key = bucket_key(kind, event.security_code, "signal", str(event.id), event.created_at)
+            type Work = tuple[
+                list[Row[Any]],
+                list[PreparedConclusion],
+                PreparedArchive | None,
+                uuid.UUID | None,
+                bool,
+                Row[Any, Any, Any] | None,
+            ]
+
+            def discover(locks: LockScope) -> Work:
+                authorized = scope(conn, event.source_licence_id)
+                locks.bindings.append(authorized)
+                if authorized is None or authorized.user_id != holder.user_id:
+                    return [], [], None, None, True, None
+                locks.include(
+                    conn, signal_events, select(signal_events).where(signal_events.c.id == event.id)
+                )
+                source = conn.execute(
+                    select(data_snapshots.c.id, data_snapshots.c.hash).where(
+                        data_snapshots.c.id == event.input_snapshot_id,
+                        data_snapshots.c.user_id == authorized.user_id,
+                        data_snapshots.c.licence_id == authorized.id,
                     )
-                    active = conn.execute(active_query).all()
-                    if _bindings(active) == discovered and discovered.keys() <= locked:
-                        break
-                    attempt.rollback()
-            # These rows were active at recheck and remain locked until the outer commit.
-            instances = matching(conn, event, holder, active)
-            rows = []
-            policy = conn.execute(
-                select(engine_policies).where(engine_policies.c.id == event.engine_policy_id)
-            ).one_or_none()
-            if instances and event.trigger_kind in {"flip", "invalidation"}:
-                if policy is None:
-                    return 0
-                src = conn.execute(
-                    select(data_snapshots).where(data_snapshots.c.id == event.input_snapshot_id)
-                ).one()
-                ver = conn.execute(
-                    select(strategy_versions).where(
-                        strategy_versions.c.id == event.strategy_version_id
-                    )
-                ).one()
-                strategy = conn.execute(
-                    select(strategies).where(strategies.c.id == ver.strategy_id)
-                ).one()
-                for inst in instances:
-                    result, _, registry = evaluate(
-                        conn, settings, holder.user_id, inst, ver, src, event.created_at
-                    )
-                    row = conclusion(
-                        conn,
-                        owner=holder.user_id,
-                        instance=inst,
-                        version=ver,
-                        strategy=strategy,
-                        result=result,
-                        registry=registry,
-                        source=src,
-                        policy=policy,
-                        settings=settings,
-                        origin_signal_event_id=event.id,
-                    )
-                    rows.append(row)
-                    conn.execute(
-                        insert(intraday_candidate_refs).values(
-                            instance_id=inst.id,
-                            event_id=event.id,
-                            candidate_id=row.candidate_signal_id,
+                ).first()
+                locks.bindings.append(source)
+                prior = conn.execute(prior_query).mappings().first()
+                prior_items = prior["items"] if prior else {}
+                active = list(conn.execute(active_query))
+                locks.bindings.append((_bindings(active), prior))
+                versions = {
+                    event.strategy_version_id,
+                    *_prior_ids(prior_items, "strategy_version_id"),
+                }
+                if prior:
+                    versions.update(prior["strategy_version_ids"] or [])
+                locks.parents(
+                    conn,
+                    holder.user_id,
+                    [event.security_code],
+                    {i.id for i in active} | _prior_ids(prior_items, "instance_id"),
+                    versions=versions,
+                )
+                if prior and prior["candidate_signal_ids"]:
+                    locks.candidates(conn, holder.user_id, prior["candidate_signal_ids"])
+                instances = _matching(conn, event, authorized, active)
+                locks.bindings.append([instance._mapping["id"] for instance in instances])
+                prepared: list[PreparedConclusion] = []
+                predecessors: set[tuple[uuid.UUID, str]] = set()
+                policy = conn.execute(
+                    select(engine_policies).where(engine_policies.c.id == event.engine_policy_id)
+                ).one_or_none()
+                if (
+                    instances
+                    and policy is not None
+                    and event.trigger_kind in {"flip", "invalidation"}
+                ):
+                    src = conn.execute(
+                        select(data_snapshots).where(data_snapshots.c.id == event.input_snapshot_id)
+                    ).one()
+                    ver = conn.execute(
+                        select(strategy_versions).where(
+                            strategy_versions.c.id == event.strategy_version_id
                         )
+                    ).one()
+                    strategy = conn.execute(
+                        select(strategies).where(strategies.c.id == ver.strategy_id)
+                    ).one()
+                    for inst in instances:
+                        result, _, registry = evaluate(
+                            conn, settings, holder.user_id, inst, ver, src, event.created_at
+                        )
+                        row = prepare_conclusion(
+                            conn,
+                            owner=holder.user_id,
+                            instance=inst,
+                            version=ver,
+                            strategy=strategy,
+                            result=result,
+                            registry=registry,
+                            source=src,
+                            policy=policy,
+                            settings=settings,
+                            origin_signal_event_id=event.id,
+                            predecessors=predecessors,
+                        )
+                        prepared.append(row)
+                rows = [p.row for p in prepared]
+                archive = None
+                carry = None
+                if rows and policy is not None:
+                    carried = _carried_conclusions(prior, {row.instance_id for row in rows})
+                    carry = prior["id"] if prior and carried else None
+                    candidate_inputs_scope(
+                        conn, locks, holder.user_id, [(r.instance_id, r.signal) for r in rows]
                     )
+                    archive = prepare_archive(
+                        conn,
+                        locks,
+                        holder.user_id,
+                        event.security_code,
+                        rows + carried,
+                        policy,
+                        nonce=nonce,
+                        settings=settings,
+                        snapshots={p.row.signal.snapshot_id: p.items for p in prepared},
+                        carry_from_snapshot_id=carry,
+                    )
+                    locks.include(
+                        conn,
+                        notifications,
+                        select(notifications).where(
+                            notifications.c.user_id == holder.user_id,
+                            notifications.c.dedup_key == key,
+                        ),
+                    )
+                skip = bool(
+                    instances and policy is None and event.trigger_kind in {"flip", "invalidation"}
+                )
+                locks.bindings.append((prepared, skip))
+                return instances, prepared, archive, carry, skip, authorized
+
+            def attempt() -> tuple[Work, LockScope]:
+                locks = LockScope()
+                first = discover(locks)
+                if first[2] is not None:
+                    lock_bucket(conn, holder.user_id, key)
+                prelock(conn, locks)
+                checked = LockScope()
+                work = discover(checked)
+                if checked != locks:
+                    raise ScopeChangedError
+                # The final matching read may only consume the verified, physically locked subset.
+                if work[5] is not None and matching(conn, event, work[5], work[0]) != work[0]:
+                    raise ScopeChangedError
+                return work, checked
+
+            work, locked_scope = discover_before_write(conn, attempt)
+            instances, prepared, archive, carry, skip, _ = work
+            if skip:
+                return 0
+            rows = [p.row for p in prepared]
+            for item in prepared:
+                item.write(conn, holder.user_id, settings, locked_scope)
+                row = item.row
+                conn.execute(
+                    insert(intraday_candidate_refs).values(
+                        instance_id=row.instance_id,
+                        event_id=event.id,
+                        candidate_id=row.candidate_signal_id,
+                    )
+                )
             candidate_by_instance = {
                 row.instance_id: row.candidate_signal_id for row in rows if row.candidate_signal_id
             }
@@ -718,19 +826,9 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             )
             if not rows:
                 return 0
-            # Preserve frozen unaffected conclusions, not a current-state recomputation.
-            carried = _carried_conclusions(prior, {row.instance_id for row in rows})
-            if policy is None:
-                raise ValueError("frozen_policy_missing")
-            archived = archive_conclusions(
-                conn,
-                holder.user_id,
-                event.security_code,
-                rows + carried,
-                policy,
-                settings=settings,
-                carry_from_snapshot_id=prior["id"] if prior and carried else None,
-            )
+            if archive is None:
+                raise ValueError("frozen_archive_missing")
+            archived = write_archive(conn, holder.user_id, archive, carry)
             sid = archived["suggestion"]["id"]
             nid, new = append(
                 conn,
@@ -792,8 +890,8 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                         "name": archived["suggestion"]["name"],
                         "state": cr.state,
                         "proposed_action": cr.proposed_action,
-                        "strategy_key": strategy.key,
-                        "strategy_name": strategy.name,
+                        "strategy_key": row.strategy_key,
+                        "strategy_name": row.strategy_name,
                     },
                     event.created_at,
                     "candidate:" + str(cr.id) + ":" + cr.state,
@@ -801,9 +899,20 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
         if new:
             enqueue(engine, r, holder.user_id, nid, event.created_at)
         return int(new)
-    except Exception as exc:  # noqa: BLE001 - all fanout rolls back, recover retries committed source
+    except ScopeUnstableError:
+        raise
+    except Exception as exc:
         import logging
 
+        from sqlalchemy.exc import DBAPIError
+
+        if isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", None) in {
+            "40001",
+            "40P01",
+            "55P03",
+            "57014",
+        }:
+            raise
         logging.getLogger(__name__).warning("intraday_handoff_failed:%s", type(exc).__name__)
         return 0
 

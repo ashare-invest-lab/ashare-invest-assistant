@@ -15,6 +15,7 @@ from app.db.tables.market import securities
 from app.db.tables.research import action_plans, alerts, plan_conditions, plan_versions
 from app.db.tables.users import audit_logs, users
 from app.plans.models import PlanInput, VersionInput
+from app.signals.locks import LockScope, verified
 
 OPEN = ("active", "triggered")
 
@@ -72,7 +73,9 @@ def owned(
     return row
 
 
-def validate(conn: Connection, owner: uuid.UUID, body: PlanInput) -> Row[Any]:
+def validate(
+    conn: Connection, owner: uuid.UUID, body: PlanInput, *, scope: LockScope | None = None
+) -> Row[Any]:
     from zoneinfo import ZoneInfo
 
     today = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date()
@@ -80,13 +83,15 @@ def validate(conn: Connection, owner: uuid.UUID, body: PlanInput) -> Row[Any]:
         if condition.type == "date" and dt.date.fromisoformat(condition.params["on"]) < today:
             invalid("conditions.params.on")
     sec = conn.execute(select(securities).where(securities.c.code == body.security_code)).first()
-    if sec is None:
+    if sec is None or (
+        scope is not None and (body.security_code,) not in scope.keys.get(securities, set())
+    ):
         invalid("security_code", "unknown_security")
     if sec.type == "index":
         invalid("security_code", "not_allowed")
-    if (
-        body.account_id is not None
-        and conn.execute(
+    if body.account_id is not None and (
+        (scope is not None and (body.account_id,) not in scope.keys.get(accounts, set()))
+        or conn.execute(
             select(accounts.c.id).where(
                 accounts.c.id == body.account_id, accounts.c.user_id == owner
             )
@@ -301,8 +306,28 @@ def create(
     draft: Row[Any] | None = None,
     answers: list[Any] | None = None,
 ) -> dict[str, Any]:
-    validate(conn, owner, body)
-    owner_lock(conn, owner)
+    locked = None
+    if draft is None:
+        owner_lock(conn, owner)
+
+        def discover(scope: LockScope) -> LockScope:
+            scope.include(conn, users, select(users).where(users.c.id == owner))
+            scope.include(
+                conn, securities, select(securities).where(securities.c.code == body.security_code)
+            )
+            if body.account_id is not None:
+                scope.include(
+                    conn,
+                    accounts,
+                    select(accounts).where(
+                        accounts.c.id == body.account_id, accounts.c.user_id == owner
+                    ),
+                )
+
+            return scope
+
+        locked = verified(conn, discover)
+    validate(conn, owner, body, scope=locked)
     duplicate(conn, owner, body.security_code, body.action.value)
     identifier = uuid.uuid4()
     conn.execute(
@@ -335,7 +360,18 @@ def revise(
     conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, body: VersionInput
 ) -> dict[str, Any]:
     owner_lock(conn, owner)
-    head = owned(conn, owner, identifier, True)
+
+    def discover(scope: LockScope) -> None:
+        scope.include(
+            conn,
+            action_plans,
+            select(action_plans).where(
+                action_plans.c.user_id == owner, action_plans.c.id == identifier
+            ),
+        )
+
+    verified(conn, discover)
+    head = owned(conn, owner, identifier)
     for key in ["security_code", "account_id", "origin"]:
         if key in body.model_fields_set and getattr(body, key) != getattr(head, key):
             invalid(key, "not_allowed")
@@ -356,8 +392,51 @@ def revise(
     return project(conn, owner, identifier)
 
 
+def closed_plan_scope(
+    conn: Connection, scope: LockScope, owner: uuid.UUID, code: str, closed: uuid.UUID
+) -> None:
+    from app.db.tables.signals import candidate_signals, non_executable_reasons
+
+    s, r = candidate_signals.c, non_executable_reasons.c
+    candidates = conn.execute(
+        select(s.id, s.proposed_action).where(s.user_id == owner, s.security_code == code)
+    ).all()
+    remaining = set(
+        conn.scalars(
+            select(plan_versions.c.action)
+            .join(action_plans, action_plans.c.current_version_id == plan_versions.c.id)
+            .where(
+                action_plans.c.user_id == owner,
+                action_plans.c.security_code == code,
+                action_plans.c.id != closed,
+                action_plans.c.status.in_(OPEN),
+            )
+        )
+    )
+    scope.bindings.append(remaining)
+    directions = {action in {"buy", "add"} for action in remaining}
+    eligible = {
+        c._mapping["id"]
+        for c in candidates
+        if (c._mapping["proposed_action"] in {"buy", "add"}) not in directions
+    }
+    releasing = set(
+        conn.scalars(
+            select(r.signal_id).where(
+                r.user_id == owner,
+                r.status == "active",
+                r.code == "SAME_DIRECTION_PLAN_EXISTS",
+                r.machine_checkable.is_(True),
+                r.release_condition["event"].astext == "plan.closed",
+                r.signal_id.in_(eligible),
+            )
+        )
+    )
+    scope.candidates(conn, owner, {c._mapping["id"] for c in candidates}, drafts=releasing)
+
+
 def release_closed_plan_reasons(
-    conn: Connection, owner: uuid.UUID, code: str, closed: uuid.UUID
+    conn: Connection, owner: uuid.UUID, code: str, closed: uuid.UUID, *, planned: bool = False
 ) -> list[str]:
     """Exact machine-checkable plan.closed predicate, not a price/gate re-evaluation."""
     from app.db.tables.signals import (
@@ -365,10 +444,11 @@ def release_closed_plan_reasons(
         non_executable_reasons,
         reason_status_events,
     )
-    from app.signals.locks import lock_signal_rows
     from app.signals.service import release_last_reason
 
-    owner_lock(conn, owner)
+    if not planned:
+        owner_lock(conn, owner)
+        verified(conn, lambda scope: closed_plan_scope(conn, scope, owner, code, closed))
     ids = set(
         conn.execute(
             select(candidate_signals.c.id).where(
@@ -377,7 +457,6 @@ def release_closed_plan_reasons(
             )
         ).scalars()
     )
-    lock_signal_rows(conn, owner, ids)
     remaining = (
         conn.execute(
             select(plan_versions.c.action)
@@ -444,6 +523,6 @@ def release_closed_plan_reasons(
         )
         now = dt.datetime.now(dt.UTC)
         if signal.valid_until is None or signal.valid_until > now:
-            release_last_reason(conn, signal, now, detail=value)
+            release_last_reason(conn, signal, now, detail=value, planned=True)
         released.append(str(reason.id))
     return released

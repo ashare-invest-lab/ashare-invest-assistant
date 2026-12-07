@@ -23,8 +23,9 @@ from app.db.tables.realtime import suggestion_threads, suggestion_user_actions, 
 from app.db.tables.reviews import data_snapshots
 from app.licences.service import live_status
 from app.schemas.enums import SuggestionStatus
+from app.signals.locks import LockScope, owner_lock, verified
 from app.suggestions.models import SuggestionInput
-from app.suggestions.service import SCHEMA, archive, owned, summary, view
+from app.suggestions.service import SCHEMA, archive_locked, archive_scope, owned, summary, view
 
 router = APIRouter(tags=["suggestions"])
 
@@ -114,37 +115,48 @@ def refresh(
 ) -> dict[str, Any]:
     now = dt.datetime.now(dt.UTC)
     with engine.begin() as conn:
-        code = normalize_code(conn, body.security_code)
-        status = live_status(conn, auth.user_id)
-        if status != "active":
-            raise AppError(ErrorCode.DATA_LICENCE_UNAVAILABLE, details={"status": status})
-        # No provider client, ingestion enqueue, or secret-bearing licence read here.
-        snapshot = conn.execute(
-            select(data_snapshots)
-            .where(
-                data_snapshots.c.user_id == auth.user_id,
-                data_snapshots.c["items"]["schema_version"].astext == SCHEMA,
-                data_snapshots.c["items"]["input"]["security_code"].astext == code,
-                data_snapshots.c.created_at <= now,
-            )
-            .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
-            .limit(1)
-        ).one_or_none()
-        if snapshot is None:
-            raise AppError(ErrorCode.FRESH_DATA_REQUIRED, details={"data_as_of": None})
-        content = SuggestionInput.model_validate(snapshot.items["input"])
-        if content.snapshot_id != snapshot.id:
-            raise AppError(ErrorCode.MAINTENANCE, details={"issue": "refresh_snapshot_id_mismatch"})
-        threshold = settings.business.realtime.intervals.effective_stale_threshold_s
-        if (
-            content.data_status != "fresh"
-            or content.gaps
-            or (now - content.data_as_of).total_seconds() > threshold
-        ):
-            raise AppError(
-                ErrorCode.FRESH_DATA_REQUIRED,
-                details={"data_as_of": content.data_as_of.isoformat()},
-            )
+        owner_lock(conn, auth.user_id)
+
+        def discover(scope: LockScope) -> SuggestionInput:
+            code = normalize_code(conn, body.security_code)
+            status = live_status(conn, auth.user_id)
+            if status != "active":
+                raise AppError(ErrorCode.DATA_LICENCE_UNAVAILABLE, details={"status": status})
+            # No provider client, ingestion enqueue, or secret-bearing licence read here.
+            snapshot = conn.execute(
+                select(data_snapshots)
+                .where(
+                    data_snapshots.c.user_id == auth.user_id,
+                    data_snapshots.c["items"]["schema_version"].astext == SCHEMA,
+                    data_snapshots.c["items"]["input"]["security_code"].astext == code,
+                    data_snapshots.c.created_at <= now,
+                )
+                .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
+                .limit(1)
+            ).one_or_none()
+            if snapshot is None:
+                raise AppError(ErrorCode.FRESH_DATA_REQUIRED, details={"data_as_of": None})
+            content = SuggestionInput.model_validate(snapshot._mapping["items"]["input"])
+            if content.snapshot_id != snapshot._mapping["id"]:
+                raise AppError(
+                    ErrorCode.MAINTENANCE, details={"issue": "refresh_snapshot_id_mismatch"}
+                )
+            threshold = settings.business.realtime.intervals.effective_stale_threshold_s
+            if (
+                content.data_status != "fresh"
+                or content.gaps
+                or (now - content.data_as_of).total_seconds() > threshold
+            ):
+                raise AppError(
+                    ErrorCode.FRESH_DATA_REQUIRED,
+                    details={"data_as_of": content.data_as_of.isoformat()},
+                )
+            scope.bindings.append((code, snapshot._mapping["id"], snapshot._mapping["hash"]))
+            archive_scope(conn, scope, auth.user_id, content)
+            return content
+
+        content = verified(conn, discover)
+        code = content.security_code
         interval = refresh_interval(conn, auth.user_id, now)
         key = "suggestion-refresh:" + str(auth.user_id) + ":" + code
         if not redis.set(key, "1", nx=True, ex=interval):
@@ -152,7 +164,7 @@ def refresh(
                 ErrorCode.SUGGESTION_REFRESH_TOO_FREQUENT,
                 details={"retry_after_s": max(1, redis.ttl(key))},
             )
-        return archive(conn, user_id=auth.user_id, content=content, origin="manual_refresh")
+        return archive_locked(conn, user_id=auth.user_id, content=content, origin="manual_refresh")
 
 
 @router.get("/suggestions/{identifier}")
