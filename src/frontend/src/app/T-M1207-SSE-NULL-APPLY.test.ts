@@ -227,7 +227,7 @@ describe('T-M1207-SSE-NULL-APPLY SSE quote 局部更新', () => {
         wrapper: ({ children }) => createElement(QueryClientProvider, { client, children }),
       });
       await advance(0);
-      expect(get).toHaveBeenCalledWith('/quotes', { codes: first.security_code }, expect.any(AbortSignal));
+      expect(get).toHaveBeenCalledWith('/quotes', { codes: first.security_code }, expect.any(AbortSignal), expect.any(Function));
       expect(client.getQueryData(firstKey)).toStrictEqual(httpQuote);
     } finally {
       get.mockRestore();
