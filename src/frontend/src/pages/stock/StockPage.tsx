@@ -114,7 +114,7 @@ function StockBody({ profile }: { profile: SecurityProfile }) {
 // HTTP /quotes 的无来源响应会返回 t=null；没有行情交易日就不能把日K或分时前收认作今日行情。
 function todayBar(bars: Bar[] | undefined, q: QuoteItem | null | undefined) {
   const last = bars?.[bars.length - 1];
-  return last && q?.t && last.t.slice(0, 10) === q.t.slice(0, 10) ? last : null;
+  return last && q?.t && fmtTime(last.t).slice(0, 10) === fmtTime(q.t).slice(0, 10) ? last : null;
 }
 
 /** 1m 响应顶层 pre_close（契约 v0.2.6 Bar 响应）；只在与行情同一交易日时使用 */
@@ -123,8 +123,8 @@ function intradayPreClose(res: BarsResponse | undefined, q: QuoteItem | null | u
   // A-12/F-14：data_as_of 可为 null（无数据时点），不能直接 slice；取不到交易日就不认这个前收
   const stamp = res.items[0]?.t ?? res.data_as_of;
   if (!stamp) return null;
-  const day = stamp.slice(0, 10);
-  return day === q.t.slice(0, 10) ? res.pre_close : null;
+  const day = fmtTime(stamp).slice(0, 10);
+  return day === fmtTime(q.t).slice(0, 10) ? res.pre_close : null;
 }
 
 /**

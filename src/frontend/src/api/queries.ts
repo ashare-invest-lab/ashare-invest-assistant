@@ -1,10 +1,12 @@
 import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
+import { isTrustedEventTime } from '../app/streamEventTime';
 import { quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, type QuoteFreshnessOptions } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
+import { compareQuoteInstants, validateQuoteSnapshot } from './httpQuoteValidation';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
 import type {
   BarsResponse, CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
@@ -45,8 +47,18 @@ export const useMe = () =>
   useQuery({ queryKey: qk.me, queryFn: ({ signal }) => apiGet<Me>('/me', undefined, signal), refetchInterval: ME_POLL_MS });
 
 type QuoteSnapshot = TerminalResponse | TodayResponse;
-// 每次 304 返回独立对象。标记只属于发起请求的客户端和查询键，提交后即消费。
-const revalidatedSnapshots = new WeakMap<QuoteSnapshot, { client: QueryClient; keyHash: string; signal: AbortSignal }>();
+interface QuoteSnapshotRequest {
+  client: QueryClient;
+  keyHash: string;
+  signal: AbortSignal;
+  revalidated: boolean;
+  date: string | null;
+  terminalScope: TerminalScope | undefined;
+  sessionUntil: string | null;
+}
+
+// 每次 HTTP 投影都有独立对象身份，响应头只在本次查询提交时生效。
+const quoteSnapshotRequests = new WeakMap<QuoteSnapshot, QuoteSnapshotRequest>();
 
 async function readQuoteSnapshot<T extends QuoteSnapshot>(
   client: QueryClient, key: QueryKey, path: '/terminal' | '/today', params: QueryParams | undefined, signal: AbortSignal,
@@ -54,24 +66,27 @@ async function readQuoteSnapshot<T extends QuoteSnapshot>(
 ) {
   let revalidated = false;
   let sessionCheckedAt: string | null = null;
+  let sessionUntil: string | null = null;
+  let date: string | null = null;
   const snapshot = await request<T>('GET', path, {
     params, signal,
+    validateResponse: (body, nowMs) => validateQuoteSnapshot<T>(body, path, nowMs),
     onResponse: (response) => {
-      if (terminalScope !== undefined && (response.ok || response.status === 304)) {
-        recordTerminalSessionCheck(client, terminalScope, response.headers.get('X-Terminal-Session-Until'));
-      }
+      sessionUntil = response.headers.get('X-Terminal-Session-Until');
       if (response.status !== 304) return;
       revalidated = true;
       if (terminalScope !== undefined) {
         const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
         if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
       }
-      advanceQuoteObservation(client, response.headers.get('Date'));
+      date = response.headers.get('Date');
     },
   });
-  if (!revalidated) return projectQuoteSnapshot(client, snapshot);
-  const result = { ...snapshot, server_time: sessionCheckedAt ?? snapshot.server_time };
-  revalidatedSnapshots.set(result, { client, keyHash: hashKey(key), signal });
+  signal.throwIfAborted();
+  const result = revalidated
+    ? { ...snapshot, server_time: sessionCheckedAt ?? snapshot.server_time }
+    : projectQuoteSnapshot(client, snapshot);
+  quoteSnapshotRequests.set(result, { client, keyHash: hashKey(key), signal, revalidated, date, terminalScope, sessionUntil });
   return result;
 }
 
@@ -81,13 +96,10 @@ function hasCloseEvidence(quote: TerminalQuote) {
 }
 
 function cachedQuoteWins(cached: TerminalQuote, incoming: TerminalQuote | null) {
-  const cachedAt = quoteTime(cached.t);
-  if (cachedAt === null) return false;
-  // Date.parse 也接受会自动进位的旧字符串。用报价契约的日期部分回验库存报价。
-  const day = cached.t.slice(0, 10);
-  if (new Date(day + 'T00:00:00Z').toJSON()?.slice(0, 10) !== day) return false;
-  const incomingAt = quoteTime(incoming?.t);
-  if (!incoming || incomingAt !== cachedAt) return cachedAt > (incomingAt ?? -Infinity);
+  if (!isTrustedEventTime(cached.t, Infinity)) return false;
+  if (!incoming) return true;
+  const order = compareQuoteInstants(cached.t, incoming.t);
+  if (order !== 0) return order > 0;
 
   const samePrice = quoteDecimalsEqual(cached, incoming);
   return !samePrice || hasCloseEvidence(cached) || !hasCloseEvidence(incoming);
@@ -118,10 +130,15 @@ function projectQuoteSnapshot<T extends QuoteSnapshot>(client: QueryClient, snap
 
 function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown, incoming: unknown) {
   const snapshot = incoming as QuoteSnapshot;
-  const request = revalidatedSnapshots.get(snapshot);
+  const request = quoteSnapshotRequests.get(snapshot);
   if (request?.client !== client || request.keyHash !== hashKey(key)) return replaceEqualDeep(current, incoming);
-  revalidatedSnapshots.delete(snapshot);
+  quoteSnapshotRequests.delete(snapshot);
   if (request.signal.aborted) return replaceEqualDeep(current, incoming);
+  if (request.terminalScope !== undefined) {
+    recordTerminalSessionCheck(client, request.terminalScope, request.sessionUntil);
+  }
+  if (!request.revalidated) return replaceEqualDeep(current, incoming);
+  advanceQuoteObservation(client, request.date);
   return replaceEqualDeep(current, projectQuoteSnapshot(client, snapshot, current as QuoteSnapshot | undefined));
 }
 

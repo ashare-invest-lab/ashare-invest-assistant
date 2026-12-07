@@ -37,9 +37,13 @@ export class ApiError extends Error {
  * 304 时返回上一次 200 的响应体，而不是 undefined（评审 M1：否则 TanStack Query 会把空值写进缓存，表格瞬间变空）。
  * 键为完整 URL（含查询参数）；登出时调用 clearEtagCache()。
  */
-const etagCache = new Map<string, { etag: string; data: unknown }>();
+type ConditionalEntity = { etag: string; data: unknown };
+const etagCache = new Map<string, ConditionalEntity>();
+// 同一 URL 的旧请求不能覆盖较新请求登记的实体。
+let latestValidatedRequests = new Map<string, symbol>();
 export function clearEtagCache() {
   etagCache.clear();
+  latestValidatedRequests = new Map();
 }
 
 function isErrorBody(x: unknown): x is ApiErrorBody {
@@ -69,7 +73,7 @@ function csrfToken(): string | null {
   return m ? decodeURIComponent(m[1]) : memoryCsrf;
 }
 
-export interface RequestOptions {
+export interface RequestOptions<T = unknown> {
   params?: QueryParams;
   /** JSON 请求体；传 FormData 时按 multipart 发送（不手写 Content-Type，交给浏览器带 boundary） */
   body?: unknown;
@@ -78,13 +82,44 @@ export interface RequestOptions {
   idempotencyKey?: string;
   /** 拿到响应后（解析响应体之前）回调，用于读取响应头，例如注册页按 Date 校正时钟 */
   onResponse?: (res: Response) => void;
+  /** GET 原体在登记 ETag 前校验，304 复用时重新校验。部分可用的投影可返回数据，但原体不进缓存。 */
+  validateResponse?: (body: unknown, nowMs: number) => { data: T; cacheable: boolean } | null;
 }
 
 /** 相对地址转成可 fetch 的地址（jsdom/Node 需要绝对 URL，取当前页面同源） */
 export const fetchUrl = (rel: string) => (typeof window !== 'undefined' ? new URL(rel, window.location.origin).toString() : rel);
 
-export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, opts: RequestOptions = {}): Promise<T> {
+type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+
+export async function request<T>(method: Method, path: string, opts: RequestOptions<T> = {}): Promise<T> {
   const rel = buildUrl(path, opts.params);
+  const validate = method === 'GET' ? opts.validateResponse : undefined;
+  if (!validate) return sendRequest(method, rel, opts);
+
+  const session = latestValidatedRequests;
+  const id = Symbol();
+  session.set(rel, id);
+  try {
+    return await sendRequest(method, rel, opts, {
+      validate,
+      checkActive: () => {
+        opts.signal?.throwIfAborted();
+        if (session !== latestValidatedRequests) throw new DOMException('行情请求会话已结束', 'AbortError');
+      },
+      ownsEtag: () => session.get(rel) === id,
+    });
+  } finally {
+    if (session.get(rel) === id) session.delete(rel);
+  }
+}
+
+interface ResponseValidation<T> {
+  validate: NonNullable<RequestOptions<T>['validateResponse']>;
+  checkActive: () => void;
+  ownsEtag: () => boolean;
+}
+
+async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<T>, validation?: ResponseValidation<T>): Promise<T> {
   const url = fetchUrl(rel);
   const headers: Record<string, string> = { Accept: 'application/json' };
   const cached = method === 'GET' ? etagCache.get(rel) : undefined;
@@ -109,13 +144,18 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     if ((e as Error)?.name === 'AbortError') throw e;
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
+  const nowMs = validation ? Date.now() : 0;
+  validation?.checkActive();
   opts.onResponse?.(res);
   if (res.status === 304) {
-    if (cached) return cached.data as T;
+    if (cached && (!validation || etagCache.get(rel) === cached)) {
+      return validation ? acceptValidated(cached.data, nowMs, validation, rel, res, cached) : cached.data as T;
+    }
     throw new ApiError(304, 'NOT_MODIFIED', '服务端返回 304，但本地没有可复用的数据', null, res.headers.get('X-Request-Id'));
   }
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204 && !validation) return undefined as T;
   const text = await res.text();
+  validation?.checkActive();
   let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
@@ -129,14 +169,37 @@ export async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DEL
     }
     throw new ApiError(res.status, 'HTTP_ERROR', `HTTP ${res.status}`, null, res.headers.get('X-Request-Id'), rel);
   }
+  if (validation) return acceptValidated(data, nowMs, validation, rel, res, cached);
   const etag = method === 'GET' ? res.headers.get('ETag') : null;
   if (etag) etagCache.set(rel, { etag, data });
   return data as T;
 }
 
-export const apiGet = <T>(path: string, params?: QueryParams, signal?: AbortSignal, onResponse?: RequestOptions['onResponse']) =>
-  request<T>('GET', path, { params, signal, onResponse });
-export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions, 'body'> = {}) => request<T>('POST', path, { ...opts, body });
+function acceptValidated<T>(
+  body: unknown, nowMs: number, validation: ResponseValidation<T>, rel: string, res: Response, cached: ConditionalEntity | undefined,
+): T {
+  validation.checkActive();
+  const result = validation.validate(body, nowMs);
+  if (!result?.cacheable) {
+    // 畸形原体可以作废本次所引用的实体，后续请求登记的新实体不受影响。
+    if (validation.ownsEtag() || etagCache.get(rel) === cached) etagCache.delete(rel);
+  } else if (res.status !== 304 && validation.ownsEtag()) {
+    const etag = res.headers.get('ETag');
+    if (etag) etagCache.set(rel, { etag, data: body });
+    else etagCache.delete(rel);
+  }
+  if (!result || (res.status === 304 && !result.cacheable)) {
+    throw new ApiError(res.status, 'INVALID_RESPONSE', '行情响应格式无效', null, res.headers.get('X-Request-Id'), rel);
+  }
+  return result.data;
+}
+
+export const apiGet = <T>(
+  path: string, params?: QueryParams, signal?: AbortSignal, onResponse?: RequestOptions['onResponse'],
+  validateResponse?: RequestOptions<T>['validateResponse'],
+) => request<T>('GET', path, { params, signal, onResponse, validateResponse });
+export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions, 'body' | 'validateResponse'> = {}) =>
+  request<T>('POST', path, { ...opts, body });
 export const apiPut = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body });
 export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });
 export const apiDelete = <T>(path: string) => request<T>('DELETE', path);

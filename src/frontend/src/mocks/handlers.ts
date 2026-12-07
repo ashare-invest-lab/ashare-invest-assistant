@@ -192,8 +192,11 @@ const routeHandlers = [
     if (!['all', 'watchlist', 'holdings'].includes(scope)) return validation('scope', 'scope 取值为 all|watchlist|holdings');
     const rows = TERMINAL_ROWS.filter((r) => (scope === 'all' ? true : scope === 'holdings' ? r.holding !== null : r.in_watchlist));
     // v0.2.3 #16：trade_date 由服务端给出；弱 ETag，If-None-Match 未变时 304
+    const shown = rows.slice(0, 300);
+    // 契约 T-A169：顶层 data_as_of 取实际返回行中最早的非空时点，全空为 null
+    const asOf = shown.flatMap(({ data_as_of }) => data_as_of === null ? [] : [data_as_of]).sort((a, b) => Date.parse(a) - Date.parse(b))[0] ?? null;
     return jsonWithEtag(request, {
-      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', account: TERMINAL_ACCOUNT, rows: rows.slice(0, 300), truncated: rows.length > 300,
+      account_id: TERMINAL_ACCOUNT.account_id, server_time: NOW, trade_date: TRADE_DATE, session: 'morning', data_as_of: asOf, account: TERMINAL_ACCOUNT, rows: shown, truncated: rows.length > 300,
       stale_threshold_s: 2 * 15, // 同 todayBody，config/realtime.yaml 默认阈值为 null，取 2 × quote_interval_s
       unread_notifications: notifications().filter((n) => n.read_at === null).length,
     });
