@@ -626,12 +626,12 @@ def test_http_future_fetch_falls_back_to_visible_quote_or_empty(world: World, pa
         actual[row["security_code"]] = (price, stamp, row["data_status"])
         if row["security_code"] in {empty_realtime, empty_daily}:
             if path == "/quotes":
-                assert [gap["reason"] for gap in row["gaps"]] == ["not_yet_published"]
+                assert [gap["reason"] for gap in row["gaps"]] == ["no_source"]
             else:
                 assert quote is None
     assert actual == {
         old_daily: (Decimal(11), at(PREVIOUS, "15:00"), "stale"),
-        old_realtime: (Decimal(12), old_tick, "fresh"),
+        old_realtime: (Decimal(12), old_tick, "stale"),
         empty_realtime: (None, None, "unavailable"),
         visible_daily: (Decimal(14), at(DAY, "15:00"), "fresh"),
         empty_daily: (None, None, "unavailable"),
