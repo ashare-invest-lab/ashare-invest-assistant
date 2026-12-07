@@ -714,7 +714,7 @@ def test_r3_multiple_restrictions_release_only_after_last_one() -> None:
         code="BLOCKLISTED",
         status="active",
     )
-    signal = SimpleNamespace(
+    signal = Row(
         id=signal_id,
         user_id=OWNER,
         security_code="SYN001.SH",
