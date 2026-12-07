@@ -248,7 +248,7 @@ describe('r5 个股条件 304', () => {
     const view = renderHook(() => useQuote(code), { wrapper: wrapper(client) });
     await waitFor(() => expect(view.result.current.isSuccess).toBe(true));
     act(() => stream(client)({ price: '10.11' }));
-    const expected = { ...individual({ ...sameValue, price: '10.11' }), name: '虚构证券新名', data_as_of: t };
+    const expected = { ...individual({ ...sameValue, price: '10.11' }), gaps: [], name: '虚构证券新名', data_as_of: t };
     expect.soft(client.getQueryData(quoteKey)).toEqual(expected);
     await act(async () => { await view.result.current.refetch({ throwOnError: true }); });
     checkRequests();
