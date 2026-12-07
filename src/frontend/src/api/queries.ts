@@ -184,7 +184,7 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
     if (!useCached) return withQuoteFreshness(row, row.quote?.t, freshness);
     if (retainedFinal && nextSource) nextSource.finalQuotes.set(row.security_code, quote);
     const fallback = old && old.suggestion?.id === row.suggestion?.id ? old.data_as_of : row.data_as_of;
-    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, fallback);
+    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, { fallback });
     // 304 也可复用同一外壳内已有的 HTTP 报价组，包括它的可空截至。
     const keepAsOf = read.revalidated && !candidate && old && !old.suggestion && !row.suggestion;
     const result = keepAsOf && next.data_as_of !== old.data_as_of ? { ...next, data_as_of: old.data_as_of } : next;
