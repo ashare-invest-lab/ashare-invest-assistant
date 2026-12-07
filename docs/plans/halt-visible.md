@@ -4,7 +4,15 @@
 
 普通登录用户打开 8080 首页就能知道哪些麦蕊采集已暂停。值守人员可以从就绪接口同时读到服务就绪状态和麦蕊停采信号。出口重新满足条件后，常驻采集进程可以在既有授权内继续例行工作，并把错过的沪深不复权日线交给同一套补缺调度。**HALT 永不自动清除。路由修好、计时届满、进程重启或横幅消失，都不能授权一次发送。**
 
-这是基于 `origin/main@17df6009` 的文档草稿。第 2 节为已核实的基线与现场记录，第 3 至 9 节为拟议契约、实施条件和待验收项。横幅按实际影响域覆盖实时、分时及日线；补历史缺口首期限本人获批的沪深日线。实时与分时可在各自正常窗口、授权和门闩下继续采集；缺失的历史快照、分钟和全市场日线须分别核定可重建性、归属和范围。生产操作的授权边界见 `docs/threat-model.md`「硬红线」。
+这是基于 `origin/main@17df6009` 的文档草稿。第 2 节为已核实的基线与现场记录，第 3 至 9 节为拟议契约、实施条件和待验收项。横幅按实际影响域覆盖实时、分时及日线；补历史缺口首期限本人获批的沪深日线。实时与分时可在各自正常窗口、授权和门闩下继续采集；缺失的历史快照、分钟和全市场日线须分别核定可重建性、归属和范围。
+
+生产操作的授权口径以团队工作区 `/workspace/team/rules/TEAM-RULES.md` 第 14 行、第 996-998 行为准。
+
+| 可由编排者代批的事项 | 须用户本人批准的事项 |
+| --- | --- |
+| t1119/t1120 核定范围内的全市场麦蕊补全、真调麦蕊、#639 已批升级、按卡清闩和冻结、`--apply` 续批；国内服务器生产部署（先备份、可回滚，团队工作区 `/workspace/team/rules/TEAM-RULES.md` 第 247 行「11-16 05:44 MST 红线审批委托」）。由编排者登记范围、固定版本、唯一运维出口、限额、闩与回退条件，依既有授权执行，无须再次向本人索批。 | 删除用户数据、花钱、以用户名义对外发送、恢复外网出口、启用策略，以及超出本人已批范围或条件的扩权。 |
+
+`docs/threat-model.md`「硬红线」是更保守的基线，二者不一致处以团队规则为准，威胁模型另单对齐。**HALT 永不自动清除。** 人工清除按上表批准，并按 §5 核验清闩凭据。
 
 ## 2. 现状
 
@@ -17,7 +25,7 @@
 | 文件闩及作用域 | ingest 独占卷目录 `/run/aia/state/halt/`。共享 `mairui-daily.HALTED` 优先，覆盖麦蕊单出口；`mairui-daily-bars.HALTED` 为历史日线域；`mairui-daily-bars-routine.HALTED` 为例行日线和分时域，亦约束自动补缺、多日回补。另有独立人工 STOP，取自后端 `probes/results/STOP`。只有确切的现行文件名参与心跳判断。见 `app/ingest/daily_lists.py:HALT`、`app/ingest/daily_lists.py:STOP`、`app/ingest/daily_bars.py:HALT`、`app/ingest/daily_bars.py:ROUTINE_HALT`、`app/ingest/egress.py:mairui_get`、`app/ingest/daily_bars_gapfill.py:GapfillInputs.held`、`deploy/compose/docker-compose.yml:volumes.ingest_state`。 |
 | 写闩 | 现场共享闩的 `operator_hold` 是操作方要求物理直连的人工停发。程序可因上游硬停或状态持久化失败留下闩。出口和日线的文件写入均独占创建并同步到盘，已有文件视为已设闩；日线消费者可在原事务回滚后独立留闩、终结出箱项。`upstream_hard_stop` 是硬停，即使起因是网络异常也须人工处理。见 `app/ingest/egress.py:_write_halt`、`app/ingest/egress.py:_halt_or_die`、`app/ingest/egress.py:HALT_HARD`、`app/ingest/daily_bars.py:persist_halt`、`app/ingest/daily_bars_consumer.py:process`。 |
 | 数据库闩 | 日线关联 `app.daily_bars_outbox` 与 `app.pipeline_runs`。硬闩为 `status=halted`，或 `failed` 且运行账有 `recovery_hard_halt=true`、原因非 `daily_bars_halt_cleared`。已尝试且仍 pending/running 的不确定项按域阻塞；只有已证明结算的受支持续段才有特例。恢复、多日及自动项还核另一域。换卷或删文件不会改变库中证据。名单链另查运行记录中的 `upstream_halted`。见 `app/ingest/daily_bars_consumer.py:HALTED`、`app/ingest/daily_bars_consumer.py:UNCERTAIN`、`app/ingest/daily_bars_consumer.py:_held_plan`、`app/ingest/daily_bars_consumer.py:_intent_halted`、`app/master/daily_delivery.py:upstream_halted`。 |
-| 人工清除与冻结 | 本人确认后，授权运维按实际范围核库侧停发、人工处理对应文件；见 `deploy/runbooks/ingest-halt.md`「换机 / 重建语义」「解除停机标志」。日线库闩另走维护 CLI，核批准号、域、目标 ID、STOP/分域文件、出口租约、预期冻结数。维护函数将目标置为 `failed/daily_bars_halt_cleared`，冻结事务时点之前、跨所有人的 pending、尚未尝试的旧 backfill 为 `failed/daily_bars_halt_clear_frozen`，记审计。CLI 复核目标及可见的待发、运行、待续批，条件不符回滚。幂等重试不重授权限。解冻指定旧批和重挂库闩是独立人工动作；文件流程与维护函数各自只覆盖相应范围。见 `app/cli/daily_bars_halt_clear.py:main`、`app/cli/daily_bars_halt_clear.py:_check_clear`、`src/backend/migrations/versions/0046_halt_clear_maint_entry.py:upgrade`（执行权授予 `aia_maint`，从 PUBLIC、API、ingest 收回）。 |
+| 人工清除与冻结 | 现行 runbook 记载，本人确认后，授权运维按实际范围核库侧停发、人工处理对应文件。见 `deploy/runbooks/ingest-halt.md`「换机 / 重建语义」「解除停机标志」。本计划的清闩批准口径见 §1。日线库闩另走维护 CLI，核批准号、域、目标 ID、STOP/分域文件、出口租约、预期冻结数。维护函数将目标置为 `failed/daily_bars_halt_cleared`，冻结事务时点之前、跨所有人的 pending、尚未尝试的旧 backfill 为 `failed/daily_bars_halt_clear_frozen`，记审计。CLI 复核目标及可见的待发、运行、待续批，条件不符回滚。幂等重试不重授权限。解冻指定旧批和重挂库闩是独立人工动作；文件流程与维护函数各自只覆盖相应范围。见 `app/cli/daily_bars_halt_clear.py:main`、`app/cli/daily_bars_halt_clear.py:_check_clear`、`src/backend/migrations/versions/0046_halt_clear_maint_entry.py:upgrade`（执行权授予 `aia_maint`，从 PUBLIC、API、ingest 收回）。 |
 
 ### 心跳、首页与健康检查
 
@@ -76,7 +84,7 @@ stateDiagram-v2
     Wait --> Check : 本地预检恢复或可信截止已到
     Check --> Unknown : 归属、批准、路由或实发证据不全
     Unknown --> Check : 取得可信证据或人工对账
-    Check --> Run : 第五节条件同时满足
+    Check --> Run : 相应发送条件满足（自动补缺见第五节）
     Run --> Check : 每次登记、领取、等槽后实发前及结算后
 ```
 
@@ -85,11 +93,11 @@ stateDiagram-v2
 
 ## 5. 自动续采/补缺口流程与安全条件
 
-以下六项在相应任务登记、领取和最终发送边界须**同时满足**，任一失败即停相应范围。等待只唤醒本地复核，禁止向麦蕊发探测请求判断线路、证书、额度或是否已恢复。
+例行按原规则执行。N0、19:00 补缺窗口和本节的 Windows 预检信号只约束自动补缺。以下六项在自动补缺登记、领取和最终发送边界须**同时满足**，任一失败即停相应范围。等待只唤醒本地复核，禁止向麦蕊发探测请求判断线路、证书、额度或是否已恢复。
 
-1. **有效批准。** 自动派发默认关闭。首次启动真调麦蕊须编排者审后批准，并留存本人批准或可核的本人委托依据。核对用途、端点、本人许可、证券与日期范围、费用、授权版本、有效期与撤销状态。本单没有授予部署、恢复出网或人工 apply 的权限。既有任务仍校验原收据及绑定，自动项依 #873 获批的授权版本；读页面和预检结果均不能签发授权。见 `app/ingest/daily_bars.py:read_daily_bars_grant`、`app/ingest/daily_bars_consumer.py:_authorized`。
-2. **所有相关闩可核。** 读取 STOP、共享及分域文件、两域日线库闩与不确定项、Redis 人工暂停、证书人工停用和原计划冻结范围。已知 HALT 事件须按既有 runbook 完成人工清除，清闩凭据只认维护审计＋用户本人批准记录。仍有一层或来源不明即零发；丢卷后尤其不能以文件缺席推断人工清闩。批准清某一项不代表可解冻它所影响的旧工作。已冻结范围须参加重叠核对，不能以新批号绕过。见 §2 清闩流程和 `app/ingest/daily_bars_gapfill.py:GapfillInputs.outstanding`。
-3. **被动出口证据。** 只接受本机获准、只读的官方 Preview 信号：正确目标的 `physical_route=true`、`docker_vpn_block=true`，且实际选路接口与核准物理接口相符；不固定某个现场接口号。拟由运维提供受保护的本地读入，绑定目标、主机、采样时点与路由/防护变更，过期、失配、重启后旧样本或读失败均零发。预检信号按 §9 确认并获准上线前，自动派发保持关闭。若需改路由、解除出口封锁，只能由有批准的人工流程操作。依据为现场报告「路由与 APPLY」及 `app/ingest/egress.py:mairui_get` 的发送前检查位置。
+1. **有效批准。** 自动派发默认关闭。t1119 核定范围内，首次启动真调麦蕊依 t1120 由编排者审后批准，并登记批准范围与执行条件。核对用途、端点、本人许可、证券与日期范围、费用、授权版本、有效期与撤销状态。本单没有授予部署、恢复出网或人工 apply 的权限。既有任务仍校验原收据及绑定，自动项依 #873 获批的授权版本；读页面和预检结果均不能签发授权。见 `app/ingest/daily_bars.py:read_daily_bars_grant`、`app/ingest/daily_bars_consumer.py:_authorized`。
+2. **所有相关闩可核。** 读取 STOP、共享及分域文件、两域日线库闩与不确定项、Redis 人工暂停、证书人工停用和原计划冻结范围。已知 HALT 事件须按既有 runbook 完成人工清除，清闩凭据只认维护审计＋用户本人批准记录。t1119 范围内依 t1120 按卡清闩的，以该本人授权和对应执行卡为批准记录。仍有一层或来源不明即零发；丢卷后尤其不能以文件缺席推断人工清闩。批准清某一项不代表可解冻它所影响的旧工作。已冻结范围须参加重叠核对，不能以新批号绕过。见 §2 清闩流程和 `app/ingest/daily_bars_gapfill.py:GapfillInputs.outstanding`。
+3. **被动出口证据。** 只接受本机获准、只读的官方 Preview 信号：正确目标的 `physical_route=true`、`docker_vpn_block=true`，且实际选路接口与核准物理接口相符；不固定某个现场接口号。拟由运维提供受保护的本地读入，绑定目标、主机、采样时点与路由/防护变更，过期、失配、重启后旧样本或读失败均零发。§9 的预检信号经验证并获准上线前，自动补缺派发保持关闭。改路由须走获准的人工流程。恢复外网出口须用户本人批准。依据为现场报告「路由与 APPLY」及 `app/ingest/egress.py:mairui_get` 的发送前检查位置。
 4. **许可、时机与额度。** 来源开关已启用，账号 approved、本人许可可用且端点获准；许可升级、退避、provider 暂停和批次截止均可核。交易日历覆盖完整、当前在该任务的合法窗口内，有当北京计费日的可信余额、全期余量、批上限及共享节奏账。当前例行钟点见 §2；#873 的补缺登记与实发取开市日北京 [19:00, 22:45)，到达收窗或授权到期即停，P2 给实时和例行让行。依据为 `app/ingest/daily_bars_gapfill.py:GapfillInputs.held`、`app/ingest/daily_bars_plan.py:BACKFILL_LATEST_START`、`app/ingest/daily_bars_gapfill.py:budget`、`app/ingest/egress.py:_history_yield`。无 N0 供证时仅保留缺口。
 5. **缺口和未发均可证明。** #873 的 N1 按获批范围逐本人、许可、证券、交易日重扫；核旧例行/手工/自动单的原范围、冻结、预约、实发和回执。现场的 dropped 是核对入口，不能以“表里缺行”或单条 dropped 证明整批从未发过。冻结、相交已占、已付空页和无法排除已发的页均不另发；可证未发且无人认领的真缺口才能生成新项。对照 `app/marketdata/daily_bars_gaps.py:scan`、`app/ingest/daily_bars_gapfill.py:GapfillInputs.classify`、`app/ingest/daily_bars_consumer.py:_transport_evidence`、`app/ingest/daily_bars_consumer.py:_unattempted`。
 6. **认领、结算和落库可追溯。** 由同一个常驻调度按业务格幂等认领，单一出口持锁、原子占额，等槽后复查前五项；任何闩中途出现即停新发，已发项据实结算。跨重启沿用原账，不退还不确定占额。新日线只经 `app/marketdata/daily_bars.py:upsert_daily_bars` 写入；BJ 默认拦截；按 #873「风险与未决」所引 PR #182、`docs/contracts/daily-bars-source.md` §10，收口契约待合入（本单**未验证**）。见 `app/ingest/egress.py:single_egress`、`app/ingest/egress_limiter.py:mark_wire`、`app/ingest/egress_limiter.py:settle`、`docs/threat-model.md`「写库门闩」。
@@ -127,6 +135,6 @@ stateDiagram-v2
 ## 9. 风险与未决
 
 - **观测覆盖。** 心跳缺字段既可能是无文件，也可能是旧版或文件读取异常；仅有 DB 硬闩时首页可能无停采横幅。若要对普通用户承诺数据库硬停可见，需另定最小权限、作用域和可靠采样；A2 目前是管理员拟议读口。暂停键生效期间，普通界面按 §3 呈现待核。
-- **恢复证据。** 路由切换与实发之间的防护有效性**未验证**。已知文件闩的人工清除凭据只认维护审计＋用户本人批准记录，丢卷不视为清闩。上线前须证明进程重启或丢卷不会绕过人工清闩，不能证明时保持待核。宿主另设暂停标记、仓外监控对 ready 严格字段（`ReadyResponse` 为 `extra="forbid"`）的依赖也**未验证**。
+- **恢复证据。** 路由切换与实发之间的防护有效性**未验证**。已知文件闩的人工清除凭据只认维护审计＋用户本人批准记录（t1119 范围内依 t1120 按卡清闩的，以该本人授权和对应执行卡为批准记录）。丢卷不视为清闩。上线前须证明进程重启或丢卷不会绕过人工清闩，不能证明时保持待核。宿主另设暂停标记、仓外监控对 ready 严格字段（`ReadyResponse` 为 `extra="forbid"`）的依赖也**未验证**。
 - **派发容量与首启。** N0 的权益和当日额度证明归 #873 核定，本文档只引用。授权期限、历史未决页能否对清、补齐所需窗口数及 Windows 无登录时的可用性均**未验证**。不得用现场路由修复替代首启批准；已过授权或剩余窗口不足时报告剩余缺口。分钟、实时的历史重建以及 BJ 均不计入首期日线补齐验收。
-- **待编排者确认。** Windows 路由预检信号能否持续交付 ingest 仍需确认。样本鲜度上限**未验证**，由运维另行实测后补。确认前 §5 第 3 项不满足，自动派发保持关闭。
+- **待编排者确认。** Windows 路由预检信号的持续交付与失效机制均**未验证**。样本鲜度上限**未验证**，由运维另行实测后补。确认前 §5 第 3 项不满足，自动补缺派发保持关闭。
