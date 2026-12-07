@@ -8,7 +8,7 @@ import { fmtTime } from '../../lib/format';
 import { REVIEW_BENCHMARK_NOTE } from '../../lib/reviewMetrics';
 import { useMe } from '../../api/queries';
 import { ReviewJudgementFields } from './ReviewJudgementFields';
-import { emptyJudgement, judgementLimitError, normalizeJudgements } from './reviewJudgement';
+import { emptyJudgement, judgementLimitError, judgementNoteLimitError, lessonsLimitError, loneSurrogateError, normalizeJudgements } from './reviewJudgement';
 import { useReviewTrades, type TradePick } from './ReviewTrades';
 
 const emptySubject = { plan_id: '', security_code: '', period_start: '', period_end: '' };
@@ -32,9 +32,19 @@ function Reviews({ owner }: { owner: string }) {
   const [subject, setSubject] = useState(emptySubject);
   const [picks, setPicks] = useState<TradePick[]>([]);
   const [judgement, setJudgement] = useState(emptyJudgement);
+  const [lessonsText, setLessonsText] = useState('');
+  const planId = trim(subject.plan_id);
+  const code = trim(subject.security_code).toUpperCase();
+  const subjectError = loneSurrogateError(planId) ?? loneSurrogateError(code);
+  const lessons = trim(lessonsText) || null;
+  const lessonsError = lessonsLimitError(lessons);
   const normalizedJudgements = normalizeJudgements([judgement]);
-  const judgementError = judgementLimitError(normalizedJudgements);
+  const judgementError = normalizedJudgements.length
+    ? judgementLimitError(normalizedJudgements)
+    : judgementNoteLimitError([judgement], { checkLength: false });
   const trades = useReviewTrades(creating ? subject : null, picks, setPicks, create.isPending);
+  const submitBlocked = trades.blocked || Boolean(subjectError || judgementError || lessonsError);
+  const visibleFormError = subjectError ?? formError;
   const input = (name: keyof typeof subject) => ({
     name, value: subject[name], disabled: create.isPending,
     onChange: (event: React.ChangeEvent<HTMLInputElement>) => setSubject({ ...subject, [name]: event.target.value }),
@@ -44,6 +54,7 @@ function Reviews({ owner }: { owner: string }) {
     setSubject(emptySubject);
     setPicks([]);
     setJudgement(emptyJudgement);
+    setLessonsText('');
     trades.reset();
     setFormError('');
     create.reset();
@@ -56,10 +67,8 @@ function Reviews({ owner }: { owner: string }) {
   };
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (trades.blocked || create.isPending || judgementError) return;
+    if (submitBlocked || create.isPending) return;
     const form = new FormData(event.currentTarget);
-    const planId = trim(subject.plan_id);
-    const code = trim(subject.security_code).toUpperCase();
     const start = subject.period_start;
     const end = subject.period_end;
     if (!planId && !code) { setFormError('计划或证券至少填写一项。'); return; }
@@ -67,7 +76,7 @@ function Reviews({ owner }: { owner: string }) {
     setFormError('');
     const body: ReviewCreate = {
       plan_id: planId || null, security_code: code || null, period_start: start, period_end: end,
-      plan_version_ids: [], trade_ids: trades.ids, lessons: trim(String(form.get('lessons') ?? '')) || null,
+      plan_version_ids: [], trade_ids: trades.ids, lessons,
       tags: String(form.get('tags') ?? '').split(',').map(trim).filter(Boolean), judgement: normalizedJudgements,
     };
     create.mutate(body, { onSuccess: (review) => navigate(`/reviews/${review.id}`) });
@@ -88,7 +97,10 @@ function Reviews({ owner }: { owner: string }) {
             <label>证券代码<input {...input('security_code')} placeholder="六位代码，后缀 .SH、.SZ 或 .BJ" /></label>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}><label style={{ flex: 1 }}>起始日期<input type="date" {...input('period_start')} /></label><label style={{ flex: 1 }}>结束日期<input type="date" {...input('period_end')} /></label></div>
             {trades.field}
-            <label>复盘笔记<textarea name="lessons" rows={3} /></label>
+            <label>复盘笔记<textarea name="lessons" rows={3} value={lessonsText}
+              aria-invalid={!!lessonsError} aria-describedby={lessonsError ? 'review-create-lessons-limit' : undefined}
+              onChange={(event) => setLessonsText(event.target.value)} /></label>
+            {lessonsError ? <div id="review-create-lessons-limit" className="small error-box" role="alert">{lessonsError}</div> : null}
             <label>标签<input name="tags" placeholder="用逗号分隔，如 执行纪律,仓位" /></label>
             <fieldset style={{ minWidth: 0, margin: 0, padding: 10 }}>
               <legend>判断标注（可选）</legend>
@@ -97,8 +109,8 @@ function Reviews({ owner }: { owner: string }) {
               {judgementError ? <div className="small error-box" role="alert">{judgementError}</div> : null}
             </fieldset>
             {!create.isError ? null : <ErrorBox error={create.error} prefix="保存复盘失败" />}
-            {formError ? <div className="small error-box" role="alert" data-testid="review-form-error">{formError}</div> : null}
-            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={trades.blocked || !!judgementError} data-testid="submit-review">保存复盘</Button></div>
+            {visibleFormError ? <div className="small error-box" role="alert" data-testid="review-form-error">{visibleFormError}</div> : null}
+            <div><Button type="primary" htmlType="submit" loading={create.isPending} disabled={submitBlocked} data-testid="submit-review">保存复盘</Button></div>
           </div>
         </form>
       ) : null}
