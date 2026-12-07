@@ -292,8 +292,8 @@ def record_settlement(
         ((FINAL - dt.timedelta(days=1)).isoformat(), 1, FINAL, None),
         (f"{DAY}T09:10:00Z", 1, FINAL, FINAL),
         (FINAL.isoformat(), 1, FINAL, FINAL),
-        # 当前发布器会接受同日的未来时间；REST 的时间可见性另行断言。
-        (FINAL.isoformat(), 1, EARLY, FINAL),
+        # 同日未来时间不被信任，不得发 fresh（main 4c9af5ac 已拦截；原 A1 现状断言反转）。
+        (FINAL.isoformat(), 1, EARLY, None),
     ],
     ids=["missing", "malformed", "zero-written", "cross-day", "utc-z", "beijing", "future-sent"],
 )
