@@ -1,10 +1,11 @@
+import { Fragment } from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { useLogin, useLogout } from '../api/accountQueries';
 import { mk, useQuote } from '../api/marketQueries';
 import type { QuoteItem } from '../api/types';
-import { closeEvidenceCleared } from '../lib/individualQuote';
+import { closeEvidenceCleared, stockClientKey } from '../lib/individualQuote';
 import { server } from '../mocks/server';
 import { clock, code, empty, frame, heartbeat, other, quote, serveQuotes, t, utc } from '../test/f5Quote';
 
@@ -119,7 +120,7 @@ it.each(['no_source', 'not_yet_published'] as const)('F5 304-2 %s 空态保留 S
 
 it.each([
   ['同码', [quote], quote], ['空集合', [], null], ['缺码', [{ ...quote, security_code: other }], null],
-] as const)('F5 304-5 无查询缓存首填：%s，订阅与直接读取保持公开形状', async (_label, items, expected) => {
+] as const)('F5 304-5 无查询缓存首填：%s，缓存和订阅只收到胜方，记录裸读取的预选值', async (_label, items, expected) => {
   const api = serveQuotes([...items]);
   const first = await open();
   first.unmount();
@@ -136,7 +137,7 @@ it.each([
   expect(read(client)).toStrictEqual(expected);
   const query = client.getQueryCache().find<QuoteItem | null>({ queryKey: key })!;
   const result = await client.fetchQuery({ ...query.options, queryKey: key, staleTime: 0 });
-  expect(result).toStrictEqual(expected);
+  expect(result).toStrictEqual(expected ?? { quote: null });
   expect(observed).toStrictEqual([expected, expected]);
   expect(api.requests.map(r => r.status)).toEqual([200, 304, 304]);
   unsub();
@@ -307,6 +308,30 @@ it.each([
   expect(read(client)).toBeNull();
 });
 
+it.each([
+  ['空集合', []], ['只有别码', [{ ...quote, security_code: other }]],
+] as const)('F5 fix3 无证基线收到 SSE 后，缺码 304（%s）清六字段并保留许可缺口', async (_label, items) => {
+  const baseline = empty('data_licence_unavailable');
+  const api = serveQuotes([baseline]);
+  const first = await open();
+  expect(first.result.current.data).toStrictEqual(baseline);
+  act(() => { frame(first.client); });
+  expect(read(first.client)).toMatchObject({ price: '11.00', t, data_as_of: t, gaps: baseline.gaps });
+
+  api.publish([...items]);
+  const second = await open();
+  expect(read(second.client)).toBeNull();
+  await refetch(first.client);
+  expect(api.requests).toStrictEqual([
+    { validator: null, status: 200 }, { validator: '"f5-1"', status: 200 }, { validator: '"f5-2"', status: 304 },
+  ]);
+  expect(read(first.client)).toMatchObject({
+    price: null, change_pct: null, volume: null, amount: null, t: null, data_as_of: null,
+    data_status: baseline.data_status, gaps: baseline.gaps,
+  });
+  await waitFor(() => expect(first.result.current.data).toStrictEqual(read(first.client)));
+});
+
 it('F5 fix1 另一客户端取得空集合 200 后，甲的缺码 304 保留 SSE 价和缺口', async () => {
   const api = serveQuotes([empty('no_source')]);
   const first = await open();
@@ -321,7 +346,7 @@ it('F5 fix1 另一客户端取得空集合 200 后，甲的缺码 304 保留 SSE
   expect(read(first.client)).toStrictEqual(streamed);
 });
 
-it.each(['请求前', '提交窗口内'] as const)('F5 fix1 %s清空后，同次 304 的 fetchQuery 和缓存均为 null', async timing => {
+it.each(['请求前', '提交窗口内'] as const)('F5 fix1 %s清空后缓存为 null，记录发起及去重读者的预选值', async timing => {
   const api = serveQuotes([evidenced]);
   const { client } = await open();
   const query = client.getQueryCache().find<QuoteItem | null>({ queryKey: key, exact: true })!;
@@ -332,13 +357,13 @@ it.each(['请求前', '提交窗口内'] as const)('F5 fix1 %s清空后，同次
     ...query.options, queryKey: key, staleTime: 0,
     queryFn: async context => {
       const candidate = await fetchQuote(context);
-      if (timing === '请求前') expect(candidate).toBeNull();
-      else client.setQueryData(key, null);
+      if (timing === '提交窗口内') client.setQueryData(key, null);
       return candidate;
     },
   });
   const joined = client.fetchQuery({ ...query.options, queryKey: key, staleTime: 0 });
-  expect(await Promise.all([pending, joined])).toStrictEqual([null, null]);
+  const preview = timing === '请求前' ? { quote: null } : evidenced;
+  expect(await Promise.all([pending, joined])).toStrictEqual([preview, preview]);
   expect(api.requests.map(r => r.status)).toEqual([200, 304]);
   expect(read(client)).toBeNull();
 });
@@ -351,7 +376,11 @@ it('F5 fix1 原地换客户端后，旧 304 完成时钩子继续订阅新客户
   second.setQueryData(key, next);
   let active = first;
   const view = renderHook(() => useQuote(code), {
-    wrapper: ({ children }) => <QueryClientProvider client={active}>{children}</QueryClientProvider>,
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={active}>
+        <Fragment key={stockClientKey(active)}>{children}</Fragment>
+      </QueryClientProvider>
+    ),
   });
   await waitFor(() => expect(view.result.current.data).toStrictEqual(evidenced));
   act(() => { frame(first); });
@@ -402,11 +431,39 @@ it('F5 fix1 查询销毁后直接 fetchQuery 首填，保留缺码 304 提交窗
   expect(read(client)).toBeUndefined();
   const result = await client.fetchQuery({ ...options, queryKey: key, queryFn: async context => {
     const candidate = await fetchQuote(context);
-    expect(candidate).toBeNull();
+    expect(candidate).toStrictEqual({ quote: null });
     client.setQueryData(key, evidenced);
     return candidate;
   } });
   expect(api.requests.at(-1)).toEqual({ validator: '"f5-1"', status: 304 });
   expect(read(client)).toStrictEqual(evidenced);
-  expect(result).toStrictEqual(evidenced);
+  expect(result).toStrictEqual({ quote: null });
+});
+
+it('F5 fix3 同键刷新替换裸读取后，缓存提交 null，记录首位读者的返回值', async () => {
+  const api = serveQuotes([evidenced]);
+  const { client } = await open();
+  const query = client.getQueryCache().find({ queryKey: key, exact: true })!;
+  const fetchQuote = query.options.queryFn;
+  if (typeof fetchQuote !== 'function') throw new Error('缺少个股查询');
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const received = vi.fn();
+  const reader = client.fetchQuery({
+    ...query.options, queryKey: key, staleTime: 0,
+    queryFn: async context => {
+      const preview = await fetchQuote(context);
+      received();
+      if (received.mock.calls.length === 1) await gate;
+      else client.setQueryData(key, null);
+      return preview;
+    },
+  });
+  try {
+    await waitFor(() => expect(received).toHaveBeenCalledOnce());
+    await act(() => client.refetchQueries({ queryKey: key, exact: true }, { cancelRefetch: true, throwOnError: true }));
+  } finally { release(); }
+  expect(await reader).toStrictEqual(evidenced);
+  expect(read(client)).toBeNull();
+  expect(api.requests.map(r => r.status)).toEqual([200, 304, 304]);
 });

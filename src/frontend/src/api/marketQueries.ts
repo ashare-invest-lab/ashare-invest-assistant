@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
-import { hashKey, keepPreviousData, notifyManager, QueryObserver, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryCache, type QueryClient, type QueryKey, type QueryObserverOptions } from '@tanstack/react-query';
+import { useCallback, useEffect, useMemo } from 'react';
+import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
 import { closeEvidenceCleared, forgetClearedEvidence, hasLicenceGap, markNextQuoteWrite } from '../lib/individualQuote';
@@ -58,17 +58,16 @@ function isEmptyMarketQuote(item: QuoteItem) {
 }
 
 function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null, revalidated: boolean) {
-  // F3 §9.2 / 304-5：复用实体缺码时保留提交时的同码缓存；首填缺码才落空。
-  if (revalidated && !incoming) return current ?? null;
-  if (revalidated && current === null) return null;
-  if (!current || !incoming) return incoming;
-  if (hasLicenceGap(current)) {
+  if (current && hasLicenceGap(current)) {
     if (!revalidated) return incoming;
-    // 有许可缺口时，只有同码新 200 可以恢复。保留当前状态和缺口。
-    const baseline = hasLicenceGap(incoming) ? incoming : current;
+    // 304 复用的实体可能缺码。已有许可缺口仍须清空 SSE 写入的六字段。
+    const baseline = incoming && hasLicenceGap(incoming) ? incoming : current;
     return { ...baseline, price: null, change_pct: null, volume: null, amount: null, t: null, data_as_of: null,
       data_status: current.data_status, gaps: current.gaps };
   }
+  if (revalidated && !incoming) return current ?? null;
+  if (revalidated && current === null) return null;
+  if (!current || !incoming) return incoming;
   if (hasLicenceGap(incoming)) return incoming;
   if (revalidated && isEmptyMarketQuote(incoming)) return current;
   const currentAt = quoteTime(current.t);
@@ -85,133 +84,64 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   return currentAt !== null && incomingAt !== null && currentAt > incomingAt ? current : incoming;
 }
 
-// 候选自身仍是普通报价。原始 HTTP 实体及响应身份只用于同一查询的最终提交。
+// 每个 HTTP 结果有独立对象身份，包括预选为空的结果。只有最终胜方进入报价缓存。
+type QuoteCandidate = QuoteItem | { quote: null };
 interface QuoteRequest {
   client: QueryClient;
   query: Query;
   signal: AbortSignal;
   item: QuoteItem | null;
   revalidated: boolean;
-  committed?: QuoteItem | null;
 }
 
-const quoteRequests = new WeakMap<QuoteItem, QuoteRequest>();
+const quoteRequests = new WeakMap<QuoteCandidate, QuoteRequest>();
 
-function quoteCandidate(winner: QuoteItem | null, request: QuoteRequest) {
-  if (!winner) return null;
-  const candidate = { ...winner };
-  quoteRequests.set(candidate, request);
-  return candidate;
-}
-
-// 同一次 HTTP 读取（包括 fetchQuery 去重）共享 Query.promise。用它关联原项，
-// 即使预选结果为 null，也能在正式提交时重比；手动清空及 SSE 写入不会消费请求。
-const quoteFetches = new WeakMap<Promise<unknown>, QuoteRequest>();
-
-function bindQuoteCommit(entry: Query) {
-  if (entry.queryKey.length !== 2 || entry.queryKey[0] !== 'quotes' || typeof entry.queryKey[1] !== 'string') return;
-  const query = entry as Query<QuoteItem | null>;
-  const setData = query.setData.bind(query);
-  query.setData = (data, options) => {
-    const pending = !options?.manual && query.promise && quoteFetches.get(query.promise);
-    if (!pending) return setData(data, options);
-    if (data === null && !pending.signal.aborted) {
-      data = quoteCandidate(mergeQuote(query.state.data, pending.item, pending.revalidated), pending);
-    }
-    const committed = setData(data, options);
-    pending.committed = committed;
-    return committed;
-  };
-  // Query.fetch 默认返回 queryFn 的预选值。直接读取应交付本次提交结果，
-  // 即使成功通知的订阅者紧接着再次修改了缓存。
-  const fetch = query.fetch.bind(query);
-  query.fetch = async (...args) => {
-    const result = fetch(...args);
-    const request = query.promise;
-    const value = await result;
-    const committed = request && quoteFetches.get(request)?.committed;
-    return committed === undefined ? value : committed;
-  };
-}
-
-const observedQuoteCaches = new WeakSet<QueryCache>();
-
-function observeQuoteCommits(cache: QueryCache) {
-  if (observedQuoteCaches.has(cache)) return;
-  observedQuoteCaches.add(cache);
-  cache.findAll({ queryKey: ['quotes'] }).forEach(bindQuoteCommit);
-  // 查询销毁后，直接 fetchQuery 也能先于页面重挂创建同码查询。
-  cache.subscribe(event => {
-    if (event.type === 'added') bindQuoteCommit(event.query);
-  });
-}
-
-function quoteOptions(client: QueryClient, code: string | undefined): QueryObserverOptions<QuoteItem | null> {
+/** 契约 §7.3 /quotes。请求进行中 SSE 仍可写入，在提交时重新择侧。 */
+export function useQuote(code: string | undefined) {
+  const client = useQueryClient();
   const key = mk.quote(code ?? '');
-  return {
+  return useQuery<QuoteCandidate, Error, QuoteItem | null>({
     queryKey: key,
     queryFn: async ({ client, queryKey, signal }) => {
-      const query = client.getQueryCache().find({ queryKey, exact: true });
-      const fetchPromise = query?.promise;
+      const query = client.getQueryCache().find({ queryKey, exact: true })!;
       let revalidated = false;
       const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
         res => { revalidated = res.status === 304; });
       signal.throwIfAborted();
       const item = items.find(row => row.security_code === code) ?? null;
       const current = client.getQueryData<QuoteItem | null>(queryKey);
-      if (!query) return mergeQuote(current, item, revalidated);
-      const request = { client, query, signal, item, revalidated };
-      // 新 200 沿用原有 updater。304 只在最终提交时发布，以免暂时覆盖 SSE。
-      if (!revalidated && current !== undefined) {
-        client.setQueryData<QuoteItem | null>(queryKey, latest => {
-          const winner = mergeQuote(latest, item, false);
-          return winner === latest ? undefined : quoteCandidate(winner, request);
-        });
-      }
-      if (fetchPromise) quoteFetches.set(fetchPromise, request);
-      return quoteCandidate(mergeQuote(current, item, revalidated), request);
+      const preview = mergeQuote(current, item, revalidated);
+      const candidate = preview ? { ...preview } : { quote: null };
+      quoteRequests.set(candidate, { client, query, signal, item, revalidated });
+      return candidate;
     },
     structuralSharing: (previous, incoming) => {
       const current = previous as QuoteItem | null | undefined;
-      const candidate = incoming as QuoteItem | null;
+      const candidate = incoming as QuoteCandidate | null;
       const query = client.getQueryCache().find({ queryKey: key, exact: true });
-      if (!candidate) {
-        if (query) forgetClearedEvidence(query);
-        return null;
+      const request = candidate && quoteRequests.get(candidate);
+      let winner;
+      if (request && request.client === client && request.query === query) {
+        quoteRequests.delete(candidate);
+        winner = request.signal.aborted ? current : mergeQuote(current, request.item, request.revalidated);
+      } else {
+        // 手动清空、普通报价及 SSE 都没有本次 HTTP 的仲裁权限。
+        const item = candidate && 'security_code' in candidate ? candidate : null;
+        winner = mergeQuote(current, item, false);
       }
-      const pending = quoteRequests.get(candidate);
-      if (!pending || pending.client !== client || pending.query !== query) {
-        const winner = mergeQuote(current, candidate, false);
-        if (query && winner === current && closeEvidenceCleared(client, query)) markNextQuoteWrite(client, query);
-        return replaceEqualDeep(current, winner);
-      }
-      quoteRequests.delete(candidate);
-      const winner = pending.signal.aborted ? current : mergeQuote(current, pending.item, pending.revalidated);
+      if (!query) return winner;
       const cleared = closeEvidenceCleared(client, query);
       if (winner === current) {
         if (cleared) markNextQuoteWrite(client, query);
         return current;
       }
-      forgetClearedEvidence(query);
-      // 即使新 200 与缓存逐字段相等，也要通知页面重新判定收盘标签。
+      // SSE 会在进入此回调前为本次写入打标。只有 HTTP 胜出或清空才主动清标。
+      if (request?.query === query || !winner) forgetClearedEvidence(query);
       return cleared ? winner : replaceEqualDeep(current, winner);
     },
     enabled: opt(code),
     refetchInterval: QUOTE_POLL_INTERVAL_MS_UNVERIFIED,
-  };
-}
-
-/** 契约 §7.3 /quotes（只读缓存）；观察者跟随当前客户端及同码查询实例。 */
-export function useQuote(code: string | undefined) {
-  const client = useQueryClient();
-  const options = useMemo(() => client.defaultQueryOptions(quoteOptions(client, code)), [client, code]);
-  const cache = client.getQueryCache();
-  observeQuoteCommits(cache);
-  const query = cache.build(client, options);
-  const observer = useMemo(() => new QueryObserver(client, { ...options, queryKey: query.queryKey }), [client, options, query]);
-  const subscribe = useCallback((notify: () => void) => observer.subscribe(notifyManager.batchCalls(notify)), [observer]);
-  const snapshot = () => observer.getCurrentResult();
-  return observer.trackResult(useSyncExternalStore(subscribe, snapshot, snapshot));
+  });
 }
 
 /**

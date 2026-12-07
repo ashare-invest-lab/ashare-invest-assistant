@@ -13,7 +13,7 @@ import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { CAP_KIND_TEXT, HORIZON_DATA_MISSING, capExplanation, horizonDataMissing, noSuitableForLackOfData } from '../../i18n/horizonCaps';
 import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, SECURITY_RISK_FLAG, SECURITY_RISK_FLAG_TIP, SECURITY_TYPE } from '../../i18n/labels';
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
-import { closeEvidenceCleared, hasLicenceGap } from '../../lib/individualQuote';
+import { closeEvidenceCleared, hasLicenceGap, stockClientKey } from '../../lib/individualQuote';
 import { quoteCloseTag } from '../../lib/quoteDisplay';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { PriceChartPanel } from './PriceChartPanel';
@@ -33,7 +33,7 @@ export function StockPage() {
       // 连同档案缓存标为过期，重挂载后重新读取本证券的数据。
       void client.invalidateQueries({ predicate: (q) => q.queryKey[1] === code.trim().toUpperCase() });
     }}>
-      <StockPageContent />
+      <StockPageContent key={stockClientKey(client)} />
     </StockErrorBoundary>
   );
 }

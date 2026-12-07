@@ -5,6 +5,19 @@ export function hasLicenceGap(item: QuoteItem | null | undefined) {
   return item?.gaps?.some(gap => Object.hasOwn(gap, 'reason') && gap.reason === 'data_licence_unavailable') ?? false;
 }
 
+// 原生 useQuery 在挂载时绑定客户端。切换 Provider 时，个股子树以此键重挂。
+const clientKeys = new WeakMap<QueryClient, number>();
+let nextClientKey = 0;
+
+export function stockClientKey(client: QueryClient) {
+  let key = clientKeys.get(client);
+  if (key === undefined) {
+    key = ++nextClientKey;
+    clientKeys.set(client, key);
+  }
+  return key;
+}
+
 // 查询实例隔离客户端、证券和会话。版本仅对应本次 setData，普通写入不会继承清证。
 const clearedAt = new WeakMap<Query, { client: QueryClient; version: number }>();
 
