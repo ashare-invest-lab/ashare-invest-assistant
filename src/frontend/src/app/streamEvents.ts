@@ -52,8 +52,7 @@ function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
   if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
   if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
   const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  // 空串沿用既有的「空值」语义（G-FE-watch-sameprice），其余必须是严格十进制。
-  if (![price, change_pct, amount].every((value) => value === '' || isQuoteDecimal(value)) || !isTrustedEventTime(t, nowMs)) return null;
+  if (![price, change_pct, amount].every(isQuoteDecimal) || !isTrustedEventTime(t, nowMs)) return null;
   return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
 }
 

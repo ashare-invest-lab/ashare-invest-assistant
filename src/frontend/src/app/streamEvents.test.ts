@@ -4,10 +4,11 @@ import { createElement } from 'react';
 import * as api from '../api/client';
 import { mk, useQuote } from '../api/marketQueries';
 import type { StreamQuoteItem } from '../api/streamTypes';
-import type { Gap, QuoteItem, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import type { Gap, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { startEventStream } from '../lib/eventStream';
+import { advanceQuoteObservation, quoteFreshnessAt } from '../lib/quoteDisplay';
 import { advance, fakeClock } from '../test/timing';
-import { applyStreamEvent, createStreamConsumer } from './streamEvents';
+import { applyStreamEvent, createStreamConsumer, parseStreamMessage } from './streamEvents';
 
 const earlier: StreamQuoteItem = {
   security_code: '999991.SH', name: '虚构证券甲', price: '12.34', change_pct: '1.20', amount: '5678',
@@ -159,12 +160,15 @@ it.each([
   expect(client.getQueryData(key)).toEqual(updated);
 });
 
-function applyQuoteFrame(client: QueryClient, items: StreamQuoteItem[], dataAsOf = items[0].t) {
-  applyStreamEvent(client, { id: '1', type: 'quote', data: { items, data_as_of: dataAsOf } }, Date.parse(later.t));
+function applyQuoteFrame<T extends { t: string }>(client: QueryClient, items: T[], dataAsOf = items[0].t) {
+  const event = parseStreamMessage({ id: '1', event: 'quote', data: JSON.stringify({ items, data_as_of: dataAsOf }) });
+  expect(event).not.toBeNull();
+  applyStreamEvent(client, event!, Date.parse(later.t));
 }
 
+const pending: Gap = { key: 'quotes.close_pending', reason: 'not_yet_published', message: '盘后报价／待日线终值' };
+
 describe('T-M1206-835-F4 个股待终值缺口', () => {
-  const pending: Gap = { key: 'quotes.close_pending', reason: 'not_yet_published', message: '盘后报价／待日线终值' };
   const suspended: Gap = { key: 'quotes', reason: 'suspended', message: '停牌' };
   const unlicensed: Gap = { key: 'quotes', reason: 'data_licence_unavailable', message: '本人数据证书不可用' };
   const noSource: Gap = { key: 'quotes', reason: 'no_source', message: '无数据源' };
@@ -249,15 +253,24 @@ describe('T-M1206-835-F4 个股待终值缺口', () => {
 
 describe('T-M1206-835-F4 SSE 十进制项校验', () => {
   const todayKey = ['today'];
-  const invalidDecimals = ['1e0', '1E0', '+1', '.5', '1.', '01', '1,000', ' 1', '1 ', '1\n', '１', 'NaN', 'Infinity'];
-  const validDecimals = ['', '10.10', '0', '-0', '-0.0', '-1.5', '0.123456789012345678901234567890123456789'];
+  const invalidDecimals = ['', ' ', '1e0', '1E0', '+0', '+1', '.5', '1.', '01', '1,000', ' 1', '1 ', '1\n', '１', 'NaN', 'Infinity'];
+  const validDecimals = ['10.10', '0', '-0', '-0.0', '-1.5', '0.123456789012345678901234567890123456789'];
   type TodayFocus = Pick<TodayResponse, 'focus'>;
+  type CachedQuote = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
 
-  function seedQuoteCaches(client: QueryClient, items: StreamQuoteItem[]) {
+  function seedQuoteCaches(
+    client: QueryClient, items: StreamQuoteItem[], { gaps = [], ...fields }: Partial<TerminalQuote> & { gaps?: Gap[] } = {},
+  ) {
     const rows = items.map((item): TerminalRow => {
-      const { security_code, name, price, change_pct, amount, t, data_as_of, data_status } = seedQuote(client, item);
+      const { security_code, name, change_pct, amount } = item;
+      const quote = { price: '10.10', change_pct, amount, t: initialTime, ...fields };
+      const data_as_of = quote.t;
+      const data_status = 'fresh';
+      client.setQueryData<CachedQuote>(mk.quote(security_code), {
+        security_code, name, ...quote, data_as_of, data_status, volume: '100', gaps,
+      });
       return {
-        security_code, name, data_as_of, data_status, quote: { price, change_pct, amount, t },
+        security_code, name, data_as_of, data_status, quote,
         security_type: 'stock', in_watchlist: true, focus: true, holding: null, suggestion: null,
         active_reason_count: 0, max_risk_level: null,
       };
@@ -268,14 +281,18 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
 
   function cachedQuotes(client: QueryClient, index: number, code: string) {
     return [
-      client.getQueryData<QuoteItem>(mk.quote(code)),
+      client.getQueryData<CachedQuote>(mk.quote(code)),
       client.getQueryData<TerminalResponse>(terminalKey)?.rows[index]?.quote,
       client.getQueryData<TodayFocus>(todayKey)?.focus.items[index]?.quote,
-    ];
+    ] as const;
+  }
+
+  function expectSameQuotes(client: QueryClient, code: string, before: ReturnType<typeof cachedQuotes>) {
+    cachedQuotes(client, 0, code).forEach((quote, index) => expect(quote).toBe(before[index]));
   }
 
   describe.each(['price', 'change_pct', 'amount'] as const)('%s', (field) => {
-    it.each(invalidDecimals)('收到 %j 时三处缓存均保留原报价', (value) => {
+    function expectRejectedField(value: unknown) {
       const client = new QueryClient();
       const code = earlier.security_code;
       seedQuoteCaches(client, [earlier]);
@@ -283,8 +300,15 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
 
       applyQuoteFrame(client, [{ ...earlier, [field]: value }]);
 
-      cachedQuotes(client, 0, code).forEach((quote, index) => expect(quote).toBe(before[index]));
-    });
+      expectSameQuotes(client, code, before);
+    }
+
+    it.each(invalidDecimals)('收到 %j 时三处缓存均保留原报价', expectRejectedField);
+    it.each([
+      { scenario: 'JSON null', value: null },
+      { scenario: '缺字段', value: undefined }, // JSON 序列化时省略该字段。
+      { scenario: 'JSON 数字', value: 0 },
+    ])('收到 $scenario 时三处缓存均保留原报价', ({ value }) => expectRejectedField(value));
   });
 
   it.each(validDecimals)('收到合法值 %j 时三处缓存均保留原串', (value) => {
@@ -297,17 +321,82 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
     for (const quote of cachedQuotes(client, 0, earlier.security_code)) expect(quote).toMatchObject(patch);
   });
 
-  it('同帧畸形项保留原报价，合法项更新三处缓存', () => {
+  it.each(['1e0', ''])('同帧金额为 %j 的项保留原报价，合法项更新三处缓存', (amount) => {
     const client = new QueryClient();
     seedQuoteCaches(client, [earlier, later]);
     const before = cachedQuotes(client, 0, earlier.security_code);
 
-    applyQuoteFrame(client, [{ ...earlier, amount: '1e0' }, later], later.t);
+    applyQuoteFrame(client, [{ ...earlier, amount }, later], later.t);
 
-    cachedQuotes(client, 0, earlier.security_code).forEach((quote, index) => expect(quote).toBe(before[index]));
-    const { price, change_pct, amount, t } = later;
+    expectSameQuotes(client, earlier.security_code, before);
     for (const quote of cachedQuotes(client, 1, later.security_code)) {
-      expect(quote).toMatchObject({ price, change_pct, amount, t });
+      expect(quote).toMatchObject({ price: later.price, change_pct: later.change_pct, amount: later.amount, t: later.t });
     }
+  });
+
+  const closeTime = '2026-10-30T15:00:00+08:00';
+  const closeEvidence = { formal_close_at: closeTime, closing_snapshot_at: '2026-10-30T15:12:00+08:00' };
+
+  it.each([closeTime, earlier.t])('t 为 %s 的空串帧保留有效价、收盘证据、待终值和观察钟', (t) => {
+    const client = new QueryClient();
+    const code = earlier.security_code;
+    const gaps = [pending];
+    seedQuoteCaches(client, [earlier], { t: closeTime, ...closeEvidence, gaps });
+    advanceQuoteObservation(client, closeEvidence.closing_snapshot_at);
+    const before = cachedQuotes(client, 0, code);
+
+    applyQuoteFrame(client, [{ ...earlier, price: '', t }]);
+
+    const after = cachedQuotes(client, 0, code);
+    for (const quote of after) expect(quote).toMatchObject({ price: '10.10', t: closeTime, ...closeEvidence });
+    expect(after[0]?.gaps).toBe(gaps);
+    expectSameQuotes(client, code, before);
+    expect(quoteFreshnessAt(client).now).toEqual(new Date(closeEvidence.closing_snapshot_at));
+  });
+
+  it.each([
+    { scenario: '较旧的合法帧', items: [{ ...earlier, t: initialTime }] },
+    { scenario: '同时刻的空串帧', items: [{ ...earlier, change_pct: '' }] },
+    { scenario: '较新的空串帧', items: [{ ...earlier, amount: '', t: later.t }] },
+    { scenario: '空 items 帧', items: [] },
+  ])('$scenario 保留已更新的三处报价及观察钟', ({ items }) => {
+    const client = new QueryClient();
+    const code = earlier.security_code;
+    seedQuoteCaches(client, [earlier]);
+    advanceQuoteObservation(client, initialTime);
+    const patch = { price: '10.10', change_pct: '-1', amount: '200', t: earlier.t };
+    applyQuoteFrame(client, [{ ...earlier, ...patch }]);
+    const before = cachedQuotes(client, 0, code);
+    for (const quote of before) expect(quote).toMatchObject(patch);
+    const observed = quoteFreshnessAt(client);
+
+    applyQuoteFrame(client, items, items[0]?.t ?? later.t);
+
+    expectSameQuotes(client, code, before);
+    expect(quoteFreshnessAt(client)).toEqual(observed);
+  });
+
+  it('同一瞬时改用 Z 原串时，空串项拒收，合法项按变时点更新', () => {
+    const client = new QueryClient();
+    const code = earlier.security_code;
+    const gaps = [pending];
+    const t = '2026-10-30T07:00:00Z';
+    seedQuoteCaches(client, [earlier], { t: closeTime, ...closeEvidence, gaps });
+    const before = cachedQuotes(client, 0, code);
+    expect(Date.parse(t)).toBe(Date.parse(closeTime));
+
+    applyQuoteFrame(client, [{ ...earlier, price: '', t }]);
+
+    expectSameQuotes(client, code, before);
+
+    applyQuoteFrame(client, [{ ...earlier, price: '10.10', t }]);
+
+    const after = cachedQuotes(client, 0, code);
+    for (const quote of after) {
+      expect(quote).toMatchObject({ price: '10.10', t });
+      expect(quote).not.toHaveProperty('closing_snapshot_at');
+      expect(quote).not.toHaveProperty('formal_close_at');
+    }
+    expect(after[0]?.gaps).toEqual([]);
   });
 });
