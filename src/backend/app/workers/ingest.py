@@ -44,9 +44,15 @@ HISTORY_START_SLACK_S = 11
 
 def _denied_tick_reason(exc: Exception) -> str:
     from app.ingest.egress import EGRESS_DENIED_CODES, EgressDenied
-    if isinstance(exc, EgressDenied) and exc.code in EGRESS_DENIED_CODES:
-        return f" reason={exc.code}"
+
+    if not isinstance(exc, EgressDenied):
+        return ""
+    code = str.__str__(exc.code)
+    if code in EGRESS_DENIED_CODES:
+        return f" reason={code}"
     return ""
+
+
 _REALTIME_STOP_REASONS = frozenset(
     {
         "realtime_json_invalid",
