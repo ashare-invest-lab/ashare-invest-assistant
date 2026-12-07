@@ -2,13 +2,15 @@ import { useCallback, useEffect, useMemo } from 'react';
 import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { apiGet } from './client';
 import { useCursorPages } from '../lib/cursorPaging';
-import { closeEvidenceCleared, forgetClearedEvidence, hasLicenceGap, markNextQuoteWrite } from '../lib/individualQuote';
-import { quoteDecimalsEqual } from '../lib/quoteDecimal';
 import { isTrustedEventTime } from '../app/streamEventTime';
-import { quoteTime } from '../lib/quoteDisplay';
+import { closeEvidenceCleared, forgetClearedEvidence, hasLicenceGap, markNextQuoteWrite } from '../lib/individualQuote';
+import { compareNotificationTime } from '../lib/notifications';
+import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
+import { zonedQuoteTime } from '../lib/quoteDisplay';
+import { cachedQuoteWins, hasCloseEvidence, sameQuote, sameQuoteTime } from '../lib/quoteIdentity';
 import { CODE_RE } from '../lib/securityCode';
 import type { BarAdjust, BarFreq, SectorSort } from './enums';
-import type { Bar, BarsResponse, MarketOverview, QuoteItem, TerminalQuote } from './types';
+import type { Bar, BarsResponse, MarketOverview, QuoteItem } from './types';
 import type {
   Announcement, AnnouncementsResponse, FactorsResponse, FinancialsResponse, FundFlowsResponse, SecurityProfile, SecuritySearchResponse, SectorFlowsResponse, SectorKind,
 } from './marketTypes';
@@ -43,21 +45,16 @@ export const useSecurityProfile = (code: string | undefined) =>
 /** 未验证：/quotes 的轮询间隔暂沿用 15 秒，§8 不规定 /quotes 的间隔。 */
 const QUOTE_POLL_INTERVAL_MS_UNVERIFIED = 15_000;
 
-type IndividualQuote = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
-
-function hasCloseEvidence(item: IndividualQuote) {
-  // 调用方已核对双方时点合法且毫秒相等。证据键仍须匹配各自的原串。
-  return item.price != null && item.price !== ''
-    && (item.closing_snapshot_at === item.t || item.formal_close_at === item.t);
-}
-
 function isEmptyMarketQuote(item: QuoteItem) {
   return item.data_status === 'unavailable' && item.price === null && item.change_pct === null
     && item.volume === null && item.amount === null && item.t === null && item.data_as_of === null
-    && item.gaps.some(gap => gap.key === 'quotes' && (gap.reason === 'no_source' || gap.reason === 'not_yet_published'));
+    && item.gaps?.some(gap => gap.key === 'quotes' && (gap.reason === 'no_source' || gap.reason === 'not_yet_published'));
 }
 
-function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null, revalidated: boolean) {
+function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem | null,
+  read?: QuoteRequest, cleared = false,
+) {
+  const revalidated = read?.revalidated === true;
   if (current && hasLicenceGap(current)) {
     if (!revalidated) return incoming;
     // 304 复用的实体可能缺码。已有许可缺口仍须清空 SSE 写入的六字段。
@@ -70,18 +67,28 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   if (!current || !incoming) return incoming;
   if (hasLicenceGap(incoming)) return incoming;
   if (revalidated && isEmptyMarketQuote(incoming)) return current;
-  const currentAt = quoteTime(current.t);
-  const incomingAt = quoteTime(incoming.t);
+  const streamChanged = read && streamRevisions.get(read.query) !== read.streamRevision;
+  if (read && !revalidated && current.data_status === 'unavailable') {
+    // SSE 补入有效行情后仍沿用 REST 空态。请求期间变过的报价须继续择侧。
+    if (!streamChanged || typeof current.price !== 'string' || !isQuoteDecimal(current.price)
+      || zonedQuoteTime(current.t) === null) return incoming;
+  }
   if (revalidated && current.t !== null && incoming.t !== null) {
     // 自动进位或不可解析的时点无法凭 304 恢复收盘证据。
     if (!isTrustedEventTime(incoming.t, Infinity)) return current;
     if (!isTrustedEventTime(current.t, Infinity)) return incoming;
-    if (currentAt === incomingAt) {
+    if (compareNotificationTime(current.t, incoming.t) === 0) {
       return quoteDecimalsEqual(current, incoming) && hasCloseEvidence(incoming) && !hasCloseEvidence(current)
         ? incoming : current;
     }
   }
-  return currentAt !== null && incomingAt !== null && currentAt > incomingAt ? current : incoming;
+  // 请求开始后的传输更正优先于同刻旧快照。直接投影的无号变价仍可由带证 200 确认。
+  const restoresClose = !streamChanged && cleared && hasCloseEvidence(incoming) && sameQuoteTime(current.t, incoming.t);
+  if (read && !revalidated && incoming.t && !restoresClose
+    && (streamChanged || (current !== read.before && (!read.before || !sameQuote(current, read.before))))
+    && cachedQuoteWins(current, incoming)) return current;
+  return current.t && incoming.t && zonedQuoteTime(current.t) !== null && zonedQuoteTime(incoming.t) !== null
+    && compareNotificationTime(current.t, incoming.t) > 0 ? current : incoming;
 }
 
 // 每个 HTTP 结果有独立对象身份，包括预选为空的结果。只有最终胜方进入报价缓存。
@@ -89,9 +96,17 @@ type QuoteCandidate = QuoteItem | { quote: null };
 interface QuoteRequest {
   client: QueryClient;
   query: Query;
+  streamRevision: symbol | undefined;
   signal: AbortSignal;
   item: QuoteItem | null;
+  before: QuoteItem | null | undefined;
   revalidated: boolean;
+}
+
+const streamRevisions = new WeakMap<Query, symbol>();
+
+export function recordStreamQuoteChange(query: Query) {
+  streamRevisions.set(query, Symbol());
 }
 
 const quoteRequests = new WeakMap<QuoteCandidate, QuoteRequest>();
@@ -104,15 +119,18 @@ export function useQuote(code: string | undefined) {
     queryKey: key,
     queryFn: async ({ client, queryKey, signal }) => {
       const query = client.getQueryCache().find({ queryKey, exact: true })!;
+      const before = query.state.data as QuoteItem | null | undefined;
+      const streamRevision = streamRevisions.get(query);
       let revalidated = false;
       const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
         res => { revalidated = res.status === 304; });
       signal.throwIfAborted();
       const item = items.find(row => row.security_code === code) ?? null;
       const current = client.getQueryData<QuoteItem | null>(queryKey);
-      const preview = mergeQuote(current, item, revalidated);
+      const request = { client, query, signal, item, before, streamRevision, revalidated };
+      const preview = mergeQuote(current, item, request, closeEvidenceCleared(client, query));
       const candidate = preview ? { ...preview } : { quote: null };
-      quoteRequests.set(candidate, { client, query, signal, item, revalidated });
+      quoteRequests.set(candidate, request);
       return candidate;
     },
     structuralSharing: (previous, incoming) => {
@@ -120,17 +138,17 @@ export function useQuote(code: string | undefined) {
       const candidate = incoming as QuoteCandidate | null;
       const query = client.getQueryCache().find({ queryKey: key, exact: true });
       const request = candidate && quoteRequests.get(candidate);
+      const cleared = closeEvidenceCleared(client, query);
       let winner;
       if (request && request.client === client && request.query === query) {
         quoteRequests.delete(candidate);
-        winner = request.signal.aborted ? current : mergeQuote(current, request.item, request.revalidated);
+        winner = request.signal.aborted ? current : mergeQuote(current, request.item, request, cleared);
       } else {
         // 手动清空、普通报价及 SSE 都没有本次 HTTP 的仲裁权限。
         const item = candidate && 'security_code' in candidate ? candidate : null;
-        winner = mergeQuote(current, item, false);
+        winner = mergeQuote(current, item);
       }
       if (!query) return winner;
-      const cleared = closeEvidenceCleared(client, query);
       if (winner === current) {
         if (cleared) markNextQuoteWrite(client, query);
         return current;

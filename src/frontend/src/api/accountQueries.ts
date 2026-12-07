@@ -1,8 +1,9 @@
+import { clearSessionQueries, sessionGeneration, signalSessionChange } from '../app/queryClient';
 /**
  * T-F02 / T-F02a / T-F04 的查询与变更（TanStack Query）。路径与请求体对齐契约 v0.2.5 §7.1 / §7.2 / §7.9。
  */
-import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, apiGet, clearEtagCache, apiPatch, apiPost, apiPut, apiUpload, buildUrl, fetchUrl, request, setCsrfToken } from './client';
+import { QueryObserver, useIsMutating, useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { ApiError, apiGet, apiPatch, apiPost, apiPut, apiUpload, buildUrl, fetchUrl, request, setCsrfToken } from './client';
 import { noteServerDate } from '../lib/serverClock';
 import { useCursorPages } from '../lib/cursorPaging';
 import type {
@@ -12,7 +13,8 @@ import type {
 } from './accountTypes';
 import type { AccountStatus } from './enums';
 import type { Paged, RegistrationMeta } from './types';
-import { qk } from './queries';
+import { ENUMS } from './enums';
+import { qk, readVerifiedMe } from './queries';
 
 export const ak = {
   registration: ['meta', 'registration'] as const,
@@ -35,28 +37,66 @@ export const useRegistrationMode = () =>
     staleTime: 60_000,
   });
 
+function settleAuth(client: QueryClient, login?: LoginResponse, onLoggedOut?: () => void) {
+  const user = login?.user;
+  const seed = user && typeof user.id === 'string' && user.id && typeof user.username === 'string'
+    && typeof user.display_name === 'string' && ENUMS.role.includes(user.role) && ENUMS.account_status.includes(user.status)
+    && ENUMS.data_licence_status.includes(user.data_licence_status) && user.entitlements && typeof user.entitlements === 'object'
+    && !Array.isArray(user.entitlements) ? user : undefined;
+  clearSessionQueries(client, () => {
+    const generation = sessionGeneration(client);
+    if (seed) {
+      setCsrfToken(login?.csrf_token ?? null);
+      client.setQueryData(qk.me, seed);
+    }
+    // 与重挂后的 useMe 共用一次请求；响应头应用 Cookie 与读完登录正文可能逆序。
+    const verification = new QueryObserver(client, {
+      queryKey: qk.me, enabled: false, retry: false,
+      queryFn: async ({ signal }) => {
+        try {
+          return await readVerifiedMe(client, signal, !seed);
+        } catch (error) {
+          if (!signal.aborted && generation === sessionGeneration(client) && error instanceof ApiError && error.status === 401) {
+            onLoggedOut?.();
+            if (seed) clearSessionQueries(client);
+          }
+          throw error;
+        }
+      },
+    });
+    // 登录导航可能卸载最后一个页面观察者。由本次结算持有复核，直到响应或代际清理。
+    const release = verification.subscribe(() => {});
+    void verification.refetch({ cancelRefetch: false }).finally(release);
+  });
+  signalSessionChange();
+}
+
 export function useLogin() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (b: LoginRequest) => apiPost<LoginResponse>('/auth/login', b),
-    onSuccess: (r) => {
-      setCsrfToken(r.csrf_token);
-      // 登录后整体刷新：其他用户的缓存（含 ETag 条件请求缓存）不能沿用
-      clearEtagCache();
-      qc.clear();
-      qc.setQueryData(qk.me, r.user);
-    },
+    mutationFn: (b: LoginRequest) => apiPost<LoginResponse>('/auth/login', b, {
+      onResponse: res => {
+        if (res.ok && res.status !== 200) throw new Error('登录响应状态异常');
+      },
+    }),
+    onSuccess: r => settleAuth(qc, r),
   });
 }
-export function useLogout() {
+export function useLogout(onLoggedOut?: () => void) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: () => apiPost<void>('/auth/logout'),
-    // 无论服务端是否成功，本地都清掉 CSRF、ETag 与查询缓存
-    onSettled: () => {
-      setCsrfToken(null);
-      clearEtagCache();
-      qc.clear();
+    onMutate: () => sessionGeneration(qc),
+    mutationFn: () => apiPost<void>('/auth/logout', undefined, {
+      onResponse: res => {
+        if (res.ok && res.status !== 204) throw new Error('登出响应状态异常');
+      },
+    }),
+    onSuccess: () => settleAuth(qc, undefined, onLoggedOut),
+    onError: (error, _input, generation) => {
+      if (generation !== sessionGeneration(qc) || error.name === 'AbortError') return;
+      clearSessionQueries(qc);
+      signalSessionChange();
+      onLoggedOut?.();
     },
   });
 }

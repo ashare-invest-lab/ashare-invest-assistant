@@ -33,7 +33,7 @@ function seedQuote(client: QueryClient, item: StreamQuoteItem) {
   return quote;
 }
 
-it('M1206-RT-02 个股使用各自行情时点，聚合保留帧级时点，旧帧不回退', () => {
+it('M1206-RT-02 个股使用各自行情时点，聚合保留本行时点，旧帧不回退', () => {
   const client = new QueryClient();
   const items = [earlier, later];
   const rows = items.map((item): TerminalRow => {
@@ -54,8 +54,9 @@ it('M1206-RT-02 个股使用各自行情时点，聚合保留帧级时点，旧�
   });
 
   const expectCurrentQuotes = () => {
+    // A3：本例两行均无建议，各自行截至等于本项 t。
     const aggregateRows = items.map(({ security_code, price, t }) => ({
-      security_code, quote: { price, t }, data_as_of: earlier.t,
+      security_code, quote: { price, t }, data_as_of: t,
     }));
     expect(client.getQueryData<TerminalResponse>(terminalKey)?.rows).toMatchObject(aggregateRows);
     expect(client.getQueryData<TodayFocusSnapshot>(todayKey)?.focus.items).toMatchObject(aggregateRows);
@@ -180,7 +181,6 @@ describe('T-M1206-835-F4 个股待终值缺口', () => {
   it.each([
     { scenario: '同一原串变价', patch: { price: '13.00' } },
     { scenario: '同价变时点', patch: { t: later.t } },
-    { scenario: '同一瞬时的时区原串变化', patch: { t: '2026-11-02T02:30:10Z' } },
   ])('$scenario 时仅移除待终值缺口，保留其它项顺序', ({ patch }) => {
     const client = new QueryClient();
     const gaps = [suspended, pending, missingKey, null, unlicensed, pending, noSource];
@@ -192,6 +192,19 @@ describe('T-M1206-835-F4 个股待终值缺口', () => {
       ...patch, gaps: [suspended, missingKey, null, unlicensed, noSource],
     });
     expect(gaps).toEqual([suspended, pending, missingKey, null, unlicensed, pending, noSource]);
+  });
+
+  // A5：等瞬时仅换 Z/+08:00 写法视为重发，保留原串、证据和待终值缺口；#859 原期望按变时点清缺口。
+  it('同一瞬时的时区原串变化时保留原报价组及待终值缺口', () => {
+    const client = new QueryClient();
+    const gaps = [suspended, pending, missingKey, null, unlicensed, pending, noSource];
+    const before: Cached = { ...cached, gaps };
+    client.setQueryData(key, before);
+    applyQuoteFrame(client, [{ ...earlier, t: '2026-11-02T02:30:10Z' }]);
+    const after = client.getQueryData<Cached>(key)!;
+    expect(after.t).toBe(cached.t);
+    expect(after.price).toBe(cached.price);
+    expect(after.gaps).toBe(gaps);
   });
 
   it('唯一缺口为待终值时，保留空数组', () => {
@@ -305,10 +318,22 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
 
     it.each(invalidDecimals)('收到 %j 时三处缓存均保留原报价', expectRejectedField);
     it.each([
-      { scenario: 'JSON null', value: null },
       { scenario: '缺字段', value: undefined }, // JSON 序列化时省略该字段。
       { scenario: 'JSON 数字', value: 0 },
+      // 价必须是十进制字符串；幅额的合法 JSON null 见下一例（合 #859 时保留 B5 可空）。
+      ...(field === 'price' ? [{ scenario: 'JSON null', value: null }] : []),
     ])('收到 $scenario 时三处缓存均保留原报价', ({ value }) => expectRejectedField(value));
+    if (field !== 'price') {
+      it('收到 JSON null 时接受可空字段并更新三处报价', () => {
+        const client = new QueryClient();
+        const code = earlier.security_code;
+        seedQuoteCaches(client, [earlier]);
+        applyQuoteFrame(client, [{ ...earlier, [field]: null }]);
+        for (const quote of cachedQuotes(client, 0, code)) {
+          expect(quote).toMatchObject({ price: earlier.price, t: earlier.t, [field]: null });
+        }
+      });
+    }
   });
 
   it.each(validDecimals)('收到合法值 %j 时三处缓存均保留原串', (value) => {
@@ -376,7 +401,7 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
     expect(quoteFreshnessAt(client)).toEqual(observed);
   });
 
-  it('同一瞬时改用 Z 原串时，空串项拒收，合法项按变时点更新', () => {
+  it('同一瞬时改用 Z 原串时，空串项拒收，合法等值项保留原组与证据', () => {
     const client = new QueryClient();
     const code = earlier.security_code;
     const gaps = [pending];
@@ -391,12 +416,12 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
 
     applyQuoteFrame(client, [{ ...earlier, price: '10.10', t }]);
 
+    // A5：等瞬时、价量等值只换偏移，保留 +08:00 原串、收盘证据和待终值缺口；空串项仍整项拒收。
     const after = cachedQuotes(client, 0, code);
+    expectSameQuotes(client, code, before);
     for (const quote of after) {
-      expect(quote).toMatchObject({ price: '10.10', t });
-      expect(quote).not.toHaveProperty('closing_snapshot_at');
-      expect(quote).not.toHaveProperty('formal_close_at');
+      expect(quote).toMatchObject({ price: '10.10', t: closeTime, ...closeEvidence });
     }
-    expect(after[0]?.gaps).toEqual([]);
+    expect(after[0]?.gaps).toBe(gaps);
   });
 });

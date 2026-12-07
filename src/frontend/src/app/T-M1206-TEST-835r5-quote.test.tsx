@@ -100,12 +100,33 @@ describe('r5 SSE 个股分支与聚合 sameQuote', () => {
     }
   });
 
+  it('Z 与 +08:00 同瞬时且价幅额等值时，个股和两聚合保留原报价组及两种收盘证据', () => {
+    const client = new QueryClient();
+    const quote = { ...values, closing_snapshot_at: t, formal_close_at: t };
+    const original = individual(quote);
+    const aggregate = row(quote, t);
+    client.setQueryData(quoteKey, original);
+    client.setQueryData(terminalKey, terminal([aggregate]));
+    client.setQueryData(qk.today, today([aggregate]));
+
+    stream(client)({ t: utc });
+
+    const result = client.getQueryData<EvidencedItem>(quoteKey)!;
+    expect(result).toEqual({ ...original, name: '虚构证券新名', data_as_of: t });
+    expect(result.gaps).toBe(original.gaps);
+    const terminalRow = client.getQueryData<TerminalResponse>(terminalKey)!.rows[0];
+    const todayRow = client.getQueryData<TodayResponse>(qk.today)!.focus.items[0];
+    for (const updated of [terminalRow, todayRow]) {
+      expect(updated.quote).toBe(quote);
+      expect(updated.data_as_of).toBe(t);
+    }
+  });
+
   it.each([
     ['价格', { price: '10.11' }],
     ['涨跌幅', { change_pct: '0.1' }],
     ['成交额', { amount: '200.01' }],
     ['时点', { t: newer }],
-    ['同毫秒的 Z 时点原串', { t: utc }],
   ] as const)('只变%s时两个证据键均删除，volume 留存，仅旧待终值缺口被清（F4）', (_label, patch) => {
     const client = new QueryClient();
     const original = individual();
@@ -211,7 +232,6 @@ describe.each(['terminal', 'today'] as const)('r5 %s 条件 304 整组仲裁', (
   });
 });
 
-// 故意按目标行为断言。当前头等时 304 会采用旧 HTTP 实体，保留这些回归用例。
 describe('r5 个股条件 304', () => {
   const title = '同值异写 缓存证 $cache / HTTP 证 $http → 换组 $replace';
   const checkConditionalQuote = async ({ cache, http: evidence, replace }: { cache: boolean; http: boolean; replace: boolean }) => {
