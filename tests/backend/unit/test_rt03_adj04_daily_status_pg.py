@@ -192,7 +192,7 @@ def test_rt03_daily_bars_scheduled_task_enqueues_then_ingest_publishes(
 @pytest.mark.parametrize(
     ("time", "expected"),
     [
-        ("15:00:00", []), ("15:00:01", ["fresh"]), ("17:09:59", ["fresh"]),
+        ("15:00:00", []), ("15:00:01", ["partial"]), ("17:09:59", ["partial"]),
         ("17:10:00", ["fresh"]),
     ],
 )
@@ -237,7 +237,7 @@ def test_rt03_daily_bars_early_status_rest_reread(
     monkeypatch.setattr(fetcher, "daily_universe", lambda *_: [FIRST])
     enqueue_at(engine, EARLY)
     consume(world, sse, EARLY, (FIRST,))
-    assert frames(sse) == [status_frame("fresh", EARLY)]
+    assert frames(sse) == [status_frame("partial", EARLY)]
 
     def view(
         now: dt.datetime,
