@@ -403,6 +403,7 @@ def _rows(engine: Engine, tables: tuple[Table, ...]) -> dict[str, list[Any]]:
 
 
 # 在 59a554ea 真 PG 实跑：这四个入口带键与无键均未满足验收（详见报告）。
+# 按 2026-12-07 架构裁定，这些已声明字段必须返回精确路径，不接受 body 回退。
 PG_EXPECTED_FAILURES = {
     "candidates": "/candidates thesis",
     "candidate-versions": "/candidates/{id}/versions decision_reason",

@@ -347,6 +347,7 @@ def _validation_error(response: Response, field: str, issue: str | None, evidenc
 
 
 # 在 59a554ea 逐例实跑确认。其余字段保留普通断言。
+# 按 2026-12-07 架构裁定，这些已声明字段必须返回精确路径，不接受 body 回退。
 EXPECTED_FAILURES = {
     "candidates": {"thesis", "conditions_to_hold.1.text", "conditions_to_hold.1.verify_method"},
     "candidate-versions": {
