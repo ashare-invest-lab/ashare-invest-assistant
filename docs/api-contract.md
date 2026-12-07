@@ -35,6 +35,8 @@
 
 - T-M1206-580 / PR #580（2026-12-06，不升版本）：§7.5 补充 DELETE 重查中其他冷静期须在重查时仍有效的规则，以及证据不足各分支的返回方式。
 
+- T-M1206-CD-03（2026-12-07，不升版本，PR #865）：补充 RS-03 同批归档、冷静期截止、原草案恢复、候选到期投影与盘中事件冻结口径。沿用既有枚举、字段和错误码。最终 SHA 与同头用例证据【待最终头核】。
+
 ### v0.2.10（2026-11-19，A2b：明确停牌的 K 线缺口与日报说明）
 
 - §3 的 `gap_reason` 在末尾新增 `suspended`；`/meta/enums.version` 由 `v0.2.9` 更新为 `v0.2.10`，同步前后端枚举、文案及既有内容 ETag。适用读入口和验收见 §7.3。
@@ -591,7 +593,7 @@
 | 409 | `SUGGESTION_SUPERSEDED` | 对已被取代的建议执行动作 | `{current_id}` |
 | 409 | `SUGGESTION_REFRESH_TOO_FREQUENT` | 手动刷新过于频繁（受权益 `realtime.min_notify_interval_s` 约束） | `{retry_after_s}` |
 | 422 | `SUGGESTION_INSUFFICIENT_DATA` | 必备字段缺失，未生成建议（0A.2 缺一不可） | `{missing:[string]}` |
-| 409 | `INVALID_STATE_TRANSITION` | 状态机不允许的跃迁（第 6.0 节）。`allowed` 是**用户从 `from` 出发、通过接口可以到达的目标状态**（不含系统专用转换），按该对象状态枚举的顺序排列；没有可达状态时为 `[]`（v0.2.7 写明） | `{from, to, allowed}` |
+| 409 | `INVALID_STATE_TRANSITION` | 状态机不允许的跃迁（第 6.0 节）。`allowed` 是**用户从 `from` 出发、通过接口可以到达的目标状态**（不含系统专用转换），按该对象状态枚举的顺序排列；没有可达状态时为 `[]`（v0.2.7 写明）。候选按到期时点拒绝 dismiss 的规则见 §7.6 | `{from, to, allowed}` |
 | 409 | `STRATEGY_VERSION_NOT_RUNNABLE` | 模板版本不是 `published`/`observing`（例如 simulating、retired） | `{lifecycle}` |
 | 422 | `STRATEGY_PARAM_OUT_OF_RANGE` | 参数覆盖超出 param_schema 的 min/max/choices | `{param, min, max, choices}` |
 | 422 | `INSTANCE_SCOPE_INVALID` | 实例作用范围不合法（例如 security 范围缺少代码，或代码不在账户/自选中；v0.2.8：证券为 ETF，策略不对 ETF 运行；v0.2.8 补充：代码不在证券主数据中） | `{scope}`；ETF 时为 `{scope, security_code, security_type: "etf", issue: "security_type_not_supported"}`（v0.2.8）；代码不在证券主数据中时为 `{scope, security_code, issue: "unknown_security"}`（v0.2.8 补充） |
@@ -820,6 +822,8 @@
 
 `ConfidenceComponents`（T-A16，公式见 plan 2.5.4 后的 T-A16 第 2 条）：`{data_completeness: number(0–1), dimension_agreement: number(0–1) \| null, condition_margin: number(0–1) \| null, margin_rules: [{rule_id: string, value: string(decimal), threshold: string(decimal), scale: string(decimal), scale_kind: "declared" \| "atr14" \| "abs_threshold", margin: number(0–1), weight: string(decimal)}]}`。`value` = 0.5×D + 0.3×A + 0.2×M，A 或 M 为 `null` 时按 0 计入、不重新归一化；两位小数；high ≥ 0.70、medium ≥ 0.40、其余 low。`margin_rules` 只列计入余量的规则，可为 `[]`。`CandidateSignal.confidence` 结构不变。
 
+**T-M1206-CD-03 同批归档**：日批与盘中经 `workers/assembly.py:archive_conclusions` 先准备全批风险限制，再给本批非沿用候选补挂或刷新 `COOLING_OFF`（§7.5）。`suggestions/service.py:archive_locked` 以阻断后的候选和原因组装首版建议并计算指纹。当前建议仍为 `active` 且指纹相同的重复归档返回 `changed=false`，复用同一建议 ID 与 `seq_no`。新追加的风险投影行关联本次实际选中的建议 ID，包含复用已有建议的情形；解除投影的公开正文仍沿用原剧集关联（`risk/events.py:append_projections`）。
+
 ### 5.3 日报（`DailyReport`，不可变）
 
 日报冻结 `body` 与相关快照的 hash 不回写。`daily_reports.py` 的 `listing()` 现行直接返回 `row.generated_at`，UTC 值经 JSON 序列化可为 `Z`。详情从冻结 `body` 生成读投影，时点可沿用存档偏移。日报主体及晚到观察的 HTTP 读投影按目标口径（TZ-06 落地后生效）依 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
@@ -856,12 +860,16 @@
 | 卡片 `card_completeness` | `draft` `documented` `runnable_candidate` `promoted` `retired` | 系统自动计算，客户端不可写 |
 | 模板版本 `lifecycle` | `draft` `simulating` `published` `observing` `retired` | draft→simulating（管理员，G1–G7 通过）；simulating→published（管理员，满足 2.5.13 条件）；published⇄observing（健康度状态机，系统）；任意→retired（管理员） |
 | 实例 `instance_status` | `proposed` `active` `paused` `archived` | proposed→active（用户确认）；active→paused（用户；或系统因 `LOSS_STREAK_PAUSE`）；paused→active（用户；或系统暂停到期后由系统恢复）；proposed/active/paused→archived（用户；`origin=system` 的实例只能由系统归档；分类结果变化后过时的 `proposed` 由系统归档）；archived 为终态。操作细则见 §6.0A（v0.2.7） |
-| 候选信号 `candidate_signal_state` | `open` `drafted` `blocked` `released` `confirmed` `dismissed` `expired` `invalidated` `superseded` | open→drafted/blocked（系统）；blocked→released（系统或手动解除）→drafted/blocked；drafted→confirmed（确认草案）；非终止态→dismissed（用户）/expired/invalidated/superseded（系统）。v0.2.9 #30、#37：→`drafted` 由用户拟定草案触发（`cause=user`）；`open`、`released`、`drafted` 都可调用 `POST /plan-drafts`，`blocked` 返回 `409 SIGNAL_NOT_EXECUTABLE`，终态返回 `409 INVALID_STATE_TRANSITION` |
+| 候选信号 `candidate_signal_state` | `open` `drafted` `blocked` `released` `confirmed` `dismissed` `expired` `invalidated` `superseded` | open/released→drafted（用户拟定草案）或 blocked（系统）；drafted→blocked（系统）或 confirmed（确认草案）；blocked→drafted/released（最后一个生效原因解除，见下文）；非终止态→dismissed（用户）/expired/invalidated/superseded（系统）。v0.2.9 #30、#37：用户拟定时进入 `drafted`（`cause=user`）；`open`、`released`、`drafted` 都可调用 `POST /plan-drafts`，`blocked` 返回 `409 SIGNAL_NOT_EXECUTABLE`，终态返回 `409 INVALID_STATE_TRANSITION` |
 | 原因 `reason_status` | `active` `released` `obsolete` | active→released（系统，或 `machine_checkable=false` 时由用户手动）；active→obsolete（所属信号终止） |
 | 计划草案 `plan_draft_status` | `pending` `confirmed` `discarded` `expired` `stale` | pending→confirmed/discarded（用户）；pending→expired/stale（系统） |
 | 研究候选 `research_candidate_status`（v0.2.9 T-A11） | `researching` `watching` `dropped` `planned` | 新建为 researching；researching⇄watching（用户，新版本 `decision=continue/watch`）；researching/watching→dropped（用户，`decision=drop`）；researching/watching→planned（系统：本人创建了 `candidate_id` 指向该候选的操作计划；本版没有入口，§7.7A）；`dropped`、`planned` 为终态，不再接受新版本（`allowed: []`）；不带 `decision` 或决定与当前状态相同的新版本不改变状态 |
 | 导入批次 `import_status` | `uploaded` `parsing` `previewed` `committed` `failed` `discarded` `reverted` | uploaded→parsing（系统）；parsing→previewed/failed（系统）；previewed/failed→parsing（`PUT options`）；previewed→committed（确认）；previewed/failed→discarded（用户）；committed→reverted（用户） |
 | 健康度 `health_state` | `published` `observing` | 见 2.8.2；`proposed_action: none \| review \| retire` 只用于提示 |
+
+**候选解除阻断（T-M1206-CD-03）**：最后一个 `active` 原因解除且没有其他 `active` 原因时，仍有效的候选若仅有一条未消费的本轮 `drafted→blocked` 中断，且它记录的原草案中仍有属于本人、包含该候选、处于 `pending` 且未到期的草案，则恢复 `drafted`（`cause=reason_released`）。进入解除分支但不能恢复草案时走 `released`，存储终态无出边，恢复本身不写计划。当前头实现见 `signals/service.py:release_last_reason/transition`。
+
+【待最终头核】配对须兼容旧事件的空消费标记和同一 UUID 的不同大小写写法，并验证中断与消费事件的合法状态方向。无标记、多个有效未消费中断或原草案已失效时不得恢复 `drafted`，历史事件保持原值。
 
 ### 6.0A 策略实例操作（v0.2.7）
 | 操作 | 请求体 | 合法转换 | 幂等（当前已是目标态） | 非法时 |
@@ -909,7 +917,7 @@
 | `SAME_DIRECTION_PLAN_EXISTS` | event | plan_change | 否 |
 | `CONFLICTS_CONFIRMED_PLAN` | user_action | user_action | 是 |
 | `BLOCKLISTED` | user_action | user_action | 是（通过 `/restrictions`；`machine_checkable=true`，对其调用 `/release` → `409 REASON_NOT_MANUALLY_RELEASABLE`，v0.2.9） |
-| `COOLING_OFF` | time | schedule | 否 |
+| `COOLING_OFF` | time | schedule | 否（截止与解除见 §7.5、§7.11.2 RS-03） |
 | `SAME_TEMPLATE_COOLDOWN` | time | schedule | 否 |
 | `LOSS_STREAK_PAUSE` | user_action / time | user_action, schedule | 是 |
 | `STRATEGY_CONFLICT` | user_action / expr | user_action, tick | 是（`evidence` 中写明对方候选信号的 id，v0.2.9；#30 写明：每个对方信号一条 `Evidence`，`key="signal.conflict_signal_id"`（保留键，不进 feature_catalog）、`value` 为对方信号的 uuid、`unit=null`、`provider="system"`、`endpoint=null`、`epistemic_type="fact"`，`data_as_of`、`fetched_at` 为检测时刻；不另设字段） |
@@ -1290,13 +1298,14 @@ evidence: Evidence[]
 - `target_type="security"` 要求 `target_id` 是证券主数据中的代码。未知证券、不存在的策略或不可见策略、不存在或不属于本人的实例，统一返回 `404 NOT_FOUND`，不暴露是否存在。`strategy` 的可见性与 `GET /strategies` 相同：`strategies.owner_user_id` 为空（内置/公共）或等于本人（判定函数 `app.api.v1.strategy_cards.visible`），`instance` 按 `user_id` 归属判断。证券的公开主数据不要求本人行情证书。`target_type` 或 `kind` 取值非法返回 `400 VALIDATION_ERROR`。依据：§4 `NOT_FOUND` 的隐私规则、T-A209 §4 的“目标不可见/不存在同 404”约定。未知证券的专门验收未验证。
 - `kind="cooling_off"` 必须提供带时区的 `until`，且严格晚于服务端当前时刻。缺失或 `until <= now` 均返回 `400 VALIDATION_ERROR`，`details.fields` 至少包含 `{field:"until", issue:"required_for_kind"}` 或 `{field:"until", issue:"must_be_future"}`。`blocklist` 与 `mute` 的 `until` 可为 `null`，非空值不因已过期而拒绝，过期状态由上述 `status` 规则派生。依据：T-A209 §4 “冷静期须未来”的草案约定与 R330 架构师裁定。错误 `issue` 文案未有既有实现依据，标记为未验证。
 - 限制对候选的历史命中判定只按 PIT 规则。候选 `content.created_at` 必须落在 `[restriction.created_at, restriction.removed_at)`，其中 `removed_at=null` 视为无上界；同时要求 `until=null` 或 `content.created_at < until`。服务端当前时刻用于实时 `status` 展示和创建时 `cooling_off.until` 的未来校验，不能用当前时刻或当前删除状态改写历史候选。依据：R330 架构师审定行、T-A209 §4 的“没有前视、历史使用原创建/删除时间”。主线 `write_candidate` 已按此口径筛选限制（`created_at <= content.created_at`，`removed_at` 为空或 `> content.created_at`，`until` 为空或 `content.created_at < until`，并按 security / instance / strategy 目标匹配），候选入库的 `created_at` 取 `content.created_at`。
+- **RS-03 同批归档**：手工 POST 和 RC1 自动产生的冷静期写入同一限制表。归档先收齐本批限制，按同一用户、目标匹配、候选创建时命中且锁后复核仍有效取交集，再为本批非沿用且仍有效的非终态候选挂 `COOLING_OFF` 或刷新已有原因，然后计算首版建议指纹（§5.2）。截止取全部有效限制中最晚的 `until`，任一无限期即为 `null`，并同步 `release_condition.at` 和 `next_check_at`（`signals/service.py:attach_cooling_to_candidates/_refresh_cooling_deadline`）。
 - 客户端遇到响应中的未知 `kind` 或 `status` 必须保留原值并显示“未知”，不得让列表解析失败。请求中的未知 `kind` 仍按 `400 VALIDATION_ERROR` 处理。依据：T-F68 的 `labelOf` 兜底约定和 R330“前端未知枚举兜底”要求。现有前端验收未覆盖服务端未来枚举。
 - `POST` 的幂等键按 `(auth.user_id, "restrictions:create")` 隔离（Redis 键 `idem:{user_id}:restrictions:create:{sha256(key)}`）。24 小时内同键同体返回首次 `201`（包括同一 `gaps`），同键异体或首个请求仍在处理中返回 `409 IDEMPOTENCY_CONFLICT`，失败不缓存，不得因重试生成第二条限制；未带 `Idempotency-Key` 时不做幂等。依据：§1.3 通用幂等规则与 R330 架构师审定行。后端已接入（`restrictions.py:create_restriction` → `app.common.idempotency.run`，G-ARCH-575-576 追加 4）。
 - DELETE 的 `recheck` 不是占位结构。首次删除与重查必须在同一事务中执行，并先用 `SELECT candidate_signals ... FOR UPDATE` 锁定本人且命中该限制目标的候选，再用 `SELECT non_executable_reasons ... FOR UPDATE` 按 `non_executable_reasons.signal_id` 关联这些候选并锁定待判断原因。依据 `src/backend/app/db/tables/signals.py` 的现有列，`target_type="security"` 时候选条件为 `candidate_signals.security_code = target_id`；`target_type="strategy"` 时通过 `candidate_signals.strategy_version_id = strategy_versions.id` 且 `strategy_versions.strategy_id = target_id`；`target_type="instance"` 时为 `candidate_signals.instance_id = target_id`。三类均再限制同一用户的 `non_executable_reasons.code` 为被删 `kind` 对应的 `BLOCKLISTED`、`USER_MUTED` 或 `COOLING_OFF`，并按该候选的 PIT 时间判定命中。当前 schema 未有 `restriction_id`，不得凭空添加关联列；现有实现未新增该列，按原因码与候选目标关联，并在 `non_executable_reasons.release_evidence.restriction_id` 留证。
 - 主线 `api/v1/restrictions.py:delete_restriction` 先取本人事务级 advisory 锁，再对 `user_restrictions` 行 `FOR UPDATE`。重复删除回放原 `removed_at`，`recheck` 两数组为空且不重查。首次删除在同一事务内调用 `signals/service.py:recheck_restriction`，传入 `at=removed_at`，先锁候选再锁原因，候选 PIT 时点取 `candidate_signals.created_at`（入库自 `content.created_at`）。隔离 PG 用例见 `test_tt127_restrictions_e2e.py:test_concurrent_delete_rechecks_and_empty_state_are_http_visible`。
 - `recheck_restriction` 按原因码判断其他限制是否仍阻断候选。
   - `BLOCKLISTED`、`USER_MUTED` 走 `covered_by_other_restriction`。在同一用户其他未删除（`removed_at=null`）、同类且目标匹配的限制中，按候选 PIT 判断 `created_at <= content.created_at` 且 `until` 为空或 `content.created_at < until`。命中时原因保持 `active`，列入 `remaining_reason_ids`。`until` 无须晚于本次重查时刻。
-  - `COOLING_OFF`（`kind=cooling_off`）走 `active_cooling` → `cooling_matches`。同一用户的其他冷静期须在候选创建时命中，且在本次 DELETE 重查时刻 `at` 仍有效，即 `removed_at` 为空或 `> at`，且 `until` 为空或 `> at`。候选仍在 `active_cooling` 的结果中时，调用 `_refresh_cooling_deadline`，以 `_last_until` 汇总仍有效冷静期的最晚 `until`（任一 `until` 为空则汇总为空），在 `release_condition.at` 变化时一并更新该字段和 `next_check_at`。原因保持 `active`，列入 `remaining_reason_ids`。若其他冷静期仅在候选创建时命中、重查时均已到期或已删除，则解除该原因。另一条冷静期仅在 PIT 命中、重查时已到期而由 DELETE 实际解除原因的专项测试覆盖未验证。
+  - `COOLING_OFF`（`kind=cooling_off`）走 `active_cooling` → `cooling_matches`。同一用户的其他冷静期须在候选创建时命中，且在本次 DELETE 重查时刻 `at` 仍有效，即 `removed_at` 为空或 `> at`，且 `until` 为空或 `> at`。候选仍在 `active_cooling` 的结果中时，调用 `_refresh_cooling_deadline`，以 `_last_until` 汇总仍有效冷静期的最晚 `until`（任一 `until` 为空则汇总为空），在 `release_condition.at` 变化时一并更新该字段和 `next_check_at`。原因保持 `active`，列入 `remaining_reason_ids`。删除较长或无限期限制可缩短截止。若其他冷静期仅在候选创建时命中、重查时均已到期或已删除，则解除该原因。截止等于检查时刻视为已到期，调度重查也按此边界解除（`_release_due_reason`）。另一条冷静期仅在 PIT 命中、重查时已到期而由 DELETE 实际解除原因的专项测试覆盖未验证。
   - 实际解除时将 `non_executable_reasons.status` 改为 `released`，写 `released_at` 和 `released_by="system"`，并将原因 ID 列入 `released_reason_ids`。每次实际解除只插入 schema 已有字段 `reason_id/from_status/to_status/evaluated_value/at` 的 `reason_status_events`。拉黑原因的释放与保留见替身连接用例 `test_tb200_restrictions.py:test_delete_rechecks_only_associated_reason_and_releases_signal`、`test_delete_keeps_reason_when_another_valid_restriction_remains`，真实 PG 下未验证。依据为 §9 v0.2.9 验收 5、R330 架构师审定行与 T-A209 §4。
 - `recheck_restriction` 按以下分支返回重查结果，重查 gap 均放在响应顶层 `gaps`，`reason="no_source"`。
   - `target_type="strategy"` 且 `target_id` 无法解析为 UUID，或 `target_type` 未知时，提前返回，两数组均为空，重查只产生一条 `key="restriction:{限制id}"` 的 gap。`message` 分别为「关联策略标识无效，无法重查」和「限制目标类型未知，无法重查」。未知目标类型见隔离 PG 用例 `test_tt127_restrictions_e2e.py:test_delete_recheck_gap_is_not_reported_as_release` 和替身连接用例 `test_tb239b_restriction_recheck.py:test_recheck_unknown_target_type_returns_gap_without_query`。无效策略 UUID 的专项测试覆盖未验证。
@@ -1310,13 +1319,28 @@ evidence: Evidence[]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/candidate-signals` 🔒 ⚖ | `?state=&security_code=&instance_id=&horizon=`，排序为 `created_at desc`。列表元素即完整的 `CandidateSignal`（与详情相同，P1 校验同样适用），§1.2 分页；“自动重评状态”由该信号 `reason_ids` 对应的 `/non-executable-reasons` 的 `status`、`released_at`、`released_by` 表示，信号本身的 `state` 随之在 `blocked`/`released` 之间变化（v0.2.7） |
-| GET | `/candidate-signals/{id}` 🔒 ⚖ | `CandidateSignal`（结构见下方定义与示例）。`gate_results[].gate` 是**运行时闸门名**（如 `gate_tradability`、`gate_data_fresh`），与晋级门禁枚举 `gate`（G1–G7）无关 |
-| GET | `/candidate-signals/{id}/events` 🔒 ⚖ | 状态历史（v0.2.9 改为分页包装）：§1.2 分页 `{items, next_cursor}`，排序 `at desc, id desc`，元素 `{id, from: candidate_signal_state \| null, to: candidate_signal_state, cause: candidate_signal_event_cause, at: string(datetime)}`；信号创建时 `from` 为 `null`、`cause` 为 `executability_check`（创建时即完成首次可执行性检查，`to` 为 `open` 或 `blocked`，v0.2.9 #30）；拟定草案（→`drafted`，#30 补）、确认草案与用户忽略的 `cause` 为 `user`；**不返回** `detail` |
-| POST | `/candidate-signals/{id}/dismiss` 🔒 | `{note: string \| null}` → `state:"dismissed"` |
+| GET | `/candidate-signals` 🔒 ⚖ | `?state=&security_code=&instance_id=&horizon=`，排序为 `created_at desc`。列表元素即完整的 `CandidateSignal`（与详情相同，P1 校验同样适用），§1.2 分页；“自动重评状态”由该信号 `reason_ids` 对应的 `/non-executable-reasons` 的 `status`、`released_at`、`released_by` 表示，候选仍有生效原因时保持阻断，末因解除可恢复 `drafted` 或转 `released`（§6.0）。`state` 使用下文有效态筛选后再分页 |
+| GET | `/candidate-signals/{id}` 🔒 ⚖ | `CandidateSignal`（结构见下方定义与示例）。`gate_results[].gate` 是**运行时闸门名**（如 `gate_tradability`、`gate_data_fresh`），与晋级门禁枚举 `gate`（G1–G7）无关。有效态与列表同口径 |
+| GET | `/candidate-signals/{id}/events` 🔒 ⚖ | 状态历史（v0.2.9 改为分页包装）：§1.2 分页 `{items, next_cursor}`，排序 `at desc, id desc`，元素 `{id, from: candidate_signal_state \| null, to: candidate_signal_state, cause: candidate_signal_event_cause, at: string(datetime)}`；信号创建时 `from` 为 `null`、`cause` 为 `executability_check`（创建时即完成首次可执行性检查，`to` 为 `open` 或 `blocked`，v0.2.9 #30）；拟定草案（→`drafted`，#30 补）、确认草案与用户忽略的 `cause` 为 `user`；末因解除恢复草案的 `cause` 为 `reason_released`。只读已写历史，GET 到期投影不追加 expiry 事件；**不返回** `detail`（含恢复配对记录） |
+| POST | `/candidate-signals/{id}/dismiss` 🔒 | `{note: string \| null}` → `200 {state:"dismissed"}`。已存 `dismissed` 的重试返回原成功（即使截止已过），不追加事件；其他存储终态按原态返回 `409 INVALID_STATE_TRANSITION`；他人或不存在 → `404`。【待最终头核】取得本人候选写锁后，以数据库检查时刻 `checked_at = max(database_now, state_changed_at)` 判定。非终态且 `valid_until` 非空并满足 `valid_until ≤ checked_at` 时返回 `409 INVALID_STATE_TRANSITION{from:"expired",to:"dismissed",allowed:[]}`，不先落库 `expired`，不写状态事件或消费标记；`valid_until > checked_at` 或为 `null` 时，以同一检查时刻执行迁移。 |
 | GET | `/non-executable-reasons` 🔒 | `?status=&signal_id=&code=`；`status` 可选 `active` `released` `all`，**默认 `active`**（`all` = 不按状态过滤，含 `obsolete`；带 `signal_ids=` 或 `suggestion_id=` 时同样默认 `active`；需要展示已解除原因时传 `status=all`，v0.2.9）；元素 `NonExecutableReason`（结构同详情）；v0.2.7 加 `released_since=`（datetime，只返回 `released_at ≥ released_since` 的原因，排序 `released_at desc, id desc`）；v0.2.3 加 `signal_ids=`（逗号分隔，≤ 100，超出 `400 VALIDATION_ERROR`）与 `suggestion_id=`（该建议卡 `candidate_signal_ids` 的全部原因）；带这两个参数之一时**不分页**，返回 `{items: [...]}` |
 | GET | `/non-executable-reasons/{id}` 🔒 | `NonExecutableReason {id, signal_id, security_code, name（v0.2.9，服务端按信号联查，只读）, code: reason_code, description, evidence: Evidence[], release_condition: ReleaseCondition, status, detected_at, released_at: string \| null, release_evidence: object \| null, released_by: "system" \| "user"}` |
-| POST | `/non-executable-reasons/{id}/release` 🔒 | **手动解除**，只允许 `machine_checkable=false` 的原因：`{confirm: true, note: string \| null}`；可机器判断的原因返回 `409 REASON_NOT_MANUALLY_RELEASABLE`；`BLOCKLISTED`、`USER_MUTED` 属于此类，只能通过删除 `/restrictions` 解除（v0.2.9） |
+| POST | `/non-executable-reasons/{id}/release` 🔒 | **手动解除**，只允许 `machine_checkable=false` 的原因：`{confirm: true, note: string \| null}`；可机器判断的原因返回 `409 REASON_NOT_MANUALLY_RELEASABLE`；`BLOCKLISTED`、`USER_MUTED` 属于此类，通过删除 `/restrictions` 解除（v0.2.9）；`COOLING_OFF` 同样禁止手动解除，按时间或删除限制重查（§7.5） |
+
+**候选有效态（列表与详情）**：`candidate_signals.py:_signal_query` 以查询语句的 `statement_timestamp()` 为截止比较时刻。保留存储终态；其余候选若 `valid_until` 非空且不晚于该时刻，投影为已有枚举 `expired`；其余再应用旧版冷静期补偿投影（`legacy_cooling` 命中时为 `blocked`），最后取存储态。列表在分页前用同一有效态筛选和返回。到期投影只影响读取结果，无新增字段或到期事件。
+
+**关联入口的时间口径（#865@90791172 源码核对）**：
+
+| 入口 | 当前时间口径 |
+|---|---|
+| 候选列表与详情（`list_signals/get_signal`） | 已核，两者共用 `_signal_query` 的语句时钟。冷静期重查与旧版补偿投影经 `_read_cooling` 使用数据库实时时钟。 |
+| 草案生成/确认（`plans/drafts.py:generate/confirm → candidates`） | 先校验归属、同证券/动作/`t_leg` 及运行版本，再重查预算和到期原因。逐候选使用 Python UTC 当前时点，单行先比截止再判存储终态。确认先处理幂等记录与草案到期，候选截止错误可沿用 `to:"drafted"`。与 GET 的时间及终态优先级未统一，统一口径未验证。 |
+| 手工解除（`candidate_signals.py:release_reason`） | 按存储终态拦截，手工解除取 Python UTC 时点。GET 已投影为 `expired` 的候选仍可能解除手工原因；有效态与 GET 统一未验证。 |
+| 调度、DELETE、预算与计划关闭（`release_due_schedule_reasons/recheck_restriction/refresh_reasons/release_closed_plan_reasons`） | 冷静期调度在锁后取数据库时钟（如有调用时点则取两者较晚值）；DELETE 传 `removed_at` 给重查，预算沿用调用时点，close 另用 Python UTC 时点检查候选截止。释放原因和恢复候选分别判断。 |
+| 反向冲突（`signals/service.py:write_candidate`） | 对向查询筛存储活态，没有 `valid_until` 谓词，GET 已投影到期的旧候选仍可能参与冲突。历史候选 PIT 与实时交互的统一口径未验证。 |
+| 原因列表、详情及按 `signal_ids/suggestion_id` 批量读（`list_reasons/get_reason`） | 已核，共用 `_read_cooling` 惰性重查和原因投影；批量按本人关联读取、默认 `active`、不分页，`status=all` 可读历史原因。此处筛原因状态，候选到期不等同于原因解除。 |
+| 候选事件与 SSE（`signal_events`、`intraday/engine.py:handoff`） | 已核，HTTP 事件只读已写历史；盘中候选 SSE 带发布时读取的存储态（§7.11.4），当前有效态取候选 HTTP 列表/详情。 |
+| 聚合（`aggregates/products.py:reasons/blocks`） | 原因及草案关联读不计算候选当前有效态；统一口径未验证。 |
 
 `CandidateSignal` 结构（v0.2.3 正式定义）：`{id: uuid, instance_id: uuid, strategy_version_id: uuid, strategy_key: string, strategy_name: string, lifecycle: lifecycle, security_code, name, horizon: horizon, state: candidate_signal_state, proposed_action: action, t_leg: t_leg \| null, score: int(0–100) \| null, confidence: {level: confidence_level, value: number(0–1)}, stops: Stops, rule_refs: RuleRef[]（非空）, evidence: Evidence[]（非空）, counter_evidence: TextWithEvidence[]（非空）, invalidation: TextWithEvidence[]（非空）, model_refs: ModelRef[], risk_flags: RiskFlag[], gate_results: [{gate: string, passed: boolean}], reason_ids: uuid[], plan_draft_ids: uuid[], valid_until: string(datetime) \| null, snapshot_id: string, feature_set_version: string, created_at: string(datetime), data_status, data_as_of, gaps}`。`data_status`、`data_as_of`、`gaps` 构成 DataStatusBlock，沿用 §1.1、§5.1 定义（`data_as_of` 键必须出现，值允许 `null`）；其余字段除标 `\| null` 外均不为 null；数组无元素时为 `[]`。纯离场策略（§5.2）的 `proposed_action` 只能是 `reduce`/`sell`。
 
@@ -1346,7 +1370,7 @@ evidence: Evidence[]
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/plan-drafts` 🔒 ⚖ | 生成草案 `{signal_ids: uuid[](≥1)}` → `201 PlanDraft`。**多个信号（v0.2.9）**：必须全部属于本人、同一 `security_code`、同一 `proposed_action`（有 `t_leg` 时 `t_leg` 也相同），否则 `400 VALIDATION_ERROR{field:"signal_ids"}`；方向相反的信号带 `STRATEGY_CONFLICT`，按下文返回 `409 SIGNAL_NOT_EXECUTABLE`；（原“来自多个实例时 `instance_id` 为 `null`”一句 v0.2.9 #30 作废：`PlanDraft` 没有 `instance_id` 字段，策略与实例经 `signal_ids` 对应的信号取得，不新增字段）；**判定顺序（#30）**：`signal_ids` 的格式与归属、同一证券、同一动作方向的校验（`400`）先于全部 `409`/`422`——请求中的信号方向不同一律 `400`；请求中的信号方向相同、但其中有信号因 `STRATEGY_CONFLICT`（对方信号不在本次请求中）处于 `blocked` 时是 `409 SIGNAL_NOT_EXECUTABLE`（#37：其他原因造成的 `blocked` 同样是 `SIGNAL_NOT_EXECUTABLE`，`STRATEGY_CONFLICT` 不是特例）；不做跨策略合成结论（plan P4）。**完整判定顺序（v0.2.9 #37，取代原“信号状态不是 `drafted`/`released` → `INVALID_STATE_TRANSITION`”一句）**：每一步对请求中的全部信号检查完，再进入下一步，返回第一个不通过的步骤：① 请求体格式（`signal_ids` 为非空 uuid 数组）→ `400 VALIDATION_ERROR{field:"signal_ids"}`；② 任一信号不存在或不属于本人 → `400 VALIDATION_ERROR{fields:[{field:"signal_ids", issue:"not_found"}]}`（不返回 `404`，不区分两种情况）；③ 同一证券、同一 `proposed_action`、同一 `t_leg` → 否则 `400 VALIDATION_ERROR{field:"signal_ids"}`；④ 任一信号属于 `simulating` 模板 → `409 STRATEGY_VERSION_NOT_RUNNABLE`；⑤ 任一信号处于终态（`confirmed` `dismissed` `expired` `invalidated` `superseded`）→ `409 INVALID_STATE_TRANSITION{from, to:"drafted", allowed:[]}`；⑥ 任一信号为 `blocked`，或仍有 `active` 原因（**不论原因码**，以请求时库中的原因为准，不在请求内重新做可执行性检查）→ `409 SIGNAL_NOT_EXECUTABLE{reason_ids}`，`reason_ids` 为请求中全部信号的 `active` 原因 id（去重，按 id 升序）；⑦ 没有 role ∈ {entry, exit, weakening} 且 passed = true 的规则引用（例如只有 model_refs）→ `422 PLAN_REQUIRES_EXPLAINABLE_SIGNAL`。可以拟定草案的信号状态为 `open`、`released`、`drafted`（`drafted` 即“重新生成”） |
+| POST | `/plan-drafts` 🔒 ⚖ | 生成草案 `{signal_ids: uuid[](≥1)}` → `201 PlanDraft`。**多个信号（v0.2.9）**：必须全部属于本人、同一 `security_code`、同一 `proposed_action`（有 `t_leg` 时 `t_leg` 也相同），否则 `400 VALIDATION_ERROR{field:"signal_ids"}`；方向相反的信号带 `STRATEGY_CONFLICT`，按下文返回 `409 SIGNAL_NOT_EXECUTABLE`；（原“来自多个实例时 `instance_id` 为 `null`”一句 v0.2.9 #30 作废：`PlanDraft` 没有 `instance_id` 字段，策略与实例经 `signal_ids` 对应的信号取得，不新增字段）；**判定顺序（#30）**：`signal_ids` 的格式与归属、同一证券、同一动作方向的校验（`400`）先于全部 `409`/`422`——请求中的信号方向不同一律 `400`；请求中的信号方向相同、但其中有信号因 `STRATEGY_CONFLICT`（对方信号不在本次请求中）处于 `blocked` 时是 `409 SIGNAL_NOT_EXECUTABLE`（#37：其他原因造成的 `blocked` 同样是 `SIGNAL_NOT_EXECUTABLE`，`STRATEGY_CONFLICT` 不是特例）；不做跨策略合成结论（plan P4）。**完整判定顺序（v0.2.9 #37，取代原“信号状态不是 `drafted`/`released` → `INVALID_STATE_TRANSITION`”一句）**：各步骤按下列顺序执行，第⑤步在每条候选内先查截止再查存储终态：① 请求体格式（`signal_ids` 为非空 uuid 数组）→ `400 VALIDATION_ERROR{field:"signal_ids"}`；② 任一信号不存在或不属于本人 → `400 VALIDATION_ERROR{fields:[{field:"signal_ids", issue:"not_found"}]}`（不返回 `404`，不区分两种情况）；③ 同一证券、同一 `proposed_action`、同一 `t_leg` → 否则 `400 VALIDATION_ERROR{field:"signal_ids"}`；④ 任一实例的运行版本或候选版本不可运行（含 `simulating`）→ `409 STRATEGY_VERSION_NOT_RUNNABLE`；⑤ 重查预算与到期原因后，按候选 ID 顺序逐行先查截止再查存储终态（`confirmed` `dismissed` `expired` `invalidated` `superseded`）→ `409 INVALID_STATE_TRANSITION{from, to:"drafted", allowed:[]}`，到期时 `from="expired"`；⑥ 任一信号为 `blocked`，或仍有 `active` 原因（含 `COOLING_OFF`）→ `409 SIGNAL_NOT_EXECUTABLE{reason_ids}`，携带全部请求信号的 active 原因 ID（按 ID 升序）；前述均未阻断时，旧冷静期补偿命中也返回该错误，携带命中的原因 ID；⑦ 没有 role ∈ {entry, exit, weakening} 且 passed = true 的规则引用（例如只有 model_refs）→ `422 PLAN_REQUIRES_EXPLAINABLE_SIGNAL`。可以拟定草案的信号状态为 `open`、`released`、`drafted`（`drafted` 即“重新生成”） |
 | GET | `/plan-drafts` 🔒 · `/plan-drafts/{id}` 🔒 | `PlanDraft {id, status: plan_draft_status, signal_ids, security_code, name, action, qty_range: {min: string(decimal), max: string(decimal), lot: string(decimal)}, price_range: {low, high}, stops: Stops, max_loss_amount: string(decimal) \| null, max_loss_pct: string(decimal) \| null, fee_estimate: {amount, epistemic_type}, user_context_snapshot: {holding_qty, sellable_qty, cash, sector_pct: string(decimal) \| null, gaps?: [{key: string, reason: string}]}, risk_flags: RiskFlag[], judgment_checklist: [{id, question, required: boolean}], valid_until, market_rule_version_id, created_at: string(datetime)（v0.2.7）}`，其中金额非空值均为 `string(decimal)`，不得用 JSON number；最大亏损与行业占比的可空规则见本节 T-A198 补充。`qty_range`（v0.2.9 写明）：`lot` 为必填非空 `string(decimal)`，表示正整数股数的买入递增单位（主板、创业板、ETF `"100"`；科创板 `"1"`，不是 JSON number），`min` 不低于起买量（科创板 200），取值来自草案的 `market_rule_version_id`（plan 2.5.8）。列表 `?status=`（可多值，默认全部）`&security_code=&signal_id=`，§1.2 分页（`created_at desc, id desc`）。`stale` 或 `expired` 的草案不能修改；“重新生成”就是用原草案的 `signal_ids` 再调 `POST /plan-drafts`，生成一份新草案，原草案保持不变，两者之间不建关联（v0.2.7） |
 | POST | `/plan-drafts/{id}/confirm` 🔒 ⚖ | `{checklist_answers: [{id, answer: "yes"\|"no"\|"unsure", note?}], risk_ack: true, chosen_qty: string(decimal), chosen_price: string(decimal), deviation_ack: boolean}` → `201 {plan_id, plan_version_no: 1}`。可能返回：必答项缺失 → `422 CHECKLIST_INCOMPLETE{missing}`；`risk_ack` 不为 true → `422 RISK_ACK_REQUIRED`；数量或价格超出区间且未确认偏离 → `422 DEVIATION_ACK_REQUIRED{fields}`；草案状态为 stale/expired → `409 PLAN_DRAFT_STALE`。**整手校验（v0.2.9）**：按草案的 `market_rule_version_id`，买入/加仓要求 `chosen_qty ≥ 起买量` 且符合递增单位；卖出/减仓要求 `chosen_qty ≤ sellable_qty`，不足一手的零股只能连同全部余量一次卖出【以交易所规则为准】；不满足 → `400 VALIDATION_ERROR{fields:[{field:"chosen_qty", issue:"lot_rule", min_buy, step}]}`（v0.2.9 #30：`min_buy`、`step` 放在 `fields[]` 元素中，与 §4 通用结构一致，`details` 顶层不重复；卖出方向的 `min_buy` 表示最小卖出申报量。卖出合法当且仅当 `chosen_qty = sellable_qty`，或 `chosen_qty ≤ sellable_qty`、`chosen_qty ≥ min_buy` 且 `chosen_qty − min_buy` 是 `step` 的整数倍；主板、创业板、ETF 为 `min_buy=100, step=100`，科创板为 `min_buy=200, step=1`，即科创板可卖余量不足 200 股时只能一次全部卖出【以交易所规则为准；T-R10 已核对，与规则一致（v0.2.9 内，T-T25），plan 2.13 交易单位行、第 9 节问题 86】），`deviation_ack` 不能绕过 |
 | POST | `/plan-drafts/{id}/discard` 🔒 | `{}` → `200 PlanDraft`（`status="discarded"`，T-A198 明确完整响应）（v0.2.9 删除 `note`：草案正文不可变、无处存放，隐私从严；旧客户端发来的 `note` 被忽略，不报 400） |
@@ -1354,8 +1378,10 @@ evidence: Evidence[]
 | POST | `/plans` 🔒 | 用户**手工**创建（`origin` 由服务端写为 `"manual"`），不能引用候选信号；请求体与校验见 §7.7B → `201 Plan`；支持 `Idempotency-Key` |
 | GET | `/plans/{id}/versions` 🔒 · `/plans/{id}/versions/{version_no}` 🔒 | 版本历史（§1.2 分页，排序 `version_no desc`，元素 `PlanVersion`）与单个版本，只读（v0.2.9 #30） |
 | POST | `/plans/{id}/versions` 🔒 | 修改计划，生成新版本（`base_version_no` 乐观锁，`change_reason` 必填）→ `201 Plan`；支持 `Idempotency-Key`；见 §7.7B |
-| POST | `/plans/{id}/close` 🔒 | `{status: "done"\|"cancelled", note: string(≤200) \| null}` → `200 Plan`（#30）；会触发 `SAME_DIRECTION_PLAN_EXISTS` 的解除检查；已是终态 → `409 INVALID_STATE_TRANSITION{from, to, allowed:[]}` |
+| POST | `/plans/{id}/close` 🔒 | `{status: "done"\|"cancelled", note: string(≤200) \| null}` → `200 Plan`（#30）；会触发 `SAME_DIRECTION_PLAN_EXISTS` 的解除检查（§7.7B）；已是终态 → `409 INVALID_STATE_TRANSITION{from, to, allowed:[]}` |
 | PUT/PATCH/DELETE | `/plans/{id}`、`/plans/{id}/versions/{version_no}` | 不提供 → `405`，带 `Allow` 头（计划与版本不可删除、不可原地修改，#30） |
+
+**T-M1206-CD-03 草案恢复**：确认沿用 `plans/drafts.py:candidates` 的候选检查顺序，冷静期仍阻断时返回 `409 SIGNAL_NOT_EXECUTABLE{reason_ids}`。同一草案的确认重试先查原确认记录，同载荷返回同一个计划，异载荷返回 `409 IDEMPOTENCY_CONFLICT`。未确认的草案先判自身状态与截止，过期按 `PLAN_DRAFT_STALE` 处理，再检查关联候选（§7.6）。末因解除按 §6.0 恢复原绑定后，可用原草案 ID 确认，恢复事务本身生成零计划。
 
 ### 7.7A 研究候选（v0.2.9 内，T-A11；plan 2.4 能力 2“研究候选卡”、3.1、3.3）
 约定：只返回本人的候选（他人的或不存在的 id 一律 `404 NOT_FOUND`）；头表只有 `status` 与当前版本会变，版本（`CandidateVersion`）不可变，修改即新建版本；**没有删除接口**（放弃用 `decision=drop`，物理删除只随账号数据删除，plan 7.3），也没有 `PUT`/`PATCH`/`DELETE`（→ `405 METHOD_NOT_ALLOWED`）；本版不开放独立的 `/claims` 接口；研究候选没有通知与 SSE 事件（前端在本人写操作后自行刷新）；所有端点标 ⚖（输出含系统规则结果，§1.3）。
@@ -1400,6 +1426,8 @@ evidence: Evidence[]
 
 **计划状态机**（`plan_status`）：`POST /plans` 与确认草案生成的计划为 `active`；当前版本的任一条件（`trigger` 或 `invalidation`）被判定满足 → `triggered`（系统写入，同时生成 `origin=plan_condition` 的提醒，并发 SSE `plan_triggered`）；`triggered` 时新建版本 → 回到 `active`（新版本的条件重新布防）；`active`/`triggered` 经 `close` → `done` 或 `cancelled`（终态）。系统**不会**自动关闭计划，失效条件满足也只置 `triggered`，由用户决定（问题 80）。终态计划不能再建版本或关闭。
 
+**关闭后的解除检查**：`plans/service.py:release_closed_plan_reasons` 在本人同证券仍有同向 `active` 或 `triggered` 计划时保留 `SAME_DIRECTION_PLAN_EXISTS`。买入/加仓为一组，卖出/减仓为一组。匹配 `plan.closed` 且没有同向未关闭计划时才解除该原因；候选仍在有效期内才执行末因恢复检查（§6.0）。
+
 - **`PlanSummary`**：`{id: uuid, security_code, name, account_id: uuid | null, origin: plan_origin, status: plan_status, action: action, current_version_no: int, plan_draft_id: uuid | null（`origin=plan_draft` 时为来源草案）, candidate_id: uuid | null（本版恒为 null，§7.7A）, triggered_at: string(datetime) | null（最近一次进入 `triggered` 的时刻；回到 `active` 后为 null）, created_at, updated_at}`
 - **`Plan`** = `PlanSummary` + `{current_version: PlanVersion, version_count: int, pending_triggers: [{condition_id: uuid, condition_kind: plan_condition_kind, condition_text: string, triggered_at, alert_id: uuid | null, evidence_ids: string[]}], evidence: Evidence[]}`；`pending_triggers` 为当前版本中已满足、尚未因新建版本或关闭而清空的条件（与 `/today` 的 `TodayPlanTrigger` 同源，字段同名同义），`evidence_ids` 指向本对象的 `evidence`。
 - **`PlanVersion`**（不可变）：`{plan_id, version_no: int, action: action, qty: string(decimal) | null, price: string(decimal) | null, size_pct_of_assets: string(decimal) | null, max_loss_amount: string(decimal) | null, stops: Stops | null, rationale: string, risks: string | null, review_date: string(date) | null, conditions: PlanCondition[], change_reason: string | null（第 1 版为 null）, checklist_answers: [{id, question, answer, note}]（确认草案时的回答；手工计划为 []）, snapshot_id: string | null, created_at}`
@@ -1422,6 +1450,7 @@ evidence: Evidence[]
 本节不可变对象的库存原文与快照 hash 不回写，复盘版本读取只验冻结值，不按读取时点重算，证据与数据时点取对应版本的冻结快照。下列 HTTP 读投影按各自任务落地进度，将 §1 声明的公开 datetime 转为同一瞬时的 `+08:00`。
 
 - 建议和盘中信号的 HTTP 读投影按目标口径（TZ-03 落地后生效）转换 §1 所述公开 datetime。建议现状见 §5.2。`intraday/events.py` 的 `project()` 现行对信号的 `at` 直接调用 `isoformat()`。HTTP 响应模型对 UTC 时点可再编码为 `Z`。
+- 日批与盘中建议归档按 §5.2 执行。`POST /suggestions/refresh` 的 `api/v1/suggestions.py:refresh` 使用本人已冻结输入调用 `suggestions/service.py:archive`，该路径不重新准备本批 RC1 限制。归档对新结论用 `content.created_at` 校验结论截止；沿用结论保留原输入，执行状态由 `carried_candidate` 按锁后检查时刻投影。建议列表、详情和取代链读取已存版本及冻结关联。
 - 日报按目标口径（TZ-06 落地后生效），现状见 §5.3。提醒按目标口径（TZ-04 落地后生效），现状见 §7.7。
 - 复盘、策略与跟踪按目标口径（TZ-05 落地后生效）。复盘外层和版本的 `created_at` 及 `timeline[].at` 现行经 `reviews/service.py` 的 `_bj_iso()` 输出 `+08:00`，版本 `data_as_of` 与证据时点仍可沿用冻结快照中的 UTC 偏移。策略实例的 `instance_out()` 直接取 `created_at` 等行值，UTC 值经 JSON 序列化可为 `Z`。
 - 通知列表按目标口径（TZ-09 落地后生效）转换声明的公开 datetime。`notify/service.py` 的 `project()` 现行对 `created_at`、`updated_at`、非空 `read_at` 和 `refs[].at` 直接调用 `isoformat()`，UTC 行值可在投影中为 `+00:00`，经 HTTP 响应模型再编码时可为 `Z`。SSE 通知见 §8。
@@ -1433,7 +1462,7 @@ evidence: Evidence[]
 | POST | `/suggestions/refresh` 🔒 ⚖ | `{security_code}`，只读缓存重算；可能返回 `409 SUGGESTION_REFRESH_TOO_FREQUENT`。**v0.2.9 内，架构师裁定（review-05d8a16 m2）**：**同步处理**，在请求内只用缓存重算，不做外部拉取，完成后再响应 → `200 {suggestion: Suggestion \| null, changed: boolean, superseded_id: string \| null, data_as_of: string(datetime)}`：新建 → `changed=true`、`superseded_id=null`；取代旧建议 → `changed=true`、`superseded_id` 为被取代那条的 id；无变化 → `changed=false`，`suggestion` 为当前有效的那条，只有当前没有任何建议时才为 `null`。错误码沿用：`409 SUGGESTION_REFRESH_TOO_FREQUENT{retry_after_s}`、`409 DATA_LICENCE_UNAVAILABLE{status}`、`503 FRESH_DATA_REQUIRED{data_as_of}`。前端以响应体为准；刷新后再 `GET /suggestions` 也允许，结果一致 |
 | GET | `/suggestions/{id}/tracking` 🔒 | `{t1: Stat, t5: Stat, t20: Stat}`，并附各期的价格依据 |
 | GET | `/daily-reports` 🔒 ⚖ · `/daily-reports/{date}` 🔒 ⚖ | 盘后日报（不可变）。列表元素为 `{date, generated_at, regime, reconciliation_status, stock_count, reconciliation: object \| null}`，按 `date` 倒序（最新在前）。每个元素都必须有 `reconciliation` 键，值见下表。详情 `DailyReport.reconciliation` 为 §5.3 定义的对象。 |
-| GET | `/signals` 🔒 ⚖ | 盘中事件流 `?security_code=&kind=&since=`：元素 `SignalEvent`（规则事件，不含动作建议）。图表标记不设专用端点（v0.2.3）：分时标记用本接口、日 K 标记用 `/candidate-signals`，两者都**须带 `security_code`** |
+| GET | `/signals` 🔒 ⚖ | 盘中事件流 `?security_code=&kind=&since=`：元素 `SignalEvent`（规则事件，不含动作建议），本人实例与候选引用按 §7.11.4 的首次投影冻结。图表标记不设专用端点（v0.2.3）：分时标记用本接口、日 K 标记用 `/candidate-signals`，两者都**须带 `security_code`** |
 | GET/POST/PATCH/DELETE | `/alert-rules` 🔒 | 提醒规则（结构另定，不在 v0.2.9 #30 范围；前端本版不做规则页） |
 | GET | `/alerts` 🔒 · `/alerts/{id}` 🔒 | 提醒触发记录（含 `origin=plan_condition`），结构、筛选与排序见 §7.7B（v0.2.9 #30） |
 | PATCH | `/alerts/{id}` 🔒 | `{status}` 改处理状态，状态机见 §7.7B → `200 Alert`；`POST /alerts`、`PUT`/`DELETE /alerts/{id}` → `405`（提醒由系统生成，不可删除，#30） |
@@ -1689,48 +1718,23 @@ RV-04 验收（按入口）：
 - 候选原因投影、`GET /candidate-signals`、`GET /non-executable-reasons`：两种情形均核对保留三个 gap，`triggered` 时另核对保留触发 flag。`unknown` 不得投影为可执行或已通过。
 - `POST /non-executable-reasons/{id}/release`：沿既有 `machine_checkable` 规则处理。
 
-**RS-03 止损后冷静期（T-A26 RC1 事件链）**：仅当 `cooling_off_after_stop.enabled=true` 时，`risk.rc1` 产生的止损事件才由 `risk.events/worker` 创建限制。`days=3` 按交易日计算，原因码为 `COOLING_OFF`。限制原因携带来源 `risk_event_id` 与到期交易日 15:00（北京时间）的 `release_condition`【未验证】。自动到期解除，不改变候选动作。开关关闭时只保留 RC1 事件，不创建限制、不阻断候选。默认 `enabled=false`、`days=3` 沿 `config/risk_controls.yaml`。
-
-RS-03 验收（按入口）：
-
-- `risk.rc1`：开关开时止损事件进入冷静期链，按交易日和北京时间 15:00 计算解除。开关关时只写事件。
-- `risk.events/worker`：断言事件到限制的幂等创建、来源 `risk_event_id`【未验证】和 `COOLING_OFF` 原因，不重复阻断。
-- `GET /restrictions`、`GET /candidate-signals`、`GET /non-executable-reasons`：断言限制、候选原因和自动解除状态一致，关闭开关时无新增限制。
-
-**RS-03 补充（T-M1206-CD-02 / CD-03，以 #842@0e7360f0 实现为准）**
-
-本节取代 #842 随 PR 带入的「按 RS-02 起算、15:00 前计当日」一句（若存在）。下文「已生效」指该 PR 固定头的源码行为。
+**RS-03 止损后冷静期（T-A26 RC1 事件链；T-M1206-CD-02 / CD-03）**：默认配置沿用 `config/risk_controls.yaml`。仅开启 `cooling_off_after_stop.enabled` 时，RC1 止损剧集可创建自动限制；仅止盈或仅时间止损不创建。冷静期阻断不改变候选动作。CD-02 的固定头依据保留如下，CD-03 验收见 §9。
 
 - 已生效（#842@0e7360f0）｜开关与传参。`risk.worker.task` 和 `assembly.archive_conclusions` 都从有效配置传 `cooling_off_days`。开关关闭时传 `None`，照常记录 RC1 事件，无新增自动限制，手工限制沿原逻辑生效。文件默认 `enabled=false`、`days=3`。现有个人风控覆盖仅适用 RC1–RC6，是否开放 RS-03 本人覆盖未验证。
-- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，策略取值出处未验证，由策略研究员确认。
+- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，【待最终头核】N 的研究出处与取值依据未验证，由策略研究员确认。
 - 已生效（#842@0e7360f0）｜证据与评估时点。归档取批内最晚的候选创建时点，worker 取本次检查时钟。止损证据须由该项风控 flag 引用、带时区，且不晚于来源投影及本次评估时点。止损时点缺失、畸形或无时区且无其他有效证据时保留事件，记 `no_source`。新剧集的 `triggered_at` 候选时点晚于评估时会触发 `risk_event_time_invalid`。补查跳过缺 `evaluated_at` 的来源投影，畸形值可使 SQL 时间戳转换失败。`record` 直接读取、解析并比较最新历史投影的 `evaluated_at`，缺值或坏值可报错，早于最新已存评估的调用被跳过。
 - 已生效（#842@0e7360f0）｜日历与补算。从止损日逐自然日核对日历行至到期日，缺起点、缺中段（含休市日）或开市日不足均记 `no_source`，不建限制。配置只接受正整数天数，直接向记录入口传非正数亦记 `no_source`。后续评估可重试未占位剧集，其他历史剧集按 `max(days, 0) × 3 + 14` 个自然日回看，参数依据未验证，当前止损剧集不受此窗口限制。到期不晚于本次评估时刻和数据库实时时钟两者中的较晚者时不补建，无缺口告警。
 - 已生效（#842@0e7360f0）｜缺口由 `logger.warning` 记 `no_source`、公开剧集 ID 和缺因。worker 只返回处理计数。缺口无持久化记录，长期审计是否满足要求未验证。
 - 已生效（#842@0e7360f0）｜来源与幂等。0058 新增可空 `source_risk_event_id`，引用公开 RiskEvent 剧集 ID，部分唯一索引为 `(user_id, source_risk_event_id) WHERE source_risk_event_id IS NOT NULL`。软删行仍占位，同剧集不重建，新剧集可建，手工限制该列为空。软删占位的独立业务定稿未验证。
 - 已生效（#842@0e7360f0）｜解除条件。`COOLING_OFF` 的 `release_condition` 为 `kind="time"`、`at` 为汇总截止的 ISO 时点或 `null`、`check_on=["schedule"]`、`machine_checkable=true`，`expr`、`event`、`action` 均为 `null`。`human_text` 当前为「冷静期结束」，专用文案定稿未验证。
 - 已生效（#842@0e7360f0）｜裁定②的既有路径。候选写入按创建时命中的手工和自动冷静期取最晚 `until`，任一无限期则为 `null`。到期或删除重查再取创建时命中且重查时仍有效的集合，由 `_refresh_cooling_deadline` 同步更新已有 active 原因的 `release_condition.at` 和 `next_check_at`。较长限制被删除后允许提前截止。`risk.events/worker` 负责建限制，截止刷新由候选原因重查路径执行。
-- CD-03 待实现，未生效｜裁定②的归档路径。全批限制就绪后按 §7.5 的同一规则聚合，对本批同刻命中的候选补 `COOLING_OFF` 或刷新已有 active 原因的截止，首次建议须反映阻断结果。
-- CD-03 待实现，未生效｜裁定①。曾为 `drafted` 的候选在最后原因解除且原草案仍有效时恢复 `drafted`，恢复边与 `cause=reason_released` 随实现 PR 同版本写入状态图和 §7.7（见 T-M1206-CD-03-PLAN 架构师裁定①）。
-- CD-03 待实现，未生效｜裁定④。看门狗超时和预锁批量由 CD-03 实现方取值并在 PRECHECK 报实测值，吞吐影响未验证且不作阻断。
+- #865@90791172 源码已核｜裁定②的归档路径。全批限制就绪后按 §7.5 聚合，为本批命中的候选挂原因或刷新已有 active 原因截止，首版建议使用阻断后的投影（`workers/assembly.py:archive_conclusions`）。截止等于检查时刻视为到期，机器原因不得手动解除。
+- #865@90791172 源码已核｜裁定①。末因解除与原草案恢复见 §6.0、§7.7（`signals/service.py:release_last_reason/transition`）。
+- 【待最终头核】裁定④涉及的事务首锁统一入口须在首笔业务写前完成键发现，按统一顺序预锁（同表按主键升序），锁后复核范围变化时由外层持锁入口在保存点回滚后重做。覆盖范围与并发证据见 §9。
+- 【待最终头核】看门狗超时、预锁批量取值及吞吐影响未验证，由实现方在验收回执登记。
 - 已生效（#842@0e7360f0）｜裁定⑤。到期检查维持 API 与草案惰性触发，独立 Celery 到期 worker 不在 CD-03 范围。
 
-五项 `strict xfail`（`test_m1206_cd02_cooling_off.py`）：
-
-- CD-03 待实现，未生效｜`test_archive_candidate_cooling[same-time]` 在同一归档事务内给同刻命中的候选挂一个 active `COOLING_OFF` 并置 `blocked`，重放时原因与阻断事件均只保留一份。
-- CD-03 待实现，未生效｜`test_archive_candidate_cooling[already-blocked]` 为已有 `SUSPENDED` 的 `blocked` 候选补 `COOLING_OFF`，保留 `SUSPENDED` 和原阻断事件。
-- CD-03 待实现，未生效｜`test_archive_candidate_before_last_control[same-time]` 在批末止损限制就绪后，为同一归档事务中同刻先处理的候选补 `COOLING_OFF` 并置 `blocked`。
-- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[released]` 保留原 released 原因，为 `released` 候选按更长有效限制新建一个 active 原因并重新阻断。
-- CD-03 待实现，未生效｜`test_archive_candidate_with_released_reason[drafted]` 保留原 released 原因，为 `drafted` 候选按更长有效限制新建一个 active 原因并重新阻断。
-
-补充验收（按入口）：
-
-- `risk.rc1`｜已生效（#842@0e7360f0），专项用例覆盖止损证据触发及仅止盈、仅时间止损不建冷静期。
-- `risk.events/worker`｜已生效（#842@0e7360f0），专项用例覆盖开关、剧集去重、日历缺口补算及事件与限制同事务回滚。
-- `assembly.archive_conclusions`｜已生效（#842@0e7360f0），专项用例覆盖传配置及同事务建限制。CD-03 待实现，未生效，验收同刻多候选、已有原因刷新及首次建议一致。
-- `GET /restrictions`｜已生效（#842@0e7360f0），专项用例覆盖本人限制及北京时间 `until`，列表排除软删行并按查询时点显示到期状态。来源 ID 经自动限制的 `reason` 文本体现。
-- `GET /candidate-signals`｜已生效（#842@0e7360f0），入口触发惰性重查，最后原因解除时将 `blocked` 候选转为 `released`。CD-03 待实现，未生效，验收同刻归档候选的 `blocked` 状态及草案恢复后的 `drafted` 状态。
-- `GET /non-executable-reasons`｜已生效（#842@0e7360f0），入口惰性重查，既有用例覆盖重叠限制下的截止和原因状态。CD-03 待实现，未生效，验收新归档的 active 原因、更新后的截止及保留的 released 历史。
-- `POST /plan-drafts/{id}/confirm`｜已生效（#842@0e7360f0），首次确认惰性复查，仍被阻断时返回 `409 SIGNAL_NOT_EXECUTABLE`。CD-03 待实现，未生效，验收末因解除后用原有效草案 ID 确认及重试只生成一个计划。
+**CD-03 状态**：#865 实现中，最终 SHA 与同头用例证据【待最终头核】。CD-02 交接的五个专项节点纳入 §9 归档验收，含同刻两种阻断、先处理候选和 `released`/`drafted` 重新阻断。
 
 **RS-04 RC5/RC6 现值**：`loss_streak_drawdown`（RC5）和 `plan_violation`（RC6）在 `GET/PUT /risk-controls` 与 `RiskEvaluation` 中均保持 `enabled=true`。RC5 的 `pause_on_trigger=true` 也保持现值。RC5/RC6 阈值沿 `config/risk_controls.yaml` 现值【未验证】，不得因止损后冷静期或同模板冷却仍未接入而改成默认关闭。仅止损后冷静期与同模板冷却两项未实现能力可以写默认关闭。参数类型或范围错误继续返回 `422 RISK_CONTROL_INVALID_PARAMS`。
 
@@ -1831,13 +1835,20 @@ RV-05 验收（按入口）：
 
 **T-A34 裁定（status: draft；P2N-06 多实例）**：一条 `signal_events` 行按（策略版本 × params_hash × 证券 × 快照）共享，可扇出到同一用户的多个实例；以下口径按“本人投影”写入时**冻结**，读取时不重算。
 
-1. **匹配实例集合**：本人下同时满足 P2N-06 现有绑定检查的实例（运行版本 = 事件版本、scope/证券匹配、账户匹配且未归档、版本可运行、params_hash 一致），排序 `created_at asc, id asc`（同 T-A27 第 3 点）。
+1. **匹配实例集合**：本人的活跃实例中同时满足 P2N-06 现有绑定检查的实例（运行版本 = 事件版本、scope/证券匹配、账户匹配且未归档、版本可运行、params_hash 一致），排序 `created_at asc, id asc`（同 T-A27 第 3 点）。
 2. **`SignalEvent.instance_id`**：取集合中**已由该事件生成候选**（`intraday_candidate_refs` 有行）的第一个；都未生成候选（如 stale/resume 类事件）时取集合第一个；集合为空才为 null。`candidate_signal_id` 取所选实例由该事件生成的候选，没有则 null。不得随实例后续暂停/归档改写。
 3. **新增字段** `SignalEvent.instance_ids: string(uuid)[]`：集合全部实例，同序，最多 20 个，空集合为 `[]`（加性字段，旧客户端可忽略）。
 4. **建议归档**：同一用户同一事件只归档**一条**建议：先收集全部匹配实例的结论再一次调用归档；未受事件影响的实例结论沿用该证券最新建议中的原结论（不重算、不丢弃）。通知 `target` 指这条建议。
 5. **通知与 refs**：一个事件对同一用户只 append **一次**通知（不按实例重复）；ref 按事件计：`{type: "signal", id: signal_events.id}`，与实例数无关。`merged_count` 只在子表**新插入**一行 ref 时 +1，重复 ref（含多实例扇出、重放）不增 `merged_count` 也不增 `version`。同一事件的多个候选不另写 ref，从 `/signals` 的 `instance_ids`/`candidate_signal_id` 取得。
 6. **严重度**：invalidation → important，其余 → attention，按事件定，不因实例数提高。
 
+
+**T-M1206-CD-03 盘中交接**（`intraday/engine.py:handoff`、`intraday/events.py:project`）：
+
+- 首次成功交接按 `(event_id, user_id)` 冻结本人投影，重复交接复用首次投影，不扩展实例或候选引用。零匹配成功时记录 `instance_ids=[]`、`instance_id=null`、`candidate_signal_id=null`，不归档建议、不发通知。有实例但无新结论仍保留匹配的实例引用。归档有结论时按 §5.2 在首版指纹前收齐冷静期限制，通知随已提交结果发布。
+- 【待最终头核】旧快照的 `input:null` 等无有效沿用结论时，零匹配仍须写入空投影，`task` 即时交接和 `recover` 重放一致；有匹配但无结论的实例引用保持可见。
+- 【待最终头核】锁后复核时冻结「仍为 active 且实际已锁定」的实例集合，`matching` 只遍历该集合；复核之后才 resume 的实例留给后续新事件，同事件重放仍使用首次投影。
+- SSE `candidate_signal.state` 取 `handoff` 发布时读取的候选存储态，历史帧保留发布值；候选 HTTP 列表/详情按 §7.6 给出当前有效态及到期投影（§8）。
 
 **T-A40 裁定（计划草案数量与实例预算）**：
 
@@ -1936,7 +1947,7 @@ RV-05 验收（按入口）：
 | `heartbeat` | `{at}` | `at` 现行经 `_bj_iso()` 输出 `+08:00`，保留已有小数秒。心跳无事件 ID。 |
 | `quote` | `{items: [{security_code, name, price, change_pct, amount, t}], data_as_of: string(datetime)}` | 只推送用户自选或持仓的证券，来自缓存。**A-12 终裁规定**：无 quote 变化不发布新的 quote 事件；发布时 `items` 必须含至少一条有可信行情时点的变化项；现行按整组已纳入 `items` 的内容在 transport 去重（键 600 秒过期），不是逐项差分，同帧可含未变的旧项。已纳入指 `t` 可解析、带时区偏移且不晚于发布截止时点的项，无项则不发布。`data_as_of` 必须出现且非空，在本帧所有已纳入的 `items[].t` 中按瞬时取最早（含未变的旧 stale 项），沿用对应项的时点字符串，并列取输入顺序中的第一项；不得用发布/心跳时刻填充。生产发布方须落实此前提，通用 transport 当前不代做 quote 校验；合法历史事件仍按原续传规则重放。原生 datetime 和现行 `/quotes` 行情时点已是 `+08:00`，其他合法的时点字符串沿用原偏移。尚未统一的公开时点归 TZ-09 目标口径。 |
 | `signal` | `SignalEvent`（§5.1，`kind: signal_kind`） | 盘中规则事件。`at` 现行经 `intraday/events.py` 的 `project()` 直接调用 `isoformat()`，UTC 会话下为 `+00:00`。 |
-| `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化。无 datetime 字段。 |
+| `candidate_signal` | `{id, security_code, name, state, proposed_action, strategy_key, strategy_name}` | ⚖ 候选信号新建或状态变化。盘中发布的 `state` 为候选存储态，当前 HTTP 有效态见 §7.6。无 datetime 字段。 |
 | `reason_released` | `{reason_id, signal_id, code, released_at}` | ⚖ 原因已解除，系统正在重新检查。主线独立发布者未验证。 |
 | `plan_draft_ready` | `{plan_draft_id, signal_ids, security_code, name, valid_until}` | ⚖ 生成了新的草案，等待确认。主线独立发布者未验证。 |
 | `plan_triggered` | `{plan_id, condition, at}` | 提示"您的计划条件已满足"，**不下单**。`at` 现行由 `plans/worker.py` 取 `row.triggered_at.isoformat()`，UTC 会话下为 `+00:00`。 |
@@ -2104,6 +2115,26 @@ RV-05 验收（按入口）：
 | `GET /terminal` | 不返回 `diff_types`（实现未改）；主线是否已无该字段【未验证】（本工作树契约原亦未列）。 |
 
 前端是否消费 `diff_types` 或列表新字段【未验证】；现网旧档抽样【未验证】。
+
+#### T-M1206-CD-03 逐入口验收（RS-03）
+
+**#865 实现中，最终 SHA 与同头用例证据【待最终头核】**。下表为验收断言，使用同一组隔离 PG 虚构夹具核对各入口。签字使用含本契约的最终 SHA，专项须实际执行，所有预期参数均通过，0 skip/xfail/error。隔离 PG 不可用时记未执行；`40P01` 或锁超时计失败。
+
+| 入口 | 同头验收断言 |
+|---|---|
+| 限制 POST/DELETE、限制列表，`risk.events:record/prepare`、`risk.worker:task` | 开关、本人范围、缺日历/证据、剧集去重和来源，有限/无限期与删除缩短、等号解除、重复 DELETE 及机器原因拒绝手动解除。 |
+| 候选列表、详情及 dismiss，原因列表、详情、批量与手工解除 | 同一虚构候选覆盖截止等号、两种时区写法、锁等待跨截止、存储终态、他人/缺失、筛选早于分页、重复 dismiss、原因 ID 及历史。关联入口用 §7.6 时间矩阵逐项对拍。 |
+| 草案生成、确认及丢弃，计划关闭、预算刷新和调度解除 | 多信号错误顺序、准确的原因 ID、原有效草案恢复、同载荷确认重放、恢复零计划、其他 active 原因和原草案失效时不恢复；同向计划仍开时不解除。 |
+| 日批、盘中、`POST /suggestions/refresh`、直接归档，建议列表/详情/版本链 | 核对同批首版阻断、同指纹复用 ID/序号、风险关联、回滚及历史沿用；核对手工刷新使用冻结输入。重跑 CD-02 的 `test_archive_candidate_cooling[same-time]`、`[already-blocked]`、`test_archive_candidate_before_last_control[same-time]`、`test_archive_candidate_with_released_reason[released]`、`[drafted]`。 |
+| 盘中 `task/recover`、`GET /signals`、候选事件及 SSE | 独立读连接核对零匹配空引用、存在匹配但无结论、锁后实例集合及并发恢复、历史重放边界、公共事件无内部 detail、SSE 存储态与 HTTP 当前投影。 |
+| 归档、限制、候选/原因重查、草案及计划并发写入 | 【待最终头核】统一锁序及真实 PG 死锁回归。按入口核发现键、首次锁强度、批内顺序、锁后范围变化与保存点重做，核对计划关闭、计划 worker 和草案快照账户路径。 |
+
+未验证项（责任与取证口径）
+
+- 【待最终头核】N 的研究出处和取值依据归策略研究员，当前取配置。
+- 【待最终头核】看门狗超时、预锁批量、吞吐实测归后端；真实 PG 并发按上表出同头证据。
+- 【待最终头核】关联入口的到期口径见 §7.6，统一范围与逐入口证据未验证。
+- 【待最终头核】前端另开单处理 `mocks/signalHandlers.ts` 仍按存储态 `cs.state` 判断、把已 `dismissed` 的重放挡成 409 的差距，并核对 `mocks/planHandlers.ts`、候选/草案页面与查询的消费行为。责任归前端。
 
 ### 9.1 T-A198 前端响应差异裁定与逐入口验收（L-042/043）
 
