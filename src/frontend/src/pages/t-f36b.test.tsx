@@ -1,4 +1,5 @@
 /** T-F36b：t_view 按 T-A145 契约返工（docs/contracts/intraday-bars.md §3.7、today-view.md §10，docs/T-A145=2ddefa5；示例数据） */
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { render, screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
@@ -35,6 +36,7 @@ async function setup(items: TodayFocusRow[], session: TodayResponse['session'] =
     account_id: null,
     server_time: '2026-11-10T10:31:30+08:00', trade_date: DATE, session,
     market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+    ...aggregateFixtureAsOf(items),
     focus: { items, more: false },
     pending_plan_drafts: empty, released_reasons: empty, risk_flags: empty, invalidations_today: empty,
     daily_report: { date: DATE, status: 'not_yet' },

@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import type { ReactNode } from 'react';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
@@ -52,6 +53,7 @@ function renderChart(row: TerminalRow, clock?: QuoteClockProps) {
 
 function terminalBody(rows: TerminalRow[]): TerminalResponse {
   return {
+    ...aggregateFixtureAsOf(rows),
     account_id: null, server_time: '2026-11-02T10:31:00+08:00', trade_date: '2026-11-02', session: 'closed',
     account: null, rows, truncated: false, unread_notifications: 0,
   };

@@ -1,4 +1,5 @@
 /** T-F34：today 页 13 个状态、缺口 code 表、未知兜底、北京时间边界（契约 docs/contracts/today-view.md §2–§4，示例数据） */
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
@@ -56,7 +57,7 @@ const ACCOUNT: NonNullable<DailyReport['account']> = { total_assets: '100000.00'
 let urls: string[] = [];
 function setup(t: TodayResponse, report: DailyReport | null = todayViewReport(DATE, [], ACCOUNT)) {
   server.use(
-    http.get('/api/v1/today', () => HttpResponse.json(t)),
+    http.get('/api/v1/today', () => HttpResponse.json({ ...t, ...aggregateFixtureAsOf(t.focus.items) })),
     http.get('/api/v1/daily-reports/:date', ({ params }) => (report && params.date === report.date
       ? HttpResponse.json(report)
       : HttpResponse.json({ error: { code: 'NOT_FOUND', message: '日报不存在', details: null, request_id: 'req-test' } }, { status: 404 }))),

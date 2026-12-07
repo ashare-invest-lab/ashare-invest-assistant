@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import type { ReactNode } from 'react';
 import { render, screen } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
@@ -35,6 +36,7 @@ function today(items: TodayFocusRow[]): TodayResponse {
     account_id: null,
     server_time: '2026-11-02T10:30:00+08:00', trade_date: '2026-11-02', session: 'morning',
     market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+    ...aggregateFixtureAsOf(items),
     focus: { items, more: false }, pending_plan_drafts: empty, released_reasons: empty,
     risk_flags: empty, invalidations_today: empty, daily_report: { date: '2026-11-02', status: 'not_yet' },
     reconciliation: { status: 'matched', as_of: null, diff_count: 0, important_count: 0 }, unread_notifications: 0,

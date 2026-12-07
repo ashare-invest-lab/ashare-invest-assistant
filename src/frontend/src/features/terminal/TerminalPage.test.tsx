@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../../test/aggregateFixtureAsOf';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -27,7 +28,7 @@ const rows = terminalRows.slice(0, 2);
 const body: TerminalResponse = {
   account_id: TERMINAL_ACCOUNT.account_id,
   server_time: '2026-11-02T02:31:00Z', trade_date: '2026-11-02', session: 'morning',
-  account: TERMINAL_ACCOUNT, rows, truncated: true, unread_notifications: 0,
+  account: TERMINAL_ACCOUNT, ...aggregateFixtureAsOf(rows), rows, truncated: true, unread_notifications: 0,
 };
 beforeEach(() => {
   mockLoginAs('demo_user');
@@ -66,7 +67,7 @@ describe('T-F51 交易终端', () => {
   it.each([
     ['0.25', '+0.25'], ['-0.25', '-0.25'], ['0.00', '0.00'], [null, '—（缺少计算基准）'],
   ])('当日盈亏 %s 在账户栏显示为 %s', async (value, expected) => {
-    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, ...aggregateFixtureAsOf([]), rows: [],
       account: { ...TERMINAL_ACCOUNT, pnl_day: value } })));
     const client = makeQueryClient(true);
     renderTerminal(client);
@@ -83,9 +84,9 @@ describe('T-F51 交易终端', () => {
       security_code: rows[0].security_code, name: rows[0].name, strategies: [],
       consensus: { status: 'none', actions: {} } };
     const missing = { ...terminalRows[2], suggestion: null };
+    const returnedRows = [{ ...rows[0], suggestion: summary }, rows[1], missing];
     server.use(
-      http.get('/api/v1/terminal', () => HttpResponse.json({ ...body,
-        rows: [{ ...rows[0], suggestion: summary }, rows[1], missing] })),
+      http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, ...aggregateFixtureAsOf(returnedRows), rows: returnedRows })),
       http.get('/api/v1/suggestions/:id', () => HttpResponse.json(card)),
     );
     renderTerminal();
@@ -110,7 +111,7 @@ describe('T-F51 交易终端', () => {
   });
 
   it.each([1, 0, null])('总资产采用账户级盘后估值家数 %s', async (count) => {
-    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, ...aggregateFixtureAsOf([]), rows: [],
       account: { ...TERMINAL_ACCOUNT, total_assets: '2100', post_close_snapshot_holdings: count } })));
     renderTerminal();
     const strip = await screen.findByTestId('account-strip');
@@ -151,7 +152,8 @@ describe('T-F51 交易终端', () => {
   it('切换范围后显示对应列表，原选中证券消失时回退到首只', async () => {
     server.use(http.get('/api/v1/terminal', ({ request }) => {
       const scope = new URL(request.url).searchParams.get('scope');
-      return HttpResponse.json({ ...body, rows: scope === 'all' ? rows : [rows[1]], truncated: false });
+      const returnedRows = scope === 'all' ? rows : [rows[1]];
+      return HttpResponse.json({ ...body, ...aggregateFixtureAsOf(returnedRows), rows: returnedRows, truncated: false });
     }));
     renderTerminal();
     expect(await screen.findByTestId('quote-head')).toHaveTextContent(rows[0].security_code);
@@ -194,7 +196,7 @@ describe('T-F51 交易终端', () => {
   });
 
   it('空列表提示选择证券，账户为空时显示未选择账户', async () => {
-    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [], account: null })));
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, ...aggregateFixtureAsOf([]), rows: [], account: null })));
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     renderTerminal();
     await screen.findByText(/服务器时间 2026-11-02 10:31/);

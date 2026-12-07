@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider, type QueryKey } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
@@ -30,7 +31,7 @@ function row(security_code = '999991.SH', at = start): TerminalRow {
 function snapshot(rows = [row()]): TerminalResponse {
   return {
     account_id: 'synthetic-account', server_time: start, trade_date: '2026-11-02', session: 'morning',
-    stale_threshold_s: 30, account: null, rows, truncated: false, unread_notifications: 0,
+    stale_threshold_s: 30, account: null, ...aggregateFixtureAsOf(rows), rows, truncated: false, unread_notifications: 0,
   };
 }
 
@@ -88,7 +89,7 @@ describe('M1206-RT-02 r4', () => {
     const queryKey = path === 'terminal' ? key : qk.today;
     const response = serve(path, path === 'terminal' ? initial : {
       account_id: initial.account_id, server_time: start, trade_date: initial.trade_date, session: 'morning',
-      stale_threshold_s: 30, focus: { items: rows, more: false },
+      stale_threshold_s: 30, ...aggregateFixtureAsOf(rows), focus: { items: rows, more: false },
     });
     if (path === 'terminal') {
       renderHook(() => useTerminal('all'), {
@@ -371,7 +372,7 @@ describe('M1206-RT-02 r5', () => {
       const initial = { ...snapshot(httpRows), session: 'closed', server_time: close } as const;
       const today = {
         account_id: initial.account_id, server_time: close, trade_date: initial.trade_date,
-        session: initial.session, stale_threshold_s: initial.stale_threshold_s, focus: { items: httpRows, more: false },
+        session: initial.session, stale_threshold_s: initial.stale_threshold_s, ...aggregateFixtureAsOf(httpRows), focus: { items: httpRows, more: false },
       };
       const client = new QueryClient();
       const queryKey = path === 'terminal' ? key : qk.today;

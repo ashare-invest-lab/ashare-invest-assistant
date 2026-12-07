@@ -165,6 +165,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
   ])('显示有证盘后报价的真实时间 %s', async (time, clock) => {
     const t = `2026-11-02T${time}+08:00`;
     const observedAt = '2026-11-02T21:15:00+08:00';
+    vi.setSystemTime(new Date(observedAt));
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker: t, observedAt }))));
     renderTerminal();
 
@@ -181,6 +182,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
     const t = '2026-11-02T15:00:00+08:00';
     const snapshot = closingResponse({ t, observedAt: '2026-11-02T15:00:05+08:00' });
     snapshot.rows[0]!.data_status = 'fresh';
+    vi.setSystemTime(new Date(snapshot.server_time));
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(snapshot)));
     renderTerminal();
     const table = within(await screen.findByTestId('watch-table'));
@@ -191,6 +193,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
   it.each(['next_day', 'formal_close'] as const)('常开终端原位重读报价：%s', async (scenario) => {
     const t = '2026-11-02T15:30:27+08:00';
     let snapshot = closingResponse({ t, marker: t, observedAt: '2026-11-02T15:31:00+08:00' });
+    vi.setSystemTime(new Date(snapshot.server_time));
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(snapshot)));
     const client = renderTerminal();
     const page = await screen.findByTestId('terminal');
@@ -203,6 +206,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
     } else {
       snapshot = closingResponse({ t: '2026-11-02T15:00:00+08:00', observedAt: '2026-11-02T17:10:00+08:00', closePrice: '13.87' });
     }
+    vi.setSystemTime(new Date(snapshot.server_time));
     await act(async () => { await client.refetchQueries({ queryKey: qk.terminal('all') }); });
 
     if (scenario === 'next_day') {
@@ -221,6 +225,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
   it.each([undefined, '2026-11-02T15:29:00+08:00'])('缺证或旧标记与当前报价不匹配：%s', async (marker) => {
     const t = '2026-11-02T15:30:27+08:00';
     const observedAt = '2026-11-02T15:31:00+08:00';
+    vi.setSystemTime(new Date(observedAt));
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker, observedAt }))));
     renderTerminal();
 
@@ -233,6 +238,7 @@ describe('FE-1 GET /terminal HTTP 200 表格灰显与价头状态一致', () => 
   it('带有效证据的非当日整点盘后观察仍过期，不能冒充正式收盘', async () => {
     const t = '2026-11-02T15:00:00+08:00';
     const observedAt = '2026-11-03T15:31:00+08:00';
+    vi.setSystemTime(new Date(observedAt));
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json(closingResponse({ t, marker: t, observedAt, tradeDate: '2026-11-03' }))));
     renderTerminal();
 

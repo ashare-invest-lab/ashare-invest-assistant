@@ -1,4 +1,5 @@
 /** T-F36：/today 持仓行做 T 视图 t_view（契约 docs/contracts/intraday-bars.md §3.5、§3.7、§5.2；T-F36b 按 T-A145=2ddefa5 同步修正；示例数据） */
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { render, screen, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
@@ -34,6 +35,7 @@ function today(items: TodayFocusRow[]): TodayResponse {
     account_id: null,
     server_time: '2026-11-10T02:31:30Z', trade_date: DATE, session: 'morning',
     market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+    ...aggregateFixtureAsOf(items),
     focus: { items, more: false },
     pending_plan_drafts: empty, released_reasons: empty, risk_flags: empty, invalidations_today: empty,
     daily_report: { date: DATE, status: 'not_yet' },

@@ -13,7 +13,7 @@ import { TodayPage } from '../today/TodayPage';
 
 const API = '/api/v1';
 const restriction: Restriction = {
-  id: 'restriction-t-f70', kind: 'blocklist', target_type: 'security', target_id: '600000.SH', name: '示例银行',
+  id: 'restriction-t-f70', kind: 'blocklist', target_type: 'security', target_id: '999991.SH', name: '示例银行',
   until: null, reason: '示例原因', status: 'active', created_at: '2026-11-21T09:00:00+08:00', removed_at: null,
 };
 
@@ -21,10 +21,11 @@ function renderPage() {
   render(<AppProviders client={makeQueryClient(true)}><MemoryRouter><RestrictionsPage /></MemoryRouter></AppProviders>);
 }
 
-function todayBody(released: TodayResponse['released_reasons']['items']): TodayResponse {
+function todayBody(released: TodayResponse['released_reasons']['items']): TodayResponse & { data_as_of: null } {
   return {
     account_id: null, server_time: '2026-11-21T10:00:00+08:00', trade_date: '2026-11-21', session: 'morning',
     market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+    data_as_of: null,
     focus: { items: [], more: false }, pending_plan_drafts: { items: [], more: false },
     released_reasons: { items: released, more: false }, risk_flags: { items: [], more: false },
     invalidations_today: { items: [], more: false }, daily_report: { date: '2026-11-21', status: 'not_yet' },
@@ -172,11 +173,11 @@ describe('T-F70 /restrictions R6', () => {
     let terminalCount = 1;
     let todayCalls = 0;
     let released: TodayResponse['released_reasons']['items'] = [];
-    const releasedRow = { reason_id: 'reason-1', signal_id: 'signal-1', code: 'BLOCKLISTED' as const, security_code: '600000.SH', name: '示例银行', released_at: '2026-11-21T10:02:00+08:00' };
+    const releasedRow = { reason_id: 'reason-1', signal_id: 'signal-1', code: 'BLOCKLISTED' as const, security_code: '999991.SH', name: '示例银行', released_at: '2026-11-21T10:02:00+08:00' };
     server.use(
       http.get(`${API}/restrictions`, () => HttpResponse.json({ items: removed ? [] : [restriction], next_cursor: null })),
       http.delete(`${API}/restrictions/:id`, () => { removed = true; terminalCount = 0; return HttpResponse.json({ id: restriction.id, removed_at: '2026-11-21T10:02:00+08:00', recheck: { released_reason_ids: [], remaining_reason_ids: [] }, gaps: [{ key: 'restriction.recheck', reason: 'no_source', message: '重查来源缺失' }] }); }),
-      http.get(`${API}/terminal`, () => HttpResponse.json({ account_id: null, server_time: '2026-11-21T10:00:00+08:00', trade_date: '2026-11-21', session: 'morning', account: null, rows: [{ ...restriction, security_code: '600000.SH', name: '示例银行', in_watchlist: true, focus: true, quote: null, holding: null, suggestion: { id: 'suggestion-1', created_at: '2026-11-21T09:00:00+08:00', status: 'active', consensus: 'single', actions: [], executability_status: 'blocked', divergent_dimensions: [], top_score: null }, active_reason_count: terminalCount, max_risk_level: null, data_status: 'fresh', data_as_of: null }], truncated: false, unread_notifications: 0 })),
+      http.get(`${API}/terminal`, () => HttpResponse.json({ account_id: null, server_time: '2026-11-21T10:00:00+08:00', trade_date: '2026-11-21', session: 'morning', account: null, data_as_of: null, rows: [{ ...restriction, security_code: '999991.SH', name: '示例银行', in_watchlist: true, focus: true, quote: null, holding: null, suggestion: { id: 'suggestion-1', created_at: '2026-11-21T09:00:00+08:00', status: 'active', consensus: 'single', actions: [], executability_status: 'blocked', divergent_dimensions: [], top_score: null }, active_reason_count: terminalCount, max_risk_level: null, data_status: 'fresh', data_as_of: null }], truncated: false, unread_notifications: 0 })),
       http.get(`${API}/today`, () => { todayCalls += 1; return HttpResponse.json(todayBody(released)); }),
     );
     const client = makeQueryClient(true);

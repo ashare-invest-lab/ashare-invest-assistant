@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
@@ -58,7 +59,9 @@ function stream(client: QueryClient) {
   };
 }
 
-function conditional(path: string, body: object) {
+function conditional(path: string, body: TerminalResponse | ReturnType<typeof today> | { items: QuoteItem[] }) {
+  const response = 'rows' in body ? { ...body, ...aggregateFixtureAsOf(body.rows) }
+    : 'focus' in body ? { ...body, ...aggregateFixtureAsOf(body.focus.items) } : body;
   const requests: { validator: string | null; status: number }[] = [];
   server.use(http.get('/api/v1/' + path, ({ request }) => {
     const validator = request.headers.get('if-none-match');
@@ -66,7 +69,7 @@ function conditional(path: string, body: object) {
     requests.push({ validator, status });
     return status === 304
       ? new HttpResponse(null, { status, headers: { ETag: tag } })
-      : HttpResponse.json(body, { headers: { ETag: tag } });
+      : HttpResponse.json(response, { headers: { ETag: tag } });
   }));
   return () => expect(requests).toEqual([{ validator: null, status: 200 }, { validator: tag, status: 304 }]);
 }

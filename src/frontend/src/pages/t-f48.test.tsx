@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
@@ -61,7 +62,7 @@ it('TerminalQuote 可空字段仍为必填键，价格与时点保持非空', ()
 it.each([null, '0', '24000'])('GET /terminal：成交额 %s 与空涨跌幅经真实页面显示', async (amount) => {
   const row = { ...TERMINAL_NULL_QUOTE_EXAMPLE, suggestion: null, quote: { ...TERMINAL_NULL_QUOTE_EXAMPLE.quote!, amount } };
   const response: TerminalResponse = {
-    account_id: null, account: null, rows: [row], truncated: false, unread_notifications: 0,
+    account_id: null, account: null, ...aggregateFixtureAsOf([row]), rows: [row], truncated: false, unread_notifications: 0,
     server_time: '2026-11-02T15:00:00+08:00', trade_date: '2026-11-02', session: 'closed',
   };
   server.use(http.get('/api/v1/terminal', () => HttpResponse.json(response)));
@@ -91,11 +92,11 @@ it('ChartPanel：amount=null 显示成交额 —，保留价格，涨跌幅不�
 it.each(['amount', 'chg'])('GET /terminal：%s 排序时 null 与零值不同，升降序均正确', async (column) => {
   // 零值放在 null 前；若把 null 转成 0，稳定排序会保留错误顺序。
   const rows = ['0', null, '24000', '-1'].map((value, i) => ({
-    ...TERMINAL_NULL_QUOTE_EXAMPLE, security_code: `00000${i}.SZ`, suggestion: null,
+    ...TERMINAL_NULL_QUOTE_EXAMPLE, security_code: `99999${i + 1}.SH`, suggestion: null,
     quote: { ...TERMINAL_NULL_QUOTE_EXAMPLE.quote!, amount: value, change_pct: value },
   }));
   const response: TerminalResponse = {
-    account_id: null, account: null, rows, truncated: false, unread_notifications: 0,
+    account_id: null, account: null, ...aggregateFixtureAsOf(rows), rows, truncated: false, unread_notifications: 0,
     server_time: '2026-11-02T15:00:00+08:00', trade_date: '2026-11-02', session: 'closed',
   };
   server.use(http.get('/api/v1/terminal', () => HttpResponse.json(response)));
@@ -113,11 +114,12 @@ it.each(['amount', 'chg'])('GET /terminal：%s 排序时 null 与零值不同，
 });
 
 it('TodayPage：空涨跌幅显示 —，不出现 —% 或 NaN', async () => {
-  const etf = { ...TERMINAL_NULL_QUOTE_EXAMPLE, security_code: '510300.SH', name: '合成 ETF',
+  const etf = { ...TERMINAL_NULL_QUOTE_EXAMPLE, security_code: '999995.SH', name: '合成 ETF',
     quote: { ...TERMINAL_NULL_QUOTE_EXAMPLE.quote!, price: '4.123' } };
   server.use(http.get('/api/v1/today', () => HttpResponse.json({
     account_id: null, server_time: '2026-11-02T15:00:00+08:00', trade_date: '2026-11-02', session: 'closed',
     market: { regime: null, regime_position_range: null, data_status: 'unavailable' },
+    ...aggregateFixtureAsOf([etf]),
     focus: { items: [etf], more: false },
     ...Object.fromEntries(['pending_plan_drafts', 'released_reasons', 'risk_flags', 'invalidations_today', 'alerts', 'plan_triggers', 'data_gaps'].map((key) => [key, { items: [], more: false }])),
     daily_report: { date: '2026-11-02', status: 'not_yet' },

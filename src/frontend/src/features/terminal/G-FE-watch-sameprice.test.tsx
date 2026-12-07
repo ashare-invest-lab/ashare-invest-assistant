@@ -1,3 +1,4 @@
+import { aggregateFixtureAsOf } from '../../test/aggregateFixtureAsOf';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getGridApi, type GridApi } from 'ag-grid-community';
@@ -13,7 +14,7 @@ import { server } from '../../mocks/server';
 import { WatchTable } from './WatchTable';
 
 const key = qk.terminal('all');
-const code = 'SYN-A';
+const code = '999991.SH';
 const close = '2026-10-30T15:00:00+08:00';
 const monday = '2026-11-02T10:31:00+08:00';
 const threshold = 30;
@@ -34,7 +35,7 @@ function formalRow(t: string): TerminalRow {
 }
 
 function snapshot(rows: TerminalRow[], server_time = monday, session: TerminalResponse['session'] = 'morning', trade_date = server_time.slice(0, 10)): TerminalResponse {
-  return { rows, server_time, session, trade_date, stale_threshold_s: threshold, account: null, account_id: null, truncated: false, unread_notifications: 0 };
+  return { ...aggregateFixtureAsOf(rows), rows, server_time, session, trade_date, stale_threshold_s: threshold, account: null, account_id: null, truncated: false, unread_notifications: 0 };
 }
 
 function LiveWatch() {
@@ -88,7 +89,7 @@ async function openWatch(initial: TerminalResponse, revalidatedAt?: string) {
   };
   const heartbeat = (at: string) => applyStreamEvent(client, { id: null, type: 'heartbeat', data: { at } }, Date.parse(at));
   const read = async (next?: TerminalResponse) => {
-    if (next) response = next;
+    if (next) response = { ...next, ...aggregateFixtureAsOf(next.rows) };
     await client.refetchQueries({ queryKey: key }, { throwOnError: true });
   };
   const expectCell = async (id: string, expected: Partial<TerminalRow>, label: string) => {
@@ -137,7 +138,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
   });
 
   it('空报价保留空值，ETF 同价保留三位小数，零价仍可排序', async () => {
-    const etf = 'SYN-ETF';
+    const etf = '999992.SH';
     const watch = await openWatch(snapshot([
       row(monday, { quote: null, data_status: 'unavailable' }),
       row(monday, { security_code: etf, security_type: 'etf', quote: { ...row(monday).quote!, price: '1.20' } }),
@@ -164,10 +165,10 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
   it('周五心跳让周四的同价同 t 报价分别补出原收盘日和原盘中时点', async () => {
     const thursdayClose = '2026-10-29T15:00:00+08:00';
     const thursdayIntraday = '2026-10-29T14:59:45+08:00';
-    const rows = [formalRow(thursdayClose), row(thursdayIntraday, { security_code: 'SYN-B' })];
+    const rows = [formalRow(thursdayClose), row(thursdayIntraday, { security_code: '999992.SH' })];
     const watch = await openWatch(snapshot(rows, '2026-10-29T18:00:00+08:00', 'closed'));
     await watch.expectCell(code, { quote: rows[0].quote, data_status: 'fresh' }, '12.34收盘·2026-10-29');
-    await watch.expectCell('SYN-B', { quote: rows[1].quote, data_status: 'fresh' }, '12.34');
+    await watch.expectCell('999992.SH', { quote: rows[1].quote, data_status: 'fresh' }, '12.34');
 
     for (const at of ['2026-10-30T10:31:00+08:00', '2026-10-31T00:00:05+08:00']) {
       act(() => watch.heartbeat(at));
@@ -177,7 +178,7 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
       expect(quoteCloseTagText('fresh', thursdayClose, freshness)).toBe('收盘价·10-29');
       expect(quoteCloseTagText('fresh', thursdayIntraday, freshness)).toBeNull();
       await watch.expectCell(code, { quote: rows[0].quote, data_status: 'stale' }, staleCell('12.34', '收盘价·10-29'));
-      await watch.expectCell('SYN-B', { quote: rows[1].quote, data_status: 'stale' }, staleCell('12.34', '2026-10-29', '14:59:45'));
+      await watch.expectCell('999992.SH', { quote: rows[1].quote, data_status: 'stale' }, staleCell('12.34', '2026-10-29', '14:59:45'));
     }
   });
 
@@ -224,15 +225,15 @@ describe('G-FE-watch-sameprice 真实现价单元格', () => {
   it('仅快照时钟推进时按新列定义判断精确收盘、前后相邻时点和未来时点', async () => {
     const rows = [
       formalRow(close),
-      row('2026-10-30T14:59:59+08:00', { security_code: 'SYN-B' }),
-      row('2026-10-30T15:00:01+08:00', { security_code: 'SYN-C' }),
-      row('2026-10-30T16:00:00+08:00', { security_code: 'SYN-D' }),
-      row('2026-11-02T15:00:00+08:00', { security_code: 'SYN-E', data_status: 'stale' }),
+      row('2026-10-30T14:59:59+08:00', { security_code: '999992.SH' }),
+      row('2026-10-30T15:00:01+08:00', { security_code: '999993.SH' }),
+      row('2026-10-30T16:00:00+08:00', { security_code: '999994.SH' }),
+      row('2026-11-02T15:00:00+08:00', { security_code: '999995.SH', data_status: 'stale' }),
     ];
     const initial = snapshot(rows, '2026-10-30T14:59:58+08:00', 'afternoon');
     const watch = await openWatch(initial);
     for (const item of rows.slice(0, 4)) await watch.expectCell(item.security_code, { quote: item.quote, data_status: 'fresh' }, '12.34');
-    await watch.expectCell('SYN-E', { quote: rows[4].quote, data_status: 'stale' }, staleCell('12.34', '2026-11-02', '15:00'));
+    await watch.expectCell('999995.SH', { quote: rows[4].quote, data_status: 'stale' }, staleCell('12.34', '2026-11-02', '15:00'));
 
     const next = { ...initial, server_time: '2026-10-30T15:01:00+08:00' };
     await act(() => watch.read(next));

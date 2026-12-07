@@ -1,4 +1,5 @@
 /** T-F08（契约 v0.2.7 §7.3 及“/today 补充”）：今日关注 /today */
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
@@ -83,6 +84,7 @@ const FULL: TodayResponse = {
   account_id: null,
   server_time: '2026-11-02T15:20:00+08:00', trade_date: '2026-11-02', session: 'closed',
   market: { regime: 'range', regime_position_range: { min_pct: '40', max_pct: '60' }, data_status: 'fresh' },
+  ...aggregateFixtureAsOf([row]),
   focus: { items: [row], more: true },
   pending_plan_drafts: { items: [{ id: uid(901), security_code: row.security_code, name: row.name, action: 'reduce', valid_until: '2026-11-03T15:00:00+08:00', status: 'stale' }], more: true },
   released_reasons: { items: [{ reason_id: uid(902), signal_id: uid(903), code: 'T1_NOT_SELLABLE', security_code: row.security_code, name: row.name, released_at: '2026-11-02T09:30:00+08:00' }], more: true },
@@ -135,6 +137,7 @@ describe('T-F08 今日关注', () => {
     }
     server.use(http.get('/api/v1/today', () => HttpResponse.json({
       ...FULL, server_time: '2026-11-02T18:38:45+08:00', stale_threshold_s: 30,
+      ...aggregateFixtureAsOf([{ data_as_of: t }]),
       focus: { items: [{ ...row, security_code: '999991.SH', quote, data_status: status, data_as_of: t }], more: false },
     } satisfies TodayResponse)));
     await renderTestRoute('/today');
