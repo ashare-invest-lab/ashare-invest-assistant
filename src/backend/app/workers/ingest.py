@@ -40,6 +40,13 @@ from app.workers.runner import run
 INSTANCE_ID = f"{socket.gethostname()}:{os.getpid()}"
 _last_realtime_quotes_tick: float | None = None
 HISTORY_START_SLACK_S = 11
+
+
+def _denied_tick_reason(exc: Exception) -> str:
+    from app.ingest.egress import EGRESS_DENIED_CODES, EgressDenied
+    if isinstance(exc, EgressDenied) and exc.code in EGRESS_DENIED_CODES:
+        return f" reason={exc.code}"
+    return ""
 _REALTIME_STOP_REASONS = frozenset(
     {
         "realtime_json_invalid",
@@ -334,8 +341,10 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         try:
                             tick_minutes(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                         except Exception as exc:  # noqa: BLE001 - keep other routine work alive
-                            logging.warning("personal close minute tick failed: %s",
-                                            type(exc).__name__)
+                            logging.warning(
+                                "personal close minute tick failed: %s%s",
+                                type(exc).__name__, _denied_tick_reason(exc),
+                            )
                 run_daily_bars(shared_engine)
                 if maintenance and core is not None:
                     from app.ingest import bj_market_close
@@ -369,7 +378,10 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                             redis_client=client,
                         )
                     except Exception as exc:  # noqa: BLE001 - unrelated maintenance must continue.
-                        logging.warning("listed close minute tick failed: %s", type(exc).__name__)
+                        logging.warning(
+                            "listed close minute tick failed: %s%s",
+                            type(exc).__name__, _denied_tick_reason(exc),
+                        )
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:
