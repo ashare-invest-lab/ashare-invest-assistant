@@ -753,6 +753,8 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
     heartbeats = []
     alive = []
     day_close_events = []
+    final_claims = []
+    final_claim_key = f"p2n06:sse:{owner}:daily-close-fresh:{DAY}"
     rds = redis.Redis.from_url(redis_url)
 
     def clock():
@@ -866,6 +868,7 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
 
     original_tick = consumer.tick
     original_publish = consumer.publish
+    original_set = redis.Redis.set
 
     def isolated_tick(engine, **kwargs):
         return original_tick(
@@ -874,8 +877,14 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
         )
 
     def publish(*args):
-        day_close_events.append(args[3]["data_status"])
+        data = args[3]
+        day_close_events.append((data["data_status"], data["data_as_of"]))
         return original_publish(*args)
+
+    def observe_set(client: redis.Redis, name: str, *args: object, **kwargs: object) -> object:
+        if name == final_claim_key:
+            final_claims.append(name)
+        return original_set(client, name, *args, **kwargs)
 
     monkeypatch.setattr(worker, "heartbeat_payload", heartbeat)
     monkeypatch.setattr(Path, "write_text", write)
@@ -883,6 +892,8 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
     monkeypatch.setattr(realtime_collect, "_open_clock", session)
     monkeypatch.setattr(consumer, "tick", isolated_tick)
     monkeypatch.setattr(consumer, "publish", publish)
+    if not realtime_case:
+        monkeypatch.setattr(redis.Redis, "set", observe_set)
 
     def drive(end):
         nonlocal until
@@ -908,7 +919,9 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
                 print(f"{scenario}: close lag={first - close_offset_s}s, "
                       f"bound={single_page_s + poll_s}s")
                 assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
-                assert day_close_events == ["fresh"]
+                assert (day_close_events, final_claims) == (
+                    [("partial", f"{DAY}T17:00:07+08:00")], [],
+                )
             assert heartbeat_gap < 45 and alive_gap < 45
             assert outboxes[0].status == "pending" and len(history["plan"]) == 500
             assert 1 < history["reserved"] == history["settled"] == history["inserted"] < 500
@@ -937,7 +950,9 @@ def test_worker_yields_committed_history_to_due_work(world, redis_url, monkeypat
         else:
             first = min(offset for day, offset, _ in requests if day == DAY)
             assert close_offset_s <= first <= close_offset_s + single_page_s + poll_s
-            assert day_close_events == ["fresh"]
+            assert (day_close_events, final_claims) == (
+                [("partial", f"{DAY}T17:00:05+08:00")], [],
+            )
             close_gaps = [max((b - a for a, b in pairwise(timeline)), default=0)
                           for timeline in (heartbeats, alive)]
             assert max(close_gaps) < 45
