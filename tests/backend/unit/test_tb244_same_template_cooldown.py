@@ -20,6 +20,14 @@ from app.signals.models import MarketFacts, SignalInput
 from app.workers import assembly
 from sqlalchemy.sql.selectable import Select
 
+from tests.backend.restriction_fakes import (
+    CandidateWriteConnection,
+    EmptyDrafts,
+    QueryResult,
+    Row,
+    scope_keys,
+)
+
 USER = uuid.UUID("00000000-0000-4000-8000-000000000244")
 VERSION = uuid.UUID("00000000-0000-4000-8000-000000000245")
 BASE = dt.datetime(2026, 11, 2, 10, tzinfo=dt.timezone.utc)
@@ -204,11 +212,16 @@ def test_no_source_gap_is_in_snapshot_projection_once() -> None:
     assert block["gaps"] == [gap]
     assert service.add_same_template_gap(prepared, gap).gaps == prepared.gaps
 
+    prepare = inspect.getsource(assembly.prepare_conclusion)
+    assert prepare.index("add_same_template_gap") < prepare.index("signal_items(signal, facts)")
     source = inspect.getsource(assembly.conclusion)
-    assert source.index("add_same_template_gap") < source.index("persist(conn, owner")
+    assert source.index("prepare_conclusion(") < source.index("prepared.write(conn, owner")
+    assert "persist(conn, owner, row.signal.snapshot_id, self.items" in inspect.getsource(assembly.PreparedConclusion.write)
 
 
-class _ScheduleConnection:
+class _ScheduleConnection(EmptyDrafts):
+    invalidated = False
+
     def __init__(self, reason: Any, signal: Any) -> None:
         self.reason = reason
         self.signal = signal
@@ -216,21 +229,29 @@ class _ScheduleConnection:
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> _Result:
         self.statements.append(statement)
-        sql = str(statement)
+        keys = scope_keys(statement, owner=USER, signals=[self.signal], reasons=[self.reason])
+        if keys is not None:
+            return _Result(keys)
         if isinstance(statement, Select):
+            sql = str(statement)
+            if "UNION ALL" in sql:
+                return _Result([self.reason] if self.reason.status == "active" else [])
+            if tuple(statement.selected_columns.keys()) == ("signal_id",):
+                return _Result([SimpleNamespace(signal_id=self.reason.signal_id)])
             if "candidate_signals" in sql:
                 return _Result([self.signal])
-            if "non_executable_reasons" in sql and statement._for_update_arg is None:
-                return _Result([SimpleNamespace(signal_id=self.signal.id)])
             if "non_executable_reasons" in sql:
                 return _Result([self.reason])
-            return _Result([])
+            raise AssertionError(f"unexpected synthetic SQL: {statement}")
+        if getattr(statement, "is_update", False) and statement.table.name == "non_executable_reasons":
+            self.reason.status = statement.compile().params["status"]
         return _Result([])
 
 
 def test_schedule_release_locks_candidate_before_reason() -> None:
-    signal = SimpleNamespace(id=uuid.uuid4(), user_id=USER, state="blocked")
+    signal = Row(id=uuid.uuid4(), created_at=BASE, user_id=USER, state="blocked")
     reason = SimpleNamespace(
+        status="active",
         id=uuid.uuid4(),
         signal_id=signal.id,
         user_id=USER,
@@ -251,6 +272,10 @@ def test_schedule_release_locks_candidate_before_reason() -> None:
     ]
     assert "candidate_signals" in str(locked[0])
     assert "non_executable_reasons" in str(locked[1])
+    # Discovery locks PKs first. The scheduled release then locks and reads both full rows.
+    assert [stmt.get_final_froms()[0].name for stmt in locked if len(stmt.selected_columns) > 2] == [
+        "candidate_signals", "non_executable_reasons",
+    ]
 
 
 def test_different_template_or_security_has_no_predecessor() -> None:
@@ -270,31 +295,14 @@ def test_reason_is_machine_checkable_and_not_manually_releasable() -> None:
         machine_checkable=True,
         release_condition={"kind": "time", "at": "2099-01-01T15:00:00+08:00", "check_on": ["schedule"]},
     )
-    signal = SimpleNamespace(id=reason.signal_id, state="blocked")
-
-    class _ReleaseConnection:
-        def __init__(self) -> None:
-            self.selects = 0
-
-        def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> _Result:
-            if not isinstance(statement, Select):
-                return _Result([])
-            sql = str(statement)
-            if "candidate_signals" in sql:
-                return _Result([signal])
-            if "non_executable_reasons" in sql:
-                self.selects += 1
-                if "signal_id" in sql and self.selects == 1:
-                    return _Result([SimpleNamespace(signal_id=reason.signal_id)])
-                return _Result([reason])
-            return _Result([])
+    signal = Row(id=reason.signal_id, user_id=USER, state="blocked", created_at=BASE)
 
     class _Engine:
         def begin(self) -> Any:
-            connection = _ReleaseConnection()
+            connection = _ScheduleConnection(reason, signal)
 
             class _Context:
-                def __enter__(self) -> _ReleaseConnection:
+                def __enter__(self) -> _ScheduleConnection:
                     return connection
 
                 def __exit__(self, *_args: object) -> None:
@@ -365,7 +373,7 @@ def test_write_candidate_persists_same_template_reason(monkeypatch: Any) -> None
             "gaps": [],
         }
     )
-    instance = SimpleNamespace(
+    instance = Row(
         id=instance_id,
         user_id=USER,
         status="active",
@@ -393,23 +401,22 @@ def test_write_candidate_persists_same_template_reason(monkeypatch: Any) -> None
         items=service.snapshot_items(content, MarketFacts(price=12.5)),
     )
     responses = [
-        _WriteResult(scalar="approved"),
-        _WriteResult(),
-        _WriteResult([instance]),
-        _WriteResult([version]),
-        _WriteResult(scalar=USER),
-        _WriteResult(scalar="user"),
-        _WriteResult([SimpleNamespace(id=account_id)]),
-        _WriteResult([snapshot]),
-        _WriteResult([uuid.uuid4()]),
-        _WriteResult(scalar=None),
-        _WriteResult([SimpleNamespace(type="stock", board="main", risk_flag=None)]),
-        _WriteResult(),
-        _WriteResult(),
-        _WriteResult(),
-        _WriteResult(),
+        QueryResult(scalar="approved"),
+        QueryResult([instance]),
+        QueryResult([version]),
+        QueryResult(scalar=USER),
+        QueryResult(scalar="user"),
+        QueryResult([SimpleNamespace(id=account_id)]),
+        QueryResult([snapshot]),
+        QueryResult([uuid.uuid4()]),
+        QueryResult(scalar=None),
+        QueryResult([SimpleNamespace(type="stock", board="main", risk_flag=None)]),
+        QueryResult(),
+        QueryResult(),
+        QueryResult(),
+        QueryResult(),
     ]
-    connection = _WriteConnection(responses)
+    connection = CandidateWriteConnection(instance, version, content, [], responses)
     captured: list[str] = []
     cooldown_days: list[int] = []
     monkeypatch.setattr(service, "run_with_master_guard", lambda _conn, **kwargs: (None, kwargs["operation"](_conn)))
@@ -453,40 +460,3 @@ def test_write_candidate_persists_same_template_reason(monkeypatch: Any) -> None
     assert result["diagnostic"] == "blocked"
     assert "SAME_TEMPLATE_COOLDOWN" in captured
     assert cooldown_days == [5]
-
-
-class _WriteResult:
-    def __init__(self, rows: list[Any] | None = None, scalar: Any = None) -> None:
-        self.rows, self.scalar = rows or [], scalar
-
-    def all(self) -> list[Any]:
-        return self.rows
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def one(self) -> Any:
-        return self.rows[0]
-
-    def one_or_none(self) -> Any | None:
-        return self.rows[0] if self.rows else None
-
-    def first(self) -> Any | None:
-        return self.rows[0] if self.rows else None
-
-    def scalar_one(self) -> Any:
-        return self.scalar
-
-    def scalar_one_or_none(self) -> Any | None:
-        return self.scalar
-
-    def scalars(self) -> _WriteResult:
-        return self
-
-
-class _WriteConnection:
-    def __init__(self, responses: list[_WriteResult]) -> None:
-        self.responses = responses
-
-    def execute(self, _statement: Any, *_args: Any, **_kwargs: Any) -> _WriteResult:
-        return self.responses.pop(0) if self.responses else _WriteResult()

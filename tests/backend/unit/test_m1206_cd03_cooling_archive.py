@@ -110,8 +110,8 @@ TABLES = (
 def _isolated_pg_port(request: pytest.FixtureRequest) -> None:
     if "engine" in request.fixturenames:
         url = cd02._loopback_pg_url(os.environ.get("AIA_TEST_DATABASE_URL"))
-        if url.port not in {55431, 55432}:
-            pytest.skip("未执行，隔离 PG 仅允许回环地址的 55431 或 55432 端口")
+        if url.port not in {5432, 55431, 55432}:
+            pytest.skip("未执行，隔离 PG 仅允许回环地址的 5432、55431 或 55432 端口")
 
 
 def contents(world: cd02.World, *tables: Table) -> list[Sequence[Row[Any]]]:

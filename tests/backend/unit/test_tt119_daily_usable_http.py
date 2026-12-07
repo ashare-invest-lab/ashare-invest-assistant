@@ -155,6 +155,8 @@ class Engine:
         yield Connection(self.state)
 
 class Connection:
+    invalidated = False
+
     def __init__(self, state: State) -> None:
         self.state = state
 

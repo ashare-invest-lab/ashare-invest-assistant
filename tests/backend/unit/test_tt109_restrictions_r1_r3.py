@@ -23,6 +23,8 @@ from app.common.pagination import PageParams
 from fastapi import HTTPException, Response
 from pydantic import ValidationError
 
+from tests.backend.restriction_fakes import EmptyDrafts, Row, scope_keys
+
 pytestmark = pytest.mark.unit
 
 OWNER = uuid.UUID("11111111-1111-4111-8111-111111111111")
@@ -83,7 +85,7 @@ DELETE_ENDPOINT = _route(RESTRICTIONS, "/restrictions/{restriction_id}", "DELETE
 
 
 @dataclass
-class RestrictionRow:
+class RestrictionRow(Row):
     id: uuid.UUID
     user_id: uuid.UUID
     kind: str
@@ -99,6 +101,9 @@ class Result:
     def __init__(self, rows: list[Any] | None = None, scalar: Any = None):
         self.rows = rows or []
         self.scalar = scalar
+
+    def __iter__(self):
+        return iter(self.rows)
 
     def all(self) -> list[Any]:
         return list(self.rows)
@@ -163,8 +168,10 @@ def _as_uuid(value: Any) -> uuid.UUID | None:
         return None
 
 
-class MemoryConnection:
+class MemoryConnection(EmptyDrafts):
     """最小 SQLAlchemy Connection 替身，记录语句并维护虚构限制行。"""
+
+    invalidated = False
 
     def __init__(
         self,
@@ -179,6 +186,9 @@ class MemoryConnection:
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
         self.statements.append(statement)
+        keys = scope_keys(statement, owner=OWNER, restrictions=self.rows, signals=self.signals, reasons=self.reasons)
+        if keys is not None:
+            return Result(keys)
         text = str(statement).lower()
         params = _params(statement)
         row_ids: set[uuid.UUID] = set()
@@ -436,13 +446,6 @@ def _parse_aware_datetime(value: Any) -> dt.datetime:
         "返回值必须带时区"
     )
     return parsed
-
-
-def _recheck_is_stubbed() -> bool:
-    if DELETE_ENDPOINT is None:
-        return True
-    source = inspect.getsource(DELETE_ENDPOINT)
-    return "released_reason_ids=[]" in source and "remaining_reason_ids=[]" in source
 
 
 def test_r1_list_is_owner_scoped_and_excludes_removed() -> None:
@@ -704,7 +707,7 @@ def test_r3_multiple_restrictions_release_only_after_last_one() -> None:
     endpoint = _endpoint("/restrictions/{restriction_id}", "DELETE", "R3 删除重查")
     reason_id = uuid.UUID("77777777-7777-4777-8777-777777777777")
     signal_id = uuid.UUID("88888888-8888-4888-8888-888888888888")
-    reason = SimpleNamespace(
+    reason = Row(
         id=reason_id,
         signal_id=signal_id,
         user_id=OWNER,
@@ -726,8 +729,6 @@ def test_r3_multiple_restrictions_release_only_after_last_one() -> None:
     assert leftover.removed_at is None
     assert list(_get(_recheck(first), "released_reason_ids")) == []
     assert "已解除" not in str(first)
-    if _recheck_is_stubbed():
-        pytest.xfail("T-B200 未实现：R3 重查仍为占位，未按同目标剩余限制计算 released/remaining_reason_ids")
     assert list(_get(_recheck(first), "remaining_reason_ids")) == [reason_id]
     second = _invoke(endpoint, engine, restriction_id=RID_2)
     assert list(_get(_recheck(second), "released_reason_ids")) == [reason_id]
