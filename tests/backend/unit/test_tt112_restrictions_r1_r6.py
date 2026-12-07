@@ -10,13 +10,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from pydantic import ValidationError
-from sqlalchemy.sql.dml import Insert, Update
-
 from app.api.v1 import restrictions
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams
 from app.schemas.enums import RestrictionKind
+from pydantic import ValidationError
+from sqlalchemy.sql.dml import Insert, Update
+
+from tests.backend.restriction_fakes import Row, scope_keys
 
 USER = uuid.UUID("00000000-0000-4000-8000-000000000001")
 OTHER = uuid.UUID("00000000-0000-4000-8000-000000000002")
@@ -109,7 +110,7 @@ def row(
     created_at: dt.datetime = NOW - dt.timedelta(hours=1),
     removed_at: dt.datetime | None = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    return Row(
         id=identifier or uuid.uuid4(),
         user_id=owner,
         kind=kind,
@@ -147,6 +148,8 @@ def body(
 
 
 class RestrictionConnection:
+    invalidated = False
+
     def __init__(
         self,
         rows: list[Any] | None = None,
@@ -165,6 +168,9 @@ class RestrictionConnection:
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
         self.statements.append(statement)
+        keys = scope_keys(statement, owner=USER, restrictions=self.rows)
+        if keys is not None:
+            return Result(keys)
         if isinstance(statement, Insert):
             params = statement.compile().params
             if "user_id" in params and "target_id" in params:

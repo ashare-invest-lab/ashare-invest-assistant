@@ -660,7 +660,8 @@ def test_analyze_test_env_off_keeps_tb70_path(b_db: SimpleNamespace, monkeypatch
             monkeypatch.setattr(daily, "daily_bars_ready", ready)
     with b_db.engine.begin() as conn:
         out = _analyze(conn, b_db, source="off")
-    assert calls == {"iso": 1, "build": 0, "ready": 0}
+    # analyze 在预锁前发现输入，预锁后复核，同一实例两次进入 TB70 隔离检查。
+    assert calls == {"iso": 2, "build": 0, "ready": 0}
     # 改动前：tt71_ 库无 VERSION 快照 → owned_source_or_card_missing（现状 daily.py tb70 分支）。
     assert "owned_source_or_card_missing" in out["issues"]
     assert "daily_bars_not_ready" not in out["issues"]

@@ -10,63 +10,23 @@ from typing import Any
 
 from app.signals import service
 from app.signals.models import MarketFacts, SignalInput
-from sqlalchemy.sql.elements import TextClause
-from sqlalchemy.sql.selectable import Select
+
+from tests.backend.restriction_fakes import (
+    CandidateWriteConnection,
+    QueryResult,
+    RecheckConnection,
+    Row,
+)
 
 USER_ID = uuid.UUID("00000000-0000-4000-8000-000000000001")
 INSTANCE_ID = uuid.UUID("00000000-0000-4000-8000-000000000103")
 BASE = dt.datetime(2026, 11, 21, 12, tzinfo=dt.UTC)
 
 
-class _Result:
-    def __init__(self, rows: list[Any]) -> None:
-        self.rows = rows
-
-    def all(self) -> list[Any]:
-        return self.rows
-
-    def first(self) -> Any | None:
-        return self.rows[0] if self.rows else None
-
-    def one_or_none(self) -> Any | None:
-        assert len(self.rows) <= 1
-        return self.rows[0] if self.rows else None
-
-
-class _RecheckConnection:
-    def __init__(self, *, candidate: Any, remaining: list[Any], strategy_rows: list[Any] | None = None,
-                 signal: Any | None = None, active_reason: Any | None = None) -> None:
-        self.candidate, self.remaining = candidate, remaining
-        self.strategy_rows, self.signal = strategy_rows or [], signal
-        self.active_reason, self.select_number = active_reason, 0
-        self.statements: list[Any] = []
-
-    def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> _Result:
-        self.statements.append(statement)
-        if isinstance(statement, TextClause) or not isinstance(statement, Select):
-            return _Result([])
-        self.select_number += 1
-        n = self.select_number
-        if n == 1:
-            return _Result([self.candidate])
-        if n == 2:
-            return _Result([_reason(self.candidate)])
-        if self.candidate.strategy_version_id is not None and n == 3:
-            return _Result(self.strategy_rows)
-        remaining_number = 4 if self.candidate.strategy_version_id is not None else 3
-        if n == remaining_number:
-            return _Result(self.remaining)
-        if n == remaining_number + 1:
-            return _Result([self.signal] if self.signal is not None else [])
-        if n == remaining_number + 2:
-            return _Result([self.active_reason] if self.active_reason is not None else [])
-        return _Result([])
-
-
 def _restriction(*, target_type: str = "security", target_id: str = "600000.SH",
                  created_at: dt.datetime = BASE - dt.timedelta(hours=2),
                  until: dt.datetime | None = None, kind: str = "blocklist") -> Any:
-    return SimpleNamespace(id=uuid.uuid4(), user_id=USER_ID, kind=kind, target_type=target_type,
+    return Row(id=uuid.uuid4(), user_id=USER_ID, kind=kind, target_type=target_type,
                            target_id=target_id, created_at=created_at, until=until, removed_at=None)
 
 
@@ -77,20 +37,12 @@ def _candidate(*, candidate_at: dt.datetime = BASE, instance_id: uuid.UUID | Non
                            created_at=candidate_at)
 
 
-def _reason(candidate: Any) -> Any:
-    return SimpleNamespace(id=uuid.uuid4(), signal_id=candidate.id)
-
-
-def _signal(candidate: Any, *, state: str = "blocked") -> Any:
-    return SimpleNamespace(id=candidate.id, user_id=USER_ID, state=state, created_at=candidate.created_at)
-
-
 def _run(restriction: Any, *, candidate: Any, remaining: list[Any],
-         at: dt.datetime = BASE + dt.timedelta(hours=2), strategy_rows: list[Any] | None = None,
-         signal: Any | None = None, active_reason: Any | None = None) -> tuple[list[uuid.UUID], list[uuid.UUID], list[dict[str, Any]]]:
-    connection = _RecheckConnection(candidate=candidate, remaining=remaining, strategy_rows=strategy_rows,
-                                    signal=signal if signal is not None else _signal(candidate),
-                                    active_reason=active_reason)
+         at: dt.datetime = BASE + dt.timedelta(hours=2)) -> tuple[list[uuid.UUID], list[uuid.UUID], list[dict[str, Any]]]:
+    candidate.state = "blocked"
+    reason = Row(id=uuid.uuid4(), signal_id=candidate.id, user_id=USER_ID,
+                 code="BLOCKLISTED", status="active")
+    connection = RecheckConnection(USER_ID, [restriction, *remaining], [candidate], [reason])
     return service.recheck_restriction(connection, user_id=USER_ID, restriction=restriction, at=at)
 
 
@@ -131,45 +83,6 @@ def test_recheck_unknown_target_type_returns_gap_without_query() -> None:
     assert gaps[0]["reason"] == "no_source"
 
 
-class _WriteResult:
-    def __init__(self, rows: list[Any] | None = None, scalar: Any = None) -> None:
-        self.rows, self.scalar = rows or [], scalar
-
-    def all(self) -> list[Any]:
-        return self.rows
-
-    def __iter__(self):
-        return iter(self.rows)
-
-    def one(self) -> Any:
-        assert self.rows
-        return self.rows[0]
-
-    def one_or_none(self) -> Any | None:
-        assert len(self.rows) <= 1
-        return self.rows[0] if self.rows else None
-
-    def first(self) -> Any | None:
-        return self.rows[0] if self.rows else None
-
-    def scalar_one(self) -> Any:
-        return self.scalar
-
-    def scalar_one_or_none(self) -> Any:
-        return self.scalar
-
-    def scalars(self) -> _WriteResult:
-        return self
-
-
-class _WriteConnection:
-    def __init__(self, responses: list[_WriteResult]) -> None:
-        self.responses = list(responses)
-
-    def execute(self, _statement: Any, *_args: Any, **_kwargs: Any) -> _WriteResult:
-        return self.responses.pop(0) if self.responses else _WriteResult()
-
-
 def _write_content(snapshot_id: uuid.UUID) -> tuple[SignalInput, MarketFacts]:
     at = BASE
     evidence_id = "synthetic-evidence"
@@ -200,9 +113,11 @@ def test_write_candidate_applies_restriction_interval_at_candidate_time(monkeypa
     snapshot_id, account_id, instance_id, version_id, strategy_id = (uuid.uuid4() for _ in range(5))
     content, facts = _write_content(snapshot_id)
     expired, active = _restriction(until=BASE - dt.timedelta(minutes=1)), _restriction(until=None)
-    instance = SimpleNamespace(id=instance_id, user_id=USER_ID, status="active",
-                               derived_strategy_version_id=None, strategy_version_id=version_id,
-                               scope="account", security_code=None, account_id=account_id, horizon="short")
+    instance = Row(
+        id=instance_id, user_id=USER_ID, status="active",
+        derived_strategy_version_id=None, strategy_version_id=version_id,
+        scope="account", security_code=None, account_id=account_id, horizon="short",
+    )
     version = SimpleNamespace(id=version_id, strategy_id=strategy_id, lifecycle="published",
                               config={"universe": {"pool": "持仓 ∪ 自选", "security_types": ["stock"],
                                                    "boards": {"main": True}},
@@ -216,12 +131,12 @@ def test_write_candidate_applies_restriction_interval_at_candidate_time(monkeypa
     portfolio = SimpleNamespace(positions={}, cash=Decimal(10000))
     master, segment = SimpleNamespace(type="stock", board="main", risk_flag=None), SimpleNamespace()
     market_rules = SimpleNamespace(segment_for=lambda _day: segment)
-    responses = [_WriteResult(scalar="approved"), _WriteResult(), _WriteResult([instance]),
-                 _WriteResult([version]), _WriteResult(scalar=USER_ID), _WriteResult(scalar="user"),
-                 _WriteResult([account]), _WriteResult([snapshot]), _WriteResult([uuid.uuid4()]),
-                 _WriteResult(scalar=None), _WriteResult([master]), _WriteResult(),
-                 _WriteResult([expired, active]), _WriteResult(), _WriteResult()]
-    connection = _WriteConnection(responses)
+    responses = [QueryResult(scalar="approved"), QueryResult([instance]),
+                 QueryResult([version]), QueryResult(scalar=USER_ID), QueryResult(scalar="user"),
+                 QueryResult([account]), QueryResult([snapshot]), QueryResult([uuid.uuid4()]),
+                 QueryResult(scalar=None), QueryResult([master]), QueryResult(),
+                 QueryResult([expired, active]), QueryResult(), QueryResult()]
+    connection = CandidateWriteConnection(instance, version, content, [expired, active], responses)
     monkeypatch.setattr(service, "run_with_master_guard",
                         lambda _conn, **kwargs: (None, kwargs["operation"](_conn)))
     monkeypatch.setattr("app.strategy.runtime.runnable", lambda _lifecycle, _role: True)

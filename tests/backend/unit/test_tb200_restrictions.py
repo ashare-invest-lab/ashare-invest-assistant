@@ -16,7 +16,11 @@ from app.common.pagination import PageParams
 from app.schemas.enums import RestrictionKind
 from app.signals import service
 from sqlalchemy.sql.dml import Delete, Insert, Update
+from sqlalchemy.sql.elements import TextClause
 from sqlalchemy.sql.selectable import Select
+
+from tests.backend.restriction_fakes import RecheckConnection as RestrictionRecheck
+from tests.backend.restriction_fakes import Row, scope_keys
 
 USER_ID = uuid.UUID("00000000-0000-4000-8000-000000000001")
 NOW = dt.datetime(2026, 11, 21, 12, tzinfo=dt.UTC)
@@ -30,7 +34,7 @@ def row(
     until: dt.datetime | None = None,
     removed_at: dt.datetime | None = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
+    return Row(
         id=identifier or uuid.uuid4(),
         user_id=owner,
         kind=kind,
@@ -46,6 +50,9 @@ def row(
 class Result:
     def __init__(self, rows: list[Any]) -> None:
         self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
 
     def all(self) -> list[Any]:
         return self.rows
@@ -63,6 +70,8 @@ class Result:
 
 
 class Connection:
+    invalidated = False
+
     def __init__(self, rows: list[Any]) -> None:
         self.rows = rows
         self.names = [SimpleNamespace(name="Synthetic target")]
@@ -70,6 +79,11 @@ class Connection:
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
         self.statements.append(statement)
+        keys = scope_keys(statement, owner=USER_ID, restrictions=self.rows)
+        if keys is not None:
+            return Result(keys)
+        if isinstance(statement, TextClause):
+            return Result([])
         if isinstance(statement, Update):
             self.rows[0].removed_at = statement.compile().params["removed_at"]
             return Result([])
@@ -83,7 +97,7 @@ class Connection:
             return Result([])
         if "user_restrictions" in statement_text:
             return Result(self.rows)
-        return Result([self.names.pop(0)]) if self.names else Result([])
+        return Result(self.names)
 
 
 class Engine:
@@ -99,7 +113,7 @@ class Engine:
         yield self.connection
 
 
-class RecheckConnection(Connection):
+class RecheckConnection(RestrictionRecheck):
     def __init__(
         self,
         restriction: Any,
@@ -107,15 +121,15 @@ class RecheckConnection(Connection):
         remaining_restrictions: list[Any],
         signal: Any,
     ) -> None:
-        super().__init__([restriction])
         reason_rows = [
-            SimpleNamespace(id=item.reason_id, signal_id=item.signal_id)
+            Row(id=item.reason_id, signal_id=item.signal_id, user_id=USER_ID, code="BLOCKLISTED", status="active")
             for item in candidates
         ]
         signal_rows = [
             SimpleNamespace(
                 id=item.signal_row_id,
                 user_id=USER_ID,
+                state=signal.state,
                 instance_id=item.instance_id,
                 security_code=item.security_code,
                 strategy_version_id=item.strategy_version_id,
@@ -124,20 +138,11 @@ class RecheckConnection(Connection):
             for item in candidates
             if item.signal_row_id is not None
         ]
-        self.select_results = [
-            [restriction],
-            signal_rows,
-            reason_rows,
-            remaining_restrictions,
-            [signal],
-            [],
-            [SimpleNamespace(name="Synthetic target")],
-        ]
+        super().__init__(USER_ID, [restriction, *remaining_restrictions], signal_rows, reason_rows)
         self.reason_updates: list[dict[str, Any]] = []
         self.reason_events: list[dict[str, Any]] = []
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
-        self.statements.append(statement)
         if isinstance(statement, Update):
             params = statement.compile().params
             if "removed_at" in params:
@@ -146,15 +151,13 @@ class RecheckConnection(Connection):
                 self.reason_updates.append(params)
             elif params.get("state") == "released":
                 self.signal_state = "released"
-            return Result([])
         if isinstance(statement, Insert):
             params = statement.compile().params
             if params.get("to_status") == "released":
                 self.reason_events.append(params)
-            return Result([])
-        if isinstance(statement, Select):
-            return Result(self.select_results.pop(0))
-        return Result([])
+        if isinstance(statement, Select) and tuple(statement.selected_columns.keys()) == ("name",):
+            return Result([SimpleNamespace(name="Synthetic target")])
+        return super().execute(statement, *_args, **_kwargs)
 
 
 class Redis:
