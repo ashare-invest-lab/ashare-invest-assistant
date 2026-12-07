@@ -383,7 +383,6 @@ def record_settlement(
             1,
             EARLY,
             None,
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-F1"),
             id="future-sent",
         ),
     ],
