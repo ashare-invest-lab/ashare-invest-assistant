@@ -6,7 +6,7 @@ import { BorderOuterOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlin
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef, usePanelRef } from 'react-resizable-panels';
 import { useNavigate } from 'react-router';
 import { useSuggestion, useTerminal } from '../../api/queries';
-import type { TerminalRow, TerminalScope } from '../../api/types';
+import type { CachedTerminalRow, TerminalScope } from '../../api/types';
 import { ErrorBox } from '../../components/common';
 import { SESSION } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
@@ -25,7 +25,7 @@ export function TerminalPage() {
   const queryClient = useQueryClient();
   const sessionUnconfirmed = terminal.isError || terminalSessionNeedsCheck(queryClient, scope);
   const rows = useMemo(() => terminal.data?.rows ?? [], [terminal.data]);
-  const current: TerminalRow | undefined = rows.find((r) => r.security_code === selected) ?? rows[0];
+  const current: CachedTerminalRow | undefined = rows.find((r) => r.security_code === selected) ?? rows[0];
   const sug = useSuggestion(current?.suggestion?.id);
 
   const h = useDefaultLayout({ id: LAYOUT_H_ID, storage: localStorage });
@@ -57,7 +57,7 @@ export function TerminalPage() {
   };
 
   const select = (code: string) => setSelected(code);
-  const open = (r: TerminalRow) => r.suggestion && navigate(`/suggestions/${r.suggestion.id}`);
+  const open = (r: CachedTerminalRow) => r.suggestion && navigate(`/suggestions/${r.suggestion.id}`);
 
   return (
     <div className="terminal" data-testid="terminal">

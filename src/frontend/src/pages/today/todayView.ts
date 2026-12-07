@@ -2,7 +2,7 @@
  * T-F34：today 页空态与缺口展示（契约 docs/contracts/today-view.md，docs/T-A139=1c10a10）。
  * 纯函数：状态判定、北京时间换算、日报 gaps 解析。页面只负责渲染。
  */
-import type { DailyReport, Gap, TodayResponse } from '../../api/types';
+import type { CachedTodayResponse, DailyReport, Gap } from '../../api/types';
 
 /** 日报预期时刻（北京时间；daily-bars-source §9.1、G-STAGE3 S3-7） */
 export const REPORT_EXPECTED_AT = '17:30';
@@ -50,11 +50,11 @@ export const A1_TEXT = '暂时算不出账户总览（缺持仓价格或现金�
 export const R2_TEXT = '今天没有新的候选信号。';
 export const UNKNOWN_GAP_TEXT = '部分数据暂不可用。';
 
-const hasHolding = (t: TodayResponse) => t.focus.items.some((r) => r.holding !== null);
-export const hasSuggestion = (t: TodayResponse) => t.focus.items.some((r) => r.suggestion !== null);
+const hasHolding = (t: CachedTodayResponse) => t.focus.items.some((r) => r.holding !== null);
+export const hasSuggestion = (t: CachedTodayResponse) => t.focus.items.some((r) => r.suggestion !== null);
 
 /** 不依赖日报的前置状态（S1–S5）；都不命中返回 null */
-export function preReportState(t: TodayResponse, expectedAt: string = REPORT_EXPECTED_AT): GlobalState | null {
+export function preReportState(t: CachedTodayResponse, expectedAt: string = REPORT_EXPECTED_AT): GlobalState | null {
   if (!hasHolding(t)) return t.reconciliation.status === 'not_imported' ? 'S1' : 'S2';
   if (t.session === 'non_trading_day') return 'S3';
   const st = t.daily_report.status;
@@ -69,7 +69,7 @@ export function preReportState(t: TodayResponse, expectedAt: string = REPORT_EXP
 }
 
 /** 只有 daily_report.status 为 ready 时才请求日报详情；S1（无持仓、未导入）与 S3（休市）不请求 */
-export function reportDateToFetch(t: TodayResponse): string | undefined {
+export function reportDateToFetch(t: CachedTodayResponse): string | undefined {
   if (t.daily_report.status !== 'ready') return undefined;
   const pre = preReportState(t);
   return pre === 'S1' || pre === 'S3' ? undefined : t.daily_report.date;

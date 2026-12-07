@@ -2,7 +2,7 @@ import { labelOf, tagOf } from '../../lib/explanations';
 import { useMemo } from 'react';
 import { Segmented, Tooltip } from 'antd';
 import { StarFilled } from '@ant-design/icons';
-import { securityTypeOf, type TerminalAccount, type TerminalRow, type TerminalScope } from '../../api/types';
+import { securityTypeOf, type CachedTerminalRow, type TerminalAccount, type TerminalScope } from '../../api/types';
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
@@ -47,7 +47,7 @@ export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount 
 }
 
 /** 行 id 用稳定引用（批量事务按 id 对齐） */
-const rowIdOf = (r: TerminalRow) => r.security_code;
+const rowIdOf = (r: CachedTerminalRow) => r.security_code;
 
 function finiteDecimal(value: unknown): number | null {
   if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) return null;
@@ -55,25 +55,25 @@ function finiteDecimal(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-const weightOf = (r: TerminalRow) => finiteDecimal(r.holding?.weight_pct);
-const amountOf = (r: TerminalRow) => finiteDecimal(r.quote?.amount);
+const weightOf = (r: CachedTerminalRow) => finiteDecimal(r.holding?.weight_pct);
+const amountOf = (r: CachedTerminalRow) => finiteDecimal(r.quote?.amount);
 const weightFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2, useGrouping: false });
 
 export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate, staleThresholdS }: {
-  rows: TerminalRow[];
+  rows: CachedTerminalRow[];
   loading: boolean;
   scope: TerminalScope;
   onScope: (s: TerminalScope) => void;
   selected: string | null;
-  onSelect: (r: TerminalRow) => void;
-  onOpen: (r: TerminalRow) => void;
+  onSelect: (r: CachedTerminalRow) => void;
+  onOpen: (r: CachedTerminalRow) => void;
   serverTime?: string;
   session?: string;
   tradeDate?: string;
   staleThresholdS?: number | null;
 }) {
   const freshness = useMemo(() => ({ now: serverTime, session, tradeDate, staleThresholdS }), [serverTime, session, tradeDate, staleThresholdS]);
-  const columns = useMemo<DataColumn<TerminalRow>[]>(() => [
+  const columns = useMemo<DataColumn<CachedTerminalRow>[]>(() => [
     {
       key: 'name', header: '简称 / 代码', width: 162, pinned: 'left', value: (r) => r.security_code,
       render: (r) => (
@@ -183,7 +183,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         <Segmented size="small" options={SCOPES} value={scope} onChange={(v: string | number) => onScope(v as TerminalScope)} />
         <span className="muted small" style={{ marginLeft: 'auto' }}>{rows.length} 只</span>
       </div>
-      <DataGrid<TerminalRow>
+      <DataGrid<CachedTerminalRow>
         testId="watch-table"
         rows={rows}
         columns={columns}

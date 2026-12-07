@@ -1,4 +1,4 @@
-import type { TerminalRow } from '../../api/types';
+import type { CachedTerminalRow } from '../../api/types';
 import { fmtTime } from '../../lib/format';
 import { closedSessionQuoteDate, isQuoteStale, quoteCloseTag, quoteTime, type QuoteFreshnessOptions } from '../../lib/quoteDisplay';
 
@@ -6,7 +6,7 @@ export const AFTER_HOURS_QUOTE = '盘后报价';
 export const DAILY_CLOSE_PENDING = '盘后报价／待日线终值';
 
 export function terminalQuoteDisplay(
-  { quote, data_status }: Pick<TerminalRow, 'quote' | 'data_status'>,
+  { quote, data_status }: Pick<CachedTerminalRow, 'quote' | 'data_status'>,
   freshness: QuoteFreshnessOptions,
 ) {
   const { now, session, tradeDate } = freshness;

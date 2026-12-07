@@ -3,14 +3,14 @@ import { RiskFlagView } from '../../components/RiskFlagView';
 import { Button, Tag, Tooltip } from 'antd';
 import { useNavigate } from 'react-router';
 import { useCandidateSignals, useSuggestionReasons } from '../../api/queries';
-import type { CandidateSignal, Suggestion, TerminalRow } from '../../api/types';
+import type { CachedTerminalRow, CandidateSignal, Suggestion } from '../../api/types';
 import { ActionBadge, ConfidenceTag, ErrorBox, Loading } from '../../components/common';
 import { CardDisclaimer } from '../../components/RiskDisclosure';
 import { ACTION_FULL, ACTION_SHORT, HORIZON, REASON_CODE, SIGNAL_STATE } from '../../i18n/labels';
 
 const shortAction = (a: keyof typeof ACTION_FULL) => (labelOf(ACTION_FULL, a) ?? '未知').replace(/^规则信号：|（候选）$/g, '');
 
-export function SuggestionPanel({ row, suggestion, loading, error }: { row: TerminalRow | undefined; suggestion: Suggestion | undefined; loading: boolean; error: unknown }) {
+export function SuggestionPanel({ row, suggestion, loading, error }: { row: CachedTerminalRow | undefined; suggestion: Suggestion | undefined; loading: boolean; error: unknown }) {
   const navigate = useNavigate();
   const cs = useCandidateSignals(row?.security_code);
   const reasons = useSuggestionReasons(suggestion?.id);

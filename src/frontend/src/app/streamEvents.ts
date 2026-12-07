@@ -9,7 +9,7 @@ import { isNotificationInput, latestNotifications, projectNotification, notifica
  * - 未知事件类型忽略（契约后续加事件时前端不报错）；data 不是合法 JSON 的事件丢弃。
  */
 import type { InfiniteData, QueryClient, QueryKey } from '@tanstack/react-query';
-import type { Notification, Paged, QuoteItem, TerminalQuote, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
+import type { CachedTerminalQuote, CachedTerminalResponse, CachedTerminalRow, CachedTodayResponse, Decimal, Notification, Paged, QuoteItem } from '../api/types';
 import { isStreamEventType, type StreamEventMap, type StreamEventType } from '../api/streamTypes';
 import type { SseMessage } from '../lib/sseParser';
 import { isQuoteDecimal, quoteDecimalsEqual } from '../lib/quoteDecimal';
@@ -44,16 +44,21 @@ const AGGREGATES: QueryKey[] = [['terminal'], ['today']];
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const own = (value: Record<string, unknown>, key: string) => Object.hasOwn(value, key);
 
-type CachedQuoteItem = QuoteItem & Pick<TerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
+type CloseEvidence = Pick<CachedTerminalQuote, 'closing_snapshot_at' | 'formal_close_at'>;
+type CachedQuoteItem = QuoteItem & CloseEvidence;
 type QuotePatch = Omit<StreamEventMap['quote']['items'][number], 'security_code'>;
 type QuoteUpdate = { code: string; patch: QuotePatch };
 
+function isNullableQuoteDecimal(value: unknown): value is Decimal | null {
+  return value === null || (typeof value === 'string' && isQuoteDecimal(value));
+}
+
 function quotePatch(value: unknown, nowMs: number): QuoteUpdate | null {
-  if (!isRecord(value) || !own(value, 'security_code') || typeof value.security_code !== 'string' || value.security_code === '') return null;
-  if (!(['name', 'price', 'change_pct', 'amount', 't'] as const).every((key) => own(value, key) && typeof value[key] === 'string')) return null;
-  const { name, price, change_pct, amount, t } = value as Record<keyof QuotePatch, string>;
-  if (![price, change_pct, amount].every(isQuoteDecimal) || !isTrustedEventTime(t, nowMs)) return null;
-  return { code: value.security_code, patch: { name, price, change_pct, amount, t } };
+  if (!isRecord(value) || !['security_code', 'name', 'price', 'change_pct', 'amount', 't'].every((key) => own(value, key))) return null;
+  const { security_code, name, price, change_pct, amount, t } = value;
+  if (typeof security_code !== 'string' || !security_code.trim() || typeof name !== 'string' || !name.trim()) return null;
+  if (!isNullableQuoteDecimal(price) || !isNullableQuoteDecimal(change_pct) || !isNullableQuoteDecimal(amount) || !isTrustedEventTime(t, nowMs)) return null;
+  return { code: security_code, patch: { name, price, change_pct, amount, t } };
 }
 
 /** SSE 可以重放旧帧。项级 t 倒退时保留缓存中的较新行情。 */
@@ -65,7 +70,27 @@ function isAtLeastAsNew(incoming: string | undefined, current: string | null | u
   return typeof incoming === 'string' && incoming >= current;
 }
 
-function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
+function canKeepQuote(quote: QuoteItem | CachedTerminalQuote, patch: QuotePatch): boolean {
+  // 空价必须清理收盘证据。旧缓存缺键时也要写入显式 null。
+  return patch.price !== null && quote.t === patch.t
+    && (patch.change_pct !== null || quote.change_pct === null)
+    && (patch.amount !== null || quote.amount === null)
+    && quoteDecimalsEqual(quote, patch);
+}
+
+function clearInvalidCloseEvidence(next: CloseEvidence, previous: CachedQuoteItem | CachedTerminalQuote | null, patch: QuotePatch) {
+  // 单独清空幅或额不撤销同价、同 t 的证据。有效数值修订或 t 原串变更仍使旧证据失效。
+  if (previous && patch.price !== null && previous.t === patch.t && quoteDecimalsEqual(previous, {
+    price: patch.price,
+    change_pct: patch.change_pct ?? previous.change_pct,
+    amount: patch.amount ?? previous.amount,
+  })) return false;
+  delete next.closing_snapshot_at;
+  delete next.formal_close_at;
+  return true;
+}
+
+function updateQuoteRows<T extends Pick<CachedTerminalRow, 'security_code' | 'quote' | 'data_status' | 'data_as_of'>>(
   rows: T[], freshness: QuoteFreshnessOptions, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string,
 ): T[] {
   let changed = false;
@@ -76,13 +101,16 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
     if (patch) {
       const { price, change_pct, amount, t } = patch;
       const quote = row.quote;
+      const clearEmptyPriceEvidence = price === null && quote != null
+        && (Object.hasOwn(quote, 'closing_snapshot_at') || Object.hasOwn(quote, 'formal_close_at'));
       if (quote?.t !== t || quote.price !== price || quote.change_pct !== change_pct || quote.amount !== amount
-          || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
-        // 仅截至变化时保留整组报价；时间或价量变化的 SSE 项没有收盘证据。
-        const sameQuote = quote?.t === t && quoteDecimalsEqual(quote, patch);
+          || clearEmptyPriceEvidence || (dataAsOf !== undefined && row.data_as_of !== dataAsOf)) {
+        const sameQuote = quote != null && canKeepQuote(quote, patch);
+        const nextQuote = sameQuote ? quote : { ...quote, price, change_pct, amount, t };
+        if (!sameQuote) clearInvalidCloseEvidence(nextQuote, quote, patch);
         next = {
           ...row,
-          quote: sameQuote ? quote : { price, change_pct, amount, t },
+          quote: nextQuote,
           ...(dataAsOf === undefined ? {} : { data_as_of: dataAsOf }),
         };
       }
@@ -95,22 +123,22 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
 }
 
 function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, dataAsOf?: string) {
-  qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
+  qc.setQueriesData<CachedTerminalResponse>({ queryKey: ['terminal'] }, (old) => {
     if (!old) return undefined;
     const rows = updateQuoteRows(old.rows, quoteFreshnessAt(qc, old), patches, dataAsOf);
     return rows === old.rows ? undefined : { ...old, rows };
   });
-  qc.setQueryData<TodayResponse>(['today'], (old) => {
+  qc.setQueryData<CachedTodayResponse>(['today'], (old) => {
     if (!old) return undefined;
     const items = updateQuoteRows(old.focus.items, quoteFreshnessAt(qc, old), patches, dataAsOf);
     return items === old.focus.items ? undefined : { ...old, focus: { ...old.focus, items } };
   });
 }
 
-function latestAggregateSnapshot(qc: QueryClient): TerminalResponse | TodayResponse | undefined {
-  let latest: TerminalResponse | TodayResponse | undefined;
+function latestAggregateSnapshot(qc: QueryClient): CachedTerminalResponse | CachedTodayResponse | undefined {
+  let latest: CachedTerminalResponse | CachedTodayResponse | undefined;
   let latestAt = -Infinity;
-  const snapshots = qc.getQueriesData<TerminalResponse | TodayResponse>({ predicate: ({ queryKey }) => AGGREGATES.some(([key]) => key === queryKey[0]) });
+  const snapshots = qc.getQueriesData<CachedTerminalResponse | CachedTodayResponse>({ predicate: ({ queryKey }) => AGGREGATES.some(([key]) => key === queryKey[0]) });
   for (const [, snapshot] of snapshots) {
     const at = quoteTime(snapshot?.server_time);
     if (at !== null && at > latestAt) {
@@ -167,11 +195,9 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
         if (!qc.getQueryData(key)) continue;
         qc.setQueryData<CachedQuoteItem>(key, (old) => {
           if (!old || !isAtLeastAsNew(patch.t, old.t)) return undefined;
-          const sameQuote = old.t === patch.t && quoteDecimalsEqual(old, patch);
+          const sameQuote = canKeepQuote(old, patch);
           const next = { ...old, ...(sameQuote ? { name: patch.name } : patch), data_as_of: patch.t };
-          if (!sameQuote) {
-            delete next.closing_snapshot_at;
-            delete next.formal_close_at;
+          if (!sameQuote && clearInvalidCloseEvidence(next, old, patch)) {
             const { gaps } = next;
             if (Array.isArray(gaps) && gaps.some((gap) => gap?.key === 'quotes.close_pending')) {
               next.gaps = gaps.filter((gap) => gap?.key !== 'quotes.close_pending');
@@ -184,7 +210,7 @@ export function applyStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs = 
     }
     case 'suggestion': {
       const d = e.data as StreamEventMap['suggestion'];
-      qc.setQueriesData<TerminalResponse>({ queryKey: ['terminal'] }, (old) => {
+      qc.setQueriesData<CachedTerminalResponse>({ queryKey: ['terminal'] }, (old) => {
         if (!old) return old;
         if (!old.rows.some((r) => r.security_code === d.security_code)) return old;
         return { ...old, rows: old.rows.map((r) => (r.security_code === d.security_code ? { ...r, suggestion: d.summary } : r)) };

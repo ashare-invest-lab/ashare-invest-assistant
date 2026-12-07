@@ -6,7 +6,14 @@
 import type { Action, CandidateSignalState, DataLicenceState, DataStatus } from './enums';
 import type { DateStr, DateTime, Decimal, Notification, SignalEvent, SuggestionSummary, Uuid } from './types';
 
-export interface StreamQuoteItem { security_code: string; name: string; price: Decimal; change_pct: Decimal; amount: Decimal; t: DateTime }
+export interface StreamQuoteItem {
+  security_code: string;
+  name: string;
+  price: Decimal | null;
+  change_pct: Decimal | null;
+  amount: Decimal | null;
+  t: DateTime;
+}
 
 export interface StreamEventMap {
   heartbeat: { at: DateTime };

@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import { Link } from 'react-router';
 import { useDailyReport, useToday } from '../../api/queries';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
-import { securityTypeOf, type TodayFocusRow, type TodayResponse } from '../../api/types';
+import { securityTypeOf, type CachedTodayFocusRow, type CachedTodayResponse } from '../../api/types';
 import { ActionBadge, ConsensusBadge, DataStatusTag, ErrorBox, Loading } from '../../components/common';
 import { EvidenceChips } from '../../components/EvidenceChips';
 import { CardDisclaimer } from '../../components/RiskDisclosure';
@@ -29,7 +29,7 @@ import { buildReportGaps, hasSuggestion, preReportState, reportDateToFetch, repo
  */
 
 function Section({ title, k, data, testId, empty = '无', children, extra = 0, after = null }: {
-  title: string; k: ListKey; data: TodayResponse; testId: string; empty?: string; children: ReactNode;
+  title: string; k: ListKey; data: CachedTodayResponse; testId: string; empty?: string; children: ReactNode;
   /** T-F34：「数据缺口」区并入日报缺口（extra 为其行数，after 为其内容），二者都为空才显示空态 */
   extra?: number; after?: ReactNode;
 }) {
@@ -52,7 +52,7 @@ function Section({ title, k, data, testId, empty = '无', children, extra = 0, a
 const stockLink = (code: string | null, name: string | null) =>
   code ? <Link to={`/stocks/${encodeURIComponent(code)}`}><span className="mono">{code}</span> {name}</Link> : <span className="muted">账户级</span>;
 
-const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions): ColumnsType<TodayFocusRow> => [
+const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions): ColumnsType<CachedTodayFocusRow> => [
   { title: '证券', key: 'sec', width: 150, render: (_, r) => stockLink(r.security_code, r.name) },
   { title: '现价', key: 'price', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{fmtPrice(r.quote?.price, securityTypeOf(r))}</span> },
   { title: '涨跌幅', key: 'chg', width: 80, align: 'right', render: (_, r) => <span className={`num ${pctClass(r.quote?.change_pct)}`}>{r.quote?.change_pct != null ? `${signed(r.quote.change_pct)}%` : '—'}</span> },
@@ -168,7 +168,7 @@ export function TodayPage() {
       </div>
 
       <Section title="重点关注" k="focus" data={t} testId="today-focus">
-        <Table<TodayFocusRow>
+        <Table<CachedTodayFocusRow>
           size="small" pagination={false} rowKey="security_code" dataSource={t.focus.items}
           columns={focusColumns(t.session === 'non_trading_day', {
             now: t.server_time, session: t.session, tradeDate: t.trade_date, staleThresholdS: t.stale_threshold_s,

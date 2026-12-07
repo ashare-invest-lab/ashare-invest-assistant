@@ -205,14 +205,17 @@ export interface TerminalHolding {
   /** v0.2.9 #2：true = 无行情，weight_pct 按成本估算 */
   estimated: boolean;
 }
-export interface TerminalRow {
+/** 聚合缓存接收 SSE 后，报价对象可包含空价。 */
+export type CachedTerminalQuote = Omit<TerminalQuote, 'price'> & { price: Decimal | null };
+
+export interface TerminalRow<Q extends CachedTerminalQuote = TerminalQuote> {
   security_code: string;
   name: string;
   in_watchlist: boolean;
   focus: boolean;
   /** 证券主数据类型；主数据缺失时为 null。旧响应缺字段按 null 处理。 */
   security_type: SecurityType | null;
-  quote: TerminalQuote | null;
+  quote: Q | null;
   holding: TerminalHolding | null;
   suggestion: SuggestionSummary | null;
   active_reason_count: number;
@@ -221,6 +224,7 @@ export interface TerminalRow {
   /** v0.2.3：该行行情与建议中较旧者的数据时点；完全无数据为 null */
   data_as_of: DateTime | null;
 }
+export type CachedTerminalRow = TerminalRow<CachedTerminalQuote>;
 
 export const securityTypeOf = (row: Pick<TerminalRow, 'holding'> & { security_type?: SecurityType | null }) =>
   row.security_type ?? row.holding?.security_type ?? null;
@@ -502,7 +506,7 @@ export interface TerminalAccount {
   regime_position_range: RegimePositionRange | null;
   data_status: DataStatus;
 }
-export interface TerminalResponse {
+export interface TerminalResponse<Q extends CachedTerminalQuote = TerminalQuote> {
   gaps?: Gap[];
   /** T-A12：实际选中的本人账户；没有账户时为 null。 */
   account_id: Uuid | null;
@@ -513,10 +517,11 @@ export interface TerminalResponse {
   /** 契约必填 int（≥1）。可选或 null 仅兼容旧后端，缺失或 null 按 stale。 */
   stale_threshold_s?: number | null;
   account: TerminalAccount | null;
-  rows: TerminalRow[];
+  rows: TerminalRow<Q>[];
   truncated: boolean;
   unread_notifications: number;
 }
+export type CachedTerminalResponse = TerminalResponse<CachedTerminalQuote>;
 /** v0.2.7 §7.3 /today 补充：提醒（不含 origin=plan_condition） */
 export interface TodayAlert {
   id: Uuid;
@@ -629,11 +634,15 @@ export interface TView {
   gaps: Gap[];
 }
 /** 旧 /today 响应可能缺少行级字段，读取时按 null 处理。 */
-export type TodayFocusRow = Omit<TerminalRow, 'security_type'> & { security_type?: SecurityType | null; t_view?: TView | null };
+export type TodayFocusRow<Q extends CachedTerminalQuote = TerminalQuote> = Omit<TerminalRow<Q>, 'security_type'> & {
+  security_type?: SecurityType | null;
+  t_view?: TView | null;
+};
+export type CachedTodayFocusRow = TodayFocusRow<CachedTerminalQuote>;
 
 // ---------- §7.3 /today 首页聚合（ETag） ----------
 export interface MoreList<T> { items: T[]; more: boolean }
-export interface TodayResponse {
+export interface TodayResponse<Q extends CachedTerminalQuote = TerminalQuote> {
   account_id: Uuid | null;
   server_time: DateTime;
   trade_date: DateStr;
@@ -641,7 +650,7 @@ export interface TodayResponse {
   /** 契约必填 int（≥1）。可选或 null 仅兼容旧后端，缺失或 null 按 stale。 */
   stale_threshold_s?: number | null;
   market: { regime: MarketRegime | null; regime_position_range: RegimePositionRange | null; data_status: DataStatus };
-  focus: MoreList<TodayFocusRow>;
+  focus: MoreList<TodayFocusRow<Q>>;
   pending_plan_drafts: MoreList<{ id: Uuid; security_code: string; name: string; action: Action; valid_until: DateTime | null; status: PlanDraftStatus }>;
   released_reasons: MoreList<{ reason_id: Uuid; signal_id: Uuid; code: ReasonCode; security_code: string; name: string; released_at: DateTime }>;
   risk_flags: MoreList<RiskFlag & { security_code: string | null; name: string | null; risk_event_id: Uuid | null }>;
@@ -655,6 +664,7 @@ export interface TodayResponse {
   data_gaps: MoreList<TodayDataGap>;
   evidence: Evidence[];
 }
+export type CachedTodayResponse = TodayResponse<CachedTerminalQuote>;
 
 // §7.8.1–7.8.4 复盘对象。按 #349@c718b419，ReviewSummary、ReviewDetail、ReviewVersion
 // 三者顶层均平铺 DataStatusBlock，ReviewVersion 冻结版本快照，详情与列表取当前版本。
