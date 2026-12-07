@@ -1,4 +1,4 @@
-"""A1 and quote visibility using fictional fixtures in a rollback-only PostgreSQL test DB."""
+"""Routine-close and quote visibility with fictional fixtures in a rollback-only PG test DB."""
 
 # ruff: noqa: S101
 from __future__ import annotations
@@ -50,7 +50,7 @@ DAY = dt.date(2041, 5, 7)
 PREVIOUS = DAY - dt.timedelta(days=1)
 NEXT = DAY + dt.timedelta(days=1)
 CODES = tuple(f"99999{i}.SH" for i in range(1, 6))
-NOW = at(DAY, "17:10")
+NOW = at(DAY, "17:30")
 MICROSECOND = dt.timedelta(microseconds=1)
 
 
@@ -154,11 +154,11 @@ def stream(close_sse_client: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -
 
 
 def routine_batch(
-    world: World, fetched_at: object, *, status: str = "ok", sequence: int = 0,
+    world: World, *, status: str = "ok", sequence: int = 0, **stats: object,
 ) -> RowMapping:
     run = world.conn.execute(insert(pipeline_runs).values(
-        kind="daily_batch", run_date=DAY, status=status, step=consumer.fetcher.KIND,
-        started_at=NOW, finished_at=NOW, stats={"inserted": 1, "fetched_at": fetched_at},
+        kind="daily_batch", run_date=DAY, status=status, step="daily_bars.fetch",
+        started_at=NOW, finished_at=NOW, stats={"inserted": 1, **stats},
     ).returning(pipeline_runs.c.id)).scalar_one()
     item_id = world.conn.execute(insert(outbox).values(
         kind=consumer.fetcher.KIND, trade_date=DAY, user_id=world.owner, pipeline_run_id=run,
@@ -198,8 +198,9 @@ def assert_no_publication(stream: Stream) -> None:
 def test_routine_fetch_is_visible_at_the_cutoff(
     world: World, stream: Stream, status: str, offset: dt.timedelta, visible: bool,
 ) -> None:
+    # 17:10 之前的早放行属基线 ADJ-04（#850 暂缓），本用例不断言其为正确结果。
     fetched_at = (NOW + offset).isoformat()
-    publish_close(world, stream, routine_batch(world, fetched_at, status=status))
+    publish_close(world, stream, routine_batch(world, fetched_at=fetched_at, status=status))
     if visible:
         expected = "fresh" if status == "ok" else "partial"
         assert stream.frames == [close_frame(expected, fetched_at)]
@@ -213,7 +214,7 @@ def test_routine_naive_time_is_rejected_in_each_pg_timezone(
     world: World, stream: Stream, caplog: pytest.LogCaptureFixture, session_tz: str,
 ) -> None:
     world.conn.execute(text("SELECT set_config('TimeZone', :zone, true)"), {"zone": session_tz})
-    publish_close(world, stream, routine_batch(world, "2041-05-07T17:10:00"))
+    publish_close(world, stream, routine_batch(world, fetched_at="2041-05-07T17:30:00"))
     assert_no_publication(stream)
     assert "daily_bars_close_read_failed" not in caplog.text
 
@@ -222,20 +223,20 @@ MALFORMED_TIMES = [
     pytest.param(None, id="null"),
     pytest.param(20410507, id="number"),
     pytest.param(True, id="boolean"),
-    pytest.param({"time": "2041-05-07T17:10:00+08:00"}, id="object"),
-    pytest.param(["2041-05-07T17:10:00+08:00"], id="array"),
+    pytest.param({"time": "2041-05-07T17:30:00+08:00"}, id="object"),
+    pytest.param(["2041-05-07T17:30:00+08:00"], id="array"),
     pytest.param("", id="empty"),
     pytest.param("2041-05-07", id="date-only"),
     pytest.param("abc", id="garbage"),
     pytest.param("now", id="pg-special-literal"),
-    pytest.param("20410507T171000+0800", id="basic-iso"),
-    pytest.param(" 2041-05-07T17:10:00+08:00 ", id="wrapped-in-whitespace"),
-    pytest.param("2041-05-07 17:10:00+08:00", id="space-separator"),
-    pytest.param("2041-05-07T17:10:00.0000001+08:00", id="submicrosecond-after-cutoff"),
-    pytest.param("2041-05-07T09:10:00z", id="lowercase-z"),
-    pytest.param("2041-05-07T17:10:00+07:60", id="out-of-range-offset-minute"),
-    pytest.param("2041-05-07T17:10:00+08:00:00.0000001", id="submicrosecond-offset"),
-    pytest.param("2041-02-29T17:10:00+08:00", id="invalid-calendar-day"),
+    pytest.param("20410507T173000+0800", id="basic-iso"),
+    pytest.param(" 2041-05-07T17:30:00+08:00 ", id="wrapped-in-whitespace"),
+    pytest.param("2041-05-07 17:30:00+08:00", id="space-separator"),
+    pytest.param("2041-05-07T17:30:00.0000001+08:00", id="submicrosecond-after-cutoff"),
+    pytest.param("2041-05-07T09:30:00z", id="lowercase-z"),
+    pytest.param("2041-05-07T17:30:00+07:60", id="out-of-range-offset-minute"),
+    pytest.param("2041-05-07T17:30:00+08:00:00.0000001", id="submicrosecond-offset"),
+    pytest.param("2041-02-29T17:30:00+08:00", id="invalid-calendar-day"),
     pytest.param("2041-05-07T24:00:00+08:00", id="invalid-hour"),
     pytest.param("0001-01-01T00:00:00+08:00", id="utc-underflow"),
     pytest.param("9999-12-31T23:59:59-08:00", id="utc-overflow"),
@@ -246,20 +247,20 @@ MALFORMED_TIMES = [
 def test_routine_malformed_fetched_at_returns_silently(
     world: World, stream: Stream, caplog: pytest.LogCaptureFixture, fetched_at: object,
 ) -> None:
-    publish_close(world, stream, routine_batch(world, fetched_at))
+    publish_close(world, stream, routine_batch(world, fetched_at=fetched_at))
     assert_no_publication(stream)
     assert "daily_bars_close_read_failed" not in caplog.text
 
 
 @pytest.mark.parametrize("fetched_at", [
-    "2041-05-07T09:10Z",
-    "2041-05-07T09:10:00.000000+00:00",
-    "2041-05-07T05:10:00-04:00",
+    "2041-05-07T09:30Z",
+    "2041-05-07T09:30:00.000000+00:00",
+    "2041-05-07T05:30:00-04:00",
 ])
 def test_routine_accepts_cutoff_with_another_offset(
     world: World, stream: Stream, fetched_at: str,
 ) -> None:
-    publish_close(world, stream, routine_batch(world, fetched_at))
+    publish_close(world, stream, routine_batch(world, fetched_at=fetched_at))
     assert stream.frames == [close_frame("fresh", NOW.isoformat())]
 
 
@@ -267,7 +268,7 @@ def test_routine_beijing_conversion_overflow_is_ineligible(
     world: World, stream: Stream, caplog: pytest.LogCaptureFixture,
 ) -> None:
     world.now = dt.datetime.max.replace(tzinfo=dt.UTC)
-    publish_close(world, stream, routine_batch(world, "9999-12-31T20:00:00Z"))
+    publish_close(world, stream, routine_batch(world, fetched_at="9999-12-31T20:00:00Z"))
     assert_no_publication(stream)
     assert "daily_bars_close_read_failed" not in caplog.text
 
@@ -287,22 +288,171 @@ def test_routine_offsets_use_beijing_trade_date_and_output(
     world: World, stream: Stream, fetched_at: str, expected: str | None,
 ) -> None:
     world.now = at(NEXT, "17:10").astimezone(dt.UTC)
-    publish_close(world, stream, routine_batch(world, fetched_at))
+    publish_close(world, stream, routine_batch(world, fetched_at=fetched_at))
     if expected is None:
         assert_no_publication(stream)
     else:
         assert stream.frames == [close_frame("fresh", expected)]
 
 
+@pytest.mark.parametrize(("advance", "expected"), [
+    pytest.param(dt.timedelta(), "partial", id="first-batch-still-future"),
+    pytest.param(2 * MICROSECOND, "fresh", id="first-batch-now-visible"),
+])
+def test_routine_out_of_order_batch_uses_visible_completion_evidence(
+    world: World, stream: Stream, advance: dt.timedelta, expected: str,
+) -> None:
+    first = routine_batch(world, fetched_at=(NOW + MICROSECOND).isoformat())
+    publish_close(world, stream, first)
+    assert_no_publication(stream)
+
+    world.now += advance
+    second_fetched_at = at(DAY, "17:29:59").isoformat()
+    second = routine_batch(world, sequence=1, fetched_at=second_fetched_at)
+    publish_close(world, stream, second)
+    assert stream.frames == [close_frame(expected, second_fetched_at)]
+    if expected == "partial":
+        stream.client.set.assert_not_called()
+    else:
+        stream.client.set.assert_called_once_with(
+            f"p2n06:sse:{world.owner}:daily-close-fresh:{DAY}", "1", nx=True, ex=86400,
+        )
+        publish_close(world, stream, second)
+        assert stream.frames == [close_frame("fresh", second_fetched_at)]
+
+
+def test_routine_partial_replay_leaves_fresh_claim_for_visible_sibling(
+    world: World, stream: Stream,
+) -> None:
+    later = NOW + MICROSECOND
+    first = routine_batch(world, fetched_at=later.isoformat())
+    second = routine_batch(world, sequence=1, fetched_at=NOW.isoformat())
+    publish_close(world, stream, second)
+    assert stream.frames == [close_frame("partial", NOW.isoformat())]
+    stream.client.set.assert_not_called()
+
+    world.now = later
+    publish_close(world, stream, second)
+    assert stream.frames == [close_frame("partial", NOW.isoformat())]
+    publish_close(world, stream, first)
+    publish_close(world, stream, first)
+    assert stream.frames == [close_frame("partial", NOW.isoformat()),
+                             close_frame("fresh", later.isoformat())]
+
+
+@pytest.mark.parametrize("first_stats", [
+    pytest.param({}, id="inserted-without-time"),
+    pytest.param({"inserted": 0, "replaced": 1}, id="replaced-without-time"),
+    pytest.param({"inserted": False}, id="invalid-zero-count"),
+    pytest.param({"inserted": 0, "status": "partial", "issues": ["daily_bars_quota_deferred"]},
+                 id="no-write-without-settled-plan"),
+    pytest.param({"fetched_at": "2041-05-07T17:29:59"}, id="naive"),
+    pytest.param({"fetched_at": "abc"}, id="garbage"),
+    pytest.param({"fetched_at": 20410507}, id="non-string"),
+    pytest.param({"fetched_at": "2041-05-07T09:30:00.0000001Z"}, id="seven-fractional-digits"),
+    pytest.param({"fetched_at": "0001-01-01T00:00:00+08:00"}, id="utc-underflow"),
+    pytest.param({"fetched_at": "9999-12-31T23:59:59-08:00"}, id="utc-overflow"),
+])
+def test_routine_batch_with_invalid_evidence_prevents_fresh(
+    world: World, stream: Stream, first_stats: dict[str, object],
+) -> None:
+    routine_batch(world, **first_stats)
+    second = routine_batch(world, sequence=1, fetched_at=NOW.isoformat())
+    publish_close(world, stream, second)
+
+    assert stream.frames == [close_frame("partial", NOW.isoformat())]
+    stream.client.set.assert_not_called()
+
+
+def test_routine_already_covered_batch_allows_fresh(world: World, stream: Stream) -> None:
+    code = CODES[0]
+    world.daily(code, DAY, NOW - MICROSECOND, 21)
+    world.conn.execute(insert(watchlist_items).values(user_id=world.owner, security_code=code))
+    grant = consumer.fetcher.DailyBarsGrant(
+        world.owner, world.licence, uuid.uuid4(), NOW, NOW + dt.timedelta(hours=1), "synthetic",
+    )
+    record = Mock()
+    send = Mock(side_effect=AssertionError("covered page requested"))
+    written = consumer.fetcher.fetch_mairui_daily_bars(
+        world.conn, trade_date=DAY, user_id=world.owner, clock=lambda: NOW,
+        grant_reader=lambda: grant, transport=send, run_recorder=record,
+        code_ready=lambda candidate: consumer.ready_for_window(
+            world.conn, candidate, world.licence, (DAY,), now=NOW, user_id=world.owner,
+        ),
+    )
+    send.assert_not_called()
+    record.assert_called_once()
+    result = record.call_args.kwargs
+    stats = result["stats"]
+    assert result["status"] == "ok"
+    assert written == 0
+    assert stats["codes"] == 1
+    assert stats["inserted"] == 0
+    assert "replaced" not in stats
+    assert "fetched_at" not in stats
+    covered = routine_batch(world, status=result["status"], **stats)
+    publish_close(world, stream, covered)
+    assert_no_publication(stream)
+
+    second = routine_batch(world, sequence=1, fetched_at=NOW.isoformat())
+    publish_close(world, stream, second)
+    assert stream.frames == [close_frame("fresh", NOW.isoformat())]
+    stream.client.set.assert_called_once_with(
+        f"p2n06:sse:{world.owner}:daily-close-fresh:{DAY}", "1", nx=True, ex=86400,
+    )
+
+
+@pytest.mark.parametrize("fetched_at", [
+    "2041-05-07T09:29:59Z", "2041-05-07T09:30:00+00:00", "2041-05-07T17:30:00+08:00",
+    "2041-05-08T00:30:00+15:00",
+])
+def test_routine_visible_batches_complete_day(
+    world: World, stream: Stream, fetched_at: str,
+) -> None:
+    routine_batch(world, fetched_at=fetched_at)
+    second = routine_batch(world, sequence=1, fetched_at=NOW.isoformat())
+    publish_close(world, stream, second)
+
+    assert stream.frames == [close_frame("fresh", NOW.isoformat())]
+    stream.client.set.assert_called_once_with(
+        f"p2n06:sse:{world.owner}:daily-close-fresh:{DAY}", "1", nx=True, ex=86400,
+    )
+
+
+@pytest.mark.parametrize(("partial_offset", "coverage_offset", "expected"), [
+    pytest.param(-MICROSECOND, -MICROSECOND, "fresh", id="independently-covered"),
+    pytest.param(MICROSECOND, -MICROSECOND, "partial", id="future-quota-batch"),
+    pytest.param(-MICROSECOND, MICROSECOND, "partial", id="future-coverage"),
+])
+def test_routine_quota_continuation_requires_visible_batches_and_coverage(
+    world: World, stream: Stream, partial_offset: dt.timedelta, coverage_offset: dt.timedelta,
+    expected: str,
+) -> None:
+    plan = [[code, DAY.isoformat(), DAY.isoformat()] for code in CODES[:3]]
+    routine_batch(
+        world, status="partial", fetched_at=(NOW + partial_offset).isoformat(),
+        issues=["daily_bars_quota_deferred"], plan=plan, reserved=1, settled=1,
+    )
+    # The successor handles the last page and skips the independently stored middle page.
+    world.daily(CODES[1], DAY, NOW + coverage_offset, 21)
+    successor = routine_batch(
+        world, sequence=1, fetched_at=NOW.isoformat(), remaining=plan[1:], plan=plan[2:],
+    )
+    publish_close(world, stream, successor)
+
+    assert stream.frames == [close_frame(expected, NOW.isoformat())]
+    assert stream.client.set.call_count == int(expected == "fresh")
+
+
 def test_routine_future_batch_leaves_claim_for_concurrent_visible_batches(
     world: World, stream: Stream,
 ) -> None:
     world.now = NOW - dt.timedelta(seconds=1)
-    publish_close(world, stream, routine_batch(world, NOW.isoformat()))
+    publish_close(world, stream, routine_batch(world, fetched_at=NOW.isoformat()))
     assert_no_publication(stream)
 
     world.now = NOW
-    eligible = [routine_batch(world, NOW.isoformat(), sequence=i) for i in (1, 2)]
+    eligible = [routine_batch(world, fetched_at=NOW.isoformat(), sequence=i) for i in (1, 2)]
     fixture_engine = FixtureEngine(world.conn)
     connection_lock = Lock()
     barrier = Barrier(len(eligible))
@@ -333,7 +483,7 @@ def test_routine_future_batch_leaves_claim_for_concurrent_visible_batches(
 
 
 def test_routine_partial_replay_is_deduplicated_by_batch(world: World, stream: Stream) -> None:
-    item = routine_batch(world, NOW.isoformat(), status="partial")
+    item = routine_batch(world, fetched_at=NOW.isoformat(), status="partial")
     publish_close(world, stream, item)
     publish_close(world, stream, item)
 
@@ -348,7 +498,7 @@ def test_routine_partial_replay_is_deduplicated_by_batch(world: World, stream: S
 def test_routine_failed_transport_releases_fresh_claim(
     world: World, stream: Stream, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    item = routine_batch(world, NOW.isoformat())
+    item = routine_batch(world, fetched_at=NOW.isoformat())
     evaluate = stream.client.eval.side_effect
     stream.client.eval.side_effect = redis.ConnectionError
     publish_close(world, stream, item)
@@ -362,8 +512,8 @@ def test_routine_failed_transport_releases_fresh_claim(
 
 
 def test_quote_projection_filters_future_and_numeric_items_from_valid_mix(stream: Stream) -> None:
-    at_cutoff = "2041-05-07T09:10:00Z"
-    oldest = "2041-05-07T17:09:59+08:00"
+    at_cutoff = "2041-05-07T09:30:00Z"
+    oldest = "2041-05-07T17:29:59+08:00"
     items = [
         SimpleNamespace(security_code=code, t=stamp, price=21)
         for code, stamp in zip(CODES[:4], (
@@ -389,8 +539,8 @@ def test_quote_projection_filters_future_and_numeric_items_from_valid_mix(stream
     pytest.param(dt.datetime.max.replace(tzinfo=dt.UTC), id="native-beijing-overflow"),
 ])
 def test_bad_timestamp_is_dropped_from_mixed_quote_frame(stream: Stream, bad_time: object) -> None:
-    latest = "2041-05-07T09:10Z"
-    oldest = "2041-05-07T17:09:59.999999+08:00"
+    latest = "2041-05-07T09:30Z"
+    oldest = "2041-05-07T17:29:59.999999+08:00"
     bad, later, earlier = [
         SimpleNamespace(security_code=code, t=stamp, price=21)
         for code, stamp in zip(CODES[:3], (bad_time, latest, oldest), strict=True)

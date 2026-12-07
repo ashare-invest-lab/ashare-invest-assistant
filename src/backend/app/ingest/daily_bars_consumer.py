@@ -1672,6 +1672,15 @@ def _routine_close_complete(conn: Connection, item: RowMapping, now: dt.datetime
             or stats.get("approval") is not None
         ):
             return False
+        # Fully covered plans record inserted=0 and omit both replaced and fetched_at.
+        counts = (stats.get("inserted"), stats.get("replaced", 0))
+        if not all(type(count) is int and count == 0 for count in counts):
+            raw_fetched_at = stats.get("fetched_at")
+            if not isinstance(raw_fetched_at, str):
+                return False
+            fetched_at = parse_zoned_timestamp(raw_fetched_at)
+            if fetched_at is None or fetched_at > now:
+                return False
         if batch["run_status"] == "ok":
             continue
         # A quota-only partial can be cleared by a verified continuation of its exact tail.
@@ -1752,7 +1761,7 @@ def _publish_routine_close(
             if not client.set(key, "1", nx=True, ex=86400):
                 return
             claimed_key = key
-        publish(
+        frame_id = publish(
             client,
             owner,
             "data_status",
@@ -1764,6 +1773,9 @@ def _publish_routine_close(
             now,
             f"daily-close:{item['id']}",
         )
+        # A replay can become eligible after this batch already published a partial frame.
+        if claimed_key is not None and frame_id == "":
+            client.delete(claimed_key)
     except redis.RedisError as exc:
         if claimed_key is not None:
             try:
