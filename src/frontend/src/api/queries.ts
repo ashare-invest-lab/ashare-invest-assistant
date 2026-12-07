@@ -45,7 +45,7 @@ export async function readVerifiedMe(client: QueryClient, signal: AbortSignal, r
   const me = await request<Me>('GET', '/me', { signal, cache: 'no-store', canRevalidate: () => false });
   signal.throwIfAborted();
   if (generation !== sessionGeneration(client)) throw new DOMException('Session changed', 'AbortError');
-  if (typeof me?.id !== 'string' || !me.id) throw new Error('无法确认当前用户');
+  if (typeof me?.id !== 'string' || !me.id.trim()) throw new Error('无法确认当前用户');
   const previous = client.getQueryData<Me>(qk.me);
   // 页面失效重读可能接替结算中的 /me。它也必须核对暂种用户的角色及权益。
   const seedChanged = previous && !confirmedSessionUser(client) && replaceEqualDeep(previous, me) !== previous;
