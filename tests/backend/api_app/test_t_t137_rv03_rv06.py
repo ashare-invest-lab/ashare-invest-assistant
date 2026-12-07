@@ -45,13 +45,14 @@ from app.suggestions.risk import RiskContext, apply_risk
 from app.tracking import engine as tracking_engine
 from app.tracking import service as tracking_service
 from fastapi.testclient import TestClient
-from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, select
+from sqlalchemy import DateTime, Insert, Select, Update, and_, case, func, or_, select
+from sqlalchemy.sql import visitors
 from sqlalchemy.sql.elements import TextClause
 
 OWNER, REVIEW, SIGNAL, REASON, SNAPSHOT, VERSION, HISTORY, ACCOUNT, INSTANCE = (
     uuid.UUID(int=i) for i in range(1371, 1380)
 )
-CODE = "600000.SH"
+CODE = "999991.SH"
 BEIJING = ZoneInfo("Asia/Shanghai")
 BUY_DAY = dt.date(2026, 1, 5)
 CUTOFF = dt.datetime(2026, 1, 5, 16, tzinfo=BEIJING)
@@ -384,8 +385,30 @@ def _rv04_schedule_read(
     return None
 
 
+def _rv04_restrictions(at: dt.datetime) -> Select[Any]:
+    u = user_restrictions.c
+    check_at = func.greatest(at, select(func.clock_timestamp()).scalar_subquery())
+    return select(u.kind, u.until).where(
+        u.user_id == OWNER,
+        u.created_at <= at,
+        or_(
+            u.kind != "cooling_off",
+            and_(u.until.is_(None), u.removed_at.is_(None)),
+            func.least(u.until, u.removed_at) > check_at,
+        ),
+        or_(u.removed_at.is_(None), u.removed_at > at),
+        or_(
+            and_(u.target_type == "security", u.target_id == CODE),
+            and_(u.target_type == "instance", u.target_id == str(INSTANCE)),
+            and_(u.target_type == "strategy", u.target_id == str(VERSION)),
+        ),
+    )
+
+
 @pytest.fixture
-def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def candidate_rows(
+    conn: _Conn, monkeypatch: pytest.MonkeyPatch, settings: Any
+) -> SimpleNamespace:
     """保存真实候选写入器生成的快照、候选及原因行。"""
     at = dt.datetime(2026, 1, 5, 10, tzinfo=BEIJING)
     rule = {"id": "R1", "role": "entry", "dimension": "technical", "expr": "f.close_qfq > 0"}
@@ -458,7 +481,7 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
         ):
             if not cooling.compare(signal_service.legacy_cooling(OWNER, at)):
                 return None
-            query = statement.order_by(None).limit(None)
+            page_size = settings.page_limit_default + 1
             s, r = candidate_signals, non_executable_reasons
             effective = case(
                 (
@@ -476,7 +499,8 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                 .outerjoin(cooling, cooling.c.id == s.c.id)
                 .where(s.c.user_id == OWNER)
             )
-            if query.compare(owned):
+            owned = owned.order_by(s.c.created_at.desc(), s.c.id.desc()).limit(page_size)
+            if statement.compare(owned):
                 row = rows.candidate
                 if row is None or row.user_id != OWNER:
                     return _Result()
@@ -506,7 +530,8 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                 )
                 .where(r.c.user_id == OWNER, s.c.user_id == OWNER, current == "active")
             )
-            if query.compare(active):
+            active = active.order_by(r.c.detected_at.desc(), r.c.id.desc()).limit(page_size)
+            if statement.compare(active):
                 return _Result(
                     *(
                         row
@@ -514,6 +539,7 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                         if row.user_id == OWNER
                         and row.status == "active"
                         and rows.candidate
+                        and rows.candidate.user_id == row.user_id
                         and row.signal_id == rows.candidate.id
                     )
                 )
@@ -537,11 +563,7 @@ def candidate_rows(conn: _Conn, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
                 return _Result()
             if "cooldown_key_1" in params and statement.compare(duplicate):
                 return _Result()
-        if (
-            table is user_restrictions
-            and columns == ("kind", "until")
-            and params.get("user_id_1") == OWNER
-        ):
+        if table is user_restrictions and statement.compare(_rv04_restrictions(at)):
             return _Result()
         if table is non_executable_reasons and columns == ("id",) and "id_1" in params:
             identifier = params["id_1"]
@@ -684,6 +706,38 @@ def test_rv04_rc6_gaps_and_candidate_reasons(
     ):
         with pytest.raises(AssertionError, match="unexpected synthetic SQL"):
             conn.execute(unexpected)
+
+    restrictions = _rv04_restrictions(at)
+    owner, *times, targets = restrictions.whereclause.clauses
+    s = candidate_signals.c
+    page_size = settings.page_limit_default + 1
+    candidates = (
+        _signal_query(OWNER, cooling).order_by(s.created_at.desc(), s.id.desc()).limit(page_size)
+    )
+    current = case((cooling.c.id.is_not(None), "active"), else_=r.status)
+    reasons = (
+        reason_query(OWNER, cooling).where(current == "active")
+        .order_by(r.detected_at.desc(), r.id.desc()).limit(page_size)
+    )
+    join_on = and_(s.id == r.signal_id, s.user_id == r.user_id)
+    missing_join_owner = visitors.replacement_traverse(
+        reasons, {}, lambda clause: s.id == r.signal_id if clause.compare(join_on) else None
+    )
+    for unexpected in (
+        select(u.kind, u.until).where(u.user_id != OWNER, *times, targets),
+        select(u.kind, u.until).where(owner, *times),
+        candidates.limit(0),
+        candidates.offset(1),
+        reasons.limit(0),
+        reasons.offset(1),
+        missing_join_owner,
+    ):
+        with pytest.raises(AssertionError, match="unexpected synthetic SQL"):
+            conn.execute(unexpected)
+
+    assert conn.execute(reasons).one().signal_id == candidate_rows.candidate.id
+    candidate_rows.candidate.user_id = VERSION
+    assert conn.execute(reasons).all() == []
 
 
 def test_rv04_release_keeps_machine_checkable_rule(http: TestClient, conn: _Conn) -> None:

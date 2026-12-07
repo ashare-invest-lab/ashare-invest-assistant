@@ -141,12 +141,19 @@ def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
             ),
         )
     ).all()
-    consumed = {
-        key
-        for e in history
-        if isinstance(e.detail, dict)
-        for key in _draft_ids(e.detail.get("interruption_ids"))
-    }
+    consumed: set[str] = set()
+    for event in history:
+        if not isinstance(event.detail, dict):
+            continue
+        raw = event.detail.get("interruption_ids", [])
+        ids = _draft_ids(raw)
+        if not ids:
+            continue
+        # Block exits write UUID markers. Other legacy events matched literal strings.
+        if event.from_state == "blocked" and event.to_state != "blocked":
+            consumed.update(map(str, ids))
+        else:
+            consumed.update(raw)
     return [
         e
         for e in history
@@ -154,7 +161,7 @@ def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
         and e.to_state == "blocked"
         and isinstance(e.detail, dict)
         and "pending_draft_ids" in e.detail
-        and e.id not in consumed
+        and str(e.id) not in consumed
     ]
 
 

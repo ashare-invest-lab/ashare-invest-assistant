@@ -9,6 +9,7 @@ import copy
 import datetime as dt
 import hashlib
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any, Literal
@@ -16,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import redis
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Connection, Row, select, text, update
+from sqlalchemy import Connection, Row, RowMapping, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.aggregates.calendar import market_clock
@@ -56,6 +57,7 @@ from app.notify.transport import enqueue, flush, publish
 from app.replay.baseline import require_isolated
 from app.schemas.enums import MarketSession
 from app.strategy.runtime import runnable
+from app.suggestions.models import Conclusion
 from app.workers.assembly import archive_conclusions, canonical, conclusion
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -552,9 +554,30 @@ def _prior_ids(items: object, field: str) -> set[uuid.UUID]:
     return result
 
 
+def _carried_conclusions(prior: RowMapping | None, affected: set[uuid.UUID]) -> list[Conclusion]:
+    if prior is None:
+        return []
+    items = prior["items"]
+    payload = items.get("input") if isinstance(items, dict) else None
+    raw = payload.get("conclusions") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        raise ValueError("invalid_carried_conclusions")
+    previous = [Conclusion.model_validate(item) for item in raw]
+    candidates = Counter(c.candidate_signal_id for c in previous if c.candidate_signal_id)
+    versions = Counter(c.strategy_version_id for c in previous)
+    if (
+        prior["candidate_signal_ids"] is not None
+        and Counter(prior["candidate_signal_ids"]) != candidates
+    ) or (
+        prior["strategy_version_ids"] is not None
+        and Counter(prior["strategy_version_ids"]) != versions
+    ):
+        raise ValueError("carried_conclusion_reference_mismatch")
+    return [c for c in previous if c.instance_id not in affected]
+
+
 def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
     from app.db.tables.realtime import suggestion_threads, suggestions
-    from app.suggestions.models import Conclusion
     from app.suggestions.service import summary
     from app.workers.jobs import _engine
 
@@ -582,7 +605,12 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             ).first():
                 return 0
             prior_query = (
-                select(data_snapshots.c.id, data_snapshots.c["items"])
+                select(
+                    data_snapshots.c.id,
+                    data_snapshots.c["items"],
+                    suggestions.c.candidate_signal_ids,
+                    suggestions.c.strategy_version_ids,
+                )
                 .join(suggestions, suggestions.c.snapshot_id == data_snapshots.c.id)
                 .join(
                     suggestion_threads,
@@ -608,8 +636,8 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             )
             while True:
                 with conn.begin_nested() as attempt:
-                    prior = conn.execute(prior_query).first()
-                    prior_items = prior._mapping["items"] if prior else {}
+                    prior = conn.execute(prior_query).mappings().first()
+                    prior_items = prior["items"] if prior else {}
                     discovered = _bindings(conn.execute(active_query).all())
                     locked: set[uuid.UUID] = set()
                     prelock(
@@ -691,15 +719,7 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             if not rows:
                 return 0
             # Preserve frozen unaffected conclusions, not a current-state recomputation.
-            prior_rows = prior_items.get("input", {}).get("conclusions", [])
-            if not isinstance(prior_rows, list):
-                raise ValueError("invalid_carried_conclusions")
-            affected = {row.instance_id for row in rows}
-            carried = [
-                Conclusion.model_validate(raw)
-                for raw in prior_rows
-                if uuid.UUID(str(raw["instance_id"])) not in affected
-            ]
+            carried = _carried_conclusions(prior, {row.instance_id for row in rows})
             if policy is None:
                 raise ValueError("frozen_policy_missing")
             archived = archive_conclusions(
@@ -709,7 +729,7 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 rows + carried,
                 policy,
                 settings=settings,
-                carry_from_snapshot_id=prior.id if prior and carried else None,
+                carry_from_snapshot_id=prior["id"] if prior and carried else None,
             )
             sid = archived["suggestion"]["id"]
             nid, new = append(

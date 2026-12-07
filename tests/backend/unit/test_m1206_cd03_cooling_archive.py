@@ -134,6 +134,7 @@ class Batch:
         connection=None,
         high_id=None,
         valid_until=None,
+        feature_set_version=None,
     ):
         signal = self.world.signal(at, action=action)
         evidence = observation(
@@ -143,6 +144,7 @@ class Batch:
             update={
                 "security_code": code,
                 "valid_until": valid_until,
+                "feature_set_version": feature_set_version or signal.feature_set_version,
                 "evidence": [*signal.evidence, evidence],
             }
         )
@@ -1944,7 +1946,39 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
     assert release.detail["interruption_ids"] == [str(mark)]
 
 
-def _zero_match_event(batch, monkeypatch, conclusions, *, items=None, source=None, trigger="flip"):
+def _seed_prior(conn, batch, items, **references):
+    src = _id(
+        conn,
+        data_snapshots,
+        user_id=batch.user,
+        purpose="suggestion",
+        items=items,
+        hash="legacy",
+        created_at=BASE,
+    )
+    thread = _id(conn, suggestion_threads, user_id=batch.user, security_code=CODE)
+    current = _id(
+        conn,
+        suggestions,
+        user_id=batch.user,
+        thread_id=thread,
+        security_code=CODE,
+        snapshot_id=src,
+        seq_no=1,
+        origin="daily_batch",
+        data_status="fresh",
+        **references,
+    )
+    conn.execute(
+        update(suggestion_threads)
+        .where(suggestion_threads.c.id == thread)
+        .values(current_suggestion_id=current)
+    )
+
+
+def _zero_match_event(
+    batch, monkeypatch, conclusions, *, items=None, source=None, trigger="flip", seed_prior=True
+):
     from app.intraday import engine as intraday
     from app.strategy.instances.service import operate
     from app.strategy.instances.state import InstanceOp
@@ -1960,32 +1994,9 @@ def _zero_match_event(batch, monkeypatch, conclusions, *, items=None, source=Non
             licence_hmac=b"",
             tier="free",
         )
-        src = _id(
-            conn,
-            data_snapshots,
-            user_id=batch.user,
-            purpose="suggestion",
-            items={"input": {"conclusions": conclusions}} if items is None else items,
-            hash="legacy",
-            created_at=BASE,
-        )
-        thread = _id(conn, suggestion_threads, user_id=batch.user, security_code=CODE)
-        current = _id(
-            conn,
-            suggestions,
-            user_id=batch.user,
-            thread_id=thread,
-            security_code=CODE,
-            snapshot_id=src,
-            seq_no=1,
-            origin="daily_batch",
-            data_status="fresh",
-        )
-        conn.execute(
-            update(suggestion_threads)
-            .where(suggestion_threads.c.id == thread)
-            .values(current_suggestion_id=current)
-        )
+        if seed_prior:
+            prior_items = {"input": {"conclusions": conclusions}} if items is None else items
+            _seed_prior(conn, batch, prior_items)
         version = conn.scalar(
             select(strategy_instances.c.strategy_version_id).where(
                 strategy_instances.c.id == batch.owner.instance
@@ -2457,6 +2468,51 @@ def test_consumption_marker_requires_uuid_array(batch, shape):
         assert dismissed.detail["interruption_ids"] == [key]
 
 
+@pytest.mark.parametrize(("uppercase", "expected"), [(True, "drafted"), (False, "released")])
+def test_wrong_direction_consumption_matches_legacy_spelling(batch, uppercase, expected):
+    sid = batch.add().candidate_signal_id
+    # 90791172 compared str(event.id) to the original JSON strings, even on open → drafted.
+    key = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001")
+    events = candidate_signal_events
+    with batch.world.engine.begin() as conn:
+        draft = _id(
+            conn,
+            plan_drafts,
+            user_id=batch.user,
+            security_code=CODE,
+            action="buy",
+            signal_ids=[sid],
+            created_at=BASE,
+            expires_at=_bj(9),
+        )
+        spelling = str(key).upper() if uppercase else str(key)
+        _history_event(conn, sid, "open", "drafted", {"interruption_ids": [spelling]})
+        conn.execute(
+            insert(events).values(
+                id=key,
+                signal_id=sid,
+                from_state="drafted",
+                to_state="blocked",
+                at=BASE,
+                cause="executability_check",
+                detail={"pending_draft_ids": [str(draft)]},
+            )
+        )
+        conn.execute(
+            update(candidate_signals)
+            .where(candidate_signals.c.id == sid)
+            .values(state="blocked", state_changed_at=BASE)
+        )
+    batch.restrict(_bj(8))
+    batch.archive()
+    assert len(batch.schedule(_bj(8))) == 1
+    (signal,), (original,), history = contents(batch.world, candidate_signals, plan_drafts, events)
+    assert (signal.state, original.id, original.status) == (expected, draft, "pending")
+    (exit_event,) = [event for event in history if event.from_state == "blocked"]
+    assert exit_event.to_state == expected
+    assert (exit_event.detail or {}).get("interruption_ids") == ([str(key)] if uppercase else None)
+
+
 def _intraday_products(batch):
     from app.db.tables.notify import notifications
     from app.intraday import engine as intraday
@@ -2562,7 +2618,7 @@ def test_prior_key_discovery_retains_usable_uuid_fields():
     assert intraday._prior_ids(items, "strategy_version_id") == {version}
 
 
-def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip"):
+def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip", seed_prior=True):
     from app.db.tables.strategy import (
         feature_catalog,
         strategy_card_versions,
@@ -2663,7 +2719,9 @@ def _runnable_event(batch, monkeypatch, *, prior=None, trigger="flip"):
             "factors": [{"date": day, "available_at": stamp, "value": "1"}],
             "quote": {"price": "10", "t": BASE.isoformat(), "is_suspended": False},
         }
-    eid = _zero_match_event(batch, monkeypatch, [], items=prior, source=raw, trigger=trigger)
+    eid = _zero_match_event(
+        batch, monkeypatch, [], items=prior, source=raw, trigger=trigger, seed_prior=seed_prior
+    )
     with batch.world.engine.begin() as conn:
         operate(conn, batch.user, batch.owner.instance, InstanceOp.RESUME)
     return eid
@@ -2706,6 +2764,79 @@ def test_intraday_invalid_carried_row_rolls_back_projection(batch, monkeypatch, 
     assert "intraday_handoff_failed:ValidationError" in caplog.text
     assert contents(batch.world, intraday.signal_event_projections) == [[]]
     assert _intraday_products(batch) == before
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["missing-input", "missing-conclusions", "candidate-mismatch", "version-mismatch", "intact"],
+)
+def test_intraday_preserves_paused_prior_references(batch, monkeypatch, caplog, shape):
+    from app.features.pipeline import FEATURE_SET_VERSION
+    from app.intraday import engine as intraday
+    from app.strategy.instances.service import operate
+    from app.strategy.instances.state import InstanceOp
+
+    peer = batch.add(feature_set_version=FEATURE_SET_VERSION)
+    if shape == "intact":
+        batch.archive()
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False)
+    with batch.world.engine.begin() as conn:
+        operate(conn, batch.user, peer.instance_id, InstanceOp.PAUSE)
+        if shape != "intact":
+            items = {
+                "missing-input": {},
+                "missing-conclusions": {"input": {}},
+                "candidate-mismatch": {"input": {"conclusions": []}},
+                "version-mismatch": {"input": {"conclusions": []}},
+            }[shape]
+            _seed_prior(
+                conn,
+                batch,
+                items,
+                candidate_signal_ids=[peer.candidate_signal_id] if shape != "version-mismatch" else [],
+                strategy_version_ids=[peer.strategy_version_id] if shape != "candidate-mismatch" else [],
+            )
+
+    monkeypatch.setattr(intraday, "publish", lambda *_: None)
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    before = _intraday_products(batch)
+    result = intraday.handoff(batch.world.settings, eid, None)
+    if shape == "intact":
+        assert result == 1
+        ((projection,),) = contents(batch.world, intraday.signal_event_projections)
+        assert projection.instance_ids == [batch.owner.instance]
+        (current,) = [row for row in contents(batch.world, suggestions)[0] if row.seq_no == 2]
+        assert set(current.candidate_signal_ids) == {
+            peer.candidate_signal_id, projection.candidate_signal_id
+        }
+        ((source,),) = contents(batch.world, intraday.signal_events)
+        assert set(current.strategy_version_ids) == {
+            peer.strategy_version_id, source.strategy_version_id
+        }
+    else:
+        assert result == 0
+        assert "intraday_handoff_failed:ValueError" in caplog.text
+        assert contents(batch.world, intraday.signal_event_projections) == [[]]
+        assert _intraday_products(batch) == before
+
+
+@pytest.mark.parametrize("scenario", ["flip", "stale", "zero-match"])
+def test_intraday_without_prior_commits_projection(batch, monkeypatch, caplog, scenario):
+    from app.intraday import engine as intraday
+
+    if scenario == "zero-match":
+        eid = _zero_match_event(batch, monkeypatch, [], seed_prior=False)
+    else:
+        eid = _runnable_event(batch, monkeypatch, seed_prior=False, trigger=scenario)
+    monkeypatch.setattr(intraday, "publish", lambda *_: None)
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    assert intraday.handoff(batch.world.settings, eid, None) == int(scenario == "flip")
+    (projection,), versions = contents(batch.world, intraday.signal_event_projections, suggestions)
+    assert projection.event_id == eid
+    assert projection.instance_ids == ([] if scenario == "zero-match" else [batch.owner.instance])
+    assert (projection.candidate_signal_id is not None) == (scenario == "flip")
+    assert [row.seq_no for row in versions] == ([1] if scenario == "flip" else [])
+    assert "intraday_handoff_failed" not in caplog.text
 
 
 @pytest.mark.parametrize("change", ["resume-before", "resume-after", "resume-empty", "create", "derive", "pause"])
