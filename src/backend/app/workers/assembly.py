@@ -14,19 +14,24 @@ from sqlalchemy import Connection, Row, insert, select
 from app.config import Settings, get_settings
 from app.db.tables.market import trading_calendar
 from app.db.tables.reviews import data_snapshots
+from app.risk import events
 from app.risk.evaluation import assessed
 from app.risk.evaluation import inputs as risk_inputs
 from app.risk.events import configured_cooling_off_days
-from app.risk.events import record as record_risk_events
 from app.schemas.enums import Action, Dimension, GapReason, Horizon
 from app.signals.models import Gap, MarketFacts, SignalInput, Stops
-from app.signals.service import add_same_template_gap, same_template_cooldown, write_candidate
+from app.signals.service import (
+    add_same_template_gap,
+    attach_cooling_to_candidates,
+    same_template_cooldown,
+    write_candidate,
+)
 from app.signals.service import snapshot_items as signal_items
 from app.strategy.cards.dsl import Interpreter, parse
 from app.suggestions.confidence import components, numeric
 from app.suggestions.models import Conclusion, SuggestionInput
 from app.suggestions.risk import apply_risk, effective_config
-from app.suggestions.service import archive
+from app.suggestions.service import archive_locked, lock_archive
 from app.suggestions.service import snapshot_items as suggestion_items
 
 
@@ -331,6 +336,9 @@ def archive_conclusions(
     settings: Settings | None = None,
     carry_from_snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
+    if not rows:
+        raise ValueError("empty_archive_conclusions")
+    events.lock_risk(conn, owner)
     at = max(r.signal.created_at for r in rows)
     raw = {
         "engine_policy_id": policy.id,
@@ -351,49 +359,58 @@ def archive_conclusions(
         identity = {"input": identity, "carried_from_snapshot_id": str(carry_from_snapshot_id)}
     identifier = uuid.uuid5(uuid.NAMESPACE_URL, canonical(identity))
     content = content.model_copy(update={"snapshot_id": identifier})
-    from app.suggestions.service import verified_carried
-
-    prior = verified_carried(conn, owner, code, carry_from_snapshot_id, at)
-    retained = {
-        row.instance_id for row in rows if prior.get(row.instance_id) == row.model_dump(mode="json")
-    }
     payload = suggestion_items(content)
     if carry_from_snapshot_id is not None:
         payload["carried_from_snapshot_id"] = str(carry_from_snapshot_id)
+    lock_archive(conn, owner, content)
     persist(conn, owner, identifier, payload, at)
-    archived = archive(
-        conn, user_id=owner, content=content, carry_from_snapshot_id=carry_from_snapshot_id
-    )
-    risk_config = None
-    for row in rows:
-        if row.instance_id in retained:
-            continue
-        snapshot = conn.execute(
-            select(data_snapshots).where(
-                data_snapshots.c.id == row.signal.snapshot_id,
-                data_snapshots.c.user_id == owner,
+    pending: list[events.Projection] = []
+
+    def prepare_gates(fresh: list[Conclusion], name: str) -> None:
+        risk_config = None
+        for row in fresh:
+            snapshot = conn.execute(
+                select(data_snapshots).where(
+                    data_snapshots.c.id == row.signal.snapshot_id,
+                    data_snapshots.c.user_id == owner,
+                )
+            ).one()
+            cached = snapshot._mapping["items"]
+            # Old immutable snapshots have no new evaluation and remain unchanged.
+            controls = cached.get("risk_control_evaluation", [])
+            if controls == []:
+                continue
+            if risk_config is None:
+                defaults = (settings or get_settings()).business.risk_controls
+                risk_config = effective_config(conn, owner, defaults)
+            account = cached.get("risk_account_id")
+            events.prepare(
+                conn,
+                pending,
+                owner=owner,
+                account_id=uuid.UUID(account) if account else None,
+                instance_id=row.instance_id,
+                code=code,
+                name=name,
+                controls=controls,
+                evidence=[e.model_dump(mode="json") for e in row.signal.evidence],
+                at=at,
+                evaluated_at=row.signal.created_at,
+                cooling_off_days=configured_cooling_off_days(risk_config),
             )
-        ).one()
-        cached = snapshot._mapping["items"]
-        # Old immutable snapshots have no new evaluation and remain unchanged.
-        controls = cached.get("risk_control_evaluation", [])
-        if controls == []:
-            continue
-        if risk_config is None:
-            defaults = (settings or get_settings()).business.risk_controls
-            risk_config = effective_config(conn, owner, defaults)
-        account = cached.get("risk_account_id")
-        record_risk_events(
+        attach_cooling_to_candidates(
             conn,
-            owner=owner,
-            account_id=uuid.UUID(account) if account else None,
-            instance_id=row.instance_id,
-            code=code,
-            name=archived["suggestion"]["name"],
-            controls=controls,
-            evidence=[e.model_dump(mode="json") for e in row.signal.evidence],
-            at=at,
-            suggestion_id=uuid.UUID(archived["suggestion"]["id"]),
-            cooling_off_days=configured_cooling_off_days(risk_config),
+            owner,
+            {row.candidate_signal_id for row in fresh if row.candidate_signal_id is not None},
+            at,
         )
+
+    archived = archive_locked(
+        conn,
+        user_id=owner,
+        content=content,
+        carry_from_snapshot_id=carry_from_snapshot_id,
+        prepare_gates=prepare_gates,
+    )
+    events.append_projections(conn, pending, uuid.UUID(archived["suggestion"]["id"]))
     return archived

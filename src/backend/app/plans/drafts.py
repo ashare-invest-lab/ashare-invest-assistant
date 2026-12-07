@@ -29,10 +29,35 @@ from app.market_rules.lots import check_qty
 from app.plans import service as s
 from app.plans.api import Paging, page, statuses
 from app.plans.models import Confirm, Confirmed, DraftInput, PlanDraft, PlanInput
-from app.signals.service import active_cooling, release_due_schedule_reasons
+from app.signals.locks import prelock
+from app.signals.service import database_now, legacy_cooling, release_due_schedule_reasons
 from app.signals.service import transition as signal_transition
 
 router = APIRouter(tags=["plan-drafts"])
+
+
+def lock_draft_inputs(
+    conn: Connection,
+    owner: uuid.UUID,
+    ids: list[uuid.UUID],
+    *,
+    draft_ids: tuple[uuid.UUID, ...] = (),
+) -> None:
+    signals = conn.execute(
+        select(
+            candidate_signals.c.security_code,
+            candidate_signals.c.instance_id,
+            candidate_signals.c.strategy_version_id,
+        ).where(candidate_signals.c.id.in_(ids), candidate_signals.c.user_id == owner)
+    ).all()
+    prelock(
+        conn,
+        owner,
+        {r.security_code for r in signals},
+        (r.instance_id for r in signals),
+        versions=(r.strategy_version_id for r in signals),
+        draft_ids=draft_ids,
+    )
 
 
 def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list[Row[Any]]:
@@ -61,12 +86,12 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
         life = conn.execute(
             select(strategy_versions.c.lifecycle)
             .where(strategy_versions.c.id == actual)
-            .with_for_update()
+            .with_for_update(read=True)
         ).scalar_one_or_none()
         stored = conn.execute(
             select(strategy_versions.c.lifecycle)
             .where(strategy_versions.c.id == r.strategy_version_id)
-            .with_for_update()
+            .with_for_update(read=True)
         ).scalar_one_or_none()
         if life not in {"published", "observing"} or stored not in {"published", "observing"}:
             raise AppError(E.STRATEGY_VERSION_NOT_RUNNABLE, details={"lifecycle": life or stored})
@@ -102,18 +127,14 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
         raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={"reason_ids": [str(x) for x in reasons]})
     # Older releases may have expired the first of several overlapping restrictions.
     # Protect generation and confirmation without rewriting those historical events.
-    released = conn.execute(select(
-        non_executable_reasons.c.id, non_executable_reasons.c.signal_id,
-    ).where(
-        non_executable_reasons.c.user_id == owner, non_executable_reasons.c.signal_id.in_(ids),
-        non_executable_reasons.c.code == "COOLING_OFF",
-        non_executable_reasons.c.status == "released",
-    )).all()
-    cooling = active_cooling(conn, owner, {r.signal_id for r in released}, now)
-    if cooling:
-        raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={
-            "reason_ids": [str(r.id) for r in released if r.signal_id in cooling],
-        })
+    cooling = legacy_cooling(owner, database_now(conn))
+    projected_ids = conn.scalars(
+        select(cooling.c.cooling_reason_id).where(cooling.c.id.in_(ids)).order_by(cooling.c.id)
+    ).all()
+    if projected_ids:
+        raise AppError(
+            E.SIGNAL_NOT_EXECUTABLE, details={"reason_ids": [str(i) for i in projected_ids]}
+        )
     if any(
         not any(
             ref.get("role") in {"entry", "exit", "weakening"} and ref.get("passed") is True
@@ -133,6 +154,7 @@ def generate(
         s.owner_lock(conn, auth.user_id)
         from app.plans.generation import generate as assemble
 
+        lock_draft_inputs(conn, auth.user_id, body.signal_ids)
         signals = candidates(conn, auth.user_id, body.signal_ids)
         from app.plans.budgets import BudgetExhaustedError, block
 
@@ -221,7 +243,11 @@ def confirm(
 
     with engine.begin() as conn:
         s.owner_lock(conn, auth.user_id)
+        discovered = own(conn, auth.user_id, identifier)
+        lock_draft_inputs(conn, auth.user_id, discovered.signal_ids, draft_ids=(identifier,))
         d = own(conn, auth.user_id, identifier, True)
+        if d.signal_ids != discovered.signal_ids:
+            raise ValueError("transaction_lock_scope_changed")
         prior = conn.execute(
             select(plan_draft_confirmations).where(
                 plan_draft_confirmations.c.draft_id == identifier,

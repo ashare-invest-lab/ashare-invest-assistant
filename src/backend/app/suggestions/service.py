@@ -7,9 +7,10 @@ import datetime as dt
 import hashlib
 import json
 import uuid
+from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import Connection, insert, select, text, update
+from sqlalchemy import Connection, insert, select, update
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
@@ -21,6 +22,7 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import candidate_signals, non_executable_reasons
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.db.tables.users import users
+from app.signals.locks import owner_lock, prelock
 from app.signals.service import TERMINAL
 from app.suggestions.aggregate import assemble
 from app.suggestions.models import Conclusion, SuggestionInput
@@ -141,9 +143,7 @@ def verified_carried(
     return {c.instance_id: c.model_dump(mode="json") for c in prior.conclusions}
 
 
-def carried_candidate(
-    conn: Connection, owner: uuid.UUID, item: Conclusion, instance: Any
-) -> dict[str, Any] | None:
+def _bound_carried_candidate(conn: Connection, owner: uuid.UUID, item: Conclusion) -> Any:
     """Keep the historical conclusion; current execution gates remain conservative."""
     if item.candidate_signal_id is None:
         return None
@@ -164,6 +164,15 @@ def carried_candidate(
         item.signal.security_code,
     ):
         raise ValueError("carried_candidate_binding")
+    return row
+
+
+def carried_candidate(
+    conn: Connection, owner: uuid.UUID, item: Conclusion, instance: Any
+) -> dict[str, Any] | None:
+    row = _bound_carried_candidate(conn, owner, item)
+    if row is None:
+        return None
     reasons = list(
         conn.execute(
             select(non_executable_reasons.c.id).where(
@@ -193,6 +202,18 @@ def carried_candidate(
     }
 
 
+def lock_archive(conn: Connection, user_id: uuid.UUID, content: SuggestionInput) -> None:
+    owner_lock(conn, user_id)
+    prelock(
+        conn,
+        user_id,
+        [content.security_code],
+        (c.instance_id for c in content.conclusions),
+        versions=(c.strategy_version_id for c in content.conclusions),
+        archive=True,
+    )
+
+
 def archive(
     conn: Connection,
     *,
@@ -201,13 +222,29 @@ def archive(
     origin: str = "daily_batch",
     carry_from_snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(user_id)}
+    lock_archive(conn, user_id, content)
+    return archive_locked(
+        conn,
+        user_id=user_id,
+        content=content,
+        origin=origin,
+        carry_from_snapshot_id=carry_from_snapshot_id,
     )
-    user = conn.execute(select(users).where(users.c.id == user_id).with_for_update()).one_or_none()
+
+
+def archive_locked(
+    conn: Connection,
+    *,
+    user_id: uuid.UUID,
+    content: SuggestionInput,
+    origin: str = "daily_batch",
+    carry_from_snapshot_id: uuid.UUID | None = None,
+    prepare_gates: Callable[[list[Conclusion], str], None] | None = None,
+) -> dict[str, Any]:
+    """Validate and archive after locking all the participating rows on this connection."""
+    user = conn.execute(select(users).where(users.c.id == user_id)).one_or_none()
     if user is None or user.status != "approved":
         raise AppError(ErrorCode.ACCOUNT_NOT_APPROVED)
-    # Same lock order as T-B74: owner first, then instance/version/account.
     joint = owned_snapshot(conn, user_id, content.snapshot_id)
     expected = snapshot_items(content)
     if carry_from_snapshot_id is not None:
@@ -215,7 +252,7 @@ def archive(
     if joint.items != expected or joint.created_at > content.created_at:
         raise ValueError("suggestion_snapshot_input_mismatch")
     market = conn.execute(
-        select(securities).where(securities.c.code == content.security_code).with_for_update()
+        select(securities).where(securities.c.code == content.security_code)
     ).one_or_none()
     if market is None or market.type != "stock" or market.listing_status != "listed":
         raise ValueError("suggestion_security_not_supported")
@@ -223,25 +260,22 @@ def archive(
         conn, user_id, content.security_code, carry_from_snapshot_id, content.created_at
     )
     retained = set()
-    candidates: dict[str, dict[str, Any]] = {}
+    instances = {}
     for conclusion in sorted(
         content.conclusions, key=lambda c: (str(c.strategy_version_id), str(c.instance_id))
     ):
         instance = conn.execute(
-            select(strategy_instances)
-            .where(
+            select(strategy_instances).where(
                 strategy_instances.c.id == conclusion.instance_id,
                 strategy_instances.c.user_id == user_id,
             )
-            .with_for_update()
         ).one_or_none()
         if instance is None:
             raise AppError(ErrorCode.NOT_FOUND)
+        instances[conclusion.instance_id] = instance
         if carried.get(conclusion.instance_id) == conclusion.model_dump(mode="json"):
+            _bound_carried_candidate(conn, user_id, conclusion)
             retained.add(conclusion.instance_id)
-            state = carried_candidate(conn, user_id, conclusion, instance)
-            if state is not None:
-                candidates[str(conclusion.candidate_signal_id)] = state
             continue
         if (
             instance.status != "active"
@@ -250,13 +284,11 @@ def archive(
         ):
             raise ValueError("suggestion_instance_not_active_or_version_mismatch")
         account = conn.execute(
-            select(accounts)
-            .where(
+            select(accounts).where(
                 accounts.c.id == instance.account_id,
                 accounts.c.user_id == user_id,
                 accounts.c.archived_at.is_(None),
             )
-            .with_for_update()
         ).one_or_none()
         if account is None:
             raise AppError(ErrorCode.NOT_FOUND)
@@ -265,9 +297,9 @@ def archive(
         ):
             raise ValueError("suggestion_scope_mismatch")
         version = conn.execute(
-            select(strategy_versions)
-            .where(strategy_versions.c.id == conclusion.strategy_version_id)
-            .with_for_update()
+            select(strategy_versions).where(
+                strategy_versions.c.id == conclusion.strategy_version_id
+            )
         ).one()
         strategy = conn.execute(
             select(strategies).where(strategies.c.id == version.strategy_id)
@@ -325,9 +357,9 @@ def archive(
         identifier = conclusion.candidate_signal_id
         if identifier is not None:
             candidate = conn.execute(
-                select(candidate_signals)
-                .where(candidate_signals.c.id == identifier, candidate_signals.c.user_id == user_id)
-                .with_for_update()
+                select(candidate_signals).where(
+                    candidate_signals.c.id == identifier, candidate_signals.c.user_id == user_id
+                )
             ).one_or_none()
             if candidate is None:
                 raise AppError(ErrorCode.NOT_FOUND)
@@ -358,22 +390,7 @@ def archive(
                 expected = conclusion.signal.model_dump(mode="json")[field]
                 if getattr(candidate, field) != expected:
                     raise ValueError("suggestion_candidate_body_mismatch")
-            active = [
-                str(v)
-                for v in conn.execute(
-                    select(non_executable_reasons.c.id).where(
-                        non_executable_reasons.c.signal_id == identifier,
-                        non_executable_reasons.c.user_id == user_id,
-                        non_executable_reasons.c.status == "active",
-                    )
-                ).scalars()
-            ]
-            candidates[str(identifier)] = {
-                "blocked": bool(active) or candidate.state == "blocked",
-                "reason_ids": active,
-            }
-    body = assemble(content, candidates)
-    body["engine_policy"] = None
+    policy_view = None
     if content.engine_policy_id is not None:
         from app.db.tables.strategy import engine_policies
         from app.suggestions.confidence import ConfidenceComponents
@@ -391,10 +408,21 @@ def archive(
                 source.items.get("content_sha256"),
             ) != (policy.version_no, policy.config["content_sha256"]):
                 raise ValueError("candidate_policy_snapshot_mismatch")
-        body["engine_policy"] = {
+        policy_view = {
             "version_no": policy.version_no,
             "content_sha256": policy.config["content_sha256"],
         }
+    if prepare_gates is not None:
+        prepare_gates(
+            [c for c in content.conclusions if c.instance_id not in retained], market.name
+        )
+    candidates = {}
+    for item in content.conclusions:
+        state = carried_candidate(conn, user_id, item, instances[item.instance_id])
+        if state is not None:
+            candidates[str(item.candidate_signal_id)] = state
+    body = assemble(content, candidates)
+    body["engine_policy"] = policy_view
     if any(c.lifecycle == "simulating" for c in content.conclusions):
         body["explanation"]["text"] = "模拟中；不生成计划草案。" + body["explanation"]["text"]
     fingerprint = hashlib.sha256(
@@ -405,9 +433,9 @@ def archive(
         ).encode()
     ).hexdigest()
     thread = conn.execute(
-        select(threads)
-        .where(threads.c.user_id == user_id, threads.c.security_code == content.security_code)
-        .with_for_update()
+        select(threads).where(
+            threads.c.user_id == user_id, threads.c.security_code == content.security_code
+        )
     ).one_or_none()
     prior = (
         owned(conn, user_id, thread.current_suggestion_id)

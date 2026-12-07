@@ -347,17 +347,37 @@ def create_restriction(
     rds: RedisDep,
     idempotency_key: idempotency.KeyHeader = None,
 ) -> Restriction:
-    now = _now()
-
     def perform() -> tuple[int, Any]:
-        _validate_until(body, now)
         identifier = uuid.uuid4()
         with engine.begin() as conn:
+            # Cover existing rows of this exact target, including an empty initial set.
+            conn.execute(
+                text("""
+                WITH guard AS MATERIALIZED (
+                    SELECT CAST(CAST(:owner AS text) AS uuid) AS owner,
+                           pg_advisory_xact_lock(hashtextextended(:owner,74))
+                )
+                SELECT existing.id FROM guard LEFT JOIN LATERAL (
+                    SELECT id FROM app.user_restrictions WHERE user_id=guard.owner
+                        AND target_type=:target AND target_id=:identifier
+                        AND kind=:kind AND removed_at IS NULL ORDER BY id FOR UPDATE
+                ) AS existing ON true
+            """),
+                {
+                    "owner": str(auth.user_id),
+                    "target": body.target_type,
+                    "identifier": body.target_id,
+                    "kind": body.kind.value,
+                },
+            )
+            now = _now()
+            _validate_until(body, now)
             _validate_target(conn, body, auth.user_id)
             conn.execute(
                 insert(user_restrictions).values(
                     id=identifier,
                     user_id=auth.user_id,
+                    created_at=func.clock_timestamp(),
                     kind=body.kind.value,
                     target_type=body.target_type,
                     target_id=body.target_id,
@@ -393,20 +413,28 @@ def delete_restriction(
     auth: AuthDep,
     engine: EngineDep,
 ) -> RestrictionDelete:
-    removed_at = _now()
     with engine.begin() as conn:
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
             {"owner": str(auth.user_id)},
         )
-        row = conn.execute(
+        removed_at = _now()
+        # Materialize the ordered row locks before selecting the requested projection.
+        locked = (
             select(user_restrictions)
             .where(
-                user_restrictions.c.id == restriction_id,
                 user_restrictions.c.user_id == auth.user_id,
+                or_(
+                    user_restrictions.c.id == restriction_id,
+                    user_restrictions.c.removed_at.is_(None),
+                ),
             )
+            .order_by(user_restrictions.c.id)
             .with_for_update()
-        ).first()
+            .cte("locked_restrictions")
+            .prefix_with("MATERIALIZED")
+        )
+        row = conn.execute(select(locked).where(locked.c.id == restriction_id)).first()
         if row is None:
             raise AppError(ErrorCode.NOT_FOUND)
         if row.removed_at is not None:

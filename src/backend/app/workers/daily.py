@@ -10,7 +10,7 @@ from typing import Any
 from sqlalchemy import Connection, Row, insert, select, text, true, update
 
 from app.aggregates.service import select_account
-from app.api.v1.portfolio import _account
+from app.api.v1.portfolio import _account, _Pos
 from app.config import Settings
 from app.db.tables.market import securities
 from app.db.tables.realtime import pipeline_runs
@@ -33,6 +33,8 @@ from app.marketdata.daily_snapshot import (
 )
 from app.replay.baseline import VERSION, require_isolated
 from app.reports.service import build, canonical, covered
+from app.risk.events import lock_risk
+from app.signals.locks import prelock
 from app.strategy.runtime import runnable
 from app.workers.assembly import archive_conclusions, conclusion
 
@@ -40,6 +42,24 @@ ANALYZE = "daily_analysis"
 REPORT = "daily_report"
 RECOVER = "daily_recover"
 BEIJING = dt.timezone(dt.timedelta(hours=8))
+
+
+def _analysis_scope(
+    conn: Connection, owner: uuid.UUID, date: dt.date
+) -> tuple[uuid.UUID | None, dict[str, _Pos], set[str], list[Row[Any]]]:
+    account_id = select_account(conn, owner, None)
+    positions = _account(conn, account_id, date).positions if account_id else {}
+    watches = conn.scalars(
+        select(watchlist_items.c.security_code).where(
+            watchlist_items.c.user_id == owner, watchlist_items.c.removed_at.is_(None)
+        )
+    )
+    instances = conn.execute(
+        select(strategy_instances)
+        .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
+        .order_by(strategy_instances.c.id)
+    ).all()
+    return account_id, positions, set(positions).union(watches), list(instances)
 
 
 def analyze(
@@ -50,28 +70,23 @@ def analyze(
     role: str,
     policy: Row[Any] | None = None,
 ) -> dict[str, Any]:
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(owner)}
-    )
+    lock_risk(conn, owner)
     assembled: dict[str, list[Any]] = {}
-    watches = set(
-        conn.execute(
-            select(watchlist_items.c.security_code).where(
-                watchlist_items.c.user_id == owner, watchlist_items.c.removed_at.is_(None)
-            )
-        ).scalars()
-    )
-    account_id = select_account(conn, owner, None)
-    account = _account(conn, account_id, date) if account_id else None
-    positions = account.positions if account else {}
     issues: list[str] = []
     evaluations: list[dict[str, Any]] = []
     bindings: list[dict[str, Any]] = []
-    instances = conn.execute(
-        select(strategy_instances)
-        .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
-        .order_by(strategy_instances.c.id)
-    ).all()
+    account_id, positions, codes, instances = _analysis_scope(conn, owner, date)
+    while True:
+        instance_ids = {i.id for i in instances}
+        with conn.begin_nested() as attempt:
+            prelock(conn, owner, codes, instance_ids, archive=True)
+            account_id, positions, current_codes, instances = _analysis_scope(conn, owner, date)
+            if current_codes <= codes and all(i.id in instance_ids for i in instances):
+                codes = current_codes
+                break
+            # New keys need earlier locks. Drop this attempt's locks and rediscover in order.
+            attempt.rollback()
+            codes = current_codes
     if not instances:
         issues.append("active_instances_missing")
     owned_ready = False
@@ -172,14 +187,14 @@ def analyze(
                     "runtime_source_gate:" + g["path"] + ":" + g["issue"] for g in source_gaps
                 )
                 continue
-        codes = (
-            sorted(set(positions) | watches)
+        instance_codes = (
+            sorted(codes)
             if instance.scope == "account" and instance.account_id == account_id
             else [instance.security_code]
-            if instance.scope == "security" and instance.security_code in set(positions) | watches
+            if instance.scope == "security" and instance.security_code in codes
             else []
         )
-        for code in codes:
+        for code in instance_codes:
             security = conn.execute(
                 select(securities.c.type, securities.c.listing_status).where(
                     securities.c.code == code

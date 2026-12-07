@@ -125,7 +125,7 @@ def refresh_reasons(
 
     from app.db.tables.signals import non_executable_reasons, reason_status_events
     from app.db.tables.strategy import strategy_instances
-    from app.signals.service import transition
+    from app.signals.service import release_last_reason
 
     for signal in signals:
         if signal.proposed_action not in {"buy", "add"}:
@@ -166,14 +166,9 @@ def refresh_reasons(
                     at=at,
                 )
             )
-        other = conn.execute(
-            select(non_executable_reasons.c.id).where(
-                non_executable_reasons.c.signal_id == signal.id,
-                non_executable_reasons.c.status == "active",
-            )
-        ).first()
-        if signal.state == "blocked" and other is None:
-            transition(conn, signal, "released", "executability_check", at, {"budget": "rechecked"})
+        release_last_reason(
+            conn, signal, at, cause="executability_check", detail={"budget": "rechecked"}
+        )
 
 
 def block(

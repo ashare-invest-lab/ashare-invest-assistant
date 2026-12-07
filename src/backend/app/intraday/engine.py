@@ -526,6 +526,18 @@ def primary_instance(
     return next((i for i in instances if i.id in candidates), instances[0] if instances else None)
 
 
+def _prior_ids(rows: list[Any], field: str) -> set[uuid.UUID]:
+    # Discovery only. Validate carried conclusions when the event actually produces rows.
+    result = set()
+    for raw in rows:
+        if isinstance(raw, dict) and raw.get(field) is not None:
+            try:
+                result.add(uuid.UUID(str(raw[field])))
+            except ValueError:
+                continue
+    return result
+
+
 def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
     from app.db.tables.realtime import suggestion_threads, suggestions
     from app.suggestions.models import Conclusion
@@ -544,10 +556,10 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             holder = scope(conn, event.source_licence_id)
             if holder is None:
                 return 0
-            conn.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
-                {"owner": str(holder.user_id)},
-            )
+            from app.risk.events import lock_risk
+            from app.signals.locks import prelock
+
+            lock_risk(conn, holder.user_id)
             if conn.execute(
                 select(signal_event_projections.c.event_id).where(
                     signal_event_projections.c.event_id == event.id,
@@ -555,6 +567,47 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 )
             ).first():
                 return 0
+            prior = conn.execute(
+                select(data_snapshots.c.id, data_snapshots.c["items"])
+                .join(suggestions, suggestions.c.snapshot_id == data_snapshots.c.id)
+                .join(
+                    suggestion_threads,
+                    suggestion_threads.c.current_suggestion_id == suggestions.c.id,
+                )
+                .where(
+                    suggestion_threads.c.user_id == holder.user_id,
+                    suggestion_threads.c.security_code == event.security_code,
+                    suggestions.c.user_id == holder.user_id,
+                    data_snapshots.c.user_id == holder.user_id,
+                    suggestions.c.security_code == event.security_code,
+                )
+                .order_by(suggestions.c.created_at.desc(), suggestions.c.id.desc())
+                .limit(1)
+            ).first()
+            prior_rows = (
+                (prior._mapping["items"] if prior else {}).get("input", {}).get("conclusions", [])
+            )
+            scoped = (
+                conn.execute(
+                    select(strategy_instances.c.id).where(
+                        strategy_instances.c.user_id == holder.user_id,
+                        strategy_instances.c.status == "active",
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            prelock(
+                conn,
+                holder.user_id,
+                [event.security_code],
+                {*scoped, *_prior_ids(prior_rows, "instance_id")},
+                versions=[
+                    event.strategy_version_id,
+                    *_prior_ids(prior_rows, "strategy_version_id"),
+                ],
+                archive=True,
+            )
             instances = matching(conn, event, holder)
             rows = []
             policy = conn.execute(
@@ -617,29 +670,10 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
             if not rows:
                 return 0
             # Preserve frozen unaffected conclusions, not a current-state recomputation.
-            prior = conn.execute(
-                select(data_snapshots.c.id, data_snapshots.c["items"])
-                .join(suggestions, suggestions.c.snapshot_id == data_snapshots.c.id)
-                .join(
-                    suggestion_threads,
-                    suggestion_threads.c.current_suggestion_id == suggestions.c.id,
-                )
-                .where(
-                    suggestion_threads.c.user_id == holder.user_id,
-                    suggestion_threads.c.security_code == event.security_code,
-                    suggestions.c.user_id == holder.user_id,
-                    data_snapshots.c.user_id == holder.user_id,
-                    suggestions.c.security_code == event.security_code,
-                )
-                .order_by(suggestions.c.created_at.desc(), suggestions.c.id.desc())
-                .limit(1)
-            ).first()
             affected = {row.instance_id for row in rows}
             carried = [
                 Conclusion.model_validate(raw)
-                for raw in (prior._mapping["items"] if prior else {})
-                .get("input", {})
-                .get("conclusions", [])
+                for raw in prior_rows
                 if uuid.UUID(str(raw["instance_id"])) not in affected
             ]
             if policy is None:

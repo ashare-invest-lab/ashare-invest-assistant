@@ -24,7 +24,7 @@ from app.db.tables.strategy import (
 )
 from app.db.tables.strategy import strategy_instances as instances
 from app.db.tables.strategy import strategy_versions as versions
-from app.db.tables.users import user_profiles
+from app.db.tables.users import user_profiles, users
 from app.strategy.eligibility import ensure_strategy_eligible
 from app.strategy.instances.service import event, owned
 from app.suggestions.risk import CONTROL_FIELDS, effective_config
@@ -164,12 +164,14 @@ def create(
     budget: Decimal | None,
     risk_config: RiskControlsConfig,
 ) -> dict[str, Any]:
+    # Lock the FK parent before the account, in the same order as draft admission.
+    owner = select(users.c.id).where(users.c.id == user_id).with_for_update(read=True)
     # Lock account before constructing any derived version or writing an instance.
     account = conn.execute(
         select(accounts.c.id)
         .where(
             accounts.c.id == account_id,
-            accounts.c.user_id == user_id,
+            accounts.c.user_id == owner.scalar_subquery(),
             accounts.c.archived_at.is_(None),
         )
         .with_for_update()

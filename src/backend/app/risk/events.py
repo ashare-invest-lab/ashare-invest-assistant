@@ -7,11 +7,26 @@ import json
 import logging
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from itertools import groupby
 from operator import itemgetter
 from typing import Any
 
-from sqlalchemy import Connection, DateTime, Select, Uuid, cast, func, insert, or_, select, text
+from sqlalchemy import (
+    Connection,
+    DateTime,
+    Select,
+    Uuid,
+    cast,
+    func,
+    insert,
+    literal,
+    or_,
+    select,
+    text,
+    union_all,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config_files import RiskControlsConfig
@@ -63,16 +78,72 @@ def _earliest_stop_loss_time(
     )
 
 
+@dataclass
+class Projection:
+    id: uuid.UUID
+    owner: uuid.UUID
+    code: str
+    created_at: dt.datetime
+    detail: dict[str, Any]
+    bind_payload: bool
+
+
+def lock_risk(conn: Connection, owner: uuid.UUID) -> None:
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
+        {"owner": str(owner)},
+    )
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": "risk-events:" + str(owner)},
+    )
+
+
+def append_projections(
+    conn: Connection, pending: list[Projection], suggestion_id: uuid.UUID | None
+) -> None:
+    for projection in pending:
+        payload = projection.detail["payload"]
+        if projection.bind_payload:
+            payload = {**payload, "suggestion_id": str(suggestion_id) if suggestion_id else None}
+        conn.execute(
+            insert(risk_events).values(
+                id=projection.id,
+                user_id=projection.owner,
+                subject="security",
+                security_code=projection.code,
+                control=payload["control"],
+                level=payload["level"],
+                created_at=projection.created_at,
+                suggestion_id=suggestion_id,
+                detail={**projection.detail, "payload": payload},
+            )
+        )
+
+
 def _stop_loss_projections(
-    owner: uuid.UUID, event_key: str
-) -> Select[tuple[Any, Any, dt.datetime]]:
-    payload = risk_events.c.detail["payload"]
-    evaluated_at = cast(risk_events.c.detail["evaluated_at"].astext, DateTime(timezone=True))
-    return select(payload["id"].astext, payload["evidence"], evaluated_at).where(
+    owner: uuid.UUID, event_key: str, pending: list[Projection]
+) -> Select[Any]:
+    stored = select(risk_events.c.detail).where(
         risk_events.c.user_id == owner,
         risk_events.c.control == "stop_take",
         risk_events.c.detail["schema"].astext == SCHEMA,
         risk_events.c.detail["event_key"].astext == event_key,
+    )
+    extra = [
+        select(literal(row.detail, type_=JSONB).label("detail"))
+        for row in pending
+        if row.detail["event_key"] == event_key and row.owner == owner
+    ]
+    source = (union_all(stored, *extra) if extra else stored).subquery()
+    payload = source.c.detail["payload"]
+    evaluated_at = cast(source.c.detail["evaluated_at"].astext, DateTime(timezone=True))
+    return select(
+        payload["id"].astext.label("episode"),
+        payload["evidence"].label("evidence"),
+        evaluated_at.label("evaluated_at"),
+        cast(payload["triggered_at"].astext, DateTime(timezone=True)).label("triggered_at"),
+    ).where(
         # 解除投影复制旧止损证据，不能用解除时刻重新判断其有效性。
         payload["status"].astext == "active",
         func.strpos(func.concat("；", payload["message"].astext, "；"), f"；{STOP_LOSS_FLAG}；")
@@ -88,10 +159,11 @@ def _retry_stop_loss_cooling(
     event_key: str,
     days: int,
     at: dt.datetime,
+    pending: list[Projection],
     current_id: str | None = None,
 ) -> None:
-    payload = risk_events.c.detail["payload"]
-    episode = payload["id"].astext
+    history = _stop_loss_projections(owner, event_key, pending).subquery()
+    episode = history.c.episode
     restrictions = user_restrictions.c
     # 编排者暂定：软删保留同一剧集的占位。
     occupied = (
@@ -102,12 +174,12 @@ def _retry_stop_loss_cooling(
         )
         .exists()
     )
-    query = _stop_loss_projections(owner, event_key).where(~occupied)
+    query = select(episode, history.c.evidence, history.c.evaluated_at).where(~occupied)
     # 窗口只限制其他历史剧集；本次止损可能沿用很早就打开的剧集。
     window_days = max(days, 0) * 3 + 14
     if window_days < at.toordinal():
         since = at - dt.timedelta(days=window_days)
-        recent = cast(payload["triggered_at"].astext, DateTime(timezone=True)) >= since
+        recent = history.c.triggered_at >= since
         query = query.where(recent if current_id is None else or_(episode == current_id, recent))
     rows = conn.execute(query.order_by(episode))
     for event_id, projections in groupby(rows, key=itemgetter(0)):
@@ -124,6 +196,7 @@ def _adds_stop_loss_time(
     event_key: str,
     prior: dict[str, Any],
     prior_at: dt.datetime,
+    pending: list[Projection],
     used: list[dict[str, Any]],
     at: dt.datetime,
 ) -> bool:
@@ -133,12 +206,11 @@ def _adds_stop_loss_time(
     ):
         return False
     # 最新投影缺少时点时，更早的同剧集投影仍可能已保存有效证据。
-    history = _stop_loss_projections(owner, event_key).where(
-        risk_events.c.detail["payload"]["id"].astext == prior["id"]
+    source = _stop_loss_projections(owner, event_key, pending).subquery()
+    history = select(source.c.evidence, source.c.evaluated_at).where(
+        source.c.episode == prior["id"]
     )
-    evidence_rows = (
-        (evidence, evaluated_at) for _, evidence, evaluated_at in conn.execute(history)
-    )
+    evidence_rows = ((evidence, evaluated_at) for evidence, evaluated_at in conn.execute(history))
     return _earliest_stop_loss_time(evidence_rows, at) is None
 
 
@@ -200,30 +272,68 @@ def record(
     suggestion_id: uuid.UUID | None = None,
     cooling_off_days: int | None = None,
 ) -> None:
+    pending: list[Projection] = []
+    prepare(
+        conn,
+        pending,
+        owner=owner,
+        account_id=account_id,
+        instance_id=instance_id,
+        code=code,
+        name=name,
+        controls=controls,
+        evidence=evidence,
+        at=at,
+        cooling_off_days=cooling_off_days,
+    )
+    append_projections(conn, pending, suggestion_id)
+
+
+def prepare(
+    conn: Connection,
+    pending: list[Projection],
+    *,
+    owner: uuid.UUID,
+    account_id: uuid.UUID | None,
+    instance_id: uuid.UUID,
+    code: str,
+    name: str,
+    controls: list[dict[str, Any]],
+    evidence: list[dict[str, Any]],
+    at: dt.datetime,
+    cooling_off_days: int | None = None,
+    evaluated_at: dt.datetime | None = None,
+) -> None:
     """Business transaction only. Unknown inputs never clear a prior known violation.
 
     One append-only episode has active/cleared projections, the existing public
     RiskEvent states. Repeating identical facts adds no event, even on a new day.
     """
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": "risk-events:" + str(owner)},
-    )
+    evaluated_at = evaluated_at or at
+    lock_risk(conn, owner)
     for control in controls:
         key = ":".join([str(owner), str(account_id), str(instance_id), code, control["control"]])
-        previous = conn.execute(
-            select(risk_events)
-            .where(
-                risk_events.c.user_id == owner,
-                risk_events.c.detail["schema"].astext == SCHEMA,
-                risk_events.c.detail["event_key"].astext == key,
-            )
-            .order_by(risk_events.c.created_at.desc(), risk_events.c.id.desc())
-            .limit(1)
-        ).first()
+        last_pending = next(
+            (row for row in reversed(pending) if row.detail["event_key"] == key), None
+        )
+        previous = (
+            last_pending
+            or conn.execute(
+                select(risk_events)
+                .where(
+                    risk_events.c.user_id == owner,
+                    risk_events.c.detail["schema"].astext == SCHEMA,
+                    risk_events.c.detail["event_key"].astext == key,
+                )
+                .order_by(risk_events.c.created_at.desc(), risk_events.c.id.desc())
+                .limit(1)
+            ).first()
+        )
         prior = previous.detail["payload"] if previous is not None else None
-        prior_at = dt.datetime.fromisoformat(previous.detail["evaluated_at"]) if previous else at
-        if prior_at > at:
+        prior_at = (
+            dt.datetime.fromisoformat(previous.detail["evaluated_at"]) if previous else evaluated_at
+        )
+        if prior_at > evaluated_at:
             continue
         stored_at = max(at, previous.created_at + dt.timedelta(microseconds=1)) if previous else at
         # RC1 disabled warning remains active, but never has gated actions.
@@ -243,7 +353,13 @@ def record(
             and cooling_days is None
         ):
             _retry_stop_loss_cooling(
-                conn, owner=owner, code=code, event_key=key, days=cooling_off_days, at=at
+                conn,
+                owner=owner,
+                code=code,
+                event_key=key,
+                pending=pending,
+                days=cooling_off_days,
+                at=at,
             )
         if not flags:
             if (
@@ -252,7 +368,7 @@ def record(
                 or prior["status"] == "cleared"
             ):
                 continue
-            payload = {**prior, "status": "cleared", "cleared_at": at.isoformat()}
+            payload = {**prior, "status": "cleared", "cleared_at": evaluated_at.isoformat()}
             if control["control"] == "stop_take":
                 checked = [e for e in evidence if e["key"] in {"rc1.price_check", "rc1.time_check"}]
                 if not checked:
@@ -283,7 +399,7 @@ def record(
                 "name": name,
                 "status": "active",
                 "cleared_at": None,
-                "suggestion_id": str(suggestion_id) if suggestion_id else None,
+                "suggestion_id": None,
                 "evidence": used,
             }
             # Evidence timestamps/context changing without flag meaning changing
@@ -295,7 +411,9 @@ def record(
                 and all(prior[k] == payload[k] for k in semantic)
                 and (
                     cooling_days is None
-                    or not _adds_stop_loss_time(conn, owner, key, prior, prior_at, used, at)
+                    or not _adds_stop_loss_time(
+                        conn, owner, key, prior, prior_at, pending, used, evaluated_at
+                    )
                 )
             ):
                 if cooling_days is not None:
@@ -304,6 +422,7 @@ def record(
                         owner=owner,
                         code=code,
                         event_key=key,
+                        pending=pending,
                         current_id=prior["id"],
                         days=cooling_days,
                         at=at,
@@ -324,26 +443,23 @@ def record(
                     )
                     if event_time is not None:
                         times.append(event_time)
-                point = min(times) if times else at
-                if point.tzinfo is None or point > at:
+                point = min(times) if times else evaluated_at
+                if point.tzinfo is None or point > evaluated_at:
                     raise ValueError("risk_event_time_invalid")
                 payload.update(id=str(uuid.uuid4()), triggered_at=point.isoformat())
-        conn.execute(
-            insert(risk_events).values(
-                id=uuid.uuid4(),
-                user_id=owner,
-                control=control["control"],
-                level=payload["level"],
-                subject="security",
-                security_code=code,
-                detail={
+        pending.append(
+            Projection(
+                uuid.uuid4(),
+                owner,
+                code,
+                stored_at,
+                {
                     "schema": SCHEMA,
                     "event_key": key,
                     "payload": payload,
-                    "evaluated_at": at.isoformat(),
+                    "evaluated_at": evaluated_at.isoformat(),
                 },
-                suggestion_id=suggestion_id,
-                created_at=stored_at,
+                bool(flags) or (last_pending is not None and last_pending.bind_payload),
             )
         )
         if cooling_days is not None:
@@ -352,6 +468,7 @@ def record(
                 owner=owner,
                 code=code,
                 event_key=key,
+                pending=pending,
                 current_id=payload["id"],
                 days=cooling_days,
                 at=at,

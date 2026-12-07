@@ -10,7 +10,24 @@ from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, String, and_, cast, func, insert, or_, select, text, update
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    DateTime,
+    String,
+    and_,
+    any_,
+    case,
+    cast,
+    func,
+    insert,
+    null,
+    or_,
+    select,
+    text,
+    union_all,
+    update,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
@@ -31,6 +48,7 @@ from app.db.tables.signals import (
     non_executable_reasons as reasons,
 )
 from app.db.tables.signals import (
+    plan_drafts,
     reason_status_events,
     user_restrictions,
 )
@@ -50,6 +68,7 @@ from app.marketdata.trading_days import trading_day_expiry
 from app.schemas.enums import Action, DataStatus, GapReason
 from app.signals.admission import run_with_master_guard
 from app.signals.execution import assess, condition
+from app.signals.locks import lock_restrictions, owner_lock
 from app.signals.models import Gap, MarketFacts, SignalInput
 from app.signals.screen import screen_membership
 from app.strategy.instances.service import owned
@@ -78,6 +97,52 @@ def owned_signal(
     return row
 
 
+def database_now(conn: Connection) -> dt.datetime:
+    return conn.execute(select(func.clock_timestamp(type_=DateTime(timezone=True)))).scalar_one()
+
+
+def _live_drafts(row: Any, at: dt.datetime) -> Any:
+    return (
+        select(plan_drafts.c.id)
+        .where(
+            plan_drafts.c.user_id == row.user_id,
+            row.id == any_(plan_drafts.c.signal_ids),
+            plan_drafts.c.status == "pending",
+            plan_drafts.c.created_at <= at,
+            plan_drafts.c.expires_at > at,
+        )
+        .order_by(plan_drafts.c.id)
+        .with_for_update()
+    )
+
+
+def _draft_ids(raw: object) -> list[uuid.UUID]:
+    if not isinstance(raw, list) or not all(isinstance(value, str) for value in raw):
+        return []
+    try:
+        return [uuid.UUID(value) for value in raw]
+    except ValueError:
+        return []
+
+
+def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
+    history = conn.execute(
+        select(events.c.id, events.c.at, events.c.detail).where(
+            events.c.signal_id == row.id,
+            or_(
+                and_(
+                    events.c.from_state == "drafted",
+                    events.c.to_state == "blocked",
+                    events.c.detail["pending_draft_ids"].is_not(None),
+                ),
+                events.c.detail["interruption_ids"].is_not(None),
+            ),
+        )
+    ).all()
+    consumed = {key for e in history for key in e.detail.get("interruption_ids", [])}
+    return [e for e in history if "pending_draft_ids" in e.detail and str(e.id) not in consumed]
+
+
 def transition(
     conn: Connection,
     row: Any,
@@ -86,24 +151,113 @@ def transition(
     at: dt.datetime,
     detail: dict[str, Any] | None = None,
 ) -> None:
-    if row.state == target:
+    row = owned_signal(conn, row.user_id, row.id, lock=True)
+    if row.state == target or row.state in TERMINAL:
         return
-    conn.execute(
-        update(signals)
-        .where(signals.c.id == row.id, signals.c.created_at == row.created_at)
-        .values(state=target, state_changed_at=at)
-    )
-    conn.execute(
-        insert(events).values(
-            id=uuid.uuid4(),
-            signal_id=row.id,
-            from_state=row.state,
-            to_state=target,
-            cause=cause,
-            at=at,
-            detail=detail,
+    at = max(at, row.state_changed_at)
+    if row.state == "drafted" and target == "blocked":
+        check_at = max(row.state_changed_at, database_now(conn))
+        ids = conn.execute(_live_drafts(row, check_at)).scalars()
+        detail = {**(detail or {}), "pending_draft_ids": [str(i) for i in ids]}
+    if row.state == "blocked":
+        marks = _unconsumed_interruptions(conn, row)
+        if marks:
+            detail = {**(detail or {}), "interruption_ids": [str(m.id) for m in marks]}
+            if target == "released" and len(marks) == 1 and marks[0].at == row.state_changed_at:
+                check_at = max(at, database_now(conn))
+                original = _draft_ids(marks[0].detail["pending_draft_ids"])
+                if (
+                    original
+                    and (row.valid_until is None or row.valid_until > check_at)
+                    and conn.execute(
+                        _live_drafts(row, check_at).where(plan_drafts.c.id.in_(original))
+                    ).first()
+                ):
+                    target, cause = "drafted", "reason_released"
+    _write_transition(conn, row, target, cause, at, detail)
+
+
+def _write_transition(
+    conn: Connection,
+    row: Any,
+    target: str,
+    cause: str,
+    at: dt.datetime,
+    detail: dict[str, Any] | None,
+) -> None:
+    # Use the timestamp returned by the guarded update for the event in this transaction.
+    previous = (
+        select(signals.c.id, signals.c.created_at, signals.c.state_changed_at)
+        .where(
+            signals.c.id == row.id,
+            signals.c.created_at == row.created_at,
+            signals.c.user_id == row.user_id,
+            signals.c.state == row.state,
         )
+        .with_for_update()
+        .cte("previous_state")
     )
+    stamp = func.greatest(previous.c.state_changed_at, at)
+    changed = conn.execute(
+        update(signals)
+        .where(
+            signals.c.id == previous.c.id,
+            signals.c.created_at == previous.c.created_at,
+            signals.c.state == row.state,
+            signals.c.state_changed_at == previous.c.state_changed_at,
+        )
+        .values(state=target, state_changed_at=stamp)
+        .returning(signals.c.state_changed_at)
+    ).first()
+    if changed is not None:
+        conn.execute(
+            insert(events).values(
+                id=uuid.uuid4(),
+                signal_id=row.id,
+                from_state=row.state,
+                to_state=target,
+                cause=cause,
+                at=changed.state_changed_at,
+                detail=detail,
+            )
+        )
+
+
+def release_last_reason(
+    conn: Connection,
+    signal: Any,
+    at: dt.datetime,
+    *,
+    cause: str = "reason_released",
+    detail: dict[str, Any] | None = None,
+) -> None:
+    if signal.state != "blocked":
+        return
+    # Read active reason bindings and possible draft interruptions in one round trip.
+    # Only a previously interrupted signal needs the full event-pairing lookup.
+    active = select(reasons.c.signal_id).where(
+        reasons.c.user_id == signal.user_id,
+        reasons.c.signal_id == signal.id,
+        reasons.c.status == "active",
+    )
+    marked = (
+        select(events.c.id)
+        .where(
+            events.c.signal_id == signal.id,
+            events.c.from_state == "drafted",
+            events.c.to_state == "blocked",
+            events.c.detail["pending_draft_ids"].is_not(None),
+        )
+        .exists()
+    )
+    checks = union_all(active, select(null().label("signal_id")).where(marked)).subquery()
+    rows = conn.execute(select(checks.c.signal_id)).all()
+    if any(r.signal_id is not None for r in rows):
+        return
+    if rows:
+        transition(conn, signal, "released", cause, at, detail)
+    else:
+        _write_transition(conn, signal, "released", cause, at, detail)
 
 
 def calendar_state(
@@ -265,7 +419,7 @@ def _last_until(deadlines: list[dt.datetime | None]) -> dt.datetime | None:
     return None if None in deadlines else max(d for d in deadlines if d is not None)
 
 
-def cooling_matches(user_id: uuid.UUID, at: dt.datetime) -> Any:
+def cooling_matches(user_id: uuid.UUID, at: dt.datetime | ColumnElement[dt.datetime]) -> Any:
     """Only the owner's restrictions in force at admission AND still in force now."""
     s, r = signals.c, user_restrictions.c
     return (
@@ -288,6 +442,42 @@ def cooling_matches(user_id: uuid.UUID, at: dt.datetime) -> Any:
     )
 
 
+def legacy_cooling(user_id: uuid.UUID, at: dt.datetime) -> Any:
+    """Project a premature cooling release only where there is no current active cooling reason."""
+    latest = (
+        select(reasons.c.signal_id, reasons.c.id, reasons.c.released_at)
+        .where(
+            reasons.c.user_id == user_id,
+            reasons.c.code == "COOLING_OFF",
+            reasons.c.status == "released",
+        )
+        .distinct(reasons.c.signal_id)
+        .order_by(reasons.c.signal_id, reasons.c.released_at.desc(), reasons.c.id.desc())
+        .subquery()
+    )
+    active = select(reasons.c.id).where(
+        reasons.c.user_id == user_id,
+        reasons.c.signal_id == signals.c.id,
+        reasons.c.code == "COOLING_OFF",
+        reasons.c.status == "active",
+    )
+    # A live read cannot predate the release or the candidate's last transition.
+    boundary = func.greatest(at, latest.c.released_at, signals.c.state_changed_at)
+    matches = (
+        cooling_matches(user_id, boundary)
+        .join(latest, latest.c.signal_id == signals.c.id)
+        .where(signals.c.state.not_in(TERMINAL), ~active.exists())
+        .add_columns(latest.c.id.label("cooling_reason_id"))
+        .subquery()
+    )
+    deadline = case((func.count() == func.count(matches.c.until), func.max(matches.c.until)))
+    return (
+        select(matches.c.id, matches.c.cooling_reason_id, deadline.label("cooling_until"))
+        .group_by(matches.c.id, matches.c.cooling_reason_id)
+        .subquery()
+    )
+
+
 def active_cooling(
     conn: Connection, user_id: uuid.UUID, signal_ids: set[uuid.UUID], at: dt.datetime,
 ) -> dict[uuid.UUID, dt.datetime | None]:
@@ -303,29 +493,170 @@ def active_cooling(
 def _refresh_cooling_deadline(conn: Connection, reason: Any, until: dt.datetime | None) -> None:
     release = reason.release_condition or {}
     stamp = until.isoformat() if until is not None else None
-    if release.get("at") != stamp:
-        conn.execute(update(reasons).where(
-            reasons.c.id == reason.id, reasons.c.user_id == reason.user_id,
+    try:
+        matched = (
+            dt.datetime.fromisoformat(release["at"]) == until
+            if release.get("at") is not None
+            else "at" in release and until is None
+        )
+    except (TypeError, ValueError):
+        matched = False
+    if not matched or reason.next_check_at != until:
+        conn.execute(
+            update(reasons)
+            .where(
+                reasons.c.id == reason.id,
+                reasons.c.user_id == reason.user_id,
+                reasons.c.status == "active",
+            )
+            .values(release_condition={**release, "at": stamp}, next_check_at=until)
+        )
+
+
+def attach_cooling_to_candidates(
+    conn: Connection, owner: uuid.UUID, ids: set[uuid.UUID], archive_at: dt.datetime
+) -> None:
+    """Apply the complete batch of restrictions to validated, locked, fresh candidates."""
+    if not ids:
+        return
+    candidates = conn.execute(
+        select(signals)
+        .where(signals.c.user_id == owner, signals.c.id.in_(ids), signals.c.state.not_in(TERMINAL))
+        .order_by(signals.c.id)
+    ).all()
+    current = {}
+    for reason in conn.execute(
+        select(reasons).where(
+            reasons.c.user_id == owner,
+            reasons.c.signal_id.in_(ids),
             reasons.c.status == "active",
-        ).values(release_condition={**release, "at": stamp}, next_check_at=until))
+            reasons.c.code == "COOLING_OFF",
+        )
+    ):
+        if reason.signal_id in current:
+            raise ValueError(f"duplicate_active_cooling_reason:{reason.signal_id}")
+        current[reason.signal_id] = reason
+    at = max(
+        archive_at,
+        database_now(conn),
+    )
+    # A scheduled release can leave the candidate blocked on another reason.
+    # Keep that release as a visibility boundary even without a state change.
+    released_at = (
+        select(func.max(reasons.c.released_at))
+        .where(
+            reasons.c.user_id == owner,
+            reasons.c.signal_id == signals.c.id,
+            reasons.c.code == "COOLING_OFF",
+            reasons.c.status == "released",
+        )
+        .correlate(signals)
+        .scalar_subquery()
+    )
+    boundary = func.greatest(signals.c.state_changed_at, released_at, at)
+    matches = (
+        cooling_matches(owner, at)
+        .add_columns(boundary.label("checked_at"))
+        .where(
+            signals.c.id.in_(ids),
+            or_(user_restrictions.c.until.is_(None), user_restrictions.c.until > boundary),
+            or_(
+                user_restrictions.c.removed_at.is_(None), user_restrictions.c.removed_at > boundary
+            ),
+        )
+    )
+    coverage: dict[uuid.UUID, list[dt.datetime | None]] = {}
+    checked = {}
+    for sid, until, check_at in conn.execute(matches):
+        coverage.setdefault(sid, []).append(until)
+        checked[sid] = check_at
+    for row in candidates:
+        check_at = checked.get(row.id, at)
+        if row.id not in coverage:
+            if row.id in current:
+                _release_due_reason(conn, current[row.id], row, check_at)
+            continue
+        if row.valid_until is not None and row.valid_until <= check_at:
+            continue
+        until = _last_until(coverage[row.id])
+        if row.id in current:
+            _refresh_cooling_deadline(conn, current[row.id], until)
+        else:
+            add_reason(
+                conn,
+                signal_id=row.id,
+                user_id=owner,
+                snapshot_id=row.snapshot_id,
+                code="COOLING_OFF",
+                release=condition("COOLING_OFF", at=until),
+                evidence=row.evidence,
+                salt=str(uuid.uuid4()),
+                at=check_at,
+            )
+        if row.state != "blocked":
+            transition(conn, row, "blocked", "executability_check", check_at)
+
+
+def _release_due_reason(
+    conn: Connection, reason: Any, signal: Any, checked_at: dt.datetime
+) -> bool:
+    release = reason.release_condition or {}
+    if release.get("kind") != "time" or "schedule" not in (release.get("check_on") or []):
+        return False
+    due = release.get("at")
+    if not due:
+        return False
+    try:
+        due_at = dt.datetime.fromisoformat(str(due))
+    except ValueError:
+        return False
+    if due_at.tzinfo is None or due_at > checked_at:
+        return False
+    evidence = {"scheduled_at": due_at.isoformat(), "rechecked_at": checked_at.isoformat()}
+    conn.execute(
+        update(reasons)
+        .where(reasons.c.id == reason.id, reasons.c.status == "active")
+        .values(
+            status="released",
+            released_at=checked_at,
+            released_by="system",
+            release_evidence=evidence,
+        )
+    )
+    conn.execute(
+        insert(reason_status_events).values(
+            id=uuid.uuid4(),
+            reason_id=reason.id,
+            from_status="active",
+            to_status="released",
+            at=checked_at,
+            evaluated_value=evidence,
+        )
+    )
+    if signal is not None:
+        release_last_reason(conn, signal, checked_at)
+    return True
 
 
 def release_due_schedule_reasons(
     conn: Connection,
     *,
     user_id: uuid.UUID,
-    at: dt.datetime,
+    at: dt.datetime | None = None,
     cooling_ids: list[uuid.UUID] | None = None,
+    extra_reason_id: uuid.UUID | None = None,
 ) -> list[uuid.UUID]:
     """Apply the existing schedule check to due time-based reasons."""
+    owner_lock(conn, user_id)
+    lock_restrictions(conn, user_id)
     active = (reasons.c.user_id == user_id) & (reasons.c.status == "active")
     if cooling_ids is not None:
         active &= reasons.c.signal_id.in_(cooling_ids) & (reasons.c.code == "COOLING_OFF")
+    scope = active
+    if extra_reason_id is not None:
+        scope |= (reasons.c.user_id == user_id) & (reasons.c.id == extra_reason_id)
     candidate_signal_ids = {
-        row.signal_id
-        for row in conn.execute(
-            select(reasons.c.signal_id).where(active)
-        ).all()
+        row.signal_id for row in conn.execute(select(reasons.c.signal_id).where(scope)).all()
     }
     if not candidate_signal_ids:
         return []
@@ -333,7 +664,7 @@ def release_due_schedule_reasons(
         conn.execute(
             select(signals)
             .where(signals.c.user_id == user_id, signals.c.id.in_(candidate_signal_ids))
-            .order_by(signals.c.id)
+            .order_by(signals.c.id, signals.c.created_at)
             .with_for_update()
         ).all()
         if candidate_signal_ids
@@ -342,15 +673,26 @@ def release_due_schedule_reasons(
     candidate_by_id = {row.id: row for row in candidate_rows}
     rows = conn.execute(
         select(reasons)
-        .where(active, reasons.c.signal_id.in_(candidate_signal_ids))
+        .where(scope, reasons.c.signal_id.in_(candidate_signal_ids))
         .order_by(reasons.c.id)
         .with_for_update()
     ).all()
-    cooling = active_cooling(conn, user_id, {
-        row.signal_id for row in rows if getattr(row, "code", None) == "COOLING_OFF"
-    }, at)
+    if at is None:
+        at = database_now(conn)
+    cooling_signals = {r.signal_id for r in rows if getattr(r, "code", None) == "COOLING_OFF"}
+    cooling_at = (
+        max(
+            at,
+            database_now(conn),
+        )
+        if cooling_signals
+        else at
+    )
+    cooling = active_cooling(conn, user_id, cooling_signals, cooling_at)
     released: list[uuid.UUID] = []
     for reason in rows:
+        if reason.id == extra_reason_id and reason.status != "active":
+            continue
         release = reason.release_condition or {}
         if release.get("kind") != "time" or "schedule" not in (release.get("check_on") or []):
             continue
@@ -358,47 +700,9 @@ def release_due_schedule_reasons(
             # Older active reasons may have saved only the first matching deadline.
             _refresh_cooling_deadline(conn, reason, cooling[reason.signal_id])
             continue
-        due = release.get("at")
-        if not due:
-            continue
-        try:
-            due_at = dt.datetime.fromisoformat(str(due))
-        except ValueError:
-            continue
-        if due_at.tzinfo is None or due_at > at:
-            continue
-        evidence = {"scheduled_at": due_at.isoformat(), "rechecked_at": at.isoformat()}
-        conn.execute(
-            update(reasons)
-            .where(reasons.c.id == reason.id, reasons.c.status == "active")
-            .values(
-                status="released",
-                released_at=at,
-                released_by="system",
-                release_evidence=evidence,
-            )
-        )
-        conn.execute(
-            insert(reason_status_events).values(
-                id=uuid.uuid4(),
-                reason_id=reason.id,
-                from_status="active",
-                to_status="released",
-                at=at,
-                evaluated_value=evidence,
-            )
-        )
-        released.append(reason.id)
-        if not conn.execute(
-            select(reasons.c.id).where(
-                reasons.c.signal_id == reason.signal_id,
-                reasons.c.user_id == user_id,
-                reasons.c.status == "active",
-            )
-        ).first():
-            signal = candidate_by_id.get(reason.signal_id)
-            if signal is not None and signal.state == "blocked":
-                transition(conn, signal, "released", "reason_released", at)
+        checked_at = cooling_at if getattr(reason, "code", None) == "COOLING_OFF" else at
+        if _release_due_reason(conn, reason, candidate_by_id.get(reason.signal_id), checked_at):
+            released.append(reason.id)
     return released
 
 
@@ -470,7 +774,9 @@ def recheck_restriction(
     # already marked the restriction removed in this same transaction, while
     # candidate.created_at keeps the historical point-in-time boundary.
     candidate_rows = conn.execute(
-        candidate_query.where(*candidate_conditions).with_for_update()
+        candidate_query.where(*candidate_conditions)
+        .order_by(signals.c.id, signals.c.created_at)
+        .with_for_update(of=signals)
     ).all()
     candidate_by_id = {row.id: row for row in candidate_rows}
     candidate_ids = set(candidate_by_id)
@@ -598,25 +904,14 @@ def recheck_restriction(
         released.append(reason_id)
         released_signal_ids.add(candidate.id)
 
-    for signal_id in released_signal_ids:
+    for signal_id in sorted(released_signal_ids):
         signal = conn.execute(
             select(signals)
             .where(signals.c.id == signal_id, signals.c.user_id == user_id)
             .with_for_update()
         ).one_or_none()
-        if signal is None or signal.state != "blocked":
-            continue
-        if (
-            conn.execute(
-                select(reasons.c.id).where(
-                    reasons.c.signal_id == signal_id,
-                    reasons.c.user_id == user_id,
-                    reasons.c.status == "active",
-                )
-            ).first()
-            is None
-        ):
-            transition(conn, signal, "released", "reason_released", at)
+        if signal is not None:
+            release_last_reason(conn, signal, at)
     return released, remaining, gaps
 
 
@@ -676,8 +971,16 @@ def write_candidate(
     origin_signal_event_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Trusted producer input, never a public user-authored signal. Caller owns transaction."""
+    # The scalar subquery takes the owner advisory lock before locking the user row.
+    locked_owner = text(
+        "(SELECT CAST(CAST(:owner AS text) AS uuid) "
+        "FROM pg_advisory_xact_lock(hashtextextended(:owner,74)))"
+    )
     if (
-        conn.execute(select(users.c.status).where(users.c.id == user_id)).scalar_one_or_none()
+        conn.execute(
+            select(users.c.status).where(users.c.id == locked_owner).with_for_update(read=True),
+            {"owner": str(user_id)},
+        ).scalar_one_or_none()
         != "approved"
     ):
         return {"id": None, "diagnostic": "user_not_approved"}
@@ -686,9 +989,10 @@ def write_candidate(
     same_template_cooldown_days = configured_same_template_days(
         conn, user_id, same_template_cooldown_days
     )
-    # Shared owner lock serializes opposite strategies as well as snapshot replays.
     conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(user_id)}
+        select(securities.c.code)
+        .where(securities.c.code == content.security_code)
+        .with_for_update(read=True)
     )
     instance = owned(conn, user_id, instance_id, lock=True)
     if instance.status != "active":
@@ -876,6 +1180,11 @@ def write_candidate(
                 }
             )
         cooling_until: list[dt.datetime | None] = []
+        # The scalar subquery samples the database clock once for the admission check.
+        check_at = func.greatest(
+            content.created_at, select(func.clock_timestamp()).scalar_subquery()
+        )
+        r = user_restrictions.c
         for restriction in locked.execute(
             # 只取用到的列：CI 的 0030 模板库没有后续迁移新增的列。
             select(user_restrictions)
@@ -883,6 +1192,11 @@ def write_candidate(
             .where(
                 user_restrictions.c.user_id == user_id,
                 user_restrictions.c.created_at <= content.created_at,
+                or_(
+                    r.kind != "cooling_off",
+                    and_(r.until.is_(None), r.removed_at.is_(None)),
+                    func.least(r.until, r.removed_at) > check_at,
+                ),
                 or_(
                     user_restrictions.c.removed_at.is_(None),
                     user_restrictions.c.removed_at > content.created_at,
@@ -986,6 +1300,7 @@ def write_candidate(
                 signals.c.state.in_(["open", "blocked", "released", "drafted"]),
                 signals.c.proposed_action.in_(["reduce", "sell"] if buy else ["buy", "add"]),
             )
+            .order_by(signals.c.id, signals.c.created_at)
             .with_for_update()
         ).all()
         conflict = {

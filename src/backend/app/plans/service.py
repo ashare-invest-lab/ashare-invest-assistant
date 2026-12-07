@@ -361,12 +361,23 @@ def release_closed_plan_reasons(
 ) -> list[str]:
     """Exact machine-checkable plan.closed predicate, not a price/gate re-evaluation."""
     from app.db.tables.signals import (
-        candidate_signal_events,
         candidate_signals,
         non_executable_reasons,
         reason_status_events,
     )
+    from app.signals.locks import lock_signal_rows
+    from app.signals.service import release_last_reason
 
+    owner_lock(conn, owner)
+    ids = set(
+        conn.execute(
+            select(candidate_signals.c.id).where(
+                candidate_signals.c.user_id == owner,
+                candidate_signals.c.security_code == code,
+            )
+        ).scalars()
+    )
+    lock_signal_rows(conn, owner, ids)
     remaining = (
         conn.execute(
             select(plan_versions.c.action)
@@ -385,6 +396,7 @@ def release_closed_plan_reasons(
         select(non_executable_reasons)
         .where(
             non_executable_reasons.c.user_id == owner,
+            non_executable_reasons.c.signal_id.in_(ids),
             non_executable_reasons.c.code == "SAME_DIRECTION_PLAN_EXISTS",
             non_executable_reasons.c.status == "active",
             non_executable_reasons.c.machine_checkable.is_(True),
@@ -430,29 +442,8 @@ def release_closed_plan_reasons(
                 evaluated_value=value,
             )
         )
-        if (
-            signal.state == "blocked"
-            and (signal.valid_until is None or signal.valid_until > dt.datetime.now(dt.UTC))
-            and not conn.execute(
-                select(non_executable_reasons.c.id).where(
-                    non_executable_reasons.c.signal_id == signal.id,
-                    non_executable_reasons.c.status == "active",
-                )
-            ).first()
-        ):
-            conn.execute(
-                update(candidate_signals)
-                .where(candidate_signals.c.id == signal.id, candidate_signals.c.user_id == owner)
-                .values(state="released", state_changed_at=func.now())
-            )
-            conn.execute(
-                insert(candidate_signal_events).values(
-                    signal_id=signal.id,
-                    from_state="blocked",
-                    to_state="released",
-                    cause="reason_released",
-                    detail=value,
-                )
-            )
+        now = dt.datetime.now(dt.UTC)
+        if signal.valid_until is None or signal.valid_until > now:
+            release_last_reason(conn, signal, now, detail=value)
         released.append(str(reason.id))
     return released

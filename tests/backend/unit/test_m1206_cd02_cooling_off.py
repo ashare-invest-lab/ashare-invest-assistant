@@ -1884,13 +1884,11 @@ def test_expiry_during_transaction(world: World) -> None:
     [
         pytest.param(
             "same-time",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
         "disabled",
         "calendar-gap",
         pytest.param(
             "already-blocked",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )
@@ -2007,7 +2005,6 @@ def test_archive_retained_candidate_skipped(world: World) -> None:
         pytest.param(
             True,
             id="same-time",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )
@@ -2054,12 +2051,10 @@ def test_archive_candidate_before_last_control(world: World, same_time: bool) ->
         pytest.param(
             False,
             id="released",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
         pytest.param(
             True,
             id="drafted",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )

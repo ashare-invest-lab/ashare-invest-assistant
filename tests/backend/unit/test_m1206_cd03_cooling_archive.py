@@ -1,0 +1,1976 @@
+"""CD-03 uses only fictional rows in the CD-02 fixture's disposable migrated PG database."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+from app.db.tables.accounts import broker_position_snapshots, import_batches
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import securities, trading_calendar
+from app.db.tables.realtime import suggestion_threads, suggestions
+from app.db.tables.research import action_plans, watchlist_items
+from app.db.tables.reviews import data_snapshots
+from app.db.tables.signals import (
+    candidate_signal_events,
+    candidate_signals,
+    non_executable_reasons,
+    plan_draft_confirmations,
+    plan_drafts,
+    reason_status_events,
+    user_restrictions,
+)
+from app.db.tables.strategy import (
+    engine_policies,
+    market_rule_versions,
+    risk_events,
+    strategies,
+    strategy_instances,
+    strategy_versions,
+)
+from app.ingest.owned_quotes import SCHEMA as QUOTE_SCHEMA
+from app.plans import drafts, generation
+from app.risk import events
+from app.risk.evaluation import observation
+from app.signals import service
+from app.signals.models import MarketFacts
+from app.suggestions.models import Conclusion
+from app.workers import assembly
+from sqlalchemy import delete, event, insert, select, text, update
+
+from tests.backend.unit import test_m1206_cd02_cooling_off as cd02
+from tests.backend.unit.test_m1206_cd02_cooling_off import (
+    API,
+    CODE,
+    _bj,
+    _id,
+    _stop_loss_control,
+)
+
+engine = cd02.engine
+world = cd02.world
+
+WATCHDOG = 10
+BASE = _bj(2)
+TABLES = (
+    candidate_signals,
+    non_executable_reasons,
+    reason_status_events,
+    candidate_signal_events,
+    user_restrictions,
+    suggestions,
+    suggestion_threads,
+    risk_events,
+    data_snapshots,
+)
+
+
+def contents(world, *tables):
+    with world.engine.connect() as conn:
+        return [
+            conn.execute(select(table).order_by(*table.primary_key)).all()
+            for table in tables
+        ]
+
+
+class Batch:
+    def __init__(self, world):
+        self.world = world
+        self.owner = world.owner(with_suggestion=False)
+        self.account = self.owner.account
+        self.user = self.owner.user
+        self.rows = []
+        world.switch(True)
+        with world.engine.begin() as conn:
+            self.policy = conn.execute(
+                insert(engine_policies)
+                .values(version_no=1, config={"content_sha256": "synthetic"})
+                .returning(*engine_policies.c)
+            ).one()
+            batch = _id(
+                conn,
+                import_batches,
+                account_id=self.account,
+                user_id=self.user,
+                status="committed",
+                kind="positions",
+            )
+            _id(
+                conn,
+                broker_position_snapshots,
+                account_id=self.account,
+                import_batch_id=batch,
+                as_of=_bj(1),
+                created_at=_bj(1),
+                cash_balance=50000,
+                cash_available=50000,
+                version_no=1,
+            )
+            self.spec = conn.execute(
+                select(strategy_versions.c.config)
+                .join(
+                    strategy_instances,
+                    strategy_instances.c.strategy_version_id == strategy_versions.c.id,
+                )
+                .where(strategy_instances.c.id == self.owner.instance)
+            ).scalar_one()
+        self.versions = iter(sorted(uuid.uuid4() for _ in range(16)))
+
+    def add(
+        self,
+        action="buy",
+        *,
+        at=BASE,
+        stop=False,
+        code=CODE,
+        connection=None,
+        high_id=None,
+        valid_until=None,
+    ):
+        signal = self.world.signal(at, action=action)
+        evidence = observation(
+            "rc1.event_at:stop_loss", at.isoformat(), at, "synthetic"
+        )
+        signal = signal.model_copy(
+            update={
+                "security_code": code,
+                "valid_until": valid_until,
+                "evidence": [*signal.evidence, evidence],
+            }
+        )
+        facts = MarketFacts(
+            price=12,
+            required_cash=1200,
+            is_suspended=False,
+            list_days=100,
+            limit_locked_up=False,
+            limit_locked_down=False,
+        )
+        with (
+            nullcontext(connection)
+            if connection is not None
+            else self.world.engine.begin()
+        ) as conn:
+            if not conn.scalar(
+                select(securities.c.code).where(securities.c.code == code)
+            ):
+                conn.execute(
+                    insert(securities).values(
+                        code=code,
+                        type="stock",
+                        name="虚构证券",
+                        exchange="SH",
+                        board="main",
+                        listing_status="listed",
+                    )
+                )
+            if code != CODE and not conn.scalar(
+                select(watchlist_items.c.id).where(
+                    watchlist_items.c.user_id == self.user,
+                    watchlist_items.c.security_code == code,
+                )
+            ):
+                _id(conn, watchlist_items, user_id=self.user, security_code=code)
+            label = "fictional_" + uuid.uuid4().hex
+            template = _id(
+                conn, strategies, key=label, name=label, owner_user_id=self.user
+            )
+            version = next(self.versions)
+            conn.execute(
+                insert(strategy_versions).values(
+                    id=version,
+                    strategy_id=template,
+                    version_no=1,
+                    config_hash=label,
+                    config=self.spec,
+                    lifecycle="published",
+                    published_at=at,
+                )
+            )
+            instance = _id(
+                conn,
+                strategy_instances,
+                user_id=self.user,
+                account_id=self.account,
+                strategy_version_id=version,
+                scope="account",
+                horizon="short",
+                origin="user",
+                status="active",
+                created_at=at,
+            )
+            if high_id is not None:
+                while True:
+                    identity = (
+                        f"{self.user}:{instance}:{version}:{signal.snapshot_id}:{code}"
+                    )
+                    if (
+                        uuid.uuid5(uuid.NAMESPACE_URL, "tb74:" + identity).int >= 2**127
+                    ) == high_id:
+                        break
+                    signal = signal.model_copy(update={"snapshot_id": uuid.uuid4()})
+            items = {
+                **service.snapshot_items(signal, facts),
+                "engine_policy_version_no": 1,
+                "content_sha256": "synthetic",
+                "risk_account_id": str(self.account),
+            }
+            if stop:
+                items["risk_control_evaluation"] = [_stop_loss_control([evidence.id])]
+            assembly.persist(conn, self.user, signal.snapshot_id, items, at)
+            sid = None
+            if action in {"buy", "sell"}:
+                sid = service.write_candidate(
+                    conn,
+                    user_id=self.user,
+                    instance_id=instance,
+                    content=signal,
+                    facts=facts,
+                    market_rules=self.world.settings.business.market_rules,
+                    same_template_cooldown_days=0,
+                )["id"]
+                assert sid
+            row = Conclusion.model_validate(
+                {
+                    "strategy_version_id": version,
+                    "strategy_key": label,
+                    "strategy_name": label,
+                    "version_no": 1,
+                    "instance_id": instance,
+                    "horizon": "short",
+                    "lifecycle": "published",
+                    "state": "entry_ok" if sid else "hold_ok",
+                    "signal": signal,
+                    "candidate_signal_id": sid,
+                    "priority_weight": "1",
+                    "priority_downweighted": False,
+                    "dimension_views": [],
+                    "reasons": [],
+                    "confidence_components": {
+                        "data_completeness": 1,
+                        "dimension_agreement": None,
+                        "condition_margin": None,
+                        "margin_rules": [],
+                    },
+                }
+            )
+        self.rows.append(row)
+        return row
+
+    def archive(self, rows=None, **kwargs):
+        rows = self.rows if rows is None else rows
+        with self.world.engine.begin() as conn:
+            return assembly.archive_conclusions(
+                conn,
+                self.user,
+                rows[0].signal.security_code if rows else CODE,
+                rows,
+                self.policy,
+                settings=self.world.settings,
+                **kwargs,
+            )
+
+    def restrict(self, until, *, code=CODE, at=BASE, owner=None):
+        with self.world.engine.begin() as conn:
+            return _id(
+                conn,
+                user_restrictions,
+                user_id=owner or self.user,
+                kind="cooling_off",
+                target_type="security",
+                target_id=code,
+                created_at=at,
+                until=until,
+            )
+
+    def schedule(self, at):
+        with self.world.engine.begin() as conn:
+            return service.release_due_schedule_reasons(conn, user_id=self.user, at=at)
+
+
+@pytest.fixture
+def batch(world):
+    return Batch(world)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_archive_first_view_and_retry_share_post_block_hash(batch, mixed):
+    early = batch.add(at=_bj(1)) if mixed else None
+    both = [batch.add(), batch.add()]
+    batch.add("hold", stop=True)
+    first = batch.archive()
+    data = contents(batch.world, *TABLES)
+    signals, reasons = data[:2]
+    expected = {
+        "status": "executable" if mixed else "blocked",
+        "executable_signal_ids": [str(early.candidate_signal_id)] if early else [],
+        "blocked_signal_ids": sorted(str(r.candidate_signal_id) for r in both),
+        "reason_ids": sorted(str(r.id) for r in reasons),
+    }
+    assert first["changed"] and first["suggestion"]["executability"] == expected
+    assert {s.id for s in signals if s.state == "blocked"} == {
+        r.candidate_signal_id for r in both
+    }
+    assert sorted(r.signal_id for r in reasons if r.status == "active") == sorted(
+        s.candidate_signal_id for s in both
+    )
+    (saved,), (thread,) = data[5:7]
+    assert thread.current_suggestion_id == saved.id and saved.seq_no == 1
+    assert saved.executability == expected
+    body = saved.holding_context["suggestion_view"].copy()
+    body.pop("snapshot_id")
+    assert (
+        hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        == saved.holding_context["input_hash"]
+    )
+    client = batch.world.client(batch.owner)
+    assert (
+        client.get(f"/api/v1/suggestions/{saved.id}").json()["executability"]
+        == expected
+    )
+    summary = client.get("/api/v1/suggestions").json()["items"][0]
+    assert summary["executability_status"] == expected["status"]
+    assert sorted(a["action"] for a in summary["actions"]) == sorted(
+        r.signal.proposed_action for r in batch.rows
+    )
+    again = batch.archive()
+    assert not again["changed"] and again["suggestion"]["id"] == str(saved.id)
+    assert contents(batch.world, *TABLES) == data
+
+
+@pytest.mark.parametrize("case", ["retained", "hold", "wait", "empty", "no-controls"])
+def test_archive_only_new_bound_candidates_receive_cooling(batch, case):
+    if case == "empty":
+        before = contents(batch.world, *TABLES)
+        with pytest.raises(ValueError, match="empty"):
+            batch.archive([])
+        assert contents(batch.world, *TABLES) == before
+        return
+    if case in {"hold", "wait"}:
+        batch.add(case, stop=True)
+        batch.archive()
+        signals, reasons, restrictions = contents(
+            batch.world, candidate_signals, non_executable_reasons, user_restrictions
+        )
+        assert not signals and not reasons and len(restrictions) == 1
+        return
+    row = batch.add()
+    old = batch.archive()
+    batch.restrict(_bj(8))
+    before = contents(batch.world, candidate_signal_events)
+    carry = uuid.UUID(old["suggestion"]["snapshot_id"]) if case == "retained" else None
+    reply = batch.archive(carry_from_snapshot_id=carry)
+    assert reply["suggestion"]["executability"]["blocked_signal_ids"] == (
+        [] if carry else [str(row.candidate_signal_id)]
+    )
+    if carry:
+        assert contents(batch.world, candidate_signal_events) == before
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_archive_risk_link_and_rollback_are_atomic(batch, reuse):
+    buy = batch.add()
+    stop = batch.add("hold", stop=True)
+    if reuse:
+        # An older, otherwise identical hold snapshot had no control evaluation.
+        batch.restrict(_bj(13))
+        older = stop.signal.model_copy(update={"snapshot_id": uuid.uuid4()})
+        with batch.world.engine.begin() as conn:
+            frozen = (
+                conn.execute(
+                    select(data_snapshots.c["items"]).where(
+                        data_snapshots.c.id == stop.signal.snapshot_id
+                    )
+                )
+                .scalar_one()
+                .copy()
+            )
+            del frozen["risk_control_evaluation"]
+            frozen["signal_input"] = older.model_dump(mode="json")
+            assembly.persist(conn, batch.user, older.snapshot_id, frozen, BASE)
+        prior = batch.archive([buy, stop.model_copy(update={"signal": older})])[
+            "suggestion"
+        ]["id"]
+    before = contents(batch.world, *TABLES)
+
+    def fault(*_):
+        raise RuntimeError("injected final append failure")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(events, "append_projections", fault)
+        with pytest.raises(RuntimeError, match="final append"):
+            batch.archive()
+    assert contents(batch.world, *TABLES) == before
+    out = batch.archive()
+    assert out["changed"] is (not reuse)
+    if reuse:
+        assert out["suggestion"]["id"] == prior
+    (risk,), restrictions = contents(batch.world, risk_events, user_restrictions)
+    assert (
+        str(risk.suggestion_id)
+        == risk.detail["payload"]["suggestion_id"]
+        == out["suggestion"]["id"]
+    )
+    assert [
+        str(r.source_risk_event_id) for r in restrictions if r.source_risk_event_id
+    ] == [risk.detail["payload"]["id"]]
+
+
+@pytest.mark.parametrize(
+    "mode", ["schedule", "soft-delete", "UTC", "before", "indefinite"]
+)
+def test_schedule_then_old_archive_preserves_release_history(batch, mode):
+    row = batch.add(code="999993.SH")
+    deadline = None if mode == "indefinite" else _bj(8)
+    rid = batch.restrict(deadline, code=row.signal.security_code)
+    batch.archive()
+    if mode == "soft-delete":
+        batch.world.at = _bj(3)
+        assert batch.world.client(batch.owner).delete(f"{API}/{rid}").status_code == 200
+    else:
+        at = _bj(8).astimezone(dt.UTC) if mode == "UTC" else _bj(8)
+        if mode == "before":
+            at -= dt.timedelta(microseconds=1)
+        assert len(batch.schedule(at)) == (mode in {"schedule", "UTC"})
+    tables = (
+        candidate_signals,
+        candidate_signal_events,
+        non_executable_reasons,
+        reason_status_events,
+    )
+    before = contents(batch.world, *tables)
+    expected = "blocked" if mode in {"before", "indefinite"} else "released"
+    assert before[0][0].state == expected
+    batch.archive()
+    assert contents(batch.world, *tables) == before
+
+
+def test_archive_refreshes_single_reason_to_live_union(batch):
+    code = "999994.SH"
+    batch.add(code=code)
+    short = _bj(8)
+    batch.restrict(short, code=code)
+    batch.archive()
+    history = contents(batch.world, candidate_signal_events, reason_status_events)
+    ((original,),) = contents(batch.world, non_executable_reasons)
+    batch.add("hold", code=code, stop=True)
+    batch.archive()
+    ((updated,),) = contents(batch.world, non_executable_reasons)
+    expected = _bj(12, 15)
+    assert updated.id == original.id and updated.next_check_at == expected
+    assert dt.datetime.fromisoformat(updated.release_condition["at"]) == expected
+    batch.restrict(_bj(3), code=code)
+    with batch.world.engine.begin() as conn:
+        conn.execute(
+            update(non_executable_reasons).values(
+                next_check_at=short,
+                release_condition={
+                    **updated.release_condition,
+                    "at": expected.astimezone(dt.UTC).isoformat(),
+                },
+            )
+        )
+    batch.archive()
+    ((fixed,),) = contents(batch.world, non_executable_reasons)
+    assert fixed.id == original.id and fixed.next_check_at == expected
+    assert {k: v for k, v in fixed.release_condition.items() if k != "at"} == {
+        k: v for k, v in service.condition("COOLING_OFF").items() if k != "at"
+    }
+    batch.archive()
+    assert (
+        contents(batch.world, candidate_signal_events, reason_status_events) == history
+    )
+
+
+def test_delete_recomputes_finite_and_indefinite_deadlines(batch):
+    batch.add()
+    other = batch.world.owner(with_suggestion=False)
+    batch.restrict(None, owner=other.user)
+    batch.restrict(None, at=BASE + dt.timedelta(seconds=1))
+    short, long = batch.restrict(_bj(8)), batch.restrict(_bj(12))
+    batch.archive()
+    ((r,),) = contents(batch.world, non_executable_reasons)
+    inf = batch.restrict(None)
+    batch.archive()
+    assert batch.schedule(_bj(8)) == []
+    batch.world.at = _bj(3)
+    for restriction, expected in [(inf, _bj(12)), (long, _bj(8)), (short, None)]:
+        ((before,),) = contents(batch.world, non_executable_reasons)
+        if restriction == inf:
+            assert (
+                before.next_check_at is None and before.release_condition["at"] is None
+            )
+        out = batch.world.client(batch.owner).delete(f"{API}/{restriction}")
+        assert out.status_code == 200
+        state = out.json()["recheck"]
+        assert state["remaining_reason_ids"] == ([str(r.id)] if expected else [])
+        assert state["released_reason_ids"] == ([] if expected else [str(r.id)])
+        ((after,),) = contents(batch.world, non_executable_reasons)
+        if expected:
+            assert (
+                after.next_check_at
+                == dt.datetime.fromisoformat(after.release_condition["at"])
+                == expected
+            )
+        else:
+            assert after.status == "released" and after.release_evidence[
+                "restriction_id"
+            ] == str(short)
+
+
+def _draft(batch, at=BASE, generated_at=None):
+    """Seed fictional market inputs. Both generation and confirmation use the HTTP routes."""
+    code = "999992.SH"
+    rows = [batch.add(at=at, code=code, valid_until=_bj(13, 15)) for _ in range(2)]
+    world = batch.world
+    world.at = generated_at or at + dt.timedelta(minutes=2)
+
+    class BusinessClock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return world.at.astimezone(tz)
+
+    world.patch.setattr(
+        drafts,
+        "dt",
+        SimpleNamespace(
+            datetime=BusinessClock,
+            UTC=dt.UTC,
+            timedelta=dt.timedelta,
+            timezone=dt.timezone,
+        ),
+    )
+    observed = {
+        key: observation(key, value, at, "synthetic")
+        for key, value in [
+            ("limit_down_price", 5),
+            ("limit_up_price", 15),
+            ("total_assets", 100000),
+            ("security_value", 0),
+        ]
+    }
+    world.patch.setattr(
+        generation,
+        "inputs",
+        lambda *a, **kw: SimpleNamespace(
+            context=SimpleNamespace(observations=observed)
+        ),
+    )
+    with world.engine.begin() as conn:
+        segment = world.settings.business.market_rules.segment_for(at.date())
+        rules = segment.model_dump(mode="json")
+        rules["fees"]["commission_rate_default_pct"] = "0.03"
+        _id(
+            conn,
+            market_rule_versions,
+            effective_from=at.date(),
+            rules=rules,
+            created_at=at,
+        )
+        licence = _id(
+            conn,
+            user_data_licences,
+            user_id=batch.user,
+            status="active",
+            seal_key_version=1,
+            ciphertext=b"",
+            licence_hmac=b"",
+            tier="free",
+        )
+        raw = {
+            "schema_version": QUOTE_SCHEMA,
+            "security_code": code,
+            "price": "12",
+            "data_as_of": at.isoformat(),
+            "available_at": at.isoformat(),
+            "expires_at": _bj(13, 15).isoformat(),
+            "is_suspended": False,
+            "adj_type": "none",
+            "data_status": "fresh",
+        }
+        _id(
+            conn,
+            data_snapshots,
+            user_id=batch.user,
+            licence_id=licence,
+            purpose="signal",
+            created_at=at,
+            items=raw,
+            hash=hashlib.sha256(assembly.canonical(raw).encode()).hexdigest(),
+        )
+    client = world.client(batch.owner)
+    response = client.post(
+        "/api/v1/plan-drafts",
+        json={"signal_ids": [str(r.candidate_signal_id) for r in rows]},
+    )
+    assert response.status_code == 201, response.json()
+    draft = response.json()
+    body = {
+        "checklist_answers": [
+            {"id": q["id"], "answer": "yes"} for q in draft["judgment_checklist"]
+        ],
+        "risk_ack": True,
+        "chosen_qty": draft["qty_range"]["min"],
+        "chosen_price": "12",
+        "deviation_ack": True,
+    }
+    return draft, body, client
+
+
+@pytest.mark.parametrize("driver", ["schedule", "delete"])
+def test_pending_draft_confirms_after_last_cooling_release(batch, driver):
+    draft, body, client = _draft(batch)
+    url = f"/api/v1/plan-drafts/{draft['id']}"
+    original = contents(batch.world, plan_drafts)
+    rid = batch.restrict(_bj(8), code=draft["security_code"])
+    batch.archive()
+    response = client.post(url + "/confirm", json=body)
+    assert response.status_code == 409
+    error = response.json()["error"]
+    assert error["code"] == "SIGNAL_NOT_EXECUTABLE"
+    reasons, plans = contents(batch.world, non_executable_reasons, action_plans)
+    assert set(error["details"]["reason_ids"]) == {str(r.id) for r in reasons}
+    assert plans == []
+    batch.world.at = _bj(8)
+    if driver == "schedule":
+        assert set(batch.schedule(batch.world.at)) == {r.id for r in reasons}
+    else:
+        assert client.delete(f"{API}/{rid}").status_code == 200
+    assert contents(batch.world, plan_drafts) == original
+    states, history = contents(batch.world, candidate_signals, candidate_signal_events)
+    assert [s.state for s in states] == ["drafted", "drafted"]
+    for s in states:
+        (block,) = [
+            e for e in history if e.signal_id == s.id and e.to_state == "blocked"
+        ]
+        (resume,) = [
+            e for e in history if e.signal_id == s.id and e.from_state == "blocked"
+        ]
+        assert block.detail["pending_draft_ids"] == [draft["id"]]
+        assert resume.cause == "reason_released" and resume.detail[
+            "interruption_ids"
+        ] == [str(block.id)]
+        response = client.get(f"/api/v1/candidate-signals/{s.id}/events")
+        assert response.status_code == 200
+        public = response.json()["items"]
+        assert all(set(e) == {"id", "from", "to", "at", "cause"} for e in public)
+        for saved in (block, resume):
+            (item,) = [event for event in public if event["id"] == str(saved.id)]
+            assert dt.datetime.fromisoformat(item["at"]) == saved.at
+            assert item == {
+                "id": str(saved.id),
+                "from": saved.from_state,
+                "to": saved.to_state,
+                "at": item["at"],
+                "cause": saved.cause,
+            }
+    first = client.post(url + "/confirm", json=body)
+    again = client.post(url + "/confirm", json=body)
+    assert (
+        first.status_code == again.status_code == 201 and first.json() == again.json()
+    )
+    assert len(contents(batch.world, action_plans)[0]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "discarded",
+        "stale",
+        "expired",
+        "foreign",
+        "terminal",
+        "unmarked",
+        "consumed",
+        "multiple",
+        "other-first",
+        "cooling-first",
+        "budget-last",
+        "plan-last",
+        "ambiguous",
+        "open",
+        "released",
+    ],
+)
+def test_draft_resume_requires_same_live_binding_and_no_active_reason(batch, case):
+    row = batch.add()
+    sid = row.candidate_signal_id
+    foreign = batch.world.owner(with_suggestion=False) if case == "foreign" else None
+    with batch.world.engine.begin() as conn:
+
+        def state():
+            return service.owned_signal(conn, batch.user, sid, lock=True)
+
+        def draft(owner):
+            return _id(
+                conn,
+                plan_drafts,
+                user_id=owner,
+                security_code=CODE,
+                action="buy",
+                signal_ids=[sid],
+                expires_at=_bj(9),
+                created_at=BASE,
+            )
+
+        first = draft(foreign.user if foreign else batch.user)
+        if case == "multiple":
+            draft(batch.user)
+        if case == "released":
+            service.transition(conn, state(), "blocked", "executability_check", BASE)
+            service.transition(conn, state(), "released", "reason_released", BASE)
+        elif case != "open":
+            service.transition(conn, state(), "drafted", "user", BASE)
+        if case == "unmarked":
+            # Legacy interrupted row without a paired event.
+            conn.execute(
+                update(candidate_signals)
+                .where(candidate_signals.c.id == sid)
+                .values(state="blocked")
+            )
+        if case == "consumed":
+            service.transition(conn, state(), "blocked", "executability_check", BASE)
+            conn.execute(
+                update(plan_drafts)
+                .where(plan_drafts.c.id == first)
+                .values(status="discarded")
+            )
+            service.release_last_reason(conn, state(), BASE)
+            assert state().state == "released"
+        if case == "budget-last":
+            from app.plans import budgets
+
+            budgets.block(conn, batch.user, [state()], [], BASE)
+        if case == "plan-last":
+            condition = {
+                "kind": "event",
+                "event": "plan.closed",
+                "at": None,
+                "check_on": ["plan_change"],
+                "human_text": "虚构同向计划结束",
+                "machine_checkable": True,
+            }
+            service.add_reason(
+                conn,
+                signal_id=sid,
+                user_id=batch.user,
+                snapshot_id=row.signal.snapshot_id,
+                code="SAME_DIRECTION_PLAN_EXISTS",
+                release=condition,
+                evidence=[],
+                at=BASE,
+            )
+            service.transition(conn, state(), "blocked", "executability_check", BASE)
+        other = None
+        if case in {"cooling-first", "other-first"}:
+            other = service.add_reason(
+                conn,
+                signal_id=sid,
+                user_id=batch.user,
+                snapshot_id=row.signal.snapshot_id,
+                code="LOSS_STREAK_PAUSE",
+                release=service.condition("LOSS_STREAK_PAUSE"),
+                evidence=[],
+                at=BASE,
+            )
+            service.transition(conn, state(), "blocked", "executability_check", BASE)
+    batch.restrict(_bj(8))
+    batch.archive()
+    with batch.world.engine.begin() as conn:
+        if case in {"discarded", "stale", "multiple"}:
+            conn.execute(
+                update(plan_drafts)
+                .where(plan_drafts.c.id == first)
+                .values(status="stale" if case == "stale" else "discarded")
+            )
+        if case == "ambiguous":
+            conn.execute(
+                insert(candidate_signal_events).values(
+                    id=uuid.uuid4(),
+                    signal_id=sid,
+                    from_state="drafted",
+                    to_state="blocked",
+                    cause="executability_check",
+                    at=BASE,
+                    detail={"pending_draft_ids": [str(first)]},
+                )
+            )
+        if case == "terminal":
+            service.transition(
+                conn,
+                service.owned_signal(conn, batch.user, sid, lock=True),
+                "dismissed",
+                "user",
+                BASE,
+            )
+
+    def release_other():
+        response = batch.world.client(batch.owner).post(
+            f"/api/v1/non-executable-reasons/{other}/release",
+            json={"confirm": True, "note": None},
+        )
+        assert response.status_code == 200, response.json()
+
+    if case == "other-first":
+        release_other()
+        assert contents(batch.world, candidate_signals)[0][0].state == "blocked"
+    batch.schedule(_bj(9) if case == "expired" else _bj(8))
+    if case in {"budget-last", "plan-last", "cooling-first"}:
+        # Replaying after a scheduled release cannot reattach its expired reason,
+        # even though the other active reason kept state_changed_at at BASE.
+        before = contents(batch.world, non_executable_reasons, candidate_signal_events)
+        batch.archive()
+        assert (
+            contents(batch.world, non_executable_reasons, candidate_signal_events)
+            == before
+        )
+    if case in {"budget-last", "plan-last"}:
+        with batch.world.engine.begin() as conn:
+            if case == "budget-last":
+                from app.plans import budgets
+
+                budgets.refresh_reasons(
+                    conn,
+                    batch.user,
+                    [service.owned_signal(conn, batch.user, sid, lock=True)],
+                    _bj(8),
+                )
+            else:
+                from app.plans.service import release_closed_plan_reasons
+
+                assert (
+                    len(
+                        release_closed_plan_reasons(
+                            conn, batch.user, CODE, uuid.uuid4()
+                        )
+                    )
+                    == 1
+                )
+    if case == "cooling-first":
+        assert contents(batch.world, candidate_signals)[0][0].state == "blocked"
+        release_other()
+    states, plans, saved = contents(
+        batch.world, candidate_signals, action_plans, plan_drafts
+    )
+    assert states[0].state == (
+        "dismissed"
+        if case == "terminal"
+        else "drafted"
+        if case
+        in {"multiple", "other-first", "cooling-first", "budget-last", "plan-last"}
+        else "released"
+    )
+    assert plans == [] and len(saved) == 1 + (case == "multiple")
+
+
+def _wait_for(check):
+    end = time.monotonic() + WATCHDOG
+    while not check():
+        if time.monotonic() >= end:
+            pytest.fail("database wait watchdog expired")
+        time.sleep(0.01)
+
+
+@contextmanager
+def _watch_engine(engine, listener):
+    def timeout(conn):
+        conn.exec_driver_sql(f"SET LOCAL statement_timeout = '{WATCHDOG}s'")
+
+    event.listen(engine, "begin", timeout)
+    event.listen(engine, "after_cursor_execute", listener)
+    try:
+        yield
+    finally:
+        event.remove(engine, "after_cursor_execute", listener)
+        event.remove(engine, "begin", timeout)
+
+
+def serialize(batch, record_property, first, second):
+    """Observe both real backend PIDs and their one-way owner lock dependency."""
+    engine = batch.world.engine
+    held, waiting, resume = Event(), Event(), Event()
+    pids = {}
+    waiter_context = None
+    wait_started = 0.0
+
+    def is_owner_lock(statement, parameters):
+        return "pg_advisory_xact_lock" in statement and parameters.get("owner") == str(
+            batch.user
+        )
+
+    def arriving(conn, cursor, statement, parameters, context, many):
+        nonlocal waiter_context, wait_started
+        if (
+            held.is_set()
+            and not waiting.is_set()
+            and is_owner_lock(statement, parameters)
+        ):
+            pids["waiter"] = conn.connection.driver_connection.info.backend_pid
+            waiter_context = context
+            wait_started = time.monotonic()
+            waiting.set()
+
+    def acquired(conn, cursor, statement, parameters, context, many):
+        if context is waiter_context:
+            record_property(
+                "owner_lock_wait_ms", (time.monotonic() - wait_started) * 1000
+            )
+        elif not held.is_set() and is_owner_lock(statement, parameters):
+            pids["holder"] = conn.connection.driver_connection.info.backend_pid
+            held.set()
+            assert resume.wait(WATCHDOG)
+
+    with _watch_engine(engine, acquired), ThreadPoolExecutor(max_workers=2) as pool:
+        event.listen(engine, "before_cursor_execute", arriving)
+        try:
+            head = pool.submit(first)
+            assert held.wait(WATCHDOG)
+            tail = pool.submit(second)
+            assert waiting.wait(WATCHDOG)
+            assert pids["waiter"] != pids["holder"]
+            with engine.connect() as observer:
+                query = text("SELECT :holder=ANY(pg_blocking_pids(:waiter))")
+                _wait_for(lambda: observer.scalar(query, pids))
+        finally:
+            resume.set()
+            event.remove(engine, "before_cursor_execute", arriving)
+        return head.result(WATCHDOG), tail.result(WATCHDOG)
+
+
+def test_waiting_archive_uses_db_wall_clock_after_lock(batch):
+    engine = batch.world.engine
+    with engine.begin() as conn:
+        now = conn.scalar(text("select clock_timestamp()"))
+        day = now.astimezone(BASE.tzinfo).date() - dt.timedelta(days=1)
+        at = dt.datetime.combine(day, dt.time(10), BASE.tzinfo)
+        conn.execute(insert(trading_calendar).values(date=day, is_open=True))
+    row = batch.add(at=at)
+    started, proceed = Event(), Event()
+
+    def archive():
+        with engine.begin() as conn:
+            pid, tx = conn.execute(
+                text("SELECT pg_backend_pid(), transaction_timestamp()")
+            ).one()
+            stamps.append((pid, tx))
+            started.set()
+            assert proceed.wait(WATCHDOG)
+            assembly.archive_conclusions(
+                conn,
+                batch.user,
+                CODE,
+                [row],
+                batch.policy,
+                settings=batch.world.settings,
+            )
+            return conn.scalar(text("select clock_timestamp()"))
+
+    stamps = []
+    with _watch_engine(engine, lambda *_: None), ThreadPoolExecutor(1) as pool:
+        with engine.begin() as holder:
+            service.owner_lock(holder, batch.user)
+            future = pool.submit(archive)
+            assert started.wait(WATCHDOG)
+            pid, tx = stamps[0]
+            until = holder.scalar(
+                text("select clock_timestamp() + interval '350 milliseconds'")
+            )
+            _id(
+                holder,
+                user_restrictions,
+                user_id=batch.user,
+                kind="cooling_off",
+                target_type="security",
+                target_id=CODE,
+                created_at=at,
+                until=until,
+            )
+            proceed.set()
+            _wait_for(
+                lambda: holder.scalar(
+                    text("SELECT pg_backend_pid()=ANY(pg_blocking_pids(:pid))"),
+                    {"pid": pid},
+                )
+            )
+            _wait_for(
+                lambda: holder.scalar(
+                    text("SELECT clock_timestamp() >= :until"), {"until": until}
+                )
+            )
+        assert tx < until <= future.result(WATCHDOG)
+    assert contents(batch.world, non_executable_reasons) == [[]]
+    assert contents(batch.world, candidate_signals)[0][0].state == "open"
+
+
+@pytest.mark.parametrize("order", ["archive-first", "schedule-first"])
+def test_archive_vs_schedule_inverse_candidate_order(batch, order, record_property):
+    pair = [batch.add(high_id=True), batch.add(high_id=False)]
+    assert pair[0].candidate_signal_id > pair[1].candidate_signal_id
+    stop = batch.add("hold", stop=True)
+    other = [batch.add(code=c) for c in ("999992.SH", "999993.SH")]
+    for row in other:
+        batch.restrict(_bj(3), code=row.signal.security_code)
+        batch.archive([row])
+
+    def archive():
+        return batch.archive([*pair, stop])
+
+    def schedule():
+        return batch.schedule(_bj(3))
+
+    calls = (archive, schedule) if order == "archive-first" else (schedule, archive)
+    serialize(batch, record_property, *calls)
+    states, reasons, history, threads, saved = contents(
+        batch.world,
+        candidate_signals,
+        non_executable_reasons,
+        reason_status_events,
+        suggestion_threads,
+        suggestions,
+    )
+    assert {s.id for s in states if s.state == "blocked"} == {
+        r.candidate_signal_id for r in pair
+    }
+    assert {s.id for s in states if s.state == "released"} == {
+        r.candidate_signal_id for r in other
+    }
+    assert len(history) == 6
+    assert [r.next_check_at for r in reasons if r.status == "active"] == [
+        _bj(12, 15)
+    ] * 2
+    assert {t.current_suggestion_id for t in threads} == {s.id for s in saved}
+    assert not archive()["changed"]
+
+
+@pytest.mark.parametrize("operation", ["post", "delete", "record", "worker"])
+@pytest.mark.parametrize("first", [True, False], ids=["archive-first", "writer-first"])
+def test_restriction_record_delete_and_archive_serialize(
+    batch, operation, first, record_property
+):
+    row = batch.add(stop=True)
+    foreign = batch.world.owner(with_suggestion=False)
+    if operation == "worker":
+        # Give the worker a real current suggestion before it races with a retry.
+        batch.archive()
+    manual = batch.restrict(_bj(13)) if operation == "delete" else None
+    client = batch.world.client(batch.owner)
+
+    def writer():
+        if operation == "post":
+            assert (
+                client.post(
+                    API,
+                    json={
+                        "kind": "cooling_off",
+                        "target_type": "security",
+                        "target_id": CODE,
+                        "until": _bj(13).isoformat(),
+                    },
+                ).status_code
+                == 201
+            )
+        elif operation == "delete":
+            batch.world.at = _bj(3) if first else BASE
+            assert client.delete(f"{API}/{manual}").status_code == 200
+        elif operation == "record":
+            from tests.backend.unit.test_m1206_cd02_cooling_off import Owner
+
+            batch.world.record(
+                Owner(batch.user, batch.account, row.instance_id),
+                BASE.isoformat(),
+                at=BASE,
+            )
+        else:
+            batch.world.run(at=BASE)
+
+    calls = (batch.archive, writer) if first else (writer, batch.archive)
+    serialize(batch, record_property, *calls)
+    reasons, restrictions = contents(
+        batch.world, non_executable_reasons, user_restrictions
+    )
+    assert len(reasons) == 1 and reasons[0].status == "active"
+    assert len([r for r in restrictions if r.source_risk_event_id]) == 1
+    assert all(r.user_id != foreign.user for r in restrictions)
+    if manual:
+        assert next(r for r in restrictions if r.id == manual).removed_at is not None
+        assert reasons[0].next_check_at == _bj(12, 15)
+    if operation == "post":
+        batch.archive()
+        ((refreshed,),) = contents(batch.world, non_executable_reasons)
+        assert refreshed.id == reasons[0].id and refreshed.next_check_at == _bj(13)
+
+
+@pytest.mark.parametrize("operation", ["release", "schedule", "archive", "discard"])
+@pytest.mark.parametrize("confirm_first", [True, False])
+def test_draft_confirm_vs_cooling_release_serializes(
+    batch, operation, confirm_first, record_property
+):
+    draft, body, client = _draft(batch)
+    url = f"/api/v1/plan-drafts/{draft['id']}"
+    if operation != "discard":
+        batch.restrict(_bj(8), code=draft["security_code"])
+    if operation in {"release", "schedule"}:
+        batch.archive()
+    if operation == "schedule":
+        batch.world.at = _bj(8)
+
+    # HTTP checks still see the live restriction until the competing explicit DELETE commits.
+    reason_ids = {r.id for r in contents(batch.world, non_executable_reasons)[0]}
+    confirmed_body = {}
+
+    def confirm():
+        response = client.post(url + "/confirm", json=body)
+        confirmed_body.update(response.json())
+        return response.status_code
+
+    def other():
+        if operation == "schedule":
+            return batch.schedule(batch.world.at)
+        if operation == "release":
+            ((r,),) = contents(batch.world, user_restrictions)
+            response = client.delete(f"{API}/{r.id}")
+            assert response.status_code == 200
+            return response.json()
+        if operation == "discard":
+            response = client.post(url + "/discard", json={})
+            assert response.status_code == (409 if confirm_first else 200)
+            return response.json()
+        if confirm_first:
+            # A fresh archive of a confirmed candidate retains its original terminal guard.
+            with pytest.raises(ValueError, match="terminal") as error:
+                batch.archive()
+            return str(error.value)
+        return batch.archive()
+
+    calls = (confirm, other) if confirm_first else (other, confirm)
+    result = serialize(batch, record_property, *calls)
+    expected = (
+        201
+        if operation == "schedule" or (operation == "release") != confirm_first
+        else 409
+    )
+    assert result[0 if confirm_first else 1] == expected
+    plans, confirmations = contents(batch.world, action_plans, plan_draft_confirmations)
+    assert len(plans) == len(confirmations) == int(expected == 201)
+    peer = result[1 if confirm_first else 0]
+    (stored,), states, reasons = contents(
+        batch.world, plan_drafts, candidate_signals, non_executable_reasons
+    )
+    if expected == 201:
+        assert confirmed_body == {"plan_id": str(plans[0].id), "plan_version_no": 1}
+        assert stored.status == "confirmed"
+    else:
+        assert confirmed_body["error"]["code"] == (
+            "INVALID_STATE_TRANSITION"
+            if operation == "discard"
+            else "SIGNAL_NOT_EXECUTABLE"
+        )
+    if operation == "release":
+        ((restriction,),) = contents(batch.world, user_restrictions)
+        assert restriction.removed_at is not None
+        assert peer["id"] == str(restriction.id) and peer["status"] == "removed"
+        assert set(peer["recheck"]["released_reason_ids"]) == {
+            str(i) for i in reason_ids
+        }
+        assert all(r.status == "released" for r in reasons)
+        if confirm_first:
+            assert stored.status == "pending" and {s.state for s in states} == {
+                "drafted"
+            }
+    elif operation == "schedule":
+        assert set(peer) == (set() if confirm_first else reason_ids)
+        assert all(r.status == "released" for r in reasons)
+    elif operation == "discard":
+        if confirm_first:
+            assert peer["error"]["code"] == "INVALID_STATE_TRANSITION"
+        else:
+            assert (
+                peer["id"] == draft["id"]
+                and peer["status"] == stored.status == "discarded"
+            )
+    elif confirm_first:
+        assert peer == "suggestion_candidate_mismatch_or_terminal"
+        assert contents(batch.world, suggestions) == [[]]
+    else:
+        ((saved,),) = contents(batch.world, suggestions)
+        assert peer["changed"] and peer["suggestion"]["id"] == str(saved.id)
+        assert saved.executability["status"] == "blocked"
+        assert stored.status == "pending" and {s.state for s in states} == {"blocked"}
+    if plans:
+        assert (
+            plans[0].user_id == batch.user
+            and str(confirmations[0].draft_id) == draft["id"]
+        )
+
+
+def test_daily_prelocks_shared_securities_and_bounds_lock_batches(batch):
+    """Reverse discovery order in the actual daily transaction, including a full lock group."""
+    from app.signals.locks import LOCK_BATCH
+    from app.workers import daily
+
+    codes = ["999993.SH", "999992.SH", CODE]
+    for code in codes:
+        batch.add(code=code)
+    with batch.world.engine.begin() as conn:
+        conn.execute(
+            insert(user_restrictions),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "user_id": batch.user,
+                    "kind": "cooling_off",
+                    "target_type": "security",
+                    "target_id": CODE,
+                    "created_at": BASE,
+                    "until": _bj(3),
+                }
+                for _ in range(LOCK_BATCH + 1)
+            ],
+        )
+    sizes = []
+    masters = []
+    row_locks = []
+
+    def observe(conn, cursor, statement, parameters, context, many):
+        if " FOR " in statement and " OF " in statement:
+            row_locks.append(statement.rsplit(" FOR ", 1)[-1])
+        if "FOR UPDATE OF user_restrictions" in statement:
+            sizes.append(cursor.rowcount)
+        if "FOR SHARE OF securities" in statement:
+            assert "ORDER BY market.securities.code" in statement
+            masters.append(cursor.rowcount)
+
+    # No daily market cache is needed for discovering and locking the complete owner scope.
+    batch.world.patch.setattr(
+        daily, "daily_bars_ready", lambda *_: (False, ["synthetic_empty_cache"])
+    )
+    cfg = batch.world.settings.model_copy(update={"daily_bars_source": "fake"})
+    with _watch_engine(batch.world.engine, observe), batch.world.engine.begin() as conn:
+        daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
+    assert masters == [len(codes)] and sizes == [LOCK_BATCH, 1]
+    assert row_locks[:5] == [
+        "SHARE OF users",
+        "SHARE OF securities",
+        "UPDATE OF strategy_instances",
+        "UPDATE OF accounts",
+        "SHARE OF strategy_versions",
+    ]
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "deadline-equal", "candidate-expired", "terminal"]
+)
+def test_late_archive_checks_locked_lifecycle_time(batch, case):
+    row = batch.add(valid_until=_bj(8) if case == "candidate-expired" else None)
+    changed = _bj(8)
+    with batch.world.engine.begin() as conn:
+        signal = service.owned_signal(
+            conn, batch.user, row.candidate_signal_id, lock=True
+        )
+        service.transition(
+            conn,
+            signal,
+            "dismissed" if case == "terminal" else "drafted",
+            "user",
+            changed,
+        )
+    batch.restrict(changed if case == "deadline-equal" else _bj(9))
+    if case == "terminal":
+        with pytest.raises(ValueError, match="terminal"):
+            batch.archive()
+    else:
+        batch.archive()
+    reasons, history = contents(
+        batch.world, non_executable_reasons, candidate_signal_events
+    )
+    assert len(reasons) == int(case == "valid")
+    if reasons:
+        assert reasons[0].detected_at == changed
+        assert [e.at for e in history if e.to_state == "blocked"] == [changed]
+
+
+def test_duplicate_active_cooling_aborts_archive(batch):
+    row = batch.add()
+    batch.restrict(_bj(8))
+    batch.archive()
+    with batch.world.engine.begin() as conn:
+        service.add_reason(
+            conn,
+            signal_id=row.candidate_signal_id,
+            user_id=batch.user,
+            snapshot_id=row.signal.snapshot_id,
+            code="COOLING_OFF",
+            release=service.condition("COOLING_OFF", at=_bj(9)),
+            evidence=[],
+            at=BASE,
+            salt="fictional-legacy-duplicate",
+        )
+    before = contents(batch.world, *TABLES)
+    with pytest.raises(ValueError, match=str(row.candidate_signal_id)):
+        batch.archive()
+    assert contents(batch.world, *TABLES) == before
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["pending", "persisted"])
+def test_clear_copies_original_episode_binding(batch, stored):
+    """Copied payload retains its opening suggestion, while the new row gets the final FK."""
+    first = batch.add("hold")
+    old = uuid.UUID(batch.archive()["suggestion"]["id"])
+    batch.add()
+    chosen = uuid.UUID(batch.archive()["suggestion"]["id"])
+    assert old != chosen
+    pulse = {"id": "stop", "key": events.STOP_LOSS_TIME, "value": BASE.isoformat()}
+    check = {"id": "check", "key": "rc1.price_check", "value": "ok"}
+    args = {
+        "owner": batch.user,
+        "instance_id": first.instance_id,
+        "account_id": batch.account,
+        "code": CODE,
+        "name": "虚构证券",
+        "cooling_off_days": 3,
+    }
+    pending = []
+    with batch.world.engine.begin() as conn:
+        events.prepare(
+            conn,
+            pending,
+            controls=[_stop_loss_control(["stop"])],
+            evidence=[pulse],
+            at=BASE,
+            **args,
+        )
+        if stored:
+            events.append_projections(conn, pending, old)
+            pending.clear()
+        else:
+            events.prepare(
+                conn,
+                pending,
+                controls=[_stop_loss_control(["stop"])],
+                evidence=[pulse],
+                at=BASE,
+                **args,
+            )
+            assert len(pending) == 1
+        events.prepare(
+            conn,
+            pending,
+            controls=[{"control": "stop_take", "flags": [], "state": "ok"}],
+            evidence=[check],
+            at=_bj(3),
+            **args,
+        )
+        events.append_projections(conn, pending, chosen)
+    projections = batch.world.rows(risk_events)
+    assert [e.detail["payload"]["status"] for e in projections] == ["active", "cleared"]
+    assert len({e.detail["payload"]["id"] for e in projections}) == 1
+    assert projections[-1].suggestion_id == chosen
+    assert {e.detail["payload"]["suggestion_id"] for e in projections} == {
+        str(old if stored else chosen)
+    }
+    ((restriction,),) = contents(batch.world, user_restrictions)
+    assert (
+        str(restriction.source_risk_event_id) == projections[0].detail["payload"]["id"]
+    )
+
+
+def recent_session(batch):
+    """Give the fictional account cash and an open session before the actual PG clock."""
+    with batch.world.engine.begin() as conn:
+        now = conn.scalar(text("SELECT clock_timestamp()"))
+        day = now.astimezone(BASE.tzinfo).date() - dt.timedelta(days=1)
+        at = dt.datetime.combine(day, dt.time(10), BASE.tzinfo)
+        conn.execute(insert(trading_calendar).values(date=day, is_open=True))
+        source = _id(
+            conn,
+            import_batches,
+            account_id=batch.account,
+            user_id=batch.user,
+            status="committed",
+            kind="positions",
+        )
+        _id(
+            conn,
+            broker_position_snapshots,
+            account_id=batch.account,
+            import_batch_id=source,
+            as_of=at,
+            created_at=at,
+            cash_balance=50000,
+            cash_available=50000,
+            version_no=2,
+        )
+    return at
+
+
+def test_multi_round_cooling_history_over_http(batch):
+    sid = batch.add().candidate_signal_id
+    reasons_path = "/api/v1/non-executable-reasons"
+    signals_path = "/api/v1/candidate-signals"
+    client = batch.world.client(batch.owner)
+    history = {}
+    for day in (3, 8):
+        batch.restrict(_bj(day))
+        batch.archive()
+        (reason,) = batch.schedule(_bj(day))
+        (released,) = [
+            r
+            for r in contents(batch.world, non_executable_reasons)[0]
+            if r.id == reason
+        ]
+        history[str(reason)] = released
+    batch.restrict(_bj(9))
+    # The legacy fallback can project only one row even with two released rounds.
+    (projected,) = client.get(signals_path, params={"state": "blocked"}).json()["items"]
+    assert projected["id"] == str(sid)
+    assert client.get(f"{signals_path}/{sid}").json() == projected
+    batch.archive()
+    (active,) = [
+        r
+        for r in contents(batch.world, non_executable_reasons)[0]
+        if r.status == "active"
+    ]
+
+    def listed(status):
+        response = client.get(
+            reasons_path, params={"signal_id": str(sid), "status": status}
+        )
+        assert response.status_code == 200
+        return response.json()["items"]
+
+    assert [r["id"] for r in listed("active")] == [str(active.id)]
+    released = listed("released")
+    assert {r["id"] for r in released} == history.keys()
+    for item in released:
+        saved = history[item["id"]]
+        assert item["status"] == "released"
+        assert dt.datetime.fromisoformat(item["released_at"]) == saved.released_at
+        assert item["release_evidence"] == saved.release_evidence
+        assert client.get(f"{reasons_path}/{saved.id}").json() == item
+    (item,) = client.get(signals_path, params={"state": "blocked"}).json()["items"]
+    assert item["id"] == str(sid)
+    assert client.get(f"{signals_path}/{sid}").json() == item
+
+
+def test_late_opposite_marks_regenerated_draft(batch):
+    session = recent_session(batch)
+    with batch.world.engine.begin() as conn:
+        processed = conn.scalar(text("SELECT clock_timestamp()"))
+        at = processed - dt.timedelta(minutes=20)
+        evaluated = at + dt.timedelta(minutes=5)
+        day = evaluated.astimezone(BASE.tzinfo).date()
+        if day != session.date():
+            conn.execute(insert(trading_calendar).values(date=day, is_open=True))
+    first, body, client = _draft(batch, at=session, generated_at=at)
+    path = "/api/v1/plan-drafts"
+    batch.world.at = at + dt.timedelta(minutes=10)
+    response = client.post(path, json={"signal_ids": first["signal_ids"]})
+    assert response.status_code == 201, response.json()
+    second = response.json()
+    assert second["id"] != first["id"]
+    assert client.post(f"{path}/{first['id']}/discard", json={}).status_code == 200
+    batch.world.at = processed
+    batch.add("sell", code=first["security_code"], at=evaluated)
+    states, events, reasons = contents(
+        batch.world, candidate_signals, candidate_signal_events, non_executable_reasons
+    )
+    for sid in first["signal_ids"]:
+        (state,) = [s for s in states if str(s.id) == sid]
+        assert state.state == "blocked"
+        (block,) = [
+            e for e in events if e.signal_id == state.id and e.from_state == "drafted"
+        ]
+        assert block.detail["pending_draft_ids"] == [second["id"]]
+        (reason,) = [
+            r for r in reasons if r.signal_id == state.id and r.status == "active"
+        ]
+        response = client.post(
+            f"/api/v1/non-executable-reasons/{reason.id}/release",
+            json={"confirm": True, "note": None},
+        )
+        assert response.status_code == 200, response.json()
+        assert (
+            client.get(f"/api/v1/candidate-signals/{sid}").json()["state"] == "drafted"
+        )
+    response = client.post(f"{path}/{second['id']}/confirm", json=body)
+    assert response.status_code == 201, response.json()
+
+
+@pytest.mark.parametrize(
+    "endpoint", ["signal", "signals", "reason", "reasons", "draft"]
+)
+def test_read_wait_crosses_cooling_deadline(batch, endpoint):
+    engine = batch.world.engine
+    at = recent_session(batch)
+    sid = batch.add(at=at).candidate_signal_id
+    rid = batch.restrict(None, at=at)
+    batch.archive()
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    client = batch.world.client(batch.owner)
+
+    def read():
+        if endpoint == "draft":
+            with engine.begin() as conn:
+                return drafts.candidates(conn, batch.user, [sid])[0].state
+        paths = {
+            "signal": f"candidate-signals/{sid}",
+            "signals": "candidate-signals",
+            "reason": f"non-executable-reasons/{reason.id}",
+            "reasons": "non-executable-reasons?status=all",
+        }
+        response = client.get("/api/v1/" + paths[endpoint])
+        assert response.status_code == 200
+        item = response.json()
+        if "items" in item:
+            (item,) = item["items"]
+        return item.get("state", item.get("status"))
+
+    with ThreadPoolExecutor(1) as pool, _watch_engine(engine, lambda *_: None):
+        with engine.begin() as holder:
+            service.owner_lock(holder, batch.user)
+            future = pool.submit(read)
+            _wait_for(
+                lambda: holder.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+                    )
+                )
+            )
+            until = holder.scalar(
+                text("SELECT clock_timestamp() + interval '200 milliseconds'")
+            )
+            holder.execute(
+                update(user_restrictions)
+                .where(user_restrictions.c.id == rid)
+                .values(until=until)
+            )
+            holder.execute(
+                update(non_executable_reasons)
+                .where(non_executable_reasons.c.id == reason.id)
+                .values(
+                    release_condition=service.condition("COOLING_OFF", at=until),
+                    next_check_at=until,
+                )
+            )
+            _wait_for(
+                lambda: holder.scalar(
+                    text("SELECT clock_timestamp() >= :until"), {"until": until}
+                )
+            )
+        assert future.result(WATCHDOG) == "released"
+
+
+def test_delayed_first_admission_skips_expired_cooling(batch):
+    at = recent_session(batch)
+    batch.restrict(at + dt.timedelta(minutes=5), at=at)
+    row = batch.add(at=at, valid_until=_bj(8))
+    first = batch.archive()["suggestion"]
+    assert contents(batch.world, non_executable_reasons) == [[]]
+    assert contents(batch.world, candidate_signals)[0][0].state == "open"
+    assert first["executability"] == {
+        "status": "executable",
+        "executable_signal_ids": [str(row.candidate_signal_id)],
+        "blocked_signal_ids": [],
+        "reason_ids": [],
+    }
+
+
+def test_foreign_instance_fk_compatible_with_master_prelock(batch):
+    from app.signals.locks import prelock
+
+    row = batch.add()
+    other = batch.world.owner(with_suggestion=False)
+    with batch.world.engine.begin() as conn:
+        conn.execute(
+            update(strategies)
+            .where(strategies.c.key == row.strategy_key)
+            .values(owner_user_id=None)
+        )
+    with batch.world.engine.begin() as holder, batch.world.engine.begin() as writer:
+        service.owner_lock(holder, batch.user)
+        prelock(holder, batch.user, {CODE}, [row.instance_id])
+        writer.exec_driver_sql("SET LOCAL lock_timeout = '500ms'")
+        _id(
+            writer,
+            strategy_instances,
+            user_id=other.user,
+            account_id=other.account,
+            security_code=CODE,
+            strategy_version_id=row.strategy_version_id,
+            scope="security",
+            horizon="short",
+            origin="user",
+            status="active",
+        )
+
+
+def test_instance_creation_waits_before_locking_account(batch):
+    from app.strategy.instances import creation
+
+    batch.spec = {**batch.spec, "horizons": ["short"]}
+    row = batch.add()
+
+    def create():
+        with batch.world.engine.begin() as conn:
+            return creation.create(
+                conn,
+                batch.user,
+                is_admin=False,
+                version_id=row.strategy_version_id,
+                account_id=batch.account,
+                security_code=None,
+                scope="account",
+                horizon="short",
+                overrides=None,
+                budget=None,
+                risk_config=batch.world.settings.business.risk_controls,
+            )
+
+    with (
+        ThreadPoolExecutor(1) as pool,
+        _watch_engine(batch.world.engine, lambda *_: None),
+    ):
+        with batch.world.engine.begin() as holder:
+            service.owner_lock(holder, batch.user)
+            holder.execute(
+                select(cd02.users)
+                .where(cd02.users.c.id == batch.user)
+                .with_for_update()
+            )
+            future = pool.submit(create)
+            _wait_for(
+                lambda: holder.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+                    )
+                )
+            )
+            holder.execute(
+                select(cd02.accounts)
+                .where(cd02.accounts.c.id == batch.account)
+                .with_for_update(nowait=True)
+            ).one()
+        assert future.result(WATCHDOG)["status"] == "active"
+
+
+def test_lock_rows_disappearance_after_discovery(batch):
+    from app.signals.locks import lock_rows
+
+    first, second = batch.restrict(None), batch.restrict(None)
+
+    def remove(conn, cursor, statement, parameters, context, many):
+        if "ORDER BY" in statement and "FOR UPDATE" not in statement:
+            with batch.world.engine.begin() as other:
+                other.execute(
+                    delete(user_restrictions).where(user_restrictions.c.id == first)
+                )
+
+    with batch.world.engine.begin() as conn:
+        event.listen(conn, "after_cursor_execute", remove)
+        lock_rows(
+            conn,
+            user_restrictions,
+            select(user_restrictions).where(user_restrictions.c.user_id == batch.user),
+        )
+        event.remove(conn, "after_cursor_execute", remove)
+        assert conn.scalars(select(user_restrictions.c.id)).all() == [second]
+        with batch.world.engine.begin() as other:
+            available = other.scalars(
+                select(user_restrictions.c.id).with_for_update(skip_locked=True)
+            ).all()
+            assert available == []
+
+
+def test_archive_serializes_delisting_after_listed_check(batch):
+    row = batch.add()
+
+    def delist():
+        with batch.world.engine.begin() as writer:
+            writer.exec_driver_sql("SET LOCAL lock_timeout = '2s'")
+            return writer.execute(
+                update(securities)
+                .where(securities.c.code == CODE)
+                .values(listing_status="delisted")
+                .returning(securities.c.listing_status)
+            ).scalar_one()
+
+    with ThreadPoolExecutor(1) as pool:
+        with batch.world.engine.begin() as archive:
+            result = assembly.archive_conclusions(
+                archive,
+                batch.user,
+                CODE,
+                [row],
+                batch.policy,
+                settings=batch.world.settings,
+            )
+            assert result["suggestion"]["executability"]["status"] == "executable"
+            writer = pool.submit(delist)
+            _wait_for(lambda: writer.done() or _has_waiter(archive))
+            assert not writer.done(), "delisting committed before the archive"
+        assert writer.result(WATCHDOG) == "delisted"
+    with pytest.raises(ValueError, match="security_not_supported"):
+        batch.archive()
+
+
+def _has_waiter(holder):
+    return holder.scalar(
+        text(
+            "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted "
+            "AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))"
+        )
+    )
+
+
+def test_draft_prelock_allows_pause_actor_fk(batch):
+    from app.strategy.instances import service as instance_service
+    from app.strategy.instances.state import InstanceOp
+
+    row = batch.add()
+
+    def lock_draft():
+        with batch.world.engine.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL lock_timeout = '3s'")
+            drafts.s.owner_lock(conn, batch.user)
+            drafts.lock_draft_inputs(conn, batch.user, [row.candidate_signal_id])
+            return instance_service.owned(conn, batch.user, row.instance_id).status
+
+    with ThreadPoolExecutor(1) as pool:
+        with batch.world.engine.begin() as pause:
+            pause.exec_driver_sql("SET LOCAL lock_timeout = '500ms'")
+            instance_service.owned(pause, batch.user, row.instance_id, lock=True)
+            waiter = pool.submit(lock_draft)
+            _wait_for(lambda: _has_waiter(pause))
+            assert (
+                instance_service.operate(
+                    pause, batch.user, row.instance_id, InstanceOp.PAUSE
+                ).status
+                == "paused"
+            )
+        assert waiter.result(WATCHDOG) == "paused"
+
+
+def test_archive_releases_cooling_expired_after_admission(batch):
+    at = recent_session(batch)
+    with batch.world.engine.begin() as conn:
+        until = conn.scalar(text("SELECT clock_timestamp() + interval '1 second'"))
+        _id(
+            conn,
+            user_restrictions,
+            user_id=batch.user,
+            kind="cooling_off",
+            target_type="security",
+            target_id=CODE,
+            created_at=at,
+            until=until,
+        )
+        row = batch.add(at=at, valid_until=_bj(8), connection=conn)
+        sid = row.candidate_signal_id
+        assert service.owned_signal(conn, batch.user, sid).state == "blocked"
+        _wait_for(
+            lambda: conn.scalar(
+                text("SELECT clock_timestamp() >= :until"), {"until": until}
+            )
+        )
+        first = assembly.archive_conclusions(
+            conn, batch.user, CODE, [row], batch.policy, settings=batch.world.settings
+        )
+    expected = {
+        "status": "executable",
+        "executable_signal_ids": [str(sid)],
+        "blocked_signal_ids": [],
+        "reason_ids": [],
+    }
+    assert first["suggestion"]["executability"] == expected
+    (saved,), (reason,), (signal,) = contents(
+        batch.world, suggestions, non_executable_reasons, candidate_signals
+    )
+    assert saved.seq_no == 1 and saved.executability == expected
+    assert signal.state == reason.status == "released"
+    assert reason.release_evidence["scheduled_at"] == until.isoformat()
+    assert (
+        batch.world.client(batch.owner)
+        .get(f"/api/v1/candidate-signals/{sid}")
+        .json()["state"]
+        == "released"
+    )
+    assert not batch.archive()["changed"]
+
+
+def test_legacy_cooling_coexists_with_active_other_code(batch):
+    row = batch.add()
+    sid = row.candidate_signal_id
+    batch.restrict(_bj(3))
+    batch.archive()
+    (cooling,) = batch.schedule(_bj(3))
+    batch.restrict(_bj(9))
+    with batch.world.engine.begin() as conn:
+        other = service.add_reason(
+            conn,
+            signal_id=sid,
+            user_id=batch.user,
+            snapshot_id=row.signal.snapshot_id,
+            code="LOSS_STREAK_PAUSE",
+            release=service.condition("LOSS_STREAK_PAUSE"),
+            evidence=[],
+            at=_bj(3),
+        )
+        service.transition(
+            conn,
+            service.owned_signal(conn, batch.user, sid),
+            "blocked",
+            "executability_check",
+            _bj(3),
+        )
+    client = batch.world.client(batch.owner)
+    path = "/api/v1/non-executable-reasons"
+    result = client.get(path, params={"signal_id": str(sid), "status": "active"})
+    assert result.status_code == 200
+    assert {r["id"]: r["code"] for r in result.json()["items"]} == {
+        str(cooling): "COOLING_OFF",
+        str(other): "LOSS_STREAK_PAUSE",
+    }
+    for reason in (cooling, other):
+        assert client.get(f"{path}/{reason}").json()["status"] == "active"
+
+
+def test_daily_excludes_pause_committed_before_prelock(batch, monkeypatch):
+    from app.strategy.instances import service as instance_service
+    from app.strategy.instances.state import InstanceOp
+    from app.workers import daily
+
+    row = batch.add()
+    original = daily.prelock
+
+    def concurrent_pause(conn, *args, **kwargs):
+        with batch.world.engine.begin() as writer:
+            writer.exec_driver_sql("SET LOCAL lock_timeout = '500ms'")
+            instance_service.operate(
+                writer, batch.user, row.instance_id, InstanceOp.PAUSE
+            )
+        original(conn, *args, **kwargs)
+
+    monkeypatch.setattr(daily, "prelock", concurrent_pause)
+    monkeypatch.setattr(daily, "daily_bars_ready", lambda *_: (False, []))
+    cfg = batch.world.settings.model_copy(update={"daily_bars_source": "fake"})
+    with batch.world.engine.begin() as conn:
+        result = daily.analyze(conn, cfg, batch.user, BASE.date(), "user", batch.policy)
+    assert [r["instance_id"] for r in result["bindings"]] == [str(batch.owner.instance)]
+
+
+def test_malformed_interruption_releases_without_restoring_draft(batch):
+    row = batch.add()
+    sid = row.candidate_signal_id
+    with batch.world.engine.begin() as conn:
+        draft = _id(
+            conn,
+            plan_drafts,
+            user_id=batch.user,
+            security_code=CODE,
+            action="buy",
+            signal_ids=[sid],
+            expires_at=_bj(9),
+            created_at=BASE,
+        )
+        conn.execute(
+            update(candidate_signals)
+            .where(candidate_signals.c.id == sid)
+            .values(state="blocked", state_changed_at=BASE)
+        )
+        mark = _id(
+            conn,
+            candidate_signal_events,
+            signal_id=sid,
+            from_state="drafted",
+            to_state="blocked",
+            cause="executability_check",
+            at=BASE,
+            detail={"pending_draft_ids": [str(draft), "invalid-draft"]},
+        )
+    batch.restrict(_bj(8))
+    batch.archive()
+    assert len(batch.schedule(_bj(8))) == 1
+    (state,), history = contents(
+        batch.world, candidate_signals, candidate_signal_events
+    )
+    assert state.state == "released"
+    (release,) = [e for e in history if e.to_state == "released"]
+    assert release.detail["interruption_ids"] == [str(mark)]
+
+
+def test_intraday_zero_match_projects_despite_legacy_snapshot(batch, monkeypatch):
+    from app.intraday import engine as intraday
+
+    with batch.world.engine.begin() as conn:
+        licence = _id(
+            conn,
+            user_data_licences,
+            user_id=batch.user,
+            status="active",
+            seal_key_version=1,
+            ciphertext=b"",
+            licence_hmac=b"",
+            tier="free",
+        )
+        src = _id(
+            conn,
+            data_snapshots,
+            user_id=batch.user,
+            purpose="suggestion",
+            items={
+                "input": {"conclusions": [{"instance_id": str(batch.owner.instance)}]}
+            },
+            hash="legacy",
+            created_at=BASE,
+        )
+        thread = _id(conn, suggestion_threads, user_id=batch.user, security_code=CODE)
+        current = _id(
+            conn,
+            suggestions,
+            user_id=batch.user,
+            thread_id=thread,
+            security_code=CODE,
+            snapshot_id=src,
+            seq_no=1,
+            origin="daily_batch",
+            data_status="fresh",
+        )
+        conn.execute(
+            update(suggestion_threads)
+            .where(suggestion_threads.c.id == thread)
+            .values(current_suggestion_id=current)
+        )
+        eid = _id(
+            conn,
+            intraday.signal_events,
+            source_licence_id=licence,
+            scope="shared",
+            security_code=CODE,
+            trigger_kind="flip",
+            engine_policy_id=batch.policy.id,
+            input_snapshot_id=src,
+            strategy_version_id=uuid.uuid4(),
+        )
+
+    def check_fixture(conn, *, app_env):
+        assert app_env == "test" and conn.engine is batch.world.engine
+        assert conn.scalar(text("select current_database()")).startswith("m1206_cd02_")
+
+    monkeypatch.setattr(intraday, "require_isolated", check_fixture)
+    assert intraday.handoff(batch.world.settings, eid, None) == 0
+    ((projection,),) = contents(batch.world, intraday.signal_event_projections)
+    assert (projection.event_id, projection.user_id, projection.instance_ids) == (
+        eid,
+        batch.user,
+        [],
+    )

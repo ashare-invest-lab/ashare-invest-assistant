@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app.config import Settings
 from app.db.tables.accounts import accounts
@@ -14,7 +14,7 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategy_instances
 from app.db.tables.users import users
 from app.risk.evaluation import assessed, inputs
-from app.risk.events import configured_cooling_off_days, record
+from app.risk.events import configured_cooling_off_days, lock_risk, record
 from app.risk.rc1 import SH, load
 from app.schemas.enums import Action, Horizon
 from app.signals.models import Stops
@@ -44,7 +44,7 @@ def task(settings: Settings) -> int:
             is not True
         ):
             return 0
-        instances = conn.execute(
+        eligible = (
             select(strategy_instances)
             .join(users, users.c.id == strategy_instances.c.user_id)
             .join(accounts, accounts.c.id == strategy_instances.c.account_id)
@@ -57,12 +57,20 @@ def task(settings: Settings) -> int:
                 accounts.c.created_at <= at,
             )
             .order_by(strategy_instances.c.user_id, strategy_instances.c.id)
-        ).all()
-        for instance in instances:
+        )
+        owners = (
             conn.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
-                {"owner": str(instance.user_id)},
+                eligible.with_only_columns(strategy_instances.c.user_id)
+                .order_by(None)
+                .distinct()
+                .order_by(strategy_instances.c.user_id)
             )
+            .scalars()
+            .all()
+        )
+        for owner in owners:
+            lock_risk(conn, owner)
+        for instance in conn.execute(eligible.where(strategy_instances.c.user_id.in_(owners))):
             rows = conn.execute(
                 select(suggestions)
                 .join(data_snapshots, suggestions.c.snapshot_id == data_snapshots.c.id)
