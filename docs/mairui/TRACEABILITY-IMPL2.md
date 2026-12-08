@@ -1,6 +1,6 @@
 # MR01-IMPL2 麦蕊首轮真调前的数据可追溯方案
 
-基线为本工作树及本地 origin/main@dd41f481。IMPL1 指 /workspace/wt-be-mr01-impl1 的 be/M1208-MR01-IMPL1@22b02510。总设计为未合入的 #898@35fd6516，仅作只读依据，见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:63–94。本单交付方案、DDL 草案和验收规格。PR-1、PR-2 均待实施，首轮真调另依既有授权与执行卡。
+基线为本工作树及本地 origin/main@dd41f481。IMPL1 指 be/M1208-MR01-IMPL1@22b02510（本地头，远端 PR #900 头 63cd815a；引用行号以 22b02510 为准）。总设计为未合入的 #898@35fd6516，仅作只读依据，见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:63–94。本单交付方案、DDL 草案和验收规格。PR-1、PR-2 均待实施，首轮真调另依既有授权与执行卡。
 
 ## 1. B1 数据提交、批次完成、发布
 
