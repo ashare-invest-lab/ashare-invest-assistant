@@ -1158,8 +1158,13 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 - 读端以 `final_fetched_at` 作为「以终值可见」的门槛；快照 bar 的 `first_seen_at` 仍是原行时刻（PIT 不变），`is_final` 按本函数。
 - 行访问一律用 `row._mapping[...]`，不用 `getattr(row, col)`。
 
+**已知限制**（T-A1207-RISK-LOOKAHEAD-A）（编排者 12-07 19:13 裁定）。本人日线终值「可见」按 `fetched_at` 判断：采用原行时取原行采集时刻，采用本节 `final_owned_daily_bars` 的终值证据时取证据采集时刻（`final_fetched_at`），保留原行 `first_seen_at` 的含义。普通 `daily_bars` 没有 `recorded_at`，采集时刻无法证明提交时刻，本次不加迁移；其主键为 `(code, trade_date, adj_type)`，无 `revision`，被替换的旧版不可重建时只能按 [T-A232 §2.1](T-A232-quote-semantics.md#21-市场收盘与日线终值) 回落或记缺口。
+
 ### 11.5 受影响入口与逐入口验收
 用例跑隔离真实 PG：夹具读 `AIA_TEST_DATABASE_URL`（`tests/backend/conftest.py:pg_url`），JUnit 0 skip，假 transport，真外呼 0。
+
+（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 下列新增入口拟用隔离真 PG 的虚构夹具（仅 999991–999995）验收：交易日北京时间 17:10:00 评估时，17:09:59 未定稿、17:10:01 晚一秒，两者均应在选行前排除并回落至合格前日终值；17:10:00 采集行恰等于上下界，应可见。符合其他资格的 17:10:01 行在截点推进至 17:10:01 时才可见；他人许可和 `tdx_local` 行即使在截点前采集也须排除。反例中 RC2 的 20% 是否为生产配置、生产发生频率均未验证。
+
 | 入口 | 改动 | 验收 |
 | --- | --- | --- |
 | `app/marketdata/daily_bars.py:upsert_daily_bars` | 11.3 | `test_final_evidence_confirms_early_row`、`test_final_evidence_revises_early_row`、`test_final_evidence_idempotent_and_concurrent`、`test_final_evidence_boundary_1710`、`test_final_row_conflict_unchanged`（均新增）；回归 `test_daily_bars_source_impl_a_t_t70.py:test_upsert_conflict_never_overwrites`、`test_same_values_different_source_is_unchanged`、`test_fake_source_deterministic_and_idempotent` |
@@ -1170,6 +1175,9 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | `app/ingest/daily_bars_plan.py:ready_for_window` | 改用新函数 | 回归 `test_daily_bars_plan_c2.py:test_ready_only_complete_final_owned_mairui_rows`；早到 + 证据 → 就绪 |
 | `app/marketdata/daily_snapshot.py:_load_bars`、`_bar_item`、`build_owned_snapshot` | is_final 按 11.4 | 回归 `selfchecks/test_tb128_daily_snapshot.py:test_snapshot_today_bar_outside_final_window_omitted`、`test_snapshot_conflict_keeps_first_row`；证据时刻晚于快照 as_of → 仍记 `daily_bars_not_final` |
 | `app/reports/service.py:_fill_close` | 改用新函数 | 回归 `test_gdata_c3_report_close_pg.py:test_fetch_time_visibility` |
+| `app/risk/evaluation.py:_inputs` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 现经 `portfolio.latest_daily_close`；B 删除旧入口并改调公共 helper | 同一截点核对风控估值、门禁与所选行的双时钟证据 |
+| `app/plans/generation.py` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 计划草稿经 `inputs` 使用同一资格与截点 | 核对草稿数量和最大亏损在晚到行可见前不受该行影响 |
+| `app/workers/assembly.py` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 候选风险项与归档经 `inputs` 使用同一资格与截点 | 核对候选风险标记、可执行性和归档证据均排除不合格行 |
 | `app/tracking/service.py:instrument`、`app/marketdata/owned_daily_read.py:OwnedDailyBarsReader.read` | is_final 按 11.4 | 回归 `test_be_rd1_tracking.py:test_tracking_instrument_marks_early_bar_not_final`（无证据时） |
 | `app/marketdata/daily_bars_recovery.py:bar_status`、`app/marketdata/close_recon.py:_coverage` | 新增状态 `early_not_final`（15:00 ≤ fetched_at < 17:10 且无证据） | 早到无证据 → `early_not_final`；有证据 → readable |
 | 迁移 | 只加表 | `test_final_evidence_migration_round_trip`（新增）：upgrade → downgrade → upgrade，daily_bars 不变 |
