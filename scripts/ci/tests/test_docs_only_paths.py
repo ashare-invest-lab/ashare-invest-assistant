@@ -393,8 +393,9 @@ def _referenced_docs(repo=REPO):
     refs = set()
     for name in filter(None, tracked):
         path = repo / name
+        # Fingerprints identify paths in past commits and consume no current docs.
         # Never open environment/credential files or follow tracked symlinks.
-        if (name.startswith("docs/") or path.is_symlink() or not path.is_file()
+        if (name in (".gitleaksignore", ".secretscan-allow.yaml") or name.startswith("docs/") or path.is_symlink() or not path.is_file()
                 or any(part.startswith(".env") or part in {"secrets", "private_keys", ".aws"}
                        for part in path.parts)
                 or path.suffix in {".pem", ".key", ".p12", ".pfx"}):
@@ -439,6 +440,9 @@ def test_reference_scan_recognizes_literal_joined_and_env_paths(workflow_repo):
     prepare(_current_classifier(), {
         "docs/new.md": "# new", "docs/joined/a.md": "# joined",
         "docs/env.md": "# env", "docs/variable.md": "# var",
+        "docs/historical.md": "# historical",
+        ".gitleaksignore": "0" * 40 + ":docs/historical.md:generic-api-key:1\n",
+        ".secretscan-allow.yaml": "entries:\n  - path: docs/historical.md\n",
         "reader.py": '''a = "docs/new.md"
 b = ROOT / "docs" / "joined"
 c = DOCS_DIR / "variable.md"
