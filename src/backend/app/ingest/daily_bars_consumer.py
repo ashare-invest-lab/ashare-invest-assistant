@@ -35,6 +35,7 @@ from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_gapfill import (
     DailyGap,
     GapfillInputs,
+    ScheduleResult,
     booking_covered,
     enqueue_gaps,
     proven_unsent,
@@ -84,6 +85,7 @@ _RESPONSE_STOP_ERRORS = tuple(
     f"daily_bars_{signal.value}" for signal in Signal if signal != Signal.OK
 )
 log = logging.getLogger(__name__)
+_last_gapfill_scan: dt.datetime | None = None
 
 
 class UpstreamHaltError(RuntimeError):
@@ -392,6 +394,11 @@ def _transport_evidence(
     return observe
 
 
+def _automatic(item: RowMapping) -> bool:
+    """Either durable marker keeps a damaged automatic item out of legacy dispatch."""
+    return "auto_gapfill" in item["stats"] or ":auto_gapfill=" in item["idempotency_key"]
+
+
 def process(
     engine: Engine,
     item_id: uuid.UUID,
@@ -448,7 +455,7 @@ def process(
                     return _finish_with_issue(conn, item, "daily_bars_unverified_attempt", now)
                 # A multiday intent binds exactly one page, including a shorter final gap.
                 page_days = multi.MAX_PAGE_DAYS
-            auto = item["stats"].get("auto_gapfill") is True
+            auto = _automatic(item)
             if auto and (
                 gapfill is None or grant_reader is None
                 or not isinstance(transport, fetcher.MairuiDailyBarsSource)
@@ -474,7 +481,8 @@ def process(
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
             if auto and gapfill is not None and item["attempted_at"] is None:
                 auto_cell = DailyGap.from_intent(item)
-                if auto_cell is None:
+                if (auto_cell is None or not proven_unsent(conn, item)
+                        or not booking_covered(conn, auto_cell, gapfill, now)):
                     return "blocked"
                 needed = gapfill.needed(conn, auto_cell, item_id, now)
                 if needed is None:
@@ -524,7 +532,8 @@ def process(
                 return "delayed"
             if approval is not None and not scope_valid(conn, now):
                 return _finish_with_issue(conn, item, recovery.SCOPE_CHANGED, now)
-            if not _authorized(conn, item, read(item["user_id"]), clock()):
+            grant_at_claim = read(item["user_id"])
+            if not _authorized(conn, item, grant_at_claim, clock()):
                 if auto or multiday:
                     return _finish_with_issue(conn, item, "data_licence_unavailable", clock())
                 if approval is not None:
@@ -874,7 +883,8 @@ def process(
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
                 }
-                if continuation or deferred:
+                deadline_denied = (auto or continuation) and exc.code == "wire_authorization_denied"
+                if continuation or deferred or deadline_denied:
                     # A pre-send denial may refund only the active page's reservation.
                     if (previous_position < last_reserved_position == position[current_page]
                             and audit["reserved"] > audit["settled"]):
@@ -884,7 +894,7 @@ def process(
                                     status="pending", error_code=SEGMENT_YIELDED,
                                 ))
                             release_unsent_reservation(conn)
-                    if continuation and exc.code == "wire_authorization_denied":
+                    if deadline_denied:
                         raise DailyBarsPlanError("daily_bars_batch_expired") from None
                 if deferred:
                     window_deferred = history_window_deferred = True
@@ -1087,6 +1097,11 @@ def process(
             adapter = isinstance(transport, fetcher.MairuiDailyBarsSource)
             bind = getattr(transport, "bind", None)
             bound_send: fetcher.Transport = transport
+            deadline = {}
+            if auto and grant_at_claim is not None:
+                deadline = {"wire_deadline": min(cutoff, grant_at_claim.end), "automatic": True}
+            elif _continuation_tag(item) is not None:
+                deadline = {"wire_deadline": cutoff}
             if callable(bind):
                 bound_send = bind(
                     engine=engine,
@@ -1099,8 +1114,7 @@ def process(
                     **(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
-                            **({"wire_deadline": cutoff}
-                               if _continuation_tag(item) is not None else {}),
+                            **deadline,
                             **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(
@@ -1126,7 +1140,8 @@ def process(
                     codes_filter=codes_filter,
                     universe=universe,
                     capped_list=call_cap is not None,
-                    **({"auto_intent_id": item_id} if auto_cell is not None else {}),
+                    **({"auto_intent_id": item_id, "auto_inputs": gapfill}
+                       if auto_cell is not None else {}),
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -1153,6 +1168,13 @@ def process(
             return "yielded" if issue == SEGMENT_YIELDED else (
                 "delayed" if outcome == "pending" else outcome
             )
+        except fetcher.AutomaticPageDeferredError:
+            # Scope or entitlement became unreadable between claim and building the first page.
+            with engine.begin() as conn:
+                conn.execute(update(outbox).where(
+                    outbox.c.id == item_id, outbox.c.attempted_at.is_(None),
+                ).values(status="pending"))
+            return "delayed"
         except AuditUnconfirmedError:
             return "failed"
         except UpstreamHaltError as exc:
@@ -1266,7 +1288,7 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                if item["stats"].get("auto_gapfill") is True:
+                if _automatic(item):
                     if gapfill is not None:
                         try:
                             with conn.begin_nested():
@@ -1379,7 +1401,7 @@ def wake_delayed(
             if _needs_recovery_reapproval(item):
                 continue
             # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
-            if item["stats"].get("auto_gapfill") or "multiday" in item["stats"]:
+            if _automatic(item) or "multiday" in item["stats"]:
                 continue
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
@@ -1863,7 +1885,7 @@ def next_daily_work(
             or multi.held(conn, fetcher._stamp(clock), halt, paused_check)
         ):
             continue
-        if item["stats"].get("auto_gapfill"):
+        if _automatic(item):
             stamp = fetcher._stamp(clock)
             if (gapfill is None or not mairui
                     or gapfill.held(halt, stamp)):
@@ -1918,23 +1940,35 @@ def tick(
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
     except OSError:
         return 0
-    if gapfill is not None and allow_history:
+    if not allow_history:
+        gapfill = None
+    if gapfill is not None:
+        global _last_gapfill_scan
+        started = time.monotonic()
         try:
             summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
                                    stop=stop, halt=halt)
-            log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d "
-                     "coverage_unverified=%d scan_failed=%d quota_unverified=%d send_uncertain=%d",
-                     summary.enqueued, summary.early_not_final, summary.quota_unknown,
-                     summary.coverage_unverified, summary.scan_failed, summary.quota_unknown,
-                     summary.send_uncertain)
-            if summary.scan_failed:
-                gapfill = None
-        except Exception:  # noqa: BLE001 - a failed optional plan cannot stop routine dispatch.
-            log.warning("daily_bars_gapfill scan_failed")
+        except Exception:  # noqa: BLE001 - roll back the optional plan and keep routine dispatch.
+            summary = ScheduleResult(scan_failed=True)
+        if summary.scanned_at is not None and summary.candidates is not None:
+            _last_gapfill_scan = summary.scanned_at
+        if summary.scan_failed:
             gapfill = None
+        log.log(logging.WARNING if summary.scan_failed else logging.INFO,
+                "daily_bars_gapfill enqueued=%s early_not_final=%s quota_unknown=%s "
+                "coverage_unverified=%d scan_failed=%d quota_unverified=%s send_uncertain=%d "
+                "candidates=%s elapsed_ms=%d last_success=%s",
+                summary.enqueued if not summary.scan_failed else "unknown",
+                summary.early_not_final if summary.scanned_at else "unknown",
+                summary.quota_unknown if summary.scanned_at else "unknown",
+                summary.coverage_unverified, summary.scan_failed,
+                summary.quota_unknown if summary.scanned_at else "unknown", summary.send_uncertain,
+                summary.candidates if summary.candidates is not None else "unknown",
+                (time.monotonic() - started) * 1000,
+                _last_gapfill_scan.isoformat() if _last_gapfill_scan else "unknown")
     try:
         _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt,
-                **({"gapfill": gapfill} if allow_history and gapfill is not None else {}))
+                **({"gapfill": gapfill} if gapfill is not None else {}))
     except OSError:
         return 0
     if redis_client is not None:
@@ -1988,7 +2022,7 @@ def tick(
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):
             _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt,
-                **({"gapfill": gapfill} if allow_history and gapfill is not None else {}))
+                **({"gapfill": gapfill} if gapfill is not None else {}))
     if result in {"done", "delayed"} and redis_client is not None:
         wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
     return int(result in {"done", "failed", "halted"})

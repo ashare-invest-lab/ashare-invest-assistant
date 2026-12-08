@@ -17,7 +17,7 @@ from app.workers import ingest
 from tests.backend.unit.test_slice1_dailyuse import business_config  # noqa: F401
 
 
-@pytest.mark.parametrize("enabled", [None, "true"])
+@pytest.mark.parametrize("enabled", [None, "", "true"])
 def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatch, enabled):
     monkeypatch.setattr(config, "read_secret", lambda _: None)
     key = "DAILY_BARS_GAPFILL_ENABLED"
@@ -29,13 +29,16 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
     ]
     value = services["ingest"]["environment"][key]
     assert value == "${DAILY_BARS_GAPFILL_ENABLED:-false}"
-    env = {} if enabled is None else {key: enabled}
+    env = {"DOCKER_CONFIG": str(tmp_path)}
+    if enabled is not None:
+        env[key] = enabled
     docker = shutil.which("docker")
     if (
         docker
         and subprocess.run(
             [docker, "compose", "--env-file", os.devnull, "version"],
             cwd=tmp_path,
+            env=env,
             capture_output=True,
         ).returncode
         == 0
@@ -64,7 +67,7 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
         )
         effective = json.loads(rendered)["services"]["ingest"]["environment"][key]
     else:
-        effective = env.get(key, value.split(":-")[1][:-1])
+        effective = env.get(key) or value.split(":-")[1][:-1]
     monkeypatch.setenv(key, effective)
     assert config.Settings(business=business_config).daily_bars_gapfill_enabled is bool(enabled)
 
@@ -78,6 +81,7 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
         (True, "mairui", "selfcheck", 1, 0),
         (True, "mairui", "missing", 0, 0),
         (True, "mairui", "build", 1, 1),
+        (True, "mairui", "history_denied", 1, 0),
         (True, "mairui", None, 1, 1),
     ],
 )
@@ -95,6 +99,7 @@ def test_ingest_main_optional_provider(
     monkeypatch.setattr(ingest, "bootstrap_ingest_core", Mock())
     monkeypatch.setattr(ingest._netguard, "install", Mock())
     monkeypatch.setattr("app.ingest.daily_reference_audit.prepare_audit_directory", lambda: True)
+    monkeypatch.setattr(ingest, "_mairui_halt_scope", lambda: None)
     monkeypatch.setattr(ingest, "legacy_licence_present", lambda: False)
     monkeypatch.setattr(ingest, "master_key_present", lambda: False)
     real_import = builtins.__import__
@@ -118,7 +123,7 @@ def test_ingest_main_optional_provider(
     heartbeat = Mock()
     monkeypatch.setattr(runtime, "tick_ingest_core", heartbeat)
     monkeypatch.setattr(ingest, "tick_realtime_quotes", Mock())
-    monkeypatch.setattr(ingest, "_history_can_start", lambda *a, **kw: True)
+    monkeypatch.setattr(ingest, "_history_can_start", lambda *a, **kw: failure != "history_denied")
     tick = Mock()
     monkeypatch.setattr(consumer, "tick", tick)
     for mod, attr in [(daily_lists, "tick"), (verify_licence, "tick"), (consumer, "wake_delayed")]:
@@ -152,7 +157,7 @@ def test_ingest_main_optional_provider(
 
 
 @pytest.mark.parametrize("allow_history", [True, False])
-def test_tick_discovery_failure_preserves_routine(monkeypatch, tmp_path, allow_history):
+def test_tick_discovery_failure_preserves_routine(monkeypatch, tmp_path, allow_history, caplog):
     from contextlib import nullcontext
 
     engine = Mock()
@@ -178,3 +183,10 @@ def test_tick_discovery_failure_preserves_routine(monkeypatch, tmp_path, allow_h
     )
     assert enqueue.call_count == int(allow_history)
     process.assert_called_once()
+    assert "gapfill" not in process.call_args.kwargs
+    assert "gapfill" not in consumer._resume.call_args.kwargs
+    summaries = [line for line in caplog.messages if "daily_bars_gapfill" in line]
+    assert len(summaries) == int(allow_history)
+    if allow_history:
+        for field in ("candidates=unknown", "scan_failed=1", "elapsed_ms=", "last_success="):
+            assert field in summaries[0]

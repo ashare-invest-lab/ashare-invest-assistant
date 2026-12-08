@@ -154,9 +154,10 @@ def _listing(conn: Connection, cell: DailyGap, now: dt.datetime) -> str | None:
     outside = (row.list_date is not None and cell.day < row.list_date) or (
         row.delist_date is not None and cell.day >= row.delist_date
     )
+    historically_listed = row.history in ("listed", "delisting_period")
     if outside:
-        return "undetermined" if row.history == "listed" else "excluded"
-    if row.history == "listed":
+        return "undetermined" if historically_listed else "excluded"
+    if historically_listed:
         return None
     if row.history is None and row.list_date is not None and row.delist_date is not None:
         return None
@@ -184,7 +185,9 @@ def _daily_evidence(conn: Connection, cell: DailyGap, now: dt.datetime) -> Obser
         return Observation(cell, "unreadable", "intraday_row")
     if row.is_suspended is True:
         minutes = gaps._minutes(conn, {cell.code}, cell.licence, day, now).get(cell.code)
-        if (row.volume is not None and row.volume > 0) or (minutes and minutes.positive_volume):
+        if ((row.volume is not None and row.volume > 0)
+                or (row.amount is not None and row.amount > 0)
+                or (minutes and minutes.positive_volume)):
             return Observation(cell, "conflict", "suspension_trade_conflict")
         if (
             recovery.bar_status(conn, row, cell.owner, str(cell.licence), day, now)
@@ -410,10 +413,16 @@ def requested_codes(
                 pipeline_runs.c.stats["user_id"].astext == str(owner),
             ),
             outbox.c.kind == "mairui_daily_bars",
-            outbox.c.trade_date >= day,
+            or_(outbox.c.trade_date >= day, pipeline_runs.c.run_date >= day),
         )
     ).mappings()
     for row in rows:
+        if row["run_date"] != row["trade_date"]:
+            if row["window_trading_days"] not in (1, None) or day in (
+                row["run_date"], row["trade_date"],
+            ):
+                return None
+            continue
         if row["trade_date"] != day:
             window = row["window_trading_days"]
             if window in (1, None):
@@ -432,7 +441,6 @@ def requested_codes(
         stats = row["stats"]
         if (
             not isinstance(stats, dict)
-            or row["run_date"] != row["trade_date"]
             or row["step"] != "daily_bars.fetch"
             or row["run_kind"] != "daily_batch"
             or row["user_id"] != owner
@@ -545,7 +553,7 @@ def build_gapfill_inputs(
     originals: OriginalRequests | None = None,
 ) -> GapfillInputs | None:
     """Build the opt-in production wiring; disabled/misconfigured means no input."""
-    if not bool(getattr(settings, "daily_bars_gapfill_enabled", False)):
+    if getattr(settings, "daily_bars_gapfill_enabled", False) is not True:
         return None
     if getattr(settings, "daily_bars_source", "off") != "mairui":
         return None
@@ -564,7 +572,7 @@ def build_gapfill_inputs(
 
 def startup_self_check(settings: Settings) -> str | None:
     """Fixed startup diagnostic; no DB or transport is opened here."""
-    if not bool(getattr(settings, "daily_bars_gapfill_enabled", False)):
+    if getattr(settings, "daily_bars_gapfill_enabled", False) is not True:
         return None
     if getattr(settings, "daily_bars_source", "off") != "mairui":
         return "daily_bars_gapfill_source_invalid"

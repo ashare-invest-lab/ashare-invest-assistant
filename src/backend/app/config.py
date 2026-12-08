@@ -525,7 +525,7 @@ class Settings(BaseSettings):
     daily_bars_source: Literal["off", "fake", "mairui"] = "off"
     #: 环境变量 ``DAILY_BARS_GAPFILL_ENABLED``。默认关闭；开启前必须有正式 provider
     #: 与统一业务格认领刀（P0-A 第一刀只提供常驻装配）。
-    daily_bars_gapfill_enabled: bool = False
+    ingest_daily_gapfill_enabled: bool = Field(False, validation_alias="daily_bars_gapfill_enabled")
     #: 环境变量 ``REALTIME_QUOTES_SOURCE``。默认 off，打开前须由运维配置本人 active 证书。
     realtime_quotes_source: Literal["off", "fake", "mairui"] = "off"
 
@@ -644,6 +644,10 @@ class Settings(BaseSettings):
         if self.realtime_quotes_source == "fake" and self.app_env != "test":
             raise ValueError("REALTIME_QUOTES_SOURCE=fake 只允许在 APP_ENV=test 使用")
         return self
+
+    @property
+    def daily_bars_gapfill_enabled(self) -> bool:
+        return self.ingest_daily_gapfill_enabled
 
     @property
     def licence_settings_enabled(self) -> bool:

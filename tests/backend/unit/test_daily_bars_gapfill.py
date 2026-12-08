@@ -95,8 +95,8 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
         w.receipts.append(getattr(w, "response_status", 200))
         if getattr(w, "empty_response", False):
             return 200, []
-        if getattr(w, "response_status", 200) != 200:
-            return w.response_status, {}
+        if hasattr(w, "response_body") or getattr(w, "response_status", 200) != 200:
+            return w.response_status, getattr(w, "response_body", {})
         date = dt.date.fromisoformat(query.split("st=")[1].split("&")[0])
         return 200, [
             {
@@ -691,7 +691,9 @@ def test_se1_original_assignment_and_durable_receipt_keep_its_page(world):
         assert w.requested(conn, OWNER, day) == {CODES[0]}  # assigned, not yet sent
     marker.write_bytes(b"attempt reserved\n")
     assert schedule_only(w) == 0 and w.calls == []
-    meta.write_text(json.dumps({"code": CODES[0], "trade_date": day.isoformat(), "sha256": "a" * 64, "fetched_at": NOW.isoformat()}))
+    meta.write_text(json.dumps({"code": CODES[0], "trade_date": day.isoformat(),
+                                "sha256": "a" * 64, "fetched_at": NOW.isoformat(),
+                                "user_id": str(OWNER), "source_licence_id": str(LICENCE)}))
     assert polling(w) == 1 and polling(w) == 0
     assert [path for path, _ in w.calls] == [fetcher.history_path(CODES[1])]
     meta.write_text(json.dumps({"code": CODES[3], "trade_date": day.isoformat()}))
@@ -942,7 +944,7 @@ def originals(w):
     from app.ingest.daily_bars_gapfill import OriginalRequests
 
     return OriginalRequests(lambda owner: set(), w.stamp.date(), (OWNER, CODES[-1]),
-                            w.root / "sent", w.root)
+                            w.root / "sent", w.root, se1_licence=LICENCE)
 
 
 def prove_owner_and_listing(conn):
@@ -1367,6 +1369,8 @@ def test_original_assignments_and_separate_attempt_paths(gapfill_world):
         path.write_text(json.dumps({**meta, "user_id": str(other)}))
         assert requested(OWNER, DAY) is None
         path.write_text(json.dumps(meta))
+        assert requested(OWNER, DAY) is None  # 同一行情回包摘要不能证明收据归属。
+        path.write_text(json.dumps({**meta, "user_id": str(OWNER), "source_licence_id": str(LICENCE)}))
         assert requested(OWNER, DAY) == {CODES[0]}
         assert requested(other, DAY) == set()
         assert requested(OWNER, DAY, replace(assignment, se1_response_sha256=None)) is None
@@ -1449,3 +1453,395 @@ def test_point_recheck_uses_original_approval_and_no_scan(gapfill_world):
         assert inspect_cell(conn, cell, NOW + dt.timedelta(seconds=1),
                             scopes=only_owner).reason == "current_membership_unverified"
     assert reads == [OWNER] * 3
+
+
+def automatic_item():
+    from app.ingest.daily_bars_gapfill import DailyGap
+    from app.marketdata.daily_bars_outbox import codes_key
+
+    cell = DailyGap(OWNER, DAY, CODES[0], LICENCE, "fictional-version")
+    return {
+        "id": uuid.uuid4(), "user_id": OWNER, "source_licence_id": LICENCE,
+        "run_kind": "daily_batch", "step": "daily_bars.fetch", "run_date": DAY,
+        "trade_date": DAY, "batch_kind": "backfill", "batch_seq": 0,
+        "window_trading_days": 1, "created_at": NOW, "attempted_at": None,
+        "error_code": "data_licence_unavailable", "status": "failed",
+        "idempotency_key": f"{OWNER}:{DAY}:1:backfill:0{codes_key([cell.code])}:auto_gapfill={NOW:%Y%m%d}",
+        "stats": {**fetcher._empty_stats(OWNER, 1), "auto_scope": cell.scope_digest(1), "auto_gapfill": True, "auto_cap": 1,
+                  "auto_version": cell.version, "codes_filter": [cell.code],
+                  "user_id": str(OWNER), "window_trading_days": 1},
+    }
+
+
+@pytest.mark.parametrize("fault", ["wire", "http", "business", "licence", "date", "result", "none"])
+def test_resume_unavailable_rejects_contradictory_pre_send(tmp_path, monkeypatch, fault):
+    from unittest.mock import Mock
+
+    item = automatic_item()
+    day = DAY if fault != "date" else NOW.date()
+    key = f"transport:{item['id']}:{CODES[0]}:{day}:{day}:{uuid.uuid4()}:pre_send"
+    row = SimpleNamespace(
+        dedup_key=key, id=uuid.uuid5(uuid.NAMESPACE_URL, key), status="dropped",
+        http_status=None, mairui_code=None, finished_at=None, licence_id=LICENCE,
+        endpoint_key="daily_bars.history",
+    )
+    if fault == "wire":
+        row.status = "queued"
+    elif fault == "http":
+        row.http_status = 200
+    elif fault == "business":
+        row.mairui_code = "503"
+    elif fault == "licence":
+        row.licence_id = uuid.uuid4()
+    elif fault == "result":
+        item["stats"]["target_results"] = [{"code": CODES[0], "trade_date": str(DAY)}]
+    fake = Mock()
+    fake.execute.return_value = [row]
+    inputs = Mock()
+    inputs.held.return_value = False
+    inputs.needed.return_value = True
+    monkeypatch.setattr(consumer, "_intent_halted", lambda *_: False)
+    monkeypatch.setattr(consumer, "_pause", lambda *_: None)
+    monkeypatch.setattr(consumer, "_authorized", lambda *_: True)
+    monkeypatch.setattr(consumer, "booking_covered", lambda *_: True)
+    item["pipeline_run_id"] = uuid.uuid4()
+    assert consumer._resume_auto(
+        fake, inputs, item, lambda _: None, lambda: NOW, tmp_path / "stop", tmp_path / "halt",
+    ) is (fault == "none")
+    assert sum(call.args[0].is_update for call in fake.execute.call_args_list) == (
+        2 if fault == "none" else 0
+    )
+
+
+@pytest.mark.parametrize("fault", ["flag", "owner", "licence", "date", "window", "version", "key"])
+def test_auto_identity_cannot_fall_back_to_legacy(fault):
+    from app.ingest.daily_bars_gapfill import DailyGap
+
+    item = automatic_item()
+    if fault == "flag":
+        item["stats"].pop("auto_gapfill")
+    elif fault == "key":
+        item["idempotency_key"] += ":changed"
+    elif fault == "version":
+        item["stats"]["auto_version"] = "other"
+    else:
+        field, value = {
+            "owner": ("user_id", uuid.uuid4()), "licence": ("source_licence_id", uuid.uuid4()),
+            "date": ("run_date", NOW.date()), "window": ("window_trading_days", 2),
+        }[fault]
+        item[field] = value
+    assert consumer._automatic(item)
+    assert DailyGap.from_intent(item) is None
+
+
+@pytest.mark.parametrize("inputs_present", [False, True])
+def test_fetch_automatic_id_cannot_authorize_without_entitlement(tmp_path, monkeypatch, inputs_present):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from app.ingest.daily_bars_gapfill_production import quota_evidence
+
+    monkeypatch.setattr(fetcher, "covered", lambda *_: True)
+    item = automatic_item()
+    grant = fetcher.DailyBarsGrant(OWNER, LICENCE, RID, NOW, NOW + dt.timedelta(hours=1), "fixture")
+    fake = Mock()
+    result = Mock()
+    result.mappings.return_value.one_or_none.return_value = item
+    fake.execute.side_effect = [result, []]
+    fake.begin_nested.return_value = nullcontext()
+    inputs = Mock()
+    inputs.held.return_value = False
+    inputs.quota.side_effect = quota_evidence
+    transport = Mock()
+    refused = fetcher.HistoryWindowDeferredError if inputs_present else fetcher.DailyBarsPlanError
+    with pytest.raises(refused, match="daily_bars_gapfill_"):
+        fetcher.fetch_mairui_daily_bars(
+            fake, user_id=OWNER, trade_date=DAY, codes_filter=CODES[:1], window_trading_days=1,
+            batch_kind="backfill", grant_reader=lambda: grant, clock=lambda: NOW,
+            auto_intent_id=item["id"], auto_inputs=inputs if inputs_present else None,
+            stop_path=tmp_path / "stop", halt_path=tmp_path / "halt", transport=transport,
+        )
+    transport.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [200, 503])
+@pytest.mark.parametrize(("message", "expected"), [
+    ("数据不存在", "data_missing"), ("请求过于频繁", "rate_limited"), ("未知", "unknown_response"),
+])
+def test_auto_503_persists_halt_and_keeps_actual_status(tmp_path, monkeypatch, status, message, expected):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(fetcher, "covered", lambda *_: True)
+    monkeypatch.setattr(fetcher, "history_path", lambda _: "/fictional")
+    monkeypatch.setattr("app.ingest.daily_bars_gapfill.booking_covered", lambda *_: True)
+    item = automatic_item()
+    fake = Mock()
+    result = Mock()
+    result.mappings.return_value.one_or_none.return_value = item
+    fake.execute.side_effect = [result, []]
+    inputs = Mock()
+    inputs.held.return_value = False
+    inputs.needed.return_value = True
+    grant = fetcher.DailyBarsGrant(OWNER, LICENCE, RID, NOW, NOW + dt.timedelta(hours=1), "fixture")
+    body = {"message": message, **({"code": 503} if status == 200 else {})}
+    transport = Mock(return_value=(status, body))
+    halt = tmp_path / "halt"
+    record = Mock()
+    fetcher.fetch_mairui_daily_bars(
+        fake, user_id=OWNER, trade_date=DAY, codes_filter=CODES[:1], window_trading_days=1,
+        batch_kind="backfill", grant_reader=lambda: grant, clock=lambda: NOW,
+        auto_intent_id=item["id"], auto_inputs=inputs, stop_path=tmp_path / "stop", halt_path=halt,
+        transport=transport, run_recorder=record,
+    )
+    transport.assert_called_once_with(CODES[0], DAY, DAY)
+    stats = record.call_args.kwargs["stats"]
+    assert halt.is_file() and "daily_bars_upstream_halted" in stats["issues"]
+    assert stats["response"]["http_status"] == status
+    assert stats["response"]["classification"] == expected
+    assert stats["response"]["business_code"] == ("503" if status == 200 else None)
+
+
+def test_se1_damaged_marker_and_linked_directory_are_unknown(tmp_path):
+    from unittest.mock import Mock
+
+    from app.ingest.daily_bars_gapfill import OriginalRequests
+
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    marker = receipts / "sent"
+    marker.write_bytes(b"")
+    meta = {"code": CODES[0], "trade_date": str(DAY), "sha256": "a" * 64,
+            "fetched_at": NOW.isoformat(), "user_id": str(OWNER), "source_licence_id": str(LICENCE)}
+    path = receipts / "response-meta.json"
+    path.write_text(json.dumps(meta))
+    fake = Mock()
+    fake.scalar.return_value = OWNER
+    def reserved(directory):
+        assignment = OriginalRequests(lambda _: set(), DAY, (OWNER, CODES[0]), directory / "sent",
+                                      directory, "a" * 64, LICENCE)
+        return assignment(fake, OWNER, DAY)
+    assert reserved(receipts) is None
+    marker.write_bytes(b"attempt reserved\n")
+    assert reserved(receipts) == {CODES[0]}
+    alias = tmp_path / "alias"
+    alias.symlink_to(receipts, target_is_directory=True)
+    assert reserved(alias) is None
+    for field in ("user_id", "source_licence_id", "trade_date"):
+        for wrong in ({k: v for k, v in meta.items() if k != field}, {**meta, field: "mismatch"}):
+            path.write_text(json.dumps(wrong))
+            assert reserved(receipts) is None
+
+
+@pytest.mark.parametrize(("fields", "status", "reason"), [
+    ({"volume": None}, "unreadable", "missing_volume"),
+    ({"amount": None}, "unreadable", "missing_amount"),
+    ({"is_suspended": True, "volume": 0}, "conflict", "suspension_trade_conflict"),
+    ({"source_licence_id": uuid.UUID(int=8004)}, "unreadable", "source_unverified"),
+    ({"is_suspended": None}, "unreadable", "suspension_unverified"),
+    ({}, "complete", "final_original"),
+])
+def test_visible_cell_evidence_keeps_uncertainty(fields, status, reason, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.ingest.daily_bars_gapfill import DailyGap
+    from app.ingest.daily_bars_gapfill_production import _daily_evidence
+
+    values = dict(open=8, high=8, low=8, close=8, volume=1, amount=8, is_suspended=False,
+                  fetched_at=NOW, source_licence_id=LICENCE, source="mairui")
+    values.update(fields)
+    fake = Mock()
+    fake.execute.return_value.one_or_none.return_value = SimpleNamespace(_mapping=values, **values)
+    monkeypatch.setattr("app.marketdata.daily_bars_gaps._minutes", lambda *_: {})
+    obs = _daily_evidence(fake, DailyGap(OWNER, DAY, CODES[0], LICENCE), NOW)
+    assert (obs.status, obs.reason) == (status, reason)
+
+
+@pytest.mark.parametrize("state", ["early_not_final", "unreadable", "conflict", "undetermined"])
+def test_registered_but_unverified_cell_stays_pending(state):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from app.ingest.daily_bars_gapfill import DailyGap, GapfillInputs, Observation
+
+    cell = DailyGap(OWNER, DAY, CODES[0], LICENCE)
+    fake = Mock()
+    fake.begin_nested.return_value = nullcontext()
+    inputs = GapfillInputs(Mock(), Mock(), lambda *_: Observation(cell, state, "unverified"),
+                           Mock(), Mock())
+    assert inputs.needed(fake, cell, uuid.uuid4(), NOW) is None
+    inputs.requested.assert_not_called()
+
+
+def test_auto_version_requires_automatic_outbox():
+    from unittest.mock import Mock
+
+    from app.marketdata.daily_bars_outbox import _enqueue
+
+    fake = Mock()
+    with pytest.raises(ValueError, match="auto_version"):
+        _enqueue(fake, trade_date=DAY, user_id=OWNER, auto_version="fictional-version")
+    fake.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("opened", [None, False, True])
+def test_resume_booking_requires_open_billing_day(monkeypatch, opened):
+    from unittest.mock import Mock
+    from app.ingest import daily_bars_gapfill as gaps
+
+    fake = Mock()
+    fake.scalar.return_value = opened
+    monkeypatch.setattr(gaps, "budget", lambda *_: 1)
+    monkeypatch.setattr(gaps, "booked_today", lambda *_: 1)
+    assert gaps.booking_covered(fake, gaps.DailyGap(OWNER, DAY, CODES[0], LICENCE),
+                                Mock(), NOW) is (opened is True)
+
+
+@pytest.mark.parametrize("status", [200, 503])
+@pytest.mark.parametrize("message", ["数据不存在", "请求过于频繁", "未知"])
+def test_automatic_503_stops_other_pages_across_polls(gapfill_world, status, message):
+    from app.db.tables.ops import ingest_request_log
+
+    w = gapfill_world
+    w.response_status = status
+    w.response_body = {"message": message, **({"error_code": 503} if status == 200 else {})}
+    assert schedule_only(w) == 2
+    polling(w)
+    assert (w.root / "listed-halt").is_file()
+    w.stamp += dt.timedelta(minutes=10)
+    w.observations.append((OWNER, DAY, CODES[3]))
+    assert polling(w) == 0
+    assert counts(w) == [2, 0] and len(w.calls) == 1
+    assert wire_charges(w)["history"] == (1, 1)
+    with w.engine.connect() as conn:
+        log = ingest_request_log.c
+        wire = conn.execute(select(log.http_status, log.mairui_code, log.status).where(
+            log.dedup_key.startswith("transport:"), log.http_status.is_not(None),
+        )).one()
+        assert tuple(wire) == (status, "503" if status == 200 else None, "failed")
+
+
+def test_freeze_after_buy_and_sale_does_not_expand_historical_membership(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from app.ingest import daily_bars_gapfill_production as prod
+
+    bought, sold = CODES[:2]
+    fake = Mock()
+    fake.execute.side_effect = lambda _: []
+    card = prod.ApprovedScope(OWNER, LICENCE, "v1", NOW, frozenset([DAY]),
+                              frozenset([bought, sold]), frozenset([DAY]),
+                              frozen_holdings=frozenset([bought]))
+    monkeypatch.setattr(prod, "_owner_status", lambda *_: None)
+    monkeypatch.setattr(prod.gaps, "_membership", lambda *_: ({sold}, True))
+    monkeypatch.setattr(prod, "_listing", lambda *_: None)
+    monkeypatch.setattr(prod, "_daily_evidence",
+                        lambda _, cell, now: prod.Observation(cell, "missing", "daily_bar_missing"))
+    def states(scope):
+        return [(v.status, v.target_member) for v in prod._observe(
+            fake, scope, DAY, [bought, sold], True, NOW)]
+    assert states(card) == [("missing", False), ("excluded", None)]
+    assert states(replace(card, historical_cutoff=dt.time(17, 10))) == [
+        ("excluded", None), ("excluded", None),
+    ]
+
+
+def test_open_days_refuses_broken_calendar_before_point_lookup():
+    from unittest.mock import Mock
+    from app.ingest.daily_bars_gapfill_production import _open_days
+
+    fake = Mock()
+    last = DAY + dt.timedelta(days=2)
+    fake.scalar.return_value = 2
+    assert _open_days(fake, frozenset([DAY, last]), DAY) is None
+    fake.execute.assert_not_called()
+
+
+@pytest.mark.parametrize(("first", "last", "history", "expected"), [
+    (DAY + dt.timedelta(days=1), None, None, "excluded"),
+    (DAY, None, "listed", None),
+    (DAY, None, "delisting_period", None),
+    (DAY, DAY, None, "excluded"),
+    (DAY, DAY, "delisting_period", "undetermined"),
+])
+def test_target_listing_uses_delisting_day_and_visible_period(first, last, history, expected,
+                                                            monkeypatch):
+    from unittest.mock import Mock
+    from app.ingest import daily_bars_gapfill_production as prod
+
+    fake = Mock()
+    fake.execute.return_value.one_or_none.return_value = SimpleNamespace(
+        type="stock", exchange="SH", list_date=first, delist_date=last, history=history,
+    )
+    monkeypatch.setattr(prod, "market_of", lambda _: "SH")
+    assert prod._listing(fake, prod.DailyGap(OWNER, DAY, CODES[0], LICENCE), NOW) == expected
+
+
+def test_outbox_and_run_date_disagreement_reserves_both_days(gapfill_world):
+    from app.ingest.daily_bars_gapfill_production import requested_codes
+
+    w = gapfill_world
+    seed_pending(w)
+    other = DAY + dt.timedelta(days=1)
+    with w.engine.begin() as conn:
+        conn.execute(update(pipeline_runs).values(run_date=other))
+        for date in (DAY, other):
+            assert requested_codes(conn, OWNER, date, None, originals=originals(w)) is None
+        assert requested_codes(conn, OWNER, other + dt.timedelta(days=1),
+                               None, originals=originals(w)) == set()
+
+
+def test_production_quota_stops_a_known_missing_cell_before_outbox(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from app.ingest import daily_bars_gapfill as gaps
+    from app.ingest.daily_bars_gapfill_production import quota_evidence
+
+    cell = gaps.DailyGap(OWNER, DAY, CODES[0], LICENCE)
+    fake = Mock()
+    fake.begin_nested.return_value = nullcontext()
+    fake.scalar.return_value = True
+    engine = Mock()
+    engine.begin.return_value = nullcontext(fake)
+    inputs = Mock()
+    inputs.held.return_value = False
+    inputs.quota.side_effect = quota_evidence
+    monkeypatch.setattr(gaps, "_discover", lambda *_: ({cell}, set(), 0))
+    monkeypatch.setattr(gaps, "single_egress", lambda _: nullcontext(object()))
+    monkeypatch.setattr(consumer, "_halted", lambda *_: False)
+    enqueue_spy = Mock()
+    monkeypatch.setattr(gaps.intents, "enqueue", enqueue_spy)
+    result = gaps.enqueue_gaps(engine, inputs, grant_reader=Mock(), clock=lambda: NOW,
+                               stop=tmp_path / "stop", halt=tmp_path / "halt")
+    assert (result.candidates, result.quota_unknown, result.enqueued) == (1, 1, 0)
+    enqueue_spy.assert_not_called()
+    inputs.decision.assert_not_called()
+
+
+@pytest.mark.parametrize("page", [[CODES[1], str(DAY), str(DAY)],
+                                  [CODES[0], str(NOW.date()), str(NOW.date())]])
+def test_saved_automatic_plan_cannot_expand_approved_page(tmp_path, monkeypatch, page):
+    from unittest.mock import Mock
+
+    item = automatic_item()
+    fake = Mock()
+    selected = Mock()
+    selected.mappings.return_value.one_or_none.return_value = item
+    fake.execute.side_effect = [selected, []]
+    inputs = Mock()
+    inputs.held.return_value = False
+    inputs.needed.return_value = True
+    monkeypatch.setattr(fetcher, "covered", lambda *_: True)
+    monkeypatch.setattr(fetcher, "history_path", lambda _: "/fixture")
+    monkeypatch.setattr("app.ingest.daily_bars_gapfill.booking_covered", lambda *_: True)
+    receipt = fetcher.DailyBarsGrant(OWNER, LICENCE, RID, NOW, NOW + dt.timedelta(hours=1), "fixture")
+    transport = Mock()
+    with pytest.raises(fetcher.DailyBarsPlanError, match="daily_bars_gapfill_scope_changed"):
+        fetcher.fetch_mairui_daily_bars(
+            fake, user_id=OWNER, trade_date=DAY, codes_filter=CODES[:1], window_trading_days=1,
+            batch_kind="backfill", grant_reader=lambda: receipt, clock=lambda: NOW,
+            auto_intent_id=item["id"], auto_inputs=inputs, stop_path=tmp_path / "stop",
+            halt_path=tmp_path / "halt", transport=transport, save_plan=lambda _: [page],
+        )
+    transport.assert_not_called()

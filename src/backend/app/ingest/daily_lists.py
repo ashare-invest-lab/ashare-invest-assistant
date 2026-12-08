@@ -347,13 +347,20 @@ def process(
                 remove_owned(temp, identity)
 
 
-def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
+def response_signal(
+    status: int, body: object, *, automatic_daily: bool = False,
+) -> tuple[Signal, str | None]:
     """Classify bounded upstream evidence without retaining the response text."""
     fields = body if isinstance(body, dict) else {}
     message = fields.get("error", fields.get("message", fields.get("msg", body)))
     message = message.strip().lower() if isinstance(message, str) else ""
     raw_code = fields.get("error_code", fields.get("code", ""))
     value = "" if isinstance(raw_code, (dict, list)) else str(raw_code)
+    if automatic_daily and status == 200 and (
+        value == "503" or body == 503
+        or re.match(r"^(?:错误码\s*[:：]?\s*)?503(?:$|[:：\s])", message)
+    ):
+        return response_signal(503, body)[0], "503"
     match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
                      r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
     code = scalar_business_code(body) if status == 200 else None

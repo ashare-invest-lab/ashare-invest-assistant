@@ -184,6 +184,8 @@ def _enqueue(
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if not isinstance(auto_version, str) or (auto_version and auto_cap is None):
+        raise ValueError("auto_version requires an automatic gapfill")
     if auto_cap is not None and (
         type(auto_cap) is not int or auto_cap < 1 or user_id is None
         or recovery is not None or call_cap is not None

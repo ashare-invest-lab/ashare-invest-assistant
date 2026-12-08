@@ -496,7 +496,7 @@ def main() -> int:
         if due:
             last_maintenance = now
         if not gapfill_checked:
-            current = current.model_copy(update={"daily_bars_gapfill_enabled": False})
+            current = current.model_copy(update={"ingest_daily_gapfill_enabled": False})
         write_heartbeat(current, maintenance=due)
 
     return run(

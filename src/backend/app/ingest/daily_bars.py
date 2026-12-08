@@ -20,7 +20,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 from sqlalchemy.engine import Connection, Engine
 
@@ -52,6 +52,10 @@ from app.marketdata.daily_bars import (
 )
 from app.marketdata.daily_snapshot import FINAL_AFTER
 from app.reports.service import covered
+
+if TYPE_CHECKING:
+    from app.ingest.daily_bars_gapfill import GapfillInputs
+
 
 # 契约 §9.3 开放值，依据 TEAM-RULES 11-29 08:05 北京 单D 代批。
 DAILY_BARS_BATCH_LIMIT: int = 500
@@ -281,6 +285,10 @@ class ResponseStopError(DailyHaltError):
                                Signal.CLIENT_ERROR, Signal.SERVER_ERROR}
 
 
+class AutomaticPageDeferredError(HistoryWindowDeferredError):
+    """The claimed automatic page lost its evidence before plan creation."""
+
+
 class PageAlreadyReadyError(Exception):
     """Recovery's final check found the requested close before reserving HTTP."""
 
@@ -292,6 +300,7 @@ class _SendChecks(TypedDict, total=False):
 
 
 class _TransportObserver(TypedDict, total=False):
+    automatic_daily: bool
     persist_network_backoff: bool
     on_transport: Callable[[str, dict[str, object]], None]
 
@@ -323,6 +332,7 @@ class MairuiDailyBarsSource:
         wire_deadline: dt.datetime | None = None,
         on_transport: Callable[[str, dict[str, object]], None] | None = None,
         persist_network_backoff: bool = False,
+        automatic: bool = False,
     ) -> Transport:
         def send(code: str, start: dt.date, end: dt.date) -> tuple[int, DailyBarsResult | None]:
             if code.endswith(".BJ"):
@@ -359,6 +369,7 @@ class MairuiDailyBarsSource:
                     query=history_query(start, end),
                     decimal=True,
                     **cast(_TransportObserver, {
+                        **({"automatic_daily": True} if automatic else {}),
                         **({"on_transport": observe} if on_transport is not None else {}),
                         **({"persist_network_backoff": True} if persist_network_backoff else {}),
                     }),
@@ -379,7 +390,10 @@ class MairuiDailyBarsSource:
                 raise
             finally:
                 secret = ""
-            signal, code_value = response_signal(result.status, result.body)
+            signal, code_value = (
+                response_signal(result.status, result.body, automatic_daily=True)
+                if automatic else response_signal(result.status, result.body)
+            )
             if signal == Signal.OK:
                 signal = result.signal
             if signal != Signal.OK or result.status != 200 or not isinstance(result.body, list):
@@ -552,6 +566,7 @@ def fetch_mairui_daily_bars(
     universe: str | None = None,
     capped_list: bool = False,
     auto_intent_id: uuid.UUID | None = None,
+    auto_inputs: GapfillInputs | None = None,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
     yield_after_page: bool = False,
@@ -661,20 +676,31 @@ def fetch_mairui_daily_bars(
 
     if auto_intent_id is not None:
         from app.db.tables.daily_bars import outbox
-        from app.ingest.daily_bars_gapfill import DailyGap
+        from app.ingest.daily_bars_gapfill import DailyGap, booking_covered, proven_unsent
         from app.ingest.daily_bars_routine import ITEMS
 
+        if auto_inputs is None or grant_reader is None:
+            raise DailyBarsPlanError("daily_bars_gapfill_scope_changed")
         item = conn.execute(ITEMS.where(
             outbox.c.id == auto_intent_id, outbox.c.kind == KIND, outbox.c.status == "running",
             outbox.c.receipt_id == grant.receipt_id, outbox.c.receipt_digest == grant.digest,
         )).mappings().one_or_none()
         cell = DailyGap.from_intent(item) if item and item["stats"].get("auto_gapfill") else None
-        if (cell is None or (cell.owner, cell.day, cell.licence) !=
+        if (item is None or cell is None or (cell.owner, cell.day, cell.licence) !=
                 (user_id, trade_date, grant.licence_id) or batch_kind != "backfill"
                 or window_trading_days != 1 or list(codes_filter or ()) != [cell.code]):
             raise DailyBarsPlanError("daily_bars_gapfill_scope_changed")
+        stamp = _stamp(now)
+        if (item["created_at"].astimezone(BEIJING).date() != stamp.astimezone(BEIJING).date()
+                or not proven_unsent(conn, item)):
+            raise DailyBarsPlanError("daily_bars_gapfill_scope_changed")
+        if auto_inputs.held(halt, stamp) or not booking_covered(conn, cell, auto_inputs, stamp):
+            raise AutomaticPageDeferredError("daily_bars_gapfill_unverified")
+        needed = auto_inputs.needed(conn, cell, auto_intent_id, stamp)
+        if needed is None:
+            raise AutomaticPageDeferredError("daily_bars_gapfill_unverified")
         history_path(cell.code)
-        codes = [cell.code]
+        codes = [cell.code] if needed else []
     elif universe == "multiday_history":
         codes = list(codes_filter or ())
     elif universe == "listed_sh_sz" or capped_list:
@@ -709,7 +735,12 @@ def fetch_mairui_daily_bars(
     skipped = ready | withheld
     plan = [[code, a.isoformat(), b.isoformat()] for code in codes if code not in skipped
             for a, b in pages if allowed is None or (code, a.isoformat(), b.isoformat()) in allowed]
+    auto_page = [codes[0], trade_date.isoformat(), trade_date.isoformat()] if (
+        auto_intent_id is not None and plan
+    ) else None
     saved = save_plan(plan) if save_plan else plan
+    if auto_intent_id is not None and saved and (auto_page is None or saved != [auto_page]):
+        raise DailyBarsPlanError("daily_bars_gapfill_scope_changed")
     planned: dict[str, list[tuple[dt.date, dt.date]]] = {}
     for code, first_day, last_day in saved:
         planned.setdefault(code, []).append((dt.date.fromisoformat(first_day),
@@ -788,14 +819,19 @@ def fetch_mairui_daily_bars(
             expected_days = {day for day in days if start <= day <= end}
             try:
                 http_status, payload = send(code, start, end)
-                signal, business_code = response_signal(http_status, payload)
+                signal, business_code = (
+                    response_signal(http_status, payload, automatic_daily=True)
+                    if auto_intent_id is not None else response_signal(http_status, payload)
+                )
                 if signal != Signal.OK:
                     raise ResponseStopError(http_status, signal, business_code)
             except ResponseStopError as exc:
                 response_stop = exc
                 if exc.network_result is not None:
                     network_result = exc.network_result
-                batch_halted = exc.hard
+                batch_halted = exc.hard or (auto_intent_id is not None and (
+                    exc.evidence["http_status"] == 503 or exc.evidence["business_code"] == "503"
+                ))
                 last_received = _stamp(now)
                 if exc.signal == Signal.IP_LIMITED:
                     details.extend(

@@ -68,7 +68,19 @@ class DailyGap:
         cell = cls(
             item["user_id"], item["trade_date"], codes[0], item["source_licence_id"], version
         )
-        return cell if cell.scope_digest(cap) == stats.get("auto_scope") else None
+        billing_day = item["created_at"].astimezone(BEIJING).date()
+        key = (f"{cell.owner}:{cell.day}:1:backfill:0{intents.codes_key(codes)}"
+               f":auto_gapfill={billing_day:%Y%m%d}")
+        if (
+            item["idempotency_key"] != key or item["batch_kind"] != "backfill"
+            or item["window_trading_days"] != 1 or item["batch_seq"] != 0
+            or item["run_date"] != cell.day or item["run_kind"] != "daily_batch"
+            or item["step"] != "daily_bars.fetch" or stats.get("auto_gapfill") is not True
+            or stats.get("user_id") != str(cell.owner) or stats.get("window_trading_days") != 1
+            or cell.scope_digest(cap) != stats.get("auto_scope")
+        ):
+            return None
+        return cell
 
 
 def proven_unsent(conn: Connection, item: RowMapping) -> bool:
@@ -77,20 +89,22 @@ def proven_unsent(conn: Connection, item: RowMapping) -> bool:
     if (
         item["attempted_at"] is not None
         or cell is None
-        or stats.get("user_id") != str(item["user_id"])
-        or stats.get("window_trading_days") != 1
-        or intents.codes_key([cell.code]) not in item["idempotency_key"]
+        or not isinstance(stats.get("issues"), list)
+        or any(issue not in ("data_licence_unavailable", "daily_bars_quota_deferred",
+                             "daily_bars_batch_expired") for issue in stats["issues"])
+        or any(type(stats.get(k)) is not int or stats[k] != 0 for k in (
+            "inserted", "unchanged", "conflicts", "missing", "suspended",
+        ))
         or any(
             stats.get(k)
             for k in (
+                "target_results",
+                "fetched_at",
                 "response",
                 "prior_stops",
                 "transport_evidence_write_failed",
-                "inserted",
-                "unchanged",
-                "conflicts",
-                "missing",
-                "suspended",
+                "replaced",
+                "network_result",
             )
         )
     ):
@@ -103,15 +117,21 @@ def proven_unsent(conn: Connection, item: RowMapping) -> bool:
     if any(k in stats and stats[k] not in ([], [page]) for k in ("remaining", "plan")):
         return False
     log = ingest_request_log.c
-    return not conn.scalar(
-        select(log.id)
-        .where(
-            log.dedup_key.startswith(f"transport:{item['id']}:"),
-            ~log.dedup_key.endswith(":pre_send"),
-            or_(log.status != "dropped", log.http_status.is_not(None), log.finished_at.is_(None)),
-        )
-        .limit(1)
-    )
+    prefix = f"transport:{item['id']}:"
+    page_prefix = prefix + ":".join(page) + ":"
+    for row in conn.execute(select(
+        log.id, log.dedup_key, log.status, log.http_status, log.mairui_code,
+        log.finished_at, log.licence_id, log.endpoint_key,
+    ).where(log.dedup_key.startswith(prefix))):
+        if (
+            not row.dedup_key.startswith(page_prefix)
+            or row.id != uuid.uuid5(uuid.NAMESPACE_URL, row.dedup_key)
+            or row.licence_id != cell.licence or row.endpoint_key != "daily_bars.history"
+            or row.status != "dropped" or row.http_status is not None or row.mairui_code is not None
+            or (row.finished_at is None) != row.dedup_key.endswith(":pre_send")
+        ):
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -138,6 +158,17 @@ class ScheduleResult:
     coverage_unverified: int = 0
     scan_failed: bool = False
     send_uncertain: int = 0
+    candidates: int | None = None
+    scanned_at: dt.datetime | None = None
+
+
+def _read_se1_record(path: Path, expected: os.stat_result, limit: int) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not os.path.samestat(expected, os.fstat(stream.fileno())):
+            return None
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
 
 
 @dataclass(frozen=True)
@@ -172,10 +203,17 @@ class OriginalRequests:
         if self.se1_target is None:
             return None
         assigned_owner, assigned_code = self.se1_target
+        if self.se1_licence is None or conn.scalar(
+            select(licences.c.user_id).where(licences.c.id == self.se1_licence)
+        ) != assigned_owner:
+            return None
         marker = self.se1_receipts / SENT
         meta_path = self.se1_receipts / RESPONSE_META
         try:
-            if not self.se1_ledger.parent.is_dir() or not self.se1_receipts.is_dir():
+            if any(
+                not stat.S_ISDIR(directory.lstat().st_mode)
+                for directory in (self.se1_ledger.parent, self.se1_receipts)
+            ):
                 return None
             files = {}
             for path in {self.se1_ledger, marker, meta_path}:
@@ -188,24 +226,17 @@ class OriginalRequests:
                     stat.S_ISREG(info.st_mode) for info in files.values()
                 ):
                     return None
-                if (
-                    self.se1_licence is None
-                    or conn.scalar(
-                        select(licences.c.user_id).where(licences.c.id == self.se1_licence)
-                    )
-                    != assigned_owner
-                ):
-                    return None
-                with meta_path.open("rb") as stream:
-                    if not os.path.samestat(files[meta_path], os.fstat(stream.fileno())):
+                for path in {self.se1_ledger, marker}:
+                    if _read_se1_record(path, files[path], 17) != b"attempt reserved\n":
                         return None
-                    raw = stream.read(4097)
-                if len(raw) > 4096:
+                raw = _read_se1_record(meta_path, files[meta_path], 4096)
+                if raw is None:
                     return None
                 meta = json.loads(raw)
                 if (
                     self.se1_response_sha256 is None
                     or len(self.se1_response_sha256) != 64
+                    or any(ch not in "0123456789abcdef" for ch in self.se1_response_sha256)
                     or not isinstance(meta, dict)
                     or meta.get("sha256") != self.se1_response_sha256
                 ):
@@ -213,8 +244,8 @@ class OriginalRequests:
                 if (
                     meta.get("code") != assigned_code
                     or meta.get("trade_date") != day.isoformat()
-                    or meta.get("user_id", str(assigned_owner)) != str(assigned_owner)
-                    or meta.get("source_licence_id", str(self.se1_licence)) != str(self.se1_licence)
+                    or meta.get("user_id") != str(assigned_owner)
+                    or meta.get("source_licence_id") != str(self.se1_licence)
                     or not isinstance(meta.get("fetched_at"), str)
                 ):
                     return None
@@ -308,7 +339,9 @@ class GapfillInputs:
         try:
             with conn.begin_nested():
                 obs = self.inspect_cell(conn, cell, now)
-                if obs is None or obs.cell != cell or obs.status in {"undetermined", "conflict"}:
+                if obs is None or obs.cell != cell or obs.status in {
+                    "undetermined", "conflict", "unreadable", "early_not_final",
+                }:
                     return None, reason
                 if (obs.status, obs.reason) != ("missing", "daily_bar_missing"):
                     return False, obs.reason
@@ -462,7 +495,12 @@ def booking_covered(
     conn: Connection, cell: DailyGap, inputs: GapfillInputs, now: dt.datetime
 ) -> bool:
     cap = budget(conn, cell, inputs, now)
-    return cap is not None and 0 < booked_today(conn, cell, now) <= cap
+    if not cap:
+        return False
+    open_today = conn.scalar(select(trading_calendar.c.is_open).where(
+        trading_calendar.c.date == now.astimezone(BEIJING).date()
+    ))
+    return open_today is True and 0 < booked_today(conn, cell, now) <= cap
 
 
 class CoverageUnverifiedError(ValueError):
@@ -524,8 +562,11 @@ def enqueue_gaps(
     if observations is None:
         return ScheduleResult(scan_failed=True)
     missing, early, pending = observations
+    scanned_at = now
+    candidates = None if pending else len(missing)
     if not missing:
-        return ScheduleResult(early_not_final=len(early), coverage_unverified=pending)
+        return ScheduleResult(early_not_final=len(early), coverage_unverified=pending,
+                              candidates=candidates, scanned_at=scanned_at)
     count = unknown = uncertain = 0
     with single_egress(engine) as lease, engine.begin() as conn:
         if (
@@ -536,7 +577,8 @@ def enqueue_gaps(
                 select(trading_calendar.c.is_open).where(trading_calendar.c.date == now.date())
             )
         ):
-            return ScheduleResult()
+            return ScheduleResult(early_not_final=len(early), coverage_unverified=pending,
+                                  candidates=candidates, scanned_at=scanned_at)
         scanned_day = now.date()
         for cell in sorted(missing):
             now = fetcher._stamp(clock).astimezone(BEIJING)
@@ -605,4 +647,5 @@ def enqueue_gaps(
                 grant_reader=same_grant,
                 now=stamp,
             )
-    return ScheduleResult(count, len(early), unknown, pending, send_uncertain=uncertain)
+    return ScheduleResult(count, len(early), unknown, pending, send_uncertain=uncertain,
+                          candidates=candidates, scanned_at=scanned_at)

@@ -679,6 +679,7 @@ def mairui_get(
     on_pre_send_refusal: Callable[[], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
+    automatic_daily: bool = False,
     benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
@@ -897,7 +898,10 @@ def mairui_get(
             pre_send_failed = status_code == 0 and not wire_started
             if pre_send_failed:
                 observe_pre_send()
-            signal, business_code = response_signal(status_code, body)
+            signal, business_code = (
+                response_signal(status_code, body, automatic_daily=True)
+                if automatic_daily else response_signal(status_code, body)
+            )
             if not pre_send_failed:
                 observe_transport("response", {
                 "path": path, "http_status": status_code or None,
