@@ -1,0 +1,88 @@
+#!/bin/bash
+# 假 tmux（TB-01 r2 自测专用）：不碰任何真实窗格。
+# 帧按阶段取，阶段由本脚本自己根据 send-keys 推进：
+#   pre   还没发过任何键          -> $FAKE_STATE/pre.txt
+#   mid   已 send-keys -l、未 Enter -> $FAKE_STATE/mid-<n>.txt（n 自增；缺省回退 mid.txt，再回退 pre.txt）
+#   post  已 send-keys Enter        -> $FAKE_STATE/post-<n>.txt（n 自增；缺省回退到已存在的最大 post，再回退 mid.txt / pre.txt）
+# send-keys -t P -l <文本>  -> 记一行 LITERAL，原文写到 last-literal.txt，阶段推进到 mid
+# send-keys -t P Escape     -> 记一行 ESCAPE，阶段保持 mid（下一个 capture 取下一张 mid 帧）
+# send-keys -t P BSpace ... -> 每出现一个 BSpace 记数，结束时记一行 BSPACE n=<次数>，阶段保持 mid
+# send-keys -t P Enter      -> 记一行 ENTER，阶段推进到 post
+set -u
+S="${FAKE_STATE:?FAKE_STATE 未设}"
+sub=""; target=""; lit=""; has_l=0; enter=0; esc=0; bs=0
+i=1
+while [ "$i" -le "$#" ]; do
+  a="${!i}"
+  case "$a" in
+    send-keys) sub="send" ;;
+    capture-pane) sub="capture" ;;
+    -t) i=$((i+1)); target="${!i}" ;;
+    -l) has_l=1; i=$((i+1)); lit="${!i}" ;;
+    -J) : ;;
+    -p) : ;;
+    -S) i=$((i+1)) ;;
+    Enter) enter=1 ;;
+    Escape) esc=1 ;;
+    BSpace) bs=$((bs+1)) ;;
+    *) : ;;
+  esac
+  i=$((i+1))
+done
+
+phase="pre"
+[ -f "$S/phase" ] && phase="$(cat "$S/phase")"
+
+pick() {
+  # pick <前缀> <序号文件> ；返回可用文件路径，找不到则空
+  local pfx="$1" idxf="$2" n k
+  n=0
+  [ -f "$S/$idxf" ] && n="$(cat "$S/$idxf")"
+  n=$((n+1))
+  echo "$n" > "$S/$idxf"
+  k="$n"
+  while [ "$k" -ge 1 ] && [ ! -f "$S/$pfx-$k.txt" ]; do k=$((k-1)); done
+  if [ "$k" -ge 1 ]; then printf '%s' "$S/$pfx-$k.txt"; return 0; fi
+  if [ -f "$S/$pfx.txt" ]; then printf '%s' "$S/$pfx.txt"; return 0; fi
+  return 1
+}
+
+if [ "$sub" = "capture" ]; then
+  f=""
+  case "$phase" in
+    pre) f="$S/pre.txt" ;;
+    mid) f="$(pick mid mididx)" || f="" ;;
+    post) f="$(pick post postidx)" || f="" ;;
+  esac
+  if [ -z "$f" ] || [ ! -f "$f" ]; then
+    if [ -f "$S/mid.txt" ]; then f="$S/mid.txt"
+    elif [ -f "$S/pre.txt" ]; then f="$S/pre.txt"
+    else f=""
+    fi
+  fi
+  echo "CAPTURE phase=$phase file=$(basename "${f:-none}")" >> "$S/captures.log"
+  [ -n "$f" ] && [ -f "$f" ] && cat "$f"
+  exit 0
+fi
+
+if [ "$sub" = "send" ]; then
+  if [ "$has_l" = 1 ]; then
+    printf 'LITERAL %s len=%s\n' "$target" "${#lit}" >> "$S/sends.log"
+    printf '%s' "$lit" > "$S/last-literal.txt"
+    echo "mid" > "$S/phase"
+  fi
+  if [ "$esc" = 1 ]; then
+    printf 'ESCAPE %s\n' "$target" >> "$S/sends.log"
+    [ -f "$S/phase" ] || echo "mid" > "$S/phase"
+  fi
+  if [ "$bs" -gt 0 ]; then
+    printf 'BSPACE %s n=%s\n' "$target" "$bs" >> "$S/sends.log"
+    [ -f "$S/phase" ] || echo "mid" > "$S/phase"
+  fi
+  if [ "$enter" = 1 ]; then
+    printf 'ENTER %s\n' "$target" >> "$S/sends.log"
+    echo "post" > "$S/phase"
+  fi
+  exit 0
+fi
+exit 0

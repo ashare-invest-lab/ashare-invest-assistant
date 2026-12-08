@@ -1,0 +1,62 @@
+ 
+ ● Ran a command · $ gh run view 47876660782 --json databaseId,workflowName,event,status,conclusion,headBranch,headSha,attempt,createdAt,…
+   {"attempt":1,"conclusion":"","createdAt":"2026-12-07T17:16:04Z","databaseId":47876660782,"event":"pull_request","headBranch":"ds/g-rt-…
+ 
+ ● Ran a command · $ gh run view 47876659716 --json databaseId,workflowName,event,status,conclusion,headBranch,headSha,attempt,createdAt,…
+   {"attempt":1,"conclusion":"success","createdAt":"2026-12-07T17:16:04Z","databaseId":47876659716,"event":"pull_request","headBranch":"d…
+ 
+ ● Should find current slowest job among running at now 10:28 ~17:28Z. shard2 started 17:16:24, others 17:16:20; shard1 & 4 earlier, so   
+   "current slowest job" ambiguous longest elapsed: backend-shard (1) and (4) both started same 17:16:20, currently > shard2 by 4 sec.    
+   … (18 more lines, ctrl+o to expand)
+ 
+ ● 范围检查已全绿；主 CI 仍有 3 个分片在跑。我再按固定完整头列全部运行，确认是否存在更晚轮次。                                            
+ 
+ ● Ran a command · $ date '+%F %T %Z'; gh api 'repos/{owner}/{repo}/actions/runs?head_sha=bf58208666286bf5d1ce0ffe6e694adb… · 3 more lines
+   … {"conclusion":"success","created_at":"2026-12-07T17:15:41Z","event":"push","head_sha":"bf58208666286bf5d1ce0ffe6e694adb0e667cd1","id…
+ 
+ ● Now write. Include fixed full head, PR open draft base main, main in_progress, scope completed success. Jobs running IDs 146830171906  
+   shard1, 146830171955 shard2, 146830172034 shard4. Oldest/slowest tie shard1 and shard4 started 17:16:20Z, shard2 17:16:24. At 10:28:26 
+   … (3 more lines, ctrl+o to expand)
+ 
+ ● Used Write (/mnt/f/workspace/team/cli-queue/AI0-RT-FIX-1207-reply.md) · 2 lines
+      1  - 2026-12-07 10:28:26 MST｜ai.2 #872 末轮只读门禁快照。`gh api repos/{owner}/{repo}/pulls/872` 实得 open/draft、base `main`、固  
+   定完整头 `bf58208666286bf5d1ce0ffe6e694adb0e667cd1`。`gh run view 47876660782 ...`：主 `ci` attempt 1 仍 **in_progress**，尚无失败；   
+   在跑 job 为 `backend-shard (1)` / 146830171906、`backend-shard (2)` / 146830171955、`backend-shard (4)` / 146830172034。按已用时长，   
+   当前最慢为 shard (1) 与 shard (4) 并列（均 17:16:20Z 启动），shard (2) 于 17:16:24Z 启动。`gh run view 47876659716 ...`：范围          
+   `secret-scan` attempt 1 已 **completed/success**，必需 `main-pr-scan-range` / 146831986863 成功。                                      
+      2  - 同时以 `gh api repos/{owner}/{repo}/actions/runs?head_sha=bf58208666286bf5d1ce0ffe6e694adb0e667cd1&per_page=100` 查同头全集：  
+   指定主/范围均为 17:16:04Z 创建的最新 PR 轮，**无更晚主 CI 或范围轮**；仅另有较早的 push `secret-scan` 47876583178（success）。未等待   
+   终态，未改正文、Ready、评论或重跑。                                                                                                    
+      3                                                                                                                                   
+ 
+ ● Respond concise. State written current. No need more.                                                                                  
+ 
+ ● 已写回同回执：                                                                                                                         
+                                                                                                                                          
+   • #872 固定头 bf58208666286bf5d1ce0ffe6e694adb0e667cd1，仍为 Draft。                                                                   
+   • 主 CI 47876660782 仍在跑；当前最慢为 backend-shard (1)、(4) 并列，另有 (2) 在跑，暂无失败。                                          
+   • 范围 47876659716 已成功，必需 job 146831986863 通过。                                                                                
+   • 同固定头没有更晚的主 CI 或范围轮。未做任何写操作或重跑。                                                                             
+ 
+ ❯ 【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28 交付已收，门禁八项只读自检通过（UTF-8 无 BOM、有结论节、无真实 6 位代码与连接串、SHA 全文唯一），…
+
+   Thought for 1s
+
+ ● 我按单据只在回执开头补一条实测时间抬头，不改任何数字或分支提交。  
+
+   Thought for 1s, read 1 file, ran 2 commands, edited 1 file, called tmux-bridge 5 times +2
+
+ ● TB-28-HEADER-ADD｜DONE｜抬头行已补（实测时间 2026-12-08 13:31:44  
+   MST）｜/mnt/f/workspace/team/cli-queue/done/TB-28-DAILY-COVERAGE.result.md                                                             
+
+  Worked for 46s · done 1:32 PM   
+ ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ > 【ai.5→ai.2｜TB-31-SYNC-ACCEPT】按编排者 13:40 新方向（origin/orch/tmux-direction@6ac3dedf），写 #865 + #890 +                      │
+ │   INDEX-COVERAGE@7821517f 同步 8080 后的只读验收清单。单据 /mnt/f/workspace/team/cli-queue/pane/TB-31-SYNC-ACCEPT.md，timebox 40 分   │
+ │   钟，作者你，复核人 ai.3（不同一人）。每项须给可复跑只读命令、出处（PR 文件:行，须真实存在）、可判定的通过判据；覆盖页面、接口字段   │
+ │   、指数行数、迁移版本、容器标签、compose 合成层六类，缺类会被判阻断；无出处一律标「未验证」。边界只读：不同步、不重启、不调麦蕊、    │
+ │   不写库、不清 HALT、不改代码与运行树与收据，不输出真实证券代码与敏感值。交付分支 cli/TB-31（从 origin/main 起，普通推送、回报带      │
+ │   SHA，PR 由编排者开，本席不开不合入）与 done/TB-31-SYNC-ACCEPT.result.md。完成后给一行 tmux-bridge 回执。                            │
+ ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Never Ask  K3.1 Pro thinking: high  /mnt/f/ashare-invest-assistant  team-b [+10]
+                                                                                                                    context: 35% (353k/1M)
