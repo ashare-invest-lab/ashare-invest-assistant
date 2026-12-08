@@ -1078,9 +1078,28 @@ def test_production_scan_requires_readable_ohlc_and_handles_suspension(world):
             adj_type="none", fetched_at=w.stamp, is_suspended=True,
             open=8, high=8, low=8, close=8, volume=0, amount=0,
         ), [{"code": CODES[2]}])
+        conn.execute(insert(daily_bars).values(
+            trade_date=dt.date(2026, 11, 13), source="mairui",
+            source_licence_id=LICENCE, adj_type="none", fetched_at=w.stamp,
+            is_suspended=False, open=8, high=8, low=8, close=8, volume=1, amount=1,
+        ), [{"code": CODES[2]}])
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, window_trading_days=1,
+            batch_kind="backfill", codes=[CODES[2]], now=w.stamp,
+            grant_reader=lambda _: w.grant,
+        ) == 1
+        run = conn.scalar(select(outbox.c.pipeline_run_id))
+        conn.execute(update(outbox).values(
+            status="done", attempted_at=w.stamp, finished_at=w.stamp))
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+            status="ok",
+            stats={"user_id": str(OWNER), "window_trading_days": 1,
+                   "plan": [[CODES[2], DAY.isoformat(), DAY.isoformat()]],
+                   "reserved": 1, "settled": 1, "inserted": 1},
+        ))
     with w.engine.connect() as conn:
         observations = list(scan_n1(conn, w.stamp) or [])
     by_code = {obs.cell.code: obs for obs in observations if obs.cell.day == DAY}
     assert by_code[CODES[0]].status == "undetermined"
     assert CODES[1] not in by_code
-    assert by_code[CODES[2]].status == "undetermined"
+    assert CODES[2] not in by_code
