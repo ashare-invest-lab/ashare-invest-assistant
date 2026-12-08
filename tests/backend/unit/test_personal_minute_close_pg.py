@@ -1,13 +1,28 @@
 """Exercise a regular ingest heartbeat with a disposable database and a fictional wire."""
 
+# ruff: noqa: S101
 from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
+from sqlalchemy import Engine, func, insert, select, update
+from sqlalchemy.exc import SQLAlchemyError
+from tests.backend.unit.test_minute_bars_today import (
+    _MAIRUI_GET,
+    DAY,
+    LICENCE,
+    ROW,
+    USER,
+    block_live_io,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
 from app.config import Settings
 from app.db.tables.accounts import accounts, holdings, opening_positions
 from app.db.tables.daily_bars import outbox
@@ -28,18 +43,8 @@ from app.ingest import personal_minute_close as close
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.ingest.minute_bars_history import expected_slots
+from app.ingest.rate_grant import Grant
 from app.workers import ingest
-from sqlalchemy import Engine, func, insert, select, update
-
-from tests.backend.unit.test_minute_bars_today import (
-    _MAIRUI_GET,
-    DAY,
-    LICENCE,
-    ROW,
-    USER,
-    block_live_io,
-)
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 from .test_daily_bars_grant_and_trade_date_t_t73b import _forge_root_readonly
 
@@ -137,9 +142,10 @@ def heartbeat(
     before_wire=None,
     receipt_path=None,
     listed=False,
+    partial: bool = False,
 ) -> list[str]:
     block_live_io(monkeypatch, tmp_path)
-    grant = close.Grant(USER, LICENCE, cap, "synthetic-proof")
+    grant = Grant(USER, LICENCE, cap, "synthetic-proof")
     if receipt_path is None:
         monkeypatch.setattr(close, "_listed_grant" if listed else "_grant",
                             lambda now: grant if authorized else None)
@@ -154,6 +160,7 @@ def heartbeat(
     monkeypatch.setattr(daily_lists, "tick", Mock())
     monkeypatch.setattr(daily_lists, "credential", lambda *args: "")
     if listed:
+        monkeypatch.setattr(close, "_history_grant", lambda _: None)
         # Leave any synthetic daily work for the real pre-wire dispatch check.
         monkeypatch.setattr(daily_lists, "daily_bars_seam", Mock())
     redis = Mock()
@@ -175,7 +182,8 @@ def heartbeat(
         sends.append(path)
         if path == today.today_path(PENDING):
             raise egress.WireNetworkError("simulated_lost_response")
-        rows = [dict(ROW, t=ts.isoformat()) for ts in expected_slots(DAY)]
+        slots = expected_slots(DAY)
+        rows = [dict(ROW, t=ts.isoformat()) for ts in (slots[:-1] if partial else slots)]
         rows.append(
             dict(ROW, t=dt.datetime.combine(DAY, dt.time(9, 30), BEIJING).isoformat())
         )
@@ -417,3 +425,109 @@ def test_listed_rate_receipt_leaves_personal_window_intact(request, monkeypatch,
     assert run() == []
     # The original P1 budget and window still admit its own pending member.
     assert heartbeat(engine, monkeypatch, tmp_path) == [today.today_path(PENDING)]
+
+
+def test_listed_heartbeat_yields_before_selection_and_resumes_at_next_gap(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    monkeypatch.setattr(close, "_last_logged_yield", {})
+    with engine.begin() as conn:
+        conn.execute(holdings.delete())
+        conn.execute(opening_positions.delete())
+        conn.execute(watchlist_items.delete())
+
+    def run(at: dt.time, *, partial: bool = False) -> list[str]:
+        return heartbeat(
+            engine,
+            monkeypatch,
+            tmp_path,
+            at=dt.datetime.combine(DAY, at, BEIJING),
+            listed=True,
+            partial=partial,
+        )
+
+    assert run(dt.time(16, 59, 59), partial=True) == [today.today_path(PUBLIC)]
+    claim = close._claim_id(USER, DAY, PUBLIC)
+    until = dt.datetime.combine(DAY, dt.time(17, 45), BEIJING)
+    matching = Mock(wraps=close._matching)
+    monkeypatch.setattr(close, "_matching", matching)
+    log = ingest_request_log.c
+    with caplog.at_level(logging.INFO):
+        for at in (dt.time(17), dt.time(17, 44, 59)):
+            assert run(at) == []
+            matching.assert_not_called()
+            with engine.connect() as conn:
+                assert conn.execute(select(log.id, log.mairui_code)).all() == [
+                    (claim, "partial_or_invalid"),
+                ]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO and close.LISTED_REQUESTER in record.getMessage()
+    ] == [f"{close.LISTED_REQUESTER} yielding until {until.isoformat()}"]
+
+    with engine.connect() as conn:
+        assert not close._complete(conn, PUBLIC, LICENCE, expected_slots(DAY), until)
+    assert run(until.time()) == [today.today_path(OWNED)]
+    assert run(until.time()) == []
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(log.id))) == {claim, close._claim_id(USER, DAY, OWNED)}
+
+
+def test_matching_interleaves_listed_markets_and_preserves_personal_order(
+    request: pytest.FixtureRequest,
+) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed(engine)
+    sz_first, sz_second = "000001.SZ", "000002.SZ"
+    grant = Grant(USER, LICENCE, 2, "synthetic-proof")
+    at = NOW.replace(hour=18)
+    with engine.begin() as conn:
+        for code in (sz_second, sz_first):
+            conn.execute(
+                insert(securities).values(
+                    code=code, type="stock", name="fixture", exchange="SZ", listing_status="listed"
+                )
+            )
+            conn.execute(insert(watchlist_items).values(user_id=USER, security_code=code))
+        listed = (PUBLIC, sz_first, OWNED, sz_second, PENDING)
+        personal = (sz_first, sz_second, PUBLIC, OWNED, PENDING)
+        assert close._matching(conn, grant, DAY, at, listed=True) == listed
+        assert close._matching(conn, grant, DAY, at) == personal
+
+
+def test_listed_yield_log_extends_and_resets_and_check_failure_stops_tick(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    engine, core = MagicMock(spec=Engine), Mock()
+    core.scheduler.has_pending_before.return_value = False
+    grant = Grant(USER, LICENCE, 2, "synthetic-proof")
+    monkeypatch.setattr(close, "_listed_grant", Mock(return_value=grant))
+    monkeypatch.setattr(close, "_history_grant", Mock(return_value=None))
+    monkeypatch.setattr(close, "verification_is_offline", Mock(return_value=False))
+    monkeypatch.setattr(close, "_spent", Mock(return_value=(set(), grant.cap)))
+    monkeypatch.setattr(close, "_last_logged_yield", {})
+    until = NOW + dt.timedelta(seconds=1)
+    extended = until + dt.timedelta(minutes=1)
+    check = Mock(side_effect=[until, extended - dt.timedelta(seconds=1), extended, None, until])
+    monkeypatch.setattr(egress, "_history_yield", check)
+
+    with caplog.at_level(logging.INFO):
+        for _ in range(5):
+            close.tick(engine, core, clock=lambda: NOW, listed=True)
+            check.assert_called_with(engine, NOW)
+    assert caplog.messages == [
+        f"{close.LISTED_REQUESTER} yielding until {deadline.isoformat()}"
+        for deadline in (until, extended, until)
+    ]
+    engine.connect.assert_called_once()
+
+    check.side_effect = SQLAlchemyError
+    with pytest.raises(SQLAlchemyError):
+        close.tick(engine, core, clock=lambda: NOW, listed=True)
+    engine.connect.assert_called_once()

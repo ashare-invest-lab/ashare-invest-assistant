@@ -5,9 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Callable
-from itertools import batched
+from itertools import batched, zip_longest
 from math import ceil
 from pathlib import Path
 
@@ -46,6 +47,7 @@ HISTORY_ENDPOINT = "mairui.hsstock.pro.history.1m"
 HISTORY_NETWORK_RESULT_UNCONFIRMED = "network_result_unconfirmed"
 LISTED_HISTORY_RECEIPT = RECEIPT.with_name("listed-minute-history.json")
 START, END = dt.time(17, 50), dt.time(17, 58)
+_last_logged_yield: dict[str, dt.datetime] = {}
 
 
 def _grant(now: dt.datetime) -> Grant | None:
@@ -134,7 +136,12 @@ def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
     )
     if not listed:
         stmt = stmt.where(s.listing_status == "listed")
-    return tuple(conn.scalars(stmt.order_by(s.code)))
+    ordered = tuple(conn.scalars(stmt.order_by(s.code)))
+    if not listed:
+        return ordered
+    sh = (code for code in ordered if code.endswith(".SH"))
+    sz = (code for code in ordered if code.endswith(".SZ"))
+    return tuple(code for pair in zip_longest(sh, sz) for code in pair if code is not None)
 
 
 def _visible_valid_slots(
@@ -351,6 +358,15 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
     if (not in_window(now) or core.scheduler.has_pending_before(priority)
             or (idle is not None and not idle())):
         return
+    if listed:
+        yield_until = egress._history_yield(engine, now)
+        if yield_until is not None:
+            previous = _last_logged_yield.get(requester)
+            if previous is None or yield_until - previous >= dt.timedelta(seconds=60):
+                logging.info("%s yielding until %s", requester, yield_until.isoformat())
+                _last_logged_yield[requester] = yield_until
+            return
+        _last_logged_yield.pop(requester, None)
     grid = expected_slots(day)
     with engine.connect() as conn:
         used, spent = _spent(conn, grant, day, requester, at=now)
