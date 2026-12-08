@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 import datetime as dt
 import os
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,14 +25,25 @@ from app.schemas.enums import DataLicenceStatus, DataLicenceTier
 
 
 @pytest.fixture(autouse=True)
-def _tb114_no_process_audit_hook(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _tb114_gated_process_audit_hook(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """T-T1207-TB114-HOOK：ingest_worker.main() 首行 _netguard.install() 会用 sys.addaudithook
     装进程级审计钩子且不可卸载，之后同进程的 subprocess.Popen 一律被拒（tt106/tt130 的 alembic 子进程）。
-    本文件用例只断言退出码 78 与计数，不依赖该钩子；用例期间把 install 换成空操作，用例结束 monkeypatch 自动还原。
+    审计钩子无法移除，改为「装一次、带开关」：用例期间把 sys.addaudithook 换成包装函数，netguard 注册的钩子
+    被包成「开关关闭即直接返回」的版本；开关默认关闭，因此装上后对后续用例不起作用。
+    install() 本身照常执行（保留其对 netguard 的覆盖），monkeypatch 在用例结束还原 sys.addaudithook。
     """
-    from app.ingest import netguard
+    real_addaudithook = sys.addaudithook
+    enabled = [False]
 
-    monkeypatch.setattr(netguard, "install", lambda: None)
+    def gated_addaudithook(hook: Callable[[str, tuple[Any, ...]], object]) -> None:
+        def gated(event: str, args: tuple[Any, ...]) -> object:
+            if not enabled[0]:
+                return None
+            return hook(event, args)
+
+        real_addaudithook(gated)
+
+    monkeypatch.setattr(sys, "addaudithook", gated_addaudithook)
     yield
 
 ROOT = Path(__file__).resolve().parents[3]
