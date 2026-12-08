@@ -1675,7 +1675,7 @@ def _routine_close_complete(conn: Connection, item: RowMapping, now: dt.datetime
         # Fully covered plans record inserted=0 and omit both replaced and fetched_at.
         counts = (stats.get("inserted"), stats.get("replaced", 0))
         raw_fetched_at = stats.get("fetched_at")
-        if raw_fetched_at is not None or not all(
+        if "fetched_at" in stats or not all(
             type(count) is int and count == 0 for count in counts
         ):
             if not isinstance(raw_fetched_at, str):
