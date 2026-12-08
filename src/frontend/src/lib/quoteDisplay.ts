@@ -1,9 +1,11 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { DataStatus } from '../api/enums';
 import { QUOTE_CLOSE_PRICE } from '../i18n/labels';
+import { compareNotificationTime } from './notifications';
 import { fmtTime } from './format';
 
 export { quoteClockText } from './format';
+export { parseCloseTime as zonedQuoteTime };
 
 export interface QuoteFreshnessOptions {
   /** 聚合行情用服务端时钟计龄，测试可传固定观察时点。 */
@@ -15,7 +17,7 @@ export interface QuoteFreshnessOptions {
 }
 
 type QuoteClockSnapshot = { server_time: string; session: string; trade_date: string; stale_threshold_s?: number | null };
-const quoteObservations = new WeakMap<QueryClient, number>();
+const quoteObservations = new WeakMap<QueryClient, string>();
 const shanghaiClock = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
@@ -25,20 +27,27 @@ export function quoteTime(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+export function clearQuoteObservation(client: QueryClient) {
+  quoteObservations.delete(client);
+}
+
 export function advanceQuoteObservation(client: QueryClient, at: unknown): boolean {
   const observed = quoteTime(at);
-  if (observed === null || observed <= (quoteObservations.get(client) ?? -Infinity)) return false;
-  quoteObservations.set(client, observed);
+  const previous = quoteObservations.get(client);
+  if (typeof at !== 'string' || observed === null || (previous && compareNotificationTime(at, previous) <= 0)) return false;
+  quoteObservations.set(client, at);
   return true;
 }
 
 export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnapshot): QuoteFreshnessOptions {
   const observedAt = quoteObservations.get(client);
   const observed = observedAt === undefined ? undefined : new Date(observedAt);
-  if (!snapshot) return { now: observed };
+  // Date 只能表示整毫秒；有非零尾数的观察钟须保留原串。
+  const nowObserved = observed && observedAt && compareNotificationTime(observedAt, observed.toISOString()) > 0 ? observedAt : observed;
+  if (!snapshot) return { now: nowObserved };
   const { server_time: now, session, trade_date: tradeDate, stale_threshold_s: staleThresholdS } = snapshot;
   const snapshotAt = quoteTime(now);
-  if (observed && snapshotAt !== null && observed.getTime() > snapshotAt) {
+  if (observed && snapshotAt !== null && observedAt && compareNotificationTime(observedAt, now) > 0) {
     const observedDate = localParts(observed).date;
     if (observedDate !== localParts(new Date(snapshotAt)).date) {
       // 用 UTC 日期运算回推北京观察日所在周末的周五。
@@ -46,11 +55,11 @@ export function quoteFreshnessAt(client: QueryClient, snapshot?: QuoteClockSnaps
       const weekday = calendarDay.getUTCDay();
       if ((weekday === 0 || weekday === 6) && (session === 'closed' || session === 'non_trading_day')) {
         calendarDay.setUTCDate(calendarDay.getUTCDate() - (weekday === 6 ? 1 : 2));
-        if (tradeDate === calendarDay.toISOString().slice(0, 10)) return { now: observed, session, tradeDate, staleThresholdS };
+        if (tradeDate === calendarDay.toISOString().slice(0, 10)) return { now: nowObserved, session, tradeDate, staleThresholdS };
       }
-      return { now: observed, staleThresholdS };
+      return { now: nowObserved, staleThresholdS };
     }
-    return { now: observed, session: session === 'non_trading_day' ? session : undefined, tradeDate, staleThresholdS };
+    return { now: nowObserved, session: session === 'non_trading_day' ? session : undefined, tradeDate, staleThresholdS };
   }
   return { now, session, tradeDate, staleThresholdS };
 }
@@ -83,7 +92,7 @@ function referenceTime(now: Date, session?: string, tradeDate?: string): number 
     // 盘前仅在快照明确给出早于观察日的交易日时使用其收盘时点。
     return day < local.date ? atClose(day) : null;
   }
-  return now.getTime();
+  return null;
 }
 
 export function isValidStaleThreshold(v: unknown): v is number {
@@ -92,14 +101,16 @@ export function isValidStaleThreshold(v: unknown): v is number {
 
 /** 按 #387 时段表和实时 stale_threshold_s 判断单项行情是否过期。 */
 export function isQuoteStale(t: unknown, options: QuoteFreshnessOptions = {}): boolean {
-  const quoteAt = quoteTime(t);
-  if (quoteAt === null) return false;
+  if (typeof t !== 'string' || quoteTime(t) === null) return false;
   const now = options.now === undefined ? new Date() : new Date(options.now);
   if (!Number.isFinite(now.getTime())) return false;
   const threshold = options.staleThresholdS;
   if (!isValidStaleThreshold(threshold)) return true;
-  const reference = referenceTime(now, options.session, options.tradeDate) ?? now.getTime();
-  return Number.isFinite(reference) && reference - quoteAt > threshold * 1000;
+  const reference = referenceTime(now, options.session, options.tradeDate);
+  if (reference !== null && !Number.isFinite(reference)) return false;
+  const clock = reference !== null ? new Date(reference).toISOString()
+    : typeof options.now === 'string' ? options.now : now.toISOString();
+  return compareNotificationTime(clock, t, threshold * 1000) > 0;
 }
 
 /** 缓存内记录前端计龄产生的过期标记，服务端状态和缺口随原对象保留。 */

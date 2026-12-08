@@ -1,6 +1,6 @@
 /** T-F14 通知中心 + SSE /stream（契约 §7.8、§8、§5.1）。示例数据，不发外网请求。 */
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { QueryClient } from '@tanstack/react-query';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { AppProviders } from '../app/AppProviders';
@@ -9,17 +9,18 @@ import { routes } from '../app/routes';
 import { streamConfig } from '../app/streamContext';
 import { applyStreamEvent, parseStreamMessage } from '../app/streamEvents';
 import { ENUMS } from '../api/enums';
+import { qk, useTerminal } from '../api/queries';
 import type { Notification, NotificationTarget, Paged, TerminalResponse, TerminalRow } from '../api/types';
 import { startEventStream, type StreamState } from '../lib/eventStream';
 import { notificationRoute } from '../lib/notificationTarget';
 import { SseParser, type SseMessage } from '../lib/sseParser';
-import { NOTIFICATIONS, STRATEGIES, TERMINAL_ROWS, uid } from '../mocks/fixtures';
+import { NOTIFICATIONS, STRATEGIES, TERMINAL_ROWS, suggestionOf, uid } from '../mocks/fixtures';
 import { markNotificationRead, findNotification } from '../mocks/notificationStore';
 import { server } from '../mocks/server';
 import { dropStreamConnections, pushStreamEvent, streamConnectionCount, streamRequests } from '../mocks/streamHandlers';
 import { apiFetch } from '../test/apiFetch';
 import { preloadRoutes } from '../test/preloadRoutes';
-import { advance, fakeClock } from '../test/timing';
+import { advance, fakeClock, waitForQueryCommit } from '../test/timing';
 
 beforeAll(() => preloadRoutes(routes), 30_000);
 
@@ -361,43 +362,80 @@ describe('SSE 事件写入查询缓存', () => {
   it('quote 就地更新终端行情；notification 让通知相关查询失效', () => {
     const qc = new QueryClient();
     const row = TERMINAL_ROWS.find((r) => r.quote)!;
+    const detail = suggestionOf(row.security_code)!;
+    expect(row.suggestion?.id).toBe(detail.id);
+    qc.setQueryData(['suggestion', detail.id], detail);
     const term = { rows: TERMINAL_ROWS } as unknown as TerminalResponse;
     qc.setQueryData(['terminal', 'all'], term);
     applyStreamEvent(qc, { id: '1', type: 'quote', data: { items: [{ security_code: row.security_code, name: row.name, price: '9.99', change_pct: '1.23', amount: '100', t: '2026-11-02T10:41:00+08:00' }], data_as_of: '2026-11-02T10:41:00+08:00' } });
     const after = qc.getQueryData<TerminalResponse>(['terminal', 'all'])!;
     expect(after.rows.find((r) => r.security_code === row.security_code)!.quote!.price).toBe('9.99');
-    expect(after.rows.find((r) => r.security_code === row.security_code)!.data_as_of).toBe('2026-11-02T10:41:00+08:00');
+    // A3：同码建议的截至早于本次 10:41 的报价。
+    expect(after.rows.find((r) => r.security_code === row.security_code)!.data_as_of).toBe(detail.data_as_of);
     qc.setQueryData(['notifications', 'unread-count'], { count: 1 });
     applyStreamEvent(qc, { id: '2', type: 'notification', data: sampleNotification(980) });
     expect(qc.getQueryState(['notifications', 'unread-count'])!.isInvalidated).toBe(true);
   });
 
   it.each([
-    { source: '服务端 stale', status: 'stale', aged: false, expected: 'stale' },
-    { source: '前端计龄 stale', status: 'stale', aged: true, expected: 'fresh' },
-    { source: '不可用', status: 'unavailable', aged: false, expected: 'unavailable' },
-  ])('次日首笔同步行情与 data_as_of，但保留 $source 的服务端判断', ({ status, aged, expected }) => {
-    const qc = new QueryClient();
-    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-02T09:30:24+08:00') });
+    { source: '原 200 证明服务端计龄 stale', status: 'stale', baseline: 'morning', aged: false, expected: 'fresh' },
+    { source: '盘前原 200 的昨价 stale', status: 'stale', baseline: 'pre_open', aged: false, expected: 'stale' },
+    { source: '前端计龄 stale', status: 'stale', baseline: null, aged: true, expected: 'fresh' },
+    { source: '不可用', status: 'unavailable', baseline: null, aged: false, expected: 'unavailable' },
+  ] as const)('开盘报价同步行情与 data_as_of，按 $source 重算行情状态', async ({ status, baseline, aged, expected }) => {
+    const qc = makeQueryClient(true);
+    const key = qk.terminal('all');
+    const observedAt = '2026-12-02T09:30:24+08:00';
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(observedAt) });
     const previous = '2026-12-01T15:00:00+08:00';
     const first = '2026-12-02T09:30:23+08:00';
-    const original = TERMINAL_ROWS.find((r) => r.quote)!;
-    const row = {
-      ...original, data_status: status, data_as_of: previous,
+    const suggestion: NonNullable<TerminalRow['suggestion']> = {
+      id: uid(981), created_at: '2026-12-01T14:58:00+08:00', status: 'active', consensus: 'single',
+      actions: [], executability_status: 'executable', divergent_dimensions: [], top_score: null,
+    };
+    const detail = { id: suggestion.id, security_code: '999991.SH', data_as_of: '2026-12-01T14:59:00+08:00' };
+    const row: TerminalRow & { quoteStaleByAge?: true } = {
+      security_code: detail.security_code, name: '虚构证券甲', security_type: 'stock',
+      in_watchlist: true, focus: true, holding: null, suggestion, active_reason_count: 0, max_risk_level: null,
+      quote: { price: '10.00', change_pct: '0.00', amount: '100', t: baseline === 'morning' ? '2026-12-02T09:30:01+08:00' : previous },
+      data_status: status, data_as_of: baseline ? detail.data_as_of : previous,
       ...(aged ? { quoteStaleByAge: true } : {}),
-    } as TerminalRow;
-    qc.setQueryData(['terminal', 'all'], {
-      server_time: '2026-12-02T09:29:51+08:00', trade_date: '2026-12-02', session: 'pre_open',
-      stale_threshold_s: 60, rows: [row],
-    } as TerminalResponse);
-    applyStreamEvent(qc, { type: 'heartbeat', id: null, data: { at: '2026-12-02T09:30:24+08:00' } });
-    applyStreamEvent(qc, { type: 'quote', id: null, data: {
-      data_as_of: first,
-      items: [{ security_code: row.security_code, name: row.name, t: first, price: '10.20', change_pct: '2.0', amount: '1200' }],
-    } });
-    const updated = qc.getQueryData<TerminalResponse>(['terminal', 'all'])!.rows[0];
-    expect(updated.quote?.t).toBe(first);
-    expect(updated.data_as_of).toBe(first);
-    expect(updated.data_status).toBe(expected);
+    };
+    const snapshot: TerminalResponse = {
+      server_time: baseline === 'morning' ? '2026-12-02T09:30:21+08:00' : '2026-12-02T09:29:51+08:00',
+      trade_date: '2026-12-02', session: baseline ?? 'pre_open',
+      stale_threshold_s: 15, account_id: null, account: null, gaps: [], rows: [row], truncated: false, unread_notifications: 0,
+    };
+    let view: ReturnType<typeof renderHook> | undefined;
+    try {
+      if (baseline) {
+        server.use(http.get(`${API}/terminal`, () => HttpResponse.json(snapshot)));
+        view = renderHook(() => useTerminal('all'), {
+          wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+        });
+        await waitForQueryCommit(qc, key);
+        expect(qc.getQueryData(key)).toEqual(snapshot);
+      } else {
+        qc.setQueryData(qk.suggestion(detail.id), detail);
+        qc.setQueryData(key, snapshot);
+      }
+      expect(qc.getQueryData<TerminalResponse>(key)!.rows[0].suggestion?.id).toBe(detail.id);
+      act(() => {
+        applyStreamEvent(qc, { type: 'heartbeat', id: null, data: { at: observedAt } });
+        applyStreamEvent(qc, { type: 'quote', id: null, data: {
+          data_as_of: first,
+          items: [{ security_code: row.security_code, name: row.name, t: first, price: '10.20', change_pct: '2.0', amount: '1200' }],
+        } });
+      });
+      const updated = qc.getQueryData<TerminalResponse>(key)!.rows[0];
+      expect(updated.quote?.t).toBe(first);
+      expect(updated.quote?.price).toBe('10.20');
+      // A3：此行仍含原建议，行截至取较早的建议时点。
+      expect(updated.data_as_of).toBe(detail.data_as_of);
+      expect(updated.data_status).toBe(expected);
+    } finally {
+      view?.unmount();
+      qc.clear();
+    }
   });
 });

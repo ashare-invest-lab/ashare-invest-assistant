@@ -231,7 +231,7 @@ it.each([
 });
 
 it.each([
-  ['坏串', t, { closing_snapshot_at: '坏时点' }, '11-02'],
+  ['合法但较早的证据', t, { closing_snapshot_at: '2026-11-02T14:59:59+08:00' }, '11-02'],
   ['东八区报价、UTC 证据', t, { closing_snapshot_at: utc }, '11-02'],
   ['UTC 报价、东八区证据', utc, { closing_snapshot_at: t }, '11-02'],
   ['K5 无证据键', '2026-10-30T15:00:00+08:00', {}, '10-30'],

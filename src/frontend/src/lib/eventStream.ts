@@ -1,10 +1,11 @@
 /** T-A31 / §8：同源fetch SSE；3秒起指数退避、抖动、稳定60秒归零，45秒无字节中断。 */
 import { buildUrl, fetchUrl } from '../api/client';
+import { isResumeId, isStreamReset } from '../api/streamTypes';
 import { SseParser, type SseMessage } from './sseParser';
 export type StreamState = 'connecting' | 'open' | 'retrying' | 'closed';
 export interface EventStreamOptions {
   path?: string;
-  onMessage: (m: SseMessage) => void;
+  onMessage: (m: SseMessage) => unknown;
   onState?: (s: StreamState) => void;
   onOpen?: (info: { reconnect: boolean; lastEventId: string | null }) => void;
   onPolling?: (enabled: boolean) => void;
@@ -43,20 +44,20 @@ export function startEventStream(opts: EventStreamOptions): EventStreamHandle {
     if (stopped) return; setState(everOpened ? 'retrying' : 'connecting'); ctrl = new AbortController(); let stable = false;
     const headers: Record<string, string> = { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' }; if (lastId) headers['Last-Event-ID'] = lastId;
     const parser = new SseParser((m) => {
-      if (m.event === 'reset') {
+      if (stopped || (m.id !== null && !isResumeId(m.id))) {
+        parser.lastEventId = null;
+        return;
+      }
+      const accepted = opts.onMessage(m) !== false;
+      if (accepted && m.event === 'reset') {
         try {
-          const data: unknown = JSON.parse(m.data);
-          if (data && typeof data === 'object') {
-            const reset = data as Record<string, unknown>;
-            if ((reset.reason === 'expired' || reset.reason === 'unknown') && (reset.latest_event_id === null || typeof reset.latest_event_id === 'string' && /^\d+$/.test(reset.latest_event_id))) {
-              // 按reset清空续传缓存；不把尚未收到的latest当作已消费事件，下一条业务帧正常推进。
-              lastId = null; parser.lastEventId = null;
-            }
-          }
-        } catch { /* 畸形reset不改变续传点，交消息边界校验丢弃。 */ }
-      } else if (m.id !== null) lastId = m.id || null;
-      opts.onMessage(m);
-    }); parser.lastEventId = lastId;
+          if (isStreamReset(JSON.parse(m.data))) lastId = null;
+        } catch { /* 畸形 reset 保留续传游标。 */ }
+      } else if (accepted && m.event !== 'heartbeat' && isResumeId(m.id)
+        && (lastId === null || BigInt(m.id) > BigInt(lastId))) lastId = m.id;
+      // 续传头由 lastId 保存。下一无号业务帧不能借用前帧的更正资格。
+      parser.lastEventId = null;
+    });
     try {
       armIdle();
       const res = await (opts.fetchImpl ?? fetch)(url, { headers, credentials: 'same-origin', cache: 'no-store', signal: ctrl.signal });
@@ -69,7 +70,7 @@ export function startEventStream(opts: EventStreamOptions): EventStreamHandle {
       opts.onOpen?.({ reconnect, lastEventId: lastId });
       const reader = res.body.getReader(); const dec = new TextDecoder();
       for (;;) {
-        const { done, value } = await reader.read(); if (done) break;
+        const { done, value } = await reader.read(); if (done || stopped) break;
         armIdle(); parser.push(dec.decode(value, { stream: true })); if (parser.retry !== null) serverRetry = parser.retry;
       }
     } catch { /* 建流/传输失败交由统一退避；不记录消息或凭据。 */ }

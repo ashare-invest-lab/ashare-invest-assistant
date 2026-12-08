@@ -15,7 +15,7 @@ const read = (client: QueryClient) => client.getQueryData<QuoteItem | null>(key)
 const marked = (client: QueryClient, security = code) =>
   closeEvidenceCleared(client, client.getQueryCache().find({ queryKey: mk.quote(security), exact: true }));
 
-async function open(client = new QueryClient(), security = code) {
+async function open(client = new QueryClient({ defaultOptions: { queries: { retry: false } } }), security = code) {
   const view = renderHook(({ stock }) => useQuote(stock), {
     initialProps: { stock: security },
     wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
@@ -42,14 +42,8 @@ async function refetch(client: QueryClient, beforeCommit?: (candidate: QuoteItem
 beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: Date.parse(clock) }));
 
 it.each([
-  ['不可解析时点', { t: '无效' }, { t: '无效' }, false],
-  ['秒越界', { t: '2026-11-02T15:00:61+08:00' }, { t: '2026-11-02T15:00:61+08:00' }, false],
-  ['日期自动进位', { t: '2026-11-31T15:00:00+08:00' }, { t: '2026-12-01T15:00:00+08:00' }, false],
-  ['空价', { price: '' }, { price: '' }, false],
   ['null 价', { price: null }, { price: null }, false],
-  ['畸形异写', { price: '1e1' }, { price: '10' }, false],
-  ['同字面畸形重放', { price: '1e1' }, { price: '1e1' }, true],
-  ['幅额缺键与 null', { change_pct: undefined, amount: undefined }, { change_pct: null, amount: null }, true],
+  ['幅额显式 null', { change_pct: null, amount: null }, { change_pct: null, amount: null }, true],
   ['Z 与 +08:00 等值', { t: utc }, { t }, true],
   ['Z 与 +08:00 真异价', { t }, { t: utc, price: '11' }, false],
 ] as const)('F5 真实 304 整组择侧：%s', async (_label, httpPatch, cachedPatch, useHttp) => {
@@ -64,6 +58,34 @@ it.each([
   await refetch(client);
   expect(api.requests).toEqual([{ validator: null, status: 200 }, { validator: '"f5-1"', status: 304 }]);
   expect(read(client)).toStrictEqual(useHttp ? wire : cached);
+});
+
+it.each([
+  ['不可解析时点', { t: '无效' }],
+  ['秒越界', { t: '2026-11-02T15:00:61+08:00' }],
+  ['日期自动进位', { t: '2026-11-31T15:00:00+08:00' }],
+  ['空价', { price: '' }],
+  ['畸形异写', { price: '1e1' }],
+  ['同字面畸形重放', { price: '1e1' }],
+  ['幅额缺键', { change_pct: undefined, amount: undefined }],
+] as const)('F5 畸形 HTTP 实体不得参与 304 仲裁：%s', async (label, patch) => {
+  const api = serveQuotes([evidenced]);
+  const { client } = await open();
+  expect(read(client)).toStrictEqual(evidenced);
+  const bad = { ...quote, ...patch };
+  api.publish([{ ...bad, closing_snapshot_at: bad.t }]);
+  const attempts = label === '同字面畸形重放' ? 2 : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await expect(refetch(client)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(read(client)).toStrictEqual(evidenced);
+  }
+  api.publish([quote]);
+  await refetch(client);
+  expect(read(client)).toStrictEqual(quote);
+  expect(api.requests).toEqual([
+    { validator: null, status: 200 }, { validator: '"f5-1"', status: 200 },
+    ...Array.from({ length: attempts }, () => ({ validator: null, status: 200 })),
+  ]);
 });
 
 it.each([200, 304])('F5 比较后、最终提交前同刻 SSE 与 %i 竞态', async status => {
@@ -119,7 +141,7 @@ it.each(['no_source', 'not_yet_published'] as const)('F5 304-2 %s 空态保留 S
 });
 
 it.each([
-  ['同码', [quote], quote], ['空集合', [], null], ['缺码', [{ ...quote, security_code: other }], null],
+  ['同码', [quote], quote], ['空集合', [], null],
 ] as const)('F5 304-5 无查询缓存首填：%s，缓存和订阅只收到胜方，记录裸读取的预选值', async (_label, items, expected) => {
   const api = serveQuotes([...items]);
   const first = await open();
@@ -143,6 +165,32 @@ it.each([
   unsub();
 });
 
+it('F5 304-5 无查询缓存首填：只有别码时错误，订阅及裸读取都收不到报价', async () => {
+  const api = serveQuotes([{ ...quote, security_code: other }]);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const observed: unknown[] = [];
+  const unsubscribe = client.getQueryCache().subscribe(event => {
+    if (event.type === 'updated' && event.action.type === 'success') observed.push(event.query.state.data);
+  });
+  try {
+    frame(client);
+    expect(client.getQueryState(key)).toBeUndefined();
+    const view = renderHook(() => useQuote(code), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await waitFor(() => expect(view.result.current.error).toMatchObject({ code: 'INVALID_RESPONSE' }));
+    expect(view.result.current.data).toBeUndefined();
+    expect(read(client)).toBeUndefined();
+    const query = client.getQueryCache().find<QuoteItem | null>({ queryKey: key })!;
+    await expect(client.fetchQuery({ ...query.options, queryKey: key, staleTime: 0 }))
+      .rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    expect(observed).toEqual([]);
+    expect(api.requests).toEqual([{ validator: null, status: 200 }, { validator: null, status: 200 }]);
+  } finally {
+    unsubscribe();
+  }
+});
+
 it('F5 304-5 最终提交前整项已清为 null，后续 SSE 与 304 保持 null', async () => {
   serveQuotes([evidenced]);
   const { client } = await open();
@@ -156,7 +204,7 @@ it('F5 304-5 最终提交前整项已清为 null，后续 SSE 与 304 保持 nul
 });
 
 it('F5 清证及 304 候选隔离证券、客户端，提交后只按普通写入处理', async () => {
-  serveQuotes([evidenced, { ...evidenced, security_code: other }]);
+  serveQuotes([evidenced], [{ ...evidenced, security_code: other }]);
   const { client } = await open();
   await open(client, other);
   const second = await open();
@@ -185,7 +233,7 @@ it('F5 清证及 304 候选隔离证券、客户端，提交后只按普通写�
 });
 
 it.each(['取消', '切码再切回', '换号', '登出'] as const)('F5 304-4 %s 后交付旧请求，保留当前会话与报价', async scenario => {
-  const api = serveQuotes([evidenced, { ...quote, security_code: other }]);
+  const api = serveQuotes([evidenced], [{ ...quote, security_code: other }]);
   const view = await open();
   const { client } = view;
   act(() => { frame(client); });
@@ -293,24 +341,20 @@ it('F5 实际心跳计龄延续清证，销毁查询后同码首填从新实体�
   expect(marked(client)).toBe(false);
 });
 
-it.each([
-  ['空集合', []], ['只有别码', [{ ...quote, security_code: other }]],
-] as const)('F5 fix1 缺码 304（%s）保留提交窗口内写入的同码整项，新 200 可清空', async (_label, items) => {
-  const api = serveQuotes([...items]);
+it('F5 fix1 空集合 304 保留提交窗口内写入的同码整项，新 200 可清空', async () => {
+  const api = serveQuotes([]);
   const { client } = await open();
   expect(read(client)).toBeNull();
   await refetch(client, () => { client.setQueryData(key, evidenced); });
   expect(api.requests.at(-1)).toEqual({ validator: '"f5-1"', status: 304 });
   expect(read(client)).toStrictEqual(evidenced);
-  api.publish([...items]);
+  api.publish([]);
   await refetch(client);
   expect(api.requests.at(-1)?.status).toBe(200);
   expect(read(client)).toBeNull();
 });
 
-it.each([
-  ['空集合', []], ['只有别码', [{ ...quote, security_code: other }]],
-] as const)('F5 fix3 无证基线收到 SSE 后，缺码 304（%s）清六字段并保留许可缺口', async (_label, items) => {
+it('F5 fix3 无证基线收到 SSE 后，空集合 304 清六字段并保留许可缺口', async () => {
   const baseline = empty('data_licence_unavailable');
   const api = serveQuotes([baseline]);
   const first = await open();
@@ -318,7 +362,7 @@ it.each([
   act(() => { frame(first.client); });
   expect(read(first.client)).toMatchObject({ price: '11.00', t, data_as_of: t, gaps: baseline.gaps });
 
-  api.publish([...items]);
+  api.publish([]);
   const second = await open();
   expect(read(second.client)).toBeNull();
   await refetch(first.client);
@@ -330,6 +374,45 @@ it.each([
     data_status: baseline.data_status, gaps: baseline.gaps,
   });
   await waitFor(() => expect(first.result.current.data).toStrictEqual(read(first.client)));
+});
+
+it('F5 fix1 只有别码的 200 不触发报价提交，后续合法空集合 200 可清空', async () => {
+  const api = serveQuotes([evidenced]);
+  const { client } = await open();
+  const beforeCommit = vi.fn();
+  api.publish([{ ...quote, security_code: other }]);
+  await expect(refetch(client, beforeCommit)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+  expect(beforeCommit).not.toHaveBeenCalled();
+  expect(read(client)).toStrictEqual(evidenced);
+
+  api.publish([]);
+  await refetch(client);
+  expect(api.requests).toEqual([
+    { validator: null, status: 200 }, { validator: '"f5-1"', status: 200 }, { validator: null, status: 200 },
+  ]);
+  expect(read(client)).toBeNull();
+});
+
+it('F5 fix3 无证基线收到 SSE 后，只有别码的 200 保留旧整项及许可缺口', async () => {
+  const baseline = empty('data_licence_unavailable');
+  const api = serveQuotes([baseline]);
+  const first = await open();
+  expect(first.result.current.data).toStrictEqual(baseline);
+  act(() => { frame(first.client); });
+  const streamed = read(first.client);
+  expect(streamed).toMatchObject({ price: '11.00', t, data_as_of: t, gaps: baseline.gaps });
+
+  api.publish([{ ...quote, security_code: other }]);
+  await expect(refetch(first.client)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+  expect(read(first.client)).toBe(streamed);
+
+  api.publish([baseline]);
+  await refetch(first.client);
+  expect(api.requests).toEqual([
+    { validator: null, status: 200 }, { validator: '"f5-1"', status: 200 }, { validator: null, status: 200 },
+  ]);
+  expect(read(first.client)).toStrictEqual(baseline);
+  await waitFor(() => expect(first.result.current.data).toStrictEqual(baseline));
 });
 
 it('F5 fix1 另一客户端取得空集合 200 后，甲的缺码 304 保留 SSE 价和缺口', async () => {

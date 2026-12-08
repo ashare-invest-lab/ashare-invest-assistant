@@ -5,6 +5,10 @@ import { quoteTime } from './quoteDisplay';
 type SessionCheck = { at: number; requested: boolean };
 const schedules = new WeakMap<QueryClient, Map<TerminalScope, SessionCheck>>();
 
+export function clearTerminalSessionChecks(client: QueryClient) {
+  schedules.delete(client);
+}
+
 /** The server calendar supplies the deadline. Keep it separate from quote timestamps. */
 export function recordTerminalSessionCheck(client: QueryClient, scope: TerminalScope, value: string | null) {
   const at = quoteTime(value);

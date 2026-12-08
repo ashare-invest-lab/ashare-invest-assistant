@@ -5,8 +5,10 @@ import { createElement, type PropsWithChildren } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { advanceQuoteObservation, quoteFreshnessAt } from '../lib/quoteDisplay';
 import { server } from '../mocks/server';
+import { TERMINAL_ROWS } from '../mocks/fixtures';
 import { StockPage } from '../pages/stock/StockPage';
 import { actOnQueryUpdate, waitForQueryCommit } from '../test/timing';
+import { apiGet } from './client';
 import { useQuote } from './marketQueries';
 import type { SecurityProfile } from './marketTypes';
 import { useTerminal, useToday } from './queries';
@@ -19,7 +21,7 @@ vi.mock('../pages/stock/StockTabs', () => ({
 vi.mock('../features/research/AddToResearch', () => ({ AddToResearch: () => null }));
 vi.mock('../features/watchlist/WatchlistToggle', () => ({ WatchlistToggle: () => null }));
 
-// 全部为合成响应。观察时点只用于固定测试时钟，不约定客户端未来容差。
+// 全部为合成响应。以固定浏览器接收钟校验 HTTP 行情时点。
 const arrayCode = '999991.SH';
 const timeCode = '999992.SH';
 const emptyCode = '999993.SH';
@@ -166,7 +168,7 @@ describe('GET /quotes HTTP', () => {
     expect(session.data()).toEqual(next);
   });
 
-  it.fails.each(['price', 'change_pct', 'amount', 'volume'].flatMap(field =>
+  it.each(['price', 'change_pct', 'amount', 'volume'].flatMap(field =>
     badDecimals.map(([kind, value]) => ({ field, kind, value })),
   ))('拒收 $field 的非法十进制（$kind），保留旧报价', async ({ field, value }) => {
     const session = await openQuote();
@@ -183,7 +185,7 @@ describe('GET /quotes HTTP', () => {
     expect(session.data()).toEqual(next);
   });
 
-  it.fails.each(['t', 'data_as_of'].flatMap(field =>
+  it.each(['t', 'data_as_of'].flatMap(field =>
     badTimes.map(([kind, value]) => ({ field, kind, value })),
   ))('拒收 $field 的非法时点（$kind），另一字段合法', async ({ field, value }) => {
     const session = await openQuote(quote(timeCode));
@@ -205,7 +207,7 @@ describe('GET /quotes HTTP', () => {
     expect(session.data()).toBe(previous);
   });
 
-  it.fails('同毫秒早一微秒的 HTTP 报价不覆盖较新报价', async () => {
+  it('同毫秒早一微秒的 HTTP 报价不覆盖较新报价', async () => {
     const session = await openQuote(quote(timeCode, equalTimes[0]));
     const previous = session.data();
     await session.deliver({ body: { items: [quote(timeCode, earlierMicrosecond, '11.20')] } });
@@ -232,7 +234,7 @@ describe('GET /quotes HTTP', () => {
 
   const mixed = quote(arrayCode, newAt, '11.20');
   const badTarget = { ...mixed, price: '' };
-  it.fails.each([
+  it.each([
     ['null 项在前', [null, mixed]],
     ['畸形同码项在前', [badTarget, mixed]],
   ] as const)('%s，仍提交唯一可信同码项', async (_label, items) => {
@@ -249,7 +251,7 @@ describe('GET /quotes HTTP', () => {
     expect(session.data()).toEqual(mixed);
   });
 
-  it.fails.each([
+  it.each([
     ['重复可信同码', [mixed, { ...mixed, price: '12.20' }]],
     ['只有错码', [quote(timeCode, newAt)]],
     ['坏同码和合法错码', [badTarget, quote(timeCode, newAt)]],
@@ -267,14 +269,14 @@ describe('GET /quotes HTTP', () => {
     expectRejected(session, previous);
   });
 
-  it.fails('坏项重读保留已有合法空项并进入错误态', async () => {
+  it('坏项重读保留已有合法空项并进入错误态', async () => {
     const session = await openQuote(unavailable());
     const previous = session.data();
     await session.deliver({ body: { items: [{ ...quote(emptyCode, newAt), t: null }] } });
     expectRejected(session, previous);
   });
 
-  it.fails('首次只有坏目标项时进入查询错误态，随后合法响应恢复', async () => {
+  it('首次只有坏目标项时进入查询错误态，随后合法响应恢复', async () => {
     const session = await open('quotes', { body: { items: [badTarget] } });
     const rejected = { status: session.state()?.status, data: session.data() };
     await session.deliver({ body: { items: [mixed] } });
@@ -293,7 +295,7 @@ describe('GET /quotes HTTP', () => {
     expectRejected(session, previous);
   });
 
-  it.fails.each([
+  it.each([
     ['畸形整包', { items: {} }],
     ['只有坏项', { items: [badTarget] }],
     ['部分接收', { items: [mixed, badTarget] }],
@@ -387,7 +389,7 @@ describe.each(['terminal', 'today'] as const)('GET /%s HTTP', endpoint => {
     expect(session.data()).toEqual(next);
   });
 
-  it.fails.each(['price', 'change_pct', 'amount'].flatMap(field =>
+  it.each(['price', 'change_pct', 'amount'].flatMap(field =>
     badDecimals.map(([kind, value]) => ({ field, kind, value })),
   ))('拒收 quote.$field 的非法十进制（$kind），保留整份旧快照和观察钟', async ({ field, value }) => {
     const good = row(newAt, rowCode, '11.20');
@@ -396,7 +398,7 @@ describe.each(['terminal', 'today'] as const)('GET /%s HTTP', endpoint => {
     await expectWholeSnapshotRejected(endpoint, withRows(endpoint, next, [good, bad]));
   });
 
-  it.fails.each(['顶层 data_as_of', '行级 data_as_of', 'quote.t'].flatMap(field =>
+  it.each(['顶层 data_as_of', '行级 data_as_of', 'quote.t'].flatMap(field =>
     badTimes.map(([kind, value]) => ({ field, kind, value })),
   ))('拒收 $field 的非法时点（$kind），保留整份旧快照和观察钟', async ({ field, value }) => {
     const good = row(newAt, rowCode, '11.20');
@@ -409,14 +411,14 @@ describe.each(['terminal', 'today'] as const)('GET /%s HTTP', endpoint => {
     await expectWholeSnapshotRejected(endpoint, bad);
   });
 
-  it.fails('仅建议行的 data_as_of 畸形也拒收整份快照', async () => {
+  it('仅建议行的 data_as_of 畸形也拒收整份快照', async () => {
     const good = row(newAt, rowCode, '11.20');
     const advice = suggestionRow(newAt);
     const next = snapshot(endpoint, [good, advice], newAt, true);
     await expectWholeSnapshotRejected(endpoint, withRows(endpoint, next, [good, { ...advice, data_as_of: '' }]));
   });
 
-  it.fails.each(['closing_snapshot_at', 'formal_close_at'])('拒收畸形收盘证据 %s，保留整份旧快照和观察钟', async field => {
+  it.each(['closing_snapshot_at', 'formal_close_at'])('拒收畸形收盘证据 %s，保留整份旧快照和观察钟', async field => {
     const good = row(newAt, rowCode, '11.20');
     const bad = { ...good, quote: { ...good.quote, [field]: day + 'T02:04:05.1234567+08:00' } };
     await expectWholeSnapshotRejected(endpoint, withRows(endpoint, snapshot(endpoint, [good], newAt, true), [bad]));
@@ -439,12 +441,12 @@ describe.each(['terminal', 'today'] as const)('GET /%s HTTP', endpoint => {
     expect(session.data()).toEqual(next);
   });
 
-  it.fails('顶层取较晚行且比最早行大一微秒时拒收整份', async () => {
+  it('顶层取较晚行且比最早行大一微秒时拒收整份', async () => {
     await expectWholeSnapshotRejected(endpoint,
       snapshot(endpoint, [row(equalTimes[0]), suggestionRow(earlierMicrosecond)], equalTimes[0], true));
   });
 
-  it.fails('畸形聚合 200 的原体不登记 ETag，并使旧条件实体失效', async () => {
+  it('畸形聚合 200 的原体不登记 ETag，并使旧条件实体失效', async () => {
     const first = snapshot(endpoint, [row(oldAt)], oldAt);
     const session = await open(endpoint, { body: first, etag: 'W/"valid"' });
     expect(session.data()).toEqual(first);
@@ -526,12 +528,196 @@ describe('个股页 HTTP 报价的北京时间归日', () => {
     await expectShanghaiPreviousClose(equalTimes[2], source);
   });
 
-  it.fails.each([
+  it.each([
     { offset: 'Z', at: equalTimes[0], source: 'd' },
     { offset: '+00:00', at: equalTimes[1], source: 'd' },
     { offset: 'Z', at: equalTimes[0], source: '1m' },
     { offset: '+00:00', at: equalTimes[1], source: '1m' },
   ] as const)('$offset 报价匹配次一北京日的 $source 昨收', async ({ at, source }) => {
     await expectShanghaiPreviousClose(at, source);
+  });
+});
+
+function responseGate() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+describe('HTTP 回归反例 1–6', () => {
+  describe.each(['terminal', 'today'] as const)('/%s 聚合行', endpoint => {
+    it('反例 1 有价但行截至为空时拒收整份；空行和仅建议行仍照收', async () => {
+      const bad = { ...row(newAt, rowCode, '11.20'), data_as_of: null };
+      await expectWholeSnapshotRejected(endpoint, snapshot(endpoint, [bad], null, true));
+
+      const session = await openAggregate(endpoint);
+      const empty = noQuoteRow();
+      const advice = suggestionRow(newAt);
+      for (const next of [snapshot(endpoint, [empty], null), snapshot(endpoint, [empty, advice], newAt)]) {
+        await session.deliver({ body: next });
+        expect(session.state()?.status).toBe('success');
+        expect(session.data()).toEqual(next);
+      }
+    });
+
+    it.each(['聚合行', '行内 quote'] as const)('反例 2 拒收%s的内部计龄标记，保留服务端 stale', async field => {
+      const stale = { ...row(newAt), data_status: 'stale' } as const;
+      const initial = snapshot(endpoint, [stale], newAt);
+      const session = await open(endpoint, { body: initial });
+      expect(session.state()?.status).toBe('success');
+      expect(session.data()).toEqual(initial);
+
+      const tagged = field === '聚合行' ? { ...stale, quoteStaleByAge: true }
+        : { ...stale, quote: { ...stale.quote!, quoteStaleByAge: true } };
+      const previous = session.data();
+      await session.deliver({ body: snapshot(endpoint, [tagged], newAt, true) });
+      expectRejected(session, previous);
+    });
+  });
+
+  it('反例 2 拒收个股项的内部计龄标记，保留服务端 stale', async () => {
+    const stale = { ...quote(arrayCode, newAt), data_status: 'stale' } as const;
+    const session = await openQuote(stale);
+    const previous = session.data();
+    await session.deliver({ body: { items: [{ ...stale, quoteStaleByAge: true }] } });
+    expectRejected(session, previous);
+  });
+
+  it.each(['A 先到', 'B 先到'] as const)('反例 3 %s时，较早请求的畸形 200 不破坏较新请求的 304', async first => {
+    const valid = quote();
+    const tag = 'W/"shared"';
+    const a = await openQuote(valid, tag);
+    const b = newClient();
+    const key = ['quotes', arrayCode];
+    const gateA = responseGate();
+    const gateB = responseGate();
+    const conditionalHeaders: (string | null)[] = [];
+    server.use(http.get('/api/v1/quotes', async ({ request }) => {
+      conditionalHeaders.push(request.headers.get('If-None-Match'));
+      if (conditionalHeaders.length === 1) {
+        await gateA.promise;
+        return HttpResponse.json({ items: [{}] }, { headers: { ETag: 'W/"bad"' } });
+      }
+      await gateB.promise;
+      return new HttpResponse(null, { status: 304 });
+    }));
+
+    try {
+      const pendingA = a.client.refetchQueries({ queryKey: key, exact: true });
+      await waitFor(() => expect(conditionalHeaders).toEqual([tag]));
+      renderHook(() => useQuote(arrayCode), { wrapper: provider(b) });
+      await waitFor(() => expect(conditionalHeaders).toEqual([tag, tag]));
+      const finishA = async () => {
+        gateA.release();
+        await actOnQueryUpdate(() => pendingA);
+        expect(a.state()?.error).toMatchObject({ code: 'INVALID_RESPONSE' });
+        expect(a.data()).toEqual(valid);
+      };
+      const finishB = async () => {
+        gateB.release();
+        await waitFor(() => expect(b.getQueryState(key)?.status).toBe('success'));
+        expect(b.getQueryData(key)).toEqual(valid);
+      };
+      if (first === 'A 先到') {
+        await finishA();
+        await finishB();
+      } else {
+        await finishB();
+        await finishA();
+      }
+      await actOnQueryUpdate(() => b.refetchQueries({ queryKey: key, exact: true, type: 'active' }));
+      expect(conditionalHeaders).toEqual([tag, tag, tag]);
+      expect(b.getQueryState(key)?.status).toBe('success');
+      expect(b.getQueryData(key)).toEqual(valid);
+    } finally {
+      gateA.release();
+      gateB.release();
+    }
+  });
+
+  it('反例 3 当前持有者收到畸形体会清掉自己的旧条件实体', async () => {
+    const session = await openQuote(quote(), 'W/"old"');
+    const previous = session.data();
+    await session.deliver({ body: { items: [{}] }, etag: 'W/"bad"' });
+    expectRejected(session, previous);
+    const valid = quote(arrayCode, newAt);
+    await session.deliver({ body: { items: [valid] } });
+    expect(session.requests.map(request => request.etag)).toEqual([null, 'W/"old"', null]);
+    expect(session.data()).toEqual(valid);
+  });
+
+  it.each(['目标在前', '别码在前'] as const)('反例 4 %s时，个股部分接收展示目标，旧 ETag 失效', async order => {
+    const session = await openQuote(quote(), 'W/"old"');
+    const target = quote(arrayCode, newAt, '11.20');
+    const other = quote(timeCode, newAt, '12.20');
+    const items = order === '目标在前' ? [target, other] : [other, target];
+    await session.deliver({ body: { items }, etag: 'W/"mixed"' });
+    expect(session.state()?.status).toBe('success');
+    expect(session.data()).toEqual(target);
+    await session.deliver({ body: { items: [target] } });
+    expect(session.requests.map(request => request.etag)).toEqual([null, 'W/"old"', null]);
+  });
+
+  it('反例 4 /today 冲突 rows 在登记前拒收且保留旧快照和观察钟', async () => {
+    const first = snapshot('today', [row(oldAt)], oldAt);
+    const session = await open('today', { body: first, etag: 'W/"old"' });
+    expect(session.data()).toEqual(first);
+    const previous = session.data();
+    advanceQuoteObservation(session.client, observedAt);
+    const next = snapshot('today', [row(newAt)], newAt, true);
+    await session.deliver({ body: { ...next, rows: {} }, etag: 'W/"conflict"', date: new Date(laterObservation).toUTCString() });
+    expectRejected(session, previous);
+    expect(quoteFreshnessAt(session.client).now).toEqual(new Date(observedAt));
+    await session.deliver({ body: next });
+    expect(session.data()).toEqual(next);
+    expect(session.requests.map(request => request.etag)).toEqual([null, 'W/"old"', null]);
+  });
+
+  it.each(['晚行在前', '早行在前'] as const)('反例 5 MSW 两路同毫秒比较微秒（%s）', async order => {
+    const early = '2041-05-06T18:04:05.123455Z';
+    const late = equalTimes[0];
+    const rows = [row(early), row(late, secondRowCode)];
+    const returned = order === '晚行在前' ? [...rows].reverse() : rows;
+    const original = TERMINAL_ROWS.splice(0, TERMINAL_ROWS.length, ...returned);
+    try {
+      const terminal = await apiGet<{ data_as_of: string; rows: TerminalRow[] }>('/terminal', { scope: 'all' });
+      const today = await apiGet<{ data_as_of: string; focus: { items: TerminalRow[] } }>('/today');
+      expect(terminal.rows.map(item => item.data_as_of)).toEqual(returned.map(item => item.data_as_of));
+      expect(today.focus.items.map(item => item.data_as_of)).toEqual(returned.map(item => item.data_as_of));
+      expect(terminal.data_as_of).toBe(early);
+      expect(today.data_as_of).toBe(early);
+    } finally {
+      TERMINAL_ROWS.splice(0, TERMINAL_ROWS.length, ...original);
+    }
+  });
+
+  describe.each(['quotes', 'terminal', 'today'] as const)('/%s 接收窗', endpoint => {
+    const clockCases = [
+      ['浏览器落后 4 分 59 秒', '2041-05-06T18:10:59Z', true],
+      ['等于 +5 分钟 Z', '2041-05-06T18:11:00Z', true],
+      ['等于 +5 分钟 +08:00 且亚毫秒全零', '2041-05-07T02:11:00.000000+08:00', true],
+      ['晚于上界 1ms +08:00', '2041-05-07T02:11:00.001+08:00', false],
+      ['浏览器落后 5 分 0 秒 +1ms Z', '2041-05-06T18:11:00.001Z', false],
+      ['上界毫秒但亚毫秒非零', '2041-05-06T18:11:00.000001Z', false],
+    ] as const;
+
+    it.each(clockCases)('反例 6 %s', async (_label, at, accepts) => {
+      const body = (time: string) => endpoint === 'quotes'
+        ? { items: [quote(arrayCode, time)] } : snapshot(endpoint, [row(time)], time);
+      const session = await open(endpoint, { body: body(oldAt), etag: 'W/"old"' });
+      expect(session.state()?.status).toBe('success');
+      const previous = session.data();
+      advanceQuoteObservation(session.client, observedAt);
+      await session.deliver({ body: body(at), etag: 'W/"boundary"', date: new Date(at).toUTCString() });
+      if (accepts) {
+        expect(session.state()?.status).toBe('success');
+        expect(session.data()).toEqual(endpoint === 'quotes' ? quote(arrayCode, at) : body(at));
+      } else {
+        expectRejected(session, previous);
+        expect(quoteFreshnessAt(session.client).now).toEqual(new Date(observedAt));
+      }
+      await session.deliver({ body: body(newAt) });
+      expect(session.requests.map(request => request.etag)).toEqual([null, 'W/"old"', accepts ? 'W/"boundary"' : null]);
+    });
   });
 });

@@ -22,17 +22,19 @@ export function empty(reason: 'data_licence_unavailable' | 'no_source' | 'not_ye
 }
 
 // 每次发布新实体都改变验证器。只对与当前实体相符的条件头发送无体 304。
-export function serveQuotes(initial: object[]) {
+export function serveQuotes(initial: object[], otherItems?: object[]) {
   const requests: { validator: string | null; status: number }[] = [];
   let version = 1;
   let items = initial;
   server.use(http.get('/api/v1/quotes', ({ request }) => {
+    const requestedCode = new URL(request.url).searchParams.get('codes');
+    const responseItems = requestedCode === other && otherItems ? otherItems : items;
     const validator = request.headers.get('If-None-Match');
     const etag = '"f5-' + version + '"';
     const status = validator === etag ? 304 : 200;
     requests.push({ validator, status });
     return status === 304 ? new HttpResponse(null, { status, headers: { ETag: etag } })
-      : HttpResponse.json({ items }, { headers: { ETag: etag } });
+      : HttpResponse.json({ items: responseItems }, { headers: { ETag: etag } });
   }));
   return { requests, publish(next: object[]) { items = next; version++; } };
 }

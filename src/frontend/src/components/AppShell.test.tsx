@@ -135,14 +135,36 @@ describe('应用外壳', () => {
     }
   });
 
-  it('退出登录请求结束后显示登录页', async () => {
+  it('退出登录成功且新鲜 /me 返回 401 后显示登录页', async () => {
     const logout = vi.fn();
-    server.use(http.post(`${API}/auth/logout`, () => { logout(); return new HttpResponse(null, { status: 204 }); }));
-    renderAt();
-    fireEvent.click(await screen.findByText('示例用户'));
-    fireEvent.click(await screen.findByRole('menuitem', { name: '退出登录' }));
-    expect(await screen.findByRole('heading', { name: '登录页面' })).toBeInTheDocument();
-    expect(logout).toHaveBeenCalledOnce();
+    const verify = vi.fn();
+    let loggedOut = false;
+    server.use(
+      http.post(`${API}/auth/logout`, () => {
+        logout();
+        loggedOut = true;
+        mockLoginAs(null);
+        return new HttpResponse(null, { status: 204 });
+      }),
+      http.get(`${API}/me`, ({ request }) => {
+        if (!loggedOut) return HttpResponse.json(ME, { headers: { ETag: 'W/"fixture-me"' } });
+        verify(request.headers.get('If-None-Match'));
+        return HttpResponse.json({ error: { code: 'AUTH_REQUIRED', message: '请登录', details: null } }, { status: 401 });
+      }),
+    );
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    try {
+      renderAt();
+      fireEvent.click(await screen.findByText('示例用户'));
+      const entry = await screen.findByRole('menuitem', { name: '退出登录' });
+      fetch.mockClear();
+      fireEvent.click(entry);
+      expect(await screen.findByRole('heading', { name: '登录页面' })).toBeInTheDocument();
+      expect(logout).toHaveBeenCalledOnce();
+      expect(verify.mock.calls).toEqual([[null]]);
+      const meReads = fetch.mock.calls.filter(([url]) => new URL(String(url)).pathname === `${API}/me`);
+      expect(meReads.map(([, init]) => [init?.method, init?.cache])).toEqual([['GET', 'no-store']]);
+    } finally { fetch.mockRestore(); }
   });
 
   it('安全令牌失效时显示可关闭的刷新提示', async () => {

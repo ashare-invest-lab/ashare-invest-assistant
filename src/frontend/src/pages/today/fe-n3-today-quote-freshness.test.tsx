@@ -51,7 +51,7 @@ function todayResponse(ageMs: number, threshold: unknown) {
     data_gaps: emptyList,
     evidence: [],
   } satisfies Omit<TodayResponse, 'stale_threshold_s'>;
-  return { ...snapshot, ...(threshold === undefined ? {} : { stale_threshold_s: threshold }) };
+  return { ...snapshot, data_as_of: t, ...(threshold === undefined ? {} : { stale_threshold_s: threshold }) };
 }
 
 describe('N3 Today 页重点关注表的报价状态', () => {

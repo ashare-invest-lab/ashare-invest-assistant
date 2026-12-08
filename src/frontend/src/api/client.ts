@@ -37,13 +37,22 @@ export class ApiError extends Error {
  * 304 时返回上一次 200 的响应体，而不是 undefined（评审 M1：否则 TanStack Query 会把空值写进缓存，表格瞬间变空）。
  * 键为完整 URL（含查询参数）；登出时调用 clearEtagCache()。
  */
-type ConditionalEntity = { etag: string; data: unknown };
-const etagCache = new Map<string, ConditionalEntity>();
-// 同一 URL 的旧请求不能覆盖较新请求登记的实体。
-let latestValidatedRequests = new Map<string, symbol>();
-export function clearEtagCache() {
-  etagCache.clear();
-  latestValidatedRequests = new Map();
+let etagCache = new Map<string, { etag: string; data: unknown }>();
+const etagGenerations = new Map<string, symbol>();
+// 一个 URL 只允许最后发起的校验请求登记或清除条件实体。
+const latestValidatedRequests = new Map<string, symbol>();
+export function clearEtagCache(paths?: readonly string[]) {
+  if (!paths) {
+    etagCache = new Map();
+    etagGenerations.clear();
+    latestValidatedRequests.clear();
+    return;
+  }
+  const urls = new Set(paths.map(path => buildUrl(path)));
+  for (const url of urls) etagGenerations.set(url, Symbol());
+  for (const key of etagCache.keys()) {
+    if (urls.has(key.split('?')[0])) etagCache.delete(key);
+  }
 }
 
 function isErrorBody(x: unknown): x is ApiErrorBody {
@@ -78,12 +87,15 @@ export interface RequestOptions<T = unknown> {
   /** JSON 请求体；传 FormData 时按 multipart 发送（不手写 Content-Type，交给浏览器带 boundary） */
   body?: unknown;
   signal?: AbortSignal;
+  cache?: RequestCache;
+  /** 查询归属切换后，旧实体及其条件头一起失效。 */
+  canRevalidate?: (entity: T) => boolean;
+  /** 登记 ETag 或复用 304 实体前校验原体。部分接收时只返回投影。 */
+  validateResponse?: (body: unknown, nowMs: number) => { data: T; cacheable: boolean } | null;
   /** 契约 §1：写操作可带 Idempotency-Key，重试时复用同一个值 */
   idempotencyKey?: string;
   /** 拿到响应后（解析响应体之前）回调，用于读取响应头，例如注册页按 Date 校正时钟 */
   onResponse?: (res: Response) => void;
-  /** GET 原体在登记 ETag 前校验，304 复用时重新校验。部分可用的投影可返回数据，但原体不进缓存。 */
-  validateResponse?: (body: unknown, nowMs: number) => { data: T; cacheable: boolean } | null;
 }
 
 /** 相对地址转成可 fetch 的地址（jsdom/Node 需要绝对 URL，取当前页面同源） */
@@ -93,36 +105,40 @@ type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export async function request<T>(method: Method, path: string, opts: RequestOptions<T> = {}): Promise<T> {
   const rel = buildUrl(path, opts.params);
-  const validate = method === 'GET' ? opts.validateResponse : undefined;
-  if (!validate) return sendRequest(method, rel, opts);
+  if (method !== 'GET' || !opts.validateResponse) {
+    if (method === 'GET') latestValidatedRequests.delete(rel);
+    return sendRequest(method, rel, opts);
+  }
 
-  const session = latestValidatedRequests;
   const id = Symbol();
-  session.set(rel, id);
+  latestValidatedRequests.set(rel, id);
   try {
-    return await sendRequest(method, rel, opts, {
-      validate,
-      checkActive: () => {
-        opts.signal?.throwIfAborted();
-        if (session !== latestValidatedRequests) throw new DOMException('行情请求会话已结束', 'AbortError');
-      },
-      ownsEtag: () => session.get(rel) === id,
-    });
+    return await sendRequest(method, rel, opts, id);
   } finally {
-    if (session.get(rel) === id) session.delete(rel);
+    if (latestValidatedRequests.get(rel) === id) latestValidatedRequests.delete(rel);
   }
 }
 
-interface ResponseValidation<T> {
-  validate: NonNullable<RequestOptions<T>['validateResponse']>;
-  checkActive: () => void;
-  ownsEtag: () => boolean;
-}
-
-async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<T>, validation?: ResponseValidation<T>): Promise<T> {
+async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<T>, validationId?: symbol): Promise<T> {
   const url = fetchUrl(rel);
   const headers: Record<string, string> = { Accept: 'application/json' };
-  const cached = method === 'GET' ? etagCache.get(rel) : undefined;
+  const sessionCache = etagCache;
+  const resource = rel.split('?')[0];
+  const generation = etagGenerations.get(resource);
+  const previous = method === 'GET' ? sessionCache.get(rel) : undefined;
+  const cached = previous && opts.canRevalidate?.(previous.data as T) !== false ? previous : undefined;
+  const target = new URL(url, typeof window === 'undefined' ? 'http://localhost' : window.location.origin);
+  const sameOrigin = typeof window === 'undefined' || target.origin === window.location.origin;
+  const checkGeneration = (status?: number) => {
+    opts.signal?.throwIfAborted();
+    if (method === 'POST' && sameOrigin && (
+      (target.pathname === '/api/v1/auth/login' && status === 200)
+      || (target.pathname === '/api/v1/auth/logout' && status === 204)
+    )) return;
+    if (sessionCache !== etagCache || (method === 'GET' && generation !== etagGenerations.get(resource))) {
+      throw new DOMException('Request cache invalidated', 'AbortError');
+    }
+  };
   if (cached) headers['If-None-Match'] = cached.etag;
   const isForm = typeof FormData !== 'undefined' && opts.body instanceof FormData;
   if (opts.body !== undefined && !isForm) headers['Content-Type'] = 'application/json';
@@ -139,23 +155,29 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
       body: opts.body === undefined ? undefined : isForm ? (opts.body as FormData) : JSON.stringify(opts.body),
       credentials: 'same-origin',
       signal: opts.signal,
+      cache: opts.cache,
     });
   } catch (e) {
+    checkGeneration();
     if ((e as Error)?.name === 'AbortError') throw e;
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
-  const nowMs = validation ? Date.now() : 0;
-  validation?.checkActive();
+  checkGeneration(res.status);
+  const validate = validationId ? opts.validateResponse : undefined;
+  const nowMs = validate ? Date.now() : 0;
   opts.onResponse?.(res);
   if (res.status === 304) {
-    if (cached && (!validation || etagCache.get(rel) === cached)) {
-      return validation ? acceptValidated(cached.data, nowMs, validation, rel, res) : cached.data as T;
-    }
+    if (cached && !validate) return cached.data as T;
+    checkGeneration(res.status);
+    if (cached && sessionCache.get(rel) === cached) return accept(cached.data);
     throw new ApiError(304, 'NOT_MODIFIED', '服务端返回 304，但本地没有可复用的数据', null, res.headers.get('X-Request-Id'));
   }
-  if (res.status === 204 && !validation) return undefined as T;
+  if (res.status === 204 && !validate) {
+    if (method === 'GET') sessionCache.delete(rel);
+    return undefined as T;
+  }
   const text = await res.text();
-  validation?.checkActive();
+  checkGeneration(res.status);
   let data: unknown;
   try {
     data = text ? JSON.parse(text) : null;
@@ -169,38 +191,32 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
     }
     throw new ApiError(res.status, 'HTTP_ERROR', `HTTP ${res.status}`, null, res.headers.get('X-Request-Id'), rel);
   }
-  if (validation) return acceptValidated(data, nowMs, validation, rel, res);
-  const etag = method === 'GET' ? res.headers.get('ETag') : null;
-  if (etag) etagCache.set(rel, { etag, data });
-  return data as T;
-}
+  return accept(data);
 
-function acceptValidated<T>(
-  body: unknown, nowMs: number, validation: ResponseValidation<T>, rel: string, res: Response,
-): T {
-  validation.checkActive();
-  const result = validation.validate(body, nowMs);
-  if (validation.ownsEtag()) {
-    // 登记和失效都归同一请求所有，旧请求可能与较新的 304 共享条件实体。
-    if (!result?.cacheable) {
-      etagCache.delete(rel);
-    } else if (res.status !== 304) {
-      const etag = res.headers.get('ETag');
-      if (etag) etagCache.set(rel, { etag, data: body });
-      else etagCache.delete(rel);
+  function accept(body: unknown): T {
+    const result = validate?.(body, nowMs);
+    const cacheable = !validate || result?.cacheable === true;
+    if (method === 'GET' && (!validationId || latestValidatedRequests.get(rel) === validationId)) {
+      if (!cacheable) sessionCache.delete(rel);
+      else if (res.status !== 304) {
+        const etag = res.status === 200 ? res.headers.get('ETag') : null;
+        if (etag) sessionCache.set(rel, { etag, data: body });
+        else sessionCache.delete(rel);
+      }
     }
+    if (!validate) return body as T;
+    if (!result || (res.status === 304 && !cacheable)) {
+      throw new ApiError(res.status, 'INVALID_RESPONSE', '行情响应格式无效', null, res.headers.get('X-Request-Id'), rel);
+    }
+    return result.data;
   }
-  if (!result || (res.status === 304 && !result.cacheable)) {
-    throw new ApiError(res.status, 'INVALID_RESPONSE', '行情响应格式无效', null, res.headers.get('X-Request-Id'), rel);
-  }
-  return result.data;
 }
 
 export const apiGet = <T>(
   path: string, params?: QueryParams, signal?: AbortSignal, onResponse?: RequestOptions['onResponse'],
   validateResponse?: RequestOptions<T>['validateResponse'],
 ) => request<T>('GET', path, { params, signal, onResponse, validateResponse });
-export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions, 'body' | 'validateResponse'> = {}) =>
+export const apiPost = <T>(path: string, body?: unknown, opts: Omit<RequestOptions<T>, 'body' | 'validateResponse'> = {}) =>
   request<T>('POST', path, { ...opts, body });
 export const apiPut = <T>(path: string, body?: unknown) => request<T>('PUT', path, { body });
 export const apiPatch = <T>(path: string, body?: unknown) => request<T>('PATCH', path, { body });

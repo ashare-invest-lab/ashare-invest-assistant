@@ -60,7 +60,7 @@ async function mount(data = {} as Record<string, unknown>, me = user, hash = '')
     { initialEntries: ['/daily-reports/' + date + hash] });
   const client = makeQueryClient(true);
   render(<AppProviders client={client}><RouterProvider router={router} /></AppProviders>);
-  if (snapshot.date === date) await screen.findByRole('region', { name: /^逐股卡片/ });
+  if (snapshot.date === date && me.id) await screen.findByRole('region', { name: /^逐股卡片/ });
   return { router, client, serve, snapshot };
 }
 
@@ -192,12 +192,18 @@ it('沪深京包区分名单、整段无记录和可查价，收起清空', asyn
 });
 
 it.each([
-  [{}, { ...user, id: '' }],
   [{}, { ...user, status: 'pending' }],
   [{ account_id: undefined }, user],
   [{ stocks: [stock('999991.SH', { close: '8.52' })] }, user],
 ] as const)('身份不符或没有缺价卡不提供核对', async (data, me) => {
   await mount(data, me);
+  expect(screen.queryByText(open)).toBeNull();
+});
+
+it('/me 返回 200 但 ID 为空，身份确认失败时不提供核对', async () => {
+  const { client } = await mount({}, { ...user, id: '' });
+  await waitFor(() => expect(client.getQueryState(qk.me)?.status).toBe('error'));
+  expect(client.getQueryState(qk.me)?.error).not.toMatchObject({ status: 401 });
   expect(screen.queryByText(open)).toBeNull();
 });
 
