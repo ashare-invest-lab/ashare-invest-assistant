@@ -3,6 +3,7 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { qk, todayPollMs, useTerminal, useToday } from '../api/queries';
 import type { TerminalResponse, TodayResponse } from '../api/types';
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { advance } from '../test/timing';
 import { makeQueryClient } from './queryClient';
 import { StreamPollingContext } from './streamContext';
@@ -20,9 +21,11 @@ function snapshots(account_id: string, price: string) {
     data_as_of: t,
   };
   const clock = { account_id, trade_date: tradeDate, server_time: t, session: 'morning', stale_threshold_s: 30 };
+  const rows = [row];
+  const focus = { items: rows, more: false };
   return {
-    terminal: { ...clock, rows: [row] },
-    today: { ...clock, focus: { items: [row], more: false } },
+    terminal: { ...clock, rows, ...aggregateFixtureAsOf(rows) },
+    today: { ...clock, focus, ...aggregateFixtureAsOf(focus.items) },
   };
 }
 
