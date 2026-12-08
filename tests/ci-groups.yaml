@@ -93,6 +93,7 @@ tests:
   - {"file": "tests/backend/unit/test_be_rd1_tracking.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG / 事务回滚", "缺 DSN 或连接失败时报错", "虚构数据", "走 run_one", "无外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_cash_gap_r4.py", "group": "parallel", "keywords": ["pure Decimal reconcile inputs", "synthetic cash balances; no external resources"], "unverified": false}
   - {"file": "tests/backend/unit/test_ci_template_worker_wait.py", "group": "parallel", "keywords": ["fake PG metadata", "monkeypatch connects/docker/socket", "tmp_path", "virtual clock"], "unverified": false}
+  - {"file": "tests/backend/unit/test_rt_fix_1207.py", "group": "parallel", "keywords": ["fixed EgressDenied code", "minute tick log", "no database"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_settled_empty_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "settled empty daily-bar receipt and history recheck"], "unverified": false}
@@ -188,6 +189,8 @@ tests:
   - {"file": "tests/backend/unit/test_ta169_top_data_as_of.py", "group": "parallel", "keywords": ["synthetic read-only connection and quote batch", "ASGI TestClient without network", "socket connections denied and monkeypatch restored"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_quote_threshold.py", "group": "parallel", "keywords": ["offline ASGI TestClient", "synthetic realtime quotes", "no PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_slice1_dailyuse.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "fictional 999991.SH/999992.SH", "ASGI TestClient", "no network"], "unverified": false}
+  - {"file": "tests/backend/unit/test_rt03_adj01_quotes_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "rollback-only fictional quotes", "ASGI TestClient", "session freshness and PIT"], "unverified": false}
+  - {"file": "tests/backend/unit/test_rt03_adj04_daily_status_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL isolated PostgreSQL", "fictional daily bars and quotes", "fake Redis", "beat slot and 17:10 PIT"], "unverified": false}
   - {"file": "tests/backend/unit/test_rt03_quote_pit.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "回滚隔离 PostgreSQL", "真实 Redis SSE", "虚构 999991.SH 至 999995.SH"], "unverified": false}
   - {"file": "tests/backend/unit/test_http_quote_time_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "回滚隔离 PostgreSQL", "fake Redis SSE", "ASGI TestClient", "虚构 999991.SH 至 999995.SH"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb210_market_overview.py", "group": "parallel", "keywords": ["synthetic market rows", "offline migration structure", "no real database/network"], "unverified": false}
@@ -235,6 +238,8 @@ tests:
   - {"file": "tests/backend/unit/test_tt81_multi_source_contract.py", "group": "parallel", "keywords": ["offline_only autouse monkeypatch", "tmp_path", "mock SQL", "localcontext"], "unverified": false}
   - {"file": "tests/backend/unit/test_pg_drop_support.py", "group": "parallel", "keywords": ["pg_drop_support.py", "fake admin connection and sleep", "no real PostgreSQL"], "unverified": false}
   - {"file": "tests/backend/unit/test_pg_fixture_configuration.py", "group": "parallel", "keywords": ["synthetic DSNs and ports", "mocked psycopg connection", "pytest subprocess without DSN", "no real PostgreSQL"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t850_adj04_early_frame.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL child database", "fictional daily status", "Redis command double and REST"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t850_quotes_read_edge.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "rollback-only fictional quotes", "ASGI and concurrent reads"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt93_ci_groups.py", "group": "parallel", "keywords": ["read-only YAML and tree inventory", "no resource fixture"], "unverified": false}
   - {"file": "tests/backend/unit/test_tb201_reviews.py", "group": "parallel", "keywords": ["pure metrics", "synthetic request validation", "no real DB/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1207_surrogate_400.py", "group": "parallel", "keywords": ["纯 TestClient", "假 Engine / Redis", "无真库"], "unverified": false}

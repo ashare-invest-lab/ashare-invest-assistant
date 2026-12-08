@@ -50,7 +50,7 @@
 ## (b) DB halted 人工恢复
 
 - **背景**（即生效确认的 K1，已裁定 11-14 编排者并入本项）：`daily_bars_consumer._halted` 只要看到任一 halted outbox 行，`process`、`_resume`、`wake_delayed` 就永久拒绝；只删 HALT 文件不能恢复（`T-A150-C2-effective.md` 第 11 条）。
-- **门控**：解除 HALT 属硬红线，每次都须用户本人批准。CLI 必须带 `--approval <卡片号>`，卡片号写入审计；默认 dry-run。
+- **门控**：解除 HALT 属硬红线，按 [threat-model](../threat-model.md)「硬红线」两列表及其 HALT 段审批。CLI 必须带 `--approval <卡片号>`，卡片号写入审计；默认 dry-run。
 - **入口**：新 CLI `daily-bars-halt-clear [--approval ID] [--apply]`，由运维在 ingest 容器内执行。不提供 API、定时任务或 worker 入口。
 - **前置**（任何一条不满足就拒绝，退出码非 0）：
   - STOP 文件不存在；
@@ -89,7 +89,7 @@
 ## (c) live adapter（日 K 真实 transport）
 
 - **门控**：
-  - 真调麦蕊属硬红线：接线提交可以离线合入，但生产启用就是单 D，须用户本人批准；
+  - 真调麦蕊属硬红线：接线提交可以离线合入，但生产启用就是单 D，按 [threat-model](../threat-model.md)「硬红线」两列表审批；
   - 批准内容按 §9.4：批型及每批上限、首次实调的次数和时段、`DAILY_BARS_SOURCE` 设为 mairui、回执安装；
   - T-B140 的既有批准不覆盖本项。
   - 前置：(b) 已合入（含 K1）；§9.3「批次当日有效」和命令行回填守卫已实现（K2）；T-B141 已完成 licence_id 核实（K3）。K1–K3 的去向均已裁定 11-14 编排者。

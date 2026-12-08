@@ -145,6 +145,18 @@ def world(base_world: Any) -> Any:  # noqa: F811
             return Result(rows)
         if "market.realtime_quotes" in rendered:
             raise AssertionError("T-T114 must not read the frozen realtime_quotes table")
+        if (
+            rendered.startswith("SELECT market.trading_calendar.date ")
+            and "market.trading_calendar.date < " in rendered
+        ):
+            state.reads.append(rendered)
+            day = state.now.astimezone(BEIJING).date()
+            assert compiled.params["date_1"] == day  # noqa: S101
+            previous = max(
+                (date for date, is_open in state.calendar.items() if is_open and date < day),
+                default=None,
+            )
+            return Result([] if previous is None else [previous])
         if "market.securities" in rendered:
             params = statement.compile().params
             requested = params["code_1"]
@@ -428,11 +440,12 @@ def basis_mode(value: dict[str, Any]) -> Any:
 def require_intraday_or_xfail(
     value: dict[str, Any], expected_price: str, reads: list[str]
 ) -> None:
-    if not any("market.quotes_snapshot" in sql for sql in reads) or basis_mode(value) is None:
-        pytest.xfail(
-            "T-B213 未实现，或 T-A209 basis 未定稿，本轮排除（G-FIX-1128d 裁定）"
-        )
+    assert any("market.quotes_snapshot" in sql for sql in reads)  # noqa: S101
     assert value["price"] == expected_price
+    if basis_mode(value) is None:
+        pytest.xfail(
+            "T-A209 basis 未定稿，本轮排除（G-FIX-1128d 裁定）"
+        )
     assert basis_mode(value) == "intraday"
 
 
@@ -482,7 +495,7 @@ def test_realtime_fixture_owned_by_other_certificate_is_not_borrowed(
 
     assert value["price"] is None
     assert value["data_status"] == "unavailable"
-    assert {gap["reason"] for gap in value["gaps"]} == {"no_source"}
+    assert {gap["reason"] for gap in value["gaps"]} == {"not_yet_published"}
     assert "88.888" not in response.text
 
 
@@ -513,8 +526,7 @@ def test_quotes_uses_highest_visible_revision_for_same_owner_key(world: Any) -> 
     ]
 
     value = item(world.client.get("/api/v1/quotes", params={"codes": CODE}))
-    if not any("market.quotes_snapshot" in sql for sql in world.state.reads):
-        pytest.xfail("T-B213 未接线：/quotes 尚未查询 market.quotes_snapshot")
+    assert any("market.quotes_snapshot" in sql for sql in world.state.reads)  # noqa: S101
     assert value["price"] == "24.002"
 
 

@@ -238,7 +238,7 @@ def test_rt01_empty_quotes_are_unavailable_and_not_publishable(quotes: SimpleNam
     assert item["price"] is None
     assert item["change_pct"] is None
     assert item["t"] is None
-    assert [gap["reason"] for gap in item["gaps"]] == ["no_source"]
+    assert [gap["reason"] for gap in item["gaps"]] == ["not_yet_published"]
     assert build_quote_data(SimpleNamespace(items=[SimpleNamespace(**item)])) is None
 
 

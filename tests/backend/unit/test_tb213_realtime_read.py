@@ -8,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
+from app.db.tables.market import trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
@@ -15,8 +16,8 @@ from sqlalchemy import Select
 
 OWNER = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1")
 LICENCE = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1")
-CODE = "990000.SH"
-CODE_B = "990001.SH"
+CODE = "999991.SH"
+CODE_B = "999992.SH"
 NOW = dt.datetime(2030, 6, 11, 2, 1, tzinfo=dt.UTC)
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 
@@ -43,7 +44,14 @@ class _IdentityConnection:
 
     def execute(self, statement: Select) -> SimpleNamespace:
         (table,) = statement.get_final_froms()
-        codes = statement.compile().params["code_1"]
+        params = statement.compile().params
+        if table is trading_calendar:
+            day = NOW.astimezone(BEIJING).date()
+            assert params["date_1"] == day  # noqa: S101
+            columns = list(statement.selected_columns.keys())
+            value = True if columns == ["is_open"] else day - dt.timedelta(days=1)
+            return SimpleNamespace(scalar_one_or_none=lambda: value)
+        codes = params["code_1"]
         if table is quotes_read.securities:
             rows = [
                 SimpleNamespace(code=c, name=f"Synthetic {c}", type=SecurityType.STOCK)

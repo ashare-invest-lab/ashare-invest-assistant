@@ -174,7 +174,7 @@ function updateQuoteRows<T extends CachedQuoteRow>(
           : { price, change_pct, amount, t };
       // ADJ-06 投影只用时点、数值等值比较与来源，候选记录原样保存报价字段。
       const projectedQuote = quote as NonNullable<TerminalRow['quote']>;
-      next = projectWinningQuote(qc, key, snapshot, source, row as T & HttpQuoteRow, projectedQuote);
+      next = projectWinningQuote(qc, key, snapshot, source, row as T & HttpQuoteRow, projectedQuote, { liveStream: true });
       rememberAggregateQuote(qc, key, source, row.security_code, projectedQuote, canCorrect);
     }
     if (freshness.now !== undefined) next = withQuoteFreshness(next, next.quote?.t, freshness);

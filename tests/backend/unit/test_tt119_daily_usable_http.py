@@ -371,7 +371,9 @@ def test_tt119_realtime_quotes_empty_cache_is_unavailable_without_enqueue(world:
     monkeypatch.setattr(IngestCore, "submit", lambda *_a, **_k: pytest.fail("quotes must not enqueue"))
     monkeypatch.setattr(Scheduler, "submit", lambda *_a, **_k: pytest.fail("quotes must not enqueue"))
     world.login()
-    _assert_quote_unavailable(world.client.get("/api/v1/quotes", params={"codes": CODE}), reason="no_source")
+    _assert_quote_unavailable(
+        world.client.get("/api/v1/quotes", params={"codes": CODE}), reason="not_yet_published"
+    )
 
 def _freeze_quotes_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.marketdata import quotes_read
@@ -400,7 +402,9 @@ def test_tt119_realtime_quotes_future_fetched_at_is_not_visible(world: Any, monk
     ]
     _freeze_quotes_clock(monkeypatch)
     world.login()
-    _assert_quote_unavailable(world.client.get("/api/v1/quotes", params={"codes": CODE}), reason="no_source")
+    _assert_quote_unavailable(
+        world.client.get("/api/v1/quotes", params={"codes": CODE}), reason="not_yet_published"
+    )
 
     world.state.bars.append(_bar(fetched_at=NOW - dt.timedelta(minutes=1)))
     response = world.client.get("/api/v1/quotes", params={"codes": CODE})

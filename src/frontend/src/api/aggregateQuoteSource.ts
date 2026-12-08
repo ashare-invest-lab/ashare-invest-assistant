@@ -21,7 +21,7 @@ export function formalClose(snapshot: Aggregate, quote: TerminalRow['quote']) {
     && closedSessionQuoteDate(quote.t, { now: snapshot.server_time, session: snapshot.session, tradeDate: snapshot.trade_date }) !== null;
 }
 
-function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status']) {
+function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status'], streamedAt?: string) {
   if (!source) return status;
   const { snapshot } = source;
   const baseline = source.rows.get(code);
@@ -31,6 +31,7 @@ function replacementStatus(source: Source | undefined, code: string, status: Ter
   if (!source.confirmed || status !== 'stale' || baseline?.data_status !== 'stale' || !quote
     || quote.formal_close_at || quote.closing_snapshot_at || !isValidStaleThreshold(snapshot.stale_threshold_s)
     || !['morning', 'lunch_break', 'afternoon'].includes(snapshot.session)) return status;
+  if (streamedAt !== undefined && fmtTime(streamedAt).slice(0, 10) !== snapshot.trade_date) return status;
 
   // 只有原查询钟与原报价都可证处于该交易日的普通实时窗口，才能反推旧因。
   const open = Date.parse(snapshot.trade_date + 'T09:30:00+08:00');
@@ -220,11 +221,13 @@ export function projectedAsOf(client: QueryClient, key: QueryKey, original: Aggr
 // SSE 投影和 HTTP 提交采用同一新行、卡片与原始 HTTP 来源。
 export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'security_code' | 'data_status'>>(
   client: QueryClient, key: QueryKey, snapshot: Aggregate, source: Source | undefined,
-  row: T, quote: NonNullable<TerminalRow['quote']>, fallback = row.data_as_of,
+  row: T, quote: NonNullable<TerminalRow['quote']>,
+  { fallback = row.data_as_of, liveStream = false }: { fallback?: string | null; liveStream?: boolean } = {},
 ): T {
   const asOf = projectedAsOf(client, key, snapshot, source, row, quote.t, fallback);
   const data_as_of = row.quote === quote && sameQuoteTime(asOf, row.data_as_of) ? row.data_as_of : asOf;
   if (row.quote === quote && data_as_of === row.data_as_of) return row;
   const replay = row.quote && sameQuote(quote, row.quote);
-  return { ...row, quote, data_as_of, data_status: replay ? row.data_status : replacementStatus(source, row.security_code, row.data_status) };
+  const data_status = replay ? row.data_status : replacementStatus(source, row.security_code, row.data_status, liveStream ? quote.t : undefined);
+  return { ...row, quote, data_as_of, data_status };
 }

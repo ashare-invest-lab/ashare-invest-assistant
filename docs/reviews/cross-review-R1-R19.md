@@ -264,7 +264,7 @@
 - ③ 请回答：
   - 是否存在死锁或锁倒置？tick 只取 ip_limit 锁，是否确实无环？
   - HALT 是否可能被任何路径（user_reset、换证、重启）越过或清除？
-- ④ 我方结论：A11（HALT 时不取锁、不访库）、A12（upstream_halted 不 rehydrate）、A15（tick/process 并发有界）已覆盖。解除 HALT 按 `deploy/runbooks/ingest-halt.md`，须用户本人确认。
+- ④ 我方结论：A11（HALT 时不取锁、不访库）、A12（upstream_halted 不 rehydrate）、A15（tick/process 并发有界）已覆盖。解除 HALT 按 `deploy/runbooks/ingest-halt.md`，须用户本人确认。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 - ⑤ 残余：无新增。
 
 ### R15 超时上界
