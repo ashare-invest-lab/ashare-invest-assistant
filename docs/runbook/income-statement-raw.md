@@ -23,7 +23,7 @@ python -m app.cli income-statement-raw capture --code "$CODE"
 
 命令输出来源、数据集、证券、批次与回执标识、发前登记与收件时间、新增／修订／未变条数和原字节的 SHA-256。没有披露任何一期时批次与回执标识为 `-`。
 
-出站前在 `ops.ingest_request_log` 和 `market.raw_payloads` 登记本证尝试。成功回包的原字节在同一事务里交给 `record_income_receipt`，批次、回执与各期版本同证。回包不是完整成功时，尝试记为失败；已发而结果不明时，尝试保留为未决。两者都不会在同一授权下重发，需要对账。反射了证书的回包不留原件。域闩为 `/run/aia/state/halt/mairui-financial-income.HALTED`，在场或不可读即拒发；清闩须用户本人确认。读回走正式的证券财务 GET 和本人日报，不经过这条命令。
+出站前在 `ops.ingest_request_log` 和 `market.raw_payloads` 登记本证尝试。成功回包的原字节在同一事务里交给 `record_income_receipt`，批次、回执与各期版本同证。回包不是完整成功时，尝试记为失败；已发而结果不明时，尝试保留为未决。两者都不会在同一授权下重发，需要对账。反射了证书的回包不留原件。域闩为 `/run/aia/state/halt/mairui-financial-income.HALTED`，在场或不可读即拒发；清闩按 [threat-model](../threat-model.md)「硬红线」HALT 段审批；本域是否在 t1119/t1120 核定范围或已有执行卡内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。读回走正式的证券财务 GET 和本人日报，不经过这条命令。
 
 拒发时输出一个固定原因，不带证书、数据库或上游文本。
 
