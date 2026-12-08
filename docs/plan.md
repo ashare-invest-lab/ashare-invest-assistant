@@ -859,7 +859,7 @@ L3 策略实例 strategy_instances → 扫描 → 候选信号 candidate_signals
 | `SAME_DIRECTION_PLAN_EXISTS` | 已有同向的有效计划 | 该计划进入终止状态 | plan_change |
 | `CONFLICTS_CONFIRMED_PLAN` | 与已确认的计划方向相反 | 用户修改或关闭该计划（`user_action`） | user_action |
 | `BLOCKLISTED` | 在用户禁投名单中 | 用户将其移出名单 | user_action |
-| `COOLING_OFF` | 冷静期（例如止损后 N 个交易日，或用户设置） | `now >= cooling_until` | schedule |
+| `COOLING_OFF` | 冷静期（例如止损后 N 个交易日，或用户设置） | `now >= cooling_until`（按仍有效限制重查，等号到期） | schedule |
 | `LOSS_STREAK_PAUSE` | 连续亏损或回撤触发暂停（RC5） | 用户确认恢复，或暂停期满 | user_action / schedule |
 | `STRATEGY_CONFLICT` | 本人启用的其他策略对同一证券给出相反方向的候选信号（按 P4 并列展示，不自动拟定草案） | 用户选择采用某一方（`user_action`），或冲突消失（重评后方向一致） | user_action / tick |
 | `USER_MUTED` | 用户手动屏蔽该证券或策略 | 取消屏蔽，或到达 `mute_until` | user_action / schedule |
@@ -4003,6 +4003,7 @@ T-O01 → T-O08 → T-B01 → T-B02 → T-B02a → **T-B04a（`ingest`）** → 
 29. **计划确认的严格程度**——**【已定 2026-11-01】（架构师默认）**：人工判断清单必答 3 条；超出草案区间需二次确认。
 30. **冷却与有效期**——**【已定 2026-11-01】（架构师默认）**：同模板同证券冷却 3 个交易日；候选信号有效期 做T 当日 14:50、短线 1 日、波段 5 日、中长线 20 日。
 31. **止损后冷静期**——**【已定 2026-11-01】（架构师默认）**：功能提供，默认关闭，N=3。
+    - RS-03（T-M1206-CD-03）#865 实现中，最终 SHA 与同头用例证据【待最终头核】。开关开启时取配置 N，止损日之后第 N 个开市日北京时间 15:00 到期。N 的研究出处与取值依据、吞吐、真实 PG 死锁验收及前端 mocks 差距见契约 §7.11.2、§9。
 32. **策略健康度阈值**——**【已定 2026-11-01】（架构师默认）**：weight < 0.8 持续 5 日 → 观察中；< 0.6 持续 20 日 → 提示复审；≥ 0.9 持续 10 日 → 恢复；退役须管理员确认。
 
 **H. 新增问题**

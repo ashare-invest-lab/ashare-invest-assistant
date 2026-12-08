@@ -45,7 +45,7 @@ fake 已用于 `test_analyze_fake_bars_produces_evaluations`，daily_bars 的来
 | 日历与快照失败 | 缺覆盖保留 `calendar_not_covered`；构建失败或无有效输入保留缺口，不转成可交易。就绪为真不等于数据完整、求值可执行或日报 ready |
 | 不得外呼 | 就绪/快照只读合成存储并写测试产物，不能为补齐条件临时抓行情、日历或因子 |
 
-基线 `daily_bars_ready` 尚未做窗口过滤，T-B148 是实施依赖，未落地时相关负例应失败，不能降低断言。非完成版 mairui 的有效 K 缺口及受控同源替换见 [mairui-same-source-final-replace.md](mairui-same-source-final-replace.md) §2–§6，实施 T-B151；PN-06 不重复实现，补取需用户本人批准。
+基线 `daily_bars_ready` 尚未做窗口过滤，T-B148 是实施依赖，未落地时相关负例应失败，不能降低断言。非完成版 mairui 的有效 K 缺口及受控同源替换见 [mairui-same-source-final-replace.md](mairui-same-source-final-replace.md) §2–§6，实施 T-B151；PN-06 不重复实现，补取按 [threat-model](../threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。
 
 ## 4. 第 3 段：指标（信号 + 风控）
 
@@ -113,7 +113,7 @@ fake 已用于 `test_analyze_fake_bars_produces_evaluations`，daily_bars 的来
 
 ## 9. 硬红线
 
-真调麦蕊（含补取）、生产部署、删除用户数据、对外发送、解除 HALT、恢复出网、backfill --apply：**审批按 [threat-model](../threat-model.md)「硬红线」两列表执行（人工清除 HALT 按该节 HALT 段）**。通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。真实写库、真实条件替换同样需用户本人批准。本契约不构成批准，合成验收通过不构成真实启用许可。实施与验收只用合成输入，不得把真实行情或私有样本写入仓库或发给外部模型，不得外呼。
+真调麦蕊（含补取）、生产部署、删除用户数据、以用户名义对外发送、解除 HALT、恢复出网、backfill --apply：**审批按 [threat-model](../threat-model.md)「硬红线」两列表执行（人工清除 HALT 按该节 HALT 段）**。通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。真实写库、真实条件替换同样需用户本人批准。本契约不构成批准，合成验收通过不构成真实启用许可。实施与验收只用合成输入，不得把真实行情或私有样本写入仓库或发给外部模型，不得外呼。
 
 ## 10. 实施单（建议占号，不建任务文件）
 

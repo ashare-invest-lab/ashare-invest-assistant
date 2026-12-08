@@ -36,7 +36,7 @@
 
 - 触发：17:30 起，风控后归档建议；analyze 成功或失败转入重试/最终失败后链式推 REPORT；输入：各策略结论与不可变证据；输出：建议链、六维日报、分歧与缺口、today 入口。
 - 现有模块：`src/backend/app/workers/assembly.py` 的 `archive_conclusions`；`src/backend/app/suggestions/service.py` 的 `archive`；`src/backend/app/reports/service.py` 的 `build`；`src/backend/app/reports/dimensions.py` 的 `build`；`src/backend/app/aggregates/service.py` 的 `today`；`src/backend/app/workers/daily.py` 的 `report_task`、`recover_task`。
-- 缺口：沿 P2N-04/05 验证真实产物到页面的接线，不能把空集合当缺口解决；策略详情待 T-A151 补只读路由。解释优先模板，LLM 不改动作；对外发送——关口：需用户本人批准（`docs/plan-phase2-next.md` §2 P2N-04、P2N-05、P2N-09；`docs/contracts/strategy-detail.md` §0、§2–§6）。
+- 缺口：沿 P2N-04/05 验证真实产物到页面的接线，不能把空集合当缺口解决；策略详情待 T-A151 补只读路由。解释优先模板，LLM 不改动作；以用户名义对外发送——关口：需用户本人批准（`docs/plan-phase2-next.md` §2 P2N-04、P2N-05、P2N-09；`docs/contracts/strategy-detail.md` §0、§2–§6）。
 - 后续交互复用 `src/backend/app/plans/drafts.py` 的 `generate`、`confirm`，仅用户显式请求，simulating 禁草案；站内能力复用 `src/backend/app/notify/service.py` 的 `append`、`src/backend/app/notify/transport.py` 的 `publish`，不据函数存在宣称盘后投递已接通（`docs/plan.md` §8；`docs/plan-phase2-next.md` §2 P2N-06、P2N-07）。
 
 ### 5. 复盘
@@ -54,7 +54,7 @@
 | 日常取数 / 分析截止 / 完成版起点 | 17:15 / 17:30 / 17:10（北京） | `docs/contracts/daily-snapshot-from-bars.md` §11.3；`src/backend/app/workers/jobs.py` 的 `DAILY_BARS_FETCH_TIME`；`src/backend/app/marketdata/daily_snapshot.py` 的 `ANALYZE_AS_OF`、`FINAL_AFTER` |
 | 日报 / today 逾时 | analyze 结束后链式 REPORT；17:45 起 not_yet 才逾时，宽限 15 分钟 | `docs/contracts/daily-bars-source.md` §9.1；`docs/contracts/today-view.md` §9 |
 | 历史窗口 / 避让时段 | 近 3 年；开市日 [17:00, 17:45) 补历史/回填延后 | `docs/contracts/daily-bars-source.md` §9.2–§9.3 |
-| 日常 / 回填批预算 | 当前均为 0；开放值分别 500 / 2,000 次 transport/批；开放——关口：需用户本人批准 | `docs/contracts/daily-bars-source.md` §9.3–§9.4；`src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_BATCH_LIMIT`、`DAILY_BARS_BACKFILL_BATCH_LIMIT` |
+| 日常 / 回填批预算 | 当前均为 0；开放值分别 500 / 2,000 次 transport/批；开放——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/contracts/daily-bars-source.md` §9.3–§9.4；`src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_BATCH_LIMIT`、`DAILY_BARS_BACKFILL_BATCH_LIMIT` |
 | 批型硬边界 | 日常 500，回填 2,000；不互借，不等于每日总量上限 | `src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_DAILY_BATCH_CEILING`、`DAILY_BARS_BATCH_CEILING`；`docs/contracts/daily-bars-source.md` §8.1、§9.3 |
 | 回填最晚启动 | 北京时间 ≥22:45:00（含）拒绝新批；待实测但已裁定默认生效，不中断已开始批 | 团队 `reports/T-B142-review.md`；`src/backend/app/ingest/daily_bars_plan.py` 的 `BACKFILL_LATEST_START`、`backfill_start_blocked` |
 | 跨日 / 熔断 | 北京自然日跨零点旧批失效；STOP/HALT/103/429/503 整批停、不续接；解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | 团队 `reports/T-A150.md`；`docs/contracts/C2-successors.md` (b)–(c) |
@@ -96,7 +96,7 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 | 数据就绪：真调麦蕊（含验证、首次小实调） | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批 | `docs/plan-phase2-next.md` §1；`docs/contracts/C2-successors.md` (c) |
 | 本地栈交付后：生产部署 | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否指国内服务器生产部署未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/plan.md` §8 T-B79；`docs/plan-phase2-next.md` §2 P2N-10 |
 | 存储/维护：删用户数据（含保留策略清理） | 关口：需用户本人批准 | `docs/contracts/C2-successors.md` (b)；PR #141（T-B143）与团队 `reports/T-B143.md` |
-| 建议/通知或授权询问：对外发送 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；团队 `reports/T-A152.md` |
+| 建议/通知或授权询问：以用户名义对外发送 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；团队 `reports/T-A152.md` |
 | 熔断恢复：解除 HALT（文件与 DB 状态均包括） | 关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | `docs/contracts/C2-successors.md` (b) |
 | 采集启用：恢复出网 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1 |
 | 历史补齐：backfill --apply | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否属「`--apply` 续批」未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/contracts/daily-bars-source.md` §9.4、§9.7；`docs/contracts/C2-successors.md` (b) |
@@ -175,7 +175,7 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 | 步骤号 | 内容 | 覆盖 A/B | 负责角色 | 对应已有单号或建议新单 | 依赖（前置步骤/单号/PR） | 是否需真调 | 验收信号 |
 |---|---|---|---|---|---|---|---|
 | S01 | 北交所历史分路由、920 判定共用映射；旧码识别后跳过，不自动转码；错后缀只读盘点。以源契 §10.2–§10.7 为准，BJ 单位未确认不写库。 | A01；B01 | 架构师、后端、测试、运维 | 已有 T-A157→T-B149；T-B146c 实测 | T-B146b 结论；PR #152；T-B143w 在 T-B149 前 | 实现不需；§10.7 剩余项需，按 [threat-model](threat-model.md)「硬红线」两列表审批；仅引用 T-B146c 原授权 | 源契 §10.6 的全部 `test_ta157_*` 通过、CI 绿；只读 SQL 按代码/来源/日期及目标缺失、同值、异值输出计数；§10.7 各项逐项标已验证或未验证。 |
-| S02 | 日 K 完成版、同源非完成版替换和证据版本链；晚批指标/榜单独立留存。以快照契 §14 为准；替换仅待 T-A156 定稿后实施，不倒灌旧快照。 | A02、A03、A04；B14、B20、B33 | 架构师、后端、测试、运维 | 已有 T-A156、T-B148；建议新单 T-B151、T-T83 | S01；T-A156 在 T-B146b 后；T-B148 依赖 PR #150、T-B143w、T-B149 | 离线不需；补取需，按 [threat-model](threat-model.md)「硬红线」两列表审批；真实条件更新亦按 [threat-model](threat-model.md)「硬红线」两列表审批 | 非完成版只读统计有日期/标的/来源分布；T-A156 定稿；快照契 §14.3 用例及补写的 `test_backfill_rows_visible_next_snapshot` 通过；旧快照指纹不变。 |
+| S02 | 日 K 完成版、同源非完成版替换和证据版本链；晚批指标/榜单独立留存。以快照契 §14 为准；替换仅待 T-A156 定稿后实施，不倒灌旧快照。 | A02、A03、A04；B14、B20、B33 | 架构师、后端、测试、运维 | 已有 T-A156、T-B148；建议新单 T-B151、T-T83 | S01；T-A156 在 T-B146b 后；T-B148 依赖 PR #150、T-B143w、T-B149 | 离线不需；补取需，按 [threat-model](threat-model.md)「硬红线」两列表审批；真实条件更新亦按 [threat-model](threat-model.md)「硬红线」两列表审批；若属删改用户数据，归该表用户本人批准列「删除用户数据」（见本节 §7.7） | 非完成版只读统计有日期/标的/来源分布；T-A156 定稿；快照契 §14.3 用例及补写的 `test_backfill_rows_visible_next_snapshot` 通过；旧快照指纹不变。 |
 | S03 | 统一传输与业务错误包络、证书/模块权益、接口独立限流及加权配额；区分无效证书、缺包、参数错误、缺数据与停机，覆盖域名/重定向/解压和本人隔离。以源契 §9.3–§9.4、§10.5 为准。 | A05–A19、A39、A43 | 架构师、后端、测试、运维 | 建议新单 T-A160、T-B152、T-T83；复用 T-B146、T-B147、T-T82 | S01、S02 集成口径；T-B146 在 T-B144 后，T-B147 在 T-B145 后，T-T82 在 T-B146 后 | 合成包络不需；模块权益和出口实测需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | T-A160 定稿；合成 HTTP/文本/业务码矩阵全部有分类；停止后无重试/续接，预算拒绝时无外呼；T-T82 连库链及加权扣账、独立桶用例通过，CI 绿。 |
 | S04 | 沪深全历史窗口贯穿请求、规范化、落盘和重读；旧账本另列扩窗缺口；复权仍存 none，gbbq 缺因子保留 gap。以源契 §9.2、§10.4 及多源契 §2.5、§4 为准。 | A20、A21、A31；B02 | 后端、研究员、测试 | 已有 T-B149、T-B146c、T-T81；复用 PN-03 | S01–S03、S05 日历；T-A153；全历史实跑前须 §10.7 证据 | 实现不需；深度核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批；不沿用旧验证余额 | `test_ta157_optional_window_url`、`test_ta157_explicit_window`、`test_ta157_validate_early_bar`、`test_ta157_old_window_not_complete` 通过；首末日期/缺口/截断证据齐备才称完整。 |
 | S05 | 历史业务日历、未来覆盖与验证日历分离；麦蕊年历仅作可选核对，不能把验证消费者成功当业务日历已补齐。以多源契 §2.2、§5 C8 为准。 | B03 | 架构师、后端、测试、DS | 建议新单 T-A161、T-B153；复用 PN-03、PN-10 | S03；T-A153；矩阵 PR #136 表述同步 | 离线补齐不需；麦蕊核对需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 合并日历与指数日集合差异清单、来源摘要及未覆盖年份可读；跨年窗口合成用例通过；未知未来日期保留 `calendar_not_covered`。 |
@@ -287,8 +287,8 @@ T-B148 按其任务单顺带拒绝「回填批型＋空窗口」，是快照契 
 | backfill --apply | **按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否属「`--apply` 续批」未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准**；先提交具体范围、批型预算、覆盖证据和原账本关联，不清空已完成标记伪造新额度。 |
 | 恢复出网 | **需用户本人批准**；提交出口与进程核对方案，沿用任务适用授权，不因换域名或修路由默认恢复。 |
 | 解除 HALT（文件、数据库或证书相关停机） | **按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批**；保留原因、累计计数和停止证据；上游宣称次日恢复不等于本地获准续跑。 |
-| 通达信真实全量导入 | **已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩**（见 [threat-model](threat-model.md)「硬红线」）；先核对来源清单、摘要、只读挂载和多源契验收；本节不扩展既往导入授权。 |
-| 对外发送或共享研究材料 | **需用户本人批准**；保留 A43 本人隔离边界，不把技术可读当分发授权。 |
+| 通达信真实全量导入 | **已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩**（见 [threat-model](threat-model.md)「硬红线」）；先核对来源清单、摘要、只读挂载和多源契验收（在用户电脑只读挂载通达信目录是否已被 t1110u 覆盖未验证，未证实前挂载仍须用户本人同意）；本节不扩展既往导入授权。 |
+| 以用户名义对外发送或共享研究材料 | **需用户本人批准**；保留 A43 本人隔离边界，不把技术可读当分发授权。 |
 
 T-B146c 唯一引用的专项授权：`/workspace/team/rules/TEAM-RULES.md`「11-14 21:53 MST｜用户 t1203s4075 原话」及 `tasks/T-B146c.md`，总计最多 3 次、间隔至少 2 秒，仅覆盖源契 §10.7 第 1–5 项，不写库、不外发行情行；遇 STOP、101、103、429、503 或其他报错立即停。
 该授权不保证五项全部验证完成；剩余不确定项继续标未验证，不追加调用，不借用 T-B146a/b 或其他回填授权，不自动解除旧 HALT。此次文档任务不执行真调或库存统计。

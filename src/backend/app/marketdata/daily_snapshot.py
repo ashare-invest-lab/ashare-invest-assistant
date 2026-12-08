@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.common.errors import AppError, ErrorCode
 from app.db.tables.licences import user_data_licence_holds as licence_holds
 from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars, securities, trading_calendar
@@ -271,9 +273,16 @@ def _mairui_unbound(row: object, active: uuid.UUID | None) -> bool:
     return active is None or _col(row, "source_licence_id") != active
 
 
-def build_owned_snapshot(
+@dataclass
+class DailySource:
+    id: uuid.UUID
+    hash: str
+    items: dict[str, Any]
+
+
+def prepare_owned_snapshot(
     conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
-) -> tuple[uuid.UUID | None, tuple[str, ...]]:
+) -> tuple[DailySource | None, tuple[str, ...]]:
     is_open = covered(conn, trade_date)
     if not is_open:
         return None, ()
@@ -373,6 +382,29 @@ def build_owned_snapshot(
     }
     digest = manifest_hash(items)
     ident = _snapshot_id(owner, trade_date, digest)
+    source = DailySource(ident, digest, items)
+    _existing_owned_snapshot(conn, owner, source)
+    return source, issues
+
+
+def _existing_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource) -> bool:
+    prior = conn.execute(select(data_snapshots).where(data_snapshots.c.id == source.id)).first()
+    if prior is None:
+        return False
+    row = prior._mapping
+    if row["user_id"] != owner or row["hash"] != source.hash:
+        raise ValueError("owned_snapshot_hash_conflict")
+    if row["purpose"] != "report" or row["licence_id"] is not None:
+        raise AppError(ErrorCode.NOT_FOUND)
+    if row["items"] != source.items or manifest_hash(row["items"]) != source.hash:
+        raise ValueError("owned_snapshot_hash_conflict")
+    return True
+
+
+def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource) -> None:
+    ident, digest, items = source.id, source.hash, source.items
+    if _existing_owned_snapshot(conn, owner, source):
+        return
     conn.execute(
         pg_insert(data_snapshots)
         .values(
@@ -386,7 +418,15 @@ def build_owned_snapshot(
         )
         .on_conflict_do_nothing(index_elements=[data_snapshots.c.id])
     )
-    existing = conn.execute(select(data_snapshots).where(data_snapshots.c.id == ident)).one()
-    if existing.user_id != owner or existing.hash != digest:
+    if not _existing_owned_snapshot(conn, owner, source):
         raise ValueError("owned_snapshot_hash_conflict")
-    return ident, issues
+
+
+def build_owned_snapshot(
+    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
+) -> tuple[uuid.UUID | None, tuple[str, ...]]:
+    source, issues = prepare_owned_snapshot(conn, owner, trade_date, now=now)
+    if source is None:
+        return None, issues
+    store_owned_snapshot(conn, owner, source)
+    return source.id, issues

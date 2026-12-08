@@ -362,7 +362,7 @@ class World:
         point: str | None,
         *,
         at: dt.datetime,
-        days: int = 3,
+        days: int | None = 3,
         level: str = "warning",
         unreferenced: tuple[dict[str, Any], ...] = (),
     ) -> None:
@@ -1484,6 +1484,39 @@ def test_retry_ignores_timestamp_only_on_cleared_row(
     )
 
 
+@pytest.mark.parametrize("days", [None, 3], ids=["cooling-disabled", "cooling-enabled"])
+def test_new_risk_episode_rejects_future_trigger(world: World, days: int | None) -> None:
+    owner = world.owner()
+    tables = (risk_events, user_restrictions, suggestions, data_snapshots)
+    before = [world.rows(table) for table in tables]
+    assert before[:2] == [[], []]
+
+    evaluated_at = _bj(2, 10)
+    triggered_at = _bj(2, 11)
+    at = _bj(2, 12)
+    stop = observation(events.STOP_LOSS_TIME, triggered_at.isoformat(), triggered_at, "synthetic")
+    with (
+        world.engine.begin() as conn,
+        pytest.raises(ValueError, match=r"^risk_event_time_invalid$"),
+    ):
+        events.prepare(
+            conn,
+            [],
+            owner=owner.user,
+            account_id=owner.account,
+            instance_id=owner.instance,
+            code=CODE,
+            name="虚构证券",
+            controls=[_stop_loss_control([stop.id])],
+            evidence=[stop.model_dump(mode="json")],
+            at=at,
+            evaluated_at=evaluated_at,
+            cooling_off_days=days,
+        )
+
+    assert [world.rows(table) for table in tables] == before
+
+
 def test_retry_after_clear_rejects_future_stop_time(
     world: World, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1884,13 +1917,11 @@ def test_expiry_during_transaction(world: World) -> None:
     [
         pytest.param(
             "same-time",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
         "disabled",
         "calendar-gap",
         pytest.param(
             "already-blocked",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )
@@ -2007,7 +2038,6 @@ def test_archive_retained_candidate_skipped(world: World) -> None:
         pytest.param(
             True,
             id="same-time",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )
@@ -2054,12 +2084,10 @@ def test_archive_candidate_before_last_control(world: World, same_time: bool) ->
         pytest.param(
             False,
             id="released",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
         pytest.param(
             True,
             id="drafted",
-            marks=pytest.mark.xfail(strict=True, reason="T-M1206-CD-03"),
         ),
     ],
 )
