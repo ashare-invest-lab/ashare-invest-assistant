@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -63,6 +64,7 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
     now = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
     root = tmp_path / "receipts"
     root.mkdir()
+    monkeypatch.setattr(bench, "CODES", (BENCHMARK,))
     monkeypatch.setattr(bench, "ROOT", root)
     monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
@@ -117,7 +119,7 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
                     ).isoformat(),
                     quota_basis="rate_only",
                     quota_reference="fixture",
-                    max_calls_per_licence_day=2,
+                    max_calls_per_licence_day=7,
                 )
             )
         )
@@ -272,6 +274,103 @@ def test_two_sessions_through_worker(db, tmp_path, monkeypatch):
     assert len(calls) == 6
 
 
+def test_six_indices_use_seven_call_daily_grant_and_no_replay(db, tmp_path, monkeypatch):
+    engine, _ = db
+    names = {
+        "000001.SH": "上证指数",
+        "399001.SZ": "深证成指",
+        "399006.SZ": "创业板指",
+        "000300.SH": "沪深300",
+        "000905.SH": "中证500",
+        "000688.SH": "科创50",
+    }
+    assert bench.CODES == tuple(names)
+    assert bench.DAILY_CAP == len(bench.CODES) + 1 == 7
+    assert bench.SCOPE.split(",") == [
+        LIST_PATH,
+        *(index_bars.HISTORY_PATH.format(code=code) for code in bench.CODES),
+    ]
+    template_path = (
+        Path(__file__).resolve().parents[3]
+        / "deploy/runbooks/index-benchmark-close-seven.json.template"
+    )
+    template = json.loads(template_path.read_text())
+    assert template["endpoint"] == bench.SCOPE
+    assert template["max_calls_per_licence_day"] == bench.DAILY_CAP
+
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        conn.execute(insert(trading_calendar).values(date=FIRST, is_open=True))
+    now = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    receipt = root / f"{bench.PREFIX}{licence}.json"
+    receipt.write_text(json.dumps({
+        "kind": bench.KIND,
+        "endpoint": bench.SCOPE,
+        "user_id": str(owner),
+        "licence_id": str(licence),
+        "not_before": (now - dt.timedelta(hours=1)).isoformat(),
+        "expires_at": (now + dt.timedelta(hours=1)).isoformat(),
+        "quota_basis": "rate_only",
+        "quota_reference": "fixture",
+        "max_calls_per_licence_day": 7,
+    }))
+    _forge_root_readonly(monkeypatch, receipt)
+    grant = bench._grant(receipt, now)
+    assert grant is not None and grant.cap == 7
+
+    monkeypatch.setattr(bench, "_eligible", lambda *_: True)
+    monkeypatch.setattr(bench, "routine_close_pending", lambda *_: False)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fictional")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    monkeypatch.setattr(
+        egress,
+        "_https_get",
+        lambda *_args, **_kwargs: pytest.fail("test must use the injected sender"),
+    )
+    calls = []
+    history_paths = {index_bars.HISTORY_PATH.format(code=code): code for code in bench.CODES}
+    send = egress.mairui_get
+
+    def wire(path, supplied, query="", *, decimal):
+        assert supplied == "fictional" and decimal
+        calls.append(path)
+        if path == LIST_PATH:
+            assert not query
+            return 200, [
+                {"dm": code, "mc": names[code], "jys": code[-2:]} for code in bench.CODES
+            ]
+        code = history_paths[path]
+        assert query == history_query(FIRST, FIRST)
+        return 200, [{"t": str(FIRST), "dm": code, **dict.fromkeys("ohlc", "12")}]
+
+    def adapter(**kwargs):
+        return daily_lists.daily_bars_seam(send, sender=wire, **kwargs)
+
+    monkeypatch.setattr(egress, "mairui_get", adapter)
+    core = IngestCore(settings.business.ingest.licences, engine=engine)
+    bench.tick(engine, core, clock=lambda: now)
+    assert calls == [LIST_PATH, *history_paths]
+    with engine.connect() as conn:
+        assert set(conn.scalars(select(index_daily_bar_versions.c.code))) == set(bench.CODES)
+        log = ingest_request_log.c
+        rows = conn.execute(select(log.endpoint_key).where(log.requester == bench.KIND)).all()
+    assert len(rows) == 7
+    assert sum(row.endpoint_key == "index_bars.list" for row in rows) == 1
+    assert sum(row.endpoint_key == index_bars.ENDPOINT_KEY for row in rows) == 6
+    bench.tick(engine, core, clock=lambda: now)
+    assert len(calls) == 7
+
+
 @pytest.mark.parametrize(
     ("case", "rows", "directory_status", "projected"),
     [
@@ -313,8 +412,10 @@ def test_directory_outcomes_through_heartbeat(
     now = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
     root = tmp_path / "receipts"
     root.mkdir()
+    monkeypatch.setattr(bench, "CODES", (BENCHMARK,))
     monkeypatch.setattr(bench, "ROOT", root)
     monkeypatch.setattr(bench, "BENCHMARK", target)
+    monkeypatch.setattr(bench, "CODES", (target,))
     monkeypatch.setattr(bench, "SCOPE", f"{LIST_PATH},{history_path}")
     monkeypatch.setattr(index_bars, "APPROVED", (target,))
     receipt = root / f"{bench.PREFIX}{licence}.json"
@@ -322,7 +423,7 @@ def test_directory_outcomes_through_heartbeat(
         "kind": bench.KIND, "endpoint": bench.SCOPE, "user_id": str(owner), "licence_id": str(licence),
         "not_before": (now - dt.timedelta(hours=1)).isoformat(),
         "expires_at": (now + dt.timedelta(hours=1)).isoformat(),
-        "quota_basis": "rate_only", "quota_reference": "fixture", "max_calls_per_licence_day": 2,
+        "quota_basis": "rate_only", "quota_reference": "fixture", "max_calls_per_licence_day": 7,
     }))
     _forge_root_readonly(monkeypatch, receipt)
     monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
@@ -414,6 +515,7 @@ def close_slot(market_close, monkeypatch):  # noqa: F811
     w.before_index_reply = None
     root = w.root / "index-receipts"
     root.mkdir()
+    monkeypatch.setattr(bench, "CODES", (BENCHMARK,))
     monkeypatch.setattr(bench, "ROOT", root)
     monkeypatch.setattr(daily_lists, "HALT", w.halt)
     monkeypatch.delenv("MAIRUI_MODE", raising=False)
@@ -450,7 +552,7 @@ def close_slot(market_close, monkeypatch):  # noqa: F811
             "kind": bench.KIND, "endpoint": bench.SCOPE, "user_id": str(owner),
             "licence_id": str(licence), "not_before": w.stamp.replace(hour=16).isoformat(),
             "expires_at": w.stamp.replace(hour=21).isoformat(),
-            "quota_basis": "rate_only", "quota_reference": "fixture", "max_calls_per_licence_day": 2,
+            "quota_basis": "rate_only", "quota_reference": "fixture", "max_calls_per_licence_day": 7,
         }))
         _forge_root_readonly(monkeypatch, p)
         return p
