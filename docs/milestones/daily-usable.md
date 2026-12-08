@@ -7,7 +7,7 @@
 - **禁投冷静期**：手工限制和 CD-02 已进入 8080 等价树，本人操作与自动止损触发未验证，CD-03 实现和契约待合入。
 - **复盘页**：笔记与不可变版本已进入 8080 等价树，本人保存重读与成交证据未验证，实际成交四项结果指标待定稿。
 
-距「每天可用」还差 **估算 9–12 单**，距路线图定义的「彻底完成」还差 **估算 21–30 单**，后者含三块阶段二 **12–18 单**。四项尚未满足日用放行条件，本地栈大同步暂不放行。估算出处为 2026-12-08 团队报告 `T-A1208-ROADMAP.md`「总评」。
+距「每天可用」还差 **估算 9–12 单**，距「彻底完成」还差 **估算 21–30 单**，后者含三块阶段二 **12–18 单**。四项尚未满足日用放行条件，本地栈大同步暂不放行。估算出处为 2026-12-08 `T-A1208-ROADMAP.md`（团队报告，不在仓库）「总评」。
 
 ## 一、版本与运行登记
 
@@ -15,12 +15,12 @@
 | --- | --- |
 | 主线 | `origin/main@07c44512`，#891 于 2026-12-07 23:39 MST 合入。 |
 | 8080 运行树 HEAD | `main-live@9414a265`，运行树合并提交 `SYNC-MAIN-1207D`，父提交为 `48a61636` 和 `63804ff7`。 |
-| 8080 等价主线树 | `origin/main@63804ff7`（#850）。路线图记录 `git diff --stat 63804ff7 9414a265` 为空。下文「已上 8080」按等价树中的功能代码判定。 |
-| 8080 健康读数 | 2026-12-08 北京时间 16:14 只读 GET `/api/v1/health` 返回 `status=ok`、`db/redis/ingest=ok`、`version=0.1.0`，`/version` 返回 200。健康接口仅确认进程和依赖在线，提交号据运行树查证。出处为路线图「版本、停采与证据口径」及 [API 契约](../api-contract.md) §7.10。 |
+| 8080 等价主线树 | `origin/main@63804ff7`（#850）。`T-A1208-ROADMAP.md`（团队报告，不在仓库）记录 `git diff --stat 63804ff7 9414a265` 为空。下文「已上 8080」按等价树中的功能代码判定。 |
+| 8080 健康读数 | 2026-12-08 北京时间 16:14 只读 GET `/api/v1/health` 返回 `status=ok`、`db/redis/ingest=ok`、`version=0.1.0`，`/version` 返回 200。健康接口仅确认进程和依赖在线，提交号据运行树查证。出处为 `T-A1208-ROADMAP.md`（团队报告，不在仓库）「版本、停采与证据口径」及 [API 契约](../api-contract.md) §7.10。 |
 | 8080 构建、迁移与会话 | 镜像构建标识、数据库实际迁移版本、本人真实会话走页均未验证。 |
-| 已有 CI 回执 | 路线图在 2026-12-08 登记 `07c44512` 的 CI（48004018986）与 secret scan（48004018908），以及 `63804ff7` 的 CI（47924913470）成功。下列命名用例已核对定义，逐用例实际执行未验证。 |
+| 已有 CI 回执 | `T-A1208-ROADMAP.md`（团队报告，不在仓库）在 2026-12-08 登记 `07c44512` 的 CI（48004018986）与 secret scan（48004018908），以及 `63804ff7` 的 CI（47924913470）成功。下列命名用例已核对定义，逐用例实际执行未验证。 |
 
-已合入主线、未进入 8080 的范围由 `git log 07c44512 ^63804ff7` 列出，共 **47 个提交、14 个第一父级 PR**。按合入顺序为 #873、#875、#874、#877、#878、#880、#879、#881、#884、#885、#883、#888、#889、#891。运行代码差异仅 #883（`0ae4ecdd`），变更 `src/frontend/src/api/aggregateQuoteSource.ts`、`src/frontend/src/api/queries.ts`、`src/frontend/src/app/streamEvents.ts`，包括共享的登录后 `/me` 身份复核和特定报价的 stale 恢复。#891 只改测试钩子隔离，其余为文档。出处为 `git diff --stat 63804ff7 07c44512 -- src tests` 及路线图。
+已合入主线、未进入 8080 的范围由 `git log 07c44512 ^63804ff7` 列出，共 **47 个提交、14 个第一父级 PR**。按合入顺序为 #873、#875、#874、#877、#878、#880、#879、#881、#884、#885、#883、#888、#889、#891。运行代码差异仅 #883（`0ae4ecdd`），变更 `src/frontend/src/api/aggregateQuoteSource.ts`、`src/frontend/src/api/queries.ts`、`src/frontend/src/app/streamEvents.ts`，包括共享的登录后 `/me` 身份复核和特定报价的 stale 恢复。#891 只改测试钩子隔离，其余为文档。出处为 `git diff --stat 63804ff7 07c44512 -- src tests` 及 `T-A1208-ROADMAP.md`（团队报告，不在仓库）。
 
 <details>
 <summary>47 个提交的短 SHA</summary>
@@ -48,7 +48,7 @@ d868d24b 56a095ec 7519d4b6 f617703d 530125d6 e4270df7 3e4ec3cf 337ed6c7
 | 关键测试 | `tests/backend/unit/test_m1206_rt01_change_pct.py` 的 `test_rt01_intraday_fetched_daily_row_not_promoted_to_formal_close`，`tests/backend/unit/test_rt03_adj01_quotes_pg.py` 的 `test_rt03_quotes_1500`、`test_rt03_quotes_1710`，`tests/backend/unit/test_tt119_daily_usable_http.py` 的 `test_tt119_realtime_quotes_unusable_certificate_cannot_borrow_other_user`，`tests/backend/unit/test_slice1_be3_sse.py` 的 `test_be1_be3_collection_publishes_owner_quote_frame_in_section8_shape`。#883 前端用例见 `src/frontend/src/api/T-M1207-ADJ06-me-blank.test.tsx` 的「M2 登录 200 后仍执行 Cookie 复核并确认 /me 返回的用户」及 `src/frontend/src/app/T-M1207-ADJ06-stream-stale.test.tsx` 的「S2 北京时间同日的及时 SSE 将超龄 stale 解除为 fresh」。 |
 | 已上 8080 | **部分**。后端至 #850、原终端和实时客户端在 `63804ff7`，#883 客户端差异见第一节。目标正式构建未验证。 |
 | 真实数据可见 | 未验证。缺本人盘中报价连续进展、真实 SSE 实收、旧缓存及量额口径的现场证据。 |
-| 验收层级与日期 | 2026-12-08 核对主线源码、用例定义和已有 CI 回执。同日 ADJ06 隔离浏览器 S2 盘中轮询通过。S3 隔离临时构建 `0ae4ecdd` 有重连后补读 304 和游标续传的时序证据，终端截图和修复版整体验证仍待补。出处为团队报告 `M1206-RT-03-ADJ-06/S2-intraday.md`「续做复核与总结论」、`M1206-RT-03-ADJ-06/S3-resync.md`「本轮结论」及续跑记录。8080 正式构建与浏览器走查未验证。 |
+| 验收层级与日期 | 2026-12-08 核对主线源码、用例定义和已有 CI 回执。同日 ADJ06 隔离浏览器 S2 盘中轮询通过。S3 隔离临时构建 `0ae4ecdd` 有重连后补读 304 和游标续传的时序证据，终端截图和修复版整体验证仍待补。出处为 `M1206-RT-03-ADJ-06/S2-intraday.md`（团队报告，不在仓库）「续做复核与总结论」、`M1206-RT-03-ADJ-06/S3-resync.md`（团队报告，不在仓库）「本轮结论」及同组续跑记录。8080 正式构建与浏览器走查未验证。 |
 | 本人使用证据 | 未验证。须在目标网关以本人会话查看首次加载、时点与来源、空态、过期和恢复，以及断线后重读。 |
 | 在途 PR 与缺口 | #882 正式行接管和零写入批时点校验，#876 HTTP 入站校验，#862 可空字段及空串规则，#870 局部空值清理，#849 跨时区瞬时排序和北京日渲染。#893 为采集恢复回归候选。RT-04 取本人供数实收，X-01 核正式构建和网关。 |
 
@@ -106,8 +106,8 @@ d868d24b 56a095ec 7519d4b6 f617703d 530125d6 e4270df7 3e4ec3cf 337ed6c7
 
 | 数据集 | 最后可证实回执 | 停采与恢复状态 |
 | --- | --- | --- |
-| 正式日线 | 最后可核证的现场记录为 `mairui-daily-bars` HALT，原因 `limit_103_or_429`。最后成功的同许可采集回执及日期未验证。 | 最后可核证状态仍未清。2026-12-08 北京时间 12:46，t1828/t1834u 授权本次 TB-09 正式清闩。清闩执行回执、库内状态及之后同许可采集回执未验证，授权后的闩状态与恢复未验证。出处为路线图「版本、停采与证据口径」。 |
-| 盘中实时 | 本人实时实收的最后回执、时点及连续更新未验证。2026-12-08 ADJ06 S2/S3 为隔离浏览器回执。 | 盘中实时停采及恢复状态独立核证，目前未验证。出处为路线图「实时行情」。 |
+| 正式日线 | 最后可核证的现场记录为 `mairui-daily-bars` HALT，原因 `limit_103_or_429`。最后成功的同许可采集回执及日期未验证。 | 最后可核证状态仍未清。2026-12-08 北京时间 12:46，t1828/t1834u 授权本次 TB-09 正式清闩。清闩执行回执、库内状态及之后同许可采集回执未验证，授权后的闩状态与恢复未验证。出处为 `T-A1208-ROADMAP.md`（团队报告，不在仓库）「版本、停采与证据口径」。 |
+| 盘中实时 | 本人实时实收的最后回执、时点及连续更新未验证。2026-12-08 ADJ06 S2/S3 为隔离浏览器回执，出处见第二节「实时行情」。 | 盘中实时停采及恢复状态独立核证，目前未验证。出处为 `T-A1208-ROADMAP.md`（团队报告，不在仓库）「实时行情」。 |
 
 ## 四、冷静期与复盘专项登记
 
@@ -115,7 +115,7 @@ d868d24b 56a095ec 7519d4b6 f617703d 530125d6 e4270df7 3e4ec3cf 337ed6c7
 | --- | --- | --- |
 | 手工限制 | #837/#580/#584。本人列表、新建、到期、删除及候选重判可以独立走查。 | 等价树 `63804ff7` 收录实现。目标验收合成最终 SHA、逐用例实际执行和本人最终签字均未验证。 |
 | CD-02 止损冷静期 | #842 事务、幂等与日历边界。`config/risk_controls.yaml` 的 `cooling_off_after_stop` 默认关闭，`days=3`。生产开关、N 的适用依据、事件及日历可用性未验证。 | 等价树 `63804ff7` 收录实现。目标验收合成最终 SHA、隔离 PG 用例实际执行和最终签字均未验证。 |
-| CD-03 | #865 同批次候选归档、符合条件的原草案恢复、统一锁序及保存点复核，#890 契约定稿草稿。两者待合入。 | `8c26fc4d` 复审关闭了旧头 `bea0145e` 的当轮专项阻断，#890 引用该头 CI 47983104495；但随后 T-T1208-CD03-COVER 架构复核（对象同为 `8c26fc4d`）判定 7 条覆盖缺口（021、022、023、083、097、118、124）挡 #865 合入，已派测试补进 #865 分支。截至 2026-12-08 01:40 MST #865 头为 `b5910dd4`，这 7 条是否已补齐、同头 CI 48018073958 结果均未验证。#865 与 #890 合成最终 SHA、该 SHA 的专项/隔离 PG 和 CI 实跑结果、最终签字均未验证。出处为团队报告 `T-T1208-CD03-COVER.md`「架构复核」、`M1206-CD-03-review-arch.md` 对应复审及路线图。 |
+| CD-03 | #865 同批次候选归档、符合条件的原草案恢复、统一锁序及保存点复核，#890 契约定稿草稿。两者待合入。 | `8c26fc4d` 复审关闭了旧头 `bea0145e` 的当轮专项阻断，#890 引用该头 CI 47983104495；但随后 `T-T1208-CD03-COVER.md`（团队报告，不在仓库）的架构复核（对象同为 `8c26fc4d`）判定 7 条覆盖缺口（021、022、023、083、097、118、124）挡 #865 合入，已派测试补进 #865 分支。截至 2026-12-08 01:40 MST #865 头为 `b5910dd4`，这 7 条是否已补齐、同头 CI 48018073958 结果均未验证。#865 与 #890 合成最终 SHA、该 SHA 的专项/隔离 PG 和 CI 实跑结果、最终签字均未验证。出处为 `T-T1208-CD03-COVER.md`（团队报告，不在仓库）「架构复核」、`M1206-CD-03-review-arch.md`（团队报告，不在仓库）对应复审及 `T-A1208-ROADMAP.md`（团队报告，不在仓库）。 |
 
 | 复盘范围 | 当前基线 | 待核证据 |
 | --- | --- | --- |
@@ -137,7 +137,7 @@ d868d24b 56a095ec 7519d4b6 f617703d 530125d6 e4270df7 3e4ec3cf 337ed6c7
 | X-01 四页正式构建与网关 | 构建交付、验收与用户本人 | 固定构建、确认迁移，在实际网关完成本人走查四卡场景并按第六节签字。若涉及生产部署，走第七节授权。 |
 | 供数扩展 | 供数与授权运维 | 全市场恢复及 BJ 准入须按唯一写入口及门闩验收，相关草稿 #761/#686/#664。个人日用概览可按可证的有限覆盖验收。 |
 
-阶段二按路线图「第二阶段余量」登记，估算沿用报告。
+阶段二按 `T-A1208-ROADMAP.md`（团队报告，不在仓库）「第二阶段余量」登记，估算沿用报告。
 
 | 大块 | 估算 | 责任与解阻证据 |
 | --- | --- | --- |
@@ -192,4 +192,55 @@ d868d24b 56a095ec 7519d4b6 f617703d 530125d6 e4270df7 3e4ec3cf 337ed6c7
 | #359（`77ce1235`） | 已合入市场概览契约。旧版待合入的字段、空态、批次键和 `MarketBasis` 改由第二、三节登记实现与待验收项。#280 是历史草案。 |
 | #349（`6de08f5f`）、#356/#362 | 已合入复盘、pending 与证据可见性。旧版曾引用 #349 草稿头 `3d93af9c`；现以 API §7.8.4 和第四节为准。 |
 | #333、#347、#352、#335 | 分别保留为复盘页跟进、实时字段与单位候选、资金流 PIT 候选、策略历史记录。当前日用状态见四卡及未验证参数。 |
-| #833（基线 `42d2289b`） | 旧版派单曾列 11 单，后续合入及待验收进展按 `T-A1208-ROADMAP.md` 2026-12-08 的四项表、总评和阶段二表登记。 |
+| #833（基线 `42d2289b`） | 旧版派单曾列 11 单，后续合入及待验收进展按 `T-A1208-ROADMAP.md`（团队报告，不在仓库） 2026-12-08 的四项表、总评和阶段二表登记。 |
+
+## 十、可复现验收步骤
+
+以下各项使用虚构夹具或 mock 栈。标为「需真 PG」的用例使用隔离 PostgreSQL 测试库；另需 Redis 的用例使用隔离 Redis。测试路径与用例定义按 `origin/main@07c44512` 静态核对，本文所列命令的执行结果及 8080 本人现场结果均未验证。以下后端入口统一省略 `/api/v1` 前缀。
+
+1. **页面路由。** 访问 `/terminal`、`/market`、`/restrictions`、`/reviews`，期望页面 HTTP 200。对应 API 为 `GET /quotes`、`GET /market/overview`、`GET /restrictions`、`GET /reviews`，均期望 200，分别断言 `items[]`、`trade_date`、`items[]`、`items[]`。API 用例见 `tests/backend/unit/test_quotes_empty_s3.py` 的 `test_bound_daily_close_is_stale_with_real_timestamps_and_stable_etag`，以及 `tests/backend/unit/test_tt119_daily_usable_http.py` 的 `test_tt119_market_overview_empty_shape`、`test_tt119_restrictions_empty_list_shape`、`test_tt119_reviews_empty_http_matrix_cell`。前端有 mock 路由渲染用例，见 `src/frontend/src/app/routes.test.tsx` 中「终端：三栏 + 底部面板、分隔条、恢复默认布局按钮、候选信号卡共识条」「/restrictions 渲染真实限制页」「/reviews 及详情渲染真实页，不回退占位」，以及 `src/frontend/src/pages/market/m1206-mo-02-sector-kind.test.tsx` 中「M1206-MO-02 概念延迟时不显示行业回执，指数和主宽度仍可读」。四页逐一断言页面 HTTP 200 并联查对应 API 的浏览器端到端用例**待新增**。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_quotes_empty_s3.py tests/backend/unit/test_tt119_daily_usable_http.py -q
+   pnpm -C src/frontend test src/app/routes.test.tsx src/pages/market/m1206-mo-02-sector-kind.test.tsx
+   ```
+
+2. **实时行情。** 调用 `GET /quotes?codes=999991.SH`、`GET /terminal`、`GET /stream`，均期望 200。在有合格供数的场景断言 `items[*].price`、`items[*].data_as_of`、`rows[*].quote` 和 SSE `quote.data_as_of` 非空。缺源场景保留 `data_status="unavailable"`、`gaps[*].reason="no_source"` 的判据。主线 `/quotes` 对持证空缓存的实际断言为 `not_yet_published`，无可用本人证书时，`/quotes` 断言 `data_licence_unavailable`。这两类场景按第三节口径核对。
+   - `tests/backend/unit/test_quotes_empty_s3.py` 的 `test_bound_daily_close_is_stale_with_real_timestamps_and_stable_etag`、`test_incomplete_latest_bar_falls_back_or_reports_no_source` 分别断言日线回落价与时点、缺合格回落时的空字段及 `not_yet_published`，`test_no_active_licence_skips_even_existing_daily_bars` 断言无可用本人证书时的缺口。第一项所列命令也可用于这两个用例和 `tests/backend/unit/test_tt119_daily_usable_http.py` 的 `test_tt119_realtime_quotes_empty_cache_is_unavailable_without_enqueue`，后者断言 HTTP 空读不入队。断线后采集任务不入队的专门断言**待新增**。
+   - `tests/backend/unit/test_rt03_adj01_quotes_pg.py` 的 `test_rt03_quotes_1500`、`test_rt03_quotes_1710`、`test_rt03_terminal_1500` 核对报价和终端选价及时点（需真 PG）。`tests/backend/unit/test_slice1_be3_sse.py` 的 `test_be1_be3_collection_publishes_owner_quote_frame_in_section8_shape` 断言 SSE HTTP 200、quote 帧的价格与 `data_as_of`，并模拟断线（需真 PG 和 Redis）。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_rt03_adj01_quotes_pg.py tests/backend/unit/test_slice1_be3_sse.py -q
+   ```
+
+3. **市场概览。** 调用 `GET /market/overview`，期望 200。断言 `trade_date`、`session`、`indices`、`breadth`、`regime`、`regime_position_range`、`turnover_total`、`data_status`、`data_as_of`、`gaps` 和 `basis` 路径存在。HTTP 字段检查见第一项的 `test_tt119_market_overview_empty_shape`。`tests/backend/unit/test_s12_market_public_json.py` 的 `test_public_market_model_preserves_every_json_field` 覆盖模型 JSON 往返，`tests/backend/unit/test_tt99_market_clock_fixed.py` 的 `test_open_day_sessions` 覆盖北京时间 15:00 进入闭市（需真 PG）。
+   - `tests/backend/unit/test_tt113_market_overview.py` 的 `test_market_overview_1500_and_1710_selection`、`test_market_overview_complete_intraday_batch` 覆盖收盘选源时点和盘中同批宽度、成交额。该文件的 `test_market_overview_bj_gate_stays_closed_below_twenty_clean_rows` 检查排除停牌和零量后不足 20 码仍拦截，运行能力缺失时走 `xfail`。正例 `test_market_overview_bj_gate_positive_requires_twenty_clean_pairs` 标为严格 `xfail`。两者使用虚构夹具，契约待合入，BJ 准入未验收，见第八节。
+   - `tests/backend/unit/test_gbe_gap_582_market_overview_pg.py` 的 `test_m1206_mo01_future_peer_outside_market_scope_blocks_legacy_batch_on_pg` 覆盖范围外同批未来行阻止提前读取旧格式批次（需真 PG）。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_s12_market_public_json.py tests/backend/unit/test_tt113_market_overview.py -q
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_tt99_market_clock_fixed.py tests/backend/unit/test_gbe_gap_582_market_overview_pg.py -q
+   ```
+
+4. **市场空态与资金流。** 调用 `GET /market/overview`、`GET /market/sector-flows?kind=industry`，均期望 200。断言概览的 `data_status`、`data_as_of`、`gaps` 符合主线最小结构，资金流的 `items=[]`、`data_as_of=null`、`gaps[*].reason="no_source"`。概览见第一项的 `test_tt119_market_overview_empty_shape`，资金流见 `tests/backend/unit/test_sector_flows_empty_s3.py` 的 `test_sector_never_obtained_has_all_six_explicit_empty_fields`。资金流 PIT 时点选择见 `tests/backend/unit/test_sector_fund_flows_pg.py` 的 `test_rows_arriving_after_the_cutoff_are_invisible_until_then`：截止时点晚于记录时刻时可见，早于记录时刻时 `items=[]`、`data_status="unavailable"`（需真 PG）。真实数据的 PIT 未验证，供数进展见第八节。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_sector_flows_empty_s3.py tests/backend/unit/test_sector_fund_flows_pg.py -q
+   ```
+
+5. **restrictions。** 调用 `GET /restrictions`、`POST /restrictions`、`DELETE /restrictions/{id}`，分别期望 200、201、200。断言空列表 `items=[]`、`next_cursor`、`gaps`，重复删除保留同一 `removed_at` 和 `status="removed"`，跨用户资源返回 404。
+   - `tests/backend/unit/test_tt119_daily_usable_http.py` 的 `test_tt119_restrictions_create_returns_201_and_json_paths`、`test_tt119_restrictions_other_user_resource_is_404` 覆盖创建和跨用户删除，复用第一项命令。
+   - `tests/backend/unit/test_tt127_restrictions_e2e.py` 的 `test_concurrent_delete_rechecks_and_empty_state_are_http_visible` 覆盖创建、并发重复删除和空列表，`test_list_projects_active_expired_missing_name_and_top_level_gaps` 覆盖列表顶层 `gaps`。`tests/backend/unit/test_tt127_delete_recheck_real_pg.py` 的 `test_tt127_delete_keeps_reason_covered_by_other_restriction_on_real_pg` 检查重判时保留仍被其他限制覆盖的原因。两份用例均需真 PG。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_tt127_restrictions_e2e.py tests/backend/unit/test_tt127_delete_recheck_real_pg.py -q
+   ```
+
+6. **reviews。** 逐一调用 `POST /reviews`、`POST /reviews/{id}/versions`、`GET /reviews`、`GET /reviews/{id}`、`GET /reviews/{id}/versions`、`GET /reviews/{id}/versions/{n}` 及手工成交入口 `POST /trades`。期望创建 201、读取 200、版本冲突 409、他人或不存在资源 404。断言各响应中相应对象顶层平铺 `data_status`、`data_as_of`、`gaps`（列表逐条核对），四项 `outcome_metrics.*.value=null`，pending 场景保留 `trades.import_commit_unproven`，`Evidence` 的 ID 可解析。
+   - `tests/backend/unit/test_tt128_reviews_e2e.py` 的 `test_post_reviews_freezes_four_empty_outcome_metrics_and_gaps`、`test_get_review_detail_without_version_has_empty_state_and_status`、`test_versions_keep_old_snapshot_metrics_and_evidence_frozen`、`test_import_commit_visibility_and_pit_do_not_make_zero_samples` 覆盖创建、详情、版本列表与历史冻结，以及未提交批次的 `no_source` 缺口（需真 PG）。未提交批次用例的实际状态断言为 `unavailable`。列表及缺失版本列表的 200/404 见第一项文件中的 `test_tt119_reviews_empty_http_matrix_cell`、`test_tt119_reviews_versions_http_matrix_cell`。
+   - `tests/backend/unit/test_tt110_reviews_v1_v4.py` 的 `test_v1_unknown_or_other_owner_is_404_without_leak`、`test_v2_version_base_conflict_has_current_version_no`、`test_v4_null_traded_at_beijing_1500_cutoff` 覆盖 404、409、成交证据 ID 及 UUID 解析。`tests/backend/unit/test_tb204_reviews_followup.py` 的 `test_tb216_manual_trade_keeps_created_and_traded_visibility`、`test_g_status_for_pending_keeps_non_outcome_snapshot_gaps` 在服务层核对手工成交可见性和 pending 场景保留缺口。手工成交录入 201 见 `tests/backend/api_app/test_rulings_t_b46_47_t_t25d.py` 的 `test_r6_manual_trade_code_and_fee`（需真 PG）。
+
+   ```sh
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_tt110_reviews_v1_v4.py tests/backend/unit/test_tb204_reviews_followup.py -q
+   PYTHONPATH=src/backend python3 -m pytest -c tests/pytest.ini tests/backend/unit/test_tt128_reviews_e2e.py tests/backend/api_app/test_rulings_t_b46_47_t_t25d.py::test_r6_manual_trade_code_and_fee -q
+   ```
