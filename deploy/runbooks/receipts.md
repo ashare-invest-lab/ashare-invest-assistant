@@ -53,7 +53,7 @@ deploy/scripts/compose.sh exec ingest ls -la /run/aia/receipts
 因此：
 
 - 只删 `/run/aia/receipts/` 下的文件、甚至换一只空的收据卷，**不会**让 ingest 恢复出网。
-- 只删停机标志文件同样不够：库一侧的暂停仍在；`ingest-halt.md` 写明「文件丢了也照样停」，解除必须先核对库侧条件，并**由用户本人确认**后再删本机标志。不要手工清理 `ops.data_licence_events`（`database.md` §6.1）。
+- 只删停机标志文件同样不够：库一侧的暂停仍在；`ingest-halt.md` 写明「文件丢了也照样停」，解除必须先核对库侧条件，并按 `ingest-halt.md`「解除停机标志」中的授权口径取得批准记录后再删本机标志。不要手工清理 `ops.data_licence_events`（`database.md` §6.1）。
 
 ## 主数据首次导入的一次性出网（编排者裁定 ④，2026-11-09）
 
