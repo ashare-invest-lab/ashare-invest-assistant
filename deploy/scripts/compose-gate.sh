@@ -89,21 +89,39 @@ fi
 say compose_up OK
 
 deadline=$(( $(date +%s) + WAIT_SECONDS ))
+row_pattern='^[^|]+\|[^|]+\|[^|]+$'
 while :; do
-  poststate="$("$DOCKER_BIN" ps --no-trunc \
+  if ! poststate="$("$DOCKER_BIN" ps --no-trunc \
     --filter "label=com.docker.compose.project=$project" \
-    --format '{{.Names}}|{{.State}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null)" \
-    || fail health_query
+    --format '{{.Names}}|{{.State}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null)"; then
+    rollback || fail rollback
+    fail health_query
+  fi
   healthy=1
   count=0
-  while IFS='|' read -r name state health; do
-    [ -n "$name" ] || continue
+  post_running='|'
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [[ ! "$line" =~ $row_pattern ]]; then
+      rollback || fail rollback
+      fail health_query
+    fi
+    IFS='|' read -r name state health <<< "$line"
     count=$((count + 1))
-    case "$state:$health" in
-      running:healthy|running:none) ;;
+    if [ "$state:$health" != running:healthy ]; then
+      healthy=0
+    fi
+    if [ "$state" = running ]; then
+      post_running+="$name|"
+    fi
+  done <<< "$poststate"
+  while IFS='|' read -r name state _; do
+    [ "$state" = running ] || continue
+    case "$post_running" in
+      *"|$name|"*) ;;
       *) healthy=0 ;;
     esac
-  done <<< "$poststate"
+  done <<< "$prestate"
   if [ "$count" -eq 0 ]; then
     healthy=0
   fi

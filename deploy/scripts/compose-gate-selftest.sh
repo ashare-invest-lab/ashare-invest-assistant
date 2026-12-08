@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Six fail-closed cases for compose-gate.sh. Everything is a temp PATH stub:
+# Nine fail-closed cases for compose-gate.sh. Everything is a temp PATH stub:
 # no real compose/docker/stack is contacted and no real secret directory is read.
 set -euo pipefail
 
@@ -38,11 +38,17 @@ esac
 SH
 cat > "$TMP/fake-docker" <<'SH'
 #!/bin/sh
+printf 'docker:%s\n' "$*" >> "$FAKE_LOG"
 case "$1" in
   ps)
-    if [ "${2-}" = "-a" ]; then printf '%s\n' "${FAKE_PRE-}"; else printf '%s\n' "${FAKE_POST-}"; fi
+    if [ "${2-}" = "-a" ]; then
+      printf '%s\n' "${FAKE_PRE-}"
+    else
+      [ "${FAKE_PS_FAIL:-0}" -eq 1 ] && exit 1
+      printf '%s\n' "${FAKE_POST-}"
+    fi
     exit 0 ;;
-  start) printf 'start:%s\n' "$2" >> "$FAKE_LOG"; exit 0 ;;
+  start) exit 0 ;;
 esac
 exit 0
 SH
@@ -55,6 +61,7 @@ run() {
   AIA_DOCKER_BIN="$TMP/fake-docker" \
   AIA_GUARD_WAIT_SECONDS=0 AIA_GUARD_POLL_SECONDS=0.05 \
   FAKE_LOG="$LOG" FAKE_PRE="${RUN_FAKE_PRE-}" FAKE_POST="${RUN_FAKE_POST-}" \
+  FAKE_PS_FAIL="${RUN_FAKE_PS_FAIL:-0}" \
   bash "$ROOT/deploy/scripts/compose-gate.sh" "$@"
 }
 fail() { printf 'SELFTEST FAIL: %s\n' "$*" >&2; exit 1; }
@@ -108,6 +115,22 @@ RUN_FAKE_PRE='' RUN_FAKE_POST='api|running|healthy' RUN_SECRETS_DIR="$TMP/secret
 tr '\n' ' ' < "$LOG" | grep -q 'compose:up' || fail "healthy did not start"
 ! tr '\n' ' ' < "$LOG" | grep -q 'compose:down' || fail "healthy rolled back"
 
+# 7. running without a healthcheck -> rollback to empty pre-state.
+RUN_FAKE_PRE='' RUN_FAKE_POST='api|running|none' RUN_SECRETS_DIR="$TMP/secrets" expect_fail "no-healthcheck-rollback" up
+tr '\n' ' ' < "$LOG" | grep -q 'compose:up' || fail "no healthcheck did not start"
+tr '\n' ' ' < "$LOG" | grep -q 'compose:down' || fail "no healthcheck did not rollback"
+
+# 8. a previously running container missing after up -> rollback non-empty state.
+RUN_FAKE_PRE=$'api|running\nworker|running' RUN_FAKE_POST='api|running|healthy' RUN_SECRETS_DIR="$TMP/secrets" expect_fail "missing-running-container-rollback" up
+tr '\n' ' ' < "$LOG" | grep -q 'compose:stop' || fail "missing container did not stop project"
+tr '\n' ' ' < "$LOG" | grep -q 'docker:start api' || fail "missing container did not restart api"
+tr '\n' ' ' < "$LOG" | grep -q 'docker:start worker' || fail "missing container did not restart worker"
+
+# 9. post-start docker ps failure -> rollback instead of direct failure.
+RUN_FAKE_PRE='' RUN_FAKE_PS_FAIL=1 RUN_SECRETS_DIR="$TMP/secrets" expect_fail "health-query-failure-rollback" up
+tr '\n' ' ' < "$LOG" | grep -q 'compose:up' || fail "health query failure did not start"
+tr '\n' ' ' < "$LOG" | grep -q 'compose:down' || fail "health query failure did not rollback"
+
 # All assertions: guard never reads or prints the sentinel password values.
 ! grep -q 'sentinel-' "$TMP/out" || fail "secret content printed"
-printf 'compose-gate-selftest: 6 classes passed\n'
+printf 'compose-gate-selftest: 9 classes passed\n'
