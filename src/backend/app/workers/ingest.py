@@ -373,7 +373,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_benchmark(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                     except Exception as exc:  # noqa: BLE001 - preserve worker heartbeat
                         logging.warning("benchmark close tick failed: %s", type(exc).__name__)
-                    if settings.daily_bars_snapshot_fallback_enabled:
+                    if settings.snapshot_fallback_enabled:
                         from app.ingest.daily_snapshot_fallback import (
                             tick as tick_snapshot_fallback,
                         )

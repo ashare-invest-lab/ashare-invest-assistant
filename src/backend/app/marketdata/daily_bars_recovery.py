@@ -350,6 +350,8 @@ def bar_status(
         return "licence_unavailable"
     if row is None:
         return "missing"
+    if row.source == "mairui_snapshot":
+        return "missing"
     bound = row.source == "mairui" and str(row.source_licence_id) == licence
     visible = (
         row.fetched_at and dt.datetime.combine(day, dt.time(15), BEIJING) <= row.fetched_at <= now

@@ -16,6 +16,7 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.ingest.daily_snapshot_fallback import tick
 from app.marketdata import daily_bars_recovery as recovery
+from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from app.marketdata.daily_finality import BEIJING, final_at
 from app.marketdata.realtime_close import SOURCE_KEY
 from sqlalchemy import func, insert, select, update
@@ -34,8 +35,8 @@ BATCH = uuid.UUID(int=9103)
 
 def settings(enabled=True, write=False):
     return SimpleNamespace(
-        daily_bars_snapshot_fallback_enabled=enabled,
-        daily_bars_snapshot_fallback_write_enabled=write,
+        snapshot_fallback_enabled=enabled,
+        snapshot_fallback_write_enabled=write,
         daily_bars_source="mairui",
         business=SimpleNamespace(
             realtime=SimpleNamespace(
@@ -134,7 +135,7 @@ def test_default_disabled_writes_zero(world):
 
 def test_marker_only_default_is_auditable_and_does_not_hide_formal_n1_gap(world):
     markers = []
-    assert settings().daily_bars_snapshot_fallback_write_enabled is False
+    assert settings().snapshot_fallback_write_enabled is False
     result = run(world, write=False, marker_sink=markers.extend)
     with world.connect() as conn:
         assert count_bars(conn) == 4
@@ -211,11 +212,38 @@ def test_existing_rows_are_preserved_and_only_missing_none_is_inserted(world):
         assert rows[0]["close"] == Decimal(8)
         assert rows[-1]["code"] == CODES[4]
         assert rows[-1]["adj_type"] == "none"
+        assert rows[-1]["source"] == "mairui_snapshot"
+        assert recovery.bar_status(conn, rows[-1], OWNER, str(LICENCE), DAY, NOW) == "missing"
         assert rows[-1]["trade_date"] == DAY
         assert rows[-1]["volume"] == Decimal(100)
         assert rows[-1]["fetched_at"] >= final_at(DAY)
     assert result["inserted"] == 1
     assert result["existing_preserved"] == 4
+
+
+def test_formal_collection_replaces_snapshot_fallback_row(world):
+    assert run(world)["inserted"] == 1
+    formal = DailyBar(
+        code=CODES[4], trade_date=DAY, adj_type="none",
+        open=Decimal(9), high=Decimal(9), low=Decimal(9), close=Decimal(9),
+        pre_close=None, volume=Decimal(200), amount=Decimal(2000), is_suspended=False,
+    )
+    with world.begin() as conn:
+        stats = upsert_daily_bars(
+            conn,
+            DailyBarsResult(bars=(formal,)),
+            source="mairui",
+            licence_id=LICENCE,
+            fetched_at=NOW + dt.timedelta(minutes=1),
+        )
+        assert stats.replaced == 1 and stats.conflicts == 0
+    with world.connect() as conn:
+        row = conn.execute(
+            select(daily_bars).where(daily_bars.c.code == CODES[4])
+        ).mappings().one()
+        assert row["source"] == "mairui"
+        assert row["close"] == Decimal(9)
+        assert count_bars(conn) == 5
 
 
 def test_missing_batch_writes_zero(world):

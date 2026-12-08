@@ -383,7 +383,8 @@ daily_bars = Table(
     PrimaryKeyConstraint("code", "trade_date", "adj_type"),
     one_of("adj_type", BarAdjust),
     CheckConstraint(
-        "source IS NULL OR source IN ('fake', 'mairui', 'tdx_local', 'mairui_index')",
+        "source IS NULL OR source IN "
+        "('fake', 'mairui', 'tdx_local', 'mairui_index', 'mairui_snapshot')",
         name="source_allowed",
     ),
     schema=MARKET,

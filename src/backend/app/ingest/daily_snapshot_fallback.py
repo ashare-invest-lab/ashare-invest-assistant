@@ -36,11 +36,11 @@ class SnapshotGapMarker:
 
 
 def startup_self_check(settings: Settings) -> str | None:
-    if settings.daily_bars_snapshot_fallback_write_enabled and not (
-        settings.daily_bars_snapshot_fallback_enabled
+    if settings.snapshot_fallback_write_enabled and not (
+        settings.snapshot_fallback_enabled
     ):
         return "daily_snapshot_fallback_write_requires_step"
-    if not settings.daily_bars_snapshot_fallback_enabled:
+    if not settings.snapshot_fallback_enabled:
         return None
     if settings.daily_bars_source != "mairui":
         return "daily_snapshot_fallback_source_invalid"
@@ -233,7 +233,7 @@ def tick(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     marker_sink: Callable[[tuple[SnapshotGapMarker, ...]], None] | None = None,
 ) -> Counter[str]:
-    if not settings.daily_bars_snapshot_fallback_enabled:
+    if not settings.snapshot_fallback_enabled:
         return Counter({"disabled": 1})
     if settings.daily_bars_source != "mairui":
         return _blocked("source_invalid")
@@ -302,14 +302,14 @@ def tick(
         totals["markers"] = len(markers)
         if marker_sink is not None:
             marker_sink(markers)
-        if not settings.daily_bars_snapshot_fallback_write_enabled:
+        if not settings.snapshot_fallback_write_enabled:
             totals["write_disabled"] = 1
             return totals
         if bars:
             stats = upsert_daily_bars(
                 conn,
                 DailyBarsResult(bars=bars, source_rows=len(bars)),
-                source="mairui",
+                source="mairui_snapshot",
                 licence_id=receipt.licence_id,
                 fetched_at=now,
             )

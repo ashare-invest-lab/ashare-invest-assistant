@@ -747,13 +747,14 @@ def upsert_daily_bars(
                     continue
                 if (
                     source == "mairui"
-                    and row["source"] == TDX_LOCAL_SOURCE
-                    and reconcile_sink is not None
+                    and row["source"] in {TDX_LOCAL_SOURCE, "mairui_snapshot"}
+                    and (row["source"] == "mairui_snapshot" or reconcile_sink is not None)
                     and (not local_reference_only or row["local_reference"])
                 ):
+                    audit_sink = reconcile_sink or _log_reconcile
                     replacement_id = str(uuid.uuid4())
                     for record in _replacement_audit(bar, row, replacement_id):
-                        reconcile_sink(record)
+                        audit_sink(record)
                     result_record: dict[str, object] = {
                         "kind": "replace_result",
                         "replacement_id": replacement_id,
@@ -769,7 +770,7 @@ def upsert_daily_bars(
                             daily_bars.c.code == bar.code,
                             daily_bars.c.trade_date == bar.trade_date,
                             daily_bars.c.adj_type == bar.adj_type,
-                            daily_bars.c.source == TDX_LOCAL_SOURCE,
+                            daily_bars.c.source == row["source"],
                         )
                         .values(
                             **vars(bar),
@@ -784,7 +785,7 @@ def upsert_daily_bars(
                     if count:
                         replacement_results.append(result_record)
                     else:
-                        reconcile_sink(dict(result_record, value="skipped"))
+                        audit_sink(dict(result_record, value="skipped"))
                     continue
                 if _bar_key(bar) == _value_key(row):
                     unchanged += 1
