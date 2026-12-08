@@ -3871,7 +3871,7 @@ admin:
 **4. 与 single-egress 锁、停机标志的关系**
 - 检查顺序：`live_budget_issue` → STOP/HALT 文件 → single-egress lease（非阻塞）→ batch 事务内 grant/eligible（含 `upstream_halted`）→ 读密钥、建 TEMP（R13）→ 每个数据集依次：STOP/HALT → 预约事务 eligible → `mairui_get`（HALT → lease → core 注册/rehydrate → next_call → 发 socket 前最后一次 HALT）→ socket → 若限流则 HALT → `core.complete` → `upstream_halted`。
 - 锁的层级：single-egress 会话锁在最外层（lease 仅由 `single_egress` 签发，mairui_get 核验签发标识与锁仍被本会话持有）；`ingest:ip_limit:{user}` 事务锁在内层，准入全程（取锁＋读证书＋rehydrate＋SAVEPOINT flush）在一条连接一个事务内、墙钟 ≤3s（T-A91 M-b；准入路径用 `SET LOCAL` 覆盖引擎级超时，tick 路径仍用引擎级 `lock_timeout=2000`）；batches/master_runs 的 FOR UPDATE 在各自的短事务里。规则：不在持有 ip_limit 锁或任何未提交事务时取 single-egress；`mairui_get` 必须在调用方没有打开事务时调用；不在任何事务内发 HTTP。`tick_ingest_core` 只取 ip_limit 锁、不取 single-egress，所以没有环。worker 侧的 `mairui_daily_outbox`、`master.mairui_risk_snapshot` 锁不在 ingest 进程里，不嵌套。
-- 停机标志（HALT 文件和库 `upstream_halted`）优先级最高：任何 core 状态（包括 user_reset、换证书）都不能越过它们。egress 和 core 都不清 HALT，解除仍按 runbook ingest-halt.md 由用户本人确认。
+- 停机标志（HALT 文件和库 `upstream_halted`）优先级最高：任何 core 状态（包括 user_reset、换证书）都不能越过它们。egress 和 core 都不清 HALT，解除仍按 runbook ingest-halt.md，并由 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。
 - R13：TEMP 只在拿到 lease 并通过 batch 检查之后创建，任何拒绝路径都由 `process` 的 finally `remove_owned` 清理。残留普通文件替换、非普通文件拒绝的语义不变。egress 不碰 TEMP。
 
 **5. 验收用例（T-A91 修订后 34 条，见本节末 T-A91 表；T-A89 修订后 28 条 = 原 A1–A24 +4；都要先红后绿；普通模式和 `-O` 都跑；只用假 transport、一次性无网 PG，conftest 屏蔽麦蕊 DNS；自测不得有空断言，禁止 `or True` / `assert True` 一类 L-b）**
