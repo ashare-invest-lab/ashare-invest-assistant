@@ -8,11 +8,11 @@
 
 | 方案单 | 一句话范围 | 依赖 | 开关或启用门槛 | 单独回退 |
 | --- | --- | --- | --- | --- |
-| S1 当日最小闭环 | 在现有日线收据、批准和预算边界内，仅为当日沪深个人池补明确缺格，从维护轮走到本人正式读口。 | 实现依赖现有链路与 §11.4 正式终值读侧，缺兼容读侧即停。 | `daily_bars_gapfill_enabled` 默认关，登记和发送都受控。生产首启另受下文裁定与适用契约约束。 | 先关开关，确认零登记、零发送并结清在途，保留账、原停批与审计。确认旧消费者拒发自动项后撤接线，核账后恢复获批人工入口。 |
-| S2 共享认领与多日窗口 | 自动、人工、例行、历史订单共用相交页事务认领，再把目标日扩至近 N 个开市日。 | S1。 | 沿用 S1 总开关。多日只在共享认领可用、窗口配置与批准均有效时启用，回退档为 S1 的当日窗口。 | 先停自动扩窗和认领，结算在途并保留已有预约及冻结范围，再撤 S2 协议。恢复 S1 前重验启用前置。 |
+| S1 当日最小闭环 | 在现有日线收据、批准和预算边界内，仅为当日沪深个人池补明确缺格，从维护轮走到本人正式读口。 | 实现依赖现有链路与 §11.4 正式终值读侧，缺兼容读侧即停。 | `daily_bars_gapfill_enabled` 默认关，登记和发送都受控。生产启用依赖 S2 共享认领与 S3 授权版本链，或依获批且已落地的过渡契约，并须逐项通过下文清单及获编排者审批。 | 先关开关，确认零登记、零发送并结清在途，保留账、原停批与审计。确认旧消费者拒发自动项后撤接线，核账后恢复获批人工入口。 |
+| S2 共享认领与多日窗口 | 自动、人工、例行、历史订单共用相交页事务认领，再把目标日扩至近 N 个开市日。 | 实现依赖 S1，交付排在 S3 之后。 | 沿用 S1 总开关。S3 先通过验收，共享认领可用且窗口配置与批准均有效，方可启用多日，回退档为 S1 的当日窗口。 | 先停自动扩窗和认领，结算在途并保留已有预约及冻结范围，再撤 S2 协议。恢复 S1 前重验启用前置。 |
 | S3 批预算契约与人工交接 | 明确自动入口的批预算契约及机器校验的批准范围，保留 TB-20 未决人工路径，验 TB-09 正反交接。 | S1。与 S2 无实现依赖。 | 沿用 S1 总开关，自动派发另受受控授权及额度证明约束。TB-09 仅凭有效受保护订单和已批准交接生效。 | 关受影响的自动派发并撤销适用授权，保留账与撤销记录。TB-09 撤订单、核清在途，获批后方可接回原入口。 |
 
-依赖顺序为 **S1 → S2，S1 → S3**。建议先审 S3 再开多日窗口，因为自动入口适用的预算契约和批准范围决定了哪些代码、日期与支出可发。若并发风险需要先处理，可先独立验收 S2，生产仍受两项前置约束。三单均可在隔离环境独立验收。回退 S1 时，S2／S3 的自动接线应在缺依赖时拒发，既有人工入口按其批准独立运行。
+编排者裁定顺序为 **S1 默认关闭交付 → S3 → S2**。三单各自在隔离环境验收，先验 S3 的预算契约和批准范围，再验 S2 的共享认领与多日窗口。回退 S1 时，S2／S3 的自动接线应在缺依赖时拒发，既有人工入口按其批准独立运行。
 
 **共同验收条件。** 发布链和数据库场景用隔离的真实 PostgreSQL，从 `AIA_TEST_DATABASE_URL` 取连接设置，缺隔离连接设置即验收失败，JUnit 对照各卡 nodeid 且 `skip=0`。只用虚构用户与代码 999991–999995，复用 `test_daily_bars_gapfill.py::world` 的 `bj_offline_volume._SH` monkeypatch，并证明夹具确有可补的合格缺格。生产调用链保留到最终假 transport，真实 HTTP 接缝装失败哨兵。行情只经 `upsert_daily_bars`，不得覆盖已齐行或跨许可回落。BJ 默认拦截，PR #182 §10 的门闩契约待合入。HALT 永不自动清除，获批人工清闩按既有维护审计流程。
 
@@ -30,25 +30,36 @@
 
 **不做什么。** 不做多日窗口、跨生产者共享认领、新授权机制、预算契约变更、TB-09 交接或 TB-20 退役。不新增表、队列、调度、端点或告警键，不增加逐格 CLI。**删除／替换项。** 无删除，复用原读写与调度入口。
 
-**验收。** 见覆盖表和负例表。正路径从维护心跳经登记、假 transport 与唯一写入口，由正式行情入口 `security_bars` 回读本人当日终值、许可归属、价格和可见时点，后续心跳零新增、零重发。正式读口入口见主线 `src/backend/app/api/v1/securities.py:56–66`。
+**验收。** 见覆盖表和负例表。正路径从维护心跳为合格缺格恰一次登记、恰一次实发到假 transport，再经唯一写入口落库，由正式行情入口 `security_bars` 回读本人当日终值、许可归属、价格和可见时点，后续心跳零新增、零重发。正式读口入口见主线 `src/backend/app/api/v1/securities.py:56–66`。
 
-**回退。** 先关开关并从实际消费者验零登记和零发送，包括关停前已建的未过期自动项。已发在途据实结算，保留已用／未决占额、原批停发、冻结与审计。再用待回退版本的消费者验证自动项拒发，撤接线后核清账和旧范围，经批准恢复人工。混版或缺输入时自动项默认拒发。
+**回退。** 从开启切至关闭后，从实际消费者验零登记和零发送，覆盖关停前已建的未过期自动项及已领取未 wire 页。已发在途据实结算，保留已用／未决占额、原批停发、冻结与审计。再用 S1 实施卡交付时锁定并记入卡的回退目标 SHA 所对应的消费者验证自动项拒发，未锁定即验收不通过。撤接线后核清账和旧范围，经批准恢复人工。混版或缺输入时自动项默认拒发。
 
-**启用前置（编排者裁定项）。** S1 可按默认关闭交付，隔离测试可开。生产启用前人工核对无同格人工、例行或历史订单在途，查清旧原单及 SE1 范围和占项。共享事务认领待 S2，核对后仍有跨入口并发竞态。现场 `rate_only` 证据**未验证**，必须查明当日、本人许可、端点和权益来源。缺证保持关闭。通用收据与现有批 cap 未机械化约束执行卡范围（A-B3），人工核对不可替代授权。首启须有覆盖已审版本、代码、目标日期、端点、起止、每日及全期额度的明确生产执行卡，并满足已合入的授权、N0 和预约要求及 §9.3。按既有规则完成授权链和契约变更后方可开。若编排者拟先做受限过渡，须先取得适用批准并落地相应契约，人工核对本身不足以放行。依据主线 `docs/plans/auto-backfill.md:37–40`、`docs/plans/auto-backfill.md:105–107` 与 `docs/contracts/daily-bars-source.md:653–665`。
+**启用前置。** 编排者接受 S1 残余风险，以默认关闭、启用前逐项人工核对认领与批准范围、启用由编排者审批为条件。生产启用依赖 S2 共享认领与 S3 授权版本链，或依获批且已落地的过渡契约。
+
+| 核对项 | 核对动作 | 证据来源 | 通过标准 |
+| --- | --- | --- | --- |
+| 默认关交付，仅隔离测试可开 | 对待部署 SHA 查有效开关。 | 脱敏有效配置、隔离 JUnit。 | 生产配置为关，隔离环境开启时恰一次实发、关闭时零发。 |
+| 同格人工、例行、历史订单在途 | 按本人和目标日，将候选格与各入口运行、待发、未决格求交。 | 各生产者运行账、原冻结范围，权威来源未验证，由编排者在启用卡指定。 | 交集为空，或由已验事务仲裁排除，范围不明保持关闭。 |
+| 旧原单及 SE1 范围与占项 | 按旧许可、账前范围和预约逐格对账。 | 原冻结清单、SE1 回执、outbox 与预约账，权威来源未验证，由编排者在启用卡指定。 | 相交的已占、已尝试或未决格均被挡，任一来源缺失即关。 |
+| 现场 `rate_only` 证据 | 核对本人许可、端点、计费日、有效期及权益规则。 | 供应商权益依据、N0 记录、共享账，权威来源未验证，由编排者在启用卡指定。 | 证明当日该端点无日额，速率上限仍生效，缺证保持关闭。 |
+| 首启生产执行卡与授权链、N0、预约、§9.3 | 比对批准原件、审定、拟部署 SHA 及范围，核适用的授权、N0、预约和契约。 | 已批准执行卡、批准链、契约版本。 | 首启已获批准，版本、代码、目标日期、端点、起止及每日与全期额度一致，授权、N0、预约和 §9.3 均满足。 |
+| 受限过渡（如适用） | 核对获批范围、已落地契约与终止条件。 | 适用批准、过渡契约、验收记录，具体权威来源未验证，由编排者在启用卡指定。 | 先有批准与生效契约，验收记录证明范围内合格页恰一次实发、越界零发。 |
+
+默认关闭交付。清单逐项通过且编排者审批后方可启用。人工核对不能替代授权链与契约。依据主线 `docs/plans/auto-backfill.md:37–40`、`docs/plans/auto-backfill.md:105–107` 与 `docs/contracts/daily-bars-source.md:653–665`。
 
 ## S2｜共享认领与多日窗口
 
-- **范围。** 自动、手工 CLI 对应 worker、例行 worker、历史接续及相关旧单入口对同一业务格共用事务认领，复用原冻结范围、预约和出箱。旧许可、旧回执或范围缺失时禁止自动认领。从真实维护与 worker 入口同步竞争，覆盖双进程、争最后额度和历史订单同时登记，按格唯一归属、合计最多一次实发。
+- **范围。** 自动、手工 CLI 对应 worker、例行 worker、历史接续及相关旧单入口对同一业务格共用事务认领，复用原冻结范围、预约和出箱。旧许可、旧回执或范围缺失时禁止自动认领。在双进程中用屏障或探针证明真实维护轮与手工、例行、历史订单 worker 逐对并发到达认领点，同格恰一次登记、恰一次实发到假 transport。另以两个不同格争同一适用的最后一份额度，恰一预约、恰一实发，输家与旧账不变。
 - **窗口与批语义。** 近 N 个开市日含当前开市日，仅取获批日期交集。N=20 沿用主线 `src/backend/app/cli/daily_bars_gaps.py:91–94` 的汇总默认，实施时另验自动配置的加载、缺项与日历缺段，均不扩大范围。目标交易日可不同，同一北京创建日仍归同一自动批，触发后所有目标日的同批剩余页都停。过 22:45 或换创建日时旧页不续发，次日只重扫后按独立获批身份登记未占的缺格。旧预约、已发和未决仍关联原账。
 - **不做什么。** 不扩全市场，不更改 §9.3，不扩大原批准，不接 TB-09 或退役 TB-20，不引入全市场计时续发。**删除／替换项。** 无删除，以共享事务认领约束既有生产者。
 - **验收与回退。** 见 A-B5、A-B7（S2）及负例③、⑦、⑨。先关自动扩窗／认领，拦 S2 旧页、结算在途并保留预约与冻结账，再撤协议及接线。回到 S1 前重核授权、同格在途和旧页。认领依赖或账据不完整时自动派发保持关闭，工人不得重新认领原已预约页。
-- **启用前置。** S1 各入口已验，所有相交生产者的认领协议、原范围与旧账已联测，获批目标日覆盖所启用的窗口。生产仍适用 S1 的授权边界及主线的 A1 条件。
+- **启用前置。** S2 在 S3 之后启用，S3 的预算契约与授权版本链已验收。S1 各入口已验，所有相交生产者的认领协议、原范围与旧账已联测，获批目标日覆盖所启用的窗口。生产仍适用 S1 的授权边界及主线的 A1 条件。
 
 ## S3｜批预算契约、批准范围与人工交接
 
 - **范围。** 修订 `docs/contracts/daily-bars-source.md` §9.3 中「仅用于人工 CLI `--apply`」的适用入口，明确获批自动入口的条件、批型与上限，保留服务端选型和上界，环境、收据及外部参数不能提额。逐入口核对自动维护登记／领取／实发、人工 `daily-bars-backfill` dry-run 与 owned／market `--apply`、`daily-bars-recover`、上市池及现有历史接续、例行和新股／新加自选补历史。保留原语义或在本单契约列明批准的变更。以受控授权版本、N0 当日可信证明和原子预约链落实执行卡的代码、目标日期、端点、起止、每日与全期额度。登记、选项、实发共用范围及版本，核撤权、换证、错属、过期、缺证及越范围，均零发送。共享占额只扣一次，未决不退款。沿用主线 `docs/plans/auto-backfill.md:37–40`、`docs/plans/auto-backfill.md:100–107` 的依赖与保留账语义，具体物理迁移沿用既有方案归属。
 - **TB-20。** 保留原卡五个 `reserved=1/settled=0` 网络未决页的获批人工路径，用新 tag 和独立 cap 5，保留旧账、批准和正式回读。自动路径继续排除这五个及同类未决页，只允许退役已证可由自动补齐且无原尝试、无占用的个人池人工三步例程。依据原 TB-20 卡及 A-B9，现场状态未验证。
-- **TB-09。** 旧 S2 指原 TB-09 后台派发器。先冻结旧入口并保留旧页 ID、在途和账，唯一派发者交接前以闩阻止新登记和发送。获批人工清闩后，仅以同收据的虚构固定范围订单经维护轮 `advance` 推进。用本人、收据、起止日、代码独立算订单 key，验证 `HIST-<key前20位大写>-<6位十六进制批序>` 且批序递增，改 cap 不换 key。至少两轮有进展、重启不重发，旧页与卡外页零发送，达到 cap 或截止即停。主线锚点为 `src/backend/app/ingest/daily_history_continuation.py:82–104`、`src/backend/app/ingest/daily_history_continuation.py:165–176` 与 `src/backend/app/ingest/daily_history_continuation.py:279`。
+- **TB-09。** 旧 S2 指原 TB-09 后台派发器。先冻结旧入口并保留旧页 ID、在途和账，唯一派发者交接前以闩阻止新登记和发送。获批人工清闩后，仅以同收据的虚构固定范围订单经维护轮 `advance` 推进。测试将排序去重后的代码以逗号连接，再用冒号依序连接本人、收据、起始日、结束日与该代码串，独立算 SHA-256 得 key。两次成功登记的批次精确使用 `HIST-<key前20位大写>-000000`、`HIST-<key前20位大写>-000001`，同批各页同 tag。在两批之间分别模拟登记失败和空批，验证两者均不占序。每次成功登记（`enqueued>0`）后批序恰进一位。改 cap 的订单变体 key 相同，既不新开也不重置原进度。重启不重发，旧页与卡外页零发送，达到 cap 或截止即停。主线 `daily_history_continuation.py` 的 `HistoryOrder.key`（:82–97）不含 cap，初始 `batches=0`（:231），tag 用当前 `batches`（:279），仅 `enqueued>0` 才加一（:320）。
 - **不做什么。** 不变更现有批硬上限，不扩获批范围，不接 TB-19，不启自动清闩或全市场计时续跑。**删除／替换项。** 仅在独立验收后退役上述限定范围内的 TB-20 人工 dry-run → apply → 正式回读三步。五个未决类页的人工入口继续保留。TB-09 交接验收前保留旧循环。
 - **验收与回退。** 见 A-B3、A-B7（S3）、A-B9、T-B5。关闭受影响的自动入口、撤销受控授权、等在途结算并保留预约、授权和撤销记录。已有授权／撤销／占项时只退行为，保留记录及承载表账。TB-09 反向交接先撤新订单，验零新发送、已发结算和原冻结页保持，核清账与唯一派发者，按批准范围接回原入口。TB-20 如回退退役，仅在对清已发及未决后恢复该适用范围的人工例程。
 - **启用前置。** §9.3 变更已获批准且逐入口验收完成，授权版本和 N0／预约链可用，批准范围及现场证据对得上。TB-09 须有可核对的原卡余额、截止、旧账、冻结和反向交接条件。任一未证即不切换。TB-20 退役须验证限定边界并保留未决人工路径。
@@ -57,47 +68,47 @@
 
 路径标记按 `origin/main@cde4dc74` 核对。「已存在」指文件，表中测试均为拟新增或拟扩展。同一方案单的断言与实现一并交付。
 
-| 阻断 | 单 | 验收测试名 | 可执行断言 | 测试文件 |
-| --- | --- | --- | --- | --- |
-| A-B1 已修，保持 | S1 | `test_two_ticks_enqueue_once` | 两维护 tick 竞争同格或最后额度，outbox 和 run 仅各增一条。规划后若已齐或被预占，零新增。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
-| A-B1 已修，保持 | S1 | `test_planning_timeout_without_egress_lock`、`test_send_rechecks_cell` | 规划期间另一连接可获出口租约，超时丢弃部分候选，单格登记提交即释放租约。禁用全窗后选项和发前仍可定点查，期间补齐或预占则零发送。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建，规划）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，发前） |
-| A-B1 已修，保持 | S1 | `test_cells_match_summary`、`test_window_and_scan_interval` | 全窗、单格及原 CLI 汇总符合相同快照的固定期望。交替驱动维护／非维护轮，只有到期维护轮规划，节流期至多一扫，非维护轮仍能消费。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建，读侧）及 `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建，心跳） |
-| A-B2 | S1 | `test_503_stops_auto_batch_survives_clear` | 对 HTTP 503 与业务 503 各回放缺数／频率／未知，另验 HTTP 503 与其他业务码共存，触发页一发、留占额且无重试，重启及仅去文件闩时余页零发送。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
-| A-B2 | S1 | `test_cleared_batch_old_running_and_same_day_candidate_zero_send`、`test_auto_batch_latch_failure_keeps_charge` | 真实维护清闩入口核批准、冻结计数、触发行转态和审计。旧 pending、running 未尝试及同日新候选零发且同日零新增，部分落闩失败也保留占项并停止后续发送。 | `tests/backend/unit/test_daily_bars_halt_clear_pg.py`（已存在，清闩）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，落闩失败） |
-| A-B3 | S3 | `test_budget_scope_zero_send_outside_card` | 分别变更代码、目标日、端点、开始／到期、每日／全期额度、授权版本及许可，逐一断言登记、领取、最终实发都拒绝越界，缺证与撤权零发送。合规页在唯一预约内能发送。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
-| A-B3 | S3 | `test_auto_batch_budget_entry_cli_compat` | 参数化走 S3 所列真实入口，验各自选对批型、dry-run 零发、获批 apply 与受控自动入口取回填 cap、老入口行为符合修订契约，unset／越界／提额均零发送。 | `tests/backend/unit/test_daily_bars_outbox_c2.py`（已存在） |
-| A-B4 | S1 | `test_101_103_429_stop_auto_batch` | 分别回放 HTTP 101/103/429 和业务 101/103，触发页仅发一次、分类入账，暂停届满或人工清闩后旧页及同批新候选依旧零发。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
-| A-B5 | S2 | `test_concurrent_registration_one_owner`、`test_two_producers_same_cell_send_once` | 真实维护轮与手工、例行、历史订单 worker／登记入口逐对并发争相交格，数据库仅一方获认领，最终 transport 合计最多一次，旧单账不被抢占。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（S1 新建，S2 扩展） |
-| A-B6 | S1 | `test_auto_item_wire_deadline_2245`、`test_queued_wait_crosses_2245_zero_transport` | 自动项及适用订单传三个截止中的最早值，分别验证截止前可发、达到截止零发，排队等槽或最终门闩检查后推进时钟越界也零 transport。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
-| A-B7 | S1 | `test_switch_off_zero_send_preexisting_auto_items`、`test_rollback_settles_inflight_keeps_ledger`、`test_old_consumer_refuses_auto_items` | 关闭后已有自动项和新候选均零登记、零发送，已实发据实结算且未决／停批／审计保留。旧版拒发自动项，撤接线并核账后获批人工可走原入口。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
-| A-B7 | S2 | `test_claim_rollback_keeps_reserved_ledger` | 禁用自动认领及多日窗口后撤协议，已预约与已发账和原冻结范围保持可对账，S1 与旧生产者都不重领它们。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（S1 新建，S2 扩展） |
-| A-B7 | S3 | `test_tb09_reverse_handoff`、`test_budget_grant_revocation_keeps_reservations` | 撤订单及适用批准后新发为零，结算在途并保留已发、旧冻结、已预约及撤销记录。只有获批且核账后才能重接旧派发。 | `tests/backend/unit/test_daily_market_close_pg.py`（已存在，交接）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，撤权） |
-| A-B8 | S1 | `test_same_licence_rereceipt_visibility`、`test_listing_date_unknown_pending_review`、`test_row_access_uses_mapping` | 同证原行在有效重收前仍非终值，达到重收时点后报告、逐格与正式读口一致，原时点保持。异证／超 as-of 不销缺，未知上市日或日历缺段待核零入队，Row 禁用列属性访问后读侧仍通过。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建） |
-| A-B9 | S3 | `test_tb20_unsettled_pages_manual_path_kept` | 五个虚构 `reserved=1/settled=0` 页均不自动发送，既有人工入口凭批准、新 tag 和独立 cap 5 可处理并正式回读，原占账仍在。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
-| T-B2 | S1 | `test_cells_readonly_transaction` | 真 PG 对全窗及单格断言 `transaction_read_only=on` 和 `repeatable read`，各在保存点明确探测虚构写入并断言 `ReadOnlySqlTransaction`。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建），沿用 `src/backend/tests/test_g_data_autogapfill_n1.py::test_complete_readonly`（已存在） |
-| T-B4 | S1 | `test_switch_off_zero_send_preexisting_auto_items` | 从真实默认 Settings 心跳驱动预置未过期且其余条件满足的 auto_gapfill 待发项，关闭时 transport 为零，同夹具开启则实际到达假 transport。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
-| T-B5 | S3 | `test_frozen_s2_order_derives_key_prefix_and_batch_seq` | 冻结旧入口后，获批人工清闩使虚构订单经至少两轮维护心跳生成预期 `HIST-<key前20位大写>-<6位十六进制批序>` 且批序递增，旧页 ID 与卡外页零发送，重启不重发、cap 或截止即停。 | `tests/backend/unit/test_daily_market_close_pg.py`（已存在） |
+| 阻断 | 单 | 验收测试名 | 可执行断言 | 会让它失败的错误实现 | 测试文件 |
+| --- | --- | --- | --- | --- | --- |
+| A-B1 已修，保持 | S1 | `test_two_ticks_enqueue_once` | 两个维护 tick 争同格时，outbox 与 run 恰各增一条。两个不同格争同一适用的最后一份额度时恰一预约。规划后已齐或被预占的格零新增。 | 同格双拒或双登记、按格各扣一份最后额度、沿用规划缓存登记已齐或预占格都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
+| A-B1 已修，保持 | S1 | `test_planning_timeout_without_egress_lock`、`test_send_rechecks_cell` | 规划期间另一连接可获出口租约，超时丢弃部分候选，单格登记提交即释放租约。禁用全窗，分别在选项前以及确认选中后、实发前注入补齐或预占，同一用例参数化，前者选项返回空且零发送，后者零发送。 | 规划持出口租约、提交超时的部分候选、登记提交后仍占租约、复核依赖全窗或任一注入点沿用旧判定都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建，规划）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，发前） |
+| A-B1 已修，保持 | S1 | `test_cells_match_summary`、`test_window_and_scan_interval` | 全窗、单格及原 CLI 汇总符合相同快照的固定期望。交替驱动维护／非维护轮，首个及下一个到期维护轮各恰扫一次，间隔未满或非维护轮不扫，非维护轮照常消费合格待发项并恰一次实发。 | 报告和单格共同漏掉真缺格、CLI 漏计待核格、到期漏扫、间隔内重扫或把消费者绑到维护轮都会失败。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建，读侧）及 `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建，心跳） |
+| A-B2 | S1 | `test_503_stops_auto_batch_survives_clear` | 用原始状态码和响应体经 `daily_lists.py` 的真实 `response_signal` 链回放 HTTP 503 与业务 503 的缺数／频率／未知情形及 HTTP 503 混其他业务码，逐例验先停批再按实际分支分类。触发页恰一发，保留占额且无重试，重启及仅去文件闩时余页零发送。主线分支顺序见 `daily_lists.py:350–375`。 | 混码先走业务分类而漏停批、只认 HTTP 503、错记缺数类别、触发页重试或退占、停批只存内存或只存文件闩都会失败。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
+| A-B2 | S1 | `test_cleared_batch_old_running_and_same_day_candidate_zero_send`、`test_auto_batch_latch_failure_keeps_charge` | 用原始 503 响应走真实链路先停批再分类，再经真实维护清闩入口核批准、冻结计数、触发行转态和审计。旧 pending、running 未尝试及同日新候选零发且同日零新增，部分落闩失败也保留占项并停止后续发送。 | 仅接受伪造分类、未批即清闩、漏计冻结或漏写转态审计、清闩后放行旧页或重建同批、部分落闩失败后退占或继续发都会失败。 | `tests/backend/unit/test_daily_bars_halt_clear_pg.py`（已存在，清闩）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，落闩失败） |
+| A-B3 | S3 | `test_budget_scope_zero_send_outside_card` | 分别变更代码、目标日、端点、开始／到期、每日／全期额度、授权版本及许可，逐一断言登记、领取、最终实发都拒绝越界，缺证与撤权零发送。合规页恰一预约、恰一实发。 | 任一层漏比执行卡字段、用过期版本或缺证继续发、合规页被误拒或重复扣发都会失败。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
+| A-B3 | S3 | `test_auto_batch_budget_entry_cli_compat` | 参数化走 S3 所列真实入口，按修订契约逐入口核预期批型与 cap，dry-run 零发，获批 apply 与受控自动入口取回填 cap，老入口保持契约规定的行为，unset／越界／提额均零发送。 | dry-run 触发发送、获批入口错用例行 cap、旧入口被统一改成回填批或 unset／越界／外部提额仍放行都会失败。 | `tests/backend/unit/test_daily_bars_outbox_c2.py`（已存在） |
+| A-B4 | S1 | `test_101_103_429_stop_auto_batch` | 经真实 `response_signal` 链回放 HTTP 101/103/429 和 HTTP 200 的业务 101/103 原始响应，逐例核触发页恰一发、101 按 `QUOTA` 入账、103/429 按 `IP_LIMITED` 入账并保留适用暂停或硬闩。暂停届满或人工清闩后旧页及同批新候选依旧零发。 | 只看 HTTP 状态而漏判业务 101/103、把 429 当普通重试、落批时覆盖暂停或硬闩、届满或清闩后重启旧批都会失败。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
+| A-B5 | S2 | `test_concurrent_registration_one_owner`、`test_two_producers_same_cell_send_once`、`test_two_cells_last_quota_one_reservation` | 在同一隔离 PG 用双进程驱动真实维护轮与手工、例行、历史订单 worker 逐对竞争，以屏障或探针证明各入口已并发到达认领点，同格恰一方认领、恰一次登记、恰一次实发到假 transport，旧单账不被抢占。另让两个不同格并发争同一适用的最后一份额度，恰一预约、恰一实发，输家与旧账不变。 | 一方没到认领点、同格双方均拒发或两进程都发、只靠同格唯一键挡重复导致不同格超扣、输家或旧单被改账都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（S1 新建，S2 扩展） |
+| A-B6 | S1 | `test_auto_item_wire_deadline_2245`、`test_queued_wait_crosses_2245_zero_transport` | 分别让授权、适用订单和 22:45 成为最早截止，截止前恰一次实发，到达截止或适用订单截止不可证时零发，排队等槽或最终门闩检查后推进时钟越界也零 transport。 | 取最晚截止、放过等于截止或缺订单截止的页、只在排队前看时钟，或一律拒发都会失败。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
+| A-B7 | S1 | `test_switch_off_zero_send_preexisting_auto_items`、`test_rollback_settles_inflight_keeps_ledger`、`test_old_consumer_refuses_auto_items` | 开→关后新增登记与发送均为零，已实发据实结算并保留未决／停批／审计。待回退版本为 S1 实施卡交付时锁定并写入卡的回退目标 SHA，未锁定即验收不通过。在旧消费者用例中用真实 Settings 从开切关，断言已有自动待发及已领取未 wire 页均零发，再用该 SHA 的真实消费者确认这些自动页仍零发，撤接线并核账后获批人工页经原入口恰一次实发。 | 关停只挡新项、已领取页照发、已发未决被退占或删审计、用当前消费者冒充回退版本、回退后未核账就发人工页或拒发获批人工页都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
+| A-B7 | S2 | `test_claim_rollback_keeps_reserved_ledger` | 禁用自动认领及多日窗口后撤协议，已预约与已发账和原冻结范围保持可对账，S1 与旧生产者均零重领。 | 撤协议时释放未决预约、删除实发账或清掉冻结标记而重领原页都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（S1 新建，S2 扩展） |
+| A-B7 | S3 | `test_tb09_reverse_handoff`、`test_budget_grant_revocation_keeps_reservations` | 撤订单及适用批准后新发为零，撤权后旧收据仍有效也零发，结算在途并保留已发、旧冻结、已预约及撤销记录。旧派发在未获批或未核账时零发，两者齐备后获批旧入口独占派发，合格页恰一次实发。 | 撤权后回落有效旧收据、清除冻结或预约及撤销账、核账获批前恢复旧派发或交接后双入口仍可发都会失败。 | `tests/backend/unit/test_daily_market_close_pg.py`（已存在，交接）及 `tests/backend/unit/test_daily_bars_gapfill.py`（已存在，撤权） |
+| A-B8 | S1 | `test_same_licence_rereceipt_visibility`、`test_listing_date_unknown_pending_review`、`test_row_access_uses_mapping` | 同证原行在有效重收前仍非终值，达到重收时点后报告、逐格与正式读口一致，原到达时点保持。异证／超 as-of 不销缺，未知上市日或日历缺段待核且零入队。依赖 §11.4 兼容读侧先交付，使用禁用动态列属性但提供 `_mapping` 的 Row，断言报告、逐格及正式读口 `security_bars` 经 `OwnedDailyBarsReader.read` 都返回预期值。 | 重收证据提前生效、覆盖原到达时点、用异证或未来证据销缺、将未知上市日或缺日历格入队，或正式读口仍用 `getattr(row, 列名)` 都会失败。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建） |
+| A-B9 | S3 | `test_tb20_unsettled_pages_manual_path_kept` | 五个虚构 `reserved=1/settled=0` 页均不自动发送，既有人工入口凭批准、新 tag 和独立 cap 5 逐页恰一发并正式回读，原占账仍在。未批准、第六页和同类未决页分别验自动零发，未批准及超 cap 的第六页也不得经该人工入口发出。 | 自动接管未决页、人工入口绕过批准或 cap 放出第六页、复用旧 tag、重复处理获批页或冲掉原占额都会失败。 | `tests/backend/unit/test_daily_bars_gapfill.py`（已存在） |
+| T-B2 | S1 | `test_cells_readonly_transaction` | 真 PG 对全窗及单格断言 `transaction_read_only=on` 和 `repeatable read`，各在保存点明确探测虚构写入并断言 `ReadOnlySqlTransaction`，探针单计，记录扫描阶段所有连接的业务写尝试总数为零。 | 给扫描用读写或 `read committed` 事务、吞掉保存点异常或另开连接试写后回滚都会失败。 | `tests/backend/unit/test_daily_bars_gaps_cells.py`（新建），沿用 `src/backend/tests/test_g_data_autogapfill_n1.py::test_complete_readonly`（已存在） |
+| T-B4 | S1 | `test_switch_off_zero_send_preexisting_auto_items` | 从真实默认 Settings 心跳驱动预置未过期且其余条件满足的 auto_gapfill 待发项，关闭时 transport 为零，同夹具开启时恰一次实发到假 transport。 | 默认关仍消费旧待发项、开关两态都拒发或开启后重发都会失败。 | `tests/backend/unit/test_daily_bars_gapfill_heartbeat.py`（新建） |
+| T-B5 | S3 | `test_frozen_s2_order_derives_key_prefix_and_batch_seq` | 冻结旧入口并获批人工清闩后，测试按 TB-09 所列本人、收据、起止日及排序去重的代码独立计算 SHA-256 得 key，首批 tag 精确为 `HIST-<key前20位大写>-000000`，第二批精确为 `HIST-<key前20位大写>-000001`，同批各页同 tag。两批之间分别模拟失败和空批，断言批序均保持，成功登记（`enqueued>0`）后批序才恰进一位。改 cap 的订单变体 key 相同，既不新开也不重置原进度。旧页 ID 与卡外页零发送，重启不重发，达到 cap 或截止即停。 | 首批从 000001 起、批序跳号、同批按页分 tag、空批或失败占序、key 含 cap 或改 cap 重置进度、漏拦旧页和卡外页、重启重发或越 cap／截止继续发都会失败。 | `tests/backend/unit/test_daily_market_close_pg.py`（已存在） |
 
 ## 非阻断建议与负例缺口分配表
 
-| 来源 | 单 | 拟验收动作 |
-| --- | --- | --- |
-| T-B1 | S1 | `test_cells_match_summary` 复用 `world` 的 `_SH` monkeypatch，先断言代码可识别且确有合格缺格，后跑负例。 |
-| T-B3 | S1 | `test_planning_timeout_without_egress_lock` 夹住取连接，再分别模拟部分候选后 SQL 取消或晚返回。断言同一预算贯穿入口至交付，候选丢弃且 outbox／run 零新增。 |
-| 负例① | S1 | `test_window_and_scan_interval` 验北京 18:59:59／19:00:00／22:44:59／22:45:00 的拦／放／放／拦及 Z 与 +08:00 等价。休市日 19:00 即使有缺格和已备自动项也零登记零发送。 |
-| 负例② | S1 | `test_partial_response_keeps_missing_cell` 用两格回放正常及空／缺目标日或缺 OHLC 应答，正式回读仅第一格齐，第二格留缺口和实发账。 |
-| 负例③ | S2 | `test_window_first_last_open_day` 走实际窗口加载，以跨周末的 N+1 个开市日断言近 N 首尾均纳入，前一开市日和休市日排除。另验缺日历与缺配置不扩窗。 |
-| 负例④ | S1 | `test_upsert_conflict_keeps_complete_row` 在最后复核后注入已齐行、让假响应给异值，断言 upsert 冲突后原 OHLC、来源、许可与时间全保留。 |
-| 负例⑤ | S1 | `test_empty_response_and_visibility` 参数化 Z／+08:00 的 14:59:59、15:00:00、17:09:59、17:10:00，分别验盘中、早到、早到、正式可见。19:00 回看盘中行仍不可正式回读。 |
-| 负例⑥ | S1 | `test_booked_today_counts_paid_failure_per_licence_day` 验 wire 后断流不重放且计入原北京日、本许可 cap，次日与其他许可的计数独立。 |
-| 负例⑦ | S2 | `test_two_producers_same_cell_send_once` 在同一隔离 PG 使用两个独立进程争同格及最后额度，验合计登记与真正到假 transport 各至多一次。 |
-| 负例⑧ | S1、S2、S3 | 各卡对表内 nodeid 查 JUnit 执行记录、通过数与 `skip=0`，并在真实 HTTP 边界装失败哨兵，确认仅访问隔离 PG 和假 transport。 |
-| 负例⑨ | S1、S2 | S1 的 `test_503_stops_auto_batch_survives_clear` 验旧批跨日仍零发、次日新获批批仅过其独立门槛和现存闩。S2 的 `test_multiday_batch_stays_stopped_across_creation_day` 验不同目标日同批全部终止。 |
-| A 建议／维护、CLI、日志与参数 | S1 | 保持维护轮、原汇总 CLI、19:00 开窗及 beat 解耦。`test_planning_timeout_without_egress_lock` 补失败节流、保留更短 SQL 超时、争锁后再复核。实际规划脱敏记录原因、耗时、候选及入队数，区分缺收据、超时及未取租约。规划 5 秒有原方案先例，定值和性能待无外呼实测。 |
-| A 建议／供证装配与窗口 | S1、S2、S3 | S1 `test_provider_evidence_fails_closed`、`test_grant_and_original_reservations` 经真实配置装配，验证空白或非字符串 `reference`、非布尔许可、`rate_only` 含余额、权限／暂停读失败、错误日证、原单／SE1 缺失或坏值均拒发。S2 `test_window_first_last_open_day` 验窗口加载。S3 `test_budget_scope_zero_send_outside_card` 验每日批准上限的加载和缺项拒发。 |
-| A 建议／开关、STOP、批字段与正式回读 | S1 | `test_stop_heartbeat_projection`、`test_stop_between_enqueue_and_send`、`test_personal_gap_closes_without_manual_apply` 从真实入口逐一触发 STOP／HALT／PAUSE。授权管理 GET 核共享／分域、既有键排序和权限，告警移除仍保留库闩。普通 HTTP 200 假响应作正对照，正式读口核目标日、许可、价格与 as-of。按批键独立验证其他批、手工项和例行项服从原作用域，同批字段和落闩失败见 A-B2。 |
-| A 建议／TB-09、TB-20 与仓外依赖 | S3 | 正、反向交接分别用 T-B5、A-B7 验证，旧循环保持至获批交接。用 A-B9 验 TB-20 退役边界。仓外清闩、监控及历史脚本逐项查调用方，活跃状态未验证，不列入退役。 |
-| A 建议／估算及现场数字 | S1、S2、S3 | 只沿用 r3 分项区间，按下表归属，不计独立整体估计的无拆项余量。历史页数、PID 和额度不作为当前事实，性能和现场状态保留未验证。 |
+| 来源 | 单 | 拟验收动作 | 能让它失败的错误实现 |
+| --- | --- | --- | --- |
+| T-B1 | S1 | `test_cells_match_summary` 复用 `world` 的 `_SH` monkeypatch，先断言代码可识别且确有合格缺格，后跑负例。 | 夹具代码未被识别，导致空扫描结果冒充负例通过。 |
+| T-B3 | S1 | `test_planning_timeout_without_egress_lock` 夹住取连接，再分别模拟部分候选后 SQL 取消或晚返回。断言同一预算贯穿入口至交付，候选丢弃且 outbox／run 零新增。 | 取到连接才重启计时，或超时后仍把部分候选写入 outbox。 |
+| 负例① | S1 | `test_window_and_scan_interval` 对同一合格夹具独立验北京 18:59:59／19:00:00／22:44:59／22:45:00 的登记与实发均为零／恰一／恰一／零，Z 与 +08:00 等价。休市日 19:00 即使有缺格和已备自动项也零登记零发送。 | 错把 22:45:00 纳入、按 UTC 小时判断北京时间、漏验休市或所有窗口均拒发。 |
+| 负例② | S1 | `test_partial_response_keeps_missing_cell` 用两格各恰一次请求回放正常及空／缺目标日或缺 OHLC 应答，正式回读仅第一格齐，第二格留缺口和实发账。 | 任一格未实发、看到 200 就销缺，或空包后漏记实发占额。 |
+| 负例③ | S2 | `test_window_first_last_open_day` 走实际窗口加载，以跨周末的 N+1 个开市日断言近 N 首尾均纳入，前一开市日和休市日排除。另验缺日历与缺配置不扩窗。 | 按自然日数窗口、漏纳首尾或缺配置时擅自扩窗。 |
+| 负例④ | S1 | `test_upsert_conflict_keeps_complete_row` 在最后复核后注入已齐行、让假响应给异值，断言 upsert 冲突后原 OHLC、来源、许可与时间全保留。 | 冲突时更新原 OHLC 或只保留价格而替换来源、许可或时间。 |
+| 负例⑤ | S1 | `test_empty_response_and_visibility` 参数化 Z／+08:00 的 14:59:59、15:00:00、17:09:59、17:10:00，分别验盘中、早到、早到、正式可见。19:00 回看盘中行仍不可正式回读。 | 用查询时刻代替 `fetched_at`、用 15:00 作正式终值门槛或把 17:10:00 的合格行排除。 |
+| 负例⑥ | S1 | `test_booked_today_counts_paid_failure_per_licence_day` 验 wire 后断流仍恰一次实发且计入原北京日、本许可 cap，次日与其他许可的计数独立。 | 断流后重试或退占，或按 UTC 日期／跨许可合并扣额。 |
+| 负例⑦ | S2 | `test_two_producers_same_cell_send_once` 在同一隔离 PG 用两个独立进程，逐对驱动真实维护轮与手工、例行、历史订单 worker，以屏障或探针证明各入口已并发到达认领点，同格恰一次登记、恰一次实发到假 transport。`test_two_cells_last_quota_one_reservation` 用两个不同格争同一适用的最后一份额度，恰一预约、恰一实发，输家与旧账不变。 | 竞争双方未同时到达、同格双拒或双发、只靠同格唯一键挡重复却允许不同格超扣，或修改输家与旧账。 |
+| 负例⑧ | S1、S2、S3 | 各卡对表内 nodeid 查 JUnit 执行记录、通过数与 `skip=0`，并在真实 HTTP 边界装失败哨兵，确认仅访问隔离 PG 和假 transport。 | 上报缺失或跳过的用例作为通过，或绕过假 transport 走真实 HTTP。 |
+| 负例⑨ | S1、S2 | S1 的 `test_503_stops_auto_batch_survives_clear` 验旧批跨日仍零发，次日新获批批通过独立门槛和现存闩后合格页恰一次实发，有闩则零发。S2 的 `test_multiday_batch_stays_stopped_across_creation_day` 验不同目标日同批全部终止。 | 跨日恢复旧批、把旧批停发继承到次日合格新批、忽略现存闩或只停触发页所在的目标日。 |
+| A 建议／维护、CLI、日志与参数 | S1 | 保持维护轮、原汇总 CLI、19:00 开窗及 beat 解耦。`test_planning_timeout_without_egress_lock` 补失败节流并保留更短 SQL 超时。实际规划脱敏记录原因、耗时、候选及入队数，区分缺收据、超时及未取租约。规划 5 秒有原方案先例，定值和性能待无外呼实测。 | beat 失败就不规划、CLI 改汇总口径、失败后每轮重扫、覆盖更短 SQL 超时或将三种跳过原因写成同一原因。 |
+| A 建议／供证装配与窗口 | S1、S2、S3 | S1 `test_provider_evidence_fails_closed`、`test_grant_and_original_reservations` 经真实配置装配，验证空白或非字符串 `reference`、非布尔许可、`rate_only` 含余额、权限／暂停读失败、错误日证、原单／SE1 缺失或坏值均拒发。S2 `test_window_first_last_open_day` 验窗口加载。S3 `test_budget_scope_zero_send_outside_card` 验每日批准上限的加载和缺项拒发。 | 将非布尔许可当真、接受错日证据或缺 SE1、忽略实际窗口配置或缺每日批准上限仍放行。 |
+| A 建议／开关、STOP、批字段与正式回读 | S1 | `test_stop_heartbeat_projection`、`test_stop_between_enqueue_and_send`、`test_personal_gap_closes_without_manual_apply` 从真实入口逐一触发 STOP／HALT／PAUSE，受影响页零发。授权管理 GET 核共享／分域、既有键排序和权限，告警移除仍保留库闩。普通 HTTP 200 假响应作恰一发的正对照，正式读口核目标日、许可、价格与 as-of。按批键独立验证其他批、手工项和例行项服从原作用域，同批字段和落闩失败见 A-B2。 | 只在登记时查 STOP、GET 混淆作用域或泄漏受限项、移除告警即清库闩、200 回包未正式可见或错把其他批一起停掉。 |
+| A 建议／TB-09、TB-20 与仓外依赖 | S3 | 正、反向交接分别用 T-B5、A-B7 验证，旧循环保持至获批交接。A-B9 验 TB-20 未决人工路径，可退役集合的单独验收留 S3 实施卡。仓外清闩、监控及历史脚本逐项查调用方，活跃状态未验证，不列入退役。 | 获批前关停旧循环、借退役同时移除未决人工路径或把活跃状态未验证的脚本列入退役。 |
+| A 建议／估算及现场数字 | S1、S2、S3 | 只沿用 r3 分项区间，按下表归属，不计独立整体估计的无拆项余量。历史页数、PID 和额度不作为当前事实，性能和现场状态保留未验证。 | 重复累加共用区间，或拿历史页数和限额冒充当前现场状态。 |
 
 ## 返修约束
 
@@ -107,7 +118,7 @@
 
 ## 取舍与未验证清单
 
-S1 同版交付只读逐格、生产装配、停发和正式回读，便于验证默认关闭、开关正对照与旧版回退。S2 集中处理跨入口竞争和多日批语义。S3 集中处理获批范围与历史人工交接。S1 「可发布」与「获准启用」分开，裁定项见 S1 启用前置。已合入的立即停批、禁自动清闩和账务回退见主线 `docs/plans/auto-backfill.md:58–63`、`docs/plans/auto-backfill.md:100–107`。
+S1 同版交付只读逐格、生产装配、停发和正式回读，便于验证默认关闭、开关正对照与旧版回退。先交付 S3 的获批范围与历史人工交接，再交付 S2 的跨入口认领与多日批语义。S1 默认关闭交付，生产启用按清单核对并由编排者审批。已合入的立即停批、禁自动清闩和账务回退见主线 `docs/plans/auto-backfill.md:58–63`、`docs/plans/auto-backfill.md:100–107`。
 
 | 原估算来源 | 新归属 | 估算，沿用原方案，未验证 |
 | --- | --- | --- |
