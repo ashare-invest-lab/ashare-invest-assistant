@@ -105,20 +105,21 @@ type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
 export async function request<T>(method: Method, path: string, opts: RequestOptions<T> = {}): Promise<T> {
   const rel = buildUrl(path, opts.params);
-  if (method !== 'GET' || !opts.validateResponse) {
-    return sendRequest(method, rel, opts);
-  }
+  const validate = method === 'GET' ? opts.validateResponse : undefined;
+  if (!validate) return sendRequest(method, rel, opts);
 
   const id = Symbol();
   latestValidatedRequests.set(rel, id);
   try {
-    return await sendRequest(method, rel, opts, id);
+    return await sendRequest(method, rel, opts, { id, validate });
   } finally {
     if (latestValidatedRequests.get(rel) === id) latestValidatedRequests.delete(rel);
   }
 }
 
-async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<T>, validationId?: symbol): Promise<T> {
+async function sendRequest<T>(
+  method: Method, rel: string, opts: RequestOptions<T>, validation?: { id: symbol; validate: NonNullable<RequestOptions<T>['validateResponse']> },
+): Promise<T> {
   const url = fetchUrl(rel);
   const headers: Record<string, string> = { Accept: 'application/json' };
   const sessionCache = etagCache;
@@ -162,7 +163,8 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
     throw new ApiError(0, 'NETWORK_ERROR', '网络连接失败，请检查网络或稍后重试', null, null);
   }
   checkGeneration(res.status);
-  const validate = validationId ? opts.validateResponse : undefined;
+  const validate = validation?.validate;
+  const validationId = validation?.id;
   const nowMs = validate ? Date.now() : 0;
   opts.onResponse?.(res);
   if (res.status === 304) {
