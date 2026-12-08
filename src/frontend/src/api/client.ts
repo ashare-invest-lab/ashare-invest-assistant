@@ -106,7 +106,6 @@ type Method = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 export async function request<T>(method: Method, path: string, opts: RequestOptions<T> = {}): Promise<T> {
   const rel = buildUrl(path, opts.params);
   if (method !== 'GET' || !opts.validateResponse) {
-    if (method === 'GET') latestValidatedRequests.delete(rel);
     return sendRequest(method, rel, opts);
   }
 
