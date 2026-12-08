@@ -124,4 +124,4 @@
   - `test_adapter_never_logs_or_raises_secret`；
   - `test_adapter_history_confirmation_none_unless_explicit`；
   - `test_adapter_payload_maps_to_daily_bar_fields`。
-- **验收（单 D）**：经用户批准做首次小实调（次数按批准），记录 HTTP 状态、行数和核对结果；遇 STOP、103、429 或 503 即停，等待用户。
+- **验收（单 D）**：按 [threat-model](../threat-model.md)「硬红线」两列表审批后做首次小实调（次数按批准），记录 HTTP 状态、行数和核对结果；遇 STOP、103、429 或 503 即停，等待用户；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。
