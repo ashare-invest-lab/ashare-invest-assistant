@@ -99,6 +99,7 @@ def import_batch(
     if metadata_rows is not None:
         import_metadata(conn, metadata_rows, registry)
     result = []
+    heads: dict[uuid.UUID, uuid.UUID] = {}
     for item in staged:
         key, number = item.identity.key, item.identity.version_no
         card: dict[str, Any] = copy.deepcopy(item.blocks["strategy-card"])
@@ -203,11 +204,7 @@ def import_batch(
                 lifecycle="draft",
             )
         )
-        conn.execute(
-            update(strategies)
-            .where(strategies.c.id == strategy_id)
-            .values(current_version_id=identifier)
-        )
+        heads[strategy_id] = identifier
         needed = {need["feature_key"] for need in card["data_needs"]}
         for name in needed:
             definition = registry[name]
@@ -234,5 +231,13 @@ def import_batch(
                 "strategy_id": str(strategy_id),
                 "version_id": str(identifier),
             }
+        )
+    # Preserve document order for versions and results. Only head updates contend
+    # with daily readers, which lock strategies in UUID order.
+    for strategy_id, identifier in sorted(heads.items()):
+        conn.execute(
+            update(strategies)
+            .where(strategies.c.id == strategy_id)
+            .values(current_version_id=identifier)
         )
     return result

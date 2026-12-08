@@ -14,6 +14,9 @@ from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams
 from app.schemas.enums import RestrictionKind
 from sqlalchemy.sql.dml import Insert, Update
+from sqlalchemy.sql.elements import TextClause
+
+from tests.backend.restriction_fakes import Row, scope_keys
 
 USER = uuid.UUID("00000000-0000-4000-8000-000000000001")
 NOW = dt.datetime(2026, 11, 21, 12, tzinfo=dt.UTC)
@@ -32,12 +35,15 @@ def restriction_row(**changes: Any) -> SimpleNamespace:
         "removed_at": None,
     }
     values.update(changes)
-    return SimpleNamespace(**values)
+    return Row(**values)
 
 
 class Result:
     def __init__(self, rows: list[Any]) -> None:
         self.rows = rows
+
+    def __iter__(self):
+        return iter(self.rows)
 
     def all(self) -> list[Any]:
         return self.rows
@@ -50,6 +56,8 @@ class Result:
 
 
 class Conn:
+    invalidated = False
+
     def __init__(self, rows: list[Any], names: list[Any] | None = None) -> None:
         self.rows = rows
         self.names = list(names or [])
@@ -57,6 +65,11 @@ class Conn:
 
     def execute(self, statement: Any, *_args: Any, **_kwargs: Any) -> Result:
         self.statements.append(statement)
+        keys = scope_keys(statement, owner=USER, restrictions=self.rows)
+        if keys is not None:
+            return Result(keys)
+        if isinstance(statement, TextClause):
+            return Result([])
         if isinstance(statement, Update):
             self.rows[0].removed_at = statement.compile().params["removed_at"]
             return Result([])

@@ -5,26 +5,42 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import uuid
+from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, Row, insert, select, update
 
 from app.config import Settings
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import trading_calendar
+from app.db.tables.notify import notifications
 from app.db.tables.research import action_plans, alert_rules, alerts, plan_conditions, plan_versions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.ingest.owned_quotes import SCHEMA as OWNED_SCHEMA
+from app.notify.service import append, bucket_key, lock_bucket
 from app.plans.models import number
 from app.plans.service import OPEN, audit, owner_lock
 from app.replay.baseline import require_isolated
+from app.signals.locks import LockScope, ScopeChangedError, discover_before_write
 from app.workers.assembly import canonical
 
 TZ = ZoneInfo("Asia/Shanghai")
 SCHEMA = "p2n07-owned-quote-v1"
+
+
+@dataclass
+class ConditionHit:
+    head: Row[Any]
+    version: Row[Any]
+    condition: Row[Any]
+    source_at: dt.datetime
+    snapshot: uuid.UUID | None
+    evidence: list[dict[str, Any]]
+    refs: list[str]
+    existing_rule: uuid.UUID | None
 
 
 def check(
@@ -34,6 +50,73 @@ def check(
     if at.tzinfo is None:
         raise ValueError("aware_clock_required")
     owner_lock(conn, owner)
+
+    def discover(scope: LockScope) -> tuple[dict[str, Any], list[ConditionHit]]:
+        scope.include(conn, users, select(users).where(users.c.id == owner))
+        hits: list[ConditionHit] = []
+        result = _conditions(conn, owner, at, scope, hits, app_env=app_env)
+        for hit in hits:
+            condition_id = hit.condition._mapping["id"]
+            if hit.existing_rule is None:
+                scope.keys.setdefault(plan_conditions, set()).add((condition_id,))
+            else:
+                scope.keys.setdefault(alert_rules, set()).add((hit.existing_rule,))
+            if hit.snapshot is not None:
+                scope.snapshots(conn, owner, [hit.snapshot])
+        keys = {
+            bucket_key(
+                "plan_triggered", h.head.security_code, "plan_condition", str(h.condition.id), at
+            )
+            for h in hits
+        }
+        scope.include(
+            conn,
+            notifications,
+            select(notifications).where(
+                notifications.c.user_id == owner, notifications.c.dedup_key.in_(keys)
+            ),
+        )
+        scope.bindings.append((result, hits))
+        return result, hits
+
+    def attempt() -> tuple[dict[str, Any], list[ConditionHit]]:
+        scope = LockScope()
+        _, hits = discover(scope)
+        for key in sorted(
+            {
+                bucket_key(
+                    "plan_triggered",
+                    h.head.security_code,
+                    "plan_condition",
+                    str(h.condition.id),
+                    at,
+                )
+                for h in hits
+            }
+        ):
+            lock_bucket(conn, owner, key)
+        scope.acquire(conn)
+        checked = LockScope()
+        values = discover(checked)
+        if checked != scope:
+            raise ScopeChangedError
+        return values
+
+    result, hits = discover_before_write(conn, attempt)
+    for hit in hits:
+        _trigger(conn, owner, at, hit)
+    return result
+
+
+def _conditions(
+    conn: Connection,
+    owner: uuid.UUID,
+    at: dt.datetime,
+    scope: LockScope,
+    pending: list[ConditionHit],
+    *,
+    app_env: str,
+) -> dict[str, Any]:
     day = at.astimezone(TZ).date()
     if (
         conn.execute(select(users.c.status).where(users.c.id == owner)).scalar_one_or_none()
@@ -56,8 +139,8 @@ def check(
             action_plans.c.created_at <= at,
         )
         .order_by(action_plans.c.id)
-        .with_for_update()
     ).all()
+    scope.keys[action_plans] = {(h.id,) for h in heads}
     for head in heads:
         v = conn.execute(
             select(plan_versions).where(plan_versions.c.id == head.current_version_id)
@@ -245,87 +328,14 @@ def check(
                         "unit": None,
                     }
                 )
-            rule = uuid.uuid5(c.id, "alert_rule")
-            if (
-                conn.execute(select(alert_rules.c.id).where(alert_rules.c.id == rule)).first()
-                is None
-            ):
-                conn.execute(
-                    insert(alert_rules).values(
-                        id=rule,
-                        user_id=owner,
-                        origin="plan_condition",
-                        plan_condition_id=c.id,
-                        security_code=head.security_code,
-                        type=c.type,
-                        params=c.params,
-                    )
+            rule = conn.scalar(
+                select(alert_rules.c.id).where(
+                    alert_rules.c.user_id == owner,
+                    alert_rules.c.id == uuid.uuid5(c.id, "alert_rule"),
                 )
+            )
+            pending.append(ConditionHit(head, v, c, source_at, snapshot, evidence, refs, rule))
             identifier = uuid.uuid5(c.id, "alert")
-            detail = {
-                "origin": "plan_condition",
-                "title": "您的计划条件已满足",
-                "name": (v.completeness or {}).get("name", head.security_code),
-                "plan_id": str(head.id),
-                "plan_version_id": str(v.id),
-                "condition_id": str(c.id),
-                "condition_kind": c.kind,
-                "condition_text": c.description,
-                "evidence_ids": refs,
-                "evidence": evidence,
-            }
-            conn.execute(
-                insert(alerts).values(
-                    id=identifier,
-                    user_id=owner,
-                    rule_id=rule,
-                    security_code=head.security_code,
-                    severity="info",
-                    what_happened=detail,
-                    affected=[
-                        {
-                            "plan_id": str(head.id),
-                            "plan_version_no": v.version_no,
-                            "condition_id": str(c.id),
-                        }
-                    ],
-                    checklist=[],
-                    status="new",
-                    triggered_at=at,
-                    data_as_of=source_at,
-                    snapshot_id=snapshot,
-                    dedup_key=dedup,
-                )
-            )
-            conn.execute(
-                update(action_plans)
-                .where(action_plans.c.id == head.id)
-                .values(status="triggered", triggered_at=head.triggered_at or at, updated_at=at)
-            )
-            audit(
-                conn,
-                owner,
-                "plan.condition_triggered",
-                head.id,
-                {"condition_id": str(c.id), "alert_id": str(identifier)},
-                system=True,
-            )
-            from app.notify.service import append
-
-            append(
-                conn,
-                owner=owner,
-                kind="plan_triggered",
-                severity="attention",
-                title="您的计划条件已满足",
-                body=c.description,
-                code=head.security_code,
-                target_type="plan",
-                target_id=str(head.id),
-                ref_type="plan_condition",
-                ref_id=str(c.id),
-                at=at,
-            )
             hits.append(str(identifier))
     return {
         "triggered": hits,
@@ -333,6 +343,87 @@ def check(
         "gaps": gaps,
         "delivery": "persistent_in_app",
     }
+
+
+def _trigger(conn: Connection, owner: uuid.UUID, at: dt.datetime, hit: ConditionHit) -> None:
+    head, v, c = hit.head, hit.version, hit.condition
+    source_at, snapshot, evidence, refs = hit.source_at, hit.snapshot, hit.evidence, hit.refs
+    rule = uuid.uuid5(c.id, "alert_rule")
+    if hit.existing_rule is None:
+        conn.execute(
+            insert(alert_rules).values(
+                id=rule,
+                user_id=owner,
+                origin="plan_condition",
+                plan_condition_id=c.id,
+                security_code=head.security_code,
+                type=c.type,
+                params=c.params,
+            )
+        )
+    identifier = uuid.uuid5(c.id, "alert")
+    detail = {
+        "origin": "plan_condition",
+        "title": "您的计划条件已满足",
+        "name": (v.completeness or {}).get("name", head.security_code),
+        "plan_id": str(head.id),
+        "plan_version_id": str(v.id),
+        "condition_id": str(c.id),
+        "condition_kind": c.kind,
+        "condition_text": c.description,
+        "evidence_ids": refs,
+        "evidence": evidence,
+    }
+    conn.execute(
+        insert(alerts).values(
+            id=identifier,
+            user_id=owner,
+            rule_id=rule,
+            security_code=head.security_code,
+            severity="info",
+            what_happened=detail,
+            affected=[
+                {
+                    "plan_id": str(head.id),
+                    "plan_version_no": v.version_no,
+                    "condition_id": str(c.id),
+                }
+            ],
+            checklist=[],
+            status="new",
+            triggered_at=at,
+            data_as_of=source_at,
+            snapshot_id=snapshot,
+            dedup_key=f"plan_condition:{c.id}",
+        )
+    )
+    conn.execute(
+        update(action_plans)
+        .where(action_plans.c.id == head.id)
+        .values(status="triggered", triggered_at=head.triggered_at or at, updated_at=at)
+    )
+    audit(
+        conn,
+        owner,
+        "plan.condition_triggered",
+        head.id,
+        {"condition_id": str(c.id), "alert_id": str(identifier)},
+        system=True,
+    )
+    append(
+        conn,
+        owner=owner,
+        kind="plan_triggered",
+        severity="attention",
+        title="您的计划条件已满足",
+        body=c.description,
+        code=head.security_code,
+        target_type="plan",
+        target_id=str(head.id),
+        ref_type="plan_condition",
+        ref_id=str(c.id),
+        at=at,
+    )
 
 
 TASK = "plans.check_conditions"

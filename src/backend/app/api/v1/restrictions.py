@@ -22,6 +22,7 @@ from app.db.tables.signals import user_restrictions
 from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.schemas.enums import RestrictionKind
 from app.signals import service as signal_service
+from app.signals.locks import LockScope, verified
 
 router = APIRouter(tags=["restrictions"])
 
@@ -347,17 +348,41 @@ def create_restriction(
     rds: RedisDep,
     idempotency_key: idempotency.KeyHeader = None,
 ) -> Restriction:
-    now = _now()
-
     def perform() -> tuple[int, Any]:
-        _validate_until(body, now)
         identifier = uuid.uuid4()
         with engine.begin() as conn:
+            # Cover existing rows of this exact target, including an empty initial set.
+            conn.execute(
+                text("""
+                WITH guard AS MATERIALIZED (
+                    SELECT CAST(CAST(:owner AS text) AS uuid) AS owner,
+                           pg_advisory_xact_lock(hashtextextended(:owner,74))
+                ), locked_owner AS MATERIALIZED (
+                    SELECT u.id FROM app.users u JOIN guard ON u.id=guard.owner
+                    ORDER BY u.id FOR SHARE OF u
+                )
+                SELECT existing.id FROM locked_owner LEFT JOIN LATERAL (
+                    SELECT id FROM app.user_restrictions WHERE user_id=locked_owner.id
+                        AND target_type=:target AND target_id=:identifier
+                        AND kind=:kind AND removed_at IS NULL
+                    ORDER BY id FOR UPDATE OF user_restrictions
+                ) AS existing ON true
+            """),
+                {
+                    "owner": str(auth.user_id),
+                    "target": body.target_type,
+                    "identifier": body.target_id,
+                    "kind": body.kind.value,
+                },
+            )
+            now = _now()
+            _validate_until(body, now)
             _validate_target(conn, body, auth.user_id)
             conn.execute(
                 insert(user_restrictions).values(
                     id=identifier,
                     user_id=auth.user_id,
+                    created_at=func.clock_timestamp(),
                     kind=body.kind.value,
                     target_type=body.target_type,
                     target_id=body.target_id,
@@ -393,22 +418,30 @@ def delete_restriction(
     auth: AuthDep,
     engine: EngineDep,
 ) -> RestrictionDelete:
-    removed_at = _now()
     with engine.begin() as conn:
         conn.execute(
             text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"),
             {"owner": str(auth.user_id)},
         )
-        row = conn.execute(
-            select(user_restrictions)
-            .where(
-                user_restrictions.c.id == restriction_id,
-                user_restrictions.c.user_id == auth.user_id,
-            )
-            .with_for_update()
-        ).first()
-        if row is None:
-            raise AppError(ErrorCode.NOT_FOUND)
+        removed_at = _now()
+
+        def discover(scope: LockScope) -> Any:
+            row = conn.execute(
+                select(user_restrictions).where(
+                    user_restrictions.c.user_id == auth.user_id,
+                    user_restrictions.c.id == restriction_id,
+                )
+            ).first()
+            if row is None:
+                raise AppError(ErrorCode.NOT_FOUND)
+            if row.removed_at is None:
+                return row, signal_service.restriction_scope(
+                    conn, scope, auth.user_id, row, removed_at
+                )
+            scope.keys[user_restrictions] = {(restriction_id,)}
+            return row, None
+
+        row, prepared = verified(conn, discover)
         if row.removed_at is not None:
             item, gaps = _project_row(conn, row, auth.user_id, row.removed_at)
             return RestrictionDelete(
@@ -433,6 +466,7 @@ def delete_restriction(
             user_id=auth.user_id,
             restriction=row,
             at=removed_at,
+            prepared=prepared,
         )
         item, name_gaps = _project_row(
             conn,
