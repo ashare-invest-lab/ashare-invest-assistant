@@ -21,7 +21,7 @@ export function formalClose(snapshot: Aggregate, quote: TerminalRow['quote']) {
     && closedSessionQuoteDate(quote.t, { now: snapshot.server_time, session: snapshot.session, tradeDate: snapshot.trade_date }) !== null;
 }
 
-function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status'], streamedAt?: string) {
+function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status']) {
   if (!source) return status;
   const { snapshot } = source;
   const baseline = source.rows.get(code);
@@ -31,8 +31,6 @@ function replacementStatus(source: Source | undefined, code: string, status: Ter
   if (!source.confirmed || status !== 'stale' || baseline?.data_status !== 'stale' || !quote
     || quote.formal_close_at || quote.closing_snapshot_at || !isValidStaleThreshold(snapshot.stale_threshold_s)
     || !['morning', 'lunch_break', 'afternoon'].includes(snapshot.session)) return status;
-  if (streamedAt !== undefined && fmtTime(streamedAt).slice(0, 10) !== snapshot.trade_date) return status;
-
   // 只有原查询钟与原报价都可证处于该交易日的普通实时窗口，才能反推旧因。
   const open = Date.parse(snapshot.trade_date + 'T09:30:00+08:00');
   const close = Date.parse(snapshot.trade_date + 'T15:00:00+08:00');
@@ -219,7 +217,7 @@ export function projectedAsOf(client: QueryClient, key: QueryKey, original: Aggr
 }
 
 // SSE 投影和 HTTP 提交采用同一新行、卡片与原始 HTTP 来源。
-export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'security_code' | 'data_status'>>(
+export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'security_code' | 'data_status'> & { quoteStaleByAge?: true }>(
   client: QueryClient, key: QueryKey, snapshot: Aggregate, source: Source | undefined,
   row: T, quote: NonNullable<TerminalRow['quote']>,
   { fallback = row.data_as_of, liveStream = false }: { fallback?: string | null; liveStream?: boolean } = {},
@@ -228,6 +226,11 @@ export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'secu
   const data_as_of = row.quote === quote && sameQuoteTime(asOf, row.data_as_of) ? row.data_as_of : asOf;
   if (row.quote === quote && data_as_of === row.data_as_of) return row;
   const replay = row.quote && sameQuote(quote, row.quote);
-  const data_status = replay ? row.data_status : replacementStatus(source, row.security_code, row.data_status, liveStream ? quote.t : undefined);
-  return { ...row, quote, data_as_of, data_status };
+  // 跨北京日的实时替换须保留当前的服务端 stale，清掉旧项的计龄标记，避免本帧或心跳解除该状态。
+  const keepServerStale = !replay && liveStream && source?.confirmed && row.data_status === 'stale'
+    && source.rows.get(row.security_code)?.data_status === 'stale' && fmtTime(quote.t).slice(0, 10) !== source.snapshot.trade_date;
+  const data_status = replay || keepServerStale ? row.data_status : replacementStatus(source, row.security_code, row.data_status);
+  const next = { ...row, quote, data_as_of, data_status };
+  if (keepServerStale) delete next.quoteStaleByAge;
+  return next;
 }
