@@ -15,8 +15,10 @@ import json
 import os
 import re
 import stat
+import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -58,6 +60,9 @@ DAILY_BARS_BATCH_LIMIT: int = 500
 DAILY_BARS_BACKFILL_BATCH_LIMIT: int = 2000
 DAILY_BARS_BATCH_CEILING = 2000
 DAILY_BARS_DAILY_BATCH_CEILING = 500
+EMPTY_RESPONSE_RETRY_LIMIT = 1
+EMPTY_RESPONSE_RETRY_DELAY_S = 600
+EMPTY_RETRY_ACTIVE: ContextVar[bool] = ContextVar("empty_retry_active", default=False)
 AUTHORIZATION = Path("/run/aia/receipts/mairui-daily-bars.json")
 HALT = Path("/run/aia/state/halt/mairui-daily-bars.HALTED")
 ROUTINE_HALT = HALT.with_name("mairui-daily-bars-routine.HALTED")
@@ -734,6 +739,32 @@ def fetch_mairui_daily_bars(
         return 0
 
     cap = budget.cap or 0
+    empty_retries: dict[str, int] = {}
+
+    def send_with_empty_retry(code: str, start: dt.date, end: dt.date) -> tuple[int, object]:
+        nonlocal calls
+        status, payload = send(code, start, end)
+        calls += 1
+        if (
+            status == 200
+            and isinstance(payload, DailyBarsResult)
+            and not payload.bars
+            and empty_retries.get(code, 0) < EMPTY_RESPONSE_RETRY_LIMIT
+            and calls < cap
+            and not halt.exists()
+            and not stop.exists()
+        ):
+            empty_retries[code] = empty_retries.get(code, 0) + 1
+            time.sleep(EMPTY_RESPONSE_RETRY_DELAY_S)
+            if not halt.exists() and not stop.exists():
+                token = EMPTY_RETRY_ACTIVE.set(True)
+                try:
+                    status, payload = send(code, start, end)
+                finally:
+                    EMPTY_RETRY_ACTIVE.reset(token)
+                calls += 1
+        return status, payload
+
     plan_issue = None
     batch_halted = expired = False
     response_stop = None
@@ -770,7 +801,7 @@ def fetch_mairui_daily_bars(
                 break
             expected_days = {day for day in days if start <= day <= end}
             try:
-                http_status, payload = send(code, start, end)
+                http_status, payload = send_with_empty_retry(code, start, end)
                 signal, business_code = response_signal(http_status, payload)
                 if signal != Signal.OK:
                     raise ResponseStopError(http_status, signal, business_code)
@@ -828,7 +859,6 @@ def fetch_mairui_daily_bars(
                 batch_halted = True
                 break
             last_received = _stamp(now)
-            calls += 1
             if isinstance(payload, DailyBarsResult) and payload.halted is not None:
                 batch_halted = True
                 break

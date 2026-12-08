@@ -92,6 +92,9 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
     def wire(path, secret, query, *, decimal):
         calls.append((path, time.monotonic()))
         w.receipts.append(getattr(w, "response_status", 200))
+        if getattr(w, "empty_once", False):
+            w.empty_once = False
+            return 200, []
         if getattr(w, "empty_response", False):
             return 200, []
         if getattr(w, "response_status", 200) != 200:
@@ -693,12 +696,13 @@ def test_se1_original_assignment_and_durable_receipt_keep_its_page(world):
         assert w.requested(conn, OWNER, day) is None
 
 
-def test_http_success_with_no_target_rows_has_one_receipt_no_readable_day(world):
+def test_http_success_with_no_target_rows_has_one_receipt_no_readable_day(world, monkeypatch):
     from app.ingest.daily_bars_plan import ready_for_window
 
     w = world
     w.empty_response = True
     w.observations = w.observations[:1]
+    monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
     polling(w)
     with w.engine.connect() as conn:
         readable = ready_for_window(conn, CODES[0], LICENCE, (DAY,), now=NOW, user_id=OWNER)
@@ -709,8 +713,8 @@ def test_http_success_with_no_target_rows_has_one_receipt_no_readable_day(world)
         w.receipts,
         counts(w)[1],
         readable,
-    ) == (1, 1, 1, [200], 0, False)
-    assert polling(w) == 0 and len(w.calls) == 1
+    ) == (1, 1, 2, [200, 200], 0, False)
+    assert polling(w) == 0 and len(w.calls) == 2
 
 
 def test_two_pages_report_independent_batch_counts_and_zero_repeat(world):
@@ -923,3 +927,33 @@ def test_generic_fetch_preserves_parsed_response_evidence(world, outside_row, ex
             {"code": CODES[0], "trade_date": str(DAY), "missing_reason": expected},
         ]
     assert calls == [(CODES[0],)]
+
+
+def test_empty_response_retry_succeeds_once(world, monkeypatch):
+    w = world
+    w.observations = w.observations[:1]
+    w.empty_once = True
+    monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
+    polling(w)
+    assert len(w.calls) == 2
+    assert counts(w) == [1, 1]
+    with w.engine.connect() as conn:
+        assert conn.scalar(select(daily_bars.c.code)) == CODES[0]
+        result = conn.scalar(select(pipeline_runs.c.stats))
+    assert result.get("target_results", []) == []
+
+
+def test_empty_response_retry_skips_when_budget_is_exhausted(world, monkeypatch):
+    w = world
+    w.observations = w.observations[:1]
+    w.empty_response = True
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 1)
+    monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
+    polling(w)
+    assert len(w.calls) == 1
+    assert counts(w) == [1, 0]
+    with w.engine.connect() as conn:
+        result = conn.scalar(select(pipeline_runs.c.stats))
+    assert result["target_results"] == [
+        {"code": CODES[0], "trade_date": str(DAY), "missing_reason": "empty_response"}
+    ]

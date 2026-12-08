@@ -838,7 +838,7 @@ def process(
             nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
             previous_position = last_reserved_position
-            if not adapter:
+            if not adapter and not fetcher.EMPTY_RETRY_ACTIVE.get():
                 reserve()
             try:
                 result = bound_send(code, start, end)
@@ -1077,6 +1077,14 @@ def process(
                     stats = {**stats, "issues": [*issues, RESUME_STALLED]}
                     conn.execute(run_update.values(stats=stats))
 
+        def _empty_retry_before_send() -> None:
+            if not fetcher.EMPTY_RETRY_ACTIVE.get():
+                reserve()
+
+        def _empty_retry_preflight() -> None:
+            if not fetcher.EMPTY_RETRY_ACTIVE.get():
+                reserve(mark=False)
+
         try:
             with engine.connect() as gate:
                 if stop.exists() or halt.exists():
@@ -1096,7 +1104,8 @@ def process(
                     halt=halt,
                     **(
                         {
-                            "before_send": reserve, "preflight": lambda: reserve(mark=False),
+                            "before_send": _empty_retry_before_send,
+                            "preflight": _empty_retry_preflight,
                             **({"wire_deadline": cutoff}
                                if _continuation_tag(item) is not None else {}),
                             **({"persist_network_backoff": True} if multiday else {}),
