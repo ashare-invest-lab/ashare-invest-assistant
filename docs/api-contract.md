@@ -43,7 +43,7 @@
 - T-M1206-580 / PR #580（2026-12-06，不升版本）：§7.5 补充 DELETE 重查中其他冷静期须在重查时仍有效的规则，以及证据不足各分支的返回方式。
 - T-M1206-RT-03-ADJ-02/03（2026-12-06，不升版本，编排者已批，来源 reports/T-M1206-RT-03-ADJ.md）：§5.1 TerminalRow.quote 登记可选键 formal_close_at；§8 增「行情类发帧口径」段，明确到达交易日北京时间 17:10 不触发自动 quote 终值帧、闭市无新采集批时不产生新 quote、data_status(daily_bars) 触发 REST 重读。详见 T-A232 §2.1、§2.5。
 
-- T-M1206-CD-03（2026-12-07，不升版本，PR #865）：补充 RS-03 同批归档、冷静期截止、原草案恢复、候选到期投影与盘中事件冻结口径。沿用既有枚举、字段和错误码。最终 SHA 与同头用例证据【待最终头核】。
+- T-M1206-CD-03（2026-12-07，不升版本，PR #865）：补充 RS-03 同批归档、冷静期截止、原草案恢复、候选到期投影与盘中事件冻结口径。沿用既有枚举、字段和错误码。实现最终头 #865@8c26fc4d，同头 CI run 47983104495 `success`。隔离真 PG 专项 CD-03 主文件 290 例、extra 14 例、CD-02 108 例通过，三项均 `skip=0`。
 
 ### v0.2.10（2026-11-19，A2b：明确停牌的 K 线缺口与日报说明）
 
@@ -884,9 +884,11 @@
 | 导入批次 `import_status` | `uploaded` `parsing` `previewed` `committed` `failed` `discarded` `reverted` | uploaded→parsing（系统）；parsing→previewed/failed（系统）；previewed/failed→parsing（`PUT options`）；previewed→committed（确认）；previewed/failed→discarded（用户）；committed→reverted（用户） |
 | 健康度 `health_state` | `published` `observing` | 见 2.8.2；`proposed_action: none \| review \| retire` 只用于提示 |
 
-**候选解除阻断（T-M1206-CD-03）**：最后一个 `active` 原因解除且没有其他 `active` 原因时，仍有效的候选若仅有一条未消费的本轮 `drafted→blocked` 中断，且它记录的原草案中仍有属于本人、包含该候选、处于 `pending` 且未到期的草案，则恢复 `drafted`（`cause=reason_released`）。进入解除分支但不能恢复草案时走 `released`，存储终态无出边，恢复本身不写计划。当前头实现见 `signals/service.py:release_last_reason/transition`。
+**候选解除阻断（T-M1206-CD-03）**：最后一个 `active` 原因解除且没有其他 `active` 原因时，仍有效的候选若仅有一条未消费的本轮合法 `drafted→blocked` 中断，且它记录的原草案中仍有属于本人、包含该候选、处于 `pending` 且未到期的草案，则恢复 `drafted`（`cause=reason_released`）。合法中断须在对象 `detail` 中带 `pending_draft_ids`。`open→blocked` 等其他方向不构成可恢复的中断。进入解除分支但不能恢复草案时走 `released`，存储终态无出边，恢复本身不写计划。实现见 #865@8c26fc4d 的 `signals/service.py:release_last_reason/transition`。
 
-【待最终头核】配对须兼容旧事件的空消费标记和同一 UUID 的不同大小写写法，并验证中断与消费事件的合法状态方向。无标记、多个有效未消费中断或原草案已失效时不得恢复 `drafted`，历史事件保持原值。
+消费标记（事件 `detail.interruption_ids`）只在合法 `blocked` 出边上计入已消费集合，即 `from_state=blocked`、`to_state` 为 `drafted`、`released`、`dismissed`、`expired`、`invalidated` 或 `superseded`，且 `detail` 为对象。读端将标记解析为 UUID 后按 UUID 值配对，大小写在解析时归一，花括号、无连字符及 URN 形式也可解析，历史事件保持原值。载荷缺失、为 `null`、为 `[]`、非数组或含任一非法元素时，整组不消费。依据见 #865@8c26fc4d 的 `signals/service.py:BLOCK_EXITS/_unconsumed_interruptions/_draft_ids`。
+
+非法方向的消费标记不计入已消费集合（如 `open→drafted`、`released→drafted`、`blocked→open/confirmed`、`from_state` 为 `NULL`，任意 UUID 拼写均如此）。没有可恢复的合法本轮中断、存在多条未消费中断或原草案已失效时，不恢复原草案。「无标记」指缺少可供恢复的中断或原草案标记，原草案标记也须为非空且每项均可解析为 UUID 的数组。同刻跨轮边界转 T-B1208-CD03-TIE，未定。
 
 ### 6.0A 策略实例操作（v0.2.7）
 | 操作 | 请求体 | 合法转换 | 幂等（当前已是目标态） | 非法时 |
@@ -1359,7 +1361,7 @@ evidence: Evidence[]
 | GET | `/candidate-signals` 🔒 ⚖ | `?state=&security_code=&instance_id=&horizon=`，排序为 `created_at desc`。列表元素即完整的 `CandidateSignal`（与详情相同，P1 校验同样适用），§1.2 分页；“自动重评状态”由该信号 `reason_ids` 对应的 `/non-executable-reasons` 的 `status`、`released_at`、`released_by` 表示，候选仍有生效原因时保持阻断，末因解除可恢复 `drafted` 或转 `released`（§6.0）。`state` 使用下文有效态筛选后再分页 |
 | GET | `/candidate-signals/{id}` 🔒 ⚖ | `CandidateSignal`（结构见下方定义与示例）。`gate_results[].gate` 是**运行时闸门名**（如 `gate_tradability`、`gate_data_fresh`），与晋级门禁枚举 `gate`（G1–G7）无关。有效态与列表同口径 |
 | GET | `/candidate-signals/{id}/events` 🔒 ⚖ | 状态历史（v0.2.9 改为分页包装）：§1.2 分页 `{items, next_cursor}`，排序 `at desc, id desc`，元素 `{id, from: candidate_signal_state \| null, to: candidate_signal_state, cause: candidate_signal_event_cause, at: string(datetime)}`；信号创建时 `from` 为 `null`、`cause` 为 `executability_check`（创建时即完成首次可执行性检查，`to` 为 `open` 或 `blocked`，v0.2.9 #30）；拟定草案（→`drafted`，#30 补）、确认草案与用户忽略的 `cause` 为 `user`；末因解除恢复草案的 `cause` 为 `reason_released`。只读已写历史，GET 到期投影不追加 expiry 事件；**不返回** `detail`（含恢复配对记录） |
-| POST | `/candidate-signals/{id}/dismiss` 🔒 | `{note: string \| null}` → `200 {state:"dismissed"}`。已存 `dismissed` 的重试返回原成功（即使截止已过），不追加事件；其他存储终态按原态返回 `409 INVALID_STATE_TRANSITION`；他人或不存在 → `404`。【待最终头核】取得本人候选写锁后，以数据库检查时刻 `checked_at = max(database_now, state_changed_at)` 判定。非终态且 `valid_until` 非空并满足 `valid_until ≤ checked_at` 时返回 `409 INVALID_STATE_TRANSITION{from:"expired",to:"dismissed",allowed:[]}`，不先落库 `expired`，不写状态事件或消费标记；`valid_until > checked_at` 或为 `null` 时，以同一检查时刻执行迁移。 |
+| POST | `/candidate-signals/{id}/dismiss` 🔒 | `{note: string \| null}` → `200 {state:"dismissed"}`。已存 `dismissed` 的重试返回原成功（即使截止已过），不追加事件；其他存储终态按原态返回 `409 INVALID_STATE_TRANSITION`；他人或不存在 → `404`。取得本人候选写锁后，以数据库检查时刻 `checked_at = max(database_now, state_changed_at)` 判定。非终态且 `valid_until` 非空并满足 `valid_until ≤ checked_at` 时返回 `409 INVALID_STATE_TRANSITION{from:"expired",to:"dismissed",allowed:[]}`，不先落库 `expired`，不写状态事件或消费标记；`valid_until > checked_at` 或为 `null` 时，以同一检查时刻执行迁移。#865@8c26fc4d 源码与同头用例已核。 |
 | GET | `/non-executable-reasons` 🔒 | `?status=&signal_id=&code=`；`status` 可选 `active` `released` `all`，**默认 `active`**（`all` = 不按状态过滤，含 `obsolete`；带 `signal_ids=` 或 `suggestion_id=` 时同样默认 `active`；需要展示已解除原因时传 `status=all`，v0.2.9）；元素 `NonExecutableReason`（结构同详情）；v0.2.7 加 `released_since=`（datetime，只返回 `released_at ≥ released_since` 的原因，排序 `released_at desc, id desc`）；v0.2.3 加 `signal_ids=`（逗号分隔，≤ 100，超出 `400 VALIDATION_ERROR`）与 `suggestion_id=`（该建议卡 `candidate_signal_ids` 的全部原因）；带这两个参数之一时**不分页**，返回 `{items: [...]}`。待 #865 合入后生效：范围发现预算耗尽时返回 §4 的 `503 MAINTENANCE{issue:"scope_unstable"}`。 |
 | GET | `/non-executable-reasons/{id}` 🔒 | `NonExecutableReason {id, signal_id, security_code, name（v0.2.9，服务端按信号联查，只读）, code: reason_code, description, evidence: Evidence[], release_condition: ReleaseCondition, status, detected_at, released_at: string \| null, release_evidence: object \| null, released_by: "system" \| "user"}`。待 #865 合入后生效：范围发现预算耗尽时返回 §4 的 `503 MAINTENANCE{issue:"scope_unstable"}`。 |
 | POST | `/non-executable-reasons/{id}/release` 🔒 | **手动解除**，只允许 `machine_checkable=false` 的原因：`{confirm: true, note: string \| null}`；可机器判断的原因返回 `409 REASON_NOT_MANUALLY_RELEASABLE`；`BLOCKLISTED`、`USER_MUTED` 属于此类，只能通过删除 `/restrictions` 解除（v0.2.9）；`COOLING_OFF` 同样禁止手动解除，按时间或删除限制重查（§7.5）。待 #865 合入后生效：范围发现预算耗尽时返回 §4 的 `503 MAINTENANCE{issue:"scope_unstable"}`。 |
@@ -1915,7 +1917,7 @@ RV-04 验收（按入口）：
 **RS-03 止损后冷静期（T-A26 RC1 事件链；T-M1206-CD-02 / CD-03）**：默认配置沿用 `config/risk_controls.yaml`。仅开启 `cooling_off_after_stop.enabled` 时，RC1 止损剧集可创建自动限制；仅止盈或仅时间止损不创建。冷静期阻断不改变候选动作。CD-02 的固定头依据保留如下，CD-03 验收见 §9。
 
 - 已生效（#842@0e7360f0）｜开关与传参。`risk.worker.task` 和 `assembly.archive_conclusions` 都从有效配置传 `cooling_off_days`。开关关闭时传 `None`，照常记录 RC1 事件，无新增自动限制，手工限制沿原逻辑生效。文件默认 `enabled=false`、`days=3`。现有个人风控覆盖仅适用 RC1–RC6，是否开放 RS-03 本人覆盖未验证。
-- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，【待最终头核】N 的研究出处与取值依据未验证，由策略研究员确认。
+- 已生效（#842@0e7360f0）｜裁定③。取同剧集 active 止损投影中最早的有效 `rc1.event_at:stop_loss`，按北京时间换日，止损日之后第 N 个开市日 15:00 到期，止损当日一律不计。N 取配置 `days`，N 的研究出处与取值依据未验证，由策略研究员确认。
 - 已生效（#842@0e7360f0）｜证据与评估时点。归档取批内最晚的候选创建时点，worker 取本次检查时钟。止损证据须由该项风控 flag 引用、带时区，且不晚于来源投影及本次评估时点。止损时点缺失、畸形或无时区且无其他有效证据时保留事件，记 `no_source`。新剧集的 `triggered_at` 候选时点晚于评估时会触发 `risk_event_time_invalid`。补查跳过缺 `evaluated_at` 的来源投影，畸形值可使 SQL 时间戳转换失败。`record` 直接读取、解析并比较最新历史投影的 `evaluated_at`，缺值或坏值可报错，早于最新已存评估的调用被跳过。
 - 已生效（#842@0e7360f0）｜日历与补算。从止损日逐自然日核对日历行至到期日，缺起点、缺中段（含休市日）或开市日不足均记 `no_source`，不建限制。配置只接受正整数天数，直接向记录入口传非正数亦记 `no_source`。后续评估可重试未占位剧集，其他历史剧集按 `max(days, 0) × 3 + 14` 个自然日回看，参数依据未验证，当前止损剧集不受此窗口限制。到期不晚于本次评估时刻和数据库实时时钟两者中的较晚者时不补建，无缺口告警。
 - 已生效（#842@0e7360f0）｜缺口由 `logger.warning` 记 `no_source`、公开剧集 ID 和缺因。worker 只返回处理计数。缺口无持久化记录，长期审计是否满足要求未验证。
@@ -1924,11 +1926,11 @@ RV-04 验收（按入口）：
 - 已生效（#842@0e7360f0）｜裁定②的既有路径。候选写入按创建时命中的手工和自动冷静期取最晚 `until`，任一无限期则为 `null`。到期或删除重查再取创建时命中且重查时仍有效的集合，由 `_refresh_cooling_deadline` 同步更新已有 active 原因的 `release_condition.at` 和 `next_check_at`。较长限制被删除后允许提前截止。`risk.events/worker` 负责建限制，截止刷新由候选原因重查路径执行。
 - #865@90791172 源码已核｜裁定②的归档路径。全批限制就绪后按 §7.5 聚合，为本批命中的候选挂原因或刷新已有 active 原因截止，首版建议使用阻断后的投影（`workers/assembly.py:archive_conclusions`）。截止等于检查时刻视为到期，机器原因不得手动解除。
 - #865@90791172 源码已核｜裁定①。末因解除与原草案恢复见 §6.0、§7.7（`signals/service.py:release_last_reason/transition`）。
-- 【待最终头核】裁定④涉及的事务首锁统一入口须在首笔业务写前完成键发现，按统一顺序预锁（同表按主键升序），锁后复核范围变化时由外层持锁入口在保存点回滚后重做。覆盖范围与并发证据见 §9。
-- 【待最终头核】看门狗超时、预锁批量取值及吞吐影响未验证，由实现方在验收回执登记。
+- #865@8c26fc4d 源码与同头用例已核｜裁定④涉及的事务首锁统一入口须在首笔业务写前完成键发现，按统一顺序预锁（同表按主键升序），锁后复核范围变化时由外层持锁入口在保存点回滚后重做。实现见 `signals/locks.py:verified/discover_before_write`，保存点回退见 `test_scope_rollback_releases_rows_before_advisories`，逐入口首锁与并发证据见 §9。
+- 看门狗超时、预锁批量取值及吞吐影响未验证，由实现方在验收回执登记。
 - 已生效（#842@0e7360f0）｜裁定⑤。到期检查维持 API 与草案惰性触发，独立 Celery 到期 worker 不在 CD-03 范围。
 
-**CD-03 状态**：#865 实现中，最终 SHA 与同头用例证据【待最终头核】。CD-02 交接的五个专项节点纳入 §9 归档验收，含同刻两种阻断、先处理候选和 `released`/`drafted` 重新阻断。
+**CD-03 状态**：实现最终头 #865@8c26fc4d，同头 CI run 47983104495 `success`，隔离真 PG 专项结果见 §9。CD-02 交接的五个专项节点已在同头通过，见 §9 归档验收，含同刻两种阻断、先处理候选和 `released`/`drafted` 重新阻断。
 
 **RS-04 RC5/RC6 现值**：`loss_streak_drawdown`（RC5）和 `plan_violation`（RC6）在 `GET/PUT /risk-controls` 与 `RiskEvaluation` 中均保持 `enabled=true`。RC5 的 `pause_on_trigger=true` 也保持现值。RC5/RC6 阈值沿 `config/risk_controls.yaml` 现值【未验证】，不得因止损后冷静期或同模板冷却仍未接入而改成默认关闭。仅止损后冷静期与同模板冷却两项未实现能力可以写默认关闭。参数类型或范围错误继续返回 `422 RISK_CONTROL_INVALID_PARAMS`。
 
@@ -2041,8 +2043,8 @@ RV-05 验收（按入口）：
 **T-M1206-CD-03 盘中交接**（`intraday/engine.py:handoff`、`intraday/events.py:project`）：
 
 - 首次成功交接按 `(event_id, user_id)` 冻结本人投影，重复交接复用首次投影，不扩展实例或候选引用。零匹配成功时记录 `instance_ids=[]`、`instance_id=null`、`candidate_signal_id=null`，不归档建议、不发通知。有实例但无新结论仍保留匹配的实例引用。归档有结论时按 §5.2 在首版指纹前收齐冷静期限制，通知随已提交结果发布。
-- 【待最终头核】旧快照的 `input:null` 等无有效沿用结论时，零匹配仍须写入空投影，`task` 即时交接和 `recover` 重放一致；有匹配但无结论的实例引用保持可见。
-- 【待最终头核】锁后复核时冻结「仍为 active 且实际已锁定」的实例集合，`matching` 只遍历该集合；复核之后才 resume 的实例留给后续新事件，同事件重放仍使用首次投影。
+- 旧快照的 `input:null` 等无有效沿用结论时，零匹配仍须写入空投影，`task` 即时交接和 `recover` 重放一致；有匹配但无结论的实例引用保持可见。#865@8c26fc4d 同头用例 `test_intraday_zero_match_projects_with_null_legacy_snapshot_input`、`test_intraday_zero_match_projects_legacy_items`、`test_intraday_match_without_conclusion_keeps_instance` 已核。
+- 锁后复核时冻结「仍为 active 且实际已锁定」的实例集合，`matching` 只遍历该集合；复核之后才 resume 的实例留给后续新事件，同事件重放仍使用首次投影。#865@8c26fc4d 同头用例 `test_intraday_freezes_rechecked_instances` 已核。
 - SSE `candidate_signal.state` 取 `handoff` 发布时读取的候选存储态，历史帧保留发布值；候选 HTTP 列表/详情按 §7.6 给出当前有效态及到期投影（§8）。
 
 **T-A40 裁定（计划草案数量与实例预算）**：
@@ -2341,7 +2343,7 @@ RV-05 验收（按入口）：
 
 #### T-M1206-CD-03 逐入口验收（RS-03）
 
-**#865 实现中，最终 SHA 与同头用例证据【待最终头核】**。下表为验收断言，使用同一组隔离 PG 虚构夹具核对各入口。签字使用含本契约的最终 SHA，专项须实际执行，所有预期参数均通过，0 skip/xfail/error。隔离 PG 不可用时记未执行；`40P01` 或锁超时计失败。
+**实现最终头 #865@8c26fc4d，同头 CI run 47983104495 `success`**。同头 JUnit 记录的隔离真 PG 专项通过数为 CD-03 主文件 290、extra 14、CD-02 108，三项均为 0 skip/xfail/error。下表为验收断言，使用同一组隔离 PG 虚构夹具核对各入口。签字使用含本契约的最终 SHA，专项须实际执行，所有预期参数均通过，0 skip/xfail/error。隔离 PG 不可用时记未执行；`40P01` 或锁超时计失败。
 
 | 入口 | 同头验收断言 |
 |---|---|
@@ -2350,14 +2352,14 @@ RV-05 验收（按入口）：
 | 草案生成、确认及丢弃，计划关闭、预算刷新和调度解除 | 多信号错误顺序、准确的原因 ID、原有效草案恢复、同载荷确认重放、恢复零计划、其他 active 原因和原草案失效时不恢复；同向计划仍开时不解除。 |
 | 日批、盘中、`POST /suggestions/refresh`、直接归档，建议列表/详情/版本链 | 核对同批首版阻断、同指纹复用 ID/序号、风险关联、回滚及历史沿用；核对手工刷新使用冻结输入。重跑 CD-02 的 `test_archive_candidate_cooling[same-time]`、`[already-blocked]`、`test_archive_candidate_before_last_control[same-time]`、`test_archive_candidate_with_released_reason[released]`、`[drafted]`。 |
 | 盘中 `task/recover`、`GET /signals`、候选事件及 SSE | 独立读连接核对零匹配空引用、存在匹配但无结论、锁后实例集合及并发恢复、历史重放边界、公共事件无内部 detail、SSE 存储态与 HTTP 当前投影。 |
-| 归档、限制、候选/原因重查、草案及计划并发写入 | 【待最终头核】统一锁序及真实 PG 死锁回归。按入口核发现键、首次锁强度、批内顺序、锁后范围变化与保存点重做，核对计划关闭、计划 worker 和草案快照账户路径。 |
+| 归档、限制、候选/原因重查、草案及计划并发写入 | 统一锁序及死锁回归已在同头隔离真 PG 用例覆盖的入口核对。`test_release_first_locks_by_entry`、`test_draft_first_locks_by_entry`、`test_plan_worker_close_revise_first_locks` 核对首写前的锁键、锁强度与顺序，覆盖原因重查、草案快照账户及计划关闭、worker、修订。锁后范围变化与保存点重做见 `test_handoff_scope_expands_before_first_dml`、`test_scope_rollback_releases_rows_before_advisories`。并发用例 `test_archive_vs_schedule_inverse_candidate_order`、`test_restriction_record_delete_and_archive_serialize`、`test_draft_confirm_vs_cooling_release_serializes`、`test_plan_worker_serializes_first_locks` 以独立会话核对阻塞和事务完成后的结果，无 `40P01` 或锁超时。 |
 
 未验证项（责任与取证口径）
 
-- 【待最终头核】N 的研究出处和取值依据归策略研究员，当前取配置。
-- 【待最终头核】看门狗超时、预锁批量、吞吐实测归后端；真实 PG 并发按上表出同头证据。
-- 【待最终头核】关联入口的到期口径见 §7.6，统一范围与逐入口证据未验证。
-- 【待最终头核】前端另开单处理 `mocks/signalHandlers.ts` 仍按存储态 `cs.state` 判断、把已 `dismissed` 的重放挡成 409 的差距，并核对 `mocks/planHandlers.ts`、候选/草案页面与查询的消费行为。责任归前端。
+- 未验证｜N 的研究出处和取值依据归策略研究员，当前取配置。
+- 未验证｜看门狗超时、预锁批量取值及吞吐实测归后端。
+- 未验证｜关联入口的到期口径见 §7.6，统一时钟的范围及逐入口对齐证据由架构与后端核定。
+- 未验证｜前端另开单处理 `mocks/signalHandlers.ts` 仍按存储态 `cs.state` 判断、把已 `dismissed` 的重放挡成 409 的差距，并核对 `mocks/planHandlers.ts`、候选/草案页面与查询的消费行为。责任归前端。
 
 ### 9.1 T-A198 前端响应差异裁定与逐入口验收（L-042/043）
 
