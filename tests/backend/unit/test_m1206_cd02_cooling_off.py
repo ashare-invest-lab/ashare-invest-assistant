@@ -1491,8 +1491,28 @@ def test_new_risk_episode_rejects_future_trigger(world: World, days: int | None)
     before = [world.rows(table) for table in tables]
     assert before[:2] == [[], []]
 
-    with pytest.raises(ValueError, match=r"^risk_event_time_invalid$"):
-        world.record(owner, _bj(2, 11).isoformat(), at=_bj(2), days=days)
+    evaluated_at = _bj(2, 10)
+    triggered_at = _bj(2, 11)
+    at = _bj(2, 12)
+    stop = observation(events.STOP_LOSS_TIME, triggered_at.isoformat(), triggered_at, "synthetic")
+    with (
+        world.engine.begin() as conn,
+        pytest.raises(ValueError, match=r"^risk_event_time_invalid$"),
+    ):
+        events.prepare(
+            conn,
+            [],
+            owner=owner.user,
+            account_id=owner.account,
+            instance_id=owner.instance,
+            code=CODE,
+            name="虚构证券",
+            controls=[_stop_loss_control([stop.id])],
+            evidence=[stop.model_dump(mode="json")],
+            at=at,
+            evaluated_at=evaluated_at,
+            cooling_off_days=days,
+        )
 
     assert [world.rows(table) for table in tables] == before
 

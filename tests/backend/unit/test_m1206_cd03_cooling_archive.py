@@ -4207,7 +4207,11 @@ def test_candidate_sse_replay_keeps_published_state(
             return replay_at.astimezone(tz)
 
     monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
-    monkeypatch.setattr(notifications, "dt", SimpleNamespace(datetime=ReplayClock, UTC=dt.UTC))
+    monkeypatch.setattr(
+        notifications,
+        "dt",
+        SimpleNamespace(datetime=ReplayClock, UTC=dt.UTC, timedelta=dt.timedelta),
+    )
     # 初始重放完成后结束流，避免 TestClient 等待实时推送。
     monkeypatch.setattr(Request, "is_disconnected", AsyncMock(return_value=True))
     client = batch.world.client(batch.owner)
@@ -4240,14 +4244,13 @@ def test_candidate_sse_replay_keeps_published_state(
             payload = json.loads(data.removeprefix("data: "))
             assert (payload["id"], payload["state"]) == (str(signal.id), signal.state)
 
-            # 用隔离库虚构行模拟发布后的存储态变化和候选到期。
+            # 隔离库的虚构候选已自然到期，仅改变发布后的存储态。
             with batch.world.engine.begin() as conn:
+                assert signal.valid_until < service.database_now(conn)
                 conn.execute(
                     update(candidate_signals)
                     .where(candidate_signals.c.id == signal.id)
-                    .values(
-                        state="drafted", state_changed_at=after_publish, valid_until=after_publish
-                    )
+                    .values(state="drafted", state_changed_at=after_publish)
                 )
             http = client.get(f"{SIGNALS_PATH}/{signal.id}")
             assert http.status_code == 200, http.text
