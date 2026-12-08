@@ -3,21 +3,57 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator
+
 import datetime as dt
 import os
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 import yaml
 from pydantic import SecretStr
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from app.config_files import IngestConfig
+from app.ingest import netguard
 from app.schemas.enums import DataLicenceStatus, DataLicenceTier
+
+
+@pytest.fixture(autouse=True)
+def _tb114_scoped_netguard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """T-T1207-TB114-HOOK：ingest_worker.main() 首行 _netguard.install() 会用 sys.addaudithook
+    装进程级审计钩子且不可卸载，之后同进程的 subprocess.Popen 一律被拒（tt106/tt130 的 alembic 子进程）。
+    审计钩子无法移除，改为「装一次、带开关」：本文件每个用例用 netguard._bind() 取一份独立安装状态
+    （应用模块里原 install 闭包的 installed 不被改动），并把 sys.addaudithook 换成包装函数，
+    被注册的钩子带开关；开关在用例期间打开（与改动前行为一致，真实 install 体照常执行），
+    用例结束在 finally 关闭，之后同进程的用例不再受拦。monkeypatch 在用例结束还原两处替换。
+    """
+    real_addaudithook = sys.addaudithook
+    enabled = [True]
+
+    def gated_addaudithook(hook: Callable[[str, tuple[Any, ...]], object]) -> None:
+        def gated(event: str, args: tuple[Any, ...]) -> object:
+            if not enabled[0]:
+                return None
+            return hook(event, args)
+
+        real_addaudithook(gated)
+
+    fresh_install = netguard._bind()[0]
+    monkeypatch.setattr(sys, "addaudithook", gated_addaudithook)
+    monkeypatch.setattr(netguard, "install", fresh_install)
+    try:
+        yield
+    finally:
+        enabled[0] = False
+
 
 ROOT = Path(__file__).resolve().parents[3]
 CFG = IngestConfig.model_validate(
@@ -220,3 +256,22 @@ def test_tb114_two_starts_escalation_count_persists(
 
     runtime.set_ingest_core(None)
     engine_mod.engine_for.cache_clear()
+
+
+def test_tb114_hook_live_inside_case() -> None:
+    """用例期间钩子仍真实生效（install 体照常执行，重复安装为空操作）。须排在下一条之前。"""
+    netguard.install()
+    netguard.install()
+    with pytest.raises(netguard.EgressBlocked):
+        subprocess.run(
+            [sys.executable, "-c", "print('ok')"], capture_output=True, text=True, timeout=60, check=False
+        )
+
+
+def test_tb114_hook_inert_after_case() -> None:
+    """上一条用例结束后，同进程里子进程必须能启动（回归：钩子不得外溢到后续用例）。"""
+    out = subprocess.run(
+        [sys.executable, "-c", "print('ok')"], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert out.returncode == 0
+    assert out.stdout.strip() == "ok"

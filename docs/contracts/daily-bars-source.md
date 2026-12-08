@@ -173,7 +173,7 @@
   - `test_daily_http_limit_unchanged`：Given 导入模块 / Then `daily_delivery.DAILY_HTTP_LIMIT` 为 1，`live_budget_issue()` 结果不变，`DAILY_BARS_HTTP_LIMIT` 为 0；test_tb90_* 和 test_tb116b 的现有断言原样通过。
   - `test_mairui_rerun_idempotent_no_extra_calls`：Given 当日已成功取过 / When 再跑一次 / Then transport 0 次（已就绪的标的跳过），daily_bars 不变。
 
-**留给用户**：安装回执、~~给出 DAILY_BARS_HTTP_LIMIT 的数值~~（**已由 T-A135 取代**：用户定为不设上限，见 §8.1）、首次实调。这些都需要用户本人批准麦蕊实调或出网。
+**留给用户**：安装回执、~~给出 DAILY_BARS_HTTP_LIMIT 的数值~~（**已由 T-A135 取代**：用户定为不设上限，见 §8.1）、首次实调。麦蕊实调按 [threat-model](../threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准；出网（恢复外网出口）属该表用户本人批准列。
 
 ## 6. 待澄清（澄清前实现单一律按最保守做法）
 
@@ -419,7 +419,7 @@
 
 - 默认仍不出网。`daily_bars_source` 默认 off；没有运维安装的只读回执就不建 outbox、不开 socket。
 - 遇 STOP、HALT、103、429，或 `DailyHaltError`/`EgressDenied`，仍整批立即停、不重试、剩余标的记 `daily_bars_upstream_halted`；HALT 不由代码清除（§3 原文不变）。
-- 契约落地并经用户确认的实现合入之前，生产不自动调麦蕊。**真实首次调用仍须用户本人批准**；代理或其他角色转述的「用户同意」不算批准。
+- 契约落地并经用户确认的实现合入之前，生产不自动调麦蕊。**真实首次调用按 [threat-model](../threat-model.md)「硬红线」两列表审批**；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准；代理或其他角色转述的「用户同意」不算批准。
 
 ### 8.1 Q1：不设每日上限
 
@@ -602,7 +602,7 @@
 
 **S3-5 修订依据（G-STAGE3-1113，用户 t1062u「好，按这个执行」）：** §9.3 改为日常 500／回填 2,000 两个每批开放值，默认仍都为 0；§9.6 全市场「只存不推」结案。阶段令参数表转引上述规则文件中「编排者据此落实」及用户 t863u「你自己拿主意」后的裁定；`reports/T-A142.md` 原「不采用回填 2,000」由本次授权取代，保留为历史，不再适用于当前 §9.3。旧报告及规则文件原件本次未取得，转引未独立核实；本次可核依据为阶段令与 main 现行契约。日报、自动补历史、串行停止规则与通达信 T-A143 语义不变，文档合入不代表批准实调。
 
-**不变的红线：** 真实调用仍不放开。§8.1 的四个前提仍须同时满足，其中「开放」只能由开放单 D 的一次经评审的代码提交完成，并且单 D 须用户本人批准首次实调后才开。本节所有新增常量的默认值都使默认部署 0 次出网。
+**不变的红线：** 真实调用仍不放开。§8.1 的四个前提仍须同时满足，其中「开放」只能由开放单 D 的一次经评审的代码提交完成，并且单 D 按 [threat-model](../threat-model.md)「硬红线」两列表审批首次实调后才开；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。本节所有新增常量的默认值都使默认部署 0 次出网。
 
 ### 9.1 日报 17:30：REPORT 紧跟 analyze
 
@@ -662,7 +662,7 @@ G/W/T（单 A2，后端）：
 - 判定（纯函数 `daily_bars_batch_budget(value, *, batch_kind="daily") -> DailyBarsBudget`，只接受服务端派生的 daily 或 backfill，未知批型为 unset；两种结果）：
   - 正整数 n、不超过 `DAILY_BARS_BATCH_CEILING` 且符合所选批型边界（日常 ≤500、回填 ≤2,000）：**capped(n)**；
   - 其他一切（0、负数、布尔、None、字符串、浮点、超过硬上界或批型边界的整数）：**unset**，不建 outbox，transport 0 次，记 `daily_bars_http_budget_unset`，运行 skipped。超界不截断，而是拒绝。先选本批的上限常量再判定，回填常量非零不能使日常常量 0 的批次出网，反之亦然。
-- 开放：单 D 以一次经评审的代码提交，按用户本人批准的范围把日常 `DAILY_BARS_BATCH_LIMIT` 从 0 改为 500、回填 `DAILY_BARS_BACKFILL_BATCH_LIMIT` 从 0 改为 2,000；未批准的仍为 0。须用户本人批准首次实调，提交说明引用本节与用户原话。其他任何途径都不能改变它们；C2 只实现默认 0 的结构与离线测试，不执行单 D。
+- 开放：单 D 以一次经评审的代码提交，按用户本人批准的范围把日常 `DAILY_BARS_BATCH_LIMIT` 从 0 改为 500、回填 `DAILY_BARS_BACKFILL_BATCH_LIMIT` 从 0 改为 2,000；未批准的仍为 0。首次实调按 [threat-model](../threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准，提交说明引用本节与用户原话。其他任何途径都不能改变它们；C2 只实现默认 0 的结构与离线测试，不执行单 D。
 - 「直到做完」：续接不设批数上限。停止条件只有：做完；STOP、HALT、103、429、503；下文的「无进展」保护（防空转，不是额度）；以及跨北京自然日（见下文「批次当日有效」）。（503 与跨日两条为 T-A150 已裁定 11-14 编排者。）
 - 一批的执行：
   - 串行、单连接：日常批、补历史批、回填批共用同一把锁（`LOCKED_TASKS` 里的 daily_bars_fetch 锁），同一时刻只有一个批在出网；`ingest.yaml` 并发仍为 1。
@@ -721,7 +721,7 @@ G/W/T（单 C2，后端）：
   - `build_owned_snapshot` 与 `_load_bars` 只按 `daily_universe` 的代码读，库里多出的代码不进快照；
   - `reports/service.build` 与 `aggregates/service.today` 不新增任何按全库扫描 daily_bars 的读取；
   - 不新增读取全市场日 K 的 API；研究读取入口另开单定。
-- 写入入口：`daily-bars-backfill` 新增参数 scope，取值 owned（默认）或 market。market 由模块常量 `RESEARCH_MARKET_SCOPE_ENABLED`（默认 False）把关，为 False 时 CLI 拒绝，退出码非 0，不入队。「只存不推」语义已由编排者依 t863u「你自己拿主意」裁定、并由 t1062u 本次确认（G-STAGE3-1113 参数表转引）；开关打开仍须一次经评审的代码提交，本次不改为 True。经麦蕊写入还须单 D 及用户本人批准真实执行；经通达信离线导入不需要单 D，但挂载与真实导入须用户本人同意，默认不导入（`daily-bars-tdx.md` §3.1）。
+- 写入入口：`daily-bars-backfill` 新增参数 scope，取值 owned（默认）或 market。market 由模块常量 `RESEARCH_MARKET_SCOPE_ENABLED`（默认 False）把关，为 False 时 CLI 拒绝，退出码非 0，不入队。「只存不推」语义已由编排者依 t863u「你自己拿主意」裁定、并由 t1062u 本次确认（G-STAGE3-1113 参数表转引）；开关打开仍须一次经评审的代码提交，本次不改为 True。经麦蕊写入还须单 D，真实执行按 [threat-model](../threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准；经通达信离线导入不需要单 D；通达信真实导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩；在用户电脑只读挂载通达信目录是否已被 t1110u 覆盖未验证，未证实前仍须用户本人同意，默认不挂载、不导入（`daily-bars-tdx.md` §3.1）。
 - 规模示意（沿用 T-A136 的旧样本，非本次核实的当前全市场数量）：若 N=5,577、且一次 history 可覆盖全部 3 年窗口，则计划 5,577 次、按回填开放值 2,000 约 3 批。k 仍未验证；实际调用数按 §8.3 的 N×ceil(W/k)，批数还受整标的预算约束。默认 0 时不执行上述批次，不据旧样本宣称已完成容量实测。
 - G/W/T（单 A2 / 测试）：
   - `test_market_rows_not_in_snapshot_report_today`（新，连库，测试隔离库）：Given 库里有不在本人范围内的代码 Z 的完成版行 / When analyze、REPORT、GET /today / Then 快照 instruments、日报 body、today 响应里都没有 Z。
@@ -927,7 +927,7 @@ C1/C2 行数与应有交易日估计的比值分别为 1.0015、0.9997，支持�
 
 1. 先核查既有可信原始响应及其转换链，与已提供的 tdx_local 离线副本寻找共同单日；不能由库存反推原始 v。
 2. 数量、日期或原始性不足时，等待用户后续通达信导出形成共同单日；不得自动补请求，也不操作用户电脑导出。
-3. 仍不够时，由编排者向用户申请 ≤20 次真实麦蕊调用，列出具体代码、共同日期、请求预算和停止条件；须用户本人明确批准后另单执行。本契约不预先授权。
+3. 仍不够时，由编排者向用户申请 ≤20 次真实麦蕊调用，列出具体代码、共同日期、请求预算和停止条件；按 [threat-model](../threat-model.md)「硬红线」两列表审批；该专项是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人明确批准后另单执行。本契约不预先授权。
 
 旧的少量实调许可、任务派单或合成测试通过均不能代替此次批准。
 获批方案遇 STOP、103、429 等既有停止条件立即停、不重试；不得为了凑够 20 只追加请求或放宽精度。
@@ -1020,7 +1020,7 @@ SQL staging 验收须证明仅写临时表、无目标行情表直接 DML；确�
 - 函数自行从字节解析：麦蕊 v 按十进制文本解析，不经 float；tdx 股量由离线文件解析；来源由实际使用的解析器决定。
 - 可信锚是一份「原始响应哈希清单」，按 sha256 绑定接口族、代码和请求范围。该清单由编排者交架构师审定后入库，生产调用方不能修改。
   - 既有可信原始响应（如 T-B86、F21 的响应记录）可以经审定后补入清单；
-  - 后续新取数的响应在收到时登记，同样经审定后才生效；新取数本身仍按 §10.10 取证顺序第 3 条，须用户本人批准（真调麦蕊是硬红线）。
+  - 后续新取数的响应在收到时登记，同样经审定后才生效；新取数本身仍按 §10.10 取证顺序第 3 条，按 [threat-model](../threat-model.md)「硬红线」两列表审批（真调麦蕊是硬红线）；该专项是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。
 - 清单只是可信锚，不是放行凭证；每个进程或会话仍须按 §10.10 的确认作用域重新确认，不从清单或其他持久文件继承放行。
 - 清单通过参数注入确认函数（生产传审定清单，测试传隔离清单），不得用环境变量或全局开关切换。
 - 清单为空或不含所需条目时确认不可达，BJ 继续阻断。tdx 文件的 sha256 和只读路径记入确认审计。
@@ -1099,7 +1099,7 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 
 恢复演练的 `db-restore-drill.sh` 与 `sample-data.sql` 按 §10.12 第 3 条仅在带 `aia.drill` 标签的一次性容器和演练库中保留直接 DML。验收须覆盖拒绝非演练目标和直连模式；样例使用 `security_id`，无 BJ 代码或 `code` 映射。该链仅供隔离恢复验证，生产 BJ 确认仍须由实际写进程按 R1 完成。
 
-**硬红线与前视边界**：硬红线以 [threat-model](../threat-model.md)「硬红线」两列表为准——真调麦蕊（日K、分钟、单 D）、生产部署、删除用户数据、对外发送、解除 HALT、恢复外网出口、backfill --apply 按两列表对应列审批，人工清除 HALT 按该节 HALT 段；通达信真实全量导入已由用户 t1110u 授权，仍须走 `upsert_daily_bars` 并过写库门闩，绕开按误放处理。团队不动用户电脑。用户导出由本人操作，团队不读其电脑；本方法仅处理已提供副本，不读 `.env`／密钥、不联网。若离线材料不足，结束为“未确认”，不得自动请求；后续真调另按 §10.10 申请。（出处：本任务约束；§10.10、§10.12）
+**硬红线与前视边界**：硬红线以 [threat-model](../threat-model.md)「硬红线」两列表为准——真调麦蕊（日K、分钟、单 D）、生产部署、删除用户数据、以用户名义对外发送、解除 HALT、恢复外网出口、backfill --apply 按两列表对应列审批，人工清除 HALT 按该节 HALT 段；通达信真实全量导入已由用户 t1110u 授权，仍须走 `upsert_daily_bars` 并过写库门闩，绕开按误放处理。团队不动用户电脑。用户导出由本人操作，团队不读其电脑；本方法仅处理已提供副本，不读 `.env`／密钥、不联网。若离线材料不足，结束为“未确认”，不得自动请求；后续真调另按 §10.10 申请。（出处：本任务约束；§10.10、§10.12）
 晚于历史时点取得的包和原始响应须分别记录交易日、实际取得时间、审定时间、确认时间；只能证明本次单位确认，不回填为历史当时已知，不证明全体历史覆盖或每条数据正确。取证／导入日不改交易日，不能跨日借量。（出处：§10.2、§10.10；本节新增审计约束）
 
 **后端实现／测试验收清单**（本次不新增或运行功能测试）：
@@ -1158,8 +1158,13 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 - 读端以 `final_fetched_at` 作为「以终值可见」的门槛；快照 bar 的 `first_seen_at` 仍是原行时刻（PIT 不变），`is_final` 按本函数。
 - 行访问一律用 `row._mapping[...]`，不用 `getattr(row, col)`。
 
+**已知限制**（T-A1207-RISK-LOOKAHEAD-A）（编排者 12-07 19:13 裁定）。本人日线终值「可见」按 `fetched_at` 判断：采用原行时取原行采集时刻，采用本节 `final_owned_daily_bars` 的终值证据时取证据采集时刻（`final_fetched_at`），保留原行 `first_seen_at` 的含义。普通 `daily_bars` 没有 `recorded_at`，采集时刻无法证明提交时刻，本次不加迁移；其主键为 `(code, trade_date, adj_type)`，无 `revision`，被替换的旧版不可重建时只能按 [T-A232 §2.1](T-A232-quote-semantics.md#21-市场收盘与日线终值) 回落或记缺口。
+
 ### 11.5 受影响入口与逐入口验收
 用例跑隔离真实 PG：夹具读 `AIA_TEST_DATABASE_URL`（`tests/backend/conftest.py:pg_url`），JUnit 0 skip，假 transport，真外呼 0。
+
+（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 下列新增入口拟用隔离真 PG 的虚构夹具（仅 999991–999995）验收：交易日北京时间 17:10:00 评估时，17:09:59 未定稿、17:10:01 晚一秒，两者均应在选行前排除并回落至合格前日终值；17:10:00 采集行恰等于上下界，应可见。符合其他资格的 17:10:01 行在截点推进至 17:10:01 时才可见；他人许可和 `tdx_local` 行即使在截点前采集也须排除。反例中 RC2 的 20% 是否为生产配置、生产发生频率均未验证。
+
 | 入口 | 改动 | 验收 |
 | --- | --- | --- |
 | `app/marketdata/daily_bars.py:upsert_daily_bars` | 11.3 | `test_final_evidence_confirms_early_row`、`test_final_evidence_revises_early_row`、`test_final_evidence_idempotent_and_concurrent`、`test_final_evidence_boundary_1710`、`test_final_row_conflict_unchanged`（均新增）；回归 `test_daily_bars_source_impl_a_t_t70.py:test_upsert_conflict_never_overwrites`、`test_same_values_different_source_is_unchanged`、`test_fake_source_deterministic_and_idempotent` |
@@ -1170,6 +1175,9 @@ T-B146c 的 920682 单码证据不足 20 只，报告还称原始 K 线仅在内
 | `app/ingest/daily_bars_plan.py:ready_for_window` | 改用新函数 | 回归 `test_daily_bars_plan_c2.py:test_ready_only_complete_final_owned_mairui_rows`；早到 + 证据 → 就绪 |
 | `app/marketdata/daily_snapshot.py:_load_bars`、`_bar_item`、`build_owned_snapshot` | is_final 按 11.4 | 回归 `selfchecks/test_tb128_daily_snapshot.py:test_snapshot_today_bar_outside_final_window_omitted`、`test_snapshot_conflict_keeps_first_row`；证据时刻晚于快照 as_of → 仍记 `daily_bars_not_final` |
 | `app/reports/service.py:_fill_close` | 改用新函数 | 回归 `test_gdata_c3_report_close_pg.py:test_fetch_time_visibility` |
+| `app/risk/evaluation.py:_inputs` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 现经 `portfolio.latest_daily_close`；B 删除旧入口并改调公共 helper | 同一截点核对风控估值、门禁与所选行的双时钟证据 |
+| `app/plans/generation.py` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 计划草稿经 `inputs` 使用同一资格与截点 | 核对草稿数量和最大亏损在晚到行可见前不受该行影响 |
+| `app/workers/assembly.py` | （T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足） 候选风险项与归档经 `inputs` 使用同一资格与截点 | 核对候选风险标记、可执行性和归档证据均排除不合格行 |
 | `app/tracking/service.py:instrument`、`app/marketdata/owned_daily_read.py:OwnedDailyBarsReader.read` | is_final 按 11.4 | 回归 `test_be_rd1_tracking.py:test_tracking_instrument_marks_early_bar_not_final`（无证据时） |
 | `app/marketdata/daily_bars_recovery.py:bar_status`、`app/marketdata/close_recon.py:_coverage` | 新增状态 `early_not_final`（15:00 ≤ fetched_at < 17:10 且无证据） | 早到无证据 → `early_not_final`；有证据 → readable |
 | 迁移 | 只加表 | `test_final_evidence_migration_round_trip`（新增）：upgrade → downgrade → upgrade，daily_bars 不变 |

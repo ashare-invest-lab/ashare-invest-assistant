@@ -134,7 +134,7 @@ function updateQuoteRows<T extends Pick<TerminalRow, 'security_code' | 'quote' |
       if (!canCorrect && !replay && sameQuoteTime(row.quote?.t, t)) return row;
       accepted?.add(row.security_code);
       const quote = replay && row.quote ? row.quote : { price, change_pct, amount, t };
-      next = projectWinningQuote(qc, key, snapshot, source, row, quote);
+      next = projectWinningQuote(qc, key, snapshot, source, row, quote, { liveStream: true });
       rememberAggregateQuote(qc, key, source, row.security_code, quote, canCorrect);
     }
     if (freshness.now !== undefined) next = withQuoteFreshness(next, next.quote?.t, freshness);
