@@ -29,7 +29,7 @@ from app.marketdata.quotes_read import MARKET_CLOSE
 from app.schemas.enums import DataStatus, GapReason, IndustryTaxonomy, SectorKind, SectorSort
 
 PROVIDER: Final = "mairui"
-VENDOR_UPDATE_TIME: Final = dt.time(15, 40)
+VENDOR_UPDATE_TIME: Final = dt.time(16, 0)
 ENDPOINTS: Final[dict[SectorKind, str]] = {
     SectorKind.INDUSTRY: "/hibk/zjhhy",
     SectorKind.CONCEPT: "/hibk/gnbk",

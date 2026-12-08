@@ -65,16 +65,16 @@ MAIN_NET_GAP = {
 
 # Raw JSON text on purpose: the long decimals must arrive exactly as written.
 INDUSTRY_RECEIPT = """[
- {"t":"2026-12-0315:40:02","mc":"合成同名板块","dm":"SYN-A","zdf":1.5,"lrzj":50.5,"lczj":30.25,
+ {"t":"2026-12-0316:00:00","mc":"合成同名板块","dm":"SYN-A","zdf":1.5,"lrzj":50.5,"lczj":30.25,
   "jlr":20.25,"jlrl":40.1,"lzgmc":"合成甲","lzgdm":"999991.SH"},
- {"t":"2026-12-0315:40:02","mc":"合成零值行业","dm":"SYN-B","zdf":2.5,"lrzj":0,"lczj":0,"jlr":0,"jlrl":0},
- {"t":"2026-12-0315:40:02","mc":"合成缺值行业","dm":"SYN-C","zdf":"-2.25","lrzj":"--","lczj":null,
+ {"t":"2026-12-0316:00:00","mc":"合成零值行业","dm":"SYN-B","zdf":2.5,"lrzj":0,"lczj":0,"jlr":0,"jlrl":0},
+ {"t":"2026-12-0316:00:00","mc":"合成缺值行业","dm":"SYN-C","zdf":"-2.25","lrzj":"--","lczj":null,
   "jlr":123456789.123456789,"lzgdm":""}
 ]"""
 CONCEPT_RECEIPT = json.dumps(
     [
         {
-            "t": "2026-12-0315:40:02", "mc": "合成同名板块", "dm": "SYN-K", "zdf": 3.5,
+            "t": "2026-12-0316:00:00", "mc": "合成同名板块", "dm": "SYN-K", "zdf": 3.5,
             "lrzj": 500.5, "lczj": 100.25, "jlr": 400.25, "jlrl": 79.95,
             "lzgmc": "合成乙", "lzgdm": "999992.SH",
         }
@@ -89,7 +89,7 @@ def at(text: str) -> dt.datetime:
 
 def row(code: str, name: str, **fields: object) -> dict[str, object]:
     """One vendor row; numeric fields that the source did not carry are simply absent."""
-    return {"t": "2026-12-0315:40:02", "mc": name, "dm": code} | fields
+    return {"t": "2026-12-0316:00:00", "mc": name, "dm": code} | fields
 
 
 def receipt(*rows: dict[str, object]) -> str:
@@ -171,7 +171,7 @@ def world(isolated_pg: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleN
 
 def record(
     world: SimpleNamespace, body: str, *, kind: SectorKind = INDUSTRY,
-    licence: uuid.UUID = LICENCE, when: str = "2026-12-03T15:45:00",
+    licence: uuid.UUID = LICENCE, when: str = "2026-12-03T16:00:00",
 ) -> flows.Recorded:
     with world.engine.begin() as conn:
         return flows.record_sector_fund_flows(
@@ -197,6 +197,19 @@ def get(world: SimpleNamespace, kind: str, **params: object) -> dict[str, Any]:
 
 def by_code(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {item["sector_code"]: item for item in body["items"]}
+
+
+def test_vendor_update_time_rounds_latest_evidence_plus_buffer_up_to_minute() -> None:
+    buffered = at("2026-12-03T15:39:57") + dt.timedelta(minutes=20)
+    published = dt.datetime.combine(DAY, flows.VENDOR_UPDATE_TIME, BEIJING)
+    assert flows.VENDOR_UPDATE_TIME == dt.time(16, 0)
+    assert buffered <= published < buffered + dt.timedelta(minutes=1)
+
+
+def test_close_observation_uses_delayed_publication_boundary() -> None:
+    observed = at("2026-12-03T15:39:57")
+    assert not flows.close_observation(observed, DAY, at("2026-12-03T15:59:59"))
+    assert flows.close_observation(observed, DAY, at("2026-12-03T16:00:00"))
 
 
 @pytest.fixture
@@ -231,10 +244,11 @@ def collector(world, monkeypatch, tmp_path):
 
 
 def test_collect_both_after_close_with_real_shared_egress_and_owner_get(world, collector):
-    world.clock.now = at("2026-12-03T15:39:59")
+    world.clock.now = at("2026-12-03T15:59:59")
     assert collector.tick() == "inactive"
-    world.clock.now = at("2026-12-03T15:41:00")
-    collector.before_reply = lambda: setattr(world.clock, "now", at("2026-12-03T15:45:00"))
+    assert collector.calls == []
+    world.clock.now = at("2026-12-03T16:00:00")
+    collector.before_reply = lambda: setattr(world.clock, "now", at("2026-12-03T16:00:00"))
     assert [collector.tick(), collector.tick(), collector.tick()] == ["recorded", "recorded", "no_work"]
     assert collector.calls == ["/hibk/zjhhy/", "/hibk/gnbk/"]
     assert by_code(get(world, "industry"))["SYN-C"]["net_inflow"] == "123456789.123456789"
@@ -288,7 +302,7 @@ def test_collection_does_not_promote_empty_or_wrong_date(world, collector):
 
 
 def test_second_before_publication_uses_observation_and_replays_without_wire(world, collector, monkeypatch):
-    collector.replies = [body.replace("15:40:02", "15:39:57") for body in collector.replies]
+    collector.replies = [body.replace("16:00:00", "15:39:57") for body in collector.replies]
     with monkeypatch.context() as old:
         old.setattr(sector_close, "close_observation", lambda *_: False, raising=False)
         assert [collector.tick(), collector.tick()] == ["wrong_trade_time", "wrong_trade_time"]
@@ -316,14 +330,14 @@ def test_second_before_publication_uses_observation_and_replays_without_wire(wor
 
 @pytest.mark.parametrize("stamp", ["14:59:59", "23:59:59"])
 def test_close_rejects_intraday_and_future_vendor_time(world, collector, stamp):
-    collector.replies = [INDUSTRY_RECEIPT.replace("15:40:02", stamp)]
+    collector.replies = [INDUSTRY_RECEIPT.replace("16:00:00", stamp)]
     assert collector.tick() == "wrong_trade_time"
     assert sector_close.replay_received(world.engine, DAY, world.clock.now)["industry"] == "wrong_trade_time"
     assert not stored(world) and len(collector.calls) == 1
 
 
 def test_recovering_an_old_failure_preserves_later_projection(world, collector, monkeypatch):
-    collector.replies = [INDUSTRY_RECEIPT.replace("15:40:02", "15:39:57")]
+    collector.replies = [INDUSTRY_RECEIPT.replace("16:00:00", "15:39:57")]
     with monkeypatch.context() as old:
         old.setattr(sector_close, "close_observation", lambda *_: False)
         assert collector.tick() == "wrong_trade_time"
@@ -431,9 +445,9 @@ def test_one_industry_and_a_same_named_concept_are_written_then_served(
     assert (body["kind"], body["taxonomy"], body["trade_date"]) == ("industry", "csrc", "2026-12-03")
     assert body["data_status"] == "partial"
     assert body["sources"] == [
-        {"provider": "mairui", "endpoint": "/hibk/zjhhy", "fetched_at": "2026-12-03T15:45:00+08:00"}
+        {"provider": "mairui", "endpoint": "/hibk/zjhhy", "fetched_at": "2026-12-03T16:00:00+08:00"}
     ]
-    assert body["data_as_of"] == "2026-12-03T15:40:02+08:00"
+    assert body["data_as_of"] == "2026-12-03T16:00:00+08:00"
     assert body["query_as_of"] == "2026-12-03T16:00:00+08:00"
     assert [gap | {"key": gap["key"].replace("industry", "{kind}")} for gap in body["gaps"]] == [MAIN_NET_GAP]
     assert codes(body) == ["SYN-A", "SYN-B", "SYN-C"], "main_net_desc falls back to inflow descending"
@@ -444,7 +458,7 @@ def test_one_industry_and_a_same_named_concept_are_written_then_served(
         "main_net": None, "amount": None, "up_count": None, "down_count": None,
         "leader": {"security_code": "999991.SH", "name": "合成甲", "change_pct": None},
         "net_inflow": "20.25", "net_inflow_pct": "40.1", "inflow": "50.5", "outflow": "30.25",
-        "received_at": "2026-12-03T15:45:00+08:00", "is_revision": False,
+        "received_at": "2026-12-03T16:00:00+08:00", "is_revision": False,
     }
     zero = items["SYN-B"]
     assert (zero["net_inflow"], zero["inflow"], zero["outflow"], zero["change_pct"]) == (
@@ -459,7 +473,7 @@ def test_one_industry_and_a_same_named_concept_are_written_then_served(
     concept = get(world, "concept")
     assert (concept["kind"], concept["taxonomy"], concept["trade_date"]) == ("concept", None, "2026-12-03")
     assert concept["sources"] == [
-        {"provider": "mairui", "endpoint": "/hibk/gnbk", "fetched_at": "2026-12-03T15:45:00+08:00"}
+        {"provider": "mairui", "endpoint": "/hibk/gnbk", "fetched_at": "2026-12-03T16:00:00+08:00"}
     ]
     assert codes(concept) == ["SYN-K"]
     assert by_code(concept)["SYN-K"]["name"] == "合成同名板块"
@@ -495,7 +509,7 @@ def test_replaying_a_received_response_writes_nothing(world: SimpleNamespace) ->
         ("sector_flows.industry.main_net", "no_source"),
         ("sector_flows.industry.2026-12-04", "not_yet_published"),
     ]
-    assert by_code(body)["SYN-A"]["received_at"] == "2026-12-03T15:45:00+08:00"
+    assert by_code(body)["SYN-A"]["received_at"] == "2026-12-03T16:00:00+08:00"
 
 
 def test_late_revision_keeps_the_value_at_the_earlier_cutoff(world: SimpleNamespace) -> None:
@@ -520,15 +534,15 @@ def test_late_revision_keeps_the_value_at_the_earlier_cutoff(world: SimpleNamesp
     assert by_code(get(world, "industry"))["SYN-A"] == by_code(early)["SYN-A"]
     rows = [r for r in stored(world) if r[2] == "SYN-A"]
     assert [(r[4], r[5], r[6], str(r[7])) for r in rows] == [
-        (0, at("2026-12-03T15:45:00"), at("2026-12-03T15:45:00"), "60"),
-        (1, at("2026-12-03T18:05:00"), at("2026-12-03T15:45:00"), "110"),
+        (0, at("2026-12-03T16:00:00"), at("2026-12-03T16:00:00"), "60"),
+        (1, at("2026-12-03T18:05:00"), at("2026-12-03T16:00:00"), "110"),
     ]
 
     # Intraday on the next trading day the previous day's version is what is served.
     world.clock.now = at("2026-12-04T10:00:00")
     intraday = get(world, "industry")
     assert (intraday["trade_date"], by_code(intraday)["SYN-A"]["net_inflow"]) == ("2026-12-03", "110")
-    # A revision received intraday with a server time before 15:40 belongs to the previous open day.
+    # A revision received intraday with a server time before 16:00 belongs to the previous open day.
     morning = receipt(row("SYN-A", "合成板块", t="2026-12-0410:00:00", zdf=1.2, lrzj=150, lczj=40,
                           jlr=111, jlrl=74))
     assert record(world, morning, when="2026-12-04T10:05:00") == flows.Recorded(0, 1, 0, (DAY,))
@@ -596,17 +610,17 @@ def test_a_kind_never_obtained_keeps_the_published_empty_state(world: SimpleName
 @pytest.mark.parametrize(
     ("body", "when", "code"),
     [
-        ("not json", "2026-12-03T15:45:00", "receipt_not_json"),
-        ('{"data": []}', "2026-12-03T15:45:00", "receipt_not_a_list"),
-        ("[1]", "2026-12-03T15:45:00", "row_not_an_object"),
-        (receipt({"t": "2026-12-0315:40:02", "mc": "合成"}), "2026-12-03T15:45:00", "row_identity_missing"),
-        (receipt(row("SYN-A", "合成一"), row("SYN-A", "合成二")), "2026-12-03T15:45:00", "row_code_repeated"),
-        (receipt(row("SYN-A", "合成", t="2026-12-03")), "2026-12-03T15:45:00", "vendor_update_time_invalid"),
+        ("not json", "2026-12-03T16:00:00", "receipt_not_json"),
+        ('{"data": []}', "2026-12-03T16:00:00", "receipt_not_a_list"),
+        ("[1]", "2026-12-03T16:00:00", "row_not_an_object"),
+        (receipt({"t": "2026-12-0316:00:00", "mc": "合成"}), "2026-12-03T16:00:00", "row_identity_missing"),
+        (receipt(row("SYN-A", "合成一"), row("SYN-A", "合成二")), "2026-12-03T16:00:00", "row_code_repeated"),
+        (receipt(row("SYN-A", "合成", t="2026-12-03")), "2026-12-03T16:00:00", "vendor_update_time_invalid"),
         # A valid row followed by a bad one: the whole receipt is refused, nothing is written.
         (receipt(row("SYN-A", "合成"), {"t": "bad", "mc": "合成二", "dm": "SYN-B"}),
-         "2026-12-03T15:45:00", "vendor_update_time_invalid"),
+         "2026-12-03T16:00:00", "vendor_update_time_invalid"),
         # The calendar ends on 2026-12-24, so a later arrival cannot be qualified.
-        (receipt(row("SYN-A", "合成", t="2027-01-0515:40:02")),
+        (receipt(row("SYN-A", "合成", t="2027-01-0516:00:00")),
          "2027-01-05T15:45:00", "no_qualified_trade_date"),
     ],
 )
@@ -626,10 +640,10 @@ def test_refused_receipts_write_nothing(
 
 
 def test_rows_arriving_after_the_cutoff_are_invisible_until_then(world: SimpleNamespace) -> None:
-    record(world, receipt(row("SYN-A", "合成")), when="2026-12-03T15:45:00")
-    world.clock.now = at("2026-12-03T15:50:00")
+    record(world, receipt(row("SYN-A", "合成")), when="2026-12-03T16:00:00")
+    world.clock.now = at("2026-12-03T16:00:00")
     assert codes(get(world, "industry")) == ["SYN-A"]
-    world.clock.now = at("2026-12-03T15:39:00")
+    world.clock.now = at("2026-12-03T15:59:59")
     body = get(world, "industry")
     assert (body["items"], body["data_status"]) == ([], "unavailable")
 
