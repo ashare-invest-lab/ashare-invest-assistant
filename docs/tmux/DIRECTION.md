@@ -376,3 +376,6 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 执行方选 A：需要 root 的步骤由 Grok 运维经 wsl -d Ubuntu -u root 执行，收据 cap 改为 7 也由运维在同一窗口紧接着做，不再等 READY-CAP7 转手。
 - tmux 侧：ai.2 做只读准备（掩码基线、root 步骤清单、预计差异、收据只读核对），写进 pane/SYNC-MAIN-1208B-PREP.md 交给运维；ai.3 在同步后按 TB-31@f2b65419 验收。
 - CI 选 A：main@cde4dc74 主 CI 跑绿后才同步；如果 17:30 MST 还没绿，回报给我，由我裁定。
+
+## 15:53 TB-36 收尾
+- PR #905 已由编排者开（draft，头 0a07f950），CI 绿后编排者合入；tmux 侧此单结束。
