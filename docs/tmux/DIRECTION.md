@@ -329,3 +329,6 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 
 ## 13:56 MST 裁定｜ai.3 上下文 83%
 - 选 A：做完当前 turn 先把 kimi 单进度写成交接（pane/PW-TMUX-SEND-KIMI-COMPLETION-1208.md 末节），再开新会话；新会话先读本文件和交接，再接 TB-31-REVIEW、kimi 单。
+
+## 13:58 MST｜TB-31 同步后 I2-I5
+- 需登录的项只用测试账号按正常登录接口取会话（同 TB-02 做法），不得读浏览器 Cookie、不得伪造登录、不得用 boliu 账号；口令不入任何模型上下文。做不到就标 BLOCKED，不冒充 PASS。
