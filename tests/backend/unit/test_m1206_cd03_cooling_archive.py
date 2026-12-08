@@ -2684,7 +2684,9 @@ def test_illegal_direction_consumption_never_counts(
 @pytest.mark.parametrize(
     "target", ["drafted", "released", "dismissed", "expired", "invalidated", "superseded"]
 )
-@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed", "braced", "hex32", "urn"])
+@pytest.mark.parametrize(
+    "case", ["lowercase", "uppercase", "mixed", "braced", "hex32", "urn", "urn_upper", "urn_mixed"]
+)
 def test_legal_direction_consumption_accepts_uuid_spelling(
     batch: Batch, target: str, case: str
 ) -> None:
@@ -2697,6 +2699,8 @@ def test_legal_direction_consumption_accepts_uuid_spelling(
         "braced": "{" + lower + "}",
         "hex32": mark.hex,
         "urn": mark.urn,
+        "urn_upper": mark.urn.upper(),
+        "urn_mixed": "Urn:Uuid:" + lower.capitalize(),
     }
     with batch.world.engine.begin() as conn:
         # 契约允许的历史出边由一次性隔离库夹具补齐。
@@ -2716,6 +2720,28 @@ def test_legal_direction_consumption_accepts_uuid_spelling(
     (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
     assert (exit_event.to_state, exit_event.cause) == ("released", "reason_released")
     assert "interruption_ids" not in (exit_event.detail or {})
+
+
+def test_invalid_urn_consumption_marker_never_counts(batch: Batch) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    with batch.world.engine.begin() as conn:
+        _history_event(
+            conn,
+            sid,
+            "blocked",
+            "released",
+            {"interruption_ids": [str(mark), "urn:uuid:zzzzzzzz-0000-4000-8000-0000000000bc"]},
+        )
+
+    assert batch.schedule(_bj(8)) == [reason]
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "drafted")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
+    assert (exit_event.to_state, exit_event.cause) == ("drafted", "reason_released")
+    assert exit_event.detail["interruption_ids"] == [str(mark)]
 
 
 @pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
