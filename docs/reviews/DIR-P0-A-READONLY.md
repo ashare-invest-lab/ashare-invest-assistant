@@ -1,0 +1,135 @@
+# DIR-P0-A-READONLY｜清闩后的日线补采与正式计划器接缝
+
+- 作者：ai.2；基线：`origin/main@07c44512775200d96ecf390d52ca36d262b7d912`。
+- 方法：只读源码、仓内设计和既有执行回执；未跑 compose、CLI、SQL 或任何采集，未写库、未动 HALT/运行树。
+- 下文 `app/` 相对 `src/backend/app/`。临时脚本和执行回执位于团队工作区，不是常驻产品入口。报告不复制其真实标的清单。
+
+## 结论
+
+1. **清闩只恢复发送准入，不会把旧 `halted/failed/frozen` 出箱项变回 `pending`。** 新交易日例行可照常产生新工作；错过的旧日必须重新判缺并登记新意图。见 `app/ingest/daily_bars_consumer.py:1792-1847` 只选择 `pending/running`，以及 `docs/plans/halt-visible.md:40-45`。
+2. **S2 内联循环和两类 `apply.sh` 都不是另一套写库链路。** 它们最终都复用正式 CLI、持久出箱、同一消费者、共享出口和 `upsert_daily_bars`。区别主要在外层如何决定范围、何时启动、何时登记下一批。
+3. **不要把 S2 外壳循环变成第二个常驻调度。** `daily_history_continuation.advance` 已有持久父进度、逐批登记、暂停复查和上批未结时不派下一批；它已经接在 ingest 维护心跳中。见 `app/ingest/daily_history_continuation.py:184-356`、`app/workers/ingest.py:306-329`。
+4. **个人自动补缺真正缺的是生产装配和证据提供者。** `daily_bars_consumer.tick` 已支持 `gapfill`，但 `workers/ingest.py:295-305` 调它时没有传 `gapfill`。仅补这个参数还不够上线：必须同时提供 N1 判缺、原始范围/预约重叠、N0 当日额度和跨日授权，否则应继续 fail-closed。
+
+## 1. 清闩后有哪些现存入口
+
+| 路径 | 入口与触发 | 清闩后的实际行为 |
+|---|---|---|
+| 例行个人日线 | `app/workers/jobs.py:129,557-574` 在北京开市日 17:15 产生任务；`jobs.py:637-676` 入 Redis，`jobs.py:679-699` 分派；`app/marketdata/daily_bars.py:1346-1361` 进入出箱登记 | 只保证新任务按原规则出现，不重放已清闩旧项 |
+| 例行收盘组/上市池推进 | `app/ingest/daily_market_close.py:300-417`，由 `app/workers/ingest.py:315-320` 在维护轮调用 | 在既有任务范围内继续，不自行发现所有历史缺口 |
+| 手工普通 backfill | `app/cli/daily_bars_backfill.py:99-128`；默认 dry-run，显式 `--apply` 才登记 | 操作者主动运行；不是清闩事件监听器 |
+| 手工 multiday | `app/cli/daily_bars_multiday.py:19-40,56-84`；须给本人、日期、清单、tag 和调用上限 | 每次调用只做一次有界计划；是否再次调用由外部决定 |
+| 常驻历史接续 | `app/ingest/daily_history_continuation.py:184-356`，由维护心跳唤醒 | 有有效订单时自动分批续跑；无订单、过期、暂停或上批未结则等待 |
+| 个人自动 gapfill | `app/ingest/daily_bars_gapfill.py:336-361` 与 `app/ingest/daily_bars_consumer.py:1850-1905` | 代码已存在，但生产心跳未装配 `GapfillInputs`，不能视为现役自动补采 |
+
+所有正式发送最终仍由 `app/ingest/daily_bars_consumer.py:1792-1905` 领取、复核和处理；正式写入复用 `app/marketdata/daily_bars.py:443-458` 的唯一写入口。`app/marketdata/daily_bars_outbox.py:128-170` 是共同登记层，不应由临时脚本另写 SQL。
+
+## 2. S2 内联循环：人工控制外层，正式 multiday 内层
+
+### 可证实的控制流
+
+既有回执 `/mnt/f/workspace/team/cli-queue/done/TB-09-DAILY-HALT-CARD.result.md` 记录了这次实际操作：
+
+- 第 35-36 行：人工清闩和冻结后，先用正式 `daily-bars-multiday` 做一页探针，预览、apply、实发、结算、入库逐项对上。
+- 第 37 行：随后以有界子批登记，明确“每批回读终态再登记下一批”。后续第 43-58 行逐批记录累计登记、结算、入库和未决。
+- 第 52-54 行：发送前失败与网络结果不明被区分；前者经正式预览重新登记，后者保留原占额和防重。
+- 第 62-64 行：最终按原冻结分母对账，只替代已证未发页，未决页不靠新 tag 重发。
+
+因此，S2 的“内联循环”本质是：**操作者持有冻结范围 → 调正式 multiday 预览/apply → 等待并聚合原账 → 终态后换下一子批 tag → 最后重扫分母。** 它不是后台计划器，也没有证据表明通用外壳脚本已入仓；本报告不虚构其源码路径。
+
+### 触发与边界
+
+- 触发是人工清闩、冻结和探针成功后启动，不是文件闩消失触发。
+- 内层 `app/ingest/daily_bars_multiday.py:199-301` 每次重算缺日、可用调用量、保护项和登记页数。
+- `MultidayBatch` 在 `daily_bars_multiday.py:47-65` 限制 tag、单批调用上限和分页天数；`allowance` 在 `:418-446` 按同 tag 原账计算余量，未决或范围不一致会停。
+- 换 tag 不等于换业务身份。scope 由本人、许可、日期、代码集合和批参数派生（`:174-185`），`protected` 还会查旧预约和已尝试页（`:449-484`）。
+
+## 3. `apply.sh` 类临时脚本：人工守卫加正式 CLI
+
+### 固定小清单变体
+
+`/mnt/f/workspace/team/runtime/dep1129h/backfill/apply.sh`：
+
+- 第 4-7 行用 `apply.txt` 拒绝重复提交；第 9-17 行检查北京最晚启动时刻及既有 dry-run 数字。
+- 第 19-21 行检查指定日线 HALT；第 23-29 行才调用正式 `daily-bars-backfill --apply` 并保存退出状态。
+- 它的范围是脚本内固定清单和日期。清单本身不属于本报告公开内容。
+
+### 上市池变体
+
+`/mnt/f/workspace/team/runtime/listed-apply/apply.sh`：
+
+- 第 13-20 行拒绝已有提交和无效干跑凭据；第 22-44 行核对出箱基线及干跑输入摘要。
+- 第 46-66 行复查 HALT、凭据新鲜度和最晚启动时刻；第 68-72 行原子创建提交记录，防两个外壳同时 apply。
+- 第 74-85 行调用同一正式 backfill CLI，并核对实际登记行数。
+
+两者都只在人工执行时生效，都没有持续监听对账结果并自动续批的能力。守卫强弱不同，但正式日历、终值、授权、出箱和消费者门禁仍在内层生效。
+
+## 4. 正式计划器已经能做什么
+
+### `multiday.schedule`：一次有界计划
+
+`app/ingest/daily_bars_multiday.py:199-301` 已包含：连续日历、当日终值、最晚启动、有效授权、同 tag 余量、缺日重算、相交页保护、分页和幂等登记。它适合作为唯一计划原语，不应为 S2 再复制一套分页/占额逻辑。
+
+### `daily_history_continuation.advance`：现有常驻父计划器
+
+`app/ingest/daily_history_continuation.py` 已提供 S2 外壳的大多数正式能力：
+
+- `:81-102` 定义有界历史订单，`:93-97` 的身份键刻意不含 cap，避免改 cap 重置进度。
+- `:184-204` 在每轮核最晚启动、STOP/HALT、订单有效期、空闲条件和原收据绑定。
+- `:213-276` 用固定 run ID 持久化父进度；范围或累计异常、任一域硬闩、暂停、授权失效及已有未结 backfill 都会停。
+- `:277-337` 复用 `multiday.schedule` 登记下一子批，并记录 registered、batches、missing、protected；上批登记后不会把父进度误当永久 busy。
+- `:333-335` 对保护项设置五分钟后重查；`:300-314` 在计划前后重读订单、授权和窗口，计划查询还有五秒预算（`:41-68`）。
+- 生产唤醒已经存在于 `app/workers/ingest.py:324-329`，无需新增 cron、容器或第二个 while 循环。
+
+所以，**若目标只是“有一份已批准历史订单，清闩后自动对账续跑”，当前主要缺的是有效订单与前置条件，不是续跑循环代码。** 若目标是“系统自己从每次故障发现缺口并创建订单”，才需要下节的新接线与证据。
+
+## 5. 自动对账续跑的最小改动位置
+
+### A. 复用现有对账，不让对账任务直接发单
+
+`app/marketdata/close_recon.py:1,52-130` 的 17:40/19:00 对账只把覆盖、缺口和补齐差异写入 `pipeline_runs`，不登记出箱。`app/cli/daily_bars_gaps.py:91-120` 及 `app/marketdata/daily_bars_gaps.py:354-365` 提供更广的只读扫描。
+
+最小职责划分应是：对账继续只出证据；计划器在登记和发送前重新判缺。不要让 `run_close_recon` 直接调用发送，也不要把一次 `missing` 列表当成永久可发清单。
+
+### B. 个人缺口：接通常驻 `gapfill`，不是新增调度器
+
+最小代码接缝：
+
+1. 在 `app/workers/ingest.py:295-305` 构造并传入 `gapfill=GapfillInputs(...)`；`app/ingest/daily_bars_consumer.py:1850-1905` 已会登记、领取并把它传到处理层。
+2. 为 `app/ingest/daily_bars_gapfill.py:145-151` 的四个输入提供正式实现：`scan` 用 N1 逐格证据，`requested` 覆盖旧人工/SE1/接续范围，`paused` 读人工暂停，`quota` 提供同证同计费日 N0。
+3. 复用 `GapfillInputs.classify/outstanding`（`:153-198,212-283`）做相交核对。消费者在登记后、实发前已经再次调用 `needed` 和预算检查（`app/ingest/daily_bars_consumer.py:472-479,733-741`），不要删除这些复查。
+4. 跨日无人值守还需把 `app/ingest/daily_bars.py` 的原文件收据与 `daily_bars_gapfill.py:286-333` 的额度证据接到受控、可撤销的版本化授权。否则每天换文件或仅凭旧收据不能算正式自动计划器。完整边界见 `docs/plans/auto-backfill.md:27-49`。
+
+**仅完成第 1 项不是可上线实现。** 缺 N0、原始范围或授权时，`budget/outstanding` 返回未知并停止，这是正确默认。
+
+### C. S2 类上市池：扩展现有父订单来源，而非改写消费者
+
+最小结构是保留 `daily_history_continuation.advance` 和 `multiday.schedule` 不动，新增一个受控的、持久化的授权范围提供方，把 N1 的缺口扫描转换为父订单/游标，并在每批结算后重扫剩余集合。需要改动的边界集中在：
+
+- `app/ingest/daily_history_continuation.py:81-162`：订单来源、范围版本和有效期的读取；人工旧订单仍按原格式兼容。
+- 同文件 `:184-356`：复用现有父进度和批次推进，只补自动范围版本/撤销复核，不另写发送循环。
+- `app/ingest/daily_bars_multiday.py:264-301,418-484`：继续负责逐格重扫、同 tag 余量和旧预约保护；相交页认领若需跨 A/B/手工统一仲裁，应按 `docs/plans/auto-backfill.md:42-49,94-114` 单独实现。
+
+不需要修改 `next_daily_work`、共享出口或 `upsert_daily_bars` 来容纳 S2 自动续跑；它们已经消费同一出箱。
+
+## 6. 重叠与防重必须按业务格，不按外壳或 tag
+
+| 相交情形 | 必须保留的判定 |
+|---|---|
+| 例行与自动个人补缺同码同日 | `GapfillInputs.outstanding` 查 pending/running、原始请求和旧预约；发送前再查 |
+| 两个手工 apply 同时执行 | 外壳原子标记只是第一层，正式出箱幂等和相交页认领仍是最终边界 |
+| S2 新 tag 与清闩前旧页 | `multiday.protected/prior_attempts` 核旧实发、占额和未决；网络不明页不得换 tag 重发 |
+| 上市池父订单与个人自动补缺相交 | 统一业务格认领；不能靠 `universe` 或批名不同各自发送 |
+| 已结算空页/已付缺数 | 保留原额度和证据，只走各自明确复核入口，不能因目标表仍空就普通重发 |
+
+共用原语为 `app/marketdata/daily_bars_outbox.py:128-170`、`app/ingest/daily_bars_multiday.py:418-484`、`app/ingest/daily_bars_gapfill.py:212-333` 和 `app/ingest/daily_bars_consumer.py:1792-1905`。
+
+## 7. 建议的最小验收集合
+
+1. 清闩并冻结旧项后，旧项不自动复活；新一轮只登记仍缺且可证未发的格。
+2. 同一业务格同时由手工 apply、S2/multiday 和自动补缺竞争，最终至多一个实发尝试。
+3. 上批未结、网络未决、撤权、暂停、越窗和重启均不重复发送；保护项到时可重新评估。
+4. 每批以原冻结分母重扫，不以“队列空”或“HTTP 成功”结案；最终仍缺、已证停牌和未决分别计数。
+5. 正式读口能读到新增终值，第二轮维护零新增发送；其他例行任务未被新计划器饿死。
+
+可复用 `tests/backend/unit/test_daily_bars_multiday.py`、`test_daily_bars_gapfill.py`、`test_daily_market_close_pg.py` 和 `test_close_recon.py` 的隔离 PG/虚构传输模式。本单仅文档审查，未运行这些测试。
