@@ -376,8 +376,6 @@ class GapfillInputs:
         sent = self.requested(conn, cell.owner, cell.day, current)
         if sent is None:
             return None
-        if cell.code in sent:
-            return False
         c = daily_bars.c
         try:
             row = conn.execute(
@@ -387,12 +385,14 @@ class GapfillInputs:
             ).one_or_none()
         except MultipleResultsFound:
             return None
+        if row is not None and row.fetched_at > (now or dt.datetime.now(dt.UTC)):
+            return None
+        if cell.code in sent:
+            return False
         if row is not None and (
             row.source != "mairui_snapshot" or row.source_licence_id != cell.licence
         ):
             return False
-        if row is not None and row.fetched_at > (now or dt.datetime.now(dt.UTC)):
-            return None
         attempted = prior_attempts(conn, cell.owner, cell.day)
         if attempted is None:
             return None

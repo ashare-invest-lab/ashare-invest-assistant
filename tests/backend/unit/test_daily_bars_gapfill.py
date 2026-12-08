@@ -610,7 +610,7 @@ def test_outstanding_window_one_skips_pending_later_batch(world):
     seed_pending(w, day=NOW.date(), window=1)
     with w.engine.connect() as conn:
         cell = DailyGap(OWNER, DAY, CODES[0], LICENCE)
-        assert sources(w).outstanding(conn, cell, None) is True
+        assert sources(w).outstanding(conn, cell, None, NOW) is True
 
 
 def test_outstanding_full_window_skips_pending_later_batch(world):
@@ -625,7 +625,7 @@ def test_outstanding_full_window_skips_pending_later_batch(world):
     seed_pending(w, day=NOW.date(), window=3, codes=CODES[:1])
     with w.engine.connect() as conn:
         cell = DailyGap(OWNER, DAY, CODES[0], LICENCE)
-        assert sources(w).outstanding(conn, cell, None) is True
+        assert sources(w).outstanding(conn, cell, None, NOW) is True
 
 
 def test_outstanding_short_window_falls_back_to_codes(world):
@@ -637,8 +637,8 @@ def test_outstanding_short_window_falls_back_to_codes(world):
     with w.engine.connect() as conn:
         first = DailyGap(OWNER, DAY, CODES[0], LICENCE)
         other = DailyGap(OWNER, DAY, CODES[1], LICENCE)
-        assert sources(w).outstanding(conn, first, None) is False
-        assert sources(w).outstanding(conn, other, None) is True
+        assert sources(w).outstanding(conn, first, None, NOW) is False
+        assert sources(w).outstanding(conn, other, None, NOW) is True
 
 def test_after_send_failure_charges_once_and_does_not_replay(world):
     w = world

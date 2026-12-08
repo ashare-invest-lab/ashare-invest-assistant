@@ -182,7 +182,7 @@ def test_unverified_source_stays_undetermined(single_cell, row):
     (obs,) = inputs.scan(conn, NOW)
     assert (obs.status, obs.reason) == ("undetermined", "daily_row_unreadable")
     assert inputs.classify(conn, NOW) == (set(), set(), 1)
-    assert inputs.outstanding(conn, cell, None) is False
+    assert inputs.outstanding(conn, cell, None, NOW) is False
 
 
 def test_snapshot_conflicting_evidence_and_multiple_rows(single_cell):
@@ -216,6 +216,32 @@ def test_invisible_snapshot_cannot_release_physical_cell(single_cell):
     future = bar("mairui_snapshot", fetched_at=NOW + dt.timedelta(seconds=1))
     physical.one_or_none.side_effect = [None, future]
     assert inputs.needed(conn, cell, RID, NOW) is None
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+@pytest.mark.parametrize("source,licence", [
+    ("mairui", LICENCE), ("tdx_local", None), ("mairui_snapshot", RID),
+    ("mairui_snapshot", LICENCE),
+])
+def test_future_inventory_is_unknown_until_visible(single_cell, source, licence, reserved):
+    cell, inputs, conn, physical = single_cell(CODES[0])
+    inputs.requested.return_value = {cell.code} if reserved else set()
+    stamp = NOW.astimezone(dt.UTC)
+    physical.one_or_none.return_value = bar(source, licence=licence, fetched_at=stamp)
+    assert inputs.outstanding(conn, cell, RID, NOW - dt.timedelta(microseconds=1)) is None
+    can_fill = not reserved and source == "mairui_snapshot" and licence == LICENCE
+    assert inputs.outstanding(conn, cell, RID, NOW) is can_fill
+
+
+def test_outstanding_explicit_none_uses_utc_now(single_cell, monkeypatch):
+    cell, inputs, conn, physical = single_cell(CODES[0])
+    clock = Mock(wraps=dt)
+    clock.UTC = dt.UTC
+    clock.datetime.now.return_value = NOW.astimezone(dt.UTC)
+    monkeypatch.setattr(gapfill, "dt", clock)
+    physical.one_or_none.return_value = bar("mairui", fetched_at=NOW + dt.timedelta(seconds=1))
+    assert inputs.outstanding(conn, cell, RID, None) is None
+    clock.datetime.now.assert_called_once_with(dt.UTC)
 
 
 @pytest.mark.parametrize(("current_only", "current_sent", "other_reserved", "expected"), [

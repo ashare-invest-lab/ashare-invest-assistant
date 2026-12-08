@@ -14,7 +14,7 @@ from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_bars_gapfill_production as providers
 from app.ingest import daily_lists, runtime, verify_licence
 from app.workers import ingest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 
 @pytest.mark.parametrize("enabled", [None, "", "true", "1"])
@@ -111,6 +111,48 @@ def test_gapfill_constructor_copy_and_assignment(monkeypatch, name):
     with pytest.raises(ValidationError) as refused:
         setattr(opened, name, False)
     assert refused.value.errors()[0]["type"] == "frozen_instance"
+
+
+@pytest.mark.parametrize("deep", [False, True])
+@pytest.mark.parametrize("update", [None, {}, {"service_name": "worker"}])
+def test_gapfill_copy_preserves_pydantic_behavior(monkeypatch, update, deep):
+    monkeypatch.setattr(config, "read_secret", lambda _: None)
+    settings = config.Settings(daily_bars_gapfill_enabled=False)
+    copied = settings.model_copy(update=update, deep=deep)
+    native = BaseModel.model_copy(settings, update=update, deep=deep)
+    assert copied == native
+    assert copied.model_fields_set == native.model_fields_set
+    assert copied is not settings
+    assert (copied.business is settings.business) is (not deep)
+
+
+def test_gapfill_full_roundtrip_and_cached_environment(monkeypatch):
+    key = "DAILY_BARS_GAPFILL_ENABLED"
+    monkeypatch.setattr(config, "read_secret", lambda _: None)
+    monkeypatch.delenv(key, raising=False)
+    config.get_settings.cache_clear()
+    try:
+        closed = config.get_settings()
+        assert closed.daily_bars_gapfill_enabled is False
+        monkeypatch.setenv(key, "true")
+        assert config.get_settings() is closed
+        assert config.Settings(**closed.model_dump()) == closed
+        config.get_settings.cache_clear()
+        opened = config.get_settings()
+        assert opened.daily_bars_gapfill_enabled is True
+        monkeypatch.setenv(key, "false")
+        assert config.Settings(**opened.model_dump()) == opened
+    finally:
+        config.get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("section,field", [("auth", "password"), ("ingest", "licences")])
+def test_full_roundtrip_rejects_extra_sensitive_input(monkeypatch, section, field):
+    monkeypatch.setattr(config, "read_secret", lambda _: None)
+    exported = config.Settings().model_dump()
+    exported["business"][section][field]["credential"] = 1
+    with pytest.raises(config.ConfigError, match="敏感键"):
+        config.Settings(**exported)
 
 
 @pytest.mark.parametrize(

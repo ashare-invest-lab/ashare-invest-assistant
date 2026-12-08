@@ -213,6 +213,24 @@ def _policy_only(stem: str, data: Mapping[str, Any], hit: str) -> bool:
     return _policy_leaves_only(data.get(top), tokens=stem in _POLICY_TOKEN_STEMS)
 
 
+def _init_sensitive_key_paths(business: Mapping[str, Any]) -> list[str]:
+    """完整业务导出的策略段可往返，构造参数仍按原规则逐层合并。"""
+    hits = _sensitive_key_paths(business)
+    if not hits:
+        return []
+    for hit in hits:
+        stem, _, path = hit.partition(".")
+        section = business.get(stem)
+        if not isinstance(section, Mapping) or not _policy_only(stem, section, path):
+            return hits
+    # 策略段与 YAML 共用白名单，完整模型还须拒绝策略段里夹带的未知字段。
+    try:
+        BusinessConfig.model_validate(business)
+    except ValidationError:
+        return hits
+    return []
+
+
 def load_yaml_dir(config_dir: Path) -> dict[str, Any]:
     """读取 ``config_dir`` 下一层的 ``*.yaml`` / ``*.yml``（不递归），按文件名排序。
 
@@ -424,7 +442,7 @@ class _InitNoneIsUnset(PydanticBaseSettingsSource):
             data.setdefault("daily_bars_gapfill_enabled", data.pop("ingest_daily_gapfill_enabled"))
         business = data.get("business")
         if isinstance(business, Mapping):
-            if hits := _sensitive_key_paths(business):
+            if hits := _init_sensitive_key_paths(business):
                 raise ConfigError(
                     f"business 覆盖含疑似敏感键 {hits}：licence/密码/密钥只能走环境变量"
                 )

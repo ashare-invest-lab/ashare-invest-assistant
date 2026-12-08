@@ -268,8 +268,24 @@ def test_mairui_get_transport_arguments(source, egress_core, query, decimal):
 @pytest.mark.parametrize(("payload", "legacy", "auto", "code"), [
     ("503: 数据不存在", Signal.OK, Signal.DATA_MISSING, "503"),
     ("503 Service Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("HTTP/1.1 503 Service Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 服务暂时不可用", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 服务器错误", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 Service Temporarily Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
     ('{"error":"错误码：503 请求过于频繁"}', Signal.CLIENT_ERROR, Signal.RATE_LIMITED, "503"),
     ('{"status":503,"message":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"request_id":"fixture","msg":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"data":[{"v":1}]}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"message":[{"v":1}]}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"data":[],"msg":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"msg":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"rows":[{"v":1}],"message":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"v":1,"message":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"code":"503","data":[{"v":1}]}', Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("15030", Signal.OK, Signal.OK, None),
+    ("[503]", Signal.OK, Signal.OK, None),
+    ('"503 条记录"', Signal.OK, Signal.OK, None),
     ('{"message":"503 条记录"}', Signal.OK, Signal.OK, None),
     ('{"message":"序号 1503"}', Signal.OK, Signal.OK, None),
     ('[{"v":503,"message":"503"}]', Signal.OK, Signal.OK, None),
@@ -293,7 +309,9 @@ def test_wrapped_503_at_mock_wire(
     assert (evidence["http_status"], evidence["classification"], evidence["mairui_code"]) == (
         200, expected.value, code if automatic or code == "102" else None,
     )
-    if payload.startswith("503"):
+    if payload == "503":
+        assert result.body == 503
+    elif payload.startswith(("503", "HTTP/")):
         assert result.body == (payload if automatic else None)
 
 
