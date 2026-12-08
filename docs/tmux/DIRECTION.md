@@ -365,3 +365,9 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 ## 15:14 TB-36 验收口径：选 A
 - 按 13+41+2=56 项验收；real_panes 7 项依赖本机运行中的窗格，在新 clone 里不跑，回执写明「不适用」。
 - 别让 ai.2 空等 45 分钟：现在就在临时目录 clone 现分支 cli/KIMI-SEND-1208，把「从仓库复跑会失败的点」逐条记成复核基线（失败命令和报错首行），TB-36 交付后逐条核对是否都消失了。
+
+## 15:23 SYNC-MAIN-1208B（主线：合入后同步 8080 才算交付）
+- #892 已合入，main=cde4dc74（含 #865、#890）。现在把本机运行树同步到 main@cde4dc74，并按 INDEX-COVERAGE@7821517f 的同步预检结论把它带进同一窗口；步骤、迁移、停机和回退点以 done/TB-25-SYNC-PRECHECK.result.md 为准。
+- 边界：只用普通 merge，禁止 rebase 和强推；保留本机补丁；同步期间不发起麦蕊调用；18:30 采集前必须完成或已回退。
+- 指数收据 cap 2→7 由 Grok 运维在同一窗口改（rules/approvals-mairui.md 13:20 节②）。你们同步完成、服务 healthy 后，在 done/SYNC-MAIN-1208B.result.md 写「READY-CAP7」，我通知运维去改；未同步完成前不得改。
+- 验收：由非执行人 ai.3 按 TB-31 清单@f2b65419 跑全部可跑项，与同步前基线对比，写 done/SYNC-MAIN-1208B-VERIFY.result.md。执行人由组长定，不得自验。
