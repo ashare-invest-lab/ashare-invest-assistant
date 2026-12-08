@@ -191,6 +191,31 @@ def polling(w, with_inputs=True):
     )
 
 
+def enqueue_daily(w) -> None:
+    with w.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, codes=[CODES[0]], now=NOW,
+            grant_reader=lambda _: w.grant,
+        ) == 1
+
+
+def process_one(w):
+    with w.engine.connect() as conn:
+        item_id = conn.scalar(
+            select(outbox.c.id).where(outbox.c.status == "pending").limit(1)
+        )
+    assert item_id is not None
+    return consumer.process(
+        w.engine,
+        item_id,
+        transport=fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: ""),
+        grant_reader=lambda _: w.grant,
+        clock=lambda: w.stamp,
+        stop=w.root / "STOP",
+        halt=w.root / "listed-halt",
+    )
+
+
 def counts(w):
     with w.engine.connect() as conn:
         return [conn.scalar(select(func.count()).select_from(t)) for t in (outbox, daily_bars)]
@@ -701,20 +726,25 @@ def test_http_success_with_no_target_rows_has_one_receipt_no_readable_day(world,
 
     w = world
     w.empty_response = True
-    w.observations = w.observations[:1]
     monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
-    polling(w)
+    enqueue_daily(w)
+    assert process_one(w) == "done"
     with w.engine.connect() as conn:
         readable = ready_for_window(conn, CODES[0], LICENCE, (DAY,), now=NOW, user_id=OWNER)
     assert (
-        len(w.observations),
         counts(w)[0],
         len(w.calls),
         w.receipts,
         counts(w)[1],
         readable,
-    ) == (1, 1, 2, [200, 200], 0, False)
-    assert polling(w) == 0 and len(w.calls) == 2
+    ) == (1, 2, [200, 200], 0, False)
+    with w.engine.connect() as conn:
+        stats = conn.scalar(select(pipeline_runs.c.stats))
+    assert stats["target_results"] == [
+        {"code": CODES[0], "trade_date": str(DAY), "missing_reason": "empty_response"}
+    ]
+    assert stats["empty_retry_calls"] == 1
+    assert stats["reserved"] == stats["settled"] == 1
 
 
 def test_two_pages_report_independent_batch_counts_and_zero_repeat(world):
@@ -931,25 +961,27 @@ def test_generic_fetch_preserves_parsed_response_evidence(world, outside_row, ex
 
 def test_empty_response_retry_succeeds_once(world, monkeypatch):
     w = world
-    w.observations = w.observations[:1]
     w.empty_once = True
     monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
-    polling(w)
+    enqueue_daily(w)
+    assert process_one(w) == "done"
     assert len(w.calls) == 2
     assert counts(w) == [1, 1]
     with w.engine.connect() as conn:
         assert conn.scalar(select(daily_bars.c.code)) == CODES[0]
         result = conn.scalar(select(pipeline_runs.c.stats))
     assert result.get("target_results", []) == []
+    assert result["empty_retry_calls"] == 1
+    assert result["reserved"] == result["settled"] == 1
 
 
 def test_empty_response_retry_skips_when_budget_is_exhausted(world, monkeypatch):
     w = world
-    w.observations = w.observations[:1]
     w.empty_response = True
-    monkeypatch.setattr(fetcher, "DAILY_BARS_BACKFILL_BATCH_LIMIT", 1)
+    monkeypatch.setattr(fetcher, "DAILY_BARS_BATCH_LIMIT", 1)
     monkeypatch.setattr(fetcher.time, "sleep", lambda _seconds: None)
-    polling(w)
+    enqueue_daily(w)
+    assert process_one(w) == "done"
     assert len(w.calls) == 1
     assert counts(w) == [1, 0]
     with w.engine.connect() as conn:

@@ -838,8 +838,11 @@ def process(
             nonlocal current_page, window_deferred, history_window_deferred
             current_page = (code, start.isoformat(), end.isoformat())
             previous_position = last_reserved_position
-            if not adapter and not fetcher.EMPTY_RETRY_ACTIVE.get():
-                reserve()
+            if not adapter:
+                if fetcher.EMPTY_RETRY_ACTIVE.get():
+                    reserve(mark=False)
+                else:
+                    reserve()
             try:
                 result = bound_send(code, start, end)
             except fetcher.ResponseStopError as exc:
@@ -898,7 +901,10 @@ def process(
                         raise HistoryWindowDeferredError() from None
                 raise UpstreamHaltError(exc.code) from None
             if result[0] and last_reserved_position == position[current_page]:
-                audit["settled"] += 1
+                if fetcher.EMPTY_RETRY_ACTIVE.get():
+                    audit["empty_retry_calls"] = int(audit.get("empty_retry_calls", 0)) + 1
+                else:
+                    audit["settled"] += 1
             return result
 
         def record(
@@ -1082,8 +1088,7 @@ def process(
                 reserve()
 
         def _empty_retry_preflight() -> None:
-            if not fetcher.EMPTY_RETRY_ACTIVE.get():
-                reserve(mark=False)
+            reserve(mark=False)
 
         try:
             with engine.connect() as gate:

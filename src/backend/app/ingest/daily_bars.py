@@ -62,6 +62,7 @@ DAILY_BARS_BATCH_CEILING = 2000
 DAILY_BARS_DAILY_BATCH_CEILING = 500
 EMPTY_RESPONSE_RETRY_LIMIT = 1
 EMPTY_RESPONSE_RETRY_DELAY_S = 600
+EMPTY_RESPONSE_RETRY_TOTAL_WAIT_S = 600
 EMPTY_RETRY_ACTIVE: ContextVar[bool] = ContextVar("empty_retry_active", default=False)
 AUTHORIZATION = Path("/run/aia/receipts/mairui-daily-bars.json")
 HALT = Path("/run/aia/state/halt/mairui-daily-bars.HALTED")
@@ -740,6 +741,17 @@ def fetch_mairui_daily_bars(
 
     cap = budget.cap or 0
     empty_retries: dict[str, int] = {}
+    empty_retry_waited = 0
+
+    def wait_empty_retry(seconds: int) -> bool:
+        nonlocal empty_retry_waited
+        allowed = min(seconds, EMPTY_RESPONSE_RETRY_TOTAL_WAIT_S - empty_retry_waited)
+        for _ in range(max(0, allowed)):
+            if halt.exists() or stop.exists():
+                return False
+            time.sleep(1)
+            empty_retry_waited += 1
+        return allowed == seconds
 
     def send_with_empty_retry(code: str, start: dt.date, end: dt.date) -> tuple[int, object]:
         nonlocal calls
@@ -755,7 +767,8 @@ def fetch_mairui_daily_bars(
             and not stop.exists()
         ):
             empty_retries[code] = empty_retries.get(code, 0) + 1
-            time.sleep(EMPTY_RESPONSE_RETRY_DELAY_S)
+            if not wait_empty_retry(EMPTY_RESPONSE_RETRY_DELAY_S):
+                return status, payload
             if not halt.exists() and not stop.exists():
                 token = EMPTY_RETRY_ACTIVE.set(True)
                 try:
