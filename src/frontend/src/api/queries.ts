@@ -7,7 +7,7 @@ import { useStreamPolling } from '../app/streamContext';
 import { compareNotificationTime } from '../lib/notifications';
 import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
-import { apiGet, apiPost, request, type QueryParams } from './client';
+import { ApiError, apiGet, apiPost, request, type QueryParams } from './client';
 import { validateQuoteSnapshot } from './httpQuoteValidation';
 import { isRoutePending } from './errorPolicy';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
@@ -106,23 +106,33 @@ async function readQuoteSnapshot<T extends QuoteSnapshot>(
     sessionUntil: null, date: null,
   };
   let sessionCheckedAt: string | null = null;
-  const snapshot = await request<T>('GET', path, {
-    // 条件读取只用本客户端的 ETag。reset 清掉它后，浏览器也须读取完整响应。
-    params, signal, cache: 'no-store',
-    canRevalidate: entity => !before || sameAggregateContext(before, entity),
-    validateResponse: (body, nowMs) => validateQuoteSnapshot<T>(body, path, nowMs),
-    onResponse: (response) => {
-      if (response.ok && response.status !== 200) throw new Error('聚合行情响应状态异常');
-      read.sessionUntil = response.headers.get('X-Terminal-Session-Until');
-      if (response.status !== 304) return;
-      read.revalidated = true;
-      if (terminalScope !== undefined) {
-        const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
-        if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
-      }
-      read.date = response.headers.get('Date');
-    },
-  });
+  let snapshot: T;
+  try {
+    snapshot = await request<T>('GET', path, {
+      // 条件读取只用本客户端的 ETag。reset 清掉它后，浏览器也须读取完整响应。
+      params, signal, cache: 'no-store',
+      canRevalidate: entity => !before || sameAggregateContext(before, entity),
+      validateResponse: (body, nowMs) => validateQuoteSnapshot<T>(body, path, nowMs),
+      onResponse: (response) => {
+        if (response.ok && response.status !== 200) throw new Error('聚合行情响应状态异常');
+        read.sessionUntil = response.headers.get('X-Terminal-Session-Until');
+        if (response.status !== 304) return;
+        read.revalidated = true;
+        if (terminalScope !== undefined) {
+          const checkedAt = response.headers.get('X-Terminal-Session-Checked-At');
+          if (quoteTime(checkedAt) !== null) sessionCheckedAt = checkedAt;
+        }
+        read.date = response.headers.get('Date');
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 304 || error.code !== 'NOT_MODIFIED') throw error;
+    signal.throwIfAborted();
+    const current = client.getQueryData<T>(key);
+    if (current === undefined) throw error;
+    // 保留展示快照，该 304 不产生新的 HTTP 来源或时间确认。
+    return current;
+  }
   if (read.revalidated) {
     const original = entityOwners.get(snapshot);
     if (original?.client !== client || original.generation !== read.generation || original.owner !== read.owner) {

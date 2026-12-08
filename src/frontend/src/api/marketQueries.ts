@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo } from 'react';
 import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
-import { apiGet } from './client';
+import { ApiError, apiGet } from './client';
 import { selectHttpQuote } from './httpQuoteValidation';
 import { useCursorPages } from '../lib/cursorPaging';
 import { isTrustedEventTime } from '../app/streamEventTime';
@@ -116,18 +116,27 @@ const quoteRequests = new WeakMap<QuoteCandidate, QuoteRequest>();
 export function useQuote(code: string | undefined) {
   const client = useQueryClient();
   const key = mk.quote(code ?? '');
-  return useQuery<QuoteCandidate, Error, QuoteItem | null>({
+  return useQuery<QuoteCandidate | null, Error, QuoteItem | null>({
     queryKey: key,
     queryFn: async ({ client, queryKey, signal }) => {
       const query = client.getQueryCache().find({ queryKey, exact: true })!;
       const before = query.state.data as QuoteItem | null | undefined;
       const streamRevision = streamRevisions.get(query);
       let revalidated = false;
-      const { items } = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
-        res => { revalidated = res.status === 304; },
-        (body, nowMs) => selectHttpQuote(body, code, nowMs));
+      let response: { items: QuoteItem[] };
+      try {
+        response = await apiGet<{ items: QuoteItem[] }>('/quotes', { codes: code }, signal,
+          res => { revalidated = res.status === 304; },
+          (body, nowMs) => selectHttpQuote(body, code, nowMs));
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.status !== 304 || error.code !== 'NOT_MODIFIED') throw error;
+        signal.throwIfAborted();
+        const current = client.getQueryData<QuoteItem | null>(queryKey);
+        if (current === undefined) throw error;
+        return current;
+      }
       signal.throwIfAborted();
-      const item = items.find(row => row.security_code === code) ?? null;
+      const item = response.items.find(row => row.security_code === code) ?? null;
       const current = client.getQueryData<QuoteItem | null>(queryKey);
       const request = { client, query, signal, item, before, streamRevision, revalidated };
       const preview = mergeQuote(current, item, request, closeEvidenceCleared(client, query));
