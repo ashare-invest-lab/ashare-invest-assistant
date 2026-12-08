@@ -2461,17 +2461,28 @@ def _interrupted_candidate(
     return sid, draft, mark.id, reasons[0].id, restriction
 
 
-def _history_event(conn, sid, source, target, detail):
-    return _id(
-        conn,
-        candidate_signal_events,
-        signal_id=sid,
-        from_state=source,
-        to_state=target,
-        cause="executability_check",
-        at=BASE,
-        detail=detail,
+def _history_event(
+    conn: Connection,
+    sid: uuid.UUID,
+    source: str | None,
+    target: str,
+    detail: dict[str, Any],
+    *,
+    event_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    identifier = event_id or uuid.uuid4()
+    conn.execute(
+        insert(candidate_signal_events).values(
+            id=identifier,
+            signal_id=sid,
+            from_state=source,
+            to_state=target,
+            cause="executability_check",
+            at=BASE,
+            detail=detail,
+        )
     )
+    return identifier
 
 
 @pytest.mark.parametrize("driver", ["schedule", "delete", "manual", "budget", "plan"])
@@ -2532,7 +2543,7 @@ def test_last_reason_restores_live_draft_with_legacy_consumption(batch, driver):
         "empty",
         "missing",
         "uppercase",
-        "direction",
+        "extra_pending_draft_ids",
         "multiple",
         "dismiss",
     ],
@@ -2552,7 +2563,7 @@ def test_consumption_marker_requires_uuid_array(batch, shape):
     }
     with batch.world.engine.begin() as conn:
         detail = {} if shape == "missing" else {"interruption_ids": payload.get(shape)}
-        if shape == "direction":
+        if shape == "extra_pending_draft_ids":
             detail.update(pending_draft_ids=[str(draft)], interruption_ids=[key])
         if shape == "multiple":
             _history_event(conn, sid, "drafted", "blocked", {"pending_draft_ids": [str(draft)]})
@@ -2567,7 +2578,7 @@ def test_consumption_marker_requires_uuid_array(batch, shape):
         "dismissed"
         if shape == "dismiss"
         else "released"
-        if shape in {"uppercase", "multiple", "direction"}
+        if shape in {"uppercase", "multiple", "extra_pending_draft_ids"}
         else "drafted"
     )
     assert signal.state == expected
@@ -2576,35 +2587,27 @@ def test_consumption_marker_requires_uuid_array(batch, shape):
         assert dismissed.detail["interruption_ids"] == [key]
 
 
-@pytest.mark.parametrize(("uppercase", "expected"), [(True, "drafted"), (False, "released")])
-def test_wrong_direction_consumption_matches_legacy_spelling(batch, uppercase, expected):
+def _blocked_candidate_with_history(
+    batch: Batch, *, source: str = "drafted", uppercase_draft_id: bool = False
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
     sid = batch.add().candidate_signal_id
-    # 90791172 compared str(event.id) to the original JSON strings, even on open → drafted.
-    key = uuid.UUID("aaaaaaaa-0000-4000-8000-000000000001")
-    events = candidate_signal_events
+    mark = uuid.UUID("aaaaaaaa-0000-4000-8000-0000000000bc")
+    draft = uuid.UUID("bbbbbbbb-0000-4000-8000-0000000000ca")
+    draft_id = str(draft).upper() if uppercase_draft_id else str(draft)
     with batch.world.engine.begin() as conn:
-        draft = _id(
-            conn,
-            plan_drafts,
-            user_id=batch.user,
-            security_code=CODE,
-            action="buy",
-            signal_ids=[sid],
-            created_at=BASE,
-            expires_at=_bj(9),
-        )
-        spelling = str(key).upper() if uppercase else str(key)
-        _history_event(conn, sid, "open", "drafted", {"interruption_ids": [spelling]})
         conn.execute(
-            insert(events).values(
-                id=key,
-                signal_id=sid,
-                from_state="drafted",
-                to_state="blocked",
-                at=BASE,
-                cause="executability_check",
-                detail={"pending_draft_ids": [str(draft)]},
+            insert(plan_drafts).values(
+                id=draft,
+                user_id=batch.user,
+                security_code=CODE,
+                action="buy",
+                signal_ids=[sid],
+                created_at=BASE,
+                expires_at=_bj(9),
             )
+        )
+        _history_event(
+            conn, sid, source, "blocked", {"pending_draft_ids": [draft_id]}, event_id=mark
         )
         conn.execute(
             update(candidate_signals)
@@ -2613,12 +2616,114 @@ def test_wrong_direction_consumption_matches_legacy_spelling(batch, uppercase, e
         )
     batch.restrict(_bj(8))
     batch.archive()
-    assert len(batch.schedule(_bj(8))) == 1
-    (signal,), (original,), history = contents(batch.world, candidate_signals, plan_drafts, events)
-    assert (signal.state, original.id, original.status) == (expected, draft, "pending")
-    (exit_event,) = [event for event in history if event.from_state == "blocked"]
-    assert exit_event.to_state == expected
-    assert (exit_event.detail or {}).get("interruption_ids") == ([str(key)] if uppercase else None)
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    return sid, draft, mark, reason.id
+
+
+@pytest.mark.parametrize(
+    ("source", "target"),
+    [
+        ("open", "drafted"),
+        ("released", "drafted"),
+        ("blocked", "open"),
+        ("blocked", "confirmed"),
+        (None, "drafted"),
+    ],
+)
+@pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
+def test_illegal_direction_consumption_never_counts(
+    batch: Batch, source: str | None, target: str, uppercase: bool
+) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    spelling = str(mark).upper() if uppercase else str(mark)
+    with batch.world.engine.begin() as conn:
+        _history_event(conn, sid, source, target, {"interruption_ids": [spelling]})
+
+    with _business_sql(batch.world.engine) as log:
+        assert batch.schedule(_bj(8)) == [reason]
+    keys, writes = _first_keys(log)
+    assert writes[0] == "non_executable_reasons"
+    assert keys.get("plan_drafts") == [(draft,)]
+
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "drafted")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
+    assert (exit_event.to_state, exit_event.cause) == ("drafted", "reason_released")
+    assert exit_event.detail["interruption_ids"] == [str(mark)]
+
+
+@pytest.mark.parametrize(
+    "target", ["drafted", "released", "dismissed", "expired", "invalidated", "superseded"]
+)
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed"])
+def test_legal_direction_consumption_accepts_uuid_spelling(
+    batch: Batch, target: str, case: str
+) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    lower = str(mark)
+    spelling = {"lowercase": lower, "uppercase": lower.upper(), "mixed": lower.capitalize()}
+    with batch.world.engine.begin() as conn:
+        # 契约允许的历史出边由一次性隔离库夹具补齐。
+        _history_event(conn, sid, "blocked", target, {"interruption_ids": [spelling[case]]})
+
+    with _business_sql(batch.world.engine) as log:
+        assert batch.schedule(_bj(8)) == [reason]
+    keys, writes = _first_keys(log)
+    assert writes[0] == "non_executable_reasons"
+    assert "plan_drafts" not in keys
+
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "released")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
+    assert (exit_event.to_state, exit_event.cause) == ("released", "reason_released")
+    assert "interruption_ids" not in (exit_event.detail or {})
+
+
+@pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
+def test_illegal_interruption_direction_never_restores(batch: Batch, uppercase: bool) -> None:
+    sid, draft, _, reason = _blocked_candidate_with_history(
+        batch, source="open", uppercase_draft_id=uppercase
+    )
+    assert batch.schedule(_bj(8)) == [reason]
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "released")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked"]
+    assert (exit_event.to_state, exit_event.cause) == ("released", "reason_released")
+    assert "interruption_ids" not in (exit_event.detail or {})
+
+
+def test_multiple_unconsumed_interruptions_stay_in_current_cycle(batch: Batch) -> None:
+    sid, draft, mark, reason, _ = _interrupted_candidate(batch, "schedule", prior_cycle=True)
+    with batch.world.engine.begin() as conn:
+        second = _history_event(
+            conn, sid, "drafted", "blocked", {"pending_draft_ids": [str(draft)]}
+        )
+
+    assert batch.schedule(_bj(8)) == [reason]
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "released")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.to_state == "released"]
+    assert exit_event.cause == "reason_released"
+    assert set(exit_event.detail["interruption_ids"]) == {str(mark), str(second)}
+
+    client = batch.world.client(batch.owner)
+    response = client.get(f"/api/v1/candidate-signals/{sid}/events")
+    assert response.status_code == 200, response.text
+    public = response.json()["items"]
+    assert {e["id"] for e in public} == {str(e.id) for e in history}
+    assert all("detail" not in e for e in public)
 
 
 def _intraday_products(batch: Batch) -> list[Sequence[Row[Any]]]:
