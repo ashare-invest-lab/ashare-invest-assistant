@@ -6,6 +6,7 @@
 # AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（只用基础文件；生产/live 要求 SESSION_COOKIE_SECURE=true）
 #   deploy/scripts/compose.sh --resolve   # 只打印解析出的 项目名 / 卷前缀 / 后端镜像 / 密钥目录 及来源，不调用 docker
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
+#   deploy/scripts/compose.sh --print-overlay-files ...  # 只读自检：打印按服务选中的 base/dev 与覆盖层，不调用 docker
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
@@ -163,6 +164,76 @@ if [ "${1-}" = "--get" ]; then
     COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_FRONTEND_IMAGE|AIA_SECRETS_DIR) printf '%s\n' "${!2}" ;;
     *) echo "--get 只支持 COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_FRONTEND_IMAGE|AIA_SECRETS_DIR" >&2; exit 2 ;;
   esac
+  exit 0
+fi
+
+# TB-25：仓库内覆盖层按目标服务自动附加（旧的手工 -f 外部文件由 PR 合入并同步后停用）。
+D1_OVERRIDE="$ROOT/deploy/compose/docker-compose.d1-override.yml"
+AMOUNT_OVERRIDE="$ROOT/deploy/compose/docker-compose.amount-evidence.yml"
+
+overlay_files_for() {
+  local -a args=("$@") services=() out=()
+  local i=0 a sub="" skip=0 skip2=0
+  while [ "$i" -lt "${#args[@]}" ]; do
+    a="${args[$i]}"
+    if [ "$skip" = 1 ]; then skip=0; i=$((i+1)); continue; fi
+    case "$a" in
+      -f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--progress|--parallel) skip=1 ;;
+      -*) ;;
+      *) sub="$a"; i=$((i+1)); break ;;
+    esac
+    i=$((i+1))
+  done
+  local -a rest=("${args[@]:$i}")
+  if [ "$sub" = "run" ] || [ "$sub" = "exec" ]; then
+    for a in "${rest[@]}"; do
+      if [ "$skip2" = 1 ]; then skip2=0; continue; fi
+      case "$a" in
+        -e|--env|--env-file|-u|--user|-w|--workdir|-v|--volume|-p|--publish|--name|--entrypoint|--label|--network|--cap-add|--cap-drop|--device|--dns|--add-host|--ulimit|--sysctl|--tmpfs|--mount|--platform|--pull|--index) skip2=1 ;;
+        -*) ;;
+        *) services+=("$a"); break ;;
+      esac
+    done
+  else
+    for a in "${rest[@]}"; do
+      if [ "$skip2" = 1 ]; then skip2=0; continue; fi
+      case "$a" in
+        --wait-timeout|--scale|--pull|--attach|--no-attach|--exit-code-from|--timeout|--interval|--tail|--since|--until) skip2=1 ;;
+        -*) ;;
+        *) services+=("$a") ;;
+      esac
+    done
+    if [ "${#services[@]}" = 0 ]; then
+      printf '%s\n' "$D1_OVERRIDE" "$AMOUNT_OVERRIDE"
+      return 0
+    fi
+  fi
+  local api=0 worker=0 ingest=0
+  for a in "${services[@]}"; do
+    case "$a" in
+      api) api=1 ;;
+      worker) worker=1 ;;
+      ingest) ingest=1 ;;
+    esac
+  done
+  if [ "$api" = 1 ] || [ "$ingest" = 1 ]; then out+=("$D1_OVERRIDE"); fi
+  if [ "$api" = 1 ] || [ "$worker" = 1 ]; then out+=("$AMOUNT_OVERRIDE"); fi
+  [ "${#out[@]}" -gt 0 ] && printf '%s\n' "${out[@]}"
+  return 0
+}
+
+# 只读自检：打印本次会附加的 base/dev 与覆盖层文件，不调用 docker。
+if [ "${1-}" = "--print-overlay-files" ]; then
+  shift
+  base_files=("$ROOT/deploy/compose/docker-compose.yml")
+  case "$PROFILE" in
+    dev) base_files+=("$ROOT/deploy/compose/docker-compose.dev.yml") ;;
+    live) ;;
+    *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
+  esac
+  mapfile -t _ov < <(overlay_files_for "$@")
+  printf 'FILES=%s\n' "${base_files[*]}"
+  printf 'OVERLAYS=%s\n' "${_ov[*]}"
   exit 0
 fi
 
@@ -370,4 +441,5 @@ case "$PROFILE" in
 esac
 
 if [[ "$existing" = 1 ]]; then check_age; fi
-exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "$@"
+mapfile -t OVERLAY_FILES < <(overlay_files_for "$@")
+exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "${OVERLAY_FILES[@]}" "$@"

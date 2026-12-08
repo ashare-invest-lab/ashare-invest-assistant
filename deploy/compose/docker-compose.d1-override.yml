@@ -1,0 +1,15 @@
+# TB-25：d1-preflight 覆盖层入库。
+# 来源：仓库外 /mnt/f/workspace/team/runtime/d1-preflight/d1-override.yml（旧手工层，PR 合入并同步 8080 后再停用）。
+# 作用：api/ingest 切到麦蕊 live 模式；ingest 固定上游主机映射。
+# 本文件不含口令、密钥、证书或 licence 值；映射地址是公开上游地址，不是凭证。
+services:
+  api:
+    environment:
+      MAIRUI_MODE: "live"
+      REALTIME_QUOTES_SOURCE: "mairui"
+  ingest:
+    environment:
+      MAIRUI_MODE: "live"
+      REALTIME_QUOTES_SOURCE: "mairui"
+    extra_hosts:
+      api.mairuiapi.com: "119.91.139.100"

@@ -1,0 +1,24 @@
+# TB-25：amount-evidence 覆盖层入库。
+# 来源：仓库外 /mnt/f/workspace/team/reports/.../release-after-bj/amount-evidence-env.compose.yml
+# （旧手工层，PR 合入并同步 8080 后再停用）。
+# 作用：给 api/worker 挂只读的日线成交额单位证据文件 /run/aia-daily-amount-unit.json。
+# 宿主机源文件仍在仓库外（本机证据文件），不随仓库分发；本文件不含口令、密钥或证书值。
+x-daily-amount-unit: &daily-amount-unit
+  type: bind
+  source: /mnt/f/workspace/team/reports/DESKTOP-REPORT108-1202/chief/formal-fullmarket-1204/desk/site-state-1204/report-money-inputs/daily-amount-unit.local.json
+  target: /run/aia-daily-amount-unit.json
+  read_only: true
+  bind:
+    create_host_path: false
+
+services:
+  api:
+    environment:
+      DAILY_AMOUNT_UNIT_EVIDENCE: /run/aia-daily-amount-unit.json
+    volumes:
+      - *daily-amount-unit
+  worker:
+    environment:
+      DAILY_AMOUNT_UNIT_EVIDENCE: /run/aia-daily-amount-unit.json
+    volumes:
+      - *daily-amount-unit

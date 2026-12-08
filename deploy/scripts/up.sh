@@ -6,8 +6,10 @@
 # - 默认带 --build：后端镜像与前端网关镜像都重建（有缓存时很快），避免 live 模式跑旧镜像；
 #   AIA_UP_BUILD=0 可跳过构建
 # - 从 compose config --services 及 restart/depends_on 判别服务（主机需 python3）：
-#   先按依赖顺序用 --exit-code-from 跑一次性任务
-#   （允许带起 postgres/redis），再对常驻服务用 --wait；任务非 0 立即停止并提示查看日志
+#   先按依赖顺序用 --exit-code-from 跑一次性任务（migrate → timescale-apply → db-roles，
+#   允许带起 postgres/redis），再对常驻服务用 --wait；任务非 0 立即停止并提示查看日志
+# - 仓库内覆盖层（d1-override、amount-evidence）由 compose.sh 按目标服务自动附加；
+#   旧仓库外手工层在 PR 合入并同步 8080 后停用。
 # - 额外 up 参数继续透传；服务名限定启动范围（含依赖），--no-deps 则只启动显式指定的服务。
 #   -d/--wait/--wait-timeout、--scale 与日志服务选择参数只用于常驻阶段；
 #   构建/拉取等参数用于两阶段，AIA_UP_BUILD=0 对两阶段均生效。
@@ -19,6 +21,11 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# TB-25：仓库内覆盖层按服务由 compose.sh 自动附加；缺文件即停，避免无覆盖层启动。
+for overlay in "$HERE/../compose/docker-compose.d1-override.yml" "$HERE/../compose/docker-compose.amount-evidence.yml"; do
+  [ -f "$overlay" ] || { echo "缺少 TB-25 覆盖层：$overlay" >&2; exit 1; }
+done
 
 if ! docker info >/dev/null 2>&1 && ! sudo -n docker info >/dev/null 2>&1; then
   if command -v dockerd >/dev/null 2>&1 && [ "$(cat /proc/1/comm 2>/dev/null)" != "systemd" ]; then
