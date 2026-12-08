@@ -83,6 +83,7 @@ from app.suggestions.risk import effective_config
 BJT = dt.timezone(dt.timedelta(hours=8))
 SAME_TEMPLATE_COOLDOWN_TEXT = "同模板同证券冷却至到期交易日15:00（北京时间）"
 TERMINAL = {"confirmed", "dismissed", "expired", "invalidated", "superseded"}
+BLOCK_EXITS = {"drafted", "released", "dismissed", "expired", "invalidated", "superseded"}
 RESTRICTION_REASON_CODES = {
     "blocklist": "BLOCKLISTED",
     "mute": "USER_MUTED",
@@ -157,19 +158,14 @@ def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
             ),
         )
     ).all()
-    consumed: set[str] = set()
+    consumed: set[uuid.UUID] = set()
     for event in history:
-        if not isinstance(event.detail, dict):
-            continue
-        raw = event.detail.get("interruption_ids", [])
-        ids = _draft_ids(raw)
-        if not ids:
-            continue
-        # Block exits write UUID markers. Other legacy events matched literal strings.
-        if event.from_state == "blocked" and event.to_state != "blocked":
-            consumed.update(map(str, ids))
-        else:
-            consumed.update(raw)
+        if (
+            event.from_state == "blocked"
+            and event.to_state in BLOCK_EXITS
+            and isinstance(event.detail, dict)
+        ):
+            consumed.update(_draft_ids(event.detail.get("interruption_ids")))
     return [
         e
         for e in history
@@ -177,7 +173,7 @@ def _unconsumed_interruptions(conn: Connection, row: Any) -> list[Any]:
         and e.to_state == "blocked"
         and isinstance(e.detail, dict)
         and "pending_draft_ids" in e.detail
-        and str(e.id) not in consumed
+        and e.id not in consumed
     ]
 
 
