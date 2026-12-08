@@ -20,6 +20,7 @@
 - G-DOC-1129a r3（2026-11-28）：明确 valid_rows_only 在覆盖区间内有未写入银证行时拒绝确认；覆盖与流水按批次独立记录，回滚只移除独占部分；覆盖区间单端拒绝。并裁定 transfer_in/out 与 cash_flow 共用该自然日窗口、按基准日不复权收盘计价；窗口内 bonus_share/rights 亦使 pnl_day 为 null。
 - G-DOC-1129a r2（2026-11-28）：将 #510 的 cash_flow 与 security_transfer_value 取数窗口由 occurred 日等于 trade_date 改为基准日之后至 trade_date 的各自然日；窗口内每个自然日均须已覆盖，否则 pnl_day 为 null（user_input_missing）。
 - G-DOC-1129a（2026-11-28）：新增 kind=cash_movements 资金流水导入、覆盖区间与去重口径；依赖 #510 的 pnl_day cash_flow 分项；标未验证项。
+- T-M1207-HV-CONTRACT（2026-12-07，不升版本，依据已合入 main 的 #875 halt-visible.md 与 #873 auto-backfill.md「可观测性与人工闸门」）。§7.10 新增 §7.10.1（ready 与别名 `/health` 追加第七个必填只读观测字段 `mairui_halt`，六取值；ready 仍只回答服务就绪，`status`、`ingest` 与 HTTP 判定不变）、§7.10.2（普通登录用户只读 `GET /ingest/status`，成功体仅 `mairui_halt` 与 `alert`）与 §7.10.3（逐入口验收），均待实现；§7.9「采集停发告警补充」末句改为停采仅投影到专用字段。`docs/threat-model.md` 硬红线对齐由 #877 覆盖，本单不改。
 - T-A217（2026-11-21）：§7.8 定稿 `/reviews` 列表、详情、创建、不可变版本、幂等、乐观并发、状态缺口与指标时点口径，正式替代 T-A209 §5 草案。第2次修订（T-R109/R346）：`ReviewSummary.current_version_no` 缺版本时可空；`calculation_as_of` 不对外、`Stat` 不带 `gaps`，指标缺口归顶层。第4次修订（T-A225）：§7.8 结果期 `pending`+`not_yet_published` 仅适用于口径定稿后，定稿前以 §7.8.4 `no_source` 为准。第3次修订（T-G16 #349 退回 4 条）：current_version_no 可空与 current_version=null 一致；定义 calculation_as_of 类型/存放位置及成交 available_at；§7.8.4 标未定稿、不以 T-R103 草案为据；已知值闭集与客户端未知兜底分开写明。第4次修订（T-G16 #349 退回 2 条）：成交可见时点并入导入批次 committed_at；DataStatusBlock 三字段平铺于 Summary/Detail/Version 顶层。第4次修订（T-G16 第3轮）：`traded_at=null` 按 `trade_date` 北京 15:00 回退；定稿前 `n=0`。`voided_at` 时点（应按 `voided_at <= calculation_as_of` 排除）列为已知缺口，后续单修。
 - T-A219 第2次修订（T-G16 #359 退回 3 条）：登记 /market/overview 只读例外；batch_id 选批规则与单一交易日收盘口径；MarketBasis 五计数逐字段映射。
 
@@ -738,6 +739,8 @@
 
 **`TerminalRow` 客户端行截至（#853）**。独立建议时点暂未知时，同码同卡沿用此前可信的行截至，详情确认后按本行实际参与数据重算，换卡或换日只用新实体可证的时点（缺证时可为 `null`），不以 `created_at`、邻项或墙钟补值，帧级 `data_as_of` 只作入站校验。无建议行应用新报价时取本项 `t`，同一聚合外壳的 `304` 复用若无 SSE 候选且新旧行均无建议，则保留原行截至（可为 `null`），详情未回或失败期间的 UI 暂态未验证（`src/frontend/src/api/aggregateQuoteSource.ts` 的 `projectedAsOf`、`src/frontend/src/api/queries.ts` 的 `shareQuoteSnapshot`、`src/frontend/src/app/streamEvents.ts` 的 `projectStreamEvent`、`src/backend/app/aggregates/service.py` 的 `terminal`）。
 
+**`Evidence` 双时钟**（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足）。风控 `observation` 生成日线价证据时，`data_as_of` 取交易日北京时间 15:00，`fetched_at` 取实际选中行的采集时刻（采用终值证据时取其实际采集时刻）；券商价的 `data_as_of` 取券商市场时点，`fetched_at` 取导入成功时刻。复合值的 `fetched_at` 取各必需输入可用时刻的最大值，禁止用 `as_of`、评估时刻或交易日 15:00 代填。
+
 **v0.2.7 新增对象**（下列结构中未标 `| null` 的字段均不为 null；数组无元素时为 `[]`）
 
 **`ProviderRef`**：`{provider: data_provider, endpoint: string | null, fetched_at: string(datetime) | null}`。只用于展示类接口的 `sources[]`，用来注明来源；建议、信号类论断仍用 `Evidence`。
@@ -1249,6 +1252,8 @@ evidence: Evidence[]
 - 新构建日报以本人在当日报告知识截止内可见的同日合格停牌证据展示说明。日报缺数故障计数及今日页从日报派生的对应计数排除 `suspended`，保留真正缺数与停牌说明。已存档的日报不回写。日报证据口径见 [日 K 快照契约 §3](contracts/daily-snapshot-from-bars.md#3-异常行为一行一种)。
 - 离线验收覆盖停牌单日、混合历史 K、缺行与缺量额、零成交或平价、异证书与晚到记录、未知原因兼容，以及日报混合缺口计数。旧 `/meta/enums` ETag 请求返回 200 和新版本内容，当前 ETag 返回 304。
 
+**交叉引用（T-M1207-HV-CONTRACT）**：普通登录用户只读的麦蕊停采状态 `GET /ingest/status` 🔒（待实现）登记在 §7.10.2，本端点不在本节端点表中定义。
+
 ### 7.4 策略：L1 卡片、特征白名单、L2 模板与生命周期
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -1597,7 +1602,7 @@ RV-06 验收（按入口）：
 | GET/POST | `/admin/evaluation/runs` 🛡 · GET `/admin/evaluation/runs/{id}` 🛡 | 第三阶段启用（plan 第 9 节问题 26 已定），启用前返回 `404`。用户侧只通过模板版本的 `internal_check` 看到元信息（方案 A）。POST `{kind: "factor_ic"\|"event_study"\|"param_robustness"\|"daily_revalidation", target: {strategy_version_id? , feature_key?}, data_range: {from, to}, params: object}` → `202 {run_id}`；结果中 `metrics` 的每一项都是 `Stat` |
 | GET | `/admin/audit-logs` 🛡 | 审计 |
 
-**§7.9 采集停发告警补充**：`/admin/ingest/status` 仅在心跳为 `ok`、时间不在未来且主实例明确报告停发范围时，新增一条 `mairui.halted`（`critical`，排在同级 `master.*` 之前）。共享停发优先，固定文案为“麦蕊全部采集已暂停（含实时行情、分时、历史日线和例行日线）”。否则按范围显示“麦蕊历史日线采集已暂停”“麦蕊例行日线和分时采集已暂停，日线补缺和多日回补也受影响”或“麦蕊历史日线、例行日线和分时采集已暂停”。解除后的下一次心跳、旧心跳或范围无法确认时不出此告警。该告警不判断原因，不改变 `heartbeat` 或 `/health/ready`。
+**§7.9 采集停发告警补充**：`/admin/ingest/status` 仅在心跳为 `ok`、时间不在未来且主实例明确报告停发范围时，新增一条 `mairui.halted`（`critical`，排在同级 `master.*` 之前）。共享停发优先，固定文案为“麦蕊全部采集已暂停（含实时行情、分时、历史日线和例行日线）”。否则按范围显示“麦蕊历史日线采集已暂停”“麦蕊例行日线和分时采集已暂停，日线补缺和多日回补也受影响”或“麦蕊历史日线、例行日线和分时采集已暂停”。解除后的下一次心跳、旧心跳或范围无法确认时不出此告警。该告警不判断原因，不改变 `heartbeat` 及 `/health/ready` 的 `status`、`ingest` 与 HTTP 判定，拟按 §7.10.1 将停采范围投影到 ready 及别名的专用观测字段 `mairui_halt`，§7.10.2 普通读口复用同一判读。
 
 **§7.9 补采缺口只读告警**
 
@@ -1686,6 +1691,88 @@ B 段具备信号后，在同一管理页只读显示沪深缺口、北京计费
   - `error_codes[].scope`：`http`（§4 的 HTTP 错误码）或 `internal`（只在服务端内部用，如 `SIGNAL_NOT_EXPLAINABLE`）。§4.1 的 `IMPORT_*` 提示码只出现在 `import_codes`，**不**出现在 `error_codes`（v0.2 起 `IMPORT_ROW_COLUMN_MISMATCH` 等是提示码）。
   - `version` 为契约版本；ETag 由内容哈希得出。
 
+#### 7.10.1 ready 的采集停采观测（待实现）
+
+**提案契约，待实现。** 依据 #875（halt-visible.md §3，已合入 main `4c31e677`）和 #873（auto-backfill.md「可观测性与人工闸门」，已合入 main `e040a50a`）。本节 `app/` 相对 `src/backend/`，`前端/` 相对 `src/frontend/src/`。实现与测试归 [halt-visible.md §6 拆单](plans/halt-visible.md#6-拆单)的「就绪字段与契约」「普通状态读口」「首页横幅」和「监控与值守说明」。
+
+`/health/ready` 与 `/health` 仍只回答**服务就绪**。现行 `app/api/v1/health.py:ReadyResponse` 为 `extra="forbid"`，包含 `status`、`db`、`redis`、`ingest`、`checked_at`、`version` 六个必填字段。提案追加第七个必填只读字段 `mairui_halt: string`，沿用六个既有字段的判定及 HTTP 200/503 规则。现行代码无此响应字段，七字段模型与两个路由的投影**未验证**。两个路由继续走同一序列化路径，字段与取值逐一相同（同一输入与固定时钟）。HTTP 503 正文仍为健康结构，须含 `mairui_halt`，不用 §2 错误外壳。现行路径见 `app/api/v1/health.py:health_ready`、`app/api/v1/health.py:health_alias`、`app/api/v1/health.py:_ready`。
+
+**可信主心跳**（§7.9、ready/别名及普通读口共用）。Redis 可读，心跳状态为 `ok`（管理读口的 `heartbeat`、ready 的 `ingest`），原始心跳可解析为 JSON 对象且 `leader` 严格为 `true`，`ts` 不在未来。`ingest=ok` 要求未 PAUSE、心跳存在、`ts` 为整数（排除布尔值），且 `now - ts` 不超过当前配置的鲜度阈值（`app/api/v1/health.py:ingest_state`、`app/api/v1/health.py:parse_heartbeat_ts`）。`ingest_state` 允许未来 `ts`，限制未来时点和检查 `leader` 属于停采投影条件，现行管理告警已按这两项判断（`app/licences/ingest_status.py:_heartbeat`、`app/licences/ingest_status.py:_halt_alerts`）。
+
+| `mairui_halt` 固定值 | 含义与出处 |
+|---|---|
+| `all` | 可信主心跳报告共享停采，原样返回。共享范围优先。 |
+| `history` | 可信主心跳报告历史日线停采，原样返回。 |
+| `routine` | 可信主心跳报告例行日线与分时停采，原样返回。 |
+| `history_and_routine` | 可信主心跳报告历史日线、例行日线与分时停采，原样返回。 |
+| `unreported` | 可信主心跳省略该键，仅表示「本次未报告文件停采」，涵盖无文件停采、旧采集端和文件观察失败。DB 库闩仍可能生效，心跳无法证明库闩状态。禁止凭此认定恢复或无停采。 |
+| `unknown` | 无法判断。Redis 读取失败，心跳缺失、失鲜、无法解析或 `ts` 非法，`ts` 在未来、`leader` 非 `true`，`mairui_halt` 键存在但值非字符串或不在上述四个范围内，或全局 PAUSE（配置的暂停键存在，默认键名为 `ingest:paused`，见 §7.10。Redis 检查成功时 `ingest=paused`），均返回此值。 |
+
+前四值来自 `app/workers/ingest.py:_mairui_halt_scope`、`app/workers/ingest.py:heartbeat_payload`。`unreported` 与 `unknown` 来自 #875（halt-visible.md §3，已合入 main `4c31e677`），仅用于对外停采投影，禁止写回心跳。库闩证据边界见同计划 §2、§9。§3 `ingest_health` 不增值，`/meta/enums` 的键集合与版本沿用现行契约（`app/schemas/enums.py:IngestHealth`、`app/api/v1/meta.py:build_enums`）。本期不增加枚举条目，实现单如需下发须另行裁定，**未验证**。
+
+**状态矩阵。** `HTTP`、`status`、`ingest` 按现行 `app/api/v1/health.py:overall_status`、`app/api/v1/health.py:_ready`、`app/api/v1/health.py:ingest_state`、`app/api/v1/health.py:check_redis_and_ingest`。`mairui_halt` 按本节提案。
+
+| 场景 | HTTP | `status` | `ingest` | `mairui_halt` |
+|---|---|---|---|---|
+| 依赖均好，可信主心跳报告 `all` | 200 | `ok` | `ok` | `all` |
+| 依赖均好，可信主心跳报告 `history` | 200 | `ok` | `ok` | `history` |
+| 依赖均好，可信主心跳报告 `routine` | 200 | `ok` | `ok` | `routine` |
+| 依赖均好，可信主心跳报告 `history_and_routine` | 200 | `ok` | `ok` | `history_and_routine` |
+| 依赖均好，可信主心跳省略键（含旧端） | 200 | `ok` | `ok` | `unreported` |
+| 依赖均好，未 PAUSE，心跳过期、缺失或现行解析判为非法 | 200 | `degraded` | `stale` | `unknown` |
+| 依赖均好，全局 PAUSE | 200 | `degraded` | `paused` | `unknown` |
+| 依赖均好，`ingest_state` 判 `ok`，但 `ts` 在未来、`leader` 非 `true` 或范围值非法 | 200 | `ok` | `ok` | `unknown` |
+| 仅 DB 检查失败，Redis 可读 | 503 | `down` | 仍按 Redis 判定为 `ok`、`stale` 或 `paused` | 仍按同一 Redis 心跳和暂停状态判定，可取四个范围、`unreported` 或 `unknown` |
+| Redis 检查失败，包括读取心跳或暂停状态失败 | 503 | `down` | `unknown` | `unknown` |
+
+现行 `app/api/v1/health.py:_ready` 并行等待 DB 与 Redis 的检查。`app/api/v1/health.py:check_db` 将 DB 检查失败归为 `error`，该结果不短路 `app/api/v1/health.py:check_redis_and_ingest`。仅 DB 失败时仍读取 Redis 已由源码核实，503 的停采字段值归实现单验证。
+
+**公开白名单。** 匿名 ready 和别名在既有健康结构上只追加 `mairui_halt` 的六个固定值之一。普通读口成功体只允许下节列出的字段和固定文案，须递归校验白名单。两处停采投影禁止返回内部 HALT 文件名、路径或内容、STOP 标记、密钥、证书、账户信息、配额、主机、IP、时间戳、运维理由、原始心跳、闩来源、清闩凭据、授权口径及其他诊断。匿名 ready 禁止返回 `alert` 对象或文案，既有 `checked_at` 仍为服务检查时点。授权口径只引用 [halt-visible.md §1](plans/halt-visible.md#1-目标与范围)的两列表。**HALT 永不自动清除。路由修好、计时届满、进程重启或横幅消失，都不能授权一次发送。**
+
+**探针与兼容。** API `/health/live`、nginx `/health/live`、`/healthz`、Compose healthcheck、部署等待与收尾脚本均不读 ready 正文，停采不触发重启（#875，halt-visible.md §2「谁用探针」，已合入 main `4c31e677`，API 存活路由见 `app/api/v1/health.py:health_live`）。仓外监控和旧客户端是否按六字段严格校验 ready **未验证**。混合版本下客户端收到缺 `mairui_halt` 的旧正文或旧 mock 时，按 `unknown` 处理（#875，halt-visible.md §7，已合入 main `4c31e677`）。实现单须同步两个路由的 OpenAPI 200/503 模型、`前端/api/types.ts:HealthReady`、`前端/mocks/fixtures.ts:HEALTH_READY` 与 `前端/mocks/handlers.ts:routeHandlers`，更新 `tests/backend/api_app/test_health.py:READY_KEYS` 的精确字段断言及取值检查，并保留 `tests/backend/contract/test_contract_live.py:HEALTH_503_PATHS` 的 503 健康模型校验。同步与运行验收**未验证**。
+
+#### 7.10.2 普通用户采集停采状态（待实现）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/ingest/status` 🔒 | 普通用户只读采集停采状态。提案契约，待实现，现行代码无此路由。路由、响应与失败路径**未验证**。出处为 #875（halt-visible.md §3，已合入 main `4c31e677`）。 |
+
+**鉴权。** 沿用 §1.3、§4 与 `app/auth/deps.py:current_auth`。有效会话且账号为 `approved` 时，普通用户和管理员均可调用（200）。匿名、会话失效或会话对应用户不存在／已注销返回 `401 AUTH_REQUIRED`，有效会话对应账号非 `approved` 返回 `403 ACCOUNT_NOT_APPROVED`（`details` 按 §4）。GET 不触发 CSRF 校验（`app/auth/deps.py:UNSAFE_METHODS`）。本路由适用普通用户鉴权，`app/auth/deps.py:current_admin` 的 `404 NOT_FOUND` 隐藏规则适用于 `/admin/*`。
+
+**成功响应。** 仅含以下两个必填键，响应头为 `Cache-Control: no-store`（#875，halt-visible.md §3，已合入 main `4c31e677`）。
+
+| 字段 | 类型与取值 |
+|---|---|
+| `mairui_halt` | `string`，六个固定值及可信主心跳判读见 §7.10.1。 |
+| `alert` | `{key: "mairui.halted", level: "critical", message: string}` 或 `null`。四个已报告范围各返回一条固定告警，`unreported` 和 `unknown` 返回 `null`。对象的键、级别及文案沿用 `app/licences/ingest_status.py:_halt_alerts`、`app/licences/ingest_status.py:_HALT_MESSAGES`。 |
+
+| `mairui_halt` | 固定 `alert.message`（与 §7.9 完全相同，出处 `app/licences/ingest_status.py:_HALT_MESSAGES`） |
+|---|---|
+| `all` | 麦蕊全部采集已暂停（含实时行情、分时、历史日线和例行日线） |
+| `history` | 麦蕊历史日线采集已暂停 |
+| `routine` | 麦蕊例行日线和分时采集已暂停，日线补缺和多日回补也受影响 |
+| `history_and_routine` | 麦蕊历史日线、例行日线和分时采集已暂停 |
+
+鉴权成功后，仅观测读取失败（如 Redis 心跳不可读）返回 200、`mairui_halt: "unknown"`、`alert: null`。鉴权依赖自身故障仍走原鉴权失败路径，禁止降级成 200（#875，halt-visible.md §3，已合入 main `4c31e677`）。并发或重复 GET 均零入队、零外呼、零业务写库，观测部分只读 Redis 心跳与暂停键；每次成功取到会话都续期空闲 TTL，上限为绝对期限的剩余时间。会话吊销沿用现行鉴权（`app/auth/deps.py:current_auth`、`app/auth/sessions.py:SessionStore.get`）。
+
+**首页消费。** 8080 `/` 跳转 `/today` 与直接访问 `/today` 均由 AppShell 在登录后读取本端点。停采提示以可访问的状态提示原样显示服务端文案，与 `GET /me` 的 `data_licence_status` 驱动的证书横幅并列，两者可同时展示。`/me`、`/today` 的响应和首页既有数据日期沿用现行口径。`unreported` 撤去停采提示。`unknown`、接口缺失或读取失败时固定显示「采集状态暂无法确认」（#875，halt-visible.md §3、§7，已合入 main `4c31e677`，前端文案由前端单落地，**未验证**）。两种观测值均不得显示「已恢复」。页面在前台刷新，切回窗口立即重取，切换账号或退出丢弃旧结果。页面不得访问 `/admin/*`，不得提供清闩、恢复或重试采集按钮。现行路由、外壳与证书横幅见 `前端/app/routes.tsx:routes`、`前端/components/AppShell.tsx:Shell`、`前端/api/queries.ts:useMe`、`前端/components/LicenceBanner.tsx:LicenceBanner`。现行前端无此停采提示，待实现。轮询频率、两入口接入及混合版本回退行为**未验证**。
+
+**与管理端联动。** `GET /admin/ingest/status` 与普通读口共用 §7.10.1 的可信主心跳判读及四条固定文案。管理端保留现行鉴权、`heartbeat` 与 §7.9 的 `mairui.halted` 规则，管理响应不增 `mairui_halt`（`app/auth/deps.py:current_admin`、`app/api/v1/admin.py:get_ingest_status`、`app/licences/ingest_status.py:_halt_alerts`）。§7.9「补采缺口只读告警」（#873 auto-backfill.md「可观测性与人工闸门」，已合入 main `e040a50a`）的 A2 八个告警键、`daily_bars_gapfill` 与其和 `mairui.halted` 的并存规则均归 §7.9 管理读口。本节不增第九键，A2 开关开启或关闭均不影响普通读口（#875，halt-visible.md §8，已合入 main `4c31e677`）。A2 与新增读口的联动**未验证**。
+
+#### 7.10.3 逐入口验收（L-042/043）
+
+以下为实现单待验项目，依据 #875（halt-visible.md §3、§6–§8，已合入 main `4c31e677`），运行结果均**未验证**。读侧回退先撤对应监控、横幅与轮询，再撤对应读口扩展，按同计划 §7 复验匿名 ready、别名、普通首页和管理员 GET。
+
+| 受影响入口 | 验收要点 |
+|---|---|
+| `/health/ready` | 匿名用虚构心跳和固定时钟覆盖鲜度恰达阈值和刚超过阈值，按 §7.10.1 矩阵逐项比对 HTTP、`status`、`ingest` 与 `mairui_halt`。200/503 均通过七字段健康模型校验，正文无告警或原始诊断。 |
+| `/health` | 固定时钟分别请求别名和 ready，核对正常、单域停采、PAUSE 和依赖失败时的响应码及逐字段一致性，`checked_at` 为 `+08:00` 秒精度。 |
+| `GET /ingest/status`（新） | 普通 approved 用户和管理员均 200，匿名及失效会话 401，账号非 approved 403。四域各一条定文案，其余 `alert=null`。核对 `no-store`、递归白名单、观测失败的 200/unknown 与原鉴权失败路径，并发与重复 GET 无入队、外呼或业务写库增量。 |
+| 8080 `/` → `/today`、直接 `/today` | 普通用户持 active 证书时逐域可见，和证书告警并存时均可读。切回窗口重取，换账号或退出丢弃旧结果。`unreported` 撤提示，`unknown`、接口缺失或读取失败均显示「采集状态暂无法确认」，两者均无恢复文案。核对首页原数据日期、无管理 GET 与恢复按钮。 |
+| `GET /admin/ingest/status`、`/admin/ingest` 页面 | 匿名或普通用户 GET 为 404，页面显示 404。管理员逐域得到与普通读口同文案的一条 `critical`，排在同级 `master.*` 前。PAUSE、心跳过期、非法范围或解除后下一可信心跳未报告范围时均无此键。`heartbeat` 及 A2 联动按 §7.9 和同计划 §8 回归。 |
+| API `/health/live`、nginx `/health/live` | API live 恒 200 且不查依赖。nginx live 转发该结果，上游停止时转发失败。仅设 HALT 时 API 和 nginx 原探针仍通过。 |
+| `/healthz`、部署等待与收尾 | 网关存活时 `/healthz` 自答 200。仅设 HALT 时 Compose 探针、部署 healthy 等待及 live 冒烟照常通过，无停采导致的重启。监控按 ready 正文区分停采、状态无法确认与依赖故障。 |
+
 ---
 
 ### 7.11 Phase 2 后续最小补充（T-A24；status: draft）
@@ -1770,6 +1857,15 @@ B 段具备信号后，在同一管理页只读显示沪深缺口、北京计费
 - RC3 沿用 F25，不用卡片的 F50 代替；F25 null → “大盘环境未知”、partial、无 RC3 门控。RC2/RC4 缺分母/归属时额度未知（quantity_cap=null），不是无限额度或零额度；不得因此消除其他可执行性原因。未分类不触发 RC4。RC1–RC4 阈值、取整及 buy/add 门控仍按 plan §2.5.6/T-A15/T-R21，绝不改动作或阻止 sell/reduce。
 - 当前评价不能回写历史建议；建议仍读取生成时的风控标记与 gap。实际风控事件由业务作业幂等写入，复用 §7.5 的 RiskEvent，不增加第二套事件状态机。
 - **T-A33（R4）**：`RiskEvaluation` 的 `DataStatusBlock.data_as_of` 取参与判定各输入时点中**最早**的非空值，全空为 null（同 T-A29 日报口径，不取最新、不取 evaluated_at）。
+
+**风控估值截点及后续事项**（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足）
+
+| 事项 | 目标口径 |
+| --- | --- |
+| 评估截点 | 即时风控、建议风险项（含候选信号归档）、计划草稿和日报估值的同一请求或作业只冻结一次带时区的 `evaluated_at`，全程沿用为 `as_of`。其中本人日线收盘按 [T-A232 §2.1](contracts/T-A232-quote-semantics.md#21-市场收盘与日线终值) 先筛后选，市场证据须证明实际使用的版本在截点可用，缺少必要输入按既有 `unknown` 与 gap 规则处理。 |
+| 许可（编排者 12-07 19:13 裁定） | 即时风控按评估时点本人当前有效的许可判断；历史回放暂不要求证明当时持有许可，仍按本人现行有效许可筛选，结果须注明「许可按现行」。 |
+| 单 G（编排者 12-07 19:13 裁定） | 交易日 17:30 日终作业迟跑时，成员集合与日报估值均以该交易日北京时间 17:30 冻结。待实施，B–E 合入后派单。就绪批次是否一并冻结，编排者 19:13 裁定未提及，未验证。 |
+| 单 F（编排者 12-07 19:13 裁定） | 待办，B 合入后对存量建议和草稿只读盘点，分别统计存在晚到、未定稿或异许可候选行的产物数，确实选中此类行的产物数，以及反事实重评会改变门禁的产物数。三个计数齐备后由编排者决定标注还是重算，改动存量产物前须报编排者。 |
 
 **RV-04 RC6 未接通检查**：`feedback.plans._assess` 对不在 `SUPPORTED={"opposite_side","qty_over_plan"}` 的检查产出 gap key 前缀 `plan_check_not_connected:`。当前稳定的三个 key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`（见 `src/backend/app/feedback/plans.py` 的 `_assess`）。RC6 启用时，已知触发优先于缺口，`RiskEvaluation.controls[RC6].state` 为 `triggered`，保留触发 flag 与所有已有 gap，包括上述三项。无已知触发且有缺口时为 `unknown`。两种情形均不得写成 `ok` 或 `disabled`。RC6 触发仅产生提示性 `WARNING`，`gated_actions=[]`，不阻断候选、不改变候选动作（见 `plans.py` 的 `_assess`）。状态优先级见 `src/backend/app/risk/evaluation.py`，主线自检 `src/backend/selfchecks/test_p2n08_plans.py::test_existing_evaluation_adapter_bindings_disabled_and_partial_not_ok` 断言 `triggered` 与三个 gap 共存且 `gated_actions=[]`。只复用既有 gap_reason（如 `no_source`）与错误码，不新增枚举或 HTTP 错误码。
 
@@ -2007,12 +2103,12 @@ RV-05 验收（按入口）：
      - **HALT 也写失败**：写一行固定文案（`ingest 致命：证书状态与停机标志均无法持久化`，不含路径、证书、异常原文）到 stderr，随即 `os._exit(74)`（sysexits `EX_IOERR`）。不用 `sys.exit`/异常，因为 transport 外层有 `except BaseException`（L-c），异常可能被吞。退出码约定核对（41e517a）：`78`（EX_CONFIG）已用于启动拒绝（`MAIRUI_LICENCE`/`APP_MASTER_KEY`/Settings/engine 不可用，`workers/ingest.py:40`），`74` 未被占用，专用于「运行中安全状态无法持久化」，与启动拒绝区分。
      - 配套启动检查：`bootstrap_ingest_core` 在 engine 探测之后，对停机标志目录做一次可写探测（O_EXCL 创建 `.probe-<pid>` 再删除，不触碰任何 HALT 文件），不可写 → 退出码 78 拒绝启动。因此「HALT 不可写」的容器在 `restart: unless-stopped` 下只会反复 78，不会外呼。
      - 残余（R18）：库写入失败与 HALT 写入失败同时发生、且重启时两者都已恢复，库仍为 active、HALT 不存在 → 重启后最多再发 1 次外呼（上游会再回 102，此时按正常路径落库）。
-     - 解除：沿用 `deploy/runbooks/ingest-halt.md`「解除停机标志（必须由用户本人确认）」——先人工核对库内证书状态（并按需由管理员或用户本人重新添加/启用证书），经用户本人确认后再删 HALT；egress、core、重启都不自动清除。
+     - 解除：沿用 `deploy/runbooks/ingest-halt.md`「解除停机标志（必须由用户本人确认）」——先人工核对库内证书状态（并按需由管理员或用户本人重新添加/启用证书），按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批后再删 HALT；egress、core、重启都不自动清除。
    - 证书一旦变为 `INVALID`，或本会话已收到 102 并完成落库：以后每一次 `mairui_get` 都必须拒绝 `licence_unavailable`，transport 0 次。**解除**：必须由管理员或用户本人重新添加 / 启用证书；不得因重启、user_reset、换同值证书、或内存 rehydrate 自动恢复。
    - 库行不存在、已删除或非 active → `licence_unavailable`。
    ⑤ `core.submit` 加 `core.next_call`，返回 None 或不是本次 Call 时 `core_denied`，并丢弃本次排队项；⑥ 再判一次 STOP/HALT；⑦ 在 `_egress_window(lease)` 内调 transport（超时 20s，不重试、不跟随跳转；窗口只包这一步，①b）；⑧ 若为 102 → 先按上款落库为 `INVALID` 再拒绝后续（写库失败按 M-c：同时写 HALT，HALT 也失败则退出码 74）；若为限流（`limited()` 或 classify 结果为 IP_LIMITED），先写 HALT 文件；⑨ `core.complete(d, signal, now)`，IP_LIMITED 时写 `ops.data_licence_events`。
 5. **调用方义务**：调用时不得有未提交的事务；在 `upstream_halted` 检查（`eligible`）之后调用；限流时由调用方把 `upstream_halted` 写入 master_runs；TEMP 的创建和清理（R13）仍由调用方在 lease 内完成；不得自行构造 `EgressLease`，不得在 egress 外持有或转发 `_https_get` / `HOST`；不得把 lease 交给其他线程使用（T-A91）；生产代码不得向 `mairui_get` 传 `transport=`（S5）。
-6. **优先级**：HALT 文件和库内 `upstream_halted` 高于 IngestCore 的任何状态。egress 和 core 都不清除这两者，user_reset、换证书、重启也不行。库内证书终态（`INVALID` 等）同样不被 upsert/rehydrate/重启自动清除。M-c 写入的 HALT（`licence_status_persist_failed`）与限流 HALT 同级，同样只能按 runbook 由用户本人确认后解除。netguard 拒绝（①b）不写 HALT、不改证书状态，只让本次外呼失败。
+6. **优先级**：HALT 文件和库内 `upstream_halted` 高于 IngestCore 的任何状态。egress 和 core 都不清除这两者，user_reset、换证书、重启也不行。库内证书终态（`INVALID` 等）同样不被 upsert/rehydrate/重启自动清除。M-c 写入的 HALT（`licence_status_persist_failed`）与限流 HALT 同级，同样只能按 runbook 由 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批后解除。netguard 拒绝（①b）不写 HALT、不改证书状态，只让本次外呼失败。
 7. **ingest 启动（L-1/L-2）**：`engine_for(url, profile="ingest")` 使用 NullPool，并设 `connect_timeout=2`（T-A91 由 3 改 2，配合④的 3s 准入上限；libpq 最小有效值 2）、keepalives、`tcp_user_timeout=5000`、`statement_timeout=5000`、`lock_timeout=2000`（后两者是 tick/批处理兜底，准入路径按④用 `SET LOCAL` 覆盖）。`main()` 第一行先 `netguard.install()`（①b）。拿不到 DATABASE_URL、URL 格式错、Settings 校验失败、连接探测失败、停机标志目录不可写（④ M-c）都以退出码 78 拒绝启动，stderr 只有固定文案加异常类型名，不出现 traceback 和口令。
 
 ## 8. SSE `GET /stream` 🔒

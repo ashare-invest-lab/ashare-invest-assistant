@@ -166,7 +166,7 @@ T-B59 定向补证 7 次（见 §2.4）**不在** T-A19 128 次表内，不要�
 
 - 生产/续跑请求必须经 `src/backend/app/ingest/egress.py` 的 `mairui_get`（:448 起），并持有 `single_egress` 租约（:200–204）。契约顺序见 `docs/api-contract.md` 约 :1409：STOP/HALT → 租约 → 准入 → 再判 STOP/HALT → 窗口内 transport（不重试、不跟随跳转）→ 限流则写 HALT。
 - 运行时 netguard（`src/backend/app/ingest/netguard.py`）拦截窗口外的麦蕊 DNS/连接；阻止事件打到 logger `app.ingest.netguard`，这不是额度账本。
-- **STOP / HTTP 103 / HTTP 429 / 业务码 103 或 429**：立即停止，不重试、不改头、不换域、不换代理。写出 `halted` 与熔断原因。egress 在限流时写 HALT 文件（`HALT_LIMIT`，:54、:519–520）。**解除 HALT 或恢复出网必须用户本人确认**（`wrapup-deploy.md` :105、:201），编排者不能代为确认。
+- **STOP / HTTP 103 / HTTP 429 / 业务码 103 或 429**：立即停止，不重试、不改头、不换域、不换代理。写出 `halted` 与熔断原因。egress 在限流时写 HALT 文件（`HALT_LIMIT`，:54、:519–520）。**解除 HALT 或恢复出网必须用户本人确认**（`wrapup-deploy.md` :105、:201），编排者不能代为确认。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 - T-B86-F21-D 那 5 次是在**共享电脑默认通道**发出，报告写明未切到本出口。它们已计入文件账本，但**不会**出现在用户 Windows 实例的 `ops.data_licence_events` 里。不要在 Windows 上重放这 5 个 id；也不要把「审计里没有这 5 条」当成没调用过。
 
 ### 3.4 计数以出口审计为准
