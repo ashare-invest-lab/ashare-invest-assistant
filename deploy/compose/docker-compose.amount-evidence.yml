@@ -1,11 +1,21 @@
-# TB-25：amount-evidence 覆盖层入库。
-# 来源：仓库外 /mnt/f/workspace/team/reports/.../release-after-bj/amount-evidence-env.compose.yml
-# （旧手工层，PR 合入并同步 8080 后再停用）。
-# 作用：给 api/worker 挂只读的日线成交额单位证据文件 /run/aia-daily-amount-unit.json。
-# 宿主机源文件仍在仓库外（本机证据文件），不随仓库分发；本文件不含口令、密钥或证书值。
+# TB-25：amount-evidence 覆盖层入库（可选层，默认不附加）。
+# 作用：给 api/worker 挂只读的日线成交额单位证据文件，容器内路径 /run/aia-daily-amount-unit.json。
+# 开关：compose.sh 仅在变量 AIA_DAILY_AMOUNT_UNIT_FILE 已设时才 -f 附加本文件（shell 或 deploy/env/.env）；
+#   变量值 = 宿主机上证据文件的绝对路径，由部署机自己设，不入库任何真实路径或私有数据。
+# 来源：仓库外旧手工层（amount-evidence-env.compose.yml）的服务集 api/worker、变量名 DAILY_AMOUNT_UNIT_EVIDENCE、
+#   目标路径 /run/aia-daily-amount-unit.json、read_only 均来自 TB-25 原 PR 的文件注释；手工层原文不在 box 上，
+#   逐项等价 = 未验证（见 reports/T-901-FIX-运维.md B3/B7）。
+# 本文件不含口令、密钥或证书值，也不设置任何麦蕊模式或行情源开关（这类开关只由 AIA_PROFILE 与 deploy/env/.env 决定）。
+# 每个服务沿用基础文件的日志轮转（CI check_compose_logging 要求各 compose 文件锚点一致）。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 x-daily-amount-unit: &daily-amount-unit
   type: bind
-  source: /mnt/f/workspace/team/reports/DESKTOP-REPORT108-1202/chief/formal-fullmarket-1204/desk/site-state-1204/report-money-inputs/daily-amount-unit.local.json
+  source: ${AIA_DAILY_AMOUNT_UNIT_FILE:?只有 compose.sh 在设置了 AIA_DAILY_AMOUNT_UNIT_FILE 时才会附加本文件}
   target: /run/aia-daily-amount-unit.json
   read_only: true
   bind:
@@ -13,11 +23,13 @@ x-daily-amount-unit: &daily-amount-unit
 
 services:
   api:
+    logging: *default-logging
     environment:
       DAILY_AMOUNT_UNIT_EVIDENCE: /run/aia-daily-amount-unit.json
     volumes:
       - *daily-amount-unit
   worker:
+    logging: *default-logging
     environment:
       DAILY_AMOUNT_UNIT_EVIDENCE: /run/aia-daily-amount-unit.json
     volumes:

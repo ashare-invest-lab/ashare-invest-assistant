@@ -14,6 +14,7 @@ from conftest import CI_DIR, REPO, write
 
 PLAN_YAML = ("schema_version: 1\nmax_file_bytes: 5242880\nmax_files_per_upload: 5\nmax_request_bytes: 27262976\n"
              "max_rows_per_file: 50000\nallowed_extensions: [\".txt\", \".csv\"]\nraw_file_retention_days: 365\n")
+AMOUNT_OVERLAY = "deploy/compose/docker-compose.amount-evidence.yml"
 
 
 @pytest.fixture
@@ -290,6 +291,33 @@ def test_override_files_checked(gw_repo: Path, name: str, body: str, needles: tu
     errs = cgl.check_dynamic_upstream(gw_repo)
     for n in needles:
         assert any(n in e and name in e for e in errs), (n, errs)
+
+
+def test_registered_amount_overlay_is_allowed(gw_repo: Path) -> None:
+    shutil.copyfile(REPO / AMOUNT_OVERLAY, gw_repo / AMOUNT_OVERLAY)
+    assert cgl.check_dynamic_upstream(gw_repo) == []
+
+
+@pytest.mark.parametrize(
+    "field,body",
+    [
+        ("dns", "    dns: [192.0.2.53]\n"),
+        ("healthcheck", '    healthcheck:\n      test: ["CMD", "true"]\n'),
+    ],
+)
+def test_registered_amount_overlay_cannot_override_nginx(gw_repo: Path, field: str, body: str) -> None:
+    write(gw_repo, AMOUNT_OVERLAY, f"services:\n  nginx:\n{body}")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    assert any(f"{AMOUNT_OVERLAY}: 叠加文件不得覆盖 nginx {field}" in error for error in errors), errors
+    assert not any("只允许" in error for error in errors), errors
+
+
+def test_unregistered_overlay_rejected_alongside_registered_overlay(gw_repo: Path) -> None:
+    shutil.copyfile(REPO / AMOUNT_OVERLAY, gw_repo / AMOUNT_OVERLAY)
+    extra = "deploy/compose/docker-compose.extra.yml"
+    write(gw_repo, extra, "services: {}\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    assert any(error.startswith(f"{extra}: ") and "只允许" in error for error in errors), errors
 
 
 def test_non_compose_files_in_compose_dir_ignored(gw_repo: Path) -> None:

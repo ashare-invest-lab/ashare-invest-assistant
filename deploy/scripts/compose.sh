@@ -6,7 +6,7 @@
 # AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（只用基础文件；生产/live 要求 SESSION_COOKIE_SECURE=true）
 #   deploy/scripts/compose.sh --resolve   # 只打印解析出的 项目名 / 卷前缀 / 后端镜像 / 密钥目录 及来源，不调用 docker
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
-#   deploy/scripts/compose.sh --print-overlay-files ...  # 只读自检：打印按服务选中的 base/dev 与覆盖层，不调用 docker
+#   deploy/scripts/compose.sh --print-overlay-files      # 只读自检：打印会附加的 base/dev 与覆盖层，不调用 docker；真实合成结果以 `compose.sh config` 为准
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
@@ -167,60 +167,29 @@ if [ "${1-}" = "--get" ]; then
   exit 0
 fi
 
-# TB-25：仓库内覆盖层按目标服务自动附加（旧的手工 -f 外部文件由 PR 合入并同步后停用）。
-D1_OVERRIDE="$ROOT/deploy/compose/docker-compose.d1-override.yml"
+# TB-25（#901-FIX）：仓库内可选覆盖层。只有一份：amount-evidence（api/worker 挂日线成交额单位证据文件）。
+# 开关 = 变量 AIA_DAILY_AMOUNT_UNIT_FILE（shell 或 deploy/env/.env 里设，宿主机上证据文件的绝对路径）：
+#   未设 → 不附加（dev 回放 / CI / 新机器默认）；已设 → 对所有子命令一律附加，不按子命令或服务名挑选，
+#   这样 `config`/`ps`/`up` 看到的层集合恒一致（不依赖对 docker 选项的解析）。
+# 麦蕊模式不在任何覆盖层里写死：只由 AIA_PROFILE（dev 叠加回放层）或 deploy/env/.env 的 MAIRUI_MODE 一处决定。
+# 与 dev 层、live 档的关系：覆盖层不改 depends_on（x-app-depends 仍含 db-roles）。
 AMOUNT_OVERRIDE="$ROOT/deploy/compose/docker-compose.amount-evidence.yml"
 
-overlay_files_for() {
-  local -a args=("$@") services=() out=()
-  local i=0 a sub="" skip=0 skip2=0
-  while [ "$i" -lt "${#args[@]}" ]; do
-    a="${args[$i]}"
-    if [ "$skip" = 1 ]; then skip=0; i=$((i+1)); continue; fi
-    case "$a" in
-      -f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--progress|--parallel) skip=1 ;;
-      -*) ;;
-      *) sub="$a"; i=$((i+1)); break ;;
-    esac
-    i=$((i+1))
-  done
-  local -a rest=("${args[@]:$i}")
-  if [ "$sub" = "run" ] || [ "$sub" = "exec" ]; then
-    for a in "${rest[@]}"; do
-      if [ "$skip2" = 1 ]; then skip2=0; continue; fi
-      case "$a" in
-        -e|--env|--env-file|-u|--user|-w|--workdir|-v|--volume|-p|--publish|--name|--entrypoint|--label|--network|--cap-add|--cap-drop|--device|--dns|--add-host|--ulimit|--sysctl|--tmpfs|--mount|--platform|--pull|--index) skip2=1 ;;
-        -*) ;;
-        *) services+=("$a"); break ;;
-      esac
-    done
-  else
-    for a in "${rest[@]}"; do
-      if [ "$skip2" = 1 ]; then skip2=0; continue; fi
-      case "$a" in
-        --wait-timeout|--scale|--pull|--attach|--no-attach|--exit-code-from|--timeout|--interval|--tail|--since|--until) skip2=1 ;;
-        -*) ;;
-        *) services+=("$a") ;;
-      esac
-    done
-    if [ "${#services[@]}" = 0 ]; then
-      printf '%s\n' "$D1_OVERRIDE" "$AMOUNT_OVERRIDE"
-      return 0
-    fi
-  fi
-  local api=0 worker=0 ingest=0
-  for a in "${services[@]}"; do
-    case "$a" in
-      api) api=1 ;;
-      worker) worker=1 ;;
-      ingest) ingest=1 ;;
-    esac
-  done
-  if [ "$api" = 1 ] || [ "$ingest" = 1 ]; then out+=("$D1_OVERRIDE"); fi
-  if [ "$api" = 1 ] || [ "$worker" = 1 ]; then out+=("$AMOUNT_OVERRIDE"); fi
-  [ "${#out[@]}" -gt 0 ] && printf '%s\n' "${out[@]}"
-  return 0
+# 解析覆盖层开关，结果写入数组 OVERLAY_ARGS（`-f 路径` 对，必须放在 base/dev 之后、子命令之前）。
+# 开关已开但路径不是绝对路径、证据文件或覆盖层文件缺失 → 报错退出，不静默丢层。
+OVERLAY_ARGS=()
+resolve_overlays() {
+  OVERLAY_ARGS=()
+  local unit_file="${AIA_DAILY_AMOUNT_UNIT_FILE-}"
+  [ -n "$unit_file" ] || unit_file="$(env_get AIA_DAILY_AMOUNT_UNIT_FILE)"
+  [ -n "$unit_file" ] || return 0
+  case "$unit_file" in /*) ;; *) echo "AIA_DAILY_AMOUNT_UNIT_FILE=$unit_file 必须是绝对路径" >&2; exit 2 ;; esac
+  [ -f "$unit_file" ] || { echo "AIA_DAILY_AMOUNT_UNIT_FILE 指向的文件不存在：$unit_file" >&2; exit 2; }
+  [ -f "$AMOUNT_OVERRIDE" ] || { echo "缺少覆盖层文件：$AMOUNT_OVERRIDE" >&2; exit 2; }
+  OVERLAY_ARGS=(-f "$AMOUNT_OVERRIDE")
 }
+# 在任何 docker 调用之前先解析并校验开关（开关配错 → 退出码 2，不碰 docker）；--existing-only 不附加覆盖层。
+if [ "$existing" = 0 ]; then resolve_overlays; fi
 
 # 只读自检：打印本次会附加的 base/dev 与覆盖层文件，不调用 docker。
 if [ "${1-}" = "--print-overlay-files" ]; then
@@ -231,9 +200,8 @@ if [ "${1-}" = "--print-overlay-files" ]; then
     live) ;;
     *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
   esac
-  mapfile -t _ov < <(overlay_files_for "$@")
   printf 'FILES=%s\n' "${base_files[*]}"
-  printf 'OVERLAYS=%s\n' "${_ov[*]}"
+  printf 'OVERLAYS=%s\n' "${OVERLAY_ARGS[1]-}"
   exit 0
 fi
 
@@ -441,5 +409,5 @@ case "$PROFILE" in
 esac
 
 if [[ "$existing" = 1 ]]; then check_age; fi
-mapfile -t OVERLAY_FILES < <(overlay_files_for "$@")
-exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "${OVERLAY_FILES[@]}" "$@"
+# 覆盖层（OVERLAY_ARGS，-f 对）追加在 base/dev 之后；--existing-only 时为空（只用调用方给的 -f 原叠加文件）。
+exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "${OVERLAY_ARGS[@]}" "$@"

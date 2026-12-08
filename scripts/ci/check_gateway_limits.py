@@ -135,6 +135,8 @@ LIMITS_PROD = "deploy/nginx/limits.conf"
 LIMITS_DEV = "deploy/nginx/limits.dev.conf"
 COMPOSE_BASE = "deploy/compose/docker-compose.yml"
 COMPOSE_DEV = "deploy/compose/docker-compose.dev.yml"
+# 登记在册的可选覆盖层（只由 compose.sh 显式 -f 附加，不会被 docker compose 自动加载；仍按「叠加文件」规则检查 nginx）。
+COMPOSE_OVERLAYS = ("deploy/compose/docker-compose.amount-evidence.yml",)
 LIMITS_TARGET = "/etc/nginx/aia-limits.conf"
 ZONES = ("aia_api", "aia_auth", "aia_import", "aia_search")
 ZONE_KEY = {"aia_api": "$binary_remote_addr", "aia_auth": "$binary_remote_addr", "aia_import": "$aia_import_key",
@@ -310,7 +312,7 @@ def extra_compose_files(repo: Path) -> list[str]:
     d = repo / COMPOSE_DIR
     if not d.is_dir():
         return []
-    known = {Path(COMPOSE_BASE).name, Path(COMPOSE_DEV).name}
+    known = {Path(COMPOSE_BASE).name, Path(COMPOSE_DEV).name, *(Path(o).name for o in COMPOSE_OVERLAYS)}
     return sorted(f"{COMPOSE_DIR}/{f.name}" for f in d.iterdir()
                   if f.is_file() and f.suffix in (".yml", ".yaml") and f.name not in known)
 
@@ -359,9 +361,11 @@ def check_dynamic_upstream(repo: Path) -> list[str]:
 
     extras = extra_compose_files(repo)
     for rel in extras:
-        errors.append(f"{rel}: {COMPOSE_DIR} 下只允许 {Path(COMPOSE_BASE).name} 和 {Path(COMPOSE_DEV).name}"
+        errors.append(f"{rel}: {COMPOSE_DIR} 下只允许 {Path(COMPOSE_BASE).name}、{Path(COMPOSE_DEV).name} 和登记的覆盖层"
+                      f"（{', '.join(Path(o).name for o in COMPOSE_OVERLAYS)}）"
                       f"（在该目录直接跑 docker compose 会自动加载 docker-compose.override.yml 等文件，绕过 compose.sh）")
-    for rel in (COMPOSE_BASE, COMPOSE_DEV, *extras):
+    present = [o for o in COMPOSE_OVERLAYS if (repo / o).is_file()]  # 覆盖层可选，缺失不算错
+    for rel in (COMPOSE_BASE, COMPOSE_DEV, *present, *extras):
         cf = repo / rel
         if not cf.is_file():
             errors.append(f"{rel} 不存在")
