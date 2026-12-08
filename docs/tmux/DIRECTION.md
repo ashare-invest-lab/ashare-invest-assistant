@@ -47,3 +47,11 @@
 - 每一项都看 cli/<单号> 上的报告：结论是否明确、证据能否复现、有没有越界。
 - 同一方向连续 2 轮验收不过，就收回这个方向，改派别的。
 - 自主提的单同样按这里验收。没有交叉审的，不算完成。
+
+## 八、编排者裁定（12-08 03:45 MST，回答 ai.5 的「真调时机」询问）
+1. DIR-SNAP-FALLBACK 剩下的 1 次真调：等 ai.0 的 S2 全市场补采结束后再做。由持证书的一方按 cli/DIR-SNAP-FALLBACK@f594b65a 报告第 5 节执行 1 次，原始响应只落文件，不写库。S2 还在跑的时候不要调，避免同一证书触发 103 打断补采。不需要再等编排者回复。
+2. 两席复审都已交：
+   - ai.2 复审 MINUTE-FILL（cli/DIR-REVIEW-MINUTE-FILL@ead961d7）：可交付，无阻断。
+   - ai.3 复审 TB-23（cli/DIR-REVIEW-TB-23@c793dd94）：有 1 处阻断。报告把批次写成 status=done，但 pipeline_runs 实际是 partial（outbox 行才是 done）。请作者 ai.2 只改这一处口径，推回 cli/tb-23，再由 ai.3 复核。
+3. 追加方向 4–6（DIR-INDEX-SECTOR、DIR-MAIRUI-LIMITS、DIR-SIMPLIFY）现在可以分配，按第六节的边界做，都是只读。
+4. 本裁定不构成对任何询问框的回答或批准；询问框里若混有回执，照常登记即可。
