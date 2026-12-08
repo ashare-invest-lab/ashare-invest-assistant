@@ -923,3 +923,107 @@ def test_generic_fetch_preserves_parsed_response_evidence(world, outside_row, ex
             {"code": CODES[0], "trade_date": str(DAY), "missing_reason": expected},
         ]
     assert calls == [(CODES[0],)]
+
+
+def test_production_providers_are_readable_and_fail_closed(world):
+    from types import SimpleNamespace
+
+    from app.ingest.daily_bars_gapfill import DailyGap
+    from app.ingest.daily_bars_gapfill_production import (
+        build_gapfill_inputs,
+        quota_evidence,
+        requested_codes,
+        scan_n1,
+        startup_self_check,
+    )
+
+    w = world
+    with w.engine.begin() as conn:
+        conn.execute(update(users).where(users.c.id == OWNER).values(
+            created_at=w.stamp - dt.timedelta(days=1), reviewed_at=None))
+    with w.engine.connect() as conn:
+        observations = list(scan_n1(conn, w.stamp) or [])
+        assert observations
+        assert {obs.cell.owner for obs in observations} == {OWNER}
+        assert requested_codes(conn, OWNER, DAY) == set()
+        evidence = quota_evidence(conn, DailyGap(OWNER, DAY, CODES[0], LICENCE), w.stamp)
+        assert evidence is not None and evidence.rule == "rate_only"
+        assert evidence.daily_history_allowed is True
+    settings = SimpleNamespace(
+        daily_bars_gapfill_enabled=False,
+        daily_bars_source="mairui",
+        ingest_paused_key=w.key,
+    )
+    assert build_gapfill_inputs(settings=settings, redis_client=w.client) is None
+    assert startup_self_check(settings) is None
+    settings.daily_bars_gapfill_enabled = True
+    inputs = build_gapfill_inputs(settings=settings, redis_client=w.client)
+    assert inputs is not None and callable(inputs.scan) and callable(inputs.quota)
+    assert startup_self_check(settings) is None
+    settings.daily_bars_source = "off"
+    assert startup_self_check(settings) == "daily_bars_gapfill_source_invalid"
+
+
+def test_gapfill_scan_unknown_sends_zero(world):
+    from dataclasses import replace
+
+    from app.ingest.daily_bars_gapfill import enqueue_gaps
+
+    w = world
+    inputs = replace(sources(w), scan=lambda conn, now: None)
+    result = enqueue_gaps(
+        w.engine, inputs, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
+        stop=w.root / "STOP", halt=w.root / "listed-halt",
+    )
+    assert result.enqueued == 0 and counts(w) == [0, 0] and w.calls == []
+
+
+def test_gapfill_quota_unknown_sends_zero(world):
+    from dataclasses import replace
+
+    from app.ingest.daily_bars_gapfill import enqueue_gaps
+
+    w = world
+    inputs = replace(sources(w), quota=lambda conn, cell, now: None)
+    result = enqueue_gaps(
+        w.engine, inputs, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
+        stop=w.root / "STOP", halt=w.root / "listed-halt",
+    )
+    assert result.enqueued == 0 and counts(w) == [0, 0] and w.calls == []
+
+
+def test_resume_skips_auto_gapfill_successor(world):
+    w = world
+    seed_pending(w)
+    with w.engine.begin() as conn:
+        conn.execute(update(outbox).values(status="failed", error_code="daily_bars_resume_pending"))
+    before = counts(w)
+    assert consumer._resume(
+        w.engine, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
+        stop=w.root / "STOP", halt=w.root / "listed-halt",
+    ) is False
+    assert counts(w) == before and w.calls == []
+
+
+def test_production_requested_includes_manual_outbox_scope(world):
+    from app.ingest.daily_bars_gapfill_production import requested_codes
+
+    w = world
+    with w.engine.begin() as conn:
+        assert enqueue(
+            conn, trade_date=DAY, user_id=OWNER, window_trading_days=1,
+            batch_kind="backfill", codes=[CODES[0]], now=NOW,
+            grant_reader=lambda _: w.grant,
+        ) == 1
+    with w.engine.connect() as conn:
+        assert requested_codes(conn, OWNER, DAY) == {CODES[0]}
+
+
+def test_production_requested_unknown_se1_fails_closed(world, tmp_path, monkeypatch):
+    import app.ingest.daily_bars_gapfill_production as production
+
+    w = world
+    monkeypatch.setattr(production, "SE1_RECEIPT_DIR", tmp_path)
+    (tmp_path / "sent").write_bytes(b"attempt reserved\n")
+    with w.engine.connect() as conn:
+        assert production.requested_codes(conn, OWNER, DAY) is None

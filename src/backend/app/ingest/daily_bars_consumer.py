@@ -1228,7 +1228,13 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                if "multiday" in item["stats"] or _needs_recovery_reapproval(item):
+                # Auto-gapfill cells are owned by the consumer's business-cell poll,
+                # never by the legacy RESUME_PENDING successor path.
+                if (
+                    "multiday" in item["stats"]
+                    or item["stats"].get("auto_gapfill") is True
+                    or _needs_recovery_reapproval(item)
+                ):
                     continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(

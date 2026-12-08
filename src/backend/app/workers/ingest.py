@@ -294,15 +294,27 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
 
         def run_daily_bars(engine: Engine) -> None:
             if getattr(settings, "daily_bars_source", "off") == "mairui":
-                daily_bars_seam(
-                    tick_bars,
-                    engine,
-                    sender=MairuiDailyBarsSource(),
-                    sse_client=client,
-                    paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
-                    yield_history=True,
-                    allow_history=_history_can_start(settings, engine),
-                )
+                gapfill = None
+                if getattr(settings, "daily_bars_gapfill_enabled", False):
+                    try:
+                        from app.ingest.daily_bars_gapfill_production import (
+                            build_gapfill_inputs,
+                        )
+                        gapfill = build_gapfill_inputs(settings=settings, redis_client=client)
+                    except Exception as exc:  # noqa: BLE001 - fall back to existing behavior.
+                        logging.warning(
+                            "daily_bars_gapfill_startup_failed: %s", type(exc).__name__
+                        )
+                options = {
+                    "sender": MairuiDailyBarsSource(),
+                    "sse_client": client,
+                    "paused_check": lambda: bool(client.exists(settings.ingest_paused_key)),
+                    "yield_history": True,
+                    "allow_history": _history_can_start(settings, engine),
+                }
+                if gapfill is not None:
+                    options["gapfill"] = gapfill
+                daily_bars_seam(tick_bars, engine, **options)
                 if maintenance:
                     wake_delayed(engine, client)
                     from app.ingest import (
@@ -445,6 +457,11 @@ def main() -> int:
 
         settings = get_settings()
         bootstrap_ingest_core(settings)
+        from app.ingest.daily_bars_gapfill_production import startup_self_check
+
+        selfcheck = startup_self_check(settings)
+        if selfcheck is not None:
+            logging.getLogger(__name__).warning("daily_bars_gapfill_selfcheck: %s", selfcheck)
     except Exception as exc:  # noqa: BLE001
         # M-c: halt-dir refusal uses a fixed sentence (no path/secret). Other
         # bootstrap failures stay type-name only (L-2).
