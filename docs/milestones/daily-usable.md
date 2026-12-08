@@ -59,9 +59,9 @@
 
 ## 六、需用户本人确认
 
-- 真调麦蕊、切 live（`MAIRUI_MODE=live`）和打开盘中定时器，须经用户本人明确批准。未批准时保持离线 replay，live 关闭。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
+- 真调麦蕊按 [threat-model](../threat-model.md)「硬红线」两列表审批；切 live（`MAIRUI_MODE=live`）和打开盘中定时器是否属该表「启用策略」未验证，未证实前须用户本人明确批准。未批准时保持离线 replay，live 关闭。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 - 本人查看四页真实浏览器布局、空态、`stale`、`partial`、`unavailable` 标签和图表可读性。
-- 真实证书行情验证、真实持仓导入、删除用户数据、解除 HALT 或 `backfill --apply` 均须用户本人明确批准。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
+- 删除用户数据须用户本人明确批准；真实证书行情验证、真实持仓导入、解除 HALT 或 `backfill --apply` 按 [threat-model](../threat-model.md)「硬红线」两列表及其 HALT 段审批；其中真实证书行情验证、真实持仓导入是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 
 ## 七、未验证参数
 
@@ -80,5 +80,5 @@
 - [ ] #349 与 #356/#362 同批合入且全绿，复盘 pending 保留 `trades.import_commit_unproven`。
 - [ ] 15:00、17:10、PIT、证书隔离、BJ 默认拦截、Decimal 单位和前视排除均有可复现 HTTP 断言。
 - [ ] 未验证参数仍保持关闭或 `null+gap`，仓库无真实交易数据、证书或个人信息。
-- [ ] 真调麦蕊、`MAIRUI_MODE=live` 和盘中定时器仅在用户本人明确批准后开启，未批准时离线 replay。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
+- [ ] 真调麦蕊按 [threat-model](../threat-model.md)「硬红线」两列表审批后开启；`MAIRUI_MODE=live` 和盘中定时器是否属该表「启用策略」未验证，未证实前仅在用户本人明确批准后开启；未批准时离线 replay。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 - [ ] `git diff --check`、`python3 scripts/ci/check_contract.py`、目标后端/前端测试和 secret scan 全部通过。

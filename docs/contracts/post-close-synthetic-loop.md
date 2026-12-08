@@ -113,7 +113,7 @@ fake 已用于 `test_analyze_fake_bars_produces_evaluations`，daily_bars 的来
 
 ## 9. 硬红线
 
-真调麦蕊（含补取）、生产部署、删除用户数据、对外发送、解除 HALT、恢复出网、backfill --apply、通达信真实全量导入：**审批按 [threat-model](../threat-model.md)「硬红线」两列表执行（人工清除 HALT 按该节 HALT 段）**。真实写库、真实条件替换同样需用户本人批准。本契约不构成批准，合成验收通过不构成真实启用许可。实施与验收只用合成输入，不得把真实行情或私有样本写入仓库或发给外部模型，不得外呼。
+真调麦蕊（含补取）、生产部署、删除用户数据、对外发送、解除 HALT、恢复出网、backfill --apply：**审批按 [threat-model](../threat-model.md)「硬红线」两列表执行（人工清除 HALT 按该节 HALT 段）**。通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。真实写库、真实条件替换同样需用户本人批准。本契约不构成批准，合成验收通过不构成真实启用许可。实施与验收只用合成输入，不得把真实行情或私有样本写入仓库或发给外部模型，不得外呼。
 
 ## 10. 实施单（建议占号，不建任务文件）
 
@@ -140,7 +140,7 @@ fake 已用于 `test_analyze_fake_bars_produces_evaluations`，daily_bars 的来
 
 按 L-043 补全入口；统一输入 S 见 [trading-calendar-exrights.md](trading-calendar-exrights.md) §12，沿本契约 §7 增加两合成 owner、例行/窗口/回填/tdx_import 批、完成/非完成/晚到行、可见/缺失因子和模拟跟踪到期组。每种格式均由同一 S 派生，各入口独立调用并留结果；不能以新入口测试代替旧入口。入口表列测试名后缀，对应下表的 `test_pn06_entry_*`；**全部待实现、未验证**，现有 §7 用例与旧 selfcheck PASS 均不构成逐入口已通过。
 
-`app/` 均指 `src/backend/app/`。只定义离线合成验收，不运行真实调度；HTTP 仅本地请求，SQL 仅隔离临时库，PS1 仅临时包和隔离命令替身，取数 transport/模型/通知禁止外呼。真调麦蕊、对真实库 --apply、通达信真实全量导入按 [threat-model](../threat-model.md)「硬红线」两列表审批（§9）。旧 probe 未验证前不得接入本闭环；这是契约使用限制，本补丁未修改脚本或调度来实施停用。
+`app/` 均指 `src/backend/app/`。只定义离线合成验收，不运行真实调度；HTTP 仅本地请求，SQL 仅隔离临时库，PS1 仅临时包和隔离命令替身，取数 transport/模型/通知禁止外呼。真调麦蕊、对真实库 --apply 按 [threat-model](../threat-model.md)「硬红线」两列表审批（§9）；通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。旧 probe 未验证前不得接入本闭环；这是契约使用限制，本补丁未修改脚本或调度来实施停用。
 
 | 类型 | 标识 | 与本契约的关系 | 验收后缀 / 状态 | 不得替代 |
 | --- | --- | --- | --- | --- |
