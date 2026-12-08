@@ -526,6 +526,9 @@ class Settings(BaseSettings):
     #: 环境变量 ``DAILY_BARS_SNAPSHOT_FALLBACK_ENABLED``。仅用库内已结算收盘快照
     #: 兜底当日缺失的 none 日线；默认关闭，不新增任何上游调用。
     daily_bars_snapshot_fallback_enabled: bool = False
+    #: 环境变量 ``DAILY_BARS_SNAPSHOT_FALLBACK_WRITE_ENABLED``。默认只产缺数标记；
+    #: 写入 market.daily_bars 须在主开关开启之外另行显式开启，停牌门槛未验证前不得启用。
+    daily_bars_snapshot_fallback_write_enabled: bool = False
     #: 环境变量 ``REALTIME_QUOTES_SOURCE``。默认 off，打开前须由运维配置本人 active 证书。
     realtime_quotes_source: Literal["off", "fake", "mairui"] = "off"
 

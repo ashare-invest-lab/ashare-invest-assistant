@@ -6,6 +6,7 @@ import datetime as dt
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -23,7 +24,22 @@ MIN_CALIBRATION_SAMPLES = 4
 AMOUNT_TOLERANCE = Decimal("0.00001")
 
 
+@dataclass(frozen=True)
+class SnapshotGapMarker:
+    code: str
+    trade_date: dt.date
+    adj_type: str
+    licence_id: uuid.UUID
+    batch_id: uuid.UUID
+    snapshot_ts: dt.datetime
+    endpoint: str
+
+
 def startup_self_check(settings: Settings) -> str | None:
+    if settings.daily_bars_snapshot_fallback_write_enabled and not (
+        settings.daily_bars_snapshot_fallback_enabled
+    ):
+        return "daily_snapshot_fallback_write_requires_step"
     if not settings.daily_bars_snapshot_fallback_enabled:
         return None
     if settings.daily_bars_source != "mairui":
@@ -215,6 +231,7 @@ def tick(
     settings: Settings,
     *,
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+    marker_sink: Callable[[tuple[SnapshotGapMarker, ...]], None] | None = None,
 ) -> Counter[str]:
     if not settings.daily_bars_snapshot_fallback_enabled:
         return Counter({"disabled": 1})
@@ -270,6 +287,24 @@ def tick(
                 totals[reason] += 1
             elif bar is not None:
                 bars.append(bar)
+        markers = tuple(
+            SnapshotGapMarker(
+                code=bar.code,
+                trade_date=day,
+                adj_type="none",
+                licence_id=receipt.licence_id,
+                batch_id=receipt.id,
+                snapshot_ts=snapshots[bar.code]["ts"],
+                endpoint=SOURCE_KEY,
+            )
+            for bar in bars
+        )
+        totals["markers"] = len(markers)
+        if marker_sink is not None:
+            marker_sink(markers)
+        if not settings.daily_bars_snapshot_fallback_write_enabled:
+            totals["write_disabled"] = 1
+            return totals
         if bars:
             stats = upsert_daily_bars(
                 conn,

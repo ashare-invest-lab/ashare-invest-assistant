@@ -15,6 +15,7 @@ from app.db.tables.market import (
 )
 from app.db.tables.ops import ingest_request_log
 from app.ingest.daily_snapshot_fallback import tick
+from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_finality import BEIJING, final_at
 from app.marketdata.realtime_close import SOURCE_KEY
 from sqlalchemy import func, insert, select, update
@@ -31,9 +32,10 @@ LICENCE = uuid.UUID(int=9102)
 BATCH = uuid.UUID(int=9103)
 
 
-def settings(enabled=True):
+def settings(enabled=True, write=False):
     return SimpleNamespace(
         daily_bars_snapshot_fallback_enabled=enabled,
+        daily_bars_snapshot_fallback_write_enabled=write,
         daily_bars_source="mairui",
         business=SimpleNamespace(
             realtime=SimpleNamespace(
@@ -114,8 +116,13 @@ def world(isolated_pg, monkeypatch):  # noqa: F811
     return isolated_pg
 
 
-def run(engine, enabled=True, now=NOW):
-    return tick(engine, settings(enabled), clock=lambda: now)
+def run(engine, enabled=True, now=NOW, write=True, marker_sink=None):
+    return tick(
+        engine,
+        settings(enabled, write),
+        clock=lambda: now,
+        marker_sink=marker_sink,
+    )
 
 
 def test_default_disabled_writes_zero(world):
@@ -123,6 +130,28 @@ def test_default_disabled_writes_zero(world):
     with world.connect() as conn:
         assert count_bars(conn) == 4
     assert result == {"disabled": 1}
+
+
+def test_marker_only_default_is_auditable_and_does_not_hide_formal_n1_gap(world):
+    markers = []
+    assert settings().daily_bars_snapshot_fallback_write_enabled is False
+    result = run(world, write=False, marker_sink=markers.extend)
+    with world.connect() as conn:
+        assert count_bars(conn) == 4
+        row = conn.execute(
+            select(daily_bars).where(daily_bars.c.code == CODES[4])
+        ).mappings().one_or_none()
+        assert row is None
+        assert recovery.bar_status(conn, row, OWNER, str(LICENCE), DAY, NOW) == "missing"
+    assert result["markers"] == 1
+    assert result["write_disabled"] == 1
+    assert result["inserted"] == 0
+    assert len(markers) == 1
+    marker = markers[0]
+    assert marker.code == CODES[4]
+    assert marker.trade_date == DAY and marker.adj_type == "none"
+    assert marker.licence_id == LICENCE and marker.batch_id == BATCH
+    assert marker.snapshot_ts == QUOTE_AT and marker.endpoint == SOURCE_KEY
 
 
 @pytest.mark.parametrize(
