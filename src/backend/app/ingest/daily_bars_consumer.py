@@ -35,9 +35,9 @@ from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
 from app.ingest.daily_bars_gapfill import (
     DailyGap,
     GapfillInputs,
-    booked_today,
-    budget,
+    booking_covered,
     enqueue_gaps,
+    proven_unsent,
 )
 from app.ingest.daily_bars_plan import (
     BEIJING,
@@ -449,12 +449,15 @@ def process(
                 # A multiday intent binds exactly one page, including a shorter final gap.
                 page_days = multi.MAX_PAGE_DAYS
             auto = item["stats"].get("auto_gapfill") is True
-            if auto and (gapfill is None or not isinstance(transport, fetcher.MairuiDailyBarsSource)
-                         or gapfill.held(halt, now)):
+            if auto and (
+                gapfill is None or grant_reader is None
+                or not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                or gapfill.held(halt, now)
+            ):
                 return "blocked"
             approval = item["stats"].get("recovery")
             call_cap: CallCap | None = item["stats"].get("call_cap")
-            held = None if multiday else _held_plan(item)
+            held = None if multiday or auto else _held_plan(item)
             segmented = not is_routine and (yield_history or item["error_code"] == SEGMENT_YIELDED)
             segment_waiting = item["error_code"] == SEGMENT_YIELDED and held is not None
             if approval is not None and (item["attempted_at"] is None or held is not None) and (
@@ -733,8 +736,7 @@ def process(
                 if auto_cell is not None and gapfill is not None:
                     needed = gapfill.needed(conn, auto_cell, item_id, now)
                     if (needed is None or gapfill.held(halt, now)
-                            or booked_today(conn, auto_cell, now) > (
-                                budget(conn, auto_cell, gapfill, now) or 0)):
+                            or not booking_covered(conn, auto_cell, gapfill, now)):
                         window_deferred = True
                         raise HistoryWindowDeferredError()
                     if not needed:
@@ -1124,6 +1126,7 @@ def process(
                     codes_filter=codes_filter,
                     universe=universe,
                     capped_list=call_cap is not None,
+                    **({"auto_intent_id": item_id} if auto_cell is not None else {}),
                     grant_reader=lambda: read(item["user_id"]),
                     clock=clock,
                     stop_path=stop,
@@ -1208,6 +1211,33 @@ def _resume_stopped(conn: Connection, item: RowMapping, stop: Path, halt: Path) 
     return False
 
 
+def _resume_auto(
+    conn: Connection, inputs: GapfillInputs, item: RowMapping, grant_reader: GrantReader | None,
+    clock: fetcher.Clock, stop: Path, halt: Path,
+) -> bool:
+    """Reopen only the original, uncharged page under its still-current approval."""
+    now = fetcher._stamp(clock)
+    if (grant_reader is None or stop.exists() or halt.exists()
+            or inputs.held(halt, now) or _intent_halted(conn, item, False)
+            or _pause(conn, item, now)
+            or not proven_unsent(conn, item)):
+        return False
+    if now >= _cutoff(item):
+        # Preserve the old run and release only its proven never-sent business cell.
+        _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
+        return False
+    cell = DailyGap.from_intent(item)
+    if (cell is None or not _authorized(conn, item, grant_reader(cell.owner), now)
+            or not booking_covered(conn, cell, inputs, now)
+            or inputs.needed(conn, cell, item["id"], now) is not True):
+        return False
+    conn.execute(update(outbox).where(outbox.c.id == item["id"]).values(
+        status="pending", error_code=None, finished_at=None))
+    conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == item["pipeline_run_id"]).values(
+        status="running", error=None, finished_at=None))
+    return True
+
+
 def _resume(
     engine: Engine,
     *,
@@ -1215,26 +1245,39 @@ def _resume(
     clock: fetcher.Clock,
     stop: Path,
     halt: Path,
+    gapfill: GapfillInputs | None = None,
 ) -> bool:
     """Recover committed progress under the same send lock, without replaying HTTP."""
     with single_egress(engine) as lease:
         if lease is None:
             return False
         with engine.begin() as conn:
+            resumable = outbox.c.error_code == RESUME_PENDING
+            if gapfill is not None:
+                resumable |= (
+                    pipeline_runs.c.stats.contains({"auto_gapfill": True})
+                    & (outbox.c.status == "failed")
+                    & (outbox.c.error_code == "data_licence_unavailable")
+                )
             candidates = conn.execute(ITEMS.add_columns(
                 pipeline_runs.c.finished_at.label("run_finished_at")
             ).where(outbox.c.kind == fetcher.KIND,
-                outbox.c.status.in_(["done", "failed"]), outbox.c.error_code == RESUME_PENDING)
+                outbox.c.status.in_(["done", "failed"]), resumable)
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                # Auto-gapfill cells are owned by the consumer's business-cell poll,
-                # never by the legacy RESUME_PENDING successor path.
-                if (
-                    "multiday" in item["stats"]
-                    or item["stats"].get("auto_gapfill") is True
-                    or _needs_recovery_reapproval(item)
-                ):
+                if item["stats"].get("auto_gapfill") is True:
+                    if gapfill is not None:
+                        try:
+                            with conn.begin_nested():
+                                if _resume_auto(
+                                    conn, gapfill, item, grant_reader, clock, stop, halt
+                                ):
+                                    return True
+                        except Exception:  # noqa: BLE001 - preserve independent routine work.
+                            log.warning("daily_bars_gapfill send_uncertain")
+                    continue
+                if "multiday" in item["stats"] or _needs_recovery_reapproval(item):
                     continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(
@@ -1827,8 +1870,7 @@ def next_daily_work(
                 continue
             if item["attempted_at"] is None and stamp < _cutoff(item):
                 cell = DailyGap.from_intent(item)
-                if (cell is None or booked_today(conn, cell, stamp) > (
-                        budget(conn, cell, gapfill, stamp) or 0)
+                if (cell is None or not booking_covered(conn, cell, gapfill, stamp)
                         or gapfill.needed(conn, cell, item["id"], stamp) is None):
                     continue
         unsent = item["attempted_at"] is None
@@ -1874,13 +1916,25 @@ def tick(
         return 0
     try:
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
-        _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
-        if gapfill is not None:
+    except OSError:
+        return 0
+    if gapfill is not None and allow_history:
+        try:
             summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
                                    stop=stop, halt=halt)
-            if summary.enqueued or summary.early_not_final or summary.quota_unknown:
-                log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d",
-                         summary.enqueued, summary.early_not_final, summary.quota_unknown)
+            log.info("daily_bars_gapfill enqueued=%d early_not_final=%d quota_unknown=%d "
+                     "coverage_unverified=%d scan_failed=%d quota_unverified=%d send_uncertain=%d",
+                     summary.enqueued, summary.early_not_final, summary.quota_unknown,
+                     summary.coverage_unverified, summary.scan_failed, summary.quota_unknown,
+                     summary.send_uncertain)
+            if summary.scan_failed:
+                gapfill = None
+        except Exception:  # noqa: BLE001 - a failed optional plan cannot stop routine dispatch.
+            log.warning("daily_bars_gapfill scan_failed")
+            gapfill = None
+    try:
+        _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt,
+                **({"gapfill": gapfill} if allow_history and gapfill is not None else {}))
     except OSError:
         return 0
     if redis_client is not None:
@@ -1933,7 +1987,8 @@ def tick(
             _publish_routine_close(engine, sse_client, item, clock())
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):
-            _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
+            _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt,
+                **({"gapfill": gapfill} if allow_history and gapfill is not None else {}))
     if result in {"done", "delayed"} and redis_client is not None:
         wake_delayed(engine, redis_client, clock=clock, stop=stop, halt=halt)
     return int(result in {"done", "failed", "halted"})

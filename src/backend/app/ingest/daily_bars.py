@@ -551,6 +551,7 @@ def fetch_mairui_daily_bars(
     codes_filter: Sequence[str] | None = None,
     universe: str | None = None,
     capped_list: bool = False,
+    auto_intent_id: uuid.UUID | None = None,
     remaining: Sequence[list[str]] | None = None,
     save_plan: Callable[[list[list[str]]], list[list[str]]] | None = None,
     yield_after_page: bool = False,
@@ -658,7 +659,23 @@ def fetch_mairui_daily_bars(
         )
         return 0
 
-    if universe == "multiday_history":
+    if auto_intent_id is not None:
+        from app.db.tables.daily_bars import outbox
+        from app.ingest.daily_bars_gapfill import DailyGap
+        from app.ingest.daily_bars_routine import ITEMS
+
+        item = conn.execute(ITEMS.where(
+            outbox.c.id == auto_intent_id, outbox.c.kind == KIND, outbox.c.status == "running",
+            outbox.c.receipt_id == grant.receipt_id, outbox.c.receipt_digest == grant.digest,
+        )).mappings().one_or_none()
+        cell = DailyGap.from_intent(item) if item and item["stats"].get("auto_gapfill") else None
+        if (cell is None or (cell.owner, cell.day, cell.licence) !=
+                (user_id, trade_date, grant.licence_id) or batch_kind != "backfill"
+                or window_trading_days != 1 or list(codes_filter or ()) != [cell.code]):
+            raise DailyBarsPlanError("daily_bars_gapfill_scope_changed")
+        history_path(cell.code)
+        codes = [cell.code]
+    elif universe == "multiday_history":
         codes = list(codes_filter or ())
     elif universe == "listed_sh_sz" or capped_list:
         codes = listed_sh_sz_history_codes(conn, trade_date)

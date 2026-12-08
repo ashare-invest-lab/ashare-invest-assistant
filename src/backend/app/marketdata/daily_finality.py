@@ -7,10 +7,18 @@ from typing import Final
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import ColumnElement
+from sqlalchemy.engine import RowMapping
 
 EARLY_FINAL = "daily_early_final_unverified"
 FINAL_AFTER: Final = dt.time(17, 10)
 BEIJING = ZoneInfo("Asia/Shanghai")
+
+
+DAILY_FIELDS = ("open", "high", "low", "close", "volume", "amount")
+
+
+def missing_daily_fields(row: RowMapping) -> tuple[str, ...]:
+    return tuple(field for field in DAILY_FIELDS if row[field] is None)
 
 
 def final_at(trade_date: dt.date) -> dt.datetime:

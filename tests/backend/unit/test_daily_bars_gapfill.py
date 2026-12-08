@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 import time
 import uuid
 from functools import partial
@@ -160,10 +161,15 @@ def sources(w):
             )
             for obs in w.observations
         ],
+        inspect_cell=lambda conn, cell, now: Observation(
+            cell, *w.states.get((cell.owner, cell.day, cell.code), ("missing", "daily_bar_missing"))
+        ) if (cell.owner, cell.day, cell.code) in w.observations else Observation(
+            cell, "excluded", "outside_approval"
+        ),
         requested=getattr(
             w,
             "requested",
-            lambda conn, owner, day: None if w.booked is None else w.booked | w.planned,
+            lambda conn, owner, day, current: None if w.booked is None else w.booked | w.planned,
         ),
         paused=lambda: bool(w.client.exists(w.key)),
         quota=lambda conn, cell, now: getattr(
@@ -680,12 +686,12 @@ def test_se1_original_assignment_and_durable_receipt_keep_its_page(world):
     w.observations = [(OWNER, day, code) for code in CODES[:2]]
     marker = w.root / SENT
     meta = w.root / RESPONSE_META
-    w.requested = OriginalRequests(lambda owner: None, day, (OWNER, CODES[0]), marker, w.root)
+    w.requested = OriginalRequests(lambda owner: None, day, (OWNER, CODES[0]), marker, w.root, "a" * 64, LICENCE)
     with w.engine.connect() as conn:
         assert w.requested(conn, OWNER, day) == {CODES[0]}  # assigned, not yet sent
     marker.write_bytes(b"attempt reserved\n")
     assert schedule_only(w) == 0 and w.calls == []
-    meta.write_text(json.dumps({"code": CODES[0], "trade_date": day.isoformat()}))
+    meta.write_text(json.dumps({"code": CODES[0], "trade_date": day.isoformat(), "sha256": "a" * 64, "fetched_at": NOW.isoformat()}))
     assert polling(w) == 1 and polling(w) == 0
     assert [path for path, _ in w.calls] == [fetcher.history_path(CODES[1])]
     meta.write_text(json.dumps({"code": CODES[3], "trade_date": day.isoformat()}))
@@ -739,7 +745,7 @@ def test_two_pages_report_independent_batch_counts_and_zero_repeat(world):
         2,
     )
     with w.engine.connect() as conn:
-        missing, _ = sources(w).classify(conn, NOW)
+        missing, _, _ = sources(w).classify(conn, NOW)
     assert not missing and scan_result(w).enqueued == 0
     assert polling(w) == 0 and (counts(w), len(w.calls), len(w.receipts), readable()) == (
         [intents, rows],
@@ -925,6 +931,29 @@ def test_generic_fetch_preserves_parsed_response_evidence(world, outside_row, ex
     assert calls == [(CODES[0],)]
 
 
+def approved_scope(w, codes=CODES, dates=(DAY,)):
+    from app.ingest.daily_bars_gapfill_production import ApprovedScope
+
+    return ApprovedScope(OWNER, LICENCE, "fictional-version", w.stamp, frozenset(dates),
+                         frozenset(codes), frozenset(dates))
+
+
+def originals(w):
+    from app.ingest.daily_bars_gapfill import OriginalRequests
+
+    return OriginalRequests(lambda owner: set(), w.stamp.date(), (OWNER, CODES[-1]),
+                            w.root / "sent", w.root)
+
+
+def prove_owner_and_listing(conn):
+    before = dt.datetime(2026, 1, 1, tzinfo=BEIJING)
+    conn.execute(update(users).where(users.c.id == OWNER).values(created_at=before, reviewed_at=before))
+    conn.execute(update(user_data_licences).where(user_data_licences.c.id == LICENCE).values(
+        created_at=before, status_changed_at=before))
+    conn.execute(update(watchlist_items).values(added_at=before))
+    conn.execute(update(securities).values(list_date=before.date(), delist_date=dt.date(2027, 1, 1)))
+
+
 def test_production_providers_are_readable_and_fail_closed(world):
     from types import SimpleNamespace
 
@@ -942,10 +971,10 @@ def test_production_providers_are_readable_and_fail_closed(world):
         conn.execute(update(users).where(users.c.id == OWNER).values(
             created_at=w.stamp - dt.timedelta(days=1), reviewed_at=None))
     with w.engine.connect() as conn:
-        observations = list(scan_n1(conn, w.stamp) or [])
+        observations = scan_n1(conn, w.stamp, scopes=lambda *_: [approved_scope(w)])
         assert observations
         assert {obs.cell.owner for obs in observations} == {OWNER}
-        assert requested_codes(conn, OWNER, DAY) == set()
+        assert requested_codes(conn, OWNER, DAY, None, originals=originals(w)) == set()
         evidence = quota_evidence(conn, DailyGap(OWNER, DAY, CODES[0], LICENCE), w.stamp)
         assert evidence is None
     settings = SimpleNamespace(
@@ -977,18 +1006,25 @@ def test_gapfill_scan_unknown_sends_zero(world):
     assert result.enqueued == 0 and counts(w) == [0, 0] and w.calls == []
 
 
-def test_gapfill_quota_unknown_sends_zero(world):
+@pytest.mark.parametrize("reader_fails", [False, True])
+def test_gapfill_quota_unknown_sends_zero(world, reader_fails):
     from dataclasses import replace
 
     from app.ingest.daily_bars_gapfill import enqueue_gaps
 
     w = world
-    inputs = replace(sources(w), quota=lambda conn, cell, now: None)
+    def quota(conn, cell, now):
+        if reader_fails:
+            conn.exec_driver_sql("SELECT 1 / 0")
+        return None
+
+    inputs = replace(sources(w), quota=quota)
     result = enqueue_gaps(
         w.engine, inputs, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
         stop=w.root / "STOP", halt=w.root / "listed-halt",
     )
     assert result.enqueued == 0 and counts(w) == [0, 0] and w.calls == []
+    assert result.quota_unknown > 0 and not result.scan_failed
 
 
 def test_resume_skips_auto_gapfill_successor(world):
@@ -1015,17 +1051,17 @@ def test_production_requested_includes_manual_outbox_scope(world):
             grant_reader=lambda _: w.grant,
         ) == 1
     with w.engine.connect() as conn:
-        assert requested_codes(conn, OWNER, DAY) == {CODES[0]}
+        assert requested_codes(conn, OWNER, DAY, None, originals=originals(w)) == {CODES[0]}
 
 
-def test_production_requested_unknown_se1_fails_closed(world, tmp_path, monkeypatch):
-    import app.ingest.daily_bars_gapfill_production as production
+def test_production_requested_unknown_se1_fails_closed(world):
+    from app.ingest.daily_bars_gapfill_production import requested_codes
 
     w = world
-    monkeypatch.setattr(production, "SE1_RECEIPT_DIR", tmp_path)
-    (tmp_path / "sent").write_bytes(b"attempt reserved\n")
+    (w.root / "sent").write_bytes(b"attempt reserved\n")
     with w.engine.connect() as conn:
-        assert production.requested_codes(conn, OWNER, DAY) is None
+        assert requested_codes(conn, OWNER, w.stamp.date(), None, originals=originals(w)) is None
+
 
 def test_production_quota_free_or_unknown_returns_none_and_never_sends(world):
     from types import SimpleNamespace
@@ -1061,8 +1097,7 @@ def test_production_scan_requires_readable_ohlc_and_handles_suspension(world):
 
     w = world
     with w.engine.begin() as conn:
-        conn.execute(update(users).where(users.c.id == OWNER).values(
-            created_at=w.stamp - dt.timedelta(days=1), reviewed_at=None))
+        prove_owner_and_listing(conn)
         conn.execute(insert(daily_bars).values(
             trade_date=DAY, source="mairui", source_licence_id=LICENCE,
             adj_type="none", fetched_at=w.stamp, is_suspended=False,
@@ -1098,8 +1133,319 @@ def test_production_scan_requires_readable_ohlc_and_handles_suspension(world):
                    "reserved": 1, "settled": 1, "inserted": 1},
         ))
     with w.engine.connect() as conn:
-        observations = list(scan_n1(conn, w.stamp) or [])
+        observations = scan_n1(conn, w.stamp, scopes=lambda *_: [approved_scope(w)])
     by_code = {obs.cell.code: obs for obs in observations if obs.cell.day == DAY}
-    assert by_code[CODES[0]].status == "undetermined"
-    assert CODES[1] not in by_code
-    assert CODES[2] not in by_code
+    assert by_code[CODES[0]].status == "unreadable"
+    assert by_code[CODES[1]].status == "complete"
+    assert by_code[CODES[2]].status == "suspended_verified"
+
+    # A later visible, same-licence trade contradicts the settled suspension.
+    from app.db.tables.market import minute_bars
+    with w.engine.begin() as conn:
+        conn.execute(insert(minute_bars).values(
+            code=CODES[2], ts=dt.datetime.combine(DAY, dt.time(10), BEIJING),
+            source="mairui", source_licence_id=LICENCE, volume=1, fetched_at=w.stamp,
+        ))
+        result = scan_n1(conn, w.stamp, scopes=lambda *_: [approved_scope(w)])
+        assert next(o for o in result if o.cell.code == CODES[2]).reason == "suspension_trade_conflict"
+
+
+@pytest.fixture
+def gapfill_world(request):
+    import psycopg
+    from sqlalchemy.engine import make_url
+
+    dsn = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not dsn or not os.environ.get("AIA_TEST_REDIS_URL"):
+        pytest.skip("未提供隔离 PostgreSQL / Redis 测试地址")
+    url = make_url(dsn)
+    if url.host not in {"127.0.0.1", "localhost", "::1"} or url.database in {"aia", "aia_0057"}:
+        pytest.skip("联动夹具需要独立的回环测试库")
+    try:
+        with psycopg.connect(url.set(drivername="postgresql").render_as_string(hide_password=False),
+                             connect_timeout=2):
+            pass
+    except psycopg.OperationalError:
+        pytest.skip("隔离 PostgreSQL 不可达")
+    return request.getfixturevalue("world")
+
+
+def test_frozen_denominator_and_target_membership(gapfill_world):
+    from dataclasses import replace
+
+    from app.ingest.daily_bars_gapfill_production import scan_n1
+
+    w = gapfill_world
+    # The approved snapshot holds 999993 after a later buy. 999994 was sold before freeze.
+    scope = replace(approved_scope(w, CODES[:4]), frozen_holdings=frozenset([CODES[2]]))
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+        conn.execute(update(securities).where(securities.c.code == CODES[0]).values(
+            list_date=DAY + dt.timedelta(days=1)))
+        conn.execute(update(securities).where(securities.c.code == CODES[1]).values(delist_date=DAY))
+        conn.execute(update(watchlist_items).where(watchlist_items.c.security_code.in_(CODES[2:4]))
+                     .values(removed_at=scope.frozen_at))
+        def by_code(card):
+            return {obs.cell.code: obs for obs in scan_n1(conn, NOW, scopes=lambda *_: [card])}
+        result = by_code(scope)
+        assert [result[c].status for c in CODES[:4]] == ["excluded", "excluded", "missing", "excluded"]
+        assert result[CODES[2]].target_member is True  # still watched on DAY, later bought
+        conn.execute(update(watchlist_items).where(watchlist_items.c.security_code == CODES[2])
+                     .values(added_at=NOW - dt.timedelta(hours=1)))
+        restricted = by_code(replace(scope, historical_cutoff=dt.time(17, 10)))
+        assert restricted[CODES[2]].status == "undetermined"  # no visible holding snapshot on DAY
+        conn.execute(update(securities).where(securities.c.code == CODES[0]).values(list_date=DAY))
+        assert by_code(scope)[CODES[0]].status == "missing"
+        conn.execute(update(securities).where(securities.c.code == CODES[1]).values(
+            delist_date=DAY + dt.timedelta(days=1), listing_status="delisted"))
+        assert by_code(scope)[CODES[1]].status == "missing"
+        conn.execute(update(securities).where(securities.c.code == CODES[1]).values(list_date=None))
+        assert by_code(scope)[CODES[1]].status == "undetermined"
+        conn.execute(update(securities).where(securities.c.code == CODES[1]).values(exchange="SZ"))
+        assert by_code(scope)[CODES[1]].status == "excluded"
+
+
+def test_explicit_dates_owner_and_calendar(gapfill_world):
+    from dataclasses import replace
+
+    from app.ingest.daily_bars_gapfill_production import scan_n1
+
+    w = gapfill_world
+    scope = approved_scope(w, CODES[:1], (DAY, NOW.date()))
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+        def scan(card=scope):
+            return {obs.cell.day: obs.status for obs in scan_n1(conn, NOW, scopes=lambda *_: [card])}
+        assert scan() == {DAY: "undetermined", NOW.date(): "undetermined"}
+        for n in range(1, (NOW.date() - DAY).days):
+            conn.execute(insert(trading_calendar).values(date=DAY + dt.timedelta(days=n), is_open=False))
+        assert scan() == {DAY: "missing", NOW.date(): "missing"}
+        conn.execute(update(trading_calendar).where(trading_calendar.c.date == NOW.date()).values(is_open=False))
+        assert scan() == {DAY: "missing", NOW.date(): "excluded"}
+        conn.execute(update(users).where(users.c.id == OWNER).values(reviewed_at=None))
+        assert scan()[DAY] == "undetermined"
+        conn.execute(update(users).where(users.c.id == OWNER).values(reviewed_at=NOW))
+        assert scan()[DAY] == "excluded"
+        prove_owner_and_listing(conn)
+        assert scan(replace(scope, binding_days=frozenset()))[DAY] == "undetermined"
+        other = uuid.uuid4()
+        conn.execute(insert(users).values(id=other, username="fictional_other", role="user",
+                                         status="approved", password_hash="unused"))
+        conn.execute(update(user_data_licences).values(user_id=other))
+        assert scan()[DAY] == "excluded"
+
+
+def test_n1_formal_six_fields_and_receipt_clock(gapfill_world, monkeypatch):
+    from app.ingest.daily_bars_gapfill_production import scan_n1
+    from app.marketdata import owned_daily_read
+    from app.marketdata.bars_read import BarsQuery
+
+    w = gapfill_world
+    code = CODES[0]
+    def stamp(t):
+        return dt.datetime.combine(DAY, dt.time.fromisoformat(t), BEIJING)
+    query = BarsQuery("d", "none", DAY, DAY, None, 1)
+    scope = approved_scope(w, [code])
+    from dataclasses import replace
+    scope = replace(scope, frozen_at=stamp("10:00"))
+    def observation(as_of):
+        with w.engine.connect() as conn:
+            return scan_n1(conn, as_of, scopes=lambda *_: [scope])[0]
+    def formal(as_of):
+        monkeypatch.setattr(owned_daily_read, "_now", lambda: as_of)
+        return owned_daily_read.OwnedDailyBarsReader(w.engine).read(OWNER, code, query)
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+    assert [observation(stamp(t)).status for t in ("14:59", "16:00", "17:10")] == [
+        "undetermined", "undetermined", "missing"
+    ]
+    with w.engine.begin() as conn:
+        # 虚构夹具，仅写独立测试库。
+        conn.execute(insert(daily_bars).values(code=code, trade_date=DAY, adj_type="none",
+                     source="mairui", source_licence_id=LICENCE, fetched_at=stamp("17:10"),
+                     is_suspended=False, open=8, high=8, low=8, close=8, volume=1, amount=8))
+    for arrival, query_time, status in [
+        ("14:59:59", "18:00", "unreadable"), ("15:00", "18:00", "early_not_final"),
+        ("17:09:59", "17:10", "early_not_final"), ("17:10", "17:10", "complete"),
+        ("17:10:01", "17:10", "missing"), ("17:10:01", "17:10:01", "complete"),
+    ]:
+        with w.engine.begin() as conn:
+            conn.execute(update(daily_bars).values(fetched_at=stamp(arrival)))
+        assert observation(stamp(query_time)).status == status
+        assert any(item["is_final"] for item in formal(stamp(query_time))["items"]) == (status == "complete")
+    for field in ("volume", "amount", "close"):
+        with w.engine.begin() as conn:
+            conn.execute(update(daily_bars).values(**{field: None}))
+        assert observation(NOW).reason == "missing_" + field
+        page = formal(NOW)
+        assert page["items"] == [] and page["gaps"][0]["key"] == f"bars.{DAY}"
+        with w.engine.begin() as conn:
+            conn.execute(update(daily_bars).values(**{field: 8}))
+    # Without the shared §11.4 projection a later completed batch cannot prove a revision.
+    with w.engine.begin() as conn:
+        conn.execute(update(daily_bars).values(fetched_at=stamp("15:00")))
+    assert [observation(stamp(t)).reason for t in ("17:09", "17:10", "22:00")] == [
+        "final_evidence_unverified"
+    ] * 3
+    assert formal(stamp("22:00"))["items"][0]["is_final"] is False
+
+
+@pytest.mark.parametrize("state", ["pending", "resume", "licence_restored", "uncertain"])
+def test_production_requested_reentry_and_two_rounds(gapfill_world, state):
+    from dataclasses import replace
+
+    from app.ingest.daily_bars_gapfill import QuotaEvidence
+    from app.ingest.daily_bars_gapfill_production import build_gapfill_inputs
+
+    w = gapfill_world
+    scope = approved_scope(w, CODES[:1])
+    settings = SimpleNamespace(daily_bars_source="mairui", daily_bars_gapfill_enabled=True,
+                               ingest_paused_key=w.key)
+    readers = []
+    def scopes(conn, now, owner):
+        readers.append(owner)
+        if owner is None:
+            assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+            assert conn.exec_driver_sql("SHOW transaction_isolation").scalar_one() == "repeatable read"
+        return [scope]
+    inputs = build_gapfill_inputs(settings=settings, redis_client=w.client, scopes=scopes,
+                                  originals=originals(w))
+    inputs = replace(inputs, quota=lambda *_: QuotaEvidence(
+        NOW.date(), LICENCE, "daily_remaining", "fictional entitlement", True, 2))
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+        assert enqueue(conn, trade_date=DAY, user_id=OWNER, codes=CODES[:1], batch_kind="backfill",
+                       window_trading_days=1, auto_cap=2, auto_version=scope.version,
+                       now=NOW, grant_reader=lambda _: w.grant)
+        if state != "pending":
+            error = "data_licence_unavailable" if state == "licence_restored" else consumer.RESUME_PENDING
+            conn.execute(update(outbox).values(status="failed", error_code=error,
+                         attempted_at=NOW if state == "uncertain" else None))
+        original = conn.scalar(select(outbox.c.id))
+    for _ in range(2):
+        consumer.tick(w.engine, clock=lambda: NOW, stop=w.root / "STOP", halt=w.root / "halt",
+                      transport=fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: ""),
+                      grant_reader=lambda _: w.grant, gapfill=inputs, yield_history=True)
+    assert readers.count(None) == 2
+    expected = int(state != "uncertain")
+    assert len(w.calls) == expected
+    assert counts(w) == [1, expected]
+    with w.engine.connect() as conn:
+        assert conn.scalar(select(outbox.c.id)) == original
+        assert conn.scalar(select(pipeline_runs.c.stats)).get("reserved", 0) == expected
+    if expected:
+        assert OWNER in readers
+        assert wire_charges(w)["history"] == (1, 1)
+
+
+def test_original_assignments_and_separate_attempt_paths(gapfill_world):
+    from dataclasses import replace
+    from app.ingest.daily_bars_gapfill import OriginalRequests
+    from app.ingest.daily_bars_gapfill_production import requested_codes
+    from app.marketdata import daily_bars_recovery as recovery
+
+    w = gapfill_world
+    receipts = w.root / "receipts"
+    ledger = w.root / "canonical" / "sent"
+    ledger.parent.mkdir()
+    assignment = OriginalRequests(lambda owner: {CODES[1]} if owner == OWNER else set(),
+                                 DAY, (OWNER, CODES[0]), ledger, receipts, "a" * 64, LICENCE)
+    other = uuid.uuid4()
+    with w.engine.connect() as conn:
+        def requested(owner, day, original=assignment):
+            return requested_codes(conn, owner, day, None, originals=original)
+        assert requested(OWNER, recovery.DAY) == {CODES[1]}  # 原单尚未入队
+        assert requested(OWNER, DAY) is None  # 收据目录不可核
+        receipts.mkdir()
+        assert requested(OWNER, DAY) == {CODES[0]}
+        assert requested(other, DAY) == set()
+        ledger.write_bytes(b"attempt reserved\n")
+        assert requested(OWNER, DAY) is None
+        (receipts / "sent").write_bytes(b"attempt reserved\n")
+        meta = {"code": CODES[0], "trade_date": DAY.isoformat(), "sha256": "a" * 64, "fetched_at": NOW.isoformat()}
+        path = receipts / "response-meta.json"
+        path.write_text(json.dumps({**meta, "user_id": str(other)}))
+        assert requested(OWNER, DAY) is None
+        path.write_text(json.dumps(meta))
+        assert requested(OWNER, DAY) == {CODES[0]}
+        assert requested(other, DAY) == set()
+        assert requested(OWNER, DAY, replace(assignment, se1_response_sha256=None)) is None
+
+
+def test_snapshot_deadline_releases_before_egress(gapfill_world, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from app.ingest import daily_bars_gapfill as gaps
+
+    w = gapfill_world
+    progress = {"time": 0, "lease": 0}
+    monkeypatch.setattr(gaps, "monotonic", lambda: progress["time"])
+    def slow(conn, now):
+        assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "on"
+        progress["time"] += 6
+        return sources(w).scan(conn, now)
+    @contextmanager
+    def lease(engine):
+        progress["lease"] += 1
+        yield None
+    monkeypatch.setattr(gaps, "single_egress", lease)
+    result = gaps.enqueue_gaps(w.engine, replace(sources(w), scan=slow),
+                               grant_reader=lambda _: w.grant, clock=lambda: NOW,
+                               stop=w.root / "STOP", halt=w.root / "halt")
+    assert result.scan_failed and progress["lease"] == 0
+    with w.engine.connect() as conn:
+        assert conn.exec_driver_sql("SHOW transaction_read_only").scalar_one() == "off"
+    assert counts(w) == [0, 0] and not w.calls
+
+
+def test_unproven_scope_is_distinct_from_approved_empty(gapfill_world):
+    from dataclasses import replace
+    from app.ingest.daily_bars_gapfill import UnverifiedRange
+    from app.ingest.daily_bars_gapfill_production import scan_n1
+
+    w = gapfill_world
+    scope = approved_scope(w)
+    with w.engine.connect() as conn:
+        assert scan_n1(conn, NOW) == [UnverifiedRange(None, None, None)]
+        assert scan_n1(conn, NOW, scopes=lambda *_: [replace(scope, codes=None)]) == [
+            UnverifiedRange(OWNER, scope.version, scope.dates)
+        ]
+        assert scan_n1(conn, NOW, scopes=lambda *_: [replace(scope, codes=frozenset())]) == []
+
+
+def test_old_licence_reserves_original_owner_cell(gapfill_world):
+    from app.ingest.daily_bars_gapfill_production import requested_codes
+
+    w = gapfill_world
+    old = uuid.uuid4()
+    with w.engine.begin() as conn:
+        conn.execute(insert(user_data_licences).values(id=old, user_id=OWNER, status="active",
+                     tier="free", seal_key_version=1, deleted_at=NOW))
+        # 隔离 PG 内的虚构旧证库存。
+        conn.execute(insert(daily_bars).values(code=CODES[0], trade_date=DAY, adj_type="none",
+                     source="mairui", source_licence_id=old, fetched_at=NOW))
+        assert requested_codes(conn, OWNER, DAY, None, originals=originals(w)) == {CODES[0]}
+        assert requested_codes(conn, uuid.uuid4(), DAY, None, originals=originals(w)) == set()
+
+
+def test_point_recheck_uses_original_approval_and_no_scan(gapfill_world):
+    from dataclasses import replace
+    from app.ingest.daily_bars_gapfill import DailyGap
+    from app.ingest.daily_bars_gapfill_production import inspect_cell
+
+    w = gapfill_world
+    scope = approved_scope(w, CODES[:1])
+    cell = DailyGap(OWNER, DAY, CODES[0], LICENCE, scope.version)
+    reads = []
+    def only_owner(conn, stamp, owner):
+        reads.append(owner)
+        return [scope]
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+        assert inspect_cell(conn, cell, NOW, scopes=only_owner).status == "missing"
+        assert inspect_cell(conn, replace(cell, version="obsolete"), NOW,
+                            scopes=only_owner).status == "excluded"
+        conn.execute(update(watchlist_items).values(removed_at=NOW + dt.timedelta(seconds=1)))
+        assert inspect_cell(conn, cell, NOW + dt.timedelta(seconds=1),
+                            scopes=only_owner).reason == "current_membership_unverified"
+    assert reads == [OWNER] * 3
