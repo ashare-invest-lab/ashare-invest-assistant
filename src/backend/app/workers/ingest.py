@@ -373,6 +373,20 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_benchmark(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                     except Exception as exc:  # noqa: BLE001 - preserve worker heartbeat
                         logging.warning("benchmark close tick failed: %s", type(exc).__name__)
+                    if settings.daily_bars_snapshot_fallback_enabled:
+                        from app.ingest.daily_snapshot_fallback import (
+                            tick as tick_snapshot_fallback,
+                        )
+
+                        try:
+                            totals = tick_snapshot_fallback(
+                                shared_engine, settings, clock=lambda: dt.datetime.now(dt.UTC)
+                            )
+                            logging.info("daily snapshot fallback: %s", dict(totals))
+                        except Exception as exc:  # noqa: BLE001 - preserve independent close tasks.
+                            logging.warning(
+                                "daily snapshot fallback failed: %s", type(exc).__name__
+                            )
                 if core is not None:
                     from app.ingest.personal_minute_close import tick as tick_minutes
 
@@ -445,6 +459,11 @@ def main() -> int:
 
         settings = get_settings()
         bootstrap_ingest_core(settings)
+        from app.ingest.daily_snapshot_fallback import startup_self_check
+
+        selfcheck = startup_self_check(settings)
+        if selfcheck is not None:
+            logging.getLogger(__name__).warning("daily_snapshot_fallback_selfcheck: %s", selfcheck)
     except Exception as exc:  # noqa: BLE001
         # M-c: halt-dir refusal uses a fixed sentence (no path/secret). Other
         # bootstrap failures stay type-name only (L-2).
