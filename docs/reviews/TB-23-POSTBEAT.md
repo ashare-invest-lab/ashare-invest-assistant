@@ -24,7 +24,7 @@
 为保护本人自选信息，本报告不输出证券代码、用户标识或许可标识；两个缺项按排序匿名记为「缺项 1」「缺项 2」。
 
 - 当前自选及正式 `current_history_codes` 均为 **6 只**；`ready_for_window` 实得 **4 只可读、2 只不可读**。
-- 对应日线批次创建于北京 **17:15:14**，完成于 **17:15:28**，`status=done`、`error_code=null`。
+- 对应日线 outbox 行创建于北京 **17:15:14**，完成于 **17:15:28**，`status=done`、`error_code=null`；对应 `pipeline_runs` 批次为 `status=partial`。
 - 批次账务为 **reserved=6、settled=6、inserted=4、unchanged=0、conflicts=0**：6 页均已尝试并结算，不是尚未轮到或验收过早。
 - 缺项 1、缺项 2 均为：当前 active licence 当日行 **0**，其他证书当日行也为 **0**，`ready=false`。
 - 批次恰好有 **2 条 `daily_bars_missing:<watch-code>`**（代码已脱敏）；无 `unfillable_this_batch`，两只也无 `audit_blocked` 原因。
