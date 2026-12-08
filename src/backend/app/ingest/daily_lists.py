@@ -362,8 +362,6 @@ def response_signal(
         )
         status_503 = (
             fields.get("status") in (503, "503")
-            and fields.keys() <= {"status", "message", "msg", "error", "data", "request_id",
-                                  "trace_id", "timestamp"}
             and fields.get("data") in (None, [], {})
             and not any(isinstance(v, (list, dict)) for k, v in fields.items() if k != "data")
         )
@@ -375,13 +373,19 @@ def response_signal(
             detail = message[prefix.end():].strip() if prefix else message
             signal, _ = response_signal(503, detail)
             # 有数据的字典不能仅凭 status 判停。“503 条记录”只是计数。
-            error_envelope = status_503 or (prefix and "error" in fields)
-            count = re.match(r"(?:条|行|笔|项|个|records?\b|rows?\b)", detail)
+            error_envelope = status_503 and fields.keys() <= {
+                "status", "message", "msg", "error", "data", "request_id", "trace_id", "timestamp",
+            }
+            explicit_error = isinstance(fields.get("error"), str) and bool(message)
+            count = re.fullmatch(
+                r"\d+\s*(?:(?:条|行|笔|项|个)(?:记录|数据)?|(?:records?|rows?|items?)"
+                r"(?: (?:found|returned))?)[。.!！]?", message,
+            )
             error_text = re.match(
                 r"(?:service (?:temporarily )?unavailable|(?:internal )?server error)\b"
                 r"|服务(?:暂时?)?不可用|(?:服务器|上游|服务|系统|未知)(?:故障|错误|异常)", detail,
             )
-            if (explicit_503 or (error_envelope and not count)
+            if (explicit_503 or ((error_envelope or explicit_error) and not count)
                     or (prefix and (not detail or prefix[1] or prefix[2].strip()))
                     or error_text
                     or signal in {Signal.DATA_MISSING, Signal.RATE_LIMITED}):
