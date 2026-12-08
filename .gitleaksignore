@@ -45,3 +45,7 @@ c57843f1dc14b108a2a638e63504e6b85507f0cf:docs/strategies/T-R86/README.md:S7-stat
 
 # 历史日报的 missing() 把这一行的固定字符串写入缺口说明。定时扫描 47193310980 误判该业务标识。
 7e8c655cd702806ba922bd3bbc549b0ad73b1c5c:src/backend/app/reports/dimensions.py:generic-api-key:245
+
+# 字段名 f.ann_risk_count_10d，云端定时 secret-scan run 48002392458。
+# T-O1208-GITLEAKS-HIST 编排者裁定按指纹加白、备份分支不删。
+ebdab403cc06ae3fb2c39457553d678c24251793:docs/reviews/cross-review-R1-R19.md:generic-api-key:385
