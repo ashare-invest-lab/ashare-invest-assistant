@@ -859,7 +859,7 @@ L3 策略实例 strategy_instances → 扫描 → 候选信号 candidate_signals
 | `SAME_DIRECTION_PLAN_EXISTS` | 已有同向的有效计划 | 该计划进入终止状态 | plan_change |
 | `CONFLICTS_CONFIRMED_PLAN` | 与已确认的计划方向相反 | 用户修改或关闭该计划（`user_action`） | user_action |
 | `BLOCKLISTED` | 在用户禁投名单中 | 用户将其移出名单 | user_action |
-| `COOLING_OFF` | 冷静期（例如止损后 N 个交易日，或用户设置） | `now >= cooling_until` | schedule |
+| `COOLING_OFF` | 冷静期（例如止损后 N 个交易日，或用户设置） | `now >= cooling_until`（按仍有效限制重查，等号到期） | schedule |
 | `LOSS_STREAK_PAUSE` | 连续亏损或回撤触发暂停（RC5） | 用户确认恢复，或暂停期满 | user_action / schedule |
 | `STRATEGY_CONFLICT` | 本人启用的其他策略对同一证券给出相反方向的候选信号（按 P4 并列展示，不自动拟定草案） | 用户选择采用某一方（`user_action`），或冲突消失（重评后方向一致） | user_action / tick |
 | `USER_MUTED` | 用户手动屏蔽该证券或策略 | 取消屏蔽，或到达 `mute_until` | user_action / schedule |
@@ -3871,7 +3871,7 @@ admin:
 **4. 与 single-egress 锁、停机标志的关系**
 - 检查顺序：`live_budget_issue` → STOP/HALT 文件 → single-egress lease（非阻塞）→ batch 事务内 grant/eligible（含 `upstream_halted`）→ 读密钥、建 TEMP（R13）→ 每个数据集依次：STOP/HALT → 预约事务 eligible → `mairui_get`（HALT → lease → core 注册/rehydrate → next_call → 发 socket 前最后一次 HALT）→ socket → 若限流则 HALT → `core.complete` → `upstream_halted`。
 - 锁的层级：single-egress 会话锁在最外层（lease 仅由 `single_egress` 签发，mairui_get 核验签发标识与锁仍被本会话持有）；`ingest:ip_limit:{user}` 事务锁在内层，准入全程（取锁＋读证书＋rehydrate＋SAVEPOINT flush）在一条连接一个事务内、墙钟 ≤3s（T-A91 M-b；准入路径用 `SET LOCAL` 覆盖引擎级超时，tick 路径仍用引擎级 `lock_timeout=2000`）；batches/master_runs 的 FOR UPDATE 在各自的短事务里。规则：不在持有 ip_limit 锁或任何未提交事务时取 single-egress；`mairui_get` 必须在调用方没有打开事务时调用；不在任何事务内发 HTTP。`tick_ingest_core` 只取 ip_limit 锁、不取 single-egress，所以没有环。worker 侧的 `mairui_daily_outbox`、`master.mairui_risk_snapshot` 锁不在 ingest 进程里，不嵌套。
-- 停机标志（HALT 文件和库 `upstream_halted`）优先级最高：任何 core 状态（包括 user_reset、换证书）都不能越过它们。egress 和 core 都不清 HALT，解除仍按 runbook ingest-halt.md 由用户本人确认。
+- 停机标志（HALT 文件和库 `upstream_halted`）优先级最高：任何 core 状态（包括 user_reset、换证书）都不能越过它们。egress 和 core 都不清 HALT，解除仍按 runbook ingest-halt.md，并由 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。
 - R13：TEMP 只在拿到 lease 并通过 batch 检查之后创建，任何拒绝路径都由 `process` 的 finally `remove_owned` 清理。残留普通文件替换、非普通文件拒绝的语义不变。egress 不碰 TEMP。
 
 **5. 验收用例（T-A91 修订后 34 条，见本节末 T-A91 表；T-A89 修订后 28 条 = 原 A1–A24 +4；都要先红后绿；普通模式和 `-O` 都跑；只用假 transport、一次性无网 PG，conftest 屏蔽麦蕊 DNS；自测不得有空断言，禁止 `or True` / `assert True` 一类 L-b）**
@@ -4003,6 +4003,7 @@ T-O01 → T-O08 → T-B01 → T-B02 → T-B02a → **T-B04a（`ingest`）** → 
 29. **计划确认的严格程度**——**【已定 2026-11-01】（架构师默认）**：人工判断清单必答 3 条；超出草案区间需二次确认。
 30. **冷却与有效期**——**【已定 2026-11-01】（架构师默认）**：同模板同证券冷却 3 个交易日；候选信号有效期 做T 当日 14:50、短线 1 日、波段 5 日、中长线 20 日。
 31. **止损后冷静期**——**【已定 2026-11-01】（架构师默认）**：功能提供，默认关闭，N=3。
+    - RS-03（T-M1206-CD-03）#865 实现中，最终 SHA 与同头用例证据【待最终头核】。开关开启时取配置 N，止损日之后第 N 个开市日北京时间 15:00 到期。N 的研究出处与取值依据、吞吐、真实 PG 死锁验收及前端 mocks 差距见契约 §7.11.2、§9。
 32. **策略健康度阈值**——**【已定 2026-11-01】（架构师默认）**：weight < 0.8 持续 5 日 → 观察中；< 0.6 持续 20 日 → 提示复审；≥ 0.9 持续 10 日 → 恢复；退役须管理员确认。
 
 **H. 新增问题**

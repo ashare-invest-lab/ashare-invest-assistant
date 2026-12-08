@@ -65,7 +65,7 @@ from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_amount_unit import parser_sha256
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
-from app.marketdata.daily_finality import EARLY_FINAL
+from app.marketdata.daily_finality import EARLY_FINAL, is_final_daily_bar
 from app.marketdata.local_daily_reference import replaceable_local_day
 from app.marketdata.timestamps import parse_zoned_timestamp
 from app.master.vendor import licence_available
@@ -1748,7 +1748,11 @@ def _publish_routine_close(
                 return
             if received.date() != item["trade_date"] or received.time() <= dt.time(15):
                 return
-            fresh = status == "ok" and _routine_close_complete(conn, item, now)
+            fresh = (
+                status == "ok"
+                and is_final_daily_bar(item["trade_date"], fetched_at)
+                and _routine_close_complete(conn, item, now)
+            )
     except Exception as exc:  # noqa: BLE001 - the post-commit read is best-effort.
         log.warning("daily_bars_close_read_failed: %s", type(exc).__name__)
         return

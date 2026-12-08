@@ -317,7 +317,6 @@ def future(world: World, path: str) -> None:
     ])
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_quotes_1500(world: World) -> None:
     closing_bell(world, "/quotes")
 
@@ -326,12 +325,10 @@ def test_rt03_quotes_1710(world: World) -> None:
     finality(world, "/quotes")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_quotes_lunch(world: World) -> None:
     lunch(world, "/quotes")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_quotes_closed(world: World) -> None:
     closed(world, "/quotes")
 
@@ -340,7 +337,6 @@ def test_rt03_quotes_future(world: World) -> None:
     future(world, "/quotes")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_terminal_1500(world: World) -> None:
     closing_bell(world, "/terminal")
 
@@ -350,12 +346,10 @@ def test_rt03_terminal_1710(world: World) -> None:
     finality(world, "/terminal")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_terminal_lunch(world: World) -> None:
     lunch(world, "/terminal")
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_terminal_closed(world: World) -> None:
     closed(world, "/terminal")
 
@@ -878,7 +872,6 @@ def test_rt03_quotes_empty_and_malformed_codes(world: World) -> None:
     assert empty == expected
 
 
-@pytest.mark.xfail(strict=True, reason="T-M1206-RT-03-ADJ-01")
 def test_rt03_quotes_empty_cache_uses_not_yet_published_gap(world: World) -> None:
     """L-046 / T-B170：§1.1 将目标 reason 与已知主线缺口分别记录。"""
     (item,) = world.get("/quotes", codes=WATCH)["items"]

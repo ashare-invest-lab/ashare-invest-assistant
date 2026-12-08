@@ -90,7 +90,7 @@
 - **主源**：按 [multi-source-ingest.md](contracts/multi-source-ingest.md) §2.2 与 [trading-calendar-exrights.md](contracts/trading-calendar-exrights.md) §2，使用 DS `sessions.merged_calendar` 的合并日历。
 - **核对源**：tdx-pack hsjday 里 sh000001.day 的交易日序列（1990-12-19 起，0 次麦蕊），只作核对、不定义日历。本单离线统计：2023 年 242 天，其中 11-13 以后 35 天；2024 年 242 天；2025 年 243 天；2026 年到 11-10 共 205 天。与 [T81] 麦蕊已观测的 35/242/243 天、2026 年到 11-13 的 208 天逐年一致。
 - **未来年份**：用交易所年度休市安排公告补，具体链接未核（未验证）。
-- **可选核对**：麦蕊 `/tcalendar/list/{年}`，3 年需 3 次调用，属于真调麦蕊，须用户本人批准。
+- **可选核对**：麦蕊 `/tcalendar/list/{年}`，3 年需 3 次调用，属于真调麦蕊，须用户本人批准。（现行口径见 [threat-model](threat-model.md)「硬红线」）
 - 复测前钉一份日历并记 sha [R69 D10]。
 
 ### 4.2 复权因子

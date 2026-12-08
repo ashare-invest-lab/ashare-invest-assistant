@@ -14,10 +14,10 @@
 
 ### 1. 数据就绪
 
-- 触发：17:15 例行取数，17:30 分析过闸时惰性建快照；新加入标的的补历史入口按 `docs/contracts/daily-bars-source.md` §9.2，开市日 [17:00, 17:45) 延后。真调麦蕊、恢复出网、backfill --apply、通达信真实全量导入——关口：需用户本人批准。
+- 触发：17:15 例行取数，17:30 分析过闸时惰性建快照；新加入标的的补历史入口按 `docs/contracts/daily-bars-source.md` §9.2，开市日 [17:00, 17:45) 延后。真调麦蕊、恢复出网、backfill --apply——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。
 - 输入：交易日历、本人合格持仓与有效自选、已有日 K、本人有效数据许可及来源绑定；输出：取数运行状态、owned 快照或明确缺口。
 - 现有模块：`src/backend/app/workers/jobs.py` 的 `slot_jobs`、`beat_slots`；`src/backend/app/marketdata/daily_bars.py` 的 `daily_universe`、`daily_bars_fetch_task`；`src/backend/app/ingest/daily_bars_consumer.py` 的 `tick`、`process`；`src/backend/app/marketdata/daily_snapshot.py` 的 `daily_bars_ready`、`build_owned_snapshot`。
-- 缺口：`daily_bars_fetch_task` 尚无 codes 入参；`src/backend/app/workers/ingest.py` 的 `write_heartbeat` 未向日 K tick 注入 transport/page_days；DB halted 恢复入口待实现，解除 HALT——关口：需用户本人批准。对应 `docs/contracts/C2-successors.md` (a)–(c)。
+- 缺口：`daily_bars_fetch_task` 尚无 codes 入参；`src/backend/app/workers/ingest.py` 的 `write_heartbeat` 未向日 K tick 注入 transport/page_days；DB halted 恢复入口待实现，解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。对应 `docs/contracts/C2-successors.md` (a)–(c)。
 - 边界：通达信日线与 gbbq 入库、历史分钟 parquet + 目录表属于 T-B143；日报、today、owned 快照仍不读 tdx_local。日历与复权缺口按 PN-03 收口；来源绑定须核实，不能把 T-B141 通过当成用户库已经完成迁移（`docs/contracts/multi-source-ingest.md` §1、§4–§6；PR #141（T-B143）与团队 `reports/T-B143.md`；`docs/mairui-fit-matrix.md` §3、§6）。
 
 ### 2. 信号
@@ -36,7 +36,7 @@
 
 - 触发：17:30 起，风控后归档建议；analyze 成功或失败转入重试/最终失败后链式推 REPORT；输入：各策略结论与不可变证据；输出：建议链、六维日报、分歧与缺口、today 入口。
 - 现有模块：`src/backend/app/workers/assembly.py` 的 `archive_conclusions`；`src/backend/app/suggestions/service.py` 的 `archive`；`src/backend/app/reports/service.py` 的 `build`；`src/backend/app/reports/dimensions.py` 的 `build`；`src/backend/app/aggregates/service.py` 的 `today`；`src/backend/app/workers/daily.py` 的 `report_task`、`recover_task`。
-- 缺口：沿 P2N-04/05 验证真实产物到页面的接线，不能把空集合当缺口解决；策略详情待 T-A151 补只读路由。解释优先模板，LLM 不改动作；对外发送——关口：需用户本人批准（`docs/plan-phase2-next.md` §2 P2N-04、P2N-05、P2N-09；`docs/contracts/strategy-detail.md` §0、§2–§6）。
+- 缺口：沿 P2N-04/05 验证真实产物到页面的接线，不能把空集合当缺口解决；策略详情待 T-A151 补只读路由。解释优先模板，LLM 不改动作；以用户名义对外发送——关口：需用户本人批准（`docs/plan-phase2-next.md` §2 P2N-04、P2N-05、P2N-09；`docs/contracts/strategy-detail.md` §0、§2–§6）。
 - 后续交互复用 `src/backend/app/plans/drafts.py` 的 `generate`、`confirm`，仅用户显式请求，simulating 禁草案；站内能力复用 `src/backend/app/notify/service.py` 的 `append`、`src/backend/app/notify/transport.py` 的 `publish`，不据函数存在宣称盘后投递已接通（`docs/plan.md` §8；`docs/plan-phase2-next.md` §2 P2N-06、P2N-07）。
 
 ### 5. 复盘
@@ -54,10 +54,10 @@
 | 日常取数 / 分析截止 / 完成版起点 | 17:15 / 17:30 / 17:10（北京） | `docs/contracts/daily-snapshot-from-bars.md` §11.3；`src/backend/app/workers/jobs.py` 的 `DAILY_BARS_FETCH_TIME`；`src/backend/app/marketdata/daily_snapshot.py` 的 `ANALYZE_AS_OF`、`FINAL_AFTER` |
 | 日报 / today 逾时 | analyze 结束后链式 REPORT；17:45 起 not_yet 才逾时，宽限 15 分钟 | `docs/contracts/daily-bars-source.md` §9.1；`docs/contracts/today-view.md` §9 |
 | 历史窗口 / 避让时段 | 近 3 年；开市日 [17:00, 17:45) 补历史/回填延后 | `docs/contracts/daily-bars-source.md` §9.2–§9.3 |
-| 日常 / 回填批预算 | 当前均为 0；开放值分别 500 / 2,000 次 transport/批；开放——关口：需用户本人批准 | `docs/contracts/daily-bars-source.md` §9.3–§9.4；`src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_BATCH_LIMIT`、`DAILY_BARS_BACKFILL_BATCH_LIMIT` |
+| 日常 / 回填批预算 | 当前均为 0；开放值分别 500 / 2,000 次 transport/批；开放——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/contracts/daily-bars-source.md` §9.3–§9.4；`src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_BATCH_LIMIT`、`DAILY_BARS_BACKFILL_BATCH_LIMIT` |
 | 批型硬边界 | 日常 500，回填 2,000；不互借，不等于每日总量上限 | `src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_DAILY_BATCH_CEILING`、`DAILY_BARS_BATCH_CEILING`；`docs/contracts/daily-bars-source.md` §8.1、§9.3 |
 | 回填最晚启动 | 北京时间 ≥22:45:00（含）拒绝新批；待实测但已裁定默认生效，不中断已开始批 | 团队 `reports/T-B142-review.md`；`src/backend/app/ingest/daily_bars_plan.py` 的 `BACKFILL_LATEST_START`、`backfill_start_blocked` |
-| 跨日 / 熔断 | 北京自然日跨零点旧批失效；STOP/HALT/103/429/503 整批停、不续接；解除 HALT——关口：需用户本人批准 | 团队 `reports/T-A150.md`；`docs/contracts/C2-successors.md` (b)–(c) |
+| 跨日 / 熔断 | 北京自然日跨零点旧批失效；STOP/HALT/103/429/503 整批停、不续接；解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | 团队 `reports/T-A150.md`；`docs/contracts/C2-successors.md` (b)–(c) |
 | live adapter 节奏 / 分页 | 单连接、请求间隔至少 2 秒；page_days 与无更早历史响应字段未验证，默认不生效；history_confirmation 默认 None | `docs/contracts/C2-successors.md` (c)；不得用 `docs/mairui-fit-matrix.md` §1 的单次历史样本代替分页验证 |
 | 范围 | 本人合格持仓 ∪ 有效自选；全市场只存不推，market 开关约定默认 False、实现待补 | `docs/contracts/daily-bars-source.md` §8.2、§9.6；`docs/contracts/C2-successors.md` (a) |
 | 日线单位 / 来源 | 库存 none；量为股（麦蕊日线 v×100），额为元；麦蕊后到替换 tdx_local 是唯一跨源替换，须先留对账记录 | `docs/contracts/multi-source-ingest.md` §2.4、§2.5、§4；现行实现对齐交 T-B143/PN-03 |
@@ -73,16 +73,16 @@ PN 为暂定编号，由编排者正式编号；负责与 Codex 档位均为建�
 | 暂定编号 | 标题 | 负责 | 建议 Codex 档位 | 依赖（等待编号） | 验收（一句） |
 |---|---|---|---|---|---|
 | PN-01 | 定稿契约与当前实现差异收口 | Grok | L3 | T-A150、T-A151、T-A152、T-A153 | 按四份定稿及 T-B142 评审列出已兑现/待实现项（§9.3 的 503、跨日与 22:45 含等于边界由 PR #131 落文，本单只核对），不重开已裁定问题。 |
-| PN-02 | C2(b) DB halted 人工恢复入口 | Grok | L3 | PN-01 | `docs/contracts/C2-successors.md` (b) 的 dry-run、精确范围、审计、最小权限及不重排队用例通过；解除 HALT——关口：需用户本人批准。 |
+| PN-02 | C2(b) DB halted 人工恢复入口 | Grok | L3 | PN-01 | `docs/contracts/C2-successors.md` (b) 的 dry-run、精确范围、审计、最小权限及不重排队用例通过；解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。 |
 | PN-03 | 日历、gbbq 与多源读写对齐 | Grok | L3 | PN-01、T-B143 | 按 `docs/contracts/multi-source-ingest.md` §2、§4–§6 验证历史日历、复权缺口、替换留证与日报排除 tdx_local；未验证算法保持关闭。主线契约见 [trading-calendar-exrights.md](contracts/trading-calendar-exrights.md) §1–§11。 |
 | PN-04 | C2(a) 新标的 codes 与研究范围守卫 | Grok | L2 | PN-01、PN-03 | `docs/contracts/C2-successors.md` (a) 的子集校验、codes 幂等续接、日常额度、延后及 market 默认拒绝全部离线通过。 |
-| PN-05 | C2(c) 日 K live adapter 离线接线 | Grok | L3 | PN-01、PN-02、T-B141、T-B142 | `docs/contracts/C2-successors.md` (c) 的默认未接线、持有租约、停止及零出网用例通过，K3 绑定核实留证；真调麦蕊——关口：需用户本人批准。 |
+| PN-05 | C2(c) 日 K live adapter 离线接线 | Grok | L3 | PN-01、PN-02、T-B141、T-B142 | `docs/contracts/C2-successors.md` (c) 的默认未接线、持有租约、停止及零出网用例通过，K3 绑定核实留证；真调麦蕊——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批。 |
 | PN-06 | 盘后信号、风险、建议与跟踪缺口收敛 | Grok | L3 | PN-03、PN-04、PN-05 | 复用 P2N-02/03/04，在合成源串起五段，晚到/缺数仍出有缺口日报，同输入幂等且旧修订不变。主线契约见 [post-close-synthetic-loop.md](contracts/post-close-synthetic-loop.md) §1–§11。 |
 | PN-07 | 策略版本与知识卡只读关联 | Grok | L2 | PN-01、T-A151 | `docs/contracts/strategy-detail.md` §2–§6 的读取、版本绑定、分页与越权行为逐项覆盖，空态不猜关联。 |
 | PN-08 | today、日报、风险与策略详情实联 | DS 团队 | L2 | PN-06、PN-07 | 按 P2N-05、`docs/contracts/today-view.md` §1、§7–§9 展示缺口、分歧和模拟结果，仅 ready 时取日报，跨时区显示一致。 |
 | PN-09 | 盘后闭环定点测试与覆盖缺口 | DS 团队 | L2 | PN-06、PN-07、PN-08 | 按 P2N-10 首切片报告隔离、PIT、不可变性、恢复与零外呼证据，覆盖率缺口按既有门槛交编排者集中收口。 |
 | PN-10 | 公开数据与口径交叉核对 | DS 团队 | L2 | PN-01、PN-03、T-A152、T-A153 | 按矩阵 §3–§5 与多源契约 §2、§6 整理日历、单位、来源差异，无法核实者保持未验证，不据核对自行升级特征。 |
-| PN-11 | 本地栈与迁移版本同步准备 | DS 团队 | L2 | T-B143、PN-09、PN-10 | 按 PR #141（T-B143）与团队 `reports/T-B143.md` 核对镜像、迁移、只读挂载及文件校验并交可审阅清单；生产部署、通达信真实全量导入——关口：需用户本人批准。 |
+| PN-11 | 本地栈与迁移版本同步准备 | DS 团队 | L2 | T-B143、PN-09、PN-10 | 按 PR #141（T-B143）与团队 `reports/T-B143.md` 核对镜像、迁移、只读挂载及文件校验并交可审阅清单；生产部署——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否指国内服务器生产部署未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准；通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩。 |
 | PN-12 | 阶段评审与合并收口 | Grok | L3 | PN-01–PN-11 | 沿 P2N-10 集中评审首切片及 T-A150 K1–K3，合并与生产启用分开记录，未验证项与用户批准关口均可追溯。 |
 
 T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单；§7 原占位冲突见待裁定（[PN-03](contracts/trading-calendar-exrights.md) §10–§11、[PN-06](contracts/post-close-synthetic-loop.md) §10–§11）。
@@ -93,14 +93,14 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 
 | 流程位置 / 动作 | 关口 | 出处 |
 |---|---|---|
-| 数据就绪：真调麦蕊（含验证、首次小实调） | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；`docs/contracts/C2-successors.md` (c) |
-| 本地栈交付后：生产部署 | 关口：需用户本人批准 | `docs/plan.md` §8 T-B79；`docs/plan-phase2-next.md` §2 P2N-10 |
+| 数据就绪：真调麦蕊（含验证、首次小实调） | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批 | `docs/plan-phase2-next.md` §1；`docs/contracts/C2-successors.md` (c) |
+| 本地栈交付后：生产部署 | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否指国内服务器生产部署未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/plan.md` §8 T-B79；`docs/plan-phase2-next.md` §2 P2N-10 |
 | 存储/维护：删用户数据（含保留策略清理） | 关口：需用户本人批准 | `docs/contracts/C2-successors.md` (b)；PR #141（T-B143）与团队 `reports/T-B143.md` |
-| 建议/通知或授权询问：对外发送 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；团队 `reports/T-A152.md` |
-| 熔断恢复：解除 HALT（文件与 DB 状态均包括） | 关口：需用户本人批准 | `docs/contracts/C2-successors.md` (b) |
+| 建议/通知或授权询问：以用户名义对外发送 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；团队 `reports/T-A152.md` |
+| 熔断恢复：解除 HALT（文件与 DB 状态均包括） | 关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | `docs/contracts/C2-successors.md` (b) |
 | 采集启用：恢复出网 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1 |
-| 历史补齐：backfill --apply | 关口：需用户本人批准 | `docs/contracts/daily-bars-source.md` §9.4、§9.7；`docs/contracts/C2-successors.md` (b) |
-| 多源同步：通达信真实全量导入 | 关口：需用户本人批准 | PR #141（T-B143）与团队 `reports/T-B143.md` |
+| 历史补齐：backfill --apply | 关口：按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否属「`--apply` 续批」未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准 | `docs/contracts/daily-bars-source.md` §9.4、§9.7；`docs/contracts/C2-successors.md` (b) |
+| 多源同步：通达信真实全量导入 | 关口：已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩（见 [threat-model](threat-model.md)「硬红线」） | PR #141（T-B143）与团队 `reports/T-B143.md` |
 
 ## §5 T-B141 后续单草稿
 
@@ -150,7 +150,7 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 
 1. **日历来源表述冲突**：矩阵 §4.1/§6 用指数日线为主源，多源契约 §2.2/§5 C8 用 merged_calendar、指数只核对；推荐以较新的 T-A153 定稿为实施口径，PN-01 同步矩阵表述（`docs/mairui-fit-matrix.md`；`docs/contracts/multi-source-ingest.md`）。
 2. **gbbq 因子落地前的验证责任**：方向已定，连乘式仍未验证；推荐 PN-03 提最小算法与时点证据、PN-10 独立核对、Grok 评审，关闭前沿现行缺口，不重开来源选择（`docs/contracts/multi-source-ingest.md` §2.5、§5 C5）。
-3. **T-B143 后续范围**：迁移随镜像、minute_bars 保留策略 1095 天、退市股日线兜底未完；推荐首切片只依赖所需日线/权息及目录迁移，退市兜底另派，不以历史分钟量扩充 PG；删用户数据、生产部署、通达信真实全量导入——关口：需用户本人批准（PR #141（T-B143）与团队 `reports/T-B143.md`；`docs/contracts/multi-source-ingest.md` §5–§6）。
+3. **T-B143 后续范围**：迁移随镜像、minute_bars 保留策略 1095 天、退市股日线兜底未完；推荐首切片只依赖所需日线/权息及目录迁移，退市兜底另派，不以历史分钟量扩充 PG；删用户数据——关口：需用户本人批准；生产部署——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批，本处是否指国内服务器生产部署未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准；通达信真实全量导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩（PR #141（T-B143）与团队 `reports/T-B143.md`；`docs/contracts/multi-source-ingest.md` §5–§6）。
 4. **T-B141 后续行为取舍**：推荐 FU-1 先明确 expires_on 的日期边界与重新 PUT 是否允许验证，不自行增加有效期阈值；FU-3 维持原 reset 语义并写明，行为变更另裁定（团队 `reports/T-B141-review3.md`「已知问题清单」第 1、3 条）。
 5. **首切片终点与后续排期**：推荐 PN-06/08/09 以 P2N-02/03/04/05/10 的盘后闭环为终点；P2N-01 映射复用，P2N-06–09 的盘中、计划反馈与增强解释另批派单，不重建已有模块（`docs/plan-phase2-next.md` §1–§3）。
 6. **T-A151 路由计数歧义**：§8 称四个只读路由，但 §2–§6 列出五类读取能力，另有生命周期等价路径；推荐 PN-07 按正文逐项验收，由编排者确认正式派单范围，不用摘要数量漏掉卡版本精确读取（`docs/contracts/strategy-detail.md` §2–§6、§8）。
@@ -170,24 +170,24 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 ### 7.2 整改步骤（按合并根因派单）
 
 先交付 S01 北交所路由、S02 日终定稿与版本链、S03 错误包络和限额统一，再集成其余 P1；同一步中的 P2 能力排后，不阻断 P1 验收。
-下表真调栏中的「须用户本人批准」均为执行关口；离线实现可先做，不能因派单、测试通过或 PR 合并而默认执行真调。
+下表真调栏所列真调均为执行关口，审批按 [threat-model](threat-model.md)「硬红线」两列表；离线实现可先做，不能因派单、测试通过或 PR 合并而默认执行真调。
 
 | 步骤号 | 内容 | 覆盖 A/B | 负责角色 | 对应已有单号或建议新单 | 依赖（前置步骤/单号/PR） | 是否需真调 | 验收信号 |
 |---|---|---|---|---|---|---|---|
-| S01 | 北交所历史分路由、920 判定共用映射；旧码识别后跳过，不自动转码；错后缀只读盘点。以源契 §10.2–§10.7 为准，BJ 单位未确认不写库。 | A01；B01 | 架构师、后端、测试、运维 | 已有 T-A157→T-B149；T-B146c 实测 | T-B146b 结论；PR #152；T-B143w 在 T-B149 前 | 实现不需；§10.7 剩余项需，须用户本人批准；仅引用 T-B146c 原授权 | 源契 §10.6 的全部 `test_ta157_*` 通过、CI 绿；只读 SQL 按代码/来源/日期及目标缺失、同值、异值输出计数；§10.7 各项逐项标已验证或未验证。 |
-| S02 | 日 K 完成版、同源非完成版替换和证据版本链；晚批指标/榜单独立留存。以快照契 §14 为准；替换仅待 T-A156 定稿后实施，不倒灌旧快照。 | A02、A03、A04；B14、B20、B33 | 架构师、后端、测试、运维 | 已有 T-A156、T-B148；建议新单 T-B151、T-T83 | S01；T-A156 在 T-B146b 后；T-B148 依赖 PR #150、T-B143w、T-B149 | 离线不需；补取需，须用户本人批准；真实条件更新亦需用户本人批准 | 非完成版只读统计有日期/标的/来源分布；T-A156 定稿；快照契 §14.3 用例及补写的 `test_backfill_rows_visible_next_snapshot` 通过；旧快照指纹不变。 |
-| S03 | 统一传输与业务错误包络、证书/模块权益、接口独立限流及加权配额；区分无效证书、缺包、参数错误、缺数据与停机，覆盖域名/重定向/解压和本人隔离。以源契 §9.3–§9.4、§10.5 为准。 | A05–A19、A39、A43 | 架构师、后端、测试、运维 | 建议新单 T-A160、T-B152、T-T83；复用 T-B146、T-B147、T-T82 | S01、S02 集成口径；T-B146 在 T-B144 后，T-B147 在 T-B145 后，T-T82 在 T-B146 后 | 合成包络不需；模块权益和出口实测需，须用户本人批准 | T-A160 定稿；合成 HTTP/文本/业务码矩阵全部有分类；停止后无重试/续接，预算拒绝时无外呼；T-T82 连库链及加权扣账、独立桶用例通过，CI 绿。 |
-| S04 | 沪深全历史窗口贯穿请求、规范化、落盘和重读；旧账本另列扩窗缺口；复权仍存 none，gbbq 缺因子保留 gap。以源契 §9.2、§10.4 及多源契 §2.5、§4 为准。 | A20、A21、A31；B02 | 后端、研究员、测试 | 已有 T-B149、T-B146c、T-T81；复用 PN-03 | S01–S03、S05 日历；T-A153；全历史实跑前须 §10.7 证据 | 实现不需；深度核验需，须用户本人批准；不沿用旧验证余额 | `test_ta157_optional_window_url`、`test_ta157_explicit_window`、`test_ta157_validate_early_bar`、`test_ta157_old_window_not_complete` 通过；首末日期/缺口/截断证据齐备才称完整。 |
-| S05 | 历史业务日历、未来覆盖与验证日历分离；麦蕊年历仅作可选核对，不能把验证消费者成功当业务日历已补齐。以多源契 §2.2、§5 C8 为准。 | B03 | 架构师、后端、测试、DS | 建议新单 T-A161、T-B153；复用 PN-03、PN-10 | S03；T-A153；矩阵 PR #136 表述同步 | 离线补齐不需；麦蕊核对需，须用户本人批准 | 合并日历与指数日集合差异清单、来源摘要及未覆盖年份可读；跨年窗口合成用例通过；未知未来日期保留 `calendar_not_covered`。 |
-| S06 | 主数据批次、全市场/多股快照统一过滤去重；科创和京市名单先规范，专用盘口为后续旁证；快照不代替最终历史日 K。以源契 §9.6 为准。 | A33、A34；B04、B05、B25、B26 | 架构师、后端、测试 | 建议新单 T-A162、T-B154、T-T83 | S01、S03、S05；P1 先接 B04/B05，P2 盘口后排 | 合成适配不需；快照端点核验需，须用户本人批准 | 非 A 股/重复/错市场/旧批次被剔除的计数可读；多股分批边界、HTTP 成功业务失败负例通过；全市场行不扩大 owned 日报范围。 |
-| S07 | instrument、历史涨跌停价与 sf 分开解释；缺字段、缺行、零成交不等同可交易或停牌；用时点状态支撑风控。以多源契 §2.6、§3.1 为准。 | A32；B06 | 研究员、后端、测试 | 建议新单 T-B155、T-R73；复用 T-T81 | S01–S03、S05、S06；矩阵 §3 | 离线不需；价格边界与字段核对需，须用户本人批准 | 合成停牌/正常/缺字段/零量/缺行用例区分结果；非完成或未知状态不能给可执行结论；普通、Pro、full 同名字段不互套。 |
-| S08 | 财务三表、每股指标、股本分红按披露时点和首次可见时点留版本；京市财务、季度横截面及机构持股为 P2 扩展。以矩阵 §5 N2 的参考结论门禁为准。 | A22、A37；B07、B08、B27、B30、B31 | 架构师、研究员、后端、测试 | 建议新单 T-A163、T-B156、T-R73、T-T84 | S03、S05–S07；`docs/mairui-verified.md` ①–⑨ | 合成 PIT 不需；修订语义/单位等核验需，须用户本人批准 | T-A163 明确 jzrq/plrq/first_seen 与版本选择；合成更正前后查询不先知；①–⑨逐项有结论或未验证，币种/股类/送转不明仍 null，不关闭相关门禁。 |
-| S09 | 公告/问答时间与事件出处，五股池持续留存、竞价结果及投资参考分数据日；P1 先接公告，不把标题当正文或盘后竞价当盘中信号。以矩阵 §5 N5/N6 为准。 | A25、A35、A38；B09、B13、B15、B29 | 研究员、后端、测试 | 建议新单 T-A164、T-B157、T-T84 | S02、S03、S05、S06 | 离线不需；接口过滤与覆盖核验需，须用户本人批准 | 日期精度公告次日生效用例通过；缺正文有 gap；股池历史缺口不补造；竞价/两融/大宗按数据归属日查询，参数边界未知仍标未验证。 |
-| S10 | 资金流区间分片与单日补洞统一；板块和个股批量排名作口径对照，缺日不补零、金额不等同逐笔净买。以矩阵 §5 N3 为准，维持 declared。 | A23、A24；B10、B32 | 研究员、后端、测试 | 建议新单 T-B158、T-R74、T-T84 | S03、S05、S06；与 S09 共享可见时点约定 | 离线不需；单位/阈值实测需，须用户本人批准 | 成对日期、自然日分片、单日路径及去重用例通过；缺日统计可复核；单位/大单阈值无证据不晋级，刷新冲突不决定排程。 |
-| S11 | 指数基准、行业树和成分版本接入信号/风控/复盘；行业当前归属标非时点，北向季频只作 P2 背景。以矩阵 §4.3、§5 N1 为准，不自行改卡。 | A41；B11、B12、B34 | 架构师、研究员、后端、DS | 建议新单 T-A165、T-B159、T-R74；复用 PN-10 | S03、S05、S06；矩阵 PR #136 | 离线历史核对不需；指数增量/成分核验需，须用户本人批准 | 股票/指数同号不会串读；行业树与成分留采集版本；板块名称编码用例通过；基准缺日可见，过渡基准与卡面差异显式展示。 |
-| S12 | P2 分钟历史补底与当日增量：latest 不补长缺口，today 清键回查 history，full 年片补近端；逐笔仅低频复盘。以多源契 §1、§3–§4 为准。 | A27、A28、A29、A30、A36；B16、B17、B18、B19、B28 | 架构师、后端、研究员、测试 | 建议新单 T-A166、T-B160、T-R75、T-T85 | P1 闭环交付后；S03、S05、S06；T-T81 | 离线不需；时间标签/量单位/深度核验需，须用户本人批准 | 合成年片加近端数据按时间去重、清键不判停牌；字段未确认不写；离线分钟仍为文件加目录，`test_msi_minute_not_written_to_pg` 通过。 |
-| S13 | P2 因子元数据、批取筛选、排名历史和日内主题：按计算版本留痕、分窗核对；加权计次复用 S03，派生值仅交叉核验。 | A26、A40；B21、B22、B23、B24 | 架构师、研究员、后端、测试 | 建议新单 T-A167、T-B161、T-R75、T-T85 | P1 闭环交付后；S03、S08、S10、S11；日内主题另依赖 S12 | 离线不需；因子回写/PIT 核验需，须用户本人批准 | 元数据变更可追踪，不硬编码因子总数；历史分窗去重及 POST 分批用例通过；空值不补零；历史可变性未验证时不做时点回测结论。 |
-| S14 | P3 观察：转债、基金行情/净值及基金数据中心暂不接；超出当前 A 股盘后主线，不能复用股票路径或把净值当成交价。 | A42；B35、B36、B37 | 研究员、架构师 | 暂不派单；复审建议并入 T-R75 | P1 终点及扩展范围另裁定 | 暂不需；以后启用仍须用户本人批准真调 | 观察清单保留接口开放状态和数据类型边界，无新增采集任务；未开放能力不列交付承诺。 |
+| S01 | 北交所历史分路由、920 判定共用映射；旧码识别后跳过，不自动转码；错后缀只读盘点。以源契 §10.2–§10.7 为准，BJ 单位未确认不写库。 | A01；B01 | 架构师、后端、测试、运维 | 已有 T-A157→T-B149；T-B146c 实测 | T-B146b 结论；PR #152；T-B143w 在 T-B149 前 | 实现不需；§10.7 剩余项需，按 [threat-model](threat-model.md)「硬红线」两列表审批；仅引用 T-B146c 原授权 | 源契 §10.6 的全部 `test_ta157_*` 通过、CI 绿；只读 SQL 按代码/来源/日期及目标缺失、同值、异值输出计数；§10.7 各项逐项标已验证或未验证。 |
+| S02 | 日 K 完成版、同源非完成版替换和证据版本链；晚批指标/榜单独立留存。以快照契 §14 为准；替换仅待 T-A156 定稿后实施，不倒灌旧快照。 | A02、A03、A04；B14、B20、B33 | 架构师、后端、测试、运维 | 已有 T-A156、T-B148；建议新单 T-B151、T-T83 | S01；T-A156 在 T-B146b 后；T-B148 依赖 PR #150、T-B143w、T-B149 | 离线不需；补取需，按 [threat-model](threat-model.md)「硬红线」两列表审批；真实条件更新亦按 [threat-model](threat-model.md)「硬红线」两列表审批；若属删改用户数据，归该表用户本人批准列「删除用户数据」（见本节 §7.7） | 非完成版只读统计有日期/标的/来源分布；T-A156 定稿；快照契 §14.3 用例及补写的 `test_backfill_rows_visible_next_snapshot` 通过；旧快照指纹不变。 |
+| S03 | 统一传输与业务错误包络、证书/模块权益、接口独立限流及加权配额；区分无效证书、缺包、参数错误、缺数据与停机，覆盖域名/重定向/解压和本人隔离。以源契 §9.3–§9.4、§10.5 为准。 | A05–A19、A39、A43 | 架构师、后端、测试、运维 | 建议新单 T-A160、T-B152、T-T83；复用 T-B146、T-B147、T-T82 | S01、S02 集成口径；T-B146 在 T-B144 后，T-B147 在 T-B145 后，T-T82 在 T-B146 后 | 合成包络不需；模块权益和出口实测需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | T-A160 定稿；合成 HTTP/文本/业务码矩阵全部有分类；停止后无重试/续接，预算拒绝时无外呼；T-T82 连库链及加权扣账、独立桶用例通过，CI 绿。 |
+| S04 | 沪深全历史窗口贯穿请求、规范化、落盘和重读；旧账本另列扩窗缺口；复权仍存 none，gbbq 缺因子保留 gap。以源契 §9.2、§10.4 及多源契 §2.5、§4 为准。 | A20、A21、A31；B02 | 后端、研究员、测试 | 已有 T-B149、T-B146c、T-T81；复用 PN-03 | S01–S03、S05 日历；T-A153；全历史实跑前须 §10.7 证据 | 实现不需；深度核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批；不沿用旧验证余额 | `test_ta157_optional_window_url`、`test_ta157_explicit_window`、`test_ta157_validate_early_bar`、`test_ta157_old_window_not_complete` 通过；首末日期/缺口/截断证据齐备才称完整。 |
+| S05 | 历史业务日历、未来覆盖与验证日历分离；麦蕊年历仅作可选核对，不能把验证消费者成功当业务日历已补齐。以多源契 §2.2、§5 C8 为准。 | B03 | 架构师、后端、测试、DS | 建议新单 T-A161、T-B153；复用 PN-03、PN-10 | S03；T-A153；矩阵 PR #136 表述同步 | 离线补齐不需；麦蕊核对需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 合并日历与指数日集合差异清单、来源摘要及未覆盖年份可读；跨年窗口合成用例通过；未知未来日期保留 `calendar_not_covered`。 |
+| S06 | 主数据批次、全市场/多股快照统一过滤去重；科创和京市名单先规范，专用盘口为后续旁证；快照不代替最终历史日 K。以源契 §9.6 为准。 | A33、A34；B04、B05、B25、B26 | 架构师、后端、测试 | 建议新单 T-A162、T-B154、T-T83 | S01、S03、S05；P1 先接 B04/B05，P2 盘口后排 | 合成适配不需；快照端点核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 非 A 股/重复/错市场/旧批次被剔除的计数可读；多股分批边界、HTTP 成功业务失败负例通过；全市场行不扩大 owned 日报范围。 |
+| S07 | instrument、历史涨跌停价与 sf 分开解释；缺字段、缺行、零成交不等同可交易或停牌；用时点状态支撑风控。以多源契 §2.6、§3.1 为准。 | A32；B06 | 研究员、后端、测试 | 建议新单 T-B155、T-R73；复用 T-T81 | S01–S03、S05、S06；矩阵 §3 | 离线不需；价格边界与字段核对需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 合成停牌/正常/缺字段/零量/缺行用例区分结果；非完成或未知状态不能给可执行结论；普通、Pro、full 同名字段不互套。 |
+| S08 | 财务三表、每股指标、股本分红按披露时点和首次可见时点留版本；京市财务、季度横截面及机构持股为 P2 扩展。以矩阵 §5 N2 的参考结论门禁为准。 | A22、A37；B07、B08、B27、B30、B31 | 架构师、研究员、后端、测试 | 建议新单 T-A163、T-B156、T-R73、T-T84 | S03、S05–S07；`docs/mairui-verified.md` ①–⑨ | 合成 PIT 不需；修订语义/单位等核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | T-A163 明确 jzrq/plrq/first_seen 与版本选择；合成更正前后查询不先知；①–⑨逐项有结论或未验证，币种/股类/送转不明仍 null，不关闭相关门禁。 |
+| S09 | 公告/问答时间与事件出处，五股池持续留存、竞价结果及投资参考分数据日；P1 先接公告，不把标题当正文或盘后竞价当盘中信号。以矩阵 §5 N5/N6 为准。 | A25、A35、A38；B09、B13、B15、B29 | 研究员、后端、测试 | 建议新单 T-A164、T-B157、T-T84 | S02、S03、S05、S06 | 离线不需；接口过滤与覆盖核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 日期精度公告次日生效用例通过；缺正文有 gap；股池历史缺口不补造；竞价/两融/大宗按数据归属日查询，参数边界未知仍标未验证。 |
+| S10 | 资金流区间分片与单日补洞统一；板块和个股批量排名作口径对照，缺日不补零、金额不等同逐笔净买。以矩阵 §5 N3 为准，维持 declared。 | A23、A24；B10、B32 | 研究员、后端、测试 | 建议新单 T-B158、T-R74、T-T84 | S03、S05、S06；与 S09 共享可见时点约定 | 离线不需；单位/阈值实测需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 成对日期、自然日分片、单日路径及去重用例通过；缺日统计可复核；单位/大单阈值无证据不晋级，刷新冲突不决定排程。 |
+| S11 | 指数基准、行业树和成分版本接入信号/风控/复盘；行业当前归属标非时点，北向季频只作 P2 背景。以矩阵 §4.3、§5 N1 为准，不自行改卡。 | A41；B11、B12、B34 | 架构师、研究员、后端、DS | 建议新单 T-A165、T-B159、T-R74；复用 PN-10 | S03、S05、S06；矩阵 PR #136 | 离线历史核对不需；指数增量/成分核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 股票/指数同号不会串读；行业树与成分留采集版本；板块名称编码用例通过；基准缺日可见，过渡基准与卡面差异显式展示。 |
+| S12 | P2 分钟历史补底与当日增量：latest 不补长缺口，today 清键回查 history，full 年片补近端；逐笔仅低频复盘。以多源契 §1、§3–§4 为准。 | A27、A28、A29、A30、A36；B16、B17、B18、B19、B28 | 架构师、后端、研究员、测试 | 建议新单 T-A166、T-B160、T-R75、T-T85 | P1 闭环交付后；S03、S05、S06；T-T81 | 离线不需；时间标签/量单位/深度核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 合成年片加近端数据按时间去重、清键不判停牌；字段未确认不写；离线分钟仍为文件加目录，`test_msi_minute_not_written_to_pg` 通过。 |
+| S13 | P2 因子元数据、批取筛选、排名历史和日内主题：按计算版本留痕、分窗核对；加权计次复用 S03，派生值仅交叉核验。 | A26、A40；B21、B22、B23、B24 | 架构师、研究员、后端、测试 | 建议新单 T-A167、T-B161、T-R75、T-T85 | P1 闭环交付后；S03、S08、S10、S11；日内主题另依赖 S12 | 离线不需；因子回写/PIT 核验需，按 [threat-model](threat-model.md)「硬红线」两列表审批 | 元数据变更可追踪，不硬编码因子总数；历史分窗去重及 POST 分批用例通过；空值不补零；历史可变性未验证时不做时点回测结论。 |
+| S14 | P3 观察：转债、基金行情/净值及基金数据中心暂不接；超出当前 A 股盘后主线，不能复用股票路径或把净值当成交价。 | A42；B35、B36、B37 | 研究员、架构师 | 暂不派单；复审建议并入 T-R75 | P1 终点及扩展范围另裁定 | 暂不需；以后启用真调仍按 [threat-model](threat-model.md)「硬红线」两列表审批 | 观察清单保留接口开放状态和数据类型边界，无新增采集任务；未开放能力不列交付承诺。 |
 
 ### 7.3 A/B 编号 → 步骤覆盖对照
 
@@ -281,14 +281,14 @@ T-B148 按其任务单顺带拒绝「回填批型＋空窗口」，是快照契 
 
 | 动作 | 关口与准备材料 |
 |---|---|
-| 真调麦蕊，含日历、权益、快照、历史、分钟和因子核验 | **需用户本人批准**；先列端点、次数、目的与停止条件；各步骤均不得借 T-B146c 扩端点或追加次数。 |
-| 生产部署 | **需用户本人批准**；提交版本、迁移、回滚和离线验收结果，CI 绿不等于批准部署。 |
+| 真调麦蕊，含日历、权益、快照、历史、分钟和因子核验 | **按 [threat-model](threat-model.md)「硬红线」两列表审批**；先列端点、次数、目的与停止条件；各步骤均不得借 T-B146c 扩端点或追加次数。 |
+| 生产部署 | **按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否指国内服务器生产部署未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准**；提交版本、迁移、回滚和离线验收结果，CI 绿不等于批准部署。 |
 | 删改用户数据，含错后缀库存修正、去重、跨源及同源条件替换 | **需用户本人批准**；先给只读分组计数、逐类差异、审计与回滚方案，不随启动或部署自动修库。 |
-| backfill --apply | **需用户本人批准**；先提交具体范围、批型预算、覆盖证据和原账本关联，不清空已完成标记伪造新额度。 |
+| backfill --apply | **按 [threat-model](threat-model.md)「硬红线」两列表审批；本处是否属「`--apply` 续批」未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准**；先提交具体范围、批型预算、覆盖证据和原账本关联，不清空已完成标记伪造新额度。 |
 | 恢复出网 | **需用户本人批准**；提交出口与进程核对方案，沿用任务适用授权，不因换域名或修路由默认恢复。 |
-| 解除 HALT（文件、数据库或证书相关停机） | **需用户本人批准**；保留原因、累计计数和停止证据；上游宣称次日恢复不等于本地获准续跑。 |
-| 通达信真实全量导入 | **需用户本人批准**；先核对来源清单、摘要、只读挂载和多源契验收；本节不扩展既往导入授权。 |
-| 对外发送或共享研究材料 | **需用户本人批准**；保留 A43 本人隔离边界，不把技术可读当分发授权。 |
+| 解除 HALT（文件、数据库或证书相关停机） | **按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批**；保留原因、累计计数和停止证据；上游宣称次日恢复不等于本地获准续跑。 |
+| 通达信真实全量导入 | **已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩**（见 [threat-model](threat-model.md)「硬红线」）；先核对来源清单、摘要、只读挂载和多源契验收（在用户电脑只读挂载通达信目录是否已被 t1110u 覆盖未验证，未证实前挂载仍须用户本人同意）；本节不扩展既往导入授权。 |
+| 以用户名义对外发送或共享研究材料 | **需用户本人批准**；保留 A43 本人隔离边界，不把技术可读当分发授权。 |
 
 T-B146c 唯一引用的专项授权：`/workspace/team/rules/TEAM-RULES.md`「11-14 21:53 MST｜用户 t1203s4075 原话」及 `tasks/T-B146c.md`，总计最多 3 次、间隔至少 2 秒，仅覆盖源契 §10.7 第 1–5 项，不写库、不外发行情行；遇 STOP、101、103、429、503 或其他报错立即停。
 该授权不保证五项全部验证完成；剩余不确定项继续标未验证，不追加调用，不借用 T-B146a/b 或其他回填授权，不自动解除旧 HALT。此次文档任务不执行真调或库存统计。
