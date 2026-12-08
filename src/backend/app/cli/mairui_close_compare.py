@@ -17,10 +17,11 @@ pv 可缺。多份回执只取合格批中最早发送的一批，相同时按�
  "rows":[{"t":"YYYY-MM-DD","v":...}]}。
 api-247 的实收须不晚于该码正式行的批末实收。优先最早的合格发送，同刻量冲突计证据不足。
 
-已知限制（未修，待裁定）
+已知限制（未验证，转 MR01-IMPL2）
 B1 发布时点用 outbox 完成时刻代理，该时刻早于事务提交。
 B2 请求与正式行版本无强绑定。
 B4 历史上市状态表允许就地更新，板块取自主表，两者均非不可变版本。
+进入证据判定后，预检/比对退出码因此恒为 11。
 """
 
 from __future__ import annotations
@@ -50,6 +51,12 @@ from app.marketdata.daily_finality import BEIJING, final_at
 DESIGN_VERSION = "COLLECTION-DESIGN@e4459727"  # 卡格式暂定、未验证，待架构确认。
 CARD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MIN_REF_TOTAL = 1000  # COLLECTION-DESIGN:73
+# 转 MR01-IMPL2，本 PR 不修；本 CLI 无法核验这三项，故一律判未达标。
+KNOWN_LIMITATIONS = (
+    ("B1", "发布时点用 outbox 完成时刻代理，该时刻早于事务提交"),
+    ("B2", "请求与正式行版本无强绑定"),
+    ("B4", "历史上市状态表允许就地更新，板块取自主表，两者均非不可变版本"),
+)
 
 
 @contextmanager
@@ -243,6 +250,7 @@ class Report:
     layers: dict[str, logic.Coverage] | None = None
     comparison: dict[str, logic.Comparison] | None = None
     identities: dict[str, int] | None = None
+    verdict_before_limitations: str | None = None
 
 
 @dataclass
@@ -280,7 +288,7 @@ def check_card(args: argparse.Namespace) -> ExecutionCard | Report:
     return ExecutionCard(licence, minimum)
 
 
-def run(args: argparse.Namespace, card: ExecutionCard) -> Report:
+def _evaluate(args: argparse.Namespace, card: ExecutionCard) -> Report:
     licence, day, as_of = card.licence, args.trade_date, args.as_of
     if args.command == "compare" and args.history_receipt_dir is None:
         return Report(11, "history_evidence_missing")
@@ -346,6 +354,15 @@ def run(args: argparse.Namespace, card: ExecutionCard) -> Report:
     return report
 
 
+def run(args: argparse.Namespace, card: ExecutionCard) -> Report:
+    report = _evaluate(args, card)
+    if report.exit_code in (0, 10, 11):
+        report.verdict_before_limitations = report.reason
+        if report.exit_code != 11:
+            report.exit_code, report.reason = 11, "known_limitations_unresolved"
+    return report
+
+
 def markdown(report: Report) -> str:
     lines = [
         f"最早同证请求（北京时间）：{report.earliest_requested_at or '无'}",
@@ -385,6 +402,9 @@ def markdown(report: Report) -> str:
             if result.odd_lot_rate is not None:
                 lines.append(f"零股占有效 pv：{result.odd_lot_rate:.2%}")
         lines.append(f"\n身份匹配计数：{json.dumps(report.identities)}")
+    if report.verdict_before_limitations is not None:
+        lines.append("\n## 已知限制（未达标，转 MR01-IMPL2）\n")
+        lines.extend(f"- {code}：{description}" for code, description in KNOWN_LIMITATIONS)
     return "\n".join(lines) + "\n"
 
 
@@ -398,6 +418,17 @@ def report_json(report: Report) -> str:
         "board_anomaly": report.board_anomaly,
         "layers": {k: asdict(v) for k, v in (report.layers or {}).items()},
     }
+    if report.verdict_before_limitations is not None:
+        data["verdict_before_limitations"] = report.verdict_before_limitations
+        data["known_limitations"] = [
+            {
+                "id": code,
+                "status": "未达标",
+                "description": description,
+                "transferred_to": "MR01-IMPL2",
+            }
+            for code, description in KNOWN_LIMITATIONS
+        ]
     if report.comparison:
         data["identities"] = report.identities
         data["comparison"] = {
@@ -490,9 +521,12 @@ def main(argv: list[str] | None = None) -> int:
         report = _run_once(args)
     except OSError:
         report = Report(30, "output_error")
+    limitations = ""
+    if report.verdict_before_limitations is not None:
+        limitations = " known_limitations=" + ",".join(code for code, _ in KNOWN_LIMITATIONS)
     print(
         f"{args.command} earliest_requested_at={report.earliest_requested_at or '-'} "
-        f"exit={report.exit_code} reason={report.reason}"
+        f"exit={report.exit_code} reason={report.reason}{limitations}"
     )
     return report.exit_code
 

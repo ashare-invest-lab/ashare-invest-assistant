@@ -295,7 +295,7 @@ def test_guards(tmp_path: Path, extra: list[str], reason: str) -> None:
 
 @pytest.mark.parametrize(
     ("length", "flag", "status"),
-    [(64, None, 0), (64, "0.980", 0), (64, "0.95", 20), (65, None, 20)],
+    [(64, None, 11), (64, "0.980", 11), (64, "0.95", 20), (65, None, 20)],
 )
 def test_registered_threshold_and_max_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int, flag: str | None, status: int
@@ -309,14 +309,16 @@ def test_registered_threshold_and_max_id(
         assert checked.minimum == Decimal("0.98")
         return cli.Report(0, "precheck_passed")
 
-    monkeypatch.setattr(cli, "run", observe)
+    monkeypatch.setattr(cli, "_evaluate", observe)
     if flag is not None:
         args.extend(["--min-ref-coverage", flag])
     assert cli.main(["precheck", *cli_args(tmp_path), *args]) == status
-    report = next(tmp_path.glob("*/precheck.json"))
-    assert json.loads(report.read_text())["reason"] == (
-        "card_unmatched" if status else "precheck_passed"
-    )
+    report = json.loads(next(tmp_path.glob("*/precheck.json")).read_text())
+    if status == 20:
+        assert report["reason"] == "card_unmatched"
+    else:
+        assert report["reason"] == "known_limitations_unresolved"
+        assert report["verdict_before_limitations"] == "precheck_passed"
 
 
 @pytest.mark.parametrize(
@@ -511,10 +513,9 @@ def test_compare_requires_history_directory(
     card = registered_card(tmp_path / "registry")
     monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
     assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
-    assert (
-        json.loads(next(tmp_path.glob("*/compare.json")).read_text())["reason"]
-        == "history_evidence_missing"
-    )
+    report = json.loads(next(tmp_path.glob("*/compare.json")).read_text())
+    assert report["reason"] == report["verdict_before_limitations"] == "history_evidence_missing"
+    assert [item["id"] for item in report["known_limitations"]] == ["B1", "B2", "B4"]
 
 
 def test_history_selection(tmp_path: Path) -> None:

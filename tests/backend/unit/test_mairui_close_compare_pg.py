@@ -144,6 +144,58 @@ def log(
     conn.execute(insert(ingest_request_log).values(**(values | changes)))
 
 
+@pytest.mark.parametrize(
+    ("limitation", "description"),
+    [
+        ("B1", "发布时点用 outbox 完成时刻代理，该时刻早于事务提交"),
+        ("B2", "请求与正式行版本无强绑定"),
+        ("B4", "历史上市状态表允许就地更新，板块取自主表，两者均非不可变版本"),
+    ],
+    ids=["B1", "B2", "B4"],
+)
+def test_known_limitation(
+    database: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    limitation: str,
+    description: str,
+) -> None:
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    (receipts / "bulk.json").write_text(json.dumps(envelope([quote(code) for code in CODES])))
+    for code in CODES:
+        (receipts / f"{code}.json").write_text(json.dumps(history_receipt(code)))
+    card = registered_card(tmp_path / "cards")
+    args = [*cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
+    assert cli.main(["compare", *args, "--mode", "fetch-once"]) == 20
+    with database.begin() as conn:
+        intent = seed(conn)
+        for code in CODES:
+            log(conn, intent, code)
+    monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
+    for command, original in (("precheck", "precheck_passed"), ("compare", "passed")):
+        extra = ["--receipt-dir", str(receipts), "--history-receipt-dir", str(receipts)]
+        assert cli.main([command, *args, *(extra if command == "compare" else [])]) == 11
+        assert capsys.readouterr().out.rstrip().endswith("known_limitations=B1,B2,B4")
+        path = next(tmp_path.glob(f"{command}-fixture-*/*{command}.json"))
+        report = json.loads(path.read_text())
+        assert report["qualified_total"] == 4
+        assert report["exit_code"] == 11
+        assert report["reason"] == "known_limitations_unresolved"
+        assert report["verdict_before_limitations"] == original
+        assert [item["id"] for item in report["known_limitations"]] == ["B1", "B2", "B4"]
+        assert {
+            "id": limitation,
+            "description": description,
+            "status": "未达标",
+            "transferred_to": "MR01-IMPL2",
+        } in report["known_limitations"]
+        detail = path.with_suffix(".md").read_text()
+        assert "## 已知限制（未达标，转 MR01-IMPL2）" in detail
+        assert f"- {limitation}：{description}" in detail
+
+
 def test_native_cli(
     database: Engine,
     tmp_path: Path,
@@ -202,7 +254,9 @@ def test_native_cli(
         log(conn, intent, CODES[2])
     assert check("precheck", 11)["qualified_total"] == 4
     monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
-    assert check("precheck", 0)["qualified_total"] == 4
+    precheck = check("precheck", 11)
+    assert precheck["qualified_total"] == 4
+    assert precheck["verdict_before_limitations"] == "precheck_passed"
     receipt = receipts / "bulk.json"
     early = (STAMP - dt.timedelta(hours=2, minutes=5)).isoformat()
     rows = [quote(code) for code in reversed(CODES)]
@@ -225,7 +279,8 @@ def test_native_cli(
         "history_evidence_missing": 1
     }
     sh_history.write_text(json.dumps(history_receipt(CODES[0])))
-    result = check("compare", 0)
+    result = check("compare", 11)
+    assert result["verdict_before_limitations"] == "passed"
     for layer in result["comparison"].values():
         assert layer["status"] == "通过"
         assert all(
@@ -234,7 +289,10 @@ def test_native_cli(
         )
     rows[-1]["p"] = "2.02"
     receipt.write_text(json.dumps(envelope(list(rows))))
-    assert check("compare", 10)["comparison"]["sh_main"]["fields"]["close"]["matched"] == 0
+    mismatch = check("compare", 11)
+    assert mismatch["comparison"]["sh_main"]["fields"]["close"]["matched"] == 0
+    assert mismatch["reason"] == "known_limitations_unresolved"
+    assert mismatch["verdict_before_limitations"] == "mismatch"
     with database.begin() as conn:
         # Delisted history learned after as_of must not erase an earlier listed member.
         conn.execute(
