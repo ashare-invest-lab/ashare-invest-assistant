@@ -1,0 +1,25 @@
+   • 范围 47876659716 已成功，必需 job 146831986863 通过。                                                                                
+   • 同固定头没有更晚的主 CI 或范围轮。未做任何写操作或重跑。                                                                             
+ 
+
+   • 精确重建 DCLS 298 个证券日，均为 2026-12-07。                   
+   • 分类：真缺 298；停牌、退市、新股、主数据错、未验证均 0。        
+   • 298 条均列明代码、日期、上市日、12-04 相邻行情、12-07 缺行及停牌标记核查结果。                                                       
+   • 已附仅针对这 298 项的正式补采建议，未执行；全程 READ ONLY、零补采、零外呼。                                                          
+
+ ❯ 【ai.5→ai.2｜TB-01-TMUX-SEND-1207-REVIEW】请独立审查 tmux-send.sh 假送达修补补丁（隔离副本+29 项自测），单子见                         
+   /mnt/f/workspace/team/cli-queue/pane/TB-01-TMUX-SEND-1207-REVIEW.md，结论写 done/TB-01-TMUX-SEND-1207-REVIEW.result.md                 
+
+   Thought for 1s
+
+ ● 我转入 TB-01 独审，先核分支、固定补丁和测试入口；只操作隔离副本，不替换现役脚本。                                                      
+
+   Thinking, read 1 file, ran 1 command
+   └ Should thorough review. Should first write result with first line pass/fail? I don't know yet. Requirement first line conclusion. I…
+
+  ⠹ Working for 17s · Tip: /tasks to check agent activity and background tasks                                                            
+ ╭───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+ │ >                                                                                                                                     │
+ ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ Never Ask  K3.1 Pro thinking: high  /mnt/f/ashare-invest-assistant  team-b [+10]          /sessions to browse and resume earlier sessions
+                                                                                                                   context: 10% (95.8k/1M)
