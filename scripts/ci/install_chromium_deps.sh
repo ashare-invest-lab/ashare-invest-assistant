@@ -8,15 +8,36 @@ apt_config=${APT_CONF_DIR:-/etc/apt/apt.conf.d}/99-ci-chromium-deps
 azure=http://azure.archive.ubuntu.com/ubuntu/
 archive=https://archive.ubuntu.com/ubuntu/
 
-if [[ -f $mirrors ]]; then
-  cat -- "$mirrors" || :
+if [[ ${CHROMIUM_DEPS_RUN_PID:-} != "$$" ]]; then
+  if [[ -f $mirrors ]]; then
+    cat -- "$mirrors" || :
+  fi
+
+  if proof=$(timeout --kill-after=2s 8s pnpm exec playwright install-deps --dry-run chromium) &&
+     [[ $proof == 'All system dependencies are installed.' ]]; then
+    printf '%s\n' "$proof"
+    exit 0
+  fi
+
+  # Adopt orphaned descendants of sudo even when they are in a new session.
+  # The exec preserves our PID and resumes the install after the dry-run.
+  if command -v fuser >/dev/null && command -v python3 >/dev/null; then
+    exec python3 -c '
+import ctypes
+import os
+import sys
+
+PR_SET_CHILD_SUBREAPER = 36
+if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    print("Could not adopt orphaned apt processes for retry cleanup", file=sys.stderr)
+os.environ["CHROMIUM_DEPS_RUN_PID"] = str(os.getpid())
+os.execv(sys.argv[1], sys.argv[1:])
+' "$BASH" "$0" "$@"
+  fi
 fi
 
-if proof=$(timeout --kill-after=2s 8s pnpm exec playwright install-deps --dry-run chromium) &&
-   [[ $proof == 'All system dependencies are installed.' ]]; then
-  printf '%s\n' "$proof"
-  exit 0
-fi
+proc_dir=${PROC_DIR:-/proc}
+read -r -a apt_lock_files <<< "${APT_LOCK_FILES-/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock}"
 
 mirror_tmp=$(mktemp -d)
 restore_mirrors=false
@@ -61,6 +82,103 @@ fast_download() {
     [[ $result == '206 524288' ]]
 }
 
+apt_lock_holders() {
+  local lock holders
+  for lock in "${apt_lock_files[@]}"; do
+    if [[ -e $lock ]] && holders=$(sudo fuser "$lock" 2>/dev/null); then
+      printf '%s\n' "$holders"
+    fi
+  done
+}
+
+read_process_stat() {
+  local line
+  local -n fields=$2
+  IFS= read -r line 2>/dev/null < "$proc_dir/$1/stat" || return 1
+  # Strip the parenthesized command name before indexing the stat fields.
+  read -r -a fields <<< "${line##*) }"
+  [[ ${fields[0]:-Z} != Z && ${fields[0]:-X} != X &&
+     ${fields[1]:-} =~ ^[0-9]+$ && ${fields[19]:-} =~ ^[0-9]+$ ]]
+}
+
+owned_process_start() {
+  local pid=$1 start
+  local -a stat
+  read_process_stat "$pid" stat || return 1
+  start=${stat[19]}
+  while (( stat[1] > 1 )); do
+    if [[ ${stat[1]} == "$$" ]]; then
+      printf '%s\n' "$start"
+      return 0
+    fi
+    read_process_stat "${stat[1]}" stat || break
+  done
+  return 1
+}
+
+recover_apt_locks() {
+  local holders pid comm start waited
+  local -a pids stat signaled=()
+  local -A pending=() names=() seen=()
+
+  if ! command -v fuser >/dev/null; then
+    echo 'Skipping apt lock cleanup because fuser is unavailable' >&2
+    sleep 2
+    return
+  fi
+  holders=$(apt_lock_holders)
+  if [[ -z $holders ]]; then
+    sleep 2
+    return
+  fi
+
+  read -r -a pids <<< "${holders//$'\n'/ }"
+  for pid in "${pids[@]}"; do
+    [[ $pid =~ ^[1-9][0-9]*$ && -z ${seen[$pid]:-} ]] || continue
+    seen[$pid]=1
+    IFS= read -r comm 2>/dev/null < "$proc_dir/$pid/comm" || continue
+    case $comm in
+      apt-get|apt|dpkg|http|https|store|gpgv|methods|\
+      cdrom|copy|file|mirror|mirror+copy|mirror+file|mirror+http|mirror+https|rred|sqv) ;;
+      *) continue ;;
+    esac
+    if start=$(owned_process_start "$pid") && sudo kill -TERM "$pid" 2>/dev/null; then
+      pending[$pid]=$start
+      names[$pid]=$comm
+      signaled+=("TERM $pid/$comm")
+    fi
+  done
+
+  for ((waited = 0; waited < 5; waited++)); do
+    for pid in "${!pending[@]}"; do
+      if ! read_process_stat "$pid" stat || [[ ${stat[19]} != "${pending[$pid]}" ]]; then
+        unset 'pending[$pid]'
+      fi
+    done
+    (( ${#pending[@]} )) || break
+    sleep 1
+  done
+  for pid in "${!pending[@]}"; do
+    # Check the start time again in case the PID was reused during the grace period.
+    if read_process_stat "$pid" stat && [[ ${stat[19]} == "${pending[$pid]}" ]] &&
+       IFS= read -r comm 2>/dev/null < "$proc_dir/$pid/comm" && [[ $comm == "${names[$pid]}" ]] &&
+       sudo kill -KILL "$pid" 2>/dev/null; then
+      signaled+=("KILL $pid/$comm")
+    fi
+  done
+  if (( ${#signaled[@]} )); then
+    printf 'Cleaned up apt lock holders: %s\n' "${signaled[*]}" >&2
+  fi
+
+  for ((waited = 0; waited < 20; waited++)); do
+    [[ -n $(apt_lock_holders) ]] || return 0
+    sleep 1
+  done
+  if [[ -n $(apt_lock_holders) ]]; then
+    echo 'Apt locks still held after 20 seconds, continuing with the retry' >&2
+  fi
+}
+
 if [[ -f $mirrors && ! -L $mirrors ]] &&
    grep -Fxq "${azure}"$'\tpriority:1' "$mirrors" &&
    grep -Fxq "${archive}"$'\tpriority:2' "$mirrors"; then
@@ -93,7 +211,7 @@ for attempt in 1 2 3; do
       "$attempt" "$((SECONDS - started))" "$status" >&2
   fi
   if (( attempt < 3 )); then
-    sleep 2
+    recover_apt_locks
   fi
 done
 exit 1

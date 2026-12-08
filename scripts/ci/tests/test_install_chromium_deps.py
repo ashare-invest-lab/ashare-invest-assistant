@@ -1,5 +1,6 @@
 """离线验证 Chromium 系统依赖安装的重试与清理。"""
 
+import shutil
 import subprocess
 from pathlib import Path
 from textwrap import dedent
@@ -23,10 +24,20 @@ def run_install(tmp_path, monkeypatch):
     conf_dir = tmp_path / "apt.conf.d"
     conf_dir.mkdir()
     mirrors_file = tmp_path / "apt-mirrors.txt"
+    lock_file = tmp_path / "apt.lock"
+    lock_file.touch()
+    proc_dir = tmp_path / "proc"
+    proc_dir.mkdir()
     monkeypatch.setenv("APT_MIRRORS_FILE", str(mirrors_file))
     monkeypatch.setenv("APT_CONF_DIR", str(conf_dir))
+    monkeypatch.setenv("APT_LOCK_FILES", f"{lock_file} {tmp_path / 'absent.lock'}")
+    monkeypatch.setenv("PROC_DIR", str(proc_dir))
     monkeypatch.setenv("CHROMIUM_TEST_DIR", str(tmp_path))
-    monkeypatch.setenv("PATH", str(bin_dir), prepend=":")
+
+    # Keep both the tools and the mock process and lock state isolated from the host.
+    for command in ("bash", "python3", "cat", "mktemp", "rm", "tee", "grep", "awk", "cp", "mkdir"):
+        (bin_dir / command).symlink_to(shutil.which(command))
+    monkeypatch.setenv("PATH", str(bin_dir))
 
     def stub(name, body):
         path = bin_dir / name
@@ -55,6 +66,22 @@ def run_install(tmp_path, monkeypatch):
         printf '%s\n' "$attempt" > "$count_file"
         cp -- "$APT_MIRRORS_FILE" "$CHROMIUM_TEST_DIR/mirrors-$attempt"
         cp -- "$APT_CONF_DIR/99-ci-chromium-deps" "$CHROMIUM_TEST_DIR/config-$attempt"
+        if (( attempt == 1 )) && [[ -n $CHROMIUM_TEST_LOCK_COMM ]]; then
+          parent=$PPID
+          if [[ $CHROMIUM_TEST_LOCK_OWNED == no ]]; then
+            parent=1
+          fi
+          mkdir "$PROC_DIR/4242"
+          printf '%s\n' "$CHROMIUM_TEST_LOCK_COMM" > "$PROC_DIR/4242/comm"
+          {
+            printf '4242 (%s) S %s' "$CHROMIUM_TEST_LOCK_COMM" "$parent"
+            printf ' 0%.0s' {5..21}
+            printf ' 123\n'  # Start time is stat field 22.
+          } > "$PROC_DIR/4242/stat"
+          : > "$CHROMIUM_TEST_DIR/lock-held"
+        elif [[ -f $CHROMIUM_TEST_DIR/lock-held ]]; then
+          exit 100
+        fi
         exit "$status"
     """)
     stub("sudo", r"""
@@ -69,16 +96,35 @@ def run_install(tmp_path, monkeypatch):
     stub("sleep", r"""
         printf '%s\n' "$1" >> "$CHROMIUM_TEST_DIR/sleep.log"
     """)
+    stub("kill", r"""
+        [[ $2 == 4242 ]]
+        printf '%s %s\n' "$1" "$2" >> "$CHROMIUM_TEST_DIR/kill.log"
+        if [[ $1 == "-$CHROMIUM_TEST_RELEASE_ON" ]]; then
+          rm -- "$CHROMIUM_TEST_DIR/lock-held" "$PROC_DIR/$2/stat" "$PROC_DIR/$2/comm"
+        fi
+    """)
     stub("apt-cache", "echo 'Filename: pool/main/f/fonts-freefont/fonts-freefont-ttf_1.deb'\n")
     stub("curl", r"""
         [[ ${!#} == https://archive.ubuntu.com/ubuntu/* ]]
         printf '206 524288'
     """)
 
-    def run(*statuses, mirrors=EC2_MIRRORS, installed=False):
+    def run(
+        *statuses, mirrors=EC2_MIRRORS, installed=False, lock_comm="", owned=True,
+        release_on="TERM", has_fuser=True,
+    ):
+        if has_fuser:
+            stub("fuser", r"""
+                printf '%s\n' "$1" >> "$CHROMIUM_TEST_DIR/fuser.log"
+                [[ $1 == "$CHROMIUM_TEST_DIR/apt.lock" && -f $CHROMIUM_TEST_DIR/lock-held ]]
+                printf '  4242'
+            """)
         mirrors_file.write_text(mirrors, encoding="utf-8")
         monkeypatch.setenv("CHROMIUM_TEST_INSTALLED", "yes" if installed else "no")
         monkeypatch.setenv("CHROMIUM_TEST_RESULTS", " ".join(map(str, statuses)))
+        monkeypatch.setenv("CHROMIUM_TEST_LOCK_COMM", lock_comm)
+        monkeypatch.setenv("CHROMIUM_TEST_LOCK_OWNED", "yes" if owned else "no")
+        monkeypatch.setenv("CHROMIUM_TEST_RELEASE_ON", release_on)
         return subprocess.run(["bash", str(SCRIPT)], capture_output=True, text=True, timeout=5)
 
     return run
@@ -165,3 +211,41 @@ def test_azure_probe_promotes_archive_temporarily(run_install, tmp_path):
     assert (tmp_path / "mirrors-1").read_text() == mirrors.replace("priority:2", "priority:0")
     assert (tmp_path / "apt-mirrors.txt").read_text() == mirrors
     assert not (tmp_path / "apt.conf.d" / CONFIG_NAME).exists()
+
+
+@pytest.mark.parametrize("release_on", ["TERM", "KILL"])
+def test_retry_cleans_up_owned_apt_lock_holder(run_install, tmp_path, release_on):
+    result = run_install(124, 0, 0, lock_comm="apt-get", release_on=release_on)
+
+    assert result.returncode == 0, result.stderr
+    assert "attempt 2/3 succeeded" in result.stdout
+    assert "Cleaned up apt lock holders: TERM 4242/apt-get" in result.stderr
+    assert not (tmp_path / "lock-held").exists()
+    assert set((tmp_path / "fuser.log").read_text().splitlines()) == {str(tmp_path / "apt.lock")}
+    signals = ["-TERM 4242"]
+    if release_on == "KILL":
+        signals.append("-KILL 4242")
+        assert "KILL 4242/apt-get" in result.stderr
+        assert (tmp_path / "sleep.log").read_text().splitlines() == ["1"] * 5
+    assert (tmp_path / "kill.log").read_text().splitlines() == signals
+
+
+@pytest.mark.parametrize(("comm", "owned"), [("unattended-upgr", True), ("apt-get", False)])
+def test_retry_waits_at_most_20_seconds_for_lock_it_cannot_clear(run_install, tmp_path, comm, owned):
+    result = run_install(124, 0, 0, lock_comm=comm, owned=owned)
+
+    assert result.returncode == 1, result.stderr
+    assert (tmp_path / "install-count").read_text() == "3\n"
+    assert (tmp_path / "lock-held").is_file()
+    assert not (tmp_path / "kill.log").exists()
+    assert (tmp_path / "sleep.log").read_text().splitlines() == ["1"] * 40
+    assert result.stderr.count("Apt locks still held after 20 seconds") == 2
+
+
+def test_retry_continues_when_fuser_is_unavailable(run_install, tmp_path):
+    result = run_install(124, 0, has_fuser=False)
+
+    assert result.returncode == 0, result.stderr
+    assert "Skipping apt lock cleanup because fuser is unavailable" in result.stderr
+    assert "attempt 2/3 succeeded" in result.stdout
+    assert not (tmp_path / "kill.log").exists()
