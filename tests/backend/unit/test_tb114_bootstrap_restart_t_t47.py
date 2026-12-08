@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,14 +27,14 @@ from app.ingest import netguard
 from app.schemas.enums import DataLicenceStatus, DataLicenceTier
 
 
-@pytest.fixture(autouse=True)
-def _tb114_scoped_netguard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+@contextmanager
+def _scoped_netguard() -> Iterator[Callable[[], None]]:
     """T-T1207-TB114-HOOK：ingest_worker.main() 首行 _netguard.install() 会用 sys.addaudithook
     装进程级审计钩子且不可卸载，之后同进程的 subprocess.Popen 一律被拒（tt106/tt130 的 alembic 子进程）。
     审计钩子无法移除，改为「装一次、带开关」：本文件每个用例用 netguard._bind() 取一份独立安装状态
     （应用模块里原 install 闭包的 installed 不被改动），并把 sys.addaudithook 换成包装函数，
     被注册的钩子带开关；开关在用例期间打开（与改动前行为一致，真实 install 体照常执行），
-    用例结束在 finally 关闭，之后同进程的用例不再受拦。monkeypatch 在用例结束还原两处替换。
+    退出上下文时关闭开关，之后同进程的用例不再受拦。
     """
     real_addaudithook = sys.addaudithook
     enabled = [True]
@@ -46,13 +47,19 @@ def _tb114_scoped_netguard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
         real_addaudithook(gated)
 
-    fresh_install = netguard._bind()[0]
-    monkeypatch.setattr(sys, "addaudithook", gated_addaudithook)
-    monkeypatch.setattr(netguard, "install", fresh_install)
     try:
-        yield
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(sys, "addaudithook", gated_addaudithook)
+            yield netguard._bind()[0]
     finally:
         enabled[0] = False
+
+
+@pytest.fixture(autouse=True)
+def _tb114_scoped_netguard(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    with _scoped_netguard() as install:
+        monkeypatch.setattr(netguard, "install", install)
+        yield
 
 
 ROOT = Path(__file__).resolve().parents[3]
