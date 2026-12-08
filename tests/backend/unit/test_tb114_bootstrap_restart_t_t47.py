@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+
 import datetime as dt
 import os
 import uuid
@@ -11,6 +13,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+
 import yaml
 from pydantic import SecretStr
 from sqlalchemy import create_engine, text
@@ -18,6 +21,18 @@ from sqlalchemy.engine import Engine
 
 from app.config_files import IngestConfig
 from app.schemas.enums import DataLicenceStatus, DataLicenceTier
+
+
+@pytest.fixture(autouse=True)
+def _tb114_no_process_audit_hook(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """T-T1207-TB114-HOOK：ingest_worker.main() 首行 _netguard.install() 会用 sys.addaudithook
+    装进程级审计钩子且不可卸载，之后同进程的 subprocess.Popen 一律被拒（tt106/tt130 的 alembic 子进程）。
+    本文件用例只断言退出码 78 与计数，不依赖该钩子；用例期间把 install 换成空操作，用例结束 monkeypatch 自动还原。
+    """
+    from app.ingest import netguard
+
+    monkeypatch.setattr(netguard, "install", lambda: None)
+    yield
 
 ROOT = Path(__file__).resolve().parents[3]
 CFG = IngestConfig.model_validate(
