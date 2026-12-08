@@ -1,5 +1,6 @@
 """只在新建的隔离测试库播种虚构夹具。直接种日线仅用于只读查询验收。"""
 
+# ruff: noqa: S101
 import datetime as dt
 import json
 import os
@@ -9,6 +10,19 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from sqlalchemy import Connection, Engine, insert, text, update
+from sqlalchemy.exc import DBAPIError, OperationalError
+from tests.backend.unit.test_mairui_close_compare import (
+    CODES,
+    DAY,
+    LICENCE,
+    STAMP,
+    cli_args,
+    envelope,
+    quote,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
 from app.cli import mairui_close_compare as cli
 from app.db.engine import engine_for
 from app.db.tables.daily_bars import outbox
@@ -21,17 +35,6 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
-from sqlalchemy import Connection, Engine, insert, text, update
-from sqlalchemy.exc import DBAPIError, OperationalError
-from tests.backend.unit.test_mairui_close_compare import (
-    CODES,
-    DAY,
-    LICENCE,
-    STAMP,
-    envelope,
-    quote,
-)
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 
 @pytest.fixture
@@ -56,7 +59,7 @@ def seed(conn: Connection) -> UUID:
         insert(users).values(
             id=owner,
             username="fictional_compare",
-            password_hash="unused",
+            password_hash="unused",  # noqa: S106 - fictional fixture
             role="user",
             status="approved",
         )
@@ -84,7 +87,12 @@ def seed(conn: Connection) -> UUID:
     for code, board in zip(CODES, ("main", "main", "chinext", "star", "bse"), strict=True):
         conn.execute(
             insert(securities).values(
-                code=code, exchange=code[-2:], board=board, type="stock", name="虚构", list_date=DAY
+                code=code,
+                exchange=code[-2:],
+                board=board,
+                type="stock",
+                name="虚构",
+                list_date=DAY,
             )
         )
         # 仅为隔离库内的虚构参照行，无生产写入口或 BJ 放行含义。
@@ -130,34 +138,27 @@ def log(
     conn.execute(insert(ingest_request_log).values(**(values | changes)))
 
 
-def test_native_cli(database: Engine, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    receipts, output = tmp_path / "receipts", tmp_path / "report"
+def test_native_cli(
+    database: Engine,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    receipts = tmp_path / "receipts"
     receipts.mkdir()
-    args = [
-        "--trade-date",
-        str(DAY),
-        "--licence-id",
-        str(LICENCE),
-        "--card-id",
-        "fixture",
-        "--min-ref-total",
-        "4",
-        "--as-of",
-        STAMP.isoformat(),
-        "--output-dir",
-        str(output),
-        "--receipt-dir",
-        str(receipts),
-    ]
+    args = ["--card-id", "fixture", "--receipt-dir", str(receipts)]
 
     def check(command: str, expected: int) -> dict[str, Any]:
-        assert cli.main([command, *args]) == expected
+        output = tmp_path_factory.mktemp("report")
+        assert cli.main([command, *cli_args(output), *args]) == expected
+        (directory,) = output.iterdir()
         summary = capsys.readouterr().out
         assert len(summary.splitlines()) == 1
         assert "9999" not in summary
-        report = (output / f"{command}.json").read_text()
+        report = (directory / f"{command}.json").read_text()
         assert "9999" not in report
-        assert "9999" not in (output / f"{command}.md").read_text()
+        assert "9999" not in (directory / f"{command}.md").read_text()
         return cast(dict[str, Any], json.loads(report))
 
     assert check("precheck", 20)["reason"] == "not_trading_day"
@@ -177,10 +178,9 @@ def test_native_cli(database: Engine, tmp_path: Path, capsys: pytest.CaptureFixt
         log(conn, uuid4(), CODES[1])
         log(conn, intent, CODES[1], dedup_key="transport:bad:short")
         log(conn, intent, CODES[1], requested=tomorrow)
-        log(conn, intent, CODES[1], finished_at=STAMP + dt.timedelta(seconds=1))
         log(conn, intent, CODES[1], licence_id=uuid4())
         log(conn, intent, CODES[1], endpoint_key="other")
-        log(conn, intent, CODES[1], status="queued")
+        log(conn, intent, CODES[4], status="queued")
     partial = check("compare", 11)
     assert partial["earliest_requested_at"] == before.isoformat()
     assert partial["bj_listed"] == 1
@@ -190,6 +190,8 @@ def test_native_cli(database: Engine, tmp_path: Path, capsys: pytest.CaptureFixt
     with database.begin() as conn:
         log(conn, intent, CODES[1])
         log(conn, intent, CODES[2])
+    assert check("precheck", 11)["qualified_total"] == 4
+    monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
     assert check("precheck", 0)["qualified_total"] == 4
     receipt = receipts / "bulk.json"
     early = (STAMP - dt.timedelta(hours=2, minutes=5)).isoformat()
@@ -247,3 +249,43 @@ def test_native_cli(database: Engine, tmp_path: Path, capsys: pytest.CaptureFixt
         with pytest.raises(DBAPIError) as refused:
             conn.execute(update(trading_calendar).values(is_open=False))
     assert isinstance(refused.value.orig, psycopg.errors.ReadOnlySqlTransaction)
+
+
+def test_first_request_proof_and_reference_content(database: Engine, tmp_path: Path) -> None:
+    later = STAMP + dt.timedelta(minutes=5)
+    midnight = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
+    with database.begin() as conn:
+        intent = seed(conn)
+        log(conn, intent, CODES[0], requested=later)  # sent after fetched_at
+        log(conn, intent, CODES[1], finished_at=midnight)
+        log(conn, intent, CODES[2], finished_at=None)
+        log(conn, intent, CODES[2], requested=later)
+        conn.execute(
+            update(daily_bars).where(daily_bars.c.code == CODES[2]).values(fetched_at=later)
+        )
+        log(conn, intent, CODES[3])
+        conn.execute(update(daily_bars).where(daily_bars.c.code == CODES[3]).values(close=None))
+
+    def precheck(as_of: dt.datetime) -> dict[str, Any]:
+        directory = tmp_path / as_of.date().isoformat()
+        args = ["precheck", *cli_args(directory, as_of), "--card-id", "fixture"]
+        assert cli.main(args) == 11
+        return cast(dict[str, Any], json.loads(next(directory.glob("*/precheck.json")).read_text()))
+
+    result = precheck(midnight)["layers"]
+    assert [r["ref_missing"] for r in result.values()] == [1, 1, 1, 0]
+    assert [r["ref_incomplete"] for r in result.values()] == [0, 0, 0, 1]
+    assert all(r["qualified"] == 0 and r["listed"] == 1 for r in result.values())
+    with database.begin() as conn:
+        conn.execute(
+            update(daily_bars).where(daily_bars.c.code == CODES[3]).values(is_suspended=True)
+        )
+        conn.execute(
+            update(securities).where(securities.c.code == CODES[0]).values(board="chinext")
+        )
+    report = precheck(later)
+    assert report["board_anomaly"] == 1
+    assert report["bj_listed"] == 1
+    assert report["layers"]["chinext"]["listed"] == 1
+    assert report["layers"]["sh_main"]["listed"] == 0
+    assert report["layers"]["star"]["qualified"] == 1

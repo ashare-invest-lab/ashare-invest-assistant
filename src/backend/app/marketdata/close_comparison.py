@@ -23,9 +23,12 @@ type Row = Mapping[str, object]
 def layer_for(exchange: str, board: str | None) -> str:
     if exchange == "BJ" or board == "bse":
         return "bj"
-    if board == "main" and exchange in ("SH", "SZ"):
-        return exchange.lower() + "_main"
-    return board if board in ("chinext", "star") else "other"
+    return {
+        ("SH", "main"): "sh_main",
+        ("SZ", "main"): "sz_main",
+        ("SZ", "chinext"): "chinext",
+        ("SH", "star"): "star",
+    }.get((exchange, board or ""), "board_anomaly")
 
 
 def timestamp(value: object, *, local_quote: bool = False) -> dt.datetime | None:
@@ -70,23 +73,33 @@ class Member:
     layer: str
     reference: Row | None
 
+    @property
+    def ref_incomplete(self) -> bool:
+        ref = self.reference
+        return (
+            ref is not None
+            and ref["is_suspended"] is not True
+            and any(ref.get(key) is None for key in FIELDS)
+        )
+
 
 @dataclass
 class Coverage:
     listed: int
     qualified: int
     ref_missing: int
+    ref_incomplete: int
     coverage: float | None
     status: str
 
 
 def precheck(
-    counts: Mapping[str, tuple[int, int]], min_cov: Decimal, min_total: int
+    counts: Mapping[str, tuple[int, int, int]], min_cov: Decimal, min_total: int
 ) -> tuple[dict[str, Coverage], int, int]:
     layers = {}
     total = 0
     for layer in LAYERS:
-        listed, qualified = counts.get(layer, (0, 0))
+        listed, qualified, incomplete = counts.get(layer, (0, 0, 0))
         total += qualified
         sufficient = listed > 0 and Fraction(qualified, listed) >= min_cov
         # 此处『参照不足』指层级，定义见 COLLECTION-DESIGN :73；逐码缺参照另名 ref_missing，
@@ -94,7 +107,8 @@ def precheck(
         layers[layer] = Coverage(
             listed,
             qualified,
-            listed - qualified,
+            listed - qualified - incomplete,
+            incomplete,
             qualified / listed if listed else None,
             "达标" if sufficient else "参照不足",
         )
@@ -219,7 +233,7 @@ def _index_rows(
     return indexed, conflicts, counts
 
 
-def _compare_values(result: Comparison, row: Row, ref: Row, volume: Decimal | None) -> None:
+def _compare_values(result: Comparison, row: Row, ref: Row, volume: Decimal) -> None:
     for key, name in PRICES.items():
         price = number(row.get(key))
         # 0.01 元逐位相等；不将两侧分别舍入后再比较。
@@ -232,22 +246,15 @@ def _compare_values(result: Comparison, row: Row, ref: Row, volume: Decimal | No
             and price * 100 == (price * 100).to_integral_value(),
         )
     # app.ingest.daily_bars._history_row 已将历史 v（手）转换为股。
-    shares = None
-    if volume is not None:
-        sign, digits, exponent = volume.as_tuple()
-        if isinstance(exponent, int):
-            shares = Decimal((sign, digits, exponent + 2))
+    sign, digits, exponent = volume.as_tuple()
+    shares = Decimal((sign, digits, int(exponent) + 2))
     reference_volume = number(ref["volume"])
-    result.fields["volume"].observe(
-        shares, reference_volume, shares is not None and shares == reference_volume
-    )
+    result.fields["volume"].observe(shares, reference_volume, shares == reference_volume)
     pv = number(row.get("pv"))
     if pv is None or pv < 0 or pv != pv.to_integral_value():
         result.pv_distribution["missing"] += 1
     else:
-        relation = "missing"
-        if shares is not None:
-            relation = "less" if pv < shares else "greater" if pv > shares else "equal"
+        relation = "less" if pv < shares else "greater" if pv > shares else "equal"
         result.pv_distribution[relation] += 1
         result.pv_distribution["valid"] += 1
         # Test divisibility on the exact integer, including scientific notation.
@@ -282,41 +289,44 @@ def compare(
         result = layers[member.layer]
         ref = member.reference
         matches = indexed.get(code, [])
-        if ref is None:
-            result.counts["ref_missing"] += 1
+        if ref is None or member.ref_incomplete:
+            result.counts["ref_missing" if ref is None else "ref_incomplete"] += 1
+            continue
+        if code in conflicts:
+            result.counts["identity_conflict"] += 1
             continue
         if ref["is_suspended"] is True:
             positive = any(
                 (stamp := timestamp(row.get("t"), local_quote=True)) is not None
                 and stamp.date() == day
                 and stamp <= receipt.fetched
-                and (number(row.get("v")) or 0) > 0
+                and any((number(row.get(key)) or 0) > 0 for key in ("v", "cje"))
                 for row in matches
             )
             conflict = positive or (number(ref["volume"]) or 0) > 0
             result.counts["pending" if conflict else "suspended"] += 1
             continue
-        if ref["is_suspended"] is None or ref["volume"] is None:
+        if ref["is_suspended"] is None:
             result.counts["pending"] += 1
             continue
         if ref["volume"] == 0:
             result.counts["zero_volume"] += 1
             continue
-        if code in conflicts:
-            result.counts["identity_conflict"] += 1
-            continue
         if len(matches) != 1:
             result.counts["duplicate" if matches else "snapshot_missing"] += 1
             continue
         (row,) = matches
+        volume = number(row.get("v"))
+        if volume is None:
+            result.counts["volume_evidence_missing"] += 1
+            continue
+        if volume == 0:
+            result.counts["zero_volume"] += 1
+            continue
         stamp = timestamp(row.get("t"), local_quote=True)
         cutoff = dt.time(15, 30) if member.layer in ("chinext", "star") else dt.time(15)
         if stamp is None or stamp.date() != day or stamp.time() < cutoff or stamp > receipt.fetched:
             result.counts["invalid_time"] += 1
-            continue
-        volume = number(row.get("v"))
-        if volume == 0:
-            result.counts["zero_volume"] += 1
             continue
         _compare_values(result, row, ref, volume)
     # Evidence insufficiency (11) has priority over a field or coverage failure (10).

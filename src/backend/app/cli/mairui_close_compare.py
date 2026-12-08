@@ -14,12 +14,15 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Never
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, text
@@ -27,6 +30,8 @@ from sqlalchemy import Connection, Engine, text
 from app.db.engine import engine_for
 from app.marketdata import close_comparison as logic
 from app.marketdata.daily_finality import BEIJING, final_at
+
+MIN_REF_TOTAL = 1000  # COLLECTION-DESIGN:73
 
 
 @contextmanager
@@ -40,7 +45,7 @@ def read_only(engine: Engine) -> Iterator[Connection]:
 
 # Compare the UUID as text: even a corrupt transport key must not abort the transaction.
 _REQUESTS = text("""
-    SELECT r.dedup_key, r.requested_at
+    SELECT r.dedup_key, r.requested_at, r.finished_at
     FROM ops.ingest_request_log r
     JOIN app.daily_bars_outbox o ON o.id::text = split_part(r.dedup_key, ':', 2)
     WHERE o.trade_date = :day AND o.source_licence_id = :licence
@@ -48,15 +53,14 @@ _REQUESTS = text("""
       AND r.status = 'done' AND starts_with(r.dedup_key, 'transport:')
       AND right(r.dedup_key, length(:pre_send)) <> :pre_send
       AND r.requested_at >= :start AND r.requested_at < :end AND r.requested_at <= :as_of
-      AND r.finished_at BETWEEN r.requested_at AND :as_of
-    ORDER BY r.requested_at
+    ORDER BY r.requested_at, r.id
 """)
 
 # D 日有效且 as_of 可见的退市区间优先；无历史时按主数据上市/退市日期还原。
 # missing_from_list 不是已证退市，不据此缩小分母。
 _ROSTER = text("""
     SELECT s.code, s.type, s.exchange, s.board, b.code AS bar_code, b.open, b.high, b.low,
-           b.close, b.pre_close, b.volume, b.amount, b.is_suspended
+           b.close, b.pre_close, b.volume, b.amount, b.is_suspended, b.fetched_at
     FROM market.securities s
     LEFT JOIN market.daily_bars b ON b.code = s.code AND b.trade_date = :day
       AND b.adj_type = 'none' AND b.source = 'mairui' AND b.source_licence_id = :licence
@@ -83,18 +87,22 @@ def read_members(
         "pre_send": ":pre_send",
         "end": dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING),
     }
-    # 请求已按窗内发送时间排序；每码仅认第一条能完整关联的回执。
-    evidence: dict[str, dt.datetime] = {}
-    for key, requested_at in conn.execute(_REQUESTS, params):
+    evidence: dict[str, tuple[dt.datetime, dt.datetime | None]] = {}
+    for key, requested, finished in conn.execute(_REQUESTS, params):
         if code := logic.transport_code(key, day):
-            evidence.setdefault(code, requested_at)
+            evidence.setdefault(code, (requested, finished))
     members = {}
     for row in conn.execute(_ROSTER, params).mappings():
         if row["type"] != "stock":
             # Retain identity only, so bare dm cannot alias a non-stock listing.
             members[row["code"]] = logic.Member("non_stock", None)
             continue
-        ref = dict(row) if row["bar_code"] in evidence else None
+        ref = None
+        if request := evidence.get(row["bar_code"]):
+            requested, finished = request
+            # DESIGN:64：正式行 fetched_at 为批末实收，已限定在当日可见窗口内。
+            if finished is not None and requested <= finished <= row["fetched_at"]:
+                ref = dict(row)
         members[row["code"]] = logic.Member(logic.layer_for(row["exchange"], row["board"]), ref)
     return members
 
@@ -110,9 +118,9 @@ def first_receipt(
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
-        except ValueError:
+            receipt = logic.parse_receipt(data, licence, day, as_of)
+        except (ValueError, ArithmeticError):
             continue
-        receipt = logic.parse_receipt(data, licence, day, as_of)
         if receipt and (
             first is None or (receipt.requested, receipt.fetched) < (first.requested, first.fetched)
         ):
@@ -127,6 +135,7 @@ class Report:
     earliest_requested_at: str | None = None
     qualified_total: int = 0
     bj_listed: int = 0
+    board_anomaly: int = 0
     layers: dict[str, logic.Coverage] | None = None
     comparison: dict[str, logic.Comparison] | None = None
     identities: dict[str, int] | None = None
@@ -135,6 +144,7 @@ class Report:
 def run(args: argparse.Namespace) -> Report:
     if args.mode == "fetch-once":
         return Report(20, "fetch_once_disabled")
+    # 执行卡登记表待编排者裁定（未验证）
     if not (args.card_id or "").strip():
         return Report(20, "card_missing")
     try:
@@ -143,10 +153,8 @@ def run(args: argparse.Namespace) -> Report:
         return Report(20, "licence_missing_or_invalid")
     day, as_of = args.trade_date, args.as_of
     min_cov = logic.number(args.min_ref_coverage)
-    if min_cov is None or not 0 <= min_cov <= 1:
+    if min_cov is None or not logic.MIN_COVERAGE <= min_cov <= 1:
         return Report(20, "invalid_min_ref_coverage")
-    if args.min_ref_total < 0:
-        return Report(20, "invalid_min_ref_total")
     with read_only(engine_for(os.environ["DATABASE_URL"])) as conn:
         if not conn.scalar(
             text("SELECT is_open FROM market.trading_calendar WHERE date = :day"), {"day": day}
@@ -166,15 +174,19 @@ def run(args: argparse.Namespace) -> Report:
             )
         members = read_members(conn, day, licence, as_of)
     listed = Counter(member.layer for member in members.values())
-    qualified = Counter(m.layer for m in members.values() if m.reference is not None)
-    counts = {layer: (listed[layer], qualified[layer]) for layer in logic.LAYERS}
-    layers, total, status = logic.precheck(counts, min_cov, args.min_ref_total)
+    missing = Counter(m.layer for m in members.values() if m.reference is None)
+    incomplete = Counter(m.layer for m in members.values() if m.ref_incomplete)
+    counts = {
+        k: (listed[k], listed[k] - missing[k] - incomplete[k], incomplete[k]) for k in logic.LAYERS
+    }
+    layers, total, status = logic.precheck(counts, min_cov, MIN_REF_TOTAL)
     report = Report(
         status,
         "precheck_passed" if status == 0 else "precheck_insufficient",
         earliest.isoformat(),
         total,
         listed["bj"],
+        listed["board_anomaly"],
         layers,
     )
     if status or args.command == "precheck":
@@ -197,14 +209,16 @@ def markdown(report: Report) -> str:
     ]
     if report.layers:
         lines += [
-            f"\n四层合格参照 {report.qualified_total} 只，北京市场 {report.bj_listed} 只。",
-            "\n| 层 | 上市 | 合格参照 | 缺合格参照 | 覆盖率 | 判定 |",
-            "|---|---:|---:|---:|---:|---|",
+            f"\n四层合格参照 {report.qualified_total} 只，北京市场 {report.bj_listed} 只，"
+            f"板块异常 {report.board_anomaly} 只。",
+            "\n| 层 | 上市 | 合格参照 | 缺参照 | 参照不完整 | 覆盖率 | 判定 |",
+            "|---|---:|---:|---:|---:|---:|---|",
         ]
         for layer, c in report.layers.items():
             rate = f"{c.coverage:.2%}" if c.coverage is not None else "—"
             lines.append(
-                f"| {layer} | {c.listed} | {c.qualified} | {c.ref_missing} | {rate} | {c.status} |"
+                f"| {layer} | {c.listed} | {c.qualified} | {c.ref_missing} | {c.ref_incomplete} "
+                f"| {rate} | {c.status} |"
             )
     if report.comparison:
         for layer, result in report.comparison.items():
@@ -236,6 +250,7 @@ def report_json(report: Report) -> str:
         "reason": report.reason,
         "qualified_total": report.qualified_total,
         "bj_listed": report.bj_listed,
+        "board_anomaly": report.board_anomaly,
         "layers": {k: asdict(v) for k, v in (report.layers or {}).items()},
     }
     if report.comparison:
@@ -269,8 +284,44 @@ def _aware(value: str) -> dt.datetime:
     return stamp
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Never:
+        label = message.removeprefix("argument ").partition(":")[0]
+        if message.startswith("the following arguments are required: "):
+            label = message.split(": ", 1)[1].split(", ", 1)[0]
+        names = {name for action in self._actions for name in (action.dest, *action.option_strings)}
+        self.exit(2, f"参数错误：{label if label in names else '未知参数'}\n")
+
+
+def _run_once(args: argparse.Namespace) -> Report:
+    card = re.sub(r"[^A-Za-z0-9_-]", "", args.card_id or "")
+    stamp = args.as_of.astimezone(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    directory = args.output_dir / f"{args.command}-{card}-{args.trade_date}-{stamp}"
+    try:
+        directory.mkdir(parents=True)
+    except FileExistsError:
+        return Report(20, "output_exists")
+    with ExitStack() as rollback:
+        rollback.callback(directory.rmdir)
+        try:
+            report = run(args)
+        except Exception:  # noqa: BLE001 - CLI boundary; never expose rows, DSN or receipt data
+            report = Report(30, "internal_error")
+        with TemporaryDirectory(dir=directory) as temp:
+            summary = Path(temp) / f"{args.command}.json"
+            detail = Path(temp) / f"{args.command}.md"
+            summary.write_text(report_json(report), encoding="utf-8")
+            detail.write_text(markdown(report), encoding="utf-8")
+            for path in (detail, summary):
+                target = directory / path.name
+                os.replace(path, target)
+                rollback.callback(target.unlink)
+        rollback.pop_all()
+        return report
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="mairui-close-compare")
+    parser = _Parser(prog="mairui-close-compare")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("precheck", "compare"):
         command = commands.add_parser(name)
@@ -280,20 +331,13 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--receipt-dir", type=Path)
         command.add_argument("--output-dir", type=Path, required=True)
         command.add_argument("--min-ref-coverage", default=logic.MIN_COVERAGE)
-        command.add_argument("--min-ref-total", type=int, default=1000)
         command.add_argument("--as-of", type=_aware, default=dt.datetime.now(dt.UTC))
         command.set_defaults(mode=None)
         if name == "compare":
             command.add_argument("--mode", choices=("offline", "fetch-once"), default="offline")
     args = parser.parse_args(argv)
     try:
-        report = run(args)
-    except Exception:  # noqa: BLE001 - CLI boundary; never expose rows, DSN or receipt data
-        report = Report(30, "internal_error")
-    try:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        (args.output_dir / f"{args.command}.json").write_text(report_json(report), encoding="utf-8")
-        (args.output_dir / f"{args.command}.md").write_text(markdown(report), encoding="utf-8")
+        report = _run_once(args)
     except OSError:
         report = Report(30, "output_error")
     print(
