@@ -296,7 +296,7 @@ python3 -c 'import json,subprocess
 expected={"api":["docker-compose.yml","docker-compose.dev.yml","d1-override.yml","amount-evidence-env.compose.yml"],"worker":["docker-compose.yml","docker-compose.dev.yml","amount-evidence-env.compose.yml"],"ingest":["docker-compose.yml","docker-compose.dev.yml","d1-override.yml"],"beat":["docker-compose.yml","docker-compose.dev.yml"],"signal-rt":["docker-compose.yml","docker-compose.dev.yml"]}
 from pathlib import Path
 for svc,want in expected.items():
- name=f"aia-local-{svc}-1"; raw=subprocess.check_output(["docker","inspect","-f",'{{index .Config.Labels "com.docker.compose.project.config_files"}}',name],text=True).strip()
+ name=f"aia-local-{svc}-1"; raw=subprocess.check_output(["docker","inspect","-f","{{index .Config.Labels \"com.docker.compose.project.config_files\"}}",name],text=True).strip()
  got=[Path(x).name for x in raw.split(",")]
  assert got==want,(svc,got)
  print(svc,len(got),"PASS")'
