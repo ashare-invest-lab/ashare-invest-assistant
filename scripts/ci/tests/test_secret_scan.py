@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -677,13 +678,20 @@ def _py_history(repo: Path) -> subprocess.CompletedProcess[str]:
                           capture_output=True, text=True)
 
 
-def _gl_history(repo: Path) -> set[tuple[str, str, str, int]]:
+def _gl_history(repo: Path, *, rule: str | None = None) -> set[tuple[str, str, str, int]]:
     bin_ = gitleaks_bin()
     assert bin_
     rpt = repo.parent / "gl.json"
-    subprocess.run([bin_, "git", str(repo), "--no-banner", "-c", str(repo / ".gitleaks.toml"), "--ignore-gitleaks-allow",
-                    "--log-opts=--all", "-f", "json", "-r", str(rpt), "--exit-code", "0"], check=True, capture_output=True)
-    return {(f["Commit"], f["File"], f["RuleID"], f["StartLine"]) for f in json.loads(rpt.read_text())}
+    cmd = [bin_, "git", str(repo), "--no-banner", "-c", str(repo / ".gitleaks.toml"), "--ignore-gitleaks-allow",
+           "--log-opts=--all", "--redact=100", "-f", "json", "-r", str(rpt)]
+    if rule:
+        cmd.extend(["--enable-rule", rule])
+    rpt.unlink(missing_ok=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    assert rpt.is_file(), result.stderr
+    hits = {(f["Commit"], f["File"], f["RuleID"], f["StartLine"]) for f in json.loads(rpt.read_text())}
+    assert result.returncode == int(bool(hits)), result.stderr
+    return hits
 
 
 def _fingerprint_repo(repo: Path) -> str:
@@ -748,6 +756,65 @@ def test_gitleaksignore_malformed_is_error(tmp_repo: Path, bad: str) -> None:
     write(tmp_repo, ".gitleaksignore", bad.format(sha=sha) + "\n")
     r = _py_history(tmp_repo)
     assert r.returncode == 1 and "gitleaksignore" in r.stdout
+
+
+EBDAB403 = "ebdab403cc06ae3fb2c39457553d678c24251793"
+CROSS_REVIEW_PATH = "/".join(("docs", "reviews", "cross-review-R1-R19.md"))  # 临时仓库夹具路径
+CROSS_REVIEW_LINE = 385
+GENERIC_GL = "generic-api-key"
+S2_ASSIGN_GL = "S2-secret-assign"
+
+
+def _cross_review_hit(repo: Path, suffix: str) -> str:
+    value = "".join(("Az7qM2kG", "5hN9xL3c", suffix))
+    sample = "api_" + "key: '" + value + "'\n"
+    write(repo, CROSS_REVIEW_PATH, "\n" * (CROSS_REVIEW_LINE - 1) + sample)
+    return commit_all(repo, "synthetic cross-review fixture")
+
+
+def _assert_cross_review_hits(repo: Path, rule: str, commits: set[str]) -> None:
+    if rule == GENERIC_GL:
+        assert _gl_history(repo, rule=rule) == {
+            (sha, CROSS_REVIEW_PATH, rule, CROSS_REVIEW_LINE) for sha in commits
+        }
+    else:
+        result = _py_history(repo)
+        assert result.returncode == 1, result.stdout + result.stderr
+        hits = {line.split()[0] for line in result.stdout.splitlines() if re.match(r"^[0-9a-f]{10}:", line)}
+        assert hits == {f"{sha[:10]}:{CROSS_REVIEW_PATH}:{CROSS_REVIEW_LINE}:S2" for sha in commits}
+
+
+def test_gitleaksignore_ebdab403_entry() -> None:
+    entries = (REPO / ".gitleaksignore").read_text(encoding="utf-8").splitlines()
+    assert [line.strip() for line in entries if line.strip().startswith("ebdab403")] == [
+        f"{EBDAB403}:{CROSS_REVIEW_PATH}:{GENERIC_GL}:{CROSS_REVIEW_LINE}"
+    ]
+
+
+@pytest.mark.parametrize("rule", [GENERIC_GL, S2_ASSIGN_GL])
+def test_gitleaksignore_ebdab403_still_blocks_replacement(tmp_repo: Path, rule: str) -> None:
+    if rule == GENERIC_GL and not gitleaks_bin():
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    # 改动值会改变提交 SHA，在隔离仓库中用同文件、同行号的虚构值验证。
+    sha = _cross_review_hit(tmp_repo, "4sR8fP6u")
+    assert sha != EBDAB403
+    _assert_cross_review_hits(tmp_repo, rule, {sha})
+
+    shutil.copyfile(REPO / ".gitleaksignore", tmp_repo / ".gitleaksignore")
+    _assert_cross_review_hits(tmp_repo, rule, {sha})
+
+
+@pytest.mark.parametrize("rule", [GENERIC_GL, S2_ASSIGN_GL])
+def test_gitleaksignore_allows_only_one_cross_review_hit(tmp_repo: Path, rule: str) -> None:
+    if rule == GENERIC_GL and not gitleaks_bin():
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    # 同一条赋值同时覆盖 Gitleaks 默认规则和 Python 扫描器的 S2，指纹各用所属规则 ID。
+    a = _cross_review_hit(tmp_repo, "4sR8fP6u")
+    b = _cross_review_hit(tmp_repo, "3tV8bD7w")
+    _assert_cross_review_hits(tmp_repo, rule, {a, b})
+
+    write(tmp_repo, ".gitleaksignore", f"{a}:{CROSS_REVIEW_PATH}:{rule}:{CROSS_REVIEW_LINE}\n")
+    _assert_cross_review_hits(tmp_repo, rule, {b})
 
 
 # useDefault=true 时，只放行这里显式登记过的默认规则 ID（精确到提交/文件/规则/行号的指纹仍须完整 4 段）。
