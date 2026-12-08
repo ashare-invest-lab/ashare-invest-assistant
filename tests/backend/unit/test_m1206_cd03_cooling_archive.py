@@ -21,7 +21,8 @@ from unittest.mock import Mock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx import AsyncHTTPTransport, HTTPTransport, Response
+from redis import Redis
 from sqlalchemy import (
     Connection,
     CursorResult,
@@ -540,6 +541,55 @@ def test_archive_refreshes_single_reason_to_live_union(batch):
     assert (
         contents(batch.world, candidate_signal_events, reason_status_events) == history
     )
+
+
+def test_cooling_off_rejects_manual_release(batch: Batch) -> None:
+    sid = batch.add().candidate_signal_id
+    deadline = _bj(8)
+    batch.restrict(deadline)
+    batch.archive()
+    tables = (
+        non_executable_reasons, candidate_signals, candidate_signal_events, reason_status_events
+    )
+    before = contents(batch.world, *tables)
+    (reason,) = before[0]
+    (signal,) = before[1]
+    assert (reason.code, reason.status, reason.machine_checkable, reason.next_check_at) == (
+        "COOLING_OFF", "active", True, deadline
+    )
+    assert (reason.signal_id, signal.id, signal.state) == (sid, sid, "blocked")
+
+    response = batch.world.client(batch.owner).post(
+        f"/api/v1/non-executable-reasons/{reason.id}/release",
+        json={"confirm": True, "note": None},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "REASON_NOT_MANUALLY_RELEASABLE"
+    assert contents(batch.world, *tables) == before
+
+
+@pytest.mark.parametrize("indefinite", [False, True], ids=["finite", "indefinite"])
+def test_first_cooling_off_release_condition(batch: Batch, indefinite: bool) -> None:
+    sid = batch.add().candidate_signal_id
+    batch.restrict(_bj(3))
+    expected = None if indefinite else _bj(8)
+    batch.restrict(expected)
+    batch.archive()
+
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    assert (reason.signal_id, reason.code, reason.status) == (sid, "COOLING_OFF", "active")
+    condition = reason.release_condition
+    assert condition["kind"] == "time"
+    assert condition["check_on"] == ["schedule"]
+    assert condition["machine_checkable"] is True
+    assert reason.next_check_at == expected
+    if expected is None:
+        assert condition["at"] is None
+    else:
+        assert dt.datetime.fromisoformat(condition["at"]) == expected
+    assert condition["expr"] is None
+    assert condition["event"] is None
+    assert condition["action"] is None
 
 
 def test_delete_recomputes_finite_and_indefinite_deadlines(batch):
@@ -1986,9 +2036,15 @@ def test_daily_excludes_pause_committed_before_prelock(batch, monkeypatch):
     assert [r["instance_id"] for r in result["bindings"]] == [str(batch.owner.instance)]
 
 
-def test_malformed_interruption_releases_without_restoring_draft(batch):
+@pytest.mark.parametrize(
+    "marker", ["invalid-uuid", "missing", "null", "empty", "not-array", "other-candidate"]
+)
+def test_malformed_interruption_releases_without_restoring_draft(
+    batch: Batch, marker: str
+) -> None:
     row = batch.add()
     sid = row.candidate_signal_id
+    draft_sid = batch.add().candidate_signal_id if marker == "other-candidate" else sid
     with batch.world.engine.begin() as conn:
         draft = _id(
             conn,
@@ -1996,7 +2052,7 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
             user_id=batch.user,
             security_code=CODE,
             action="buy",
-            signal_ids=[sid],
+            signal_ids=[draft_sid],
             expires_at=_bj(9),
             created_at=BASE,
         )
@@ -2005,25 +2061,34 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
             .where(candidate_signals.c.id == sid)
             .values(state="blocked", state_changed_at=BASE)
         )
-        mark = _id(
-            conn,
-            candidate_signal_events,
-            signal_id=sid,
-            from_state="drafted",
-            to_state="blocked",
-            cause="executability_check",
-            at=BASE,
-            detail={"pending_draft_ids": [str(draft), "invalid-draft"]},
-        )
-    batch.restrict(_bj(8))
-    batch.archive()
-    assert len(batch.schedule(_bj(8))) == 1
-    (state,), history = contents(
-        batch.world, candidate_signals, candidate_signal_events
+        values = {
+            "invalid-uuid": [str(draft), "invalid-draft"],
+            "null": None,
+            "empty": [],
+            "not-array": str(draft),
+            "other-candidate": [str(draft)],
+        }
+        detail = {} if marker == "missing" else {"pending_draft_ids": values[marker]}
+        assert sid is not None
+        mark = _history_event(conn, sid, "drafted", "blocked", detail)
+    batch.restrict(_bj(8), at=BASE)
+    batch.archive([row])
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    assert reason.signal_id == sid
+    assert batch.schedule(_bj(8)) == [reason.id]
+    signals, history, (original,), plans = contents(
+        batch.world, candidate_signals, candidate_signal_events, plan_drafts, action_plans
     )
-    assert state.state == "released"
-    (release,) = [e for e in history if e.to_state == "released"]
-    assert release.detail["interruption_ids"] == [str(mark)]
+    (signal,) = [candidate for candidate in signals if candidate.id == sid]
+    assert signal.state == "released"
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [draft_sid])
+    assert plans == []
+    (release,) = [e for e in history if e.signal_id == sid and e.from_state == "blocked"]
+    assert (release.to_state, release.cause) == ("released", "reason_released")
+    if marker == "missing":
+        assert "interruption_ids" not in (release.detail or {})
+    else:
+        assert release.detail["interruption_ids"] == [str(mark)]
 
 
 def _seed_prior(conn: Connection, batch: Batch, items: object, **references: object) -> None:
@@ -2466,7 +2531,7 @@ def _history_event(
     sid: uuid.UUID,
     source: str | None,
     target: str,
-    detail: dict[str, Any],
+    detail: object,
     *,
     event_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
@@ -2483,6 +2548,24 @@ def _history_event(
         )
     )
     return identifier
+
+
+@pytest.mark.parametrize("shape", ["null", "array", "scalar"])
+def test_consumption_requires_object_detail(batch: Batch, shape: str) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    detail = {"null": None, "array": [str(mark)], "scalar": str(mark)}[shape]
+    with batch.world.engine.begin() as conn:
+        _history_event(conn, sid, "blocked", "released", detail)
+
+    assert batch.schedule(_bj(8)) == [reason]
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "drafted")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
+    assert (exit_event.to_state, exit_event.cause) == ("drafted", "reason_released")
+    assert exit_event.detail["interruption_ids"] == [str(mark)]
 
 
 @pytest.mark.parametrize("driver", ["schedule", "delete", "manual", "budget", "plan"])
@@ -2620,6 +2703,25 @@ def _blocked_candidate_with_history(
     return sid, draft, mark, reason.id
 
 
+UUID_SPELLINGS = ["braced", "braced-uppercase", "hex", "hex-uppercase", "urn", "urn-uppercase"]
+
+
+def _uuid_spelling(mark: uuid.UUID, case: str) -> str:
+    lower = str(mark)
+    upper = lower.upper()
+    return {
+        "lowercase": lower,
+        "uppercase": upper,
+        "mixed": lower.capitalize(),
+        "braced": "{" + lower + "}",
+        "braced-uppercase": "{" + upper + "}",
+        "hex": mark.hex,
+        "hex-uppercase": mark.hex.upper(),
+        "urn": mark.urn,
+        "urn-uppercase": "urn:uuid:" + upper,
+    }[case]
+
+
 @pytest.mark.parametrize(
     ("source", "target"),
     [
@@ -2630,12 +2732,12 @@ def _blocked_candidate_with_history(
         (None, "drafted"),
     ],
 )
-@pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", *UUID_SPELLINGS])
 def test_illegal_direction_consumption_never_counts(
-    batch: Batch, source: str | None, target: str, uppercase: bool
+    batch: Batch, source: str | None, target: str, case: str
 ) -> None:
     sid, draft, mark, reason = _blocked_candidate_with_history(batch)
-    spelling = str(mark).upper() if uppercase else str(mark)
+    spelling = _uuid_spelling(mark, case)
     with batch.world.engine.begin() as conn:
         _history_event(conn, sid, source, target, {"interruption_ids": [spelling]})
 
@@ -2658,22 +2760,26 @@ def test_illegal_direction_consumption_never_counts(
 @pytest.mark.parametrize(
     "target", ["drafted", "released", "dismissed", "expired", "invalidated", "superseded"]
 )
-@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed"])
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed", *UUID_SPELLINGS])
 def test_legal_direction_consumption_accepts_uuid_spelling(
     batch: Batch, target: str, case: str
 ) -> None:
     sid, draft, mark, reason = _blocked_candidate_with_history(batch)
-    lower = str(mark)
-    spelling = {"lowercase": lower, "uppercase": lower.upper(), "mixed": lower.capitalize()}
+    original_detail = {"pending_draft_ids": [str(draft)]}
+    exit_detail = {"interruption_ids": [_uuid_spelling(mark, case)], "legacy": {"format": case}}
     with batch.world.engine.begin() as conn:
         # 契约允许的历史出边由一次性隔离库夹具补齐。
-        _history_event(conn, sid, "blocked", target, {"interruption_ids": [spelling[case]]})
+        prior_exit = _history_event(conn, sid, "blocked", target, exit_detail)
 
     with _business_sql(batch.world.engine) as log:
         assert batch.schedule(_bj(8)) == [reason]
     keys, writes = _first_keys(log)
     assert writes[0] == "non_executable_reasons"
     assert "plan_drafts" not in keys
+    assert not any(
+        "app.plan_drafts" in statement and "FOR UPDATE" in statement
+        for _, statement, _, _ in log
+    )
 
     (signal,), (original,), history = contents(
         batch.world, candidate_signals, plan_drafts, candidate_signal_events
@@ -2683,6 +2789,16 @@ def test_legal_direction_consumption_accepts_uuid_spelling(
     (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
     assert (exit_event.to_state, exit_event.cause) == ("released", "reason_released")
     assert "interruption_ids" not in (exit_event.detail or {})
+    with batch.world.engine.connect() as observer:
+        original_events = observer.execute(
+            select(candidate_signal_events.c.id, candidate_signal_events.c.detail).where(
+                candidate_signal_events.c.id.in_([mark, prior_exit])
+            )
+        )
+        assert {e.id: e.detail for e in original_events} == {
+            mark: original_detail,
+            prior_exit: exit_detail,
+        }
 
 
 @pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
@@ -4123,6 +4239,61 @@ def test_expired_candidate_intraday_publishes_stored_state(
     assert all(e["to_state"] != "expired" for e in _dismiss_history(batch, sid))
 
 
+def test_candidate_sse_replay_keeps_published_state(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, redis_url: str
+) -> None:
+    from app.intraday import engine as intraday
+    from app.notify.transport import publish, replay, reset_reason
+
+    at = recent_session(batch) - dt.timedelta(days=1)
+    with batch.world.engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=at.date(), is_open=True))
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False, at=at)
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    after_publish = at + dt.timedelta(seconds=1)
+    prefix = f"p2n06:sse:{batch.user}:"
+
+    with Redis.from_url(redis_url, socket_timeout=2, socket_connect_timeout=2) as rds:
+        try:
+            anchor = publish(rds, batch.user, "data_status", {"synthetic": True}, at)
+            assert intraday.handoff(batch.world.settings, eid, rds) == 1
+            ((signal,),) = contents(batch.world, candidate_signals)
+            sid = signal._mapping["id"]
+            (first,) = [
+                event for event in replay(rds, batch.user, anchor, at)
+                if event["event"] == "candidate_signal"
+            ]
+            assert first["data"]["id"] == str(sid)
+            assert first["data"]["state"] == signal._mapping["state"]
+            assert first["data"]["state"] in {"open", "blocked"}
+            assert int(first["id"]) > int(anchor)
+
+            # 改动隔离库内的候选存储态，并保留一个已过的有效期。
+            with batch.world.engine.begin() as conn:
+                conn.execute(
+                    update(candidate_signals)
+                    .where(candidate_signals.c.id == sid)
+                    .values(
+                        state="drafted", state_changed_at=after_publish, valid_until=after_publish
+                    )
+                )
+            http = batch.world.client(batch.owner).get(f"{SIGNALS_PATH}/{sid}")
+            assert http.status_code == 200, http.text
+            assert (http.json()["id"], http.json()["state"]) == (str(sid), "expired")
+            ((updated,),) = contents(batch.world, candidate_signals)
+            assert updated._mapping["state"] == "drafted"
+
+            assert reset_reason(rds, batch.user, anchor, after_publish, first["id"]) is None
+            assert [
+                event for event in replay(rds, batch.user, anchor, after_publish)
+                if event["event"] == "candidate_signal"
+            ] == [first]
+        finally:
+            keys = list(rds.scan_iter(match=prefix + "*"))
+            if keys:
+                rds.delete(*keys)
+
+
 def test_expired_candidate_aggregate_draft_and_release_visibility(batch: Batch) -> None:
     from app.aggregates import products
 
@@ -4555,6 +4726,121 @@ def test_refresh_validates_scope_before_rate_charge(
         for pid, s, _, _ in log
         if pid == attempts[0]
     )
+
+
+def test_manual_refresh_uses_frozen_snapshot(batch: Batch, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.v1 import suggestions as api
+    from app.auth.deps import get_redis
+    from app.db.tables.membership import entitlement_overrides
+    from app.ingest import egress
+    from app.ingest.owned_quotes import record_quote
+    from app.suggestions.models import SuggestionInput
+    from app.suggestions.service import snapshot_items
+
+    row = batch.add()
+    content = SuggestionInput(
+        security_code=CODE,
+        snapshot_id=uuid.uuid4(),
+        engine_policy_id=batch.policy.id,
+        feature_set_version=row.signal.feature_set_version,
+        conclusions=[row],
+        data_status=DataStatus.FRESH,
+        data_as_of=row.signal.data_as_of,
+        gaps=[],
+        suitable=[],
+        user_overridden=False,
+        created_at=BASE,
+    )
+    payload = snapshot_items(content)
+    now = BASE + dt.timedelta(seconds=2)
+
+    class RefreshClock:
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return now.astimezone(tz)
+
+    with batch.world.engine.begin() as conn:
+        assembly.persist(conn, batch.user, content.snapshot_id, payload, BASE)
+        licence = _id(
+            conn,
+            user_data_licences,
+            user_id=batch.user,
+            status="active",
+            seal_key_version=1,
+            ciphertext=b"",
+            licence_hmac=b"",
+            tier="free",
+            created_at=BASE,
+        )
+        conn.execute(
+            insert(entitlement_overrides).values(
+                user_id=batch.user, key="realtime.min_notify_interval_s", value=60
+            )
+        )
+    quote_at = BASE + dt.timedelta(seconds=1)
+    with batch.world.engine.begin() as conn:
+        quote = record_quote(
+            conn,
+            batch.world.settings,
+            licence_id=licence,
+            code=CODE,
+            observed_at=quote_at,
+            fetched_at=quote_at,
+            now=quote_at,
+            price=Decimal(37),
+            prev_close=Decimal(36),
+            is_suspended=False,
+        )
+    (snapshots,) = contents(batch.world, data_snapshots)
+    by_id = {snapshot.id: snapshot for snapshot in snapshots}
+    assert by_id[quote].items["price"] == "37"
+    assert by_id[content.snapshot_id].items == payload
+    ((candidate,),) = contents(batch.world, candidate_signals)
+    assert candidate.snapshot_id == row.signal.snapshot_id
+    monkeypatch.setattr(api, "dt", SimpleNamespace(datetime=RefreshClock, UTC=dt.UTC))
+    external_fetch = Mock(side_effect=AssertionError("手工刷新不能请求外部行情"))
+    monkeypatch.setattr(egress, "_https_get", external_fetch)
+    monkeypatch.setattr(HTTPTransport, "handle_request", external_fetch)
+    monkeypatch.setattr(AsyncHTTPTransport, "handle_async_request", external_fetch)
+    rds = Mock()
+    rds.set.return_value = True
+    client = batch.world.client(batch.owner)
+    assert isinstance(client.app, FastAPI)
+    client.app.dependency_overrides[get_redis] = lambda: rds
+
+    response = client.post("/api/v1/suggestions/refresh", json={"security_code": CODE})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["changed"] is True
+    assert result["superseded_id"] is None
+    suggestion = result["suggestion"]
+    assert suggestion["origin"] == "manual_refresh"
+    assert suggestion["snapshot_id"] == str(content.snapshot_id)
+    assert suggestion["candidate_signal_ids"] == [str(row.candidate_signal_id)]
+    assert dt.datetime.fromisoformat(result["data_as_of"]) == content.data_as_of
+    (strategy,) = suggestion["strategies"]
+    assert (strategy["instance_id"], strategy["action"], strategy["score"]) == (
+        str(row.instance_id), row.signal.proposed_action, row.signal.score
+    )
+    assert suggestion["evidence"] == [
+        {**item.model_dump(mode="json"), "id": f"{row.instance_id}:{item.id}"}
+        for item in row.signal.evidence
+    ]
+    ((saved,),) = contents(batch.world, suggestions)
+    assert (str(saved.id), saved.snapshot_id) == (suggestion["id"], content.snapshot_id)
+    body = saved.holding_context["suggestion_view"]
+    assert all(suggestion[key] == value for key, value in body.items())
+    expected_hash = hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in body.items() if key != "snapshot_id"},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    assert saved.holding_context["input_hash"] == expected_hash
+    assert contents(batch.world, data_snapshots, candidate_signals) == [snapshots, [candidate]]
+    external_fetch.assert_not_called()
+    rds.set.assert_called_once_with(f"suggestion-refresh:{batch.user}:{CODE}", "1", nx=True, ex=60)
 
 
 @pytest.mark.parametrize("legacy", ["null_snapshot", "foreign_snapshot", "contradictory_instance"])

@@ -68,7 +68,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError, IntegrityError
+from sqlalchemy.exc import ArgumentError, DataError, IntegrityError
 
 CODE = "999991.SH"
 API = "/api/v1/restrictions"
@@ -362,7 +362,7 @@ class World:
         point: str | None,
         *,
         at: dt.datetime,
-        days: int = 3,
+        days: int | None = 3,
         level: str = "warning",
         unreferenced: tuple[dict[str, Any], ...] = (),
     ) -> None:
@@ -1482,6 +1482,73 @@ def test_retry_ignores_timestamp_only_on_cleared_row(
         f"no_source risk_event_id={payload['id']} issue=stop_loss_event_at"
         in caplog.text
     )
+
+
+@pytest.mark.parametrize("days", [None, 3], ids=["cooling-disabled", "cooling-enabled"])
+def test_new_risk_episode_rejects_future_trigger(world: World, days: int | None) -> None:
+    owner = world.owner()
+    tables = (risk_events, user_restrictions, suggestions, data_snapshots)
+    before = [world.rows(table) for table in tables]
+    assert before[:2] == [[], []]
+
+    with pytest.raises(ValueError, match=r"^risk_event_time_invalid$"):
+        world.record(owner, _bj(2, 11).isoformat(), at=_bj(2), days=days)
+
+    assert [world.rows(table) for table in tables] == before
+
+
+@pytest.mark.parametrize("history_time", ["missing", "invalid", "valid"])
+def test_risk_cooling_retry_historical_evaluated_at(
+    world: World, caplog: pytest.LogCaptureFixture, history_time: str
+) -> None:
+    owner = world.owner()
+    world.record(owner, None, at=_bj(2), days=None)
+    (latest,) = world.rows(risk_events)
+    point = _bj(1)
+    stop = observation(events.STOP_LOSS_TIME, point.isoformat(), point, "synthetic")
+    # 较新的投影有效，脏值只会由历史补查读取。
+    payload = {
+        **latest.detail["payload"],
+        "triggered_at": point.isoformat(),
+        "evidence": [stop.model_dump(mode="json")],
+        "evidence_ids": [stop.id],
+    }
+    detail = {**latest.detail, "payload": payload}
+    detail.pop("evaluated_at")
+    if history_time == "invalid":
+        detail["evaluated_at"] = "invalid-timestamp"
+    elif history_time == "valid":
+        detail["evaluated_at"] = point.isoformat()
+    with world.engine.begin() as conn:
+        _id(
+            conn,
+            risk_events,
+            user_id=owner.user,
+            control=latest.control,
+            level=latest.level,
+            subject=latest.subject,
+            security_code=CODE,
+            created_at=point,
+            detail=detail,
+        )
+    before = world.rows(risk_events)
+    assert len(before) == 2
+    assert before[-1] == latest
+    assert world.rows(user_restrictions) == []
+
+    if history_time == "invalid":
+        with pytest.raises(DataError) as caught:
+            world.record(owner, None, at=_bj(8))
+        assert isinstance(caught.value.orig, psycopg.errors.InvalidDatetimeFormat)
+    else:
+        caplog.clear()
+        world.record(owner, None, at=_bj(8))
+        gap = f"no_source risk_event_id={payload['id']} issue=stop_loss_event_at"
+        assert (gap in caplog.text) == (history_time == "missing")
+
+    assert world.rows(risk_events) == before
+    actual = [(str(r.source_risk_event_id), r.until) for r in world.rows(user_restrictions)]
+    assert actual == ([(payload["id"], _bj(9, 15))] if history_time == "valid" else [])
 
 
 def test_retry_after_clear_rejects_future_stop_time(
