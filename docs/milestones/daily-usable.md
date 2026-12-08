@@ -61,7 +61,7 @@
 
 - 真调麦蕊按 [threat-model](../threat-model.md)「硬红线」两列表审批；切 live（`MAIRUI_MODE=live`）和打开盘中定时器是否属该表「启用策略」未验证，未证实前须用户本人明确批准。未批准时保持离线 replay，live 关闭。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 - 本人查看四页真实浏览器布局、空态、`stale`、`partial`、`unavailable` 标签和图表可读性。
-- 删除用户数据须用户本人明确批准；真实证书行情验证、真实持仓导入、解除 HALT 或 `backfill --apply` 按 [threat-model](../threat-model.md)「硬红线」两列表及其 HALT 段审批；其中真实证书行情验证、真实持仓导入是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
+- 删除用户数据须用户本人明确批准；真实证书行情验证、真实持仓导入、解除 HALT 或 `backfill --apply` 按 [threat-model](../threat-model.md)「硬红线」两列表及其 HALT 段审批；其中真实证书行情验证、真实持仓导入是否在 t1119/t1120 核定范围内未验证，未证实前按该表「超出本人已批范围或条件的扩权」须用户本人批准。`backfill --apply` 是否属该表「`--apply` 续批」未验证，未证实前同样按该表「超出本人已批范围或条件的扩权」须用户本人批准。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 
 ## 七、未验证参数
 
