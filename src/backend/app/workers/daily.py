@@ -5,12 +5,13 @@ from __future__ import annotations
 import copy
 import datetime as dt
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import Connection, Row, insert, select, text, true, update
 
 from app.aggregates.service import select_account
-from app.api.v1.portfolio import _account
+from app.api.v1.portfolio import _account, _Pos
 from app.config import Settings
 from app.db.tables.market import securities
 from app.db.tables.realtime import pipeline_runs
@@ -25,21 +26,60 @@ from app.db.tables.strategy import (
 )
 from app.db.tables.users import users
 from app.engine_policies import latest as latest_policy
-from app.features.evaluation import evaluate_snapshot
+from app.features.evaluation import evaluate_payload
 from app.marketdata.daily_snapshot import (
     ANALYZE_AS_OF,
+    DailySource,
     build_owned_snapshot,
     daily_bars_ready,
+    prepare_owned_snapshot,
+    store_owned_snapshot,
 )
-from app.replay.baseline import VERSION, require_isolated
+from app.replay.baseline import VERSION, manifest_hash, require_isolated
 from app.reports.service import build, canonical, covered
+from app.risk.events import lock_risk
+from app.signals.locks import LockScope, ScopeChangedError, discover_before_write, prelock
+from app.signals.service import candidate_inputs_scope
 from app.strategy.runtime import runnable
-from app.workers.assembly import archive_conclusions, conclusion
+from app.workers.assembly import (
+    PreparedArchive,
+    PreparedConclusion,
+    prepare_archive,
+    prepare_conclusion,
+    write_archive,
+)
 
 ANALYZE = "daily_analysis"
 REPORT = "daily_report"
 RECOVER = "daily_recover"
 BEIJING = dt.timezone(dt.timedelta(hours=8))
+
+
+def _analysis_scope(
+    conn: Connection, owner: uuid.UUID, date: dt.date
+) -> tuple[uuid.UUID | None, dict[str, _Pos], set[str], list[Row[Any]]]:
+    account_id = select_account(conn, owner, None)
+    positions = _account(conn, account_id, date).positions if account_id else {}
+    watches = conn.scalars(
+        select(watchlist_items.c.security_code).where(
+            watchlist_items.c.user_id == owner, watchlist_items.c.removed_at.is_(None)
+        )
+    )
+    instances = conn.execute(
+        select(strategy_instances)
+        .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
+        .order_by(strategy_instances.c.id)
+    ).all()
+    return account_id, positions, set(positions).union(watches), list(instances)
+
+
+@dataclass
+class AnalysisBatch:
+    source: DailySource | None
+    signals: list[PreparedConclusion]
+    archives: list[PreparedArchive]
+    output: dict[str, Any]
+    instances: set[uuid.UUID]
 
 
 def analyze(
@@ -50,40 +90,95 @@ def analyze(
     role: str,
     policy: Row[Any] | None = None,
 ) -> dict[str, Any]:
-    conn.execute(
-        text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(owner)}
-    )
-    assembled: dict[str, list[Any]] = {}
-    watches = set(
-        conn.execute(
-            select(watchlist_items.c.security_code).where(
-                watchlist_items.c.user_id == owner, watchlist_items.c.removed_at.is_(None)
+    lock_risk(conn, owner)
+    nonce = uuid.uuid4()
+    now = dt.datetime.now(dt.UTC)
+
+    def attempt() -> tuple[AnalysisBatch, LockScope]:
+        scope = LockScope()
+        initial = _prepare_analysis(conn, scope, settings, owner, date, role, policy, nonce, now)
+        prelock(conn, scope)
+        checked = LockScope()
+        batch = _prepare_analysis(conn, checked, settings, owner, date, role, policy, nonce, now)
+        # A pause only removes work. Every remaining input is freshly evaluated under its lock.
+        shrank = batch.instances < initial.instances and all(
+            keys <= scope.keys.get(table, set()) for table, keys in checked.keys.items()
+        )
+        if scope != checked and not shrank:
+            raise ScopeChangedError
+        return batch, checked
+
+    batch, locked = discover_before_write(conn, attempt)
+    if batch.source:
+        store_owned_snapshot(conn, owner, batch.source)
+    elif not batch.instances and settings.daily_bars_source != "off":
+        ready, ready_issues = daily_bars_ready(conn, owner, date)
+        if ready:
+            snapshot, build_issues = build_owned_snapshot(conn, owner, date)
+            batch.output["owned_snapshot_id"] = str(snapshot) if snapshot else None
+            batch.output["issues"].extend((*ready_issues, *build_issues))
+        else:
+            batch.output["issues"].append("daily_bars_not_ready")
+    for signal in batch.signals:
+        signal.write(conn, owner, settings, locked)
+    for archive in batch.archives:
+        entry = write_archive(conn, owner, archive)
+        batch.output["suggestion_ids"].append(entry["suggestion"]["id"])
+        if entry["suggestion"]["gaps"]:
+            batch.output["issues"].append(
+                "evaluated_input_gaps:" + entry["suggestion"]["security_code"]
             )
-        ).scalars()
-    )
-    account_id = select_account(conn, owner, None)
-    account = _account(conn, account_id, date) if account_id else None
-    positions = account.positions if account else {}
+    batch.output["issues"] = sorted(set(batch.output["issues"]))
+    return batch.output
+
+
+def _prepare_analysis(
+    conn: Connection,
+    scope: LockScope,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    policy: Row[Any] | None,
+    nonce: uuid.UUID,
+    now: dt.datetime,
+) -> AnalysisBatch:
+    assembled: dict[str, list[PreparedConclusion]] = {}
+    signals: list[PreparedConclusion] = []
+    predecessors: set[tuple[uuid.UUID, str]] = set()
     issues: list[str] = []
     evaluations: list[dict[str, Any]] = []
     bindings: list[dict[str, Any]] = []
-    instances = conn.execute(
-        select(strategy_instances)
-        .where(strategy_instances.c.user_id == owner, strategy_instances.c.status == "active")
-        .order_by(strategy_instances.c.id)
-    ).all()
+    account_id, positions, codes, instances = _analysis_scope(conn, owner, date)
+    instance_ids = {i.id for i in instances}
+    scope.parents(conn, owner, codes, instance_ids)
+    scope.bindings.append((account_id, positions, codes))
+    market = {
+        r.code: r for r in conn.execute(select(securities).where(securities.c.code.in_(codes)))
+    }
+    scope.bindings.append(market)
+    from app.db.tables.signals import user_restrictions
+
+    scope.include(
+        conn,
+        user_restrictions,
+        select(user_restrictions).where(
+            user_restrictions.c.user_id == owner,
+            user_restrictions.c.removed_at.is_(None),
+            user_restrictions.c.target_type == "security",
+            user_restrictions.c.target_id.in_(codes),
+        ),
+    )
     if not instances:
         issues.append("active_instances_missing")
     owned_ready = False
-    owned_snapshot_id = None
-    if settings.daily_bars_source != "off":
+    owned_source = None
+    if instances and settings.daily_bars_source != "off":
         owned_ready, ready_issues = daily_bars_ready(conn, owner, date)
         if owned_ready:
-            owned_snapshot_id, build_issues = build_owned_snapshot(conn, owner, date)
+            owned_source, build_issues = prepare_owned_snapshot(conn, owner, date, now=now)
             issues.extend(ready_issues)
             issues.extend(build_issues)
-        elif not instances:
-            issues.append("daily_bars_not_ready")
     for instance in instances:
         if instance.account_id != account_id:
             continue
@@ -127,19 +222,27 @@ def analyze(
                 )
                 .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
             ).all()
-            source = next(
-                (s for s in sources if (s.items or {}).get("schema_version") == VERSION), None
+            offline = next(
+                (
+                    row._mapping
+                    for row in sources
+                    if (row._mapping["items"] or {}).get("schema_version") == VERSION
+                ),
+                None,
             )
+            source = None
+            if offline is not None:
+                if manifest_hash(offline["items"]) != offline["hash"]:
+                    raise ValueError("owned_snapshot_hash_conflict")
+                source = DailySource(offline["id"], offline["hash"], offline["items"])
         else:
             if not owned_ready:
                 issues.append("daily_bars_not_ready")
                 continue
-            if owned_snapshot_id is None:
+            if owned_source is None:
                 issues.append("owned_source_or_card_missing")
                 continue
-            source = conn.execute(
-                select(data_snapshots).where(data_snapshots.c.id == owned_snapshot_id)
-            ).one()
+            source = owned_source
         card = conn.execute(
             select(strategy_card_versions.c.fields).where(
                 strategy_card_versions.c.id == version.card_version_id
@@ -172,19 +275,15 @@ def analyze(
                     "runtime_source_gate:" + g["path"] + ":" + g["issue"] for g in source_gaps
                 )
                 continue
-        codes = (
-            sorted(set(positions) | watches)
+        instance_codes = (
+            sorted(codes)
             if instance.scope == "account" and instance.account_id == account_id
             else [instance.security_code]
-            if instance.scope == "security" and instance.security_code in set(positions) | watches
+            if instance.scope == "security" and instance.security_code in codes
             else []
         )
-        for code in codes:
-            security = conn.execute(
-                select(securities.c.type, securities.c.listing_status).where(
-                    securities.c.code == code
-                )
-            ).first()
+        for code in instance_codes:
+            security = market.get(code)
             if security is None or security.type != "stock" or security.listing_status != "listed":
                 issues.append("security_not_eligible:" + code)
                 continue
@@ -200,9 +299,8 @@ def analyze(
             if instrument is None:
                 issues.append("owned_source_security_missing:" + code)
                 continue
-            result = evaluate_snapshot(
-                conn,
-                user_id=owner,
+            result = evaluate_payload(
+                source.items,
                 snapshot_id=source.id,
                 security_code=code,
                 as_of=dt.datetime.combine(date, ANALYZE_AS_OF, BEIJING),
@@ -238,7 +336,7 @@ def analyze(
             strategy = conn.execute(
                 select(strategies).where(strategies.c.id == version.strategy_id)
             ).one()
-            produced = conclusion(
+            produced = prepare_conclusion(
                 conn,
                 owner=owner,
                 instance=instance,
@@ -249,27 +347,39 @@ def analyze(
                 source=source,
                 policy=policy,
                 settings=settings,
+                predecessors=predecessors,
             )
             assembled.setdefault(code, []).append(produced)
+            signals.append(produced)
+    candidate_inputs_scope(conn, scope, owner, [(s.row.instance_id, s.row.signal) for s in signals])
     archives = (
         [
-            archive_conclusions(conn, owner, code, rows, policy, settings=settings)
+            prepare_archive(
+                conn,
+                scope,
+                owner,
+                code,
+                [s.row for s in rows],
+                policy,
+                settings=settings,
+                nonce=nonce,
+                snapshots={s.row.signal.snapshot_id: s.items for s in rows},
+            )
             for code, rows in assembled.items()
         ]
         if policy is not None
         else []
     )
-    for entry in archives:
-        if entry["suggestion"]["gaps"]:
-            issues.append("evaluated_input_gaps:" + entry["suggestion"]["security_code"])
-    return {
+    output = {
         "issues": sorted(set(issues)),
         "evaluations": evaluations,
         "bindings": bindings,
-        "suggestion_ids": [entry["suggestion"]["id"] for entry in archives],
+        "suggestion_ids": [],
         "engine_policy_id": str(policy.id) if policy else None,
-        "owned_snapshot_id": str(owned_snapshot_id) if owned_snapshot_id is not None else None,
+        "owned_snapshot_id": str(owned_source.id) if owned_source is not None else None,
     }
+    scope.bindings.append((signals, output))
+    return AnalysisBatch(owned_source, signals, archives, output, instance_ids)
 
 
 def _phase_now() -> dt.datetime:

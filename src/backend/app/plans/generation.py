@@ -11,13 +11,14 @@ import uuid
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, NoReturn
 
-from sqlalchemy import Connection, insert, select
+from sqlalchemy import Connection, Row, insert, select
 
 from app.api.v1.portfolio import _account
 from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.config_files import MarketRuleSegment
 from app.db.tables.accounts import accounts, trades
+from app.db.tables.licences import user_data_licences
 from app.db.tables.market import securities
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.signals import plan_drafts
@@ -28,6 +29,7 @@ from app.plans import service
 from app.plans.budgets import BudgetUnknownError, allocations, remaining
 from app.plans.models import number
 from app.risk.evaluation import inputs
+from app.signals.locks import LockScope
 from app.signals.models import RiskFlag, Stops
 from app.signals.service import transition
 from app.suggestions.risk import effective_config
@@ -38,8 +40,53 @@ def missing(*keys: str) -> NoReturn:
     raise AppError(ErrorCode.UPSTREAM_UNAVAILABLE, details={"gaps": list(keys)})
 
 
+type GenerationSources = tuple[Row[Any] | None, Row[Any] | None]
+
+
+def generation_sources(
+    conn: Connection, scope: LockScope, owner: uuid.UUID, code: str, now: dt.datetime
+) -> GenerationSources:
+    day = now.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
+    quote = conn.execute(
+        select(data_snapshots)
+        .join(user_data_licences, data_snapshots.c.licence_id == user_data_licences.c.id)
+        .where(
+            data_snapshots.c.user_id == owner,
+            data_snapshots.c.created_at <= now,
+            data_snapshots.c.purpose == "signal",
+            data_snapshots.c["items"]["schema_version"].astext == SCHEMA,
+            data_snapshots.c["items"]["security_code"].astext == code,
+            user_data_licences.c.user_id == owner,
+            user_data_licences.c.status == "active",
+            user_data_licences.c.deleted_at.is_(None),
+        )
+        .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
+        .limit(1)
+    ).first()
+    rules = conn.execute(
+        select(market_rule_versions)
+        .where(
+            market_rule_versions.c.effective_from <= day,
+            market_rule_versions.c.created_at <= now,
+        )
+        .order_by(market_rule_versions.c.effective_from.desc())
+        .limit(1)
+    ).first()
+    if quote is not None:
+        scope.keys.setdefault(user_data_licences, set()).add((quote._mapping["licence_id"],))
+    if rules is not None:
+        scope.keys.setdefault(market_rule_versions, set()).add((rules._mapping["id"],))
+    scope.bindings.append(quote._mapping["id"] if quote is not None else None)
+    return quote, rules
+
+
 def generate(
-    conn: Connection, owner: uuid.UUID, signals: list[Any], settings: Settings, now: dt.datetime
+    conn: Connection,
+    owner: uuid.UUID,
+    signals: list[Any],
+    settings: Settings,
+    now: dt.datetime,
+    sources: GenerationSources,
 ) -> uuid.UUID:
     code, action = signals[0].security_code, signals[0].proposed_action
     if action not in {"buy", "add", "sell", "reduce"}:
@@ -81,24 +128,7 @@ def generate(
     }
     if account.cash is None:
         missing("cash")
-    from app.db.tables.licences import user_data_licences
-
-    quote = conn.execute(
-        select(data_snapshots)
-        .join(user_data_licences, data_snapshots.c.licence_id == user_data_licences.c.id)
-        .where(
-            data_snapshots.c.user_id == owner,
-            data_snapshots.c.created_at <= now,
-            data_snapshots.c.purpose == "signal",
-            data_snapshots.c["items"]["schema_version"].astext == SCHEMA,
-            data_snapshots.c["items"]["security_code"].astext == code,
-            user_data_licences.c.user_id == owner,
-            user_data_licences.c.status == "active",
-            user_data_licences.c.deleted_at.is_(None),
-        )
-        .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
-        .limit(1)
-    ).first()
+    quote, rules = sources
     if quote is None:
         missing("owned_raw_quote")
     raw = quote.items
@@ -119,15 +149,6 @@ def generate(
         or raw.get("data_status") != "fresh"
     ):
         missing("fresh_unsuspended_quote")
-    rules = conn.execute(
-        select(market_rule_versions)
-        .where(
-            market_rule_versions.c.effective_from <= day,
-            market_rule_versions.c.created_at <= now,
-        )
-        .order_by(market_rule_versions.c.effective_from.desc())
-        .limit(1)
-    ).first()
     if rules is None:
         missing("market_rule_version")
     segment = MarketRuleSegment.model_validate(rules.rules)
