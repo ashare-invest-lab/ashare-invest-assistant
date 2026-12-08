@@ -17,6 +17,7 @@ import { SseParser, type SseMessage } from '../lib/sseParser';
 import { NOTIFICATIONS, STRATEGIES, TERMINAL_ROWS, suggestionOf, uid } from '../mocks/fixtures';
 import { markNotificationRead, findNotification } from '../mocks/notificationStore';
 import { server } from '../mocks/server';
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { dropStreamConnections, pushStreamEvent, streamConnectionCount, streamRequests } from '../mocks/streamHandlers';
 import { apiFetch } from '../test/apiFetch';
 import { preloadRoutes } from '../test/preloadRoutes';
@@ -405,6 +406,7 @@ describe('SSE 事件写入查询缓存', () => {
       server_time: baseline === 'morning' ? '2026-12-02T09:30:21+08:00' : '2026-12-02T09:29:51+08:00',
       trade_date: '2026-12-02', session: baseline ?? 'pre_open',
       stale_threshold_s: 15, account_id: null, account: null, gaps: [], rows: [row], truncated: false, unread_notifications: 0,
+      ...aggregateFixtureAsOf([row]),
     };
     let view: ReturnType<typeof renderHook> | undefined;
     try {
