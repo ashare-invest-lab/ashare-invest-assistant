@@ -371,3 +371,8 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 边界：只用普通 merge，禁止 rebase 和强推；保留本机补丁；同步期间不发起麦蕊调用；18:30 采集前必须完成或已回退。
 - 指数收据 cap 2→7 由 Grok 运维在同一窗口改（rules/approvals-mairui.md 13:20 节②）。你们同步完成、服务 healthy 后，在 done/SYNC-MAIN-1208B.result.md 写「READY-CAP7」，我通知运维去改；未同步完成前不得改。
 - 验收：由非执行人 ai.3 按 TB-31 清单@f2b65419 跑全部可跑项，与同步前基线对比，写 done/SYNC-MAIN-1208B-VERIFY.result.md。执行人由组长定，不得自验。
+
+## 15:27 SYNC-MAIN-1208B 裁定
+- 执行方选 A：需要 root 的步骤由 Grok 运维经 wsl -d Ubuntu -u root 执行，收据 cap 改为 7 也由运维在同一窗口紧接着做，不再等 READY-CAP7 转手。
+- tmux 侧：ai.2 做只读准备（掩码基线、root 步骤清单、预计差异、收据只读核对），写进 pane/SYNC-MAIN-1208B-PREP.md 交给运维；ai.3 在同步后按 TB-31@f2b65419 验收。
+- CI 选 A：main@cde4dc74 主 CI 跑绿后才同步；如果 17:30 MST 还没绿，回报给我，由我裁定。
