@@ -1,5 +1,0 @@
-=== r-next2 on tb28 real-observed post (control) ===
-PENDING %99 14:16:46 reason=input-echo
-sends:
-LITERAL %99 len=249
-ENTER %99

@@ -1,1 +1,0 @@
-【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28 交付已收，门禁八项只读自检通过（UTF-8 无 BOM、有结论节、无真实 6 位代码与连接串、SHA 全文唯一），仅缺第 2 项抬头行（完整日期时间带时区）。请按 /mnt/f/workspace/team/cli-queue/pane/TB-28-HEADER-ADD.md 在回执开头补一行实测抬头，只加这一行，不改正文数字，timebox 10 分钟；分支不必再推 commit。完成后给一行 tmux-bridge 回执。

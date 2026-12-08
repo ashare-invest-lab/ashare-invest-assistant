@@ -1,6 +1,0 @@
-[dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
-[dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
-[dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
-[dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>

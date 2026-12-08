@@ -1,7 +1,0 @@
-[dbg] pre fam=kimi-box comp=59-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 fam=kimi-box comp=48-53 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
-[dbg] kimi-act popup=1 state=tail suffix=<> bs=0
-[dbg] fix fam=kimi-box comp=48-53 n=56 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] fix draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
-[dbg] poll0 fam=kimi-box comp=57-57 n=60 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0

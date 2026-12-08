@@ -1,6 +1,0 @@
-SAME %3 dryrun-short: fam=kimi-box dialog=0 busy=1 suggest=0 compdraft=0 keycomp=0 keyhist=0
-SAME %4 dryrun-short: fam=opencode-box dialog=0 busy=1 suggest=0 compdraft=0 keycomp=0 keyhist=0
-SAME %5 dryrun-short: fam=rule-box dialog=0 busy=1 suggest=1 compdraft=0 keycomp=0 keyhist=0
-SAME %3 dryrun-long: fam=kimi-box dialog=0 busy=1 suggest=0 compdraft=0 keycomp=0 keyhist=0
-SAME %4 dryrun-long: fam=opencode-box dialog=0 busy=1 suggest=0 compdraft=0 keycomp=0 keyhist=0
-SAME %5 dryrun-long: fam=rule-box dialog=0 busy=1 suggest=1 compdraft=0 keycomp=0 keyhist=0

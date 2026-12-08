@@ -1,3 +1,0 @@
-[dbg] pre fam=kimi-box comp=59-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 fam=kimi-box comp=48-48 n=57 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=unknown kpollute=0/0 base_hist=0 base_any=0 base_busy=0
-[dbg] mid0 draft=<他人的旧草稿未提交>
