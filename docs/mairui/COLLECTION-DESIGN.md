@@ -67,10 +67,10 @@ M1208-MR-01 · 基线 `origin/main@5092b115` · 除注明 MST 外，时刻均为
 ### 预检（precheck，零 HTTP）
 
 - 固定 D、本人许可、as_of 和可见版本，只读库。沪主板、深主板、创业板、科创板分别报告上市分母、合格参照只数和占比，同层同码只计一次。京市本次不判。
-- 合格参照须为同码、同证、D 日、`adj_type=none`、`source=mairui` 的正式行。原请求发送与 `market.daily_bars.fetched_at` 都须在北京 [D 日 17:10，次日 00:00) 内，且发送、实收、发布均对 as_of 可见。次日及以后补采不合格。表无发送列，fetched_at 反映最后写入，修订覆盖可能使合格行落窗外，按保守口径只会少算。见 `origin/main@5092b115` 的 `app/db/tables/market.py:366–390`。
-- 发送时刻取 `ops.ingest_request_log.requested_at`。筛同证、`endpoint_key=daily_bars.history`、`status=done` 的 api-247 实发日志，排除 `:pre_send`。按 `dedup_key`（前缀 `transport:`）第 2 段关联 `app.daily_bars_outbox.id` 核目标日及许可，第 3–5 段解析 code、st、et。对同码且 st ≤ D ≤ et 的请求先取最早 requested_at，再验时间窗。关联或原始时点无法核实即列「参照不足」。见 `origin/main@5092b115` 的 `app/ingest/daily_bars_consumer.py:319–354`（`_transport_evidence`）、`app/db/tables/daily_bars.py:21–45` 和《计数》§一、五。
+- 合格参照须为同码、同证、D 日、`adj_type=none`、`source=mairui` 的正式行。原请求发送与 `market.daily_bars.fetched_at` 都须在北京 [D 日 17:10，次日 00:00) 内，且发送、实收、发布均对 as_of 可见。次日及以后补采不合格。表无发送列，fetched_at 为批末次实收，可能晚于单行自身实收而偏晚，需与请求日志的实收／完成时刻互证。见 `origin/main@5092b115` 的 `app/db/tables/market.py:366–390`。
+- 发送时刻取 `ops.ingest_request_log.requested_at`。筛同证、`endpoint_key=daily_bars.history`、`status=done` 的 api-247 实发日志，排除 `:pre_send`。按 `dedup_key`（前缀 `transport:`）第 2 段关联 `app.daily_bars_outbox.id` 核目标日及许可，第 3–5 段解析 code、st、et。对同码且 st ≤ D ≤ et 的请求，只在发送时刻落在北京 [D 日 17:10，次日 00:00) 内的请求中，按 requested_at 升序取最早一次；窗外请求不参与选取。关联或原始时点无法核实即列「参照不足」。见 `origin/main@5092b115` 的 `app/ingest/daily_bars_consumer.py:319–354`（`_transport_evidence`）、`app/db/tables/daily_bars.py:21–45` 和《计数》§一、五。
 - 先报日志最早 requested_at（北京时间）。日志为空或 D 早于该日期，D 不合格。日志按 1 天分块，表注释列 30 天运维保留策略，实际留存期未验证；《计数》已观测到 12-02 起的日志。见 `origin/main@5092b115` 的 `app/db/tables/ops.py:12–35`。
-- 派槽门槛预登记为每层合格参照／该层上市分母 ≥95%（未验证，架构设定）。低于门槛或无分母的层列「参照不足」，不入本次判定。至少一层达标且四层合格参照总数 ≥1,000 才可派 fetch-once；否则另选交易日重做预检。预检可重复，HTTP 始终为 0。
+- 派槽门槛预登记为每层合格参照／该层上市分母 ≥95%（未验证，架构设定）。低于门槛或无分母的层列「参照不足」，不入本次判定。拟判定的四层全部达标且四层合格参照总数 ≥1,000 才可派 fetch-once；否则另选交易日重做预检。预检可重复，HTTP 始终为 0。
 - **预检的两次时点。**①选日：对已过去的交易日跑，找出当日合格参照已达门槛的 D，只作选日依据。②发送前复核：D 日 17:10 后、发送前对 D 日本身再跑一次，未达门槛则当日不发（零 HTTP，槽未用），改日重选。按《计数》§五，近五个交易日的当日采齐覆盖不足（12-08 当日仅 84 次、12-04 次日 11:22 才采齐），现状预计过不了门槛。首轮须待例行日线能当日采齐，或由编排者另行裁定放宽参照口径后再派；本设计不自行放宽。
 
 ### 执行卡与只读 CLI 设计
