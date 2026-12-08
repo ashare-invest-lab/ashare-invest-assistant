@@ -6,6 +6,7 @@ import { qk, useTerminal, useToday } from '../api/queries';
 import type { StreamEventMap } from '../api/streamTypes';
 import type { Me, TerminalResponse, TerminalRow, TodayResponse } from '../api/types';
 import { terminalQuoteDisplay } from '../features/terminal/terminalQuoteDisplay';
+import { aggregateFixtureAsOf } from '../test/aggregateFixtureAsOf';
 import { advance } from '../test/timing';
 import { advanceQuoteObservation, quoteFreshnessAt } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck, refreshDueTerminalSessions, terminalSessionNeedsCheck } from '../lib/terminalSessionCheck';
@@ -34,7 +35,9 @@ function row(code: string, price = '10.00', t = baseTime): TerminalRow {
 function snapshot(path: string, rows: TerminalRow[], session: TodayResponse['session'] = 'lunch_break', account = 'fixture-a') {
   const server_time = session === 'closed' ? tradeDate + 'T17:15:00+08:00' : lunch;
   const clock = { account_id: account, trade_date: tradeDate, session, server_time, stale_threshold_s: 30 };
-  return path === 'terminal' ? { ...clock, rows } : { ...clock, focus: { items: rows, more: false } };
+  if (path === 'terminal') return { ...clock, rows, ...aggregateFixtureAsOf(rows) };
+  const focus = { items: rows, more: false };
+  return { ...clock, focus, ...aggregateFixtureAsOf(focus.items) };
 }
 
 function item(code: string, price: string, t: string): StreamEventMap['quote']['items'][number] {
