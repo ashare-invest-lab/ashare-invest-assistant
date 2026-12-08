@@ -9,7 +9,7 @@
 - 触发条件：HTTP 200 且返回 `DailyBarsResult` 的 `bars` 为空；尚未用过该 code 的重试次数；**当前调用数仍小于批次 cap**；且 `STOP/HALT` 均不存在。只重试同一 code/同一页，不扩大计划。
 - 等待方式：不再一次性 `sleep(600)`；按 1 秒片段等待，每片前检查 `STOP/HALT`，可被打断；本批所有 retry 共用 600 秒总等待上限。它仍在既有 `single_egress` 租约内（这是本次选择的可打断+总上限替代方案），复审若要求完全非阻塞，需另案改 durable delayed intent。
 - 预算：`calls += 1` 在首次请求返回后、决定重试前执行；重试也计入同一个 `calls`/`cap`，`calls < cap` 才允许。cap 不提高、不新建 tag/额度；预算耗尽直接保留原始 `empty_response`。
-- 门禁：重试发送前通过 `preflight` 调 `reserve(mark=False)` 重跑完整门禁（批次 cutoff、DB HALT、租约、授权、call cap、gapfill/multiday/pause/history window），不是只查文件；消费者仅跳过重复 reservation，保留原 attempt/pipeline/收据。
+- 门禁：重试发送前通过 `preflight` 调 `reserve(mark=False)` 重跑门禁（批次 cutoff、DB HALT、授权、call cap、gapfill/multiday/pause/history window），不是只查文件；`reserve(mark=False)` 在 `if not mark` 处提前返回，**不直接复核 `egress.lease_is_valid`**。租约失效由传输层 `check_gates`/`EgressDenied` 兜底。消费者仅跳过重复 reservation，保留原 attempt/pipeline/收据。
 - 审计：第二次真实 send 不重复增加 `settled`，改为写入 `empty_retry_calls`，且一次成功原始页仍 `reserved=settled=1`；多出的真实请求在 pipeline stats 可见。首次空成功/仍空均保持该计数，不伪零、不伪造停牌。
 - 语义：首次空→重试成功只写实际成功 bars；重试仍空则仍由 `target_results` 记录 `missing_reason=empty_response`；不修改空响应正文。
 
@@ -35,5 +35,6 @@ AIA_TEST_DATABASE_URL=<临时回环 PG> AIA_TEST_REDIS_URL=<临时回环 Redis> 
 
 - 600 秒总等待仍发生在 `single_egress` 租约内，会占用当前 daily worker/出口；虽可被 STOP/HALT 打断且有总上限，但若要求完全非阻塞，应另案改 durable delayed intent。
 - retry 复用同一页面的 attempt/pipeline，只跳过重复 reservation；额外真实请求通过 `empty_retry_calls` 审计，尚需复审确认 request-log 呈现是否需要进一步独立行。
+- **已知残留：** 重试 preflight 不直接重跑 `egress.lease_is_valid`（`reserve(mark=False)` 提前返回）；租约有效性仅靠传输层 `check_gates`/`EgressDenied` 兜底。
 - 未在 8080 部署、未调麦蕊、未写生产库；临时 PG/Redis 仅用于单测，已清理。
 - 未跑完整仓库测试；本文件只报告定向用例。
