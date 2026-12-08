@@ -7,10 +7,12 @@ from probes import tb140_history_load as history_load
 from probes.tb140_daily_bars import Halt, mkt
 from probes.tb140_history_backfill import history_path
 
+from . import require_workspace
 from .backfill import atomic_save, load_codes, load_counter
 
 
 def run_history(*, wire, read_placeholder, root, ledger, codes_file, st, et):
+    require_workspace(root, ledger, codes_file)
     start, end = history_load.parse_window(st, et)
     codes, skipped = history_load.requestable_history_codes(load_codes(codes_file))
     state = load_counter(ledger)

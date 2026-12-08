@@ -1,7 +1,6 @@
 """TB86 直连探针已退役。保留离线账本预检和公告证据核验。"""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -40,6 +39,10 @@ NOTICES = {
 
 
 def inspect_counter(path: Path) -> dict[str, Any]:
+    if os.name != "posix":
+        raise HaltError("posix_lock_unavailable")
+    import fcntl
+
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)

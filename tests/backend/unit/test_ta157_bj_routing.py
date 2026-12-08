@@ -11,6 +11,7 @@ import importlib
 import io
 import json
 import os
+import runpy
 import socket
 import sys
 from contextlib import contextmanager
@@ -86,10 +87,12 @@ def offline_only(monkeypatch):
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(monkeypatch, tmp_path):
     """合成历史算法复用当前的市场路由、规范化和公共 writer。"""
-    monkeypatch.syspath_prepend(str(Path(__file__).parent))
-    from p0c_history import backfill, daily, supervisor
+    from tests.backend.unit import p0c_history
+    from tests.backend.unit.p0c_history import backfill, daily, supervisor
+
+    monkeypatch.setattr(p0c_history, "workspace", tmp_path.resolve())
     return SimpleNamespace(
         load=importlib.import_module("probes.tb140_history_load"),
         backfill=backfill, supervisor=supervisor, daily=daily,
@@ -301,9 +304,10 @@ def run_fixture(
 
     bounds = dict(zip(options[::2], options[1::2], strict=True))
     window = {"st": bounds.get("--st"), "et": bounds.get("--et")}
+    failure = None
     try:
         if kind == "daily":
-            summary = api.daily.run_history(
+            api.daily.run_history(
                 wire=wire, read_placeholder=read_placeholder, root=root, ledger=ledger,
                 codes_file=codes_file, **window,
             )
@@ -317,22 +321,21 @@ def run_fixture(
                 interval=0.2, sleeper=lambda _: None, **window,
             )
             if kind == "supervisor":
-                summary = module.run_supervised(
+                module.run_supervised(
                     **kwargs, environ={"DATABASE_URL": "postgresql://localhost/mock"},
                     db_connect=lambda _: MemoryDB(),
                 )
             else:
-                summary = module.run_batch(**kwargs)
-        rc = int(bool(summary.get("blocked_bj_unconfirmed")))
-    except (api.load.CodeReject, api.load.RowReject, api.backfill.Halt):
-        rc = 1
+                module.run_batch(**kwargs)
+    except (api.load.CodeReject, api.load.RowReject, api.backfill.Halt) as exc:
+        failure = exc
     summaries = []
     if (root / "runs.jsonl").exists():
         summaries = [
             json.loads(line) for line in (root / "runs.jsonl").read_text().splitlines()
         ]
     return SimpleNamespace(
-        rc=rc, wire=wire, reads=reads, root=root, ledger=ledger, summaries=summaries
+        failure=failure, wire=wire, reads=reads, root=root, ledger=ledger, summaries=summaries
     )
 
 
@@ -383,7 +386,7 @@ def test_ta157_sh_sz_and_reject(api, monkeypatch, tmp_path):
             )
             check(
                 problems,
-                result.rc != 0 and result.wire.paths == [],
+                result.failure is not None and result.wire.paths == [],
                 f"{kind}: {code} 必须在请求前拒绝",
             )
     assert not problems, problems
@@ -443,10 +446,16 @@ def test_ta157_history_blocked_exit_code(api, monkeypatch, tmp_path, kind):
     # 生产入口始终失败。旧算法在隔离夹具中仍须把未确认 BJ 留在待办。
     names = {"backfill": "tb140_history_backfill", "supervisor": "tb140_history_supervisor",
              "daily": "tb140_daily_bars"}
-    assert importlib.import_module(f"probes.{names[kind]}").main(["history"]) == 1
+    probes = Path(api.routes.__file__).parent
+    script = probes / (names[kind] + ".py")
+    monkeypatch.syspath_prepend(str(probes))
+    monkeypatch.setattr(sys, "argv", [str(script), "history"])
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exited.value.code == 1
     result = run_fixture(api, monkeypatch, tmp_path / kind, kind, codes=ROUTE_CODES)
     assert result.summaries[-1]["blocked_bj_unconfirmed"] == ["920997"]
-    assert result.rc != 0, f"{kind}: 未确认 BJ 不得以成功退出标为全量完成"
+    assert result.failure is None and result.summaries[-1]["remaining"] == 1
 
 
 def test_ta157_log_redaction(api, monkeypatch, tmp_path, capsys):
@@ -483,7 +492,7 @@ def test_ta157_log_redaction(api, monkeypatch, tmp_path, capsys):
         output = capsys.readouterr().out + (result.root / "runs.jsonl").read_text()
         check(
             problems,
-            result.rc == 1 and len(result.wire.paths) == 1,
+            isinstance(result.failure, api.backfill.Halt) and str(result.failure) == "HTTP_503" and len(result.wire.paths) == 1,
             f"{code}: 假 503 必须停止且不重试",
         )
         check(
@@ -520,7 +529,7 @@ def test_ta157_optional_window_url(api, monkeypatch, tmp_path):
             )
             check(
                 problems,
-                result.rc == 0 and len(result.wire.paths) == 1,
+                result.failure is None and len(result.wire.paths) == 1,
                 f"{kind}/{label}: 历史回放须支持可空边界并构造一个请求",
             )
             for path in result.wire.paths:
@@ -579,7 +588,7 @@ def test_ta157_explicit_window(api, monkeypatch, tmp_path):
             )
             check(
                 problems,
-                result.rc == 0 and len(result.wire.paths) == 1,
+                result.failure is None and len(result.wire.paths) == 1,
                 f"{kind}/{label}: 显式日期回放必须成功",
             )
             for path in result.wire.paths:
@@ -622,7 +631,7 @@ def test_ta157_explicit_window(api, monkeypatch, tmp_path):
             )
             check(
                 problems,
-                result.rc != 0 and not result.reads and not result.wire.paths,
+                result.failure is not None and not result.reads and not result.wire.paths,
                 f"{kind}/{label}: 非法/逆序窗口须在取证书和请求前拒绝",
             )
     # 旧文件的显式窗口必须继续有意义，不能重读时悄悄恢复三年窗口。

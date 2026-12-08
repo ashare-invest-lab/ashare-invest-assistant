@@ -172,16 +172,19 @@ def synthetic_run(stop: Path, marker: Path, session: Any) -> dict[str, object]: 
 
 
 @pytest.mark.parametrize("stop_present", [True, False])
-def test_cleanup_on_synthetic_abort(tmp_path: Path, stop_present: bool) -> None:
+def test_cleanup_on_synthetic_abort(
+    tmp_path: Path, stop_present: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
     marker = tmp_path / "synthetic-marker"
-    marker.touch()
+    sentinel = "private-fixture-detail"
+    marker.write_text(sentinel, encoding="utf-8")
     stop = tmp_path / "STOP"
     if stop_present:
         stop.touch()
 
     class SyntheticSession:
         def get(self, *_args: object, **_kwargs: object) -> None:
-            raise RuntimeError("synthetic-transport-detail")
+            raise RuntimeError(marker.read_text(encoding="utf-8"))
 
         def close(self) -> None:
             raise RuntimeError("synthetic-close-detail")
@@ -190,7 +193,9 @@ def test_cleanup_on_synthetic_abort(tmp_path: Path, stop_present: bool) -> None:
     assert result["outcome"] == ("STOP_present" if stop_present else "transport_failure_no_retry")
     assert result["reserved_calls"] == (0 if stop_present else 1)
     assert result["temporary_secret_deleted"]
-    assert "synthetic-transport-detail" not in json.dumps(result)
-    assert "synthetic-close-detail" not in json.dumps(result)
+    captured = capsys.readouterr()
+    output = json.dumps(result) + captured.out + captured.err
+    assert sentinel not in output
+    assert "synthetic-close-detail" not in output
     assert not marker.exists()
     assert stop.exists() == stop_present

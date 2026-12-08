@@ -101,7 +101,7 @@ PROXY_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "http
 def _loopback_url(url: str | None) -> str:
     """限定 HTTP(S) 回环 authority，拒绝用户信息、畸形端口及解析器歧义。"""
     refused = "dry-run 只允许本机回环地址"
-    if not url or "\\" in url or any(ch.isspace() for ch in url):
+    if not isinstance(url, str) or "\\" in url or any(ch.isspace() or ord(ch) < 32 for ch in url):
         raise LimitHit(refused)
     try:
         parts = urlsplit(url)
@@ -127,14 +127,35 @@ def _local_proxies(no_env_proxy: bool) -> dict[str, str]:
     return proxies
 
 
+class _LoopbackAdapter(HTTPAdapter):
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        request.url = _loopback_url(request.url)
+        local = {name: _loopback_url(value) for name, value in (proxies or {}).items()}
+        return super().send(request, stream=stream, timeout=timeout, verify=verify, cert=cert, proxies=local)
+
+
+class _LoopbackSession(requests.Session):
+    def prepare_request(self, request):
+        if self.trust_env:
+            raise LimitHit("dry-run 禁止继承系统代理")
+        request.url = _loopback_url(request.url)
+        return super().prepare_request(request)
+
+    def send(self, request, **kwargs):
+        if self.trust_env:
+            raise LimitHit("dry-run 禁止继承系统代理")
+        kwargs["allow_redirects"] = False
+        return super().send(request, **kwargs)
+
+
 def make_session(proxies: dict[str, str] | None = None) -> requests.Session:
-    s = requests.Session()
+    s = _LoopbackSession()
     s.trust_env = False
     s.proxies = {name: _loopback_url(url) for name, url in (proxies or {}).items()}
     s.headers["User-Agent"] = "ashare-invest-assistant-probe/0.2"
     s.headers["Connection"] = "keep-alive"
     # pool_connections=3：api、pro、IP 回显三个主机各一个池
-    adapter = HTTPAdapter(pool_connections=3, pool_maxsize=1, pool_block=True, max_retries=0)
+    adapter = _LoopbackAdapter(pool_connections=3, pool_maxsize=1, pool_block=True, max_retries=0)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     return s

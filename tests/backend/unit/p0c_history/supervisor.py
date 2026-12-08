@@ -9,11 +9,13 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from . import require_workspace
 from .backfill import (
     BATCH_CAP,
     RATE_FLOOR_SECONDS,
     Halt,
     Backfill,
+    SyntheticMarker,
     delete_licence_file,
     load_codes,
     load_counter,
@@ -46,6 +48,7 @@ _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 def read_named_dsn(env_name: str, environ: Mapping[str, str]) -> str:
     """按名字读取连接串并转成 psycopg 可用形式。失败时不包含连接串或变量值。"""
+    require_workspace()
     if not _ENV_NAME_RE.fullmatch(env_name):
         raise Halt("db_url_env_name_invalid")
     try:
@@ -63,7 +66,7 @@ def read_named_dsn(env_name: str, environ: Mapping[str, str]) -> str:
 def run_supervised(
     *,
     codes_file: Path,
-    licence_file: Path,
+    licence_file: SyntheticMarker,
     counter_path: Path,
     stop_path: Path,
     run_dir: Path,
@@ -80,6 +83,7 @@ def run_supervised(
     db_connect: Callable[[str], Any],
 ) -> dict[str, Any]:
     """跑完账本中尚未完成的全部代码；每批（含熔断已完成部分）单事务写库。"""
+    require_workspace(codes_file, counter_path, stop_path, run_dir)
     try:
         st, et = parse_window(st, et)
     except RowReject as exc:
@@ -145,7 +149,7 @@ def run_supervised(
             try:
                 summary = run_batch(
                     codes_file=codes_file,
-                    licence_file=licence_file,
+                    licence_file=None,
                     counter_path=counter_path,
                     stop_path=stop_path,
                     run_dir=run_dir,

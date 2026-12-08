@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import subprocess
 import sys
 from collections import UserDict
 from pathlib import Path
@@ -71,7 +72,9 @@ WINDOWS_TB86 = pytest.mark.skipif(
 
 @pytest.mark.parametrize("target", ["base", "pro_base", "egress_url"])
 @pytest.mark.parametrize(
-    "bad", [None, "http://upstream.invalid", "http://upstream.invalid\\@localhost"]
+    "bad", [None, "http://upstream.invalid", "http://upstream.invalid\\@localhost",
+            "http://name@localhost", "http://2130706433", "http://0.0.0.0",
+            "http://[::]", "http://[::ffff:127.0.0.1]", "http://localhost:65536"]
 )
 def test_invalid_target_clears_previous_context_before_setup(
     monkeypatch, tmp_path, target, bad
@@ -184,6 +187,45 @@ def test_call_validates_composed_url_before_dispatch(monkeypatch, tmp_path, base
     assert not ctx.call_log.exists()
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ("HTTP://LoCaLhOsT:123/", "http://127.0.0.1:123/"),
+    ("http://[::1]:123/", "http://[::1]:123/"),
+])
+def test_factory_session_checks_prepared_requests_and_redirects(monkeypatch, raw, expected):
+    import requests
+    from probes import common
+
+    sent = []
+
+    def record(_adapter, request, **kwargs):
+        sent.append(request.url)
+        response = requests.Response()
+        response.request = request
+        response.url = request.url
+        response.status_code = 307
+        response.headers["Location"] = "http://upstream.invalid/"
+        response._content = b""
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", record)
+    with common.make_session() as session:
+        assert session.get(raw, allow_redirects=True).status_code == 307
+        with pytest.raises(common.LimitHit):
+            session.get("http://upstream.invalid")
+        prepared = requests.Request("GET", expected).prepare()
+        with pytest.raises(common.LimitHit):
+            session.send(prepared, proxies={"http": "http://proxy.invalid"})
+        prepared.url = "http://upstream.invalid"
+        with pytest.raises(common.LimitHit):
+            session.send(prepared)
+        with pytest.raises(common.LimitHit):
+            session.get_adapter(expected).send(prepared)
+        session.trust_env = True
+        with pytest.raises(common.LimitHit):
+            session.get(raw)
+    assert sent == [expected]
+
+
 def test_dry_run_completes_with_real_licence_unreadable(monkeypatch, tmp_path):
     from probes import run_all as runner
 
@@ -292,7 +334,56 @@ def test_tb81_default_entry_does_not_create_run_or_touch_credential(
     assert list(tmp_path.iterdir()) == []
 
 
-@WINDOWS_TB86
+def test_source_only_imports_without_test_tree_or_posix_locks(tmp_path):
+    backend = Path(__file__).resolve().parents[3] / "src/backend"
+    program = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules['p0c_history'] = None
+sys.modules['fcntl'] = None
+before = sys.path.copy()
+from probes import tb140_history_selfcheck, tb86_history
+assert sys.path == before
+assert tb140_history_selfcheck.main() == 0
+assert tb86_history.main(['--execute-authorized-history']) == 2
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", program, str(backend)],
+        cwd=tmp_path, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+    assert not list(tmp_path.iterdir())
+
+
+def test_history_fixtures_refuse_ordinary_marker_path_and_require_fake_io(tmp_path):
+    from tests.backend.unit.p0c_history import backfill, daily, supervisor
+
+    marker = tmp_path / "ordinary"
+    marker.touch()
+    for operation in (backfill.read_licence_file, backfill.delete_licence_file):
+        with pytest.raises(backfill.Halt, match="synthetic_marker_required"):
+            operation(marker)
+    paths = dict(codes_file=tmp_path / "codes", licence_file=marker,
+                 counter_path=tmp_path / "ledger", stop_path=tmp_path / "STOP",
+                 run_dir=tmp_path / "run")
+    with pytest.raises(TypeError, match="connection_factory"):
+        backfill.run_batch(**paths)
+    with pytest.raises(TypeError, match="db_connect"):
+        supervisor.run_supervised(**paths, connection_factory=_must_not_run)
+    for operation in (
+        lambda: backfill.run_batch(**paths, connection_factory=_must_not_run),
+        lambda: supervisor.run_supervised(**paths, db_connect=_must_not_run,
+                                          connection_factory=_must_not_run),
+        lambda: backfill.request_once(Mock(request=_must_not_run), "/"),
+        lambda: daily.run_history(wire=Mock(get=_must_not_run), read_placeholder=_must_not_run,
+                                  root=tmp_path, ledger=paths["counter_path"],
+                                  codes_file=paths["codes_file"], st=None, et=None),
+    ):
+        with pytest.raises(RuntimeError, match="当前测试的临时目录"):
+            operation()
+    assert list(tmp_path.iterdir()) == [marker]
+
+
 def test_tb86_default_entry_and_execute_are_retired_before_credentials(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

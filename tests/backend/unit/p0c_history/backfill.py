@@ -7,6 +7,7 @@ import os
 import re
 import ssl
 import stat
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import date, datetime
@@ -14,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
+
+from . import require_workspace
 
 from probes.tb140_history_backfill import Halt, history_path
 from probes.tb140_history_load import (
@@ -94,37 +97,49 @@ def _is_transport(exc: BaseException) -> bool:
     return False
 
 
-def read_licence_file(path: Path) -> str:
-    try:
-        info = path.lstat()
-    except OSError as exc:
-        raise Halt("licence_file_unreadable") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise Halt("licence_file_permissions_invalid")
-    if stat.S_IMODE(info.st_mode) != 0o600:
-        raise Halt("licence_file_permissions_invalid")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        raw = os.read(fd, 4096)
-    finally:
-        os.close(fd)
-    secret = raw.decode("utf-8", errors="strict").strip()
-    if not secret or "\n" in secret or "\r" in secret:
-        raise Halt("licence_file_empty_or_multiline")
-    return secret
+class SyntheticMarker:
+    """只在空的临时标记上检查权限；合成值始终留在内存。"""
+
+    def __init__(self, directory: Path, value: str):
+        require_workspace(directory)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as marker:
+            self.path = Path(marker.name)
+            self.identity = os.fstat(marker.fileno())
+        self.value = value
+
+    def exists(self) -> bool:
+        return self.path.exists()
 
 
-def delete_licence_file(path: Path | None) -> bool:
-    if path is None:
+def read_licence_file(marker: SyntheticMarker) -> str:
+    if not isinstance(marker, SyntheticMarker):
+        raise Halt("synthetic_marker_required")
+    require_workspace(marker.path)
+    info = marker.path.lstat()
+    if not os.path.samestat(marker.identity, info) or (
+        os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise Halt("licence_file_permissions_invalid")
+    return marker.value
+
+
+def delete_licence_file(marker: SyntheticMarker | None) -> bool:
+    if marker is None:
         return True
+    if not isinstance(marker, SyntheticMarker):
+        raise Halt("synthetic_marker_required")
+    require_workspace(marker.path)
     try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        return not path.exists()
-    return not path.exists()
+        if not os.path.samestat(marker.identity, marker.path.lstat()):
+            return False
+        marker.path.unlink()
+    except FileNotFoundError:
+        pass
+    return True
 
 
 def load_codes(path: Path) -> list[str]:
+    require_workspace(path)
     codes: list[str] = []
     seen: set[str] = set()
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -151,26 +166,24 @@ def default_counter() -> dict[str, Any]:
 
 
 def atomic_save(path: Path, state: dict[str, Any]) -> None:
+    require_workspace(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
     payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.write(fd, payload.encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(payload.encode("utf-8"))
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
 
 
 def load_counter(path: Path) -> dict[str, Any]:
+    require_workspace(path)
     if not path.exists():
         raise Halt("counter_missing_fail_closed")
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise Halt("counter_permissions_invalid")
-    if stat.S_IMODE(info.st_mode) != 0o600:
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
         raise Halt("counter_permissions_invalid")
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
@@ -191,11 +204,12 @@ def load_counter(path: Path) -> dict[str, Any]:
 
 def append_stop(path: Path, reason: str) -> None:
     """只追加，不删除、不把旧内容清空。"""
+    require_workspace(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = f"{now_mst()} {reason}\n"
     fd = os.open(
         str(path),
-        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
         0o600,
     )
     try:
@@ -223,6 +237,7 @@ def business_limited(status: int, body: Any) -> bool:
 
 
 def request_once(conn: Any, path: str) -> tuple[int, Any, bytes]:
+    require_workspace()
     status: int | None = None
     try:
         conn.request(
@@ -277,6 +292,7 @@ class Backfill:
         sleeper: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        require_workspace(counter_path, stop_path, run_dir)
         if interval < MIN_INTERVAL:
             raise Halt("interval_below_minimum")
         self.counter_path = counter_path
@@ -328,6 +344,7 @@ class Backfill:
         self.transport_events.append({"at": now_mst(), "exc_class": exc_class})
 
     def _open_conn(self) -> Any:
+        require_workspace(self.run_dir)
         try:
             return self.connection_factory()
         except Halt:
@@ -340,6 +357,7 @@ class Backfill:
             raise Halt("transport_or_internal_failure_no_retry") from None
 
     def call_history(self, state: dict[str, Any], secret: str, code: str, st: str | date | None = None, et: str | date | None = None) -> tuple[int, Any]:
+        require_workspace(self.counter_path, self.stop_path, self.run_dir)
         path = history_path(code, secret, st, et)  # 参数错误发生在记账、建连之前
         accepted, _ = requestable_history_codes([code])
         if not accepted:
@@ -401,6 +419,7 @@ def _safe_persist(
     state: dict[str, Any],
     summary: dict[str, Any],
 ) -> None:
+    require_workspace(engine.run_dir)
     if not rows:
         return
     try:
@@ -421,7 +440,7 @@ def _safe_persist(
 def run_batch(
     *,
     codes_file: Path,
-    licence_file: Path | None,
+    licence_file: SyntheticMarker | None,
     counter_path: Path,
     stop_path: Path,
     run_dir: Path,
@@ -438,6 +457,7 @@ def run_batch(
     close_engine: bool = True,
     persist_rows: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    require_workspace(codes_file, counter_path, stop_path, run_dir)
     try:
         start, end = parse_window(st, et)
     except RowReject as exc:

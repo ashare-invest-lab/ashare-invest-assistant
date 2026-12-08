@@ -12,7 +12,6 @@ closed and must be reconciled by the coordinator, never reset to zero.
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import re
@@ -170,6 +169,10 @@ def reservation(
     """
     if segment not in enabled_segments:
         raise HaltError("segment_not_released")
+    if os.name != "posix":
+        raise HaltError("posix_lock_unavailable")
+    import fcntl
+
     if interface not in CAPS.get(segment, {}) or not IDENTIFIER.fullmatch(identifier):
         raise HaltError("invalid_reservation")
     if stop.exists():

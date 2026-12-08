@@ -281,6 +281,8 @@ def test_real_incomplete_notices_prevent_credential_access(
             return super().get(key, default)
 
     monkeypatch.setattr(probe.os, "environ", Forbidden())
+    # 公告与标记都缺失时必须先报告公告错误，提前使用标记会触发另一个结果。
+    context["marker"] = ""
     result = execute_synthetic(**context)
     assert result["outcome"] == "official_notice_evidence_incomplete"
     assert result["new_reserved_calls"] == 0

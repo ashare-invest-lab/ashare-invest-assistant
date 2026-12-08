@@ -231,7 +231,9 @@ def test_ta172_apply_insert_offline_bj_gate(scenario):
 
 def batch_observation(monkeypatch, tmp_path, supervised):
     # 退役入口不接受注入；历史批次断言在隔离夹具中复用公共 writer。
+    import p0c_history
     from p0c_history import backfill, supervisor
+    monkeypatch.setattr(p0c_history, "workspace", tmp_path.resolve())
     retired = module("probes.tb140_history_supervisor" if supervised else "probes.tb140_history_backfill")
     runner = retired.run_supervised if supervised else retired.run_batch
     with pytest.raises(retired.Halt, match="^retired_use_formal_daily_bars$"):
