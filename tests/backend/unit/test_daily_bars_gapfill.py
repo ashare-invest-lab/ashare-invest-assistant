@@ -947,8 +947,7 @@ def test_production_providers_are_readable_and_fail_closed(world):
         assert {obs.cell.owner for obs in observations} == {OWNER}
         assert requested_codes(conn, OWNER, DAY) == set()
         evidence = quota_evidence(conn, DailyGap(OWNER, DAY, CODES[0], LICENCE), w.stamp)
-        assert evidence is not None and evidence.rule == "rate_only"
-        assert evidence.daily_history_allowed is True
+        assert evidence is None
     settings = SimpleNamespace(
         daily_bars_gapfill_enabled=False,
         daily_bars_source="mairui",
@@ -1027,3 +1026,61 @@ def test_production_requested_unknown_se1_fails_closed(world, tmp_path, monkeypa
     (tmp_path / "sent").write_bytes(b"attempt reserved\n")
     with w.engine.connect() as conn:
         assert production.requested_codes(conn, OWNER, DAY) is None
+
+def test_production_quota_free_or_unknown_returns_none_and_never_sends(world):
+    from types import SimpleNamespace
+
+    from app.ingest.daily_bars_gapfill import DailyGap, enqueue_gaps
+    from app.ingest.daily_bars_gapfill_production import (
+        build_gapfill_inputs,
+        quota_evidence,
+    )
+
+    w = world
+    with w.engine.begin() as conn:
+        conn.execute(update(users).where(users.c.id == OWNER).values(
+            created_at=w.stamp - dt.timedelta(days=1), reviewed_at=None))
+    with w.engine.connect() as conn:
+        assert quota_evidence(conn, DailyGap(OWNER, DAY, CODES[0], LICENCE), w.stamp) is None
+    settings = SimpleNamespace(
+        daily_bars_gapfill_enabled=True,
+        daily_bars_source="mairui",
+        ingest_paused_key=w.key,
+    )
+    inputs = build_gapfill_inputs(settings=settings, redis_client=w.client)
+    assert inputs is not None
+    result = enqueue_gaps(
+        w.engine, inputs, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
+        stop=w.root / "STOP", halt=w.root / "listed-halt",
+    )
+    assert result.enqueued == 0 and counts(w) == [0, 0] and w.calls == []
+
+
+def test_production_scan_requires_readable_ohlc_and_handles_suspension(world):
+    from app.ingest.daily_bars_gapfill_production import scan_n1
+
+    w = world
+    with w.engine.begin() as conn:
+        conn.execute(update(users).where(users.c.id == OWNER).values(
+            created_at=w.stamp - dt.timedelta(days=1), reviewed_at=None))
+        conn.execute(insert(daily_bars).values(
+            trade_date=DAY, source="mairui", source_licence_id=LICENCE,
+            adj_type="none", fetched_at=w.stamp, is_suspended=False,
+            open=None, high=None, low=None, close=None, volume=1, amount=1,
+        ), [{"code": CODES[0]}])
+        conn.execute(insert(daily_bars).values(
+            trade_date=DAY, source="mairui", source_licence_id=LICENCE,
+            adj_type="none", fetched_at=w.stamp, is_suspended=False,
+            open=8, high=8, low=8, close=8, volume=1, amount=1,
+        ), [{"code": CODES[1]}])
+        conn.execute(insert(daily_bars).values(
+            trade_date=DAY, source="mairui", source_licence_id=LICENCE,
+            adj_type="none", fetched_at=w.stamp, is_suspended=True,
+            open=8, high=8, low=8, close=8, volume=0, amount=0,
+        ), [{"code": CODES[2]}])
+    with w.engine.connect() as conn:
+        observations = list(scan_n1(conn, w.stamp) or [])
+    by_code = {obs.cell.code: obs for obs in observations if obs.cell.day == DAY}
+    assert by_code[CODES[0]].status == "undetermined"
+    assert CODES[1] not in by_code
+    assert by_code[CODES[2]].status == "undetermined"

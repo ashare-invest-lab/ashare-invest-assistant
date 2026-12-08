@@ -26,6 +26,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest.daily_bars_gapfill import DailyGap, GapfillInputs, Observation, QuotaEvidence
 from app.ingest.daily_bars_plan import BEIJING
+from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_bars_recovery import prior_attempts
 from app.marketdata.daily_finality import final_at
@@ -71,13 +72,10 @@ def _daily_evidence(
 ) -> dict[str, list[RowMapping]]:
     if not codes:
         return {}
+    # Full rows are required: readable finality depends on OHLC and suspension,
+    # not merely on the existence of a same-licence row.
     rows = conn.execute(
-        select(
-            daily_bars.c.code,
-            daily_bars.c.source,
-            daily_bars.c.source_licence_id,
-            daily_bars.c.fetched_at,
-        ).where(
+        select(daily_bars).where(
             daily_bars.c.trade_date == day,
             daily_bars.c.adj_type == "none",
             daily_bars.c.code.in_(codes),
@@ -122,25 +120,47 @@ def scan_n1(conn: Connection, now: dt.datetime) -> Iterable[Observation] | None:
                             )
                         )
                         continue
-                    if any(
-                        row["source"] == "mairui"
-                        and row["source_licence_id"] == licence
-                        and row["fetched_at"] is not None
-                        and row["fetched_at"] >= final_at(day)
-                        and row["fetched_at"] <= local
-                        for row in rows
-                    ):
-                        continue
-                    if any(
-                        row["fetched_at"] is not None and row["fetched_at"] < final_at(day)
-                        for row in rows
-                    ):
-                        status, reason = "early_not_final", "daily_row_unreadable"
+                    if len(rows) != 1:
+                        # The daily_bars primary key makes this an unknown shape.
+                        return None
+                    row = rows[0]
+                    if row["source"] == "mairui" and row["source_licence_id"] == licence:
+                        status = recovery.bar_status(
+                            conn, row, owner, str(licence), day, local
+                        )
+                        if status == "suspended_verified":
+                            continue
+                        if (
+                            status == "readable"
+                            and row["fetched_at"] is not None
+                            and row["fetched_at"] >= final_at(day)
+                        ):
+                            continue
+                        if (
+                            row["fetched_at"] is not None
+                            and row["fetched_at"] < final_at(day)
+                        ):
+                            observations.append(Observation(
+                                DailyGap(owner, day, code, licence),
+                                "early_not_final",
+                                "daily_row_unreadable",
+                            ))
+                            continue
+                        # Null OHLC, suspension unverified, wrong source-licence
+                        # binding or any other unreadable shape is not "已齐".
+                        observations.append(Observation(
+                            DailyGap(owner, day, code, licence),
+                            "undetermined",
+                            "daily_row_unreadable",
+                        ))
                     else:
-                        status, reason = "undetermined", "daily_row_unreadable"
-                    observations.append(
-                        Observation(DailyGap(owner, day, code, licence), status, reason)
-                    )
+                        # A final row owned by another licence cannot satisfy the
+                        # current binding; leave it undetermined and do not send.
+                        observations.append(Observation(
+                            DailyGap(owner, day, code, licence),
+                            "undetermined",
+                            "daily_row_unreadable",
+                        ))
         return observations
     except Exception:  # noqa: BLE001 - no provider exception may escape into a send decision.
         return None
@@ -259,44 +279,15 @@ def requested_codes(conn: Connection, owner: uuid.UUID, day: dt.date) -> Set[str
 def quota_evidence(
     conn: Connection, cell: DailyGap, now: dt.datetime
 ) -> QuotaEvidence | None:
-    """N0 evidence from the protected licence-status view.
+    """Return None until a trusted N0 entitlement source exists.
 
-    The current licence is daily-unlimited but rate-limited; this provider
-    returns the documented ``rate_only`` rule only while the exact licence is
-    active, unexpired and unpaused. The per-day request cap is still enforced by
-    ``budget``/``booked_today`` and the consumer's recheck. A future daily-balance
-    ledger can replace this with ``daily_remaining`` without changing gapfill.
+    Repository inspection (schema tables, migrations, rate_grant) found no
+    persisted, per-licence, per-billing-day entitlement with an explicit rule
+    reference and history-route permission.  active/expires_on/paused_until are
+    only availability/cooldown state; has_quant_pro/tier do not prove daily
+    history rights.  Do not derive a synthetic rate_only proof from licence id.
     """
-    try:
-        local = _stamp(now)
-        if local is None:
-            return None
-        row = conn.execute(
-            select(
-                licences.c.status,
-                licences.c.expires_on,
-                licences.c.paused_until,
-            ).where(
-                licences.c.id == cell.licence,
-                licences.c.user_id == cell.owner,
-                licences.c.deleted_at.is_(None),
-            )
-        ).first()
-        if row is None or row.status != "active":
-            return None
-        if row.expires_on is not None and row.expires_on < local.date():
-            return None
-        if row.paused_until is not None and row.paused_until > local:
-            return None
-        return QuotaEvidence(
-            day=local.date(),
-            licence=cell.licence,
-            rule="rate_only",
-            reference=f"user_data_licence_status:{cell.licence}:active",
-            daily_history_allowed=True,
-        )
-    except Exception:  # noqa: BLE001
-        return None
+    return None
 
 
 def build_gapfill_inputs(*, settings: Settings, redis_client: Redis) -> GapfillInputs | None:
