@@ -1,6 +1,7 @@
 """Synthetic receipt and coverage tests. No real securities, credentials or network."""
 
 # ruff: noqa: S101
+import argparse
 import datetime as dt
 import json
 import os
@@ -35,7 +36,7 @@ CODES = ("999991.SH", "999992.SZ", "999993.SZ", "999994.SH", "999995.BJ")
 )
 def test_precheck(counts: list[tuple[int, int]], total: int, expected: int) -> None:
     layers, qualified, status = logic.precheck(
-        {k: (n, q, 0, 0) for k, (n, q) in zip(logic.LAYERS, counts, strict=True)},
+        {k: (n, q, 0, 0, 0) for k, (n, q) in zip(logic.LAYERS, counts, strict=True)},
         logic.MIN_COVERAGE,
         total,
     )
@@ -235,6 +236,7 @@ def registered_card(directory: Path, **changes: object) -> Path:
         "licence_id": str(LICENCE),
         "trade_date": str(DAY),
         "min_ref_coverage": 0.95,
+        "design_version": "COLLECTION-DESIGN@e4459727",
     } | changes
     card = directory / "fixture.json"
     card.write_text(json.dumps(data))
@@ -269,21 +271,52 @@ def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
     [
         ([], "card_unmatched"),
         (["--card-id", "../fixture"], "card_unmatched"),
+        (["--card-id", "x" * 65], "card_unmatched"),
+        (["--card-id", "999991"], "card_unmatched"),
+        (["--card-id", "fixture", "--min-ref-coverage", "0.96"], "card_unmatched"),
         (["--card-id", "fixture", "--licence-id", ""], "licence_missing_or_invalid"),
         (
             ["--card-id", "fixture", "--min-ref-coverage", "0.94999"],
-            "invalid_min_ref_coverage",
+            "card_unmatched",
         ),
         (
             ["--card-id", "fixture", "--min-ref-coverage", "1.001"],
-            "invalid_min_ref_coverage",
+            "card_unmatched",
         ),
     ],
 )
 def test_guards(tmp_path: Path, extra: list[str], reason: str) -> None:
     card = registered_card(tmp_path / "cards")
     assert cli.main(["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), *extra]) == 20
-    assert json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["reason"] == reason
+    report = next(tmp_path.glob("*/precheck.json"))
+    assert json.loads(report.read_text())["reason"] == reason
+    assert report.parent.name.startswith("precheck-invalid-card-")
+
+
+@pytest.mark.parametrize(
+    ("length", "flag", "status"),
+    [(64, None, 0), (64, "0.980", 0), (64, "0.95", 20), (65, None, 20)],
+)
+def test_registered_threshold_and_max_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int, flag: str | None, status: int
+) -> None:
+    card_id = "x" * length
+    card = registered_card(tmp_path / "cards", card_id=card_id, min_ref_coverage=0.98)
+    card.rename(card.with_name(f"{card_id}.json"))
+    args = ["--card-id", card_id, "--card-dir", str(card.parent)]
+
+    def observe(_: argparse.Namespace, checked: cli.ExecutionCard) -> cli.Report:
+        assert checked.minimum == Decimal("0.98")
+        return cli.Report(0, "precheck_passed")
+
+    monkeypatch.setattr(cli, "run", observe)
+    if flag is not None:
+        args.extend(["--min-ref-coverage", flag])
+    assert cli.main(["precheck", *cli_args(tmp_path), *args]) == status
+    report = next(tmp_path.glob("*/precheck.json"))
+    assert json.loads(report.read_text())["reason"] == (
+        "card_unmatched" if status else "precheck_passed"
+    )
 
 
 @pytest.mark.parametrize(
@@ -307,7 +340,9 @@ def test_rejected_arguments(
         ("missing_ref", "ref_missing"),
         ("incomplete_ref", "ref_incomplete"),
         ("missing", "volume_evidence_missing"),
+        ("snapshot_only", "volume_evidence_missing"),
         ("nonnumeric", "volume_evidence_missing"),
+        ("early", "invalid_time"),
         ("zero", "zero_volume"),
     ],
 )
@@ -320,16 +355,26 @@ def test_exclusions_with_comparable_peer(case: str, expected: str) -> None:
         assert peer.reference is not None
         peer.reference = dict(peer.reference, amount=None)
     rows = [quote(code) for code in roster]
-    rows[-1]["t"] = f"{DAY} 14:59:00"
-    if case == "missing":
+    if case not in ("missing", "snapshot_only"):
+        rows[-1]["t"] = f"{DAY} 14:59:00"
+    if case in ("missing", "snapshot_only"):
         del rows[-1]["v"]
     elif case == "nonnumeric":
         rows[-1]["v"] = True
     elif case == "zero":
         rows[-1]["v"] = 0
-    layers, _, status = logic.compare(roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY, HISTORY)
-    assert status == 0
-    assert layers["sh_main"].counts == {expected: 1}
+    history = dict(HISTORY)
+    if case == "snapshot_only":
+        history["999995.SH"] = Decimal("1.01")
+    layers, _, status = logic.compare(roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY, history)
+    counts = {expected: 1}
+    if case in ("early", "missing", "nonnumeric"):
+        counts["history_evidence_missing"] = 1
+    if case == "nonnumeric":
+        counts["invalid_time"] = 1
+    insufficient = case in ("early", "missing", "nonnumeric", "snapshot_only")
+    assert layers["sh_main"].exit_code() == status == (11 if insufficient else 0)
+    assert layers["sh_main"].counts == counts
     assert all(f.compared == 1 for f in layers["sh_main"].fields.values())
 
 
@@ -414,6 +459,9 @@ def test_identity_conflict_cannot_be_hidden_by_an_extra_matching_row() -> None:
         "licence",
         "date",
         "floor",
+        "ceiling",
+        "version",
+        "no_version",
         "incomplete",
         "symlink",
         "directory",
@@ -429,10 +477,16 @@ def test_registry_guards(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPa
         "id": {"card_id": "different"},
         "licence": {"licence_id": str(UUID(int=2))},
         "date": {"trade_date": "2026-12-07"},
-        "floor": {"min_ref_coverage": 0.96},
+        "floor": {"min_ref_coverage": 0.94},
+        "ceiling": {"min_ref_coverage": 1.001},
+        "version": {"design_version": "other"},
     }
     if case in changes:
         registered_card(card.parent, **changes[case])
+    elif case == "no_version":
+        data = json.loads(card.read_text())
+        del data["design_version"]
+        card.write_text(json.dumps(data))
     elif case == "incomplete":
         card.write_text("{}")
     elif case == "malformed":
@@ -467,7 +521,7 @@ def test_history_selection(tmp_path: Path) -> None:
     later = STAMP + dt.timedelta(minutes=1)
     first = history_receipt(CODES[0])
     for name, record in {
-        "z": history_receipt(CODES[0], 9),
+        "z": history_receipt(CODES[0], "1.010"),
         "b": dict(first, fetched_at=later.isoformat()),
         "a": dict(
             history_receipt(CODES[0], 8),
@@ -493,7 +547,46 @@ def test_history_selection(tmp_path: Path) -> None:
     target = tmp_path / "ignored"
     target.write_text(json.dumps(history_receipt(CODES[2])))
     (tmp_path / "link.json").symlink_to(target)
-    assert cli.history_volumes(tmp_path, LICENCE, DAY, later) == {CODES[0]: Decimal("1.01")}
+    (tmp_path / "after-bar.json").write_text(
+        json.dumps(dict(first, code=CODES[1], fetched_at=later.isoformat()))
+    )
+    bounds = {CODES[0]: later, CODES[1]: STAMP, CODES[2]: later}
+    assert cli.history_volumes(tmp_path, LICENCE, DAY, later, bounds) == {CODES[0]: Decimal("1.01")}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"t": "20261208"},
+        {"t": "2026-12-08 00:00:00"},
+        {"code": "999991.sh"},
+        {"dm": 999991},
+    ],
+)
+def test_normalized_history(tmp_path: Path, row: dict[str, object]) -> None:
+    record = history_receipt(CODES[0])
+    record["rows"] = [{"t": str(DAY), "v": "1.01", **row}]
+    (tmp_path / "history.json").write_text(json.dumps(record))
+    assert cli.history_volumes(tmp_path, LICENCE, DAY, STAMP, {CODES[0]: STAMP}) == {
+        CODES[0]: Decimal("1.01")
+    }
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_conflicting_history(tmp_path: Path, separate: bool) -> None:
+    record = history_receipt(CODES[0])
+    second = {"t": "20261208", "v": "2"}
+    if separate:
+        (tmp_path / "another.json").write_text(json.dumps(dict(record, rows=[second])))
+    else:
+        record["rows"] = [{"t": str(DAY), "v": "1.01"}, second]
+    (tmp_path / "receipt.json").write_text(json.dumps(record))
+    history = cli.history_volumes(tmp_path, LICENCE, DAY, STAMP, {CODES[0]: STAMP})
+    receipt = logic.Receipt(STAMP, STAMP, [quote(code) for code in CODES])
+    layers, _, status = logic.compare(members(), receipt, DAY, HISTORY | history)
+    assert layers["sh_main"].exit_code() == status == 11
+    assert layers["sh_main"].counts == {"history_evidence_conflict": 1}
+    assert layers["sh_main"].fields["volume"].compared == 0
 
 
 def test_three_way_volume_and_missing_priority() -> None:

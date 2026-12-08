@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from tests.backend.unit.test_mairui_close_compare import (
     CODES,
     DAY,
+    HISTORY,
     LICENCE,
     STAMP,
     cli_args,
@@ -37,6 +38,7 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
+from app.marketdata import close_comparison as logic
 
 
 @pytest.fixture
@@ -213,7 +215,16 @@ def test_native_cli(
     assert sh["counts"] == {"history_evidence_missing": 1}
     assert sh["fields"]["volume"]["compared"] == 0
     assert sh["fields"]["close"]["compared"] == 1
-    (histories / "sh.json").write_text(json.dumps(history_receipt(CODES[0])))
+    later = (STAMP + dt.timedelta(minutes=2)).isoformat()
+    args.extend(["--as-of", later])
+    sh_history = histories / "sh.json"
+    sh_history.write_text(
+        json.dumps(dict(history_receipt(CODES[0]), requested_at=later, fetched_at=later))
+    )
+    assert check("compare", 11)["comparison"]["sh_main"]["counts"] == {
+        "history_evidence_missing": 1
+    }
+    sh_history.write_text(json.dumps(history_receipt(CODES[0])))
     result = check("compare", 0)
     for layer in result["comparison"].values():
         assert layer["status"] == "通过"
@@ -365,3 +376,62 @@ def test_listing_and_publication_as_of(database: Engine, tmp_path: Path) -> None
                 .values(finished_at=finished, status=status)
             )
         assert precheck(name)["star"]["ref_missing"] == 1
+
+
+def test_pending_dates_and_non_stock_identity(database: Engine, tmp_path: Path) -> None:
+    with database.begin() as conn:
+        intent = seed(conn)
+        for code in CODES:
+            log(conn, intent, code)
+        for code, status in zip(CODES[:2], ("delisting_period", "missing_from_list"), strict=True):
+            conn.execute(
+                insert(security_listing_status_history).values(
+                    code=code,
+                    valid_from=DAY,
+                    listing_status=status,
+                    recorded_at=STAMP,
+                    reason="exchange_list",
+                )
+            )
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODES[2])
+            .values(
+                listing_status="delisted",
+                list_date=None,
+                delist_date=DAY,
+            )
+        )
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODES[3])
+            .values(
+                listing_status="delisted",
+                list_date=DAY + dt.timedelta(days=1),
+                delist_date=None,
+            )
+        )
+        conn.execute(
+            insert(securities).values(
+                code="999991.SZ",
+                type="etf",
+                name="虚构",
+                exchange="SZ",
+                list_date=None,
+                updated_at=STAMP,
+            )
+        )
+    card = registered_card(tmp_path / "cards")
+    args = ["--card-id", "fixture", "--card-dir", str(card.parent)]
+    assert cli.main(["precheck", *cli_args(tmp_path), *args]) == 11
+    layers = json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["layers"]
+    for key in ("listed", "listing_pending", "qualified"):
+        assert [r[key] for r in layers.values()] == [1, 1, 0, 0]
+    assert all(r["listing_unverified"] == 0 and r["ref_missing"] == 0 for r in layers.values())
+    with cli.read_only(database) as conn:
+        roster = cli.read_members(conn, DAY, LICENCE, STAMP)
+    assert roster["999991.SZ"].layer == "non_stock"
+    receipt = logic.Receipt(STAMP, STAMP, [quote(CODES[0])])
+    comparison, identities, _ = logic.compare(roster, receipt, DAY, HISTORY)
+    assert identities == {"ambiguous": 1}
+    assert comparison["sh_main"].counts == {"identity_conflict": 1}

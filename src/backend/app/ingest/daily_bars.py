@@ -24,7 +24,14 @@ from typing import Literal, TypedDict, cast
 
 from sqlalchemy.engine import Connection, Engine
 
-from app.bj_offline_volume import CodeReject, _decimal, _is_suspended, _trade_date, market_of
+from app.bj_offline_volume import (
+    CodeReject,
+    _decimal,
+    _is_suspended,
+    _trade_date,
+    history_identity_matches,
+    market_of,
+)
 from app.common.errors import AppError
 from app.ingest import daily_lists, egress, runtime
 from app.ingest.daily_bars_multiday import MAX_PAGE_DAYS
@@ -173,10 +180,8 @@ def history_query(start: dt.date, end: dt.date) -> str:
 
 
 def _history_row(code: str, day: dt.date, row: dict[str, object]) -> DailyBar | BarGap:
-    for key in ("code", "dm", "symbol", "secu_code", "security"):
-        identity = str(row.get(key, "")).upper().replace(" ", "")
-        if identity and identity not in (code, code[:6], code.replace(".", "")):
-            raise ValueError
+    if not history_identity_matches(code, row):
+        raise ValueError
     sf: object = row.get("sf")
     if not (
         (type(sf) is int and sf in (0, 1))

@@ -73,6 +73,7 @@ class Member:
     layer: str
     reference: Row | None
     listing_unverified: bool = False
+    listing_pending: bool = False
 
     @property
     def ref_incomplete(self) -> bool:
@@ -91,17 +92,18 @@ class Coverage:
     ref_missing: int
     ref_incomplete: int
     listing_unverified: int
+    listing_pending: int
     coverage: float | None
     status: str
 
 
 def precheck(
-    counts: Mapping[str, tuple[int, int, int, int]], min_cov: Decimal, min_total: int
+    counts: Mapping[str, tuple[int, int, int, int, int]], min_cov: Decimal, min_total: int
 ) -> tuple[dict[str, Coverage], int, int]:
     layers = {}
     total = 0
     for layer in LAYERS:
-        listed, qualified, incomplete, unknown = counts.get(layer, (0, 0, 0, 0))
+        listed, qualified, incomplete, unknown, pending = counts.get(layer, (0, 0, 0, 0, 0))
         total += qualified
         sufficient = listed > 0 and Fraction(qualified, listed) >= min_cov
         # 此处『参照不足』指层级，定义见 COLLECTION-DESIGN :73；逐码缺参照另名 ref_missing，
@@ -112,6 +114,7 @@ def precheck(
             listed - qualified - incomplete - unknown,
             incomplete,
             unknown,
+            pending,
             qualified / listed if listed else None,
             "达标" if sufficient else "参照不足",
         )
@@ -196,7 +199,14 @@ class Comparison:
         return {0: "通过", 10: "不通过", 11: "证据不足"}[self.exit_code()]
 
     def exit_code(self) -> int:
-        if self.counts["history_evidence_missing"] or not self.fields["close"].compared:
+        if not self.fields["close"].compared or any(
+            self.counts[k]
+            for k in (
+                "volume_evidence_missing",
+                "history_evidence_missing",
+                "history_evidence_conflict",
+            )
+        ):
             return 11
         if any(
             self.counts[k]
@@ -256,16 +266,15 @@ def _compare_values(
             and price == reference
             and price * 100 == (price * 100).to_integral_value(),
         )
-    # daily_bars.py:204–212 将原始手量精确转股；两份原始手量直接相等即可验证同一换算。
+    # ingest.daily_bars._history_row 将原始手量精确转股。两侧手量相等后再核库存股量。
     sign, digits, exponent = volume.as_tuple()
     shares = Decimal((sign, digits, int(exponent) + 2))
     reference_volume = number(ref["volume"])
-    if history_volume is None:
-        result.counts["history_evidence_missing"] += 1
-    elif history_volume != volume:
-        result.fields["volume"].observe(volume, history_volume, False)
-    else:
-        result.fields["volume"].observe(shares, reference_volume, shares == reference_volume)
+    if history_volume is not None:
+        if history_volume != volume:
+            result.fields["volume"].observe(volume, history_volume, False)
+        else:
+            result.fields["volume"].observe(shares, reference_volume, shares == reference_volume)
     pv = number(row.get("pv"))
     if pv is None or pv < 0 or pv != pv.to_integral_value():
         result.pv_distribution["missing"] += 1
@@ -295,7 +304,10 @@ def _compare_values(
 
 
 def compare(
-    members: Mapping[str, Member], receipt: Receipt, day: dt.date, history: Mapping[str, Decimal]
+    members: Mapping[str, Member],
+    receipt: Receipt,
+    day: dt.date,
+    history: Mapping[str, Decimal | None],
 ) -> tuple[dict[str, Comparison], Counter[str], int]:
     indexed, conflicts, identities = _index_rows(members, receipt.rows)
     layers = {layer: Comparison() for layer in LAYERS}
@@ -311,6 +323,17 @@ def compare(
         if ref is None or member.ref_incomplete:
             result.counts["ref_missing" if ref is None else "ref_incomplete"] += 1
             continue
+        row = matches[0] if len(matches) == 1 and code not in conflicts else None
+        volume = number(row.get("v")) if row is not None else None
+        history_volume = history.get(code)
+        if ref["is_suspended"] is False and ref["volume"] != 0 and volume != 0:
+            if history_volume is None:
+                reason = (
+                    "history_evidence_conflict" if code in history else "history_evidence_missing"
+                )
+                result.counts[reason] += 1
+            if row is not None and volume is None:
+                result.counts["volume_evidence_missing"] += 1
         if code in conflicts:
             result.counts["identity_conflict"] += 1
             continue
@@ -331,13 +354,8 @@ def compare(
         if ref["volume"] == 0:
             result.counts["zero_volume"] += 1
             continue
-        if len(matches) != 1:
+        if row is None:
             result.counts["duplicate" if matches else "snapshot_missing"] += 1
-            continue
-        (row,) = matches
-        volume = number(row.get("v"))
-        if volume is None:
-            result.counts["volume_evidence_missing"] += 1
             continue
         if volume == 0:
             result.counts["zero_volume"] += 1
@@ -347,6 +365,7 @@ def compare(
         if stamp is None or stamp.date() != day or stamp.time() < cutoff or stamp > receipt.fetched:
             result.counts["invalid_time"] += 1
             continue
-        _compare_values(result, row, ref, volume, history.get(code))
+        if volume is not None:
+            _compare_values(result, row, ref, volume, history_volume)
     # Evidence insufficiency (11) has priority over a field or coverage failure (10).
     return layers, identities, max(result.exit_code() for result in layers.values())

@@ -60,6 +60,14 @@ def _decimal(value: object, name: str) -> Decimal:
     return number
 
 
+def history_identity_matches(code: str, row: Mapping[str, object]) -> bool:
+    for key in ("code", "dm", "symbol", "secu_code", "security"):
+        identity = str(row.get(key, "")).upper().replace(" ", "")
+        if identity and identity not in (code, code[:6], code.replace(".", "")):
+            return False
+    return True
+
+
 def _trade_date(value: object) -> date:
     text = str(value).strip()
     if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} 00:00:00", text):
