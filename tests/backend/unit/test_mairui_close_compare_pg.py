@@ -1,0 +1,249 @@
+"""只在新建的隔离测试库播种虚构夹具。直接种日线仅用于只读查询验收。"""
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+from typing import Any, cast
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from app.cli import mairui_close_compare as cli
+from app.db.engine import engine_for
+from app.db.tables.daily_bars import outbox
+from app.db.tables.market import (
+    daily_bars,
+    securities,
+    security_listing_status_history,
+    trading_calendar,
+)
+from app.db.tables.ops import ingest_request_log
+from app.db.tables.realtime import pipeline_runs
+from app.db.tables.users import users
+from sqlalchemy import Connection, Engine, insert, text, update
+from sqlalchemy.exc import DBAPIError, OperationalError
+from tests.backend.unit.test_mairui_close_compare import (
+    CODES,
+    DAY,
+    LICENCE,
+    STAMP,
+    envelope,
+    quote,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+
+@pytest.fixture
+def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Engine:
+    url = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not url:
+        pytest.skip("缺 AIA_TEST_DATABASE_URL")
+    try:
+        with engine_for(url).connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except OperationalError:
+        pytest.skip("临时 PostgreSQL 无法连接")
+    engine = cast(Engine, request.getfixturevalue("isolated_pg"))
+    monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    return engine
+
+
+def seed(conn: Connection) -> UUID:
+    owner, run, intent = uuid4(), uuid4(), uuid4()
+    # Fictional user required by the outbox foreign key.
+    conn.execute(
+        insert(users).values(
+            id=owner,
+            username="fictional_compare",
+            password_hash="unused",
+            role="user",
+            status="approved",
+        )
+    )
+    conn.execute(
+        insert(pipeline_runs).values(id=run, kind="daily_batch", run_date=DAY, status="ok")
+    )
+    conn.execute(
+        insert(outbox).values(
+            id=intent,
+            user_id=owner,
+            pipeline_run_id=run,
+            kind="mairui_daily_bars",
+            idempotency_key="fixture",
+            trade_date=DAY,
+            batch_kind="daily",
+            batch_seq=0,
+            source_licence_id=LICENCE,
+            receipt_id=uuid4(),
+            receipt_digest="fictional",
+            status="done",
+        )
+    )
+    conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+    for code, board in zip(CODES, ("main", "main", "chinext", "star", "bse"), strict=True):
+        conn.execute(
+            insert(securities).values(
+                code=code, exchange=code[-2:], board=board, type="stock", name="虚构", list_date=DAY
+            )
+        )
+        # 仅为隔离库内的虚构参照行，无生产写入口或 BJ 放行含义。
+        conn.execute(
+            insert(daily_bars).values(
+                code=code,
+                trade_date=DAY,
+                source="mairui",
+                source_licence_id=LICENCE,
+                fetched_at=STAMP,
+                open=2.01,
+                high=2.01,
+                low=2.01,
+                close=2.01,
+                pre_close=2.01,
+                volume=101,
+                amount=203.01,
+                is_suspended=False,
+            )
+        )
+    return intent
+
+
+def log(
+    conn: Connection,
+    intent: UUID,
+    code: str,
+    *,
+    requested: dt.datetime = STAMP,
+    suffix: str = "",
+    **changes: object,
+) -> None:
+    values: dict[str, object] = {
+        "requester": "fixture",
+        "priority": "P1",
+        "endpoint_key": "daily_bars.history",
+        "status": "done",
+        "requested_at": requested,
+        "finished_at": requested,
+        "licence_id": LICENCE,
+        "dedup_key": f"transport:{intent}:{code}:{DAY}:{DAY}:attempt{suffix}",
+    }
+    conn.execute(insert(ingest_request_log).values(**(values | changes)))
+
+
+def test_native_cli(database: Engine, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    receipts, output = tmp_path / "receipts", tmp_path / "report"
+    receipts.mkdir()
+    args = [
+        "--trade-date",
+        str(DAY),
+        "--licence-id",
+        str(LICENCE),
+        "--card-id",
+        "fixture",
+        "--min-ref-total",
+        "4",
+        "--as-of",
+        STAMP.isoformat(),
+        "--output-dir",
+        str(output),
+        "--receipt-dir",
+        str(receipts),
+    ]
+
+    def check(command: str, expected: int) -> dict[str, Any]:
+        assert cli.main([command, *args]) == expected
+        summary = capsys.readouterr().out
+        assert len(summary.splitlines()) == 1
+        assert "9999" not in summary
+        report = (output / f"{command}.json").read_text()
+        assert "9999" not in report
+        assert "9999" not in (output / f"{command}.md").read_text()
+        return cast(dict[str, Any], json.loads(report))
+
+    assert check("precheck", 20)["reason"] == "not_trading_day"
+    with database.begin() as conn:
+        intent = seed(conn)
+    assert check("precheck", 11)["earliest_requested_at"] is None
+    before = STAMP - dt.timedelta(minutes=11)
+    tomorrow = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
+    with database.begin() as conn:
+        # An earlier out-of-window call must not hide the valid endpoint at 17:10.
+        log(conn, intent, CODES[0], requested=before)
+        log(conn, intent, CODES[0])
+        log(conn, intent, CODES[0])
+        log(conn, intent, CODES[1], requested=before)
+        log(conn, intent, CODES[2], suffix=":pre_send")
+        log(conn, intent, CODES[3])
+        log(conn, uuid4(), CODES[1])
+        log(conn, intent, CODES[1], dedup_key="transport:bad:short")
+        log(conn, intent, CODES[1], requested=tomorrow)
+        log(conn, intent, CODES[1], finished_at=STAMP + dt.timedelta(seconds=1))
+        log(conn, intent, CODES[1], licence_id=uuid4())
+        log(conn, intent, CODES[1], endpoint_key="other")
+        log(conn, intent, CODES[1], status="queued")
+    partial = check("compare", 11)
+    assert partial["earliest_requested_at"] == before.isoformat()
+    assert partial["bj_listed"] == 1
+    assert partial["qualified_total"] == 2
+    assert [item["qualified"] for item in partial["layers"].values()] == [1, 0, 0, 1]
+    assert all(item["listed"] == 1 for item in partial["layers"].values())
+    with database.begin() as conn:
+        log(conn, intent, CODES[1])
+        log(conn, intent, CODES[2])
+    assert check("precheck", 0)["qualified_total"] == 4
+    receipt = receipts / "bulk.json"
+    early = (STAMP - dt.timedelta(hours=2, minutes=5)).isoformat()
+    rows = [quote(code) for code in reversed(CODES)]
+    receipt.write_text(json.dumps(dict(envelope(list(rows)), requested_at=early, fetched_at=early)))
+    assert check("compare", 11)["reason"] == "receipt_missing"
+    receipt.write_text(json.dumps(envelope(list(rows))))
+    result = check("compare", 0)
+    for layer in result["comparison"].values():
+        assert layer["status"] == "通过"
+        assert all(
+            r == {"matched": 1, "compared": 1, "rate": 1.0, "differences": {}}
+            for r in layer["fields"].values()
+        )
+    rows[-1]["p"] = "2.02"
+    receipt.write_text(json.dumps(envelope(list(rows))))
+    assert check("compare", 10)["comparison"]["sh_main"]["fields"]["close"]["matched"] == 0
+    with database.begin() as conn:
+        # Delisted history learned after as_of must not erase an earlier listed member.
+        conn.execute(
+            insert(security_listing_status_history).values(
+                code=CODES[0],
+                listing_status="delisted",
+                valid_from=DAY,
+                reason="exchange_delist_list",
+                recorded_at=tomorrow,
+            )
+        )
+        conn.execute(
+            update(daily_bars).where(daily_bars.c.code == CODES[1]).values(fetched_at=before)
+        )
+        conn.execute(
+            update(daily_bars).where(daily_bars.c.code == CODES[2]).values(fetched_at=tomorrow)
+        )
+        conn.execute(
+            update(daily_bars)
+            .where(daily_bars.c.code == CODES[3])
+            .values(source_licence_id=uuid4())
+        )
+    assert check("precheck", 11)["qualified_total"] == 1
+    args.extend(["--as-of", tomorrow.isoformat()])
+    late = check("precheck", 11)
+    assert late["layers"]["sh_main"]["listed"] == 0
+    assert late["qualified_total"] == 0
+    args.extend(["--trade-date", str(DAY - dt.timedelta(days=1))])
+    with database.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=DAY - dt.timedelta(days=1), is_open=True))
+    assert check("precheck", 11)["reason"] == "log_history_insufficient"
+    args.extend(["--trade-date", str(DAY), "--as-of", STAMP.isoformat()])
+    with database.begin() as conn:
+        conn.execute(update(outbox).where(outbox.c.id == intent).values(source_licence_id=uuid4()))
+    assert check("precheck", 11)["qualified_total"] == 0
+    with cli.read_only(database) as conn:
+        assert conn.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+        with pytest.raises(DBAPIError) as refused:
+            conn.execute(update(trading_calendar).values(is_open=False))
+    assert isinstance(refused.value.orig, psycopg.errors.ReadOnlySqlTransaction)
