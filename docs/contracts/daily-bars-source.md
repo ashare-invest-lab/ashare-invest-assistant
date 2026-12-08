@@ -721,7 +721,7 @@ G/W/T（单 C2，后端）：
   - `build_owned_snapshot` 与 `_load_bars` 只按 `daily_universe` 的代码读，库里多出的代码不进快照；
   - `reports/service.build` 与 `aggregates/service.today` 不新增任何按全库扫描 daily_bars 的读取；
   - 不新增读取全市场日 K 的 API；研究读取入口另开单定。
-- 写入入口：`daily-bars-backfill` 新增参数 scope，取值 owned（默认）或 market。market 由模块常量 `RESEARCH_MARKET_SCOPE_ENABLED`（默认 False）把关，为 False 时 CLI 拒绝，退出码非 0，不入队。「只存不推」语义已由编排者依 t863u「你自己拿主意」裁定、并由 t1062u 本次确认（G-STAGE3-1113 参数表转引）；开关打开仍须一次经评审的代码提交，本次不改为 True。经麦蕊写入还须单 D 及用户本人批准真实执行；经通达信离线导入不需要单 D，但挂载与真实导入须用户本人同意，默认不导入（`daily-bars-tdx.md` §3.1）。
+- 写入入口：`daily-bars-backfill` 新增参数 scope，取值 owned（默认）或 market。market 由模块常量 `RESEARCH_MARKET_SCOPE_ENABLED`（默认 False）把关，为 False 时 CLI 拒绝，退出码非 0，不入队。「只存不推」语义已由编排者依 t863u「你自己拿主意」裁定、并由 t1062u 本次确认（G-STAGE3-1113 参数表转引）；开关打开仍须一次经评审的代码提交，本次不改为 True。经麦蕊写入还须单 D 及用户本人批准真实执行；经通达信离线导入不需要单 D；通达信真实导入已获用户 t1110u 授权，不列为硬红线，仍须走 `upsert_daily_bars` 并过写库门闩；在用户电脑只读挂载通达信目录是否已被 t1110u 覆盖未验证，未证实前仍须用户本人同意，默认不挂载、不导入（`daily-bars-tdx.md` §3.1）。
 - 规模示意（沿用 T-A136 的旧样本，非本次核实的当前全市场数量）：若 N=5,577、且一次 history 可覆盖全部 3 年窗口，则计划 5,577 次、按回填开放值 2,000 约 3 批。k 仍未验证；实际调用数按 §8.3 的 N×ceil(W/k)，批数还受整标的预算约束。默认 0 时不执行上述批次，不据旧样本宣称已完成容量实测。
 - G/W/T（单 A2 / 测试）：
   - `test_market_rows_not_in_snapshot_report_today`（新，连库，测试隔离库）：Given 库里有不在本人范围内的代码 Z 的完成版行 / When analyze、REPORT、GET /today / Then 快照 instruments、日报 body、today 响应里都没有 Z。
