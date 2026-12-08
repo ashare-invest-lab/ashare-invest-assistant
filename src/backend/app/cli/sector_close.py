@@ -13,6 +13,7 @@ from app.db.engine import engine_for
 from app.ingest import egress, sector_close
 from app.ingest.core import IngestCore
 from app.ingest.daily_lists import DailyHaltError
+from app.marketdata import sector_fund_flows
 
 
 def _now() -> dt.datetime:
@@ -26,7 +27,8 @@ def main(argv: list[str]) -> int:
     mode.add_argument("--replay-day", type=dt.date.fromisoformat, help="仅重新投影该日已有回执")
     args = parser.parse_args(argv)
     if not args.run_one and args.replay_day is None:
-        print("预演：上海开市日 15:40 起，行业和概念各最多一次。")
+        update_time = sector_fund_flows.VENDOR_UPDATE_TIME
+        print(f"预演：上海开市日 {update_time:%H:%M} 起，行业和概念各最多一次。")
         return 0
     try:
         settings = get_settings()
