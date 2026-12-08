@@ -739,6 +739,8 @@
 
 **`TerminalRow` 客户端行截至（#853）**。独立建议时点暂未知时，同码同卡沿用此前可信的行截至，详情确认后按本行实际参与数据重算，换卡或换日只用新实体可证的时点（缺证时可为 `null`），不以 `created_at`、邻项或墙钟补值，帧级 `data_as_of` 只作入站校验。无建议行应用新报价时取本项 `t`，同一聚合外壳的 `304` 复用若无 SSE 候选且新旧行均无建议，则保留原行截至（可为 `null`），详情未回或失败期间的 UI 暂态未验证（`src/frontend/src/api/aggregateQuoteSource.ts` 的 `projectedAsOf`、`src/frontend/src/api/queries.ts` 的 `shareQuoteSnapshot`、`src/frontend/src/app/streamEvents.ts` 的 `projectStreamEvent`、`src/backend/app/aggregates/service.py` 的 `terminal`）。
 
+**`Evidence` 双时钟**（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足）。风控 `observation` 生成日线价证据时，`data_as_of` 取交易日北京时间 15:00，`fetched_at` 取实际选中行的采集时刻（采用终值证据时取其实际采集时刻）；券商价的 `data_as_of` 取券商市场时点，`fetched_at` 取导入成功时刻。复合值的 `fetched_at` 取各必需输入可用时刻的最大值，禁止用 `as_of`、评估时刻或交易日 15:00 代填。
+
 **v0.2.7 新增对象**（下列结构中未标 `| null` 的字段均不为 null；数组无元素时为 `[]`）
 
 **`ProviderRef`**：`{provider: data_provider, endpoint: string | null, fetched_at: string(datetime) | null}`。只用于展示类接口的 `sources[]`，用来注明来源；建议、信号类论断仍用 `Evidence`。
@@ -1855,6 +1857,15 @@ B 段具备信号后，在同一管理页只读显示沪深缺口、北京计费
 - RC3 沿用 F25，不用卡片的 F50 代替；F25 null → “大盘环境未知”、partial、无 RC3 门控。RC2/RC4 缺分母/归属时额度未知（quantity_cap=null），不是无限额度或零额度；不得因此消除其他可执行性原因。未分类不触发 RC4。RC1–RC4 阈值、取整及 buy/add 门控仍按 plan §2.5.6/T-A15/T-R21，绝不改动作或阻止 sell/reduce。
 - 当前评价不能回写历史建议；建议仍读取生成时的风控标记与 gap。实际风控事件由业务作业幂等写入，复用 §7.5 的 RiskEvent，不增加第二套事件状态机。
 - **T-A33（R4）**：`RiskEvaluation` 的 `DataStatusBlock.data_as_of` 取参与判定各输入时点中**最早**的非空值，全空为 null（同 T-A29 日报口径，不取最新、不取 evaluated_at）。
+
+**风控估值截点及后续事项**（T-A1207-RISK-LOOKAHEAD-A；待实现，单 B 合入前现行代码未满足）
+
+| 事项 | 目标口径 |
+| --- | --- |
+| 评估截点 | 即时风控、建议风险项（含候选信号归档）、计划草稿和日报估值的同一请求或作业只冻结一次带时区的 `evaluated_at`，全程沿用为 `as_of`。其中本人日线收盘按 [T-A232 §2.1](contracts/T-A232-quote-semantics.md#21-市场收盘与日线终值) 先筛后选，市场证据须证明实际使用的版本在截点可用，缺少必要输入按既有 `unknown` 与 gap 规则处理。 |
+| 许可（编排者 12-07 19:13 裁定） | 即时风控按评估时点本人当前有效的许可判断；历史回放暂不要求证明当时持有许可，仍按本人现行有效许可筛选，结果须注明「许可按现行」。 |
+| 单 G（编排者 12-07 19:13 裁定） | 交易日 17:30 日终作业迟跑时，成员集合与日报估值均以该交易日北京时间 17:30 冻结。待实施，B–E 合入后派单。就绪批次是否一并冻结，编排者 19:13 裁定未提及，未验证。 |
+| 单 F（编排者 12-07 19:13 裁定） | 待办，B 合入后对存量建议和草稿只读盘点，分别统计存在晚到、未定稿或异许可候选行的产物数，确实选中此类行的产物数，以及反事实重评会改变门禁的产物数。三个计数齐备后由编排者决定标注还是重算，改动存量产物前须报编排者。 |
 
 **RV-04 RC6 未接通检查**：`feedback.plans._assess` 对不在 `SUPPORTED={"opposite_side","qty_over_plan"}` 的检查产出 gap key 前缀 `plan_check_not_connected:`。当前稳定的三个 key 为 `plan_check_not_connected:held_after_invalidation`、`plan_check_not_connected:buy_without_stop`、`plan_check_not_connected:buy_during_wait`（见 `src/backend/app/feedback/plans.py` 的 `_assess`）。RC6 启用时，已知触发优先于缺口，`RiskEvaluation.controls[RC6].state` 为 `triggered`，保留触发 flag 与所有已有 gap，包括上述三项。无已知触发且有缺口时为 `unknown`。两种情形均不得写成 `ok` 或 `disabled`。RC6 触发仅产生提示性 `WARNING`，`gated_actions=[]`，不阻断候选、不改变候选动作（见 `plans.py` 的 `_assess`）。状态优先级见 `src/backend/app/risk/evaluation.py`，主线自检 `src/backend/selfchecks/test_p2n08_plans.py::test_existing_evaluation_adapter_bindings_disabled_and_partial_not_ok` 断言 `triggered` 与三个 gap 共存且 `gated_actions=[]`。只复用既有 gap_reason（如 `no_source`）与错误码，不新增枚举或 HTTP 错误码。
 
