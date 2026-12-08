@@ -82,3 +82,11 @@
    - DIR-SIMPLIFY 落地：idle-watch 与 watchdog-loop 只留一套，留 idle-watch，因为编排者的巡检读它的 idle.log，停掉 watchdog-loop 并在 BOARD 记录。危险脚本（重启、重建、清闩、绕过送达判据直发键入的）移到 cli-queue/attic/ 并写 README，不删除；移之前先 grep 引用，有引用的留在原处并列出来。
    - 不要另开麦蕊用法盘点，编排者正在做（docs/handover/MAIRUI-USAGE-AUDIT-1208.md），避免重复。
 4. 本机 8080 同步由编排者在 S2 结束后安排，tmux 组不碰运行树。工作树按你说的，在下一单里让作者清理。
+
+## 十、交接重点：麦蕊取数整改（12-08）
+
+全文见 `docs/handover/MAIRUI-USAGE-AUDIT-1208.md`（先读第〇节一页纸）。P0 三项：
+- A：HALT 清闩后冻结的日线由正式计划器自动对账续跑，删掉 S2 内联循环和 apply.sh 类临时补采。
+- B：已有的收盘全市场快照（api-245）接入当日覆盖对账，先排缺口优先级；能否写成正式日线待 DIR-SNAP-FALLBACK 真调比对和架构裁定。
+- C：退役同证书另绑网卡直连麦蕊的脚本（G-DATA-D2C 类），诊断一律走 ingest 单出口。
+tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Grok 组后端；卡口方案见该文第六节。
