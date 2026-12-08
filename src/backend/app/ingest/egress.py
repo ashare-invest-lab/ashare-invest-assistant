@@ -628,6 +628,14 @@ def _check_operator_pause() -> None:
         raise EgressDenied("shared_pause")
 
 
+def daily_history_hold(engine: Engine, now: dt.datetime) -> dt.datetime | None:
+    """Return the shared daily-history protection boundary, if it is active."""
+    from app.ingest.daily_bars_schedule import delayed_until
+
+    with engine.connect() as conn:
+        return delayed_until(conn, now, "backfill", 1)
+
+
 def _history_yield(
     engine: Engine, now: dt.datetime, *,
     benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,

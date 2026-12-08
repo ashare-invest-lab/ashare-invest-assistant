@@ -49,8 +49,23 @@ def _denied_tick_reason(exc: Exception) -> str:
         return ""
     code = str.__str__(exc.code)
     if code in EGRESS_DENIED_CODES:
+        if exc.until is not None:
+            return f" reason={code} until={exc.until.isoformat()}"
         return f" reason={code}"
     return ""
+
+
+_last_minute_denial: tuple[str, str, str] | None = None
+
+
+def _log_minute_denial(label: str, exc: Exception) -> None:
+    global _last_minute_denial
+    reason = _denied_tick_reason(exc)
+    key = (label, type(exc).__name__, reason)
+    if key == _last_minute_denial:
+        return
+    _last_minute_denial = key
+    logging.warning("%s tick failed: %s%s", label, type(exc).__name__, reason)
 
 
 _REALTIME_STOP_REASONS = frozenset(
@@ -347,10 +362,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         try:
                             tick_minutes(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                         except Exception as exc:  # noqa: BLE001 - keep other routine work alive
-                            logging.warning(
-                                "personal close minute tick failed: %s%s",
-                                type(exc).__name__, _denied_tick_reason(exc),
-                            )
+                            _log_minute_denial("personal close minute", exc)
                 run_daily_bars(shared_engine)
                 if maintenance and core is not None:
                     from app.ingest import bj_market_close
@@ -384,10 +396,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                             redis_client=client,
                         )
                     except Exception as exc:  # noqa: BLE001 - unrelated maintenance must continue.
-                        logging.warning(
-                            "listed close minute tick failed: %s%s",
-                            type(exc).__name__, _denied_tick_reason(exc),
-                        )
+                        _log_minute_denial("listed close minute", exc)
             elif settings.database_url is not None:
                 engine = engine_for(settings.database_url.get_secret_value(), profile="ingest")
                 try:

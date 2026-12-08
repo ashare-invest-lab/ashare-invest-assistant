@@ -7,7 +7,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable
-from itertools import batched
+from itertools import batched, zip_longest
 from math import ceil
 from pathlib import Path
 
@@ -191,10 +191,18 @@ def _complete(
     return code in _complete_codes(conn, (code,), licence, grid, now, amount_optional)
 
 
+def _interleave_markets(codes: tuple[str, ...]) -> tuple[str, ...]:
+    sh = (code for code in codes if code.endswith(".SH"))
+    sz = (code for code in codes if code.endswith(".SZ"))
+    return tuple(code for pair in zip_longest(sh, sz)
+                 for code in pair if code is not None)
+
+
 def _first_gap(
     conn: Connection, codes: tuple[str, ...], used: set[uuid.UUID], grant: Grant,
     day: dt.date, grid: tuple[dt.datetime, ...], now: dt.datetime,
 ) -> str | None:
+    codes = _interleave_markets(codes)
     unclaimed = (code for code in codes if _claim_id(grant.owner, day, code) not in used)
     for batch in batched(unclaimed, 128):
         complete = _complete_codes(conn, batch, grant.licence, grid, now,
@@ -350,6 +358,8 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime],
 
     if (not in_window(now) or core.scheduler.has_pending_before(priority)
             or (idle is not None and not idle())):
+        return
+    if listed and daily_enabled and egress.daily_history_hold(engine, now) is not None:
         return
     grid = expected_slots(day)
     with engine.connect() as conn:

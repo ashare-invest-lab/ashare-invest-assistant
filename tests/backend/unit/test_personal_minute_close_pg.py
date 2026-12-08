@@ -417,3 +417,44 @@ def test_listed_rate_receipt_leaves_personal_window_intact(request, monkeypatch,
     assert run() == []
     # The original P1 budget and window still admit its own pending member.
     assert heartbeat(engine, monkeypatch, tmp_path) == [today.today_path(PENDING)]
+
+
+MIXED = ("999991.SH", "999992.SZ", "999993.SH", "999994.SZ", "999995.SH")
+
+
+def seed_mixed(engine: Engine) -> None:
+    with engine.begin() as conn:
+        conn.execute(insert(users).values(
+            id=USER, username="mixed_fixture", password_hash="unused",
+            role="user", status="approved",
+        ))
+        conn.execute(insert(user_data_licences).values(
+            id=LICENCE, user_id=USER, status="active", tier="free",
+            seal_key_version=1, ciphertext=b"", licence_hmac=LICENCE.bytes,
+        ))
+        conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
+        conn.execute(insert(securities), [
+            {"code": code, "type": "stock", "name": "fixture",
+             "exchange": code[-2:], "listing_status": "listed"}
+            for code in MIXED
+        ])
+
+
+def test_listed_minute_protection_and_mixed_market_interleave(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    engine = request.getfixturevalue("isolated_pg")
+    seed_mixed(engine)
+    monkeypatch.setattr(today, "today_path", lambda code, level=1: f"/synthetic/{code}")
+    monkeypatch.setattr(close, "listed_sh_sz_history_codes", lambda _conn, _day: list(MIXED))
+
+    def run(at: dt.datetime) -> list[str]:
+        return heartbeat(engine, monkeypatch, tmp_path, listed=True, at=at, cap=10)
+
+    assert run(NOW.replace(hour=16, minute=59, second=55)) == [today.today_path(MIXED[0])]
+    assert run(NOW.replace(hour=17, minute=0, second=0)) == []
+    assert run(NOW.replace(hour=17, minute=45, second=0)) == [today.today_path(MIXED[1])]
+    assert run(NOW.replace(hour=17, minute=45, second=0)) == [today.today_path(MIXED[2])]
+    assert run(NOW.replace(hour=17, minute=45, second=0)) == [today.today_path(MIXED[3])]
+    assert run(NOW.replace(hour=17, minute=45, second=0)) == [today.today_path(MIXED[4])]
+    assert run(NOW.replace(hour=17, minute=45, second=0)) == []
