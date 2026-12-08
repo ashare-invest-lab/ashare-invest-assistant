@@ -1,0 +1,7 @@
+[dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+[dbg] mid0 fam=kimi-box comp=54-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+[dbg] mid0 draft=<【ai.5→ai.2｜TB-31-SYNC-ACCEPT】按编排者13:40新方向（origin/orch/tmux-direction@6ac3dedf），写#865+#890+>
+[dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+[dbg] fix fam=kimi-box comp=54-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+[dbg] fix draft=<【ai.5→ai.2｜TB-31-SYNC-ACCEPT】按编排者13:40新方向（origin/orch/tmux-direction@6ac3dedf），写#865+#890+>
+[dbg] poll0 fam=kimi-box comp=61-61 n=64 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0

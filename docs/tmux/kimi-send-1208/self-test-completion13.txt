@@ -1,0 +1,147 @@
+===== CASE tb28 =====
+  DELIVERED %99 14:17:38
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] poll0 fam=kimi-box comp=61-61 n=64 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE BSPACE:8 ENTER> expected=<LITERAL ESCAPE BSPACE:8 ENTER> rc=0
+  PASS 判据=DELIVERED exit=0 keys=<LITERAL ESCAPE BSPACE:8 ENTER>
+
+===== CASE tb31 =====
+  DELIVERED %99 14:17:39
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=54-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-31-SYNC-ACCEPT】按编排者13:40新方向（origin/orch/tmux-direction@6ac3dedf），写#865+#890+>
+  dbg: [dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=54-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-31-SYNC-ACCEPT】按编排者13:40新方向（origin/orch/tmux-direction@6ac3dedf），写#865+#890+>
+  dbg: [dbg] poll0 fam=kimi-box comp=61-61 n=64 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE BSPACE:8 ENTER> expected=<LITERAL ESCAPE BSPACE:8 ENTER> rc=0
+  PASS 判据=DELIVERED exit=0 keys=<LITERAL ESCAPE BSPACE:8 ENTER>
+
+===== CASE tb32 =====
+  DELIVERED %99 14:17:40
+  dbg: [dbg] pre fam=kimi-box comp=59-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=48-53 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
+  dbg: [dbg] kimi-act popup=1 state=tail suffix=<> bs=0
+  dbg: [dbg] fix fam=kimi-box comp=48-53 n=56 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
+  dbg: [dbg] poll0 fam=kimi-box comp=57-57 n=60 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE ENTER> expected=<LITERAL ESCAPE ENTER> rc=0
+  PASS 判据=DELIVERED exit=0 keys=<LITERAL ESCAPE ENTER>
+
+===== CASE popup_exact =====
+  DELIVERED %99 14:17:41
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=5-5 n=10 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=1 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<POPUP-EXACT-888881>
+  dbg: [dbg] kimi-act popup=1 state=exact suffix=<> bs=0
+  dbg: [dbg] fix fam=kimi-box comp=5-5 n=7 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<POPUP-EXACT-888881>
+  dbg: [dbg] poll0 fam=kimi-box comp=7-7 n=9 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE ENTER> expected=<LITERAL ESCAPE ENTER> rc=0
+  PASS 判据=DELIVERED exit=0 keys=<LITERAL ESCAPE ENTER>
+
+===== CASE pollution_popup =====
+  DELIVERED %99 14:17:42
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=57-59 n=65 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=1 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] kimi-act popup=1 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] poll0 fam=kimi-box comp=61-61 n=64 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=1 keyhistn=1 keyany=1 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE BSPACE:8 ENTER> expected=<LITERAL ESCAPE BSPACE:8 ENTER> rc=0
+  PASS 判据=DELIVERED exit=0 keys=<LITERAL ESCAPE BSPACE:8 ENTER>
+
+===== CASE poll_unconfirmed =====
+  PENDING %99 14:17:42 reason=completion-pollution-unconfirmed-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=5-5 n=7 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted-unconfirmed kpollute=6/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<FAILCLOSED-POLLUTION-777771乱码>
+  keys=<LITERAL> expected=<LITERAL> rc=2
+  PASS 判据=PENDING:completion-pollution-unconfirmed-no-enter exit=2 keys=<LITERAL>
+
+===== CASE poll_newline =====
+  PENDING %99 14:17:43 reason=completion-pollution-unconfirmed-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=5-6 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted-unconfirmed kpollute=8/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<NEWLINE-POLLUTION-999991>
+  keys=<LITERAL> expected=<LITERAL> rc=2
+  PASS 判据=PENDING:completion-pollution-unconfirmed-no-enter exit=2 keys=<LITERAL>
+
+===== CASE poll_bareword =====
+  PENDING %99 14:17:43 reason=completion-pollution-unconfirmed-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=5-5 n=7 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted-unconfirmed kpollute=3/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<BAREWORD-POLLUTION-666661xyz>
+  keys=<LITERAL> expected=<LITERAL> rc=2
+  PASS 判据=PENDING:completion-pollution-unconfirmed-no-enter exit=2 keys=<LITERAL>
+
+===== CASE popup_unknown =====
+  PENDING %99 14:17:44 reason=completion-popup-body-unverified-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=59-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=48-48 n=57 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=unknown kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<他人的旧草稿未提交>
+  keys=<LITERAL> expected=<LITERAL> rc=2
+  PASS 判据=PENDING:completion-popup-body-unverified-no-enter exit=2 keys=<LITERAL>
+
+===== CASE popup_still =====
+  PENDING %99 14:17:45 reason=completion-popup-unresolved-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=59-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=48-53 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
+  dbg: [dbg] kimi-act popup=1 state=tail suffix=<> bs=0
+  dbg: [dbg] fix fam=kimi-box comp=48-53 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=1 kstate=tail kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<行前置与脱敏函数。逐项记当前值（预期多数为旧值或不通过）供同步后对比，并顺带验证清单命令本身能跑，跑不了的项写明原因。硬约束：清>
+  keys=<LITERAL ESCAPE> expected=<LITERAL ESCAPE> rc=2
+  PASS 判据=PENDING:completion-popup-unresolved-no-enter exit=2 keys=<LITERAL ESCAPE>
+
+===== CASE cleanup_still =====
+  PENDING %99 14:17:46 reason=completion-cleanup-verify-failed-no-enter
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  keys=<LITERAL ESCAPE BSPACE:8> expected=<LITERAL ESCAPE BSPACE:8> rc=2
+  PASS 判据=PENDING:completion-cleanup-verify-failed-no-enter exit=2 keys=<LITERAL ESCAPE BSPACE:8>
+
+===== CASE stream_busy =====
+  NOT-DELIVERED %99
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] poll0 fam=kimi-box comp=31-31 n=33 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=1 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] poll1 fam=kimi-box comp=31-31 n=33 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=1 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] poll2 fam=kimi-box comp=31-31 n=33 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=1 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] poll3 fam=kimi-box comp=31-31 n=33 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=1 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  keys=<LITERAL ESCAPE BSPACE:8 ENTER> expected=<LITERAL ESCAPE BSPACE:8 ENTER> rc=1
+  PASS 判据=NOT-DELIVERED exit=1 keys=<LITERAL ESCAPE BSPACE:8 ENTER>
+
+===== CASE stream_echo =====
+  PENDING %99 14:17:48 reason=input-echo
+  dbg: [dbg] pre fam=kimi-box comp=5-5 n=8 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=0 keycomp=0 compprior=0 keyhist=0 keyhistn=0 keyany=0 popup=0 kstate=empty kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] mid0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] kimi-act popup=0 state=polluted suffix=<.agents/> bs=8
+  dbg: [dbg] fix fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=exact kpollute=0/0 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] fix draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  dbg: [dbg] poll0 fam=kimi-box comp=57-59 n=62 nocomp=0 dialog=0 queued=0/ queuedoc=0 busy=0 suggest=0 compdraft=1 keycomp=1 compprior=0 keyhist=0 keyhistn=0 keyany=1 popup=0 kstate=polluted kpollute=8/1 base_hist=0 base_any=0 base_busy=0
+  dbg: [dbg] poll0 draft=<【ai.5→ai.2｜TB-28-HEADER-ADD】TB-28交付已收，门禁八项只读自检通过（UTF-8无BOM、有结论节、无真实6位代码与连接串、SHA全文唯>
+  keys=<LITERAL ESCAPE BSPACE:8 ENTER> expected=<LITERAL ESCAPE BSPACE:8 ENTER> rc=2
+  PASS 判据=PENDING:input-echo exit=2 keys=<LITERAL ESCAPE BSPACE:8 ENTER>
+
+===== kimi completion: PASS=13 FAIL=0 =====
+===== 现役脚本未被改动核对 =====
+9be5ecfa87026fa9d75063ce0bd86808e0d95da248339fe306a22f8977144848  /mnt/f/workspace/team/cli-queue/tmux-send.sh
+===== 被测副本 =====
+601b6623421a6b350b2943d02eb57e93ca1124966f3f613d0906dc26809d1b95  /mnt/f/workspace/team/cli-queue/tmp-tb01/tmux-send.kimi-1208.sh
