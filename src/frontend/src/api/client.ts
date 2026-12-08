@@ -167,7 +167,7 @@ async function sendRequest<T>(method: Method, rel: string, opts: RequestOptions<
   opts.onResponse?.(res);
   if (res.status === 304) {
     if (cached && !validate) return cached.data as T;
-    checkGeneration(res.status);
+    if (validate) checkGeneration(res.status);
     if (cached && sessionCache.get(rel) === cached) return accept(cached.data);
     throw new ApiError(304, 'NOT_MODIFIED', '服务端返回 304，但本地没有可复用的数据', null, res.headers.get('X-Request-Id'));
   }
