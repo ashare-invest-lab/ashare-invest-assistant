@@ -4,7 +4,7 @@
 - 方法：只读源码、仓内设计和既有执行回执；未跑 compose、CLI、SQL 或任何采集，未写库、未动 HALT/运行树。
 - 下文 `app/` 相对 `src/backend/app/`。临时脚本和执行回执位于团队工作区，不是常驻产品入口。报告不复制其真实标的清单。
 
-> 修订说明：本轮按 ai.3 非作者审查返修五处：补 `_resume` 的 `RESUME_PENDING` 自动后继并限定清闩结论；修正出箱登记与 S2 回执行号；区分两类临时/人工 apply 的原子性；比较现有上市池父计划与滞后尾单入口，并补统一同事务认领；扩充既有测试与明确的端到端缺口。
+> 修订说明：首轮按 ai.3 非作者审查返修五处：补 `_resume` 的 `RESUME_PENDING` 自动后继并限定清闩结论；修正出箱登记与 S2 回执行号；区分两类临时/人工 apply 的原子性；比较现有上市池父计划与滞后尾单入口，并补统一同事务认领；扩充既有测试与明确的端到端缺口。第二轮修正第 95 行的对账证据来源表述，并将表 1 的“旧行不变”改为“旧行状态不变、不被重发”。
 
 ## 结论
 
@@ -18,7 +18,7 @@
 | 路径 | 入口与触发 | 清闩后的实际行为 |
 |---|---|---|
 | 例行个人日线 | `app/workers/jobs.py:129,557-574` 在北京开市日 17:15 产生任务；`jobs.py:637-676` 入 Redis，`jobs.py:679-699` 分派；`app/marketdata/daily_bars.py:1346,1379-1389` 在 `engine.begin` 与 `daily_bars_source == "mairui"` 分支内进入出箱登记 | 只保证新任务按原规则出现，不重放已清闩旧项 |
-| routine 自动后继 | `app/ingest/daily_bars_consumer.py:1211-1229` 选择 `status in (done,failed)` 且 `error_code=daily_bars_resume_pending` 的行，`:1285-1298` 用 `intents.enqueue` 创建 `batch_seq+1` 后继；`tick` 在 `:1871,1930` 调用 | 旧行不变，新 pending 后继自动产生；`:1231` 跳过 multiday，恢复重批与暂停、窗口、授权检查仍生效 |
+| routine 自动后继 | `app/ingest/daily_bars_consumer.py:1211-1229` 选择 `status in (done,failed)` 且 `error_code=daily_bars_resume_pending` 的行，`:1285-1298` 用 `intents.enqueue` 创建 `batch_seq+1` 后继；`tick` 在 `:1871,1930` 调用 | 旧行状态不变、不被重发（`error_code` 可在 `:1299-1300` 更新），新 pending 后继自动产生；`:1231` 跳过 multiday，恢复重批与暂停、窗口、授权检查仍生效 |
 | 例行收盘组/上市池推进 | `app/ingest/daily_market_close.py:300-417`，由 `app/workers/ingest.py:315-320` 在维护轮调用 | 在既有任务范围内继续，不自行发现所有历史缺口 |
 | 手工普通 backfill | `app/cli/daily_bars_backfill.py:99-128`；默认 dry-run，显式 `--apply` 才登记 | 操作者主动运行；不是清闩事件监听器 |
 | 手工 multiday | `app/cli/daily_bars_multiday.py:19-40,56-84`；须给本人、日期、清单、tag 和调用上限 | 每次调用只做一次有界计划；是否再次调用由外部决定 |
@@ -92,7 +92,7 @@
 
 `app/marketdata/close_recon.py:1,52-130` 的 17:40/19:00 对账只把覆盖、缺口和补齐差异写入 `pipeline_runs`，不登记出箱。`app/cli/daily_bars_gaps.py:91-120` 及 `app/marketdata/daily_bars_gaps.py:354-365` 提供更广的只读扫描。
 
-最小职责划分应是：对账继续只出证据；19:00 复检落账后，由下一轮 ingest 维护心跳里的 `tick/enqueue_gaps` 读取证据并重新判缺，登记与实发仍受 `GapfillInputs.held` 的 **[19:00,22:45)** 窗口约束（`app/ingest/daily_bars_gapfill.py:200-210`、`app/ingest/daily_bars_consumer.py:1870-1877`）。不要让 `run_close_recon` 直接调用发送，也不要把一次 `missing` 列表当成永久可发清单。
+最小职责划分应是：19:00 对账只落 `pipeline_runs`（`app/marketdata/close_recon.py:107-130`）；下一轮维护心跳的 `enqueue_gaps` 在接入 `GapfillInputs.scan` 后重新执行 N1 判缺，不直接读取对账结果——其实际入口是 `inputs.classify`（`app/ingest/daily_bars_gapfill.py:336-364`），由 `daily_bars_consumer.py:1870-1877` 在 `gapfill` 非空时调用。登记与实发仍受 `GapfillInputs.held` 的 **[19:00,22:45)** 窗口约束（`app/ingest/daily_bars_gapfill.py:200-210`）。不要让 `run_close_recon` 直接调用发送，也不要把一次 `missing` 列表当成永久可发清单。
 
 ### B. 个人缺口：接通常驻 `gapfill`，不是新增调度器
 
