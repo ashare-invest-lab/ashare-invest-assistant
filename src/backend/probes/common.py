@@ -135,6 +135,13 @@ class _LoopbackAdapter(HTTPAdapter):
 
 
 class _LoopbackSession(requests.Session):
+    def get_adapter(self, url):
+        adapter = super().get_adapter(url)
+        # 更长的 mount 前缀优先，子类也可重写 send；只准工厂使用的回环适配器。
+        if type(adapter) is not _LoopbackAdapter:
+            raise LimitHit("dry-run 只允许回环适配器")
+        return adapter
+
     def prepare_request(self, request):
         if self.trust_env:
             raise LimitHit("dry-run 禁止继承系统代理")

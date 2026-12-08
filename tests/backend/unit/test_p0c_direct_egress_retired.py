@@ -190,6 +190,7 @@ def test_call_validates_composed_url_before_dispatch(monkeypatch, tmp_path, base
 @pytest.mark.parametrize("raw,expected", [
     ("HTTP://LoCaLhOsT:123/", "http://127.0.0.1:123/"),
     ("http://[::1]:123/", "http://[::1]:123/"),
+    ("HTTPS://LoCaLhOsT:123/", "https://127.0.0.1:123/"),
 ])
 def test_factory_session_checks_prepared_requests_and_redirects(monkeypatch, raw, expected):
     import requests
@@ -213,9 +214,13 @@ def test_factory_session_checks_prepared_requests_and_redirects(monkeypatch, raw
         with pytest.raises(common.LimitHit):
             session.get("http://upstream.invalid")
         prepared = requests.Request("GET", expected).prepare()
+        scheme = expected.split(":", 1)[0]
+        proxies = {scheme: "http://proxy.invalid"}
         with pytest.raises(common.LimitHit):
-            session.send(prepared, proxies={"http": "http://proxy.invalid"})
-        prepared.url = "http://upstream.invalid"
+            session.send(prepared, proxies=proxies)
+        with pytest.raises(common.LimitHit):
+            session.get_adapter(expected).send(prepared, proxies=proxies)
+        prepared.url = f"{scheme}://upstream.invalid"
         with pytest.raises(common.LimitHit):
             session.send(prepared)
         with pytest.raises(common.LimitHit):
@@ -224,6 +229,22 @@ def test_factory_session_checks_prepared_requests_and_redirects(monkeypatch, raw
         with pytest.raises(common.LimitHit):
             session.get(raw)
     assert sent == [expected]
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_more_specific_mount_requires_loopback_adapter(scheme):
+    import requests
+    from probes import common
+
+    prefix = f"{scheme}://127.0.0.1/"
+    prepared = requests.Request("GET", prefix).prepare()
+    adapter = Mock(send=_must_not_run)
+    with common.make_session() as session:
+        session.mount(prefix, adapter)
+        with pytest.raises(common.LimitHit, match="回环"):
+            session.get_adapter(prefix)
+        with pytest.raises(common.LimitHit, match="回环"):
+            session.send(prepared)
 
 
 def test_dry_run_completes_with_real_licence_unreadable(monkeypatch, tmp_path):
