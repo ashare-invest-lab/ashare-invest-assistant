@@ -6,6 +6,13 @@ realtime_close 的 bulk 记录在库内，只保留观察字段。受控目录�
  "rows":[{"dm":"<代码>","t":"<行情时间>","o":...,"h":...,"l":...,"p":...,
           "yc":...,"v":...,"cje":...,"pv":...}]}
 pv 可缺。多份回执只取合格批中最早发送的一批，相同时按实收时间、文件名排序。
+执行卡由 --card-dir 或 AIA_MAIRUI_CARD_DIR 指定，文件名为 <card_id>.json，必填字段为
+{"card_id":"<登记号>","licence_id":"<UUID>","trade_date":"YYYY-MM-DD","min_ref_coverage":0.95}。
+卡格式为后端暂定，未验证，待架构确认（DESIGN.md:83、91）。
+--history-receipt-dir 中每份 api-247 单码原始回执使用以下格式，收发时间格式同上：
+{"endpoint":"api-247","licence_id":"<UUID>","code":"<含交易所的标准代码>",
+ "start":"YYYY-MM-DD","end":"YYYY-MM-DD","requested_at":"<发送>","fetched_at":"<实收>",
+ "rows":[{"t":"YYYY-MM-DD","v":...}]}。
 """
 
 from __future__ import annotations
@@ -45,7 +52,8 @@ def read_only(engine: Engine) -> Iterator[Connection]:
 
 # Compare the UUID as text: even a corrupt transport key must not abort the transaction.
 _REQUESTS = text("""
-    SELECT r.dedup_key, r.requested_at, r.finished_at
+    SELECT r.dedup_key, r.requested_at, r.finished_at,
+           CASE WHEN o.status = 'done' THEN o.finished_at END AS published_at
     FROM ops.ingest_request_log r
     JOIN app.daily_bars_outbox o ON o.id::text = split_part(r.dedup_key, ':', 2)
     WHERE o.trade_date = :day AND o.source_licence_id = :licence
@@ -56,23 +64,34 @@ _REQUESTS = text("""
     ORDER BY r.requested_at, r.id
 """)
 
-# D 日有效且 as_of 可见的退市区间优先；无历史时按主数据上市/退市日期还原。
-# missing_from_list 不是已证退市，不据此缩小分母。
+# app/db/tables/market.py:75–79、252–266 与 app/master/sync.py:659–676：按可见历史优先还原。
 _ROSTER = text("""
-    SELECT s.code, s.type, s.exchange, s.board, b.code AS bar_code, b.open, b.high, b.low,
+    WITH roster AS (
+        SELECT s.code, s.type, s.exchange, s.board,
+               CASE WHEN s.type IS DISTINCT FROM 'stock' THEN
+                     (s.list_date <= :day AND (s.delist_date IS NULL OR s.delist_date > :day)
+                      AND h.listing_status IS DISTINCT FROM 'delisted') IS TRUE
+                    WHEN h.listing_status IS NOT NULL THEN h.listing_status = 'listed'
+                    WHEN s.updated_at <= :as_of AND s.list_date IS NOT NULL AND
+                         (s.listing_status IS DISTINCT FROM 'delisted' OR s.delist_date IS NOT NULL)
+                    THEN s.list_date <= :day AND (s.delist_date IS NULL OR s.delist_date > :day)
+               END AS listed
+        FROM market.securities s
+        LEFT JOIN LATERAL (
+            SELECT listing_status FROM market.security_listing_status_history
+            WHERE code = s.code AND valid_from <= :day
+              AND (valid_until IS NULL OR valid_until > :day) AND recorded_at <= :as_of
+            ORDER BY recorded_at DESC, valid_from DESC LIMIT 1
+        ) h ON true
+    )
+    SELECT s.code, s.type, s.exchange, s.board, s.listed IS NULL AS listing_unverified,
+           b.code AS bar_code, b.open, b.high, b.low,
            b.close, b.pre_close, b.volume, b.amount, b.is_suspended, b.fetched_at
-    FROM market.securities s
+    FROM roster s
     LEFT JOIN market.daily_bars b ON b.code = s.code AND b.trade_date = :day
       AND b.adj_type = 'none' AND b.source = 'mairui' AND b.source_licence_id = :licence
       AND b.fetched_at >= :start AND b.fetched_at < :end AND b.fetched_at <= :as_of
-    WHERE s.list_date <= :day
-      AND (s.delist_date IS NULL OR s.delist_date > :day)
-      AND NOT EXISTS (
-        SELECT 1 FROM market.security_listing_status_history h
-        WHERE h.code = s.code AND h.valid_from <= :day
-          AND (h.valid_until IS NULL OR h.valid_until > :day)
-          AND h.recorded_at <= :as_of AND h.listing_status = 'delisted'
-      )
+    WHERE s.listed IS DISTINCT FROM false
 """)
 
 
@@ -87,10 +106,10 @@ def read_members(
         "pre_send": ":pre_send",
         "end": dt.datetime.combine(day + dt.timedelta(days=1), dt.time(), BEIJING),
     }
-    evidence: dict[str, tuple[dt.datetime, dt.datetime | None]] = {}
-    for key, requested, finished in conn.execute(_REQUESTS, params):
+    evidence: dict[str, tuple[dt.datetime, dt.datetime | None, dt.datetime | None]] = {}
+    for key, requested, finished, published in conn.execute(_REQUESTS, params):
         if code := logic.transport_code(key, day):
-            evidence.setdefault(code, (requested, finished))
+            evidence.setdefault(code, (requested, finished, published))
     members = {}
     for row in conn.execute(_ROSTER, params).mappings():
         if row["type"] != "stock":
@@ -99,33 +118,102 @@ def read_members(
             continue
         ref = None
         if request := evidence.get(row["bar_code"]):
-            requested, finished = request
-            # DESIGN:64：正式行 fetched_at 为批末实收，已限定在当日可见窗口内。
-            if finished is not None and requested <= finished <= row["fetched_at"]:
+            requested, finished, published = request
+            # daily_bars_consumer.py:1144 以 outbox 完成时刻代表发布，未验证（无独立发布时间列）。
+            if (
+                finished is not None
+                and published is not None
+                and requested <= finished <= row["fetched_at"] <= published <= as_of
+            ):
                 ref = dict(row)
-        members[row["code"]] = logic.Member(logic.layer_for(row["exchange"], row["board"]), ref)
+        members[row["code"]] = logic.Member(
+            logic.layer_for(row["exchange"], row["board"]), ref, row["listing_unverified"]
+        )
     return members
+
+
+def read_json(path: Path) -> object:
+    try:
+        if not path.is_symlink() and path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+    except (OSError, ValueError, ArithmeticError, RecursionError):
+        pass
+    return None
+
+
+def receipts(directory: Path | None) -> Iterator[dict[str, object]]:
+    if directory and not directory.is_symlink() and directory.is_dir():
+        for path in sorted(directory.glob("*.json")):
+            data = read_json(path)
+            if isinstance(data, dict):
+                yield data
 
 
 def first_receipt(
     directory: Path | None, licence: UUID, day: dt.date, as_of: dt.datetime
 ) -> logic.Receipt | None:
     first = None
-    if directory is None or not directory.is_dir():
-        return None
-    for path in sorted(directory.glob("*.json")):
-        if path.is_symlink() or not path.is_file():
-            continue
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
-            receipt = logic.parse_receipt(data, licence, day, as_of)
-        except (ValueError, ArithmeticError):
-            continue
+    for data in receipts(directory):
+        receipt = logic.parse_receipt(data, licence, day, as_of)
         if receipt and (
             first is None or (receipt.requested, receipt.fetched) < (first.requested, first.fetched)
         ):
             first = receipt
     return first
+
+
+def history_volumes(
+    directory: Path, licence: UUID, day: dt.date, as_of: dt.datetime
+) -> dict[str, Decimal]:
+    # ops.py:12–35 只记请求元数据，daily_bars_consumer.py:198–199 用 outbox 回执核授权。
+    # DESIGN.md:110；原始回执格式为后端暂定，未验证，待运维确认能否由旧采集留存。
+    first: dict[str, tuple[dt.datetime, Decimal]] = {}
+    for data in receipts(directory):
+        code, start, end = data.get("code"), data.get("start"), data.get("end")
+        if data.get("endpoint") != "api-247" or not isinstance(code, str):
+            continue
+        if not isinstance(start, str) or not isinstance(end, str):
+            continue
+        try:
+            st, et = dt.date.fromisoformat(start), dt.date.fromisoformat(end)
+        except ValueError:
+            continue
+        if start != st.isoformat() or end != et.isoformat() or not st <= day <= et:
+            continue
+        receipt = logic.visible_receipt(data, licence, day, as_of)
+        if receipt is None or (code in first and first[code][0] <= receipt.requested):
+            continue
+        rows = [r for r in receipt.rows if isinstance(r, dict) and r.get("t") == day.isoformat()]
+        if len(rows) != 1:
+            continue
+        row = rows[0]
+        aliases = (code, code[:6], code.replace(".", ""))
+        if any(
+            row[k] not in aliases
+            for k in ("code", "dm", "symbol", "secu_code", "security")
+            if k in row
+        ):
+            continue
+        if (v := logic.number(row.get("v"))) is not None and v >= 0:
+            first[code] = receipt.requested, v
+    return {code: volume for code, (_, volume) in first.items()}
+
+
+def card_matches(
+    directory: Path, card_id: str, licence: UUID, day: dt.date, floor: Decimal
+) -> bool:
+    # DESIGN.md:83、91 要求卡绑定许可、交易日和预登记阈值。
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", card_id):
+        return False
+    data = read_json(directory / f"{card_id}.json")
+    return (
+        isinstance(data, dict)
+        and data.get("card_id") == card_id
+        and data.get("licence_id") == str(licence)
+        and data.get("trade_date") == day.isoformat()
+        and (minimum := logic.number(data.get("min_ref_coverage"))) is not None
+        and 0 <= minimum <= floor
+    )
 
 
 @dataclass
@@ -144,9 +232,9 @@ class Report:
 def run(args: argparse.Namespace) -> Report:
     if args.mode == "fetch-once":
         return Report(20, "fetch_once_disabled")
-    # 执行卡登记表待编排者裁定（未验证）
-    if not (args.card_id or "").strip():
-        return Report(20, "card_missing")
+    directory = args.card_dir
+    if directory is None or directory.is_symlink() or not directory.is_dir():
+        return Report(20, "card_registry_missing")
     try:
         licence = UUID((args.licence_id or "").strip())
     except ValueError:
@@ -155,6 +243,10 @@ def run(args: argparse.Namespace) -> Report:
     min_cov = logic.number(args.min_ref_coverage)
     if min_cov is None or not logic.MIN_COVERAGE <= min_cov <= 1:
         return Report(20, "invalid_min_ref_coverage")
+    if not card_matches(directory, args.card_id or "", licence, day, min_cov):
+        return Report(20, "card_unmatched")
+    if args.command == "compare" and args.history_receipt_dir is None:
+        return Report(11, "history_evidence_missing")
     with read_only(engine_for(os.environ["DATABASE_URL"])) as conn:
         if not conn.scalar(
             text("SELECT is_open FROM market.trading_calendar WHERE date = :day"), {"day": day}
@@ -174,11 +266,13 @@ def run(args: argparse.Namespace) -> Report:
             )
         members = read_members(conn, day, licence, as_of)
     listed = Counter(member.layer for member in members.values())
-    missing = Counter(m.layer for m in members.values() if m.reference is None)
-    incomplete = Counter(m.layer for m in members.values() if m.ref_incomplete)
-    counts = {
-        k: (listed[k], listed[k] - missing[k] - incomplete[k], incomplete[k]) for k in logic.LAYERS
-    }
+    verified = [m for m in members.values() if not m.listing_unverified]
+    unknown = Counter(m.layer for m in members.values() if m.listing_unverified)
+    qualified = Counter(
+        m.layer for m in verified if m.reference is not None and not m.ref_incomplete
+    )
+    incomplete = Counter(m.layer for m in verified if m.ref_incomplete)
+    counts = {k: (listed[k], qualified[k], incomplete[k], unknown[k]) for k in logic.LAYERS}
     layers, total, status = logic.precheck(counts, min_cov, MIN_REF_TOTAL)
     report = Report(
         status,
@@ -195,7 +289,9 @@ def run(args: argparse.Namespace) -> Report:
     if receipt is None:
         report.exit_code, report.reason = 11, "receipt_missing"
         return report
-    compared, identities, report.exit_code = logic.compare(members, receipt, day)
+    compared, identities, report.exit_code = logic.compare(
+        members, receipt, day, history_volumes(args.history_receipt_dir, licence, day, as_of)
+    )
     report.reason = {0: "passed", 10: "mismatch", 11: "insufficient_evidence"}[report.exit_code]
     report.identities = dict(identities)
     report.comparison = compared
@@ -211,14 +307,14 @@ def markdown(report: Report) -> str:
         lines += [
             f"\n四层合格参照 {report.qualified_total} 只，北京市场 {report.bj_listed} 只，"
             f"板块异常 {report.board_anomaly} 只。",
-            "\n| 层 | 上市 | 合格参照 | 缺参照 | 参照不完整 | 覆盖率 | 判定 |",
-            "|---|---:|---:|---:|---:|---:|---|",
+            "\n| 层 | 上市 | 合格参照 | 缺参照 | 参照不完整 | 上市未核实 | 覆盖率 | 判定 |",
+            "|---|---:|---:|---:|---:|---:|---:|---|",
         ]
         for layer, c in report.layers.items():
             rate = f"{c.coverage:.2%}" if c.coverage is not None else "—"
             lines.append(
                 f"| {layer} | {c.listed} | {c.qualified} | {c.ref_missing} | {c.ref_incomplete} "
-                f"| {rate} | {c.status} |"
+                f"| {c.listing_unverified} | {rate} | {c.status} |"
             )
     if report.comparison:
         for layer, result in report.comparison.items():
@@ -294,7 +390,7 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _run_once(args: argparse.Namespace) -> Report:
-    card = re.sub(r"[^A-Za-z0-9_-]", "", args.card_id or "")
+    card = args.card_id if re.fullmatch(r"[A-Za-z0-9_-]+", args.card_id or "") else ""
     stamp = args.as_of.astimezone(dt.UTC).strftime("%Y%m%dT%H%M%S%fZ")
     directory = args.output_dir / f"{args.command}-{card}-{args.trade_date}-{stamp}"
     try:
@@ -328,12 +424,16 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--trade-date", type=dt.date.fromisoformat, required=True)
         command.add_argument("--licence-id")
         command.add_argument("--card-id")
+        command.add_argument(
+            "--card-dir", type=Path, default=os.getenv("AIA_MAIRUI_CARD_DIR") or None
+        )
         command.add_argument("--receipt-dir", type=Path)
         command.add_argument("--output-dir", type=Path, required=True)
         command.add_argument("--min-ref-coverage", default=logic.MIN_COVERAGE)
         command.add_argument("--as-of", type=_aware, default=dt.datetime.now(dt.UTC))
         command.set_defaults(mode=None)
         if name == "compare":
+            command.add_argument("--history-receipt-dir", type=Path)
             command.add_argument("--mode", choices=("offline", "fetch-once"), default="offline")
     args = parser.parse_args(argv)
     try:

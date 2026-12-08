@@ -19,7 +19,9 @@ from tests.backend.unit.test_mairui_close_compare import (
     STAMP,
     cli_args,
     envelope,
+    history_receipt,
     quote,
+    registered_card,
 )
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -81,6 +83,7 @@ def seed(conn: Connection) -> UUID:
             receipt_id=uuid4(),
             receipt_digest="fictional",
             status="done",
+            finished_at=STAMP,
         )
     )
     conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
@@ -93,6 +96,7 @@ def seed(conn: Connection) -> UUID:
                 type="stock",
                 name="虚构",
                 list_date=DAY,
+                updated_at=STAMP,
             )
         )
         # 仅为隔离库内的虚构参照行，无生产写入口或 BJ 放行含义。
@@ -147,11 +151,15 @@ def test_native_cli(
 ) -> None:
     receipts = tmp_path / "receipts"
     receipts.mkdir()
-    args = ["--card-id", "fixture", "--receipt-dir", str(receipts)]
+    card = registered_card(tmp_path / "cards")
+    histories = tmp_path / "history"
+    histories.mkdir()
+    args = ["--card-id", "fixture", "--card-dir", str(card.parent), "--receipt-dir", str(receipts)]
 
     def check(command: str, expected: int) -> dict[str, Any]:
         output = tmp_path_factory.mktemp("report")
-        assert cli.main([command, *cli_args(output), *args]) == expected
+        history = ["--history-receipt-dir", str(histories)] if command == "compare" else []
+        assert cli.main([command, *cli_args(output), *args, *history]) == expected
         (directory,) = output.iterdir()
         summary = capsys.readouterr().out
         assert len(summary.splitlines()) == 1
@@ -199,6 +207,13 @@ def test_native_cli(
     receipt.write_text(json.dumps(dict(envelope(list(rows)), requested_at=early, fetched_at=early)))
     assert check("compare", 11)["reason"] == "receipt_missing"
     receipt.write_text(json.dumps(envelope(list(rows))))
+    for code in CODES[1:]:
+        (histories / f"{code}.json").write_text(json.dumps(history_receipt(code)))
+    sh = check("compare", 11)["comparison"]["sh_main"]
+    assert sh["counts"] == {"history_evidence_missing": 1}
+    assert sh["fields"]["volume"]["compared"] == 0
+    assert sh["fields"]["close"]["compared"] == 1
+    (histories / "sh.json").write_text(json.dumps(history_receipt(CODES[0])))
     result = check("compare", 0)
     for layer in result["comparison"].values():
         assert layer["status"] == "通过"
@@ -236,10 +251,12 @@ def test_native_cli(
     late = check("precheck", 11)
     assert late["layers"]["sh_main"]["listed"] == 0
     assert late["qualified_total"] == 0
+    registered_card(card.parent, trade_date=str(DAY - dt.timedelta(days=1)))
     args.extend(["--trade-date", str(DAY - dt.timedelta(days=1))])
     with database.begin() as conn:
         conn.execute(insert(trading_calendar).values(date=DAY - dt.timedelta(days=1), is_open=True))
     assert check("precheck", 11)["reason"] == "log_history_insufficient"
+    registered_card(card.parent)
     args.extend(["--trade-date", str(DAY), "--as-of", STAMP.isoformat()])
     with database.begin() as conn:
         conn.execute(update(outbox).where(outbox.c.id == intent).values(source_licence_id=uuid4()))
@@ -266,10 +283,12 @@ def test_first_request_proof_and_reference_content(database: Engine, tmp_path: P
         log(conn, intent, CODES[3])
         conn.execute(update(daily_bars).where(daily_bars.c.code == CODES[3]).values(close=None))
 
+    card = registered_card(tmp_path / "cards")
+
     def precheck(as_of: dt.datetime) -> dict[str, Any]:
         directory = tmp_path / as_of.date().isoformat()
         args = ["precheck", *cli_args(directory, as_of), "--card-id", "fixture"]
-        assert cli.main(args) == 11
+        assert cli.main([*args, "--card-dir", str(card.parent)]) == 11
         return cast(dict[str, Any], json.loads(next(directory.glob("*/precheck.json")).read_text()))
 
     result = precheck(midnight)["layers"]
@@ -289,3 +308,60 @@ def test_first_request_proof_and_reference_content(database: Engine, tmp_path: P
     assert report["layers"]["chinext"]["listed"] == 1
     assert report["layers"]["sh_main"]["listed"] == 0
     assert report["layers"]["star"]["qualified"] == 1
+
+
+def test_listing_and_publication_as_of(database: Engine, tmp_path: Path) -> None:
+    future = STAMP + dt.timedelta(days=2)
+    card = registered_card(tmp_path / "cards")
+    args = ["--card-id", "fixture", "--card-dir", str(card.parent)]
+
+    def precheck(name: str, as_of: dt.datetime = STAMP) -> dict[str, Any]:
+        output = tmp_path / name
+        assert cli.main(["precheck", *cli_args(output, as_of), *args]) == 11
+        assert "上市未核实" in next(output.glob("*/precheck.md")).read_text()
+        return cast(
+            dict[str, Any], json.loads(next(output.glob("*/precheck.json")).read_text())["layers"]
+        )
+
+    with database.begin() as conn:
+        intent = seed(conn)
+        for code in CODES:
+            log(conn, intent, code)
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODES[0])
+            .values(listing_status="delisted", delist_date=DAY, updated_at=future)
+        )
+        conn.execute(update(securities).where(securities.c.code == CODES[1]).values(list_date=None))
+        conn.execute(
+            insert(security_listing_status_history).values(
+                code=CODES[1],
+                valid_from=DAY,
+                listing_status="listed",
+                recorded_at=STAMP,
+                reason="exchange_list",
+            )
+        )
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == CODES[2])
+            .values(listing_status="delisted", list_date=None)
+        )
+    layers = precheck("roster")
+    assert [r["listed"] for r in layers.values()] == [1, 1, 1, 1]
+    assert [r["listing_unverified"] for r in layers.values()] == [1, 0, 1, 0]
+    assert [r["qualified"] for r in layers.values()] == [0, 1, 0, 1]
+    assert precheck("later", future)["sh_main"]["listed"] == 0
+
+    for name, finished, status in (
+        ("late", future, "done"),
+        ("null", None, "done"),
+        ("failed", STAMP, "failed"),
+    ):
+        with database.begin() as conn:
+            conn.execute(
+                update(outbox)
+                .where(outbox.c.id == intent)
+                .values(finished_at=finished, status=status)
+            )
+        assert precheck(name)["star"]["ref_missing"] == 1

@@ -35,7 +35,7 @@ CODES = ("999991.SH", "999992.SZ", "999993.SZ", "999994.SH", "999995.BJ")
 )
 def test_precheck(counts: list[tuple[int, int]], total: int, expected: int) -> None:
     layers, qualified, status = logic.precheck(
-        {k: (n, q, 0) for k, (n, q) in zip(logic.LAYERS, counts, strict=True)},
+        {k: (n, q, 0, 0) for k, (n, q) in zip(logic.LAYERS, counts, strict=True)},
         logic.MIN_COVERAGE,
         total,
     )
@@ -46,6 +46,7 @@ def test_precheck(counts: list[tuple[int, int]], total: int, expected: int) -> N
         assert layer.status == ("达标" if n and Decimal(q) / n >= Decimal("0.95") else "参照不足")
 
 
+HISTORY = dict.fromkeys(CODES, Decimal("1.01"))
 KEY = f"transport:{UUID(int=3)}:{CODES[0]}:{DAY}:{DAY}:attempt"
 
 
@@ -158,7 +159,7 @@ def test_field_thresholds(field: str, value: str, expected: int, bucket: str) ->
     rows = [quote(code) for code in CODES]
     rows[0][field] = value
     receipt = logic.Receipt(STAMP, STAMP, list(reversed(rows)))
-    results, _, status = logic.compare(members(), receipt, DAY)
+    results, _, status = logic.compare(members(), receipt, DAY, HISTORY)
     assert status == expected
     sh = results["sh_main"]
     assert sh.amount_delta == {bucket: 1}
@@ -181,7 +182,9 @@ def test_field_thresholds(field: str, value: str, expected: int, bucket: str) ->
 def test_row_time(layer: int, t: str, ok: bool) -> None:
     rows = [quote(code) for code in CODES]
     rows[layer]["t"] = f"{DAY} {t}"
-    results, _, status = logic.compare(members(), logic.Receipt(STAMP, STAMP, list(rows)), DAY)
+    results, _, status = logic.compare(
+        members(), logic.Receipt(STAMP, STAMP, list(rows)), DAY, HISTORY
+    )
     assert results[logic.LAYERS[layer]].counts["invalid_time"] == int(not ok)
     assert (status == 0) == ok
 
@@ -195,7 +198,7 @@ def test_duplicate_priority_and_exclusions() -> None:
     rows[2].update(v=0, cje=0)
     universe[CODES[3]].reference = None
     receipt = logic.Receipt(STAMP, STAMP, list(rows))
-    layers, _, status = logic.compare(universe, receipt, DAY)
+    layers, _, status = logic.compare(universe, receipt, DAY, HISTORY)
     assert layers["sh_main"].exit_code() == 10
     assert layers["sz_main"].counts == {"duplicate": 1}
     assert layers["chinext"].counts == {"suspended": 1}
@@ -203,7 +206,7 @@ def test_duplicate_priority_and_exclusions() -> None:
     assert layers["chinext"].fields["close"].compared == 0
     assert status == 11
     universe[CODES[2]] = members()[CODES[2]]
-    assert logic.compare(universe, receipt, DAY)[0]["chinext"].counts == {"zero_volume": 1}
+    assert logic.compare(universe, receipt, DAY, HISTORY)[0]["chinext"].counts == {"zero_volume": 1}
 
 
 def test_fetch_disabled_before_any_connection(
@@ -225,6 +228,29 @@ def test_fetch_disabled_before_any_connection(
     )
 
 
+def registered_card(directory: Path, **changes: object) -> Path:
+    directory.mkdir(exist_ok=True)
+    data = {
+        "card_id": "fixture",
+        "licence_id": str(LICENCE),
+        "trade_date": str(DAY),
+        "min_ref_coverage": 0.95,
+    } | changes
+    card = directory / "fixture.json"
+    card.write_text(json.dumps(data))
+    return card
+
+
+def history_receipt(code: str, volume: object = "1.01") -> dict[str, object]:
+    return dict(
+        envelope([{"t": str(DAY), "v": volume}]),
+        endpoint="api-247",
+        code=code,
+        start=str(DAY),
+        end=str(DAY),
+    )
+
+
 def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
     return [
         "--trade-date",
@@ -241,8 +267,8 @@ def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
 @pytest.mark.parametrize(
     ("extra", "reason"),
     [
-        ([], "card_missing"),
-        (["--card-id", "  "], "card_missing"),
+        ([], "card_unmatched"),
+        (["--card-id", "../fixture"], "card_unmatched"),
         (["--card-id", "fixture", "--licence-id", ""], "licence_missing_or_invalid"),
         (
             ["--card-id", "fixture", "--min-ref-coverage", "0.94999"],
@@ -255,7 +281,8 @@ def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
     ],
 )
 def test_guards(tmp_path: Path, extra: list[str], reason: str) -> None:
-    assert cli.main(["precheck", *cli_args(tmp_path), *extra]) == 20
+    card = registered_card(tmp_path / "cards")
+    assert cli.main(["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), *extra]) == 20
     assert json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["reason"] == reason
 
 
@@ -300,7 +327,7 @@ def test_exclusions_with_comparable_peer(case: str, expected: str) -> None:
         rows[-1]["v"] = True
     elif case == "zero":
         rows[-1]["v"] = 0
-    layers, _, status = logic.compare(roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY)
+    layers, _, status = logic.compare(roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY, HISTORY)
     assert status == 0
     assert layers["sh_main"].counts == {expected: 1}
     assert all(f.compared == 1 for f in layers["sh_main"].fields.values())
@@ -328,10 +355,11 @@ def test_database_error_is_redacted(
 
     monkeypatch.setenv("DATABASE_URL", "fixture")
     monkeypatch.setattr(cli, "engine_for", unavailable)
-    args = ["precheck", *cli_args(tmp_path), "--card-id", "../fi/x:t_1-"]
+    card = registered_card(tmp_path / "cards")
+    args = ["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
     assert cli.main(args) == 30
     assert "9999" not in capsys.readouterr().out
-    folder = tmp_path / "precheck-fixt_1--2026-12-08-20261208T091000000000Z"
+    folder = tmp_path / "precheck-fixture-2026-12-08-20261208T091000000000Z"
     first = {p.name: p.read_bytes() for p in folder.iterdir()}
     assert first.keys() == {"precheck.md", "precheck.json"}
     assert all(b"9999" not in content for content in first.values())
@@ -347,6 +375,7 @@ def test_partial_report_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
             raise OSError
         source.rename(target)
 
+    monkeypatch.delenv("AIA_MAIRUI_CARD_DIR", raising=False)
     args = ["precheck", *cli_args(tmp_path)]
     with monkeypatch.context() as scoped:
         scoped.setattr(os, "replace", fail_summary)
@@ -354,7 +383,8 @@ def test_partial_report_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert not list(tmp_path.iterdir())
     assert cli.main(args) == 20
     assert (
-        json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["reason"] == "card_missing"
+        json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["reason"]
+        == "card_registry_missing"
     )
 
 
@@ -366,10 +396,129 @@ def test_identity_conflict_cannot_be_hidden_by_an_extra_matching_row() -> None:
     roster[CODES[2]].reference = {"is_suspended": True, "volume": 0}
     rows[2]["v"] = 0  # cje remains positive
     compared, identities, status = logic.compare(
-        roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY
+        roster, logic.Receipt(STAMP, STAMP, list(rows)), DAY, HISTORY
     )
     assert compared["chinext"].counts == {"pending": 1}
     assert identities["conflicting_identity"] == 1
     assert compared["sh_main"].counts["identity_conflict"] == 1
     assert compared["sz_main"].counts["identity_conflict"] == 1
     assert status == 11
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "absent",
+        "id",
+        "licence",
+        "date",
+        "floor",
+        "incomplete",
+        "symlink",
+        "directory",
+        "malformed",
+    ],
+)
+def test_registry_guards(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    card = registered_card(tmp_path / "registry")
+    monkeypatch.delenv("AIA_MAIRUI_CARD_DIR", raising=False)
+    if case != "missing":
+        monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
+    changes: dict[str, dict[str, object]] = {
+        "id": {"card_id": "different"},
+        "licence": {"licence_id": str(UUID(int=2))},
+        "date": {"trade_date": "2026-12-07"},
+        "floor": {"min_ref_coverage": 0.96},
+    }
+    if case in changes:
+        registered_card(card.parent, **changes[case])
+    elif case == "incomplete":
+        card.write_text("{}")
+    elif case == "malformed":
+        card.write_text("{")
+    elif case in {"symlink", "absent", "directory"}:
+        other = card.rename(card.with_suffix(".other"))
+        if case == "symlink":
+            card.symlink_to(other)
+        elif case == "directory":
+            card.mkdir()
+    assert cli.main(["precheck", *cli_args(tmp_path), "--card-id", "fixture"]) == 20
+    report = next(tmp_path.glob("*/precheck.json")).read_text()
+    assert json.loads(report)["reason"] == (
+        "card_registry_missing" if case == "missing" else "card_unmatched"
+    )
+    assert str(LICENCE) not in report
+
+
+def test_compare_requires_history_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card = registered_card(tmp_path / "registry")
+    monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
+    assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
+    assert (
+        json.loads(next(tmp_path.glob("*/compare.json")).read_text())["reason"]
+        == "history_evidence_missing"
+    )
+
+
+def test_history_selection(tmp_path: Path) -> None:
+    later = STAMP + dt.timedelta(minutes=1)
+    first = history_receipt(CODES[0])
+    for name, record in {
+        "z": history_receipt(CODES[0], 9),
+        "b": dict(first, fetched_at=later.isoformat()),
+        "a": dict(
+            history_receipt(CODES[0], 8),
+            requested_at=later.isoformat(),
+            fetched_at=later.isoformat(),
+        ),
+        "early": dict(
+            first, code=CODES[1], requested_at=(STAMP - dt.timedelta(seconds=1)).isoformat()
+        ),
+        "late": dict(
+            first, code=CODES[1], fetched_at=(later + dt.timedelta(seconds=1)).isoformat()
+        ),
+        "licence": dict(first, code=CODES[1], licence_id=str(UUID(int=2))),
+        "endpoint": dict(first, code=CODES[1], endpoint="api-245"),
+        "range": dict(first, code=CODES[1], start="2026-12-09"),
+        "date": dict(first, code=CODES[1], rows=[{"t": "2026-12-07", "v": 1}]),
+        "duplicate": dict(first, code=CODES[1], rows=[{"t": str(DAY), "v": 1}] * 2),
+        "bad": history_receipt(CODES[1], True),
+        "conflict": dict(first, code=CODES[1], rows=[{"t": str(DAY), "v": 1, "dm": CODES[0]}]),
+    }.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(record))
+    (tmp_path / "corrupt.json").write_bytes(b"\xff")
+    target = tmp_path / "ignored"
+    target.write_text(json.dumps(history_receipt(CODES[2])))
+    (tmp_path / "link.json").symlink_to(target)
+    assert cli.history_volumes(tmp_path, LICENCE, DAY, later) == {CODES[0]: Decimal("1.01")}
+
+
+def test_three_way_volume_and_missing_priority() -> None:
+    roster = members()
+    receipt = logic.Receipt(STAMP, STAMP, [quote(code) for code in CODES])
+    # Both raw lots agree, but the stored share count differs.
+    ref = roster[CODES[0]].reference
+    assert ref is not None
+    roster[CODES[0]].reference = dict(ref, volume=102)
+    layers, _, status = logic.compare(roster, receipt, DAY, HISTORY)
+    assert status == 10
+    assert layers["sh_main"].fields["volume"].matched == 0
+
+    history = dict(HISTORY)
+    history[CODES[0]] = Decimal("1.01000000000000000000000000000001")
+    roster = members()
+    layers, _, status = logic.compare(roster, receipt, DAY, history)
+    assert status == 10
+    assert layers["sh_main"].fields["volume"].matched == 0
+    peer = "999995.SH"
+    roster[peer] = logic.Member("sh_main", roster.pop(CODES[-1]).reference)
+    layers, _, status = logic.compare(roster, receipt, DAY, history)
+    assert status == 11
+    sh = layers["sh_main"]
+    assert sh.exit_code() == 11
+    assert sh.counts["history_evidence_missing"] == 1
+    assert sh.fields["volume"].compared == 1
+    assert sh.fields["close"].compared == 2
