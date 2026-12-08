@@ -335,3 +335,6 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 
 ## 14:05 MST｜ai.2 不闲置
 - TB-33：把 TB-31 的 P2/I2-I5 补成可跑：按 TB-02 做法用测试账号走正常登录接口取会话（口令从本机现有配置读入变量、不打印、不进模型上下文、不读 Cookie、不用 boliu），在现役 8080 先跑出同步前基线。交付 cli/TB-31 追加提交与 done/TB-33-LOGIN-ITEMS.result.md；kimi 单交付后切去复核。
+
+## 14:40 PW-TMUX-SEND-KIMI-COMPLETION-1208 裁定
+- 回执 done/PW-TMUX-SEND-KIMI-COMPLETION-1208.result.md 含禁用账号用户名：该回执不入 Git；任何入 Git 的材料（脚本、测试、报告）先脱敏（用散列或「禁用账号A」），这几处及全文同口径处一并改；ai.2 复核时把「无用户名明文」加为一项。
