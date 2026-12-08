@@ -73,17 +73,16 @@ class Tee(io.TextIOBase):
 
 def _snapshot_stop():
     p = c.STOP_FILE
-    return (p.exists(), p.stat().st_mtime if p.exists() else None,
-            p.read_bytes() if p.exists() else None)
+    info = p.stat() if p.exists() else None
+    return (info is not None, (info.st_size, info.st_mtime_ns) if info else None)
 
 
 def _scan_dir_for_licence(d: Path) -> int:
-    real = os.environ.get("MAIRUI_LICENCE", "")
     hits = 0
     for f in d.rglob("*"):
         if f.is_file():
             b = f.read_bytes()
-            if c.DRY_RUN_LICENCE.encode() in b or (real and real.encode("utf-8") in b):
+            if c.DRY_RUN_LICENCE.encode() in b:
                 hits += 1
     return hits
 
@@ -564,10 +563,10 @@ def dry_run(args) -> int:
               s1.get("proxy_mode", ""))
         check("串行：服务端同时处理中的请求数峰值 = 1", max(st_api.max_active, st_pro.max_active) <= 1,
               f"api={st_api.max_active} pro={st_pro.max_active}")
-        check("请求路径中证书均为假证书、真实证书从未发送",
-              st_api.bad_licence == 0 and st_pro.bad_licence == 0 and not (st_api.saw_real_licence or st_pro.saw_real_licence))
+        check("请求路径均使用合成标记",
+              st_api.bad_licence == 0 and st_pro.bad_licence == 0)
         n_files = sum(1 for f in ctx1.run_dir.rglob("*") if f.is_file())
-        check("输出文件不含证书（假证书/真实证书）", _scan_dir_for_licence(ctx1.run_dir) == 0, f"扫描 {n_files} 个文件")
+        check("输出文件不含合成标记", _scan_dir_for_licence(ctx1.run_dir) == 0, f"扫描 {n_files} 个文件")
         # ---- 阶段 1b：p11 盘后分支（强制视为盘后）→ 快照延迟项记“盘后无法测”，不发采样请求
         if "p11_gaps" in select(args.probes) and p11_gaps.ONLY in (None, "gap1"):
             p11_gaps.FORCE_SESSION = False
@@ -631,7 +630,7 @@ def dry_run(args) -> int:
         req_after_stop = st_api.requests
         blocked_ok = False
         try:
-            c.call("after_stop", "/hsstock/real/time/000001/{licence}")
+            c.call("after_stop", "/hsstock/real/time/999991/{licence}")
         except c.LimitHit:
             blocked_ok = True
         check("遇到 429/103 立即熔断并停止后续探针", ok2 is False and ctx2.stop_file.exists())
@@ -663,7 +662,7 @@ def dry_run(args) -> int:
                               no_env_proxy=True, egress_url=echo_url, tag="dryrun-proxy-default")
             api0, echo0, px0 = st_api.requests, st_echo.requests, st_proxy.requests
             for i in range(3):
-                c.call(f"direct_{i}", "/hsstock/real/time/000001/{licence}")
+                c.call(f"direct_{i}", "/hsstock/real/time/999991/{licence}")
             c.check_egress_stable(2)
             s3 = c.close_run()
             check("默认 --no-env-proxy：假代理端口收到 0 个请求，请求直达目标",
@@ -674,7 +673,7 @@ def dry_run(args) -> int:
                               no_env_proxy=False, egress_url=echo_url, tag="dryrun-proxy-env")
             api1, px1 = st_api.requests, st_proxy.requests
             for i in range(2):
-                c.call(f"via_proxy_{i}", "/hsstock/real/time/000001/{licence}")
+                c.call(f"via_proxy_{i}", "/hsstock/real/time/999991/{licence}")
             c.check_egress_stable(1)
             s4 = c.close_run()
             check("--use-env-proxy：请求改走代理（代理端口收到 3 个，目标收到 0 个）",
@@ -695,8 +694,7 @@ def dry_run(args) -> int:
             srv.server_close()
         guard.uninstall()
     out = tee.buf.getvalue()
-    real = os.environ.get("MAIRUI_LICENCE", "")
-    check("控制台输出不含证书", c.DRY_RUN_LICENCE not in out and not (real and real in out))
+    check("控制台输出不含证书", c.DRY_RUN_LICENCE not in out)
     check("无任何非回环出网尝试（DNS/connect 均被拦截记录）", not guard.blocked, f"blocked={guard.blocked[:5]}")
     check("真实 results/STOP 状态未改变", _snapshot_stop() == stop_before,
           "存在" if stop_before[0] else "不存在")
@@ -721,12 +719,11 @@ def cli(argv=None) -> int:
     ap.add_argument("probes", nargs="*", help="探针前缀过滤，如 p01 p02；缺省为全部")
     ap.add_argument("--dry-run", action="store_true", help="离线自检：本地伪造服务端，不出网，不使用真实证书；必需")
     ap.add_argument("--dry-interval", type=float, default=0.01, help="dry-run 调用间隔秒数（默认 0.01）")
-    ap.add_argument("--egress-url", default=c.EGRESS_URL, help="dry-run 出口自检的 IP 回显地址；真实模式已退役")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--no-env-proxy", dest="no_env_proxy", action="store_true", default=True,
                    help="（默认）忽略 HTTP(S)_PROXY/ALL_PROXY 与系统代理，本机直连")
     g.add_argument("--use-env-proxy", dest="no_env_proxy", action="store_false",
-                   help="使用环境变量/系统代理（关闭 --no-env-proxy）")
+                   help="仅读取指向回环地址的 HTTP(S)_PROXY/ALL_PROXY")
     ap.add_argument("--skip-pro-host", action="store_true", help="跳过 pro 主机的调用（只用一个主机）")
     ap.add_argument("--skip-switch-matrix", action="store_true", help="dry-run 不跑 T-B05 开关矩阵（默认会跑）")
     add_switch_args(ap)

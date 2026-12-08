@@ -22,8 +22,6 @@ from urllib.parse import urlencode, urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
-REAL_BASE = "https://api.mairuiapi.com"
-REAL_PRO_BASE = "https://pro.mairuiapi.com"
 HERE = Path(__file__).resolve().parent
 RESULTS_ROOT = HERE / "results"
 SAMPLES_ROOT = HERE / "samples"
@@ -100,18 +98,41 @@ _ctx: Optional[RunCtx] = None
 PROXY_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
-def make_session(no_env_proxy: bool = True) -> requests.Session:
-    """no_env_proxy=True（默认）：trust_env=False 且 proxies 显式为空 → 不读 HTTP(S)_PROXY/ALL_PROXY（含小写）、
-    不读 Windows 注册表系统代理、不读 .netrc、不读 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE（改用 certifi 自带 CA）。"""
-    s = requests.Session()
+def _loopback_url(url: str | None) -> str:
+    """限定 HTTP(S) 回环 authority，拒绝用户信息、畸形端口及解析器歧义。"""
+    refused = "dry-run 只允许本机回环地址"
+    if not url or "\\" in url or any(ch.isspace() for ch in url):
+        raise LimitHit(refused)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise LimitHit(refused) from None
+    authority = r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?"
+    if parts.scheme not in {"http", "https"} or not re.fullmatch(authority, parts.netloc, re.ASCII | re.I) or port == 0:
+        raise LimitHit(refused)
+    # 使用数字回环地址，localhost 也不依赖系统名称解析配置。
+    netloc = parts.netloc.lower().replace("localhost", "127.0.0.1")
+    return parts._replace(netloc=netloc).geturl()
+
+
+def _local_proxies(no_env_proxy: bool) -> dict[str, str]:
     if no_env_proxy:
-        s.trust_env = False
-        s.proxies.clear()
-    else:
-        s.trust_env = True
+        return {}
+    proxies = {}
+    for name in PROXY_ENV_NAMES:
+        value = os.environ.get(name)
+        if value:
+            proxies[name.lower().removesuffix("_proxy")] = _loopback_url(value)
+    return proxies
+
+
+def make_session(proxies: dict[str, str] | None = None) -> requests.Session:
+    s = requests.Session()
+    s.trust_env = False
+    s.proxies = {name: _loopback_url(url) for name, url in (proxies or {}).items()}
     s.headers["User-Agent"] = "ashare-invest-assistant-probe/0.2"
     s.headers["Connection"] = "keep-alive"
-    # 每个主机最多 1 条连接；pool_connections=2 以同时容纳 api 与 pro 两个主机，避免池被逐出导致重连
     # pool_connections=3：api、pro、IP 回显三个主机各一个池
     adapter = HTTPAdapter(pool_connections=3, pool_maxsize=1, pool_block=True, max_retries=0)
     s.mount("https://", adapter)
@@ -136,31 +157,26 @@ def init_run(*, dry_run: bool = False, base: str | None = None, pro_base: str | 
              min_interval: float | None = None, skip_pro_host: bool = False, tag: str = "",
              no_env_proxy: bool = True, egress_url: str | None = None) -> RunCtx:
     global _ctx
+    _ctx = None
     if not dry_run:
         raise SystemExit("真实探针已退役；仅允许 --dry-run，生产请求必须走 app.ingest 单出口")
-    # dry-run 输出隔离在 results/dryrun/ 下，不触碰真实 STOP，也不计入冷却判断
-    run_id, run_dir = _new_run_dir(DRYRUN_ROOT if dry_run else RESULTS_ROOT, tag or ("dryrun" if dry_run else ""))
+    try:
+        base, pro_base, egress_url = map(_loopback_url, (base, pro_base, egress_url))
+        proxies = _local_proxies(no_env_proxy)
+    except LimitHit as exc:
+        raise SystemExit(str(exc)) from None
     if min_interval is None:
         min_interval = float(os.environ.get("PROBE_MIN_INTERVAL", "0.25"))
+    run_id, run_dir = _new_run_dir(DRYRUN_ROOT, tag or "dryrun")
     _ctx = RunCtx(
-        dry_run=dry_run,
-        base=(base or REAL_BASE).rstrip("/"),
-        pro_base=(pro_base or REAL_PRO_BASE).rstrip("/"),
-        run_id=run_id, run_dir=run_dir,
-        samples_dir=(run_dir / "samples") if dry_run else (SAMPLES_ROOT / run_id),
-        stop_file=(run_dir / "STOP") if dry_run else STOP_FILE,
-        call_log=run_dir / "calls.jsonl",
-        min_interval=min_interval, skip_pro_host=skip_pro_host,
-        no_env_proxy=no_env_proxy,
-        proxy_mode=proxy_mode_desc(no_env_proxy),
-        egress_url=egress_url or EGRESS_URL,
-        session=make_session(no_env_proxy=no_env_proxy),
+        dry_run=True, base=base.rstrip("/"), pro_base=pro_base.rstrip("/"),
+        run_id=run_id, run_dir=run_dir, samples_dir=run_dir / "samples",
+        stop_file=run_dir / "STOP", call_log=run_dir / "calls.jsonl",
+        min_interval=min_interval, skip_pro_host=skip_pro_host, no_env_proxy=no_env_proxy,
+        proxy_mode="显式回环代理" if proxies else "回环直连",
+        egress_url=egress_url, session=make_session(proxies),
     )
     print(f"代理模式：{_ctx.proxy_mode}")
-    if dry_run:
-        for b in (_ctx.base, _ctx.pro_base):
-            if urlsplit(b).hostname not in ("127.0.0.1", "localhost", "::1"):
-                raise SystemExit("dry-run 只允许本机回环地址")
     return _ctx
 
 
@@ -183,30 +199,13 @@ def close_run() -> dict:
 
 
 # --------------------------------------------------------------------------- 证书与脱敏
-def _licence() -> str:
-    c = ctx()
-    if c.dry_run:
-        return DRY_RUN_LICENCE
-    lic = os.environ.get("MAIRUI_LICENCE", "")
-    if not lic:
-        raise SystemExit("MAIRUI_LICENCE 未设置")
-    return lic
-
-
 def redact(text: Any) -> Any:
-    if not isinstance(text, str):
-        return text
-    for lic in (os.environ.get("MAIRUI_LICENCE", ""), DRY_RUN_LICENCE):
-        if lic:
-            text = text.replace(lic, "***")
-    return text
+    return text.replace(DRY_RUN_LICENCE, "***") if isinstance(text, str) else text
 
 
 def _safe_json(obj: Any) -> str:
     out = json.dumps(obj, ensure_ascii=False, indent=1, default=str)
-    lic = os.environ.get("MAIRUI_LICENCE", "")
-    if (lic and lic in out) or DRY_RUN_LICENCE in out:
-        raise AssertionError("输出含证书，拒绝写入")
+    assert_no_licence(out)
     return out
 
 
@@ -267,7 +266,7 @@ def is_error_payload(data: Any) -> bool:
 def build_url(path_tpl: str, pro: bool = False, **params) -> str:
     """path_tpl 中用 {licence} 占位，例如 '/hsstock/real/time/000001/{licence}'。"""
     c = ctx()
-    url = (c.pro_base if pro else c.base) + path_tpl.replace("{licence}", _licence())
+    url = (c.pro_base if pro else c.base) + path_tpl.replace("{licence}", DRY_RUN_LICENCE)
     if params:
         url += ("&" if "?" in url else "?") + urlencode(params)
     return url
@@ -280,6 +279,15 @@ def is_limit_response(status: Optional[int], text: str, data: Any) -> bool:
     code_hit = isinstance(data, dict) and str(data.get("code", "")) in ("101", "103")
     return (status == 429 or (status == 503 and not data_err_503) or code_hit
             or body.startswith("103") or body.startswith("101") or "最多允许2个不同IP" in body)
+
+
+def _send(c: RunCtx, method: str, url: str, **kwargs):
+    target = _loopback_url(url)
+    session = c.session
+    if session is None or session.trust_env:
+        raise LimitHit("dry-run 禁止继承系统代理")
+    proxies = {name: _loopback_url(value) for name, value in session.proxies.items()}
+    return session.request(method, target, proxies=proxies, allow_redirects=False, timeout=TIMEOUT, **kwargs)
 
 
 def call(name: str, path_tpl: str, *, pro: bool = False, method: str = "GET", json_body: Any = None,
@@ -304,8 +312,8 @@ def call(name: str, path_tpl: str, *, pro: bool = False, method: str = "GET", js
     t0 = time.monotonic()
     status, text, err, hdr, redirected = None, "", None, {}, False
     try:
-        r = c.session.request(method, url, json=json_body, timeout=TIMEOUT, allow_redirects=True)
-        status, text, redirected = r.status_code, r.text, bool(r.history)
+        r = _send(c, method, url, json=json_body)
+        status, text, redirected = r.status_code, r.text, r.is_redirect
         hdr = {k: v for k, v in r.headers.items() if k.lower() in (
             "content-type", "x-ratelimit-limit", "x-ratelimit-remaining", "retry-after", "date", "last-modified",
             "x-cache", "server", "age", "connection", "keep-alive")}
@@ -333,16 +341,14 @@ def call(name: str, path_tpl: str, *, pro: bool = False, method: str = "GET", js
              "conn": {h: v.get("num_connections") for h, v in conns.items()},
              "err_snippet": None if resp.ok else (text[:300] or err)}
     line = json.dumps(entry, ensure_ascii=False)
-    lic = os.environ.get("MAIRUI_LICENCE", "")
-    if (lic and lic in line) or DRY_RUN_LICENCE in line:  # 显式检查：python -O 下也生效（S101）
-        raise AssertionError("调用日志含证书，拒绝写盘")
+    assert_no_licence(line)
     c.call_log.parent.mkdir(parents=True, exist_ok=True)
     with c.call_log.open("a", encoding="utf-8", newline="\n") as f:  # 追加，不覆盖
         f.write(line + "\n")
     print(f"[{status}] {ms:7.1f}ms {resp.nbytes:>9}B {name} {red}"
           + ("" if resp.ok else f"  !! {(text[:160] or err)!r}"))
     if redirected:
-        print("   注意：发生重定向，可能新建了到另一主机的连接")
+        print("   注意：服务器返回重定向，已拒绝跟随")
     if is_limit_response(status, text, data):
         msg = f"{now_iso()} {name} status={status} body={text[:200]}"
         if not c.stop_file.exists():
@@ -363,8 +369,7 @@ def reuse(key: str) -> Optional[tuple]:
 
 
 def assert_no_licence(text: str) -> None:
-    lic = os.environ.get("MAIRUI_LICENCE", "")
-    if (lic and lic in text) or DRY_RUN_LICENCE in text:
+    if DRY_RUN_LICENCE in text:
         raise AssertionError("输出含证书，拒绝写入")
 
 
@@ -413,15 +418,7 @@ def cooldown_if_needed(seconds: int = COOLDOWN_SECONDS) -> float:
     return 0.0
 
 
-EGRESS_URL = "https://myip.ipip.net"   # 国内 IP 回显，返回如“当前 IP：1.2.3.4  来自于：中国 … 电信”
 _IP_RE = re.compile(r"[0-9A-Fa-f:.]{7,45}")
-
-
-def proxy_mode_desc(no_env_proxy: bool) -> str:
-    if no_env_proxy:
-        return "direct：忽略环境变量与系统代理（trust_env=False, proxies={}），从本机直连"
-    present = [n for n in PROXY_ENV_NAMES if os.environ.get(n)]
-    return "env：使用环境变量/系统代理（trust_env=True）" + (f"，检测到 {present}" if present else "，未检测到代理环境变量")
 
 
 def parse_ip(text: str) -> Optional[str]:
@@ -445,7 +442,7 @@ def check_egress_stable(rounds: int = 3) -> tuple:
     for i in range(rounds):
         ip = None
         try:
-            r = c.session.get(c.egress_url, timeout=TIMEOUT, headers={"Connection": "close"})
+            r = _send(c, "GET", c.egress_url, headers={"Connection": "close"})
             ip = parse_ip(r.text) if r.status_code == 200 else None
             print(f"出口自检 {i + 1}/{rounds}：status={r.status_code} ip={ip}")
         except requests.RequestException as e:

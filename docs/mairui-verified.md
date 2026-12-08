@@ -1,11 +1,11 @@
 # T-R12 / T-R12a / T-R12b 实测材料（后端）——`docs/mairui-verified.md` 模板
 
 后端 · 2026-11-01 MST。依据：plan 2.12.1 与 T-B05 行（6efedef、de86b99、1c62952），`T-R12-rulings.md`（含 T-R12a、T-R12b 节），feature_spec v1.1.2 §7A、§11（V5b–V5h）。
-**本文件是模板**：T-B05 窗口里跑 `py -3 run_all.py p13`（28 次）之后，把 `p13_analysis.json` 的结果填进每节的“实测”栏，由架构师提交为 `docs/mairui-verified.md`。本次只写了探针和 dry-run，**没有调用麦蕊**，下文“实测”栏都是待填。“已知”栏只引用 run-20261101-190106（T003 已有结果，0 次新调用）。
+**历史实测模板。** 原 T-B05 命令 `py -3 run_all.py p13` 已退役。回环自检使用 `py -3 run_all.py --dry-run p13`，结果仅用于离线复验。本文“实测”栏仍待填，“已知”栏引用 run-20261101-190106（T003 既有结果，0 次新调用）。
 
 - 探针：`src/backend/probes/p13_fin_pit.py`（调用与原始响应保存）、`p13_analyze.py`（纯离线分析，可重算）；只点名运行。
 - 离线重算：`python3 p13_analyze.py results/run-<…> --stdout`；自检：`env -u MAIRUI_LICENCE python3 selfchecks/tr12_fin.py results/run-<…>`。
-- 调用次数与运行方式见 `T-B05-recheck.md` §8。
+- 原窗口的调用次数与历史操作记录见 `T-B05-recheck.md` §8。
 
 **L-01 切换硬条件（S1，T-R12b 第 4、6 条）**：⑦（V5g）、⑧（V5d）、⑨（V5h）必须都有结论才能关闭；①②⑤ 对应的 V5c、V5b、V5e 也在 S1 关闭项里。下文这三节都标了 **[S1]**。
 

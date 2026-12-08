@@ -6,7 +6,6 @@ import http.client
 import io
 import json
 import os
-import stat
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -21,9 +20,11 @@ if str(PROBES) not in sys.path:
 
 from app import bj_offline_volume as bj_gate  # noqa: E402
 
-import tb140_history_backfill as bf  # noqa: E402
-import tb140_history_load as ld  # noqa: E402
-import tb140_history_supervisor as sv  # noqa: E402
+sys.path.insert(0, str(PROBES.parents[2] / "tests/backend/unit"))
+from p0c_history import backfill as bf  # noqa: E402
+from probes import tb140_history_backfill as retired
+from probes import tb140_history_load as ld  # noqa: E402
+from p0c_history import supervisor as sv  # noqa: E402
 
 MOCK_SECRET = "MOCK-LICENCE-TOKEN-XXXX-NOT-A-REAL-KEY"
 RESULTS: list[tuple[str, str]] = []
@@ -223,7 +224,7 @@ class ScriptedConn:
         if item == "drop":
             raise ConnectionResetError("dropped secret=" + MOCK_SECRET)
         if item == "timeout":
-            raise TimeoutError("timeout url=https://api.mairuiapi.com/" + MOCK_SECRET)
+            raise TimeoutError("timeout url=http://127.0.0.1/" + MOCK_SECRET)
         if item == "remote":
             raise http.client.RemoteDisconnected("Remote end closed " + MOCK_SECRET)
         status, body = item
@@ -658,9 +659,10 @@ def test_stdlib_only_and_no_live_host() -> None:
         src = (PROBES / f"{mod}.py").read_text(encoding="utf-8")
         assert not re.search(r"^\s*(import|from)\s+(requests|httpx)\b", src, re.M)
         assert "os.environ" not in src and "MAIRUI_LICENCE" not in src
-    assert bf.HOST == "api.mairuiapi.com"
-    assert "http.client" in (PROBES / "tb140_history_backfill.py").read_text(encoding="utf-8")
-    assert "set_tunnel" not in (PROBES / "tb140_history_backfill.py").read_text(encoding="utf-8")
+    for name in ("tb140_history_backfill", "tb140_daily_bars", "tb140_history_supervisor"):
+        src = (PROBES / f"{name}.py").read_text(encoding="utf-8")
+        assert "api.mairuiapi.com" not in src and "psycopg.connect(" not in src
+        assert "http.client" not in src and "os.environ" not in src
     svsrc = (PROBES / "tb140_history_supervisor.py").read_text(encoding="utf-8")
     assert not re.search(r"^\s*(import|from)\s+(requests|httpx)\b", svsrc, re.M)
     assert "MAIRUI_LICENCE" not in svsrc
@@ -1124,8 +1126,7 @@ def test_backfill_interval_below_floor_rejected() -> None:
 
 
 def test_supervisor_interval_floor_accepted() -> None:
-    assert sv.build_parser().get_default("interval") == 2.0
-    assert "小于 0.2 拒绝" in sv.build_parser().format_help()
+    assert sv.SUPERVISOR_DEFAULT_INTERVAL == 2.0
     _check_interval(supervised=True, interval=0.2, accepted=True)
 
 
@@ -1138,7 +1139,7 @@ def test_retired_http_client_connection() -> None:
     with patch.object(bf.ssl, "create_default_context") as context_factory:
         with patch.object(bf.http.client, "HTTPSConnection") as connection_factory:
             try:
-                bf.open_connection(timeout=12.0)
+                retired.open_connection(timeout=12.0)
             except bf.Halt as exc:
                 assert str(exc) == "retired_use_formal_daily_bars"
             else:
