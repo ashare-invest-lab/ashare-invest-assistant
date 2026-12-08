@@ -87,3 +87,36 @@
 3. 第 6 节不要把非原子固定 scripts 写成原子；第 5 节 C 必须比较/交代 `daily_market_close.advance` 和 `enqueue_listed_gaps`，并把跨 A/B/手工同事务认领列为必要改动或明确不同时启用；第 7 节补入相应的既有测试。
 
 完成上述文档修正后可再审为 PASS；无需改产品代码。
+
+## R2 复审（2026-12-08 06:22 MST）
+
+- 被审返修：`cli/P0-A-READONLY@c91ecb0277652c7ddd18a6080e9ec6438710715f`（父 `7c6e29a0`）；仅 `docs/reviews/DIR-P0-A-READONLY.md`，+29/−16，现 148 行；无产品代码。
+- **R2 结论：BLOCKED（原五条已闭合四项半；A 节新触发表述仍不准确，另有一处“旧行不变”措辞需精确化；无产品代码阻断）。**
+
+### 原五条逐条判定
+
+1. **`_resume` RESUME_PENDING：PASS（有一处措辞保留）。** 结论 1 已改为“旧行本身不会被改回 pending；普通失败项不自动变 pending；带 `daily_bars_resume_pending` 的 done/failed routine 由 `_resume` 生成 `batch_seq+1` 后继；multiday 跳过”。与 `daily_bars_consumer.py:1211-1229,1285-1298,1231` 及 `tick:1871,1930` 相符。唯一精确化建议：表 1 的“旧行不变”不完全准确，`_resume` 会在 `:1299-1300` 更新旧行 `error_code`；“状态不改回 pending、不被重发”才是准确表述。
+2. **出箱与 S2 回执行号：PASS。** 第 20 行已改为 `daily_bars.py:1346,1379-1389`，与 `engine.begin` 内 `source == mairui` 分支的 `daily_bars_outbox.enqueue` 相符。第 38-39 行已把 TB-09 的 52 行（发送前失败）、54 行（网络不明）、62 行（新意图重新登记）、63-64 行（冻结分母对账）分开，语义正确。
+3. **两类手工 apply 的原子性：PASS。** 第 56 行已明确固定小清单变体为 `[[ -f ]]` 预检查 + `tee`、非原子；第 65 行明确 `set -o noclobber` 的原子性只属上市池变体；并都补了“最终依赖正式出箱幂等或业务格认领”。
+4. **第 5 节 C 的现有接缝比较：PASS。** 第 113-114 行已分别比较 `daily_market_close.advance`（当日/滞后 listed-close 父计划、`_eligible_plan`/cursor/active_tag 等）和 `enqueue_listed_gaps`（单日链过期尾单、[19:00,22:45)、尾证），第 116 行给出选择 history continuation 的理由；第 121 行把跨 A/B/手工同事务业务格认领列为必要新增，不再把现有复查误当全局仲裁。
+5. **第 7 节验收集合：PASS。** 第 146 行已补入 `test_daily_bars_auto_backfill.py`、`test_daily_bars_first_batch_cap.py`、`test_daily_bars_listed_expired_tail.py`、`test_daily_bars_listed_expired_tail_twoday.py`；第 148 行明确第 2/3/5 条缺生产组合用例，需从 `write_heartbeat` 装配、跨来源竞争、未结/网络未决/重启到正式读口闭环新增端到端用例。上述测试文件均存在。
+
+### 新 A 节触发表述：仍有事实阻断
+
+- 第 95 行称“19:00 复检落账后，由下一轮 ingest 维护心跳里的 `tick/enqueue_gaps` 读取证据并重新判缺”。其中：
+  - `daily_bars_gapfill.py:200-210` 的引用准确地对应 `GapfillInputs.held` 的 **[19:00,22:45)** 窗口；
+  - `daily_bars_consumer.py:1870-1877` 的引用准确地对应 `tick` 调用 `enqueue_listed_gaps`、`_resume`，以及在 `gapfill is not None` 时调用 `enqueue_gaps`；
+  - **但 `enqueue_gaps` 当前代码在 `daily_bars_gapfill.py:361` 只调用 `inputs.classify`，其数据源是 `GapfillInputs.scan` 提供者，并没有读取 `close_recon` 写入的 `pipeline_runs` 证据。** `close_recon` 侧也只有 `:107-130` 的写入，`tick/enqueue_gaps` 侧没有对应读取。因此“读取证据”若指读取 19:00 对账结果，现有代码和引用不能成立；若指重新执行 N1 扫描，应明确改写为“重新执行 N1 扫描”，并说明 `scan` provider 的来源。
+  - 该问题不只是措辞：A 节的最小触发位置目前仍依赖一个未装配的 `GapfillInputs.scan`；把“tick 调用 enqueue_gaps”当成“读取对账证据”会让实现者以为对账结果已自动接线，而实际没有。
+- 建议把第 95 行改成：“19:00 对账只落 `pipeline_runs`；下一轮维护心跳的 `enqueue_gaps` 在接入 `GapfillInputs.scan` 后重新执行 N1 判缺（不直接读取对账结果）；窗口仍受 `held` 的 [19:00,22:45) 约束。”若确实要消费 `close_recon`，则须另加读取该证据的 provider 并给出行号/测试。
+
+### 新增事实、行号与越界检查
+
+- 除上述 A 节语义外，未发现新的行号错误；第 20、38-39、56、65、113-114、146 行所引用的仓库路径/范围和当前 main 相符。
+- 未发现真实证券代码、持仓、价格或连接信息；报告仍是纯文档，未改被审分支、运行树或 HALT。作者新增的修订说明（第 7 行）与差量一致。
+- `_resume` 表 1 的“旧行不变”建议精确化为“旧行状态不变、不重发”，以免与 `:1299-1300` 的 `error_code` 更新冲突。
+
+### R2 最终判定
+
+- 原五条：**1 PASS（措辞建议）、2 PASS、3 PASS、4 PASS、5 PASS**。
+- 新 A 节：**未闭合，仍是阻断项**；修完第 95 行的 N1/对账证据边界后，可复审为 PASS。
