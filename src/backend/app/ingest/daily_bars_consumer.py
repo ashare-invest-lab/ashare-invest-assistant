@@ -633,7 +633,7 @@ def process(
         def code_ready(conn: Connection, code: str) -> bool | None:
             nonlocal writable
             if auto_cell is not None and gapfill is not None and (
-                not still_missing or gapfill.outstanding(conn, auto_cell, item_id) is False
+                not still_missing or gapfill.outstanding(conn, auto_cell, item_id, clock()) is False
             ):
                 return True
             if approval is not None:

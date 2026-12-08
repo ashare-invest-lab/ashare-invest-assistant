@@ -356,11 +356,19 @@ def response_signal(
     message = message.strip().lower() if isinstance(message, str) else ""
     raw_code = fields.get("error_code", fields.get("code", ""))
     value = "" if isinstance(raw_code, (dict, list)) else str(raw_code)
-    if automatic_daily and status == 200 and (
-        value == "503" or body == 503
-        or re.match(r"^(?:错误码\s*[:：]?\s*)?503(?:$|[:：\s])", message)
-    ):
-        return response_signal(503, body)[0], "503"
+    if automatic_daily and status == 200 and value not in {"101", "102", "103"}:
+        wrapped_code = fields.get("error_code", fields.get("code", fields.get("status", body)))
+        explicit_503 = wrapped_code in (503, "503") or fields.get("error") in (503, "503")
+        prefix = re.match(r"^(错误码\s*[:：]?\s*)?503($|[:：\s]+)", message)
+        if explicit_503 or prefix:
+            detail = message[prefix.end():].strip() if prefix else message
+            signal, _ = response_signal(503, detail)
+            # 普通消息也可能以计数开头，如「503 条记录」。
+            if (explicit_503 or not detail or "error" in fields
+                    or (prefix and (prefix[1] or prefix[2].strip()))
+                    or detail == "service unavailable"
+                    or signal in {Signal.DATA_MISSING, Signal.RATE_LIMITED}):
+                return signal, "503"
     match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
                      r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
     code = scalar_business_code(body) if status == 200 else None

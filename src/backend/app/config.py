@@ -29,7 +29,7 @@ import re
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Self
 from urllib.parse import urlsplit
 
 import yaml
@@ -419,6 +419,9 @@ class _InitNoneIsUnset(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, Any]:
         data = dict(self._inner())
+        if "ingest_daily_gapfill_enabled" in data:
+            # 只规范化构造参数，环境变量仍只认已发布的名称。
+            data.setdefault("daily_bars_gapfill_enabled", data.pop("ingest_daily_gapfill_enabled"))
         business = data.get("business")
         if isinstance(business, Mapping):
             if hits := _sensitive_key_paths(business):
@@ -460,7 +463,7 @@ class AuthAbusePolicy(BaseModel):
 
 
 class Settings(BaseSettings):
-    """后端 API 进程的配置。字段名大写即对应环境变量名（大小写不敏感）。"""
+    """后端进程配置。环境变量名大小写不敏感，优先使用字段声明的验证别名。"""
 
     model_config = SettingsConfigDict(
         env_prefix="",
@@ -648,6 +651,14 @@ class Settings(BaseSettings):
     @property
     def daily_bars_gapfill_enabled(self) -> bool:
         return self.ingest_daily_gapfill_enabled
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        if update is not None and "daily_bars_gapfill_enabled" in update:
+            # Pydantic 复制时跳过验证别名，旧名称会成为被属性遮住的实例键。
+            fields = dict(update)
+            fields["ingest_daily_gapfill_enabled"] = fields.pop("daily_bars_gapfill_enabled")
+            update = fields
+        return super().model_copy(update=update, deep=deep)
 
     @property
     def licence_settings_enabled(self) -> bool:

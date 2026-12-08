@@ -17,6 +17,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import Connection, Engine, event, func, or_, select, text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.engine.interfaces import DBAPICursor
+from sqlalchemy.exc import MultipleResultsFound
 
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
@@ -351,7 +352,7 @@ class GapfillInputs:
                 }:
                     return False, obs.reason
                 reason = "send_uncertain"
-                return self.outstanding(conn, cell, current), reason
+                return self.outstanding(conn, cell, current, now), reason
         except Exception:  # noqa: BLE001 - roll back an unreadable point without taking the slot.
             return None, reason
 
@@ -368,7 +369,8 @@ class GapfillInputs:
         )
 
     def outstanding(
-        self, conn: Connection, cell: DailyGap, current: uuid.UUID | None
+        self, conn: Connection, cell: DailyGap, current: uuid.UUID | None,
+        now: dt.datetime | None = None,
     ) -> bool | None:
         """Recheck SE1 and queued/attempted work while holding the shared egress lease."""
         sent = self.requested(conn, cell.owner, cell.day, current)
@@ -376,17 +378,21 @@ class GapfillInputs:
             return None
         if cell.code in sent:
             return False
-        row = conn.execute(
-            select(daily_bars.c.source, daily_bars.c.source_licence_id).where(
-                daily_bars.c.code == cell.code,
-                daily_bars.c.trade_date == cell.day,
-                daily_bars.c.adj_type == "none",
-            )
-        ).one_or_none()
+        c = daily_bars.c
+        try:
+            row = conn.execute(
+                select(c.source, c.source_licence_id, c.fetched_at).where(
+                    c.code == cell.code, c.trade_date == cell.day, c.adj_type == "none",
+                )
+            ).one_or_none()
+        except MultipleResultsFound:
+            return None
         if row is not None and (
             row.source != "mairui_snapshot" or row.source_licence_id != cell.licence
         ):
             return False
+        if row is not None and row.fetched_at > (now or dt.datetime.now(dt.UTC)):
+            return None
         attempted = prior_attempts(conn, cell.owner, cell.day)
         if attempted is None:
             return None

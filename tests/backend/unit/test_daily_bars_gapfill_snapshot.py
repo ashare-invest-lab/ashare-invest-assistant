@@ -1,5 +1,6 @@
 """K1 的虚构单格、数据库结果替身和内存入队回执。"""
 
+import datetime as dt
 from contextlib import nullcontext
 from dataclasses import replace
 from functools import partial
@@ -8,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_bars_gapfill as gapfill
 from app.ingest import daily_bars_gapfill_production as providers
@@ -20,14 +22,15 @@ from tests.backend.unit.test_daily_bars_gapfill import (
     NOW,
     OWNER,
     RID,
+    automatic_item,
 )
 
 
-def bar(source, *, licence=LICENCE, suspended=False):
+def bar(source, *, licence=LICENCE, suspended=False, fetched_at=NOW):
     values = {
         "source": source,
         "source_licence_id": licence,
-        "fetched_at": NOW,
+        "fetched_at": fetched_at,
         "is_suspended": suspended,
         "open": 8,
         "high": 8,
@@ -128,7 +131,7 @@ def test_snapshot_queue_decision(
         set(),
         int(needed is None),
     )
-    assert inputs.outstanding(conn, cell, RID) is (needed is True)
+    assert inputs.outstanding(conn, cell, RID, NOW) is (needed is True)
     assert inputs.needed(conn, cell, RID, NOW) is needed
 
     engine = Mock()
@@ -195,6 +198,58 @@ def test_snapshot_conflicting_evidence_and_multiple_rows(single_cell):
     physical.one_or_none.side_effect = MultipleResultsFound()
     assert inputs.scan(conn, NOW) is None
     assert inputs.needed(conn, cell, RID, NOW) is None
+    assert inputs.outstanding(conn, cell, RID, NOW) is None
+
+
+@pytest.mark.parametrize("minute", [9, 10, 11])
+def test_visible_snapshot_remains_missing_across_final_after(single_cell, minute):
+    cell, inputs, conn, physical = single_cell(CODES[0])
+    fetched = dt.datetime.combine(DAY, dt.time(17, minute), NOW.tzinfo)
+    physical.one_or_none.return_value = bar("mairui_snapshot", fetched_at=fetched)
+    assert inputs.classify(conn, NOW) == ({cell}, set(), 0)
+    assert inputs.needed(conn, cell, RID, NOW) is True
+
+
+def test_invisible_snapshot_cannot_release_physical_cell(single_cell):
+    cell, inputs, conn, physical = single_cell(CODES[0])
+    # 带可见性谓词的点查为空，库存复核仍看到晚一秒的物理行。
+    future = bar("mairui_snapshot", fetched_at=NOW + dt.timedelta(seconds=1))
+    physical.one_or_none.side_effect = [None, future]
+    assert inputs.needed(conn, cell, RID, NOW) is None
+
+
+@pytest.mark.parametrize(("current_only", "current_sent", "other_reserved", "expected"), [
+    (False, False, False, False),
+    (True, False, False, True),
+    (True, True, False, False),
+    (True, False, True, False),
+    (True, True, True, False),
+])
+def test_snapshot_current_exclusion(
+    single_cell, monkeypatch, current_only, current_sent, other_reserved, expected,
+):
+    cell, inputs, conn, physical = single_cell(CODES[0])
+    physical.one_or_none.return_value = bar("mairui_snapshot")
+    item = dict(automatic_item(), licence_owner=OWNER, status="running")
+    rows = [item]
+    if other_reserved:
+        manual_key = item["idempotency_key"].split(":auto_gapfill=")[0]
+        rows.append(dict(item, id=RID, idempotency_key=manual_key,
+                         stats={"user_id": str(OWNER), "codes_filter": [cell.code]}))
+    ledger = Mock()
+    joined = Mock()
+    joined.mappings.return_value = rows
+    ledger.execute.side_effect = lambda stmt: (
+        [] if ingest_request_log in stmt.get_final_froms() else joined
+    )
+    ledger.scalars.return_value = []
+    monkeypatch.setattr(providers.recovery, "prior_attempts",
+                        lambda *_: {cell.code} if current_sent else set())
+    inputs = replace(inputs, requested=lambda _, owner, day, current: providers.requested_codes(
+        ledger, owner, day, current, originals=lambda *_: set(),
+    ))
+    current = item["id"] if current_only else None
+    assert inputs.outstanding(conn, cell, current, NOW) is expected
 
 
 def test_snapshot_keeps_existing_reservations(single_cell, monkeypatch):

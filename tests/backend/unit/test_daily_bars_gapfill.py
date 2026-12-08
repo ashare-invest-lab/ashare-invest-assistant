@@ -1181,7 +1181,11 @@ def gapfill_world(request):
     return request.getfixturevalue("world")
 
 
-@pytest.mark.xfail(strict=True, raises=psycopg.errors.CheckViolation,
+class SnapshotSourceConstraintPending(Exception):
+    """隔离库的日线来源约束仍不接受快照。"""
+
+
+@pytest.mark.xfail(strict=True, raises=SnapshotSourceConstraintPending,
                    reason="待 P0-B 0059 迁移合入：mairui_snapshot 来源值 CHECK 不放行")
 @pytest.mark.parametrize("formal_arrives", [False, True], ids=["仍为快照", "派发前正式行已到"])
 def test_snapshot_gap_through_consumer(pg_world, formal_arrives):
@@ -1214,12 +1218,12 @@ def test_snapshot_gap_through_consumer(pg_world, formal_arrives):
         except IntegrityError as exc:
             if (isinstance(exc.orig, psycopg.errors.CheckViolation)
                     and exc.orig.diag.constraint_name == "ck_daily_bars_source_allowed"):
-                raise exc.orig from exc
+                raise SnapshotSourceConstraintPending from exc
             raise
         obs, = inputs.scan(conn, NOW)
         assert (obs.cell, obs.status, obs.reason) == (cell, "missing", "snapshot_fallback")
         assert inputs.classify(conn, NOW) == ({cell}, set(), 0)
-        assert inputs.outstanding(conn, cell, None) is True
+        assert inputs.outstanding(conn, cell, None, NOW) is True
 
     options = {"grant_reader": lambda _: w.grant, "clock": lambda: NOW,
                "stop": w.root / "stop", "halt": w.root / "halt"}
@@ -1229,7 +1233,7 @@ def test_snapshot_gap_through_consumer(pg_world, formal_arrives):
     assert enqueue_gaps(w.engine, quota_inputs, **options).enqueued == 0
     with w.engine.begin() as conn:
         intent_id = conn.execute(select(outbox.c.id)).scalar_one()
-        assert quota_inputs.outstanding(conn, cell, None) is False
+        assert quota_inputs.outstanding(conn, cell, None, NOW) is False
         assert quota_inputs.needed(conn, cell, intent_id, NOW) is True
         if formal_arrives:
             conn.execute(update(daily_bars).where(
@@ -1902,9 +1906,13 @@ def test_production_quota_stops_a_known_missing_cell_before_outbox(tmp_path, mon
     inputs.decision.assert_not_called()
 
 
-@pytest.mark.parametrize("page", [[CODES[1], str(DAY), str(DAY)],
-                                  [CODES[0], str(NOW.date()), str(NOW.date())]])
-def test_saved_automatic_plan_cannot_expand_approved_page(tmp_path, monkeypatch, page):
+@pytest.mark.parametrize(("needed", "saved"), [
+    (True, [[CODES[1], str(DAY), str(DAY)]]),
+    (True, [[CODES[0], str(NOW.date()), str(NOW.date())]]),
+    (True, [[CODES[0], str(DAY), str(DAY)]] * 2),
+    (False, [[CODES[0], str(DAY), str(DAY)]]),
+], ids=["换码", "换日", "重复页", "正式行到达后恢复旧页"])
+def test_saved_automatic_plan_cannot_expand_approved_page(tmp_path, monkeypatch, needed, saved):
     from unittest.mock import Mock
 
     item = automatic_item()
@@ -1914,7 +1922,7 @@ def test_saved_automatic_plan_cannot_expand_approved_page(tmp_path, monkeypatch,
     fake.execute.side_effect = [selected, []]
     inputs = Mock()
     inputs.held.return_value = False
-    inputs.needed.return_value = True
+    inputs.needed.return_value = needed
     monkeypatch.setattr(fetcher, "covered", lambda *_: True)
     monkeypatch.setattr(fetcher, "history_path", lambda _: "/fixture")
     monkeypatch.setattr("app.ingest.daily_bars_gapfill.booking_covered", lambda *_: True)
@@ -1925,6 +1933,6 @@ def test_saved_automatic_plan_cannot_expand_approved_page(tmp_path, monkeypatch,
             fake, user_id=OWNER, trade_date=DAY, codes_filter=CODES[:1], window_trading_days=1,
             batch_kind="backfill", grant_reader=lambda: receipt, clock=lambda: NOW,
             auto_intent_id=item["id"], auto_inputs=inputs, stop_path=tmp_path / "stop",
-            halt_path=tmp_path / "halt", transport=transport, save_plan=lambda _: [page],
+            halt_path=tmp_path / "halt", transport=transport, save_plan=lambda _: saved,
         )
     transport.assert_not_called()

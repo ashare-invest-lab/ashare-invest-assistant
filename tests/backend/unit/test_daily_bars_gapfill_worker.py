@@ -14,11 +14,11 @@ from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_bars_gapfill_production as providers
 from app.ingest import daily_lists, runtime, verify_licence
 from app.workers import ingest
-from tests.backend.unit.test_slice1_dailyuse import business_config  # noqa: F401
+from pydantic import ValidationError
 
 
-@pytest.mark.parametrize("enabled", [None, "", "true"])
-def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatch, enabled):
+@pytest.mark.parametrize("enabled", [None, "", "true", "1"])
+def test_compose_ingest_setting(tmp_path, repo_root, monkeypatch, enabled):
     monkeypatch.setattr(config, "read_secret", lambda _: None)
     key = "DAILY_BARS_GAPFILL_ENABLED"
     services = yaml.safe_load((repo_root / "deploy/compose/docker-compose.yml").read_text())[
@@ -39,6 +39,7 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
             [docker, "compose", "--env-file", os.devnull, "version"],
             cwd=tmp_path,
             env=env,
+            check=False,
             capture_output=True,
         ).returncode
         == 0
@@ -69,7 +70,47 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
     else:
         effective = env.get(key) or value.split(":-")[1][:-1]
     monkeypatch.setenv(key, effective)
-    assert config.Settings(business=business_config).daily_bars_gapfill_enabled is bool(enabled)
+    assert config.Settings().daily_bars_gapfill_enabled is bool(enabled)
+
+
+@pytest.mark.parametrize(("name", "value", "expected"), [
+    ("DAILY_BARS_GAPFILL_ENABLED", "true", True),
+    ("Daily_Bars_Gapfill_Enabled", "1", True),
+    ("daily_bars_gapfill_enabled", "0", False),
+    ("INGEST_DAILY_GAPFILL_ENABLED", "1", False),
+    ("daily_bars_gapfill_enabled", "", None),
+])
+def test_gapfill_direct_environment(monkeypatch, name, value, expected):
+    monkeypatch.setattr(config, "read_secret", lambda _: None)
+    monkeypatch.delenv("DAILY_BARS_GAPFILL_ENABLED", raising=False)
+    monkeypatch.setenv(name, value)
+    if expected is None:
+        with pytest.raises(ValidationError) as refused:
+            config.Settings()
+        assert [(e["loc"], e["type"]) for e in refused.value.errors()] == [
+            (("daily_bars_gapfill_enabled",), "bool_parsing"),
+        ]
+    else:
+        assert config.Settings().daily_bars_gapfill_enabled is expected
+
+
+@pytest.mark.parametrize("name", ["daily_bars_gapfill_enabled", "ingest_daily_gapfill_enabled"])
+def test_gapfill_constructor_copy_and_assignment(monkeypatch, name):
+    monkeypatch.setattr(config, "read_secret", lambda _: None)
+    monkeypatch.setenv("DAILY_BARS_GAPFILL_ENABLED", "true")
+    closed = config.Settings(**{name: False})
+    assert closed.daily_bars_gapfill_enabled is False
+    exported = closed.model_dump(include={"ingest_daily_gapfill_enabled"})
+    assert exported == {"ingest_daily_gapfill_enabled": False}
+    assert config.Settings(**exported).daily_bars_gapfill_enabled is False
+    opened = closed.model_copy(update={name: True})
+    assert opened.ingest_daily_gapfill_enabled is True
+    assert opened.model_copy(update={name: False}).daily_bars_gapfill_enabled is False
+    assert closed.daily_bars_gapfill_enabled is False
+    assert "daily_bars_gapfill_enabled" not in opened.__dict__
+    with pytest.raises(ValidationError) as refused:
+        setattr(opened, name, False)
+    assert refused.value.errors()[0]["type"] == "frozen_instance"
 
 
 @pytest.mark.parametrize(
@@ -86,11 +127,10 @@ def test_compose_ingest_setting(tmp_path, repo_root, business_config, monkeypatc
     ],
 )
 def test_ingest_main_optional_provider(
-    monkeypatch, business_config, enabled, source, failure, checks, builds
+    monkeypatch, enabled, source, failure, checks, builds
 ):
     monkeypatch.setattr(config, "read_secret", lambda _: None)
     settings = config.Settings(
-        business=business_config,
         daily_bars_gapfill_enabled=enabled,
         daily_bars_source=source,
         redis_url="redis://localhost:1",
