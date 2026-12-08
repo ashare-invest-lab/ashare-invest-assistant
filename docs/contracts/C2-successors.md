@@ -50,7 +50,7 @@
 ## (b) DB halted 人工恢复
 
 - **背景**（即生效确认的 K1，已裁定 11-14 编排者并入本项）：`daily_bars_consumer._halted` 只要看到任一 halted outbox 行，`process`、`_resume`、`wake_delayed` 就永久拒绝；只删 HALT 文件不能恢复（`T-A150-C2-effective.md` 第 11 条）。
-- **门控**：解除 HALT 属硬红线，每次都须用户本人批准。CLI 必须带 `--approval <卡片号>`，卡片号写入审计；默认 dry-run。
+- **门控**：解除 HALT 属硬红线，按 [threat-model](../threat-model.md)「硬红线」两列表及其 HALT 段审批。CLI 必须带 `--approval <卡片号>`，卡片号写入审计；默认 dry-run。
 - **入口**：新 CLI `daily-bars-halt-clear [--approval ID] [--apply]`，由运维在 ingest 容器内执行。不提供 API、定时任务或 worker 入口。
 - **前置**（任何一条不满足就拒绝，退出码非 0）：
   - STOP 文件不存在；

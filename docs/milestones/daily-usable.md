@@ -61,7 +61,7 @@
 
 - 真调麦蕊、切 live（`MAIRUI_MODE=live`）和打开盘中定时器，须经用户本人明确批准。未批准时保持离线 replay，live 关闭。
 - 本人查看四页真实浏览器布局、空态、`stale`、`partial`、`unavailable` 标签和图表可读性。
-- 真实证书行情验证、真实持仓导入、删除用户数据、解除 HALT 或 `backfill --apply` 均须用户本人明确批准。
+- 真实证书行情验证、真实持仓导入、删除用户数据、解除 HALT 或 `backfill --apply` 均须用户本人明确批准。（现行口径见 [threat-model](../threat-model.md)「硬红线」）
 
 ## 七、未验证参数
 

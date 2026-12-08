@@ -14,10 +14,10 @@
 
 ### 1. 数据就绪
 
-- 触发：17:15 例行取数，17:30 分析过闸时惰性建快照；新加入标的的补历史入口按 `docs/contracts/daily-bars-source.md` §9.2，开市日 [17:00, 17:45) 延后。真调麦蕊、恢复出网、backfill --apply、通达信真实全量导入——关口：需用户本人批准。
+- 触发：17:15 例行取数，17:30 分析过闸时惰性建快照；新加入标的的补历史入口按 `docs/contracts/daily-bars-source.md` §9.2，开市日 [17:00, 17:45) 延后。真调麦蕊、恢复出网、backfill --apply、通达信真实全量导入——关口：按 [threat-model](threat-model.md)「硬红线」两列表审批。
 - 输入：交易日历、本人合格持仓与有效自选、已有日 K、本人有效数据许可及来源绑定；输出：取数运行状态、owned 快照或明确缺口。
 - 现有模块：`src/backend/app/workers/jobs.py` 的 `slot_jobs`、`beat_slots`；`src/backend/app/marketdata/daily_bars.py` 的 `daily_universe`、`daily_bars_fetch_task`；`src/backend/app/ingest/daily_bars_consumer.py` 的 `tick`、`process`；`src/backend/app/marketdata/daily_snapshot.py` 的 `daily_bars_ready`、`build_owned_snapshot`。
-- 缺口：`daily_bars_fetch_task` 尚无 codes 入参；`src/backend/app/workers/ingest.py` 的 `write_heartbeat` 未向日 K tick 注入 transport/page_days；DB halted 恢复入口待实现，解除 HALT——关口：需用户本人批准。对应 `docs/contracts/C2-successors.md` (a)–(c)。
+- 缺口：`daily_bars_fetch_task` 尚无 codes 入参；`src/backend/app/workers/ingest.py` 的 `write_heartbeat` 未向日 K tick 注入 transport/page_days；DB halted 恢复入口待实现，解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。对应 `docs/contracts/C2-successors.md` (a)–(c)。
 - 边界：通达信日线与 gbbq 入库、历史分钟 parquet + 目录表属于 T-B143；日报、today、owned 快照仍不读 tdx_local。日历与复权缺口按 PN-03 收口；来源绑定须核实，不能把 T-B141 通过当成用户库已经完成迁移（`docs/contracts/multi-source-ingest.md` §1、§4–§6；PR #141（T-B143）与团队 `reports/T-B143.md`；`docs/mairui-fit-matrix.md` §3、§6）。
 
 ### 2. 信号
@@ -57,7 +57,7 @@
 | 日常 / 回填批预算 | 当前均为 0；开放值分别 500 / 2,000 次 transport/批；开放——关口：需用户本人批准 | `docs/contracts/daily-bars-source.md` §9.3–§9.4；`src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_BATCH_LIMIT`、`DAILY_BARS_BACKFILL_BATCH_LIMIT` |
 | 批型硬边界 | 日常 500，回填 2,000；不互借，不等于每日总量上限 | `src/backend/app/ingest/daily_bars.py` 的 `DAILY_BARS_DAILY_BATCH_CEILING`、`DAILY_BARS_BATCH_CEILING`；`docs/contracts/daily-bars-source.md` §8.1、§9.3 |
 | 回填最晚启动 | 北京时间 ≥22:45:00（含）拒绝新批；待实测但已裁定默认生效，不中断已开始批 | 团队 `reports/T-B142-review.md`；`src/backend/app/ingest/daily_bars_plan.py` 的 `BACKFILL_LATEST_START`、`backfill_start_blocked` |
-| 跨日 / 熔断 | 北京自然日跨零点旧批失效；STOP/HALT/103/429/503 整批停、不续接；解除 HALT——关口：需用户本人批准 | 团队 `reports/T-A150.md`；`docs/contracts/C2-successors.md` (b)–(c) |
+| 跨日 / 熔断 | 北京自然日跨零点旧批失效；STOP/HALT/103/429/503 整批停、不续接；解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | 团队 `reports/T-A150.md`；`docs/contracts/C2-successors.md` (b)–(c) |
 | live adapter 节奏 / 分页 | 单连接、请求间隔至少 2 秒；page_days 与无更早历史响应字段未验证，默认不生效；history_confirmation 默认 None | `docs/contracts/C2-successors.md` (c)；不得用 `docs/mairui-fit-matrix.md` §1 的单次历史样本代替分页验证 |
 | 范围 | 本人合格持仓 ∪ 有效自选；全市场只存不推，market 开关约定默认 False、实现待补 | `docs/contracts/daily-bars-source.md` §8.2、§9.6；`docs/contracts/C2-successors.md` (a) |
 | 日线单位 / 来源 | 库存 none；量为股（麦蕊日线 v×100），额为元；麦蕊后到替换 tdx_local 是唯一跨源替换，须先留对账记录 | `docs/contracts/multi-source-ingest.md` §2.4、§2.5、§4；现行实现对齐交 T-B143/PN-03 |
@@ -73,7 +73,7 @@ PN 为暂定编号，由编排者正式编号；负责与 Codex 档位均为建�
 | 暂定编号 | 标题 | 负责 | 建议 Codex 档位 | 依赖（等待编号） | 验收（一句） |
 |---|---|---|---|---|---|
 | PN-01 | 定稿契约与当前实现差异收口 | Grok | L3 | T-A150、T-A151、T-A152、T-A153 | 按四份定稿及 T-B142 评审列出已兑现/待实现项（§9.3 的 503、跨日与 22:45 含等于边界由 PR #131 落文，本单只核对），不重开已裁定问题。 |
-| PN-02 | C2(b) DB halted 人工恢复入口 | Grok | L3 | PN-01 | `docs/contracts/C2-successors.md` (b) 的 dry-run、精确范围、审计、最小权限及不重排队用例通过；解除 HALT——关口：需用户本人批准。 |
+| PN-02 | C2(b) DB halted 人工恢复入口 | Grok | L3 | PN-01 | `docs/contracts/C2-successors.md` (b) 的 dry-run、精确范围、审计、最小权限及不重排队用例通过；解除 HALT——关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批。 |
 | PN-03 | 日历、gbbq 与多源读写对齐 | Grok | L3 | PN-01、T-B143 | 按 `docs/contracts/multi-source-ingest.md` §2、§4–§6 验证历史日历、复权缺口、替换留证与日报排除 tdx_local；未验证算法保持关闭。主线契约见 [trading-calendar-exrights.md](contracts/trading-calendar-exrights.md) §1–§11。 |
 | PN-04 | C2(a) 新标的 codes 与研究范围守卫 | Grok | L2 | PN-01、PN-03 | `docs/contracts/C2-successors.md` (a) 的子集校验、codes 幂等续接、日常额度、延后及 market 默认拒绝全部离线通过。 |
 | PN-05 | C2(c) 日 K live adapter 离线接线 | Grok | L3 | PN-01、PN-02、T-B141、T-B142 | `docs/contracts/C2-successors.md` (c) 的默认未接线、持有租约、停止及零出网用例通过，K3 绑定核实留证；真调麦蕊——关口：需用户本人批准。 |
@@ -97,7 +97,7 @@ T-A160 第②部分实际范围为 PN-03/PN-06；建议编号见契约实施单�
 | 本地栈交付后：生产部署 | 关口：需用户本人批准 | `docs/plan.md` §8 T-B79；`docs/plan-phase2-next.md` §2 P2N-10 |
 | 存储/维护：删用户数据（含保留策略清理） | 关口：需用户本人批准 | `docs/contracts/C2-successors.md` (b)；PR #141（T-B143）与团队 `reports/T-B143.md` |
 | 建议/通知或授权询问：对外发送 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1；团队 `reports/T-A152.md` |
-| 熔断恢复：解除 HALT（文件与 DB 状态均包括） | 关口：需用户本人批准 | `docs/contracts/C2-successors.md` (b) |
+| 熔断恢复：解除 HALT（文件与 DB 状态均包括） | 关口：按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批 | `docs/contracts/C2-successors.md` (b) |
 | 采集启用：恢复出网 | 关口：需用户本人批准 | `docs/plan-phase2-next.md` §1 |
 | 历史补齐：backfill --apply | 关口：需用户本人批准 | `docs/contracts/daily-bars-source.md` §9.4、§9.7；`docs/contracts/C2-successors.md` (b) |
 | 多源同步：通达信真实全量导入 | 关口：需用户本人批准 | PR #141（T-B143）与团队 `reports/T-B143.md` |
@@ -286,7 +286,7 @@ T-B148 按其任务单顺带拒绝「回填批型＋空窗口」，是快照契 
 | 删改用户数据，含错后缀库存修正、去重、跨源及同源条件替换 | **需用户本人批准**；先给只读分组计数、逐类差异、审计与回滚方案，不随启动或部署自动修库。 |
 | backfill --apply | **需用户本人批准**；先提交具体范围、批型预算、覆盖证据和原账本关联，不清空已完成标记伪造新额度。 |
 | 恢复出网 | **需用户本人批准**；提交出口与进程核对方案，沿用任务适用授权，不因换域名或修路由默认恢复。 |
-| 解除 HALT（文件、数据库或证书相关停机） | **需用户本人批准**；保留原因、累计计数和停止证据；上游宣称次日恢复不等于本地获准续跑。 |
+| 解除 HALT（文件、数据库或证书相关停机） | **按 [threat-model](threat-model.md)「硬红线」两列表及其 HALT 段审批**；保留原因、累计计数和停止证据；上游宣称次日恢复不等于本地获准续跑。 |
 | 通达信真实全量导入 | **需用户本人批准**；先核对来源清单、摘要、只读挂载和多源契验收；本节不扩展既往导入授权。 |
 | 对外发送或共享研究材料 | **需用户本人批准**；保留 A43 本人隔离边界，不把技术可读当分发授权。 |
 
