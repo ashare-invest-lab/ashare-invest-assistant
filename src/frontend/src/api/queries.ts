@@ -186,14 +186,18 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
       || (row.quote === null && row.data_status === 'unavailable'
         && (newEntity || !quote || restBlocksQuote(nextSource, row.security_code, quote.t)));
     const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
+    // 只延续同一外壳已采纳的显式空价遮蔽，候选归属已由 snapshotCandidates 核对。
+    const keepEmptyPrice = !sameDay && candidate?.quote.price === null && old?.quote?.price === null
+      && sameQuote(old.quote, candidate.quote) && !!row.quote && compareNotificationTime(old.quote.t, row.quote.t) > 0;
     const unnumberedCorrection = candidate && !candidate.canCorrect && row.quote
       && sameQuoteTime(candidate.quote.t, row.quote.t) && !sameQuote(candidate.quote, row.quote);
-    const useCached = quote && sameDay && protect && !authoritative && !unnumberedCorrection && cachedQuoteWins(quote, row.quote);
+    const useCached = quote && (sameDay || keepEmptyPrice) && protect && !authoritative
+      && !unnumberedCorrection && cachedQuoteWins(quote, row.quote);
     if (!useCached || (candidate && !sameQuote(quote, candidate.quote))) candidates?.delete(row.security_code);
     if (!useCached) return withQuoteFreshness(row, row.quote?.t, freshness);
     if (retainedFinal && nextSource) nextSource.finalQuotes.set(row.security_code, quote);
     const fallback = old && old.suggestion?.id === row.suggestion?.id ? old.data_as_of : row.data_as_of;
-    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, { fallback });
+    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, { fallback, liveStream: keepEmptyPrice });
     // 304 也可复用同一外壳内已有的 HTTP 报价组，包括它的可空截至。
     const keepAsOf = read.revalidated && !candidate && old && !old.suggestion && !row.suggestion;
     const result = keepAsOf && next.data_as_of !== old.data_as_of ? { ...next, data_as_of: old.data_as_of } : next;

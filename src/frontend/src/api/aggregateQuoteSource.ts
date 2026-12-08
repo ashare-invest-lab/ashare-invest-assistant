@@ -152,8 +152,11 @@ export function snapshotCandidates(query: Query, source: Source) {
   for (const [code, candidate] of state.candidates) {
     const crossing = candidate.sourceDate !== source.snapshot.trade_date;
     const accountKnown = candidate.account === null || (typeof candidate.account === 'string' && candidate.account.trim() !== '');
+    // 旧外壳仍可保留已显示的异日空价。新外壳复用候选时仍要求项级日期匹配。
+    const pendingEmpty = !crossing && !!candidate.owner && accountKnown && candidate.quote.price === null
+      && candidate.tradeDate > source.snapshot.trade_date;
     if (!source.rows.has(code) || candidate.account !== source.snapshot.account_id
-      || candidate.tradeDate !== source.snapshot.trade_date
+      || (candidate.tradeDate !== source.snapshot.trade_date && !pendingEmpty)
       || candidate.owner !== source.owner || (crossing && (!candidate.owner || !accountKnown))) state.candidates.delete(code);
   }
   return state.candidates;

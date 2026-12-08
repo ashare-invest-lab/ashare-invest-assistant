@@ -137,8 +137,8 @@ function isQuoteReplay(current: QuoteValues, patch: QuotePatch): boolean {
 }
 
 function keepsCloseEvidence(current: QuoteValues, patch: QuotePatch): boolean {
-  // 仅清空幅额时，沿用同一瞬时的原 t，使收盘证据仍能按原串核对。
-  return patch.price !== null && sameQuoteTime(current.t, patch.t) && quoteDecimalsEqual(current, {
+  // 实际清空幅额时，收盘证据只适用于同一项级 t 原串。
+  return patch.price !== null && current.t === patch.t && quoteDecimalsEqual(current, {
     price: patch.price,
     change_pct: patch.change_pct ?? current.change_pct,
     amount: patch.amount ?? current.amount,
@@ -154,7 +154,7 @@ type HttpQuoteRow = Pick<TerminalRow, keyof CachedQuoteRow>;
 
 function updateQuoteRows<T extends CachedQuoteRow>(
   qc: QueryClient, key: QueryKey, rows: T[], freshness: QuoteFreshnessOptions, snapshot: Aggregate, source: ReturnType<typeof aggregateSource>,
-  patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>,
+  patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>, directUnnumbered = false,
 ): T[] {
   let changed = false;
   const nextRows = rows.map((row) => {
@@ -167,7 +167,8 @@ function updateQuoteRows<T extends CachedQuoteRow>(
       if (!canCorrect && !replay && sameQuoteTime(row.quote?.t, t)) return row;
       accepted?.add(row.security_code);
       const previous = row.quote;
-      const quote = replay && previous && (price !== null || !hasCloseEvidenceFields(previous))
+      const replaceOriginalTime = directUnnumbered && previous?.t !== t;
+      const quote = replay && previous && !replaceOriginalTime && (price !== null || !hasCloseEvidenceFields(previous))
         ? previous
         : previous && keepsCloseEvidence(previous, patch)
           ? { ...previous, price, change_pct, amount }
@@ -184,7 +185,9 @@ function updateQuoteRows<T extends CachedQuoteRow>(
   return changed ? nextRows : rows;
 }
 
-function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>) {
+function updateAggregateQuotes(
+  qc: QueryClient, patches?: ReadonlyMap<string, QuotePatch>, canCorrect = false, accepted?: Set<string>, directUnnumbered = false,
+) {
   for (const [key, snapshot] of qc.getQueriesData<CachedAggregate>({
     predicate: query => AGGREGATES.some(([name]) => query.queryKey[0] === name),
   })) {
@@ -194,10 +197,10 @@ function updateAggregateQuotes(qc: QueryClient, patches?: ReadonlyMap<string, Qu
     const sourceSnapshot = snapshot as Aggregate;
     const source = aggregateSource(qc, key, sourceSnapshot) ?? recordAggregateSource(qc, key, sourceSnapshot, false);
     if ('rows' in snapshot) {
-      const rows = updateQuoteRows(qc, key, snapshot.rows, options, sourceSnapshot, source, patches, canCorrect, accepted);
+      const rows = updateQuoteRows(qc, key, snapshot.rows, options, sourceSnapshot, source, patches, canCorrect, accepted, directUnnumbered);
       if (rows !== snapshot.rows) qc.setQueryData(key, { ...snapshot, rows });
     } else {
-      const items = updateQuoteRows(qc, key, snapshot.focus.items, options, sourceSnapshot, source, patches, canCorrect, accepted);
+      const items = updateQuoteRows(qc, key, snapshot.focus.items, options, sourceSnapshot, source, patches, canCorrect, accepted, directUnnumbered);
       if (items !== snapshot.focus.items) qc.setQueryData(key, { ...snapshot, focus: { ...snapshot.focus, items } });
     }
   }
@@ -267,7 +270,8 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
       }
       if (!byCode.size) return false;
       const accepted = new Set<string>();
-      updateAggregateQuotes(qc, byCode, e.id !== null, accepted);
+      const directUnnumbered = !revisions && e.id === null;
+      updateAggregateQuotes(qc, byCode, e.id !== null, accepted, directUnnumbered);
       const freshness = individualQuoteFreshness(qc);
       for (const [code, patch] of byCode) {
         const key = ['quotes', code] as const;
@@ -279,10 +283,10 @@ function projectStreamEvent(qc: QueryClient, e: ParsedStreamEvent, nowMs: number
           // 只有传输入口持有续传序列，无号帧不能作为同刻更正。
           if (revisions && e.id === null && !replay && sameQuoteTime(old.t, patch.t)) return undefined;
           accepted.add(code);
-          if (!replay && (revisions || e.id !== null)) recordStreamQuoteChange(query);
+          if (!replay) recordStreamQuoteChange(query, patch, !directUnnumbered);
           // 无号直接投影遇到时点原串变更时，换整组并清证。传输重发沿用原组。
-          const replaceOriginalTime = !revisions && e.id === null && old.t !== patch.t;
-          const clearEvidence = replaceOriginalTime || !keepsCloseEvidence(old, patch);
+          const replaceOriginalTime = directUnnumbered && old.t !== patch.t;
+          const clearEvidence = replaceOriginalTime || patch.price === null || (!replay && !keepsCloseEvidence(old, patch));
           const next = { ...old, ...(!replay || replaceOriginalTime ? patch : { name: patch.name }) };
           if (!clearEvidence) next.t = old.t;
           next.data_as_of = next.t;

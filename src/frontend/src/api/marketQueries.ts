@@ -68,8 +68,12 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   if (hasLicenceGap(incoming)) return incoming;
   if (revalidated && isEmptyMarketQuote(incoming)) return current;
   const streamChanged = read && streamRevisions.get(read.query) !== read.streamRevision;
+  const strictlyNewer = current.t && incoming.t && zonedQuoteTime(current.t) !== null && zonedQuoteTime(incoming.t) !== null
+    && compareNotificationTime(current.t, incoming.t) > 0;
   if (read && !revalidated && current.data_status === 'unavailable') {
-    // 请求期间经传输更新的报价继续择侧，含可信时点的显式空价。
+    // 已采纳的 SSE 空价在请求发起前也能遮蔽严格更早的报价。
+    if (strictlyNewer && current.price === null && streamEmptyTimes.get(read.query) === current.t) return current;
+    // 同刻更正仍须在本次请求期间发生。
     if (!streamChanged || zonedQuoteTime(current.t) === null
       || (current.price !== null && (typeof current.price !== 'string' || !isQuoteDecimal(current.price)))) return incoming;
   }
@@ -87,8 +91,7 @@ function mergeQuote(current: QuoteItem | null | undefined, incoming: QuoteItem |
   if (read && !revalidated && incoming.t && !restoresClose
     && (streamChanged || (current !== read.before && (!read.before || !sameQuote(current, read.before))))
     && cachedQuoteWins(current, incoming)) return current;
-  return current.t && incoming.t && zonedQuoteTime(current.t) !== null && zonedQuoteTime(incoming.t) !== null
-    && compareNotificationTime(current.t, incoming.t) > 0 ? current : incoming;
+  return strictlyNewer ? current : incoming;
 }
 
 // 每个 HTTP 结果有独立对象身份，包括预选为空的结果。只有最终胜方进入报价缓存。
@@ -104,9 +107,12 @@ interface QuoteRequest {
 }
 
 const streamRevisions = new WeakMap<Query, symbol>();
+const streamEmptyTimes = new WeakMap<Query, string>();
 
-export function recordStreamQuoteChange(query: Query) {
-  streamRevisions.set(query, Symbol());
+export function recordStreamQuoteChange(query: Query, quote: { price: string | null; t: string }, canRevise: boolean) {
+  if (canRevise) streamRevisions.set(query, Symbol());
+  if (quote.price === null) streamEmptyTimes.set(query, quote.t);
+  else streamEmptyTimes.delete(query);
 }
 
 const quoteRequests = new WeakMap<QuoteCandidate, QuoteRequest>();
@@ -154,7 +160,10 @@ export function useQuote(code: string | undefined) {
         return current;
       }
       // SSE 会在进入此回调前为本次写入打标。只有 HTTP 胜出或清空才主动清标。
-      if (request?.query === query || !winner) forgetClearedEvidence(query);
+      if (request?.query === query || !winner) {
+        forgetClearedEvidence(query);
+        streamEmptyTimes.delete(query);
+      }
       return cleared ? winner : replaceEqualDeep(current, winner);
     },
     enabled: opt(code),
