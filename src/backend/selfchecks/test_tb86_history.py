@@ -79,6 +79,7 @@ def enable_synthetic(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_real_incomplete_notices_prevent_credential_access(
     context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(probe, "SingleConnection", FakeConnection)
     class Forbidden(dict):
         def get(self, key: str, default: object = None) -> object:
             if key == "MAIRUI_LICENCE":
@@ -244,6 +245,7 @@ def test_preflight_only_does_not_read_credential_or_dispatch(
 def test_cli_runtime_paths_still_require_explicit_authorization_flag(
     context: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(probe, "SingleConnection", FakeConnection)
     calls = []
 
     def execute(**kwargs: Any) -> Any:
@@ -259,7 +261,7 @@ def test_cli_runtime_paths_still_require_explicit_authorization_flag(
 
 
 def test_connection_never_reconnects() -> None:
-    connection = probe.SingleConnection()
+    connection = object.__new__(probe.SingleConnection)
     connection.connect_attempts = 1
     with pytest.raises(probe.HaltError, match="no_reconnect"):
         connection.connect()

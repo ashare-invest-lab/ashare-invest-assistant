@@ -89,3 +89,59 @@ def test_tb81_default_entry_does_not_create_run_or_touch_credential(
     result = json.loads(capsys.readouterr().out)
     assert result == {"outcome": "retired_use_formal_ingest"}
     assert list(tmp_path.iterdir()) == []
+
+
+def test_tb86_default_entry_and_execute_are_retired_before_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe = importlib.import_module("probes.tb86_history")
+
+    class ForbiddenEnvironment(dict):
+        def get(self, _key: str, _default: object = None) -> object:
+            if _key == "MAIRUI_LICENCE":
+                raise AssertionError("retired T-B86 read a credential")
+            return super().get(_key, _default)
+
+    monkeypatch.setattr(probe.os, "environ", ForbiddenEnvironment())
+    original_execute = probe.execute
+    monkeypatch.setattr(probe, "execute", _must_not_run)
+    counter = tmp_path / "counter"
+    secret = tmp_path / "credential"
+    args = ["--counter", str(counter), "--secret-path", str(secret)]
+
+    assert probe.main(["--execute-authorized-history", *args]) == 2
+    assert json.loads(capsys.readouterr().out)["outcome"] == "retired_use_formal_ingest"
+    monkeypatch.setattr(probe, "execute", original_execute)
+    result = original_execute(counter=counter, stop=tmp_path / "STOP", secret_path=secret, root=tmp_path)
+    assert result["outcome"] == "retired_use_formal_ingest"
+    with pytest.raises(probe.HaltError, match="retired_use_formal_ingest"):
+        probe.SingleConnection()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_tb86_preflight_remains_offline_and_never_reads_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe = importlib.import_module("probes.tb86_history")
+
+    class ForbiddenEnvironment(dict):
+        def get(self, _key: str, _default: object = None) -> object:
+            if _key == "MAIRUI_LICENCE":
+                raise AssertionError("T-B86 preflight read a credential")
+            return super().get(_key, _default)
+
+    counter = tmp_path / "counter"
+    counter.write_text(json.dumps({"schema": "T-B86/v1", "total": 0, "records": [], "halted": False}))
+    counter.chmod(0o600)
+    secret = tmp_path / "credential"
+    monkeypatch.setattr(probe.os, "environ", ForbiddenEnvironment())
+    monkeypatch.setattr(probe, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(probe, "execute", _must_not_run)
+
+    assert probe.main([
+        "--preflight-only", "--counter", str(counter), "--secret-path", str(secret)
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] == "offline_controls_ready"
+    assert result["credential_read"] is False
+    assert not secret.exists()

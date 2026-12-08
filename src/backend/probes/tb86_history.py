@@ -1,8 +1,9 @@
 # ruff: noqa: BLE001
-"""Explicitly authorized T-B86 history only. Never auto-run from workers/tests.
+"""Retired T-B86 history runner with offline preflight and injected test transport.
 
-Public-notice evidence is required BEFORE reading the authorized environment.
-No official-source fetches here: an upstream restriction must not cause fallback.
+Default execution is fail-closed before credentials, temporary files or network.
+Only tests that explicitly replace SingleConnection with a fake may run the algorithm.
+Public-notice evidence remains offline input; no official-source or vendor fallback is added.
 """
 
 from __future__ import annotations
@@ -154,8 +155,7 @@ def validate_notices(root: Path) -> None:
 
 class SingleConnection(http.client.HTTPSConnection):
     def __init__(self) -> None:
-        super().__init__("api.mairuiapi.com", timeout=25)
-        self.connect_attempts = 0
+        raise HaltError("retired_use_formal_ingest")
 
     def connect(self) -> None:
         if self.connect_attempts:
@@ -180,6 +180,13 @@ class SingleConnection(http.client.HTTPSConnection):
         super().connect()
 
 
+_RETIRED_CONNECTION = SingleConnection
+
+
+def live_entry_retired() -> bool:
+    return SingleConnection is _RETIRED_CONNECTION
+
+
 def execute(
     *,
     counter: Path = COUNTER,
@@ -187,6 +194,15 @@ def execute(
     secret_path: Path = TEMP_SECRET,
     root: Path = ROOT,
 ) -> dict[str, Any]:
+    if live_entry_retired():
+        return {
+            "task": "T-B86",
+            "outcome": "retired_use_formal_ingest",
+            "new_reserved_calls": 0,
+            "batch_total": None,
+            "temporary_secret_created": False,
+            "temporary_secret_deleted": None,
+        }
     logging.disable(logging.CRITICAL)
     http.client.HTTPConnection.debuglevel = 0
     result: dict[str, Any] = {
@@ -391,6 +407,10 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
+        return 2
+
+    if live_entry_retired():
+        print(json.dumps({"task": "T-B86", "outcome": "retired_use_formal_ingest", "new_calls": 0}))
         return 2
 
     def interrupted(_sig: int, _frame: Any) -> None:  # noqa: ANN401

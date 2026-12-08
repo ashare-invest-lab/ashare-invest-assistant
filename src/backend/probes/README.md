@@ -31,6 +31,8 @@ python3 run_all.py --dry-run p01 p02
 - `tb140_daily_bars.py`、`tb140_history_backfill.py`、`tb140_history_supervisor.py`
   的真实 CLI 与默认连接工厂：由正式 `daily-bars-backfill` / multiday / outbox 替代。
 - `tb81.py` 的真实会话入口：由正式 ingest 诊断与持久化证据替代。
+- `tb86_history.py` 的真实证书、临时文件与默认连接入口：由正式 ingest 单出口替代；
+  `--preflight-only` 仅保留权限、锁和账本状态检查，不读证书、不发请求。
 
 上述 TB 文件仅保留纯函数和测试显式注入的假传输算法；默认入口在读取证书、
 创建运行目录或账本之前失败。没有环境变量、命令行参数或真实 base URL 可以重新启用。
