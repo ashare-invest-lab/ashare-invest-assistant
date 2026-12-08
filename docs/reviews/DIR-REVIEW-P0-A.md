@@ -120,3 +120,25 @@
 
 - 原五条：**1 PASS（措辞建议）、2 PASS、3 PASS、4 PASS、5 PASS**。
 - 新 A 节：**未闭合，仍是阻断项**；修完第 95 行的 N1/对账证据边界后，可复审为 PASS。
+
+## R3 复审（2026-12-08 06:45 MST）
+
+- 被审返修：`cli/P0-A-READONLY@2d2e6ec9f332183b9f69a501da40eb6e7466d66a`（父 `c91ecb02`）；仅 `docs/reviews/DIR-P0-A-READONLY.md`，+3/−3，仍 148 行；无产品代码。
+- **R3 结论：PASS。** R2 唯一阻断项已闭合；R1/R2 原五条结论不变；未发现新的行号、事实或越界问题。
+
+### 逐条判定
+
+1. **A 节第 95 行：已闭合 PASS。** 新表述为“19:00 对账只落 `pipeline_runs`（`close_recon.py:107-130`）；下一轮维护心跳的 `enqueue_gaps` 在接入 `GapfillInputs.scan` 后重新执行 N1 判缺，不直接读取对账结果；实际入口 `inputs.classify`（`daily_bars_gapfill.py:336-364`），由 `daily_bars_consumer.py:1870-1877` 在 `gapfill` 非空时调用；窗口受 `GapfillInputs.held` [19:00,22:45)（`daily_bars_gapfill.py:200-210`）约束。”
+   - `close_recon.py:107-130` 确为 `insert(pipeline_runs)`；
+   - `enqueue_gaps` 在 `daily_bars_gapfill.py:361` 调用 `inputs.classify`，不是读取对账结果；
+   - `daily_bars_consumer.py:1872-1874` 仅在 `gapfill is not None` 时调用 `enqueue_gaps`；
+   - `held` 的 `19:00` 与 `BACKFILL_LATEST_START` 窗口在 `daily_bars_gapfill.py:206`。
+   - 该表述与代码一致，且明确保留“scan 接入前不自动生效”的前提。
+2. **表 1 `_resume` 行：已闭合 PASS。** 第 21 行现为“旧行状态不变、不被重发（`error_code` 可在 `:1299-1300` 更新）”，与 `_resume` 只更新旧行 error_code、不把状态改回 pending 的实现一致；`batch_seq+1`、`tick:1871,1930`、multiday 跳过仍准确。
+3. **第 7 行修订说明：已闭合 PASS。** 已记录首轮五处返修及第二轮“第 95 行对账证据来源 + 表 1 旧行措辞”改动，和本版 +3/−3 差量相符。
+4. **新事实、行号与越界：PASS。** 本轮改动仅两处；新增引用均能在当前 main 对上；未发现真实证券代码、持仓、价格或连接信息，未改被审分支、运行树、HALT 或数据库。
+5. **既有五条：全部维持 PASS。** `_resume`/RESUME_PENDING、出箱与 TB-09 行号、两类 apply 原子性、第 5 节 C 接缝比较与统一认领、第 7 节测试补齐及覆盖缺口说明均未被本版破坏。
+
+### R3 最终判定
+
+**PASS。** 报告可作为 P0-A 只读前置的当前版本；无产品代码、运行树或部署变更。建议后续按第 6/7 节把“同事务业务格认领 + 生产 heartbeat 装配 + 端到端验收”作为实现单的必要验收项。
