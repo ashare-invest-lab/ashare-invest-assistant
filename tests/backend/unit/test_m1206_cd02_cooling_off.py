@@ -362,7 +362,7 @@ class World:
         point: str | None,
         *,
         at: dt.datetime,
-        days: int = 3,
+        days: int | None = 3,
         level: str = "warning",
         unreferenced: tuple[dict[str, Any], ...] = (),
     ) -> None:
@@ -1482,6 +1482,19 @@ def test_retry_ignores_timestamp_only_on_cleared_row(
         f"no_source risk_event_id={payload['id']} issue=stop_loss_event_at"
         in caplog.text
     )
+
+
+@pytest.mark.parametrize("days", [None, 3], ids=["cooling-disabled", "cooling-enabled"])
+def test_new_risk_episode_rejects_future_trigger(world: World, days: int | None) -> None:
+    owner = world.owner()
+    tables = (risk_events, user_restrictions, suggestions, data_snapshots)
+    before = [world.rows(table) for table in tables]
+    assert before[:2] == [[], []]
+
+    with pytest.raises(ValueError, match=r"^risk_event_time_invalid$"):
+        world.record(owner, _bj(2, 11).isoformat(), at=_bj(2), days=days)
+
+    assert [world.rows(table) for table in tables] == before
 
 
 def test_retry_after_clear_rejects_future_stop_time(

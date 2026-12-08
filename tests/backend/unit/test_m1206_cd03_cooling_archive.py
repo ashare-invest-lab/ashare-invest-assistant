@@ -21,7 +21,8 @@ from unittest.mock import Mock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from httpx import Response
+from httpx import AsyncHTTPTransport, HTTPTransport, Response
+from redis import Redis
 from sqlalchemy import (
     Connection,
     CursorResult,
@@ -540,6 +541,31 @@ def test_archive_refreshes_single_reason_to_live_union(batch):
     assert (
         contents(batch.world, candidate_signal_events, reason_status_events) == history
     )
+
+
+def test_cooling_off_rejects_manual_release(batch: Batch) -> None:
+    sid = batch.add().candidate_signal_id
+    deadline = _bj(8)
+    batch.restrict(deadline)
+    batch.archive()
+    tables = (
+        non_executable_reasons, candidate_signals, candidate_signal_events, reason_status_events
+    )
+    before = contents(batch.world, *tables)
+    (reason,) = before[0]
+    (signal,) = before[1]
+    assert (reason.code, reason.status, reason.machine_checkable, reason.next_check_at) == (
+        "COOLING_OFF", "active", True, deadline
+    )
+    assert (reason.signal_id, signal.id, signal.state) == (sid, sid, "blocked")
+
+    response = batch.world.client(batch.owner).post(
+        f"/api/v1/non-executable-reasons/{reason.id}/release",
+        json={"confirm": True, "note": None},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "REASON_NOT_MANUALLY_RELEASABLE"
+    assert contents(batch.world, *tables) == before
 
 
 def test_delete_recomputes_finite_and_indefinite_deadlines(batch):
@@ -2658,13 +2684,20 @@ def test_illegal_direction_consumption_never_counts(
 @pytest.mark.parametrize(
     "target", ["drafted", "released", "dismissed", "expired", "invalidated", "superseded"]
 )
-@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed"])
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed", "braced", "hex32", "urn"])
 def test_legal_direction_consumption_accepts_uuid_spelling(
     batch: Batch, target: str, case: str
 ) -> None:
     sid, draft, mark, reason = _blocked_candidate_with_history(batch)
     lower = str(mark)
-    spelling = {"lowercase": lower, "uppercase": lower.upper(), "mixed": lower.capitalize()}
+    spelling = {
+        "lowercase": lower,
+        "uppercase": lower.upper(),
+        "mixed": lower.capitalize(),
+        "braced": "{" + lower + "}",
+        "hex32": mark.hex,
+        "urn": mark.urn,
+    }
     with batch.world.engine.begin() as conn:
         # 契约允许的历史出边由一次性隔离库夹具补齐。
         _history_event(conn, sid, "blocked", target, {"interruption_ids": [spelling[case]]})
@@ -4123,6 +4156,89 @@ def test_expired_candidate_intraday_publishes_stored_state(
     assert all(e["to_state"] != "expired" for e in _dismiss_history(batch, sid))
 
 
+def test_candidate_sse_replay_keeps_published_state(
+    batch: Batch, monkeypatch: pytest.MonkeyPatch, redis_url: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from fastapi import Request
+
+    from app.api.v1 import notifications
+    from app.auth.deps import get_redis, get_session_store
+    from app.intraday import engine as intraday
+    from app.notify.transport import publish
+
+    at = recent_session(batch) - dt.timedelta(days=1)
+    with batch.world.engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=at.date(), is_open=True))
+    eid = _runnable_event(batch, monkeypatch, seed_prior=False, at=at)
+    after_publish = at + dt.timedelta(seconds=1)
+    replay_at = at
+
+    class ReplayClock:
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return replay_at.astimezone(tz)
+
+    monkeypatch.setattr(intraday, "enqueue", lambda *_: None)
+    monkeypatch.setattr(notifications, "dt", SimpleNamespace(datetime=ReplayClock, UTC=dt.UTC))
+    # 初始重放完成后结束流，避免 TestClient 等待实时推送。
+    monkeypatch.setattr(Request, "is_disconnected", AsyncMock(return_value=True))
+    client = batch.world.client(batch.owner)
+    assert isinstance(client.app, FastAPI)
+    store = Mock()
+    store.get.return_value = SimpleNamespace(user_id=str(batch.user))
+    client.app.dependency_overrides[get_session_store] = lambda: store
+
+    prefix = f"p2n06:sse:{batch.user}:"
+    with Redis.from_url(redis_url, socket_timeout=2, socket_connect_timeout=2) as rds:
+        client.app.dependency_overrides[get_redis] = lambda: rds
+        try:
+            anchor = publish(rds, batch.user, "data_status", {"synthetic": True}, at)
+            assert intraday.handoff(batch.world.settings, eid, rds) == 1
+            ((signal,),) = contents(batch.world, candidate_signals)
+            assert signal.state in {"open", "blocked"}
+            headers = {"Last-Event-ID": anchor}
+            first = client.get("/api/v1/stream", headers=headers)
+            assert first.status_code == 200
+            assert first.headers["content-type"].startswith("text/event-stream")
+            (frame,) = [
+                frame for frame in first.text.split("\n\n")
+                if "event: candidate_signal" in frame.splitlines()
+            ]
+            identifier, event, data = frame.splitlines()
+            assert identifier.startswith("id: ")
+            assert int(identifier.removeprefix("id: ")) > int(anchor)
+            assert event == "event: candidate_signal"
+            assert data.startswith("data: ")
+            payload = json.loads(data.removeprefix("data: "))
+            assert (payload["id"], payload["state"]) == (str(signal.id), signal.state)
+
+            # 用隔离库虚构行模拟发布后的存储态变化和候选到期。
+            with batch.world.engine.begin() as conn:
+                conn.execute(
+                    update(candidate_signals)
+                    .where(candidate_signals.c.id == signal.id)
+                    .values(
+                        state="drafted", state_changed_at=after_publish, valid_until=after_publish
+                    )
+                )
+            http = client.get(f"{SIGNALS_PATH}/{signal.id}")
+            assert http.status_code == 200, http.text
+            assert (http.json()["id"], http.json()["state"]) == (str(signal.id), "expired")
+            ((updated,),) = contents(batch.world, candidate_signals)
+            assert updated.state == "drafted"
+
+            replay_at = after_publish
+            replayed = client.get("/api/v1/stream", headers=headers)
+            assert replayed.status_code == 200
+            assert replayed.text == first.text
+        finally:
+            keys = list(rds.scan_iter(match=prefix + "*"))
+            if keys:
+                rds.delete(*keys)
+
+
 def test_expired_candidate_aggregate_draft_and_release_visibility(batch: Batch) -> None:
     from app.aggregates import products
 
@@ -4555,6 +4671,121 @@ def test_refresh_validates_scope_before_rate_charge(
         for pid, s, _, _ in log
         if pid == attempts[0]
     )
+
+
+def test_manual_refresh_uses_frozen_snapshot(batch: Batch, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.api.v1 import suggestions as api
+    from app.auth.deps import get_redis
+    from app.db.tables.membership import entitlement_overrides
+    from app.ingest import egress
+    from app.ingest.owned_quotes import record_quote
+    from app.suggestions.models import SuggestionInput
+    from app.suggestions.service import snapshot_items
+
+    row = batch.add()
+    content = SuggestionInput(
+        security_code=CODE,
+        snapshot_id=uuid.uuid4(),
+        engine_policy_id=batch.policy.id,
+        feature_set_version=row.signal.feature_set_version,
+        conclusions=[row],
+        data_status=DataStatus.FRESH,
+        data_as_of=row.signal.data_as_of,
+        gaps=[],
+        suitable=[],
+        user_overridden=False,
+        created_at=BASE,
+    )
+    payload = snapshot_items(content)
+    now = BASE + dt.timedelta(seconds=2)
+
+    class RefreshClock:
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return now.astimezone(tz)
+
+    with batch.world.engine.begin() as conn:
+        assembly.persist(conn, batch.user, content.snapshot_id, payload, BASE)
+        licence = _id(
+            conn,
+            user_data_licences,
+            user_id=batch.user,
+            status="active",
+            seal_key_version=1,
+            ciphertext=b"",
+            licence_hmac=b"",
+            tier="free",
+            created_at=BASE,
+        )
+        conn.execute(
+            insert(entitlement_overrides).values(
+                user_id=batch.user, key="realtime.min_notify_interval_s", value=60
+            )
+        )
+    quote_at = BASE + dt.timedelta(seconds=1)
+    with batch.world.engine.begin() as conn:
+        quote = record_quote(
+            conn,
+            batch.world.settings,
+            licence_id=licence,
+            code=CODE,
+            observed_at=quote_at,
+            fetched_at=quote_at,
+            now=quote_at,
+            price=Decimal(37),
+            prev_close=Decimal(36),
+            is_suspended=False,
+        )
+    (snapshots,) = contents(batch.world, data_snapshots)
+    by_id = {snapshot.id: snapshot for snapshot in snapshots}
+    assert by_id[quote].items["price"] == "37"
+    assert by_id[content.snapshot_id].items == payload
+    ((candidate,),) = contents(batch.world, candidate_signals)
+    assert candidate.snapshot_id == row.signal.snapshot_id
+    monkeypatch.setattr(api, "dt", SimpleNamespace(datetime=RefreshClock, UTC=dt.UTC))
+    external_fetch = Mock(side_effect=AssertionError("手工刷新不能请求外部行情"))
+    monkeypatch.setattr(egress, "_https_get", external_fetch)
+    monkeypatch.setattr(HTTPTransport, "handle_request", external_fetch)
+    monkeypatch.setattr(AsyncHTTPTransport, "handle_async_request", external_fetch)
+    rds = Mock()
+    rds.set.return_value = True
+    client = batch.world.client(batch.owner)
+    assert isinstance(client.app, FastAPI)
+    client.app.dependency_overrides[get_redis] = lambda: rds
+
+    response = client.post("/api/v1/suggestions/refresh", json={"security_code": CODE})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["changed"] is True
+    assert result["superseded_id"] is None
+    suggestion = result["suggestion"]
+    assert suggestion["origin"] == "manual_refresh"
+    assert suggestion["snapshot_id"] == str(content.snapshot_id)
+    assert suggestion["candidate_signal_ids"] == [str(row.candidate_signal_id)]
+    assert dt.datetime.fromisoformat(result["data_as_of"]) == content.data_as_of
+    (strategy,) = suggestion["strategies"]
+    assert (strategy["instance_id"], strategy["action"], strategy["score"]) == (
+        str(row.instance_id), row.signal.proposed_action, row.signal.score
+    )
+    assert suggestion["evidence"] == [
+        {**item.model_dump(mode="json"), "id": f"{row.instance_id}:{item.id}"}
+        for item in row.signal.evidence
+    ]
+    ((saved,),) = contents(batch.world, suggestions)
+    assert (str(saved.id), saved.snapshot_id) == (suggestion["id"], content.snapshot_id)
+    body = saved.holding_context["suggestion_view"]
+    assert all(suggestion[key] == value for key, value in body.items())
+    expected_hash = hashlib.sha256(
+        json.dumps(
+            {key: value for key, value in body.items() if key != "snapshot_id"},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    assert saved.holding_context["input_hash"] == expected_hash
+    assert contents(batch.world, data_snapshots, candidate_signals) == [snapshots, [candidate]]
+    external_fetch.assert_not_called()
+    rds.set.assert_called_once_with(f"suggestion-refresh:{batch.user}:{CODE}", "1", nx=True, ex=60)
 
 
 @pytest.mark.parametrize("legacy", ["null_snapshot", "foreign_snapshot", "contradictory_instance"])
