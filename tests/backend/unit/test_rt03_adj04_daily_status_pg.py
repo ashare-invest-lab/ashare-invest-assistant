@@ -413,6 +413,65 @@ def test_rt03_daily_bars_injected_metadata(
 
 
 @pytest.mark.parametrize(
+    ("zero_write_metadata", "expected"),
+    [
+        pytest.param({}, "fresh", id="omitted"),
+        pytest.param(
+            {"fetched_at": at("17:10:01").isoformat()}, "partial", id="future"
+        ),
+        pytest.param({"fetched_at": "invalid"}, "partial", id="malformed"),
+        pytest.param({"fetched_at": None}, "partial", id="explicit-null"),
+    ],
+)
+def test_rt03_daily_bars_zero_write_metadata_controls_fresh(
+    world: SimpleNamespace,
+    sse: Mock,
+    zero_write_metadata: dict[str, object],
+    expected: str,
+) -> None:
+    engine: Engine = world.engine
+    for seq in (0, 1):
+        bid = enqueue_at(engine, FINAL, seq=seq)
+        assert (
+            consumer.process(
+                engine,
+                bid,
+                transport=world.transport,
+                grant_reader=lambda _: GRANT,
+                clock=lambda: FINAL,
+                stop=world.root / "STOP",
+                halt=world.root / "HALTED",
+            )
+            == "done"
+        )
+
+    with engine.connect() as conn:
+        written, covered = (
+            conn.execute(consumer.ITEMS.order_by(outbox.c.batch_seq)).mappings().all()
+        )
+    assert world.calls == [FIRST, SECOND]
+    assert written["stats"]["inserted"] == 2
+    assert written["stats"]["fetched_at"] == FINAL.isoformat()
+    assert covered["stats"]["inserted"] == 0
+    assert "fetched_at" not in covered["stats"]
+    if zero_write_metadata:
+        record_settlement(
+            engine,
+            covered["id"],
+            status="ok",
+            stats=covered["stats"] | zero_write_metadata,
+        )
+
+    # 发布写入批时，让两批都已结算，覆盖整日完成检查而非当前批的零写入短路。
+    consumer._publish_routine_close(engine, cast(Redis, sse), written, FINAL)
+    assert frames(sse) == [status_frame(expected, FINAL)]
+    if expected == "partial":
+        sse.set.assert_not_called()
+    else:
+        sse.set.assert_called_once()
+
+
+@pytest.mark.parametrize(
     "missing_tail", [True, False], ids=["missing-row", "ready-row"]
 )
 def test_rt03_daily_bars_quota_tail_requires_visible_rows(
