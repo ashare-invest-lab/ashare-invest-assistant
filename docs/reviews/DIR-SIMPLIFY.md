@@ -75,3 +75,13 @@
 - 没有逐个打开 185 个脚本核对内容，家族归类依据是文件名、修改时间与抽样开头；归档前应逐个复核。
 - Windows 任务计划「AI-Tmux-Watchdog」是否与 `watchdog-loop.sh` 同时触发，未从 Windows 侧核实；本报告只确认两个 shell 进程都在跑。
 - 没有检查 `runtime/` 与 `real/` 目录下的产物数量与引用。
+## 9. 落地记录（2026-12-08 04:33 MST）
+
+依据：编排者裁定 12-08 04:30 第 3 条（origin/orch/tmux-direction@c890f704）。本节只记录落地，第 2 至 6 节的清单结论未改。
+
+- 停 watchdog-loop：`tmux kill-session -t wd`，PID 82618 已退出；`idle-watch.sh`（PID 29012）保留。核实 Windows 任务计划里没有 AI-Tmux-Watchdog（只有 HuayinMetaWatchdog，Disabled），所以 `watchdog.sh` 此前只由该 loop 触发，停后不再运行。
+- 归档 9 个无活引用的危险脚本到 `cli-queue/attic/`，并写 `attic/README.md`；未删除、未改内容：`_rs-restart-00-1207.sh`、`_rs-restart-01-1207.sh`、`_rs-restart-01b-1207.sh`、`_rs-restart-02-1207.sh`、`_rs-restart-02b-1207.sh`、`orch-t22-restart.sh`、`_rs-recreate-00-1207.sh`、`ai5-send.sh`、`send-1650.sh`。
+- 留在原处并已列出：`_rs-restart-idle-1207.sh`（被 `cli-queue/orch-t22-m.sh` 第 6 行引用）、`tb09-clear.sh`（被 `cli-queue/mairui-audit-inv3-1208.sh` 第 7 行引用，ai.2 正在用，且是 TB-09 清闩的审计证据）。
+- 影响：`runtime/watchdog.log` 的 5 分钟心跳（含各席状态与 pending/lead_bad）停止产生；闲置报警由 `idle-watch.sh` 承担。`watchdog.sh` 已知的两处错指向（第 92 行 role_prog、第 173 行旧组长 memory）随停用一并消失，将来若恢复需先修。
+- 落地回执：`cli-queue/done/DIR-SIMPLIFY-LAND.result.md`。
+
