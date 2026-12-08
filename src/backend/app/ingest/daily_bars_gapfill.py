@@ -296,6 +296,9 @@ class GapfillInputs:
             states.setdefault(obs.cell, set()).add((obs.status, obs.reason))
         missing, early = set(), set()
         for cell, evidence in states.items():
+            if evidence == {("missing", "snapshot_fallback")}:
+                missing.add(cell)
+                continue
             if any(status == "early_not_final" for status, _ in evidence):
                 early.add(cell)
                 continue
@@ -343,7 +346,9 @@ class GapfillInputs:
                     "undetermined", "conflict", "unreadable", "early_not_final",
                 }:
                     return None, reason
-                if (obs.status, obs.reason) != ("missing", "daily_bar_missing"):
+                if obs.status != "missing" or obs.reason not in {
+                    "daily_bar_missing", "snapshot_fallback",
+                }:
                     return False, obs.reason
                 reason = "send_uncertain"
                 return self.outstanding(conn, cell, current), reason
@@ -371,16 +376,16 @@ class GapfillInputs:
             return None
         if cell.code in sent:
             return False
-        exists = conn.scalar(
-            select(daily_bars.c.code)
-            .where(
+        row = conn.execute(
+            select(daily_bars.c.source, daily_bars.c.source_licence_id).where(
                 daily_bars.c.code == cell.code,
                 daily_bars.c.trade_date == cell.day,
                 daily_bars.c.adj_type == "none",
             )
-            .limit(1)
-        )
-        if exists is not None:
+        ).one_or_none()
+        if row is not None and (
+            row.source != "mairui_snapshot" or row.source_licence_id != cell.licence
+        ):
             return False
         attempted = prior_attempts(conn, cell.owner, cell.day)
         if attempted is None:

@@ -11,6 +11,7 @@ from functools import partial
 from redis import Redis
 from sqlalchemy import Connection, and_, func, or_, select
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import MultipleResultsFound
 
 from app.aggregates.service import select_account
 from app.bj_offline_volume import CodeReject, market_of
@@ -179,8 +180,10 @@ def _daily_evidence(conn: Connection, cell: DailyGap, now: dt.datetime) -> Obser
         if now < final_at(day):
             return Observation(cell, "undetermined", "final_time_pending")
         return Observation(cell, "missing", "daily_bar_missing")
+    if row.source_licence_id == cell.licence and row.source == "mairui_snapshot":
+        return Observation(cell, "missing", "snapshot_fallback")
     if row.source != "mairui" or row.source_licence_id != cell.licence:
-        return Observation(cell, "unreadable", "source_unverified")
+        return Observation(cell, "undetermined", "daily_row_unreadable")
     if row.fetched_at < dt.datetime.combine(day, dt.time(15), BEIJING):
         return Observation(cell, "unreadable", "intraday_row")
     if row.is_suspended is True:
@@ -288,7 +291,7 @@ def _scopes(
 
 def scan_n1(
     conn: Connection, now: dt.datetime, *, scopes: ScopeReader | None = None
-) -> list[Observation | UnverifiedRange]:
+) -> list[Observation | UnverifiedRange] | None:
     result: list[Observation | UnverifiedRange] = []
     try:
         approvals = _scopes(conn, now, scopes, None)
@@ -308,9 +311,11 @@ def scan_n1(
         if days is None and not scope.codes:
             result.append(UnverifiedRange(scope.owner, scope.version, scope.dates))
         for day in sorted(scope.dates):
-            result.extend(
-                _observe(conn, scope, day, scope.codes, None if days is None else days[day], now)
-            )
+            opened = None if days is None else days[day]
+            try:
+                result.extend(_observe(conn, scope, day, scope.codes, opened, now))
+            except MultipleResultsFound:
+                return None
     return result
 
 
@@ -379,7 +384,7 @@ def inspect_cell(
                     )
                 )
         return Observation(cell, "excluded", "outside_approval")
-    except CoverageUnverifiedError:
+    except (CoverageUnverifiedError, MultipleResultsFound):
         return None
 
 

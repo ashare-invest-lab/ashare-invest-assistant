@@ -10,6 +10,7 @@ import uuid
 from functools import partial
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 import redis
 import yaml
@@ -38,11 +39,29 @@ OWNER, LICENCE, RID = (uuid.UUID(int=i) for i in (8001, 8002, 8003))
 
 
 @pytest.fixture
-def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
+def pg_world(request, monkeypatch, tmp_path, repo_root):
+    from sqlalchemy.engine import make_url
+
+    dsn = os.environ.get("AIA_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("未提供 AIA_TEST_DATABASE_URL")
+    url = make_url(dsn)
+    if (
+        url.query
+        or url.host not in {"127.0.0.1", "localhost", "::1"}
+        or url.database in {"aia", "aia_0057"}
+    ):
+        pytest.skip("联动夹具需要独立的回环测试库")
+    try:
+        with psycopg.connect(url.set(drivername="postgresql").render_as_string(hide_password=False),
+                             connect_timeout=2):
+            pass
+    except psycopg.OperationalError:
+        pytest.skip("隔离 PostgreSQL 不可达")
     # Register only these fictional symbols with the exchange classifier for this test.
     fictional_sh = tuple(code.removesuffix(".SH") for code in CODES)
     monkeypatch.setattr(bj_offline_volume, "_SH", bj_offline_volume._SH + fictional_sh)
-    engine = isolated_pg
+    engine = request.getfixturevalue("isolated_pg")
     with engine.begin() as conn:
         conn.execute(
             insert(users).values(
@@ -121,8 +140,6 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
         NOW + dt.timedelta(days=1),
         "fictional-grant",
     )
-    client = redis.Redis.from_url(redis_url)
-    key = "gapfill-test:" + uuid.uuid4().hex
     w = SimpleNamespace(
         rates=core.cfg,
         engine=engine,
@@ -130,19 +147,25 @@ def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):
         calls=calls,
         receipts=[],
         grant=grant,
-        client=client,
-        key=key,
+        key="gapfill-test:" + uuid.uuid4().hex,
         observations=[(OWNER, DAY, code) for code in CODES[:3]],
         booked={CODES[2]},
         planned=set(),
         states={},
         stamp=NOW,
     )
+    return w
+
+
+@pytest.fixture
+def world(pg_world, redis_url):
+    w = pg_world
+    w.client = redis.Redis.from_url(redis_url)
     try:
         yield w
     finally:
-        client.delete(key)
-        client.close()
+        w.client.delete(w.key)
+        w.client.close()
 
 
 def sources(w):
@@ -1018,7 +1041,6 @@ def test_gapfill_quota_unknown_sends_zero(world, reader_fails):
     def quota(conn, cell, now):
         if reader_fails:
             conn.exec_driver_sql("SELECT 1 / 0")
-        return None
 
     inputs = replace(sources(w), quota=quota)
     result = enqueue_gaps(
@@ -1154,22 +1176,74 @@ def test_production_scan_requires_readable_ohlc_and_handles_suspension(world):
 
 @pytest.fixture
 def gapfill_world(request):
-    import psycopg
-    from sqlalchemy.engine import make_url
-
-    dsn = os.environ.get("AIA_TEST_DATABASE_URL")
-    if not dsn or not os.environ.get("AIA_TEST_REDIS_URL"):
-        pytest.skip("未提供隔离 PostgreSQL / Redis 测试地址")
-    url = make_url(dsn)
-    if url.host not in {"127.0.0.1", "localhost", "::1"} or url.database in {"aia", "aia_0057"}:
-        pytest.skip("联动夹具需要独立的回环测试库")
-    try:
-        with psycopg.connect(url.set(drivername="postgresql").render_as_string(hide_password=False),
-                             connect_timeout=2):
-            pass
-    except psycopg.OperationalError:
-        pytest.skip("隔离 PostgreSQL 不可达")
+    if not os.environ.get("AIA_TEST_REDIS_URL"):
+        pytest.skip("未提供隔离 Redis 测试地址")
     return request.getfixturevalue("world")
+
+
+@pytest.mark.xfail(strict=True, raises=psycopg.errors.CheckViolation,
+                   reason="待 P0-B 0059 迁移合入：mairui_snapshot 来源值 CHECK 不放行")
+@pytest.mark.parametrize("formal_arrives", [False, True], ids=["仍为快照", "派发前正式行已到"])
+def test_snapshot_gap_through_consumer(pg_world, formal_arrives):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from app.ingest.daily_bars_gapfill import DailyGap, QuotaEvidence, enqueue_gaps
+    from app.ingest.daily_bars_gapfill_production import build_gapfill_inputs
+    from sqlalchemy.exc import IntegrityError
+
+    w = pg_world
+    code = CODES[0]
+    scope = approved_scope(w, [code])
+    cell = DailyGap(OWNER, DAY, code, LICENCE, scope.version)
+    settings = SimpleNamespace(daily_bars_source="mairui", daily_bars_gapfill_enabled=True,
+                               ingest_paused_key=w.key)
+    inputs = build_gapfill_inputs(settings=settings, redis_client=Mock(exists=lambda _: False),
+                                  scopes=lambda *_: [scope], originals=originals(w))
+    proof = QuotaEvidence(NOW.date(), LICENCE, "daily_remaining", "虚构历史权益", True, 2)
+    quota_inputs = replace(inputs, quota=lambda *_: proof)
+    with w.engine.begin() as conn:
+        prove_owner_and_listing(conn)
+        # 仅在隔离测试库构造虚构库存，覆盖时也只更新同一物理键。
+        try:
+            conn.execute(insert(daily_bars).values(
+                code=code, trade_date=DAY, adj_type="none", source="mairui_snapshot",
+                source_licence_id=LICENCE, fetched_at=NOW, is_suspended=False,
+                open=8, high=8, low=8, close=8, volume=1, amount=8,
+            ))
+        except IntegrityError as exc:
+            if (isinstance(exc.orig, psycopg.errors.CheckViolation)
+                    and exc.orig.diag.constraint_name == "ck_daily_bars_source_allowed"):
+                raise exc.orig from exc
+            raise
+        obs, = inputs.scan(conn, NOW)
+        assert (obs.cell, obs.status, obs.reason) == (cell, "missing", "snapshot_fallback")
+        assert inputs.classify(conn, NOW) == ({cell}, set(), 0)
+        assert inputs.outstanding(conn, cell, None) is True
+
+    options = {"grant_reader": lambda _: w.grant, "clock": lambda: NOW,
+               "stop": w.root / "stop", "halt": w.root / "halt"}
+    result = enqueue_gaps(w.engine, inputs, **options)
+    assert (result.quota_unknown, result.enqueued) == (1, 0)
+    assert enqueue_gaps(w.engine, quota_inputs, **options).enqueued == 1
+    assert enqueue_gaps(w.engine, quota_inputs, **options).enqueued == 0
+    with w.engine.begin() as conn:
+        intent_id = conn.execute(select(outbox.c.id)).scalar_one()
+        assert quota_inputs.outstanding(conn, cell, None) is False
+        assert quota_inputs.needed(conn, cell, intent_id, NOW) is True
+        if formal_arrives:
+            conn.execute(update(daily_bars).where(
+                daily_bars.c.code == code, daily_bars.c.trade_date == DAY,
+                daily_bars.c.adj_type == "none", daily_bars.c.source == "mairui_snapshot",
+                daily_bars.c.source_licence_id == LICENCE,
+            ).values(source="mairui"))
+            assert quota_inputs.needed(conn, cell, intent_id, NOW) is False
+    w.empty_response = True
+    transport = fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: "")
+    assert consumer.process(w.engine, intent_id, transport=transport, gapfill=quota_inputs,
+                            **options) == "done"
+    assert [path for path, _ in w.calls] == ([] if formal_arrives else [fetcher.history_path(code)])
+    assert counts(w) == [1, 1]
 
 
 def test_frozen_denominator_and_target_membership(gapfill_world):
@@ -1342,6 +1416,7 @@ def test_production_requested_reentry_and_two_rounds(gapfill_world, state):
 
 def test_original_assignments_and_separate_attempt_paths(gapfill_world):
     from dataclasses import replace
+
     from app.ingest.daily_bars_gapfill import OriginalRequests
     from app.ingest.daily_bars_gapfill_production import requested_codes
     from app.marketdata import daily_bars_recovery as recovery
@@ -1379,6 +1454,7 @@ def test_original_assignments_and_separate_attempt_paths(gapfill_world):
 def test_snapshot_deadline_releases_before_egress(gapfill_world, monkeypatch):
     from contextlib import contextmanager
     from dataclasses import replace
+
     from app.ingest import daily_bars_gapfill as gaps
 
     w = gapfill_world
@@ -1404,6 +1480,7 @@ def test_snapshot_deadline_releases_before_egress(gapfill_world, monkeypatch):
 
 def test_unproven_scope_is_distinct_from_approved_empty(gapfill_world):
     from dataclasses import replace
+
     from app.ingest.daily_bars_gapfill import UnverifiedRange
     from app.ingest.daily_bars_gapfill_production import scan_n1
 
@@ -1434,6 +1511,7 @@ def test_old_licence_reserves_original_owner_cell(gapfill_world):
 
 def test_point_recheck_uses_original_approval_and_no_scan(gapfill_world):
     from dataclasses import replace
+
     from app.ingest.daily_bars_gapfill import DailyGap
     from app.ingest.daily_bars_gapfill_production import inspect_cell
 
@@ -1636,7 +1714,7 @@ def test_se1_damaged_marker_and_linked_directory_are_unknown(tmp_path):
     ({"volume": None}, "unreadable", "missing_volume"),
     ({"amount": None}, "unreadable", "missing_amount"),
     ({"is_suspended": True, "volume": 0}, "conflict", "suspension_trade_conflict"),
-    ({"source_licence_id": uuid.UUID(int=8004)}, "unreadable", "source_unverified"),
+    ({"source_licence_id": uuid.UUID(int=8004)}, "undetermined", "daily_row_unreadable"),
     ({"is_suspended": None}, "unreadable", "suspension_unverified"),
     ({}, "complete", "final_original"),
 ])
@@ -1646,8 +1724,10 @@ def test_visible_cell_evidence_keeps_uncertainty(fields, status, reason, monkeyp
     from app.ingest.daily_bars_gapfill import DailyGap
     from app.ingest.daily_bars_gapfill_production import _daily_evidence
 
-    values = dict(open=8, high=8, low=8, close=8, volume=1, amount=8, is_suspended=False,
-                  fetched_at=NOW, source_licence_id=LICENCE, source="mairui")
+    values = {
+        "open": 8, "high": 8, "low": 8, "close": 8, "volume": 1, "amount": 8,
+        "is_suspended": False, "fetched_at": NOW, "source_licence_id": LICENCE, "source": "mairui",
+    }
     values.update(fields)
     fake = Mock()
     fake.execute.return_value.one_or_none.return_value = SimpleNamespace(_mapping=values, **values)
@@ -1686,6 +1766,7 @@ def test_auto_version_requires_automatic_outbox():
 @pytest.mark.parametrize("opened", [None, False, True])
 def test_resume_booking_requires_open_billing_day(monkeypatch, opened):
     from unittest.mock import Mock
+
     from app.ingest import daily_bars_gapfill as gaps
 
     fake = Mock()
@@ -1748,6 +1829,7 @@ def test_freeze_after_buy_and_sale_does_not_expand_historical_membership(monkeyp
 
 def test_open_days_refuses_broken_calendar_before_point_lookup():
     from unittest.mock import Mock
+
     from app.ingest.daily_bars_gapfill_production import _open_days
 
     fake = Mock()
@@ -1767,6 +1849,7 @@ def test_open_days_refuses_broken_calendar_before_point_lookup():
 def test_target_listing_uses_delisting_day_and_visible_period(first, last, history, expected,
                                                             monkeypatch):
     from unittest.mock import Mock
+
     from app.ingest import daily_bars_gapfill_production as prod
 
     fake = Mock()

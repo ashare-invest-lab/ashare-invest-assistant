@@ -332,3 +332,4 @@ tests:
   - {"file": "tests/backend/unit/test_m1206_rt01_change_pct.py", "group": "parallel", "keywords": ["offline TestClient", "synthetic quote fixtures", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1206_mo03_overview_missing_change.py", "group": "parallel", "keywords": ["synthetic market rows", "Mock Connection", "no real PG/Redis/network"], "unverified": false}
   - {"file": "tests/backend/unit/test_m1206_mo03_daily_rows_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "Alembic", "虚构日线"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_gapfill_snapshot.py", "group": "parallel", "keywords": ["虚构同证快照", "数据库与入队替身"], "unverified": false}
