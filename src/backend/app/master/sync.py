@@ -34,6 +34,7 @@ from typing import Any, Final
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, Table, and_, func, insert, select, text, update
+from sqlalchemy.engine import Row as DatabaseRow
 
 from app.config_files import SecuritiesMaster
 from app.db.tables.market import (
@@ -383,6 +384,36 @@ def _ok_trade_dates_since(conn: Connection, source: str, since: dt.date | None) 
     return {r.d for r in conn.execute(q, {"src": source, "since": since})}
 
 
+def _lock_merge_rows(conn: Connection, snaps: Mapping[str, Snap]) -> dict[str, DatabaseRow[Any]]:
+    codes: set[str] = set()
+    list_exchanges: set[str] = set()
+    for snap in snaps.values():
+        if snap.status != "ok" or snap.repeat:
+            continue
+        source = SOURCES[snap.source]
+        if source.kind == "list":
+            list_exchanges.add(source.exchange)
+        codes.update(
+            sec_code(row.code, source.exchange)
+            for row in snap.rows
+            if isinstance(row, (ListRow, DelistRow))
+        )
+    # Missing-list updates also touch existing securities absent from the incoming list.
+    c = securities.c
+    missing = and_(
+        c.exchange.in_(list_exchanges),
+        c.type.in_(("stock", "cdr")),
+        c.listing_status.in_(("listed", "delisting_period")),
+    )
+    rows = conn.execute(
+        select(securities)
+        .where(c.code.in_(codes) | missing)
+        .order_by(c.code)
+        .with_for_update(key_share=True)  # FOR NO KEY UPDATE, compatible with history FKs
+    )
+    return {row.code: row for row in rows}
+
+
 def merge_lists(
     conn: Connection,
     snaps: Mapping[str, Snap],
@@ -390,7 +421,10 @@ def merge_lists(
     *,
     trade_date: dt.date,
     stats: Stats,
+    existing: Mapping[str, DatabaseRow[Any]] | None = None,
 ) -> None:
+    if existing is None:
+        existing = _lock_merge_rows(conn, snaps)
     lists = {s.source: s for s in snaps.values() if SOURCES[s.source].kind == "list"}
     delists = {
         SOURCES[s.source].exchange: s
@@ -423,22 +457,6 @@ def merge_lists(
             if ex in delists
             else set()
         )
-        existing = {
-            r.code: r
-            for r in conn.execute(
-                select(
-                    securities.c.code,
-                    securities.c.type,
-                    securities.c.exchange,
-                    securities.c.name,
-                    securities.c.listing_status,
-                    securities.c.risk_flag,
-                    securities.c.last_seen_on,
-                    securities.c.list_date,
-                    securities.c.field_sources,
-                ).where(securities.c.code.in_(list(current)) | (securities.c.exchange == ex))
-            )
-        }
         for code, r in sorted(current.items()):
             if r.code in dup:
                 continue
@@ -576,7 +594,10 @@ def merge_delists(
     *,
     trade_date: dt.date,
     stats: Stats,
+    existing: Mapping[str, DatabaseRow[Any]] | None = None,
 ) -> None:
+    if existing is None:
+        existing = _lock_merge_rows(conn, snaps)
     on_list: set[str] = set()
     for s in snaps.values():
         if SOURCES[s.source].kind == "list" and s.status == "ok":
@@ -590,18 +611,6 @@ def merge_delists(
             sec_code(r.code, ex): r
             for r in s.rows
             if isinstance(r, DelistRow) and r.code and r.delist_date
-        }
-        existing = {
-            r.code: r
-            for r in conn.execute(
-                select(
-                    securities.c.code,
-                    securities.c.exchange,
-                    securities.c.listing_status,
-                    securities.c.delist_date,
-                    securities.c.list_date,
-                ).where(securities.c.code.in_(list(rows)))
-            )
         }
         for code, r in sorted(rows.items()):
             if r.delist_date is None or code in on_list or r.delist_date > trade_date:
@@ -842,8 +851,10 @@ def apply_run(
         for f in fetched
     }
     stats = Stats()
-    merge_lists(conn, snaps, cfg, trade_date=trade_date, stats=stats)
-    merge_delists(conn, snaps, trade_date=trade_date, stats=stats)
+    # Both merge passes use the same locked rows before writing any history.
+    existing = _lock_merge_rows(conn, snaps)
+    merge_lists(conn, snaps, cfg, trade_date=trade_date, stats=stats, existing=existing)
+    merge_delists(conn, snaps, trade_date=trade_date, stats=stats, existing=existing)
     rn = snaps.get("szse_rename")
     if rn is not None and rn.status == "ok" and (rn.is_new or force_rebuild):
         rebuild_szse_names(conn, rn, trade_date=trade_date, stats=stats)
