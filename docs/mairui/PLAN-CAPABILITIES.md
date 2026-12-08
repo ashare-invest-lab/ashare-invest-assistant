@@ -35,39 +35,39 @@ M1208-MR-01 · 2026-12-08。用户给定套餐为**钻石版 + Quant Pro 增强�
 
 ## 汇总
 
-接口粒度有官网锚点出处 **246/246**。下表按 API 编号去重，建议接入指 P0、P1 中尚无生产业务接入的端点（仅探针或未接）。
+接口粒度有官网锚点出处 **246/246**。按 API 编号去重，P0 12 项、P1 28 项，合计 40 项；其中仅探针或未接的 23 项建议新增生产接入。
 
 | 页面 | 总数 | 已接 | 部分 | 仅探针 | 未接 | P0 | P1 | 建议接入 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | hsdata | 70 | 8 | 2 | 42 | 18 | 5 | 18 | 13 |
 | hszsdata | 16 | 2 | 0 | 3 | 11 | 2 | 1 | 1 |
-| hanalyse | 77 | 2 | 0 | 13 | 62 | 3 | 4 | 5 |
+| hanalyse | 77 | 2 | 0 | 13 | 62 | 2 | 5 | 5 |
 | bjdata | 28 | 0 | 2 | 0 | 26 | 2 | 0 | 0 |
 | kcdata | 3 | 0 | 1 | 0 | 2 | 1 | 0 | 0 |
 | jjhqdata | 17 | 0 | 0 | 0 | 17 | 0 | 1 | 1 |
 | jjdata | 15 | 0 | 0 | 0 | 15 | 0 | 0 | 0 |
 | factordata | 20 | 0 | 0 | 20 | 0 | 0 | 3 | 3 |
-| 合计 | 246 | 12 | 5 | 78 | 151 | 13 | 27 | 23 |
+| 合计 | 246 | 12 | 5 | 78 | 151 | 12 | 28 | 23 |
 
-P0 13 项（含须先另批验证的 api-71），P1 27 项，合计 40 项。建议新增生产接入 23 项（仅探针 20、未接 3）；另有部分接入 5 项需完善。若统计尚未完整接入的工作，共 28 项。
+建议接入的 23 项中仅探针 20、未接 3；另有部分接入 5 项需完善，共 28 项尚未完整接入。
 
 公开权益覆盖 242 项，企业专属 1 项，本证内测准入待核 3 项。两份文档共用以下编号，**共 14 项，其中 NV-11 已裁定（2026-12-08，编排者），尚有 13 项未验证**；每个编号按问题计一次。
 
 | 编号 | 未验证事项 | 核查依据与关闭条件 |
 |---|---|---|
 | NV-01 | 本证到期、各端点可达性、三项内测准入及首次收盘资格 | 核对开头所列两种到期记录和许可授权；初次收盘槽按近 30 日同证成功回执核验。内测见 [api-314](https://www.mairuiapi.com/hanalyse#api-314)。 |
-| NV-02 | 两个全市场报价共用频率 | 端点写每分钟 1 次，增强包写约 3 次；实际规则确认前，共享 60 秒间隔，失败也计。[券商源](https://www.mairuiapi.com/hsdata#api-245) · [网络源](https://www.mairuiapi.com/hsdata#api-264) · [增强包](https://www.mairuiapi.com/packs) |
+| NV-02 | 两个全市场报价共用频率 | 端点写每分钟 1 次，增强包写约 3 次；核清前共享 60 秒间隔。首轮卡内 api-245 ≤1 次，已发（含 HTTP 失败、超时）或未决即封槽；仅确证零 HTTP 的本地拒绝可在 17:15–17:30 原窗重新争槽。见设计 §2–3。[券商源](https://www.mairuiapi.com/hsdata#api-245) · [网络源](https://www.mairuiapi.com/hsdata#api-264) · [增强包](https://www.mairuiapi.com/packs) |
 | NV-03 | 本证实际限额 | 1201 §5 将专属服务器不限频归于钻石；官网列在企业档。常规钻石每分钟 6 千、可转债 3 千；取端点、许可、卡与总账最低值。[权益](https://www.mairuiapi.com/getlicence) · [常规](https://www.mairuiapi.com/hsdata#api-1) · [内测](https://www.mairuiapi.com/hanalyse#api-314) |
 | NV-04 | 可用因子字段和元数据计费权重 | 因子页列 85 个、上线 82 个、20 个接口；增强包列 77/19，旧日志列 68/19，FAQ 的空值口径也不同。按版本核字典；两个元数据端点仓内先各预留 1 次（`app/ingest/egress_limiter.py:52`）。[元数据](https://www.mairuiapi.com/factordata#api-317) · [增强包](https://www.mairuiapi.com/packs) · [FAQ](https://www.mairuiapi.com/faq) · [更新日志](https://www.mairuiapi.com/updatelog) |
 | NV-05 | 因子历史深度 | 增强包称自上市日起，仓内旧实测起点较晚。核可见起点，保留断档。[增强包](https://www.mairuiapi.com/packs)；`docs/mairui-fit-matrix.md:33`。 |
 | NV-06 | 区间资金流刷新频率 | 端点与 1201 §5 的 30/15 分钟说法有出入，确认前按较慢值预算。[api-273](https://www.mairuiapi.com/hsdata#api-273) |
 | NV-07 | 目标日 A 股覆盖、代码唯一性及跨品种范围 | 主数据逐层核对；科创分层，北交所、ETF、B 股另计。[全市场](https://www.mairuiapi.com/hsdata#api-245) · [多股](https://www.mairuiapi.com/hsdata#api-248) |
 | NV-08 | 快照终值、单位、金额百元取整及实际字段 | 官网未注单位；api-245 返回示例使用 api-264 的 fm/hs/lb/lt/sz 等字段，与自身字段表不符。核同日原始回执与正式日线，见设计 §2–3。[api-245](https://www.mairuiapi.com/hsdata#api-245) · [api-264](https://www.mairuiapi.com/hsdata#api-264) |
-| NV-09 | 停牌及零量行的可判性 | 全天停牌以同日可见 api-247 sf=1 为准。api-71 的 tp、cqcx 与 api-249 的 is 仅供旁证。另批一次验证 tp 是否覆盖全部在停股及文本格式稳定性；失败则 api-71 降回 P1。冲突、状态未知留分母待核。见设计 §2–3。[历史日线](https://www.mairuiapi.com/hsdata#api-247) |
-| NV-10 | 历史区间边界、截断、当日分钟清键、Pro 的 pc/sf 语义及盘后时段 | 科创板、创业板盘后固定价格交易 15:05–15:30 的交易所规则原文未取得，影子期逐码核 v、cje。另对回执逐日、逐格核对 st=et、et 包含性、页长与字段。策略粒度表「重点核实」。[日线](https://www.mairuiapi.com/hsdata#api-247) · [当日分钟](https://www.mairuiapi.com/hsdata#api-367) · [Pro 分钟](https://www.mairuiapi.com/hsdata#api-337) |
+| NV-09 | 停牌及零量行的可判性 | 编排者裁定首轮仅描述停牌、待核、零量，留上市分母，不阻断字段一致率，不作通过门槛。以同日可见 api-247 的 sf=1 且无正成交冲突判全天停牌；待核未解不得晋级。已有 api-249 的 is 仅作旁证，不另调。首轮不调 api-71；首轮比对之后再议是否升 P0 及验证调用，需另批。见设计 §3。[历史日线](https://www.mairuiapi.com/hsdata#api-247) |
+| NV-10 | 历史区间边界、截断、当日分钟清键、Pro 的 pc/sf 语义及盘后时段 | 科创板、创业板盘后固定价格交易 15:05–15:30 的交易所规则原文未取得，阻塞阶段 2 切换，不阻塞首轮。影子期逐码核 v、cje。另对回执逐日、逐格核对 st=et、et 包含性、页长与字段。策略粒度表「重点核实」。[日线](https://www.mairuiapi.com/hsdata#api-247) · [当日分钟](https://www.mairuiapi.com/hsdata#api-367) · [Pro 分钟](https://www.mairuiapi.com/hsdata#api-337) |
 | NV-11 | 金额精度 | **已裁定（2026-12-08，编排者）：** 成交额取快照 cje，精度百元（`amount_precision=hundred_yuan`），不为补精度再逐只取数；以后哪条策略确实需要精确成交额再议。契约、迁移与读口验收另行执行。见设计 §2、§4。 |
-| NV-12 | 异常补采 X 的上限校准 | 改前实发与覆盖已按 ai.3《MR-CALL-COUNT-1208》§二、四、五、八入表；X_max = 300 为架构设定，待用多日影子及库内 is_suspended／零量分层计数校准。见设计 §5。 |
-| NV-13 | 仓外入口退役、个人报价交集与时效 | 运维核实旧调度已停；按同证、同字段、时效统计可复用池。见盘点 §三、§五和设计 §4–5。 |
+| NV-12 | 异常补采 X 的上限校准 | X_max=300，未验证（架构设定）。校准前仅作占位上界，不作通过门槛。影子期每日记录待核＋时点不合格＋新股首日＋复牌按码去重只数，并用 SELECT 统计同证当日库内 is_suspended 和零量行数。取前 10 个交易日去重只数的 P95 和最大值，按 max(P95 × 1.5, 观测最大值) 向上取整到 50 的倍数，经编排者裁定写入执行卡。改前出处见 ai.3《MR-CALL-COUNT-1208》§二、四、五、八及设计 §5。 |
+| NV-13 | 仓外入口退役、个人报价交集与时效 | 运维核实旧调度已停；按同证、同字段、时效统计可复用池。早取观察回执不得用于收盘比对。见盘点 §三、§五和设计 §4–5。 |
 | NV-14 | 京市完整量价准入 | 按威胁模型及 PR #182 待合入契约独立验收，见设计 §3。 |
 
 ## 沪深 A 股（hsdata，70 项）
@@ -108,7 +108,7 @@ P0 13 项（含须先另批验证的 api-71），P1 27 项，合计 40 项。建
 | 实时交易 | [当天逐笔交易（api-56）](https://www.mairuiapi.com/hsdata#api-56) | `/hsrl/zbjy/股票代码` | 按只 | 无 | 交易时段约60分钟更新1次（盘后定稿） | 常规档¹ | 标准 | 可用 | 未接 | 逐笔成交超出当日日线和分钟复盘所需粒度。 | 不接 | 0 |
 | 实时交易 | [实时交易数据（券商数据源）（api-243）](https://www.mairuiapi.com/hsdata#api-243) | `/hsstock/real/time/股票代码` | 按只 | 无 | 实时 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p01_realtime.py:10 | 备选行情源，待证明确有覆盖或时效缺口再启用。 | P2 | 0 |
 | 实时交易 | [买卖五档盘口（api-244）](https://www.mairuiapi.com/hsdata#api-244) | `/hsstock/real/five/股票代码` | 按只 | 无 | 实时 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p01_realtime.py:15 | 盘口可补个股观察，日线和市场概览无需五档。 | P2 | 0 |
-| 实时交易 | [实时交易数据（全部 ｜ 券商数据源）（api-245）](https://www.mairuiapi.com/hsdata#api-245) | `/hsrl/ssjy/all` | 全市场一次（实时） | 无 | 实时 | 1分钟1次 | 包年/钻石或 Quant Pro | 可用 | 已接 · 写报价观察。app/marketdata/realtime_close.py:263 | 阶段 1 投影兜底；阶段 2 验收后仅合格行晋级正式。 | P0 | 盘中约 ≤240，盘后 1 |
+| 实时交易 | [实时交易数据（全部 ｜ 券商数据源）（api-245）](https://www.mairuiapi.com/hsdata#api-245) | `/hsrl/ssjy/all` | 全市场一次（实时） | 无 | 实时 | 1分钟1次 | 包年/钻石或 Quant Pro | 可用 | 已接 · 写报价观察。app/marketdata/realtime_close.py:263 | 阶段 1 投影兜底；阶段 2 验收后仅合格行晋级正式。 | P0 | 盘中约 ≤240，收盘批 0–1（首轮 ≤1 次，不含另批影子期） |
 | 实时交易 | [实时交易数据（多股）（api-248）](https://www.mairuiapi.com/hsdata#api-248) | `/hsrl/ssjy_more?stock_codes=股票代码1,股票代码2……股票代码20` | GET 批量 ≤20 股 | 无 | 实时 | 常规档¹ | 标准 | 可用 | 已接 · 个人实时报价。app/marketdata/realtime_collect.py:533 | 个人池需要高于分钟级的新鲜度，20 股共用一次。 | P0 | ≤960×⌈M/20⌉ |
 | 实时交易 | [实时交易数据（全部 ｜ 网络数据源）（api-264）](https://www.mairuiapi.com/hsdata#api-264) | `/hsrl/real/all` | 全市场一次（实时） | 无 | 交易时间段每1分钟 | 1分钟1次 | 包年/钻石或 Quant Pro | 可用 | 仅探针 · probes/p01_realtime.py:28 | 备选行情源，待证明确有覆盖或时效缺口再启用。 | P2 | 0 |
 | 实时交易 | [资金流向数据（api-273）](https://www.mairuiapi.com/hsdata#api-273) | `/hsstock/history/transaction/{stock_code}?st={起日}&et={止日}` | 按只+区间 | st/et 区间 | 交易时段约每30分钟更新 1 次 | 常规档¹ | 标准 | 可用 | 已接 · 受控区间采证。app/ingest/fund_flow_raw.py:362 | 持仓资金流趋势需同股多日明细，可一次覆盖二十个开市日。 | P1 | 每获批缺包 1 |
@@ -119,7 +119,7 @@ P0 13 项（含须先另批验证的 api-71），P1 27 项，合计 40 项。建
 | 行情数据 | [历史涨跌停价格（api-250）](https://www.mairuiapi.com/hsdata#api-250) | `/hsstock/stopprice/history/股票代码?st=开始时间&et=结束时间` | 按只+区间 | st/et 区间 | 每日0点 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p02_kline.py:53 | 限价校验影响持仓建议可交易性，缺失时按标的补历史。 | P1 | 0–M |
 | 行情数据 | [行情指标（api-263）](https://www.mairuiapi.com/hsdata#api-263) | `/hsstock/indicators/股票代码?st=开始时间&et=结束时间` | 按只+区间 | st/et 区间 | 每日下午16:30开始更新，预计20:00完成更新 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p02_kline.py:51 | 可补个股换手和行情指标；仅为指标另扫全市场成本高。 | P2 | 0 |
 | 行情数据 | [企业版历史数据【1m级别】（api-291）](https://www.mairuiapi.com/hsdata#api-291) | `/hsstock/vip/股票代码.市场/分时级别/除权方式?st=开始时间&et=结束时间&lt=最新条数` | 按只+区间 | st/et 区间 | 实时更新 | 常规档¹ | 企业专属 | 不可用 | 未接 | 接口限企业版，现有授权按公开档位排除。 | 不接 | 0 |
-| 基础信息 | [股票基础信息（api-249）](https://www.mairuiapi.com/hsdata#api-249) | `/hsstock/instrument/股票代码` | 按只 | 无 | 每日1点 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p02_kline.py:55 | is ≥1 为停牌天数，−1 为复牌；按需核异常码，仅作停牌旁证（NV-09）。 | P1 | 0–M |
+| 基础信息 | [股票基础信息（api-249）](https://www.mairuiapi.com/hsdata#api-249) | `/hsstock/instrument/股票代码` | 按只 | 无 | 每日1点 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p02_kline.py:55 | is ≥1 为停牌天数，−1 为复牌；首轮只用已有旁证（NV-09）。 | P1 | 首轮 0；其他用途按需 0–M |
 | 财务报表 | [资产负债表（api-255）](https://www.mairuiapi.com/hsdata#api-255) | `/hsstock/financial/balance/股票代码?st=开始时间&et=结束时间` | 按只+区间 | st/et 区间 | 每日0点 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p05_fundamental.py:8 | 资产负债、现金流与股本用于持仓风险，按披露增量取得原表。 | P1 | 各 0–M |
 | 财务报表 | [利润表（api-256）](https://www.mairuiapi.com/hsdata#api-256) | `/hsstock/financial/income/股票代码?st=开始时间&et=结束时间` | 按只+区间 | st/et 区间 | 每日0点 | 常规档¹ | 标准 | 可用 | 已接 · 受控原表采证。app/ingest/income_statement_raw.py:348 | 利润表按披露时点支撑持仓盈利分析，复用已采回执。 | P1 | 每获批缺包 1 |
 | 财务报表 | [现金流量表（api-257）](https://www.mairuiapi.com/hsdata#api-257) | `/hsstock/financial/cashflow/股票代码?st=开始时间&et=结束时间` | 按只+区间 | st/et 区间 | 每日0点 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p05_fundamental.py:8 | 资产负债、现金流与股本用于持仓风险，按披露增量取得原表。 | P1 | 各 0–M |
@@ -170,7 +170,7 @@ P0 13 项（含须先另批验证的 api-71），P1 27 项，合计 40 项。建
 
 | 分类 | 接口名与官网原文 | 路径 | 请求粒度 | 日期参数 | 更新时间 | 频率或额度 | 要求档位 | 本套餐 | 当前接入与代码 | 主线价值与取舍 | 优先级 | 建议 HTTP 次/交易日 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 投资参考 | [今日交易提示（api-71）](https://www.mairuiapi.com/hanalyse#api-71) | `/hitc/jrts` | 全市场一次（该专题范围） | 无 | 每日15:40 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p08_news.py:9 | tp（停牌）与 cqcx（恢复交易日）按「(股票代码)股票名称：说明」列示，作为日线采齐的独立旁证以缩小 X。条件 P0：先另批 1 次验证 tp 全量覆盖与文本解析稳定性；失败降回 P1，仍以 api-247 sf 为准（NV-09）。 | P0 | 接入后每日 1 次全市场专题、增 1 个解析器 |
+| 投资参考 | [今日交易提示（api-71）](https://www.mairuiapi.com/hanalyse#api-71) | `/hitc/jrts` | 全市场一次（该专题范围） | 无 | 每日15:40 | 常规档¹ | 标准 | 可用 | 仅探针 · probes/p08_news.py:9 | tp（停牌）、cqcx（恢复交易日）按「(股票代码)股票名称：说明」列示。首轮仅作停牌描述性统计，不调本接口；首轮比对之后再议是否升 P0 及验证调用，需另批（NV-09）。 | P1 | 首轮 0 |
 | 投资参考 | [融资融券交易总量（api-72）](https://www.mairuiapi.com/hanalyse#api-72) | `/hitc/rzrqzl` | 全市场一次（该专题范围） | 无 | 每日15:40 | 常规档¹ | 标准 | 可用 | 未接 | 融资余额变化可解释市场杠杆，数据滞后一交易日，适合复盘。 | P2 | 0 |
 | 投资参考 | [融资融券交易明细（api-73）](https://www.mairuiapi.com/hanalyse#api-73) | `/hitc/rzrqmx` | 全市场一次（该专题范围） | 无 | 每日15:40 | 常规档¹ | 标准 | 可用 | 未接 | 融资余额变化可解释市场杠杆，数据滞后一交易日，适合复盘。 | P2 | 0 |
 | 投资参考 | [大宗交易（api-74）](https://www.mairuiapi.com/hanalyse#api-74) | `/hitc/dzjy` | 全市场一次（该专题范围） | 无 | 每日15:40 | 常规档¹ | 标准 | 可用 | 未接 | 大宗成交可提示大额换手，适合事后复盘。 | P2 | 0 |
