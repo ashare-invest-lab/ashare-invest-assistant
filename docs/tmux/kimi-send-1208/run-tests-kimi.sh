@@ -7,7 +7,7 @@ set -u
 BASE="$(cd "$(dirname "$0")" && pwd)"
 PATCHED="$BASE/tmux-send.kimi-1208.sh"
 ORIG="$BASE/tmux-send.orig-logpath.sh"
-REAL_Q=/mnt/f/workspace/team/cli-queue
+MSGS="$BASE/msg"
 REAL="$BASE/real"
 MSG="$BASE/msg.txt"
 PASS=0; FAIL=0
@@ -55,13 +55,13 @@ fx_real_dirty_claude()       { cp "$REAL/claude-dirty-real-1835.txt" "$1/pre.txt
 fx_real_kimi_busy()          { printf '%s\n' "$KIMIMSG" > "$1/msg.txt"; cp "$REAL/kimi-idle-real-1835.txt" "$1/pre.txt"; cp "$REAL/kimi-idle-real-1835.mid.txt" "$1/mid-1.txt"; cp "$REAL/kimi-busy-real-1813.txt" "$1/post-1.txt"; }
 fx_real_opencode_transcript(){ cp "$REAL/opencode-sample-6.txt" "$1/pre.txt"; cp "$REAL/opencode-sample-6.mid.txt" "$1/mid-1.txt"; cp "$REAL/opencode-sample-6.post.txt" "$1/post-1.txt"; }
 fx_real_kimi_busy2()         { printf '%s\n' "$KIMIMSG" > "$1/msg.txt"; cp "$REAL/kimi-idle-real-1835.txt" "$1/pre.txt"; cp "$REAL/kimi-idle-real-1835.mid.txt" "$1/mid-1.txt"; cp "$REAL/kimi-busy-real-1907.txt" "$1/post-1.txt"; }
-fx_real_kimi_steer_queued()  { cp "$REAL_Q/msg-AI5-AI2-TB01-R2-REVIEW.txt" "$1/msg.txt"; cp "$REAL/kimi-busy-real-1907.txt" "$1/pre.txt"; cp "$REAL/kimi-busy-real-1907.mid.txt" "$1/mid-1.txt"; cp "$REAL/kimi-steer-queued-real-1910.txt" "$1/post-1.txt"; }
+fx_real_kimi_steer_queued()  { cp "$MSGS/msg-AI5-AI2-TB01-R2-REVIEW.txt" "$1/msg.txt"; cp "$REAL/kimi-busy-real-1907.txt" "$1/pre.txt"; cp "$REAL/kimi-busy-real-1907.mid.txt" "$1/mid-1.txt"; cp "$REAL/kimi-steer-queued-real-1910.txt" "$1/post-1.txt"; }
 fx_real_kimi_queued_preexisting() { cp "$REAL/kimi-steer-queued-real-1910.txt" "$1/pre.txt"; cp "$REAL/kimi-steer-queued-real-1910.mid.txt" "$1/mid-1.txt"; cp "$REAL/kimi-steer-queued-real-1910.txt" "$1/post-1.txt"; }
 # 2026-12-07 19:34 MST 受控真发送的三帧真实样本（%4 opencode）：发送前 / 输入框回显 / QUEUED 排队
 fx_real_opencode_queued()   { cp "$BASE/probe-msg.txt" "$1/msg.txt"; cp "$REAL/opencode-probe-pre-1934.txt" "$1/pre.txt"; cp "$REAL/opencode-probe-echo-1934.txt" "$1/mid-1.txt"; cp "$REAL/opencode-probe-queued-1934.txt" "$1/post-1.txt"; }
 
 # 2026-12-08 01:41 MST 真实帧（%4 opencode 长派单被面板文字误拦）：发送前 / 长消息在输入框且右侧面板同排 / Enter 后进 QUEUED
-fx_real_opencode_longmsg_panel()   { cp "$REAL_Q/msg-tb19-review-ai3.txt" "$1/msg.txt"; cp "$REAL/lead-frames/tb19-review-ai3/pre-014125.txt" "$1/pre.txt"; cp "$REAL/lead-frames/tb19-review-ai3/post-014132.txt" "$1/mid-1.txt"; cp "$REAL/lead-frames/tb19-review-ai3/enter-014206.txt" "$1/post-1.txt"; }
+fx_real_opencode_longmsg_panel()   { cp "$MSGS/msg-tb19-review-ai3.txt" "$1/msg.txt"; cp "$REAL/lead-frames/tb19-review-ai3/pre-014125.txt" "$1/pre.txt"; cp "$REAL/lead-frames/tb19-review-ai3/post-014132.txt" "$1/mid-1.txt"; cp "$REAL/lead-frames/tb19-review-ai3/enter-014206.txt" "$1/post-1.txt"; }
 fx_real_opencode_longmsg_panel_dirty() { fx_real_opencode_longmsg_panel "$1"; LC_ALL=C awk '{ if (index($0,"【TB-19 组长审")>0) print "  ┃  他人草稿：先别发"; print }' "$1/mid-1.txt" > "$1/mid-1.tmp" && mv "$1/mid-1.tmp" "$1/mid-1.txt"; }
 fx_real_opencode_longmsg_panel_indent() { fx_real_opencode_longmsg_panel "$1"; LC_ALL=C awk '{ if (index($0,"【TB-19 组长审")>0) print "  ┃                      他人缩进草稿：先别发"; print }' "$1/mid-1.txt" > "$1/mid-1.tmp" && mv "$1/mid-1.tmp" "$1/mid-1.txt"; }
 
@@ -210,12 +210,20 @@ if [ $# -eq 0 ]; then
     compare_orig "$name"
   done
   echo
-  real_panes
+  if [ "${TMUX_SEND_REAL_PANES:-0}" = 1 ]; then
+    real_panes
+  else
+    echo "===== real_panes 跳过：依赖本机真实窗格，新 clone 验收不适用（7 项，不计入 PASS）====="
+  fi
 fi
 
 echo "===== 汇总: PASS=$PASS FAIL=$FAIL ====="
-echo "===== 现役脚本未被改动核对 ====="
-sha256sum "$REAL_Q/tmux-send.sh"
+echo "===== 现役脚本核对（仓库克隆内不适用）====="
+if [ -n "${TMUX_SEND_LIVE:-}" ] && [ -f "${TMUX_SEND_LIVE}" ]; then
+  sha256sum "${TMUX_SEND_LIVE}"
+else
+  echo "SKIP live tmux-send.sh：仓库克隆不读取本机 cli-queue，本项不适用"
+fi
 echo "===== 被测脚本指纹 ====="
 sha256sum "$PATCHED" "$ORIG"
 [ "$FAIL" -eq 0 ]

@@ -62,8 +62,12 @@ run_case() {
 run_case deep 'PENDING:input-echo-with-prior-text-no-enter' 2 1
 run_case longspace 'DELIVERED' 0 2
 echo "===== r-next2 new regressions: PASS=$PASS FAIL=$FAIL ====="
-echo '=== active script (must remain unchanged) ==='
-sha256sum /mnt/f/workspace/team/cli-queue/tmux-send.sh
+echo '=== active script (repo clone: n/a) ==='
+if [ -n "${TMUX_SEND_LIVE:-}" ] && [ -f "${TMUX_SEND_LIVE}" ]; then
+  sha256sum "${TMUX_SEND_LIVE}"
+else
+  echo "SKIP live tmux-send.sh：仓库克隆不读取本机 cli-queue，本项不适用"
+fi
 echo '=== candidate ==='
 sha256sum "$PATCHED"
 [ "$FAIL" -eq 0 ]

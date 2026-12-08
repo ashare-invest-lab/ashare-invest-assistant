@@ -1,33 +1,34 @@
 #!/bin/bash
 # PW-TMUX-SEND-KIMI-COMPLETION-1208 新回归驱动（kimi 补全弹窗/正文污染）。
-# 只跑假 tmux 夹具，不碰真实窗格；帧由 kimi1208/mkframes.py 从 13:30/13:41/13:54 实帧派生。
+# 只跑假 tmux 夹具，不碰真实窗格；帧由 mkframes.py 从 13:30/13:41/13:54 实帧派生。
 # 用法: bash run-tests-kimi-completion.sh
 set -u
 BASE="$(cd "$(dirname "$0")" && pwd)"
 PATCHED="$BASE/tmux-send.kimi-1208.sh"
-FR="$BASE/kimi1208/frames"
-CASEBASE="$BASE/kimi1208/cases"
-Q=/mnt/f/workspace/team/cli-queue
+FR="$BASE/frames"
+CASEBASE="$BASE/cases"
+MSGS="$BASE/msg"
+REAL="$BASE/real"
 PASS=0; FAIL=0
 . "$BASE/frames.sh"
 
 fx_tb28() {
-  cp "$Q/msg-tb28-header-add.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb28-header-add.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb28_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb28_mid2.txt" "$1/mid-2.txt"
   cp "$FR/tb28_post.txt" "$1/post-1.txt"
 }
 fx_tb31() {
-  cp "$Q/msg-tb31-accept.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb31-accept.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb31_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb31_mid2.txt" "$1/mid-2.txt"
   cp "$FR/tb31_post.txt" "$1/post-1.txt"
 }
 fx_tb32() {
-  cp "$Q/msg-tb32-baseline.txt" "$1/msg.txt"
-  cp "$Q/tmp-tb01/real/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
+  cp "$MSGS/msg-tb32-baseline.txt" "$1/msg.txt"
+  cp "$REAL/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
   cp "$FR/tb32_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb32_mid2.txt" "$1/mid-2.txt"
   cp "$FR/tb32_post.txt" "$1/post-1.txt"
@@ -40,7 +41,7 @@ fx_popup_exact() {
   cp "$FR/popup_exact_post.txt" "$1/post-1.txt"
 }
 fx_pollution_popup() {
-  cp "$Q/msg-tb28-header-add.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb28-header-add.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb28_popup_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb28_popup_mid2.txt" "$1/mid-2.txt"
@@ -62,31 +63,31 @@ fx_poll_bareword() {
   cp "$FR/poll_bareword_mid1.txt" "$1/mid-1.txt"
 }
 fx_popup_unknown() {
-  cp "$Q/msg-tb32-baseline.txt" "$1/msg.txt"
-  cp "$Q/tmp-tb01/real/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
+  cp "$MSGS/msg-tb32-baseline.txt" "$1/msg.txt"
+  cp "$REAL/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
   cp "$FR/tb32_unknown.txt" "$1/mid-1.txt"
 }
 fx_popup_still() {
-  cp "$Q/msg-tb32-baseline.txt" "$1/msg.txt"
-  cp "$Q/tmp-tb01/real/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
+  cp "$MSGS/msg-tb32-baseline.txt" "$1/msg.txt"
+  cp "$REAL/lead-frames/tb32-baseline/pre-135416.txt" "$1/pre.txt"
   cp "$FR/tb32_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb32_still_mid2.txt" "$1/mid-2.txt"
 }
 fx_cleanup_still() {
-  cp "$Q/msg-tb28-header-add.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb28-header-add.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb28_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb28_still_mid2.txt" "$1/mid-2.txt"
 }
 fx_stream_busy() {
-  cp "$Q/msg-tb28-header-add.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb28-header-add.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb28_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb28_mid2.txt" "$1/mid-2.txt"
   cp "$FR/tb28_post_busy.txt" "$1/post-1.txt"
 }
 fx_stream_echo() {
-  cp "$Q/msg-tb28-header-add.txt" "$1/msg.txt"
+  cp "$MSGS/msg-tb28-header-add.txt" "$1/msg.txt"
   e_kimi_idle > "$1/pre.txt"
   cp "$FR/tb28_mid1.txt" "$1/mid-1.txt"
   cp "$FR/tb28_mid2.txt" "$1/mid-2.txt"
@@ -160,8 +161,12 @@ run_case stream_busy     'NOT-DELIVERED' 1 'LITERAL ESCAPE BSPACE:8 ENTER'
 run_case stream_echo     'PENDING:input-echo' 2 'LITERAL ESCAPE BSPACE:8 ENTER'
 
 echo "===== kimi completion: PASS=$PASS FAIL=$FAIL ====="
-echo '===== 现役脚本未被改动核对 ====='
-sha256sum "$Q/tmux-send.sh"
+echo '===== 现役脚本核对（仓库克隆内不适用）====='
+if [ -n "${TMUX_SEND_LIVE:-}" ] && [ -f "${TMUX_SEND_LIVE}" ]; then
+  sha256sum "${TMUX_SEND_LIVE}"
+else
+  echo "SKIP live tmux-send.sh：仓库克隆不读取本机 cli-queue，本项不适用"
+fi
 echo '===== 被测副本 ====='
 sha256sum "$PATCHED"
 [ "$FAIL" -eq 0 ]

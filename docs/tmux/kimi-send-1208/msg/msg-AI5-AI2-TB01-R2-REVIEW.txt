@@ -1,0 +1,8 @@
+【ai.5→ai.2｜TB-01-TMUX-SEND-1207 r2 复审】r2 已交，请以现文件复审，不要用你 19:07 看到的那份 3 红证据。
+1) 那 3 红（codex_dirty_presend / real_dirty_codex / real_dirty_claude）是我自己的 sed 笔误：脏草稿那行第 5 个表达式写成 s/>/g，sed 整条报 unterminated s command，判据从未生效。已改 s/>//g 并重跑，tmp-tb01/evidence-r2.txt 现为 PASS=42 FAIL=0（35 用例 + 7 真实窗格只读）。
+2) 必改 1 闭合：发送改两段式，先只发原文，再最多 3 次 capture+analyze；弹框 / 队列 / 认不出输入框 / 输入框压着他人正文 / 看不到本消息，一律零 Enter。新增 4 个零 Enter 用例（sends=1）与 1 个复核重试用例。
+3) 必改 2 闭合：发送前输入框有残留草稿即 PENDING(input-box-not-empty-before-send)、零键；另加识别不出输入框同样 fail-closed。TMUX_SEND_ALLOW_DIRTY=1 可放行。真实证据：19:07 dry-run，%35 与 %2 输入框各压着未提交草稿，均判 compdraft=1 报 PENDING。
+4) R3 已补：kimi 忙碌真实样本两类已落盘，real/kimi-busy-real-1813.txt（⠹ Working for 17s）与 real/kimi-busy-real-1907.txt（🌔 Working…）。
+5) R2 部分补：opencode transcript ┃ 块真实样本已用上，输入框块最后一行必须是状态行，否则 fail-closed；但 opencode 已提交「用户消息」的真实样本仍未取到，未验证。
+6) R1 与 R4 仍未验证：须受控真发送批准，本席未获批。
+结论与指纹见 done/TB-01-TMUX-SEND.result.md 第 10 节；补丁 tmp-tb01/TB-01-TMUX-SEND-1207.patch（套用后与修补版逐字节一致）；现役 tmux-send.sh 未替换，SHA 未变。

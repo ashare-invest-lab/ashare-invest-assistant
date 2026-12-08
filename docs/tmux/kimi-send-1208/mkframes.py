@@ -6,9 +6,9 @@
 import os, sys, textwrap
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-TB = os.path.normpath(os.path.join(BASE, '..'))
-Q = os.path.normpath(os.path.join(TB, '..'))
 OUT = os.path.join(BASE, 'frames')
+REAL = os.path.join(BASE, 'real')
+MSGS = os.path.join(BASE, 'msg')
 os.makedirs(OUT, exist_ok=True)
 
 def read(p):
@@ -99,12 +99,12 @@ def append_popup(lines):
     head = lines[:bottom + 1]
     return head + popup + tail
 
-tb28 = os.path.join(Q, 'tmp-tb01/real/lead-frames/tb28-header/post-133057.txt')
-tb31 = os.path.join(Q, 'tmp-tb01/real/lead-frames/tb31-accept/post-134039.txt')
-tb32 = os.path.join(Q, 'tmp-tb01/real/lead-frames/tb32-baseline/post-135425.txt')
-msg28 = open(os.path.join(Q, 'msg-tb28-header-add.txt'), encoding='utf-8').read().strip()
-msg31 = open(os.path.join(Q, 'msg-tb31-accept.txt'), encoding='utf-8').read().strip()
-msg32 = open(os.path.join(Q, 'msg-tb32-baseline.txt'), encoding='utf-8').read().strip()
+tb28 = os.path.join(REAL, 'lead-frames/tb28-header/post-133057.txt')
+tb31 = os.path.join(REAL, 'lead-frames/tb31-accept/post-134039.txt')
+tb32 = os.path.join(REAL, 'lead-frames/tb32-baseline/post-135425.txt')
+msg28 = open(os.path.join(MSGS, 'msg-tb28-header-add.txt'), encoding='utf-8').read().strip()
+msg31 = open(os.path.join(MSGS, 'msg-tb31-accept.txt'), encoding='utf-8').read().strip()
+msg32 = open(os.path.join(MSGS, 'msg-tb32-baseline.txt'), encoding='utf-8').read().strip()
 
 # tb28 / tb31：真实污染帧（正文末尾被插入 .agents/ 8 字符）、清理后、提交后
 write('tb28_mid1.txt', read(tb28))
