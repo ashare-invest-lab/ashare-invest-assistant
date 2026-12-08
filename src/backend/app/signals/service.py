@@ -137,7 +137,7 @@ def _draft_ids(raw: object) -> list[uuid.UUID]:
     if not isinstance(raw, list) or not all(isinstance(value, str) for value in raw):
         return []
     try:
-        return [uuid.UUID(value) for value in raw]
+        return [uuid.UUID(value.lower()) for value in raw]
     except ValueError:
         return []
 
