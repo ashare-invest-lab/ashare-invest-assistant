@@ -387,3 +387,8 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 ## 16:06 SYNC-MAIN-1208B 运维完成 → VERIFY-GO
 - 8080@main-live b0eff0d3（含 cde4dc74、7821517f），无迁移，cap=7 已读回；报告 reports/SYNC-MAIN-1208B-运维.md。
 - 现派 ai.3 按 TB-31@f2b65419 只读验收并与同步前基线对比；出问题只报，不回退，回退由运维执行。
+
+## 16:37 VERIFY 收下＋新派
+- SYNC-MAIN-1208B-VERIFY 收下：无 BLOCKED。I5/P2/X1 和 I2-I4 排 TB-38，北京 17:10 后（12-09 02:15 MST）由 ai.3 只读复核。
+- PR #905 已合入 main@3dc62ed8，TB-34/36 结案。
+- TB-37 派 ai.2（已闲 40 分钟以上）：只读复核 #903 r2@fcda2d4d 对 TB-35 问题的解决情况，以及 r2 新引入的问题；交付 done/TB-37-PR903-R2.result.md，timebox 30 分钟。主线：MR-01 首轮真调前数据可追溯。
