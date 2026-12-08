@@ -1,6 +1,6 @@
 # MR01-IMPL2 麦蕊首轮真调前的数据可追溯方案
 
-基线为本工作树及本地 origin/main@dd41f481。IMPL1 指 be/M1208-MR01-IMPL1@22b02510（本地头，远端 PR #900 头 63cd815a；引用行号以 22b02510 为准）。总设计为未合入的 #898@35fd6516，仅作只读依据，见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:63–94。本单交付方案、DDL 草案和验收规格。PR-1、PR-2 均待实施，首轮真调另依既有授权与执行卡。
+本方案 r2 以 #903 头 3f08b41d 为修改基线，现状代码以本地 origin/main@dd41f481 为依据。IMPL1 指 be/M1208-MR01-IMPL1@22b02510（本地头，远端 PR #900 头 63cd815a。引用行号以 22b02510 为准）。总设计为未合入的 #898@35fd6516，仅作只读依据，见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:63–94。本单交付方案、DDL 草案和验收规格。PR-1、PR-2 均待实施，首轮真调另依既有授权与执行卡。
 
 ## 1. B1 数据提交、批次完成、发布
 
@@ -29,10 +29,18 @@
 
 **方案**
 
-- 从实发请求向归一化和 upsert_daily_bars 传递请求 ID、发送时刻、outbox、页区间、同证引用、页实收、受控回执摘要和转换版本。普通表 daily_bar_request 仅登记可核已结算的真实请求，按 (request_id, requested_at) 指回日志复合主键；成员发布凭据 FK 绑定该不可变登记。源日志在时核同身份，因既有策略清理后须能用登记和受控回执复核。transport 键只核身份，pre_send、失败或无法定位的日志不作为凭据。发布只引用受控原始回执，库存不得反推原始 v。
+- 从实发请求向归一化和 upsert_daily_bars 传递请求 ID、发送时刻、outbox、页区间、同证引用、页实收、受控回执摘要和转换版本。普通表 daily_bar_request 仅登记有成功结算事件且可核实发的请求，按 (request_id, requested_at) 指回日志复合主键，并绑定同一占项尝试的 SETTLED 事件。成员发布凭据以外键绑定该不可变登记。源日志在时核同身份，因既有策略清理后须能用登记和受控回执复核。transport 键只核身份，pre_send、失败或无法定位的日志不作为凭据。发布只引用受控原始回执，库存不得反推原始 v。
 - 仅以唯一写入口的实际成功 INSERT、业务 UPDATE 或撤回认领版本，分别归档新旧业务值或追加删除墓碑。经同键锁串行后分配修订号，同一事务只发布同键最终版本。无变化的重发保留原版和原请求；冲突、DO NOTHING、迟到旧响应不转移归属。迟到检查使用同键任务日期及受控请求世代；顺序或更正授权不清时待核。BJ 默认拦截，包含 tdx_local，等待 PR #182 契约合入。门槛为共同单日可信双源至少 20 个不同合法代码，剔除任一源停牌或零量，逐码用 Decimal 精确核原始麦蕊 v × 100 与 tdx 股量。确认只在当前进程或会话有效，失败清旧确认，回滚不恢复，SQL 确认不授权写正式表。见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:58、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:110、docs/threat-model.md:23–33。
-- 固定 as_of 后先选同键在该时点最新的已提交版本（含未发布版与墓碑），再查该版的发布凭据。B 数据提交但尚未发布时缺参照，不能套 A；B 提交前可以按旧 as_of 回放 A。无法定位当前版本则缺证。保留 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:71 的最早实发选择，限定在同版本、窗内、有直接证据的候选中。首版一行版本只绑定一个实际写入请求，身份相同的重复登记幂等，身份相斥留冲突。compare 只读取与所选请求、回执摘要、同证和行定位一致的 api-247 回执，核两侧原始手量 × 100 的 Decimal 精确相等，已为股的量不得再乘。见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:69–74、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:107–113。
-- 替换锚点由行锁下读取的旧来源、实际 RETURNING 的新来源和版本生成。_replacement_audit 逐字段记录沿用，同一 replacement_id 关联结构化锚点与文件，即使零差异也写锚点。发布凭据核其 source、replaced_source、键和版本，冲突拒绝凭据并巡检。迟到 A 即使原量恰好与 B 相同也不能认作 B。
+- 固定 as_of 后按第 4 节查询选同键最新可见日线版本，再以 D 核业务区间，最后查该版的发布凭据。选择版本时包含未发布版与墓碑。选中关闭墓碑时该日无有效行。B 数据提交但尚未发布时缺参照，不能套 A。B 提交前可以按旧 as_of 回放 A。无法定位当前版本则缺证。保留 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:71 的最早实发选择，限定在同版本、窗内、有直接证据的候选中。首版一行版本只绑定一个实际写入请求，身份相同的重复登记幂等，身份相斥留冲突。compare 只读取与所选请求、回执摘要、同证和行定位一致的 api-247 回执，核两侧原始手量 × 100 的 Decimal 精确相等，已为股的量不得再乘。见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:69–74、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:107–113。
+- 替换锚点由行锁下读取的旧来源、实际 RETURNING 的新来源和版本生成。_replacement_audit 逐字段记录沿用，同一 replacement_id 关联结构化锚点与文件，即使零差异也写锚点。发布凭据核其 source、replaced_source、键、版本及同锚点的文件确认事件，冲突拒绝凭据并巡检。迟到 A 即使原量恰好与 B 相同也不能认作 B。
+
+### 占位审计记录（占项／认领）
+
+- 现状的 `reserve(mark=False)` 仅读查，`before_send=reserve` 才占业务页。`audit = dict(item["stats"])` 复制当前运行统计。`save_plan` 写 `plan/reserved/settled`。占项锁 outbox，首次设 `attempted_at`，需要时将 pending 改 running，并把页位置写 `stats.reserved`，有跳页时改 `stats.plan`。`release_unsent_reservation` 减 `reserved`、必要时清 `attempted_at`，回写 `stats=audit` 后提交。已占页可能从 `plan` 删除。这些字段可就地改，释放后无法仅从当前投影证明曾经占项。见 src/backend/app/ingest/daily_bars_consumer.py:543、src/backend/app/ingest/daily_bars_consumer.py:610–614、src/backend/app/ingest/daily_bars_consumer.py:697–705、src/backend/app/ingest/daily_bars_consumer.py:717–722、src/backend/app/ingest/daily_bars_consumer.py:762–811、src/backend/app/ingest/daily_bars_consumer.py:1099。
+- 现状的共享出口账 `ops.mairui_egress_limits` 在租约内锁 `scope` 并补缺行，拿槽后设出口 `token`。`mark_wire` 才加 `http_attempts/quota_units`，写 `last_quota_units` 和出口 `wire_charged`。结算更新 `finished_at`，清 `token/wire_charged`。明确发送前被拒可冲回尝试和单位，崩溃未决可触发暂停。这是共享节奏的可变投影。`ops.ingest_request_log` 的 `pre_send` 拒绝标记或 `wire` 行都不是业务页曾占项、实发或可发布的充分证据。见 src/backend/app/ingest/egress.py:590–607、src/backend/app/ingest/egress_limiter.py:89–105、src/backend/app/ingest/egress_limiter.py:110–152、src/backend/app/ingest/egress_limiter.py:155–174、src/backend/app/ingest/egress.py:815–877、src/backend/app/ingest/daily_bars_consumer.py:319–388、docs/n0-evidence-source.md:48、docs/n0-evidence-source.md:99。
+- 拟复用发送适配器在取槽前分配的 `attempt_id`，扩展传递到共享出口与消费者占项入口，串起出口令牌、outbox、运行号、同证引用、业务页及实际请求日志键。现有尝试标识生成见 src/backend/app/ingest/daily_bars.py:330–342。拿槽与 `SLOT_HELD`、业务认领与 `RESERVED`、扣账与 `CHARGED` 各在对应投影事务一并提交。业务认领按原门闩复核，锁内拒绝同一页已有活跃认领。`RESERVED` 保存占前后 `reserved`、`attempted_at` 和所占计划页及其原位置。共享账事件的 `scope_changes` 记录各 scope 的 token 状态、扣量和节奏字段前后值，`egress_slot_id` 对应出口账 token。一个尝试跨多 scope 只计一次。占项事务回滚或审计追加失败时停该次发送，已取得的出口槽按未发处理，原有门闩和限额保持不变。
+- 发送边界前登记 `WIRE_ADMITTED` 和候选日志键，此标记仍可能遇到最后一道发送拒绝。只有与同一 `attempt_id`、`token`、页和复合请求键一致，且可核实发成功及结算的 `SETTLED` 才可进入 `daily_bar_request`，再由待完成成员和发布凭据引用它。尚无实发请求的占项可独立保存。明确未进入 transport 时在对应释放事务追加 `RELEASED_UNSENT`（业务页）及 `SLOT_RELEASED_UNSENT`（共享账），写原因、可核拒绝凭据、回减值及原占项键，沿用兼容投影的回减条件。遇崩溃、提交结果不明或发送不明追加 `UNRESOLVED`，保留业务占额和原范围。共享账清槽或暂停不能推定释放业务页。重启按同尝试键幂等对账，不自动重发。与 N0 的认领、临发和结算规则对齐，见 docs/n0-evidence-source.md:98–101。
+
 
 ## 3. B4 不可变上市状态与板块
 
@@ -43,9 +51,10 @@
 
 **方案**
 
-- 按码追加时间线修订，含可消歧身份、证券类型、市场、板块、上市状态、上市/退市日期、有效期 [valid_from, valid_to)、来源快照及 old_values/new_values/reason/recorded_at。每版的有效区间校验不重叠。旧版整行冻结。需关闭期间时在新版本写缩短的 valid_to，旧有效期仍可重放。提交凭据负责 as_of 可见性，recorded_at 留入账采样。
-- 在修订表用 BEFORE UPDATE OR DELETE 触发器拒改；业务角色收窄 UPDATE/DELETE/TRUNCATE，经受控入口追加。旧主表和状态历史保留兼容投影。启用跟踪后，旧投影业务列变动同事务追加待核修订。已验的 PR-2 写方按同键、原值及版本证据在该事务尾追加经核修订。仅有旧写方的待核版本时，严格读口不沿用更旧的已核版。
-- 按 as_of 选最新已提交修订，再在其时间线内按 D 选有效期，区间左闭右开，以同版类型、市场、板块和状态消歧及分层。证实已退市可排除，整理期/名单缺席保留所属层并单列。层归属已证而上市状态未知，仍占该层分母，不计合格参照。板块、身份或全量名册覆盖无证时单列未知范围，整日预检证据不足，防止静默缩分母。非股票参加有证消歧。见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:67–74、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:98–107、docs/n0-evidence-source.md:146–170、/workspace/team/reports/M1208-MR01-codex-logs/l4-review-r3.md:41。
+- 主数据身份及上市状态写 `market.security_master_revision`，板块单独写 `market.security_board_revision`。两者在同码锁和同一数据事务内追加，带来源快照、主数据运行号、原值／新值、原因与核验状态。板块区间表达该代码实际归层，主数据区间表达身份、类型、市场及上市状态。读者在同一快照、同一 D 与 as_of 组合两者，缺板块或版本来源冲突时归属待核。
+- 所有追加式修订表统一采用双时态。`valid_from`、`valid_to` 是北京时间交易日标签的业务区间 `[valid_from, valid_to)`，`NULL valid_to` 表示开放。`as_of` 是有时区的事务可见性时点，以核实的提交凭据为准，`recorded_at` 仅为入账采样。旧行整行冻结。关闭旧区间只能在同业务键、同段追加 `CLOSE`，以 `supersedes` 指向当前段头，保留 `valid_from` 并缩短 `valid_to`。`valid_to = valid_from` 仅用于关闭整段，选中后该段不再覆盖任何 D。更正内容追加同段 `FACT`，保留端点。边界调整先关闭旧段，再在同事务追加新段。日线按自然键只有一段，业务期为 `[trade_date, trade_date + 1)`，撤回以 `DELETE` 操作追加同键空区间墓碑并引用前驱，关掉该日的有效期。再建同日行时追加同键 `INSERT` 新版本。
+- 三张修订表的受控 INSERT 以业务键串行，核 `supersedes` 是本段直接前驱、禁止分叉，`CLOSE` 只缩短区间且保留被关闭事实。旧段头仍可按早期 as_of 回放。每次提交前检查同码各段的当前非空区间互不重叠。所有修订表的 `BEFORE UPDATE OR DELETE` 触发器一律拒改，业务角色禁用 `TRUNCATE`。旧主表和状态历史继续作为兼容投影。启用后，旧写方变更涉及的段同事务追加待核修订。已验 PR-2 写方在同事务尾追加 `ATTEST` 段头，保留被核版本的事实和端点，含其前驱及核验依据。遇最新待核段头，严格读口保留待核。
+- 查询在快照内先按提交凭据裁定 as_of 可见性，再找各段最新已提交头，随后按 D 选有效区间。同业务有效期有多条候选时依提交时点、同键修订号选最新已提交版本。只有有证退市可从分母排除。整理期或名单缺席保留所属层并单列。层归属已证而上市状态未知，仍占该层分母。板块、身份或全量名册覆盖无证时单列未知范围，整日预检证据不足。非股票参加有证消歧。见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:67–74、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:98–107、docs/n0-evidence-source.md:146–170、/workspace/team/reports/M1208-MR01-codex-logs/l4-review-r3.md:41。
 - 初次启用在栅栏下登记全量基线、覆盖日期与来源证明。仅可从可信的当时名单和板块证据导入历史有效区间，并以实际导入提交时点起可见。覆盖缺口或跟踪中断使受影响范围待核。迟到旧名单按来源与日期守卫拦截；获批回填照实际提交追加，旧 as_of 仍读原期间和原板块。
 
 ## 4. 迁移、混版与回退
@@ -59,9 +68,9 @@
 
 - **PR-1 结构**。只交表、列、约束、索引和触发器/函数，附 upgrade、downgrade 和独立迁移验收。修订号写「下一可用号，未验证，以合入时 main 为准」。初始无启用标记，原读写行为照旧，新增账表为空。修订号落版本账，正式行情表列结构保持兼容。旧导入会保存正式行全行 JSON 摘要并与后续查询匹配，兼容验收须跨升级继续核同一份摘要。见 scripts/offline/register_tdx_day.py:104–142。
 - **PR-2 行为**。接原入口，写凭据、结算恢复、封存及最小权限，precheck 和 compare 只认证据。追溯开关默认关。合法请求遇开关关闭、能力欠缺、缺表/列、空证据或快照待核时退出 11「证据不足」；守卫拒绝仍为 20，其余内部错误仍为 30。新代码应在同快照内通过 to_regclass 和目录探测能力；只有明确的预期缺对象分支可收敛为证据不足。写方遇缺 schema 走原业务写入，严格 CLI 禁止回退 IMPL1 的时间与当前主数据推定。fetch-once 继续守卫拒绝。
-- **混版**。旧代码写新 schema 时沿兼容路径运行。跟踪启用后，旧日线写入只能形成无发布凭据的版本，旧主数据写入只能形成待核版本。旧代码会发或续同一 outbox 时禁止开启新结算，先升级同一队列的所有终结者；待结算标记需验证旧进程不认领。回退时先关开关，确认在途已落定或仍安全隔离，再退应用。跟踪保护继续登记回退期间的未取证变更，保留历史。
+- **混版**。旧代码写新 schema 时沿兼容路径运行。跟踪启用后，旧日线写入只能形成无发布凭据的版本，旧主数据写入只能形成待核版本。旧代码会发或续同一 outbox 时禁止开启新结算，先升级同一队列的所有终结者。待结算标记需验证旧进程不认领。回退时先关开关，确认在途已落定或仍安全隔离，再退应用。跟踪保护继续登记回退期间的未取证变更，保留历史。回退后已登记的追溯队列项保持停发，未决占额原样保留，确认旧消费者也不会认领后才退应用。
 - **回退先例逐字引用。**「在行为单未启用、无依赖读写且无授权或撤销记录时可单独 `downgrade`；已有记录时按行为单回退并保留表及历史。」见 docs/plans/auto-backfill.md:100。「独立发布阶段可执行 `downgrade` 撤除本单对象。已有占项时按预约对账单回退，保留账表。」见 docs/plans/auto-backfill.md:103。
-- **本单守卫**。有证据、修订、提交时刻、待完成或启用记录即拒绝降级，只回退行为，保留表、追加保护及历史。仅当 PR-2 从未启用、无依赖读写且各新表无记录时，才可单独降级。迁移先按统一顺序锁定旧入口表和新账表，再查所有计数，非零 raise。同事务撤除触发器、函数和新增结构，禁止 CASCADE。HALT 按原授权人工处理。见 docs/n0-evidence-source.md:110–116、docs/threat-model.md:45–55。
+- **本单降级守卫**。任一新增表有记录，含审计、修订、证据、占项和启用记录，或任一新增列已有持久值，均拒绝降级。只回退行为，在线保留表、关联、追加保护、未决占额和历史。仅 PR-2 从未启用、无依赖读写且守卫清单全空时可单独降级。由迁移事务按统一顺序锁住所有受影响旧入口表和新账表，在锁内核无依赖与计数，成功才撤结构，禁用 `CASCADE`。HALT 按原授权人工处理。占项先例见 docs/n0-evidence-source.md:123、docs/n0-evidence-source.md:130–133。
 
 ### PostgreSQL DDL 草案
 
@@ -87,19 +96,84 @@ CREATE TABLE market.daily_bar_row_version (
     adj_type text NOT NULL,
     write_xid xid8 NOT NULL,
     operation text NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
+    valid_from date NOT NULL CHECK (valid_from = trade_date),
+    valid_to date NOT NULL,
+    supersedes bigint UNIQUE,
+    archived_baseline boolean NOT NULL DEFAULT false,
     old_values jsonb,
     new_values jsonb,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     UNIQUE (code, trade_date, adj_type, row_revision),
+    FOREIGN KEY (code, trade_date, adj_type, supersedes)
+        REFERENCES market.daily_bar_row_version (code, trade_date, adj_type, row_revision),
+    CHECK (supersedes IS NULL OR supersedes < row_revision),
+    CHECK (operation = 'INSERT' OR supersedes IS NOT NULL),
+    CHECK (NOT archived_baseline OR (operation = 'INSERT' AND supersedes IS NULL)),
+    CHECK (valid_to = CASE WHEN operation = 'DELETE' THEN valid_from ELSE valid_from + 1 END),
     CHECK ((old_values IS NULL) = (operation = 'INSERT')),
     CHECK ((new_values IS NULL) = (operation = 'DELETE'))
 );
 CREATE INDEX daily_bar_version_lookup
     ON market.daily_bar_row_version (code, trade_date, adj_type, row_revision DESC);
 
+CREATE TABLE market.daily_bar_outbox_event (
+    event_id uuid PRIMARY KEY,
+    outbox_id uuid,
+    pipeline_run_id uuid NOT NULL,
+    entrypoint text NOT NULL CHECK (entrypoint IN ('enqueue', 'process', 'recover')),
+    phase text NOT NULL,
+    old_state jsonb,
+    new_state jsonb NOT NULL,
+    reason text NOT NULL,
+    write_xid xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE market.daily_bar_reservation_event (
+    attempt_id uuid NOT NULL,
+    event_kind text NOT NULL CHECK (event_kind IN (
+        'SLOT_HELD', 'RESERVED', 'CHARGED', 'WIRE_ADMITTED', 'SETTLED',
+        'RELEASED_UNSENT', 'SLOT_RELEASED_UNSENT', 'UNRESOLVED'
+    )),
+    outbox_id uuid NOT NULL,
+    pipeline_run_id uuid NOT NULL,
+    source_licence_id uuid NOT NULL,
+    code text NOT NULL,
+    page_from date NOT NULL,
+    page_until date NOT NULL,
+    egress_slot_id uuid NOT NULL,
+    wire_charged boolean NOT NULL,
+    scope_changes jsonb,
+    plan_position integer,
+    reserved_before integer,
+    reserved_after integer,
+    attempted_at_before timestamptz,
+    attempted_at_after timestamptz,
+    request_id uuid,
+    requested_at timestamptz,
+    outcome text NOT NULL,
+    reason text NOT NULL,
+    evidence_ref text,
+    write_xid xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (attempt_id, event_kind),
+    UNIQUE (attempt_id, event_kind, request_id, requested_at,
+            outbox_id, code, source_licence_id, page_from, page_until),
+    CHECK (page_from <= page_until),
+    CHECK ((request_id IS NULL) = (requested_at IS NULL)),
+    CHECK (event_kind NOT IN ('WIRE_ADMITTED', 'SETTLED') OR request_id IS NOT NULL),
+    CHECK (event_kind <> 'RESERVED' OR (
+        plan_position IS NOT NULL AND plan_position > 0 AND
+        reserved_before IS NOT NULL AND reserved_after IS NOT NULL AND
+        reserved_before >= 0 AND reserved_after > reserved_before AND attempted_at_after IS NOT NULL
+    )),
+    CHECK (event_kind NOT IN ('RELEASED_UNSENT', 'SLOT_RELEASED_UNSENT') OR evidence_ref IS NOT NULL)
+);
+
 CREATE TABLE market.daily_bar_request (
     request_id uuid NOT NULL,
     requested_at timestamptz NOT NULL,
+    attempt_id uuid NOT NULL UNIQUE,
+    settlement_kind text NOT NULL DEFAULT 'SETTLED' CHECK (settlement_kind = 'SETTLED'),
     outbox_id uuid NOT NULL,
     code text NOT NULL,
     source_licence_id uuid NOT NULL,
@@ -111,6 +185,11 @@ CREATE TABLE market.daily_bar_request (
     conversion_version text NOT NULL CHECK (conversion_version <> ''),
     PRIMARY KEY (request_id, requested_at),
     UNIQUE (request_id, requested_at, outbox_id, code),
+    FOREIGN KEY (attempt_id, settlement_kind, request_id, requested_at,
+                 outbox_id, code, source_licence_id, page_from, page_until)
+        REFERENCES market.daily_bar_reservation_event
+                   (attempt_id, event_kind, request_id, requested_at,
+                    outbox_id, code, source_licence_id, page_from, page_until),
     CHECK (page_from <= page_until),
     CHECK (requested_at <= received_at AND received_at <= request_finished_at)
 );
@@ -135,6 +214,7 @@ CREATE TABLE market.daily_bar_completion (
     final_data_xid xid8 NOT NULL,
     data_committed_at timestamptz NOT NULL,
     completed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    completion_xid xid8 NOT NULL,
     CHECK (completed_at > data_committed_at),
     FOREIGN KEY (outbox_id, final_data_xid)
         REFERENCES market.daily_bar_done_pending (outbox_id, final_data_xid)
@@ -146,6 +226,20 @@ CREATE TABLE market.daily_bar_replacement_anchor (
     replaced_source text NOT NULL CHECK (replaced_source = 'tdx_local'),
     UNIQUE (row_revision, replacement_id, source, replaced_source)
 );
+CREATE TABLE market.daily_bar_replacement_file_event (
+    event_id uuid PRIMARY KEY,
+    outbox_id uuid NOT NULL,
+    replacement_id uuid NOT NULL,
+    row_revision bigint REFERENCES market.daily_bar_row_version (row_revision),
+    outcome text NOT NULL CHECK (outcome IN ('confirmed', 'failed', 'rolled_back', 'unresolved')),
+    file_event_digest text,
+    reason text NOT NULL,
+    write_xid xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (outcome <> 'confirmed' OR (row_revision IS NOT NULL AND file_event_digest IS NOT NULL))
+);
+CREATE UNIQUE INDEX trace_replacement_confirmed_once
+    ON market.daily_bar_replacement_file_event (replacement_id) WHERE outcome = 'confirmed';
 CREATE TABLE market.daily_bar_publish_evidence (
     code text NOT NULL,
     trade_date date NOT NULL,
@@ -173,15 +267,61 @@ CREATE TABLE market.daily_bar_publish_evidence (
 CREATE TABLE market.security_master_revision (
     revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     code text NOT NULL,
+    segment_id uuid NOT NULL,
+    valid_from date NOT NULL,
+    valid_to date,
+    supersedes bigint UNIQUE,
+    operation text NOT NULL CHECK (operation IN ('FACT', 'CLOSE', 'ATTEST')),
     write_xid xid8 NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     verified boolean NOT NULL,
+    source_snapshot_id bigint,
+    source_ref text,
+    master_run_id bigint,
     old_values jsonb,
     new_values jsonb NOT NULL CHECK (jsonb_typeof(new_values) = 'object'),
-    reason text NOT NULL CHECK (reason <> '')
+    reason text NOT NULL CHECK (reason <> ''),
+    UNIQUE (code, segment_id, revision),
+    FOREIGN KEY (code, segment_id, supersedes)
+        REFERENCES market.security_master_revision (code, segment_id, revision),
+    CHECK (supersedes IS NULL OR supersedes < revision),
+    CHECK (NOT verified OR source_ref IS NOT NULL),
+    CHECK (operation <> 'CLOSE' OR (supersedes IS NOT NULL AND valid_to IS NOT NULL)),
+    CHECK (operation <> 'ATTEST' OR (supersedes IS NOT NULL AND verified)),
+    CHECK (valid_to IS NULL OR valid_to > valid_from OR
+           (operation IN ('CLOSE', 'ATTEST') AND valid_to = valid_from))
 );
 CREATE INDEX security_master_revision_lookup
-    ON market.security_master_revision (code, revision DESC);
+    ON market.security_master_revision (code, segment_id, revision DESC);
+CREATE TABLE market.security_board_revision (
+    revision bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    code text NOT NULL,
+    segment_id uuid NOT NULL,
+    valid_from date NOT NULL,
+    valid_to date,
+    supersedes bigint UNIQUE,
+    operation text NOT NULL CHECK (operation IN ('FACT', 'CLOSE', 'ATTEST')),
+    write_xid xid8 NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    verified boolean NOT NULL,
+    source_snapshot_id bigint,
+    source_ref text,
+    master_run_id bigint,
+    old_values jsonb,
+    new_values jsonb NOT NULL CHECK (jsonb_typeof(new_values) = 'object'),
+    reason text NOT NULL CHECK (reason <> ''),
+    UNIQUE (code, segment_id, revision),
+    FOREIGN KEY (code, segment_id, supersedes)
+        REFERENCES market.security_board_revision (code, segment_id, revision),
+    CHECK (supersedes IS NULL OR supersedes < revision),
+    CHECK (NOT verified OR source_ref IS NOT NULL),
+    CHECK (operation <> 'CLOSE' OR (supersedes IS NOT NULL AND valid_to IS NOT NULL)),
+    CHECK (operation <> 'ATTEST' OR (supersedes IS NOT NULL AND verified)),
+    CHECK (valid_to IS NULL OR valid_to > valid_from OR
+           (operation IN ('CLOSE', 'ATTEST') AND valid_to = valid_from))
+);
+CREATE INDEX security_board_revision_lookup
+    ON market.security_board_revision (code, segment_id, revision DESC);
 
 CREATE FUNCTION market.trace_reject_rewrite() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -192,6 +332,81 @@ $$;
 CREATE TRIGGER trace_master_immutable
 BEFORE UPDATE OR DELETE ON market.security_master_revision
 FOR EACH ROW EXECUTE FUNCTION market.trace_reject_rewrite();
+CREATE TRIGGER trace_board_immutable
+BEFORE UPDATE OR DELETE ON market.security_board_revision
+FOR EACH ROW EXECUTE FUNCTION market.trace_reject_rewrite();
+CREATE TRIGGER trace_daily_version_immutable
+BEFORE UPDATE OR DELETE ON market.daily_bar_row_version
+FOR EACH ROW EXECUTE FUNCTION market.trace_reject_rewrite();
+
+-- 行级触发器不拦 TRUNCATE，三张修订表另装语句级 BEFORE TRUNCATE（参照 src/backend/migrations/versions/0046_halt_clear_maint_entry.py:175–178）。
+CREATE TRIGGER trace_master_no_truncate
+BEFORE TRUNCATE ON market.security_master_revision
+FOR EACH STATEMENT EXECUTE FUNCTION market.trace_reject_rewrite();
+CREATE TRIGGER trace_board_no_truncate
+BEFORE TRUNCATE ON market.security_board_revision
+FOR EACH STATEMENT EXECUTE FUNCTION market.trace_reject_rewrite();
+CREATE TRIGGER trace_daily_version_no_truncate
+BEFORE TRUNCATE ON market.daily_bar_row_version
+FOR EACH STATEMENT EXECUTE FUNCTION market.trace_reject_rewrite();
+
+CREATE FUNCTION market.trace_check_period_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    prior record;
+BEGIN
+    -- 受控主数据入口持有两张修订表共用的同码事务锁。
+    EXECUTE format(
+        'SELECT revision, valid_from, valid_to, new_values FROM %I.%I
+         WHERE code = $1 AND segment_id = $2 ORDER BY revision DESC LIMIT 1',
+        TG_TABLE_SCHEMA, TG_TABLE_NAME
+    ) INTO prior USING NEW.code, NEW.segment_id;
+    IF NEW.supersedes IS DISTINCT FROM prior.revision THEN
+        RAISE EXCEPTION 'traceability: expected current period head';
+    END IF;
+    IF NEW.operation = 'CLOSE' THEN
+        IF prior.revision IS NULL OR NEW.valid_from IS DISTINCT FROM prior.valid_from
+           OR NEW.valid_to >= COALESCE(prior.valid_to, 'infinity'::date)
+           OR NEW.new_values IS DISTINCT FROM prior.new_values THEN
+            RAISE EXCEPTION 'traceability: period closure must shorten the current interval';
+        END IF;
+    ELSIF prior.revision IS NOT NULL AND (
+        NEW.valid_from IS DISTINCT FROM prior.valid_from
+        OR NEW.valid_to IS DISTINCT FROM prior.valid_to
+        OR (NEW.operation = 'ATTEST' AND NEW.new_values IS DISTINCT FROM prior.new_values)
+    ) THEN
+        RAISE EXCEPTION 'traceability: invalid period correction or attestation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER trace_master_period_insert
+BEFORE INSERT ON market.security_master_revision
+FOR EACH ROW EXECUTE FUNCTION market.trace_check_period_revision();
+CREATE TRIGGER trace_board_period_insert
+BEFORE INSERT ON market.security_board_revision
+FOR EACH ROW EXECUTE FUNCTION market.trace_check_period_revision();
+
+CREATE FUNCTION market.trace_check_daily_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    prior market.daily_bar_row_version%ROWTYPE;
+BEGIN
+    -- 正式写入口和归档触发器持有同一日线自然键的事务锁。
+    SELECT * INTO prior FROM market.daily_bar_row_version
+    WHERE code = NEW.code AND trade_date = NEW.trade_date AND adj_type = NEW.adj_type
+    ORDER BY row_revision DESC LIMIT 1;
+    IF NEW.supersedes IS DISTINCT FROM prior.row_revision
+       OR ((prior.new_values IS NULL) IS DISTINCT FROM (NEW.operation = 'INSERT'))
+       OR NEW.old_values IS DISTINCT FROM prior.new_values THEN
+        RAISE EXCEPTION 'traceability: invalid daily predecessor or operation';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER trace_daily_period_insert
+BEFORE INSERT ON market.daily_bar_row_version
+FOR EACH ROW EXECUTE FUNCTION market.trace_check_daily_revision();
 
 CREATE FUNCTION market.trace_check_writer_binding() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -200,6 +415,8 @@ BEGIN
         SELECT 1 FROM market.daily_bar_row_version v
         WHERE v.row_revision = NEW.row_revision AND v.code = NEW.code
           AND v.write_xid = pg_current_xact_id() AND v.new_values IS NOT NULL
+          AND NOT v.archived_baseline
+          AND v.trade_date >= v.valid_from AND v.trade_date < v.valid_to
     ) THEN
         RAISE EXCEPTION 'traceability: binding must accompany the data write';
     END IF;
@@ -225,11 +442,21 @@ BEGIN
     IF (v.old_values->>'source') IS DISTINCT FROM (v.new_values->>'source') THEN
         actual_replaced := v.old_values->>'source';
     END IF;
-    IF v.new_values IS NULL
+    IF v.new_values IS NULL OR v.archived_baseline
        OR NEW.source IS DISTINCT FROM (v.new_values->>'source')
        OR NEW.replaced_source IS DISTINCT FROM actual_replaced
        OR r.source_licence_id::text IS DISTINCT FROM (v.new_values->>'source_licence_id')
-       OR NEW.trade_date NOT BETWEEN r.page_from AND r.page_until THEN
+       OR NEW.trade_date NOT BETWEEN r.page_from AND r.page_until
+       OR NEW.trade_date < v.valid_from OR NEW.trade_date >= v.valid_to
+       OR NOT EXISTS (
+           SELECT 1 FROM market.daily_bar_completion c
+           WHERE c.outbox_id = NEW.outbox_id AND c.completion_xid = NEW.publish_xid
+       )
+       OR (actual_replaced IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM market.daily_bar_replacement_file_event f
+           WHERE f.outbox_id = NEW.outbox_id AND f.row_revision = NEW.row_revision
+             AND f.replacement_id = NEW.replacement_id AND f.outcome = 'confirmed'
+       )) THEN
         RAISE EXCEPTION 'traceability: inconsistent publication identity';
     END IF;
     RETURN NEW;
@@ -240,23 +467,81 @@ BEFORE INSERT ON market.daily_bar_publish_evidence
 FOR EACH ROW EXECUTE FUNCTION market.trace_check_publish_sources();
 ```
 
-- 新账表均装同款不可变触发器，业务角色禁 TRUNCATE。正式表 BEFORE 触发器在无启用标记时返回，启用后取栅栏并拒改自然键，AFTER 对实际成功的业务变更分配 row_revision，归档 OLD/NEW 或撤回墓碑。原写入口用 RETURNING 的自然键和当前顶层 XID 核回刚归档且业务值一致的修订，再写请求关联。正式表触发器只留痕，行情 DML 仍在原唯一入口。主数据触发器对两张旧投影的相关变化追加待核记录，在同码锁下生成版本。已验写方在同次事务补经核版本。启用交接须先排尽旧事务后设基线，防止预启用快照越过启动栅栏。核实清理、TRUNCATE、迁移和分区维护不会跳过已启用的留痕，证据覆盖断档即停严格判断。
-- 完成凭证存终结事务的提交时间，成员的 data_committed_at 由其 write_xid 单独解析。成功页在数据事务内绑定唯一原请求，终结事务冻结该 outbox 的成员集合。冻结与新增成员均锁同一 outbox，冻结后拒绝追加。完成前逐一核原请求、归属及提交时点，完成后按 publish_xid 导出 published_at。归属缺证的成员保持无证，不能用同批另一请求补齐。最终 run/outbox 状态与已付页摘要的持久结构在实施时补齐。源 outbox/日志仍按各自生命周期保留，证据账保有可核身份。实际角色、账表保留及用户数据处置见第 6 节。
-- 迁移计数守卫示例。实际先锁住受影响旧表和全部新表，涵盖已启用而未有凭据的状态，再使用同样条件检查全部新账表。
+- 新账表均装不可变触发器；三张修订表另装语句级 BEFORE TRUNCATE 触发器（见 DDL 草案），业务角色禁用 `TRUNCATE`。正式表 BEFORE 触发器在无启用标记时返回，启用后取栅栏并拒改自然键。AFTER 对实际成功的业务变更分配 `row_revision` 并追加 `OLD/NEW` 版本或空区间撤回墓碑。旧版保持原值。若首次跟踪的是既有正式行的变更或撤回，同事务先以 `OLD` 追加 `archived_baseline`，再追加实际变更并引用前驱。基线只供原值追溯，提交前 as_of 仍缺证且基线不能绑定请求或发布。原写入口用 `RETURNING` 的自然键、当前顶层 XID 及业务值绑定最终归档版。正式表触发器只留痕，行情 DML 仍在原唯一入口。主数据兼容投影的相关写入按第 3 节追加待核段头。启用交接先排尽旧事务再设基线。跟踪覆盖断档时停止严格判断。
+- 修订 INSERT 的前驱检查在同键锁内执行：同段 `CLOSE` 的终点必须早于前驱终点（开放区间视为无穷），起点与事实值保持相同。`ATTEST` 仅在核验依据齐备后以原区间及原事实追加。日线 `DELETE` 的 `old_values` 必须等于前驱 `new_values`，`new_values=NULL`。候选段头须以提交前约束检查排除同码重叠。守卫及读者均只按当前段头判定重叠。首个段头无前驱。重新出现的日线必须指向同键撤回墓碑。禁止在已关闭区间上就地修订。
+- 完成凭据的 `completion_xid` 与成员的 `publish_xid` 绑定同一终结事务。数据提交时刻按各成员 `write_xid` 核验。替换确认须先写文件确认事件。冻结成员与新增成员均锁同一 outbox，终结事务完成后拒绝追加成员。保留原请求、发送占项和文件锚点供复核。登记入口另核同一尝试的 `RESERVED → CHARGED → WIRE_ADMITTED → SETTLED`、实发成功结果和无未发释放，核请求日志复合主键与同证、页、出口槽一致。事件追加入口在尝试锁下验证前驱、绑定及互斥终态。`UNRESOLVED` 可追加一次，日后取得独立可核结果才可记最终结算或释放，拒绝跨尝试拼接、无证释放及替换 `SETTLED` 结果。两类投影的释放各自与相应事件原子提交，中断后只补尚未提交的已证部分。源 outbox／日志沿原生命周期，事件账保存可核身份。
+- 守卫清单由 `upgrade` 的对象清单共用，以下锁与 `EXISTS` 均在 `downgrade` 的同一事务。锁前按部署流程停依赖，锁内再确认无依赖读写、未启用。`EXISTS` 判断记录数是否大于零。当前草案只新增表，后续若给旧表新增列，继续把这些表纳入锁序，按列有业务值检查，且覆盖回填的值。迁移版本追踪仍用既有 `alembic_version`，守卫只保护本单新增结构和业务历史。
 
 ```sql
-LOCK TABLE market.daily_bar_publish_evidence, market.security_master_revision
+LOCK TABLE market.daily_bars, app.daily_bars_outbox, app.pipeline_runs,
+    ops.ingest_request_log, ops.mairui_egress_limits,
+    market.securities, market.security_listing_status_history, market.security_risk_flag_history,
+    market.master_snapshots, market.master_runs,
+    market.trace_epoch, market.trace_commit_stamp,
+    market.daily_bar_row_version, market.daily_bar_outbox_event,
+    market.daily_bar_reservation_event, market.daily_bar_request,
+    market.daily_bar_done_pending, market.daily_bar_pending_member,
+    market.daily_bar_completion, market.daily_bar_replacement_anchor,
+    market.daily_bar_replacement_file_event, market.daily_bar_publish_evidence,
+    market.security_master_revision, market.security_board_revision
     IN ACCESS EXCLUSIVE MODE;
 DO $$
 BEGIN
-    IF (SELECT count(*) FROM market.daily_bar_publish_evidence) <> 0
-       OR (SELECT count(*) FROM market.security_master_revision) <> 0
-       OR (SELECT count(*) FROM market.trace_epoch) <> 0 THEN
-        RAISE EXCEPTION 'traceability: retained evidence, revision or activation history';
+    IF EXISTS (SELECT 1 FROM market.trace_epoch)
+       OR EXISTS (SELECT 1 FROM market.trace_commit_stamp)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_row_version)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_outbox_event)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_reservation_event)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_request)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_done_pending)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_pending_member)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_completion)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_replacement_anchor)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_replacement_file_event)
+       OR EXISTS (SELECT 1 FROM market.daily_bar_publish_evidence)
+       OR EXISTS (SELECT 1 FROM market.security_master_revision)
+       OR EXISTS (SELECT 1 FROM market.security_board_revision) THEN
+        RAISE EXCEPTION 'traceability: retained records';
     END IF;
 END;
 $$;
 ```
+
+### 按 as_of 与 D 选修订（只读）
+
+`trace_visible_commit` 是拟实现的已核提交时点解析器，按第 1 节读取封存值或同部署世代的已核直读值。查询在栅栏快照内执行。查询前核范围内基线和当前物理快照可见修订的提交凭据，任一相关修订时点不可证时，受影响键待核，禁止静默退回旧版。`D` 是 `date`，`as_of` 是 `timestamptz`。下例中 `kind/code/key_part/segment` 唯一标记业务段。先取段头再过滤 D，避免新关闭段被排除后又选回原开放行。发布凭据另按相同提交可见性规则核验。
+
+```sql
+WITH versions(kind, code, key_part, segment, revision, valid_from, valid_to,
+              write_xid, verified, payload) AS (
+    SELECT 'daily', code, adj_type, trade_date::text, row_revision, valid_from, valid_to,
+           write_xid, true, new_values
+    FROM market.daily_bar_row_version WHERE trade_date = CAST(:d AS date)
+    UNION ALL
+    SELECT 'master', code, '', segment_id::text, revision, valid_from, valid_to,
+           write_xid, verified, new_values FROM market.security_master_revision
+    UNION ALL
+    SELECT 'board', code, '', segment_id::text, revision, valid_from, valid_to,
+           write_xid, verified, new_values FROM market.security_board_revision
+), stamped AS (
+    SELECT v.*, market.trace_visible_commit(write_xid) AS committed_at FROM versions v
+), visible AS (
+    SELECT * FROM stamped WHERE committed_at <= CAST(:as_of AS timestamptz)
+), segment_heads AS (
+    SELECT DISTINCT ON (kind, code, key_part, segment) * FROM visible
+    ORDER BY kind, code, key_part, segment, committed_at DESC, revision DESC
+), effective AS (
+    SELECT * FROM segment_heads
+    WHERE valid_from <= CAST(:d AS date)
+      AND (valid_to IS NULL OR CAST(:d AS date) < valid_to)
+), selected AS (
+    SELECT DISTINCT ON (kind, code, key_part) * FROM effective
+    ORDER BY kind, code, key_part, committed_at DESC, revision DESC
+)
+SELECT * FROM selected;
+```
+
+同段同事务按修订号决胜。严格读者额外检查段头的核验状态。对于 `verified=false` 的主数据或板块段头，若 D 在其现区间或该段最近已核前驱的区间内，将该代码标为待核，包括待核关闭把 D 移出有效期的情况。无已核前驱且无法证实名册覆盖时，整段范围待核。若 `effective` 中同业务键有多条跨段候选，保留最新版本用于诊断，该键标为覆盖冲突并告警。成员需在 D 有效且已提交，再凭 `row_revision` 查 `daily_bar_publish_evidence`，核对 `publish_xid` 提交时点以及前述请求、完成和文件审计证据。
 
 ### 巡检 SQL 草案（只读）
 
@@ -306,22 +591,53 @@ GROUP BY v.trade_date;
 - N1 scan_n1 位于本地分支 origin/cli/IMPL-P0-A@8b3c6d58 的 src/backend/app/ingest/daily_bars_gapfill_production.py:70–160。主线现有公开扫描见 src/backend/app/marketdata/daily_bars_gaps.py:354、src/backend/app/marketdata/daily_bars_gaps.py:441；需求及终值边界见 docs/n0-evidence-source.md:146–170、docs/n0-evidence-source.md:204–240、docs/plans/auto-backfill.md:105。
 - IMPL1 precheck、compare 与汇总退出判断见 be/M1208-MR01-IMPL1@22b02510:src/backend/app/cli/mairui_close_compare.py:283–346、be/M1208-MR01-IMPL1@22b02510:src/backend/app/marketdata/close_comparison.py:100–122、be/M1208-MR01-IMPL1@22b02510:src/backend/app/marketdata/close_comparison.py:197–216、be/M1208-MR01-IMPL1@22b02510:src/backend/app/marketdata/close_comparison.py:306–371。产品口径见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:89–94、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:107–113。
 
-**方案及验收剧本**
+### 写入点与审计清单（拟实施）
+
+下表列出正常入口的既有投影及拟追加审计。投影可以按原业务更新。新增账只追加，受控写者取顶层事务 ID 和数据库入账时间，记录可核 ID、受控摘要和原因码。文件由原有交接写者按原权限受控保存。
+
+| 写入点 | 表、文件及字段 | 写入时机与写者 |
+| --- | --- | --- |
+| 麦蕊日线采集 `fetch_mairui_daily_bars` → `upsert_daily_bars` | `ops.ingest_request_log` 的 `id/requested_at/dedup_key/licence_id/status/http_status/mairui_code/latency_ms/finished_at` 为既有生命周期投影。追加 `market.daily_bar_request` 的请求复合键、`attempt_id/outbox_id/code/source_licence_id/page_from/page_until/received_at/request_finished_at/receipt_digest/conversion_version`。`market.daily_bar_row_version` 的自然键、操作、修订链、有效期、`archived_baseline/old_values/new_values/write_xid/recorded_at`。`market.daily_bar_pending_member` 的 outbox、行版本和原请求键。 | transport 观察器按阶段写原日志。校验过的实发回执由采集写者在数据事务登记。正式表触发器随实际变更追加版本，`upsert_daily_bars` 按 `RETURNING` 写成员绑定。同值可留独立请求登记，沿用原行归属。数据回滚则同事务记录回滚，独立发送历史保留。 |
+| outbox 入队 `enqueue/_enqueue` | `app.daily_bars_outbox` 的 `id/pipeline_run_id/idempotency_key/trade_date/batch_kind/batch_seq/source_licence_id/receipt_id/receipt_digest/status/created_at/finished_at/error_code`。`app.pipeline_runs` 的 `id/run_date/status/stats/error/started_at/finished_at`。追加 `market.daily_bar_outbox_event` 的 `event_id/outbox_id/pipeline_run_id/entrypoint=enqueue/phase/old_state/new_state/reason/write_xid/recorded_at`，状态含改变的范围和幂等键摘要。 | 入队写者随创建意图、拒绝后登记或缩窄既有范围的事务追加。只有运行记录时 `outbox_id` 为空。幂等重放无状态变化时增量为零。见 src/backend/app/marketdata/daily_bars_outbox.py:268–323、src/backend/app/marketdata/daily_bars_outbox.py:326–391。 |
+| outbox 处理 `process` | 更新 outbox 的 `status/attempted_at/finished_at/error_code`、run 的 `status/stats/error/finished_at`，计划及占项字段见下一行。追加 `market.daily_bar_outbox_event`（`entrypoint=process`，阶段、前后状态、原因、时点、XID）、`market.daily_bar_done_pending`（`outbox_id/final_data_xid`）、`market.daily_bar_completion`（outbox、数据提交凭据、完成时刻、完成 XID）及 `market.daily_bar_publish_evidence`（行键、行版本、请求复合键、outbox、来源、替换锚点、发布 XID）。 | 消费者在各次状态变更的原事务写对应事件，覆盖开始、计划持久化、让出、阻断及最终状态。数据事务写待完成。终结写者在短事务写完成、成员发布及最终投影，同一事务关联事件。见 src/backend/app/ingest/daily_bars_consumer.py:287–315、src/backend/app/ingest/daily_bars_consumer.py:610–614、src/backend/app/ingest/daily_bars_consumer.py:1064–1067、src/backend/app/ingest/daily_bars_consumer.py:1113–1152。 |
+| 占项／认领与未发释放 | 既有 `app.pipeline_runs.stats.plan/reserved/settled`、`app.daily_bars_outbox.attempted_at/status/error_code` 及 V11 `ops.mairui_egress_limits.scope/token/wire_charged/http_attempts/quota_units/last_quota_units/finished_at/paused_until`。追加 `market.daily_bar_reservation_event` 的 `attempt_id/event_kind/outbox_id/pipeline_run_id/source_licence_id/code/page_from/page_until/egress_slot_id/wire_charged/scope_changes/plan_position/reserved_before/reserved_after/attempted_at_before/attempted_at_after/request_id/requested_at/outcome/reason/evidence_ref/write_xid/recorded_at`。 | 出口写者在槽、扣账及共享结算事务追加对应事件，消费者在 `before_send` 和未发释放事务追加业务事件。外呼边界写 `WIRE_ADMITTED`，结算核实后写 `SETTLED`。明确未发或发送不明按第 2 节各自留痕。可变投影回减后仍可按 `attempt_id` 读原 `RESERVED` 与释放原因。 |
+| outbox 恢复 `_resume`／本地终结恢复 | 写旧 outbox 的 `status/error_code/finished_at` 及 run 的 `status/error/stats/finished_at`（有变化时）。续单使用同一入队审计。追加 `market.daily_bar_outbox_event`（`entrypoint=recover`、前后状态、恢复原因，`new_state` 含原意图及续单标识或终结意图）。成功本地终结写同一套完成／发布凭据。 | 恢复写者在共享出口锁和原 outbox 行锁下提交。已结算意图幂等。原 `_resume` 对可证未尝试页另起合法续单，本地终结恢复只对账和补写结算。无状态变化零新增。不明占额按占项行留痕。`wake_delayed` 仅重建既有 Redis 延时唤醒，键由原意图参数定位，成员含日期、范围及许可归属标识，分值为唤醒时点，无 PG 审计新增。见 src/backend/app/ingest/daily_bars_consumer.py:1211–1237、src/backend/app/ingest/daily_bars_consumer.py:1264–1301、src/backend/app/ingest/daily_bars_consumer.py:1304–1381。 |
+| `_replacement_audit`／审计文件交接 | 原 JSONL 的 `replacement_id/code/trade_date/adj_type/kind/field/existing_value/incoming_value/tolerance/existing_source/incoming_source/ts` 和 `replace_result`。追加 `market.daily_bar_replacement_anchor` 的 `row_revision/replacement_id/source/replaced_source`（零差异也写）。追加 `market.daily_bar_replacement_file_event` 的 `event_id/outbox_id/replacement_id/row_revision/outcome/file_event_digest/reason/write_xid/recorded_at`。 | `upsert_daily_bars` 生成差异按原 sink 先追加，实际替换同事务落锚点。交接写者在确认数据提交与对同文件追加成功结果、fsync 文件和目录后登记 `confirmed`。失败、回滚或提交不明另按可核结果追加事件。无已提交版本时 `row_revision` 留空。进程中断后恢复写者读原锚点及文件，核摘要后幂等封存，缺证保持隔离。见 src/backend/app/marketdata/daily_bars.py:356–398、src/backend/app/marketdata/daily_bars.py:749–785、src/backend/app/ingest/daily_reference_audit.py:94–131、src/backend/app/ingest/daily_reference_audit.py:152–215。 |
+| 主数据 `merge_lists` | 更新 `market.securities` 的 `type/exchange/board/listing_status/list_date/delist_date/last_seen_on/missing_since/field_sources` 等受影响字段，状态期间走 `set_period`。追加 `market.security_master_revision` 的代码、段、区间、前驱、`old_values/new_values/reason/verified/source_snapshot_id/source_ref/master_run_id/write_xid/recorded_at`。`market.master_runs.stats/snapshot_ids/status` 保存汇总。 | 同步写者合并可用名单，兼容触发器随实际业务变动写待核段头，已验写者同事务补已核段头。相同的重复输入不添修订。见 src/backend/app/master/sync.py:417–429、src/backend/app/master/sync.py:477–504、src/backend/app/master/sync.py:569–586、src/backend/app/master/sync.py:903–909。 |
+| 主数据 `merge_delists` | 写 `market.securities` 的 `listing_status/delist_date/field_sources` 等受影响字段，期间走 `set_period`。追加 `market.security_master_revision` 同前，原因区分摘牌和整理期。 | 同步写者接纳可核摘牌输入后同事务写，未采用的迟到来源不改变版本。见 src/backend/app/master/sync.py:591–606、src/backend/app/master/sync.py:639–679。 |
+| 主数据 `set_period` | 既有 `market.security_listing_status_history` 或 `market.security_risk_flag_history` 的 `code/valid_from/valid_until/snapshot_id` 及 `listing_status/reason` 或 `risk_flag`。对追溯所涉状态变化追加 `market.security_master_revision`，字段同前。兼容投影变更归并到同一逻辑修订链。 | 同步期间写者变更投影时，跟踪写者同事务写对应段。跨日追加关闭及新区间，同日追加更正。见 src/backend/app/master/sync.py:297–335。 |
+| 交易所及麦蕊名单快照 `take_snapshot/apply_delivery` | 写 `market.master_snapshots` 的 `id/source/trade_date/fetched_at/sha256/row_count/parse_status/reject_reason/raw_path`、`market.master_runs` 的 `id/trigger/started_at/finished_at/status/snapshot_ids/stats` 与受控原快照。接受后若变更上市状态，追加 `market.security_master_revision`，字段同前并关联快照和运行号。 | 快照与名单同步写者在读取并解析交付后登记接纳或拒绝。接受后的业务变动同事务走跟踪入口。拒绝仍留快照状态和运行账。见 src/backend/app/master/sync.py:208–269、src/backend/app/master/mairui_snapshot.py:173–224、src/backend/app/master/mairui_snapshot.py:224–307。 |
+| 板块修订 | 既有 `market.securities.board`，追加 `market.security_board_revision` 的 `code/segment_id/revision/supersedes/operation/valid_from/valid_to/old_values/new_values/verified/source_snapshot_id/source_ref/master_run_id/reason/write_xid/recorded_at`。 | `merge_lists` 或受控板块更正触发跟踪写者，在同码锁下随主数据写入。已核发布需来源证明。兼容旧写方只产生待核段头。见 src/backend/app/master/sync.py:477–504。 |
+| 基线启用与提交时点封存 | 追加 `market.trace_epoch` 的 `singleton/baseline_days/baseline_ref/write_xid`，及 `market.trace_commit_stamp` 的 `tx_id/committed_at`。 | 受控启用者排尽旧事务并核名册基线后登记。后台封存写者在提交后核部署世代和原提交时钟，一笔事务只封一值。见第 1、3 节。 |
+| `precheck` | 无审计记录写入。 | 只读 CLI 取栅栏快照，断言 `transaction_read_only=on`、`db_write_count=0`。 |
+| `compare`（含 `fetch-once` 守卫分支） | 无审计记录写入。 | 离线 CLI 取栅栏快照，断言 `transaction_read_only=on`、`db_write_count=0`。守卫拒绝分支在无事务时断言 `db_write_count=0`、`send_count=0`。 |
+| N1 `scan_n1` | 无审计记录写入。 | 扫描者取只读快照，断言 `transaction_read_only=on`、`db_write_count=0`。后续登记走独立 `enqueue`，临发走占项行。 |
+| 迁移 `upgrade/downgrade` | 保持既有 `alembic_version.version_num`，实施发布记录记版本、执行角色、时点、检查结果。`PR-1` 新业务表增量为零。占项等历史非空时守卫拒绝降级。 | 迁移执行者持锁检查并在同一迁移事务变更版本。拒绝则事务回滚，失败结果记录在该次迁移执行记录。行为回退保留既有表、审计历史及未决占额。 |
+
+### 可执行验收断言
 
 以下数据库用例均为**隔离 PG，本单不执行**。从正常入口到数据库提交、只读输出及出箱计数验最终行为；假 transport 仅替换最终外呼边界。证券夹具仅用 999991–999995（虚构代码，可带合适的市场后缀，按测试显式设层）。统计边界用合成聚合数，避免为凑分母增加证券夹具。依据 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:89–94、docs/plans/auto-backfill.md:94–96。
 
-| 入口 | 从正常入口核对的结果与负例 |
+执行夹具在入口调用期间记录实际 SQL 写入尝试，涵盖所有连接和事务、DDL、`nextval` 及受控写函数。`db_write_count` 计发起的写入，包含失败、回滚、写后删除，确认捕获器能用隔离试写返回计数 1。读口对实际会话内执行 `SHOW transaction_read_only` 和 `SHOW transaction_isolation`，断言结果为 `on` 与 `repeatable read`。在同角色、同事务设置的独立负例执行 `INSERT`，断言 SQLSTATE `25006`。`send_count` 从假 transport 实际进入边界计数。各正例和负例独立重置计数，版本与审计行为从独立观察连接读已提交结果。
+
+| 测试名／入口 | 可执行正例与负例（隔离 PG，本单不执行） |
 | --- | --- |
-| 麦蕊日线采集 fetch_mairui_daily_bars → upsert_daily_bars | 假响应由实发身份经解析绑定实际写入版。以 999991 做 A/B：B 真正更新后 B 只绑定 B 请求，B 未发布前不得套 A；按 B 提交前的 as_of 回放 A。A 迟到后回放、同值重发、错证、预发送、未命中更新及写事务回滚均不得产生错误归属。用故障观察点核正式行版本、原请求、运输计数和 CLI 汇总。另测盘中行跨收盘仍无资格和次日补采不进首轮当日窗口。 |
-| Outbox enqueue/process/恢复 | 双连接分别暂停在数据事务 COMMIT 前、数据已提交但未生成完成标记、以及完成标记已执行但凭据事务未提交。按同一 as_of 独立查询和事后重放均不得把新版本计为合格。以 as_of 等于凭据提交时点与紧邻其前作对照。覆盖审计确认失败、提交时钟缺失/倒序、跨午夜、完成事务回滚、重启、并发重复结算、旧消费者遇隔离态。断言失败无完成凭据、恢复成功仅生成一份、无重复发送或自动清闩，见证成功后通知。 |
-| _replacement_audit 和文件交接 | 999992 从 tdx_local 替换，断言成功版出现 source=mairui/replaced_source=tdx_local，锚点与审计文件 replacement_id 同值，零差异也有锚点。伪造来源、错审计锚点、更新条件未命中、审计文件确认失败时无发布；巡检有对应异常。复用 src/backend/app/marketdata/daily_bars.py:356–395、src/backend/app/ingest/daily_reference_audit.py:162–215 的交接。 |
-| 主数据 merge_lists、merge_delists、set_period 及麦蕊名单快照 | 999993 当日由 listed 更为 missing_from_list，另测跨板与更早交易日的回填关闭。固定同一 as_of 比较真实预检，两次分层、状态及成员一致；较晚 as_of 才反映变更。有效起点包含 D，终点为 D 即排除。对新版修订表以业务角色就地 UPDATE/DELETE/TRUNCATE 应拒绝且原值可回放；并测旧同步照常写兼容投影但当前归属待核。乱序旧名单、无板块、有板块但无状态和非股票同裸码分别验。 |
-| mairui-close-compare precheck | 新 CLI 对旧 schema、跟踪关闭或不可证名册退出 11。少数逐码参照缺失从合格数剔除，层分母保持，只有四层达已登记门槛且总数达标才退出 0。测缺层、未知分层、窗两端、as_of 等于发布、已提交但未发布、B 批错配。以合成汇总测 95% 两侧和 999/1,000 的边界；阈值实际适用性未验证。到 JSON、Markdown、退出码及只读事务内试写结束，断言无逐码输出、零 HTTP。 |
-| mairui-close-compare compare | offline 复用同份快照分母与版本取证。合格输入结果可重放；预检未过、无合格批回执、拟比对集合的必需参照或原始量证据缺失、全层无可比行返回 11，且优先于 10。仅确认存在差异才为 10，全层通过才为 0。测同码等量但旧/异证或不同摘要、冲突回执、15:05 观察批、读事务写入被拒，以及另一层同时字段不符。停牌/待核/零量保持描述口径；fetch-once 守卫 20，零 HTTP。 |
-| N1 scan_n1 与 gapfill 登记、临发复核 | 在获批本人、日期和冻结名单内共用按时点的版本/状态读法及正式六列、同证、停牌冲突判断。N1 沿用自身盘中/早到/终值和同证重收规则，允许可见的后日合格重收；首轮 CLI 的同日发送窗只适用于比对。对 999994 从扫描到定点复核断言旧响应被弃、异证及缺追溯为待核而非真缺、断历不连段、确认真缺才进入原守卫、只读零派发。若版本账不具备，保留原只读报告，自动消费者缺输入即停。见 docs/n0-evidence-source.md:169–190、docs/n0-evidence-source.md:218–240、docs/plans/auto-backfill.md:105。 |
-| 许可绑定/改绑/回滚、TDX 导入/撤回、SE1、TB140/TB143 | 验收带闩走公开 writer，旧代码可写但旧凭据不转移，撤回追加墓碑，许可改绑不能借原请求产生同证资格。检查旧全行哈希和对账、角色、直接 SQL 只能 staging 的约束。见 src/backend/app/marketdata/daily_bars.py:509–515、src/backend/app/marketdata/daily_bars.py:627–653、src/backend/app/marketdata/daily_bars.py:1424–1436、src/backend/app/cli/mairui_licence_bind.py:43、src/backend/app/cli/tdx_import.py:229、src/backend/app/cli/daily_bars_se1.py:293–299、src/backend/probes/tb140_history_load.py:290–295、src/backend/probes/tb140_history_load.py:557、src/backend/probes/tb140_history_supervisor.py:188、src/backend/app/cli/tb143_day_load.py:108、src/backend/probes/tb143_load_day.sql:1、scripts/offline/register_tdx_day.py:107–127。 |
-| 指数、复权及京市专项 | 999995 做指数或非股票消歧。指数和复权写路径仍循原许可和来源，无沪深未复权参照凭据。京市缺旧确认、确认失效、隔离用虚构小样本时不得放行；此处只测阻断，真实 BJ 验收待契约合入。见 src/backend/app/ingest/index_bars.py:320、src/backend/app/marketdata/daily_bars.py:517–532、src/backend/app/marketdata/daily_bars.py:655–680、src/backend/app/marketdata/bj_price_write.py:213、src/backend/app/marketdata/bj_price_write.py:280、docs/threat-model.md:23–33。 |
-| 迁移与旧 SQL | PR-1 空库升级→降级→再升级，核旧对象与数据；分别留一条发布、待完成、修订或启用记录后应拒绝降级，所有旧新对象及记录可读。按原 ORM/位置式写入/全行摘要三条路径测旧代码兼容，包括隔离演练与夹具 SQL。定位见 tests/backend/unit/test_daily_bars_outbox_c2.py:327–360、src/backend/probes/tb143_pg_selfcheck.sh:69–105、deploy/db/drill/sample-data.sql:30、scripts/offline/register_tdx_day.py:107–127。旧档夹具只作入口证据，新验收仅用前述虚构编号。 |
+| `test_upsert_audit_binding` | 999991 经 A/B 假回执走 `fetch_mairui_daily_bars`。实际写 B 后 `assert (R.request_id, R.attempt_id) == (B.request_id, B.attempt_id)`，`assert B.member.row_revision == B.version.row_revision`。B 提交前 `selected(D, as_of) == A.version`，B 提交后未发布 `eligible(D, as_of) == 0`，发布时等号可见。同值重发、旧 A 迟到、错许可、空响应及未命中 DML 逐项 `assert delta(versions, members, published) == (0, 0, 0)`，原归属恒等。首次更新未跟踪旧行时 `assert current.supersedes == baseline.row_revision and baseline.archived_baseline`，该基线的成员和发布数为零。数据事务回滚 `assert delta(requests, versions, members, pending) == (0, 0, 0, 0)`，已独立提交的预约与出口审计仍可查。盘中行跨收盘、次日补采分别断言首轮 `eligible == 0`。 |
+| `test_enqueue_audit` | 调用 `enqueue`，`assert delta(outbox, runs, enqueue_events) == (1, 1, 1)`，`assert event.outbox_id == outbox.id and event.pipeline_run_id == run.id`，事件投影与同事务持久状态相等。幂等重放增量 `(0, 0, 0)`。缩窄成功 `assert delta(enqueue_events) == 1 and event.new_state == persisted_projection`。注入事务失败增量 `(0, 0, 0)`。 |
+| `test_process_commit_visibility_audit` | 逐次暂停在数据提交前、数据提交后未终结、终结 SQL 已执行但未提交。独立观察与事后按各自固定时点重放均 `assert eligible(B) == 0`。在终结提交时 `assert delta(completion, process_final_event, publish) == (1, 1, member_count)`，`assert completion.completion_xid == publish.publish_xid`。提交前 SSE 数为 0，提交后成功通知数为 1。终结回滚、审计文件未确认、提交时点缺证或倒序 `assert delta(completion, publish, success_sse) == (0, 0, 0)`。跨午夜 `assert eligible == 1` 须已满足同日发送窗。旧消费者看到隔离态 `assert delta(send_count) == 0`。 |
+| `test_recover_audit_without_resend` | 终结前中断后并发恢复 `assert delta(recover_success_events, completion, send_count) == (1, 1, 0)`，其最终状态与原意图相等。重试三项增量为零。原 `_resume` 遇可证未尝试页，`assert delta(continuations, enqueue_events) == (1, 1)`。`wake_delayed` 重建唤醒，`assert wake_member == expected_intent and db_write_count == send_count == 0`。遇缺证或 HALT `assert delta(continuations, publications, send_count) == (0, 0, 0)`，HALT 前后状态相等。 |
+| `test_claim_audit_and_release` | 999991 在租约内占项，`assert event.page == active_page and event.plan_position == original_position`，`assert event.reserved_after == run.stats['reserved'] and event.attempted_at_after == outbox.attempted_at`，槽事件 `egress_slot_id` 对应出口 `token`，扣账 `wire_charged is True`，每个 scope 的变化与投影一致，按 attempt 去重后计 1。实发成功后按 `(request_id, requested_at)` 由发布反查 `daily_bar_request.attempt_id`，断言与 `RESERVED/SETTLED` 全部同键同页同证。`preflight`、并发认领败方和占项写失败 `assert delta(RESERVED, send_count) == (0, 0)`，伪造跨尝试／错证绑定拒绝且发布增量为 0。 |
+| `test_unsent_and_unresolved_audit` | 在业务占项后注入明确未发拒绝。另测 `CHARGED` 后发送门闩拒绝。`assert release.attempt_id == reserved.attempt_id and bool(release.evidence_ref)`，`assert persisted_reserve == original_reserve`，`assert delta(RELEASED_UNSENT, SLOT_RELEASED_UNSENT, send_count, publish) == (1, 1, 0, 0)`。首占释放时 `assert attempted_at is None`，有前序占项时原 `attempted_at` 保留。计费真未发分支核 `http_attempts/quota_units` 回到原值。未扣分支增量为零。重复释放增量全零。重启且发送不明时 `assert delta(UNRESOLVED, RELEASED_UNSENT, send_count) == (1, 0, 0)`、占额和范围保持，尝试伪造未发凭据应拒绝。 |
+| `test_replacement_file_audit` | 999992 从 `tdx_local` 替换，`assert a.source == 'mairui' and a.replaced_source == 'tdx_local'`，`assert file_event.replacement_id == a.replacement_id == publish.replacement_id`，`assert file_event.file_event_digest == digest(committed_jsonl_result)`。零差异 `assert delta(anchor, confirmed, field_diffs) == (1, 1, 0)`。成功事件重放增量为零。错误锚点、伪来源或 fsync 失败 `assert delta(confirmed, publish) == (0, 0)` 且巡检异常计数大于零。明确回滚 `assert delta(rolled_back, anchor, publish) == (1, 0, 0)`。 |
+| `test_master_list_and_delist_audit` | 999993 名单缺席及确认摘牌分别从 `merge_lists`、`merge_delists` 进入，`assert head.new_values['listing_status'] == expected_status`，`assert (head.source_snapshot_id, head.master_run_id, head.reason) == expected_origin`，并核 `old_values` 与同步前值一致。未采用的迟到旧名单、同值重放 `assert delta(verified_revision) == 0`。旧同步改投影时 `head.verified is False` 且同一旧 as_of 仍返回原分层及成员。 |
+| `test_period_and_board_bitemporal` | 999993 同日更正、跨板、跨日回填和整段撤回分别走期间与板块入口。999991 从带闩的日线入口撤回与重建。三张修订表逐一核 `old_row == saved_old_row`，新关闭行 `supersedes == old_revision` 且 `valid_to < previous_end`（开放视为无穷），固定早期 as_of 的完整结果在更正前后相等。较晚 as_of 严格按 `valid_from <= D < valid_to`（开放无上界），在结束日选新段或缺证，整段撤回不会复活旧版。晚提交／同事务同有效期均取最后提交／最大同键号。坏前驱、跨键、非缩短、重叠、`UPDATE valid_to`／`DELETE`／`TRUNCATE` 逐项断言事务失败且旧行与关联相等。无提交凭据、最新待核关闭或来源冲突逐项断言 `classification == 'unverified'`，同一旧 as_of 的分层与成员保持。 |
+| `test_master_snapshot_audit` | 999993 名单快照接纳与解析拒绝分别断言 `snapshot.sha256 == digest(fixture)`、`snapshot.id in run.snapshot_ids`、`snapshot.parse_status == expected_status`。接纳且有变化时 `revision.source_snapshot_id == snapshot.id`，拒绝时 `assert delta(verified_revision, board_revision) == (0, 0)`。无板块、有板块缺状态、非股票同裸码分别断言未知范围、保留层分母、可证消歧。 |
+| `test_epoch_and_commit_stamp_audit` | 栅栏启用一次后 `assert delta(trace_epoch) == 1` 且覆盖和摘要等于输入。同 XID 封存两次 `assert delta(trace_commit_stamp) == 1 and sealed_at == independently_verified_commit_at`，封存前后同 as_of 读取结果相等。错世代、时钟不可证、封存冲突 `assert delta(successful_stamp) == 0 and strict_status == 'unverified'`。无基线或初次启用回滚无启用记录。 |
+| `test_precheck_read_only` | 实际 CLI `assert read_only and repeatable_read and db_write_count == 0 and send_count == 0`，无审计记录写入。JSON、Markdown 与退出码对同一聚合一致，输出逐码记录数为零。旧 schema、跟踪关闭、不明名册、缺层或未知分层 `exit_code == 11`。四层及总数达登记门槛则为 0。用合成汇总分别断言 95% 临界值及 999/1,000 两侧结果。 |
+| `test_compare_read_only` | offline `assert read_only and repeatable_read and db_write_count == 0 and send_count == 0`，无审计记录写入。固定 as_of 重放结果相等。缺必需参照、无合格批回执、旧／异证同码等量、错摘要、冲突回执及仅有 15:05 观察分别断言证据不足时 `exit_code == 11`，与有效差异并存仍返回 11。仅确认差异为 10，全层通过为 0。`fetch-once` `assert exit_code == 20 and db_write_count == 0 and send_count == 0`。 |
+| `test_scan_n1_read_only` | 999994 经 N1 `scan_n1` `assert read_only and repeatable_read and db_write_count == 0 and send_count == 0 and enqueued == 0`，无审计记录写入。旧响应不选中，异证或缺追溯 `classification == 'unverified'`，断历时不存在跨缺口连段。同证晚日重收在其可见时点后可供 N1 使用。扫描后独立登记／临发：只有确认真缺才入队，定点复核已齐、缺证、闩停时 `assert delta(new_reservations, send_count) == (0, 0)`。见 docs/n0-evidence-source.md:169–190、docs/n0-evidence-source.md:218–240、docs/plans/auto-backfill.md:105。 |
+| `test_other_writers_preserve_public_gate` | 许可绑定／改绑／回滚、TDX 导入／撤回、SE1、TB140/TB143 从各入口验，`assert target_dml_outside_upsert == 0`，改绑旧凭据不能提供新许可资格，撤回的空区间不复活早期版本，原正式表全行摘要保持兼容。用 999995 验指数或非股票消歧，指数和复权 `assert delta(unadjusted_sh_sz_publish) == 0`。京市缺确认、确认失效或虚构小样本 `assert delta(bj_target_rows) == 0`，真实 BJ 验收待 PR #182 契约合入。入口见本节现状、src/backend/app/cli/mairui_licence_bind.py:43、src/backend/app/cli/tdx_import.py:229、src/backend/app/cli/daily_bars_se1.py:293–299、src/backend/app/cli/tb143_day_load.py:108、src/backend/app/marketdata/bj_price_write.py:213–280、docs/threat-model.md:23–33。 |
+| `test_migration_refuses_retained_audit` | 空库依次 `upgrade`、`downgrade`、`upgrade`，逐步断言 `alembic_version` 与对象、权限清单相等，既有 ORM、位置式写入、全行摘要路径正确。首升后 `assert all(count == 0 for count in new_table_counts)`。守卫清单每表分别留一条最小合法记录（需要外键时附依赖记录），再测新增列有值、已启用及仍有依赖，逐例 `assert downgrade_failed and version_after == version_before and rows_after == rows_before and relations_after == relations_before`。占项独立测账中已有 `RESERVED` 未结算、后来已释放、发送不明三态。关闭行为开关、处置在途后回退应用，分别断言原占项／释放历史与未决占额保持、**已有项** `send_count == 0`（含旧消费者恢复周期）、HALT 不变。见 docs/plans/auto-backfill.md:100、docs/plans/auto-backfill.md:103、docs/n0-evidence-source.md:123、docs/n0-evidence-source.md:130–133、tests/backend/unit/test_daily_bars_outbox_c2.py:327–360、scripts/offline/register_tdx_day.py:107–127。 |
 
 ## 6. 未验证项与责任
 
@@ -339,6 +655,7 @@ GROUP BY v.trade_date;
 | 名册可验证的全量起点、适用日期、历史板块资料、混版跟踪完整性 | 主数据负责人以受控来源对照覆盖；后端以同日更正、异日回填、迟到、旧写方切回和无完整基线验证未知范围输出。 |
 | 卡格式与默认覆盖率 0.95、总数 1,000 的实盘适用性，实际出口和卡授权是否就绪 | 总设计给的是预登记参数，见 #898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:73–74、#898@35fd6516:docs/mairui/COLLECTION-DESIGN.md:82–94。架构与编排者确认卡面、阈值、版本和授权，后端测统计边界，运维在另行批准前保持零外发。 |
 | 结算负载、锁等待/批量封存参数、超期告警、归档容量与保留、用户数据处置和权限继承 | 未设生产取值。后端与 DBA 用隔离压测和角色测试核发布积压、锁顺序、降级争用及读查询计划；运维和编排者对照既有获批保留及数据处置流程，核退版演练。旧恢复/清理先确认不会重放或改变历史。 |
+| 占项、出口槽、真实请求与文件交接的持久关联和恢复 | 后端在同版本隔离 PG 用本地假 transport 核事件顺序、允许的未发证明、并发、崩溃和回退。DBA 核锁顺序和角色授权。运维确认文件系统的 fsync 与保留策略。实际容量、停发可达性和证据留存未验证。 |
 | N1 依赖分支实际合入版本、正式重收读口及证据来源 | 后端及 N1 负责人对照合入时入口和 docs/n0-evidence-source.md:233–240，隔离核同证重收、先前版本与缺证；编排者审核自动项的已有授权及 N0 缺证关闭。 |
 
 ## 7. 增删范围与复杂度
