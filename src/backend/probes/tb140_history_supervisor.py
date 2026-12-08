@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""T-B140 自续接回填：一个进程跑完全部剩余代码并自行写库。
+"""T-B140 离线自续接算法与注入式测试。
 
-在 aia-local-ingest-1 内启动。证书只在启动时从 --licence-file 读入内存并立即删文件。
-单进程、单条 HTTP 长连接；批与批之间只写库再继续，靠账本 done_history 断点续接。
-不依赖外部逐批启动，也不提供清 STOP / 复位 halted / 从 0 建账本的开关。
-
-默认请求间隔 2 秒；--interval 小于 0.2 拒绝（t1153s3904；T003-mairui-capability）。
-麦蕊连接直接使用 http.client，不读代理变量值、不设置隧道；启动汇总只记录代理变量是否存在。
-数据库连接串只从 --db-url-env 指定名字的环境变量读取（默认 DATABASE_URL），不打印连接串。
+真实 supervisor CLI 已退役，默认入口在读取证书或数据库环境变量前返回失败。
+生产历史补采使用正式 backfill/multiday outbox，不再由本模块自行联网或写库。
 """
 from __future__ import annotations
 
@@ -31,6 +26,7 @@ if __package__:
         delete_licence_file,
         load_codes,
         load_counter,
+        live_entry_retired,
         now_mst,
         read_licence_file,
         redact,
@@ -45,6 +41,7 @@ else:
         delete_licence_file,
         load_codes,
         load_counter,
+        live_entry_retired,
         now_mst,
         read_licence_file,
         redact,
@@ -284,6 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if live_entry_retired():
+        return 1
     args = build_parser().parse_args(argv)
     try:
         overall = run_supervised(

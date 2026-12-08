@@ -1,13 +1,9 @@
-"""麦蕊（Mairui）API 探测公共模块：单长连接会话、串行调用、脱敏、计时、熔断、结果落盘。
+"""麦蕊能力探针的离线公共模块：仅回环 dry-run、串行调用、脱敏与结果落盘。
 
-安全规则：
-- 证书只从环境变量 MAIRUI_LICENCE 读取，绝不打印/写入文件；dry-run 模式使用假证书，真实证书不会被读取发送。
-- 所有对外输出（控制台、日志、样例、结果）中的 URL 与响应文本都会把证书替换为 ***；写盘前断言不含证书。
-- 一个进程只建一个 requests.Session，连接池每个主机最多 1 条连接（pool_maxsize=1, pool_block=True），
-  严格串行（in-flight 计数断言），调用间隔与冷却全部用 time.sleep 实现。
-- 遇到 HTTP 429、非数据类 503、响应体/错误码 101/103 立即写 STOP 并抛 LimitHit；STOP 存在时拒绝任何调用。
-- 每次运行写入 results/run-<时间戳>/ 与 samples/run-<时间戳>/（dry-run 在 results/dryrun/ 下），文件以独占方式创建，绝不覆盖旧结果。
-跨平台：只用标准库 + requests；路径全部基于本文件所在目录（pathlib）；文件读写显式 utf-8；不使用 fork/signal/POSIX 专有模块。
+真实厂商与公网出口模式已退役。init_run/call/check_egress_stable 对非 dry-run
+一律 fail-closed；正常路径不读取真实证书，不创建真实厂商会话。
+dry-run 使用虚构证书和本地伪造服务，输出仍执行证书泄漏检查与同名不覆盖。
+跨平台：标准库 + requests；路径基于本文件目录；文件读写显式 UTF-8。
 """
 from __future__ import annotations
 
@@ -140,8 +136,8 @@ def init_run(*, dry_run: bool = False, base: str | None = None, pro_base: str | 
              min_interval: float | None = None, skip_pro_host: bool = False, tag: str = "",
              no_env_proxy: bool = True, egress_url: str | None = None) -> RunCtx:
     global _ctx
-    if not dry_run and not os.environ.get("MAIRUI_LICENCE"):
-        raise SystemExit("MAIRUI_LICENCE 未设置（只允许通过环境变量提供证书）")
+    if not dry_run:
+        raise SystemExit("真实探针已退役；仅允许 --dry-run，生产请求必须走 app.ingest 单出口")
     # dry-run 输出隔离在 results/dryrun/ 下，不触碰真实 STOP，也不计入冷却判断
     run_id, run_dir = _new_run_dir(DRYRUN_ROOT if dry_run else RESULTS_ROOT, tag or ("dryrun" if dry_run else ""))
     if min_interval is None:
@@ -289,6 +285,8 @@ def is_limit_response(status: Optional[int], text: str, data: Any) -> bool:
 def call(name: str, path_tpl: str, *, pro: bool = False, method: str = "GET", json_body: Any = None,
          **params) -> Resp:
     c = ctx()
+    if not c.dry_run:
+        raise LimitHit("真实探针已退役；生产请求必须走 app.ingest 单出口")
     if c.stop_file.exists():
         raise LimitHit(f"STOP 文件存在（{c.stop_file.read_text(encoding='utf-8').strip()[:200]}），拒绝继续调用")
     if c.inflight != 0:
@@ -441,6 +439,8 @@ def check_egress_stable(rounds: int = 3) -> tuple:
     每次带 Connection: close 强制新建 TCP 连接，以暴露“按连接轮换出口”的情况；不访问麦蕊。
     返回 (是否唯一且全部成功, 观测到的 IP 列表)。"""
     c = ctx()
+    if not c.dry_run:
+        raise LimitHit("真实出口探针已退役；仅允许回环 dry-run")
     ips = []
     for i in range(rounds):
         ip = None

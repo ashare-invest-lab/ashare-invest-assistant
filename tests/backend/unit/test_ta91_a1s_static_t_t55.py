@@ -79,9 +79,9 @@ S6_REGISTERED = frozenset(
     {
         "probes/p10_stability.py:4",
         "probes/p11_replay.py:49",
-        "probes/run_all.py:25",
-        "probes/run_all.py:59",
-        "probes/run_all.py:240",
+        "probes/run_all.py:14",
+        "probes/run_all.py:48",
+        "probes/run_all.py:196",
         "selfchecks/tb49.py",
         "selfchecks/tb49b.py",
         "selfchecks/tb49c.py",

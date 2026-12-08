@@ -1,5 +1,5 @@
 # ruff: noqa: BLE001
-"""T-B81 opt-in evidence probe. No environment credential fallback or exception rendering."""
+"""T-B81 retired probe. Default entry is fail-closed; only synthetic tests inject a session."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ import urllib3.connection
 import urllib3.connectionpool
 from requests.adapters import HTTPAdapter
 
+_REAL_SESSION_FACTORY = requests.Session
 HERE = Path(__file__).resolve().parent
 SECRET = Path("/workspace/team/runtime/mairui-T-B81.tmp")
 STOP = HERE / "results/STOP"
@@ -113,6 +114,9 @@ def write(path: Path, value: Any) -> None:  # noqa: ANN401
 
 
 def main() -> int:
+    if requests.Session is _REAL_SESSION_FACTORY:
+        print(json.dumps({"outcome": "retired_use_formal_ingest"}))
+        return 2
     logging.disable(logging.CRITICAL)
     http.client.HTTPConnection.debuglevel = 0
 

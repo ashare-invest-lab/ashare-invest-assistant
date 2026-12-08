@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 # ruff: noqa
-"""T-B140 麦蕊日线实调器（box 侧，串行单连接）。
+"""T-B140 离线日线算法与注入式会话测试。
 
-- 证书：从环境变量 MAIRUI_LICENCE 写 600 临时文件，finally 删除；不打印、不落盘到结果。
-- 不重试、不跟随重定向、无代理；STOP/103/429/业务限流 → 写 halted 并整批停。
-- 计数账本：/workspace/team/runtime/mairui-batch-T-B140.count（先记账后发请求）。
-- 原始数据：/workspace/team/runtime/T-B140-data/（不入仓库）。
-用法：tb140_daily_bars.py latest20 | ssjy_all | history --max N [--codes-file F]
+真实 latest20/ssjy_all/history CLI 与默认 requests 会话已退役。
+正常入口在读取证书、创建数据目录或记账前返回失败；生产请求走正式 ingest 单出口。
 """
 from __future__ import annotations
 
@@ -78,11 +75,15 @@ def write_secret() -> str:
 
 
 def session():
-    import requests
-    from requests.adapters import HTTPAdapter
-    s = requests.Session(); s.trust_env = False; s.proxies = {}
-    s.mount("https://", HTTPAdapter(max_retries=0, pool_connections=1, pool_maxsize=1, pool_block=True))
-    return s
+    """Real sessions are retired; tests inject an offline session."""
+    raise Halt("retired_use_formal_daily_bars")
+
+
+_RETIRED_SESSION = session
+
+
+def live_entry_retired() -> bool:
+    return session is _RETIRED_SESSION
 
 
 def biz_limited(body: Any) -> bool:
@@ -127,6 +128,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--st", default=None)
     ap.add_argument("--et", default=None)
     a = ap.parse_args(argv)
+    if live_entry_retired():
+        return 1
     try:
         start, end = history_load.parse_window(a.st, a.et)
         codes, skipped = (history_load.requestable_history_codes(history_backfill.load_codes(Path(a.codes_file)))
