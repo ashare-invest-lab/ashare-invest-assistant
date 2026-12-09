@@ -102,8 +102,7 @@ type Projections = {
 };
 
 const projections = new WeakMap<Query, Projections>();
-function activeProjections(client: QueryClient, query: Query, account: Aggregate['account_id']) {
-  if (!query.isActive()) return;
+function queryProjections(client: QueryClient, query: Query, account: Aggregate['account_id']) {
   const existing = projections.get(query);
   if (existing && existing.account === account) return existing;
   existing?.dispose();
@@ -120,8 +119,17 @@ function activeProjections(client: QueryClient, query: Query, account: Aggregate
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (event.query !== query) return;
-    if (event.type === 'removed' || (event.type === 'observerRemoved' && !query.isActive())
-      || (event.type === 'updated' && (query.state.data as Aggregate | undefined)?.account_id !== account)) state.dispose();
+    if (event.type === 'removed'
+      || (event.type === 'updated' && (query.state.data as Aggregate | undefined)?.account_id !== account)) {
+      state.dispose();
+    } else if (event.type === 'observerRemoved' && !query.isActive()) {
+      for (const stop of details.values()) stop();
+      const owner = confirmedSessionUser(client);
+      for (const [code, candidate] of state.candidates) {
+        if (!owner || candidate.owner !== owner || candidate.quote.price !== null) state.candidates.delete(code);
+      }
+      if (!state.candidates.size) state.dispose();
+    }
   });
   projections.set(query, state);
   return state;
@@ -135,8 +143,15 @@ export function rememberAggregateQuote(client: QueryClient, key: QueryKey, sourc
   code: string, quote: Candidate['quote'], canCorrect: boolean) {
   const query = client.getQueryCache().find({ queryKey: key, exact: true });
   if (!query || !source?.confirmed || !source.rows.has(code)) return;
-  const state = activeProjections(client, query, source.snapshot.account_id);
-  if (!state) return;
+  // 离页期间 SSE 仍可更新缓存行。只有本人显式空价可在无观察者时登记。
+  const ownedEmpty = quote.price === null && !!source.owner && source.owner === confirmedSessionUser(client);
+  if (!query.isActive() && !ownedEmpty) {
+    const state = projections.get(query);
+    state?.candidates.delete(code);
+    if (state && !state.candidates.size) state.dispose();
+    return;
+  }
+  const state = queryProjections(client, query, source.snapshot.account_id);
   const prior = state.candidates.get(code);
   state.candidates.set(code, {
     owner: source.owner, account: source.snapshot.account_id, sourceDate: source.snapshot.trade_date,
@@ -180,8 +195,8 @@ export function projectedAsOf(client: QueryClient, key: QueryKey, original: Aggr
     ?? (!source?.confirmed ? client.getQueryData<Suggestion>(detailKey) : undefined);
   if (detail?.id === id && detail.security_code === row.security_code
     && (detail.data_as_of === null || zonedQuoteTime(detail.data_as_of) !== null)) return rowAsOf(row, t, detail.data_as_of);
-  const state = query && activeProjections(client, query, original.account_id);
-  if (query && state) {
+  if (query?.isActive()) {
+    const state = queryProjections(client, query, original.account_id);
     // 两页共享详情请求；最后一个使用者卸载时，QueryObserver 会取消在途读取。
     const observer = new QueryObserver(client, {
       queryKey: scopedKey, queryFn: ({ signal }) => request<Suggestion>('GET', '/suggestions/' + encodeURIComponent(id), {

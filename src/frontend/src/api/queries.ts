@@ -6,7 +6,7 @@ import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutat
 import { useStreamPolling } from '../app/streamContext';
 import { compareNotificationTime } from '../lib/notifications';
 import { isQuoteDecimal } from '../lib/quoteDecimal';
-import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness } from '../lib/quoteDisplay';
+import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
@@ -170,6 +170,7 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
   const newEntity = !source?.confirmed || source.snapshot !== read.entity;
   const nextSource = newEntity ? recordAggregateSource(client, key, read.entity, true, read.owner) : source;
   const candidates = nextSource && snapshotCandidates(query, nextSource);
+  const owner = confirmedSessionUser(client);
   const merge = <T extends SnapshotRow>(items: T[]) => items.map(row => {
     const old = currentRows.get(row.security_code);
     const prior = beforeRows.get(row.security_code);
@@ -182,13 +183,15 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
     const retainedFinal = quote && final && quote.formal_close_at === quote.t && sameQuote(quote, final);
     const protect = (!old && candidate) || read.revalidated || changed || streamed || retainedFinal
       || (quote && row.quote && compareNotificationTime(quote.t, row.quote.t) > 0);
-    const authoritative = hasLicenceGap(snapshot) || ((newEntity || candidate) && formalClose(read.entity, row.quote))
+    const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
+    // 旧外壳的正式终值也须尊重同一归属、已展示且严格更新的次日空价。
+    const keepEmptyPrice = !!owner && owner === read.owner && candidate?.owner === owner
+      && candidate.tradeDate > snapshot.trade_date && candidate.quote.price === null && old?.quote?.price === null
+      && sameQuote(old.quote, candidate.quote) && !!row.quote && zonedQuoteTime(row.quote.t) !== null
+      && compareNotificationTime(old.quote.t, row.quote.t) > 0;
+    const authoritative = hasLicenceGap(snapshot) || (!keepEmptyPrice && (newEntity || candidate) && formalClose(read.entity, row.quote))
       || (row.quote === null && row.data_status === 'unavailable'
         && (newEntity || !quote || restBlocksQuote(nextSource, row.security_code, quote.t)));
-    const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
-    // 只延续同一外壳已采纳的显式空价遮蔽，候选归属已由 snapshotCandidates 核对。
-    const keepEmptyPrice = !sameDay && candidate?.quote.price === null && old?.quote?.price === null
-      && sameQuote(old.quote, candidate.quote) && !!row.quote && compareNotificationTime(old.quote.t, row.quote.t) > 0;
     const unnumberedCorrection = candidate && !candidate.canCorrect && row.quote
       && sameQuoteTime(candidate.quote.t, row.quote.t) && !sameQuote(candidate.quote, row.quote);
     const useCached = quote && (sameDay || keepEmptyPrice) && protect && !authoritative
