@@ -37,3 +37,6 @@
 2026-12-09 16:36 MST｜G1BF-RETRY3-1209｜BLOCKED｜3 个代码×日全被 prior_reservation 保护、正常路径不入队（missing=3 pages=0 protected=3），本次未发出任何请求；四计数重跑仍 12-08=4 / 12-09=2；已直发编排者请裁定清保留 / 另开单 / 接受现状｜tmux/board pane/G1BF-RETRY3-1209.out.full.txt
 2026-12-09 16:36 MST｜G1BF-DRIVER-FIX2-1209｜更正｜本板 15:37 那条「落点改为 $D/batches/（容器可见）」结论错误：容器 /tmp/g1bf 与宿主 batches/ inode 不同、非 bind mount（先前 mtime 一致来自 docker cp 保留 mtime）；码清单须显式 docker cp 或 docker exec -i cat > 送入容器，FIX2 落点改动不足以让容器读到，需补自测｜cli/G1BF-DRIVER-FIX-1209@4ded5a09
 2026-12-09 16:36 MST｜G12-ALERT-1209｜WIP｜Claude 已普通合并 main 224faf3f 无冲突，守护用例 9 例通过、122 例在合并后树上全过 0 skip，分支 ca0f9e71 未推；DeepSeek 预检已交 29719815（自报 9 项全过），mcode 复核中｜pane/G12-ALERT-PRECHECK-1209.md
+2026-12-09 16:42 MST｜G1BF-1209｜DONE｜按 16:37 裁定收尾：不清保留、不改库；3 个代码×日与 K 码列为已知缺口，12-08=4 / 12-09=2 与四计数一致；另开 BE-RETRY-UNCERTAIN 交后端，本机组不做｜tmux/board pane/G1BF-RETRY3-1209.out.full.txt
+2026-12-09 16:42 MST｜G12-ALERT-1209｜WIP｜mcode 独立复核通过并放行推送：ca0f9e71 对 origin/main 仍为 8 文件 +2295/-2、ci-groups 仅末尾 +2、普通 merge 双亲；只读导出复跑 131 passed / 0 failed / 0 skip（122 新增＋9 守护，临时 Redis 64970 前后 dbsize=0、已删）；新增行证券代码 0、凭据 0、调试残留 0、开关默认 False；DeepSeek 预检 9 项通过；已通知 Claude 推送并开 PR 到 main，不自合｜pane/G12-ALERT-PUSH-1209.md
+2026-12-09 16:42 MST｜G1BF-DRIVER-FIX3-1209｜WIP｜已派 DeepSeek：更正落点结论（/tmp/g1bf 非 bind mount，须 docker cp 或 docker exec -i 送入并回读校验）、去掉「容器可见」表述、补自测；同分支追加提交、禁 force push｜pane/G1BF-DRIVER-FIX3-1209.md
