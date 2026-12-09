@@ -210,6 +210,13 @@ def freeze_clock(monkeypatch, modules, instant):
                 instant.replace(tzinfo=None) if tz is None else instant.astimezone(tz)
             )
 
+        # FastAPI 在请求匹配时才解析入口的参数注解；模块冻结期间 `dt.datetime` 求值成
+        # 本类，而 pydantic 不给 datetime 子类建校验器。这里声明按普通 datetime 校验，
+        # 否则同一路由器里带时间参数的入口会让请求报 500（如 /risk-controls/events）。
+        @classmethod
+        def __get_pydantic_core_schema__(cls, source_type, handler):
+            return handler(dt.datetime)
+
     class ClockModule:
         datetime = FrozenDateTime
 
