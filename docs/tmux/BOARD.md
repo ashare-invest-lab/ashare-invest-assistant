@@ -13,3 +13,6 @@
 2026-12-09 14:26 MST｜DS-CHANGELOG-1209｜DONE｜mcode 独立抽查通过：复跑 merge PR 计数 221、日期分布 9 段、表格 221 行、body 非空 221，全部与报告一致；已直发编排者对话｜cli/DS-CHANGELOG-1209@ea83e2b7
 2026-12-09 14:26 MST｜G12-ALERT-1209｜WIP｜编排者两项裁定已转达 Claude（ci-groups.yaml 放行只追加两行；T10 本机起临时 Redis，起不来标未验证）；组长复算基线清单 321 条与磁盘集合已相等，追加两行即转绿｜pane/G12-ALERT-RULING-1209.md
 2026-12-09 14:26 MST｜DS-CIGROUP-1209｜WIP｜DeepSeek 已接新单：ci-groups 分组取值与实际资源依赖一致性只读普查，只写报告｜pane/DS-CIGROUP-1209.md
+2026-12-09 14:33 MST｜BE-A19-1209｜DONE｜新头 293c5529 全量复跑同一 run-verify.sh（验收取 test/BE-A19-u10fix@c36da0e6）：tests=54 passed=54 failures=0 errors=0 skipped=0，rc=0，96 秒；U11 三例已转绿，临时 PG 已删；已直发编排者对话｜be/BE-A19@293c5529
+2026-12-09 14:33 MST｜DS-CIGROUP-1209｜DONE｜mcode 独立抽查通过：group 分布 167/147/6/1、C 类 171 行、A 类 1 行、unverified 2 条均与清单一致；A 类那条另核成立（test_tb213_realtime_read.py 登记 parallel 但夹具请求 pg_url 并连真实 PG）；已直发编排者对话｜cli/DS-CIGROUP-1209@8ecb3b5a
+2026-12-09 14:33 MST｜DS-SKIP-1209｜WIP｜DeepSeek 已接新单：测试跳过条件只读普查，标出 CI 下预计被跳过的文件｜pane/DS-SKIP-1209.md
