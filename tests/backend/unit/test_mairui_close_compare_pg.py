@@ -6,6 +6,8 @@ import json
 import os
 import socket
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, cast
@@ -37,6 +39,8 @@ from tests.backend.unit.test_mairui_close_compare import (
     HISTORY,
     LICENCE,
     STAMP,
+    ReceiptSpies,
+    SocketConnectSpy,
     assert_limitation_outputs,
     cli_args,
     envelope,
@@ -45,6 +49,7 @@ from tests.backend.unit.test_mairui_close_compare import (
     history_receipt,
     quote,
     registered_card,
+    spy_on_receipts,
 )
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -83,7 +88,7 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.fixture(autouse=True)
 def run_cli(
-    database: Engine, monkeypatch: pytest.MonkeyPatch
+    database: Engine, monkeypatch: pytest.MonkeyPatch, receipt_guard: "ReceiptAudit"
 ) -> Iterator[Callable[[list[str], int], int]]:
     connect = socket.socket.connect
     non_loopback_calls: list[object] = []
@@ -99,14 +104,7 @@ def run_cli(
         non_loopback_calls.append(address)
         raise AssertionError("unexpected non-loopback socket connection")
 
-    # socket.socket.connect 是 C 方法：直接赋 Mock 会丢掉 self，side_effect 收不到地址。
-    # 用描述符包装，把实例作为第一个参数传入，self 与地址都能拿到。
-    class SocketConnectSpy(Mock):
-        def __get__(self, obj: object, owner: type | None = None) -> object:
-            if obj is None:
-                return self
-            return lambda address: self(obj, address)
-
+    # 会让它失败的错误实现：真实离线路径吞错尝试连接非回环地址。
     socket_spy = SocketConnectSpy(spec_set=connect, side_effect=loopback_connect)
 
     isolated_url = database.url.render_as_string(hide_password=False)
@@ -131,9 +129,11 @@ def run_cli(
 
     def invoke(args: list[str], db_calls: int) -> int:
         nonlocal expected_calls
+        receipt_guard.cli_calls += 1
         expected_calls += db_calls
         before = engine_spy.call_count
         status = cli.main(args)
+        # 会让它失败的错误实现：fetch-once 拒绝前连隔离库，或一次预检重复取引擎。
         assert engine_spy.call_count - before == db_calls
         return status
 
@@ -142,28 +142,84 @@ def run_cli(
     with forbid_http(), pytest.MonkeyPatch.context() as scoped:
         scoped.setattr(socket.socket, "connect", socket_spy)
         yield invoke
+    # 会让它失败的错误实现：离线路径吞掉非回环连接异常后继续执行。
     assert not non_loopback_calls
     for call in engine_spy.call_args_list:
         url = call.args[0] if call.args else call.kwargs["url"]
         if not is_isolated_url(url):
             pytest.fail("CLI database URL did not match the isolated fixture", pytrace=False)
+    # 会让它失败的错误实现：未经过 invoke 的路径额外调用 engine_for。
     assert engine_spy.call_count == expected_calls
 
 
+def assert_receipt_calls(spy: Mock, *, expected: bool) -> None:
+    if expected:
+        # 会让它失败的错误实现：用固定判值跳过本次应执行的回执读取。
+        assert spy.call_count >= 1
+    else:
+        # 会让它失败的错误实现：预检、守卫拒绝或缺快照时继续调用本应跳过的读取函数。
+        spy.assert_not_called()
+
+
+@dataclass
+class ReceiptAudit:
+    spies: ReceiptSpies
+    cli_calls: int = 0
+    checked_calls: int = 0
+    last_counts: tuple[int, int, int] = (0, 0, 0)
+    checked_comparison: bool = False
+
+    def assert_accounted(self) -> None:
+        for name, spy, accounted in zip(
+            self.spies._fields, self.spies, self.last_counts, strict=True
+        ):
+            # 会让它失败的错误实现：在两次对账之间或最后一次对账后额外读取回执。
+            assert spy.call_count == accounted, name
+
+    @contextmanager
+    def check(self, command: str, original: str) -> Iterator[None]:
+        self.assert_accounted()
+        before = self.cli_calls
+        for spy in self.spies:
+            spy.reset_mock()
+        yield
+        # 会让它失败的错误实现：一个对账块漏跑 CLI，或把多次 CLI 执行合在一起。
+        assert self.cli_calls == before + 1
+        comparison_verdicts = {"insufficient_evidence", "passed", "mismatch"}
+        compared = command == "compare" and original in comparison_verdicts
+        sought_snapshot = compared or (command == "compare" and original == "receipt_missing")
+        # 会让它失败的错误实现：预检或坏卡直接扫回执目录，或 compare 读回执时绕过 receipts。
+        assert_receipt_calls(self.spies.receipts, expected=sought_snapshot)
+        # 会让它失败的错误实现：compare 在非交易日或日志不足时吞错读取快照，或缺快照却没尝试读。
+        assert_receipt_calls(self.spies.first_receipt, expected=sought_snapshot)
+        # 会让它失败的错误实现：receipt_missing 后仍吞错读历史，或有快照却跳过历史读取。
+        assert_receipt_calls(self.spies.history_volumes, expected=compared)
+        self.last_counts = (
+            self.spies.receipts.call_count,
+            self.spies.first_receipt.call_count,
+            self.spies.history_volumes.call_count,
+        )
+        self.checked_calls += 1
+        self.checked_comparison |= compared
+
+
+@pytest.fixture(autouse=True)
+def receipt_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[ReceiptAudit]:
+    audit = ReceiptAudit(spy_on_receipts(monkeypatch))
+    yield audit
+    if audit.checked_calls:
+        # 会让它失败的错误实现：混合用例的某次 CLI 执行漏对账，即使该次零读取。
+        assert audit.checked_calls == audit.cli_calls
+        audit.assert_accounted()
+    else:
+        audit.spies.assert_no_reads()
+
+
 @pytest.fixture
-def receipt_reads(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
-    # 会让它失败的错误实现：预检或证据不足的比较提前读取快照回执。
-    first_receipt = create_autospec(cli.first_receipt, spec_set=True, wraps=cli.first_receipt)
-    # 会让它失败的错误实现：预检或证据不足的比较提前读取历史回执。
-    history_volumes = create_autospec(cli.history_volumes, spec_set=True, wraps=cli.history_volumes)
-    monkeypatch.setattr(cli, "first_receipt", first_receipt)
-    monkeypatch.setattr(cli, "history_volumes", history_volumes)
-    return first_receipt, history_volumes
-
-
-def assert_no_receipt_reads(receipt_reads: tuple[Mock, Mock]) -> None:
-    for receipt_read in receipt_reads:
-        receipt_read.assert_not_called()
+def allow_receipt_reads(receipt_guard: ReceiptAudit) -> Iterator[ReceiptAudit]:
+    yield receipt_guard
+    # 会让它失败的错误实现：只执行预检或拒绝分支，漏跑读到快照和历史的比较。
+    assert receipt_guard.checked_comparison
 
 
 def seed(conn: Connection) -> UUID:
@@ -266,7 +322,7 @@ def log(
 def test_known_limitation(
     database: Engine,
     run_cli: Callable[[list[str], int], int],
-    receipt_reads: tuple[Mock, Mock],
+    allow_receipt_reads: ReceiptAudit,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -281,7 +337,7 @@ def test_known_limitation(
     card = registered_card(tmp_path / "cards")
     args = [*cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
     # 会让它失败的错误实现：fetch-once 拒绝前先发 HTTP 请求、连库或评估。
-    with forbid_guard_calls(block_connections=False):
+    with allow_receipt_reads.check("compare", "fetch_once_disabled"), forbid_guard_calls():
         assert run_cli(["compare", *args, "--mode", "fetch-once"], 0) == 20
     with database.begin() as conn:
         intent = seed(conn)
@@ -290,7 +346,9 @@ def test_known_limitation(
     monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
     for command, original in (("precheck", "precheck_passed"), ("compare", "passed")):
         extra = ["--receipt-dir", str(receipts), "--history-receipt-dir", str(receipts)]
-        assert run_cli([command, *args, *(extra if command == "compare" else [])], 1) == 11
+        # 会让它失败的错误实现：预检通过后也读取回执，或 compare 通过时未读取真实夹具。
+        with allow_receipt_reads.check(command, original):
+            assert run_cli([command, *args, *(extra if command == "compare" else [])], 1) == 11
         assert capsys.readouterr().out.rstrip().endswith("known_limitations=B1,B2,B4")
         path = next(tmp_path.glob(f"{command}-fixture-*/*{command}.json"))
         report = json.loads(path.read_text())
@@ -308,15 +366,12 @@ def test_known_limitation(
         detail = path.with_suffix(".md").read_text()
         assert "## 已知限制（未达标，转 MR01-IMPL2）" in detail
         assert f"- {limitation}：{description}" in detail
-        if command == "precheck":
-            # 会让它失败的错误实现：预检通过后仍读取回执再输出已知限制。
-            assert_no_receipt_reads(receipt_reads)
 
 
 def test_native_cli(
     database: Engine,
     run_cli: Callable[[list[str], int], int],
-    receipt_reads: tuple[Mock, Mock],
+    receipt_guard: ReceiptAudit,
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
     capsys: pytest.CaptureFixture[str],
@@ -335,11 +390,10 @@ def test_native_cli(
     def check(command: str, expected: int, original: str) -> dict[str, Any]:
         output = tmp_path_factory.mktemp("report")
         history = ["--history-receipt-dir", str(histories)] if command == "compare" else []
-        for receipt_read in receipt_reads:
-            receipt_read.reset_mock()
         read_members.reset_mock()
         # 非交易日也要查询隔离库的交易日历。
-        assert run_cli([command, *cli_args(output), *args, *history], 1) == expected
+        with receipt_guard.check(command, original):
+            assert run_cli([command, *cli_args(output), *args, *history], 1) == expected
         (directory,) = output.iterdir()
         summary = capsys.readouterr().out
         assert len(summary.splitlines()) == 1
@@ -358,9 +412,6 @@ def test_native_cli(
         elif result["exit_code"] == 20:
             assert result["reason"] == original
             assert_limitation_outputs(summary, result, markdown, original=None)
-        if command == "precheck" or result["reason"] == "precheck_insufficient":
-            # 会让它失败的错误实现：precheck 或预检未通过的 compare 偷偷读取回执。
-            assert_no_receipt_reads(receipt_reads)
         if result["reason"] in {"not_trading_day", "log_history_insufficient"}:
             # 会让它失败的错误实现：非交易日或请求日志不足时仍读取证券名册。
             read_members.assert_not_called()
@@ -368,11 +419,13 @@ def test_native_cli(
 
     # 会让它失败的错误实现：非交易日拒绝前尝试发 HTTP 请求或读取名册和回执。
     check("precheck", 20, "not_trading_day")
+    check("compare", 20, "not_trading_day")
     with database.begin() as conn:
         intent = seed(conn)
     # 会让它失败的错误实现：没有合格请求日志时仍读取名册或回执。
     empty = check("precheck", 11, "log_history_insufficient")
     assert empty["earliest_requested_at"] is None
+    assert check("compare", 11, "log_history_insufficient")["earliest_requested_at"] is None
     before = STAMP - dt.timedelta(minutes=11)
     tomorrow = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
     with database.begin() as conn:
@@ -477,6 +530,7 @@ def test_native_cli(
         conn.execute(insert(trading_calendar).values(date=DAY - dt.timedelta(days=1), is_open=True))
     # 会让它失败的错误实现：当日早于最早请求日志时仍读取名册或回执。
     check("precheck", 11, "log_history_insufficient")
+    check("compare", 11, "log_history_insufficient")
     registered_card(card.parent)
     args.extend(["--trade-date", str(DAY), "--as-of", STAMP.isoformat()])
     with database.begin() as conn:
@@ -492,7 +546,6 @@ def test_native_cli(
 def test_first_request_proof_and_reference_content(
     database: Engine,
     tmp_path: Path,
-    receipt_reads: tuple[Mock, Mock],
     run_cli: Callable[[list[str], int], int],
 ) -> None:
     later = STAMP + dt.timedelta(minutes=5)
@@ -534,14 +587,11 @@ def test_first_request_proof_and_reference_content(
     assert report["layers"]["chinext"]["listed"] == 1
     assert report["layers"]["sh_main"]["listed"] == 0
     assert report["layers"]["star"]["qualified"] == 1
-    # 会让它失败的错误实现：核对请求时间和参照内容的预检读取回执。
-    assert_no_receipt_reads(receipt_reads)
 
 
 def test_listing_and_publication_as_of(
     database: Engine,
     tmp_path: Path,
-    receipt_reads: tuple[Mock, Mock],
     run_cli: Callable[[list[str], int], int],
 ) -> None:
     future = STAMP + dt.timedelta(days=2)
@@ -598,14 +648,11 @@ def test_listing_and_publication_as_of(
                 .values(finished_at=finished, status=status)
             )
         assert precheck(name)["star"]["ref_missing"] == 1
-    # 会让它失败的错误实现：核对上市状态或发布时点的预检读取回执。
-    assert_no_receipt_reads(receipt_reads)
 
 
 def test_pending_dates_and_non_stock_identity(
     database: Engine,
     tmp_path: Path,
-    receipt_reads: tuple[Mock, Mock],
     run_cli: Callable[[list[str], int], int],
 ) -> None:
     with database.begin() as conn:
@@ -664,5 +711,3 @@ def test_pending_dates_and_non_stock_identity(
     comparison, identities, _ = logic.compare(roster, receipt, DAY, HISTORY)
     assert identities == {"ambiguous": 1}
     assert comparison["sh_main"].counts == {"identity_conflict": 1}
-    # 会让它失败的错误实现：核对待定日期或非股票标识的预检读取回执。
-    assert_no_receipt_reads(receipt_reads)

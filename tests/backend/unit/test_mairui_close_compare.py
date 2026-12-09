@@ -9,14 +9,15 @@ import os
 import socket
 import urllib.request
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
-from unittest.mock import create_autospec, patch
+from typing import Any, Literal, NamedTuple, NoReturn
+from unittest.mock import Mock, create_autospec, patch
 from uuid import UUID
 
 import pytest
+from sqlalchemy import Connection
 
 from app.cli import mairui_close_compare as cli
 from app.cli.__main__ import main as dispatch
@@ -47,30 +48,42 @@ def forbid_http() -> Iterator[None]:
         try:
             yield
         finally:
+            # 会让它失败的错误实现：吞掉 HTTPConnection.connect 的异常后继续离线执行。
             connect.assert_not_called()
+            # 会让它失败的错误实现：吞掉 urlopen 的异常后继续离线执行。
             urlopen.assert_not_called()
 
 
+class SocketConnectSpy(Mock):
+    # socket.socket.connect 是 C 方法，用描述符保留绑定实例和地址。
+    def __get__(self, obj: object, owner: type | None = None) -> object:
+        if obj is None:
+            return self
+        return lambda address: self(obj, address)
+
+
+@pytest.fixture(autouse=True)
+def no_external_io(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("DATABASE_URL", "fixture")
+    # 会让它失败的错误实现：守卫返回前吞错尝试连接任意套接字，包括回环地址。
+    socket_connect = SocketConnectSpy(
+        spec_set=socket.socket.connect, side_effect=AssertionError("unexpected socket connection")
+    )
+    monkeypatch.setattr(socket.socket, "connect", socket_connect)
+    # 会让它失败的错误实现：守卫返回前吞错调用 engine_for 试连库。
+    engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
+    monkeypatch.setattr(cli, "engine_for", engine_for)
+    with forbid_http():
+        yield
+    # 会让它失败的错误实现：参数或卡守卫拒绝前吞掉原始套接字的连接异常。
+    socket_connect.assert_not_called()
+    # 会让它失败的错误实现：缺历史回执目录时吞错调用 engine_for 再返回 11。
+    engine_for.assert_not_called()
+
+
 @contextmanager
-def forbid_guard_calls(*, block_connections: bool = True) -> Iterator[None]:
-    with pytest.MonkeyPatch.context() as scoped, ExitStack() as network:
-        if block_connections:
-            network.enter_context(forbid_http())
-            scoped.setenv("DATABASE_URL", "fixture")
-            # 会让它失败的错误实现：守卫拒绝前尝试打开原始套接字。
-            socket_connect = network.enter_context(
-                patch.object(
-                    socket.socket,
-                    "connect",
-                    autospec=True,
-                    side_effect=AssertionError("unexpected socket connection"),
-                )
-            )
-            # 会让它失败的错误实现：守卫拒绝前吞错试连一次库。
-            engine_for = create_autospec(
-                original_engine_for, spec_set=True, side_effect=AssertionError
-            )
-            scoped.setattr(cli, "engine_for", engine_for)
+def forbid_guard_calls() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as scoped:
         # 会让它失败的错误实现：守卫拒绝前调用 _evaluate 再丢弃结果。
         evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=AssertionError)
         # 会让它失败的错误实现：守卫拒绝前调用 run 再丢弃结果。
@@ -78,16 +91,69 @@ def forbid_guard_calls(*, block_connections: bool = True) -> Iterator[None]:
         scoped.setattr(cli, "_evaluate", evaluate)
         scoped.setattr(cli, "run", run)
         yield
+        # 会让它失败的错误实现：坏卡返回 20 前吞错调用 _evaluate。
         evaluate.assert_not_called()
+        # 会让它失败的错误实现：发现报告已存在后仍吞错调用 run。
         run.assert_not_called()
-        if block_connections:
-            engine_for.assert_not_called()
-            socket_connect.assert_not_called()
 
 
 @pytest.fixture
 def forbidden_calls() -> Callable[[], AbstractContextManager[None]]:
     return forbid_guard_calls
+
+
+class ReceiptSpies(NamedTuple):
+    receipts: Mock
+    first_receipt: Mock
+    history_volumes: Mock
+
+    def assert_no_reads(self) -> None:
+        # 会让它失败的错误实现：坏卡返回 20 前直接调用 receipts 扫目录。
+        self.receipts.assert_not_called()
+        # 会让它失败的错误实现：预检提前返回前吞错调用 first_receipt。
+        self.first_receipt.assert_not_called()
+        # 会让它失败的错误实现：缺历史目录返回 11 前吞错调用 history_volumes。
+        self.history_volumes.assert_not_called()
+
+
+def spy_on_receipts(monkeypatch: pytest.MonkeyPatch) -> ReceiptSpies:
+    # 会让它失败的错误实现：坏卡返回 20 前吞错调用 receipts，即使目录为 None。
+    receipts = create_autospec(cli.receipts, spec_set=True, wraps=cli.receipts)
+    # 会让它失败的错误实现：_evaluate 在非交易日返回 20 前吞错调 first_receipt。
+    first_receipt = create_autospec(cli.first_receipt, spec_set=True, wraps=cli.first_receipt)
+    # 会让它失败的错误实现：receipt_missing 后仍吞错调 history_volumes。
+    history_volumes = create_autospec(cli.history_volumes, spec_set=True, wraps=cli.history_volumes)
+    monkeypatch.setattr(cli, "receipts", receipts)
+    monkeypatch.setattr(cli, "first_receipt", first_receipt)
+    monkeypatch.setattr(cli, "history_volumes", history_volumes)
+    return ReceiptSpies(receipts, first_receipt, history_volumes)
+
+
+@pytest.fixture(autouse=True)
+def receipt_guard(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[ReceiptSpies]:
+    spies = spy_on_receipts(monkeypatch)
+    yield spies
+    if "allow_receipt_reads" not in request.fixturenames:
+        spies.assert_no_reads()
+
+
+@pytest.fixture
+def allow_receipt_reads(
+    request: pytest.FixtureRequest, receipt_guard: ReceiptSpies
+) -> Iterator[None]:
+    reader: Literal["first_receipt", "history_volumes"] = request.param
+    yield
+    # 会让它失败的错误实现：指定的读取函数被直接替换，绕开记录本次调用的 spy。
+    assert getattr(receipt_guard, reader).call_count >= 1
+    # 会让它失败的错误实现：读取函数直接返回伪结果，绕过 receipts。
+    assert receipt_guard.receipts.call_count >= 1
+    other = (
+        receipt_guard.history_volumes if reader == "first_receipt" else receipt_guard.first_receipt
+    )
+    # 会让它失败的错误实现：读取快照时顺带读取历史，或读取历史时顺带读取快照。
+    other.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -188,6 +254,7 @@ def envelope(rows: list[object]) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("allow_receipt_reads", ["first_receipt"], indirect=True)
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -201,7 +268,9 @@ def envelope(rows: list[object]) -> dict[str, object]:
         ("trade_date", "2026-12-07"),
     ],
 )
-def test_no_qualified_receipt(tmp_path: Path, key: str, value: object) -> None:
+def test_no_qualified_receipt(
+    tmp_path: Path, key: str, value: object, allow_receipt_reads: None
+) -> None:
     data = envelope([quote(CODES[0])])
     data[key] = value
     (tmp_path / "candidate.json").write_text(json.dumps(data))
@@ -283,7 +352,7 @@ def test_fetch_disabled_before_any_connection(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     args = ["compare", "--mode", "fetch-once", *cli_args(tmp_path)]
-    # 会让它失败的错误实现：fetch-once 被拒绝前先试连库或发一次 urllib 请求。
+    # 会让它失败的错误实现：fetch-once 被拒绝前仍进入 run 或 _evaluate。
     with forbidden_calls():
         assert dispatch(["mairui-close-compare", *args]) == 20
     assert capsys.readouterr().out.strip().splitlines() == [
@@ -398,11 +467,13 @@ def test_cli_limitation_outputs(
             raise RuntimeError("synthetic evaluation error")
         return cli.Report(original_code, reason)
 
+    # 会让它失败的错误实现：合法执行卡绕过 _evaluate，直接生成限制报告。
     evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=evaluate_report)
     monkeypatch.setattr(cli, "_evaluate", evaluate)
     changed = original_code in (0, 10)
     expected_code = 11 if changed else original_code
     assert cli.main(args) == expected_code
+    # 会让它失败的错误实现：同一份限制报告评估零次或多次。
     evaluate.assert_called_once()
     path = next(tmp_path.glob(f"*/{command}.json"))
     report = json.loads(path.read_text(encoding="utf-8"))
@@ -414,6 +485,177 @@ def test_cli_limitation_outputs(
         path.with_suffix(".md").read_text(encoding="utf-8"),
         original=reason if expected_code == 11 else None,
     )
+
+
+class EarlyReturnCase(NamedTuple):
+    command: str
+    scalar_results: list[bool | dt.datetime | None]
+    precheck_status: int
+    exit_code: int
+    reason: str
+    member_reads: int
+    original: str | None = None
+
+
+EARLIEST_REQUEST = STAMP - dt.timedelta(days=1)
+
+
+def assert_evaluate_early_return(
+    case: EarlyReturnCase,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    card = registered_card(tmp_path / "cards")
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir()
+    args = [
+        case.command,
+        *cli_args(tmp_path),
+        "--card-id",
+        "fixture",
+        "--card-dir",
+        str(card.parent),
+        "--receipt-dir",
+        str(snapshot_dir),
+    ]
+    if case.command == "compare":
+        history_dir = tmp_path / "history"
+        history_dir.mkdir()
+        args.extend(["--history-receipt-dir", str(history_dir)])
+
+    # 会让它失败的错误实现：非交易日还查最早请求，耗尽只含日历结果的脚本。
+    conn = create_autospec(Connection, instance=True, spec_set=True)
+    conn.scalar.side_effect = case.scalar_results
+    engine_token = object()
+    # 会让它失败的错误实现：一次离线评估吞错取第二个引擎。
+    engine_for = create_autospec(
+        original_engine_for, spec_set=True, return_value=engine_token
+    )
+
+    # 会让它失败的错误实现：绕过 engine_for，把另一个引擎传给 read_only。
+    @contextmanager
+    def scripted_read_only(engine: object) -> Iterator[Connection]:
+        assert engine is engine_token
+        yield conn
+
+    # 会让它失败的错误实现：非交易日或日志不足拒绝前仍吞错读成员（R16）。
+    read_members = create_autospec(cli.read_members, spec_set=True, return_value={})
+    # 会让它失败的错误实现：忽略预检不足的结果，继续找快照回执。
+    precheck = create_autospec(
+        cli.logic.precheck, spec_set=True, return_value=({}, 0, case.precheck_status)
+    )
+    monkeypatch.setattr(cli, "engine_for", engine_for)
+    monkeypatch.setattr(cli, "read_only", scripted_read_only)
+    monkeypatch.setattr(cli, "read_members", read_members)
+    monkeypatch.setattr(cli.logic, "precheck", precheck)
+
+    # 会让它失败的错误实现：预检原判通过时直接退出 0，或拒绝时返回内部错误 30。
+    assert cli.main(args) == case.exit_code
+    # 会让它失败的错误实现：提前返回前吞错多取一次数据库引擎。
+    assert engine_for.call_count == 1
+    # 会让它失败的错误实现：非交易日吞错多查一次日志，仍返回 20。
+    assert conn.scalar.call_count == len(case.scalar_results)
+    # 会让它失败的错误实现：非交易日仍读成员后返回 20（R16），或跳过本应读成员的预检。
+    assert read_members.call_count == case.member_reads
+    # 会让它失败的错误实现：日志不足时仍计算预检覆盖率。
+    assert precheck.call_count == case.member_reads
+
+    path = next(tmp_path.glob(f"*/{case.command}.json"))
+    report = json.loads(path.read_text(encoding="utf-8"))
+    # 会让它失败的错误实现：报告保留预检通过的退出码 0，或用日志不足覆盖快照缺失的原因。
+    assert (report["exit_code"], report["reason"]) == (case.exit_code, case.reason)
+    last_scalar = case.scalar_results[-1]
+    earliest = last_scalar.isoformat() if isinstance(last_scalar, dt.datetime) else "-"
+    original = (case.original or case.reason) if case.exit_code == 11 else None
+    limitations = " known_limitations=B1,B2,B4" if original is not None else ""
+    stdout = capsys.readouterr().out
+    # 会让它失败的错误实现：stdout 丢掉最早请求时间，或将预检原判当作最终原因。
+    assert stdout.splitlines()[-1] == (
+        f"{case.command} earliest_requested_at={earliest} "
+        f"exit={case.exit_code} reason={case.reason}{limitations}"
+    )
+    # 会让它失败的错误实现：自然 11 输出缺少原判，或非交易日 20 被附加限制清单。
+    assert_limitation_outputs(
+        stdout,
+        report,
+        path.with_suffix(".md").read_text(encoding="utf-8"),
+        original=original,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        # 会让它失败的错误实现：非交易日 compare 返回 20 前吞错读成员或快照（R16、R20）。
+        pytest.param(
+            EarlyReturnCase("compare", [False], 0, 20, "not_trading_day", 0),
+            id="compare-closed",
+        ),
+        # 会让它失败的错误实现：非交易日 precheck 返回 20 前读取回执。
+        pytest.param(
+            EarlyReturnCase("precheck", [False], 0, 20, "not_trading_day", 0),
+            id="precheck-closed",
+        ),
+        # 会让它失败的错误实现：日志不足的 compare 返回 11 前吞错读取快照（R17、R21）。
+        pytest.param(
+            EarlyReturnCase(
+                "compare", [True, None], 0, 11, "log_history_insufficient", 0
+            ),
+            id="compare-no-log",
+        ),
+        # 会让它失败的错误实现：预检已通过却在返回原判前吞错读取快照（R14）。
+        pytest.param(
+            EarlyReturnCase(
+                "precheck",
+                [True, EARLIEST_REQUEST],
+                0,
+                11,
+                "known_limitations_unresolved",
+                1,
+                original="precheck_passed",
+            ),
+            id="precheck-passed",
+        ),
+        # 会让它失败的错误实现：compare 预检不足仍吞错查找快照（R19）。
+        pytest.param(
+            EarlyReturnCase(
+                "compare", [True, EARLIEST_REQUEST], 11, 11, "precheck_insufficient", 1
+            ),
+            id="compare-precheck-insufficient",
+        ),
+    ],
+)
+def test_evaluate_early_returns_make_zero_receipt_reads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    receipt_guard: ReceiptSpies,
+    case: EarlyReturnCase,
+) -> None:
+    assert_evaluate_early_return(case, tmp_path, monkeypatch, capsys)
+    # 会让它失败的错误实现：绕过快照入口，在拒绝前直接调用 receipts 扫目录。
+    receipt_guard.receipts.assert_not_called()
+    # 会让它失败的错误实现：非交易日、日志不足或预检返回前吞错调用 first_receipt。
+    receipt_guard.first_receipt.assert_not_called()
+    # 会让它失败的错误实现：预检不足后吞错调用 history_volumes。
+    receipt_guard.history_volumes.assert_not_called()
+
+
+@pytest.mark.parametrize("allow_receipt_reads", ["first_receipt"], indirect=True)
+def test_evaluate_missing_snapshot_reads_no_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    receipt_guard: ReceiptSpies,
+    allow_receipt_reads: None,
+) -> None:
+    case = EarlyReturnCase(
+        "compare", [True, EARLIEST_REQUEST], 0, 11, "receipt_missing", 1
+    )
+    assert_evaluate_early_return(case, tmp_path, monkeypatch, capsys)
+    # 会让它失败的错误实现：判定 receipt_missing 后仍吞错调用 history_volumes（R22）。
+    receipt_guard.history_volumes.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -442,7 +684,7 @@ def test_guards(
     reason: str,
 ) -> None:
     card = registered_card(tmp_path / "cards")
-    # 会让它失败的错误实现：参数或执行卡守卫拒绝前吞错试连一次库再返回 20。
+    # 会让它失败的错误实现：没有 card_id 等坏卡被拒绝前仍进入 run 或 _evaluate。
     with forbidden_calls():
         args = ["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), *extra]
         assert cli.main(args) == 20
@@ -501,7 +743,7 @@ def test_rejected_arguments(
     label: str,
 ) -> None:
     value = "4" if option == "--min-ref-total" else CODES[0]
-    # 会让它失败的错误实现：解析非法参数时先初始化数据库或启动评估再退出 2。
+    # 会让它失败的错误实现：解析非法参数时启动 run 或 _evaluate 再退出 2。
     with forbidden_calls(), pytest.raises(SystemExit) as exc:
         cli.main(["precheck", *cli_args(tmp_path), option, value])
     assert exc.value.code == 2
@@ -553,7 +795,8 @@ def test_exclusions_with_comparable_peer(case: str, expected: str) -> None:
     assert all(f.compared == 1 for f in layers["sh_main"].fields.values())
 
 
-def test_receipts_keep_one_complete_batch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("allow_receipt_reads", ["first_receipt"], indirect=True)
+def test_receipts_keep_one_complete_batch(tmp_path: Path, allow_receipt_reads: None) -> None:
     data = envelope([quote(CODES[0])])
     (tmp_path / "z.json").write_text(json.dumps(data))
     (tmp_path / "b.json").write_text(json.dumps(dict(data, rows=[quote(CODES[2])])))
@@ -576,10 +819,10 @@ def test_database_error_is_redacted(
     def unavailable(*args: object) -> None:
         raise RuntimeError("synthetic diagnostic for 999991")
 
-    monkeypatch.setenv("DATABASE_URL", "fixture")
     card = registered_card(tmp_path / "cards")
     args = ["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
     with monkeypatch.context() as scoped:
+        # 用合成诊断替换 engine_for 验证脱敏，HTTP 和 socket 仍由 autouse 拦截。
         scoped.setattr(cli, "engine_for", unavailable)
         assert cli.main(args) == 30
     assert "9999" not in capsys.readouterr().out
@@ -587,7 +830,7 @@ def test_database_error_is_redacted(
     first = {p.name: p.read_bytes() for p in folder.iterdir()}
     assert first.keys() == {"precheck.md", "precheck.json"}
     assert all(b"9999" not in content for content in first.values())
-    # 会让它失败的错误实现：发现输出已存在后仍调用 run 或试连库再返回 20。
+    # 会让它失败的错误实现：发现输出已存在后仍调用 run 或 _evaluate 再返回 20。
     with forbidden_calls():
         assert cli.main(args) == 20
     assert "reason=output_exists" in capsys.readouterr().out
@@ -606,12 +849,12 @@ def test_partial_report_can_retry(
 
     monkeypatch.delenv("AIA_MAIRUI_CARD_DIR", raising=False)
     args = ["precheck", *cli_args(tmp_path)]
-    # 会让它失败的错误实现：卡目录缺失时仍试连库，再在回滚后重试。
+    # 会让它失败的错误实现：卡目录缺失时仍进入 run 或 _evaluate，再遇到报告写入错误。
     with forbidden_calls(), monkeypatch.context() as scoped:
         scoped.setattr(os, "replace", fail_summary)
         assert cli.main(args) == 30
     assert not list(tmp_path.iterdir())
-    # 会让它失败的错误实现：重试发现卡目录缺失后仍试连库再返回 20。
+    # 会让它失败的错误实现：重试发现卡目录缺失后仍进入 run 或 _evaluate 再返回 20。
     with forbidden_calls():
         assert cli.main(args) == 20
     assert (
@@ -689,7 +932,7 @@ def test_registry_guards(
             card.symlink_to(other)
         elif case == "directory":
             card.mkdir()
-    # 会让它失败的错误实现：卡目录缺失或卡校验失败时仍试连库再返回 20。
+    # 会让它失败的错误实现：卡目录缺失或卡校验失败时仍进入 run 或 _evaluate。
     with forbidden_calls():
         assert cli.main(["precheck", *cli_args(tmp_path), "--card-id", "fixture"]) == 20
     report = next(tmp_path.glob("*/precheck.json")).read_text()
@@ -700,26 +943,21 @@ def test_registry_guards(
 
 
 def test_compare_requires_history_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    receipt_guard: ReceiptSpies,
 ) -> None:
     card = registered_card(tmp_path / "registry")
     monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
-    monkeypatch.setenv("DATABASE_URL", "fixture")
-    # 会让它失败的错误实现：缺历史回执目录时仍试连库、读快照回执或读历史回执再返回 11。
-    engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
-    first_receipt = create_autospec(cli.first_receipt, spec_set=True, side_effect=AssertionError)
-    history_volumes = create_autospec(
-        cli.history_volumes, spec_set=True, side_effect=AssertionError
-    )
-    monkeypatch.setattr(cli, "engine_for", engine_for)
-    monkeypatch.setattr(cli, "first_receipt", first_receipt)
-    monkeypatch.setattr(cli, "history_volumes", history_volumes)
-    # 会让它失败的错误实现：缺历史回执目录时吞错尝试外连再返回 11。
-    with forbid_http(), patch.object(
-        socket.socket, "connect", autospec=True, side_effect=AssertionError
-    ) as connect:
-        assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
-    connect.assert_not_called()
+
+    def _must_not_run(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("receipt read without a history directory")
+
+    # 会让它失败的错误实现：缺历史目录仍读取快照或历史。让原 spy 记录并抛出本地替身的异常。
+    monkeypatch.setattr(receipt_guard.first_receipt, "side_effect", _must_not_run)
+    monkeypatch.setattr(receipt_guard.history_volumes, "side_effect", _must_not_run)
+    assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
     path = next(tmp_path.glob("*/compare.json"))
     report = json.loads(path.read_text(encoding="utf-8"))
     assert report["exit_code"] == 11
@@ -730,12 +968,10 @@ def test_compare_requires_history_directory(
         path.with_suffix(".md").read_text(encoding="utf-8"),
         original="history_evidence_missing",
     )
-    engine_for.assert_not_called()
-    first_receipt.assert_not_called()
-    history_volumes.assert_not_called()
 
 
-def test_history_selection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("allow_receipt_reads", ["history_volumes"], indirect=True)
+def test_history_selection(tmp_path: Path, allow_receipt_reads: None) -> None:
     later = STAMP + dt.timedelta(minutes=1)
     first = history_receipt(CODES[0])
     for name, record in {
@@ -772,6 +1008,7 @@ def test_history_selection(tmp_path: Path) -> None:
     assert cli.history_volumes(tmp_path, LICENCE, DAY, later, bounds) == {CODES[0]: Decimal("1.01")}
 
 
+@pytest.mark.parametrize("allow_receipt_reads", ["history_volumes"], indirect=True)
 @pytest.mark.parametrize(
     "row",
     [
@@ -781,7 +1018,9 @@ def test_history_selection(tmp_path: Path) -> None:
         {"dm": 999991},
     ],
 )
-def test_normalized_history(tmp_path: Path, row: dict[str, object]) -> None:
+def test_normalized_history(
+    tmp_path: Path, row: dict[str, object], allow_receipt_reads: None
+) -> None:
     record = history_receipt(CODES[0])
     record["rows"] = [{"t": str(DAY), "v": "1.01", **row}]
     (tmp_path / "history.json").write_text(json.dumps(record))
@@ -790,8 +1029,9 @@ def test_normalized_history(tmp_path: Path, row: dict[str, object]) -> None:
     }
 
 
+@pytest.mark.parametrize("allow_receipt_reads", ["history_volumes"], indirect=True)
 @pytest.mark.parametrize("separate", [True, False])
-def test_conflicting_history(tmp_path: Path, separate: bool) -> None:
+def test_conflicting_history(tmp_path: Path, separate: bool, allow_receipt_reads: None) -> None:
     record = history_receipt(CODES[0])
     second = {"t": "20261208", "v": "2"}
     if separate:
