@@ -352,6 +352,8 @@ class Reconciliation(Model):
     as_of: dt.datetime | None
     diff_count: int = Field(ge=0)
     important_count: int = Field(ge=0)
+    account_snapshot_as_of: dt.datetime | None = None
+    account_snapshot_stale: bool = False
 
 
 class Report(Model):
@@ -434,3 +436,5 @@ class ReconciliationResult(Model):
     status: ReconciliationStatus
     as_of: dt.datetime | None
     items: list[ReconciliationItem]
+    account_snapshot_as_of: dt.datetime | None = None
+    account_snapshot_stale: bool = False

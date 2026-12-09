@@ -35,7 +35,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 from sqlalchemy import Connection, Engine, Row, and_, insert, or_, select, update
 
 from app.api.v1.accounts import owned_account
@@ -46,7 +46,13 @@ from app.common import idempotency
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import Page, PageParams, build_page, decode_cursor, page_params
 from app.config import Settings
-from app.db.tables.accounts import import_batches, import_files, import_rows
+from app.db.tables.accounts import (
+    accounts,
+    broker_position_snapshots,
+    import_batches,
+    import_files,
+    import_rows,
+)
 from app.importing import findings as fnd
 from app.importing import pipeline, storage
 from app.importing.parsers import PARSERS, resolve_parser_id
@@ -205,6 +211,10 @@ class ResolveIn(_Body):
     reason: Annotated[str, StringConstraints(max_length=200)] | None = None
 
 
+class IgnoreFindingIn(_Body):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
 class ConfirmIn(_Body):
     mode: Literal["all", "valid_rows_only"]
     acknowledge_warnings: bool
@@ -221,6 +231,12 @@ class Written(BaseModel):
 class ReconSummary(BaseModel):
     status: ReconciliationStatus
     diff_count: int
+
+
+class IgnoreFindingOut(BaseModel):
+    finding_id: str
+    resolution: Resolution
+    reconciliation: ReconSummary | None
 
 
 class ConfirmOut(BaseModel):
@@ -772,6 +788,96 @@ def resolve_finding(
         )
     again = _find(b2, rows2, finding_id)
     return again[1] if again is not None else f
+
+
+@router.post("/imports/{batch_id}/findings/{finding_id}/ignore", response_model=IgnoreFindingOut)
+def ignore_finding(
+    batch_id: uuid.UUID,
+    finding_id: Annotated[str, StringConstraints(max_length=128)],
+    body: IgnoreFindingIn,
+    request: Request,
+    auth: AuthDep,
+    engine: EngineDep,
+    settings: SettingsDep,
+    rds: RedisDep,
+) -> IgnoreFindingOut:
+    from app.aggregates.reconciliation import read
+
+    _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
+    with engine.begin() as conn:
+        batch = _owned_batch(conn, auth, batch_id, lock=True)
+        if batch.status != "committed":
+            raise _field_error("batch_id", "not_committed")
+
+        # 同一账户的不同批次也共用对账结果，串行化忽略操作。
+        account_id = conn.execute(
+            select(accounts.c.id)
+            .where(accounts.c.id == batch.account_id, accounts.c.user_id == auth.user_id)
+            .with_for_update(key_share=True)
+        ).scalar_one_or_none()
+        if account_id is None:
+            raise AppError(ErrorCode.NOT_FOUND)
+        rows = conn.execute(
+            select(import_rows).where(
+                import_rows.c.batch_id == batch_id,
+                import_rows.c.findings.contains([{"id": finding_id}]),
+            )
+        ).all()
+        hit = _find(batch, rows, finding_id)
+        if hit is None:
+            raise AppError(ErrorCode.NOT_FOUND)
+        row, finding = hit
+        if (
+            finding["code"] != "IMPORT_CASH_CHAIN_BREAK"
+            or row is None
+            or row.committed_trade_id is None
+        ):
+            raise _field_error("finding_id", "not_ignorable")
+
+        snapshot_id = conn.execute(
+            pipeline.live_snapshots(account_id)
+            .with_only_columns(broker_position_snapshots.c.id)
+            .order_by(broker_position_snapshots.c.version_no.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        now = dt.datetime.now(dt.UTC)
+        summary = None
+        stored = fnd.cash_chain_ignore_resolution(finding)
+        if stored is not None:
+            try:
+                saved = Resolution.model_validate(stored)
+            except ValidationError:
+                pass  # 补全无法作为处理记录返回的旧 JSONB。
+            else:
+                if snapshot_id is not None:
+                    latest = read(conn, account_id, now)
+                    summary = ReconSummary(status=latest["status"], diff_count=latest["diff_count"])
+                return IgnoreFindingOut(
+                    finding_id=finding_id, resolution=saved, reconciliation=summary
+                )
+
+        resolution = Resolution(choice="ignore", reason=body.reason, by=auth.user_id, at=now)
+        resolved = finding | {"resolution": resolution.model_dump(mode="json")}
+        findings = [resolved if f.get("id") == finding_id else f for f in row.findings]
+        conn.execute(
+            update(import_rows).where(import_rows.c.id == row.id).values(findings=findings)
+        )
+        _audit(
+            conn,
+            request,
+            settings,
+            auth,
+            "import.finding_ignored",
+            batch_id,
+            {"finding_id": finding_id, "code": finding["code"], "reason_given": True},
+        )
+        if snapshot_id is not None:
+            summary = ReconSummary.model_validate(
+                pipeline.run_reconciliation(conn, account_id, snapshot_id, trigger="import")
+            )
+        return IgnoreFindingOut(
+            finding_id=finding_id, resolution=resolution, reconciliation=summary
+        )
 
 
 # ---------------------------------------------------------------------------

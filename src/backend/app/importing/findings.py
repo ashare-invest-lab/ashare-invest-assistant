@@ -127,6 +127,15 @@ def is_error(f: dict[str, Any]) -> bool:
     return bool(f["severity"] == "error")
 
 
+def cash_chain_ignore_resolution(finding: dict[str, Any]) -> dict[str, Any] | None:
+    resolution = finding.get("resolution")
+    if isinstance(resolution, dict) and resolution.get("choice") == "ignore":
+        reason = resolution.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return resolution
+    return None
+
+
 def effective_choice(f: dict[str, Any]) -> str | None:
     """已处理取用户选择，否则取默认处理。"""
     res = f.get("resolution")

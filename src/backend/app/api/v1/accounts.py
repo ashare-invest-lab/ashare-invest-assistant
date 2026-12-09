@@ -56,6 +56,10 @@ class Account(BaseModel):
     created_at: dt.datetime
 
 
+class AccountListItem(Account):
+    is_default: bool
+
+
 def owned_account(conn: Connection, auth: AuthContext, account_id: uuid.UUID) -> Row[Any]:
     """本人未归档的账户；不存在或不属于本人 → ``404 NOT_FOUND``（不区分）。"""
     row = conn.execute(
@@ -125,13 +129,16 @@ def account_out(row: Row[Any], masked: str | None) -> dict[str, Any]:
     }
 
 
-@router.get("/accounts", response_model=Page[Account])
+@router.get("/accounts", response_model=Page[AccountListItem])
 def list_accounts(
     auth: AuthDep,
     engine: EngineDep,
     settings: SettingsDep,
     page: Annotated[PageParams, Depends(page_params)],
 ) -> Page[dict[str, Any]]:
+    from app.aggregates.service import select_account
+
+    now = dt.datetime.now(dt.UTC)
     cond = [accounts.c.user_id == auth.user_id, accounts.c.archived_at.is_(None)]
     if page.cursor:
         keys = decode_cursor(page.cursor, scope=SCOPE_LIST, settings=settings)
@@ -148,6 +155,7 @@ def list_accounts(
             )
         )
     with engine.connect() as conn:
+        default_id = select_account(conn, auth.user_id, None, at=now)
         rows = conn.execute(
             select(accounts)
             .where(*cond)
@@ -163,7 +171,10 @@ def list_accounts(
         settings=settings,
     )
     return Page[dict[str, Any]](
-        items=[account_out(r, masked.get(r.id)) for r in built.items],
+        items=[
+            account_out(r, masked.get(r.id)) | {"is_default": r.id == default_id}
+            for r in built.items
+        ],
         next_cursor=built.next_cursor,
     )
 

@@ -17,7 +17,7 @@ from app.aggregates.reconciliation import read as read_reconciliation
 from app.api.v1.portfolio import _account, latest_close_at, previous_open_day
 from app.common.errors import AppError, ErrorCode
 from app.config_files import MarketRulesConfig
-from app.db.tables.accounts import accounts
+from app.db.tables.accounts import accounts, import_batches
 from app.db.tables.market import securities
 from app.db.tables.notify import notifications
 from app.db.tables.realtime import daily_reports, user_realtime_prefs
@@ -39,16 +39,31 @@ def unavailable(issue: str) -> AppError:
 
 
 def select_account(
-    conn: Connection, user_id: uuid.UUID, identifier: uuid.UUID | None
+    conn: Connection,
+    user_id: uuid.UUID,
+    identifier: uuid.UUID | None,
+    *,
+    at: dt.datetime | None = None,
 ) -> uuid.UUID | None:
     query = select(accounts.c.id).where(accounts.c.user_id == user_id)
     if identifier is not None:
         if conn.execute(query.where(accounts.c.id == identifier)).first() is None:
             raise AppError(ErrorCode.NOT_FOUND)
         return identifier
+    latest_commit = select(func.max(import_batches.c.committed_at)).where(
+        import_batches.c.account_id == accounts.c.id,
+        import_batches.c.user_id == user_id,
+        import_batches.c.status == "committed",
+    )
+    if at is not None:
+        latest_commit = latest_commit.where(import_batches.c.committed_at <= at)
     selected = conn.execute(
         query.where(accounts.c.archived_at.is_(None))
-        .order_by(accounts.c.created_at.asc(), accounts.c.id.asc())
+        .order_by(
+            latest_commit.scalar_subquery().desc().nulls_last(),
+            accounts.c.created_at.asc(),
+            accounts.c.id.asc(),
+        )
         .limit(1)
     ).scalar_one_or_none()
     return uuid.UUID(str(selected)) if selected is not None else None
@@ -422,7 +437,14 @@ def today(
     recon = read_reconciliation(conn, account_id, now)
     reconciliation = m.Reconciliation.model_validate_json(
         products.encoded(
-            {k: recon[k] for k in ["status", "as_of", "diff_count", "important_count"]}
+            {
+                "status": recon["status"],
+                "as_of": recon["as_of"],
+                "diff_count": recon["diff_count"],
+                "important_count": recon["important_count"],
+                "account_snapshot_as_of": recon["account_snapshot_as_of"],
+                "account_snapshot_stale": recon["account_snapshot_stale"],
+            }
         )
     )
     current = products.owned_suggestions(conn, user_id, account_id, now)

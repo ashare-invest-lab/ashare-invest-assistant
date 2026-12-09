@@ -85,7 +85,7 @@ def test_terminal_pins_visibility_before_selecting_account(
     )
     select_account = aggregates.service.select_account
 
-    def concurrent_commit(reader, user, account):
+    def concurrent_commit(reader, user, account, *, at=None):
         with db_engine.begin() as writer:
             xid = writer.exec_driver_sql(
                 "SELECT pg_current_xact_id()::text"
@@ -96,7 +96,7 @@ def test_terminal_pins_visibility_before_selecting_account(
             ),
             {"xid": xid},
         )
-        return select_account(reader, user, account)
+        return select_account(reader, user, account, at=at)
 
     monkeypatch.setattr(aggregates.service, "select_account", concurrent_commit)
     with TestClient(app) as client:

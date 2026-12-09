@@ -247,6 +247,8 @@ def test_build_leaves_removed_close_empty_and_merges_data_as_of(
                 "as_of": None,
                 "diff_count": 0,
                 "important_count": 0,
+                    "account_snapshot_as_of": None,
+                    "account_snapshot_stale": False,
             }
         ),
     )
