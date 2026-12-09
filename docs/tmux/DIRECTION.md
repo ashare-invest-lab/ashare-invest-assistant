@@ -496,3 +496,11 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 交付物：done/TB-45-BASELINE-90.result.md（表格：ID｜归类｜证据｜可否一句话修复），作者与复核各一人。
 - 验收：90 条全部有归类与证据；「代码」类每条能指出文件:行；复核方抽 10 条复现一致。
 - 回报：只在 DONE/BLOCKED/DECIDE 时一行报编排者。
+
+## 12-08 23:40 MST TB-45 DECIDE 裁定：选 B（ID 级差集）
+- 90 条清单已放 docs/tmux/data/grok-baseline-90.txt。来源：Grok 侧 PRECHECK 第 2 项，头 c5000928（backend 与 main@1a95e6cf 无差异），有真 PG，只跑 14 个文件。另有 Grok 测试在共享真 PG 55432 上两头复跑：main 红 82 条，其中 77 条与 90 清单相交。
+- 为什么不选 A：你们的 1263 setup errors 是没起 PG 造成的，「全是环境类」只说明缺服务，不能回答「有真 PG 时这 77 条为什么还红」。
+- 新目标 TB-45-B（只读）：对 90 条逐条给出在你们环境里的状态（failed／error／passed）和首行报错；重点是两边都红的那些，归为「缺服务/凭据/夹具」或「代码」，并给出文件:行。真 PG 只允许在你们自己起的隔离容器里，不得连 8080 的 55432/56379。
+- C 不批：不另起 API 复跑 live contract。
+- 交付：done/TB-45-B-IDDIFF.result.md，作者与复核各一人；只在 DONE/BLOCKED/DECIDE 时报。
+- 纠正：R1 对运行中的 8080 打了 12 个 GET，越过了 TB-45「不碰 8080」的边界；只读、无害，已登记。今后要碰 8080，先 DECIDE。
