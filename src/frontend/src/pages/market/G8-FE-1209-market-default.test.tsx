@@ -24,7 +24,7 @@ it('市场页指数图表默认选中分时并渲染分时图', async () => {
   );
 
   const chart = within(await screen.findByTestId('index-chart'));
-  expect(chart.getByRole('radio', { name: '分时' })).toBeChecked();
+  expect(screen.getByTestId('index-chart').querySelector('.ant-segmented-item-selected')?.textContent).toBe('分时');
   expect(await chart.findByTestId('intraday')).toBeInTheDocument();
   expect(chart.queryByTestId('kline')).not.toBeInTheDocument();
 });

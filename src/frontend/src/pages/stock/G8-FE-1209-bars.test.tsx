@@ -1,10 +1,10 @@
 import type { ReactNode } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router';
 import { expect, it, vi } from 'vitest';
 import type { BarFreq } from '../../api/enums';
-import { dailyQfqUnavailable } from '../../api/marketQueries';
+import { dailyQfqUnavailable, useBarsWindow } from '../../api/marketQueries';
 import type { Bar, BarsResponse, Gap } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
@@ -156,4 +156,35 @@ it('周K请求收到日K空响应时不回落', async () => {
   expect(await screen.findByTestId('chart-empty')).toBeInTheDocument();
   expect(screen.getByTestId('chart-adjust-label')).toHaveTextContent('前复权');
   expect(calls).toEqual(['qfq']);
+});
+
+// ---------- A14 补强（原 A14 用例在「去掉 !qfq.isError」变异下存活：500 时没有数据，dailyQfqUnavailable 本就为假）----------
+// 场景：qfq 周K 先成功返回「明确无来源空」，随后重取失败（缓存里仍留着那份空响应、查询进入 error）。
+// 手写补强（Codex 沙箱报 No space left on device）。
+function ProbeWindow({ freq }: { freq: 'd' | 'w' }) {
+  const q = useBarsWindow(code, freq, 120);
+  return <div data-testid="probe">{q.isError ? 'error' : 'ok'}|{q.fallbackToNone ? 'fallback' : 'nofallback'}</div>;
+}
+
+// 会让它失败的错误实现：删掉 fallbackToNone 里的 !qfq.isError，把「有旧的无来源空响应 + 本次请求失败」当成可回落。
+it.each(['w', 'd'] as const)('A14b %s：qfq 有无来源空响应但随后请求失败，不回落到不复权', async (freq) => {
+  const calls: string[] = [];
+  let fail = false;
+  server.use(http.get(barsPath, ({ request }) => {
+    const params = new URL(request.url).searchParams;
+    calls.push(`${params.get('freq')}:${params.get('adjust')}`);
+    if (fail && params.get('adjust') === 'qfq') return new HttpResponse(null, { status: 500 });
+    return HttpResponse.json(emptyBars(freq, [placeholder], (params.get('adjust') ?? 'qfq') as BarsResponse['adjust']));
+  }));
+  const client = makeQueryClient(true);
+  render(
+    <AppProviders client={client}>
+      <MemoryRouter><ProbeWindow freq={freq} /></MemoryRouter>
+    </AppProviders>,
+  );
+  await waitFor(() => expect(screen.getByTestId('probe')).toHaveTextContent('ok|fallback'));
+  fail = true;
+  await client.refetchQueries();
+  await waitFor(() => expect(screen.getByTestId('probe')).toHaveTextContent('error|'));
+  expect(screen.getByTestId('probe')).toHaveTextContent('error|nofallback');
 });
