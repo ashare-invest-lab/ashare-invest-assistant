@@ -668,3 +668,8 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 ## 12-09 14:17 MST · BE-A19 后端分支已推
 - 分支 be/BE-A19@f0db4545（未开 PR）。Claude 用 cli-queue/done/BE-A19-VERIFY-PREP/run-verify.sh 在 64718 aia_ai1_test 上对该头跑 54 例（U10-CLOCK 修好的话一并带上），只报通过/失败/skip 计数和失败用例名；不改后端代码，失败原样回报。
 - 次序：U10-CLOCK → BE-A19 验收 → G12-ALERT。完工直发编排者对话。
+
+## 12-09 14:21 MST · G12-ALERT 两项裁定 + BE-A19 退回
+- ① 放行 tests/ci-groups.yaml：只许追加 G12-ALERT 两个新测试文件的登记，别的行不动；视为契约补充，回执里注明。
+- ② T10 Redis：本机回环随机端口（避开 6379）起一个临时 redis-server 或容器，只给测试用，跑完即停，用 AIA_TEST_REDIS_URL 指过去；本机起不来就把 T10 标「未验证」，写明原因，交 CI 覆盖，不许卡住整单。
+- BE-A19：3 例失败已退回 Grok 后端修，新头推上来再复跑，本机组不改后端代码。
