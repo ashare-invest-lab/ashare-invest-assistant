@@ -650,3 +650,8 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
   3. 合入变更日志：按 git log 整理 12-01 以来合入 main 的 PR，每个一行「PR 号｜一句话做了什么｜涉及目录」。交付 docs/reviews/DS-CHANGELOG-1209.md。
   4. Claude 代码单的预检：Claude 推分支前，DeepSeek 先对 diff 跑 PRECHECK 里能机械核对的项（测试只用虚构代码、无调试残留、无密钥模式、单 PR 改动行数），回一行给 mcode。
 - 产出全部只读、只写报告文件，推到 cli/DS-* 分支；完工用 notify-lead.sh 回 mcode。mcode 抽查后才算 DONE。
+
+## 12-09 13:22 MST · 取活清单进 Git、闲了就推 IDLE（用户 t2306u「tmux组那边完成后停下来了」）
+- 取活清单以 docs/tmux/BACKLOG.md 为准，box 上的 rules/TMUX-BACKLOG.md 作废。
+- 每一轮结束前，mcode 都要确认三个窗格（Claude、DeepSeek、自己）手上有活。没活就在 tmux/board 推 IDLE 一行，编排者被叫醒后补单。
+- BE-A19 后端分支还没推，到了写在本节下面。
