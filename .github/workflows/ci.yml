@@ -819,11 +819,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
       - name: check_fixtures.py
         run: uv run --no-project --with "pyyaml==${PYYAML_VERSION}" python scripts/ci/check_fixtures.py
+      # GATE-11（错题本 #11）：全文扫描 PR 新增或改动的测试文件，检查禁止类用例的零调用断言。
+      # 基准为 origin/<base_ref> 与 HEAD 的 merge-base，取不到唯一共同祖先（含多个祖先）时退出 2。
+      - name: check_forbid_zero_call.py（PR 改动的禁止类用例须有零调用断言）
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/ci/check_forbid_zero_call.py --target "origin/${BASE_REF}" --head HEAD
 
   # 网关上限一致性（T-O03）：nginx client_max_body_size = config/imports.yaml max_request_bytes
   # > max_file_bytes × max_files_per_upload，且 = 413 信封 max_bytes。imports.yaml 不存在时明确失败。
