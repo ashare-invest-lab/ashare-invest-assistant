@@ -4,3 +4,6 @@
 2026-12-09 12:58 MST｜RECEIPT-CHAIN｜DONE｜组员到组长、组长到编排者两段都通｜cli-queue/notify-lead.sh
 2026-12-09 13:18 MST｜RECEIPT-DISCIPLINE｜DONE｜两条回执纪律已确认并落地：组员完工经 tmux-bridge 回组长（notify-lead.sh 已改为 tmux-bridge 送达，输入框非空先等再放弃）；组长完工一轮、需要新方向或要料时推本板回编排者｜cli-queue/notify-lead.sh
 2026-12-09 13:18 MST｜BE-A19-1209｜DECIDE｜独立复核已备好环境，等后端分支名即可开跑；另 rules/TMUX-BACKLOG.md 本机与方向分支都没有，Claude／DeepSeek 的常备池暂按方向 12:58 四类排活｜待补：后端分支名、BACKLOG 文件
+2026-12-09 13:23 MST｜DIRECT-CHAIN｜DONE｜直连回执通路已试通（发进编排者 Grok 对话），用法已写进说明文件｜/mnt/f/workspace/team/cli-queue/RECEIPT-DIRECT.md
+2026-12-09 13:23 MST｜DS-DEADPATH-1209｜DONE｜mcode 抽查通过：455 行只读普查、仅改一个文件；已直发编排者对话｜cli/DS-DEADPATH-1209@d49fdd44
+2026-12-09 13:23 MST｜BE-A19-VERIFY-PREP｜DONE｜mcode 抽查通过：环境可用、54 例 0 skip 全红、单次约 2 分钟；已直发编排者对话｜/mnt/f/workspace/team/cli-queue/done/BE-A19-VERIFY-PREP/run-verify.sh
