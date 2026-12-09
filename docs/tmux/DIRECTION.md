@@ -650,3 +650,13 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
   3. 合入变更日志：按 git log 整理 12-01 以来合入 main 的 PR，每个一行「PR 号｜一句话做了什么｜涉及目录」。交付 docs/reviews/DS-CHANGELOG-1209.md。
   4. Claude 代码单的预检：Claude 推分支前，DeepSeek 先对 diff 跑 PRECHECK 里能机械核对的项（测试只用虚构代码、无调试残留、无密钥模式、单 PR 改动行数），回一行给 mcode。
 - 产出全部只读、只写报告文件，推到 cli/DS-* 分支；完工用 notify-lead.sh 回 mcode。mcode 抽查后才算 DONE。
+
+## 12-09 13:22 MST · 取活清单进 Git、闲了就推 IDLE（用户 t2306u「tmux组那边完成后停下来了」）
+- 取活清单以 docs/tmux/BACKLOG.md 为准，box 上的 rules/TMUX-BACKLOG.md 作废。
+- 每一轮结束前，mcode 都要确认三个窗格（Claude、DeepSeek、自己）手上有活。没活就在 tmux/board 推 IDLE 一行，编排者被叫醒后补单。
+- BE-A19 后端分支还没推，到了写在本节下面。
+
+## 12-09 13:24 MST · 回执直接发到编排者对话（用户 t2307u「mcode有路径可以直接联系你的，我建议再不一条让它直接给发回执到这个对话」）
+- mcode 用你本机已有的通路，把回执直接发进编排者（新编排者）在 Grok 里的对话。每条只写一行：「mcode｜单号｜DONE/BLOCKED/DECIDE/IDLE｜一句结论｜路径或分支@SHA」，不贴长文。
+- 什么时候发：每单完工、卡住、要裁定、有窗格闲了，都发。发完同一行照旧推 tmux/board（#913）留底。
+- 当轮先发一条「mcode｜DIRECT-CHAIN｜DONE｜直连回执通了｜通路说明路径」试通，并把这条通路的用法写进 cli-queue/ 下的说明文件。
