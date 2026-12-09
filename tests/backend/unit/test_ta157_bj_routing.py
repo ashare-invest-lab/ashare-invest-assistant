@@ -11,6 +11,7 @@ import importlib
 import io
 import json
 import os
+import runpy
 import socket
 import sys
 from contextlib import contextmanager
@@ -86,17 +87,16 @@ def offline_only(monkeypatch):
 
 
 @pytest.fixture
-def api(monkeypatch):
-    """脚本内部的裸导入指向同一个包模块，不复制代码、不替换被测函数。"""
-    load = importlib.import_module("probes.tb140_history_load")
-    monkeypatch.setitem(sys.modules, "tb140_history_load", load)
-    backfill = importlib.import_module("probes.tb140_history_backfill")
-    monkeypatch.setitem(sys.modules, "tb140_history_backfill", backfill)
+def api(monkeypatch, tmp_path):
+    """合成历史算法复用当前的市场路由、规范化和公共 writer。"""
+    from tests.backend.unit import p0c_history
+    from tests.backend.unit.p0c_history import backfill, daily, supervisor
+
+    monkeypatch.setattr(p0c_history, "workspace", tmp_path.resolve())
     return SimpleNamespace(
-        load=load,
-        backfill=backfill,
-        supervisor=importlib.import_module("probes.tb140_history_supervisor"),
-        daily=importlib.import_module("probes.tb140_daily_bars"),
+        load=importlib.import_module("probes.tb140_history_load"),
+        backfill=backfill, supervisor=supervisor, daily=daily,
+        routes=importlib.import_module("probes.tb140_history_backfill"),
     )
 
 
@@ -274,17 +274,7 @@ class MemoryCursor:
         return list(self._result_rows)
 
 
-class NoCredentialFile:
-    """旧 main 的 finally 可以调用清理接口，但没有任何证书文件操作。"""
-
-    def unlink(self, **_kwargs):
-        pass
-
-    def exists(self):
-        return False
-
-
-def run_cli(
+def run_fixture(
     api,
     monkeypatch,
     root,
@@ -296,7 +286,7 @@ def run_cli(
     state=None,
     status=200,
 ):
-    """执行真实 CLI main；只有证书、HTTP、数据库和等待被替换。"""
+    """回放退役入口的合成算法，只使用测试目录和内存连接。"""
     root.mkdir(parents=True)
     codes_file = root / "codes.txt"
     codes_file.write_text("\n".join(codes), encoding="utf-8")
@@ -312,63 +302,40 @@ def run_cli(
         reads.append("placeholder")
         return TOKEN
 
-    if kind == "daily":
-        module = api.daily
-        monkeypatch.setattr(module, "DATA", root)
-        monkeypatch.setattr(module, "COUNTER", ledger)
-        monkeypatch.setattr(module, "STOP", root / "STOP")
-        monkeypatch.setattr(module, "TEMP_SECRET", NoCredentialFile())
-        monkeypatch.setattr(module, "write_secret", read_placeholder)
-        monkeypatch.setattr(module, "session", lambda: wire)
-        argv = ["history", "--codes-file", str(codes_file), *options]
-        monkeypatch.setattr(sys, "argv", ["tb140_daily_bars", *argv])
-        call = module.main
-    else:
-        module = getattr(api, kind)
-        for target in (api.backfill, api.supervisor):
-            monkeypatch.setattr(target, "read_licence_file", read_placeholder)
-            monkeypatch.setattr(target, "delete_licence_file", lambda _path: True)
-        monkeypatch.setattr(api.backfill, "open_connection", lambda: wire)
-        monkeypatch.setattr(api.backfill.time, "sleep", lambda _seconds: None)
-        monkeypatch.setattr(
-            api.supervisor, "read_named_dsn", lambda *_args: "fixture-dsn"
-        )
-        monkeypatch.setattr(
-            api.supervisor, "default_psycopg_connect", lambda _dsn: MemoryDB()
-        )
-        monkeypatch.setattr(api.supervisor, "PROXY_ENV_NAMES", ())
-        argv = [
-            "--codes-file",
-            str(codes_file),
-            "--licence-file",
-            str(root / "unused"),
-            "--counter",
-            str(ledger),
-            "--stop-file",
-            str(root / "STOP"),
-            "--run-dir",
-            str(root),
-            "--interval",
-            "0.2",
-            *options,
-        ]
-
-        def call():
-            return module.main(argv)
-
+    bounds = dict(zip(options[::2], options[1::2], strict=True))
+    window = {"st": bounds.get("--st"), "et": bounds.get("--et")}
+    failure = None
     try:
-        rc = call()
-    except SystemExit as exc:
-        rc = exc.code
-    except api.load.CodeReject:
-        rc = 1
+        if kind == "daily":
+            api.daily.run_history(
+                wire=wire, read_placeholder=read_placeholder, root=root, ledger=ledger,
+                codes_file=codes_file, **window,
+            )
+        else:
+            module = getattr(api, kind)
+            monkeypatch.setattr(module, "read_licence_file", read_placeholder)
+            monkeypatch.setattr(module, "delete_licence_file", lambda _path: True)
+            kwargs = dict(
+                codes_file=codes_file, licence_file=root / "unused", counter_path=ledger,
+                stop_path=root / "STOP", run_dir=root, connection_factory=lambda: wire,
+                interval=0.2, sleeper=lambda _: None, **window,
+            )
+            if kind == "supervisor":
+                module.run_supervised(
+                    **kwargs, environ={"DATABASE_URL": "postgresql://localhost/mock"},
+                    db_connect=lambda _: MemoryDB(),
+                )
+            else:
+                module.run_batch(**kwargs)
+    except (api.load.CodeReject, api.load.RowReject, api.backfill.Halt) as exc:
+        failure = exc
     summaries = []
     if (root / "runs.jsonl").exists():
         summaries = [
             json.loads(line) for line in (root / "runs.jsonl").read_text().splitlines()
         ]
     return SimpleNamespace(
-        rc=rc, wire=wire, reads=reads, root=root, ledger=ledger, summaries=summaries
+        failure=failure, wire=wire, reads=reads, root=root, ledger=ledger, summaries=summaries
     )
 
 
@@ -414,12 +381,12 @@ def test_ta157_sh_sz_and_reject(api, monkeypatch, tmp_path):
                 problems.append(f"{function.__name__} 必须拒绝 {code}")
         for kind in ("backfill", "supervisor", "daily"):
             # 捕获输入拒绝，不将契约允许的拒绝异常误算作测试运行错误。
-            result = run_cli(
+            result = run_fixture(
                 api, monkeypatch, tmp_path / f"{kind}-{code}", kind, codes=(code,)
             )
             check(
                 problems,
-                result.rc != 0 and result.wire.paths == [],
+                result.failure is not None and result.wire.paths == [],
                 f"{kind}: {code} 必须在请求前拒绝",
             )
     assert not problems, problems
@@ -435,7 +402,7 @@ def test_ta157_history_routes(api, monkeypatch, tmp_path, capsys):
         "/hsstock/history/000997.SZ/d/n/" + quote(TOKEN, safe=""),
     }
     for kind in ("backfill", "supervisor", "daily"):
-        result = run_cli(api, monkeypatch, tmp_path / kind, kind, codes=ROUTE_CODES)
+        result = run_fixture(api, monkeypatch, tmp_path / kind, kind, codes=ROUTE_CODES)
         output = capsys.readouterr().out
         paths = [urlsplit(path).path for path in result.wire.paths]
         safe_paths = [api.backfill.redact(path, TOKEN) for path in paths]
@@ -476,18 +443,27 @@ def test_ta157_history_routes(api, monkeypatch, tmp_path, capsys):
     ["backfill", "supervisor", "daily"],
 )
 def test_ta157_history_blocked_exit_code(api, monkeypatch, tmp_path, kind):
-    # 退出码单独验收，避免未实现项掩盖已实现的路由、阻断和沪深完成断言。
-    result = run_cli(api, monkeypatch, tmp_path / kind, kind, codes=ROUTE_CODES)
+    # 生产入口始终失败。旧算法在隔离夹具中仍须把未确认 BJ 留在待办。
+    names = {"backfill": "tb140_history_backfill", "supervisor": "tb140_history_supervisor",
+             "daily": "tb140_daily_bars"}
+    probes = Path(api.routes.__file__).parent
+    script = probes / (names[kind] + ".py")
+    monkeypatch.syspath_prepend(str(probes))
+    monkeypatch.setattr(sys, "argv", [str(script), "history"])
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_path(str(script), run_name="__main__")
+    assert exited.value.code == 1
+    result = run_fixture(api, monkeypatch, tmp_path / kind, kind, codes=ROUTE_CODES)
     assert result.summaries[-1]["blocked_bj_unconfirmed"] == ["920997"]
-    assert result.rc != 0, f"{kind}: 未确认 BJ 不得以成功退出标为全量完成"
+    assert result.failure is None and result.summaries[-1]["remaining"] == 1
 
 
 def test_ta157_log_redaction(api, monkeypatch, tmp_path, capsys):
     problems = []
     encoded = quote(TOKEN, safe="")
     for code, route in (("920997", "bj"), ("600997", "hsstock")):
-        actual = api.backfill.history_path(code, TOKEN, "20100104", "20201231")
-        logged = api.backfill.history_path_log(code, "20100104", "20201231")
+        actual = api.routes.history_path(code, TOKEN, "20100104", "20201231")
+        logged = api.routes.history_path_log(code, "20100104", "20201231")
         check(
             problems,
             logged == actual.replace(encoded, "***"),
@@ -503,8 +479,8 @@ def test_ta157_log_redaction(api, monkeypatch, tmp_path, capsys):
             TOKEN not in logged and encoded not in logged and "***" in logged,
             f"{code}: 日志只能保留 ***",
         )
-        # 503 正文模拟上游将原占位/编码值放进错误消息；真实 run_batch 摘要必须脱敏。
-        result = run_cli(
+        # 503 正文模拟上游将原占位/编码值放进错误消息；合成批次摘要必须脱敏。
+        result = run_fixture(
             api,
             monkeypatch,
             tmp_path / code,
@@ -516,7 +492,7 @@ def test_ta157_log_redaction(api, monkeypatch, tmp_path, capsys):
         output = capsys.readouterr().out + (result.root / "runs.jsonl").read_text()
         check(
             problems,
-            result.rc == 1 and len(result.wire.paths) == 1,
+            isinstance(result.failure, api.backfill.Halt) and str(result.failure) == "HTTP_503" and len(result.wire.paths) == 1,
             f"{code}: 假 503 必须停止且不重试",
         )
         check(
@@ -548,13 +524,13 @@ def test_ta157_optional_window_url(api, monkeypatch, tmp_path):
             ("none", (), {}),
             ("et", ("--et", "20201231"), {"et": ["20201231"]}),
         ):
-            result = run_cli(
+            result = run_fixture(
                 api, monkeypatch, tmp_path / f"{kind}-{label}", kind, options=options
             )
             check(
                 problems,
-                result.rc == 0 and len(result.wire.paths) == 1,
-                f"{kind}/{label}: CLI 必须支持可空边界并构造一个请求",
+                result.failure is None and len(result.wire.paths) == 1,
+                f"{kind}/{label}: 历史回放须支持可空边界并构造一个请求",
             )
             for path in result.wire.paths:
                 parsed = urlsplit(path)
@@ -573,8 +549,8 @@ def test_ta157_optional_window_url(api, monkeypatch, tmp_path):
         (None, None, {}),
         (None, "20201231", {"et": ["20201231"]}),
     ):
-        path = api.backfill.history_path("600997", TOKEN, st, et)
-        log = api.backfill.history_path_log("600997", st, et)
+        path = api.routes.history_path("600997", TOKEN, st, et)
+        log = api.routes.history_path_log("600997", st, et)
         check(
             problems,
             parse_qs(urlsplit(path).query, keep_blank_values=True) == expected,
@@ -602,7 +578,7 @@ def test_ta157_explicit_window(api, monkeypatch, tmp_path):
             ),
             ("st", ("--st", "20100104"), {"st": ["20100104"]}),
         ):
-            result = run_cli(
+            result = run_fixture(
                 api,
                 monkeypatch,
                 tmp_path / f"{kind}-{label}",
@@ -612,8 +588,8 @@ def test_ta157_explicit_window(api, monkeypatch, tmp_path):
             )
             check(
                 problems,
-                result.rc == 0 and len(result.wire.paths) == 1,
-                f"{kind}/{label}: 显式日期 CLI 必须成功",
+                result.failure is None and len(result.wire.paths) == 1,
+                f"{kind}/{label}: 显式日期回放必须成功",
             )
             for path in result.wire.paths:
                 check(
@@ -650,12 +626,12 @@ def test_ta157_explicit_window(api, monkeypatch, tmp_path):
             ("bad-end", ("--et", "20200230")),
             ("reverse", ("--st", "20201231", "--et", "20100104")),
         ):
-            result = run_cli(
+            result = run_fixture(
                 api, monkeypatch, tmp_path / f"{kind}-{label}", kind, options=options
             )
             check(
                 problems,
-                result.rc != 0 and not result.reads and not result.wire.paths,
+                result.failure is not None and not result.reads and not result.wire.paths,
                 f"{kind}/{label}: 非法/逆序窗口须在取证书和请求前拒绝",
             )
     # 旧文件的显式窗口必须继续有意义，不能重读时悄悄恢复三年窗口。

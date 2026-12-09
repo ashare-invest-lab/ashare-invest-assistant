@@ -1,0 +1,604 @@
+"""隔离测试夹具。历史回填算法仅使用测试传入的连接及临时路径。"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import ssl
+import stat
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo
+
+from . import require_workspace
+
+from probes.tb140_history_backfill import Halt, history_path
+from probes.tb140_history_load import (
+    CodeReject,
+    _bj_write_unconfirmed,
+    RowReject,
+    market_of,
+    parse_window,
+    plan_history_expansion,
+    requestable_history_codes,
+    normalize_history,
+    qualified_code,
+    render_insert_sql,
+    resolve_active_licence,
+    write_normalized,
+)
+
+BATCH_CAP = 2000
+# 用户卡片 t1153s3904：每秒 5 次、单进程直连、遇限流即停；
+# T003-mairui-capability：钻石版 6000 次/分钟、每日不限。
+RATE_FLOOR_SECONDS = 0.2
+MIN_INTERVAL = RATE_FLOOR_SECONDS
+DEFAULT_INTERVAL = 1.0
+MAX_BODY = 10 * 1024 * 1024
+HTTP_BODY_PREVIEW_BYTES = 300
+TRANSPORT_RESUME_LIMIT = 3
+TRANSPORT_RESUME_WAIT = 60.0
+SCHEMA = "T-B140/v1"
+MST = ZoneInfo("America/Denver")
+LIMIT_KEYS = ("限流", "超出", "超过", "频繁", "上限", "次数")
+LIMIT_CODE = re.compile(r"(?<!\d)(?:101|103|429)\s*[:：]")
+
+
+class TransportFailure(Exception):
+    """传输层失败，只携带异常类名，不含消息文本。"""
+
+    def __init__(self, exc_class: str) -> None:
+        self.exc_class = exc_class
+        super().__init__(exc_class)
+
+
+def now_mst() -> str:
+    return datetime.now(MST).isoformat()
+
+
+def redact(text: str, secret: str) -> str:
+    if not secret:
+        return text
+    out = text.replace(secret, "***")
+    encoded = quote(secret, safe="")
+    if encoded and encoded != secret:
+        out = out.replace(encoded, "***")
+    return out
+
+
+def _reason(exc: BaseException) -> str:
+    if isinstance(exc, Halt):
+        return str(exc) or "halted"
+    if isinstance(exc, TransportFailure):
+        return f"transport_failure:{exc.exc_class}"
+    return "transport_or_internal_failure_no_retry"
+
+
+def _is_transport(exc: BaseException) -> bool:
+    if isinstance(exc, (Halt, TransportFailure)):
+        return False
+    if isinstance(
+        exc,
+        (
+            ConnectionError,
+            TimeoutError,
+            ssl.SSLError,
+            http.client.HTTPException,
+            OSError,
+        ),
+    ):
+        return True
+    return False
+
+
+class SyntheticMarker:
+    """只在空的临时标记上检查权限；合成值始终留在内存。"""
+
+    def __init__(self, directory: Path, value: str):
+        require_workspace(directory)
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as marker:
+            self.path = Path(marker.name)
+            self.identity = os.fstat(marker.fileno())
+        self.value = value
+
+    def exists(self) -> bool:
+        return self.path.exists()
+
+
+def read_licence_file(marker: SyntheticMarker) -> str:
+    if not isinstance(marker, SyntheticMarker):
+        raise Halt("synthetic_marker_required")
+    require_workspace(marker.path)
+    info = marker.path.lstat()
+    if not os.path.samestat(marker.identity, info) or (
+        os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise Halt("licence_file_permissions_invalid")
+    return marker.value
+
+
+def delete_licence_file(marker: SyntheticMarker | None) -> bool:
+    if marker is None:
+        return True
+    if not isinstance(marker, SyntheticMarker):
+        raise Halt("synthetic_marker_required")
+    require_workspace(marker.path)
+    try:
+        if not os.path.samestat(marker.identity, marker.path.lstat()):
+            return False
+        marker.path.unlink()
+    except FileNotFoundError:
+        pass
+    return True
+
+
+def load_codes(path: Path) -> list[str]:
+    require_workspace(path)
+    codes: list[str] = []
+    seen: set[str] = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if item in seen:
+            continue
+        market_of(item)  # 未知前缀直接拒绝，避免宽泛回落
+        codes.append(item)
+        seen.add(item)
+    return codes
+
+
+def default_counter() -> dict[str, Any]:
+    return {
+        "schema": SCHEMA,
+        "total": 0,
+        "halted": False,
+        "halt_reason": None,
+        "by_kind": {},
+        "done_history": [],
+    }
+
+
+def atomic_save(path: Path, state: dict[str, Any]) -> None:
+    require_workspace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(payload.encode("utf-8"))
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+
+
+def load_counter(path: Path) -> dict[str, Any]:
+    require_workspace(path)
+    if not path.exists():
+        raise Halt("counter_missing_fail_closed")
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise Halt("counter_permissions_invalid")
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600:
+        raise Halt("counter_permissions_invalid")
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise Halt("counter_state_unknown") from exc
+    if not isinstance(state, dict) or state.get("schema") != SCHEMA:
+        raise Halt("counter_state_unknown")
+    if type(state.get("total")) is not int or type(state.get("halted")) is not bool:
+        raise Halt("counter_state_unknown")
+    if state["total"] < 0:
+        raise Halt("counter_state_unknown")
+    if not isinstance(state.get("by_kind"), dict):
+        state["by_kind"] = {}
+    if not isinstance(state.get("done_history"), list):
+        state["done_history"] = []
+    return state
+
+
+def append_stop(path: Path, reason: str) -> None:
+    """只追加，不删除、不把旧内容清空。"""
+    require_workspace(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = f"{now_mst()} {reason}\n"
+    fd = os.open(
+        str(path),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def business_limited(status: int, body: Any) -> bool:
+    if status in {101, 103, 429}:
+        return True
+    if isinstance(body, (str, int)) and str(body) in {"101", "103", "429"}:
+        return True
+    if isinstance(body, str) and (LIMIT_CODE.search(body) or any(k in body for k in LIMIT_KEYS)):
+        return True
+    if isinstance(body, dict):
+        text = json.dumps(body, ensure_ascii=False)
+        if LIMIT_CODE.search(text) or any(k in text for k in LIMIT_KEYS):
+            return True
+        for key in ("code", "error_code", "status", "errcode"):
+            if key in body and str(body[key]) in {"101", "102", "103", "429"}:
+                return True
+    return False
+
+
+def request_once(conn: Any, path: str) -> tuple[int, Any, bytes]:
+    require_workspace()
+    status: int | None = None
+    try:
+        conn.request(
+            "GET",
+            path,
+            headers={
+                "Accept": "application/json",
+                "Connection": "keep-alive",
+            },
+        )
+        resp = conn.getresponse()
+        status = int(resp.status)
+        raw = resp.read(HTTP_BODY_PREVIEW_BYTES if status != 200 else MAX_BODY + 1)
+    except Halt:
+        raise
+    except BaseException as exc:
+        if status is not None and status != 200:
+            # 已收到非 200，响应体读取失败也必须熔断，不能误判为可续接传输错误。
+            return status, None, b""
+        if _is_transport(exc):
+            raise TransportFailure(type(exc).__name__) from None
+        raise Halt("transport_or_internal_failure_no_retry") from None
+    if status != 200:
+        return status, raw.decode("utf-8", errors="replace"), raw
+    if len(raw) > MAX_BODY:
+        raise Halt("response_too_large")
+    preview = raw[:HTTP_BODY_PREVIEW_BYTES]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Halt("response_not_utf8") from None
+    body: Any
+    if not text:
+        body = None
+    else:
+        try:
+            body = json.loads(text)
+        except json.JSONDecodeError:
+            body = text
+    return status, body, preview
+
+
+class Backfill:
+    def __init__(
+        self,
+        *,
+        counter_path: Path,
+        stop_path: Path,
+        run_dir: Path,
+        interval: float = DEFAULT_INTERVAL,
+        connection_factory: Callable[[], Any],
+        sleeper: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        require_workspace(counter_path, stop_path, run_dir)
+        if interval < MIN_INTERVAL:
+            raise Halt("interval_below_minimum")
+        self.counter_path = counter_path
+        self.stop_path = stop_path
+        self.run_dir = run_dir
+        self.interval = interval
+        self.connection_factory = connection_factory
+        self.sleeper = sleeper
+        self.clock = clock
+        self.last_request_at: float | None = None
+        self.conn: Any = None
+        self.calls_this_run = 0
+        self.transport_resumes = 0
+        self.transport_events: list[dict[str, str]] = []
+        self.last_http_preview: bytes | None = None
+        self.last_http_status: int | None = None
+
+    def _refuse_if_stopped(self, state: dict[str, Any]) -> None:
+        if self.stop_path.exists():
+            self._persist_halt(state, "STOP")
+            raise Halt("STOP")
+        if state.get("halted"):
+            raise Halt("halted")
+
+    def _persist_halt(self, state: dict[str, Any], reason: str) -> None:
+        state["halted"] = True
+        state["halt_reason"] = reason
+        atomic_save(self.counter_path, state)
+        append_stop(self.stop_path, reason)
+
+    def _wait_interval(self) -> None:
+        now = self.clock()
+        if self.last_request_at is None:
+            delay = self.interval
+        else:
+            delay = self.interval - (now - self.last_request_at)
+        if delay > 0:
+            self.sleeper(delay)
+
+    def _reserve(self, state: dict[str, Any], kind: str) -> dict[str, Any]:
+        self._refuse_if_stopped(state)
+        state["total"] = int(state["total"]) + 1
+        kinds = state.setdefault("by_kind", {})
+        kinds[kind] = int(kinds.get(kind, 0)) + 1
+        atomic_save(self.counter_path, state)
+        return state
+
+    def _note_transport(self, exc_class: str) -> None:
+        self.transport_events.append({"at": now_mst(), "exc_class": exc_class})
+
+    def _open_conn(self) -> Any:
+        require_workspace(self.run_dir)
+        try:
+            return self.connection_factory()
+        except Halt:
+            raise
+        except TransportFailure:
+            raise
+        except BaseException as exc:
+            if _is_transport(exc):
+                raise TransportFailure(type(exc).__name__) from None
+            raise Halt("transport_or_internal_failure_no_retry") from None
+
+    def call_history(self, state: dict[str, Any], secret: str, code: str, st: str | date | None = None, et: str | date | None = None) -> tuple[int, Any]:
+        require_workspace(self.counter_path, self.stop_path, self.run_dir)
+        path = history_path(code, secret, st, et)  # 参数错误发生在记账、建连之前
+        accepted, _ = requestable_history_codes([code])
+        if not accepted:
+            raise Halt("旧码不请求")
+        self._refuse_if_stopped(state)
+        while True:
+            self._wait_interval()
+            self._refuse_if_stopped(state)
+            self._reserve(state, "history")
+            self.calls_this_run += 1  # 已记账即计入本轮 calls，含随后的 429/断开/重试
+            outcome: str | None = None
+            payload: tuple[int, Any] | None = None
+            try:
+                if self.conn is None:
+                    self.conn = self._open_conn()
+                status, body, preview = request_once(self.conn, path)
+                if status != 200 or business_limited(status, body):
+                    if status != 200:
+                        self.last_http_preview = preview
+                        self.last_http_status = status
+                    reason = f"HTTP_{status}" if status != 200 else "business_rate_limit"
+                    if business_limited(status, body):
+                        reason = f"HTTP_{status}:rate_or_quota"
+                    self._persist_halt(state, reason)
+                    raise Halt(reason)
+                payload = (status, body)
+                outcome = "ok"
+            except TransportFailure as exc:
+                self._note_transport(exc.exc_class)
+                self.close()
+                if self.transport_resumes >= TRANSPORT_RESUME_LIMIT:
+                    self._persist_halt(state, f"transport_failure:{exc.exc_class}")
+                    raise Halt(f"transport_failure:{exc.exc_class}") from None
+                self.transport_resumes += 1
+                self.sleeper(TRANSPORT_RESUME_WAIT)
+                outcome = "retry"
+            except Halt:
+                raise
+            finally:
+                self.last_request_at = self.clock()
+            if outcome == "ok" and payload is not None:
+                return payload
+            # outcome == "retry"：续接同一只，再记账后再请求
+
+    def close(self) -> None:
+        conn = self.conn
+        self.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except BaseException:
+                pass
+
+
+def _safe_persist(
+    persist_rows: Callable[[list[dict[str, Any]]], dict[str, Any]],
+    rows: list[dict[str, Any]],
+    engine: Backfill,
+    state: dict[str, Any],
+    summary: dict[str, Any],
+) -> None:
+    require_workspace(engine.run_dir)
+    if not rows:
+        return
+    try:
+        stats = persist_rows(rows)
+    except Halt:
+        raise
+    except BaseException:
+        engine._persist_halt(state, "db_write_failed")
+        raise Halt("db_write_failed") from None
+    summary["db_count_before"] = stats.get("count_before")
+    summary["db_count_after"] = stats.get("count_after")
+    summary["db_inserted"] = stats.get("inserted")
+    summary["db_replaced"] = stats.get("replaced", 0)
+    if stats.get("blocked_bj_unconfirmed"):
+        summary["db_blocked_bj_unconfirmed"] = stats["blocked_bj_unconfirmed"]
+
+
+def run_batch(
+    *,
+    codes_file: Path,
+    licence_file: SyntheticMarker | None,
+    counter_path: Path,
+    stop_path: Path,
+    run_dir: Path,
+    max_calls: int = BATCH_CAP,
+    interval: float = DEFAULT_INTERVAL,
+    st: str | date | None = None,
+    et: str | date | None = None,
+    licence_ids: list[str] | None = None,
+    connection_factory: Callable[[], Any],
+    sleeper: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    engine: Backfill | None = None,
+    secret: str | None = None,
+    close_engine: bool = True,
+    persist_rows: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    require_workspace(codes_file, counter_path, stop_path, run_dir)
+    try:
+        start, end = parse_window(st, et)
+    except RowReject as exc:
+        raise Halt(str(exc)) from None
+    if max_calls < 1 or max_calls > BATCH_CAP:
+        raise Halt("batch_cap_invalid")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    bars_dir = run_dir / "history"
+    sql_dir = run_dir / "sql"
+    bars_dir.mkdir(exist_ok=True)
+    sql_dir.mkdir(exist_ok=True)
+    local_secret = secret or ""
+    summary: dict[str, Any] = {
+        "mode": "history",
+        "started_mst": now_mst(),
+        "calls": 0,
+        "halt": None,
+        "done": 0,
+        "written_bars": 0,
+        "rejected_rows": 0,
+        "sql_files": 0,
+    }
+    state: dict[str, Any] = {}
+    written_rows: list[dict[str, Any]] = []
+    calls_before = 0
+    persist_attempted = False
+    completed_codes: list[str] = []
+    blocked_codes: set[str] = set()
+
+    def record_completed() -> None:
+        for code in completed_codes:
+            if _bj_write_unconfirmed({"code": qualified_code(code)}) or (
+                market_of(code) == "BJ" and summary.get("db_blocked_bj_unconfirmed")
+            ):
+                blocked_codes.add(code)
+            if code in blocked_codes:
+                continue
+            state.setdefault("done_history", []).append(code)
+            state.setdefault("history_windows", {})[code] = {
+                "st": start.isoformat() if start else None,
+                "et": end.isoformat() if end else None,
+            }
+            summary["done"] += 1
+        summary["blocked_bj_unconfirmed"] = sorted(blocked_codes)
+        summary["remaining"] = len([c for c in codes if c not in state.get("done_history", [])])
+        if summary["done"]:
+            atomic_save(counter_path, state)
+
+    try:
+        state = load_counter(counter_path)
+        if engine is None:
+            engine = Backfill(
+                counter_path=counter_path,
+                stop_path=stop_path,
+                run_dir=run_dir,
+                interval=interval,
+                connection_factory=connection_factory,
+                sleeper=sleeper,
+                clock=clock,
+            )
+        calls_before = engine.calls_this_run
+        engine._refuse_if_stopped(state)
+        if not local_secret:
+            if licence_file is None:
+                raise Halt("licence_file_unreadable")
+            local_secret = read_licence_file(licence_file)
+            if not delete_licence_file(licence_file):
+                raise Halt("licence_file_delete_failed")
+        elif licence_file is not None and licence_file.exists():
+            # 调用方已把证书读入内存时，仍清掉残留临时文件
+            delete_licence_file(licence_file)
+        codes, skipped = requestable_history_codes(load_codes(codes_file))
+        summary["skipped_codes"] = skipped
+        summary["expansion_plan"] = plan_history_expansion(state, ledger_path=counter_path, st=start, et=end)
+        done = {str(x) for x in state.get("done_history") or []}
+        todo = [c for c in codes if c not in done][:max_calls]
+        summary["todo"] = len(todo)
+        summary["remaining_before"] = len([c for c in codes if c not in done])
+        lid, bind_note = resolve_active_licence(licence_ids or [])
+        summary["licence_bind"] = bind_note
+        sql_names: list[str] = []
+        for code in todo:
+            _status, body = engine.call_history(state, local_secret, code, start, end)
+            try:
+                rows, rejects = normalize_history(code, body, st=start, et=end)
+            except (RowReject, CodeReject) as exc:
+                engine._persist_halt(state, f"payload_invalid:{exc}")
+                raise Halt(f"payload_invalid:{exc}") from None
+            qcode = qualified_code(code)
+            write_normalized(bars_dir / f"{qcode}.json", code, rows, rejects, st=start, et=end)
+            sql_path = sql_dir / f"{qcode}.sql"
+            sql_path.write_text(render_insert_sql(rows, lid, bind_note=bind_note), encoding="utf-8")
+            sql_names.append(str(sql_path.name))
+            completed_codes.append(code)
+            if _bj_write_unconfirmed({"code": qcode}):
+                blocked_codes.add(code)
+            summary["written_bars"] += len(rows)
+            summary["rejected_rows"] += len(rejects)
+            summary["sql_files"] += 1
+            written_rows.extend(rows)
+        if bind_note != "bound":
+            (run_dir / "pending_bind.json").write_text(
+                json.dumps({"note": bind_note, "source_licence_id": lid, "at": now_mst()}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        summary["sql"] = sql_names
+        if persist_rows is not None:
+            persist_attempted = True
+            _safe_persist(persist_rows, written_rows, engine, state, summary)
+        record_completed()
+        return summary
+    except Halt as exc:
+        summary["halt"] = str(exc)
+        if persist_rows is not None and written_rows and engine is not None and not persist_attempted:
+            try:
+                _safe_persist(persist_rows, written_rows, engine, state, summary)
+                record_completed()
+            except Halt as db_exc:
+                summary["halt"] = str(db_exc)
+        raise
+    finally:
+        if engine is not None:
+            summary["calls"] = engine.calls_this_run - calls_before
+            events = [
+                {"at": ev.get("at", ""), "exc_class": ev.get("exc_class", "")}
+                for ev in engine.transport_events
+            ]
+            summary["transport_events"] = events
+            summary["transport_resumes"] = engine.transport_resumes
+            if engine.last_http_preview is not None:
+                preview_text = engine.last_http_preview.decode("utf-8", errors="replace")
+                summary["http_body_preview"] = redact(preview_text, local_secret)
+                summary["http_status"] = engine.last_http_status
+            if close_engine:
+                engine.close()
+        deleted = delete_licence_file(licence_file)
+        summary["licence_deleted"] = deleted
+        summary["total"] = state.get("total")
+        summary["halted"] = state.get("halted")
+        summary["finished_mst"] = now_mst()
+        text = redact(json.dumps(summary, ensure_ascii=False), local_secret)
+        local_secret = ""
+        (run_dir / "runs.jsonl").open("a", encoding="utf-8").write(text + "\n")
+        print(text)
