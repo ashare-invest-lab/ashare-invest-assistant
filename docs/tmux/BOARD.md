@@ -27,3 +27,5 @@
 2026-12-09 15:22 MST｜G1BF-DRIVER-FIX-1209｜DONE｜mcode 复核通过：拒绝即 FAILED、拆小批（30／.BJ 排除／tag 大写），自测 14 项独立复跑 14 过 0 失；父提交 b44ee8c4、未带运行产物｜cli/G1BF-DRIVER-FIX-1209@d7a26370
 2026-12-09 15:22 MST｜G1BF-1209｜WIP｜C25 补跑已启动：141 只沪市拆 C25A–C25E（30/30/30/30/21），五批预览合计 missing=282 pages=141；首批 C25A decision=APPLY missing=60 pages=30 enqueued=30；逐批读回后回 pages/done 计数｜/mnt/f/workspace/team/cli-queue/tmp-tb01/g1bf/run-c25.log
 2026-12-09 15:22 MST｜G1BF-DRIVER-FIX2-1209｜WIP｜DeepSeek 接补丁单：小批文件落点容器读不到（驱动写 $D 根、容器读 $D/batches），同分支追加提交＋补落点自测｜pane/G1BF-DRIVER-FIX2-1209.md
+2026-12-09 15:33 MST｜G1BF-1209｜DONE｜C25 补跑 5 批全 PASS（pages=141、done=141、failed 空响应 0、仍缺 0；R2 429/103=0、R3 两日 0）；补跑后 §5.1 差额由 145／143 降到 4／2 且全部归因（麦蕊返回空 3、结果不明 2、北交所范围外 1），A1 记已解释｜cli/G1BF-1209-result@dfd946f7
+2026-12-09 15:33 MST｜G1BF-1209｜DECIDE｜剩余 5 行「发了无行／结果不明」未落库原因未查明；四计数 SQL 仍未接入；是否另开补采单待裁｜cli/G1BF-1209-result@dfd946f7
