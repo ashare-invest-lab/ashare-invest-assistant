@@ -147,3 +147,49 @@
 - 四计数 SQL 仍未接入（卡 §5.3「待接入位置」）；本次用逐只特征归因替代，未跑架构师口径的四计数。
 - 「发了无行」与「结果不明」共 5 行**未落库的原因未查明**（K 裁定提到待复跑 B0-6、B0-7）。
 - §5.2 个股页 GET 采样仍未做（卡写明由编排者或运维执行）。
+
+## 8 收尾：四计数接入、B0 复跑、RETRY3 与 16:37 裁定
+
+- 本节抬头：2026-12-09 16:44 MST（America/Denver）｜执行人：ai.5（%5）｜承接 §7.4「仍未验证」，记录 16:33／16:37 两次裁定后的最终状态。口径同抬头：只写计数与状态，不写证券代码、价格、持仓、金额、口令、令牌、user_id、licence_id。
+
+### 8.1 四计数 SQL 已接入并复算（关闭 §7.4 第一项）
+
+- 分支 `tmux/G1BF-COUNT-SQL-1209@41330e7c`：`docs/tmux/ops/G1BF-1209/g1bf-fourcount.sql`，314 行，无写语句，每段 `BEGIN READ ONLY … ROLLBACK`，只出计数。
+- mcode 独立复跑（只读）：12-08 = 停牌 0／发了无行 2／结果不明 1／未发 1／合计 **4**；12-09 = 0／1／1／0／合计 **2**；与 §7.2 的 P1 `n_no_row` 对账一致。
+- Claude 流程复核已派（`pane/G1BF-COUNT-SQL-REVIEW-1209.md`），结论待回。
+
+### 8.2 B0 复跑与判读（关闭 §7.4 第二项）
+
+- `docs/tmux/sql/BATCH0-rerun-1209pm.sql`（717 行，已核无写语句）只读执行一次，`ON_ERROR_STOP=1` 无段出错、未补跑；原样输出推 `tmux/board@41d4dc6c` 的 `pane/G1BF-B0-RERUN-1209.out.full.txt`（48 行）。
+- 编排者 16:33 判读：剩余行分三类——网络结果不明 2、HTTP 200 空响应 1、K 码 2（本轮不补）；并派 `G1BF-RETRY3-1209` 只补前两类共 3 个「代码×日」。
+
+### 8.3 RETRY3 补采被保留机制阻断
+
+- 驱动：`cli/G1BF-DRIVER-FIX-1209@4ded5a09`；码清单须显式送入容器（见 §8.5）。
+- 预览：`missing=3`、`estimated_pages=0`、`protected=3`、`uncertain_days=0` → 判 NOOP，**本次未发出任何请求**。
+- 根因（代码确认）：`src/backend/app/ingest/daily_bars_multiday.py:449` 的 `protected()` 调 `marketdata/daily_bars_recovery.py:150-215` 的 `prior_attempts()`；只要该日 outbox 的 `attempted_at` 非空或 `stats.reserved/settled` 非空即排除该码，`cells>0 且 pages=0` 时 issue 记 `daily_bars_prior_reservation`。即「结果不明」与「200 空」两类也一律被保留拦截，正常路径无法重试。
+- 四计数重跑仍 12-08=4、12-09=2；原样输出推 `tmux/board@5a4ef6ee` 的 `pane/G1BF-RETRY3-1209.out.full.txt`。
+
+### 8.4 16:37 裁定与最终状态
+
+- 接受现状：不手工清 `prior_reservation`、不改库。3 个代码×日与 K 码列为**已知缺口**。
+- 逐行对账（据本机 `classify2` 只读特征，共 6 行）：
+
+| 日期 | 发了无行（已发送、HTTP 200、库内无行） | 结果不明（`uncertain_network_result`） | 未发 | 合计 |
+|---|---|---|---|---|
+| 2026-12-08 | 2（其一为 K，其一为本次点名的空响应码） | 1 | 1（北交所码，`sh_sz_only` 范围外） | 4 |
+| 2026-12-09 | 1（K） | 1 | 0 | 2 |
+
+- 观察：K 两日均属「发了无行」（已发送、HTTP 200、库内无行），与 16:33 判读的 ② 同类；本轮按裁定不补。后续 `BE-RETRY-UNCERTAIN` 的「200 空」有界重试若落地，K 会落在同一类。
+- 根因修复另开 `BE-RETRY-UNCERTAIN`（待 Grok 回归后由后端做：允许对「结果不明／200 空」两类按键有界重试并留审计），**本机组不做**。
+- 附记（留待架构处理，本轮不动）：B0-7 的 `no_reservation_evidence` 12-08 有 421 条、12-09 有 322 条；`ledger_invalid_unverified` 分别 1 条、2 条。
+
+### 8.5 驱动落点更正
+
+- 容器 `/tmp/g1bf` 与宿主 `batches/` 的 inode 不同（宿主 1125899920688006、容器 848735），**不是 bind mount**；先前「mtime 一致」的印象来自 `docker cp` 保留 mtime，不能据此判断挂载关系。
+- 码清单须显式 `docker cp` 或 `docker exec -i … cat >` 送入容器；FIX2 的落点改动不足以让容器读到（RETRY3 首次即因 `daily_bars_multiday_list_unreadable` 判 FAILED，驱动判 FAILED 正确、未误判 NOOP）。
+- 已派 `G1BF-DRIVER-FIX3-1209`：同分支追加提交更正表述、显式送入并回读校验、补自测；禁止 force push。
+
+### 8.6 收尾结论
+
+- **G1BF-1209 至此收尾。** 仍未做：§5.2 个股页 GET 采样（卡写明由编排者或运维执行）；四计数 SQL 的 Claude 流程复核结论待回。
