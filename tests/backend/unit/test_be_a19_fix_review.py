@@ -2,10 +2,11 @@
 
 import datetime as dt
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, call
 from uuid import uuid4
 
 import pytest
+from app.aggregates import service
 from app.api.v1 import accounts, imports
 from app.common.pagination import PageParams
 from app.config import Settings
@@ -16,7 +17,7 @@ from fastapi import Response
 from sqlalchemy import Connection, Engine
 from sqlalchemy.dialects import postgresql
 
-from tests.backend.unit.be_a19_fixtures import a19_client, freeze_clock
+from tests.backend.unit.be_a19_fixtures import a19_client, freeze_clock, get_json
 
 AT = dt.datetime(2026, 12, 9, 8, tzinfo=dt.UTC)
 REASON = "虚构断点已核对"
@@ -280,22 +281,28 @@ def test_malformed_ignore_counts_as_open_and_can_be_replaced(import_case, monkey
     write.assert_not_called()
 
 
-def test_first_account_created_during_list_is_default_in_same_statement(monkeypatch):
+def test_first_account_created_during_list_is_default_after_reading_rows(monkeypatch):
     user_id = uuid4()
     row = SimpleNamespace(id=uuid4(), broker_label="虚构券商", name="虚构账户", created_at=AT)
     engine = MagicMock(spec=Engine)
     conn = Mock(spec=Connection)
     engine.connect.return_value.__enter__.return_value = conn
+    list_result = result(all=[row])
+    selector = Mock(wraps=service.select_account)
+    order = Mock()
+    order.attach_mock(list_result.all, "read_rows")
+    order.attach_mock(selector, "select_account")
 
     def execute(statement):
         query = sql(statement)
         if query.startswith("SELECT app.accounts.id FROM app.accounts"):
-            # 若先单独选默认户，此时还未创建首户。列表查询开始时已提交。
-            return result(scalar_one_or_none=None)
-        row.is_default = "AS is_default" in query
-        return result(all=[row])
+            # 模拟首户在列表查询开始时已提交，更早查默认户会读到空结果。
+            return result(scalar_one_or_none=row.id if list_result.all.called else None)
+        return list_result
 
     conn.execute.side_effect = execute
+    freeze_clock(monkeypatch, (accounts,), AT)
+    monkeypatch.setattr(service, "select_account", selector)
     monkeypatch.setattr(accounts, "_masked_codes", Mock(return_value={}))
     output = accounts.list_accounts(
         SimpleNamespace(user_id=user_id),
@@ -303,13 +310,133 @@ def test_first_account_created_during_list_is_default_in_same_statement(monkeypa
         Settings.model_construct(app_env="test"),
         PageParams(limit=2, cursor=None),
     )
+    selector.assert_called_once_with(conn, user_id, None, at=AT)
+    assert order.mock_calls == [call.read_rows(), call.select_account(conn, user_id, None, at=AT)]
     assert [(item["id"], item["is_default"]) for item in output.items] == [(row.id, True)]
-    conn.execute.assert_called_once()
-    query = sql(conn.execute.call_args.args[0])
-    assert "app.accounts.id = (SELECT app.accounts.id FROM app.accounts" in query
-    assert "max(app.import_batches.committed_at)" in query
-    assert "app.import_batches.account_id = app.accounts.id" in query
-    assert "NULLS LAST, app.accounts.created_at ASC, app.accounts.id ASC" in query
+
+
+@pytest.mark.parametrize("mode", ["first-page", "second-page", "archived-only"])
+def test_account_list_sql_and_global_default_match_u11(monkeypatch, mode):
+    now = dt.datetime(2026, 12, 7, 2, tzinfo=dt.UTC)
+    owner = SimpleNamespace(id=uuid4(), role="user")
+    default = SimpleNamespace(
+        id=uuid4(),
+        name="虚构默认账户",
+        broker_label="虚构券商",
+        created_at=dt.datetime(2026, 12, 3, tzinfo=dt.UTC),
+        archived_at=now if mode == "archived-only" else None,
+    )
+    oldest_new = dt.datetime(2026, 12, 4, tzinfo=dt.UTC)
+    count = {"first-page": 1, "second-page": 50, "archived-only": 0}[mode]
+    newer = [
+        SimpleNamespace(
+            id=uuid4(),
+            name="虚构新账户",
+            broker_label="虚构券商",
+            created_at=oldest_new + dt.timedelta(minutes=offset),
+        )
+        for offset in reversed(range(count))
+    ]
+    active = newer + ([default] if default.archived_at is None else [])
+    masked_rows = Mock(return_value=result(all=[]))
+    conn = Mock(spec=Connection)
+    engine = MagicMock(spec=Engine)
+    engine.connect.return_value.__enter__.return_value = conn
+    write_conn = Mock(spec=Connection)
+    engine.begin.return_value.__enter__.return_value = write_conn
+    write_conn.execute.side_effect = [
+        None,
+        result(
+            one=SimpleNamespace(
+                id=uuid4(),
+                name="虚构创建账户",
+                broker_label="虚构券商",
+                created_at=now,
+            )
+        ),
+        None,
+    ]
+    selector = Mock(wraps=service.select_account)
+    freeze_clock(monkeypatch, (accounts,), now)
+    monkeypatch.setattr(service, "select_account", selector)
+
+    def execute(statement):
+        query = sql(statement)
+        params = statement.compile(dialect=postgresql.dialect()).params
+        if query.startswith("SELECT anon_1.account_id"):
+            return masked_rows(statement)
+        assert "WHERE app.accounts.user_id =" in query
+        assert "AND app.accounts.archived_at IS NULL" in query
+        if query.startswith("SELECT app.accounts.id FROM app.accounts"):
+            assert "max(app.import_batches.committed_at)" in query
+            assert "app.import_batches.account_id = app.accounts.id" in query
+            assert "AND app.import_batches.user_id =" in query
+            assert "AND app.import_batches.status =" in query
+            assert "AND app.import_batches.committed_at <=" in query
+            assert "NULLS LAST, app.accounts.created_at ASC, app.accounts.id ASC" in query
+            assert params == {
+                "user_id_1": owner.id,
+                "user_id_2": owner.id,
+                "status_1": "committed",
+                "committed_at_1": now,
+                "param_1": 1,
+            }
+            return result(scalar_one_or_none=default.id if active else None)
+
+        assert query.startswith("SELECT app.accounts.id, app.accounts.user_id,")
+        assert "ORDER BY app.accounts.created_at DESC, app.accounts.id DESC" in query
+        assert params.pop("user_id_1") == owner.id
+        assert params.pop("param_1") == 51
+        if "app.accounts.created_at <" in query:
+            assert mode == "second-page"
+            assert "OR app.accounts.created_at =" in query and "AND app.accounts.id <" in query
+            assert params == {
+                "created_at_1": newer[-1].created_at,
+                "created_at_2": newer[-1].created_at,
+                "id_1": newer[-1].id,
+            }
+            return result(all=[default])
+        assert params == {}
+        return result(all=active)
+
+    conn.execute.side_effect = execute
+    with a19_client(engine, Settings.model_construct(app_env="test"), owner) as client:
+        first = get_json(client, "/accounts", limit=50)
+        if mode == "second-page":
+            assert first["next_cursor"]
+            second = get_json(client, "/accounts", limit=50, cursor=first["next_cursor"])
+            assert [(item["id"], item["is_default"]) for item in second["items"]] == [
+                (str(default.id), True)
+            ]
+            assert second["next_cursor"] is None
+        else:
+            assert first["next_cursor"] is None
+        expected_calls = 2 if mode == "second-page" else 1
+        assert selector.call_args_list == [call(conn, owner.id, None, at=now)] * expected_calls
+        assert engine.connect.call_count == expected_calls
+        engine.begin.assert_not_called()
+        selector.reset_mock()
+        created = client.post(
+            "/accounts", json={"alias": "虚构创建账户", "broker_name": "虚构券商"}
+        )
+
+    assert len(first["items"]) == min(50, len(active))
+    assert all(type(item["is_default"]) is bool for item in first["items"])
+    assert [item["id"] for item in first["items"] if item["is_default"]] == (
+        [str(default.id)] if mode == "first-page" else []
+    )
+    if mode == "archived-only":
+        masked_rows.assert_not_called()
+    selector.assert_not_called()
+    assert created.status_code == 201
+    assert set(created.json()) == {
+        "id",
+        "alias",
+        "broker_name",
+        "shareholder_code_masked",
+        "fund_account_masked",
+        "created_at",
+    }
 
 
 def test_ignore_nul_reason_returns_400_without_starting_transaction(import_case):
