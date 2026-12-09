@@ -4,30 +4,19 @@
 import datetime as dt
 import json
 import os
+import socket
+from collections.abc import Callable, Iterator
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock, create_autospec
+from unittest.mock import DEFAULT, Mock, create_autospec, patch
 from uuid import UUID, uuid4
 
 import psycopg
 import pytest
 from sqlalchemy import Connection, Engine, insert, text, update
-from sqlalchemy.exc import DBAPIError, OperationalError
-from tests.backend.unit.test_mairui_close_compare import (
-    CODES,
-    DAY,
-    HISTORY,
-    LICENCE,
-    STAMP,
-    cli_args,
-    envelope,
-    forbid_guard_calls,
-    forbid_http,
-    history_receipt,
-    quote,
-    registered_card,
-)
-from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, DBAPIError, OperationalError
 
 from app.cli import mairui_close_compare as cli
 from app.db.engine import engine_for
@@ -42,6 +31,33 @@ from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.marketdata import close_comparison as logic
+from tests.backend.unit.test_mairui_close_compare import (
+    CODES,
+    DAY,
+    HISTORY,
+    LICENCE,
+    STAMP,
+    assert_limitation_outputs,
+    cli_args,
+    envelope,
+    forbid_guard_calls,
+    forbid_http,
+    history_receipt,
+    quote,
+    registered_card,
+)
+from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
+
+
+def is_loopback(host: str) -> bool:
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_db_host(host: str | None) -> bool:
+    return host is not None and (host.lower() == "localhost" or is_loopback(host))
 
 
 @pytest.fixture
@@ -50,6 +66,12 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     if not url:
         pytest.skip("缺 AIA_TEST_DATABASE_URL")
     try:
+        configured = make_url(url)
+    except ArgumentError:
+        pytest.fail("临时 PostgreSQL 地址无效", pytrace=False)
+    if configured.query or not is_loopback_db_host(configured.host):
+        pytest.fail("临时 PostgreSQL 必须使用无查询参数的回环地址", pytrace=False)
+    try:
         with engine_for(url).connect() as conn:
             conn.execute(text("SELECT 1"))
     except OperationalError:
@@ -57,6 +79,67 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     engine = cast(Engine, request.getfixturevalue("isolated_pg"))
     monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
     return engine
+
+
+@pytest.fixture(autouse=True)
+def run_cli(
+    database: Engine, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Callable[[list[str], int], int]]:
+    connect = socket.socket.connect
+    non_loopback_calls: list[object] = []
+
+    def loopback_connect(
+        sock: socket.socket, address: str | bytes | tuple[str, int] | tuple[str, int, int, int]
+    ) -> None:
+        local_ip = isinstance(address, tuple) and is_loopback(address[0])
+        unix_path = sock.family == socket.AF_UNIX and isinstance(address, (str, bytes))
+        if unix_path or local_ip:
+            connect(sock, address)
+            return
+        non_loopback_calls.append(address)
+        raise AssertionError("unexpected non-loopback socket connection")
+
+    isolated_url = database.url.render_as_string(hide_password=False)
+
+    def is_isolated_url(url: str) -> bool:
+        return url == isolated_url and is_loopback_db_host(make_url(url).host)
+
+    def isolated_engine_only(url: str, profile: str = "default") -> object:
+        if not is_isolated_url(url):
+            raise AssertionError("unexpected database URL outside the isolated fixture")
+        return DEFAULT  # Delegate to the wrapped engine_for.
+
+    # 会让它失败的错误实现：真实离线路径吞错调用 engine_for 连接非测试库。
+    engine_spy = create_autospec(
+        engine_for,
+        spec_set=True,
+        wraps=engine_for,
+        side_effect=isolated_engine_only,
+    )
+    monkeypatch.setattr(cli, "engine_for", engine_spy)
+    expected_calls = 0
+
+    def invoke(args: list[str], db_calls: int) -> int:
+        nonlocal expected_calls
+        expected_calls += db_calls
+        before = engine_spy.call_count
+        status = cli.main(args)
+        assert engine_spy.call_count - before == db_calls
+        return status
+
+    # 会让它失败的错误实现：真实离线路径吞错调用 urllib.request.urlopen。
+    # 会让它失败的错误实现：真实离线路径吞错尝试连接非回环地址 192.0.2.1。
+    with (
+        forbid_http(),
+        patch.object(socket.socket, "connect", autospec=True, side_effect=loopback_connect),
+    ):
+        yield invoke
+    assert not non_loopback_calls
+    for call in engine_spy.call_args_list:
+        url = call.args[0] if call.args else call.kwargs["url"]
+        if not is_isolated_url(url):
+            pytest.fail("CLI database URL did not match the isolated fixture", pytrace=False)
+    assert engine_spy.call_count == expected_calls
 
 
 @pytest.fixture
@@ -174,6 +257,7 @@ def log(
 )
 def test_known_limitation(
     database: Engine,
+    run_cli: Callable[[list[str], int], int],
     receipt_reads: tuple[Mock, Mock],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -189,8 +273,8 @@ def test_known_limitation(
     card = registered_card(tmp_path / "cards")
     args = [*cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
     # 会让它失败的错误实现：fetch-once 拒绝前先发 HTTP 请求、连库或评估。
-    with forbid_guard_calls(block_socket=False):
-        assert cli.main(["compare", *args, "--mode", "fetch-once"]) == 20
+    with forbid_guard_calls(block_connections=False):
+        assert run_cli(["compare", *args, "--mode", "fetch-once"], 0) == 20
     with database.begin() as conn:
         intent = seed(conn)
         for code in CODES:
@@ -198,7 +282,7 @@ def test_known_limitation(
     monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
     for command, original in (("precheck", "precheck_passed"), ("compare", "passed")):
         extra = ["--receipt-dir", str(receipts), "--history-receipt-dir", str(receipts)]
-        assert cli.main([command, *args, *(extra if command == "compare" else [])]) == 11
+        assert run_cli([command, *args, *(extra if command == "compare" else [])], 1) == 11
         assert capsys.readouterr().out.rstrip().endswith("known_limitations=B1,B2,B4")
         path = next(tmp_path.glob(f"{command}-fixture-*/*{command}.json"))
         report = json.loads(path.read_text())
@@ -223,6 +307,7 @@ def test_known_limitation(
 
 def test_native_cli(
     database: Engine,
+    run_cli: Callable[[list[str], int], int],
     receipt_reads: tuple[Mock, Mock],
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
@@ -239,21 +324,32 @@ def test_native_cli(
     read_members = create_autospec(cli.read_members, spec_set=True, wraps=cli.read_members)
     monkeypatch.setattr(cli, "read_members", read_members)
 
-    def check(command: str, expected: int) -> dict[str, Any]:
+    def check(command: str, expected: int, original: str) -> dict[str, Any]:
         output = tmp_path_factory.mktemp("report")
         history = ["--history-receipt-dir", str(histories)] if command == "compare" else []
         for receipt_read in receipt_reads:
             receipt_read.reset_mock()
         read_members.reset_mock()
-        assert cli.main([command, *cli_args(output), *args, *history]) == expected
+        # 非交易日也要查询隔离库的交易日历。
+        assert run_cli([command, *cli_args(output), *args, *history], 1) == expected
         (directory,) = output.iterdir()
         summary = capsys.readouterr().out
         assert len(summary.splitlines()) == 1
         assert "9999" not in summary
-        report = (directory / f"{command}.json").read_text()
+        report = (directory / f"{command}.json").read_text(encoding="utf-8")
+        markdown = (directory / f"{command}.md").read_text(encoding="utf-8")
         assert "9999" not in report
-        assert "9999" not in (directory / f"{command}.md").read_text()
+        assert "9999" not in markdown
         result = cast(dict[str, Any], json.loads(report))
+        assert result["exit_code"] == expected
+        # 会让它失败的错误实现：自然 11 漏掉原判或限制，或非交易日被附加限制。
+        if result["exit_code"] == 11:
+            changed = original in {"precheck_passed", "passed", "mismatch"}
+            assert result["reason"] == ("known_limitations_unresolved" if changed else original)
+            assert_limitation_outputs(summary, result, markdown, original=original)
+        elif result["exit_code"] == 20:
+            assert result["reason"] == original
+            assert_limitation_outputs(summary, result, markdown, original=None)
         if command == "precheck" or result["reason"] == "precheck_insufficient":
             # 会让它失败的错误实现：precheck 或预检未通过的 compare 偷偷读取回执。
             assert_no_receipt_reads(receipt_reads)
@@ -263,13 +359,11 @@ def test_native_cli(
         return result
 
     # 会让它失败的错误实现：非交易日拒绝前尝试发 HTTP 请求或读取名册和回执。
-    with forbid_http():
-        assert check("precheck", 20)["reason"] == "not_trading_day"
+    check("precheck", 20, "not_trading_day")
     with database.begin() as conn:
         intent = seed(conn)
     # 会让它失败的错误实现：没有合格请求日志时仍读取名册或回执。
-    empty = check("precheck", 11)
-    assert empty["reason"] == "log_history_insufficient"
+    empty = check("precheck", 11, "log_history_insufficient")
     assert empty["earliest_requested_at"] is None
     before = STAMP - dt.timedelta(minutes=11)
     tomorrow = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
@@ -288,8 +382,7 @@ def test_native_cli(
         log(conn, intent, CODES[1], endpoint_key="other")
         log(conn, intent, CODES[4], status="queued")
     # 会让它失败的错误实现：compare 预检未通过时仍读取快照回执或历史回执。
-    partial = check("compare", 11)
-    assert partial["reason"] == "precheck_insufficient"
+    partial = check("compare", 11, "precheck_insufficient")
     assert partial["earliest_requested_at"] == before.isoformat()
     assert partial["bj_listed"] == 1
     assert partial["qualified_total"] == 2
@@ -298,20 +391,22 @@ def test_native_cli(
     with database.begin() as conn:
         log(conn, intent, CODES[1])
         log(conn, intent, CODES[2])
-    assert check("precheck", 11)["qualified_total"] == 4
+    assert check("precheck", 11, "precheck_insufficient")["qualified_total"] == 4
     monkeypatch.setattr(cli, "MIN_REF_TOTAL", 4)
-    precheck = check("precheck", 11)
+    precheck = check("precheck", 11, "precheck_passed")
     assert precheck["qualified_total"] == 4
     assert precheck["verdict_before_limitations"] == "precheck_passed"
     receipt = receipts / "bulk.json"
     early = (STAMP - dt.timedelta(hours=2, minutes=5)).isoformat()
     rows = [quote(code) for code in reversed(CODES)]
     receipt.write_text(json.dumps(dict(envelope(list(rows)), requested_at=early, fetched_at=early)))
-    assert check("compare", 11)["reason"] == "receipt_missing"
+    # 会让它失败的错误实现：把早于合格时点的快照当作有效回执。
+    check("compare", 11, "receipt_missing")
     receipt.write_text(json.dumps(envelope(list(rows))))
     for code in CODES[1:]:
         (histories / f"{code}.json").write_text(json.dumps(history_receipt(code)))
-    sh = check("compare", 11)["comparison"]["sh_main"]
+    # 会让它失败的错误实现：缺历史回执时用快照量冒充历史量证据。
+    sh = check("compare", 11, "insufficient_evidence")["comparison"]["sh_main"]
     assert sh["counts"] == {"history_evidence_missing": 1}
     assert sh["fields"]["volume"]["compared"] == 0
     assert sh["fields"]["close"]["compared"] == 1
@@ -321,11 +416,12 @@ def test_native_cli(
     sh_history.write_text(
         json.dumps(dict(history_receipt(CODES[0]), requested_at=later, fetched_at=later))
     )
-    assert check("compare", 11)["comparison"]["sh_main"]["counts"] == {
+    # 会让它失败的错误实现：使用正式参照入库后才请求的历史回执。
+    assert check("compare", 11, "insufficient_evidence")["comparison"]["sh_main"]["counts"] == {
         "history_evidence_missing": 1
     }
     sh_history.write_text(json.dumps(history_receipt(CODES[0])))
-    result = check("compare", 11)
+    result = check("compare", 11, "passed")
     assert result["verdict_before_limitations"] == "passed"
     for layer in result["comparison"].values():
         assert layer["status"] == "通过"
@@ -335,7 +431,8 @@ def test_native_cli(
         )
     rows[-1]["p"] = "2.02"
     receipt.write_text(json.dumps(envelope(list(rows))))
-    mismatch = check("compare", 11)
+    # 会让它失败的错误实现：原 10 不改判，或改判后丢失 mismatch 原因。
+    mismatch = check("compare", 11, "mismatch")
     assert mismatch["comparison"]["sh_main"]["fields"]["close"]["matched"] == 0
     assert mismatch["reason"] == "known_limitations_unresolved"
     assert mismatch["verdict_before_limitations"] == "mismatch"
@@ -361,9 +458,9 @@ def test_native_cli(
             .where(daily_bars.c.code == CODES[3])
             .values(source_licence_id=uuid4())
         )
-    assert check("precheck", 11)["qualified_total"] == 1
+    assert check("precheck", 11, "precheck_insufficient")["qualified_total"] == 1
     args.extend(["--as-of", tomorrow.isoformat()])
-    late = check("precheck", 11)
+    late = check("precheck", 11, "precheck_insufficient")
     assert late["layers"]["sh_main"]["listed"] == 0
     assert late["qualified_total"] == 0
     registered_card(card.parent, trade_date=str(DAY - dt.timedelta(days=1)))
@@ -371,12 +468,12 @@ def test_native_cli(
     with database.begin() as conn:
         conn.execute(insert(trading_calendar).values(date=DAY - dt.timedelta(days=1), is_open=True))
     # 会让它失败的错误实现：当日早于最早请求日志时仍读取名册或回执。
-    assert check("precheck", 11)["reason"] == "log_history_insufficient"
+    check("precheck", 11, "log_history_insufficient")
     registered_card(card.parent)
     args.extend(["--trade-date", str(DAY), "--as-of", STAMP.isoformat()])
     with database.begin() as conn:
         conn.execute(update(outbox).where(outbox.c.id == intent).values(source_licence_id=uuid4()))
-    assert check("precheck", 11)["qualified_total"] == 0
+    assert check("precheck", 11, "precheck_insufficient")["qualified_total"] == 0
     with cli.read_only(database) as conn:
         assert conn.scalar(text("SHOW transaction_isolation")) == "repeatable read"
         with pytest.raises(DBAPIError) as refused:
@@ -385,7 +482,10 @@ def test_native_cli(
 
 
 def test_first_request_proof_and_reference_content(
-    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+    database: Engine,
+    tmp_path: Path,
+    receipt_reads: tuple[Mock, Mock],
+    run_cli: Callable[[list[str], int], int],
 ) -> None:
     later = STAMP + dt.timedelta(minutes=5)
     midnight = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
@@ -406,7 +506,7 @@ def test_first_request_proof_and_reference_content(
     def precheck(as_of: dt.datetime) -> dict[str, Any]:
         directory = tmp_path / as_of.date().isoformat()
         args = ["precheck", *cli_args(directory, as_of), "--card-id", "fixture"]
-        assert cli.main([*args, "--card-dir", str(card.parent)]) == 11
+        assert run_cli([*args, "--card-dir", str(card.parent)], 1) == 11
         return cast(dict[str, Any], json.loads(next(directory.glob("*/precheck.json")).read_text()))
 
     result = precheck(midnight)["layers"]
@@ -431,7 +531,10 @@ def test_first_request_proof_and_reference_content(
 
 
 def test_listing_and_publication_as_of(
-    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+    database: Engine,
+    tmp_path: Path,
+    receipt_reads: tuple[Mock, Mock],
+    run_cli: Callable[[list[str], int], int],
 ) -> None:
     future = STAMP + dt.timedelta(days=2)
     card = registered_card(tmp_path / "cards")
@@ -439,7 +542,7 @@ def test_listing_and_publication_as_of(
 
     def precheck(name: str, as_of: dt.datetime = STAMP) -> dict[str, Any]:
         output = tmp_path / name
-        assert cli.main(["precheck", *cli_args(output, as_of), *args]) == 11
+        assert run_cli(["precheck", *cli_args(output, as_of), *args], 1) == 11
         assert "上市未核实" in next(output.glob("*/precheck.md")).read_text()
         return cast(
             dict[str, Any], json.loads(next(output.glob("*/precheck.json")).read_text())["layers"]
@@ -492,7 +595,10 @@ def test_listing_and_publication_as_of(
 
 
 def test_pending_dates_and_non_stock_identity(
-    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+    database: Engine,
+    tmp_path: Path,
+    receipt_reads: tuple[Mock, Mock],
+    run_cli: Callable[[list[str], int], int],
 ) -> None:
     with database.begin() as conn:
         intent = seed(conn)
@@ -538,7 +644,7 @@ def test_pending_dates_and_non_stock_identity(
         )
     card = registered_card(tmp_path / "cards")
     args = ["--card-id", "fixture", "--card-dir", str(card.parent)]
-    assert cli.main(["precheck", *cli_args(tmp_path), *args]) == 11
+    assert run_cli(["precheck", *cli_args(tmp_path), *args], 1) == 11
     layers = json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["layers"]
     for key in ("listed", "listing_pending", "qualified"):
         assert [r[key] for r in layers.values()] == [1, 1, 0, 0]

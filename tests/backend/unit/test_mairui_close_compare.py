@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from unittest.mock import create_autospec, patch
 from uuid import UUID
 
@@ -38,20 +39,23 @@ def forbid_http() -> Iterator[None]:
         autospec=True,
         side_effect=AssertionError("unexpected HTTP connection"),
     )
-    # 会让它失败的错误实现：离线路径通过 urllib.urlopen 先发请求。
+    # 会让它失败的错误实现：离线路径调用 urllib.request.urlopen 并吞掉异常。
     urlopen = create_autospec(
         urllib.request.urlopen, spec_set=True, side_effect=AssertionError("unexpected URL request")
     )
     with http_connect as connect, patch.object(urllib.request, "urlopen", urlopen):
-        yield
-        connect.assert_not_called()
-        urlopen.assert_not_called()
+        try:
+            yield
+        finally:
+            connect.assert_not_called()
+            urlopen.assert_not_called()
 
 
 @contextmanager
-def forbid_guard_calls(*, block_socket: bool = True) -> Iterator[None]:
-    with pytest.MonkeyPatch.context() as scoped, forbid_http(), ExitStack() as network:
-        if block_socket:
+def forbid_guard_calls(*, block_connections: bool = True) -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as scoped, ExitStack() as network:
+        if block_connections:
+            network.enter_context(forbid_http())
             scoped.setenv("DATABASE_URL", "fixture")
             # 会让它失败的错误实现：守卫拒绝前尝试打开原始套接字。
             socket_connect = network.enter_context(
@@ -62,20 +66,22 @@ def forbid_guard_calls(*, block_socket: bool = True) -> Iterator[None]:
                     side_effect=AssertionError("unexpected socket connection"),
                 )
             )
-        # 会让它失败的错误实现：守卫拒绝前吞错试连一次库。
-        engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
+            # 会让它失败的错误实现：守卫拒绝前吞错试连一次库。
+            engine_for = create_autospec(
+                original_engine_for, spec_set=True, side_effect=AssertionError
+            )
+            scoped.setattr(cli, "engine_for", engine_for)
         # 会让它失败的错误实现：守卫拒绝前调用 _evaluate 再丢弃结果。
         evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=AssertionError)
         # 会让它失败的错误实现：守卫拒绝前调用 run 再丢弃结果。
         run = create_autospec(cli.run, spec_set=True, side_effect=AssertionError)
-        scoped.setattr(cli, "engine_for", engine_for)
         scoped.setattr(cli, "_evaluate", evaluate)
         scoped.setattr(cli, "run", run)
         yield
-        engine_for.assert_not_called()
         evaluate.assert_not_called()
         run.assert_not_called()
-        if block_socket:
+        if block_connections:
+            engine_for.assert_not_called()
             socket_connect.assert_not_called()
 
 
@@ -324,6 +330,90 @@ def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
         "--output-dir",
         str(directory),
     ]
+
+
+def assert_limitation_outputs(
+    stdout: str, report: dict[str, Any], markdown: str, *, original: str | None
+) -> None:
+    if original is None:
+        # 会让它失败的错误实现：给守卫拒绝或内部错误附加任一限制输出。
+        assert "known_limitations=" not in stdout
+        assert "known_limitations" not in report
+        assert "verdict_before_limitations" not in report
+        assert "已知限制" not in markdown
+        return
+
+    # 会让它失败的错误实现：自然 11 丢弃原判及限制清单（X1）。
+    assert report["verdict_before_limitations"] == original
+    limitations = report["known_limitations"]
+    assert [item["id"] for item in limitations] == ["B1", "B2", "B4"]
+    assert all(item["status"] == "未达标" for item in limitations)
+    assert all(item["transferred_to"] == "MR01-IMPL2" for item in limitations)
+    # 会让它失败的错误实现：stdout 只在改判时列限制（X3）或一律不列（M6）。
+    assert stdout.splitlines()[-1].endswith(" known_limitations=B1,B2,B4")
+    # 会让它失败的错误实现：Markdown 只在改判时列限制（X2）或一律不列（M7）。
+    lines = markdown.splitlines()
+    assert "## 已知限制（未达标，转 MR01-IMPL2）" in lines
+    for code, description in cli.KNOWN_LIMITATIONS:
+        assert f"- {code}：{description}" in lines
+
+
+@pytest.mark.parametrize(
+    ("command", "original_code", "reason"),
+    [
+        # 会让它失败的错误实现：precheck 或 compare 的成功原判仍退出 0。
+        ("precheck", 0, "precheck_passed"),
+        ("compare", 0, "passed"),
+        # 会让它失败的错误实现：mismatch 原 10 未改判（M4）。
+        ("compare", 10, "mismatch"),
+        # 会让它失败的错误实现：覆盖 precheck_insufficient 原判或漏列限制（X1–X3）。
+        ("precheck", 11, "precheck_insufficient"),
+        # 会让它失败的错误实现：缺快照回执的自然 11 漏记原判或限制（X1–X3）。
+        ("compare", 11, "receipt_missing"),
+        # 会让它失败的错误实现：比较证据不足的自然 11 漏记原判或限制（X1–X3）。
+        ("compare", 11, "insufficient_evidence"),
+        # 会让它失败的错误实现：日志不足的自然 11 漏记原判或限制（X1–X3）。
+        ("precheck", 11, "log_history_insufficient"),
+        # 会让它失败的错误实现：缺历史目录的自然 11 漏记原判或限制。
+        ("compare", 11, "history_evidence_missing"),
+        # 会让它失败的错误实现：守卫 20 也被改判或附加限制清单（M10）。
+        ("precheck", 20, "not_trading_day"),
+        # 会让它失败的错误实现：内部异常也被改判或附加限制清单。
+        ("compare", 30, "internal_error"),
+    ],
+)
+def test_cli_limitation_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    original_code: int,
+    reason: str,
+) -> None:
+    card = registered_card(tmp_path / "cards")
+    args = [command, *cli_args(tmp_path), "--card-id", "fixture", "--card-dir", str(card.parent)]
+
+    def evaluate_report(_: argparse.Namespace, __: cli.ExecutionCard) -> cli.Report:
+        if original_code == 30:
+            raise RuntimeError("synthetic evaluation error")
+        return cli.Report(original_code, reason)
+
+    evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=evaluate_report)
+    monkeypatch.setattr(cli, "_evaluate", evaluate)
+    changed = original_code in (0, 10)
+    expected_code = 11 if changed else original_code
+    assert cli.main(args) == expected_code
+    evaluate.assert_called_once()
+    path = next(tmp_path.glob(f"*/{command}.json"))
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["exit_code"] == expected_code
+    assert report["reason"] == ("known_limitations_unresolved" if changed else reason)
+    assert_limitation_outputs(
+        capsys.readouterr().out,
+        report,
+        path.with_suffix(".md").read_text(encoding="utf-8"),
+        original=reason if expected_code == 11 else None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -610,7 +700,7 @@ def test_registry_guards(
 
 
 def test_compare_requires_history_directory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     card = registered_card(tmp_path / "registry")
     monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
@@ -624,10 +714,22 @@ def test_compare_requires_history_directory(
     monkeypatch.setattr(cli, "engine_for", engine_for)
     monkeypatch.setattr(cli, "first_receipt", first_receipt)
     monkeypatch.setattr(cli, "history_volumes", history_volumes)
-    assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
-    report = json.loads(next(tmp_path.glob("*/compare.json")).read_text())
-    assert report["reason"] == report["verdict_before_limitations"] == "history_evidence_missing"
-    assert [item["id"] for item in report["known_limitations"]] == ["B1", "B2", "B4"]
+    # 会让它失败的错误实现：缺历史回执目录时吞错尝试外连再返回 11。
+    with forbid_http(), patch.object(
+        socket.socket, "connect", autospec=True, side_effect=AssertionError
+    ) as connect:
+        assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
+    connect.assert_not_called()
+    path = next(tmp_path.glob("*/compare.json"))
+    report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["exit_code"] == 11
+    assert report["reason"] == "history_evidence_missing"
+    assert_limitation_outputs(
+        capsys.readouterr().out,
+        report,
+        path.with_suffix(".md").read_text(encoding="utf-8"),
+        original="history_evidence_missing",
+    )
     engine_for.assert_not_called()
     first_receipt.assert_not_called()
     history_volumes.assert_not_called()
