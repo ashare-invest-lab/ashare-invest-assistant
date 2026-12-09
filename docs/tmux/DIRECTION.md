@@ -679,3 +679,9 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 12-09 14:35 MST · DS-CIGROUP 发现的 A 类错位
 - DS-CIGROUP-FIX-1209（DeepSeek 做，mcode 复核）：tests/ci-groups.yaml 里 test_tb213_realtime_read.py 由 parallel 改到它实际依赖真实 PG 的那一组（照同类 PG 用例的取值），只改这一行；推分支 tmux/DS-CIGROUP-FIX-1209，直发回执给编排者。C 类 171 行和 unverified 2 条不动，报告留档即可。
+
+## 12-09 15:06 MST · G1BF 总读回 A1 裁定
+- A1 不放行，不许以「大概是停牌」结案。先把 §5.3 四计数 SQL 接上（READ ONLY、只出计数），再把 12-08 的 145、12-09 的 143 只缺数代码按「当日停牌／已退市／当日未上市／麦蕊返回空（A2）／其他」分类计数；能全部归因就 A1 记「已解释」，剩下说不清的列代码清单回 BLOCKED。
+- K（prior_reservation）不在本机组裁，交架构师按报告定，结论写回 DIRECTION。
+- 谁做：mcode 指派，Claude 做完 G12-ALERT 后接，或 DeepSeek 先写计数 SQL 由 Claude 复核。禁止补采、改库、清闩。
+- DS-CIGROUP-FIX（ac2d6edb）交 Grok 测试开 PR 合入；DS-SKIP 报告留档，不另派。
