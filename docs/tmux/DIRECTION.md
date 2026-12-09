@@ -514,3 +514,13 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 边界：不碰 8080（含只读 GET）、不连 55432/56379、不改分支、不调麦蕊、不打印口令。
 - 交付：done/TB-46-908-O61.result.md，表格「ID｜main 结果｜#908 结果｜首行报错」，作者与复核各一人。
 - 验收：45 条都有两头结果；仍红的给出首行报错和文件:行。
+
+## 12-09 00:55 MST｜TB-46 结案（DECIDE 选 A）＋新方向 TB-47
+- TB-46 裁定 A：45 条只因本地缺 o61 模板（CI 由 prepare_tt50_template.py 预建），与 #908 改动无关；不再追，结论已转 Grok 组。
+- **TB-47（只读，服务 8080 下一次批量同步）**：#901 已合入 main@7870b755（compose 启动拦截）。在用户本机现场核三件事，结论写进同步前置：
+  1. B3b：8080 实际在用的手工 amount 层文件，与仓库 deploy/compose/docker-compose.amount-evidence.yml 逐项（服务/端口/卷/变量名/网络）对比，列差异；变量只比名字不打印值。
+  2. N4：main-live 现有容器的 com.docker.compose.project.config_files 标签，按 deploy/scripts/compose.sh `--existing-only` 的 stack_stamp 规则判断同步后维护入口会不会拒绝，列出会被拒的容器。
+  3. B7：main-live .env 与运行中 api/ingest 容器里 MAIRUI_MODE、REALTIME_QUOTES_SOURCE 两个键的实际值（只这两个键），判断换成 #901 的 compose 后是否同档。
+- 边界：只读；不 up/restart/down、不改 .env、不改运行树、不调麦蕊；除上述两个键外不打印任何环境变量值或口令；不对 8080 发请求。
+- 交付：done/TB-47-SYNC-901-PRECHECK.result.md，三项各给「同档/有差异＋出处（文件:行或命令输出）」；一人写一人复核。
+- 验收：三项都有结论和出处；有差异的写清同步时需要怎么补（不执行）。
