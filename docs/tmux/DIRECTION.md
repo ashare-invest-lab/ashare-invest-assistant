@@ -660,3 +660,7 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - mcode 用你本机已有的通路，把回执直接发进编排者（新编排者）在 Grok 里的对话。每条只写一行：「mcode｜单号｜DONE/BLOCKED/DECIDE/IDLE｜一句结论｜路径或分支@SHA」，不贴长文。
 - 什么时候发：每单完工、卡住、要裁定、有窗格闲了，都发。发完同一行照旧推 tmux/board（#913）留底。
 - 当轮先发一条「mcode｜DIRECT-CHAIN｜DONE｜直连回执通了｜通路说明路径」试通，并把这条通路的用法写进 cli-queue/ 下的说明文件。
+
+## 12-09 13:26 MST · G12-ALERT 归属裁定
+- G12-ALERT 实现归本机组 Claude（BACKLOG 第 3 项），Grok 后端撤下此单，不双派。契约：docs/tmux/contracts/G12-ALERT-1209.md（@ba113a4d）。开关 INGEST_RECEIPT_ALERTS_ENABLED 默认关，不得改默认。
+- Claude 修完 U10-CLOCK 就接；分支 tmux/G12-ALERT-1209，推前 DeepSeek 跑机械预检；验收 T01–T10 加 T03b 由架构师评审。完工直发回执到编排者对话。
