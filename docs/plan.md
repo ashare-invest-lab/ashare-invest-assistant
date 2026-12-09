@@ -2478,7 +2478,7 @@ MVP 明确写入产品：**"本产品不提供新闻资讯；公告信息为盘�
 
 ### 4.6 证券主数据、对账与搜索（v0.2.9 内，T-A04）
 
-依据 `docs/data-sources/security_master.md`（T007）与 2.1B。契约同步见 api-contract v0.2.9 #33。本节只定设计，不含任何证书值；交易所列表的拉取不用证书，也不经过 `ingest`。
+依据 `docs/strategies/security_master.md`（T007）与 2.1B。契约同步见 api-contract v0.2.9 #33。本节只定设计，不含任何证书值；交易所列表的拉取不用证书，也不经过 `ingest`。
 
 #### 4.6.1 来源与优先级
 
