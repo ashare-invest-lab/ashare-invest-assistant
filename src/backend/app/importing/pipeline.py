@@ -32,6 +32,7 @@ from sqlalchemy import (
     delete,
     func,
     insert,
+    literal_column,
     select,
     update,
 )
@@ -41,6 +42,7 @@ from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
@@ -77,6 +79,7 @@ log = logging.getLogger(__name__)
 
 BEIJING: Final = ZoneInfo("Asia/Shanghai")
 LIVE_BATCH_STATES: Final = ("uploaded", "parsing", "previewed", "committed")
+MAX_RUN_CLOCK_SKEW: Final = dt.timedelta(minutes=5)  # 团队自定阈值，未验证
 MANUAL_VOID_PREFIX: Final = "replaced_by_import:"
 #: 账户事件里改变数量的类型（与 portfolio 同口径）
 _HOLDER_MARKET: Final = {"A": "SH", "0": "SZ"}
@@ -611,6 +614,19 @@ def _choice(findings: list[dict[str, Any]], code: str) -> str | None:
     return None
 
 
+def lock_reconciliation_account(
+    conn: Connection, account_id: uuid.UUID, user_id: uuid.UUID
+) -> None:
+    """先锁批次，再串行化同账户的确认与忽略；兼容外键的 KEY SHARE 锁。"""
+    found = conn.execute(
+        select(accounts.c.id)
+        .where(accounts.c.id == account_id, accounts.c.user_id == user_id)
+        .with_for_update(key_share=True)
+    ).scalar_one_or_none()
+    if found is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+
 def confirm(
     conn: Connection,
     settings: Settings,
@@ -685,35 +701,27 @@ def confirm(
     if not selected and not declared_cash:
         raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
 
+    if not cash:
+        lock_reconciliation_account(conn, batch.account_id, batch.user_id)
     now = dt.datetime.now(dt.UTC)
     written = {"trades": 0, "events": 0, "snapshot_positions": 0, "cash_movements": 0}
-    reconciliation: dict[str, Any] | None = None
+    snapshot_id = None
     if batch.kind == "trades":
         for rid, rr in selected:
             if rr.kind == "trade":
                 written["trades"] += _commit_trade(conn, batch, rid, rr, now)
             elif rr.kind == "event":
                 written["events"] += _commit_event(conn, batch, rid, rr)
+        if written["trades"] == 0 and written["events"] == 0:
+            raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
     elif cash:
         written["cash_movements"] = write_cash(conn, batch, [rr for _, rr in selected])
         if not written["cash_movements"] and not declared_cash:
             raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
     else:
-        snap_id = _commit_snapshot(conn, batch, selected)
+        snapshot_id = _commit_snapshot(conn, batch, selected)
         written["snapshot_positions"] = len(selected)
-        rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
-        reconciliation = run_reconciliation(conn, batch.account_id, snap_id, trigger="import")
-    if batch.kind == "trades":
-        if written["trades"] == 0 and written["events"] == 0:
-            raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
-        rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
-        latest = conn.execute(
-            live_snapshots(batch.account_id)
-            .order_by(broker_position_snapshots.c.version_no.desc())
-            .limit(1)
-        ).first()
-        if latest is not None:
-            reconciliation = run_reconciliation(conn, batch.account_id, latest.id, trigger="import")
+    # 对账须在同一事务内看见本批已确认的成交和断点。
     conn.execute(
         update(import_batches)
         .where(import_batches.c.id == batch.id)
@@ -722,6 +730,20 @@ def confirm(
             committed_at=now,
             summary=dict(batch.summary or {}) | {"written": written, "mode": mode},
         )
+    )
+    if not cash:
+        rebuild_holdings(conn, batch.account_id, batch_id=batch.id)
+    if batch.kind == "trades":
+        snapshot_id = conn.execute(
+            live_snapshots(batch.account_id)
+            .with_only_columns(broker_position_snapshots.c.id)
+            .order_by(broker_position_snapshots.c.version_no.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+    reconciliation = (
+        run_reconciliation(conn, batch.account_id, snapshot_id, trigger="import")
+        if snapshot_id is not None
+        else None
     )
     return {"status": "committed", "written": written, "reconciliation": reconciliation}
 
@@ -936,13 +958,19 @@ def _chain_breaks(conn: Connection, account_id: uuid.UUID) -> int:
     for fl in conn.execute(
         select(import_rows.c.findings)
         .join(import_batches, import_batches.c.id == import_rows.c.batch_id)
+        .join(trades, trades.c.id == import_rows.c.committed_trade_id)
         .where(
             import_batches.c.account_id == account_id,
             import_batches.c.status == "committed",
-            import_rows.c.committed_trade_id.is_not(None),
+            trades.c.voided_at.is_(None),
         )
     ).scalars():
-        n += sum(1 for f in fl or [] if f["code"] == "IMPORT_CASH_CHAIN_BREAK")
+        n += sum(
+            1
+            for f in fl or []
+            if f["code"] == "IMPORT_CASH_CHAIN_BREAK"
+            and fnd.cash_chain_ignore_resolution(f) is None
+        )
     return n
 
 
@@ -953,17 +981,34 @@ def run_reconciliation(
     snap = conn.execute(
         select(broker_position_snapshots).where(broker_position_snapshots.c.id == snapshot_id)
     ).one()
-    run_id = uuid.uuid4()
-    if not has_ledger:
-        conn.execute(
-            insert(reconciliation_runs).values(
-                id=run_id,
-                account_id=account_id,
-                snapshot_id=snapshot_id,
-                trigger=trigger,
-                status="not_imported",
-            )
+    # 账户锁串行化同户写入，锁后用同一份数据库时钟样本判断偏移并分配写入时点。
+    sample = select(func.clock_timestamp().label("c")).cte("sample").prefix_with("MATERIALIZED")
+    next_after_last = (
+        select(
+            func.max(reconciliation_runs.c.created_at) + literal_column("interval '1 microsecond'")
         )
+        .where(reconciliation_runs.c.account_id == account_id)
+        .scalar_subquery()
+    )
+    sampled_at, created_at = conn.execute(
+        select(sample.c.c, func.greatest(sample.c.c, next_after_last))
+    ).one()
+    ahead = created_at.astimezone(dt.UTC) - sampled_at.astimezone(dt.UTC)
+    if ahead > MAX_RUN_CLOCK_SKEW:
+        log.warning(
+            "对账时钟偏移 account_id=%s ahead_seconds=%s", account_id, ahead.total_seconds()
+        )
+        raise AppError(ErrorCode.CLOCK_SKEW)
+    run_id = uuid.uuid4()
+    create_run = insert(reconciliation_runs).values(
+        id=run_id,
+        account_id=account_id,
+        snapshot_id=snapshot_id,
+        trigger=trigger,
+        created_at=created_at,
+    )
+    if not has_ledger:
+        conn.execute(create_run.values(status="not_imported"))
         return {"status": "not_imported", "diff_count": 0}
     lots = pf.replay(ledger_entries(conn, account_id))
     broker: dict[str, tuple[Decimal, Decimal | None]] = {}
@@ -986,15 +1031,7 @@ def run_reconciliation(
         chain_breaks=_chain_breaks(conn, account_id),
     )
     status = "diff" if items else "matched"
-    conn.execute(
-        insert(reconciliation_runs).values(
-            id=run_id,
-            account_id=account_id,
-            snapshot_id=snapshot_id,
-            trigger=trigger,
-            status=status,
-        )
-    )
+    conn.execute(create_run.values(status=status))
     if items:
         conn.execute(
             insert(reconciliation_items),

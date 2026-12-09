@@ -153,7 +153,7 @@ def build(
     conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(user_id)}
     )
-    identifier = select_account(conn, user_id, None)
+    identifier = select_account(conn, user_id, None, at=now)
     account = _account(conn, identifier, date) if identifier else None
     account_ledger_at = _ledger_as_of(conn, [identifier]) if identifier else None
     if account is not None and (
@@ -397,7 +397,14 @@ def build(
     from app.aggregates.reconciliation import read as read_reconciliation
 
     recon = read_reconciliation(conn, identifier, now)
-    reconciliation = {k: recon[k] for k in ["status", "as_of", "diff_count", "important_count"]}
+    reconciliation = {
+        "status": recon["status"],
+        "as_of": recon["as_of"],
+        "diff_count": recon["diff_count"],
+        "important_count": recon["important_count"],
+        "account_snapshot_as_of": recon["account_snapshot_as_of"],
+        "account_snapshot_stale": recon["account_snapshot_stale"],
+    }
     rows = (
         conn.execute(
             select(suggestions)

@@ -19,7 +19,7 @@ import httpx
 import pytest
 from app.cli import __main__ as cli
 from app.config import Settings
-from app.db.tables.accounts import accounts
+from app.db.tables.accounts import accounts, import_batches
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
@@ -110,8 +110,9 @@ def world(
 ) -> Iterator[SimpleNamespace]:
     state = c2_world
     with state.engine.begin() as conn:
-        for table in (accounts, watchlist_items, securities):
+        for table in (accounts, import_batches, watchlist_items, securities):
             table.create(conn)
+        assert conn.exec_driver_sql("SELECT to_regclass('app.import_batches')").scalar_one()
     state.settings = Settings.model_construct(app_env="test")
     state.redis = _MemRedis()
     monkeypatch.setattr(jobs, "_engine", lambda _: state.engine)

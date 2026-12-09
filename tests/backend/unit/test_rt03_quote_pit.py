@@ -720,13 +720,14 @@ def close_engine(world: World, monkeypatch: pytest.MonkeyPatch) -> Iterator[Engi
     try:
         with engine.begin() as conn:
             for relation in (
-                "app.accounts", "app.users", "app.watchlist_items", "app.user_data_licence_status",
-                "app.user_data_licence_holds", "market.securities", "market.trading_calendar",
+                "app.accounts", "app.import_batches", "app.users", "app.watchlist_items",
+                "app.user_data_licence_status", "app.user_data_licence_holds", "market.securities", "market.trading_calendar",
                 "market.security_listing_status_history", "market.quotes_snapshot",
                 "ops.ingest_request_log",
             ):
                 name = relation.split(".")[1]
                 conn.exec_driver_sql(f"CREATE TEMP TABLE {name} (LIKE {relation} INCLUDING ALL)")
+            assert conn.exec_driver_sql("SELECT to_regclass('pg_temp.import_batches')").scalar_one()
             conn.execute(insert(users).values(id=world.owner, username="rt03_observer",
                          password_hash="unused", role="user", status="approved"))  # noqa: S106
             conn.exec_driver_sql(

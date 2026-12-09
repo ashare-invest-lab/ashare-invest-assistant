@@ -148,7 +148,7 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
     app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=OWNER)
     app.dependency_overrides[deps.get_settings] = lambda: settings
     monkeypatch.setattr(routes, "market_clock", lambda *args: CLOCK)
-    monkeypatch.setattr(service, "select_account", lambda *args: ACCOUNT)
+    monkeypatch.setattr(service, "select_account", lambda *args, at=None: ACCOUNT)
     monkeypatch.setattr(
         service,
         "_account",
@@ -183,6 +183,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> Any:
             "as_of": None,
             "diff_count": 0,
             "important_count": 0,
+            "account_snapshot_as_of": None,
+            "account_snapshot_stale": False,
         },
     )
     monkeypatch.setattr(service.t_view, "today_trades", lambda *args: {})

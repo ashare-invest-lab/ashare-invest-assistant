@@ -1,4 +1,4 @@
-"""T-B77 contract routes; T-A12 DB-only clock and earliest-owned-account selection."""
+"""T-B77 contract routes with a DB-only market clock and shared account selection."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import datetime as dt
 import hashlib
 import json
 import uuid
-from collections.abc import Iterator
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Response
@@ -15,8 +14,8 @@ from sqlalchemy import Connection
 from app.aggregates import models, service
 from app.aggregates.calendar import market_clock, next_market_session_check
 from app.aggregates.market_overview import MarketOverview
+from app.api.connections import terminal_connection
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
-from app.db.read_snapshot import repeatable_read
 
 router = APIRouter(tags=["aggregates"])
 
@@ -43,11 +42,6 @@ def response(
     )
 
 
-def terminal_connection(engine: EngineDep) -> Iterator[Connection]:
-    with repeatable_read(engine) as conn:
-        yield conn
-
-
 @router.get("/terminal", response_model=models.Terminal)
 def terminal(
     auth: AuthDep,
@@ -58,7 +52,7 @@ def terminal(
     if_none_match: str | None = Header(default=None),
 ) -> Response:
     now = dt.datetime.now(dt.UTC)
-    identifier = service.select_account(conn, auth.user_id, account_id)
+    identifier = service.select_account(conn, auth.user_id, account_id, at=now)
     rules = settings.business.market_rules
     clock = market_clock(conn, now, rules)
     value = service.terminal(
@@ -86,7 +80,7 @@ def today(
 ) -> Response:
     now = dt.datetime.now(dt.UTC)
     with engine.connect() as conn:
-        identifier = service.select_account(conn, auth.user_id, account_id)
+        identifier = service.select_account(conn, auth.user_id, account_id, at=now)
         value = service.today(
             conn,
             auth.user_id,
@@ -127,9 +121,19 @@ def reconciliation(
 ) -> models.ReconciliationResult:
     from app.aggregates.reconciliation import read
 
+    now = dt.datetime.now(dt.UTC)
     with engine.connect() as conn:
-        identifier = service.select_account(conn, auth.user_id, account_id)
-        result = read(conn, identifier, dt.datetime.now(dt.UTC))
+        identifier = service.select_account(conn, auth.user_id, account_id, at=now)
+        result = read(conn, identifier, now)
     return models.ReconciliationResult.model_validate_json(
-        json.dumps({key: result[key] for key in ["status", "as_of", "items"]}, default=str)
+        json.dumps(
+            {
+                "status": result["status"],
+                "as_of": result["as_of"],
+                "items": result["items"],
+                "account_snapshot_as_of": result["account_snapshot_as_of"],
+                "account_snapshot_stale": result["account_snapshot_stale"],
+            },
+            default=str,
+        )
     )

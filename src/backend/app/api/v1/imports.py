@@ -36,21 +36,26 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import Connection, Engine, Row, and_, insert, or_, select, update
+from sqlalchemy import Connection, Engine, Row, and_, func, insert, or_, select, update
 
 from app.api.v1.accounts import owned_account
 from app.auth import service as auth_service
 from app.auth.abuse import RateLimiter, Window
 from app.auth.deps import AuthContext, AuthDep, EngineDep, RedisDep, SettingsDep, client_ip, ip_hash
 from app.common import idempotency
-from app.common.errors import AppError, ErrorCode
+from app.common.errors import AppError, ErrorCode, ErrorResponse
 from app.common.pagination import Page, PageParams, build_page, decode_cursor, page_params
 from app.config import Settings
-from app.db.tables.accounts import import_batches, import_files, import_rows
+from app.db.tables.accounts import (
+    broker_position_snapshots,
+    import_batches,
+    import_files,
+    import_rows,
+)
 from app.importing import findings as fnd
 from app.importing import pipeline, storage
 from app.importing.parsers import PARSERS, resolve_parser_id
-from app.importing.resolutions import validate_resolution
+from app.importing.resolutions import IgnoreReason, Resolution, contains_nul, validate_resolution
 from app.schemas.enums import (
     DedupStatus,
     ImportRowStatus,
@@ -80,13 +85,6 @@ ImportKind = Literal["trades", "positions", "cash_movements"]
 
 class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-
-class Resolution(BaseModel):
-    choice: str
-    reason: str | None
-    by: uuid.UUID
-    at: dt.datetime
 
 
 class ImportFinding(BaseModel):
@@ -205,6 +203,10 @@ class ResolveIn(_Body):
     reason: Annotated[str, StringConstraints(max_length=200)] | None = None
 
 
+class IgnoreFindingIn(_Body):
+    reason: IgnoreReason
+
+
 class ConfirmIn(_Body):
     mode: Literal["all", "valid_rows_only"]
     acknowledge_warnings: bool
@@ -221,6 +223,12 @@ class Written(BaseModel):
 class ReconSummary(BaseModel):
     status: ReconciliationStatus
     diff_count: int
+
+
+class IgnoreFindingOut(BaseModel):
+    finding_id: str
+    resolution: Resolution
+    reconciliation: ReconSummary | None
 
 
 class ConfirmOut(BaseModel):
@@ -774,6 +782,91 @@ def resolve_finding(
     return again[1] if again is not None else f
 
 
+@router.post(
+    "/imports/{batch_id}/findings/{finding_id}/ignore",
+    response_model=IgnoreFindingOut,
+    responses={503: {"model": ErrorResponse, "description": "CLOCK_SKEW"}},
+)
+def ignore_finding(
+    batch_id: uuid.UUID,
+    finding_id: Annotated[str, StringConstraints(max_length=128)],
+    body: IgnoreFindingIn,
+    request: Request,
+    auth: AuthDep,
+    engine: EngineDep,
+    settings: SettingsDep,
+    rds: RedisDep,
+) -> IgnoreFindingOut:
+    from app.aggregates.reconciliation import read
+
+    if contains_nul(body.reason):
+        raise _field_error("reason", "invalid")
+    _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
+    with engine.begin() as conn:
+        batch = _owned_batch(conn, auth, batch_id, lock=True)
+        if batch.status != "committed":
+            raise _field_error("batch_id", "not_committed")
+
+        account_id = batch.account_id
+        pipeline.lock_reconciliation_account(conn, account_id, auth.user_id)
+        rows = conn.execute(
+            select(import_rows).where(
+                import_rows.c.batch_id == batch_id,
+                import_rows.c.findings.contains([{"id": finding_id}]),
+            )
+        ).all()
+        hit = _find(batch, rows, finding_id)
+        if hit is None:
+            raise AppError(ErrorCode.NOT_FOUND)
+        row, finding = hit
+        if (
+            finding["code"] != "IMPORT_CASH_CHAIN_BREAK"
+            or row is None
+            or row.committed_trade_id is None
+        ):
+            raise _field_error("finding_id", "not_ignorable")
+
+        now = dt.datetime.now(dt.UTC)
+        snapshot_id = conn.execute(
+            pipeline.live_snapshots(account_id)
+            .with_only_columns(broker_position_snapshots.c.id)
+            .where(import_batches.c.committed_at <= now)
+            .order_by(broker_position_snapshots.c.version_no.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        summary = None
+        saved = fnd.cash_chain_ignore_resolution(finding)
+        if saved is not None:
+            if snapshot_id is not None:
+                read_at = conn.execute(select(func.clock_timestamp())).scalar_one()
+                latest = read(conn, account_id, read_at)
+                summary = ReconSummary(status=latest["status"], diff_count=latest["diff_count"])
+            return IgnoreFindingOut(finding_id=finding_id, resolution=saved, reconciliation=summary)
+
+        resolution = Resolution(choice="ignore", reason=body.reason, by=auth.user_id, at=now)
+        resolved = finding | {"resolution": resolution.model_dump(mode="json")}
+        findings = [resolved if f.get("id") == finding_id else f for f in row.findings]
+        conn.execute(
+            update(import_rows).where(import_rows.c.id == row.id).values(findings=findings)
+        )
+        _audit(
+            conn,
+            request,
+            settings,
+            auth,
+            "import.finding_ignored",
+            batch_id,
+            {"finding_id": finding_id, "code": finding["code"], "reason_given": True},
+        )
+        if snapshot_id is not None:
+            summary = ReconSummary.model_validate(
+                pipeline.run_reconciliation(conn, account_id, snapshot_id, trigger="import")
+            )
+        return IgnoreFindingOut(
+            finding_id=finding_id, resolution=resolution, reconciliation=summary
+        )
+
+
 # ---------------------------------------------------------------------------
 # 确认 / 放弃 / 回滚
 # ---------------------------------------------------------------------------
@@ -785,6 +878,7 @@ def resolve_finding(
     responses={
         409: {"description": "INVALID_STATE_TRANSITION / IDEMPOTENCY_CONFLICT"},
         422: {"description": "IMPORT_FILE_ERRORS / IMPORT_ROW_ERRORS / ..."},
+        503: {"model": ErrorResponse, "description": "CLOCK_SKEW"},
     },
 )
 def confirm_import(

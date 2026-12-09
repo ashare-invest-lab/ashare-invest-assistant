@@ -12,15 +12,36 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final
+from typing import Annotated, Final
+
+from pydantic import BaseModel, StringConstraints, TypeAdapter
 
 from app.common.errors import AppError, ErrorCode
 from app.schemas.enums import IMPORT_CODE_TABLE
 
 REASON_MAX: Final = 200
+
+
+IgnoreReason = Annotated[
+    str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=REASON_MAX)
+]
+IGNORE_REASON_ADAPTER: Final = TypeAdapter(IgnoreReason)
+
+
+def contains_nul(reason: str) -> bool:
+    return "\x00" in reason
+
+
+class Resolution(BaseModel):
+    choice: str
+    reason: str | None
+    by: uuid.UUID
+    at: dt.datetime
 
 
 @dataclass(frozen=True, slots=True)

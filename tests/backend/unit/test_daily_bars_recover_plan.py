@@ -17,7 +17,7 @@ from sqlalchemy import insert, select, update
 from app.cli import __main__ as cli
 from app.config import Settings
 from app.db.engine import engine_for
-from app.db.tables.accounts import accounts
+from app.db.tables.accounts import accounts, import_batches
 from app.db.tables.daily_bars import outbox
 from app.db.tables.licences import user_data_licence_status as licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
@@ -64,8 +64,9 @@ def plan(c2_world: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Iterator
     world = c2_world
     world.grant = replace(world.grant, start=CREATED, end=SCAN + dt.timedelta(days=1))
     with world.engine.begin() as conn:
-        for table in (accounts, securities, watchlist_items):
+        for table in (accounts, import_batches, securities, watchlist_items):
             table.create(conn)
+        assert conn.exec_driver_sql("SELECT to_regclass('app.import_batches')").scalar_one()
         conn.execute(
             insert(securities).values(
                 type="stock", exchange="SH", name="fictional", board="main", listing_status="listed"

@@ -337,3 +337,11 @@ tests:
   - {"file": "tests/backend/unit/test_m1206_mo03_daily_rows_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "Alembic", "虚构日线"], "unverified": false}
   - {"file": "tests/backend/unit/test_p0c_direct_egress_retired.py", "group": "serial_port", "keywords": ["本机回环临时端口和假传输", "tmp_path 合成账本", "无 PG、Redis、Docker 或外网"], "unverified": false}
   - {"file": "tests/backend/unit/test_p0c_history_replay.py", "group": "parallel", "keywords": ["临时目录和空标记文件", "脚本化假传输", "内存假库，无真实 PG 或服务端口"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_pr1_models.py", "group": "parallel", "keywords": ["BE-A19", "响应模型", "旧日报存档"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_fix2.py", "group": "parallel", "keywords": ["BE-A19", "离线时钟边界、游标和理由"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_fix2_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "独立迁移库", "对账写序和账户快照"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_fix_review.py", "group": "parallel", "keywords": ["BE-A19", "评审修复", "离线 SQL 与调用顺序"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_pr1_fields_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "快照时点与日报归档"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_pr1_accounts_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离 PG", "默认账户"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_pr2_confirm_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "RECON-1 确认事务"], "unverified": false}
+  - {"file": "tests/backend/unit/test_be_a19_pr3_ignore_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "隔离临时库", "RECON-2 并发忽略"], "unverified": false}

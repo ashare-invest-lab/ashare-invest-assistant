@@ -148,7 +148,7 @@ def _inputs(
     t_leg: TLeg | None,
     feature_set_version: str | None,
 ) -> Inputs:
-    aid = select_account(conn, owner, account_id)
+    aid = select_account(conn, owner, account_id, at=at)
     security = conn.execute(select(securities).where(securities.c.code == code)).first()
     if security is None:
         raise AppError(ErrorCode.NOT_FOUND)

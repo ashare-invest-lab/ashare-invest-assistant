@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy import Connection, Row, and_, insert, or_, select, union_all
 
+from app.api.connections import terminal_connection
 from app.auth import service as auth_service
 from app.auth.abuse import RateLimiter, Window
 from app.auth.deps import AuthContext, AuthDep, EngineDep, RedisDep, SettingsDep, client_ip, ip_hash
@@ -54,6 +55,10 @@ class Account(BaseModel):
     shareholder_code_masked: str | None
     fund_account_masked: str | None
     created_at: dt.datetime
+
+
+class AccountListItem(Account):
+    is_default: bool
 
 
 def owned_account(conn: Connection, auth: AuthContext, account_id: uuid.UUID) -> Row[Any]:
@@ -125,36 +130,48 @@ def account_out(row: Row[Any], masked: str | None) -> dict[str, Any]:
     }
 
 
-@router.get("/accounts", response_model=Page[Account])
+def _account_cursor(
+    settings: SettingsDep, cursor: str | None = None
+) -> tuple[dt.datetime, uuid.UUID] | None:
+    if not cursor:
+        return None
+    keys = decode_cursor(cursor, scope=SCOPE_LIST, settings=settings)
+    if len(keys) != 2 or not isinstance(keys[0], str) or not isinstance(keys[1], str):
+        raise AppError(ErrorCode.INVALID_CURSOR)
+    try:
+        return dt.datetime.fromisoformat(keys[0]), uuid.UUID(keys[1])
+    except ValueError:
+        raise AppError(ErrorCode.INVALID_CURSOR) from None
+
+
+@router.get("/accounts", response_model=Page[AccountListItem])
 def list_accounts(
     auth: AuthDep,
-    engine: EngineDep,
     settings: SettingsDep,
+    cursor: Annotated[tuple[dt.datetime, uuid.UUID] | None, Depends(_account_cursor)],
     page: Annotated[PageParams, Depends(page_params)],
+    conn: Annotated[Connection, Depends(terminal_connection)],
 ) -> Page[dict[str, Any]]:
+    from app.aggregates.service import select_account
+
+    now = dt.datetime.now(dt.UTC)
     cond = [accounts.c.user_id == auth.user_id, accounts.c.archived_at.is_(None)]
-    if page.cursor:
-        keys = decode_cursor(page.cursor, scope=SCOPE_LIST, settings=settings)
-        if len(keys) != 2 or not all(isinstance(k, str) for k in keys):
-            raise AppError(ErrorCode.INVALID_CURSOR)
-        try:
-            at, aid = dt.datetime.fromisoformat(str(keys[0])), uuid.UUID(str(keys[1]))
-        except ValueError:
-            raise AppError(ErrorCode.INVALID_CURSOR) from None
+    if cursor is not None:
+        at, aid = cursor
         cond.append(
             or_(
                 accounts.c.created_at < at,
                 and_(accounts.c.created_at == at, accounts.c.id < aid),
             )
         )
-    with engine.connect() as conn:
-        rows = conn.execute(
-            select(accounts)
-            .where(*cond)
-            .order_by(accounts.c.created_at.desc(), accounts.c.id.desc())
-            .limit(page.limit + 1)
-        ).all()
-        masked = _masked_codes(conn, [r.id for r in rows[: page.limit]])
+    rows = conn.execute(
+        select(accounts)
+        .where(*cond)
+        .order_by(accounts.c.created_at.desc(), accounts.c.id.desc())
+        .limit(page.limit + 1)
+    ).all()
+    default_id = select_account(conn, auth.user_id, None, at=now)
+    masked = _masked_codes(conn, [r.id for r in rows[: page.limit]])
     built = build_page(
         rows,
         limit=page.limit,
@@ -163,7 +180,10 @@ def list_accounts(
         settings=settings,
     )
     return Page[dict[str, Any]](
-        items=[account_out(r, masked.get(r.id)) for r in built.items],
+        items=[
+            account_out(r, masked.get(r.id)) | {"is_default": r.id == default_id}
+            for r in built.items
+        ],
         next_cursor=built.next_cursor,
     )
 

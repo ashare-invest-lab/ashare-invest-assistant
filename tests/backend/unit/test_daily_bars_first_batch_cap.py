@@ -13,7 +13,7 @@ import pytest
 from app.aggregates import market_overview
 from app.cli import daily_bars_backfill as cli
 from app.cli.daily_bars_halt_clear import main as halt_clear
-from app.db.tables.accounts import accounts, holdings
+from app.db.tables.accounts import accounts, holdings, import_batches
 from app.db.tables.daily_bars import halt_clear_audit, halt_clear_freeze, outbox
 from app.db.tables.market import (
     daily_bars,
@@ -61,10 +61,11 @@ def first_batch(c2_world, monkeypatch):  # noqa: F811 - pytest injects the impor
         conn.execute(insert(trading_calendar).values(date=DAY, is_open=True))
         conn.exec_driver_sql("CREATE EXTENSION IF NOT EXISTS btree_gist")
         for table in (
-            accounts, holdings, watchlist_items, securities, master_snapshots,
+            accounts, import_batches, holdings, watchlist_items, securities, master_snapshots,
             security_listing_status_history,
         ):
             table.create(conn)
+        assert conn.exec_driver_sql("SELECT to_regclass('app.import_batches')").scalar_one()
         conn.execute(insert(securities), [
             {"code": code, "type": "stock", "name": "synthetic", "exchange": "SH",
              "listing_status": "listed"}

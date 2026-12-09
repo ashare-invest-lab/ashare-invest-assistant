@@ -10,9 +10,19 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import uuid
 from typing import Any, Final
 
-from app.importing.resolutions import default_resolution, resolution_choices
+from pydantic import ValidationError
+
+from app.importing.resolutions import (
+    IGNORE_REASON_ADAPTER,
+    Resolution,
+    contains_nul,
+    default_resolution,
+    resolution_choices,
+)
 from app.schemas.enums import IMPORT_CODE_TABLE
 
 _SPECS: Final = {s.code: s for s in IMPORT_CODE_TABLE}
@@ -125,6 +135,30 @@ def make(
 
 def is_error(f: dict[str, Any]) -> bool:
     return bool(f["severity"] == "error")
+
+
+def cash_chain_ignore_resolution(finding: dict[str, Any]) -> Resolution | None:
+    """读取有效的忽略记录；异常 JSONB 仍作为未处理断点。"""
+    resolution = finding.get("resolution")
+    if not isinstance(resolution, dict) or resolution.get("choice") != "ignore":
+        return None
+    reason, by, at = (resolution.get(key) for key in ("reason", "by", "at"))
+    try:
+        normalized = IGNORE_REASON_ADAPTER.validate_python(reason)
+    except ValidationError:
+        return None
+    if contains_nul(normalized):
+        return None
+    if not isinstance(by, str) or not isinstance(at, str):
+        return None
+    try:
+        actor = uuid.UUID(by)
+        timestamp = dt.datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    if timestamp.utcoffset() is None:
+        return None
+    return Resolution(choice="ignore", reason=reason, by=actor, at=timestamp)
 
 
 def effective_choice(f: dict[str, Any]) -> str | None:

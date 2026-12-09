@@ -177,6 +177,8 @@ def world(
                 "as_of": None,
                 "diff_count": 0,
                 "important_count": 0,
+                "account_snapshot_as_of": None,
+                "account_snapshot_stale": False,
             }
         ),
     )
