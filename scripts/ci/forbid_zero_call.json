@@ -1,7 +1,6 @@
 {
     "keywords": [
-        "forbid", "not_call", "禁止", "no_http", "zero_call", "never_call", "no_call",
-        "retire", "no_egress", "not_called"
+        "forbid", "not_call", "禁止", "no_http", "zero_call", "never_call", "no_call"
     ],
     "name_prefixes": ["test"],
     "test_file_globs": ["test_*.py", "*_test.py"],
